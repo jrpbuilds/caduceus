@@ -6,6 +6,16 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+
+- **PRs-disabled (or gone) watched repos no longer spam per-tick WARNs.**
+  A pulls-list `404` is classified with a one-shot repo GET
+  (`pr_surface_disabled` vs `repo_unreadable`), persisted under the
+  isolated `repository_pr_surface` circuit scope, and skipped until the
+  existing `circuit_open_interval_seconds` re-probe. Discovery and the
+  rerun listener share one PR list per slug per tick. Transient failures
+  still retry. Closes #455.
+
 ### Changed
 
 - **Project home and published worker image are `jrpbuilds`.** Install

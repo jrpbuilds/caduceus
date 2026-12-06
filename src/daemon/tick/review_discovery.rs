@@ -12,6 +12,10 @@
 //! - per-REPO: list errors (500s, JSON parse) log + count
 //!   `failed_repos` + continue to the next repo - the issue
 //!   loop's break shape (tick/mod.rs) is NOT inherited (AC2);
+//! - circuit-skip: a repo whose PR surface is permanently
+//!   unavailable (`repository_pr_surface` circuit open) is skipped
+//!   with `repos_circuit_open` and no HTTP until the re-probe
+//!   cadence (#455);
 //! - step-level: rate limit + review-store write errors return
 //!   `Err` so the call site can classify and fold the error into
 //!   the tick's `last_error` - the tick NEVER returns early from
@@ -31,11 +35,13 @@
 
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::Mutex;
 
 use tracing::{info, warn};
 
+use crate::daemon::orchestration::{Clock, SystemClock};
+use crate::daemon::tick::pr_surface::{self, PrListCache, RepoList};
 use crate::github::ci_status::{fetch_ci_rollup, CiLookupError, CiRollup};
-use crate::github::pr::list_pull_requests;
 use crate::github::Client;
 use crate::infra::config::{AutoReviewConfig, Config};
 use crate::infra::error::{CaduceusError, CaduceusResult};
@@ -43,6 +49,7 @@ use crate::infra::error::{CaduceusError, CaduceusResult};
 use crate::repo::fork_quarantine::ForkQuarantine;
 use crate::repo::mirror::BareMirror;
 use crate::review::{RepositoryId, ReviewTarget};
+use crate::scheduler::circuit::CircuitStore;
 use crate::state::review::{ReviewEnqueueOutcome, ReviewStore};
 use crate::worktree::git_runner::GitRunner;
 
@@ -234,6 +241,11 @@ pub struct ReviewDiscoveryStats {
     pub skipped_unavailable_sha: u32,
     pub failed_admissions: u32,
     pub failed_repos: u32,
+    /// Watched repos skipped because the `repository_pr_surface`
+    /// circuit is open (PRs-disabled / gone / access lost). Distinct
+    /// from `failed_repos` so a permanent exclusion does not mask a
+    /// new per-tick failure (#455).
+    pub repos_circuit_open: u32,
     pub budget_exhausted: bool,
 }
 
@@ -552,6 +564,11 @@ pub(crate) async fn admit_fork_target(
 /// Returns `Err` ONLY for step-level failures (rate limit while
 /// listing; review-store write errors). Everything per-repo /
 /// per-row is logged + counted.
+///
+/// `circuit` is the shared PR-surface breaker (`None` disables the
+/// circuit — the legacy test seam). `cache` shares list outcomes with
+/// the rerun listener so each slug is listed at most once per tick.
+#[allow(clippy::too_many_arguments)] // discovery + PR-surface circuit (#455)
 pub(crate) async fn poll_review_step(
     repos: &[String],
     client: &Client,
@@ -560,6 +577,9 @@ pub(crate) async fn poll_review_step(
     runner: &GitRunner,
     resolve_remote: &dyn Fn(&str, &str) -> CaduceusResult<String>,
     resolve_fork_remote: &ForkRemoteResolver,
+    circuit: Option<&Mutex<CircuitStore>>,
+    clock: &dyn Clock,
+    cache: &mut PrListCache,
 ) -> CaduceusResult<ReviewDiscoveryStats> {
     let ar = match cfg.auto_review() {
         Some(ar) => ar,
@@ -591,24 +611,31 @@ pub(crate) async fn poll_review_step(
             continue;
         };
 
-        let pulls = match list_pull_requests(client, owner, name).await {
-            Ok(pulls) => pulls,
-            // Per-REPO tier: list errors log + count + continue.
-            // A global rate limit is a step-level condition - later
-            // repos would fail identically, so surface it.
-            Err(err @ CaduceusError::RateLimited { .. }) => return Err(err),
-            Err(err) => {
-                warn!(
-                    target: "caduceus",
-                    error = %err,
-                    repo = repo,
-                    "review discovery: PR list failed; continuing to next repo"
-                );
+        let pulls = match pr_surface::list_or_skip(
+            repo,
+            owner,
+            name,
+            client,
+            circuit,
+            clock,
+            cache,
+            "review discovery",
+        )
+        .await?
+        {
+            RepoList::Pulls(pulls) => {
+                stats.repos_polled += 1;
+                pulls
+            }
+            RepoList::SkippedOpen => {
+                stats.repos_circuit_open += 1;
+                continue;
+            }
+            RepoList::FailedTransient => {
                 stats.failed_repos += 1;
                 continue;
             }
         };
-        stats.repos_polled += 1;
 
         for row in &pulls {
             // Budget check BEFORE any per-row work so an exhausted
@@ -1041,7 +1068,8 @@ async fn apply_ci_gate(
 
 /// Public test seam: mirrors
 /// `poll_awaiting_review_entries_for_tests`. Same body as
-/// `poll_review_step`.
+/// `poll_review_step` with the circuit disabled (`None`) and a
+/// fresh empty list cache — preserves the pre-#455 signature.
 pub async fn poll_review_step_for_tests(
     repos: &[String],
     client: &Client,
@@ -1051,6 +1079,8 @@ pub async fn poll_review_step_for_tests(
     resolve_remote: &dyn Fn(&str, &str) -> CaduceusResult<String>,
     resolve_fork_remote: &ForkRemoteResolver,
 ) -> CaduceusResult<ReviewDiscoveryStats> {
+    let clock = SystemClock;
+    let mut cache = PrListCache::new();
     poll_review_step(
         repos,
         client,
@@ -1059,6 +1089,39 @@ pub async fn poll_review_step_for_tests(
         runner,
         resolve_remote,
         resolve_fork_remote,
+        None,
+        &clock,
+        &mut cache,
+    )
+    .await
+}
+
+/// Extended test seam: same body as [`poll_review_step`] with an
+/// injectable PR-surface circuit, clock, and shared list cache.
+#[allow(clippy::too_many_arguments)] // mirrors poll_review_step (#455)
+pub async fn poll_review_step_for_tests_with_surface(
+    repos: &[String],
+    client: &Client,
+    cfg: &Config,
+    review_store: &ReviewStore,
+    runner: &GitRunner,
+    resolve_remote: &dyn Fn(&str, &str) -> CaduceusResult<String>,
+    resolve_fork_remote: &ForkRemoteResolver,
+    circuit: Option<&Mutex<CircuitStore>>,
+    clock: &dyn Clock,
+    cache: &mut PrListCache,
+) -> CaduceusResult<ReviewDiscoveryStats> {
+    poll_review_step(
+        repos,
+        client,
+        cfg,
+        review_store,
+        runner,
+        resolve_remote,
+        resolve_fork_remote,
+        circuit,
+        clock,
+        cache,
     )
     .await
 }
