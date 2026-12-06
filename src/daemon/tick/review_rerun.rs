@@ -42,22 +42,26 @@
 //! return `Err` so the tick folds them into `last_error`.
 
 use std::collections::{BTreeMap, HashSet};
+use std::sync::Mutex;
 
 use chrono::{DateTime, Utc};
 use serde::Deserialize;
 use tracing::{info, warn};
 use url::Url;
 
+use crate::daemon::orchestration::{Clock, SystemClock};
+use crate::daemon::tick::pr_surface::{self, PrListCache, RepoList};
 use crate::daemon::tick::review_discovery::prepare_review_target;
 use crate::github::issue::COMMENTS_PER_PAGE;
 use crate::github::link_header::next_url_from_link_header;
-use crate::github::pr::{fetch_pull_request, list_pull_requests, PullRequestDetail};
+use crate::github::pr::{fetch_pull_request, PullRequestDetail};
 use crate::github::{Client, Response, ACCEPT_VALUE};
 use crate::infra::config::Config;
 use crate::infra::error::{CaduceusError, CaduceusResult};
 use crate::repo::BareMirror;
 use crate::review::sticky_comment::STICKY_MARKER_SEARCH_MAX_PAGES;
 use crate::review::RepositoryId;
+use crate::scheduler::circuit::CircuitStore;
 use crate::state::review::{EnqueueReason, ReviewEnqueueOutcome, ReviewQueueState, ReviewStore};
 use crate::worktree::git_runner::GitRunner;
 
@@ -193,6 +197,10 @@ pub struct ReviewRerunStats {
     pub skipped_no_trigger: u32,
     pub failed_prs: u32,
     pub failed_repos: u32,
+    /// Watched repos skipped because the `repository_pr_surface`
+    /// circuit is open (#455). Sibling of
+    /// [`crate::daemon::tick::review_discovery::ReviewDiscoveryStats::repos_circuit_open`].
+    pub repos_circuit_open: u32,
     pub budget_exhausted: bool,
 }
 
@@ -379,6 +387,10 @@ fn trigger_already_consumed(
 /// listing comments or pulls; review-store read/write errors).
 /// Everything per-repo / per-PR is logged + counted (isolation
 /// tiers).
+///
+/// `circuit` / `cache` mirror the discovery step so a PRs-disabled
+/// repo is skipped once per tick across both passes (#455).
+#[allow(clippy::too_many_arguments)] // rerun + PR-surface circuit (#455)
 pub(crate) async fn poll_rerun_step(
     repos: &[String],
     client: &Client,
@@ -386,6 +398,9 @@ pub(crate) async fn poll_rerun_step(
     review_store: &ReviewStore,
     runner: &GitRunner,
     resolve_remote: &dyn Fn(&str, &str) -> CaduceusResult<String>,
+    circuit: Option<&Mutex<CircuitStore>>,
+    clock: &dyn Clock,
+    cache: &mut PrListCache,
 ) -> CaduceusResult<ReviewRerunStats> {
     let ar = match cfg.auto_review() {
         Some(ar) => ar,
@@ -426,23 +441,31 @@ pub(crate) async fn poll_rerun_step(
             continue;
         };
 
-        let pulls = match list_pull_requests(client, owner, name).await {
-            Ok(pulls) => pulls,
-            // A global rate limit is a step-level condition — later
-            // repos would fail identically, so surface it.
-            Err(err @ CaduceusError::RateLimited { .. }) => return Err(err),
-            Err(err) => {
-                warn!(
-                    target: "caduceus",
-                    error = %err,
-                    repo = repo,
-                    "review rerun: PR list failed; continuing to next repo"
-                );
+        let pulls = match pr_surface::list_or_skip(
+            repo,
+            owner,
+            name,
+            client,
+            circuit,
+            clock,
+            cache,
+            "review rerun",
+        )
+        .await?
+        {
+            RepoList::Pulls(pulls) => {
+                stats.repos_scanned += 1;
+                pulls
+            }
+            RepoList::SkippedOpen => {
+                stats.repos_circuit_open += 1;
+                continue;
+            }
+            RepoList::FailedTransient => {
                 stats.failed_repos += 1;
                 continue;
             }
         };
-        stats.repos_scanned += 1;
 
         for row in &pulls {
             // Budget check BEFORE any per-PR work so an exhausted
@@ -654,7 +677,7 @@ pub(crate) async fn poll_rerun_step(
 }
 
 /// Public test seam: the listener step. Same body as
-/// `poll_rerun_step`.
+/// `poll_rerun_step` with the circuit disabled and a fresh cache.
 pub async fn poll_rerun_step_for_tests(
     repos: &[String],
     client: &Client,
@@ -663,5 +686,46 @@ pub async fn poll_rerun_step_for_tests(
     runner: &GitRunner,
     resolve_remote: &dyn Fn(&str, &str) -> CaduceusResult<String>,
 ) -> CaduceusResult<ReviewRerunStats> {
-    poll_rerun_step(repos, client, cfg, review_store, runner, resolve_remote).await
+    let clock = SystemClock;
+    let mut cache = PrListCache::new();
+    poll_rerun_step(
+        repos,
+        client,
+        cfg,
+        review_store,
+        runner,
+        resolve_remote,
+        None,
+        &clock,
+        &mut cache,
+    )
+    .await
+}
+
+/// Extended test seam: injectable PR-surface circuit, clock, and
+/// shared list cache (for the list-once and circuit lifecycle tests).
+#[allow(clippy::too_many_arguments)] // mirrors poll_rerun_step (#455)
+pub async fn poll_rerun_step_for_tests_with_surface(
+    repos: &[String],
+    client: &Client,
+    cfg: &Config,
+    review_store: &ReviewStore,
+    runner: &GitRunner,
+    resolve_remote: &dyn Fn(&str, &str) -> CaduceusResult<String>,
+    circuit: Option<&Mutex<CircuitStore>>,
+    clock: &dyn Clock,
+    cache: &mut PrListCache,
+) -> CaduceusResult<ReviewRerunStats> {
+    poll_rerun_step(
+        repos,
+        client,
+        cfg,
+        review_store,
+        runner,
+        resolve_remote,
+        circuit,
+        clock,
+        cache,
+    )
+    .await
 }

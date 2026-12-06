@@ -361,3 +361,22 @@ trust model before enabling fork review.
 If the diff alone exceeds the 1 MiB budget, the run is skipped via
 `review_skipped_oversized_pr` without consuming the normal worker retry budget.
 The event is deterministic: retrying cannot change unreviewable input.
+
+### A watched repo's PR list returns 404
+
+GitHub returns `404` for `GET /repos/{owner}/{repo}/pulls` when the Pull
+Requests feature is disabled (even for an admin), and also when the repo is
+gone, renamed, or the token lost access. The daemon classifies the first
+case with a one-shot `GET /repos/{owner}/{repo}`:
+
+| Structured `reason` | Meaning | Remediation |
+| --- | --- | --- |
+| `pr_surface_disabled` | Repo GET 200; PR surface off | Enable Pull Requests, or remove the slug from `watched_repos` |
+| `repo_unreadable` | Repo GET 404/403 | Fix the slug / token, or remove it from `watched_repos` |
+
+After `circuit_failure_threshold` consecutive conclusive 404s (default 3),
+the repo is excluded from PR polling and counted in `repos_circuit_open`
+instead of `failed_repos`. Re-probe uses the shared circuit knobs
+(`circuit_open_interval_seconds`, default 30 minutes). Enabling the feature
+or fixing access clears the row on the next successful list. Transient
+failures (5xx, transport, inconclusive probes) never open the circuit.

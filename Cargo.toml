@@ -819,6 +819,10 @@ name = "review_discovery_test"
 path = "tests/daemon/review_discovery_test.rs"
 
 [[test]]
+name = "pr_surface_test"
+path = "tests/daemon/pr_surface_test.rs"
+
+[[test]]
 name = "review_ci_gate_test"
 path = "tests/daemon/review_ci_gate_test.rs"
 

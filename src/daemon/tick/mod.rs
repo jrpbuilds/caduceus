@@ -56,13 +56,16 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
+use std::sync::Mutex;
 use tokio_util::sync::CancellationToken;
+
 use tracing::info;
 use ulid::Ulid;
 
 use crate::daemon::orchestration::{
     classify_error, ActiveRunGuard, ReviewRunGuard, Services, SystemClock,
 };
+use crate::daemon::tick::pr_surface::PrListCache;
 use crate::github::poll::discover_watched_repos;
 use crate::github::Client;
 use crate::infra::config::Config;
@@ -491,8 +494,14 @@ pub async fn tick(
     }
 
     // 3.6. Open the SQLite state store for circuit breaker access.
+    // Wrapped in a Mutex so the PR-surface helpers (Send-bound across
+    // `.await`) and the later dispatch probes share one connection
+    // without holding the lock across HTTP (#455).
     let sqlite_conn = crate::state::store::open_in(&state_dir)?;
-    let circuit_store = CircuitStore::new(sqlite_conn, CircuitConfig::from_config(&cfg));
+    let circuit_store = Mutex::new(CircuitStore::new(
+        sqlite_conn,
+        CircuitConfig::from_config(&cfg),
+    ));
 
     // 3.7. Poll awaiting-review entries for PR merge status.
     let poll_client: Arc<Client> = Arc::clone(services.github.inner());
@@ -618,6 +627,10 @@ pub async fn tick(
                         fut
                     }
                 };
+                // Shared PR-list outcome cache: discovery and the
+                // rerun listener each see the same per-repo result so
+                // a slug is listed at most once per tick (#455).
+                let mut pr_list_cache = PrListCache::new();
                 match review_discovery::poll_review_step(
                     &repos,
                     &client,
@@ -626,6 +639,9 @@ pub async fn tick(
                     &runner,
                     &resolve,
                     &resolve_fork_remote,
+                    Some(&circuit_store),
+                    services.clock.as_ref(),
+                    &mut pr_list_cache,
                 )
                 .await
                 {
@@ -658,6 +674,9 @@ pub async fn tick(
                         &review_store,
                         &runner,
                         &resolve,
+                        Some(&circuit_store),
+                        services.clock.as_ref(),
+                        &mut pr_list_cache,
                     )
                     .await
                     {
@@ -805,10 +824,15 @@ pub async fn tick(
         //      guards" scenario demands the tick continue past
         //      a single blocked entry.
         let repo_key = format!("{}/{}", claimed.entry.key.owner, claimed.entry.key.repo);
-        let repo_admit =
-            circuit_store.try_admit("repository", &repo_key, services.clock.as_ref())?;
-        let provider_admit =
-            circuit_store.try_admit("provider", "github", services.clock.as_ref())?;
+        let (repo_admit, provider_admit) = {
+            let store = circuit_store.lock().map_err(|_| {
+                CaduceusError::Other("circuit mutex poisoned during issue admit".into())
+            })?;
+            (
+                store.try_admit("repository", &repo_key, services.clock.as_ref())?,
+                store.try_admit("provider", "github", services.clock.as_ref())?,
+            )
+        };
 
         let circuit_blocked = matches!(
             (&repo_admit, &provider_admit),
@@ -1005,10 +1029,15 @@ pub async fn tick(
             // 6.5a.2. Circuit-breaker probe (same shape as the issue
             //         arm, keyed on the repository full name).
             let repo_key = claimed.entry.target.repository.full_name();
-            let repo_admit =
-                circuit_store.try_admit("repository", &repo_key, services.clock.as_ref())?;
-            let provider_admit =
-                circuit_store.try_admit("provider", "github", services.clock.as_ref())?;
+            let (repo_admit, provider_admit) = {
+                let store = circuit_store.lock().map_err(|_| {
+                    CaduceusError::Other("circuit mutex poisoned during review admit".into())
+                })?;
+                (
+                    store.try_admit("repository", &repo_key, services.clock.as_ref())?,
+                    store.try_admit("provider", "github", services.clock.as_ref())?,
+                )
+            };
 
             let circuit_blocked = matches!(
                 (&repo_admit, &provider_admit),
@@ -1252,6 +1281,7 @@ pub mod awaiting_review;
 pub mod merge_watch;
 pub mod per_claim;
 pub mod per_review;
+pub mod pr_surface;
 pub mod resume;
 pub mod review_discovery;
 pub mod review_finalize_step;
