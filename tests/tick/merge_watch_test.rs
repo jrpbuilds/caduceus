@@ -10,8 +10,10 @@
 //! - External cancel of the run token exits promptly without kill.
 //! - Abort after return joins cleanly (no leak).
 //!
-//! The warn-capture test is `#[serial_test::serial]`: `tracing_core`
-//! caches callsite interest process-wide.
+//! Every spawn test is `#[serial_test::serial]`: `tracing_core`
+//! caches callsite interest process-wide, so a sibling test that
+//! hits `warn!` with no subscriber must not run before the
+//! warn-capture test (and `serial` only orders among `serial` tests).
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -45,6 +47,7 @@ fn client_for(server: &MockServer, label: &str) -> Arc<Client> {
 }
 
 #[tokio::test]
+#[serial_test::serial]
 async fn merged_cancels_only_child_token() {
     let server = MockServer::start().await;
     Mock::given(method("GET"))
@@ -87,6 +90,7 @@ async fn merged_cancels_only_child_token() {
 }
 
 #[tokio::test]
+#[serial_test::serial]
 async fn http_500_is_fail_open() {
     let server = MockServer::start().await;
     Mock::given(method("GET"))
@@ -139,28 +143,35 @@ async fn poll_failure_warns_once_then_again_after_success_reset() {
     let server = MockServer::start().await;
     // 500 → 200 open → 500… so the streak resets and the next
     // failure is again a first failure (two warns total).
+    let hits = Arc::new(AtomicUsize::new(0));
     Mock::given(method("GET"))
         .and(path(PR_PATH))
         .respond_with(FailThenOpenThenFail {
-            hits: Arc::new(AtomicUsize::new(0)),
+            hits: Arc::clone(&hits),
         })
         .mount(&server)
         .await;
 
     let state_dir = tempdir("mw-warn");
     let capture = state_dir.join("events.log");
+    // Mutex file writer (MakeWriter): non_blocking can drop trailing
+    // lines under cargo-test load, and empty capture looks like a
+    // logic failure.
     let file = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
         .open(&capture)
         .expect("open capture file");
-    let (writer, appender_guard) = tracing_appender::non_blocking(file);
-    let subscriber = build_test_subscriber(writer);
+    let subscriber = build_test_subscriber(std::sync::Mutex::new(file));
 
     let run = CancellationToken::new();
     let client = client_for(&server, "mw-warn-client");
     let watch = {
         let _guard = tracing::subscriber::set_default(subscriber);
+        // Other tests in this binary may have already registered the
+        // merge_watch warn! callsite with Never interest (no subscriber
+        // was attached). Rebuild so this capture subscriber is live.
+        tracing::callsite::rebuild_interest_cache();
         let watch = merge_watch::spawn_for_tests(
             client,
             OWNER.to_string(),
@@ -169,11 +180,21 @@ async fn poll_failure_warns_once_then_again_after_success_reset() {
             run.clone(),
             Duration::from_millis(20),
         );
-        // Three polls at 20 ms spacing, plus slack for HTTP.
-        tokio::time::sleep(Duration::from_millis(120)).await;
+        // Wait for three completed polls (fail → open → fail) instead
+        // of a fixed sleep that flakes under cargo test --all-targets.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while hits.load(Ordering::SeqCst) < 3 {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for three merge-watcher polls; hits={}",
+                hits.load(Ordering::SeqCst)
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        // One more tick of slack for the warn! to hit the file.
+        tokio::time::sleep(Duration::from_millis(50)).await;
         watch
     };
-    drop(appender_guard);
 
     assert!(!run.is_cancelled(), "fail-open must leave the run live");
     assert!(!watch.killed.load(Ordering::Acquire));
@@ -196,6 +217,7 @@ async fn poll_failure_warns_once_then_again_after_success_reset() {
 }
 
 #[tokio::test]
+#[serial_test::serial]
 async fn external_cancel_exits_without_kill() {
     let server = MockServer::start().await;
     // Never respond quickly enough to matter — open body if hit.
@@ -229,6 +251,7 @@ async fn external_cancel_exits_without_kill() {
 }
 
 #[tokio::test]
+#[serial_test::serial]
 async fn abort_after_return_joins_cleanly() {
     let server = MockServer::start().await;
     Mock::given(method("GET"))
