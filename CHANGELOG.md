@@ -6,6 +6,18 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/).
 
 ## [Unreleased]
 
+## [2.2.0] - 2026-12-06
+
+### Added
+
+- **Cancel-on-merge for Auto Review (default on).**
+  `auto_review.cancel_if_merged` (default `true`) cancels reviews when
+  the PR merges after admission — pre-dispatch quiet skip, in-flight
+  run-scoped watcher at `merge_poll_interval_seconds` (default `30`),
+  and finalize that skips sticky publish with
+  `review_skipped_pr_merged`. Set `cancel_if_merged: false` to restore
+  dispatch-run-and-publish-on-merge. See `docs/auto-review.md`.
+
 ### Fixed
 
 - **PRs-disabled (or gone) watched repos no longer spam per-tick WARNs.**
@@ -15,6 +27,10 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/).
   existing `circuit_open_interval_seconds` re-probe. Discovery and the
   rerun listener share one PR list per slug per tick. Transient failures
   still retry. Closes #455.
+- **Merge-watcher Accept header and poll-failure warnings.** The
+  in-flight merge watcher sends a correct Accept header and warns on
+  the first transport/API failure plus every tenth consecutive failure
+  after that (fail-open otherwise).
 
 ### Changed
 
@@ -794,7 +810,8 @@ authentication, JSON state, dry runs, investigation tickets, and Hermes Agent.
 
 - Did not publish a security contact or disclosure policy.
 
-[Unreleased]: https://github.com/jrpbuilds/caduceus/compare/v2.1.0...HEAD
+[Unreleased]: https://github.com/jrpbuilds/caduceus/compare/v2.2.0...HEAD
+[2.2.0]: https://github.com/jrpbuilds/caduceus/releases/tag/v2.2.0
 [2.1.0]: https://github.com/jrpbuilds/caduceus/compare/v2.0.0...v2.1.0
 [2.0.0]: https://github.com/jrpbuilds/caduceus/releases/tag/v2.0.0
 <!-- 1.0.0 was finalized in-tree on 2026-08-08 and never published as a Git tag. -->
