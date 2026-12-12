@@ -6,6 +6,18 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+
+- **`oci-runs/` no longer accumulates forever.** The tick's retention
+  pass now prunes `<state_dir>/oci-runs/<run_id>/` directories older
+  than `run_retention_days` (same window as `runs/` transcripts and
+  state-dir backups), with a 1-hour subtree-mtime freshness floor and
+  a non-terminal `oci_runs` row guard so in-flight runs are never
+  touched. A dispatch that aborts before the container starts
+  (pass_env validation, env-file write, probe artifact failure) also
+  removes the just-created run dir, so pre-container aborts leave no
+  debris. Closes #452.
+
 ## [2.2.0] - 2026-12-06
 
 ### Added

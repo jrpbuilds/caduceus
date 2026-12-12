@@ -16,9 +16,9 @@
 //!    enforce the rate-limit and cadence gates; persist
 //!    `last_tick_started` and the gated outcome.
 //! 4. Reap stale claims / abandoned worktrees; prune state-dir
-//!    backup/corruption archives and finished-run artifacts
-//!    (transcripts, results, previews, stale heartbeats) past
-//!    `run_retention_days`.
+//!    backup/corruption archives, finished-run artifacts
+//!    (transcripts, results, previews, stale heartbeats), and
+//!    terminal OCI run directories past `run_retention_days`.
 //! 5. Build the typed GitHub [`Client`], discover watched
 //!    repos, poll typed open issues, enqueue summaries.
 //!    Step 5.5 (between issue polling and the
@@ -491,6 +491,34 @@ pub async fn tick(
         Err(err) => {
             tracing::warn!(error = %err, "run artifact retention sweep failed; continuing tick")
         }
+    }
+
+    // 3.5d. Prune terminal OCI run dirs in `<state_dir>/oci-runs/`
+    //      older than `run_retention_days`. Best-effort like its
+    //      siblings: a failure (including a store-open failure)
+    //      logs and never aborts the tick. The freshness floor
+    //      and non-terminal-row guard inside the sweep keep
+    //      in-flight runs untouched.
+    match crate::state::store::open_in(&state_dir) {
+        Ok(conn) => {
+            let oci_runs = crate::state::oci_run::OciRunDao::new(conn);
+            match crate::state::retention::prune_oci_run_dirs(
+                &state_dir,
+                cfg.run_retention_days,
+                &oci_runs,
+            ) {
+                Ok(0) => {}
+                Ok(pruned) => info!(pruned, "oci run dir retention sweep completed"),
+                Err(err) => tracing::warn!(
+                    error = %err,
+                    "oci run dir retention sweep failed; continuing tick"
+                ),
+            }
+        }
+        Err(err) => tracing::warn!(
+            error = %err,
+            "oci run dir retention sweep skipped; state store unavailable"
+        ),
     }
 
     // 3.6. Open the SQLite state store for circuit breaker access.

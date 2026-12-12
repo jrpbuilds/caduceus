@@ -131,9 +131,11 @@ pub async fn probe_runtime_facts_with_daemon_id(
     }
 
     // 5. Daemon-owned artifacts under the state directory. The
-    //    run-scoped `oci-runs/<run_id>` subtree is created fresh per
-    //    run and is throwaway; it shares the state dir's existing
-    //    lifecycle and needs no new teardown code.
+    //    run-scoped `oci-runs/<run_id>` subtree is created fresh
+    //    per run and is throwaway: an artifact-creation failure
+    //    below removes it (pre-container abort leaves no debris),
+    //    and terminal dirs are swept by
+    //    `retention::prune_oci_run_dirs`.
     let state_dir = cfg.state_dir.clone();
     let run_dir = state_dir.join("oci-runs").join(&spec.run_id);
     std::fs::create_dir_all(&run_dir).map_err(|e| {
@@ -145,10 +147,17 @@ pub async fn probe_runtime_facts_with_daemon_id(
     })?;
 
     let output_dir = run_dir.join("output");
-    create_output_dir(&output_dir, worktree_uid, worktree_gid, engine, engine_mode)?;
+    if let Err(e) = create_output_dir(&output_dir, worktree_uid, worktree_gid, engine, engine_mode)
+    {
+        let _ = std::fs::remove_dir_all(&run_dir);
+        return Err(e);
+    }
 
     let git_shadow_host = run_dir.join("git-shadow");
-    create_git_shadow(&git_shadow_host, git_shadow_kind, engine, engine_mode)?;
+    if let Err(e) = create_git_shadow(&git_shadow_host, git_shadow_kind, engine, engine_mode) {
+        let _ = std::fs::remove_dir_all(&run_dir);
+        return Err(e);
+    }
 
     // 6. Assemble the extended facts.
     let target = spec.target.display();

@@ -4,7 +4,8 @@ use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
-use caduceus::retention::{prune_backups, prune_run_artifacts};
+use caduceus::retention::{prune_backups, prune_oci_run_dirs, prune_run_artifacts};
+use caduceus::state::oci_run::{ContainerRunRow, OciLifecycleState, OciRunDao};
 
 fn set_mtime(path: &Path, when: SystemTime) {
     File::open(path)
@@ -306,6 +307,202 @@ fn run_sweep_zero_window_still_spares_fresh_files() {
     let count = prune_run_artifacts(&d, 0).expect("sweep");
     assert_eq!(count, 1, "only the old transcript goes");
     assert!(heartbeat.exists(), "fresh heartbeat survives a zero window");
+
+    let _ = fs::remove_dir_all(&d);
+}
+
+fn empty_oci_dao() -> OciRunDao {
+    let conn = rusqlite::Connection::open_in_memory().expect("in-memory db");
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS oci_runs (
+  run_id  TEXT PRIMARY KEY,
+  container_id  TEXT,
+  state  TEXT NOT NULL,
+  engine  TEXT NOT NULL,
+  created_at  TEXT NOT NULL,
+  updated_at  TEXT NOT NULL,
+  daemon_id  TEXT NOT NULL,
+  issue_id  TEXT NOT NULL,
+  worker_command_sha256 TEXT NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS idx_oci_runs_container_id ON oci_runs(container_id);
+  CREATE INDEX IF NOT EXISTS idx_oci_runs_daemon_id ON oci_runs(daemon_id);
+  CREATE INDEX IF NOT EXISTS idx_oci_runs_state ON oci_runs(state);",
+    )
+    .expect("create oci_runs table");
+    OciRunDao::new(conn)
+}
+
+fn oci_runs_dir(d: &Path) -> PathBuf {
+    let r = d.join("oci-runs");
+    fs::create_dir_all(&r).unwrap();
+    r
+}
+
+fn seed_oci_run_dir(oci_runs: &Path, run_id: &str) -> PathBuf {
+    let run_dir = oci_runs.join(run_id);
+    fs::create_dir_all(run_dir.join("output")).unwrap();
+    fs::write(run_dir.join("engine.log"), b"old engine log").unwrap();
+    fs::write(
+        run_dir.join("git-shadow"),
+        b"gitdir: /caduceus-git-shadow/unavailable\n",
+    )
+    .unwrap();
+    run_dir
+}
+
+fn backdate_tree(path: &Path, days: u64) {
+    // Depth-first so file mtimes are set after the walk creates them;
+    // then backdate every entry including the root.
+    let mut stack = vec![path.to_path_buf()];
+    let mut visited = Vec::new();
+    while let Some(p) = stack.pop() {
+        visited.push(p.clone());
+        if p.is_dir() {
+            if let Ok(entries) = fs::read_dir(&p) {
+                for entry in entries.flatten() {
+                    stack.push(entry.path());
+                }
+            }
+        }
+    }
+    for p in visited {
+        backdate(&p, days);
+    }
+}
+
+fn sample_oci_row(run_id: &str, state: OciLifecycleState) -> ContainerRunRow {
+    ContainerRunRow {
+        run_id: run_id.to_string(),
+        container_id: Some("ctr-abc123".to_string()),
+        state,
+        engine: "docker".to_string(),
+        created_at: "2026-07-21T00:00:00Z".to_string(),
+        updated_at: "2026-07-21T00:00:00Z".to_string(),
+        daemon_id: "daemon-01".to_string(),
+        issue_id: "owner/repo#1".to_string(),
+        worker_command_sha256: "abcdef".to_string(),
+    }
+}
+
+#[test]
+fn oci_sweep_prunes_old_run_dir_past_window() {
+    let d = dir();
+    let oci_runs = oci_runs_dir(&d);
+    let old = seed_oci_run_dir(&oci_runs, "old-run");
+    backdate_tree(&old, 31);
+    let fresh = seed_oci_run_dir(&oci_runs, "fresh-run");
+
+    let dao = empty_oci_dao();
+    let count = prune_oci_run_dirs(&d, 7, &dao).expect("sweep");
+    assert_eq!(count, 1, "only the old run dir is pruned");
+    assert!(!old.exists(), "old run dir must be removed");
+    assert!(fresh.exists(), "fresh run dir must survive");
+
+    let _ = fs::remove_dir_all(&d);
+}
+
+#[test]
+fn oci_sweep_run_retention_one_prunes_yesterday_but_spares_recent_engine_log() {
+    let d = dir();
+    let oci_runs = oci_runs_dir(&d);
+
+    // Fully stale: every mtime older than 25h. With retention_days=1
+    // the cutoff is ~24h, so this dir is eligible.
+    let stale = seed_oci_run_dir(&oci_runs, "stale-run");
+    backdate_tree(&stale, 2);
+
+    // Live-looking: dir tree backdated, but engine.log mtime is now
+    // (simulates a container that has been appending for hours).
+    let live = seed_oci_run_dir(&oci_runs, "live-run");
+    backdate_tree(&live, 2);
+    fs::write(live.join("engine.log"), b"fresh append").unwrap();
+
+    let dao = empty_oci_dao();
+    let count = prune_oci_run_dirs(&d, 1, &dao).expect("sweep");
+    assert_eq!(count, 1, "only the fully-stale dir is pruned");
+    assert!(!stale.exists(), "yesterday's terminal dir must go");
+    assert!(
+        live.exists(),
+        "dir whose engine.log was touched in the last hour must survive"
+    );
+
+    let _ = fs::remove_dir_all(&d);
+}
+
+#[test]
+fn oci_sweep_skips_dir_with_non_terminal_row() {
+    let d = dir();
+    let oci_runs = oci_runs_dir(&d);
+    let active = seed_oci_run_dir(&oci_runs, "active-run");
+    backdate_tree(&active, 31);
+
+    let dao = empty_oci_dao();
+    dao.insert(&sample_oci_row("active-run", OciLifecycleState::Created))
+        .expect("insert");
+
+    let count = prune_oci_run_dirs(&d, 7, &dao).expect("sweep");
+    assert_eq!(count, 0, "non-terminal row must protect the dir");
+    assert!(active.exists(), "in-flight run dir must never be pruned");
+
+    // Flip to terminal and the same dir becomes eligible.
+    dao.update_state("active-run", &OciLifecycleState::Removed)
+        .expect("update");
+    let count = prune_oci_run_dirs(&d, 7, &dao).expect("sweep after terminal");
+    assert_eq!(count, 1, "Removed row no longer protects the dir");
+    assert!(!active.exists(), "terminal run dir must be pruned");
+
+    let _ = fs::remove_dir_all(&d);
+}
+
+#[test]
+fn oci_sweep_huge_window_prunes_nothing() {
+    let d = dir();
+    let oci_runs = oci_runs_dir(&d);
+    let old = seed_oci_run_dir(&oci_runs, "ancient-run");
+    backdate_tree(&old, 31);
+
+    let dao = empty_oci_dao();
+    let count = prune_oci_run_dirs(&d, u64::MAX, &dao).expect("sweep");
+    assert_eq!(count, 0, "window past the epoch prunes nothing");
+    assert!(old.exists());
+
+    let _ = fs::remove_dir_all(&d);
+}
+
+#[test]
+fn oci_sweep_missing_dir_returns_zero() {
+    let d = dir();
+    let dao = empty_oci_dao();
+    let count = prune_oci_run_dirs(&d, 7, &dao).expect("sweep");
+    assert_eq!(count, 0);
+    let _ = fs::remove_dir_all(&d);
+}
+
+#[test]
+fn oci_sweep_ignores_files_and_symlinks() {
+    let d = dir();
+    let oci_runs = oci_runs_dir(&d);
+
+    let notes = oci_runs.join("notes.txt");
+    fs::write(&notes, b"operator notes").unwrap();
+    backdate(&notes, 31);
+
+    let link = oci_runs.join("link-run");
+    std::os::unix::fs::symlink("does-not-exist", &link).unwrap();
+
+    let old = seed_oci_run_dir(&oci_runs, "plain-run");
+    backdate_tree(&old, 31);
+
+    let dao = empty_oci_dao();
+    let count = prune_oci_run_dirs(&d, 7, &dao).expect("sweep");
+    assert_eq!(count, 1, "only the real run dir goes");
+    assert!(notes.exists(), "foreign files are never touched");
+    assert!(
+        link.symlink_metadata().is_ok(),
+        "symlinks are never removed"
+    );
+    assert!(!old.exists());
 
     let _ = fs::remove_dir_all(&d);
 }

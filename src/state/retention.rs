@@ -5,14 +5,17 @@
 //! window plus active state, claims, checkpoints, and corruption
 //! evidence. Also prunes finished-run artifacts (transcripts,
 //! archived results, dry-run previews, stale heartbeats) from
-//! `<state_dir>/runs/`, with a heartbeat-freshness guard that
-//! mirrors the worktree-GC liveness rule so in-flight runs are
-//! never touched.
+//! `<state_dir>/runs/`, and terminal OCI run directories from
+//! `<state_dir>/oci-runs/`, with a freshness guard that mirrors
+//! the worktree-GC liveness rule so in-flight runs are never
+//! touched.
 
 use std::fs;
 use std::path::Path;
+use std::time::SystemTime;
 
 use crate::infra::error::CaduceusResult;
+use crate::state::oci_run::OciRunState;
 
 /// Prune backup and corruption-archive files older than
 /// `retention_days`. Preserves:
@@ -192,4 +195,129 @@ pub fn prune_run_artifacts(state_dir: &Path, retention_days: u64) -> CaduceusRes
     }
 
     Ok(pruned)
+}
+
+/// Prune terminal-run directories from `<state_dir>/oci-runs/`
+/// older than `retention_days`.
+///
+/// Each entry under `oci-runs/` is a per-dispatch throwaway
+/// directory (`<run_id>/` containing `output/`, `git-shadow`,
+/// `engine.log`, `provenance.log`). Eligible for pruning when:
+///
+/// - The entry is a real directory (files and symlinks are skipped).
+/// - The newest mtime in the directory subtree is older than the
+///   1-hour freshness floor (same guard as `prune_run_artifacts`):
+///   a live container appends `engine.log` continuously without
+///   necessarily refreshing the directory's own mtime, so a
+///   dir-only check would incorrectly delete an in-flight run.
+/// - That newest mtime is also older than the retention cutoff.
+/// - There is no non-terminal row in `oci_runs` for the run id
+///   (defense in depth; today terminal status updates the row to
+///   `Removed`, but the sweep must not rely on ordering relative
+///   to every lifecycle transition). Missing rows are treated as
+///   deletable — pre-container abort debris never minted a row.
+///
+/// Returns the number of pruned directories. `Ok(0)` when the
+/// `oci-runs/` directory is missing, or when the retention window
+/// reaches back past the epoch.
+pub fn prune_oci_run_dirs(
+    state_dir: &Path,
+    retention_days: u64,
+    runs: &dyn OciRunState,
+) -> CaduceusResult<u64> {
+    let now = SystemTime::now();
+    // Same huge-window rule as the sibling sweeps: a window
+    // reaching back past the epoch means nothing can be older
+    // than it — prune nothing rather than panicking.
+    let Some(cutoff) = now.checked_sub(std::time::Duration::from_secs(
+        retention_days.saturating_mul(86400),
+    )) else {
+        return Ok(0);
+    };
+    let Some(fresh_floor) = now.checked_sub(std::time::Duration::from_secs(3600)) else {
+        return Ok(0);
+    };
+
+    let oci_runs_dir = state_dir.join("oci-runs");
+    let Ok(entries) = fs::read_dir(&oci_runs_dir) else {
+        return Ok(0);
+    };
+
+    let mut pruned = 0u64;
+
+    for entry in entries.flatten() {
+        let path = entry.path();
+        // `entry.file_type()` stats the link itself (no follow):
+        // a symlink posing as a run dir is never removed.
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if !file_type.is_dir() {
+            continue;
+        }
+        let Some(run_id) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+
+        // Effective mtime is the newest mtime of the directory
+        // and its subtree. An unreadable entry is treated as
+        // fresh (conservative skip) so a permission glitch cannot
+        // delete an in-flight run.
+        let Some(modified) = newest_mtime_in_tree(&path) else {
+            continue;
+        };
+
+        if modified >= fresh_floor {
+            continue;
+        }
+
+        if modified >= cutoff {
+            continue;
+        }
+
+        // Non-terminal-row guard: skip any dir whose run id still
+        // has an active or unresolved lifecycle row.
+        match runs.get(run_id) {
+            Ok(Some(row)) if !row.state.is_terminal() => continue,
+            Ok(_) => {}
+            // A store read failure is conservative: skip this
+            // entry rather than risk deleting an in-flight dir.
+            Err(_) => continue,
+        }
+
+        if fs::remove_dir_all(&path).is_ok() {
+            pruned += 1;
+        }
+    }
+
+    Ok(pruned)
+}
+
+/// Walk `root` (inclusive) and return the newest mtime found.
+///
+/// Uses `symlink_metadata` so symlinks are not followed. Any
+/// unreadable entry causes `None` (caller treats that as fresh
+/// and skips the run dir).
+fn newest_mtime_in_tree(root: &Path) -> Option<SystemTime> {
+    let mut newest: Option<SystemTime> = None;
+    let mut stack = vec![root.to_path_buf()];
+
+    while let Some(path) = stack.pop() {
+        let meta = fs::symlink_metadata(&path).ok()?;
+        let modified = meta.modified().ok()?;
+        newest = Some(match newest {
+            Some(prev) if prev >= modified => prev,
+            _ => modified,
+        });
+
+        if meta.is_dir() {
+            let entries = fs::read_dir(&path).ok()?;
+            for entry in entries {
+                let entry = entry.ok()?;
+                stack.push(entry.path());
+            }
+        }
+    }
+
+    newest
 }
