@@ -15,21 +15,28 @@ mod fixtures;
 
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+#[cfg(target_os = "linux")]
 use std::sync::Arc;
 
 use caduceus::executor::engine_probe;
+#[cfg(target_os = "linux")]
 use caduceus::executor::oci::OciExecutor;
-use caduceus::executor::{Executor, ExecutorSpec};
+#[cfg(target_os = "linux")]
+use caduceus::executor::Executor;
+use caduceus::executor::ExecutorSpec;
 use caduceus::github::issue::IssueKey;
 use caduceus::infra::config::Config;
+#[cfg(target_os = "linux")]
 use caduceus::infra::disk::DiskPressureGuard;
 use caduceus::infra::error::CaduceusError;
+#[cfg(target_os = "linux")]
 use caduceus::readiness::ProbeOptions;
 use fixtures::write_executable_script;
 use serial_test::serial;
 use tempfile::TempDir;
 
 const DIGEST: &str = "0000000000000000000000000000000000000000000000000000000000000000";
+#[cfg(target_os = "linux")]
 const MISSING_PASS_ENV: &str = "CADUCEUS_TEST_MISSING_452";
 
 /// Compliant fake Docker CLI covering both the readiness gate and
@@ -85,6 +92,7 @@ fn test_spec(cfg: &Config, run_id: &str) -> ExecutorSpec {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn oci_runs_count(state_dir: &Path) -> usize {
     let oci_runs = state_dir.join("oci-runs");
     match std::fs::read_dir(&oci_runs) {
@@ -93,6 +101,7 @@ fn oci_runs_count(state_dir: &Path) -> usize {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn cgroup_fixture(root: &Path) -> PathBuf {
     let cgroup_root = root.join("cgroup");
     std::fs::create_dir_all(&cgroup_root).expect("create cgroup root");

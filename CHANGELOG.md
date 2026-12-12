@@ -18,6 +18,11 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/).
   removes the just-created run dir, so pre-container aborts leave no
   debris. Closes #452.
 
+### Security
+
+- **`serde_json` bumped to 1.0.157** for RUSTSEC-2026-0650 / 0649 /
+  0659.
+
 ## [2.2.0] - 2026-12-06
 
 ### Added
