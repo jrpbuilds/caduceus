@@ -155,6 +155,10 @@ name = "oci_env_file_test"
 path = "tests/executor/oci_env_file_test.rs"
 
 [[test]]
+name = "oci_run_dir_cleanup_test"
+path = "tests/executor/oci_run_dir_cleanup_test.rs"
+
+[[test]]
 name = "oci_label_test"
 path = "tests/executor/oci_label_test.rs"
 

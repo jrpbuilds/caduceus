@@ -101,32 +101,26 @@ impl Executor for OciExecutor {
             let runtime =
                 engine_probe::probe_runtime_facts_with_daemon_id(&self.cfg, spec, &daemon_id)
                     .await?;
-
-            // 4. Resolve the closed typed spec. All host-path,
-            //    identity, and mount decisions happen here; the
-            //    renderer invents nothing.
-            let resolved = sandbox_spec::resolve(self.cfg.sandbox(), &runtime, spec)?;
-
-            // 5. Open the state database.
-            let db_path = self.cfg.state_dir.join(store::DB_FILENAME);
-            let conn = store::open(&db_path)?;
-            let dao = OciRunDao::new(conn);
-
-            // 6. Write the assembled environment (canonical + compat +
-            //    resolved `pass_env` from `spec.environment`) to the
-            //    daemon-private, randomly named, mode-0600 env file
-            //    under `state_dir/oci-runs/<run_id>`. Its
-            //    path is the ONLY env surface that reaches argv: the
-            //    renderer emits one `--env-file` token and zero `-e`
-            //    tokens. A creation failure fails the run pre-create —
-            //    there is no `-e` fallback (design D4). The
-            //    lifecycle owns the deletion guard and drops it
-            //    immediately after `create` returns.
-            let engine = self.cfg.sandbox().engine;
             let run_dir = runtime.state_dir.join("oci-runs").join(&runtime.run_id);
-            let env_map: BTreeMap<String, String> =
-                resolved.environment().iter().cloned().collect();
-            let env_file = oci_env_file::OciEnvFile::create(&run_dir, &env_map)?;
+
+            // 4–6. Pre-container setup: resolve the closed typed
+            //    spec (pass_env validation lives here), open the
+            //    state database, and write the assembled
+            //    environment to the daemon-private env file. Any
+            //    failure here removes the freshly created run dir
+            //    so an aborted dispatch leaves zero trace. The
+            //    lifecycle call (step 8) stays outside this
+            //    cleanup so a container-create failure keeps
+            //    provenance evidence for the retention sweep.
+            let (resolved, dao, env_file) =
+                match prepare_pre_container(&self.cfg, &runtime, spec, &run_dir) {
+                    Ok(v) => v,
+                    Err(err) => {
+                        let _ = std::fs::remove_dir_all(&run_dir);
+                        return Err(err);
+                    }
+                };
+            let engine = self.cfg.sandbox().engine;
             let argv = sandbox_renderer::render_with_env_files(
                 &resolved,
                 engine,
@@ -180,6 +174,44 @@ impl Executor for OciExecutor {
             })
         })
     }
+}
+
+/// Resolve the sandbox spec, open the OCI run DAO, and create the
+/// env file. Separated from [`OciExecutor::run`] so the caller can
+/// remove the run dir on any error raised before the container
+/// lifecycle starts.
+fn prepare_pre_container(
+    cfg: &Config,
+    runtime: &sandbox_spec::RuntimeFacts,
+    spec: &ExecutorSpec,
+    run_dir: &std::path::Path,
+) -> CaduceusResult<(
+    sandbox_spec::SandboxSpec,
+    OciRunDao,
+    oci_env_file::OciEnvFile,
+)> {
+    // 4. Resolve the closed typed spec. All host-path, identity,
+    //    and mount decisions happen here; the renderer invents
+    //    nothing. Missing `pass_env` names fail closed here.
+    let resolved = sandbox_spec::resolve(cfg.sandbox(), runtime, spec)?;
+
+    // 5. Open the state database.
+    let db_path = cfg.state_dir.join(store::DB_FILENAME);
+    let conn = store::open(&db_path)?;
+    let dao = OciRunDao::new(conn);
+
+    // 6. Write the assembled environment (canonical + compat +
+    //    resolved `pass_env` from `spec.environment`) to the
+    //    daemon-private, randomly named, mode-0600 env file
+    //    under `state_dir/oci-runs/<run_id>`. Its path is the
+    //    ONLY env surface that reaches argv: the renderer emits
+    //    one `--env-file` token and zero `-e` tokens. A creation
+    //    failure fails the run pre-create — there is no `-e`
+    //    fallback (design D4). The lifecycle owns the deletion
+    //    guard and drops it immediately after `create` returns.
+    let env_map: BTreeMap<String, String> = resolved.environment().iter().cloned().collect();
+    let env_file = oci_env_file::OciEnvFile::create(run_dir, &env_map)?;
+    Ok((resolved, dao, env_file))
 }
 
 fn sha256_of(input: &str) -> String {

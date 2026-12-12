@@ -537,6 +537,44 @@ async fn run_artifact_retention_sweep_on_tick() {
 }
 
 #[tokio::test]
+async fn oci_run_dir_retention_sweep_on_tick() {
+    let base = tempfile::Builder::new()
+        .prefix("caduceus-tick-oci-runs-retention-")
+        .tempdir_in(std::env::current_dir().unwrap())
+        .expect("base");
+    let state_dir = base.path().join("state");
+    let oci_runs = state_dir.join("oci-runs");
+
+    let cfg = tick_config(base.path(), vec!["owner/r".to_string()], None, None);
+    // Default run_retention_days is 30; backdate past it.
+    let old_dir = oci_runs.join("old-run");
+    std::fs::create_dir_all(old_dir.join("output")).expect("mkdir old run");
+    let old_log = old_dir.join("engine.log");
+    std::fs::write(&old_log, b"old engine log").expect("write old engine.log");
+    backdate_to_older_than(&old_log, 31);
+    backdate_to_older_than(&old_dir.join("output"), 31);
+    backdate_to_older_than(&old_dir, 31);
+
+    let fresh_dir = oci_runs.join("fresh-run");
+    std::fs::create_dir_all(fresh_dir.join("output")).expect("mkdir fresh run");
+    std::fs::write(fresh_dir.join("engine.log"), b"fresh engine log")
+        .expect("write fresh engine.log");
+
+    let server = MockServer::start().await;
+    let outcome = run_tick(cfg, &server).await.expect("tick");
+
+    assert_eq!(outcome, TickOutcome::IdleEmpty);
+    assert!(
+        !old_dir.exists(),
+        "old oci-runs dir must be pruned by the tick"
+    );
+    assert!(
+        fresh_dir.exists(),
+        "fresh oci-runs dir must survive the sweep"
+    );
+}
+
+#[tokio::test]
 async fn auto_gc_disabled_leaves_stale_worktree_intact() {
     let base = tempfile::Builder::new()
         .prefix("caduceus-tick-test-")

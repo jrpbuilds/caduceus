@@ -12,9 +12,9 @@
 //! - [`store`] — the v1.0 SQLite StateStore.
 //! - [`migrate`] — `caduceus migrate-state` (JSON import).
 //! - [`migrate_to_sqlite`] — `caduceus migrate-state --to-sqlite`.
-//! - [`retention`] — backup, corruption-archive, and finished-run
-//!   artifact pruning, driven by `run_retention_days` on the tick
-//!   cadence.
+//! - [`retention`] — backup, corruption-archive, finished-run
+//!   artifact, and terminal OCI run-dir pruning, driven by
+//!   `run_retention_days` on the tick cadence.
 
 pub mod checkpoints;
 pub mod meta;
