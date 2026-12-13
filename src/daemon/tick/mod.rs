@@ -223,7 +223,13 @@ pub async fn run_with_config(
         Arc::clone(&pool),
         disk,
     );
-    tick(cfg, services, pool, cancellation).await
+    let outcome = tick(cfg, services, pool, cancellation).await;
+    // Coalesce every in-tick cache put into one atomic rewrite.
+    // Drop also flushes; an explicit call surfaces I/O errors.
+    if let Err(err) = client.cache().flush() {
+        tracing::warn!(error = %err, "http cache flush failed");
+    }
+    outcome
 }
 
 /// The canonical per-tick controller. Takes ownership of the

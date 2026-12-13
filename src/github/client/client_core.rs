@@ -246,6 +246,7 @@ impl Client {
                             body: body.clone(),
                             final_url: current.to_string(),
                             link,
+                            accessed_at: 0,
                         };
                         self.cache.put(key.clone(), entry)?;
                     }

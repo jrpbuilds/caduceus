@@ -21,6 +21,15 @@ pub const CONNECT_TIMEOUT_SECONDS: u64 = 10;
 pub const MAX_BODY_BYTES: usize = 10 * 1024 * 1024;
 /// Filename of the persistent HTTP cache under `state_dir/cache/`.
 pub const HTTP_CACHE_FILENAME: &str = "http.json";
+/// Soft ceiling on the number of conditional-cache entries. LRU
+/// eviction fires when inserts would exceed this count.
+pub const HTTP_CACHE_MAX_ENTRIES: usize = 512;
+/// Soft ceiling on estimated on-disk JSON weight for
+/// `<state_dir>/cache/http.json`. Bodies are stored as base64
+/// (~1.37× raw length); `entry_weight` charges that encoded size so
+/// the ceiling tracks what `ls -lh` reports and per-tick open/parse
+/// stays cheap.
+pub const HTTP_CACHE_MAX_BYTES: usize = 32 * 1024 * 1024;
 
 pub(crate) const BODY_TOO_LARGE_SENTINEL: &str = "caduceus::github::body_too_large";
 

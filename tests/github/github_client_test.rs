@@ -301,6 +301,9 @@ async fn first_request_stores_etag_and_second_client_returns_cached_body_on_304(
     assert_eq!(response_a.status, 200);
     assert!(!response_a.from_cache);
     assert_eq!(response_a.body_text().unwrap(), "[{\"number\":1}]");
+    // Puts are coalesced until flush/drop; release the first client
+    // so the on-disk snapshot is visible to the next open.
+    drop(client_a);
 
     // Second client (fresh in-memory state, but same on-disk cache)
     // sends If-None-Match and receives 304.
