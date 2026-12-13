@@ -1002,7 +1002,10 @@ def _register_caduceus_cli(subparser: Any) -> None:
     logs.add_argument(
         "--follow",
         action="store_true",
-        help="Stream new lines as they arrive (processor.log or --run); Ctrl-C stops.",
+        help=(
+            "Stream new lines as they arrive (processor.log or --run); "
+            "reopens the live path after size rotation; Ctrl-C stops."
+        ),
     )
     logs.add_argument(
         "--tail",
@@ -2139,6 +2142,24 @@ def _cli_logs(
     )
 
 
+def _same_log_inode(path: Path, handle) -> bool:
+    """Return True when *path* and *handle* name the same inode.
+
+    Used by ``--follow`` to detect rename-based ``processor.log``
+    rotation: the held fd stays on the archived inode while the live
+    path is a new file. Non-Unix platforms have no inode identity, so
+    this always returns True there (follow stays on the open fd).
+    """
+    try:
+        path_stat = path.stat()
+        fd_stat = os.fstat(handle.fileno())
+    except OSError:
+        return False
+    if not hasattr(path_stat, "st_ino") or not hasattr(fd_stat, "st_ino"):
+        return True
+    return path_stat.st_dev == fd_stat.st_dev and path_stat.st_ino == fd_stat.st_ino
+
+
 def _emit_stream(
     path: Path,
     *,
@@ -2151,11 +2172,14 @@ def _emit_stream(
 
     *tail* is the number of trailing lines to seed the output with
     (``0`` = the whole file). With *follow* the file is streamed until
-    the operator interrupts with Ctrl-C, which exits 0. Every line
-    passes through :func:`_redact` so a credential that leaked into a
-    worker's stderr never reaches chat output.
+    the operator interrupts with Ctrl-C, which exits 0. When the live
+    path's inode diverges from the held fd (rename-based size
+    rotation), follow reopens the live path and continues streaming.
+    Every line passes through :func:`_redact` so a credential that
+    leaked into a worker's stderr never reaches chat output.
     """
-    with path.open("r", encoding="utf-8", errors="replace") as handle:
+    handle = path.open("r", encoding="utf-8", errors="replace")
+    try:
         seed = handle.readlines()
         if tail > 0:
             seed = seed[-tail:]
@@ -2168,15 +2192,31 @@ def _emit_stream(
         try:
             while True:
                 chunk = handle.read()
-                if not chunk:
-                    time.sleep(LOGS_FOLLOW_POLL_SECONDS)
+                if chunk:
+                    for line in chunk.splitlines():
+                        print(_redact(line))
+                    sys.stdout.flush()
                     continue
-                for line in chunk.splitlines():
-                    print(_redact(line))
-                sys.stdout.flush()
+                # Empty read: either idle, or the live path was renamed
+                # away (size rotation). Reopen without sleeping so the
+                # first post-rotation lines are not delayed a poll.
+                if not _same_log_inode(path, handle):
+                    try:
+                        reopened = path.open(
+                            "r", encoding="utf-8", errors="replace"
+                        )
+                    except OSError:
+                        time.sleep(LOGS_FOLLOW_POLL_SECONDS)
+                        continue
+                    handle.close()
+                    handle = reopened
+                    continue
+                time.sleep(LOGS_FOLLOW_POLL_SECONDS)
         except KeyboardInterrupt:
             print()
             return 0
+    finally:
+        handle.close()
 
 
 def _print_log_lines(
