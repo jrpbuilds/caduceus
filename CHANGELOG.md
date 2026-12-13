@@ -6,6 +6,8 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/).
 
 ## [Unreleased]
 
+## [2.3.0] - 2026-12-13
+
 ### Added
 
 - **`caduceus review reset|reprocess|remove`.** Terminal review recovery
@@ -49,6 +51,11 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/).
   logs` still reads only the live file; older lines are
   `processor.log.N`. Persistent PR-list 404 spam was already
   circuit-gated (#455). Closes #454.
+- **HTTP conditional cache is bounded.** `<state_dir>/cache/http.json`
+  caps at 512 entries / 32 MiB with LRU eviction; puts coalesce until
+  flush (tick end + Drop); oversized legacy caches self-heal on open
+  without operator action. Conditional GET / 304 reuse is unchanged.
+  Closes #453.
 - **`oci-runs/` no longer accumulates forever.** The tick's retention
   pass now prunes `<state_dir>/oci-runs/<run_id>/` directories older
   than `run_retention_days` (same window as `runs/` transcripts and
@@ -868,7 +875,8 @@ authentication, JSON state, dry runs, investigation tickets, and Hermes Agent.
 
 - Did not publish a security contact or disclosure policy.
 
-[Unreleased]: https://github.com/jrpbuilds/caduceus/compare/v2.2.0...HEAD
+[Unreleased]: https://github.com/jrpbuilds/caduceus/compare/v2.3.0...HEAD
+[2.3.0]: https://github.com/jrpbuilds/caduceus/releases/tag/v2.3.0
 [2.2.0]: https://github.com/jrpbuilds/caduceus/releases/tag/v2.2.0
 [2.1.0]: https://github.com/jrpbuilds/caduceus/compare/v2.0.0...v2.1.0
 [2.0.0]: https://github.com/jrpbuilds/caduceus/releases/tag/v2.0.0
