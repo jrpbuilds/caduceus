@@ -325,6 +325,78 @@ def test_logs_follow_seeds_then_streams_appended_lines(
     assert captured.out.endswith("appended\n\n")
 
 
+def test_logs_follow_reopens_after_rename_rotation(
+    adapter,
+    fake_ctx: FakePluginContext,
+    state_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture,
+) -> None:
+    """``--follow`` keeps streaming after a rename-based size rotation.
+
+    Mirrors the daemon's ``processor.log`` → ``processor.log.1`` rotate:
+    the held fd would otherwise stay on the archive inode and freeze.
+    The first idle poll renames and seeds a new live file; the loop must
+    reopen the live path and print the post-rotation line before Ctrl-C.
+    """
+    log = state_dir / "processor.log"
+    log.write_text("before 1\nbefore 2\n", encoding="utf-8")
+    polls = {"count": 0}
+
+    def fake_sleep(seconds: float) -> None:
+        polls["count"] += 1
+        if polls["count"] == 1:
+            log.rename(state_dir / "processor.log.1")
+            log.write_text("after rotation\n", encoding="utf-8")
+            return
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(adapter.time, "sleep", fake_sleep)
+    rc = _run_logs(adapter, fake_ctx, "--follow", "--tail", "2")
+    captured = capsys.readouterr()
+    assert rc == 0
+    lines = captured.out.splitlines()
+    assert lines[:2] == ["before 1", "before 2"]
+    assert "after rotation" in lines
+    assert (state_dir / "processor.log.1").is_file()
+
+
+def test_logs_follow_retries_when_live_path_missing(
+    adapter,
+    fake_ctx: FakePluginContext,
+    state_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture,
+) -> None:
+    """``--follow`` retries reopen when the live path is briefly missing.
+
+    Covers the rename-before-recreate window: the first idle poll removes
+    the live path (inode diverge + ``OSError`` on reopen), the next poll
+    recreates it with content, and the loop must stream that line.
+    """
+    log = state_dir / "processor.log"
+    log.write_text("seed\n", encoding="utf-8")
+    polls = {"count": 0}
+
+    def fake_sleep(seconds: float) -> None:
+        polls["count"] += 1
+        if polls["count"] == 1:
+            log.unlink()
+            return
+        if polls["count"] == 2:
+            log.write_text("reappeared\n", encoding="utf-8")
+            return
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(adapter.time, "sleep", fake_sleep)
+    rc = _run_logs(adapter, fake_ctx, "--follow", "--tail", "1")
+    captured = capsys.readouterr()
+    assert rc == 0
+    lines = captured.out.splitlines()
+    assert lines[0] == "seed"
+    assert "reappeared" in lines
+
+
 def test_logs_derives_the_state_dir_from_hermes_home(
     adapter,
     fake_ctx: FakePluginContext,

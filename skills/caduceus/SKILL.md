@@ -83,10 +83,11 @@ When triggered, this skill should:
    heartbeat envelope sits at `<state_dir>/runs/<run_id>.heartbeat`.
    `hermes caduceus logs` reads the live `processor.log` only; older
    lines after a size rotation are `processor.log.1`, `processor.log.2`,
-   and so on. One daemon should own a given `log_path`.
-   `hermes caduceus logs` is the operator-facing way to read the live
-   log and a run transcript without knowing those paths (see the
-   troubleshooting step above).
+   and so on. `--follow` reopens the live path across size rotation so
+   streaming does not freeze on the archived inode. One daemon should
+   own a given `log_path`. `hermes caduceus logs` is the operator-facing
+   way to read the live log and a run transcript without knowing those
+   paths (see the troubleshooting step above).
 
 - Status / queue / “why isn’t issue #N claimed?”
 - Configure watched repos, OCI sandbox, or Auto Review

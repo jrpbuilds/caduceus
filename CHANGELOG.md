@@ -32,6 +32,10 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/).
 
 ### Fixed
 
+- **`hermes caduceus logs --follow` survives `processor.log`
+  rotation.** Follow reopens the live path when its inode diverges
+  from the held fd after a rename-based size rotate, so streaming no
+  longer freezes on the archived inode. Closes #469.
 - **`processor.log` rotates and idle review-skip noise dropped to
   DEBUG.** The file layer now size-rotates the live log (default
   10 MiB, 5 numbered archives; `log_max_bytes: 0` or
