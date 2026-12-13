@@ -1004,7 +1004,8 @@ def _register_caduceus_cli(subparser: Any) -> None:
         action="store_true",
         help=(
             "Stream new lines as they arrive (processor.log or --run); "
-            "reopens the live path after size rotation; Ctrl-C stops."
+            "reopens the newest live path after rename rotation "
+            "(lines rotated between polls may be skipped); Ctrl-C stops."
         ),
     )
     logs.add_argument(
@@ -2147,16 +2148,15 @@ def _same_log_inode(path: Path, handle) -> bool:
 
     Used by ``--follow`` to detect rename-based ``processor.log``
     rotation: the held fd stays on the archived inode while the live
-    path is a new file. Non-Unix platforms have no inode identity, so
-    this always returns True there (follow stays on the open fd).
+    path is a new file. When the platform does not expose usable inode
+    identity (``st_ino``/``st_dev`` both zero), path and handle compare
+    equal so follow stays on the open fd.
     """
     try:
         path_stat = path.stat()
         fd_stat = os.fstat(handle.fileno())
     except OSError:
         return False
-    if not hasattr(path_stat, "st_ino") or not hasattr(fd_stat, "st_ino"):
-        return True
     return path_stat.st_dev == fd_stat.st_dev and path_stat.st_ino == fd_stat.st_ino
 
 
@@ -2174,9 +2174,11 @@ def _emit_stream(
     (``0`` = the whole file). With *follow* the file is streamed until
     the operator interrupts with Ctrl-C, which exits 0. When the live
     path's inode diverges from the held fd (rename-based size
-    rotation), follow reopens the live path and continues streaming.
-    Every line passes through :func:`_redact` so a credential that
-    leaked into a worker's stderr never reaches chat output.
+    rotation), follow reopens the newest live path and continues
+    streaming; lines rotated out between polls can be skipped, and
+    truncation-style rotation is not detected (the daemon rotates by
+    rename). Every line passes through :func:`_redact` so a credential
+    that leaked into a worker's stderr never reaches chat output.
     """
     handle = path.open("r", encoding="utf-8", errors="replace")
     try:
