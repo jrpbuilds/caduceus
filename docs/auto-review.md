@@ -280,12 +280,15 @@ catalogued in the architecture doc.
 Use the review CLI to inspect live state:
 
 ```bash
-caduceus review status [<owner/repo>] [--json]
-caduceus review list [--json]
+caduceus review                              # list (default)
+caduceus review list [<owner/repo>] [--json]
 caduceus review show <owner/repo> <pr> [--json]
+caduceus review reset <owner/repo> <pr> [--dry-run] [--json]
+caduceus review reprocess <owner/repo> <pr> [--dry-run] [--json]
+caduceus review remove <owner/repo> <pr> [--dry-run] [--force] [--json]
 ```
 
-See [docs/cli.md](cli.md) for the full per-row field list and the `review/1.0`
+See [docs/cli.md](cli.md) for the full per-row field list and the `review/1.1`
 JSON envelope.
 
 ## Troubleshooting
@@ -304,7 +307,7 @@ Checklist:
 
 1. Is `auto_review.enabled: true` present in the config?
 2. Does `caduceus doctor` report `READY` or `UNAVAILABLE`?
-3. Does `caduceus review status` show queued or in-progress entries?
+3. Does `caduceus review` / `review list` show queued or in-progress entries?
 4. Are PRs open, non-draft (or `draft_pull_requests: true` set), and not forks
    (or listed in `allow_fork_prs`)?
 5. With the default CI gate: are checks green (or absent)? Look for

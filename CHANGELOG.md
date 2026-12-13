@@ -6,6 +6,30 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- **`caduceus review reset|reprocess|remove`.** Terminal review recovery
+  matches the issue-queue lifecycle on both JSON and SQLite backends:
+  same-generation reset (publication preserved), generation-bumping
+  reprocess (publication re-armed atomically), and remove (queue entry
+  + `ReviewState` dropped; history retained). Dry-run is lockless;
+  live reset/remove take `daemon.lock`; active claim files are never
+  relaxable. Bare `caduceus review` and `caduceus queue` now default
+  to list. Closes #465.
+
+### Changed
+
+- **Review CLI envelope is `review/1.1`.** `review list` folds the
+  former `status` phase counts into the human header and the JSON
+  `counts` payload; mutation outcomes join the envelope family.
+
+### Removed
+
+- **`caduceus review status`.** Aggregate counts live on `review` /
+  `review list` (optional `owner/repo` filter on `list` preserves the
+  old status scoping). Scripts that called `review status` should
+  switch to `review list` / `review list OWNER/REPO`.
+
 ### Fixed
 
 - **`processor.log` rotates and idle review-skip noise dropped to

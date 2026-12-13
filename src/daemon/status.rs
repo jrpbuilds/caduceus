@@ -195,7 +195,7 @@ const HEARTBEAT_STALE_SECONDS: i64 = 90;
 ///
 /// `state_backend` mirrors `Config.state_backend` (`"sqlite"`
 /// or `"json"`) so review phase counts load from the same
-/// store the daemon / `caduceus review status` use.
+/// store the daemon / `caduceus review` list path use.
 pub fn build_report(
     state_dir: &Path,
     state_backend: &str,

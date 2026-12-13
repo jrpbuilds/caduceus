@@ -118,8 +118,8 @@ exits 0 — it does **not** run a tick.
 ## Workflow
 
 1. **Status:** `/caduceus-status` or `caduceus status` / `status --json`.
-2. **What’s happening:** `caduceus queue show`,
-   `caduceus review status|list|show`; errors via
+2. **What’s happening:** `caduceus queue` / `queue show`,
+   `caduceus review` / `review list|show`; errors via
    `hermes caduceus logs` or `<state_dir>/processor.log`.
 3. **Configure:** `caduceus:` in `~/.hermes/config.yaml` (or
    `$CADUCEUS_CONFIG` / `~/.config/caduceus/config.yaml`). Confirm each
@@ -134,7 +134,9 @@ exits 0 — it does **not** run a tick.
    `queue reset` / `reprocess` / `remove` with `--dry-run` first.
    **Never edit state files.**
 6. **Stuck review:** `caduceus review show OWNER/REPO PR` — check
-   phase, verdict, publication state, last error.
+   phase, verdict, publication state, last error. Recover with
+   `review reset` / `reprocess` / `remove` (`--dry-run` first).
+   **Never edit state files.**
 7. **Dry-run:** `CADUCEUS_DRY_RUN=1` or `dry_run: true` — no
    commit/push/comment/PR/label/close; writes
    `<state_dir>/runs/<run_id>.dry-run.md`.
@@ -192,8 +194,8 @@ caduceus run
 caduceus status [--json]
 caduceus doctor [--json] [--skip-canary] ...
 caduceus worktree-gc [--older-than-days N] [--dry-run]
-caduceus queue show|reset|reprocess|remove ...
-caduceus review status|list|show ...
+caduceus queue [show|reset|reprocess|remove] ...
+caduceus review [list|show|reset|reprocess|remove] ...
 caduceus migrate-state --from <path>|--to-sqlite [--dry-run]
 caduceus setup [--dry-run]
 ```

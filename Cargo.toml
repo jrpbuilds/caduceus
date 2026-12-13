@@ -528,6 +528,10 @@ name = "review_cli_test"
 path = "tests/cli/review_cli_test.rs"
 
 [[test]]
+name = "review_mutations_test"
+path = "tests/cli/review_mutations_test.rs"
+
+[[test]]
 name = "run_logging_test"
 path = "tests/cli/run_logging_test.rs"
 
