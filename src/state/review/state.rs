@@ -969,28 +969,33 @@ impl ReviewStore {
             }
             refuse_active_claim(store, &key, "reprocess")?;
 
-            let previous_generation = entry.review_generation;
             let state_key = review_state_key(repo, pr);
-            let new_generation = match states.states.get_mut(&state_key) {
+            let state_gen = states
+                .states
+                .get(&state_key)
+                .map(|s| s.review_generation)
+                .unwrap_or(0);
+            // Defensive: bump from the max of entry and state
+            // generations so a drifted store cannot regress the entry
+            // generation (and so dry-run prediction that uses the same
+            // max always matches live).
+            let previous_generation = entry.review_generation.max(state_gen);
+            let new_generation = previous_generation.saturating_add(1);
+            match states.states.get_mut(&state_key) {
                 Some(existing_state) => {
-                    let generation = existing_state.review_generation.saturating_add(1);
-                    existing_state.review_generation = generation;
+                    existing_state.review_generation = new_generation;
                     existing_state.publication_state = crate::review::PublicationState::Pending;
                     existing_state.publication_attempt_count = 0;
                     existing_state.next_publish_at = None;
                     existing_state.last_publish_error = None;
-                    generation
                 }
                 None => {
-                    // No sidecar yet: still bump the queue entry and
-                    // create a fresh Pending state row so generation
-                    // stays aligned across both stores.
-                    let generation = previous_generation.saturating_add(1);
+                    // No sidecar yet: create a fresh Pending state row
+                    // so generation stays aligned across both stores.
                     let mut fresh =
-                        ReviewState::new(entry.target.repository.clone(), pr, generation);
+                        ReviewState::new(entry.target.repository.clone(), pr, new_generation);
                     fresh.publication_state = crate::review::PublicationState::Pending;
                     states.states.insert(state_key, fresh);
-                    generation
                 }
             };
 

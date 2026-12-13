@@ -16,7 +16,7 @@ caduceus queue reset <owner/repo#n> [--dry-run] [--json]
 caduceus queue reprocess <owner/repo#n> [--dry-run] [--json]
 caduceus queue remove <owner/repo#n> [--dry-run] [--force] [--json]
 caduceus review                             # list (default)
-caduceus review list [--json]
+caduceus review list [<owner/repo>] [--json]
 caduceus review show <owner/repo> <pr> [--json]
 caduceus review reset <owner/repo> <pr> [--dry-run] [--json]
 caduceus review reprocess <owner/repo> <pr> [--dry-run] [--json]
@@ -128,23 +128,24 @@ documented behaviour, not a bug (remove the label first to keep the issue out of
 the queue). The live path takes the daemon lock; `--dry-run` mirrors the same
 guards read-only.
 
-## review / review list [--json]
+## review / review list [<owner/repo>] [--json]
 
 Bare `caduceus review` is an alias for `review list`. List every review queue
 entry as a table (key, phase, attempts, generation, verdict, publication,
 run id) with aggregate phase counts (queued, in_progress, done, failed,
 skipped, needs_attention) in the header — the former `review status` surface.
-Read-only: the daemon lock is never taken and state is never written.
-`--json` emits the `review/1.1` envelope with `counts` and the full per-row
-field set — repo, PR, base SHA, head SHA, merge base, review state, run id,
-review generation, execution attempts, execution status, verdict, last error,
-reviewed-at, publication state, publication attempt count, next publication
-attempt, last publish error. `execution status` is a derived presentation field
-(parsed from the latest same-generation history row's durable
-`ReviewResult.status`), not a stored column; `verdict` holds the outcome. An
-empty queue still prints the counts header plus `review queue: no entries`. On
-a corrupt review store the JSON path emits
-`diagnostic: "corrupt_review_state"` with a non-zero exit.
+An optional `owner/repo` filter scopes both the rows and the counts (same
+case-insensitive match the old `status` filter used). Read-only: the daemon
+lock is never taken and state is never written. `--json` emits the
+`review/1.1` envelope with `counts` and the full per-row field set — repo, PR,
+base SHA, head SHA, merge base, review state, run id, review generation,
+execution attempts, execution status, verdict, last error, reviewed-at,
+publication state, publication attempt count, next publication attempt, last
+publish error. `execution status` is a derived presentation field (parsed from
+the latest same-generation history row's durable `ReviewResult.status`), not a
+stored column; `verdict` holds the outcome. An empty queue still prints the
+counts header plus `review queue: no entries`. On a corrupt review store the
+JSON path emits `diagnostic: "corrupt_review_state"` with a non-zero exit.
 
 ## review show <owner/repo> <pr> [--json]
 

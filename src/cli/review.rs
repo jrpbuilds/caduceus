@@ -38,6 +38,8 @@ const REVIEW_CLI_SCHEMA_VERSION: &str = "review/1.1";
 pub enum ReviewAction {
     /// List every review queue entry (aggregate phase counts in the header).
     List {
+        /// Optional `owner/repo` filter (scopes rows and phase counts).
+        repo: Option<String>,
         /// Print machine-readable JSON instead of the human summary.
         #[arg(long, default_value_t = false)]
         json: bool,
@@ -150,8 +152,8 @@ struct HistorySummary {
 pub fn run(action: Option<ReviewAction>) -> CaduceusResult<()> {
     let config = super::resolve_queue_config()?;
     match action {
-        None => run_review_list(&config, false),
-        Some(ReviewAction::List { json }) => run_review_list(&config, json),
+        None => run_review_list(&config, None, false),
+        Some(ReviewAction::List { repo, json }) => run_review_list(&config, repo.as_deref(), json),
         Some(ReviewAction::Show { repo, pr, json }) => run_review_show(&config, &repo, pr, json),
         Some(ReviewAction::Reset {
             repo,
@@ -194,13 +196,25 @@ fn phase_counts(entries: &[&ReviewQueueEntry]) -> BTreeMap<String, u64> {
     counts
 }
 
-/// `caduceus review` / `caduceus review list [--json]` — every review
-/// queue entry as a table, with aggregate phase counts in the header
-/// (folded from the former `review status` surface).
-fn run_review_list(config: &Config, json: bool) -> CaduceusResult<()> {
+/// `caduceus review` / `caduceus review list [<owner/repo>] [--json]` —
+/// every review queue entry as a table, with aggregate phase counts in
+/// the header (folded from the former `review status` surface). An
+/// optional `owner/repo` scopes both the rows and the counts.
+fn run_review_list(config: &Config, repo_filter: Option<&str>, json: bool) -> CaduceusResult<()> {
     let store = open_store(config, json)?;
     let queue = store.review_queue_snapshot()?;
-    let entries: Vec<&ReviewQueueEntry> = queue.entries.values().collect();
+    let filter = match repo_filter {
+        Some(text) => Some(parse_repo(text)?),
+        None => None,
+    };
+    let entries: Vec<&ReviewQueueEntry> = queue
+        .entries
+        .values()
+        .filter(|entry| match &filter {
+            Some(repo) => entry_matches_repo(entry, repo),
+            None => true,
+        })
+        .collect();
     let counts = phase_counts(&entries);
     let rows = rows_for(&store, &entries)?;
     if json {
@@ -210,10 +224,7 @@ fn run_review_list(config: &Config, json: bool) -> CaduceusResult<()> {
         )?;
         return Ok(());
     }
-    println!(
-        "{}",
-        render_list_human(config, &counts, &queue.entries, &rows)
-    );
+    println!("{}", render_list_human(config, &counts, &entries, &rows));
     Ok(())
 }
 
@@ -227,24 +238,12 @@ fn run_review_show(config: &Config, repo_text: &str, pr: u64, json: bool) -> Cad
     let entry = queue
         .entries
         .values()
-        .find(|entry| {
-            entry.target.pull_request == pr
-                && entry
-                    .target
-                    .repository
-                    .owner
-                    .eq_ignore_ascii_case(&repo.owner)
-                && entry
-                    .target
-                    .repository
-                    .repo
-                    .eq_ignore_ascii_case(&repo.repo)
-        })
+        .find(|entry| entry_matches_repo_pr(entry, &repo, pr))
         .cloned();
     let Some(entry) = entry else {
         let err = CaduceusError::Queue {
             context: "review show",
-            stderr: format!("no entry for {}#{pr}", repo.full_name()),
+            stderr: format!("no entry for {}#{pr}", canonical_repo(&repo)),
         };
         if json {
             print_review_json_with_diagnostic(
@@ -345,7 +344,6 @@ fn run_review_reprocess(
     let store = open_store(config, json)?;
     let queue = store.review_queue_snapshot()?;
     let entry = find_unique_entry(&queue, &repo, pr, "reprocess")?;
-    let previous_generation = entry.review_generation;
     if entry.phase.is_active() {
         return Err(CaduceusError::Queue {
             context: "reprocess",
@@ -357,6 +355,15 @@ fn run_review_reprocess(
         });
     }
     refuse_claim_for_entry(&store, entry, "reprocess")?;
+    // Dry-run prediction must match the live store rule: bump from the
+    // max of entry and ReviewState generations so a drifted store cannot
+    // make dry-run and live disagree.
+    let state_gen = store
+        .review_state(&repo, pr)?
+        .map(|s| s.review_generation)
+        .unwrap_or(0);
+    let previous_generation = entry.review_generation.max(state_gen);
+    let predicted_new = previous_generation.saturating_add(1);
     if dry_run {
         if json {
             print_review_json(
@@ -366,7 +373,7 @@ fn run_review_reprocess(
                     "dry_run": true,
                     "key": review_queue_display_key(entry),
                     "previous_generation": previous_generation,
-                    "new_generation": previous_generation.saturating_add(1),
+                    "new_generation": predicted_new,
                 }),
             )?;
             return Ok(());
@@ -375,7 +382,7 @@ fn run_review_reprocess(
             "reprocess {}: current generation={}, would set generation={}",
             review_queue_display_key(entry),
             previous_generation,
-            previous_generation.saturating_add(1),
+            predicted_new,
         );
         return Ok(());
     }
@@ -715,18 +722,21 @@ fn parse_repo(text: &str) -> CaduceusResult<RepositoryId> {
     })
 }
 
-fn entry_matches_repo_pr(entry: &ReviewQueueEntry, repo: &RepositoryId, pr: u64) -> bool {
-    entry.target.pull_request == pr
-        && entry
-            .target
-            .repository
-            .owner
-            .eq_ignore_ascii_case(&repo.owner)
+fn entry_matches_repo(entry: &ReviewQueueEntry, repo: &RepositoryId) -> bool {
+    entry
+        .target
+        .repository
+        .owner
+        .eq_ignore_ascii_case(&repo.owner)
         && entry
             .target
             .repository
             .repo
             .eq_ignore_ascii_case(&repo.repo)
+}
+
+fn entry_matches_repo_pr(entry: &ReviewQueueEntry, repo: &RepositoryId, pr: u64) -> bool {
+    entry.target.pull_request == pr && entry_matches_repo(entry, repo)
 }
 
 /// Compact queue-entry display key: `owner/repo#pr@<sha12>` (the repo
@@ -848,7 +858,7 @@ fn short_sha(sha: &str) -> &str {
 fn render_list_human(
     config: &Config,
     counts: &BTreeMap<String, u64>,
-    entries: &BTreeMap<String, ReviewQueueEntry>,
+    entries: &[&ReviewQueueEntry],
     rows: &[ReviewRow],
 ) -> String {
     let style = display::detect_style();
@@ -888,7 +898,7 @@ fn render_list_human(
         "run_id",
     ];
     let mut table: Vec<Vec<display::TableCell>> = Vec::with_capacity(rows.len());
-    for (entry, row) in entries.values().zip(rows) {
+    for (entry, row) in entries.iter().zip(rows) {
         let verdict = row.verdict.as_deref().unwrap_or("-");
         table.push(vec![
             display::TableCell::plain(display_key(entry)),

@@ -281,7 +281,7 @@ Use the review CLI to inspect live state:
 
 ```bash
 caduceus review                              # list (default)
-caduceus review list [--json]
+caduceus review list [<owner/repo>] [--json]
 caduceus review show <owner/repo> <pr> [--json]
 caduceus review reset <owner/repo> <pr> [--dry-run] [--json]
 caduceus review reprocess <owner/repo> <pr> [--dry-run] [--json]

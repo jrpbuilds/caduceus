@@ -332,6 +332,45 @@ fn reprocess_done_entry_succeeds() {
 }
 
 #[test]
+fn reprocess_succeeds_while_daemon_lock_held() {
+    // Unlike reset/remove, reprocess deliberately does not take
+    // daemon.lock (mirrors queue reprocess). Hold the lock in-process
+    // and assert the live path still succeeds.
+    for backend in [Backend::Json, Backend::Sqlite] {
+        let dir = tempdir(&format!("review-reprocess-lock-{backend:?}"));
+        let store = open_store(&dir, backend);
+        let repository = repo("Owner", "Repo");
+        seed_failed(&store, &repository, 13, &"l".repeat(40));
+        let prev = store
+            .review_state(&repository, 13)
+            .unwrap()
+            .unwrap()
+            .review_generation;
+        let _held = DaemonLock::try_acquire(&dir).unwrap().expect("daemon lock");
+        let output = run_cli(
+            &dir,
+            backend,
+            &["review", "reprocess", "Owner/Repo", "13", "--json"],
+        );
+        assert_success(&output);
+        let envelope = parse_json(&output);
+        assert_eq!(envelope["payload"]["previous_generation"], prev);
+        assert_eq!(envelope["payload"]["new_generation"], prev + 1);
+        let store = open_store(&dir, backend);
+        let entry = store
+            .review_queue_snapshot()
+            .unwrap()
+            .entries
+            .values()
+            .next()
+            .unwrap()
+            .clone();
+        assert_eq!(entry.phase, ReviewPhase::Queued);
+        assert_eq!(entry.review_generation, prev + 1);
+    }
+}
+
+#[test]
 fn remove_drops_queue_and_state_keeps_history() {
     for backend in [Backend::Json, Backend::Sqlite] {
         let dir = tempdir(&format!("review-remove-{backend:?}"));

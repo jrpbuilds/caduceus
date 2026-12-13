@@ -884,6 +884,7 @@ def _register_caduceus_cli(subparser: Any) -> None:
         "Examples:\n"
         "  hermes caduceus status --json\n"
         "  hermes caduceus queue show OWNER/REPO#N\n"
+        "  hermes caduceus review reset OWNER/REPO 9 --dry-run\n"
         "  hermes caduceus doctor --verbose\n"
         "  hermes caduceus logs --run 01M0SCW70B1MQK81Y5NV36N1P4"
     )
@@ -965,7 +966,7 @@ def _register_caduceus_cli(subparser: Any) -> None:
 
     review = subs.add_parser(
         "review",
-        help="Inspect the review queue (status, list, show).",
+        help="Inspect or mutate the review queue (list, show, reset, reprocess, remove).",
         passthrough_attr="review_args",
     )
     review.add_argument(

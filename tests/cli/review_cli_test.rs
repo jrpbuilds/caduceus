@@ -466,6 +466,23 @@ fn status_subcommand_is_gone() {
     assert!(!output.status.success(), "status must be rejected");
 }
 
+#[test]
+fn list_filters_by_repo() {
+    for backend in [Backend::Json, Backend::Sqlite] {
+        let dir = tempdir(&format!("review-list-filter-{backend:?}"));
+        seed_standard(&dir, backend);
+        let output = run_cli(&dir, backend, &["review", "list", "Other/Repo", "--json"]);
+        assert_success(&output);
+        let envelope = parse_json(&output);
+        let counts = &envelope["payload"]["counts"];
+        assert_eq!(counts["queued"], 0, "filter must drop the queued row");
+        assert_eq!(counts["done"], 1);
+        let entries = &envelope["payload"]["entries"];
+        assert_eq!(entries.as_array().unwrap().len(), 1);
+        assert_eq!(entries[0]["pr"], PR_B);
+    }
+}
+
 // per-SHA verdict
 
 #[test]

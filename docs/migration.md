@@ -103,7 +103,7 @@ default) and you want Caduceus to own queue, meta, and Auto Review state in
 `state.db`.
 
 1. **Stop the daemon.**
-2. Optional: `caduceus queue show` and inspect review status so you know what
+2. Optional: `caduceus queue show` and `caduceus review` so you know what
    will move.
 3. Dry-run, then migrate:
    ```bash
