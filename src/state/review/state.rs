@@ -23,10 +23,11 @@ use super::{
     bounded_string, require_review_file_version, review_queue_key, review_state_key,
     validate_history_row, validated_review_state, CiRejection, CiRejectionFile, ClaimedReview,
     EnqueueReason, ReviewClaimFileBody, ReviewClaimToken, ReviewEnqueueOutcome, ReviewHistoryFile,
-    ReviewHistoryRow, ReviewPhase, ReviewQueueEntry, ReviewQueueState,
-    REVIEW_CI_REJECTIONS_FILENAME, REVIEW_CI_REJECTIONS_FILE_VERSION, REVIEW_CLAIMS_DIRNAME,
-    REVIEW_CLAIM_FILE_VERSION, REVIEW_HISTORY_FILENAME, REVIEW_HISTORY_FILE_VERSION,
-    REVIEW_LOCK_FILENAME, REVIEW_QUEUE_FILENAME, REVIEW_QUEUE_FILE_VERSION, REVIEW_STATE_FILENAME,
+    ReviewHistoryRow, ReviewPhase, ReviewQueueEntry, ReviewQueueState, ReviewRemoveOutcome,
+    ReviewReprocessOutcome, ReviewResetOutcome, REVIEW_CI_REJECTIONS_FILENAME,
+    REVIEW_CI_REJECTIONS_FILE_VERSION, REVIEW_CLAIMS_DIRNAME, REVIEW_CLAIM_FILE_VERSION,
+    REVIEW_HISTORY_FILENAME, REVIEW_HISTORY_FILE_VERSION, REVIEW_LOCK_FILENAME,
+    REVIEW_QUEUE_FILENAME, REVIEW_QUEUE_FILE_VERSION, REVIEW_STATE_FILENAME,
     REVIEW_STATE_FILE_VERSION,
 };
 use crate::infra::error::{scrub, CaduceusError, CaduceusResult};
@@ -898,6 +899,208 @@ impl ReviewStore {
         })
     }
 
+    // --- operator mutations (CLI parity with queue) ------------------------
+
+    /// Operator recovery: move a terminal review
+    /// (`Failed` | `Skipped` | `NeedsAttention`) back to `Queued`
+    /// without bumping `review_generation` and without touching
+    /// publication state. Mirrors [`crate::state::queue::StateStore::reset_entry`].
+    ///
+    /// Refuses non-terminal phases and an active claim file. Exactly
+    /// one queue entry must match `(repo, pr)`.
+    pub fn reset_review(&self, repo: &RepositoryId, pr: u64) -> CaduceusResult<ReviewResetOutcome> {
+        self.with_exclusive(|store, conn| {
+            let mut queue = store.load_queue(conn)?;
+            let (key, entry) = find_unique_entry_mut(&mut queue, repo, pr, "reset")?;
+            match entry.phase {
+                ReviewPhase::Failed | ReviewPhase::Skipped | ReviewPhase::NeedsAttention => {}
+                other => {
+                    return Err(CaduceusError::Queue {
+                        context: "reset",
+                        stderr: format!(
+                            "refusing to reset entry {key}: phase is {:?}, must be Failed, Skipped, or NeedsAttention",
+                            other
+                        ),
+                    });
+                }
+            }
+            refuse_active_claim(store, &key, "reset")?;
+            let previous_phase = entry.phase.as_str().to_string();
+            let review_generation = entry.review_generation;
+            entry.phase = ReviewPhase::Queued;
+            entry.attempts = 0;
+            entry.last_error = None;
+            entry.last_run_id = None;
+            entry.next_attempt_at = None;
+            entry.blocked_source = None;
+            entry.blocked_recovery_hint = None;
+            entry.updated_at = Utc::now();
+            store.persist_queue(conn, &queue)?;
+            Ok(ReviewResetOutcome {
+                key,
+                previous_phase,
+                review_generation,
+            })
+        })
+    }
+
+    /// Operator reprocess: bump `review_generation`, re-arm
+    /// publication atomically (same block as re-admission), and move a
+    /// terminal entry (`Failed` | `Skipped` | `NeedsAttention` | `Done`)
+    /// back to `Queued`. Refuses `Queued` / `InProgress` and an active
+    /// claim file. Exactly one queue entry must match `(repo, pr)`.
+    pub fn reprocess_review(
+        &self,
+        repo: &RepositoryId,
+        pr: u64,
+    ) -> CaduceusResult<ReviewReprocessOutcome> {
+        self.with_exclusive(|store, conn| {
+            let mut queue = store.load_queue(conn)?;
+            let mut states = store.load_state_map(conn)?;
+            let (key, entry) = find_unique_entry_mut(&mut queue, repo, pr, "reprocess")?;
+            if entry.phase.is_active() {
+                return Err(CaduceusError::Queue {
+                    context: "reprocess",
+                    stderr: format!(
+                        "refusing to reprocess entry {key}: phase is {:?}; only terminal phases can be reprocessed",
+                        entry.phase
+                    ),
+                });
+            }
+            refuse_active_claim(store, &key, "reprocess")?;
+
+            let previous_generation = entry.review_generation;
+            let state_key = review_state_key(repo, pr);
+            let new_generation = match states.states.get_mut(&state_key) {
+                Some(existing_state) => {
+                    let generation = existing_state.review_generation.saturating_add(1);
+                    existing_state.review_generation = generation;
+                    existing_state.publication_state = crate::review::PublicationState::Pending;
+                    existing_state.publication_attempt_count = 0;
+                    existing_state.next_publish_at = None;
+                    existing_state.last_publish_error = None;
+                    generation
+                }
+                None => {
+                    // No sidecar yet: still bump the queue entry and
+                    // create a fresh Pending state row so generation
+                    // stays aligned across both stores.
+                    let generation = previous_generation.saturating_add(1);
+                    let mut fresh =
+                        ReviewState::new(entry.target.repository.clone(), pr, generation);
+                    fresh.publication_state = crate::review::PublicationState::Pending;
+                    states.states.insert(state_key, fresh);
+                    generation
+                }
+            };
+
+            entry.phase = ReviewPhase::Queued;
+            entry.attempts = 0;
+            entry.last_error = None;
+            entry.last_run_id = None;
+            entry.next_attempt_at = None;
+            entry.blocked_source = None;
+            entry.blocked_recovery_hint = None;
+            entry.review_generation = new_generation;
+            entry.updated_at = Utc::now();
+
+            store.persist_queue(conn, &queue)?;
+            store.persist_state_map(conn, &states)?;
+            Ok(ReviewReprocessOutcome {
+                key,
+                previous_generation,
+                new_generation,
+            })
+        })
+    }
+
+    /// Operator remove: drop every queue entry for `(repo, pr)` and
+    /// the per-PR [`ReviewState`] sidecar. History rows are retained
+    /// (audit trail). Refuses `InProgress` by default; `--force`
+    /// relaxes the phase guard only. An active claim file is always
+    /// refused. After removal the PR is eligible again on the next
+    /// discovery pass (`is_active_or_reviewed` no longer sees state).
+    pub fn remove_review(
+        &self,
+        repo: &RepositoryId,
+        pr: u64,
+        force: bool,
+    ) -> CaduceusResult<ReviewRemoveOutcome> {
+        self.with_exclusive(|store, conn| {
+            let mut queue = store.load_queue(conn)?;
+            let matching_keys: Vec<String> = queue
+                .entries
+                .iter()
+                .filter(|(_, entry)| entry_matches_pr(entry, repo, pr))
+                .map(|(key, _)| key.clone())
+                .collect();
+            if matching_keys.is_empty() {
+                return Err(CaduceusError::Queue {
+                    context: "remove",
+                    stderr: format!("no entry for {}#{pr}", display_repo(repo)),
+                });
+            }
+
+            // Phase + claim guards over every matching entry before
+            // any mutation. `--force` relaxes ONLY the phase guard.
+            for key in &matching_keys {
+                let phase = queue.entries.get(key).map(|e| e.phase).expect("key present");
+                if !force && phase == ReviewPhase::InProgress {
+                    return Err(CaduceusError::Queue {
+                        context: "remove",
+                        stderr: format!(
+                            "refusing to remove entry {key}: phase is {:?}; use --force to override",
+                            phase
+                        ),
+                    });
+                }
+                refuse_active_claim(store, key, "remove")?;
+            }
+
+            let primary_key = matching_keys[0].clone();
+            let phase = queue
+                .entries
+                .get(&primary_key)
+                .map(|e| e.phase.as_str().to_string())
+                .expect("primary present");
+            for key in &matching_keys {
+                queue.entries.remove(key);
+            }
+            store.persist_queue(conn, &queue)?;
+
+            let state_key = review_state_key(repo, pr);
+            let mut states = store.load_state_map(conn)?;
+            let dropped_state = states.states.remove(&state_key).is_some();
+            // SQLite persist is upsert-only — delete the row explicitly
+            // so a removed sidecar cannot linger and block re-admission.
+            match conn {
+                ReviewConn::Json => store.persist_state_map(conn, &states)?,
+                ReviewConn::Sqlite(sqlite) => {
+                    sqlite
+                        .execute(
+                            "DELETE FROM review_state WHERE owner = ?1 AND repo = ?2 AND pull_request = ?3",
+                            params![
+                                repo.owner.to_lowercase(),
+                                repo.repo.to_lowercase(),
+                                pr as i64,
+                            ],
+                        )
+                        .map_err(|e| CaduceusError::StateCorrupt {
+                            path: store.state_dir.join(crate::state::store::DB_FILENAME),
+                            message: format!("cannot delete review state {state_key}: {e}"),
+                        })?;
+                }
+            }
+
+            Ok(ReviewRemoveOutcome {
+                key: format!("{}#{pr}", display_repo(repo)),
+                phase,
+                dropped_state,
+                removed_queue_keys: matching_keys,
+            })
+        })
+    }
+
     // --- review history ----------------------------------------------------
 
     /// Append one completed run. Rejects a duplicate
@@ -1208,6 +1411,82 @@ fn unlink_review_claim_best_effort(claims_dir: &Path, claim: &ReviewClaimToken) 
             );
         }
     }
+}
+
+/// Case-insensitive `(repo, pr)` match used by the review CLI mutations
+/// and `show` (owner/repo are case-insensitive on GitHub).
+fn entry_matches_pr(entry: &ReviewQueueEntry, repo: &RepositoryId, pr: u64) -> bool {
+    entry.target.pull_request == pr
+        && entry
+            .target
+            .repository
+            .owner
+            .eq_ignore_ascii_case(&repo.owner)
+        && entry
+            .target
+            .repository
+            .repo
+            .eq_ignore_ascii_case(&repo.repo)
+}
+
+fn display_repo(repo: &RepositoryId) -> String {
+    format!("{}/{}", repo.owner.to_lowercase(), repo.repo.to_lowercase())
+}
+
+/// Locate the single queue entry for `(repo, pr)`. Zero matches →
+/// `no entry`; more than one (multi-SHA leftovers) → refuse so the
+/// operator can `remove` or disambiguate rather than mutating the
+/// wrong generation.
+fn find_unique_entry_mut<'a>(
+    queue: &'a mut ReviewQueueState,
+    repo: &RepositoryId,
+    pr: u64,
+    context: &'static str,
+) -> CaduceusResult<(String, &'a mut ReviewQueueEntry)> {
+    let keys: Vec<String> = queue
+        .entries
+        .iter()
+        .filter(|(_, entry)| entry_matches_pr(entry, repo, pr))
+        .map(|(key, _)| key.clone())
+        .collect();
+    match keys.as_slice() {
+        [] => Err(CaduceusError::Queue {
+            context,
+            stderr: format!("no entry for {}#{pr}", display_repo(repo)),
+        }),
+        [key] => {
+            let key = key.clone();
+            let entry = queue.entries.get_mut(&key).expect("key present");
+            Ok((key, entry))
+        }
+        many => Err(CaduceusError::Queue {
+            context,
+            stderr: format!(
+                "ambiguous {context} for {}#{pr}: {} queue entries ({}); remove extras or wait for a single terminal entry",
+                display_repo(repo),
+                many.len(),
+                many.join(", ")
+            ),
+        }),
+    }
+}
+
+/// Active claim files under `review-claims/` are never relaxable —
+/// mirrors the issue-queue claim guard.
+fn refuse_active_claim(
+    store: &ReviewStore,
+    key: &str,
+    context: &'static str,
+) -> CaduceusResult<()> {
+    let digest = super::review_claim_digest(key);
+    let claim_path = store.claims_dir.join(format!("{digest}.claim"));
+    if claim_path.is_file() {
+        return Err(CaduceusError::Queue {
+            context,
+            stderr: format!("refusing to {context} entry {key}: active claim file exists"),
+        });
+    }
+    Ok(())
 }
 
 fn into_lock_error(err: std::io::Error) -> CaduceusError {

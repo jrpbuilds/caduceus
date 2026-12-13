@@ -1,18 +1,14 @@
-//! `caduceus review` — review observability CLI.
+//! `caduceus review` — review operator CLI.
 //!
-//! Three read-only subcommands over the review stores (queue, per-PR
-//! state, history) on BOTH state backends:
+//! Symmetric with `caduceus queue`: bare invocation lists the queue,
+//! `show` prints detail, and `reset` / `reprocess` / `remove` recover
+//! terminal entries. Both JSON and SQLite backends are supported
+//! (`config.state_backend`). Read paths never take the daemon lock;
+//! live mutations take `daemon.lock` (except `reprocess`, which
+//! mirrors queue and uses only the review exclusive lock).
 //!
-//! - `status [<owner/repo>]` — aggregate phase counts plus one line
-//!   per entry, optionally filtered to one repository;
-//! - `list` — every review queue entry as a table;
-//! - `show <owner/repo> <pr>` — full detail plus the run history for
-//!   one PR, parsing each `result_json` document defensively.
-//!
-//! Backend selection mirrors the daemon (`config.state_backend ==
-//! "sqlite"`), not the JSON-only `queue` CLI. All three subcommands
-//! accept `--json`; the envelope is `review/1.0`. The subcommands
-//! never take the daemon lock and never write state.
+//! Envelope: `review/1.1` (list folds former `status` counts into the
+//! payload; mutation outcomes join the family).
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -28,26 +24,19 @@ use caduceus::review::{
     REVIEW_SCHEMA_VERSION,
 };
 use caduceus::state::review::{ReviewHistoryRow, ReviewPhase, ReviewQueueEntry, ReviewStore};
+use caduceus::DaemonLock;
 
 /// Schema version of the `review` JSON envelope emitted by
-/// `review status|list|show --json`. Bumped when the envelope shape
-/// changes so consumers can detect the version. Distinct from the
-/// `queue/1.0` and `status` schemas — the review envelope versions
-/// independently.
-const REVIEW_CLI_SCHEMA_VERSION: &str = "review/1.0";
+/// `review list|show|reset|reprocess|remove --json`. Bumped to
+/// `review/1.1` when list folded status counts and mutation outcomes
+/// joined the envelope family.
+const REVIEW_CLI_SCHEMA_VERSION: &str = "review/1.1";
 
-/// Nested subcommand for `caduceus review`.
+/// Nested subcommand for `caduceus review`. `None` (bare
+/// `caduceus review`) defaults to list.
 #[derive(Debug, Subcommand)]
 pub enum ReviewAction {
-    /// Report review queue state (aggregate phase counts + per-entry rows).
-    Status {
-        /// Optional `owner/repo` filter.
-        repo: Option<String>,
-        /// Print machine-readable JSON instead of the human summary.
-        #[arg(long, default_value_t = false)]
-        json: bool,
-    },
-    /// List every review queue entry.
+    /// List every review queue entry (aggregate phase counts in the header).
     List {
         /// Print machine-readable JSON instead of the human summary.
         #[arg(long, default_value_t = false)]
@@ -62,6 +51,48 @@ pub enum ReviewAction {
         /// Print machine-readable JSON instead of the human summary.
         #[arg(long, default_value_t = false)]
         json: bool,
+    },
+    /// Move a terminal review (`Failed`/`Skipped`/`NeedsAttention`) back to `Queued`.
+    Reset {
+        /// `owner/repo` repository.
+        repo: String,
+        /// Pull request number.
+        pr: u64,
+        /// Print the planned change without applying it.
+        #[arg(long, default_value_t = false)]
+        dry_run: bool,
+        /// Print machine-readable JSON instead of the human summary.
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+    /// Bump generation, re-arm publication, and re-queue a terminal review.
+    Reprocess {
+        /// `owner/repo` repository.
+        repo: String,
+        /// Pull request number.
+        pr: u64,
+        /// Print the planned change without applying it.
+        #[arg(long, default_value_t = false)]
+        dry_run: bool,
+        /// Print machine-readable JSON instead of the human summary.
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+    /// Drop the review queue entry and per-PR state (history retained).
+    Remove {
+        /// `owner/repo` repository.
+        repo: String,
+        /// Pull request number.
+        pr: u64,
+        /// Print the planned change without applying it.
+        #[arg(long, default_value_t = false)]
+        dry_run: bool,
+        /// Print machine-readable JSON instead of the human summary.
+        #[arg(long, default_value_t = false)]
+        json: bool,
+        /// Relax the phase guard (allow `InProgress`). Claim files are never relaxable.
+        #[arg(long, default_value_t = false)]
+        force: bool,
     },
 }
 
@@ -113,49 +144,39 @@ struct HistorySummary {
     parse_error: Option<String>,
 }
 
-/// Dispatch `caduceus review <action>` using the same env-aware config
-/// resolution the other CLI subcommands use.
-pub fn run(action: ReviewAction) -> CaduceusResult<()> {
+/// Dispatch `caduceus review [<action>]` using the same env-aware
+/// config resolution the other CLI subcommands use. Bare invocation
+/// (`action == None`) defaults to list.
+pub fn run(action: Option<ReviewAction>) -> CaduceusResult<()> {
     let config = super::resolve_queue_config()?;
     match action {
-        ReviewAction::Status { repo, json } => run_review_status(&config, repo.as_deref(), json),
-        ReviewAction::List { json } => run_review_list(&config, json),
-        ReviewAction::Show { repo, pr, json } => run_review_show(&config, &repo, pr, json),
+        None => run_review_list(&config, false),
+        Some(ReviewAction::List { json }) => run_review_list(&config, json),
+        Some(ReviewAction::Show { repo, pr, json }) => run_review_show(&config, &repo, pr, json),
+        Some(ReviewAction::Reset {
+            repo,
+            pr,
+            dry_run,
+            json,
+        }) => run_review_reset(&config, &repo, pr, dry_run, json),
+        Some(ReviewAction::Reprocess {
+            repo,
+            pr,
+            dry_run,
+            json,
+        }) => run_review_reprocess(&config, &repo, pr, dry_run, json),
+        Some(ReviewAction::Remove {
+            repo,
+            pr,
+            dry_run,
+            json,
+            force,
+        }) => run_review_remove(&config, &repo, pr, dry_run, force, json),
     }
 }
 
-/// `caduceus review status [<owner/repo>] [--json]` — aggregate phase
-/// counts over the (optionally repo-filtered) review queue plus one
-/// per-entry row.
-fn run_review_status(config: &Config, repo_filter: Option<&str>, json: bool) -> CaduceusResult<()> {
-    let store = open_store(config, json)?;
-    let queue = store.review_queue_snapshot()?;
-    let filter = match repo_filter {
-        Some(text) => Some(parse_repo(text)?),
-        None => None,
-    };
-    let entries: Vec<&ReviewQueueEntry> = queue
-        .entries
-        .values()
-        .filter(|entry| match &filter {
-            Some(repo) => {
-                entry
-                    .target
-                    .repository
-                    .owner
-                    .eq_ignore_ascii_case(&repo.owner)
-                    && entry
-                        .target
-                        .repository
-                        .repo
-                        .eq_ignore_ascii_case(&repo.repo)
-            }
-            None => true,
-        })
-        .collect();
-
-    // Phase counts over the filtered set, zero-filled for every phase
-    // so the JSON shape is stable across runs.
+/// Zero-filled phase counts over a set of entries (stable JSON shape).
+fn phase_counts(entries: &[&ReviewQueueEntry]) -> BTreeMap<String, u64> {
     let mut counts: BTreeMap<String, u64> = BTreeMap::new();
     for phase in [
         ReviewPhase::Queued,
@@ -167,10 +188,20 @@ fn run_review_status(config: &Config, repo_filter: Option<&str>, json: bool) -> 
     ] {
         counts.insert(phase.as_str().to_string(), 0);
     }
-    for entry in &entries {
+    for entry in entries {
         *counts.entry(entry.phase.as_str().to_string()).or_insert(0) += 1;
     }
+    counts
+}
 
+/// `caduceus review` / `caduceus review list [--json]` — every review
+/// queue entry as a table, with aggregate phase counts in the header
+/// (folded from the former `review status` surface).
+fn run_review_list(config: &Config, json: bool) -> CaduceusResult<()> {
+    let store = open_store(config, json)?;
+    let queue = store.review_queue_snapshot()?;
+    let entries: Vec<&ReviewQueueEntry> = queue.entries.values().collect();
+    let counts = phase_counts(&entries);
     let rows = rows_for(&store, &entries)?;
     if json {
         print_review_json(
@@ -179,22 +210,10 @@ fn run_review_status(config: &Config, repo_filter: Option<&str>, json: bool) -> 
         )?;
         return Ok(());
     }
-    println!("{}", render_status_human(config, &counts, &entries, &rows));
-    Ok(())
-}
-
-/// `caduceus review list [--json]` — every review queue entry as a
-/// table (JSON: the full per-row field set).
-fn run_review_list(config: &Config, json: bool) -> CaduceusResult<()> {
-    let store = open_store(config, json)?;
-    let queue = store.review_queue_snapshot()?;
-    let entries: Vec<&ReviewQueueEntry> = queue.entries.values().collect();
-    let rows = rows_for(&store, &entries)?;
-    if json {
-        print_review_json(&config.state_dir, serde_json::json!({ "entries": rows }))?;
-        return Ok(());
-    }
-    println!("{}", render_list_human(&queue.entries, &rows));
+    println!(
+        "{}",
+        render_list_human(config, &counts, &queue.entries, &rows)
+    );
     Ok(())
 }
 
@@ -251,11 +270,220 @@ fn run_review_show(config: &Config, repo_text: &str, pr: u64, json: bool) -> Cad
     Ok(())
 }
 
+/// `caduceus review reset <owner/repo> <pr> [--dry-run] [--json]` —
+/// terminal → `Queued`, same generation, publication preserved.
+fn run_review_reset(
+    config: &Config,
+    repo_text: &str,
+    pr: u64,
+    dry_run: bool,
+    json: bool,
+) -> CaduceusResult<()> {
+    let repo = parse_repo(repo_text)?;
+    let store = open_store(config, json)?;
+    if dry_run {
+        let queue = store.review_queue_snapshot()?;
+        let entry = find_unique_entry(&queue, &repo, pr, "reset")?;
+        refuse_claim_for_entry(&store, entry, "reset")?;
+        match entry.phase {
+            ReviewPhase::Failed | ReviewPhase::Skipped | ReviewPhase::NeedsAttention => {}
+            other => {
+                return Err(CaduceusError::Queue {
+                    context: "reset",
+                    stderr: format!(
+                        "refusing to reset entry {}: phase is {:?}, must be Failed, Skipped, or NeedsAttention",
+                        review_queue_display_key(entry),
+                        other
+                    ),
+                });
+            }
+        }
+        if json {
+            print_review_json(
+                &config.state_dir,
+                serde_json::json!({
+                    "action": "reset",
+                    "dry_run": true,
+                    "key": review_queue_display_key(entry),
+                    "previous_phase": entry.phase.as_str(),
+                    "review_generation": entry.review_generation,
+                }),
+            )?;
+            return Ok(());
+        }
+        println!(
+            "would reset {} (phase={}, generation={})",
+            review_queue_display_key(entry),
+            entry.phase.as_str(),
+            entry.review_generation
+        );
+        return Ok(());
+    }
+    let _daemon = acquire_daemon_lock(&config.state_dir, "reset")?;
+    let outcome = store.reset_review(&repo, pr)?;
+    if json {
+        print_review_json(&config.state_dir, serde_json::to_value(&outcome)?)?;
+        return Ok(());
+    }
+    println!(
+        "reset {} to Queued (generation={})",
+        outcome.key, outcome.review_generation
+    );
+    Ok(())
+}
+
+/// `caduceus review reprocess <owner/repo> <pr> [--dry-run] [--json]` —
+/// bump generation, re-arm publication, terminal → `Queued`.
+fn run_review_reprocess(
+    config: &Config,
+    repo_text: &str,
+    pr: u64,
+    dry_run: bool,
+    json: bool,
+) -> CaduceusResult<()> {
+    let repo = parse_repo(repo_text)?;
+    let store = open_store(config, json)?;
+    let queue = store.review_queue_snapshot()?;
+    let entry = find_unique_entry(&queue, &repo, pr, "reprocess")?;
+    let previous_generation = entry.review_generation;
+    if entry.phase.is_active() {
+        return Err(CaduceusError::Queue {
+            context: "reprocess",
+            stderr: format!(
+                "refusing to reprocess entry {}: phase is {:?}; only terminal phases can be reprocessed",
+                review_queue_display_key(entry),
+                entry.phase
+            ),
+        });
+    }
+    refuse_claim_for_entry(&store, entry, "reprocess")?;
+    if dry_run {
+        if json {
+            print_review_json(
+                &config.state_dir,
+                serde_json::json!({
+                    "action": "reprocess",
+                    "dry_run": true,
+                    "key": review_queue_display_key(entry),
+                    "previous_generation": previous_generation,
+                    "new_generation": previous_generation.saturating_add(1),
+                }),
+            )?;
+            return Ok(());
+        }
+        println!(
+            "reprocess {}: current generation={}, would set generation={}",
+            review_queue_display_key(entry),
+            previous_generation,
+            previous_generation.saturating_add(1),
+        );
+        return Ok(());
+    }
+    // Mirror queue reprocess: exclusive store lock only (no daemon.lock).
+    let outcome = store.reprocess_review(&repo, pr)?;
+    if json {
+        print_review_json(
+            &config.state_dir,
+            serde_json::json!({
+                "action": "reprocess",
+                "dry_run": false,
+                "key": outcome.key,
+                "previous_generation": outcome.previous_generation,
+                "new_generation": outcome.new_generation,
+            }),
+        )?;
+        return Ok(());
+    }
+    println!(
+        "reprocessed {}: new generation={}",
+        outcome.key, outcome.new_generation
+    );
+    Ok(())
+}
+
+/// `caduceus review remove <owner/repo> <pr> [--dry-run] [--force] [--json]` —
+/// drop queue entry/entries + ReviewState; history retained.
+fn run_review_remove(
+    config: &Config,
+    repo_text: &str,
+    pr: u64,
+    dry_run: bool,
+    force: bool,
+    json: bool,
+) -> CaduceusResult<()> {
+    let repo = parse_repo(repo_text)?;
+    let store = open_store(config, json)?;
+    let queue = store.review_queue_snapshot()?;
+    let matching: Vec<&ReviewQueueEntry> = queue
+        .entries
+        .values()
+        .filter(|entry| entry_matches_repo_pr(entry, &repo, pr))
+        .collect();
+    let repo_label = canonical_repo(&repo);
+    if matching.is_empty() {
+        return Err(CaduceusError::Queue {
+            context: "remove",
+            stderr: format!("no entry for {repo_label}#{pr}"),
+        });
+    }
+    for entry in &matching {
+        if !force && entry.phase == ReviewPhase::InProgress {
+            return Err(CaduceusError::Queue {
+                context: "remove",
+                stderr: format!(
+                    "refusing to remove entry {}: phase is {:?}; use --force to override",
+                    review_queue_display_key(entry),
+                    entry.phase
+                ),
+            });
+        }
+        refuse_claim_for_entry(&store, entry, "remove")?;
+    }
+    let primary = matching[0];
+    let state = store.review_state(&repo, pr)?;
+    if dry_run {
+        let removed_keys: Vec<String> = matching
+            .iter()
+            .map(|entry| review_queue_display_key(entry))
+            .collect();
+        if json {
+            print_review_json(
+                &config.state_dir,
+                serde_json::json!({
+                    "key": format!("{repo_label}#{pr}"),
+                    "phase": primary.phase.as_str(),
+                    "dropped_state": state.is_some(),
+                    "removed_queue_keys": removed_keys,
+                }),
+            )?;
+        } else {
+            println!(
+                "would remove {repo_label}#{pr} (phase={}, entries={}, dropped_state={})",
+                primary.phase.as_str(),
+                matching.len(),
+                state.is_some()
+            );
+        }
+        return Ok(());
+    }
+    let _daemon = acquire_daemon_lock(&config.state_dir, "remove")?;
+    let outcome = store.remove_review(&repo, pr, force)?;
+    if json {
+        print_review_json(&config.state_dir, serde_json::to_value(&outcome)?)?;
+        return Ok(());
+    }
+    println!(
+        "removed {} (dropped_state={})",
+        outcome.key, outcome.dropped_state
+    );
+    Ok(())
+}
+
 /// Open the review store on the backend the daemon would use
 /// (`config.state_backend == "sqlite"`), mirroring the daemon's
 /// `src/daemon/tick/mod.rs` branch rather than the JSON-only `queue`
 /// CLI. On a corrupt store the `--json` path still emits the
-/// `review/1.0` envelope with `diagnostic: "corrupt_review_state"`
+/// versioned envelope with `diagnostic: "corrupt_review_state"`
 /// before propagating the error.
 fn open_store(config: &Config, json: bool) -> CaduceusResult<ReviewStore> {
     let result = if config.state_backend == "sqlite" {
@@ -487,6 +715,20 @@ fn parse_repo(text: &str) -> CaduceusResult<RepositoryId> {
     })
 }
 
+fn entry_matches_repo_pr(entry: &ReviewQueueEntry, repo: &RepositoryId, pr: u64) -> bool {
+    entry.target.pull_request == pr
+        && entry
+            .target
+            .repository
+            .owner
+            .eq_ignore_ascii_case(&repo.owner)
+        && entry
+            .target
+            .repository
+            .repo
+            .eq_ignore_ascii_case(&repo.repo)
+}
+
 /// Compact queue-entry display key: `owner/repo#pr@<sha12>` (the repo
 /// is rendered in its canonical lowercase form so both backends agree).
 fn display_key(entry: &ReviewQueueEntry) -> String {
@@ -496,6 +738,86 @@ fn display_key(entry: &ReviewQueueEntry) -> String {
         entry.target.pull_request,
         short_sha(&entry.target.head_sha)
     )
+}
+
+/// Full canonical queue key (`owner/repo#pr@sha`) used in mutation
+/// reports — matches the store map key form after lowercasing.
+fn review_queue_display_key(entry: &ReviewQueueEntry) -> String {
+    format!(
+        "{}#{}@{}",
+        canonical_repo(&entry.target.repository),
+        entry.target.pull_request,
+        entry.target.head_sha
+    )
+}
+
+/// Read-only unique-entry lookup mirroring the store mutation guard.
+fn find_unique_entry<'a>(
+    queue: &'a caduceus::state::review::ReviewQueueState,
+    repo: &RepositoryId,
+    pr: u64,
+    context: &'static str,
+) -> CaduceusResult<&'a ReviewQueueEntry> {
+    let matching: Vec<&ReviewQueueEntry> = queue
+        .entries
+        .values()
+        .filter(|entry| entry_matches_repo_pr(entry, repo, pr))
+        .collect();
+    match matching.as_slice() {
+        [] => Err(CaduceusError::Queue {
+            context,
+            stderr: format!("no entry for {}#{pr}", canonical_repo(repo)),
+        }),
+        [entry] => Ok(*entry),
+        many => Err(CaduceusError::Queue {
+            context,
+            stderr: format!(
+                "ambiguous {context} for {}#{pr}: {} queue entries ({}); remove extras or wait for a single terminal entry",
+                canonical_repo(repo),
+                many.len(),
+                many.iter()
+                    .map(|e| review_queue_display_key(e))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+        }),
+    }
+}
+
+fn refuse_claim_for_entry(
+    store: &ReviewStore,
+    entry: &ReviewQueueEntry,
+    context: &'static str,
+) -> CaduceusResult<()> {
+    let key = caduceus::state::review::review_queue_key(&entry.target);
+    let digest = caduceus::state::review::review_claim_digest(&key);
+    let claim_path = store.claims_dir().join(format!("{digest}.claim"));
+    if claim_path.is_file() {
+        return Err(CaduceusError::Queue {
+            context,
+            stderr: format!(
+                "refusing to {context} entry {}: active claim file exists",
+                review_queue_display_key(entry)
+            ),
+        });
+    }
+    Ok(())
+}
+
+fn acquire_daemon_lock(state_dir: &Path, context: &'static str) -> CaduceusResult<DaemonLock> {
+    match DaemonLock::try_acquire(state_dir)? {
+        Some(lock) => Ok(lock),
+        None => {
+            eprintln!(
+                "caduceus: another tick holds {}/daemon.lock; refusing to {context}",
+                state_dir.display()
+            );
+            Err(CaduceusError::Queue {
+                context,
+                stderr: format!("another tick is in progress; refusing to {context}"),
+            })
+        }
+    }
 }
 
 /// Canonical lowercase `owner/repo` display form, matching the store's
@@ -520,27 +842,25 @@ fn short_sha(sha: &str) -> &str {
     }
 }
 
-/// Human status renderer: header + phase counts + one line per entry.
-///
-/// Plain mode (piped / CI / `NO_COLOR` / `TERM=dumb`) reproduces the
-/// legacy bytes verbatim — no SGR, no glyphs, no wrapping. Interactive
-/// mode colours the phase and verdict words, prefixes the phase counts
-/// with a status glyph, and wraps rows that overflow the terminal.
-fn render_status_human(
+/// Human list renderer: aggregate phase counts (folded from the former
+/// `review status` header) above the table. Tab-separated in plain
+/// mode; aligned, coloured columns on an interactive terminal.
+fn render_list_human(
     config: &Config,
     counts: &BTreeMap<String, u64>,
-    entries: &[&ReviewQueueEntry],
+    entries: &BTreeMap<String, ReviewQueueEntry>,
     rows: &[ReviewRow],
 ) -> String {
     let style = display::detect_style();
-    let width = display::terminal_width();
     let mut out = String::new();
-    out.push_str("caduceus review status\n");
-    out.push_str(&format!("  state dir: {}\n", config.state_dir.display()));
-    out.push_str(&format!("  backend: {}\n", config.state_backend));
     let total: u64 = counts.values().sum();
+    out.push_str(&format!(
+        "caduceus review list  (state_dir={} backend={})\n",
+        config.state_dir.display(),
+        config.state_backend
+    ));
     out.push_str(&format!("  review queue: {total} entries\n"));
-    out.push_str("  phases:\n");
+    out.push_str("  phases:");
     for (label, count) in counts {
         let glyph = display::phase_glyph(style, label);
         let marker = if glyph.is_empty() {
@@ -549,42 +869,14 @@ fn render_status_human(
             format!("{glyph} ")
         };
         out.push_str(&format!(
-            "    {marker}{label}: {}\n",
+            "  {marker}{label}={}",
             display::paint_opt(style, display::phase_color(label), &count.to_string())
         ));
     }
-    out.push_str("  entries:\n");
-    for (entry, row) in entries.iter().zip(rows) {
-        let verdict = row.verdict.as_deref().unwrap_or("-");
-        let line = format!(
-            "    {}  phase={} attempts={} gen={} verdict={} publication={} run={}",
-            display_key(entry),
-            display::paint_opt(
-                style,
-                display::phase_color(&row.review_state),
-                &row.review_state
-            ),
-            row.execution_attempts,
-            row.review_generation,
-            display::with_glyph(
-                display::verdict_glyph(style, verdict),
-                &display::paint_opt(style, display::verdict_color(verdict), verdict)
-            ),
-            row.publication_state,
-            row.run_id.as_deref().unwrap_or("-"),
-        );
-        display::push_row_line(&mut out, style, width, 4, &line);
-    }
-    out
-}
-
-/// Human list renderer: tab-separated table in plain mode; aligned,
-/// coloured columns on an interactive terminal (the full field set is
-/// available via `--json` and `show`).
-fn render_list_human(entries: &BTreeMap<String, ReviewQueueEntry>, rows: &[ReviewRow]) -> String {
-    let style = display::detect_style();
+    out.push('\n');
     if rows.is_empty() {
-        return "review queue: no entries".to_string();
+        out.push_str("review queue: no entries");
+        return out;
     }
     let headers = [
         "key",
@@ -608,7 +900,13 @@ fn render_list_human(entries: &BTreeMap<String, ReviewQueueEntry>, rows: &[Revie
             display::TableCell::plain(row.run_id.as_deref().unwrap_or("-")),
         ]);
     }
-    display::render_table(style, display::terminal_width(), &headers, &table)
+    out.push_str(&display::render_table(
+        style,
+        display::terminal_width(),
+        &headers,
+        &table,
+    ));
+    out
 }
 
 /// Human show renderer: full detail + history rows.
@@ -802,12 +1100,12 @@ fn verdict_color_for(status: &str) -> Option<&'static str> {
     }
 }
 
-/// Print a versioned `review/1.0` JSON envelope to stdout.
+/// Print a versioned `review/1.1` JSON envelope to stdout.
 fn print_review_json(state_dir: &Path, payload: serde_json::Value) -> CaduceusResult<()> {
     print_review_json_with_diagnostic(state_dir, payload, None)
 }
 
-/// Print a versioned `review/1.0` JSON envelope with an optional
+/// Print a versioned `review/1.1` JSON envelope with an optional
 /// top-level `diagnostic` string, mirroring the `queue` / `status`
 /// envelope convention.
 fn print_review_json_with_diagnostic(

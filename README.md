@@ -158,8 +158,8 @@ caduceus run                          # one tick
 caduceus status [--json]              # daemon / queue summary
 caduceus doctor [...]                 # live OCI readiness
 caduceus worktree-gc [...]            # sweep stale worktrees
-caduceus queue <show|reset|reprocess|remove>
-caduceus review <status|list|show>
+caduceus queue [show|reset|reprocess|remove]
+caduceus review [list|show|reset|reprocess|remove]
 caduceus migrate-state [...]          # legacy JSON / SQLite
 caduceus setup [--dry-run]            # minimal non-secret config
 ```
@@ -189,8 +189,8 @@ Worker transcripts: `<state_dir>/runs/<run_id>.log` (stdout+stderr, capped by
 **Never hand-edit** state, claims, or transcripts. Use CLI only.
 
 - Backends: JSON (default) or SQLite via `caduceus migrate-state --to-sqlite`.
-- Tickets: `queue show|reset|reprocess|remove`.
-- Reviews: `review status|list|show`.
+- Tickets: `queue` / `queue show|reset|reprocess|remove`.
+- Reviews: `review` / `review list|show|reset|reprocess|remove`.
 - Worktrees: `worktree-gc`.
 
 Playbook:

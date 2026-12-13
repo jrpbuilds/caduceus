@@ -86,15 +86,15 @@ pub enum Command {
         #[arg(long, default_value_t = false)]
         dry_run: bool,
     },
-    /// Reset queue state for a specific issue.
+    /// Inspect or mutate the issue queue (`show` is the default).
     Queue {
         #[command(subcommand)]
-        action: QueueAction,
+        action: Option<QueueAction>,
     },
-    /// Inspect review queue, per-PR state, and history.
+    /// Inspect or mutate the review queue (`list` is the default).
     Review {
         #[command(subcommand)]
-        action: review::ReviewAction,
+        action: Option<review::ReviewAction>,
     },
     /// Migrate legacy queue state into the current schema.
     MigrateState {
@@ -210,34 +210,38 @@ pub fn run() -> CaduceusResult<()> {
             help.print_help()?;
             Ok(())
         }
+        // Bare `caduceus queue` defaults to list (same table as
+        // `queue show` with no issue) so the queue and review
+        // commands stay symmetric.
+        Some(Command::Queue { action: None }) => run_queue_show(None, false),
         Some(Command::Queue {
             action:
-                QueueAction::Reset {
+                Some(QueueAction::Reset {
                     issue,
                     dry_run,
                     json,
                     force_finalization_reset,
-                },
+                }),
         }) => run_queue_reset(&issue, dry_run, json, force_finalization_reset),
         Some(Command::Queue {
             action:
-                QueueAction::Reprocess {
+                Some(QueueAction::Reprocess {
                     issue,
                     dry_run,
                     json,
-                },
+                }),
         }) => run_queue_reprocess(&issue, dry_run, json),
         Some(Command::Queue {
-            action: QueueAction::Show { issue, json },
+            action: Some(QueueAction::Show { issue, json }),
         }) => run_queue_show(issue.as_deref(), json),
         Some(Command::Queue {
             action:
-                QueueAction::Remove {
+                Some(QueueAction::Remove {
                     issue,
                     dry_run,
                     json,
                     force,
-                },
+                }),
         }) => run_queue_remove(&issue, dry_run, force, json),
         Some(Command::Review { action }) => review::run(action),
         Some(Command::WorktreeGc {

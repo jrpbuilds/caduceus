@@ -212,13 +212,13 @@ def test_run_passthrough_uses_long_timeout(
     assert seen[0]["timeout"] > 3600
 
 
-def test_review_status_passthrough_forwards_args(
+def test_review_bare_passthrough_forwards_no_action(
     adapter, fake_ctx: FakePluginContext, install_with_fake_binary, monkeypatch
 ) -> None:
     calls = _record_run(adapter, monkeypatch)
-    rc = _parse_and_dispatch(adapter, fake_ctx, "review", "status")
+    rc = _parse_and_dispatch(adapter, fake_ctx, "review")
     assert rc == 0
-    assert calls == [[str(install_with_fake_binary), "review", "status"]]
+    assert calls == [[str(install_with_fake_binary), "review"]]
 
 
 def test_review_list_passthrough_forwards_json_flag(
@@ -244,13 +244,22 @@ def test_review_show_passthrough_forwards_positionals(
     ]
 
 
-def test_review_status_repo_filter_passthrough(
+def test_review_reset_passthrough_forwards_flags(
     adapter, fake_ctx: FakePluginContext, install_with_fake_binary, monkeypatch
 ) -> None:
-    """Flags-first tokens are swallowed by the pass-through parser."""
     calls = _record_run(adapter, monkeypatch)
-    rc = _parse_and_dispatch(adapter, fake_ctx, "review", "--json", "status")
+    rc = _parse_and_dispatch(
+        adapter, fake_ctx, "review", "reset", "owner/repo", "9", "--dry-run", "--json"
+    )
     assert rc == 0
     assert calls == [
-        [str(install_with_fake_binary), "review", "--json", "status"]
+        [
+            str(install_with_fake_binary),
+            "review",
+            "reset",
+            "owner/repo",
+            "9",
+            "--dry-run",
+            "--json",
+        ]
     ]

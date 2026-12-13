@@ -49,6 +49,7 @@ pub use claim::{ClaimedReview, ReviewClaimFileBody, ReviewClaimToken};
 pub use history::{ReviewHistoryFile, ReviewHistoryRow};
 pub use queue::{
     EnqueueReason, ReviewEnqueueOutcome, ReviewPhase, ReviewQueueEntry, ReviewQueueState,
+    ReviewRemoveOutcome, ReviewReprocessOutcome, ReviewResetOutcome,
 };
 pub(crate) use state::{
     load_ci_rejections_json, load_history_json, load_queue_json, load_state_map_json,

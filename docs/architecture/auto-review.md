@@ -43,7 +43,7 @@ From [`src/daemon/tick/mod.rs`](../../src/daemon/tick/mod.rs):
 | Prompt / result | `src/worker/review_prompt.rs`, `worker_contract.rs` | PR env + `ReviewResult` schema |
 | Sticky comment | `src/review/` | Publish / update / generation guard |
 | State | `src/state/review/` | Review queue + history (JSON or SQLite) |
-| CLI | `src/cli/review.rs` | `review status\|list\|show` |
+| CLI | `src/cli/review.rs` | `review` / `list\|show\|reset\|reprocess\|remove` |
 
 ## Contracts worth remembering
 

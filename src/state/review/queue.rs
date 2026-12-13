@@ -9,6 +9,48 @@ use serde::{Deserialize, Serialize};
 
 use crate::review::ReviewTarget;
 
+/// Result of [`crate::state::review::ReviewStore::reset_review`].
+/// Carries the display key and phase before the reset so the CLI can
+/// report what changed; generation and publication are preserved.
+#[derive(Clone, Debug, Serialize)]
+pub struct ReviewResetOutcome {
+    /// Canonical `owner/repo#pr@sha` queue key that was reset.
+    pub key: String,
+    /// Phase before the reset (stable snake_case).
+    pub previous_phase: String,
+    /// Unchanged `review_generation` after the reset.
+    pub review_generation: u64,
+}
+
+/// Result of [`crate::state::review::ReviewStore::reprocess_review`].
+/// Carries the previous and new generation so the CLI / JSON envelope
+/// can report the bump (mirrors queue reprocess payload shape).
+#[derive(Clone, Debug, Serialize)]
+pub struct ReviewReprocessOutcome {
+    /// Canonical `owner/repo#pr@sha` queue key that was reprocessed.
+    pub key: String,
+    /// Generation before the bump.
+    pub previous_generation: u64,
+    /// Generation after the bump (also written on the `ReviewState` row).
+    pub new_generation: u64,
+}
+
+/// Result of [`crate::state::review::ReviewStore::remove_review`].
+/// Modelled on the issue queue's [`crate::state::queue::RemoveOutcome`]:
+/// display key + phase before removal. History rows are retained; the
+/// per-PR `ReviewState` sidecar is dropped with the queue entry.
+#[derive(Clone, Debug, Serialize)]
+pub struct ReviewRemoveOutcome {
+    /// Canonical `owner/repo#pr` identity that was cleared.
+    pub key: String,
+    /// Phase of the (primary) removed queue entry before removal.
+    pub phase: String,
+    /// True when a per-PR `ReviewState` row was also dropped.
+    pub dropped_state: bool,
+    /// Queue keys removed (one or more SHAs for the same PR).
+    pub removed_queue_keys: Vec<String>,
+}
+
 /// Phase of one review target in the review queue. Mirrors the issue
 /// queue's `Phase` lifecycle minus issue-only variants (`Previewed`
 /// and `AwaitingReview` are issue-flow concepts). Serde labels are

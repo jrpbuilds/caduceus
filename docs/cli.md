@@ -9,14 +9,18 @@ caduceus run
 caduceus status [--json]
 caduceus doctor [--json] [--skip-canary] [--canary-image IMG]
 caduceus worktree-gc [--older-than-days N] [--dry-run]
+caduceus queue                              # list (default)
 caduceus queue show [<owner/repo#n>] [--json]
 caduceus queue reset <owner/repo#n> [--dry-run] [--json]
               [--force-finalization-reset]
 caduceus queue reprocess <owner/repo#n> [--dry-run] [--json]
 caduceus queue remove <owner/repo#n> [--dry-run] [--force] [--json]
-caduceus review status [<owner/repo>] [--json]
+caduceus review                             # list (default)
 caduceus review list [--json]
 caduceus review show <owner/repo> <pr> [--json]
+caduceus review reset <owner/repo> <pr> [--dry-run] [--json]
+caduceus review reprocess <owner/repo> <pr> [--dry-run] [--json]
+caduceus review remove <owner/repo> <pr> [--dry-run] [--force] [--json]
 caduceus migrate-state --from <path> [--dry-run]
 caduceus migrate-state --to-sqlite [--dry-run]
 caduceus setup [--dry-run]
@@ -30,8 +34,9 @@ caduceus setup [--dry-run]
   falling back to the canonical resolution chain (`Config::load`).
 - `--json` output is a versioned envelope: the queue commands emit `schema:
   "queue/1.0"` with `app_version`, `state_dir`, `diagnostic`, and `payload`
-  fields; the review commands emit `schema: "review/1.0"`; `status` emits its
+  fields; the review commands emit `schema: "review/1.1"`; `status` emits its
   own `version` field.
+- Bare `caduceus queue` and `caduceus review` default to list (symmetric).
 - Exit codes:
 
 | Command | Exit codes |
@@ -75,8 +80,9 @@ threshold of 30 days. `--dry-run` reports eligible worktrees without removing
 them. The sweep takes the daemon lock and refuses to run while another tick
 holds it.
 
-## queue show [<owner/repo#n>] [--json]
+## queue / queue show [<owner/repo#n>] [--json]
 
+Bare `caduceus queue` is an alias for `queue show` with no issue (list form).
 List every queue entry as a table (key, phase, ticket type, attempts,
 generation, age) or print full detail for one entry, including its finalization
 checkpoint (branch, run id, stage, PR). Read-only: `show` snapshots under the
@@ -122,28 +128,23 @@ documented behaviour, not a bug (remove the label first to keep the issue out of
 the queue). The live path takes the daemon lock; `--dry-run` mirrors the same
 guards read-only.
 
-## review status [<owner/repo>] [--json]
+## review / review list [--json]
 
-Report the review queue: aggregate phase counts (queued, in_progress, done,
-failed, skipped, needs_attention) plus one line per entry, with the repository
-rendered in its canonical lowercase form. An optional `owner/repo` filter
-restricts the report to one repository. Read-only: the daemon lock is never
-taken and state is never written. `--json` emits the `review/1.0` envelope with
-`counts` and the full per-row field set — repo, PR, base SHA, head SHA, merge
-base, review state, run id, review generation, execution attempts, execution
-status, verdict, last error, reviewed-at, publication state, publication attempt
-count, next publication attempt, last publish error. `execution status` is a
-derived presentation field (parsed from the latest same-generation history
-row's durable `ReviewResult.status`), not a stored column; `verdict` holds the
-outcome. On a corrupt review store the JSON path emits
+Bare `caduceus review` is an alias for `review list`. List every review queue
+entry as a table (key, phase, attempts, generation, verdict, publication,
+run id) with aggregate phase counts (queued, in_progress, done, failed,
+skipped, needs_attention) in the header — the former `review status` surface.
+Read-only: the daemon lock is never taken and state is never written.
+`--json` emits the `review/1.1` envelope with `counts` and the full per-row
+field set — repo, PR, base SHA, head SHA, merge base, review state, run id,
+review generation, execution attempts, execution status, verdict, last error,
+reviewed-at, publication state, publication attempt count, next publication
+attempt, last publish error. `execution status` is a derived presentation field
+(parsed from the latest same-generation history row's durable
+`ReviewResult.status`), not a stored column; `verdict` holds the outcome. An
+empty queue still prints the counts header plus `review queue: no entries`. On
+a corrupt review store the JSON path emits
 `diagnostic: "corrupt_review_state"` with a non-zero exit.
-
-## review list [--json]
-
-List every review queue entry as a table (key, phase, attempts, generation,
-verdict, publication, run id). `--json` emits the `review/1.0` envelope with the
-full per-row field set (see `review status`). An empty queue prints `review
-queue: no entries`.
 
 ## review show <owner/repo> <pr> [--json]
 
@@ -156,6 +157,37 @@ surfaces as `last_publish_error: merged` on a `Done` row. History
 their parsed fields; older versions surface the raw document with a
 `parse_error` and are never back-migrated. A missing entry errors on the human
 path and emits a `"no_entry"` diagnostic (non-zero exit) with `--json`.
+
+## review reset <owner/repo> <pr> [--dry-run] [--json]
+
+Return a `Failed`, `Skipped`, or `NeedsAttention` review to `Queued` without
+bumping `review_generation` and without touching publication state. Refuses
+non-terminal phases and an active claim file. The live path takes the daemon
+lock; `--dry-run` is read-only and never takes it. `--json` emits the
+`review/1.1` envelope with the reset outcome (`key`, `previous_phase`,
+`review_generation`).
+
+## review reprocess <owner/repo> <pr> [--dry-run] [--json]
+
+Create a new generation for a terminal review (`Failed`, `Skipped`,
+`NeedsAttention`, or `Done`): bump `review_generation`, re-arm publication
+atomically (`Pending`, attempts 0, clear `next_publish_at` /
+`last_publish_error`), and move the entry to `Queued`. Refuses `Queued` /
+`InProgress` and an active claim file. Like `queue reprocess`, the live path
+uses the review exclusive lock but does not take the daemon lock. `--json`
+emits `action: "reprocess"` with `previous_generation` and `new_generation`.
+
+## review remove <owner/repo> <pr> [--dry-run] [--force] [--json]
+
+Drop every review queue entry for the PR and the per-PR `ReviewState` sidecar.
+History rows are retained (audit trail). After removal the PR is eligible again
+on the next discovery pass — that is intentional. Refuses `InProgress` by
+default; `--force` relaxes the phase guard only. An active claim file is always
+refused. Never touches worktrees, fork quarantine, remote branches, or PRs
+(those belong to the reaper / `worktree-gc`). The live path takes the daemon
+lock; `--dry-run` mirrors the same guards read-only. `--json` emits a
+`ReviewRemoveOutcome`-shaped payload (`key`, `phase`, `dropped_state`,
+`removed_queue_keys`).
 
 Review CLI field semantics and sticky-comment behaviour are covered in
 [docs/auto-review.md](auto-review.md); module map in

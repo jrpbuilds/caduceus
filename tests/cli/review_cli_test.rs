@@ -1,17 +1,17 @@
-//! `caduceus review` — review observability CLI.
+//! `caduceus review` — review operator CLI.
 //!
 //! These tests drive the CLI as a subprocess via
 //! `env!("CARGO_BIN_EXE_caduceus")` against BOTH state backends and
 //! check:
 //!
-//! * `review status [<repo>]` — aggregate phase counts plus one line
-//!   per entry (human) and the full per-row field set (JSON).
-//! * `review list` — the queue as a table (human) and full rows (JSON).
+//! * Bare `review` / `review list` — table with aggregate phase counts
+//!   in the header (human) and `counts` + full rows (JSON, `review/1.1`).
 //! * `review show <repo> <pr>` — full detail + run history, with
 //!   defensive `result_json` parsing (old schema versions never
 //!   crash and are surfaced raw with a `parse_error`).
+//! * `review reset|reprocess|remove` — terminal recovery mutations
+//!   (dry-run, daemon.lock, claim-file, phase guards) on both backends.
 //! * Missing entry → `no_entry` diagnostic on the JSON path.
-//! * Read-only: the subcommands never mutate the review stores.
 //! * `$CADUCEUS_CONFIG` is honoured, including `state_backend: sqlite`.
 
 use std::fs;
@@ -311,121 +311,49 @@ fn help_lists_review_subcommands() {
     let output = run_cli(&dir, Backend::Json, &["review", "--help"]);
     assert_success(&output);
     let stdout = String::from_utf8_lossy(&output.stdout);
-    for needle in ["status", "list", "show"] {
+    for needle in ["list", "show", "reset", "reprocess", "remove"] {
         assert!(stdout.contains(needle), "missing {needle} in {stdout}");
     }
+    assert!(
+        !stdout.lines().any(|l| l.trim_start().starts_with("status")),
+        "status must be removed from help: {stdout}"
+    );
 }
 
 // ---------------------------------------------------------------------------
-// status
+// list (default; former status counts folded into the header)
 // ---------------------------------------------------------------------------
 
 #[test]
-fn status_human_shows_counts_and_entries() {
+fn bare_review_defaults_to_list() {
     for backend in [Backend::Json, Backend::Sqlite] {
-        let dir = tempdir(&format!("review-status-{backend:?}"));
+        let dir = tempdir(&format!("review-bare-{backend:?}"));
         seed_standard(&dir, backend);
-        let output = run_cli(&dir, backend, &["review", "status"]);
+        let output = run_cli(&dir, backend, &["review"]);
         assert_success(&output);
         let stdout = String::from_utf8_lossy(&output.stdout);
-        assert!(stdout.contains("caduceus review status"), "got {stdout}");
+        assert!(stdout.contains("caduceus review list"), "got {stdout}");
         assert!(stdout.contains("review queue: 3 entries"), "got {stdout}");
-        assert!(stdout.contains("phases:"), "got {stdout}");
-        assert!(stdout.contains("queued: 1"), "got {stdout}");
-        assert!(stdout.contains("done: 2"), "got {stdout}");
-        // Per-entry lines carry the key presentation fields (repo in
-        // its canonical lowercase form on both backends).
+        assert!(stdout.contains("queued=1"), "got {stdout}");
+        assert!(stdout.contains("done=2"), "got {stdout}");
         assert!(
             stdout.contains("owner/repo#42@aaaaaaaaaaaa"),
             "got {stdout}"
         );
-        assert!(
-            stdout.contains("verdict=fail publication=published run=RUN-B"),
-            "got {stdout}"
-        );
     }
 }
 
 #[test]
-fn status_json_emits_envelope_counts_and_full_rows() {
-    for backend in [Backend::Json, Backend::Sqlite] {
-        let dir = tempdir(&format!("review-status-json-{backend:?}"));
-        seed_standard(&dir, backend);
-        let output = run_cli(&dir, backend, &["review", "status", "--json"]);
-        assert_success(&output);
-        let envelope = parse_json(&output);
-        assert_eq!(envelope["schema"], "review/1.0");
-        assert_eq!(envelope["app_version"], env!("CARGO_PKG_VERSION"));
-        assert_eq!(envelope["diagnostic"], serde_json::Value::Null);
-        let counts = &envelope["payload"]["counts"];
-        assert_eq!(counts["queued"], 1);
-        assert_eq!(counts["done"], 2);
-        assert_eq!(counts["failed"], 0);
-        let entries = &envelope["payload"]["entries"];
-        assert_eq!(entries.as_array().unwrap().len(), 3);
-
-        // Done-pass row (A): every field is present with the
-        // derived execution status and state-joined verdict.
-        let a = row_by_pr(entries, PR_A);
-        assert_eq!(a["repo"], "owner/repo");
-        assert_eq!(a["review_state"], "done");
-        assert_eq!(a["run_id"], "RUN-A");
-        assert_eq!(a["review_generation"], 1);
-        assert_eq!(a["execution_attempts"], 0);
-        assert_eq!(a["execution_status"], "success");
-        assert_eq!(a["verdict"], "pass");
-        assert_eq!(a["publication_state"], "published");
-        assert_eq!(a["publication_attempt_count"], 1);
-        assert!(a["reviewed_at"].is_string(), "reviewed_at missing: {a}");
-        assert!(a["base_sha"].is_string(), "base_sha missing: {a}");
-        assert!(a["head_sha"].is_string(), "head_sha missing: {a}");
-        assert!(a["merge_base"].is_string(), "merge_base missing: {a}");
-
-        // Done-fail row (B): execution is success, verdict is fail —
-        // the two never conflate.
-        let b = row_by_pr(entries, PR_B);
-        assert_eq!(b["execution_status"], "success");
-        assert_eq!(b["verdict"], "fail");
-        assert_eq!(b["run_id"], "RUN-B");
-
-        // Queued row (C): no run yet.
-        let c = row_by_pr(entries, PR_C);
-        assert_eq!(c["review_state"], "queued");
-        assert_eq!(c["run_id"], serde_json::Value::Null);
-        assert_eq!(c["execution_status"], serde_json::Value::Null);
-        assert_eq!(c["verdict"], serde_json::Value::Null);
-        assert_eq!(c["publication_state"], "pending");
-    }
-}
-
-#[test]
-fn status_filters_by_repo() {
-    for backend in [Backend::Json, Backend::Sqlite] {
-        let dir = tempdir(&format!("review-status-filter-{backend:?}"));
-        seed_standard(&dir, backend);
-        let output = run_cli(&dir, backend, &["review", "status", "Other/Repo", "--json"]);
-        assert_success(&output);
-        let envelope = parse_json(&output);
-        let counts = &envelope["payload"]["counts"];
-        assert_eq!(counts["queued"], 0, "filter must drop the queued row");
-        assert_eq!(counts["done"], 1);
-        let entries = &envelope["payload"]["entries"];
-        assert_eq!(entries.as_array().unwrap().len(), 1);
-        assert_eq!(entries[0]["pr"], PR_B);
-    }
-}
-
-// ---------------------------------------------------------------------------
-// list
-// ---------------------------------------------------------------------------
-
-#[test]
-fn list_human_renders_table() {
+fn list_human_renders_counts_and_table() {
     let dir = tempdir("review-list");
     seed_standard(&dir, Backend::Json);
     let output = run_cli(&dir, Backend::Json, &["review", "list"]);
     assert_success(&output);
     let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("caduceus review list"), "got {stdout}");
+    assert!(stdout.contains("phases:"), "got {stdout}");
+    assert!(stdout.contains("queued=1"), "got {stdout}");
+    assert!(stdout.contains("done=2"), "got {stdout}");
     for col in [
         "key",
         "phase",
@@ -445,19 +373,51 @@ fn list_human_renders_table() {
 }
 
 #[test]
-fn list_json_emits_full_rows_for_every_entry() {
+fn list_json_emits_counts_and_full_rows() {
     for backend in [Backend::Json, Backend::Sqlite] {
         let dir = tempdir(&format!("review-list-json-{backend:?}"));
         seed_standard(&dir, backend);
         let output = run_cli(&dir, backend, &["review", "list", "--json"]);
         assert_success(&output);
         let envelope = parse_json(&output);
-        assert_eq!(envelope["schema"], "review/1.0");
+        assert_eq!(envelope["schema"], "review/1.1");
+        assert_eq!(envelope["app_version"], env!("CARGO_PKG_VERSION"));
         assert_eq!(envelope["diagnostic"], serde_json::Value::Null);
-        let entries = envelope["payload"]["entries"].as_array().unwrap();
-        assert_eq!(entries.len(), 3);
-        // Every field exists on each row.
-        for row in entries {
+        let counts = &envelope["payload"]["counts"];
+        assert_eq!(counts["queued"], 1);
+        assert_eq!(counts["done"], 2);
+        assert_eq!(counts["failed"], 0);
+        let entries = &envelope["payload"]["entries"];
+        assert_eq!(entries.as_array().unwrap().len(), 3);
+
+        let a = row_by_pr(entries, PR_A);
+        assert_eq!(a["repo"], "owner/repo");
+        assert_eq!(a["review_state"], "done");
+        assert_eq!(a["run_id"], "RUN-A");
+        assert_eq!(a["review_generation"], 1);
+        assert_eq!(a["execution_attempts"], 0);
+        assert_eq!(a["execution_status"], "success");
+        assert_eq!(a["verdict"], "pass");
+        assert_eq!(a["publication_state"], "published");
+        assert_eq!(a["publication_attempt_count"], 1);
+        assert!(a["reviewed_at"].is_string(), "reviewed_at missing: {a}");
+        assert!(a["base_sha"].is_string(), "base_sha missing: {a}");
+        assert!(a["head_sha"].is_string(), "head_sha missing: {a}");
+        assert!(a["merge_base"].is_string(), "merge_base missing: {a}");
+
+        let b = row_by_pr(entries, PR_B);
+        assert_eq!(b["execution_status"], "success");
+        assert_eq!(b["verdict"], "fail");
+        assert_eq!(b["run_id"], "RUN-B");
+
+        let c = row_by_pr(entries, PR_C);
+        assert_eq!(c["review_state"], "queued");
+        assert_eq!(c["run_id"], serde_json::Value::Null);
+        assert_eq!(c["execution_status"], serde_json::Value::Null);
+        assert_eq!(c["verdict"], serde_json::Value::Null);
+        assert_eq!(c["publication_state"], "pending");
+
+        for row in entries.as_array().unwrap() {
             for field in [
                 "repo",
                 "pr",
@@ -494,49 +454,50 @@ fn empty_store_lists_placeholder() {
     let output = run_cli(&dir, Backend::Json, &["review", "list", "--json"]);
     assert_success(&output);
     let envelope = parse_json(&output);
+    assert_eq!(envelope["schema"], "review/1.1");
     assert_eq!(envelope["payload"]["entries"], serde_json::json!([]));
+    assert_eq!(envelope["payload"]["counts"]["queued"], 0);
+}
+
+#[test]
+fn status_subcommand_is_gone() {
+    let dir = tempdir("review-no-status");
+    let output = run_cli(&dir, Backend::Json, &["review", "status"]);
+    assert!(!output.status.success(), "status must be rejected");
 }
 
 // per-SHA verdict
 
 #[test]
-fn list_and_status_render_each_entrys_own_verdict() {
+fn list_renders_each_entrys_own_verdict() {
     for backend in [Backend::Json, Backend::Sqlite] {
         let dir = tempdir(&format!("review-per-sha-verdict-{backend:?}"));
         seed_multi_sha_pr(&dir, backend);
 
-        // JSON rows (list and status render the same ReviewRow).
-        for subcommand in ["list", "status"] {
-            let output = run_cli(&dir, backend, &["review", subcommand, "--json"]);
-            assert_success(&output);
-            let envelope = parse_json(&output);
-            let entries = &envelope["payload"]["entries"];
+        let output = run_cli(&dir, backend, &["review", "list", "--json"]);
+        assert_success(&output);
+        let envelope = parse_json(&output);
+        assert_eq!(envelope["schema"], "review/1.1");
+        let entries = &envelope["payload"]["entries"];
 
-            // OLD: its own run says FAIL even though the PR's current
-            // verdict is pass — the regression.
-            let old = row_by_head_sha(entries, SHA_OLD);
-            assert_eq!(old["review_generation"], 1);
-            assert_eq!(old["execution_status"], "success");
-            assert_eq!(
-                old["verdict"], "fail",
-                "superseded FAIL entry must render its own verdict, not the PR's current pass"
-            );
+        let old = row_by_head_sha(entries, SHA_OLD);
+        assert_eq!(old["review_generation"], 1);
+        assert_eq!(old["execution_status"], "success");
+        assert_eq!(
+            old["verdict"], "fail",
+            "superseded FAIL entry must render its own verdict, not the PR's current pass"
+        );
 
-            // NEW: the current run — pass, same as before.
-            let new = row_by_head_sha(entries, SHA_NEW);
-            assert_eq!(new["verdict"], "pass");
+        let new = row_by_head_sha(entries, SHA_NEW);
+        assert_eq!(new["verdict"], "pass");
 
-            // PENDING: no completed run, so it falls back to the
-            // PR-level last verdict (issue-Expected fallback).
-            let pending = row_by_head_sha(entries, SHA_PENDING);
-            assert_eq!(pending["execution_status"], serde_json::Value::Null);
-            assert_eq!(
-                pending["verdict"], "pass",
-                "entry with no run falls back to the PR last verdict"
-            );
-        }
+        let pending = row_by_head_sha(entries, SHA_PENDING);
+        assert_eq!(pending["execution_status"], serde_json::Value::Null);
+        assert_eq!(
+            pending["verdict"], "pass",
+            "entry with no run falls back to the PR last verdict"
+        );
 
-        // Human renderers carry the same columns.
         let output = run_cli(&dir, backend, &["review", "list"]);
         assert_success(&output);
         let stdout = String::from_utf8_lossy(&output.stdout);
@@ -548,41 +509,22 @@ fn list_and_status_render_each_entrys_own_verdict() {
             stdout.contains("owner/repo#42@eeeeeeeeeeee\tqueued\t0\t3\tpass\t"),
             "PENDING list row must fall back to the PR verdict: {stdout}"
         );
-
-        let output = run_cli(&dir, backend, &["review", "status"]);
-        assert_success(&output);
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        assert!(
-            stdout.contains("owner/repo#42@aaaaaaaaaaaa  phase=done attempts=0 gen=1 verdict=fail"),
-            "OLD status line must show its own fail verdict: {stdout}"
-        );
-        assert!(
-            stdout
-                .contains("owner/repo#42@eeeeeeeeeeee  phase=queued attempts=0 gen=3 verdict=pass"),
-            "PENDING status line must fall back to the PR verdict: {stdout}"
-        );
     }
 }
 
 #[test]
-fn list_and_status_surface_unparsable_result_as_null_verdict() {
+fn list_surfaces_unparsable_result_as_null_verdict() {
     for backend in [Backend::Json, Backend::Sqlite] {
         let dir = tempdir(&format!("review-old-doc-verdict-{backend:?}"));
         seed_old_history(&dir, backend);
 
-        for subcommand in ["list", "status"] {
-            let output = run_cli(&dir, backend, &["review", subcommand, "--json"]);
-            // No panic, exit 0 — the defensive-parse contract.
-            assert_success(&output);
-            let envelope = parse_json(&output);
-            let entries = &envelope["payload"]["entries"];
-            let row = row_by_head_sha(entries, &"d".repeat(40));
-            // The entry HAS a run (an old-schema one): the verdict
-            // surfaces the defensive-parse null —, never
-            // back-migrated, never the PR-level substitution.
-            assert_eq!(row["verdict"], serde_json::Value::Null);
-            assert_eq!(row["execution_status"], serde_json::Value::Null);
-        }
+        let output = run_cli(&dir, backend, &["review", "list", "--json"]);
+        assert_success(&output);
+        let envelope = parse_json(&output);
+        let entries = &envelope["payload"]["entries"];
+        let row = row_by_head_sha(entries, &"d".repeat(40));
+        assert_eq!(row["verdict"], serde_json::Value::Null);
+        assert_eq!(row["execution_status"], serde_json::Value::Null);
 
         // Human render: "-" in the verdict column, no crash.
         let output = run_cli(&dir, backend, &["review", "list"]);
@@ -642,7 +584,7 @@ fn show_json_includes_history_with_parsed_fields() {
         );
         assert_success(&output);
         let envelope = parse_json(&output);
-        assert_eq!(envelope["schema"], "review/1.0");
+        assert_eq!(envelope["schema"], "review/1.1");
         let entry = &envelope["payload"]["entry"];
         assert_eq!(entry["repo"], "other/repo");
         assert_eq!(entry["pr"], 7);
@@ -724,7 +666,7 @@ fn show_missing_entry_json_emits_no_entry_diagnostic() {
     );
     assert!(!output.status.success(), "expected non-zero exit");
     let envelope = parse_json(&output);
-    assert_eq!(envelope["schema"], "review/1.0");
+    assert_eq!(envelope["schema"], "review/1.1");
     assert_eq!(envelope["diagnostic"], "no_entry");
     assert_eq!(envelope["payload"], serde_json::Value::Null);
 }
