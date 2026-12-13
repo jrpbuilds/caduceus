@@ -40,6 +40,7 @@ which = "8"
 shellexpand = "3"
 sha2 = "0.11"
 hex = "0.4"
+base64 = "0.22"
 walkdir = "2"
 libc = "0.2"
 nix = { version = "0.32", default-features = false, features = ["feature", "fs", "process", "signal", "time", "user"] }

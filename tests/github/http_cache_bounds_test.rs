@@ -45,7 +45,7 @@ fn entry_cap_evicts_least_recently_used() {
 fn byte_cap_evicts_until_under_ceiling() {
     let state_dir = tempdir("cache-bytes");
     // Three ~400-byte bodies cannot all fit under a 900-byte ceiling
-    // once keys/etags/urls are counted.
+    // once base64 body weight + keys/etags/urls are counted.
     let cache = HttpCache::open_with_limits(&state_dir, 64, 900).expect("open");
     let body = vec![b'x'; 400];
 
@@ -106,6 +106,23 @@ fn put_defers_disk_write_until_flush() {
 }
 
 #[test]
+fn get_hit_does_not_mark_cache_dirty() {
+    let state_dir = tempdir("cache-touch-clean");
+    let cache = HttpCache::open_with_limits(&state_dir, 8, 1024 * 1024).expect("open");
+    cache
+        .put("hot".into(), entry("\"h\"", b"body"))
+        .expect("put");
+    cache.flush().expect("flush");
+    assert!(!cache.is_dirty(), "flush clears dirty");
+
+    assert!(cache.get("hot").is_some());
+    assert!(
+        !cache.is_dirty(),
+        "LRU touch must not dirty the cache; all-304 ticks must not rewrite"
+    );
+}
+
+#[test]
 fn open_trims_oversized_legacy_cache_without_operator() {
     let state_dir = tempdir("cache-heal");
     let cache_dir = state_dir.join("cache");
@@ -132,6 +149,50 @@ fn open_trims_oversized_legacy_cache_without_operator() {
     let reopened = HttpCache::open_with_limits(&state_dir, 2, 1024 * 1024).expect("reopen");
     assert_eq!(reopened.len(), 2, "trimmed file must persist across opens");
     assert!(path.exists());
+}
+
+#[test]
+fn legacy_json_byte_array_body_still_loads() {
+    // Pre-base64 installs stored body as a JSON array of numbers.
+    let state_dir = tempdir("cache-legacy-body");
+    let cache_dir = state_dir.join("cache");
+    std::fs::create_dir_all(&cache_dir).expect("mkdir");
+    let path = cache_dir.join("http.json");
+    let key = cache_key("https://api.github.com/repos/o/r/issues", ACCEPT_VALUE);
+    let legacy = serde_json::json!({
+        "by_key": {
+            key.clone(): {
+                "etag": "\"legacy\"",
+                "status": 200,
+                "body": [91, 93],
+                "final_url": "https://api.github.com/repos/o/r/issues"
+            }
+        }
+    });
+    std::fs::write(&path, serde_json::to_vec(&legacy).unwrap()).expect("write legacy");
+
+    let cache = HttpCache::open(&state_dir).expect("open legacy");
+    let hit = cache.get(&key).expect("legacy entry loads");
+    assert_eq!(hit.body, b"[]");
+    assert_eq!(hit.etag, "\"legacy\"");
+}
+
+#[test]
+fn flushed_bodies_are_base64_on_disk() {
+    let state_dir = tempdir("cache-b64");
+    let cache = HttpCache::open_with_limits(&state_dir, 8, 1024 * 1024).expect("open");
+    cache.put("k".into(), entry("\"e\"", b"hi")).expect("put");
+    cache.flush().expect("flush");
+
+    let raw = std::fs::read_to_string(cache.path()).expect("read");
+    assert!(
+        raw.contains("\"body\":\"aGk=\""),
+        "body must serialize as base64, got {raw}"
+    );
+    assert!(
+        !raw.contains("\"body\":[104,"),
+        "body must not use the legacy number-array encoding"
+    );
 }
 
 #[test]

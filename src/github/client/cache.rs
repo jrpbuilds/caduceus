@@ -1,21 +1,28 @@
 //! Persistent conditional ETag cache for the GitHub API client.
 //!
-//! The on-disk file is bounded by entry count and approximate byte
-//! weight. Inserts and LRU touches update an in-memory map and mark
-//! the cache dirty; a single atomic rewrite happens on [`HttpCache::flush`]
-//! (called at tick end and from [`Drop`]). Oversized caches from older
-//! installs are trimmed on open so upgrades are self-healing.
+//! The on-disk file is bounded by entry count and estimated JSON
+//! byte weight. Mutations update an in-memory map and mark the cache
+//! dirty; a single atomic rewrite happens on [`HttpCache::flush`]
+//! (called at tick end and from [`Drop`]). LRU hit stamps stay
+//! in-memory only until the next mutation-triggered flush. Oversized
+//! caches from older installs are trimmed on open so upgrades are
+//! self-healing.
 
 use std::collections::BTreeMap;
+use std::fmt;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
-use serde::{Deserialize, Serialize};
+use base64::engine::general_purpose::STANDARD as BASE64;
+use base64::Engine;
+use serde::de::{self, SeqAccess, Visitor};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::infra::error::{CaduceusError, CaduceusResult};
 
 use super::http_helpers::{HTTP_CACHE_FILENAME, HTTP_CACHE_MAX_BYTES, HTTP_CACHE_MAX_ENTRIES};
+
 /// One cached response keyed by full URL + Accept header. The
 /// body is stored alongside the ETag so a 304 can reuse the last
 /// successfully parsed body verbatim. `link` preserves the GitHub
@@ -25,6 +32,10 @@ use super::http_helpers::{HTTP_CACHE_FILENAME, HTTP_CACHE_MAX_BYTES, HTTP_CACHE_
 pub struct CacheEntry {
     pub etag: String,
     pub status: u16,
+    #[serde(
+        serialize_with = "serialize_body_base64",
+        deserialize_with = "deserialize_body_compat"
+    )]
     pub body: Vec<u8>,
     pub final_url: String,
     /// Raw `Link` header from the cached 2xx response, if any.
@@ -38,6 +49,50 @@ pub struct CacheEntry {
 
 fn is_zero_u64(value: &u64) -> bool {
     *value == 0
+}
+
+fn serialize_body_base64<S>(body: &[u8], serializer: S) -> Result<S::Ok, S::Error>
+where
+    S: Serializer,
+{
+    serializer.serialize_str(&BASE64.encode(body))
+}
+
+fn deserialize_body_compat<'de, D>(deserializer: D) -> Result<Vec<u8>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    struct BodyVisitor;
+
+    impl<'de> Visitor<'de> for BodyVisitor {
+        type Value = Vec<u8>;
+
+        fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+            formatter.write_str("a base64 string or a legacy JSON byte array")
+        }
+
+        fn visit_str<E>(self, value: &str) -> Result<Self::Value, E>
+        where
+            E: de::Error,
+        {
+            BASE64
+                .decode(value.as_bytes())
+                .map_err(|err| E::custom(format!("invalid base64 body: {err}")))
+        }
+
+        fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+        where
+            A: SeqAccess<'de>,
+        {
+            let mut body = Vec::with_capacity(seq.size_hint().unwrap_or(0));
+            while let Some(byte) = seq.next_element::<u8>()? {
+                body.push(byte);
+            }
+            Ok(body)
+        }
+    }
+
+    deserializer.deserialize_any(BodyVisitor)
 }
 
 /// Persistent conditional cache rooted at `<state_dir>/cache/http.json`.
@@ -99,9 +154,20 @@ impl HttpCache {
         let trimmed = enforce_bounds(&mut state, max_entries, max_bytes);
         if trimmed {
             // Persist the healed bound immediately so the next tick
-            // does not re-parse an unbounded legacy file.
-            write_cache_file(&path, &state)?;
-            state.dirty = false;
+            // does not re-parse an unbounded legacy file. Cache I/O
+            // is advisory: a transient write failure keeps the
+            // in-memory trim and retries on the tick-end flush.
+            match write_cache_file(&path, &state) {
+                Ok(()) => state.dirty = false,
+                Err(err) => {
+                    tracing::warn!(
+                        error = %err,
+                        path = %path.display(),
+                        "http cache heal write failed; continuing with trimmed in-memory state"
+                    );
+                    state.dirty = true;
+                }
+            }
         }
         Ok(Self {
             path,
@@ -143,6 +209,12 @@ impl HttpCache {
         total_weight(&guard)
     }
 
+    /// Whether the in-memory map has unflushed mutations (test seam).
+    pub fn is_dirty(&self) -> bool {
+        let guard = self.state.lock().expect("http cache lock poisoned");
+        guard.dirty
+    }
+
     /// Build a fresh cache instance pointing at the same file.
     /// Used by [`Client::new`] to clone the inert cache without
     /// sharing the mutex across callers.
@@ -158,7 +230,8 @@ impl HttpCache {
     /// Borrow the cached entry for *key*. Returns `None` when there
     /// is no entry, when the entry's stored ETag is malformed, or
     /// when the stored ETag is the empty string. A hit advances the
-    /// LRU stamp (disk write deferred until flush).
+    /// in-memory LRU stamp without marking the cache dirty — stamps
+    /// persist on the next mutation-triggered flush.
     pub fn get(&self, key: &str) -> Option<CacheEntry> {
         let mut guard = self.state.lock().expect("http cache lock poisoned");
         let entry = match guard.by_key.get(key) {
@@ -196,41 +269,75 @@ impl HttpCache {
     /// Safe to call repeatedly; the tick path flushes once at the end.
     pub fn flush(&self) -> CaduceusResult<()> {
         let mut guard = self.state.lock().expect("http cache lock poisoned");
-        if !guard.dirty {
-            return Ok(());
-        }
-        write_cache_file(&self.path, &guard)?;
-        guard.dirty = false;
-        Ok(())
+        flush_locked(&self.path, &mut guard)
     }
 }
 
 impl Drop for HttpCache {
     fn drop(&mut self) {
-        // Best-effort: a failed flush leaves the previous on-disk
-        // snapshot, which remains a valid (possibly stale) cache.
-        let _ = self.flush();
+        // Poison-tolerant best-effort flush. A panic while holding
+        // the mutex must not double-panic from Drop and abort.
+        let Ok(mut guard) = self.state.lock() else {
+            return;
+        };
+        if !guard.dirty {
+            return;
+        }
+        if write_cache_file(&self.path, &guard).is_ok() {
+            guard.dirty = false;
+        }
     }
+}
+
+fn flush_locked(path: &Path, state: &mut CacheState) -> CaduceusResult<()> {
+    if !state.dirty {
+        return Ok(());
+    }
+    write_cache_file(path, state)?;
+    state.dirty = false;
+    Ok(())
 }
 
 fn touch(state: &mut CacheState, key: &str) {
     state.access_clock = state.access_clock.saturating_add(1);
     let stamp = state.access_clock;
     if let Some(entry) = state.by_key.get_mut(key) {
-        if entry.accessed_at != stamp {
-            entry.accessed_at = stamp;
-            state.dirty = true;
-        }
+        entry.accessed_at = stamp;
+        // Deliberately leave `dirty` alone: hit stamps stay
+        // in-memory so all-304 ticks do not rewrite the file.
     }
 }
 
+/// Estimated on-disk JSON contribution for one entry under the
+/// current encoding (base64 body string + JSON string fields).
 fn entry_weight(key: &str, entry: &CacheEntry) -> usize {
-    key.len()
-        .saturating_add(entry.etag.len())
-        .saturating_add(entry.body.len())
-        .saturating_add(entry.final_url.len())
-        .saturating_add(entry.link.as_ref().map_or(0, String::len))
-        .saturating_add(std::mem::size_of::<u64>())
+    // Rough JSON object framing for the entry value plus the map key.
+    const ENTRY_FRAMING: usize = 64;
+    json_string_weight(key)
+        .saturating_add(json_string_weight(&entry.etag))
+        .saturating_add(base64_json_string_weight(entry.body.len()))
+        .saturating_add(json_string_weight(&entry.final_url))
+        .saturating_add(
+            entry
+                .link
+                .as_ref()
+                .map_or(0, |link| json_string_weight(link)),
+        )
+        .saturating_add(ENTRY_FRAMING)
+}
+
+fn json_string_weight(value: &str) -> usize {
+    // Quotes plus content; escapes are rare in our keys/URLs/etags.
+    value.len().saturating_add(2)
+}
+
+fn base64_json_string_weight(raw_len: usize) -> usize {
+    // STANDARD base64 length is 4 * ceil(n / 3), plus JSON quotes.
+    let encoded = raw_len
+        .saturating_add(2)
+        .saturating_div(3)
+        .saturating_mul(4);
+    encoded.saturating_add(2)
 }
 
 fn total_weight(state: &CacheState) -> usize {
@@ -242,26 +349,55 @@ fn total_weight(state: &CacheState) -> usize {
 }
 
 /// Evict least-recently-used entries until both ceilings hold.
-/// Returns `true` when at least one entry was removed.
+/// Uses a single O(n log n) pass so legacy self-heal of large files
+/// does not stall the first post-upgrade tick. Returns `true` when
+/// at least one entry was removed.
 fn enforce_bounds(state: &mut CacheState, max_entries: usize, max_bytes: usize) -> bool {
-    let mut evicted = false;
-    while state.by_key.len() > max_entries || total_weight(state) > max_bytes {
-        if state.by_key.len() <= 1 {
-            // A single entry may exceed the byte ceiling (response
-            // bodies are capped at MAX_BODY_BYTES). Keep it so a
-            // freshly inserted hot key is not discarded immediately.
-            break;
-        }
-        let victim = state
-            .by_key
-            .iter()
-            .min_by_key(|(key, entry)| (entry.accessed_at, key.as_str()))
-            .map(|(key, _)| key.clone());
-        let Some(victim) = victim else {
-            break;
+    let len = state.by_key.len();
+    if len == 0 {
+        return false;
+    }
+    let weight = total_weight(state);
+    if len <= max_entries && weight <= max_bytes {
+        return false;
+    }
+    if len == 1 {
+        // A single entry may exceed the byte ceiling (response
+        // bodies are capped at MAX_BODY_BYTES). Keep it so a
+        // freshly inserted hot key is not discarded immediately.
+        return false;
+    }
+
+    let mut ranked: Vec<(u64, String, usize)> = state
+        .by_key
+        .iter()
+        .map(|(key, entry)| (entry.accessed_at, key.clone(), entry_weight(key, entry)))
+        .collect();
+    // Hottest first; tie-break by key for determinism.
+    ranked.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+
+    let mut keep = BTreeMap::new();
+    let mut kept_weight = 0usize;
+    for (idx, (_stamp, key, entry_weight)) in ranked.into_iter().enumerate() {
+        let Some(entry) = state.by_key.remove(&key) else {
+            continue;
         };
-        state.by_key.remove(&victim);
-        evicted = true;
+        let would_exceed_entries = keep.len() >= max_entries;
+        let would_exceed_bytes = kept_weight
+            .checked_add(entry_weight)
+            .is_none_or(|next| next > max_bytes);
+        // Always keep the hottest entry even when it alone exceeds
+        // the byte ceiling (mirrors the previous single-entry latch).
+        if idx > 0 && (would_exceed_entries || would_exceed_bytes) {
+            continue;
+        }
+        kept_weight = kept_weight.saturating_add(entry_weight);
+        keep.insert(key, entry);
+    }
+
+    let evicted = keep.len() < len;
+    state.by_key = keep;
+    if evicted {
         state.dirty = true;
     }
     evicted

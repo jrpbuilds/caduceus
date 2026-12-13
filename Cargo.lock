@@ -154,6 +154,7 @@ name = "caduceus"
 version = "2.2.0"
 dependencies = [
  "assert_fs",
+ "base64",
  "chrono",
  "clap",
  "fs2",
