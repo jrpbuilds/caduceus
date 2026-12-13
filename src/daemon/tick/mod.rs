@@ -99,7 +99,7 @@ pub fn run() -> CaduceusResult<u8> {
         .map_err(|err| CaduceusError::Other(format!("block idle signals: {err}")))?;
     let cfg = Config::load()?;
     let log_path = cfg.log_path.clone();
-    let _log_guard = logging::init(&log_path)?;
+    let _log_guard = logging::init_with_rotation(&log_path, cfg.log_max_bytes, cfg.log_keep_files)?;
     let outcome = run_blocking(cfg)?;
     Ok(exit_code_for(&outcome))
 }

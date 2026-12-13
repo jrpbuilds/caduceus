@@ -260,7 +260,11 @@ pub fn run() -> CaduceusResult<()> {
             // subscriber is installed on this path — lands in
             // `<state_dir>/processor.log`. Mirrors the documented order
             // of the cron entry point `tick::run`.
-            let _log_guard = caduceus::logging::init(&cfg.log_path)?;
+            let _log_guard = caduceus::logging::init_with_rotation(
+                &cfg.log_path,
+                cfg.log_max_bytes,
+                cfg.log_keep_files,
+            )?;
             let (host_name, host_email) = caduceus::finalize::commit::host_git_identity();
             let name_from_tier3 = cfg.git_author_name.is_none() && host_name.is_none();
             let email_from_tier3 = cfg.git_author_email.is_none() && host_email.is_none();

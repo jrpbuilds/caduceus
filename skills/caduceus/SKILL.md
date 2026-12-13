@@ -81,9 +81,12 @@ When triggered, this skill should:
    `<state_dir>/runs/<run_id>.dry-run.md` (only when dry-run). The
    daemon `processor.log` lives at `<state_dir>/processor.log` and the
    heartbeat envelope sits at `<state_dir>/runs/<run_id>.heartbeat`.
-   `hermes caduceus logs` is the operator-facing way to read the first
-   two without knowing those paths (see the troubleshooting step
-   above).
+   `hermes caduceus logs` reads the live `processor.log` only; older
+   lines after a size rotation are `processor.log.1`, `processor.log.2`,
+   and so on. One daemon should own a given `log_path`.
+   `hermes caduceus logs` is the operator-facing way to read the live
+   log and a run transcript without knowing those paths (see the
+   troubleshooting step above).
 
 - Status / queue / “why isn’t issue #N claimed?”
 - Configure watched repos, OCI sandbox, or Auto Review
@@ -176,6 +179,8 @@ Resolution: `$CADUCEUS_CONFIG` → `$HERMES_HOME/config.yaml` `caduceus:` →
 | `auto_review` | opt-in PR review block |
 | `dry_run` | preview without GitHub side effects |
 | `state_backend` | `json` (default) or `sqlite` |
+| `log_max_bytes` | rotate `processor.log` at this size; default `10485760`; `0` = unbounded |
+| `log_keep_files` | rotated archives to keep (`processor.log.1` …); default `5`; max `1024`; `0` = unbounded |
 
 `sandbox.network`: `none` (loopback) or `unrestricted` (engine bridge —
 never host).

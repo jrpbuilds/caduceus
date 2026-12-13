@@ -36,6 +36,8 @@ pub const CANONICAL_CONFIG_KEYS: &[&str] = &[
     "feedback_author_allowlist",
     "github_token",
     "http_timeout_seconds",
+    "log_keep_files",
+    "log_max_bytes",
     "log_path",
     "max_retries_per_issue",
     "max_reviews_per_tick",

@@ -4,7 +4,9 @@
 //!
 //! * File — compact structured JSON lines under `<state_dir>/processor.log`,
 //!   written through a non-blocking writer so worker heartbeats never
-//!   stall on disk pressure.
+//!   stall on disk pressure. Size-based rotation (default 10 MiB × 5
+//!   archives) keeps the log directory bounded; `log_max_bytes: 0` or
+//!   `log_keep_files: 0` restores unbounded append.
 //! * Stderr — human-readable warnings and errors, suitable for
 //!   operators tailing the daemon in a terminal.
 //!
@@ -23,9 +25,12 @@
 //! [`redact`] to sanitise any user-supplied string before it reaches
 //! the log stream.
 
-use std::io::IsTerminal;
+use std::fs::{File, OpenOptions};
+use std::io::{self, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+
+use crate::infra::config::{DEFAULT_LOG_KEEP_FILES, DEFAULT_LOG_MAX_BYTES};
 
 use tracing_appender::non_blocking::WorkerGuard;
 use tracing_subscriber::filter::{EnvFilter, LevelFilter};
@@ -49,6 +54,209 @@ pub struct LogGuard {
     log_path: PathBuf,
 }
 
+/// Append-only writer that rotates the live log by size.
+///
+/// Rotation is enabled only when both `max_bytes` and `keep_files`
+/// are greater than zero. An existing live file is opened in append
+/// mode and never truncated: the first write that finds the live
+/// file already at or above `max_bytes` renames it to `{name}.1`
+/// (shifting older archives) and starts a new live file. `0` in
+/// either bound matches the pre-rotation unbounded-append behaviour.
+///
+/// One process should own a given log path. A cron tick and a
+/// manual `caduceus run` can still overlap; before each write this
+/// type checks that its handle still names the live path and reopens
+/// that path when another process has rotated it. Two rotations in
+/// the same instant can race — do not point two daemons at one
+/// `log_path` on purpose.
+///
+/// A failed rotation does not drop later records. The writer notes
+/// the error once on stderr, disables further rotation for this
+/// handle, and keeps appending to the file it has open.
+#[derive(Debug)]
+pub struct SizeRotatingWriter {
+    path: PathBuf,
+    max_bytes: u64,
+    keep_files: u32,
+    file: File,
+    len: u64,
+    rotation_broken: bool,
+}
+
+impl SizeRotatingWriter {
+    /// Open *path* for append, creating it if missing. Parent
+    /// directories must already exist. When `keep_files` is greater
+    /// than zero, archives numbered above that cap are removed.
+    pub fn open(path: &Path, max_bytes: u64, keep_files: u32) -> io::Result<Self> {
+        if keep_files > 0 {
+            prune_excess_archives(path, keep_files);
+        }
+        let file = OpenOptions::new().create(true).append(true).open(path)?;
+        let len = file.metadata()?.len();
+        Ok(Self {
+            path: path.to_path_buf(),
+            max_bytes,
+            keep_files,
+            file,
+            len,
+            rotation_broken: false,
+        })
+    }
+
+    fn rotation_enabled(&self) -> bool {
+        !self.rotation_broken && self.max_bytes > 0 && self.keep_files > 0
+    }
+
+    fn disable_rotation(&mut self, err: &io::Error) {
+        if !self.rotation_broken {
+            eprintln!(
+                "caduceus: processor log rotation disabled after error ({err}); appending to {}",
+                self.path.display()
+            );
+        }
+        self.rotation_broken = true;
+    }
+
+    /// If another process renamed the live file out from under this
+    /// handle, reopen the live path and resync the size counter.
+    fn resync_live_file(&mut self) {
+        match std::fs::metadata(&self.path) {
+            Ok(path_meta) => match self.file.metadata() {
+                Ok(fd_meta) if same_file(&path_meta, &fd_meta) => {
+                    if path_meta.len() > self.len {
+                        self.len = path_meta.len();
+                    }
+                    return;
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    self.disable_rotation(&err);
+                    return;
+                }
+            },
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => {
+                self.disable_rotation(&err);
+                return;
+            }
+        }
+        match OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.path)
+        {
+            Ok(file) => {
+                self.len = file.metadata().map(|meta| meta.len()).unwrap_or(0);
+                self.file = file;
+            }
+            Err(err) => self.disable_rotation(&err),
+        }
+    }
+
+    fn reopen_live(&mut self) -> io::Result<()> {
+        let file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.path)?;
+        self.len = file.metadata()?.len();
+        self.file = file;
+        Ok(())
+    }
+
+    fn shift_archives(&self) -> io::Result<()> {
+        let n = self.keep_files;
+        let _ = std::fs::remove_file(archive_path(&self.path, n));
+        for i in (1..n).rev() {
+            let from = archive_path(&self.path, i);
+            let to = archive_path(&self.path, i + 1);
+            match std::fs::rename(&from, &to) {
+                Ok(()) => {}
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                Err(err) => return Err(err),
+            }
+        }
+        Ok(())
+    }
+
+    fn rotate(&mut self) -> io::Result<()> {
+        self.file.flush()?;
+        self.shift_archives()?;
+        std::fs::rename(&self.path, archive_path(&self.path, 1))?;
+        match self.reopen_live() {
+            Ok(()) => Ok(()),
+            Err(err) => {
+                // The live path was renamed away. Recreate it so later
+                // appends are not stuck on the archive inode.
+                let _ = self.reopen_live();
+                Err(err)
+            }
+        }
+    }
+}
+
+impl Write for SizeRotatingWriter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if self.rotation_enabled() {
+            self.resync_live_file();
+        }
+        if self.rotation_enabled() && self.len >= self.max_bytes {
+            if let Err(err) = self.rotate() {
+                self.disable_rotation(&err);
+            }
+        }
+        let n = self.file.write(buf)?;
+        self.len = self.len.saturating_add(n as u64);
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.file.flush()
+    }
+}
+
+/// Delete `processor.log.{keep+1}` and above until a number is
+/// missing, so a lowered `log_keep_files` takes effect on open.
+/// `keep_files == 0` is not called: disabling rotation leaves
+/// existing archives in place.
+fn prune_excess_archives(path: &Path, keep_files: u32) {
+    const SWEEP_LIMIT: u32 = 4096;
+    let start = keep_files.saturating_add(1);
+    let end = start.saturating_add(SWEEP_LIMIT);
+    for n in start..end {
+        match std::fs::remove_file(archive_path(path, n)) {
+            Ok(()) => {}
+            Err(err) if err.kind() == io::ErrorKind::NotFound => break,
+            Err(_) => break,
+        }
+    }
+}
+
+fn same_file(path_meta: &std::fs::Metadata, fd_meta: &std::fs::Metadata) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        path_meta.dev() == fd_meta.dev() && path_meta.ino() == fd_meta.ino()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (path_meta, fd_meta);
+        true
+    }
+}
+
+/// `{file_name}.{n}` beside *path* (e.g. `processor.log.1`).
+pub fn archive_path(path: &Path, n: u32) -> PathBuf {
+    let mut name = path
+        .file_name()
+        .map(|n| n.to_os_string())
+        .unwrap_or_else(|| "processor.log".into());
+    name.push(format!(".{n}"));
+    match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.join(name),
+        _ => PathBuf::from(name),
+    }
+}
+
 /// Initialise the global structured logging subscriber.
 ///
 /// On success the file's parent directories are created with mode
@@ -63,6 +271,16 @@ pub struct LogGuard {
 /// `CaduceusError::Config("logging already initialised")`. Tests
 /// that need isolated subscribers must use [`init_for_test`].
 pub fn init(log_path: &Path) -> CaduceusResult<LogGuard> {
+    init_with_rotation(log_path, DEFAULT_LOG_MAX_BYTES, DEFAULT_LOG_KEEP_FILES)
+}
+
+/// Initialise the global subscriber with explicit size-rotation
+/// bounds. `max_bytes == 0` or `keep_files == 0` disables rotation.
+pub fn init_with_rotation(
+    log_path: &Path,
+    max_bytes: u64,
+    keep_files: u32,
+) -> CaduceusResult<LogGuard> {
     if GLOBAL_INITIALISED.load(Ordering::SeqCst) {
         return Err(CaduceusError::Config(
             "logging already initialised (call init_for_test in unit tests)".to_string(),
@@ -74,14 +292,10 @@ pub fn init(log_path: &Path) -> CaduceusResult<LogGuard> {
             let _ = set_dir_mode_0700(parent);
         }
     }
-    let file = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(log_path)
-        .inspect_err(|_| {
-            // A failed open does not install a global subscriber, so
-            // we deliberately do NOT flip GLOBAL_INITIALISED here.
-        })?;
+    let file = SizeRotatingWriter::open(log_path, max_bytes, keep_files).inspect_err(|_| {
+        // A failed open does not install a global subscriber, so
+        // we deliberately do NOT flip GLOBAL_INITIALISED here.
+    })?;
     let (file_writer, file_guard) = tracing_appender::non_blocking(file);
     let stderr_is_terminal = std::io::stderr().is_terminal();
 
@@ -137,10 +351,8 @@ where
             std::fs::create_dir_all(parent)?;
         }
     }
-    let file = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(log_path)?;
+    // Tests capture a single live file; do not rotate under them.
+    let file = SizeRotatingWriter::open(log_path, 0, 0)?;
     let (writer, guard) = tracing_appender::non_blocking(file);
 
     let subscriber = build_test_subscriber(writer);
