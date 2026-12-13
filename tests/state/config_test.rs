@@ -6,8 +6,8 @@
 
 use caduceus::config::{
     expand_leading_tilde, is_valid_repo_slug, Config, LoadContext, RawConfig, RawEnv,
-    DEFAULT_API_BASE, DEFAULT_MAX_REVIEWS_PER_TICK_MULTIPLIER, DEFAULT_TICKET_LABEL_CODE,
-    DEFAULT_WORKER_PARALLELISM,
+    DEFAULT_API_BASE, DEFAULT_LOG_KEEP_FILES, DEFAULT_LOG_MAX_BYTES,
+    DEFAULT_MAX_REVIEWS_PER_TICK_MULTIPLIER, DEFAULT_TICKET_LABEL_CODE, DEFAULT_WORKER_PARALLELISM,
 };
 #[path = "../fixtures/mod.rs"]
 mod fixtures;
@@ -51,6 +51,8 @@ fn test_defaults_match_contract() {
     assert_eq!(cfg.api_base, DEFAULT_API_BASE);
     assert_eq!(cfg.state_dir, root.join("state"));
     assert_eq!(cfg.log_path, root.join("state").join("processor.log"));
+    assert_eq!(cfg.log_max_bytes, DEFAULT_LOG_MAX_BYTES);
+    assert_eq!(cfg.log_keep_files, DEFAULT_LOG_KEEP_FILES);
     assert_eq!(cfg.workdir_base, root.join("workdirs"));
     assert!(cfg.worker_command.contains(&"python3".to_string()));
     assert!(!cfg.dry_run);
@@ -88,6 +90,8 @@ fn every_default_is_independently_overridable() {
         http_timeout_seconds: 5
         git_timeout_seconds: 15
         transcript_max_bytes: 1024
+        log_max_bytes: 4096
+        log_keep_files: 2
         run_retention_days: 7
         stale_run_hours: 2
         max_retries_per_issue: 1
@@ -107,6 +111,8 @@ fn every_default_is_independently_overridable() {
     assert_eq!(cfg.http_timeout_seconds, 5);
     assert_eq!(cfg.git_timeout_seconds, 15);
     assert_eq!(cfg.transcript_max_bytes, 1024);
+    assert_eq!(cfg.log_max_bytes, 4096);
+    assert_eq!(cfg.log_keep_files, 2);
     assert_eq!(cfg.run_retention_days, 7);
     assert_eq!(cfg.stale_run_hours, 2);
     assert_eq!(cfg.max_retries_per_issue, 1);
@@ -115,6 +121,21 @@ fn every_default_is_independently_overridable() {
     assert_eq!(cfg.api_base, "https://ghes.example.com/api/v3");
     assert!(cfg.dry_run);
     assert_eq!(cfg.watched_repos, vec!["acme/widgets".to_string()]);
+}
+
+#[test]
+fn log_rotation_zero_bounds_are_unbounded_not_rejected() {
+    let yaml = r#"
+        log_max_bytes: 0
+        log_keep_files: 0
+        worker_command: ["python3", "/path/to/bridge.py"]
+        reduced_containment_acknowledged: true
+        "#;
+    let raw: RawConfig = serde_yaml::from_str(yaml).expect("yaml parses");
+    let root = tempdir("log-unbounded");
+    let cfg = Config::from_raw(raw, &ctx(&root)).expect("0 disables rotation");
+    assert_eq!(cfg.log_max_bytes, 0);
+    assert_eq!(cfg.log_keep_files, 0);
 }
 
 // List replacement semantics

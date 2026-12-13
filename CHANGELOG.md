@@ -8,6 +8,15 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/).
 
 ### Fixed
 
+- **`processor.log` rotates and idle review-skip noise dropped to
+  DEBUG.** The file layer now size-rotates the live log (default
+  10 MiB, 5 numbered archives; `log_max_bytes: 0` or
+  `log_keep_files: 0` restores unbounded append) without truncating
+  an existing file on upgrade. Per-PR discovery skip events
+  (`review_skipped_already_complete` and sibling skip lines) emit at
+  `DEBUG`; the per-tick `review discovery complete` stats line remains
+  the INFO aggregate. Persistent PR-list 404 spam was already
+  circuit-gated (#455). Closes #454.
 - **`oci-runs/` no longer accumulates forever.** The tick's retention
   pass now prunes `<state_dir>/oci-runs/<run_id>/` directories older
   than `run_retention_days` (same window as `runs/` transcripts and

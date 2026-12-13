@@ -13,11 +13,15 @@
 //!   `tracing::subscriber::with_default` and never touches the
 //!   global default.
 
-use caduceus::logging::{build_test_subscriber, init, init_for_test, is_initialised, redact};
+use caduceus::logging::{
+    archive_path, build_test_subscriber, init, init_for_test, is_initialised, redact,
+    SizeRotatingWriter,
+};
 #[path = "../fixtures/mod.rs"]
 mod fixtures;
 
 use fixtures::tempdir;
+use std::io::Write;
 use std::path::PathBuf;
 use std::sync::Mutex;
 
@@ -275,4 +279,56 @@ fn init_log_directory_has_mode_0700() {
         let mode = std::fs::metadata(parent).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o700);
     }
+}
+
+#[test]
+fn size_rotating_writer_renames_existing_content_instead_of_truncating() {
+    let root = tempdir("rotate-preserve");
+    let path = root.join("processor.log");
+    std::fs::write(&path, "existing-payload").unwrap();
+
+    let mut writer = SizeRotatingWriter::open(&path, 10, 2).expect("open");
+    writer.write_all(b"more").expect("write triggers rotate");
+    writer.flush().expect("flush");
+    drop(writer);
+
+    let live = std::fs::read_to_string(&path).expect("live");
+    let archived = std::fs::read_to_string(archive_path(&path, 1)).expect("archive");
+    assert_eq!(archived, "existing-payload");
+    assert_eq!(live, "more");
+}
+
+#[test]
+fn size_rotating_writer_prunes_archives_beyond_keep_files() {
+    let root = tempdir("rotate-prune");
+    let path = root.join("processor.log");
+
+    for i in 0..4u8 {
+        let mut writer = SizeRotatingWriter::open(&path, 4, 2).expect("open");
+        // 8-byte records so every subsequent open finds the live file
+        // already over the 4-byte cap and rotates before appending.
+        writer.write_all(&[b'0' + i; 8]).expect("write");
+        writer.flush().expect("flush");
+    }
+
+    assert!(path.is_file());
+    assert!(archive_path(&path, 1).is_file());
+    assert!(archive_path(&path, 2).is_file());
+    assert!(
+        !archive_path(&path, 3).exists(),
+        "keep_files=2 must drop processor.log.3"
+    );
+}
+
+#[test]
+fn size_rotating_writer_zero_max_bytes_never_rotates() {
+    let root = tempdir("rotate-unbounded");
+    let path = root.join("processor.log");
+    let mut writer = SizeRotatingWriter::open(&path, 0, 5).expect("open");
+    writer.write_all(&[b'x'; 64]).expect("write");
+    writer.flush().expect("flush");
+    drop(writer);
+
+    assert!(!archive_path(&path, 1).exists());
+    assert_eq!(std::fs::metadata(&path).unwrap().len(), 64);
 }

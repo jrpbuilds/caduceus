@@ -176,6 +176,8 @@ Resolution: `$CADUCEUS_CONFIG` → `$HERMES_HOME/config.yaml` `caduceus:` →
 | `auto_review` | opt-in PR review block |
 | `dry_run` | preview without GitHub side effects |
 | `state_backend` | `json` (default) or `sqlite` |
+| `log_max_bytes` | rotate `processor.log` at this size; default `10485760`; `0` = unbounded |
+| `log_keep_files` | rotated archives to keep; default `5`; `0` = unbounded |
 
 `sandbox.network`: `none` (loopback) or `unrestricted` (engine bridge —
 never host).

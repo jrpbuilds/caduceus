@@ -47,6 +47,13 @@ pub const DEFAULT_WORKER_TIMEOUT_SECONDS: u64 = 3600;
 pub const DEFAULT_HTTP_TIMEOUT_SECONDS: u64 = 60;
 pub const DEFAULT_GIT_TIMEOUT_SECONDS: u64 = 300;
 pub const DEFAULT_TRANSCRIPT_MAX_BYTES: u64 = 10 * 1024 * 1024;
+/// Live `processor.log` size that triggers rotation. `0` disables
+/// rotation (unbounded append). Default 10 MiB.
+pub const DEFAULT_LOG_MAX_BYTES: u64 = 10 * 1024 * 1024;
+/// Rotated archives (`processor.log.1` … `.N`) to retain. The live
+/// file is extra. `0` disables rotation. Default 5 (~60 MiB bound
+/// with the default size).
+pub const DEFAULT_LOG_KEEP_FILES: u32 = 5;
 pub const DEFAULT_RUN_RETENTION_DAYS: u64 = 30;
 pub const DEFAULT_STALE_RUN_HOURS: u64 = 1;
 pub const DEFAULT_WORKTREE_GC_OLDER_THAN_DAYS: u64 = 1;
@@ -318,6 +325,13 @@ pub struct Config {
     pub state_dir: PathBuf,
     pub state_backend: String,
     pub log_path: PathBuf,
+    /// Rotate the live log after this many bytes. `0` disables
+    /// rotation (current-file unbounded). Default
+    /// [`DEFAULT_LOG_MAX_BYTES`].
+    pub log_max_bytes: u64,
+    /// Number of rotated archives to keep beside the live log.
+    /// `0` disables rotation. Default [`DEFAULT_LOG_KEEP_FILES`].
+    pub log_keep_files: u32,
     pub workdir_base: PathBuf,
     pub watched_repos: Vec<String>,
     pub worker_command: Vec<String>,
@@ -454,6 +468,8 @@ pub struct RawConfig {
     pub state_dir: Option<PathBuf>,
     pub state_backend: Option<String>,
     pub log_path: Option<PathBuf>,
+    pub log_max_bytes: Option<u64>,
+    pub log_keep_files: Option<u32>,
     pub workdir_base: Option<PathBuf>,
     pub watched_repos: Option<Vec<String>>,
     /// Optional in the raw layer so a missing field can be filled with
@@ -767,6 +783,8 @@ impl Config {
             Some(p) => expand_leading_tilde(p),
             None => state_dir.join("processor.log"),
         };
+        let log_max_bytes = raw.log_max_bytes.unwrap_or(DEFAULT_LOG_MAX_BYTES);
+        let log_keep_files = raw.log_keep_files.unwrap_or(DEFAULT_LOG_KEEP_FILES);
 
         let workdir_base = match raw.workdir_base {
             Some(p) => expand_leading_tilde(p),
@@ -1081,6 +1099,8 @@ impl Config {
             state_dir,
             state_backend,
             log_path,
+            log_max_bytes,
+            log_keep_files,
             workdir_base,
             watched_repos,
             worker_command,
@@ -1187,6 +1207,8 @@ impl Config {
             state_dir,
             state_backend: "json".to_string(),
             log_path,
+            log_max_bytes: DEFAULT_LOG_MAX_BYTES,
+            log_keep_files: DEFAULT_LOG_KEEP_FILES,
             workdir_base,
             watched_repos: Vec::new(),
             worker_command: vec!["python3".to_string(), "bridge.py".to_string()],

@@ -37,7 +37,7 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::Mutex;
 
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 use crate::daemon::orchestration::{Clock, SystemClock};
 use crate::daemon::tick::pr_surface::{self, PrListCache, RepoList};
@@ -108,9 +108,10 @@ fn emit_admitted(repo: &str, pr: u64, head_sha: &str) {
     );
 }
 
-/// Emit `review_skipped_draft`.
+/// Emit `review_skipped_draft`. Per-PR skip noise; the tick's
+/// discovery stats line is the INFO aggregate.
 fn emit_skipped_draft(repo: &str, pr: u64, head_sha: &str) {
-    info!(
+    debug!(
         target: "caduceus",
         event = SKIPPED_DRAFT_EVENT,
         repo = repo,
@@ -120,9 +121,10 @@ fn emit_skipped_draft(repo: &str, pr: u64, head_sha: &str) {
     );
 }
 
-/// Emit `review_skipped_already_complete` (dedup skip).
+/// Emit `review_skipped_already_complete` (dedup skip). DEBUG so
+/// idle ticks do not write one INFO line per already-reviewed PR.
 fn emit_skipped_already_complete(repo: &str, pr: u64, head_sha: &str) {
-    info!(
+    debug!(
         target: "caduceus",
         event = SKIPPED_ALREADY_COMPLETE_EVENT,
         repo = repo,
@@ -132,9 +134,10 @@ fn emit_skipped_already_complete(repo: &str, pr: u64, head_sha: &str) {
     );
 }
 
-/// Emit `review_skipped_ci_pending`.
+/// Emit `review_skipped_ci_pending`. Per-PR skip noise; the tick's
+/// discovery stats line is the INFO aggregate.
 fn emit_skipped_ci_pending(repo: &str, pr: u64, head_sha: &str) {
-    info!(
+    debug!(
         target: "caduceus",
         event = SKIPPED_CI_PENDING_EVENT,
         repo = repo,
@@ -144,9 +147,10 @@ fn emit_skipped_ci_pending(repo: &str, pr: u64, head_sha: &str) {
     );
 }
 
-/// Emit `review_skipped_ci_failed`.
+/// Emit `review_skipped_ci_failed`. Per-PR skip noise; the tick's
+/// discovery stats line is the INFO aggregate.
 fn emit_skipped_ci_failed(repo: &str, pr: u64, head_sha: &str) {
-    info!(
+    debug!(
         target: "caduceus",
         event = SKIPPED_CI_FAILED_EVENT,
         repo = repo,
