@@ -667,6 +667,10 @@ name = "github_client_test"
 path = "tests/github/github_client_test.rs"
 
 [[test]]
+name = "http_cache_bounds_test"
+path = "tests/github/http_cache_bounds_test.rs"
+
+[[test]]
 name = "merge_detect_test"
 path = "tests/github/merge_detect_test.rs"
 
