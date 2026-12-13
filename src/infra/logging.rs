@@ -62,6 +62,17 @@ pub struct LogGuard {
 /// file already at or above `max_bytes` renames it to `{name}.1`
 /// (shifting older archives) and starts a new live file. `0` in
 /// either bound matches the pre-rotation unbounded-append behaviour.
+///
+/// One process should own a given log path. A cron tick and a
+/// manual `caduceus run` can still overlap; before each write this
+/// type checks that its handle still names the live path and reopens
+/// that path when another process has rotated it. Two rotations in
+/// the same instant can race — do not point two daemons at one
+/// `log_path` on purpose.
+///
+/// A failed rotation does not drop later records. The writer notes
+/// the error once on stderr, disables further rotation for this
+/// handle, and keeps appending to the file it has open.
 #[derive(Debug)]
 pub struct SizeRotatingWriter {
     path: PathBuf,
@@ -69,12 +80,17 @@ pub struct SizeRotatingWriter {
     keep_files: u32,
     file: File,
     len: u64,
+    rotation_broken: bool,
 }
 
 impl SizeRotatingWriter {
     /// Open *path* for append, creating it if missing. Parent
-    /// directories must already exist.
+    /// directories must already exist. When `keep_files` is greater
+    /// than zero, archives numbered above that cap are removed.
     pub fn open(path: &Path, max_bytes: u64, keep_files: u32) -> io::Result<Self> {
+        if keep_files > 0 {
+            prune_excess_archives(path, keep_files);
+        }
         let file = OpenOptions::new().create(true).append(true).open(path)?;
         let len = file.metadata()?.len();
         Ok(Self {
@@ -83,18 +99,73 @@ impl SizeRotatingWriter {
             keep_files,
             file,
             len,
+            rotation_broken: false,
         })
     }
 
     fn rotation_enabled(&self) -> bool {
-        self.max_bytes > 0 && self.keep_files > 0
+        !self.rotation_broken && self.max_bytes > 0 && self.keep_files > 0
     }
 
-    fn rotate(&mut self) -> io::Result<()> {
-        self.file.flush()?;
+    fn disable_rotation(&mut self, err: &io::Error) {
+        if !self.rotation_broken {
+            eprintln!(
+                "caduceus: processor log rotation disabled after error ({err}); appending to {}",
+                self.path.display()
+            );
+        }
+        self.rotation_broken = true;
+    }
+
+    /// If another process renamed the live file out from under this
+    /// handle, reopen the live path and resync the size counter.
+    fn resync_live_file(&mut self) {
+        match std::fs::metadata(&self.path) {
+            Ok(path_meta) => match self.file.metadata() {
+                Ok(fd_meta) if same_file(&path_meta, &fd_meta) => {
+                    if path_meta.len() > self.len {
+                        self.len = path_meta.len();
+                    }
+                    return;
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    self.disable_rotation(&err);
+                    return;
+                }
+            },
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => {
+                self.disable_rotation(&err);
+                return;
+            }
+        }
+        match OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.path)
+        {
+            Ok(file) => {
+                self.len = file.metadata().map(|meta| meta.len()).unwrap_or(0);
+                self.file = file;
+            }
+            Err(err) => self.disable_rotation(&err),
+        }
+    }
+
+    fn reopen_live(&mut self) -> io::Result<()> {
+        let file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.path)?;
+        self.len = file.metadata()?.len();
+        self.file = file;
+        Ok(())
+    }
+
+    fn shift_archives(&self) -> io::Result<()> {
         let n = self.keep_files;
-        let oldest = archive_path(&self.path, n);
-        let _ = std::fs::remove_file(&oldest);
+        let _ = std::fs::remove_file(archive_path(&self.path, n));
         for i in (1..n).rev() {
             let from = archive_path(&self.path, i);
             let to = archive_path(&self.path, i + 1);
@@ -104,28 +175,72 @@ impl SizeRotatingWriter {
                 Err(err) => return Err(err),
             }
         }
-        std::fs::rename(&self.path, archive_path(&self.path, 1))?;
-        self.file = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&self.path)?;
-        self.len = self.file.metadata()?.len();
         Ok(())
+    }
+
+    fn rotate(&mut self) -> io::Result<()> {
+        self.file.flush()?;
+        self.shift_archives()?;
+        std::fs::rename(&self.path, archive_path(&self.path, 1))?;
+        match self.reopen_live() {
+            Ok(()) => Ok(()),
+            Err(err) => {
+                // The live path was renamed away. Recreate it so later
+                // appends are not stuck on the archive inode.
+                let _ = self.reopen_live();
+                Err(err)
+            }
+        }
     }
 }
 
 impl Write for SizeRotatingWriter {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if self.rotation_enabled() {
+            self.resync_live_file();
+        }
         if self.rotation_enabled() && self.len >= self.max_bytes {
-            self.rotate()?;
+            if let Err(err) = self.rotate() {
+                self.disable_rotation(&err);
+            }
         }
         let n = self.file.write(buf)?;
-        self.len += n as u64;
+        self.len = self.len.saturating_add(n as u64);
         Ok(n)
     }
 
     fn flush(&mut self) -> io::Result<()> {
         self.file.flush()
+    }
+}
+
+/// Delete `processor.log.{keep+1}` and above until a number is
+/// missing, so a lowered `log_keep_files` takes effect on open.
+/// `keep_files == 0` is not called: disabling rotation leaves
+/// existing archives in place.
+fn prune_excess_archives(path: &Path, keep_files: u32) {
+    const SWEEP_LIMIT: u32 = 4096;
+    let start = keep_files.saturating_add(1);
+    let end = start.saturating_add(SWEEP_LIMIT);
+    for n in start..end {
+        match std::fs::remove_file(archive_path(path, n)) {
+            Ok(()) => {}
+            Err(err) if err.kind() == io::ErrorKind::NotFound => break,
+            Err(_) => break,
+        }
+    }
+}
+
+fn same_file(path_meta: &std::fs::Metadata, fd_meta: &std::fs::Metadata) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        path_meta.dev() == fd_meta.dev() && path_meta.ino() == fd_meta.ino()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (path_meta, fd_meta);
+        true
     }
 }
 

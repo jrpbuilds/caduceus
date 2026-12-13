@@ -233,9 +233,11 @@ nothing in JSON mode (all fields are always present). The wrapper doctor renders
 color and status glyphs on an interactive TTY; piped or CI output stays plain
 `[OK]`/`[WARN]`/`[FAIL]` lines with no ANSI bytes. `cron-install`,
 `cron-remove`, and `logs` exist only in the wrapper. `hermes caduceus logs`
-reads the files the daemon already writes: `processor.log` (default: the last 50
-lines; `--follow` streams new lines, `--tail N` overrides the count, `0` prints
-the whole file), `runs/<run_id>.log` (`--run <run_id>`), and the stored
+reads the files the daemon already writes: the live `processor.log` (default:
+the last 50 lines; `--follow` streams new lines, `--tail N` overrides the count,
+`0` prints the whole live file). Rotated history stays in the sibling files
+`processor.log.1`, `processor.log.2`, and so on, and is not included. Also
+`runs/<run_id>.log` (`--run <run_id>`), and the stored
 readiness report (`--doctor`, pretty-printed). A missing state dir or target
 prints a diagnostic and exits 1; secrets in log bodies are redacted and `--json`
 emits a machine-readable envelope.

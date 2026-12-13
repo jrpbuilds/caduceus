@@ -269,6 +269,10 @@ fn ci_pending_event_emits_structured_line() {
         body.contains(&format!("\"event\":\"{SKIPPED_CI_PENDING_EVENT}\"")),
         "{body}"
     );
+    assert!(
+        body.contains("\"level\":\"DEBUG\""),
+        "CI-pending skip must be DEBUG so idle ticks stay quiet: {body}"
+    );
 }
 
 #[tokio::test]
@@ -309,6 +313,10 @@ fn ci_failed_event_emits_structured_line() {
     assert!(
         body.contains(&format!("\"event\":\"{SKIPPED_CI_FAILED_EVENT}\"")),
         "{body}"
+    );
+    assert!(
+        body.contains("\"level\":\"DEBUG\""),
+        "CI-failed skip must be DEBUG so idle ticks stay quiet: {body}"
     );
 }
 

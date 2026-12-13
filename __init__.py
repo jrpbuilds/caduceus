@@ -1008,7 +1008,10 @@ def _register_caduceus_cli(subparser: Any) -> None:
         type=int,
         default=50,
         metavar="N",
-        help="Print the last N lines (default 50; 0 = whole file).",
+        help=(
+            "Print the last N lines of the live log (default 50; "
+            "0 = the whole live file). Rotated history is processor.log.N."
+        ),
     )
     logs.add_argument(
         "--run",
@@ -2077,7 +2080,10 @@ def _cli_logs(
         )
         return 2
     if tail < 0:
-        print("caduceus logs: --tail must be >= 0 (0 = whole file)", file=sys.stderr)
+        print(
+            "caduceus logs: --tail must be >= 0 (0 = whole live file)",
+            file=sys.stderr,
+        )
         return 2
 
     state_dir = _state_dir()

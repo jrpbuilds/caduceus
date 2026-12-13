@@ -54,6 +54,9 @@ pub const DEFAULT_LOG_MAX_BYTES: u64 = 10 * 1024 * 1024;
 /// file is extra. `0` disables rotation. Default 5 (~60 MiB bound
 /// with the default size).
 pub const DEFAULT_LOG_KEEP_FILES: u32 = 5;
+/// Highest `log_keep_files` accepted. Each rotation renames one file
+/// per kept archive; a larger value would stall the log writer.
+pub const MAX_LOG_KEEP_FILES: u32 = 1024;
 pub const DEFAULT_RUN_RETENTION_DAYS: u64 = 30;
 pub const DEFAULT_STALE_RUN_HOURS: u64 = 1;
 pub const DEFAULT_WORKTREE_GC_OLDER_THAN_DAYS: u64 = 1;
@@ -330,7 +333,8 @@ pub struct Config {
     /// [`DEFAULT_LOG_MAX_BYTES`].
     pub log_max_bytes: u64,
     /// Number of rotated archives to keep beside the live log.
-    /// `0` disables rotation. Default [`DEFAULT_LOG_KEEP_FILES`].
+    /// `0` disables rotation. Values above [`MAX_LOG_KEEP_FILES`]
+    /// are rejected. Default [`DEFAULT_LOG_KEEP_FILES`].
     pub log_keep_files: u32,
     pub workdir_base: PathBuf,
     pub watched_repos: Vec<String>,
@@ -785,6 +789,11 @@ impl Config {
         };
         let log_max_bytes = raw.log_max_bytes.unwrap_or(DEFAULT_LOG_MAX_BYTES);
         let log_keep_files = raw.log_keep_files.unwrap_or(DEFAULT_LOG_KEEP_FILES);
+        if log_keep_files > MAX_LOG_KEEP_FILES {
+            errors.push(format!(
+                "log_keep_files must be <= {MAX_LOG_KEEP_FILES} (0 disables rotation), got: {log_keep_files}"
+            ));
+        }
 
         let workdir_base = match raw.workdir_base {
             Some(p) => expand_leading_tilde(p),

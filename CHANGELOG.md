@@ -15,7 +15,11 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/).
   an existing file on upgrade. Per-PR discovery skip events
   (`review_skipped_already_complete` and sibling skip lines) emit at
   `DEBUG`; the per-tick `review discovery complete` stats line remains
-  the INFO aggregate. Persistent PR-list 404 spam was already
+  the INFO aggregate. A failed rotation keeps appending and turns
+  rotation off for that process. Opening the log deletes archives
+  numbered above `log_keep_files` (capped at 1024). `hermes caduceus
+  logs` still reads only the live file; older lines are
+  `processor.log.N`. Persistent PR-list 404 spam was already
   circuit-gated (#455). Closes #454.
 - **`oci-runs/` no longer accumulates forever.** The tick's retention
   pass now prunes `<state_dir>/oci-runs/<run_id>/` directories older

@@ -451,6 +451,10 @@ fn skipped_draft_event_emits_structured_line() {
     assert!(body.contains("\"repo\":\"o/r\""), "got: {body}");
     assert!(body.contains("\"pr\":7"), "got: {body}");
     assert!(body.contains("\"head_sha\":\"abc\""), "got: {body}");
+    assert!(
+        body.contains("\"level\":\"DEBUG\""),
+        "draft skip must be DEBUG so idle ticks stay quiet: {body}"
+    );
 }
 
 /// Capture `emit_skipped_already_complete` (the dedup skip
