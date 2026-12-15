@@ -48,17 +48,6 @@ pub struct DiffName {
     pub status: char,
 }
 
-/// One changed file from `git diff --name-status` plus its raw diff.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct DiffFileRaw {
-    /// New-side path (original path for deletions).
-    pub path: String,
-    pub orig_path: Option<String>,
-    /// Single-letter status (`A`, `M`, `D`, `R`, `C`, …).
-    pub status: char,
-    pub diff: Vec<u8>,
-}
-
 /// One fixed-string grep hit inside the mirror at a pinned commit.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GrepHit {
@@ -356,12 +345,11 @@ impl BareMirror {
                 MAX_TREE_LIST_BYTES,
             )
             .await?;
-        if output.stdout_truncated {
-            return Err(CaduceusError::Git {
-                operation: "mirror-ls-tree",
-                stderr: format!("tree listing exceeds {MAX_TREE_LIST_BYTES} byte cap"),
-            });
-        }
+        // Degraded, not fatal (spec M9): an over-cap tree
+        // listing yields the parseable prefix (final partial
+        // record dropped below) instead of failing the run —
+        // tools simply cannot serve paths beyond the cap.
+        let tree_truncated = output.stdout_truncated;
         if output.cancelled {
             return Err(CaduceusError::Cancelled);
         }
@@ -372,7 +360,11 @@ impl BareMirror {
             });
         }
         let mut entries = Vec::new();
-        for record in output.stdout.split(|byte| *byte == 0) {
+        let mut records: Vec<&[u8]> = output.stdout.split(|byte| *byte == 0).collect();
+        if tree_truncated {
+            records.pop();
+        }
+        for record in records {
             if record.is_empty() {
                 continue;
             }
@@ -456,29 +448,6 @@ impl BareMirror {
             });
         }
         Ok(output.stdout)
-    }
-
-    /// Read the blob at `path` in the tree at `sha`, resolving the
-    /// path through the daemon-side `list_tree` listing first (never
-    /// a `<sha>:<path>` rev spec built from caller text). For
-    /// daemon-trusted callers (prep, evidence resolution); model
-    /// tools resolve once and reuse the listing.
-    pub async fn read_blob_at_path(
-        &self,
-        runner: &GitRunner,
-        sha: &str,
-        path: &str,
-    ) -> CaduceusResult<Vec<u8>> {
-        let entry = self
-            .list_tree(runner, sha)
-            .await?
-            .into_iter()
-            .find(|entry| entry.path == path)
-            .ok_or_else(|| CaduceusError::Git {
-                operation: "mirror-cat-file",
-                stderr: format!("path not in tree at {sha}: {path}"),
-            })?;
-        self.read_blob(runner, &entry.oid).await
     }
 
     /// Fixed-string search at `sha` (`git grep -F`). The pattern is
@@ -584,6 +553,24 @@ impl BareMirror {
         base_sha: &str,
         head_sha: &str,
     ) -> CaduceusResult<Vec<DiffName>> {
+        Ok(self
+            .diff_names_with_truncation(runner, base_sha, head_sha)
+            .await?
+            .0)
+    }
+
+    /// Like [`Self::diff_names`], plus whether the listing was
+    /// truncated at its byte cap (spec M9): prep records the
+    /// truncation in its skip manifest and continues degraded
+    /// instead of failing the run. Rename detection is forced
+    /// with `--find-renames` so ambient gitconfig cannot turn
+    /// renames into delete+add pairs (spec m9).
+    pub async fn diff_names_with_truncation(
+        &self,
+        runner: &GitRunner,
+        base_sha: &str,
+        head_sha: &str,
+    ) -> CaduceusResult<(Vec<DiffName>, bool)> {
         let output = runner
             .run_args_raw_capped(
                 "mirror-diff-names",
@@ -591,6 +578,7 @@ impl BareMirror {
                     "-C",
                     &self.path.to_string_lossy(),
                     "diff",
+                    "--find-renames",
                     "--name-status",
                     "-z",
                     base_sha,
@@ -599,12 +587,7 @@ impl BareMirror {
                 MAX_DIFF_NAMES_BYTES,
             )
             .await?;
-        if output.stdout_truncated {
-            return Err(CaduceusError::Git {
-                operation: "mirror-diff-names",
-                stderr: format!("changed-file listing exceeds {MAX_DIFF_NAMES_BYTES} byte cap"),
-            });
-        }
+        let listing_truncated = output.stdout_truncated;
         if output.cancelled {
             return Err(CaduceusError::Cancelled);
         }
@@ -642,31 +625,7 @@ impl BareMirror {
                 });
             }
         }
-        Ok(names)
-    }
-
-    /// Changed files between two endpoints plus each file's raw
-    /// diff (names first, then one `git diff` per file).
-    pub async fn diff_files(
-        &self,
-        runner: &GitRunner,
-        base_sha: &str,
-        head_sha: &str,
-    ) -> CaduceusResult<Vec<DiffFileRaw>> {
-        let names = self.diff_names(runner, base_sha, head_sha).await?;
-        let mut files = Vec::with_capacity(names.len());
-        for name in names {
-            let diff = self
-                .diff_file(runner, base_sha, head_sha, &name.path)
-                .await?;
-            files.push(DiffFileRaw {
-                path: name.path,
-                orig_path: name.orig_path,
-                status: name.status,
-                diff,
-            });
-        }
-        Ok(files)
+        Ok((names, listing_truncated))
     }
 
     /// Raw diff for one path between two endpoints (empty when the

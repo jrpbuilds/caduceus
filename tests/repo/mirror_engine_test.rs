@@ -75,7 +75,7 @@ fn init_remote_with_tree(root: &Path) -> (std::path::PathBuf, String, String) {
 
     std::fs::write(
         work.join("main.txt"),
-        "hello world\nsecond line\nthird world line\n",
+        "hello world\nsecond line\nthird world line\nrun with -e flag\n",
     )
     .expect("rewrite main");
     let spaced_dir = work.join("dir with space");
@@ -141,7 +141,7 @@ async fn list_tree_and_blob_reads_resolve_by_oid() {
         .expect("read blob by oid");
     assert_eq!(
         String::from_utf8_lossy(&bytes),
-        "hello world\nsecond line\nthird world line\n"
+        "hello world\nsecond line\nthird world line\nrun with -e flag\n"
     );
 
     // Symlink blob reads back its link text, never a followed file.
@@ -156,16 +156,30 @@ async fn list_tree_and_blob_reads_resolve_by_oid() {
         .expect("read symlink blob");
     assert_eq!(String::from_utf8_lossy(&link_bytes), "main.txt");
 
-    // Path resolution goes through the listing; missing path errors.
+    // Path resolution goes through the listing (the deleted
+    // read_blob_at_path helper re-listed per call; callers
+    // resolve once via list_tree and read by OID).
+    let spaced = mirror
+        .list_tree(&runner, &head)
+        .await
+        .expect("list tree")
+        .into_iter()
+        .find(|e| e.path == "dir with space/a file.txt")
+        .expect("spaced entry");
     let via_path = mirror
-        .read_blob_at_path(&runner, &head, "dir with space/a file.txt")
+        .read_blob(&runner, &spaced.oid)
         .await
-        .expect("read via path");
+        .expect("read via oid");
     assert_eq!(String::from_utf8_lossy(&via_path), "world again\n");
-    mirror
-        .read_blob_at_path(&runner, &head, "nope.txt")
-        .await
-        .expect_err("missing path must error");
+    assert!(
+        mirror
+            .list_tree(&runner, &head)
+            .await
+            .expect("list tree")
+            .iter()
+            .all(|e| e.path != "nope.txt"),
+        "missing path must be absent from the listing"
+    );
 }
 
 #[tokio::test]
@@ -194,6 +208,8 @@ async fn grep_fixed_string_finds_hits_incl_spaced_paths() {
         .grep(&runner, &head, "-e", 100)
         .await
         .expect("grep dash pattern");
+    // Non-vacuous (T-M6): the fixture plants a real `-e` line.
+    assert!(!none.is_empty(), "planted -e line must hit: {none:?}");
     assert!(none.iter().all(|h| h.text.contains("-e")), "hits: {none:?}");
 
     let empty = mirror
@@ -204,15 +220,17 @@ async fn grep_fixed_string_finds_hits_incl_spaced_paths() {
 }
 
 #[tokio::test]
-async fn diff_files_reports_changed_paths_and_diffs() {
+async fn diff_names_and_diff_file_report_changed_paths_and_diffs() {
     let root = tempdir("mirror-engine-diff");
     let (mirror, runner, _cfg, base, head) = setup_mirror(&root).await;
 
-    let files = mirror
-        .diff_files(&runner, &base, &head)
+    // diff_files was deleted (unbounded retention footgun):
+    // callers compose names + per-file diffs, bounded by prep.
+    let names = mirror
+        .diff_names(&runner, &base, &head)
         .await
-        .expect("diff files");
-    let paths: Vec<&str> = files.iter().map(|f| f.path.as_str()).collect();
+        .expect("diff names");
+    let paths: Vec<&str> = names.iter().map(|n| n.path.as_str()).collect();
     assert!(paths.contains(&"main.txt"), "paths: {paths:?}");
     assert!(
         paths.contains(&"dir with space/a file.txt"),
@@ -220,10 +238,10 @@ async fn diff_files_reports_changed_paths_and_diffs() {
     );
     assert!(paths.contains(&".env"), "paths: {paths:?}");
 
-    let main_diff = files
-        .iter()
-        .find(|f| f.path == "main.txt")
+    let main_diff = mirror
+        .diff_file(&runner, &base, &head, "main.txt")
+        .await
         .expect("main diff");
-    let text = String::from_utf8_lossy(&main_diff.diff);
+    let text = String::from_utf8_lossy(&main_diff);
     assert!(text.contains("+third world line"), "diff: {text}");
 }
