@@ -149,6 +149,23 @@ impl PrepBundle {
 /// characters, backticks, and the HTML/marker sequences that
 /// would let a crafted filename inject markdown lines are
 /// neutralised (security M2).
+/// ASCII-case-insensitive search returning a byte offset into
+/// `haystack` itself. Needles here are pure ASCII, and ASCII
+/// bytes never occur inside a multibyte UTF-8 sequence, so the
+/// returned offset (and offset + needle len) always land on
+/// char boundaries. Searching a `to_lowercase()` copy instead
+/// would be unsound: lowercasing can change byte lengths
+/// (e.g. U+212A → 'k'), shifting offsets into mid-char
+/// positions of the original (security round 3 audit).
+fn find_ascii_case_insensitive(haystack: &str, needle: &str) -> Option<usize> {
+    let (h, n) = (haystack.as_bytes(), needle.as_bytes());
+    if n.is_empty() || h.len() < n.len() {
+        return None;
+    }
+    h.windows(n.len())
+        .position(|window| window.eq_ignore_ascii_case(n))
+}
+
 fn manifest_display_path(path: &str) -> String {
     let mut cleaned: String = path
         .chars()
@@ -171,7 +188,7 @@ fn manifest_display_path(path: &str) -> String {
     ] {
         let mut rebuilt = String::with_capacity(cleaned.len());
         let mut rest = cleaned.as_str();
-        while let Some(pos) = rest.to_lowercase().find(needle) {
+        while let Some(pos) = find_ascii_case_insensitive(rest, needle) {
             rebuilt.push_str(&rest[..pos]);
             rebuilt.push_str(&format!("<\u{200b}{}", &needle[1..]));
             rest = &rest[pos + needle.len()..];

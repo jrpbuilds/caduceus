@@ -366,7 +366,13 @@ pub fn build_messages(
     // shape — cutting at a fence boundary where possible so
     // the tail never ends mid-block.
     if user.len() > user_budget {
-        let cut = user_budget.min(user.len());
+        // Floor to a char boundary first: the budget byte can
+        // land mid-UTF-8 character in multibyte tail content
+        // (security round 3 — raw slicing here panicked).
+        let mut cut = user_budget.min(user.len());
+        while cut > 0 && !user.is_char_boundary(cut) {
+            cut -= 1;
+        }
         user = match user[..cut].rfind("\n\n## Untrusted data:") {
             Some(pos) => user[..pos].to_string(),
             None => truncate_bytes(&user, cut),

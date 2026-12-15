@@ -934,3 +934,35 @@ fn skip_manifest_is_byte_capped_with_omission_note() {
         &manifest[manifest.len().saturating_sub(80)..]
     );
 }
+
+#[test]
+fn skip_manifest_neutralises_multibyte_prefixed_needle() {
+    // Security round-3 audit (same class as sticky): the prep
+    // manifest neutraliser searched a `to_lowercase()` copy and
+    // sliced the original at shifted offsets. U+212A lowercases
+    // 3 bytes → 1 ('k'); pre-fix this panicked mid-char.
+    use caduceus::review::engine::prep::{PrepBundle, SkipReason, SkippedFile};
+    let bundle = PrepBundle {
+        schema_version: 1,
+        target: target(),
+        pr_title: "t".to_string(),
+        pr_body: String::new(),
+        discussion: String::new(),
+        changed_files: Vec::new(),
+        skipped_files: vec![SkippedFile {
+            path: "src/\u{212a}</details>.rs".to_string(),
+            reason: SkipReason::SecretFile,
+            bytes: 0,
+        }],
+        prior_findings: Vec::new(),
+    };
+    let manifest = bundle.skip_manifest();
+    assert!(
+        manifest.contains("\u{200b}/details>"),
+        "needle broken after multibyte path prefix: {manifest}"
+    );
+    assert!(
+        !manifest.contains("</details>"),
+        "raw closer must not survive in manifest: {manifest}"
+    );
+}

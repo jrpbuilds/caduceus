@@ -1628,3 +1628,84 @@ async fn blank_line_citation_drops_candidate_not_document() {
         review.findings[0].evidence
     );
 }
+
+#[test]
+fn prompt_backstop_cut_floors_to_char_boundary_with_multibyte_tail() {
+    // Security round-3 regression: the N6 backstop sliced
+    // `user[..cut]` at the raw budget byte offset and panicked
+    // when it landed mid-UTF-8-character. Pre-fix this test
+    // panics inside build_messages; the ASCII prompt-total test
+    // above cannot catch it.
+    use caduceus::review::engine::finder::{build_messages, MAX_PROMPT_BYTES};
+    use caduceus::review::engine::prep::{PrepBundle, PriorFinding};
+    use caduceus::review::{Category, Severity};
+
+    let bundle_with_prior = |id: &str, path: String| PrepBundle {
+        schema_version: 1,
+        target: caduceus::review::ReviewTarget {
+            repository: caduceus::review::RepositoryId {
+                owner: "o".to_string(),
+                repo: "r".to_string(),
+            },
+            pull_request: 1,
+            head_sha: "h".to_string(),
+            base_sha: "b".to_string(),
+            base_ref: "main".to_string(),
+            merge_base: "b".to_string(),
+        },
+        pr_title: String::new(),
+        pr_body: String::new(),
+        discussion: String::new(),
+        changed_files: Vec::new(),
+        skipped_files: Vec::new(),
+        prior_findings: vec![PriorFinding {
+            id: id.to_string(),
+            severity: Severity::Warning,
+            category: Category::Correctness,
+            title: "t".to_string(),
+            path: Some(path),
+            line: None,
+        }],
+    };
+
+    // Measure the system zone and the byte offset where the
+    // prior-path run starts, with an ASCII marker path. Then
+    // pick an id length that shifts the run so the budget byte
+    // falls mid-character (3-byte '界') in the final bundle.
+    let probe = build_messages(
+        &bundle_with_prior("p", "MARKERPATHZZ".to_string()),
+        None,
+        None,
+    );
+    let system_len = probe[0].content.as_deref().expect("system").len();
+    let user_budget = MAX_PROMPT_BYTES - system_len;
+    let mut chosen: Option<(String, PrepBundle)> = None;
+    for id in ["p", "pp", "ppp", "pppp"] {
+        let probe = build_messages(
+            &bundle_with_prior(id, "MARKERPATHZZ".to_string()),
+            None,
+            None,
+        );
+        let user = probe[1].content.as_deref().expect("user");
+        let run_start = user.find("MARKERPATHZZ").expect("marker path rendered");
+        if user_budget > run_start && !(user_budget - run_start).is_multiple_of(3) {
+            chosen = Some((id.to_string(), bundle_with_prior(id, "界".repeat(800_000))));
+            break;
+        }
+    }
+    let (_id, bundle) = chosen.expect("an id length misaligns the budget byte");
+    let messages = build_messages(&bundle, None, None);
+    let system = messages[0].content.as_deref().expect("system");
+    let user = messages[1].content.as_deref().expect("user");
+    assert!(
+        system.len() + user.len() <= MAX_PROMPT_BYTES,
+        "total within ceiling after backstop: {} + {}",
+        system.len(),
+        user.len()
+    );
+    assert!(user.len() <= user_budget, "user within its budget");
+    assert!(
+        !user.contains("prior findings"),
+        "backstop cut at the section boundary, dropping the oversized prior block"
+    );
+}

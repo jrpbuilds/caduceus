@@ -306,3 +306,24 @@ fn hostile_evidence_path_and_title_are_neutralised() {
         "path credential redacted at display:\n{a3}"
     );
 }
+
+#[test]
+fn multibyte_lowercase_shift_neutralises_without_panic() {
+    // Security round-3 audit: the neutraliser searched a
+    // `to_lowercase()` copy and applied byte offsets to the
+    // original. U+212A (KELVIN SIGN) lowercases to 'k' (3 bytes
+    // → 1), shifting offsets mid-char in the original — pre-fix
+    // this panicked while slicing. The needle must still break.
+    let m = meta();
+    let f = finding("\u{212a}</details> tail", Severity::Warning);
+    let rev = review(vec![f]);
+    let a = render_sticky_comment_v2(&input(&rev, Some(&m)));
+    assert!(
+        a.contains("\u{200b}/details>"),
+        "needle broken after multibyte prefix:\n{a}"
+    );
+    assert!(
+        !a.contains("\u{212a}</details>"),
+        "raw hostile sequence must not survive:\n{a}"
+    );
+}
