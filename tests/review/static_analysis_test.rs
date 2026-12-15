@@ -178,3 +178,72 @@ fn empty_bundle_yields_empty_report() {
     assert!(report.findings.is_empty());
     assert_eq!(report.files_scanned, 0);
 }
+
+/// B4 regression: two credential literals on one line must BOTH
+/// be redacted; neither may appear in snippet/title/body.
+#[test]
+fn two_credentials_one_line_both_redacted() {
+    let bundle = bundle_with(
+        "src/config.rs",
+        vec![(3, r#"let password = "aaaaaaaa1", api_key = "bbbbbbbb2";"#)],
+    );
+    let report = run_static(&bundle);
+    assert!(!report.findings.is_empty(), "credential rule fires");
+    for f in &report.findings {
+        for ev in &f.evidence {
+            assert!(
+                !ev.snippet.contains("aaaaaaaa1"),
+                "snippet leaks first: {}",
+                ev.snippet
+            );
+            assert!(
+                !ev.snippet.contains("bbbbbbbb2"),
+                "snippet leaks second: {}",
+                ev.snippet
+            );
+        }
+        assert!(!f.title.contains("aaaaaaaa1") && !f.body.contains("bbbbbbbb2"));
+    }
+}
+
+/// m3 regression: multi-byte lines truncate by BYTES so assembled
+/// findings pass the v2 validator (snippet budget is bytes).
+#[test]
+fn multibyte_snippet_respects_byte_budget_and_validates() {
+    // A credential hit on a long multibyte line: snippet must
+    // stay within the byte budget after redaction.
+    let line = format!(r#"let api_key = "canaryvalue1"; // {}"#, "é".repeat(3000));
+    let bundle = bundle_with("src/main.rs", vec![(1, line.as_str())]);
+    let report = run_static(&bundle);
+    for f in &report.findings {
+        for ev in &f.evidence {
+            assert!(
+                ev.snippet.len() <= caduceus::review::MAX_EVIDENCE_SNIPPET_BYTES,
+                "snippet {} bytes over budget",
+                ev.snippet.len()
+            );
+            assert!(!ev.snippet.contains("canaryvalue1"), "redacted");
+        }
+    }
+    let doc = caduceus::review::ReviewResultV2 {
+        schema_version: caduceus::review::REVIEW_SCHEMA_VERSION_V2,
+        status: caduceus::review::ExecutionStatus::Success,
+        review: Some(caduceus::review::ReviewV2 {
+            verdict: caduceus::review::derive_verdict(&report.findings),
+            summary: "static only".to_string(),
+            findings: report.findings,
+        }),
+        meta: caduceus::review::RunMeta {
+            engine_version: "caduceus-engine-1".to_string(),
+            finder_model: None,
+            verifier_model: None,
+            synth_model: None,
+            usage: None,
+            tool_calls: 0,
+            started_at: None,
+            finished_at: None,
+            migrated_from_schema_version: None,
+        },
+    };
+    caduceus::review::validate_review_result_v2(&doc).expect("assembled doc validates");
+}

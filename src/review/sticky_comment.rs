@@ -483,7 +483,7 @@ pub fn render_sticky_comment_v2(input: &RenderInputV2<'_>) -> String {
     }
     head.push_str(heading);
     if provisional {
-        head.push_str(" (provisional — not yet verifier-gated)");
+        head.push_str(" (Provisional: no verifier yet)");
     }
     head.push('\n');
     head.push_str("Reviewed SHA: ");

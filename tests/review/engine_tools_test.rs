@@ -274,3 +274,31 @@ async fn read_lines_slices_for_evidence_resolution() {
         .expect("clamped");
     assert_eq!(clamped.len(), 2);
 }
+
+/// B1 regression: pathspec magic/glob never reaches git; the
+/// `.env` hunks stay out of the prompt.
+#[tokio::test]
+async fn file_diff_rejects_pathspec_magic() {
+    let root = tempdir("tools-pathspec");
+    let (tools, _base, _head) = setup_tools(&root).await;
+    for evil in ["*", ".e*", ":(exclude)*", "src/*.rs", "?.env"] {
+        let result = tools.file_diff(evil).await;
+        assert!(
+            result.is_err(),
+            "file_diff({evil:?}) must be rejected, got Ok"
+        );
+    }
+    // The literal secret path is still denied by name.
+    assert!(tools.file_diff(".env").await.is_err());
+}
+
+/// M1 regression: read_lines validates exactly like read_file.
+#[tokio::test]
+async fn read_lines_rejects_secret_and_bad_ranges() {
+    let root = tempdir("tools-readlines-guard");
+    let (tools, _base, _head) = setup_tools(&root).await;
+    assert!(tools.read_lines(".env", 1, 1).await.is_err());
+    assert!(tools.read_lines("src/main.rs", 0, 1).await.is_err());
+    assert!(tools.read_lines("src/main.rs", 3, 2).await.is_err());
+    assert!(tools.read_lines("../outside.rs", 1, 1).await.is_err());
+}

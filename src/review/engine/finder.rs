@@ -32,8 +32,6 @@ use crate::review::{
 pub const MAX_PROMPT_BYTES: usize = 2 * 1024 * 1024;
 /// Title/body/discussion block caps inside the prompt.
 const MAX_META_BLOCK_BYTES: usize = 64 * 1024;
-/// Persisted evidence snippet cap (chars, ellipsis included).
-const MAX_SNIPPET_CHARS: usize = 2048;
 /// Bounded repair-feedback summary fed back on retry.
 const MAX_REPAIR_NOTE_BYTES: usize = 2048;
 
@@ -346,17 +344,15 @@ fn finder_request(model: &str, messages: Vec<ChatMessage>) -> ChatRequest {
 
 fn snippet_from_lines(lines: &[String]) -> String {
     let joined = lines.join("\n");
-    let clipped: String = joined.chars().take(MAX_SNIPPET_CHARS).collect();
-    if joined.chars().count() > MAX_SNIPPET_CHARS {
+    if joined.len() > crate::review::MAX_EVIDENCE_SNIPPET_BYTES {
+        // Ellipsis is 3 bytes in UTF-8; stay inside the
+        // validator's byte budget after appending it.
         format!(
             "{}…",
-            clipped
-                .chars()
-                .take(MAX_SNIPPET_CHARS - 1)
-                .collect::<String>()
+            truncate_bytes(&joined, crate::review::MAX_EVIDENCE_SNIPPET_BYTES - 3)
         )
     } else {
-        clipped
+        joined
     }
 }
 

@@ -29,7 +29,6 @@ pub const MAX_ADDED_LINES_SCANNED: usize = 50_000;
 /// Per-line regex input window; longer lines are scanned over
 /// their first 8 KiB (snippets still come from the real line).
 const MAX_SCAN_LINE_BYTES: usize = 8 * 1024;
-const MAX_SNIPPET_CHARS: usize = 2048;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Tier {
@@ -191,7 +190,7 @@ pub fn run_static(bundle: &PrepBundle) -> StaticReport {
             }
             let scan_text = &added.text[..scan_end];
             for (rule_idx, rule) in rules.iter().enumerate() {
-                let Some(found) = rule.regex.find(scan_text) else {
+                let Some(_found) = rule.regex.find(scan_text) else {
                     continue;
                 };
                 let key = (rule_idx, file.path.as_str());
@@ -212,21 +211,30 @@ pub fn run_static(bundle: &PrepBundle) -> StaticReport {
                     severity = Severity::Suggestion;
                 }
 
-                // Snippet comes from the scan window. When the
-                // rule redacts, the matched span is replaced at
-                // char level so a secret straddling the snippet
-                // cap cannot leak a partial value.
+                // Snippet comes from the scan window. Credential
+                // rules redact EVERY match on the line (B4): a
+                // second literal on the same line must never
+                // survive. The snippet is byte-capped at the
+                // validator's evidence budget (m3), cut at a
+                // char boundary after redaction.
                 let snippet: String = if rule.def.redact_match {
-                    let match_start = scan_text[..found.start()].chars().count();
-                    let match_end = scan_text[..found.end()].chars().count();
-                    let mut chars: Vec<char> = scan_text.chars().take(MAX_SNIPPET_CHARS).collect();
-                    if match_start < chars.len() {
-                        let end = match_end.min(chars.len());
-                        chars.splice(match_start..end, "«redacted»".chars());
+                    let mut redacted = String::with_capacity(scan_text.len());
+                    let mut last = 0usize;
+                    for m in rule.regex.find_iter(scan_text) {
+                        redacted.push_str(&scan_text[last..m.start()]);
+                        redacted.push_str("\u{00ab}redacted\u{00bb}");
+                        last = m.end();
                     }
-                    chars.into_iter().collect()
+                    redacted.push_str(&scan_text[last..]);
+                    super::synth::truncate_bytes(
+                        &redacted,
+                        crate::review::MAX_EVIDENCE_SNIPPET_BYTES,
+                    )
                 } else {
-                    added.text.chars().take(MAX_SNIPPET_CHARS).collect()
+                    super::synth::truncate_bytes(
+                        scan_text,
+                        crate::review::MAX_EVIDENCE_SNIPPET_BYTES,
+                    )
                 };
 
                 let id = finding_fingerprint(

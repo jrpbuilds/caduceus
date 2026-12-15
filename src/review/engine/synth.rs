@@ -78,7 +78,7 @@ pub fn build_summary(
     if let Some(note) = degraded {
         out.push_str(&format!("Incomplete review: {note}\n\n"));
     }
-    out.push_str("Provisional review (verifier gate off — findings are unverified).\n\n");
+    out.push_str("Provisional: no verifier yet — findings are unverified (verifier gate off).\n\n");
     out.push_str(&format!(
         "{} blocking, {} warning(s), {} suggestion(s) across {} reviewed file(s); {} skipped.\n",
         blocking,

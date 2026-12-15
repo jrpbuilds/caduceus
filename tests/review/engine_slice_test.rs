@@ -245,7 +245,7 @@ async fn finding_case_resolves_evidence_and_validates() {
     assert_eq!(f.evidence.len(), 1);
     assert_eq!(f.evidence[0].snippet, "    println!(\"world\");");
     assert!(
-        review.summary.contains("Provisional review"),
+        review.summary.contains("Provisional: no verifier yet"),
         "summary: {}",
         review.summary
     );

@@ -152,6 +152,11 @@ impl RepoTools {
     }
 
     pub(crate) fn validate_path(path: &str) -> CaduceusResult<()> {
+        if path.starts_with(':') || path.chars().any(|c| matches!(c, '*' | '?' | '[')) {
+            return Err(CaduceusError::Other(format!(
+                "rejected path {path:?}: pathspec magic/glob characters are not allowed"
+            )));
+        }
         if let Some(reason) = path_rejection_reason(path) {
             return Err(CaduceusError::Other(format!(
                 "rejected path {path:?}: {reason}"
@@ -212,6 +217,12 @@ impl RepoTools {
         start: u32,
         end: u32,
     ) -> CaduceusResult<(Vec<String>, u32)> {
+        Self::validate_path(path)?;
+        if start == 0 || end < start {
+            return Err(CaduceusError::Other(format!(
+                "invalid line range {start}..={end}"
+            )));
+        }
         let entry = self
             .lookup(path)
             .ok_or_else(|| CaduceusError::Other(format!("no such file at head: {path}")))?;
@@ -232,6 +243,11 @@ impl RepoTools {
     /// List files (secret files excluded), sorted by path through
     /// the tree listing's own order.
     pub fn list_files(&self, prefix: Option<&str>) -> CaduceusResult<ToolResult> {
+        // A trailing slash is directory-prefix syntax, not a
+        // path component; normalise before validating/matching,
+        // and match on component boundaries so "src" cannot
+        // leak "srcfoo/..." (m5).
+        let prefix = prefix.map(|p| p.trim_end_matches('/'));
         if let Some(prefix) = prefix {
             if !prefix.is_empty() {
                 Self::validate_path(prefix)?;
@@ -242,8 +258,10 @@ impl RepoTools {
             .iter()
             .filter(|entry| !is_secret_path(&entry.path))
             .filter(|entry| match prefix {
-                Some(prefix) => entry.path.starts_with(prefix),
-                None => true,
+                Some(prefix) if !prefix.is_empty() => {
+                    entry.path == prefix || entry.path.starts_with(&format!("{prefix}/"))
+                }
+                _ => true,
             })
             .collect();
         let truncated = matches.len() > MAX_LIST_FILES;

@@ -1041,8 +1041,10 @@ pub(crate) fn path_rejection_reason(path: &str) -> Option<&'static str> {
     if path == ".git" || path.starts_with(".git/") {
         return Some("path must not reference '.git'");
     }
-    let mut components = path.split('/');
-    if components.any(|component| component == "..") {
+    if path.split('/').any(|component| component.is_empty()) {
+        return Some("path must not contain empty components");
+    }
+    if path.split('/').any(|component| component == "..") {
         return Some("path must not contain '..' components");
     }
     if path

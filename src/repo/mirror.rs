@@ -651,7 +651,7 @@ impl BareMirror {
                     base_sha,
                     head_sha,
                     "--",
-                    path,
+                    &format!(":(literal){path}"),
                 ],
             )
             .await?;

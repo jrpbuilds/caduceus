@@ -91,10 +91,7 @@ fn render_is_byte_identical_and_keeps_header_invariants() {
     assert!(a.trim_end().ends_with(&marker), "tail marker missing: {a}");
     assert!(a.contains("## Auto review: FAIL"), "heading: {a}");
     assert!(a.contains(&format!("Reviewed SHA: {SHA}")), "sha line: {a}");
-    assert!(
-        a.contains("provisional — not yet verifier-gated"),
-        "B7 label: {a}"
-    );
+    assert!(a.contains("Provisional: no verifier yet"), "B7 label: {a}");
 }
 
 #[test]

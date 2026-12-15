@@ -278,7 +278,10 @@ sole-writer log.
   persist gate-off until Phase 2.1. Blocking severity is
   provisional: the template summary and sticky MUST label the
   review provisional/gate-off, and calibration must stratify
-  these rows as gate-off (never pooled with verified rows).
+  these rows as gate-off (never pooled with verified rows). The
+  locked marker wording (Jake, 15 Dec 2026 21:36 Europe/London)
+  is exactly "Provisional: no verifier yet" in both the template
+  summary and the sticky heading.
   Confidence in Phase 1 rows is finder-reported, not post-gate.
 - **B10 — no silent LLM endpoint default.** When
   `engine: in_process` and `CADUCEUS_LLM_BASE_URL` is unset, the
