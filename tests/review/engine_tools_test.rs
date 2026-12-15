@@ -176,10 +176,10 @@ async fn path_safety_rejects_traversal_and_secret_files() {
         );
     }
 
-    let secret_err = tools.read_file(".env").await.expect_err("secret denied");
+    let denied_err = tools.read_file(".env").await.expect_err("secret denied");
     assert!(
-        secret_err.to_string().contains("secret files"),
-        "err: {secret_err}"
+        denied_err.to_string().contains("secret files"),
+        "err: {denied_err}"
     );
 
     // .env.example remains readable.
@@ -222,19 +222,19 @@ async fn search_finds_hits_and_never_returns_secret_files() {
     );
 
     // The key value lives only in .env: no hit may surface it.
-    let secret_hits = tools
+    let denied_hits = tools
         .search("supersecretvalue")
         .await
         .expect("search secret");
     assert!(
-        !secret_hits.text.contains("supersecretvalue"),
+        !denied_hits.text.contains("supersecretvalue"),
         "text: {}",
-        secret_hits.text
+        denied_hits.text
     );
     assert!(
-        !secret_hits.text.contains(".env:"),
+        !denied_hits.text.contains(".env:"),
         "text: {}",
-        secret_hits.text
+        denied_hits.text
     );
 
     tools
