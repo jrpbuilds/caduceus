@@ -464,6 +464,10 @@ name = "pack_registry_test"
 path = "tests/review/pack_registry_test.rs"
 
 [[test]]
+name = "review_schema_v2_test"
+path = "tests/review/review_schema_v2_test.rs"
+
+[[test]]
 name = "review_result_validation_test"
 path = "tests/review/review_result_validation_test.rs"
 
