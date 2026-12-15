@@ -475,3 +475,25 @@ fn parse_any_never_rewrites_the_v1_document() {
     let v1 = parse_review_result(&doc).expect("still v1");
     assert_eq!(v1.review.expect("review").verdict, Verdict::Fail);
 }
+
+#[test]
+fn validator_rejects_malformed_finding_ids() {
+    // Fingerprint format is pinned: `f_` + 32 lowercase hex chars.
+    for bad in [
+        "x",
+        "f_0123",
+        "f_0123456789ABCDEF0123456789abcdef",
+        "f_0123456789abcdef0123456789abcdeg",
+        "f_0123456789abcdef0123456789abcdef0",
+    ] {
+        let mut doc = native_v2();
+        doc.review.as_mut().expect("review").findings[0].id = bad.to_string();
+        let err = validate_review_result_v2(&doc).expect_err("malformed id must fail");
+        assert!(
+            format!("{err}").contains("32 lowercase hex"),
+            "{bad}: got {err}"
+        );
+    }
+    // The canonical fixture id still validates.
+    validate_review_result_v2(&native_v2()).expect("canonical id validates");
+}

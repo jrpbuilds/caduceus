@@ -678,6 +678,19 @@ pub fn migrate_v1_to_v2(v1: ReviewResult) -> ReviewResultV2 {
 /// consistency against [`derive_verdict`], per-finding caps, and
 /// evidence/repro/verifier shape. Called by
 /// [`parse_review_result_any`].
+/// Canonical finding-id shape: `f_` plus the first 32 lowercase
+/// hex chars of the SHA-256 fingerprint (see
+/// [`finding_fingerprint`]).
+fn valid_finding_id(id: &str) -> bool {
+    let Some(hex) = id.strip_prefix("f_") else {
+        return false;
+    };
+    hex.len() == 32
+        && hex
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
 pub fn validate_review_result_v2(result: &ReviewResultV2) -> CaduceusResult<()> {
     if result.schema_version != REVIEW_SCHEMA_VERSION_V2 {
         return Err(CaduceusError::Config(format!(
@@ -747,6 +760,12 @@ pub fn validate_review_result_v2(result: &ReviewResultV2) -> CaduceusResult<()> 
     for (idx, finding) in review.findings.iter().enumerate() {
         let scope = format!("review result v2: finding[{idx}]");
         required_string(&scope, "id", &finding.id, MAX_FINDING_ID_BYTES)?;
+        if !valid_finding_id(&finding.id) {
+            return Err(CaduceusError::Config(format!(
+                "{scope}: id must be f_ plus 32 lowercase hex chars (got {:?})",
+                finding.id
+            )));
+        }
         required_string(&scope, "title", &finding.title, MAX_FINDING_TITLE_BYTES)?;
         required_string(&scope, "body", &finding.body, MAX_FINDING_BODY_BYTES)?;
         if finding.confidence > 100 {
