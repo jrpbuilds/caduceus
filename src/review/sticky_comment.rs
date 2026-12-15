@@ -331,7 +331,12 @@ fn severity_label(severity: Severity) -> &'static str {
 /// Escape a table cell: pipes would break the grid, newlines would
 /// break the row. Model-supplied text never reaches the grid raw.
 fn escape_table_cell(text: &str) -> String {
-    neutralise_model_text(text)
+    // Display-boundary credential redaction (N3): paths and
+    // titles render through here; a credential-shaped filename
+    // component must not publish even though the same name is
+    // visible in the PR file list.
+    let redacted = crate::review::engine::static_analysis::redact_all_credential_patterns(text);
+    neutralise_model_text(&redacted)
         .replace('|', "\\|")
         .replace(['\n', '\r'], " ")
 }
@@ -346,7 +351,20 @@ fn neutralise_model_text(text: &str) -> String {
     // comment structure: early `</details>`/`</summary>`
     // closers and nested `<details>` openers alike (S-M2).
     let mut out = marked;
-    for needle in ["</details>", "</summary>", "<details>"] {
+    for needle in [
+        "</details>",
+        "</details >",
+        "</details/>",
+        "<details>",
+        "<details/>",
+        "<details ",
+        "</summary>",
+        "</summary >",
+        "</summary/>",
+        "<summary>",
+        "<summary ",
+        "<summary/>",
+    ] {
         let mut rebuilt = String::with_capacity(out.len());
         let mut rest = out.as_str();
         while let Some(pos) = rest.to_lowercase().find(needle) {
@@ -413,7 +431,11 @@ fn render_finding_details_v2(finding: &FindingV2) -> String {
             // Evidence paths are model-cited: neutralise, and
             // swap backticks so the code span cannot break out
             // (security M2).
-            let safe_path = neutralise_model_text(&evidence.path).replace('`', "'");
+            let redacted_path =
+                crate::review::engine::static_analysis::redact_all_credential_patterns(
+                    &evidence.path,
+                );
+            let safe_path = neutralise_model_text(&redacted_path).replace('`', "'");
             block.push_str(&format!(
                 "`{}:{}-{}`\n\n```\n{}\n```\n\n",
                 safe_path,
@@ -557,7 +579,11 @@ pub fn render_sticky_comment_v2(input: &RenderInputV2<'_>) -> String {
     // GFM an intervening HTML block terminates the table
     // (spec M11). Order within each section is severity order.
     let mut units: Vec<(String, String)> = Vec::new();
-    let mut units_cost = TABLE_HEADER.len();
+    // +1 charges the separator newline emitted between the
+    // table and the details blocks when any unit is admitted
+    // (spec M11 residual: exact-boundary renders must not
+    // overflow the 64KiB voice cap by one byte).
+    let mut units_cost = TABLE_HEADER.len() + 1;
     let mut dropped = false;
     for finding in findings_in_severity_order_v2(review) {
         let row = render_finding_row_v2(finding);

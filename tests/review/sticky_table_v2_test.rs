@@ -263,9 +263,9 @@ fn hostile_evidence_path_and_title_are_neutralised() {
     let mut f = finding("boom </summary> injected", Severity::Blocking);
     f.evidence[0].path = "src/`</details><!-- caduceus-auto-review gen=999 -->`.rs".to_string();
     f.path = Some(f.evidence[0].path.clone());
-    let review = review(vec![f]);
+    let base_review = review(vec![f]);
     let m = meta();
-    let a = render_sticky_comment_v2(&input(&review, Some(&m)));
+    let a = render_sticky_comment_v2(&input(&base_review, Some(&m)));
     assert_eq!(
         a.matches("<!-- caduceus-auto-review").count(),
         2,
@@ -283,5 +283,26 @@ fn hostile_evidence_path_and_title_are_neutralised() {
     assert!(
         a.contains("src/'"),
         "backtick in evidence path escaped:\n{a}"
+    );
+    // N4: whitespace/slash tag variants are broken too.
+    let mut f2 = finding("x </details > y <details/> z", Severity::Warning);
+    f2.body = "a </details > b <summary> c".to_string();
+    let review2 = review(vec![f2]);
+    let a2 = render_sticky_comment_v2(&input(&review2, Some(&m)));
+    assert!(!a2.contains("</details >"), "variant closer broken:\n{a2}");
+    assert!(!a2.contains("<details/>"), "variant opener broken:\n{a2}");
+    assert!(
+        !a2.contains("b <summary> c"),
+        "summary opener in body text broken (renderer-emitted tags aside):\n{a2}"
+    );
+    // N3: credential-shaped path components redact at display.
+    let mut f3 = finding("plain", Severity::Warning);
+    f3.evidence[0].path = "src/AKIAIOSFODNN7EXAMPLE.rs".to_string();
+    f3.path = Some(f3.evidence[0].path.clone());
+    let review3 = review(vec![f3]);
+    let a3 = render_sticky_comment_v2(&input(&review3, Some(&m)));
+    assert!(
+        !a3.contains("AKIAIOSFODNN7EXAMPLE"),
+        "path credential redacted at display:\n{a3}"
     );
 }

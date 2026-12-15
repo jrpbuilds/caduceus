@@ -636,6 +636,10 @@ fn secret_paths_are_case_insensitive() {
     assert!(is_secret_path("app/.ENVRC"));
     assert!(!is_secret_path("app/.ENV.EXAMPLE"));
     assert!(!is_secret_path("src/environment.ts"));
+    // N5: prefix semantics are fail-closed for dotfile variants.
+    assert!(is_secret_path("src/.environment.ts"));
+    assert!(is_secret_path(".env_old"));
+    assert!(is_secret_path(".env-backup"));
 }
 
 fn load_strict(json: &str) -> Result<PrepBundle, String> {

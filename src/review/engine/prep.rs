@@ -154,15 +154,34 @@ fn manifest_display_path(path: &str) -> String {
         .chars()
         .map(|c| if c.is_control() || c == '`' { '?' } else { c })
         .collect();
+    // Break marker/HTML needles incl. whitespace/slash variants,
+    // case-insensitively (N4).
     for needle in [
         "<!-- caduceus-auto-review",
         "</details>",
-        "</summary>",
+        "</details >",
+        "</details/>",
         "<details>",
+        "<details/>",
+        "<details ",
+        "</summary>",
+        "</summary >",
+        "<summary>",
+        "<summary ",
     ] {
-        cleaned = cleaned.replace(needle, &format!("<\u{200b}{}", &needle[1..]));
+        let mut rebuilt = String::with_capacity(cleaned.len());
+        let mut rest = cleaned.as_str();
+        while let Some(pos) = rest.to_lowercase().find(needle) {
+            rebuilt.push_str(&rest[..pos]);
+            rebuilt.push_str(&format!("<\u{200b}{}", &needle[1..]));
+            rest = &rest[pos + needle.len()..];
+        }
+        rebuilt.push_str(rest);
+        cleaned = rebuilt;
     }
-    cleaned
+    // Filenames can themselves carry credential-shaped text;
+    // the manifest is a publication surface too (N3).
+    super::static_analysis::redact_all_credential_patterns(&cleaned)
 }
 
 fn basename(path: &str) -> &str {
@@ -173,11 +192,14 @@ fn basename(path: &str) -> &str {
 /// credentials: never diffed into a prompt, never readable via
 /// tools. Shared with `tools` so the deny set cannot drift.
 pub fn is_secret_path(path: &str) -> bool {
-    // Case-insensitive (`.ENV` must not slip the deny), shaped
-    // as `.env`, `.env.<suffix>`, or `.envrc` — `.environment.ts`
-    // is an ordinary source file, not a secret (spec m10).
+    // Case-insensitive `.env*` prefix (living spec): `.ENV`,
+    // `.env.local`, `.envrc`, and fail-closed variants like
+    // `.env_old`/`.env-backup` all deny; exactly `.env.example`
+    // (any case) is the placeholder exception. The earlier
+    // narrowed shape silently re-exposed `.env_old`-style names
+    // (re-review N5).
     let lower = basename(path).to_lowercase();
-    lower == ".env" || lower == ".envrc" || (lower.starts_with(".env.") && lower != ".env.example")
+    lower.starts_with(".env") && lower != ".env.example"
 }
 
 const LOCKFILE_BASENAMES: &[&str] = &[
