@@ -871,3 +871,24 @@ async fn diagnostic_capture_is_bounded_with_truncation_marker() {
         "over-fed capture must carry the truncation marker"
     );
 }
+
+#[tokio::test]
+#[serial]
+async fn reconcile_without_sandbox_section_skips_instead_of_panicking() {
+    // Spec NB1 regression: the documented no-sandbox config
+    // (in_process engine under the default oci executor) loads
+    // legitimately, but tick-startup reconcile used to panic on
+    // `cfg.sandbox()` every tick. Pre-fix this test panics at the
+    // sandbox expect inside `for_reconciliation`.
+    let mut cfg = Config::test_defaults(Path::new("/tmp"));
+    cfg.sandbox = None;
+    let state = Arc::new(FakeOciRunState::new());
+    oci_lifecycle::reconcile_installation(
+        &cfg,
+        Arc::clone(&state) as Arc<dyn OciRunState>,
+        "test-daemon",
+        CancellationToken::new(),
+    )
+    .await
+    .expect("no-sandbox reconcile must skip cleanly, never panic");
+}

@@ -1326,9 +1326,12 @@ impl Config {
         })
     }
 
-    /// Panics only for hand-built Configs that bypass from_raw in OCI
-    /// paths — unreachable for loaded configs (from_raw enforces
-    /// presence in OCI mode) and for test_defaults.
+    /// Panics for hand-built Configs that bypass from_raw in OCI
+    /// paths. Loaded configs may still have `sandbox == None` in
+    /// OCI mode when the review engine is `in_process` (spec M2 /
+    /// NB1) — such callers must guard on `cfg.sandbox.is_some()`
+    /// (tick reconcile does) or take the `assert_live` dispatch
+    /// path, which fails cleanly.
     pub fn sandbox(&self) -> &SandboxConfig {
         self.sandbox
             .as_ref()
