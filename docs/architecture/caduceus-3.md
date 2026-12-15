@@ -164,7 +164,9 @@ Phases 1–7 outlined below; elaborate one phase ahead at each gate.
 
 ## Phase 1 — Engine vertical (static review by the in-daemon engine)
 
-Status: **Accepted** (15 Dec 2026 Europe/London, Phase 0 gate).
+Status: **Accepted** (15 Dec 2026 Europe/London, Phase 0 gate;
+adversarial-design-review rulings B1–B14 added 15 Dec 2026,
+Jake sign-off).
 Goal: one PR reviewed end-to-end by the new in-daemon engine and
 published as a sticky table. Auth is still the existing PAT (the 0.2
 seam means App auth later is a provider swap). The legacy
@@ -255,8 +257,74 @@ it and deletes nothing.
 - **Doctor:** `--config-check` exit semantics unchanged. One
   advisory warning when the raw config explicitly selects
   `engine: in_process` and `CADUCEUS_LLM_MODEL` is unset/blank.
-  No LLM reachability probe in Phase 1 (R11 probe keys off
-  `engine: in_process` only and lands post-1.5/with S1–S2).
+  No LLM reachability probe in Phase 1 — deferred to Phase 2
+  (#504) by the B13 ruling below; R11's probe keys off
+  `engine: in_process` only when it lands.
+
+### Adversarial design review rulings (15 Dec 2026, Jake sign-off)
+
+Recorded after the independent adversarial review of the Phase 1
+design set (`caduceus-3-phase1-design-adversarial-review.md`,
+blockers B1–B14). These rulings amend the sections above where
+they conflict; dispositions per blocker live in the Phase 1
+sole-writer log.
+
+- **B6 — static lane KEPT.** The trimmed four-rule deterministic
+  lane (§1.1 companion, catalogue below) is in Phase 1 scope as
+  written; hardening proceeds within that trimmed scope only.
+- **B7 — provisional-publish ruling (supersedes the static-only
+  R21 exception above).** In Phase 1 there is no verifier, so
+  *all* blocking findings — LLM finder and static lane alike —
+  persist gate-off until Phase 2.1. Blocking severity is
+  provisional: the template summary and sticky MUST label the
+  review provisional/gate-off, and calibration must stratify
+  these rows as gate-off (never pooled with verified rows).
+  Confidence in Phase 1 rows is finder-reported, not post-gate.
+- **B10 — no silent LLM endpoint default.** When
+  `engine: in_process` and `CADUCEUS_LLM_BASE_URL` is unset, the
+  engine entry fails terminally (`LlmApi` status 0,
+  `NotConfigured` semantics) — the daemon never falls back to a
+  public provider origin or sends the operator key/diffs there.
+  HTTP (non-TLS) base URLs are allowed only for loopback,
+  private/link-local addresses, single-label hostnames
+  (container DNS), and `.local`/`.lan`/`.internal`/`.home`
+  suffixes; HTTPS is allowed for any host. No live smoke until
+  this behaviour is in.
+- **B4/B13 — capabilities accepted as per-process for Phase 1.**
+  The structured-output downgrade ladder is cached per model in
+  process memory only; FAIL-DROP gateways (200 + prose) are an
+  accepted Phase 1 blindness, with daemon typed decode as the
+  real gate. Persisted capabilities are a Phase 2 follow-up
+  (#503); `doctor --llm-probe` is deferred to Phase 2 (#504) and
+  no probe claim is made in Phase 1. The decision-log Phase 1
+  exit criterion is amended accordingly.
+- **B9 — degradation contract (binding for 1.5b).** Budget
+  exhaustion runs one forced final tool-less synthesis call
+  (inside the wall-clock deadline, outside the tool-call
+  budget) over gathered evidence; a degraded completion is
+  labelled "incomplete review" in the summary. No `RunMeta`
+  schema change in Phase 1.
+- **m1 — lane id.** `source_finder` is `"core"` for the LLM
+  finder everywhere in v2 rows and this spec (the shipped pack
+  id); static findings remain `"static:<rule-id>"`.
+- **B5/B8 capture shapes.** `PrepBundle` is a serializable
+  snapshot (serde; replayable without live GitHub/mirror) and
+  prep owns added-line parsing. Step 1.4 freezes a
+  `CandidateCapture` record (finder-raw confidence, proposed
+  severity, evidence-resolved flag, drop/downgrade reasons)
+  pre-gate; the Phase 2 gate consumes capture, not bare
+  findings, so pre-gate values survive first v2 rows.
+- **B11 — value redactor.** A process-wide registry of resolved
+  credential values (≥8 chars, longest-first) consulted inside
+  both shipped `scrub` and logging `redact`, registered at
+  config/token resolution. Name-based needles remain as the
+  first-shape defence; the registry covers bare echoed values.
+- **B14 — prep load bounds.** Names are enumerated first; diffs
+  load only until the raw caps in the Budgets table. Files
+  classified by path alone (secret/lockfile/vendor/generated
+  suffix) never load a diff subprocess. Cancellation is checked
+  between files; an in-flight git call is bounded by the
+  per-call runner timeout (documented limitation).
 
 ### Budgets (product constants in code, R15/R16)
 
@@ -264,13 +332,15 @@ it and deletes nothing.
 |---|---|
 | Per-file diff included in prep | ≤256 KiB; larger → skip manifest `{path, reason, bytes}`, run continues |
 | Files included in prep | ≤200 changed files; overflow → skip manifest (`too_many_files`) |
+| Raw changed files named in prep (B14) | ≤1000 names enumerated; beyond → `too_many_files` manifest entries without loading diffs |
+| Total diff bytes loaded in prep (B14) | ≤64 MiB cumulative; beyond → remaining files skipped (`oversized_diff`) without loading |
 | Engine prompt total | ≤2 MiB (`MAX_PROMPT_BYTES` ceiling); per-file diff sections drop from the tail with a daemon-authored note |
 | PR body / discussion in prompt | ≤64 KiB each (discussion tail-sampled, most recent kept) |
 | `read_file` tool result | ≤64 KiB per call |
 | `search` tool result | ≤100 hits |
 | Tool loop | ≤12 rounds, ≤40 calls, ≤1 MiB tool-result bytes, wall-clock deadline + cancellation token |
 | LLM response body | ≤2 MiB buffered; oversized → scrubbed error, no partial parse |
-| Retry | ×3 on 429/500/502/503/504 honouring `Retry-After` (capped 60 s); never on 400/401/404 |
+| Retry | 3 retries after the first attempt (≤4 sends) on 429/500/502/503/504 honouring `Retry-After` seconds (capped 60 s; HTTP-date form ignored → backoff); never on 400/401/404. Schema-downgrade resends are bounded by the ladder (≤3 extra sends). Not-configured (status 0), 400/401/404, and oversized-body (413) are terminal |
 | Candidate findings | ≤25 per run (R20) |
 
 Skip reasons (prep-owned, one classification shared by the LLM
