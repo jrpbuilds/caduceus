@@ -124,6 +124,10 @@ name = "engine_dedupe_test"
 path = "tests/review/engine_dedupe_test.rs"
 
 [[test]]
+name = "sticky_table_v2_test"
+path = "tests/review/sticky_table_v2_test.rs"
+
+[[test]]
 name = "worktree_test"
 path = "tests/repo/worktree_test.rs"
 

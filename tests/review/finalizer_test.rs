@@ -26,8 +26,9 @@ use caduceus::review::sticky_comment::{
 };
 use caduceus::review::{
     backoff_delay, claim_for_publication, finalize_review, DueFinalization, ExecutionStatus,
-    FinalizeOutcome, PublicationState, RepositoryId, Review, ReviewResult, ReviewState,
-    ReviewTarget, Verdict, REVIEW_SCHEMA_VERSION,
+    FinalizeOutcome, PublicationState, RepositoryId, Review, ReviewResult, ReviewResultV2,
+    ReviewState, ReviewTarget, ReviewV2, RunMeta, Verdict, REVIEW_SCHEMA_VERSION,
+    REVIEW_SCHEMA_VERSION_V2,
 };
 use caduceus::state::review::{ReviewHistoryRow, ReviewStore};
 use chrono::{DateTime, TimeZone, Utc};
@@ -1098,4 +1099,82 @@ async fn stale_generation_suppression_holds_in_new_comment_mode() {
         .expect("finalize succeeds");
     assert_eq!(outcome, FinalizeOutcome::SuppressedStaleGeneration);
     assert_eq!(gh.counts().total(), 0, "zero GitHub requests mounted");
+}
+
+/// Native v2 (engine) rows publish through the v2 renderer and
+/// record the verdict (Phase 1 §1.7): one create, terminal
+/// Published state, last_verdict from the v2 review.
+#[tokio::test]
+async fn native_v2_row_publishes_through_v2_renderer() {
+    let gh = MockGitHub::start().await;
+    mount_publish_open(&gh, 888).await;
+    let (client, cfg) = mock_client(&gh);
+    let (store, _dir) = seeded_store("fin-v2", 1, PublicationState::Pending);
+
+    // Re-seed history with a native v2 result (the seeded v1 row
+    // is replaced by appending the v2 row for the same head; the
+    // finalizer reads the last row).
+    let v2 = ReviewResultV2 {
+        schema_version: REVIEW_SCHEMA_VERSION_V2,
+        status: ExecutionStatus::Success,
+        review: Some(ReviewV2 {
+            verdict: Verdict::Fail,
+            summary: "blocking issue found (provisional)".to_string(),
+            findings: vec![caduceus::review::FindingV2 {
+                id: caduceus::review::finding_fingerprint(
+                    caduceus::review::Category::Security,
+                    Some("src/main.rs"),
+                    Some(3),
+                    None,
+                    "hardcoded credential",
+                ),
+                severity: caduceus::review::Severity::Blocking,
+                category: caduceus::review::Category::Security,
+                confidence: 90,
+                title: "hardcoded credential".to_string(),
+                body: "credential in source".to_string(),
+                path: Some("src/main.rs".to_string()),
+                line: Some(3),
+                line_end: Some(3),
+                symbol: None,
+                evidence: vec![],
+                repro: None,
+                remediation: None,
+                source_finder: "core".to_string(),
+                verifier: None,
+                legacy: false,
+            }],
+        }),
+        meta: RunMeta {
+            engine_version: "caduceus-engine-1".to_string(),
+            finder_model: Some("test-model".to_string()),
+            verifier_model: None,
+            synth_model: None,
+            usage: None,
+            tool_calls: 0,
+            started_at: None,
+            finished_at: None,
+            migrated_from_schema_version: None,
+        },
+    };
+    let row = ReviewHistoryRow {
+        review_run_id: "run-v2".to_string(),
+        repository: repository(),
+        pull_request: PR,
+        head_sha: SHA.to_string(),
+        review_generation: 1,
+        completed_at: Utc.with_ymd_and_hms(2026, 9, 7, 12, 0, 0).unwrap(),
+        result_json: serde_json::to_string(&v2).expect("v2 serializes"),
+    };
+    store.append_history(row).expect("seed v2 history");
+
+    let outcome = finalize_review(&client, &cfg, &store, &due(1), now())
+        .await
+        .expect("finalize succeeds");
+    assert_eq!(outcome, FinalizeOutcome::Published);
+    let state = load_state(&store);
+    assert_eq!(state.publication_state, PublicationState::Published);
+    assert_eq!(state.sticky_comment_id, Some(888));
+    assert_eq!(state.last_verdict, Some(Verdict::Fail));
+    assert_eq!(gh.counts().post, 1, "one create");
 }
