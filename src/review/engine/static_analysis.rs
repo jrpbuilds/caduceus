@@ -122,8 +122,12 @@ fn compiled_rules() -> &'static [CompiledRule] {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct StaticReport {
     pub findings: Vec<FindingV2>,
-    /// Files whose added lines were scanned.
+    /// Files actually entered by the scan loop (M10): files the
+    /// line budget never reached are NOT counted here.
     pub files_scanned: usize,
+    /// Changed files never entered because the added-line
+    /// budget ran out first (M10).
+    pub files_over_budget: usize,
     /// Findings dropped by the per-rule-per-file cap or the lane
     /// cap (counted, never silent).
     pub hits_dropped: usize,
@@ -169,19 +173,25 @@ pub fn run_static(bundle: &PrepBundle) -> StaticReport {
     let mut hits_dropped = 0usize;
     let mut per_rule_file: HashMap<(usize, &str), usize> = HashMap::new();
     let mut lines_scanned = 0usize;
+    let mut files_entered = 0usize;
 
+    let files_with_lines = bundle
+        .changed_files
+        .iter()
+        .filter(|f| !f.added_lines.is_empty())
+        .count();
     'files: for file in &bundle.changed_files {
         if lines_scanned >= MAX_ADDED_LINES_SCANNED {
             break;
+        }
+        if !file.added_lines.is_empty() {
+            files_entered += 1;
         }
         for added in &file.added_lines {
             if lines_scanned >= MAX_ADDED_LINES_SCANNED {
                 break;
             }
             lines_scanned += 1;
-            if is_comment_line(&added.text) {
-                continue;
-            }
             // Per-line scan window at the largest char boundary
             // at or below the byte cap.
             let mut scan_end = added.text.len().min(MAX_SCAN_LINE_BYTES);
@@ -190,6 +200,11 @@ pub fn run_static(bundle: &PrepBundle) -> StaticReport {
             }
             let scan_text = &added.text[..scan_end];
             for (rule_idx, rule) in rules.iter().enumerate() {
+                // Comment-line guard applies to Tier B only (m9):
+                // Tier A markers/keys fire even on comment lines.
+                if rule.def.tier == Tier::B && is_comment_line(&added.text) {
+                    continue;
+                }
                 let Some(_found) = rule.regex.find(scan_text) else {
                     continue;
                 };
@@ -273,11 +288,8 @@ pub fn run_static(bundle: &PrepBundle) -> StaticReport {
             }
         }
     }
-    let files_scanned = bundle
-        .changed_files
-        .iter()
-        .filter(|file| !file.added_lines.is_empty())
-        .count();
+    let files_scanned = files_entered;
+    let files_over_budget = files_with_lines - files_entered;
 
     findings.sort_by(|a, b| {
         severity_rank(a.severity)
@@ -294,6 +306,7 @@ pub fn run_static(bundle: &PrepBundle) -> StaticReport {
     StaticReport {
         findings,
         files_scanned,
+        files_over_budget,
         hits_dropped,
     }
 }

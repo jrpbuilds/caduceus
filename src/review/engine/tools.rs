@@ -26,13 +26,15 @@ use crate::worktree::GitRunner;
 
 /// `read_file` content cap in bytes (before line numbering).
 pub const MAX_READ_FILE_BYTES: usize = 64 * 1024;
+/// `read_file` served-line cap per call (m1).
+pub const MAX_READ_FILE_LINES: usize = 400;
 /// `search` hit cap per call.
 pub const MAX_SEARCH_HITS: usize = 100;
 /// `list_files` entry cap per call.
 pub const MAX_LIST_FILES: usize = 500;
 /// `file_diff` output cap in bytes.
 pub const MAX_FILE_DIFF_BYTES: usize = 256 * 1024;
-const MAX_SEARCH_PATTERN_CHARS: usize = 1024;
+const MAX_SEARCH_PATTERN_BYTES: usize = 512;
 const MAX_HIT_TEXT_CHARS: usize = 300;
 
 /// One tool call's result: plain text the loop labels and
@@ -52,6 +54,9 @@ pub struct RepoTools {
     head_sha: String,
     merge_base: String,
     tree: Vec<TreeEntry>,
+    /// New-side paths renamed FROM a secret path (M8): their
+    /// diffs can carry secret bytes, so `file_diff` denies them.
+    renamed_from_secret: std::collections::HashSet<String>,
 }
 
 impl std::fmt::Debug for RepoTools {
@@ -74,12 +79,24 @@ impl RepoTools {
         head_sha: &str,
     ) -> CaduceusResult<Self> {
         let tree = mirror.list_tree(&runner, head_sha).await?;
+        let renamed_from_secret = mirror
+            .diff_names(&runner, merge_base, head_sha)
+            .await
+            .map(|names| {
+                names
+                    .iter()
+                    .filter(|n| n.orig_path.as_deref().is_some_and(is_secret_path))
+                    .map(|n| n.path.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
         Ok(Self {
             mirror,
             runner,
             head_sha: head_sha.to_string(),
             merge_base: merge_base.to_string(),
             tree,
+            renamed_from_secret,
         })
     }
 
@@ -190,11 +207,14 @@ impl RepoTools {
             });
         }
         let total = bytes.len();
-        let truncated = total > MAX_READ_FILE_BYTES;
         let window = &bytes[..total.min(MAX_READ_FILE_BYTES)];
         let text = String::from_utf8_lossy(window);
+        // m1: cap served lines as well as bytes, so many tiny
+        // lines cannot inflate the numbered output unboundedly.
+        let line_count = text.lines().count();
+        let truncated = total > MAX_READ_FILE_BYTES || line_count > MAX_READ_FILE_LINES;
         let mut numbered = String::with_capacity(text.len());
-        for (index, line) in text.lines().enumerate() {
+        for (index, line) in text.lines().take(MAX_READ_FILE_LINES).enumerate() {
             numbered.push_str(&format!("{:>6}| {}\n", index + 1, line));
         }
         if truncated {
@@ -284,7 +304,7 @@ impl RepoTools {
                 "pattern must not be empty".to_string(),
             ));
         }
-        if pattern.chars().count() > MAX_SEARCH_PATTERN_CHARS {
+        if pattern.len() > MAX_SEARCH_PATTERN_BYTES {
             return Err(CaduceusError::Other(
                 "pattern exceeds the maximum length".to_string(),
             ));
@@ -309,6 +329,11 @@ impl RepoTools {
     /// Unified diff for one path between the pinned endpoints.
     pub async fn file_diff(&self, path: &str) -> CaduceusResult<ToolResult> {
         Self::validate_path(path)?;
+        if self.renamed_from_secret.contains(path) {
+            return Err(CaduceusError::Other(format!(
+                "rejected path {path:?}: renamed from a secret file"
+            )));
+        }
         let bytes = self
             .mirror
             .diff_file(&self.runner, &self.merge_base, &self.head_sha, path)
@@ -325,7 +350,10 @@ impl RepoTools {
         // Lossy conversion tolerates a multi-byte sequence split
         // by the byte cap; the replacement char is acceptable in
         // display text at the truncation edge.
-        let text = String::from_utf8_lossy(window).into_owned();
+        let mut text = String::from_utf8_lossy(window).into_owned();
+        if truncated {
+            text.push_str("\n[diff truncated at 256 KiB]");
+        }
         Ok(ToolResult { text, truncated })
     }
 }

@@ -247,3 +247,31 @@ fn multibyte_snippet_respects_byte_budget_and_validates() {
     };
     caduceus::review::validate_review_result_v2(&doc).expect("assembled doc validates");
 }
+
+/// M10: files the line budget never reaches are reported as
+/// over-budget, not silently counted as scanned.
+#[test]
+fn budget_exhaustion_reports_unreached_files() {
+    use caduceus::review::engine::prep::ChangedFile;
+    let mk = |path: &str, n: u32| ChangedFile {
+        path: path.to_string(),
+        orig_path: None,
+        status: 'M',
+        diff: String::new(),
+        added_lines: (1..=n)
+            .map(|line| AddedLine {
+                line,
+                text: "let x = 1;".to_string(),
+            })
+            .collect(),
+    };
+    let mut bundle = bundle_with("src/a.rs", vec![]);
+    bundle.changed_files = vec![
+        mk("src/a.rs", 30_000),
+        mk("src/b.rs", 30_000),
+        mk("src/c.rs", 10),
+    ];
+    let report = run_static(&bundle);
+    assert_eq!(report.files_scanned, 2, "a entered fully, b partially");
+    assert_eq!(report.files_over_budget, 1, "c never entered");
+}

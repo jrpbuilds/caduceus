@@ -183,9 +183,14 @@ pub fn classify_path_skip(path: &str) -> Option<SkipReason> {
 /// Content-based generated check: the standard code-generated
 /// marker inside the diff's first lines.
 fn has_generated_marker(diff: &str) -> bool {
-    diff.lines()
-        .take(12)
-        .any(|line| line.contains("Code generated") && line.contains("DO NOT EDIT"))
+    // Added lines only (M8): a PR *removing* a marker must not
+    // get its file skipped.
+    diff.lines().any(|line| {
+        line.starts_with('+')
+            && !line.starts_with("+++")
+            && line.contains("Code generated")
+            && line.contains("DO NOT EDIT")
+    })
 }
 
 fn is_binary_diff(diff: &str) -> bool {
@@ -296,6 +301,16 @@ pub async fn build_prep(
         }
         // Path-only reasons first: no diff subprocess for files
         // that can never be included.
+        // Rename-from-secret (M8): the orig path is checked too,
+        // or a renamed `.env` leaks its diff under a clean name.
+        if name.orig_path.as_deref().is_some_and(is_secret_path) {
+            skipped_files.push(SkippedFile {
+                path: name.path,
+                reason: SkipReason::SecretFile,
+                bytes: 0,
+            });
+            continue;
+        }
         if let Some(reason) = classify_path_skip(&name.path) {
             skipped_files.push(SkippedFile {
                 path: name.path,
@@ -322,12 +337,15 @@ pub async fn build_prep(
         let bytes = diff_bytes.len();
         total_diff_bytes = total_diff_bytes.saturating_add(bytes);
         let diff = String::from_utf8_lossy(&diff_bytes).into_owned();
-        let content_skip = if bytes > MAX_DIFF_BYTES_PER_FILE {
-            Some(SkipReason::OversizedDiff)
-        } else if is_binary_diff(&diff) {
+        // Order (M8): path classes already applied above; then
+        // binary, generated-marker, and only then size — so an
+        // oversized lockfile/marker file reports its real reason.
+        let content_skip = if is_binary_diff(&diff) {
             Some(SkipReason::Binary)
         } else if has_generated_marker(&diff) {
             Some(SkipReason::Generated)
+        } else if bytes > MAX_DIFF_BYTES_PER_FILE {
+            Some(SkipReason::OversizedDiff)
         } else {
             None
         };

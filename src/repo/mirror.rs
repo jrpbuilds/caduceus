@@ -385,6 +385,11 @@ impl BareMirror {
             else {
                 continue;
             };
+            if mode == "160000" {
+                // Gitlink (submodule): not a blob; listing it as
+                // a file makes later cat-file reads fail (m6).
+                continue;
+            }
             entries.push(TreeEntry {
                 path: String::from_utf8_lossy(&record[tab + 1..]).into_owned(),
                 oid: oid.to_string(),
