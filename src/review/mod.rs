@@ -1023,7 +1023,7 @@ pub fn validate_review_result(result: &ReviewResult) -> CaduceusResult<()> {
 /// Maximum byte length of a repo-relative path (Phase 1 §1.3
 /// RepoTools boundary; the same authority now backs finding
 /// validation).
-pub const MAX_REPO_PATH_BYTES: usize = 2048;
+pub const MAX_REPO_PATH_BYTES: usize = 4096;
 
 pub(crate) fn path_rejection_reason(path: &str) -> Option<&'static str> {
     if path.is_empty() {
