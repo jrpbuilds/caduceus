@@ -7,6 +7,7 @@ use caduceus::review::{RepositoryId, ReviewTarget, Severity};
 
 fn bundle_with(path: &str, lines: Vec<(u32, &str)>) -> PrepBundle {
     PrepBundle {
+        schema_version: 1,
         target: ReviewTarget {
             repository: RepositoryId {
                 owner: "test-owner".to_string(),

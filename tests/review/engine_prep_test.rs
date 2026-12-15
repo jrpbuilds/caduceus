@@ -202,10 +202,13 @@ async fn build_prep_classifies_and_parses_real_diff() {
         &mirror,
         &runner,
         &review_target,
-        "Title",
-        "body",
-        "",
-        vec![],
+        caduceus::review::engine::prep::PrepInputs {
+            pr_title: "Title",
+            pr_body: "body",
+            discussion: "",
+            prior_findings: vec![],
+            cancel: None,
+        },
     )
     .await
     .expect("build prep");
@@ -249,6 +252,7 @@ fn target() -> ReviewTarget {
 #[test]
 fn skip_manifest_lists_reason_per_file() {
     let bundle = PrepBundle {
+        schema_version: 1,
         target: target(),
         pr_title: "t".to_string(),
         pr_body: String::new(),
@@ -283,4 +287,36 @@ fn skip_manifest_lists_reason_per_file() {
         manifest.contains("- Cargo.lock (lockfile)"),
         "manifest: {manifest}"
     );
+}
+
+#[test]
+fn prep_bundle_round_trips_through_serde() {
+    // B5: the bundle is a replayable snapshot (schema_version 1).
+    let bundle = PrepBundle {
+        schema_version: caduceus::review::engine::prep::PREP_BUNDLE_SCHEMA_VERSION,
+        target: target(),
+        pr_title: "Title".to_string(),
+        pr_body: "body".to_string(),
+        discussion: "note".to_string(),
+        changed_files: vec![ChangedFile {
+            path: "src/main.rs".to_string(),
+            orig_path: None,
+            status: 'M',
+            diff: "@@ -1 +1 @@\n+x\n".to_string(),
+            added_lines: vec![caduceus::review::engine::prep::AddedLine {
+                line: 1,
+                text: "x".to_string(),
+            }],
+        }],
+        skipped_files: vec![SkippedFile {
+            path: ".env".to_string(),
+            reason: SkipReason::SecretFile,
+            bytes: 0,
+        }],
+        prior_findings: vec![],
+    };
+    let json = serde_json::to_string(&bundle).expect("serialize bundle");
+    let back: PrepBundle = serde_json::from_str(&json).expect("deserialize bundle");
+    assert_eq!(back, bundle);
+    assert_eq!(back.schema_version, 1);
 }

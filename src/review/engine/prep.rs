@@ -10,7 +10,10 @@
 //! numbers for the static lane. Text stays raw here; the prompt
 //! builder applies fence-escaping and secret scrubbing at egress.
 
-use crate::infra::error::CaduceusResult;
+use serde::{Deserialize, Serialize};
+use tokio_util::sync::CancellationToken;
+
+use crate::infra::error::{CaduceusError, CaduceusResult};
 use crate::repo::mirror::BareMirror;
 use crate::review::{Category, ReviewResultV2, ReviewTarget, Severity};
 use crate::worktree::GitRunner;
@@ -22,9 +25,21 @@ pub const MAX_DIFF_BYTES_PER_FILE: usize = 256 * 1024;
 pub const MAX_CHANGED_FILES: usize = 200;
 /// Cap on prior-generation findings carried as prompt context.
 pub const MAX_PRIOR_FINDINGS: usize = 100;
+/// Raw changed-file names enumerated per prep (B14). Names beyond
+/// this become `too_many_files` manifest entries without loading
+/// any diff subprocess.
+pub const MAX_RAW_CHANGED_FILES: usize = 1000;
+/// Cumulative diff bytes loaded per prep (B14). Files beyond the
+/// budget are skipped (`oversized_diff`) without loading.
+pub const MAX_TOTAL_DIFF_BYTES: usize = 64 * 1024 * 1024;
+/// Serializable snapshot version of `PrepBundle` (B5): a bundle
+/// written by this daemon must replay identically in the Phase 2.4
+/// eval harness without live GitHub or a live mirror.
+pub const PREP_BUNDLE_SCHEMA_VERSION: u32 = 1;
 
 /// Why a changed file was excluded from the bundle.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum SkipReason {
     OversizedDiff,
     Lockfile,
@@ -49,7 +64,7 @@ impl SkipReason {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct SkippedFile {
     pub path: String,
     pub reason: SkipReason,
@@ -57,7 +72,7 @@ pub struct SkippedFile {
 }
 
 /// One added line with its new-side (head) line number.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct AddedLine {
     pub line: u32,
     pub text: String,
@@ -65,7 +80,7 @@ pub struct AddedLine {
 
 /// One included changed file: raw unified diff plus parsed added
 /// lines for the static lane.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct ChangedFile {
     pub path: String,
     pub orig_path: Option<String>,
@@ -77,7 +92,7 @@ pub struct ChangedFile {
 
 /// One prior-generation finding echoed as prompt context so the
 /// finder can avoid re-reporting settled items.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct PriorFinding {
     pub id: String,
     pub severity: Severity,
@@ -88,8 +103,9 @@ pub struct PriorFinding {
 }
 
 /// The complete daemon-built input for one engine run.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct PrepBundle {
+    pub schema_version: u32,
     pub target: ReviewTarget,
     pub pr_title: String,
     pub pr_body: String,
@@ -225,56 +241,108 @@ pub fn parse_added_lines(diff: &str) -> Vec<AddedLine> {
 /// Build the prep bundle for `target` from the mirror. PR text is
 /// passed in (already fetched by the caller through the GitHub
 /// client); this function owns only git reads and classification.
+///
+/// B14 load discipline: names enumerate first (one subprocess);
+/// path-classified files (secret/lockfile/vendor/generated suffix)
+/// never load a diff; diffs load only while the raw-file, included-
+/// file, and cumulative-bytes budgets admit them. `cancel` is
+/// checked between files — an in-flight git call is bounded by the
+/// runner timeout (documented GitRunner limitation).
+/// Caller-supplied prep inputs beyond the pinned target: PR text
+/// (fetched via the GitHub client by the caller) and the run's
+/// cancellation token.
+#[derive(Debug)]
+pub struct PrepInputs<'a> {
+    pub pr_title: &'a str,
+    pub pr_body: &'a str,
+    pub discussion: &'a str,
+    pub prior_findings: Vec<PriorFinding>,
+    pub cancel: Option<&'a CancellationToken>,
+}
+
 pub async fn build_prep(
     mirror: &BareMirror,
     runner: &GitRunner,
     target: &ReviewTarget,
-    pr_title: &str,
-    pr_body: &str,
-    discussion: &str,
-    prior_findings: Vec<PriorFinding>,
+    inputs: PrepInputs<'_>,
 ) -> CaduceusResult<PrepBundle> {
-    let raw_files = mirror
-        .diff_files(runner, &target.merge_base, &target.head_sha)
+    let PrepInputs {
+        pr_title,
+        pr_body,
+        discussion,
+        prior_findings,
+        cancel,
+    } = inputs;
+    let names = mirror
+        .diff_names(runner, &target.merge_base, &target.head_sha)
         .await?;
     let mut changed_files: Vec<ChangedFile> = Vec::new();
     let mut skipped_files: Vec<SkippedFile> = Vec::new();
-    for raw in raw_files {
-        let bytes = raw.diff.len();
-        let diff = String::from_utf8_lossy(&raw.diff).into_owned();
-        // Secret files are checked before any content heuristic so
-        // their diff text is never inspected for classification;
-        // the remaining path-only reasons come last.
-        let skip = if is_secret_path(&raw.path) {
-            Some(SkipReason::SecretFile)
-        } else if bytes > MAX_DIFF_BYTES_PER_FILE {
+    let mut total_diff_bytes: usize = 0;
+    for (index, name) in names.into_iter().enumerate() {
+        if let Some(token) = cancel {
+            if token.is_cancelled() {
+                return Err(CaduceusError::Cancelled);
+            }
+        }
+        let path_skip = |bytes: usize| SkippedFile {
+            path: name.path.clone(),
+            reason: SkipReason::TooManyFiles,
+            bytes,
+        };
+        if index >= MAX_RAW_CHANGED_FILES {
+            skipped_files.push(path_skip(0));
+            continue;
+        }
+        // Path-only reasons first: no diff subprocess for files
+        // that can never be included.
+        if let Some(reason) = classify_path_skip(&name.path) {
+            skipped_files.push(SkippedFile {
+                path: name.path,
+                reason,
+                bytes: 0,
+            });
+            continue;
+        }
+        if changed_files.len() >= MAX_CHANGED_FILES {
+            skipped_files.push(path_skip(0));
+            continue;
+        }
+        if total_diff_bytes >= MAX_TOTAL_DIFF_BYTES {
+            skipped_files.push(SkippedFile {
+                path: name.path,
+                reason: SkipReason::OversizedDiff,
+                bytes: 0,
+            });
+            continue;
+        }
+        let diff_bytes = mirror
+            .diff_file(runner, &target.merge_base, &target.head_sha, &name.path)
+            .await?;
+        let bytes = diff_bytes.len();
+        total_diff_bytes = total_diff_bytes.saturating_add(bytes);
+        let diff = String::from_utf8_lossy(&diff_bytes).into_owned();
+        let content_skip = if bytes > MAX_DIFF_BYTES_PER_FILE {
             Some(SkipReason::OversizedDiff)
         } else if is_binary_diff(&diff) {
             Some(SkipReason::Binary)
         } else if has_generated_marker(&diff) {
             Some(SkipReason::Generated)
         } else {
-            classify_path_skip(&raw.path)
+            None
         };
-        match skip {
+        match content_skip {
             Some(reason) => skipped_files.push(SkippedFile {
-                path: raw.path,
+                path: name.path,
                 reason,
                 bytes,
             }),
-            None if changed_files.len() >= MAX_CHANGED_FILES => {
-                skipped_files.push(SkippedFile {
-                    path: raw.path,
-                    reason: SkipReason::TooManyFiles,
-                    bytes,
-                });
-            }
             None => {
                 let added_lines = parse_added_lines(&diff);
                 changed_files.push(ChangedFile {
-                    path: raw.path,
-                    orig_path: raw.orig_path,
-                    status: raw.status,
+                    path: name.path,
+                    orig_path: name.orig_path,
+                    status: name.status,
                     diff,
                     added_lines,
                 });
@@ -282,6 +350,7 @@ pub async fn build_prep(
         }
     }
     Ok(PrepBundle {
+        schema_version: PREP_BUNDLE_SCHEMA_VERSION,
         target: target.clone(),
         pr_title: pr_title.to_string(),
         pr_body: pr_body.to_string(),

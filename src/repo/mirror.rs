@@ -26,6 +26,18 @@ pub struct TreeEntry {
     pub mode: String,
 }
 
+/// One changed-file name from `git diff --name-status -z` (no diff
+/// body loaded). Prep enumerates names first and loads diffs only
+/// for files its budgets still admit (B14).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DiffName {
+    /// New-side path (original path for deletions).
+    pub path: String,
+    pub orig_path: Option<String>,
+    /// Single-letter status (`A`, `M`, `D`, `R`, `C`, …).
+    pub status: char,
+}
+
 /// One changed file from `git diff --name-status` plus its raw diff.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DiffFileRaw {
@@ -530,16 +542,15 @@ impl BareMirror {
         Ok(hits)
     }
 
-    /// Changed files between two endpoints plus each file's raw diff
-    /// (`git diff --name-status -z` then per-file `git diff`). The
-    /// endpoints travel as separate argv elements — never a joined
-    /// `<base>..<head>` range string.
-    pub async fn diff_files(
+    /// Changed-file names between two endpoints
+    /// (`git diff --name-status -z`). One subprocess; no diff
+    /// bodies loaded. Endpoints travel as separate argv elements.
+    pub async fn diff_names(
         &self,
         runner: &GitRunner,
         base_sha: &str,
         head_sha: &str,
-    ) -> CaduceusResult<Vec<DiffFileRaw>> {
+    ) -> CaduceusResult<Vec<DiffName>> {
         let output = runner
             .run_args_raw(
                 "mirror-diff-names",
@@ -563,7 +574,7 @@ impl BareMirror {
                 stderr: output.stderr,
             });
         }
-        let mut names: Vec<(char, Option<String>, String)> = Vec::new();
+        let mut names: Vec<DiffName> = Vec::new();
         let mut tokens = output
             .stdout
             .split(|byte| *byte == 0)
@@ -577,46 +588,42 @@ impl BareMirror {
                 let (Some(orig), Some(new)) = (tokens.next(), tokens.next()) else {
                     break;
                 };
-                names.push((
+                names.push(DiffName {
+                    path: String::from_utf8_lossy(new).into_owned(),
+                    orig_path: Some(String::from_utf8_lossy(orig).into_owned()),
                     status,
-                    Some(String::from_utf8_lossy(orig).into_owned()),
-                    String::from_utf8_lossy(new).into_owned(),
-                ));
+                });
             } else {
                 let Some(path) = tokens.next() else { break };
-                names.push((status, None, String::from_utf8_lossy(path).into_owned()));
-            }
-        }
-        let mut files = Vec::with_capacity(names.len());
-        for (status, orig_path, path) in names {
-            let diff_output = runner
-                .run_args_raw(
-                    "mirror-diff-file",
-                    [
-                        "-C",
-                        &self.path.to_string_lossy(),
-                        "diff",
-                        base_sha,
-                        head_sha,
-                        "--",
-                        &path,
-                    ],
-                )
-                .await?;
-            if diff_output.cancelled {
-                return Err(CaduceusError::Cancelled);
-            }
-            if diff_output.timed_out || diff_output.status != Some(0) {
-                return Err(CaduceusError::Git {
-                    operation: "mirror-diff-file",
-                    stderr: diff_output.stderr,
+                names.push(DiffName {
+                    path: String::from_utf8_lossy(path).into_owned(),
+                    orig_path: None,
+                    status,
                 });
             }
+        }
+        Ok(names)
+    }
+
+    /// Changed files between two endpoints plus each file's raw
+    /// diff (names first, then one `git diff` per file).
+    pub async fn diff_files(
+        &self,
+        runner: &GitRunner,
+        base_sha: &str,
+        head_sha: &str,
+    ) -> CaduceusResult<Vec<DiffFileRaw>> {
+        let names = self.diff_names(runner, base_sha, head_sha).await?;
+        let mut files = Vec::with_capacity(names.len());
+        for name in names {
+            let diff = self
+                .diff_file(runner, base_sha, head_sha, &name.path)
+                .await?;
             files.push(DiffFileRaw {
-                path,
-                orig_path,
-                status,
-                diff: diff_output.stdout,
+                path: name.path,
+                orig_path: name.orig_path,
+                status: name.status,
+                diff,
             });
         }
         Ok(files)
