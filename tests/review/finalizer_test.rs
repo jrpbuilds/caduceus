@@ -1179,4 +1179,27 @@ async fn native_v2_row_publishes_through_v2_renderer() {
     assert_eq!(state.sticky_comment_id, Some(888));
     assert_eq!(state.last_verdict, Some(Verdict::Fail));
     assert_eq!(gh.counts().post, 1, "one create");
+    // T-M8: assert the POSTed body itself — v2 table, finding
+    // title, and the locked provisional marker all present.
+    let posts: Vec<_> = gh
+        .received_requests()
+        .into_iter()
+        .filter(|r| r.method.as_str() == "POST")
+        .collect();
+    assert_eq!(posts.len(), 1, "exactly one comment POST");
+    let payload: serde_json::Value =
+        serde_json::from_slice(&posts[0].body).expect("POST body is JSON");
+    let body = payload["body"].as_str().expect("comment body text");
+    assert!(
+        body.contains("Provisional: no verifier yet"),
+        "provisional marker in POST body:\n{body}"
+    );
+    assert!(
+        body.contains("hardcoded credential"),
+        "finding title:\n{body}"
+    );
+    assert!(
+        body.contains("| Severity | Location | Issue | Category | Confidence |"),
+        "v2 table header:\n{body}"
+    );
 }

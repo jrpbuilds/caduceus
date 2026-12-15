@@ -1733,6 +1733,28 @@ async fn in_process_engine_completes_done_with_v2_history() {
     assert_eq!(doc["schema_version"], 2, "native v2 row: {doc}");
     assert_eq!(doc["review"]["verdict"], "pass");
     assert_eq!(doc["meta"]["finder_model"], "fake-model");
+    // Spec M6: finished_at is stamped at completion, never
+    // before the run starts.
+    let started = doc["meta"]["started_at"].as_str().expect("started_at");
+    let finished = doc["meta"]["finished_at"]
+        .as_str()
+        .expect("finished_at stamped");
+    assert!(
+        finished >= started,
+        "finished {finished} must not pre-date started {started}"
+    );
+    // T-M8: the in-process path materialises no worktree.
+    let worktree = caduceus::repo::review_worktree::review_worktree_path_from_root(
+        &fixture.cfg.repo_storage_root,
+        "owner",
+        "r",
+        "RUN-1",
+    );
+    assert!(
+        !worktree.exists(),
+        "in-process claim must not create a worktree: {}",
+        worktree.display()
+    );
 }
 
 /// Missing `CADUCEUS_LLM_MODEL` under `in_process` is an
@@ -1758,6 +1780,9 @@ async fn in_process_missing_model_is_terminal() {
         .as_mut()
         .expect("auto_review present")
         .engine = caduceus::config::ReviewEngine::InProcess;
+    // T-m6: isolate the single fault — valid base URL, model
+    // unset — so the terminal route is pinned to require_model.
+    fixture.cfg.llm.base_url = Some(format!("{}/v1", fixture.server.uri()));
     fixture.cfg.llm.model = None;
 
     let mut guard = fixture.new_guard();
