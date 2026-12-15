@@ -331,6 +331,18 @@ impl BareMirror {
     /// Paths are repo-relative and NUL-delimited, so names with
     /// spaces or newlines survive intact.
     pub async fn list_tree(&self, runner: &GitRunner, sha: &str) -> CaduceusResult<Vec<TreeEntry>> {
+        Ok(self.list_tree_with_truncation(runner, sha).await?.0)
+    }
+
+    /// Like [`Self::list_tree`], plus whether the listing was
+    /// truncated at its byte cap: consumers surface the partial
+    /// listing instead of silently serving an incomplete tree
+    /// (spec M9 residual).
+    pub async fn list_tree_with_truncation(
+        &self,
+        runner: &GitRunner,
+        sha: &str,
+    ) -> CaduceusResult<(Vec<TreeEntry>, bool)> {
         let output = runner
             .run_args_raw_capped(
                 "mirror-ls-tree",
@@ -388,7 +400,7 @@ impl BareMirror {
                 mode: mode.to_string(),
             });
         }
-        Ok(entries)
+        Ok((entries, tree_truncated))
     }
 
     /// Read a blob by object id. The OID must come from a daemon-side
@@ -598,10 +610,15 @@ impl BareMirror {
             });
         }
         let mut names: Vec<DiffName> = Vec::new();
-        let mut tokens = output
-            .stdout
-            .split(|byte| *byte == 0)
-            .filter(|token| !token.is_empty());
+        // Truncation can cut mid-path: drop the final partial
+        // record instead of minting a phantom DiffName from it
+        // (spec M9 residual). When the stream ended exactly on a
+        // NUL boundary the dropped tail is the empty token.
+        let mut raw_tokens: Vec<&[u8]> = output.stdout.split(|byte| *byte == 0).collect();
+        if listing_truncated {
+            raw_tokens.pop();
+        }
+        let mut tokens = raw_tokens.into_iter().filter(|token| !token.is_empty());
         while let Some(status_token) = tokens.next() {
             let status_text = String::from_utf8_lossy(status_token).into_owned();
             let Some(status) = status_text.chars().next() else {

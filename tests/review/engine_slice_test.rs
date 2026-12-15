@@ -1326,3 +1326,305 @@ fn prompt_budget_drops_tail_diff_sections_with_notice() {
         "omission notice present"
     );
 }
+
+// ---------------------------------------------------------------------------
+// Security re-review round (S-B3 residual + N-minors): wide-span clamp,
+// unchanged-file citation, FinderInputs Debug, remaining redaction
+// surfaces, heading sanitisation, prompt-total budget.
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn wide_span_citation_is_clamped_and_bounded() {
+    // S-B3 residual regression: line_end=u32::MAX must clamp to
+    // MAX_EVIDENCE_SPAN_LINES instead of materialising the blob.
+    // Fails on pre-fix code (evidence would span all 2000 lines).
+    let root = tempdir("slice-wide-span");
+    let head_content: String = (1..=2000).map(|i| format!("line {i}\n")).collect();
+    let h = harness_multi(&root, &[("src/blob.txt", "seed\n", &head_content)]).await;
+    let prep = prep_for(&h).await;
+    let mut c = cand(
+        "warning",
+        "correctness",
+        70,
+        "wide cite",
+        "model cites the whole file",
+        Some("src/blob.txt"),
+        Some(1),
+        None,
+    );
+    c["line_end"] = serde_json::json!(u32::MAX);
+    c["evidence"] = serde_json::json!([{
+        "path": "src/blob.txt", "line_start": 1, "line_end": u32::MAX,
+    }]);
+    let body = doc(vec![c]);
+    let client = FakeClient::new(vec![json_response(&body)]);
+    let result = run_engine(&client, &prep, &h.tools, &inputs(&h.cfg))
+        .await
+        .expect("engine run");
+    validate_review_result_v2(&result).expect("valid v2");
+    let review = result.review.expect("review");
+    assert_eq!(review.findings.len(), 1, "findings: {:?}", review.findings);
+    let ev = &review.findings[0].evidence[0];
+    let width = ev.line_end - ev.line_start + 1;
+    assert!(
+        width <= caduceus::review::engine::finder::MAX_EVIDENCE_SPAN_LINES,
+        "span clamped to budget: width {width}"
+    );
+    assert!(
+        ev.snippet.len() <= 2048,
+        "snippet byte-capped: {}",
+        ev.snippet.len()
+    );
+}
+
+#[tokio::test]
+async fn unchanged_existing_file_citation_is_dropped() {
+    let root = tempdir("slice-unchanged-cite");
+    let h = harness_multi(
+        &root,
+        &[
+            (
+                "src/main.rs",
+                "fn main() {}\n",
+                "fn main() { println!(\"x\"); }\n",
+            ),
+            ("src/other.rs", "fn other() {}\n", "fn other() {}\n"),
+        ],
+    )
+    .await;
+    let prep = prep_for(&h).await;
+    assert!(
+        !prep.changed_files.iter().any(|f| f.path == "src/other.rs"),
+        "unchanged file absent from prep"
+    );
+    let ghost = cand(
+        "warning",
+        "correctness",
+        70,
+        "cites unchanged file",
+        "exists at head but was not served in the diff",
+        Some("src/other.rs"),
+        Some(1),
+        None,
+    );
+    let good = cand(
+        "warning",
+        "correctness",
+        70,
+        "good finding",
+        "kept",
+        Some("src/main.rs"),
+        Some(1),
+        None,
+    );
+    let body = doc(vec![ghost, good]);
+    let client = FakeClient::new(vec![json_response(&body)]);
+    let result = run_engine(&client, &prep, &h.tools, &inputs(&h.cfg))
+        .await
+        .expect("engine run");
+    let review = result.review.expect("review");
+    assert_eq!(review.findings.len(), 1, "findings: {:?}", review.findings);
+    assert_eq!(review.findings[0].title, "good finding");
+}
+
+#[tokio::test]
+async fn finder_inputs_debug_never_renders_secret() {
+    let root = tempdir("slice-finder-debug");
+    let h = harness(&root, false).await;
+    let inp = caduceus::review::engine::finder::FinderInputs {
+        voice_cfg: &h.cfg,
+        secret: Some("CANARY-FINDER-SECRET-13579".to_string()),
+        cancel: None,
+        instruction: Some("operator words".to_string()),
+        deadline: None,
+    };
+    let dbg = format!("{inp:?}");
+    assert!(!dbg.contains("CANARY-FINDER-SECRET-13579"), "debug: {dbg}");
+    assert!(dbg.contains("<redacted>"), "debug: {dbg}");
+}
+
+#[tokio::test]
+async fn remediation_repro_and_symbol_surfaces_are_redacted() {
+    let root = tempdir("slice-surface-redact");
+    let h = harness(&root, false).await;
+    let prep = prep_for(&h).await;
+    let canary = "AKIAIOSFODNN7EXAMPLE";
+    let mut c = cand(
+        "warning",
+        "security",
+        70,
+        "surface check",
+        "body is clean",
+        Some("src/main.rs"),
+        Some(2),
+        Some(canary),
+    );
+    c["remediation"] = serde_json::json!(format!("rotate {canary} now"));
+    c["repro"] = serde_json::json!({
+        "kind": "command",
+        "detail": format!("grep {canary} src/"),
+    });
+    let body = doc(vec![c]);
+    let client = FakeClient::new(vec![json_response(&body)]);
+    let result = run_engine(&client, &prep, &h.tools, &inputs(&h.cfg))
+        .await
+        .expect("engine run");
+    let review = result.review.expect("review");
+    assert_eq!(review.findings.len(), 1, "findings: {:?}", review.findings);
+    let f = &review.findings[0];
+    assert!(
+        !f.symbol.as_deref().unwrap_or("").contains(canary),
+        "symbol surface: {:?}",
+        f.symbol
+    );
+    assert!(
+        !f.remediation.as_deref().unwrap_or("").contains(canary),
+        "remediation surface: {:?}",
+        f.remediation
+    );
+    assert!(
+        !f.repro.as_ref().expect("repro").detail.contains(canary),
+        "repro surface: {:?}",
+        f.repro
+    );
+}
+
+#[test]
+fn diff_heading_sanitises_newline_and_backtick_filenames() {
+    use caduceus::review::engine::finder::build_messages;
+    use caduceus::review::engine::prep::{ChangedFile, PrepBundle};
+    let bundle = PrepBundle {
+        schema_version: 1,
+        target: caduceus::review::ReviewTarget {
+            repository: caduceus::review::RepositoryId {
+                owner: "o".to_string(),
+                repo: "r".to_string(),
+            },
+            pull_request: 1,
+            head_sha: "h".to_string(),
+            base_sha: "b".to_string(),
+            base_ref: "main".to_string(),
+            merge_base: "b".to_string(),
+        },
+        pr_title: "t".to_string(),
+        pr_body: String::new(),
+        discussion: String::new(),
+        changed_files: vec![ChangedFile {
+            path: "src/bad\npath`tick.rs".to_string(),
+            orig_path: None,
+            status: 'M',
+            diff: "@@ -1 +1 @@\n+x\n".to_string(),
+            added_lines: Vec::new(),
+        }],
+        skipped_files: Vec::new(),
+        prior_findings: Vec::new(),
+    };
+    let messages = build_messages(&bundle, None, None);
+    let user = messages[1].content.as_deref().expect("user");
+    assert!(
+        user.contains("diff for src/bad?path?tick.rs"),
+        "heading sanitised: {user}"
+    );
+    assert!(
+        !user.contains("diff for src/bad\n"),
+        "raw newline must not reach the heading: {user}"
+    );
+}
+
+#[test]
+fn prompt_total_includes_system_zone() {
+    use caduceus::review::engine::finder::{build_messages, MAX_PROMPT_BYTES};
+    use caduceus::review::engine::prep::{ChangedFile, PrepBundle};
+    let big_diff = format!("@@ -1 +1 @@\n+{}", "x".repeat(300 * 1024));
+    let bundle = PrepBundle {
+        schema_version: 1,
+        target: caduceus::review::ReviewTarget {
+            repository: caduceus::review::RepositoryId {
+                owner: "o".to_string(),
+                repo: "r".to_string(),
+            },
+            pull_request: 1,
+            head_sha: "h".to_string(),
+            base_sha: "b".to_string(),
+            base_ref: "main".to_string(),
+            merge_base: "b".to_string(),
+        },
+        pr_title: "t".to_string(),
+        pr_body: String::new(),
+        discussion: String::new(),
+        changed_files: (0..8)
+            .map(|i| ChangedFile {
+                path: format!("src/f{i}.rs"),
+                orig_path: None,
+                status: 'A',
+                diff: big_diff.clone(),
+                added_lines: Vec::new(),
+            })
+            .collect(),
+        skipped_files: Vec::new(),
+        prior_findings: Vec::new(),
+    };
+    let instruction = "i".repeat(60 * 1024);
+    let messages = build_messages(&bundle, None, Some(&instruction));
+    let system_len = messages[0].content.as_deref().expect("system").len();
+    let user_len = messages[1].content.as_deref().expect("user").len();
+    assert!(
+        system_len + user_len <= MAX_PROMPT_BYTES,
+        "total prompt within ceiling: system {system_len} + user {user_len}"
+    );
+}
+
+#[tokio::test]
+async fn blank_line_citation_drops_candidate_not_document() {
+    // Spec B2 residual: citing a blank added line used to mint an
+    // empty snippet that failed whole-document validation. The
+    // candidate must drop individually; the sibling survives.
+    let root = tempdir("slice-blank-cite");
+    let h = harness_multi(
+        &root,
+        &[(
+            "src/main.rs",
+            "fn main() {}\n",
+            "fn main() {}\n\nfn helper() {}\n",
+        )],
+    )
+    .await;
+    let prep = prep_for(&h).await;
+    let blank = cand(
+        "warning",
+        "correctness",
+        70,
+        "cites blank line",
+        "line 2 is an added blank line",
+        Some("src/main.rs"),
+        Some(2),
+        None,
+    );
+    let good = cand(
+        "warning",
+        "correctness",
+        70,
+        "cites helper",
+        "line 3 carries the finding",
+        Some("src/main.rs"),
+        Some(3),
+        None,
+    );
+    let body = doc(vec![blank, good]);
+    let client = FakeClient::new(vec![json_response(&body)]);
+    let result = run_engine(&client, &prep, &h.tools, &inputs(&h.cfg))
+        .await
+        .expect("engine run");
+    validate_review_result_v2(&result).expect("valid v2");
+    let review = result.review.expect("review");
+    assert_eq!(review.findings.len(), 1, "findings: {:?}", review.findings);
+    assert_eq!(review.findings[0].title, "cites helper");
+    assert!(
+        review.findings[0]
+            .evidence
+            .iter()
+            .all(|e| !e.snippet.is_empty()),
+        "no empty snippet minted: {:?}",
+        review.findings[0].evidence
+    );
+}

@@ -28,6 +28,10 @@ use crate::worktree::GitRunner;
 pub const MAX_READ_FILE_BYTES: usize = 64 * 1024;
 /// `read_file` served-line cap per call (m1).
 pub const MAX_READ_FILE_LINES: usize = 400;
+/// Hard cap on owned lines materialised by one `read_lines`
+/// call (security S-B3 residual): counting continues past the
+/// cap, allocation does not.
+pub const MAX_READ_LINES_COLLECTED: usize = 512;
 /// `search` hit cap per call.
 pub const MAX_SEARCH_HITS: usize = 100;
 /// `list_files` entry cap per call.
@@ -64,6 +68,9 @@ pub struct RepoTools {
     /// Path -> tree index for O(1) lookup (security B3: the
     /// tree listing may hold 100k+ entries per span otherwise).
     tree_index: std::collections::HashMap<String, usize>,
+    /// Tree listing hit its byte cap (M9 residual): listings
+    /// served by `list_files` are a prefix of the real tree.
+    tree_listing_truncated: bool,
     /// Single-entry blob-bytes cache for evidence resolution:
     /// repeated spans on one path cost one subprocess pair.
     blob_cache: BlobCache,
@@ -88,13 +95,24 @@ impl RepoTools {
         merge_base: &str,
         head_sha: &str,
     ) -> CaduceusResult<Self> {
-        let tree = mirror.list_tree(&runner, head_sha).await?;
+        let (tree, tree_listing_truncated) =
+            mirror.list_tree_with_truncation(&runner, head_sha).await?;
         // Fail closed (security B2): if the rename deny-set
         // cannot be built, construction fails rather than
-        // silently disarming the deny.
-        let renamed_from_secret = mirror
-            .diff_names(&runner, merge_base, head_sha)
-            .await?
+        // silently disarming the deny. Truncation also fails
+        // closed (N2): a prefix-only deny-set would leave
+        // renamed secrets beyond the cap readable.
+        let (diff_name_list, listing_truncated) = mirror
+            .diff_names_with_truncation(&runner, merge_base, head_sha)
+            .await?;
+        if listing_truncated {
+            return Err(CaduceusError::Git {
+                operation: "mirror-diff-names",
+                stderr: "changed-file listing truncated at byte cap; renamed-secret deny-set would be incomplete"
+                    .to_string(),
+            });
+        }
+        let renamed_from_secret = diff_name_list
             .iter()
             .filter(|n| n.orig_path.as_deref().is_some_and(is_secret_path))
             .map(|n| n.path.clone())
@@ -112,6 +130,7 @@ impl RepoTools {
             tree,
             renamed_from_secret,
             tree_index,
+            tree_listing_truncated,
             blob_cache: std::sync::Arc::new(std::sync::Mutex::new(None)),
         })
     }
@@ -301,7 +320,13 @@ impl RepoTools {
         let mut total: u32 = 0;
         for line in text.lines() {
             total += 1;
-            if total >= start && total <= end {
+            // Collection cap (security S-B3 residual): a
+            // model-supplied end of u32::MAX must never
+            // materialise the whole blob as owned Strings.
+            // Counting continues (cheap &str iteration); only
+            // allocation stops. Callers needing a window read
+            // a bounded range.
+            if total >= start && total <= end && slice.len() < MAX_READ_LINES_COLLECTED {
                 slice.push(line.to_string());
             }
         }
@@ -336,12 +361,21 @@ impl RepoTools {
             .collect();
         let truncated = matches.len() > MAX_LIST_FILES;
         matches.truncate(MAX_LIST_FILES);
-        let text = matches
+        let mut text = matches
             .iter()
             .map(|entry| entry.path.as_str())
             .collect::<Vec<_>>()
             .join("\n");
-        Ok(ToolResult { text, truncated })
+        if self.tree_listing_truncated {
+            if !text.is_empty() {
+                text.push('\n');
+            }
+            text.push_str("[tree listing truncated at byte cap; some paths unavailable]");
+        }
+        Ok(ToolResult {
+            text,
+            truncated: truncated || self.tree_listing_truncated,
+        })
     }
 
     /// Fixed-string search. Hits in secret files are filtered

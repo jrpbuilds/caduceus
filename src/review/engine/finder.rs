@@ -39,6 +39,13 @@ pub const MAX_PROMPT_BYTES: usize = 2 * 1024 * 1024;
 /// (security B3): presorted by severity/confidence, the rest
 /// count as over-cap drops before any mirror reads happen.
 pub const MAX_CANDIDATES_PRE_RESOLUTION: usize = 100;
+/// Widest evidence span resolved per citation (security
+/// S-B3 residual): a model-supplied `line_end` can no longer
+/// widen one resolution into a whole-blob materialisation.
+/// 64 lines comfortably covers the 2048-byte snippet budget
+/// for ordinary lines; longer spans clamp (evidence still
+/// resolves from the span head).
+pub const MAX_EVIDENCE_SPAN_LINES: u32 = 64;
 /// Title/body/discussion block caps inside the prompt.
 const MAX_META_BLOCK_BYTES: usize = 64 * 1024;
 /// Bounded repair-feedback summary fed back on retry.
@@ -327,6 +334,9 @@ pub fn build_messages(
     files.sort_by_key(|f| u8::from(f.status == 'D'));
 
     let mut user = sections.join("\n\n");
+    // The 2 MiB ceiling covers the WHOLE prompt (system rides
+    // first, N6): file sections budget against what remains.
+    let user_budget = MAX_PROMPT_BYTES.saturating_sub(system.len());
     let mut omitted = 0usize;
     for file in files {
         let block = untrusted_block(
@@ -338,7 +348,7 @@ pub fn build_messages(
             &file.diff,
             secret,
         );
-        if user.len() + block.len() + 64 > MAX_PROMPT_BYTES {
+        if user.len() + block.len() + 64 > user_budget {
             omitted += 1;
             continue;
         }
@@ -350,11 +360,17 @@ pub fn build_messages(
             "\n\n[{omitted} file section(s) omitted to fit the prompt budget.]"
         ));
     }
-    // Global ceiling (spec M4): meta sections are individually
-    // capped and the skip manifest is byte-capped in prep, but
-    // enforce the total regardless of section shape.
-    if user.len() > MAX_PROMPT_BYTES {
-        user = truncate_bytes(&user, MAX_PROMPT_BYTES);
+    // Global ceiling (spec M4 + N6): meta sections are
+    // individually capped and the skip manifest is byte-capped
+    // in prep, but enforce the total regardless of section
+    // shape — cutting at a fence boundary where possible so
+    // the tail never ends mid-block.
+    if user.len() > user_budget {
+        let cut = user_budget.min(user.len());
+        user = match user[..cut].rfind("\n\n## Untrusted data:") {
+            Some(pos) => user[..pos].to_string(),
+            None => truncate_bytes(&user, cut),
+        };
     }
 
     vec![ChatMessage::system(system), ChatMessage::user(user)]
@@ -443,11 +459,18 @@ async fn resolve_span(
     end: u32,
 ) -> Option<(Evidence, String)> {
     RepoTools::validate_path(path).ok()?;
-    let (lines, _total) = tools.read_lines(path, start, end).await.ok()?;
+    let clamped_end = end.min(start.saturating_add(MAX_EVIDENCE_SPAN_LINES - 1).max(start));
+    let (lines, _total) = tools.read_lines(path, start, clamped_end).await.ok()?;
     if lines.is_empty() {
         return None;
     }
     let snippet = snippet_from_lines(&lines);
+    // B2 residual: a blank-only span mints an empty snippet, which
+    // fails whole-document validation downstream. Treat it as
+    // unresolved so the candidate is dropped, never poisons the doc.
+    if snippet.trim().is_empty() {
+        return None;
+    }
     let actual_end = start + lines.len() as u32 - 1;
     let evidence = Evidence {
         path: path.to_string(),

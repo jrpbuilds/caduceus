@@ -258,7 +258,6 @@ pub async fn run_finder_loop<C: ChatClient>(
         }
 
         messages.push(assistant_message(&response));
-        let call_count = response.tool_calls.len();
         for (idx, call) in response.tool_calls.iter().enumerate() {
             if cancelled(inputs) {
                 return Err(CaduceusError::Cancelled);
@@ -294,7 +293,6 @@ pub async fn run_finder_loop<C: ChatClient>(
                 break 'rounds;
             }
         }
-        let _ = call_count;
         // A completed tool round resets the one-shot repair
         // allowance for a later decode failure (frozen loop
         // algorithm, spec m2).

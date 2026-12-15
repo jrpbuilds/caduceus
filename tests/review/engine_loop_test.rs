@@ -733,3 +733,32 @@ async fn final_call_transport_failure_degrades_not_aborts() {
     );
     assert_eq!(result.meta.tool_calls, 1);
 }
+
+#[tokio::test]
+async fn list_files_non_string_prefix_is_per_call_error() {
+    let root = tempdir("loop-prefix-type");
+    let h = harness(&root).await;
+    let prep = prep_for(&h).await;
+    let client = FakeClient::new(vec![
+        tool_response("c1", "list_files", r#"{"prefix":42}"#),
+        json_response(r#"{"findings":[]}"#),
+    ]);
+    let result = run_engine(
+        &client,
+        &prep,
+        &h.tools,
+        &inputs(&h.cfg, LoopBudgets::default()),
+    )
+    .await
+    .expect("bad prefix type degrades per-call, never widens");
+    let review = result.review.expect("review");
+    assert!(review.findings.is_empty());
+    let requests = client.requests.lock().expect("lock");
+    let err_text = requests[1]
+        .messages
+        .iter()
+        .filter_map(|m| m.content.as_deref())
+        .find(|c| c.contains("must be a string"))
+        .expect("per-call type error fed back");
+    assert!(err_text.contains("list_files"), "{err_text}");
+}
