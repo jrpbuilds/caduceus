@@ -26,6 +26,7 @@
 //! targets, CLI.
 
 pub mod finalize;
+pub mod packs;
 pub mod sticky_comment;
 
 pub use finalize::{

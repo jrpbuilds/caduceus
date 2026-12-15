@@ -460,6 +460,10 @@ name = "review_domain_test"
 path = "tests/review/review_domain_test.rs"
 
 [[test]]
+name = "pack_registry_test"
+path = "tests/review/pack_registry_test.rs"
+
+[[test]]
 name = "review_result_validation_test"
 path = "tests/review/review_result_validation_test.rs"
 
