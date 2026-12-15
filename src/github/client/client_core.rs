@@ -10,6 +10,7 @@ use url::Url;
 use crate::infra::config::{Config, OsEnv};
 use crate::infra::error::{CaduceusError, CaduceusResult};
 
+use super::auth::{AuthProvider, StaticTokenProvider, ANON_CACHE_DISCRIMINANT};
 use super::cache::{cache_key, inert_cache, is_valid_etag, CacheEntry, HttpCache};
 use super::http_helpers::{
     header_value, join_path, map_status, read_bounded_body, same_origin, split_query, ACCEPT_VALUE,
@@ -23,7 +24,7 @@ use super::response::Response;
 #[derive(Debug)]
 pub struct Client {
     base_url: Url,
-    token: Option<String>,
+    auth: Option<Arc<dyn AuthProvider>>,
     timeout: Duration,
     cache: Arc<HttpCache>,
     inner: reqwest::Client,
@@ -50,7 +51,7 @@ impl Client {
             .expect("inert reqwest client builds");
         Self {
             base_url: parsed,
-            token: None,
+            auth: None,
             timeout: Duration::from_secs(60),
             cache: Arc::new(inert_cache()),
             inner,
@@ -83,7 +84,7 @@ impl Client {
         };
         Ok(Self {
             base_url,
-            token,
+            auth: StaticTokenProvider::from_optional_token(token),
             timeout,
             cache: Arc::new(cache),
             inner,
@@ -112,7 +113,7 @@ impl Client {
         };
         Ok(Self {
             base_url,
-            token,
+            auth: StaticTokenProvider::from_optional_token(token),
             timeout,
             cache: Arc::new(cache),
             inner,
@@ -135,9 +136,48 @@ impl Client {
         self.timeout
     }
 
-    /// The resolved GitHub token, if any.
+    /// The resolved GitHub token, if any. Legacy test shim:
+    /// repo-agnostic callers only (existing tests); new code should
+    /// use [`Client::token_for`]. Phase 3 removes this once an App
+    /// provider makes a repo-less bearer meaningless.
     pub fn token(&self) -> Option<&str> {
-        self.token.as_deref()
+        self.bearer_token()
+    }
+
+    /// Bearer credential for `repo` from the configured auth
+    /// provider, if any.
+    pub fn token_for(&self, repo: &crate::review::RepositoryId) -> Option<&str> {
+        self.auth.as_ref().and_then(|a| a.bearer(repo))
+    }
+
+    /// Git-transport username from the configured auth provider
+    /// (`Some("token")` for PAT; Phase 3.3's credential pipe
+    /// consumes this for App providers).
+    pub fn git_username(&self) -> Option<&str> {
+        self.auth.as_ref().and_then(|a| a.git_username())
+    }
+
+    /// Cache namespace for the configured credential, or
+    /// [`ANON_CACHE_DISCRIMINANT`] when unauthenticated.
+    pub fn cache_auth_discriminant(&self) -> &str {
+        self.auth
+            .as_ref()
+            .map(|a| a.cache_discriminant())
+            .unwrap_or(ANON_CACHE_DISCRIMINANT)
+    }
+
+    /// Phase-0 shim: client methods are repo-agnostic, so the
+    /// bearer is resolved against an empty repository identity.
+    /// `StaticTokenProvider` ignores the repo; a future
+    /// multi-installation provider must be wired through the
+    /// callers that know the repo instead.
+    fn bearer_token(&self) -> Option<&str> {
+        self.auth.as_ref().and_then(|a| {
+            a.bearer(&crate::review::RepositoryId {
+                owner: String::new(),
+                repo: String::new(),
+            })
+        })
     }
 
     /// Issue a conditional GET against *url_path* (joined onto
@@ -158,7 +198,7 @@ impl Client {
     /// by callers that need to follow a Link header without
     /// rebuilding the base URL.
     pub async fn get_url(&self, url: &Url, accept: &str) -> CaduceusResult<Response> {
-        let key = cache_key(url.as_str(), accept);
+        let key = cache_key(url.as_str(), accept, self.cache_auth_discriminant());
         let cached = self.cache.get(&key);
         let mut current = url.clone();
         let mut last_status: Option<u16> = None;
@@ -184,7 +224,7 @@ impl Client {
                 && current.host_str() == self.base_url.host_str()
                 && current.port_or_known_default() == self.base_url.port_or_known_default()
             {
-                if let Some(token) = &self.token {
+                if let Some(token) = self.bearer_token() {
                     headers.insert(AUTHORIZATION, header_value(&format!("Bearer {token}")));
                 }
             }
@@ -398,7 +438,7 @@ impl Client {
             && url.host_str() == self.base_url.host_str()
             && url.port_or_known_default() == self.base_url.port_or_known_default()
         {
-            if let Some(token) = &self.token {
+            if let Some(token) = self.bearer_token() {
                 headers.insert(AUTHORIZATION, header_value(&format!("Bearer {token}")));
             }
         }
@@ -481,7 +521,7 @@ impl Client {
             && url.host_str() == self.base_url.host_str()
             && url.port_or_known_default() == self.base_url.port_or_known_default()
         {
-            if let Some(token) = &self.token {
+            if let Some(token) = self.bearer_token() {
                 headers.insert(AUTHORIZATION, header_value(&format!("Bearer {token}")));
             }
         }
@@ -567,7 +607,7 @@ impl Client {
             && url.host_str() == self.base_url.host_str()
             && url.port_or_known_default() == self.base_url.port_or_known_default()
         {
-            if let Some(token) = &self.token {
+            if let Some(token) = self.bearer_token() {
                 headers.insert(AUTHORIZATION, header_value(&format!("Bearer {token}")));
             }
         }

@@ -158,7 +158,11 @@ fn legacy_json_byte_array_body_still_loads() {
     let cache_dir = state_dir.join("cache");
     std::fs::create_dir_all(&cache_dir).expect("mkdir");
     let path = cache_dir.join("http.json");
-    let key = cache_key("https://api.github.com/repos/o/r/issues", ACCEPT_VALUE);
+    let key = cache_key(
+        "https://api.github.com/repos/o/r/issues",
+        ACCEPT_VALUE,
+        "anon",
+    );
     let legacy = serde_json::json!({
         "by_key": {
             key.clone(): {
@@ -202,7 +206,11 @@ fn conditional_round_trip_still_reuses_body_on_304_key() {
     // github_client_test.rs).
     let state_dir = tempdir("cache-304");
     let cache = HttpCache::open(&state_dir).expect("open");
-    let key = cache_key("https://api.github.com/repos/o/r/issues", ACCEPT_VALUE);
+    let key = cache_key(
+        "https://api.github.com/repos/o/r/issues",
+        ACCEPT_VALUE,
+        "anon",
+    );
     let body = br#"[{"number":1}]"#;
     cache.put(key.clone(), entry("\"abc\"", body)).expect("put");
     let hit = cache.get(&key).expect("hit");

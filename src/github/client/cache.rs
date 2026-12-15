@@ -494,11 +494,13 @@ pub fn is_valid_etag(value: &str) -> bool {
     !body.is_empty() && !body.contains('\u{0}')
 }
 
-/// Build the cache key for a given URL + Accept pair. URL is the
-/// full URL (after any normalisation); Accept header is the relevant
-/// GitHub media type.
-pub fn cache_key(url: &str, accept: &str) -> String {
-    format!("{url}\u{0}{accept}")
+/// Build the cache key for a given URL + Accept + auth-discriminant
+/// triple. URL is the full URL (after any normalisation); Accept
+/// header is the relevant GitHub media type; the discriminant
+/// namespaces entries per credential (Phase 0.2) so bodies cached
+/// under one token are never served to another.
+pub fn cache_key(url: &str, accept: &str, auth_discriminant: &str) -> String {
+    format!("{url}\u{0}{accept}\u{0}{auth_discriminant}")
 }
 
 /// Lazily-initialised in-memory cache used by [`Client::new`].
