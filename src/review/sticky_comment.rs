@@ -342,14 +342,21 @@ fn escape_table_cell(text: &str) -> String {
 /// fake a sticky marker nor close a details block early.
 fn neutralise_model_text(text: &str) -> String {
     let marked = text.replace(REVIEW_MARKER_PREFIX, "<!--\u{200b}caduceus-auto-review");
-    let mut out = String::with_capacity(marked.len());
-    let mut rest = marked.as_str();
-    while let Some(pos) = rest.to_lowercase().find("</details>") {
-        out.push_str(&rest[..pos]);
-        out.push_str("<\u{200b}/details>");
-        rest = &rest[pos + "</details>".len()..];
+    // Break every HTML-tag shape that could reshape the
+    // comment structure: early `</details>`/`</summary>`
+    // closers and nested `<details>` openers alike (S-M2).
+    let mut out = marked;
+    for needle in ["</details>", "</summary>", "<details>"] {
+        let mut rebuilt = String::with_capacity(out.len());
+        let mut rest = out.as_str();
+        while let Some(pos) = rest.to_lowercase().find(needle) {
+            rebuilt.push_str(&rest[..pos]);
+            rebuilt.push_str(&format!("<\u{200b}{}", &needle[1..]));
+            rest = &rest[pos + needle.len()..];
+        }
+        rebuilt.push_str(rest);
+        out = rebuilt;
     }
-    out.push_str(rest);
     out
 }
 
@@ -374,32 +381,42 @@ fn repro_kind_label(kind: crate::review::ReproKind) -> &'static str {
     }
 }
 
-/// One finding's budget unit: its table row plus its full details
-/// block. Units are consumed whole or dropped whole — a row never
-/// appears without its evidence block or vice versa.
-fn render_finding_unit_v2(finding: &FindingV2) -> String {
-    let mut unit = format!(
+/// One finding's table row (rendered contiguously with all
+/// other rows — an interleaved `<details>` block would
+/// terminate the GFM table after row 1, spec M11).
+fn render_finding_row_v2(finding: &FindingV2) -> String {
+    format!(
         "| {} | {} | {} | {} | {} |\n",
         severity_label(finding.severity),
         escape_table_cell(&finding_location(finding)),
         escape_table_cell(&finding.title),
         category_wire_name(finding.category),
         finding.confidence,
-    );
-    unit.push_str(&format!(
+    )
+}
+
+/// One finding's details block, emitted after the full table.
+/// Row+block are budgeted as one unit (see renderer): a
+/// finding appears in both or neither.
+fn render_finding_details_v2(finding: &FindingV2) -> String {
+    let mut block = format!(
         "<details><summary>{} · {} · {}</summary>\n\n",
         severity_label(finding.severity),
         escape_table_cell(&neutralise_model_text(&finding.title)),
         escape_table_cell(&finding_location(finding)),
-    ));
-    unit.push_str(&neutralised(&finding.body));
-    unit.push_str("\n\n");
+    );
+    block.push_str(&neutralised(&finding.body));
+    block.push_str("\n\n");
     if !finding.evidence.is_empty() {
-        unit.push_str("**Evidence:**\n\n");
+        block.push_str("**Evidence:**\n\n");
         for evidence in &finding.evidence {
-            unit.push_str(&format!(
+            // Evidence paths are model-cited: neutralise, and
+            // swap backticks so the code span cannot break out
+            // (security M2).
+            let safe_path = neutralise_model_text(&evidence.path).replace('`', "'");
+            block.push_str(&format!(
                 "`{}:{}-{}`\n\n```\n{}\n```\n\n",
-                evidence.path,
+                safe_path,
                 evidence.line_start,
                 evidence.line_end,
                 neutralised(&evidence.snippet),
@@ -407,20 +424,20 @@ fn render_finding_unit_v2(finding: &FindingV2) -> String {
         }
     }
     if let Some(repro) = &finding.repro {
-        unit.push_str(&format!(
+        block.push_str(&format!(
             "**Repro ({}):** {}\n\n",
             repro_kind_label(repro.kind),
             neutralised(&repro.detail),
         ));
     }
     if let Some(remediation) = &finding.remediation {
-        unit.push_str(&format!(
+        block.push_str(&format!(
             "**Remediation:** {}\n\n",
             neutralised(remediation)
         ));
     }
-    unit.push_str("</details>\n\n");
-    unit
+    block.push_str("</details>\n\n");
+    block
 }
 
 fn findings_in_severity_order_v2(review: &ReviewV2) -> Vec<&FindingV2> {
@@ -535,22 +552,33 @@ pub fn render_sticky_comment_v2(input: &RenderInputV2<'_>) -> String {
 
     const TABLE_HEADER: &str = "| Severity | Location | Issue | Category | Confidence |\n\
         | --- | --- | --- | --- | --- |\n";
+    // Budget whole units (row + details), but render every
+    // row first and every details block after the table: in
+    // GFM an intervening HTML block terminates the table
+    // (spec M11). Order within each section is severity order.
+    let mut units: Vec<(String, String)> = Vec::new();
+    let mut units_cost = TABLE_HEADER.len();
     let mut dropped = false;
-    let mut table_started = false;
     for finding in findings_in_severity_order_v2(review) {
-        let unit = render_finding_unit_v2(finding);
-        let header_cost = if table_started { 0 } else { TABLE_HEADER.len() };
-        if unit.len() + header_cost > remaining {
+        let row = render_finding_row_v2(finding);
+        let details = render_finding_details_v2(finding);
+        let cost = row.len() + details.len();
+        if cost + units_cost > remaining {
             dropped = true;
             break;
         }
-        if !table_started {
-            out.push_str(TABLE_HEADER);
-            remaining -= TABLE_HEADER.len();
-            table_started = true;
+        units_cost += cost;
+        units.push((row, details));
+    }
+    if !units.is_empty() {
+        out.push_str(TABLE_HEADER);
+        for (row, _) in &units {
+            out.push_str(row);
         }
-        out.push_str(&unit);
-        remaining -= unit.len();
+        out.push('\n');
+        for (_, details) in &units {
+            out.push_str(details);
+        }
     }
     if dropped || summary_clipped {
         out.push_str(TRUNCATION_NOTICE);

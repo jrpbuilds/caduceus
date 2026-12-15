@@ -145,6 +145,12 @@ fn footer_shows_engine_model_tokens_and_tool_calls() {
 
     let b = render_sticky_comment_v2(&input(&review, None));
     assert!(!b.contains("Tool calls:"), "no meta, no footer: {b}");
+    // T-m1: meta == None still carries the provisional marker
+    // (native rows are gate-off by construction).
+    assert!(
+        b.contains("Provisional: no verifier yet"),
+        "meta-less render is provisional: {b}"
+    );
 }
 
 #[test]
