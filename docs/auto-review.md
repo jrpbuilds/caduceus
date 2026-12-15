@@ -202,6 +202,15 @@ Re-reviews (generation 2 and later, `update` mode) prepend a `> [!IMPORTANT]`
 banner naming the new reviewed commit and the generation, so the update is
 visible without opening the comment's edit history.
 
+`auto_review.engine` (`oci` (default) | `in_process`) selects which engine
+executes admitted reviews. `oci` is the shipped sandbox-worker path and is
+byte-identical to pre-Phase-1 behaviour. `in_process` (Caduceus 3.0 Phase 1)
+runs the static engine inside the daemon tick over the bare mirror — no
+worktree, no worker — and publishes native v2 rows labelled "Provisional: no
+verifier yet" until the Phase 2 gate lands. It requires `CADUCEUS_LLM_MODEL`
+and an explicit `CADUCEUS_LLM_BASE_URL` (no silent provider default) and
+needs no sandbox section. An unknown value fails the config load.
+
 `auto_review.publication_mode` (`update` (default) | `new_comment`) selects the
 re-review publication policy:
 
