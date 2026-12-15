@@ -8,6 +8,7 @@ that runs `caduceus run`; everything else here is operator tooling.
 caduceus run
 caduceus status [--json]
 caduceus doctor [--json] [--skip-canary] [--canary-image IMG]
+              [--config-check] [--config PATH]
 caduceus worktree-gc [--older-than-days N] [--dry-run]
 caduceus queue                              # list (default)
 caduceus queue show [<owner/repo#n>] [--json]
@@ -43,7 +44,7 @@ caduceus setup [--dry-run]
 |---|---|
 | `run` | `0` Processed / Idle / Cancelled; `1` Failed |
 | `status` | `0` valid state; `1` corrupt state or queue; `2` no state |
-| `doctor` | `0`; `1` when the readiness verdict is `Unavailable` |
+| `doctor` | `0`; `1` when the readiness verdict is `Unavailable`, or (`--config-check`) when 3.0 migration findings exist |
 | all others | `0` on success; non-zero on error |
 
 ## run
@@ -63,7 +64,14 @@ machine-readable report (`version` currently `7.8.0`). Hermes
 `/caduceus-status` renders the same facts in a compact chat summary. Exits
 `2` when no state exists yet, `1` on corrupt state or queue, `0` otherwise.
 
-## doctor [--json] [--skip-canary] [--canary-image IMG] [--canary-command CMD]
+## doctor [--json] [--skip-canary] [--canary-image IMG] [--canary-command CMD] [--config-check] [--config PATH]
+
+With `--config-check`, preview Caduceus 3.0 config migration issues (keys
+3.0 removes or renames) as a checklist and exit `1` when findings exist,
+without loading the daemon config, running readiness checks, or writing
+state. `--config PATH` selects the file to check (default: the standard
+load chain). This is a preview only — valid 2.x configs still load
+unchanged.
 
 Check live OCI production readiness and print a human summary or JSON. The
 optional diagnostic canary runs the real executor path against a pinned image;

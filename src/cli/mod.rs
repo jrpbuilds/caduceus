@@ -67,6 +67,14 @@ pub enum Command {
         /// Print machine-readable JSON instead of the human summary.
         #[arg(long)]
         json: bool,
+        /// Preview 3.0 config migration issues without loading the
+        /// daemon config or running readiness checks.
+        #[arg(long, conflicts_with = "skip_canary")]
+        config_check: bool,
+        /// Config file to check (only with --config-check);
+        /// default: the standard load chain.
+        #[arg(long, requires = "config_check")]
+        config: Option<std::path::PathBuf>,
         /// Do not run the optional diagnostic canary.
         #[arg(long)]
         skip_canary: bool,
@@ -323,10 +331,18 @@ pub fn run() -> CaduceusResult<()> {
         }
         Some(Command::Doctor {
             json,
+            config_check,
+            config,
             skip_canary,
             canary_image,
             canary_command,
-        }) => run_doctor(json, skip_canary, canary_image, canary_command),
+        }) => {
+            if config_check {
+                run_config_check(json, config)
+            } else {
+                run_doctor(json, skip_canary, canary_image, canary_command)
+            }
+        }
         Some(Command::MigrateState {
             from,
             dry_run,
@@ -365,6 +381,62 @@ pub fn run() -> CaduceusResult<()> {
             Ok(())
         }
     }
+}
+
+/// `doctor --config-check` (Phase 0.1): preview 3.0 config
+/// migration findings without loading the daemon config, running
+/// readiness/canary, or writing any state. Exits 1 when findings
+/// exist; resolution/read/parse errors propagate as
+/// `CaduceusError` (exit 1 via `main`).
+fn run_config_check(json: bool, config: Option<std::path::PathBuf>) -> CaduceusResult<()> {
+    use caduceus::config::migration_3_0::{format_migration_report, scan_config_migration_3_0};
+
+    let (path, section) = match config {
+        Some(p) => {
+            let section = caduceus::config::load::read_config_section(&p)?;
+            (p, section)
+        }
+        None => caduceus::config::load::load_config_section_from_env(
+            &caduceus::config::RawEnv::from_process_env(),
+        )?,
+    };
+    let findings = scan_config_migration_3_0(&section)?;
+
+    let mut warnings: Vec<String> = Vec::new();
+    let model_configured = std::env::var("CADUCEUS_LLM_MODEL")
+        .map(|v| !v.trim().is_empty())
+        .unwrap_or(false);
+    if !model_configured {
+        warnings.push(
+            "CADUCEUS_LLM_MODEL is not set (required by the 3.0 in-process engine; the OCI path does not need it)"
+                .to_string(),
+        );
+    }
+
+    if json {
+        let doc = serde_json::json!({
+            "config": path.display().to_string(),
+            "findings": findings
+                .iter()
+                .map(|f| serde_json::json!({
+                    "key": f.key,
+                    "kind": f.kind.as_str(),
+                    "message": f.message,
+                }))
+                .collect::<Vec<_>>(),
+            "warnings": warnings,
+        });
+        println!("{}", serde_json::to_string_pretty(&doc)?);
+    } else {
+        println!("{}", format_migration_report(&findings));
+        for warning in &warnings {
+            println!("warning: {warning}");
+        }
+    }
+    if !findings.is_empty() {
+        std::process::exit(1);
+    }
+    Ok(())
 }
 
 fn run_doctor(

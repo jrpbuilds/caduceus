@@ -1696,6 +1696,7 @@ fn resolve_if_missing_with_runner(
 // `Config`, `RawConfig`, `OciPullPolicy`, etc. at `crate::infra::config::*`.
 
 pub mod load;
+pub mod migration_3_0;
 pub mod setup;
 pub mod token;
 
