@@ -12,6 +12,89 @@
 //! summary is a template.
 
 pub mod dedupe;
+pub mod finder;
 pub mod prep;
 pub mod static_analysis;
+pub mod synth;
 pub mod tools;
+
+use prep::PrepBundle;
+use tools::RepoTools;
+
+use crate::infra::config::Config;
+use crate::infra::error::CaduceusResult;
+use crate::llm::client::ChatClient;
+use crate::review::{
+    derive_verdict, validate_review_result_v2, ExecutionStatus, ReviewResultV2, ReviewV2,
+    REVIEW_SCHEMA_VERSION_V2,
+};
+use tokio_util::sync::CancellationToken;
+
+/// Inputs for one engine run (see [`run_engine`]).
+#[derive(Clone, Debug)]
+pub struct EngineInputs<'a> {
+    /// Voice configuration for per-finding checks (M8).
+    pub voice_cfg: &'a Config,
+    /// LLM API key value for egress redaction, if any.
+    pub secret: Option<String>,
+    /// Finder model identifier (already resolved by the caller).
+    pub model: String,
+    pub cancel: Option<CancellationToken>,
+    pub started_at: Option<chrono::DateTime<chrono::Utc>>,
+    pub finished_at: Option<chrono::DateTime<chrono::Utc>>,
+}
+
+/// Run the Phase 1 finder slice over a prep bundle: LLM finder
+/// (single call in 1.4; tool loop in 1.5) + static lane, merged
+/// through dedupe, verdict derived daemon-side, summary from
+/// the template. The returned document validates against the
+/// v2 contract or the run is an execution failure.
+pub async fn run_engine<C: ChatClient>(
+    client: &C,
+    prep: &PrepBundle,
+    tools: &RepoTools,
+    inputs: &EngineInputs<'_>,
+) -> CaduceusResult<ReviewResultV2> {
+    let finder_inputs = finder::FinderInputs {
+        voice_cfg: inputs.voice_cfg,
+        secret: inputs.secret.clone(),
+        cancel: inputs.cancel.clone(),
+    };
+    let outcome =
+        finder::run_finder_single(client, &inputs.model, prep, tools, &finder_inputs).await?;
+
+    let static_report = static_analysis::run_static(prep);
+    let mut merged = outcome.findings();
+    merged.extend(static_report.findings);
+    let findings = dedupe::dedupe_findings(merged);
+    let verdict = derive_verdict(&findings);
+    let summary = synth::build_summary(
+        prep,
+        &findings,
+        &outcome.drop_histogram(),
+        outcome.degraded.as_deref(),
+    );
+    let meta = synth::build_meta(
+        Some(outcome.model_used),
+        synth::aggregate_usage(&outcome.usage_responses),
+        outcome.tool_calls,
+        inputs.started_at,
+        inputs.finished_at,
+    );
+    let result = ReviewResultV2 {
+        schema_version: REVIEW_SCHEMA_VERSION_V2,
+        status: ExecutionStatus::Success,
+        review: Some(ReviewV2 {
+            verdict,
+            summary,
+            findings,
+        }),
+        meta,
+    };
+    validate_review_result_v2(&result).map_err(|e| {
+        crate::infra::error::CaduceusError::Other(format!(
+            "engine produced an invalid v2 result: {e}"
+        ))
+    })?;
+    Ok(result)
+}

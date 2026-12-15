@@ -20,8 +20,8 @@ use caduceus::config::Config;
 use caduceus::daemon::display;
 use caduceus::error::{CaduceusError, CaduceusResult};
 use caduceus::review::{
-    ExecutionStatus, PublicationState, RepositoryId, ReviewResult, ReviewState, Verdict,
-    REVIEW_SCHEMA_VERSION,
+    ExecutionStatus, PublicationState, RepositoryId, ReviewResult, ReviewResultV2, ReviewState,
+    Verdict, REVIEW_SCHEMA_VERSION, REVIEW_SCHEMA_VERSION_V2,
 };
 use caduceus::state::review::{ReviewHistoryRow, ReviewPhase, ReviewQueueEntry, ReviewStore};
 use caduceus::DaemonLock;
@@ -655,6 +655,30 @@ fn parse_result_document(
     match schema_version {
         Some(version) if version == REVIEW_SCHEMA_VERSION as u64 => {
             match serde_json::from_str::<ReviewResult>(json) {
+                Ok(result) => {
+                    let status = match result.status {
+                        ExecutionStatus::Success => Some("success".to_string()),
+                        ExecutionStatus::Failure => Some("failure".to_string()),
+                    };
+                    let (verdict, summary) = match result.review {
+                        Some(review) => (
+                            Some(verdict_label(review.verdict).to_string()),
+                            Some(review.summary),
+                        ),
+                        None => (None, None),
+                    };
+                    (status, verdict, summary, None)
+                }
+                Err(err) => (
+                    None,
+                    None,
+                    None,
+                    Some(format!("schema v{version} parse: {err}")),
+                ),
+            }
+        }
+        Some(version) if version == REVIEW_SCHEMA_VERSION_V2 as u64 => {
+            match serde_json::from_str::<ReviewResultV2>(json) {
                 Ok(result) => {
                     let status = match result.status {
                         ExecutionStatus::Success => Some("success".to_string()),

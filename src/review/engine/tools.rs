@@ -151,7 +151,7 @@ impl RepoTools {
         ]
     }
 
-    fn validate_path(path: &str) -> CaduceusResult<()> {
+    pub(crate) fn validate_path(path: &str) -> CaduceusResult<()> {
         if let Some(reason) = path_rejection_reason(path) {
             return Err(CaduceusError::Other(format!(
                 "rejected path {path:?}: {reason}"
