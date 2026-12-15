@@ -23,6 +23,7 @@ pub mod executor;
 pub mod finalize;
 pub mod github;
 pub mod infra;
+pub mod llm;
 pub mod readiness;
 pub mod repo;
 pub mod review;

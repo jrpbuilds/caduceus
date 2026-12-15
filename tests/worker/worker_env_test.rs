@@ -208,6 +208,39 @@ fn sanitized_env_denies_llm_api_key_even_when_allowlisted() {
 }
 
 #[test]
+fn sanitized_env_denies_caduceus_llm_namespace_and_private_key_names() {
+    // Phase 1.2 hardening: the whole CADUCEUS_LLM_* namespace
+    // (endpoint, model names, key) is daemon-only, and any
+    // *PRIVATE_KEY* name is denied — both even when allowlisted.
+    let worktree = tempdir("deny_llm_namespace");
+    let mut inputs = sample_inputs(&worktree);
+    inputs.allowlist = vec![
+        "CADUCEUS_LLM_MODEL".to_string(),
+        "CADUCEUS_LLM_BASE_URL".to_string(),
+        "MY_PRIVATE_KEY".to_string(),
+        "FOO_PRIVATE_KEY_BAR".to_string(),
+    ];
+    let parent = env_with(&[
+        ("CADUCEUS_LLM_MODEL", "gpt-test"),
+        ("CADUCEUS_LLM_BASE_URL", "https://llm.example.com/v1"),
+        ("MY_PRIVATE_KEY", "-----BEGIN PRIVATE KEY-----"),
+        ("FOO_PRIVATE_KEY_BAR", "material"),
+    ]);
+    let env = sanitized_env(&parent, &inputs).expect("sanitized env");
+    for denied in [
+        "CADUCEUS_LLM_MODEL",
+        "CADUCEUS_LLM_BASE_URL",
+        "MY_PRIVATE_KEY",
+        "FOO_PRIVATE_KEY_BAR",
+    ] {
+        assert!(
+            !env.contains_key(OsStr::new(denied)),
+            "{denied} must be hard-denied even when explicitly allowlisted",
+        );
+    }
+}
+
+#[test]
 fn sanitized_env_denies_gh_token() {
     let worktree = tempdir("deny_gh");
     let inputs = sample_inputs(&worktree);

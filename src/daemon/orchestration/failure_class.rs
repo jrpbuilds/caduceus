@@ -145,6 +145,15 @@ pub fn classify_error(err: &CaduceusError) -> FailureClass {
         // not count against the retry budget.
         CaduceusError::Http(_) => FailureClass::Infrastructure,
         CaduceusError::GitHubApi { .. } => FailureClass::Infrastructure,
+        // LLM provider faults: 401 (bad/rotated key), 400 (request
+        // the provider rejected outright), and 404 (model/endpoint
+        // gone) are operator faults retry cannot fix — terminal.
+        // Transport-shaped statuses and parse failures retry as
+        // infrastructure.
+        CaduceusError::LlmApi { status, .. } if matches!(*status, 400 | 401 | 404) => {
+            FailureClass::Terminal
+        }
+        CaduceusError::LlmApi { .. } => FailureClass::Infrastructure,
         CaduceusError::Git { .. } => FailureClass::Infrastructure,
         // Unavailable head SHA: a remote-side condition that resolves
         // itself (the successor SHA is admitted by the next poll) —

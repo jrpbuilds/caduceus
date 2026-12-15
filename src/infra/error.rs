@@ -451,6 +451,14 @@ pub enum CaduceusError {
         failed_checks: Vec<ReadinessFailure>,
     },
 
+    /// LLM provider API returned a non-success status (or an
+    /// unparseable success body, recorded with the HTTP status).
+    /// `message` is already scrubbed of credential names and the
+    /// resolved API-key value. Classification: 400/401/404 are
+    /// terminal operator faults; everything else is infrastructure.
+    #[error("LLM API status {status}: {message}")]
+    LlmApi { status: u16, message: String },
+
     #[error("{0}")]
     Other(String),
 }
@@ -779,6 +787,9 @@ impl fmt::Debug for CaduceusError {
                     })
                     .collect::<Vec<_>>();
                 format!("OciReadinessUnavailable {{ failed_checks: {failures:?} }}")
+            }
+            CaduceusError::LlmApi { status, message } => {
+                format!("LlmApi {{ status: {status}, message: {} }}", scrub(message))
             }
             CaduceusError::Other(s) => format!("Other({})", scrub(s)),
         };

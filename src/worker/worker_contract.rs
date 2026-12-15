@@ -480,6 +480,19 @@ pub(crate) fn denied_name(name: &OsStr) -> bool {
     if contains_github && contains_token {
         return true;
     }
+    // Phase 1: the daemon's LLM configuration namespace never
+    // reaches a worker. The daemon reads these values itself; a
+    // worker (or the OCI sandbox inheriting the allowlist) has no
+    // legitimate need for the provider endpoint, model names, or
+    // key. This is a prefix deny, broader than the exact
+    // `CADUCEUS_LLM_API_KEY` entry above.
+    if bytes.starts_with(b"CADUCEUS_LLM_") {
+        return true;
+    }
+    // Any variable whose name advertises private-key material.
+    if contains_subslice(bytes, b"PRIVATE_KEY") {
+        return true;
+    }
     // Daemon-internal: any `CADUCEUS_*` whose name contains a
     // SECRET or TOKEN marker. The GitHub token, signing key,
     // and any future bearer material all sit behind this rule.

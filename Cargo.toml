@@ -112,6 +112,10 @@ name = "static_analysis_test"
 path = "tests/review/static_analysis_test.rs"
 
 [[test]]
+name = "chat_client_test"
+path = "tests/llm/chat_client_test.rs"
+
+[[test]]
 name = "worktree_test"
 path = "tests/repo/worktree_test.rs"
 
