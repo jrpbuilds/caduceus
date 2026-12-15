@@ -320,3 +320,171 @@ fn prep_bundle_round_trips_through_serde() {
     assert_eq!(back, bundle);
     assert_eq!(back.schema_version, 1);
 }
+
+/// B2 degraded-completion: an oversized single-file diff is
+/// classified and skipped (bounded read), never an OOM/error.
+#[tokio::test]
+async fn build_prep_skips_oversized_diff_and_completes() {
+    use caduceus::config::Config;
+    use caduceus::repo::mirror::BareMirror;
+    use caduceus::review::engine::prep::build_prep;
+    use caduceus::worktree::GitRunner;
+
+    let root = tempdir("prep-oversized");
+    let work = root.join("work");
+    std::fs::create_dir_all(&work).expect("mkdir work");
+    run_command(
+        std::process::Command::new("git")
+            .current_dir(&work)
+            .args(["init", "-q", "-b", "main"]),
+    );
+    std::fs::write(work.join("big.txt"), "seed\n").expect("write seed");
+    let base = commit_all(&work, "base");
+    let mut big = String::from("seed\n");
+    for i in 0..12_000 {
+        big.push_str(&format!("added line {i} with some padding padding\n"));
+    }
+    std::fs::write(work.join("big.txt"), &big).expect("write big");
+    let head = commit_all(&work, "head");
+
+    let remote = root.join("remote.git");
+    run_command(std::process::Command::new("git").args([
+        "clone",
+        "--bare",
+        "-q",
+        &work.to_string_lossy(),
+        &remote.to_string_lossy(),
+    ]));
+    let mut cfg = Config::test_defaults(&root);
+    cfg.repo_storage_root = root.join("repos");
+    cfg.git_timeout_seconds = 30;
+    let runner = GitRunner::new(&cfg);
+    let remote_url = format!("file://{}", remote.display());
+    let mirror = BareMirror::ensure(
+        &runner,
+        &cfg,
+        "test-owner",
+        "test-repo",
+        &remote_url,
+        "main",
+    )
+    .await
+    .expect("ensure mirror");
+    mirror.fetch_sha(&runner, &head).await.expect("fetch head");
+    let target = ReviewTarget {
+        repository: RepositoryId {
+            owner: "test-owner".to_string(),
+            repo: "test-repo".to_string(),
+        },
+        pull_request: 7,
+        head_sha: head,
+        base_sha: base.clone(),
+        base_ref: "main".to_string(),
+        merge_base: base,
+    };
+    let bundle = build_prep(
+        &mirror,
+        &runner,
+        &target,
+        caduceus::review::engine::prep::PrepInputs {
+            pr_title: "Big",
+            pr_body: "",
+            discussion: "",
+            prior_findings: vec![],
+            cancel: None,
+        },
+    )
+    .await
+    .expect("prep completes degraded");
+    assert!(bundle.changed_files.is_empty());
+    assert!(
+        bundle
+            .skipped_files
+            .iter()
+            .any(|s| s.reason == SkipReason::OversizedDiff),
+        "manifest: {:?}",
+        bundle.skipped_files
+    );
+}
+
+/// B2 degraded-completion: more changed files than the prep cap
+/// completes with a too_many_files manifest instead of loading
+/// every diff.
+#[tokio::test]
+async fn build_prep_many_files_completes_with_manifest() {
+    use caduceus::config::Config;
+    use caduceus::repo::mirror::BareMirror;
+    use caduceus::review::engine::prep::build_prep;
+    use caduceus::worktree::GitRunner;
+
+    let root = tempdir("prep-many");
+    let work = root.join("work");
+    std::fs::create_dir_all(&work).expect("mkdir work");
+    run_command(
+        std::process::Command::new("git")
+            .current_dir(&work)
+            .args(["init", "-q", "-b", "main"]),
+    );
+    std::fs::write(work.join("seed.txt"), "seed\n").expect("write seed");
+    let base = commit_all(&work, "base");
+    for i in 0..250 {
+        std::fs::write(work.join(format!("f{i:03}.txt")), "x\n").expect("write file");
+    }
+    let head = commit_all(&work, "head");
+
+    let remote = root.join("remote.git");
+    run_command(std::process::Command::new("git").args([
+        "clone",
+        "--bare",
+        "-q",
+        &work.to_string_lossy(),
+        &remote.to_string_lossy(),
+    ]));
+    let mut cfg = Config::test_defaults(&root);
+    cfg.repo_storage_root = root.join("repos");
+    cfg.git_timeout_seconds = 30;
+    let runner = GitRunner::new(&cfg);
+    let remote_url = format!("file://{}", remote.display());
+    let mirror = BareMirror::ensure(
+        &runner,
+        &cfg,
+        "test-owner",
+        "test-repo",
+        &remote_url,
+        "main",
+    )
+    .await
+    .expect("ensure mirror");
+    mirror.fetch_sha(&runner, &head).await.expect("fetch head");
+    let target = ReviewTarget {
+        repository: RepositoryId {
+            owner: "test-owner".to_string(),
+            repo: "test-repo".to_string(),
+        },
+        pull_request: 7,
+        head_sha: head,
+        base_sha: base.clone(),
+        base_ref: "main".to_string(),
+        merge_base: base,
+    };
+    let bundle = build_prep(
+        &mirror,
+        &runner,
+        &target,
+        caduceus::review::engine::prep::PrepInputs {
+            pr_title: "Many",
+            pr_body: "",
+            discussion: "",
+            prior_findings: vec![],
+            cancel: None,
+        },
+    )
+    .await
+    .expect("prep completes with manifest");
+    assert_eq!(bundle.changed_files.len(), 200);
+    assert_eq!(bundle.skipped_files.len(), 50);
+    assert!(bundle
+        .skipped_files
+        .iter()
+        .all(|s| s.reason == SkipReason::TooManyFiles));
+}

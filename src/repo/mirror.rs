@@ -17,6 +17,16 @@ use crate::worktree::GitRunner;
 /// engine tools or evidence resolution.
 pub const MAX_BLOB_BYTES: usize = 16 * 1024 * 1024;
 
+/// Hard stdout caps for the bulk readers (B2): applied DURING the
+/// read by the capped runner, so adversarial trees/PRs cannot
+/// force unbounded allocations before any consumer-side cap runs.
+pub const MAX_TREE_LIST_BYTES: usize = 32 * 1024 * 1024;
+pub const MAX_DIFF_NAMES_BYTES: usize = 16 * 1024 * 1024;
+pub const MAX_GREP_OUTPUT_BYTES: usize = 8 * 1024 * 1024;
+/// Per-file diff read cap: anything larger is stored truncated;
+/// prep/tools classify it oversized from the stored length.
+pub const MAX_DIFF_FILE_BYTES: usize = 8 * 1024 * 1024;
+
 /// One entry of `git ls-tree -r` at a pinned commit.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TreeEntry {
@@ -333,7 +343,7 @@ impl BareMirror {
     /// spaces or newlines survive intact.
     pub async fn list_tree(&self, runner: &GitRunner, sha: &str) -> CaduceusResult<Vec<TreeEntry>> {
         let output = runner
-            .run_args_raw(
+            .run_args_raw_capped(
                 "mirror-ls-tree",
                 [
                     "-C",
@@ -343,8 +353,15 @@ impl BareMirror {
                     "-z",
                     sha,
                 ],
+                MAX_TREE_LIST_BYTES,
             )
             .await?;
+        if output.stdout_truncated {
+            return Err(CaduceusError::Git {
+                operation: "mirror-ls-tree",
+                stderr: format!("tree listing exceeds {MAX_TREE_LIST_BYTES} byte cap"),
+            });
+        }
         if output.cancelled {
             return Err(CaduceusError::Cancelled);
         }
@@ -412,11 +429,18 @@ impl BareMirror {
             });
         }
         let output = runner
-            .run_args_raw(
+            .run_args_raw_capped(
                 "mirror-cat-file",
                 ["-C", &self.path.to_string_lossy(), "cat-file", "blob", oid],
+                MAX_BLOB_BYTES,
             )
             .await?;
+        if output.stdout_truncated {
+            return Err(CaduceusError::Git {
+                operation: "mirror-cat-file",
+                stderr: "blob grew past its checked size".to_string(),
+            });
+        }
         if output.cancelled {
             return Err(CaduceusError::Cancelled);
         }
@@ -469,7 +493,7 @@ impl BareMirror {
             return Ok(Vec::new());
         }
         let output = runner
-            .run_args_raw(
+            .run_args_raw_capped(
                 "mirror-grep",
                 [
                     "-C",
@@ -485,8 +509,12 @@ impl BareMirror {
                     pattern,
                     sha,
                 ],
+                MAX_GREP_OUTPUT_BYTES,
             )
             .await?;
+        // Truncated output parses what was stored: the hit cap
+        // binds first in every realistic tree, and a partial
+        // trailing record is ignored by the token walker.
         if output.cancelled {
             return Err(CaduceusError::Cancelled);
         }
@@ -552,7 +580,7 @@ impl BareMirror {
         head_sha: &str,
     ) -> CaduceusResult<Vec<DiffName>> {
         let output = runner
-            .run_args_raw(
+            .run_args_raw_capped(
                 "mirror-diff-names",
                 [
                     "-C",
@@ -563,8 +591,15 @@ impl BareMirror {
                     base_sha,
                     head_sha,
                 ],
+                MAX_DIFF_NAMES_BYTES,
             )
             .await?;
+        if output.stdout_truncated {
+            return Err(CaduceusError::Git {
+                operation: "mirror-diff-names",
+                stderr: format!("changed-file listing exceeds {MAX_DIFF_NAMES_BYTES} byte cap"),
+            });
+        }
         if output.cancelled {
             return Err(CaduceusError::Cancelled);
         }
@@ -642,7 +677,7 @@ impl BareMirror {
         path: &str,
     ) -> CaduceusResult<Vec<u8>> {
         let output = runner
-            .run_args_raw(
+            .run_args_raw_capped(
                 "mirror-diff-file",
                 [
                     "-C",
@@ -653,6 +688,7 @@ impl BareMirror {
                     "--",
                     &format!(":(literal){path}"),
                 ],
+                MAX_DIFF_FILE_BYTES,
             )
             .await?;
         if output.cancelled {
