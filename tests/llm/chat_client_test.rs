@@ -443,8 +443,10 @@ fn base_url_validation_rejects_userinfo_and_bad_schemes() {
         let cfg = llm_config(bad.to_string());
         let err = ReqwestChatClient::new(&cfg, Duration::from_secs(5))
             .expect_err("invalid base url must be rejected");
+        // Construction faults are terminal LlmApi status 0
+        // (spec M1), never Config/Infrastructure requeue.
         assert!(
-            matches!(err, CaduceusError::Config(_)),
+            matches!(err, CaduceusError::LlmApi { status: 0, .. }),
             "url {bad:?}: got {err:?}"
         );
     }
@@ -508,5 +510,8 @@ fn base_url_must_not_be_the_endpoint_itself() {
     let cfg = llm_config("http://127.0.0.1:9/v1/chat/completions".to_string());
     let err = ReqwestChatClient::new(&cfg, Duration::from_secs(5))
         .expect_err("endpoint-as-base must be rejected");
-    assert!(matches!(err, CaduceusError::Config(_)), "err: {err:?}");
+    assert!(
+        matches!(err, CaduceusError::LlmApi { status: 0, .. }),
+        "err: {err:?}"
+    );
 }

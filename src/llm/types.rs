@@ -70,6 +70,16 @@ impl ChatMessage {
         }
     }
 
+    pub fn assistant(content: impl Into<String>) -> Self {
+        Self {
+            role: Role::Assistant,
+            content: Some(content.into()),
+            tool_call_id: None,
+            tool_calls: None,
+            extra: Map::new(),
+        }
+    }
+
     pub fn assistant_tool_calls(calls: Vec<ToolCall>) -> Self {
         Self {
             role: Role::Assistant,
@@ -242,6 +252,8 @@ pub struct ChatRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub response_format: Option<ResponseFormat>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_choice: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_tokens: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub temperature: Option<f32>,
@@ -256,6 +268,7 @@ impl ChatRequest {
             parallel_tool_calls: false,
             reasoning_effort: Some(ReasoningEffort::Medium),
             response_format: None,
+            tool_choice: None,
             max_tokens: None,
             temperature: None,
         }

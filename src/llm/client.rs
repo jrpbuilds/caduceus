@@ -43,12 +43,9 @@ fn http_host_allowed(url: &Url) -> bool {
         return false;
     };
     match host {
-        url::Host::Ipv4(ip) => {
-            ip.is_loopback() || ip.is_private() || ip.is_link_local() || ip.is_unspecified()
-        }
+        url::Host::Ipv4(ip) => ip.is_loopback() || ip.is_private() || ip.is_link_local(),
         url::Host::Ipv6(ip) => {
             ip.is_loopback()
-                || ip.is_unspecified()
                 || ip.segments()[0] & 0xffc0 == 0xfe80
                 || ip.segments()[0] & 0xfe00 == 0xfc00
         }
@@ -64,6 +61,11 @@ fn http_host_allowed(url: &Url) -> bool {
     }
 }
 /// Buffered response cap (spec §1.2 budgets).
+/// Per-request HTTP timeout (step-specs D5): a code constant,
+/// not YAML. The engine run deadline is a separate bound
+/// (`cfg.worker_timeout_seconds` at the dispatch seam).
+pub const LLM_REQUEST_TIMEOUT: Duration = Duration::from_secs(300);
+
 pub const MAX_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
 /// Retries after the first attempt for retryable statuses.
 pub const DEFAULT_MAX_RETRIES: usize = 3;
@@ -171,23 +173,28 @@ impl ReqwestChatClient {
                     .to_string(),
             });
         };
-        let base_url = Url::parse(raw).map_err(|err| {
-            CaduceusError::Config(format!("invalid CADUCEUS_LLM_BASE_URL {raw:?}: {err}"))
+        let base_url = Url::parse(raw).map_err(|err| CaduceusError::LlmApi {
+            status: 0,
+            message: format!("invalid CADUCEUS_LLM_BASE_URL {raw:?}: {err}"),
         })?;
         match base_url.scheme() {
             "https" => {}
             "http" if http_host_allowed(&base_url) => {}
             "http" => {
-                return Err(CaduceusError::Config(
-                    "CADUCEUS_LLM_BASE_URL http:// is only allowed for loopback, \
+                return Err(CaduceusError::LlmApi {
+                    status: 0,
+                    message: "CADUCEUS_LLM_BASE_URL http:// is only allowed for loopback, \
                      private, or single-label/LAN hosts; use https:// otherwise"
                         .to_string(),
-                ));
+                });
             }
             scheme => {
-                return Err(CaduceusError::Config(format!(
-                    "CADUCEUS_LLM_BASE_URL scheme must be http or https, got {scheme:?}"
-                )));
+                return Err(CaduceusError::LlmApi {
+                    status: 0,
+                    message: format!(
+                        "CADUCEUS_LLM_BASE_URL scheme must be http or https, got {scheme:?}"
+                    ),
+                });
             }
         }
         if base_url
@@ -195,23 +202,27 @@ impl ReqwestChatClient {
             .trim_end_matches('/')
             .ends_with("/chat/completions")
         {
-            return Err(CaduceusError::Config(
-                "CADUCEUS_LLM_BASE_URL must be the gateway base, not the                  /chat/completions endpoint itself"
+            return Err(CaduceusError::LlmApi {
+                status: 0,
+                message: "CADUCEUS_LLM_BASE_URL must be the gateway base, not the \
+                 /chat/completions endpoint itself"
                     .to_string(),
-            ));
+            });
         }
         if let Some(api_key) = &llm.api_key {
             crate::infra::error::register_secret_value(api_key);
         }
         if !base_url.username().is_empty() || base_url.password().is_some() {
-            return Err(CaduceusError::Config(
-                "CADUCEUS_LLM_BASE_URL must not contain userinfo".to_string(),
-            ));
+            return Err(CaduceusError::LlmApi {
+                status: 0,
+                message: "CADUCEUS_LLM_BASE_URL must not contain userinfo".to_string(),
+            });
         }
         if base_url.query().is_some() || base_url.fragment().is_some() {
-            return Err(CaduceusError::Config(
-                "CADUCEUS_LLM_BASE_URL must not contain a query or fragment".to_string(),
-            ));
+            return Err(CaduceusError::LlmApi {
+                status: 0,
+                message: "CADUCEUS_LLM_BASE_URL must not contain a query or fragment".to_string(),
+            });
         }
         let http = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(CONNECT_TIMEOUT_SECONDS))
@@ -559,6 +570,13 @@ impl ReqwestChatClient {
                     retry_after,
                 }) => {
                     if retries_left == 0 {
+                        // Status 0 here means transport exhaustion
+                        // (timeout/connect), which is infrastructure,
+                        // not the terminal not-configured shape the
+                        // same sentinel means at construction (M1):
+                        // surface it as 503 so classification keeps
+                        // gateway outages retryable.
+                        let status = if status == 0 { 503 } else { status };
                         return Err(CaduceusError::LlmApi {
                             status,
                             message: "retry budget exhausted on retryable LLM status".to_string(),
