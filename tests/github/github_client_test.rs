@@ -356,7 +356,11 @@ async fn invalid_etag_is_not_cached() {
     let response = client.get("/bad-etag", ACCEPT_VALUE).await.expect("ok");
     assert_eq!(response.status, 200);
     let cache = client.cache();
-    let key = cache_key(&format!("{}/bad-etag", gh.uri()), ACCEPT_VALUE);
+    let key = cache_key(
+        &format!("{}/bad-etag", gh.uri()),
+        ACCEPT_VALUE,
+        client.cache_auth_discriminant(),
+    );
     assert!(cache.get(&key).is_none(), "invalid ETag must not be cached");
 }
 
@@ -468,10 +472,21 @@ fn etag_validator_accepts_strong_and_weak_forms() {
 
 #[test]
 fn cache_key_includes_accept_header() {
-    let key1 = cache_key("https://api.github.com/x", ACCEPT_VALUE);
-    let key2 = cache_key("https://api.github.com/x", "application/json");
+    let key1 = cache_key("https://api.github.com/x", ACCEPT_VALUE, "anon");
+    let key2 = cache_key("https://api.github.com/x", "application/json", "anon");
     assert_ne!(key1, key2);
     assert!(key1.starts_with("https://api.github.com/x"));
+    // Identical triples collide; a different auth discriminant does not.
+    assert_eq!(
+        key1,
+        cache_key("https://api.github.com/x", ACCEPT_VALUE, "anon")
+    );
+    let key3 = cache_key(
+        "https://api.github.com/x",
+        ACCEPT_VALUE,
+        "pat:0123456789abcdef",
+    );
+    assert_ne!(key1, key3);
 }
 
 // Final URL survives redirect

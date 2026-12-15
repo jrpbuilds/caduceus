@@ -185,6 +185,29 @@ fn sanitized_env_denies_caduceus_github_token() {
 }
 
 #[test]
+fn sanitized_env_denies_llm_api_key_even_when_allowlisted() {
+    // Phase 0.4 (R04): CADUCEUS_LLM_API_KEY passes the SECRET/TOKEN
+    // marker rule by design of its name, so it is hard-denied by
+    // exact name — an operator allowlist entry must not leak the
+    // daemon's LLM credential to the worker.
+    let worktree = tempdir("deny_llm_key");
+    let mut inputs = sample_inputs(&worktree);
+    inputs.allowlist = vec!["CADUCEUS_LLM_API_KEY".to_string()];
+    let parent = env_with(&[("CADUCEUS_LLM_API_KEY", "sk-real")]);
+    let env = sanitized_env(&parent, &inputs).expect("sanitized env");
+    assert!(
+        !env.contains_key(OsStr::new("CADUCEUS_LLM_API_KEY")),
+        "CADUCEUS_LLM_API_KEY must be hard-denied even when explicitly allowlisted",
+    );
+    for (k, v) in env.iter() {
+        assert!(
+            !v.to_string_lossy().contains("sk-real"),
+            "LLM key leaked through {k:?}"
+        );
+    }
+}
+
+#[test]
 fn sanitized_env_denies_gh_token() {
     let worktree = tempdir("deny_gh");
     let inputs = sample_inputs(&worktree);

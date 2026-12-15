@@ -57,6 +57,17 @@ pub const CANONICAL_CONFIG_KEYS: &[&str] = &[
     "worker_timeout_seconds",
 ];
 
+/// `CADUCEUS_LLM_*` env vars read by the daemon itself (Phase 0.4).
+/// Env-only by design (R04): never YAML keys, never worker env.
+/// `CADUCEUS_LLM_MODEL` has no silent default for the future engine;
+/// Phase 0 loading stays permissive when it is unset.
+pub const CANONICAL_LLM_ENV_VARS: &[&str] = &[
+    "CADUCEUS_LLM_API_KEY",
+    "CADUCEUS_LLM_BASE_URL",
+    "CADUCEUS_LLM_MODEL",
+    "CADUCEUS_LLM_MODEL_VERIFIER",
+];
+
 /// Canonical worker environment variable names exported by the daemon.
 /// This is the full **union** across both target paths:
 /// the 10 historical issue-path names plus `CADUCEUS_WORK_TARGET` and
@@ -141,6 +152,7 @@ pub const DEFAULT_ALLOWLIST_PREFIX_ENV_PATTERNS: &[&str] =
 pub const DENIED_ENV_NAMES: &[&str] = &[
     "AUTO_ISSUE_GITHUB_TOKEN",
     "CADUCEUS_GITHUB_TOKEN",
+    "CADUCEUS_LLM_API_KEY",
     "GH_TOKEN",
     "GITHUB_TOKEN",
 ];

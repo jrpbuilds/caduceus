@@ -6,6 +6,31 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- **Caduceus 3.0 Phase 0 foundations (no default-path change).**
+  `caduceus doctor --config-check [--config PATH]` pre-scans a
+  Caduceus 2.x config for keys removed or renamed in 3.0 and for
+  the missing `CADUCEUS_LLM_MODEL` warning, exiting 1 when
+  migration findings are present. The GitHub client sits behind an
+  `AuthProvider` seam (static PAT provider, non-secret cache
+  discriminants). The v2 review schema (categories, evidence,
+  repro, verifier outcomes, run metadata) parses alongside v1,
+  with in-memory-only v1→v2 migration and a validated history-row
+  branch; v1 remains the production ingress/finalize shape. LLM
+  settings are captured from the environment into `Config.llm`
+  (never YAML, never serialized) with the API key denied to worker
+  environments and scrubbed from errors/logs. A core-only review
+  pack registry (`review::packs`) registers the finder/verifier
+  pack texts for later engine wiring. All of the above is
+  additive: no existing command, config key, or default behavior
+  changes in 2.x.
+
+  One transient effect on upgrade: HTTP cache keys now include
+  an auth discriminant, so previously persisted ETag cache
+  entries are orphaned and each watched repo pays a one-time
+  conditional-GET warm-up on the first run after upgrading.
+
 ## [2.3.0] - 2026-12-13
 
 ### Added
