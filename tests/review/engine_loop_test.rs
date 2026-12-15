@@ -26,6 +26,12 @@ use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
 
 fn run_command(cmd: &mut Command) {
+    // T-m3: ambient gitconfig must not leak into fixture repos.
+    cmd.env_remove("GIT_CONFIG_GLOBAL")
+        .env_remove("GIT_CONFIG_SYSTEM")
+        .env_remove("GIT_CONFIG_COUNT")
+        .env_remove("GIT_CONFIG_KEY_0")
+        .env_remove("GIT_CONFIG_VALUE_0");
     let output = cmd.output().expect("spawn command");
     if !output.status.success() {
         panic!(
@@ -45,6 +51,8 @@ fn commit_all(dir: &Path, message: &str) -> String {
         "user.name=Test",
         "-c",
         "user.email=t@t",
+        "-c",
+        "commit.gpgsign=false",
         "commit",
         "-q",
         "-m",
@@ -246,6 +254,11 @@ async fn tool_round_then_findings_completes_clean() {
 
     // The tool result fed back is labelled untrusted.
     let requests = client.requests.lock().expect("lock");
+    assert_eq!(
+        requests.len(),
+        2,
+        "exactly one tool round + one findings round"
+    );
     let second = &requests[1];
     let tool_text = second
         .messages
@@ -320,6 +333,23 @@ async fn call_budget_exhaustion_degrades_with_incomplete_summary() {
     );
     assert_eq!(result.meta.tool_calls, 1, "second call never executed");
     assert_eq!(review.findings.len(), 1, "final-pass finding kept");
+    // Spec M3: the unexecuted c2 is answered with a synthetic
+    // budget-error tool message before the forced-final call,
+    // so strict providers never see dangling tool_calls.
+    let requests = client.requests.lock().expect("lock");
+    let final_req = requests.last().expect("final request");
+    assert_eq!(final_req.tool_choice.as_deref(), Some("none"));
+    let answers: Vec<(&str, &str)> = final_req
+        .messages
+        .iter()
+        .filter_map(|m| Some((m.tool_call_id.as_deref()?, m.content.as_deref()?)))
+        .collect();
+    assert!(
+        answers
+            .iter()
+            .any(|(id, c)| *id == "c2" && c.contains("budget exhausted")),
+        "stranded call answered synthetically: {answers:?}"
+    );
 }
 
 #[tokio::test]
@@ -368,6 +398,12 @@ async fn past_deadline_degrades_without_calling() {
         "summary: {}",
         review.summary
     );
+    assert!(review.findings.is_empty(), "past-deadline degrades empty");
+    assert_eq!(
+        format!("{:?}", review.verdict),
+        "Pass",
+        "B9 degrade derives Pass"
+    );
     assert_eq!(
         client.requests.lock().expect("lock").len(),
         0,
@@ -390,4 +426,310 @@ async fn pre_cancelled_token_aborts() {
         .await
         .expect_err("cancelled run errors");
     assert!(matches!(err, CaduceusError::Cancelled), "err: {err:?}");
+}
+
+// ---------------------------------------------------------------------------
+// Gate-hardening additions (tests track T-M3/T-M7, spec M3): stranded
+// tool-call answering, final-call degrade, repair lifecycle, echo
+// fidelity, mid-loop cancel, and budget-constant pins.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn default_budget_constants_match_spec() {
+    use caduceus::review::engine::r#loop::{MAX_CALLS, MAX_ROUNDS, MAX_TOOL_BYTES};
+    assert_eq!(MAX_ROUNDS, 12);
+    assert_eq!(MAX_CALLS, 40);
+    assert_eq!(MAX_TOOL_BYTES, 1024 * 1024);
+}
+
+#[tokio::test]
+async fn unknown_tool_recovers_as_per_call_error() {
+    let root = tempdir("loop-unknown-tool");
+    let h = harness(&root).await;
+    let prep = prep_for(&h).await;
+    let client = FakeClient::new(vec![
+        tool_response("c1", "delete_everything", "{}"),
+        json_response(r#"{"findings":[]}"#),
+    ]);
+    let result = run_engine(
+        &client,
+        &prep,
+        &h.tools,
+        &inputs(&h.cfg, LoopBudgets::default()),
+    )
+    .await
+    .expect("unknown tool does not fail the run");
+    let review = result.review.expect("review");
+    assert!(review.findings.is_empty());
+    assert!(
+        !review.summary.contains("Incomplete review"),
+        "clean completion: {}",
+        review.summary
+    );
+    let requests = client.requests.lock().expect("lock");
+    let err_text = requests[1]
+        .messages
+        .iter()
+        .filter_map(|m| m.content.as_deref())
+        .find(|c| c.contains("unknown tool"))
+        .expect("unknown-tool error fed back");
+    assert!(err_text.contains("delete_everything"), "{err_text}");
+}
+
+#[tokio::test]
+async fn tool_bytes_exhaustion_keeps_final_findings() {
+    let root = tempdir("loop-tool-bytes");
+    let h = harness(&root).await;
+    let prep = prep_for(&h).await;
+    let client = FakeClient::new(vec![
+        tool_response("c1", "read_file", r#"{"path":"src/main.rs"}"#),
+        json_response(FINDING_JSON),
+    ]);
+    let budgets = LoopBudgets {
+        max_tool_bytes: 10,
+        ..LoopBudgets::default()
+    };
+    let result = run_engine(&client, &prep, &h.tools, &inputs(&h.cfg, budgets))
+        .await
+        .expect("byte exhaustion degrades with final findings");
+    let review = result.review.expect("review");
+    assert!(
+        review.summary.contains("Incomplete review"),
+        "{:?}",
+        review.summary
+    );
+    assert_eq!(review.findings.len(), 1, "final-pass finding kept");
+    assert_eq!(result.meta.tool_calls, 1);
+}
+
+#[tokio::test]
+async fn assistant_echo_preserves_extra_ids_order_and_round_shape() {
+    let root = tempdir("loop-echo");
+    let h = harness(&root).await;
+    let prep = prep_for(&h).await;
+    let mut resp = tool_response("c1", "read_file", r#"{"path":"src/main.rs"}"#);
+    resp.tool_calls.push(ToolCall {
+        id: "c2".to_string(),
+        name: "list_files".to_string(),
+        arguments: r#"{"prefix":"src"}"#.to_string(),
+    });
+    resp.raw_message = Some(serde_json::json!({
+        "role": "assistant",
+        "content": null,
+        "thinking_blocks": [{"type": "thinking", "thinking": "plan"}],
+    }));
+    let client = FakeClient::new(vec![resp, json_response(r#"{"findings":[]}"#)]);
+    let result = run_engine(
+        &client,
+        &prep,
+        &h.tools,
+        &inputs(&h.cfg, LoopBudgets::default()),
+    )
+    .await
+    .expect("loop completes");
+    assert_eq!(result.meta.tool_calls, 2, "both parallel calls executed");
+    let requests = client.requests.lock().expect("lock");
+    assert_eq!(requests.len(), 2, "tool round + findings round");
+    assert_eq!(
+        requests[0].tool_choice.as_deref(),
+        Some("auto"),
+        "tool rounds set tool_choice"
+    );
+    assert_eq!(
+        requests[0].reasoning_effort,
+        Some(caduceus::llm::types::ReasoningEffort::Low),
+        "D14 tool-round reasoning"
+    );
+    let second = &requests[1];
+    let assistant = second
+        .messages
+        .iter()
+        .find(|m| m.tool_calls.is_some())
+        .expect("assistant echo present");
+    assert!(
+        assistant.extra.get("thinking_blocks").is_some(),
+        "provider extra preserved verbatim: {:?}",
+        assistant.extra
+    );
+    let tool_ids: Vec<&str> = second
+        .messages
+        .iter()
+        .filter_map(|m| m.tool_call_id.as_deref())
+        .collect();
+    assert_eq!(tool_ids, vec!["c1", "c2"], "parallel results in call order");
+}
+
+struct CancellingClient {
+    token: CancellationToken,
+    response: ChatResponse,
+    calls: Mutex<u32>,
+}
+
+impl ChatClient for CancellingClient {
+    fn complete(
+        &self,
+        _request: ChatRequest,
+        _cancel: Option<CancellationToken>,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = CaduceusResult<ChatResponse>> + Send + '_>,
+    > {
+        *self.calls.lock().expect("lock") += 1;
+        self.token.cancel();
+        let response = self.response.clone();
+        Box::pin(async move { Ok(response) })
+    }
+}
+
+#[tokio::test]
+async fn mid_loop_cancel_aborts_between_calls() {
+    let root = tempdir("loop-mid-cancel");
+    let h = harness(&root).await;
+    let prep = prep_for(&h).await;
+    let token = CancellationToken::new();
+    let client = CancellingClient {
+        token: token.clone(),
+        response: tool_response("c1", "read_file", r#"{"path":"src/main.rs"}"#),
+        calls: Mutex::new(0),
+    };
+    let mut inp = inputs(&h.cfg, LoopBudgets::default());
+    inp.cancel = Some(token);
+    let err = run_engine(&client, &prep, &h.tools, &inp)
+        .await
+        .expect_err("mid-loop cancel aborts");
+    assert!(matches!(err, CaduceusError::Cancelled), "err: {err:?}");
+    assert_eq!(*client.calls.lock().expect("lock"), 1);
+}
+
+#[tokio::test]
+async fn within_budget_garbage_repairs_once_then_degrades() {
+    let root = tempdir("loop-garbage");
+    let h = harness(&root).await;
+    let prep = prep_for(&h).await;
+    let client = FakeClient::new(vec![
+        json_response("garbage one"),
+        json_response("garbage two"),
+        json_response("garbage three"),
+    ]);
+    let result = run_engine(
+        &client,
+        &prep,
+        &h.tools,
+        &inputs(&h.cfg, LoopBudgets::default()),
+    )
+    .await
+    .expect("garbage degrades to incomplete, never hard-aborts (B9)");
+    let review = result.review.expect("review");
+    assert!(review.findings.is_empty());
+    assert!(
+        review.summary.contains("Incomplete review"),
+        "summary: {}",
+        review.summary
+    );
+    let requests = client.requests.lock().expect("lock");
+    assert_eq!(requests.len(), 3, "round, repair round, forced final");
+    // The failed assistant reply is echoed before the repair note.
+    let second = &requests[1];
+    assert!(
+        second
+            .messages
+            .iter()
+            .filter_map(|m| m.content.as_deref())
+            .any(|c| c == "garbage one"),
+        "failed reply echoed verbatim"
+    );
+    assert!(
+        second
+            .messages
+            .iter()
+            .filter_map(|m| m.content.as_deref())
+            .any(|c| c.contains("could not be used")),
+        "repair note follows the echo"
+    );
+}
+
+#[tokio::test]
+async fn forced_final_decode_failure_degrades_empty_pass() {
+    let root = tempdir("loop-final-garbage");
+    let h = harness(&root).await;
+    let prep = prep_for(&h).await;
+    let client = FakeClient::new(vec![
+        tool_response("c1", "read_file", r#"{"path":"src/main.rs"}"#),
+        json_response("not a findings document"),
+    ]);
+    let budgets = LoopBudgets {
+        max_rounds: 1,
+        ..LoopBudgets::default()
+    };
+    let result = run_engine(&client, &prep, &h.tools, &inputs(&h.cfg, budgets))
+        .await
+        .expect("final decode failure degrades, never aborts");
+    let review = result.review.expect("review");
+    assert!(review.findings.is_empty());
+    assert_eq!(format!("{:?}", review.verdict), "Pass");
+    assert!(
+        review.summary.contains("Incomplete review"),
+        "summary: {}",
+        review.summary
+    );
+    assert!(
+        review.summary.contains("Provisional: no verifier yet"),
+        "T-m1 provisional on degraded loop summary: {}",
+        review.summary
+    );
+    assert_eq!(result.meta.tool_calls, 1);
+}
+
+struct FailAfterClient {
+    first: ChatResponse,
+    calls: Mutex<u32>,
+}
+
+impl ChatClient for FailAfterClient {
+    fn complete(
+        &self,
+        _request: ChatRequest,
+        _cancel: Option<CancellationToken>,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = CaduceusResult<ChatResponse>> + Send + '_>,
+    > {
+        let mut calls = self.calls.lock().expect("lock");
+        *calls += 1;
+        if *calls == 1 {
+            let first = self.first.clone();
+            Box::pin(async move { Ok(first) })
+        } else {
+            Box::pin(async move {
+                Err(CaduceusError::LlmApi {
+                    status: 503,
+                    message: "gateway down".to_string(),
+                })
+            })
+        }
+    }
+}
+
+#[tokio::test]
+async fn final_call_transport_failure_degrades_not_aborts() {
+    let root = tempdir("loop-final-transport");
+    let h = harness(&root).await;
+    let prep = prep_for(&h).await;
+    let client = FailAfterClient {
+        first: tool_response("c1", "read_file", r#"{"path":"src/main.rs"}"#),
+        calls: Mutex::new(0),
+    };
+    let budgets = LoopBudgets {
+        max_rounds: 1,
+        ..LoopBudgets::default()
+    };
+    let result = run_engine(&client, &prep, &h.tools, &inputs(&h.cfg, budgets))
+        .await
+        .expect("final transport failure degrades (spec M3)");
+    let review = result.review.expect("review");
+    assert!(review.findings.is_empty());
+    assert!(
+        review.summary.contains("Incomplete review"),
+        "summary: {}",
+        review.summary
+    );
+    assert_eq!(result.meta.tool_calls, 1);
 }

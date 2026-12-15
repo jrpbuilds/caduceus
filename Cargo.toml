@@ -104,6 +104,14 @@ name = "mirror_engine_test"
 path = "tests/repo/mirror_engine_test.rs"
 
 [[test]]
+name = "git_runner_capped_test"
+path = "tests/worktree/git_runner_capped_test.rs"
+
+[[test]]
+name = "engine_eval_test"
+path = "tests/review/engine_eval_test.rs"
+
+[[test]]
 name = "engine_prep_test"
 path = "tests/review/engine_prep_test.rs"
 

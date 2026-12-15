@@ -202,7 +202,8 @@ fn two_credentials_one_line_both_redacted() {
                 ev.snippet
             );
         }
-        assert!(!f.title.contains("aaaaaaaa1") && !f.body.contains("bbbbbbbb2"));
+        assert!(!f.title.contains("aaaaaaaa1") && !f.title.contains("bbbbbbbb2"));
+        assert!(!f.body.contains("aaaaaaaa1") && !f.body.contains("bbbbbbbb2"));
     }
 }
 
@@ -274,4 +275,65 @@ fn budget_exhaustion_reports_unreached_files() {
     let report = run_static(&bundle);
     assert_eq!(report.files_scanned, 2, "a entered fully, b partially");
     assert_eq!(report.files_over_budget, 1, "c never entered");
+}
+
+/// Security B1 / spec B1 (static half): a line carrying two
+/// DIFFERENT credential shapes fires both rules; each finding's
+/// snippet must redact BOTH shapes, not only its own rule's.
+#[test]
+fn cross_rule_line_redacts_both_shapes_in_every_snippet() {
+    let bundle = bundle_with(
+        "src/config.rs",
+        vec![(
+            5,
+            r#"let password = "hunter2hunter2", let k = "AKIAIOSFODNN7EXAMPLE";"#,
+        )],
+    );
+    let report = run_static(&bundle);
+    assert!(
+        report.findings.len() >= 2,
+        "both credential rules fire: {:?}",
+        report
+            .findings
+            .iter()
+            .map(|f| &f.source_finder)
+            .collect::<Vec<_>>()
+    );
+    for f in &report.findings {
+        for ev in &f.evidence {
+            assert!(
+                !ev.snippet.contains("AKIAIOSFODNN7EXAMPLE"),
+                "cloud shape leaked via {}: {}",
+                f.source_finder,
+                ev.snippet
+            );
+            assert!(
+                !ev.snippet.contains("hunter2hunter2"),
+                "assignment shape leaked via {}: {}",
+                f.source_finder,
+                ev.snippet
+            );
+        }
+    }
+}
+
+/// Security B1 (non-redact rule): a merge-conflict marker line
+/// with a trailing credential must not publish the credential.
+#[test]
+fn merge_marker_line_with_trailing_credential_redacts_it() {
+    let bundle = bundle_with(
+        "src/config.rs",
+        vec![(2, r#"<<<<<<< HEAD let k = "AKIAIOSFODNN7EXAMPLE""#)],
+    );
+    let report = run_static(&bundle);
+    assert!(!report.findings.is_empty(), "marker rule fires");
+    for f in &report.findings {
+        for ev in &f.evidence {
+            assert!(
+                !ev.snippet.contains("AKIAIOSFODNN7EXAMPLE"),
+                "credential leaked via marker snippet: {}",
+                ev.snippet
+            );
+        }
+    }
 }

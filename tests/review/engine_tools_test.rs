@@ -13,6 +13,12 @@ use std::path::Path;
 use std::process::Command;
 
 fn run_command(cmd: &mut Command) {
+    // T-m3: ambient gitconfig must not leak into fixture repos.
+    cmd.env_remove("GIT_CONFIG_GLOBAL")
+        .env_remove("GIT_CONFIG_SYSTEM")
+        .env_remove("GIT_CONFIG_COUNT")
+        .env_remove("GIT_CONFIG_KEY_0")
+        .env_remove("GIT_CONFIG_VALUE_0");
     let output = cmd.output().expect("spawn command");
     if !output.status.success() {
         panic!(
@@ -32,6 +38,8 @@ fn commit_all(dir: &Path, message: &str) -> String {
         "user.name=Test",
         "-c",
         "user.email=t@t",
+        "-c",
+        "commit.gpgsign=false",
         "commit",
         "-q",
         "-m",
@@ -81,7 +89,7 @@ fn init_remote(root: &Path) -> (std::path::PathBuf, String, String) {
     (remote, base, head)
 }
 
-async fn setup_tools(root: &Path) -> (RepoTools, String, String) {
+async fn setup_tools_full(root: &Path) -> (RepoTools, BareMirror, GitRunner, String, String) {
     let (remote, base, head) = init_remote(root);
     let remote_url = format!("file://{}", remote.display());
     let mut cfg = Config::test_defaults(root);
@@ -99,9 +107,14 @@ async fn setup_tools(root: &Path) -> (RepoTools, String, String) {
     .await
     .expect("ensure mirror");
     mirror.fetch_sha(&runner, &head).await.expect("fetch head");
-    let tools = RepoTools::new(mirror, runner, &base, &head)
+    let tools = RepoTools::new(mirror.clone(), runner.clone(), &base, &head)
         .await
         .expect("repo tools");
+    (tools, mirror, runner, base, head)
+}
+
+async fn setup_tools(root: &Path) -> (RepoTools, String, String) {
+    let (tools, _mirror, _runner, base, head) = setup_tools_full(root).await;
     (tools, base, head)
 }
 
@@ -231,7 +244,7 @@ async fn search_finds_hits_and_never_returns_secret_files() {
 }
 
 #[tokio::test]
-async fn file_diff_shows_added_lines_and_empty_for_unchanged() {
+async fn file_diff_shows_added_lines_and_denies_secrets() {
     let root = tempdir("tools-diff");
     let (tools, _base, _head) = setup_tools(&root).await;
 
@@ -256,6 +269,27 @@ async fn file_diff_shows_added_lines_and_empty_for_unchanged() {
         .file_diff(".env")
         .await
         .expect_err("secret diff must be denied");
+}
+
+/// T-M6: a genuinely unchanged file (diff head..head) yields the
+/// explicit no-diff marker, not empty text.
+#[tokio::test]
+async fn file_diff_unchanged_file_reports_no_diff() {
+    let root = tempdir("tools-diff-unchanged");
+    let (_tools, mirror, runner, _base, head) = setup_tools_full(&root).await;
+    let same = RepoTools::new(mirror, runner, &head, &head)
+        .await
+        .expect("head..head tools");
+    let diff = same
+        .file_diff("src/main.rs")
+        .await
+        .expect("unchanged diff resolves");
+    assert!(
+        diff.text.contains("[no diff for src/main.rs"),
+        "unchanged marker: {}",
+        diff.text
+    );
+    assert!(!diff.truncated);
 }
 
 #[tokio::test]
@@ -301,4 +335,89 @@ async fn read_lines_rejects_secret_and_bad_ranges() {
     assert!(tools.read_lines("src/main.rs", 0, 1).await.is_err());
     assert!(tools.read_lines("src/main.rs", 3, 2).await.is_err());
     assert!(tools.read_lines("../outside.rs", 1, 1).await.is_err());
+}
+
+/// Security B2: a file renamed FROM a secret path is denied by
+/// every content tool, not only `file_diff` — its bytes are
+/// secret bytes under a clean name.
+#[tokio::test]
+async fn renamed_from_secret_is_denied_by_all_content_tools() {
+    let root = tempdir("tools-renamed-secret");
+    let work = root.join("work");
+    std::fs::create_dir_all(work.join("src")).expect("mkdir src");
+    run_command(
+        Command::new("git")
+            .current_dir(&work)
+            .args(["init", "-q", "-b", "main"]),
+    );
+    let env_body: String = (0..20)
+        .map(|i| format!("KEY_{i}=canaryvalue{i:02}\n"))
+        .collect();
+    std::fs::write(work.join(".env"), &env_body).expect("write env");
+    std::fs::write(work.join("src/main.rs"), "fn main() {}\n").expect("write main");
+    let base = commit_all(&work, "base");
+    run_command(
+        Command::new("git")
+            .current_dir(&work)
+            .args(["mv", ".env", "visible.txt"]),
+    );
+    let mut tweaked = env_body.clone();
+    tweaked.push_str("EXTRA=canaryvalue99\n");
+    std::fs::write(work.join("visible.txt"), &tweaked).expect("tweak renamed");
+    let head = commit_all(&work, "head");
+
+    let remote = root.join("remote.git");
+    run_command(Command::new("git").args([
+        "clone",
+        "--bare",
+        "-q",
+        &work.to_string_lossy(),
+        &remote.to_string_lossy(),
+    ]));
+    let remote_url = format!("file://{}", remote.display());
+    let mut cfg = Config::test_defaults(&root);
+    cfg.repo_storage_root = root.join("repos");
+    cfg.git_timeout_seconds = 30;
+    let runner = GitRunner::new(&cfg);
+    let mirror = BareMirror::ensure(
+        &runner,
+        &cfg,
+        "test-owner",
+        "test-repo",
+        &remote_url,
+        "main",
+    )
+    .await
+    .expect("ensure mirror");
+    mirror.fetch_sha(&runner, &head).await.expect("fetch head");
+    let tools = RepoTools::new(mirror, runner, &base, &head)
+        .await
+        .expect("repo tools (deny-set construction must succeed here)");
+
+    let err = tools
+        .read_file("visible.txt")
+        .await
+        .expect_err("renamed-from-secret read_file must deny");
+    assert!(err.to_string().contains("renamed from a secret"), "{err}");
+    assert!(tools.read_lines("visible.txt", 1, 1).await.is_err());
+    assert!(tools.file_diff("visible.txt").await.is_err());
+
+    let hits = tools.search("canaryvalue").await.expect("search runs");
+    assert!(
+        !hits.text.contains("visible.txt"),
+        "search must not surface the renamed secret: {}",
+        hits.text
+    );
+    assert!(
+        !hits.text.contains("canaryvalue99"),
+        "renamed bytes must not leak via search: {}",
+        hits.text
+    );
+
+    let listing = tools.list_files(None).expect("list runs");
+    assert!(
+        !listing.text.contains("visible.txt"),
+        "renamed secret must not be listed: {}",
+        listing.text
+    );
 }

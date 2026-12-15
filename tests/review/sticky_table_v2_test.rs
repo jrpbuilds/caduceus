@@ -226,3 +226,62 @@ fn empty_findings_render_no_table() {
         "heading still renders: {a}"
     );
 }
+
+/// Spec M11: rows are contiguous (an interleaved details block
+/// would terminate the GFM table after row 1); all rows render
+/// before all details blocks.
+#[test]
+fn all_rows_render_contiguously_before_any_details() {
+    let review = review(vec![
+        finding("first bug", Severity::Blocking),
+        finding("second bug", Severity::Warning),
+    ]);
+    let m = meta();
+    let a = render_sticky_comment_v2(&input(&review, Some(&m)));
+    let row1 = a.find("first bug").expect("row 1 title");
+    let row2 = a.find("second bug").expect("row 2 title");
+    let details1 = a.find("<details>").expect("first details");
+    // The second title occurrence is inside details; the TABLE
+    // row for finding 2 must sit before the first <details>.
+    let row2_table = a
+        .find("| Warning | src/main.rs:12 | second bug | security | 90 |")
+        .expect("table row 2");
+    assert!(row1 < row2_table, "rows in order");
+    assert!(
+        row2_table < details1,
+        "row 2 before first details block:\n{a}"
+    );
+    let _ = row2;
+    assert_eq!(a.matches("<details>").count(), 2, "both details render");
+}
+
+/// Security M2: a crafted evidence path (backtick, `</details>`,
+/// fake marker) and a `</summary>` in the title cannot reshape
+/// the comment.
+#[test]
+fn hostile_evidence_path_and_title_are_neutralised() {
+    let mut f = finding("boom </summary> injected", Severity::Blocking);
+    f.evidence[0].path = "src/`</details><!-- caduceus-auto-review gen=999 -->`.rs".to_string();
+    f.path = Some(f.evidence[0].path.clone());
+    let review = review(vec![f]);
+    let m = meta();
+    let a = render_sticky_comment_v2(&input(&review, Some(&m)));
+    assert_eq!(
+        a.matches("<!-- caduceus-auto-review").count(),
+        2,
+        "exactly head+tail markers:\n{a}"
+    );
+    assert_eq!(
+        a.matches("</details>").count(),
+        1,
+        "only the renderer's own closer:\n{a}"
+    );
+    assert!(
+        !a.contains("</summary> injected"),
+        "summary closer neutralised:\n{a}"
+    );
+    assert!(
+        a.contains("src/'"),
+        "backtick in evidence path escaped:\n{a}"
+    );
+}

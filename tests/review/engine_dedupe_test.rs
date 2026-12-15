@@ -378,3 +378,74 @@ fn run_cap_applies_after_severity_sort() {
         "blocking sorts first and survives the cap"
     );
 }
+
+/// T-M5: permutation invariance beyond reversal — every
+/// rotation and the deterministic even/odd shuffle of the same
+/// set must dedupe to byte-identical output.
+#[test]
+fn rotations_and_shuffles_yield_identical_output() {
+    let base = vec![
+        finding(
+            "f_1",
+            Severity::Blocking,
+            Category::Security,
+            90,
+            "one",
+            Some("src/z.rs"),
+            Some(3),
+            "core",
+        ),
+        finding(
+            "f_2",
+            Severity::Warning,
+            Category::Tests,
+            70,
+            "two",
+            Some("src/a.rs"),
+            Some(9),
+            "core",
+        ),
+        finding(
+            "f_3",
+            Severity::Suggestion,
+            Category::Docs,
+            60,
+            "three",
+            Some("src/a.rs"),
+            Some(90),
+            "core",
+        ),
+        finding(
+            "f_4",
+            Severity::Warning,
+            Category::Security,
+            85,
+            "four",
+            Some("src/z.rs"),
+            Some(50),
+            "static:core/cloud-credential",
+        ),
+        finding(
+            "f_5",
+            Severity::Blocking,
+            Category::Correctness,
+            88,
+            "five",
+            Some("src/m.rs"),
+            Some(20),
+            "core",
+        ),
+    ];
+    let want = dedupe_findings(base.clone());
+    for shift in 1..base.len() {
+        let mut rotated = base.clone();
+        rotated.rotate_left(shift);
+        assert_eq!(dedupe_findings(rotated), want, "rotation by {shift}");
+    }
+    let mut evens_odds: Vec<FindingV2> = base.iter().step_by(2).cloned().collect();
+    evens_odds.extend(base.iter().skip(1).step_by(2).cloned());
+    let mut reversed_evens = evens_odds.clone();
+    reversed_evens.reverse();
+    assert_eq!(dedupe_findings(evens_odds), want, "even/odd shuffle");
+    assert_eq!(dedupe_findings(reversed_evens), want, "reversed shuffle");
+}

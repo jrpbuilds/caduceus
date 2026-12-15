@@ -13,6 +13,12 @@ use std::path::Path;
 use std::process::Command;
 
 fn run_command(cmd: &mut Command) {
+    // T-m3: ambient gitconfig must not leak into fixture repos.
+    cmd.env_remove("GIT_CONFIG_GLOBAL")
+        .env_remove("GIT_CONFIG_SYSTEM")
+        .env_remove("GIT_CONFIG_COUNT")
+        .env_remove("GIT_CONFIG_KEY_0")
+        .env_remove("GIT_CONFIG_VALUE_0");
     let output = cmd.output().expect("spawn command");
     if !output.status.success() {
         panic!(
@@ -51,6 +57,8 @@ fn commit_all(dir: &Path, message: &str) -> String {
         "user.name=Test",
         "-c",
         "user.email=t@t",
+        "-c",
+        "commit.gpgsign=false",
         "commit",
         "-q",
         "-m",

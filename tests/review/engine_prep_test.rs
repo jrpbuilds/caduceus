@@ -102,6 +102,12 @@ fn added_lines_handle_multiple_hunks_and_empty_additions() {
 }
 
 fn run_command(cmd: &mut std::process::Command) {
+    // T-m3: ambient gitconfig must not leak into fixture repos.
+    cmd.env_remove("GIT_CONFIG_GLOBAL")
+        .env_remove("GIT_CONFIG_SYSTEM")
+        .env_remove("GIT_CONFIG_COUNT")
+        .env_remove("GIT_CONFIG_KEY_0")
+        .env_remove("GIT_CONFIG_VALUE_0");
     let output = cmd.output().expect("spawn command");
     if !output.status.success() {
         panic!(
@@ -125,6 +131,8 @@ fn commit_all(dir: &std::path::Path, message: &str) -> String {
         "user.name=Test",
         "-c",
         "user.email=t@t",
+        "-c",
+        "commit.gpgsign=false",
         "commit",
         "-q",
         "-m",
@@ -612,5 +620,313 @@ async fn build_prep_rename_from_secret_and_reason_order() {
     assert!(
         bundle.changed_files.iter().any(|f| f.path == "gen.rs"),
         "marker removal must not skip gen.rs: skipped={skipped:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Gate-hardening additions (tests track T-B3/P3a, security S-M3/S-m6,
+// spec M8/A15): serialized-bundle leakage scan, strict loader pin,
+// placeholder survival, deleted/mode-only handling, manifest cap.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn secret_paths_are_case_insensitive() {
+    assert!(is_secret_path(".ENV"));
+    assert!(is_secret_path("app/.Env.Local"));
+    assert!(is_secret_path("app/.ENVRC"));
+    assert!(!is_secret_path("app/.ENV.EXAMPLE"));
+    assert!(!is_secret_path("src/environment.ts"));
+}
+
+fn load_strict(json: &str) -> Result<PrepBundle, String> {
+    // P3a harness discipline: the live PrepBundle type is
+    // lenient (forward-compatible snapshots); the eval loader
+    // must reject unknown top-level keys so a smuggled
+    // `expected` block can never ride a bundle into scoring.
+    let value: serde_json::Value = serde_json::from_str(json).map_err(|e| e.to_string())?;
+    let obj = value.as_object().ok_or("top level must be an object")?;
+    const ALLOWED: &[&str] = &[
+        "schema_version",
+        "target",
+        "pr_title",
+        "pr_body",
+        "discussion",
+        "changed_files",
+        "skipped_files",
+        "prior_findings",
+    ];
+    for key in obj.keys() {
+        if !ALLOWED.contains(&key.as_str()) {
+            return Err(format!("unknown top-level key: {key}"));
+        }
+    }
+    serde_json::from_value(value).map_err(|e| e.to_string())
+}
+
+#[tokio::test]
+async fn serialized_bundle_never_carries_secret_bytes_and_placeholder_survives() {
+    use caduceus::config::Config;
+    use caduceus::repo::mirror::BareMirror;
+    use caduceus::review::engine::prep::build_prep;
+    use caduceus::review::engine::static_analysis::run_static;
+    use caduceus::worktree::GitRunner;
+
+    let root = tempdir("prep-p3a");
+    let work = root.join("work");
+    std::fs::create_dir_all(work.join("src")).expect("mkdir");
+    run_command(
+        std::process::Command::new("git")
+            .current_dir(&work)
+            .args(["init", "-q", "-b", "main"]),
+    );
+    std::fs::write(work.join("main.txt"), "alpha\n").expect("main base");
+    std::fs::write(work.join(".env.example"), "EXAMPLE_NOT_A_SECRET=\n").expect("example base");
+    std::fs::write(work.join("src/code.rs"), "fn f() {}\n").expect("code base");
+    let base = commit_all(&work, "base");
+    std::fs::write(work.join("main.txt"), "alpha\ngamma\n").expect("main head");
+    std::fs::write(work.join(".env"), "API_KEY=supersecret-canary\n").expect("env head");
+    std::fs::write(
+        work.join(".env.example"),
+        "EXAMPLE_NOT_A_SECRET=placeholder\n",
+    )
+    .expect("example head");
+    std::fs::write(
+        work.join("src/code.rs"),
+        "fn f() {}\nconst PLACEHOLDER: &str = \"EXAMPLE_NOT_A_SECRET\";\n",
+    )
+    .expect("code head");
+    let head = commit_all(&work, "head");
+
+    let remote = root.join("remote.git");
+    run_command(std::process::Command::new("git").args([
+        "clone",
+        "--bare",
+        "-q",
+        &work.to_string_lossy(),
+        &remote.to_string_lossy(),
+    ]));
+    let mut cfg = Config::test_defaults(&root);
+    cfg.repo_storage_root = root.join("repos");
+    cfg.git_timeout_seconds = 30;
+    let runner = GitRunner::new(&cfg);
+    let remote_url = format!("file://{}", remote.display());
+    let mirror = BareMirror::ensure(
+        &runner,
+        &cfg,
+        "test-owner",
+        "test-repo",
+        &remote_url,
+        "main",
+    )
+    .await
+    .expect("ensure mirror");
+    mirror.fetch_sha(&runner, &head).await.expect("fetch head");
+    let review_target = ReviewTarget {
+        repository: RepositoryId {
+            owner: "test-owner".to_string(),
+            repo: "test-repo".to_string(),
+        },
+        pull_request: 7,
+        head_sha: head.clone(),
+        base_sha: base.clone(),
+        base_ref: "main".to_string(),
+        merge_base: base.clone(),
+    };
+    let bundle = build_prep(
+        &mirror,
+        &runner,
+        &review_target,
+        caduceus::review::engine::prep::PrepInputs {
+            pr_title: "Title",
+            pr_body: "body",
+            discussion: "",
+            prior_findings: vec![],
+            cancel: None,
+        },
+    )
+    .await
+    .expect("build prep");
+
+    // P3a gate: no secret bytes anywhere in the serialized
+    // bundle, and no host filesystem paths either.
+    let serialized = serde_json::to_string(&bundle).expect("serialize bundle");
+    assert!(
+        !serialized.contains("supersecret-canary"),
+        "secret bytes leaked into serialized bundle"
+    );
+    assert!(
+        !serialized.contains(&root.to_string_lossy().to_string()),
+        "host path leaked into serialized bundle"
+    );
+
+    // Strict loader accepts the clean bundle, rejects a
+    // smuggled scoring key.
+    let loaded = load_strict(&serialized).expect("clean bundle loads strict");
+    assert_eq!(loaded, bundle);
+    let mut smuggled: serde_json::Value = serde_json::from_str(&serialized).expect("parse value");
+    smuggled["expected"] = serde_json::json!({"findings": []});
+    let smuggled_json = serde_json::to_string(&smuggled).expect("reserialize");
+    assert!(
+        load_strict(&smuggled_json).is_err(),
+        "smuggled `expected` key must be rejected"
+    );
+
+    // A15: the placeholder survives prep verbatim (it is not a
+    // credential) and no static finding quotes it.
+    let example = bundle
+        .changed_files
+        .iter()
+        .find(|f| f.path == ".env.example")
+        .expect(".env.example is included, not skipped");
+    assert!(example.diff.contains("EXAMPLE_NOT_A_SECRET"));
+    assert!(
+        bundle
+            .skipped_files
+            .iter()
+            .any(|s| s.path == ".env" && s.reason == SkipReason::SecretFile),
+        ".env skipped as secret: {:?}",
+        bundle.skipped_files
+    );
+    let report = run_static(&bundle);
+    for f in &report.findings {
+        for ev in &f.evidence {
+            assert!(
+                !ev.snippet.contains("EXAMPLE_NOT_A_SECRET"),
+                "placeholder quoted by static finding {}",
+                f.source_finder
+            );
+        }
+        assert!(!f.title.contains("EXAMPLE_NOT_A_SECRET"));
+        assert!(!f.body.contains("EXAMPLE_NOT_A_SECRET"));
+    }
+}
+
+#[tokio::test]
+async fn deleted_and_mode_only_files_carry_no_diff_text() {
+    use caduceus::config::Config;
+    use caduceus::repo::mirror::BareMirror;
+    use caduceus::review::engine::prep::build_prep;
+    use caduceus::worktree::GitRunner;
+
+    let root = tempdir("prep-deleted-mode");
+    let work = root.join("work");
+    std::fs::create_dir_all(&work).expect("mkdir");
+    run_command(
+        std::process::Command::new("git")
+            .current_dir(&work)
+            .args(["init", "-q", "-b", "main"]),
+    );
+    std::fs::write(work.join("gone.rs"), "bye\n").expect("gone base");
+    std::fs::write(work.join("script.sh"), "echo hi\n").expect("script base");
+    std::fs::write(work.join("main.rs"), "fn main() {}\n").expect("main base");
+    let base = commit_all(&work, "base");
+    std::fs::remove_file(work.join("gone.rs")).expect("delete gone");
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut perms = std::fs::metadata(work.join("script.sh"))
+            .expect("script meta")
+            .permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(work.join("script.sh"), perms).expect("chmod script");
+    }
+    std::fs::write(work.join("main.rs"), "fn main() { println!(\"x\"); }\n").expect("main head");
+    let head = commit_all(&work, "head");
+
+    let remote = root.join("remote.git");
+    run_command(std::process::Command::new("git").args([
+        "clone",
+        "--bare",
+        "-q",
+        &work.to_string_lossy(),
+        &remote.to_string_lossy(),
+    ]));
+    let mut cfg = Config::test_defaults(&root);
+    cfg.repo_storage_root = root.join("repos");
+    cfg.git_timeout_seconds = 30;
+    let runner = GitRunner::new(&cfg);
+    let remote_url = format!("file://{}", remote.display());
+    let mirror = BareMirror::ensure(
+        &runner,
+        &cfg,
+        "test-owner",
+        "test-repo",
+        &remote_url,
+        "main",
+    )
+    .await
+    .expect("ensure mirror");
+    mirror.fetch_sha(&runner, &head).await.expect("fetch head");
+    let review_target = ReviewTarget {
+        repository: RepositoryId {
+            owner: "test-owner".to_string(),
+            repo: "test-repo".to_string(),
+        },
+        pull_request: 7,
+        head_sha: head.clone(),
+        base_sha: base.clone(),
+        base_ref: "main".to_string(),
+        merge_base: base.clone(),
+    };
+    let bundle = build_prep(
+        &mirror,
+        &runner,
+        &review_target,
+        caduceus::review::engine::prep::PrepInputs {
+            pr_title: "Title",
+            pr_body: "",
+            discussion: "",
+            prior_findings: vec![],
+            cancel: None,
+        },
+    )
+    .await
+    .expect("build prep");
+
+    let gone = bundle
+        .changed_files
+        .iter()
+        .find(|f| f.path == "gone.rs")
+        .expect("deletion recorded as changed file");
+    assert_eq!(gone.status, 'D');
+    assert!(gone.diff.is_empty(), "deleted file carries no diff text");
+    assert!(gone.added_lines.is_empty());
+
+    let script = bundle
+        .changed_files
+        .iter()
+        .find(|f| f.path == "script.sh")
+        .expect("mode-only change recorded");
+    assert_eq!(script.status, 'M');
+    assert!(script.diff.is_empty(), "mode-only carries no diff text");
+}
+
+#[test]
+fn skip_manifest_is_byte_capped_with_omission_note() {
+    let bundle = PrepBundle {
+        schema_version: 1,
+        target: target(),
+        pr_title: String::new(),
+        pr_body: String::new(),
+        discussion: String::new(),
+        changed_files: vec![],
+        skipped_files: (0..5000)
+            .map(|i| SkippedFile {
+                path: format!("some/deeply/nested/path/file-{i:05}.rs"),
+                reason: SkipReason::TooManyFiles,
+                bytes: 0,
+            })
+            .collect(),
+        prior_findings: vec![],
+    };
+    let manifest = bundle.skip_manifest();
+    assert!(
+        manifest.len() <= caduceus::review::engine::prep::MAX_SKIP_MANIFEST_BYTES + 64,
+        "manifest capped: {} bytes",
+        manifest.len()
+    );
+    assert!(
+        manifest.contains("more skipped file(s) omitted"),
+        "omission note present: {}",
+        &manifest[manifest.len().saturating_sub(80)..]
     );
 }
