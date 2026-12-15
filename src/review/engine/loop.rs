@@ -26,7 +26,7 @@ use super::synth::truncate_bytes;
 use super::tools::{RepoTools, ToolResult};
 use crate::infra::error::{scrub, CaduceusError, CaduceusResult};
 use crate::llm::client::{redact_secret_value, ChatClient};
-use crate::llm::types::{ChatMessage, ChatRequest, ChatResponse, ToolCall};
+use crate::llm::types::{ChatMessage, ChatRequest, ChatResponse, ReasoningEffort, ToolCall};
 use crate::review::{TokenUsage, MAX_MODEL_NAME_BYTES};
 
 /// Round budget (model turns that may carry tool calls).
@@ -194,6 +194,9 @@ pub async fn run_finder_loop<C: ChatClient>(
         let mut request = ChatRequest::new(model, messages.clone());
         request.tools = RepoTools::tool_defs();
         request.tool_choice = Some("auto".to_string());
+        // D14: tool rounds send reasoning_effort=low until S2
+        // proves high + verbatim thinking_blocks replay.
+        request.reasoning_effort = Some(ReasoningEffort::Low);
         let response: ChatResponse = client.complete(request, inputs.cancel.clone()).await?;
         if !response.model.is_empty() {
             model_used = truncate_bytes(&response.model, MAX_MODEL_NAME_BYTES);
@@ -328,6 +331,8 @@ pub async fn run_finder_loop<C: ChatClient>(
     // Import here to keep the strict-schema builder next to its use.
     final_request.response_format = Some(super::finder::strict_response_format());
     final_request.tool_choice = Some("none".to_string());
+    // D14: the forced-final findings emission is single-shot.
+    final_request.reasoning_effort = Some(ReasoningEffort::High);
     let final_response: ChatResponse =
         match client.complete(final_request, inputs.cancel.clone()).await {
             Ok(response) => response,

@@ -25,7 +25,7 @@ use crate::github::client::voice::{check_voice_or_error, VoiceChannel};
 use crate::infra::config::Config;
 use crate::infra::error::{CaduceusError, CaduceusResult};
 use crate::llm::client::{redact_secret_value, ChatClient};
-use crate::llm::types::{ChatMessage, ChatRequest, ChatResponse, ResponseFormat};
+use crate::llm::types::{ChatMessage, ChatRequest, ChatResponse, ReasoningEffort, ResponseFormat};
 use crate::review::packs::CORE_PACK;
 use crate::review::{
     finding_fingerprint, Category, Evidence, FindingV2, Repro, ReproKind, Severity,
@@ -414,6 +414,8 @@ pub(crate) fn strict_response_format() -> ResponseFormat {
 fn finder_request(model: &str, messages: Vec<ChatMessage>) -> ChatRequest {
     let mut request = ChatRequest::new(model, messages);
     request.response_format = Some(strict_response_format());
+    // D14: single-shot finder sends reasoning_effort=high.
+    request.reasoning_effort = Some(ReasoningEffort::High);
     request
 }
 
