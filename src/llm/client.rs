@@ -90,10 +90,40 @@ fn clean_error_text(text: &str, secret: Option<&str>) -> String {
 /// Buffered chat client. The engine is generic over this trait;
 /// tests substitute scripted fakes implementing the same shape.
 pub trait ChatClient {
+    /// One buffered completion. `cancel` is an explicit
+    /// caller-owned token (M6): `Some` makes backoff sleeps and
+    /// between-attempt checks cancellable; the trait is
+    /// dyn-compatible so the daemon can hold `Arc<dyn ChatClient>`.
     fn complete(
         &self,
         request: ChatRequest,
-    ) -> impl std::future::Future<Output = CaduceusResult<ChatResponse>> + Send;
+        cancel: Option<CancellationToken>,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = CaduceusResult<ChatResponse>> + Send + '_>,
+    >;
+}
+
+/// Always-unavailable client for wiring seams (no base URL
+/// configured): every call fails as the terminal not-configured
+/// shape (`LlmApi` status 0) so classification routes Terminal.
+#[derive(Clone, Debug, Default)]
+pub struct UnavailableChatClient;
+
+impl ChatClient for UnavailableChatClient {
+    fn complete(
+        &self,
+        _request: ChatRequest,
+        _cancel: Option<CancellationToken>,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = CaduceusResult<ChatResponse>> + Send + '_>,
+    > {
+        Box::pin(async {
+            Err(CaduceusError::LlmApi {
+                status: 0,
+                message: "llm endpoint is not configured".to_string(),
+            })
+        })
+    }
 }
 
 /// Reqwest-backed [`ChatClient`] for OpenAI-compatible gateways.
@@ -229,6 +259,10 @@ impl ReqwestChatClient {
     fn effective_format(&self, model: &str, requested: &ResponseFormat) -> ResponseFormat {
         let level = self.ladder_level(model);
         match (requested, level) {
+            (ResponseFormat::JsonSchema { name, schema }, 0) => ResponseFormat::JsonSchema {
+                name: name.clone(),
+                schema: schema.clone(),
+            },
             (ResponseFormat::JsonSchemaStrict { name, schema }, 0) => {
                 ResponseFormat::JsonSchemaStrict {
                     name: name.clone(),
@@ -345,14 +379,13 @@ impl ReqwestChatClient {
                 ResponseFormat::JsonSchemaStrict { .. } | ResponseFormat::JsonSchema { .. },
             ) = requested_format
             {
-                let lowered = String::from_utf8_lossy(&error_body).to_lowercase();
-                if lowered.contains("response_format")
-                    || lowered.contains("json_schema")
-                    || lowered.contains("strict")
-                {
-                    self.bump_ladder(&request.model);
-                    return Err(SendOutcome::Downgrade);
-                }
+                // Keyword-independent fallback (M3): any 400 to a
+                // schema-asking request walks the ladder once per
+                // rung (cached per model, so bounded); gateways
+                // whose 400 body never mentions response_format
+                // still get the downgrade.
+                self.bump_ladder(&request.model);
+                return Err(SendOutcome::Downgrade);
             }
         }
         let message = self.error_message(&error_body);
@@ -423,6 +456,8 @@ struct WireMessage {
     content: Option<String>,
     #[serde(default)]
     tool_calls: Option<Vec<ToolCall>>,
+    #[serde(flatten)]
+    extra: serde_json::Map<String, serde_json::Value>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -465,11 +500,32 @@ fn parse_wire_response(bytes: &[u8], secret: Option<&str>) -> Result<ChatRespons
         }),
         model: wire.model,
         finish_reason: choice.finish_reason,
+        raw_message: if choice.message.extra.is_empty() {
+            None
+        } else {
+            Some(serde_json::Value::Object(choice.message.extra))
+        },
     })
 }
 
 impl ChatClient for ReqwestChatClient {
-    async fn complete(&self, mut request: ChatRequest) -> CaduceusResult<ChatResponse> {
+    fn complete(
+        &self,
+        request: ChatRequest,
+        cancel: Option<CancellationToken>,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = CaduceusResult<ChatResponse>> + Send + '_>,
+    > {
+        Box::pin(self.complete_inner(request, cancel))
+    }
+}
+
+impl ReqwestChatClient {
+    async fn complete_inner(
+        &self,
+        mut request: ChatRequest,
+        cancel: Option<CancellationToken>,
+    ) -> CaduceusResult<ChatResponse> {
         // The ladder always maps the *caller's* requested format;
         // the effective format is recomputed per attempt so a
         // downgrade mid-loop is picked up immediately.
@@ -477,7 +533,7 @@ impl ChatClient for ReqwestChatClient {
         let mut retries_left = self.max_retries;
         let mut retry_index = 0usize;
         loop {
-            if let Some(token) = &request.cancel {
+            if let Some(token) = &cancel {
                 if token.is_cancelled() {
                     return Err(CaduceusError::Cancelled);
                 }
@@ -501,7 +557,7 @@ impl ChatClient for ReqwestChatClient {
                     retries_left -= 1;
                     let delay = self.backoff(retry_index, retry_after);
                     retry_index += 1;
-                    Self::sleep_or_cancelled(delay, &request.cancel).await?;
+                    Self::sleep_or_cancelled(delay, &cancel).await?;
                 }
                 Err(SendOutcome::Terminal(err)) => return Err(err),
             }

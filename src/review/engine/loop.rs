@@ -54,6 +54,20 @@ impl Default for LoopBudgets {
     }
 }
 
+fn assistant_message(response: &ChatResponse) -> ChatMessage {
+    match &response.raw_message {
+        Some(serde_json::Value::Object(map)) => {
+            let extra: serde_json::Map<String, serde_json::Value> = map
+                .iter()
+                .filter(|(k, _)| !matches!(k.as_str(), "role" | "content" | "tool_calls"))
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+            ChatMessage::assistant_tool_calls_with_extra(response.tool_calls.clone(), extra)
+        }
+        _ => ChatMessage::assistant_tool_calls(response.tool_calls.clone()),
+    }
+}
+
 fn invalid_args(call: &ToolCall, detail: &str) -> String {
     format!(
         "error: invalid arguments for {} ({}): arguments rejected",
@@ -147,8 +161,7 @@ pub async fn run_finder_loop<C: ChatClient>(
         }
         let mut request = ChatRequest::new(model, messages.clone());
         request.tools = RepoTools::tool_defs();
-        request.cancel = inputs.cancel.clone();
-        let response: ChatResponse = client.complete(request).await?;
+        let response: ChatResponse = client.complete(request, inputs.cancel.clone()).await?;
         if !response.model.is_empty() {
             model_used = response.model.clone();
         }
@@ -185,9 +198,7 @@ pub async fn run_finder_loop<C: ChatClient>(
             }
         }
 
-        messages.push(ChatMessage::assistant_tool_calls(
-            response.tool_calls.clone(),
-        ));
+        messages.push(assistant_message(&response));
         for call in &response.tool_calls {
             if cancelled(inputs) {
                 return Err(CaduceusError::Cancelled);
@@ -249,8 +260,9 @@ pub async fn run_finder_loop<C: ChatClient>(
     let mut final_request = ChatRequest::new(model, messages);
     // Import here to keep the strict-schema builder next to its use.
     final_request.response_format = Some(super::finder::strict_response_format());
-    final_request.cancel = inputs.cancel.clone();
-    let final_response: ChatResponse = client.complete(final_request).await?;
+    let final_response: ChatResponse = client
+        .complete(final_request, inputs.cancel.clone())
+        .await?;
     if !final_response.model.is_empty() {
         model_used = final_response.model.clone();
     }

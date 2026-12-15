@@ -551,9 +551,8 @@ pub async fn run_finder_single<C: ChatClient>(
     let mut model_used = model.to_string();
 
     for attempt in 0..2 {
-        let mut request = finder_request(model, messages.clone());
-        request.cancel = inputs.cancel.clone();
-        let response: ChatResponse = client.complete(request).await?;
+        let request = finder_request(model, messages.clone());
+        let response: ChatResponse = client.complete(request, inputs.cancel.clone()).await?;
         if !response.model.is_empty() {
             model_used = response.model.clone();
         }

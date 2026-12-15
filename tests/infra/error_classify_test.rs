@@ -143,3 +143,32 @@ fn terminal_predicates_match_existing_classes() {
         (false, false, true)
     );
 }
+
+/// M3: the LlmApi status -> class table. Deterministic faults
+/// are Terminal (no infinite infrastructure requeue); transient
+/// 5xx stays Infrastructure.
+#[test]
+fn llm_api_status_classification_table() {
+    for status in [0u16, 200, 301, 302, 400, 401, 402, 403, 404, 413, 422] {
+        let err = CaduceusError::LlmApi {
+            status,
+            message: "x".to_string(),
+        };
+        assert_eq!(
+            classify_error(&err),
+            FailureClass::Terminal,
+            "status {status} must be terminal"
+        );
+    }
+    for status in [408u16, 500, 502, 503, 504] {
+        let err = CaduceusError::LlmApi {
+            status,
+            message: "x".to_string(),
+        };
+        assert_eq!(
+            classify_error(&err),
+            FailureClass::Infrastructure,
+            "status {status} must stay infrastructure"
+        );
+    }
+}

@@ -94,7 +94,10 @@ async fn success_parses_content_usage_and_sends_safe_request_shape() {
         vec![ChatMessage::system("be precise"), ChatMessage::user("hi")],
     );
     request.reasoning_effort = Some(ReasoningEffort::Medium);
-    let response = client.complete(request).await.expect("complete succeeds");
+    let response = client
+        .complete(request, None)
+        .await
+        .expect("complete succeeds");
 
     assert_eq!(response.content.as_deref(), Some("hello from model"));
     assert_eq!(response.model, "test-model");
@@ -139,10 +142,10 @@ async fn tool_calls_accumulate_by_id_in_first_seen_order() {
 
     let client = client_for(&server);
     let response = client
-        .complete(ChatRequest::new(
-            "test-model",
-            vec![ChatMessage::user("look")],
-        ))
+        .complete(
+            ChatRequest::new("test-model", vec![ChatMessage::user("look")]),
+            None,
+        )
         .await
         .expect("complete succeeds");
     assert_eq!(response.tool_calls.len(), 2);
@@ -163,10 +166,10 @@ async fn unauthorized_is_terminal_no_retry_and_key_redacted() {
 
     let client = client_for(&server);
     let err = client
-        .complete(ChatRequest::new(
-            "test-model",
-            vec![ChatMessage::user("hi")],
-        ))
+        .complete(
+            ChatRequest::new("test-model", vec![ChatMessage::user("hi")]),
+            None,
+        )
         .await
         .expect_err("401 must fail");
     match &err {
@@ -202,10 +205,10 @@ async fn retryable_429_retries_then_succeeds() {
 
     let client = client_for(&server);
     let response = client
-        .complete(ChatRequest::new(
-            "test-model",
-            vec![ChatMessage::user("hi")],
-        ))
+        .complete(
+            ChatRequest::new("test-model", vec![ChatMessage::user("hi")]),
+            None,
+        )
         .await
         .expect("complete succeeds after retry");
     assert_eq!(response.content.as_deref(), Some("after retry"));
@@ -224,10 +227,10 @@ async fn retryable_503_exhausts_budget_with_status_preserved() {
 
     let client = client_for(&server).with_max_retries(2);
     let err = client
-        .complete(ChatRequest::new(
-            "test-model",
-            vec![ChatMessage::user("hi")],
-        ))
+        .complete(
+            ChatRequest::new("test-model", vec![ChatMessage::user("hi")]),
+            None,
+        )
         .await
         .expect_err("503 must fail after retries");
     match &err {
@@ -259,7 +262,10 @@ async fn schema_shaped_400_downgrades_strict_to_non_strict() {
         name: "findings".to_string(),
         schema: json!({"type": "object"}),
     });
-    let response = client.complete(request).await.expect("downgrade succeeds");
+    let response = client
+        .complete(request, None)
+        .await
+        .expect("downgrade succeeds");
     assert_eq!(response.content.as_deref(), Some("{}"));
 
     let received = server.received_requests().await.expect("requests recorded");
@@ -277,7 +283,7 @@ async fn schema_shaped_400_downgrades_strict_to_non_strict() {
 }
 
 #[tokio::test]
-async fn non_schema_400_is_not_retried_or_downgraded() {
+async fn plain_400_walks_ladder_then_fails() {
     let server = MockServer::start().await;
     mount_completion(
         &server,
@@ -291,13 +297,112 @@ async fn non_schema_400_is_not_retried_or_downgraded() {
         name: "findings".to_string(),
         schema: json!({"type": "object"}),
     });
-    let err = client.complete(request).await.expect_err("400 must fail");
+    let err = client
+        .complete(request, None)
+        .await
+        .expect_err("400 must fail");
     match &err {
         CaduceusError::LlmApi { status, .. } => assert_eq!(*status, 400),
         other => panic!("expected LlmApi 400, got {other:?}"),
     }
     let received = server.received_requests().await.expect("requests recorded");
-    assert_eq!(received.len(), 1);
+    // Keyword-independent fallback (M3): strict -> nonstrict ->
+    // json_object -> text, then the 400 surfaces. Bounded by the
+    // per-model ladder cache.
+    assert_eq!(received.len(), 4, "one send per ladder rung");
+    let body =
+        |i: usize| -> Value { serde_json::from_slice(&received[i].body).expect("request body") };
+    assert_eq!(
+        body(0)["response_format"]["json_schema"]["strict"],
+        json!(true)
+    );
+    assert_eq!(
+        body(1)["response_format"]["json_schema"]["strict"],
+        json!(false)
+    );
+    assert_eq!(body(2)["response_format"]["type"], json!("json_object"));
+    assert_eq!(body(3)["response_format"]["type"], json!("text"));
+}
+
+#[tokio::test]
+async fn non_strict_json_schema_passes_through_at_level_zero() {
+    // M4 regression: a JsonSchema (non-strict) request on a fresh
+    // client must be sent as-is, never silently degraded to text.
+    let server = MockServer::start().await;
+    mount_completion(
+        &server,
+        ResponseTemplate::new(200).set_body_string(success_body("ok").to_string()),
+    )
+    .await;
+    let client = client_for(&server);
+    let mut request = ChatRequest::new("test-model", vec![ChatMessage::user("hi")]);
+    request.response_format = Some(ResponseFormat::JsonSchema {
+        name: "findings".to_string(),
+        schema: json!({"type": "object"}),
+    });
+    client
+        .complete(request, None)
+        .await
+        .expect("complete succeeds");
+    let received = server.received_requests().await.expect("requests recorded");
+    let sent: Value = serde_json::from_slice(&received[0].body).expect("sent body");
+    assert_eq!(
+        sent["response_format"]["json_schema"]["strict"],
+        json!(false)
+    );
+}
+
+#[tokio::test]
+async fn provider_extra_fields_survive_round_trip() {
+    // M5: unknown assistant-message fields (thinking_blocks) are
+    // captured on the response for verbatim echo next turn.
+    let server = MockServer::start().await;
+    let body = json!({
+        "model": "test-model",
+        "choices": [{
+            "message": {
+                "content": null,
+                "tool_calls": [{
+                    "id": "c1", "type": "function",
+                    "function": {"name": "read_file", "arguments": "{}"}
+                }],
+                "thinking_blocks": [{"type": "thinking", "thinking": "hmm"}]
+            },
+            "finish_reason": "tool_calls"
+        }],
+        "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2}
+    })
+    .to_string();
+    mount_completion(&server, ResponseTemplate::new(200).set_body_string(body)).await;
+    let client = client_for(&server);
+    let response = client
+        .complete(
+            ChatRequest::new("test-model", vec![ChatMessage::user("hi")]),
+            None,
+        )
+        .await
+        .expect("complete succeeds");
+    assert_eq!(response.tool_calls.len(), 1);
+    let raw = response.raw_message.expect("extras captured");
+    assert_eq!(raw["thinking_blocks"][0]["thinking"], json!("hmm"));
+
+    // Echo: the engine builds the next assistant turn from the
+    // captured extras; serialization keeps them on the wire.
+    let mut map = serde_json::Map::new();
+    map.insert(
+        "thinking_blocks".to_string(),
+        raw["thinking_blocks"].clone(),
+    );
+    let echo = ChatMessage::assistant_tool_calls_with_extra(response.tool_calls, map);
+    let wire = serde_json::to_value(&echo).expect("serialize echo");
+    assert_eq!(wire["thinking_blocks"][0]["thinking"], json!("hmm"));
+    assert_eq!(wire["tool_calls"][0]["id"], json!("c1"));
+
+    // And a parsed message keeps unknown fields through serde.
+    let parsed: ChatMessage =
+        serde_json::from_value(json!({"role": "assistant", "content": "x", "thinking_blocks": []}))
+            .expect("parse");
+    assert!(parsed.extra.contains_key("thinking_blocks"));
 }
 
 #[tokio::test]
@@ -308,10 +413,10 @@ async fn oversized_response_body_is_rejected() {
 
     let client = client_for(&server);
     let err = client
-        .complete(ChatRequest::new(
-            "test-model",
-            vec![ChatMessage::user("hi")],
-        ))
+        .complete(
+            ChatRequest::new("test-model", vec![ChatMessage::user("hi")]),
+            None,
+        )
         .await
         .expect_err("oversized body must fail");
     match &err {

@@ -78,7 +78,10 @@ impl ChatClient for FakeClient {
     fn complete(
         &self,
         request: ChatRequest,
-    ) -> impl std::future::Future<Output = CaduceusResult<ChatResponse>> + Send {
+        _cancel: Option<tokio_util::sync::CancellationToken>,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = CaduceusResult<ChatResponse>> + Send + '_>,
+    > {
         self.requests.lock().expect("lock").push(request);
         let response = self
             .queue
@@ -86,7 +89,7 @@ impl ChatClient for FakeClient {
             .expect("lock")
             .pop_front()
             .unwrap_or_else(empty_response);
-        async move { Ok(response) }
+        Box::pin(async move { Ok(response) })
     }
 }
 
@@ -98,6 +101,7 @@ fn json_response(body: &str) -> ChatResponse {
     ChatResponse {
         content: Some(body.to_string()),
         tool_calls: Vec::new(),
+        raw_message: None,
         usage: Some(TokenUsage {
             prompt_tokens: Some(10),
             completion_tokens: Some(5),

@@ -145,12 +145,20 @@ pub fn classify_error(err: &CaduceusError) -> FailureClass {
         // not count against the retry budget.
         CaduceusError::Http(_) => FailureClass::Infrastructure,
         CaduceusError::GitHubApi { .. } => FailureClass::Infrastructure,
-        // LLM provider faults: 401 (bad/rotated key), 400 (request
-        // the provider rejected outright), and 404 (model/endpoint
-        // gone) are operator faults retry cannot fix — terminal.
-        // Transport-shaped statuses and parse failures retry as
-        // infrastructure.
-        CaduceusError::LlmApi { status, .. } if matches!(*status, 0 | 400 | 401 | 404 | 413) => {
+        // LLM provider faults (M3 table): deterministic
+        // request-shape/auth/endpoint faults retry cannot fix —
+        // terminal. Includes 0 (not-configured/transport-synthesised
+        // terminal), 200 (only reachable via deterministic
+        // parse/oversize shapes), 3xx (redirects are never
+        // followed), 400/401/402/403/404/413/422. Transient 5xx
+        // (except 501-class permanent? no: all 5xx here) and 429
+        // handled above stay infrastructure/rate-limit.
+        CaduceusError::LlmApi { status, .. }
+            if *status == 0
+                || *status == 200
+                || (300..400).contains(status)
+                || matches!(*status, 400 | 401 | 402 | 403 | 404 | 413 | 422) =>
+        {
             FailureClass::Terminal
         }
         CaduceusError::LlmApi { .. } => FailureClass::Infrastructure,

@@ -7,8 +7,7 @@
 //! Tool calls accumulate by `id`, never by array `index`.
 
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
-use tokio_util::sync::CancellationToken;
+use serde_json::{Map, Value};
 
 use crate::review::TokenUsage;
 
@@ -33,6 +32,11 @@ pub struct ChatMessage {
     pub tool_call_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_calls: Option<Vec<ToolCall>>,
+    /// Provider-specific fields preserved verbatim across the
+    /// round trip (e.g. Anthropic `thinking_blocks`echoed by
+    /// LiteLLM) so mid-loop replay never drops them (M5).
+    #[serde(flatten, default, skip_serializing_if = "Map::is_empty")]
+    pub extra: Map<String, Value>,
 }
 
 impl ChatMessage {
@@ -42,6 +46,7 @@ impl ChatMessage {
             content: Some(content.into()),
             tool_call_id: None,
             tool_calls: None,
+            extra: Map::new(),
         }
     }
 
@@ -51,6 +56,7 @@ impl ChatMessage {
             content: Some(content.into()),
             tool_call_id: None,
             tool_calls: None,
+            extra: Map::new(),
         }
     }
 
@@ -60,6 +66,7 @@ impl ChatMessage {
             content: Some(content.into()),
             tool_call_id: Some(tool_call_id.into()),
             tool_calls: None,
+            extra: Map::new(),
         }
     }
 
@@ -69,6 +76,22 @@ impl ChatMessage {
             content: None,
             tool_call_id: None,
             tool_calls: Some(calls),
+            extra: Map::new(),
+        }
+    }
+
+    /// Assistant tool-call turn carrying provider `extra` fields
+    /// captured from the response that issued the calls (M5).
+    pub fn assistant_tool_calls_with_extra(
+        calls: Vec<ToolCall>,
+        extra: Map<String, Value>,
+    ) -> Self {
+        Self {
+            role: Role::Assistant,
+            content: None,
+            tool_call_id: None,
+            tool_calls: Some(calls),
+            extra,
         }
     }
 }
@@ -222,10 +245,6 @@ pub struct ChatRequest {
     pub max_tokens: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub temperature: Option<f32>,
-    /// Checked between retry attempts (and during retry sleeps).
-    /// Never serialised.
-    #[serde(skip)]
-    pub cancel: Option<CancellationToken>,
 }
 
 impl ChatRequest {
@@ -239,7 +258,6 @@ impl ChatRequest {
             response_format: None,
             max_tokens: None,
             temperature: None,
-            cancel: None,
         }
     }
 }
@@ -255,4 +273,8 @@ pub struct ChatResponse {
     pub usage: Option<TokenUsage>,
     pub model: String,
     pub finish_reason: Option<String>,
+    /// Provider-unknown fields of the assistant message, for
+    /// verbatim echo on the next loop turn (M5). `None` when the
+    /// provider sent none.
+    pub raw_message: Option<Value>,
 }
