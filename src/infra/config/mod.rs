@@ -1053,9 +1053,15 @@ impl Config {
         //     ⇒ Config.sandbox is None and nothing downstream reads it.
         //     Present ⇒ validated identically.
         let is_oci_mode = matches!(executor_mode, crate::executor::ExecutorKind::Oci);
+        // The in-process engine never executes the sandbox
+        // worker, so an `in_process` engine needs no sandbox
+        // section under either executor mode (spec M2); the
+        // default `oci` engine keeps the requirement.
+        let engine_in_process =
+            raw.auto_review.as_ref().and_then(|ar| ar.engine.as_deref()) == Some("in_process");
         let sandbox = match raw.sandbox {
             None => {
-                if is_oci_mode {
+                if is_oci_mode && !engine_in_process {
                     errors.push(
                         "executor_mode 'oci' requires a `sandbox:` section with a valid \
                          `sandbox.image` (name@sha256:<64 hex>)"

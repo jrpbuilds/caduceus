@@ -32,6 +32,18 @@ fn oci_body(engine_line: &str) -> String {
     )
 }
 
+fn oci_no_sandbox_body(engine_line: &str) -> String {
+    format!(
+        "worker_command: [\"python3\", \"/tmp/bridge.py\"]\n\
+         state_dir: \"__TMP__/state\"\n\
+         reduced_containment_acknowledged: true\n\
+         watched_repos: [\"owner/repo\"]\n\
+         executor_mode: oci\n\
+         auto_review:\n\
+         \x20 enabled: true\n{engine_line}"
+    )
+}
+
 fn trusted_host_body(engine_line: &str) -> String {
     format!(
         "worker_command: [\"python3\", \"/tmp/bridge.py\"]\n\
@@ -62,6 +74,17 @@ fn explicit_oci_resolves() {
 fn in_process_resolves_and_needs_no_sandbox() {
     let cfg = load(&trusted_host_body("  engine: in_process\n"))
         .expect("in_process under TrustedHost loads without sandbox");
+    let ar = cfg.auto_review().expect("auto_review block present");
+    assert_eq!(ar.engine, ReviewEngine::InProcess);
+}
+
+#[test]
+fn in_process_under_oci_executor_needs_no_sandbox() {
+    // Spec M2: the default executor_mode is oci; an operator
+    // following the docs ("needs no sandbox section") must
+    // load. The TrustedHost case above alone missed this.
+    let cfg = load(&oci_no_sandbox_body("  engine: in_process\n"))
+        .expect("in_process under oci executor loads without sandbox");
     let ar = cfg.auto_review().expect("auto_review block present");
     assert_eq!(ar.engine, ReviewEngine::InProcess);
 }
