@@ -89,6 +89,7 @@ async fn fork_review_lifecycle_end_to_end() {
             allow_fork_prs: vec!["owner/r".to_string()],
         }),
         publication_mode: PublicationMode::Update,
+        engine: caduceus::config::ReviewEngine::Oci,
         require_ci_pass: false,
         cancel_if_merged: true,
         merge_poll_interval_seconds: 30,

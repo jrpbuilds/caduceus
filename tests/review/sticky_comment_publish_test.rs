@@ -674,6 +674,7 @@ async fn pr_merged_publishes_when_cancel_disabled() {
         rerun_command: "/caduceus review".to_string(),
         fork_policy: None,
         publication_mode: PublicationMode::Update,
+        engine: caduceus::config::ReviewEngine::Oci,
         require_ci_pass: false,
         cancel_if_merged: false,
         merge_poll_interval_seconds: 30,

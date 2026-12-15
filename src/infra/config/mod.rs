@@ -255,6 +255,8 @@ pub struct AutoReviewConfig {
     /// history untouched. Absent key = `Update`; unknown value =
     /// hard config error (the lesson).
     pub publication_mode: PublicationMode,
+    /// Engine selector: `oci` (default) or `in_process`.
+    pub engine: ReviewEngine,
     /// Gate auto-review admission on green CI for the head SHA
     ///. Default `true`: admit only when combined
     /// statuses + check runs are success, or when no CI is reported
@@ -267,6 +269,19 @@ pub struct AutoReviewConfig {
     /// How often the in-flight merge watcher polls GitHub while a
     /// worker runs. Default `30`. Must be `> 0`.
     pub merge_poll_interval_seconds: u64,
+}
+
+/// Which review engine executes admitted reviews (Phase 1 §1.4
+/// wiring): `oci` (default) keeps the shipped sandbox worker
+/// path byte-for-byte; `in_process` runs the static engine
+/// inside the daemon tick. Absent key = `Oci`; unknown value =
+/// hard config error. Renamed to `review.engine` in Phase 6.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReviewEngine {
+    #[default]
+    Oci,
+    InProcess,
 }
 
 /// How each review generation reaches the PR: PATCH the single sticky
@@ -313,6 +328,7 @@ pub struct RawAutoReviewConfig {
     pub rerun_command: Option<String>,
     pub fork_policy: Option<RawForkPolicy>,
     pub publication_mode: Option<String>,
+    pub engine: Option<String>,
     pub require_ci_pass: Option<bool>,
     pub cancel_if_merged: Option<bool>,
     pub merge_poll_interval_seconds: Option<u64>,
@@ -1120,6 +1136,17 @@ impl Config {
                     PublicationMode::Update
                 }
             };
+            let engine = match raw_ar.engine.as_deref() {
+                None | Some("oci") => ReviewEngine::Oci,
+                Some("in_process") => ReviewEngine::InProcess,
+                Some(other) => {
+                    errors.push(format!(
+                        "auto_review.engine: unknown value '{other}' \
+                         (expected 'oci' or 'in_process')"
+                    ));
+                    ReviewEngine::Oci
+                }
+            };
             let merge_poll_interval_seconds = raw_ar
                 .merge_poll_interval_seconds
                 .unwrap_or(DEFAULT_MERGE_POLL_INTERVAL_SECONDS);
@@ -1132,6 +1159,7 @@ impl Config {
                 rerun_command,
                 fork_policy,
                 publication_mode,
+                engine,
                 // Default ON — skip red revisions.
                 require_ci_pass: raw_ar.require_ci_pass.unwrap_or(true),
                 // Default ON — cancel reviews whose PR merged.
@@ -1140,7 +1168,10 @@ impl Config {
             }
         });
         if let Some(ar) = &auto_review {
-            if ar.enabled && matches!(executor_mode, crate::executor::ExecutorKind::TrustedHost) {
+            if ar.enabled
+                && ar.engine == ReviewEngine::Oci
+                && matches!(executor_mode, crate::executor::ExecutorKind::TrustedHost)
+            {
                 errors.push(
                     "auto_review.enabled requires OCI execution: set executor_mode: oci \
                      and provide a valid sandbox: section (digest-pinned image). \

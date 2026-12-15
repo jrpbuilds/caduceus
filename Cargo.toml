@@ -932,6 +932,10 @@ name = "publication_mode_test"
 path = "tests/config/publication_mode_test.rs"
 
 [[test]]
+name = "review_engine_config_test"
+path = "tests/config/review_engine_config_test.rs"
+
+[[test]]
 name = "migration_3_0_test"
 path = "tests/config/migration_3_0_test.rs"
 

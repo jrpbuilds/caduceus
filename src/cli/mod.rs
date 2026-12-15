@@ -412,6 +412,23 @@ fn run_config_check(json: bool, config: Option<std::path::PathBuf>) -> CaduceusR
                 .to_string(),
         );
     }
+    // Engine-specific advisory (Phase 1 wiring): with
+    // `auto_review.engine: in_process` the model is REQUIRED at
+    // engine entry (no silent default, B10) — say so explicitly
+    // instead of leaving the operator to discover a terminal
+    // first review. Advisory only; exit semantics unchanged.
+    let engine_in_process = section
+        .get("auto_review")
+        .and_then(|ar| ar.get("engine"))
+        .and_then(|e| e.as_str())
+        .map(|e| e.trim() == "in_process")
+        .unwrap_or(false);
+    if engine_in_process && !model_configured {
+        warnings.push(
+            "auto_review.engine is in_process but CADUCEUS_LLM_MODEL is not set:              in-process reviews will fail terminally until it is configured"
+                .to_string(),
+        );
+    }
 
     if json {
         let doc = serde_json::json!({

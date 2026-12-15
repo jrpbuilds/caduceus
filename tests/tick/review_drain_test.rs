@@ -234,6 +234,7 @@ fn ar_config(enabled: bool) -> AutoReviewConfig {
         rerun_command: "/caduceus review".to_string(),
         fork_policy: None,
         publication_mode: PublicationMode::Update,
+        engine: caduceus::config::ReviewEngine::Oci,
         require_ci_pass: false,
         cancel_if_merged: true,
         merge_poll_interval_seconds: 30,

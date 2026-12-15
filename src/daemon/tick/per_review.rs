@@ -350,6 +350,26 @@ pub(crate) async fn run_review_claim(
         return handle_review_infra_or_retry(cfg, guard, &err, class).await;
     }
 
+    // Phase 1 wiring: `auto_review.engine: in_process` runs the
+    // static engine in-tick over the bare mirror (no worktree,
+    // no worker). PR fetch/gone routing above is shared; the
+    // `oci` path below is byte-identical to the shipped flow.
+    if cfg.auto_review().map(|ar| ar.engine) == Some(crate::infra::config::ReviewEngine::InProcess)
+    {
+        return run_review_claim_in_process(
+            cfg,
+            services,
+            client,
+            review_store,
+            claimed,
+            guard,
+            cancellation,
+            &pr,
+            resolve_remote,
+        )
+        .await;
+    }
+
     // 2. Resolve the mirror that materialises the review worktree.
     //    A fork run routes through the per-PR
     //    quarantine clone: `ForkQuarantine::find_for_target` locates
@@ -710,6 +730,264 @@ pub(crate) async fn run_review_claim(
         Some(Verdict::Fail) => emit_failed_verdict(&target, &run_id),
         // status == Success guarantees `review` is present (the
         // Validator enforces the iff-rule at parse time).
+        None => {}
+    }
+    Ok(TickOutcome::Processed)
+}
+
+/// Per-request HTTP timeout for the in-process chat client; the
+/// per-model ladder + retry policy bound the rest.
+const IN_PROCESS_HTTP_TIMEOUT_SECS: u64 = 120;
+/// Wall-clock budget for one in-process engine run (degrades to
+/// an incomplete-review result instead of hanging the claim).
+const IN_PROCESS_ENGINE_DEADLINE_SECS: u64 = 900;
+
+/// In-process engine dispatch (Phase 1 §1.4 wiring): fork runs
+/// read the quarantine clone as their mirror; other runs ensure
+/// the bare mirror and fetch the head SHA (unavailable SHA
+/// routes through the existing skip handler). No worktree is
+/// materialised and no worker runs — prep + tools resolve
+/// everything by OID against the mirror. Success persists the
+/// v2 result exactly like the worker path (history row before
+/// the terminal transition, completion observation, then
+/// `finish_done` + verdict events). There is no lease
+/// heartbeat for review runs to service during the engine
+/// awaits (the guard claim is in-memory; worker runs await
+/// identically).
+#[allow(clippy::too_many_arguments)]
+async fn run_review_claim_in_process(
+    cfg: Config,
+    services: &Services,
+    client: Arc<Client>,
+    review_store: &ReviewStore,
+    claimed: ClaimedReview,
+    guard: &mut ReviewRunGuard,
+    cancellation: CancellationToken,
+    pr: &crate::github::pr::PullRequestDetail,
+    resolve_remote: RemoteResolver,
+) -> CaduceusResult<TickOutcome> {
+    use crate::daemon::orchestration::FailureClass;
+    use crate::review::engine::prep::{build_prep, prior_findings_from, PrepInputs};
+    use crate::review::engine::r#loop::LoopBudgets;
+    use crate::review::engine::tools::RepoTools;
+    use crate::review::engine::{run_engine, EngineInputs};
+
+    let target = claimed.entry.target.clone();
+    let run_id = guard.run_id().to_string();
+    let runner = services.git.runner().clone();
+    let run_cancel = cancellation.child_token();
+
+    // Model is required at engine entry (R04/B10): a missing
+    // model is an operator fault — explicitly Terminal, never
+    // retried into a budget burn.
+    let model = match cfg.llm.require_model() {
+        Ok(model) => model.to_string(),
+        Err(err) => {
+            return handle_review_infra_or_retry(cfg, guard, &err, FailureClass::Terminal).await;
+        }
+    };
+
+    // Mirror: quarantine clone for forks (attached so terminal
+    // routes tear it down), else ensure + fetch the head SHA.
+    let quarantine = ForkQuarantine::find_for_target(guard.state_dir(), &target);
+    let mirror = if let Some(quarantine) = &quarantine {
+        guard.attach_quarantine(quarantine.clone()).await;
+        quarantine.as_bare_mirror()
+    } else {
+        let remote = match resolve_remote(&target.repository.owner, &target.repository.repo) {
+            Ok(remote) => remote,
+            Err(err) => {
+                let class = classify_error(&err);
+                return handle_review_infra_or_retry(cfg, guard, &err, class).await;
+            }
+        };
+        let mirror = match BareMirror::ensure(
+            &runner,
+            &cfg,
+            &target.repository.owner,
+            &target.repository.repo,
+            &remote,
+            &target.base_ref,
+        )
+        .await
+        {
+            Ok(mirror) => mirror,
+            Err(err) => {
+                let class = classify_error(&err);
+                return handle_review_infra_or_retry(cfg, guard, &err, class).await;
+            }
+        };
+        if let Err(err) = mirror.fetch_sha(&runner, &target.head_sha).await {
+            let class = classify_error(&err);
+            return handle_review_infra_or_retry(cfg, guard, &err, class).await;
+        }
+        mirror
+    };
+
+    let discussion = match fetch_review_discussion(
+        client.as_ref(),
+        &target.repository.owner,
+        &target.repository.repo,
+        target.pull_request,
+    )
+    .await
+    {
+        Ok(d) => d,
+        Err(err) => {
+            let class = classify_error(&err);
+            return handle_review_infra_or_retry(cfg, guard, &err, class).await;
+        }
+    };
+
+    // Prior findings from the most recent other-head history
+    // row. A corrupt blob degrades to empty + trace (M14) —
+    // never fails prep.
+    let prior_findings = {
+        let rows = review_store
+            .history_for_pull_request(&target.repository, target.pull_request)
+            .unwrap_or_default();
+        match rows
+            .iter()
+            .rev()
+            .find(|row| row.head_sha != target.head_sha)
+        {
+            Some(row) => match crate::review::parse_review_result_any(&row.result_json) {
+                Ok(previous) => prior_findings_from(&previous),
+                Err(err) => {
+                    tracing::warn!(
+                        target: "caduceus",
+                        event = "review_prior_history_unparsable",
+                        repo = target.repository.full_name(),
+                        pr = target.pull_request,
+                        error = %err,
+                        "prior history row unparsable; continuing with no prior findings"
+                    );
+                    Vec::new()
+                }
+            },
+            None => Vec::new(),
+        }
+    };
+
+    let prep = match build_prep(
+        &mirror,
+        &runner,
+        &target,
+        PrepInputs {
+            pr_title: pr.title.as_deref().unwrap_or(""),
+            pr_body: pr.body.as_deref().unwrap_or(""),
+            discussion: &discussion,
+            prior_findings,
+            cancel: Some(&run_cancel),
+        },
+    )
+    .await
+    {
+        Ok(prep) => prep,
+        Err(err) => {
+            let class = classify_error(&err);
+            return handle_review_infra_or_retry(cfg, guard, &err, class).await;
+        }
+    };
+
+    let tools = match RepoTools::new(
+        mirror.clone(),
+        runner.clone(),
+        &target.merge_base,
+        &target.head_sha,
+    )
+    .await
+    {
+        Ok(tools) => tools,
+        Err(err) => {
+            let class = classify_error(&err);
+            return handle_review_infra_or_retry(cfg, guard, &err, class).await;
+        }
+    };
+
+    let chat_client = match crate::llm::client::ReqwestChatClient::new(
+        &cfg.llm,
+        std::time::Duration::from_secs(IN_PROCESS_HTTP_TIMEOUT_SECS),
+    ) {
+        Ok(client) => client,
+        Err(err) => {
+            let class = classify_error(&err);
+            return handle_review_infra_or_retry(cfg, guard, &err, class).await;
+        }
+    };
+
+    emit_started(&target, &run_id);
+    let started_at = services.clock.now();
+    let result = match run_engine(
+        &chat_client,
+        &prep,
+        &tools,
+        &EngineInputs {
+            voice_cfg: &cfg,
+            secret: cfg.llm.api_key.clone(),
+            model,
+            cancel: Some(run_cancel),
+            use_tools: true,
+            budgets: LoopBudgets {
+                deadline: Some(
+                    std::time::Instant::now()
+                        + std::time::Duration::from_secs(IN_PROCESS_ENGINE_DEADLINE_SECS),
+                ),
+                ..LoopBudgets::default()
+            },
+            started_at: Some(started_at),
+            finished_at: Some(services.clock.now()),
+        },
+    )
+    .await
+    {
+        Ok(result) => result,
+        Err(err) => {
+            let class = classify_error(&err);
+            return handle_review_infra_or_retry(cfg, guard, &err, class).await;
+        }
+    };
+
+    // Persist exactly like the worker path (steps 11/11.5/12):
+    // history row first, completion observation, then Done.
+    let result_json = match serde_json::to_string(&result) {
+        Ok(json) => json,
+        Err(err) => {
+            let err = CaduceusError::Other(format!("serialize ReviewResultV2: {err}"));
+            let class = classify_error(&err);
+            return handle_review_infra_or_retry(cfg, guard, &err, class).await;
+        }
+    };
+    let row = ReviewHistoryRow {
+        review_run_id: run_id.clone(),
+        repository: target.repository.clone(),
+        pull_request: target.pull_request,
+        head_sha: target.head_sha.clone(),
+        review_generation: claimed.entry.review_generation,
+        completed_at: services.clock.now(),
+        result_json,
+    };
+    if let Err(err) = review_store.append_history(row) {
+        let class = classify_error(&err);
+        return handle_review_infra_or_retry(cfg, guard, &err, class).await;
+    }
+    if let Some(mut current) = review_store.review_state(&target.repository, target.pull_request)? {
+        if current.review_generation == claimed.entry.review_generation {
+            current.last_reviewed_head_sha = Some(target.head_sha.clone());
+            current.last_reviewed_at = Some(services.clock.now());
+            current.last_run_id = Some(run_id.clone());
+            current.last_verdict = result.review.as_ref().map(|r| r.verdict);
+            if let Err(err) = review_store.save_review_state(&current) {
+                let class = classify_error(&err);
+                return handle_review_infra_or_retry(cfg, guard, &err, class).await;
+            }
+        }
+    }
+    guard.finish_done().await?;
+    emit_worker_completed(&target, &run_id);
+    match result.review.as_ref().map(|review| review.verdict) {
+        Some(Verdict::Pass) => emit_passed(&target, &run_id),
+        Some(Verdict::Fail) => emit_failed_verdict(&target, &run_id),
         None => {}
     }
     Ok(TickOutcome::Processed)
