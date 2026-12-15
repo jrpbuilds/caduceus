@@ -150,7 +150,7 @@ pub fn classify_error(err: &CaduceusError) -> FailureClass {
         // gone) are operator faults retry cannot fix — terminal.
         // Transport-shaped statuses and parse failures retry as
         // infrastructure.
-        CaduceusError::LlmApi { status, .. } if matches!(*status, 400 | 401 | 404) => {
+        CaduceusError::LlmApi { status, .. } if matches!(*status, 0 | 400 | 401 | 404 | 413) => {
             FailureClass::Terminal
         }
         CaduceusError::LlmApi { .. } => FailureClass::Infrastructure,

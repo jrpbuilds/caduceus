@@ -176,7 +176,7 @@ async fn unauthorized_is_terminal_no_retry_and_key_redacted() {
                 !message.contains(SECRET),
                 "key leaked in message: {message}"
             );
-            assert!(message.contains("«redacted»"), "message: {message}");
+            assert!(message.contains("<redacted>"), "message: {message}");
         }
         other => panic!("expected LlmApi 401, got {other:?}"),
     }
@@ -316,12 +316,12 @@ async fn oversized_response_body_is_rejected() {
         .expect_err("oversized body must fail");
     match &err {
         CaduceusError::LlmApi {
-            status: 200,
+            status: 413,
             message,
         } => {
             assert!(message.contains("2 MiB"), "message: {message}");
         }
-        other => panic!("expected LlmApi 200 cap error, got {other:?}"),
+        other => panic!("expected LlmApi 413 cap error, got {other:?}"),
     }
 }
 
@@ -331,6 +331,8 @@ fn base_url_validation_rejects_userinfo_and_bad_schemes() {
         "https://user:pass@api.example.com/v1",
         "ftp://api.example.com/v1",
         "https://api.example.com/v1?x=1",
+        "http://api.example.com/v1",
+        "http://8.8.8.8/v1",
         "not a url",
     ] {
         let cfg = llm_config(bad.to_string());
@@ -346,4 +348,52 @@ fn base_url_validation_rejects_userinfo_and_bad_schemes() {
         Duration::from_secs(5),
     );
     assert!(good.is_ok());
+}
+
+#[test]
+fn missing_base_url_is_terminal_not_configured() {
+    let mut cfg = llm_config(String::new());
+    cfg.base_url = None;
+    let err = ReqwestChatClient::new(&cfg, Duration::from_secs(5))
+        .expect_err("unset base_url must be NotConfigured");
+    match &err {
+        CaduceusError::LlmApi { status, message } => {
+            assert_eq!(*status, 0);
+            assert!(message.contains("not configured"), "message: {message}");
+        }
+        other => panic!("expected LlmApi 0, got {other:?}"),
+    }
+}
+
+#[test]
+fn http_lan_and_loopback_gateways_are_allowed() {
+    for good in [
+        "http://litellm:4000/v1",
+        "http://192.168.1.10:4000/v1",
+        "http://127.0.0.1:4000/v1",
+        "http://gateway.local:4000/v1",
+        "https://api.example.com/v1",
+    ] {
+        let cfg = llm_config(good.to_string());
+        assert!(
+            ReqwestChatClient::new(&cfg, Duration::from_secs(5)).is_ok(),
+            "url {good:?} must be accepted"
+        );
+    }
+}
+
+#[test]
+fn registered_secret_values_are_redacted_from_scrub_and_log_redact() {
+    // B11 canary: bare echoed values (no NAME= shape) must not
+    // survive either egress helper once registered.
+    const CANARY: &str = "sk-canary-value-9f8e7d6c";
+    caduceus::error::register_secret_value(CANARY);
+    let scrubbed = caduceus::error::scrub(&format!("gateway said invalid api key {CANARY} bye"));
+    assert!(!scrubbed.contains(CANARY), "scrub leaked: {scrubbed}");
+    assert!(scrubbed.contains("<redacted>"), "scrubbed: {scrubbed}");
+    let logged = caduceus::logging::redact(&format!("request failed for key {CANARY}"));
+    assert!(!logged.contains(CANARY), "log redact leaked: {logged}");
+    // Short values are never registered (>= 8 chars rule).
+    caduceus::error::register_secret_value("short7");
+    assert!(caduceus::error::scrub("a short7 value").contains("short7"));
 }

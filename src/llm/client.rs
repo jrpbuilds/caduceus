@@ -33,8 +33,36 @@ use crate::review::TokenUsage;
 
 use super::types::{ChatRequest, ChatResponse, ResponseFormat, ToolCall};
 
-/// Default provider origin when `CADUCEUS_LLM_BASE_URL` is unset.
-pub const DEFAULT_BASE_URL: &str = "https://api.openai.com/v1";
+/// Whether a plain-HTTP base URL is acceptable (B10 policy):
+/// loopback, private/link-local addresses, single-label hostnames
+/// (container DNS), and `.local`/`.lan`/`.internal`/`.home`
+/// suffixes. Public HTTP hosts are rejected so a key and diffs
+/// never travel in cleartext to the internet.
+fn http_host_allowed(url: &Url) -> bool {
+    let Some(host) = url.host() else {
+        return false;
+    };
+    match host {
+        url::Host::Ipv4(ip) => {
+            ip.is_loopback() || ip.is_private() || ip.is_link_local() || ip.is_unspecified()
+        }
+        url::Host::Ipv6(ip) => {
+            ip.is_loopback()
+                || ip.is_unspecified()
+                || ip.segments()[0] & 0xffc0 == 0xfe80
+                || ip.segments()[0] & 0xfe00 == 0xfc00
+        }
+        url::Host::Domain(domain) => {
+            let domain = domain.to_lowercase();
+            domain == "localhost"
+                || !domain.contains('.')
+                || domain.ends_with(".local")
+                || domain.ends_with(".lan")
+                || domain.ends_with(".internal")
+                || domain.ends_with(".home")
+        }
+    }
+}
 /// Buffered response cap (spec §1.2 budgets).
 pub const MAX_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
 /// Retries after the first attempt for retryable statuses.
@@ -96,17 +124,44 @@ impl ReqwestChatClient {
     /// here (the consumer the Phase 0 config deferred to): http or
     /// https, no userinfo, no query/fragment.
     pub fn new(llm: &LlmConfig, request_timeout: Duration) -> CaduceusResult<Self> {
-        let raw = llm.base_url.as_deref().unwrap_or(DEFAULT_BASE_URL).trim();
+        // B10: no silent public-provider default. An unset
+        // base_url is a terminal NotConfigured fault (status 0,
+        // classified Terminal) — never implicit egress to a
+        // third-party origin with the operator's key and diffs.
+        let Some(raw) = llm
+            .base_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|raw| !raw.is_empty())
+        else {
+            return Err(CaduceusError::LlmApi {
+                status: 0,
+                message: "CADUCEUS_LLM_BASE_URL is not configured; the in-process \
+                          engine has no default endpoint"
+                    .to_string(),
+            });
+        };
         let base_url = Url::parse(raw).map_err(|err| {
             CaduceusError::Config(format!("invalid CADUCEUS_LLM_BASE_URL {raw:?}: {err}"))
         })?;
         match base_url.scheme() {
-            "http" | "https" => {}
+            "https" => {}
+            "http" if http_host_allowed(&base_url) => {}
+            "http" => {
+                return Err(CaduceusError::Config(
+                    "CADUCEUS_LLM_BASE_URL http:// is only allowed for loopback, \
+                     private, or single-label/LAN hosts; use https:// otherwise"
+                        .to_string(),
+                ));
+            }
             scheme => {
                 return Err(CaduceusError::Config(format!(
                     "CADUCEUS_LLM_BASE_URL scheme must be http or https, got {scheme:?}"
                 )));
             }
+        }
+        if let Some(api_key) = &llm.api_key {
+            crate::infra::error::register_secret_value(api_key);
         }
         if !base_url.username().is_empty() || base_url.password().is_some() {
             return Err(CaduceusError::Config(
@@ -267,7 +322,9 @@ impl ReqwestChatClient {
                     .await
                     .map_err(|err| match err {
                         CaduceusError::Other(_) => SendOutcome::Terminal(CaduceusError::LlmApi {
-                            status: status.as_u16(),
+                            // 413: deterministic oversized body — terminal
+                            // (M1), never an infrastructure requeue loop.
+                            status: 413,
                             message: "response body exceeded the 2 MiB cap".to_string(),
                         }),
                         other => SendOutcome::Terminal(other),

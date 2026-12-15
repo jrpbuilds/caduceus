@@ -82,6 +82,9 @@ impl Client {
                 None
             }
         };
+        if let Some(token) = &token {
+            crate::infra::error::register_secret_value(token);
+        }
         Ok(Self {
             base_url,
             auth: StaticTokenProvider::from_optional_token(token),
@@ -111,6 +114,9 @@ impl Client {
                 None
             }
         };
+        if let Some(token) = &token {
+            crate::infra::error::register_secret_value(token);
+        }
         Ok(Self {
             base_url,
             auth: StaticTokenProvider::from_optional_token(token),

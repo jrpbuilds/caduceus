@@ -394,6 +394,9 @@ pub fn redact(value: &str) -> String {
     // at rest, so its path is never loggable content — replace the
     // whole token before any other redaction.
     let mut redacted = redact_env_file_paths(value);
+    // Value pass first (B11): mirror `scrub` so log lines and
+    // Debug renders cannot diverge on a bare echoed secret.
+    redacted = crate::infra::error::redact_registered_values(&redacted);
     for needle in [
         "GITHUB_TOKEN",
         "CADUCEUS_GITHUB_TOKEN",

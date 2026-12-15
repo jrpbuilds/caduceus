@@ -480,8 +480,9 @@ pub struct Config {
 /// OCI path; `doctor --config-check` warns instead.
 #[derive(Clone, Default, PartialEq, Eq)]
 pub struct LlmConfig {
-    /// `$CADUCEUS_LLM_BASE_URL` — optional; `None` = Phase 1 client
-    /// default.
+    /// `$CADUCEUS_LLM_BASE_URL` — optional at load; the in-process
+    /// engine treats `None` as NotConfigured/terminal (B10: no
+    /// silent public-provider default).
     pub base_url: Option<String>,
     /// `$CADUCEUS_LLM_MODEL` — required by the in-process engine
     /// (no silent default, R04); Phase 0 load does not enforce.
@@ -516,12 +517,18 @@ impl LlmConfig {
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty())
         };
-        Self {
+        let llm = Self {
             base_url: clean(&env.caduceus_llm_base_url),
             model: clean(&env.caduceus_llm_model),
             verifier_model: clean(&env.caduceus_llm_model_verifier),
             api_key: clean(&env.caduceus_llm_api_key),
+        };
+        // B11: register the resolved key value so `scrub`/`redact`
+        // catch bare echoes, not just `NAME=value` shapes.
+        if let Some(api_key) = &llm.api_key {
+            crate::infra::error::register_secret_value(api_key);
         }
+        llm
     }
 
     /// Verifier model, falling back to the base model (R04).
