@@ -331,12 +331,16 @@ fn candidate_schema() -> serde_json::Value {
     })
 }
 
-fn finder_request(model: &str, messages: Vec<ChatMessage>) -> ChatRequest {
-    let mut request = ChatRequest::new(model, messages);
-    request.response_format = Some(ResponseFormat::JsonSchemaStrict {
+pub(crate) fn strict_response_format() -> ResponseFormat {
+    ResponseFormat::JsonSchemaStrict {
         name: "caduceus_findings".to_string(),
         schema: candidate_schema(),
-    });
+    }
+}
+
+fn finder_request(model: &str, messages: Vec<ChatMessage>) -> ChatRequest {
+    let mut request = ChatRequest::new(model, messages);
+    request.response_format = Some(strict_response_format());
     request
 }
 

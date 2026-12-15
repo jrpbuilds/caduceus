@@ -13,6 +13,7 @@
 
 pub mod dedupe;
 pub mod finder;
+pub mod r#loop;
 pub mod prep;
 pub mod static_analysis;
 pub mod synth;
@@ -40,6 +41,10 @@ pub struct EngineInputs<'a> {
     /// Finder model identifier (already resolved by the caller).
     pub model: String,
     pub cancel: Option<CancellationToken>,
+    /// Run the budgeted tool loop (`loop`) instead of one call.
+    pub use_tools: bool,
+    /// Tool-loop budgets (rounds/calls/bytes/deadline).
+    pub budgets: r#loop::LoopBudgets,
     pub started_at: Option<chrono::DateTime<chrono::Utc>>,
     pub finished_at: Option<chrono::DateTime<chrono::Utc>>,
 }
@@ -60,8 +65,19 @@ pub async fn run_engine<C: ChatClient>(
         secret: inputs.secret.clone(),
         cancel: inputs.cancel.clone(),
     };
-    let outcome =
-        finder::run_finder_single(client, &inputs.model, prep, tools, &finder_inputs).await?;
+    let outcome = if inputs.use_tools {
+        r#loop::run_finder_loop(
+            client,
+            &inputs.model,
+            prep,
+            tools,
+            &finder_inputs,
+            inputs.budgets,
+        )
+        .await?
+    } else {
+        finder::run_finder_single(client, &inputs.model, prep, tools, &finder_inputs).await?
+    };
 
     let static_report = static_analysis::run_static(prep);
     let mut merged = outcome.findings();

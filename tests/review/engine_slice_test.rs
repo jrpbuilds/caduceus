@@ -198,6 +198,8 @@ fn inputs(cfg: &Config) -> EngineInputs<'_> {
         secret: None,
         model: "fake-model".to_string(),
         cancel: None,
+        use_tools: false,
+        budgets: caduceus::review::engine::r#loop::LoopBudgets::default(),
         started_at: None,
         finished_at: None,
     }

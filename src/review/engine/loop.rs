@@ -1,0 +1,285 @@
+//! Budgeted finder tool loop (Phase 1 §1.5).
+//!
+//! Rounds, calls, tool bytes, and wall-clock all bound the
+//! loop; cancellation is checked between rounds and calls.
+//! Tool results are untrusted data on every round. Malformed
+//! tool-call arguments become a per-call tool error
+//! (`Rejected(InvalidArgs)`), never a whole-response failure
+//! (B3). On exhaustion exactly one forced final no-tools call
+//! asks for findings from gathered evidence (B9); if that
+//! cannot be decoded the finder degrades to an empty,
+//! explicitly-incomplete outcome — the run never hangs and
+//! never silently drops the review. Only a transport failure
+//! on the final call propagates as an execution error.
+
+use std::time::Instant;
+
+use serde_json::Value;
+
+use super::finder::{
+    build_messages, parse_candidates, resolve_candidates, FinderInputs, FinderOutcome,
+};
+use super::prep::PrepBundle;
+use super::synth::truncate_bytes;
+use super::tools::{RepoTools, ToolResult};
+use crate::infra::error::{scrub, CaduceusError, CaduceusResult};
+use crate::llm::client::{redact_secret_value, ChatClient};
+use crate::llm::types::{ChatMessage, ChatRequest, ChatResponse, ToolCall};
+use crate::review::TokenUsage;
+
+/// Round budget (model turns that may carry tool calls).
+pub const MAX_ROUNDS: usize = 12;
+/// Total executed tool-call budget.
+pub const MAX_CALLS: usize = 40;
+/// Total tool-result bytes served to the model.
+pub const MAX_TOOL_BYTES: usize = 1024 * 1024;
+
+/// Loop limits plus the wall-clock deadline.
+#[derive(Clone, Copy, Debug)]
+pub struct LoopBudgets {
+    pub max_rounds: usize,
+    pub max_calls: usize,
+    pub max_tool_bytes: usize,
+    pub deadline: Option<Instant>,
+}
+
+impl Default for LoopBudgets {
+    fn default() -> Self {
+        Self {
+            max_rounds: MAX_ROUNDS,
+            max_calls: MAX_CALLS,
+            max_tool_bytes: MAX_TOOL_BYTES,
+            deadline: None,
+        }
+    }
+}
+
+fn invalid_args(call: &ToolCall, detail: &str) -> String {
+    format!(
+        "error: invalid arguments for {} ({}): arguments rejected",
+        call.name, detail
+    )
+}
+
+fn string_arg(args: &Value, key: &str) -> Option<String> {
+    args.get(key).and_then(Value::as_str).map(str::to_string)
+}
+
+async fn execute_tool(
+    tools: &RepoTools,
+    call: &ToolCall,
+    args: &Value,
+) -> Result<ToolResult, String> {
+    match call.name.as_str() {
+        "read_file" => {
+            let path = string_arg(args, "path")
+                .ok_or_else(|| invalid_args(call, "missing string path"))?;
+            tools.read_file(&path).await.map_err(|e| e.to_string())
+        }
+        "list_files" => {
+            let prefix = string_arg(args, "prefix");
+            tools
+                .list_files(prefix.as_deref())
+                .map_err(|e| e.to_string())
+        }
+        "search" => {
+            let pattern = string_arg(args, "pattern")
+                .ok_or_else(|| invalid_args(call, "missing string pattern"))?;
+            tools.search(&pattern).await.map_err(|e| e.to_string())
+        }
+        "file_diff" => {
+            let path = string_arg(args, "path")
+                .ok_or_else(|| invalid_args(call, "missing string path"))?;
+            tools.file_diff(&path).await.map_err(|e| e.to_string())
+        }
+        other => Err(invalid_args(call, &format!("unknown tool {other}"))),
+    }
+}
+
+fn tool_result_message(result: &Result<ToolResult, String>, secret: Option<&str>) -> String {
+    match result {
+        Ok(out) => {
+            let redacted = redact_secret_value(&out.text, secret);
+            let fenced = crate::worker::prompt::sanitise_fences(&scrub(&redacted));
+            let mut text = format!("[untrusted tool result]\n```\n{fenced}\n```");
+            if out.truncated {
+                text.push_str("\n[result truncated by the tool]");
+            }
+            text
+        }
+        Err(e) => format!("[tool error] {e}"),
+    }
+}
+
+fn cancelled(inputs: &FinderInputs<'_>) -> bool {
+    inputs.cancel.as_ref().is_some_and(|t| t.is_cancelled())
+}
+
+fn past_deadline(budgets: &LoopBudgets) -> bool {
+    budgets.deadline.is_some_and(|d| Instant::now() >= d)
+}
+
+/// Run the finder with tools. See module docs for the
+/// exhaustion contract.
+pub async fn run_finder_loop<C: ChatClient>(
+    client: &C,
+    model: &str,
+    prep: &PrepBundle,
+    tools: &RepoTools,
+    inputs: &FinderInputs<'_>,
+    budgets: LoopBudgets,
+) -> CaduceusResult<FinderOutcome> {
+    let mut messages = build_messages(prep, inputs.secret.as_deref());
+    let mut usage_responses: Vec<Option<TokenUsage>> = Vec::new();
+    let mut model_used = model.to_string();
+    let mut executed_calls: u32 = 0;
+    let mut tool_bytes: usize = 0;
+    let mut exhausted_reason: Option<String> = None;
+    let mut repair_used = false;
+
+    'rounds: for _round in 0..budgets.max_rounds {
+        if cancelled(inputs) {
+            return Err(CaduceusError::Cancelled);
+        }
+        if past_deadline(&budgets) {
+            exhausted_reason = Some("wall-clock deadline reached".to_string());
+            break;
+        }
+        let mut request = ChatRequest::new(model, messages.clone());
+        request.tools = RepoTools::tool_defs();
+        request.cancel = inputs.cancel.clone();
+        let response: ChatResponse = client.complete(request).await?;
+        if !response.model.is_empty() {
+            model_used = response.model.clone();
+        }
+        usage_responses.push(response.usage.clone());
+        if response.tool_calls.is_empty() {
+            let content = response.content.clone().unwrap_or_default();
+            match parse_candidates(&content) {
+                Ok(candidates) => {
+                    let (captures, drops) =
+                        resolve_candidates(candidates, tools, inputs.voice_cfg).await;
+                    return Ok(FinderOutcome {
+                        captures,
+                        drops,
+                        usage_responses,
+                        model_used,
+                        tool_calls: executed_calls,
+                        degraded: None,
+                    });
+                }
+                Err(e) => {
+                    if repair_used {
+                        exhausted_reason = Some(format!("final findings decode failed: {e}"));
+                        break;
+                    }
+                    repair_used = true;
+                    messages.push(ChatMessage::user(format!(
+                        "Your reply could not be used: {}\n{}",
+                        truncate_bytes(&e, 2048),
+                        "Reply with exactly one JSON object matching the schema, \
+                         or call tools to gather more evidence first."
+                    )));
+                    continue;
+                }
+            }
+        }
+
+        messages.push(ChatMessage::assistant_tool_calls(
+            response.tool_calls.clone(),
+        ));
+        for call in &response.tool_calls {
+            if cancelled(inputs) {
+                return Err(CaduceusError::Cancelled);
+            }
+            if executed_calls as usize >= budgets.max_calls {
+                exhausted_reason = Some(format!(
+                    "tool-call budget exhausted ({} calls)",
+                    budgets.max_calls
+                ));
+                break 'rounds;
+            }
+            if past_deadline(&budgets) {
+                exhausted_reason = Some("wall-clock deadline reached".to_string());
+                break 'rounds;
+            }
+            // B3: malformed arguments are a per-call tool error.
+            let result = match serde_json::from_str::<Value>(&call.arguments) {
+                Ok(args) if args.is_object() => execute_tool(tools, call, &args).await,
+                _ => Err(invalid_args(call, "arguments are not a JSON object")),
+            };
+            executed_calls += 1;
+            let text = tool_result_message(&result, inputs.secret.as_deref());
+            tool_bytes = tool_bytes.saturating_add(text.len());
+            messages.push(ChatMessage::tool_result(call.id.clone(), text));
+            if tool_bytes >= budgets.max_tool_bytes {
+                exhausted_reason = Some(format!(
+                    "tool-byte budget exhausted ({} bytes)",
+                    budgets.max_tool_bytes
+                ));
+                break 'rounds;
+            }
+        }
+    }
+
+    let reason = exhausted_reason
+        .unwrap_or_else(|| format!("round budget exhausted ({} rounds)", budgets.max_rounds));
+
+    // B9: one forced final no-tools call (inside the deadline,
+    // outside the tool budget). Past the deadline or cancelled,
+    // degrade immediately — never hang.
+    if cancelled(inputs) {
+        return Err(CaduceusError::Cancelled);
+    }
+    if past_deadline(&budgets) {
+        return Ok(FinderOutcome {
+            captures: Vec::new(),
+            drops: Vec::new(),
+            usage_responses,
+            model_used,
+            tool_calls: executed_calls,
+            degraded: Some(format!("incomplete review: {reason}")),
+        });
+    }
+    messages.push(ChatMessage::user(
+        "Tool budget exhausted. Emit your findings now as exactly one JSON \
+         object matching the schema, citing only evidence already served \
+         to you. If you have no supported findings, reply {\"findings\":[]}.",
+    ));
+    let mut final_request = ChatRequest::new(model, messages);
+    // Import here to keep the strict-schema builder next to its use.
+    final_request.response_format = Some(super::finder::strict_response_format());
+    final_request.cancel = inputs.cancel.clone();
+    let final_response: ChatResponse = client.complete(final_request).await?;
+    if !final_response.model.is_empty() {
+        model_used = final_response.model.clone();
+    }
+    usage_responses.push(final_response.usage.clone());
+
+    let content = final_response.content.clone().unwrap_or_default();
+    match parse_candidates(&content) {
+        Ok(candidates) => {
+            let (captures, drops) = resolve_candidates(candidates, tools, inputs.voice_cfg).await;
+            Ok(FinderOutcome {
+                captures,
+                drops,
+                usage_responses,
+                model_used,
+                tool_calls: executed_calls,
+                degraded: Some(format!(
+                    "incomplete review: {reason}; findings emitted in a final pass"
+                )),
+            })
+        }
+        Err(_) => Ok(FinderOutcome {
+            captures: Vec::new(),
+            drops: Vec::new(),
+            usage_responses,
+            model_used,
+            tool_calls: executed_calls,
+            degraded: Some(format!(
+                "incomplete review: {reason}; final synthesis could not be decoded"
+            )),
+        }),
+    }
+}
