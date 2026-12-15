@@ -279,3 +279,125 @@ fn cli_config_check_exit_codes_output_and_warning() {
     assert_eq!(doc["findings"][0]["kind"], "removed");
     assert_eq!(doc["warnings"].as_array().expect("warnings").len(), 1);
 }
+
+// --- load_config_section_from_env precedence (barkley warning) ---
+
+use caduceus::config::load::load_config_section_from_env;
+use caduceus::config::RawEnv;
+
+fn write_standalone(home: &std::path::Path, state_dir: &str) -> std::path::PathBuf {
+    let path = home.join(".config/caduceus/config.yaml");
+    std::fs::create_dir_all(path.parent().expect("parent")).expect("mkdirs");
+    std::fs::write(&path, format!("state_dir: \"{state_dir}\"\n")).expect("write standalone");
+    path
+}
+
+fn write_hermes(dir: &std::path::Path, body: &str) -> std::path::PathBuf {
+    std::fs::create_dir_all(dir).expect("mkdir hermes");
+    let path = dir.join("config.yaml");
+    std::fs::write(&path, body).expect("write hermes config");
+    path
+}
+
+#[test]
+fn env_chain_explicit_missing_file_is_hard_error() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let missing = dir.path().join("nope.yaml");
+    let env = RawEnv {
+        caduceus_config: Some(missing.to_string_lossy().to_string()),
+        ..RawEnv::default()
+    };
+    let err = load_config_section_from_env(&env).expect_err("missing explicit config must fail");
+    assert!(
+        format!("{err}").contains("but the file is missing"),
+        "got: {err}"
+    );
+}
+
+#[test]
+fn env_chain_hermes_without_section_falls_through_to_standalone() {
+    let home = tempfile::tempdir().expect("tempdir");
+    let hermes = tempfile::tempdir().expect("tempdir");
+    let standalone = write_standalone(home.path(), "/standalone-state");
+    write_hermes(hermes.path(), "model: some-model\n");
+    temp_env::with_vars(
+        [("HOME", Some(home.path().to_string_lossy().to_string()))],
+        || {
+            let env = RawEnv {
+                hermes_home: Some(hermes.path().to_string_lossy().to_string()),
+                ..RawEnv::default()
+            };
+            let (path, section) =
+                load_config_section_from_env(&env).expect("standalone fall-through resolves");
+            assert_eq!(path, standalone);
+            assert_eq!(
+                section.get("state_dir").and_then(|v| v.as_str()),
+                Some("/standalone-state")
+            );
+        },
+    );
+}
+
+#[test]
+fn env_chain_hermes_without_section_and_no_standalone_errors() {
+    let home = tempfile::tempdir().expect("tempdir");
+    let hermes = tempfile::tempdir().expect("tempdir");
+    write_hermes(hermes.path(), "model: some-model\n");
+    temp_env::with_vars(
+        [("HOME", Some(home.path().to_string_lossy().to_string()))],
+        || {
+            let env = RawEnv {
+                hermes_home: Some(hermes.path().to_string_lossy().to_string()),
+                ..RawEnv::default()
+            };
+            let err =
+                load_config_section_from_env(&env).expect_err("no usable candidate must fail");
+            assert!(
+                format!("{err}")
+                    .contains("Hermes config has no 'caduceus:' section and standalone config"),
+                "got: {err}"
+            );
+        },
+    );
+}
+
+#[test]
+fn env_chain_hermes_section_preferred_and_matches_loader() {
+    let home = tempfile::tempdir().expect("tempdir");
+    let hermes = tempfile::tempdir().expect("tempdir");
+    let standalone_state = home.path().join("standalone-state");
+    write_standalone(home.path(), &standalone_state.to_string_lossy());
+    let hermes_state = hermes.path().join("hermes-state");
+    let body = format!(
+        "caduceus:\n\
+         \x20 worker_command: [\"python3\", \"/tmp/bridge.py\"]\n\
+         \x20 state_dir: \"{}\"\n\
+         \x20 github_token: \"test-token\"\n\
+         \x20 reduced_containment_acknowledged: true\n\
+         \x20 watched_repos: [\"owner/repo\"]\n\
+         \x20 executor_mode: oci\n\
+         \x20 sandbox:\n\
+         \x20\x20 image: \"{VALID_IMAGE}\"\n",
+        hermes_state.display()
+    );
+    let hermes_path = write_hermes(hermes.path(), &body);
+    temp_env::with_vars(
+        [("HOME", Some(home.path().to_string_lossy().to_string()))],
+        || {
+            let env = RawEnv {
+                hermes_home: Some(hermes.path().to_string_lossy().to_string()),
+                ..RawEnv::default()
+            };
+            let (path, section) =
+                load_config_section_from_env(&env).expect("hermes section resolves");
+            assert_eq!(path, hermes_path);
+            assert_eq!(
+                section.get("state_dir").and_then(|v| v.as_str()),
+                Some(hermes_state.to_string_lossy().as_ref())
+            );
+            // Mirror property: the daemon loader picks the same file.
+            let cfg = Config::load_with_context(&env).expect("loader resolves same candidate");
+            assert_eq!(cfg.state_dir, hermes_state);
+        },
+    );
+}
