@@ -19,6 +19,7 @@ fn minimal_config(dir: &std::path::Path) -> std::path::PathBuf {
     let body = format!(
         "worker_command: [\"python3\", \"/tmp/bridge.py\"]\n\
          state_dir: \"{}/state\"\n\
+         github_token: \"test-token\"\n\
          reduced_containment_acknowledged: true\n\
          watched_repos: [\"owner/repo\"]\n\
          executor_mode: oci\n\
