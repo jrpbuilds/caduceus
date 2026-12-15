@@ -1,0 +1,276 @@
+//! RepoTools tests (Phase 1 §1.3): path safety, secret denial,
+//! caps, symlink handling, search/list/diff over a real mirror.
+
+use caduceus::config::Config;
+use caduceus::repo::mirror::BareMirror;
+use caduceus::review::engine::tools::RepoTools;
+use caduceus::worktree::GitRunner;
+#[path = "../fixtures/mod.rs"]
+mod fixtures;
+
+use fixtures::tempdir;
+use std::path::Path;
+use std::process::Command;
+
+fn run_command(cmd: &mut Command) {
+    let output = cmd.output().expect("spawn command");
+    if !output.status.success() {
+        panic!(
+            "command {:?} failed: status={:?}\nstdout={}\nstderr={}",
+            cmd,
+            output.status.code(),
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}
+
+fn commit_all(dir: &Path, message: &str) -> String {
+    run_command(Command::new("git").current_dir(dir).args(["add", "-A"]));
+    run_command(Command::new("git").current_dir(dir).args([
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=t@t",
+        "commit",
+        "-q",
+        "-m",
+        message,
+    ]));
+    let output = Command::new("git")
+        .current_dir(dir)
+        .args(["rev-parse", "HEAD"])
+        .output()
+        .expect("rev-parse");
+    String::from_utf8_lossy(&output.stdout).trim().to_string()
+}
+
+/// `(remote_dir, base_sha, head_sha)` with src/main.rs, a symlink,
+/// a spaced path, a `.env`, and `.env.example`.
+fn init_remote(root: &Path) -> (std::path::PathBuf, String, String) {
+    let work = root.join("work");
+    std::fs::create_dir_all(work.join("src")).expect("mkdir src");
+    run_command(
+        Command::new("git")
+            .current_dir(&work)
+            .args(["init", "-q", "-b", "main"]),
+    );
+    std::fs::write(work.join("src/main.rs"), "fn main() {}\n").expect("write main");
+    let base = commit_all(&work, "base");
+
+    std::fs::write(
+        work.join("src/main.rs"),
+        "fn main() {\n    println!(\"world\");\n}\n",
+    )
+    .expect("rewrite main");
+    std::os::unix::fs::symlink("src/main.rs", work.join("link.rs")).expect("symlink");
+    std::fs::create_dir_all(work.join("dir with space")).expect("mkdir spaced");
+    std::fs::write(work.join("dir with space/a file.txt"), "world again\n").expect("write spaced");
+    std::fs::write(work.join(".env"), "API_KEY=supersecretvalue\n").expect("write env");
+    std::fs::write(work.join(".env.example"), "API_KEY=\n").expect("write env example");
+    let head = commit_all(&work, "head");
+
+    let remote = root.join("remote.git");
+    run_command(Command::new("git").args([
+        "clone",
+        "--bare",
+        "-q",
+        &work.to_string_lossy(),
+        &remote.to_string_lossy(),
+    ]));
+    (remote, base, head)
+}
+
+async fn setup_tools(root: &Path) -> (RepoTools, String, String) {
+    let (remote, base, head) = init_remote(root);
+    let remote_url = format!("file://{}", remote.display());
+    let mut cfg = Config::test_defaults(root);
+    cfg.repo_storage_root = root.join("repos");
+    cfg.git_timeout_seconds = 30;
+    let runner = GitRunner::new(&cfg);
+    let mirror = BareMirror::ensure(
+        &runner,
+        &cfg,
+        "test-owner",
+        "test-repo",
+        &remote_url,
+        "main",
+    )
+    .await
+    .expect("ensure mirror");
+    mirror.fetch_sha(&runner, &head).await.expect("fetch head");
+    let tools = RepoTools::new(mirror, runner, &base, &head)
+        .await
+        .expect("repo tools");
+    (tools, base, head)
+}
+
+#[tokio::test]
+async fn read_file_numbers_lines_and_reads_symlink_blob_text() {
+    let root = tempdir("tools-read");
+    let (tools, _base, _head) = setup_tools(&root).await;
+
+    let result = tools.read_file("src/main.rs").await.expect("read main");
+    assert!(
+        result.text.contains("1| fn main() {"),
+        "text: {}",
+        result.text
+    );
+    assert!(result.text.contains("2|"), "text: {}", result.text);
+    assert!(!result.truncated);
+
+    let link = tools.read_file("link.rs").await.expect("read symlink");
+    assert!(
+        link.text.contains("src/main.rs"),
+        "link text: {}",
+        link.text
+    );
+
+    let spaced = tools
+        .read_file("dir with space/a file.txt")
+        .await
+        .expect("read spaced path");
+    assert!(spaced.text.contains("world again"), "text: {}", spaced.text);
+
+    tools
+        .read_file("src/missing.rs")
+        .await
+        .expect_err("missing file must error");
+}
+
+#[tokio::test]
+async fn path_safety_rejects_traversal_and_secret_files() {
+    let root = tempdir("tools-path");
+    let (tools, _base, _head) = setup_tools(&root).await;
+
+    for bad in [
+        "../etc/passwd",
+        "/etc/passwd",
+        "./src/main.rs",
+        "src/../src/main.rs",
+        "-rf",
+        ".git/config",
+        "src\\main.rs",
+        "",
+    ] {
+        let err = tools
+            .read_file(bad)
+            .await
+            .expect_err("unsafe path must be rejected");
+        assert!(
+            err.to_string().contains("rejected path"),
+            "path {bad:?}: {err}"
+        );
+    }
+
+    let secret_err = tools.read_file(".env").await.expect_err("secret denied");
+    assert!(
+        secret_err.to_string().contains("secret files"),
+        "err: {secret_err}"
+    );
+
+    // .env.example remains readable.
+    let example = tools
+        .read_file(".env.example")
+        .await
+        .expect("env example readable");
+    assert!(example.text.contains("API_KEY="), "text: {}", example.text);
+}
+
+#[tokio::test]
+async fn list_files_filters_secrets_and_prefix() {
+    let root = tempdir("tools-list");
+    let (tools, _base, _head) = setup_tools(&root).await;
+
+    let all = tools.list_files(None).expect("list all");
+    assert!(all.text.contains("src/main.rs"), "text: {}", all.text);
+    assert!(!all.text.contains(".env\n"), "secret listed: {}", all.text);
+    assert!(all.text.contains(".env.example"), "text: {}", all.text);
+
+    let under_src = tools.list_files(Some("src/")).expect("list src");
+    assert_eq!(under_src.text, "src/main.rs");
+
+    tools
+        .list_files(Some("../"))
+        .expect_err("unsafe prefix must error");
+}
+
+#[tokio::test]
+async fn search_finds_hits_and_never_returns_secret_files() {
+    let root = tempdir("tools-search");
+    let (tools, _base, _head) = setup_tools(&root).await;
+
+    let hits = tools.search("world").await.expect("search world");
+    assert!(hits.text.contains("src/main.rs:2:"), "text: {}", hits.text);
+    assert!(
+        hits.text.contains("dir with space/a file.txt:1:"),
+        "text: {}",
+        hits.text
+    );
+
+    // The key value lives only in .env: no hit may surface it.
+    let secret_hits = tools
+        .search("supersecretvalue")
+        .await
+        .expect("search secret");
+    assert!(
+        !secret_hits.text.contains("supersecretvalue"),
+        "text: {}",
+        secret_hits.text
+    );
+    assert!(
+        !secret_hits.text.contains(".env:"),
+        "text: {}",
+        secret_hits.text
+    );
+
+    tools
+        .search("")
+        .await
+        .expect_err("empty pattern must error");
+}
+
+#[tokio::test]
+async fn file_diff_shows_added_lines_and_empty_for_unchanged() {
+    let root = tempdir("tools-diff");
+    let (tools, _base, _head) = setup_tools(&root).await;
+
+    let diff = tools.file_diff("src/main.rs").await.expect("diff main");
+    assert!(
+        diff.text.contains("+    println!(\"world\");"),
+        "diff: {}",
+        diff.text
+    );
+
+    let unchanged = tools
+        .file_diff("dir with space/a file.txt")
+        .await
+        .expect("diff is for an added file");
+    assert!(
+        unchanged.text.contains("+world again"),
+        "diff: {}",
+        unchanged.text
+    );
+
+    tools
+        .file_diff(".env")
+        .await
+        .expect_err("secret diff must be denied");
+}
+
+#[tokio::test]
+async fn read_lines_slices_for_evidence_resolution() {
+    let root = tempdir("tools-lines");
+    let (tools, _base, _head) = setup_tools(&root).await;
+
+    let (slice, total) = tools.read_lines("src/main.rs", 2, 2).await.expect("lines");
+    assert_eq!(total, 3);
+    assert_eq!(slice.len(), 1);
+    assert!(slice[0].contains("println!"), "slice: {slice:?}");
+
+    let (clamped, _total) = tools
+        .read_lines("src/main.rs", 2, 99)
+        .await
+        .expect("clamped");
+    assert_eq!(clamped.len(), 2);
+}

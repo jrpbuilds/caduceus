@@ -622,6 +622,44 @@ impl BareMirror {
         Ok(files)
     }
 
+    /// Raw diff for one path between two endpoints (empty when the
+    /// path is unchanged). The path travels after `--` as its own
+    /// argv element. Daemon-trusted callers pass paths already
+    /// validated at their boundary (prep names come from git
+    /// itself; tool paths pass `path_rejection_reason` first).
+    pub async fn diff_file(
+        &self,
+        runner: &GitRunner,
+        base_sha: &str,
+        head_sha: &str,
+        path: &str,
+    ) -> CaduceusResult<Vec<u8>> {
+        let output = runner
+            .run_args_raw(
+                "mirror-diff-file",
+                [
+                    "-C",
+                    &self.path.to_string_lossy(),
+                    "diff",
+                    base_sha,
+                    head_sha,
+                    "--",
+                    path,
+                ],
+            )
+            .await?;
+        if output.cancelled {
+            return Err(CaduceusError::Cancelled);
+        }
+        if output.timed_out || output.status != Some(0) {
+            return Err(CaduceusError::Git {
+                operation: "mirror-diff-file",
+                stderr: output.stderr,
+            });
+        }
+        Ok(output.stdout)
+    }
+
     /// Expose the mirror path.
     pub fn path(&self) -> &Path {
         &self.path
