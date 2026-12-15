@@ -25,6 +25,7 @@
 //! Out of scope here (later issues): migrations, executor
 //! targets, CLI.
 
+pub mod engine;
 pub mod finalize;
 pub mod packs;
 pub mod sticky_comment;
@@ -557,7 +558,7 @@ pub fn derive_verdict(findings: &[FindingV2]) -> Verdict {
 
 /// Snake-case wire name for a category (fingerprint material must
 /// not depend on the Rust variant spelling).
-fn category_wire_name(category: Category) -> &'static str {
+pub(crate) fn category_wire_name(category: Category) -> &'static str {
     match category {
         Category::Correctness => "correctness",
         Category::Security => "security",
@@ -1019,12 +1020,36 @@ pub fn validate_review_result(result: &ReviewResult) -> CaduceusResult<()> {
 /// Why a `Finding.path` is malformed: repo-relative means no
 /// leading `/`, no `..` component, and no control characters (NUL,
 /// newlines, tabs — `char::is_control` covers them all).
-fn path_rejection_reason(path: &str) -> Option<&'static str> {
+/// Maximum byte length of a repo-relative path (Phase 1 §1.3
+/// RepoTools boundary; the same authority now backs finding
+/// validation).
+pub const MAX_REPO_PATH_BYTES: usize = 2048;
+
+pub(crate) fn path_rejection_reason(path: &str) -> Option<&'static str> {
+    if path.is_empty() {
+        return Some("path must not be empty");
+    }
+    if path.len() > MAX_REPO_PATH_BYTES {
+        return Some("path exceeds the maximum length");
+    }
     if path.starts_with('/') {
         return Some("path must be repo-relative (no leading '/')");
     }
-    if path.split('/').any(|component| component == "..") {
+    if path.contains('\\') {
+        return Some("path must not contain backslash separators");
+    }
+    if path == ".git" || path.starts_with(".git/") {
+        return Some("path must not reference '.git'");
+    }
+    let mut components = path.split('/');
+    if components.any(|component| component == "..") {
         return Some("path must not contain '..' components");
+    }
+    if path
+        .split('/')
+        .any(|component| component == "." || component.starts_with('-'))
+    {
+        return Some("path components must not be '.' or start with '-'");
     }
     if path.chars().any(|c| c.is_control()) {
         return Some("path contains control characters");

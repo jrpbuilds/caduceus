@@ -1,0 +1,286 @@
+//! Prep-bundle tests (Phase 1 §1.1): classification, skip
+//! manifest, and added-line parsing.
+
+use caduceus::review::engine::prep::{
+    classify_path_skip, is_secret_path, parse_added_lines, ChangedFile, PrepBundle, SkipReason,
+    SkippedFile,
+};
+use caduceus::review::{RepositoryId, ReviewTarget};
+#[path = "../fixtures/mod.rs"]
+mod fixtures;
+
+use fixtures::tempdir;
+
+#[test]
+fn secret_paths_are_only_dotenv_except_example() {
+    assert!(is_secret_path(".env"));
+    assert!(is_secret_path("app/.env.local"));
+    assert!(is_secret_path("app/.env.production"));
+    assert!(!is_secret_path(".env.example"));
+    assert!(!is_secret_path("app/.env.example"));
+    assert!(!is_secret_path("src/main.rs"));
+    assert!(!is_secret_path("environment.rs"));
+}
+
+#[test]
+fn path_classification_covers_lockfile_vendor_generated() {
+    assert_eq!(classify_path_skip("Cargo.lock"), Some(SkipReason::Lockfile));
+    assert_eq!(
+        classify_path_skip("sub/package-lock.json"),
+        Some(SkipReason::Lockfile)
+    );
+    assert_eq!(classify_path_skip("yarn.lock"), Some(SkipReason::Lockfile));
+    assert_eq!(
+        classify_path_skip("vendor/lib.rs"),
+        Some(SkipReason::Vendor)
+    );
+    assert_eq!(
+        classify_path_skip("node_modules/x/index.js"),
+        Some(SkipReason::Vendor)
+    );
+    assert_eq!(
+        classify_path_skip("target/debug/build.rs"),
+        Some(SkipReason::Vendor)
+    );
+    assert_eq!(
+        classify_path_skip("web/app.min.js"),
+        Some(SkipReason::Generated)
+    );
+    assert_eq!(
+        classify_path_skip("web/app.js.map"),
+        Some(SkipReason::Generated)
+    );
+    assert_eq!(classify_path_skip("src/main.rs"), None);
+    assert_eq!(classify_path_skip(".env"), Some(SkipReason::SecretFile));
+}
+
+#[test]
+fn skip_reason_wire_names_are_stable() {
+    assert_eq!(SkipReason::SecretFile.as_str(), "secret_file");
+    assert_eq!(SkipReason::TooManyFiles.as_str(), "too_many_files");
+}
+
+#[test]
+fn added_lines_parse_with_new_side_numbers() {
+    let diff = "\
+diff --git a/src/main.rs b/src/main.rs
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -1,3 +1,5 @@ fn main() {
+ context one
+-removed line
++added first
+ context two
++added second
+\\ No newline at end of file
+";
+    let added = parse_added_lines(diff);
+    assert_eq!(added.len(), 2, "added: {added:?}");
+    assert_eq!(added[0].line, 2);
+    assert_eq!(added[0].text, "added first");
+    assert_eq!(added[1].line, 4);
+    assert_eq!(added[1].text, "added second");
+}
+
+#[test]
+fn added_lines_handle_multiple_hunks_and_empty_additions() {
+    let diff = "\
+@@ -10,2 +10,3 @@
+ keep
++
+ more
+@@ -40,1 +42,2 @@
+ keep2
++tail
+";
+    let added = parse_added_lines(diff);
+    assert_eq!(added.len(), 2, "added: {added:?}");
+    assert_eq!(added[0].line, 11);
+    assert_eq!(added[0].text, "");
+    assert_eq!(added[1].line, 43);
+    assert_eq!(added[1].text, "tail");
+}
+
+fn run_command(cmd: &mut std::process::Command) {
+    let output = cmd.output().expect("spawn command");
+    if !output.status.success() {
+        panic!(
+            "command {:?} failed: status={:?}\nstdout={}\nstderr={}",
+            cmd,
+            output.status.code(),
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}
+
+fn commit_all(dir: &std::path::Path, message: &str) -> String {
+    run_command(
+        std::process::Command::new("git")
+            .current_dir(dir)
+            .args(["add", "-A"]),
+    );
+    run_command(std::process::Command::new("git").current_dir(dir).args([
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=t@t",
+        "commit",
+        "-q",
+        "-m",
+        message,
+    ]));
+    let output = std::process::Command::new("git")
+        .current_dir(dir)
+        .args(["rev-parse", "HEAD"])
+        .output()
+        .expect("rev-parse");
+    String::from_utf8_lossy(&output.stdout).trim().to_string()
+}
+
+#[tokio::test]
+async fn build_prep_classifies_and_parses_real_diff() {
+    use caduceus::config::Config;
+    use caduceus::repo::mirror::BareMirror;
+    use caduceus::review::engine::prep::build_prep;
+    use caduceus::worktree::GitRunner;
+
+    let root = tempdir("prep-build");
+    let work = root.join("work");
+    std::fs::create_dir_all(&work).expect("mkdir work");
+    run_command(
+        std::process::Command::new("git")
+            .current_dir(&work)
+            .args(["init", "-q", "-b", "main"]),
+    );
+    std::fs::write(work.join("main.txt"), "alpha\nbeta\n").expect("write main");
+    std::fs::write(work.join("Cargo.lock"), "version = 3\n").expect("write lock");
+    let base = commit_all(&work, "base");
+    std::fs::write(work.join("main.txt"), "alpha\nbeta\ngamma added\n").expect("rewrite main");
+    std::fs::write(work.join("Cargo.lock"), "version = 4\n").expect("rewrite lock");
+    std::fs::write(work.join(".env"), "API_KEY=supersecret\n").expect("write env");
+    let head = commit_all(&work, "head");
+
+    let remote = root.join("remote.git");
+    run_command(std::process::Command::new("git").args([
+        "clone",
+        "--bare",
+        "-q",
+        &work.to_string_lossy(),
+        &remote.to_string_lossy(),
+    ]));
+
+    let mut cfg = Config::test_defaults(&root);
+    cfg.repo_storage_root = root.join("repos");
+    cfg.git_timeout_seconds = 30;
+    let runner = GitRunner::new(&cfg);
+    let remote_url = format!("file://{}", remote.display());
+    let mirror = BareMirror::ensure(
+        &runner,
+        &cfg,
+        "test-owner",
+        "test-repo",
+        &remote_url,
+        "main",
+    )
+    .await
+    .expect("ensure mirror");
+    mirror.fetch_sha(&runner, &head).await.expect("fetch head");
+
+    let review_target = ReviewTarget {
+        repository: RepositoryId {
+            owner: "test-owner".to_string(),
+            repo: "test-repo".to_string(),
+        },
+        pull_request: 7,
+        head_sha: head.clone(),
+        base_sha: base.clone(),
+        base_ref: "main".to_string(),
+        merge_base: base.clone(),
+    };
+    let bundle = build_prep(
+        &mirror,
+        &runner,
+        &review_target,
+        "Title",
+        "body",
+        "",
+        vec![],
+    )
+    .await
+    .expect("build prep");
+
+    assert_eq!(bundle.changed_files.len(), 1, "bundle: {bundle:?}");
+    let changed = &bundle.changed_files[0];
+    assert_eq!(changed.path, "main.txt");
+    assert_eq!(changed.added_lines.len(), 1);
+    assert_eq!(changed.added_lines[0].line, 3);
+    assert_eq!(changed.added_lines[0].text, "gamma added");
+
+    let reasons: Vec<(&str, SkipReason)> = bundle
+        .skipped_files
+        .iter()
+        .map(|s| (s.path.as_str(), s.reason))
+        .collect();
+    assert!(
+        reasons.contains(&(".env", SkipReason::SecretFile)),
+        "skipped: {reasons:?}"
+    );
+    assert!(
+        reasons.contains(&("Cargo.lock", SkipReason::Lockfile)),
+        "skipped: {reasons:?}"
+    );
+}
+
+fn target() -> ReviewTarget {
+    ReviewTarget {
+        repository: RepositoryId {
+            owner: "test-owner".to_string(),
+            repo: "test-repo".to_string(),
+        },
+        pull_request: 7,
+        head_sha: "a".repeat(40),
+        base_sha: "b".repeat(40),
+        base_ref: "main".to_string(),
+        merge_base: "c".repeat(40),
+    }
+}
+
+#[test]
+fn skip_manifest_lists_reason_per_file() {
+    let bundle = PrepBundle {
+        target: target(),
+        pr_title: "t".to_string(),
+        pr_body: String::new(),
+        discussion: String::new(),
+        changed_files: vec![ChangedFile {
+            path: "src/main.rs".to_string(),
+            orig_path: None,
+            status: 'M',
+            diff: String::new(),
+            added_lines: vec![],
+        }],
+        skipped_files: vec![
+            SkippedFile {
+                path: ".env".to_string(),
+                reason: SkipReason::SecretFile,
+                bytes: 42,
+            },
+            SkippedFile {
+                path: "Cargo.lock".to_string(),
+                reason: SkipReason::Lockfile,
+                bytes: 10_000,
+            },
+        ],
+        prior_findings: vec![],
+    };
+    let manifest = bundle.skip_manifest();
+    assert!(
+        manifest.contains("- .env (secret_file)"),
+        "manifest: {manifest}"
+    );
+    assert!(
+        manifest.contains("- Cargo.lock (lockfile)"),
+        "manifest: {manifest}"
+    );
+}

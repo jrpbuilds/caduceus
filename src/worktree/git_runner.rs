@@ -1,4 +1,4 @@
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::path::Path;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -282,6 +282,35 @@ impl GitRunner {
     pub async fn run_in_raw(
         &self,
         _cfg: &Config,
+        operation: &'static str,
+        args: &[&OsStr],
+        cwd: Option<&Path>,
+    ) -> CaduceusResult<GitOutputRaw> {
+        self.run_in_raw_inner(operation, args, cwd).await
+    }
+
+    /// Owner-free variant of [`run_in_raw`] for callers that hold no
+    /// `Config` (the bare-mirror reader helpers). Same wait-loop,
+    /// timeout, cancellation, and env-scrubbing.
+    pub async fn run_args_raw<I, S>(
+        &self,
+        operation: &'static str,
+        args: I,
+    ) -> CaduceusResult<GitOutputRaw>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<OsStr>,
+    {
+        let owned: Vec<OsString> = args
+            .into_iter()
+            .map(|arg| arg.as_ref().to_os_string())
+            .collect();
+        let borrowed: Vec<&OsStr> = owned.iter().map(OsString::as_os_str).collect();
+        self.run_in_raw_inner(operation, &borrowed, None).await
+    }
+
+    async fn run_in_raw_inner(
+        &self,
         operation: &'static str,
         args: &[&OsStr],
         cwd: Option<&Path>,
