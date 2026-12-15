@@ -170,6 +170,7 @@ const DENIED_EXACT_VARS: &[&str] = &[
     "GH_TOKEN",
     "CADUCEUS_GITHUB_TOKEN",
     "AUTO_ISSUE_GITHUB_TOKEN",
+    "CADUCEUS_LLM_API_KEY",
 ];
 
 /// Daemon-internal secrets are any `CADUCEUS_*` variable that

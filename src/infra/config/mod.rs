@@ -32,7 +32,12 @@ use crate::infra::error::{CaduceusError, CaduceusResult};
 /// GitHub credential variable names that must never appear in the
 /// worker environment allowlist, even if the operator explicitly adds
 /// them. Source: the worker-result contract in `src/worker/worker_contract.rs`.
-pub const DENIED_ENV_VARS: &[&str] = &["GITHUB_TOKEN", "CADUCEUS_GITHUB_TOKEN", "GH_TOKEN"];
+pub const DENIED_ENV_VARS: &[&str] = &[
+    "GITHUB_TOKEN",
+    "CADUCEUS_GITHUB_TOKEN",
+    "GH_TOKEN",
+    "CADUCEUS_LLM_API_KEY",
+];
 
 /// Worker command tokens that are always rejected as interpolation.
 const FORBIDDEN_INTERPOLATION_TOKENS: &[&str] = &["$HOME", "${HOME}", "~", "$USER"];
@@ -459,6 +464,81 @@ pub struct Config {
     /// GitHub label is reserved but inert — no daemon code
     /// polls it and PR eligibility never requires it.
     pub auto_review: Option<AutoReviewConfig>,
+    /// LLM engine settings resolved from `CADUCEUS_LLM_*` env vars
+    /// (Phase 0.4). Never part of the YAML schema.
+    #[serde(skip)]
+    pub llm: LlmConfig,
+}
+
+/// LLM engine configuration (Phase 0.4 scaffolding).
+///
+/// Env-only by design (R04): `CADUCEUS_LLM_MODEL` is required for
+/// the future in-process engine (no silent default model),
+/// `CADUCEUS_LLM_API_KEY` stays out of YAML, worker env, and logs
+/// (`Debug` redacts it; `scrub` redacts assignments). Phase 0 reads
+/// these permissively — a missing model does not fail the legacy
+/// OCI path; `doctor --config-check` warns instead.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct LlmConfig {
+    /// `$CADUCEUS_LLM_BASE_URL` — optional; `None` = Phase 1 client
+    /// default.
+    pub base_url: Option<String>,
+    /// `$CADUCEUS_LLM_MODEL` — required by the in-process engine
+    /// (no silent default, R04); Phase 0 load does not enforce.
+    pub model: Option<String>,
+    /// `$CADUCEUS_LLM_MODEL_VERIFIER` — optional override (R04);
+    /// falls back to `model`. No synth override in v1.
+    pub verifier_model: Option<String>,
+    /// `$CADUCEUS_LLM_API_KEY` — secret; never Debug-printed,
+    /// never serialised, hard-denied from worker env.
+    pub api_key: Option<String>,
+}
+
+impl std::fmt::Debug for LlmConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LlmConfig")
+            .field("base_url", &self.base_url)
+            .field("model", &self.model)
+            .field("verifier_model", &self.verifier_model)
+            .field("api_key", &self.api_key.as_ref().map(|_| "<redacted>"))
+            .finish()
+    }
+}
+
+impl LlmConfig {
+    /// Resolve from the captured [`RawEnv`] snapshot. Permissive
+    /// in Phase 0: values are stored trimmed; empty/whitespace-only
+    /// values normalise to `None`. No URL validation yet — the
+    /// Phase 1 client validates `base_url` when it consumes it.
+    pub fn from_raw_env(env: &RawEnv) -> Self {
+        let clean = |v: &Option<String>| {
+            v.as_ref()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        };
+        Self {
+            base_url: clean(&env.caduceus_llm_base_url),
+            model: clean(&env.caduceus_llm_model),
+            verifier_model: clean(&env.caduceus_llm_model_verifier),
+            api_key: clean(&env.caduceus_llm_api_key),
+        }
+    }
+
+    /// Verifier model, falling back to the base model (R04).
+    pub fn model_for_verifier(&self) -> Option<&str> {
+        self.verifier_model.as_deref().or(self.model.as_deref())
+    }
+
+    /// Engine-entrypoint enforcement (Phase 1 calls this; Phase 0
+    /// load/doctor must not hard-fail on `None`).
+    pub fn require_model(&self) -> CaduceusResult<&str> {
+        self.model.as_deref().ok_or_else(|| {
+            CaduceusError::Config(
+                "CADUCEUS_LLM_MODEL is required for the 3.0 in-process engine (no default model)"
+                    .to_string(),
+            )
+        })
+    }
 }
 
 /// Loose deserialisation layer used to read the YAML before the source
@@ -547,6 +627,10 @@ pub struct RawEnv {
     pub caduceus_config: Option<String>,
     pub hermes_home: Option<String>,
     pub caduceus_dry_run: Option<String>,
+    pub caduceus_llm_base_url: Option<String>,
+    pub caduceus_llm_model: Option<String>,
+    pub caduceus_llm_api_key: Option<String>,
+    pub caduceus_llm_model_verifier: Option<String>,
 }
 
 impl RawEnv {
@@ -559,6 +643,14 @@ impl RawEnv {
                 .map(|v| v.to_string_lossy().to_string()),
             hermes_home: std::env::var_os("HERMES_HOME").map(|v| v.to_string_lossy().to_string()),
             caduceus_dry_run: std::env::var_os("CADUCEUS_DRY_RUN")
+                .map(|v| v.to_string_lossy().to_string()),
+            caduceus_llm_base_url: std::env::var_os("CADUCEUS_LLM_BASE_URL")
+                .map(|v| v.to_string_lossy().to_string()),
+            caduceus_llm_model: std::env::var_os("CADUCEUS_LLM_MODEL")
+                .map(|v| v.to_string_lossy().to_string()),
+            caduceus_llm_api_key: std::env::var_os("CADUCEUS_LLM_API_KEY")
+                .map(|v| v.to_string_lossy().to_string()),
+            caduceus_llm_model_verifier: std::env::var_os("CADUCEUS_LLM_MODEL_VERIFIER")
                 .map(|v| v.to_string_lossy().to_string()),
         }
     }
@@ -1186,6 +1278,7 @@ impl Config {
             reduced_containment_acknowledged,
             sandbox,
             auto_review,
+            llm: LlmConfig::from_raw_env(&ctx.env),
         })
     }
 
@@ -1297,6 +1390,7 @@ impl Config {
             // Auto Review disabled by default in tests; tests that
             // exercise the block set it explicitly.
             auto_review: None,
+            llm: LlmConfig::default(),
         }
     }
 

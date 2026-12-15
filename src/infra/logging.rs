@@ -394,7 +394,12 @@ pub fn redact(value: &str) -> String {
     // at rest, so its path is never loggable content — replace the
     // whole token before any other redaction.
     let mut redacted = redact_env_file_paths(value);
-    for needle in ["GITHUB_TOKEN", "CADUCEUS_GITHUB_TOKEN", "GH_TOKEN"] {
+    for needle in [
+        "GITHUB_TOKEN",
+        "CADUCEUS_GITHUB_TOKEN",
+        "GH_TOKEN",
+        "CADUCEUS_LLM_API_KEY",
+    ] {
         let mut search_from = 0usize;
         while let Some(pos) = redacted[search_from..].find(needle) {
             let abs = search_from + pos;

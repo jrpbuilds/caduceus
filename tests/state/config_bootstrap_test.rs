@@ -74,6 +74,7 @@ fn load_with_context_explicit_env_authoritative() {
         caduceus_config: Some(explicit.to_string_lossy().to_string()),
         hermes_home: Some(hermes_dir.to_string_lossy().to_string()),
         caduceus_dry_run: None,
+        ..RawEnv::default()
     };
     let cfg = Config::load_with_context(&env).expect("explicit path wins");
     assert_eq!(
@@ -90,6 +91,7 @@ fn load_with_context_explicit_missing_is_hard_error() {
         caduceus_config: Some(missing.to_string_lossy().to_string()),
         hermes_home: None,
         caduceus_dry_run: None,
+        ..RawEnv::default()
     };
     let err = Config::load_with_context(&env).expect_err("missing $CADUCEUS_CONFIG must fail");
     let msg = format!("{err:?}");
@@ -122,6 +124,7 @@ fn load_with_context_rejects_empty_hermes_home() {
         caduceus_config: None,
         hermes_home: Some(String::new()),
         caduceus_dry_run: None,
+        ..RawEnv::default()
     };
     let err = Config::load_with_context(&env).expect_err("empty HERMES_HOME must fail");
     let msg = format!("{err:?}");
@@ -134,6 +137,7 @@ fn load_with_context_rejects_relative_hermes_home() {
         caduceus_config: None,
         hermes_home: Some("relative/path".to_string()),
         caduceus_dry_run: None,
+        ..RawEnv::default()
     };
     let err = Config::load_with_context(&env).expect_err("relative HERMES_HOME must fail");
     let msg = format!("{err:?}");
@@ -161,6 +165,7 @@ fn load_with_context_hermes_then_standalone_fallback() {
         caduceus_config: None,
         hermes_home: Some(hermes_dir.to_string_lossy().to_string()),
         caduceus_dry_run: None,
+        ..RawEnv::default()
     };
     let cfg = Config::load_with_context(&env).expect("hermes config loads");
     assert_eq!(
@@ -183,6 +188,7 @@ fn load_with_context_hermes_missing_falls_to_standalone() {
         caduceus_config: None,
         hermes_home: Some(hermes_dir.to_string_lossy().to_string()),
         caduceus_dry_run: None,
+        ..RawEnv::default()
     };
     // This should error because HERMES_HOME/config.yaml doesn't exist
     // and neither does the standalone path (it's a virtual home dir).
@@ -211,6 +217,7 @@ fn load_resolves_default_worker_to_hermes_home_bridge() {
         caduceus_config: None,
         hermes_home: Some(hermes_dir.to_string_lossy().to_string()),
         caduceus_dry_run: None,
+        ..RawEnv::default()
     };
     let cfg = Config::load_with_context(&env).expect("config loads with default bridge");
     assert_eq!(
@@ -481,6 +488,7 @@ fn no_stubs_or_dev_notes_in_production_paths() {
         caduceus_config: None,
         hermes_home: Some(hermes_dir.to_string_lossy().to_string()),
         caduceus_dry_run: None,
+        ..RawEnv::default()
     };
     let err = Config::load_with_context(&env).expect_err("should fail with no sources");
     let msg = format!("{err:?}");

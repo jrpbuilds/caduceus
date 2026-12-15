@@ -892,6 +892,10 @@ name = "migration_3_0_test"
 path = "tests/config/migration_3_0_test.rs"
 
 [[test]]
+name = "llm_env_test"
+path = "tests/config/llm_env_test.rs"
+
+[[test]]
 name = "fork_quarantine_test"
 path = "tests/repo/fork_quarantine_test.rs"
 

@@ -193,6 +193,7 @@ worker_command: ["python3", "bridge.py"]
         caduceus_config: Some(config_path.to_string_lossy().to_string()),
         hermes_home: None,
         caduceus_dry_run: None,
+        ..RawEnv::default()
     };
     let err = Config::load_with_context(&env).expect_err("must reject");
     let msg = format!("{err:?}");
