@@ -190,6 +190,16 @@ impl ReqwestChatClient {
                 )));
             }
         }
+        if base_url
+            .path()
+            .trim_end_matches('/')
+            .ends_with("/chat/completions")
+        {
+            return Err(CaduceusError::Config(
+                "CADUCEUS_LLM_BASE_URL must be the gateway base, not the                  /chat/completions endpoint itself"
+                    .to_string(),
+            ));
+        }
         if let Some(api_key) = &llm.api_key {
             crate::infra::error::register_secret_value(api_key);
         }

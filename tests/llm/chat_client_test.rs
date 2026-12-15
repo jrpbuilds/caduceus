@@ -502,3 +502,11 @@ fn registered_secret_values_are_redacted_from_scrub_and_log_redact() {
     caduceus::error::register_secret_value("short7");
     assert!(caduceus::error::scrub("a short7 value").contains("short7"));
 }
+
+#[test]
+fn base_url_must_not_be_the_endpoint_itself() {
+    let cfg = llm_config("http://127.0.0.1:9/v1/chat/completions".to_string());
+    let err = ReqwestChatClient::new(&cfg, Duration::from_secs(5))
+        .expect_err("endpoint-as-base must be rejected");
+    assert!(matches!(err, CaduceusError::Config(_)), "err: {err:?}");
+}
