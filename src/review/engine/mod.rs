@@ -32,12 +32,15 @@ use crate::review::{
 use tokio_util::sync::CancellationToken;
 
 /// Inputs for one engine run (see [`run_engine`]).
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct EngineInputs<'a> {
     /// Voice configuration for per-finding checks (M8).
     pub voice_cfg: &'a Config,
-    /// LLM API key value for egress redaction, if any.
+    /// LLM API key value for egress redaction, if any. Never
+    /// rendered by `Debug` (security M4).
     pub secret: Option<String>,
+    /// Operator standing instruction for the trusted zone.
+    pub instruction: Option<String>,
     /// Finder model identifier (already resolved by the caller).
     pub model: String,
     pub cancel: Option<CancellationToken>,
@@ -47,6 +50,18 @@ pub struct EngineInputs<'a> {
     pub budgets: r#loop::LoopBudgets,
     pub started_at: Option<chrono::DateTime<chrono::Utc>>,
     pub finished_at: Option<chrono::DateTime<chrono::Utc>>,
+}
+
+impl std::fmt::Debug for EngineInputs<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EngineInputs")
+            .field("secret", &self.secret.as_ref().map(|_| "<redacted>"))
+            .field("model", &self.model)
+            .field("use_tools", &self.use_tools)
+            .field("started_at", &self.started_at)
+            .field("finished_at", &self.finished_at)
+            .finish_non_exhaustive()
+    }
 }
 
 /// Run the Phase 1 finder slice over a prep bundle: LLM finder
@@ -64,6 +79,8 @@ pub async fn run_engine<C: ChatClient>(
         voice_cfg: inputs.voice_cfg,
         secret: inputs.secret.clone(),
         cancel: inputs.cancel.clone(),
+        instruction: inputs.instruction.clone(),
+        deadline: inputs.budgets.deadline,
     };
     let outcome = if inputs.use_tools {
         r#loop::run_finder_loop(
@@ -95,7 +112,9 @@ pub async fn run_engine<C: ChatClient>(
         synth::aggregate_usage(&outcome.usage_responses),
         outcome.tool_calls,
         inputs.started_at,
-        inputs.finished_at,
+        // Callers pass `None` to have the run stamped at
+        // completion here — never sampled before the run (M6).
+        inputs.finished_at.or_else(|| Some(chrono::Utc::now())),
     );
     let result = ReviewResultV2 {
         schema_version: REVIEW_SCHEMA_VERSION_V2,

@@ -1,4 +1,6 @@
-//! Single-finder slice tests (Phase 1 §1.4): scripted fake
+//! Single-finder slice tests (Phase 1 §1.4; step-spec name
+//! `engine_finder_test.rs` — shipped as `engine_slice_test.rs`,
+//! deviation noted for matrix tracing per T-m5): scripted fake
 //! ChatClient over a real mirror. Pins the two-zone prompt,
 //! candidate decode + repair retry, evidence resolution,
 //! drop histogram, voice drop, style downgrade, and the
@@ -88,7 +90,7 @@ impl ChatClient for FakeClient {
             .lock()
             .expect("lock")
             .pop_front()
-            .unwrap_or_else(empty_response);
+            .expect("FakeClient queue exhausted: test under-queued its responses");
         Box::pin(async move { Ok(response) })
     }
 }
@@ -200,6 +202,7 @@ fn inputs(cfg: &Config) -> EngineInputs<'_> {
     EngineInputs {
         voice_cfg: cfg,
         secret: None,
+        instruction: None,
         model: "fake-model".to_string(),
         cancel: None,
         use_tools: false,

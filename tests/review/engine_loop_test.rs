@@ -87,7 +87,7 @@ impl ChatClient for FakeClient {
             .lock()
             .expect("lock")
             .pop_front()
-            .unwrap_or_else(|| json_response(r#"{"findings":[]}"#));
+            .expect("FakeClient queue exhausted: test under-queued its responses");
         Box::pin(async move { Ok(response) })
     }
 }
@@ -205,6 +205,7 @@ fn inputs<'a>(cfg: &'a Config, budgets: LoopBudgets) -> EngineInputs<'a> {
     EngineInputs {
         voice_cfg: cfg,
         secret: None,
+        instruction: None,
         model: "fake-model".to_string(),
         cancel: None,
         use_tools: true,

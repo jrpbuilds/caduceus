@@ -133,6 +133,30 @@ pub struct StaticReport {
     pub hits_dropped: usize,
 }
 
+/// Redact matches of EVERY credential pattern in `text`,
+/// regardless of which rule fired (security B1): a line carrying
+/// two different-shaped credentials must publish neither, and
+/// finder-minted snippets get the same treatment at mint time.
+pub(crate) fn redact_all_credential_patterns(text: &str) -> String {
+    let rules = compiled_rules();
+    let mut out = text.to_string();
+    for rule in rules.iter().filter(|r| r.def.redact_match) {
+        if !rule.regex.is_match(&out) {
+            continue;
+        }
+        let mut next = String::with_capacity(out.len());
+        let mut last = 0usize;
+        for m in rule.regex.find_iter(&out) {
+            next.push_str(&out[last..m.start()]);
+            next.push_str("\u{00ab}redacted\u{00bb}");
+            last = m.end();
+        }
+        next.push_str(&out[last..]);
+        out = next;
+    }
+    out
+}
+
 fn is_comment_line(text: &str) -> bool {
     let trimmed = text.trim_start();
     trimmed.starts_with("//")
@@ -226,31 +250,15 @@ pub fn run_static(bundle: &PrepBundle) -> StaticReport {
                     severity = Severity::Suggestion;
                 }
 
-                // Snippet comes from the scan window. Credential
-                // rules redact EVERY match on the line (B4): a
-                // second literal on the same line must never
-                // survive. The snippet is byte-capped at the
-                // validator's evidence budget (m3), cut at a
-                // char boundary after redaction.
-                let snippet: String = if rule.def.redact_match {
-                    let mut redacted = String::with_capacity(scan_text.len());
-                    let mut last = 0usize;
-                    for m in rule.regex.find_iter(scan_text) {
-                        redacted.push_str(&scan_text[last..m.start()]);
-                        redacted.push_str("\u{00ab}redacted\u{00bb}");
-                        last = m.end();
-                    }
-                    redacted.push_str(&scan_text[last..]);
-                    super::synth::truncate_bytes(
-                        &redacted,
-                        crate::review::MAX_EVIDENCE_SNIPPET_BYTES,
-                    )
-                } else {
-                    super::synth::truncate_bytes(
-                        scan_text,
-                        crate::review::MAX_EVIDENCE_SNIPPET_BYTES,
-                    )
-                };
+                // Snippet comes from the scan window, redacted
+                // across ALL credential patterns (security B1) —
+                // a non-credential rule firing on a credential
+                // line must not republish the other credential,
+                // and dedupe unions snippets across rules.
+                let snippet: String = super::synth::truncate_bytes(
+                    &redact_all_credential_patterns(scan_text),
+                    crate::review::MAX_EVIDENCE_SNIPPET_BYTES,
+                );
 
                 let id = finding_fingerprint(
                     rule.def.category,

@@ -735,13 +735,6 @@ pub(crate) async fn run_review_claim(
     Ok(TickOutcome::Processed)
 }
 
-/// Per-request HTTP timeout for the in-process chat client; the
-/// per-model ladder + retry policy bound the rest.
-const IN_PROCESS_HTTP_TIMEOUT_SECS: u64 = 120;
-/// Wall-clock budget for one in-process engine run (degrades to
-/// an incomplete-review result instead of hanging the claim).
-const IN_PROCESS_ENGINE_DEADLINE_SECS: u64 = 900;
-
 /// In-process engine dispatch (Phase 1 §1.4 wiring): fork runs
 /// read the quarantine clone as their mirror; other runs ensure
 /// the bare mirror and fetch the head SHA (unavailable SHA
@@ -785,6 +778,42 @@ async fn run_review_claim_in_process(
         Err(err) => {
             return handle_review_infra_or_retry(cfg, guard, &err, FailureClass::Terminal).await;
         }
+    };
+
+    // Build the chat client before any git prep (spec M1/M5):
+    // a base-URL/config fault is terminal-classified here, so
+    // a bad value fails once instead of re-running prep on
+    // every infra requeue. Per-request timeout is the D5 code
+    // constant; the run deadline below is worker_timeout_seconds.
+    let chat_client = match crate::llm::client::ReqwestChatClient::new(
+        &cfg.llm,
+        crate::llm::client::LLM_REQUEST_TIMEOUT,
+    ) {
+        Ok(client) => client,
+        Err(err) => {
+            let class = classify_error(&err);
+            return handle_review_infra_or_retry(cfg, guard, &err, class).await;
+        }
+    };
+
+    // Merge watch parity with the OCI arm (spec M7): a PR
+    // merged mid-run cancels the engine promptly and the run
+    // finishes skip instead of recording history.
+    let merge_watch = if crate::infra::config::cancel_on_merge(&cfg) {
+        let interval_secs = cfg
+            .auto_review()
+            .map(|ar| ar.merge_poll_interval_seconds)
+            .unwrap_or(crate::infra::config::DEFAULT_MERGE_POLL_INTERVAL_SECONDS);
+        Some(super::merge_watch::spawn(
+            Arc::clone(&client),
+            target.repository.owner.clone(),
+            target.repository.repo.clone(),
+            target.pull_request,
+            run_cancel.clone(),
+            std::time::Duration::from_secs(interval_secs),
+        ))
+    } else {
+        None
     };
 
     // Mirror: quarantine clone for forks (attached so terminal
@@ -905,42 +934,49 @@ async fn run_review_claim_in_process(
         }
     };
 
-    let chat_client = match crate::llm::client::ReqwestChatClient::new(
-        &cfg.llm,
-        std::time::Duration::from_secs(IN_PROCESS_HTTP_TIMEOUT_SECS),
-    ) {
-        Ok(client) => client,
-        Err(err) => {
-            let class = classify_error(&err);
-            return handle_review_infra_or_retry(cfg, guard, &err, class).await;
-        }
-    };
-
     emit_started(&target, &run_id);
     let started_at = services.clock.now();
-    let result = match run_engine(
+    let engine_result = run_engine(
         &chat_client,
         &prep,
         &tools,
         &EngineInputs {
             voice_cfg: &cfg,
             secret: cfg.llm.api_key.clone(),
+            instruction: (!cfg.worker_instruction.trim().is_empty())
+                .then(|| cfg.worker_instruction.clone()),
             model,
             cancel: Some(run_cancel),
             use_tools: true,
             budgets: LoopBudgets {
                 deadline: Some(
                     std::time::Instant::now()
-                        + std::time::Duration::from_secs(IN_PROCESS_ENGINE_DEADLINE_SECS),
+                        + std::time::Duration::from_secs(cfg.worker_timeout_seconds),
                 ),
                 ..LoopBudgets::default()
             },
             started_at: Some(started_at),
-            finished_at: Some(services.clock.now()),
+            // Stamped by the engine at completion (spec M6);
+            // sampling here would pre-date the run itself.
+            finished_at: None,
         },
     )
-    .await
-    {
+    .await;
+    let (merge_killed, merge_sha) = if let Some(watch) = merge_watch {
+        watch.join.abort();
+        let _ = watch.join.await;
+        let killed = watch.killed.load(std::sync::atomic::Ordering::Acquire);
+        let sha = watch.merge_commit_sha.lock().ok().and_then(|g| g.clone());
+        (killed, sha)
+    } else {
+        (false, None)
+    };
+    if merge_killed {
+        emit_cancelled_pr_merged(&target, &run_id, merge_sha.as_deref());
+        let _ = guard.finish_skip("review target gone: merged").await;
+        return Ok(TickOutcome::Processed);
+    }
+    let result = match engine_result {
         Ok(result) => result,
         Err(err) => {
             let class = classify_error(&err);

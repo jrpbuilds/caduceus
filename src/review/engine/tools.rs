@@ -46,6 +46,9 @@ pub struct ToolResult {
     pub truncated: bool,
 }
 
+/// Single-entry path -> blob-bytes cache shared across clones.
+type BlobCache = std::sync::Arc<std::sync::Mutex<Option<(String, std::sync::Arc<Vec<u8>>)>>>;
+
 /// Mirror-backed tools pinned to one `(merge_base, head_sha)`.
 #[derive(Clone)]
 pub struct RepoTools {
@@ -55,8 +58,15 @@ pub struct RepoTools {
     merge_base: String,
     tree: Vec<TreeEntry>,
     /// New-side paths renamed FROM a secret path (M8): their
-    /// diffs can carry secret bytes, so `file_diff` denies them.
+    /// diffs can carry secret bytes, so every content tool
+    /// denies them (security B2).
     renamed_from_secret: std::collections::HashSet<String>,
+    /// Path -> tree index for O(1) lookup (security B3: the
+    /// tree listing may hold 100k+ entries per span otherwise).
+    tree_index: std::collections::HashMap<String, usize>,
+    /// Single-entry blob-bytes cache for evidence resolution:
+    /// repeated spans on one path cost one subprocess pair.
+    blob_cache: BlobCache,
 }
 
 impl std::fmt::Debug for RepoTools {
@@ -79,17 +89,21 @@ impl RepoTools {
         head_sha: &str,
     ) -> CaduceusResult<Self> {
         let tree = mirror.list_tree(&runner, head_sha).await?;
+        // Fail closed (security B2): if the rename deny-set
+        // cannot be built, construction fails rather than
+        // silently disarming the deny.
         let renamed_from_secret = mirror
             .diff_names(&runner, merge_base, head_sha)
-            .await
-            .map(|names| {
-                names
-                    .iter()
-                    .filter(|n| n.orig_path.as_deref().is_some_and(is_secret_path))
-                    .map(|n| n.path.clone())
-                    .collect()
-            })
-            .unwrap_or_default();
+            .await?
+            .iter()
+            .filter(|n| n.orig_path.as_deref().is_some_and(is_secret_path))
+            .map(|n| n.path.clone())
+            .collect();
+        let tree_index = tree
+            .iter()
+            .enumerate()
+            .map(|(i, e)| (e.path.clone(), i))
+            .collect();
         Ok(Self {
             mirror,
             runner,
@@ -97,6 +111,8 @@ impl RepoTools {
             merge_base: merge_base.to_string(),
             tree,
             renamed_from_secret,
+            tree_index,
+            blob_cache: std::sync::Arc::new(std::sync::Mutex::new(None)),
         })
     }
 
@@ -188,7 +204,36 @@ impl RepoTools {
     }
 
     fn lookup(&self, path: &str) -> Option<&TreeEntry> {
-        self.tree.iter().find(|entry| entry.path == path)
+        self.tree_index.get(path).and_then(|&i| self.tree.get(i))
+    }
+
+    fn deny_renamed_secret(&self, path: &str) -> CaduceusResult<()> {
+        if self.renamed_from_secret.contains(path) {
+            return Err(CaduceusError::Other(format!(
+                "rejected path {path:?}: renamed from a secret file"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Blob bytes for `path` through the single-entry cache
+    /// (evidence resolution re-reads one file per span otherwise).
+    async fn blob_bytes(&self, path: &str) -> CaduceusResult<std::sync::Arc<Vec<u8>>> {
+        if let Ok(cache) = self.blob_cache.lock() {
+            if let Some((cached_path, bytes)) = cache.as_ref() {
+                if cached_path == path {
+                    return Ok(std::sync::Arc::clone(bytes));
+                }
+            }
+        }
+        let entry = self
+            .lookup(path)
+            .ok_or_else(|| CaduceusError::Other(format!("no such file at head: {path}")))?;
+        let bytes = std::sync::Arc::new(self.mirror.read_blob(&self.runner, &entry.oid).await?);
+        if let Ok(mut cache) = self.blob_cache.lock() {
+            *cache = Some((path.to_string(), std::sync::Arc::clone(&bytes)));
+        }
+        Ok(bytes)
     }
 
     /// Read a file at head, line-numbered, capped. A symlink blob
@@ -196,6 +241,7 @@ impl RepoTools {
     /// targets are never followed).
     pub async fn read_file(&self, path: &str) -> CaduceusResult<ToolResult> {
         Self::validate_path(path)?;
+        self.deny_renamed_secret(path)?;
         let entry = self
             .lookup(path)
             .ok_or_else(|| CaduceusError::Other(format!("no such file at head: {path}")))?;
@@ -238,25 +284,27 @@ impl RepoTools {
         end: u32,
     ) -> CaduceusResult<(Vec<String>, u32)> {
         Self::validate_path(path)?;
+        self.deny_renamed_secret(path)?;
         if start == 0 || end < start {
             return Err(CaduceusError::Other(format!(
                 "invalid line range {start}..={end}"
             )));
         }
-        let entry = self
-            .lookup(path)
-            .ok_or_else(|| CaduceusError::Other(format!("no such file at head: {path}")))?;
-        let bytes = self.mirror.read_blob(&self.runner, &entry.oid).await?;
+        let bytes = self.blob_bytes(path).await?;
+        // Stream lines over the byte slice (`str::lines` semantics:
+        // LF, optional CR stripped, no trailing empty line) —
+        // counting every line but allocating only the requested
+        // range (security B3: a 16 MiB newline blob must not
+        // materialise millions of owned Strings).
         let text = String::from_utf8_lossy(&bytes);
-        let lines: Vec<String> = text.lines().map(str::to_string).collect();
-        let total = lines.len() as u32;
-        let from = start.saturating_sub(1).min(total) as usize;
-        let to = end.min(total) as usize;
-        let slice: Vec<String> = if from >= to {
-            Vec::new()
-        } else {
-            lines[from..to].to_vec()
-        };
+        let mut slice: Vec<String> = Vec::new();
+        let mut total: u32 = 0;
+        for line in text.lines() {
+            total += 1;
+            if total >= start && total <= end {
+                slice.push(line.to_string());
+            }
+        }
         Ok((slice, total))
     }
 
@@ -276,7 +324,9 @@ impl RepoTools {
         let mut matches: Vec<&TreeEntry> = self
             .tree
             .iter()
-            .filter(|entry| !is_secret_path(&entry.path))
+            .filter(|entry| {
+                !is_secret_path(&entry.path) && !self.renamed_from_secret.contains(&entry.path)
+            })
             .filter(|entry| match prefix {
                 Some(prefix) if !prefix.is_empty() => {
                     entry.path == prefix || entry.path.starts_with(&format!("{prefix}/"))
@@ -315,7 +365,9 @@ impl RepoTools {
             .await?;
         let visible: Vec<_> = hits
             .into_iter()
-            .filter(|hit| !is_secret_path(&hit.path))
+            .filter(|hit| {
+                !is_secret_path(&hit.path) && !self.renamed_from_secret.contains(&hit.path)
+            })
             .collect();
         let truncated = visible.len() >= MAX_SEARCH_HITS;
         let mut text = String::new();

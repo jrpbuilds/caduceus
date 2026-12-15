@@ -36,6 +36,10 @@ pub const MAX_TOTAL_DIFF_BYTES: usize = 64 * 1024 * 1024;
 /// written by this daemon must replay identically in the Phase 2.4
 /// eval harness without live GitHub or a live mirror.
 pub const PREP_BUNDLE_SCHEMA_VERSION: u32 = 1;
+/// Byte cap for the rendered skip manifest (security M3): the
+/// manifest rides in every prompt round, so a many-thousand-file
+/// PR must not be able to blow the prompt budget by itself.
+pub const MAX_SKIP_MANIFEST_BYTES: usize = 8 * 1024;
 
 /// Why a changed file was excluded from the bundle.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -120,12 +124,45 @@ impl PrepBundle {
     /// template summary. Deterministic: prep order is git's diff
     /// order, which is path-sorted.
     pub fn skip_manifest(&self) -> String {
-        self.skipped_files
-            .iter()
-            .map(|skipped| format!("- {} ({})", skipped.path, skipped.reason.as_str()))
-            .collect::<Vec<_>>()
-            .join("\n")
+        let mut out = String::new();
+        let mut omitted = 0usize;
+        for skipped in &self.skipped_files {
+            let line = format!(
+                "- {} ({})\n",
+                manifest_display_path(&skipped.path),
+                skipped.reason.as_str()
+            );
+            if out.len() + line.len() > MAX_SKIP_MANIFEST_BYTES {
+                omitted += 1;
+                continue;
+            }
+            out.push_str(&line);
+        }
+        if omitted > 0 {
+            out.push_str(&format!("... {omitted} more skipped file(s) omitted\n"));
+        }
+        out.trim_end().to_string()
     }
+}
+
+/// Path text safe for the text summary/sticky: control
+/// characters, backticks, and the HTML/marker sequences that
+/// would let a crafted filename inject markdown lines are
+/// neutralised (security M2).
+fn manifest_display_path(path: &str) -> String {
+    let mut cleaned: String = path
+        .chars()
+        .map(|c| if c.is_control() || c == '`' { '?' } else { c })
+        .collect();
+    for needle in [
+        "<!-- caduceus-auto-review",
+        "</details>",
+        "</summary>",
+        "<details>",
+    ] {
+        cleaned = cleaned.replace(needle, &format!("<\u{200b}{}", &needle[1..]));
+    }
+    cleaned
 }
 
 fn basename(path: &str) -> &str {
@@ -136,8 +173,11 @@ fn basename(path: &str) -> &str {
 /// credentials: never diffed into a prompt, never readable via
 /// tools. Shared with `tools` so the deny set cannot drift.
 pub fn is_secret_path(path: &str) -> bool {
-    let base = basename(path);
-    base.starts_with(".env") && base != ".env.example"
+    // Case-insensitive (`.ENV` must not slip the deny), shaped
+    // as `.env`, `.env.<suffix>`, or `.envrc` — `.environment.ts`
+    // is an ordinary source file, not a secret (spec m10).
+    let lower = basename(path).to_lowercase();
+    lower == ".env" || lower == ".envrc" || (lower.starts_with(".env.") && lower != ".env.example")
 }
 
 const LOCKFILE_BASENAMES: &[&str] = &[
@@ -170,11 +210,7 @@ pub fn classify_path_skip(path: &str) -> Option<SkipReason> {
     {
         return Some(SkipReason::Vendor);
     }
-    if base.ends_with(".min.js")
-        || base.ends_with(".min.css")
-        || base.ends_with(".min.mjs")
-        || base.ends_with(".map")
-    {
+    if base.ends_with(".min.js") || base.ends_with(".min.css") || base.ends_with(".map") {
         return Some(SkipReason::Generated);
     }
     None
@@ -278,8 +314,8 @@ pub async fn build_prep(
         prior_findings,
         cancel,
     } = inputs;
-    let names = mirror
-        .diff_names(runner, &target.merge_base, &target.head_sha)
+    let (names, listing_truncated) = mirror
+        .diff_names_with_truncation(runner, &target.merge_base, &target.head_sha)
         .await?;
     let mut changed_files: Vec<ChangedFile> = Vec::new();
     let mut skipped_files: Vec<SkippedFile> = Vec::new();
@@ -323,6 +359,19 @@ pub async fn build_prep(
             skipped_files.push(path_skip(0));
             continue;
         }
+        if name.status == 'D' {
+            // Deleted files carry no diff text and no added
+            // lines (spec §1.1): the finder needs the name,
+            // never the removed body.
+            changed_files.push(ChangedFile {
+                path: name.path,
+                orig_path: name.orig_path,
+                status: name.status,
+                diff: String::new(),
+                added_lines: Vec::new(),
+            });
+            continue;
+        }
         if total_diff_bytes >= MAX_TOTAL_DIFF_BYTES {
             skipped_files.push(SkippedFile {
                 path: name.path,
@@ -356,7 +405,16 @@ pub async fn build_prep(
                 bytes,
             }),
             None => {
-                let added_lines = parse_added_lines(&diff);
+                // Mode-only changes carry no diff text either
+                // (spec M8): header lines only, no hunks.
+                let mode_only = !diff.contains("\n@@ ")
+                    && (diff.contains("old mode") || diff.contains("new mode"));
+                let (diff, added_lines) = if mode_only {
+                    (String::new(), Vec::new())
+                } else {
+                    let added_lines = parse_added_lines(&diff);
+                    (diff, added_lines)
+                };
                 changed_files.push(ChangedFile {
                     path: name.path,
                     orig_path: name.orig_path,
@@ -366,6 +424,17 @@ pub async fn build_prep(
                 });
             }
         }
+    }
+    if listing_truncated {
+        // B14 degraded prep (spec M9): the changed-file listing
+        // exceeded its byte cap, so the tail of the PR is
+        // unknown — record that honestly in the manifest
+        // instead of failing the whole run.
+        skipped_files.push(SkippedFile {
+            path: "(changed-file listing truncated at byte cap)".to_string(),
+            reason: SkipReason::TooManyFiles,
+            bytes: 0,
+        });
     }
     Ok(PrepBundle {
         schema_version: PREP_BUNDLE_SCHEMA_VERSION,
