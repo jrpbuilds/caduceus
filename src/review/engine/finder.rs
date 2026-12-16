@@ -28,7 +28,7 @@ use crate::llm::client::{redact_secret_value, ChatClient};
 use crate::llm::types::{ChatMessage, ChatRequest, ChatResponse, ReasoningEffort, ResponseFormat};
 use crate::review::packs::CORE_PACK;
 use crate::review::{
-    finding_fingerprint, Category, Evidence, FindingV2, Repro, ReproKind, Severity,
+    finding_fingerprint, Category, Evidence, FindingV3, Repro, ReproKind, Severity,
     MAX_FINDING_BODY_BYTES, MAX_FINDING_REMEDIATION_BYTES, MAX_FINDING_TITLE_BYTES,
     MAX_MODEL_NAME_BYTES, MAX_REPRO_DETAIL_BYTES, MAX_SYMBOL_BYTES,
 };
@@ -69,7 +69,7 @@ pub struct CapturedDrop {
 /// record, not a bare finding list.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CandidateCapture {
-    pub finding: FindingV2,
+    pub finding: FindingV3,
     /// Severity the finder proposed, before any downgrade.
     pub proposed_severity: Severity,
     /// Finder-reported confidence (Phase 1 has no gate).
@@ -107,7 +107,7 @@ impl FinderOutcome {
         counts
     }
 
-    pub fn findings(&self) -> Vec<FindingV2> {
+    pub fn findings(&self) -> Vec<FindingV3> {
         self.captures.iter().map(|c| c.finding.clone()).collect()
     }
 }
@@ -682,7 +682,7 @@ pub(crate) async fn resolve_candidates(
             &head,
         );
         captures.push(CandidateCapture {
-            finding: FindingV2 {
+            finding: FindingV3 {
                 id,
                 severity,
                 category: cand.category,
@@ -699,6 +699,9 @@ pub(crate) async fn resolve_candidates(
                 source_finder: "core".to_string(),
                 verifier: None,
                 legacy: false,
+                finder_confidence: Some(cand.confidence),
+                proposed_severity: if downgraded { Some(proposed) } else { None },
+                gate: None,
             },
             proposed_severity: proposed,
             finder_confidence: cand.confidence,

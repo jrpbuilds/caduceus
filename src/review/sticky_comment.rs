@@ -34,7 +34,7 @@ use crate::github::{check_voice_or_error, Client, Response, VoiceChannel, ACCEPT
 use crate::infra::config::{Config, PublicationMode};
 use crate::infra::error::{CaduceusError, CaduceusResult};
 use crate::review::{
-    category_wire_name, Finding, FindingV2, Review, ReviewState, ReviewV2, RunMeta, Severity,
+    category_wire_name, Finding, FindingV3, Review, ReviewState, ReviewV3, RunMetaV3, Severity,
     Verdict,
 };
 
@@ -304,16 +304,16 @@ fn short_sha(sha: &str) -> &str {
 }
 
 // ---------------------------------------------------------------------------
-// v2 renderer (pure) — Phase 1 §1.7
+// Canonical v3 renderer (pure) — Phase 1 §1.7 shape, Phase 2 canonical
 // ---------------------------------------------------------------------------
 
-/// Inputs to the v2 sticky renderer. Mirrors [`RenderInput`] field
+/// Inputs to the canonical v3 sticky renderer. Mirrors [`RenderInput`] field
 /// for field; `meta` is the native engine provenance (`None` in
 /// unit tests that only pin layout).
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct RenderInputV2<'a> {
-    pub review: &'a ReviewV2,
-    pub meta: Option<&'a RunMeta>,
+pub struct RenderInputV3<'a> {
+    pub review: &'a ReviewV3,
+    pub meta: Option<&'a RunMetaV3>,
     pub reviewed_head_sha: &'a str,
     pub current_head_sha: Option<&'a str>,
     pub review_generation: u64,
@@ -399,7 +399,7 @@ fn neutralised(text: &str) -> String {
     crate::worker::prompt::sanitise_fences(&neutralise_model_text(text))
 }
 
-fn finding_location(finding: &FindingV2) -> String {
+fn finding_location(finding: &FindingV3) -> String {
     match (&finding.path, finding.line) {
         (Some(path), Some(line)) => format!("{path}:{line}"),
         (Some(path), None) => path.clone(),
@@ -419,7 +419,7 @@ fn repro_kind_label(kind: crate::review::ReproKind) -> &'static str {
 /// One finding's table row (rendered contiguously with all
 /// other rows — an interleaved `<details>` block would
 /// terminate the GFM table after row 1, spec M11).
-fn render_finding_row_v2(finding: &FindingV2) -> String {
+fn render_finding_row_v3(finding: &FindingV3) -> String {
     format!(
         "| {} | {} | {} | {} | {} |\n",
         severity_label(finding.severity),
@@ -433,7 +433,7 @@ fn render_finding_row_v2(finding: &FindingV2) -> String {
 /// One finding's details block, emitted after the full table.
 /// Row+block are budgeted as one unit (see renderer): a
 /// finding appears in both or neither.
-fn render_finding_details_v2(finding: &FindingV2) -> String {
+fn render_finding_details_v3(finding: &FindingV3) -> String {
     let mut block = format!(
         "<details><summary>{} · {} · {}</summary>\n\n",
         severity_label(finding.severity),
@@ -479,8 +479,8 @@ fn render_finding_details_v2(finding: &FindingV2) -> String {
     block
 }
 
-fn findings_in_severity_order_v2(review: &ReviewV2) -> Vec<&FindingV2> {
-    let mut ordered: Vec<&FindingV2> = review.findings.iter().collect();
+fn findings_in_severity_order_v3(review: &ReviewV3) -> Vec<&FindingV3> {
+    let mut ordered: Vec<&FindingV3> = review.findings.iter().collect();
     ordered.sort_by_key(|finding| match finding.severity {
         Severity::Blocking => 0u8,
         Severity::Warning => 1,
@@ -489,33 +489,69 @@ fn findings_in_severity_order_v2(review: &ReviewV2) -> Vec<&FindingV2> {
     ordered
 }
 
-fn token_summary(meta: &RunMeta) -> String {
+/// Token figure for the footer (WA-1 display rule): partial
+/// iff any per-field count is below `usage_calls_total`.
+/// Migrated rows carry `0/0` counts (denominator unknown) and
+/// keep the legacy bare rendering — native v3 writers always
+/// stamp real counts, so `total == 0` with usage present only
+/// arises from migration.
+fn token_summary(meta: &RunMetaV3) -> String {
     let Some(usage) = &meta.usage else {
         return "—".to_string();
     };
+    let total_calls = meta.usage_calls_total;
+    let partial = total_calls > 0
+        && (meta.usage_prompt_n < total_calls
+            || meta.usage_completion_n < total_calls
+            || meta.usage_total_n < total_calls);
     if let Some(total) = usage.total_tokens {
-        return total.to_string();
+        return if partial {
+            format!("{total} (partial sum over reporting calls)")
+        } else {
+            total.to_string()
+        };
     }
     let mut parts: Vec<String> = Vec::new();
     if let Some(prompt) = usage.prompt_tokens {
-        parts.push(format!("prompt {prompt}"));
+        if partial && total_calls > 0 {
+            parts.push(format!(
+                "prompt {prompt} ({} of {})",
+                meta.usage_prompt_n, total_calls
+            ));
+        } else {
+            parts.push(format!("prompt {prompt}"));
+        }
     }
     if let Some(completion) = usage.completion_tokens {
-        parts.push(format!("completion {completion}"));
+        if partial && total_calls > 0 {
+            parts.push(format!(
+                "completion {completion} ({} of {})",
+                meta.usage_completion_n, total_calls
+            ));
+        } else {
+            parts.push(format!("completion {completion}"));
+        }
     }
     if parts.is_empty() {
         "—".to_string()
+    } else if partial && total_calls > 0 {
+        format!("{} (partial sum over reporting calls)", parts.join(", "))
+    } else if total_calls > 0 {
+        format!("{} (reporting calls only)", parts.join(", "))
     } else {
         parts.join(", ")
     }
 }
 
-/// Render the v2 sticky body beside the retained v1 renderer.
-/// Same header/banner/SHA/stale rules and byte budget as
-/// [`render_sticky_comment`]; findings render as a summary table
-/// plus one collapsible details block each. Phase 1 rows are
-/// labelled provisional (B7 ruling): no verifier has gated them.
-pub fn render_sticky_comment_v2(input: &RenderInputV2<'_>) -> String {
+/// Render the canonical v3 sticky body beside the retained v1
+/// renderer (the v2 renderer retired here: v1/v2 blobs migrate
+/// to canonical v3 before rendering). Same header/banner/SHA/
+/// stale rules and byte budget as [`render_sticky_comment`];
+/// findings render as a summary table plus one collapsible
+/// details block each. Provisional labelling follows the single
+/// WA-2 derivation ([`crate::review::is_provisional`]); a
+/// meta-less render stays provisional.
+pub fn render_sticky_comment_v3(input: &RenderInputV3<'_>) -> String {
     let review = input.review;
     let heading = match review.verdict {
         Verdict::Pass => "## Auto review: PASS",
@@ -523,7 +559,7 @@ pub fn render_sticky_comment_v2(input: &RenderInputV2<'_>) -> String {
     };
     let provisional = input
         .meta
-        .map(|meta| meta.migrated_from_schema_version.is_none())
+        .map(|meta| crate::review::is_provisional(meta, &review.findings))
         .unwrap_or(true);
     let marker = marker_for_generation(input.review_generation);
 
@@ -556,13 +592,24 @@ pub fn render_sticky_comment_v2(input: &RenderInputV2<'_>) -> String {
     }
 
     let footer = input.meta.map(|meta| {
-        format!(
-            "\nEngine `{}` · Model `{}` · Tokens: {} · Tool calls: {}\n",
+        let mut footer = format!(
+            "\nEngine `{}` · Model `{}` · Tokens: {} · Tool calls: {}",
             escape_table_cell(&meta.engine_version),
             escape_table_cell(meta.finder_model.as_deref().unwrap_or("—")),
             token_summary(meta),
             meta.tool_calls,
-        )
+        );
+        if let Some(verifier_model) = &meta.verifier_model {
+            footer.push_str(&format!(
+                " · Verifier `{}`",
+                escape_table_cell(verifier_model)
+            ));
+        }
+        if let Some(degraded) = &meta.degraded_reason {
+            footer.push_str(&format!(" · Degraded: {}", escape_table_cell(degraded)));
+        }
+        footer.push('\n');
+        footer
     });
     let footer_len = footer.as_ref().map_or(0, String::len);
 
@@ -602,9 +649,9 @@ pub fn render_sticky_comment_v2(input: &RenderInputV2<'_>) -> String {
     // overflow the 64KiB voice cap by one byte).
     let mut units_cost = TABLE_HEADER.len() + 1;
     let mut dropped = false;
-    for finding in findings_in_severity_order_v2(review) {
-        let row = render_finding_row_v2(finding);
-        let details = render_finding_details_v2(finding);
+    for finding in findings_in_severity_order_v3(review) {
+        let row = render_finding_row_v3(finding);
+        let details = render_finding_details_v3(finding);
         let cost = row.len() + details.len();
         if cost + units_cost > remaining {
             dropped = true;
@@ -905,20 +952,20 @@ pub async fn publish(
     .await
 }
 
-/// v2 twin of [`publish`]: identical gone-state/voice/marker
-/// machinery over the v2 rendered body.
+/// v3 twin of [`publish`]: identical gone-state/voice/marker
+/// machinery over the canonical v3 rendered body.
 #[allow(clippy::too_many_arguments)]
-pub async fn publish_v2(
+pub async fn publish_v3(
     client: &Client,
     cfg: &Config,
     owner: &str,
     repo: &str,
     pr_number: u64,
     state: &ReviewState,
-    input: &RenderInputV2<'_>,
+    input: &RenderInputV3<'_>,
     pr_state: MergeStatus,
 ) -> CaduceusResult<StickyOutcome> {
-    let body = render_sticky_comment_v2(input);
+    let body = render_sticky_comment_v3(input);
     publish_body(
         client,
         cfg,

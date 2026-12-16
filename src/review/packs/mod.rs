@@ -23,6 +23,12 @@ pub struct PackDef {
     pub verifier_markdown: &'static str,
 }
 
+/// Rubric pack version (Phase 2 §1.3): the `u32` stamped into
+/// `RunMetaV3.rubric_version` once the 2.1 gate PR lands pack v1
+/// prose and first emission. Human rendering is `"v1"`; the wire
+/// type is never a string. Schema-PR-era writers stamp `None`.
+pub const RUBRIC_VERSION: u32 = 1;
+
 /// The core pack — always selected in Phase 0.
 pub const CORE_PACK: PackDef = PackDef {
     id: "core",

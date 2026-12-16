@@ -15,7 +15,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::infra::error::{CaduceusError, CaduceusResult};
 use crate::repo::mirror::BareMirror;
-use crate::review::{Category, ReviewResultV2, ReviewTarget, Severity};
+use crate::review::{Category, ReviewResultV3, ReviewTarget, Severity};
 use crate::worktree::GitRunner;
 
 /// Per-file diff ceiling; a larger diff is skipped whole, never
@@ -491,9 +491,9 @@ pub async fn build_prep(
     })
 }
 
-/// Project a prior `ReviewResultV2` into prompt-context findings,
+/// Project a prior `ReviewResultV3` into prompt-context findings,
 /// capped and with titles truncated for the prompt budget.
-pub fn prior_findings_from(result: &ReviewResultV2) -> Vec<PriorFinding> {
+pub fn prior_findings_from(result: &ReviewResultV3) -> Vec<PriorFinding> {
     let Some(review) = &result.review else {
         return Vec::new();
     };

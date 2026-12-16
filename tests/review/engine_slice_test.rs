@@ -16,7 +16,7 @@ use caduceus::review::engine::prep::{build_prep, PrepInputs};
 use caduceus::review::engine::tools::RepoTools;
 use caduceus::review::engine::{run_engine, EngineInputs};
 use caduceus::review::{
-    validate_review_result_v2, RepositoryId, ReviewTarget, Severity, TokenUsage,
+    validate_review_result_v3, RepositoryId, ReviewTarget, Severity, TokenUsage,
 };
 use caduceus::worktree::GitRunner;
 #[path = "../fixtures/mod.rs"]
@@ -250,7 +250,7 @@ async fn finding_case_resolves_evidence_and_validates() {
     let result = run_engine(&client, &prep, &h.tools, &inputs(&h.cfg))
         .await
         .expect("engine run");
-    validate_review_result_v2(&result).expect("valid v2");
+    validate_review_result_v3(&result).expect("valid v3");
     let review = result.review.expect("review present");
     assert_eq!(review.findings.len(), 1);
     let f = &review.findings[0];
@@ -596,7 +596,7 @@ async fn tier_a01_undefined_key_finding_shape() {
     let result = run_engine(&client, &prep, &h.tools, &inputs(&h.cfg))
         .await
         .expect("engine run");
-    validate_review_result_v2(&result).expect("valid v2");
+    validate_review_result_v3(&result).expect("valid v3");
     let review = result.review.expect("review");
     assert_eq!(review.findings.len(), 1, "findings: {:?}", review.findings);
     let f = &review.findings[0];
@@ -1002,7 +1002,7 @@ async fn oversized_symbol_and_repro_detail_truncate_not_poison() {
     let result = run_engine(&client, &prep, &h.tools, &inputs(&h.cfg))
         .await
         .expect("engine run must not be poisoned by oversized fields");
-    validate_review_result_v2(&result).expect("valid v2");
+    validate_review_result_v3(&result).expect("valid v3");
     let review = result.review.expect("review");
     assert_eq!(review.findings.len(), 1);
     let f = &review.findings[0];
@@ -1040,7 +1040,7 @@ async fn empty_body_candidate_drops_sibling_survives() {
     let result = run_engine(&client, &prep, &h.tools, &inputs(&h.cfg))
         .await
         .expect("engine run");
-    validate_review_result_v2(&result).expect("valid v2");
+    validate_review_result_v3(&result).expect("valid v3");
     let review = result.review.expect("review");
     assert_eq!(review.findings.len(), 1, "findings: {:?}", review.findings);
     assert_eq!(review.findings[0].title, "good finding");
@@ -1132,7 +1132,7 @@ async fn many_candidates_are_bounded_before_resolution() {
     let result = run_engine(&client, &prep, &h.tools, &inputs(&h.cfg))
         .await
         .expect("engine run");
-    validate_review_result_v2(&result).expect("valid v2");
+    validate_review_result_v3(&result).expect("valid v3");
     let review = result.review.expect("review");
     assert_eq!(review.findings.len(), MAX_FINDINGS_PER_RUN);
     assert!(
@@ -1361,7 +1361,7 @@ async fn wide_span_citation_is_clamped_and_bounded() {
     let result = run_engine(&client, &prep, &h.tools, &inputs(&h.cfg))
         .await
         .expect("engine run");
-    validate_review_result_v2(&result).expect("valid v2");
+    validate_review_result_v3(&result).expect("valid v3");
     let review = result.review.expect("review");
     assert_eq!(review.findings.len(), 1, "findings: {:?}", review.findings);
     let ev = &review.findings[0].evidence[0];
@@ -1615,7 +1615,7 @@ async fn blank_line_citation_drops_candidate_not_document() {
     let result = run_engine(&client, &prep, &h.tools, &inputs(&h.cfg))
         .await
         .expect("engine run");
-    validate_review_result_v2(&result).expect("valid v2");
+    validate_review_result_v3(&result).expect("valid v3");
     let review = result.review.expect("review");
     assert_eq!(review.findings.len(), 1, "findings: {:?}", review.findings);
     assert_eq!(review.findings[0].title, "cites helper");
