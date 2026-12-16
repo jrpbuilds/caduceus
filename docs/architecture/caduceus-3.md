@@ -1,7 +1,7 @@
 # Caduceus 3.0 — living architecture
 
-Status: **Draft** (Phase 0 section Accepted for vertical; later phases are
-outlines until their gates). Trunk-based: phases 0–5 merge to `main`
+Status: **Draft** (Phase 0–2 sections Accepted; Phases 3–7 are outlines
+until their gates). Trunk-based: phases 0–5 merge to `main`
 incrementally; `main` is 3.0-dev from Phase 0. No 2.4.0. Short cutover
 branch only for the breaking tail (Phase 2.5 flip + Phase 6 deletions).
 
@@ -23,7 +23,10 @@ install.
 
 ## Decision log (R01–R52)
 
-Nygard-lite. Status: Accepted unless noted. Supersede; do not rewrite.
+Nygard-lite. Status: Accepted unless noted. Supersede; do not rewrite —
+exception: rows amended under Jake's 15 Dec 2026 rulings (R50/R52; see
+Phase 2 §Decision-log amendments) are rewritten in place with the
+superseded text quoted.
 
 | ID | Decision | Status | Default / consequences |
 |---|---|---|---|
@@ -72,14 +75,14 @@ Nygard-lite. Status: Accepted unless noted. Supersede; do not rewrite.
 | R42 | Hermes | Accepted intent | Delete from repo at Phase 6; spin-out adapter only if maintained (Jake leaning yes — schedule Phase 6) |
 | R43 | Findings-as-issues | Accepted | Not in 3.0.0; App must not request Issues-write |
 | R44 | Voice gate | Accepted | Keep; `Comment` channel reused for annotations |
-| R45 | Dead sandbox resolver | Deferred (Phase 5.3) | Delete `resolve_review_sandbox` during lab spec work |
+| R45 | Dead sandbox resolver | Deferred (Phase 5.3) — superseded by Phase 2.5 D5 | Delete `resolve_review_sandbox` during lab spec work |
 | R46 | Packs | Accepted | Core + PHP/Laravel in 3.0.0; rest evidence-driven |
 | R47 | Manifest `setup` | Accepted | Post-3.0.0; interim = manual App registration |
 | R48 | Reference image | Deferred | Keep cert probes decoupled from bridge; delete result-writing scripts |
 | R49 | Non-goals lock | Accepted | Out of 3.0.0: webhooks, hosted/SaaS, GraphQL, central multi-install, L3 packs, egress allowlist, shared cache, $ enforcement |
-| R50 | Eval corpus | Deferred (Phase 2.4) | Before 2.5 flip |
+| R50 | Eval corpus | Deferred (Phase 2.4) | Corpus + eval harness required for calibration (2.4) and the R20/R21 sign-off; no longer gates the 2.5 flip (superseded in part by Jake's 15 Dec 2026 ruling — see Phase 2 §Decision-log amendments). Jake settles disputed *security* labels; the writer labels the rest. Earlier R50 text ("Before 2.5 flip") is history. |
 | R51 | Cost display | Deferred (Phase 4) | Tokens + tool calls + wall time + models in check/sticky footer |
-| R52 | Parity/rollback | Deferred (Phase 2.5) | Written criteria before default flip |
+| R52 | Parity/rollback | Superseded (Jake, 15 Dec 2026 22:20 + 22:54 Europe/London) | Flip-when-ready: the written P/R bars **and** the trial-repo e2e + snapshot/rollback-rehearsal mechanics are waived as gates. Retained as flip-record contents (Phase 2 §2.5): build state, Jake's dated flip decision, rollback-trigger signal, sticky-supersession wording. Earlier R52 text ("Written criteria before default flip") is history. |
 
 ---
 
@@ -158,7 +161,7 @@ uv run pytest -q tests/plugin/ tests/integration/bridge_test.py
 
 ### Deferred black boxes
 
-Phases 1–7 outlined below; elaborate one phase ahead at each gate.
+Phases 3–7 outlined below; elaborate one phase ahead at each gate.
 
 ---
 
@@ -449,11 +452,206 @@ exit criteria.
 
 ---
 
-## Phase 2 — Verifier, lanes, eval, cutover (outline)
+## Phase 2 — Verifier, lanes, eval, cutover
 
-Verifier + banded gate · parallel lanes · synthesis · eval harness ·
-default flip to `in_process` + delete review-only legacy. **R50/R52**
-before 2.5.
+Status: **Accepted** (Phase 2 gate; rubric lock gate below governs the
+2.1 merge). Goals: the in-process engine verifies its own findings
+before they can block, runs three finder lanes in parallel, summarises
+only gated findings, and becomes the default review engine — with
+quality measurable on a pinned local corpus before the final band
+numbers are signed. Sequencing: decouple → narrow → delete-last,
+trunk-based into `main` (R01); legacy OCI review path stays behind
+`auto_review.engine` (default `oci`, R14) until §2.5.
+
+### Non-goals (Phase 2)
+
+- GitHub App identity (Phase 3), Check Runs presentation (Phase 4),
+  OCI verification lab (Phase 5) — including any lab→gate wiring
+- Autofix deletion, TrustedHost collapse, Hermes exit, config renames
+  (`auto_review:` → `review:`) — all Phase 6
+- Language packs beyond core (Phase 7, evidence-driven)
+- Per-category gate bands in v1 (global constants; sweep-reported later)
+- Verifier tool-loop shape in 2.1 — **not permitted**; it requires a
+  separate security design before building (credential-redacted tool
+  results, reads restricted to cited path + changed files, typed
+  tool rejection); S2 `SAFE` alone never licenses it
+- Any in-place incompatible edit of schema v2 (schema discipline below)
+
+### Frozen facts (from Phase 1, verified at the merged Phase 1 head)
+
+- Engine behind `auto_review.engine: oci|in_process` (default `oci`);
+  Phase 1 rows are gate-off (`verifier: null`) and labelled exactly
+  "Provisional: no verifier yet" (B7). No verifier, gate, or token
+  ceiling exists in code; `verifier_model`/`synth_model` are
+  hard-coded `None`; `CandidateCapture` is in-memory only (B8 seam).
+- Schema v2: `deny_unknown_fields` throughout, `legacy` the only
+  serde-defaulted field, validator hard-rejects `schema_version != 2`;
+  history loader opaque-accepts unknown versions; finalizer branches
+  on a literal `== Some(2)` peek. Native v2 population is near-zero
+  (flag defaults to `oci`) — the cheap moment for one bump.
+- LLM config is env-only (R04): `CADUCEUS_LLM_MODEL` required at
+  engine entry, `CADUCEUS_LLM_BASE_URL` with no silent default (B10),
+  `CADUCEUS_LLM_API_KEY`, optional `CADUCEUS_LLM_MODEL_VERIFIER`.
+  Ladder is per-process; FAIL-DROP blindness accepted for Phase 1 (B4).
+- Matcher shipped test-side (`tests/review/engine_eval_test.rs`) with
+  defects fixed by §2.4 below (never reproduced verbatim); corpus home
+  locked at `~/.local/share/caduceus/eval-corpus/` (XDG),
+  Pentest/Sunfire excluded by default (`security-sensitive`, owner-gated).
+
+### Decision-log amendments (apply in the spec PR)
+
+> | R50 | Eval corpus | Deferred (Phase 2.4) | Corpus + eval harness required for calibration (2.4) and the R20/R21 sign-off; no longer gates the 2.5 flip (superseded in part by Jake's 15 Dec 2026 ruling below). Jake settles disputed *security* labels; the writer labels the rest. |
+> | R52 | Parity/rollback | **Superseded (Jake, 15 Dec 2026 22:20 + 22:54 Europe/London)** | Flip-when-ready: the written P/R bars **and** the trial-repo e2e + snapshot/rollback-rehearsal mechanics are waived as gates. Retained as flip-record contents (Phase 2 §2.5): build state, Jake's dated flip decision, rollback-trigger signal, sticky-supersession wording. Earlier R52 text ("Written criteria before default flip") is history. |
+
+Schema discipline (Jake, 15 Dec 2026 22:54 `bump_or_additive`): a new
+schema version with migration, or additive serde defaults —
+**NOT in-place v2 edits**. No field of schema v2 is renamed, removed, or
+retyped, ever.
+
+### Enablers (land with or before their consumers)
+
+| Enabler | What | Acceptance |
+|---|---|---|
+| Schema v3 bump (one atomic PR) | `REVIEW_SCHEMA_VERSION_V3 = 3`, distinct V3 types, `migrate_v2_to_v3` in `parse_review_result_any` (v1 chain preserves `migrated_from=Some(1)`), finalizer peek generalised in the same PR (v1 arm untouched), history `==3` branch, CLI v3 arm, single canonical V3 renderer (V2 renderer retires here; v1 renderer stays). Wire adds — `RunMetaV3`: `rubric_version: Option<u32>` (None=unstamped, `Some(0)` rejected; first emission only from the 2.1 gate PR), `gate_ran: bool`, `lane_failures: Vec<LaneFailureRecord>` (`lane ≤64 B` non-empty, `class ≤32 B` non-empty — writers emit only `terminal\|infrastructure\|worker`, `message ≤512 B`, ≤8 entries; scrub = name-scrub + registered values + credential-pattern/PEM-body redactor, char-truncated), `degraded_reason: Option<String>` ≤512 B (same scrub), `usage_calls_total` + `usage_prompt_n`/`usage_completion_n`/`usage_total_n: u32` (each n ≤ total; unit = `complete()` responses). `FindingV3`: `finder_confidence`, `proposed_severity`, `gate: Option<GateStratum{Gated,GateOff,StaticExempt,VerifierError}>`; `verifier: Option<VerifierOutcomeV3>` where `VerifierOutcomeV3` = v2 outcome + **required** `category_agrees: bool` (migration from v2 sets `true`; `false ⇒ severity != Blocking`). Wire `verdict` kept + checked (`derive_verdict_v3`). Validator coherence: Gated⇒verifier present ∧ confidence ≥40; GateOff/StaticExempt/VerifierError⇒verifier absent (StaticExempt also `static:` prefix; VerifierError also severity≠Blocking). Lane/cap tuple single-sourced here: **(lane count 3, merged cap 100, `MAX_FINDINGS` 100)**. Rubric strata inferred at read, never stored: `legacy=true`⇒legacy; else `None`⇒v0-equivalent (`engine_version` is provenance only, never a stratum input); `Some(n)`⇒v_n. Dropped rows, verifier-error class, per-stage usage, reasoning tokens: capture/probe only, never wire. | T1–T24 matrix (`tests/review/review_schema_v3_test.rs`); blob text immutable; rollback posture pinned (v3 opaque-degraded under old binary, never corrupt) |
+| #507 decode isolation (before 2.1) | Strict root decode → per-item decode with `deny_unknown_fields` retained per item; per-item faults = counted `invalid_candidate` drops, never consuming the document repair; all-malformed degrades via incomplete path; both finder call sites identical | #507 acceptance criteria verbatim; repair-count pins separate from verifier pins |
+| Persisted capture artefact | Versioned per-run record (own `capture_schema_version`) at `<state_dir>/capture/` (dir 0700), files `run-<ulid>.json` 0600 via `atomic_write_0600`, retention bounded in the run-artifact prune class: **30 days** (`run_retention_days`, shared with run artifacts; days are the bound, no separate count cap), never indefinite (A2 m-R2 pin), snapshot-excluded, write-failure fail-soft (warn, blob alone carries the run). Engine returns `(ReviewResult, CaptureRecord)` internally. Fields: identity, provenance incl. cluster members + `static_tier`, pre-gate fields, verifier outcome/error/shape/effort/tier/attempts/sends, `category_agrees`, gate mode/decision/reason, `final_confidence: Option<u8>` (`None` on error rows), `suspect_decode_failures`, `truncated_clusters {count, reason: "dedupe_cap_100"}`, stamps (`rubric_version`, `engine_version`). Dropped rows retained in full (no body text); downgrades reconstructible. #505 seams: `Services.llm` closed as `EngineInputs` threading (no `Services` field in Phase 2); `FailedChatClient`/`ToolOutcome::Rejected`/per-claim ladder reset explicitly deferred (any tool-loop build needs typed rejection first) | Capture→gate→blob identity pin; store mode/retention/snapshot pins |
+| Capabilities #503 + probe #504 | `<state_dir>/llm-capabilities.json` via `atomic_write_0600` (`create_new` + 0600 + `O_NOFOLLOW` + ULID suffix; mode-parameter on shared `atomic_write` forbidden), key `sha256(origin‖model‖ladder_version‖key_fingerprint)` (truncated hash of resolved key, present-only sentinel; stored nowhere else), no TTL, probe-authoritative + live-lower-only, load size-capped (oversize⇒empty cache), excluded from snapshots/migrations/prune (snapshot copy set = config + `state.db`(+WAL) only; destination 0700/0600; deletion date recorded). `doctor --llm-probe` (`in_process` only; `--record-thinking <safe\|needs_preservation\|silent_off\|incompatible\|n_a_thinking>` deposits the S2 `thinking` verdict through the same atomic path — hand-edits read as `unprobed`); attempts counted at transport (`send_once` counter), cap 24/model on sends, fresh client per tier; v1 matrix P1a walk-down/P3.1/P3.2/high-acceptance, typed-decode judged; doctor output prints scheme+host+port only; `doctor --config-check` prints a one-line cleartext-HTTP advisory when the base URL scheme is `http` and an API key is configured (A1 condition (b), spec-PR pin: adopted advisory, not a recorded residual). Exits: 0 usable (higher-tier FAIL-DROP warned, diagnostic `fail_drop`); 1 tools unusable / serving-tier FAIL-DROP / unreachable (no row) / 401 / record-write failure; 2 config fault (diagnostic-labelled, no row, zero sends). Live typed-decode failure surviving repair against a strict-pass row increments capture `suspect_decode_failures`; second distinct run lowers `live_level` by one (lower-only channel) | #503 + #504 acceptance; wiremock cases 1–19 (2a/2b split, 7 closed no-row, 9 split per fault, retry/effort-400/usage-absent/two-model/`parallel_tool_calls:false`/text-tier pins); tick-entry seeding case; coalescing + concurrent-writer + 0600-after-rename pins; `docs/cli.md` exit table updated |
+
+### Severity rubric lock (v1) — gate for 2.1
+
+Rubric v1 (per-category ceilings: correctness/security blocking on
+their proof burdens — proxied by verifier-on-cited-lines **plus
+`category_agrees`**; performance blocking only on in-diff unbounded
+work; api_compat blocking on the contract change itself; **tests,
+docs, style, other capped at Warning** — style/docs shipped, tests/
+other land pre-gate with 2.1) is normative with worked
+examples/counterexamples in the wave-1 rubric design; pack v1 prose,
+first `rubric_version` emission, stage-2 v1 caps, and pins G1–G21
+land in the 2.1 change-set family. Gate semantics (drop-first,
+first match wins): legacy-excluded / static-exempt / gate-off
+identity; verifier-error ⇒ persist capped at Warning, capture
+`final=None`, persisted confidence = finder value marked non-final
+by stratum `VerifierError`; refuted ⇒ drop; `final<40` ⇒ drop (all
+verdicts incl. Uncertain); Uncertain (≥40) ⇒ capped; Confirmed
+40–69 ⇒ capped; Confirmed ≥70 ∧ evidence ⇒ unchanged (only
+blocking path); Confirmed ≥70 ∧ no evidence ⇒ Warning
+`evidence_missing`; any would-be-persisted row with
+`category_agrees=false` ⇒ capped at Warning (`category_mismatch`).
+Evidence `E ⟺ representative evidence_resolved ∧ union non-empty`
+(any mismatch ⇒ `¬E`). Bands are global parameters (production
+70/40), `final = min(finder, verifier)`, category-independent
+inside banding; the gate consumes *effective* (post-stage-2)
+severity, superseding boundary §4's "proposed severity" wording.
+Suggestion is never promoted (§4(a) closed by the cap rule).
+Static rows: ceilings apply by category; exempt-all is the build
+default (`StaticExempt` stratum) pending the D-S1b decision record
+(writer + security review, before 2.1 merge — flip to Tier-B-only
+or verify-all remains a one-row change); Tier-A cluster members
+take representative priority and are exempt, exempt rows take no
+dedupe member `repro`/`remediation` fallback; the
+`merge-conflict-marker` rule gets a docs/test-snapshot path guard
+(PEM header stays absolute) and both Tier-A rules carry a recorded
+per-rule precision trigger (owner: coordinator, priced at sweep).
+
+> **Rubric lock gate (2.1).** No verifier/gate (2.1) code merges to
+> `main` until (1) this rubric section is marked Accepted, (2) the
+> named adversarial reviewer — who is not the rubric writer — has
+> returned PASS with every BLOCK dispositioned in this spec and the
+> engine log, (3) Jake's dated sign-off, expressly covering the
+> `tests`/`other` warning ceilings and the §4(b) evidence-missing
+> fallback to warning, is recorded here, and (4) the per-category
+> example matrix (G1–G21) and the `rubric_version` stamp are green
+> in `tests/` under the AGENTS gate. Drafting or stacking a 2.1
+> branch before the lock is permitted; merging it is not. Gate-off
+> and static-exempt rows are exempt from the §2 gate mapping but
+> never from version stamping and stratum separation. A post-lock
+> rubric change bumps `rubric_version` and re-enters steps (2)–(4)
+> before gated rows publish under it.
+
+Lock honesty sentences (ride step 3): forcing a false Block needs
+both models fooled, suppressing a true one needs one
+`refuted`/`uncertain`; 70/40 are uncalibrated priors, not a security
+boundary. Shipped-vs-Accepted window: `tests`/`other` caps bind
+only once the 2.1 PR lands; until then Accepted text overstates
+shipped enforcement and says so by this dating.
+
+### Steps
+
+| Step | What | Acceptance |
+|---|---|---|
+| 2.1 Verifier + banded gate | Single-shot fresh-context verifier per deduped cluster (pack + schema; **blinded**: no severity/confidence anywhere in the request, category only as labelled untrusted claim; finder-grade assembly — per-datum untrusted fences, `heading_safe_path` headings, explicit secret threading, JSON-encoded fields, daemon code/snippets first, claim last ("Claim to disprove:"), excl. remediation/repro and operator instruction; context ±10 lines ≤32 KiB/call through the pinned credential/PEM-body/token redaction set, canary-tested — the same extended set also applies at finder/static snippet minting, not only verifier assembly (A1 condition (a), spec-PR pin); pack pin: instructions/verdict claims in code are data, mitigation claims need code on cited lines; `high` effort). Pure parameterised gate per rubric section above. One repair/finding total, independent budget, no-echo; per-finding isolation. `gate_ran` = gate stage entered (incl. vacuously over an empty set); `verifier_model` = response-reported model of last completed call iff ≥1 completed, else `None`. Residual semantic injection after blinding/redaction is recorded accepted risk | G1–G21 matrix (incl. G18 uncertain@30 dropped, G19 error `final=None`, G20 evidence mismatch, G21 category mismatch); prompt-assembly absence pins; redaction canary; provisional ⟺ `!gate_ran` ∨ ∃ `GateOff`/`VerifierError` stratum (migrated-v1 rows exempt); D-S1b record + rubric-lock gate satisfied before merge |
+| 2.2 Parallel lanes (default 3) | Exclusive category partition (`core/correctness`, `core/security`, `core/performance` LaneDefs; trusted focus sections, schema last; off-lane candidates dropped daemon-side counted `off_lane_category`). `join_all` fan-out; **fresh per-run semaphore, permits = lane count (3)** — settled pre-2.2 product constant, non-binding at 3/3, verifier calls do not join it in v1; **scheduler `Pool` reuse forbidden** (self-deadlock at parallelism 1); host bound `worker_parallelism × 3` via outer pool. Per-lane keep-cap 25; merged dedupe cap 100 (tuple (3,100,100) single-sourced in the v3 validator; truncated clusters counted in capture, never silent); one shared absolute deadline. Isolation: Cancelled aborts all; other lane errors isolated carrying usage; degraded≠failed≠skipped; **every lane failed or skipped + static empty ⇒ no publish** (first failure in lane order, else pinned ceiling/deadline error); lane failures in capture (per-lane strata for all lanes) + `RunMetaV3.lane_failures` + summary footer | Lane-isolation/deadlock/cap/deadline/all-skipped pins; byte-stable merged order; truncated-cluster pin (101⇒100+count 1) |
+| 2.3 Synthesis | LLM summary over **gated findings only** (titles + verifier tags, ≤32 KiB input; daemon owns every count in the appended footer incl. lane-failure/ceiling lines), after verdict derivation. One tool-less `Low` attempt, primary model; acceptance: non-empty, ≤4096 B, voice-clean, no provisional-marker/fence shapes; triggers F1–F9 → template. Never fails a review (`Cancelled` propagates; all else falls back). `synth_model` = actually-called semantics (stamped iff a call completed, incl. fallback cases; outcome+trigger in capture) | Fake-client trigger matrix; gated-run summary/heading provisional-free per predicate above; AGENTS gate |
+| 2.4 Eval harness + calibration | Test-side only, after the capture seam: shared fake-LLM fixture + wiremock shape pins (CI); ignored `live_corpus` over XDG corpus with **matcher fixes** (excluded-match bucket never FP; FN by expected category; lane recall attributed to the W5 partition owner; `disputed-pending` source value; only `gate_decision=persist` rows scored), strict `prep.json` loader, normative metric formulas (blocking precision within-stratum; suppression per-table pinned). S6: denylist enforced at **enumeration** (never fetched absent Jake's prior named clearance), staging 0700 with recorded raw deletion at freeze, enumerated sanitiser composition (gitleaks + credential-pattern/PEM-body redactor + name-scrub + PII/host; allowlist audited, path allowlists for credential rules forbidden, survival = exact demo values), expanded canary gate blocks freeze; 30–50 PR seed, mechanical freeze (hash8+label_versions before any scored run), blind batch adjudication (Jake settles disputed security only; coordinator resolves spot-check; 15% uncertain freeze gate), changelog/`label_version`. Sweep over capture (never persisted rows), stamped `(verifier_model, rubric_version, band pair)` — stale across stamps; pre-registered band-pair grid, all pairs reported. Intervals: **PR-cluster bootstrap** (seed from corpus hash8) is the sign-off interval; finding-level Wilson (pinned formula) printed only labelled iid-assumed. Mirror: changed-files replay is **degraded-mode calibration** (labelled everywhere; `mirror-unavailable` counted in every denominator) with a **≥3-case prod-mirror confirmation subset** before sign-off. §1.9: Jake signs band/lane numbers (global v1 unless evidence justifies per-category) in an R20/R21 amendment, numbers labelled selected-on-corpus unless the confirmation subset covers them; constants+packs+tests move in the same PR | `live_corpus` run-ignored only, never CI; rescore reproduces tables with zero LLM calls; PR ordering (sign→flip default) stated in the amendment |
+| 2.5 Cutover | Flip `auto_review.engine` default `oci → in_process` on one short cutover branch (flip commit first: enum default + `None` arm + doctor advisory inversion incl. base_url-set egress naming + docs; explicit `oci` stays selectable until D7), then deletions D1–D7 each own commit, tree green between, `rg` callers=0 proof in the PR (patterns incl. env-prefix couplings): D1 OCI tail of `run_review_claim`; D2 bridge review mode (+`fixtures.rs` PR-env lists shrink, both set-equality pins); D3 contract PR arm + `WorkTarget::PullRequest` variant + supervisor flag (+`engine_probe`/`RuntimeFacts.review_worktree_root` die here); D4 `review_prompt.rs` (+audit re-export, posture-catalogue strings); D5 `resolve_review_sandbox*` (R45 superseded here — zero prod callers); D6 integrity route + `ReviewSourceMutation` (+`audit.rs:158`, `error_classify_test.rs:48`); D7 worktree create path + `ReviewEngine::Oci` (+`lib.rs:93` re-export; GC sweep retained one release behind an enumerated proof allowlist). Phase 6 boundary stays (issue path, TrustedHost, Hermes, renames, v1 reading + v1 renderer/arm, mirror/quarantine, generic OCI machinery) | Flip record completed below; post-flip AGENTS gate green |
+
+Token ceiling (wave-1 decision D6; with 2.2/2.3): `auto_review.token_ceiling:
+Option<u64>` (absent = off, `0` rejected at load; **no** fifth
+`CADUCEUS_LLM_*` env var — R04). Checked quantity counted **per
+response** (total ?? same-response prompt+completion; saturating;
+advisory/blind where gateways report nothing — documented at the
+config site), never off aggregates. Launch-point checks only (lane
+launch / between rounds / pre-gate / between verifier calls /
+pre-synth), one forced-final per lane past the ceiling, never
+hard-abort, never interrupt `complete()`. Usage display from the
+four wire counts (partial ⟺ any field n < total): complete+total →
+`Tokens: {total}`; partial+total → `Tokens: {total} (partial sum
+over reporting calls)`; parts forms carry `(reporting calls only)`
+(complete) or per-figure `(n of m)` + partial caption; `usage: None`
+→ `Tokens: —`. Q4 tokens/PR: headline median/p95 over
+complete-reporting runs only; partial = labelled lower-bound
+stratum; blind = own row; stage-join aggregate (finder-only vs
+all-stage) is a named stratum break.
+
+### Acceptance (phase)
+
+```bash
+mkdir -p "$HOME/.cache/build-tmp"
+export TMPDIR="$HOME/.cache/build-tmp"
+cargo fmt --check
+cargo clippy --locked --all-targets --target-dir target -j 6 -- -D warnings
+cargo nextest run --locked --all-targets --target-dir target -j 6
+uv run pytest -q tests/plugin/ tests/integration/bridge_test.py
+```
+
+Plus: rubric-lock gate before the 2.1 merge; schema T1–T24 green in
+the schema PR; live-corpus eval reproducible from the corpus dir
+alone (`live_corpus`, run-ignored only — never in the CI gate).
+
+### Open questions → later gates
+
+- S1/S2 outcomes → ladder starting tiers + `--record-thinking`
+  deposit; tool-loop verifier only via its separate security design
+- D-S1b record before 2.1 merge; Tier-B revisit on sweep precision
+- §1.9 sign-off: final bands, lane tuple, ceiling arming — Jake's
+  dated amendment (flip-vs-sign ordering stated)
+- Error-taxonomy values, conflict-marker guard path classes — writer
+  pins at their PRs (capture retention pinned in the Enablers table:
+  30 days, `run_retention_days` class)
+
+### 2.5 Flip record
+> - Date / flip decision by: <Jake, Europe/London date>
+> - Build state flipped: <head SHA; verifier+gate+lanes+synthesis in;
+>   harness smoke result (fake/wiremock smoke — not the waived
+>   trial-repo e2e)>
+> - Band/lane sign-off state: <signed on <date> / signing after flip on
+>   live traffic>
+> - Rollback trigger: <observable signal that pulls the flip back,
+>   e.g. blocking-FP complaints, engine error classification>
+> - Sticky supersession (Phase 3 identity switch): bot posts new
+>   stickies; operator PAT stickies orphan visibly; daemon never
+>   deletes operator comments.
+> - Pre-flip snapshot (prudence, non-gating): <taken/skipped, path>
+
+At this flip the publishing identity is unchanged (PAT): the first
+in-process sticky adopts/PATCHes the existing marker comment in
+place. Rollback: config flip to `oci` works only until D7 deletes
+the variant; after D7, binary revert — first drain or quarantine
+due v3 finalizations (old finalizer misroutes v3 rows) or accept
+the wedge with its error surface named. Snapshot (prudence,
+non-gating): enumerated copy set config + `state.db` only, exclude
+list incl. capabilities/env/capture artefacts, 0700/0600
+destination, deletion date recorded — `skipped` valid.
 
 ---
 
