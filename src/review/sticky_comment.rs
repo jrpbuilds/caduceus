@@ -337,6 +337,7 @@ fn escape_table_cell(text: &str) -> String {
     // visible in the PR file list.
     let redacted = crate::review::engine::static_analysis::redact_all_credential_patterns(text);
     neutralise_model_text(&redacted)
+        .replace('`', "'")
         .replace('|', "\\|")
         .replace(['\n', '\r'], " ")
 }
