@@ -861,6 +861,42 @@ fn p10_clap_conflicts_exit2() {
 }
 
 #[test]
+fn p10_record_thinking_documented_values_parse() {
+    // Every documented --record-thinking CLASS value parses
+    // (docs/cli.md). Binary spawn with --help: clap validates
+    // the value before help short-circuits, so a rejected
+    // spelling exits 2 with no config load or send. Regression
+    // pin: the multi-word values were rejected under clap's
+    // kebab-case default before rename_all = "snake_case".
+    for value in [
+        "safe",
+        "needs_preservation",
+        "silent_off",
+        "incompatible",
+        "n_a_thinking",
+    ] {
+        let out = spawn_doctor(&[
+            "doctor",
+            "--llm-probe",
+            "--record-thinking",
+            value,
+            "--help",
+        ]);
+        assert_eq!(out.status.code(), Some(0), "documented value parses");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            stdout.contains(value),
+            "help lists the documented value spelling"
+        );
+    }
+    // Kebab-case spellings are not accepted values.
+    for value in ["needs-preservation", "silent-off"] {
+        let out = spawn_doctor(&["doctor", "--llm-probe", "--record-thinking", value]);
+        assert_eq!(out.status.code(), Some(2), "kebab spelling rejected");
+    }
+}
+
+#[test]
 fn binary_probe_without_in_process_engine_is_exit2() {
     // Binary-spawn half of P-09d: the CLI extraction is
     // Some(InProcess)-only, so a config with no in-process engine
