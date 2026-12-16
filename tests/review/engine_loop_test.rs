@@ -794,8 +794,7 @@ async fn loop_malformed_candidate_drops_without_repair() {
     assert_eq!(review.findings.len(), 1);
     assert!(
         review.summary.contains("- invalid_candidate: 1"),
-        "decode drop counted:\n{}",
-        review.summary
+        "decode drop counted"
     );
     assert_eq!(
         client.requests.lock().expect("lock").len(),
@@ -834,13 +833,57 @@ async fn loop_forced_final_all_malformed_degrades_with_drops() {
     assert!(review.findings.is_empty());
     assert!(
         review.summary.contains("Incomplete review"),
-        "summary: {}",
-        review.summary
+        "incomplete summary"
     );
     assert!(
         review.summary.contains("- invalid_candidate: 2"),
-        "final-pass decode drops counted:\n{}",
-        review.summary
+        "final-pass decode drops counted"
     );
     assert_eq!(result.meta.tool_calls, 1);
+}
+
+#[tokio::test]
+async fn loop_many_malformed_items_bounded_drops_and_repair_prompt() {
+    // A1 major 1 + A3 m5 (arranged main path, all-malformed):
+    // 500 tiny malformed items yield a bounded repair prompt
+    // (reasons truncated like single-shot), an aggregate
+    // excess drop, and an exact invalid_candidate count of
+    // 500 in the final summary — never an execution error.
+    let root = tempdir("loop-decode-manybad");
+    let h = harness(&root).await;
+    let prep = prep_for(&h).await;
+    let items = vec!["{}"; 500].join(",");
+    let doc = format!("{{\"findings\":[{items}]}}");
+    let client = FakeClient::new(vec![json_response(&doc), json_response(&doc)]);
+
+    let result = run_engine(
+        &client,
+        &prep,
+        &h.tools,
+        &inputs(&h.cfg, LoopBudgets::default()),
+    )
+    .await
+    .expect("arranged all-malformed degrades, never aborts");
+    let review = result.review.expect("review");
+    assert!(review.findings.is_empty());
+    assert!(
+        review.summary.contains("- invalid_candidate: 500"),
+        "aggregate excess counting preserves exact total"
+    );
+    let requests = client.requests.lock().expect("lock");
+    assert_eq!(requests.len(), 2, "round + one repair round");
+    let repair_note = requests[1]
+        .messages
+        .iter()
+        .filter_map(|m| m.content.as_deref())
+        .find(|c| c.contains("could not be used"))
+        .expect("repair note present");
+    assert!(
+        repair_note.len() <= 4096,
+        "repair prompt bounded (2048-byte reasons cap + template)"
+    );
+    assert!(
+        repair_note.contains("(+400 more undecodable candidates)"),
+        "aggregate excess label present after the 100-label cap"
+    );
 }

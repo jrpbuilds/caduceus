@@ -1770,8 +1770,7 @@ async fn malformed_candidates_drop_without_consuming_repair() {
     assert_eq!(review.findings.len(), 1);
     assert!(
         review.summary.contains("- invalid_candidate: 2"),
-        "decode drops counted:\n{}",
-        review.summary
+        "decode drops counted"
     );
     assert_eq!(
         client.requests.lock().expect("lock").len(),
@@ -1800,8 +1799,7 @@ async fn all_malformed_candidates_degrade_not_execution_error() {
     assert!(review.findings.is_empty());
     assert!(
         review.summary.contains("- invalid_candidate: 2"),
-        "all items counted:\n{}",
-        review.summary
+        "all items counted"
     );
     assert_eq!(
         client.requests.lock().expect("lock").len(),
@@ -1829,4 +1827,215 @@ async fn root_unknown_field_still_fails_after_repair() {
         "got: {err}"
     );
     assert_eq!(client.requests.lock().expect("lock").len(), 2);
+}
+
+// ---------------------------------------------------------------------------
+// #514 review pins: duplicate fields, root arms, repair recovery,
+// drop-label hardening
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn duplicate_field_item_drops_valid_sibling_publishes() {
+    // A3 M1: an item with a duplicated key is rejected by the
+    // strict per-item decode (RawValue preserves both pairs);
+    // the valid sibling publishes first-pass.
+    let root = tempdir("slice-decode-dup");
+    let h = harness(&root, false).await;
+    let prep = prep_for(&h).await;
+    let dup = VALID_CANDIDATE.replace("\"confidence\":90,", "\"confidence\":90,\"confidence\":91,");
+    let doc = format!("{{\"findings\":[{dup},{VALID_CANDIDATE}]}}");
+    let client = FakeClient::new(vec![json_response(&doc)]);
+
+    let result = run_engine(&client, &prep, &h.tools, &inputs(&h.cfg))
+        .await
+        .expect("duplicate item isolated");
+    let review = result.review.expect("review present");
+    assert_eq!(review.findings.len(), 1);
+    assert!(
+        review.summary.contains("- invalid_candidate: 1"),
+        "duplicate counted as decode drop"
+    );
+    assert_eq!(client.requests.lock().expect("lock").len(), 1);
+}
+
+#[tokio::test]
+async fn findings_not_array_root_fails_after_repair() {
+    // A3 m2: non-array `findings` is a root fault (type-error
+    // arm) — repair once, then execution error, as before #507.
+    let root = tempdir("slice-decode-notarray");
+    let h = harness(&root, false).await;
+    let prep = prep_for(&h).await;
+    let doc = r#"{"findings":{}}"#;
+    let client = FakeClient::new(vec![json_response(doc), json_response(doc)]);
+
+    let err = run_engine(&client, &prep, &h.tools, &inputs(&h.cfg))
+        .await
+        .expect_err("non-array findings execution-errors after repair");
+    assert!(
+        format!("{err}").contains("finder decode failed after repair retry"),
+        "root fault wording"
+    );
+    assert_eq!(client.requests.lock().expect("lock").len(), 2);
+}
+
+#[tokio::test]
+async fn syntax_broken_item_fails_whole_doc_after_repair() {
+    // A3 m3 (pinned current behaviour): an item that is invalid
+    // JSON *syntax* fails the root parse before per-item decode,
+    // so the whole document takes the document-level repair
+    // path — unlike schema-malformed items, which isolate.
+    let root = tempdir("slice-decode-syntax");
+    let h = harness(&root, false).await;
+    let prep = prep_for(&h).await;
+    let doc = format!("{{\"findings\":[{VALID_CANDIDATE},{{\"severity\":\"warning\",}}]}}");
+    let client = FakeClient::new(vec![json_response(&doc), json_response(&doc)]);
+
+    let err = run_engine(&client, &prep, &h.tools, &inputs(&h.cfg))
+        .await
+        .expect_err("syntax-fault doc execution-errors after repair");
+    assert!(
+        format!("{err}").contains("finder decode failed after repair retry"),
+        "root fault wording"
+    );
+    assert_eq!(client.requests.lock().expect("lock").len(), 2);
+}
+
+#[tokio::test]
+async fn repair_reply_recovers_from_all_malformed() {
+    // A3 m4: first reply all-malformed, repair reply valid ⇒
+    // publishes; the failed attempt's drops do not leak into
+    // the final summary accounting.
+    let root = tempdir("slice-decode-recover");
+    let h = harness(&root, false).await;
+    let prep = prep_for(&h).await;
+    let bad = VALID_CANDIDATE.replace("\"severity\":\"blocking\"", "\"severity\":\"critical\"");
+    let bad_doc = format!("{{\"findings\":[{bad}]}}");
+    let client = FakeClient::new(vec![
+        json_response(&bad_doc),
+        json_response(&candidate_json("a")),
+    ]);
+
+    let result = run_engine(&client, &prep, &h.tools, &inputs(&h.cfg))
+        .await
+        .expect("repair recovery publishes");
+    let review = result.review.expect("review present");
+    assert_eq!(review.findings.len(), 1);
+    assert!(
+        !review.summary.contains("invalid_candidate"),
+        "recovered attempt carries no decode drops"
+    );
+    assert_eq!(client.requests.lock().expect("lock").len(), 2);
+}
+
+#[tokio::test]
+async fn undecodable_label_redacts_flattens_and_bounds() {
+    // A1 major 2 + A3 m1: malformed-item labels are credential-
+    // redacted, control-flattened, 80-byte bounded, and fall
+    // back to the placeholder when no usable title exists.
+    // Labels are observed in the single-shot repair prompt.
+    let root = tempdir("slice-decode-labels");
+    let h = harness(&root, false).await;
+    let prep = prep_for(&h).await;
+
+    let repair_text = |client: &FakeClient| -> String {
+        let requests = client.requests.lock().expect("lock");
+        let second = &requests[1];
+        second
+            .messages
+            .iter()
+            .filter_map(|m| m.content.as_deref())
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+
+    // Token + newline in the malformed item's title.
+    let evil = VALID_CANDIDATE
+        .replace(
+            "\"title\":\"hardcoded secret\"",
+            r#""title":"leak\nghp_1234567890abcdef end""#,
+        )
+        .replace(
+            "\"remediation\":\"use env\"",
+            "\"remediation\":\"use env\",\"bogus\":1",
+        );
+    let doc = format!("{{\"findings\":[{evil}]}}");
+    let client = FakeClient::new(vec![json_response(&doc), json_response(&doc)]);
+    run_engine(&client, &prep, &h.tools, &inputs(&h.cfg))
+        .await
+        .expect("all-malformed degrades");
+    let text = repair_text(&client);
+    assert!(
+        text.contains("invalid_candidate: leak «redacted» end"),
+        "label redacted and flattened in repair reason"
+    );
+    assert!(!text.contains("ghp_1234567890abcdef"), "raw token absent");
+
+    // Non-object item ⇒ placeholder label.
+    let doc = r#"{"findings":[42]}"#;
+    let client = FakeClient::new(vec![json_response(doc), json_response(doc)]);
+    run_engine(&client, &prep, &h.tools, &inputs(&h.cfg))
+        .await
+        .expect("all-malformed degrades");
+    let text = repair_text(&client);
+    assert!(
+        text.contains("invalid_candidate: (undecodable candidate)"),
+        "placeholder label in repair reason"
+    );
+
+    // Long title ⇒ 80-byte bound preserved.
+    let long_title = "a".repeat(200);
+    let long_item = VALID_CANDIDATE
+        .replace(
+            "\"title\":\"hardcoded secret\"",
+            &format!("\"title\":\"{long_title}\""),
+        )
+        .replace(
+            "\"remediation\":\"use env\"",
+            "\"remediation\":\"use env\",\"bogus\":1",
+        );
+    let doc = format!("{{\"findings\":[{long_item}]}}");
+    let client = FakeClient::new(vec![json_response(&doc), json_response(&doc)]);
+    run_engine(&client, &prep, &h.tools, &inputs(&h.cfg))
+        .await
+        .expect("all-malformed degrades");
+    let text = repair_text(&client);
+    assert!(
+        !text.contains(&"a".repeat(81)),
+        "label truncated at 80 bytes"
+    );
+}
+
+#[tokio::test]
+async fn semantic_drop_label_redacts_and_flattens() {
+    // A1 major 2, semantic sites: a decodable candidate whose
+    // title carries a token shape + newline, dropped for
+    // confidence > 100, mints its repair label through the
+    // same hardened helper.
+    let root = tempdir("slice-labels-semantic");
+    let h = harness(&root, false).await;
+    let prep = prep_for(&h).await;
+    let cand = VALID_CANDIDATE
+        .replace("\"confidence\":90", "\"confidence\":150")
+        .replace(
+            "\"title\":\"hardcoded secret\"",
+            r#""title":"leak\nghp_1234567890abcdef end""#,
+        );
+    let doc = format!("{{\"findings\":[{cand}]}}");
+    let client = FakeClient::new(vec![json_response(&doc), json_response(&doc)]);
+
+    run_engine(&client, &prep, &h.tools, &inputs(&h.cfg))
+        .await
+        .expect("all-dropped degrades");
+    let requests = client.requests.lock().expect("lock");
+    let text = requests[1]
+        .messages
+        .iter()
+        .filter_map(|m| m.content.as_deref())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        text.contains("invalid_candidate: leak «redacted» end"),
+        "semantic label redacted and flattened"
+    );
+    assert!(!text.contains("ghp_1234567890abcdef"), "raw token absent");
 }

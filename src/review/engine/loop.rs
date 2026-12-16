@@ -230,11 +230,17 @@ pub async fn run_finder_loop<C: ChatClient>(
                     let drops = all_drops;
                     if had_candidates && captures.is_empty() && !repair_used {
                         repair_used = true;
-                        let reasons = drops
-                            .iter()
-                            .map(|d| format!("{}: {}", d.reason, d.label))
-                            .collect::<Vec<_>>()
-                            .join("; ");
+                        // Bounded like single-shot (A1 major 1):
+                        // a many-drop reply must not resend a
+                        // megabyte repair prompt to the provider.
+                        let reasons = super::synth::truncate_bytes(
+                            &drops
+                                .iter()
+                                .map(|d| format!("{}: {}", d.reason, d.label))
+                                .collect::<Vec<_>>()
+                                .join("; "),
+                            super::finder::MAX_REPAIR_NOTE_BYTES,
+                        );
                         messages.push(ChatMessage::assistant(content.clone()));
                         messages.push(ChatMessage::user(format!(
                             "Your reply could not be used: all candidates were dropped ({reasons}).\n{}",

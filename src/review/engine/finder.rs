@@ -49,7 +49,7 @@ pub const MAX_EVIDENCE_SPAN_LINES: u32 = 64;
 /// Title/body/discussion block caps inside the prompt.
 const MAX_META_BLOCK_BYTES: usize = 64 * 1024;
 /// Bounded repair-feedback summary fed back on retry.
-const MAX_REPAIR_NOTE_BYTES: usize = 2048;
+pub(crate) const MAX_REPAIR_NOTE_BYTES: usize = 2048;
 
 /// Drop-reason labels (histogram keys in the summary).
 pub const DROP_INVALID: &str = "invalid_candidate";
@@ -57,11 +57,16 @@ pub const DROP_UNRESOLVED: &str = "unresolved_evidence";
 pub const DROP_VOICE: &str = "voice_rejected";
 pub const DROP_OVER_CAP: &str = "over_cap";
 
-/// One dropped candidate, counted by reason.
+/// One dropped candidate, counted by reason. `count` is 1
+/// for individually labelled drops; the bounded-enumeration
+/// aggregate (#514 review, A1 major 1) carries the excess
+/// malformed count in a single entry so the histogram total
+/// stays exact while the drops vec stays bounded.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CapturedDrop {
     pub reason: &'static str,
     pub label: String,
+    pub count: u64,
 }
 
 /// A validated candidate as captured pre-gate (B8): the finding
@@ -99,8 +104,8 @@ impl FinderOutcome {
         let mut counts: Vec<(String, u64)> = Vec::new();
         for drop in &self.drops {
             match counts.iter_mut().find(|(r, _)| r == drop.reason) {
-                Some((_, n)) => *n += 1,
-                None => counts.push((drop.reason.to_string(), 1)),
+                Some((_, n)) => *n += drop.count,
+                None => counts.push((drop.reason.to_string(), drop.count)),
             }
         }
         counts.sort_by(|a, b| a.0.cmp(&b.0));
@@ -221,10 +226,25 @@ fn repro_kind(kind: &str) -> Option<ReproKind> {
     }
 }
 
+/// Shared drop-label construction (A1 major 2): extended
+/// credential redaction, control/newline flattening, then
+/// the historical 80-byte char-boundary bound. Labels reach
+/// repair prompts (and, from 2.1, capture records), so they
+/// are minted to the same standard as every other
+/// republication surface. Never echoes raw item text beyond
+/// the (redacted) title string.
+fn drop_label(title: &str) -> String {
+    let redacted = redact_all_credential_patterns(title);
+    let flattened: String = redacted
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    truncate_bytes(flattened.trim(), 80)
+}
+
 /// Bounded label for a decode-dropped item: the item's own
-/// title when it carries a string one (same truncation as
-/// semantic drops), else a fixed placeholder. Never echoes
-/// the raw item.
+/// title when it carries a string one (through
+/// [`drop_label`]), else a fixed placeholder.
 fn undecodable_label(raw: &str) -> String {
     let title = serde_json::from_str::<serde_json::Value>(raw)
         .ok()
@@ -235,7 +255,7 @@ fn undecodable_label(raw: &str) -> String {
         });
     match title {
         Some(t) => {
-            let label = truncate_bytes(t.trim(), 80);
+            let label = drop_label(&t);
             if label.is_empty() {
                 "(undecodable candidate)".to_string()
             } else {
@@ -267,14 +287,44 @@ pub(crate) fn parse_candidates(content: &str) -> Result<ParsedCandidates, String
     let item_count = doc.findings.len();
     let mut candidates = Vec::with_capacity(item_count);
     let mut drops = Vec::new();
+    // Bounded labelled enumeration (A1 major 1): at most
+    // MAX_CANDIDATES_PRE_RESOLUTION malformed items get
+    // individual labels (label extraction reparses the item);
+    // any excess folds into one aggregate drop carrying the
+    // exact excess count, so a response of many tiny
+    // malformed items cannot mint unbounded drops while the
+    // histogram total stays exact.
+    let mut labelled = 0usize;
+    let mut excess: u64 = 0;
     for raw in &doc.findings {
         match serde_json::from_str::<Candidate>(raw.get()) {
             Ok(cand) => candidates.push(cand),
-            Err(_) => drops.push(CapturedDrop {
-                reason: DROP_INVALID,
-                label: undecodable_label(raw.get()),
-            }),
+            Err(_) => {
+                if labelled < MAX_CANDIDATES_PRE_RESOLUTION {
+                    drops.push(CapturedDrop {
+                        reason: DROP_INVALID,
+                        label: undecodable_label(raw.get()),
+                        count: 1,
+                    });
+                    labelled += 1;
+                } else {
+                    excess = excess.saturating_add(1);
+                }
+            }
         }
+    }
+    if excess > 0 {
+        // Aggregate first: repair-note truncation keeps the
+        // head of the join, so the total picture survives the
+        // byte cap even when individual labels are cut.
+        drops.insert(
+            0,
+            CapturedDrop {
+                reason: DROP_INVALID,
+                label: format!("(+{excess} more undecodable candidates)"),
+                count: excess,
+            },
+        );
     }
     Ok(ParsedCandidates {
         candidates,
@@ -587,8 +637,9 @@ pub(crate) async fn resolve_candidates(
         .collect();
     for cand in overflow {
         drops.push(CapturedDrop {
+            count: 1,
             reason: DROP_OVER_CAP,
-            label: truncate_bytes(cand.title.trim(), 80),
+            label: drop_label(&cand.title),
         });
     }
 
@@ -600,8 +651,9 @@ pub(crate) async fn resolve_candidates(
         }
         if deadline.is_some_and(|d| Instant::now() >= d) {
             drops.push(CapturedDrop {
+                count: 1,
                 reason: DROP_OVER_CAP,
-                label: truncate_bytes(cand.title.trim(), 80),
+                label: drop_label(&cand.title),
             });
             // Remaining candidates are likewise unexamined; fold
             // them into the same counted drop by continuing the
@@ -609,9 +661,10 @@ pub(crate) async fn resolve_candidates(
             let _ = idx;
             continue;
         }
-        let label = truncate_bytes(cand.title.trim(), 80);
+        let label = drop_label(&cand.title);
         if label.is_empty() {
             drops.push(CapturedDrop {
+                count: 1,
                 reason: DROP_INVALID,
                 label: "(empty title)".to_string(),
             });
@@ -619,6 +672,7 @@ pub(crate) async fn resolve_candidates(
         }
         if cand.confidence > 100 {
             drops.push(CapturedDrop {
+                count: 1,
                 reason: DROP_INVALID,
                 label,
             });
@@ -626,6 +680,7 @@ pub(crate) async fn resolve_candidates(
         }
         if cand.body.trim().is_empty() {
             drops.push(CapturedDrop {
+                count: 1,
                 reason: DROP_INVALID,
                 label,
             });
@@ -646,6 +701,7 @@ pub(crate) async fn resolve_candidates(
                 }
                 None => {
                     drops.push(CapturedDrop {
+                        count: 1,
                         reason: DROP_INVALID,
                         label,
                     });
@@ -682,6 +738,7 @@ pub(crate) async fn resolve_candidates(
         }
         let Some((evidence, snippet)) = resolved else {
             drops.push(CapturedDrop {
+                count: 1,
                 reason: DROP_UNRESOLVED,
                 label,
             });
@@ -731,6 +788,7 @@ pub(crate) async fn resolve_candidates(
         });
         if !voice_ok {
             drops.push(CapturedDrop {
+                count: 1,
                 reason: DROP_VOICE,
                 label,
             });
@@ -784,8 +842,9 @@ pub(crate) async fn resolve_candidates(
     if captures.len() > MAX_FINDINGS_PER_RUN {
         for extra in captures.drain(MAX_FINDINGS_PER_RUN..) {
             drops.push(CapturedDrop {
+                count: 1,
                 reason: DROP_OVER_CAP,
-                label: truncate_bytes(&extra.finding.title, 80),
+                label: drop_label(&extra.finding.title),
             });
         }
     }
