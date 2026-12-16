@@ -966,6 +966,20 @@ fn t24_rubric_strata_inferred_never_stored() {
     let migrated =
         parse_review_result_any(&serde_json::to_string(&native_v2(None)).unwrap()).unwrap();
     assert_eq!(migrated.meta.rubric_version, None);
+    // Zero-findings migrated v1 → Legacy via the run-level witness.
+    let v1_empty = parse_review_result_any(&v1_doc(Verdict::Pass, vec![])).unwrap();
+    assert_eq!(
+        rubric_stratum(&v1_empty.meta, &v1_empty.review.as_ref().unwrap().findings),
+        RubricStratum::Legacy
+    );
+    // Zero-findings native unstamped → Unstamped (unchanged).
+    let mut empty = native_v3();
+    empty.meta.rubric_version = None;
+    empty.review.as_mut().unwrap().findings.clear();
+    assert_eq!(
+        rubric_stratum(&empty.meta, &empty.review.as_ref().unwrap().findings),
+        RubricStratum::Unstamped
+    );
 }
 
 // ---------------------------------------------------------------------------
