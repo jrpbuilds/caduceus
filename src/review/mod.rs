@@ -768,7 +768,10 @@ pub enum RubricStratum {
 }
 
 /// Infer the rubric stratum from the wire fields: a stamped
-/// version wins; unstamped legacy findings read `Legacy`;
+/// version wins; otherwise unstamped reads `Legacy` when any
+/// finding is `legacy: true` or the run is a migrated v1 run
+/// (`migrated_from_schema_version == Some(REVIEW_SCHEMA_VERSION)`
+/// — a zero-finding migrated run carries no per-finding flag);
 /// otherwise unstamped reads `Unstamped` (v0-equivalent).
 pub fn rubric_stratum(meta: &RunMetaV3, findings: &[FindingV3]) -> RubricStratum {
     match meta.rubric_version {
