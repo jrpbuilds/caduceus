@@ -609,6 +609,17 @@ pub async fn reconcile_installation(
     daemon_id: &str,
     cancellation: CancellationToken,
 ) -> CaduceusResult<()> {
+    // Spec NB1: a no-sandbox config (in-process engine under the
+    // default oci executor) loads legitimately; reconciliation
+    // has no engine config and no containers could exist under
+    // it. Skip instead of panicking in `cfg.sandbox()`.
+    if cfg.sandbox.is_none() {
+        tracing::warn!(
+            event = "oci_reconcile_skipped_no_sandbox",
+            "no sandbox section configured; skipping OCI reconciliation"
+        );
+        return Ok(());
+    }
     let adapter = OciAdapter::for_reconciliation(cfg, Arc::clone(&state), daemon_id);
     let rows = state.list_by_daemon_id(daemon_id)?;
     let containers = list_labeled_containers(&adapter, daemon_id).await?;

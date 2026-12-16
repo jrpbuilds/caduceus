@@ -1,0 +1,594 @@
+//! Buffered chat-completions client (Phase 1 §1.2) over the
+//! Phase 0 `LlmConfig` seam.
+//!
+//! Policy (spec §1.2 + preflight spike S1 defaults):
+//! - POST `{base_url}/chat/completions`, redirects never followed,
+//!   `Authorization: Bearer` only when a key is configured (the
+//!   request URL is built from the configured origin, so the key
+//!   cannot leak cross-origin through this client).
+//! - Response bodies capped at 2 MiB while streaming.
+//! - Retry ×3 with backoff only on 429/500/502/503/504 (honouring
+//!   `Retry-After`, capped at 60 s); never on 400/401/404. 401 is a
+//!   terminal operator fault (classified in `failure_class`).
+//! - Structured-output downgrade ladder cached per model:
+//!   strict json_schema → json_schema → json_object → text. A
+//!   downgrade triggers only on a schema-shaped 400; the ladder
+//!   weakens the *request*, never the daemon's typed decode gate.
+//! - Error text scrubbed by name and by the resolved key value.
+
+use std::collections::HashMap;
+use std::sync::Mutex;
+use std::time::Duration;
+
+use futures_util::StreamExt;
+use reqwest::redirect::Policy;
+use serde::Deserialize;
+use tokio_util::sync::CancellationToken;
+use url::Url;
+
+use crate::github::client::http_helpers::CONNECT_TIMEOUT_SECONDS;
+use crate::infra::config::LlmConfig;
+use crate::infra::error::{scrub, CaduceusError, CaduceusResult};
+use crate::review::TokenUsage;
+
+use super::types::{ChatRequest, ChatResponse, ResponseFormat, ToolCall};
+
+/// Whether a plain-HTTP base URL is acceptable (B10 policy):
+/// loopback, private/link-local addresses, single-label hostnames
+/// (container DNS), and `.local`/`.lan`/`.internal`/`.home`
+/// suffixes. Public HTTP hosts are rejected so a key and diffs
+/// never travel in cleartext to the internet.
+fn http_host_allowed(url: &Url) -> bool {
+    let Some(host) = url.host() else {
+        return false;
+    };
+    match host {
+        url::Host::Ipv4(ip) => ip.is_loopback() || ip.is_private() || ip.is_link_local(),
+        url::Host::Ipv6(ip) => {
+            ip.is_loopback()
+                || ip.segments()[0] & 0xffc0 == 0xfe80
+                || ip.segments()[0] & 0xfe00 == 0xfc00
+        }
+        url::Host::Domain(domain) => {
+            let domain = domain.to_lowercase();
+            domain == "localhost"
+                || !domain.contains('.')
+                || domain.ends_with(".local")
+                || domain.ends_with(".lan")
+                || domain.ends_with(".internal")
+                || domain.ends_with(".home")
+        }
+    }
+}
+/// Buffered response cap (spec §1.2 budgets).
+/// Per-request HTTP timeout (step-specs D5): a code constant,
+/// not YAML. The engine run deadline is a separate bound
+/// (`cfg.worker_timeout_seconds` at the dispatch seam).
+pub const LLM_REQUEST_TIMEOUT: Duration = Duration::from_secs(300);
+
+pub const MAX_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
+/// Retries after the first attempt for retryable statuses.
+pub const DEFAULT_MAX_RETRIES: usize = 3;
+/// First backoff delay; doubles per retry, capped with Retry-After.
+pub const DEFAULT_BASE_DELAY: Duration = Duration::from_secs(1);
+const MAX_RETRY_DELAY: Duration = Duration::from_secs(60);
+const RETRYABLE_STATUSES: [u16; 5] = [429, 500, 502, 503, 504];
+
+/// Replace every occurrence of the resolved secret value (when at
+/// least 8 chars, so short/common strings cannot deface unrelated
+/// text) with a redaction marker. Applied after name-based
+/// `scrub` at every egress point that handled the key.
+pub fn redact_secret_value(text: &str, secret: Option<&str>) -> String {
+    match secret {
+        Some(value) if value.len() >= 8 => text.replace(value, "«redacted»"),
+        _ => text.to_string(),
+    }
+}
+
+fn clean_error_text(text: &str, secret: Option<&str>) -> String {
+    redact_secret_value(&scrub(text), secret)
+}
+
+/// Buffered chat client. The engine is generic over this trait;
+/// tests substitute scripted fakes implementing the same shape.
+pub trait ChatClient {
+    /// One buffered completion. `cancel` is an explicit
+    /// caller-owned token (M6): `Some` makes backoff sleeps and
+    /// between-attempt checks cancellable; the trait is
+    /// dyn-compatible so the daemon can hold `Arc<dyn ChatClient>`.
+    fn complete(
+        &self,
+        request: ChatRequest,
+        cancel: Option<CancellationToken>,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = CaduceusResult<ChatResponse>> + Send + '_>,
+    >;
+}
+
+/// Always-unavailable client for wiring seams (no base URL
+/// configured): every call fails as the terminal not-configured
+/// shape (`LlmApi` status 0) so classification routes Terminal.
+#[derive(Clone, Debug, Default)]
+pub struct UnavailableChatClient;
+
+impl ChatClient for UnavailableChatClient {
+    fn complete(
+        &self,
+        _request: ChatRequest,
+        _cancel: Option<CancellationToken>,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = CaduceusResult<ChatResponse>> + Send + '_>,
+    > {
+        Box::pin(async {
+            Err(CaduceusError::LlmApi {
+                status: 0,
+                message: "llm endpoint is not configured".to_string(),
+            })
+        })
+    }
+}
+
+/// Reqwest-backed [`ChatClient`] for OpenAI-compatible gateways.
+pub struct ReqwestChatClient {
+    base_url: Url,
+    api_key: Option<String>,
+    http: reqwest::Client,
+    max_retries: usize,
+    base_delay: Duration,
+    /// Per-model ladder level: 0 strict, 1 non-strict, 2
+    /// json_object, 3 text.
+    ladder: Mutex<HashMap<String, u8>>,
+}
+
+impl std::fmt::Debug for ReqwestChatClient {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ReqwestChatClient")
+            .field("base_url", &self.base_url)
+            .field("api_key", &self.api_key.as_ref().map(|_| "<redacted>"))
+            .field("max_retries", &self.max_retries)
+            .field("base_delay", &self.base_delay)
+            .finish()
+    }
+}
+
+impl ReqwestChatClient {
+    /// Build from the Phase 0 seam config. `base_url` is validated
+    /// here (the consumer the Phase 0 config deferred to): http or
+    /// https, no userinfo, no query/fragment.
+    pub fn new(llm: &LlmConfig, request_timeout: Duration) -> CaduceusResult<Self> {
+        // B10: no silent public-provider default. An unset
+        // base_url is a terminal NotConfigured fault (status 0,
+        // classified Terminal) — never implicit egress to a
+        // third-party origin with the operator's key and diffs.
+        let Some(raw) = llm
+            .base_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|raw| !raw.is_empty())
+        else {
+            return Err(CaduceusError::LlmApi {
+                status: 0,
+                message: "CADUCEUS_LLM_BASE_URL is not configured; the in-process \
+                          engine has no default endpoint"
+                    .to_string(),
+            });
+        };
+        let base_url = Url::parse(raw).map_err(|err| CaduceusError::LlmApi {
+            status: 0,
+            message: format!("invalid CADUCEUS_LLM_BASE_URL {raw:?}: {err}"),
+        })?;
+        match base_url.scheme() {
+            "https" => {}
+            "http" if http_host_allowed(&base_url) => {}
+            "http" => {
+                return Err(CaduceusError::LlmApi {
+                    status: 0,
+                    message: "CADUCEUS_LLM_BASE_URL http:// is only allowed for loopback, \
+                     private, or single-label/LAN hosts; use https:// otherwise"
+                        .to_string(),
+                });
+            }
+            scheme => {
+                return Err(CaduceusError::LlmApi {
+                    status: 0,
+                    message: format!(
+                        "CADUCEUS_LLM_BASE_URL scheme must be http or https, got {scheme:?}"
+                    ),
+                });
+            }
+        }
+        if base_url
+            .path()
+            .trim_end_matches('/')
+            .ends_with("/chat/completions")
+        {
+            return Err(CaduceusError::LlmApi {
+                status: 0,
+                message: "CADUCEUS_LLM_BASE_URL must be the gateway base, not the \
+                 /chat/completions endpoint itself"
+                    .to_string(),
+            });
+        }
+        if let Some(api_key) = &llm.api_key {
+            crate::infra::error::register_secret_value(api_key);
+        }
+        if !base_url.username().is_empty() || base_url.password().is_some() {
+            return Err(CaduceusError::LlmApi {
+                status: 0,
+                message: "CADUCEUS_LLM_BASE_URL must not contain userinfo".to_string(),
+            });
+        }
+        if base_url.query().is_some() || base_url.fragment().is_some() {
+            return Err(CaduceusError::LlmApi {
+                status: 0,
+                message: "CADUCEUS_LLM_BASE_URL must not contain a query or fragment".to_string(),
+            });
+        }
+        let http = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(CONNECT_TIMEOUT_SECONDS))
+            .timeout(request_timeout)
+            .redirect(Policy::none())
+            .user_agent(format!("caduceus/{}", env!("CARGO_PKG_VERSION")))
+            .build()?;
+        Ok(Self {
+            base_url,
+            api_key: llm.api_key.clone(),
+            http,
+            max_retries: DEFAULT_MAX_RETRIES,
+            base_delay: DEFAULT_BASE_DELAY,
+            ladder: Mutex::new(HashMap::new()),
+        })
+    }
+
+    /// Test seam: override the retry count (0 = no retries).
+    pub fn with_max_retries(mut self, max_retries: usize) -> Self {
+        self.max_retries = max_retries;
+        self
+    }
+
+    /// Test seam: override the first backoff delay.
+    pub fn with_base_delay(mut self, base_delay: Duration) -> Self {
+        self.base_delay = base_delay;
+        self
+    }
+
+    fn endpoint(&self) -> Url {
+        let mut url = self.base_url.clone();
+        let path = format!("{}/chat/completions", url.path().trim_end_matches('/'));
+        url.set_path(&path);
+        url.set_query(None);
+        url
+    }
+
+    fn ladder_level(&self, model: &str) -> u8 {
+        self.ladder
+            .lock()
+            .ok()
+            .and_then(|map| map.get(model).copied())
+            .unwrap_or(0)
+    }
+
+    fn bump_ladder(&self, model: &str) {
+        if let Ok(mut map) = self.ladder.lock() {
+            let entry = map.entry(model.to_string()).or_insert(0);
+            *entry = (*entry + 1).min(3);
+        }
+    }
+
+    /// Apply the cached ladder level for `model` to a requested
+    /// format. Non-schema requests pass through untouched.
+    fn effective_format(&self, model: &str, requested: &ResponseFormat) -> ResponseFormat {
+        let level = self.ladder_level(model);
+        match (requested, level) {
+            (ResponseFormat::JsonSchema { name, schema }, 0) => ResponseFormat::JsonSchema {
+                name: name.clone(),
+                schema: schema.clone(),
+            },
+            (ResponseFormat::JsonSchemaStrict { name, schema }, 0) => {
+                ResponseFormat::JsonSchemaStrict {
+                    name: name.clone(),
+                    schema: schema.clone(),
+                }
+            }
+            (
+                ResponseFormat::JsonSchemaStrict { name, schema }
+                | ResponseFormat::JsonSchema { name, schema },
+                1,
+            ) => ResponseFormat::JsonSchema {
+                name: name.clone(),
+                schema: schema.clone(),
+            },
+            (ResponseFormat::JsonSchemaStrict { .. } | ResponseFormat::JsonSchema { .. }, 2) => {
+                ResponseFormat::JsonObject
+            }
+            (ResponseFormat::JsonSchemaStrict { .. } | ResponseFormat::JsonSchema { .. }, _) => {
+                ResponseFormat::Text
+            }
+            (other, _) => other.clone(),
+        }
+    }
+
+    fn error_message(&self, body: &[u8]) -> String {
+        let text = String::from_utf8_lossy(body);
+        let excerpt: String = text.chars().take(512).collect();
+        clean_error_text(&excerpt, self.api_key.as_deref())
+    }
+
+    fn backoff(&self, retry_index: usize, retry_after: Option<Duration>) -> Duration {
+        if let Some(delay) = retry_after {
+            return delay.min(MAX_RETRY_DELAY);
+        }
+        let factor = 1u32.checked_shl(retry_index as u32).unwrap_or(u32::MAX);
+        (self.base_delay * factor).min(MAX_RETRY_DELAY)
+    }
+
+    async fn sleep_or_cancelled(
+        delay: Duration,
+        cancel: &Option<CancellationToken>,
+    ) -> CaduceusResult<()> {
+        match cancel {
+            Some(token) => {
+                tokio::select! {
+                    () = tokio::time::sleep(delay) => Ok(()),
+                    () = token.cancelled() => Err(CaduceusError::Cancelled),
+                }
+            }
+            None => {
+                tokio::time::sleep(delay).await;
+                Ok(())
+            }
+        }
+    }
+
+    /// One HTTP attempt. `Ok` = parsed response; `Err(Retryable)`
+    /// = transient status/transport worth a backoff retry;
+    /// `Err(Downgrade)` = schema-shaped 400, ladder bumped;
+    /// `Err(Terminal)` = final error to return.
+    async fn send_once(
+        &self,
+        request: &ChatRequest,
+        requested_format: &Option<ResponseFormat>,
+    ) -> Result<ChatResponse, SendOutcome> {
+        let body = serde_json::to_vec(request)
+            .map_err(|err| SendOutcome::Terminal(CaduceusError::Json(err)))?;
+        let mut builder = self
+            .http
+            .post(self.endpoint())
+            .header("content-type", "application/json")
+            .body(body);
+        if let Some(key) = &self.api_key {
+            builder = builder.bearer_auth(key);
+        }
+        let response = match builder.send().await {
+            Ok(response) => response,
+            Err(err) if err.is_timeout() || err.is_connect() => {
+                return Err(SendOutcome::Retryable {
+                    status: 0,
+                    retry_after: None,
+                });
+            }
+            Err(err) => return Err(SendOutcome::Terminal(CaduceusError::Http(err))),
+        };
+        let status = response.status();
+        let retry_after = parse_retry_after(response.headers());
+        if status.is_success() {
+            let bytes =
+                read_bounded(response, MAX_RESPONSE_BYTES)
+                    .await
+                    .map_err(|err| match err {
+                        CaduceusError::Other(_) => SendOutcome::Terminal(CaduceusError::LlmApi {
+                            // 413: deterministic oversized body — terminal
+                            // (M1), never an infrastructure requeue loop.
+                            status: 413,
+                            message: "response body exceeded the 2 MiB cap".to_string(),
+                        }),
+                        other => SendOutcome::Terminal(other),
+                    })?;
+            return parse_wire_response(&bytes, self.api_key.as_deref()).map_err(|message| {
+                SendOutcome::Terminal(CaduceusError::LlmApi {
+                    status: status.as_u16(),
+                    message,
+                })
+            });
+        }
+        let error_body = read_bounded(response, MAX_RESPONSE_BYTES)
+            .await
+            .unwrap_or_default();
+        let status_code = status.as_u16();
+        if status_code == 400 && self.ladder_level(&request.model) < 3 {
+            if let Some(
+                ResponseFormat::JsonSchemaStrict { .. } | ResponseFormat::JsonSchema { .. },
+            ) = requested_format
+            {
+                // Keyword-independent fallback (M3): any 400 to a
+                // schema-asking request walks the ladder once per
+                // rung (cached per model, so bounded); gateways
+                // whose 400 body never mentions response_format
+                // still get the downgrade.
+                self.bump_ladder(&request.model);
+                return Err(SendOutcome::Downgrade);
+            }
+        }
+        let message = self.error_message(&error_body);
+        if RETRYABLE_STATUSES.contains(&status_code) {
+            return Err(SendOutcome::Retryable {
+                status: status_code,
+                retry_after,
+            });
+        }
+        Err(SendOutcome::Terminal(CaduceusError::LlmApi {
+            status: status_code,
+            message,
+        }))
+    }
+}
+
+enum SendOutcome {
+    Retryable {
+        /// HTTP status, or 0 for a transport failure.
+        status: u16,
+        retry_after: Option<Duration>,
+    },
+    Downgrade,
+    Terminal(CaduceusError),
+}
+
+fn parse_retry_after(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
+    let value = headers.get(reqwest::header::RETRY_AFTER)?;
+    let text = value.to_str().ok()?.trim();
+    let seconds: u64 = text.parse().ok()?;
+    Some(Duration::from_secs(seconds))
+}
+
+async fn read_bounded(response: reqwest::Response, cap: usize) -> CaduceusResult<Vec<u8>> {
+    let mut buf: Vec<u8> = Vec::new();
+    let mut stream = response.bytes_stream();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk?;
+        if buf.len() + chunk.len() > cap {
+            return Err(CaduceusError::Other(
+                "llm response body too large".to_string(),
+            ));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(buf)
+}
+
+#[derive(Debug, Deserialize)]
+struct WireResponse {
+    #[serde(default)]
+    model: String,
+    choices: Vec<WireChoice>,
+    #[serde(default)]
+    usage: Option<WireUsage>,
+}
+
+#[derive(Debug, Deserialize)]
+struct WireChoice {
+    message: WireMessage,
+    #[serde(default)]
+    finish_reason: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct WireMessage {
+    #[serde(default)]
+    content: Option<String>,
+    #[serde(default)]
+    tool_calls: Option<Vec<ToolCall>>,
+    #[serde(flatten)]
+    extra: serde_json::Map<String, serde_json::Value>,
+}
+
+#[derive(Debug, Deserialize)]
+struct WireUsage {
+    #[serde(default)]
+    prompt_tokens: Option<u64>,
+    #[serde(default)]
+    completion_tokens: Option<u64>,
+    #[serde(default)]
+    total_tokens: Option<u64>,
+}
+
+fn parse_wire_response(bytes: &[u8], secret: Option<&str>) -> Result<ChatResponse, String> {
+    let wire: WireResponse = serde_json::from_slice(bytes)
+        .map_err(|err| clean_error_text(&format!("unparseable response: {err}"), secret))?;
+    let choice = wire
+        .choices
+        .into_iter()
+        .next()
+        .ok_or_else(|| "response had no choices".to_string())?;
+    // Accumulate tool calls by id (S1 default): first-seen order
+    // wins; a repeated id concatenates its argument chunks.
+    let mut tool_calls: Vec<ToolCall> = Vec::new();
+    for call in choice.message.tool_calls.unwrap_or_default() {
+        match tool_calls
+            .iter_mut()
+            .find(|existing| existing.id == call.id)
+        {
+            Some(existing) => existing.arguments.push_str(&call.arguments),
+            None => tool_calls.push(call),
+        }
+    }
+    Ok(ChatResponse {
+        content: choice.message.content,
+        tool_calls,
+        usage: wire.usage.map(|usage| TokenUsage {
+            prompt_tokens: usage.prompt_tokens,
+            completion_tokens: usage.completion_tokens,
+            total_tokens: usage.total_tokens,
+        }),
+        model: wire.model,
+        finish_reason: choice.finish_reason,
+        raw_message: if choice.message.extra.is_empty() {
+            None
+        } else {
+            Some(serde_json::Value::Object(choice.message.extra))
+        },
+    })
+}
+
+impl ChatClient for ReqwestChatClient {
+    fn complete(
+        &self,
+        request: ChatRequest,
+        cancel: Option<CancellationToken>,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = CaduceusResult<ChatResponse>> + Send + '_>,
+    > {
+        Box::pin(self.complete_inner(request, cancel))
+    }
+}
+
+impl ReqwestChatClient {
+    async fn complete_inner(
+        &self,
+        mut request: ChatRequest,
+        cancel: Option<CancellationToken>,
+    ) -> CaduceusResult<ChatResponse> {
+        // The ladder always maps the *caller's* requested format;
+        // the effective format is recomputed per attempt so a
+        // downgrade mid-loop is picked up immediately.
+        let requested_format = request.response_format.clone();
+        let mut retries_left = self.max_retries;
+        let mut retry_index = 0usize;
+        loop {
+            if let Some(token) = &cancel {
+                if token.is_cancelled() {
+                    return Err(CaduceusError::Cancelled);
+                }
+            }
+            if let Some(format) = &requested_format {
+                request.response_format = Some(self.effective_format(&request.model, format));
+            }
+            match self.send_once(&request, &requested_format).await {
+                Ok(response) => return Ok(response),
+                Err(SendOutcome::Downgrade) => continue,
+                Err(SendOutcome::Retryable {
+                    status,
+                    retry_after,
+                }) => {
+                    if retries_left == 0 {
+                        // Status 0 here means transport exhaustion
+                        // (timeout/connect), which is infrastructure,
+                        // not the terminal not-configured shape the
+                        // same sentinel means at construction (M1):
+                        // surface it as 503 so classification keeps
+                        // gateway outages retryable.
+                        let status = if status == 0 { 503 } else { status };
+                        return Err(CaduceusError::LlmApi {
+                            status,
+                            message: "retry budget exhausted on retryable LLM status".to_string(),
+                        });
+                    }
+                    retries_left -= 1;
+                    let delay = self.backoff(retry_index, retry_after);
+                    retry_index += 1;
+                    Self::sleep_or_cancelled(delay, &cancel).await?;
+                }
+                Err(SendOutcome::Terminal(err)) => return Err(err),
+            }
+        }
+    }
+}

@@ -1,4 +1,4 @@
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::path::Path;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -47,9 +47,14 @@ pub const DEFAULT_INHERITED_ALLOWLIST: &[&str] =
 /// NUL-byte splitting use this variant.
 #[derive(Clone, Debug)]
 pub struct GitOutputRaw {
-    /// Raw stdout bytes, uncapped — the caller splits on NUL
+    /// Raw stdout bytes (bounded only when the caller used a
+    /// capped variant) — the caller splits on NUL
     /// before text-processing.
     pub stdout: Vec<u8>,
+    /// True when stdout exceeded the caller's byte cap: only the
+    /// first `stdout.len()` bytes are stored; the rest was
+    /// drained and discarded so the child never blocks (B2).
+    pub stdout_truncated: bool,
     /// Captured stderr (redacted of any credential substrings,
     /// bounded by [`GIT_OUTPUT_BYTE_CAP`] with a truncation
     /// marker).
@@ -286,6 +291,61 @@ impl GitRunner {
         args: &[&OsStr],
         cwd: Option<&Path>,
     ) -> CaduceusResult<GitOutputRaw> {
+        self.run_in_raw_inner(operation, args, cwd, None).await
+    }
+
+    /// Owner-free variant of [`run_in_raw`] for callers that hold no
+    /// `Config` (the bare-mirror reader helpers). Same wait-loop,
+    /// timeout, cancellation, and env-scrubbing.
+    pub async fn run_args_raw<I, S>(
+        &self,
+        operation: &'static str,
+        args: I,
+    ) -> CaduceusResult<GitOutputRaw>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<OsStr>,
+    {
+        let owned: Vec<OsString> = args
+            .into_iter()
+            .map(|arg| arg.as_ref().to_os_string())
+            .collect();
+        let borrowed: Vec<&OsStr> = owned.iter().map(OsString::as_os_str).collect();
+        self.run_in_raw_inner(operation, &borrowed, None, None)
+            .await
+    }
+
+    /// Capped owner-free raw variant (B2): stdout is stored only
+    /// up to `cap` bytes; the runner keeps draining past the cap
+    /// and reports `stdout_truncated`, so adversarial output can
+    /// neither OOM the daemon nor deadlock the child on a full
+    /// pipe.
+    pub async fn run_args_raw_capped<I, S>(
+        &self,
+        operation: &'static str,
+        args: I,
+        cap: usize,
+    ) -> CaduceusResult<GitOutputRaw>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<OsStr>,
+    {
+        let owned: Vec<OsString> = args
+            .into_iter()
+            .map(|arg| arg.as_ref().to_os_string())
+            .collect();
+        let borrowed: Vec<&OsStr> = owned.iter().map(OsString::as_os_str).collect();
+        self.run_in_raw_inner(operation, &borrowed, None, Some(cap))
+            .await
+    }
+
+    async fn run_in_raw_inner(
+        &self,
+        operation: &'static str,
+        args: &[&OsStr],
+        cwd: Option<&Path>,
+        stdout_cap: Option<usize>,
+    ) -> CaduceusResult<GitOutputRaw> {
         self.reset_cancel();
         let mut command = build_command(
             args,
@@ -302,9 +362,10 @@ impl GitRunner {
             stderr: scrub(&format!("spawn: {err}")),
         })?;
 
-        match await_git_child(child, timeout, cancelled).await {
-            Ok(output) => Ok(GitOutputRaw {
+        match await_git_child_capped(child, timeout, cancelled, stdout_cap).await {
+            Ok((output, truncated)) => Ok(GitOutputRaw {
                 stdout: output.stdout,
+                stdout_truncated: truncated,
                 stderr: redact_and_cap(&output.stderr),
                 status: output.status.code(),
                 timed_out: false,
@@ -312,6 +373,7 @@ impl GitRunner {
             }),
             Err(Outcome::Cancelled) => Ok(GitOutputRaw {
                 stdout: Vec::new(),
+                stdout_truncated: false,
                 stderr: String::new(),
                 status: None,
                 timed_out: false,
@@ -319,6 +381,7 @@ impl GitRunner {
             }),
             Err(Outcome::TimedOut) => Ok(GitOutputRaw {
                 stdout: Vec::new(),
+                stdout_truncated: false,
                 stderr: format!("timed out after {}s", timeout.as_secs()),
                 status: None,
                 timed_out: true,
@@ -397,28 +460,66 @@ enum Outcome {
 ///. Draining concurrently also lets the timeout/cancel
 /// paths reap promptly (kill closes the write ends → readers EOF).
 async fn await_git_child(
-    mut child: tokio::process::Child,
+    child: tokio::process::Child,
     timeout: Duration,
     cancelled: Arc<AtomicBool>,
 ) -> Result<std::process::Output, Outcome> {
+    await_git_child_capped(child, timeout, cancelled, None)
+        .await
+        .map(|(output, _)| output)
+}
+
+/// Drain a pipe, storing at most `cap` bytes (unbounded when
+/// `None`) while always consuming to EOF. Returns the stored
+/// bytes plus whether anything was discarded past the cap.
+async fn drain_capped(
+    mut stream: impl tokio::io::AsyncRead + Unpin,
+    cap: Option<usize>,
+) -> (Vec<u8>, bool) {
+    use tokio::io::AsyncReadExt;
+    let mut stored: Vec<u8> = Vec::new();
+    let mut truncated = false;
+    let mut chunk = [0u8; 32 * 1024];
+    loop {
+        match stream.read(&mut chunk).await {
+            Ok(0) => break,
+            Ok(n) => {
+                let piece = &chunk[..n];
+                match cap {
+                    None => stored.extend_from_slice(piece),
+                    Some(cap) if stored.len() < cap => {
+                        let room = cap - stored.len();
+                        let take = room.min(piece.len());
+                        stored.extend_from_slice(&piece[..take]);
+                        if take < piece.len() {
+                            truncated = true;
+                        }
+                    }
+                    Some(_) => truncated = true,
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    (stored, truncated)
+}
+
+async fn await_git_child_capped(
+    mut child: tokio::process::Child,
+    timeout: Duration,
+    cancelled: Arc<AtomicBool>,
+    stdout_cap: Option<usize>,
+) -> Result<(std::process::Output, bool), Outcome> {
     let pid = child.id();
 
-    let stdout_reader = child.stdout.take().map(|mut s| {
-        tokio::spawn(async move {
-            use tokio::io::AsyncReadExt;
-            let mut buf = Vec::new();
-            let _ = s.read_to_end(&mut buf).await;
-            buf
-        })
-    });
-    let stderr_reader = child.stderr.take().map(|mut s| {
-        tokio::spawn(async move {
-            use tokio::io::AsyncReadExt;
-            let mut buf = Vec::new();
-            let _ = s.read_to_end(&mut buf).await;
-            buf
-        })
-    });
+    let stdout_reader = child
+        .stdout
+        .take()
+        .map(|s| tokio::spawn(drain_capped(s, stdout_cap)));
+    let stderr_reader = child
+        .stderr
+        .take()
+        .map(|s| tokio::spawn(drain_capped(s, Some(1024 * 1024))));
 
     let start = std::time::Instant::now();
     // Wait loop: poll cancellation + timeout + child exit at
@@ -454,21 +555,24 @@ async fn await_git_child(
     // Collect whatever the readers captured. On the success path the
     // child exited (pipes EOF); on the timeout/cancel paths the kill
     // closed the write ends, so both tasks complete promptly.
-    let stdout = match stdout_reader {
+    let (stdout, truncated) = match stdout_reader {
         Some(task) => task.await.unwrap_or_default(),
-        None => Vec::new(),
+        None => (Vec::new(), false),
     };
-    let stderr = match stderr_reader {
+    let (stderr, _) = match stderr_reader {
         Some(task) => task.await.unwrap_or_default(),
-        None => Vec::new(),
+        None => (Vec::new(), false),
     };
 
     match status {
-        Ok(status) => Ok(std::process::Output {
-            status,
-            stdout,
-            stderr,
-        }),
+        Ok(status) => Ok((
+            std::process::Output {
+                status,
+                stdout,
+                stderr,
+            },
+            truncated,
+        )),
         Err(kind) => Err(kind),
     }
 }

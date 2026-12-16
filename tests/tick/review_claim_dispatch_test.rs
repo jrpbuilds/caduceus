@@ -333,6 +333,7 @@ async fn claim_fixture(
         rerun_command: "/caduceus review".to_string(),
         fork_policy: None,
         publication_mode: PublicationMode::Update,
+        engine: caduceus::config::ReviewEngine::Oci,
         require_ci_pass: false,
         cancel_if_merged: true,
         merge_poll_interval_seconds: 30,
@@ -1670,3 +1671,127 @@ async fn fork_retry_reuses_quarantine_production_mirror_never_consulted() {
 
 #[allow(dead_code)]
 fn _unused(_: &CaduceusError) {}
+
+// ---------------------------------------------------------------------------
+// Phase 1 wiring: in-process engine dispatch
+// ---------------------------------------------------------------------------
+
+/// With `engine: in_process` the claim runs the daemon-side
+/// engine over the mirror: no worktree, no executor dispatch,
+/// and the persisted history row is a native v2 document.
+#[tokio::test]
+#[serial_test::serial]
+async fn in_process_engine_completes_done_with_v2_history() {
+    let (remote_dir, base_sha, _mid, head_sha) = fresh_remote("claim-inproc-git");
+    let mock: Arc<dyn Executor> = Arc::new(MockExecutor {
+        f: move |_spec: &ExecutorSpec| panic!("executor must not run on the in-process path"),
+    });
+    let mut fixture = claim_fixture(
+        "claim-inproc",
+        remote_dir,
+        base_sha,
+        head_sha.clone(),
+        pr_row_open(&head_sha),
+    )
+    .await;
+    // LLM gateway on the same mock server (loopback http is the
+    // B10-allowed shape); the model answers with no findings.
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "model": "fake-model",
+            "choices": [{
+                "message": {"role": "assistant", "content": "{\"findings\":[]}"},
+                "finish_reason": "stop"
+            }],
+            "usage": {"prompt_tokens": 3, "completion_tokens": 2, "total_tokens": 5}
+        })))
+        .mount(&fixture.server)
+        .await;
+    fixture
+        .cfg
+        .auto_review
+        .as_mut()
+        .expect("auto_review present")
+        .engine = caduceus::config::ReviewEngine::InProcess;
+    fixture.cfg.llm.base_url = Some(format!("{}/v1", fixture.server.uri()));
+    fixture.cfg.llm.model = Some("fake-model".to_string());
+    fixture.cfg.llm.api_key = None;
+
+    let mut guard = fixture.new_guard();
+    let outcome = run_claim_for(&fixture, &mut guard, mock)
+        .await
+        .expect("in-process claim runs");
+    assert_eq!(outcome, TickOutcome::Processed);
+
+    let entry = queue_entry(&fixture.store);
+    assert_eq!(entry.phase, ReviewPhase::Done);
+
+    let rows = history_rows(&fixture.store);
+    assert_eq!(rows.len(), 1, "exactly one v2 history row");
+    let doc: serde_json::Value = serde_json::from_str(&rows[0].result_json).expect("result json");
+    assert_eq!(doc["schema_version"], 2, "native v2 row: {doc}");
+    assert_eq!(doc["review"]["verdict"], "pass");
+    assert_eq!(doc["meta"]["finder_model"], "fake-model");
+    // Spec M6: finished_at is stamped at completion, never
+    // before the run starts.
+    let started = doc["meta"]["started_at"].as_str().expect("started_at");
+    let finished = doc["meta"]["finished_at"]
+        .as_str()
+        .expect("finished_at stamped");
+    assert!(
+        finished >= started,
+        "finished {finished} must not pre-date started {started}"
+    );
+    // T-M8: the in-process path materialises no worktree.
+    let worktree = caduceus::repo::review_worktree::review_worktree_path_from_root(
+        &fixture.cfg.repo_storage_root,
+        "owner",
+        "r",
+        "RUN-1",
+    );
+    assert!(
+        !worktree.exists(),
+        "in-process claim must not create a worktree: {}",
+        worktree.display()
+    );
+}
+
+/// Missing `CADUCEUS_LLM_MODEL` under `in_process` is an
+/// explicit Terminal route (B10): no retry burn, no history.
+#[tokio::test]
+#[serial_test::serial]
+async fn in_process_missing_model_is_terminal() {
+    let (remote_dir, base_sha, _mid, head_sha) = fresh_remote("claim-inproc-nomodel-git");
+    let mock: Arc<dyn Executor> = Arc::new(MockExecutor {
+        f: move |_spec: &ExecutorSpec| panic!("executor must not run on the in-process path"),
+    });
+    let mut fixture = claim_fixture(
+        "claim-inproc-nomodel",
+        remote_dir,
+        base_sha,
+        head_sha.clone(),
+        pr_row_open(&head_sha),
+    )
+    .await;
+    fixture
+        .cfg
+        .auto_review
+        .as_mut()
+        .expect("auto_review present")
+        .engine = caduceus::config::ReviewEngine::InProcess;
+    // T-m6: isolate the single fault — valid base URL, model
+    // unset — so the terminal route is pinned to require_model.
+    fixture.cfg.llm.base_url = Some(format!("{}/v1", fixture.server.uri()));
+    fixture.cfg.llm.model = None;
+
+    let mut guard = fixture.new_guard();
+    let outcome = run_claim_for(&fixture, &mut guard, mock)
+        .await
+        .expect("claim routes terminally, not as Err");
+    assert_eq!(outcome, TickOutcome::Failed);
+    let entry = queue_entry(&fixture.store);
+    assert_eq!(entry.phase, ReviewPhase::NeedsAttention);
+    assert_eq!(entry.attempts, 0, "terminal route burns no retry budget");
+    assert!(history_rows(&fixture.store).is_empty());
+}

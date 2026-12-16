@@ -33,7 +33,10 @@ use crate::github::pr::{create_pr_comment, update_pr_comment};
 use crate::github::{check_voice_or_error, Client, Response, VoiceChannel, ACCEPT_VALUE};
 use crate::infra::config::{Config, PublicationMode};
 use crate::infra::error::{CaduceusError, CaduceusResult};
-use crate::review::{Finding, Review, ReviewState, Severity, Verdict};
+use crate::review::{
+    category_wire_name, Finding, FindingV2, Review, ReviewState, ReviewV2, RunMeta, Severity,
+    Verdict,
+};
 
 // ---------------------------------------------------------------------------
 // Constants
@@ -301,6 +304,338 @@ fn short_sha(sha: &str) -> &str {
 }
 
 // ---------------------------------------------------------------------------
+// v2 renderer (pure) — Phase 1 §1.7
+// ---------------------------------------------------------------------------
+
+/// Inputs to the v2 sticky renderer. Mirrors [`RenderInput`] field
+/// for field; `meta` is the native engine provenance (`None` in
+/// unit tests that only pin layout).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RenderInputV2<'a> {
+    pub review: &'a ReviewV2,
+    pub meta: Option<&'a RunMeta>,
+    pub reviewed_head_sha: &'a str,
+    pub current_head_sha: Option<&'a str>,
+    pub review_generation: u64,
+    pub publication_mode: PublicationMode,
+}
+
+fn severity_label(severity: Severity) -> &'static str {
+    match severity {
+        Severity::Blocking => "Blocking",
+        Severity::Warning => "Warning",
+        Severity::Suggestion => "Suggestion",
+    }
+}
+
+/// Escape a table cell: pipes would break the grid, newlines would
+/// break the row. Model-supplied text never reaches the grid raw.
+fn escape_table_cell(text: &str) -> String {
+    // Display-boundary credential redaction (N3): paths and
+    // titles render through here; a credential-shaped filename
+    // component must not publish even though the same name is
+    // visible in the PR file list.
+    let redacted = crate::review::engine::static_analysis::redact_all_credential_patterns(text);
+    neutralise_model_text(&redacted)
+        .replace('|', "\\|")
+        .replace(['\n', '\r'], " ")
+}
+
+/// Neutralise model-supplied text for embedding in the sticky:
+/// the caduceus marker prefix and any `</details>` closer are
+/// broken with a zero-width space so finding text can neither
+/// fake a sticky marker nor close a details block early.
+/// ASCII-case-insensitive search returning a byte offset into
+/// `haystack` itself. Needles here are pure ASCII, and ASCII
+/// bytes never occur inside a multibyte UTF-8 sequence, so the
+/// returned offset (and offset + needle len) always land on
+/// char boundaries. Searching a `to_lowercase()` copy instead
+/// would be unsound: lowercasing can change byte lengths
+/// (e.g. U+212A → 'k'), shifting offsets into mid-char
+/// positions of the original (security round 3 audit).
+fn find_ascii_case_insensitive(haystack: &str, needle: &str) -> Option<usize> {
+    let (h, n) = (haystack.as_bytes(), needle.as_bytes());
+    if n.is_empty() || h.len() < n.len() {
+        return None;
+    }
+    h.windows(n.len())
+        .position(|window| window.eq_ignore_ascii_case(n))
+}
+
+fn neutralise_model_text(text: &str) -> String {
+    let marked = text.replace(REVIEW_MARKER_PREFIX, "<!--\u{200b}caduceus-auto-review");
+    // Break every HTML-tag shape that could reshape the
+    // comment structure: early `</details>`/`</summary>`
+    // closers and nested `<details>` openers alike (S-M2).
+    let mut out = marked;
+    for needle in [
+        "</details>",
+        "</details >",
+        "</details/>",
+        "<details>",
+        "<details/>",
+        "<details ",
+        "</summary>",
+        "</summary >",
+        "</summary/>",
+        "<summary>",
+        "<summary ",
+        "<summary/>",
+    ] {
+        let mut rebuilt = String::with_capacity(out.len());
+        let mut rest = out.as_str();
+        while let Some(pos) = find_ascii_case_insensitive(rest, needle) {
+            rebuilt.push_str(&rest[..pos]);
+            rebuilt.push_str(&format!("<\u{200b}{}", &needle[1..]));
+            rest = &rest[pos + needle.len()..];
+        }
+        rebuilt.push_str(rest);
+        out = rebuilt;
+    }
+    out
+}
+
+fn neutralised(text: &str) -> String {
+    crate::worker::prompt::sanitise_fences(&neutralise_model_text(text))
+}
+
+fn finding_location(finding: &FindingV2) -> String {
+    match (&finding.path, finding.line) {
+        (Some(path), Some(line)) => format!("{path}:{line}"),
+        (Some(path), None) => path.clone(),
+        (None, _) => "—".to_string(),
+    }
+}
+
+fn repro_kind_label(kind: crate::review::ReproKind) -> &'static str {
+    match kind {
+        crate::review::ReproKind::Test => "test",
+        crate::review::ReproKind::Command => "command",
+        crate::review::ReproKind::Scenario => "scenario",
+        crate::review::ReproKind::None => "none",
+    }
+}
+
+/// One finding's table row (rendered contiguously with all
+/// other rows — an interleaved `<details>` block would
+/// terminate the GFM table after row 1, spec M11).
+fn render_finding_row_v2(finding: &FindingV2) -> String {
+    format!(
+        "| {} | {} | {} | {} | {} |\n",
+        severity_label(finding.severity),
+        escape_table_cell(&finding_location(finding)),
+        escape_table_cell(&finding.title),
+        category_wire_name(finding.category),
+        finding.confidence,
+    )
+}
+
+/// One finding's details block, emitted after the full table.
+/// Row+block are budgeted as one unit (see renderer): a
+/// finding appears in both or neither.
+fn render_finding_details_v2(finding: &FindingV2) -> String {
+    let mut block = format!(
+        "<details><summary>{} · {} · {}</summary>\n\n",
+        severity_label(finding.severity),
+        escape_table_cell(&neutralise_model_text(&finding.title)),
+        escape_table_cell(&finding_location(finding)),
+    );
+    block.push_str(&neutralised(&finding.body));
+    block.push_str("\n\n");
+    if !finding.evidence.is_empty() {
+        block.push_str("**Evidence:**\n\n");
+        for evidence in &finding.evidence {
+            // Evidence paths are model-cited: neutralise, and
+            // swap backticks so the code span cannot break out
+            // (security M2).
+            let redacted_path =
+                crate::review::engine::static_analysis::redact_all_credential_patterns(
+                    &evidence.path,
+                );
+            let safe_path = neutralise_model_text(&redacted_path).replace('`', "'");
+            block.push_str(&format!(
+                "`{}:{}-{}`\n\n```\n{}\n```\n\n",
+                safe_path,
+                evidence.line_start,
+                evidence.line_end,
+                neutralised(&evidence.snippet),
+            ));
+        }
+    }
+    if let Some(repro) = &finding.repro {
+        block.push_str(&format!(
+            "**Repro ({}):** {}\n\n",
+            repro_kind_label(repro.kind),
+            neutralised(&repro.detail),
+        ));
+    }
+    if let Some(remediation) = &finding.remediation {
+        block.push_str(&format!(
+            "**Remediation:** {}\n\n",
+            neutralised(remediation)
+        ));
+    }
+    block.push_str("</details>\n\n");
+    block
+}
+
+fn findings_in_severity_order_v2(review: &ReviewV2) -> Vec<&FindingV2> {
+    let mut ordered: Vec<&FindingV2> = review.findings.iter().collect();
+    ordered.sort_by_key(|finding| match finding.severity {
+        Severity::Blocking => 0u8,
+        Severity::Warning => 1,
+        Severity::Suggestion => 2,
+    });
+    ordered
+}
+
+fn token_summary(meta: &RunMeta) -> String {
+    let Some(usage) = &meta.usage else {
+        return "—".to_string();
+    };
+    if let Some(total) = usage.total_tokens {
+        return total.to_string();
+    }
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(prompt) = usage.prompt_tokens {
+        parts.push(format!("prompt {prompt}"));
+    }
+    if let Some(completion) = usage.completion_tokens {
+        parts.push(format!("completion {completion}"));
+    }
+    if parts.is_empty() {
+        "—".to_string()
+    } else {
+        parts.join(", ")
+    }
+}
+
+/// Render the v2 sticky body beside the retained v1 renderer.
+/// Same header/banner/SHA/stale rules and byte budget as
+/// [`render_sticky_comment`]; findings render as a summary table
+/// plus one collapsible details block each. Phase 1 rows are
+/// labelled provisional (B7 ruling): no verifier has gated them.
+pub fn render_sticky_comment_v2(input: &RenderInputV2<'_>) -> String {
+    let review = input.review;
+    let heading = match review.verdict {
+        Verdict::Pass => "## Auto review: PASS",
+        Verdict::Fail => "## Auto review: FAIL",
+    };
+    let provisional = input
+        .meta
+        .map(|meta| meta.migrated_from_schema_version.is_none())
+        .unwrap_or(true);
+    let marker = marker_for_generation(input.review_generation);
+
+    let mut head = String::new();
+    head.push_str(&marker);
+    head.push_str("\n\n");
+    if input.review_generation > 1 && input.publication_mode == PublicationMode::Update {
+        head.push_str(&format!(
+            "> [!IMPORTANT] Updated for commit `{}` (review generation {})\n\n",
+            short_sha(input.reviewed_head_sha),
+            input.review_generation
+        ));
+    }
+    head.push_str(heading);
+    if provisional {
+        head.push_str(" (Provisional: no verifier yet)");
+    }
+    head.push('\n');
+    head.push_str("Reviewed SHA: ");
+    head.push_str(input.reviewed_head_sha);
+    head.push('\n');
+    if let Some(current) = input.current_head_sha {
+        if current != input.reviewed_head_sha {
+            head.push_str("> Stale revision: this review covers ");
+            head.push_str(input.reviewed_head_sha);
+            head.push_str(" but the pull request head is now ");
+            head.push_str(current);
+            head.push_str(".\n");
+        }
+    }
+
+    let footer = input.meta.map(|meta| {
+        format!(
+            "\nEngine `{}` · Model `{}` · Tokens: {} · Tool calls: {}\n",
+            escape_table_cell(&meta.engine_version),
+            escape_table_cell(meta.finder_model.as_deref().unwrap_or("—")),
+            token_summary(meta),
+            meta.tool_calls,
+        )
+    });
+    let footer_len = footer.as_ref().map_or(0, String::len);
+
+    let reserved = head.len() + TRUNCATION_NOTICE.len() + marker.len() + 2 + footer_len;
+    let mut remaining = STICKY_COMMENT_MAX_BYTES.saturating_sub(reserved);
+
+    let mut out = String::with_capacity(head.len() + review.summary.len());
+    out.push_str(&head);
+
+    let summary = neutralise_model_text(&review.summary);
+    let summary_len = summary.len() + 2;
+    let mut summary_clipped = false;
+    if summary_len > remaining {
+        summary_clipped = true;
+        let separator = remaining.min(2);
+        push_char_bounded(&mut out, &summary, remaining - separator);
+        for _ in 0..separator {
+            out.push('\n');
+        }
+        remaining = 0;
+    } else {
+        out.push_str(&summary);
+        out.push_str("\n\n");
+        remaining -= summary_len;
+    }
+
+    const TABLE_HEADER: &str = "| Severity | Location | Issue | Category | Confidence |\n\
+        | --- | --- | --- | --- | --- |\n";
+    // Budget whole units (row + details), but render every
+    // row first and every details block after the table: in
+    // GFM an intervening HTML block terminates the table
+    // (spec M11). Order within each section is severity order.
+    let mut units: Vec<(String, String)> = Vec::new();
+    // +1 charges the separator newline emitted between the
+    // table and the details blocks when any unit is admitted
+    // (spec M11 residual: exact-boundary renders must not
+    // overflow the 64KiB voice cap by one byte).
+    let mut units_cost = TABLE_HEADER.len() + 1;
+    let mut dropped = false;
+    for finding in findings_in_severity_order_v2(review) {
+        let row = render_finding_row_v2(finding);
+        let details = render_finding_details_v2(finding);
+        let cost = row.len() + details.len();
+        if cost + units_cost > remaining {
+            dropped = true;
+            break;
+        }
+        units_cost += cost;
+        units.push((row, details));
+    }
+    if !units.is_empty() {
+        out.push_str(TABLE_HEADER);
+        for (row, _) in &units {
+            out.push_str(row);
+        }
+        out.push('\n');
+        for (_, details) in &units {
+            out.push_str(details);
+        }
+    }
+    if dropped || summary_clipped {
+        out.push_str(TRUNCATION_NOTICE);
+    }
+    if let Some(footer) = &footer {
+        out.push_str(footer);
+    }
+    out.push('\n');
+    out.push_str(&marker);
+    out.push('\n');
+    out
+}
+
+// ---------------------------------------------------------------------------
 // Marker search (capped pagination)
 // ---------------------------------------------------------------------------
 
@@ -554,9 +889,66 @@ pub async fn publish(
     input: &RenderInput<'_>,
     pr_state: MergeStatus,
 ) -> CaduceusResult<StickyOutcome> {
-    // Gone-states B/C/D classification. B, C, and D (when
-    // cancel_on_merge) are quiet skips with zero HTTP; still-open
-    // (and merged when the flag is off) publish.
+    let body = render_sticky_comment(input);
+    publish_body(
+        client,
+        cfg,
+        owner,
+        repo,
+        pr_number,
+        state,
+        &body,
+        input.publication_mode,
+        input.review_generation,
+        pr_state,
+    )
+    .await
+}
+
+/// v2 twin of [`publish`]: identical gone-state/voice/marker
+/// machinery over the v2 rendered body.
+#[allow(clippy::too_many_arguments)]
+pub async fn publish_v2(
+    client: &Client,
+    cfg: &Config,
+    owner: &str,
+    repo: &str,
+    pr_number: u64,
+    state: &ReviewState,
+    input: &RenderInputV2<'_>,
+    pr_state: MergeStatus,
+) -> CaduceusResult<StickyOutcome> {
+    let body = render_sticky_comment_v2(input);
+    publish_body(
+        client,
+        cfg,
+        owner,
+        repo,
+        pr_number,
+        state,
+        &body,
+        input.publication_mode,
+        input.review_generation,
+        pr_state,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn publish_body(
+    client: &Client,
+    cfg: &Config,
+    owner: &str,
+    repo: &str,
+    pr_number: u64,
+    state: &ReviewState,
+    body: &str,
+    publication_mode: PublicationMode,
+    generation: u64,
+    pr_state: MergeStatus,
+) -> CaduceusResult<StickyOutcome> {
+    // Gone-states B/C/D classification (as in the pre-refactor
+    // `publish`): quiet skips with zero HTTP.
     match pr_state {
         MergeStatus::NotFound => return Ok(StickyOutcome::PrNotFound),
         MergeStatus::ClosedWithoutMerge => return Ok(StickyOutcome::PrClosedUnmerged),
@@ -566,13 +958,12 @@ pub async fn publish(
         MergeStatus::Merged { .. } | MergeStatus::StillOpen => {}
     }
 
-    let body = render_sticky_comment(input);
     // Public-voice gate BEFORE any HTTP (the wrappers gate
     // again internally, but the marker search and body compare below
     // are GETs, so the explicit gate here guarantees zero network
     // traffic for a rejected body).
-    check_voice_or_error(&body, cfg, VoiceChannel::Comment)?;
-    match input.publication_mode {
+    check_voice_or_error(body, cfg, VoiceChannel::Comment)?;
+    match publication_mode {
         // New-comment mode: a FRESH comment per review
         // generation; historical comments are never edited. The
         // gen-scoped marker search is the only adoption path —
@@ -583,14 +974,14 @@ pub async fn publish(
         // comment as `Unchanged`; a deleted gen-N comment is
         // recreated (gone-state A) while older generations stay as-is.
         PublicationMode::NewComment => {
-            let target = MarkerTarget::Generation(input.review_generation);
+            let target = MarkerTarget::Generation(generation);
             match find_sticky_comment_by_marker(client, owner, repo, pr_number, target).await? {
                 Some(id) => match fetch_comment_body(client, owner, repo, id).await {
                     Ok(existing) if existing == body => {
                         Ok(StickyOutcome::Unchanged { comment_id: id })
                     }
                     Ok(_) => {
-                        apply_update(client, cfg, owner, repo, pr_number, id, &body, target).await
+                        apply_update(client, cfg, owner, repo, pr_number, id, body, target).await
                     }
                     Err(CaduceusError::GitHubApi { status: 404, .. }) => {
                         recreate_after_comment_gone(
@@ -599,7 +990,7 @@ pub async fn publish(
                             owner,
                             repo,
                             pr_number,
-                            &body,
+                            body,
                             Some(id),
                             target,
                         )
@@ -609,7 +1000,7 @@ pub async fn publish(
                 },
                 None => {
                     let new_id =
-                        create_pr_comment(client, cfg, owner, repo, pr_number, &body).await?;
+                        create_pr_comment(client, cfg, owner, repo, pr_number, body).await?;
                     Ok(StickyOutcome::Published { comment_id: new_id })
                 }
             }
@@ -625,7 +1016,7 @@ pub async fn publish(
                         repo,
                         pr_number,
                         id,
-                        &body,
+                        body,
                         MarkerTarget::Latest,
                     )
                     .await
@@ -637,7 +1028,7 @@ pub async fn publish(
                         owner,
                         repo,
                         pr_number,
-                        &body,
+                        body,
                         Some(id),
                         MarkerTarget::Latest,
                     )
@@ -671,7 +1062,7 @@ pub async fn publish(
                                     repo,
                                     pr_number,
                                     id,
-                                    &body,
+                                    body,
                                     MarkerTarget::Latest,
                                 )
                                 .await
@@ -683,7 +1074,7 @@ pub async fn publish(
                                     owner,
                                     repo,
                                     pr_number,
-                                    &body,
+                                    body,
                                     Some(id),
                                     MarkerTarget::Latest,
                                 )
@@ -694,7 +1085,7 @@ pub async fn publish(
                     }
                     None => {
                         let new_id =
-                            create_pr_comment(client, cfg, owner, repo, pr_number, &body).await?;
+                            create_pr_comment(client, cfg, owner, repo, pr_number, body).await?;
                         Ok(StickyOutcome::Published { comment_id: new_id })
                     }
                 }

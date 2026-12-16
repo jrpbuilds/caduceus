@@ -145,6 +145,31 @@ pub fn classify_error(err: &CaduceusError) -> FailureClass {
         // not count against the retry budget.
         CaduceusError::Http(_) => FailureClass::Infrastructure,
         CaduceusError::GitHubApi { .. } => FailureClass::Infrastructure,
+        // LLM provider faults (M3 table): deterministic
+        // request-shape/auth/endpoint faults retry cannot fix —
+        // terminal. Includes 0 (not-configured/transport-synthesised
+        // terminal), 200 (only reachable via deterministic
+        // parse/oversize shapes), 3xx (redirects are never
+        // followed), 400/401/402/403/404/413/422. Transient 5xx
+        // (except 501-class permanent? no: all 5xx here) and 429
+        // handled above stay infrastructure/rate-limit.
+        CaduceusError::LlmApi { status, .. }
+            if *status == 0
+                || *status == 200
+                || (300..400).contains(status)
+                || matches!(*status, 400 | 401 | 402 | 403 | 404 | 413 | 422) =>
+        {
+            FailureClass::Terminal
+        }
+        CaduceusError::LlmApi { .. } => FailureClass::Infrastructure,
+        // Truncated changed-file listing at RepoTools
+        // construction: deterministic for a (base, head) pair —
+        // retry re-runs prep and fails identically, burning the
+        // infra retry loop. The deny-set stays fail-closed; only
+        // the routing changes (barkley review residual).
+        CaduceusError::Git { operation, .. } if *operation == "mirror-diff-names-truncated" => {
+            FailureClass::Terminal
+        }
         CaduceusError::Git { .. } => FailureClass::Infrastructure,
         // Unavailable head SHA: a remote-side condition that resolves
         // itself (the successor SHA is admitted by the next poll) —

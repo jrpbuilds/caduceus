@@ -1,0 +1,807 @@
+//! Single-finder prompt, candidate decode, and evidence
+//! resolution (Phase 1 §1.4; loop form in §1.5).
+//!
+//! Trust zones: the system message is trusted (core pack finder
+//! markdown, schema section after the packs). Everything from
+//! the prep bundle is untrusted data — fenced, fence-escaped,
+//! scrubbed, and secret-redacted at egress. Candidate evidence
+//! is pointers only; snippets are minted daemon-side from
+//! tool-served lines, so the model can never inject snippet
+//! text. Findings with no resolvable evidence are dropped and
+//! counted (spec: "Prompt & candidate contract").
+
+use std::collections::HashSet;
+use std::time::Instant;
+
+use serde::Deserialize;
+use tokio_util::sync::CancellationToken;
+
+use super::dedupe::{severity_rank, MAX_FINDINGS_PER_RUN};
+use super::prep::PrepBundle;
+use super::static_analysis::redact_all_credential_patterns;
+use super::synth::truncate_bytes;
+use super::tools::RepoTools;
+use crate::github::client::voice::{check_voice_or_error, VoiceChannel};
+use crate::infra::config::Config;
+use crate::infra::error::{CaduceusError, CaduceusResult};
+use crate::llm::client::{redact_secret_value, ChatClient};
+use crate::llm::types::{ChatMessage, ChatRequest, ChatResponse, ReasoningEffort, ResponseFormat};
+use crate::review::packs::CORE_PACK;
+use crate::review::{
+    finding_fingerprint, Category, Evidence, FindingV2, Repro, ReproKind, Severity,
+    MAX_FINDING_BODY_BYTES, MAX_FINDING_REMEDIATION_BYTES, MAX_FINDING_TITLE_BYTES,
+    MAX_MODEL_NAME_BYTES, MAX_REPRO_DETAIL_BYTES, MAX_SYMBOL_BYTES,
+};
+
+/// Hard prompt budget; tail file sections drop first.
+pub const MAX_PROMPT_BYTES: usize = 2 * 1024 * 1024;
+/// Candidates examined by evidence resolution per response
+/// (security B3): presorted by severity/confidence, the rest
+/// count as over-cap drops before any mirror reads happen.
+pub const MAX_CANDIDATES_PRE_RESOLUTION: usize = 100;
+/// Widest evidence span resolved per citation (security
+/// S-B3 residual): a model-supplied `line_end` can no longer
+/// widen one resolution into a whole-blob materialisation.
+/// 64 lines comfortably covers the 2048-byte snippet budget
+/// for ordinary lines; longer spans clamp (evidence still
+/// resolves from the span head).
+pub const MAX_EVIDENCE_SPAN_LINES: u32 = 64;
+/// Title/body/discussion block caps inside the prompt.
+const MAX_META_BLOCK_BYTES: usize = 64 * 1024;
+/// Bounded repair-feedback summary fed back on retry.
+const MAX_REPAIR_NOTE_BYTES: usize = 2048;
+
+/// Drop-reason labels (histogram keys in the summary).
+pub const DROP_INVALID: &str = "invalid_candidate";
+pub const DROP_UNRESOLVED: &str = "unresolved_evidence";
+pub const DROP_VOICE: &str = "voice_rejected";
+pub const DROP_OVER_CAP: &str = "over_cap";
+
+/// One dropped candidate, counted by reason.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CapturedDrop {
+    pub reason: &'static str,
+    pub label: String,
+}
+
+/// A validated candidate as captured pre-gate (B8): the finding
+/// plus how it was derived. The Phase 2 gate consumes this
+/// record, not a bare finding list.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CandidateCapture {
+    pub finding: FindingV2,
+    /// Severity the finder proposed, before any downgrade.
+    pub proposed_severity: Severity,
+    /// Finder-reported confidence (Phase 1 has no gate).
+    pub finder_confidence: u8,
+    pub evidence_resolved: bool,
+    /// True when style/docs blocking was downgraded to warning.
+    pub downgraded: bool,
+}
+
+/// Everything one finder pass produced, before dedupe.
+#[derive(Clone, Debug)]
+pub struct FinderOutcome {
+    pub captures: Vec<CandidateCapture>,
+    pub drops: Vec<CapturedDrop>,
+    /// Per-call usage, aggregated by the caller (M11).
+    pub usage_responses: Vec<Option<crate::review::TokenUsage>>,
+    /// Model that actually answered (response-reported).
+    pub model_used: String,
+    pub tool_calls: u32,
+    /// Loop degradation note (Phase 1.5); `None` on clean runs.
+    pub degraded: Option<String>,
+}
+
+impl FinderOutcome {
+    /// Drop-reason histogram, sorted by reason for determinism.
+    pub fn drop_histogram(&self) -> Vec<(String, u64)> {
+        let mut counts: Vec<(String, u64)> = Vec::new();
+        for drop in &self.drops {
+            match counts.iter_mut().find(|(r, _)| r == drop.reason) {
+                Some((_, n)) => *n += 1,
+                None => counts.push((drop.reason.to_string(), 1)),
+            }
+        }
+        counts.sort_by(|a, b| a.0.cmp(&b.0));
+        counts
+    }
+
+    pub fn findings(&self) -> Vec<FindingV2> {
+        self.captures.iter().map(|c| c.finding.clone()).collect()
+    }
+}
+
+/// Inputs beyond the prep bundle and client.
+#[derive(Clone)]
+pub struct FinderInputs<'a> {
+    /// Voice configuration for per-finding checks (M8).
+    pub voice_cfg: &'a Config,
+    /// LLM API key value for egress redaction, if any. Never
+    /// rendered by `Debug` (security M4).
+    pub secret: Option<String>,
+    pub cancel: Option<CancellationToken>,
+    /// Operator standing instruction (`worker_instruction`),
+    /// rendered fence-escaped in the trusted system zone
+    /// after the packs (spec M5).
+    pub instruction: Option<String>,
+    /// Wall-clock deadline for evidence resolution (loop path;
+    /// `None` on the single-call path).
+    pub deadline: Option<Instant>,
+}
+
+impl std::fmt::Debug for FinderInputs<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FinderInputs")
+            .field("secret", &self.secret.as_ref().map(|_| "<redacted>"))
+            .field("cancel", &self.cancel.is_some())
+            .field("instruction", &self.instruction.as_ref().map(|i| i.len()))
+            .field("deadline", &self.deadline)
+            .finish_non_exhaustive()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Wire candidate shape (lenient outer, strict per-candidate)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CandidateDoc {
+    findings: Vec<Candidate>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Candidate {
+    severity: Severity,
+    category: Category,
+    confidence: u8,
+    title: String,
+    #[serde(default)]
+    body: String,
+    #[serde(default)]
+    path: Option<String>,
+    #[serde(default)]
+    line: Option<u32>,
+    #[serde(default)]
+    line_end: Option<u32>,
+    #[serde(default)]
+    symbol: Option<String>,
+    #[serde(default)]
+    evidence: Vec<CandidateRef>,
+    #[serde(default)]
+    repro: Option<CandidateRepro>,
+    #[serde(default)]
+    remediation: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct CandidateRef {
+    path: String,
+    line_start: u32,
+    #[serde(default)]
+    line_end: Option<u32>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct CandidateRepro {
+    kind: String,
+    #[serde(default)]
+    detail: String,
+}
+
+fn repro_kind(kind: &str) -> Option<ReproKind> {
+    match kind {
+        "test" => Some(ReproKind::Test),
+        "command" => Some(ReproKind::Command),
+        "scenario" => Some(ReproKind::Scenario),
+        "none" => Some(ReproKind::None),
+        _ => None,
+    }
+}
+
+/// Strip an optional markdown fence, then parse the candidate
+/// document. Errors are short strings safe to feed back.
+pub(crate) fn parse_candidates(content: &str) -> Result<Vec<Candidate>, String> {
+    let trimmed = content.trim();
+    let unfenced = match trimmed.strip_prefix("```") {
+        Some(rest) => {
+            let body = rest.strip_prefix("json").unwrap_or(rest);
+            body.strip_suffix("```").unwrap_or(body).trim()
+        }
+        None => trimmed,
+    };
+    let doc: CandidateDoc = serde_json::from_str(unfenced)
+        .map_err(|e| truncate_bytes(&format!("invalid findings JSON: {e}"), 512))?;
+    Ok(doc.findings)
+}
+
+const SCHEMA_SECTION: &str = "\n\n## Output schema (trusted)\n\
+Reply with exactly one JSON object and nothing else:\n\
+{\"findings\": [{\"severity\": \"blocking\"|\"warning\"|\"suggestion\", \
+\"category\": \"correctness\"|\"security\"|\"performance\"|\"api_compat\"|\"tests\"|\"docs\"|\"style\"|\"other\", \
+\"confidence\": 0-100, \"title\": string, \"body\": string, \
+\"path\": string|null, \"line\": number|null, \"line_end\": number|null, \
+\"symbol\": string|null, \
+\"evidence\": [{\"path\": string, \"line_start\": number, \"line_end\": number|null}], \
+\"repro\": {\"kind\": \"test\"|\"command\"|\"scenario\"|\"none\", \"detail\": string}|null, \
+\"remediation\": string|null}]}\n\
+Evidence entries are pointers only (path + line range inside the diff); \
+never invent snippet text.";
+
+fn untrusted_block(heading: &str, body: &str, secret: Option<&str>) -> String {
+    let redacted = redact_secret_value(body, secret);
+    let scrubbed = crate::infra::error::scrub(&redacted);
+    let fenced = crate::worker::prompt::sanitise_fences(&scrubbed);
+    format!("## Untrusted data: {heading}\n```\n{fenced}\n```")
+}
+
+/// Path text for a section heading: filenames are untrusted,
+/// so control characters and backticks never reach the heading
+/// (security M1 — a newline filename would otherwise put
+/// attacker text structurally outside the fence).
+fn heading_safe_path(path: &str) -> String {
+    path.chars()
+        .map(|c| if c.is_control() || c == '`' { '?' } else { c })
+        .collect()
+}
+
+/// Keep the LAST `cap` bytes at a char boundary (discussion is
+/// tail-sampled: most recent context wins, spec M4).
+fn tail_sample_bytes(text: &str, cap: usize) -> String {
+    if text.len() <= cap {
+        return text.to_string();
+    }
+    let mut start = text.len() - cap;
+    while start < text.len() && !text.is_char_boundary(start) {
+        start += 1;
+    }
+    text[start..].to_string()
+}
+
+/// Build the two finder messages. File sections for deletions
+/// sort after additions/modifications and drop from the tail
+/// first when the prompt budget binds (M14).
+pub fn build_messages(
+    prep: &PrepBundle,
+    secret: Option<&str>,
+    instruction: Option<&str>,
+) -> Vec<ChatMessage> {
+    // Trusted zone order (spec): core pack, operator
+    // instruction (fence-escaped), schema section last.
+    let mut system = CORE_PACK.finder_markdown.to_string();
+    if let Some(instruction) = instruction.filter(|i| !i.trim().is_empty()) {
+        let escaped = crate::worker::prompt::sanitise_fences(&truncate_bytes(
+            instruction.trim(),
+            MAX_META_BLOCK_BYTES,
+        ));
+        system.push_str(&format!("\n\n## Operator instruction\n```\n{escaped}\n```"));
+    }
+    system.push_str(SCHEMA_SECTION);
+
+    let mut sections: Vec<String> = Vec::new();
+    sections.push(untrusted_block(
+        "pull request title",
+        &truncate_bytes(&prep.pr_title, MAX_META_BLOCK_BYTES),
+        secret,
+    ));
+    if !prep.pr_body.trim().is_empty() {
+        sections.push(untrusted_block(
+            "pull request body",
+            &truncate_bytes(&prep.pr_body, MAX_META_BLOCK_BYTES),
+            secret,
+        ));
+    }
+    if !prep.discussion.trim().is_empty() {
+        // Tail-sampled here (most recent kept, spec M4).
+        let tail = tail_sample_bytes(&prep.discussion, MAX_META_BLOCK_BYTES);
+        sections.push(untrusted_block("discussion (tail)", &tail, secret));
+    }
+    if !prep.prior_findings.is_empty() {
+        let mut lines = String::new();
+        for prior in prep.prior_findings.iter().take(100) {
+            lines.push_str(&format!(
+                "- {} {} {}: {}\n",
+                prior.id,
+                match prior.severity {
+                    Severity::Blocking => "blocking",
+                    Severity::Warning => "warning",
+                    Severity::Suggestion => "suggestion",
+                },
+                prior.path.as_deref().unwrap_or("—"),
+                truncate_bytes(&prior.title, 256),
+            ));
+        }
+        sections.push(untrusted_block(
+            "prior findings (do not re-report settled items)",
+            &lines,
+            secret,
+        ));
+    }
+    if !prep.skipped_files.is_empty() {
+        sections.push(untrusted_block(
+            "skipped files manifest",
+            &prep.skip_manifest(),
+            secret,
+        ));
+    }
+
+    // Additions/modifications first; deletions last (tail-drop).
+    let mut files: Vec<&super::prep::ChangedFile> = prep.changed_files.iter().collect();
+    files.sort_by_key(|f| u8::from(f.status == 'D'));
+
+    let mut user = sections.join("\n\n");
+    // The 2 MiB ceiling covers the WHOLE prompt (system rides
+    // first, N6): file sections budget against what remains.
+    let user_budget = MAX_PROMPT_BYTES.saturating_sub(system.len());
+    let mut omitted = 0usize;
+    for file in files {
+        let block = untrusted_block(
+            &format!(
+                "diff for {} ({})",
+                heading_safe_path(&file.path),
+                file.status
+            ),
+            &file.diff,
+            secret,
+        );
+        if user.len() + block.len() + 64 > user_budget {
+            omitted += 1;
+            continue;
+        }
+        user.push_str("\n\n");
+        user.push_str(&block);
+    }
+    if omitted > 0 {
+        user.push_str(&format!(
+            "\n\n[{omitted} file section(s) omitted to fit the prompt budget.]"
+        ));
+    }
+    // Global ceiling (spec M4 + N6): meta sections are
+    // individually capped and the skip manifest is byte-capped
+    // in prep, but enforce the total regardless of section
+    // shape — cutting at a fence boundary where possible so
+    // the tail never ends mid-block.
+    if user.len() > user_budget {
+        // Floor to a char boundary first: the budget byte can
+        // land mid-UTF-8 character in multibyte tail content
+        // (security round 3 — raw slicing here panicked).
+        let mut cut = user_budget.min(user.len());
+        while cut > 0 && !user.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        user = match user[..cut].rfind("\n\n## Untrusted data:") {
+            Some(pos) => user[..pos].to_string(),
+            None => truncate_bytes(&user, cut),
+        };
+    }
+
+    vec![ChatMessage::system(system), ChatMessage::user(user)]
+}
+
+fn candidate_schema() -> serde_json::Value {
+    serde_json::json!({
+        "type": "object",
+        "properties": {
+            "findings": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "severity": {"type": "string", "enum": ["blocking", "warning", "suggestion"]},
+                        "category": {"type": "string", "enum": ["correctness", "security", "performance", "api_compat", "tests", "docs", "style", "other"]},
+                        "confidence": {"type": "integer", "minimum": 0, "maximum": 100},
+                        "title": {"type": "string"},
+                        "body": {"type": "string"},
+                        "path": {"type": ["string", "null"]},
+                        "line": {"type": ["integer", "null"], "minimum": 1},
+                        "line_end": {"type": ["integer", "null"], "minimum": 1},
+                        "symbol": {"type": ["string", "null"]},
+                        "evidence": {"type": "array", "items": {
+                            "type": "object",
+                            "properties": {
+                                "path": {"type": "string"},
+                                "line_start": {"type": "integer", "minimum": 1},
+                                "line_end": {"type": ["integer", "null"], "minimum": 1}
+                            },
+                            "required": ["path", "line_start"],
+                            "additionalProperties": false
+                        }},
+                        "repro": {"type": ["object", "null"], "properties": {
+                            "kind": {"type": "string", "enum": ["test", "command", "scenario", "none"]},
+                            "detail": {"type": "string"}
+                        }, "required": ["kind"], "additionalProperties": false},
+                        "remediation": {"type": ["string", "null"]}
+                    },
+                    "required": ["severity", "category", "confidence", "title", "body", "evidence"],
+                    "additionalProperties": false
+                }
+            }
+        },
+        "required": ["findings"],
+        "additionalProperties": false
+    })
+}
+
+pub(crate) fn strict_response_format() -> ResponseFormat {
+    ResponseFormat::JsonSchemaStrict {
+        name: "caduceus_findings".to_string(),
+        schema: candidate_schema(),
+    }
+}
+
+fn finder_request(model: &str, messages: Vec<ChatMessage>) -> ChatRequest {
+    let mut request = ChatRequest::new(model, messages);
+    request.response_format = Some(strict_response_format());
+    // D14: single-shot finder sends reasoning_effort=high.
+    request.reasoning_effort = Some(ReasoningEffort::High);
+    request
+}
+
+fn snippet_from_lines(lines: &[String]) -> String {
+    // Redact across ALL credential patterns (security B1):
+    // the model may cite any served line, not just static-rule
+    // matches, and one line can carry several shapes.
+    let joined = redact_all_credential_patterns(&lines.join("\n"));
+    if joined.len() > crate::review::MAX_EVIDENCE_SNIPPET_BYTES {
+        // Ellipsis is 3 bytes in UTF-8; stay inside the
+        // validator's byte budget after appending it.
+        format!(
+            "{}…",
+            truncate_bytes(&joined, crate::review::MAX_EVIDENCE_SNIPPET_BYTES - 3)
+        )
+    } else {
+        joined
+    }
+}
+
+async fn resolve_span(
+    tools: &RepoTools,
+    path: &str,
+    start: u32,
+    end: u32,
+) -> Option<(Evidence, String)> {
+    RepoTools::validate_path(path).ok()?;
+    let clamped_end = end.min(start.saturating_add(MAX_EVIDENCE_SPAN_LINES - 1).max(start));
+    let (lines, _total) = tools.read_lines(path, start, clamped_end).await.ok()?;
+    if lines.is_empty() {
+        return None;
+    }
+    let snippet = snippet_from_lines(&lines);
+    // B2 residual: a blank-only span mints an empty snippet, which
+    // fails whole-document validation downstream. Treat it as
+    // unresolved so the candidate is dropped, never poisons the doc.
+    if snippet.trim().is_empty() {
+        return None;
+    }
+    let actual_end = start + lines.len() as u32 - 1;
+    let evidence = Evidence {
+        path: path.to_string(),
+        line_start: start,
+        line_end: actual_end,
+        snippet: snippet.clone(),
+    };
+    Some((evidence, snippet))
+}
+
+/// Resolve decoded candidates into captures. Pure over the
+/// mirror: every snippet is tool-served text.
+///
+/// Isolation (spec B2): every model-controlled field is
+/// truncated to its validator cap or the candidate is dropped
+/// individually — one bad field never fails the run. Bounds
+/// (security B3): at most `MAX_CANDIDATES_PRE_RESOLUTION`
+/// candidates are examined (presorted), spans per candidate
+/// are capped, only prep changed-files are citable (S-m8),
+/// and cancel/deadline are honoured between candidates.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn resolve_candidates(
+    candidates: Vec<Candidate>,
+    tools: &RepoTools,
+    voice_cfg: &Config,
+    changed_paths: &HashSet<String>,
+    cancel: Option<&CancellationToken>,
+    deadline: Option<Instant>,
+) -> CaduceusResult<(Vec<CandidateCapture>, Vec<CapturedDrop>)> {
+    let mut captures: Vec<CandidateCapture> = Vec::new();
+    let mut drops: Vec<CapturedDrop> = Vec::new();
+
+    // Pre-resolution bound: presort, examine a capped prefix,
+    // count the rest over-cap before any mirror reads.
+    let mut ordered = candidates;
+    ordered.sort_by(|a, b| {
+        severity_rank(a.severity)
+            .cmp(&severity_rank(b.severity))
+            .then(b.confidence.cmp(&a.confidence))
+            .then(a.title.cmp(&b.title))
+    });
+    let overflow: Vec<Candidate> = ordered
+        .drain(MAX_CANDIDATES_PRE_RESOLUTION.min(ordered.len())..)
+        .collect();
+    for cand in overflow {
+        drops.push(CapturedDrop {
+            reason: DROP_OVER_CAP,
+            label: truncate_bytes(cand.title.trim(), 80),
+        });
+    }
+
+    for (idx, cand) in ordered.into_iter().enumerate() {
+        if let Some(token) = cancel {
+            if token.is_cancelled() {
+                return Err(CaduceusError::Cancelled);
+            }
+        }
+        if deadline.is_some_and(|d| Instant::now() >= d) {
+            drops.push(CapturedDrop {
+                reason: DROP_OVER_CAP,
+                label: truncate_bytes(cand.title.trim(), 80),
+            });
+            // Remaining candidates are likewise unexamined; fold
+            // them into the same counted drop by continuing the
+            // loop cheaply (no mirror reads past the deadline).
+            let _ = idx;
+            continue;
+        }
+        let label = truncate_bytes(cand.title.trim(), 80);
+        if label.is_empty() {
+            drops.push(CapturedDrop {
+                reason: DROP_INVALID,
+                label: "(empty title)".to_string(),
+            });
+            continue;
+        }
+        if cand.confidence > 100 {
+            drops.push(CapturedDrop {
+                reason: DROP_INVALID,
+                label,
+            });
+            continue;
+        }
+        if cand.body.trim().is_empty() {
+            drops.push(CapturedDrop {
+                reason: DROP_INVALID,
+                label,
+            });
+            continue;
+        }
+        let repro = match &cand.repro {
+            Some(r) if r.kind != "none" => match repro_kind(&r.kind) {
+                Some(kind) => {
+                    let detail = redact_all_credential_patterns(r.detail.trim());
+                    let detail = truncate_bytes(&detail, MAX_REPRO_DETAIL_BYTES);
+                    if detail.trim().is_empty() {
+                        // Kind without detail fails validation;
+                        // keep the finding, drop the repro claim.
+                        None
+                    } else {
+                        Some(Repro { kind, detail })
+                    }
+                }
+                None => {
+                    drops.push(CapturedDrop {
+                        reason: DROP_INVALID,
+                        label,
+                    });
+                    continue;
+                }
+            },
+            _ => None,
+        };
+
+        // Spans (D9): explicit evidence refs win; the primary
+        // candidate path+line synthesises fallback evidence.
+        // Capped, and only prep changed-files are citable.
+        let mut spans: Vec<(String, u32, u32)> = Vec::new();
+        for ev in &cand.evidence {
+            spans.push((
+                ev.path.clone(),
+                ev.line_start,
+                ev.line_end.unwrap_or(ev.line_start),
+            ));
+        }
+        if let (Some(path), Some(line)) = (&cand.path, cand.line) {
+            spans.push((path.clone(), line, cand.line_end.unwrap_or(line)));
+        }
+        spans.truncate(4);
+        let mut resolved: Option<(Evidence, String)> = None;
+        for (path, start, end) in &spans {
+            if !changed_paths.contains(path) {
+                continue;
+            }
+            if let Some(res) = resolve_span(tools, path, *start, *end).await {
+                resolved = Some(res);
+                break;
+            }
+        }
+        let Some((evidence, snippet)) = resolved else {
+            drops.push(CapturedDrop {
+                reason: DROP_UNRESOLVED,
+                label,
+            });
+            continue;
+        };
+
+        // Style/docs are never blocking (pack rubric, daemon-side).
+        let proposed = cand.severity;
+        let downgraded = proposed == Severity::Blocking
+            && matches!(cand.category, Category::Style | Category::Docs);
+        let severity = if downgraded {
+            Severity::Warning
+        } else {
+            proposed
+        };
+
+        let remediation = cand.remediation.filter(|r| !r.trim().is_empty()).map(|r| {
+            truncate_bytes(
+                &redact_all_credential_patterns(r.trim()),
+                MAX_FINDING_REMEDIATION_BYTES,
+            )
+        });
+        let symbol = cand
+            .symbol
+            .as_deref()
+            .map(str::trim)
+            .filter(|sym| !sym.is_empty())
+            .map(|sym| truncate_bytes(&redact_all_credential_patterns(sym), MAX_SYMBOL_BYTES));
+        let title = truncate_bytes(
+            &redact_all_credential_patterns(cand.title.trim()),
+            MAX_FINDING_TITLE_BYTES,
+        );
+        let body = truncate_bytes(
+            &redact_all_credential_patterns(cand.body.trim()),
+            MAX_FINDING_BODY_BYTES,
+        );
+
+        // Voice gate per finding (M8): drop, never poison publish.
+        let voice_texts = [
+            title.as_str(),
+            body.as_str(),
+            remediation.as_deref().unwrap_or(""),
+            repro.as_ref().map_or("", |r| r.detail.as_str()),
+        ];
+        let voice_ok = voice_texts.iter().all(|t| {
+            t.is_empty() || check_voice_or_error(t, voice_cfg, VoiceChannel::Comment).is_ok()
+        });
+        if !voice_ok {
+            drops.push(CapturedDrop {
+                reason: DROP_VOICE,
+                label,
+            });
+            continue;
+        }
+
+        let head: String = snippet.chars().take(80).collect();
+        let id = finding_fingerprint(
+            cand.category,
+            Some(&evidence.path),
+            Some(evidence.line_start),
+            symbol.as_deref(),
+            &head,
+        );
+        captures.push(CandidateCapture {
+            finding: FindingV2 {
+                id,
+                severity,
+                category: cand.category,
+                confidence: cand.confidence,
+                title,
+                body,
+                path: Some(evidence.path.clone()),
+                line: Some(evidence.line_start),
+                line_end: Some(evidence.line_end),
+                symbol,
+                evidence: vec![evidence],
+                repro,
+                remediation,
+                source_finder: "core".to_string(),
+                verifier: None,
+                legacy: false,
+            },
+            proposed_severity: proposed,
+            finder_confidence: cand.confidence,
+            evidence_resolved: true,
+            downgraded,
+        });
+    }
+
+    // Deterministic pre-dedupe cap: severity, then confidence.
+    captures.sort_by(|a, b| {
+        severity_rank(a.finding.severity)
+            .cmp(&severity_rank(b.finding.severity))
+            .then(b.finding.confidence.cmp(&a.finding.confidence))
+            .then(a.finding.title.cmp(&b.finding.title))
+    });
+    if captures.len() > MAX_FINDINGS_PER_RUN {
+        for extra in captures.drain(MAX_FINDINGS_PER_RUN..) {
+            drops.push(CapturedDrop {
+                reason: DROP_OVER_CAP,
+                label: truncate_bytes(&extra.finding.title, 80),
+            });
+        }
+    }
+    Ok((captures, drops))
+}
+
+/// One no-tools finder pass with a single repair retry (M4).
+/// A second decode failure is an execution failure for the
+/// caller to route; transport errors propagate untouched.
+pub async fn run_finder_single<C: ChatClient>(
+    client: &C,
+    model: &str,
+    prep: &PrepBundle,
+    tools: &RepoTools,
+    inputs: &FinderInputs<'_>,
+) -> CaduceusResult<FinderOutcome> {
+    let mut messages = build_messages(
+        prep,
+        inputs.secret.as_deref(),
+        inputs.instruction.as_deref(),
+    );
+    let changed_paths: HashSet<String> =
+        prep.changed_files.iter().map(|f| f.path.clone()).collect();
+    let mut last_error = String::new();
+    let mut usage_responses: Vec<Option<crate::review::TokenUsage>> = Vec::new();
+    let mut model_used = model.to_string();
+
+    for attempt in 0..2 {
+        let request = finder_request(model, messages.clone());
+        let response: ChatResponse = client.complete(request, inputs.cancel.clone()).await?;
+        if !response.model.is_empty() {
+            model_used = truncate_bytes(&response.model, MAX_MODEL_NAME_BYTES);
+        }
+        usage_responses.push(response.usage.clone());
+
+        let content = response.content.clone().unwrap_or_default();
+        match parse_candidates(&content) {
+            Ok(candidates) => {
+                let kept_empty = candidates.is_empty();
+                let (captures, drops) = resolve_candidates(
+                    candidates,
+                    tools,
+                    inputs.voice_cfg,
+                    &changed_paths,
+                    inputs.cancel.as_ref(),
+                    inputs.deadline,
+                )
+                .await?;
+                if kept_empty || !captures.is_empty() || attempt == 1 {
+                    return Ok(FinderOutcome {
+                        captures,
+                        drops,
+                        usage_responses,
+                        model_used,
+                        tool_calls: 0,
+                        degraded: None,
+                    });
+                }
+                // Candidates existed but all dropped: one repair
+                // retry naming the drop reasons (M4).
+                let reasons = drops
+                    .iter()
+                    .map(|d| format!("{}: {}", d.reason, d.label))
+                    .collect::<Vec<_>>()
+                    .join("; ");
+                last_error = format!("all candidates dropped ({reasons})");
+            }
+            Err(e) => {
+                last_error = e;
+                if attempt == 1 {
+                    break;
+                }
+            }
+        }
+        // Repair retry: bounded validation feedback appended.
+        let note = truncate_bytes(&last_error, MAX_REPAIR_NOTE_BYTES);
+        messages.push(ChatMessage::user(format!(
+            "Your previous reply could not be used: {note}\n\
+             Reply again with exactly one JSON object matching the schema; \
+             cite evidence pointers only inside the diff."
+        )));
+    }
+    Err(CaduceusError::Other(format!(
+        "finder decode failed after repair retry: {last_error}"
+    )))
+}

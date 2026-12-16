@@ -11,6 +11,51 @@ use crate::infra::config::Config;
 use crate::infra::error::{CaduceusError, CaduceusResult};
 use crate::worktree::GitRunner;
 
+/// Largest blob the mirror readers will load into memory. Blob
+/// reads are size-checked (`cat-file -s`) before the raw read so a
+/// hostile tree cannot force an unbounded allocation through the
+/// engine tools or evidence resolution.
+pub const MAX_BLOB_BYTES: usize = 16 * 1024 * 1024;
+
+/// Hard stdout caps for the bulk readers (B2): applied DURING the
+/// read by the capped runner, so adversarial trees/PRs cannot
+/// force unbounded allocations before any consumer-side cap runs.
+pub const MAX_TREE_LIST_BYTES: usize = 32 * 1024 * 1024;
+pub const MAX_DIFF_NAMES_BYTES: usize = 16 * 1024 * 1024;
+pub const MAX_GREP_OUTPUT_BYTES: usize = 8 * 1024 * 1024;
+/// Per-file diff read cap: anything larger is stored truncated;
+/// prep/tools classify it oversized from the stored length.
+pub const MAX_DIFF_FILE_BYTES: usize = 8 * 1024 * 1024;
+
+/// One entry of `git ls-tree -r` at a pinned commit.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TreeEntry {
+    pub path: String,
+    pub oid: String,
+    /// Git mode string (`100644`, `100755`, `120000`, …).
+    pub mode: String,
+}
+
+/// One changed-file name from `git diff --name-status -z` (no diff
+/// body loaded). Prep enumerates names first and loads diffs only
+/// for files its budgets still admit (B14).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DiffName {
+    /// New-side path (original path for deletions).
+    pub path: String,
+    pub orig_path: Option<String>,
+    /// Single-letter status (`A`, `M`, `D`, `R`, `C`, …).
+    pub status: char,
+}
+
+/// One fixed-string grep hit inside the mirror at a pinned commit.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GrepHit {
+    pub path: String,
+    pub line: u32,
+    pub text: String,
+}
+
 /// A per-repository bare mirror under daemon-owned storage.
 #[derive(Clone, Debug)]
 pub struct BareMirror {
@@ -280,6 +325,363 @@ impl BareMirror {
             });
         }
         Ok(output.stdout.trim().to_string())
+    }
+
+    /// List every blob in the tree at `sha` (`git ls-tree -r -z`).
+    /// Paths are repo-relative and NUL-delimited, so names with
+    /// spaces or newlines survive intact.
+    pub async fn list_tree(&self, runner: &GitRunner, sha: &str) -> CaduceusResult<Vec<TreeEntry>> {
+        Ok(self.list_tree_with_truncation(runner, sha).await?.0)
+    }
+
+    /// Like [`Self::list_tree`], plus whether the listing was
+    /// truncated at its byte cap: consumers surface the partial
+    /// listing instead of silently serving an incomplete tree
+    /// (spec M9 residual).
+    pub async fn list_tree_with_truncation(
+        &self,
+        runner: &GitRunner,
+        sha: &str,
+    ) -> CaduceusResult<(Vec<TreeEntry>, bool)> {
+        let output = runner
+            .run_args_raw_capped(
+                "mirror-ls-tree",
+                [
+                    "-C",
+                    &self.path.to_string_lossy(),
+                    "ls-tree",
+                    "-r",
+                    "-z",
+                    sha,
+                ],
+                MAX_TREE_LIST_BYTES,
+            )
+            .await?;
+        // Degraded, not fatal (spec M9): an over-cap tree
+        // listing yields the parseable prefix (final partial
+        // record dropped below) instead of failing the run —
+        // tools simply cannot serve paths beyond the cap.
+        let tree_truncated = output.stdout_truncated;
+        if output.cancelled {
+            return Err(CaduceusError::Cancelled);
+        }
+        if output.timed_out || output.status != Some(0) {
+            return Err(CaduceusError::Git {
+                operation: "mirror-ls-tree",
+                stderr: output.stderr,
+            });
+        }
+        let mut entries = Vec::new();
+        let mut records: Vec<&[u8]> = output.stdout.split(|byte| *byte == 0).collect();
+        if tree_truncated {
+            records.pop();
+        }
+        for record in records {
+            if record.is_empty() {
+                continue;
+            }
+            let Some(tab) = record.iter().position(|byte| *byte == b'\t') else {
+                continue;
+            };
+            let meta = String::from_utf8_lossy(&record[..tab]);
+            let mut fields = meta.split_whitespace();
+            let (Some(mode), Some(_ty), Some(oid)) = (fields.next(), fields.next(), fields.next())
+            else {
+                continue;
+            };
+            if mode == "160000" {
+                // Gitlink (submodule): not a blob; listing it as
+                // a file makes later cat-file reads fail (m6).
+                continue;
+            }
+            entries.push(TreeEntry {
+                path: String::from_utf8_lossy(&record[tab + 1..]).into_owned(),
+                oid: oid.to_string(),
+                mode: mode.to_string(),
+            });
+        }
+        Ok((entries, tree_truncated))
+    }
+
+    /// Read a blob by object id. The OID must come from a daemon-side
+    /// tree listing (`list_tree`), never from model-supplied text:
+    /// callers resolve model paths to OIDs first. Size-checked
+    /// against [`MAX_BLOB_BYTES`] before the raw read.
+    pub async fn read_blob(&self, runner: &GitRunner, oid: &str) -> CaduceusResult<Vec<u8>> {
+        let size_output = runner
+            .run_args(
+                "mirror-cat-file-size",
+                ["-C", &self.path.to_string_lossy(), "cat-file", "-s", oid],
+            )
+            .await?;
+        if size_output.cancelled {
+            return Err(CaduceusError::Cancelled);
+        }
+        if size_output.timed_out || size_output.status != Some(0) {
+            return Err(CaduceusError::Git {
+                operation: "mirror-cat-file-size",
+                stderr: size_output.stderr,
+            });
+        }
+        let size: usize = size_output
+            .stdout
+            .trim()
+            .parse()
+            .map_err(|_| CaduceusError::Git {
+                operation: "mirror-cat-file-size",
+                stderr: "unparsable blob size".to_string(),
+            })?;
+        if size > MAX_BLOB_BYTES {
+            return Err(CaduceusError::Git {
+                operation: "mirror-cat-file",
+                stderr: format!("blob is {size} bytes, over the {MAX_BLOB_BYTES} byte cap"),
+            });
+        }
+        let output = runner
+            .run_args_raw_capped(
+                "mirror-cat-file",
+                ["-C", &self.path.to_string_lossy(), "cat-file", "blob", oid],
+                MAX_BLOB_BYTES,
+            )
+            .await?;
+        if output.stdout_truncated {
+            return Err(CaduceusError::Git {
+                operation: "mirror-cat-file",
+                stderr: "blob grew past its checked size".to_string(),
+            });
+        }
+        if output.cancelled {
+            return Err(CaduceusError::Cancelled);
+        }
+        if output.timed_out || output.status != Some(0) {
+            return Err(CaduceusError::Git {
+                operation: "mirror-cat-file",
+                stderr: output.stderr,
+            });
+        }
+        Ok(output.stdout)
+    }
+
+    /// Fixed-string search at `sha` (`git grep -F`). The pattern is
+    /// one argv element after `-e`, so a leading `-` in the pattern
+    /// is never parsed as a flag. Returns at most `max_hits` hits;
+    /// per-file matches are additionally capped inside git (`-m`).
+    /// Exit status 1 from `git grep` means "no matches" and yields
+    /// an empty vec.
+    pub async fn grep(
+        &self,
+        runner: &GitRunner,
+        sha: &str,
+        pattern: &str,
+        max_hits: usize,
+    ) -> CaduceusResult<Vec<GrepHit>> {
+        if pattern.is_empty() || max_hits == 0 {
+            return Ok(Vec::new());
+        }
+        let output = runner
+            .run_args_raw_capped(
+                "mirror-grep",
+                [
+                    "-C",
+                    &self.path.to_string_lossy(),
+                    "grep",
+                    "-F",
+                    "-n",
+                    "-I",
+                    "-z",
+                    "-m",
+                    &max_hits.to_string(),
+                    "-e",
+                    pattern,
+                    sha,
+                ],
+                MAX_GREP_OUTPUT_BYTES,
+            )
+            .await?;
+        // Truncated output parses what was stored: the hit cap
+        // binds first in every realistic tree, and a partial
+        // trailing record is ignored by the token walker.
+        if output.cancelled {
+            return Err(CaduceusError::Cancelled);
+        }
+        if output.timed_out || (output.status != Some(0) && output.status != Some(1)) {
+            return Err(CaduceusError::Git {
+                operation: "mirror-grep",
+                stderr: output.stderr,
+            });
+        }
+        // `-z` record shape per hit: `<sha>:<path>\0<line>\0<text>\n`
+        // with the next record's `<sha>:<path>` fused to the text
+        // token after its newline. Walk the NUL tokens with that
+        // fusion undone text-token by text-token.
+        let prefix = format!("{sha}:");
+        let mut hits = Vec::new();
+        let mut tokens = output.stdout.split(|byte| *byte == 0).peekable();
+        let mut pending_head: Option<String> = None;
+        while hits.len() < max_hits {
+            let head_token = match pending_head.take() {
+                Some(head) => Some(head),
+                None => tokens
+                    .next()
+                    .map(|t| String::from_utf8_lossy(t).into_owned()),
+            };
+            let Some(head) = head_token else { break };
+            let Some(path) = head.strip_prefix(&prefix) else {
+                break;
+            };
+            let Some(line_token) = tokens.next() else {
+                break;
+            };
+            let Ok(line) = String::from_utf8_lossy(line_token).trim().parse::<u32>() else {
+                break;
+            };
+            let Some(text_token) = tokens.next() else {
+                break;
+            };
+            let text_all = String::from_utf8_lossy(text_token).into_owned();
+            let (text, next_head) = match text_all.find('\n') {
+                Some(pos) => (
+                    text_all[..pos].to_string(),
+                    Some(text_all[pos + 1..].to_string()),
+                ),
+                None => (text_all, None),
+            };
+            hits.push(GrepHit {
+                path: path.to_string(),
+                line,
+                text,
+            });
+            pending_head = next_head;
+        }
+        Ok(hits)
+    }
+
+    /// Changed-file names between two endpoints
+    /// (`git diff --name-status -z`). One subprocess; no diff
+    /// bodies loaded. Endpoints travel as separate argv elements.
+    pub async fn diff_names(
+        &self,
+        runner: &GitRunner,
+        base_sha: &str,
+        head_sha: &str,
+    ) -> CaduceusResult<Vec<DiffName>> {
+        Ok(self
+            .diff_names_with_truncation(runner, base_sha, head_sha)
+            .await?
+            .0)
+    }
+
+    /// Like [`Self::diff_names`], plus whether the listing was
+    /// truncated at its byte cap (spec M9): prep records the
+    /// truncation in its skip manifest and continues degraded
+    /// instead of failing the run. Rename detection is forced
+    /// with `--find-renames` so ambient gitconfig cannot turn
+    /// renames into delete+add pairs (spec m9).
+    pub async fn diff_names_with_truncation(
+        &self,
+        runner: &GitRunner,
+        base_sha: &str,
+        head_sha: &str,
+    ) -> CaduceusResult<(Vec<DiffName>, bool)> {
+        let output = runner
+            .run_args_raw_capped(
+                "mirror-diff-names",
+                [
+                    "-C",
+                    &self.path.to_string_lossy(),
+                    "diff",
+                    "--find-renames",
+                    "--name-status",
+                    "-z",
+                    base_sha,
+                    head_sha,
+                ],
+                MAX_DIFF_NAMES_BYTES,
+            )
+            .await?;
+        let listing_truncated = output.stdout_truncated;
+        if output.cancelled {
+            return Err(CaduceusError::Cancelled);
+        }
+        if output.timed_out || output.status != Some(0) {
+            return Err(CaduceusError::Git {
+                operation: "mirror-diff-names",
+                stderr: output.stderr,
+            });
+        }
+        let mut names: Vec<DiffName> = Vec::new();
+        // Truncation can cut mid-path: drop the final partial
+        // record instead of minting a phantom DiffName from it
+        // (spec M9 residual). When the stream ended exactly on a
+        // NUL boundary the dropped tail is the empty token.
+        let mut raw_tokens: Vec<&[u8]> = output.stdout.split(|byte| *byte == 0).collect();
+        if listing_truncated {
+            raw_tokens.pop();
+        }
+        let mut tokens = raw_tokens.into_iter().filter(|token| !token.is_empty());
+        while let Some(status_token) = tokens.next() {
+            let status_text = String::from_utf8_lossy(status_token).into_owned();
+            let Some(status) = status_text.chars().next() else {
+                continue;
+            };
+            if status == 'R' || status == 'C' {
+                let (Some(orig), Some(new)) = (tokens.next(), tokens.next()) else {
+                    break;
+                };
+                names.push(DiffName {
+                    path: String::from_utf8_lossy(new).into_owned(),
+                    orig_path: Some(String::from_utf8_lossy(orig).into_owned()),
+                    status,
+                });
+            } else {
+                let Some(path) = tokens.next() else { break };
+                names.push(DiffName {
+                    path: String::from_utf8_lossy(path).into_owned(),
+                    orig_path: None,
+                    status,
+                });
+            }
+        }
+        Ok((names, listing_truncated))
+    }
+
+    /// Raw diff for one path between two endpoints (empty when the
+    /// path is unchanged). The path travels after `--` as its own
+    /// argv element. Daemon-trusted callers pass paths already
+    /// validated at their boundary (prep names come from git
+    /// itself; tool paths pass `path_rejection_reason` first).
+    pub async fn diff_file(
+        &self,
+        runner: &GitRunner,
+        base_sha: &str,
+        head_sha: &str,
+        path: &str,
+    ) -> CaduceusResult<Vec<u8>> {
+        let output = runner
+            .run_args_raw_capped(
+                "mirror-diff-file",
+                [
+                    "-C",
+                    &self.path.to_string_lossy(),
+                    "diff",
+                    base_sha,
+                    head_sha,
+                    "--",
+                    &format!(":(literal){path}"),
+                ],
+                MAX_DIFF_FILE_BYTES,
+            )
+            .await?;
+        if output.cancelled {
+            return Err(CaduceusError::Cancelled);
+        }
+        if output.timed_out || output.status != Some(0) {
+            return Err(CaduceusError::Git {
+                operation: "mirror-diff-file",
+                stderr: output.stderr,
+            });
+        }
+        Ok(output.stdout)
     }
 
     /// Expose the mirror path.

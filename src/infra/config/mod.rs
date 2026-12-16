@@ -255,6 +255,8 @@ pub struct AutoReviewConfig {
     /// history untouched. Absent key = `Update`; unknown value =
     /// hard config error (the lesson).
     pub publication_mode: PublicationMode,
+    /// Engine selector: `oci` (default) or `in_process`.
+    pub engine: ReviewEngine,
     /// Gate auto-review admission on green CI for the head SHA
     ///. Default `true`: admit only when combined
     /// statuses + check runs are success, or when no CI is reported
@@ -267,6 +269,19 @@ pub struct AutoReviewConfig {
     /// How often the in-flight merge watcher polls GitHub while a
     /// worker runs. Default `30`. Must be `> 0`.
     pub merge_poll_interval_seconds: u64,
+}
+
+/// Which review engine executes admitted reviews (Phase 1 §1.4
+/// wiring): `oci` (default) keeps the shipped sandbox worker
+/// path byte-for-byte; `in_process` runs the static engine
+/// inside the daemon tick. Absent key = `Oci`; unknown value =
+/// hard config error. Renamed to `review.engine` in Phase 6.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReviewEngine {
+    #[default]
+    Oci,
+    InProcess,
 }
 
 /// How each review generation reaches the PR: PATCH the single sticky
@@ -313,6 +328,7 @@ pub struct RawAutoReviewConfig {
     pub rerun_command: Option<String>,
     pub fork_policy: Option<RawForkPolicy>,
     pub publication_mode: Option<String>,
+    pub engine: Option<String>,
     pub require_ci_pass: Option<bool>,
     pub cancel_if_merged: Option<bool>,
     pub merge_poll_interval_seconds: Option<u64>,
@@ -480,8 +496,9 @@ pub struct Config {
 /// OCI path; `doctor --config-check` warns instead.
 #[derive(Clone, Default, PartialEq, Eq)]
 pub struct LlmConfig {
-    /// `$CADUCEUS_LLM_BASE_URL` — optional; `None` = Phase 1 client
-    /// default.
+    /// `$CADUCEUS_LLM_BASE_URL` — optional at load; the in-process
+    /// engine treats `None` as NotConfigured/terminal (B10: no
+    /// silent public-provider default).
     pub base_url: Option<String>,
     /// `$CADUCEUS_LLM_MODEL` — required by the in-process engine
     /// (no silent default, R04); Phase 0 load does not enforce.
@@ -516,12 +533,18 @@ impl LlmConfig {
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty())
         };
-        Self {
+        let llm = Self {
             base_url: clean(&env.caduceus_llm_base_url),
             model: clean(&env.caduceus_llm_model),
             verifier_model: clean(&env.caduceus_llm_model_verifier),
             api_key: clean(&env.caduceus_llm_api_key),
+        };
+        // B11: register the resolved key value so `scrub`/`redact`
+        // catch bare echoes, not just `NAME=value` shapes.
+        if let Some(api_key) = &llm.api_key {
+            crate::infra::error::register_secret_value(api_key);
         }
+        llm
     }
 
     /// Verifier model, falling back to the base model (R04).
@@ -1030,9 +1053,15 @@ impl Config {
         //     ⇒ Config.sandbox is None and nothing downstream reads it.
         //     Present ⇒ validated identically.
         let is_oci_mode = matches!(executor_mode, crate::executor::ExecutorKind::Oci);
+        // The in-process engine never executes the sandbox
+        // worker, so an `in_process` engine needs no sandbox
+        // section under either executor mode (spec M2); the
+        // default `oci` engine keeps the requirement.
+        let engine_in_process =
+            raw.auto_review.as_ref().and_then(|ar| ar.engine.as_deref()) == Some("in_process");
         let sandbox = match raw.sandbox {
             None => {
-                if is_oci_mode {
+                if is_oci_mode && !engine_in_process {
                     errors.push(
                         "executor_mode 'oci' requires a `sandbox:` section with a valid \
                          `sandbox.image` (name@sha256:<64 hex>)"
@@ -1113,6 +1142,17 @@ impl Config {
                     PublicationMode::Update
                 }
             };
+            let engine = match raw_ar.engine.as_deref() {
+                None | Some("oci") => ReviewEngine::Oci,
+                Some("in_process") => ReviewEngine::InProcess,
+                Some(other) => {
+                    errors.push(format!(
+                        "auto_review.engine: unknown value '{other}' \
+                         (expected 'oci' or 'in_process')"
+                    ));
+                    ReviewEngine::Oci
+                }
+            };
             let merge_poll_interval_seconds = raw_ar
                 .merge_poll_interval_seconds
                 .unwrap_or(DEFAULT_MERGE_POLL_INTERVAL_SECONDS);
@@ -1125,6 +1165,7 @@ impl Config {
                 rerun_command,
                 fork_policy,
                 publication_mode,
+                engine,
                 // Default ON — skip red revisions.
                 require_ci_pass: raw_ar.require_ci_pass.unwrap_or(true),
                 // Default ON — cancel reviews whose PR merged.
@@ -1133,7 +1174,10 @@ impl Config {
             }
         });
         if let Some(ar) = &auto_review {
-            if ar.enabled && matches!(executor_mode, crate::executor::ExecutorKind::TrustedHost) {
+            if ar.enabled
+                && ar.engine == ReviewEngine::Oci
+                && matches!(executor_mode, crate::executor::ExecutorKind::TrustedHost)
+            {
                 errors.push(
                     "auto_review.enabled requires OCI execution: set executor_mode: oci \
                      and provide a valid sandbox: section (digest-pinned image). \
@@ -1282,9 +1326,12 @@ impl Config {
         })
     }
 
-    /// Panics only for hand-built Configs that bypass from_raw in OCI
-    /// paths — unreachable for loaded configs (from_raw enforces
-    /// presence in OCI mode) and for test_defaults.
+    /// Panics for hand-built Configs that bypass from_raw in OCI
+    /// paths. Loaded configs may still have `sandbox == None` in
+    /// OCI mode when the review engine is `in_process` (spec M2 /
+    /// NB1) — such callers must guard on `cfg.sandbox.is_some()`
+    /// (tick reconcile does) or take the `assert_live` dispatch
+    /// path, which fails cleanly.
     pub fn sandbox(&self) -> &SandboxConfig {
         self.sandbox
             .as_ref()

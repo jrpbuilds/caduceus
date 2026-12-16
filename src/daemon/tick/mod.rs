@@ -391,7 +391,11 @@ pub async fn tick(
     // handling and before the dispatcher can accept a new claim. The
     // identity is loaded first, then the same adapter teardown path is
     // used to converge labeled containers and durable run rows.
-    if cfg.executor_mode == crate::executor::ExecutorKind::Oci {
+    if cfg.executor_mode == crate::executor::ExecutorKind::Oci && cfg.sandbox.is_some() {
+        // (spec NB1) An in-process engine needs no sandbox section
+        // under default oci executor (52b4866); reconcile then has
+        // no engine config to run with and no containers could
+        // have been created by this config — skip, never panic.
         let daemon_id = oci_daemon_id
             .as_deref()
             .expect("OCI initialization must load installation UUID");
@@ -405,6 +409,11 @@ pub async fn tick(
             cancellation.clone(),
         )
         .await?;
+    } else if cfg.executor_mode == crate::executor::ExecutorKind::Oci {
+        tracing::warn!(
+            event = "oci_reconcile_skipped_no_sandbox",
+            "executor_mode is oci but no sandbox section is configured (in-process engine); skipping startup OCI reconciliation"
+        );
     }
 
     let _ = crate::state::queue::reap_stale_claims(

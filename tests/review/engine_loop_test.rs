@@ -1,0 +1,764 @@
+//! Tool-loop tests (Phase 1 §1.5): multi-round tool use,
+//! malformed-arguments recovery (B3), call/round/deadline
+//! exhaustion degrading instead of hanging (B9), and
+//! pre-cancelled tokens.
+
+use caduceus::infra::config::Config;
+use caduceus::infra::error::{CaduceusError, CaduceusResult};
+use caduceus::llm::client::ChatClient;
+use caduceus::llm::types::{ChatRequest, ChatResponse, ToolCall};
+use caduceus::repo::mirror::BareMirror;
+use caduceus::review::engine::prep::{build_prep, PrepBundle, PrepInputs};
+use caduceus::review::engine::r#loop::LoopBudgets;
+use caduceus::review::engine::tools::RepoTools;
+use caduceus::review::engine::{run_engine, EngineInputs};
+use caduceus::review::{RepositoryId, ReviewTarget};
+use caduceus::worktree::GitRunner;
+#[path = "../fixtures/mod.rs"]
+mod fixtures;
+
+use fixtures::tempdir;
+use std::collections::VecDeque;
+use std::path::Path;
+use std::process::Command;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+use tokio_util::sync::CancellationToken;
+
+fn run_command(cmd: &mut Command) {
+    // T-m3: ambient gitconfig must not leak into fixture repos.
+    cmd.env_remove("GIT_CONFIG_GLOBAL")
+        .env_remove("GIT_CONFIG_SYSTEM")
+        .env_remove("GIT_CONFIG_COUNT")
+        .env_remove("GIT_CONFIG_KEY_0")
+        .env_remove("GIT_CONFIG_VALUE_0");
+    let output = cmd.output().expect("spawn command");
+    if !output.status.success() {
+        panic!(
+            "command {:?} failed: status={:?}\nstdout={}\nstderr={}",
+            cmd,
+            output.status.code(),
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}
+
+fn commit_all(dir: &Path, message: &str) -> String {
+    run_command(Command::new("git").current_dir(dir).args(["add", "-A"]));
+    run_command(Command::new("git").current_dir(dir).args([
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=t@t",
+        "-c",
+        "commit.gpgsign=false",
+        "commit",
+        "-q",
+        "-m",
+        message,
+    ]));
+    let output = Command::new("git")
+        .current_dir(dir)
+        .args(["rev-parse", "HEAD"])
+        .output()
+        .expect("rev-parse");
+    String::from_utf8_lossy(&output.stdout).trim().to_string()
+}
+
+#[derive(Debug, Default)]
+struct FakeClient {
+    queue: Mutex<VecDeque<ChatResponse>>,
+    requests: Mutex<Vec<ChatRequest>>,
+}
+
+impl FakeClient {
+    fn new(responses: Vec<ChatResponse>) -> Self {
+        Self {
+            queue: Mutex::new(responses.into()),
+            requests: Mutex::new(Vec::new()),
+        }
+    }
+}
+
+impl ChatClient for FakeClient {
+    fn complete(
+        &self,
+        request: ChatRequest,
+        _cancel: Option<tokio_util::sync::CancellationToken>,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = CaduceusResult<ChatResponse>> + Send + '_>,
+    > {
+        self.requests.lock().expect("lock").push(request);
+        let response = self
+            .queue
+            .lock()
+            .expect("lock")
+            .pop_front()
+            .expect("FakeClient queue exhausted: test under-queued its responses");
+        Box::pin(async move { Ok(response) })
+    }
+}
+
+fn json_response(body: &str) -> ChatResponse {
+    ChatResponse {
+        content: Some(body.to_string()),
+        tool_calls: Vec::new(),
+        raw_message: None,
+        usage: None,
+        model: "fake-model".to_string(),
+        finish_reason: Some("stop".to_string()),
+    }
+}
+
+fn tool_response(id: &str, name: &str, arguments: &str) -> ChatResponse {
+    ChatResponse {
+        content: None,
+        raw_message: None,
+        tool_calls: vec![ToolCall {
+            id: id.to_string(),
+            name: name.to_string(),
+            arguments: arguments.to_string(),
+        }],
+        usage: None,
+        model: "fake-model".to_string(),
+        finish_reason: Some("tool_calls".to_string()),
+    }
+}
+
+struct Harness {
+    cfg: Config,
+    runner: GitRunner,
+    mirror: BareMirror,
+    tools: RepoTools,
+    target: ReviewTarget,
+}
+
+async fn harness(root: &Path) -> Harness {
+    let work = root.join("work");
+    std::fs::create_dir_all(work.join("src")).expect("mkdir src");
+    run_command(
+        Command::new("git")
+            .current_dir(&work)
+            .args(["init", "-q", "-b", "main"]),
+    );
+    std::fs::write(work.join("src/main.rs"), "fn main() {}\n").expect("write base");
+    let base = commit_all(&work, "base");
+    std::fs::write(
+        work.join("src/main.rs"),
+        "fn main() {\n    println!(\"world\");\n}\n",
+    )
+    .expect("write head");
+    let head = commit_all(&work, "head");
+
+    let remote = root.join("remote.git");
+    run_command(Command::new("git").args([
+        "clone",
+        "--bare",
+        "-q",
+        &work.to_string_lossy(),
+        &remote.to_string_lossy(),
+    ]));
+
+    let mut cfg = Config::test_defaults(root);
+    cfg.repo_storage_root = root.join("repos");
+    cfg.git_timeout_seconds = 30;
+    let runner = GitRunner::new(&cfg);
+    let remote_url = format!("file://{}", remote.display());
+    let mirror = BareMirror::ensure(&runner, &cfg, "o", "r", &remote_url, "main")
+        .await
+        .expect("ensure mirror");
+    mirror.fetch_sha(&runner, &head).await.expect("fetch head");
+    let tools = RepoTools::new(mirror.clone(), runner.clone(), &base, &head)
+        .await
+        .expect("tools");
+    let target = ReviewTarget {
+        repository: RepositoryId {
+            owner: "o".to_string(),
+            repo: "r".to_string(),
+        },
+        pull_request: 7,
+        head_sha: head,
+        base_sha: base.clone(),
+        base_ref: "main".to_string(),
+        merge_base: base,
+    };
+    Harness {
+        cfg,
+        runner,
+        mirror,
+        tools,
+        target,
+    }
+}
+
+async fn prep_for(h: &Harness) -> PrepBundle {
+    build_prep(
+        &h.mirror,
+        &h.runner,
+        &h.target,
+        PrepInputs {
+            pr_title: "Loop test PR",
+            pr_body: "",
+            discussion: "",
+            prior_findings: Vec::new(),
+            cancel: None,
+        },
+    )
+    .await
+    .expect("prep")
+}
+
+fn inputs<'a>(cfg: &'a Config, budgets: LoopBudgets) -> EngineInputs<'a> {
+    EngineInputs {
+        voice_cfg: cfg,
+        secret: None,
+        instruction: None,
+        model: "fake-model".to_string(),
+        cancel: None,
+        use_tools: true,
+        budgets,
+        started_at: None,
+        finished_at: None,
+    }
+}
+
+const FINDING_JSON: &str = r#"{"findings":[{"severity":"warning","category":"correctness","confidence":80,"title":"loud print","body":"println in library code","path":"src/main.rs","line":2,"line_end":2,"symbol":null,"evidence":[{"path":"src/main.rs","line_start":2,"line_end":2}],"repro":null,"remediation":null}]}"#;
+
+#[tokio::test]
+async fn tool_round_then_findings_completes_clean() {
+    let root = tempdir("loop-tools");
+    let h = harness(&root).await;
+    let prep = prep_for(&h).await;
+    let client = FakeClient::new(vec![
+        tool_response("c1", "read_file", r#"{"path":"src/main.rs"}"#),
+        json_response(FINDING_JSON),
+    ]);
+
+    let result = run_engine(
+        &client,
+        &prep,
+        &h.tools,
+        &inputs(&h.cfg, LoopBudgets::default()),
+    )
+    .await
+    .expect("loop completes");
+    let review = result.review.expect("review");
+    assert_eq!(review.findings.len(), 1);
+    assert!(
+        !review.summary.contains("Incomplete review"),
+        "summary: {}",
+        review.summary
+    );
+    assert_eq!(result.meta.tool_calls, 1);
+
+    // The tool result fed back is labelled untrusted.
+    let requests = client.requests.lock().expect("lock");
+    assert_eq!(
+        requests.len(),
+        2,
+        "exactly one tool round + one findings round"
+    );
+    let second = &requests[1];
+    let tool_text = second
+        .messages
+        .iter()
+        .filter_map(|m| m.content.as_deref())
+        .find(|c| c.contains("untrusted tool result"))
+        .expect("labelled tool result");
+    assert!(
+        tool_text.contains("println!"),
+        "served content: {tool_text}"
+    );
+}
+
+#[tokio::test]
+async fn malformed_arguments_become_tool_errors_not_run_failures() {
+    let root = tempdir("loop-malformed");
+    let h = harness(&root).await;
+    let prep = prep_for(&h).await;
+    let client = FakeClient::new(vec![
+        tool_response("c1", "read_file", "not json at all"),
+        json_response(r#"{"findings":[]}"#),
+    ]);
+
+    let result = run_engine(
+        &client,
+        &prep,
+        &h.tools,
+        &inputs(&h.cfg, LoopBudgets::default()),
+    )
+    .await
+    .expect("malformed args do not fail the run (B3)");
+    let review = result.review.expect("review");
+    assert!(review.findings.is_empty());
+    let requests = client.requests.lock().expect("lock");
+    let err_text = requests[1]
+        .messages
+        .iter()
+        .filter_map(|m| m.content.as_deref())
+        .find(|c| c.contains("invalid arguments"))
+        .expect("per-call error fed back");
+    assert!(
+        err_text.contains("read_file"),
+        "error names tool: {err_text}"
+    );
+}
+
+#[tokio::test]
+async fn call_budget_exhaustion_degrades_with_incomplete_summary() {
+    let root = tempdir("loop-calls");
+    let h = harness(&root).await;
+    let prep = prep_for(&h).await;
+    let mut two_calls = tool_response("c1", "read_file", r#"{"path":"src/main.rs"}"#);
+    two_calls.tool_calls.push(ToolCall {
+        id: "c2".to_string(),
+        name: "read_file".to_string(),
+        arguments: r#"{"path":"src/main.rs"}"#.to_string(),
+    });
+    let client = FakeClient::new(vec![two_calls, json_response(FINDING_JSON)]);
+    let budgets = LoopBudgets {
+        max_calls: 1,
+        ..LoopBudgets::default()
+    };
+
+    let result = run_engine(&client, &prep, &h.tools, &inputs(&h.cfg, budgets))
+        .await
+        .expect("exhaustion degrades, never hangs");
+    let review = result.review.expect("review");
+    assert!(
+        review.summary.contains("Incomplete review"),
+        "summary: {}",
+        review.summary
+    );
+    assert_eq!(result.meta.tool_calls, 1, "second call never executed");
+    assert_eq!(review.findings.len(), 1, "final-pass finding kept");
+    // Spec M3: the unexecuted c2 is answered with a synthetic
+    // budget-error tool message before the forced-final call,
+    // so strict providers never see dangling tool_calls.
+    let requests = client.requests.lock().expect("lock");
+    let final_req = requests.last().expect("final request");
+    assert_eq!(final_req.tool_choice.as_deref(), Some("none"));
+    let answers: Vec<(&str, &str)> = final_req
+        .messages
+        .iter()
+        .filter_map(|m| Some((m.tool_call_id.as_deref()?, m.content.as_deref()?)))
+        .collect();
+    assert!(
+        answers
+            .iter()
+            .any(|(id, c)| *id == "c2" && c.contains("budget exhausted")),
+        "stranded call answered synthetically: {answers:?}"
+    );
+}
+
+#[tokio::test]
+async fn round_budget_exhaustion_still_emits_final_findings() {
+    let root = tempdir("loop-rounds");
+    let h = harness(&root).await;
+    let prep = prep_for(&h).await;
+    let client = FakeClient::new(vec![
+        tool_response("c1", "search", r#"{"pattern":"println"}"#),
+        json_response(FINDING_JSON),
+    ]);
+    let budgets = LoopBudgets {
+        max_rounds: 1,
+        ..LoopBudgets::default()
+    };
+
+    let result = run_engine(&client, &prep, &h.tools, &inputs(&h.cfg, budgets))
+        .await
+        .expect("degraded completion");
+    let review = result.review.expect("review");
+    assert!(
+        review.summary.contains("Incomplete review"),
+        "summary: {}",
+        review.summary
+    );
+    assert_eq!(review.findings.len(), 1);
+}
+
+#[tokio::test]
+async fn past_deadline_degrades_without_calling() {
+    let root = tempdir("loop-deadline");
+    let h = harness(&root).await;
+    let prep = prep_for(&h).await;
+    let client = FakeClient::new(vec![json_response(FINDING_JSON)]);
+    let budgets = LoopBudgets {
+        deadline: Some(Instant::now() - Duration::from_secs(1)),
+        ..LoopBudgets::default()
+    };
+
+    let result = run_engine(&client, &prep, &h.tools, &inputs(&h.cfg, budgets))
+        .await
+        .expect("deadline degrades instead of hanging");
+    let review = result.review.expect("review");
+    assert!(
+        review.summary.contains("Incomplete review"),
+        "summary: {}",
+        review.summary
+    );
+    assert!(review.findings.is_empty(), "past-deadline degrades empty");
+    assert_eq!(
+        format!("{:?}", review.verdict),
+        "Pass",
+        "B9 degrade derives Pass"
+    );
+    assert_eq!(
+        client.requests.lock().expect("lock").len(),
+        0,
+        "no model call past the deadline"
+    );
+}
+
+#[tokio::test]
+async fn pre_cancelled_token_aborts() {
+    let root = tempdir("loop-cancel");
+    let h = harness(&root).await;
+    let prep = prep_for(&h).await;
+    let client = FakeClient::new(vec![json_response(FINDING_JSON)]);
+    let token = CancellationToken::new();
+    token.cancel();
+    let mut inp = inputs(&h.cfg, LoopBudgets::default());
+    inp.cancel = Some(token);
+
+    let err = run_engine(&client, &prep, &h.tools, &inp)
+        .await
+        .expect_err("cancelled run errors");
+    assert!(matches!(err, CaduceusError::Cancelled), "err: {err:?}");
+}
+
+// ---------------------------------------------------------------------------
+// Gate-hardening additions (tests track T-M3/T-M7, spec M3): stranded
+// tool-call answering, final-call degrade, repair lifecycle, echo
+// fidelity, mid-loop cancel, and budget-constant pins.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn default_budget_constants_match_spec() {
+    use caduceus::review::engine::r#loop::{MAX_CALLS, MAX_ROUNDS, MAX_TOOL_BYTES};
+    assert_eq!(MAX_ROUNDS, 12);
+    assert_eq!(MAX_CALLS, 40);
+    assert_eq!(MAX_TOOL_BYTES, 1024 * 1024);
+}
+
+#[tokio::test]
+async fn unknown_tool_recovers_as_per_call_error() {
+    let root = tempdir("loop-unknown-tool");
+    let h = harness(&root).await;
+    let prep = prep_for(&h).await;
+    let client = FakeClient::new(vec![
+        tool_response("c1", "delete_everything", "{}"),
+        json_response(r#"{"findings":[]}"#),
+    ]);
+    let result = run_engine(
+        &client,
+        &prep,
+        &h.tools,
+        &inputs(&h.cfg, LoopBudgets::default()),
+    )
+    .await
+    .expect("unknown tool does not fail the run");
+    let review = result.review.expect("review");
+    assert!(review.findings.is_empty());
+    assert!(
+        !review.summary.contains("Incomplete review"),
+        "clean completion: {}",
+        review.summary
+    );
+    let requests = client.requests.lock().expect("lock");
+    let err_text = requests[1]
+        .messages
+        .iter()
+        .filter_map(|m| m.content.as_deref())
+        .find(|c| c.contains("unknown tool"))
+        .expect("unknown-tool error fed back");
+    assert!(err_text.contains("delete_everything"), "{err_text}");
+}
+
+#[tokio::test]
+async fn tool_bytes_exhaustion_keeps_final_findings() {
+    let root = tempdir("loop-tool-bytes");
+    let h = harness(&root).await;
+    let prep = prep_for(&h).await;
+    let client = FakeClient::new(vec![
+        tool_response("c1", "read_file", r#"{"path":"src/main.rs"}"#),
+        json_response(FINDING_JSON),
+    ]);
+    let budgets = LoopBudgets {
+        max_tool_bytes: 10,
+        ..LoopBudgets::default()
+    };
+    let result = run_engine(&client, &prep, &h.tools, &inputs(&h.cfg, budgets))
+        .await
+        .expect("byte exhaustion degrades with final findings");
+    let review = result.review.expect("review");
+    assert!(
+        review.summary.contains("Incomplete review"),
+        "{:?}",
+        review.summary
+    );
+    assert_eq!(review.findings.len(), 1, "final-pass finding kept");
+    assert_eq!(result.meta.tool_calls, 1);
+}
+
+#[tokio::test]
+async fn assistant_echo_preserves_extra_ids_order_and_round_shape() {
+    let root = tempdir("loop-echo");
+    let h = harness(&root).await;
+    let prep = prep_for(&h).await;
+    let mut resp = tool_response("c1", "read_file", r#"{"path":"src/main.rs"}"#);
+    resp.tool_calls.push(ToolCall {
+        id: "c2".to_string(),
+        name: "list_files".to_string(),
+        arguments: r#"{"prefix":"src"}"#.to_string(),
+    });
+    resp.raw_message = Some(serde_json::json!({
+        "role": "assistant",
+        "content": null,
+        "thinking_blocks": [{"type": "thinking", "thinking": "plan"}],
+    }));
+    let client = FakeClient::new(vec![resp, json_response(r#"{"findings":[]}"#)]);
+    let result = run_engine(
+        &client,
+        &prep,
+        &h.tools,
+        &inputs(&h.cfg, LoopBudgets::default()),
+    )
+    .await
+    .expect("loop completes");
+    assert_eq!(result.meta.tool_calls, 2, "both parallel calls executed");
+    let requests = client.requests.lock().expect("lock");
+    assert_eq!(requests.len(), 2, "tool round + findings round");
+    assert_eq!(
+        requests[0].tool_choice.as_deref(),
+        Some("auto"),
+        "tool rounds set tool_choice"
+    );
+    assert_eq!(
+        requests[0].reasoning_effort,
+        Some(caduceus::llm::types::ReasoningEffort::Low),
+        "D14 tool-round reasoning"
+    );
+    let second = &requests[1];
+    let assistant = second
+        .messages
+        .iter()
+        .find(|m| m.tool_calls.is_some())
+        .expect("assistant echo present");
+    assert!(
+        assistant.extra.get("thinking_blocks").is_some(),
+        "provider extra preserved verbatim: {:?}",
+        assistant.extra
+    );
+    let tool_ids: Vec<&str> = second
+        .messages
+        .iter()
+        .filter_map(|m| m.tool_call_id.as_deref())
+        .collect();
+    assert_eq!(tool_ids, vec!["c1", "c2"], "parallel results in call order");
+}
+
+struct CancellingClient {
+    token: CancellationToken,
+    response: ChatResponse,
+    calls: Mutex<u32>,
+}
+
+impl ChatClient for CancellingClient {
+    fn complete(
+        &self,
+        _request: ChatRequest,
+        _cancel: Option<CancellationToken>,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = CaduceusResult<ChatResponse>> + Send + '_>,
+    > {
+        *self.calls.lock().expect("lock") += 1;
+        self.token.cancel();
+        let response = self.response.clone();
+        Box::pin(async move { Ok(response) })
+    }
+}
+
+#[tokio::test]
+async fn mid_loop_cancel_aborts_between_calls() {
+    let root = tempdir("loop-mid-cancel");
+    let h = harness(&root).await;
+    let prep = prep_for(&h).await;
+    let token = CancellationToken::new();
+    let client = CancellingClient {
+        token: token.clone(),
+        response: tool_response("c1", "read_file", r#"{"path":"src/main.rs"}"#),
+        calls: Mutex::new(0),
+    };
+    let mut inp = inputs(&h.cfg, LoopBudgets::default());
+    inp.cancel = Some(token);
+    let err = run_engine(&client, &prep, &h.tools, &inp)
+        .await
+        .expect_err("mid-loop cancel aborts");
+    assert!(matches!(err, CaduceusError::Cancelled), "err: {err:?}");
+    assert_eq!(*client.calls.lock().expect("lock"), 1);
+}
+
+#[tokio::test]
+async fn within_budget_garbage_repairs_once_then_degrades() {
+    let root = tempdir("loop-garbage");
+    let h = harness(&root).await;
+    let prep = prep_for(&h).await;
+    let client = FakeClient::new(vec![
+        json_response("garbage one"),
+        json_response("garbage two"),
+        json_response("garbage three"),
+    ]);
+    let result = run_engine(
+        &client,
+        &prep,
+        &h.tools,
+        &inputs(&h.cfg, LoopBudgets::default()),
+    )
+    .await
+    .expect("garbage degrades to incomplete, never hard-aborts (B9)");
+    let review = result.review.expect("review");
+    assert!(review.findings.is_empty());
+    assert!(
+        review.summary.contains("Incomplete review"),
+        "summary: {}",
+        review.summary
+    );
+    let requests = client.requests.lock().expect("lock");
+    assert_eq!(requests.len(), 3, "round, repair round, forced final");
+    // The failed assistant reply is echoed before the repair note.
+    let second = &requests[1];
+    assert!(
+        second
+            .messages
+            .iter()
+            .filter_map(|m| m.content.as_deref())
+            .any(|c| c == "garbage one"),
+        "failed reply echoed verbatim"
+    );
+    assert!(
+        second
+            .messages
+            .iter()
+            .filter_map(|m| m.content.as_deref())
+            .any(|c| c.contains("could not be used")),
+        "repair note follows the echo"
+    );
+}
+
+#[tokio::test]
+async fn forced_final_decode_failure_degrades_empty_pass() {
+    let root = tempdir("loop-final-garbage");
+    let h = harness(&root).await;
+    let prep = prep_for(&h).await;
+    let client = FakeClient::new(vec![
+        tool_response("c1", "read_file", r#"{"path":"src/main.rs"}"#),
+        json_response("not a findings document"),
+    ]);
+    let budgets = LoopBudgets {
+        max_rounds: 1,
+        ..LoopBudgets::default()
+    };
+    let result = run_engine(&client, &prep, &h.tools, &inputs(&h.cfg, budgets))
+        .await
+        .expect("final decode failure degrades, never aborts");
+    let review = result.review.expect("review");
+    assert!(review.findings.is_empty());
+    assert_eq!(format!("{:?}", review.verdict), "Pass");
+    assert!(
+        review.summary.contains("Incomplete review"),
+        "summary: {}",
+        review.summary
+    );
+    assert!(
+        review.summary.contains("Provisional: no verifier yet"),
+        "T-m1 provisional on degraded loop summary: {}",
+        review.summary
+    );
+    assert_eq!(result.meta.tool_calls, 1);
+}
+
+struct FailAfterClient {
+    first: ChatResponse,
+    calls: Mutex<u32>,
+}
+
+impl ChatClient for FailAfterClient {
+    fn complete(
+        &self,
+        _request: ChatRequest,
+        _cancel: Option<CancellationToken>,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = CaduceusResult<ChatResponse>> + Send + '_>,
+    > {
+        let mut calls = self.calls.lock().expect("lock");
+        *calls += 1;
+        if *calls == 1 {
+            let first = self.first.clone();
+            Box::pin(async move { Ok(first) })
+        } else {
+            Box::pin(async move {
+                Err(CaduceusError::LlmApi {
+                    status: 503,
+                    message: "gateway down".to_string(),
+                })
+            })
+        }
+    }
+}
+
+#[tokio::test]
+async fn final_call_transport_failure_degrades_not_aborts() {
+    let root = tempdir("loop-final-transport");
+    let h = harness(&root).await;
+    let prep = prep_for(&h).await;
+    let client = FailAfterClient {
+        first: tool_response("c1", "read_file", r#"{"path":"src/main.rs"}"#),
+        calls: Mutex::new(0),
+    };
+    let budgets = LoopBudgets {
+        max_rounds: 1,
+        ..LoopBudgets::default()
+    };
+    let result = run_engine(&client, &prep, &h.tools, &inputs(&h.cfg, budgets))
+        .await
+        .expect("final transport failure degrades (spec M3)");
+    let review = result.review.expect("review");
+    assert!(review.findings.is_empty());
+    assert!(
+        review.summary.contains("Incomplete review"),
+        "summary: {}",
+        review.summary
+    );
+    assert_eq!(result.meta.tool_calls, 1);
+}
+
+#[tokio::test]
+async fn list_files_non_string_prefix_is_per_call_error() {
+    let root = tempdir("loop-prefix-type");
+    let h = harness(&root).await;
+    let prep = prep_for(&h).await;
+    let client = FakeClient::new(vec![
+        tool_response("c1", "list_files", r#"{"prefix":42}"#),
+        json_response(r#"{"findings":[]}"#),
+    ]);
+    let result = run_engine(
+        &client,
+        &prep,
+        &h.tools,
+        &inputs(&h.cfg, LoopBudgets::default()),
+    )
+    .await
+    .expect("bad prefix type degrades per-call, never widens");
+    let review = result.review.expect("review");
+    assert!(review.findings.is_empty());
+    let requests = client.requests.lock().expect("lock");
+    let err_text = requests[1]
+        .messages
+        .iter()
+        .filter_map(|m| m.content.as_deref())
+        .find(|c| c.contains("must be a string"))
+        .expect("per-call type error fed back");
+    assert!(err_text.contains("list_files"), "{err_text}");
+}

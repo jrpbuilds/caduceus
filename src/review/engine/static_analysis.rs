@@ -1,0 +1,320 @@
+//! Deterministic static lane (spec §1.1 companion): a small
+//! catalogue of high-precision regex rules over the prep bundle's
+//! added lines. Pure and infallible — same bundle in, same
+//! findings out, sorted by (severity, path, line, id) so the
+//! dedupe merge is deterministic.
+//!
+//! Phase 1 consciously ships four rules. Merge-conflict markers
+//! and private-key blocks are Tier A defects (blocking at high
+//! confidence); credential patterns are Tier B (warning). The
+//! broader catalogue (eval/debug calls, TODO markers) is deferred
+//! to the Phase 2.4 evaluation gate, which arbitrates noise
+//! thresholds with data.
+
+use std::collections::HashMap;
+use std::sync::OnceLock;
+
+use regex::Regex;
+
+use crate::review::engine::prep::PrepBundle;
+use crate::review::{finding_fingerprint, Category, Evidence, FindingV2, Severity};
+
+/// Lane-wide finding cap per run (after deterministic sort).
+pub const MAX_STATIC_FINDINGS: usize = 25;
+/// Per-rule, per-file hit cap — one noisy file must not starve
+/// the lane of other files' findings.
+pub const MAX_HITS_PER_RULE_PER_FILE: usize = 5;
+/// Added-lines scan window per run.
+pub const MAX_ADDED_LINES_SCANNED: usize = 50_000;
+/// Per-line regex input window; longer lines are scanned over
+/// their first 8 KiB (snippets still come from the real line).
+const MAX_SCAN_LINE_BYTES: usize = 8 * 1024;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Tier {
+    A,
+    B,
+}
+
+struct RuleDef {
+    id: &'static str,
+    tier: Tier,
+    severity: Severity,
+    category: Category,
+    confidence: u8,
+    pattern: &'static str,
+    title: &'static str,
+    body: &'static str,
+    remediation: &'static str,
+    redact_match: bool,
+}
+
+const RULES: &[RuleDef] = &[
+    RuleDef {
+        id: "core/merge-conflict-marker",
+        tier: Tier::A,
+        severity: Severity::Blocking,
+        category: Category::Correctness,
+        confidence: 95,
+        pattern: r"^(<{7}( |$)|={7}$|>{7}( |$))",
+        title: "Merge conflict marker committed",
+        body: "An unresolved merge-conflict marker was added on this line. The file likely contains a conflicted region that was committed without resolution.",
+        remediation: "Resolve the conflicted region, remove all markers (`<<<<<<<`, `=======`, `>>>>>>>`), and re-run the merge/tests before committing.",
+        redact_match: false,
+    },
+    RuleDef {
+        id: "core/private-key-block",
+        tier: Tier::A,
+        severity: Severity::Blocking,
+        category: Category::Security,
+        confidence: 95,
+        pattern: r"-----BEGIN [A-Z ]*PRIVATE KEY-----",
+        title: "Private key material committed",
+        body: "A PEM private-key header was added. Key material must never live in the repository — anyone with clone access has the credential.",
+        remediation: "Remove the key from the tree, rotate/revoke it (treat it as compromised), and load keys from the environment or a secret manager instead.",
+        redact_match: true,
+    },
+    RuleDef {
+        id: "core/cloud-credential",
+        tier: Tier::B,
+        severity: Severity::Warning,
+        category: Category::Security,
+        confidence: 85,
+        pattern: r"AKIA[0-9A-Z]{16}",
+        title: "Possible cloud access key committed",
+        body: "Text matching an AWS access-key-id shape was added. If this is a live credential it must be rotated immediately.",
+        remediation: "Confirm whether the key is live; if so rotate it now, remove it from the tree and history, and inject credentials via the environment.",
+        redact_match: true,
+    },
+    RuleDef {
+        id: "core/credential-assignment",
+        tier: Tier::B,
+        severity: Severity::Warning,
+        category: Category::Security,
+        confidence: 85,
+        pattern: r#"(?i)\b(password|passwd|secret|api[_-]?key)\s*[:=]\s*['"][^'"]{8,}['"]"#,
+        title: "Hard-coded credential value",
+        body: "A credential-shaped name was assigned a string literal on this line. Hard-coded secrets leak through clones, forks, and CI logs.",
+        remediation: "Move the value to the environment or a secret manager and reference it by name; treat the committed value as compromised.",
+        redact_match: true,
+    },
+];
+
+struct CompiledRule {
+    def: &'static RuleDef,
+    regex: Regex,
+}
+
+fn compiled_rules() -> &'static [CompiledRule] {
+    static RULES_COMPILED: OnceLock<Vec<CompiledRule>> = OnceLock::new();
+    RULES_COMPILED.get_or_init(|| {
+        RULES
+            .iter()
+            .map(|def| CompiledRule {
+                def,
+                regex: Regex::new(def.pattern).expect("static rule pattern must compile"),
+            })
+            .collect()
+    })
+}
+
+/// Outcome of one static-lane pass.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct StaticReport {
+    pub findings: Vec<FindingV2>,
+    /// Files actually entered by the scan loop (M10): files the
+    /// line budget never reached are NOT counted here.
+    pub files_scanned: usize,
+    /// Changed files never entered because the added-line
+    /// budget ran out first (M10).
+    pub files_over_budget: usize,
+    /// Findings dropped by the per-rule-per-file cap or the lane
+    /// cap (counted, never silent).
+    pub hits_dropped: usize,
+}
+
+/// Redact matches of EVERY credential pattern in `text`,
+/// regardless of which rule fired (security B1): a line carrying
+/// two different-shaped credentials must publish neither, and
+/// finder-minted snippets get the same treatment at mint time.
+pub(crate) fn redact_all_credential_patterns(text: &str) -> String {
+    let rules = compiled_rules();
+    let mut out = text.to_string();
+    for rule in rules.iter().filter(|r| r.def.redact_match) {
+        if !rule.regex.is_match(&out) {
+            continue;
+        }
+        let mut next = String::with_capacity(out.len());
+        let mut last = 0usize;
+        for m in rule.regex.find_iter(&out) {
+            next.push_str(&out[last..m.start()]);
+            next.push_str("\u{00ab}redacted\u{00bb}");
+            last = m.end();
+        }
+        next.push_str(&out[last..]);
+        out = next;
+    }
+    out
+}
+
+fn is_comment_line(text: &str) -> bool {
+    let trimmed = text.trim_start();
+    trimmed.starts_with("//")
+        || trimmed.starts_with('#')
+        || trimmed.starts_with("/*")
+        || trimmed.starts_with('*')
+}
+
+fn is_test_path(path: &str) -> bool {
+    let lower = path.to_lowercase();
+    if lower
+        .split('/')
+        .any(|component| matches!(component, "tests" | "test" | "__tests__"))
+    {
+        return true;
+    }
+    let base = lower.rsplit('/').next().unwrap_or(&lower);
+    base.starts_with("test_")
+        || base.contains("_test.")
+        || base.contains("_test_")
+        || base.ends_with("test.php")
+}
+
+fn severity_rank(severity: Severity) -> u8 {
+    match severity {
+        Severity::Blocking => 0,
+        Severity::Warning => 1,
+        Severity::Suggestion => 2,
+    }
+}
+
+/// Run the static lane over the prep bundle. Infallible by
+/// construction: no I/O, no fallible parsing beyond the
+/// pre-compiled constant patterns.
+pub fn run_static(bundle: &PrepBundle) -> StaticReport {
+    let rules = compiled_rules();
+    let mut findings: Vec<FindingV2> = Vec::new();
+    let mut hits_dropped = 0usize;
+    let mut per_rule_file: HashMap<(usize, &str), usize> = HashMap::new();
+    let mut lines_scanned = 0usize;
+    let mut files_entered = 0usize;
+
+    let files_with_lines = bundle
+        .changed_files
+        .iter()
+        .filter(|f| !f.added_lines.is_empty())
+        .count();
+    'files: for file in &bundle.changed_files {
+        if lines_scanned >= MAX_ADDED_LINES_SCANNED {
+            break;
+        }
+        if !file.added_lines.is_empty() {
+            files_entered += 1;
+        }
+        for added in &file.added_lines {
+            if lines_scanned >= MAX_ADDED_LINES_SCANNED {
+                break;
+            }
+            lines_scanned += 1;
+            // Per-line scan window at the largest char boundary
+            // at or below the byte cap.
+            let mut scan_end = added.text.len().min(MAX_SCAN_LINE_BYTES);
+            while scan_end > 0 && !added.text.is_char_boundary(scan_end) {
+                scan_end -= 1;
+            }
+            let scan_text = &added.text[..scan_end];
+            for (rule_idx, rule) in rules.iter().enumerate() {
+                // Comment-line guard applies to Tier B only (m9):
+                // Tier A markers/keys fire even on comment lines.
+                if rule.def.tier == Tier::B && is_comment_line(&added.text) {
+                    continue;
+                }
+                let Some(_found) = rule.regex.find(scan_text) else {
+                    continue;
+                };
+                let key = (rule_idx, file.path.as_str());
+                let count = per_rule_file.entry(key).or_insert(0);
+                if *count >= MAX_HITS_PER_RULE_PER_FILE {
+                    hits_dropped += 1;
+                    continue;
+                }
+                *count += 1;
+
+                let mut severity = rule.def.severity;
+                // Tier B hits inside test trees are noise-prone:
+                // downgrade one rung (warning → suggestion).
+                if rule.def.tier == Tier::B
+                    && is_test_path(&file.path)
+                    && severity == Severity::Warning
+                {
+                    severity = Severity::Suggestion;
+                }
+
+                // Snippet comes from the scan window, redacted
+                // across ALL credential patterns (security B1) —
+                // a non-credential rule firing on a credential
+                // line must not republish the other credential,
+                // and dedupe unions snippets across rules.
+                let snippet: String = super::synth::truncate_bytes(
+                    &redact_all_credential_patterns(scan_text),
+                    crate::review::MAX_EVIDENCE_SNIPPET_BYTES,
+                );
+
+                let id = finding_fingerprint(
+                    rule.def.category,
+                    Some(&file.path),
+                    Some(added.line),
+                    None,
+                    &snippet,
+                );
+                findings.push(FindingV2 {
+                    id,
+                    severity,
+                    category: rule.def.category,
+                    confidence: rule.def.confidence,
+                    title: rule.def.title.to_string(),
+                    body: rule.def.body.to_string(),
+                    path: Some(file.path.clone()),
+                    line: Some(added.line),
+                    line_end: Some(added.line),
+                    symbol: None,
+                    evidence: vec![Evidence {
+                        path: file.path.clone(),
+                        line_start: added.line,
+                        line_end: added.line,
+                        snippet,
+                    }],
+                    repro: None,
+                    remediation: Some(rule.def.remediation.to_string()),
+                    source_finder: format!("static:{}", rule.def.id),
+                    verifier: None,
+                    legacy: false,
+                });
+            }
+            if lines_scanned >= MAX_ADDED_LINES_SCANNED {
+                break 'files;
+            }
+        }
+    }
+    let files_scanned = files_entered;
+    let files_over_budget = files_with_lines - files_entered;
+
+    findings.sort_by(|a, b| {
+        severity_rank(a.severity)
+            .cmp(&severity_rank(b.severity))
+            .then_with(|| a.path.cmp(&b.path))
+            .then_with(|| a.line.cmp(&b.line))
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    if findings.len() > MAX_STATIC_FINDINGS {
+        hits_dropped += findings.len() - MAX_STATIC_FINDINGS;
+        findings.truncate(MAX_STATIC_FINDINGS);
+    }
+
+    StaticReport {
+        findings,
+        files_scanned,
+        files_over_budget,
+        hits_dropped,
+    }
+}

@@ -143,3 +143,54 @@ fn terminal_predicates_match_existing_classes() {
         (false, false, true)
     );
 }
+
+/// M3: the LlmApi status -> class table. Deterministic faults
+/// are Terminal (no infinite infrastructure requeue); transient
+/// 5xx stays Infrastructure.
+#[test]
+fn llm_api_status_classification_table() {
+    for status in [0u16, 200, 301, 302, 400, 401, 402, 403, 404, 413, 422] {
+        let err = CaduceusError::LlmApi {
+            status,
+            message: "x".to_string(),
+        };
+        assert_eq!(
+            classify_error(&err),
+            FailureClass::Terminal,
+            "status {status} must be terminal"
+        );
+    }
+    for status in [408u16, 500, 502, 503, 504] {
+        let err = CaduceusError::LlmApi {
+            status,
+            message: "x".to_string(),
+        };
+        assert_eq!(
+            classify_error(&err),
+            FailureClass::Infrastructure,
+            "status {status} must stay infrastructure"
+        );
+    }
+}
+
+#[test]
+fn terminal_for_truncated_diff_listing() {
+    // Barkley residual: a truncated changed-file listing is
+    // deterministic for a (base, head) pair — retrying re-runs
+    // prep and fails identically. Terminal, unlike ordinary
+    // git faults on the same endpoint.
+    let err = CaduceusError::Git {
+        operation: "mirror-diff-names-truncated",
+        stderr: "changed-file listing truncated at byte cap".to_string(),
+    };
+    let class = classify_error(&err);
+    assert_eq!(class, FailureClass::Terminal);
+    assert!(class.is_terminal());
+    assert!(!class.counts_against_retry_budget());
+
+    let transient = CaduceusError::Git {
+        operation: "mirror-diff-names",
+        stderr: "temporary git failure".to_string(),
+    };
+    assert_eq!(classify_error(&transient), FailureClass::Infrastructure);
+}

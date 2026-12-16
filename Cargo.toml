@@ -100,6 +100,50 @@ name = "mirror_test"
 path = "tests/repo/mirror_test.rs"
 
 [[test]]
+name = "mirror_engine_test"
+path = "tests/repo/mirror_engine_test.rs"
+
+[[test]]
+name = "git_runner_capped_test"
+path = "tests/worktree/git_runner_capped_test.rs"
+
+[[test]]
+name = "engine_eval_test"
+path = "tests/review/engine_eval_test.rs"
+
+[[test]]
+name = "engine_prep_test"
+path = "tests/review/engine_prep_test.rs"
+
+[[test]]
+name = "static_analysis_test"
+path = "tests/review/static_analysis_test.rs"
+
+[[test]]
+name = "chat_client_test"
+path = "tests/llm/chat_client_test.rs"
+
+[[test]]
+name = "engine_tools_test"
+path = "tests/review/engine_tools_test.rs"
+
+[[test]]
+name = "engine_dedupe_test"
+path = "tests/review/engine_dedupe_test.rs"
+
+[[test]]
+name = "sticky_table_v2_test"
+path = "tests/review/sticky_table_v2_test.rs"
+
+[[test]]
+name = "engine_slice_test"
+path = "tests/review/engine_slice_test.rs"
+
+[[test]]
+name = "engine_loop_test"
+path = "tests/review/engine_loop_test.rs"
+
+[[test]]
 name = "worktree_test"
 path = "tests/repo/worktree_test.rs"
 
@@ -894,6 +938,10 @@ path = "tests/config/fork_policy_test.rs"
 [[test]]
 name = "publication_mode_test"
 path = "tests/config/publication_mode_test.rs"
+
+[[test]]
+name = "review_engine_config_test"
+path = "tests/config/review_engine_config_test.rs"
 
 [[test]]
 name = "migration_3_0_test"

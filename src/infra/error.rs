@@ -451,6 +451,14 @@ pub enum CaduceusError {
         failed_checks: Vec<ReadinessFailure>,
     },
 
+    /// LLM provider API returned a non-success status (or an
+    /// unparseable success body, recorded with the HTTP status).
+    /// `message` is already scrubbed of credential names and the
+    /// resolved API-key value. Classification: 400/401/404 are
+    /// terminal operator faults; everything else is infrastructure.
+    #[error("LLM API status {status}: {message}")]
+    LlmApi { status: u16, message: String },
+
     #[error("{0}")]
     Other(String),
 }
@@ -780,6 +788,9 @@ impl fmt::Debug for CaduceusError {
                     .collect::<Vec<_>>();
                 format!("OciReadinessUnavailable {{ failed_checks: {failures:?} }}")
             }
+            CaduceusError::LlmApi { status, message } => {
+                format!("LlmApi {{ status: {status}, message: {} }}", scrub(message))
+            }
             CaduceusError::Other(s) => format!("Other({})", scrub(s)),
         };
         f.write_str(&rendered)
@@ -859,6 +870,59 @@ impl From<std::num::ParseIntError> for CaduceusError {
     }
 }
 
+/// Process-wide registry of resolved credential *values* (R04 /
+/// Phase 1 B11): name-based needles catch `NAME=value` shapes, but
+/// a gateway echoing a bare `invalid api key sk-…` leaks the value
+/// itself. Resolved secrets (LLM key at config load / client
+/// construction, GitHub token at client construction) register
+/// here once; both `scrub` and logging `redact` consult it.
+/// Values under 8 chars are ignored so short/common strings
+/// cannot deface unrelated text. The LLM key is process-static;
+/// token rotation re-registers (stale values stay harmless —
+/// they still must never print).
+static SECRET_VALUE_REGISTRY: std::sync::OnceLock<std::sync::Mutex<Vec<String>>> =
+    std::sync::OnceLock::new();
+
+fn secret_value_registry() -> &'static std::sync::Mutex<Vec<String>> {
+    SECRET_VALUE_REGISTRY.get_or_init(|| std::sync::Mutex::new(Vec::new()))
+}
+
+/// Register a resolved credential value for redaction by `scrub`
+/// and logging `redact`. No-op for values shorter than 8 chars or
+/// already registered.
+pub fn register_secret_value(value: &str) {
+    if value.len() < 8 {
+        return;
+    }
+    if let Ok(mut registry) = secret_value_registry().lock() {
+        if !registry.iter().any(|existing| existing == value) {
+            registry.push(value.to_string());
+        }
+    }
+}
+
+/// Replace every registered secret value in `text` with
+/// `<redacted>`, longest first so overlapping values cannot
+/// partially survive.
+pub fn redact_registered_values(text: &str) -> String {
+    let values: Vec<String> = match secret_value_registry().lock() {
+        Ok(registry) => registry.clone(),
+        Err(_) => return text.to_string(),
+    };
+    if values.is_empty() {
+        return text.to_string();
+    }
+    let mut ordered = values;
+    ordered.sort_by_key(|value| std::cmp::Reverse(value.len()));
+    let mut redacted = text.to_string();
+    for value in &ordered {
+        if redacted.contains(value.as_str()) {
+            redacted = redacted.replace(value.as_str(), "<redacted>");
+        }
+    }
+    redacted
+}
+
 /// Replace recognised credential names with `<redacted>` so the
 /// returned string is safe to render through `Debug` (and any
 /// downstream `tracing` panic message or test failure message).
@@ -877,6 +941,9 @@ pub fn scrub(value: &str) -> String {
     // at rest, so its path is never loggable content — replace the
     // whole token before any other scrubbing.
     let mut scrubbed = redact_env_file_paths(value);
+    // Value pass first (B11): a bare echoed secret must go before
+    // the name-based pass shapes the surrounding text.
+    scrubbed = redact_registered_values(&scrubbed);
     for needle in [
         "GITHUB_TOKEN",
         "CADUCEUS_GITHUB_TOKEN",

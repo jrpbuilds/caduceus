@@ -8,6 +8,25 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/).
 
 ### Added
 
+- **Caduceus 3.0 Phase 1 engine vertical (opt-in, default unchanged).**
+  New `auto_review.engine: oci | in_process` flag (default `oci` —
+  shipped sandbox worker path byte-identical). `in_process` runs the
+  static review engine inside the daemon tick: OID-resolved mirror
+  reads (never model-built revspecs), names-first prep with hard
+  read caps, a four-rule deterministic static lane (conflict
+  markers, private-key blocks, cloud credentials, credential
+  assignments — snippets fully redacted), a budgeted LLM finder
+  tool loop over mirror-backed repo tools, daemon-side evidence
+  resolution/dedupe, and a v2 sticky-comment table. Native v2 rows
+  carry `verifier: null` and are labelled "Provisional: no verifier
+  yet" until the Phase 2 gate lands. The LLM client requires an
+  explicit `CADUCEUS_LLM_BASE_URL` (no silent provider default;
+  plain HTTP restricted to loopback/private/LAN hosts) with a
+  per-model structured-output downgrade ladder. No live smoke has
+  been run against a real gateway yet (spikes S1/S2 are
+  operator-run).
+
+
 - **Caduceus 3.0 Phase 0 foundations (no default-path change).**
   `caduceus doctor --config-check [--config PATH]` pre-scans a
   Caduceus 2.x config for keys removed or renamed in 3.0 and for
