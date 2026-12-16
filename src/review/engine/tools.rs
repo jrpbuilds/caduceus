@@ -422,7 +422,8 @@ impl RepoTools {
         let truncated = visible.len() >= MAX_SEARCH_HITS;
         let mut text = String::new();
         for hit in &visible {
-            let line: String = hit.text.chars().take(MAX_HIT_TEXT_CHARS).collect();
+            let capped: String = hit.text.chars().take(MAX_HIT_TEXT_CHARS).collect();
+            let line = redact_all_credential_patterns(&capped);
             text.push_str(&format!("{}:{}: {}\n", hit.path, hit.line, line));
         }
         Ok(ToolResult { text, truncated })

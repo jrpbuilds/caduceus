@@ -133,10 +133,13 @@ pub struct StaticReport {
     pub hits_dropped: usize,
 }
 
-/// Token shapes in the extended redaction set (D7-6/A1(a)):
-/// GitHub personal-access tokens, fine-grained PATs, `sk-` keys,
-/// and bearer credentials. Minimum lengths keep ordinary prose
-/// ("sk-" prefixes, short words) out of the redactor.
+/// Token shapes in the extended redaction set (D7-6/A1(a),
+/// extended by #518): GitHub personal-access tokens,
+/// fine-grained PATs, `sk-` keys, bearer credentials, Slack
+/// `xox[baprs]-` tokens, bare JWTs, and unquoted env-style
+/// credential assignments (no-space `=` guard). Minimum
+/// lengths keep ordinary prose ("sk-" prefixes, short words)
+/// out of the redactor.
 fn token_shape_regexes() -> &'static [Regex] {
     static TOKEN_SHAPES: OnceLock<Vec<Regex>> = OnceLock::new();
     TOKEN_SHAPES.get_or_init(|| {
@@ -145,6 +148,13 @@ fn token_shape_regexes() -> &'static [Regex] {
             r"github_pat_[A-Za-z0-9_]{8,}",
             r"sk-[A-Za-z0-9_-]{8,}",
             r"(?i)\bBearer\s+\S{8,}",
+            r"xox[baprs]-[A-Za-z0-9-]{10,}",
+            r"eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+",
+            r"(?i)\w*password\w*=\S{8,}",
+            r"(?i)\w*passwd\w*=\S{8,}",
+            r"(?i)\w*secret\w*=\S{8,}",
+            r"(?i)\w*apikey\w*=\S{8,}",
+            r"(?i)\w*api[_-]key\w*=\S{8,}",
         ]
         .iter()
         .map(|pattern| Regex::new(pattern).expect("token shape pattern must compile"))
@@ -170,29 +180,72 @@ fn replace_regex_matches(text: &str, regex: &Regex) -> String {
 /// Redact PEM body lines: everything between a
 /// `-----BEGIN ... PRIVATE KEY-----` marker and its END marker
 /// is key material (the header line itself is left for the
-/// credential-pattern pass below). An unterminated block
-/// redacts to end-of-text — fail-closed for snippet windows.
+/// credential-pattern pass below). Same-line remainders are
+/// key material too: after a BEGIN marker, and before/after
+/// an END marker, any non-blank remainder is replaced with
+/// `«redacted»` (crit.1). An unterminated block redacts to
+/// end-of-text — fail-closed for snippet windows.
+///
+/// Crit.3 record (escaped `\n`): snippet/serving windows are
+/// built from real lines, so an escaped PEM is a single real
+/// line whose BEGIN-present remainder crit.1 truncates whole
+/// (body, END marker, trailing all replaced). Residual
+/// uncovered: body material with no BEGIN marker in-window
+/// (crit.2 / #520 E4 family, accepted by record) and
+/// non-literal encodings (`\u000a`, double-escaped `\\n`).
+/// Escaped normalisation is rejected: it would mutate bytes
+/// the token-shape/quote passes and goldens consume.
 fn redact_pem_bodies(text: &str) -> String {
     if !text.contains("PRIVATE KEY") {
         return text.to_string();
     }
     let is_begin = |line: &str| line.contains("-----BEGIN") && line.contains("PRIVATE KEY-----");
     let is_end = |line: &str| line.contains("-----END") && line.contains("PRIVATE KEY-----");
+    // End offset of the `... PRIVATE KEY-----` marker on a line
+    // already known to carry one (BEGIN/END branches only).
+    let marker_end = |line: &str| -> usize {
+        line.find("PRIVATE KEY-----")
+            .map(|i| i + "PRIVATE KEY-----".len())
+            .unwrap_or(line.len())
+    };
     let mut in_body = false;
-    let mut out: Vec<&str> = Vec::new();
+    let mut out: Vec<String> = Vec::new();
     for line in text.split('\n') {
         if in_body {
             if is_end(line) {
                 in_body = false;
-                out.push(line);
+                let start = line.find("-----END").unwrap_or(0);
+                let end = marker_end(line);
+                let mut rendered = String::new();
+                if !line[..start].trim().is_empty() {
+                    rendered.push_str("\u{00ab}redacted\u{00bb}");
+                }
+                rendered.push_str(&line[start..end]);
+                if !line[end..].trim().is_empty() {
+                    rendered.push_str("\u{00ab}redacted\u{00bb}");
+                }
+                out.push(rendered);
             } else {
-                out.push("\u{00ab}redacted\u{00bb}");
+                out.push("\u{00ab}redacted\u{00bb}".to_string());
             }
         } else if is_begin(line) {
-            in_body = true;
-            out.push(line);
+            let end = marker_end(line);
+            if line[end..].trim().is_empty() {
+                in_body = true;
+                out.push(line.to_string());
+            } else if is_end(&line[end..]) {
+                // Same-line block completion (crit.1 delta, A3.5
+                // re-review 16 Dec ruling): the remainder carries
+                // a complete END marker, so the whole remainder —
+                // body, END marker, trailing — collapses to one
+                // «redacted» and no body state carries over.
+                out.push(format!("{}\u{00ab}redacted\u{00bb}", &line[..end]));
+            } else {
+                in_body = true;
+                out.push(format!("{}\u{00ab}redacted\u{00bb}", &line[..end]));
+            }
         } else {
-            out.push(line);
+            out.push(line.to_string());
         }
     }
     out.join("\n")
@@ -206,9 +259,7 @@ fn redact_pem_bodies(text: &str) -> String {
 /// the credential-assignment/cloud-key/PEM-header patterns plus
 /// PEM body lines and the token shapes above. This is THE
 /// redactor for finder/static snippet minting, model-text
-/// conversion, prep egress, and sticky display. (Search-tool
-/// serving does not route through it yet — tracked in #512;
-/// restore "tool serving" here when that lands.)
+/// conversion, prep egress, tool serving, and sticky display.
 pub fn redact_all_credential_patterns(text: &str) -> String {
     let mut out = redact_pem_bodies(text);
     for rule in compiled_rules().iter().filter(|r| r.def.redact_match) {
