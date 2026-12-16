@@ -372,6 +372,72 @@ fn extended_redactor_strips_pem_body_lines() {
         !open.contains("TAILSECRET"),
         "unterminated body leaked:\n{open}"
     );
+
+    // Crit.1: single-line PEM — body and post-END trailing content on the
+    // BEGIN line are replaced whole; surrounding framing survives.
+    let text =
+        "before\n-----BEGIN PRIVATE KEY-----MIISECRETLINE-----END PRIVATE KEY-----trailing\nafter";
+    let out = redact_all_credential_patterns(text);
+    assert!(
+        !out.contains("MIISECRETLINE"),
+        "single-line body leaked:\n{out}"
+    );
+    assert!(
+        !out.contains("trailing"),
+        "post-END trailing leaked:\n{out}"
+    );
+    assert!(
+        out.contains("before") && out.contains("after"),
+        "framing kept:\n{out}"
+    );
+
+    // Crit.3 ruling condition: escaped-single-line PEM (literal `\n`
+    // two-char sequences, ONE real line) is killed by crit.1 truncation —
+    // body + END marker + trailing all gone. If this fails, the ruling
+    // inverts (see fn-doc record); do not weaken the pin to match.
+    let text = "before\n-----BEGIN PRIVATE KEY-----\\nMIISECRETLINE\\n-----END PRIVATE KEY-----trailing\nafter";
+    let out = redact_all_credential_patterns(text);
+    assert!(
+        !out.contains("MIISECRETLINE"),
+        "escaped body leaked:\n{out}"
+    );
+    assert!(
+        !out.contains("END PRIVATE KEY"),
+        "escaped END marker leaked:\n{out}"
+    );
+    assert!(!out.contains("trailing"), "escaped trailing leaked:\n{out}");
+    assert!(
+        out.contains("before") && out.contains("after"),
+        "framing kept:\n{out}"
+    );
+
+    // Crit.1 × unterminated: BEGIN-line remainder redacts, and the block
+    // still fails closed to end-of-text (existing pin's shape, extended).
+    let text = "before\n-----BEGIN PRIVATE KEY-----TAILSECRET\nnever-closed body";
+    let out = redact_all_credential_patterns(text);
+    assert!(
+        !out.contains("TAILSECRET"),
+        "unterminated remainder leaked:\n{out}"
+    );
+    assert!(
+        !out.contains("never-closed body"),
+        "unterminated tail leaked:\n{out}"
+    );
+    assert!(out.contains("before"), "framing kept:\n{out}");
+
+    // Multi-line with post-END trailing: END line keeps its marker, drops
+    // the trailing remainder; the following real line survives.
+    let text = "before\n-----BEGIN PRIVATE KEY-----\nMIISECRETLINE\n-----END PRIVATE KEY-----trailing\nafter";
+    let out = redact_all_credential_patterns(text);
+    assert!(!out.contains("MIISECRETLINE"), "body leaked:\n{out}");
+    assert!(
+        !out.contains("trailing"),
+        "post-END trailing leaked:\n{out}"
+    );
+    assert!(
+        out.contains("before") && out.contains("after"),
+        "framing kept:\n{out}"
+    );
 }
 
 #[test]

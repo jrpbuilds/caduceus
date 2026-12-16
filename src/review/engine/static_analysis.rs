@@ -176,29 +176,72 @@ fn replace_regex_matches(text: &str, regex: &Regex) -> String {
 /// Redact PEM body lines: everything between a
 /// `-----BEGIN ... PRIVATE KEY-----` marker and its END marker
 /// is key material (the header line itself is left for the
-/// credential-pattern pass below). An unterminated block
-/// redacts to end-of-text — fail-closed for snippet windows.
+/// credential-pattern pass below). Same-line remainders are
+/// key material too: after a BEGIN marker, and before/after
+/// an END marker, any non-blank remainder is replaced with
+/// `«redacted»` (crit.1). An unterminated block redacts to
+/// end-of-text — fail-closed for snippet windows.
+///
+/// Crit.3 record (escaped `\n`): snippet/serving windows are
+/// built from real lines, so an escaped PEM is a single real
+/// line whose BEGIN-present remainder crit.1 truncates whole
+/// (body, END marker, trailing all replaced). Residual
+/// uncovered: body material with no BEGIN marker in-window
+/// (crit.2 / #520 E4 family, accepted by record) and
+/// non-literal encodings (`\u000a`, double-escaped `\\n`).
+/// Escaped normalisation is rejected: it would mutate bytes
+/// the token-shape/quote passes and goldens consume.
 fn redact_pem_bodies(text: &str) -> String {
     if !text.contains("PRIVATE KEY") {
         return text.to_string();
     }
     let is_begin = |line: &str| line.contains("-----BEGIN") && line.contains("PRIVATE KEY-----");
     let is_end = |line: &str| line.contains("-----END") && line.contains("PRIVATE KEY-----");
+    // End offset of the `... PRIVATE KEY-----` marker on a line
+    // already known to carry one (BEGIN/END branches only).
+    let marker_end = |line: &str| -> usize {
+        line.find("PRIVATE KEY-----")
+            .map(|i| i + "PRIVATE KEY-----".len())
+            .unwrap_or(line.len())
+    };
     let mut in_body = false;
-    let mut out: Vec<&str> = Vec::new();
+    let mut out: Vec<String> = Vec::new();
     for line in text.split('\n') {
         if in_body {
             if is_end(line) {
                 in_body = false;
-                out.push(line);
+                let start = line.find("-----END").unwrap_or(0);
+                let end = marker_end(line);
+                let mut rendered = String::new();
+                if !line[..start].trim().is_empty() {
+                    rendered.push_str("\u{00ab}redacted\u{00bb}");
+                }
+                rendered.push_str(&line[start..end]);
+                if !line[end..].trim().is_empty() {
+                    rendered.push_str("\u{00ab}redacted\u{00bb}");
+                }
+                out.push(rendered);
             } else {
-                out.push("\u{00ab}redacted\u{00bb}");
+                out.push("\u{00ab}redacted\u{00bb}".to_string());
             }
         } else if is_begin(line) {
-            in_body = true;
-            out.push(line);
+            let end = marker_end(line);
+            if line[end..].trim().is_empty() {
+                in_body = true;
+                out.push(line.to_string());
+            } else if is_end(&line[end..]) {
+                // Same-line block completion (crit.1 delta, A3.5
+                // re-review 16 Dec ruling): the remainder carries
+                // a complete END marker, so the whole remainder —
+                // body, END marker, trailing — collapses to one
+                // «redacted» and no body state carries over.
+                out.push(format!("{}\u{00ab}redacted\u{00bb}", &line[..end]));
+            } else {
+                in_body = true;
+                out.push(format!("{}\u{00ab}redacted\u{00bb}", &line[..end]));
+            }
         } else {
-            out.push(line);
+            out.push(line.to_string());
         }
     }
     out.join("\n")

@@ -83,7 +83,8 @@ fn init_remote(root: &Path) -> (std::path::PathBuf, String, String) {
          token two ghp_1234567890abcdef end\n\
          token three AKIA1234567890ABCDEF end\n\
          auth line Bearer abcdefgh12345678 end\n\
-         plain prose line stays visible\n",
+         plain prose line stays visible\n\
+         -----BEGIN PRIVATE KEY-----MIISECRETLINE-----END PRIVATE KEY-----trailing\n",
     )
     .expect("write notes");
     let bulk: String = (1..=101)
@@ -321,6 +322,28 @@ async fn search_redacts_canary_when_truncated() {
     assert!(
         hits.text.contains("«redacted»"),
         "redaction marker missing:\n{}",
+        hits.text
+    );
+}
+
+#[tokio::test]
+async fn search_redacts_single_line_pem_hits() {
+    let root = tempdir("tools-search-pem");
+    let (tools, _base, _head) = setup_tools(&root).await;
+
+    // Deferred from A1 (Cluster I): BEGIN-present single-line PEM in a
+    // search hit — body and trailing content redacted at serving site.
+    // A bare body line with no BEGIN context is NOT promised here
+    // (crit.2/E4 family); this pin uses the BEGIN-present shape only.
+    let hits = tools.search("MIISECRETLINE").await.expect("search pem");
+    assert!(
+        !hits.text.contains("MIISECRETLINE"),
+        "pem body leaked:\n{}",
+        hits.text
+    );
+    assert!(
+        !hits.text.contains("trailing"),
+        "pem trailing leaked:\n{}",
         hits.text
     );
 }
