@@ -94,15 +94,18 @@ writes no informational doctor report; the plain readiness doctor
 never reads the capabilities file. `--record-thinking CLASS`
 (`safe`, `needs_preservation`, `silent_off`, `incompatible`,
 `n_a_thinking`) additionally deposits a manually determined
-thinking-mode class into the probed rows. Rotating the API key
+thinking-mode class into the rows written by this run. Rotating the API key
 orphans existing rows by design (rows are keyed by a key
 fingerprint); re-run the probe after rotation. Probe exit codes:
 
 | Exit | Condition | Row written? |
 |---|---|---|
 | `0` | Probe completed; a structured tier passed and tools are usable (a higher-tier FAIL-DROP is recorded with `diagnostic: fail_drop`) | Yes |
-| `1` | Tools unusable, every structured tier failed, serving-tier FAIL-DROP with no passing lower tier, gateway unreachable/unauthorized, or the row could not be persisted (`diagnostic: record_write_failed`) | Yes, except unreachable/unauthorized (nothing learned) |
-| `2` | Config fault: missing model or base URL, invalid base URL (userinfo/query/fragment, bad scheme), or `engine: oci`. Zero sends are made | No |
+| `1` | Tools unusable, every structured tier failed, serving-tier FAIL-DROP with no passing lower tier, gateway unreachable, any `401`, or the row could not be persisted (`diagnostic: record_write_failed`) | Yes, except unreachable / any-`401` models (no row written for that model; verdicts from the same run are discarded and any incumbent row is left untouched) |
+| `2` | In-probe config fault: missing model or base URL, blank/invalid base URL (userinfo/query/fragment, bad scheme), or engine not in-process. Zero sends are made | No |
+
+Clap usage errors (unknown flags or values) also exit `2`, without
+the JSON envelope; they are not probe config faults.
 
 Check live OCI production readiness and print a human summary or JSON. The
 optional diagnostic canary runs the real executor path against a pinned image;

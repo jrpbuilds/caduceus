@@ -615,6 +615,85 @@ async fn p08_unauthorized_401_terminal_one_send_no_row() {
     ]);
 }
 
+#[tokio::test]
+async fn p08b_late401_structured_suppresses_row() {
+    // C1 option B: a strict FAIL-DROP verdict is recorded, then a
+    // 401 on the next structured tier discards the whole run:
+    // exit 1, llm_unavailable, no row for that model.
+    let server = MockServer::start().await;
+    mount_shape(&server, is_strict_shape, ok_template(PROSE, false, true)).await;
+    mount_catch_all(&server, status_template(401)).await;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let llm = llm_config(format!("{}/v1", server.uri()));
+    let outcome = probe(&llm, dir.path()).await;
+    assert_eq!(outcome.exit_code, 1);
+    assert_eq!(
+        outcome.report.diagnostic.as_deref(),
+        Some("llm_unavailable")
+    );
+    assert_eq!(outcome.report.models[0].ladder_level, None);
+    assert!(
+        !capabilities_path(dir.path()).exists(),
+        "any 401 suppresses the row, even after a tier verdict"
+    );
+}
+
+#[tokio::test]
+async fn p08c_late401_preserves_incumbent_and_blocks_deposit() {
+    // C1 option B: a mid-probe 401 leaves the incumbent row
+    // byte-identical, and a thinking deposit lands nowhere —
+    // never into the incumbent, never fabricated.
+    let server = MockServer::start().await;
+    mount_shape(&server, is_strict_shape, ok_template(PROSE, false, true)).await;
+    mount_catch_all(&server, status_template(401)).await;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let llm = llm_config(format!("{}/v1", server.uri()));
+    let origin = normalise_origin(llm.base_url.as_deref().unwrap_or_default()).expect("origin");
+    let seeded = fabricate_row(&origin, "test-model");
+    let mut file = CapabilitiesFile::empty();
+    file.rows.insert(row_key_for(&llm, "test-model"), seeded);
+    save_capabilities(&capabilities_path(dir.path()), &file).expect("seed incumbent");
+    let before = std::fs::read(capabilities_path(dir.path())).expect("incumbent bytes");
+
+    let outcome = probe_with_thinking(&llm, dir.path(), Some(ThinkingClass::NaThinking)).await;
+    assert_eq!(outcome.exit_code, 1);
+    assert_eq!(
+        outcome.report.diagnostic.as_deref(),
+        Some("llm_unavailable")
+    );
+    let after = std::fs::read(capabilities_path(dir.path())).expect("incumbent bytes");
+    assert_eq!(before, after, "401 leaves the incumbent row untouched");
+    let row = load_row(dir.path(), &llm, "test-model");
+    assert_eq!(row.thinking, ThinkingClass::Unprobed);
+    assert_eq!(row.ladder_level, 0);
+}
+
+#[tokio::test]
+async fn p08d_tools_phase401_suppresses_row() {
+    // C1 option B covers later phases too: structured pass, then
+    // a 401 on the auto-tools send still suppresses the row.
+    let server = MockServer::start().await;
+    mount_shape(
+        &server,
+        is_strict_shape,
+        ok_template(VALID_TINY, false, true),
+    )
+    .await;
+    mount_shape(&server, is_auto_tools, status_template(401)).await;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let llm = llm_config(format!("{}/v1", server.uri()));
+    let outcome = probe(&llm, dir.path()).await;
+    assert_eq!(outcome.exit_code, 1);
+    assert_eq!(
+        outcome.report.diagnostic.as_deref(),
+        Some("llm_unavailable")
+    );
+    assert!(
+        !capabilities_path(dir.path()).exists(),
+        "a tools-phase 401 suppresses the row"
+    );
+}
+
 // ---------------------------------------------------------------------
 // P-09a–d config faults: exit 2, zero sends, no row
 // ---------------------------------------------------------------------

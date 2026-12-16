@@ -437,6 +437,7 @@ async fn probe_model(
     };
 
     let mut aborted_unavailable = false;
+    let mut saw_401 = false;
     let mut serving_level: Option<u8> = None;
 
     // Structured tiers, walk-down only on failure. Each tier runs
@@ -483,15 +484,23 @@ async fn probe_model(
         if let Some(response) = &outcome.response {
             record_usage(response);
         } else if outcome.error_status != Some(400) {
-            // Transport/terminal failure (401, exhausted retries,
-            // …): nothing further is learned this run. Keep any
-            // verdicts already recorded; the model is unavailable
-            // only when no tier produced a verdict at all.
-            let any_verdict = report.structured.strict != TierVerdict::Unprobed
-                || report.structured.non_strict != TierVerdict::Unprobed
-                || report.structured.json_object != TierVerdict::Unprobed;
-            if !any_verdict {
+            // Transport/terminal failure: nothing further is
+            // learned this run. A 401 at any point suppresses the
+            // row outright (C1 option B): credential state is not
+            // capability evidence, and earlier verdicts from this
+            // run are discarded. Other terminal failures keep
+            // any verdicts already recorded; the model is
+            // unavailable only when no tier produced a verdict.
+            if outcome.error_status == Some(401) {
+                saw_401 = true;
                 aborted_unavailable = true;
+            } else {
+                let any_verdict = report.structured.strict != TierVerdict::Unprobed
+                    || report.structured.non_strict != TierVerdict::Unprobed
+                    || report.structured.json_object != TierVerdict::Unprobed;
+                if !any_verdict {
+                    aborted_unavailable = true;
+                }
             }
             break;
         }
@@ -520,6 +529,9 @@ async fn probe_model(
                 request.max_tokens = Some(PROBE_MAX_TOKENS);
                 let (outcome, _) = call(&client, request, model).await;
                 report.attempts += outcome.sends;
+                if outcome.error_status == Some(401) {
+                    saw_401 = true;
+                }
                 if let Some(response) = &outcome.response {
                     record_usage(response);
                     report.tools.auto = if tool_call_matches(response) {
@@ -533,7 +545,10 @@ async fn probe_model(
             }
         }
         // Forced tools are the fallback when auto fails.
-        if report.tools.auto == AutoToolsVerdict::Fail && report.attempts < MAX_ATTEMPTS_PER_MODEL {
+        if !saw_401
+            && report.tools.auto == AutoToolsVerdict::Fail
+            && report.attempts < MAX_ATTEMPTS_PER_MODEL
+        {
             if let Ok(client) = fresh_client(llm, model, 0, base_delay) {
                 let mut request = ChatRequest::new("", vec![ChatMessage::user(AUTO_TOOL_PROMPT)]);
                 request.tools = vec![tiny_tool()];
@@ -542,6 +557,9 @@ async fn probe_model(
                 request.max_tokens = Some(PROBE_MAX_TOKENS);
                 let (outcome, _) = call(&client, request, model).await;
                 report.attempts += outcome.sends;
+                if outcome.error_status == Some(401) {
+                    saw_401 = true;
+                }
                 report.tools.forced = match &outcome.response {
                     Some(response) if tool_call_matches(response) => TierVerdict::Pass,
                     Some(response) => {
@@ -557,13 +575,16 @@ async fn probe_model(
         }
         report.structured.forced_tool = report.tools.forced;
         // Effort acceptance (subset recording; never a tier verdict).
-        if report.attempts < MAX_ATTEMPTS_PER_MODEL {
+        if !saw_401 && report.attempts < MAX_ATTEMPTS_PER_MODEL {
             if let Ok(client) = fresh_client(llm, model, 0, base_delay) {
                 let mut request = ChatRequest::new("", vec![ChatMessage::user(EFFORT_PROMPT)]);
                 request.reasoning_effort = Some(ReasoningEffort::High);
                 request.max_tokens = Some(PROBE_MAX_TOKENS);
                 let (outcome, _) = call(&client, request, model).await;
                 report.attempts += outcome.sends;
+                if outcome.error_status == Some(401) {
+                    saw_401 = true;
+                }
                 if let Some(response) = &outcome.response {
                     record_usage(response);
                     report.effort_ok = vec!["high".to_string()];
@@ -571,13 +592,16 @@ async fn probe_model(
             }
         }
         // Text tier, only when no structured tier passed.
-        if serving_level.is_none() && report.attempts < MAX_ATTEMPTS_PER_MODEL {
+        if !saw_401 && serving_level.is_none() && report.attempts < MAX_ATTEMPTS_PER_MODEL {
             if let Ok(client) = fresh_client(llm, model, 0, base_delay) {
                 let mut request = ChatRequest::new("", vec![ChatMessage::user(STRUCTURED_PROMPT)]);
                 request.reasoning_effort = None;
                 request.max_tokens = Some(PROBE_MAX_TOKENS);
                 let (outcome, _) = call(&client, request, model).await;
                 report.attempts += outcome.sends;
+                if outcome.error_status == Some(401) {
+                    saw_401 = true;
+                }
                 if let Some(response) = &outcome.response {
                     record_usage(response);
                     text_pass = judge_text_content(response.content.as_deref());
@@ -592,7 +616,7 @@ async fn probe_model(
         None => UsageShape::Unprobed,
     };
 
-    if aborted_unavailable || !reachable {
+    if aborted_unavailable || saw_401 || !reachable {
         return ModelRun {
             report,
             row: None,
@@ -779,15 +803,18 @@ pub async fn run_probe(
     }
 
     // Thinking deposit: writes only into rows this probe just
-    // persisted (or incumbents for probed models); never
-    // fabricates provenance for a model without a row.
+    // persisted — never into incumbents (a 401-suppressed or
+    // otherwise unrowed model keeps its incumbent untouched)
+    // and never fabricates provenance for a model without a row.
     if let Some(class) = record_thinking {
         let mut deposited = false;
         for run in &runs {
-            if let Some(key) = &run.key {
-                if let Some(row) = file.rows.get_mut(key) {
-                    row.thinking = class;
-                    deposited = true;
+            if run.row.is_some() {
+                if let Some(key) = &run.key {
+                    if let Some(row) = file.rows.get_mut(key) {
+                        row.thinking = class;
+                        deposited = true;
+                    }
                 }
             }
         }
