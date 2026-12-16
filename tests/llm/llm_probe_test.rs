@@ -649,7 +649,8 @@ async fn p08c_late401_preserves_incumbent_and_blocks_deposit() {
     let dir = tempfile::tempdir().expect("tempdir");
     let llm = llm_config(format!("{}/v1", server.uri()));
     let origin = normalise_origin(llm.base_url.as_deref().unwrap_or_default()).expect("origin");
-    let seeded = fabricate_row(&origin, "test-model");
+    let mut seeded = fabricate_row(&origin, "test-model");
+    seeded.thinking = ThinkingClass::Safe;
     let mut file = CapabilitiesFile::empty();
     file.rows.insert(row_key_for(&llm, "test-model"), seeded);
     save_capabilities(&capabilities_path(dir.path()), &file).expect("seed incumbent");
@@ -664,8 +665,17 @@ async fn p08c_late401_preserves_incumbent_and_blocks_deposit() {
     let after = std::fs::read(capabilities_path(dir.path())).expect("incumbent bytes");
     assert_eq!(before, after, "401 leaves the incumbent row untouched");
     let row = load_row(dir.path(), &llm, "test-model");
-    assert_eq!(row.thinking, ThinkingClass::Unprobed);
+    assert_eq!(
+        row.thinking,
+        ThinkingClass::Safe,
+        "incumbent class untouched by the blocked deposit"
+    );
     assert_eq!(row.ladder_level, 0);
+    assert_eq!(
+        outcome.report.models[0].thinking,
+        ThinkingClass::Unprobed,
+        "a skipped deposit never presents the incumbent class as this run's deposit"
+    );
 }
 
 #[tokio::test]
@@ -691,6 +701,34 @@ async fn p08d_tools_phase401_suppresses_row() {
     assert!(
         !capabilities_path(dir.path()).exists(),
         "a tools-phase 401 suppresses the row"
+    );
+}
+
+#[tokio::test]
+async fn p08e_effort_phase401_suppresses_row() {
+    // C1 option B, effort phase twin of p08d: structured pass,
+    // then a 401 on the reasoning-effort send still suppresses
+    // the row.
+    let server = MockServer::start().await;
+    mount_shape(
+        &server,
+        is_strict_shape,
+        ok_template(VALID_TINY, false, true),
+    )
+    .await;
+    mount_shape(&server, has_effort, status_template(401)).await;
+    mount_catch_all(&server, ok_template(VALID_TINY, false, true)).await;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let llm = llm_config(format!("{}/v1", server.uri()));
+    let outcome = probe(&llm, dir.path()).await;
+    assert_eq!(outcome.exit_code, 1);
+    assert_eq!(
+        outcome.report.diagnostic.as_deref(),
+        Some("llm_unavailable")
+    );
+    assert!(
+        !capabilities_path(dir.path()).exists(),
+        "an effort-phase 401 suppresses the row"
     );
 }
 
@@ -1712,6 +1750,75 @@ async fn deposit_records_thinking_with_n_a_spelling() {
         "stored spelling is n_a_thinking"
     );
     assert_eq!(outcome.report.models[0].thinking, ThinkingClass::NaThinking);
+}
+
+#[tokio::test]
+async fn deposit_save_failure_report_never_claims_class() {
+    // Deposit-report integrity: when the deposit cannot
+    // persist, the report stays Unprobed — it must not claim
+    // a class disk does not hold (the S2 evidence loop reads
+    // this report), and the incumbent class is untouched.
+    let server = MockServer::start().await;
+    mount_passing_gateway(&server, true).await;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let llm = llm_config(format!("{}/v1", server.uri()));
+    let origin = normalise_origin(llm.base_url.as_deref().unwrap_or_default()).expect("origin");
+    let mut seeded = fabricate_row(&origin, "test-model");
+    seeded.thinking = ThinkingClass::Safe;
+    let mut file = CapabilitiesFile::empty();
+    file.rows.insert(row_key_for(&llm, "test-model"), seeded);
+    save_capabilities(&capabilities_path(dir.path()), &file).expect("seed incumbent");
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o500))
+        .expect("make state dir read-only");
+    let outcome =
+        probe_with_thinking(&llm, dir.path(), Some(ThinkingClass::NeedsPreservation)).await;
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))
+        .expect("restore permissions");
+    assert_eq!(outcome.exit_code, 1);
+    assert_eq!(
+        outcome.report.diagnostic.as_deref(),
+        Some("record_write_failed")
+    );
+    assert_eq!(
+        outcome.report.models[0].thinking,
+        ThinkingClass::Unprobed,
+        "an unpersisted deposit is never claimed in the report"
+    );
+    let row = load_row(dir.path(), &llm, "test-model");
+    assert_eq!(
+        row.thinking,
+        ThinkingClass::Safe,
+        "incumbent class untouched by the failed deposit"
+    );
+}
+
+#[tokio::test]
+async fn deposit_unknown_schema_report_stays_unprobed() {
+    // Unknown-schema refusal with a deposit requested: exit 1
+    // record_write_failed, bytes unchanged, report Unprobed.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = capabilities_path(dir.path());
+    let fixture = br#"{"schema":99,"ladder_version":1,"probe_version":1,"rows":{}}"#;
+    std::fs::write(&path, fixture).expect("seed future schema");
+    let server = MockServer::start().await;
+    mount_passing_gateway(&server, true).await;
+    let llm = llm_config(format!("{}/v1", server.uri()));
+    let outcome = probe_with_thinking(&llm, dir.path(), Some(ThinkingClass::Safe)).await;
+    assert_eq!(outcome.exit_code, 1);
+    assert_eq!(
+        outcome.report.diagnostic.as_deref(),
+        Some("record_write_failed")
+    );
+    assert_eq!(
+        outcome.report.models[0].thinking,
+        ThinkingClass::Unprobed,
+        "a refused deposit is never claimed in the report"
+    );
+    assert_eq!(
+        std::fs::read(&path).expect("read fixture back"),
+        fixture,
+        "newer schema file bytes are unchanged"
+    );
 }
 
 #[tokio::test]

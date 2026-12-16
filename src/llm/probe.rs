@@ -809,9 +809,16 @@ pub async fn run_probe(
     // persisted — never into incumbents (a 401-suppressed or
     // otherwise unrowed model keeps its incumbent untouched)
     // and never fabricates provenance for a model without a row.
+    // The report may claim the class only for a run whose
+    // deposit actually persisted (`deposited_persisted`): a
+    // failed or refused deposit save, or a skipped model,
+    // leaves the report at Unprobed — an incumbent's older
+    // class is never presented as this run's deposit.
+    let mut deposited_persisted = vec![false; runs.len()];
     if let Some(class) = record_thinking {
         let mut deposited = false;
         let mut skipped_any = false;
+        let mut run_flags: Vec<bool> = Vec::with_capacity(runs.len());
         for run in &runs {
             let mut run_deposited = false;
             if run.row.is_some() {
@@ -822,12 +829,15 @@ pub async fn run_probe(
                     }
                 }
             }
+            run_flags.push(run_deposited);
             deposited |= run_deposited;
             skipped_any |= !run_deposited;
         }
         if deposited && (loaded.unknown_schema || save_capabilities(&path, &file).is_err()) {
             record_write_failed = true;
             warnings.push("failed to persist thinking deposit".to_string());
+        } else if deposited {
+            deposited_persisted = run_flags;
         }
         if skipped_any {
             warnings.push("no probed row available for thinking deposit".to_string());
@@ -839,12 +849,10 @@ pub async fn run_probe(
     let mut any_serving_fail_drop = false;
     let mut any_tools_unusable = false;
     let mut any_fail_drop = false;
-    for run in &mut runs {
-        if record_thinking.is_some() {
-            if let Some(key) = &run.key {
-                if let Some(row) = file.rows.get(key) {
-                    run.report.thinking = row.thinking;
-                }
+    for (run, persisted) in runs.iter_mut().zip(deposited_persisted.iter().copied()) {
+        if persisted {
+            if let Some(class) = record_thinking {
+                run.report.thinking = class;
             }
         }
         any_unavailable |= run.unavailable;
