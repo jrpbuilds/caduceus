@@ -5,30 +5,63 @@
 //! Phase 2 verifier gate lands (B7).
 
 use super::prep::PrepBundle;
-use crate::review::{FindingV2, RunMeta, Severity, TokenUsage, MAX_REVIEW_SUMMARY_BYTES};
+use crate::review::{
+    FindingV3, RunMetaV3, Severity, TokenUsage, MAX_DEGRADED_REASON_BYTES, MAX_REVIEW_SUMMARY_BYTES,
+};
 
-/// Engine version stamped into every native v2 row's meta.
-pub const ENGINE_VERSION: &str = "caduceus-engine-1";
+/// Engine version stamped into every native v3 row's meta.
+/// Provenance only — never a calibration-stratum input (R-8a).
+pub const ENGINE_VERSION: &str = "caduceus-engine-2";
+
+/// Per-field usage denominators (WA-1): one `complete()`
+/// response is the unit. `calls_total` counts every response
+/// element (including blind ones carrying no usage); each
+/// `*_n` counts the subset whose response carried that field.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct UsageCounts {
+    pub calls_total: u32,
+    pub prompt_n: u32,
+    pub completion_n: u32,
+    pub total_n: u32,
+}
 
 /// Aggregate provider usage per M11: per-field sums over the
 /// calls that reported the field; `None` iff no reporting call
 /// reported any field (never fabricate zeroes into `Some`).
 pub fn aggregate_usage(responses: &[Option<TokenUsage>]) -> Option<TokenUsage> {
+    aggregate_usage_and_counts(responses).0
+}
+
+/// Single-pass aggregation (WA-1): the per-field sums and the
+/// four denominator counts are computed in the same loop over
+/// the response vec — counts are never re-derived from
+/// aggregates. Invariant: `usage == None` implies all three
+/// `*_n` are 0 (total may still be >0 on a blind gateway).
+pub fn aggregate_usage_and_counts(
+    responses: &[Option<TokenUsage>],
+) -> (Option<TokenUsage>, UsageCounts) {
     let mut prompt: Option<u64> = None;
     let mut completion: Option<u64> = None;
     let mut total: Option<u64> = None;
+    let mut counts = UsageCounts {
+        calls_total: u32::try_from(responses.len()).unwrap_or(u32::MAX),
+        ..UsageCounts::default()
+    };
     for usage in responses.iter().flatten() {
         if let Some(v) = usage.prompt_tokens {
             prompt = Some(prompt.unwrap_or(0).saturating_add(v));
+            counts.prompt_n = counts.prompt_n.saturating_add(1);
         }
         if let Some(v) = usage.completion_tokens {
             completion = Some(completion.unwrap_or(0).saturating_add(v));
+            counts.completion_n = counts.completion_n.saturating_add(1);
         }
         if let Some(v) = usage.total_tokens {
             total = Some(total.unwrap_or(0).saturating_add(v));
+            counts.total_n = counts.total_n.saturating_add(1);
         }
     }
-    if prompt.is_none() && completion.is_none() && total.is_none() {
+    let usage = if prompt.is_none() && completion.is_none() && total.is_none() {
         None
     } else {
         Some(TokenUsage {
@@ -36,7 +69,20 @@ pub fn aggregate_usage(responses: &[Option<TokenUsage>]) -> Option<TokenUsage> {
             completion_tokens: completion,
             total_tokens: total,
         })
-    }
+    };
+    (usage, counts)
+}
+
+/// Scrub composition for blob text fields (WA-5/D7-27):
+/// name-scrub + registered secret value + the extended
+/// credential-pattern/PEM-body/token redactor, then
+/// char-boundary truncation. Prose-only name-scrub is
+/// explicitly insufficient for persisted blob fields.
+pub fn scrub_blob_field(text: &str, secret: Option<&str>) -> String {
+    let named = crate::infra::error::scrub(text);
+    let valued = crate::llm::client::redact_secret_value(&named, secret);
+    let patterned = super::static_analysis::redact_all_credential_patterns(&valued);
+    truncate_bytes(&patterned, MAX_DEGRADED_REASON_BYTES)
 }
 
 /// Char-boundary-safe truncation to at most `max` bytes.
@@ -51,7 +97,7 @@ pub fn truncate_bytes(text: &str, max: usize) -> String {
     text[..end].to_string()
 }
 
-fn severity_counts(findings: &[FindingV2]) -> (usize, usize, usize) {
+fn severity_counts(findings: &[FindingV3]) -> (usize, usize, usize) {
     let mut counts = (0usize, 0usize, 0usize);
     for f in findings {
         match f.severity {
@@ -69,16 +115,21 @@ fn severity_counts(findings: &[FindingV2]) -> (usize, usize, usize) {
 /// histogram (reason → count) from candidate resolution.
 pub fn build_summary(
     prep: &PrepBundle,
-    findings: &[FindingV2],
+    findings: &[FindingV3],
     drops: &[(String, u64)],
     degraded: Option<&str>,
+    provisional: bool,
 ) -> String {
     let (blocking, warning, suggestion) = severity_counts(findings);
     let mut out = String::new();
     if let Some(note) = degraded {
         out.push_str(&format!("Incomplete review: {note}\n\n"));
     }
-    out.push_str("Provisional: no verifier yet — findings are unverified (verifier gate off).\n\n");
+    if provisional {
+        out.push_str(
+            "Provisional: no verifier yet — findings are unverified (verifier gate off).\n\n",
+        );
+    }
     out.push_str(&format!(
         "{} blocking, {} warning(s), {} suggestion(s) across {} reviewed file(s); {} skipped.\n",
         blocking,
@@ -108,15 +159,22 @@ pub fn build_summary(
 
 /// Assemble native-run meta. `finder_model` is the model actually
 /// called (response-reported when available, else requested).
+/// Verifier/synth model stamps and rubric emission arrive with
+/// their stage PRs (2.1/2.3) — until then they stay `None`;
+/// `gate_ran` stays `false` and `lane_failures` empty (no lanes
+/// or gate exist yet). `degraded_reason` must already be
+/// blob-scrubbed by the caller (see [`scrub_blob_field`]).
 #[allow(clippy::too_many_arguments)]
 pub fn build_meta(
     finder_model: Option<String>,
     usage: Option<TokenUsage>,
+    counts: UsageCounts,
+    degraded_reason: Option<String>,
     tool_calls: u32,
     started_at: Option<chrono::DateTime<chrono::Utc>>,
     finished_at: Option<chrono::DateTime<chrono::Utc>>,
-) -> RunMeta {
-    RunMeta {
+) -> RunMetaV3 {
+    RunMetaV3 {
         engine_version: ENGINE_VERSION.to_string(),
         finder_model,
         verifier_model: None,
@@ -126,5 +184,13 @@ pub fn build_meta(
         started_at,
         finished_at,
         migrated_from_schema_version: None,
+        rubric_version: None,
+        gate_ran: false,
+        lane_failures: Vec::new(),
+        degraded_reason,
+        usage_calls_total: counts.calls_total,
+        usage_prompt_n: counts.prompt_n,
+        usage_completion_n: counts.completion_n,
+        usage_total_n: counts.total_n,
     }
 }

@@ -1038,7 +1038,7 @@ async fn run_review_claim_in_process(
     let result_json = match serde_json::to_string(&result) {
         Ok(json) => json,
         Err(err) => {
-            let err = CaduceusError::Other(format!("serialize ReviewResultV2: {err}"));
+            let err = CaduceusError::Other(format!("serialize ReviewResultV3: {err}"));
             if merge_skip_if_killed(&mut merge_watch, guard, &target, &run_id).await {
                 return Ok(TickOutcome::Processed);
             }

@@ -41,7 +41,7 @@ use std::path::PathBuf;
 use crate::infra::error::{store_version_guidance, CaduceusError, CaduceusResult};
 use crate::review::{
     RepositoryId, ReviewResult, MAX_REPO_COMPONENT_BYTES, MAX_RUN_ID_BYTES, MAX_SHA_BYTES,
-    REVIEW_SCHEMA_VERSION, REVIEW_SCHEMA_VERSION_V2,
+    REVIEW_SCHEMA_VERSION, REVIEW_SCHEMA_VERSION_V2, REVIEW_SCHEMA_VERSION_V3,
 };
 
 pub use ci_rejections::{CiRejection, CiRejectionFile, MAX_CI_REJECTIONS_PER_PR};
@@ -187,9 +187,9 @@ pub(crate) fn bounded_string(
 /// JSON object carrying an integer `schema_version` — corruption is
 /// caught at append time by the writer, not the reader.
 /// Current-version rows must parse as a full `ReviewResult`; v2
-/// rows must validate as a `ReviewResultV2` (via
-/// `parse_review_result_any`); any other version is accepted as an
-/// opaque, read-only blob (old versions are never back-migrated).
+/// and v3 rows must validate (via `parse_review_result_any`);
+/// any other version is accepted as an opaque, read-only blob
+/// (old versions are never back-migrated).
 pub(crate) fn validate_history_row(row: &ReviewHistoryRow) -> CaduceusResult<()> {
     const SCOPE: &str = "<review-history>";
     bounded_string(
@@ -226,11 +226,15 @@ pub(crate) fn validate_history_row(row: &ReviewHistoryRow) -> CaduceusResult<()>
                 message: format!("current-version result_json is not a valid ReviewResult: {err}"),
             })?;
         crate::review::validate_review_result(&result)?;
-    } else if schema_version == REVIEW_SCHEMA_VERSION_V2 as u64 {
+    } else if schema_version == REVIEW_SCHEMA_VERSION_V2 as u64
+        || schema_version == REVIEW_SCHEMA_VERSION_V3 as u64
+    {
         crate::review::parse_review_result_any(&row.result_json).map_err(|e| {
             CaduceusError::StateCorrupt {
                 path: PathBuf::from(SCOPE),
-                message: format!("current-version result_json is not a valid ReviewResultV2: {e}"),
+                message: format!(
+                    "current-version result_json is not a valid ReviewResultV2/V3: {e}"
+                ),
             }
         })?;
     }

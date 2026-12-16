@@ -17,7 +17,7 @@ use std::sync::OnceLock;
 use regex::Regex;
 
 use crate::review::engine::prep::PrepBundle;
-use crate::review::{finding_fingerprint, Category, Evidence, FindingV2, Severity};
+use crate::review::{finding_fingerprint, Category, Evidence, FindingV3, GateStratum, Severity};
 
 /// Lane-wide finding cap per run (after deterministic sort).
 pub const MAX_STATIC_FINDINGS: usize = 25;
@@ -121,7 +121,7 @@ fn compiled_rules() -> &'static [CompiledRule] {
 /// Outcome of one static-lane pass.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct StaticReport {
-    pub findings: Vec<FindingV2>,
+    pub findings: Vec<FindingV3>,
     /// Files actually entered by the scan loop (M10): files the
     /// line budget never reached are NOT counted here.
     pub files_scanned: usize,
@@ -133,26 +133,89 @@ pub struct StaticReport {
     pub hits_dropped: usize,
 }
 
+/// Token shapes in the extended redaction set (D7-6/A1(a)):
+/// GitHub personal-access tokens, fine-grained PATs, `sk-` keys,
+/// and bearer credentials. Minimum lengths keep ordinary prose
+/// ("sk-" prefixes, short words) out of the redactor.
+fn token_shape_regexes() -> &'static [Regex] {
+    static TOKEN_SHAPES: OnceLock<Vec<Regex>> = OnceLock::new();
+    TOKEN_SHAPES.get_or_init(|| {
+        [
+            r"(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{8,}",
+            r"github_pat_[A-Za-z0-9_]{8,}",
+            r"sk-[A-Za-z0-9_-]{8,}",
+            r"(?i)\bBearer\s+\S{8,}",
+        ]
+        .iter()
+        .map(|pattern| Regex::new(pattern).expect("token shape pattern must compile"))
+        .collect()
+    })
+}
+
+fn replace_regex_matches(text: &str, regex: &Regex) -> String {
+    if !regex.is_match(text) {
+        return text.to_string();
+    }
+    let mut next = String::with_capacity(text.len());
+    let mut last = 0usize;
+    for m in regex.find_iter(text) {
+        next.push_str(&text[last..m.start()]);
+        next.push_str("\u{00ab}redacted\u{00bb}");
+        last = m.end();
+    }
+    next.push_str(&text[last..]);
+    next
+}
+
+/// Redact PEM body lines: everything between a
+/// `-----BEGIN ... PRIVATE KEY-----` marker and its END marker
+/// is key material (the header line itself is left for the
+/// credential-pattern pass below). An unterminated block
+/// redacts to end-of-text — fail-closed for snippet windows.
+fn redact_pem_bodies(text: &str) -> String {
+    if !text.contains("PRIVATE KEY") {
+        return text.to_string();
+    }
+    let is_begin = |line: &str| line.contains("-----BEGIN") && line.contains("PRIVATE KEY-----");
+    let is_end = |line: &str| line.contains("-----END") && line.contains("PRIVATE KEY-----");
+    let mut in_body = false;
+    let mut out: Vec<&str> = Vec::new();
+    for line in text.split('\n') {
+        if in_body {
+            if is_end(line) {
+                in_body = false;
+                out.push(line);
+            } else {
+                out.push("\u{00ab}redacted\u{00bb}");
+            }
+        } else if is_begin(line) {
+            in_body = true;
+            out.push(line);
+        } else {
+            out.push(line);
+        }
+    }
+    out.join("\n")
+}
+
 /// Redact matches of EVERY credential pattern in `text`,
 /// regardless of which rule fired (security B1): a line carrying
 /// two different-shaped credentials must publish neither, and
 /// finder-minted snippets get the same treatment at mint time.
-pub(crate) fn redact_all_credential_patterns(text: &str) -> String {
-    let rules = compiled_rules();
-    let mut out = text.to_string();
-    for rule in rules.iter().filter(|r| r.def.redact_match) {
-        if !rule.regex.is_match(&out) {
-            continue;
-        }
-        let mut next = String::with_capacity(out.len());
-        let mut last = 0usize;
-        for m in rule.regex.find_iter(&out) {
-            next.push_str(&out[last..m.start()]);
-            next.push_str("\u{00ab}redacted\u{00bb}");
-            last = m.end();
-        }
-        next.push_str(&out[last..]);
-        out = next;
+/// The set is the pinned extended set (A1 condition (a), D7-6):
+/// the credential-assignment/cloud-key/PEM-header patterns plus
+/// PEM body lines and the token shapes above. This is THE
+/// redactor for finder/static snippet minting, model-text
+/// conversion, prep egress, and sticky display. (Search-tool
+/// serving does not route through it yet — tracked in #512;
+/// restore "tool serving" here when that lands.)
+pub fn redact_all_credential_patterns(text: &str) -> String {
+    let mut out = redact_pem_bodies(text);
+    for rule in compiled_rules().iter().filter(|r| r.def.redact_match) {
+        out = replace_regex_matches(&out, &rule.regex);
+    }
+    for shape in token_shape_regexes() {
+        out = replace_regex_matches(&out, shape);
     }
     out
 }
@@ -193,7 +256,7 @@ fn severity_rank(severity: Severity) -> u8 {
 /// pre-compiled constant patterns.
 pub fn run_static(bundle: &PrepBundle) -> StaticReport {
     let rules = compiled_rules();
-    let mut findings: Vec<FindingV2> = Vec::new();
+    let mut findings: Vec<FindingV3> = Vec::new();
     let mut hits_dropped = 0usize;
     let mut per_rule_file: HashMap<(usize, &str), usize> = HashMap::new();
     let mut lines_scanned = 0usize;
@@ -249,6 +312,11 @@ pub fn run_static(bundle: &PrepBundle) -> StaticReport {
                 {
                     severity = Severity::Suggestion;
                 }
+                let proposed_severity = if severity != rule.def.severity {
+                    Some(rule.def.severity)
+                } else {
+                    None
+                };
 
                 // Snippet comes from the scan window, redacted
                 // across ALL credential patterns (security B1) —
@@ -267,7 +335,7 @@ pub fn run_static(bundle: &PrepBundle) -> StaticReport {
                     None,
                     &snippet,
                 );
-                findings.push(FindingV2 {
+                findings.push(FindingV3 {
                     id,
                     severity,
                     category: rule.def.category,
@@ -289,6 +357,9 @@ pub fn run_static(bundle: &PrepBundle) -> StaticReport {
                     source_finder: format!("static:{}", rule.def.id),
                     verifier: None,
                     legacy: false,
+                    finder_confidence: Some(rule.def.confidence),
+                    proposed_severity,
+                    gate: Some(GateStratum::StaticExempt),
                 });
             }
             if lines_scanned >= MAX_ADDED_LINES_SCANNED {

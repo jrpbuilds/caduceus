@@ -3,7 +3,7 @@
 //! shuffle-invariance, run cap after sort.
 
 use caduceus::review::engine::dedupe::dedupe_findings;
-use caduceus::review::{finding_fingerprint, Category, Evidence, FindingV2, Severity};
+use caduceus::review::{finding_fingerprint, Category, Evidence, FindingV3, GateStratum, Severity};
 
 #[allow(clippy::too_many_arguments)]
 fn finding(
@@ -15,8 +15,8 @@ fn finding(
     path: Option<&str>,
     line: Option<u32>,
     source_finder: &str,
-) -> FindingV2 {
-    FindingV2 {
+) -> FindingV3 {
+    FindingV3 {
         id: id.to_string(),
         severity,
         category,
@@ -33,6 +33,13 @@ fn finding(
         source_finder: source_finder.to_string(),
         verifier: None,
         legacy: false,
+        finder_confidence: Some(confidence),
+        proposed_severity: None,
+        gate: if source_finder.starts_with("static:") {
+            Some(GateStratum::StaticExempt)
+        } else {
+            None
+        },
     }
 }
 
@@ -346,7 +353,7 @@ fn shuffled_input_yields_identical_output() {
 
 #[test]
 fn run_cap_applies_after_severity_sort() {
-    let mut input: Vec<FindingV2> = Vec::new();
+    let mut input: Vec<FindingV3> = Vec::new();
     for i in 0..30u32 {
         // Distinct paths so nothing clusters; suggestions only,
         // except one blocking buried at the end.
@@ -442,7 +449,7 @@ fn rotations_and_shuffles_yield_identical_output() {
         rotated.rotate_left(shift);
         assert_eq!(dedupe_findings(rotated), want, "rotation by {shift}");
     }
-    let mut evens_odds: Vec<FindingV2> = base.iter().step_by(2).cloned().collect();
+    let mut evens_odds: Vec<FindingV3> = base.iter().step_by(2).cloned().collect();
     evens_odds.extend(base.iter().skip(1).step_by(2).cloned());
     let mut reversed_evens = evens_odds.clone();
     reversed_evens.reverse();

@@ -226,16 +226,16 @@ fn multibyte_snippet_respects_byte_budget_and_validates() {
             assert!(!ev.snippet.contains("canaryvalue1"), "redacted");
         }
     }
-    let doc = caduceus::review::ReviewResultV2 {
-        schema_version: caduceus::review::REVIEW_SCHEMA_VERSION_V2,
+    let doc = caduceus::review::ReviewResultV3 {
+        schema_version: caduceus::review::REVIEW_SCHEMA_VERSION_V3,
         status: caduceus::review::ExecutionStatus::Success,
-        review: Some(caduceus::review::ReviewV2 {
-            verdict: caduceus::review::derive_verdict(&report.findings),
+        review: Some(caduceus::review::ReviewV3 {
+            verdict: caduceus::review::derive_verdict_v3(&report.findings),
             summary: "static only".to_string(),
             findings: report.findings,
         }),
-        meta: caduceus::review::RunMeta {
-            engine_version: "caduceus-engine-1".to_string(),
+        meta: caduceus::review::RunMetaV3 {
+            engine_version: "caduceus-engine-2".to_string(),
             finder_model: None,
             verifier_model: None,
             synth_model: None,
@@ -244,9 +244,17 @@ fn multibyte_snippet_respects_byte_budget_and_validates() {
             started_at: None,
             finished_at: None,
             migrated_from_schema_version: None,
+            rubric_version: None,
+            gate_ran: false,
+            lane_failures: Vec::new(),
+            degraded_reason: None,
+            usage_calls_total: 0,
+            usage_prompt_n: 0,
+            usage_completion_n: 0,
+            usage_total_n: 0,
         },
     };
-    caduceus::review::validate_review_result_v2(&doc).expect("assembled doc validates");
+    caduceus::review::validate_review_result_v3(&doc).expect("assembled doc validates");
 }
 
 /// M10: files the line budget never reaches are reported as
@@ -336,4 +344,95 @@ fn merge_marker_line_with_trailing_credential_redacts_it() {
             );
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// A1(a) extended redaction at minting: PEM body + token shapes
+// ---------------------------------------------------------------------------
+
+#[test]
+fn extended_redactor_strips_pem_body_lines() {
+    use caduceus::review::engine::static_analysis::redact_all_credential_patterns;
+    let text = "before\n-----BEGIN RSA PRIVATE KEY-----\nMIIEvgIBADANBgSECRETLINE1\nMIIEvgIBADANBgSECRETLINE2\n-----END RSA PRIVATE KEY-----\nafter";
+    let out = redact_all_credential_patterns(text);
+    assert!(!out.contains("SECRETLINE1"), "body line 1 leaked:\n{out}");
+    assert!(!out.contains("SECRETLINE2"), "body line 2 leaked:\n{out}");
+    assert!(
+        out.contains("before") && out.contains("after"),
+        "framing kept:\n{out}"
+    );
+    // The header shape itself is redacted by the pattern pass.
+    assert!(
+        !out.contains("BEGIN RSA PRIVATE KEY"),
+        "header leaked:\n{out}"
+    );
+    // Unterminated block redacts to end of text (fail-closed).
+    let open = redact_all_credential_patterns("-----BEGIN PRIVATE KEY-----\nTAILSECRET");
+    assert!(
+        !open.contains("TAILSECRET"),
+        "unterminated body leaked:\n{open}"
+    );
+}
+
+#[test]
+fn extended_redactor_strips_token_shapes() {
+    use caduceus::review::engine::static_analysis::redact_all_credential_patterns;
+    for (shape, secret) in [
+        ("ghp_1234567890abcdef", "ghp_1234567890abcdef"),
+        ("gho_1234567890abcdef", "gho_1234567890abcdef"),
+        ("ghu_1234567890abcdef", "ghu_1234567890abcdef"),
+        ("ghs_1234567890abcdef", "ghs_1234567890abcdef"),
+        ("ghr_1234567890abcdef", "ghr_1234567890abcdef"),
+        (
+            "github_pat_11ABCDEFG0aBcDeFgHiJk",
+            "github_pat_11ABCDEFG0aBcDeFgHiJk",
+        ),
+        ("sk-1234567890abcdef", "sk-1234567890abcdef"),
+        ("Bearer abcdefgh12345678", "abcdefgh12345678"),
+    ] {
+        let out = redact_all_credential_patterns(&format!("value {shape} end"));
+        assert!(!out.contains(secret), "shape {shape} leaked:\n{out}");
+    }
+    // Short lookalikes are prose, not credentials.
+    let out = redact_all_credential_patterns("a sk- short mention and ghp_x");
+    assert!(out.contains("sk- short"), "short prose kept:\n{out}");
+    // Boundary (A3 m2): 7-char payloads survive, 8-char redact.
+    for (kept, gone) in [
+        ("sk-1234567", "sk-12345678"),
+        ("ghp_1234567", "ghp_12345678"),
+        ("Bearer 1234567", "Bearer 12345678"),
+    ] {
+        let out = redact_all_credential_patterns(&format!("x {kept} y"));
+        assert!(out.contains(kept), "7-char {kept} must survive:\n{out}");
+        let out = redact_all_credential_patterns(&format!("x {gone} y"));
+        assert!(!out.contains(gone), "8-char {gone} must redact:\n{out}");
+    }
+}
+
+#[test]
+fn static_snippet_redacts_token_shapes_at_minting() {
+    // A1(a): the extended set applies at finder/static snippet
+    // minting, not only verifier assembly. A Tier-A marker line
+    // carrying a token shape must publish neither.
+    let bundle = bundle_with(
+        "src/main.rs",
+        vec![(9, "<<<<<<< HEAD ghp_1234567890abcdef sk-1234567890abcdef")],
+    );
+    let report = run_static(&bundle);
+    assert_eq!(report.findings.len(), 1, "findings: {:?}", report.findings);
+    let snippet = &report.findings[0].evidence[0].snippet;
+    assert!(
+        !snippet.contains("ghp_1234567890abcdef"),
+        "token in snippet:\n{snippet}"
+    );
+    assert!(
+        !snippet.contains("sk-1234567890abcdef"),
+        "token in snippet:\n{snippet}"
+    );
+    // Static findings carry the StaticExempt stratum (v3).
+    assert_eq!(
+        report.findings[0].gate,
+        Some(caduceus::review::GateStratum::StaticExempt)
+    );
+    assert_eq!(report.findings[0].finder_confidence, Some(95));
 }

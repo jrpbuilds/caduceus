@@ -512,6 +512,10 @@ name = "review_schema_v2_test"
 path = "tests/review/review_schema_v2_test.rs"
 
 [[test]]
+name = "review_schema_v3_test"
+path = "tests/review/review_schema_v3_test.rs"
+
+[[test]]
 name = "review_result_validation_test"
 path = "tests/review/review_result_validation_test.rs"
 

@@ -1103,11 +1103,12 @@ async fn stale_generation_suppression_holds_in_new_comment_mode() {
     assert_eq!(gh.counts().total(), 0, "zero GitHub requests mounted");
 }
 
-/// Native v2 (engine) rows publish through the v2 renderer and
-/// record the verdict (Phase 1 §1.7): one create, terminal
-/// Published state, last_verdict from the v2 review.
+/// Native v2 (engine) rows publish through the canonical v3
+/// renderer (migrated in memory) and record the verdict
+/// (Phase 1 §1.7 shape): one create, terminal Published state,
+/// last_verdict from the migrated review.
 #[tokio::test]
-async fn native_v2_row_publishes_through_v2_renderer() {
+async fn native_v2_row_publishes_through_canonical_renderer() {
     let gh = MockGitHub::start().await;
     mount_publish_open(&gh, 888).await;
     let (client, cfg) = mock_client(&gh);
@@ -1201,5 +1202,79 @@ async fn native_v2_row_publishes_through_v2_renderer() {
     assert!(
         body.contains("| Severity | Location | Issue | Category | Confidence |"),
         "v2 table header:\n{body}"
+    );
+}
+
+/// Native v3 rows publish through the canonical renderer
+/// (T12): the generalised peek routes `Some(3)` to the canonical
+/// arm; a gate_ran row carries no provisional marker (T14).
+#[tokio::test]
+async fn native_v3_row_publishes_through_canonical_renderer() {
+    let gh = MockGitHub::start().await;
+    mount_publish_open(&gh, 889).await;
+    let (client, cfg) = mock_client(&gh);
+    let (store, _dir) = seeded_store("fin-v3", 1, PublicationState::Pending);
+
+    let v3 = caduceus::review::ReviewResultV3 {
+        schema_version: caduceus::review::REVIEW_SCHEMA_VERSION_V3,
+        status: ExecutionStatus::Success,
+        review: Some(caduceus::review::ReviewV3 {
+            verdict: Verdict::Pass,
+            summary: "gated clean".to_string(),
+            findings: vec![],
+        }),
+        meta: caduceus::review::RunMetaV3 {
+            engine_version: "caduceus-engine-2".to_string(),
+            finder_model: Some("test-model".to_string()),
+            verifier_model: None,
+            synth_model: None,
+            usage: None,
+            tool_calls: 0,
+            started_at: None,
+            finished_at: None,
+            migrated_from_schema_version: None,
+            rubric_version: None,
+            gate_ran: true,
+            lane_failures: vec![],
+            degraded_reason: None,
+            usage_calls_total: 0,
+            usage_prompt_n: 0,
+            usage_completion_n: 0,
+            usage_total_n: 0,
+        },
+    };
+    let row = ReviewHistoryRow {
+        review_run_id: "run-v3".to_string(),
+        repository: repository(),
+        pull_request: PR,
+        head_sha: SHA.to_string(),
+        review_generation: 1,
+        completed_at: Utc.with_ymd_and_hms(2026, 9, 7, 12, 0, 0).unwrap(),
+        result_json: serde_json::to_string(&v3).expect("v3 serializes"),
+    };
+    store.append_history(row).expect("seed v3 history");
+
+    let outcome = finalize_review(&client, &cfg, &store, &due(1), now())
+        .await
+        .expect("finalize succeeds");
+    assert_eq!(outcome, FinalizeOutcome::Published);
+    let state = load_state(&store);
+    assert_eq!(state.last_verdict, Some(Verdict::Pass));
+    let posts: Vec<_> = gh
+        .received_requests()
+        .into_iter()
+        .filter(|r| r.method.as_str() == "POST")
+        .collect();
+    assert_eq!(posts.len(), 1, "exactly one comment POST");
+    let payload: serde_json::Value =
+        serde_json::from_slice(&posts[0].body).expect("POST body is JSON");
+    let body = payload["body"].as_str().expect("comment body text");
+    assert!(
+        !body.contains("Provisional: no verifier yet"),
+        "gate_ran v3 row is not provisional:\n{body}"
+    );
+    assert!(
+        body.contains("gated clean"),
+        "summary in POST body:\n{body}"
     );
 }

@@ -1728,9 +1728,9 @@ async fn in_process_engine_completes_done_with_v2_history() {
     assert_eq!(entry.phase, ReviewPhase::Done);
 
     let rows = history_rows(&fixture.store);
-    assert_eq!(rows.len(), 1, "exactly one v2 history row");
+    assert_eq!(rows.len(), 1, "exactly one v3 history row");
     let doc: serde_json::Value = serde_json::from_str(&rows[0].result_json).expect("result json");
-    assert_eq!(doc["schema_version"], 2, "native v2 row: {doc}");
+    assert_eq!(doc["schema_version"], 3, "native v3 row: {doc}");
     assert_eq!(doc["review"]["verdict"], "pass");
     assert_eq!(doc["meta"]["finder_model"], "fake-model");
     // Spec M6: finished_at is stamped at completion, never

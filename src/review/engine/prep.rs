@@ -15,7 +15,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::infra::error::{CaduceusError, CaduceusResult};
 use crate::repo::mirror::BareMirror;
-use crate::review::{Category, ReviewResultV2, ReviewTarget, Severity};
+use crate::review::{Category, ReviewResultV3, ReviewTarget, Severity};
 use crate::worktree::GitRunner;
 
 /// Per-file diff ceiling; a larger diff is skipped whole, never
@@ -491,9 +491,13 @@ pub async fn build_prep(
     })
 }
 
-/// Project a prior `ReviewResultV2` into prompt-context findings,
+/// Project a prior `ReviewResultV3` into prompt-context findings,
 /// capped and with titles truncated for the prompt budget.
-pub fn prior_findings_from(result: &ReviewResultV2) -> Vec<PriorFinding> {
+/// Titles and paths are extended-redacted at projection (B1):
+/// native titles are already clean at minting, but migrated
+/// v1/v2 titles were minted under the pre-extension narrow
+/// set, and this projection egresses to the model gateway.
+pub fn prior_findings_from(result: &ReviewResultV3) -> Vec<PriorFinding> {
     let Some(review) = &result.review else {
         return Vec::new();
     };
@@ -505,8 +509,14 @@ pub fn prior_findings_from(result: &ReviewResultV2) -> Vec<PriorFinding> {
             id: finding.id.clone(),
             severity: finding.severity,
             category: finding.category,
-            title: finding.title.chars().take(160).collect(),
-            path: finding.path.clone(),
+            title: super::static_analysis::redact_all_credential_patterns(&finding.title)
+                .chars()
+                .take(160)
+                .collect(),
+            path: finding
+                .path
+                .as_ref()
+                .map(|p| super::static_analysis::redact_all_credential_patterns(p)),
             line: finding.line,
         })
         .collect()

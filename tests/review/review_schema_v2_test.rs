@@ -4,7 +4,7 @@
 
 use caduceus::infra::error::CaduceusError;
 use caduceus::review::{
-    derive_verdict, finding_fingerprint, migrate_v1_to_v2, parse_review_result,
+    derive_verdict, finding_fingerprint, migrate_v1_to_v2, migrate_v2_to_v3, parse_review_result,
     parse_review_result_any, review_schema_version_supported, validate_review_result_v2, Category,
     Evidence, ExecutionStatus, Finding, FindingV2, RepositoryId, Repro, ReproKind, Review,
     ReviewResult, ReviewResultV2, ReviewV2, RunMeta, Severity, TokenUsage, Verdict, Verification,
@@ -268,10 +268,13 @@ fn derive_verdict_is_pure_severity() {
 
 #[test]
 fn native_v2_round_trips_through_parse_any() {
+    // Canonical shape is v3 since the schema v3 bump: a native
+    // v2 blob validates under the frozen v2 contract, then
+    // migrates forward in memory (blob text untouched).
     let doc = native_v2();
     let json = serde_json::to_string(&doc).expect("serializes");
     let back = parse_review_result_any(&json).expect("parses");
-    assert_eq!(back, doc);
+    assert_eq!(back, migrate_v2_to_v3(doc));
 
     // Missing `legacy` parses as false (its serde default).
     let mut value: serde_json::Value = serde_json::from_str(&json).unwrap();
@@ -291,7 +294,7 @@ fn parse_any_version_dispatch() {
         err,
         CaduceusError::ReviewSchemaVersion {
             found: 99,
-            supported: 2
+            supported: 3
         }
     ));
 
@@ -450,7 +453,7 @@ fn history_branch_validates_v2_and_keeps_other_versions_opaque() {
         "got: {err:?}"
     );
     assert!(
-        format!("{err:?}").contains("not a valid ReviewResultV2"),
+        format!("{err:?}").contains("not a valid ReviewResultV2/V3"),
         "got: {err:?}"
     );
 

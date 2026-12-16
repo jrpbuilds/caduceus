@@ -6,8 +6,8 @@
 //! (`static_analysis`) feed one LLM finder (`finder`, with the
 //! budgeted tool loop in `loop` over `tools`), evidence resolves
 //! against the mirror (`RepoTools`), findings dedupe (`dedupe`),
-//! and the result is a `ReviewResultV2` the finalizer publishes
-//! through the v2 sticky renderer. No verifier, gate, or synthesis
+//! and the result is a `ReviewResultV3` the finalizer publishes
+//! through the canonical v3 sticky renderer. No verifier, gate, or synthesis
 //! model runs in Phase 1 — verdicts are daemon-derived and the
 //! summary is a template.
 
@@ -26,8 +26,8 @@ use crate::infra::config::Config;
 use crate::infra::error::CaduceusResult;
 use crate::llm::client::ChatClient;
 use crate::review::{
-    derive_verdict, validate_review_result_v2, ExecutionStatus, ReviewResultV2, ReviewV2,
-    REVIEW_SCHEMA_VERSION_V2,
+    derive_verdict_v3, is_provisional, validate_review_result_v3, ExecutionStatus, ReviewResultV3,
+    ReviewV3, REVIEW_SCHEMA_VERSION_V3,
 };
 use tokio_util::sync::CancellationToken;
 
@@ -68,13 +68,13 @@ impl std::fmt::Debug for EngineInputs<'_> {
 /// (single call in 1.4; tool loop in 1.5) + static lane, merged
 /// through dedupe, verdict derived daemon-side, summary from
 /// the template. The returned document validates against the
-/// v2 contract or the run is an execution failure.
+/// v3 contract or the run is an execution failure.
 pub async fn run_engine<C: ChatClient>(
     client: &C,
     prep: &PrepBundle,
     tools: &RepoTools,
     inputs: &EngineInputs<'_>,
-) -> CaduceusResult<ReviewResultV2> {
+) -> CaduceusResult<ReviewResultV3> {
     let finder_inputs = finder::FinderInputs {
         voice_cfg: inputs.voice_cfg,
         secret: inputs.secret.clone(),
@@ -100,35 +100,51 @@ pub async fn run_engine<C: ChatClient>(
     let mut merged = outcome.findings();
     merged.extend(static_report.findings);
     let findings = dedupe::dedupe_findings(merged);
-    let verdict = derive_verdict(&findings);
-    let summary = synth::build_summary(
-        prep,
-        &findings,
-        &outcome.drop_histogram(),
-        outcome.degraded.as_deref(),
-    );
+    let verdict = derive_verdict_v3(&findings);
+    let drop_histogram = outcome.drop_histogram();
+    let (usage, counts) = synth::aggregate_usage_and_counts(&outcome.usage_responses);
+    // Machine-readable degraded reason (WA-5 scrub composition);
+    // an all-scrubbed-away note degrades to `None`, never `""`.
+    let degraded_reason = outcome
+        .degraded
+        .as_deref()
+        .map(|note| synth::scrub_blob_field(note, inputs.secret.as_deref()))
+        .filter(|note| !note.is_empty());
+    // The summary carries the same scrubbed note as the wire
+    // `degraded_reason` (M1): the blob summary is a persisted
+    // field under the D7-27 composition, never the raw note.
+    let summary_degraded = degraded_reason.clone();
     let meta = synth::build_meta(
         Some(outcome.model_used),
-        synth::aggregate_usage(&outcome.usage_responses),
+        usage,
+        counts,
+        degraded_reason,
         outcome.tool_calls,
         inputs.started_at,
         // Callers pass `None` to have the run stamped at
         // completion here — never sampled before the run (M6).
         inputs.finished_at.or_else(|| Some(chrono::Utc::now())),
     );
-    let result = ReviewResultV2 {
-        schema_version: REVIEW_SCHEMA_VERSION_V2,
+    let summary = synth::build_summary(
+        prep,
+        &findings,
+        &drop_histogram,
+        summary_degraded.as_deref(),
+        is_provisional(&meta, &findings),
+    );
+    let result = ReviewResultV3 {
+        schema_version: REVIEW_SCHEMA_VERSION_V3,
         status: ExecutionStatus::Success,
-        review: Some(ReviewV2 {
+        review: Some(ReviewV3 {
             verdict,
             summary,
             findings,
         }),
         meta,
     };
-    validate_review_result_v2(&result).map_err(|e| {
+    validate_review_result_v3(&result).map_err(|e| {
         crate::infra::error::CaduceusError::Other(format!(
-            "engine produced an invalid v2 result: {e}"
+            "engine produced an invalid v3 result: {e}"
         ))
     })?;
     Ok(result)

@@ -82,11 +82,11 @@ use crate::github::Client;
 use crate::infra::config::{Config, PublicationMode};
 use crate::infra::error::{CaduceusError, CaduceusResult};
 use crate::review::sticky_comment::{
-    publish, publish_v2, RenderInput, RenderInputV2, StickyOutcome,
+    publish, publish_v3, RenderInput, RenderInputV3, StickyOutcome,
 };
 use crate::review::{
     parse_review_result, parse_review_result_any, PublicationState, RepositoryId, ReviewState,
-    Verdict, MAX_PUBLISH_ERROR_BYTES,
+    Verdict, MAX_PUBLISH_ERROR_BYTES, REVIEW_SCHEMA_VERSION_V2, REVIEW_SCHEMA_VERSION_V3,
 };
 use crate::state::review::ReviewStore;
 
@@ -358,121 +358,124 @@ pub async fn finalize_review(
     let Some(row) = rows.last() else {
         return Ok(FinalizeOutcome::NoState);
     };
-    // Branch on the persisted schema version (peek only): native
-    // v2 rows publish through the v2 renderer; v1 rows keep the
-    // exact legacy v1 path (M12: renderer suites stay pinned
-    // unmodified, no v2->v1 downgrade writer).
+    // Branch on the persisted schema version (peek only): v2/v3
+    // rows publish through the canonical v3 renderer (v2 blobs
+    // migrate in memory inside `parse_review_result_any`); v1
+    // rows keep the exact legacy v1 path (M12: renderer suites
+    // stay pinned unmodified, no v2->v1 downgrade writer).
     let publication_mode = cfg
         .auto_review()
         .map(|ar| ar.publication_mode)
         .unwrap_or(PublicationMode::Update);
-    let (verdict, sticky_result, merge_commit_sha) =
-        if peek_schema_version(&row.result_json) == Some(2) {
-            let result_v2 = parse_review_result_any(&row.result_json)?;
-            let Some(review_v2) = &result_v2.review else {
-                finalize_without_publication(
-                    store,
-                    &mut state,
-                    &row.head_sha,
-                    &row.review_run_id,
-                    PUBLISH_ERROR_NO_PUBLISHABLE_RESULT,
-                    now,
-                )?;
-                return Ok(FinalizeOutcome::NoState);
-            };
-            let verdict = review_v2.verdict;
-            // Claim (CAS vehicle for the generation guard under races).
-            if !claim_for_publication(store, &state)? {
-                return Ok(FinalizeOutcome::SkipConcurrent);
-            }
-            state.publication_state = PublicationState::Publishing;
-            state.publication_attempt_count = state.publication_attempt_count.saturating_add(1);
-            state.next_publish_at = None;
-            emit_publish_started(&repo_full, due.pull_request, &due.head_sha);
-            let pr_state =
-                match poll_pr_merge_status(client, owner, repo_name, due.pull_request).await {
-                    Ok(pr_state) => pr_state,
-                    Err(err) => {
-                        return save_retryable(store, &mut state, due, &err, now);
-                    }
-                };
-            let arm_merge_sha = match &pr_state {
-                MergeStatus::Merged { merge_commit_sha } => Some(merge_commit_sha.clone()),
-                _ => None,
-            };
-            let input_v2 = RenderInputV2 {
-                review: review_v2,
-                meta: Some(&result_v2.meta),
-                reviewed_head_sha: &due.head_sha,
-                current_head_sha: None,
-                review_generation: due.run_generation,
-                publication_mode,
-            };
-            let sticky = publish_v2(
-                client,
-                cfg,
-                owner,
-                repo_name,
-                due.pull_request,
-                &state,
-                &input_v2,
-                pr_state,
-            )
-            .await;
-            (verdict, sticky, arm_merge_sha)
-        } else {
-            let result = parse_review_result(&row.result_json)?;
-            let Some(review) = &result.review else {
-                finalize_without_publication(
-                    store,
-                    &mut state,
-                    &row.head_sha,
-                    &row.review_run_id,
-                    PUBLISH_ERROR_NO_PUBLISHABLE_RESULT,
-                    now,
-                )?;
-                return Ok(FinalizeOutcome::NoState);
-            };
-            let verdict = review.verdict;
-            // Claim (CAS vehicle for the generation guard under races).
-            if !claim_for_publication(store, &state)? {
-                return Ok(FinalizeOutcome::SkipConcurrent);
-            }
-            state.publication_state = PublicationState::Publishing;
-            state.publication_attempt_count = state.publication_attempt_count.saturating_add(1);
-            state.next_publish_at = None;
-            emit_publish_started(&repo_full, due.pull_request, &due.head_sha);
-            let pr_state =
-                match poll_pr_merge_status(client, owner, repo_name, due.pull_request).await {
-                    Ok(pr_state) => pr_state,
-                    Err(err) => {
-                        return save_retryable(store, &mut state, due, &err, now);
-                    }
-                };
-            let arm_merge_sha = match &pr_state {
-                MergeStatus::Merged { merge_commit_sha } => Some(merge_commit_sha.clone()),
-                _ => None,
-            };
-            let input = RenderInput {
-                review,
-                reviewed_head_sha: &due.head_sha,
-                current_head_sha: None,
-                review_generation: due.run_generation,
-                publication_mode,
-            };
-            let sticky = publish(
-                client,
-                cfg,
-                owner,
-                repo_name,
-                due.pull_request,
-                &state,
-                &input,
-                pr_state,
-            )
-            .await;
-            (verdict, sticky, arm_merge_sha)
+    let (verdict, sticky_result, merge_commit_sha) = if matches!(
+        peek_schema_version(&row.result_json),
+        Some(REVIEW_SCHEMA_VERSION_V2) | Some(REVIEW_SCHEMA_VERSION_V3)
+    ) {
+        let result_v3 = parse_review_result_any(&row.result_json)?;
+        let Some(review_v3) = &result_v3.review else {
+            finalize_without_publication(
+                store,
+                &mut state,
+                &row.head_sha,
+                &row.review_run_id,
+                PUBLISH_ERROR_NO_PUBLISHABLE_RESULT,
+                now,
+            )?;
+            return Ok(FinalizeOutcome::NoState);
         };
+        let verdict = review_v3.verdict;
+        // Claim (CAS vehicle for the generation guard under races).
+        if !claim_for_publication(store, &state)? {
+            return Ok(FinalizeOutcome::SkipConcurrent);
+        }
+        state.publication_state = PublicationState::Publishing;
+        state.publication_attempt_count = state.publication_attempt_count.saturating_add(1);
+        state.next_publish_at = None;
+        emit_publish_started(&repo_full, due.pull_request, &due.head_sha);
+        let pr_state = match poll_pr_merge_status(client, owner, repo_name, due.pull_request).await
+        {
+            Ok(pr_state) => pr_state,
+            Err(err) => {
+                return save_retryable(store, &mut state, due, &err, now);
+            }
+        };
+        let arm_merge_sha = match &pr_state {
+            MergeStatus::Merged { merge_commit_sha } => Some(merge_commit_sha.clone()),
+            _ => None,
+        };
+        let input_v3 = RenderInputV3 {
+            review: review_v3,
+            meta: Some(&result_v3.meta),
+            reviewed_head_sha: &due.head_sha,
+            current_head_sha: None,
+            review_generation: due.run_generation,
+            publication_mode,
+        };
+        let sticky = publish_v3(
+            client,
+            cfg,
+            owner,
+            repo_name,
+            due.pull_request,
+            &state,
+            &input_v3,
+            pr_state,
+        )
+        .await;
+        (verdict, sticky, arm_merge_sha)
+    } else {
+        let result = parse_review_result(&row.result_json)?;
+        let Some(review) = &result.review else {
+            finalize_without_publication(
+                store,
+                &mut state,
+                &row.head_sha,
+                &row.review_run_id,
+                PUBLISH_ERROR_NO_PUBLISHABLE_RESULT,
+                now,
+            )?;
+            return Ok(FinalizeOutcome::NoState);
+        };
+        let verdict = review.verdict;
+        // Claim (CAS vehicle for the generation guard under races).
+        if !claim_for_publication(store, &state)? {
+            return Ok(FinalizeOutcome::SkipConcurrent);
+        }
+        state.publication_state = PublicationState::Publishing;
+        state.publication_attempt_count = state.publication_attempt_count.saturating_add(1);
+        state.next_publish_at = None;
+        emit_publish_started(&repo_full, due.pull_request, &due.head_sha);
+        let pr_state = match poll_pr_merge_status(client, owner, repo_name, due.pull_request).await
+        {
+            Ok(pr_state) => pr_state,
+            Err(err) => {
+                return save_retryable(store, &mut state, due, &err, now);
+            }
+        };
+        let arm_merge_sha = match &pr_state {
+            MergeStatus::Merged { merge_commit_sha } => Some(merge_commit_sha.clone()),
+            _ => None,
+        };
+        let input = RenderInput {
+            review,
+            reviewed_head_sha: &due.head_sha,
+            current_head_sha: None,
+            review_generation: due.run_generation,
+            publication_mode,
+        };
+        let sticky = publish(
+            client,
+            cfg,
+            owner,
+            repo_name,
+            due.pull_request,
+            &state,
+            &input,
+            pr_state,
+        )
+        .await;
+        (verdict, sticky, arm_merge_sha)
+    };
     let sticky = match sticky_result {
         Ok(sticky) => sticky,
         Err(err) => {

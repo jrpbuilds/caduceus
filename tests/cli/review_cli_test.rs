@@ -724,3 +724,59 @@ fn show_does_not_mutate_sqlite_store() {
     let snap = store.review_queue_snapshot().unwrap();
     assert_eq!(snap.entries.len(), 3, "entries must survive show");
 }
+
+// ---------------------------------------------------------------------------
+// Schema v3 rows display through the raw v3 arm (T13)
+// ---------------------------------------------------------------------------
+
+fn v3_result_doc() -> String {
+    serde_json::json!({
+        "schema_version": 3,
+        "status": "success",
+        "review": { "verdict": "pass", "summary": "summary-v3", "findings": [] },
+        "meta": {
+            "engine_version": "caduceus-engine-2",
+            "finder_model": "finder-x",
+            "verifier_model": null,
+            "synth_model": null,
+            "usage": null,
+            "tool_calls": 0,
+            "started_at": null,
+            "finished_at": null,
+            "migrated_from_schema_version": null
+        }
+    })
+    .to_string()
+}
+
+#[test]
+fn show_parses_v3_result_doc() {
+    for backend in [Backend::Json, Backend::Sqlite] {
+        let dir = tempdir(&format!("review-show-v3-{backend:?}"));
+        let store = open_store(&dir, backend);
+        seed_completed_run(
+            &store,
+            &repo("Modern", "Repo"),
+            9,
+            &"e".repeat(40),
+            "RUN-V3",
+            Verdict::Fail,
+            v3_result_doc(),
+        );
+        drop(store);
+        let output = run_cli(
+            &dir,
+            backend,
+            &["review", "show", "Modern/Repo", "9", "--json"],
+        );
+        assert_success(&output);
+        let envelope = parse_json(&output);
+        let history = envelope["payload"]["history"].as_array().unwrap();
+        assert_eq!(history.len(), 1);
+        let row = &history[0];
+        assert_eq!(row["status"], "success", "v3 status parsed: {row}");
+        assert_eq!(row["verdict"], "pass", "v3 verdict parsed: {row}");
+        assert_eq!(row["summary"], "summary-v3", "v3 summary parsed: {row}");
+        assert_eq!(row["parse_error"], serde_json::Value::Null);
+    }
+}
