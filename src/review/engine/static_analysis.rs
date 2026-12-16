@@ -294,6 +294,33 @@ fn is_test_path(path: &str) -> bool {
         || base.ends_with("test.php")
 }
 
+/// Path-class guard for merge-conflict markers (D7-7/W2-A5):
+/// markers in docs/test/snapshot paths are usually quoted
+/// examples, so the marker rule downgrades them to Warning
+/// instead of Blocking. Guarded ⟺ test path (SI6) or a docs
+/// path (component `docs`/`doc`/`documentation` or a docs
+/// basename suffix) or a snapshot path (component containing
+/// `snapshot` or `.snap` basename). Mirrors
+/// [`is_test_path`]'s lowercasing/component style.
+fn is_guarded_marker_path(path: &str) -> bool {
+    if is_test_path(path) {
+        return true;
+    }
+    let lower = path.to_lowercase();
+    if lower.split('/').any(|component| {
+        matches!(component, "docs" | "doc" | "documentation") || component.contains("snapshot")
+    }) {
+        return true;
+    }
+    let base = lower.rsplit('/').next().unwrap_or(&lower);
+    base.ends_with(".md")
+        || base.ends_with(".markdown")
+        || base.ends_with(".rst")
+        || base.ends_with(".adoc")
+        || base.ends_with(".txt")
+        || base.ends_with(".snap")
+}
+
 fn severity_rank(severity: Severity) -> u8 {
     match severity {
         Severity::Blocking => 0,
@@ -362,6 +389,13 @@ pub fn run_static(bundle: &PrepBundle) -> StaticReport {
                     && severity == Severity::Warning
                 {
                     severity = Severity::Suggestion;
+                }
+                // Path-class guard (D7-7/W2-A5): merge-conflict
+                // markers in guarded paths downgrade to
+                // Warning; the PEM rule is never guarded.
+                if rule.def.id == "core/merge-conflict-marker" && is_guarded_marker_path(&file.path)
+                {
+                    severity = Severity::Warning;
                 }
                 let proposed_severity = if severity != rule.def.severity {
                     Some(rule.def.severity)
