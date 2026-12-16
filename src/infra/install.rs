@@ -21,6 +21,7 @@
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::infra::error::CaduceusResult;
 
@@ -159,11 +160,22 @@ fn ulid_temp_suffix() -> String {
         .collect()
 }
 
+/// Process-wide count of [`atomic_write_0600_inner`] attempts
+/// (test seam: coalesced-flush pins assert exactly one write per
+/// tick; production code never reads it).
+static ATOMIC_WRITE_0600_CALLS: AtomicU64 = AtomicU64::new(0);
+
+#[doc(hidden)]
+pub fn atomic_write_0600_calls_for_tests() -> u64 {
+    ATOMIC_WRITE_0600_CALLS.load(Ordering::SeqCst)
+}
+
 fn atomic_write_0600_inner(
     path: &Path,
     data: &[u8],
     mut next_suffix: impl FnMut() -> String,
 ) -> CaduceusResult<()> {
+    ATOMIC_WRITE_0600_CALLS.fetch_add(1, Ordering::SeqCst);
     use std::os::unix::fs::OpenOptionsExt;
 
     let dir = path.parent().ok_or_else(|| {

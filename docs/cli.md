@@ -109,6 +109,16 @@ the JSON envelope; they are not probe config faults. Config-load
 failures before the probe starts keep the plain doctor exit `1`,
 also without the envelope.
 
+Ticks consume the same file: the in-process tick seeds each
+configured model's ladder from its persisted row at claim start
+(derivation-keyed, so a rotated API key seeds nothing) and
+persists live downgrades and suspect strikes coalesced — one
+atomic write at claim end, on every exit path after seeding.
+Tick flushes merge field-by-field into the stored rows and never
+prune other origins' rows; strikes are reset only by a fresh
+probe. The strike columns in probe output show the loaded
+pre-probe row's counters.
+
 Check live OCI production readiness and print a human summary or JSON. The
 optional diagnostic canary runs the real executor path against a pinned image;
 skip it with `--skip-canary`, or configure it with `--canary-image` +
