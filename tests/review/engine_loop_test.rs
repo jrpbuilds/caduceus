@@ -12,7 +12,7 @@ use caduceus::review::engine::prep::{build_prep, PrepBundle, PrepInputs};
 use caduceus::review::engine::r#loop::LoopBudgets;
 use caduceus::review::engine::tools::RepoTools;
 use caduceus::review::engine::{run_engine, EngineInputs};
-use caduceus::review::{RepositoryId, ReviewTarget};
+use caduceus::review::{RepositoryId, ReviewTarget, Severity};
 use caduceus::worktree::GitRunner;
 #[path = "../fixtures/mod.rs"]
 mod fixtures;
@@ -224,6 +224,42 @@ fn inputs<'a>(cfg: &'a Config, budgets: LoopBudgets) -> EngineInputs<'a> {
 }
 
 const FINDING_JSON: &str = r#"{"findings":[{"severity":"warning","category":"correctness","confidence":80,"title":"loud print","body":"println in library code","path":"src/main.rs","line":2,"line_end":2,"symbol":null,"evidence":[{"path":"src/main.rs","line_start":2,"line_end":2}],"repro":null,"remediation":null}]}"#;
+
+#[tokio::test]
+async fn tests_blocking_capped_in_tool_loop() {
+    // Slice-1 §3.5 shared-seam proof: the tool-loop path funnels
+    // through the same `resolve_candidates` conversion as
+    // single-shot, so the tests-category cap fires identically.
+    let root = tempdir("loop-tests-cap");
+    let h = harness(&root).await;
+    let prep = prep_for(&h).await;
+    let body = r#"{"findings":[{"severity":"blocking","category":"tests","confidence":70,"title":"missing coverage","body":"untested branch","path":"src/main.rs","line":1,"line_end":1,"symbol":null,"evidence":[{"path":"src/main.rs","line_start":1,"line_end":1}],"repro":null,"remediation":null}]}"#;
+    let client = FakeClient::new(vec![json_response(body)]);
+    let result = run_engine(
+        &client,
+        &prep,
+        &h.tools,
+        &inputs(&h.cfg, LoopBudgets::default()),
+    )
+    .await
+    .expect("engine run");
+    let review = result.review.expect("review");
+    assert_eq!(review.findings.len(), 1, "exactly one converted finding");
+    assert_eq!(
+        review.findings[0].severity,
+        Severity::Warning,
+        "loop path caps tests blocking to warning"
+    );
+    assert_eq!(
+        review.findings[0].proposed_severity,
+        Some(Severity::Blocking),
+        "loop path stamps the finder proposal"
+    );
+    assert_eq!(
+        review.findings[0].confidence, 70,
+        "confidence untouched by cap"
+    );
+}
 
 #[tokio::test]
 async fn tool_round_then_findings_completes_clean() {
