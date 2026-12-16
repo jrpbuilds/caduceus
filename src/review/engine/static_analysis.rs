@@ -150,7 +150,11 @@ fn token_shape_regexes() -> &'static [Regex] {
             r"(?i)\bBearer\s+\S{8,}",
             r"xox[baprs]-[A-Za-z0-9-]{10,}",
             r"eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+",
-            r"\w*(?i:password|passwd|secret|api[_-]?key)\w*=\S{8,}",
+            r"(?i)\w*password\w*=\S{8,}",
+            r"(?i)\w*passwd\w*=\S{8,}",
+            r"(?i)\w*secret\w*=\S{8,}",
+            r"(?i)\w*apikey\w*=\S{8,}",
+            r"(?i)\w*api[_-]key\w*=\S{8,}",
         ]
         .iter()
         .map(|pattern| Regex::new(pattern).expect("token shape pattern must compile"))
