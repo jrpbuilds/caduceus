@@ -245,6 +245,15 @@ fn drop_label(title: &str) -> String {
 /// Bounded label for a decode-dropped item: the item's own
 /// title when it carries a string one (through
 /// [`drop_label`]), else a fixed placeholder.
+///
+/// Note (barkley gen=2): the title is extracted via a lenient
+/// `Value` reparse, which is last-wins for duplicate `title`
+/// keys — the diagnostic label may therefore show the second
+/// title of a duplicate-title item. Diagnostic-only today
+/// (labels reach repair prompts, never persisted state, and
+/// are redacted/bounded regardless); deterministic first-wins
+/// extraction is deferred to the 2.1 capture seam if drop
+/// labels ever persist there.
 fn undecodable_label(raw: &str) -> String {
     let title = serde_json::from_str::<serde_json::Value>(raw)
         .ok()
@@ -285,7 +294,12 @@ pub(crate) fn parse_candidates(content: &str) -> Result<ParsedCandidates, String
     let doc: CandidateDoc = serde_json::from_str(unfenced)
         .map_err(|e| truncate_bytes(&format!("invalid findings JSON: {e}"), 512))?;
     let item_count = doc.findings.len();
-    let mut candidates = Vec::with_capacity(item_count);
+    // Allocation hint only (barkley gen=2): cap preallocation
+    // at the resolution bound — an adversarial 2 MiB reply
+    // can carry ~10^5 tiny items, and hinting the full count
+    // would transiently allocate ~200 MB of Candidate slots
+    // for a reply that is almost certainly all-malformed.
+    let mut candidates = Vec::with_capacity(item_count.min(MAX_CANDIDATES_PRE_RESOLUTION));
     let mut drops = Vec::new();
     // Bounded labelled enumeration (A1 major 1): at most
     // MAX_CANDIDATES_PRE_RESOLUTION malformed items get

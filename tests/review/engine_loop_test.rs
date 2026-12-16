@@ -855,7 +855,13 @@ async fn loop_many_malformed_items_bounded_drops_and_repair_prompt() {
     let root = tempdir("loop-decode-manybad");
     let h = harness(&root).await;
     let prep = prep_for(&h).await;
-    let items = vec!["{}"; 500].join(",");
+    // Distinct titles per item: the label tail (t099) is only
+    // observable if truncation did NOT engage — its absence
+    // below proves the 2048-byte reasons cap cut the join.
+    let items = (0..500)
+        .map(|i| format!("{{\"title\":\"t{i:03}\"}}"))
+        .collect::<Vec<_>>()
+        .join(",");
     let doc = format!("{{\"findings\":[{items}]}}");
     let client = FakeClient::new(vec![json_response(&doc), json_response(&doc)]);
 
@@ -881,12 +887,24 @@ async fn loop_many_malformed_items_bounded_drops_and_repair_prompt() {
         .filter_map(|m| m.content.as_deref())
         .find(|c| c.contains("could not be used"))
         .expect("repair note present");
+    // Contract: reasons truncated to MAX_REPAIR_NOTE_BYTES
+    // (2048) + the fixed repair template around them
+    // (~160 bytes: prefix framing + instruction suffix,
+    // budgeted here at 256 with slack).
     assert!(
-        repair_note.len() <= 4096,
-        "repair prompt bounded (2048-byte reasons cap + template)"
+        repair_note.len() <= 2048 + 256,
+        "repair prompt within the 2048 reasons cap plus template"
     );
     assert!(
         repair_note.contains("(+400 more undecodable candidates)"),
         "aggregate excess label present after the 100-label cap"
+    );
+    assert!(
+        repair_note.contains("invalid_candidate: t000"),
+        "head labels survive truncation"
+    );
+    assert!(
+        !repair_note.contains("t099"),
+        "tail label beyond the truncation point is cut"
     );
 }
