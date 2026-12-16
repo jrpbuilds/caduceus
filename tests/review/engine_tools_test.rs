@@ -76,6 +76,26 @@ fn init_remote(root: &Path) -> (std::path::PathBuf, String, String) {
     std::fs::write(work.join("dir with space/a file.txt"), "world again\n").expect("write spaced");
     std::fs::write(work.join(".env"), "API_KEY=supersecretvalue\n").expect("write env");
     std::fs::write(work.join(".env.example"), "API_KEY=\n").expect("write env example");
+    std::fs::write(
+        work.join("notes.txt"),
+        "example config notes\n\
+         token one sk-1234567890abcdef end\n\
+         token two ghp_1234567890abcdef end\n\
+         token three AKIA1234567890ABCDEF end\n\
+         auth line Bearer abcdefgh12345678 end\n\
+         plain prose line stays visible\n",
+    )
+    .expect("write notes");
+    let bulk: String = (1..=101)
+        .map(|i| {
+            if i == 51 {
+                "bulkline sk-1234567890abcdef\n".to_string()
+            } else {
+                format!("bulkline {i}\n")
+            }
+        })
+        .collect();
+    std::fs::write(work.join("bulk.txt"), bulk).expect("write bulk");
     let head = commit_all(&work, "head");
 
     let remote = root.join("remote.git");
@@ -241,6 +261,68 @@ async fn search_finds_hits_and_never_returns_secret_files() {
         .search("")
         .await
         .expect_err("empty pattern must error");
+}
+
+#[tokio::test]
+async fn search_redacts_token_shapes_in_served_hits() {
+    let root = tempdir("tools-search-redact");
+    let (tools, _base, _head) = setup_tools(&root).await;
+
+    // One fixed-string pattern sweeping three canary shapes at once:
+    // sk-…, ghp_…, and AKIA… all contain "1234567890".
+    let hits = tools.search("1234567890").await.expect("search canaries");
+    assert!(hits.text.contains("notes.txt:"), "text: {}", hits.text);
+    for secret in [
+        "sk-1234567890abcdef",
+        "ghp_1234567890abcdef",
+        "AKIA1234567890ABCDEF",
+    ] {
+        assert!(
+            !hits.text.contains(secret),
+            "canary {secret} leaked:\n{}",
+            hits.text
+        );
+    }
+    assert!(
+        hits.text.contains("«redacted»"),
+        "redaction marker missing:\n{}",
+        hits.text
+    );
+
+    let bearer = tools.search("Bearer").await.expect("search bearer");
+    assert!(
+        !bearer.text.contains("abcdefgh12345678"),
+        "bearer token leaked:\n{}",
+        bearer.text
+    );
+
+    // Ordinary prose survives redaction untouched.
+    let prose = tools.search("plain prose").await.expect("search prose");
+    assert!(
+        prose.text.contains("plain prose line stays visible"),
+        "text: {}",
+        prose.text
+    );
+}
+
+#[tokio::test]
+async fn search_redacts_canary_when_truncated() {
+    let root = tempdir("tools-search-trunc");
+    let (tools, _base, _head) = setup_tools(&root).await;
+
+    // bulk.txt carries 101 matching lines; the cap is 100 hits.
+    let hits = tools.search("bulkline").await.expect("search bulk");
+    assert!(hits.truncated, "expected truncated:\n{}", hits.text);
+    assert!(
+        !hits.text.contains("sk-1234567890abcdef"),
+        "canary leaked under truncation:\n{}",
+        hits.text
+    );
+    assert!(
+        hits.text.contains("«redacted»"),
+        "redaction marker missing:\n{}",
+        hits.text
+    );
 }
 
 #[tokio::test]
