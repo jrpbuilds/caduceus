@@ -272,37 +272,33 @@ async fn search_redacts_token_shapes_in_served_hits() {
     // One fixed-string pattern sweeping three canary shapes at once:
     // sk-…, ghp_…, and AKIA… all contain "1234567890".
     let hits = tools.search("1234567890").await.expect("search canaries");
-    assert!(hits.text.contains("notes.txt:"), "text: {}", hits.text);
+    assert!(
+        hits.text.contains("notes.txt:"),
+        "served hits missing notes.txt"
+    );
     for secret in [
         "sk-1234567890abcdef",
         "ghp_1234567890abcdef",
         "AKIA1234567890ABCDEF",
     ] {
-        assert!(
-            !hits.text.contains(secret),
-            "canary {secret} leaked:\n{}",
-            hits.text
-        );
+        assert!(!hits.text.contains(secret), "canary leaked in served hits");
     }
     assert!(
         hits.text.contains("«redacted»"),
-        "redaction marker missing:\n{}",
-        hits.text
+        "redaction marker missing in served hits"
     );
 
     let bearer = tools.search("Bearer").await.expect("search bearer");
     assert!(
         !bearer.text.contains("abcdefgh12345678"),
-        "bearer token leaked:\n{}",
-        bearer.text
+        "bearer token leaked in served hits"
     );
 
     // Ordinary prose survives redaction untouched.
     let prose = tools.search("plain prose").await.expect("search prose");
     assert!(
         prose.text.contains("plain prose line stays visible"),
-        "text: {}",
-        prose.text
+        "prose line missing from served hits"
     );
 }
 
@@ -313,16 +309,14 @@ async fn search_redacts_canary_when_truncated() {
 
     // bulk.txt carries 101 matching lines; the cap is 100 hits.
     let hits = tools.search("bulkline").await.expect("search bulk");
-    assert!(hits.truncated, "expected truncated:\n{}", hits.text);
+    assert!(hits.truncated, "expected truncated hit set");
     assert!(
         !hits.text.contains("sk-1234567890abcdef"),
-        "canary leaked under truncation:\n{}",
-        hits.text
+        "canary leaked under truncation"
     );
     assert!(
         hits.text.contains("«redacted»"),
-        "redaction marker missing:\n{}",
-        hits.text
+        "redaction marker missing under truncation"
     );
 }
 
@@ -338,13 +332,11 @@ async fn search_redacts_single_line_pem_hits() {
     let hits = tools.search("MIISECRETLINE").await.expect("search pem");
     assert!(
         !hits.text.contains("MIISECRETLINE"),
-        "pem body leaked:\n{}",
-        hits.text
+        "pem body leaked in served hits"
     );
     assert!(
         !hits.text.contains("trailing"),
-        "pem trailing leaked:\n{}",
-        hits.text
+        "pem trailing leaked in served hits"
     );
 }
 

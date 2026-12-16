@@ -380,15 +380,12 @@ fn extended_redactor_strips_pem_body_lines() {
     let out = redact_all_credential_patterns(text);
     assert!(
         !out.contains("MIISECRETLINE"),
-        "single-line body leaked:\n{out}"
+        "single-line PEM body leaked"
     );
-    assert!(
-        !out.contains("trailing"),
-        "post-END trailing leaked:\n{out}"
-    );
+    assert!(!out.contains("trailing"), "post-END trailing leaked");
     assert!(
         out.contains("before") && out.contains("after"),
-        "framing kept:\n{out}"
+        "framing kept"
     );
 
     // Crit.3 ruling condition: escaped-single-line PEM (literal `\n`
@@ -397,46 +394,37 @@ fn extended_redactor_strips_pem_body_lines() {
     // inverts (see fn-doc record); do not weaken the pin to match.
     let text = "before\n-----BEGIN PRIVATE KEY-----\\nMIISECRETLINE\\n-----END PRIVATE KEY-----trailing\nafter";
     let out = redact_all_credential_patterns(text);
-    assert!(
-        !out.contains("MIISECRETLINE"),
-        "escaped body leaked:\n{out}"
-    );
+    assert!(!out.contains("MIISECRETLINE"), "escaped body leaked");
     assert!(
         !out.contains("END PRIVATE KEY"),
-        "escaped END marker leaked:\n{out}"
+        "escaped END marker leaked"
     );
-    assert!(!out.contains("trailing"), "escaped trailing leaked:\n{out}");
+    assert!(!out.contains("trailing"), "escaped trailing leaked");
     assert!(
         out.contains("before") && out.contains("after"),
-        "framing kept:\n{out}"
+        "framing kept"
     );
 
     // Crit.1 × unterminated: BEGIN-line remainder redacts, and the block
     // still fails closed to end-of-text (existing pin's shape, extended).
     let text = "before\n-----BEGIN PRIVATE KEY-----TAILSECRET\nnever-closed body";
     let out = redact_all_credential_patterns(text);
-    assert!(
-        !out.contains("TAILSECRET"),
-        "unterminated remainder leaked:\n{out}"
-    );
+    assert!(!out.contains("TAILSECRET"), "unterminated remainder leaked");
     assert!(
         !out.contains("never-closed body"),
-        "unterminated tail leaked:\n{out}"
+        "unterminated tail leaked"
     );
-    assert!(out.contains("before"), "framing kept:\n{out}");
+    assert!(out.contains("before"), "framing kept");
 
     // Multi-line with post-END trailing: END line keeps its marker, drops
     // the trailing remainder; the following real line survives.
     let text = "before\n-----BEGIN PRIVATE KEY-----\nMIISECRETLINE\n-----END PRIVATE KEY-----trailing\nafter";
     let out = redact_all_credential_patterns(text);
-    assert!(!out.contains("MIISECRETLINE"), "body leaked:\n{out}");
-    assert!(
-        !out.contains("trailing"),
-        "post-END trailing leaked:\n{out}"
-    );
+    assert!(!out.contains("MIISECRETLINE"), "body leaked");
+    assert!(!out.contains("trailing"), "post-END trailing leaked");
     assert!(
         out.contains("before") && out.contains("after"),
-        "framing kept:\n{out}"
+        "framing kept"
     );
 }
 
@@ -492,12 +480,12 @@ fn extended_redactor_unquoted_assignment_guard() {
     let out = redact_all_credential_patterns("cfg api_key=abcdef1234567890 end");
     assert!(
         !out.contains("abcdef1234567890"),
-        "lowercase api_key= leaked:\n{out}"
+        "lowercase api_key= leaked"
     );
     let out = redact_all_credential_patterns("cfg db_password=hunter2longvalue end");
     assert!(
         !out.contains("hunter2longvalue"),
-        "lowercase db_password= leaked:\n{out}"
+        "lowercase db_password= leaked"
     );
     // Quoted but prefixed: assert explicitly (checklist A2.3). The quoted
     // rule's `\b` misses inside DB_PASSWORD; the unquoted arm's `\S{8,}`
@@ -505,14 +493,14 @@ fn extended_redactor_unquoted_assignment_guard() {
     let out = redact_all_credential_patterns("cfg DB_PASSWORD=\"hunter2long\" end");
     assert!(
         !out.contains("hunter2long"),
-        "prefixed quoted DB_PASSWORD leaked:\n{out}"
+        "prefixed quoted DB_PASSWORD leaked"
     );
 
     // Negatives: prose shapes stay unredacted (no-space guard is the
     // separator — colon+spaces and spaced `=` both fall outside it).
     for prose in ["password: correct horse battery", "secret = recipe-idea"] {
         let out = redact_all_credential_patterns(prose);
-        assert!(out.contains(prose), "prose redacted:\n{prose}\n->\n{out}");
+        assert!(out.contains(prose), "prose must stay unredacted");
     }
 
     // Floor (ruling condition (iii)): 7-char value unredacted by design —
@@ -520,7 +508,7 @@ fn extended_redactor_unquoted_assignment_guard() {
     let out = redact_all_credential_patterns("cfg DB_PASSWORD=hunter2 end");
     assert!(
         out.contains("DB_PASSWORD=hunter2"),
-        "7-char floor value must survive by design:\n{out}"
+        "7-char floor value must survive by design"
     );
 
     // FP probes (ruling condition (ii)): keyword+`\w*` over-matches here BY
@@ -529,12 +517,12 @@ fn extended_redactor_unquoted_assignment_guard() {
     let out = redact_all_credential_patterns("cfg secretary=abcdef1234567890 end");
     assert!(
         !out.contains("abcdef1234567890"),
-        "secretary= probe outcome changed — restate in PR body:\n{out}"
+        "secretary= probe outcome changed — restate in PR body"
     );
     let out = redact_all_credential_patterns("cfg passwordless=abcdef1234567890 end");
     assert!(
         !out.contains("abcdef1234567890"),
-        "passwordless= probe outcome changed — restate in PR body:\n{out}"
+        "passwordless= probe outcome changed — restate in PR body"
     );
 }
 
