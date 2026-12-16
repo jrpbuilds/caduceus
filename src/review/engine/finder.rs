@@ -148,7 +148,25 @@ impl std::fmt::Debug for FinderInputs<'_> {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct CandidateDoc {
-    findings: Vec<Candidate>,
+    // Raw items (#507): the root decodes strictly (object with
+    // exactly this array), then each item is decoded into
+    // `Candidate` individually so one malformed candidate
+    // cannot reject the whole document. RawValue preserves
+    // the exact item text, so per-item strictness (unknown
+    // fields, duplicate fields, u8 overflow, enum domains)
+    // is identical to decoding the document in one pass.
+    findings: Vec<Box<serde_json::value::RawValue>>,
+}
+
+/// Result of decoding one finder reply (#507): the candidates
+/// that decoded, the per-item decode failures as counted
+/// `invalid_candidate` drops, and the raw item count (the
+/// "had candidates" signal for repair decisions — malformed
+/// items count as attempted findings).
+pub(crate) struct ParsedCandidates {
+    pub candidates: Vec<Candidate>,
+    pub drops: Vec<CapturedDrop>,
+    pub item_count: usize,
 }
 
 #[derive(Debug, Deserialize)]
@@ -203,9 +221,39 @@ fn repro_kind(kind: &str) -> Option<ReproKind> {
     }
 }
 
+/// Bounded label for a decode-dropped item: the item's own
+/// title when it carries a string one (same truncation as
+/// semantic drops), else a fixed placeholder. Never echoes
+/// the raw item.
+fn undecodable_label(raw: &str) -> String {
+    let title = serde_json::from_str::<serde_json::Value>(raw)
+        .ok()
+        .and_then(|v| {
+            v.get("title")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_string)
+        });
+    match title {
+        Some(t) => {
+            let label = truncate_bytes(t.trim(), 80);
+            if label.is_empty() {
+                "(undecodable candidate)".to_string()
+            } else {
+                label
+            }
+        }
+        None => "(undecodable candidate)".to_string(),
+    }
+}
+
 /// Strip an optional markdown fence, then parse the candidate
-/// document. Errors are short strings safe to feed back.
-pub(crate) fn parse_candidates(content: &str) -> Result<Vec<Candidate>, String> {
+/// document (#507): the root must decode strictly (object
+/// with a `findings` array — root faults still error here and
+/// consume the document-level repair retry as before), but
+/// each array item decodes individually; failures become
+/// counted `invalid_candidate` drops instead of rejecting
+/// the document. Errors are short strings safe to feed back.
+pub(crate) fn parse_candidates(content: &str) -> Result<ParsedCandidates, String> {
     let trimmed = content.trim();
     let unfenced = match trimmed.strip_prefix("```") {
         Some(rest) => {
@@ -216,7 +264,23 @@ pub(crate) fn parse_candidates(content: &str) -> Result<Vec<Candidate>, String> 
     };
     let doc: CandidateDoc = serde_json::from_str(unfenced)
         .map_err(|e| truncate_bytes(&format!("invalid findings JSON: {e}"), 512))?;
-    Ok(doc.findings)
+    let item_count = doc.findings.len();
+    let mut candidates = Vec::with_capacity(item_count);
+    let mut drops = Vec::new();
+    for raw in &doc.findings {
+        match serde_json::from_str::<Candidate>(raw.get()) {
+            Ok(cand) => candidates.push(cand),
+            Err(_) => drops.push(CapturedDrop {
+                reason: DROP_INVALID,
+                label: undecodable_label(raw.get()),
+            }),
+        }
+    }
+    Ok(ParsedCandidates {
+        candidates,
+        drops,
+        item_count,
+    })
 }
 
 const SCHEMA_SECTION: &str = "\n\n## Output schema (trusted)\n\
@@ -759,10 +823,14 @@ pub async fn run_finder_single<C: ChatClient>(
 
         let content = response.content.clone().unwrap_or_default();
         match parse_candidates(&content) {
-            Ok(candidates) => {
-                let kept_empty = candidates.is_empty();
-                let (captures, drops) = resolve_candidates(
-                    candidates,
+            Ok(parsed) => {
+                // #507: per-item decode drops join the semantic
+                // drops; a reply holding only malformed items
+                // counts as "candidates existed" for repair
+                // accounting, exactly like all-semantic-dropped.
+                let kept_empty = parsed.item_count == 0;
+                let (captures, mut drops) = resolve_candidates(
+                    parsed.candidates,
                     tools,
                     inputs.voice_cfg,
                     &changed_paths,
@@ -770,6 +838,9 @@ pub async fn run_finder_single<C: ChatClient>(
                     inputs.deadline,
                 )
                 .await?;
+                let mut all_drops = parsed.drops;
+                all_drops.append(&mut drops);
+                let drops = all_drops;
                 if kept_empty || !captures.is_empty() || attempt == 1 {
                     return Ok(FinderOutcome {
                         captures,

@@ -762,3 +762,85 @@ async fn list_files_non_string_prefix_is_per_call_error() {
         .expect("per-call type error fed back");
     assert!(err_text.contains("list_files"), "{err_text}");
 }
+
+// ---------------------------------------------------------------------------
+// #507: per-candidate decode isolation (tool-loop path)
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn loop_malformed_candidate_drops_without_repair() {
+    // #507: the arranged loop path shares the single-shot
+    // decode: one malformed item drops counted, the valid
+    // finding publishes, zero repair rounds consumed.
+    let root = tempdir("loop-decode-mixed");
+    let h = harness(&root).await;
+    let prep = prep_for(&h).await;
+    let malformed = FINDING_JSON.replace("\"confidence\":80", "\"confidence\":999");
+    let valid_inner = FINDING_JSON
+        .trim_start_matches("{\"findings\":[")
+        .trim_end_matches("]}");
+    let doc = format!("{{\"findings\":[{malformed},{valid_inner}]}}");
+    let client = FakeClient::new(vec![json_response(&doc)]);
+
+    let result = run_engine(
+        &client,
+        &prep,
+        &h.tools,
+        &inputs(&h.cfg, LoopBudgets::default()),
+    )
+    .await
+    .expect("mixed loop doc completes first pass");
+    let review = result.review.expect("review");
+    assert_eq!(review.findings.len(), 1);
+    assert!(
+        review.summary.contains("- invalid_candidate: 1"),
+        "decode drop counted:\n{}",
+        review.summary
+    );
+    assert_eq!(
+        client.requests.lock().expect("lock").len(),
+        1,
+        "zero repair rounds consumed"
+    );
+}
+
+#[tokio::test]
+async fn loop_forced_final_all_malformed_degrades_with_drops() {
+    // #507: forced-final doc with only malformed items degrades
+    // through the incomplete path with drops counted.
+    let root = tempdir("loop-decode-finalbad");
+    let h = harness(&root).await;
+    let prep = prep_for(&h).await;
+    let malformed = FINDING_JSON.replace(
+        "\"remediation\":null}",
+        "\"remediation\":null,\"bogus\":true}",
+    );
+    let inner = malformed
+        .trim_start_matches("{\"findings\":[")
+        .trim_end_matches("]}");
+    let final_doc = format!("{{\"findings\":[{inner},{inner}]}}");
+    let client = FakeClient::new(vec![
+        tool_response("c1", "read_file", r#"{"path":"src/main.rs"}"#),
+        json_response(&final_doc),
+    ]);
+    let budgets = LoopBudgets {
+        max_rounds: 1,
+        ..LoopBudgets::default()
+    };
+    let result = run_engine(&client, &prep, &h.tools, &inputs(&h.cfg, budgets))
+        .await
+        .expect("forced-final all-malformed degrades, never aborts");
+    let review = result.review.expect("review");
+    assert!(review.findings.is_empty());
+    assert!(
+        review.summary.contains("Incomplete review"),
+        "summary: {}",
+        review.summary
+    );
+    assert!(
+        review.summary.contains("- invalid_candidate: 2"),
+        "final-pass decode drops counted:\n{}",
+        review.summary
+    );
+    assert_eq!(result.meta.tool_calls, 1);
+}

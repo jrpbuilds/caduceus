@@ -1740,3 +1740,93 @@ async fn finding_text_with_token_shape_is_redacted_at_minting() {
         "token shape anywhere in persisted doc"
     );
 }
+
+// ---------------------------------------------------------------------------
+// #507: per-candidate decode isolation
+// ---------------------------------------------------------------------------
+
+const VALID_CANDIDATE: &str = r#"{"severity":"blocking","category":"security","confidence":90,"title":"hardcoded secret","body":"a secret in source","path":"src/main.rs","line":2,"line_end":2,"symbol":null,"evidence":[{"path":"src/main.rs","line_start":2,"line_end":2}],"repro":null,"remediation":"use env"}"#;
+
+#[tokio::test]
+async fn malformed_candidates_drop_without_consuming_repair() {
+    // #507: unknown-field and u8-overflow items drop as counted
+    // invalid_candidate on the first pass; the valid item still
+    // publishes and no repair reply is requested.
+    let root = tempdir("slice-decode-mixed");
+    let h = harness(&root, false).await;
+    let prep = prep_for(&h).await;
+    let unknown_field = VALID_CANDIDATE.replace(
+        "\"remediation\":\"use env\"",
+        "\"remediation\":\"use env\",\"bogus\":1",
+    );
+    let overflow = VALID_CANDIDATE.replace("\"confidence\":90", "\"confidence\":999");
+    let doc = format!("{{\"findings\":[{unknown_field},{overflow},{VALID_CANDIDATE}]}}");
+    let client = FakeClient::new(vec![json_response(&doc)]);
+
+    let result = run_engine(&client, &prep, &h.tools, &inputs(&h.cfg))
+        .await
+        .expect("mixed doc completes first pass");
+    let review = result.review.expect("review present");
+    assert_eq!(review.findings.len(), 1);
+    assert!(
+        review.summary.contains("- invalid_candidate: 2"),
+        "decode drops counted:\n{}",
+        review.summary
+    );
+    assert_eq!(
+        client.requests.lock().expect("lock").len(),
+        1,
+        "zero repair calls consumed"
+    );
+}
+
+#[tokio::test]
+async fn all_malformed_candidates_degrade_not_execution_error() {
+    // #507: every item malformed behaves like all-semantic-
+    // dropped (one repair retry, then an Ok degraded outcome),
+    // never an execution error.
+    let root = tempdir("slice-decode-allbad");
+    let h = harness(&root, false).await;
+    let prep = prep_for(&h).await;
+    let bad_enum =
+        VALID_CANDIDATE.replace("\"severity\":\"blocking\"", "\"severity\":\"critical\"");
+    let doc = format!("{{\"findings\":[{bad_enum},{bad_enum}]}}");
+    let client = FakeClient::new(vec![json_response(&doc), json_response(&doc)]);
+
+    let result = run_engine(&client, &prep, &h.tools, &inputs(&h.cfg))
+        .await
+        .expect("all-malformed degrades, never execution-errors");
+    let review = result.review.expect("review present");
+    assert!(review.findings.is_empty());
+    assert!(
+        review.summary.contains("- invalid_candidate: 2"),
+        "all items counted:\n{}",
+        review.summary
+    );
+    assert_eq!(
+        client.requests.lock().expect("lock").len(),
+        2,
+        "one repair retry, then degraded outcome"
+    );
+}
+
+#[tokio::test]
+async fn root_unknown_field_still_fails_after_repair() {
+    // #507: root strictness unchanged — an unknown root field
+    // is a document-level fault, repaired once, then an
+    // execution error exactly as before this change.
+    let root = tempdir("slice-decode-rootbad");
+    let h = harness(&root, false).await;
+    let prep = prep_for(&h).await;
+    let doc = r#"{"findings":[],"bogus":1}"#;
+    let client = FakeClient::new(vec![json_response(doc), json_response(doc)]);
+
+    let err = run_engine(&client, &prep, &h.tools, &inputs(&h.cfg))
+        .await
+        .expect_err("root fault still execution-errors after repair");
+    assert!(
+        format!("{err}").contains("finder decode failed after repair retry"),
+        "got: {err}"
+    );
+    assert_eq!(client.requests.lock().expect("lock").len(), 2);
+}
