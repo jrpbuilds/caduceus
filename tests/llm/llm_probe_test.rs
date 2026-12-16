@@ -1851,6 +1851,31 @@ async fn s5_canary_poison_never_reaches_any_surface() {
     ]);
 }
 
+/// Sets an env var for the scope and restores the prior value
+/// on drop — including panic unwind (A3 m1: a bare `set_var`
+/// would leak the marker into sibling tests sharing the process).
+struct EnvGuard {
+    key: &'static str,
+    prior: Option<String>,
+}
+
+impl EnvGuard {
+    fn set(key: &'static str, value: &str) -> Self {
+        let prior = std::env::var(key).ok();
+        std::env::set_var(key, value);
+        Self { key, prior }
+    }
+}
+
+impl Drop for EnvGuard {
+    fn drop(&mut self) {
+        match &self.prior {
+            Some(value) => std::env::set_var(self.key, value),
+            None => std::env::remove_var(self.key),
+        }
+    }
+}
+
 #[tokio::test]
 async fn s6_probe_request_bodies_are_exact_synthetic_constants() {
     let server = MockServer::start().await;
@@ -1859,7 +1884,7 @@ async fn s6_probe_request_bodies_are_exact_synthetic_constants() {
     // Marker-absence: plant a canary file + env marker reachable
     // in principle; no received body may contain either.
     std::fs::write(dir.path().join("repo-marker.txt"), CANARY).expect("plant marker file");
-    std::env::set_var("CADUCEUS_PROBE_TEST_MARKER", CANARY);
+    let _marker_guard = EnvGuard::set("CADUCEUS_PROBE_TEST_MARKER", CANARY);
     let llm = llm_config(format!("{}/v1", server.uri()));
     let outcome = probe(&llm, dir.path()).await;
     assert_eq!(outcome.exit_code, 0);
@@ -1912,5 +1937,5 @@ async fn s6_probe_request_bodies_are_exact_synthetic_constants() {
         auto["tools"][0]["function"]["parameters"]["required"],
         json!(["answer", "confidence"])
     );
-    std::env::remove_var("CADUCEUS_PROBE_TEST_MARKER");
+    // `_marker_guard` restores the prior env value on drop.
 }
