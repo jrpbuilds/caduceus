@@ -773,7 +773,13 @@ pub enum RubricStratum {
 pub fn rubric_stratum(meta: &RunMetaV3, findings: &[FindingV3]) -> RubricStratum {
     match meta.rubric_version {
         Some(version) => RubricStratum::Version(version),
-        None if findings.iter().any(|f| f.legacy) => RubricStratum::Legacy,
+        // Migrated-v1 witness at run level: a zero-findings v1
+        // run carries no per-finding legacy flag to read.
+        None if meta.migrated_from_schema_version == Some(REVIEW_SCHEMA_VERSION)
+            || findings.iter().any(|f| f.legacy) =>
+        {
+            RubricStratum::Legacy
+        }
         None => RubricStratum::Unstamped,
     }
 }
