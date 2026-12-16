@@ -285,6 +285,41 @@ fn s10_probe_older_merges_max_with_winning_timestamps() {
 
 #[test]
 #[serial_test::serial]
+fn s10_equal_probed_at_merges_max_wins_not_wholesale() {
+    // Equal stamps merge (recorded choice, F2): `merge_tick_flush`
+    // treats stored-newer strictly (`>`), so a probe that re-ran
+    // within the same second the tick loaded at does NOT win
+    // wholesale — live/strike channels merge max-wins over the
+    // stored row, every other field stays stored. Wholesale-on-`>=`
+    // was the rejected alternative; this pin locks the choice.
+    let stored_row = tick_row(1, 0, T1);
+    let stored = stored_loaded(vec![(row_key(ORIGIN, MODEL, "nokey"), stored_row)]);
+
+    let loaded = tick_row(1, 1, T1);
+    let entry = tick_entry(Some(loaded), 2, 1, T2);
+    let merged = merged_row(&stored, &entry).expect("merge produces a row");
+    assert_eq!(
+        merged.live_level, 2,
+        "equal stamps merge: tick live level wins max"
+    );
+    assert_eq!(
+        merged.suspect_strikes, 1,
+        "equal stamps merge: tick strike survives"
+    );
+    assert_eq!(
+        merged.ladder_level, 1,
+        "non-channel fields come from stored"
+    );
+    assert_eq!(merged.probed_at, T1, "stored stamp kept on equal stamps");
+    assert_eq!(
+        merged.source,
+        RowSource::ProbeLive,
+        "live raise over a probe row flips provenance"
+    );
+}
+
+#[test]
+#[serial_test::serial]
 fn merge_equal_strikes_keep_stored_timestamps() {
     let mut stored_row = tick_row(1, 1, T1);
     stored_row.suspect_strikes = 1;
@@ -859,6 +894,54 @@ async fn s01_tick_seeds_from_row_and_sends_downgraded_first() {
     assert_eq!(rows.len(), 1, "exactly one history row");
     assert_eq!(rows[0]["schema_version"], 3, "native v3 history row");
     assert_eq!(rows[0]["review"]["verdict"], "pass");
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn a5_rotated_key_tick_entry_seeds_nothing() {
+    let mut fixture = tick_fixture("tick-s01-rotated").await;
+    // Row exists, but keyed under a rotated-away fingerprint.
+    let origin = normalise_origin(&format!("{}/v1", fixture.server.uri()))
+        .expect("fixture origin normalises");
+    let mut row = tick_row(2, 2, T1);
+    row.origin = origin.clone();
+    let mut file = CapabilitiesFile::empty();
+    let rotated_key = row_key(&origin, MODEL, &key_fingerprint(Some("old-key")));
+    file.rows.insert(rotated_key.clone(), row);
+    save_capabilities(&capabilities_path(&fixture.cfg.state_dir), &file)
+        .expect("seed rotated-key capability row");
+    // Tick runs under a different key: derivation misses.
+    fixture.cfg.llm.api_key = Some("new-key".to_string());
+
+    mount_shape(&fixture.server, is_strict_shape, findings_template()).await;
+    mount_shape(&fixture.server, is_json_object_shape, findings_template()).await;
+    mount_llm_catch_all(&fixture.server, toolcall_template()).await;
+
+    let outcome = run_once(&fixture, "RUN-A5R", &fixture.mid_sha.clone()).await;
+    assert_eq!(outcome, TickOutcome::Processed);
+
+    let bodies = llm_bodies(&fixture.server).await;
+    assert!(!bodies.is_empty(), "engine sent finder requests");
+    assert!(
+        bodies.iter().any(is_strict_shape),
+        "rotated key seeds nothing: strict sends occur at rung 0"
+    );
+
+    // The orphaned row survives the flush content-identical
+    // (tick never prunes), and no row is fabricated under
+    // the current key on a no-bump/no-signal tick.
+    let loaded = load_capabilities(&capabilities_path(&fixture.cfg.state_dir));
+    assert!(
+        loaded.file.rows.contains_key(&rotated_key),
+        "rotated-key row untouched by the tick flush"
+    );
+    assert!(
+        !loaded
+            .file
+            .rows
+            .contains_key(&row_key(&origin, MODEL, &key_fingerprint(Some("new-key")))),
+        "no row fabricated under the current key"
+    );
 }
 
 // ---------------------------------------------------------------------
