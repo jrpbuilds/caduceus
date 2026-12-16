@@ -86,7 +86,8 @@ use crate::review::sticky_comment::{
 };
 use crate::review::{
     parse_review_result, parse_review_result_any, PublicationState, RepositoryId, ReviewState,
-    Verdict, MAX_PUBLISH_ERROR_BYTES, REVIEW_SCHEMA_VERSION_V2, REVIEW_SCHEMA_VERSION_V3,
+    Verdict, MAX_PUBLISH_ERROR_BYTES, REVIEW_SCHEMA_VERSION, REVIEW_SCHEMA_VERSION_V2,
+    REVIEW_SCHEMA_VERSION_V3,
 };
 use crate::state::review::ReviewStore;
 
@@ -358,18 +359,23 @@ pub async fn finalize_review(
     let Some(row) = rows.last() else {
         return Ok(FinalizeOutcome::NoState);
     };
-    // Branch on the persisted schema version (peek only): v2/v3
-    // rows publish through the canonical v3 renderer (v2 blobs
-    // migrate in memory inside `parse_review_result_any`); v1
-    // rows keep the exact legacy v1 path (M12: renderer suites
-    // stay pinned unmodified, no v2->v1 downgrade writer).
+    // Branch on the persisted schema version (peek only): v1/v2/v3
+    // rows publish through the canonical v3 renderer (v1/v2 blobs
+    // migrate in memory inside `parse_review_result_any`); there is
+    // no v1->v2 downgrade writer, and the M12 suites pin the v1
+    // *renderer* itself. The v1 `publish`/`render_sticky_comment`
+    // path is retained for Phase-6/M12 with no production caller —
+    // do not route due rows there; the canonical path is
+    // `publish_v3` via `parse_review_result_any`.
     let publication_mode = cfg
         .auto_review()
         .map(|ar| ar.publication_mode)
         .unwrap_or(PublicationMode::Update);
     let (verdict, sticky_result, merge_commit_sha) = if matches!(
         peek_schema_version(&row.result_json),
-        Some(REVIEW_SCHEMA_VERSION_V2) | Some(REVIEW_SCHEMA_VERSION_V3)
+        Some(REVIEW_SCHEMA_VERSION)
+            | Some(REVIEW_SCHEMA_VERSION_V2)
+            | Some(REVIEW_SCHEMA_VERSION_V3)
     ) {
         let result_v3 = parse_review_result_any(&row.result_json)?;
         let Some(review_v3) = &result_v3.review else {

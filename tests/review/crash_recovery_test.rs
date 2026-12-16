@@ -31,11 +31,11 @@
 use caduceus::config::{Config, PublicationMode};
 use caduceus::github::{Client, HttpCache};
 use caduceus::review::sticky_comment::{
-    marker_for_generation, render_sticky_comment, RenderInput, REVIEW_MARKER,
+    marker_for_generation, render_sticky_comment_v3, RenderInputV3, REVIEW_MARKER,
 };
 use caduceus::review::{
-    finalize_review, ExecutionStatus, FinalizeOutcome, PublicationState, RepositoryId, Review,
-    ReviewResult, ReviewState, ReviewTarget, Verdict, REVIEW_SCHEMA_VERSION,
+    finalize_review, parse_review_result_any, ExecutionStatus, FinalizeOutcome, PublicationState,
+    RepositoryId, Review, ReviewResult, ReviewState, ReviewTarget, Verdict, REVIEW_SCHEMA_VERSION,
 };
 use caduceus::state::review::{
     review_claim_digest, review_queue_key, ReviewClaimFileBody, ReviewHistoryRow, ReviewPhase,
@@ -215,8 +215,15 @@ async fn restart_mid_publish_emits_no_duplicate_comment_and_reaches_published() 
     // crashed run but the id was never persisted. The marker search
     // finds it and publish adopts it (byte-identical → Unchanged → no
     // duplicate create, no PATCH).
-    let rendered = render_sticky_comment(&RenderInput {
-        review: &sample_review(),
+    // The seeded v1 row now publishes through the canonical v3
+    // renderer via in-memory migration (#517); the adoption
+    // byte-compare target is that migrated body.
+    let migrated =
+        parse_review_result_any(&result_json(Some(sample_review()))).expect("sample migrates");
+    let migrated_review = migrated.review.expect("sample review present");
+    let rendered = render_sticky_comment_v3(&RenderInputV3 {
+        review: &migrated_review,
+        meta: Some(&migrated.meta),
         reviewed_head_sha: SHA,
         current_head_sha: None,
         review_generation: 1,
