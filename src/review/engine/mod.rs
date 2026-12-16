@@ -11,6 +11,7 @@
 //! model runs in Phase 1 — verdicts are daemon-derived and the
 //! summary is a template.
 
+pub mod capture;
 pub mod dedupe;
 pub mod finder;
 pub mod r#loop;

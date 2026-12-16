@@ -15,6 +15,7 @@ use std::path::Path;
 use std::time::SystemTime;
 
 use crate::infra::error::CaduceusResult;
+use crate::review::engine::capture::CAPTURE_DIR_NAME;
 use crate::state::oci_run::OciRunState;
 
 /// Prune backup and corruption-archive files older than
@@ -141,14 +142,13 @@ pub fn prune_run_artifacts(state_dir: &Path, retention_days: u64) -> CaduceusRes
         return Ok(0);
     };
 
-    let runs_dir = state_dir.join("runs");
-    let Ok(entries) = fs::read_dir(&runs_dir) else {
-        return Ok(0);
-    };
-
     let mut pruned = 0u64;
 
-    for entry in entries.flatten() {
+    let runs_dir = state_dir.join("runs");
+    let entries = fs::read_dir(&runs_dir)
+        .map(|d| d.flatten().collect::<Vec<_>>())
+        .unwrap_or_default();
+    for entry in entries {
         let path = entry.path();
         // `entry.file_type()` stats the link itself (no follow):
         // a symlinked artifact is never removed, matching the
@@ -191,6 +191,41 @@ pub fn prune_run_artifacts(state_dir: &Path, retention_days: u64) -> CaduceusRes
         if modified < cutoff {
             let _ = fs::remove_file(&path);
             pruned += 1;
+        }
+    }
+
+    // Capture records (2.1 Step F): same window and
+    // freshness floor, regular `run-<ulid>.json` files only —
+    // symlinks and directories are never followed or removed.
+    let capture_dir = state_dir.join(CAPTURE_DIR_NAME);
+    if let Ok(entries) = fs::read_dir(&capture_dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(file_type) = entry.file_type() else {
+                continue;
+            };
+            if !file_type.is_file() {
+                continue;
+            }
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if !name.starts_with("run-") || !name.ends_with(".json") {
+                continue;
+            }
+            let Ok(meta) = fs::metadata(&path) else {
+                continue;
+            };
+            let Ok(modified) = meta.modified() else {
+                continue;
+            };
+            if modified >= fresh_floor {
+                continue;
+            }
+            if modified < cutoff {
+                let _ = fs::remove_file(&path);
+                pruned += 1;
+            }
         }
     }
 

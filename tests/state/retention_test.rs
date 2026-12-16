@@ -506,3 +506,30 @@ fn oci_sweep_ignores_files_and_symlinks() {
 
     let _ = fs::remove_dir_all(&d);
 }
+
+/// H5 · Capture retention is a registration: aged
+/// `run-<ulid>.json` captures under `capture/` prune with
+/// the same window and freshness floor as run artifacts;
+/// fresh captures and non-capture files stay.
+#[test]
+fn prune_removes_aged_capture_records() {
+    let d = dir();
+    let capture_dir = d.join("capture");
+    fs::create_dir_all(&capture_dir).expect("capture dir");
+    let aged = capture_dir.join("run-01AGED.json");
+    fs::write(&aged, b"{}").expect("plant aged capture");
+    set_mtime(&aged, days_ago(31));
+    let fresh = capture_dir.join("run-01FRESH.json");
+    fs::write(&fresh, b"{}").expect("plant fresh capture");
+    let other = capture_dir.join("notes.txt");
+    fs::write(&other, b"{}").expect("plant non-capture file");
+    set_mtime(&other, days_ago(31));
+
+    let count = prune_run_artifacts(&d, 30).expect("prune");
+    assert_eq!(count, 1, "only the aged capture prunes");
+    assert!(!aged.exists(), "aged capture removed");
+    assert!(fresh.exists(), "fresh capture retained");
+    assert!(other.exists(), "non-capture files untouched");
+
+    let _ = fs::remove_dir_all(&d);
+}
