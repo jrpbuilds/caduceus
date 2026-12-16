@@ -766,6 +766,17 @@ async fn p09d_oci_engine_is_config_fault() {
     assert!(!capabilities_path(dir.path()).exists());
 }
 
+#[tokio::test]
+async fn p09e_bad_scheme_base_url_is_config_fault() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let llm = llm_config("ftp://127.0.0.1:9/v1".to_string());
+    let outcome = probe(&llm, dir.path()).await;
+    assert_eq!(outcome.exit_code, 2);
+    assert_eq!(outcome.report.diagnostic.as_deref(), Some("config_fault"));
+    assert!(!capabilities_path(dir.path()).exists());
+    assert_key_absent(&[outcome.report.to_json().to_string()]);
+}
+
 // ---------------------------------------------------------------------
 // P-10 clap surface (binary spawn: Cli lives in the binary crate)
 // ---------------------------------------------------------------------
@@ -809,6 +820,34 @@ fn p10_clap_conflicts_exit2() {
         stdout.contains("n_a_thinking"),
         "clap value spelling is n_a_thinking"
     );
+}
+
+#[test]
+fn binary_probe_without_in_process_engine_is_exit2() {
+    // Binary-spawn half of P-09d: the CLI extraction is
+    // Some(InProcess)-only, so a config with no in-process engine
+    // selection probes nothing and exits 2 with config_fault.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let config_path = dir.path().join("probe.yaml");
+    std::fs::write(
+        &config_path,
+        "watched_repos: []\nworker_command: [\"/bin/true\"]\nreduced_containment_acknowledged: true\n",
+    )
+    .expect("write minimal config");
+    let out = Command::new(env!("CARGO_BIN_EXE_caduceus"))
+        .args(["doctor", "--llm-probe", "--json"])
+        .env("CADUCEUS_CONFIG", &config_path)
+        .env("CADUCEUS_LLM_MODEL", "test-model")
+        .env("CADUCEUS_LLM_BASE_URL", "http://127.0.0.1:9/v1")
+        .env_remove("CADUCEUS_LLM_API_KEY")
+        .env_remove("HERMES_HOME")
+        .output()
+        .expect("doctor spawns");
+    assert_eq!(out.status.code(), Some(2), "probe config fault exits 2");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let doc: Value = serde_json::from_str(&stdout).expect("probe JSON envelope on stdout");
+    assert_eq!(doc["diagnostic"], json!("config_fault"));
+    assert_eq!(doc["models"], json!([]), "no models probed on config fault");
 }
 
 // ---------------------------------------------------------------------
@@ -1539,6 +1578,62 @@ async fn s8_strikes_zeroed_by_probe_exit_unchanged_displayed() {
 }
 
 // ---------------------------------------------------------------------
+// S4 timestamp shape: non-RFC3339 row timestamps drop whole
+// ---------------------------------------------------------------------
+
+#[tokio::test]
+async fn s4_non_rfc3339_timestamp_rows_drop_whole() {
+    let poison = format!("{CANARY}\nnot-a-timestamp");
+    for field in 0..4 {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let llm = llm_config("http://127.0.0.1:9/v1".to_string());
+        let origin = normalise_origin("http://127.0.0.1:9/v1").expect("origin normalises");
+        let mut row = fabricate_row(&origin, "test-model");
+        match field {
+            0 => row.probed_at = poison.clone(),
+            1 => row.live_bumped_at = Some(poison.clone()),
+            2 => row.suspect_first_at = Some(poison.clone()),
+            _ => row.suspect_last_at = Some(poison.clone()),
+        }
+        let mut file = CapabilitiesFile::empty();
+        file.rows.insert(row_key_for(&llm, "test-model"), row);
+        save_capabilities(&capabilities_path(dir.path()), &file).expect("seed poisoned file");
+        let loaded = load_capabilities(&capabilities_path(dir.path()));
+        assert_eq!(
+            loaded.file.rows.len(),
+            0,
+            "non-RFC3339 timestamp row dropped whole"
+        );
+        assert_eq!(loaded.dropped_rows, 1, "poisoned row counted as dropped");
+    }
+
+    // Surface half: a poisoned incumbent never reaches probe
+    // output — the row drops at load and the fresh probe writes
+    // a clean row.
+    let server = MockServer::start().await;
+    mount_passing_gateway(&server, true).await;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let llm = llm_config(format!("{}/v1", server.uri()));
+    let origin = normalise_origin(&format!("{}/v1", server.uri())).expect("origin normalises");
+    let mut row = fabricate_row(&origin, "test-model");
+    row.suspect_first_at = Some(poison.clone());
+    let mut file = CapabilitiesFile::empty();
+    file.rows.insert(row_key_for(&llm, "test-model"), row);
+    save_capabilities(&capabilities_path(dir.path()), &file).expect("seed poisoned file");
+    let outcome = probe(&llm, dir.path()).await;
+    assert_eq!(outcome.exit_code, 0);
+    let file_bytes =
+        String::from_utf8_lossy(&std::fs::read(capabilities_path(dir.path())).expect("row file"))
+            .into_owned();
+    assert_canary_absent(&[
+        outcome.report.render_human(),
+        outcome.report.to_json().to_string(),
+        outcome.report.warnings.join("\n"),
+        file_bytes,
+    ]);
+}
+
+// ---------------------------------------------------------------------
 // S9 persist failure after successful sends: never exit 0
 // ---------------------------------------------------------------------
 
@@ -1628,9 +1723,124 @@ async fn deposit_without_probed_row_fabricates_nothing() {
     let llm = llm_config(format!("http://127.0.0.1:{port}/v1"));
     let outcome = probe_with_thinking(&llm, dir.path(), Some(ThinkingClass::Safe)).await;
     assert_eq!(outcome.exit_code, 1);
+    assert_eq!(
+        outcome.report.diagnostic.as_deref(),
+        Some("llm_unavailable"),
+        "unreachable deposit keeps the transport diagnostic"
+    );
+    assert!(
+        outcome
+            .report
+            .warnings
+            .iter()
+            .any(|warning| warning == "no probed row available for thinking deposit"),
+        "skipped deposit is warned"
+    );
     assert!(
         !capabilities_path(dir.path()).exists(),
         "deposit never fabricates a probed row"
+    );
+}
+
+#[tokio::test]
+async fn deposit_config_origin_inherits_exit2_with_skip_warning() {
+    // Counterexample pin: a config-origin no-row keeps exit 2 +
+    // config_fault under a deposit request — the deposit flag
+    // never downgrades the originating exit.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let llm = llm_config("http://127.0.0.1:9/v1".to_string());
+    let outcome = run_probe(
+        &llm,
+        false,
+        dir.path(),
+        Some(ThinkingClass::Safe),
+        Duration::ZERO,
+    )
+    .await;
+    assert_eq!(outcome.exit_code, 2);
+    assert_eq!(outcome.report.diagnostic.as_deref(), Some("config_fault"));
+    assert!(
+        outcome
+            .report
+            .warnings
+            .iter()
+            .any(|warning| warning == "no probed row available for thinking deposit"),
+        "skipped deposit is warned on the config path"
+    );
+    assert!(!capabilities_path(dir.path()).exists());
+}
+
+#[tokio::test]
+async fn deposit_class_never_alters_exit() {
+    let server = MockServer::start().await;
+    mount_passing_gateway(&server, true).await;
+    for class in [
+        ThinkingClass::Safe,
+        ThinkingClass::NeedsPreservation,
+        ThinkingClass::SilentOff,
+        ThinkingClass::Incompatible,
+        ThinkingClass::NaThinking,
+    ] {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let llm = llm_config(format!("{}/v1", server.uri()));
+        let outcome = probe_with_thinking(&llm, dir.path(), Some(class)).await;
+        assert_eq!(outcome.exit_code, 0, "deposit class never alters exit");
+        assert_eq!(
+            outcome.report.diagnostic, None,
+            "deposit class never alters diagnostic"
+        );
+        assert!(
+            !outcome
+                .report
+                .warnings
+                .iter()
+                .any(|warning| warning == "no probed row available for thinking deposit"),
+            "deposited model carries no skip warning"
+        );
+        let row = load_row(dir.path(), &llm, "test-model");
+        assert_eq!(row.thinking, class, "class recorded as deposited");
+        assert_eq!(outcome.report.models[0].thinking, class);
+    }
+}
+
+fn is_verifier_model(body: &Value) -> bool {
+    body["model"] == json!("verifier-model")
+}
+
+#[tokio::test]
+async fn deposit_partial_skip_warns_and_deposits_present_model() {
+    let server = MockServer::start().await;
+    // Verifier model is refused with 401 on every send; the
+    // primary model probes cleanly against the passing shapes.
+    mount_shape(&server, is_verifier_model, status_template(401)).await;
+    mount_passing_gateway(&server, true).await;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut llm = llm_config(format!("{}/v1", server.uri()));
+    llm.verifier_model = Some("verifier-model".to_string());
+    let outcome = probe_with_thinking(&llm, dir.path(), Some(ThinkingClass::Safe)).await;
+    assert_eq!(outcome.exit_code, 1);
+    assert_eq!(
+        outcome.report.diagnostic.as_deref(),
+        Some("llm_unavailable"),
+        "skipped verifier keeps the transport diagnostic"
+    );
+    assert!(
+        outcome
+            .report
+            .warnings
+            .iter()
+            .any(|warning| warning == "no probed row available for thinking deposit"),
+        "partial skip is warned"
+    );
+    let row = load_row(dir.path(), &llm, "test-model");
+    assert_eq!(row.thinking, ThinkingClass::Safe, "present model deposited");
+    let loaded = load_capabilities(&capabilities_path(dir.path()));
+    assert!(
+        !loaded
+            .file
+            .rows
+            .contains_key(&row_key_for(&llm, "verifier-model")),
+        "refused model wrote no row"
     );
 }
 
@@ -1927,6 +2137,56 @@ async fn s5_canary_poison_never_reaches_any_surface() {
         outcome.report.render_human(),
         outcome.report.to_json().to_string(),
         outcome.report.warnings.join("\n"),
+    ]);
+
+    // Cell 4: string/canary-typed usage alongside valid content —
+    // tolerant extraction reports usage absent and the tiers
+    // still pass on content.
+    let server = MockServer::start().await;
+    let poison_usage = json!({
+        "prompt_tokens": CANARY,
+        "completion_tokens": "7",
+        "total_tokens": "eighteen"
+    });
+    let mut strict_body = completion_body(VALID_TINY, false, false);
+    strict_body["usage"] = poison_usage.clone();
+    mount_shape(
+        &server,
+        is_strict_shape,
+        ResponseTemplate::new(200).set_body_json(strict_body),
+    )
+    .await;
+    let mut auto_body = completion_body("", true, false);
+    auto_body["usage"] = poison_usage.clone();
+    mount_shape(
+        &server,
+        is_auto_tools,
+        ResponseTemplate::new(200).set_body_json(auto_body),
+    )
+    .await;
+    let mut effort_body = completion_body("ok", false, false);
+    effort_body["usage"] = poison_usage;
+    mount_shape(
+        &server,
+        has_effort,
+        ResponseTemplate::new(200).set_body_json(effort_body),
+    )
+    .await;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let llm = llm_config(format!("{}/v1", server.uri()));
+    let outcome = probe(&llm, dir.path()).await;
+    assert_eq!(outcome.exit_code, 0);
+    let row = load_row(dir.path(), &llm, "test-model");
+    assert_eq!(row.structured.strict, TierVerdict::Pass);
+    assert_eq!(row.usage_shape, UsageShape::Absent);
+    let file_bytes =
+        String::from_utf8_lossy(&std::fs::read(capabilities_path(dir.path())).expect("row file"))
+            .into_owned();
+    assert_canary_absent(&[
+        outcome.report.render_human(),
+        outcome.report.to_json().to_string(),
+        outcome.report.warnings.join("\n"),
+        file_bytes,
     ]);
 }
 

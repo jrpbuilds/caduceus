@@ -180,6 +180,13 @@ impl CapabilityRow {
         self.ladder_level <= 3
             && self.live_level <= 3
             && self.suspect_strikes <= 2
+            && rfc3339_shape_ok(&self.probed_at)
+            && self.live_bumped_at.as_deref().is_none_or(rfc3339_shape_ok)
+            && self
+                .suspect_first_at
+                .as_deref()
+                .is_none_or(rfc3339_shape_ok)
+            && self.suspect_last_at.as_deref().is_none_or(rfc3339_shape_ok)
             && normalise_origin(&self.origin).as_deref() == Some(self.origin.as_str())
             && self
                 .dropped_params
@@ -303,6 +310,13 @@ pub fn display_origin(origin: &str) -> String {
         }
         Err(_) => "<invalid origin>".to_string(),
     }
+}
+
+/// RFC3339 shape gate for row timestamps: a row whose timestamps
+/// do not parse drops whole at load, so a hand-edited timestamp
+/// string can never reach a display surface verbatim.
+fn rfc3339_shape_ok(value: &str) -> bool {
+    chrono::DateTime::parse_from_rfc3339(value).is_ok()
 }
 
 /// Allowlist shape for persisted `dropped_params` entries:

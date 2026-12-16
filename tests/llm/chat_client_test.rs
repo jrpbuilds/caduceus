@@ -122,6 +122,52 @@ async fn success_parses_content_usage_and_sends_safe_request_shape() {
 }
 
 #[tokio::test]
+async fn string_typed_usage_is_tolerated_as_absent() {
+    // Garbage/string usage beside valid content parses fine:
+    // no numeric field anywhere yields usage None.
+    let server = MockServer::start().await;
+    let mut body = success_body("still valid content");
+    body["usage"] = json!({
+        "prompt_tokens": "eleven",
+        "completion_tokens": "seven",
+        "total_tokens": "eighteen"
+    });
+    mount_completion(&server, ResponseTemplate::new(200).set_body_json(body)).await;
+    let client = client_for(&server);
+    let response = client
+        .complete(
+            ChatRequest::new("test-model", vec![ChatMessage::user("hi")]),
+            None,
+        )
+        .await
+        .expect("complete succeeds despite string usage");
+    assert_eq!(response.content.as_deref(), Some("still valid content"));
+    assert_eq!(response.usage, None, "no numeric usage field counts");
+
+    // Mixed usage keeps only the numeric fields.
+    let server = MockServer::start().await;
+    let mut body = success_body("mixed usage content");
+    body["usage"] = json!({
+        "prompt_tokens": 11,
+        "completion_tokens": "seven",
+        "total_tokens": 18
+    });
+    mount_completion(&server, ResponseTemplate::new(200).set_body_json(body)).await;
+    let client = client_for(&server);
+    let response = client
+        .complete(
+            ChatRequest::new("test-model", vec![ChatMessage::user("hi")]),
+            None,
+        )
+        .await
+        .expect("complete succeeds with mixed usage");
+    let usage = response.usage.expect("numeric fields present");
+    assert_eq!(usage.prompt_tokens, Some(11));
+    assert_eq!(usage.completion_tokens, None, "string field does not count");
+    assert_eq!(usage.total_tokens, Some(18));
+}
+
+#[tokio::test]
 async fn tool_calls_accumulate_by_id_in_first_seen_order() {
     let server = MockServer::start().await;
     mount_completion(

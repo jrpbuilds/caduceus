@@ -728,6 +728,9 @@ pub async fn run_probe(
         || llm.base_url.as_deref().and_then(normalise_origin).is_none()
         || ReqwestChatClient::new(llm, PROBE_TIMEOUT).is_err();
     if config_fault {
+        if record_thinking.is_some() {
+            warnings.push("no probed row available for thinking deposit".to_string());
+        }
         return ProbeOutcome {
             report: ProbeReport {
                 diagnostic: Some("config_fault".to_string()),
@@ -808,22 +811,25 @@ pub async fn run_probe(
     // and never fabricates provenance for a model without a row.
     if let Some(class) = record_thinking {
         let mut deposited = false;
+        let mut skipped_any = false;
         for run in &runs {
+            let mut run_deposited = false;
             if run.row.is_some() {
                 if let Some(key) = &run.key {
                     if let Some(row) = file.rows.get_mut(key) {
                         row.thinking = class;
-                        deposited = true;
+                        run_deposited = true;
                     }
                 }
             }
+            deposited |= run_deposited;
+            skipped_any |= !run_deposited;
         }
-        if deposited {
-            if loaded.unknown_schema || save_capabilities(&path, &file).is_err() {
-                record_write_failed = true;
-                warnings.push("failed to persist thinking deposit".to_string());
-            }
-        } else if any_row {
+        if deposited && (loaded.unknown_schema || save_capabilities(&path, &file).is_err()) {
+            record_write_failed = true;
+            warnings.push("failed to persist thinking deposit".to_string());
+        }
+        if skipped_any {
             warnings.push("no probed row available for thinking deposit".to_string());
         }
     }

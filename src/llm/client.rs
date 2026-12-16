@@ -561,7 +561,7 @@ struct WireResponse {
     model: String,
     choices: Vec<WireChoice>,
     #[serde(default)]
-    usage: Option<WireUsage>,
+    usage: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -581,14 +581,26 @@ struct WireMessage {
     extra: serde_json::Map<String, serde_json::Value>,
 }
 
-#[derive(Debug, Deserialize)]
-struct WireUsage {
-    #[serde(default)]
-    prompt_tokens: Option<u64>,
-    #[serde(default)]
-    completion_tokens: Option<u64>,
-    #[serde(default)]
-    total_tokens: Option<u64>,
+/// Tolerant usage extraction (usage is advisory only): some
+/// gateways emit string-typed or otherwise garbage usage
+/// alongside valid content. Only JSON-number fields count; a
+/// usage value with no numeric field yields `None` (reported as
+/// absent downstream), never a parse failure of the whole
+/// response.
+fn extract_usage(value: &serde_json::Value) -> Option<TokenUsage> {
+    let object = value.as_object()?;
+    let numeric = |field: &str| object.get(field).and_then(serde_json::Value::as_u64);
+    let prompt_tokens = numeric("prompt_tokens");
+    let completion_tokens = numeric("completion_tokens");
+    let total_tokens = numeric("total_tokens");
+    if prompt_tokens.is_none() && completion_tokens.is_none() && total_tokens.is_none() {
+        return None;
+    }
+    Some(TokenUsage {
+        prompt_tokens,
+        completion_tokens,
+        total_tokens,
+    })
 }
 
 fn parse_wire_response(bytes: &[u8], secret: Option<&str>) -> Result<ChatResponse, String> {
@@ -614,11 +626,7 @@ fn parse_wire_response(bytes: &[u8], secret: Option<&str>) -> Result<ChatRespons
     Ok(ChatResponse {
         content: choice.message.content,
         tool_calls,
-        usage: wire.usage.map(|usage| TokenUsage {
-            prompt_tokens: usage.prompt_tokens,
-            completion_tokens: usage.completion_tokens,
-            total_tokens: usage.total_tokens,
-        }),
+        usage: wire.usage.as_ref().and_then(extract_usage),
         model: wire.model,
         finish_reason: choice.finish_reason,
         raw_message: if choice.message.extra.is_empty() {

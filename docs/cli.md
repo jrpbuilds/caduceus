@@ -105,7 +105,9 @@ fingerprint); re-run the probe after rotation. Probe exit codes:
 | `2` | In-probe config fault: missing model or base URL, blank/invalid base URL (userinfo/query/fragment, bad scheme), or engine not in-process. Zero sends are made | No |
 
 Clap usage errors (unknown flags or values) also exit `2`, without
-the JSON envelope; they are not probe config faults.
+the JSON envelope; they are not probe config faults. Config-load
+failures before the probe starts keep the plain doctor exit `1`,
+also without the envelope.
 
 Check live OCI production readiness and print a human summary or JSON. The
 optional diagnostic canary runs the real executor path against a pinned image;
