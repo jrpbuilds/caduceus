@@ -22,13 +22,13 @@ use caduceus::review::finalize::{
     EVENT_PUBLISHED, EVENT_PUBLISH_FAILED_RETRYABLE, EVENT_PUBLISH_STARTED,
 };
 use caduceus::review::sticky_comment::{
-    marker_for_generation, render_sticky_comment, RenderInput, REVIEW_MARKER,
+    marker_for_generation, render_sticky_comment_v3, RenderInputV3, REVIEW_MARKER,
 };
 use caduceus::review::{
-    backoff_delay, claim_for_publication, finalize_review, DueFinalization, ExecutionStatus,
-    FinalizeOutcome, PublicationState, RepositoryId, Review, ReviewResult, ReviewResultV2,
-    ReviewState, ReviewTarget, ReviewV2, RunMeta, Verdict, REVIEW_SCHEMA_VERSION,
-    REVIEW_SCHEMA_VERSION_V2,
+    backoff_delay, claim_for_publication, finalize_review, parse_review_result_any,
+    DueFinalization, ExecutionStatus, FinalizeOutcome, Finding, PublicationState, RepositoryId,
+    Review, ReviewResult, ReviewResultV2, ReviewState, ReviewTarget, ReviewV2, RunMeta, Severity,
+    Verdict, REVIEW_SCHEMA_VERSION, REVIEW_SCHEMA_VERSION_V2,
 };
 use caduceus::state::review::{ReviewHistoryRow, ReviewStore};
 use chrono::{DateTime, TimeZone, Utc};
@@ -143,10 +143,17 @@ fn now() -> DateTime<Utc> {
 }
 
 /// The exact rendered body the finalizer publishes for
-/// [`sample_review`] (marker adoption tests replay it).
+/// [`sample_review`] (marker adoption tests replay it): the v1
+/// document migrates in memory through `parse_review_result_any`
+/// and renders through the canonical v3 renderer, exactly as the
+/// widened finalizer arm does.
 fn rendered_body() -> String {
-    render_sticky_comment(&RenderInput {
-        review: &sample_review(),
+    let migrated =
+        parse_review_result_any(&result_json(Some(sample_review()))).expect("sample migrates");
+    let review = migrated.review.expect("sample review present");
+    render_sticky_comment_v3(&RenderInputV3 {
+        review: &review,
+        meta: Some(&migrated.meta),
         reviewed_head_sha: SHA,
         current_head_sha: None,
         review_generation: 1,
@@ -828,6 +835,124 @@ async fn failed_execution_result_finalizes_without_publication() {
         state.last_publish_error.as_deref(),
         Some("no_publishable_result")
     );
+}
+
+// ---------------------------------------------------------------------------
+// #517: due v1 rows publish through the canonical v3 renderer
+// (in-memory migration); unknown schema versions stay refused
+// pre-claim with the persisted blob byte-identical.
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn v1_row_publishes_via_canonical_v3_and_unknown_version_refused() {
+    // Phase 1: a due v1 row with credential canaries (summary,
+    // title, body, path, remediation) and structure-spoof strings
+    // (marker-shaped, `</details>`-shaped) in finding text
+    // publishes through the canonical v3 renderer: canaries are
+    // redacted, spoofs cannot forge structure, and the migrated
+    // footer discloses its synthesised fields (R517-B).
+    let gh = MockGitHub::start().await;
+    mount_publish_open(&gh, 78).await;
+    let (client, cfg) = mock_client(&gh);
+    let dir = tempdir("fin-v1-canonical");
+    let store = ReviewStore::open(&dir).expect("store opens");
+    let mut state = ReviewState::new(repository(), PR, 1);
+    state.publication_state = PublicationState::Pending;
+    store.save_review_state(&state).expect("seed state");
+    let hostile = Review {
+        verdict: Verdict::Fail,
+        summary: "summary sk-hunter2longvalue tail".to_string(),
+        findings: vec![Finding {
+            severity: Severity::Blocking,
+            title: format!("title sk-hunter2longvalue {REVIEW_MARKER}"),
+            body: format!(
+                "body sk-hunter2longvalue </details> {} end",
+                marker_for_generation(1)
+            ),
+            path: Some("src/sk-hunter2longvalue.rs".to_string()),
+            line: Some(7),
+            remediation: Some("fix sk-hunter2longvalue now".to_string()),
+        }],
+    };
+    store
+        .append_history(history_row("run-1", 1, Some(hostile)))
+        .expect("seed v1 history");
+
+    let outcome = finalize_review(&client, &cfg, &store, &due(1), now())
+        .await
+        .expect("finalize succeeds");
+    assert_eq!(outcome, FinalizeOutcome::Published);
+    assert_eq!(gh.counts().post, 1, "one create");
+
+    let body = posted_comment_body(&gh);
+    assert!(
+        !body.contains("hunter2longvalue"),
+        "credential canary redacted everywhere"
+    );
+    assert!(body.contains("«redacted»"), "redaction marker rendered");
+    assert_eq!(
+        body.matches(&marker_for_generation(1)).count(),
+        2,
+        "exactly the renderer head+tail markers; spoofs folded"
+    );
+    assert!(body.contains("Tokens: —"), "synthesised token summary");
+    assert!(!body.contains("Tokens: 0"), "no fabricated zero usage");
+    assert!(
+        !body.contains("Provisional"),
+        "migrated rows are not provisional"
+    );
+    assert!(
+        body.contains("Engine `legacy-v1-migration`"),
+        "synthesised engine label"
+    );
+    assert!(
+        body.contains("Tool calls: 0"),
+        "disclosed synthesised tool-call count"
+    );
+
+    // Phase 2: a hand-built schema_version 99 blob is refused on
+    // the existing error surface before any claim or HTTP call,
+    // and the persisted blob stays byte-identical (R517-C).
+    let gh = MockGitHub::start().await;
+    let (client, cfg) = mock_client(&gh);
+    let dir = tempdir("fin-v99-refused");
+    let store = ReviewStore::open(&dir).expect("store opens");
+    let mut state = ReviewState::new(repository(), PR, 1);
+    state.publication_state = PublicationState::Pending;
+    store.save_review_state(&state).expect("seed state");
+    let blob99 =
+        result_json(Some(sample_review())).replace("\"schema_version\":1", "\"schema_version\":99");
+    store
+        .append_history(ReviewHistoryRow {
+            review_run_id: "run-99".to_string(),
+            repository: repository(),
+            pull_request: PR,
+            head_sha: SHA.to_string(),
+            review_generation: 1,
+            completed_at: Utc.with_ymd_and_hms(2026, 9, 7, 12, 0, 0).unwrap(),
+            result_json: blob99.clone(),
+        })
+        .expect("seed v99 history");
+
+    let err = finalize_review(&client, &cfg, &store, &due(1), now())
+        .await
+        .expect_err("unknown schema version refused");
+    assert!(
+        err.to_string().contains("schema"),
+        "refusal names the schema version"
+    );
+    assert_eq!(gh.counts().total(), 0, "no HTTP before refusal");
+    let rows = store
+        .history_for_head_sha(&repository(), PR, SHA)
+        .expect("history read");
+    assert_eq!(
+        rows.last().expect("seeded row").result_json,
+        blob99,
+        "persisted blob byte-identical"
+    );
+    let state = load_state(&store);
+    assert_eq!(state.publication_state, PublicationState::Pending);
+    assert_eq!(state.publication_attempt_count, 0, "no claim consumed");
 }
 
 // ---------------------------------------------------------------------------

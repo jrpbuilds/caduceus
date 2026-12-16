@@ -8,6 +8,18 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/).
 
 ### Added
 
+- **Due v1 review rows publish through the canonical v3 renderer
+  (#517).** The finalizer's schema peek now routes persisted v1
+  rows through in-memory migration (`parse_review_result_any`)
+  and `publish_v3` instead of the legacy v1 renderer, which is
+  retained for the M12 suites with no production caller. Applies
+  to due/unpublished v1 rows at deploy and all future OCI-path
+  rows until the 2.5 schema flip; already-published v1 stickies
+  are unchanged (no migration sweep — same generation marker,
+  update-in-place, no duplicate sticky). Migrated findings carry
+  synthesised `Category: other · Confidence: 70`; the footer
+  shows `Tokens: —` and discloses `Tool calls: 0` for migrated
+  rows with no recorded usage (R517-B).
 - **Caduceus 3.0 Phase 1 engine vertical (opt-in, default unchanged).**
   New `auto_review.engine: oci | in_process` flag (default `oci` —
   shipped sandbox worker path byte-identical). `in_process` runs the
