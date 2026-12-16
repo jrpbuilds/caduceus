@@ -321,6 +321,34 @@ fn hostile_evidence_path_and_title_are_neutralised() {
 }
 
 #[test]
+fn hostile_title_and_footer_cells_neutralise_backticks() {
+    let mut f = finding("boom `code` injected", Severity::Blocking);
+    f.path = Some("src/`weird`.rs".to_string());
+    let base_review = review(vec![f]);
+    let mut m = meta();
+    // Footer cell value carrying a backtick run (delimiters must survive).
+    m.engine_version = "eng```ine".to_string();
+    let a = render_sticky_comment_v3(&input(&base_review, Some(&m)));
+
+    assert_eq!(
+        a.matches("<!-- caduceus-auto-review").count(),
+        2,
+        "exactly head+tail markers:\n{a}"
+    );
+    assert!(!a.contains("`code`"), "title backtick survived:\n{a}");
+    assert!(a.contains("'code'"), "title backtick neutralised:\n{a}");
+    assert!(!a.contains("`weird`"), "path backtick survived:\n{a}");
+    assert!(a.contains("'weird'"), "path backtick neutralised:\n{a}");
+    assert!(
+        !a.contains("eng```ine"),
+        "footer backtick run survived:\n{a}"
+    );
+    // The footer's own code-span delimiters are format literals, not cell
+    // content — they must still wrap the (now backtick-free) value.
+    assert!(a.contains("Engine `eng"), "footer delimiters intact:\n{a}");
+}
+
+#[test]
 fn multibyte_lowercase_shift_neutralises_without_panic() {
     // Security round-3 audit: the neutraliser searched a
     // `to_lowercase()` copy and applied byte offsets to the
