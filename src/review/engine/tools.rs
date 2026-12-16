@@ -21,6 +21,7 @@ use crate::infra::error::{CaduceusError, CaduceusResult};
 use crate::llm::ToolDef;
 use crate::repo::mirror::{BareMirror, TreeEntry};
 use crate::review::engine::prep::is_secret_path;
+use crate::review::engine::static_analysis::redact_all_credential_patterns;
 use crate::review::path_rejection_reason;
 use crate::worktree::GitRunner;
 
@@ -65,6 +66,11 @@ pub struct RepoTools {
     /// diffs can carry secret bytes, so every content tool
     /// denies them (security B2).
     renamed_from_secret: std::collections::HashSet<String>,
+    /// Paths deleted between merge base and head (status 'D'):
+    /// prep strips their diffs entirely, so file_diff must not
+    /// re-serve removed-side content through the tool (barkley
+    /// review residual — egress parity with prep).
+    deleted_paths: std::collections::HashSet<String>,
     /// Path -> tree index for O(1) lookup (security B3: the
     /// tree listing may hold 100k+ entries per span otherwise).
     tree_index: std::collections::HashMap<String, usize>,
@@ -106,8 +112,12 @@ impl RepoTools {
             .diff_names_with_truncation(&runner, merge_base, head_sha)
             .await?;
         if listing_truncated {
+            // Distinct operation tag: classify_error treats this
+            // deterministic-per-(base,head) failure as Terminal
+            // (retry cannot succeed) while ordinary git faults
+            // on the same endpoint stay Infrastructure.
             return Err(CaduceusError::Git {
-                operation: "mirror-diff-names",
+                operation: "mirror-diff-names-truncated",
                 stderr: "changed-file listing truncated at byte cap; renamed-secret deny-set would be incomplete"
                     .to_string(),
             });
@@ -115,6 +125,11 @@ impl RepoTools {
         let renamed_from_secret = diff_name_list
             .iter()
             .filter(|n| n.orig_path.as_deref().is_some_and(is_secret_path))
+            .map(|n| n.path.clone())
+            .collect();
+        let deleted_paths = diff_name_list
+            .iter()
+            .filter(|n| n.status == 'D')
             .map(|n| n.path.clone())
             .collect();
         let tree_index = tree
@@ -129,6 +144,7 @@ impl RepoTools {
             merge_base: merge_base.to_string(),
             tree,
             renamed_from_secret,
+            deleted_paths,
             tree_index,
             tree_listing_truncated,
             blob_cache: std::sync::Arc::new(std::sync::Mutex::new(None)),
@@ -420,6 +436,17 @@ impl RepoTools {
                 "rejected path {path:?}: renamed from a secret file"
             )));
         }
+        if self.deleted_paths.contains(path) {
+            // Prep carries no diff text for deletions; serving
+            // the removal diff here would re-expose every removed
+            // line (credentials included) through the tool.
+            return Ok(ToolResult {
+                text: format!(
+                    "[file {path} deleted between merge base and head; content withheld]"
+                ),
+                truncated: false,
+            });
+        }
         let bytes = self
             .mirror
             .diff_file(&self.runner, &self.merge_base, &self.head_sha, path)
@@ -436,7 +463,10 @@ impl RepoTools {
         // Lossy conversion tolerates a multi-byte sequence split
         // by the byte cap; the replacement char is acceptable in
         // display text at the truncation edge.
-        let mut text = String::from_utf8_lossy(window).into_owned();
+        // Removed-side lines of modified files are served too;
+        // mask credential shapes before they reach the model,
+        // matching the all-pattern publication redactor.
+        let mut text = redact_all_credential_patterns(&String::from_utf8_lossy(window));
         if truncated {
             text.push_str("\n[diff truncated at 256 KiB]");
         }

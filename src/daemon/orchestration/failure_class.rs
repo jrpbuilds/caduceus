@@ -162,6 +162,14 @@ pub fn classify_error(err: &CaduceusError) -> FailureClass {
             FailureClass::Terminal
         }
         CaduceusError::LlmApi { .. } => FailureClass::Infrastructure,
+        // Truncated changed-file listing at RepoTools
+        // construction: deterministic for a (base, head) pair —
+        // retry re-runs prep and fails identically, burning the
+        // infra retry loop. The deny-set stays fail-closed; only
+        // the routing changes (barkley review residual).
+        CaduceusError::Git { operation, .. } if *operation == "mirror-diff-names-truncated" => {
+            FailureClass::Terminal
+        }
         CaduceusError::Git { .. } => FailureClass::Infrastructure,
         // Unavailable head SHA: a remote-side condition that resolves
         // itself (the successor SHA is admitted by the next poll) —

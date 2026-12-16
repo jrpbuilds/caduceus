@@ -2,6 +2,12 @@
 //!
 //! Rounds, calls, tool bytes, and wall-clock all bound the
 //! loop; cancellation is checked between rounds and calls.
+//! Enforcement is cooperative: an in-flight LLM request is not
+//! selected against the cancel token, so one request can
+//! overshoot the deadline/cancel by up to the per-request
+//! timeout (300 s, D5). Outcomes stay correct (a merge cancel
+//! routes to skip once the engine returns); transport-level
+//! deadline propagation is Phase 2 work (#505, N7).
 //! Tool results are untrusted data on every round. Malformed
 //! tool-call arguments become a per-call tool error
 //! (`Rejected(InvalidArgs)`), never a whole-response failure
@@ -226,7 +232,7 @@ pub async fn run_finder_loop<C: ChatClient>(
                         messages.push(ChatMessage::assistant(content.clone()));
                         messages.push(ChatMessage::user(format!(
                             "Your reply could not be used: all candidates were dropped ({reasons}).\n{}",
-                            "Reply with exactly one JSON object matching the schema,                              citing only evidence inside the diff."
+                            "Reply with exactly one JSON object matching the schema, citing only evidence inside the diff."
                         )));
                         continue;
                     }

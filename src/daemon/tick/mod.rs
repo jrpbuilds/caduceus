@@ -412,7 +412,7 @@ pub async fn tick(
     } else if cfg.executor_mode == crate::executor::ExecutorKind::Oci {
         tracing::warn!(
             event = "oci_reconcile_skipped_no_sandbox",
-            "executor_mode is oci but no sandbox section is configured              (in-process engine); skipping startup OCI reconciliation"
+            "executor_mode is oci but no sandbox section is configured (in-process engine); skipping startup OCI reconciliation"
         );
     }
 

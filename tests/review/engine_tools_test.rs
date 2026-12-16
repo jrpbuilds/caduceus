@@ -421,3 +421,91 @@ async fn renamed_from_secret_is_denied_by_all_content_tools() {
         listing.text
     );
 }
+
+#[tokio::test]
+async fn file_diff_withholds_deleted_content_and_redacts_credentials() {
+    // Barkley review residual: file_diff served the full removal
+    // diff for deleted files (every removed line, credentials
+    // included) even though prep strips deletions entirely.
+    // Deleted paths now serve a withheld stub, and served diff
+    // text is credential-redacted.
+    let root = tempdir("tools-deleted-diff");
+    let work = root.join("work");
+    std::fs::create_dir_all(work.join("src")).expect("mkdir src");
+    run_command(
+        Command::new("git")
+            .current_dir(&work)
+            .args(["init", "-q", "-b", "main"]),
+    );
+    std::fs::write(work.join("src/main.rs"), "fn main() {}\n").expect("write main");
+    std::fs::write(
+        work.join("src/gone.rs"),
+        "const OLD_KEY: &str = \"AKIAIOSFODNN7EXAMPLE\";\nfn gone() {}\n",
+    )
+    .expect("write gone");
+    std::fs::write(work.join("src/leak.rs"), "fn leak() {}\n").expect("write leak");
+    let base = commit_all(&work, "base");
+
+    std::fs::remove_file(work.join("src/gone.rs")).expect("delete gone");
+    std::fs::write(
+        work.join("src/leak.rs"),
+        "fn leak() {}\nconst K: &str = \"AKIAIOSFODNN7EXAMPLE\";\n",
+    )
+    .expect("rewrite leak");
+    let head = commit_all(&work, "head");
+
+    let remote = root.join("remote.git");
+    run_command(Command::new("git").args([
+        "clone",
+        "--bare",
+        "-q",
+        &work.to_string_lossy(),
+        &remote.to_string_lossy(),
+    ]));
+    let mut cfg = Config::test_defaults(&root);
+    cfg.repo_storage_root = root.join("repos");
+    cfg.git_timeout_seconds = 30;
+    let runner = GitRunner::new(&cfg);
+    let remote_url = format!("file://{}", remote.display());
+    let mirror = BareMirror::ensure(
+        &runner,
+        &cfg,
+        "test-owner",
+        "test-repo",
+        &remote_url,
+        "main",
+    )
+    .await
+    .expect("ensure mirror");
+    mirror.fetch_sha(&runner, &head).await.expect("fetch head");
+    let tools = RepoTools::new(mirror, runner, &base, &head)
+        .await
+        .expect("repo tools");
+
+    let deleted = tools
+        .file_diff("src/gone.rs")
+        .await
+        .expect("deleted diff stub");
+    assert!(
+        deleted.text.contains("content withheld"),
+        "deleted path serves stub: {}",
+        deleted.text
+    );
+    assert!(
+        !deleted.text.contains("AKIAIOSFODNN7EXAMPLE") && !deleted.text.contains("fn gone"),
+        "removed content must not egress: {}",
+        deleted.text
+    );
+
+    let leak = tools.file_diff("src/leak.rs").await.expect("leak diff");
+    assert!(
+        !leak.text.contains("AKIAIOSFODNN7EXAMPLE"),
+        "credential shape redacted in served diff: {}",
+        leak.text
+    );
+    assert!(
+        leak.text.contains("fn leak"),
+        "diff body otherwise intact: {}",
+        leak.text
+    );
+}

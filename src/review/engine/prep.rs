@@ -255,17 +255,21 @@ pub fn classify_path_skip(path: &str) -> Option<SkipReason> {
     None
 }
 
+/// Added lines scanned for the generated marker (spec: the
+/// marker in the diff head — generated files carry it at the
+/// top; a marker deep in a hand-written file is just a comment
+/// about codegen and must not skip the file from review).
+const MAX_GENERATED_MARKER_ADDED_LINES: usize = 5;
+
 /// Content-based generated check: the standard code-generated
 /// marker inside the diff's first lines.
 fn has_generated_marker(diff: &str) -> bool {
     // Added lines only (M8): a PR *removing* a marker must not
     // get its file skipped.
-    diff.lines().any(|line| {
-        line.starts_with('+')
-            && !line.starts_with("+++")
-            && line.contains("Code generated")
-            && line.contains("DO NOT EDIT")
-    })
+    diff.lines()
+        .filter(|line| line.starts_with('+') && !line.starts_with("+++"))
+        .take(MAX_GENERATED_MARKER_ADDED_LINES)
+        .any(|line| line.contains("Code generated") && line.contains("DO NOT EDIT"))
 }
 
 fn is_binary_diff(diff: &str) -> bool {

@@ -172,3 +172,25 @@ fn llm_api_status_classification_table() {
         );
     }
 }
+
+#[test]
+fn terminal_for_truncated_diff_listing() {
+    // Barkley residual: a truncated changed-file listing is
+    // deterministic for a (base, head) pair — retrying re-runs
+    // prep and fails identically. Terminal, unlike ordinary
+    // git faults on the same endpoint.
+    let err = CaduceusError::Git {
+        operation: "mirror-diff-names-truncated",
+        stderr: "changed-file listing truncated at byte cap".to_string(),
+    };
+    let class = classify_error(&err);
+    assert_eq!(class, FailureClass::Terminal);
+    assert!(class.is_terminal());
+    assert!(!class.counts_against_retry_budget());
+
+    let transient = CaduceusError::Git {
+        operation: "mirror-diff-names",
+        stderr: "temporary git failure".to_string(),
+    };
+    assert_eq!(classify_error(&transient), FailureClass::Infrastructure);
+}

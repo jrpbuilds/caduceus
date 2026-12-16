@@ -425,7 +425,7 @@ fn run_config_check(json: bool, config: Option<std::path::PathBuf>) -> CaduceusR
         .unwrap_or(false);
     if engine_in_process && !model_configured {
         warnings.push(
-            "auto_review.engine is in_process but CADUCEUS_LLM_MODEL is not set:              in-process reviews will fail terminally until it is configured"
+            "auto_review.engine is in_process but CADUCEUS_LLM_MODEL is not set: in-process reviews will fail terminally until it is configured"
                 .to_string(),
         );
     }
