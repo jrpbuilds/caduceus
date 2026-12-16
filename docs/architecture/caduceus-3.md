@@ -24,7 +24,7 @@ install.
 ## Decision log (R01–R52)
 
 Nygard-lite. Status: Accepted unless noted. Supersede; do not rewrite —
-exception: rows amended under Jake's 15 Dec 2026 rulings (R50/R52; see
+exception: rows amended under Jake's 15–16 Dec 2026 rulings (R50/R52; see
 Phase 2 §Decision-log amendments) are rewritten in place with the
 superseded text quoted.
 
@@ -190,7 +190,7 @@ it and deletes nothing.
   R06/R14 rename deferred to the Phase 6 config cut)
 - Reading `.caduceus/REVIEW.md` / `.cursor/BUGBOT.md` repo-rule
   prose — **not read in Phase 1 at all** (decision below)
-- Live-provider eval corpus and threshold calibration (Phase 2.4)
+- Live-corpus eval and threshold calibration (Phase 2.4)
 
 ### Frozen facts (from Phase 0, verified at `61da490`)
 
