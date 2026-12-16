@@ -9,14 +9,16 @@
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use clap::{CommandFactory, Parser, Subcommand};
+use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
 
-use caduceus::config::{Config, SetupAction};
+use caduceus::config::{Config, ReviewEngine, SetupAction};
 use caduceus::daemon::display;
 use caduceus::error::{CaduceusError, CaduceusResult};
 use caduceus::executor::oci::OciExecutor;
 use caduceus::executor::{Executor, ExecutorSpec, IssueWorkTarget, WorkTarget};
 use caduceus::issue::IssueKey;
+use caduceus::llm::probe::run_probe;
+use caduceus::llm::ThinkingClass;
 use caduceus::queue::{display_digest, Phase, QueueEntry, QueueState, RemoveOutcome, StateStore};
 use caduceus::readiness::{self, DiagnosticCanary, DiagnosticStatus, ReadinessVerdict};
 use caduceus::DaemonLock;
@@ -31,6 +33,32 @@ static GIT_AUTHOR_WARNED: AtomicBool = AtomicBool::new(false);
 /// the version. Distinct from `STATUS_SCHEMA_VERSION` — the queue
 /// and status schemas version independently.
 const QUEUE_SCHEMA_VERSION: &str = "queue/1.0";
+
+/// Thinking-mode class recorded by
+/// `doctor --llm-probe --record-thinking` (the manual S2 loop's
+/// deposit). Stored spelling of the last variant is
+/// `n_a_thinking` everywhere.
+#[derive(Clone, Copy, Debug, ValueEnum)]
+pub enum ThinkingArg {
+    Safe,
+    NeedsPreservation,
+    SilentOff,
+    Incompatible,
+    #[value(name = "n_a_thinking")]
+    NaThinking,
+}
+
+impl From<ThinkingArg> for ThinkingClass {
+    fn from(arg: ThinkingArg) -> Self {
+        match arg {
+            ThinkingArg::Safe => ThinkingClass::Safe,
+            ThinkingArg::NeedsPreservation => ThinkingClass::NeedsPreservation,
+            ThinkingArg::SilentOff => ThinkingClass::SilentOff,
+            ThinkingArg::Incompatible => ThinkingClass::Incompatible,
+            ThinkingArg::NaThinking => ThinkingClass::NaThinking,
+        }
+    }
+}
 
 /// One-shot tick daemon — OCI auto-review plus labeled
 /// ticket implementation. (Investigation finalization was removed in
@@ -75,6 +103,19 @@ pub enum Command {
         /// default: the standard load chain.
         #[arg(long, requires = "config_check")]
         config: Option<std::path::PathBuf>,
+        /// Actively probe the configured LLM gateway and
+        /// model(s) and persist capability rows for later ticks.
+        /// Spends a bounded number of live gateway attempts;
+        /// never runs on the poll path.
+        #[arg(
+            long = "llm-probe",
+            conflicts_with_all = ["config_check", "skip_canary", "canary_image", "canary_command"]
+        )]
+        llm_probe: bool,
+        /// Record the manually determined thinking-mode class
+        /// into the probed row(s) (only with --llm-probe).
+        #[arg(long = "record-thinking", requires = "llm_probe")]
+        record_thinking: Option<ThinkingArg>,
         /// Do not run the optional diagnostic canary.
         #[arg(long)]
         skip_canary: bool,
@@ -333,11 +374,15 @@ pub fn run() -> CaduceusResult<()> {
             json,
             config_check,
             config,
+            llm_probe,
+            record_thinking,
             skip_canary,
             canary_image,
             canary_command,
         }) => {
-            if config_check {
+            if llm_probe {
+                run_llm_probe(json, record_thinking)
+            } else if config_check {
                 run_config_check(json, config)
             } else {
                 run_doctor(json, skip_canary, canary_image, canary_command)
@@ -430,6 +475,14 @@ fn run_config_check(json: bool, config: Option<std::path::PathBuf>) -> CaduceusR
         );
     }
 
+    // Cleartext-HTTP advisory (adopted spec pin): http base URL
+    // with an API key configured travels unencrypted. Advisory
+    // only — exit semantics unchanged; key presence is boolean,
+    // its value is never read beyond that nor printed.
+    if let Some(advisory) = cleartext_http_advisory() {
+        warnings.push(advisory);
+    }
+
     if json {
         let doc = serde_json::json!({
             "config": path.display().to_string(),
@@ -452,6 +505,83 @@ fn run_config_check(json: bool, config: Option<std::path::PathBuf>) -> CaduceusR
     }
     if !findings.is_empty() {
         std::process::exit(1);
+    }
+    Ok(())
+}
+
+/// Cleartext-HTTP advisory for `doctor --config-check`: fires
+/// exactly when `CADUCEUS_LLM_BASE_URL` parses with scheme
+/// `http` and `CADUCEUS_LLM_API_KEY` is present and non-blank.
+/// Wording classifies the host (loopback informational,
+/// private/LAN warning, public will-be-refused); the rendered
+/// origin is scheme+host+port from the parsed URL only.
+fn cleartext_http_advisory() -> Option<String> {
+    let raw = std::env::var("CADUCEUS_LLM_BASE_URL").ok()?;
+    let url = url::Url::parse(raw.trim()).ok()?;
+    if url.scheme() != "http" {
+        return None;
+    }
+    let key_present = std::env::var("CADUCEUS_LLM_API_KEY")
+        .map(|value| !value.trim().is_empty())
+        .unwrap_or(false);
+    if !key_present {
+        return None;
+    }
+    let shown = caduceus::llm::capabilities::display_origin(url.as_str());
+    Some(match caduceus::llm::client::classify_http_host(&url) {
+        caduceus::llm::client::HttpHostClass::Loopback => {
+            "CADUCEUS_LLM_BASE_URL is http:// loopback with an API key configured; \
+                 the key stays on this host"
+                .to_string()
+        }
+        caduceus::llm::client::HttpHostClass::PrivateOrLan => format!(
+            "CADUCEUS_LLM_BASE_URL is cleartext http:// ({shown}) with an API key \
+                 configured; the key and review content traverse the LAN unencrypted"
+        ),
+        caduceus::llm::client::HttpHostClass::Public => format!(
+            "CADUCEUS_LLM_BASE_URL is cleartext http:// ({shown}) with an API key \
+                 configured; the in-process engine will refuse this base URL \
+                 (https required for public hosts)"
+        ),
+    })
+}
+
+/// `doctor --llm-probe` dispatch: bypasses readiness entirely
+/// (no readiness verdict, no informational report, no canary) —
+/// its exit classes are the probe matrix's own (0/1/2).
+fn run_llm_probe(json: bool, record_thinking: Option<ThinkingArg>) -> CaduceusResult<()> {
+    let config = match std::env::var_os("CADUCEUS_CONFIG") {
+        Some(path) => Config::load_from(std::path::Path::new(&path))?,
+        None => Config::load()?,
+    };
+    let engine_in_process = matches!(
+        config.auto_review.as_ref().map(|section| section.engine),
+        Some(ReviewEngine::InProcess)
+    );
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|err| CaduceusError::Other(format!("build probe runtime: {err}")))?;
+    let outcome = runtime.block_on(run_probe(
+        &config.llm,
+        engine_in_process,
+        &config.state_dir,
+        record_thinking.map(ThinkingClass::from),
+        caduceus::llm::client::DEFAULT_BASE_DELAY,
+    ));
+    for warning in &outcome.report.warnings {
+        eprintln!("caduceus doctor --llm-probe: {warning}");
+    }
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&outcome.report.to_json())?
+        );
+    } else {
+        print!("{}", outcome.report.render_human());
+    }
+    if outcome.exit_code != 0 {
+        std::process::exit(outcome.exit_code);
     }
     Ok(())
 }

@@ -17,6 +17,7 @@
 //! - Error text scrubbed by name and by the resolved key value.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::Duration;
 
@@ -57,6 +58,60 @@ fn http_host_allowed(url: &Url) -> bool {
                 || domain.ends_with(".lan")
                 || domain.ends_with(".internal")
                 || domain.ends_with(".home")
+        }
+    }
+}
+
+/// Host class of a plain-HTTP base URL for operator advisories:
+/// the loopback informational case, the allowed private/LAN
+/// warning case, and public hosts the engine will refuse.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum HttpHostClass {
+    Loopback,
+    PrivateOrLan,
+    Public,
+}
+
+/// Classify `url`'s host per [`HttpHostClass`], mirroring the B10
+/// [`http_host_allowed`] partition (loopback first, then the
+/// allowed private/LAN set, then public).
+pub fn classify_http_host(url: &Url) -> HttpHostClass {
+    let Some(host) = url.host() else {
+        return HttpHostClass::Public;
+    };
+    match host {
+        url::Host::Ipv4(ip) => {
+            if ip.is_loopback() {
+                HttpHostClass::Loopback
+            } else if ip.is_private() || ip.is_link_local() {
+                HttpHostClass::PrivateOrLan
+            } else {
+                HttpHostClass::Public
+            }
+        }
+        url::Host::Ipv6(ip) => {
+            if ip.is_loopback() {
+                HttpHostClass::Loopback
+            } else if ip.segments()[0] & 0xffc0 == 0xfe80 || ip.segments()[0] & 0xfe00 == 0xfc00 {
+                HttpHostClass::PrivateOrLan
+            } else {
+                HttpHostClass::Public
+            }
+        }
+        url::Host::Domain(domain) => {
+            let domain = domain.to_lowercase();
+            if domain == "localhost" {
+                HttpHostClass::Loopback
+            } else if !domain.contains('.')
+                || domain.ends_with(".local")
+                || domain.ends_with(".lan")
+                || domain.ends_with(".internal")
+                || domain.ends_with(".home")
+            {
+                HttpHostClass::PrivateOrLan
+            } else {
+                HttpHostClass::Public
+            }
         }
     }
 }
@@ -138,7 +193,19 @@ pub struct ReqwestChatClient {
     /// Per-model ladder level: 0 strict, 1 non-strict, 2
     /// json_object, 3 text.
     ladder: Mutex<HashMap<String, u8>>,
+    /// HTTP sends performed by this client (every
+    /// `builder.send()` attempt, including retries and ladder
+    /// downgrade resends). The probe budgets attempts from this
+    /// counter's delta; it is never derived from usage counts.
+    sends: AtomicU64,
 }
+
+/// Ladder format-order version, part of the capability-row key
+/// (see `capabilities`): bumped whenever the ladder's tier order
+/// or meaning changes, invalidating persisted rows wholesale.
+/// Provenance only — never confused with `ENGINE_VERSION`, which
+/// likewise never keys capability rows.
+pub const LADDER_VERSION: u32 = 1;
 
 impl std::fmt::Debug for ReqwestChatClient {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -237,6 +304,7 @@ impl ReqwestChatClient {
             max_retries: DEFAULT_MAX_RETRIES,
             base_delay: DEFAULT_BASE_DELAY,
             ladder: Mutex::new(HashMap::new()),
+            sends: AtomicU64::new(0),
         })
     }
 
@@ -250,6 +318,34 @@ impl ReqwestChatClient {
     pub fn with_base_delay(mut self, base_delay: Duration) -> Self {
         self.base_delay = base_delay;
         self
+    }
+
+    /// HTTP sends performed by this client so far (first
+    /// attempts, retries, and downgrade resends alike). The
+    /// capability probe budgets in this unit — actual sends,
+    /// never usage aggregates (whose unit is completed
+    /// `complete()` responses).
+    pub fn send_count(&self) -> u64 {
+        self.sends.load(Ordering::SeqCst)
+    }
+
+    /// Seed the ladder level for `model` (clamped to the text
+    /// rung). Used by the capability probe per-tier fresh clients
+    /// and, from the persistence follow-on, by tick entry from
+    /// the persisted row's effective level.
+    pub fn seed_model_level(&self, model: &str, level: u8) {
+        if let Ok(mut map) = self.ladder.lock() {
+            map.insert(model.to_string(), level.min(3));
+        }
+    }
+
+    /// Current ladder level for `model` (0 when unseeded). The
+    /// probe reads this back after a tier call on a fresh client:
+    /// a bump during the call means the gateway rejected that
+    /// tier's shape loudly (400), distinct from a silent
+    /// FAIL-DROP 200.
+    pub fn model_ladder_level(&self, model: &str) -> u8 {
+        self.ladder_level(model)
     }
 
     fn endpoint(&self) -> Url {
@@ -359,6 +455,10 @@ impl ReqwestChatClient {
         if let Some(key) = &self.api_key {
             builder = builder.bearer_auth(key);
         }
+        // Count immediately before the send: a request that
+        // failed serialisation above never reached the wire and
+        // must not count as an attempt.
+        self.sends.fetch_add(1, Ordering::SeqCst);
         let response = match builder.send().await {
             Ok(response) => response,
             Err(err) if err.is_timeout() || err.is_connect() => {

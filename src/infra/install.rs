@@ -108,6 +108,149 @@ pub fn atomic_write(path: &Path, data: &[u8]) -> CaduceusResult<()> {
     Ok(())
 }
 
+/// Maximum candidate temp names minted per [`atomic_write_0600`]
+/// call before giving up (collision/symlink-plant retry bound).
+const ATOMIC_WRITE_0600_MAX_ATTEMPTS: usize = 16;
+
+/// Write `data` to `path` atomically with the temp file born mode
+/// 0600 — the 0600 sibling of [`atomic_write`] for files that must
+/// never exist with looser permissions, even briefly. The temp is
+/// created `create_new` + `O_NOFOLLOW` at mode 0600 (no
+/// chmod-after-write window), written, synced, renamed over the
+/// target, and the directory synced. A pre-planted file or symlink
+/// at a temp candidate name is never followed or reused: the open
+/// fails and the next candidate is tried (bounded). Temp names
+/// are `<target>.tmp.<16 hex>` (first 8 bytes of a fresh ULID,
+/// hex-encoded) so [`recover_temp_artifacts`] owns orphans from
+/// interrupted calls. The rename replaces a symlink planted at
+/// `path` itself rather than writing through it.
+pub fn atomic_write_0600(path: &Path, data: &[u8]) -> CaduceusResult<()> {
+    atomic_write_0600_inner(path, data, ulid_temp_suffix)
+}
+
+/// Test seam: [`atomic_write_0600`] with a deterministic candidate
+/// suffix sequence, so the collision/plant retry path can be
+/// exercised without depending on ULID collisions. Suffixes are
+/// consumed in order; exhausting them falls back to fresh ULID
+/// suffixes (pass enough hostile candidates to exhaust instead).
+#[doc(hidden)]
+pub fn atomic_write_0600_with_suffixes_for_tests(
+    path: &Path,
+    data: &[u8],
+    suffixes: &[String],
+) -> CaduceusResult<()> {
+    let mut index = 0usize;
+    atomic_write_0600_inner(path, data, || {
+        let suffix = suffixes
+            .get(index)
+            .cloned()
+            .unwrap_or_else(ulid_temp_suffix);
+        index += 1;
+        suffix
+    })
+}
+
+/// First 8 bytes of a fresh ULID, hex-encoded: 16 hex chars, the
+/// shape [`recover_temp_artifacts`] recognises after `.tmp.`.
+fn ulid_temp_suffix() -> String {
+    ulid::Ulid::generate().to_bytes()[..8]
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+fn atomic_write_0600_inner(
+    path: &Path,
+    data: &[u8],
+    mut next_suffix: impl FnMut() -> String,
+) -> CaduceusResult<()> {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let dir = path.parent().ok_or_else(|| {
+        crate::infra::error::CaduceusError::Io(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("path has no parent directory: {}", path.display()),
+        ))
+    })?;
+    fs::create_dir_all(dir).map_err(|e| {
+        crate::infra::error::CaduceusError::Io(io::Error::new(
+            e.kind(),
+            format!(
+                "cannot create parent directory for atomic write: {}",
+                path.display()
+            ),
+        ))
+    })?;
+
+    let file_name = path
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "file".to_string());
+    for _ in 0..ATOMIC_WRITE_0600_MAX_ATTEMPTS {
+        let tmp_path = dir.join(format!("{file_name}.tmp.{}", next_suffix()));
+        let mut options = fs::OpenOptions::new();
+        options
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW);
+        let mut tmp = match options.open(&tmp_path) {
+            Ok(file) => file,
+            // Candidate already exists, or a symlink is planted
+            // there (ELOOP under O_NOFOLLOW): never reuse it —
+            // mint the next candidate.
+            Err(e)
+                if e.kind() == io::ErrorKind::AlreadyExists
+                    || e.raw_os_error() == Some(libc::ELOOP) =>
+            {
+                continue;
+            }
+            Err(e) => {
+                return Err(crate::infra::error::CaduceusError::Io(io::Error::new(
+                    e.kind(),
+                    format!(
+                        "cannot create temp file for atomic write: {}",
+                        tmp_path.display()
+                    ),
+                )));
+            }
+        };
+        let written = tmp.write_all(data).and_then(|()| tmp.sync_all());
+        if let Err(e) = written {
+            drop(tmp);
+            let _ = fs::remove_file(&tmp_path);
+            return Err(crate::infra::error::CaduceusError::Io(io::Error::new(
+                e.kind(),
+                format!(
+                    "cannot write temp file for atomic write: {}",
+                    tmp_path.display()
+                ),
+            )));
+        }
+        drop(tmp);
+        if let Err(e) = fs::rename(&tmp_path, path) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(crate::infra::error::CaduceusError::Io(io::Error::new(
+                e.kind(),
+                format!(
+                    "cannot rename temp file to target: {} -> {}",
+                    tmp_path.display(),
+                    path.display()
+                ),
+            )));
+        }
+        if let Ok(dir_file) = fs::File::open(dir) {
+            let _ = dir_file.sync_all();
+        }
+        return Ok(());
+    }
+    Err(crate::infra::error::CaduceusError::Other(format!(
+        "cannot create a unique temp file next to {} after \
+         {ATOMIC_WRITE_0600_MAX_ATTEMPTS} attempts",
+        path.display()
+    )))
+}
+
 /// Generate a unique temp file path next to `path`.
 fn temp_path(path: &Path) -> PathBuf {
     use std::time::{SystemTime, UNIX_EPOCH};

@@ -124,6 +124,10 @@ name = "chat_client_test"
 path = "tests/llm/chat_client_test.rs"
 
 [[test]]
+name = "llm_probe_test"
+path = "tests/llm/llm_probe_test.rs"
+
+[[test]]
 name = "engine_tools_test"
 path = "tests/review/engine_tools_test.rs"
 
