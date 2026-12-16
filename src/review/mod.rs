@@ -1262,6 +1262,26 @@ pub fn validate_review_result_v3(result: &ReviewResultV3) -> CaduceusResult<()> 
         &result.meta.degraded_reason,
         MAX_DEGRADED_REASON_BYTES,
     )?;
+    // Blind runs (usage None) report no per-field counts
+    // (barkley gen-1 S1, first direction, corrected against
+    // the aggregation invariant: usage_calls_total may still
+    // be > 0 on a blind gateway — only the three *_n must be
+    // zero). The converse (usage Some ⇒ total > 0) is
+    // deliberately NOT enforced: migrated v2 rows carry usage
+    // with all counts zero and no field distinguishes them
+    // from a forged native row, so enforcing it would corrupt
+    // migrated history at load. The native writer invariant
+    // is pinned at aggregation (T21).
+    if result.meta.usage.is_none()
+        && (result.meta.usage_prompt_n != 0
+            || result.meta.usage_completion_n != 0
+            || result.meta.usage_total_n != 0)
+    {
+        return Err(CaduceusError::Config(
+            "review result v3: per-field usage counts must be zero when usage is absent"
+                .to_string(),
+        ));
+    }
     if result.meta.usage_prompt_n > result.meta.usage_calls_total
         || result.meta.usage_completion_n > result.meta.usage_calls_total
         || result.meta.usage_total_n > result.meta.usage_calls_total
@@ -1434,6 +1454,14 @@ pub fn validate_review_result_v3(result: &ReviewResultV3) -> CaduceusResult<()> 
         // Gate-stratum coherence (WA-6), only when stamped.
         match finding.gate {
             Some(GateStratum::Gated) => {
+                // Run-level cross-check (barkley gen-1 S2): a
+                // gated stamp is only meaningful when the gate
+                // stage ran for this run.
+                if !result.meta.gate_ran {
+                    return Err(CaduceusError::Config(format!(
+                        "{scope}: gate gated requires meta.gate_ran"
+                    )));
+                }
                 let Some(verifier) = &finding.verifier else {
                     return Err(CaduceusError::Config(format!(
                         "{scope}: gate gated requires a verifier outcome"

@@ -206,7 +206,9 @@ fn redact_pem_bodies(text: &str) -> String {
 /// the credential-assignment/cloud-key/PEM-header patterns plus
 /// PEM body lines and the token shapes above. This is THE
 /// redactor for finder/static snippet minting, model-text
-/// conversion, prep egress, tool serving, and sticky display.
+/// conversion, prep egress, and sticky display. (Search-tool
+/// serving does not route through it yet — tracked in #512;
+/// restore "tool serving" here when that lands.)
 pub fn redact_all_credential_patterns(text: &str) -> String {
     let mut out = redact_pem_bodies(text);
     for rule in compiled_rules().iter().filter(|r| r.def.redact_match) {

@@ -355,6 +355,9 @@ fn t4_native_v3_round_trips_and_carries_wire_fields() {
     finding.remove("proposed_severity");
     finding.remove("gate");
     finding.remove("legacy");
+    // gate_ran defaults to false on deletion (S2 cross-check):
+    // the finding goes pre-gate so the row stays coherent.
+    value["review"]["findings"][0]["gate"] = serde_json::Value::Null;
     let meta = value["meta"].as_object_mut().unwrap();
     meta.remove("gate_ran");
     meta.remove("rubric_version");
@@ -982,4 +985,46 @@ fn prior_findings_projection_redacts_token_shapes() {
         projected[0].title
     );
     assert!(projected[0].title.contains("«redacted»"));
+}
+
+// ---------------------------------------------------------------------------
+// Barkley gen-1 pins: gate_ran cross-check (S2), blind usage counts (S1)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn barkley_gate_ran_cross_check_and_blind_usage_counts() {
+    // S2: a Gated stamp with gate_ran=false rejects.
+    let mut doc = native_v3();
+    doc.meta.gate_ran = false;
+    expect_config_contains(
+        &validate_review_result_v3(&doc).expect_err("gated without gate_ran"),
+        "gate gated requires meta.gate_ran",
+    );
+
+    // S1 first direction: usage absent with nonzero per-field
+    // counts rejects; calls_total alone (blind gateway) is fine.
+    let mut doc = native_v3();
+    doc.meta.usage = None;
+    doc.meta.usage_prompt_n = 2;
+    expect_config_contains(
+        &validate_review_result_v3(&doc).expect_err("blind with counts"),
+        "per-field usage counts must be zero when usage is absent",
+    );
+    let mut doc = native_v3();
+    doc.meta.usage = None;
+    doc.meta.usage_prompt_n = 0;
+    doc.meta.usage_completion_n = 0;
+    doc.meta.usage_total_n = 0;
+    validate_review_result_v3(&doc).expect("blind gateway shape validates");
+
+    // S1 converse deliberately unenforced: the migrated shape
+    // (usage present, all counts zero) validates — it is
+    // indistinguishable from forged native, and migrated v2
+    // history rows carry exactly this shape.
+    let mut doc = native_v3();
+    doc.meta.usage_calls_total = 0;
+    doc.meta.usage_prompt_n = 0;
+    doc.meta.usage_completion_n = 0;
+    doc.meta.usage_total_n = 0;
+    validate_review_result_v3(&doc).expect("migrated usage shape validates");
 }
