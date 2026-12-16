@@ -154,7 +154,10 @@ pub struct GateDecision {
     /// `Some(min(finder, verifier))` on outcome rows including
     /// drops; `None` on error and pass-through rows.
     pub final_confidence: Option<u8>,
-    /// `None` only for the legacy pass-through.
+    /// `None` only for the legacy pass-through. Note: `GateOff`
+    /// also marks the precondition-violation fallback in `gate()`;
+    /// wiring-slice stratum metrics must not read it as a genuine
+    /// gate-off row.
     pub gate_stratum: Option<GateStratum>,
     pub reason: GateReason,
     /// Category mismatch retained over an already-capping band
@@ -210,6 +213,7 @@ fn pass_through(
 ///     (Warning/Suggestion keep `ConfirmedHigh`)
 pub fn gate(input: &GateInput, bands: GateBands) -> GateDecision {
     debug_assert!(bands.drop_min <= bands.high_min && bands.high_min <= 100);
+    debug_assert!(input.finder_confidence <= 100);
     match input.pre {
         PreGate::Legacy => {
             return pass_through(input, None, GateReason::LegacyExcluded);
@@ -230,7 +234,9 @@ pub fn gate(input: &GateInput, bands: GateBands) -> GateDecision {
         // Precondition violation (documented caller-owned): a
         // verifiable row without a verifier half. `debug_assert`
         // in test builds; production falls back to the gate-off
-        // pass-through rather than inventing band semantics.
+        // pass-through rather than inventing band semantics. The
+        // GateOff stratum doubles as the fallback marker here (see
+        // GateDecision::gate_stratum).
         debug_assert!(false, "verifiable row without verifier half");
         return pass_through(input, Some(GateStratum::GateOff), GateReason::GateOff);
     };
@@ -250,6 +256,7 @@ pub fn gate(input: &GateInput, bands: GateBands) -> GateDecision {
             confidence,
             category_agrees,
         } => {
+            debug_assert!(*confidence <= 100);
             let final_confidence = input.finder_confidence.min(*confidence);
             let mismatch_secondary = if *category_agrees {
                 None

@@ -286,6 +286,24 @@ fn g7_suggestion_uncertain_never_promoted() {
 }
 
 #[test]
+fn g7b_warning_uncertain_band_hold() {
+    let mut input = base_input();
+    input.effective_severity = Severity::Warning;
+    input.finder_confidence = 80;
+    input.verifier = outcome(Verification::Uncertain, 80, true);
+    check(
+        &input,
+        GateAction::Persist,
+        Some(Severity::Warning),
+        Some(80),
+        Some(80),
+        Some(GateStratum::Gated),
+        GateReason::BandHold,
+        None,
+    );
+}
+
+#[test]
 fn g8_suggestion_confirmed_high_stays_suggestion() {
     let mut input = base_input();
     input.effective_severity = Severity::Suggestion;
