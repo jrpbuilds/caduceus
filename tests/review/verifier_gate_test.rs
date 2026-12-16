@@ -1086,6 +1086,105 @@ fn g17_error_arm_grid() {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Slice-1 activations: G12–G14 gate rows over post-cap D, the
+// below-seam independence cell, and the slice-0 carry-forward
+// Warning-mismatch cell (lead review N1 — pins the accepted
+// row-11 boundary choice for D=Warning).
+// ---------------------------------------------------------------------------
+
+#[test]
+fn g12_gate_row_docs_post_cap_warning_confirmed_high() {
+    let mut input = base_input();
+    input.effective_severity = Severity::Warning;
+    input.finder_confidence = 90;
+    input.verifier = outcome(Verification::Confirmed, 90, true);
+    check(
+        &input,
+        GateAction::Persist,
+        Some(Severity::Warning),
+        Some(90),
+        Some(90),
+        Some(GateStratum::Gated),
+        GateReason::ConfirmedHigh,
+        None,
+    );
+}
+
+#[test]
+fn g13_gate_row_tests_post_cap_warning_confirmed_high() {
+    let mut input = base_input();
+    input.effective_severity = Severity::Warning;
+    input.verifier = outcome(Verification::Confirmed, 95, true);
+    check(
+        &input,
+        GateAction::Persist,
+        Some(Severity::Warning),
+        Some(95),
+        Some(95),
+        Some(GateStratum::Gated),
+        GateReason::ConfirmedHigh,
+        None,
+    );
+}
+
+#[test]
+fn g14_gate_row_other_post_cap_warning_confirmed_high() {
+    let mut input = base_input();
+    input.effective_severity = Severity::Warning;
+    input.verifier = outcome(Verification::Confirmed, 95, true);
+    check(
+        &input,
+        GateAction::Persist,
+        Some(Severity::Warning),
+        Some(95),
+        Some(95),
+        Some(GateStratum::Gated),
+        GateReason::ConfirmedHigh,
+        None,
+    );
+}
+
+#[test]
+fn below_seam_gate_persists_blocking_for_tests_category() {
+    // Conversion owns the tests cap; the gate sees only the
+    // post-cap severity and must not re-cap by category. If
+    // this reddens, a category cap leaked into gate().
+    let mut input = base_input();
+    input.category = Category::Tests;
+    check(
+        &input,
+        GateAction::Persist,
+        Some(Severity::Blocking),
+        Some(95),
+        Some(95),
+        Some(GateStratum::Gated),
+        GateReason::ConfirmedHigh,
+        None,
+    );
+}
+
+#[test]
+fn g21f_warning_mismatch_keeps_confirmed_high_primary() {
+    // Slice-0 carry-forward (review lead N1): D=Warning over
+    // row 9 with disagreement — the cap is identity here, so
+    // ConfirmedHigh stays primary and the mismatch is retained
+    // as secondary (the G21c shape at Warning).
+    let mut input = base_input();
+    input.effective_severity = Severity::Warning;
+    input.verifier = outcome(Verification::Confirmed, 95, false);
+    check(
+        &input,
+        GateAction::Persist,
+        Some(Severity::Warning),
+        Some(95),
+        Some(95),
+        Some(GateStratum::Gated),
+        GateReason::ConfirmedHigh,
+        Some(GateReason::CategoryMismatch),
+    );
+}
+
 #[test]
 fn g17_boundary_arms() {
     // (70,40): final 70 confirmed+evidence+agrees keeps Blocking;

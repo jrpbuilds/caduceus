@@ -80,7 +80,8 @@ pub struct CandidateCapture {
     /// Finder-reported confidence (Phase 1 has no gate).
     pub finder_confidence: u8,
     pub evidence_resolved: bool,
-    /// True when style/docs blocking was downgraded to warning.
+    /// True when a capped-category (`style|docs|tests|other`)
+    /// blocking proposal was downgraded to warning.
     pub downgraded: bool,
 }
 
@@ -759,10 +760,13 @@ pub(crate) async fn resolve_candidates(
             continue;
         };
 
-        // Style/docs are never blocking (pack rubric, daemon-side).
+        // Style/docs/tests/other are never blocking (pack rubric, daemon-side).
         let proposed = cand.severity;
         let downgraded = proposed == Severity::Blocking
-            && matches!(cand.category, Category::Style | Category::Docs);
+            && matches!(
+                cand.category,
+                Category::Style | Category::Docs | Category::Tests | Category::Other
+            );
         let severity = if downgraded {
             Severity::Warning
         } else {
