@@ -1,7 +1,7 @@
 # Caduceus 3.0 — living architecture
 
-Status: **Draft** (Phase 0 section Accepted for vertical; later phases are
-outlines until their gates). Trunk-based: phases 0–5 merge to `main`
+Status: **Draft** (Phase 0–2 sections Accepted; Phases 3–7 are outlines
+until their gates). Trunk-based: phases 0–5 merge to `main`
 incrementally; `main` is 3.0-dev from Phase 0. No 2.4.0. Short cutover
 branch only for the breaking tail (Phase 2.5 flip + Phase 6 deletions).
 
@@ -23,7 +23,10 @@ install.
 
 ## Decision log (R01–R52)
 
-Nygard-lite. Status: Accepted unless noted. Supersede; do not rewrite.
+Nygard-lite. Status: Accepted unless noted. Supersede; do not rewrite —
+exception: rows amended under Jake's 15 Dec 2026 rulings (R50/R52; see
+Phase 2 §Decision-log amendments) are rewritten in place with the
+superseded text quoted.
 
 | ID | Decision | Status | Default / consequences |
 |---|---|---|---|
@@ -72,12 +75,12 @@ Nygard-lite. Status: Accepted unless noted. Supersede; do not rewrite.
 | R42 | Hermes | Accepted intent | Delete from repo at Phase 6; spin-out adapter only if maintained (Jake leaning yes — schedule Phase 6) |
 | R43 | Findings-as-issues | Accepted | Not in 3.0.0; App must not request Issues-write |
 | R44 | Voice gate | Accepted | Keep; `Comment` channel reused for annotations |
-| R45 | Dead sandbox resolver | Deferred (Phase 5.3) | Delete `resolve_review_sandbox` during lab spec work |
+| R45 | Dead sandbox resolver | Deferred (Phase 5.3) — superseded by Phase 2.5 D5 | Delete `resolve_review_sandbox` during lab spec work |
 | R46 | Packs | Accepted | Core + PHP/Laravel in 3.0.0; rest evidence-driven |
 | R47 | Manifest `setup` | Accepted | Post-3.0.0; interim = manual App registration |
 | R48 | Reference image | Deferred | Keep cert probes decoupled from bridge; delete result-writing scripts |
 | R49 | Non-goals lock | Accepted | Out of 3.0.0: webhooks, hosted/SaaS, GraphQL, central multi-install, L3 packs, egress allowlist, shared cache, $ enforcement |
-| R50 | Eval corpus | Deferred (Phase 2.4) | Corpus + eval harness required for calibration (2.4) and the R20/R21 sign-off; no longer gates the 2.5 flip (superseded in part by Jake's 15 Dec 2026 ruling — see Phase 2 §Decision-log amendments). Jake settles disputed *security* labels; the writer labels the rest. |
+| R50 | Eval corpus | Deferred (Phase 2.4) | Corpus + eval harness required for calibration (2.4) and the R20/R21 sign-off; no longer gates the 2.5 flip (superseded in part by Jake's 15 Dec 2026 ruling — see Phase 2 §Decision-log amendments). Jake settles disputed *security* labels; the writer labels the rest. Earlier R50 text ("Before 2.5 flip") is history. |
 | R51 | Cost display | Deferred (Phase 4) | Tokens + tool calls + wall time + models in check/sticky footer |
 | R52 | Parity/rollback | Superseded (Jake, 15 Dec 2026 22:20 + 22:54 Europe/London) | Flip-when-ready: the written P/R bars **and** the trial-repo e2e + snapshot/rollback-rehearsal mechanics are waived as gates. Retained as flip-record contents (Phase 2 §2.5): build state, Jake's dated flip decision, rollback-trigger signal, sticky-supersession wording. Earlier R52 text ("Written criteria before default flip") is history. |
 
@@ -158,7 +161,7 @@ uv run pytest -q tests/plugin/ tests/integration/bridge_test.py
 
 ### Deferred black boxes
 
-Phases 1–7 outlined below; elaborate one phase ahead at each gate.
+Phases 3–7 outlined below; elaborate one phase ahead at each gate.
 
 ---
 
@@ -557,7 +560,7 @@ per-rule precision trigger (owner: coordinator, priced at sweep).
 > engine log, (3) Jake's dated sign-off, expressly covering the
 > `tests`/`other` warning ceilings and the §4(b) evidence-missing
 > fallback to warning, is recorded here, and (4) the per-category
-> example matrix (G1–G17) and the `rubric_version` stamp are green
+> example matrix (G1–G21) and the `rubric_version` stamp are green
 > in `tests/` under the AGENTS gate. Drafting or stacking a 2.1
 > branch before the lock is permitted; merging it is not. Gate-off
 > and static-exempt rows are exempt from the §2 gate mapping but
@@ -582,7 +585,7 @@ shipped enforcement and says so by this dating.
 | 2.4 Eval harness + calibration | Test-side only, after the capture seam: shared fake-LLM fixture + wiremock shape pins (CI); ignored `live_corpus` over XDG corpus with **matcher fixes** (excluded-match bucket never FP; FN by expected category; lane recall attributed to the W5 partition owner; `disputed-pending` source value; only `gate_decision=persist` rows scored), strict `prep.json` loader, normative metric formulas (blocking precision within-stratum; suppression per-table pinned). S6: denylist enforced at **enumeration** (never fetched absent Jake's prior named clearance), staging 0700 with recorded raw deletion at freeze, enumerated sanitiser composition (gitleaks + credential-pattern/PEM-body redactor + name-scrub + PII/host; allowlist audited, path allowlists for credential rules forbidden, survival = exact demo values), expanded canary gate blocks freeze; 30–50 PR seed, mechanical freeze (hash8+label_versions before any scored run), blind batch adjudication (Jake settles disputed security only; coordinator resolves spot-check; 15% uncertain freeze gate), changelog/`label_version`. Sweep over capture (never persisted rows), stamped `(verifier_model, rubric_version, band pair)` — stale across stamps; pre-registered band-pair grid, all pairs reported. Intervals: **PR-cluster bootstrap** (seed from corpus hash8) is the sign-off interval; finding-level Wilson (pinned formula) printed only labelled iid-assumed. Mirror: changed-files replay is **degraded-mode calibration** (labelled everywhere; `mirror-unavailable` counted in every denominator) with a **≥3-case prod-mirror confirmation subset** before sign-off. §1.9: Jake signs band/lane numbers (global v1 unless evidence justifies per-category) in an R20/R21 amendment, numbers labelled selected-on-corpus unless the confirmation subset covers them; constants+packs+tests move in the same PR | `live_corpus` run-ignored only, never CI; rescore reproduces tables with zero LLM calls; PR ordering (sign→flip default) stated in the amendment |
 | 2.5 Cutover | Flip `auto_review.engine` default `oci → in_process` on one short cutover branch (flip commit first: enum default + `None` arm + doctor advisory inversion incl. base_url-set egress naming + docs; explicit `oci` stays selectable until D7), then deletions D1–D7 each own commit, tree green between, `rg` callers=0 proof in the PR (patterns incl. env-prefix couplings): D1 OCI tail of `run_review_claim`; D2 bridge review mode (+`fixtures.rs` PR-env lists shrink, both set-equality pins); D3 contract PR arm + `WorkTarget::PullRequest` variant + supervisor flag (+`engine_probe`/`RuntimeFacts.review_worktree_root` die here); D4 `review_prompt.rs` (+audit re-export, posture-catalogue strings); D5 `resolve_review_sandbox*` (R45 superseded here — zero prod callers); D6 integrity route + `ReviewSourceMutation` (+`audit.rs:158`, `error_classify_test.rs:48`); D7 worktree create path + `ReviewEngine::Oci` (+`lib.rs:93` re-export; GC sweep retained one release behind an enumerated proof allowlist). Phase 6 boundary stays (issue path, TrustedHost, Hermes, renames, v1 reading + v1 renderer/arm, mirror/quarantine, generic OCI machinery) | Flip record completed below; post-flip AGENTS gate green |
 
-Token ceiling (D6, with 2.2/2.3): `auto_review.token_ceiling:
+Token ceiling (wave-1 decision D6; with 2.2/2.3): `auto_review.token_ceiling:
 Option<u64>` (absent = off, `0` rejected at load; **no** fifth
 `CADUCEUS_LLM_*` env var — R04). Checked quantity counted **per
 response** (total ?? same-response prompt+completion; saturating;
@@ -627,8 +630,6 @@ alone (`live_corpus`, run-ignored only — never in the CI gate).
   30 days, `run_retention_days` class)
 
 ### 2.5 Flip record
-
-> ### 2.5 Flip record
 > - Date / flip decision by: <Jake, Europe/London date>
 > - Build state flipped: <head SHA; verifier+gate+lanes+synthesis in;
 >   harness smoke result (fake/wiremock smoke — not the waived
