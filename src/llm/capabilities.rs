@@ -241,8 +241,7 @@ pub fn capabilities_path(state_dir: &Path) -> PathBuf {
 pub fn key_fingerprint(api_key: Option<&str>) -> String {
     match api_key {
         Some(key) if !key.is_empty() => {
-            // codeql[rust/weak-sensitive-data-hashing]
-            let digest = Sha256::digest(key.as_bytes());
+            let digest = Sha256::digest(key.as_bytes()); // codeql[rust/weak-sensitive-data-hashing]
             hex_encode(&digest[..8])
         }
         _ => "nokey".to_string(),
