@@ -775,10 +775,13 @@ async fn loop_malformed_candidate_drops_without_repair() {
     let root = tempdir("loop-decode-mixed");
     let h = harness(&root).await;
     let prep = prep_for(&h).await;
-    let malformed = FINDING_JSON.replace("\"confidence\":80", "\"confidence\":999");
     let valid_inner = FINDING_JSON
         .trim_start_matches("{\"findings\":[")
         .trim_end_matches("]}");
+    // Overflow applied to the item itself (barkley gen-1 nit:
+    // replacing inside the whole document made the item fail
+    // on the nested `findings` field instead).
+    let malformed = valid_inner.replace("\"confidence\":80", "\"confidence\":999");
     let doc = format!("{{\"findings\":[{malformed},{valid_inner}]}}");
     let client = FakeClient::new(vec![json_response(&doc)]);
 
