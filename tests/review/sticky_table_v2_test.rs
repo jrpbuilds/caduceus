@@ -540,15 +540,12 @@ fn migrated_v2_token_and_pem_content_renders_deidentified() {
         "ABCDEFGHSECRETLINE",
         "sk-1234567890abcdef",
     ] {
-        assert!(
-            !rendered.contains(secret),
-            "migrated secret {secret} published:\n{rendered}"
-        );
+        // No secret/rendered interpolation in failure messages:
+        // CodeQL cleartext-logging flags panic output carrying
+        // the tainted render (alert #11 on this test).
+        assert!(!rendered.contains(secret), "migrated secret published");
     }
-    assert!(
-        rendered.contains("summary"),
-        "summary still renders:\n{rendered}"
-    );
+    assert!(rendered.contains("summary"), "summary still renders");
 }
 
 #[test]

@@ -1726,16 +1726,14 @@ async fn finding_text_with_token_shape_is_redacted_at_minting() {
     let review = result.review.as_ref().expect("review present");
     assert_eq!(review.findings.len(), 1);
     let f = &review.findings[0];
+    // Failure messages stay interpolation-free (CodeQL
+    // cleartext-logging, cf. sticky alert #11): the body is
+    // derived from a secret-shaped literal.
     assert!(
         !f.body.contains("ghp_1234567890abcdef"),
-        "token shape in minted body: {}",
-        f.body
+        "token shape in minted body"
     );
-    assert!(
-        f.body.contains("«redacted»"),
-        "redaction marker: {}",
-        f.body
-    );
+    assert!(f.body.contains("«redacted»"), "redaction marker");
     let doc = serde_json::to_string(&result).expect("serializes");
     assert!(
         !doc.contains("ghp_1234567890abcdef"),
