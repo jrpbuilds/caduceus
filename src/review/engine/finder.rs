@@ -361,7 +361,7 @@ Reply with exactly one JSON object and nothing else:\n\
 Evidence entries are pointers only (path + line range inside the diff); \
 never invent snippet text.";
 
-fn untrusted_block(heading: &str, body: &str, secret: Option<&str>) -> String {
+pub(crate) fn untrusted_block(heading: &str, body: &str, secret: Option<&str>) -> String {
     let redacted = redact_secret_value(body, secret);
     let scrubbed = crate::infra::error::scrub(&redacted);
     let fenced = crate::worker::prompt::sanitise_fences(&scrubbed);
@@ -372,7 +372,7 @@ fn untrusted_block(heading: &str, body: &str, secret: Option<&str>) -> String {
 /// so control characters and backticks never reach the heading
 /// (security M1 — a newline filename would otherwise put
 /// attacker text structurally outside the fence).
-fn heading_safe_path(path: &str) -> String {
+pub(crate) fn heading_safe_path(path: &str) -> String {
     path.chars()
         .map(|c| if c.is_control() || c == '`' { '?' } else { c })
         .collect()
