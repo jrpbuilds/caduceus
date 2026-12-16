@@ -9,6 +9,7 @@ caduceus run
 caduceus status [--json]
 caduceus doctor [--json] [--skip-canary] [--canary-image IMG]
               [--config-check] [--config PATH]
+              [--llm-probe] [--record-thinking CLASS]
 caduceus worktree-gc [--older-than-days N] [--dry-run]
 caduceus queue                              # list (default)
 caduceus queue show [<owner/repo#n>] [--json]
@@ -44,7 +45,7 @@ caduceus setup [--dry-run]
 |---|---|
 | `run` | `0` Processed / Idle / Cancelled; `1` Failed |
 | `status` | `0` valid state; `1` corrupt state or queue; `2` no state |
-| `doctor` | `0`; `1` when the readiness verdict is `Unavailable`, or (`--config-check`) when 3.0 migration findings exist |
+| `doctor` | `0`; `1` when the readiness verdict is `Unavailable`, or (`--config-check`) when 3.0 migration findings exist. With `--llm-probe`: `0` probe passed, `1` probe failed (see the probe exit table in the doctor section), `2` probe config fault |
 | all others | `0` on success; non-zero on error |
 
 ## run
@@ -64,14 +65,49 @@ machine-readable report (`version` currently `7.8.0`). Hermes
 `/caduceus-status` renders the same facts in a compact chat summary. Exits
 `2` when no state exists yet, `1` on corrupt state or queue, `0` otherwise.
 
-## doctor [--json] [--skip-canary] [--canary-image IMG] [--canary-command CMD] [--config-check] [--config PATH]
+## doctor [--json] [--skip-canary] [--canary-image IMG] [--canary-command CMD] [--config-check] [--config PATH] [--llm-probe] [--record-thinking CLASS]
 
 With `--config-check`, preview Caduceus 3.0 config migration issues (keys
 3.0 removes or renames) as a checklist and exit `1` when findings exist,
 without loading the daemon config, running readiness checks, or writing
 state. `--config PATH` selects the file to check (default: the standard
 load chain). This is a preview only — valid 2.x configs still load
-unchanged.
+unchanged. `--config-check` also prints a cleartext-HTTP advisory
+warning when `CADUCEUS_LLM_BASE_URL` is `http://` and an API key is
+configured (loopback/LAN/public wording; advisory only — the exit
+code is unchanged).
+
+With `--llm-probe`, actively probe the configured LLM gateway and
+model(s) and persist capability rows to
+`<state_dir>/llm-capabilities.json` (mode 0600, atomic replace) for
+later ticks. The probe sends synthetic tiny-schema requests only —
+never repo or diff content — walks the structured-output tiers
+(strict → non-strict → json_object) judging each by typed decode,
+checks auto/forced tool calling and `high` effort acceptance, and
+budgets **attempts = actual HTTP sends** (retries and downgrade
+resends included), capped at 24 sends per model; hitting the cap
+aborts that model's matrix with a partial row still written. It
+requires `auto_review.engine: in_process` and conflicts with
+`--config-check`, `--skip-canary`, `--canary-image`, and
+`--canary-command`. It does not run readiness or the canary and
+writes no informational doctor report; the plain readiness doctor
+never reads the capabilities file. `--record-thinking CLASS`
+(`safe`, `needs_preservation`, `silent_off`, `incompatible`,
+`n_a_thinking`) additionally deposits a manually determined
+thinking-mode class into the rows written by this run. Rotating the API key
+orphans existing rows by design (rows are keyed by a key
+fingerprint); re-run the probe after rotation. Probe exit codes:
+
+| Exit | Condition | Row written? |
+|---|---|---|
+| `0` | Probe completed; a structured tier passed and tools are usable (a higher-tier FAIL-DROP is recorded with `diagnostic: fail_drop`) | Yes |
+| `1` | Tools unusable, every structured tier failed, serving-tier FAIL-DROP with no passing lower tier, gateway unreachable, any `401`, or the row could not be persisted (`diagnostic: record_write_failed`) | Yes, except unreachable / any-`401` models (no row written for that model; verdicts from the same run are discarded and any incumbent row is left untouched) |
+| `2` | In-probe config fault: missing model or base URL, blank/invalid base URL (userinfo/query/fragment, bad scheme), or engine not in-process. Zero sends are made | No |
+
+Clap usage errors (unknown flags or values) also exit `2`, without
+the JSON envelope; they are not probe config faults. Config-load
+failures before the probe starts keep the plain doctor exit `1`,
+also without the envelope.
 
 Check live OCI production readiness and print a human summary or JSON. The
 optional diagnostic canary runs the real executor path against a pinned image;

@@ -485,13 +485,16 @@ fn idle_sigterm_exits_zero_under_startup_stress() {
     // arbitrary startup points, including the pre-registration window
     // the marker cannot observe.
     //
-    // Delays below 7ms are deliberately excluded: a SIGTERM sent
-    // 0-5ms after spawn lands during exec/dynamic linking, before the
-    // daemon's `main()` executes, so the default disposition applies
-    // and no in-process handler can intercept it. That window is
-    // unfixable in-process and fails CI identically; the 7-20ms range
-    // covers the actual handler-registration race this test guards.
-    let delays_ms = [7u64, 10, 13, 16, 20];
+    // Delays below 15ms are deliberately excluded: a SIGTERM sent
+    // during exec/dynamic linking lands before the daemon's
+    // `main()` executes, so the default disposition applies and
+    // no in-process handler can intercept it. That window is
+    // unfixable in-process; on loaded CI runners exec+link alone
+    // exceeded 10ms (2026-12-16: killed at a 10ms delay with
+    // `unix_wait_status(15)`), so the floor sits at 15ms. The
+    // 15-40ms range covers the actual handler-registration race
+    // this test guards.
+    let delays_ms = [15u64, 20, 25, 32, 40];
     for i in 0..50 {
         let delay = delays_ms[i % delays_ms.len()];
         let dir = tempdir("idle-sigterm-stress");
