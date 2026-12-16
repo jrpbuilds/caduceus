@@ -389,6 +389,13 @@ fn extended_redactor_strips_token_shapes() {
         ),
         ("sk-1234567890abcdef", "sk-1234567890abcdef"),
         ("Bearer abcdefgh12345678", "abcdefgh12345678"),
+        ("xoxb-1234567890abcd", "xoxb-1234567890abcd"),
+        ("xoxp-1234567890abcd", "xoxp-1234567890abcd"),
+        (
+            "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3AAAA",
+            "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3AAAA",
+        ),
+        ("DB_PASSWORD=hunter2longvalue", "hunter2longvalue"),
     ] {
         let out = redact_all_credential_patterns(&format!("value {shape} end"));
         assert!(!out.contains(secret), "shape {shape} leaked:\n{out}");
@@ -407,6 +414,62 @@ fn extended_redactor_strips_token_shapes() {
         let out = redact_all_credential_patterns(&format!("x {gone} y"));
         assert!(!out.contains(gone), "8-char {gone} must redact:\n{out}");
     }
+}
+
+#[test]
+fn extended_redactor_unquoted_assignment_guard() {
+    use caduceus::review::engine::static_analysis::redact_all_credential_patterns;
+
+    // Positives: env-style, no spaces around `=`. The lowercase rows are
+    // ruling condition (i) — without them an uppercase-narrowed pattern
+    // would pass every other pin while losing lowercase recall.
+    let out = redact_all_credential_patterns("cfg api_key=abcdef1234567890 end");
+    assert!(
+        !out.contains("abcdef1234567890"),
+        "lowercase api_key= leaked:\n{out}"
+    );
+    let out = redact_all_credential_patterns("cfg db_password=hunter2longvalue end");
+    assert!(
+        !out.contains("hunter2longvalue"),
+        "lowercase db_password= leaked:\n{out}"
+    );
+    // Quoted but prefixed: assert explicitly (checklist A2.3). The quoted
+    // rule's `\b` misses inside DB_PASSWORD; the unquoted arm's `\S{8,}`
+    // swallows the quoted value. Either arm redacting satisfies this pin.
+    let out = redact_all_credential_patterns("cfg DB_PASSWORD=\"hunter2long\" end");
+    assert!(
+        !out.contains("hunter2long"),
+        "prefixed quoted DB_PASSWORD leaked:\n{out}"
+    );
+
+    // Negatives: prose shapes stay unredacted (no-space guard is the
+    // separator — colon+spaces and spaced `=` both fall outside it).
+    for prose in ["password: correct horse battery", "secret = recipe-idea"] {
+        let out = redact_all_credential_patterns(prose);
+        assert!(out.contains(prose), "prose redacted:\n{prose}\n->\n{out}");
+    }
+
+    // Floor (ruling condition (iii)): 7-char value unredacted by design —
+    // matches the quoted arm's honest 8-char floor. Do not lower it.
+    let out = redact_all_credential_patterns("cfg DB_PASSWORD=hunter2 end");
+    assert!(
+        out.contains("DB_PASSWORD=hunter2"),
+        "7-char floor value must survive by design:\n{out}"
+    );
+
+    // FP probes (ruling condition (ii)): keyword+`\w*` over-matches here BY
+    // ACCEPTED DESIGN — over-redaction in a redactor is fail-closed. The
+    // outcome is stated in the PR body; silence is not acceptable.
+    let out = redact_all_credential_patterns("cfg secretary=abcdef1234567890 end");
+    assert!(
+        !out.contains("abcdef1234567890"),
+        "secretary= probe outcome changed — restate in PR body:\n{out}"
+    );
+    let out = redact_all_credential_patterns("cfg passwordless=abcdef1234567890 end");
+    assert!(
+        !out.contains("abcdef1234567890"),
+        "passwordless= probe outcome changed — restate in PR body:\n{out}"
+    );
 }
 
 #[test]

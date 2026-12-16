@@ -133,10 +133,13 @@ pub struct StaticReport {
     pub hits_dropped: usize,
 }
 
-/// Token shapes in the extended redaction set (D7-6/A1(a)):
-/// GitHub personal-access tokens, fine-grained PATs, `sk-` keys,
-/// and bearer credentials. Minimum lengths keep ordinary prose
-/// ("sk-" prefixes, short words) out of the redactor.
+/// Token shapes in the extended redaction set (D7-6/A1(a),
+/// extended by #518): GitHub personal-access tokens,
+/// fine-grained PATs, `sk-` keys, bearer credentials, Slack
+/// `xox[baprs]-` tokens, bare JWTs, and unquoted env-style
+/// credential assignments (no-space `=` guard). Minimum
+/// lengths keep ordinary prose ("sk-" prefixes, short words)
+/// out of the redactor.
 fn token_shape_regexes() -> &'static [Regex] {
     static TOKEN_SHAPES: OnceLock<Vec<Regex>> = OnceLock::new();
     TOKEN_SHAPES.get_or_init(|| {
@@ -145,6 +148,9 @@ fn token_shape_regexes() -> &'static [Regex] {
             r"github_pat_[A-Za-z0-9_]{8,}",
             r"sk-[A-Za-z0-9_-]{8,}",
             r"(?i)\bBearer\s+\S{8,}",
+            r"xox[baprs]-[A-Za-z0-9-]{10,}",
+            r"eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+",
+            r"\w*(?i:password|passwd|secret|api[_-]?key)\w*=\S{8,}",
         ]
         .iter()
         .map(|pattern| Regex::new(pattern).expect("token shape pattern must compile"))
