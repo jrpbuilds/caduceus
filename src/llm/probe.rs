@@ -562,10 +562,7 @@ async fn probe_model(
                 }
                 report.tools.forced = match &outcome.response {
                     Some(response) if tool_call_matches(response) => TierVerdict::Pass,
-                    Some(response) => {
-                        record_usage(response);
-                        TierVerdict::FailDrop
-                    }
+                    Some(_) => TierVerdict::FailDrop,
                     None => TierVerdict::FailLoud,
                 };
                 if let Some(response) = &outcome.response {
