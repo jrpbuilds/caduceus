@@ -141,7 +141,7 @@ fn token_shape_regexes() -> &'static [Regex] {
     static TOKEN_SHAPES: OnceLock<Vec<Regex>> = OnceLock::new();
     TOKEN_SHAPES.get_or_init(|| {
         [
-            r"(?:ghp|gho)_[A-Za-z0-9]{8,}",
+            r"(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{8,}",
             r"github_pat_[A-Za-z0-9_]{8,}",
             r"sk-[A-Za-z0-9_-]{8,}",
             r"(?i)\bBearer\s+\S{8,}",

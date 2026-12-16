@@ -1709,3 +1709,36 @@ fn prompt_backstop_cut_floors_to_char_boundary_with_multibyte_tail() {
         "backstop cut at the section boundary, dropping the oversized prior block"
     );
 }
+
+#[tokio::test]
+async fn finding_text_with_token_shape_is_redacted_at_minting() {
+    // A1(a) finder-side pin: a candidate whose model text carries
+    // a token shape publishes neither the shape nor the raw
+    // candidate text anywhere in the persisted document.
+    let root = tempdir("slice-token-mint");
+    let h = harness(&root, false).await;
+    let prep = prep_for(&h).await;
+    let client = FakeClient::new(vec![json_response(&candidate_json("ghp_1234567890abcdef"))]);
+
+    let result = run_engine(&client, &prep, &h.tools, &inputs(&h.cfg))
+        .await
+        .expect("engine run");
+    let review = result.review.as_ref().expect("review present");
+    assert_eq!(review.findings.len(), 1);
+    let f = &review.findings[0];
+    assert!(
+        !f.body.contains("ghp_1234567890abcdef"),
+        "token shape in minted body: {}",
+        f.body
+    );
+    assert!(
+        f.body.contains("«redacted»"),
+        "redaction marker: {}",
+        f.body
+    );
+    let doc = serde_json::to_string(&result).expect("serializes");
+    assert!(
+        !doc.contains("ghp_1234567890abcdef"),
+        "token shape anywhere in persisted doc"
+    );
+}

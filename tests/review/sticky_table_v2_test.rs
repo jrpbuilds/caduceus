@@ -9,7 +9,8 @@ use caduceus::review::sticky_comment::{
     marker_for_generation, render_sticky_comment_v3, RenderInputV3, STICKY_COMMENT_MAX_BYTES,
 };
 use caduceus::review::{
-    Category, Evidence, FindingV3, GateStratum, ReviewV3, RunMetaV3, Severity, TokenUsage, Verdict,
+    parse_review_result_any, Category, Evidence, FindingV3, GateStratum, ReviewV3, RunMetaV3,
+    Severity, TokenUsage, Verdict,
 };
 
 const SHA: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
@@ -469,5 +470,100 @@ fn t15_footer_token_forms_follow_wa1_display_rule() {
     assert!(
         a.contains("Degraded: loop exhausted"),
         "degraded note:\n{a}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// B1: migrated v2 content renders de-identified through v3
+// ---------------------------------------------------------------------------
+
+#[test]
+fn migrated_v2_token_and_pem_content_renders_deidentified() {
+    // A v2 blob minted under the pre-extension narrow set: token
+    // shapes in every text field plus a PEM body in the snippet.
+    // Migration carries the text verbatim; the canonical v3
+    // renderer must de-identify at display (B1).
+    let v2_json = serde_json::json!({
+        "schema_version": 2,
+        "status": "success",
+        "review": {
+            "verdict": "pass",
+            "summary": "summary ghp_1234567890abcdef here",
+            "findings": [{
+                "id": "f_0123456789abcdef0123456789abcdef",
+                "severity": "warning",
+                "category": "security",
+                "confidence": 85,
+                "title": "leak ghp_1234567890abcdef title",
+                "body": "body Bearer abcdefgh12345678 text",
+                "path": "src/main.rs",
+                "line": 10,
+                "line_end": 12,
+                "symbol": null,
+                "evidence": [{
+                    "path": "src/main.rs",
+                    "line_start": 10,
+                    "line_end": 12,
+                    "snippet": "-----BEGIN RSA PRIVATE KEY-----\nABCDEFGHSECRETLINE\n-----END RSA PRIVATE KEY-----"
+                }],
+                "repro": {"kind": "command", "detail": "run sk-1234567890abcdef now"},
+                "remediation": "fix ghp_1234567890abcdef promptly",
+                "source_finder": "core",
+                "verifier": null,
+                "legacy": false
+            }]
+        },
+        "meta": {
+            "engine_version": "caduceus-engine-1",
+            "finder_model": "finder-x",
+            "verifier_model": null,
+            "synth_model": null,
+            "usage": null,
+            "tool_calls": 0,
+            "started_at": null,
+            "finished_at": null,
+            "migrated_from_schema_version": null
+        }
+    })
+    .to_string();
+    let canon = parse_review_result_any(&v2_json).expect("v2 migrates");
+    // Provenance: migration itself stays verbatim (blob text
+    // immutable) — de-identification is a display-boundary act.
+    let raw = &canon.review.as_ref().unwrap().findings[0];
+    assert!(raw.body.contains("abcdefgh12345678"), "blob stays verbatim");
+
+    let review = canon.review.as_ref().expect("review");
+    let rendered = render_sticky_comment_v3(&input(review, Some(&canon.meta)));
+    for secret in [
+        "ghp_1234567890abcdef",
+        "abcdefgh12345678",
+        "ABCDEFGHSECRETLINE",
+        "sk-1234567890abcdef",
+    ] {
+        assert!(
+            !rendered.contains(secret),
+            "migrated secret {secret} published:\n{rendered}"
+        );
+    }
+    assert!(
+        rendered.contains("summary"),
+        "summary still renders:\n{rendered}"
+    );
+}
+
+#[test]
+fn t15_migrated_counts_zero_footer_is_bare_not_partial() {
+    // Discriminating migrated-row pin (A3 M2): usage present with
+    // all counts zero (the migration shape) renders the bare
+    // legacy figure — never a partial caption.
+    let rev = review(vec![finding("x", Severity::Warning)]);
+    let m = meta(); // usage Some(150), all counts 0
+    assert_eq!(m.usage_calls_total, 0);
+    let a = render_sticky_comment_v3(&input(&rev, Some(&m)));
+    assert!(a.contains("Tokens: 150 ·"), "bare migrated figure:\n{a}");
+    assert!(!a.contains("partial sum"), "no partial caption:\n{a}");
+    assert!(
+        !a.contains("reporting calls only"),
+        "no reporting-calls caption:\n{a}"
     );
 }

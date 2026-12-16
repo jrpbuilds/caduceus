@@ -110,6 +110,10 @@ pub async fn run_engine<C: ChatClient>(
         .as_deref()
         .map(|note| synth::scrub_blob_field(note, inputs.secret.as_deref()))
         .filter(|note| !note.is_empty());
+    // The summary carries the same scrubbed note as the wire
+    // `degraded_reason` (M1): the blob summary is a persisted
+    // field under the D7-27 composition, never the raw note.
+    let summary_degraded = degraded_reason.clone();
     let meta = synth::build_meta(
         Some(outcome.model_used),
         usage,
@@ -125,7 +129,7 @@ pub async fn run_engine<C: ChatClient>(
         prep,
         &findings,
         &drop_histogram,
-        outcome.degraded.as_deref(),
+        summary_degraded.as_deref(),
         is_provisional(&meta, &findings),
     );
     let result = ReviewResultV3 {

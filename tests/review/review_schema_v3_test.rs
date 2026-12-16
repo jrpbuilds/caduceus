@@ -356,6 +356,7 @@ fn t4_native_v3_round_trips_and_carries_wire_fields() {
     finding.remove("gate");
     finding.remove("legacy");
     let meta = value["meta"].as_object_mut().unwrap();
+    meta.remove("gate_ran");
     meta.remove("rubric_version");
     meta.remove("lane_failures");
     meta.remove("degraded_reason");
@@ -469,6 +470,22 @@ fn t7_history_loads_mixed_versions_and_rejects_invalid_v3() {
     );
     assert!(
         format!("{err:?}").contains("ReviewResultV2/V3"),
+        "got: {err:?}"
+    );
+
+    // Cap violation in history (A3 m4): finder_confidence 101
+    // rejects through the same branch end-to-end.
+    let mut bad = native_v3();
+    bad.review.as_mut().unwrap().findings[0].finder_confidence = Some(101);
+    let bad_json = serde_json::to_string(&bad).unwrap();
+    let err = parse_review_history(&history_text(vec![("run-cap".into(), bad_json)]))
+        .expect_err("cap-violating v3 rejected");
+    assert!(
+        matches!(err, CaduceusError::StateCorrupt { .. }),
+        "got: {err:?}"
+    );
+    assert!(
+        format!("{err:?}").contains("finder_confidence"),
         "got: {err:?}"
     );
 }
@@ -652,6 +669,20 @@ fn t19_gate_coherence_rules() {
         "requires a static: source_finder",
     );
 
+    // StaticExempt with a verifier outcome rejects even on a
+    // static: source (A3 M1 — the last unpinned WA-6 cell).
+    let mut doc = native_v3();
+    {
+        let f = finding_mut(&mut doc);
+        f.gate = Some(GateStratum::StaticExempt);
+        f.source_finder = "static:core/merge-conflict-marker".to_string();
+        // verifier stays Some from the fixture.
+    }
+    expect_config_contains(
+        &validate_review_result_v3(&doc).expect_err("static_exempt with verifier"),
+        "static_exempt must not carry a verifier outcome",
+    );
+
     let mut doc = native_v3();
     finding_mut(&mut doc).gate = Some(GateStratum::VerifierError);
     expect_config_contains(
@@ -708,6 +739,32 @@ fn t19_gate_coherence_rules() {
         f.confidence = 30;
     }
     validate_review_result_v3(&doc).expect("gate None is unconstrained");
+
+    // Acceptance-side cells (A3 m5): Gated+Uncertain at/above the
+    // drop band validates; GateOff may carry Blocking; a
+    // VerifierError Suggestion validates (cap never promotes).
+    let mut doc = native_v3();
+    finding_mut(&mut doc).verifier.as_mut().unwrap().verdict = Verification::Uncertain;
+    validate_review_result_v3(&doc).expect("gated uncertain >= 40 validates");
+
+    let mut doc = native_v3();
+    {
+        let f = finding_mut(&mut doc);
+        f.gate = Some(GateStratum::GateOff);
+        f.verifier = None;
+        f.severity = Severity::Blocking;
+    }
+    doc.review.as_mut().unwrap().verdict = Verdict::Fail;
+    validate_review_result_v3(&doc).expect("gate_off blocking validates");
+
+    let mut doc = native_v3();
+    {
+        let f = finding_mut(&mut doc);
+        f.gate = Some(GateStratum::VerifierError);
+        f.verifier = None;
+        f.severity = Severity::Suggestion;
+    }
+    validate_review_result_v3(&doc).expect("verifier_error suggestion validates");
 }
 
 // ---------------------------------------------------------------------------
@@ -906,4 +963,23 @@ fn t24_rubric_strata_inferred_never_stored() {
     let migrated =
         parse_review_result_any(&serde_json::to_string(&native_v2(None)).unwrap()).unwrap();
     assert_eq!(migrated.meta.rubric_version, None);
+}
+
+// ---------------------------------------------------------------------------
+// B1 egress pin: prior-findings projection redacts migrated titles
+// ---------------------------------------------------------------------------
+
+#[test]
+fn prior_findings_projection_redacts_token_shapes() {
+    let mut doc = native_v2(None);
+    doc.review.as_mut().unwrap().findings[0].title = "leak ghp_1234567890abcdef here".to_string();
+    let canon = migrate_v2_to_v3(doc);
+    let projected = prior_findings_from(&canon);
+    assert_eq!(projected.len(), 1);
+    assert!(
+        !projected[0].title.contains("ghp_1234567890abcdef"),
+        "token shape egressed via prior findings: {}",
+        projected[0].title
+    );
+    assert!(projected[0].title.contains("«redacted»"));
 }

@@ -395,8 +395,16 @@ fn neutralise_model_text(text: &str) -> String {
     out
 }
 
+/// Details-block text preparation (v3 renderer only — the v1
+/// renderer never calls this): extended credential-pattern
+/// redaction first (mirroring [`escape_table_cell`]'s order),
+/// then marker/HTML neutralisation and fence sanitisation.
+/// The redaction is load-bearing for migrated v1/v2 rows,
+/// whose text was minted under the pre-extension narrow set
+/// and reaches this renderer verbatim via migration (B1).
 fn neutralised(text: &str) -> String {
-    crate::worker::prompt::sanitise_fences(&neutralise_model_text(text))
+    let redacted = crate::review::engine::static_analysis::redact_all_credential_patterns(text);
+    crate::worker::prompt::sanitise_fences(&neutralise_model_text(&redacted))
 }
 
 fn finding_location(finding: &FindingV3) -> String {
@@ -619,7 +627,11 @@ pub fn render_sticky_comment_v3(input: &RenderInputV3<'_>) -> String {
     let mut out = String::with_capacity(head.len() + review.summary.len());
     out.push_str(&head);
 
-    let summary = neutralise_model_text(&review.summary);
+    // Extended-redact before neutralising (B1): migrated
+    // summaries were minted under the pre-extension narrow set.
+    let summary = neutralise_model_text(
+        &crate::review::engine::static_analysis::redact_all_credential_patterns(&review.summary),
+    );
     let summary_len = summary.len() + 2;
     let mut summary_clipped = false;
     if summary_len > remaining {

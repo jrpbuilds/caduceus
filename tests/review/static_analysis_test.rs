@@ -380,6 +380,9 @@ fn extended_redactor_strips_token_shapes() {
     for (shape, secret) in [
         ("ghp_1234567890abcdef", "ghp_1234567890abcdef"),
         ("gho_1234567890abcdef", "gho_1234567890abcdef"),
+        ("ghu_1234567890abcdef", "ghu_1234567890abcdef"),
+        ("ghs_1234567890abcdef", "ghs_1234567890abcdef"),
+        ("ghr_1234567890abcdef", "ghr_1234567890abcdef"),
         (
             "github_pat_11ABCDEFG0aBcDeFgHiJk",
             "github_pat_11ABCDEFG0aBcDeFgHiJk",
@@ -393,6 +396,17 @@ fn extended_redactor_strips_token_shapes() {
     // Short lookalikes are prose, not credentials.
     let out = redact_all_credential_patterns("a sk- short mention and ghp_x");
     assert!(out.contains("sk- short"), "short prose kept:\n{out}");
+    // Boundary (A3 m2): 7-char payloads survive, 8-char redact.
+    for (kept, gone) in [
+        ("sk-1234567", "sk-12345678"),
+        ("ghp_1234567", "ghp_12345678"),
+        ("Bearer 1234567", "Bearer 12345678"),
+    ] {
+        let out = redact_all_credential_patterns(&format!("x {kept} y"));
+        assert!(out.contains(kept), "7-char {kept} must survive:\n{out}");
+        let out = redact_all_credential_patterns(&format!("x {gone} y"));
+        assert!(!out.contains(gone), "8-char {gone} must redact:\n{out}");
+    }
 }
 
 #[test]
