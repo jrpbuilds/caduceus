@@ -49,7 +49,7 @@ pub const MAX_EVIDENCE_SPAN_LINES: u32 = 64;
 /// Title/body/discussion block caps inside the prompt.
 const MAX_META_BLOCK_BYTES: usize = 64 * 1024;
 /// Bounded repair-feedback summary fed back on retry.
-const MAX_REPAIR_NOTE_BYTES: usize = 2048;
+pub(crate) const MAX_REPAIR_NOTE_BYTES: usize = 2048;
 
 /// Drop-reason labels (histogram keys in the summary).
 pub const DROP_INVALID: &str = "invalid_candidate";
@@ -57,11 +57,16 @@ pub const DROP_UNRESOLVED: &str = "unresolved_evidence";
 pub const DROP_VOICE: &str = "voice_rejected";
 pub const DROP_OVER_CAP: &str = "over_cap";
 
-/// One dropped candidate, counted by reason.
+/// One dropped candidate, counted by reason. `count` is 1
+/// for individually labelled drops; the bounded-enumeration
+/// aggregate (#514 review, A1 major 1) carries the excess
+/// malformed count in a single entry so the histogram total
+/// stays exact while the drops vec stays bounded.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CapturedDrop {
     pub reason: &'static str,
     pub label: String,
+    pub count: u64,
 }
 
 /// A validated candidate as captured pre-gate (B8): the finding
@@ -99,8 +104,8 @@ impl FinderOutcome {
         let mut counts: Vec<(String, u64)> = Vec::new();
         for drop in &self.drops {
             match counts.iter_mut().find(|(r, _)| r == drop.reason) {
-                Some((_, n)) => *n += 1,
-                None => counts.push((drop.reason.to_string(), 1)),
+                Some((_, n)) => *n += drop.count,
+                None => counts.push((drop.reason.to_string(), drop.count)),
             }
         }
         counts.sort_by(|a, b| a.0.cmp(&b.0));
@@ -148,7 +153,25 @@ impl std::fmt::Debug for FinderInputs<'_> {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct CandidateDoc {
-    findings: Vec<Candidate>,
+    // Raw items (#507): the root decodes strictly (object with
+    // exactly this array), then each item is decoded into
+    // `Candidate` individually so one malformed candidate
+    // cannot reject the whole document. RawValue preserves
+    // the exact item text, so per-item strictness (unknown
+    // fields, duplicate fields, u8 overflow, enum domains)
+    // is identical to decoding the document in one pass.
+    findings: Vec<Box<serde_json::value::RawValue>>,
+}
+
+/// Result of decoding one finder reply (#507): the candidates
+/// that decoded, the per-item decode failures as counted
+/// `invalid_candidate` drops, and the raw item count (the
+/// "had candidates" signal for repair decisions — malformed
+/// items count as attempted findings).
+pub(crate) struct ParsedCandidates {
+    pub candidates: Vec<Candidate>,
+    pub drops: Vec<CapturedDrop>,
+    pub item_count: usize,
 }
 
 #[derive(Debug, Deserialize)]
@@ -203,9 +226,63 @@ fn repro_kind(kind: &str) -> Option<ReproKind> {
     }
 }
 
+/// Shared drop-label construction (A1 major 2): extended
+/// credential redaction, control/newline flattening, then
+/// the historical 80-byte char-boundary bound. Labels reach
+/// repair prompts (and, from 2.1, capture records), so they
+/// are minted to the same standard as every other
+/// republication surface. Never echoes raw item text beyond
+/// the (redacted) title string.
+fn drop_label(title: &str) -> String {
+    let redacted = redact_all_credential_patterns(title);
+    let flattened: String = redacted
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    truncate_bytes(flattened.trim(), 80)
+}
+
+/// Bounded label for a decode-dropped item: the item's own
+/// title when it carries a string one (through
+/// [`drop_label`]), else a fixed placeholder.
+///
+/// Note (barkley gen=2): the title is extracted via a lenient
+/// `Value` reparse, which is last-wins for duplicate `title`
+/// keys — the diagnostic label may therefore show the second
+/// title of a duplicate-title item. Diagnostic-only today
+/// (labels reach repair prompts, never persisted state, and
+/// are redacted/bounded regardless); deterministic first-wins
+/// extraction is deferred to the 2.1 capture seam if drop
+/// labels ever persist there.
+fn undecodable_label(raw: &str) -> String {
+    let title = serde_json::from_str::<serde_json::Value>(raw)
+        .ok()
+        .and_then(|v| {
+            v.get("title")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_string)
+        });
+    match title {
+        Some(t) => {
+            let label = drop_label(&t);
+            if label.is_empty() {
+                "(undecodable candidate)".to_string()
+            } else {
+                label
+            }
+        }
+        None => "(undecodable candidate)".to_string(),
+    }
+}
+
 /// Strip an optional markdown fence, then parse the candidate
-/// document. Errors are short strings safe to feed back.
-pub(crate) fn parse_candidates(content: &str) -> Result<Vec<Candidate>, String> {
+/// document (#507): the root must decode strictly (object
+/// with a `findings` array — root faults still error here and
+/// consume the document-level repair retry as before), but
+/// each array item decodes individually; failures become
+/// counted `invalid_candidate` drops instead of rejecting
+/// the document. Errors are short strings safe to feed back.
+pub(crate) fn parse_candidates(content: &str) -> Result<ParsedCandidates, String> {
     let trimmed = content.trim();
     let unfenced = match trimmed.strip_prefix("```") {
         Some(rest) => {
@@ -216,7 +293,58 @@ pub(crate) fn parse_candidates(content: &str) -> Result<Vec<Candidate>, String> 
     };
     let doc: CandidateDoc = serde_json::from_str(unfenced)
         .map_err(|e| truncate_bytes(&format!("invalid findings JSON: {e}"), 512))?;
-    Ok(doc.findings)
+    let item_count = doc.findings.len();
+    // Allocation hint only (barkley gen=2): cap preallocation
+    // at the resolution bound — an adversarial 2 MiB reply
+    // can carry ~10^5 tiny items, and hinting the full count
+    // would transiently allocate ~200 MB of Candidate slots
+    // for a reply that is almost certainly all-malformed.
+    let mut candidates = Vec::with_capacity(item_count.min(MAX_CANDIDATES_PRE_RESOLUTION));
+    let mut drops = Vec::new();
+    // Bounded labelled enumeration (A1 major 1): at most
+    // MAX_CANDIDATES_PRE_RESOLUTION malformed items get
+    // individual labels (label extraction reparses the item);
+    // any excess folds into one aggregate drop carrying the
+    // exact excess count, so a response of many tiny
+    // malformed items cannot mint unbounded drops while the
+    // histogram total stays exact.
+    let mut labelled = 0usize;
+    let mut excess: u64 = 0;
+    for raw in &doc.findings {
+        match serde_json::from_str::<Candidate>(raw.get()) {
+            Ok(cand) => candidates.push(cand),
+            Err(_) => {
+                if labelled < MAX_CANDIDATES_PRE_RESOLUTION {
+                    drops.push(CapturedDrop {
+                        reason: DROP_INVALID,
+                        label: undecodable_label(raw.get()),
+                        count: 1,
+                    });
+                    labelled += 1;
+                } else {
+                    excess = excess.saturating_add(1);
+                }
+            }
+        }
+    }
+    if excess > 0 {
+        // Aggregate first: repair-note truncation keeps the
+        // head of the join, so the total picture survives the
+        // byte cap even when individual labels are cut.
+        drops.insert(
+            0,
+            CapturedDrop {
+                reason: DROP_INVALID,
+                label: format!("(+{excess} more undecodable candidates)"),
+                count: excess,
+            },
+        );
+    }
+    Ok(ParsedCandidates {
+        candidates,
+        drops,
+        item_count,
+    })
 }
 
 const SCHEMA_SECTION: &str = "\n\n## Output schema (trusted)\n\
@@ -523,8 +651,9 @@ pub(crate) async fn resolve_candidates(
         .collect();
     for cand in overflow {
         drops.push(CapturedDrop {
+            count: 1,
             reason: DROP_OVER_CAP,
-            label: truncate_bytes(cand.title.trim(), 80),
+            label: drop_label(&cand.title),
         });
     }
 
@@ -536,8 +665,9 @@ pub(crate) async fn resolve_candidates(
         }
         if deadline.is_some_and(|d| Instant::now() >= d) {
             drops.push(CapturedDrop {
+                count: 1,
                 reason: DROP_OVER_CAP,
-                label: truncate_bytes(cand.title.trim(), 80),
+                label: drop_label(&cand.title),
             });
             // Remaining candidates are likewise unexamined; fold
             // them into the same counted drop by continuing the
@@ -545,9 +675,10 @@ pub(crate) async fn resolve_candidates(
             let _ = idx;
             continue;
         }
-        let label = truncate_bytes(cand.title.trim(), 80);
+        let label = drop_label(&cand.title);
         if label.is_empty() {
             drops.push(CapturedDrop {
+                count: 1,
                 reason: DROP_INVALID,
                 label: "(empty title)".to_string(),
             });
@@ -555,6 +686,7 @@ pub(crate) async fn resolve_candidates(
         }
         if cand.confidence > 100 {
             drops.push(CapturedDrop {
+                count: 1,
                 reason: DROP_INVALID,
                 label,
             });
@@ -562,6 +694,7 @@ pub(crate) async fn resolve_candidates(
         }
         if cand.body.trim().is_empty() {
             drops.push(CapturedDrop {
+                count: 1,
                 reason: DROP_INVALID,
                 label,
             });
@@ -582,6 +715,7 @@ pub(crate) async fn resolve_candidates(
                 }
                 None => {
                     drops.push(CapturedDrop {
+                        count: 1,
                         reason: DROP_INVALID,
                         label,
                     });
@@ -618,6 +752,7 @@ pub(crate) async fn resolve_candidates(
         }
         let Some((evidence, snippet)) = resolved else {
             drops.push(CapturedDrop {
+                count: 1,
                 reason: DROP_UNRESOLVED,
                 label,
             });
@@ -667,6 +802,7 @@ pub(crate) async fn resolve_candidates(
         });
         if !voice_ok {
             drops.push(CapturedDrop {
+                count: 1,
                 reason: DROP_VOICE,
                 label,
             });
@@ -720,8 +856,9 @@ pub(crate) async fn resolve_candidates(
     if captures.len() > MAX_FINDINGS_PER_RUN {
         for extra in captures.drain(MAX_FINDINGS_PER_RUN..) {
             drops.push(CapturedDrop {
+                count: 1,
                 reason: DROP_OVER_CAP,
-                label: truncate_bytes(&extra.finding.title, 80),
+                label: drop_label(&extra.finding.title),
             });
         }
     }
@@ -759,10 +896,14 @@ pub async fn run_finder_single<C: ChatClient>(
 
         let content = response.content.clone().unwrap_or_default();
         match parse_candidates(&content) {
-            Ok(candidates) => {
-                let kept_empty = candidates.is_empty();
-                let (captures, drops) = resolve_candidates(
-                    candidates,
+            Ok(parsed) => {
+                // #507: per-item decode drops join the semantic
+                // drops; a reply holding only malformed items
+                // counts as "candidates existed" for repair
+                // accounting, exactly like all-semantic-dropped.
+                let kept_empty = parsed.item_count == 0;
+                let (captures, mut drops) = resolve_candidates(
+                    parsed.candidates,
                     tools,
                     inputs.voice_cfg,
                     &changed_paths,
@@ -770,6 +911,9 @@ pub async fn run_finder_single<C: ChatClient>(
                     inputs.deadline,
                 )
                 .await?;
+                let mut all_drops = parsed.drops;
+                all_drops.append(&mut drops);
+                let drops = all_drops;
                 if kept_empty || !captures.is_empty() || attempt == 1 {
                     return Ok(FinderOutcome {
                         captures,

@@ -762,3 +762,149 @@ async fn list_files_non_string_prefix_is_per_call_error() {
         .expect("per-call type error fed back");
     assert!(err_text.contains("list_files"), "{err_text}");
 }
+
+// ---------------------------------------------------------------------------
+// #507: per-candidate decode isolation (tool-loop path)
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn loop_malformed_candidate_drops_without_repair() {
+    // #507: the arranged loop path shares the single-shot
+    // decode: one malformed item drops counted, the valid
+    // finding publishes, zero repair rounds consumed.
+    let root = tempdir("loop-decode-mixed");
+    let h = harness(&root).await;
+    let prep = prep_for(&h).await;
+    let valid_inner = FINDING_JSON
+        .trim_start_matches("{\"findings\":[")
+        .trim_end_matches("]}");
+    // Overflow applied to the item itself (barkley gen-1 nit:
+    // replacing inside the whole document made the item fail
+    // on the nested `findings` field instead).
+    let malformed = valid_inner.replace("\"confidence\":80", "\"confidence\":999");
+    let doc = format!("{{\"findings\":[{malformed},{valid_inner}]}}");
+    let client = FakeClient::new(vec![json_response(&doc)]);
+
+    let result = run_engine(
+        &client,
+        &prep,
+        &h.tools,
+        &inputs(&h.cfg, LoopBudgets::default()),
+    )
+    .await
+    .expect("mixed loop doc completes first pass");
+    let review = result.review.expect("review");
+    assert_eq!(review.findings.len(), 1);
+    assert!(
+        review.summary.contains("- invalid_candidate: 1"),
+        "decode drop counted"
+    );
+    assert_eq!(
+        client.requests.lock().expect("lock").len(),
+        1,
+        "zero repair rounds consumed"
+    );
+}
+
+#[tokio::test]
+async fn loop_forced_final_all_malformed_degrades_with_drops() {
+    // #507: forced-final doc with only malformed items degrades
+    // through the incomplete path with drops counted.
+    let root = tempdir("loop-decode-finalbad");
+    let h = harness(&root).await;
+    let prep = prep_for(&h).await;
+    let malformed = FINDING_JSON.replace(
+        "\"remediation\":null}",
+        "\"remediation\":null,\"bogus\":true}",
+    );
+    let inner = malformed
+        .trim_start_matches("{\"findings\":[")
+        .trim_end_matches("]}");
+    let final_doc = format!("{{\"findings\":[{inner},{inner}]}}");
+    let client = FakeClient::new(vec![
+        tool_response("c1", "read_file", r#"{"path":"src/main.rs"}"#),
+        json_response(&final_doc),
+    ]);
+    let budgets = LoopBudgets {
+        max_rounds: 1,
+        ..LoopBudgets::default()
+    };
+    let result = run_engine(&client, &prep, &h.tools, &inputs(&h.cfg, budgets))
+        .await
+        .expect("forced-final all-malformed degrades, never aborts");
+    let review = result.review.expect("review");
+    assert!(review.findings.is_empty());
+    assert!(
+        review.summary.contains("Incomplete review"),
+        "incomplete summary"
+    );
+    assert!(
+        review.summary.contains("- invalid_candidate: 2"),
+        "final-pass decode drops counted"
+    );
+    assert_eq!(result.meta.tool_calls, 1);
+}
+
+#[tokio::test]
+async fn loop_many_malformed_items_bounded_drops_and_repair_prompt() {
+    // A1 major 1 + A3 m5 (arranged main path, all-malformed):
+    // 500 tiny malformed items yield a bounded repair prompt
+    // (reasons truncated like single-shot), an aggregate
+    // excess drop, and an exact invalid_candidate count of
+    // 500 in the final summary — never an execution error.
+    let root = tempdir("loop-decode-manybad");
+    let h = harness(&root).await;
+    let prep = prep_for(&h).await;
+    // Distinct titles per item: the label tail (t099) is only
+    // observable if truncation did NOT engage — its absence
+    // below proves the 2048-byte reasons cap cut the join.
+    let items = (0..500)
+        .map(|i| format!("{{\"title\":\"t{i:03}\"}}"))
+        .collect::<Vec<_>>()
+        .join(",");
+    let doc = format!("{{\"findings\":[{items}]}}");
+    let client = FakeClient::new(vec![json_response(&doc), json_response(&doc)]);
+
+    let result = run_engine(
+        &client,
+        &prep,
+        &h.tools,
+        &inputs(&h.cfg, LoopBudgets::default()),
+    )
+    .await
+    .expect("arranged all-malformed degrades, never aborts");
+    let review = result.review.expect("review");
+    assert!(review.findings.is_empty());
+    assert!(
+        review.summary.contains("- invalid_candidate: 500"),
+        "aggregate excess counting preserves exact total"
+    );
+    let requests = client.requests.lock().expect("lock");
+    assert_eq!(requests.len(), 2, "round + one repair round");
+    let repair_note = requests[1]
+        .messages
+        .iter()
+        .filter_map(|m| m.content.as_deref())
+        .find(|c| c.contains("could not be used"))
+        .expect("repair note present");
+    // Contract: reasons truncated to MAX_REPAIR_NOTE_BYTES
+    // (2048) + the fixed repair template around them
+    // (~160 bytes: prefix framing + instruction suffix,
+    // budgeted here at 256 with slack).
+    assert!(
+        repair_note.len() <= 2048 + 256,
+        "repair prompt within the 2048 reasons cap plus template"
+    );
+    assert!(
+        repair_note.contains("(+400 more undecodable candidates)"),
+        "aggregate excess label present after the 100-label cap"
+    );
+    assert!(
+        repair_note.contains("invalid_candidate: t000"),
+        "head labels survive truncation"
+    );
+    assert!(
+        !repair_note.contains("t099"),
+        "tail label beyond the truncation point is cut"
+    );
+}

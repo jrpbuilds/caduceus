@@ -211,10 +211,13 @@ pub async fn run_finder_loop<C: ChatClient>(
         if response.tool_calls.is_empty() {
             let content = response.content.clone().unwrap_or_default();
             match parse_candidates(&content) {
-                Ok(candidates) => {
-                    let had_candidates = !candidates.is_empty();
-                    let (captures, drops) = resolve_candidates(
-                        candidates,
+                Ok(parsed) => {
+                    // #507: malformed items count as attempted
+                    // findings (repair accounting), never as a
+                    // document decode failure.
+                    let had_candidates = parsed.item_count > 0;
+                    let (captures, mut drops) = resolve_candidates(
+                        parsed.candidates,
                         tools,
                         inputs.voice_cfg,
                         &changed_paths,
@@ -222,13 +225,22 @@ pub async fn run_finder_loop<C: ChatClient>(
                         budgets.deadline,
                     )
                     .await?;
+                    let mut all_drops = parsed.drops;
+                    all_drops.append(&mut drops);
+                    let drops = all_drops;
                     if had_candidates && captures.is_empty() && !repair_used {
                         repair_used = true;
-                        let reasons = drops
-                            .iter()
-                            .map(|d| format!("{}: {}", d.reason, d.label))
-                            .collect::<Vec<_>>()
-                            .join("; ");
+                        // Bounded like single-shot (A1 major 1):
+                        // a many-drop reply must not resend a
+                        // megabyte repair prompt to the provider.
+                        let reasons = super::synth::truncate_bytes(
+                            &drops
+                                .iter()
+                                .map(|d| format!("{}: {}", d.reason, d.label))
+                                .collect::<Vec<_>>()
+                                .join("; "),
+                            super::finder::MAX_REPAIR_NOTE_BYTES,
+                        );
                         messages.push(ChatMessage::assistant(content.clone()));
                         messages.push(ChatMessage::user(format!(
                             "Your reply could not be used: all candidates were dropped ({reasons}).\n{}",
@@ -363,9 +375,9 @@ pub async fn run_finder_loop<C: ChatClient>(
 
     let content = final_response.content.clone().unwrap_or_default();
     match parse_candidates(&content) {
-        Ok(candidates) => {
-            let (captures, drops) = resolve_candidates(
-                candidates,
+        Ok(parsed) => {
+            let (captures, mut drops) = resolve_candidates(
+                parsed.candidates,
                 tools,
                 inputs.voice_cfg,
                 &changed_paths,
@@ -373,6 +385,9 @@ pub async fn run_finder_loop<C: ChatClient>(
                 budgets.deadline,
             )
             .await?;
+            let mut all_drops = parsed.drops;
+            all_drops.append(&mut drops);
+            let drops = all_drops;
             Ok(FinderOutcome {
                 captures,
                 drops,
