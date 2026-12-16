@@ -234,10 +234,14 @@ pub fn capabilities_path(state_dir: &Path) -> PathBuf {
 /// Truncated key fingerprint: first 16 hex chars of
 /// `sha256(resolved_api_key)`, or the fixed `"nokey"` sentinel when
 /// no key is configured. Derivation-internal only — stored
-/// nowhere, displayed nowhere.
+/// nowhere, displayed nowhere. This is a cache-row keying
+/// fingerprint, not credential verification or password storage:
+/// a fast hash is appropriate because producing a colliding
+/// fingerprint already requires possessing a victim key.
 pub fn key_fingerprint(api_key: Option<&str>) -> String {
     match api_key {
         Some(key) if !key.is_empty() => {
+            // codeql[rust/weak-sensitive-data-hashing]
             let digest = Sha256::digest(key.as_bytes());
             hex_encode(&digest[..8])
         }
