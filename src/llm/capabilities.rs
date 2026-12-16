@@ -238,6 +238,194 @@ pub fn capabilities_path(state_dir: &Path) -> PathBuf {
     state_dir.join(CAPABILITIES_FILE_NAME)
 }
 
+// ---------------------------------------------------------------------
+// Tick seeding + coalesced flush (#503)
+// ---------------------------------------------------------------------
+
+/// Raise `live_level` on a tick-side row copy, stamping the bump
+/// and flipping probe provenance to `probe+live` when the tick
+/// is the first to raise it.
+fn raise_live_level(row: &mut CapabilityRow, target: u8, now: &str) {
+    let target = target.min(3);
+    if target > row.live_level {
+        row.live_level = target;
+        row.live_bumped_at = Some(now.to_string());
+        if row.source == RowSource::Probe {
+            row.source = RowSource::ProbeLive;
+        }
+    }
+}
+
+/// Apply one run's finder strike signal to a tick-side row copy.
+///
+/// Blind and saturating: `signal_count > 0` records exactly one
+/// strike event per run (the count magnitude never adds), capped
+/// at 2. The second strike raises the live level one rung above
+/// the probe level (clamped to the text rung) — it never
+/// ratchets further on later signals. `now` is the injected
+/// RFC3339 stamp; later signals move `suspect_last_at` only.
+pub fn apply_strike(row: &mut CapabilityRow, signal_count: u32, now: &str) {
+    if signal_count == 0 {
+        return;
+    }
+    row.suspect_strikes = row.suspect_strikes.saturating_add(1).min(2);
+    if row.suspect_first_at.is_none() {
+        row.suspect_first_at = Some(now.to_string());
+    }
+    row.suspect_last_at = Some(now.to_string());
+    if row.suspect_strikes == 2 {
+        let rung = row.ladder_level.saturating_add(1).min(3);
+        raise_live_level(row, rung, now);
+    }
+}
+
+/// Seeded ladder level for one configured model, resolved ONLY
+/// through the derivation key for the normalised origin and the
+/// current key fingerprint. Rows orphaned by key rotation are
+/// unreachable here by construction — never by origin+model
+/// string scan.
+pub fn seeded_level(
+    file: &CapabilitiesFile,
+    origin_normalised: &str,
+    fingerprint: &str,
+    model: &str,
+) -> Option<u8> {
+    let key = row_key(origin_normalised, model, fingerprint);
+    file.rows.get(&key).map(CapabilityRow::effective_level)
+}
+
+/// One configured model's tick-side state: the row loaded at
+/// seed time (`None` on cold start), the client ladder readback
+/// at flush, and the run's strike signal.
+#[derive(Clone, Debug)]
+pub struct TickCapabilityEntry {
+    pub key: String,
+    pub origin: String,
+    pub model: String,
+    pub loaded_row: Option<CapabilityRow>,
+    pub live_level: u8,
+    pub strike_signal: u32,
+    pub now: String,
+}
+
+/// Cold-start row fabricated when live traffic bumped a model
+/// that has no loaded row: honest live provenance — every
+/// verdict unprobed, probe level 0, born at the bump.
+fn fabricated_live_row(entry: &TickCapabilityEntry) -> CapabilityRow {
+    CapabilityRow {
+        origin: entry.origin.clone(),
+        model: entry.model.clone(),
+        structured: StructuredVerdicts::default(),
+        dropped_params: Vec::new(),
+        ladder_level: 0,
+        live_level: 0,
+        tools: ToolsVerdicts::default(),
+        effort_ok: Vec::new(),
+        thinking: ThinkingClass::Unprobed,
+        usage_shape: UsageShape::Unprobed,
+        source: RowSource::Live,
+        probed_at: entry.now.clone(),
+        live_bumped_at: None,
+        attempts: 0,
+        suspect_strikes: 0,
+        suspect_first_at: None,
+        suspect_last_at: None,
+    }
+}
+
+/// Field-scoped merge of tick-side entries into the stored file
+/// re-read at flush. Returns `None` when the stored file's
+/// schema is newer than this binary supports (persist refused —
+/// the tombstone rule; the caller warns and leaves the file
+/// untouched).
+///
+/// Per seeded key: a stored row probed later than the tick's
+/// loaded row wins wholesale (the probe reset is never
+/// resurrected over). Otherwise every field comes from the
+/// stored row except the live/strike channels, which merge
+/// max-wins (live level, strikes) with timestamps taken from
+/// the winning side. Rows the tick never seeded — foreign
+/// origins, other models, mid-tick probe writes — survive
+/// byte-identical: the tick flush never prunes.
+pub fn merge_tick_flush(
+    stored: &LoadedCapabilities,
+    entries: &[TickCapabilityEntry],
+) -> Option<CapabilitiesFile> {
+    if stored.unknown_schema {
+        return None;
+    }
+    let mut merged = stored.file.clone();
+    merged.schema = CAPABILITIES_SCHEMA;
+    merged.ladder_version = LADDER_VERSION;
+    merged.probe_version = PROBE_VERSION;
+    for entry in entries {
+        // Build the tick-side row: loaded copy with this run's
+        // live readback and strike applied, or a fabricated
+        // live row when the run actually bumped/striked a
+        // model with no loaded row.
+        let mut tick_row = match &entry.loaded_row {
+            Some(row) => row.clone(),
+            None => {
+                if entry.live_level == 0 && entry.strike_signal == 0 {
+                    continue;
+                }
+                fabricated_live_row(entry)
+            }
+        };
+        raise_live_level(&mut tick_row, entry.live_level, &entry.now);
+        apply_strike(&mut tick_row, entry.strike_signal, &entry.now);
+        tick_row.live_level = tick_row.live_level.min(3);
+        tick_row.suspect_strikes = tick_row.suspect_strikes.min(2);
+
+        match merged.rows.get(&entry.key) {
+            None => {
+                merged.rows.insert(entry.key.clone(), tick_row);
+            }
+            Some(stored_row) => {
+                // `probed_at` stamps are uniform RFC3339 UTC
+                // (`%Y-%m-%dT%H:%M:%SZ`) from every writer and
+                // shape-validated at load, so lexicographic
+                // order is chronological order.
+                if stored_row.probed_at > tick_row.probed_at {
+                    continue;
+                }
+                let mut combined = stored_row.clone();
+                combined.live_level = stored_row.live_level.max(tick_row.live_level).min(3);
+                combined.suspect_strikes = stored_row
+                    .suspect_strikes
+                    .max(tick_row.suspect_strikes)
+                    .min(2);
+                combined.suspect_first_at = if stored_row.suspect_strikes
+                    >= tick_row.suspect_strikes
+                    && stored_row.suspect_first_at.is_some()
+                {
+                    stored_row.suspect_first_at.clone()
+                } else {
+                    tick_row.suspect_first_at.clone()
+                };
+                combined.suspect_last_at = if tick_row.suspect_strikes > stored_row.suspect_strikes
+                {
+                    tick_row.suspect_last_at.clone()
+                } else {
+                    stored_row.suspect_last_at.clone()
+                };
+                combined.live_bumped_at = if tick_row.live_level > stored_row.live_level {
+                    tick_row.live_bumped_at.clone()
+                } else {
+                    stored_row.live_bumped_at.clone()
+                };
+                if combined.live_level > stored_row.live_level
+                    && stored_row.source == RowSource::Probe
+                {
+                    combined.source = RowSource::ProbeLive;
+                }
+                merged.rows.insert(entry.key.clone(), combined);
+            }
+        }
+    }
+    Some(merged)
+}
+
 /// Truncated key fingerprint: first 16 hex chars of
 /// `sha256(resolved_api_key)`, or the fixed `"nokey"` sentinel when
 /// no key is configured. Derivation-internal only — stored

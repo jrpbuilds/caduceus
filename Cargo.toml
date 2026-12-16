@@ -990,3 +990,7 @@ path = "tests/daemon/display_test.rs"
 [[test]]
 name = "display_render_test"
 path = "tests/cli/display_render_test.rs"
+
+[[test]]
+name = "capabilities_test"
+path = "tests/llm/capabilities_test.rs"

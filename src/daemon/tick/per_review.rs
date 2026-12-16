@@ -26,6 +26,7 @@
 //! no synthesized result: a missing result file is an execution
 //! failure through the retry budget.
 
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use chrono::Utc;
@@ -779,6 +780,59 @@ async fn merge_skip_if_killed(
     true
 }
 
+/// Coalesced capabilities flush for one tick claim (#503).
+///
+/// Created after the chat client is seeded; dropped exactly
+/// once on every exit path out of `run_review_claim_in_process`
+/// (success, engine error, infra routing — including unwind).
+/// The flush is synchronous, so `Drop` performs it without
+/// awaiting: re-read the stored file, field-merge this run's
+/// live readbacks and strike signal, persist once. Every
+/// failure warns and leaves the review outcome untouched —
+/// cache IO never becomes a review failure.
+struct CapabilityFlushGuard {
+    state_dir: PathBuf,
+    client: Arc<crate::llm::client::ReqwestChatClient>,
+    entries: Vec<crate::llm::capabilities::TickCapabilityEntry>,
+    strike_signal: u32,
+}
+
+impl Drop for CapabilityFlushGuard {
+    fn drop(&mut self) {
+        if self.entries.is_empty() {
+            return;
+        }
+        let now = Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
+        let mut entries = std::mem::take(&mut self.entries);
+        for entry in &mut entries {
+            entry.live_level = self.client.model_ladder_level(&entry.model);
+            entry.strike_signal = self.strike_signal;
+            entry.now.clone_from(&now);
+        }
+        let path = crate::llm::capabilities::capabilities_path(&self.state_dir);
+        let stored = crate::llm::capabilities::load_capabilities(&path);
+        match crate::llm::capabilities::merge_tick_flush(&stored, &entries) {
+            None => {
+                tracing::warn!(
+                    target: "caduceus",
+                    event = "llm_capabilities_persist_refused",
+                    "capabilities persist refused: stored schema is newer than supported"
+                );
+            }
+            Some(file) => {
+                if let Err(err) = crate::llm::capabilities::save_capabilities(&path, &file) {
+                    tracing::warn!(
+                        target: "caduceus",
+                        event = "llm_capabilities_persist_failed",
+                        error = %err,
+                        "capabilities flush failed; review outcome unchanged"
+                    );
+                }
+            }
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_review_claim_in_process(
     cfg: Config,
@@ -817,14 +871,78 @@ async fn run_review_claim_in_process(
     // a bad value fails once instead of re-running prep on
     // every infra requeue. Per-request timeout is the D5 code
     // constant; the run deadline below is worker_timeout_seconds.
-    let chat_client = match crate::llm::client::ReqwestChatClient::new(
-        &cfg.llm,
-        crate::llm::client::LLM_REQUEST_TIMEOUT,
-    ) {
-        Ok(client) => client,
-        Err(err) => {
-            let class = classify_error(&err);
-            return handle_review_infra_or_retry(cfg, guard, &err, class).await;
+    let chat_client = Arc::new(
+        match crate::llm::client::ReqwestChatClient::new(
+            &cfg.llm,
+            crate::llm::client::LLM_REQUEST_TIMEOUT,
+        ) {
+            Ok(client) => client,
+            Err(err) => {
+                let class = classify_error(&err);
+                return handle_review_infra_or_retry(cfg, guard, &err, class).await;
+            }
+        },
+    );
+
+    // Seed the client ladder from persisted capability rows
+    // (#503) and arm the coalesced flush guard: dropped on
+    // every exit path below (success, engine error, infra
+    // routing), it persists this run's live bumps and strikes
+    // exactly once. Derivation-keyed lookup for the configured
+    // origin only; a rotated key orphans rows by design and
+    // seeds nothing.
+    let _capability_flush = {
+        use crate::llm::capabilities as caps;
+        let loaded = caps::load_capabilities(&caps::capabilities_path(guard.state_dir()));
+        if let Some(warning) = &loaded.warning {
+            tracing::warn!(
+                target: "caduceus",
+                event = "llm_capabilities_load",
+                warning = %warning,
+                "capabilities cache load degraded; seeding empty"
+            );
+        }
+        let mut entries = Vec::new();
+        if let Some(origin) = cfg.llm.base_url.as_deref().and_then(caps::normalise_origin) {
+            let fingerprint = caps::key_fingerprint(cfg.llm.api_key.as_deref());
+            let mut seeded_models = vec![model.clone()];
+            if let Some(verifier) = cfg
+                .llm
+                .verifier_model
+                .as_deref()
+                .map(str::trim)
+                .filter(|verifier| !verifier.is_empty())
+            {
+                if verifier != model {
+                    seeded_models.push(verifier.to_string());
+                }
+            }
+            for seeded_model in seeded_models {
+                let key = caps::row_key(&origin, &seeded_model, &fingerprint);
+                let loaded_row = loaded.file.rows.get(&key).cloned();
+                if let Some(row) = &loaded_row {
+                    chat_client.seed_model_level(&seeded_model, row.effective_level());
+                }
+                entries.push(caps::TickCapabilityEntry {
+                    key,
+                    origin: origin.clone(),
+                    model: seeded_model,
+                    loaded_row,
+                    live_level: 0,
+                    strike_signal: 0,
+                    now: String::new(),
+                });
+            }
+        }
+        CapabilityFlushGuard {
+            state_dir: guard.state_dir().to_path_buf(),
+            client: Arc::clone(&chat_client),
+            entries,
+            // Interim finder-strike signal (#503 boundary): the
+            // real count — post-repair decode failures on a run
+            // seeded below text tier — lands with 2.1 against
+            // this same hand-off. Zero until then.
+            strike_signal: 0,
         }
     };
 
@@ -993,7 +1111,7 @@ async fn run_review_claim_in_process(
     emit_started(&target, &run_id);
     let started_at = services.clock.now();
     let engine_result = run_engine(
-        &chat_client,
+        &*chat_client,
         &prep,
         &tools,
         &EngineInputs {
