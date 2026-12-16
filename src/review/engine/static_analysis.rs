@@ -30,8 +30,10 @@ pub const MAX_ADDED_LINES_SCANNED: usize = 50_000;
 /// their first 8 KiB (snippets still come from the real line).
 const MAX_SCAN_LINE_BYTES: usize = 8 * 1024;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Tier {
+/// Static-rule tier: A rules are exempt from the verifier
+/// gate (D-S1b); B rules downgrade in comment/test contexts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Tier {
     A,
     B,
 }
@@ -99,6 +101,23 @@ const RULES: &[RuleDef] = &[
         redact_match: true,
     },
 ];
+
+/// Tier of a static-lane finding, derived from its
+/// `source_finder` rule id at capture/dedupe wrap. Tier A
+/// names only the merge-conflict-marker and private-key-block
+/// rules (D-S1b F2 catalogue, R3-confirmed); any other
+/// `static:*` id reads Tier B — fail-safe, so an uncatalogued
+/// rule cannot silently win representative over a verified
+/// LLM row. A future Tier-A rule must extend this match in
+/// the same commit (review check; the compiler cannot force
+/// it). Non-static rows are `None`.
+pub(crate) fn static_tier_for(source_finder: &str) -> Option<Tier> {
+    match source_finder.strip_prefix("static:") {
+        Some("core/merge-conflict-marker" | "core/private-key-block") => Some(Tier::A),
+        Some(_) => Some(Tier::B),
+        None => None,
+    }
+}
 
 struct CompiledRule {
     def: &'static RuleDef,
