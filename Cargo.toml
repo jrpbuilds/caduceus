@@ -536,6 +536,10 @@ name = "finalizer_test"
 path = "tests/review/finalizer_test.rs"
 
 [[test]]
+name = "verifier_gate_test"
+path = "tests/review/verifier_gate_test.rs"
+
+[[test]]
 name = "crash_recovery_test"
 path = "tests/review/crash_recovery_test.rs"
 

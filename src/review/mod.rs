@@ -27,6 +27,7 @@
 
 pub mod engine;
 pub mod finalize;
+pub mod gate;
 pub mod packs;
 pub mod sticky_comment;
 
