@@ -562,6 +562,30 @@ async fn security_blocking_is_not_capped() {
 }
 
 #[tokio::test]
+async fn performance_blocking_is_not_capped() {
+    assert_conversion(
+        "slice-performance-uncapped",
+        "performance",
+        "blocking",
+        Severity::Blocking,
+        None,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn api_compat_blocking_is_not_capped() {
+    assert_conversion(
+        "slice-api-compat-uncapped",
+        "api_compat",
+        "blocking",
+        Severity::Blocking,
+        None,
+    )
+    .await;
+}
+
+#[tokio::test]
 async fn tests_warning_passes_unchanged() {
     assert_conversion(
         "slice-tests-warning",
