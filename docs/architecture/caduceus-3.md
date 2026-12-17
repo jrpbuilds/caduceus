@@ -402,8 +402,9 @@ evidence arbitrates). Per-rule-per-file cap 5; lane cap 25.
 - Conversion: paths re-validated (`path_rejection_reason`);
   evidence pointers resolved against mirror@head_sha (by OID);
   unresolvable pointers dropped, a finding with no resolvable
-  evidence is dropped (counted in the run log); style/docs
-  blocking downgraded; over-cap text truncated at char
+  evidence is dropped (counted in the run log); `style`/`docs`/`tests`/`other` (capped-category) blocking
+  downgraded to `warning` — see the Severity rubric lock
+  (v1); over-cap text truncated at char
   boundaries; `id` minted by `finding_fingerprint` over the
   daemon snippet head; `meta` records models actually called,
   provider-reported usage (`Option`, never estimated), tool
