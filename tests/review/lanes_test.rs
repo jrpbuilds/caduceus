@@ -1284,8 +1284,8 @@ async fn failed_lane_usage_carries_into_meta_totals() {
         "prompt tokens concatenate over the same responses"
     );
     assert_eq!(
-        result.meta.usage_calls_total, 5,
-        "three finder responses received plus two verifier responses"
+        result.meta.usage_calls_total, 6,
+        "three finder responses received plus two verifier responses plus synth"
     );
     assert_eq!(
         result.meta.usage_total_n, 3,

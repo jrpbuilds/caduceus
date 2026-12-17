@@ -71,66 +71,6 @@ fn commit_all(dir: &Path, message: &str) -> String {
     String::from_utf8_lossy(&output.stdout).trim().to_string()
 }
 
-/// 2.3 synth routing: empty reply (F2 template fallback) so
-/// landed template assertions stay put; synth usage stays
-/// blind and unstamped in these fakes.
-fn is_synth_request(request: &ChatRequest) -> bool {
-    request
-        .messages
-        .first()
-        .and_then(|m| m.content.as_deref())
-        .is_some_and(|c| c.starts_with(caduceus::review::engine::synth::SYNTH_INSTRUCTION))
-}
-
-fn synth_fallback_response() -> ChatResponse {
-    ChatResponse {
-        content: Some(String::new()),
-        tool_calls: Vec::new(),
-        raw_message: None,
-        usage: None,
-        model: String::new(),
-        finish_reason: Some("stop".to_string()),
-    }
-}
-
-impl ChatClient for FakeClient {
-    fn complete(
-        &self,
-        request: ChatRequest,
-        _cancel: Option<tokio_util::sync::CancellationToken>,
-    ) -> std::pin::Pin<
-        Box<
-            dyn std::future::Future<Output = caduceus::infra::error::CaduceusResult<ChatResponse>>
-                + Send
-                + '_,
-        >,
-    > {
-        if is_synth_request(&request) {
-            self.requests.lock().expect("lock").push(request);
-            return Box::pin(async move { Ok(synth_fallback_response()) });
-        }
-        let (queue, is_finder_lane) = self.lane_queue(&request);
-        self.requests.lock().expect("lock").push(request);
-        let step = queue.lock().expect("lock").pop_front().unwrap_or_else(|| {
-            if is_finder_lane {
-                synth_empty_finder()
-            } else {
-                panic!("FakeClient queue exhausted: test under-queued its responses");
-            }
-        });
-        Box::pin(async move {
-            match step {
-                Step::Ok(response) => Ok(response),
-                Step::Fail(err) => Err(err),
-                Step::SleepOk(millis, response) => {
-                    std::thread::sleep(Duration::from_millis(millis));
-                    Ok(response)
-                }
-            }
-        })
-    }
-}
-
 fn resp(body: &str, model: &str) -> ChatResponse {
     resp_usage(body, model, Some((10, 5, 15)))
 }
