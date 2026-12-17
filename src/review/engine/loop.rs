@@ -18,7 +18,7 @@
 //! otherwise purely model-volunteered and exhaustion becomes
 //! the common path at quadratic resend cost. On exhaustion
 //! exactly one forced final no-tools call asks for findings
-//! from gathered evidence (B9), retried once on transport
+//! from gathered evidence (B9), retried once on transient
 //! failure; if that cannot be decoded the finder degrades
 //! to an empty, explicitly-incomplete outcome — the run
 //! never hangs and never silently drops the review. Only
@@ -156,6 +156,17 @@ fn cancelled(inputs: &FinderInputs<'_>) -> bool {
 
 fn past_deadline(budgets: &LoopBudgets) -> bool {
     budgets.deadline.is_some_and(|d| Instant::now() >= d)
+}
+
+/// Short, secret-free cause label for a failed forced-final
+/// send, threaded into the degraded reason so operators can
+/// tell a transient outage from a terminal misconfiguration.
+fn final_failure_cause(error: &CaduceusError) -> String {
+    match error {
+        CaduceusError::LlmApi { status, .. } => format!("status {status}"),
+        CaduceusError::Http(_) => "transport error".to_string(),
+        _ => "terminal error".to_string(),
+    }
 }
 
 /// Answer every not-yet-executed call in a response with a
@@ -386,12 +397,15 @@ pub async fn run_finder_loop<C: ChatClient>(
          object matching the schema, citing only evidence already served \
          to you. If you have no supported findings, reply {\"findings\":[]}.",
     ));
-    // One bounded retry on transport failure (#552 — the
+    // One bounded retry on transient failure (#552 — the
     // empty-PASS tail where the final synthesis call failed):
-    // a second identical send before degrading. Cancellation
-    // still propagates immediately; double failure keeps the
-    // empty degraded shape below.
+    // a second identical send before degrading. Terminal
+    // errors (auth/not-configured class) degrade at once with
+    // the cause named; cancellation still propagates
+    // immediately. Double failure keeps the empty degraded
+    // shape below.
     let mut final_response: Option<ChatResponse> = None;
+    let mut final_cause: Option<String> = None;
     for _attempt in 0..2 {
         if cancelled(inputs) {
             return Err(CaduceusError::Cancelled);
@@ -411,12 +425,23 @@ pub async fn run_finder_loop<C: ChatClient>(
                 break;
             }
             Err(CaduceusError::Cancelled) => return Err(CaduceusError::Cancelled),
-            Err(_) => {}
+            Err(err) => {
+                let transient = super::verifier::is_transient(&err);
+                final_cause = Some(final_failure_cause(&err));
+                if !transient {
+                    break;
+                }
+            }
         }
     }
     let Some(final_response) = final_response else {
-        // Transport/HTTP failure on both final attempts degrades
-        // instead of hard-aborting (spec M3, B9 spirit).
+        // Final-call failure degrades instead of hard-aborting
+        // (spec M3, B9 spirit), naming the last failure cause
+        // when one was observed.
+        let cause_suffix = match &final_cause {
+            Some(cause) => format!(" ({cause})"),
+            None => String::new(),
+        };
         return Ok(FinderOutcome {
             captures: Vec::new(),
             drops: Vec::new(),
@@ -424,7 +449,7 @@ pub async fn run_finder_loop<C: ChatClient>(
             model_used,
             tool_calls: executed_calls,
             degraded: Some(format!(
-                "incomplete review: {reason}; final synthesis call failed"
+                "incomplete review: {reason}; final synthesis call failed{cause_suffix}"
             )),
             suspect_decode_failures: 0,
         });

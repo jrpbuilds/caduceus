@@ -687,6 +687,182 @@ async fn forced_final_retry_recovers_findings_after_one_transport_failure() {
     );
 }
 
+#[derive(Clone, Copy)]
+enum FinalScript {
+    Terminal401,
+    SlowTransient,
+    CancelThenTransient,
+}
+
+struct ScriptedFinalClient {
+    script: FinalScript,
+    calls: Mutex<u32>,
+    requests: Mutex<Vec<ChatRequest>>,
+}
+
+impl ChatClient for ScriptedFinalClient {
+    fn complete(
+        &self,
+        request: ChatRequest,
+        cancel: Option<CancellationToken>,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = CaduceusResult<ChatResponse>> + Send + '_>,
+    > {
+        let first = request
+            .messages
+            .first()
+            .and_then(|m| m.content.as_deref())
+            .unwrap_or("")
+            .to_string();
+        let focus = first
+            .split("## Lane focus")
+            .nth(1)
+            .unwrap_or("")
+            .split("\n\n## ")
+            .next()
+            .unwrap_or("");
+        if !focus.contains("wrong behaviour, crashes") {
+            if first.contains("## Lane focus") {
+                return Box::pin(async move { Ok(synth_empty_finder()) });
+            }
+            return Box::pin(async move { Ok(verifier_confirmed()) });
+        }
+        self.requests.lock().expect("lock").push(request);
+        let mut calls = self.calls.lock().expect("lock");
+        *calls += 1;
+        let attempt = *calls;
+        let script = self.script;
+        if attempt == 1 {
+            return Box::pin(async move {
+                Ok(tool_response(
+                    "c1",
+                    "read_file",
+                    r#"{"path":"src/main.rs"}"#,
+                ))
+            });
+        }
+        match script {
+            FinalScript::Terminal401 => Box::pin(async move {
+                Err(CaduceusError::LlmApi {
+                    status: 401,
+                    message: "unauthorized".to_string(),
+                })
+            }),
+            FinalScript::SlowTransient => Box::pin(async move {
+                tokio::time::sleep(Duration::from_millis(900)).await;
+                Err(CaduceusError::LlmApi {
+                    status: 503,
+                    message: "gateway down".to_string(),
+                })
+            }),
+            FinalScript::CancelThenTransient => Box::pin(async move {
+                if let Some(token) = &cancel {
+                    token.cancel();
+                }
+                Err(CaduceusError::LlmApi {
+                    status: 503,
+                    message: "gateway down".to_string(),
+                })
+            }),
+        }
+    }
+}
+
+#[tokio::test]
+async fn terminal_final_failure_is_not_retried_and_names_cause() {
+    // #553 Barkley W1: a terminal final-call failure (401)
+    // degrades at once — no second send — with the cause in
+    // the degraded reason.
+    let root = tempdir("loop-final-terminal");
+    let h = harness(&root).await;
+    let prep = prep_for(&h).await;
+    let client = ScriptedFinalClient {
+        script: FinalScript::Terminal401,
+        calls: Mutex::new(0),
+        requests: Mutex::new(Vec::new()),
+    };
+    let budgets = LoopBudgets {
+        max_rounds: 1,
+        ..LoopBudgets::default()
+    };
+    let (result, _capture) = run_engine(&client, &prep, &h.tools, &inputs(&h.cfg, budgets))
+        .await
+        .expect("terminal final failure degrades");
+    let review = result.review.expect("review");
+    assert!(
+        review.findings.is_empty(),
+        "terminal failure degrades empty"
+    );
+    assert!(
+        review.summary.contains("status 401"),
+        "degraded reason must name the terminal cause"
+    );
+    assert_eq!(
+        client.requests.lock().expect("lock").len(),
+        2,
+        "terminal failure must not be retried"
+    );
+}
+
+#[tokio::test]
+async fn final_retry_stops_at_deadline_without_second_send() {
+    // #553 Barkley W2: when the deadline expires while the
+    // first final attempt is in flight, the retry loop
+    // degrades without a second send.
+    let root = tempdir("loop-final-deadline-retry");
+    let h = harness(&root).await;
+    let prep = prep_for(&h).await;
+    let client = ScriptedFinalClient {
+        script: FinalScript::SlowTransient,
+        calls: Mutex::new(0),
+        requests: Mutex::new(Vec::new()),
+    };
+    let budgets = LoopBudgets {
+        max_rounds: 1,
+        deadline: Some(Instant::now() + Duration::from_millis(500)),
+        ..LoopBudgets::default()
+    };
+    let (result, _capture) = run_engine(&client, &prep, &h.tools, &inputs(&h.cfg, budgets))
+        .await
+        .expect("deadline-stopped retry degrades");
+    let review = result.review.expect("review");
+    assert!(review.findings.is_empty(), "deadline stop degrades empty");
+    assert!(
+        review.summary.contains("Incomplete review"),
+        "deadline stop must surface the degraded reason"
+    );
+    assert_eq!(
+        client.requests.lock().expect("lock").len(),
+        2,
+        "no second final send after the deadline"
+    );
+}
+
+#[tokio::test]
+async fn final_retry_cancellation_between_attempts_propagates() {
+    // #553 Barkley W2: cancellation landing between final
+    // attempts propagates as Cancelled — never a degrade.
+    let root = tempdir("loop-final-cancel-retry");
+    let h = harness(&root).await;
+    let prep = prep_for(&h).await;
+    let client = ScriptedFinalClient {
+        script: FinalScript::CancelThenTransient,
+        calls: Mutex::new(0),
+        requests: Mutex::new(Vec::new()),
+    };
+    let budgets = LoopBudgets {
+        max_rounds: 1,
+        ..LoopBudgets::default()
+    };
+    let mut engine_inputs = inputs(&h.cfg, budgets);
+    engine_inputs.cancel = Some(CancellationToken::new());
+    let result = run_engine(&client, &prep, &h.tools, &engine_inputs).await;
+    assert!(
+        matches!(result, Err(CaduceusError::Cancelled)),
+        "cancellation between final attempts must propagate"
+    );
+}
+
 #[tokio::test]
 async fn past_deadline_degrades_without_calling() {
     let root = tempdir("loop-deadline");
