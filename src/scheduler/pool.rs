@@ -7,8 +7,12 @@
 //!   slot control.
 //! - A per-repo counting semaphore sized by the per-repo cap
 //!   (`per_repo_parallelism`, default 1): at most that many workers
-//!   for one repository may be in flight at once, across distinct
-//!   targets.
+//!   for one repository may be in flight at once **per pool
+//!   process**, across distinct targets. Overlapping tick
+//!   processes each apply their own cap (likewise the global
+//!   semaphore), so host-wide same-repo concurrency can reach
+//!   cap × overlapping processes; the per-target lease below is
+//!   what keeps host-wide same-repo concurrency safe.
 //! - A [`RepoExclusionMap`](super::exclusion::RepoExclusionMap) keyed
 //!   by admission identity (the per-target lease key) that refuses a
 //!   second concurrent admission for the identical target inside the
@@ -19,12 +23,14 @@
 //!   per-target exclusion from process-local to host-local so two
 //!   overlapping cron ticks cannot execute the same revision twice.
 //!
-//! Precedence (#578): the effective same-repo concurrency is
-//! `min(global permits available, per-repo cap)`. Raising
-//! `worker_parallelism` alone widens execution across repositories;
-//! overlapping same-repo targets additionally requires raising the
-//! per-repo cap. At the default cap of 1 the pool preserves the
-//! historical one-worker-per-repository serialisation.
+//! Precedence (#578): the effective same-repo concurrency per
+//! process is `min(global permits available, per-repo cap)`.
+//! Raising `worker_parallelism` alone widens execution across
+//! repositories; overlapping same-repo targets additionally
+//! requires raising the per-repo cap. At the default cap of 1
+//! the pool preserves the one-worker-per-repository bound
+//! (contended admissions now defer via the caller's requeue
+//! path instead of waiting in-process).
 //!
 //! The [`Admission`] guard releases the global semaphore permit, the
 //! per-repo cap permit, the per-target mutex guard, and (when
@@ -257,13 +263,15 @@ impl Pool {
 
     /// Builder: set the per-repository concurrency cap — the
     /// maximum number of distinct targets (PR revisions or issues)
-    /// of one repository that may be in flight concurrently.
-    /// Default 1. A cap of 0 is clamped to 1 (config load rejects
-    /// 0; the clamp only guards hand-built pools).
+    /// of one repository that may be in flight concurrently **in
+    /// this process**. Default 1. A cap of 0 is clamped to 1
+    /// (config load rejects 0; the clamp only guards hand-built
+    /// pools).
     ///
     /// The cap binds independently of the global `max_permits`:
-    /// effective same-repo concurrency is
-    /// `min(global permits available, per_repo_cap)`.
+    /// effective same-repo concurrency per process is
+    /// `min(global permits available, per_repo_cap)`. Overlapping
+    /// processes each enforce their own cap.
     pub fn with_per_repo_parallelism(mut self, cap: u32) -> Self {
         self.per_repo_cap = cap.max(1);
         self
@@ -310,9 +318,10 @@ impl Pool {
     /// 3. Try-lock the per-target exclusion (via `excl_map`, keyed
     ///    by `issue_key`). Failure means the identical target is
     ///    already admitted in-process: return `PoolSaturated`.
-    /// 4. Try-acquire a per-repo cap permit for `repo_key`.
-    ///    Failure means `per_repo_cap` distinct targets of this
-    ///    repo are already in flight: return `PoolSaturated` (the
+    /// 4. Try-acquire a per-repo cap permit for `repo_key` (this
+    ///    process's cap). Failure means `per_repo_cap` distinct
+    ///    targets of this repo are already in flight here: return
+    ///    `PoolSaturated` scoped to the repo (held / cap; the
     ///    caller requeues; never a terminal failure).
     /// 5. Acquire a global semaphore permit within
     ///    `backpressure_budget`. On timeout, return
@@ -391,6 +400,11 @@ impl Pool {
         let excl_guard = match excl_lock.try_lock_owned() {
             Ok(guard) => guard,
             Err(_) => {
+                tracing::warn!(
+                    repo_key,
+                    issue_key,
+                    "same target already admitted in-process; admission deferred (requeue)"
+                );
                 return Err(CaduceusError::PoolSaturated {
                     current_depth: self.current_depth(),
                     max_depth: self.max_permits,
@@ -399,15 +413,19 @@ impl Pool {
         };
 
         // 4. Per-repo concurrency cap. At most `per_repo_cap`
-        // distinct targets of one repository may be in flight;
-        // beyond that the admission is deferred via `PoolSaturated`
-        // (requeue with backoff), never a terminal failure. The
-        // warn names the binding knob because the global depth in
-        // the error may still show free permits.
+        // distinct targets of one repository may be in flight in
+        // this process; beyond that the admission is deferred via
+        // `PoolSaturated` (requeue with backoff), never a terminal
+        // failure. The error payload is scoped to the binding
+        // knob — repo permits held / per-repo cap — so operator
+        // logs do not suggest free global permits are the issue.
         let repo_semaphore = self.repo_semaphore(&repo_key.to_ascii_lowercase());
-        let repo_permit = match repo_semaphore.try_acquire_owned() {
+        let repo_permit = match repo_semaphore.clone().try_acquire_owned() {
             Ok(permit) => permit,
             Err(_) => {
+                let repo_held = self
+                    .per_repo_cap
+                    .saturating_sub(repo_semaphore.available_permits() as u32);
                 tracing::warn!(
                     repo_key,
                     issue_key,
@@ -415,8 +433,8 @@ impl Pool {
                     "per-repo concurrency cap reached; admission deferred (requeue)"
                 );
                 return Err(CaduceusError::PoolSaturated {
-                    current_depth: self.current_depth(),
-                    max_depth: self.max_permits,
+                    current_depth: repo_held,
+                    max_depth: self.per_repo_cap,
                 });
             }
         };

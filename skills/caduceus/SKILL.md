@@ -174,7 +174,7 @@ Resolution: `$CADUCEUS_CONFIG` → `$HERMES_HOME/config.yaml` `caduceus:` →
 | `ticket_label_code` | default `autofix`; legacy emoji remaps at read |
 | `worker_command` | required for standalone |
 | `worker_parallelism` | concurrent workers, global pool across all repos (default `1`) |
-| `per_repo_parallelism` | max concurrent workers per repo (default `1` = serial per repo); same-repo overlap needs both knobs raised — effective = `min(worker_parallelism, per_repo_parallelism)` |
+| `per_repo_parallelism` | max concurrent workers per repo **per tick process** (default `1` = one-at-a-time bound per repo); same-repo overlap needs both knobs raised — effective per process = `min(global permits available, per_repo_parallelism)`; overlapping ticks multiply the cap host-wide |
 | `poll_interval_seconds` | default `120` |
 | `workdir_base` | default `~/projects` |
 | `executor_mode` | `trusted_host` or `oci` |

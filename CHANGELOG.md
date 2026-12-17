@@ -64,15 +64,18 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/).
 
 - **Same-repo reviews can run in parallel (#578).** New top-level
   `per_repo_parallelism` (default `1`) caps concurrent workers per
-  repository independently of the global `worker_parallelism` pool;
-  effective same-repo concurrency is
-  `min(global permits available, per_repo_parallelism)`. Worker
+  repository per tick process, independently of the global
+  `worker_parallelism` pool; effective same-repo concurrency per
+  process is `min(global permits available, per_repo_parallelism)`
+  (overlapping tick processes multiply the cap host-wide). Worker
   leases are now keyed per target (`repo:<owner>/<repo>#<pr>@<head_sha>`
   for reviews, `#<issue>` for issue fixes) instead of per repo, so
   distinct same-repo revisions overlap up to the cap while the
-  identical revision is still excluded host-wide (fencing and
-  stale-lease takeover unchanged). Default `1` preserves the
-  historical one-worker-per-repo serialisation exactly.
+  identical revision is still excluded host-wide (lease acquire,
+  fencing-token, and stale-takeover behaviour unchanged). Default
+  `1` preserves the one-worker-per-repo bound; contended
+  admissions now defer via the existing requeue path (default
+  backoff 300s) instead of waiting in-tick.
 
 ## [2.3.0] - 2026-12-13
 

@@ -94,10 +94,17 @@ async fn per_repo_cap_defers_third_distinct_revision_until_slot_frees() {
 
     // THEN it is deferred with PoolSaturated — the class the tick
     // requeues with backoff — not a terminal failure, even though
-    // global permits remain (4 global, 2 held)
+    // global permits remain (4 global, 2 held). The payload is
+    // scoped to the binding knob: repo permits held / per-repo cap.
     assert!(
-        matches!(third, Err(CaduceusError::PoolSaturated { .. })),
-        "third same-repo admission past the cap must requeue, got {third:?}"
+        matches!(
+            third,
+            Err(CaduceusError::PoolSaturated {
+                current_depth: 2,
+                max_depth: 2,
+            })
+        ),
+        "third same-repo admission past the cap must requeue with repo-scoped depth, got {third:?}"
     );
 
     // WHEN a slot frees
@@ -155,10 +162,17 @@ async fn default_cap_one_serializes_same_repo() {
         .await
         .unwrap();
 
-    // THEN a distinct same-repo revision waits (PoolSaturated)
+    // THEN a distinct same-repo revision waits (PoolSaturated,
+    // repo-scoped payload 1/1)
     let next = pool.admit(&review_lease_key(repo, 566, "bbbb"), repo).await;
     assert!(
-        matches!(next, Err(CaduceusError::PoolSaturated { .. })),
+        matches!(
+            next,
+            Err(CaduceusError::PoolSaturated {
+                current_depth: 1,
+                max_depth: 1,
+            })
+        ),
         "default cap 1 must serialize same-repo targets, got {next:?}"
     );
 
@@ -189,6 +203,34 @@ async fn cross_repo_concurrency_unchanged_at_cap_one() {
     assert_eq!(pool.state(), PoolState::Saturated);
     drop(a);
     drop(b);
+}
+
+#[tokio::test]
+async fn repo_cap_is_case_insensitive() {
+    // GIVEN default cap 1 and one target admitted under mixed-case
+    // repo_key casing
+    let pool = Pool::new(4, drain_config());
+    let held = pool
+        .admit("repo:Owner/Repo#1@aaaa", "Owner/Repo")
+        .await
+        .unwrap();
+
+    // WHEN a distinct target of the same repo is admitted under
+    // lower-case casing (GitHub slugs are case-insensitive)
+    let next = pool.admit("repo:owner/repo#2@bbbb", "owner/repo").await;
+
+    // THEN both casings share one cap semaphore: still refused
+    assert!(
+        matches!(
+            next,
+            Err(CaduceusError::PoolSaturated {
+                current_depth: 1,
+                max_depth: 1,
+            })
+        ),
+        "mixed-case repo_key must share the same cap, got {next:?}"
+    );
+    drop(held);
 }
 
 #[tokio::test]
@@ -283,10 +325,17 @@ async fn lease_backed_default_cap_still_serializes_distinct_revisions() {
         .unwrap();
 
     // THEN a distinct revision of the same repo is deferred by the
-    // cap even though its own lease key is free
+    // cap (repo-scoped payload 1/1) even though its own lease key
+    // is free
     let next = pool.admit(&review_lease_key(repo, 566, "bbbb"), repo).await;
     assert!(
-        matches!(next, Err(CaduceusError::PoolSaturated { .. })),
+        matches!(
+            next,
+            Err(CaduceusError::PoolSaturated {
+                current_depth: 1,
+                max_depth: 1,
+            })
+        ),
         "default cap 1 must serialize lease-backed same-repo targets, got {next:?}"
     );
 

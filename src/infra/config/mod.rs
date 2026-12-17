@@ -99,10 +99,13 @@ fn translate_legacy_ticket_labels(code: &mut String) {
 pub const DEFAULT_API_BASE: &str = "https://api.github.com";
 pub const DEFAULT_WORKER_PARALLELISM: u32 = 1;
 /// Default per-repository concurrency cap. `1` preserves the
-/// historical one-worker-per-repo behaviour; raise it (together
-/// with `worker_parallelism`) to overlap distinct same-repo
-/// targets. Effective same-repo concurrency is
-/// `min(worker_parallelism permits available, per_repo_parallelism)`.
+/// one-worker-per-repo bound; raise it (together with
+/// `worker_parallelism`) to overlap distinct same-repo targets.
+/// Effective same-repo concurrency within one tick process is
+/// `min(global permits available, per_repo_parallelism)`; the cap
+/// is per-process, so overlapping tick processes multiply it
+/// host-wide (per-target leases still prevent the identical
+/// revision running twice).
 pub const DEFAULT_PER_REPO_PARALLELISM: u32 = 1;
 /// Multiplier applied to `worker_parallelism` to derive the default
 /// `max_issues_per_tick` cap. Bounded but generous — a tick with
@@ -404,22 +407,29 @@ pub struct Config {
     pub git_author_email: Option<String>,
     pub api_base: String,
     pub dry_run: bool,
-    /// Maximum number of concurrent worker processes host-wide
-    /// (the global pool semaphore). Default 1. This knob alone
-    /// does not parallelize one repository: same-repo overlap
-    /// additionally requires `per_repo_parallelism` above 1.
+    /// Maximum number of concurrent worker processes across all
+    /// watched repos (the global pool semaphore, per tick
+    /// process). Default 1. This knob alone does not
+    /// parallelize one repository: same-repo overlap additionally
+    /// requires `per_repo_parallelism` above 1.
     pub worker_parallelism: u32,
     /// Maximum number of workers that may run concurrently for a
-    /// single repository, across distinct targets (distinct PR
-    /// revisions or distinct issues). Default 1
-    /// ([`DEFAULT_PER_REPO_PARALLELISM`]) preserves the historical
-    /// one-worker-per-repo serialisation. Raise it independently
-    /// of `worker_parallelism`; the effective same-repo
-    /// concurrency is `min(global permits available,
-    /// per_repo_parallelism)`. The same PR revision (or issue) is
-    /// never executed twice concurrently at any setting — that
-    /// exclusion is per-target, enforced by the worker lease and
-    /// the pool's per-target lock. Must be `> 0`.
+    /// single repository **within one tick process**, across
+    /// distinct targets (distinct PR revisions or distinct
+    /// issues). Default 1 ([`DEFAULT_PER_REPO_PARALLELISM`])
+    /// preserves the one-worker-per-repo bound (contended
+    /// admissions defer via the requeue path rather than waiting
+    /// in-tick). Raise it independently of `worker_parallelism`;
+    /// the effective same-repo concurrency per process is
+    /// `min(global permits available, per_repo_parallelism)`.
+    /// The cap is per-process: overlapping tick processes sharing
+    /// one state dir each apply their own cap, so host-wide
+    /// same-repo concurrency can reach the cap × the number of
+    /// overlapping processes. The same PR revision (or issue) is
+    /// still never executed twice concurrently at any setting —
+    /// that exclusion is per-target and host-wide, enforced by
+    /// the worker lease and the pool's per-target lock.
+    /// Must be `> 0`.
     pub per_repo_parallelism: u32,
     /// Maximum number of queue entries a single tick will claim
     /// before returning. `0` means unbounded — the
