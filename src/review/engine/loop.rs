@@ -187,9 +187,6 @@ fn past_deadline(budgets: &LoopBudgets) -> bool {
     budgets.deadline.is_some_and(|d| Instant::now() >= d)
 }
 
-/// Short, secret-free cause label for a failed forced-final
-/// send, threaded into the degraded reason so operators can
-/// tell a transient outage from a terminal misconfiguration.
 /// Countable tokens for one response (#555, C1
 /// total-preferred): reported `total_tokens` when present,
 /// else the prompt+completion parts sum as a lower bound.
@@ -289,6 +286,9 @@ fn diet_history(messages: &mut [ChatMessage]) {
     }
 }
 
+/// Short, secret-free cause label for a failed forced-final
+/// send, threaded into the degraded reason so operators can
+/// tell a transient outage from a terminal misconfiguration.
 fn final_failure_cause(error: &CaduceusError) -> String {
     match error {
         CaduceusError::LlmApi { status, .. } => format!("status {status}"),
