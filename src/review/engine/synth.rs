@@ -490,8 +490,13 @@ pub async fn run_synth<C: ChatClient>(
     }
     // Scrub (F9 is scrub-only acceptance): redaction runs
     // before the size and voice gates, and the scrubbed text
-    // is the only text that may publish.
-    let scrubbed = scrub_blob_field_capped(trimmed, secret, MAX_SYNTH_OUTPUT_BYTES);
+    // is the only text that may publish. Scrubbed UNCAPPED for
+    // the gate: a capped scrub would truncate an over-cap
+    // expansion back under the cap and the post-scrub check
+    // below could never fire (a reply at the cap whose secret
+    // redactions expand it past the cap must fall back, never
+    // truncate-and-publish).
+    let scrubbed = scrub_blob_field_capped(trimmed, secret, usize::MAX);
     // F3: oversize — judged on the trimmed reply pre-scrub and
     // again post-scrub (scrubbing must never grow a publishable
     // reply past the cap); never truncated-and-published.

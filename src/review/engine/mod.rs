@@ -705,7 +705,11 @@ pub async fn run_engine<C: ChatClient>(
     for verified in &verified_all {
         all_responses.extend(verified.usage.iter().cloned());
     }
-    if synth_stage.attempts > 0 {
+    // Keyed on outcome, not attempts alone (L2): an F1 launch
+    // errored in transport — no response exists to count
+    // (WA-1's unit is a response). Blind completed responses
+    // (usage None, attempts 1, outcome != F1) still count.
+    if synth_stage.attempts > 0 && synth_stage.outcome != synth::SynthOutcome::FallbackF1 {
         all_responses.push(synth_stage.usage.clone());
     }
     let (usage, counts) = synth::aggregate_usage_and_counts(&all_responses);

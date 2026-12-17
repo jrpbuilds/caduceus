@@ -412,6 +412,24 @@ pub async fn verify_cluster<C: ChatClient>(
         Err(error) => {
             // One repair round: bounded validation feedback
             // only — the failed reply is never echoed back.
+            // L4 edge: a first send that alone reaches the
+            // stage cap must not spend the repair send either
+            // (the stage accumulation itself lives in
+            // `verify_clusters`' loop-top check).
+            let cluster_tokens: u64 = usage
+                .iter()
+                .filter_map(|u| u.as_ref())
+                .map(countable_tokens)
+                .fold(0u64, u64::saturating_add);
+            if inputs.token_cap > 0 && cluster_tokens >= inputs.token_cap && cluster_tokens > 0 {
+                return Ok(error_row(
+                    GateErrorClass::BudgetExhausted,
+                    1,
+                    sends,
+                    usage,
+                    model_reported,
+                ));
+            }
             if deadline_expired(inputs) {
                 return Ok(error_row(
                     GateErrorClass::BudgetExhausted,

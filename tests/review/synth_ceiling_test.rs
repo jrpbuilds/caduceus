@@ -457,6 +457,12 @@ async fn synth_fallback_triggers_publish_template() {
             expected_model,
             "{name}: stamp iff a call completed, never the configured name"
         );
+        if name == "f1" {
+            assert_eq!(
+                result.meta.usage_calls_total, 4,
+                "f1: transport-error launch has no response to count (3 lanes + verifier)"
+            );
+        }
     }
     // F8: stray tool calls reject the whole reply first.
     let root = tempdir("synth-f8");
@@ -1204,5 +1210,83 @@ async fn synth_accepted_carries_degraded_provenance_on_forced_final() {
         review.summary.contains(TEMPLATE_COUNTS.trim_end()),
         "daemon counts line still ships: {}",
         review.summary
+    );
+}
+
+#[tokio::test]
+async fn synth_f3_fires_when_scrub_expansion_crosses_cap() {
+    // L1: a reply exactly at the 4096B cap whose secret
+    // redactions expand it past the cap (8B secret -> 12B
+    // redaction marker, x512) must fall back F3 — never
+    // truncate-and-publish the scrubbed text.
+    let root = tempdir("synth-f3-expand");
+    let h = harness(&root).await;
+    let prep = prep_for(&h).await;
+    let reply = "s3cr3t!!".repeat(512);
+    assert_eq!(reply.len(), 4096, "fixture sits exactly at the cap");
+    let client = StageClient::new(
+        vec![text_response(FINDING_JSON, "fake-model")],
+        vec![SynthStep::Respond(text_response(&reply, "synth-x"))],
+    );
+    let mut inp = inputs(&h.cfg, LoopBudgets::default());
+    inp.secret = Some("s3cr3t!!".to_string());
+    let (result, _capture) = run_engine(&client, &prep, &h.tools, &inp)
+        .await
+        .expect("run publishes");
+    assert_eq!(
+        result.review.as_ref().expect("review").summary,
+        TEMPLATE_COUNTS,
+        "scrub expansion past the cap falls back to the template"
+    );
+    assert_eq!(
+        result.meta.synth_model.as_deref(),
+        Some("synth-x"),
+        "F3 still stamps (call completed)"
+    );
+}
+
+#[tokio::test]
+async fn l4_repair_send_skipped_when_first_send_crosses_cap() {
+    // L4 edge: the first verifier send alone crosses the
+    // stage cap and its decode fails — the repair send must
+    // not be spent; the cluster errors BudgetExhausted.
+    let root = tempdir("synth-l4-repair");
+    let h = harness(&root).await;
+    let prep = prep_for(&h).await;
+    let client = StageClient::with_verifier(
+        vec![text_response(FINDING_JSON, "fake-model")],
+        vec![
+            usage_response("not a verdict", "fake-verifier", 1500),
+            usage_response(
+                r#"{"verdict":"confirmed","confidence":95,"rationale":"Confirmed by reread.","category_agrees":true}"#,
+                "fake-verifier",
+                10,
+            ),
+        ],
+        vec![SynthStep::Respond(text_response("Never sent.", "synth-x"))],
+    );
+    let budgets = LoopBudgets {
+        max_tokens: 1000,
+        ..LoopBudgets::default()
+    };
+    let (result, _capture) = run_engine(&client, &prep, &h.tools, &inputs(&h.cfg, budgets))
+        .await
+        .expect("run publishes");
+    assert_eq!(
+        *client.verifier_calls.lock().expect("lock"),
+        1,
+        "repair send must not fire past the L4 cap"
+    );
+    assert!(result.meta.gate_ran, "gate entered");
+    let review = result.review.as_ref().expect("review");
+    assert_eq!(
+        review.findings[0].gate,
+        Some(GateStratum::VerifierError),
+        "cluster errors BudgetExhausted"
+    );
+    assert_eq!(
+        client.synth_requests.lock().expect("lock").len(),
+        0,
+        "L5/F6: verifier spend alone crosses the pre-synth cap"
     );
 }
