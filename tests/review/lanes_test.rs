@@ -13,12 +13,17 @@ use caduceus::infra::error::{CaduceusError, CaduceusResult};
 use caduceus::llm::client::ChatClient;
 use caduceus::llm::types::{ChatRequest, ChatResponse, Role, ToolCall};
 use caduceus::repo::mirror::BareMirror;
-use caduceus::review::engine::lanes::{lane_for, MAX_FINDINGS_PER_LANE};
+use caduceus::review::engine::lanes::{lane_for, LaneSkip, MAX_FINDINGS_PER_LANE};
 use caduceus::review::engine::prep::{build_prep, PrepInputs};
+use caduceus::review::engine::synth::lane_failure_records;
 use caduceus::review::engine::tools::RepoTools;
-use caduceus::review::engine::{run_engine, EngineInputs};
+use caduceus::review::engine::{
+    run_engine, EngineInputs, NO_FINDER_LANE_RAN_DEADLINE_LITERAL,
+    NO_FINDER_LANE_RAN_TOKEN_CEILING_LITERAL,
+};
 use caduceus::review::{
-    validate_review_result_v3, Category, RepositoryId, ReviewTarget, Severity, TokenUsage,
+    validate_review_result_v3, Category, GateStratum, RepositoryId, ReviewTarget, Severity,
+    TokenUsage,
 };
 use caduceus::worktree::GitRunner;
 #[path = "../fixtures/mod.rs"]
@@ -111,6 +116,31 @@ fn lane_index_of(request: &ChatRequest) -> usize {
     } else {
         3
     }
+}
+
+/// Lane-name inject adapter for the Order-5 WA-3 cells:
+/// queue one transport error as the lane's first step.
+fn inject_error(client: &FakeClient, lane_id: &str, error: CaduceusError) {
+    let lane = match lane_id {
+        "core/correctness" => 0,
+        "core/security" => 1,
+        "core/performance" => 2,
+        _ => panic!("unknown lane id in test"),
+    };
+    script_error(client, lane, 0, error);
+}
+
+/// Verifier sends counted from the shared fake's request
+/// log (requests without a lane-focus section are verifier
+/// calls, per the fake's routing rule).
+fn verifier_send_count(client: &FakeClient) -> usize {
+    client
+        .requests
+        .lock()
+        .expect("lock")
+        .iter()
+        .filter(|r| lane_index_of(r) == 3)
+        .count()
 }
 
 /// Panic scripting port: wraps the shared fake and panics
@@ -225,6 +255,46 @@ fn tool_call_response(
     }
 }
 
+fn usage_response_modelled(body: &str, model: &str, prompt: u64, completion: u64) -> ChatResponse {
+    ChatResponse {
+        content: Some(body.to_string()),
+        tool_calls: Vec::new(),
+        raw_message: None,
+        usage: Some(TokenUsage {
+            prompt_tokens: Some(prompt),
+            completion_tokens: Some(completion),
+            total_tokens: None,
+        }),
+        model: model.to_string(),
+        finish_reason: Some("stop".to_string()),
+    }
+}
+
+fn tool_response_with_usage(
+    id: &str,
+    name: &str,
+    arguments: &str,
+    prompt: u64,
+    completion: u64,
+) -> ChatResponse {
+    ChatResponse {
+        content: None,
+        raw_message: None,
+        tool_calls: vec![ToolCall {
+            id: id.to_string(),
+            name: name.to_string(),
+            arguments: arguments.to_string(),
+        }],
+        usage: Some(TokenUsage {
+            prompt_tokens: Some(prompt),
+            completion_tokens: Some(completion),
+            total_tokens: None,
+        }),
+        model: "ceiling-model".to_string(),
+        finish_reason: Some("tool_calls".to_string()),
+    }
+}
+
 struct Harness {
     cfg: Config,
     runner: GitRunner,
@@ -237,6 +307,16 @@ struct Harness {
 /// `fn main() {`, so candidates can cite lines far apart
 /// (dedupe keeps cites more than its window apart apart).
 async fn harness(root: &Path, head_lines: u32) -> Harness {
+    harness_with_extra_line(root, head_lines, None).await
+}
+
+/// Same harness with one extra head body line (e.g. a Tier-A
+/// static trigger) appended after the numbered lines.
+async fn harness_with_extra_line(
+    root: &Path,
+    head_lines: u32,
+    extra_line: Option<&str>,
+) -> Harness {
     let work = root.join("work");
     std::fs::create_dir_all(work.join("src")).expect("mkdir src");
     run_command(
@@ -249,6 +329,10 @@ async fn harness(root: &Path, head_lines: u32) -> Harness {
     let mut head_content = String::from("fn main() {\n");
     for n in 2..=(head_lines + 1) {
         head_content.push_str(&format!("    println!(\"line-{n}\");\n"));
+    }
+    if let Some(line) = extra_line {
+        head_content.push_str(line);
+        head_content.push('\n');
     }
     head_content.push_str("}\n");
     std::fs::write(work.join("src/main.rs"), head_content).expect("write head");
@@ -827,14 +911,17 @@ async fn lane_pool_reuse_deadlock_absent() {
     assert_eq!(peak, 3, "all three lanes concurrently in flight");
 }
 
-/// Step-1 deadline pin (test-spec P7 scoped to this slice):
+/// Order-5 flip of the step-1 expired-deadline pin
+/// (deliberate behaviour change, recorded in the PR body):
 /// a deadline already expired at entry launches no lane —
-/// zero finder sends — and the run degrades with the shipped
-/// incomplete-review note instead of hanging or publishing a
-/// fresh-budget pass. The WA-3 no-publish Err for the
-/// all-skipped shape is a later slice (test-spec P13).
+/// zero finder sends — and with static empty the run now
+/// returns the WA-3 `Other` Err with the exact deadline
+/// literal (P13) instead of publishing the synthetic
+/// degrade. The ceiling-twin asserts pin the reserved
+/// token-ceiling literal present-but-unreachable and the
+/// `skipped_token_ceiling` stratum string.
 #[tokio::test]
-async fn expired_deadline_at_entry_degrades_without_sends() {
+async fn expired_deadline_at_entry_no_publish_without_sends() {
     let root = tempdir("lanes-expired-deadline");
     let h = harness(&root, 10).await;
     let prep = prep_for(&h).await;
@@ -855,30 +942,42 @@ async fn expired_deadline_at_entry_degrades_without_sends() {
             .checked_sub(Duration::from_secs(1))
             .unwrap_or_else(Instant::now),
     );
-    let (result, _capture) = run_engine(&client, &prep, &h.tools, &inp)
-        .await
-        .expect("expired deadline degrades instead of hanging");
-    validate_review_result_v3(&result).expect("valid v3");
-    let review = result.review.expect("review present");
+    let err = match run_engine(&client, &prep, &h.tools, &inp).await {
+        Ok(_) => panic!("expired entry must be the WA-3 Err"),
+        Err(err) => err,
+    };
     assert!(
-        review.findings.is_empty(),
-        "no lane launched past the shared deadline"
+        matches!(&err, CaduceusError::Other(msg) if msg == NO_FINDER_LANE_RAN_DEADLINE_LITERAL),
+        "P13 carries the exact WA-3 deadline literal"
+    );
+    assert_eq!(
+        NO_FINDER_LANE_RAN_DEADLINE_LITERAL,
+        "no finder lane ran: wall-clock deadline reached before any lane launched",
+        "deadline literal text is byte-exact"
     );
     assert!(
         client.requests.lock().expect("lock").is_empty(),
         "zero finder sends past the shared deadline"
     );
-    assert!(
-        review.summary.contains("Incomplete review"),
-        "expired-entry run carries the incomplete line"
+    assert_eq!(
+        verifier_send_count(&client),
+        0,
+        "zero verifier sends on the WA-3 Err path"
     );
-    assert!(
-        result
-            .meta
-            .degraded_reason
-            .as_deref()
-            .is_some_and(|note| note.contains("wall-clock deadline reached")),
-        "degraded note carries the shipped deadline wording"
+    assert_eq!(
+        NO_FINDER_LANE_RAN_TOKEN_CEILING_LITERAL,
+        "no finder lane ran: token ceiling reached before any lane launched",
+        "reserved ceiling literal text is byte-exact"
+    );
+    assert_eq!(
+        LaneSkip::TokenCeiling.as_str(),
+        "skipped_token_ceiling",
+        "ceiling stratum string cell"
+    );
+    assert_eq!(
+        LaneSkip::Deadline.as_str(),
+        "skipped_deadline",
+        "deadline stratum string cell"
     );
 }
 
@@ -944,8 +1043,9 @@ async fn lane_focus_prompt_order_and_shared_user_zone() {
 
 /// Order-4 P8: one lane transport-errors; the run still
 /// publishes the other lanes' findings with exactly the
-/// failed lane noted (interim note; wire `lane_failures`
-/// population is a later slice and stays stub-empty here).
+/// failed lane noted and recorded on the wire
+/// (`lane_failures` populated by Order 5; the scrubbed
+/// error text rides the wire message only).
 #[tokio::test]
 async fn lane_transport_failure_isolates_and_others_publish() {
     let root = tempdir("lanes-isolate-transport");
@@ -997,7 +1097,6 @@ async fn lane_transport_failure_isolates_and_others_publish() {
         .await
         .expect("one failed lane isolates; the run publishes");
     validate_review_result_v3(&result).expect("valid v3");
-    let rendered = format!("{result:?}");
     let review = result.review.expect("review present");
     assert_eq!(
         review.findings.len(),
@@ -1045,13 +1144,24 @@ async fn lane_transport_failure_isolates_and_others_publish() {
         !review.summary.contains("transport boom"),
         "failed lane error text absent from the summary"
     );
-    assert!(
-        !rendered.contains("transport boom"),
-        "failed lane error text absent from the document rendering"
+    assert_eq!(
+        result.meta.lane_failures.len(),
+        1,
+        "one wire failure record"
+    );
+    assert_eq!(
+        result.meta.lane_failures[0].lane, "core/security",
+        "failure attributed to the security lane"
+    );
+    assert_eq!(
+        result.meta.lane_failures[0].class, "worker",
+        "plain Other classifies worker"
     );
     assert!(
-        result.meta.lane_failures.is_empty(),
-        "wire lane_failures population is a later slice"
+        result.meta.lane_failures[0]
+            .message
+            .contains("transport boom"),
+        "scrubbed error text rides the wire record only"
     );
 }
 
@@ -1213,9 +1323,24 @@ async fn panicking_lane_isolates_without_payload_leak() {
             .is_some_and(|note| note.contains("core/security failed")),
         "panicking lane noted once as failed"
     );
+    assert_eq!(
+        result.meta.lane_failures.len(),
+        1,
+        "panicking lane recorded once on the wire"
+    );
+    assert_eq!(
+        result.meta.lane_failures[0].lane, "core/security",
+        "panic attributed to the security lane"
+    );
+    assert_eq!(
+        result.meta.lane_failures[0].class, "worker",
+        "panic-converted Other classifies worker"
+    );
     assert!(
-        result.meta.lane_failures.is_empty(),
-        "wire lane_failures population is a later slice"
+        result.meta.lane_failures[0]
+            .message
+            .contains("finder lane panicked"),
+        "wire message is the class-only conversion, payload discarded"
     );
     let rendered = format!("{result:?}");
     let review = result.review.expect("review present");
@@ -1478,5 +1603,700 @@ async fn degraded_ok_lanes_count_as_ran() {
     assert!(
         result.meta.lane_failures.is_empty(),
         "degraded-Ok is not a lane failure"
+    );
+}
+
+/// Tier-A static trigger line for the WA-3 static-publish
+/// cells (private-key rule fires on any added line).
+const STATIC_TIER_A_LINE: &str = concat!(
+    "    const KEY: &str = \"-----BEGIN RSA PRIVATE ",
+    "KEY-----\";",
+);
+
+fn ceiling_queue() -> Vec<ChatResponse> {
+    vec![
+        tool_response_with_usage("c1", "search", r#"{"pattern":"println"}"#, 30, 30),
+        tool_response_with_usage("c2", "read_file", r#"{"path":"src/main.rs"}"#, 30, 30),
+    ]
+}
+
+fn ceiling_budgets() -> caduceus::review::engine::r#loop::LoopBudgets {
+    caduceus::review::engine::r#loop::LoopBudgets {
+        max_rounds: 6,
+        max_calls: 10,
+        max_tool_bytes: 1_000_000,
+        max_tokens: 100,
+        deadline: None,
+    }
+}
+
+/// P11: all lanes failed + static empty ⇒ Err is the first
+/// failure in lane order, verbatim; zero verifier sends.
+#[tokio::test]
+async fn p11_all_failed_static_empty_no_publish() {
+    let root = tempdir("lanes-p11");
+    let h = harness(&root, 10).await;
+    let prep = prep_for(&h).await;
+    let client = FakeClient::no_delay(vec![], vec![], vec![], vec![]);
+    inject_error(
+        &client,
+        "core/correctness",
+        CaduceusError::LlmApi {
+            status: 401,
+            message: "auth rejected".to_string(),
+        },
+    );
+    inject_error(
+        &client,
+        "core/security",
+        CaduceusError::LlmApi {
+            status: 500,
+            message: "provider down".to_string(),
+        },
+    );
+    inject_error(
+        &client,
+        "core/performance",
+        CaduceusError::Other("worker boom".to_string()),
+    );
+    let err = match run_engine(&client, &prep, &h.tools, &inputs(&h.cfg)).await {
+        Ok(_) => panic!("all-failed static-empty must not publish"),
+        Err(err) => err,
+    };
+    assert!(
+        matches!(&err, CaduceusError::LlmApi { status: 401, .. }),
+        "P11 Err is the first failure in lane order"
+    );
+    assert_eq!(verifier_send_count(&client), 0, "P11 zero verifier sends");
+    assert_eq!(
+        client.requests.lock().expect("lock").len(),
+        3,
+        "P11 exactly one finder send per lane"
+    );
+}
+
+/// P12: all lanes failed + Tier-A static hit ⇒ static-only
+/// publish with 3 wire records in lane order (trio classes),
+/// the O-6 aggregate, gate stamps, `finder_model=None`, and
+/// no error message interpolated into summary or degraded.
+#[tokio::test]
+async fn p12_all_failed_static_tier_a_publishes_static_only() {
+    let root = tempdir("lanes-p12");
+    let h = harness_with_extra_line(&root, 10, Some(STATIC_TIER_A_LINE)).await;
+    let prep = prep_for(&h).await;
+    let client = FakeClient::no_delay(vec![], vec![], vec![], vec![]);
+    inject_error(
+        &client,
+        "core/correctness",
+        CaduceusError::LlmApi {
+            status: 401,
+            message: "bad creds SECRETVAL".to_string(),
+        },
+    );
+    inject_error(
+        &client,
+        "core/security",
+        CaduceusError::LlmApi {
+            status: 429,
+            message: concat!(
+                "rate limited SECRETVAL -----BEGIN PRIVATE ",
+                "KEY-----\nBODYSECRET"
+            )
+            .to_string(),
+        },
+    );
+    inject_error(
+        &client,
+        "core/performance",
+        CaduceusError::Other("plain boom".to_string()),
+    );
+    let mut inp = inputs(&h.cfg);
+    inp.secret = Some("SECRETVAL".to_string());
+    let (result, _capture) = run_engine(&client, &prep, &h.tools, &inp)
+        .await
+        .expect("static-only publish");
+    validate_review_result_v3(&result).expect("valid v3");
+    let review = result.review.expect("review present");
+    assert_eq!(review.findings.len(), 1, "only the static row publishes");
+    assert_eq!(
+        review.findings[0].gate,
+        Some(GateStratum::StaticExempt),
+        "static row is StaticExempt"
+    );
+    let failures = &result.meta.lane_failures;
+    assert_eq!(failures.len(), 3, "three wire failure records");
+    let lanes: Vec<&str> = failures.iter().map(|f| f.lane.as_str()).collect();
+    assert_eq!(
+        lanes,
+        vec!["core/correctness", "core/security", "core/performance"],
+        "wire records in lane order"
+    );
+    let classes: Vec<&str> = failures.iter().map(|f| f.class.as_str()).collect();
+    assert_eq!(
+        classes,
+        vec!["terminal", "infrastructure", "worker"],
+        "trio classes in lane order"
+    );
+    for record in failures {
+        assert!(record.lane.len() <= 64, "lane id within cap");
+        assert!(record.class.len() <= 32, "class within cap");
+        assert!(record.message.len() <= 512, "message within cap");
+        assert!(!record.message.contains("SECRETVAL"), "secret scrubbed");
+        assert!(
+            !record.message.contains("BEGIN PRIVATE KEY"),
+            "PEM header scrubbed"
+        );
+        assert!(!record.message.contains("BODYSECRET"), "PEM body scrubbed");
+    }
+    assert_eq!(
+        result.meta.degraded_reason.as_deref(),
+        Some(
+            "lane core/correctness failed (terminal); \
+             lane core/security failed (infrastructure); \
+             lane core/performance failed (worker); findings from 0 of 3 lanes."
+        ),
+        "P12 O-6 aggregate byte-exact"
+    );
+    assert!(
+        review.summary.contains("findings from 0 of 3 lanes."),
+        "summary carries the aggregate"
+    );
+    assert!(
+        !review.summary.contains("rate limited"),
+        "wire message never interpolated into the summary"
+    );
+    assert!(
+        !review.summary.contains("SECRETVAL"),
+        "no secret in summary"
+    );
+    assert!(
+        !review.summary.contains("BODYSECRET"),
+        "no PEM body in summary"
+    );
+    assert!(result.meta.gate_ran, "gate entered on static-only publish");
+    assert_eq!(
+        result.meta.rubric_version,
+        Some(1),
+        "rubric stamped on static-only publish"
+    );
+    assert_eq!(
+        result.meta.verifier_model, None,
+        "no verifier model on static-only publish"
+    );
+    assert_eq!(
+        result.meta.finder_model, None,
+        "finder_model None when zero Ok lanes"
+    );
+    assert_eq!(
+        verifier_send_count(&client),
+        0,
+        "zero verifier sends for finder-shaped rows"
+    );
+    assert_eq!(
+        result.meta.usage_calls_total, 0,
+        "first-call failures carry no usage element"
+    );
+}
+
+/// P12 twin (lead §12): all lanes deadline-skipped pre-launch
+/// + Tier-A static hit ⇒ static-only publish with the N=0
+/// skipped-clause aggregate (not the legacy join).
+#[tokio::test]
+async fn p12_twin_all_skipped_static_tier_a_publishes_static_only() {
+    let root = tempdir("lanes-p12-twin");
+    let h = harness_with_extra_line(&root, 10, Some(STATIC_TIER_A_LINE)).await;
+    let prep = prep_for(&h).await;
+    let client = FakeClient::no_delay(vec![], vec![], vec![], vec![]);
+    let mut inp = inputs(&h.cfg);
+    inp.budgets.deadline = Some(
+        Instant::now()
+            .checked_sub(Duration::from_secs(1))
+            .unwrap_or_else(Instant::now),
+    );
+    let (result, _capture) = run_engine(&client, &prep, &h.tools, &inp)
+        .await
+        .expect("skipped plus static publishes static-only");
+    validate_review_result_v3(&result).expect("valid v3");
+    let review = result.review.expect("review present");
+    assert_eq!(review.findings.len(), 1, "only the static row publishes");
+    assert_eq!(
+        review.findings[0].gate,
+        Some(GateStratum::StaticExempt),
+        "static row is StaticExempt"
+    );
+    assert!(
+        result.meta.lane_failures.is_empty(),
+        "skipped lanes never become wire failures"
+    );
+    assert_eq!(
+        result.meta.degraded_reason.as_deref(),
+        Some(
+            "lane core/correctness skipped (skipped_deadline); \
+             lane core/security skipped (skipped_deadline); \
+             lane core/performance skipped (skipped_deadline); findings from 0 of 3 lanes."
+        ),
+        "all-skipped aggregate byte-exact"
+    );
+    assert_eq!(
+        result.meta.finder_model, None,
+        "finder_model None when zero Ok lanes"
+    );
+    assert!(
+        client.requests.lock().expect("lock").is_empty(),
+        "zero sends past the shared deadline"
+    );
+}
+
+/// Aggregation cells + P17 golden: mixed run (1 failed, 2 Ok)
+/// isolates the failure, aggregates Ok usage, drops only Ok
+/// lanes' drops, stamps first-Ok `finder_model`, and renders
+/// the byte-exact O-6 golden without the wire message.
+#[tokio::test]
+async fn mixed_run_golden_first_ok_model_and_usage() {
+    let root = tempdir("lanes-mixed-golden");
+    let h = harness(&root, 30).await;
+    let prep = prep_for(&h).await;
+    let correctness_doc = doc(vec![
+        cand(
+            "warning",
+            "correctness",
+            80,
+            "corr claim",
+            "body",
+            Some("src/main.rs"),
+            Some(2),
+            None,
+        ),
+        cand(
+            "warning",
+            "security",
+            80,
+            "off lane claim",
+            "body",
+            Some("src/main.rs"),
+            Some(12),
+            None,
+        ),
+    ]);
+    let client = FakeClient::no_delay(
+        vec![usage_response_modelled(
+            &correctness_doc,
+            "model-corr",
+            10,
+            5,
+        )],
+        vec![],
+        vec![usage_response_modelled(
+            r#"{"findings":[]}"#,
+            "model-perf",
+            20,
+            7,
+        )],
+        vec![verifier_confirmed()],
+    );
+    inject_error(
+        &client,
+        "core/security",
+        CaduceusError::LlmApi {
+            status: 429,
+            message: "INFRA-MARKER rate limited".to_string(),
+        },
+    );
+    let (result, capture) = run_engine(&client, &prep, &h.tools, &inputs(&h.cfg))
+        .await
+        .expect("mixed run publishes");
+    validate_review_result_v3(&result).expect("valid v3");
+    let review = result.review.expect("review present");
+    assert_eq!(
+        review.findings.len(),
+        1,
+        "only the Ok-lane candidate publishes"
+    );
+    assert_eq!(
+        result.meta.lane_failures.len(),
+        1,
+        "one wire failure record"
+    );
+    assert_eq!(
+        result.meta.lane_failures[0].lane, "core/security",
+        "failure attributed to the security lane"
+    );
+    assert_eq!(
+        result.meta.lane_failures[0].class, "infrastructure",
+        "429 classifies infrastructure"
+    );
+    assert!(
+        result.meta.lane_failures[0]
+            .message
+            .contains("INFRA-MARKER"),
+        "wire message carries the scrubbed error text"
+    );
+    assert_eq!(
+        result.meta.degraded_reason.as_deref(),
+        Some(
+            "lane core/security failed (infrastructure); \
+             findings from 2 of 3 lanes."
+        ),
+        "P17 golden byte-exact"
+    );
+    assert!(
+        review
+            .summary
+            .starts_with("Incomplete review: lane core/security failed (infrastructure)"),
+        "summary prefix is single (build_summary owns it)"
+    );
+    assert!(
+        !review
+            .summary
+            .contains("Incomplete review: Incomplete review:"),
+        "no doubled prefix in the rendered summary"
+    );
+    assert!(
+        !review.summary.contains("INFRA-MARKER"),
+        "wire message never interpolated into the summary"
+    );
+    assert_eq!(
+        result.meta.finder_model.as_deref(),
+        Some("model-corr"),
+        "finder_model is the first Ok lane model"
+    );
+    let usage = result.meta.usage.expect("usage present");
+    assert_eq!(usage.prompt_tokens, Some(30), "prompt usage sums Ok lanes");
+    assert_eq!(
+        usage.completion_tokens,
+        Some(12),
+        "completion usage sums Ok lanes"
+    );
+    assert_eq!(
+        result.meta.usage_calls_total, 3,
+        "two finder responses plus one verifier response"
+    );
+    assert_eq!(
+        result.meta.usage_prompt_n, 2,
+        "prompt denominator counts reporting calls"
+    );
+    assert_eq!(result.meta.tool_calls, 0, "single-call path tool_calls");
+    assert_eq!(
+        off_lane_drop_count(&capture),
+        1,
+        "Ok-lane drop counted; failed lane contributes none"
+    );
+}
+
+/// All-ceiling twin: every lane exhausts the in-loop token
+/// ceiling (degraded-Ok, Rule 3) ⇒ publishes with empty wire
+/// failures and the verbatim legacy `"; "` note join — never
+/// the WA-3 Err, never skipped clauses.
+#[tokio::test]
+async fn all_ceiling_lanes_publish_legacy_join() {
+    let root = tempdir("lanes-all-ceiling");
+    let h = harness(&root, 10).await;
+    let prep = prep_for(&h).await;
+    let client = FakeClient::no_delay(ceiling_queue(), ceiling_queue(), ceiling_queue(), vec![]);
+    let mut inp = inputs(&h.cfg);
+    inp.use_tools = true;
+    inp.budgets = ceiling_budgets();
+    let (result, _capture) = run_engine(&client, &prep, &h.tools, &inp)
+        .await
+        .expect("all-ceiling run publishes");
+    validate_review_result_v3(&result).expect("valid v3");
+    assert!(
+        result.meta.lane_failures.is_empty(),
+        "ceiling lanes are Ok, never wire failures"
+    );
+    let note = "incomplete review: token budget exhausted (120 tokens); \
+                findings emitted in a final pass";
+    let expected = format!("{note}; {note}; {note}");
+    assert_eq!(
+        result.meta.degraded_reason.as_deref(),
+        Some(expected.as_str()),
+        "legacy join of the three ceiling notes byte-exact"
+    );
+    assert!(
+        !result
+            .meta
+            .degraded_reason
+            .as_deref()
+            .unwrap_or_default()
+            .contains("skipped_token_ceiling"),
+        "no ceiling skip stratum anywhere"
+    );
+}
+
+/// Mixed ceiling cell: one transport failure + one
+/// ceiling-degraded Ok + one clean Ok ⇒ the clause names only
+/// the failure; the ceiling note rides the notes tail.
+#[tokio::test]
+async fn mixed_ceiling_note_rides_aggregate_tail() {
+    let root = tempdir("lanes-mixed-ceiling");
+    let h = harness(&root, 10).await;
+    let prep = prep_for(&h).await;
+    let client = FakeClient::no_delay(
+        vec![],
+        ceiling_queue(),
+        vec![json_response(r#"{"findings":[]}"#)],
+        vec![],
+    );
+    inject_error(
+        &client,
+        "core/correctness",
+        CaduceusError::LlmApi {
+            status: 500,
+            message: "provider down".to_string(),
+        },
+    );
+    let mut inp = inputs(&h.cfg);
+    inp.use_tools = true;
+    inp.budgets = ceiling_budgets();
+    let (result, _capture) = run_engine(&client, &prep, &h.tools, &inp)
+        .await
+        .expect("mixed ceiling run publishes");
+    validate_review_result_v3(&result).expect("valid v3");
+    assert_eq!(
+        result.meta.degraded_reason.as_deref(),
+        Some(
+            "lane core/correctness failed (infrastructure); \
+             findings from 2 of 3 lanes.; \
+             incomplete review: token budget exhausted (120 tokens); \
+             findings emitted in a final pass"
+        ),
+        "ceiling note rides the aggregate tail byte-exact"
+    );
+    assert_eq!(
+        result.meta.lane_failures.len(),
+        1,
+        "only the transport failure is on the wire"
+    );
+}
+
+/// P16: shuffled completion timing ⇒ byte-identical
+/// serialised findings and capture lane order.
+#[tokio::test]
+async fn p16_serialised_findings_stable_across_completion_timing() {
+    let root = tempdir("lanes-p16");
+    let h = harness(&root, 90).await;
+    let prep = prep_for(&h).await;
+    let correctness_doc = doc(vec![cand(
+        "warning",
+        "correctness",
+        80,
+        "corr claim",
+        "body",
+        Some("src/main.rs"),
+        Some(2),
+        None,
+    )]);
+    let security_doc = doc(vec![cand(
+        "warning",
+        "security",
+        80,
+        "sec claim",
+        "body",
+        Some("src/main.rs"),
+        Some(32),
+        None,
+    )]);
+    let performance_doc = doc(vec![cand(
+        "warning",
+        "performance",
+        80,
+        "perf claim",
+        "body",
+        Some("src/main.rs"),
+        Some(42),
+        None,
+    )]);
+    let queues = || {
+        (
+            vec![json_response(&correctness_doc)],
+            vec![json_response(&security_doc)],
+            vec![json_response(&performance_doc)],
+            vec![
+                verifier_confirmed(),
+                verifier_confirmed(),
+                verifier_confirmed(),
+            ],
+        )
+    };
+    let (c1, s1, p1, v1) = queues();
+    let fast = FakeClient::no_delay(c1, s1, p1, v1);
+    let (result_fast, capture_fast) = run_engine(&fast, &prep, &h.tools, &inputs(&h.cfg))
+        .await
+        .expect("fast run");
+    let (c2, s2, p2, v2) = queues();
+    let slow = FakeClient::laned_with_delay(c2, s2, p2, v2, Duration::from_millis(50));
+    let (result_slow, capture_slow) = run_engine(&slow, &prep, &h.tools, &inputs(&h.cfg))
+        .await
+        .expect("slow run");
+    let findings_fast =
+        serde_json::to_string(&result_fast.review.expect("review present").findings)
+            .expect("serialise findings");
+    let findings_slow =
+        serde_json::to_string(&result_slow.review.expect("review present").findings)
+            .expect("serialise findings");
+    assert_eq!(
+        findings_fast, findings_slow,
+        "serialised findings byte-identical across completion timing"
+    );
+    let lane_order = |capture: &caduceus::review::engine::capture::CaptureRecord| {
+        capture
+            .clusters
+            .iter()
+            .map(|cluster| cluster.representative.source_finder.clone())
+            .collect::<Vec<String>>()
+    };
+    assert_eq!(
+        lane_order(&capture_fast),
+        lane_order(&capture_slow),
+        "capture lane order identical across completion timing"
+    );
+    assert_eq!(
+        lane_order(&capture_fast),
+        vec![
+            "core/correctness".to_string(),
+            "core/security".to_string(),
+            "core/performance".to_string()
+        ],
+        "capture order is lane order"
+    );
+}
+
+/// P17 direct mapping-fn cells: cap 8, lane/class/message
+/// caps, secret + PEM absence (scrub BEFORE truncate, incl.
+/// a secret straddling byte 512), the class table, and the
+/// multibyte-at-512 boundary cell.
+#[test]
+fn p17_lane_failure_records_caps_class_and_scrub() {
+    let planted_secret = concat!("P17", "SECRET");
+    let class_cases: Vec<(CaduceusError, &str)> = vec![
+        (
+            CaduceusError::LlmApi {
+                status: 0,
+                message: "unparseable".to_string(),
+            },
+            "terminal",
+        ),
+        (
+            CaduceusError::LlmApi {
+                status: 401,
+                message: "unauthorized".to_string(),
+            },
+            "terminal",
+        ),
+        (CaduceusError::Config("bad config".to_string()), "terminal"),
+        (
+            CaduceusError::LlmApi {
+                status: 429,
+                message: "rate limited".to_string(),
+            },
+            "infrastructure",
+        ),
+        (
+            CaduceusError::LlmApi {
+                status: 500,
+                message: "server error".to_string(),
+            },
+            "infrastructure",
+        ),
+        (
+            CaduceusError::LlmApi {
+                status: 503,
+                message: "unavailable".to_string(),
+            },
+            "infrastructure",
+        ),
+        (CaduceusError::Other("decode broke".to_string()), "worker"),
+        (
+            CaduceusError::LlmApi {
+                status: 400,
+                message: "bad request".to_string(),
+            },
+            "worker",
+        ),
+        (
+            CaduceusError::Git {
+                operation: "push",
+                stderr: "rejected".to_string(),
+            },
+            "worker",
+        ),
+    ];
+    for (error, class) in &class_cases {
+        let records = lane_failure_records(&[("core/security", error)], Some(planted_secret));
+        assert_eq!(records.len(), 1, "one record per failure");
+        assert_eq!(records[0].class, *class, "class trio cell");
+        assert!(records[0].class.len() <= 32, "class within cap");
+        assert!(records[0].lane.len() <= 64, "lane within cap");
+        assert!(records[0].message.len() <= 512, "message within cap");
+    }
+    // Cap 8: ten failures in, eight records out.
+    let many: Vec<CaduceusError> = (0..10)
+        .map(|n| CaduceusError::Other(format!("failure {n}")))
+        .collect();
+    let refs: Vec<(&str, &CaduceusError)> = many.iter().map(|e| ("core/security", e)).collect();
+    assert_eq!(
+        lane_failure_records(&refs, None).len(),
+        8,
+        "records capped at eight"
+    );
+    // Lane id truncation at 64B.
+    let long_lane = "x".repeat(70);
+    let records = lane_failure_records(
+        &[(
+            long_lane.as_str(),
+            &CaduceusError::Other("boom".to_string()),
+        )],
+        None,
+    );
+    assert_eq!(records[0].lane.len(), 64, "lane truncated to 64 bytes");
+    // Secret + PEM scrubbed from the message.
+    let pem_header = concat!("-----BEGIN PRIVATE ", "KEY-----");
+    let pem_footer = concat!("-----END PRIVATE ", "KEY-----");
+    let planted = CaduceusError::Other(format!(
+        "leak {planted_secret} {pem_header}\nPEM169BODY\n{pem_footer} tail"
+    ));
+    let records = lane_failure_records(&[("core/security", &planted)], Some(planted_secret));
+    assert!(
+        !records[0].message.contains(planted_secret),
+        "secret absent"
+    );
+    assert!(
+        !records[0].message.contains("BEGIN PRIVATE KEY"),
+        "PEM header absent"
+    );
+    assert!(
+        !records[0].message.contains("PEM169BODY"),
+        "PEM body absent"
+    );
+    // Scrub precedes truncate: a secret straddling byte 512
+    // leaves no residue (truncate-first would keep P17SECR).
+    let straddling = CaduceusError::Other(format!("{} {planted_secret} tail", "a".repeat(505)));
+    let records = lane_failure_records(&[("core/security", &straddling)], Some(planted_secret));
+    assert!(
+        !records[0].message.contains("P17SECR"),
+        "no straddling-secret residue"
+    );
+    assert!(records[0].message.len() <= 512, "message within cap");
+    // Multibyte scalar straddling byte 512 truncates on a
+    // char boundary without panicking (511 a's survive; the
+    // 2-byte scalar starting at offset 511 is cut whole).
+    let multibyte = CaduceusError::Other(format!("{}é{}", "a".repeat(511), "b".repeat(50)));
+    let records = lane_failure_records(&[("core/security", &multibyte)], None);
+    assert_eq!(
+        records[0].message.len(),
+        511,
+        "boundary-safe cut before the straddling scalar"
+    );
+    assert!(
+        records[0].message.chars().all(|c| c == 'a'),
+        "only whole scalars survive the cut"
+    );
+    // Plain ASCII overlong message truncates to exactly 512.
+    let long = CaduceusError::Other("m".repeat(600));
+    let records = lane_failure_records(&[("core/security", &long)], None);
+    assert_eq!(
+        records[0].message.len(),
+        512,
+        "message truncated to 512 bytes"
     );
 }

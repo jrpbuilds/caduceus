@@ -1814,8 +1814,13 @@ async fn diet_retained_set_respects_byte_bound_worst_case() {
     );
 }
 
+/// Order-5 flip (twin of the lanes expired-entry pin,
+/// recorded in the PR body): a deadline already past at
+/// entry launches no lane and, with static empty, the run
+/// returns the WA-3 deadline-literal Err instead of the
+/// synthetic degrade — still without hanging or calling.
 #[tokio::test]
-async fn past_deadline_degrades_without_calling() {
+async fn past_deadline_no_publish_without_calling() {
     let root = tempdir("loop-deadline");
     let h = harness(&root).await;
     let prep = prep_for(&h).await;
@@ -1825,20 +1830,17 @@ async fn past_deadline_degrades_without_calling() {
         ..LoopBudgets::default()
     };
 
-    let (result, _capture) = run_engine(&client, &prep, &h.tools, &inputs(&h.cfg, budgets))
-        .await
-        .expect("deadline degrades instead of hanging");
-    let review = result.review.expect("review");
+    let err = match run_engine(&client, &prep, &h.tools, &inputs(&h.cfg, budgets)).await {
+        Ok(_) => panic!("past-deadline entry must be the WA-3 Err"),
+        Err(err) => err,
+    };
     assert!(
-        review.summary.contains("Incomplete review"),
-        "summary: {}",
-        review.summary
-    );
-    assert!(review.findings.is_empty(), "past-deadline degrades empty");
-    assert_eq!(
-        format!("{:?}", review.verdict),
-        "Pass",
-        "B9 degrade derives Pass"
+        matches!(
+            &err,
+            CaduceusError::Other(msg)
+                if msg == "no finder lane ran: wall-clock deadline reached before any lane launched"
+        ),
+        "WA-3 deadline literal byte-exact"
     );
     assert_eq!(
         client.requests.lock().expect("lock").len(),

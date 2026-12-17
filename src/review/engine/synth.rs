@@ -5,9 +5,12 @@
 //! Phase 2 verifier gate lands (B7).
 
 use super::prep::PrepBundle;
+use crate::infra::error::CaduceusError;
 use crate::review::packs::RUBRIC_VERSION;
 use crate::review::{
-    FindingV3, RunMetaV3, Severity, TokenUsage, MAX_DEGRADED_REASON_BYTES, MAX_REVIEW_SUMMARY_BYTES,
+    FindingV3, LaneFailureRecord, RunMetaV3, Severity, TokenUsage, MAX_DEGRADED_REASON_BYTES,
+    MAX_LANE_FAILURES, MAX_LANE_FAILURE_CLASS_BYTES, MAX_LANE_FAILURE_LANE_BYTES,
+    MAX_LANE_FAILURE_MESSAGE_BYTES, MAX_REVIEW_SUMMARY_BYTES,
 };
 
 /// Engine version stamped into every native v3 row's meta.
@@ -173,13 +176,68 @@ pub fn build_summary(
     truncate_bytes(&out, MAX_REVIEW_SUMMARY_BYTES)
 }
 
+/// The wire class for one lane failure (O-5 trio): terminal
+/// operator faults, infrastructure transport/provider faults,
+/// and worker faults (everything else — decode failures,
+/// `Other`, and any failure shape the trio does not name).
+/// `Cancelled` is never mapped in production (reap Rule 1
+/// exits before population); it falls into the worker arm
+/// here so the match stays total. This is the single class
+/// classification site: the wire `class` and the O-6
+/// aggregate's `<class>` both render from
+/// [`lane_failure_records`].
+fn lane_failure_class(error: &CaduceusError) -> &'static str {
+    match error {
+        CaduceusError::Config(_) => "terminal",
+        CaduceusError::Http(_) => "infrastructure",
+        CaduceusError::LlmApi { status, .. } => {
+            if *status == 0 || *status == 401 {
+                "terminal"
+            } else if *status == 429 || (500..600).contains(status) {
+                "infrastructure"
+            } else {
+                "worker"
+            }
+        }
+        _ => "worker",
+    }
+}
+
+/// Map internal lane failures to wire records (the single
+/// mapping fn): lane-ordered input, failures only, capped at
+/// `MAX_LANE_FAILURES`. The message is scrubbed BEFORE the
+/// 512B boundary-safe truncation (`truncate_bytes`): a
+/// credential straddling the cap must not leave a below-floor
+/// residue. Caps are the imported validator consts from
+/// `review/mod.rs`, restated nowhere. Panic payloads are
+/// never rebuilt into the message — it derives only from
+/// `error.to_string()` through the scrub.
+pub fn lane_failure_records(
+    failures: &[(&str, &CaduceusError)],
+    secret: Option<&str>,
+) -> Vec<LaneFailureRecord> {
+    failures
+        .iter()
+        .take(MAX_LANE_FAILURES)
+        .map(|(lane, error)| LaneFailureRecord {
+            lane: truncate_bytes(lane, MAX_LANE_FAILURE_LANE_BYTES),
+            class: truncate_bytes(lane_failure_class(error), MAX_LANE_FAILURE_CLASS_BYTES),
+            message: truncate_bytes(
+                &scrub_blob_field(&error.to_string(), secret),
+                MAX_LANE_FAILURE_MESSAGE_BYTES,
+            ),
+        })
+        .collect()
+}
+
 /// Assemble native-run meta. `finder_model` is the model actually
 /// called (response-reported when available, else requested);
 /// `verifier_model` is the last completed verifier response's
 /// reported model (DV-6 stage-entry stamps derive here:
 /// `rubric_version` is stamped iff `gate_entered`, so the
 /// stamp-without-flag shape is unrepresentable through this
-/// seam). `lane_failures` stays empty (lanes arrive in 2.2).
+/// seam). `lane_failures` is the already-mapped wire vec from
+/// [`lane_failure_records`] (present even when empty).
 /// `degraded_reason` must already be blob-scrubbed by the
 /// caller (see [`scrub_blob_field`]).
 #[allow(clippy::too_many_arguments)]
@@ -193,6 +251,7 @@ pub fn build_meta(
     tool_calls: u32,
     started_at: Option<chrono::DateTime<chrono::Utc>>,
     finished_at: Option<chrono::DateTime<chrono::Utc>>,
+    lane_failures: Vec<LaneFailureRecord>,
 ) -> RunMetaV3 {
     RunMetaV3 {
         engine_version: ENGINE_VERSION.to_string(),
@@ -206,7 +265,7 @@ pub fn build_meta(
         migrated_from_schema_version: None,
         rubric_version: gate_entered.then_some(RUBRIC_VERSION),
         gate_ran: gate_entered,
-        lane_failures: Vec::new(),
+        lane_failures,
         degraded_reason,
         usage_calls_total: counts.calls_total,
         usage_prompt_n: counts.prompt_n,
