@@ -721,7 +721,14 @@ pub async fn run_engine<C: ChatClient>(
     // flow through the same scrub composition; an
     // all-scrubbed-away note degrades to `None`, never `""`.
     let gate_stage_note = if !gate_entered {
-        Some("verifier gate incomplete: pre_entry_deadline")
+        // Cause-split (B1): the note is persisted provenance
+        // (meta/capture/sticky) — an L3 ceiling gate-off must
+        // never read as a deadline expiry that did not happen.
+        Some(if ceiling_pre_gate {
+            "verifier gate incomplete: token_ceiling_pre_gate"
+        } else {
+            "verifier gate incomplete: pre_entry_deadline"
+        })
     } else if verified_all.iter().zip(pres.iter()).any(|(v, pre)| {
         *pre == PreGate::Verifiable
             && v.half == VerifierHalf::Error(GateErrorClass::BudgetExhausted)

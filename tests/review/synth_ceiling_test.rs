@@ -119,6 +119,9 @@ struct StageClient {
     synth: Mutex<VecDeque<SynthStep>>,
     synth_requests: Mutex<Vec<ChatRequest>>,
     verifier_calls: Mutex<u32>,
+    /// Artificial finder latency (deadline-arm pins): lanes
+    /// complete in-flight calls past a short run deadline.
+    finder_delay: Duration,
 }
 
 impl StageClient {
@@ -156,6 +159,11 @@ impl StageClient {
             synth: Mutex::new(synth.into()),
             ..Self::default()
         }
+    }
+
+    fn with_finder_delay(mut self, millis: u64) -> Self {
+        self.finder_delay = Duration::from_millis(millis);
+        self
     }
 }
 
@@ -217,7 +225,13 @@ impl ChatClient for StageClient {
             } else {
                 empty_finder()
             };
-            return Box::pin(async move { Ok(response) });
+            let delay = self.finder_delay;
+            return Box::pin(async move {
+                if !delay.is_zero() {
+                    tokio::time::sleep(delay).await;
+                }
+                Ok(response)
+            });
         }
         if request.response_format.is_some() {
             *self.verifier_calls.lock().expect("lock") += 1;
@@ -923,6 +937,24 @@ async fn l3_finder_spend_at_cap_keeps_gate_off_and_skips_synth() {
         "L5/F6: ceiling already spent by finder stage"
     );
     assert!(!result.meta.gate_ran, "gate never entered");
+    assert!(
+        result
+            .meta
+            .degraded_reason
+            .as_deref()
+            .is_some_and(|note| note.contains("token_ceiling_pre_gate")),
+        "L3 gate-off labels the ceiling cause: {:?}",
+        result.meta.degraded_reason
+    );
+    assert!(
+        !result
+            .meta
+            .degraded_reason
+            .as_deref()
+            .unwrap_or_default()
+            .contains("pre_entry_deadline"),
+        "L3 gate-off must not claim a deadline expiry"
+    );
     assert_eq!(result.meta.rubric_version, None, "no rubric stamp");
     assert_eq!(result.meta.synth_model, None, "F6 stamps None");
     let review = result.review.as_ref().expect("review");
@@ -1010,4 +1042,51 @@ async fn l4_verifier_accumulation_stops_later_clusters() {
         })
         .count();
     assert_eq!(confirmed, 2, "first two clusters verified normally");
+}
+
+#[tokio::test]
+async fn deadline_gate_off_labels_pre_entry_deadline() {
+    // B1 other arm: lanes complete in-flight calls past a
+    // short run deadline, so the gate never enters on the
+    // deadline cause — the persisted degraded note must say
+    // pre_entry_deadline (and never the ceiling label).
+    let root = tempdir("synth-deadline-note");
+    let h = harness(&root).await;
+    let prep = prep_for(&h).await;
+    let client = StageClient::new(
+        vec![text_response(FINDING_JSON, "fake-model")],
+        vec![SynthStep::Respond(text_response("Never sent.", "synth-x"))],
+    )
+    .with_finder_delay(400);
+    let budgets = LoopBudgets {
+        deadline: Some(Instant::now() + Duration::from_millis(150)),
+        ..LoopBudgets::default()
+    };
+    let (result, _capture) = run_engine(&client, &prep, &h.tools, &inputs(&h.cfg, budgets))
+        .await
+        .expect("run publishes");
+    assert!(!result.meta.gate_ran, "gate never entered");
+    assert!(
+        result
+            .meta
+            .degraded_reason
+            .as_deref()
+            .is_some_and(|note| note.contains("pre_entry_deadline")),
+        "deadline gate-off labels the deadline cause: {:?}",
+        result.meta.degraded_reason
+    );
+    assert!(
+        !result
+            .meta
+            .degraded_reason
+            .as_deref()
+            .unwrap_or_default()
+            .contains("token_ceiling"),
+        "deadline gate-off must not claim the ceiling cause"
+    );
+    assert_eq!(
+        client.synth_requests.lock().expect("lock").len(),
+        0,
+        "F6: deadline expired before synth launch"
+    );
 }
