@@ -27,16 +27,18 @@ slow-timeout = "120s"
 default-filter = "not test(/release_binary_canary/)"
 
 [[profile.default.overrides]]
-filter = "test(test_ac04_cron_install_happy) or test(test_ac06_doctor_and_status) or test(test_ac07_gateway_prerequisite) or test(test_ac08_update_preserves_state) or test(test_ac10_uninstall_preserves_user_state)"
+filter = "test(test_ac03_setup_idempotent) or test(test_ac04_cron_install_happy) or test(test_ac06_doctor_and_status) or test(test_ac07_gateway_prerequisite) or test(test_ac08_update_preserves_state) or test(test_ac09_cron_remove_idempotent) or test(test_ac10_uninstall_preserves_user_state)"
 platform = "x86_64-unknown-linux-gnu"
+# These ignored scenarios also pay `plugins enable` (180s inner
+# bound, issue #568); keep nextest's cap above it so a legitimate
+# slow enable fails with the in-test panic, not a generic kill.
+slow-timeout = "360s"
 
 # Issue #568: AC-01/AC-05 each pay a full `hermes plugins enable`
-# (dependency resolve+install). Measured isolated enable ~32s
-# after the harness fix (lazy installs off, shared warm uv
-# cache), ~57-63s before it, and >90s under full-suite load
-# pre-fix. The two tests are serialized against each other
-# (each enable is CPU/IO-heavy; running both at once under
-# suite load is what pushed them over budget) and get a 360s
+# (dependency resolve+install, measured 42-63s isolated and
+# >90s under full-suite load pre-fix). The two tests are
+# serialized against each other to remove inter-test contention
+# between the two CPU/IO-heavy enables, and get a 360s
 # slow-timeout — above the worst-case chain (enable 180s inner
 # bound + list/cron 60s bounds) so the in-test bounds, not
 # nextest, remain the failure signal.
