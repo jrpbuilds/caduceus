@@ -103,6 +103,10 @@ pub struct VerifiedCluster {
     pub usage: Vec<Option<TokenUsage>>,
     pub model_reported: Option<String>,
     pub span_read: SpanReadOutcome,
+    /// Reasoning effort actually sent, recorded by the
+    /// producing constructor: `Some(High)` once a send
+    /// happened, `None` on rows that never sent.
+    pub effort: Option<ReasoningEffort>,
 }
 
 fn fence_datum(heading: String, body: &str, secret: Option<&str>) -> String {
@@ -124,6 +128,7 @@ fn budget_row() -> VerifiedCluster {
         usage: Vec::new(),
         model_reported: None,
         span_read: SpanReadOutcome::NotAttempted,
+        effort: None,
     }
 }
 
@@ -143,6 +148,7 @@ fn error_row(
         usage,
         model_reported,
         span_read,
+        effort: (sends > 0).then_some(ReasoningEffort::High),
     }
 }
 
@@ -469,6 +475,7 @@ pub async fn verify_cluster<C: ChatClient>(
         usage,
         model_reported,
         span_read,
+        effort: Some(ReasoningEffort::High),
     })
 }
 

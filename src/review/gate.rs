@@ -111,6 +111,7 @@ pub enum GateAction {
 pub enum GateReason {
     LegacyExcluded,
     StaticExempt,
+    StaticPathGuard,
     GateOff,
     VerifierError(GateErrorClass),
     Refuted,
@@ -128,6 +129,7 @@ impl GateReason {
         match self {
             GateReason::LegacyExcluded => "legacy_excluded",
             GateReason::StaticExempt => "static_exempt",
+            GateReason::StaticPathGuard => "static_path_guard",
             GateReason::GateOff => "gate_off",
             GateReason::VerifierError(_) => "verifier_error",
             GateReason::Refuted => "refuted",
@@ -163,6 +165,26 @@ pub struct GateDecision {
     /// Category mismatch retained over an already-capping band
     /// reason; `None` otherwise.
     pub secondary_reason: Option<GateReason>,
+}
+
+/// Producer predicate for the slice-2 static path guard: a
+/// merge-conflict-marker row proposed at Blocking whose
+/// effective severity was downgraded to Warning. The caller
+/// (engine wiring) resolves `proposed` through the
+/// representative's chain — joined finder capture stamp,
+/// then the finding's own proposal, then the effective
+/// severity — mirroring the former capture-side heuristic
+/// verbatim, and marks the capture-bound decision with
+/// [`GateReason::StaticPathGuard`] after `apply_decision`.
+/// `gate()` itself never sees source/proposal inputs.
+pub fn static_path_guard_applies(
+    source_finder: &str,
+    proposed: Severity,
+    effective: Severity,
+) -> bool {
+    source_finder == "static:core/merge-conflict-marker"
+        && proposed == Severity::Blocking
+        && effective == Severity::Warning
 }
 
 fn cap(severity: Severity) -> Severity {

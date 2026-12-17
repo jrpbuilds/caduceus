@@ -1664,6 +1664,10 @@ async fn f5_6_guarded_marker_capture_reason() {
         capture.clusters[0].representative.gate_reason, "static_path_guard",
         "f5-6 capture reason is the guard string"
     );
+    assert_eq!(
+        capture.clusters[0].representative.gate_secondary_reason, None,
+        "f5-6 producer marking keeps the secondary field empty"
+    );
 }
 
 /// F7 · Slice-6 conjoining cell: one persisted exempt row
