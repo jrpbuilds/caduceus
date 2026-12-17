@@ -135,12 +135,15 @@ fn merge_into(representative: &mut FindingV3, member: &FindingV3, exempt: bool) 
     // proposed_severity, and gate) win verbatim — merged
     // members' values survive only in capture (and in
     // `Cluster::members`, which carries the member verbatim).
-    // Remediation/repro: representative wins; first non-empty
-    // member value fills an empty slot — unless the
+    // Remediation/repro/evidence: representative wins; first
+    // non-empty member value fills an empty slot — unless the
     // representative is exempt (D7-7(ii)), where no member
-    // value may ride the exempt row. Evidence union is never
-    // skipped: daemon-resolved snippets are how the union
-    // non-empty case arises for G20.
+    // value may ride the exempt row. Exempt rows are
+    // `StaticExempt` pass-throughs that never reach the gate,
+    // so the G20 evidence union (which exists so a verifiable
+    // representative's union is non-empty) does not apply:
+    // the exempt row keeps only its own evidence, and sibling
+    // snippets stay on the carried member.
     if !exempt {
         if representative.remediation.is_none() {
             representative.remediation = member.remediation.clone();
@@ -148,15 +151,16 @@ fn merge_into(representative: &mut FindingV3, member: &FindingV3, exempt: bool) 
         if representative.repro.is_none() {
             representative.repro = member.repro.clone();
         }
-    }
-    // Evidence union, representative entries first, then the
-    // member's in order; identical entries deduped; cap applies.
-    for evidence in &member.evidence {
-        if representative.evidence.len() >= MAX_EVIDENCE_PER_FINDING {
-            break;
-        }
-        if !representative.evidence.contains(evidence) {
-            representative.evidence.push(evidence.clone());
+        // Evidence union, representative entries first, then
+        // the member's in order; identical entries deduped;
+        // cap applies.
+        for evidence in &member.evidence {
+            if representative.evidence.len() >= MAX_EVIDENCE_PER_FINDING {
+                break;
+            }
+            if !representative.evidence.contains(evidence) {
+                representative.evidence.push(evidence.clone());
+            }
         }
     }
 }

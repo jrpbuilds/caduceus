@@ -585,10 +585,110 @@ fn tier_a_static_wins_representative_over_llm_confidence() {
     );
 }
 
+/// F5-2 inverse arm · Membership does not lower the Tier-A
+/// row: an LLM Warning@60 clustered under a Tier-A@95
+/// representative leaves persisted severity and confidence
+/// exactly the static row's.
+#[test]
+fn tier_a_representative_severity_and_confidence_survive_llm_warning_member() {
+    let llm = finding(
+        "f_llm",
+        Severity::Warning,
+        Category::Security,
+        60,
+        "llm warning claim",
+        Some("src/a.rs"),
+        Some(10),
+        "core",
+    );
+    let statik = finding(
+        "f_static",
+        Severity::Blocking,
+        Category::Security,
+        95,
+        "static pem title",
+        Some("src/a.rs"),
+        Some(12),
+        "static:core/private-key-block",
+    );
+    let out = dedupe_findings(vec![llm, statik]);
+    assert_eq!(out.clusters.len(), 1, "mixed pair forms one cluster");
+    let rep = &out.clusters[0].representative;
+    assert_eq!(
+        rep.source_finder, "static:core/private-key-block",
+        "Tier-A static member is the representative"
+    );
+    assert_eq!(
+        rep.severity,
+        Severity::Blocking,
+        "representative severity stays the static row's"
+    );
+    assert_eq!(
+        rep.confidence, 95,
+        "representative confidence stays the static row's"
+    );
+}
+
+/// F5-2 three-member arm · LLM@100 plus LLM Warning@60 under
+/// a Tier-A@95 representative: severity and confidence stay
+/// the static row's with both members absorbed.
+#[test]
+fn tier_a_representative_survives_two_llm_members() {
+    let llm_hot = finding(
+        "f_llm_hot",
+        Severity::Blocking,
+        Category::Security,
+        100,
+        "llm hot claim",
+        Some("src/a.rs"),
+        Some(10),
+        "core",
+    );
+    let llm_soft = finding(
+        "f_llm_soft",
+        Severity::Warning,
+        Category::Security,
+        60,
+        "llm soft claim",
+        Some("src/a.rs"),
+        Some(11),
+        "core",
+    );
+    let statik = finding(
+        "f_static",
+        Severity::Blocking,
+        Category::Security,
+        95,
+        "static pem title",
+        Some("src/a.rs"),
+        Some(12),
+        "static:core/private-key-block",
+    );
+    let out = dedupe_findings(vec![llm_hot, llm_soft, statik]);
+    assert_eq!(out.clusters.len(), 1, "triple forms one cluster");
+    let cluster = &out.clusters[0];
+    assert_eq!(cluster.members.len(), 2, "both LLM rows absorbed");
+    let rep = &cluster.representative;
+    assert_eq!(
+        rep.source_finder, "static:core/private-key-block",
+        "Tier-A static member is the representative"
+    );
+    assert_eq!(
+        rep.severity,
+        Severity::Blocking,
+        "representative severity stays the static row's"
+    );
+    assert_eq!(
+        rep.confidence, 95,
+        "representative confidence stays the static row's"
+    );
+}
+
 /// B3 · No member fallback on exempt representatives: the
 /// exempt static representative keeps its own remediation
-/// byte-identical and its repro stays None even when the
-/// member carries both; the non-exempt control twin fills.
+/// byte-identical, its repro stays None, and its evidence
+/// stays exactly its own even when the member carries both;
+/// the non-exempt control twin fills.
 #[test]
 fn exempt_representative_skips_member_fallback() {
     let mut statik = finding(
@@ -602,6 +702,7 @@ fn exempt_representative_skips_member_fallback() {
         "static:core/merge-conflict-marker",
     );
     statik.remediation = Some("static rule remediation".to_string());
+    statik.evidence = vec![ev("src/a.rs", 12, "E1")];
     let mut llm = finding(
         "f_llm",
         Severity::Blocking,
@@ -617,8 +718,10 @@ fn exempt_representative_skips_member_fallback() {
         kind: ReproKind::Test,
         detail: "llm repro".to_string(),
     });
+    llm.evidence = vec![ev("src/a.rs", 10, "E1-dup"), ev("src/a.rs", 10, "E2")];
     let out = dedupe_findings(vec![llm, statik]);
-    let rep = &out.clusters[0].representative;
+    let cluster = &out.clusters[0];
+    let rep = &cluster.representative;
     assert_eq!(
         rep.source_finder, "static:core/merge-conflict-marker",
         "exempt static representative selected"
@@ -629,6 +732,17 @@ fn exempt_representative_skips_member_fallback() {
         "exempt representative remediation unchanged"
     );
     assert_eq!(rep.repro, None, "exempt representative repro never filled");
+    assert_eq!(
+        rep.evidence,
+        vec![ev("src/a.rs", 12, "E1")],
+        "exempt representative keeps only its own evidence"
+    );
+    assert!(
+        cluster.members[0]
+            .evidence
+            .contains(&ev("src/a.rs", 10, "E2")),
+        "sibling snippet stays on the carried member"
+    );
 
     // Control twin: LLM representative still falls back.
     let mut primary = finding(
