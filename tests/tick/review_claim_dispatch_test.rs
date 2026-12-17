@@ -1786,12 +1786,32 @@ async fn in_process_missing_model_is_terminal() {
     fixture.cfg.llm.model = None;
 
     let mut guard = fixture.new_guard();
-    let outcome = run_claim_for(&fixture, &mut guard, mock)
-        .await
-        .expect("claim routes terminally, not as Err");
+    // #547: the terminal route must name the fault in the log
+    // (event review_model_unavailable) — previously silent.
+    let capture_dir = tempfile::tempdir().expect("capture tempdir");
+    let capture = capture_dir.path().join("events.log");
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&capture)
+        .expect("open capture file");
+    let subscriber = build_test_subscriber(std::sync::Mutex::new(file));
+    let outcome = {
+        let _log_guard = tracing::subscriber::set_default(subscriber);
+        tracing::callsite::rebuild_interest_cache();
+        run_claim_for(&fixture, &mut guard, mock)
+            .await
+            .expect("claim routes terminally, not as Err")
+    };
+    tracing::callsite::rebuild_interest_cache();
     assert_eq!(outcome, TickOutcome::Failed);
     let entry = queue_entry(&fixture.store);
     assert_eq!(entry.phase, ReviewPhase::NeedsAttention);
     assert_eq!(entry.attempts, 0, "terminal route burns no retry budget");
     assert!(history_rows(&fixture.store).is_empty());
+    let body = std::fs::read_to_string(&capture).expect("read capture");
+    assert!(
+        body.contains("review_model_unavailable"),
+        "terminal route must log review_model_unavailable"
+    );
 }

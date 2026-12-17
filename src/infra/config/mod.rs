@@ -1614,9 +1614,48 @@ impl Config {
         )
     }
 
+    /// Load configuration from a single, explicit file path with a
+    /// pre-captured environment snapshot (#547).
+    ///
+    /// This is the CLI seam for `$CADUCEUS_CONFIG`: the caller
+    /// captures [`RawEnv::from_process_env()`] once and passes it
+    /// in, so env-only config (LLM fields, dry-run) resolves exactly
+    /// as on the canonical [`Config::load`] path while the explicit
+    /// file still wins as the config source. `hermes_home` /
+    /// `plugin_root` stay `None`: explicit-file loads are standalone
+    /// by design.
+    ///
+    /// Token resolution is intentionally NOT invoked here — as with
+    /// [`Config::load_from`], the `gh auth token` runner must not
+    /// shell out from this constructor; the token resolves at client
+    /// build via [`Config::resolve_github_token`] (env chain + `gh`
+    /// fallback, unchanged).
+    pub fn load_from_captured(path: &Path, env: &RawEnv) -> CaduceusResult<Self> {
+        let raw = load_raw_from(path)?;
+        let mut config = Config::from_raw(
+            raw,
+            &LoadContext {
+                hermes_home: None,
+                plugin_root: None,
+                env: env.clone(),
+            },
+        )?;
+        if let Some(ref value) = env.caduceus_dry_run {
+            apply_dry_run_env(&mut config, value)?;
+        }
+        Ok(config)
+    }
+
     /// Test-only entry point. Loads a standalone config from *path*
     /// and gives the test control over the environment and the
     /// ``gh auth token`` runner so token resolution is deterministic.
+    ///
+    /// Warning (#547): despite the name, the environment control
+    /// here is the token-resolution [`TokenEnv`] only — the load
+    /// context env (`RawEnv`) is still [`RawEnv::default()`], so
+    /// env-only LLM config does NOT resolve through this entry
+    /// point. Production callers must use
+    /// [`Config::load_from_captured`] (or [`Config::load`]).
     pub fn load_from_with_env(
         path: &Path,
         env: &dyn TokenEnv,
@@ -1649,6 +1688,13 @@ impl Config {
     /// directly for backwards compatibility with existing tests. New
     /// tests should use [`Config::load_with_context`] for full
     /// deterministic control.
+    ///
+    /// Warning (#547): like [`Config::load_from`], the load context
+    /// env here is [`RawEnv::default()`] — env-only LLM config
+    /// resolves to `None` through this entry point, and the direct
+    /// process-env `CADUCEUS_DRY_RUN` read is a backwards-compat
+    /// anomaly, not a pattern to copy. Production callers must use
+    /// [`Config::load_with_context`].
     pub fn load_with_paths(
         env: Option<&Path>,
         hermes: Option<&Path>,
@@ -1700,7 +1746,16 @@ impl Config {
     /// Errors at any level preserve the secret (only the failure
     /// reason and a hint are surfaced).
     pub fn resolve_github_token(&self, env: &dyn TokenEnv) -> CaduceusResult<ResolvedToken> {
-        resolve_token_chain(self, env, &RealGhRunner)
+        let resolved = resolve_token_chain(self, env, &RealGhRunner)?;
+        // #547: log the resolution path (source name only, never
+        // the value) at this single choke point so both client
+        // builds surface which rung produced the token.
+        tracing::info!(
+            event = "github_token_resolved",
+            source = resolved.source.as_str(),
+            "github token resolved"
+        );
+        Ok(resolved)
     }
 }
 

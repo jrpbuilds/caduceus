@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
 
-use caduceus::config::{Config, ReviewEngine, SetupAction};
+use caduceus::config::{Config, RawEnv, ReviewEngine, SetupAction};
 use caduceus::daemon::display;
 use caduceus::error::{CaduceusError, CaduceusResult};
 use caduceus::executor::oci::OciExecutor;
@@ -304,10 +304,7 @@ pub fn run() -> CaduceusResult<()> {
             // `CADUCEUS_CONFIG`, so a missing env var still
             // falls through to `Config::load()` and surfaces
             // a configuration error.
-            let cfg = match std::env::var_os("CADUCEUS_CONFIG") {
-                Some(path) => Config::load_from(std::path::Path::new(&path))?,
-                None => Config::load()?,
-            };
+            let cfg = load_cli_config()?;
             // Initialise the structured log stream before any tick work
             // so every subsequent event — including the git-identity
             // warning below, which is currently dropped because no
@@ -341,10 +338,7 @@ pub fn run() -> CaduceusResult<()> {
         Some(Command::Status { json }) => {
             // Load the same config the canonical tick
             // would use, then render the report.
-            let config = match std::env::var_os("CADUCEUS_CONFIG") {
-                Some(path) => caduceus::config::Config::load_from(std::path::Path::new(&path))?,
-                None => caduceus::config::Config::load()?,
-            };
+            let config = load_cli_config()?;
             let (output, diagnostic) =
                 caduceus::status::report(&config.state_dir, &config.state_backend, json)?;
             if json {
@@ -551,10 +545,7 @@ fn cleartext_http_advisory() -> Option<String> {
 /// (no readiness verdict, no informational report, no canary) —
 /// its exit classes are the probe matrix's own (0/1/2).
 fn run_llm_probe(json: bool, record_thinking: Option<ThinkingArg>) -> CaduceusResult<()> {
-    let config = match std::env::var_os("CADUCEUS_CONFIG") {
-        Some(path) => Config::load_from(std::path::Path::new(&path))?,
-        None => Config::load()?,
-    };
+    let config = load_cli_config()?;
     let engine_in_process = matches!(
         config.auto_review.as_ref().map(|section| section.engine),
         Some(ReviewEngine::InProcess)
@@ -593,10 +584,7 @@ fn run_doctor(
     canary_image: Option<String>,
     canary_command: Vec<String>,
 ) -> CaduceusResult<()> {
-    let config = match std::env::var_os("CADUCEUS_CONFIG") {
-        Some(path) => Config::load_from(std::path::Path::new(&path))?,
-        None => Config::load()?,
-    };
+    let config = load_cli_config()?;
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -780,10 +768,7 @@ async fn run_canary(
 /// `DaemonLock` (so a tick is not concurrent with the sweep),
 /// and the report rendering.
 fn run_worktree_gc(older_than_days: u64, dry_run: bool) -> CaduceusResult<()> {
-    let config = match std::env::var_os("CADUCEUS_CONFIG") {
-        Some(path) => Config::load_from(std::path::Path::new(&path))?,
-        None => Config::load()?,
-    };
+    let config = load_cli_config()?;
     let state_dir = config.state_dir.clone();
     // The GC may legitimately take seconds when many
     // worktrees are present; the daemon lock is non-blocking
@@ -1093,14 +1078,26 @@ fn run_queue_remove(issue: &str, dry_run: bool, force: bool, json: bool) -> Cadu
     Ok(())
 }
 
+/// Load CLI configuration through the env-aware chain (#547):
+/// capture the process environment once, then resolve the explicit
+/// `$CADUCEUS_CONFIG` file when set (with the captured env, so
+/// env-only LLM config survives instead of silently blanking) or
+/// fall through to the canonical [`Config::load`] chain otherwise.
+fn load_cli_config() -> CaduceusResult<Config> {
+    match std::env::var_os("CADUCEUS_CONFIG") {
+        Some(path) => {
+            let env = RawEnv::from_process_env();
+            Config::load_from_captured(Path::new(&path), &env)
+        }
+        None => Config::load(),
+    }
+}
+
 /// Resolve the queue CLI config through `$CADUCEUS_CONFIG` first,
 /// then the canonical chain — the same resolution every queue
 /// subcommand uses.
 fn resolve_queue_config() -> CaduceusResult<Config> {
-    match std::env::var_os("CADUCEUS_CONFIG") {
-        Some(path) => Config::load_from(Path::new(&path)),
-        None => Config::load(),
-    }
+    load_cli_config()
 }
 
 /// Print a versioned `queue/1.0` JSON envelope to stdout.
@@ -1229,7 +1226,7 @@ fn run_queue_reprocess(issue: &str, dry_run: bool, json: bool) -> CaduceusResult
 fn run_migrate_state_to_sqlite(dry_run: bool) -> CaduceusResult<()> {
     let cfg_path = resolve_config_path_for_write();
     let config = match cfg_path.as_ref() {
-        Some(path) => Config::load_from(path)?,
+        Some(path) => Config::load_from_captured(path, &RawEnv::from_process_env())?,
         None => Config::load()?,
     };
     let state_dir = config.state_dir.clone();
@@ -1301,10 +1298,7 @@ fn resolve_config_path_for_write() -> Option<std::path::PathBuf> {
 /// https://github.com/jrpbuilds/caduceus/wiki/State-Recovery for
 /// the rollout, rollback, and recovery procedures.
 fn run_migrate_state(from: &std::path::Path, dry_run: bool) -> CaduceusResult<()> {
-    let config = match std::env::var_os("CADUCEUS_CONFIG") {
-        Some(path) => Config::load_from(std::path::Path::new(&path))?,
-        None => Config::load()?,
-    };
+    let config = load_cli_config()?;
     let state_dir = config.state_dir.clone();
     let report = caduceus::migrate::run(from, &state_dir, dry_run)?;
     match &report.outcome {
