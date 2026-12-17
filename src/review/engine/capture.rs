@@ -1,0 +1,482 @@
+//! Per-run capture record (2.1 Step F): the versioned,
+//! write-only record the sweep (2.4) measures from. Pure
+//! assembly from one run's outputs (`assemble_capture`)
+//! plus the fail-soft store (`persist_capture`); the
+//! `run_engine` tap and caller persistence wiring land with
+//! slice 6, which calls these seams and changes neither.
+//!
+//! Hygiene invariants: no finding body text is ever carried
+//! (rows are built field-by-field; `FindingV3.body` is never
+//! read), verifier rationales and finder-drop labels are
+//! re-scrubbed through the shared composition at write,
+//! and capture IO can never fail a review (the store
+//! returns `Skipped`, never `Err`).
+
+use chrono::{DateTime, Utc};
+use serde::Serialize;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use super::dedupe::{Cluster, TruncatedClusters};
+use super::finder::FinderOutcome;
+use super::static_analysis::static_tier_for;
+use super::synth::scrub_blob_field_capped;
+use super::verifier::VerifiedCluster;
+use crate::infra::install::atomic_write_0600;
+use crate::review::gate::{GateAction, GateDecision, GateErrorClass, VerifierHalf};
+use crate::review::{
+    category_wire_name, Evidence, GateStratum, RunMetaV3, Severity, TokenUsage, Verification,
+};
+
+/// Capture record schema version (own versioning, bumped
+/// only with a writer-side shape change).
+pub const CAPTURE_SCHEMA_VERSION: u32 = 1;
+/// Capture directory name under the daemon state dir.
+/// The store and the retention prune leg consume this
+/// const; the snapshot exclusion pins the same literal
+/// via the H6 test.
+pub const CAPTURE_DIR_NAME: &str = "capture";
+
+#[derive(Clone, Debug, Serialize)]
+pub struct CaptureRecord {
+    pub capture_schema_version: u32,
+    /// ULID; also the persisted file's name stem.
+    pub run_id: String,
+    /// Provenance echo of the run meta (never a stratum input).
+    pub engine_version: String,
+    /// Rubric stamp as written to the blob (echo).
+    pub rubric_version: Option<u32>,
+    pub gate_ran: bool,
+    pub degraded: bool,
+    pub started_at: Option<DateTime<Utc>>,
+    pub finished_at: Option<DateTime<Utc>>,
+    /// Per-stage usage kept separate, never merged (DV-8).
+    pub finder_usage_responses: Vec<Option<TokenUsage>>,
+    /// Per-finding concat in cluster order.
+    pub verifier_usage_responses: Vec<Option<TokenUsage>>,
+    /// Per-item finder decode failures (R-G4 sink). Presence
+    /// and type land here; the finder seam counter is wired
+    /// by slice 6.
+    pub suspect_decode_failures: u32,
+    pub truncated_clusters: CaptureTruncated,
+    /// Persisted clusters, in run order.
+    pub clusters: Vec<CaptureCluster>,
+    /// Gate-dropped rows, full minus body text.
+    pub dropped: Vec<CaptureRow>,
+    /// Finder conversion drops: reason + scrubbed label.
+    pub finder_drops: Vec<CaptureFinderDrop>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct CaptureTruncated {
+    pub count: u32,
+    pub reason: &'static str,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct CaptureFinderDrop {
+    pub reason: String,
+    /// Scrubbed and capped at 80 B at capture write.
+    pub label: String,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct CaptureCluster {
+    pub representative: CaptureRow,
+    pub members: Vec<CaptureMember>,
+    /// "A" | "B" | null, from the slice-2 cluster tier.
+    pub static_tier: Option<String>,
+    pub representative_evidence_resolved: bool,
+    /// Cap-bounded like `CaptureRow::union_n` (dedupe's
+    /// evidence cap); see that field.
+    pub evidence_union_n: usize,
+}
+
+/// Provenance-only member record (no gate fields).
+#[derive(Clone, Debug, Serialize)]
+pub struct CaptureMember {
+    pub finding_id: String,
+    pub source_finder: String,
+    pub category: String,
+    pub severity: Severity,
+    pub confidence: u8,
+    pub static_tier: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct CaptureRow {
+    pub finding_id: String,
+    pub source_finder: String,
+    pub category: String,
+    /// Title retained; body text is never carried (N1).
+    pub title: String,
+    pub path: Option<String>,
+    pub line: Option<u32>,
+    pub line_end: Option<u32>,
+    pub symbol: Option<String>,
+    /// Daemon-resolved evidence snippets (redacted at minting).
+    pub evidence: Vec<Evidence>,
+    /// Finder proposal, always present (resolved at assembly
+    /// from the capture join or the finding's own stamp).
+    pub proposed_severity: Severity,
+    /// Post-stage-2 effective severity.
+    pub effective_severity: Severity,
+    pub finder_confidence: u8,
+    pub evidence_resolved: bool,
+    /// Post-dedupe evidence union size for this cluster.
+    /// Cap-bounded: dedupe stops unioning at
+    /// `MAX_EVIDENCE_PER_FINDING`, so heavily-merged
+    /// clusters record the cap, not the true union size.
+    pub union_n: usize,
+    /// Decoded verifier outcome (outcome rows only).
+    pub verifier: Option<CaptureVerifier>,
+    /// `verifier_error:<class>` snake_case, single-sourced
+    /// from `GateErrorClass::as_str()` (§4 ruling); error
+    /// rows only, and never on static-exempt rows.
+    pub verifier_error: Option<String>,
+    /// Decode tries entered: the initial send counts as
+    /// attempt 1 even when transport fails before any decode
+    /// runs; a repair-send failure leaves attempts at 1 (one
+    /// decode ran) while sends reaches 2. Rows stopped by
+    /// the deadline before any send record 0.
+    pub verify_attempts: u8,
+    /// `complete()` calls at the verifier layer.
+    pub verify_sends: u32,
+    pub verifier_model_reported: Option<String>,
+    /// `Some("high")` on verifier rows that sent; `None`
+    /// before the first send and on static rows.
+    pub verifier_effort: Option<&'static str>,
+    /// "persist" | "drop".
+    pub gate_action: String,
+    /// `GateReason::as_str()` verbatim, except guarded
+    /// merge-conflict-marker rows carry `static_path_guard`
+    /// (C2 — the slice-2 guard decision, recorded here).
+    pub gate_reason: String,
+    pub gate_secondary_reason: Option<String>,
+    pub gate_stratum: Option<GateStratum>,
+    pub persisted_severity: Option<Severity>,
+    pub persisted_confidence: Option<u8>,
+    /// None on error and pass-through rows (C1).
+    pub final_confidence: Option<u8>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct CaptureVerifier {
+    pub verdict: Verification,
+    pub confidence: u8,
+    /// Re-scrubbed at capture write (N2), capped 2048 B.
+    pub rationale: String,
+    pub category_agrees: bool,
+}
+
+/// Assembly inputs. `clusters`, `verified`, and `decisions`
+/// are aligned per cluster in run order (caller-owned
+/// precondition, mirroring `GateInput`'s); assembly zips
+/// them. Static-exempt clusters carry a zero verifier row
+/// (attempts/sends 0) which assembly records as no verifier
+/// outcome and no error string.
+pub struct CaptureAssembly<'a> {
+    pub run_id: String,
+    /// Stamp echo source (`engine_version`, `rubric_version`,
+    /// `gate_ran`, run timestamps).
+    pub meta_stamp: &'a RunMetaV3,
+    pub degraded: bool,
+    pub finder_outcome: &'a FinderOutcome,
+    pub clusters: &'a [Cluster],
+    pub verified: &'a [VerifiedCluster],
+    pub decisions: &'a [GateDecision],
+    pub truncated: &'a TruncatedClusters,
+    pub suspect_decode_failures: u32,
+    /// Egress secret for the write-side re-scrubs (rationale,
+    /// finder-drop labels).
+    pub secret: Option<&'a str>,
+}
+
+impl std::fmt::Debug for CaptureAssembly<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CaptureAssembly")
+            .field("secret", &self.secret.map(|_| "<redacted>"))
+            .field("degraded", &self.degraded)
+            .field("clusters", &self.clusters.len())
+            .field("suspect_decode_failures", &self.suspect_decode_failures)
+            .finish_non_exhaustive()
+    }
+}
+
+fn tier_name(tier: super::static_analysis::Tier) -> String {
+    match tier {
+        super::static_analysis::Tier::A => "A".to_string(),
+        super::static_analysis::Tier::B => "B".to_string(),
+    }
+}
+
+/// Pure assembly: one run's outputs → the capture record.
+/// No I/O. Pre-gate fields join the finder's
+/// `CandidateCapture` by finding id when one exists (LLM
+/// rows); static rows have no capture join and resolve
+/// proposed/finder-confidence/evidence-resolved from the
+/// finding's own stamps.
+pub fn assemble_capture(input: CaptureAssembly<'_>) -> CaptureRecord {
+    debug_assert_eq!(
+        input.clusters.len(),
+        input.verified.len(),
+        "assembly inputs must align per cluster"
+    );
+    debug_assert_eq!(
+        input.clusters.len(),
+        input.decisions.len(),
+        "assembly inputs must align per cluster"
+    );
+    let secret = input.secret;
+    let mut clusters_out: Vec<CaptureCluster> = Vec::new();
+    let mut dropped: Vec<CaptureRow> = Vec::new();
+
+    let mut persisted_clusters: Vec<CaptureCluster> = Vec::new();
+    let mut dropped_rows: Vec<CaptureRow> = Vec::new();
+    for (cluster, (verified, decision)) in input
+        .clusters
+        .iter()
+        .zip(input.verified.iter().zip(input.decisions.iter()))
+    {
+        let rep = &cluster.representative;
+        let joined = input
+            .finder_outcome
+            .captures
+            .iter()
+            .find(|c| c.finding.id == rep.id);
+        let proposed_severity = joined.map_or_else(
+            || rep.proposed_severity.unwrap_or(rep.severity),
+            |c| c.proposed_severity,
+        );
+        let finder_confidence = joined.map_or_else(
+            || rep.finder_confidence.unwrap_or(rep.confidence),
+            |c| c.finder_confidence,
+        );
+        let evidence_resolved = joined
+            .map(|c| c.evidence_resolved)
+            .unwrap_or_else(|| !rep.evidence.is_empty());
+        let is_static_rep = rep.gate == Some(GateStratum::StaticExempt);
+
+        let (verifier, verifier_error) = if is_static_rep {
+            (None, None)
+        } else {
+            debug_assert!(
+                verified.outcome.is_some()
+                    || !matches!(verified.half, VerifierHalf::Outcome { .. }),
+                "outcome half must carry an outcome record"
+            );
+            match (&verified.half, &verified.outcome) {
+                (
+                    VerifierHalf::Outcome {
+                        verdict,
+                        confidence,
+                        category_agrees,
+                    },
+                    Some(outcome),
+                ) => (
+                    Some(CaptureVerifier {
+                        verdict: *verdict,
+                        confidence: *confidence,
+                        rationale: scrub_blob_field_capped(
+                            &outcome.rationale,
+                            secret,
+                            crate::review::engine::verifier::VERIFIER_RATIONALE_BYTES,
+                        ),
+                        category_agrees: *category_agrees,
+                    }),
+                    None,
+                ),
+                (VerifierHalf::Error(class), _) => (None, Some(verifier_error_string(*class))),
+                _ => (None, None),
+            }
+        };
+        // "high" mirrors `verifier_request`'s fixed
+        // `ReasoningEffort::High`; if the verifier ever
+        // varies effort per send, thread the sent value
+        // through `VerifiedCluster` instead of this literal.
+        let verifier_effort = if is_static_rep || verified.sends == 0 {
+            None
+        } else {
+            Some("high")
+        };
+
+        let gate_reason = if rep.source_finder == "static:core/merge-conflict-marker"
+            && proposed_severity == Severity::Blocking
+            && rep.severity == Severity::Warning
+        {
+            "static_path_guard".to_string()
+        } else {
+            decision.reason.as_str().to_string()
+        };
+
+        let row = CaptureRow {
+            finding_id: rep.id.clone(),
+            source_finder: rep.source_finder.clone(),
+            category: category_wire_name(rep.category).to_string(),
+            title: rep.title.clone(),
+            path: rep.path.clone(),
+            line: rep.line,
+            line_end: rep.line_end,
+            symbol: rep.symbol.clone(),
+            evidence: rep.evidence.clone(),
+            proposed_severity,
+            effective_severity: rep.severity,
+            finder_confidence,
+            evidence_resolved,
+            union_n: rep.evidence.len(),
+            verifier,
+            verifier_error,
+            verify_attempts: verified.attempts,
+            verify_sends: verified.sends,
+            verifier_model_reported: verified.model_reported.clone(),
+            verifier_effort,
+            gate_action: match decision.action {
+                GateAction::Persist => "persist".to_string(),
+                GateAction::Drop => "drop".to_string(),
+            },
+            gate_reason,
+            gate_secondary_reason: decision
+                .secondary_reason
+                .map(|reason| reason.as_str().to_string()),
+            gate_stratum: decision.gate_stratum,
+            persisted_severity: decision.persisted_severity,
+            persisted_confidence: decision.persisted_confidence,
+            final_confidence: decision.final_confidence,
+        };
+
+        match decision.action {
+            GateAction::Persist => persisted_clusters.push(CaptureCluster {
+                representative: row,
+                members: cluster
+                    .members
+                    .iter()
+                    .map(|member| CaptureMember {
+                        finding_id: member.id.clone(),
+                        source_finder: member.source_finder.clone(),
+                        category: category_wire_name(member.category).to_string(),
+                        severity: member.severity,
+                        confidence: member.confidence,
+                        static_tier: static_tier_for(&member.source_finder).map(tier_name),
+                    })
+                    .collect(),
+                static_tier: cluster.static_tier.map(tier_name),
+                representative_evidence_resolved: evidence_resolved,
+                evidence_union_n: rep.evidence.len(),
+            }),
+            GateAction::Drop => dropped_rows.push(row),
+        }
+    }
+    clusters_out.append(&mut persisted_clusters);
+    dropped.append(&mut dropped_rows);
+
+    let finder_drops = input
+        .finder_outcome
+        .drops
+        .iter()
+        .map(|drop| CaptureFinderDrop {
+            reason: drop.reason.to_string(),
+            label: scrub_blob_field_capped(&drop.label, secret, 80),
+        })
+        .collect();
+
+    CaptureRecord {
+        capture_schema_version: CAPTURE_SCHEMA_VERSION,
+        run_id: input.run_id,
+        engine_version: input.meta_stamp.engine_version.clone(),
+        rubric_version: input.meta_stamp.rubric_version,
+        gate_ran: input.meta_stamp.gate_ran,
+        degraded: input.degraded,
+        started_at: input.meta_stamp.started_at,
+        finished_at: input.meta_stamp.finished_at,
+        finder_usage_responses: input.finder_outcome.usage_responses.clone(),
+        verifier_usage_responses: input
+            .verified
+            .iter()
+            .flat_map(|v| v.usage.iter().cloned())
+            .collect(),
+        suspect_decode_failures: input.suspect_decode_failures,
+        truncated_clusters: CaptureTruncated {
+            count: input.truncated.count,
+            reason: input.truncated.reason,
+        },
+        clusters: clusters_out,
+        dropped,
+        finder_drops,
+    }
+}
+
+/// The single capture error-string site: snake_case class
+/// via the slice-0 `as_str()` table, one hop (§4 ruling).
+fn verifier_error_string(class: GateErrorClass) -> String {
+    format!("verifier_error:{}", class.as_str())
+}
+
+/// Persist outcome. The store never returns `Err`: callers
+/// warn on `Skipped` and continue on the blob alone (H4).
+#[derive(Clone, Debug)]
+pub enum CapturePersist {
+    Written(PathBuf),
+    Skipped(&'static str),
+}
+
+/// Fail-soft store write:
+/// `<state_dir>/capture/run-<run_id>.json` via the shared
+/// `atomic_write_0600` primitive (0600 by construction).
+pub fn persist_capture(state_dir: &Path, record: &CaptureRecord) -> CapturePersist {
+    let dir = state_dir.join(CAPTURE_DIR_NAME);
+    match fs::symlink_metadata(&dir) {
+        Ok(metadata) => {
+            if metadata.file_type().is_symlink() || !metadata.is_dir() {
+                return CapturePersist::Skipped("capture_dir_refused");
+            }
+        }
+        Err(_) => {
+            #[cfg(unix)]
+            let created = {
+                use std::os::unix::fs::DirBuilderExt;
+                fs::DirBuilder::new().mode(0o700).create(&dir)
+            };
+            #[cfg(not(unix))]
+            let created = fs::create_dir(&dir);
+            if created.is_err() {
+                return CapturePersist::Skipped("capture_write_failed");
+            }
+        }
+    }
+
+    // Forward-schema guard (H3): any existing record from a
+    // newer binary refuses the whole persist — newer records
+    // are never overwritten or mixed by an older writer.
+    if let Ok(entries) = fs::read_dir(&dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if !name.starts_with("run-") || !name.ends_with(".json") {
+                continue;
+            }
+            let Ok(bytes) = fs::read(&path) else {
+                continue;
+            };
+            let Ok(document) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+                continue;
+            };
+            let version = document
+                .get("capture_schema_version")
+                .and_then(serde_json::Value::as_u64);
+            if matches!(version, Some(v) if v > u64::from(CAPTURE_SCHEMA_VERSION)) {
+                return CapturePersist::Skipped("future_capture_schema");
+            }
+        }
+    }
+
+    let path = dir.join(format!("run-{}.json", record.run_id));
+    let Ok(data) = serde_json::to_vec(record) else {
+        return CapturePersist::Skipped("capture_write_failed");
+    };
+    match atomic_write_0600(&path, &data) {
+        Ok(()) => CapturePersist::Written(path),
+        Err(_) => CapturePersist::Skipped("capture_write_failed"),
+    }
+}

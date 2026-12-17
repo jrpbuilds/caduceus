@@ -544,6 +544,10 @@ name = "verifier_test"
 path = "tests/review/verifier_test.rs"
 
 [[test]]
+name = "capture_test"
+path = "tests/review/capture_test.rs"
+
+[[test]]
 name = "crash_recovery_test"
 path = "tests/review/crash_recovery_test.rs"
 

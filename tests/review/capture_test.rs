@@ -1,0 +1,995 @@
+//! Capture seam tests (2.1 slice 5, Step F): pure assembly
+//! from fabricated cluster/verifier/decision triples, the
+//! fail-soft store, and hygiene pins (N1/N2), over the
+//! production `assemble_capture`/`persist_capture` seams.
+//! End-to-end T1/T2 through `run_engine` ride slice-6
+//! wiring; the identity recomputation here pins the
+//! assembly tap slice 6 will call.
+
+use caduceus::llm::capabilities::is_snapshot_excluded_name;
+use caduceus::review::engine::capture::{
+    assemble_capture, persist_capture, CaptureAssembly, CapturePersist, CAPTURE_DIR_NAME,
+    CAPTURE_SCHEMA_VERSION,
+};
+use caduceus::review::engine::dedupe::{dedupe_findings, Cluster, TruncatedClusters};
+use caduceus::review::engine::finder::{CandidateCapture, CapturedDrop, FinderOutcome};
+use caduceus::review::engine::verifier::VerifiedCluster;
+use caduceus::review::gate::{
+    gate, GateDecision, GateErrorClass, GateEvidence, GateInput, PreGate, VerifierHalf,
+    PRODUCTION_BANDS,
+};
+use caduceus::review::{
+    Category, Evidence, FindingV3, GateStratum, RunMetaV3, Severity, TokenUsage, Verification,
+    VerifierOutcomeV3,
+};
+#[path = "../fixtures/mod.rs"]
+mod fixtures;
+
+use fixtures::tempdir;
+
+#[allow(clippy::too_many_arguments)]
+fn finding(
+    id: &str,
+    severity: Severity,
+    category: Category,
+    confidence: u8,
+    title: &str,
+    path: Option<&str>,
+    line: Option<u32>,
+    source_finder: &str,
+) -> FindingV3 {
+    FindingV3 {
+        id: id.to_string(),
+        severity,
+        category,
+        confidence,
+        title: title.to_string(),
+        body: format!("body of {title}"),
+        path: path.map(str::to_string),
+        line,
+        line_end: line,
+        symbol: None,
+        evidence: Vec::new(),
+        repro: None,
+        remediation: None,
+        source_finder: source_finder.to_string(),
+        verifier: None,
+        legacy: false,
+        finder_confidence: Some(confidence),
+        proposed_severity: None,
+        gate: if source_finder.starts_with("static:") {
+            Some(GateStratum::StaticExempt)
+        } else {
+            None
+        },
+    }
+}
+
+fn ev(path: &str, line: u32, snippet: &str) -> Evidence {
+    Evidence {
+        path: path.to_string(),
+        line_start: line,
+        snippet: snippet.to_string(),
+        line_end: line,
+    }
+}
+
+fn usage(prompt: u64) -> Option<TokenUsage> {
+    Some(TokenUsage {
+        prompt_tokens: Some(prompt),
+        completion_tokens: Some(5),
+        total_tokens: Some(prompt + 5),
+    })
+}
+
+fn meta() -> RunMetaV3 {
+    RunMetaV3 {
+        engine_version: "caduceus-engine-2".to_string(),
+        finder_model: Some("finder-model".to_string()),
+        verifier_model: None,
+        synth_model: None,
+        usage: None,
+        tool_calls: 0,
+        started_at: None,
+        finished_at: None,
+        migrated_from_schema_version: None,
+        rubric_version: None,
+        gate_ran: true,
+        lane_failures: Vec::new(),
+        degraded_reason: None,
+        usage_calls_total: 0,
+        usage_prompt_n: 0,
+        usage_completion_n: 0,
+        usage_total_n: 0,
+    }
+}
+
+fn outcome_verified(
+    verdict: Verification,
+    confidence: u8,
+    rationale: &str,
+    category_agrees: bool,
+) -> VerifiedCluster {
+    VerifiedCluster {
+        half: VerifierHalf::Outcome {
+            verdict,
+            confidence,
+            category_agrees,
+        },
+        outcome: Some(VerifierOutcomeV3 {
+            verdict,
+            confidence,
+            rationale: rationale.to_string(),
+            category_agrees,
+        }),
+        attempts: 1,
+        sends: 1,
+        usage: vec![usage(10)],
+        model_reported: Some("fake-model".to_string()),
+    }
+}
+
+fn error_verified(class: GateErrorClass, attempts: u8, sends: u32) -> VerifiedCluster {
+    VerifiedCluster {
+        half: VerifierHalf::Error(class),
+        outcome: None,
+        attempts,
+        sends,
+        usage: Vec::new(),
+        model_reported: None,
+    }
+}
+
+fn decision_for(
+    pre: PreGate,
+    effective: Severity,
+    finder_confidence: u8,
+    verifier: Option<VerifierHalf>,
+    resolved: bool,
+    union_n: usize,
+    category: Category,
+) -> GateDecision {
+    gate(
+        &GateInput {
+            pre,
+            effective_severity: effective,
+            finder_confidence,
+            verifier,
+            evidence: GateEvidence {
+                representative_resolved: resolved,
+                union_n,
+            },
+            category,
+        },
+        PRODUCTION_BANDS,
+    )
+}
+
+fn finder_outcome(captures: Vec<CandidateCapture>, drops: Vec<CapturedDrop>) -> FinderOutcome {
+    FinderOutcome {
+        captures,
+        drops,
+        usage_responses: vec![usage(20)],
+        model_used: "finder-model".to_string(),
+        tool_calls: 0,
+        degraded: None,
+    }
+}
+
+fn assembly<'a>(
+    meta_stamp: &'a RunMetaV3,
+    finder: &'a FinderOutcome,
+    clusters: &'a [Cluster],
+    verified: &'a [VerifiedCluster],
+    decisions: &'a [GateDecision],
+    truncated: &'a TruncatedClusters,
+) -> CaptureAssembly<'a> {
+    CaptureAssembly {
+        run_id: ulid::Ulid::generate().to_string(),
+        meta_stamp,
+        degraded: false,
+        finder_outcome: finder,
+        clusters,
+        verified,
+        decisions,
+        truncated,
+        suspect_decode_failures: 0,
+        secret: None,
+    }
+}
+
+fn no_truncation() -> TruncatedClusters {
+    TruncatedClusters {
+        count: 0,
+        reason: "dedupe_cap_100",
+    }
+}
+
+/// C1 · Error-class capture halves: each frozen class rows
+/// `final_confidence: None`, the snake_case class string
+/// single-sourced from `GateErrorClass::as_str()`, persisted
+/// confidence == finder value, stratum VerifierError.
+#[test]
+fn c1_error_rows_capture_class_strings() {
+    let cases = [
+        (GateErrorClass::DecodeFailed, "verifier_error:decode_failed"),
+        (
+            GateErrorClass::TransportTransient,
+            "verifier_error:transport_transient",
+        ),
+        (
+            GateErrorClass::BudgetExhausted,
+            "verifier_error:budget_exhausted",
+        ),
+    ];
+    for (class, expected) in cases {
+        let rep = finding(
+            "f_err",
+            Severity::Blocking,
+            Category::Correctness,
+            77,
+            "error row",
+            Some("src/a.rs"),
+            Some(10),
+            "core",
+        );
+        let cluster = Cluster {
+            representative: rep,
+            members: Vec::new(),
+            static_tier: None,
+        };
+        let verified = error_verified(class, 2, 2);
+        let decision = decision_for(
+            PreGate::Verifiable,
+            Severity::Blocking,
+            77,
+            Some(VerifierHalf::Error(class)),
+            true,
+            1,
+            Category::Correctness,
+        );
+        let meta = meta();
+        let finder = finder_outcome(Vec::new(), Vec::new());
+        let record = assemble_capture(assembly(
+            &meta,
+            &finder,
+            std::slice::from_ref(&cluster),
+            std::slice::from_ref(&verified),
+            std::slice::from_ref(&decision),
+            &no_truncation(),
+        ));
+        assert_eq!(record.clusters.len(), 1, "error row persists as a cluster");
+        let row = &record.clusters[0].representative;
+        assert_eq!(
+            row.verifier_error.as_deref(),
+            Some(expected),
+            "capture error string is the snake_case class form"
+        );
+        assert_eq!(
+            row.final_confidence, None,
+            "error rows carry no final confidence"
+        );
+        assert_eq!(
+            row.persisted_confidence,
+            Some(77),
+            "persisted confidence is the finder value"
+        );
+        assert_eq!(
+            row.gate_stratum,
+            Some(GateStratum::VerifierError),
+            "error row stratum is VerifierError"
+        );
+        assert!(
+            row.verifier.is_none(),
+            "error rows carry no verifier outcome"
+        );
+        assert_eq!(
+            row.verify_attempts, 2,
+            "attempts persisted from the verifier row"
+        );
+        assert_eq!(row.verify_sends, 2, "sends persisted from the verifier row");
+    }
+}
+
+/// C2 · Guarded-marker capture reason: the slice-2 path
+/// guard downgrade surfaces in capture as the exact string
+/// `static_path_guard`; an unguarded marker keeps the plain
+/// static_exempt reason.
+#[test]
+fn c2_static_path_guard_capture_reason() {
+    let mut guarded = finding(
+        "f_guard",
+        Severity::Warning,
+        Category::Correctness,
+        95,
+        "marker",
+        Some("docs/guide.md"),
+        Some(12),
+        "static:core/merge-conflict-marker",
+    );
+    guarded.proposed_severity = Some(Severity::Blocking);
+    let cluster = Cluster {
+        representative: guarded,
+        members: Vec::new(),
+        static_tier: Some(caduceus::review::engine::dedupe::StaticTier::A),
+    };
+    let verified = error_verified(GateErrorClass::BudgetExhausted, 0, 0);
+    let decision = decision_for(
+        PreGate::StaticExempt,
+        Severity::Warning,
+        95,
+        None,
+        true,
+        1,
+        Category::Correctness,
+    );
+    let meta = meta();
+    let finder = finder_outcome(Vec::new(), Vec::new());
+    let record = assemble_capture(assembly(
+        &meta,
+        &finder,
+        std::slice::from_ref(&cluster),
+        std::slice::from_ref(&verified),
+        std::slice::from_ref(&decision),
+        &no_truncation(),
+    ));
+    let row = &record.clusters[0].representative;
+    assert_eq!(
+        row.gate_reason, "static_path_guard",
+        "guarded marker capture reason is the pinned string"
+    );
+    assert_eq!(
+        row.verifier_error, None,
+        "static rows never carry a verifier error string"
+    );
+    assert_eq!(
+        row.verify_attempts, 0,
+        "static rows record zero verifier attempts"
+    );
+    assert_eq!(
+        row.proposed_severity,
+        Severity::Blocking,
+        "capture keeps the pre-guard proposal"
+    );
+    assert_eq!(
+        row.persisted_severity,
+        Some(Severity::Warning),
+        "guarded marker persists at warning"
+    );
+}
+
+/// C3/F7b · Static tier recorded per representative and per
+/// member, serialised from slice-2 cluster state.
+#[test]
+fn c3_static_tier_recorded_per_rep_and_member() {
+    let tier_b_rep = finding(
+        "f_b",
+        Severity::Warning,
+        Category::Security,
+        85,
+        "tier b rep",
+        Some("src/a.rs"),
+        Some(10),
+        "static:core/cloud-credential",
+    );
+    let tier_b_member = finding(
+        "f_bm",
+        Severity::Warning,
+        Category::Security,
+        80,
+        "tier b member",
+        Some("src/a.rs"),
+        Some(12),
+        "static:core/credential-assignment",
+    );
+    let llm_rep = finding(
+        "f_l",
+        Severity::Blocking,
+        Category::Correctness,
+        90,
+        "llm rep",
+        Some("src/b.rs"),
+        Some(10),
+        "core",
+    );
+    let llm_member = finding(
+        "f_lm",
+        Severity::Blocking,
+        Category::Correctness,
+        85,
+        "llm member",
+        Some("src/b.rs"),
+        Some(11),
+        "core",
+    );
+    let out = dedupe_findings(vec![tier_b_member, llm_member, llm_rep, tier_b_rep]);
+    assert_eq!(out.clusters.len(), 2, "two clusters formed");
+
+    let verified: Vec<VerifiedCluster> = out
+        .clusters
+        .iter()
+        .map(|c| {
+            if c.representative.source_finder.starts_with("static:") {
+                error_verified(GateErrorClass::BudgetExhausted, 0, 0)
+            } else {
+                outcome_verified(Verification::Confirmed, 90, "looks right", true)
+            }
+        })
+        .collect();
+    let decisions: Vec<GateDecision> = out
+        .clusters
+        .iter()
+        .zip(verified.iter())
+        .map(|(c, v)| {
+            let pre = if c.representative.source_finder.starts_with("static:") {
+                PreGate::StaticExempt
+            } else {
+                PreGate::Verifiable
+            };
+            decision_for(
+                pre,
+                c.representative.severity,
+                c.representative.confidence,
+                if pre == PreGate::StaticExempt {
+                    None
+                } else {
+                    Some(v.half)
+                },
+                true,
+                c.representative.evidence.len(),
+                c.representative.category,
+            )
+        })
+        .collect();
+
+    let meta = meta();
+    let finder = finder_outcome(Vec::new(), Vec::new());
+    let record = assemble_capture(assembly(
+        &meta,
+        &finder,
+        &out.clusters,
+        &verified,
+        &decisions,
+        &out.truncated,
+    ));
+    let tier_b = record
+        .clusters
+        .iter()
+        .find(|c| c.static_tier.as_deref() == Some("B"))
+        .expect("Tier-B cluster recorded");
+    assert_eq!(tier_b.members.len(), 1, "Tier-B member recorded");
+    assert_eq!(
+        tier_b.members[0].static_tier.as_deref(),
+        Some("B"),
+        "member tier recorded per member"
+    );
+    let plain = record
+        .clusters
+        .iter()
+        .find(|c| c.static_tier.is_none())
+        .expect("plain cluster recorded");
+    assert_eq!(
+        plain.members[0].static_tier, None,
+        "LLM member tier is none"
+    );
+}
+
+/// N1 · No body text anywhere in capture bytes, on both
+/// persisted and dropped rows; titles stay (full minus
+/// bodies). G4 half: the refuted row lands in `dropped`,
+/// absent from `clusters`.
+#[test]
+fn n1_no_body_text_and_dropped_routing() {
+    let mut kept = finding(
+        "f_keep",
+        Severity::Blocking,
+        Category::Correctness,
+        90,
+        "kept title",
+        Some("src/a.rs"),
+        Some(10),
+        "core",
+    );
+    kept.body = "PLANTEDBODY-PERSISTED-1".to_string();
+    let mut dropped_rep = finding(
+        "f_drop",
+        Severity::Warning,
+        Category::Security,
+        80,
+        "dropped title",
+        Some("src/b.rs"),
+        Some(10),
+        "core",
+    );
+    dropped_rep.body = "PLANTEDBODY-DROPPED-2".to_string();
+
+    let clusters = vec![
+        Cluster {
+            representative: kept,
+            members: Vec::new(),
+            static_tier: None,
+        },
+        Cluster {
+            representative: dropped_rep,
+            members: Vec::new(),
+            static_tier: None,
+        },
+    ];
+    let verified = vec![
+        outcome_verified(Verification::Confirmed, 95, "real defect", true),
+        outcome_verified(Verification::Refuted, 95, "not a defect", true),
+    ];
+    let decisions = vec![
+        decision_for(
+            PreGate::Verifiable,
+            Severity::Blocking,
+            90,
+            Some(verified[0].half),
+            true,
+            1,
+            Category::Correctness,
+        ),
+        decision_for(
+            PreGate::Verifiable,
+            Severity::Warning,
+            80,
+            Some(verified[1].half),
+            true,
+            1,
+            Category::Security,
+        ),
+    ];
+    let meta = meta();
+    let finder = finder_outcome(Vec::new(), Vec::new());
+    let record = assemble_capture(assembly(
+        &meta,
+        &finder,
+        &clusters,
+        &verified,
+        &decisions,
+        &no_truncation(),
+    ));
+    assert_eq!(record.clusters.len(), 1, "persisted row in clusters");
+    assert_eq!(record.dropped.len(), 1, "refuted row in dropped");
+    assert_eq!(
+        record.dropped[0].finding_id, "f_drop",
+        "dropped row identity recorded"
+    );
+    assert_eq!(
+        record.dropped[0].gate_action, "drop",
+        "dropped row records the drop action"
+    );
+
+    let bytes = serde_json::to_string(&record).expect("serialize capture");
+    assert!(
+        !bytes.contains("PLANTEDBODY-PERSISTED-1"),
+        "persisted body text absent from capture bytes"
+    );
+    assert!(
+        !bytes.contains("PLANTEDBODY-DROPPED-2"),
+        "dropped body text absent from capture bytes"
+    );
+    assert!(bytes.contains("kept title"), "titles retained in capture");
+}
+
+/// N2 · Rationale re-scrubbed at capture write: a token
+/// shape reaching assembly (bypassing decode scrub) never
+/// lands in capture JSON.
+#[test]
+fn n2_rationale_rescrubbed_at_capture_write() {
+    let rep = finding(
+        "f_n2",
+        Severity::Blocking,
+        Category::Correctness,
+        90,
+        "n2 row",
+        Some("src/a.rs"),
+        Some(10),
+        "core",
+    );
+    let cluster = Cluster {
+        representative: rep,
+        members: Vec::new(),
+        static_tier: None,
+    };
+    let verified = outcome_verified(
+        Verification::Confirmed,
+        90,
+        "looks fine sk-N2TOKENVALUE1234567890 here",
+        true,
+    );
+    let decision = decision_for(
+        PreGate::Verifiable,
+        Severity::Blocking,
+        90,
+        Some(verified.half),
+        true,
+        1,
+        Category::Correctness,
+    );
+    let meta = meta();
+    let finder = finder_outcome(Vec::new(), Vec::new());
+    let record = assemble_capture(assembly(
+        &meta,
+        &finder,
+        std::slice::from_ref(&cluster),
+        std::slice::from_ref(&verified),
+        std::slice::from_ref(&decision),
+        &no_truncation(),
+    ));
+    let capture_verifier = record.clusters[0]
+        .representative
+        .verifier
+        .clone()
+        .expect("verifier outcome captured");
+    assert!(
+        !capture_verifier.rationale.contains("sk-N2TOKEN"),
+        "token shape scrubbed at capture write"
+    );
+    assert!(
+        capture_verifier.rationale.len() <= 2048,
+        "capture rationale bounded at the decode cap"
+    );
+}
+
+/// R1 · Run-level record: usage vecs stay per-stageseparate,
+/// stamps echo meta, degraded and suspect counters pass
+/// through, finder drops carry scrubbed labels.
+#[test]
+fn r1_run_level_fields_and_finder_drops() {
+    let rep = finding(
+        "f_r1",
+        Severity::Blocking,
+        Category::Correctness,
+        90,
+        "r1 row",
+        Some("src/a.rs"),
+        Some(10),
+        "core",
+    );
+    let cluster = Cluster {
+        representative: rep,
+        members: Vec::new(),
+        static_tier: None,
+    };
+    let verified = outcome_verified(Verification::Confirmed, 90, "real", true);
+    let decision = decision_for(
+        PreGate::Verifiable,
+        Severity::Blocking,
+        90,
+        Some(verified.half),
+        true,
+        1,
+        Category::Correctness,
+    );
+    let meta = meta();
+    let mut finder = finder_outcome(
+        Vec::new(),
+        vec![CapturedDrop {
+            reason: "invalid_evidence_pointer",
+            label: "bad pointer sk-DROPLABELTOKEN1234567890".to_string(),
+            count: 2,
+        }],
+    );
+    finder.usage_responses = vec![usage(20), usage(30)];
+    let truncated = no_truncation();
+    let mut input = assembly(
+        &meta,
+        &finder,
+        std::slice::from_ref(&cluster),
+        std::slice::from_ref(&verified),
+        std::slice::from_ref(&decision),
+        &truncated,
+    );
+    input.degraded = true;
+    input.suspect_decode_failures = 3;
+    let record = assemble_capture(input);
+
+    assert!(record.gate_ran, "gate_ran echoes meta");
+    assert!(record.degraded, "degraded flag passes through");
+    assert_eq!(
+        record.engine_version, "caduceus-engine-2",
+        "engine version provenance echoes meta"
+    );
+    assert_eq!(
+        record.finder_usage_responses.len(),
+        2,
+        "finder usage vec kept separate"
+    );
+    assert_eq!(
+        record.verifier_usage_responses.len(),
+        1,
+        "verifier usage vec kept separate"
+    );
+    assert_eq!(
+        record.suspect_decode_failures, 3,
+        "suspect decode failure count passes through"
+    );
+    assert_eq!(record.finder_drops.len(), 1, "finder drop recorded");
+    assert_eq!(
+        record.finder_drops[0].reason, "invalid_evidence_pointer",
+        "finder drop reason recorded"
+    );
+    assert!(
+        !record.finder_drops[0].label.contains("sk-DROPLABELTOKEN"),
+        "finder drop label scrubbed at write"
+    );
+    assert_eq!(
+        record.capture_schema_version, CAPTURE_SCHEMA_VERSION,
+        "record stamps the current capture schema version"
+    );
+}
+
+/// R2 · Truncated-clusters record passes through verbatim.
+#[test]
+fn r2_truncated_record_passthrough() {
+    let meta = meta();
+    let finder = finder_outcome(Vec::new(), Vec::new());
+    let truncated = TruncatedClusters {
+        count: 1,
+        reason: "dedupe_cap_100",
+    };
+    let record = assemble_capture(assembly(&meta, &finder, &[], &[], &[], &truncated));
+    assert_eq!(record.truncated_clusters.count, 1, "excess count recorded");
+    assert_eq!(
+        record.truncated_clusters.reason, "dedupe_cap_100",
+        "pinned literal reason recorded"
+    );
+    assert!(record.clusters.is_empty(), "no truncated rows carried");
+}
+
+/// H6 const tie: the capture dir name is the single
+/// registration token and the landed snapshot exclusion
+/// covers it (list membership itself pinned in
+/// capabilities_test).
+#[test]
+fn h6_capture_dir_name_is_snapshot_excluded() {
+    assert_eq!(CAPTURE_DIR_NAME, "capture", "capture dir const value");
+    assert!(
+        is_snapshot_excluded_name(CAPTURE_DIR_NAME),
+        "snapshot exclusion covers the capture dir"
+    );
+}
+
+#[cfg(unix)]
+fn mode_of(path: &std::path::Path) -> u32 {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::metadata(path).expect("metadata").mode() & 0o777
+}
+
+#[cfg(unix)]
+#[test]
+fn h1_store_dir_mode_and_symlink_refusal() {
+    let root = tempdir("capture-h1");
+    let state = root.join("state");
+    std::fs::create_dir_all(&state).expect("state dir");
+    let meta = meta();
+    let finder = finder_outcome(Vec::new(), Vec::new());
+    let record = assemble_capture(assembly(&meta, &finder, &[], &[], &[], &no_truncation()));
+    let outcome = persist_capture(&state, &record);
+    assert!(
+        matches!(outcome, CapturePersist::Written(_)),
+        "fresh persist writes the record"
+    );
+    assert_eq!(
+        mode_of(&state.join(CAPTURE_DIR_NAME)),
+        0o700,
+        "capture dir created mode 0700"
+    );
+
+    // Planted symlink at the capture path: refused, nothing
+    // written through the link.
+    let root2 = tempdir("capture-h1-link");
+    let state2 = root2.join("state");
+    let target = root2.join("target");
+    std::fs::create_dir_all(&state2).expect("state2 dir");
+    std::fs::create_dir_all(&target).expect("target dir");
+    std::os::unix::fs::symlink(&target, state2.join(CAPTURE_DIR_NAME)).expect("plant symlink");
+    let outcome = persist_capture(&state2, &record);
+    assert!(
+        matches!(outcome, CapturePersist::Skipped("capture_dir_refused")),
+        "symlinked capture dir refused"
+    );
+    let written: Vec<_> = std::fs::read_dir(&target)
+        .expect("read target")
+        .flatten()
+        .collect();
+    assert!(written.is_empty(), "nothing written through the symlink");
+}
+
+#[cfg(unix)]
+#[test]
+fn h2_file_mode_naming_and_distinct_runs() {
+    let root = tempdir("capture-h2");
+    let state = root.join("state");
+    std::fs::create_dir_all(&state).expect("state dir");
+    let meta = meta();
+    let finder = finder_outcome(Vec::new(), Vec::new());
+    let truncated = no_truncation();
+    let mut first = assembly(&meta, &finder, &[], &[], &[], &truncated);
+    let first_run_id = ulid::Ulid::generate().to_string();
+    first.run_id = first_run_id.clone();
+    let first_path = match persist_capture(&state, &assemble_capture(first)) {
+        CapturePersist::Written(path) => path,
+        CapturePersist::Skipped(_) => panic!("first persist skipped"),
+    };
+    assert_eq!(mode_of(&first_path), 0o600, "capture file mode 0600");
+    assert_eq!(
+        first_path
+            .file_name()
+            .expect("file name")
+            .to_str()
+            .expect("utf8"),
+        format!("run-{first_run_id}.json"),
+        "capture file naming is run-<ulid>.json"
+    );
+
+    let mut second = assembly(&meta, &finder, &[], &[], &[], &truncated);
+    second.run_id = ulid::Ulid::generate().to_string();
+    let second_path = match persist_capture(&state, &assemble_capture(second)) {
+        CapturePersist::Written(path) => path,
+        CapturePersist::Skipped(_) => panic!("second persist skipped"),
+    };
+    assert_ne!(
+        first_path, second_path,
+        "same-second runs land distinct files"
+    );
+}
+
+#[test]
+fn h3_future_schema_refuses_and_current_passes() {
+    let root = tempdir("capture-h3");
+    let state = root.join("state");
+    let dir = state.join(CAPTURE_DIR_NAME);
+    std::fs::create_dir_all(&dir).expect("capture dir");
+    let future_path = dir.join("run-01FUTURE.json");
+    let future_bytes = br#"{"capture_schema_version":99,"sentinel":true}"#;
+    std::fs::write(&future_path, future_bytes).expect("plant future record");
+
+    let meta = meta();
+    let finder = finder_outcome(Vec::new(), Vec::new());
+    let record = assemble_capture(assembly(&meta, &finder, &[], &[], &[], &no_truncation()));
+    let outcome = persist_capture(&state, &record);
+    assert!(
+        matches!(outcome, CapturePersist::Skipped("future_capture_schema")),
+        "future schema refuses the persist"
+    );
+    assert_eq!(
+        std::fs::read(&future_path).expect("read planted"),
+        future_bytes,
+        "planted future record byte-identical after refusal"
+    );
+    let count = std::fs::read_dir(&dir).expect("read dir").flatten().count();
+    assert_eq!(count, 1, "nothing written under future schema");
+
+    // Twin: a current-version file does not block the write.
+    std::fs::write(
+        dir.join("run-01CURRENT.json"),
+        br#"{"capture_schema_version":1}"#,
+    )
+    .expect("plant current record");
+    std::fs::remove_file(&future_path).expect("remove future record");
+    let outcome = persist_capture(&state, &record);
+    assert!(
+        matches!(outcome, CapturePersist::Written(_)),
+        "current schema twin persists normally"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn h4_unwritable_dir_skips_without_error() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = tempdir("capture-h4");
+    let state = root.join("state");
+    let dir = state.join(CAPTURE_DIR_NAME);
+    std::fs::create_dir_all(&dir).expect("capture dir");
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o500))
+        .expect("make capture dir read-only");
+
+    let meta = meta();
+    let finder = finder_outcome(Vec::new(), Vec::new());
+    let record = assemble_capture(assembly(&meta, &finder, &[], &[], &[], &no_truncation()));
+    let outcome = persist_capture(&state, &record);
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))
+        .expect("restore capture dir mode");
+    assert!(
+        matches!(outcome, CapturePersist::Skipped("capture_write_failed")),
+        "unwritable capture dir skips fail-soft"
+    );
+}
+
+/// Assembly identity (T1-lite): decisions recomputed from
+/// capture-row fields reproduce the persisted fields —
+/// capture is written from the same inputs the gate saw.
+#[test]
+fn identity_recomputation_from_capture_fields() {
+    let mut rep = finding(
+        "f_id",
+        Severity::Blocking,
+        Category::Correctness,
+        85,
+        "identity row",
+        Some("src/a.rs"),
+        Some(10),
+        "core",
+    );
+    rep.evidence = vec![ev("src/a.rs", 10, "resolved snippet")];
+    let capture = CandidateCapture {
+        finding: rep.clone(),
+        proposed_severity: Severity::Blocking,
+        finder_confidence: 85,
+        evidence_resolved: true,
+        downgraded: false,
+    };
+    let cluster = Cluster {
+        representative: rep.clone(),
+        members: Vec::new(),
+        static_tier: None,
+    };
+    let verified = outcome_verified(Verification::Confirmed, 90, "real defect", true);
+    let decision = decision_for(
+        PreGate::Verifiable,
+        Severity::Blocking,
+        85,
+        Some(verified.half),
+        true,
+        1,
+        Category::Correctness,
+    );
+    let meta = meta();
+    let finder = finder_outcome(vec![capture], Vec::new());
+    let record = assemble_capture(assembly(
+        &meta,
+        &finder,
+        std::slice::from_ref(&cluster),
+        std::slice::from_ref(&verified),
+        std::slice::from_ref(&decision),
+        &no_truncation(),
+    ));
+    let row = &record.clusters[0].representative;
+    assert!(
+        row.evidence_resolved,
+        "capture joins the landed evidence flag"
+    );
+    assert_eq!(row.union_n, 1, "capture records the evidence union size");
+    assert_eq!(
+        row.finder_confidence, 85,
+        "capture finder confidence from the capture join"
+    );
+
+    // Recompute the decision from capture fields only.
+    let recomputed = decision_for(
+        PreGate::Verifiable,
+        row.effective_severity,
+        row.finder_confidence,
+        row.verifier.as_ref().map(|v| VerifierHalf::Outcome {
+            verdict: v.verdict,
+            confidence: v.confidence,
+            category_agrees: v.category_agrees,
+        }),
+        row.evidence_resolved,
+        row.union_n,
+        Category::Correctness,
+    );
+    assert_eq!(
+        recomputed.action, decision.action,
+        "recomputed action matches"
+    );
+    assert_eq!(
+        recomputed.persisted_severity, row.persisted_severity,
+        "recomputed persisted severity matches capture"
+    );
+    assert_eq!(
+        recomputed.persisted_confidence, row.persisted_confidence,
+        "recomputed persisted confidence matches capture"
+    );
+    assert_eq!(
+        recomputed.final_confidence, row.final_confidence,
+        "recomputed final confidence matches capture"
+    );
+    assert_eq!(
+        recomputed.gate_stratum, row.gate_stratum,
+        "recomputed stratum matches capture"
+    );
+}
