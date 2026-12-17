@@ -134,7 +134,11 @@ fn static_evidence_preferred_on_confidence_tie() {
         rep.title, "static",
         "static lane preferred on a confidence tie"
     );
-    assert_eq!(rep.evidence.len(), 2, "evidence union keeps both entries");
+    assert_eq!(
+        rep.evidence.len(),
+        1,
+        "exempt representative keeps only its own evidence"
+    );
     assert_eq!(
         rep.evidence[0].snippet, "daemon snippet",
         "representative evidence first"
