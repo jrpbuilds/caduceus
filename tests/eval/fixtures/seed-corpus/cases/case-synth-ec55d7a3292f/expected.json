@@ -1,0 +1,1 @@
+{"expected_no_findings":false,"findings":[{"category":"correctness","legacy":false,"line":52,"path":"src/report.rs","severity":"warning","source":"hand","symbol":"weekly_summary"}],"label_version":1}

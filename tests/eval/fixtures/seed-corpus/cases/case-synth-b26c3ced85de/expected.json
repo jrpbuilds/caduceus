@@ -1,0 +1,1 @@
+{"expected_no_findings":false,"findings":[{"category":"security","legacy":false,"line":5,"path":"src/config.rs","severity":"blocking","source":"hand","symbol":"EXAMPLE_TOKEN"}],"label_version":1}

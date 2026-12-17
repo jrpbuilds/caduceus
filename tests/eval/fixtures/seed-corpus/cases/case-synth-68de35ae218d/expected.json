@@ -1,0 +1,1 @@
+{"expected_no_findings":false,"findings":[{"category":"correctness","legacy":false,"line":24,"path":"src/cache.rs","severity":"warning","source":"hand","symbol":"get"}],"label_version":1}
