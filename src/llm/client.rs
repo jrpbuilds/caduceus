@@ -364,10 +364,10 @@ impl ReqwestChatClient {
             .unwrap_or(0)
     }
 
-    fn bump_ladder(&self, model: &str) {
+    fn bump_ladder_to(&self, model: &str, target: u8) {
         if let Ok(mut map) = self.ladder.lock() {
             let entry = map.entry(model.to_string()).or_insert(0);
-            *entry = (*entry + 1).min(3);
+            *entry = (*entry).max(target.min(3));
         }
     }
 
@@ -444,6 +444,7 @@ impl ReqwestChatClient {
         &self,
         request: &ChatRequest,
         requested_format: &Option<ResponseFormat>,
+        rung_used: u8,
     ) -> Result<ChatResponse, SendOutcome> {
         let body = serde_json::to_vec(request)
             .map_err(|err| SendOutcome::Terminal(CaduceusError::Json(err)))?;
@@ -504,8 +505,11 @@ impl ReqwestChatClient {
                 // schema-asking request walks the ladder once per
                 // rung (cached per model, so bounded); gateways
                 // whose 400 body never mentions response_format
-                // still get the downgrade.
-                self.bump_ladder(&request.model);
+                // still get the downgrade. Raise only past the
+                // rung this send used: a concurrent send still
+                // in flight at a stale rung must not skip past
+                // a rung another send just proved works.
+                self.bump_ladder_to(&request.model, rung_used + 1);
                 return Err(SendOutcome::Downgrade);
             }
         }
@@ -667,10 +671,15 @@ impl ReqwestChatClient {
                     return Err(CaduceusError::Cancelled);
                 }
             }
+            let rung_used = if requested_format.is_some() {
+                self.ladder_level(&request.model)
+            } else {
+                0
+            };
             if let Some(format) = &requested_format {
                 request.response_format = Some(self.effective_format(&request.model, format));
             }
-            match self.send_once(&request, &requested_format).await {
+            match self.send_once(&request, &requested_format, rung_used).await {
                 Ok(response) => return Ok(response),
                 Err(SendOutcome::Downgrade) => continue,
                 Err(SendOutcome::Retryable {
