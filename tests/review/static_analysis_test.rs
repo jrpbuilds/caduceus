@@ -138,6 +138,42 @@ fn comment_lines_and_env_lookups_do_not_hit() {
     );
 }
 
+/// F5-6 guard arm · A Tier-A hit on a comment line is not
+/// dropped: the comment-line guard skips Tier B only. The
+/// PEM rule carries the pin because the merge-marker pattern
+/// anchors every alternative at line start, so no
+/// comment-prefixed line can be a marker; the guarded path
+/// keeps a PEM-downgrade mutant failing here too.
+#[test]
+fn guarded_comment_line_tier_a_key_persists() {
+    let bundle = bundle_with(
+        "docs/notes.md",
+        vec![(4, "// -----BEGIN RSA PRIVATE KEY-----")],
+    );
+    let report = run_static(&bundle);
+    assert_eq!(report.findings.len(), 1, "findings: {:?}", report.findings);
+    let finding = &report.findings[0];
+    assert_eq!(
+        finding.source_finder, "static:core/private-key-block",
+        "Tier-A key rule fires on the comment line"
+    );
+    assert_eq!(
+        finding.severity,
+        Severity::Blocking,
+        "PEM is never path-guarded"
+    );
+    assert_eq!(
+        finding.proposed_severity, None,
+        "no downgrade recorded for PEM"
+    );
+    assert_eq!(
+        finding.gate,
+        Some(GateStratum::StaticExempt),
+        "finding persists exempt"
+    );
+    assert!(finding.verifier.is_none(), "static finding has no verifier");
+}
+
 #[test]
 fn per_rule_per_file_cap_counts_drops() {
     let owned: Vec<(u32, String)> = (1..=8).map(|n| (n, "<<<<<<< HEAD".to_string())).collect();
