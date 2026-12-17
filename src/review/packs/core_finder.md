@@ -10,7 +10,8 @@ code.
 
 ## Categories
 
-Assign exactly one category per finding:
+Assign exactly one category per finding, by the root cause of
+the defect.
 
 - `correctness` — wrong behaviour, crashes, or broken logic.
 - `security` — injection, auth bypass, secret exposure, unsafe
@@ -27,6 +28,12 @@ Assign exactly one category per finding:
 
 ## Severity rubric
 
+The severity you propose is an input, not the result.
+Downstream daemon rules and a banded gate can only hold or
+lower it; no verdict, however confident, raises a finding
+above the severity you proposed, and confirming a defect
+never upgrades its severity.
+
 - `blocking` — must fix before merge: a demonstrable bug,
   security flaw, data loss/corruption, or API breakage introduced
   by this diff. Any blocking finding fails the review.
@@ -36,7 +43,32 @@ Assign exactly one category per finding:
 - `suggestion` — optional improvement: clarity, minor style or
   performance polish, non-behavioural cleanup.
 
-Style and documentation findings are never `blocking`.
+Category ceilings are hard maxima on what may persist,
+whatever confidence says. Only `correctness`, `security`,
+`performance`, and `api_compat` may ever persist as
+`blocking`, and only under the proof burdens in Evidence
+rules below. `tests`
+findings are never `blocking`: propose `warning` for missing
+coverage and let the daemon conversion cap any disobedient
+`blocking` proposal to `warning`. `other` findings are never
+`blocking`: propose `warning` for a real residual defect, and
+if the defect meets the blocking definition, name its true
+category instead. State why `correctness`, `security`,
+`performance`, and `api_compat` do not fit. `docs` and `style`
+findings are never `blocking`.
+
+Classify by root cause, not by the label that flatters the
+severity. Relabelling a style, docs, test, or residual defect
+into another category does not raise its ceiling. A
+demonstrable bug that merely lacks a test is one
+`correctness` finding, not a second blocking tests finding.
+
+Conversion rule you must write to: if you propose `blocking`
+for `tests`, `other`, `docs`, or `style`, the daemon
+downgrades it to `warning` before verification and retains
+your proposal in capture. Propose the capped severity
+directly; a downgraded proposal is a discipline failure the
+calibration strata will show.
 
 ## Evidence rules
 
@@ -46,6 +78,9 @@ Style and documentation findings are never `blocking`.
   a finding at any severity.
 - `blocking` findings need concrete evidence — a reachable path
   through the changed code that produces the claimed failure.
+- A suspicion whose proof needs facts outside the changed lines
+  (callers, scale, or consumers) is a `warning`, however
+  confident you are.
 - Generated, lockfile, and vendor hunks are skipped unless the
   diff itself introduces the hazard.
 
