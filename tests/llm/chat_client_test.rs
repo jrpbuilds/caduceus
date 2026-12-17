@@ -370,6 +370,138 @@ async fn plain_400_walks_ladder_then_fails() {
     assert_eq!(body(3)["response_format"]["type"], json!("text"));
 }
 
+/// Matches bodies whose `response_format` is the strict
+/// json_schema variant (ladder rung 0 sends).
+struct StrictShape;
+
+impl Match for StrictShape {
+    fn matches(&self, request: &Request) -> bool {
+        serde_json::from_slice::<Value>(&request.body)
+            .map(|body| body["response_format"]["json_schema"]["strict"] == json!(true))
+            .unwrap_or(false)
+    }
+}
+
+/// Matches bodies whose `response_format` is the non-strict
+/// json_schema variant (ladder rung 1 sends).
+struct NonStrictShape;
+
+impl Match for NonStrictShape {
+    fn matches(&self, request: &Request) -> bool {
+        serde_json::from_slice::<Value>(&request.body)
+            .map(|body| body["response_format"]["json_schema"]["strict"] == json!(false))
+            .unwrap_or(false)
+    }
+}
+
+/// Matches bodies whose `response_format` type is
+/// `json_object` (ladder rung 2 sends).
+struct JsonObjectShape;
+
+impl Match for JsonObjectShape {
+    fn matches(&self, request: &Request) -> bool {
+        serde_json::from_slice::<Value>(&request.body)
+            .map(|body| body["response_format"]["type"] == json!("json_object"))
+            .unwrap_or(false)
+    }
+}
+
+#[tokio::test]
+async fn concurrent_stale_rung_400s_do_not_skip_proven_rung() {
+    // Ladder race pin (2.2 step-1): three concurrent sends all
+    // depart at rung 0 — the 400 responses are delayed so every
+    // send is in flight before the first 400 lands. Each
+    // stale-rung 400 may raise the ladder only past the rung it
+    // failed, so the walk settles at rung 2 (json_object) and
+    // no send drops to rung 3 (text). The old current+1 bump
+    // walked to 3 under this interleaving.
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .and(StrictShape)
+        .respond_with(
+            ResponseTemplate::new(400)
+                .set_body_string("response_format json_schema strict not supported")
+                .set_delay(Duration::from_millis(250)),
+        )
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .and(NonStrictShape)
+        .respond_with(
+            ResponseTemplate::new(400)
+                .set_body_string("response_format json_schema not supported")
+                .set_delay(Duration::from_millis(250)),
+        )
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .and(JsonObjectShape)
+        .respond_with(ResponseTemplate::new(200).set_body_json(success_body("{}")))
+        .mount(&server)
+        .await;
+    // Rung-3 (text) sends land here; the pin asserts none do.
+    mount_completion(
+        &server,
+        ResponseTemplate::new(200).set_body_json(success_body("text rung")),
+    )
+    .await;
+
+    let client = client_for(&server);
+    let make_request = || {
+        let mut request = ChatRequest::new("test-model", vec![ChatMessage::user("hi")]);
+        request.response_format = Some(ResponseFormat::JsonSchemaStrict {
+            name: "findings".to_string(),
+            schema: json!({"type": "object"}),
+        });
+        request
+    };
+    let (first, second, third) = tokio::join!(
+        client.complete(make_request(), None),
+        client.complete(make_request(), None),
+        client.complete(make_request(), None),
+    );
+    for outcome in [&first, &second, &third] {
+        let response = outcome.as_ref().expect("concurrent send succeeds");
+        assert_eq!(
+            response.content.as_deref(),
+            Some("{}"),
+            "every send settles at the json_object rung"
+        );
+    }
+
+    // Probe: the ladder settled at rung 2, so the next send
+    // opens at json_object — not below (failed) and not text.
+    client
+        .complete(make_request(), None)
+        .await
+        .expect("probe send succeeds");
+
+    let received = server.received_requests().await.expect("requests recorded");
+    let bodies: Vec<Value> = received
+        .iter()
+        .map(|sent| serde_json::from_slice(&sent.body).expect("request body"))
+        .collect();
+    let count_strict = bodies
+        .iter()
+        .filter(|body| body["response_format"]["json_schema"]["strict"] == json!(true))
+        .count();
+    assert_eq!(count_strict, 3, "all three sends departed at rung 0");
+    let count_text = bodies
+        .iter()
+        .filter(|body| body["response_format"]["type"] == json!("text"))
+        .count();
+    assert_eq!(count_text, 0, "no send skipped to the text rung");
+    let last = bodies.last().expect("probe body present");
+    assert_eq!(
+        last["response_format"]["type"],
+        json!("json_object"),
+        "ladder settled at the json_object rung"
+    );
+}
+
 #[tokio::test]
 async fn non_strict_json_schema_passes_through_at_level_zero() {
     // M4 regression: a JsonSchema (non-strict) request on a fresh
