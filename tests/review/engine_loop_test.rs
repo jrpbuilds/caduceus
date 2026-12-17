@@ -12,7 +12,7 @@ use caduceus::review::engine::prep::{build_prep, PrepBundle, PrepInputs};
 use caduceus::review::engine::r#loop::LoopBudgets;
 use caduceus::review::engine::tools::RepoTools;
 use caduceus::review::engine::{run_engine, EngineInputs};
-use caduceus::review::{RepositoryId, ReviewTarget, Severity};
+use caduceus::review::{RepositoryId, ReviewTarget, Severity, TokenUsage};
 use caduceus::worktree::GitRunner;
 #[path = "../fixtures/mod.rs"]
 mod fixtures;
@@ -197,6 +197,74 @@ async fn harness(root: &Path) -> Harness {
             .args(["init", "-q", "-b", "main"]),
     );
     std::fs::write(work.join("src/main.rs"), "fn main() {}\n").expect("write base");
+    let base = commit_all(&work, "base");
+    std::fs::write(
+        work.join("src/main.rs"),
+        "fn main() {\n    println!(\"world\");\n}\n",
+    )
+    .expect("write head");
+    let head = commit_all(&work, "head");
+
+    let remote = root.join("remote.git");
+    run_command(Command::new("git").args([
+        "clone",
+        "--bare",
+        "-q",
+        &work.to_string_lossy(),
+        &remote.to_string_lossy(),
+    ]));
+
+    let mut cfg = Config::test_defaults(root);
+    cfg.repo_storage_root = root.join("repos");
+    cfg.git_timeout_seconds = 30;
+    let runner = GitRunner::new(&cfg);
+    let remote_url = format!("file://{}", remote.display());
+    let mirror = BareMirror::ensure(&runner, &cfg, "o", "r", &remote_url, "main")
+        .await
+        .expect("ensure mirror");
+    mirror.fetch_sha(&runner, &head).await.expect("fetch head");
+    let tools = RepoTools::new(mirror.clone(), runner.clone(), &base, &head)
+        .await
+        .expect("tools");
+    let target = ReviewTarget {
+        repository: RepositoryId {
+            owner: "o".to_string(),
+            repo: "r".to_string(),
+        },
+        pull_request: 7,
+        head_sha: head,
+        base_sha: base.clone(),
+        base_ref: "main".to_string(),
+        merge_base: base,
+    };
+    Harness {
+        cfg,
+        runner,
+        mirror,
+        tools,
+        target,
+    }
+}
+
+/// Harness variant whose repo also carries six large files
+/// (unchanged between base and head, so they never appear in
+/// `changed_files`) for the history-diet growth pin (#555).
+async fn harness_with_big_files(root: &Path) -> Harness {
+    let work = root.join("work");
+    std::fs::create_dir_all(work.join("src")).expect("mkdir src");
+    run_command(
+        Command::new("git")
+            .current_dir(&work)
+            .args(["init", "-q", "-b", "main"]),
+    );
+    std::fs::write(work.join("src/main.rs"), "fn main() {}\n").expect("write base");
+    for n in 0..6 {
+        let mut body = String::new();
+        for i in 0..1200 {
+            body.push_str(&format!("line {i} of big file {n} with padding text\n"));
+        }
+        std::fs::write(work.join(format!("src/big{n}.txt")), body).expect("write big file");
+    }
     let base = commit_all(&work, "base");
     std::fs::write(
         work.join("src/main.rs"),
@@ -525,14 +593,13 @@ async fn convergence_nudge_completes_cleanly_within_rounds() {
         .collect();
     queue.push(json_response(FINDING_JSON));
     let client = FakeClient::laned(queue, vec![], vec![], vec![verifier_confirmed()]);
-    let (result, _capture) = run_engine(
-        &client,
-        &prep,
-        &h.tools,
-        &inputs(&h.cfg, LoopBudgets::default()),
-    )
-    .await
-    .expect("nudged completion succeeds");
+    let budgets = LoopBudgets {
+        max_rounds: 12,
+        ..LoopBudgets::default()
+    };
+    let (result, _capture) = run_engine(&client, &prep, &h.tools, &inputs(&h.cfg, budgets))
+        .await
+        .expect("nudged completion succeeds");
     let review = result.review.expect("review");
     assert!(
         !review.summary.contains("Incomplete review"),
@@ -863,6 +930,260 @@ async fn final_retry_cancellation_between_attempts_propagates() {
     );
 }
 
+#[test]
+fn tier_budgets_by_changed_file_count() {
+    // #555: tier boundaries by honest diff file count.
+    let small = LoopBudgets::tiered(10);
+    assert_eq!(
+        (
+            small.max_rounds,
+            small.max_calls,
+            small.max_tool_bytes,
+            small.max_tokens
+        ),
+        (16, 60, 2 * 1024 * 1024, 500_000)
+    );
+    assert_eq!(LoopBudgets::tiered(0).max_rounds, 16);
+    let medium = LoopBudgets::tiered(50);
+    assert_eq!(
+        (
+            medium.max_rounds,
+            medium.max_calls,
+            medium.max_tool_bytes,
+            medium.max_tokens
+        ),
+        (24, 100, 3 * 1024 * 1024, 1_000_000)
+    );
+    assert_eq!(LoopBudgets::tiered(11).max_rounds, 24);
+    let large = LoopBudgets::tiered(51);
+    assert_eq!(
+        (
+            large.max_rounds,
+            large.max_calls,
+            large.max_tool_bytes,
+            large.max_tokens
+        ),
+        (32, 140, 4 * 1024 * 1024, 2_000_000)
+    );
+}
+
+fn tool_response_with_usage(
+    id: &str,
+    name: &str,
+    arguments: &str,
+    total_tokens: u64,
+) -> ChatResponse {
+    let mut response = tool_response(id, name, arguments);
+    response.usage = Some(TokenUsage {
+        prompt_tokens: Some(total_tokens),
+        completion_tokens: Some(0),
+        total_tokens: Some(total_tokens),
+    });
+    response
+}
+
+#[tokio::test]
+async fn token_ceiling_breaks_to_forced_final_with_findings() {
+    // #555: crossing the token ceiling breaks to the B9
+    // forced-final pass (bounded retry path) with findings
+    // intact and the spend named in the degraded reason.
+    let root = tempdir("loop-token-ceiling");
+    let h = harness(&root).await;
+    let prep = prep_for(&h).await;
+    let client = FakeClient::laned(
+        vec![
+            tool_response_with_usage("c1", "search", r#"{"pattern":"alpha"}"#, 300_000),
+            tool_response_with_usage("c2", "search", r#"{"pattern":"beta"}"#, 300_000),
+            json_response(FINDING_JSON),
+        ],
+        vec![],
+        vec![],
+        vec![verifier_confirmed()],
+    );
+    let budgets = LoopBudgets {
+        max_rounds: 16,
+        max_tokens: 500_000,
+        ..LoopBudgets::default()
+    };
+    let (result, _capture) = run_engine(&client, &prep, &h.tools, &inputs(&h.cfg, budgets))
+        .await
+        .expect("token ceiling completes via the final pass");
+    let review = result.review.expect("review");
+    assert_eq!(
+        review.findings.len(),
+        1,
+        "findings survive the token ceiling"
+    );
+    assert!(
+        review.summary.contains("token budget exhausted"),
+        "degraded reason must name the token ceiling"
+    );
+}
+
+#[tokio::test]
+async fn token_nudges_fire_at_half_and_eighty_percent() {
+    // #555: 50% and 80% of the token ceiling each nudge once;
+    // a model that then emits findings completes cleanly.
+    let root = tempdir("loop-token-nudges");
+    let h = harness(&root).await;
+    let prep = prep_for(&h).await;
+    let client = FakeClient::laned(
+        vec![
+            tool_response_with_usage("c1", "search", r#"{"pattern":"alpha"}"#, 260_000),
+            tool_response_with_usage("c2", "search", r#"{"pattern":"beta"}"#, 200_000),
+            json_response(FINDING_JSON),
+        ],
+        vec![],
+        vec![],
+        vec![verifier_confirmed()],
+    );
+    let budgets = LoopBudgets {
+        max_rounds: 16,
+        max_tokens: 500_000,
+        ..LoopBudgets::default()
+    };
+    let (result, _capture) = run_engine(&client, &prep, &h.tools, &inputs(&h.cfg, budgets))
+        .await
+        .expect("nudged token completion succeeds");
+    let review = result.review.expect("review");
+    assert!(
+        !review.summary.contains("Incomplete review"),
+        "token-nudged completion must not be degraded"
+    );
+    assert_eq!(review.findings.len(), 1);
+    let requests = client.requests.lock().expect("lock");
+    let has_marker = |needle: &str| {
+        requests.iter().any(|r| {
+            r.messages
+                .iter()
+                .any(|m| m.content.as_deref().is_some_and(|c| c.contains(needle)))
+        })
+    };
+    assert!(
+        has_marker("half of your token budget"),
+        "50% nudge must fire"
+    );
+    assert!(
+        has_marker("80% of your token budget"),
+        "80% nudge must fire"
+    );
+}
+
+#[tokio::test]
+async fn blind_gateway_never_fires_token_ceiling() {
+    // #555: responses without usage count zero — even a
+    // 1-token ceiling never fires on a blind gateway.
+    let root = tempdir("loop-token-blind");
+    let h = harness(&root).await;
+    let prep = prep_for(&h).await;
+    let client = FakeClient::laned(
+        vec![
+            tool_response("c1", "search", r#"{"pattern":"alpha"}"#),
+            tool_response("c2", "search", r#"{"pattern":"beta"}"#),
+            json_response(FINDING_JSON),
+        ],
+        vec![],
+        vec![],
+        vec![verifier_confirmed()],
+    );
+    let budgets = LoopBudgets {
+        max_rounds: 16,
+        max_tokens: 1,
+        ..LoopBudgets::default()
+    };
+    let (result, _capture) = run_engine(&client, &prep, &h.tools, &inputs(&h.cfg, budgets))
+        .await
+        .expect("blind completion succeeds");
+    let review = result.review.expect("review");
+    assert!(
+        !review.summary.contains("Incomplete review"),
+        "blind gateway must never degrade on tokens"
+    );
+    assert_eq!(review.findings.len(), 1);
+}
+
+#[tokio::test]
+async fn history_diet_plateaus_prompt_growth() {
+    // #555: older retained tool results are truncated in the
+    // resent history — per-round prompt growth bends to a
+    // plateau with an explicit marker, not quadratic resend.
+    let root = tempdir("loop-diet");
+    let h = harness_with_big_files(&root).await;
+    let prep = prep_for(&h).await;
+    let mut queue: Vec<ChatResponse> = (0..6)
+        .map(|i| {
+            tool_response(
+                &format!("c{i}"),
+                "read_file",
+                &format!("{{\"path\":\"src/big{i}.txt\"}}"),
+            )
+        })
+        .collect();
+    queue.push(json_response(FINDING_JSON));
+    let client = FakeClient::laned(queue, vec![], vec![], vec![verifier_confirmed()]);
+    let budgets = LoopBudgets {
+        max_rounds: 16,
+        ..LoopBudgets::default()
+    };
+    let (result, _capture) = run_engine(&client, &prep, &h.tools, &inputs(&h.cfg, budgets))
+        .await
+        .expect("dieted completion succeeds");
+    let review = result.review.expect("review");
+    assert_eq!(review.findings.len(), 1, "finding survives the dieted loop");
+    let requests = client.requests.lock().expect("lock");
+    let lane_requests: Vec<&ChatRequest> = requests
+        .iter()
+        .filter(|r| {
+            r.tool_choice.as_deref() == Some("auto")
+                && r.messages
+                    .first()
+                    .and_then(|m| m.content.as_deref())
+                    .is_some_and(|c| {
+                        c.split("## Lane focus")
+                            .nth(1)
+                            .unwrap_or("")
+                            .split("\n\n## ")
+                            .next()
+                            .unwrap_or("")
+                            .contains("wrong behaviour, crashes")
+                    })
+        })
+        .collect();
+    assert_eq!(
+        lane_requests.len(),
+        7,
+        "six tool rounds plus the findings round"
+    );
+    let size = |r: &ChatRequest| -> usize {
+        r.messages
+            .iter()
+            .map(|m| {
+                m.content.as_deref().map(str::len).unwrap_or(0)
+                    + m.tool_calls.as_ref().map_or(0, |calls| {
+                        calls.iter().map(|c| c.arguments.len()).sum::<usize>()
+                    })
+            })
+            .sum()
+    };
+    let sizes: Vec<usize> = lane_requests.iter().map(|r| size(r)).collect();
+    assert!(
+        sizes[1] - sizes[0] > 8192,
+        "early growth is undieted (measurement sanity)"
+    );
+    assert!(
+        sizes[5] - sizes[4] < 8192,
+        "late growth plateaus under the diet"
+    );
+    assert!(
+        lane_requests[5].messages.iter().any(|m| {
+            m.content
+                .as_deref()
+                .is_some_and(|c| c.contains("truncated for token budget"))
+        }),
+        "truncation marker must reach the model"
+    );
+}
+
 #[tokio::test]
 async fn past_deadline_degrades_without_calling() {
     let root = tempdir("loop-deadline");
@@ -921,10 +1242,22 @@ async fn pre_cancelled_token_aborts() {
 
 #[test]
 fn default_budget_constants_match_spec() {
-    use caduceus::review::engine::r#loop::{MAX_CALLS, MAX_ROUNDS, MAX_TOOL_BYTES};
-    assert_eq!(MAX_ROUNDS, 12);
-    assert_eq!(MAX_CALLS, 40);
-    assert_eq!(MAX_TOOL_BYTES, 1024 * 1024);
+    // #555: the pre-tier constants (12/40/1MiB) are superseded
+    // by the tier table; the default budgets are the small tier.
+    use caduceus::review::engine::r#loop::{TIER_LARGE, TIER_MEDIUM, TIER_SMALL};
+    assert_eq!(TIER_SMALL, (16, 60, 2 * 1024 * 1024, 500_000));
+    assert_eq!(TIER_MEDIUM, (24, 100, 3 * 1024 * 1024, 1_000_000));
+    assert_eq!(TIER_LARGE, (32, 140, 4 * 1024 * 1024, 2_000_000));
+    let default = caduceus::review::engine::r#loop::LoopBudgets::default();
+    assert_eq!(
+        (
+            default.max_rounds,
+            default.max_calls,
+            default.max_tool_bytes,
+            default.max_tokens
+        ),
+        TIER_SMALL
+    );
 }
 
 #[tokio::test]

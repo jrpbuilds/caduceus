@@ -1,7 +1,11 @@
 //! Budgeted finder tool loop (Phase 1 §1.5).
 //!
-//! Rounds, calls, tool bytes, and wall-clock all bound the
-//! loop; cancellation is checked between rounds and calls.
+//! Rounds, calls, tool bytes, total tokens, and wall-clock
+//! all bound the loop (tiered by diff size, #555); older
+//! retained tool results are truncated in the resent history
+//! so per-round prompt growth plateaus instead of compounding
+//! quadratically. Cancellation is checked between rounds
+//! and calls.
 //! Enforcement is cooperative: an in-flight LLM request is not
 //! selected against the cancel token, so one request can
 //! overshoot the deadline/cancel by up to the per-request
@@ -41,12 +45,16 @@ use crate::llm::client::{redact_secret_value, ChatClient};
 use crate::llm::types::{ChatMessage, ChatRequest, ChatResponse, ReasoningEffort, ToolCall};
 use crate::review::{TokenUsage, MAX_MODEL_NAME_BYTES};
 
-/// Round budget (model turns that may carry tool calls).
-pub const MAX_ROUNDS: usize = 12;
-/// Total executed tool-call budget.
-pub const MAX_CALLS: usize = 40;
-/// Total tool-result bytes served to the model.
-pub const MAX_TOOL_BYTES: usize = 1024 * 1024;
+/// Tiered loop budgets by diff size (#555): (rounds, calls,
+/// tool bytes, total tokens). Ceilings are high-but-sensible
+/// runaway insurance — healthy runs essentially never bind;
+/// recalibrate downward from clean p95 captures once per-tier
+/// sample sizes suffice (calibration doc §6).
+pub const TIER_SMALL: (usize, usize, usize, u64) = (16, 60, 2 * 1024 * 1024, 500_000);
+/// Medium-diff tier (≤50 changed files).
+pub const TIER_MEDIUM: (usize, usize, usize, u64) = (24, 100, 3 * 1024 * 1024, 1_000_000);
+/// Large-diff tier (>50 changed files).
+pub const TIER_LARGE: (usize, usize, usize, u64) = (32, 140, 4 * 1024 * 1024, 2_000_000);
 
 /// Loop limits plus the wall-clock deadline.
 #[derive(Clone, Copy, Debug)]
@@ -54,15 +62,36 @@ pub struct LoopBudgets {
     pub max_rounds: usize,
     pub max_calls: usize,
     pub max_tool_bytes: usize,
+    /// Total-token ceiling per finder run, counted per
+    /// response (prompt+completion; see `countable_tokens`).
+    /// `0` disables the ceiling (tests/back-compat).
+    pub max_tokens: u64,
     pub deadline: Option<Instant>,
 }
 
 impl Default for LoopBudgets {
     fn default() -> Self {
+        Self::tiered(0)
+    }
+}
+
+impl LoopBudgets {
+    /// Budgets for a diff of `changed_files` files (honest
+    /// count from `PrepBundle.changed_files` at the loop
+    /// seam): ≤10 small, ≤50 medium, else large.
+    pub fn tiered(changed_files: usize) -> Self {
+        let (max_rounds, max_calls, max_tool_bytes, max_tokens) = if changed_files <= 10 {
+            TIER_SMALL
+        } else if changed_files <= 50 {
+            TIER_MEDIUM
+        } else {
+            TIER_LARGE
+        };
         Self {
-            max_rounds: MAX_ROUNDS,
-            max_calls: MAX_CALLS,
-            max_tool_bytes: MAX_TOOL_BYTES,
+            max_rounds,
+            max_calls,
+            max_tool_bytes,
+            max_tokens,
             deadline: None,
         }
     }
@@ -161,6 +190,58 @@ fn past_deadline(budgets: &LoopBudgets) -> bool {
 /// Short, secret-free cause label for a failed forced-final
 /// send, threaded into the degraded reason so operators can
 /// tell a transient outage from a terminal misconfiguration.
+/// Countable tokens for one response (#555, C1
+/// total-preferred): reported `total_tokens` when present,
+/// else the prompt+completion parts sum as a lower bound.
+/// Missing parts count zero (blind gateways never fire).
+fn countable_tokens(usage: &TokenUsage) -> u64 {
+    if let Some(total) = usage.total_tokens {
+        return total;
+    }
+    usage
+        .prompt_tokens
+        .unwrap_or(0)
+        .saturating_add(usage.completion_tokens.unwrap_or(0))
+}
+
+/// Tool results kept verbatim at the tail of the resent
+/// history; older ones are truncated in place (#555 diet).
+const DIET_RETAIN_FULL: usize = 3;
+/// Byte cap for a truncated retained tool result.
+const DIET_TRUNCATE_TO: usize = 512;
+const DIET_MARKER: &str = "[... earlier tool result truncated for token budget";
+
+/// History diet (#555): truncate older retained tool results
+/// in place so resent prompt growth per round plateaus
+/// instead of compounding. Idempotent (marker-checked); the
+/// most recent `DIET_RETAIN_FULL` tool results stay verbatim.
+fn diet_history(messages: &mut [ChatMessage]) {
+    let tool_idx: Vec<usize> = messages
+        .iter()
+        .enumerate()
+        .filter(|(_, m)| matches!(m.role, crate::llm::types::Role::Tool) && m.content.is_some())
+        .map(|(i, _)| i)
+        .collect();
+    let keep_from = tool_idx.len().saturating_sub(DIET_RETAIN_FULL);
+    for &i in &tool_idx[..keep_from] {
+        let Some(content) = messages[i].content.as_deref() else {
+            continue;
+        };
+        if content.len() <= DIET_TRUNCATE_TO || content.contains(DIET_MARKER) {
+            continue;
+        }
+        let mut end = DIET_TRUNCATE_TO.min(content.len());
+        while !content.is_char_boundary(end) {
+            end -= 1;
+        }
+        let omitted = content.len() - end;
+        messages[i].content = Some(format!(
+            "{}… {DIET_MARKER} {omitted} bytes omitted …]",
+            &content[..end]
+        ));
+    }
+}
+
 fn final_failure_cause(error: &CaduceusError) -> String {
     match error {
         CaduceusError::LlmApi { status, .. } => format!("status {status}"),
@@ -209,6 +290,9 @@ pub async fn run_finder_loop<C: ChatClient>(
     let mut repair_used = false;
     let mut nudged = false;
     let mut prev_signature: Option<Vec<(String, String)>> = None;
+    let mut finder_tokens: u64 = 0;
+    let mut token_nudged_50 = false;
+    let mut token_nudged_80 = false;
 
     'rounds: for round in 0..budgets.max_rounds {
         if cancelled(inputs) {
@@ -230,6 +314,39 @@ pub async fn run_finder_loop<C: ChatClient>(
                  call tools only if essential. If you have no supported findings, reply {\"findings\":[]}.",
             ));
         }
+        // Token ceiling (#555): launch-point checks only —
+        // at cap, break to the B9 forced-final pass below
+        // (bounded retry path, exactly one entry); at 50%/80%
+        // of the ceiling, nudge once each while tools remain
+        // permitted. Blind gateways (no usage) count zero and
+        // never fire.
+        if budgets.max_tokens > 0 {
+            if finder_tokens >= budgets.max_tokens {
+                exhausted_reason = Some(format!("token budget exhausted ({finder_tokens} tokens)"));
+                break;
+            }
+            if !token_nudged_80 && finder_tokens as u128 * 100 >= budgets.max_tokens as u128 * 80 {
+                token_nudged_80 = true;
+                token_nudged_50 = true;
+                messages.push(ChatMessage::user(
+                    "Token budget nearly exhausted: 80% of your token budget is used. \
+                     Emit your findings now as exactly one JSON object matching the schema, \
+                     citing only evidence already served to you. If you have no supported \
+                     findings, reply {\"findings\":[]}.",
+                ));
+            } else if !token_nudged_50
+                && finder_tokens as u128 * 100 >= budgets.max_tokens as u128 * 50
+            {
+                token_nudged_50 = true;
+                messages.push(ChatMessage::user(
+                    "Token budget: half of your token budget is used. Wrap up evidence \
+                     gathering and emit your findings soon as exactly one JSON object \
+                     matching the schema, citing only evidence already served to you. \
+                     If you have no supported findings, reply {\"findings\":[]}.",
+                ));
+            }
+        }
+        diet_history(&mut messages);
         let mut request = ChatRequest::new(model, messages.clone());
         request.tools = RepoTools::tool_defs();
         request.tool_choice = Some("auto".to_string());
@@ -241,6 +358,9 @@ pub async fn run_finder_loop<C: ChatClient>(
             model_used = truncate_bytes(&response.model, MAX_MODEL_NAME_BYTES);
         }
         usage_responses.push(response.usage.clone());
+        if let Some(usage) = &response.usage {
+            finder_tokens = finder_tokens.saturating_add(countable_tokens(usage));
+        }
         if response.tool_calls.is_empty() {
             let content = response.content.clone().unwrap_or_default();
             match parse_candidates(&content) {
