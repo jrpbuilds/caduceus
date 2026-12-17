@@ -501,11 +501,28 @@ pub async fn run_engine<C: ChatClient>(
     let clusters = &deduped.clusters;
 
     // Stage entry (DV-6), single site immediately after
-    // dedupe: entered iff the run deadline has not expired.
-    let gate_entered = !inputs
-        .budgets
-        .deadline
-        .is_some_and(|d| std::time::Instant::now() >= d);
+    // dedupe: entered iff the run deadline has not expired
+    // and the finder-only countable spend has not already
+    // reached the token ceiling (L3, J1(b) per-stage
+    // counters: L3 reads the finder countable sum via the
+    // one `countable_tokens`). Past the ceiling the gate
+    // stays off — zero verifier sends, findings publish
+    // GateOff/provisional — and the L5 sum below includes
+    // the same finder spend, so synth short-circuits F6.
+    let finder_only_tokens: u64 = outcome
+        .usage_responses
+        .iter()
+        .filter_map(|u| u.as_ref())
+        .map(r#loop::countable_tokens)
+        .fold(0u64, u64::saturating_add);
+    let ceiling_pre_gate = inputs.budgets.max_tokens > 0
+        && finder_only_tokens >= inputs.budgets.max_tokens
+        && finder_only_tokens > 0;
+    let gate_entered = !ceiling_pre_gate
+        && !inputs
+            .budgets
+            .deadline
+            .is_some_and(|d| std::time::Instant::now() >= d);
     let pres: Vec<PreGate> = clusters
         .iter()
         .map(|cluster| {

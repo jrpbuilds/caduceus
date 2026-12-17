@@ -16,7 +16,7 @@ use caduceus::review::engine::r#loop::LoopBudgets;
 use caduceus::review::engine::synth::SYNTH_INSTRUCTION;
 use caduceus::review::engine::tools::RepoTools;
 use caduceus::review::engine::{run_engine, EngineInputs};
-use caduceus::review::{RepositoryId, ReviewTarget, TokenUsage};
+use caduceus::review::{GateStratum, RepositoryId, ReviewTarget, TokenUsage};
 use caduceus::worktree::GitRunner;
 #[path = "../fixtures/mod.rs"]
 mod fixtures;
@@ -888,5 +888,55 @@ async fn synth_usage_joins_all_stages_totals() {
     assert_eq!(
         result.meta.usage_calls_total, 5,
         "3 lane responses + verifier + synth"
+    );
+}
+
+#[tokio::test]
+async fn l3_finder_spend_at_cap_keeps_gate_off_and_skips_synth() {
+    // T9/J1(b) L3: finder-only countable sum at the cap
+    // keeps the verifier stage from launching (zero verifier
+    // calls, GateOff rows, no rubric stamp) and L5 (same
+    // finder spend in the pre-synth sum) short-circuits
+    // synth as F6. Findings still publish.
+    let root = tempdir("synth-l3");
+    let h = harness(&root).await;
+    let prep = prep_for(&h).await;
+    let client = StageClient::new(
+        vec![usage_response(FINDING_JSON, "fake-model", 1000)],
+        vec![SynthStep::Respond(text_response("Never sent.", "synth-x"))],
+    );
+    let budgets = LoopBudgets {
+        max_tokens: 1000,
+        ..LoopBudgets::default()
+    };
+    let (result, _capture) = run_engine(&client, &prep, &h.tools, &inputs(&h.cfg, budgets))
+        .await
+        .expect("run publishes");
+    assert_eq!(
+        *client.verifier_calls.lock().expect("lock"),
+        0,
+        "L3 must not launch the verifier stage"
+    );
+    assert_eq!(
+        client.synth_requests.lock().expect("lock").len(),
+        0,
+        "L5/F6: ceiling already spent by finder stage"
+    );
+    assert!(!result.meta.gate_ran, "gate never entered");
+    assert_eq!(result.meta.rubric_version, None, "no rubric stamp");
+    assert_eq!(result.meta.synth_model, None, "F6 stamps None");
+    let review = result.review.as_ref().expect("review");
+    assert_eq!(review.findings.len(), 1, "findings still publish");
+    assert_eq!(
+        review.findings[0].gate,
+        Some(GateStratum::GateOff),
+        "row publishes GateOff"
+    );
+    assert!(
+        review
+            .summary
+            .contains("Token ceiling reached (1000 reported tokens; cap 1000)."),
+        "ceiling line ships in footer: {}",
+        review.summary
     );
 }
