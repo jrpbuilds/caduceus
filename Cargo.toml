@@ -112,6 +112,10 @@ name = "engine_eval_test"
 path = "tests/review/engine_eval_test.rs"
 
 [[test]]
+name = "eval_harness_test"
+path = "tests/review/eval_harness_test.rs"
+
+[[test]]
 name = "engine_prep_test"
 path = "tests/review/engine_prep_test.rs"
 

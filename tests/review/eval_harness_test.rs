@@ -1,0 +1,1166 @@
+//! Eval Slice A deterministic core (tests-only; zero
+//! `src/` diff): canonical cases encoding + hash-at-open
+//! refusal (EA-1/S3/S6), synthetic-marker brand plumbing
+//! (EA-4), XDG resolver canonicalize-before-check (EA-6/S5),
+//! blind-sheet / adjudication / 15% mechanics (EA-5/EA-7/S4),
+//! landed-capture consumption as a JSON value with
+//! `span_read` present-but-ignored denominators (EA-3/S7,
+//! K2/K3), strict 8-key prep loader (H1), predictions
+//! artefact shape (H6), and shared-fake determinism +
+//! zero-live-send evidence (EA-2/S1/S2, cells F1/F2).
+//!
+//! Encoding contract (S6, writer-named): canonical bytes
+//! are compact JSON with object keys sorted bytewise, no
+//! insignificant whitespace, strings emitted as UTF-8
+//! (non-ASCII unescaped), integers in decimal, floats
+//! refused, arrays in caller order except the cases index
+//! which is sorted by `case_id`; exactly one trailing
+//! `\n` on cases bytes. No wall-clock field, no platform
+//! `Debug` rendering, no unordered map reaches a hash.
+
+use caduceus::infra::error::CaduceusResult;
+use caduceus::llm::client::ChatClient;
+use caduceus::llm::types::{ChatMessage, ChatRequest, ChatResponse, ReasoningEffort, Role};
+use caduceus::review::packs::RUBRIC_VERSION;
+use fixtures::FakeClient;
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+#[path = "../fixtures/mod.rs"]
+mod fixtures;
+
+// ---------------------------------------------------------------- canonical
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum CanonError {
+    Float,
+    MissingCaseId,
+}
+
+fn write_canonical(value: &Value, out: &mut String) -> Result<(), CanonError> {
+    match value {
+        Value::Null => out.push_str("null"),
+        Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
+        Value::Number(n) => {
+            if let Some(i) = n.as_i64() {
+                out.push_str(&i.to_string());
+            } else if let Some(u) = n.as_u64() {
+                out.push_str(&u.to_string());
+            } else {
+                return Err(CanonError::Float);
+            }
+        }
+        Value::String(s) => out.push_str(&serde_json::to_string(s).expect("string encode")),
+        Value::Array(items) => {
+            out.push('[');
+            for (i, item) in items.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                write_canonical(item, out)?;
+            }
+            out.push(']');
+        }
+        Value::Object(map) => {
+            let mut keys: Vec<&String> = map.keys().collect();
+            keys.sort();
+            out.push('{');
+            for (i, key) in keys.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                out.push_str(&serde_json::to_string(key).expect("key encode"));
+                out.push(':');
+                write_canonical(&map[*key], out)?;
+            }
+            out.push('}');
+        }
+    }
+    Ok(())
+}
+
+fn canonical_bytes(value: &Value) -> Result<Vec<u8>, CanonError> {
+    let mut s = String::new();
+    write_canonical(value, &mut s)?;
+    Ok(s.into_bytes())
+}
+
+/// Cases-index bytes: sorted by `case_id`, plus one `\n`.
+fn canonical_cases_bytes(cases: &[Value]) -> Result<Vec<u8>, CanonError> {
+    let mut sorted: Vec<Value> = cases.to_vec();
+    for case in &sorted {
+        if case.get("case_id").and_then(Value::as_str).is_none() {
+            return Err(CanonError::MissingCaseId);
+        }
+    }
+    sorted.sort_by(|a, b| {
+        a["case_id"]
+            .as_str()
+            .expect("case_id checked")
+            .cmp(b["case_id"].as_str().expect("case_id checked"))
+    });
+    let mut bytes = canonical_bytes(&Value::Array(sorted))?;
+    bytes.push(b'\n');
+    Ok(bytes)
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    Sha256::digest(bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+fn hash8(bytes: &[u8]) -> String {
+    sha256_hex(bytes)[..8].to_string()
+}
+
+// ---------------------------------------------------------------- manifest
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct CorpusManifest {
+    schema_version: u32,
+    rubric_version: u32,
+    corpus_hash8: String,
+    cases_sha256: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum OpenError {
+    SchemaMismatch { manifest: u32 },
+    RubricMismatch { manifest: u32, expected: u32 },
+    HashMismatch { manifest: String, computed: String },
+    MissingOrigin { case_id: String },
+    Canonical(CanonError),
+}
+
+/// A corpus that passed open-time validation. Scoring entry
+/// points take this type, so no score call can exist on a
+/// refusal path (EA-1/S3/S5 validate-at-open).
+#[derive(Clone, Debug, PartialEq)]
+struct OpenedCorpus {
+    manifest: CorpusManifest,
+    cases: Vec<Value>,
+}
+
+fn origin_of(case: &Value) -> Option<&str> {
+    case.get("origin").and_then(Value::as_str)
+}
+
+fn open_corpus(manifest: &CorpusManifest, cases: &[Value]) -> Result<OpenedCorpus, OpenError> {
+    if manifest.schema_version != 1 {
+        return Err(OpenError::SchemaMismatch {
+            manifest: manifest.schema_version,
+        });
+    }
+    if manifest.rubric_version != RUBRIC_VERSION {
+        return Err(OpenError::RubricMismatch {
+            manifest: manifest.rubric_version,
+            expected: RUBRIC_VERSION,
+        });
+    }
+    for case in cases {
+        if !matches!(origin_of(case), Some("real") | Some("synthetic")) {
+            return Err(OpenError::MissingOrigin {
+                case_id: case
+                    .get("case_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string(),
+            });
+        }
+    }
+    let bytes = canonical_cases_bytes(cases).map_err(OpenError::Canonical)?;
+    let computed_sha = sha256_hex(&bytes);
+    if computed_sha != manifest.cases_sha256 {
+        return Err(OpenError::HashMismatch {
+            manifest: manifest.cases_sha256.clone(),
+            computed: computed_sha,
+        });
+    }
+    let computed8 = hash8(&bytes);
+    if computed8 != manifest.corpus_hash8 {
+        return Err(OpenError::HashMismatch {
+            manifest: manifest.corpus_hash8.clone(),
+            computed: computed8,
+        });
+    }
+    Ok(OpenedCorpus {
+        manifest: manifest.clone(),
+        cases: cases.to_vec(),
+    })
+}
+
+// ---------------------------------------------------------------- brand
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Origin {
+    Real,
+    Synthetic,
+}
+
+impl Origin {
+    fn wire(self) -> &'static str {
+        match self {
+            Origin::Real => "real",
+            Origin::Synthetic => "synthetic",
+        }
+    }
+}
+
+/// Sanitised-text brand: the only construction path is
+/// `sanitise`, so assembled cases cannot be minted from
+/// plain strings (brand smuggle is a type error, not a
+/// runtime check). Full sanitiser passes are Slice A
+/// follow-up scope; the brand contract pinned here is
+/// marker carriage sanitise -> assemble -> manifest.
+struct SanitisedText {
+    text: String,
+    origin: Origin,
+}
+
+impl SanitisedText {
+    fn text(&self) -> &str {
+        &self.text
+    }
+    fn origin(&self) -> Origin {
+        self.origin
+    }
+}
+
+fn sanitise(raw: &str, origin: Origin) -> SanitisedText {
+    SanitisedText {
+        text: raw.to_string(),
+        origin,
+    }
+}
+
+fn assemble_case(case_id: &str, brand: &SanitisedText) -> Value {
+    json!({
+        "case_id": case_id,
+        "origin": brand.origin().wire(),
+        "text": brand.text(),
+    })
+}
+
+fn manifest_counts(cases: &[Value]) -> Result<(usize, usize), OpenError> {
+    let mut real = 0;
+    let mut synthetic = 0;
+    for case in cases {
+        match origin_of(case) {
+            Some("real") => real += 1,
+            Some("synthetic") => synthetic += 1,
+            _ => {
+                return Err(OpenError::MissingOrigin {
+                    case_id: case
+                        .get("case_id")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string(),
+                });
+            }
+        }
+    }
+    Ok((real, synthetic))
+}
+
+fn shortfall_line(real: usize) -> Option<String> {
+    if real < 30 {
+        Some(format!(
+            "shortfall vs 30 floor: real={real} synthetic-seed-only"
+        ))
+    } else {
+        None
+    }
+}
+
+// ---------------------------------------------------------------- resolver
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ResolveError {
+    NoHome { searched: Vec<&'static str> },
+    RepoTreeRefused { path: PathBuf },
+}
+
+/// Canonicalize the deepest existing ancestor and re-join
+/// the remainder, so a symlinked parent is resolved before
+/// the repo-tree check (S5 canonicalize-before-check).
+fn canonicalize_ancestor(path: &Path) -> PathBuf {
+    let mut existing = path;
+    let mut rest: Vec<std::ffi::OsString> = Vec::new();
+    loop {
+        if existing.exists() {
+            let mut out =
+                std::fs::canonicalize(existing).unwrap_or_else(|_| existing.to_path_buf());
+            for part in rest.iter().rev() {
+                out.push(part);
+            }
+            return out;
+        }
+        match existing.parent() {
+            Some(parent) => {
+                if let Some(name) = existing.file_name() {
+                    rest.push(name.to_os_string());
+                }
+                existing = parent;
+            }
+            None => return path.to_path_buf(),
+        }
+    }
+}
+
+fn resolve_eval_home(
+    override_: Option<PathBuf>,
+    xdg: Option<PathBuf>,
+    home: Option<PathBuf>,
+    repo_root: &Path,
+) -> Result<PathBuf, ResolveError> {
+    let candidate = match override_ {
+        Some(p) => p,
+        None => match xdg {
+            Some(d) => d.join("caduceus").join("eval-corpus"),
+            None => match home {
+                Some(h) => h
+                    .join(".local")
+                    .join("share")
+                    .join("caduceus")
+                    .join("eval-corpus"),
+                None => {
+                    return Err(ResolveError::NoHome {
+                        searched: vec!["CADUCEUS_EVAL_CORPUS", "XDG_DATA_HOME", "HOME"],
+                    });
+                }
+            },
+        },
+    };
+    let canonical = canonicalize_ancestor(&candidate);
+    let repo = canonicalize_ancestor(repo_root);
+    if canonical.starts_with(&repo) {
+        return Err(ResolveError::RepoTreeRefused { path: canonical });
+    }
+    Ok(canonical)
+}
+
+fn resolve_from_env(repo_root: &Path) -> Result<PathBuf, ResolveError> {
+    let override_ = std::env::var_os("CADUCEUS_EVAL_CORPUS").map(PathBuf::from);
+    let xdg = std::env::var_os("XDG_DATA_HOME").map(PathBuf::from);
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    resolve_eval_home(override_, xdg, home, repo_root)
+}
+
+fn ensure_dir_0700(path: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
+}
+
+fn staging_dir(eval_home: &Path) -> PathBuf {
+    eval_home.join("staging")
+}
+
+// ---------------------------------------------------------------- blind sheet
+
+const BLIND_SHEET_KEYS: [&str; 6] = ["case_id", "path", "line", "symbol", "category", "title"];
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum SheetError {
+    UnknownKey(String),
+    MissingCaseId,
+}
+
+fn blind_sheet(cases: &[Value]) -> Value {
+    let mut sorted: Vec<Value> = cases.to_vec();
+    sorted.sort_by(|a, b| {
+        a.get("case_id")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .cmp(b.get("case_id").and_then(Value::as_str).unwrap_or(""))
+    });
+    let rows: Vec<Value> = sorted
+        .iter()
+        .map(|case| {
+            let mut row = serde_json::Map::new();
+            for key in BLIND_SHEET_KEYS {
+                row.insert(
+                    key.to_string(),
+                    case.get(key).cloned().unwrap_or(Value::Null),
+                );
+            }
+            Value::Object(row)
+        })
+        .collect();
+    Value::Array(rows)
+}
+
+fn parse_blind_sheet(sheet: &Value) -> Result<(), SheetError> {
+    let rows = sheet.as_array().ok_or(SheetError::MissingCaseId)?;
+    for row in rows {
+        let obj = row.as_object().ok_or(SheetError::MissingCaseId)?;
+        if obj.get("case_id").and_then(Value::as_str).is_none() {
+            return Err(SheetError::MissingCaseId);
+        }
+        for key in obj.keys() {
+            if !BLIND_SHEET_KEYS.contains(&key.as_str()) {
+                return Err(SheetError::UnknownKey(key.clone()));
+            }
+        }
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------- adjudication
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum AdjError {
+    UnknownKey(String),
+    TooManyRounds,
+    RoundOutOfRange,
+    MissingRounds,
+}
+
+fn parse_adjudication_record(record: &Value) -> Result<usize, AdjError> {
+    let obj = record.as_object().ok_or(AdjError::MissingRounds)?;
+    for key in obj.keys() {
+        if !matches!(key.as_str(), "case_id" | "rounds") {
+            return Err(AdjError::UnknownKey(key.clone()));
+        }
+    }
+    let rounds = obj
+        .get("rounds")
+        .and_then(Value::as_array)
+        .ok_or(AdjError::MissingRounds)?;
+    if rounds.len() > 2 {
+        return Err(AdjError::TooManyRounds);
+    }
+    for round in rounds {
+        let robj = round.as_object().ok_or(AdjError::MissingRounds)?;
+        for key in robj.keys() {
+            if !matches!(key.as_str(), "round" | "role" | "outcome") {
+                return Err(AdjError::UnknownKey(key.clone()));
+            }
+        }
+        let n = robj.get("round").and_then(Value::as_u64).unwrap_or(0);
+        if !(1..=2).contains(&n) {
+            return Err(AdjError::RoundOutOfRange);
+        }
+    }
+    Ok(rounds.len())
+}
+
+// ---------------------------------------------------------------- 15% gate
+
+const UNCERTAIN_FREEZE_GATE_PCT: u32 = 15;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LabelState {
+    Hand,
+    Adjudicated,
+    Uncertain,
+    DisputedPending,
+    WeakGithub,
+    Legacy,
+}
+
+fn uncertain_counts(states: &[LabelState]) -> (usize, usize) {
+    let numerator = states
+        .iter()
+        .filter(|s| **s == LabelState::Uncertain)
+        .count();
+    let denominator = states
+        .iter()
+        .filter(|s| {
+            matches!(
+                s,
+                LabelState::Hand
+                    | LabelState::Adjudicated
+                    | LabelState::Uncertain
+                    | LabelState::DisputedPending
+            )
+        })
+        .count();
+    (numerator, denominator)
+}
+
+fn freeze_permitted(states: &[LabelState]) -> bool {
+    let (num, den) = uncertain_counts(states);
+    // Exact boundary in integers: at the threshold passes,
+    // above refuses. Never warn-and-freeze.
+    (num as u32) * 100 <= UNCERTAIN_FREEZE_GATE_PCT * (den as u32)
+}
+
+// ---------------------------------------------------------------- capture value
+
+#[derive(Clone, Debug)]
+struct CapturedBlob {
+    value: Value,
+    bytes_hash8: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum CaptureError {
+    Parse,
+}
+
+/// Read landed capture JSON as a value and hash the exact
+/// bytes read. No typed capture row is constructed here and
+/// unknown keys are preserved in the hash (S7).
+fn inspect_capture(bytes: &[u8]) -> Result<CapturedBlob, CaptureError> {
+    let value: Value = serde_json::from_slice(bytes).map_err(|_| CaptureError::Parse)?;
+    Ok(CapturedBlob {
+        value,
+        bytes_hash8: hash8(bytes),
+    })
+}
+
+/// Attempt denominator: cluster representatives, excluding
+/// any representative carrying a `span_read` key
+/// (present-but-ignored per K3; the key stays in the hashed
+/// bytes above, out of the count here only).
+fn attempt_denominator(capture: &Value) -> usize {
+    let Some(clusters) = capture.get("clusters").and_then(Value::as_array) else {
+        return 0;
+    };
+    clusters
+        .iter()
+        .filter(|c| {
+            let rep = c.get("representative");
+            !matches!(rep, Some(r) if r.get("span_read").is_some())
+        })
+        .count()
+}
+
+// ---------------------------------------------------------------- strict prep
+
+const PREP_KEYS: [&str; 8] = [
+    "schema_version",
+    "target",
+    "pr_title",
+    "pr_body",
+    "discussion",
+    "changed_files",
+    "skipped_files",
+    "prior_findings",
+];
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum PrepError {
+    Parse,
+    UnknownKey(String),
+    MissingKey(&'static str),
+}
+
+fn strict_prep_load(bytes: &[u8]) -> Result<Value, PrepError> {
+    let value: Value = serde_json::from_slice(bytes).map_err(|_| PrepError::Parse)?;
+    let obj = value.as_object().ok_or(PrepError::Parse)?;
+    for key in obj.keys() {
+        if !PREP_KEYS.contains(&key.as_str()) {
+            return Err(PrepError::UnknownKey(key.clone()));
+        }
+    }
+    for key in PREP_KEYS {
+        if !obj.contains_key(key) {
+            return Err(PrepError::MissingKey(key));
+        }
+    }
+    Ok(value)
+}
+
+// ---------------------------------------------------------------- predictions
+
+#[derive(Clone, Debug)]
+struct CaseOutcome {
+    case_id: String,
+    status: String,
+    persist_count: usize,
+    meta: Value,
+    finding_gates: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum PredError {
+    UnknownStatus(String),
+}
+
+fn status_allowed(status: &str) -> bool {
+    matches!(
+        status,
+        "ok" | "repair-failed"
+            | "budget-exhausted"
+            | "lane-empty"
+            | "timeout"
+            | "mirror-unavailable"
+    ) || status.starts_with("skipped-oversized:")
+}
+
+/// Gate stratum derived from wire fields, mirroring the
+/// production provisional derivation arms over JSON values:
+/// gate did not run, or a finding gate is gate-off /
+/// verifier-error, reads provisional.
+fn stratum_of(meta: &Value, finding_gates: &[String]) -> &'static str {
+    let gate_ran = meta
+        .get("gate_ran")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    if !gate_ran
+        || finding_gates
+            .iter()
+            .any(|g| matches!(g.as_str(), "gate_off" | "verifier_error"))
+    {
+        "provisional"
+    } else {
+        "gated"
+    }
+}
+
+fn predictions_artefact(
+    outcomes: &[CaseOutcome],
+    corpus_hash8: &str,
+    rubric_version: u32,
+    band_pair: &str,
+    verifier_model: &str,
+) -> Result<Value, PredError> {
+    let mut cases = Vec::with_capacity(outcomes.len());
+    for outcome in outcomes {
+        if !status_allowed(&outcome.status) {
+            return Err(PredError::UnknownStatus(outcome.status.clone()));
+        }
+        cases.push(json!({
+            "case_id": outcome.case_id,
+            "status": outcome.status,
+            "persist_count": outcome.persist_count,
+            "stratum": stratum_of(&outcome.meta, &outcome.finding_gates),
+            "mirror_mode": if outcome.status == "mirror-unavailable" { "mirror-unavailable" } else { "degraded" },
+        }));
+    }
+    Ok(json!({
+        "corpus_hash8": corpus_hash8,
+        "rubric_version": rubric_version,
+        "band_pair": band_pair,
+        "verifier_model": verifier_model,
+        "cases": cases,
+    }))
+}
+
+// ---------------------------------------------------------------- fixtures
+
+fn golden_cases() -> Vec<Value> {
+    vec![
+        json!({"case_id": "case-a", "origin": "synthetic", "text": "alpha"}),
+        json!({"case_id": "case-b", "origin": "real", "text": "beta"}),
+    ]
+}
+
+fn golden_manifest(cases: &[Value]) -> CorpusManifest {
+    let bytes = canonical_cases_bytes(cases).expect("canonical cases");
+    CorpusManifest {
+        schema_version: 1,
+        rubric_version: RUBRIC_VERSION,
+        corpus_hash8: hash8(&bytes),
+        cases_sha256: sha256_hex(&bytes),
+    }
+}
+
+fn git_run(dir: &Path, args: &[&str]) {
+    let out = Command::new("git")
+        .current_dir(dir)
+        .env_remove("GIT_CONFIG_GLOBAL")
+        .env_remove("GIT_CONFIG_SYSTEM")
+        .args(args)
+        .output()
+        .expect("git spawn");
+    assert!(out.status.success(), "git {args:?} failed");
+}
+
+fn git_status_porcelain(dir: &Path) -> String {
+    let out = Command::new("git")
+        .current_dir(dir)
+        .args(["status", "--porcelain"])
+        .output()
+        .expect("git status");
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+fn text_response(body: &str) -> ChatResponse {
+    ChatResponse {
+        content: Some(body.to_string()),
+        tool_calls: Vec::new(),
+        raw_message: None,
+        usage: None,
+        model: "fake-model".to_string(),
+        finish_reason: Some("stop".to_string()),
+    }
+}
+
+// ---------------------------------------------------------------- tests: EA-1/S3/S6
+
+#[test]
+fn harness_rubric_version_is_symbolic_v1() {
+    assert_eq!(RUBRIC_VERSION, 1);
+    assert_eq!(UNCERTAIN_FREEZE_GATE_PCT, 15);
+}
+
+#[test]
+fn harness_canonical_cases_golden_known_answer() {
+    let bytes = canonical_cases_bytes(&golden_cases()).expect("canonical");
+    assert_eq!(
+        sha256_hex(&bytes),
+        "0d8a3629da20e20a8ddac7b743c7cab319a91789666dd014c58f7b8a7c205bed",
+        "independent Python canonicalizer (sort_keys, compact, UTF-8, trailing newline)"
+    );
+    assert_eq!(hash8(&bytes), "0d8a3629");
+    assert_eq!(hash8(b""), "e3b0c442", "sha256 empty-vector prefix");
+    assert_eq!(
+        hash8(&canonical_cases_bytes(&[]).expect("empty")),
+        "37517e5f"
+    );
+    // Key-order and array-order insensitivity (scramble-proof).
+    let shuffled = vec![golden_cases()[1].clone(), golden_cases()[0].clone()];
+    assert_eq!(canonical_cases_bytes(&shuffled).expect("shuffled"), bytes);
+}
+
+#[test]
+fn harness_canonical_encoding_refuses_floats_and_hashmap_order() {
+    let bad = json!({"case_id": "c", "rate": 0.15});
+    assert_eq!(canonical_bytes(&bad), Err(CanonError::Float));
+    let mut map: HashMap<String, Value> = HashMap::new();
+    for (i, case) in golden_cases().into_iter().enumerate() {
+        map.insert(format!("k{i}"), case);
+    }
+    let via_map: Vec<Value> = map.into_values().collect();
+    assert_eq!(
+        canonical_cases_bytes(&via_map).expect("via map"),
+        canonical_cases_bytes(&golden_cases()).expect("golden"),
+        "HashMap iteration order never reaches the hash"
+    );
+}
+
+#[test]
+fn harness_open_refuses_hash_mismatch_at_open() {
+    let cases = golden_cases();
+    let mut manifest = golden_manifest(&cases);
+    manifest.corpus_hash8 = "deadbeef".to_string();
+    assert!(matches!(
+        open_corpus(&manifest, &cases),
+        Err(OpenError::HashMismatch { .. })
+    ));
+    let mut tampered = cases.clone();
+    tampered[0]["text"] = json!("tampered");
+    assert!(matches!(
+        open_corpus(&golden_manifest(&cases), &tampered),
+        Err(OpenError::HashMismatch { .. })
+    ));
+    assert!(open_corpus(&golden_manifest(&cases), &cases).is_ok());
+}
+
+#[test]
+fn harness_open_refuses_rubric_and_schema_mismatch() {
+    let cases = golden_cases();
+    let mut manifest = golden_manifest(&cases);
+    manifest.rubric_version = 2;
+    assert_eq!(
+        open_corpus(&manifest, &cases),
+        Err(OpenError::RubricMismatch {
+            manifest: 2,
+            expected: RUBRIC_VERSION
+        })
+    );
+    let mut manifest = golden_manifest(&cases);
+    manifest.schema_version = 99;
+    assert!(matches!(
+        open_corpus(&manifest, &cases),
+        Err(OpenError::SchemaMismatch { manifest: 99 })
+    ));
+}
+
+// ---------------------------------------------------------------- tests: EA-4 brand
+
+#[test]
+fn harness_synthetic_marker_survives_brand_to_manifest() {
+    let synth = assemble_case("case-s", &sanitise("demo", Origin::Synthetic));
+    let real = assemble_case("case-r", &sanitise("prod", Origin::Real));
+    let bytes = canonical_cases_bytes(&[synth.clone(), real.clone()]).expect("canonical");
+    let text = String::from_utf8(bytes).expect("utf8");
+    assert!(
+        text.contains("\"origin\":\"synthetic\""),
+        "hashed bytes carry the marker"
+    );
+    assert_eq!(manifest_counts(&[synth, real]).expect("counts"), (1, 1));
+    assert!(shortfall_line(29).is_some());
+    assert!(shortfall_line(30).is_none());
+}
+
+#[test]
+fn harness_promoted_synthetic_without_marker_is_refused() {
+    let promoted = json!({"case_id": "case-x", "text": "demo"});
+    assert_eq!(
+        manifest_counts(std::slice::from_ref(&promoted)),
+        Err(OpenError::MissingOrigin {
+            case_id: "case-x".to_string()
+        })
+    );
+    let cases = vec![promoted];
+    assert!(matches!(
+        open_corpus(&golden_manifest(&golden_cases()), &cases),
+        Err(OpenError::MissingOrigin { .. })
+    ));
+}
+
+// ---------------------------------------------------------------- tests: EA-6/S5 resolver
+
+#[test]
+fn harness_resolver_precedence_and_default_shape() {
+    let repo = fixtures::tempdir("eval-resolver");
+    let base = fixtures::tempdir("eval-home");
+    let override_dir = base.join("override");
+    let xdg = base.join("xdg");
+    let home = base.join("home");
+    assert!(resolve_eval_home(
+        Some(override_dir.clone()),
+        Some(xdg.clone()),
+        Some(home.clone()),
+        &repo
+    )
+    .expect("override wins")
+    .ends_with("override"));
+    assert!(
+        resolve_eval_home(None, Some(xdg.clone()), Some(home.clone()), &repo)
+            .expect("xdg wins")
+            .ends_with(Path::new("caduceus").join("eval-corpus"))
+    );
+    let default = resolve_eval_home(None, None, Some(home.clone()), &repo).expect("home default");
+    assert!(default.ends_with(Path::new(".local/share/caduceus/eval-corpus")));
+    assert_eq!(
+        resolve_eval_home(None, None, None, &repo),
+        Err(ResolveError::NoHome {
+            searched: vec!["CADUCEUS_EVAL_CORPUS", "XDG_DATA_HOME", "HOME"]
+        })
+    );
+}
+
+#[test]
+fn harness_resolver_refuses_repo_tree_from_both_sources() {
+    let repo = fixtures::tempdir("eval-repo-refusal");
+    git_run(&repo, &["init", "-q"]);
+    let inside = repo.join("corpus");
+    assert!(matches!(
+        resolve_eval_home(Some(inside.clone()), None, None, &repo),
+        Err(ResolveError::RepoTreeRefused { .. })
+    ));
+    assert!(matches!(
+        resolve_eval_home(None, Some(repo.clone()), None, &repo),
+        Err(ResolveError::RepoTreeRefused { .. })
+    ));
+    assert_eq!(
+        git_status_porcelain(&repo),
+        "",
+        "refusal writes nothing in-tree"
+    );
+}
+
+#[test]
+fn harness_resolver_canonicalizes_symlink_into_repo() {
+    let repo = fixtures::tempdir("eval-repo-symlink");
+    git_run(&repo, &["init", "-q"]);
+    let link_parent = fixtures::tempdir("eval-link-parent");
+    let link = link_parent.join("link");
+    std::os::unix::fs::symlink(&repo, &link).expect("symlink into repo");
+    let via_link = link.join("corpus");
+    assert!(matches!(
+        resolve_eval_home(Some(via_link), None, None, &repo),
+        Err(ResolveError::RepoTreeRefused { .. })
+    ));
+    assert_eq!(
+        git_status_porcelain(&repo),
+        "",
+        "symlink refusal leaves repo clean"
+    );
+}
+
+#[test]
+fn harness_staging_dir_is_0700_under_eval_home() {
+    let home = fixtures::tempdir("eval-staging");
+    let staging = staging_dir(&home);
+    ensure_dir_0700(&staging).expect("create staging");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&staging)
+            .expect("meta")
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o700);
+    }
+}
+
+// ---------------------------------------------------------------- tests: EA-5/EA-7/S4
+
+#[test]
+fn harness_blind_sheet_is_byte_identical_without_gold() {
+    let labelled = vec![json!({
+        "case_id": "case-a", "path": "src/a.rs", "line": 10, "symbol": null,
+        "category": "security", "title": "t", "expected_severity": "blocking",
+        "writer": "someone", "gold": "security-blocking",
+    })];
+    let relabelled = vec![json!({
+        "case_id": "case-a", "path": "src/a.rs", "line": 10, "symbol": null,
+        "category": "security", "title": "t", "expected_severity": "warning",
+        "writer": "someone-else", "gold": "correctness-warning",
+    })];
+    let a = blind_sheet(&labelled);
+    let b = blind_sheet(&relabelled);
+    assert_eq!(
+        canonical_bytes(&a).expect("sheet a"),
+        canonical_bytes(&b).expect("sheet b"),
+        "gold-only difference never reaches the sheet"
+    );
+    parse_blind_sheet(&a).expect("shape ok");
+    let mut smuggled = a.clone();
+    smuggled[0]["gold"] = json!("blocking");
+    assert_eq!(
+        parse_blind_sheet(&smuggled),
+        Err(SheetError::UnknownKey("gold".to_string()))
+    );
+}
+
+#[test]
+fn harness_adjudication_round_cap_is_mechanical() {
+    let two = json!({"case_id": "c", "rounds": [
+        {"round": 1, "role": "adjudicator", "outcome": "disputed-pending"},
+        {"round": 2, "role": "jake", "outcome": "security-blocking"},
+    ]});
+    assert_eq!(parse_adjudication_record(&two), Ok(2));
+    let three = json!({"case_id": "c", "rounds": [
+        {"round": 1, "role": "a", "outcome": "x"},
+        {"round": 2, "role": "a", "outcome": "x"},
+        {"round": 3, "role": "a", "outcome": "x"},
+    ]});
+    assert_eq!(
+        parse_adjudication_record(&three),
+        Err(AdjError::TooManyRounds)
+    );
+    let smuggled = json!({"case_id": "c", "round_2b": {"outcome": "x"}, "rounds": []});
+    assert_eq!(
+        parse_adjudication_record(&smuggled),
+        Err(AdjError::UnknownKey("round_2b".to_string()))
+    );
+    let round3 = json!({"case_id": "c", "rounds": [{"round": 3, "role": "a", "outcome": "x"}]});
+    assert_eq!(
+        parse_adjudication_record(&round3),
+        Err(AdjError::RoundOutOfRange)
+    );
+}
+
+#[test]
+fn harness_uncertain_gate_exact_boundary_with_disputed_pending() {
+    use LabelState::*;
+    // 3 uncertain of 20 labelled (incl. disputed-pending) =
+    // exactly 15%: permitted. Excluding disputed-pending
+    // would give 3/17 > 15% and block — the pin proves the
+    // denominator placement (EB-15).
+    let mut states = vec![Hand; 13];
+    states.push(Adjudicated);
+    states.extend([Uncertain; 3]);
+    states.extend([DisputedPending; 3]);
+    assert_eq!(uncertain_counts(&states), (3, 20));
+    assert!(freeze_permitted(&states), "exactly 15% passes");
+    states.push(Uncertain);
+    assert!(!freeze_permitted(&states), "above 15% blocks, never warns");
+    // weak-github and legacy rows never enter either count.
+    let mut with_excluded = states.clone();
+    with_excluded.extend([WeakGithub, Legacy]);
+    assert_eq!(uncertain_counts(&with_excluded), (4, 21));
+    assert!(freeze_permitted(&[]), "empty denominator carries no rate");
+}
+
+// ---------------------------------------------------------------- tests: EA-3/S7 capture
+
+const CAPTURE_FIXTURE: &str = "{\"capture_schema_version\":1,\"clusters\":[{\"representative\":{\"finding_id\":\"f1\",\"category\":\"security\"}},{\"representative\":{\"finding_id\":\"f2\",\"category\":\"correctness\",\"span_read\":{\"attempt\":1}}}],\"dropped\":[]}";
+
+#[test]
+fn harness_capture_consumed_as_value_span_read_ignored_in_denominator_only() {
+    let blob = inspect_capture(CAPTURE_FIXTURE.as_bytes()).expect("parse");
+    assert_eq!(
+        blob.bytes_hash8, "34cfd34c",
+        "hash over bytes read, span_read included"
+    );
+    assert_eq!(
+        attempt_denominator(&blob.value),
+        1,
+        "span_read representative excluded (K3)"
+    );
+    let mut tampered = CAPTURE_FIXTURE.as_bytes().to_vec();
+    let pos = tampered.iter().position(|b| *b == b'f').expect("byte");
+    tampered[pos] = b'g';
+    let tampered_blob = inspect_capture(&tampered).expect("parse");
+    assert_ne!(tampered_blob.bytes_hash8, blob.bytes_hash8);
+}
+
+// ---------------------------------------------------------------- tests: H1/H6
+
+#[test]
+fn harness_strict_prep_loader_names_offending_key() {
+    let valid = json!({
+        "schema_version": 1, "target": {}, "pr_title": "t", "pr_body": "b",
+        "discussion": "", "changed_files": [], "skipped_files": [], "prior_findings": [],
+    });
+    let bytes = serde_json::to_vec(&valid).expect("encode");
+    assert!(strict_prep_load(&bytes).is_ok());
+    let mut smuggled = valid.clone();
+    smuggled["expected"] = json!([]);
+    assert_eq!(
+        strict_prep_load(&serde_json::to_vec(&smuggled).expect("encode")),
+        Err(PrepError::UnknownKey("expected".to_string()))
+    );
+    let mut short = valid;
+    short.as_object_mut().expect("obj").remove("pr_body");
+    assert_eq!(
+        strict_prep_load(&serde_json::to_vec(&short).expect("encode")),
+        Err(PrepError::MissingKey("pr_body"))
+    );
+}
+
+#[test]
+fn harness_predictions_shape_lists_every_case_once() {
+    let outcomes = vec![
+        CaseOutcome {
+            case_id: "c1".to_string(),
+            status: "ok".to_string(),
+            persist_count: 2,
+            meta: json!({"gate_ran": false}),
+            finding_gates: Vec::new(),
+        },
+        CaseOutcome {
+            case_id: "c2".to_string(),
+            status: "mirror-unavailable".to_string(),
+            persist_count: 0,
+            meta: json!({"gate_ran": true}),
+            finding_gates: vec!["gate_off".to_string()],
+        },
+        CaseOutcome {
+            case_id: "c3".to_string(),
+            status: "skipped-oversized:src/big.rs".to_string(),
+            persist_count: 0,
+            meta: json!({"gate_ran": true}),
+            finding_gates: Vec::new(),
+        },
+    ];
+    let artefact = predictions_artefact(&outcomes, "abcd1234", RUBRIC_VERSION, "70/40", "m1")
+        .expect("artefact");
+    let cases = artefact["cases"].as_array().expect("cases");
+    assert_eq!(cases.len(), 3, "zero silent drops");
+    assert_eq!(
+        cases[0]["stratum"], "provisional",
+        "gate-off derives provisional"
+    );
+    assert_eq!(
+        cases[1]["stratum"], "provisional",
+        "gate_off finding derives provisional despite gate_ran"
+    );
+    assert_eq!(cases[1]["mirror_mode"], "mirror-unavailable");
+    assert_eq!(artefact["corpus_hash8"], "abcd1234");
+    assert_eq!(artefact["rubric_version"], 1);
+    let mut bad = outcomes.clone();
+    bad[0].status = "whatever".to_string();
+    assert!(matches!(
+        predictions_artefact(&bad, "abcd1234", 1, "70/40", "m1"),
+        Err(PredError::UnknownStatus(_))
+    ));
+}
+
+// ---------------------------------------------------------------- tests: F1/F2/S1 fake
+
+#[tokio::test]
+async fn harness_fake_records_requests_verbatim_f2() {
+    let response: CaduceusResult<ChatResponse> = Ok(text_response("{\"findings\":[]}"));
+    let client = FakeClient::new(vec![response]);
+    let request = ChatRequest {
+        model: "distinctive-model".to_string(),
+        messages: vec![ChatMessage {
+            role: Role::System,
+            content: Some("distinctive system".to_string()),
+            tool_call_id: None,
+            tool_calls: None,
+            extra: Default::default(),
+        }],
+        tools: Vec::new(),
+        parallel_tool_calls: false,
+        reasoning_effort: Some(ReasoningEffort::High),
+        response_format: None,
+        tool_choice: Some("distinctive-choice".to_string()),
+        max_tokens: Some(4242),
+        temperature: Some(0.25),
+    };
+    let served = client.complete(request.clone(), None).await.expect("serve");
+    assert_eq!(served.content.as_deref(), Some("{\"findings\":[]}"));
+    let captured = client.captured();
+    assert_eq!(captured.len(), 1);
+    assert_eq!(
+        serde_json::to_string(&captured[0]).expect("encode captured"),
+        serde_json::to_string(&request).expect("encode scripted"),
+        "recording is verbatim pass-through"
+    );
+    assert_eq!(client.request_count(), 1);
+    assert_eq!(client.scripted_served_count(), 1);
+}
+
+#[tokio::test]
+async fn harness_fake_zero_live_sends_and_no_repair_consumption_f1() {
+    // Mixed valid+malformed candidate document, then the
+    // sibling's own scripted reply: the fake serves verbatim
+    // in queue order and consumes nothing for repair — the
+    // engine-side per-candidate isolation pins run through
+    // this same fake in the migrated slice/loop homes
+    // (`malformed_candidates_drop_without_consuming_repair`,
+    // `loop_malformed_candidate_drops_without_repair`).
+    let client = FakeClient::new(vec![
+        Ok(text_response("{\"findings\":[{\"id\":\"bad\"}]}")),
+        Ok(text_response("{\"verdict\":\"confirmed\"}")),
+    ]);
+    let mk = |content: &str| ChatRequest {
+        model: "fake-model".to_string(),
+        messages: vec![ChatMessage::user(content)],
+        tools: Vec::new(),
+        parallel_tool_calls: false,
+        reasoning_effort: None,
+        response_format: None,
+        tool_choice: None,
+        max_tokens: None,
+        temperature: None,
+    };
+    let first = client.complete(mk("doc"), None).await.expect("first");
+    let second = client.complete(mk("sibling"), None).await.expect("second");
+    assert!(first.content.expect("content").contains("bad"));
+    assert_eq!(
+        second.content.as_deref(),
+        Some("{\"verdict\":\"confirmed\"}")
+    );
+    assert_eq!(client.request_count(), 2);
+    assert_eq!(
+        client.scripted_served_count(),
+        2,
+        "every call served by the in-process fake; zero live sends"
+    );
+    client.assert_exhausted();
+}
+
+#[test]
+fn harness_env_resolver_reads_override_first() {
+    let repo = fixtures::tempdir("eval-env-resolver");
+    let base = fixtures::tempdir("eval-env-home");
+    let override_dir = base.join("env-override");
+    let saved = std::env::var_os("CADUCEUS_EVAL_CORPUS");
+    std::env::set_var("CADUCEUS_EVAL_CORPUS", &override_dir);
+    let resolved = resolve_from_env(&repo).expect("env override resolves");
+    match saved {
+        Some(v) => std::env::set_var("CADUCEUS_EVAL_CORPUS", v),
+        None => std::env::remove_var("CADUCEUS_EVAL_CORPUS"),
+    }
+    assert!(resolved.ends_with("env-override"));
+}

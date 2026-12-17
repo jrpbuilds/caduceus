@@ -9,8 +9,6 @@
 //! text by repo rule.
 
 use caduceus::infra::config::Config;
-use caduceus::infra::error::CaduceusResult;
-use caduceus::llm::client::ChatClient;
 use caduceus::llm::types::{ChatRequest, ChatResponse, Role};
 use caduceus::repo::mirror::BareMirror;
 use caduceus::review::engine::lanes::{lane_for, MAX_FINDINGS_PER_LANE};
@@ -23,11 +21,10 @@ use caduceus::worktree::GitRunner;
 mod fixtures;
 
 use fixtures::tempdir;
-use std::collections::VecDeque;
+use fixtures::FakeClient;
 use std::path::Path;
 use std::process::Command;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Mutex;
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 fn run_command(cmd: &mut Command) {
@@ -68,111 +65,6 @@ fn commit_all(dir: &Path, message: &str) -> String {
         .output()
         .expect("rev-parse");
     String::from_utf8_lossy(&output.stdout).trim().to_string()
-}
-
-/// Lane-keyed recording fake: finder requests route by the
-/// lane-focus section to per-lane queues; the future yields
-/// (`delay`) while tracking concurrent in-flight finder calls
-/// so the semaphore peak is observable. An exhausted
-/// finder-lane queue yields an empty findings response; an
-/// exhausted verifier queue panics.
-#[derive(Debug)]
-struct FakeClient {
-    correctness: Mutex<VecDeque<ChatResponse>>,
-    security: Mutex<VecDeque<ChatResponse>>,
-    performance: Mutex<VecDeque<ChatResponse>>,
-    verifier: Mutex<VecDeque<ChatResponse>>,
-    requests: Mutex<Vec<ChatRequest>>,
-    in_flight: AtomicUsize,
-    peak: AtomicUsize,
-    delay: Duration,
-}
-
-impl FakeClient {
-    fn laned(
-        correctness: Vec<ChatResponse>,
-        security: Vec<ChatResponse>,
-        performance: Vec<ChatResponse>,
-        verifier: Vec<ChatResponse>,
-        delay: Duration,
-    ) -> Self {
-        Self {
-            correctness: Mutex::new(correctness.into()),
-            security: Mutex::new(security.into()),
-            performance: Mutex::new(performance.into()),
-            verifier: Mutex::new(verifier.into()),
-            requests: Mutex::new(Vec::new()),
-            in_flight: AtomicUsize::new(0),
-            peak: AtomicUsize::new(0),
-            delay,
-        }
-    }
-
-    fn no_delay(
-        correctness: Vec<ChatResponse>,
-        security: Vec<ChatResponse>,
-        performance: Vec<ChatResponse>,
-        verifier: Vec<ChatResponse>,
-    ) -> Self {
-        Self::laned(correctness, security, performance, verifier, Duration::ZERO)
-    }
-
-    fn lane_queue(&self, request: &ChatRequest) -> &Mutex<VecDeque<ChatResponse>> {
-        let system = request
-            .messages
-            .first()
-            .and_then(|m| m.content.as_deref())
-            .unwrap_or("");
-        let focus = system
-            .split("## Lane focus")
-            .nth(1)
-            .and_then(|rest| rest.split("\n\n## ").next())
-            .unwrap_or("");
-        if focus.contains("wrong behaviour, crashes") {
-            &self.correctness
-        } else if focus.contains("injection, auth bypass") {
-            &self.security
-        } else if focus.contains("unbounded work, resource leaks") {
-            &self.performance
-        } else {
-            &self.verifier
-        }
-    }
-}
-
-impl ChatClient for FakeClient {
-    fn complete(
-        &self,
-        request: ChatRequest,
-        _cancel: Option<tokio_util::sync::CancellationToken>,
-    ) -> std::pin::Pin<
-        Box<dyn std::future::Future<Output = CaduceusResult<ChatResponse>> + Send + '_>,
-    > {
-        let queue = self.lane_queue(&request);
-        let is_verifier = std::ptr::eq(queue, &self.verifier);
-        self.requests.lock().expect("lock").push(request);
-        let response = match queue.lock().expect("lock").pop_front() {
-            Some(response) => response,
-            None if is_verifier => {
-                panic!("FakeClient verifier queue exhausted: test under-queued its responses")
-            }
-            None => json_response(r#"{"findings":[]}"#),
-        };
-        let delay = if is_verifier {
-            Duration::ZERO
-        } else {
-            self.delay
-        };
-        Box::pin(async move {
-            if delay > Duration::ZERO {
-                let current = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
-                self.peak.fetch_max(current, Ordering::SeqCst);
-                tokio::time::sleep(delay).await;
-                self.in_flight.fetch_sub(1, Ordering::SeqCst);
-            }
-            Ok(response)
-        })
-    }
 }
 
 fn json_response(body: &str) -> ChatResponse {
@@ -756,7 +648,7 @@ async fn peak_scenario() -> (caduceus::review::ReviewResultV3, usize) {
         Some(22),
         None,
     )]);
-    let client = FakeClient::laned(
+    let client = FakeClient::laned_with_delay(
         vec![json_response(&correctness_doc)],
         vec![json_response(&security_doc)],
         vec![json_response(&performance_doc)],

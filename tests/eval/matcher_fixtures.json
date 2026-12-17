@@ -1,0 +1,76 @@
+{
+  "provenance": "Slice A C12 parity fixture (Rust <-> sweep.py contract, matcher tool spec section 6). Authored with the reference matcher in tests/review/engine_eval_test.rs; expected scores are hand-derived per entry and asserted exactly. Hand-editing expectations without restating the derivation in the PR body is forbidden (S23 discipline). Synthetic table rows only; no corpus data.",
+  "entries": [
+    {
+      "name": "m1_excluded_match_never_fp_uncertain",
+      "expected": [
+        {"category": "correctness", "path": "src/a.rs", "line": 10, "symbol": null, "severity": "blocking", "source": "uncertain", "legacy": false}
+      ],
+      "predicted": [
+        {"id": "p1", "category": "correctness", "path": "src/a.rs", "line": 12, "symbol": null, "severity": "blocking", "confidence": 90, "source_finder": "core", "gate_decision": "persist", "stamps": {"verifier_model": "m1", "rubric_version": 1, "band_pair": "70/40", "corpus_hash8": "abcd1234", "cases_sha256": "0000000000000000000000000000000000000000000000000000000000000000"}}
+      ],
+      "expect": {"tp": 0, "fp": 0, "fn_": 0, "severity_misses": 0, "legacy_excluded": 0, "appendix_uncertain": 1, "pending_count": 0, "tp_blocking": 0, "predicted_blocking": 0, "fn_by_category": {}, "excluded_match": {"uncertain": 1}, "lane_recall": []}
+    },
+    {
+      "name": "m3_disputed_pending_bucketed_and_counted",
+      "expected": [
+        {"category": "security", "path": "src/b.rs", "line": 5, "symbol": null, "severity": "warning", "source": "disputed-pending", "legacy": false},
+        {"category": "security", "path": "src/c.rs", "line": 5, "symbol": null, "severity": "blocking", "source": "hand", "legacy": false}
+      ],
+      "predicted": [
+        {"id": "p1", "category": "security", "path": "src/b.rs", "line": 5, "symbol": null, "severity": "warning", "confidence": 90, "source_finder": "core", "gate_decision": "persist", "stamps": {"verifier_model": "m1", "rubric_version": 1, "band_pair": "70/40", "corpus_hash8": "abcd1234", "cases_sha256": "0000000000000000000000000000000000000000000000000000000000000000"}}
+      ],
+      "expect": {"tp": 0, "fp": 0, "fn_": 1, "severity_misses": 0, "legacy_excluded": 0, "appendix_uncertain": 0, "pending_count": 1, "tp_blocking": 0, "predicted_blocking": 0, "fn_by_category": {"security": 1}, "excluded_match": {"disputed-pending": 1}, "lane_recall": [["security", "security", 0, 1]]}
+    },
+    {
+      "name": "m2_fn_by_expected_category_and_lane_recall",
+      "expected": [
+        {"category": "correctness", "path": "src/a.rs", "line": 10, "symbol": null, "severity": "blocking", "source": "hand", "legacy": false},
+        {"category": "security", "path": "src/b.rs", "line": 20, "symbol": null, "severity": "blocking", "source": "hand", "legacy": false}
+      ],
+      "predicted": [
+        {"id": "p1", "category": "security", "path": "src/b.rs", "line": 21, "symbol": null, "severity": "blocking", "confidence": 90, "source_finder": "core", "gate_decision": "persist", "stamps": {"verifier_model": "m1", "rubric_version": 1, "band_pair": "70/40", "corpus_hash8": "abcd1234", "cases_sha256": "0000000000000000000000000000000000000000000000000000000000000000"}}
+      ],
+      "expect": {"tp": 1, "fp": 0, "fn_": 1, "severity_misses": 0, "legacy_excluded": 0, "appendix_uncertain": 0, "pending_count": 0, "tp_blocking": 1, "predicted_blocking": 1, "fn_by_category": {"correctness": 1}, "excluded_match": {}, "lane_recall": [["correctness", "correctness", 0, 1], ["security", "security", 1, 1]]}
+    },
+    {
+      "name": "m4_dropped_row_invisible_error_persist_scores",
+      "expected": [
+        {"category": "correctness", "path": "src/a.rs", "line": 10, "symbol": null, "severity": "blocking", "source": "hand", "legacy": false},
+        {"category": "security", "path": "src/b.rs", "line": 5, "symbol": null, "severity": "blocking", "source": "hand", "legacy": false}
+      ],
+      "predicted": [
+        {"id": "p1", "category": "correctness", "path": "src/a.rs", "line": 10, "symbol": null, "severity": "blocking", "confidence": 90, "source_finder": "core", "gate_decision": "dropped", "stamps": {"verifier_model": "m1", "rubric_version": 1, "band_pair": "70/40", "corpus_hash8": "abcd1234", "cases_sha256": "0000000000000000000000000000000000000000000000000000000000000000"}},
+        {"id": "p2", "category": "security", "path": "src/b.rs", "line": 5, "symbol": null, "severity": "warning", "confidence": 90, "source_finder": "core", "gate_decision": "error-persist", "stamps": {"verifier_model": "m1", "rubric_version": 1, "band_pair": "70/40", "corpus_hash8": "abcd1234", "cases_sha256": "0000000000000000000000000000000000000000000000000000000000000000"}}
+      ],
+      "expect": {"tp": 1, "fp": 0, "fn_": 1, "severity_misses": 1, "legacy_excluded": 0, "appendix_uncertain": 0, "pending_count": 0, "tp_blocking": 0, "predicted_blocking": 0, "fn_by_category": {"correctness": 1}, "excluded_match": {}, "lane_recall": [["correctness", "correctness", 0, 1], ["security", "security", 1, 1]]}
+    },
+    {
+      "name": "m5_blocking_precision_known_answer",
+      "expected": [
+        {"category": "correctness", "path": "src/a.rs", "line": 10, "symbol": null, "severity": "blocking", "source": "hand", "legacy": false},
+        {"category": "correctness", "path": "src/b.rs", "line": 10, "symbol": null, "severity": "blocking", "source": "hand", "legacy": false},
+        {"category": "correctness", "path": "src/c.rs", "line": 10, "symbol": null, "severity": "blocking", "source": "uncertain", "legacy": false}
+      ],
+      "predicted": [
+        {"id": "p1", "category": "correctness", "path": "src/a.rs", "line": 10, "symbol": null, "severity": "blocking", "confidence": 90, "source_finder": "core", "gate_decision": "persist", "stamps": {"verifier_model": "m1", "rubric_version": 1, "band_pair": "70/40", "corpus_hash8": "abcd1234", "cases_sha256": "0000000000000000000000000000000000000000000000000000000000000000"}},
+        {"id": "p2", "category": "correctness", "path": "src/zz.rs", "line": 1, "symbol": null, "severity": "blocking", "confidence": 90, "source_finder": "core", "gate_decision": "persist", "stamps": {"verifier_model": "m1", "rubric_version": 1, "band_pair": "70/40", "corpus_hash8": "abcd1234", "cases_sha256": "0000000000000000000000000000000000000000000000000000000000000000"}},
+        {"id": "p3", "category": "correctness", "path": "src/c.rs", "line": 10, "symbol": null, "severity": "blocking", "confidence": 90, "source_finder": "core", "gate_decision": "persist", "stamps": {"verifier_model": "m1", "rubric_version": 1, "band_pair": "70/40", "corpus_hash8": "abcd1234", "cases_sha256": "0000000000000000000000000000000000000000000000000000000000000000"}},
+        {"id": "p4", "category": "correctness", "path": "src/b.rs", "line": 10, "symbol": null, "severity": "warning", "confidence": 90, "source_finder": "core", "gate_decision": "persist", "stamps": {"verifier_model": "m1", "rubric_version": 1, "band_pair": "70/40", "corpus_hash8": "abcd1234", "cases_sha256": "0000000000000000000000000000000000000000000000000000000000000000"}}
+      ],
+      "expect": {"tp": 2, "fp": 1, "fn_": 0, "severity_misses": 1, "legacy_excluded": 0, "appendix_uncertain": 1, "pending_count": 0, "tp_blocking": 1, "predicted_blocking": 2, "fn_by_category": {}, "excluded_match": {"uncertain": 1}, "lane_recall": [["correctness", "correctness", 2, 2]]}
+    },
+    {
+      "name": "stamp_mismatch_refused",
+      "expected": [
+        {"category": "correctness", "path": "src/a.rs", "line": 10, "symbol": null, "severity": "blocking", "source": "hand", "legacy": false}
+      ],
+      "predicted": [
+        {"id": "p1", "category": "correctness", "path": "src/a.rs", "line": 10, "symbol": null, "severity": "blocking", "confidence": 90, "source_finder": "core", "gate_decision": "persist", "stamps": {"verifier_model": "m1", "rubric_version": 1, "band_pair": "70/40", "corpus_hash8": "abcd1234", "cases_sha256": "0000000000000000000000000000000000000000000000000000000000000000"}},
+        {"id": "p2", "category": "correctness", "path": "src/a.rs", "line": 10, "symbol": null, "severity": "blocking", "confidence": 80, "source_finder": "core", "gate_decision": "persist", "stamps": {"verifier_model": "m2", "rubric_version": 1, "band_pair": "70/40", "corpus_hash8": "abcd1234", "cases_sha256": "0000000000000000000000000000000000000000000000000000000000000000"}}
+      ],
+      "binding": {"corpus_hash8": "abcd1234", "cases_sha256": "0000000000000000000000000000000000000000000000000000000000000000"},
+      "expect": {"error": "StampMismatch"}
+    }
+  ]
+}

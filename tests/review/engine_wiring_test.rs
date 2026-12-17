@@ -5,8 +5,7 @@
 
 use caduceus::infra::config::Config;
 use caduceus::infra::error::CaduceusError;
-use caduceus::llm::client::ChatClient;
-use caduceus::llm::types::{ChatRequest, ChatResponse};
+use caduceus::llm::types::ChatResponse;
 use caduceus::repo::mirror::BareMirror;
 use caduceus::review::engine::capture::{CaptureCluster, CaptureRow};
 use caduceus::review::engine::prep::{build_prep, PrepInputs};
@@ -27,10 +26,9 @@ use caduceus::worktree::GitRunner;
 mod fixtures;
 
 use fixtures::tempdir;
-use std::collections::VecDeque;
+use fixtures::{FakeClient, FakeStep as Step};
 use std::path::Path;
 use std::process::Command;
-use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 fn run_command(cmd: &mut Command) {
@@ -71,108 +69,6 @@ fn commit_all(dir: &Path, message: &str) -> String {
         .output()
         .expect("rev-parse");
     String::from_utf8_lossy(&output.stdout).trim().to_string()
-}
-
-#[derive(Debug)]
-enum Step {
-    Ok(ChatResponse),
-    Fail(CaduceusError),
-    SleepOk(u64, ChatResponse),
-}
-
-#[derive(Debug, Default)]
-struct FakeClient {
-    correctness: Mutex<VecDeque<Step>>,
-    security: Mutex<VecDeque<Step>>,
-    performance: Mutex<VecDeque<Step>>,
-    verifier: Mutex<VecDeque<Step>>,
-    requests: Mutex<Vec<ChatRequest>>,
-}
-
-fn synth_empty_finder() -> Step {
-    Step::Ok(ChatResponse {
-        content: Some("{\"findings\":[]}".to_string()),
-        tool_calls: Vec::new(),
-        raw_message: None,
-        usage: None,
-        model: "finder-model".to_string(),
-        finish_reason: Some("stop".to_string()),
-    })
-}
-
-impl FakeClient {
-    fn laned(
-        correctness: Vec<Step>,
-        security: Vec<Step>,
-        performance: Vec<Step>,
-        verifier: Vec<Step>,
-    ) -> Self {
-        Self {
-            correctness: Mutex::new(correctness.into()),
-            security: Mutex::new(security.into()),
-            performance: Mutex::new(performance.into()),
-            verifier: Mutex::new(verifier.into()),
-            requests: Mutex::new(Vec::new()),
-        }
-    }
-
-    fn lane_queue(&self, request: &ChatRequest) -> (&Mutex<VecDeque<Step>>, bool) {
-        let first = request
-            .messages
-            .first()
-            .and_then(|m| m.content.as_deref())
-            .unwrap_or("");
-        let focus = first
-            .split("## Lane focus")
-            .nth(1)
-            .unwrap_or("")
-            .split("\n\n## ")
-            .next()
-            .unwrap_or("");
-        if focus.contains("wrong behaviour, crashes") {
-            (&self.correctness, true)
-        } else if focus.contains("injection, auth bypass") {
-            (&self.security, true)
-        } else if focus.contains("unbounded work, resource leaks") {
-            (&self.performance, true)
-        } else {
-            (&self.verifier, false)
-        }
-    }
-}
-
-impl ChatClient for FakeClient {
-    fn complete(
-        &self,
-        request: ChatRequest,
-        _cancel: Option<tokio_util::sync::CancellationToken>,
-    ) -> std::pin::Pin<
-        Box<
-            dyn std::future::Future<Output = caduceus::infra::error::CaduceusResult<ChatResponse>>
-                + Send
-                + '_,
-        >,
-    > {
-        let (queue, is_finder_lane) = self.lane_queue(&request);
-        self.requests.lock().expect("lock").push(request);
-        let step = queue.lock().expect("lock").pop_front().unwrap_or_else(|| {
-            if is_finder_lane {
-                synth_empty_finder()
-            } else {
-                panic!("FakeClient queue exhausted: test under-queued its responses");
-            }
-        });
-        Box::pin(async move {
-            match step {
-                Step::Ok(response) => Ok(response),
-                Step::Fail(err) => Err(err),
-                Step::SleepOk(millis, response) => {
-                    std::thread::sleep(Duration::from_millis(millis));
-                    Ok(response)
-                }
-            }
-        })
-    }
 }
 
 fn resp(body: &str, model: &str) -> ChatResponse {
@@ -362,7 +258,7 @@ async fn a9_rubric_stamp_iff_gate_entered() {
         let h = harness(&root, false).await;
         let prep = prep_for(&h).await;
         let finder = findings_body(&[item("blocking", "security", 90, "hardcoded secret", 2)]);
-        let client = FakeClient::laned(
+        let client = FakeClient::laned_steps(
             vec![],
             vec![Step::Ok(resp(&finder, "finder-model"))],
             vec![],
@@ -407,7 +303,7 @@ async fn a9_rubric_stamp_iff_gate_entered() {
         let root = tempdir("a9-arm2");
         let h = harness(&root, false).await;
         let prep = prep_for(&h).await;
-        let client = FakeClient::laned(vec![], vec![], vec![], vec![]);
+        let client = FakeClient::laned_steps(vec![], vec![], vec![], vec![]);
         let (result, _capture) = run_engine(&client, &prep, &h.tools, &base_inputs(&h.cfg))
             .await
             .expect("arm2 run");
@@ -431,7 +327,7 @@ async fn a9_rubric_stamp_iff_gate_entered() {
         let root = tempdir("a9-arm3");
         let h = harness(&root, true).await;
         let prep = prep_for(&h).await;
-        let client = FakeClient::laned(vec![], vec![], vec![], vec![]);
+        let client = FakeClient::laned_steps(vec![], vec![], vec![], vec![]);
         let (result, _capture) = run_engine(&client, &prep, &h.tools, &base_inputs(&h.cfg))
             .await
             .expect("arm3 run");
@@ -474,7 +370,7 @@ async fn a9_rubric_stamp_iff_gate_entered() {
                 )
             })
             .collect();
-        let client = FakeClient::laned(
+        let client = FakeClient::laned_steps(
             vec![Step::Ok(resp(&findings_body(&items), "finder-model"))],
             vec![],
             vec![],
@@ -581,7 +477,7 @@ async fn a9_rubric_stamp_iff_gate_entered() {
         let h = harness(&root, false).await;
         let prep = prep_for(&h).await;
         let finder = findings_body(&[item("blocking", "security", 90, "hardcoded secret", 2)]);
-        let client = FakeClient::laned(
+        let client = FakeClient::laned_steps(
             vec![],
             vec![Step::Ok(resp(&finder, "finder-model"))],
             vec![],
@@ -617,7 +513,7 @@ async fn arm5_run(
         item("blocking", "correctness", 90, "first finding", 2),
         item("blocking", "correctness", 85, "second finding", 20),
     ]);
-    let client = FakeClient::laned(
+    let client = FakeClient::laned_steps(
         vec![Step::Ok(resp(&finder, "finder-model"))],
         vec![],
         vec![],
@@ -645,7 +541,7 @@ async fn vm1_last_completed_model_wins() {
     let correctness_finder =
         findings_body(&[item("blocking", "correctness", 90, "first finding", 2)]);
     let security_finder = findings_body(&[item("blocking", "security", 85, "second finding", 20)]);
-    let client = FakeClient::laned(
+    let client = FakeClient::laned_steps(
         vec![Step::Ok(resp(&correctness_finder, "finder-model"))],
         vec![Step::Ok(resp(&security_finder, "finder-model"))],
         vec![],
@@ -676,7 +572,7 @@ async fn vm2_zero_completed_is_none() {
     let h = harness(&root, false).await;
     let prep = prep_for(&h).await;
     let finder = findings_body(&[item("blocking", "security", 90, "hardcoded secret", 2)]);
-    let client = FakeClient::laned(
+    let client = FakeClient::laned_steps(
         vec![],
         vec![Step::Ok(resp(&finder, "finder-model"))],
         vec![],
@@ -750,7 +646,7 @@ async fn u1_stage_join_sums() {
     let correctness_finder =
         findings_body(&[item("blocking", "correctness", 90, "first finding", 2)]);
     let security_finder = findings_body(&[item("blocking", "security", 85, "second finding", 20)]);
-    let client = FakeClient::laned(
+    let client = FakeClient::laned_steps(
         vec![
             Step::Ok(resp_usage(&dropped, "finder-model", Some((1, 2, 3)))),
             Step::Ok(resp_usage(
@@ -803,7 +699,7 @@ async fn u2_blind_verifier_responses() {
     let correctness_finder =
         findings_body(&[item("blocking", "correctness", 90, "first finding", 2)]);
     let security_finder = findings_body(&[item("blocking", "security", 85, "second finding", 20)]);
-    let client = FakeClient::laned(
+    let client = FakeClient::laned_steps(
         vec![Step::Ok(resp_usage(
             &correctness_finder,
             "finder-model",
@@ -848,7 +744,7 @@ async fn u3_all_blind_run() {
     let h = harness(&root, false).await;
     let prep = prep_for(&h).await;
     let finder = findings_body(&[item("blocking", "security", 90, "hardcoded secret", 2)]);
-    let client = FakeClient::laned(
+    let client = FakeClient::laned_steps(
         vec![],
         vec![Step::Ok(resp_usage(&finder, "finder-model", None))],
         vec![],
@@ -878,7 +774,7 @@ async fn u4_repair_responses_count() {
     let h = harness(&root, false).await;
     let prep = prep_for(&h).await;
     let finder = findings_body(&[item("blocking", "security", 90, "hardcoded secret", 2)]);
-    let client = FakeClient::laned(
+    let client = FakeClient::laned_steps(
         vec![],
         vec![Step::Ok(resp_usage(
             &finder,
@@ -924,7 +820,7 @@ async fn l1_lane_failures_present_empty() {
     let h = harness(&root, false).await;
     let prep = prep_for(&h).await;
     let finder = findings_body(&[item("blocking", "security", 90, "hardcoded secret", 2)]);
-    let client = FakeClient::laned(
+    let client = FakeClient::laned_steps(
         vec![],
         vec![Step::Ok(resp(&finder, "finder-model"))],
         vec![],
@@ -981,7 +877,7 @@ async fn d4_verifiable_rows_never_gateoff_fallback() {
     let correctness_finder =
         findings_body(&[item("blocking", "correctness", 90, "first finding", 2)]);
     let security_finder = findings_body(&[item("blocking", "security", 85, "second finding", 20)]);
-    let client = FakeClient::laned(
+    let client = FakeClient::laned_steps(
         vec![Step::Ok(resp(&correctness_finder, "finder-model"))],
         vec![Step::Ok(resp(&security_finder, "finder-model"))],
         vec![],
@@ -1031,7 +927,7 @@ async fn n2_conversion_cap_feeds_gate_end_to_end() {
     let h = harness(&root, false).await;
     let prep = prep_for(&h).await;
     let finder = findings_body(&[item("blocking", "tests", 90, "missing coverage", 2)]);
-    let client = FakeClient::laned(
+    let client = FakeClient::laned_steps(
         vec![Step::Ok(resp(&finder, "finder-model"))],
         vec![],
         vec![],
@@ -1164,7 +1060,7 @@ async fn t1_capture_recompute_matches_blob() {
     let correctness_finder =
         findings_body(&[item("warning", "correctness", 90, "first finding", 2)]);
     let security_finder = findings_body(&[item("blocking", "security", 85, "second finding", 10)]);
-    let client = FakeClient::laned(
+    let client = FakeClient::laned_steps(
         vec![Step::Ok(resp(&correctness_finder, "finder-model"))],
         vec![Step::Ok(resp(&security_finder, "finder-model"))],
         vec![],
@@ -1225,7 +1121,7 @@ async fn t2_dropped_disjoint_and_histogram_accounts() {
     ]);
     let security_finder =
         findings_body(&[item("blocking", "security", 95, "confirmed finding", 10)]);
-    let client = FakeClient::laned(
+    let client = FakeClient::laned_steps(
         vec![Step::Ok(resp(&correctness_finder, "finder-model"))],
         vec![Step::Ok(resp(&security_finder, "finder-model"))],
         vec![],
@@ -1290,7 +1186,7 @@ async fn c2_unguarded_marker_no_guard_reason() {
     let root = tempdir("c2");
     let h = harness(&root, true).await;
     let prep = prep_for(&h).await;
-    let client = FakeClient::laned(vec![], vec![], vec![], vec![]);
+    let client = FakeClient::laned_steps(vec![], vec![], vec![], vec![]);
     let (result, capture) = run_engine(&client, &prep, &h.tools, &base_inputs(&h.cfg))
         .await
         .expect("c2 run");
@@ -1325,7 +1221,7 @@ async fn c3_tier_a_string_assertion() {
     let root = tempdir("c3");
     let h = harness(&root, true).await;
     let prep = prep_for(&h).await;
-    let client = FakeClient::laned(vec![], vec![], vec![], vec![]);
+    let client = FakeClient::laned_steps(vec![], vec![], vec![], vec![]);
     let (_result, capture) = run_engine(&client, &prep, &h.tools, &base_inputs(&h.cfg))
         .await
         .expect("c3 run");
@@ -1352,7 +1248,7 @@ async fn suspect_decode_failures_counted() {
     let valid = item("blocking", "security", 90, "hardcoded secret", 2);
     let empty_body = "{\"severity\":\"warning\",\"category\":\"correctness\",\"confidence\":80,\"title\":\"empty body\",\"body\":\"\",\"path\":\"src/main.rs\",\"line\":3,\"line_end\":3,\"symbol\":null,\"evidence\":[],\"repro\":null,\"remediation\":null}";
     let body = format!("{{\"findings\":[{valid},{empty_body},{{\"bogus\":true}},42]}}");
-    let client = FakeClient::laned(
+    let client = FakeClient::laned_steps(
         vec![],
         vec![Step::Ok(resp(&body, "finder-model"))],
         vec![],
@@ -1418,7 +1314,7 @@ async fn f5_tier_b_gains_no_exemption() {
     let h = harness_files(&root, AKIA_LINE, &[]).await;
     let prep = prep_for(&h).await;
     let finder = findings_body(&[item("blocking", "security", 90, "llm credential claim", 60)]);
-    let client = FakeClient::laned(
+    let client = FakeClient::laned_steps(
         vec![],
         vec![Step::Ok(resp(&finder, "finder-model"))],
         vec![],
@@ -1475,7 +1371,7 @@ async fn f5_tier_b_gains_no_exemption() {
         "llm soft credential claim",
         60,
     )]);
-    let client = FakeClient::laned(
+    let client = FakeClient::laned_steps(
         vec![],
         vec![Step::Ok(resp(&finder, "finder-model"))],
         vec![],
@@ -1518,7 +1414,7 @@ async fn f5_tier_b_gains_no_exemption() {
 async fn f5_tier_b_gains_no_severity() {
     let finder = findings_body(&[item("blocking", "security", 90, "llm credential claim", 60)]);
     let script = || {
-        FakeClient::laned(
+        FakeClient::laned_steps(
             vec![],
             vec![Step::Ok(resp(&finder, "finder-model"))],
             vec![],
@@ -1580,7 +1476,7 @@ async fn f5_no_unverified_persistence() {
     let root = tempdir("f5-5-ok");
     let h = harness_files(&root, AKIA_LINE, &[]).await;
     let prep = prep_for(&h).await;
-    let client = FakeClient::laned(
+    let client = FakeClient::laned_steps(
         vec![],
         vec![Step::Ok(resp(&finder, "finder-model"))],
         vec![],
@@ -1614,7 +1510,7 @@ async fn f5_no_unverified_persistence() {
     let root = tempdir("f5-5-err");
     let h = harness_files(&root, AKIA_LINE, &[]).await;
     let prep = prep_for(&h).await;
-    let client = FakeClient::laned(
+    let client = FakeClient::laned_steps(
         vec![],
         vec![Step::Ok(resp(&finder, "finder-model"))],
         vec![],
@@ -1664,7 +1560,7 @@ async fn f5_1_exempt_blob_row_carries_no_llm_claim() {
         60,
         59,
     )]);
-    let client = FakeClient::laned(
+    let client = FakeClient::laned_steps(
         vec![],
         vec![Step::Ok(resp(&finder, "finder-model"))],
         vec![],
@@ -1736,7 +1632,7 @@ async fn f5_6_guarded_marker_capture_reason() {
     let root = tempdir("f5-6-guard");
     let h = harness_files(&root, "", &[("docs/notes.md", "title\n<<<<<<< HEAD\n")]).await;
     let prep = prep_for(&h).await;
-    let client = FakeClient::laned(vec![], vec![], vec![], vec![]);
+    let client = FakeClient::laned_steps(vec![], vec![], vec![], vec![]);
     let (result, capture) = run_engine(&client, &prep, &h.tools, &base_inputs(&h.cfg))
         .await
         .expect("f5-6 run");
@@ -1778,7 +1674,7 @@ async fn f7_exempt_row_fields_conjoin() {
     let root = tempdir("f7");
     let h = harness(&root, true).await;
     let prep = prep_for(&h).await;
-    let client = FakeClient::laned(vec![], vec![], vec![], vec![]);
+    let client = FakeClient::laned_steps(vec![], vec![], vec![], vec![]);
     let (result, capture) = run_engine(&client, &prep, &h.tools, &base_inputs(&h.cfg))
         .await
         .expect("f7 run");
