@@ -984,6 +984,23 @@ async fn a5_rotated_key_tick_entry_seeds_nothing() {
 // S-02 coalesced persist: exactly one write; second tick relearns 0
 // ---------------------------------------------------------------------
 
+fn capture_record_count(state_dir: &Path) -> usize {
+    let dir = state_dir.join(caduceus::review::engine::capture::CAPTURE_DIR_NAME);
+    std::fs::read_dir(&dir)
+        .map(|entries| {
+            entries
+                .filter_map(Result::ok)
+                .filter(|entry| {
+                    entry
+                        .file_name()
+                        .to_str()
+                        .is_some_and(|name| name.starts_with("run-") && name.ends_with(".json"))
+                })
+                .count()
+        })
+        .unwrap_or(0)
+}
+
 #[tokio::test]
 #[serial_test::serial]
 async fn s02_mid_run_bump_persists_once_and_reseeds() {
@@ -1006,6 +1023,11 @@ async fn s02_mid_run_bump_persists_once_and_reseeds() {
         2,
         "one coalesced capabilities flush plus one capture persist per tick"
     );
+    assert_eq!(
+        capture_record_count(&fixture.cfg.state_dir),
+        1,
+        "exactly one capture record persisted"
+    );
 
     let row = fixture_capability_row(&fixture).expect("bump persisted");
     assert_eq!(
@@ -1025,6 +1047,11 @@ async fn s02_mid_run_bump_persists_once_and_reseeds() {
         atomic_write_0600_calls_for_tests() - before_second,
         2,
         "second tick also flushes once plus one capture persist"
+    );
+    assert_eq!(
+        capture_record_count(&fixture.cfg.state_dir),
+        2,
+        "second tick persists exactly one more capture record"
     );
 
     let bodies = llm_bodies(&fixture.server).await;

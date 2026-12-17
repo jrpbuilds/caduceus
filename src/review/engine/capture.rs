@@ -260,6 +260,12 @@ pub fn assemble_capture(input: CaptureAssembly<'_>) -> CaptureRecord {
         let (verifier, verifier_error) = if is_static_rep {
             (None, None)
         } else {
+            debug_assert!(
+                !matches!(verified.half, VerifierHalf::Outcome { .. })
+                    || verified.outcome.is_some()
+                    || verified.sends == 0,
+                "sent outcome rows must carry an outcome record"
+            );
             match (&verified.half, &verified.outcome) {
                 (
                     VerifierHalf::Outcome {
