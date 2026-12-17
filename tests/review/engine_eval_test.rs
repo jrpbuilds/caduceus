@@ -10,6 +10,14 @@
 //! is a recall hit plus a `severity_miss` tally; `legacy:true`
 //! excluded from denominators; headline over
 //! `source ∈ {hand, adjudicated}` only.
+//!
+//! Slice A C12 (D7-21 named deltas M1–M5): `score` gains the
+//! persist filter, the excluded-match pass (uncertain /
+//! weak-github / disputed-pending never FP), FN-by-expected-
+//! category, lane recall by the landed category partition,
+//! and blocking-precision counts; `score_checked` is the
+//! stamp-pooling refusal boundary. Shipped Phase-1 pins keep
+//! their names and expectations.
 
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -25,6 +33,38 @@ struct Expected {
     legacy: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GateDecision {
+    Persist,
+    Dropped,
+    ErrorPersist,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Stamps {
+    verifier_model: String,
+    rubric_version: u32,
+    band_pair: String,
+    corpus_hash8: String,
+    cases_sha256: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct CorpusBinding {
+    corpus_hash8: String,
+    cases_sha256: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum MatcherError {
+    UnknownSource(String),
+    MissingStamp,
+    StampMismatch,
+    StaleBinding,
+    DuplicatePredictedId(String),
+    UnknownSeverity(String),
+}
+
 #[derive(Clone, Debug, PartialEq)]
 struct Predicted {
     id: String,
@@ -35,6 +75,43 @@ struct Predicted {
     severity: String,
     confidence: u64,
     source_finder: String,
+    /// Consumed, never computed, by the matcher.
+    gate_decision: GateDecision,
+    stamps: Option<Stamps>,
+    /// False only for synthesised error-persist rows in
+    /// `score_band_pair` (sweep-side band-fit exclusion).
+    fitted: bool,
+}
+
+/// Uniform stamps for shipped Phase-1 fixture rows.
+fn test_stamps() -> Stamps {
+    Stamps {
+        verifier_model: "m-test".to_string(),
+        rubric_version: 1,
+        band_pair: "test".to_string(),
+        corpus_hash8: "abcd1234".to_string(),
+        cases_sha256: "0".repeat(64),
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct BandPair {
+    persist_at: u8,
+    blocking_at: u8,
+}
+
+/// Sweep-side capture-row input shape for `score_band_pair`.
+#[derive(Clone, Debug, PartialEq)]
+struct SweepCaptureRow {
+    id: String,
+    category: String,
+    path: Option<String>,
+    line: Option<i64>,
+    symbol: Option<String>,
+    proposed_severity: String,
+    final_confidence: Option<u8>,
+    source_finder: String,
+    recorded_gate_decision: GateDecision,
 }
 
 fn expected(category: &'static str, path: &'static str, line: i64) -> Expected {
@@ -59,6 +136,9 @@ fn predicted(id: &str, category: &'static str, path: &'static str, line: i64) ->
         severity: "blocking".to_string(),
         confidence: 90,
         source_finder: "core".to_string(),
+        gate_decision: GateDecision::Persist,
+        stamps: Some(test_stamps()),
+        fitted: true,
     }
 }
 
@@ -97,21 +177,28 @@ struct Score {
     strata: BTreeMap<(String, String), (usize, usize, usize)>,
     legacy_excluded: usize,
     appendix_uncertain: usize,
+    /// D7-21 M2: unmatched headline counts by expected category.
+    fn_by_category: BTreeMap<String, usize>,
+    /// (owning lane, category) -> (tp, headline total); the
+    /// owning lane is the landed category partition.
+    lane_recall: BTreeMap<(String, String), (usize, usize)>,
+    /// D7-21 M1/M3: persist matches against excluded sources.
+    excluded_match: BTreeMap<&'static str, usize>,
+    pending_count: usize,
+    tp_blocking: usize,
+    predicted_blocking: usize,
 }
 
-fn score(cases: &[Expected], preds: &[Predicted]) -> Score {
-    let headline: Vec<&Expected> = cases
-        .iter()
-        .filter(|c| !c.legacy && matches!(c.source, "hand" | "adjudicated"))
-        .collect();
-    let mut pairs: Vec<(usize, usize)> = Vec::new(); // (pred idx, headline idx)
-    for (pi, p) in preds.iter().enumerate() {
-        for (ei, e) in headline.iter().enumerate() {
-            if e.category == p.category && e.path == p.path.as_deref() && location_matches(e, p) {
-                pairs.push((pi, ei));
-            }
-        }
+fn owning_lane(category: &str) -> &'static str {
+    match category {
+        "correctness" | "tests" | "other" => "correctness",
+        "security" => "security",
+        "performance" | "api_compat" | "style" | "docs" => "performance",
+        _ => "unassigned",
     }
+}
+
+fn greedy_order(pairs: &mut [(usize, usize)], preds: &[Predicted]) {
     pairs.sort_by(|&(pa, ea), &(pb, eb)| {
         preds[pb]
             .confidence
@@ -119,13 +206,48 @@ fn score(cases: &[Expected], preds: &[Predicted]) -> Score {
             .then(preds[pa].id.cmp(&preds[pb].id))
             .then(ea.cmp(&eb))
     });
+}
+
+fn score(cases: &[Expected], preds: &[Predicted]) -> Score {
+    let headline: Vec<&Expected> = cases
+        .iter()
+        .filter(|c| !c.legacy && matches!(c.source, "hand" | "adjudicated"))
+        .collect();
+    let excluded: Vec<&Expected> = cases
+        .iter()
+        .filter(|c| {
+            !c.legacy && matches!(c.source, "uncertain" | "weak-github" | "disputed-pending")
+        })
+        .collect();
+    // Persist filter (D7-21 M4): dropped rows are invisible.
+    let live: Vec<usize> = preds
+        .iter()
+        .enumerate()
+        .filter(|(_, p)| p.gate_decision != GateDecision::Dropped)
+        .map(|(i, _)| i)
+        .collect();
+    let mut pairs: Vec<(usize, usize)> = Vec::new(); // (pred idx, headline idx)
+    for &pi in &live {
+        let p = &preds[pi];
+        for (ei, e) in headline.iter().enumerate() {
+            if e.category == p.category && e.path == p.path.as_deref() && location_matches(e, p) {
+                pairs.push((pi, ei));
+            }
+        }
+    }
+    greedy_order(&mut pairs, preds);
     let mut used_pred = vec![false; preds.len()];
     let mut used_case = vec![false; headline.len()];
+    let mut excluded_used_pred = vec![false; preds.len()];
     let mut out = Score {
         legacy_excluded: cases.iter().filter(|c| c.legacy).count(),
         appendix_uncertain: cases
             .iter()
             .filter(|c| !c.legacy && c.source == "uncertain")
+            .count(),
+        pending_count: cases
+            .iter()
+            .filter(|c| !c.legacy && c.source == "disputed-pending")
             .count(),
         ..Default::default()
     };
@@ -139,10 +261,49 @@ fn score(cases: &[Expected], preds: &[Predicted]) -> Score {
         if severity_rank(&preds[pi].severity) < severity_rank(headline[ei].severity) {
             out.severity_misses += 1;
         }
+        if preds[pi].severity == "blocking" {
+            out.tp_blocking += 1;
+        }
         let key = (preds[pi].source_finder.clone(), preds[pi].category.clone());
         out.strata.entry(key).or_default().0 += 1;
+        let lane = owning_lane(headline[ei].category);
+        if lane != "unassigned" {
+            out.lane_recall
+                .entry((lane.to_string(), headline[ei].category.to_string()))
+                .or_default()
+                .0 += 1;
+        }
     }
-    for (pi, p) in preds.iter().enumerate() {
+    // Excluded-match pass (D7-21 M1/M3): same greedy order;
+    // a match buckets by source and consumes the prediction.
+    let mut epairs: Vec<(usize, usize)> = Vec::new(); // (pred idx, excluded idx)
+    for &pi in &live {
+        if used_pred[pi] {
+            continue;
+        }
+        let p = &preds[pi];
+        for (ei, e) in excluded.iter().enumerate() {
+            if e.category == p.category && e.path == p.path.as_deref() && location_matches(e, p) {
+                epairs.push((pi, ei));
+            }
+        }
+    }
+    greedy_order(&mut epairs, preds);
+    let mut used_excluded = vec![false; excluded.len()];
+    for (pi, ei) in epairs {
+        if used_pred[pi] || used_excluded[ei] {
+            continue;
+        }
+        used_pred[pi] = true;
+        used_excluded[ei] = true;
+        excluded_used_pred[pi] = true;
+        *out.excluded_match.entry(excluded[ei].source).or_default() += 1;
+    }
+    for &pi in &live {
+        let p = &preds[pi];
+        if !excluded_used_pred[pi] && p.severity == "blocking" {
+            out.predicted_blocking += 1;
+        }
         if !used_pred[pi] {
             out.fp += 1;
             out.strata
@@ -152,12 +313,126 @@ fn score(cases: &[Expected], preds: &[Predicted]) -> Score {
         }
     }
     for (ei, e) in headline.iter().enumerate() {
+        let lane = owning_lane(e.category);
+        if lane != "unassigned" {
+            out.lane_recall
+                .entry((lane.to_string(), e.category.to_string()))
+                .or_default()
+                .1 += 1;
+        }
         if !used_case[ei] {
             out.fn_ += 1;
-            let _ = e;
+            *out.fn_by_category
+                .entry(e.category.to_string())
+                .or_default() += 1;
         }
     }
     out
+}
+
+/// Stamp-pooling refusal boundary (D7-21/sweep W11 twin):
+/// validates sources, severities, duplicate ids, and stamp
+/// uniformity/binding before delegating to `score`; never
+/// emits a partial score. An empty prediction set carries
+/// no stamps to contradict the binding.
+fn score_checked(
+    expected: &[Expected],
+    predicted: &[Predicted],
+    binding: &CorpusBinding,
+) -> Result<Score, MatcherError> {
+    for e in expected {
+        if !matches!(
+            e.source,
+            "hand" | "adjudicated" | "uncertain" | "weak-github" | "disputed-pending"
+        ) {
+            return Err(MatcherError::UnknownSource(e.source.to_string()));
+        }
+        if !matches!(e.severity, "blocking" | "warning" | "suggestion") {
+            return Err(MatcherError::UnknownSeverity(e.severity.to_string()));
+        }
+    }
+    let mut seen_ids = std::collections::BTreeSet::new();
+    let mut first: Option<&Stamps> = None;
+    for p in predicted {
+        if !matches!(p.severity.as_str(), "blocking" | "warning" | "suggestion") {
+            return Err(MatcherError::UnknownSeverity(p.severity.clone()));
+        }
+        if !seen_ids.insert(p.id.clone()) {
+            return Err(MatcherError::DuplicatePredictedId(p.id.clone()));
+        }
+        let Some(stamps) = &p.stamps else {
+            return Err(MatcherError::MissingStamp);
+        };
+        match first {
+            None => first = Some(stamps),
+            Some(f) if f != stamps => return Err(MatcherError::StampMismatch),
+            Some(_) => {}
+        }
+    }
+    if let Some(f) = first {
+        if f.corpus_hash8 != binding.corpus_hash8 || f.cases_sha256 != binding.cases_sha256 {
+            return Err(MatcherError::StaleBinding);
+        }
+    }
+    Ok(score(expected, predicted))
+}
+
+/// Scoring-side band-pair synthesis over capture rows:
+/// persist iff `final_confidence >= persist_at` or the row
+/// is error-persist; blocking iff `final_confidence >=
+/// blocking_at`. Synthesised rows are never written back.
+fn score_band_pair(expected: &[Expected], captures: &[SweepCaptureRow], pair: BandPair) -> Score {
+    let preds: Vec<Predicted> = captures
+        .iter()
+        .map(|c| {
+            let error_persist = c.recorded_gate_decision == GateDecision::ErrorPersist;
+            let persist = error_persist || c.final_confidence.is_some_and(|f| f >= pair.persist_at);
+            let severity = if c.final_confidence.is_some_and(|f| f >= pair.blocking_at) {
+                "blocking".to_string()
+            } else {
+                c.proposed_severity.clone()
+            };
+            Predicted {
+                id: c.id.clone(),
+                category: c.category.clone(),
+                path: c.path.clone(),
+                line: c.line,
+                symbol: c.symbol.clone(),
+                severity,
+                confidence: u64::from(c.final_confidence.unwrap_or(0)),
+                source_finder: c.source_finder.clone(),
+                gate_decision: if !persist {
+                    GateDecision::Dropped
+                } else if error_persist {
+                    GateDecision::ErrorPersist
+                } else {
+                    GateDecision::Persist
+                },
+                stamps: None,
+                fitted: !error_persist,
+            }
+        })
+        .collect();
+    score(expected, &preds)
+}
+
+/// (tp_blocking, predicted_blocking) counts over the cut
+/// stratum; a zero denominator is suppression, never 0/0
+/// quoted as a rate (sweep-side rendering owns that call).
+fn blocking_precision(score: &Score) -> (usize, usize) {
+    (score.tp_blocking, score.predicted_blocking)
+}
+
+/// (expected_fail, predicted_fail): any headline blocking
+/// expected; any persist blocking prediction.
+fn verdict_row(expected: &[Expected], predicted: &[Predicted]) -> (bool, bool) {
+    let expected_fail = expected.iter().any(|e| {
+        !e.legacy && matches!(e.source, "hand" | "adjudicated") && e.severity == "blocking"
+    });
+    let predicted_fail = predicted
+        .iter()
+        .any(|p| p.gate_decision != GateDecision::Dropped && p.severity == "blocking");
+    (expected_fail, predicted_fail)
 }
 
 fn predicted_blocking(preds: &[Predicted]) -> bool {
@@ -363,6 +638,9 @@ fn rescore_is_deterministic_across_json_round_trip() {
             severity: v["severity"].as_str().expect("sev").to_string(),
             confidence: v["confidence"].as_u64().expect("conf"),
             source_finder: v["source_finder"].as_str().expect("sf").to_string(),
+            gate_decision: GateDecision::Persist,
+            stamps: Some(test_stamps()),
+            fitted: true,
         })
         .collect();
     assert_eq!(
@@ -401,4 +679,408 @@ fn descriptive_bands_header_counts_and_small_cell_suppression() {
         !by_category.contains_key("correctness"),
         "categories under 5 predictions are suppressed"
     );
+}
+
+fn leak_str(s: &str) -> &'static str {
+    Box::leak(s.to_string().into_boxed_str())
+}
+
+fn binding_of(stamps: &Stamps) -> CorpusBinding {
+    CorpusBinding {
+        corpus_hash8: stamps.corpus_hash8.clone(),
+        cases_sha256: stamps.cases_sha256.clone(),
+    }
+}
+
+#[test]
+fn matcher_m1_excluded_match_never_fp_per_source() {
+    for source in ["uncertain", "weak-github", "disputed-pending"] {
+        let mut e = expected("correctness", "src/a.rs", 10);
+        e.source = source;
+        let p = predicted("p1", "correctness", "src/a.rs", 12);
+        let s = score(&[e], &[p]);
+        assert_eq!(
+            (s.tp, s.fp, s.fn_),
+            (0, 0, 0),
+            "excluded {source} never scores"
+        );
+        assert_eq!(s.excluded_match.get(source), Some(&1));
+    }
+}
+
+#[test]
+fn matcher_m2_fn_by_expected_category_and_lane_recall() {
+    let cases = [
+        expected("correctness", "src/a.rs", 10),
+        expected("security", "src/b.rs", 20),
+    ];
+    let wrong = predicted("p1", "performance", "src/zz.rs", 1);
+    let s = score(&cases, &[wrong]);
+    assert_eq!(s.fn_, 2);
+    assert_eq!(s.fn_by_category.get("correctness"), Some(&1));
+    assert_eq!(s.fn_by_category.get("security"), Some(&1));
+    assert_eq!(
+        s.lane_recall
+            .get(&("performance".to_string(), "performance".to_string())),
+        None,
+        "no performance headline, no performance lane row"
+    );
+    assert_eq!(
+        s.lane_recall
+            .get(&("correctness".to_string(), "correctness".to_string())),
+        Some(&(0, 1))
+    );
+    assert_eq!(owning_lane("tests"), "correctness");
+    assert_eq!(owning_lane("other"), "correctness");
+    assert_eq!(owning_lane("api_compat"), "performance");
+    assert_eq!(owning_lane("style"), "performance");
+    assert_eq!(owning_lane("docs"), "performance");
+    assert_eq!(owning_lane("bogus"), "unassigned");
+}
+
+#[test]
+fn matcher_m3_disputed_pending_counts_and_never_fns() {
+    let mut pending = expected("security", "src/b.rs", 5);
+    pending.source = "disputed-pending";
+    let s = score(std::slice::from_ref(&pending), &[]);
+    assert_eq!(s.pending_count, 1);
+    assert_eq!(s.fn_, 0, "unmatched pending is appendix, never FN");
+    let binding = binding_of(&test_stamps());
+    assert!(score_checked(&[pending.clone()], &[], &binding).is_ok());
+    let mut typo = pending;
+    typo.source = "disputed_pending";
+    assert_eq!(
+        score_checked(&[typo], &[], &binding),
+        Err(MatcherError::UnknownSource("disputed_pending".to_string()))
+    );
+}
+
+#[test]
+fn matcher_m4_gate_dropped_invisible_error_persist_scores() {
+    let cases = [
+        expected("correctness", "src/a.rs", 10),
+        expected("security", "src/b.rs", 5),
+    ];
+    let mut dropped = predicted("p1", "correctness", "src/a.rs", 10);
+    dropped.gate_decision = GateDecision::Dropped;
+    let mut err = predicted("p2", "security", "src/b.rs", 5);
+    err.gate_decision = GateDecision::ErrorPersist;
+    err.severity = "warning".to_string();
+    let s = score(&cases, &[dropped, err]);
+    assert_eq!((s.tp, s.fp, s.fn_), (1, 0, 1));
+    assert_eq!(s.severity_misses, 1);
+    assert_eq!(s.fn_by_category.get("correctness"), Some(&1));
+}
+
+#[test]
+fn matcher_m5_blocking_precision_and_verdict_known_answers() {
+    let mut unc = expected("correctness", "src/c.rs", 10);
+    unc.source = "uncertain";
+    let cases = [
+        expected("correctness", "src/a.rs", 10),
+        expected("correctness", "src/b.rs", 10),
+        unc,
+    ];
+    let mut warn_tp = predicted("p4", "correctness", "src/b.rs", 10);
+    warn_tp.severity = "warning".to_string();
+    let preds = [
+        predicted("p1", "correctness", "src/a.rs", 10),
+        predicted("p2", "correctness", "src/zz.rs", 1),
+        predicted("p3", "correctness", "src/c.rs", 10),
+        warn_tp,
+    ];
+    let s = score(&cases, &preds);
+    assert_eq!(
+        blocking_precision(&s),
+        (1, 2),
+        "excluded match in neither term"
+    );
+    assert_eq!(verdict_row(&cases, &preds), (true, true));
+    assert_eq!(blocking_precision(&Score::default()), (0, 0));
+}
+
+#[test]
+fn matcher_score_checked_refusals() {
+    let cases = [expected("correctness", "src/a.rs", 10)];
+    let binding = binding_of(&test_stamps());
+    let good = predicted("p1", "correctness", "src/a.rs", 10);
+    assert!(score_checked(&cases, std::slice::from_ref(&good), &binding).is_ok());
+
+    let mut no_stamp = good.clone();
+    no_stamp.stamps = None;
+    assert_eq!(
+        score_checked(&cases, &[no_stamp], &binding),
+        Err(MatcherError::MissingStamp)
+    );
+
+    let mut other_stamp = good.clone();
+    other_stamp.id = "p2".to_string();
+    other_stamp.stamps = Some(Stamps {
+        verifier_model: "other".to_string(),
+        ..test_stamps()
+    });
+    assert_eq!(
+        score_checked(&cases, &[good.clone(), other_stamp], &binding),
+        Err(MatcherError::StampMismatch)
+    );
+
+    let wrong_binding = CorpusBinding {
+        corpus_hash8: "deadbeef".to_string(),
+        cases_sha256: "0".repeat(64),
+    };
+    assert_eq!(
+        score_checked(&cases, std::slice::from_ref(&good), &wrong_binding),
+        Err(MatcherError::StaleBinding)
+    );
+
+    assert_eq!(
+        score_checked(&cases, &[good.clone(), good], &binding),
+        Err(MatcherError::DuplicatePredictedId("p1".to_string()))
+    );
+
+    let mut bad_sev = predicted("p9", "correctness", "src/a.rs", 10);
+    bad_sev.severity = "critical".to_string();
+    assert_eq!(
+        score_checked(&cases, &[bad_sev], &binding),
+        Err(MatcherError::UnknownSeverity("critical".to_string()))
+    );
+}
+
+#[test]
+fn matcher_band_pair_synthesis_thresholds_and_error_rows() {
+    let cases = [
+        expected("correctness", "src/a.rs", 10),
+        expected("security", "src/b.rs", 5),
+        expected("performance", "src/c.rs", 7),
+    ];
+    let captures = [
+        SweepCaptureRow {
+            id: "c1".to_string(),
+            category: "correctness".to_string(),
+            path: Some("src/a.rs".to_string()),
+            line: Some(10),
+            symbol: None,
+            proposed_severity: "warning".to_string(),
+            final_confidence: Some(80),
+            source_finder: "core".to_string(),
+            recorded_gate_decision: GateDecision::Persist,
+        },
+        SweepCaptureRow {
+            id: "c2".to_string(),
+            category: "security".to_string(),
+            path: Some("src/b.rs".to_string()),
+            line: Some(5),
+            symbol: None,
+            proposed_severity: "blocking".to_string(),
+            final_confidence: None,
+            source_finder: "core".to_string(),
+            recorded_gate_decision: GateDecision::ErrorPersist,
+        },
+        SweepCaptureRow {
+            id: "c3".to_string(),
+            category: "performance".to_string(),
+            path: Some("src/c.rs".to_string()),
+            line: Some(7),
+            symbol: None,
+            proposed_severity: "blocking".to_string(),
+            final_confidence: Some(50),
+            source_finder: "core".to_string(),
+            recorded_gate_decision: GateDecision::Persist,
+        },
+    ];
+    // persist_at 70 / blocking_at 70: c1 persists blocking
+    // (synthesised), c2 persists at proposed blocking, c3
+    // (50) is dropped-side: FN, never FP.
+    let s = score_band_pair(
+        &cases,
+        &captures,
+        BandPair {
+            persist_at: 70,
+            blocking_at: 70,
+        },
+    );
+    assert_eq!((s.tp, s.fp, s.fn_), (2, 0, 1));
+    assert_eq!(s.tp_blocking, 2);
+    assert_eq!(s.fn_by_category.get("performance"), Some(&1));
+}
+
+#[test]
+fn matcher_parity_fixtures() {
+    let path = format!(
+        "{}/tests/eval/matcher_fixtures.json",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    let raw = std::fs::read_to_string(&path).expect("read matcher fixtures");
+    let doc: serde_json::Value = serde_json::from_str(&raw).expect("parse fixtures");
+    for entry in doc["entries"].as_array().expect("entries") {
+        let name = entry["name"].as_str().expect("name");
+        let cases: Vec<Expected> = entry["expected"]
+            .as_array()
+            .expect("expected array")
+            .iter()
+            .map(|e| Expected {
+                category: leak_str(e["category"].as_str().expect("category")),
+                path: e["path"].as_str().map(leak_str),
+                line: e["line"].as_i64(),
+                symbol: e["symbol"].as_str().map(leak_str),
+                severity: leak_str(e["severity"].as_str().expect("severity")),
+                source: leak_str(e["source"].as_str().expect("source")),
+                legacy: e["legacy"].as_bool().expect("legacy"),
+            })
+            .collect();
+        let preds: Vec<Predicted> = entry["predicted"]
+            .as_array()
+            .expect("predicted array")
+            .iter()
+            .map(|p| Predicted {
+                id: p["id"].as_str().expect("id").to_string(),
+                category: p["category"].as_str().expect("category").to_string(),
+                path: p["path"].as_str().map(str::to_string),
+                line: p["line"].as_i64(),
+                symbol: p["symbol"].as_str().map(str::to_string),
+                severity: p["severity"].as_str().expect("severity").to_string(),
+                confidence: p["confidence"].as_u64().expect("confidence"),
+                source_finder: p["source_finder"]
+                    .as_str()
+                    .expect("source_finder")
+                    .to_string(),
+                gate_decision: match p["gate_decision"].as_str().expect("gate_decision") {
+                    "persist" => GateDecision::Persist,
+                    "dropped" => GateDecision::Dropped,
+                    "error-persist" => GateDecision::ErrorPersist,
+                    other => panic!("unknown gate_decision {other}"),
+                },
+                stamps: if p["stamps"].is_null() {
+                    None
+                } else {
+                    Some(Stamps {
+                        verifier_model: p["stamps"]["verifier_model"]
+                            .as_str()
+                            .expect("verifier_model")
+                            .to_string(),
+                        rubric_version: p["stamps"]["rubric_version"]
+                            .as_u64()
+                            .expect("rubric_version")
+                            as u32,
+                        band_pair: p["stamps"]["band_pair"]
+                            .as_str()
+                            .expect("band_pair")
+                            .to_string(),
+                        corpus_hash8: p["stamps"]["corpus_hash8"]
+                            .as_str()
+                            .expect("corpus_hash8")
+                            .to_string(),
+                        cases_sha256: p["stamps"]["cases_sha256"]
+                            .as_str()
+                            .expect("cases_sha256")
+                            .to_string(),
+                    })
+                },
+                fitted: true,
+            })
+            .collect();
+        let expect = &entry["expect"];
+        if let Some(error_name) = expect["error"].as_str() {
+            let b = &entry["binding"];
+            let binding = CorpusBinding {
+                corpus_hash8: b["corpus_hash8"]
+                    .as_str()
+                    .expect("binding hash8")
+                    .to_string(),
+                cases_sha256: b["cases_sha256"].as_str().expect("binding sha").to_string(),
+            };
+            let err = score_checked(&cases, &preds, &binding).expect_err("refusal expected");
+            let got = match err {
+                MatcherError::StampMismatch => "StampMismatch",
+                MatcherError::MissingStamp => "MissingStamp",
+                MatcherError::StaleBinding => "StaleBinding",
+                MatcherError::UnknownSeverity(_) => "UnknownSeverity",
+                MatcherError::UnknownSource(_) => "UnknownSource",
+                MatcherError::DuplicatePredictedId(_) => "DuplicatePredictedId",
+            };
+            assert_eq!(got, error_name, "fixture {name}");
+            continue;
+        }
+        let s = score(&cases, &preds);
+        let num = |key: &str| expect[key].as_u64().expect("expect count") as usize;
+        assert_eq!(s.tp, num("tp"), "fixture {name} tp");
+        assert_eq!(s.fp, num("fp"), "fixture {name} fp");
+        assert_eq!(s.fn_, num("fn_"), "fixture {name} fn");
+        assert_eq!(
+            s.severity_misses,
+            num("severity_misses"),
+            "fixture {name} severity_misses"
+        );
+        assert_eq!(
+            s.legacy_excluded,
+            num("legacy_excluded"),
+            "fixture {name} legacy"
+        );
+        assert_eq!(
+            s.appendix_uncertain,
+            num("appendix_uncertain"),
+            "fixture {name} appendix"
+        );
+        assert_eq!(
+            s.pending_count,
+            num("pending_count"),
+            "fixture {name} pending"
+        );
+        assert_eq!(
+            s.tp_blocking,
+            num("tp_blocking"),
+            "fixture {name} tp_blocking"
+        );
+        assert_eq!(
+            s.predicted_blocking,
+            num("predicted_blocking"),
+            "fixture {name} predicted_blocking"
+        );
+        let fn_by: BTreeMap<String, usize> = expect["fn_by_category"]
+            .as_object()
+            .expect("fn_by_category")
+            .iter()
+            .map(|(k, v)| (k.clone(), v.as_u64().expect("fn count") as usize))
+            .collect();
+        assert_eq!(s.fn_by_category, fn_by, "fixture {name} fn_by_category");
+        let excl: BTreeMap<&str, usize> = expect["excluded_match"]
+            .as_object()
+            .expect("excluded_match")
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_u64().expect("excl count") as usize))
+            .collect();
+        let got_excl: BTreeMap<&str, usize> =
+            s.excluded_match.iter().map(|(k, v)| (*k, *v)).collect();
+        assert_eq!(got_excl, excl, "fixture {name} excluded_match");
+        let lane_got: Vec<(String, String, usize, usize)> = s
+            .lane_recall
+            .iter()
+            .map(|((lane, cat), &(tp, total))| (lane.clone(), cat.clone(), tp, total))
+            .collect();
+        let lane_expect: Vec<(String, String, usize, usize)> = expect["lane_recall"]
+            .as_array()
+            .expect("lane_recall")
+            .iter()
+            .map(|r| {
+                (
+                    r[0].as_str().expect("lane").to_string(),
+                    r[1].as_str().expect("category").to_string(),
+                    r[2].as_u64().expect("tp") as usize,
+                    r[3].as_u64().expect("total") as usize,
+                )
+            })
+            .collect();
+        let mut lane_sorted = lane_expect;
+        lane_sorted.sort();
+        assert_eq!(lane_got, lane_sorted, "fixture {name} lane_recall");
+        // Uniform-stamp entries also pass the checked boundary.
+        if let Some(first) = preds.first().and_then(|p| p.stamps.as_ref()) {
+            let binding = binding_of(first);
+            assert_eq!(
+                score_checked(&cases, &preds, &binding).expect("checked ok"),
+                s,
+                "fixture {name} checked parity"
+            );
+        }
+    }
 }
