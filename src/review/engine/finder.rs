@@ -16,7 +16,8 @@ use std::time::Instant;
 use serde::Deserialize;
 use tokio_util::sync::CancellationToken;
 
-use super::dedupe::{severity_rank, MAX_FINDINGS_PER_RUN};
+use super::dedupe::severity_rank;
+use super::lanes::{LaneDef, MAX_FINDINGS_PER_LANE};
 use super::prep::PrepBundle;
 use super::static_analysis::redact_all_credential_patterns;
 use super::synth::truncate_bytes;
@@ -56,6 +57,10 @@ pub const DROP_INVALID: &str = "invalid_candidate";
 pub const DROP_UNRESOLVED: &str = "unresolved_evidence";
 pub const DROP_VOICE: &str = "voice_rejected";
 pub const DROP_OVER_CAP: &str = "over_cap";
+/// Candidate whose category belongs to a different lane:
+/// dropped daemon-side before stage-2 caps, voice, and
+/// mirror resolution (Phase 2.2 partition enforcement).
+pub const DROP_OFF_LANE: &str = "off_lane_category";
 
 /// One dropped candidate, counted by reason. `count` is 1
 /// for individually labelled drops; the bounded-enumeration
@@ -409,10 +414,14 @@ pub fn build_messages(
     prep: &PrepBundle,
     secret: Option<&str>,
     instruction: Option<&str>,
+    lane: &LaneDef,
 ) -> Vec<ChatMessage> {
-    // Trusted zone order (spec): core pack, operator
-    // instruction (fence-escaped), schema section last.
+    // Trusted zone order (spec): core pack, lane focus,
+    // operator instruction (fence-escaped), schema section
+    // last. The untrusted zone below is identical for every
+    // lane over the same prep.
     let mut system = CORE_PACK.finder_markdown.to_string();
+    system.push_str(&format!("\n\n## Lane focus\n{}", lane.focus_markdown));
     if let Some(instruction) = instruction.filter(|i| !i.trim().is_empty()) {
         let escaped = crate::worker::prompt::sanitise_fences(&truncate_bytes(
             instruction.trim(),
@@ -645,6 +654,7 @@ pub(crate) async fn resolve_candidates(
     changed_paths: &HashSet<String>,
     cancel: Option<&CancellationToken>,
     deadline: Option<Instant>,
+    lane: &LaneDef,
 ) -> CaduceusResult<(Vec<CandidateCapture>, Vec<CapturedDrop>)> {
     let mut captures: Vec<CandidateCapture> = Vec::new();
     let mut drops: Vec<CapturedDrop> = Vec::new();
@@ -685,6 +695,18 @@ pub(crate) async fn resolve_candidates(
             // them into the same counted drop by continuing the
             // loop cheaply (no mirror reads past the deadline).
             let _ = idx;
+            continue;
+        }
+        // Partition drop first (Phase 2.2): an off-lane
+        // candidate dies here — before stage-2 caps, voice,
+        // and any mirror reads — never downgraded-persisted.
+        // The presort over-cap drain above still ran first.
+        if !lane.categories.contains(&cand.category) {
+            drops.push(CapturedDrop {
+                count: 1,
+                reason: DROP_OFF_LANE,
+                label: drop_label(&cand.title),
+            });
             continue;
         }
         let label = drop_label(&cand.title);
@@ -847,7 +869,7 @@ pub(crate) async fn resolve_candidates(
                 evidence: vec![evidence],
                 repro,
                 remediation,
-                source_finder: "core".to_string(),
+                source_finder: lane.id.to_string(),
                 verifier: None,
                 legacy: false,
                 finder_confidence: Some(cand.confidence),
@@ -868,8 +890,8 @@ pub(crate) async fn resolve_candidates(
             .then(b.finding.confidence.cmp(&a.finding.confidence))
             .then(a.finding.title.cmp(&b.finding.title))
     });
-    if captures.len() > MAX_FINDINGS_PER_RUN {
-        for extra in captures.drain(MAX_FINDINGS_PER_RUN..) {
+    if captures.len() > MAX_FINDINGS_PER_LANE {
+        for extra in captures.drain(MAX_FINDINGS_PER_LANE..) {
             drops.push(CapturedDrop {
                 count: 1,
                 reason: DROP_OVER_CAP,
@@ -889,11 +911,13 @@ pub async fn run_finder_single<C: ChatClient>(
     prep: &PrepBundle,
     tools: &RepoTools,
     inputs: &FinderInputs<'_>,
+    lane: &LaneDef,
 ) -> CaduceusResult<FinderOutcome> {
     let mut messages = build_messages(
         prep,
         inputs.secret.as_deref(),
         inputs.instruction.as_deref(),
+        lane,
     );
     let changed_paths: HashSet<String> =
         prep.changed_files.iter().map(|f| f.path.clone()).collect();
@@ -924,6 +948,7 @@ pub async fn run_finder_single<C: ChatClient>(
                     &changed_paths,
                     inputs.cancel.as_ref(),
                     inputs.deadline,
+                    lane,
                 )
                 .await?;
                 let mut all_drops = parsed.drops;

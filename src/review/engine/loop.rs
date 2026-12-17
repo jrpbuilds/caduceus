@@ -27,6 +27,7 @@ use serde_json::Value;
 use super::finder::{
     build_messages, parse_candidates, resolve_candidates, FinderInputs, FinderOutcome,
 };
+use super::lanes::LaneDef;
 use super::prep::PrepBundle;
 use super::synth::truncate_bytes;
 use super::tools::{RepoTools, ToolResult};
@@ -174,11 +175,13 @@ pub async fn run_finder_loop<C: ChatClient>(
     tools: &RepoTools,
     inputs: &FinderInputs<'_>,
     budgets: LoopBudgets,
+    lane: &LaneDef,
 ) -> CaduceusResult<FinderOutcome> {
     let mut messages = build_messages(
         prep,
         inputs.secret.as_deref(),
         inputs.instruction.as_deref(),
+        lane,
     );
     let changed_paths: HashSet<String> =
         prep.changed_files.iter().map(|f| f.path.clone()).collect();
@@ -223,6 +226,7 @@ pub async fn run_finder_loop<C: ChatClient>(
                         &changed_paths,
                         inputs.cancel.as_ref(),
                         budgets.deadline,
+                        lane,
                     )
                     .await?;
                     let mut all_drops = parsed.drops;
@@ -386,6 +390,7 @@ pub async fn run_finder_loop<C: ChatClient>(
                 &changed_paths,
                 inputs.cancel.as_ref(),
                 budgets.deadline,
+                lane,
             )
             .await?;
             let mut all_drops = parsed.drops;
