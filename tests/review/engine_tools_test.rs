@@ -438,9 +438,9 @@ async fn read_lines_rejects_secret_and_bad_ranges() {
 /// typed leg that rejected the read (never message text),
 /// and `BlobError` retains its payload at this layer only —
 /// the closed `span_read_failure` tag is all capture ever
-/// sees. The direct-secret name maps through the
-/// `validate_path` leg (`InvalidPath`); the renamed-secret
-/// leg is pinned in the renamed-source test above.
+/// sees. The direct-secret name is pinned to the
+/// `validate_path` leg (`InvalidPath`) below; the
+/// renamed-secret leg is pinned in the renamed-source test above.
 #[tokio::test]
 async fn read_lines_classifies_failures_by_leg() {
     let root = tempdir("tools-readlines-legs");
@@ -453,6 +453,19 @@ async fn read_lines_classifies_failures_by_leg() {
     assert!(matches!(invalid_path, ReadLinesError::InvalidPath));
     assert_eq!(
         invalid_path.span_read_failure(),
+        SpanReadFailure::InvalidPath
+    );
+
+    let direct_env_denial = tools
+        .read_lines(".env", 1, 1)
+        .await
+        .expect_err("direct secret must deny");
+    assert!(
+        matches!(direct_env_denial, ReadLinesError::InvalidPath),
+        "direct-secret leg classified InvalidPath: {direct_env_denial:?}"
+    );
+    assert_eq!(
+        direct_env_denial.span_read_failure(),
         SpanReadFailure::InvalidPath
     );
 
