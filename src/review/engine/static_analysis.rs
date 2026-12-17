@@ -103,20 +103,21 @@ const RULES: &[RuleDef] = &[
 ];
 
 /// Tier of a static-lane finding, derived from its
-/// `source_finder` rule id at capture/dedupe wrap. Tier A
-/// names only the merge-conflict-marker and private-key-block
-/// rules (D-S1b F2 catalogue, R3-confirmed); any other
-/// `static:*` id reads Tier B — fail-safe, so an uncatalogued
-/// rule cannot silently win representative over a verified
-/// LLM row. A future Tier-A rule must extend this match in
-/// the same commit (review check; the compiler cannot force
-/// it). Non-static rows are `None`.
+/// `source_finder` rule id at capture/dedupe wrap. The tier
+/// is read from the rule's own `RULES` entry, so the Tier-A
+/// catalogue (D-S1b F2, R3-confirmed) cannot drift from the
+/// table the scan itself enforces. Any other `static:*` id
+/// reads Tier B — fail-safe, so an uncatalogued rule cannot
+/// silently win representative over a verified LLM row.
+/// Non-static rows are `None`.
 pub(crate) fn static_tier_for(source_finder: &str) -> Option<Tier> {
-    match source_finder.strip_prefix("static:") {
-        Some("core/merge-conflict-marker" | "core/private-key-block") => Some(Tier::A),
-        Some(_) => Some(Tier::B),
-        None => None,
-    }
+    let id = source_finder.strip_prefix("static:")?;
+    Some(
+        RULES
+            .iter()
+            .find(|def| def.id == id)
+            .map_or(Tier::B, |def| def.tier),
+    )
 }
 
 struct CompiledRule {
@@ -411,8 +412,13 @@ pub fn run_static(bundle: &PrepBundle) -> StaticReport {
                 }
                 // Path-class guard (D7-7/W2-A5): merge-conflict
                 // markers in guarded paths downgrade to
-                // Warning; the PEM rule is never guarded.
-                if rule.def.id == "core/merge-conflict-marker" && is_guarded_marker_path(&file.path)
+                // Warning; the PEM rule is never guarded. The
+                // rank gate keeps the guard monotone — it only
+                // ever lowers severity, never raises a lower
+                // base severity to Warning.
+                if rule.def.id == "core/merge-conflict-marker"
+                    && is_guarded_marker_path(&file.path)
+                    && severity_rank(severity) < severity_rank(Severity::Warning)
                 {
                     severity = Severity::Warning;
                 }
