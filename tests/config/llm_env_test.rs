@@ -393,6 +393,18 @@ fn require_verifier_model_rider_gates_the_resolved_value() {
         "rider error must name llm.verifier_model"
     );
 
+    let malformed_base = LlmConfig {
+        model: Some("bad model".to_string()),
+        ..LlmConfig::default()
+    };
+    let err = malformed_base
+        .require_verifier_model()
+        .expect_err("malformed base fallback must fail");
+    assert!(
+        format!("{err}").contains("llm.model"),
+        "fallback rider error must name llm.model"
+    );
+
     let fallback = LlmConfig {
         model: Some("gpt-5".to_string()),
         ..LlmConfig::default()

@@ -494,9 +494,10 @@ trunk-based into `main` (R01); legacy OCI review path stays behind
   engine entry, `CADUCEUS_LLM_BASE_URL` with no silent default (B10),
   `CADUCEUS_LLM_API_KEY`, optional `CADUCEUS_LLM_MODEL_VERIFIER`.
   A *present* model/verifier value is shape-checked at load (#528):
-  values containing whitespace or control characters, or longer
-  than 256 characters, fail the load naming the field; unset or
-  blank stays legal at load and is enforced at engine entry.
+  interior whitespace or control characters (values are trimmed
+  first), or a length over 256 characters, fail the load naming
+  the field; unset or blank stays legal at load and is enforced
+  at engine entry.
   Ladder is per-process; FAIL-DROP blindness accepted for Phase 1 (B4).
 - Matcher shipped test-side (`tests/review/engine_eval_test.rs`) with
   defects fixed by §2.4 below (never reproduced verbatim); corpus home
