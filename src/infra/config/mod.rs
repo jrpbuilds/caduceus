@@ -1630,8 +1630,26 @@ impl Config {
     /// shell out from this constructor; the token resolves at client
     /// build via [`Config::resolve_github_token`] (env chain + `gh`
     /// fallback, unchanged).
+    ///
+    /// Path handling mirrors the canonical explicit branch
+    /// (`load_raw_from_candidates`): leading-tilde expansion, a
+    /// hard `is_file` error naming the missing file, and the
+    /// parse-error wrap.
     pub fn load_from_captured(path: &Path, env: &RawEnv) -> CaduceusResult<Self> {
-        let raw = load_raw_from(path)?;
+        let expanded = expand_leading_tilde(path.to_path_buf());
+        if !expanded.is_file() {
+            return Err(CaduceusError::Config(format!(
+                "$CADUCEUS_CONFIG points at {} but the file is missing",
+                expanded.display()
+            )));
+        }
+        let raw = load_raw_from(&expanded).map_err(|err| match err {
+            CaduceusError::Yaml(yaml_err) => CaduceusError::Config(format!(
+                "failed to parse {}: {yaml_err}",
+                expanded.display()
+            )),
+            other => other,
+        })?;
         let mut config = Config::from_raw(
             raw,
             &LoadContext {
@@ -1644,6 +1662,23 @@ impl Config {
             apply_dry_run_env(&mut config, value)?;
         }
         Ok(config)
+    }
+
+    /// CLI load seam (#547): capture the process environment
+    /// once, then resolve the explicit `$CADUCEUS_CONFIG` file
+    /// when set (with the captured env, so env-only LLM config
+    /// survives instead of silently blanking) or fall through
+    /// to the canonical [`Config::load`] chain otherwise. All
+    /// CLI config load sites go through here so the wiring is
+    /// grep-visible in one place.
+    pub fn load_for_cli() -> CaduceusResult<Self> {
+        match std::env::var_os("CADUCEUS_CONFIG") {
+            Some(path) => {
+                let env = RawEnv::from_process_env();
+                Self::load_from_captured(Path::new(&path), &env)
+            }
+            None => Self::load(),
+        }
     }
 
     /// Test-only entry point. Loads a standalone config from *path*

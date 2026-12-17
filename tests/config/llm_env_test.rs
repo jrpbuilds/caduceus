@@ -512,3 +512,62 @@ fn canonical_load_populates_llm_env() {
         },
     );
 }
+
+#[test]
+fn load_for_cli_populates_llm_from_explicit_env_path() {
+    // #554 Barkley W1: the single CLI seam resolves the
+    // explicit $CADUCEUS_CONFIG file together with the process
+    // env — the wiring every CLI load site now goes through.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = minimal_config(dir.path());
+    let path_str = path.to_string_lossy().into_owned();
+    temp_env::with_vars(
+        [
+            ("CADUCEUS_CONFIG", Some(path_str.as_str())),
+            ("CADUCEUS_LLM_MODEL", Some("test-model")),
+            ("CADUCEUS_LLM_API_KEY", Some("sk-p7")),
+            ("CADUCEUS_DRY_RUN", Some("true")),
+        ],
+        || {
+            let cfg = Config::load_for_cli().expect("CLI seam load must succeed");
+            assert_eq!(cfg.llm.model.as_deref(), Some("test-model"));
+            assert_eq!(cfg.llm.api_key.as_deref(), Some("sk-p7"));
+            assert!(cfg.dry_run, "dry-run must come from the process env");
+        },
+    );
+}
+
+#[test]
+fn captured_load_expands_tilde_and_rejects_missing_file() {
+    // #554 Barkley W2: load_from_captured mirrors the canonical
+    // explicit branch — leading-tilde expansion and a hard
+    // is_file error naming the missing path.
+    let home = tempfile::tempdir().expect("tempdir");
+    let path = minimal_config(home.path());
+    assert!(path.ends_with("config.yaml"));
+    let home_str = home.path().to_string_lossy().into_owned();
+    temp_env::with_var("HOME", Some(home_str.as_str()), || {
+        let env = RawEnv {
+            caduceus_llm_model: Some("tilde-model".to_string()),
+            ..RawEnv::default()
+        };
+        let cfg = Config::load_from_captured(std::path::Path::new("~/config.yaml"), &env)
+            .expect("tilde-expanded captured load must succeed");
+        assert_eq!(cfg.llm.model.as_deref(), Some("tilde-model"));
+    });
+
+    let err = Config::load_from_captured(
+        std::path::Path::new("/definitely/missing/x.yaml"),
+        &RawEnv::default(),
+    )
+    .expect_err("missing explicit file must fail");
+    let text = format!("{err}");
+    assert!(
+        text.contains("points at"),
+        "missing error must name the path"
+    );
+    assert!(
+        text.contains("missing"),
+        "missing error must say the file is missing"
+    );
+}
