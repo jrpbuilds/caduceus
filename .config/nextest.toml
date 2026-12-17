@@ -12,23 +12,60 @@
 # on the command line, so the canary remains runnable ad hoc:
 #   cargo nextest run -E 'test(release_binary_canary)'
 #
-# The override profile below preserves today's effective CI behavior for
-# the five hermes_lifecycle tests. As of #205 those tests carry
-# #[ignore = "env: requires hermes binary ..."], so libtest and nextest
-# skip them by default in every profile; preflight_or_skip() remains as
-# a defense-in-depth guard for explicit --ignored / --run-ignored runs
-# on hosts without hermes. The override table is kept (issues #203/#206)
-# as the natural place to add per-test settings (priority, test-group,
-# etc.). It keeps filter + platform only — no per-test slow-timeout —
-# so the default 120s applies.
+# The first override below covers the seven ignored
+# hermes_lifecycle scenarios that pay `plugins enable`
+# (AC-03/04/06/07/08/09/10). As of #205 those tests carry
+# #[ignore = "env: requires hermes binary ..."], so libtest
+# and nextest skip them by default in every profile;
+# preflight_or_skip() remains as a defense-in-depth guard
+# for explicit --ignored / --run-ignored runs on hosts
+# without hermes. Because enable carries a 180s inner bound
+# (issue #568), the override sets a 360s per-test
+# slow-timeout so nextest does not kill before the in-test
+# bound fires. AC-01/AC-05 and the release canary have
+# their own overrides below.
 
 [profile.default]
 slow-timeout = "120s"
 default-filter = "not test(/release_binary_canary/)"
 
 [[profile.default.overrides]]
-filter = "test(test_ac04_cron_install_happy) or test(test_ac06_doctor_and_status) or test(test_ac07_gateway_prerequisite) or test(test_ac08_update_preserves_state) or test(test_ac10_uninstall_preserves_user_state)"
+filter = "test(test_ac03_setup_idempotent) or test(test_ac04_cron_install_happy) or test(test_ac06_doctor_and_status) or test(test_ac07_gateway_prerequisite) or test(test_ac08_update_preserves_state) or test(test_ac09_cron_remove_idempotent) or test(test_ac10_uninstall_preserves_user_state)"
 platform = "x86_64-unknown-linux-gnu"
+# These ignored scenarios also pay `plugins enable` (180s inner
+# bound, issue #568); keep nextest's cap above it so a legitimate
+# slow enable fails with the in-test panic, not a generic kill.
+slow-timeout = "360s"
+
+# Issue #568: AC-01/AC-05 each pay a full `hermes plugins enable`
+# (dependency resolve+install, measured 42-63s isolated and
+# >90s under full-suite load pre-fix). The two tests are
+# serialized against each other to remove inter-test contention
+# between the two CPU/IO-heavy enables, and get a 360s
+# slow-timeout — above the worst-case chain (enable 180s inner
+# bound + list/cron 60s bounds) so the in-test bounds, not
+# nextest, remain the failure signal.
+[test-groups]
+hermes-lifecycle-serial = { max-threads = 1 }
+
+[[profile.default.overrides]]
+filter = "test(test_ac01_plugin_install) or test(test_ac05_cron_install_no_setup)"
+platform = "x86_64-unknown-linux-gnu"
+slow-timeout = "360s"
+test-group = "hermes-lifecycle-serial"
+
+# The release canary runs only under the nightly profile
+# (excluded by default-filter above) and also pays
+# `plugins enable` (180s inner bound, issue #568/#577).
+# Give it the same 360s slow-timeout — nightly inherits
+# the 120s default otherwise, clipping the inner bound —
+# and serialize it with the lifecycle enables so the heavy
+# installs never contend on the weekly run.
+[[profile.default.overrides]]
+filter = "test(/release_binary_canary/)"
+platform = "x86_64-unknown-linux-gnu"
+slow-timeout = "360s"
+test-group = "hermes-lifecycle-serial"
 
 # Weekly profile used by the schedule trigger in ci.yml (issue #205).
 # Profiles inherit from `default` unless `inherits` says otherwise, so

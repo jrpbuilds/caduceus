@@ -91,9 +91,18 @@ const HERMES_CMD_TIMEOUT: Duration = Duration::from_secs(60);
 /// cache. 240s gives a wide margin.
 const HERMES_SETUP_TIMEOUT: Duration = Duration::from_secs(240);
 
-/// Timeout for `hermes plugins enable`. A quiet run is quick; a loaded
-/// host has been seen to take just over 30s, so the bound sits above that.
-const HERMES_ENABLE_TIMEOUT: Duration = Duration::from_secs(90);
+/// Timeout for `hermes plugins enable` (issue #568 measurements,
+/// 2026-12-17): isolated enable measured 42-63s (per-home cold
+/// dependency install; hermes' pm layer overrides ambient
+/// `UV_CACHE_DIR` back to the per-home cache — scratch-home
+/// experiment: marker cache dir stayed empty while the per-home
+/// `cache/uv` gained 1.3G), and exceeded 90s under full-suite
+/// load on the #566/#573 gates. The bound also sits above
+/// hermes' own `_INSTALLER_PASS_WAIT` (120s), so enable cannot
+/// be killed here before hermes' internal default-install wait
+/// expires; the nextest overrides (360s) sit above the whole
+/// test chain so nextest does not kill first.
+const HERMES_ENABLE_TIMEOUT: Duration = Duration::from_secs(180);
 
 // ---------------------------------------------------------------------------
 // Harness: find the real `hermes` binary on PATH.
@@ -223,6 +232,23 @@ fn run_hermes(
 ) -> (i32, String, String) {
     let mut child = Command::new(hermes)
         .env("HERMES_HOME", home)
+        // Hermetic runs must not pay hermes' default-plugin
+        // lazy-install pass (issue #568): every fresh
+        // HERMES_HOME otherwise fetches the plugin catalog and
+        // installs four default plugins over the network
+        // (~22s of installs plus repeated discovery, measured
+        // in logs/default-plugins.log) before the caduceus
+        // command itself runs — and `plugins enable` waits on
+        // it (up to hermes' own 120s pass wait). These tests
+        // exercise only the caduceus plugin; disabling lazy
+        // installs changes no caduceus behaviour (verified:
+        // enable/list/cron-install outputs and exit codes
+        // unchanged). No shared `UV_CACHE_DIR` is set: hermes'
+        // pm layer overrides it back to the per-home cache
+        // (scratch-home experiment, 2026-12-17: a fresh marker
+        // cache dir stayed empty while the per-home `cache/uv`
+        // gained 1.3G), so the env var would be dead weight.
+        .env("HERMES_DISABLE_LAZY_INSTALLS", "1")
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -555,9 +581,10 @@ fn test_ac05_cron_install_no_setup() {
         return;
     };
     let (_home_dir, home) = hermetic_home("ac05");
-    if !full_bootstrap(&hermes, &home) {
-        return;
-    }
+    assert!(
+        full_bootstrap(&hermes, &home),
+        "AC-05: bootstrap+enable must succeed before cron-install"
+    );
 
     // Cron-install WITHOUT prior setup — the plugin must produce a
     // structured error message referencing the missing binary/setup.

@@ -183,6 +183,10 @@ fn run_hermes(
     run_with_timeout(
         Command::new(hermes)
             .env("HERMES_HOME", home)
+            // Same hermetic opt-out as hermes_lifecycle (#568/#577):
+            // skip hermes' default-plugin lazy-install network pass
+            // in fresh homes; caduceus behaviour is unchanged.
+            .env("HERMES_DISABLE_LAZY_INSTALLS", "1")
             .args(args)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -220,11 +224,15 @@ fn bootstrap_plugin(home: &Path) {
 }
 
 fn enable_plugin(hermes: &Path, home: &Path) -> i32 {
+    // Parity with hermes_lifecycle (#568/#577): enable pays a
+    // per-home dependency resolve+install (measured 42-63s
+    // isolated, >90s loaded); 30s was below hermes' own 120s
+    // default-install pass wait even before that cost.
     run_hermes(
         hermes,
         home,
         &["plugins", "enable", "caduceus", "--allow-tool-override"],
-        Duration::from_secs(30),
+        Duration::from_secs(180),
     )
     .0
 }
