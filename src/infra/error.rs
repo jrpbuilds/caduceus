@@ -844,6 +844,17 @@ impl CaduceusError {
             _ => ExitCode::from(1),
         }
     }
+
+    /// Innermost source error: recurses through `NoPublish`
+    /// wrappers so typed variant extractions (e.g. a
+    /// `RateLimited` reset observation) see the failure the
+    /// engine actually hit, not the publication refusal.
+    pub fn source_error(&self) -> &Self {
+        match self {
+            CaduceusError::NoPublish { source, .. } => source.source_error(),
+            other => other,
+        }
+    }
 }
 
 /// Errors produced by the public-voice validator. Kept

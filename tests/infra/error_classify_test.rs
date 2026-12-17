@@ -255,3 +255,43 @@ fn no_publish_display_is_static() {
         "Display omits the source text"
     );
 }
+
+/// Caduceus auto-review gen-1 follow-up: `source_error` recurses through
+/// NoPublish wrappers (and through nested wrappers) so typed
+/// extractions like a RateLimited reset observation see the
+/// engine failure, not the publication refusal.
+#[test]
+fn no_publish_source_error_recurses_to_innermost() {
+    let err = CaduceusError::NoPublish {
+        capture: None,
+        source: Box::new(CaduceusError::NoPublish {
+            capture: None,
+            source: Box::new(CaduceusError::RateLimited {
+                reset_at: 42,
+                remaining: 7,
+                limit: Some(100),
+            }),
+        }),
+    };
+    match err.source_error() {
+        CaduceusError::RateLimited {
+            reset_at,
+            remaining,
+            limit,
+        } => {
+            assert_eq!(*reset_at, 42);
+            assert_eq!(*remaining, 7);
+            assert_eq!(*limit, Some(100));
+        }
+        other => panic!("expected innermost RateLimited, got {other:?}"),
+    }
+    let bare = CaduceusError::RateLimited {
+        reset_at: 1,
+        remaining: 0,
+        limit: None,
+    };
+    assert!(matches!(
+        bare.source_error(),
+        CaduceusError::RateLimited { reset_at: 1, .. }
+    ));
+}

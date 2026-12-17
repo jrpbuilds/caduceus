@@ -335,7 +335,7 @@ pub(crate) fn finish_tick_outcome(
     // observation here exactly as `finish_tick_failure` does — the
     // behavior change is strictly "observation now persisted instead
     // of dropped".
-    let rate_limit_info: Option<RateLimitInfo> = match last_error {
+    let rate_limit_info: Option<RateLimitInfo> = match last_error.map(CaduceusError::source_error) {
         Some(CaduceusError::RateLimited {
             reset_at,
             remaining,
@@ -404,22 +404,23 @@ pub(crate) fn finish_tick_failure(
     // we extract the observation from the last error here
     // when the failure class is `RateLimit` so the gate
     // can record it via `record_tick_finished`.
-    let rate_limit_info: Option<RateLimitInfo> = match (class, last_error) {
-        (
-            FailureClass::RateLimit { .. },
-            Some(CaduceusError::RateLimited {
-                reset_at,
-                remaining,
-                limit,
+    let rate_limit_info: Option<RateLimitInfo> =
+        match (class, last_error.map(CaduceusError::source_error)) {
+            (
+                FailureClass::RateLimit { .. },
+                Some(CaduceusError::RateLimited {
+                    reset_at,
+                    remaining,
+                    limit,
+                }),
+            ) => Some(RateLimitInfo {
+                remaining: *remaining,
+                limit: *limit,
+                observed_at: now,
+                reset_at_unix: now.timestamp().saturating_add(*reset_at as i64),
             }),
-        ) => Some(RateLimitInfo {
-            remaining: *remaining,
-            limit: *limit,
-            observed_at: now,
-            reset_at_unix: now.timestamp().saturating_add(*reset_at as i64),
-        }),
-        _ => None,
-    };
+            _ => None,
+        };
     gate.record_tick_finished(
         now,
         outcome,
