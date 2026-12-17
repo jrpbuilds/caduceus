@@ -2136,3 +2136,72 @@ fn span_read_wire_shape_is_externally_tagged_snake_case() {
         );
     }
 }
+
+/// #542 pin 10 (production constructors) · The success and
+/// sent-error constructors record `Some(High)`; the budget
+/// constructor records `None`. Effort never gates a send:
+/// counts are exactly what the deadline/decode path dictates.
+#[tokio::test]
+async fn effort_records_from_production_constructors() {
+    let root = tempdir("verifier");
+    let h = harness(&root).await;
+    let prep = prep_for(&h).await;
+
+    let client = FakeClient::new(vec![valid_reply()]);
+    let finding = rep();
+    let result = verify_cluster(
+        &client,
+        "fake-model",
+        &finding,
+        &prep,
+        &h.tools,
+        &inputs(&h.cfg, None),
+    )
+    .await
+    .expect("verify_cluster succeeds");
+    assert_eq!(
+        result.effort,
+        Some(ReasoningEffort::High),
+        "success constructor records the sent effort"
+    );
+    assert_eq!(result.sends, 1, "effort does not change send counts");
+
+    let client = FakeClient::new(vec![Err(CaduceusError::LlmApi {
+        status: 503,
+        message: "scripted transient".to_string(),
+    })]);
+    let finding = rep();
+    let result = verify_cluster(
+        &client,
+        "fake-model",
+        &finding,
+        &prep,
+        &h.tools,
+        &inputs(&h.cfg, None),
+    )
+    .await
+    .expect("transient rows, not errors");
+    assert_eq!(
+        result.effort,
+        Some(ReasoningEffort::High),
+        "sent error row records the sent effort"
+    );
+    assert_eq!(result.sends, 1, "the failed send still counts once");
+
+    let mut expired = inputs(&h.cfg, None);
+    expired.deadline = Some(std::time::Instant::now() - std::time::Duration::from_secs(1));
+    let client = FakeClient::new(vec![valid_reply()]);
+    let finding = rep();
+    let result = verify_cluster(&client, "fake-model", &finding, &prep, &h.tools, &expired)
+        .await
+        .expect("deadline rows, not errors");
+    assert_eq!(
+        result.effort, None,
+        "budget row never sent, records no effort"
+    );
+    assert_eq!(result.sends, 0);
+    assert!(
+        client.captured().is_empty(),
+        "effort None never suppresses or forces a send"
+    );
+}

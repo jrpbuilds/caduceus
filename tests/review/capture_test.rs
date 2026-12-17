@@ -7,17 +7,18 @@
 //! assembly tap slice 6 will call.
 
 use caduceus::llm::capabilities::is_snapshot_excluded_name;
+use caduceus::llm::types::ReasoningEffort;
 use caduceus::review::engine::capture::{
     assemble_capture, persist_capture, CaptureAssembly, CapturePersist, CAPTURE_DIR_NAME,
-    CAPTURE_SCHEMA_VERSION,
+    CAPTURE_SCHEMA_FILE_NAME, CAPTURE_SCHEMA_VERSION,
 };
 use caduceus::review::engine::dedupe::{dedupe_findings, Cluster, TruncatedClusters};
 use caduceus::review::engine::finder::{CandidateCapture, CapturedDrop, FinderOutcome};
 use caduceus::review::engine::tools::SpanReadFailure;
 use caduceus::review::engine::verifier::{SpanReadOutcome, VerifiedCluster};
 use caduceus::review::gate::{
-    gate, GateDecision, GateErrorClass, GateEvidence, GateInput, PreGate, VerifierHalf,
-    PRODUCTION_BANDS,
+    gate, static_path_guard_applies, GateDecision, GateErrorClass, GateEvidence, GateInput,
+    GateReason, PreGate, VerifierHalf, PRODUCTION_BANDS,
 };
 use caduceus::review::{
     Category, Evidence, FindingV3, GateStratum, RunMetaV3, Severity, TokenUsage, Verification,
@@ -128,6 +129,7 @@ fn outcome_verified(
         usage: vec![usage(10)],
         model_reported: Some("fake-model".to_string()),
         span_read: SpanReadOutcome::NotAttempted,
+        effort: Some(ReasoningEffort::High),
     }
 }
 
@@ -140,6 +142,7 @@ fn error_verified(class: GateErrorClass, attempts: u8, sends: u32) -> VerifiedCl
         usage: Vec::new(),
         model_reported: None,
         span_read: SpanReadOutcome::NotAttempted,
+        effort: (sends > 0).then_some(ReasoningEffort::High),
     }
 }
 
@@ -295,14 +298,106 @@ fn c1_error_rows_capture_class_strings() {
     }
 }
 
-/// C2 · Guarded-marker capture reason: the slice-2 path
-/// guard downgrade surfaces in capture as the exact string
-/// `static_path_guard`; an unguarded marker keeps the plain
-/// static_exempt reason.
+/// C2 · Guarded-marker capture reason (#542 re-pointed): the
+/// wiring producer marks the decision `StaticPathGuard`
+/// (mirrored here on the capture-bound copy, after the
+/// decision is taken), and capture echoes it verbatim as
+/// `static_path_guard` with no secondary reason — the same
+/// bytes the former capture-side heuristic produced.
 #[test]
 fn c2_static_path_guard_capture_reason() {
     let mut guarded = finding(
         "f_guard",
+        Severity::Warning,
+        Category::Correctness,
+        95,
+        "marker",
+        Some("docs/guide.md"),
+        Some(12),
+        "static:core/merge-conflict-marker",
+    );
+    guarded.proposed_severity = Some(Severity::Blocking);
+    // Producer marking, as wiring does after `apply_decision`.
+    assert!(
+        static_path_guard_applies(
+            &guarded.source_finder,
+            Severity::Blocking,
+            Severity::Warning
+        ),
+        "fixture satisfies the producer predicate"
+    );
+    let cluster = Cluster {
+        representative: guarded,
+        members: Vec::new(),
+        static_tier: Some(caduceus::review::engine::dedupe::StaticTier::A),
+    };
+    let verified = error_verified(GateErrorClass::BudgetExhausted, 0, 0);
+    let mut decision = decision_for(
+        PreGate::StaticExempt,
+        Severity::Warning,
+        95,
+        None,
+        true,
+        1,
+        Category::Correctness,
+    );
+    decision.reason = GateReason::StaticPathGuard;
+    let meta = meta();
+    let finder = finder_outcome(Vec::new(), Vec::new());
+    let record = assemble_capture(assembly(
+        &meta,
+        &finder,
+        std::slice::from_ref(&cluster),
+        std::slice::from_ref(&verified),
+        std::slice::from_ref(&decision),
+        &no_truncation(),
+    ));
+    let row = &record.clusters[0].representative;
+    assert_eq!(
+        row.gate_reason, "static_path_guard",
+        "guarded marker capture reason is the pinned string"
+    );
+    assert_eq!(
+        row.gate_secondary_reason, None,
+        "producer marking never duplicates into the secondary field"
+    );
+    let bytes = serde_json::to_string(&record).expect("serialize capture");
+    assert!(
+        bytes.contains(r#""gate_reason":"static_path_guard""#),
+        "guarded serialised capture carries the pinned reason bytes"
+    );
+    assert!(
+        bytes.contains(r#""gate_secondary_reason":null"#),
+        "guarded serialised capture keeps secondary null (byte-identical shape)"
+    );
+    assert_eq!(
+        row.verifier_error, None,
+        "static rows never carry a verifier error string"
+    );
+    assert_eq!(
+        row.verify_attempts, 0,
+        "static rows record zero verifier attempts"
+    );
+    assert_eq!(
+        row.proposed_severity,
+        Severity::Blocking,
+        "capture keeps the pre-guard proposal"
+    );
+    assert_eq!(
+        row.persisted_severity,
+        Some(Severity::Warning),
+        "guarded marker persists at warning"
+    );
+}
+
+/// #542 pin 2 · Capture inversion: a guarded finding whose
+/// decision the producer did NOT mark now echoes the plain
+/// decision reason — the deleted capture-side heuristic must
+/// not survive as a fallback re-deriving the guard.
+#[test]
+fn unmarked_guarded_decision_echoes_static_exempt() {
+    let mut guarded = finding(
+        "f_guard_unmarked",
         Severity::Warning,
         Category::Correctness,
         95,
@@ -339,26 +434,8 @@ fn c2_static_path_guard_capture_reason() {
     ));
     let row = &record.clusters[0].representative;
     assert_eq!(
-        row.gate_reason, "static_path_guard",
-        "guarded marker capture reason is the pinned string"
-    );
-    assert_eq!(
-        row.verifier_error, None,
-        "static rows never carry a verifier error string"
-    );
-    assert_eq!(
-        row.verify_attempts, 0,
-        "static rows record zero verifier attempts"
-    );
-    assert_eq!(
-        row.proposed_severity,
-        Severity::Blocking,
-        "capture keeps the pre-guard proposal"
-    );
-    assert_eq!(
-        row.persisted_severity,
-        Some(Severity::Warning),
-        "guarded marker persists at warning"
+        row.gate_reason, "static_exempt",
+        "unmarked decision echoes verbatim; no heuristic fallback"
     );
 }
 
@@ -1069,6 +1146,7 @@ fn span_read_threads_to_persisted_dropped_and_static_rows() {
         usage: Vec::new(),
         model_reported: None,
         span_read: SpanReadOutcome::NotAttempted,
+        effort: None,
     };
     let verified = vec![kept_verified, dropped_verified, static_verified];
     let decisions = vec![
@@ -1238,4 +1316,486 @@ fn span_read_wire_byte_shape_and_schema_version_2() {
             "error message text never rides capture: {banned}"
         );
     }
+}
+
+fn empty_record() -> caduceus::review::engine::capture::CaptureRecord {
+    let meta = meta();
+    let finder = finder_outcome(Vec::new(), Vec::new());
+    assemble_capture(assembly(&meta, &finder, &[], &[], &[], &no_truncation()))
+}
+
+fn stamp_path(dir: &std::path::Path) -> std::path::PathBuf {
+    dir.join(CAPTURE_SCHEMA_FILE_NAME)
+}
+
+fn assert_stamp_is_current(dir: &std::path::Path) {
+    let content = std::fs::read_to_string(stamp_path(dir)).expect("stamp readable");
+    assert_eq!(
+        content,
+        CAPTURE_SCHEMA_VERSION.to_string(),
+        "stamp content is the symbolic current version"
+    );
+    assert!(
+        !content.is_empty() && content.bytes().all(|b| b.is_ascii_digit()),
+        "stamp content matches ^[0-9]+$: {content:?}"
+    );
+}
+
+/// #542 pins 5–9 · SCHEMA stamp machine: future stamp skips
+/// even with unparseable run files; absent+future refuses
+/// without creating a stamp; absent+clean stamps current;
+/// older stamp upserts to current on a clean scan;
+/// malformed stamp falls back to scanning.
+#[test]
+fn schema_stamp_machine_cells() {
+    // Pin 5: stamp "99" ⇒ skip, unparseable run files present.
+    {
+        let root = tempdir("capture-stamp5");
+        let state = root.join("state");
+        let dir = state.join(CAPTURE_DIR_NAME);
+        std::fs::create_dir_all(&dir).expect("capture dir");
+        std::fs::write(stamp_path(&dir), "99").expect("seed future stamp");
+        std::fs::write(dir.join("run-GARBAGE.json"), b"not json").expect("plant garbage");
+        let outcome = persist_capture(&state, &empty_record());
+        assert!(
+            matches!(outcome, CapturePersist::Skipped("future_capture_schema")),
+            "future stamp refuses without scanning"
+        );
+        assert_eq!(
+            std::fs::read_to_string(stamp_path(&dir)).expect("stamp intact"),
+            "99",
+            "future stamp untouched"
+        );
+    }
+
+    // Pin 6: absent stamp + future run file ⇒ skip, no stamp created.
+    {
+        let root = tempdir("capture-stamp6");
+        let state = root.join("state");
+        let dir = state.join(CAPTURE_DIR_NAME);
+        std::fs::create_dir_all(&dir).expect("capture dir");
+        std::fs::write(
+            dir.join("run-01FUTURE.json"),
+            br#"{"capture_schema_version":99}"#,
+        )
+        .expect("plant future record");
+        let outcome = persist_capture(&state, &empty_record());
+        assert!(
+            matches!(outcome, CapturePersist::Skipped("future_capture_schema")),
+            "scan fallback finds the future record"
+        );
+        assert!(
+            !stamp_path(&dir).exists(),
+            "no stamp created on a future-found refusal"
+        );
+    }
+
+    // Pin 7: absent stamp + clean ⇒ Written, stamp == current.
+    {
+        let root = tempdir("capture-stamp7");
+        let state = root.join("state");
+        let dir = state.join(CAPTURE_DIR_NAME);
+        std::fs::create_dir_all(&dir).expect("capture dir");
+        let outcome = persist_capture(&state, &empty_record());
+        assert!(
+            matches!(outcome, CapturePersist::Written(_)),
+            "clean dir persists"
+        );
+        assert_stamp_is_current(&dir);
+    }
+
+    // Pin 8: stamp "0" + clean ⇒ Written, stamp rewritten (upsert).
+    {
+        let root = tempdir("capture-stamp8");
+        let state = root.join("state");
+        let dir = state.join(CAPTURE_DIR_NAME);
+        std::fs::create_dir_all(&dir).expect("capture dir");
+        std::fs::write(stamp_path(&dir), "0").expect("seed older stamp");
+        let outcome = persist_capture(&state, &empty_record());
+        assert!(
+            matches!(outcome, CapturePersist::Written(_)),
+            "older stamp scans clean and persists"
+        );
+        assert_stamp_is_current(&dir);
+    }
+
+    // Pin 9a: malformed stamp + clean ⇒ scan fallback, Written.
+    {
+        let root = tempdir("capture-stamp9");
+        let state = root.join("state");
+        let dir = state.join(CAPTURE_DIR_NAME);
+        std::fs::create_dir_all(&dir).expect("capture dir");
+        std::fs::write(stamp_path(&dir), "not-a-version").expect("seed malformed stamp");
+        let outcome = persist_capture(&state, &empty_record());
+        assert!(
+            matches!(outcome, CapturePersist::Written(_)),
+            "malformed stamp falls back to a clean scan"
+        );
+        assert_stamp_is_current(&dir);
+    }
+
+    // Pin 9b: malformed stamp + future record ⇒ scan runs and refuses,
+    // stamp left untouched.
+    {
+        let root = tempdir("capture-stamp9b");
+        let state = root.join("state");
+        let dir = state.join(CAPTURE_DIR_NAME);
+        std::fs::create_dir_all(&dir).expect("capture dir");
+        std::fs::write(stamp_path(&dir), "not-a-version").expect("seed malformed stamp");
+        std::fs::write(
+            dir.join("run-01FUTURE.json"),
+            br#"{"capture_schema_version":99}"#,
+        )
+        .expect("plant future record");
+        let outcome = persist_capture(&state, &empty_record());
+        assert!(
+            matches!(outcome, CapturePersist::Skipped("future_capture_schema")),
+            "malformed stamp still scans and refuses"
+        );
+        assert_eq!(
+            std::fs::read_to_string(stamp_path(&dir)).expect("stamp intact"),
+            "not-a-version",
+            "no upsert on a future-found refusal"
+        );
+    }
+}
+
+/// #542 (A1 S1/S2) · A planted symlink at the stamp path is
+/// never followed: the read treats it as absent and the
+/// upsert's atomic rename replaces the link itself, leaving
+/// the link target byte-identical.
+#[cfg(unix)]
+#[test]
+fn schema_stamp_symlink_is_replaced_never_followed() {
+    let root = tempdir("capture-stamp-link");
+    let state = root.join("state");
+    let dir = state.join(CAPTURE_DIR_NAME);
+    std::fs::create_dir_all(&dir).expect("capture dir");
+    let victim = root.join("victim.txt");
+    std::fs::write(&victim, "99").expect("plant victim");
+    std::os::unix::fs::symlink(&victim, stamp_path(&dir)).expect("plant stamp symlink");
+
+    let outcome = persist_capture(&state, &empty_record());
+    assert!(
+        matches!(outcome, CapturePersist::Written(_)),
+        "symlink stamp treated as absent; clean scan persists"
+    );
+    assert_eq!(
+        std::fs::read(&victim).expect("victim intact"),
+        b"99",
+        "symlink target never written through"
+    );
+    let metadata = std::fs::symlink_metadata(stamp_path(&dir)).expect("stamp metadata");
+    assert!(
+        !metadata.file_type().is_symlink(),
+        "stamp path is a regular file after the upsert rename"
+    );
+    assert_stamp_is_current(&dir);
+}
+
+/// #542 · A non-regular stamp (FIFO) is never opened for
+/// the read: the metadata guard requires a regular file,
+/// so the FIFO stamp is treated as absent — clean scan,
+/// persist proceeds, and the upsert rename replaces the
+/// FIFO path itself. Regression pin: the guard once
+/// rejected only symlinks, so `read_to_string` on a FIFO
+/// stamp blocked the persist in `open`.
+#[cfg(unix)]
+#[test]
+fn schema_stamp_fifo_is_scan_fallback_never_opened() {
+    let root = tempdir("capture-stamp-fifo");
+    let state = root.join("state");
+    let dir = state.join(CAPTURE_DIR_NAME);
+    std::fs::create_dir_all(&dir).expect("capture dir");
+    let status = std::process::Command::new("mkfifo")
+        .arg(stamp_path(&dir))
+        .status()
+        .expect("mkfifo runs");
+    assert!(status.success(), "fifo stamp planted");
+
+    let outcome = persist_capture(&state, &empty_record());
+    assert!(
+        matches!(outcome, CapturePersist::Written(_)),
+        "fifo stamp treated as absent; clean scan persists"
+    );
+    assert_stamp_is_current(&dir);
+}
+
+/// #542 pin 11 · Dir-reason split: an uncreatable capture dir
+/// (read-only parent) reports `capture_dir_unavailable` —
+/// the create branch only; serialize/write failures stay
+/// `capture_write_failed` (H4) and symlink/not-dir stays
+/// `capture_dir_refused` (H1).
+#[cfg(unix)]
+#[test]
+fn uncreatable_capture_dir_is_unavailable() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = tempdir("capture-dir-unavailable");
+    let state = root.join("state");
+    std::fs::create_dir_all(&state).expect("state dir");
+    std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o500))
+        .expect("make parent read-only");
+
+    let outcome = persist_capture(&state, &empty_record());
+    std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o700))
+        .expect("restore parent mode");
+    assert!(
+        matches!(outcome, CapturePersist::Skipped("capture_dir_unavailable")),
+        "create-branch failure is the unavailable reason"
+    );
+    assert!(
+        !state.join(CAPTURE_DIR_NAME).exists(),
+        "nothing created under a read-only parent"
+    );
+}
+
+/// #542 pin 10 · Effort × span_read cross-matrix: distinct
+/// effort **and** distinct `span_read` outcomes per row,
+/// paired by finding id through the assembly zip, so row
+/// *i* cannot inherit cluster *i−1*'s effort or span
+/// outcome. Success and sent-error rows record `"high"`;
+/// zero-send error/budget rows and the static row record
+/// `None`.
+#[test]
+fn verifier_effort_matrix_threads_per_row() {
+    let cases: Vec<(&str, &str, Option<&'static str>, bool, SpanReadOutcome)> = vec![
+        // (id, source, expected effort, is_static, span outcome)
+        (
+            "f_effort_ok",
+            "core",
+            Some("high"),
+            false,
+            SpanReadOutcome::Read,
+        ),
+        (
+            "f_effort_err_sent",
+            "core",
+            Some("high"),
+            false,
+            SpanReadOutcome::Empty,
+        ),
+        (
+            "f_effort_err_zero",
+            "core",
+            None,
+            false,
+            SpanReadOutcome::Partial,
+        ),
+        (
+            "f_effort_budget",
+            "core",
+            None,
+            false,
+            SpanReadOutcome::Failed(SpanReadFailure::SecretDenied),
+        ),
+        (
+            "f_effort_static",
+            "static:core/cloud-credential",
+            None,
+            true,
+            SpanReadOutcome::NotAttempted,
+        ),
+        (
+            "f_effort_ok2",
+            "core",
+            Some("high"),
+            false,
+            SpanReadOutcome::Failed(SpanReadFailure::BlobError),
+        ),
+    ];
+    let mut clusters = Vec::new();
+    let mut verified = Vec::new();
+    let mut decisions = Vec::new();
+    for (id, source, _expected, is_static, span_outcome) in &cases {
+        let rep = finding(
+            id,
+            Severity::Blocking,
+            Category::Correctness,
+            90,
+            "effort row",
+            Some("src/a.rs"),
+            Some(10),
+            source,
+        );
+        clusters.push(Cluster {
+            representative: rep,
+            members: Vec::new(),
+            static_tier: None,
+        });
+        let (mut row, pre) = if *is_static {
+            (
+                error_verified(GateErrorClass::BudgetExhausted, 0, 0),
+                PreGate::StaticExempt,
+            )
+        } else {
+            match *id {
+                "f_effort_ok" | "f_effort_ok2" => (
+                    outcome_verified(Verification::Confirmed, 90, "effort rationale", true),
+                    PreGate::Verifiable,
+                ),
+                "f_effort_err_sent" => (
+                    error_verified(GateErrorClass::DecodeFailed, 2, 2),
+                    PreGate::Verifiable,
+                ),
+                "f_effort_err_zero" => (
+                    error_verified(GateErrorClass::TransportTransient, 0, 0),
+                    PreGate::Verifiable,
+                ),
+                _ => (
+                    error_verified(GateErrorClass::BudgetExhausted, 0, 0),
+                    PreGate::Verifiable,
+                ),
+            }
+        };
+        row.span_read = *span_outcome;
+        let half = row.half;
+        verified.push(row);
+        decisions.push(decision_for(
+            pre,
+            Severity::Blocking,
+            90,
+            if *is_static { None } else { Some(half) },
+            true,
+            1,
+            Category::Correctness,
+        ));
+    }
+    let meta = meta();
+    let finder = finder_outcome(Vec::new(), Vec::new());
+    let record = assemble_capture(assembly(
+        &meta,
+        &finder,
+        &clusters,
+        &verified,
+        &decisions,
+        &no_truncation(),
+    ));
+    let expected: Vec<(&str, Option<&'static str>, SpanReadOutcome)> = cases
+        .iter()
+        .map(|(id, _source, expected, _is_static, outcome)| (*id, *expected, *outcome))
+        .collect();
+    let mut by_id: std::collections::BTreeMap<&str, Option<&'static str>> =
+        std::collections::BTreeMap::new();
+    let mut by_span: std::collections::BTreeMap<&str, SpanReadOutcome> =
+        std::collections::BTreeMap::new();
+    for cluster in &record.clusters {
+        by_id.insert(
+            cluster.representative.finding_id.as_str(),
+            cluster.representative.verifier_effort,
+        );
+        by_span.insert(
+            cluster.representative.finding_id.as_str(),
+            cluster.representative.span_read,
+        );
+    }
+    for cluster in &record.dropped {
+        by_id.insert(cluster.finding_id.as_str(), cluster.verifier_effort);
+        by_span.insert(cluster.finding_id.as_str(), cluster.span_read);
+    }
+    assert_eq!(by_id.len(), cases.len(), "every matrix row recorded once");
+    assert_eq!(
+        by_span.len(),
+        cases.len(),
+        "every matrix row span recorded once"
+    );
+    for (id, expected_effort, expected_span) in expected {
+        assert_eq!(
+            by_id.get(id),
+            Some(&expected_effort),
+            "row {id} carries its own constructor's effort"
+        );
+        assert_eq!(
+            by_span.get(id),
+            Some(&expected_span),
+            "row {id} carries its own cluster's span_read outcome"
+        );
+    }
+    let bytes = serde_json::to_string(&record).expect("serialize capture");
+    assert!(
+        !bytes.contains("High") && !bytes.contains("ReasoningEffort"),
+        "no CamelCase enum text in serialised capture"
+    );
+    assert!(
+        bytes.contains(r#""verifier_effort":"high""#),
+        "sent rows serialise the lowercase wire name"
+    );
+}
+
+/// #542 pin 12 · `union_n` sameness: a heavy cluster over
+/// the evidence cap records the capped count identically
+/// in the row, the cluster field, and the gate input built
+/// from the same expression. Nothing about the quantity
+/// changes.
+#[test]
+fn union_n_records_capped_count_everywhere() {
+    let mut rep = finding(
+        "f_heavy_rep",
+        Severity::Blocking,
+        Category::Correctness,
+        90,
+        "heavy rep",
+        Some("src/a.rs"),
+        Some(10),
+        "core",
+    );
+    rep.evidence = vec![
+        ev("src/a.rs", 10, "rep evidence one"),
+        ev("src/a.rs", 11, "rep evidence two"),
+        ev("src/a.rs", 12, "rep evidence three"),
+    ];
+    let mut member = finding(
+        "f_heavy_member",
+        Severity::Blocking,
+        Category::Correctness,
+        85,
+        "heavy member",
+        Some("src/a.rs"),
+        Some(12),
+        "core",
+    );
+    member.evidence = vec![
+        ev("src/a.rs", 13, "member evidence four"),
+        ev("src/a.rs", 14, "member evidence five"),
+        ev("src/a.rs", 15, "member evidence six"),
+    ];
+    let out = dedupe_findings(vec![member, rep]);
+    assert_eq!(out.clusters.len(), 1, "same-window findings cluster");
+    let cluster = &out.clusters[0];
+    assert_eq!(
+        cluster.representative.evidence.len(),
+        4,
+        "dedupe caps the union at the evidence cap"
+    );
+    let verified = outcome_verified(Verification::Confirmed, 90, "heavy rationale", true);
+    // The wiring gate input is built with this same expression.
+    let decision = decision_for(
+        PreGate::Verifiable,
+        Severity::Blocking,
+        90,
+        Some(verified.half),
+        true,
+        cluster.representative.evidence.len(),
+        Category::Correctness,
+    );
+    let meta = meta();
+    let finder = finder_outcome(Vec::new(), Vec::new());
+    let record = assemble_capture(assembly(
+        &meta,
+        &finder,
+        &out.clusters,
+        std::slice::from_ref(&verified),
+        std::slice::from_ref(&decision),
+        &no_truncation(),
+    ));
+    assert_eq!(record.clusters.len(), 1, "heavy row persists");
+    let row = &record.clusters[0].representative;
+    assert_eq!(row.union_n, 4, "row records the capped count");
+    assert_eq!(
+        record.clusters[0].evidence_union_n, 4,
+        "cluster field records the same capped count"
+    );
+    assert_eq!(
+        row.union_n, record.clusters[0].evidence_union_n,
+        "both capture fields agree"
+    );
 }

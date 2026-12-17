@@ -1020,8 +1020,9 @@ async fn s02_mid_run_bump_persists_once_and_reseeds() {
     assert_eq!(outcome, TickOutcome::Processed);
     assert_eq!(
         atomic_write_0600_calls_for_tests() - before,
-        2,
-        "one coalesced capabilities flush plus one capture persist per tick"
+        3,
+        "one coalesced capabilities flush, the capture SCHEMA stamp upsert \
+         (first tick only, #542), plus one capture persist per tick"
     );
     assert_eq!(
         capture_record_count(&fixture.cfg.state_dir),

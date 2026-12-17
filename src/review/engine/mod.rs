@@ -30,7 +30,8 @@ use crate::infra::config::Config;
 use crate::infra::error::{CaduceusError, CaduceusResult};
 use crate::llm::client::ChatClient;
 use crate::review::gate::{
-    GateAction, GateDecision, GateErrorClass, GateEvidence, GateInput, PreGate, VerifierHalf,
+    static_path_guard_applies, GateAction, GateDecision, GateErrorClass, GateEvidence, GateInput,
+    GateReason, PreGate, VerifierHalf,
 };
 use crate::review::{
     derive_verdict_v3, is_provisional, validate_review_result_v3, ExecutionStatus, FindingV3,
@@ -93,6 +94,7 @@ fn no_verifier_row() -> verifier::VerifiedCluster {
         usage: Vec::new(),
         model_reported: None,
         span_read: verifier::SpanReadOutcome::NotAttempted,
+        effort: None,
     }
 }
 
@@ -508,11 +510,25 @@ pub async fn run_engine<C: ChatClient>(
             },
             category: rep.category,
         };
-        let decision = crate::review::gate::gate(&input, crate::review::gate::PRODUCTION_BANDS);
+        let mut decision = crate::review::gate::gate(&input, crate::review::gate::PRODUCTION_BANDS);
         if let Some(applied) =
             crate::review::gate::apply_decision(rep, verified.outcome.as_ref(), &decision)
         {
             findings.push(applied);
+        }
+        // Producer marking for the static path guard, after
+        // `apply_decision` so findings bytes never depend on
+        // it: only the capture-bound decision copy changes.
+        // `proposed` resolves through the representative's
+        // chain (joined capture stamp, then the finding's
+        // own proposal, then effective), mirroring the
+        // former capture-side heuristic verbatim.
+        let proposed_severity = joined.map_or_else(
+            || rep.proposed_severity.unwrap_or(rep.severity),
+            |c| c.proposed_severity,
+        );
+        if static_path_guard_applies(&rep.source_finder, proposed_severity, rep.severity) {
+            decision.reason = GateReason::StaticPathGuard;
         }
         decisions.push(decision);
     }

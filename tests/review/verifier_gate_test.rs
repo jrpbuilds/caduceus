@@ -3,8 +3,9 @@
 //! every failure message below is static text by design.
 
 use caduceus::review::gate::{
-    apply_decision, gate, GateAction, GateBands, GateDecision, GateErrorClass, GateEvidence,
-    GateInput, GateReason, PreGate, VerifierHalf, GATE_DROP_MIN, GATE_HIGH_MIN, PRODUCTION_BANDS,
+    apply_decision, gate, static_path_guard_applies, GateAction, GateBands, GateDecision,
+    GateErrorClass, GateEvidence, GateInput, GateReason, PreGate, VerifierHalf, GATE_DROP_MIN,
+    GATE_HIGH_MIN, PRODUCTION_BANDS,
 };
 use caduceus::review::{
     Category, FindingV3, GateStratum, Severity, Verification, VerifierOutcomeV3,
@@ -1242,5 +1243,75 @@ fn g17_boundary_arms() {
         gate(&input, bands).action,
         GateAction::Drop,
         "swept 45 drops"
+    );
+}
+
+/// #542 pin 1 · Producer predicate truth table: marker ∧
+/// Blocking-proposed ∧ Warning-effective fires; each
+/// conjunct flipped does not. The final cell is the
+/// joined-stamped divergence: `proposed` here is the value
+/// resolved through the representative's joined capture
+/// stamp (Blocking), while the representative's own
+/// fallback chain (no finding proposal, so effective
+/// Warning) would not fire — the predicate must decide on
+/// the resolved proposed severity it is handed, exactly
+/// as the former capture heuristic did.
+#[test]
+fn static_path_guard_applies_truth_table() {
+    let marker = "static:core/merge-conflict-marker";
+    assert!(
+        static_path_guard_applies(marker, Severity::Blocking, Severity::Warning),
+        "marker + Blocking proposed + Warning effective fires"
+    );
+    // Source conjunct flipped.
+    assert!(
+        !static_path_guard_applies(
+            "static:core/cloud-credential",
+            Severity::Blocking,
+            Severity::Warning
+        ),
+        "non-marker source never fires"
+    );
+    assert!(
+        !static_path_guard_applies("core", Severity::Blocking, Severity::Warning),
+        "LLM source never fires"
+    );
+    // Proposed conjunct flipped.
+    assert!(
+        !static_path_guard_applies(marker, Severity::Warning, Severity::Warning),
+        "Warning proposed never fires"
+    );
+    assert!(
+        !static_path_guard_applies(marker, Severity::Suggestion, Severity::Warning),
+        "Suggestion proposed never fires"
+    );
+    // Effective conjunct flipped.
+    assert!(
+        !static_path_guard_applies(marker, Severity::Blocking, Severity::Blocking),
+        "Blocking effective (not downgraded) never fires"
+    );
+    assert!(
+        !static_path_guard_applies(marker, Severity::Blocking, Severity::Suggestion),
+        "Suggestion effective never fires"
+    );
+    // Joined-stamped divergence cell: the representative's own
+    // chain resolves to its effective Warning (no finding
+    // proposal), but the joined capture stamp proposed
+    // Blocking — the resolved proposed severity decides.
+    let joined_resolved_proposed = Severity::Blocking;
+    let representative_fallback_proposed = Severity::Warning;
+    assert!(
+        static_path_guard_applies(marker, joined_resolved_proposed, Severity::Warning),
+        "joined-resolved Blocking fires on the resolved value"
+    );
+    assert!(
+        !static_path_guard_applies(marker, representative_fallback_proposed, Severity::Warning),
+        "the representative fallback alone would not fire (cell discriminates)"
+    );
+    // The marking variant carries the pinned capture string.
+    assert_eq!(
+        GateReason::StaticPathGuard.as_str(),
+        "static_path_guard",
+        "producer variant wire string"
     );
 }

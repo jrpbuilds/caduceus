@@ -23,6 +23,7 @@ use super::static_analysis::static_tier_for;
 use super::synth::scrub_blob_field_capped;
 use super::verifier::{SpanReadOutcome, VerifiedCluster};
 use crate::infra::install::atomic_write_0600;
+use crate::llm::types::ReasoningEffort;
 use crate::review::gate::{GateAction, GateDecision, GateErrorClass, VerifierHalf};
 use crate::review::{
     category_wire_name, Evidence, GateStratum, RunMetaV3, Severity, TokenUsage, Verification,
@@ -38,6 +39,16 @@ pub const CAPTURE_SCHEMA_VERSION: u32 = 2;
 /// const; the snapshot exclusion pins the same literal
 /// via the H6 test.
 pub const CAPTURE_DIR_NAME: &str = "capture";
+/// Schema stamp file inside the capture dir: its content is
+/// the decimal [`CAPTURE_SCHEMA_VERSION`] this directory was
+/// last scanned clean at. The name is deliberately not
+/// `run-*.json`, so the retention prune (regular
+/// `run-*.json` files only) never removes it and the
+/// forward-schema scan never parses it as a record. The
+/// single `dir.join` site validates this name as one
+/// relative component (no separator, no `.`/`..`, no NUL,
+/// no whitespace, never a `run-*.json` name) before use.
+pub const CAPTURE_SCHEMA_FILE_NAME: &str = "SCHEMA";
 
 #[derive(Clone, Debug, Serialize)]
 pub struct CaptureRecord {
@@ -156,14 +167,17 @@ pub struct CaptureRow {
     /// `complete()` calls at the verifier layer.
     pub verify_sends: u32,
     pub verifier_model_reported: Option<String>,
-    /// `Some("high")` on verifier rows that sent; `None`
-    /// before the first send and on static rows.
+    /// Lowercase wire name of the effort the producing
+    /// constructor recorded; `None` before the first send
+    /// and on static rows.
     pub verifier_effort: Option<&'static str>,
     /// "persist" | "drop".
     pub gate_action: String,
-    /// `GateReason::as_str()` verbatim, except guarded
+    /// `GateReason::as_str()` verbatim. Guarded
     /// merge-conflict-marker rows carry `static_path_guard`
-    /// (C2 — the slice-2 guard decision, recorded here).
+    /// because wiring marks their decision with
+    /// `GateReason::StaticPathGuard` at the producer (the
+    /// former capture-side heuristic lives there now).
     pub gate_reason: String,
     pub gate_secondary_reason: Option<String>,
     pub gate_stratum: Option<GateStratum>,
@@ -304,24 +318,18 @@ pub fn assemble_capture(input: CaptureAssembly<'_>) -> CaptureRecord {
                 _ => (None, None),
             }
         };
-        // "high" mirrors `verifier_request`'s fixed
-        // `ReasoningEffort::High`; if the verifier ever
-        // varies effort per send, thread the sent value
-        // through `VerifiedCluster` instead of this literal.
-        let verifier_effort = if is_static_rep || verified.sends == 0 {
-            None
-        } else {
-            Some("high")
-        };
+        // Threaded from the producing constructor; the
+        // exhaustive match spells the lowercase wire names
+        // so a future effort variant can never silently
+        // misrecord (and never `Debug`'s CamelCase).
+        let verifier_effort = verified.effort.map(|effort| match effort {
+            ReasoningEffort::None => "none",
+            ReasoningEffort::Low => "low",
+            ReasoningEffort::Medium => "medium",
+            ReasoningEffort::High => "high",
+        });
 
-        let gate_reason = if rep.source_finder == "static:core/merge-conflict-marker"
-            && proposed_severity == Severity::Blocking
-            && rep.severity == Severity::Warning
-        {
-            "static_path_guard".to_string()
-        } else {
-            decision.reason.as_str().to_string()
-        };
+        let gate_reason = decision.reason.as_str().to_string();
 
         let row = CaptureRow {
             finding_id: rep.id.clone(),
@@ -434,9 +442,96 @@ pub enum CapturePersist {
     Skipped(&'static str),
 }
 
+/// The one stamp join site: validates
+/// [`CAPTURE_SCHEMA_FILE_NAME`] as a single relative
+/// component (no separator, no `.`/`..`, no NUL, no
+/// whitespace, never a `run-*.json` name) so the stamp can
+/// never escape the capture dir or masquerade as a record.
+fn capture_schema_stamp_path(dir: &Path) -> Option<PathBuf> {
+    let name = CAPTURE_SCHEMA_FILE_NAME;
+    if name.is_empty()
+        || name == "."
+        || name == ".."
+        || name.contains('/')
+        || name.contains('\\')
+        || name.contains('\0')
+        || name.chars().any(char::is_whitespace)
+        || (name.starts_with("run-") && name.ends_with(".json"))
+    {
+        return None;
+    }
+    Some(dir.join(name))
+}
+
+/// Stamp content: trimmed decimal digits only. Empty,
+/// non-digit, or overflowing content is malformed and
+/// yields `None` (scan fallback — fail toward scanning,
+/// never toward skipping). A symlink at the stamp path is
+/// never followed for the read, and neither is a
+/// non-regular file (FIFO/device/socket): both yield
+/// `None` (scan fallback) instead of following the link
+/// or blocking in `open`.
+fn read_capture_schema_stamp(path: &Path) -> Option<u64> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.is_file() => {}
+        _ => return None,
+    }
+    let content = fs::read_to_string(path).ok()?;
+    let trimmed = content.trim();
+    if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    trimmed.parse::<u64>().ok()
+}
+
+/// Forward-schema scan (H3): true when any existing
+/// `run-*.json` record carries a version newer than this
+/// binary's const. Unparseable files are ignored, exactly
+/// as before the stamp existed.
+fn capture_dir_has_future_schema(dir: &Path) -> bool {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if !name.starts_with("run-") || !name.ends_with(".json") {
+            continue;
+        }
+        let Ok(bytes) = fs::read(&path) else {
+            continue;
+        };
+        let Ok(document) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+            continue;
+        };
+        let version = document
+            .get("capture_schema_version")
+            .and_then(serde_json::Value::as_u64);
+        if matches!(version, Some(v) if v > u64::from(CAPTURE_SCHEMA_VERSION)) {
+            return true;
+        }
+    }
+    false
+}
+
 /// Fail-soft store write:
 /// `<state_dir>/capture/run-<run_id>.json` via the shared
 /// `atomic_write_0600` primitive (0600 by construction).
+///
+/// Forward-schema guard (H3), stamp-accelerated: the SCHEMA
+/// stamp records the version this dir was last scanned
+/// clean at. A stamp newer than the const refuses the
+/// persist without scanning; a stamp equal to the const
+/// skips the scan; an absent, malformed, or older stamp
+/// falls back to the full scan and, on a clean scan,
+/// upserts the stamp to the current const (best-effort —
+/// a stamp-write error never fails a persist that already
+/// scanned clean; the next persist simply rescans). The
+/// upsert-on-older branch is load-bearing: without it a
+/// future bump would leave an older stamp silently
+/// disabling the scan while newer records accumulate.
 pub fn persist_capture(state_dir: &Path, record: &CaptureRecord) -> CapturePersist {
     let dir = state_dir.join(CAPTURE_DIR_NAME);
     match fs::symlink_metadata(&dir) {
@@ -454,34 +549,25 @@ pub fn persist_capture(state_dir: &Path, record: &CaptureRecord) -> CapturePersi
             #[cfg(not(unix))]
             let created = fs::create_dir(&dir);
             if created.is_err() {
-                return CapturePersist::Skipped("capture_write_failed");
+                return CapturePersist::Skipped("capture_dir_unavailable");
             }
         }
     }
 
-    // Forward-schema guard (H3): any existing record from a
-    // newer binary refuses the whole persist — newer records
-    // are never overwritten or mixed by an older writer.
-    if let Ok(entries) = fs::read_dir(&dir) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-                continue;
-            };
-            if !name.starts_with("run-") || !name.ends_with(".json") {
-                continue;
-            }
-            let Ok(bytes) = fs::read(&path) else {
-                continue;
-            };
-            let Ok(document) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
-                continue;
-            };
-            let version = document
-                .get("capture_schema_version")
-                .and_then(serde_json::Value::as_u64);
-            if matches!(version, Some(v) if v > u64::from(CAPTURE_SCHEMA_VERSION)) {
+    let stamp_path = capture_schema_stamp_path(&dir);
+    let stamp = stamp_path.as_deref().and_then(read_capture_schema_stamp);
+    let current = u64::from(CAPTURE_SCHEMA_VERSION);
+    match stamp {
+        Some(version) if version > current => {
+            return CapturePersist::Skipped("future_capture_schema");
+        }
+        Some(version) if version == current => {}
+        _ => {
+            if capture_dir_has_future_schema(&dir) {
                 return CapturePersist::Skipped("future_capture_schema");
+            }
+            if let Some(path) = &stamp_path {
+                let _ = atomic_write_0600(path, CAPTURE_SCHEMA_VERSION.to_string().as_bytes());
             }
         }
     }
