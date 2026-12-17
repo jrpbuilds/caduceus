@@ -1311,7 +1311,9 @@ async fn final_retry_cancellation_between_attempts_propagates() {
 
 #[test]
 fn tier_budgets_by_changed_file_count() {
-    // #555: tier boundaries by honest diff file count.
+    // #555/CAD-66: tier boundaries by honest diff file count.
+    // Rounds raised to generous backstops (20/32/40, small
+    // calls 80); token ceilings unchanged — the binding wall.
     let small = LoopBudgets::tiered(10);
     assert_eq!(
         (
@@ -1320,9 +1322,9 @@ fn tier_budgets_by_changed_file_count() {
             small.max_tool_bytes,
             small.max_tokens
         ),
-        (16, 60, 2 * 1024 * 1024, 500_000)
+        (20, 80, 2 * 1024 * 1024, 500_000)
     );
-    assert_eq!(LoopBudgets::tiered(0).max_rounds, 16);
+    assert_eq!(LoopBudgets::tiered(0).max_rounds, 20);
     let medium = LoopBudgets::tiered(50);
     assert_eq!(
         (
@@ -1331,9 +1333,9 @@ fn tier_budgets_by_changed_file_count() {
             medium.max_tool_bytes,
             medium.max_tokens
         ),
-        (24, 100, 3 * 1024 * 1024, 1_000_000)
+        (32, 100, 3 * 1024 * 1024, 1_000_000)
     );
-    assert_eq!(LoopBudgets::tiered(11).max_rounds, 24);
+    assert_eq!(LoopBudgets::tiered(11).max_rounds, 32);
     let large = LoopBudgets::tiered(51);
     assert_eq!(
         (
@@ -1342,7 +1344,7 @@ fn tier_budgets_by_changed_file_count() {
             large.max_tool_bytes,
             large.max_tokens
         ),
-        (32, 140, 4 * 1024 * 1024, 2_000_000)
+        (40, 140, 4 * 1024 * 1024, 2_000_000)
     );
 }
 
@@ -1944,9 +1946,9 @@ fn default_budget_constants_match_spec() {
     // #555: the pre-tier constants (12/40/1MiB) are superseded
     // by the tier table; the default budgets are the small tier.
     use caduceus::review::engine::r#loop::{TIER_LARGE, TIER_MEDIUM, TIER_SMALL};
-    assert_eq!(TIER_SMALL, (16, 60, 2 * 1024 * 1024, 500_000));
-    assert_eq!(TIER_MEDIUM, (24, 100, 3 * 1024 * 1024, 1_000_000));
-    assert_eq!(TIER_LARGE, (32, 140, 4 * 1024 * 1024, 2_000_000));
+    assert_eq!(TIER_SMALL, (20, 80, 2 * 1024 * 1024, 500_000));
+    assert_eq!(TIER_MEDIUM, (32, 100, 3 * 1024 * 1024, 1_000_000));
+    assert_eq!(TIER_LARGE, (40, 140, 4 * 1024 * 1024, 2_000_000));
     let default = caduceus::review::engine::r#loop::LoopBudgets::default();
     assert_eq!(
         (

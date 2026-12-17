@@ -51,16 +51,21 @@ use crate::llm::client::{redact_secret_value, ChatClient};
 use crate::llm::types::{ChatMessage, ChatRequest, ChatResponse, ReasoningEffort, ToolCall};
 use crate::review::{TokenUsage, MAX_MODEL_NAME_BYTES};
 
-/// Tiered loop budgets by diff size (#555): (rounds, calls,
-/// tool bytes, total tokens). Ceilings are high-but-sensible
-/// runaway insurance — healthy runs essentially never bind;
-/// recalibrate downward from clean p95 captures once per-tier
-/// sample sizes suffice (calibration doc §6).
-pub const TIER_SMALL: (usize, usize, usize, u64) = (16, 60, 2 * 1024 * 1024, 500_000);
+/// Tiered loop budgets by diff size (#555, CAD-66): (rounds,
+/// calls, tool bytes, total tokens). Token ceilings are the
+/// binding runaway wall and are unchanged; rounds are a
+/// generous backstop only, raised from 16/24/32 to 20/32/40
+/// (small calls 60→80) on the 12-capture investigation
+/// (rounds bound every substantive lane, tokens never did)
+/// and approved only together with the semantic
+/// no-progress detector, the coverage diet, and the
+/// forced-final pass. Recalibrate from clean p95 captures
+/// once per-tier sample sizes suffice (calibration doc §6).
+pub const TIER_SMALL: (usize, usize, usize, u64) = (20, 80, 2 * 1024 * 1024, 500_000);
 /// Medium-diff tier (≤50 changed files).
-pub const TIER_MEDIUM: (usize, usize, usize, u64) = (24, 100, 3 * 1024 * 1024, 1_000_000);
+pub const TIER_MEDIUM: (usize, usize, usize, u64) = (32, 100, 3 * 1024 * 1024, 1_000_000);
 /// Large-diff tier (>50 changed files).
-pub const TIER_LARGE: (usize, usize, usize, u64) = (32, 140, 4 * 1024 * 1024, 2_000_000);
+pub const TIER_LARGE: (usize, usize, usize, u64) = (40, 140, 4 * 1024 * 1024, 2_000_000);
 
 /// Loop limits plus the wall-clock deadline.
 #[derive(Clone, Copy, Debug)]
