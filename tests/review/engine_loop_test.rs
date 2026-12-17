@@ -68,15 +68,61 @@ fn commit_all(dir: &Path, message: &str) -> String {
 
 #[derive(Debug, Default)]
 struct FakeClient {
-    queue: Mutex<VecDeque<ChatResponse>>,
+    correctness: Mutex<VecDeque<ChatResponse>>,
+    security: Mutex<VecDeque<ChatResponse>>,
+    performance: Mutex<VecDeque<ChatResponse>>,
+    verifier: Mutex<VecDeque<ChatResponse>>,
     requests: Mutex<Vec<ChatRequest>>,
 }
 
+fn synth_empty_finder() -> ChatResponse {
+    ChatResponse {
+        content: Some("{\"findings\":[]}".to_string()),
+        tool_calls: Vec::new(),
+        raw_message: None,
+        usage: None,
+        model: "fake-model".to_string(),
+        finish_reason: Some("stop".to_string()),
+    }
+}
+
 impl FakeClient {
-    fn new(responses: Vec<ChatResponse>) -> Self {
+    fn laned(
+        correctness: Vec<ChatResponse>,
+        security: Vec<ChatResponse>,
+        performance: Vec<ChatResponse>,
+        verifier: Vec<ChatResponse>,
+    ) -> Self {
         Self {
-            queue: Mutex::new(responses.into()),
+            correctness: Mutex::new(correctness.into()),
+            security: Mutex::new(security.into()),
+            performance: Mutex::new(performance.into()),
+            verifier: Mutex::new(verifier.into()),
             requests: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn lane_queue(&self, request: &ChatRequest) -> (&Mutex<VecDeque<ChatResponse>>, bool) {
+        let first = request
+            .messages
+            .first()
+            .and_then(|m| m.content.as_deref())
+            .unwrap_or("");
+        let focus = first
+            .split("## Lane focus")
+            .nth(1)
+            .unwrap_or("")
+            .split("\n\n## ")
+            .next()
+            .unwrap_or("");
+        if focus.contains("wrong behaviour, crashes") {
+            (&self.correctness, true)
+        } else if focus.contains("injection, auth bypass") {
+            (&self.security, true)
+        } else if focus.contains("unbounded work, resource leaks") {
+            (&self.performance, true)
+        } else {
+            (&self.verifier, false)
         }
     }
 }
@@ -89,13 +135,15 @@ impl ChatClient for FakeClient {
     ) -> std::pin::Pin<
         Box<dyn std::future::Future<Output = CaduceusResult<ChatResponse>> + Send + '_>,
     > {
+        let (queue, is_finder_lane) = self.lane_queue(&request);
         self.requests.lock().expect("lock").push(request);
-        let response = self
-            .queue
-            .lock()
-            .expect("lock")
-            .pop_front()
-            .expect("FakeClient queue exhausted: test under-queued its responses");
+        let response = queue.lock().expect("lock").pop_front().unwrap_or_else(|| {
+            if is_finder_lane {
+                synth_empty_finder()
+            } else {
+                panic!("FakeClient queue exhausted: test under-queued its responses");
+            }
+        });
         Box::pin(async move { Ok(response) })
     }
 }
@@ -241,7 +289,12 @@ async fn tests_blocking_capped_in_tool_loop() {
     let h = harness(&root).await;
     let prep = prep_for(&h).await;
     let body = r#"{"findings":[{"severity":"blocking","category":"tests","confidence":70,"title":"missing coverage","body":"untested branch","path":"src/main.rs","line":1,"line_end":1,"symbol":null,"evidence":[{"path":"src/main.rs","line_start":1,"line_end":1}],"repro":null,"remediation":null}]}"#;
-    let client = FakeClient::new(vec![json_response(body), verifier_confirmed()]);
+    let client = FakeClient::laned(
+        vec![json_response(body)],
+        vec![],
+        vec![],
+        vec![verifier_confirmed()],
+    );
     let (result, _capture) = run_engine(
         &client,
         &prep,
@@ -273,11 +326,15 @@ async fn tool_round_then_findings_completes_clean() {
     let root = tempdir("loop-tools");
     let h = harness(&root).await;
     let prep = prep_for(&h).await;
-    let client = FakeClient::new(vec![
-        tool_response("c1", "read_file", r#"{"path":"src/main.rs"}"#),
-        json_response(FINDING_JSON),
-        verifier_confirmed(),
-    ]);
+    let client = FakeClient::laned(
+        vec![
+            tool_response("c1", "read_file", r#"{"path":"src/main.rs"}"#),
+            json_response(FINDING_JSON),
+        ],
+        vec![],
+        vec![],
+        vec![verifier_confirmed()],
+    );
 
     let (result, _capture) = run_engine(
         &client,
@@ -300,10 +357,19 @@ async fn tool_round_then_findings_completes_clean() {
     let requests = client.requests.lock().expect("lock");
     assert_eq!(
         requests.len(),
-        3,
-        "exactly one tool round + one findings round + one verifier call"
+        5,
+        "tool rounds plus lane first passes plus verifier call"
     );
-    let second = &requests[1];
+    let second = requests
+        .iter()
+        .find(|r| {
+            r.messages.iter().any(|m| {
+                m.content
+                    .as_deref()
+                    .is_some_and(|c| c.contains("untrusted tool result"))
+            })
+        })
+        .expect("tool result request");
     let tool_text = second
         .messages
         .iter()
@@ -321,10 +387,15 @@ async fn malformed_arguments_become_tool_errors_not_run_failures() {
     let root = tempdir("loop-malformed");
     let h = harness(&root).await;
     let prep = prep_for(&h).await;
-    let client = FakeClient::new(vec![
-        tool_response("c1", "read_file", "not json at all"),
-        json_response(r#"{"findings":[]}"#),
-    ]);
+    let client = FakeClient::laned(
+        vec![
+            tool_response("c1", "read_file", "not json at all"),
+            json_response(r#"{"findings":[]}"#),
+        ],
+        vec![],
+        vec![],
+        vec![],
+    );
 
     let (result, _capture) = run_engine(
         &client,
@@ -337,9 +408,9 @@ async fn malformed_arguments_become_tool_errors_not_run_failures() {
     let review = result.review.expect("review");
     assert!(review.findings.is_empty());
     let requests = client.requests.lock().expect("lock");
-    let err_text = requests[1]
-        .messages
+    let err_text = requests
         .iter()
+        .flat_map(|r| r.messages.iter())
         .filter_map(|m| m.content.as_deref())
         .find(|c| c.contains("invalid arguments"))
         .expect("per-call error fed back");
@@ -360,11 +431,12 @@ async fn call_budget_exhaustion_degrades_with_incomplete_summary() {
         name: "read_file".to_string(),
         arguments: r#"{"path":"src/main.rs"}"#.to_string(),
     });
-    let client = FakeClient::new(vec![
-        two_calls,
-        json_response(FINDING_JSON),
-        verifier_confirmed(),
-    ]);
+    let client = FakeClient::laned(
+        vec![two_calls, json_response(FINDING_JSON)],
+        vec![],
+        vec![],
+        vec![verifier_confirmed()],
+    );
     let budgets = LoopBudgets {
         max_calls: 1,
         ..LoopBudgets::default()
@@ -408,11 +480,15 @@ async fn round_budget_exhaustion_still_emits_final_findings() {
     let root = tempdir("loop-rounds");
     let h = harness(&root).await;
     let prep = prep_for(&h).await;
-    let client = FakeClient::new(vec![
-        tool_response("c1", "search", r#"{"pattern":"println"}"#),
-        json_response(FINDING_JSON),
-        verifier_confirmed(),
-    ]);
+    let client = FakeClient::laned(
+        vec![
+            tool_response("c1", "search", r#"{"pattern":"println"}"#),
+            json_response(FINDING_JSON),
+        ],
+        vec![],
+        vec![],
+        vec![verifier_confirmed()],
+    );
     let budgets = LoopBudgets {
         max_rounds: 1,
         ..LoopBudgets::default()
@@ -435,7 +511,7 @@ async fn past_deadline_degrades_without_calling() {
     let root = tempdir("loop-deadline");
     let h = harness(&root).await;
     let prep = prep_for(&h).await;
-    let client = FakeClient::new(vec![json_response(FINDING_JSON)]);
+    let client = FakeClient::laned(vec![json_response(FINDING_JSON)], vec![], vec![], vec![]);
     let budgets = LoopBudgets {
         deadline: Some(Instant::now() - Duration::from_secs(1)),
         ..LoopBudgets::default()
@@ -468,7 +544,7 @@ async fn pre_cancelled_token_aborts() {
     let root = tempdir("loop-cancel");
     let h = harness(&root).await;
     let prep = prep_for(&h).await;
-    let client = FakeClient::new(vec![json_response(FINDING_JSON)]);
+    let client = FakeClient::laned(vec![json_response(FINDING_JSON)], vec![], vec![], vec![]);
     let token = CancellationToken::new();
     token.cancel();
     let mut inp = inputs(&h.cfg, LoopBudgets::default());
@@ -499,10 +575,15 @@ async fn unknown_tool_recovers_as_per_call_error() {
     let root = tempdir("loop-unknown-tool");
     let h = harness(&root).await;
     let prep = prep_for(&h).await;
-    let client = FakeClient::new(vec![
-        tool_response("c1", "delete_everything", "{}"),
-        json_response(r#"{"findings":[]}"#),
-    ]);
+    let client = FakeClient::laned(
+        vec![
+            tool_response("c1", "delete_everything", "{}"),
+            json_response(r#"{"findings":[]}"#),
+        ],
+        vec![],
+        vec![],
+        vec![],
+    );
     let (result, _capture) = run_engine(
         &client,
         &prep,
@@ -519,9 +600,9 @@ async fn unknown_tool_recovers_as_per_call_error() {
         review.summary
     );
     let requests = client.requests.lock().expect("lock");
-    let err_text = requests[1]
-        .messages
+    let err_text = requests
         .iter()
+        .flat_map(|r| r.messages.iter())
         .filter_map(|m| m.content.as_deref())
         .find(|c| c.contains("unknown tool"))
         .expect("unknown-tool error fed back");
@@ -533,11 +614,15 @@ async fn tool_bytes_exhaustion_keeps_final_findings() {
     let root = tempdir("loop-tool-bytes");
     let h = harness(&root).await;
     let prep = prep_for(&h).await;
-    let client = FakeClient::new(vec![
-        tool_response("c1", "read_file", r#"{"path":"src/main.rs"}"#),
-        json_response(FINDING_JSON),
-        verifier_confirmed(),
-    ]);
+    let client = FakeClient::laned(
+        vec![
+            tool_response("c1", "read_file", r#"{"path":"src/main.rs"}"#),
+            json_response(FINDING_JSON),
+        ],
+        vec![],
+        vec![],
+        vec![verifier_confirmed()],
+    );
     let budgets = LoopBudgets {
         max_tool_bytes: 10,
         ..LoopBudgets::default()
@@ -571,7 +656,12 @@ async fn assistant_echo_preserves_extra_ids_order_and_round_shape() {
         "content": null,
         "thinking_blocks": [{"type": "thinking", "thinking": "plan"}],
     }));
-    let client = FakeClient::new(vec![resp, json_response(r#"{"findings":[]}"#)]);
+    let client = FakeClient::laned(
+        vec![resp, json_response(r#"{"findings":[]}"#)],
+        vec![],
+        vec![],
+        vec![],
+    );
     let (result, _capture) = run_engine(
         &client,
         &prep,
@@ -582,18 +672,33 @@ async fn assistant_echo_preserves_extra_ids_order_and_round_shape() {
     .expect("loop completes");
     assert_eq!(result.meta.tool_calls, 2, "both parallel calls executed");
     let requests = client.requests.lock().expect("lock");
-    assert_eq!(requests.len(), 2, "tool round + findings round");
+    let lane_requests: Vec<&ChatRequest> = requests
+        .iter()
+        .filter(|r| {
+            r.messages
+                .first()
+                .and_then(|m| m.content.as_deref())
+                .and_then(|c| c.split("## Lane focus").nth(1))
+                .is_some_and(|focus| {
+                    focus
+                        .split("\n\n## ")
+                        .next()
+                        .is_some_and(|seg| seg.contains("wrong behaviour, crashes"))
+                })
+        })
+        .collect();
+    assert_eq!(lane_requests.len(), 2, "tool round + findings round");
     assert_eq!(
-        requests[0].tool_choice.as_deref(),
+        lane_requests[0].tool_choice.as_deref(),
         Some("auto"),
         "tool rounds set tool_choice"
     );
     assert_eq!(
-        requests[0].reasoning_effort,
+        lane_requests[0].reasoning_effort,
         Some(caduceus::llm::types::ReasoningEffort::Low),
         "D14 tool-round reasoning"
     );
-    let second = &requests[1];
+    let second = lane_requests[1];
     let assistant = second
         .messages
         .iter()
@@ -658,11 +763,16 @@ async fn within_budget_garbage_repairs_once_then_degrades() {
     let root = tempdir("loop-garbage");
     let h = harness(&root).await;
     let prep = prep_for(&h).await;
-    let client = FakeClient::new(vec![
-        json_response("garbage one"),
-        json_response("garbage two"),
-        json_response("garbage three"),
-    ]);
+    let client = FakeClient::laned(
+        vec![
+            json_response("garbage one"),
+            json_response("garbage two"),
+            json_response("garbage three"),
+        ],
+        vec![],
+        vec![],
+        vec![],
+    );
     let (result, _capture) = run_engine(
         &client,
         &prep,
@@ -679,9 +789,17 @@ async fn within_budget_garbage_repairs_once_then_degrades() {
         review.summary
     );
     let requests = client.requests.lock().expect("lock");
-    assert_eq!(requests.len(), 3, "round, repair round, forced final");
+    assert_eq!(requests.len(), 5, "round, repair round, forced final");
     // The failed assistant reply is echoed before the repair note.
-    let second = &requests[1];
+    let second = requests
+        .iter()
+        .find(|r| {
+            r.messages
+                .iter()
+                .filter_map(|m| m.content.as_deref())
+                .any(|c| c == "garbage one")
+        })
+        .expect("repair request");
     assert!(
         second
             .messages
@@ -705,10 +823,15 @@ async fn forced_final_decode_failure_degrades_empty_pass() {
     let root = tempdir("loop-final-garbage");
     let h = harness(&root).await;
     let prep = prep_for(&h).await;
-    let client = FakeClient::new(vec![
-        tool_response("c1", "read_file", r#"{"path":"src/main.rs"}"#),
-        json_response("not a findings document"),
-    ]);
+    let client = FakeClient::laned(
+        vec![
+            tool_response("c1", "read_file", r#"{"path":"src/main.rs"}"#),
+            json_response("not a findings document"),
+        ],
+        vec![],
+        vec![],
+        vec![],
+    );
     let budgets = LoopBudgets {
         max_rounds: 1,
         ..LoopBudgets::default()
@@ -740,11 +863,33 @@ struct FailAfterClient {
 impl ChatClient for FailAfterClient {
     fn complete(
         &self,
-        _request: ChatRequest,
+        request: ChatRequest,
         _cancel: Option<CancellationToken>,
     ) -> std::pin::Pin<
         Box<dyn std::future::Future<Output = CaduceusResult<ChatResponse>> + Send + '_>,
     > {
+        let is_correctness_lane = request
+            .messages
+            .first()
+            .and_then(|m| m.content.as_deref())
+            .is_some_and(|c| {
+                c.split("## Lane focus")
+                    .nth(1)
+                    .unwrap_or("")
+                    .contains("wrong behaviour, crashes")
+            });
+        if !is_correctness_lane {
+            return Box::pin(async move {
+                Ok(ChatResponse {
+                    content: Some("{\"findings\":[]}".to_string()),
+                    tool_calls: Vec::new(),
+                    raw_message: None,
+                    usage: None,
+                    model: "fake-model".to_string(),
+                    finish_reason: Some("stop".to_string()),
+                })
+            });
+        }
         let mut calls = self.calls.lock().expect("lock");
         *calls += 1;
         if *calls == 1 {
@@ -792,10 +937,15 @@ async fn list_files_non_string_prefix_is_per_call_error() {
     let root = tempdir("loop-prefix-type");
     let h = harness(&root).await;
     let prep = prep_for(&h).await;
-    let client = FakeClient::new(vec![
-        tool_response("c1", "list_files", r#"{"prefix":42}"#),
-        json_response(r#"{"findings":[]}"#),
-    ]);
+    let client = FakeClient::laned(
+        vec![
+            tool_response("c1", "list_files", r#"{"prefix":42}"#),
+            json_response(r#"{"findings":[]}"#),
+        ],
+        vec![],
+        vec![],
+        vec![],
+    );
     let (result, _capture) = run_engine(
         &client,
         &prep,
@@ -807,9 +957,9 @@ async fn list_files_non_string_prefix_is_per_call_error() {
     let review = result.review.expect("review");
     assert!(review.findings.is_empty());
     let requests = client.requests.lock().expect("lock");
-    let err_text = requests[1]
-        .messages
+    let err_text = requests
         .iter()
+        .flat_map(|r| r.messages.iter())
         .filter_map(|m| m.content.as_deref())
         .find(|c| c.contains("must be a string"))
         .expect("per-call type error fed back");
@@ -836,7 +986,12 @@ async fn loop_malformed_candidate_drops_without_repair() {
     // on the nested `findings` field instead).
     let malformed = valid_inner.replace("\"confidence\":80", "\"confidence\":999");
     let doc = format!("{{\"findings\":[{malformed},{valid_inner}]}}");
-    let client = FakeClient::new(vec![json_response(&doc), verifier_confirmed()]);
+    let client = FakeClient::laned(
+        vec![json_response(&doc)],
+        vec![],
+        vec![],
+        vec![verifier_confirmed()],
+    );
 
     let (result, _capture) = run_engine(
         &client,
@@ -854,7 +1009,7 @@ async fn loop_malformed_candidate_drops_without_repair() {
     );
     assert_eq!(
         client.requests.lock().expect("lock").len(),
-        2,
+        4,
         "zero repair rounds consumed; one verifier call"
     );
 }
@@ -874,10 +1029,15 @@ async fn loop_forced_final_all_malformed_degrades_with_drops() {
         .trim_start_matches("{\"findings\":[")
         .trim_end_matches("]}");
     let final_doc = format!("{{\"findings\":[{inner},{inner}]}}");
-    let client = FakeClient::new(vec![
-        tool_response("c1", "read_file", r#"{"path":"src/main.rs"}"#),
-        json_response(&final_doc),
-    ]);
+    let client = FakeClient::laned(
+        vec![
+            tool_response("c1", "read_file", r#"{"path":"src/main.rs"}"#),
+            json_response(&final_doc),
+        ],
+        vec![],
+        vec![],
+        vec![],
+    );
     let budgets = LoopBudgets {
         max_rounds: 1,
         ..LoopBudgets::default()
@@ -916,7 +1076,12 @@ async fn loop_many_malformed_items_bounded_drops_and_repair_prompt() {
         .collect::<Vec<_>>()
         .join(",");
     let doc = format!("{{\"findings\":[{items}]}}");
-    let client = FakeClient::new(vec![json_response(&doc), json_response(&doc)]);
+    let client = FakeClient::laned(
+        vec![json_response(&doc), json_response(&doc)],
+        vec![],
+        vec![],
+        vec![],
+    );
 
     let (result, _capture) = run_engine(
         &client,
@@ -933,10 +1098,10 @@ async fn loop_many_malformed_items_bounded_drops_and_repair_prompt() {
         "aggregate excess counting preserves exact total"
     );
     let requests = client.requests.lock().expect("lock");
-    assert_eq!(requests.len(), 2, "round + one repair round");
-    let repair_note = requests[1]
-        .messages
+    assert_eq!(requests.len(), 4, "round + one repair round");
+    let repair_note = requests
         .iter()
+        .flat_map(|r| r.messages.iter())
         .filter_map(|m| m.content.as_deref())
         .find(|c| c.contains("could not be used"))
         .expect("repair note present");
