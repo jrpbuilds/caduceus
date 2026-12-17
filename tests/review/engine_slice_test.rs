@@ -440,6 +440,158 @@ async fn style_blocking_is_downgraded_to_warning() {
     let review = result.review.expect("review");
     assert_eq!(review.findings.len(), 1);
     assert_eq!(review.findings[0].severity, Severity::Warning);
+    assert_eq!(
+        review.findings[0].proposed_severity,
+        Some(Severity::Blocking),
+        "downgraded row stamps the finder proposal"
+    );
+    assert_eq!(
+        review.findings[0].confidence, 70,
+        "confidence untouched by cap"
+    );
+}
+
+/// One-candidate conversion probe (slice-1 A5 matrix homes per
+/// R7): scripts a single finder candidate at conf 70 through
+/// `run_engine` and asserts the wire row's severity, proposal
+/// stamp, and untouched confidence. Messages are static text.
+async fn assert_conversion(
+    label: &str,
+    category: &str,
+    severity_wire: &str,
+    expected_severity: Severity,
+    expected_proposed: Option<Severity>,
+) {
+    let root = tempdir(label);
+    let h = harness(&root, false).await;
+    let prep = prep_for(&h).await;
+    let body = format!(
+        r#"{{"findings":[{{"severity":"{severity_wire}","category":"{category}","confidence":70,"title":"conversion probe","body":"unclear","path":"src/main.rs","line":1,"line_end":1,"symbol":null,"evidence":[{{"path":"src/main.rs","line_start":1,"line_end":1}}],"repro":null,"remediation":null}}]}}"#
+    );
+    let client = FakeClient::new(vec![json_response(&body)]);
+    let result = run_engine(&client, &prep, &h.tools, &inputs(&h.cfg))
+        .await
+        .expect("engine run");
+    let review = result.review.expect("review");
+    assert_eq!(review.findings.len(), 1, "exactly one converted finding");
+    let row = &review.findings[0];
+    assert_eq!(
+        row.severity, expected_severity,
+        "converted severity mismatch"
+    );
+    assert_eq!(
+        row.proposed_severity, expected_proposed,
+        "proposed severity stamp mismatch"
+    );
+    assert_eq!(row.confidence, 70, "confidence passes through untouched");
+}
+
+#[tokio::test]
+async fn docs_blocking_is_downgraded_to_warning() {
+    assert_conversion(
+        "slice-docs-cap",
+        "docs",
+        "blocking",
+        Severity::Warning,
+        Some(Severity::Blocking),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn tests_blocking_is_downgraded_to_warning() {
+    assert_conversion(
+        "slice-tests-cap",
+        "tests",
+        "blocking",
+        Severity::Warning,
+        Some(Severity::Blocking),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn other_blocking_is_downgraded_to_warning() {
+    assert_conversion(
+        "slice-other-cap",
+        "other",
+        "blocking",
+        Severity::Warning,
+        Some(Severity::Blocking),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn correctness_blocking_is_not_capped() {
+    assert_conversion(
+        "slice-correctness-uncapped",
+        "correctness",
+        "blocking",
+        Severity::Blocking,
+        None,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn security_blocking_is_not_capped() {
+    assert_conversion(
+        "slice-security-uncapped",
+        "security",
+        "blocking",
+        Severity::Blocking,
+        None,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn performance_blocking_is_not_capped() {
+    assert_conversion(
+        "slice-performance-uncapped",
+        "performance",
+        "blocking",
+        Severity::Blocking,
+        None,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn api_compat_blocking_is_not_capped() {
+    assert_conversion(
+        "slice-api-compat-uncapped",
+        "api_compat",
+        "blocking",
+        Severity::Blocking,
+        None,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn tests_warning_passes_unchanged() {
+    assert_conversion(
+        "slice-tests-warning",
+        "tests",
+        "warning",
+        Severity::Warning,
+        None,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn style_suggestion_passes_unchanged() {
+    assert_conversion(
+        "slice-style-suggestion",
+        "style",
+        "suggestion",
+        Severity::Suggestion,
+        None,
+    )
+    .await;
 }
 
 #[tokio::test]
