@@ -2328,6 +2328,51 @@ async fn syntax_broken_item_drops_and_valid_sibling_publishes() {
     );
 }
 
+/// Barkley gen-1 follow-up: the recovery scanner is string-
+/// and nesting-aware — a valid item whose string fields
+/// carry `,`, `]`, `}`, `[` and an escaped quote decodes as
+/// ONE candidate (no spurious split into drops) beside a
+/// syntax-broken sibling.
+#[tokio::test]
+async fn recovery_scanner_ignores_delimiters_inside_strings() {
+    let root = tempdir("slice-decode-scanstrings");
+    let h = harness(&root, false).await;
+    let prep = prep_for(&h).await;
+    let nasty = VALID_CANDIDATE.replace("hardcoded secret", r#"a, b ] c } [ \"q\" end"#);
+    let doc = format!("{{\"findings\":[{nasty},{{\"severity\":\"warning\",}}]}}");
+    let client = FakeClient::laned(
+        vec![],
+        vec![json_response(&doc)],
+        vec![],
+        vec![verifier_confirmed()],
+    );
+
+    let (result, _capture) = run_engine(&client, &prep, &h.tools, &inputs(&h.cfg))
+        .await
+        .expect("string-delimiter doc recovers the valid sibling");
+    validate_review_result_v3(&result).expect("valid v3");
+    let review = result.review.expect("review present");
+    assert_eq!(
+        review.findings.len(),
+        1,
+        "delimiter-carrying valid item publishes as one candidate"
+    );
+    assert_eq!(review.findings[0].title, r#"a, b ] c } [ "q" end"#);
+    assert!(
+        review.summary.contains("- invalid_candidate: 1"),
+        "only the syntax-broken sibling counts as a decode drop"
+    );
+    assert!(
+        result.meta.degraded_reason.is_none(),
+        "clean first-pass publish carries no degraded note"
+    );
+    assert_eq!(
+        client.requests.lock().expect("lock").len(),
+        4,
+        "one send per lane plus verifier; zero repair calls"
+    );
+}
+
 #[tokio::test]
 async fn truncated_final_syntax_item_drops_and_sibling_publishes() {
     // #519: output truncated mid-item (EOF inside the final
