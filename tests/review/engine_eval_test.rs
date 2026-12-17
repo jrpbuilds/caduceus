@@ -379,8 +379,11 @@ fn score_checked(
 
 /// Scoring-side band-pair synthesis over capture rows:
 /// persist iff `final_confidence >= persist_at` or the row
-/// is error-persist; blocking iff `final_confidence >=
-/// blocking_at`. Synthesised rows are never written back.
+/// is error-persist; severity upgrades to blocking iff
+/// `final_confidence >= blocking_at`, otherwise the row's
+/// `proposed_severity` is preserved (error-persist rows
+/// carry no confidence and persist at proposed severity).
+/// Synthesised rows are never written back.
 fn score_band_pair(expected: &[Expected], captures: &[SweepCaptureRow], pair: BandPair) -> Score {
     let preds: Vec<Predicted> = captures
         .iter()

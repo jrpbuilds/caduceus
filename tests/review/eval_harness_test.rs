@@ -580,6 +580,7 @@ struct CaseOutcome {
     status: String,
     persist_count: usize,
     meta: Value,
+    finding_gates: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -602,7 +603,7 @@ fn status_allowed(status: &str) -> bool {
 /// production provisional derivation arms over JSON values:
 /// gate did not run, or a finding gate is gate-off /
 /// verifier-error, reads provisional.
-fn stratum_of(meta: &Value, finding_gates: &[&str]) -> &'static str {
+fn stratum_of(meta: &Value, finding_gates: &[String]) -> &'static str {
     let gate_ran = meta
         .get("gate_ran")
         .and_then(Value::as_bool)
@@ -610,7 +611,7 @@ fn stratum_of(meta: &Value, finding_gates: &[&str]) -> &'static str {
     if !gate_ran
         || finding_gates
             .iter()
-            .any(|g| matches!(*g, "gate_off" | "verifier_error"))
+            .any(|g| matches!(g.as_str(), "gate_off" | "verifier_error"))
     {
         "provisional"
     } else {
@@ -630,12 +631,11 @@ fn predictions_artefact(
         if !status_allowed(&outcome.status) {
             return Err(PredError::UnknownStatus(outcome.status.clone()));
         }
-        let gates: Vec<&str> = Vec::new();
         cases.push(json!({
             "case_id": outcome.case_id,
             "status": outcome.status,
             "persist_count": outcome.persist_count,
-            "stratum": stratum_of(&outcome.meta, &gates),
+            "stratum": stratum_of(&outcome.meta, &outcome.finding_gates),
             "mirror_mode": if outcome.status == "mirror-unavailable" { "mirror-unavailable" } else { "degraded" },
         }));
     }
@@ -1034,18 +1034,21 @@ fn harness_predictions_shape_lists_every_case_once() {
             status: "ok".to_string(),
             persist_count: 2,
             meta: json!({"gate_ran": false}),
+            finding_gates: Vec::new(),
         },
         CaseOutcome {
             case_id: "c2".to_string(),
             status: "mirror-unavailable".to_string(),
             persist_count: 0,
             meta: json!({"gate_ran": true}),
+            finding_gates: vec!["gate_off".to_string()],
         },
         CaseOutcome {
             case_id: "c3".to_string(),
             status: "skipped-oversized:src/big.rs".to_string(),
             persist_count: 0,
             meta: json!({"gate_ran": true}),
+            finding_gates: Vec::new(),
         },
     ];
     let artefact = predictions_artefact(&outcomes, "abcd1234", RUBRIC_VERSION, "70/40", "m1")
@@ -1055,6 +1058,10 @@ fn harness_predictions_shape_lists_every_case_once() {
     assert_eq!(
         cases[0]["stratum"], "provisional",
         "gate-off derives provisional"
+    );
+    assert_eq!(
+        cases[1]["stratum"], "provisional",
+        "gate_off finding derives provisional despite gate_ran"
     );
     assert_eq!(cases[1]["mirror_mode"], "mirror-unavailable");
     assert_eq!(artefact["corpus_hash8"], "abcd1234");
