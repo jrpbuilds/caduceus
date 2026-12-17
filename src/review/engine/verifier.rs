@@ -428,6 +428,7 @@ pub async fn verify_cluster<C: ChatClient>(
                     sends,
                     usage,
                     model_reported,
+                    span_read,
                 ));
             }
             if deadline_expired(inputs) {
