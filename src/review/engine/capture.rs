@@ -88,7 +88,8 @@ pub struct CaptureCluster {
     pub static_tier: Option<String>,
     pub representative_evidence_resolved: bool,
     /// Cap-bounded like `CaptureRow::union_n` (dedupe's
-    /// evidence cap); see that field.
+    /// evidence cap, non-exempt representatives only); see
+    /// that field.
     pub evidence_union_n: usize,
 }
 
@@ -123,10 +124,15 @@ pub struct CaptureRow {
     pub effective_severity: Severity,
     pub finder_confidence: u8,
     pub evidence_resolved: bool,
-    /// Post-dedupe evidence union size for this cluster.
-    /// Cap-bounded: dedupe stops unioning at
-    /// `MAX_EVIDENCE_PER_FINDING`, so heavily-merged
-    /// clusters record the cap, not the true union size.
+    /// Post-dedupe representative evidence count. Non-exempt
+    /// representatives keep their own entries first, then
+    /// each absorbed member in priority order (that member's
+    /// entries in their existing order), skipping an entry
+    /// already present, and stop appending at
+    /// `MAX_EVIDENCE_PER_FINDING`: past that cap the recorded
+    /// count is the cap, not the uncapped count of distinct
+    /// entries. Exempt representatives record only their own
+    /// evidence length; member evidence is not appended.
     pub union_n: usize,
     /// Decoded verifier outcome (outcome rows only).
     pub verifier: Option<CaptureVerifier>,

@@ -11,7 +11,9 @@
 //! severity/confidence blending; that seam belongs to the Phase 2
 //! verifier/gate over captured candidates, not to dedupe).
 //! Remediation/repro fall back to the next member only when the
-//! representative has none. Evidence unions (deduped, capped).
+//! representative has none, unless exempt. Evidence unions
+//! (deduped, capped) likewise apply only to non-exempt
+//! representatives; exempt rows keep only their own evidence.
 //! Clustering compares against the representative only, so ±5
 //! windows cannot chain (10~15~20 stays two clusters).
 
