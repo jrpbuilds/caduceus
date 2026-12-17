@@ -46,14 +46,15 @@ never upgrades its severity.
 Category ceilings are hard maxima on what may persist,
 whatever confidence says. Only `correctness`, `security`,
 `performance`, and `api_compat` may ever persist as
-`blocking`, and only under the proof burdens below. `tests`
+`blocking`, and only under the proof burdens in Evidence
+rules below. `tests`
 findings are never `blocking`: propose `warning` for missing
 coverage and let the daemon conversion cap any disobedient
 `blocking` proposal to `warning`. `other` findings are never
 `blocking`: propose `warning` for a real residual defect, and
 if the defect meets the blocking definition, name its true
-category instead. State why correctness, security,
-performance, and api_compat do not fit. `docs` and `style`
+category instead. State why `correctness`, `security`,
+`performance`, and `api_compat` do not fit. `docs` and `style`
 findings are never `blocking`.
 
 Classify by root cause, not by the label that flatters the
