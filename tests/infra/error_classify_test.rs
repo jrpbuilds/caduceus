@@ -194,3 +194,64 @@ fn terminal_for_truncated_diff_listing() {
     };
     assert_eq!(classify_error(&transient), FailureClass::Infrastructure);
 }
+
+/// O6 · NoPublish classification follows the preserved
+/// source error, whatever it carries.
+#[test]
+fn no_publish_classify_recurses_to_source() {
+    let terminal = CaduceusError::NoPublish {
+        capture: None,
+        source: Box::new(CaduceusError::LlmApi {
+            status: 401,
+            message: "bad key".to_string(),
+        }),
+    };
+    assert_eq!(classify_error(&terminal), FailureClass::Terminal);
+
+    let worker = CaduceusError::NoPublish {
+        capture: None,
+        source: Box::new(CaduceusError::Other("boom".to_string())),
+    };
+    assert_eq!(classify_error(&worker), FailureClass::Worker);
+
+    // The terminal-budget predicate follows the source too.
+    assert!(classify_error(&terminal).is_terminal());
+    assert!(!classify_error(&worker).is_terminal());
+}
+
+/// O6 · NoPublish exit code follows the preserved source,
+/// so a rate-limited source keeps its zero exit.
+#[test]
+fn no_publish_exit_code_recurses_to_source() {
+    let limited = CaduceusError::NoPublish {
+        capture: None,
+        source: Box::new(CaduceusError::RateLimited {
+            reset_at: 0,
+            remaining: 0,
+            limit: None,
+        }),
+    };
+    assert_eq!(limited.exit_code(), std::process::ExitCode::from(0));
+
+    let other = CaduceusError::NoPublish {
+        capture: None,
+        source: Box::new(CaduceusError::Other("boom".to_string())),
+    };
+    assert_eq!(other.exit_code(), std::process::ExitCode::from(1));
+}
+
+/// O6 · NoPublish Display is a static phrase: the source
+/// text never renders through it.
+#[test]
+fn no_publish_display_is_static() {
+    let err = CaduceusError::NoPublish {
+        capture: None,
+        source: Box::new(CaduceusError::Other("source-marker-text".to_string())),
+    };
+    let display = err.to_string();
+    assert_eq!(display, "review did not publish");
+    assert!(
+        !display.contains("source-marker-text"),
+        "Display omits the source text"
+    );
+}

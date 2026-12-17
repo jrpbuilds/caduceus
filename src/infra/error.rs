@@ -241,6 +241,19 @@ pub enum CaduceusError {
     #[error("operation cancelled")]
     Cancelled,
 
+    /// The review engine refused publication (a fatal lane
+    /// error after the reap). The carried capture is the
+    /// partial record persisted beside the failure; the
+    /// source error drives classification, exit code, and
+    /// retry routing unchanged. Display and Debug render
+    /// static text plus capture presence only — record
+    /// content never renders through the error.
+    #[error("review did not publish")]
+    NoPublish {
+        capture: Option<Box<crate::review::engine::capture::CaptureRecord>>,
+        source: Box<CaduceusError>,
+    },
+
     /// The worker pool has no available permits. Current depth
     /// and max depth are surfaced so the caller can decide
     /// whether to retry immediately or route to NeedsAttention.
@@ -613,6 +626,14 @@ impl fmt::Debug for CaduceusError {
                 issue_key, stale_token, current_token
             ),
             CaduceusError::Cancelled => "Cancelled".to_string(),
+            CaduceusError::NoPublish { capture, .. } => format!(
+                "NoPublish {{ capture: {} }}",
+                if capture.is_some() {
+                    "present"
+                } else {
+                    "absent"
+                }
+            ),
             CaduceusError::PoolSaturated {
                 current_depth,
                 max_depth,
@@ -819,6 +840,7 @@ impl CaduceusError {
         match self {
             CaduceusError::Cancelled => ExitCode::from(0),
             CaduceusError::RateLimited { .. } => ExitCode::from(0),
+            CaduceusError::NoPublish { source, .. } => source.exit_code(),
             _ => ExitCode::from(1),
         }
     }

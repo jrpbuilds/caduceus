@@ -213,6 +213,7 @@ pub(crate) enum QuietSkipKind {
 /// — never message text.
 pub(crate) fn quiet_skip_kind(err: &CaduceusError) -> Option<QuietSkipKind> {
     match err {
+        CaduceusError::NoPublish { source, .. } => quiet_skip_kind(source),
         CaduceusError::HeadShaUnavailable { .. } => Some(QuietSkipKind::HeadShaUnavailable),
         CaduceusError::ReviewGone { reason } => Some(QuietSkipKind::PrGone {
             reason: reason.clone(),
