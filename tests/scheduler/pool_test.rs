@@ -1,9 +1,11 @@
-//! Unit tests for the bounded concurrency pool with per-repository
-//! exclusion.
+//! Unit tests for the bounded concurrency pool with per-target
+//! exclusion and the per-repo concurrency cap.
 //!
 //! Tests cover:
 //! - Parallelism limit enforcement
-//! - Repository exclusion (same repo serializes, distinct repos concurrent)
+//! - Default per-repo cap 1 (same repo serializes, distinct repos
+//!   concurrent); overlap at higher caps is pinned in
+//!   `per_repo_parallelism_test.rs`
 //! - Backpressure / saturation (timeout returns PoolSaturated)
 //! - Shutdown / drain (drain stops admission, in-flight workers complete)
 
@@ -19,10 +21,9 @@ fn drain_config() -> DrainConfig {
 #[tokio::test]
 async fn parallelism_limit_enforced() {
     // GIVEN worker_parallelism = 2
-    // NOTE: distinct repos on purpose — per-repo exclusion is exercised
-    // by `same_repo_exclusion_serializes` below. Using the same repo here
-    // would deadlock because the first permit holds the exclusion lock
-    // and the next admit would block waiting for it.
+    // NOTE: distinct repos on purpose — per-repo behaviour is exercised
+    // by `same_repo_default_cap_serializes_and_same_revision_refused`
+    // below (default cap 1 refuses same-repo overlap).
     let pool = Pool::new(2, drain_config());
     let mut permits = Vec::new();
 
@@ -51,44 +52,45 @@ async fn parallelism_limit_enforced() {
 }
 
 #[tokio::test]
-async fn same_repo_exclusion_serializes() {
-    // GIVEN worker_parallelism = 2
-    let pool = Arc::new(Pool::new(2, drain_config()));
-    let started = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let finished = Arc::new(std::sync::atomic::AtomicBool::new(false));
+async fn same_repo_default_cap_serializes_and_same_revision_refused() {
+    // GIVEN worker_parallelism = 2 with the default per-repo cap of 1
+    // (#578: same-repo overlap requires raising the cap explicitly).
+    let pool = Pool::new(2, drain_config());
+    let repo = "owner/same-repo";
+    let target_a = "repo:owner/same-repo#1@aaaa";
+    let target_b = "repo:owner/same-repo#2@bbbb";
 
-    // WHEN two admissions for the SAME repo are submitted concurrently
-    let pool1 = Arc::clone(&pool);
-    let started1 = Arc::clone(&started);
-    let finished1 = Arc::clone(&finished);
-    let handle1 = tokio::spawn(async move {
-        let _admit = pool1
-            .admit("owner/same-repo", "owner/same-repo")
-            .await
-            .unwrap();
-        started1.store(true, std::sync::atomic::Ordering::SeqCst);
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        finished1.store(true, std::sync::atomic::Ordering::SeqCst);
-    });
+    // WHEN the first target of the repo is admitted and held
+    let held = pool.admit(target_a, repo).await.unwrap();
 
-    // Spawn the second with a small delay so permit 1 is acquired first
-    tokio::time::sleep(Duration::from_millis(5)).await;
-    let pool2 = Arc::clone(&pool);
-    let handle2 = tokio::spawn(async move {
-        let _admit = pool2
-            .admit("owner/same-repo", "owner/same-repo")
-            .await
-            .unwrap();
-    });
+    // THEN a second admission for the IDENTICAL target is refused
+    // (PoolSaturated -> the dispatch loop requeues; the revision
+    // never executes twice concurrently)
+    let same_revision = pool.admit(target_a, repo).await;
+    assert!(
+        matches!(
+            same_revision,
+            Err(caduceus::CaduceusError::PoolSaturated { .. })
+        ),
+        "identical revision must be refused while held, got {same_revision:?}"
+    );
 
-    // THEN the first is started before the second (exclusion held)
-    tokio::time::sleep(Duration::from_millis(20)).await;
-    assert!(started.load(std::sync::atomic::Ordering::SeqCst));
-    // The second should not have finished yet because the first holds the exclusion
-    // (but it may have started since parallelism = 2 and semaphore is available)
+    // AND a DISTINCT target of the same repo is also refused at the
+    // default cap of 1 (today's serial behaviour, preserved)
+    let distinct = pool.admit(target_b, repo).await;
+    assert!(
+        matches!(distinct, Err(caduceus::CaduceusError::PoolSaturated { .. })),
+        "distinct same-repo target must wait at default cap 1, got {distinct:?}"
+    );
 
-    handle1.await.unwrap();
-    handle2.await.unwrap();
+    // WHEN the holder is dropped
+    drop(held);
+
+    // THEN the distinct target admits immediately (serial drain)
+    let _next = pool
+        .admit(target_b, repo)
+        .await
+        .expect("distinct target admits after holder drops at cap 1");
 }
 
 #[tokio::test]

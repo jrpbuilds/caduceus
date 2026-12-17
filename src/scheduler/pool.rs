@@ -1,21 +1,35 @@
-//! Bounded concurrency worker pool with per-repository exclusion.
+//! Bounded concurrency worker pool with per-target exclusion and a
+//! per-repository concurrency cap.
 //!
 //! The [`Pool`] gates all worker dispatch through a combination of:
 //!
 //! - A `tokio::sync::Semaphore` sized by `worker_parallelism` for global
 //!   slot control.
-//! - A [`RepoExclusionMap`](super::exclusion::RepoExclusionMap) that
-//!   serialises admissions for the same repository inside the process.
+//! - A per-repo counting semaphore sized by the per-repo cap
+//!   (`per_repo_parallelism`, default 1): at most that many workers
+//!   for one repository may be in flight at once, across distinct
+//!   targets.
+//! - A [`RepoExclusionMap`](super::exclusion::RepoExclusionMap) keyed
+//!   by admission identity (the per-target lease key) that refuses a
+//!   second concurrent admission for the identical target inside the
+//!   process.
 //! - When configured, a host-wide [`LeaseStore`](super::leases::LeaseStore)
-//!   consulted before the in-process exclusion; this is what promotes
-//!   the per-repo "one worker at a time" contract from process-local to
-//!   host-local so two overlapping cron ticks cannot exceed
-//!   `worker_parallelism`.
-//! - A draining flag that stops new admissions and awaits in-flight
-//!   workers during graceful shutdown.
+//!   consulted before the in-process gates, keyed per target (one PR
+//!   revision or one issue) with fencing tokens; this promotes the
+//!   per-target exclusion from process-local to host-local so two
+//!   overlapping cron ticks cannot execute the same revision twice.
 //!
-//! The [`Admission`] guard releases the semaphore permit, the per-repo
-//! mutex guard, and (when configured) the lease on drop.
+//! Precedence (#578): the effective same-repo concurrency is
+//! `min(global permits available, per-repo cap)`. Raising
+//! `worker_parallelism` alone widens execution across repositories;
+//! overlapping same-repo targets additionally requires raising the
+//! per-repo cap. At the default cap of 1 the pool preserves the
+//! historical one-worker-per-repository serialisation.
+//!
+//! The [`Admission`] guard releases the global semaphore permit, the
+//! per-repo cap permit, the per-target mutex guard, and (when
+//! configured) the lease on drop.
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
@@ -74,17 +88,18 @@ impl std::fmt::Display for PoolState {
 
 /// Outcome of [`Pool::admit`].
 ///
-/// `Admitted` holds a permit guard and an exclusion guard — both are
-/// released on drop. The error variants mirror the corresponding
-/// [`CaduceusError`] variants but carry owned guard fields so the
-/// caller can inspect them without a reference to the pool.
+/// `Admitted` holds a global permit guard, a per-repo cap permit, a
+/// per-target exclusion guard, and optionally a lease guard — all
+/// released on drop.
 pub enum Admission {
-    /// Admission succeeded. The caller holds a semaphore permit, a
-    /// per-repo exclusion lock, and (when the pool was built with a
-    /// `LeaseStore`) a host-wide per-repo lease. All three are
-    /// released when this value is dropped.
+    /// Admission succeeded. The caller holds a global semaphore
+    /// permit, a per-repo cap permit, a per-target exclusion lock,
+    /// and (when the pool was built with a `LeaseStore`) a host-wide
+    /// per-target lease. All four are released when this value is
+    /// dropped.
     Admitted {
         _permit: OwnedSemaphorePermit,
+        _repo_permit: OwnedSemaphorePermit,
         _exclusion: OwnedMutexGuard<()>,
         _lease: Option<LeaseGuard>,
     },
@@ -114,31 +129,46 @@ impl std::fmt::Debug for Admission {
     }
 }
 
-/// Bounded concurrency worker pool with per-repository exclusion.
+/// Bounded concurrency worker pool with per-target exclusion and a
+/// per-repository concurrency cap.
 ///
 /// The pool is shared across tick dispatches via `Arc<Pool>`. The
-/// design is in-memory only for the semaphore and exclusion map —
+/// design is in-memory only for the semaphores and exclusion map —
 /// they reset on daemon restart, which is safe because scheduler
 /// leases already guard against concurrent scheduler transactions.
-/// When configured with a `LeaseStore`, the per-repo lease persists
-/// across restarts so overlapping ticks on different processes (or
-/// the same process after a crash before TTL expiry) cannot exceed
-/// `worker_parallelism` host-wide.
+/// When configured with a `LeaseStore`, the per-target lease
+/// persists across restarts so overlapping ticks on different
+/// processes (or the same process after a crash before TTL expiry)
+/// cannot execute the same revision twice concurrently.
+///
+/// Same-repo concurrency is bounded by BOTH knobs: the global
+/// semaphore (`worker_parallelism`) and the per-repo cap
+/// ([`Pool::with_per_repo_parallelism`], default 1). The effective
+/// same-repo concurrency is `min(global permits available,
+/// per-repo cap)`.
 pub struct Pool {
     /// Global slot counter. Sized by `worker_parallelism`.
     semaphore: Arc<Semaphore>,
     /// Maximum number of permits (worker_parallelism).
     max_permits: u32,
-    /// Per-repository exclusion locks.
+    /// Per-repository concurrency cap. At most this many distinct
+    /// targets of one repository may be in flight at once.
+    /// Default 1 (historical serialisation).
+    per_repo_cap: u32,
+    /// Lazily created per-repo counting semaphores, each sized
+    /// `per_repo_cap`, keyed by lower-cased `owner/repo`.
+    repo_permits: Mutex<HashMap<String, Arc<Semaphore>>>,
+    /// Per-target exclusion locks, keyed by admission identity
+    /// (the per-target lease key).
     excl_map: RepoExclusionMap,
     /// Draining flag. Once set, `admit` returns `DrainTimeout`.
     draining: std::sync::Mutex<bool>,
     /// Drain configuration.
     drain_config: DrainConfig,
     /// Optional host-wide lease store. When `Some`, `admit` consults
-    /// the lease store before the in-process exclusion and semaphore
-    /// so the per-repo "one worker at a time" contract is enforced
-    /// across all processes sharing the store.
+    /// the lease store before the in-process gates so the
+    /// per-target exclusion (same revision never twice concurrently)
+    /// is enforced across all processes sharing the store.
     /// Wrapped in `OnceLock` so the SQLite connection is opened
     /// lazily — only the first `admit` call touches disk. Idle
     /// ticks (no admissions) don't create `state.db`.
@@ -158,21 +188,27 @@ impl std::fmt::Debug for Pool {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Pool")
             .field("max_permits", &self.semaphore.available_permits())
+            .field("per_repo_cap", &self.per_repo_cap)
             .field("drain_config", &self.drain_config)
             .finish()
     }
 }
 
 impl Pool {
-    /// Create a new pool with `parallelism` slots and the given drain
-    /// configuration. No lease store is configured — the in-process
-    /// exclusion map is the only per-repo gate. Production cron ticks
-    /// build the pool via [`Pool::with_lease_store`] so the per-repo
-    /// "one worker at a time" contract is enforced host-wide.
+    /// Create a new pool with `parallelism` global slots and the
+    /// given drain configuration. The per-repo cap defaults to 1
+    /// (historical one-worker-per-repository behaviour); raise it
+    /// with [`Pool::with_per_repo_parallelism`]. No lease store is
+    /// configured — the in-process exclusion map is the only
+    /// per-target gate. Production cron ticks build the pool via
+    /// [`Pool::with_lease_store_dir`] so per-target exclusion is
+    /// enforced host-wide.
     pub fn new(parallelism: u32, drain_config: DrainConfig) -> Self {
         Self {
             semaphore: Arc::new(Semaphore::new(parallelism as usize)),
             max_permits: parallelism,
+            per_repo_cap: 1,
+            repo_permits: Mutex::new(HashMap::new()),
             excl_map: RepoExclusionMap::new(),
             draining: std::sync::Mutex::new(false),
             drain_config,
@@ -219,32 +255,78 @@ impl Pool {
         self
     }
 
+    /// Builder: set the per-repository concurrency cap — the
+    /// maximum number of distinct targets (PR revisions or issues)
+    /// of one repository that may be in flight concurrently.
+    /// Default 1. A cap of 0 is clamped to 1 (config load rejects
+    /// 0; the clamp only guards hand-built pools).
+    ///
+    /// The cap binds independently of the global `max_permits`:
+    /// effective same-repo concurrency is
+    /// `min(global permits available, per_repo_cap)`.
+    pub fn with_per_repo_parallelism(mut self, cap: u32) -> Self {
+        self.per_repo_cap = cap.max(1);
+        self
+    }
+
+    /// The configured per-repository concurrency cap.
+    pub fn per_repo_parallelism(&self) -> u32 {
+        self.per_repo_cap
+    }
+
+    /// Get or lazily create the counting semaphore for `repo_key`
+    /// (already lower-cased by the caller), sized `per_repo_cap`.
+    fn repo_semaphore(&self, repo_key: &str) -> Arc<Semaphore> {
+        let mut permits = self.repo_permits.lock().expect("repo permits lock");
+        permits
+            .entry(repo_key.to_string())
+            .or_insert_with(|| Arc::new(Semaphore::new(self.per_repo_cap as usize)))
+            .clone()
+    }
+
     /// Attempt to admit a new worker for the given `issue_key` and
     /// `repo_key`.
     ///
     /// The two arguments are intentionally distinct: `issue_key` is
-    /// what gets recorded in the lease store (callers use a synthetic
-    /// `repo:<owner>/<repo>` prefix to keep the row self-documenting
-    /// in `sqlite3` inspection), and `repo_key` is the raw
-    /// `<owner>/<repo>` used by the in-process exclusion map.
+    /// the per-target admission identity — what gets recorded in the
+    /// lease store and used as the in-process exclusion key.
+    /// Callers build it per target with a synthetic `repo:` prefix
+    /// to keep the row self-documenting in `sqlite3` inspection,
+    /// e.g. `repo:<owner>/<repo>#<pr>@<head_sha>` for a review or
+    /// `repo:<owner>/<repo>#<issue>` for an issue fix. `repo_key`
+    /// is the bare `<owner>/<repo>` slug used only for the per-repo
+    /// concurrency cap (normalised to lower case in-pool; GitHub
+    /// slugs are case-insensitive).
     ///
     /// The admission flow:
     /// 1. Check the draining flag — if set, return `DrainTimeout`.
-    /// 2. If a `LeaseStore` is configured, acquire the per-repo
-    ///    lease. `LeadershipContended` maps to `PoolSaturated` so the
-    ///    dispatch loop's existing retry path is reused unchanged;
-    ///    `LeaseStale` is propagated as-is so the operator sees a
-    ///    hard infrastructure failure.
-    /// 3. Acquire the per-repo exclusion lock (via `excl_map`).
-    /// 4. Acquire a semaphore permit within `backpressure_budget`.
-    /// 5. On timeout, return `PoolSaturated`.
-    /// 6. On success, return `Admitted` with permit + exclusion +
-    ///    optional lease guards.
+    /// 2. If a `LeaseStore` is configured, acquire the per-target
+    ///    lease for `issue_key`. `LeadershipContended` (the same
+    ///    revision already executing host-wide) maps to
+    ///    `PoolSaturated` so the dispatch loop's existing retry
+    ///    path requeues instead of failing; `LeaseStale` is
+    ///    propagated as-is so the operator sees a hard
+    ///    infrastructure failure.
+    /// 3. Try-lock the per-target exclusion (via `excl_map`, keyed
+    ///    by `issue_key`). Failure means the identical target is
+    ///    already admitted in-process: return `PoolSaturated`.
+    /// 4. Try-acquire a per-repo cap permit for `repo_key`.
+    ///    Failure means `per_repo_cap` distinct targets of this
+    ///    repo are already in flight: return `PoolSaturated` (the
+    ///    caller requeues; never a terminal failure).
+    /// 5. Acquire a global semaphore permit within
+    ///    `backpressure_budget`. On timeout, return
+    ///    `PoolSaturated`.
+    /// 6. On success, return `Admitted` with global permit + repo
+    ///    permit + per-target exclusion + optional lease guards.
     ///
-    /// The lease is acquired before the exclusion lock and the
-    /// semaphore permit so the host-wide gate fails fast without
-    /// touching the heavier in-process primitives on contention. The
-    /// lease is released by `LeaseGuard`'s `Drop` impl (RAII).
+    /// The lease is acquired first so the host-wide gate fails fast
+    /// without touching the heavier in-process primitives on
+    /// contention. Steps 3–4 are non-blocking try-acquires, so a
+    /// saturated repo never stalls dispatch of other repos'
+    /// entries behind it. Every guard acquired so far is released
+    /// by RAII `Drop` on the error paths (the lease via
+    /// `LeaseGuard`'s `Drop` impl).
     pub async fn admit(&self, issue_key: &str, repo_key: &str) -> Result<Admission, CaduceusError> {
         // 1. Check draining flag.
         {
@@ -256,9 +338,10 @@ impl Pool {
             }
         }
 
-        // 2. Host-wide per-repo lease (when configured). The connection
-        // is opened lazily here (via the OnceLock) so idle ticks that
-        // never reach this point don't create state.db.
+        // 2. Host-wide per-target lease (when configured). The
+        // connection is opened lazily here (via the OnceLock) so
+        // idle ticks that never reach this point don't create
+        // state.db.
         let lease_guard = if let Some(store_cell) = &self.lease_store {
             // Resolve or lazily open the lease store on first use.
             let store_arc = if let Some(dir) = &self.lease_store_dir {
@@ -299,15 +382,47 @@ impl Pool {
             None
         };
 
-        // 3. Get the per-repo exclusion lock.
-        let excl_lock = self.excl_map.get_or_init(repo_key);
+        // 3. Per-target exclusion (in-process). Keyed by the same
+        // identity as the lease and try-locked, so a duplicate
+        // admission for the identical revision fails fast (the
+        // caller requeues) instead of queueing behind the holder
+        // or — worse — running twice concurrently.
+        let excl_lock = self.excl_map.get_or_init(issue_key);
+        let excl_guard = match excl_lock.try_lock_owned() {
+            Ok(guard) => guard,
+            Err(_) => {
+                return Err(CaduceusError::PoolSaturated {
+                    current_depth: self.current_depth(),
+                    max_depth: self.max_permits,
+                });
+            }
+        };
 
-        // We need to acquire the exclusion lock. We use lock_owned on
-        // the Arc<Mutex<()>> to get an OwnedMutexGuard that is not
-        // tied to the local borrow.
-        let excl_guard = excl_lock.lock_owned().await;
+        // 4. Per-repo concurrency cap. At most `per_repo_cap`
+        // distinct targets of one repository may be in flight;
+        // beyond that the admission is deferred via `PoolSaturated`
+        // (requeue with backoff), never a terminal failure. The
+        // warn names the binding knob because the global depth in
+        // the error may still show free permits.
+        let repo_semaphore = self.repo_semaphore(&repo_key.to_ascii_lowercase());
+        let repo_permit = match repo_semaphore.try_acquire_owned() {
+            Ok(permit) => permit,
+            Err(_) => {
+                tracing::warn!(
+                    repo_key,
+                    issue_key,
+                    per_repo_cap = self.per_repo_cap,
+                    "per-repo concurrency cap reached; admission deferred (requeue)"
+                );
+                return Err(CaduceusError::PoolSaturated {
+                    current_depth: self.current_depth(),
+                    max_depth: self.max_permits,
+                });
+            }
+        };
 
-        // 4. Acquire a semaphore permit within the backpressure budget.
+        // 5. Acquire a global semaphore permit within the
+        // backpressure budget.
         let max_permits = self.max_permits;
         match tokio::time::timeout(
             self.drain_config.backpressure_budget,
@@ -317,13 +432,14 @@ impl Pool {
         {
             Ok(Ok(permit)) => Ok(Admission::Admitted {
                 _permit: permit,
+                _repo_permit: repo_permit,
                 _exclusion: excl_guard,
                 _lease: lease_guard,
             }),
             Ok(Err(_)) => {
                 // Semaphore closed — treat as saturated. The
                 // lease_guard (if any) is dropped here, releasing
-                // the per-repo lease via its Drop impl.
+                // the per-target lease via its Drop impl.
                 Err(CaduceusError::PoolSaturated {
                     current_depth: self.current_depth(),
                     max_depth: max_permits,
@@ -332,7 +448,7 @@ impl Pool {
             Err(_elapsed) => {
                 // Timeout — backpressure budget exceeded. The
                 // lease_guard (if any) is dropped here, releasing
-                // the per-repo lease via its Drop impl.
+                // the per-target lease via its Drop impl.
                 Err(CaduceusError::PoolSaturated {
                     current_depth: self.current_depth(),
                     max_depth: max_permits,

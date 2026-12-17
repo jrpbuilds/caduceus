@@ -116,6 +116,31 @@ silently ignoring it:
 how many reviews a single tick will admit. `0` means unbounded. This prevents
 one busy repository from flooding the shared worker pool.
 
+### Concurrency: two independent knobs
+
+Two top-level settings bound how much runs at once:
+
+- `worker_parallelism` (default `1`) — the global worker-pool size:
+  the maximum number of workers in flight across **all** watched
+  repos (issue fixes and reviews share the pool).
+- `per_repo_parallelism` (default `1`) — the maximum number of
+  concurrent workers for **one** repository, counting distinct
+  targets (distinct PR revisions, or distinct issues).
+
+The effective same-repo concurrency is
+`min(global permits available, per_repo_parallelism)`. Raising
+`worker_parallelism` alone widens execution across repositories
+but does **not** parallelize a single repo: at the default
+`per_repo_parallelism: 1`, same-repo reviews still drain one at a
+time. For a single-repo watch, raise both — e.g.
+`worker_parallelism: 4` with `per_repo_parallelism: 4` allows up to
+four same-repo reviews (distinct PRs/revisions) to overlap. The
+identical PR revision is never executed twice concurrently at any
+setting (per-revision lease exclusion), so a duplicate admission
+for a running revision is requeued rather than run in parallel.
+
+`per_repo_parallelism` must be `> 0`; `0` fails config load.
+
 ### Revision-triggered re-review
 
 When a PR pushes a new head SHA, the next poll discovers it and admits a new
@@ -269,6 +294,8 @@ failure, not a silent ignore.
 | `auto_review.cancel_if_merged` | `bool` | `true` | `:251` | Cancel reviews whose PR merges; `false` restores publish-on-merge |
 | `auto_review.merge_poll_interval_seconds` | `u64` | `30` | `:254` | In-flight merge-watcher poll interval; must be `> 0` |
 | `max_reviews_per_tick` | `u32` | `worker_parallelism × 4` | `:378` | Top-level; `0` = unbounded |
+| `worker_parallelism` | `u32` | `1` | `:411` | Top-level global pool permits (all repos, issues + reviews) |
+| `per_repo_parallelism` | `u32` | `1` | `:423` | Top-level per-repo cap; effective same-repo concurrency = `min(worker_parallelism permits available, per_repo_parallelism)`; must be `> 0` |
 | `state_backend` | `String` | `"json"` | `:319` | `"json"` or `"sqlite"`; review supports both |
 | `executor_mode` | `ExecutorKind` | `TrustedHost` | `:425` | Auto Review requires `oci` |
 | `sandbox` | block | absent | `:136, :437` | Required when `executor_mode: oci` |

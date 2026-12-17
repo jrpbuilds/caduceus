@@ -68,6 +68,10 @@ name = "pool_test"
 path = "tests/scheduler/pool_test.rs"
 
 [[test]]
+name = "per_repo_parallelism_test"
+path = "tests/scheduler/per_repo_parallelism_test.rs"
+
+[[test]]
 name = "admission_guard_test"
 path = "tests/scheduler/admission_guard_test.rs"
 

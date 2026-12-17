@@ -98,6 +98,12 @@ fn translate_legacy_ticket_labels(code: &mut String) {
 
 pub const DEFAULT_API_BASE: &str = "https://api.github.com";
 pub const DEFAULT_WORKER_PARALLELISM: u32 = 1;
+/// Default per-repository concurrency cap. `1` preserves the
+/// historical one-worker-per-repo behaviour; raise it (together
+/// with `worker_parallelism`) to overlap distinct same-repo
+/// targets. Effective same-repo concurrency is
+/// `min(worker_parallelism permits available, per_repo_parallelism)`.
+pub const DEFAULT_PER_REPO_PARALLELISM: u32 = 1;
 /// Multiplier applied to `worker_parallelism` to derive the default
 /// `max_issues_per_tick` cap. Bounded but generous — a tick with
 /// `worker_parallelism: N` processes up to `N * 4` issues, leaving
@@ -398,8 +404,23 @@ pub struct Config {
     pub git_author_email: Option<String>,
     pub api_base: String,
     pub dry_run: bool,
-    /// Maximum number of concurrent worker processes. Default 1.
+    /// Maximum number of concurrent worker processes host-wide
+    /// (the global pool semaphore). Default 1. This knob alone
+    /// does not parallelize one repository: same-repo overlap
+    /// additionally requires `per_repo_parallelism` above 1.
     pub worker_parallelism: u32,
+    /// Maximum number of workers that may run concurrently for a
+    /// single repository, across distinct targets (distinct PR
+    /// revisions or distinct issues). Default 1
+    /// ([`DEFAULT_PER_REPO_PARALLELISM`]) preserves the historical
+    /// one-worker-per-repo serialisation. Raise it independently
+    /// of `worker_parallelism`; the effective same-repo
+    /// concurrency is `min(global permits available,
+    /// per_repo_parallelism)`. The same PR revision (or issue) is
+    /// never executed twice concurrently at any setting — that
+    /// exclusion is per-target, enforced by the worker lease and
+    /// the pool's per-target lock. Must be `> 0`.
+    pub per_repo_parallelism: u32,
     /// Maximum number of queue entries a single tick will claim
     /// before returning. `0` means unbounded — the
     /// earlier drain-the-queue behavior. Default
@@ -662,6 +683,7 @@ pub struct RawConfig {
     pub api_base: Option<String>,
     pub dry_run: Option<bool>,
     pub worker_parallelism: Option<u32>,
+    pub per_repo_parallelism: Option<u32>,
     pub max_issues_per_tick: Option<u32>,
     pub max_reviews_per_tick: Option<u32>,
     pub discovery_max_pages: Option<u32>,
@@ -1254,6 +1276,17 @@ impl Config {
         // the unbounded drain-the-queue behavior — never the
         // default.
         let worker_parallelism = raw.worker_parallelism.unwrap_or(DEFAULT_WORKER_PARALLELISM);
+        // Per-repo concurrency cap (#578). Default 1 = today's
+        // one-worker-per-repo behaviour. Unlike the tick-budget
+        // zeros below, `0` has no unbounded meaning here (a repo
+        // cap of zero would silently block every worker), so it
+        // is rejected at load.
+        let per_repo_parallelism = raw
+            .per_repo_parallelism
+            .unwrap_or(DEFAULT_PER_REPO_PARALLELISM);
+        if per_repo_parallelism == 0 {
+            errors.push("per_repo_parallelism must be > 0".to_string());
+        }
         let max_issues_per_tick = raw
             .max_issues_per_tick
             .unwrap_or(worker_parallelism.saturating_mul(DEFAULT_MAX_ISSUES_PER_TICK_MULTIPLIER));
@@ -1364,6 +1397,7 @@ impl Config {
             api_base,
             dry_run,
             worker_parallelism,
+            per_repo_parallelism,
             max_issues_per_tick,
             max_reviews_per_tick,
             discovery_max_pages,
@@ -1457,6 +1491,7 @@ impl Config {
             api_base: DEFAULT_API_BASE.to_string(),
             dry_run: false,
             worker_parallelism: DEFAULT_WORKER_PARALLELISM,
+            per_repo_parallelism: DEFAULT_PER_REPO_PARALLELISM,
             max_issues_per_tick: DEFAULT_WORKER_PARALLELISM
                 .saturating_mul(DEFAULT_MAX_ISSUES_PER_TICK_MULTIPLIER),
             max_reviews_per_tick: DEFAULT_WORKER_PARALLELISM

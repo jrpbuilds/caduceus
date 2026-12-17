@@ -173,7 +173,8 @@ Resolution: `$CADUCEUS_CONFIG` → `$HERMES_HOME/config.yaml` `caduceus:` →
 | `watched_repos` | `owner/repo` list; empty = discover |
 | `ticket_label_code` | default `autofix`; legacy emoji remaps at read |
 | `worker_command` | required for standalone |
-| `worker_parallelism` | concurrent workers |
+| `worker_parallelism` | concurrent workers, global pool across all repos (default `1`) |
+| `per_repo_parallelism` | max concurrent workers per repo (default `1` = serial per repo); same-repo overlap needs both knobs raised — effective = `min(worker_parallelism, per_repo_parallelism)` |
 | `poll_interval_seconds` | default `120` |
 | `workdir_base` | default `~/projects` |
 | `executor_mode` | `trusted_host` or `oci` |
