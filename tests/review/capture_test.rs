@@ -1075,7 +1075,6 @@ fn identity_recomputation_from_capture_fields() {
     );
 }
 
-
 /// #541 pin 6 · `span_read` threading: each row carries its
 /// own cluster's `VerifiedCluster.span_read`, dropped rows
 /// included, keyed by the same zip that pairs the row with
@@ -1147,6 +1146,7 @@ fn span_read_threads_to_persisted_dropped_and_static_rows() {
         usage: Vec::new(),
         model_reported: None,
         span_read: SpanReadOutcome::NotAttempted,
+        effort: None,
     };
     let verified = vec![kept_verified, dropped_verified, static_verified];
     let decisions = vec![
@@ -1493,6 +1493,34 @@ fn schema_stamp_symlink_is_replaced_never_followed() {
     assert_stamp_is_current(&dir);
 }
 
+/// #542 · A non-regular stamp (FIFO) is never opened for
+/// the read: the metadata guard requires a regular file,
+/// so the FIFO stamp is treated as absent — clean scan,
+/// persist proceeds, and the upsert rename replaces the
+/// FIFO path itself. Regression pin: the guard once
+/// rejected only symlinks, so `read_to_string` on a FIFO
+/// stamp blocked the persist in `open`.
+#[cfg(unix)]
+#[test]
+fn schema_stamp_fifo_is_scan_fallback_never_opened() {
+    let root = tempdir("capture-stamp-fifo");
+    let state = root.join("state");
+    let dir = state.join(CAPTURE_DIR_NAME);
+    std::fs::create_dir_all(&dir).expect("capture dir");
+    let status = std::process::Command::new("mkfifo")
+        .arg(stamp_path(&dir))
+        .status()
+        .expect("mkfifo runs");
+    assert!(status.success(), "fifo stamp planted");
+
+    let outcome = persist_capture(&state, &empty_record());
+    assert!(
+        matches!(outcome, CapturePersist::Written(_)),
+        "fifo stamp treated as absent; clean scan persists"
+    );
+    assert_stamp_is_current(&dir);
+}
+
 /// #542 pin 11 · Dir-reason split: an uncreatable capture dir
 /// (read-only parent) reports `capture_dir_unavailable` —
 /// the create branch only; serialize/write failures stay
@@ -1521,31 +1549,64 @@ fn uncreatable_capture_dir_is_unavailable() {
     );
 }
 
-/// #542 pin 10 · Effort cross-matrix: distinct effort values
-/// per row, paired by finding id through the assembly zip,
-/// so row *i* cannot inherit cluster *i−1*'s effort.
-/// Success and sent-error rows record `"high"`; zero-send
-/// error/budget rows and the static row record `None`.
+/// #542 pin 10 · Effort × span_read cross-matrix: distinct
+/// effort **and** distinct `span_read` outcomes per row,
+/// paired by finding id through the assembly zip, so row
+/// *i* cannot inherit cluster *i−1*'s effort or span
+/// outcome. Success and sent-error rows record `"high"`;
+/// zero-send error/budget rows and the static row record
+/// `None`.
 #[test]
 fn verifier_effort_matrix_threads_per_row() {
-    let cases: Vec<(&str, &str, Option<&'static str>, bool)> = vec![
-        // (id, source, expected effort, is_static)
-        ("f_effort_ok", "core", Some("high"), false),
-        ("f_effort_err_sent", "core", Some("high"), false),
-        ("f_effort_err_zero", "core", None, false),
-        ("f_effort_budget", "core", None, false),
+    let cases: Vec<(&str, &str, Option<&'static str>, bool, SpanReadOutcome)> = vec![
+        // (id, source, expected effort, is_static, span outcome)
+        (
+            "f_effort_ok",
+            "core",
+            Some("high"),
+            false,
+            SpanReadOutcome::Read,
+        ),
+        (
+            "f_effort_err_sent",
+            "core",
+            Some("high"),
+            false,
+            SpanReadOutcome::Empty,
+        ),
+        (
+            "f_effort_err_zero",
+            "core",
+            None,
+            false,
+            SpanReadOutcome::Partial,
+        ),
+        (
+            "f_effort_budget",
+            "core",
+            None,
+            false,
+            SpanReadOutcome::Failed(SpanReadFailure::SecretDenied),
+        ),
         (
             "f_effort_static",
             "static:core/cloud-credential",
             None,
             true,
+            SpanReadOutcome::NotAttempted,
         ),
-        ("f_effort_ok2", "core", Some("high"), false),
+        (
+            "f_effort_ok2",
+            "core",
+            Some("high"),
+            false,
+            SpanReadOutcome::Failed(SpanReadFailure::BlobError),
+        ),
     ];
     let mut clusters = Vec::new();
     let mut verified = Vec::new();
     let mut decisions = Vec::new();
-    for (id, source, _expected, is_static) in &cases {
+    for (id, source, _expected, is_static, span_outcome) in &cases {
         let rep = finding(
             id,
             Severity::Blocking,
@@ -1561,7 +1622,7 @@ fn verifier_effort_matrix_threads_per_row() {
             members: Vec::new(),
             static_tier: None,
         });
-        let (row, pre) = if *is_static {
+        let (mut row, pre) = if *is_static {
             (
                 error_verified(GateErrorClass::BudgetExhausted, 0, 0),
                 PreGate::StaticExempt,
@@ -1586,6 +1647,7 @@ fn verifier_effort_matrix_threads_per_row() {
                 ),
             }
         };
+        row.span_read = *span_outcome;
         let half = row.half;
         verified.push(row);
         decisions.push(decision_for(
@@ -1608,27 +1670,44 @@ fn verifier_effort_matrix_threads_per_row() {
         &decisions,
         &no_truncation(),
     ));
-    let expected: Vec<(&str, Option<&'static str>)> = cases
+    let expected: Vec<(&str, Option<&'static str>, SpanReadOutcome)> = cases
         .iter()
-        .map(|(id, _source, expected, _is_static)| (*id, *expected))
+        .map(|(id, _source, expected, _is_static, outcome)| (*id, *expected, *outcome))
         .collect();
     let mut by_id: std::collections::BTreeMap<&str, Option<&'static str>> =
+        std::collections::BTreeMap::new();
+    let mut by_span: std::collections::BTreeMap<&str, SpanReadOutcome> =
         std::collections::BTreeMap::new();
     for cluster in &record.clusters {
         by_id.insert(
             cluster.representative.finding_id.as_str(),
             cluster.representative.verifier_effort,
         );
+        by_span.insert(
+            cluster.representative.finding_id.as_str(),
+            cluster.representative.span_read,
+        );
     }
     for cluster in &record.dropped {
         by_id.insert(cluster.finding_id.as_str(), cluster.verifier_effort);
+        by_span.insert(cluster.finding_id.as_str(), cluster.span_read);
     }
     assert_eq!(by_id.len(), cases.len(), "every matrix row recorded once");
-    for (id, expected_effort) in expected {
+    assert_eq!(
+        by_span.len(),
+        cases.len(),
+        "every matrix row span recorded once"
+    );
+    for (id, expected_effort, expected_span) in expected {
         assert_eq!(
             by_id.get(id),
             Some(&expected_effort),
             "row {id} carries its own constructor's effort"
+        );
+        assert_eq!(
+            by_span.get(id),
+            Some(&expected_span),
+            "row {id} carries its own cluster's span_read outcome"
         );
     }
     let bytes = serde_json::to_string(&record).expect("serialize capture");

@@ -467,10 +467,13 @@ fn capture_schema_stamp_path(dir: &Path) -> Option<PathBuf> {
 /// non-digit, or overflowing content is malformed and
 /// yields `None` (scan fallback — fail toward scanning,
 /// never toward skipping). A symlink at the stamp path is
-/// never followed for the read.
+/// never followed for the read, and neither is a
+/// non-regular file (FIFO/device/socket): both yield
+/// `None` (scan fallback) instead of following the link
+/// or blocking in `open`.
 fn read_capture_schema_stamp(path: &Path) -> Option<u64> {
     match fs::symlink_metadata(path) {
-        Ok(metadata) if !metadata.file_type().is_symlink() => {}
+        Ok(metadata) if metadata.is_file() => {}
         _ => return None,
     }
     let content = fs::read_to_string(path).ok()?;
