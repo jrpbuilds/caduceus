@@ -66,21 +66,52 @@ fn commit_all(dir: &Path, message: &str) -> String {
     String::from_utf8_lossy(&output.stdout).trim().to_string()
 }
 
-/// Shared-fake construction with this home's exhausted-
-/// finder template (usage-carrying), migrated in Slice A C1.
-fn laned_fake(
-    correctness: Vec<ChatResponse>,
-    security: Vec<ChatResponse>,
-    performance: Vec<ChatResponse>,
-    verifier: Vec<ChatResponse>,
-) -> FakeClient {
-    FakeClient::laned_with_empty_finder(
-        correctness,
-        security,
-        performance,
-        verifier,
-        empty_response(),
-    )
+/// 2.3 synth routing: empty reply (F2 template fallback) so
+/// landed template assertions stay put; synth usage stays
+/// blind and unstamped in these fakes.
+fn is_synth_request(request: &ChatRequest) -> bool {
+    request
+        .messages
+        .first()
+        .and_then(|m| m.content.as_deref())
+        .is_some_and(|c| c.starts_with(caduceus::review::engine::synth::SYNTH_INSTRUCTION))
+}
+
+fn synth_fallback_response() -> ChatResponse {
+    ChatResponse {
+        content: Some(String::new()),
+        tool_calls: Vec::new(),
+        raw_message: None,
+        usage: None,
+        model: String::new(),
+        finish_reason: Some("stop".to_string()),
+    }
+}
+
+impl ChatClient for FakeClient {
+    fn complete(
+        &self,
+        request: ChatRequest,
+        _cancel: Option<tokio_util::sync::CancellationToken>,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = CaduceusResult<ChatResponse>> + Send + '_>,
+    > {
+        if is_synth_request(&request) {
+            self.requests.lock().expect("lock").push(request);
+            return Box::pin(async move { Ok(synth_fallback_response()) });
+        }
+        let queue = self.lane_queue(&request);
+        let is_verifier = std::ptr::eq(queue, &self.verifier);
+        self.requests.lock().expect("lock").push(request);
+        let response = match queue.lock().expect("lock").pop_front() {
+            Some(response) => response,
+            None if is_verifier => {
+                panic!("FakeClient verifier queue exhausted: test under-queued its responses")
+            }
+            None => json_response(r#"{"findings":[]}"#),
+        };
+        Box::pin(async move { Ok(response) })
+    }
 }
 
 fn empty_response() -> ChatResponse {
@@ -308,7 +339,11 @@ async fn repair_retry_recovers_and_feedback_is_bounded() {
         .expect("repair succeeds");
     assert_eq!(result.review.expect("review").findings.len(), 1);
     let requests = client.requests.lock().expect("lock");
-    assert_eq!(requests.len(), 5, "finder + repair + verifier calls");
+    assert_eq!(
+        requests.len(),
+        6,
+        "finder + repair + verifier + synth calls"
+    );
     let retry_text = requests
         .iter()
         .rev()
@@ -2153,8 +2188,8 @@ async fn malformed_candidates_drop_without_consuming_repair() {
     );
     assert_eq!(
         client.requests.lock().expect("lock").len(),
-        4,
-        "zero repair calls; one verifier call"
+        5,
+        "zero repair calls; one verifier call; one synth call"
     );
 }
 
@@ -2289,8 +2324,8 @@ async fn duplicate_field_item_drops_valid_sibling_publishes() {
     );
     assert_eq!(
         client.requests.lock().expect("lock").len(),
-        4,
-        "finder plus verifier call"
+        5,
+        "finder plus verifier plus synth calls"
     );
 }
 
@@ -2535,8 +2570,8 @@ async fn repair_reply_recovers_from_all_malformed() {
     );
     assert_eq!(
         client.requests.lock().expect("lock").len(),
-        5,
-        "finder + repair + verifier calls"
+        6,
+        "finder + repair + verifier + synth calls"
     );
 }
 

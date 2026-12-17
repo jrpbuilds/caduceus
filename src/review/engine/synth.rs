@@ -1,17 +1,28 @@
-//! Template synthesis (Phase 1 §1.4/§1.5): the run summary and
-//! [`RunMeta`] are daemon-assembled from counted facts. No model
-//! call runs here — synthesis never fails and never invents tone.
-//! The provisional (gate-off) label is mandatory until the
-//! Phase 2 verifier gate lands (B7).
+//! Synthesis (Phase 1 §1.4/§1.5, 2.3 slices 3–4): the run
+//! summary is either the daemon template ([`build_summary`],
+//! always available) or one tool-less model call over the
+//! gated findings whose accepted text ships only after the
+//! F8→F2→scrub(F9)→F3→F4→F7 acceptance order. The call lives
+//! here; the F5/F6 pre-launch short-circuits live in `mod.rs`.
+//! Synthesis never fails a review: every trigger except
+//! `Cancelled` falls back to the template, and the daemon
+//! footer (counts, ceiling line) is assembled from counted
+//! facts in both modes — never parsed from model text.
 
+use super::finder;
 use super::prep::PrepBundle;
-use crate::infra::error::CaduceusError;
+use crate::infra::config::Config;
+use crate::infra::error::{CaduceusError, CaduceusResult};
+use crate::llm::client::ChatClient;
+use crate::llm::types::{ChatMessage, ChatRequest, ReasoningEffort};
 use crate::review::packs::RUBRIC_VERSION;
 use crate::review::{
-    FindingV3, LaneFailureRecord, RunMetaV3, Severity, TokenUsage, MAX_DEGRADED_REASON_BYTES,
-    MAX_LANE_FAILURES, MAX_LANE_FAILURE_CLASS_BYTES, MAX_LANE_FAILURE_LANE_BYTES,
-    MAX_LANE_FAILURE_MESSAGE_BYTES, MAX_REVIEW_SUMMARY_BYTES,
+    category_wire_name, FindingV3, LaneFailureRecord, RunMetaV3, Severity, TokenUsage,
+    Verification, MAX_DEGRADED_REASON_BYTES, MAX_LANE_FAILURES, MAX_LANE_FAILURE_CLASS_BYTES,
+    MAX_LANE_FAILURE_LANE_BYTES, MAX_LANE_FAILURE_MESSAGE_BYTES, MAX_MODEL_NAME_BYTES,
+    MAX_REVIEW_SUMMARY_BYTES,
 };
+use tokio_util::sync::CancellationToken;
 
 /// Engine version stamped into every native v3 row's meta.
 /// Provenance only — never a calibration-stratum input (R-8a).
@@ -228,6 +239,302 @@ pub fn lane_failure_records(
             ),
         })
         .collect()
+/// Trusted synth instruction (2.3 slice 3): one tool-less
+/// `Low`-effort attempt on the primary model. The gated
+/// findings travel inside the single untrusted fence this
+/// module builds via `finder::untrusted_block` — the diet
+/// history is never synth input.
+pub const SYNTH_INSTRUCTION: &str = "You are the synthesis stage of a code-review daemon. \
+Write a concise summary of the gated findings listed in the untrusted block below. \
+Use only those findings; do not invent counts or new findings (daemon counts are \
+appended separately). Call no tools. Reply with plain summary text only.";
+
+/// Synth input cap in bytes, counted on the rendered findings
+/// body (whole-line tail-drop; see [`build_synth_input`]).
+pub const MAX_SYNTH_INPUT_BYTES: usize = 32 * 1024;
+/// Synth output cap in bytes: oversize replies fall back to
+/// the template whole — never truncated-and-published.
+pub const MAX_SYNTH_OUTPUT_BYTES: usize = 4096;
+
+/// Closed synth outcome tag set (2.3 slice 6 record, landed
+/// producer-side now): `accepted`, or `fallback:f#` per
+/// trigger. Unit variants only — no marker, snippet, or
+/// error text can ride the tag. F5/F6 never launch a call.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SynthOutcome {
+    Accepted,
+    FallbackF1,
+    FallbackF2,
+    FallbackF3,
+    FallbackF4,
+    FallbackF5,
+    FallbackF6,
+    FallbackF7,
+    FallbackF8,
+}
+
+impl SynthOutcome {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            SynthOutcome::Accepted => "accepted",
+            SynthOutcome::FallbackF1 => "fallback:f1",
+            SynthOutcome::FallbackF2 => "fallback:f2",
+            SynthOutcome::FallbackF3 => "fallback:f3",
+            SynthOutcome::FallbackF4 => "fallback:f4",
+            SynthOutcome::FallbackF5 => "fallback:f5",
+            SynthOutcome::FallbackF6 => "fallback:f6",
+            SynthOutcome::FallbackF7 => "fallback:f7",
+            SynthOutcome::FallbackF8 => "fallback:f8",
+        }
+    }
+}
+
+/// One synth stage result. `accepted_text` is `Some` only on
+/// [`SynthOutcome::Accepted`] (scrubbed model text);
+/// `attempts` is 0 for the F5/F6 no-call outcomes and 1 for
+/// every launched call; `model` is the completed call's
+/// reported model — stamped iff a call completed, never the
+/// configured name (WA-5).
+#[derive(Debug)]
+pub struct SynthStageResult {
+    pub accepted_text: Option<String>,
+    pub outcome: SynthOutcome,
+    pub attempts: u32,
+    pub model: Option<String>,
+    pub usage: Option<TokenUsage>,
+}
+
+impl SynthStageResult {
+    /// F5/F6 no-call result: no attempt, no stamp.
+    pub fn no_call(outcome: SynthOutcome) -> Self {
+        Self {
+            accepted_text: None,
+            outcome,
+            attempts: 0,
+            model: None,
+            usage: None,
+        }
+    }
+
+    fn fallback(outcome: SynthOutcome, model: Option<String>, usage: Option<TokenUsage>) -> Self {
+        Self {
+            accepted_text: None,
+            outcome,
+            attempts: 1,
+            model,
+            usage,
+        }
+    }
+}
+
+/// One gated finding as a synth input line (2.3 Y6): severity,
+/// category wire name, final confidence, location, verifier
+/// verdict tag when present, and the title. Bodies, evidence
+/// snippets, remediations, and rationales never enter.
+fn synth_finding_line(finding: &FindingV3) -> String {
+    let severity = match finding.severity {
+        Severity::Blocking => "blocking",
+        Severity::Warning => "warning",
+        Severity::Suggestion => "suggestion",
+    };
+    let location = match (&finding.path, finding.line) {
+        (Some(path), Some(line)) => format!("{path}:{line}"),
+        (Some(path), None) => path.clone(),
+        _ => "no location".to_string(),
+    };
+    let verifier = match &finding.verifier {
+        Some(outcome) => {
+            let tag = match outcome.verdict {
+                Verification::Confirmed => "confirmed",
+                Verification::Refuted => "refuted",
+                Verification::Uncertain => "uncertain",
+            };
+            format!(" verifier={tag}")
+        }
+        None => String::new(),
+    };
+    format!(
+        "- {severity} {} confidence={} at {location}{verifier} — {}",
+        category_wire_name(finding.category),
+        finding.confidence,
+        finding.title
+    )
+}
+
+/// Synth input (2.3 slice 3): gated findings only, suggestions
+/// ordered last, inside one `finder::untrusted_block` fence.
+/// The unit of the 32 KiB tail-drop is the rendered finding
+/// line: whole lines drop from the tail (suggestions first)
+/// and an exact omitted-count line records the drop — never a
+/// mid-line or mid-scalar cut.
+pub fn build_synth_input(findings: &[FindingV3], secret: Option<&str>) -> String {
+    let mut ordered: Vec<String> = Vec::with_capacity(findings.len());
+    for finding in findings
+        .iter()
+        .filter(|f| f.severity != Severity::Suggestion)
+    {
+        ordered.push(synth_finding_line(finding));
+    }
+    for finding in findings
+        .iter()
+        .filter(|f| f.severity == Severity::Suggestion)
+    {
+        ordered.push(synth_finding_line(finding));
+    }
+    let mut dropped = 0usize;
+    let body = loop {
+        let mut body = ordered.join("\n");
+        if dropped > 0 {
+            body.push_str(&format!(
+                "\n… and {dropped} more finding(s) omitted (input budget)"
+            ));
+        }
+        if body.len() <= MAX_SYNTH_INPUT_BYTES || ordered.is_empty() {
+            break body;
+        }
+        ordered.pop();
+        dropped += 1;
+    };
+    finder::untrusted_block("gated findings", &body, secret)
+}
+
+/// F7 reply-shape rejection (2.3): provisional-marker text,
+/// HTML comment opener, or a line-start code fence in the
+/// (scrubbed) reply. Shape only — never echoes the match.
+fn synth_reply_has_forbidden_shape(text: &str) -> bool {
+    text.contains("<!--")
+        || text.contains("Provisional: no verifier yet")
+        || text.lines().any(|line| line.starts_with("```"))
+}
+
+/// Run the one synth call and judge its reply in acceptance
+/// order F8→F2→scrub(F9)→F3→F4→F7 (2.3 slice 3). The caller
+/// owns the F5/F6 pre-launch short-circuits. Only `Cancelled`
+/// propagates as `Err`; every other failure is a fallback
+/// outcome with the template left to the caller. Stray
+/// `tool_calls` are shape-rejected whole — never executed.
+pub async fn run_synth<C: ChatClient>(
+    client: &C,
+    model: &str,
+    findings: &[FindingV3],
+    secret: Option<&str>,
+    voice_cfg: &Config,
+    cancel: Option<CancellationToken>,
+) -> CaduceusResult<SynthStageResult> {
+    let input = build_synth_input(findings, secret);
+    let mut request = ChatRequest::new(
+        model,
+        vec![
+            ChatMessage::system(SYNTH_INSTRUCTION),
+            ChatMessage::user(input),
+        ],
+    );
+    request.reasoning_effort = Some(ReasoningEffort::Low);
+    let response = match client.complete(request, cancel).await {
+        Ok(response) => response,
+        Err(CaduceusError::Cancelled) => return Err(CaduceusError::Cancelled),
+        Err(_) => {
+            return Ok(SynthStageResult::fallback(
+                SynthOutcome::FallbackF1,
+                None,
+                None,
+            ));
+        }
+    };
+    let reported_model = if response.model.is_empty() {
+        None
+    } else {
+        Some(truncate_bytes(&response.model, MAX_MODEL_NAME_BYTES))
+    };
+    let usage = response.usage.clone();
+    // F8 first: stray tool calls reject the whole reply before
+    // content, voice, or publish ever see it.
+    if !response.tool_calls.is_empty() {
+        return Ok(SynthStageResult::fallback(
+            SynthOutcome::FallbackF8,
+            reported_model,
+            usage,
+        ));
+    }
+    // F2: empty / whitespace-only / missing content.
+    let content = response.content.clone().unwrap_or_default();
+    let trimmed = content.trim();
+    if trimmed.is_empty() {
+        return Ok(SynthStageResult::fallback(
+            SynthOutcome::FallbackF2,
+            reported_model,
+            usage,
+        ));
+    }
+    // Scrub (F9 is scrub-only acceptance): redaction runs
+    // before the size and voice gates, and the scrubbed text
+    // is the only text that may publish.
+    let scrubbed = scrub_blob_field_capped(trimmed, secret, MAX_SYNTH_OUTPUT_BYTES);
+    // F3: oversize — judged on the trimmed reply pre-scrub and
+    // again post-scrub (scrubbing must never grow a publishable
+    // reply past the cap); never truncated-and-published.
+    if trimmed.len() > MAX_SYNTH_OUTPUT_BYTES || scrubbed.len() > MAX_SYNTH_OUTPUT_BYTES {
+        return Ok(SynthStageResult::fallback(
+            SynthOutcome::FallbackF3,
+            reported_model,
+            usage,
+        ));
+    }
+    // F4: the shared publish-path voice gate — synth text
+    // never bypasses it, and its `found` text never ships.
+    if crate::github::client::voice::check_voice_or_error(
+        &scrubbed,
+        voice_cfg,
+        crate::github::client::voice::VoiceChannel::Comment,
+    )
+    .is_err()
+    {
+        return Ok(SynthStageResult::fallback(
+            SynthOutcome::FallbackF4,
+            reported_model,
+            usage,
+        ));
+    }
+    // F7: marker / comment / fence shapes.
+    if synth_reply_has_forbidden_shape(&scrubbed) {
+        return Ok(SynthStageResult::fallback(
+            SynthOutcome::FallbackF7,
+            reported_model,
+            usage,
+        ));
+    }
+    Ok(SynthStageResult {
+        accepted_text: Some(scrubbed),
+        outcome: SynthOutcome::Accepted,
+        attempts: 1,
+        model: reported_model,
+        usage,
+    })
+}
+
+/// Daemon footer (2.3 slice 4): the counts line byte-exact in
+/// both modes, composed from counted facts — never parsed
+/// from synth text — plus the token-ceiling line only when a
+/// launch check fired with countable spend. Lane provenance
+/// lines ride the degraded aggregate at this base (order-5
+/// wire records are not landed here); the ceiling line is
+/// the one provenance line with a producer today.
+pub fn build_footer(
+    prep: &PrepBundle,
+    findings: &[FindingV3],
+    ceiling_line: Option<&str>,
+) -> String {
+    let (blocking, warning, suggestion) = severity_counts(findings);
+    let mut out = format!(
+        "{blocking} blocking, {warning} warning(s), {suggestion} suggestion(s) across {} reviewed file(s); {} skipped.",
+        prep.changed_files.len(),
+        prep.skipped_files.len(),
+    );
+    if let Some(line) = ceiling_line {
+        out.push('\n');
+        out.push_str(line);
+    }
+    out
 }
 
 /// Assemble native-run meta. `finder_model` is the model actually
@@ -236,14 +543,17 @@ pub fn lane_failure_records(
 /// reported model (DV-6 stage-entry stamps derive here:
 /// `rubric_version` is stamped iff `gate_entered`, so the
 /// stamp-without-flag shape is unrepresentable through this
-/// seam). `lane_failures` is the already-mapped wire vec from
-/// [`lane_failure_records`] (present even when empty).
+/// seam). `synth_model` is the completed synth call's
+/// reported model iff a call completed (WA-5; F5/F6 never
+/// stamp). `lane_failures` is the already-mapped wire vec
+/// from [`lane_failure_records`] (present even when empty).
 /// `degraded_reason` must already be blob-scrubbed by the
 /// caller (see [`scrub_blob_field`]).
 #[allow(clippy::too_many_arguments)]
 pub fn build_meta(
     finder_model: Option<String>,
     verifier_model: Option<String>,
+    synth_model: Option<String>,
     gate_entered: bool,
     usage: Option<TokenUsage>,
     counts: UsageCounts,
@@ -257,7 +567,7 @@ pub fn build_meta(
         engine_version: ENGINE_VERSION.to_string(),
         finder_model,
         verifier_model,
-        synth_model: None,
+        synth_model,
         usage,
         tool_calls,
         started_at,

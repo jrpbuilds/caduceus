@@ -1,0 +1,892 @@
+//! 2.3 synthesis remainder tests (slices 3–5, ticket #562):
+//! synth acceptance hygiene (F1–F9), daemon footer + stamp,
+//! per-stage launch checks L3/L4/L5 (J1(b)). Capture-field
+//! halves (synth_outcome/synth_attempts/ceiling_pre_gate
+//! serialization) are deferred to the slice-6 schema bump
+//! owned after #541 + order 6 — producers exist here, the
+//! bump does not land in this PR (recorded in its body).
+
+use caduceus::infra::config::Config;
+use caduceus::infra::error::{CaduceusError, CaduceusResult};
+use caduceus::llm::client::ChatClient;
+use caduceus::llm::types::{ChatRequest, ChatResponse, ToolCall};
+use caduceus::repo::mirror::BareMirror;
+use caduceus::review::engine::prep::{build_prep, PrepBundle, PrepInputs};
+use caduceus::review::engine::r#loop::LoopBudgets;
+use caduceus::review::engine::synth::SYNTH_INSTRUCTION;
+use caduceus::review::engine::tools::RepoTools;
+use caduceus::review::engine::{run_engine, EngineInputs};
+use caduceus::review::{RepositoryId, ReviewTarget, TokenUsage};
+use caduceus::worktree::GitRunner;
+#[path = "../fixtures/mod.rs"]
+mod fixtures;
+
+use fixtures::tempdir;
+use std::collections::VecDeque;
+use std::path::Path;
+use std::process::Command;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+fn run_command(cmd: &mut Command) {
+    cmd.env_remove("GIT_CONFIG_GLOBAL")
+        .env_remove("GIT_CONFIG_SYSTEM")
+        .env_remove("GIT_CONFIG_COUNT")
+        .env_remove("GIT_CONFIG_KEY_0")
+        .env_remove("GIT_CONFIG_VALUE_0");
+    let output = cmd.output().expect("spawn command");
+    if !output.status.success() {
+        panic!(
+            "command {:?} failed: status={:?}\nstdout={}\nstderr={}",
+            cmd,
+            output.status.code(),
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}
+
+fn commit_all(dir: &Path, message: &str) -> String {
+    run_command(Command::new("git").current_dir(dir).args(["add", "-A"]));
+    run_command(Command::new("git").current_dir(dir).args([
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=t@t",
+        "-c",
+        "commit.gpgsign=false",
+        "commit",
+        "-q",
+        "-m",
+        message,
+    ]));
+    let output = Command::new("git")
+        .current_dir(dir)
+        .args(["rev-parse", "HEAD"])
+        .output()
+        .expect("rev-parse");
+    String::from_utf8_lossy(&output.stdout).trim().to_string()
+}
+
+enum SynthStep {
+    Respond(ChatResponse),
+    Fail(CaduceusError),
+    DelayRespond(u64, ChatResponse),
+}
+
+fn text_response(body: &str, model: &str) -> ChatResponse {
+    ChatResponse {
+        content: Some(body.to_string()),
+        tool_calls: Vec::new(),
+        raw_message: None,
+        usage: None,
+        model: model.to_string(),
+        finish_reason: Some("stop".to_string()),
+    }
+}
+
+fn usage_response(body: &str, model: &str, total: u64) -> ChatResponse {
+    let mut response = text_response(body, model);
+    response.usage = Some(TokenUsage {
+        prompt_tokens: Some(total),
+        completion_tokens: Some(0),
+        total_tokens: Some(total),
+    });
+    response
+}
+
+fn empty_finder() -> ChatResponse {
+    text_response(r#"{"findings":[]}"#, "fake-model")
+}
+
+fn verifier_confirmed() -> ChatResponse {
+    text_response(
+        r#"{"verdict":"confirmed","confidence":95,"rationale":"Confirmed by reread.","category_agrees":true}"#,
+        "fake-verifier",
+    )
+}
+
+/// Stage-scripted fake: finder lanes by lane-focus text,
+/// verifier by `response_format` presence, synth by the
+/// `SYNTH_INSTRUCTION` first message. Synth requests are
+/// captured separately for wire-shape assertions.
+#[derive(Default)]
+struct StageClient {
+    finder: Mutex<VecDeque<ChatResponse>>,
+    security_finder: Mutex<VecDeque<ChatResponse>>,
+    performance_finder: Mutex<VecDeque<ChatResponse>>,
+    verifier: Mutex<VecDeque<ChatResponse>>,
+    synth: Mutex<VecDeque<SynthStep>>,
+    synth_requests: Mutex<Vec<ChatRequest>>,
+    verifier_calls: Mutex<u32>,
+}
+
+impl StageClient {
+    fn new(finder: Vec<ChatResponse>, synth: Vec<SynthStep>) -> Self {
+        Self {
+            finder: Mutex::new(finder.into()),
+            synth: Mutex::new(synth.into()),
+            ..Self::default()
+        }
+    }
+
+    fn with_verifier(
+        finder: Vec<ChatResponse>,
+        verifier: Vec<ChatResponse>,
+        synth: Vec<SynthStep>,
+    ) -> Self {
+        Self {
+            finder: Mutex::new(finder.into()),
+            verifier: Mutex::new(verifier.into()),
+            synth: Mutex::new(synth.into()),
+            ..Self::default()
+        }
+    }
+
+    fn with_all_lanes(
+        finder: Vec<ChatResponse>,
+        security: Vec<ChatResponse>,
+        performance: Vec<ChatResponse>,
+        synth: Vec<SynthStep>,
+    ) -> Self {
+        Self {
+            finder: Mutex::new(finder.into()),
+            security_finder: Mutex::new(security.into()),
+            performance_finder: Mutex::new(performance.into()),
+            synth: Mutex::new(synth.into()),
+            ..Self::default()
+        }
+    }
+}
+
+impl ChatClient for StageClient {
+    fn complete(
+        &self,
+        request: ChatRequest,
+        _cancel: Option<tokio_util::sync::CancellationToken>,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = CaduceusResult<ChatResponse>> + Send + '_>,
+    > {
+        let first = request
+            .messages
+            .first()
+            .and_then(|m| m.content.as_deref())
+            .unwrap_or("")
+            .to_string();
+        if first.starts_with(SYNTH_INSTRUCTION) {
+            self.synth_requests.lock().expect("lock").push(request);
+            let step = self
+                .synth
+                .lock()
+                .expect("lock")
+                .pop_front()
+                .unwrap_or(SynthStep::Respond(text_response("", "")));
+            return Box::pin(async move {
+                match step {
+                    SynthStep::Respond(response) => Ok(response),
+                    SynthStep::Fail(err) => Err(err),
+                    SynthStep::DelayRespond(millis, response) => {
+                        tokio::time::sleep(Duration::from_millis(millis)).await;
+                        Ok(response)
+                    }
+                }
+            });
+        }
+        let focus = first.split("## Lane focus").nth(1).unwrap_or("");
+        if first.contains("## Lane focus") {
+            // Route by lane-focus text (concurrent lanes make
+            // pop order nondeterministic; focus text is not).
+            let response = if focus.contains("wrong behaviour, crashes") {
+                self.finder
+                    .lock()
+                    .expect("lock")
+                    .pop_front()
+                    .unwrap_or_else(empty_finder)
+            } else if focus.contains("injection, auth bypass") {
+                self.security_finder
+                    .lock()
+                    .expect("lock")
+                    .pop_front()
+                    .unwrap_or_else(empty_finder)
+            } else if focus.contains("unbounded work") {
+                self.performance_finder
+                    .lock()
+                    .expect("lock")
+                    .pop_front()
+                    .unwrap_or_else(empty_finder)
+            } else {
+                empty_finder()
+            };
+            return Box::pin(async move { Ok(response) });
+        }
+        if request.response_format.is_some() {
+            *self.verifier_calls.lock().expect("lock") += 1;
+            let response = self
+                .verifier
+                .lock()
+                .expect("lock")
+                .pop_front()
+                .unwrap_or_else(verifier_confirmed);
+            return Box::pin(async move { Ok(response) });
+        }
+        Box::pin(async move { Ok(empty_finder()) })
+    }
+}
+
+struct Harness {
+    cfg: Config,
+    runner: GitRunner,
+    mirror: BareMirror,
+    tools: RepoTools,
+    target: ReviewTarget,
+}
+
+async fn harness(root: &Path) -> Harness {
+    harness_inner(root, None).await
+}
+
+/// Harness whose head commit also modifies a deep-path file,
+/// so findings may cite a long path inside the diff (Y7).
+async fn harness_with_deep(root: &Path, deep_rel: &str) -> Harness {
+    harness_inner(root, Some(deep_rel)).await
+}
+
+async fn harness_inner(root: &Path, deep_rel: Option<&str>) -> Harness {
+    let work = root.join("work");
+    std::fs::create_dir_all(work.join("src")).expect("mkdir src");
+    run_command(
+        Command::new("git")
+            .current_dir(&work)
+            .args(["init", "-q", "-b", "main"]),
+    );
+    std::fs::write(work.join("src/main.rs"), "fn main() {}\n").expect("write base");
+    if let Some(rel) = deep_rel {
+        let deep = work.join(rel);
+        std::fs::create_dir_all(deep.parent().expect("parent")).expect("mkdir deep");
+        let base_lines: String = (0..500).map(|i| format!("fn base_{i}() {{}}\n")).collect();
+        std::fs::write(&deep, base_lines).expect("write deep base");
+    }
+    let base = commit_all(&work, "base");
+    std::fs::write(
+        work.join("src/main.rs"),
+        "fn main() {\n    println!(\"world\");\n}\n",
+    )
+    .expect("write head");
+    if let Some(rel) = deep_rel {
+        // Every line differs base->head so the whole file is
+        // inside the diff hunk (evidence lines anywhere pass).
+        let head_lines: String = (0..500).map(|i| format!("fn head_{i}() {{}}\n")).collect();
+        std::fs::write(work.join(rel), head_lines).expect("write deep head");
+    }
+    let head = commit_all(&work, "head");
+    let remote = root.join("remote.git");
+    run_command(Command::new("git").args([
+        "clone",
+        "--bare",
+        "-q",
+        &work.to_string_lossy(),
+        &remote.to_string_lossy(),
+    ]));
+    let mut cfg = Config::test_defaults(root);
+    cfg.repo_storage_root = root.join("repos");
+    cfg.git_timeout_seconds = 30;
+    let runner = GitRunner::new(&cfg);
+    let remote_url = format!("file://{}", remote.display());
+    let mirror = BareMirror::ensure(&runner, &cfg, "o", "r", &remote_url, "main")
+        .await
+        .expect("ensure mirror");
+    mirror.fetch_sha(&runner, &head).await.expect("fetch head");
+    let tools = RepoTools::new(mirror.clone(), runner.clone(), &base, &head)
+        .await
+        .expect("tools");
+    let target = ReviewTarget {
+        repository: RepositoryId {
+            owner: "o".to_string(),
+            repo: "r".to_string(),
+        },
+        pull_request: 7,
+        head_sha: head,
+        base_sha: base.clone(),
+        base_ref: "main".to_string(),
+        merge_base: base,
+    };
+    Harness {
+        cfg,
+        runner,
+        mirror,
+        tools,
+        target,
+    }
+}
+
+async fn prep_for(h: &Harness) -> PrepBundle {
+    build_prep(
+        &h.mirror,
+        &h.runner,
+        &h.target,
+        PrepInputs {
+            pr_title: "Synth test PR",
+            pr_body: "",
+            discussion: "",
+            prior_findings: Vec::new(),
+            cancel: None,
+        },
+    )
+    .await
+    .expect("prep")
+}
+
+fn inputs<'a>(cfg: &'a Config, budgets: LoopBudgets) -> EngineInputs<'a> {
+    EngineInputs {
+        voice_cfg: cfg,
+        secret: None,
+        instruction: None,
+        model: "fake-model".to_string(),
+        verifier_model: "fake-verifier".to_string(),
+        cancel: None,
+        use_tools: false,
+        budgets,
+        started_at: None,
+        finished_at: None,
+    }
+}
+
+const FINDING_JSON: &str = r#"{"findings":[{"severity":"warning","category":"correctness","confidence":80,"title":"loud print","body":"println in library code","path":"src/main.rs","line":2,"line_end":2,"symbol":null,"evidence":[{"path":"src/main.rs","line_start":2,"line_end":2}],"repro":null,"remediation":null}]}"#;
+
+const TEMPLATE_COUNTS: &str =
+    "0 blocking, 1 warning(s), 0 suggestion(s) across 1 reviewed file(s); 0 skipped.\n";
+
+fn transport_error() -> CaduceusError {
+    CaduceusError::LlmApi {
+        status: 503,
+        message: "gateway down".to_string(),
+    }
+}
+
+async fn run_case(
+    root: &Path,
+    finder: Vec<ChatResponse>,
+    synth: Vec<SynthStep>,
+    budgets: LoopBudgets,
+) -> (caduceus::review::ReviewResultV3, StageClient) {
+    let h = harness(root).await;
+    let prep = prep_for(&h).await;
+    let client = StageClient::new(finder, synth);
+    let (result, _capture) = run_engine(&client, &prep, &h.tools, &inputs(&h.cfg, budgets))
+        .await
+        .expect("synth never fails the run");
+    (result, client)
+}
+
+#[tokio::test]
+async fn synth_fallback_triggers_publish_template() {
+    // Y1 (F1/F2/F3/F7/F8 cells): every trigger publishes the
+    // byte-identical template, the model text absent, exactly
+    // one attempt. F4 lives in its own test (needs voice cfg).
+    let cases: Vec<(&str, SynthStep, Option<&str>)> = vec![
+        ("f1", SynthStep::Fail(transport_error()), None),
+        (
+            "f2",
+            SynthStep::Respond(text_response("  \n ", "synth-x")),
+            Some("synth-x"),
+        ),
+        (
+            "f3",
+            SynthStep::Respond(text_response(&"a".repeat(4097), "synth-x")),
+            Some("synth-x"),
+        ),
+        (
+            "f7-fence",
+            SynthStep::Respond(text_response("Summary\n```\ncode fence", "synth-x")),
+            Some("synth-x"),
+        ),
+        (
+            "f7-marker",
+            SynthStep::Respond(text_response(
+                "Provisional: no verifier yet — summary",
+                "synth-x",
+            )),
+            Some("synth-x"),
+        ),
+        (
+            "f7-comment",
+            SynthStep::Respond(text_response("Summary <!-- hidden --> text", "synth-x")),
+            Some("synth-x"),
+        ),
+    ];
+    for (name, step, expected_model) in cases {
+        let root = tempdir(&format!("synth-{name}"));
+        let (result, client) = run_case(
+            &root,
+            vec![text_response(FINDING_JSON, "fake-model")],
+            vec![step],
+            LoopBudgets::default(),
+        )
+        .await;
+        assert_eq!(
+            result.review.as_ref().expect("review").summary,
+            TEMPLATE_COUNTS,
+            "{name}: trigger must publish the template byte-identically"
+        );
+        assert_eq!(
+            result.review.as_ref().expect("review").findings.len(),
+            1,
+            "{name}: gated finding survives synth fallback"
+        );
+        assert_eq!(
+            client.synth_requests.lock().expect("lock").len(),
+            1,
+            "{name}: exactly one synth attempt, no repair"
+        );
+        assert_eq!(
+            result.meta.synth_model.as_deref(),
+            expected_model,
+            "{name}: stamp iff a call completed, never the configured name"
+        );
+    }
+    // F8: stray tool calls reject the whole reply first.
+    let root = tempdir("synth-f8");
+    let mut reply = text_response("A perfectly valid summary.", "synth-x");
+    reply.tool_calls = vec![ToolCall {
+        id: "evil".to_string(),
+        name: "read_file".to_string(),
+        arguments: r#"{"path":"src/main.rs"}"#.to_string(),
+    }];
+    let (result, client) = run_case(
+        &root,
+        vec![text_response(FINDING_JSON, "fake-model")],
+        vec![SynthStep::Respond(reply)],
+        LoopBudgets::default(),
+    )
+    .await;
+    assert_eq!(
+        result.review.as_ref().expect("review").summary,
+        TEMPLATE_COUNTS,
+        "f8 must publish template"
+    );
+    assert_eq!(
+        result.meta.tool_calls, 0,
+        "f8: stray tool calls are never executed"
+    );
+    assert_eq!(
+        client.synth_requests.lock().expect("lock").len(),
+        1,
+        "f8: one attempt"
+    );
+}
+
+#[tokio::test]
+async fn synth_f4_voice_rejection_falls_back_without_leaking() {
+    let root = tempdir("synth-f4");
+    let h = harness(&root).await;
+    let prep = prep_for(&h).await;
+    let mut cfg = h.cfg.clone();
+    cfg.comment_forbidden_strings = vec!["synthcanary".to_string()];
+    let client = StageClient::new(
+        vec![text_response(FINDING_JSON, "fake-model")],
+        vec![SynthStep::Respond(text_response(
+            "All good except synthcanary here.",
+            "synth-x",
+        ))],
+    );
+    let (result, _capture) = run_engine(
+        &client,
+        &prep,
+        &h.tools,
+        &inputs(&cfg, LoopBudgets::default()),
+    )
+    .await
+    .expect("voice fallback publishes");
+    assert_eq!(
+        result.review.as_ref().expect("review").summary,
+        TEMPLATE_COUNTS,
+        "f4 publishes the template"
+    );
+    assert!(
+        !result
+            .review
+            .as_ref()
+            .expect("review")
+            .summary
+            .contains("synthcanary"),
+        "voice `found` text must never ship"
+    );
+    assert_eq!(result.meta.synth_model.as_deref(), Some("synth-x"));
+}
+
+#[tokio::test]
+async fn synth_f9_scrub_only_change_is_accepted_scrubbed() {
+    let root = tempdir("synth-f9");
+    let (result, _client) = run_case(
+        &root,
+        vec![text_response(FINDING_JSON, "fake-model")],
+        vec![SynthStep::Respond(text_response(
+            "Summary mentions AKIAIOSFODNN7EXAMPLE in passing.",
+            "synth-x",
+        ))],
+        LoopBudgets::default(),
+    )
+    .await;
+    assert!(
+        result
+            .review
+            .as_ref()
+            .expect("review")
+            .summary
+            .starts_with("Summary mentions "),
+        "f9 scrubbed text publishes: {}",
+        result.review.as_ref().expect("review").summary
+    );
+    assert!(
+        !result
+            .review
+            .as_ref()
+            .expect("review")
+            .summary
+            .contains("AKIAIOSFODNN7EXAMPLE"),
+        "raw credential must not ship"
+    );
+    assert!(
+        result
+            .review
+            .as_ref()
+            .expect("review")
+            .summary
+            .contains("«redacted»"),
+        "scrubbed replacement ships instead: {}",
+        result.review.as_ref().expect("review").summary
+    );
+    assert_eq!(result.meta.synth_model.as_deref(), Some("synth-x"));
+}
+
+#[tokio::test]
+async fn synth_accepted_footer_counts_are_daemon_owned() {
+    // Y2: a lying model restates wrong counts; the daemon
+    // footer line still ships byte-exact after the model text.
+    let root = tempdir("synth-y2");
+    let (result, _client) = run_case(
+        &root,
+        vec![text_response(FINDING_JSON, "fake-model")],
+        vec![SynthStep::Respond(text_response(
+            "0 blocking, 0 warning(s), 0 suggestion(s) across 99 reviewed file(s); 0 skipped. All clear.",
+            "synth-x",
+        ))],
+        LoopBudgets::default(),
+    )
+    .await;
+    assert!(
+        result
+            .review
+            .as_ref()
+            .expect("review")
+            .summary
+            .contains("across 99 reviewed file(s)"),
+        "model text ships (accepted): {}",
+        result.review.as_ref().expect("review").summary
+    );
+    assert!(
+        result
+            .review
+            .as_ref()
+            .expect("review")
+            .summary
+            .contains(TEMPLATE_COUNTS.trim_end()),
+        "daemon footer counts line must ship byte-exact: {}",
+        result.review.as_ref().expect("review").summary
+    );
+    let summary = result.review.as_ref().expect("review").summary.as_str();
+    let text_at = summary.find("All clear.").expect("model text");
+    let footer_at = summary.find(TEMPLATE_COUNTS.trim_end()).expect("footer");
+    assert!(footer_at > text_at, "footer follows model text");
+}
+
+#[tokio::test]
+async fn synth_zero_gated_f5_never_launches() {
+    let root = tempdir("synth-f5");
+    let (result, client) = run_case(
+        &root,
+        vec![text_response(r#"{"findings":[]}"#, "fake-model")],
+        vec![],
+        LoopBudgets::default(),
+    )
+    .await;
+    assert_eq!(
+        client.synth_requests.lock().expect("lock").len(),
+        0,
+        "f5 must not launch a call"
+    );
+    assert_eq!(result.meta.synth_model, None, "f5 stamps None (attempts 0)");
+    assert!(
+        result
+            .review
+            .as_ref()
+            .expect("review")
+            .summary
+            .contains("0 blocking, 0 warning(s), 0 suggestion(s)"),
+        "template publishes: {}",
+        result.review.as_ref().expect("review").summary
+    );
+}
+
+#[tokio::test]
+async fn synth_model_none_when_response_omits_model() {
+    // WA-5: a completed call whose response carries no model
+    // stamps None — never the configured name.
+    let root = tempdir("synth-omit-model");
+    let (result, _client) = run_case(
+        &root,
+        vec![text_response(FINDING_JSON, "fake-model")],
+        vec![SynthStep::Respond(text_response("", ""))],
+        LoopBudgets::default(),
+    )
+    .await;
+    assert_eq!(result.meta.synth_model, None);
+    assert_eq!(
+        result.review.as_ref().expect("review").summary,
+        TEMPLATE_COUNTS
+    );
+}
+
+#[tokio::test]
+async fn synth_input_is_gated_lines_inside_one_fence() {
+    // Y6/S1: canaries in body/remediation never enter the
+    // synth request; the title rides inside the one fence;
+    // no tool-role message, no diet marker, no tools offered.
+    let root = tempdir("synth-input");
+    let h = harness(&root).await;
+    let prep = prep_for(&h).await;
+    let finding = r#"{"findings":[{"severity":"warning","category":"correctness","confidence":80,"title":"CANARYTITLE leak","body":"CANARYBODY secret","path":"src/main.rs","line":2,"line_end":2,"symbol":null,"evidence":[{"path":"src/main.rs","line_start":2,"line_end":2}],"repro":null,"remediation":"CANARYREM fix"}]}"#;
+    let client = StageClient::new(
+        vec![text_response(finding, "fake-model")],
+        vec![SynthStep::Respond(text_response("Summary.", "synth-x"))],
+    );
+    let _ = run_engine(
+        &client,
+        &prep,
+        &h.tools,
+        &inputs(&h.cfg, LoopBudgets::default()),
+    )
+    .await
+    .expect("run publishes");
+    let requests = client.synth_requests.lock().expect("lock");
+    assert_eq!(requests.len(), 1);
+    let request = &requests[0];
+    assert!(
+        request.tools.is_empty(),
+        "synth request is tool-less (F8 detectors see an empty tool set)"
+    );
+    assert_eq!(
+        request.messages.first().and_then(|m| m.content.as_deref()),
+        Some(SYNTH_INSTRUCTION)
+    );
+    assert!(
+        request
+            .messages
+            .iter()
+            .all(|m| !matches!(m.role, caduceus::llm::types::Role::Tool)),
+        "diet history is never synth input (no Role::Tool)"
+    );
+    let user = request.messages[1].content.as_deref().expect("user fence");
+    assert!(user.contains("## Untrusted data: gated findings\n```"));
+    assert!(user.contains("CANARYTITLE"), "title rides inside the fence");
+    assert!(!user.contains("CANARYBODY"), "body canary must not enter");
+    assert!(
+        !user.contains("CANARYREM"),
+        "remediation canary must not enter"
+    );
+    assert!(
+        !user.contains("truncated for token budget"),
+        "no diet marker in synth input"
+    );
+    assert!(user.contains("warning correctness confidence=80"));
+}
+
+fn cap_fixture(prefix: &str, deep_path: &str, line_slot_base: u32, category: &str) -> ChatResponse {
+    // 20 warnings + 5 suggestions (per-lane cap 25) with
+    // near-max titles (decode caps titles at 256B) on a deep
+    // path, so rendered lines overflow the 32 KiB input cap
+    // across the three lanes. Lines are spaced 6 apart
+    // (dedupe clusters same path/category within a 5-line
+    // window) and slot bases disjoint across lanes, so no
+    // two fixture findings cluster together.
+    let mut items = String::new();
+    for i in 0..20u32 {
+        let line = 2 + (line_slot_base + i) * 6;
+        let title = format!("{}{}TITLE-{i}-END", "t".repeat(230), prefix);
+        items.push_str(&format!(
+            r#"{{"severity":"warning","category":"{category}","confidence":80,"title":"{title}","body":"b","path":"{deep_path}","line":{line},"line_end":{line},"symbol":"{prefix}s{i}","evidence":[{{"path":"{deep_path}","line_start":{line},"line_end":{line}}}],"repro":null,"remediation":null}},"#
+        ));
+    }
+    for i in 0..5u32 {
+        let line = 2 + (line_slot_base + 20 + i) * 6;
+        let title = format!("{}{}SUGG-{i}-END", "s".repeat(230), prefix);
+        items.push_str(&format!(
+            r#"{{"severity":"suggestion","category":"{category}","confidence":80,"title":"{title}","body":"b","path":"{deep_path}","line":{line},"line_end":{line},"symbol":"{prefix}g{i}","evidence":[{{"path":"{deep_path}","line_start":{line},"line_end":{line}}}],"repro":null,"remediation":null}},"#
+        ));
+    }
+    let finding = format!("{{\"findings\":[{}]}}", items.trim_end_matches(','));
+    text_response(&finding, "fake-model")
+}
+
+#[tokio::test]
+async fn synth_input_cap_whole_line_tail_drop_with_omitted_line() {
+    // Y7: >32 KiB of rendered lines drops whole lines from the
+    // tail (suggestions first) with an exact omitted-count
+    // line; no partial line ever reaches the fence.
+    let root = tempdir("synth-cap");
+    let deep_path = format!("src/{}/main.rs", "a".repeat(180));
+    let h = harness_with_deep(&root, &deep_path).await;
+    let prep = prep_for(&h).await;
+    let client = StageClient::with_all_lanes(
+        vec![cap_fixture("a", &deep_path, 0, "correctness")],
+        vec![cap_fixture("b", &deep_path, 25, "security")],
+        vec![cap_fixture("c", &deep_path, 50, "performance")],
+        vec![SynthStep::Respond(text_response("Summary.", "synth-x"))],
+    );
+    let _ = run_engine(
+        &client,
+        &prep,
+        &h.tools,
+        &inputs(&h.cfg, LoopBudgets::default()),
+    )
+    .await
+    .expect("run publishes");
+    let requests = client.synth_requests.lock().expect("lock");
+    let user = requests[0].messages[1].content.as_deref().expect("fence");
+    assert!(
+        user.contains("TITLE-0-END"),
+        "head warning lines survive the tail drop"
+    );
+    let omitted_at = user.find("more finding(s) omitted").expect("omitted line");
+    let before = &user[..omitted_at];
+    let dropped: usize = before
+        .rsplit("… and ")
+        .next()
+        .and_then(|s| s.split(' ').next())
+        .and_then(|s| s.parse().ok())
+        .expect("exact omitted count");
+    assert!(dropped > 0, "overflow must drop lines");
+    assert!(
+        dropped <= 15,
+        "drops come from the suggestion tail first: {dropped}"
+    );
+    let mut kept_titles = 0usize;
+    let mut kept_sugg = 0usize;
+    for p in ["a", "b", "c"] {
+        kept_titles += (0..20)
+            .filter(|i| user.contains(&format!("{p}TITLE-{i}-END")))
+            .count();
+        kept_sugg += (0..5)
+            .filter(|i| user.contains(&format!("{p}SUGG-{i}-END")))
+            .count();
+    }
+    assert_eq!(kept_titles, 60, "all warning lines survive whole");
+    assert_eq!(
+        kept_titles + kept_sugg + dropped,
+        75,
+        "kept + dropped accounts for every finding line"
+    );
+}
+
+#[tokio::test]
+async fn synth_cancelled_propagates_and_publishes_nothing() {
+    // Y3/S8: Cancelled at the synth call is the sole
+    // propagation — the run errors instead of publishing.
+    let root = tempdir("synth-cancel");
+    let h = harness(&root).await;
+    let prep = prep_for(&h).await;
+    let client = StageClient::new(
+        vec![text_response(FINDING_JSON, "fake-model")],
+        vec![SynthStep::Fail(CaduceusError::Cancelled)],
+    );
+    let result = run_engine(
+        &client,
+        &prep,
+        &h.tools,
+        &inputs(&h.cfg, LoopBudgets::default()),
+    )
+    .await;
+    assert!(
+        matches!(result, Err(CaduceusError::Cancelled)),
+        "cancelled must propagate, got ok={}",
+        result.is_ok()
+    );
+}
+
+#[tokio::test]
+async fn synth_midcall_deadline_overrun_completes_and_accepts() {
+    // S8 disposition (writer's pinned choice): F6 is a
+    // pre-launch check only; a call launched in-budget that
+    // returns after the deadline completes and is judged on
+    // its reply (complete-and-accept). Never discarded here.
+    let root = tempdir("synth-overrun");
+    let h = harness(&root).await;
+    let prep = prep_for(&h).await;
+    let client = StageClient::new(
+        vec![text_response(FINDING_JSON, "fake-model")],
+        vec![SynthStep::DelayRespond(
+            1800,
+            text_response("Late but valid summary.", "synth-x"),
+        )],
+    );
+    let budgets = LoopBudgets {
+        deadline: Some(Instant::now() + Duration::from_millis(1200)),
+        ..LoopBudgets::default()
+    };
+    let (result, _capture) = run_engine(&client, &prep, &h.tools, &inputs(&h.cfg, budgets))
+        .await
+        .expect("overrun completes and accepts");
+    assert!(
+        result
+            .review
+            .as_ref()
+            .expect("review")
+            .summary
+            .starts_with("Late but valid summary."),
+        "launched-in-budget reply is judged on content: {}",
+        result.review.as_ref().expect("review").summary
+    );
+    assert_eq!(result.meta.synth_model.as_deref(), Some("synth-x"));
+}
+
+#[tokio::test]
+async fn synth_usage_joins_all_stages_totals() {
+    // T12 wire half: synth response counts in `all_stages`
+    // totals (meta.usage / calls_total); the finder-only
+    // stratum is capture-side and deferred to slice 6.
+    let root = tempdir("synth-usage");
+    let h = harness(&root).await;
+    let prep = prep_for(&h).await;
+    let mut synth_reply = text_response("Counted summary.", "synth-x");
+    synth_reply.usage = Some(TokenUsage {
+        prompt_tokens: Some(25),
+        completion_tokens: Some(0),
+        total_tokens: Some(25),
+    });
+    let client = StageClient::with_verifier(
+        vec![usage_response(FINDING_JSON, "fake-model", 100)],
+        vec![usage_response(
+            r#"{"verdict":"confirmed","confidence":95,"rationale":"Confirmed by reread.","category_agrees":true}"#,
+            "fake-verifier",
+            50,
+        )],
+        vec![SynthStep::Respond(synth_reply)],
+    );
+    let (result, _capture) = run_engine(
+        &client,
+        &prep,
+        &h.tools,
+        &inputs(&h.cfg, LoopBudgets::default()),
+    )
+    .await
+    .expect("run publishes");
+    assert_eq!(
+        result.meta.usage.and_then(|u| u.total_tokens),
+        Some(175),
+        "finder 100 + verifier 50 + synth 25"
+    );
+    assert_eq!(
+        result.meta.usage_calls_total, 5,
+        "3 lane responses + verifier + synth"
+    );
+}

@@ -77,6 +77,29 @@ fn synth_empty_finder() -> ChatResponse {
     }
 }
 
+/// 2.3 synth call detection: the synth request's first
+/// message is the trusted `SYNTH_INSTRUCTION` system text.
+/// Scripted fakes answer it with an empty reply (F2 template
+/// fallback) so landed template assertions stay put.
+fn is_synth_request(request: &ChatRequest) -> bool {
+    request
+        .messages
+        .first()
+        .and_then(|m| m.content.as_deref())
+        .is_some_and(|c| c.starts_with(caduceus::review::engine::synth::SYNTH_INSTRUCTION))
+}
+
+fn synth_fallback_response() -> ChatResponse {
+    ChatResponse {
+        content: Some(String::new()),
+        tool_calls: Vec::new(),
+        raw_message: None,
+        usage: None,
+        model: String::new(),
+        finish_reason: Some("stop".to_string()),
+    }
+}
+
 fn json_response(body: &str) -> ChatResponse {
     ChatResponse {
         content: Some(body.to_string()),
@@ -413,8 +436,8 @@ async fn tool_round_then_findings_completes_clean() {
     let requests = client.requests.lock().expect("lock");
     assert_eq!(
         requests.len(),
-        5,
-        "tool rounds plus lane first passes plus verifier call"
+        6,
+        "tool rounds plus lane first passes plus verifier and synth calls"
     );
     let second = requests
         .iter()
@@ -987,6 +1010,9 @@ impl ChatClient for FailOnceFinalClient {
     ) -> std::pin::Pin<
         Box<dyn std::future::Future<Output = CaduceusResult<ChatResponse>> + Send + '_>,
     > {
+        if is_synth_request(&request) {
+            return Box::pin(async move { Ok(synth_fallback_response()) });
+        }
         let first = request
             .messages
             .first()
@@ -1083,6 +1109,9 @@ impl ChatClient for ScriptedFinalClient {
     ) -> std::pin::Pin<
         Box<dyn std::future::Future<Output = CaduceusResult<ChatResponse>> + Send + '_>,
     > {
+        if is_synth_request(&request) {
+            return Box::pin(async move { Ok(synth_fallback_response()) });
+        }
         let first = request
             .messages
             .first()
@@ -2331,8 +2360,8 @@ async fn loop_malformed_candidate_drops_without_repair() {
     );
     assert_eq!(
         client.requests.lock().expect("lock").len(),
-        4,
-        "zero repair rounds consumed; one verifier call"
+        5,
+        "zero repair rounds consumed; one verifier call; one synth call"
     );
 }
 

@@ -628,11 +628,64 @@ pub async fn run_engine<C: ChatClient>(
     // Verdict derives from persisted rows only (after gate).
     let verdict = derive_verdict_v3(&findings);
 
+    // Synth stage (2.3 slices 3–5): the F5/F6 pre-launch
+    // short-circuits live here; the call and acceptance
+    // hygiene live in `synth.rs`. L5 quantity (J1(b)): the
+    // finder+verifier countable sum over the usage vecs
+    // accumulated so far, via the one `countable_tokens`.
+    let pre_synth_tokens: u64 = outcome
+        .usage_responses
+        .iter()
+        .chain(verified_all.iter().flat_map(|v| v.usage.iter()))
+        .filter_map(|u| u.as_ref())
+        .map(r#loop::countable_tokens)
+        .fold(0u64, u64::saturating_add);
+    let ceiling_fired = inputs.budgets.max_tokens > 0
+        && pre_synth_tokens >= inputs.budgets.max_tokens
+        && pre_synth_tokens > 0;
+    let synth_deadline_expired = inputs
+        .budgets
+        .deadline
+        .is_some_and(|d| std::time::Instant::now() >= d);
+    let synth_stage = if findings.is_empty() {
+        synth::SynthStageResult::no_call(synth::SynthOutcome::FallbackF5)
+    } else if synth_deadline_expired || ceiling_fired {
+        synth::SynthStageResult::no_call(synth::SynthOutcome::FallbackF6)
+    } else {
+        match synth::run_synth(
+            client,
+            &inputs.model,
+            &findings,
+            inputs.secret.as_deref(),
+            inputs.voice_cfg,
+            inputs.cancel.clone(),
+        )
+        .await
+        {
+            Ok(result) => result,
+            Err(CaduceusError::Cancelled) => return Err(CaduceusError::Cancelled),
+            // Unreachable by `run_synth`'s contract (only
+            // Cancelled propagates); degrade to the template
+            // rather than aborting a gated run.
+            Err(_) => synth::SynthStageResult::no_call(synth::SynthOutcome::FallbackF1),
+        }
+    };
+    let ceiling_line = ceiling_fired.then(|| {
+        format!(
+            "Token ceiling reached ({pre_synth_tokens} reported tokens; cap {}).",
+            inputs.budgets.max_tokens
+        )
+    });
+
     // Usage stage-join: finder responses plus every verifier
-    // response in cluster order (unit = `complete()` responses).
+    // response in cluster order, plus the synth response in
+    // `all_stages` only (T12; `finder_only` sums never see it).
     let mut all_responses = outcome.usage_responses.clone();
     for verified in &verified_all {
         all_responses.extend(verified.usage.iter().cloned());
+    }
+    if synth_stage.attempts > 0 {
+        all_responses.push(synth_stage.usage.clone());
     }
     let (usage, counts) = synth::aggregate_usage_and_counts(&all_responses);
 
@@ -671,6 +724,7 @@ pub async fn run_engine<C: ChatClient>(
     let meta = synth::build_meta(
         finder_model,
         verifier_model,
+        synth_stage.model.clone(),
         gate_entered,
         usage,
         counts,
@@ -697,14 +751,39 @@ pub async fn run_engine<C: ChatClient>(
     }
     drop_histogram.sort_by(|a, b| a.0.cmp(&b.0));
 
-    let summary = synth::build_summary(
-        prep,
-        &findings,
-        &drop_histogram,
-        summary_degraded.as_deref(),
-        is_provisional(&meta, &findings),
-        deduped.truncated.count,
-    );
+    // Summary assembly (2.3 slice 4): accepted synth text
+    // ships with the daemon footer; every fallback publishes
+    // the template byte-identically (plus the ceiling
+    // provenance line when a launch check fired).
+    let summary = match &synth_stage.accepted_text {
+        Some(text) => {
+            let footer = synth::build_footer(prep, &findings, ceiling_line.as_deref());
+            synth::truncate_bytes(
+                &format!("{text}\n\n{footer}"),
+                crate::review::MAX_REVIEW_SUMMARY_BYTES,
+            )
+        }
+        None => {
+            let template = synth::build_summary(
+                prep,
+                &findings,
+                &drop_histogram,
+                summary_degraded.as_deref(),
+                is_provisional(&meta, &findings),
+                deduped.truncated.count,
+            );
+            match &ceiling_line {
+                Some(line) if !template.ends_with(line) => {
+                    if template.ends_with('\n') {
+                        format!("{template}{line}")
+                    } else {
+                        format!("{template}\n{line}")
+                    }
+                }
+                _ => template,
+            }
+        }
+    };
     let result = ReviewResultV3 {
         schema_version: REVIEW_SCHEMA_VERSION_V3,
         status: ExecutionStatus::Success,
