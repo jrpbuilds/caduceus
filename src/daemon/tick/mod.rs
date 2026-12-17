@@ -104,6 +104,26 @@ pub fn run() -> CaduceusResult<u8> {
     Ok(exit_code_for(&outcome))
 }
 
+/// Build the worker pool for a tick from `cfg`: global permits
+/// from `worker_parallelism`, the per-repo cap from
+/// `per_repo_parallelism`, and the host-wide lease store rooted
+/// at `state_dir` (opened lazily on first admission). Extracted
+/// from [`run_blocking`] so the config-to-pool wiring is pinned
+/// by a test rather than duplicated in test code.
+pub fn build_worker_pool(cfg: &Config) -> Arc<Pool> {
+    Arc::new(
+        Pool::new(
+            cfg.worker_parallelism,
+            DrainConfig::from_seconds_and_ms(cfg.drain_timeout_seconds, cfg.backpressure_budget_ms),
+        )
+        .with_per_repo_parallelism(cfg.per_repo_parallelism)
+        .with_lease_store_dir(
+            cfg.state_dir.clone(),
+            std::time::Duration::from_secs(cfg.worker_lease_ttl_seconds),
+        ),
+    )
+}
+
 /// Run a single tick on a fresh `current_thread` runtime.
 /// Exposed so `status` and the CLI's other subcommands can
 /// drive a tick-style `async` driver without owning a runtime.
@@ -147,23 +167,18 @@ pub fn run_blocking(cfg: Config) -> CaduceusResult<TickOutcome> {
     let cancellation = CancellationToken::new();
     // Open the host-wide lease store once per process. The pool
     // consults this before granting a permit so overlapping cron
-    // ticks cannot exceed the configured `worker_parallelism`
-    // (closes the SCHED-001 "bounded single-host
-    // concurrency" contract gap). `LeaseStore::open` returns
-    // `CaduceusError::State(...)` on I/O failure, which surfaces as
-    // a non-zero exit per the CLI contract.
+    // ticks cannot execute the same target twice or exceed the
+    // configured `worker_parallelism` (closes the SCHED-001
+    // "bounded single-host concurrency" contract gap). The
+    // per-repo cap (`per_repo_parallelism`, default 1) bounds
+    // same-repo overlap independently: effective same-repo
+    // concurrency is `min(global permits available, per-repo
+    // cap)`. `LeaseStore::open` returns `CaduceusError::State(...)`
+    // on I/O failure, which surfaces as a non-zero exit per the
+    // CLI contract.
     // Lease store is opened lazily on first pool.admit() — idle ticks
     // never create state.db on disk.
-    let pool = Arc::new(
-        Pool::new(
-            cfg.worker_parallelism,
-            DrainConfig::from_seconds_and_ms(cfg.drain_timeout_seconds, cfg.backpressure_budget_ms),
-        )
-        .with_lease_store_dir(
-            cfg.state_dir.clone(),
-            std::time::Duration::from_secs(cfg.worker_lease_ttl_seconds),
-        ),
-    );
+    let pool = build_worker_pool(&cfg);
     rt.block_on(async move {
         // Wake the runtime workers even if registration fails or the
         // closure panics, so `Runtime::drop` never deadlocks on them.
@@ -914,11 +929,14 @@ pub async fn tick(
         // 6.3. Admit the entry to the worker pool. The pool's
         //      lazy, per-iteration acquire ensures
         //      `in_flight <= worker_parallelism` whenever the
-        //      dispatch loop pulls a new claim. The lease store
-        //      wired into the pool at construction promotes the
-        //      "one worker per repo" contract from process-local
-        //      to host-wide (/ SCHED-001).
-        let admit = match pool.admit(&format!("repo:{repo_key}"), &repo_key).await {
+        //      dispatch loop pulls a new claim. The lease key is
+        //      per target (this issue), so distinct issues of one
+        //      repo may overlap up to `per_repo_parallelism`; the
+        //      lease store wired into the pool at construction
+        //      promotes per-target exclusion from process-local to
+        //      host-wide (/ SCHED-001).
+        let lease_key = format!("repo:{}", claimed.entry.key.display_key());
+        let admit = match pool.admit(&lease_key, &repo_key).await {
             Ok(a) => a,
             Err(err) => {
                 // PoolSaturated / DrainTimeout is an
@@ -1121,9 +1139,20 @@ pub async fn tick(
             // 6.5a.3. Admit the entry to the worker pool. Review
             //         claims MUST NOT bypass `pool.admit` — the
             //         shared pool enforces `in_flight <=
-            //         worker_parallelism` and the host-wide
-            //         one-worker-per-repo lease (SCHED-001).
-            let admit = match pool.admit(&format!("repo:{repo_key}"), &repo_key).await {
+            //         worker_parallelism`, at most
+            //         `per_repo_parallelism` concurrent targets per
+            //         repo, and host-wide per-revision exclusion
+            //         via the lease keyed by this exact
+            //         `(repo, PR, head_sha)` (#578 / SCHED-001).
+            //         Distinct PRs/revisions of one repo therefore
+            //         overlap up to the per-repo cap; the identical
+            //         revision is refused (requeued), never run
+            //         twice concurrently.
+            let lease_key = format!(
+                "repo:{}",
+                crate::state::review::review_queue_key(&claimed.entry.target)
+            );
+            let admit = match pool.admit(&lease_key, &repo_key).await {
                 Ok(a) => a,
                 Err(err) => {
                     // PoolSaturated / DrainTimeout is an

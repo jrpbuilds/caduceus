@@ -2,18 +2,23 @@
 //!
 //! Validates that `Pool::admit` consults the shared `LeaseStore` before
 //! granting a permit, so overlapping cron ticks on different processes
-//! cannot exceed the configured `worker_parallelism` host-wide. Two
-//! `Pool` instances sharing one `Arc<Mutex<LeaseStore>>` and the same
-//! temp state_dir (real WAL SQLite via `state::store::open_in`) act as
-//! the "two processes" pair: each pool would naively grant a permit
-//! for its in-process semaphore, but the lease store enforces the
-//! per-repo contract across both.
+//! cannot execute the same target twice or exceed the configured
+//! `worker_parallelism` host-wide. Two `Pool` instances sharing one
+//! `Arc<Mutex<LeaseStore>>` and the same temp state_dir (real WAL
+//! SQLite via `state::store::open_in`) act as the "two processes"
+//! pair: each pool would naively grant a permit for its in-process
+//! semaphore, but the lease store enforces the per-target contract
+//! across both.
 //!
 //! Per the design (DEC-1, DEC-5), lease keys use the synthetic
-//! `repo:<owner>/<repo>` prefix so the row is self-documenting in
-//! `sqlite3` inspection. The two call sites in production tick pass
-//! `format!("repo:{repo_key}")` as the first argument to
-//! `Pool::admit`; the tests below mirror that construction.
+//! `repo:` prefix so the row is self-documenting in `sqlite3`
+//! inspection. Since #578 the production tick keys leases per
+//! target (`repo:<owner>/<repo>#<pr>@<head_sha>` for reviews,
+//! `repo:<owner>/<repo>#<issue>` for issues); the tests below
+//! deliberately reuse the IDENTICAL key across pools, which is
+//! the same-revision exclusion case. Distinct-revision overlap
+//! at a raised per-repo cap is pinned in
+//! `per_repo_parallelism_test.rs`.
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -36,9 +41,9 @@ fn drain_config() -> DrainConfig {
     DrainConfig::from_seconds_and_ms(5, 5_000)
 }
 
-/// Build the synthetic per-repo lease key. Mirrors the
-/// `format!("repo:{repo_key}")` construction in the production
-/// tick dispatch loop.
+/// Build the synthetic lease key for the identical-target
+/// scenarios below. Both pools present the same key, exercising
+/// same-revision exclusion host-wide.
 fn lease_key(repo_key: &str) -> String {
     format!("repo:{repo_key}")
 }

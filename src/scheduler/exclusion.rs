@@ -1,16 +1,21 @@
-//! Per-repository exclusion map.
+//! Per-target exclusion map.
 //!
 //! [`RepoExclusionMap`] wraps a `Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>`
 //! and provides a single `get_or_init` method. The returned `Arc<tokio::sync::Mutex<()>>`
-//! is shared across concurrent calls for the same repo key, so only one worker per
-//! repository can hold the inner lock at a time.
+//! is shared across concurrent calls for the same key, so only one worker per
+//! admission identity can hold the inner lock at a time. The pool keys this
+//! map by the per-target lease key (one PR revision or one issue), not by
+//! repository: distinct same-repo targets take distinct locks and may run
+//! concurrently up to the pool's per-repo cap. The type name is historical
+//! (it originally serialised whole repositories).
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-/// Map of repo keys to exclusion mutexes. Every admission for the
-/// same repo acquires the same `Arc<tokio::sync::Mutex<()>>`, guaranteeing
-/// serialised mutation per repository.
+/// Map of admission-identity keys to exclusion mutexes. Every admission
+/// for the same target acquires the same `Arc<tokio::sync::Mutex<()>>`,
+/// guaranteeing the same target never executes twice concurrently
+/// in-process.
 pub struct RepoExclusionMap {
     inner: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
 }
@@ -23,12 +28,12 @@ impl RepoExclusionMap {
         }
     }
 
-    /// Get or initialise the per-repo exclusion mutex for `repo_key`.
+    /// Get or initialise the exclusion mutex for `key`.
     /// The returned `Arc` is shared — concurrent calls with the same
     /// key see the same underlying mutex.
-    pub fn get_or_init(&self, repo_key: &str) -> Arc<tokio::sync::Mutex<()>> {
+    pub fn get_or_init(&self, key: &str) -> Arc<tokio::sync::Mutex<()>> {
         let mut map = self.inner.lock().expect("exclusion map lock");
-        map.entry(repo_key.to_string())
+        map.entry(key.to_string())
             .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
             .clone()
     }

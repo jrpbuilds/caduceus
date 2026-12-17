@@ -76,14 +76,19 @@ impl LeaseStore {
     ///
     /// The fencing token is atomically incremented in the database.
     ///
-    /// Issue-key convention: per-issue leases use the
-    /// `<owner>/<repo>#<number>` form (the canonical issue key).
-    /// Host-wide per-repo worker leases use a synthetic
-    /// `repo:<owner>/<repo>` prefix to keep the row self-documenting
-    /// in `sqlite3` inspection and to avoid colliding with any real
-    /// issue key. The `repo:` prefix maps 1:1 onto the in-process
-    /// `RepoExclusionMap` "one worker per repo" contract, just
-    /// promoted host-wide.
+    /// Issue-key convention: worker leases are keyed per target
+    /// with a synthetic `repo:` prefix to keep the row
+    /// self-documenting in `sqlite3` inspection and to avoid
+    /// colliding with any real issue key — reviews use
+    /// `repo:<owner>/<repo>#<pr>@<head_sha>` (the canonical review
+    /// queue key) and issue fixes use `repo:<owner>/<repo>#<issue>`
+    /// (the canonical issue display key). The key maps 1:1 onto
+    /// the in-process per-target exclusion contract, just
+    /// promoted host-wide: distinct targets of one repo hold
+    /// distinct leases and may overlap up to the pool's per-repo
+    /// cap, while the identical revision is excluded until its
+    /// lease is released or expires (fencing token increments on
+    /// every takeover, stale-holder behaviour unchanged).
     pub fn acquire(
         &mut self,
         issue_key: &str,

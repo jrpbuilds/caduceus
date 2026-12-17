@@ -1443,12 +1443,19 @@ fn network_none_unreachable_live() {
 
 /// Unrestricted networking works (egress succeeds) AND is the
 /// engine's isolated bridge — never host networking.
+///
+/// The probe target is `example.com` over plain HTTP (serves 200
+/// directly, no redirect): the assertion only needs egress through
+/// the bridge NAT, and must not depend on third-party TLS. The
+/// previous `http://1.1.1.1/` probe followed Cloudflare's
+/// redirect into TLS, which busybox wget rejected in CI
+/// (Dec 2026), reddening this required check deterministically.
 #[test]
 #[cfg_attr(not(env = "CADUCEUS_RUN_ISOLATION_TESTS"), ignore)]
 fn unrestricted_not_host_live() {
     let fx = live_fixture_with(
         GitShadowKind::File,
-        "wget -T 5 -O /dev/null http://1.1.1.1/ && echo EGRESS-OK; \
+        "wget -T 5 -O /dev/null http://example.com/ && echo EGRESS-OK; \
          ip route 2>/dev/null | head -3; exit 0",
         |cfg| {
             cfg.sandbox.as_mut().expect("sandbox").network = SandboxNetwork::Unrestricted;
