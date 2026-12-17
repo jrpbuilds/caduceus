@@ -2243,30 +2243,85 @@ async fn findings_not_array_root_fails_after_repair() {
 }
 
 #[tokio::test]
-async fn syntax_broken_item_fails_whole_doc_after_repair() {
-    // A3 m3 (pinned current behaviour): an item that is invalid
-    // JSON *syntax* fails the root parse before per-item decode,
-    // so the whole document takes the document-level repair
-    // path — unlike schema-malformed items, which isolate.
+async fn syntax_broken_item_drops_and_valid_sibling_publishes() {
+    // #519 (flips the A3 m3 whole-doc pin): an item with invalid
+    // JSON *syntax* (trailing comma) drops as a counted
+    // invalid_candidate via bounded item recovery; the valid
+    // sibling publishes first-pass with zero repair calls.
     let root = tempdir("slice-decode-syntax");
     let h = harness(&root, false).await;
     let prep = prep_for(&h).await;
     let doc = format!("{{\"findings\":[{VALID_CANDIDATE},{{\"severity\":\"warning\",}}]}}");
     let client = laned_fake(
-        vec![json_response(&doc), json_response(&doc)],
         vec![],
+        vec![json_response(&doc)],
         vec![],
-        vec![],
+        vec![verifier_confirmed()],
     );
 
-    let err = run_engine(&client, &prep, &h.tools, &inputs(&h.cfg))
+    let (result, _capture) = run_engine(&client, &prep, &h.tools, &inputs(&h.cfg))
         .await
-        .expect_err("syntax-fault doc execution-errors after repair");
-    assert!(
-        format!("{err}").contains("finder decode failed after repair retry"),
-        "root fault wording"
+        .expect("syntax-fault doc recovers the valid sibling");
+    validate_review_result_v3(&result).expect("valid v3");
+    let review = result.review.expect("review present");
+    assert_eq!(
+        review.findings.len(),
+        1,
+        "valid sibling publishes first-pass"
     );
-    assert_eq!(client.requests.lock().expect("lock").len(), 4);
+    assert_eq!(review.findings[0].title, "hardcoded secret");
+    assert!(
+        review.summary.contains("- invalid_candidate: 1"),
+        "syntax-fault item counted as decode drop"
+    );
+    assert!(
+        result.meta.degraded_reason.is_none(),
+        "clean first-pass publish carries no degraded note"
+    );
+    assert_eq!(
+        client.requests.lock().expect("lock").len(),
+        4,
+        "one send per lane plus verifier; zero repair calls"
+    );
+}
+
+#[tokio::test]
+async fn truncated_final_syntax_item_drops_and_sibling_publishes() {
+    // #519: output truncated mid-item (EOF inside the final
+    // item, array and root unclosed) still yields the decodable
+    // siblings; the partial tail drops as invalid_candidate.
+    let root = tempdir("slice-decode-truncated");
+    let h = harness(&root, false).await;
+    let prep = prep_for(&h).await;
+    let doc =
+        format!("{{\"findings\":[{VALID_CANDIDATE},{{\"severity\":\"warning\",\"title\":\"cut off");
+    let client = FakeClient::laned(
+        vec![],
+        vec![json_response(&doc)],
+        vec![],
+        vec![verifier_confirmed()],
+    );
+
+    let (result, _capture) = run_engine(&client, &prep, &h.tools, &inputs(&h.cfg))
+        .await
+        .expect("truncated doc recovers the valid sibling");
+    validate_review_result_v3(&result).expect("valid v3");
+    let review = result.review.expect("review present");
+    assert_eq!(
+        review.findings.len(),
+        1,
+        "valid sibling publishes first-pass"
+    );
+    assert_eq!(review.findings[0].title, "hardcoded secret");
+    assert!(
+        review.summary.contains("- invalid_candidate: 1"),
+        "truncated tail counted as decode drop"
+    );
+    assert_eq!(
+        client.requests.lock().expect("lock").len(),
+        4,
+        "one send per lane plus verifier; zero repair calls"
+    );
 }
 
 #[tokio::test]
