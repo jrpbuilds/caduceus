@@ -250,12 +250,32 @@ async fn harness(root: &Path) -> Harness {
 /// (unchanged between base and head, so they never appear in
 /// `changed_files`) for the history-diet growth pin (#555).
 async fn harness_with_big_files(root: &Path) -> Harness {
-    harness_with_big_files_inner(root, false).await
+    harness_with_big_files_inner(root, false, 1200, 0).await
+}
+
+/// Medium variant (CAD-66): 400 short lines per file, so a
+/// served read is ~19 KiB numbered — several fit under the
+/// diet byte bound while the count cap still binds.
+async fn harness_with_medium_files(root: &Path) -> Harness {
+    harness_with_big_files_inner(root, false, 400, 0).await
+}
+
+/// Wide variant (CAD-66 worst case): 400 lines padded to
+/// ~185 chars, so each served read hits the 64 KiB tool cap
+/// (~69 KiB numbered) — five retained would blow the diet
+/// byte bound, which must bite instead.
+async fn harness_with_wide_files(root: &Path) -> Harness {
+    harness_with_big_files_inner(root, false, 400, 160).await
 }
 
 /// `marker_first_file`: `src/big0.txt` opens with the diet
 /// marker text itself, for the marker-bypass pin (#556 A1).
-async fn harness_with_big_files_inner(root: &Path, marker_first_file: bool) -> Harness {
+async fn harness_with_big_files_inner(
+    root: &Path,
+    marker_first_file: bool,
+    lines_per_file: usize,
+    pad_chars: usize,
+) -> Harness {
     let work = root.join("work");
     std::fs::create_dir_all(work.join("src")).expect("mkdir src");
     run_command(
@@ -269,8 +289,11 @@ async fn harness_with_big_files_inner(root: &Path, marker_first_file: bool) -> H
         if n == 0 && marker_first_file {
             body.push_str("[... earlier tool result truncated for token budget\n");
         }
-        for i in 0..1200 {
-            body.push_str(&format!("line {i} of big file {n} with padding text\n"));
+        for i in 0..lines_per_file {
+            body.push_str(&format!(
+                "line {i} of big file {n} with padding text{}\n",
+                "x".repeat(pad_chars)
+            ));
         }
         std::fs::write(work.join(format!("src/big{n}.txt")), body).expect("write big file");
     }
@@ -356,6 +379,33 @@ fn inputs<'a>(cfg: &'a Config, budgets: LoopBudgets) -> EngineInputs<'a> {
 }
 
 const FINDING_JSON: &str = r#"{"findings":[{"severity":"warning","category":"correctness","confidence":80,"title":"loud print","body":"println in library code","path":"src/main.rs","line":2,"line_end":2,"symbol":null,"evidence":[{"path":"src/main.rs","line_start":2,"line_end":2}],"repro":null,"remediation":null}]}"#;
+
+/// Cloned correctness-lane tool-round requests, in send
+/// order — the window into what the loop actually resent.
+fn correctness_lane_requests(client: &FakeClient) -> Vec<ChatRequest> {
+    client
+        .requests
+        .lock()
+        .expect("lock")
+        .iter()
+        .filter(|r| {
+            r.tool_choice.as_deref() == Some("auto")
+                && r.messages
+                    .first()
+                    .and_then(|m| m.content.as_deref())
+                    .is_some_and(|c| {
+                        c.split("## Lane focus")
+                            .nth(1)
+                            .unwrap_or("")
+                            .split("\n\n## ")
+                            .next()
+                            .unwrap_or("")
+                            .contains("wrong behaviour, crashes")
+                    })
+        })
+        .cloned()
+        .collect()
+}
 
 #[tokio::test]
 async fn tests_blocking_capped_in_tool_loop() {
@@ -584,26 +634,29 @@ async fn round_budget_exhaustion_still_emits_final_findings() {
 }
 
 #[tokio::test]
-async fn convergence_nudge_completes_cleanly_within_rounds() {
-    // #552: with ≤2 rounds left the loop nudges (tools still
-    // permitted); a model that then emits findings completes
-    // cleanly — no forced final, no degraded marker.
+async fn token_scaffold_nudge_completes_cleanly_and_keeps_tools_open() {
+    // CAD-66 §3 (supersedes the #552 rounds-left nudge): the
+    // scaffold nudge keys off token spend and carries the
+    // lane inventory. Control cell: the inventory text must
+    // not induce premature emit — the search issued after the
+    // 50% nudge still executes, and the lane completes clean
+    // with its finding, never reaching the forced final.
     let root = tempdir("loop-nudge");
     let h = harness(&root).await;
     let prep = prep_for(&h).await;
-    let mut queue: Vec<ChatResponse> = (0..10)
-        .map(|i| {
-            tool_response(
-                &format!("c{i}"),
-                "search",
-                &format!("{{\"pattern\":\"needle{i}\"}}"),
-            )
-        })
-        .collect();
-    queue.push(json_response(FINDING_JSON));
-    let client = FakeClient::laned(queue, vec![], vec![], vec![verifier_confirmed()]);
+    let client = FakeClient::laned(
+        vec![
+            tool_response_with_usage("c1", "read_file", r#"{"path":"src/main.rs"}"#, 260_000),
+            tool_response_with_usage("c2", "search", r#"{"pattern":"println"}"#, 200_000),
+            json_response(FINDING_JSON),
+        ],
+        vec![],
+        vec![],
+        vec![verifier_confirmed()],
+    );
     let budgets = LoopBudgets {
-        max_rounds: 12,
+        max_rounds: 40,
+        max_tokens: 500_000,
         ..LoopBudgets::default()
     };
     let (result, _capture) = run_engine(&client, &prep, &h.tools, &inputs(&h.cfg, budgets))
@@ -615,17 +668,32 @@ async fn convergence_nudge_completes_cleanly_within_rounds() {
         "nudged completion must not be degraded"
     );
     assert_eq!(review.findings.len(), 1, "finding survives the nudge path");
-    let requests = client.requests.lock().expect("lock");
+    assert_eq!(
+        result.meta.tool_calls, 2,
+        "tool call issued after the 50% scaffold nudge must still execute"
+    );
+    let lane_requests = correctness_lane_requests(&client);
     assert!(
-        requests.iter().any(|r| r.messages.iter().any(|m| {
-            m.content
-                .as_deref()
-                .is_some_and(|c| c.contains("nearly exhausted"))
+        lane_requests.iter().any(|r| r.messages.iter().any(|m| {
+            m.content.as_deref().is_some_and(|c| {
+                c.contains("Evidence gathered so far")
+                    && c.contains("files read: src/main.rs")
+                    && c.contains("half of your token budget")
+            })
         })),
-        "convergence nudge must be sent"
+        "50% scaffold nudge must carry the lane inventory"
     );
     assert!(
-        !requests.iter().any(|r| {
+        lane_requests.iter().any(|r| r.messages.iter().any(|m| {
+            m.content
+                .as_deref()
+                .is_some_and(|c| c.contains("80% of your token budget"))
+        })),
+        "80% scaffold nudge must fire"
+    );
+    let all_requests = client.requests.lock().expect("lock");
+    assert!(
+        !all_requests.iter().any(|r| {
             r.tool_choice.as_deref() == Some("none")
                 && r.messages
                     .first()
@@ -637,10 +705,74 @@ async fn convergence_nudge_completes_cleanly_within_rounds() {
 }
 
 #[tokio::test]
+async fn token_bound_evidence_growing_lane_survives_to_token_ceiling() {
+    // CAD-66 A6/C1: a long lane that keeps growing evidence
+    // (distinct searches with hits) is bounded by tokens, not
+    // by the round backstop or the detector — it degrades via
+    // the token ceiling to the forced-final pass with
+    // findings intact, and the token-keyed scaffold nudge is
+    // delivered on the way.
+    let root = tempdir("loop-token-long-lane");
+    let h = harness_with_big_files(&root).await;
+    let prep = prep_for(&h).await;
+    // Exactly ten searches: the eleventh queued response is
+    // consumed by the forced-final call after the ceiling
+    // breaks the loop at the next launch.
+    let mut queue: Vec<ChatResponse> = (0..10)
+        .map(|i| {
+            tool_response_with_usage(
+                &format!("c{i}"),
+                "search",
+                &format!("{{\"pattern\":\"line {i} of big file 0\"}}"),
+                100,
+            )
+        })
+        .collect();
+    queue.push(json_response(FINDING_JSON));
+    let client = FakeClient::laned(queue, vec![], vec![], vec![verifier_confirmed()]);
+    let budgets = LoopBudgets {
+        max_rounds: 40,
+        max_tokens: 1000,
+        ..LoopBudgets::default()
+    };
+    let (result, _capture) = run_engine(&client, &prep, &h.tools, &inputs(&h.cfg, budgets))
+        .await
+        .expect("token-bound lane completes via the final pass");
+    let review = result.review.expect("review");
+    assert!(
+        review.summary.contains("token budget exhausted"),
+        "token ceiling must be the binding budget: {}",
+        review.summary
+    );
+    assert!(
+        !review.summary.contains("round budget exhausted"),
+        "rounds backstop must not cut an evidence-growing lane: {}",
+        review.summary
+    );
+    assert_eq!(review.findings.len(), 1, "findings survive the ceiling");
+    assert_eq!(
+        result.meta.tool_calls, 10,
+        "lane runs until tokens bind (10 x 100), not to the round backstop"
+    );
+    let lane_requests = correctness_lane_requests(&client);
+    assert!(
+        lane_requests.iter().any(|r| r.messages.iter().any(|m| {
+            m.content.as_deref().is_some_and(|c| {
+                c.contains("Evidence gathered so far") && c.contains("80% of your token budget")
+            })
+        })),
+        "scaffold nudge must be delivered on a token-bound lane"
+    );
+}
+
+#[tokio::test]
 async fn duplicate_tool_call_breaks_to_forced_final() {
-    // #552: the same tool-call signature in consecutive rounds
-    // breaks straight to the forced-final pass; the duplicate
-    // round is answered but never executed.
+    // CAD-66 (supersedes the #552 single-strike break): the
+    // identical action+observation repeating with zero
+    // evidence growth earns a strike per repeat round and
+    // breaks to the forced-final pass at the second strike.
+    // Repeat rounds execute — the observation must be served
+    // before the pair can be judged — so all three reads run.
     let root = tempdir("loop-dup-break");
     let h = harness(&root).await;
     let prep = prep_for(&h).await;
@@ -648,6 +780,7 @@ async fn duplicate_tool_call_breaks_to_forced_final() {
         vec![
             tool_response("c1", "read_file", r#"{"path":"src/main.rs"}"#),
             tool_response("c2", "read_file", r#"{"path":"src/main.rs"}"#),
+            tool_response("c3", "read_file", r#"{"path":"src/main.rs"}"#),
             json_response(FINDING_JSON),
         ],
         vec![],
@@ -667,12 +800,249 @@ async fn duplicate_tool_call_breaks_to_forced_final() {
         review.summary.contains("Incomplete review"),
         "duplicate break must surface the degraded final pass"
     );
+    assert!(
+        review
+            .summary
+            .contains("repeated tool calls with no progress"),
+        "degraded reason must name the no-progress break: {}",
+        review.summary
+    );
     assert_eq!(
         review.findings.len(),
         1,
         "findings survive the duplicate break"
     );
-    assert_eq!(result.meta.tool_calls, 1, "duplicate call must not execute");
+    assert_eq!(
+        result.meta.tool_calls, 3,
+        "first serve plus two struck repeats execute"
+    );
+    // The first strike delivers the stall scaffold with the
+    // lane inventory before the break (CAD-66 §3).
+    let lane_requests = correctness_lane_requests(&client);
+    assert!(
+        lane_requests.iter().any(|r| r.messages.iter().any(|m| {
+            m.content.as_deref().is_some_and(|c| {
+                c.contains("Repeated tool calls produced no new evidence")
+                    && c.contains("files read: src/main.rs")
+            })
+        })),
+        "stall scaffold with inventory must be delivered after the first strike"
+    );
+}
+
+#[tokio::test]
+async fn evidence_growth_resets_no_progress_strikes() {
+    // CAD-66 A5: a zero-growth repeat earns a strike, a round
+    // growing evidence (a search with hits) resets it, and a
+    // further repeat of the original pair — now with growth
+    // since it last occurred — resets again instead of
+    // breaking. The lane then emits cleanly.
+    let root = tempdir("loop-growth-reset");
+    let h = harness(&root).await;
+    let prep = prep_for(&h).await;
+    let client = FakeClient::laned(
+        vec![
+            tool_response("c1", "read_file", r#"{"path":"src/main.rs"}"#),
+            tool_response("c2", "read_file", r#"{"path":"src/main.rs"}"#),
+            tool_response("c3", "search", r#"{"pattern":"println"}"#),
+            tool_response("c4", "read_file", r#"{"path":"src/main.rs"}"#),
+            json_response(FINDING_JSON),
+        ],
+        vec![],
+        vec![],
+        vec![verifier_confirmed()],
+    );
+    let (result, _capture) = run_engine(
+        &client,
+        &prep,
+        &h.tools,
+        &inputs(&h.cfg, LoopBudgets::default()),
+    )
+    .await
+    .expect("growth-reset lane completes cleanly");
+    let review = result.review.expect("review");
+    assert!(
+        !review.summary.contains("Incomplete review"),
+        "evidence growth must reset strikes, not degrade: {}",
+        review.summary
+    );
+    assert_eq!(review.findings.len(), 1);
+    assert_eq!(result.meta.tool_calls, 4);
+}
+
+#[tokio::test]
+async fn alternating_zero_growth_repeats_break() {
+    // CAD-66 A2 (zero-growth cell): A/B/A reads of two files.
+    // The first cycle legitimately grows evidence (each file
+    // served first time), but by the third round the evidence
+    // set has stopped growing while pairs keep repeating:
+    // B's second occurrence is the first zero-growth strike
+    // and A's third is the second — break to the forced-final
+    // pass with findings preserved.
+    let root = tempdir("loop-alternating-stuck");
+    let h = harness_with_big_files(&root).await;
+    let prep = prep_for(&h).await;
+    let client = FakeClient::laned(
+        vec![
+            tool_response("c1", "read_file", r#"{"path":"src/big0.txt"}"#),
+            tool_response("c2", "read_file", r#"{"path":"src/big1.txt"}"#),
+            tool_response("c3", "read_file", r#"{"path":"src/big0.txt"}"#),
+            tool_response("c4", "read_file", r#"{"path":"src/big1.txt"}"#),
+            tool_response("c5", "read_file", r#"{"path":"src/big0.txt"}"#),
+            json_response(FINDING_JSON),
+        ],
+        vec![],
+        vec![],
+        vec![verifier_confirmed()],
+    );
+    let (result, _capture) = run_engine(
+        &client,
+        &prep,
+        &h.tools,
+        &inputs(&h.cfg, LoopBudgets::default()),
+    )
+    .await
+    .expect("alternating stuck lane completes via the final pass");
+    let review = result.review.expect("review");
+    assert!(
+        review
+            .summary
+            .contains("repeated tool calls with no progress"),
+        "alternating zero-growth repeats must break: {}",
+        review.summary
+    );
+    assert_eq!(review.findings.len(), 1, "findings survive the break");
+    assert_eq!(result.meta.tool_calls, 5);
+}
+
+#[tokio::test]
+async fn alternating_with_growth_survives() {
+    // CAD-66 A2 (growth cell): the same A/B pattern survives
+    // when each repeat follows new evidence (distinct searches
+    // with hits) — the pair repeats are progress, not stuck.
+    let root = tempdir("loop-alternating-growth");
+    let h = harness_with_big_files(&root).await;
+    let prep = prep_for(&h).await;
+    let client = FakeClient::laned(
+        vec![
+            tool_response("c1", "read_file", r#"{"path":"src/big0.txt"}"#),
+            tool_response("c2", "read_file", r#"{"path":"src/big1.txt"}"#),
+            tool_response("c3", "search", r#"{"pattern":"line 7 of big file 0"}"#),
+            tool_response("c4", "read_file", r#"{"path":"src/big0.txt"}"#),
+            tool_response("c5", "search", r#"{"pattern":"line 8 of big file 1"}"#),
+            tool_response("c6", "read_file", r#"{"path":"src/big1.txt"}"#),
+            json_response(FINDING_JSON),
+        ],
+        vec![],
+        vec![],
+        vec![verifier_confirmed()],
+    );
+    let (result, _capture) = run_engine(
+        &client,
+        &prep,
+        &h.tools,
+        &inputs(&h.cfg, LoopBudgets::default()),
+    )
+    .await
+    .expect("alternating-with-growth lane completes cleanly");
+    let review = result.review.expect("review");
+    assert!(
+        !review.summary.contains("Incomplete review"),
+        "alternating repeats with growth must not degrade: {}",
+        review.summary
+    );
+    assert_eq!(review.findings.len(), 1);
+    assert_eq!(result.meta.tool_calls, 6);
+}
+
+#[tokio::test]
+async fn evidence_farming_without_candidates_still_breaks() {
+    // CAD-66 §4.5 farming cell: interleaving trivial new
+    // searches between repeats of one stuck read resets the
+    // strike count each time, but the per-pair occurrence cap
+    // still breaks the lane — and the forced-final pass
+    // preserves its findings. Growth alone must not confer
+    // perpetual immunity.
+    let root = tempdir("loop-farming");
+    let h = harness(&root).await;
+    let prep = prep_for(&h).await;
+    let client = FakeClient::laned(
+        vec![
+            tool_response("c1", "read_file", r#"{"path":"src/main.rs"}"#),
+            tool_response("c2", "search", r#"{"pattern":"println"}"#),
+            tool_response("c3", "read_file", r#"{"path":"src/main.rs"}"#),
+            tool_response("c4", "search", r#"{"pattern":"fn main"}"#),
+            tool_response("c5", "read_file", r#"{"path":"src/main.rs"}"#),
+            tool_response("c6", "search", r#"{"pattern":"world"}"#),
+            tool_response("c7", "read_file", r#"{"path":"src/main.rs"}"#),
+            json_response(FINDING_JSON),
+        ],
+        vec![],
+        vec![],
+        vec![verifier_confirmed()],
+    );
+    let (result, _capture) = run_engine(
+        &client,
+        &prep,
+        &h.tools,
+        &inputs(&h.cfg, LoopBudgets::default()),
+    )
+    .await
+    .expect("farming lane completes via the final pass");
+    let review = result.review.expect("review");
+    assert!(
+        review
+            .summary
+            .contains("repeated tool calls with no progress"),
+        "farmed growth must not reset the detector forever: {}",
+        review.summary
+    );
+    assert_eq!(review.findings.len(), 1, "findings survive the break");
+    assert_eq!(result.meta.tool_calls, 7);
+}
+
+#[tokio::test]
+async fn reread_after_diet_truncation_is_excused() {
+    // CAD-66 A1: six distinct reads push the first result out
+    // of the retained window (five coverage keys, dieted to a
+    // stub in the resent history); re-issuing that identical
+    // read recovers the truncated evidence — a different
+    // observation (full vs stub), excused by the detector.
+    // The lane then emits cleanly instead of breaking.
+    let root = tempdir("loop-diet-recovery");
+    let h = harness_with_big_files(&root).await;
+    let prep = prep_for(&h).await;
+    let client = FakeClient::laned(
+        vec![
+            tool_response("c1", "read_file", r#"{"path":"src/big0.txt"}"#),
+            tool_response("c2", "read_file", r#"{"path":"src/big1.txt"}"#),
+            tool_response("c3", "read_file", r#"{"path":"src/big2.txt"}"#),
+            tool_response("c4", "read_file", r#"{"path":"src/big3.txt"}"#),
+            tool_response("c5", "read_file", r#"{"path":"src/big4.txt"}"#),
+            tool_response("c6", "read_file", r#"{"path":"src/big5.txt"}"#),
+            tool_response("c7", "read_file", r#"{"path":"src/big0.txt"}"#),
+            json_response(FINDING_JSON),
+        ],
+        vec![],
+        vec![],
+        vec![verifier_confirmed()],
+    );
+    let (result, _capture) = run_engine(
+        &client,
+        &prep,
+        &h.tools,
+        &inputs(&h.cfg, LoopBudgets::default()),
+    )
+    .await
+    .expect("diet-recovery lane completes cleanly");
+    let review = result.review.expect("review");
+    assert!(
+        !review.summary.contains("Incomplete review"),
+        "re-read recovering a dieted result must not trip: {}",
+        review.summary
+    );
+    assert_eq!(review.findings.len(), 1);
+    assert_eq!(result.meta.tool_calls, 7);
 }
 
 struct FailOnceFinalClient {
@@ -941,7 +1311,9 @@ async fn final_retry_cancellation_between_attempts_propagates() {
 
 #[test]
 fn tier_budgets_by_changed_file_count() {
-    // #555: tier boundaries by honest diff file count.
+    // #555/CAD-66: tier boundaries by honest diff file count.
+    // Rounds raised to generous backstops (20/32/40, small
+    // calls 80); token ceilings unchanged — the binding wall.
     let small = LoopBudgets::tiered(10);
     assert_eq!(
         (
@@ -950,9 +1322,9 @@ fn tier_budgets_by_changed_file_count() {
             small.max_tool_bytes,
             small.max_tokens
         ),
-        (16, 60, 2 * 1024 * 1024, 500_000)
+        (20, 80, 2 * 1024 * 1024, 500_000)
     );
-    assert_eq!(LoopBudgets::tiered(0).max_rounds, 16);
+    assert_eq!(LoopBudgets::tiered(0).max_rounds, 20);
     let medium = LoopBudgets::tiered(50);
     assert_eq!(
         (
@@ -961,9 +1333,9 @@ fn tier_budgets_by_changed_file_count() {
             medium.max_tool_bytes,
             medium.max_tokens
         ),
-        (24, 100, 3 * 1024 * 1024, 1_000_000)
+        (32, 100, 3 * 1024 * 1024, 1_000_000)
     );
-    assert_eq!(LoopBudgets::tiered(11).max_rounds, 24);
+    assert_eq!(LoopBudgets::tiered(11).max_rounds, 32);
     let large = LoopBudgets::tiered(51);
     assert_eq!(
         (
@@ -972,7 +1344,7 @@ fn tier_budgets_by_changed_file_count() {
             large.max_tool_bytes,
             large.max_tokens
         ),
-        (32, 140, 4 * 1024 * 1024, 2_000_000)
+        (40, 140, 4 * 1024 * 1024, 2_000_000)
     );
 }
 
@@ -1113,9 +1485,12 @@ async fn blind_gateway_never_fires_token_ceiling() {
 
 #[tokio::test]
 async fn history_diet_plateaus_prompt_growth() {
-    // #555: older retained tool results are truncated in the
-    // resent history — per-round prompt growth bends to a
-    // plateau with an explicit marker, not quadratic resend.
+    // #555/CAD-66: older retained tool results are truncated
+    // in the resent history once the five-key coverage window
+    // fills — per-round prompt growth bends to a plateau with
+    // an explicit marker, not quadratic resend. Eight reads
+    // (six distinct files, then two repeats) run past the
+    // window so the plateau is measured on dieted history.
     let root = tempdir("loop-diet");
     let h = harness_with_big_files(&root).await;
     let prep = prep_for(&h).await;
@@ -1128,6 +1503,16 @@ async fn history_diet_plateaus_prompt_growth() {
             )
         })
         .collect();
+    queue.push(tool_response(
+        "c6",
+        "read_file",
+        r#"{"path":"src/big0.txt"}"#,
+    ));
+    queue.push(tool_response(
+        "c7",
+        "read_file",
+        r#"{"path":"src/big1.txt"}"#,
+    ));
     queue.push(json_response(FINDING_JSON));
     let client = FakeClient::laned(queue, vec![], vec![], vec![verifier_confirmed()]);
     let budgets = LoopBudgets {
@@ -1160,8 +1545,8 @@ async fn history_diet_plateaus_prompt_growth() {
         .collect();
     assert_eq!(
         lane_requests.len(),
-        7,
-        "six tool rounds plus the findings round"
+        9,
+        "eight tool rounds plus the findings round"
     );
     let size = |r: &ChatRequest| -> usize {
         r.messages
@@ -1180,11 +1565,11 @@ async fn history_diet_plateaus_prompt_growth() {
         "early growth is undieted (measurement sanity)"
     );
     assert!(
-        sizes[5] - sizes[4] < 8192,
+        sizes[8] - sizes[7] < 8192,
         "late growth plateaus under the diet"
     );
     assert!(
-        lane_requests[5].messages.iter().any(|m| {
+        lane_requests[8].messages.iter().any(|m| {
             m.content
                 .as_deref()
                 .is_some_and(|c| c.contains("truncated for token budget"))
@@ -1202,7 +1587,7 @@ async fn diet_restores_closing_fence_before_forced_final() {
     let root = tempdir("loop-diet-fence");
     let h = harness_with_big_files(&root).await;
     let prep = prep_for(&h).await;
-    let queue: Vec<ChatResponse> = (0..6)
+    let mut queue: Vec<ChatResponse> = (0..6)
         .map(|i| {
             tool_response(
                 &format!("c{i}"),
@@ -1210,13 +1595,20 @@ async fn diet_restores_closing_fence_before_forced_final() {
                 &format!("{{\"path\":\"src/big{i}.txt\"}}"),
             )
         })
-        .chain(std::iter::once(json_response(FINDING_JSON)))
         .collect();
+    // Seventh read repeats big0 after the five-key coverage
+    // window has evicted (dieted) its first serve.
+    queue.push(tool_response(
+        "c6",
+        "read_file",
+        r#"{"path":"src/big0.txt"}"#,
+    ));
+    queue.push(json_response(FINDING_JSON));
     let client = FakeClient::laned(queue, vec![], vec![], vec![verifier_confirmed()]);
-    // Six tool rounds exhaust the budget; the findings then
+    // Seven tool rounds exhaust the budget; the findings then
     // come from the B9 forced-final call (tool_choice none).
     let budgets = LoopBudgets {
-        max_rounds: 6,
+        max_rounds: 7,
         ..LoopBudgets::default()
     };
     let (result, _capture) = run_engine(&client, &prep, &h.tools, &inputs(&h.cfg, budgets))
@@ -1274,12 +1666,14 @@ async fn diet_restores_closing_fence_before_forced_final() {
 async fn diet_truncates_body_containing_marker_text() {
     // #556 A1 marker bypass: a tool body that itself contains
     // the diet-marker prefix must still be truncated once it
-    // falls out of the newest-3 retain window — the marker is
-    // an output annotation only, never an input signal.
+    // falls out of the retain window — the marker is an output
+    // annotation only, never an input signal. Six distinct
+    // reads overflow the five-key coverage window, evicting
+    // big0 (CAD-66 §2).
     let root = tempdir("loop-diet-marker");
-    let h = harness_with_big_files_inner(&root, true).await;
+    let h = harness_with_big_files_inner(&root, true, 1200, 0).await;
     let prep = prep_for(&h).await;
-    let queue: Vec<ChatResponse> = (0..4)
+    let queue: Vec<ChatResponse> = (0..6)
         .map(|i| {
             tool_response(
                 &format!("c{i}"),
@@ -1321,14 +1715,14 @@ async fn diet_truncates_body_containing_marker_text() {
         .collect();
     assert_eq!(
         lane_requests.len(),
-        5,
-        "four tool rounds plus the findings round"
+        7,
+        "six tool rounds plus the findings round"
     );
     // In the findings round the marker-bearing big0 result has
     // fallen out of the retain window: it must arrive dieted
     // (small, diet marker present from the diet itself, fence
     // closed) even though its own text contains the marker.
-    let findings_round = lane_requests[4];
+    let findings_round = lane_requests[6];
     let big0 = findings_round
         .messages
         .iter()
@@ -1355,6 +1749,139 @@ async fn diet_truncates_body_containing_marker_text() {
     assert!(
         after_fence.is_empty() || after_fence == "\n[result truncated by the tool]",
         "only the tool truncated note may follow the closing fence"
+    );
+}
+
+#[tokio::test]
+async fn diet_coverage_keeps_newest_per_path_full() {
+    // CAD-66 §2: retention is per distinct path, not plain
+    // recency. Reads f0,f1,f0,f2,f3: the older f0 result diets
+    // while newest-per-path f0, f1, f2, f3 all stay verbatim —
+    // under the old newest-3 recency window f1 would have
+    // been truncated and invited a re-read.
+    let root = tempdir("loop-diet-coverage");
+    let h = harness_with_medium_files(&root).await;
+    let prep = prep_for(&h).await;
+    let client = FakeClient::laned(
+        vec![
+            tool_response("c1", "read_file", r#"{"path":"src/big0.txt"}"#),
+            tool_response("c2", "read_file", r#"{"path":"src/big1.txt"}"#),
+            tool_response("c3", "read_file", r#"{"path":"src/big0.txt"}"#),
+            tool_response("c4", "read_file", r#"{"path":"src/big2.txt"}"#),
+            tool_response("c5", "read_file", r#"{"path":"src/big3.txt"}"#),
+            json_response(FINDING_JSON),
+        ],
+        vec![],
+        vec![],
+        vec![verifier_confirmed()],
+    );
+    let (result, _capture) = run_engine(
+        &client,
+        &prep,
+        &h.tools,
+        &inputs(&h.cfg, LoopBudgets::default()),
+    )
+    .await
+    .expect("coverage diet lane completes");
+    let review = result.review.expect("review");
+    assert_eq!(review.findings.len(), 1, "finding survives the diet");
+
+    let lane_requests = correctness_lane_requests(&client);
+    let findings_round = lane_requests.last().expect("findings round");
+    let tool_texts: Vec<&str> = findings_round
+        .messages
+        .iter()
+        .filter(|m| matches!(m.role, caduceus::llm::types::Role::Tool))
+        .filter_map(|m| m.content.as_deref())
+        .collect();
+    let big0: Vec<&&str> = tool_texts
+        .iter()
+        .filter(|c| c.contains("line 0 of big file 0"))
+        .collect();
+    assert_eq!(big0.len(), 2, "both big0 serves remain in history");
+    assert!(
+        big0.iter()
+            .any(|c| c.len() > 4096 && c.contains("line 399 of big file 0")),
+        "newest big0 result must stay verbatim"
+    );
+    assert!(
+        big0.iter()
+            .any(|c| c.len() < 1024 && c.contains("bytes omitted")),
+        "older same-path big0 result must diet"
+    );
+    let big1 = tool_texts
+        .iter()
+        .find(|c| c.contains("line 0 of big file 1"))
+        .expect("big1 result in history");
+    assert!(
+        big1.len() > 4096 && big1.contains("line 399 of big file 1"),
+        "big1 must stay verbatim under coverage retention (recency-3 would diet it)"
+    );
+}
+
+#[tokio::test]
+async fn diet_retained_set_respects_byte_bound_worst_case() {
+    // CAD-66 §2/lead objection 2: the retained-verbatim set is
+    // byte-bounded, not just count-bounded. Six wide reads
+    // (~69 KiB served each) would retain ~345 KiB under a
+    // count-only cap of five; the 160 KiB bound must bite,
+    // keeping the newest two full and dieting the rest.
+    let root = tempdir("loop-diet-byte-bound");
+    let h = harness_with_wide_files(&root).await;
+    let prep = prep_for(&h).await;
+    let queue: Vec<ChatResponse> = (0..6)
+        .map(|i| {
+            tool_response(
+                &format!("c{i}"),
+                "read_file",
+                &format!("{{\"path\":\"src/big{i}.txt\"}}"),
+            )
+        })
+        .chain(std::iter::once(json_response(FINDING_JSON)))
+        .collect();
+    let client = FakeClient::laned(queue, vec![], vec![], vec![verifier_confirmed()]);
+    let (result, _capture) = run_engine(
+        &client,
+        &prep,
+        &h.tools,
+        &inputs(&h.cfg, LoopBudgets::default()),
+    )
+    .await
+    .expect("byte-bound diet lane completes");
+    let review = result.review.expect("review");
+    assert_eq!(review.findings.len(), 1, "finding survives the diet");
+
+    let lane_requests = correctness_lane_requests(&client);
+    let findings_round = lane_requests.last().expect("findings round");
+    let tool_texts: Vec<&str> = findings_round
+        .messages
+        .iter()
+        .filter(|m| matches!(m.role, caduceus::llm::types::Role::Tool))
+        .filter_map(|m| m.content.as_deref())
+        .collect();
+    let full: Vec<&&str> = tool_texts.iter().filter(|c| c.len() > 8192).collect();
+    let full_bytes: usize = full.iter().map(|c| c.len()).sum();
+    assert!(
+        full.len() <= 5,
+        "count cap: at most five full results retained, saw {}",
+        full.len()
+    );
+    assert!(
+        full.len() == 1 || full_bytes <= 160 * 1024,
+        "byte bound: retained full set {full_bytes} bytes exceeds 160 KiB \
+         (newest-result exemption is the only escape)"
+    );
+    assert!(
+        tool_texts
+            .iter()
+            .any(|c| c.contains("truncated for token budget")),
+        "overflow results must diet with the marker"
+    );
+    assert!(
+        tool_texts
+            .iter()
+            .any(|c| c.contains("of big file 5") && c.len() > 8192),
+        "newest wide result must stay verbatim"
     );
 }
 
@@ -1419,9 +1946,9 @@ fn default_budget_constants_match_spec() {
     // #555: the pre-tier constants (12/40/1MiB) are superseded
     // by the tier table; the default budgets are the small tier.
     use caduceus::review::engine::r#loop::{TIER_LARGE, TIER_MEDIUM, TIER_SMALL};
-    assert_eq!(TIER_SMALL, (16, 60, 2 * 1024 * 1024, 500_000));
-    assert_eq!(TIER_MEDIUM, (24, 100, 3 * 1024 * 1024, 1_000_000));
-    assert_eq!(TIER_LARGE, (32, 140, 4 * 1024 * 1024, 2_000_000));
+    assert_eq!(TIER_SMALL, (20, 80, 2 * 1024 * 1024, 500_000));
+    assert_eq!(TIER_MEDIUM, (32, 100, 3 * 1024 * 1024, 1_000_000));
+    assert_eq!(TIER_LARGE, (40, 140, 4 * 1024 * 1024, 2_000_000));
     let default = caduceus::review::engine::r#loop::LoopBudgets::default();
     assert_eq!(
         (
