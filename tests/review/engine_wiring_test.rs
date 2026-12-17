@@ -184,6 +184,15 @@ struct Harness {
 }
 
 async fn harness(root: &Path, marker: bool) -> Harness {
+    let extra_main = if marker {
+        "<<<<<<< HEAD\n    println!(\"world\");\n=======\n    println!(\"mars\");\n>>>>>>> branch\n"
+    } else {
+        ""
+    };
+    harness_files(root, extra_main, &[]).await
+}
+
+async fn harness_files(root: &Path, extra_main: &str, extras: &[(&str, &str)]) -> Harness {
     let work = root.join("work");
     std::fs::create_dir_all(work.join("src")).expect("mkdir src");
     run_command(
@@ -197,11 +206,16 @@ async fn harness(root: &Path, marker: bool) -> Harness {
     for n in 2..=59u32 {
         head_content.push_str(&format!("    println!(\"line-{n}\");\n"));
     }
-    if marker {
-        head_content.push_str("<<<<<<< HEAD\n    println!(\"world\");\n=======\n    println!(\"mars\");\n>>>>>>> branch\n");
-    }
+    head_content.push_str(extra_main);
     head_content.push_str("}\n");
     std::fs::write(work.join("src/main.rs"), head_content).expect("write head");
+    for (path, content) in extras {
+        let full = work.join(path);
+        if let Some(parent) = full.parent() {
+            std::fs::create_dir_all(parent).expect("mkdir extra parent");
+        }
+        std::fs::write(&full, content).expect("write extra file");
+    }
     let head = commit_all(&work, "head");
     let remote = root.join("remote.git");
     run_command(Command::new("git").args([
@@ -1257,5 +1271,411 @@ async fn truncated_summary_line_golden() {
     assert!(
         !summary_zero.contains("truncated at the dedupe cap"),
         "truncated line absent at zero"
+    );
+}
+
+fn item_ev(
+    severity: &str,
+    category: &str,
+    confidence: u32,
+    title: &str,
+    line: u32,
+    evidence_line: u32,
+) -> String {
+    format!(
+        "{{\"severity\":\"{severity}\",\"category\":\"{category}\",\"confidence\":{confidence},\
+         \"title\":\"{title}\",\"body\":\"body of {title}\",\"path\":\"src/main.rs\",\
+         \"line\":{line},\"line_end\":{line},\"symbol\":null,\
+         \"evidence\":[{{\"path\":\"src/main.rs\",\"line_start\":{evidence_line},\"line_end\":{evidence_line}}}],\
+         \"repro\":null,\"remediation\":null}}"
+    )
+}
+
+const AKIA_LINE: &str = "let k = \"AKIA1234567890ABCDEF\";\n";
+
+/// F5-3 · Tier-B gains no exemption: a Tier-B static twin
+/// never exempts an LLM representative from the verifier,
+/// and a lower-confidence LLM twin never takes the
+/// representative slot from the Tier-B row.
+#[tokio::test]
+async fn f5_tier_b_gains_no_exemption() {
+    // Arm 1: LLM Blocking@90 outranks Tier-B Warning@85.
+    let root = tempdir("f5-3-arm1");
+    let h = harness_files(&root, AKIA_LINE, &[]).await;
+    let prep = prep_for(&h).await;
+    let finder = findings_body(&[item("blocking", "security", 90, "llm credential claim", 60)]);
+    let client = FakeClient::new(vec![
+        Step::Ok(resp(&finder, "finder-model")),
+        Step::Ok(resp(
+            &verifier_body("confirmed", 95, "Confirmed by reread.", true),
+            "verifier-model",
+        )),
+    ]);
+    let (result, capture) = run_engine(&client, &prep, &h.tools, &base_inputs(&h.cfg))
+        .await
+        .expect("f5-3 arm1 run");
+    assert_invariant(&result);
+    assert_eq!(rows(&result).len(), 1, "f5-3 arm1 one persisted row");
+    let row = &rows(&result)[0];
+    assert_eq!(
+        row.title, "llm credential claim",
+        "f5-3 arm1 LLM row is the representative"
+    );
+    assert_eq!(row.source_finder, "core", "f5-3 arm1 row is not static");
+    assert_eq!(
+        row.gate,
+        Some(GateStratum::Gated),
+        "f5-3 arm1 row gated, not exempt"
+    );
+    assert!(row.verifier.is_some(), "f5-3 arm1 verifier outcome on row");
+    assert_eq!(capture.clusters.len(), 1, "f5-3 arm1 one capture cluster");
+    let cap_row = &capture.clusters[0].representative;
+    assert_eq!(
+        cap_row.gate_stratum,
+        Some(GateStratum::Gated),
+        "f5-3 arm1 capture stratum gated"
+    );
+    assert!(
+        cap_row.verifier.is_some(),
+        "f5-3 arm1 verifier called and recorded"
+    );
+    assert!(
+        cap_row.verify_sends >= 1,
+        "f5-3 arm1 verifier actually sent"
+    );
+
+    // Arm 2: LLM Warning@80 below Tier-B@85 — the static row
+    // is the representative verbatim; no verifier call.
+    let root = tempdir("f5-3-arm2");
+    let h = harness_files(&root, AKIA_LINE, &[]).await;
+    let prep = prep_for(&h).await;
+    let finder = findings_body(&[item(
+        "warning",
+        "security",
+        80,
+        "llm soft credential claim",
+        60,
+    )]);
+    let client = FakeClient::new(vec![Step::Ok(resp(&finder, "finder-model"))]);
+    let (result, capture) = run_engine(&client, &prep, &h.tools, &base_inputs(&h.cfg))
+        .await
+        .expect("f5-3 arm2 run");
+    assert_invariant(&result);
+    assert_eq!(rows(&result).len(), 1, "f5-3 arm2 one persisted row");
+    let row = &rows(&result)[0];
+    assert_eq!(
+        row.source_finder, "static:core/cloud-credential",
+        "f5-3 arm2 Tier-B row is the representative"
+    );
+    assert_eq!(
+        row.title, "Possible cloud access key committed",
+        "f5-3 arm2 static title verbatim"
+    );
+    assert_eq!(
+        row.gate,
+        Some(GateStratum::StaticExempt),
+        "f5-3 arm2 static row exempt"
+    );
+    assert_eq!(capture.clusters.len(), 1, "f5-3 arm2 one capture cluster");
+    assert!(
+        capture.clusters[0].members.iter().any(|m| {
+            m.source_finder == "core" && m.severity == Severity::Warning && m.confidence == 80
+        }),
+        "f5-3 arm2 LLM claim only in members"
+    );
+}
+
+/// F5-4 · Tier-B gains no severity: the (gate decision,
+/// persisted severity, confidence) triple for an LLM row is
+/// identical with and without a Tier-B twin in its cluster.
+#[tokio::test]
+async fn f5_tier_b_gains_no_severity() {
+    let finder = findings_body(&[item("blocking", "security", 90, "llm credential claim", 60)]);
+    let script = || {
+        vec![
+            Step::Ok(resp(&finder, "finder-model")),
+            Step::Ok(resp(
+                &verifier_body("confirmed", 95, "Confirmed by reread.", true),
+                "verifier-model",
+            )),
+        ]
+    };
+
+    let root_a = tempdir("f5-4-a");
+    let ha = harness_files(&root_a, AKIA_LINE, &[]).await;
+    let prep_a = prep_for(&ha).await;
+    let (result_a, _capture_a) = run_engine(
+        &FakeClient::new(script()),
+        &prep_a,
+        &ha.tools,
+        &base_inputs(&ha.cfg),
+    )
+    .await
+    .expect("f5-4 arm a run");
+    assert_invariant(&result_a);
+    assert_eq!(rows(&result_a).len(), 1, "f5-4 arm a one row");
+    let triple_a = (
+        rows(&result_a)[0].gate,
+        rows(&result_a)[0].severity,
+        rows(&result_a)[0].confidence,
+    );
+
+    let root_b = tempdir("f5-4-b");
+    let hb = harness_files(&root_b, "", &[]).await;
+    let prep_b = prep_for(&hb).await;
+    let (result_b, _capture_b) = run_engine(
+        &FakeClient::new(script()),
+        &prep_b,
+        &hb.tools,
+        &base_inputs(&hb.cfg),
+    )
+    .await
+    .expect("f5-4 arm b run");
+    assert_invariant(&result_b);
+    assert_eq!(rows(&result_b).len(), 1, "f5-4 arm b one row");
+    let triple_b = (
+        rows(&result_b)[0].gate,
+        rows(&result_b)[0].severity,
+        rows(&result_b)[0].confidence,
+    );
+
+    assert_eq!(
+        triple_a.0,
+        Some(GateStratum::Gated),
+        "f5-4 with-member arm actually gated"
+    );
+    assert_eq!(
+        triple_a, triple_b,
+        "f5-4 Tier-B twin does not change the triple"
+    );
+}
+
+/// F5-5 · No unverified persistence: under an LLM
+/// representative the persisted row always carries a verifier
+/// outcome (success arm) or a VerifierError stratum (error
+/// arm) — never a silent no-verifier row, never exempt.
+#[tokio::test]
+async fn f5_no_unverified_persistence() {
+    let finder = findings_body(&[item("blocking", "security", 90, "llm credential claim", 60)]);
+
+    // Success arm.
+    let root = tempdir("f5-5-ok");
+    let h = harness_files(&root, AKIA_LINE, &[]).await;
+    let prep = prep_for(&h).await;
+    let client = FakeClient::new(vec![
+        Step::Ok(resp(&finder, "finder-model")),
+        Step::Ok(resp(
+            &verifier_body("confirmed", 95, "Confirmed by reread.", true),
+            "verifier-model",
+        )),
+    ]);
+    let (result, capture) = run_engine(&client, &prep, &h.tools, &base_inputs(&h.cfg))
+        .await
+        .expect("f5-5 success run");
+    assert_invariant(&result);
+    assert_eq!(rows(&result).len(), 1, "f5-5 success one row");
+    assert_eq!(
+        rows(&result)[0].gate,
+        Some(GateStratum::Gated),
+        "f5-5 success stratum gated"
+    );
+    let cap_row = &capture.clusters[0].representative;
+    assert!(
+        cap_row.verifier.is_some(),
+        "f5-5 success verifier outcome recorded"
+    );
+    assert_eq!(
+        cap_row.gate_stratum,
+        Some(GateStratum::Gated),
+        "f5-5 success capture stratum gated"
+    );
+
+    // Error arm: verifier transport failure.
+    let root = tempdir("f5-5-err");
+    let h = harness_files(&root, AKIA_LINE, &[]).await;
+    let prep = prep_for(&h).await;
+    let client = FakeClient::new(vec![
+        Step::Ok(resp(&finder, "finder-model")),
+        Step::Fail(http_error().await),
+    ]);
+    let (result, capture) = run_engine(&client, &prep, &h.tools, &base_inputs(&h.cfg))
+        .await
+        .expect("f5-5 error run");
+    assert_invariant(&result);
+    assert_eq!(rows(&result).len(), 1, "f5-5 error one row");
+    assert_eq!(
+        rows(&result)[0].gate,
+        Some(GateStratum::VerifierError),
+        "f5-5 error stratum verifier-error"
+    );
+    let cap_row = &capture.clusters[0].representative;
+    assert!(
+        cap_row.verifier.is_none(),
+        "f5-5 error arm has no verifier outcome"
+    );
+    assert!(
+        cap_row.verifier_error.is_some(),
+        "f5-5 error arm records the verifier error"
+    );
+    assert_eq!(
+        cap_row.gate_stratum,
+        Some(GateStratum::VerifierError),
+        "f5-5 error capture stratum verifier-error"
+    );
+}
+
+/// F5-1 persisted-row half · The Tier-A exempt blob row
+/// carries only the static row's own content: static
+/// source, exempt gate, no verifier, no LLM claim text, and
+/// evidence equal to the representative's (sibling evidence
+/// stays on the carried member in capture).
+#[tokio::test]
+async fn f5_1_exempt_blob_row_carries_no_llm_claim() {
+    let root = tempdir("f5-1-blob");
+    let h = harness_files(&root, "-----BEGIN RSA PRIVATE KEY-----\n", &[]).await;
+    let prep = prep_for(&h).await;
+    let finder = findings_body(&[item_ev(
+        "blocking",
+        "security",
+        100,
+        "LLM PEM CLAIM",
+        60,
+        59,
+    )]);
+    let client = FakeClient::new(vec![Step::Ok(resp(&finder, "finder-model"))]);
+    let (result, capture) = run_engine(&client, &prep, &h.tools, &base_inputs(&h.cfg))
+        .await
+        .expect("f5-1 run");
+    assert_invariant(&result);
+    assert_eq!(rows(&result).len(), 1, "f5-1 one persisted row");
+    let row = &rows(&result)[0];
+    assert_eq!(
+        row.source_finder, "static:core/private-key-block",
+        "f5-1 blob row is the static row"
+    );
+    assert_eq!(
+        row.gate,
+        Some(GateStratum::StaticExempt),
+        "f5-1 blob row exempt"
+    );
+    assert!(row.verifier.is_none(), "f5-1 blob row has no verifier");
+    assert_eq!(
+        row.title, "Private key material committed",
+        "f5-1 blob title is the static row's"
+    );
+    assert!(
+        !row.body.contains("LLM PEM CLAIM"),
+        "f5-1 LLM body absent from blob row"
+    );
+    assert_eq!(capture.clusters.len(), 1, "f5-1 one capture cluster");
+    let cluster = &capture.clusters[0];
+    let cap_row = &cluster.representative;
+    assert_eq!(
+        cap_row.finding_id, row.id,
+        "f5-1 capture row is the blob row"
+    );
+    assert_eq!(
+        cap_row.evidence.len(),
+        1,
+        "f5-1 representative evidence is its own only"
+    );
+    assert_eq!(
+        row.evidence, cap_row.evidence,
+        "f5-1 blob evidence equals representative evidence"
+    );
+    assert_eq!(cluster.members.len(), 1, "f5-1 one carried member");
+    assert_eq!(
+        cluster.members[0].source_finder, "core",
+        "f5-1 sibling carried as LLM member"
+    );
+    assert_eq!(
+        cluster.members[0].confidence, 100,
+        "f5-1 sibling is the LLM claim row"
+    );
+    assert!(
+        !cap_row
+            .evidence
+            .iter()
+            .any(|e| e.snippet.contains("line-59")),
+        "f5-1 sibling evidence absent from representative"
+    );
+}
+
+/// F5-6 capture-reason e2e · A marker on a guarded path
+/// downgrades through the full wiring: blob Warning with
+/// proposed Blocking, capture reason `static_path_guard`.
+#[tokio::test]
+async fn f5_6_guarded_marker_capture_reason() {
+    let root = tempdir("f5-6-guard");
+    let h = harness_files(&root, "", &[("docs/notes.md", "title\n<<<<<<< HEAD\n")]).await;
+    let prep = prep_for(&h).await;
+    let client = FakeClient::new(vec![Step::Ok(resp("{\"findings\":[]}", "finder-model"))]);
+    let (result, capture) = run_engine(&client, &prep, &h.tools, &base_inputs(&h.cfg))
+        .await
+        .expect("f5-6 run");
+    assert_invariant(&result);
+    assert_eq!(rows(&result).len(), 1, "f5-6 one persisted row");
+    let row = &rows(&result)[0];
+    assert_eq!(
+        row.path.as_deref(),
+        Some("docs/notes.md"),
+        "f5-6 row is the guarded-path marker"
+    );
+    assert_eq!(
+        row.severity,
+        Severity::Warning,
+        "f5-6 blob severity downgraded"
+    );
+    assert_eq!(
+        row.proposed_severity,
+        Some(Severity::Blocking),
+        "f5-6 proposed severity preserved"
+    );
+    assert_eq!(
+        row.gate,
+        Some(GateStratum::StaticExempt),
+        "f5-6 blob row exempt"
+    );
+    assert_eq!(capture.clusters.len(), 1, "f5-6 one capture cluster");
+    assert_eq!(
+        capture.clusters[0].representative.gate_reason, "static_path_guard",
+        "f5-6 capture reason is the guard string"
+    );
+}
+
+/// F7 · Slice-6 conjoining cell: one persisted exempt row
+/// carries gate, verifier absence, static source and the
+/// capture tier together.
+#[tokio::test]
+async fn f7_exempt_row_fields_conjoin() {
+    let root = tempdir("f7");
+    let h = harness(&root, true).await;
+    let prep = prep_for(&h).await;
+    let client = FakeClient::new(vec![Step::Ok(resp("{\"findings\":[]}", "finder-model"))]);
+    let (result, capture) = run_engine(&client, &prep, &h.tools, &base_inputs(&h.cfg))
+        .await
+        .expect("f7 run");
+    assert_invariant(&result);
+    assert_eq!(rows(&result).len(), 1, "f7 one persisted row");
+    let row = &rows(&result)[0];
+    assert_eq!(
+        row.gate,
+        Some(GateStratum::StaticExempt),
+        "f7 blob gate exempt"
+    );
+    assert!(row.verifier.is_none(), "f7 blob verifier absent");
+    assert_eq!(
+        row.source_finder, "static:core/merge-conflict-marker",
+        "f7 blob source is the static rule"
+    );
+    let cluster = capture
+        .clusters
+        .iter()
+        .find(|c| c.representative.finding_id == row.id)
+        .expect("f7 capture cluster for blob row");
+    assert_eq!(
+        cluster.static_tier.as_deref(),
+        Some("A"),
+        "f7 capture tier set for the same row"
     );
 }
