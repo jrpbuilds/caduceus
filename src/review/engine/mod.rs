@@ -561,6 +561,10 @@ pub async fn run_engine<C: ChatClient>(
                 secret: inputs.secret.clone(),
                 cancel: inputs.cancel.clone(),
                 deadline: inputs.budgets.deadline,
+                // L4 (J1(b)): the verifier stage's own
+                // accumulation is checked against the same
+                // run token ceiling.
+                token_cap: inputs.budgets.max_tokens,
             },
         )
         .await?

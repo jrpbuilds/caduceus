@@ -16,7 +16,7 @@ use caduceus::review::engine::r#loop::LoopBudgets;
 use caduceus::review::engine::synth::SYNTH_INSTRUCTION;
 use caduceus::review::engine::tools::RepoTools;
 use caduceus::review::engine::{run_engine, EngineInputs};
-use caduceus::review::{GateStratum, RepositoryId, ReviewTarget, TokenUsage};
+use caduceus::review::{GateStratum, RepositoryId, ReviewTarget, TokenUsage, Verification};
 use caduceus::worktree::GitRunner;
 #[path = "../fixtures/mod.rs"]
 mod fixtures;
@@ -939,4 +939,75 @@ async fn l3_finder_spend_at_cap_keeps_gate_off_and_skips_synth() {
         "ceiling line ships in footer: {}",
         review.summary
     );
+}
+
+#[tokio::test]
+async fn l4_verifier_accumulation_stops_later_clusters() {
+    // T10/J1(b) L4: the verifier stage accumulates its own
+    // countable spend; once it reaches the cap, remaining
+    // clusters publish BudgetExhausted rows without sends.
+    // L5 then sees finder(0) + verifier(1200) >= cap, so
+    // synth short-circuits F6.
+    let root = tempdir("synth-l4");
+    let deep_path = format!("src/{}/main.rs", "a".repeat(180));
+    let h = harness_with_deep(&root, &deep_path).await;
+    let prep = prep_for(&h).await;
+    let mut items = String::new();
+    for (i, line) in [2u32, 8, 14].iter().enumerate() {
+        items.push_str(&format!(
+            r#"{{"severity":"warning","category":"correctness","confidence":80,"title":"L4 finding {i}","body":"b","path":"{deep_path}","line":{line},"line_end":{line},"symbol":"l4s{i}","evidence":[{{"path":"{deep_path}","line_start":{line},"line_end":{line}}}],"repro":null,"remediation":null}},"#
+        ));
+    }
+    let finding = format!("{{\"findings\":[{}]}}", items.trim_end_matches(','));
+    let verdict_json = r#"{"verdict":"confirmed","confidence":95,"rationale":"Confirmed by reread.","category_agrees":true}"#;
+    let client = StageClient::with_verifier(
+        vec![text_response(&finding, "fake-model")],
+        vec![
+            usage_response(verdict_json, "fake-verifier", 600),
+            usage_response(verdict_json, "fake-verifier", 600),
+            usage_response(verdict_json, "fake-verifier", 600),
+        ],
+        vec![SynthStep::Respond(text_response("Never sent.", "synth-x"))],
+    );
+    let budgets = LoopBudgets {
+        max_tokens: 1000,
+        ..LoopBudgets::default()
+    };
+    let (result, _capture) = run_engine(&client, &prep, &h.tools, &inputs(&h.cfg, budgets))
+        .await
+        .expect("run publishes");
+    assert_eq!(
+        *client.verifier_calls.lock().expect("lock"),
+        2,
+        "third cluster must not send past the L4 accumulation"
+    );
+    assert!(result.meta.gate_ran, "gate entered (L3 did not fire)");
+    assert_eq!(
+        client.synth_requests.lock().expect("lock").len(),
+        0,
+        "L5/F6: verifier spend pushes the pre-synth sum over cap"
+    );
+    let review = result.review.as_ref().expect("review");
+    assert_eq!(review.findings.len(), 3);
+    let errored: Vec<_> = review
+        .findings
+        .iter()
+        .filter(|f| f.gate == Some(GateStratum::VerifierError))
+        .collect();
+    assert_eq!(errored.len(), 1, "exactly the unsent cluster errors");
+    assert_eq!(
+        errored[0].line,
+        Some(14),
+        "the last cluster is the unsent BudgetExhausted row"
+    );
+    let confirmed = review
+        .findings
+        .iter()
+        .filter(|f| {
+            f.verifier
+                .as_ref()
+                .is_some_and(|v| v.verdict == Verification::Confirmed)
+        })
+        .count();
+    assert_eq!(confirmed, 2, "first two clusters verified normally");
 }

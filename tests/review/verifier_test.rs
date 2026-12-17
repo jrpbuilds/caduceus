@@ -185,6 +185,7 @@ fn inputs<'a>(cfg: &'a Config, secret: Option<&str>) -> VerifierInputs<'a> {
         secret: secret.map(str::to_string),
         cancel: None,
         deadline: None,
+        token_cap: 0,
     }
 }
 
