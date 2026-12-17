@@ -503,6 +503,51 @@ async fn concurrent_stale_rung_400s_do_not_skip_proven_rung() {
 }
 
 #[tokio::test]
+async fn non_strict_400_bumps_past_non_strict_rung_in_one_step() {
+    // A non-strict JsonSchema send already occupies rung 1, so
+    // its schema-shaped 400 raises the ladder straight to
+    // rung 2 (json_object) — no identical resend first.
+    let server = MockServer::start().await;
+    mount_first(
+        &server,
+        ResponseTemplate::new(400).set_body_string("response_format json_schema not supported"),
+    )
+    .await;
+    mount_completion(
+        &server,
+        ResponseTemplate::new(200).set_body_json(success_body("{}")),
+    )
+    .await;
+
+    let client = client_for(&server);
+    let mut request = ChatRequest::new("test-model", vec![ChatMessage::user("hi")]);
+    request.response_format = Some(ResponseFormat::JsonSchema {
+        name: "findings".to_string(),
+        schema: json!({"type": "object"}),
+    });
+    let response = client
+        .complete(request, None)
+        .await
+        .expect("one-step bump succeeds");
+    assert_eq!(response.content.as_deref(), Some("{}"));
+
+    let received = server.received_requests().await.expect("requests recorded");
+    assert_eq!(received.len(), 2, "non-strict send, then json_object");
+    let first: Value = serde_json::from_slice(&received[0].body).expect("first body");
+    assert_eq!(
+        first["response_format"]["json_schema"]["strict"],
+        json!(false),
+        "first send is the non-strict rung"
+    );
+    let second: Value = serde_json::from_slice(&received[1].body).expect("second body");
+    assert_eq!(
+        second["response_format"]["type"],
+        json!("json_object"),
+        "second send is already the json_object rung"
+    );
+}
+
+#[tokio::test]
 async fn non_strict_json_schema_passes_through_at_level_zero() {
     // M4 regression: a JsonSchema (non-strict) request on a fresh
     // client must be sent as-is, never silently degraded to text.

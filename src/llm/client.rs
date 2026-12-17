@@ -671,13 +671,20 @@ impl ReqwestChatClient {
                     return Err(CaduceusError::Cancelled);
                 }
             }
-            let rung_used = if requested_format.is_some() {
-                self.ladder_level(&request.model)
-            } else {
-                0
-            };
+            let mut rung_used = 0;
             if let Some(format) = &requested_format {
-                request.response_format = Some(self.effective_format(&request.model, format));
+                let effective = self.effective_format(&request.model, format);
+                // The rung actually sent, read off the effective
+                // format: a non-strict request at ladder 0 already
+                // occupies rung 1, so its 400 must raise past
+                // rung 1 in one step, not resend identically.
+                rung_used = match &effective {
+                    ResponseFormat::JsonSchema { .. } => 1,
+                    ResponseFormat::JsonObject => 2,
+                    ResponseFormat::Text => 3,
+                    _ => 0,
+                };
+                request.response_format = Some(effective);
             }
             match self.send_once(&request, &requested_format, rung_used).await {
                 Ok(response) => return Ok(response),
