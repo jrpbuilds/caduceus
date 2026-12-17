@@ -261,6 +261,8 @@ pub fn lane_failure_records(
             ),
         })
         .collect()
+}
+
 /// Trusted synth instruction (2.3 slice 3): one tool-less
 /// `Low`-effort attempt on the primary model. The gated
 /// findings travel inside the single untrusted fence this

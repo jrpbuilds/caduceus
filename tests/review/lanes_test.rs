@@ -145,8 +145,19 @@ fn verifier_send_count(client: &FakeClient) -> usize {
         .lock()
         .expect("lock")
         .iter()
-        .filter(|r| lane_index_of(r) == 3)
+        .filter(|r| lane_index_of(r) == 3 && !is_synth_request(r))
         .count()
+}
+
+/// The 2.3 synth call carries no lane focus, so it shares
+/// the unrouted bucket with verifier sends; exclude it by
+/// its instruction prefix (same detection as the fixture).
+fn is_synth_request(request: &ChatRequest) -> bool {
+    request
+        .messages
+        .first()
+        .and_then(|m| m.content.as_deref())
+        .is_some_and(|c| c.starts_with(caduceus::review::engine::synth::SYNTH_INSTRUCTION))
 }
 
 /// Panic scripting port: wraps the shared fake and panics
@@ -1999,8 +2010,8 @@ async fn p12_all_failed_static_tier_a_publishes_static_only() {
         "zero verifier sends for finder-shaped rows"
     );
     assert_eq!(
-        result.meta.usage_calls_total, 0,
-        "first-call failures carry no usage element"
+        result.meta.usage_calls_total, 1,
+        "finder first-call failures carry no usage element; synth's blind reply counts once"
     );
     assert_eq!(
         _capture.lane_failures, result.meta.lane_failures,
@@ -2209,8 +2220,8 @@ async fn mixed_run_golden_first_ok_model_and_usage() {
         "completion usage sums Ok lanes"
     );
     assert_eq!(
-        result.meta.usage_calls_total, 3,
-        "two finder responses plus one verifier response"
+        result.meta.usage_calls_total, 4,
+        "two finder responses plus one verifier response plus synth"
     );
     assert_eq!(
         result.meta.usage_prompt_n, 2,
