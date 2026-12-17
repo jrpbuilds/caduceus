@@ -1159,7 +1159,7 @@ async fn run_review_claim_in_process(
                     std::time::Instant::now()
                         + std::time::Duration::from_secs(cfg.worker_timeout_seconds),
                 ),
-                ..LoopBudgets::default()
+                ..LoopBudgets::tiered(prep.changed_files.len())
             },
             started_at: Some(started_at),
             // Stamped by the engine at completion (spec M6);
