@@ -638,9 +638,12 @@ async fn convergence_nudge_completes_cleanly_within_rounds() {
 
 #[tokio::test]
 async fn duplicate_tool_call_breaks_to_forced_final() {
-    // #552: the same tool-call signature in consecutive rounds
-    // breaks straight to the forced-final pass; the duplicate
-    // round is answered but never executed.
+    // CAD-66 (supersedes the #552 single-strike break): the
+    // identical action+observation repeating with zero
+    // evidence growth earns a strike per repeat round and
+    // breaks to the forced-final pass at the second strike.
+    // Repeat rounds execute — the observation must be served
+    // before the pair can be judged — so all three reads run.
     let root = tempdir("loop-dup-break");
     let h = harness(&root).await;
     let prep = prep_for(&h).await;
@@ -648,6 +651,7 @@ async fn duplicate_tool_call_breaks_to_forced_final() {
         vec![
             tool_response("c1", "read_file", r#"{"path":"src/main.rs"}"#),
             tool_response("c2", "read_file", r#"{"path":"src/main.rs"}"#),
+            tool_response("c3", "read_file", r#"{"path":"src/main.rs"}"#),
             json_response(FINDING_JSON),
         ],
         vec![],
@@ -667,12 +671,235 @@ async fn duplicate_tool_call_breaks_to_forced_final() {
         review.summary.contains("Incomplete review"),
         "duplicate break must surface the degraded final pass"
     );
+    assert!(
+        review
+            .summary
+            .contains("repeated tool calls with no progress"),
+        "degraded reason must name the no-progress break: {}",
+        review.summary
+    );
     assert_eq!(
         review.findings.len(),
         1,
         "findings survive the duplicate break"
     );
-    assert_eq!(result.meta.tool_calls, 1, "duplicate call must not execute");
+    assert_eq!(
+        result.meta.tool_calls, 3,
+        "first serve plus two struck repeats execute"
+    );
+}
+
+#[tokio::test]
+async fn evidence_growth_resets_no_progress_strikes() {
+    // CAD-66 A5: a zero-growth repeat earns a strike, a round
+    // growing evidence (a search with hits) resets it, and a
+    // further repeat of the original pair — now with growth
+    // since it last occurred — resets again instead of
+    // breaking. The lane then emits cleanly.
+    let root = tempdir("loop-growth-reset");
+    let h = harness(&root).await;
+    let prep = prep_for(&h).await;
+    let client = FakeClient::laned(
+        vec![
+            tool_response("c1", "read_file", r#"{"path":"src/main.rs"}"#),
+            tool_response("c2", "read_file", r#"{"path":"src/main.rs"}"#),
+            tool_response("c3", "search", r#"{"pattern":"println"}"#),
+            tool_response("c4", "read_file", r#"{"path":"src/main.rs"}"#),
+            json_response(FINDING_JSON),
+        ],
+        vec![],
+        vec![],
+        vec![verifier_confirmed()],
+    );
+    let (result, _capture) = run_engine(
+        &client,
+        &prep,
+        &h.tools,
+        &inputs(&h.cfg, LoopBudgets::default()),
+    )
+    .await
+    .expect("growth-reset lane completes cleanly");
+    let review = result.review.expect("review");
+    assert!(
+        !review.summary.contains("Incomplete review"),
+        "evidence growth must reset strikes, not degrade: {}",
+        review.summary
+    );
+    assert_eq!(review.findings.len(), 1);
+    assert_eq!(result.meta.tool_calls, 4);
+}
+
+#[tokio::test]
+async fn alternating_zero_growth_repeats_break() {
+    // CAD-66 A2 (zero-growth cell): A/B/A reads of two files.
+    // The first cycle legitimately grows evidence (each file
+    // served first time), but by the third round the evidence
+    // set has stopped growing while pairs keep repeating:
+    // B's second occurrence is the first zero-growth strike
+    // and A's third is the second — break to the forced-final
+    // pass with findings preserved.
+    let root = tempdir("loop-alternating-stuck");
+    let h = harness_with_big_files(&root).await;
+    let prep = prep_for(&h).await;
+    let client = FakeClient::laned(
+        vec![
+            tool_response("c1", "read_file", r#"{"path":"src/big0.txt"}"#),
+            tool_response("c2", "read_file", r#"{"path":"src/big1.txt"}"#),
+            tool_response("c3", "read_file", r#"{"path":"src/big0.txt"}"#),
+            tool_response("c4", "read_file", r#"{"path":"src/big1.txt"}"#),
+            tool_response("c5", "read_file", r#"{"path":"src/big0.txt"}"#),
+            json_response(FINDING_JSON),
+        ],
+        vec![],
+        vec![],
+        vec![verifier_confirmed()],
+    );
+    let (result, _capture) = run_engine(
+        &client,
+        &prep,
+        &h.tools,
+        &inputs(&h.cfg, LoopBudgets::default()),
+    )
+    .await
+    .expect("alternating stuck lane completes via the final pass");
+    let review = result.review.expect("review");
+    assert!(
+        review
+            .summary
+            .contains("repeated tool calls with no progress"),
+        "alternating zero-growth repeats must break: {}",
+        review.summary
+    );
+    assert_eq!(review.findings.len(), 1, "findings survive the break");
+    assert_eq!(result.meta.tool_calls, 5);
+}
+
+#[tokio::test]
+async fn alternating_with_growth_survives() {
+    // CAD-66 A2 (growth cell): the same A/B pattern survives
+    // when each repeat follows new evidence (distinct searches
+    // with hits) — the pair repeats are progress, not stuck.
+    let root = tempdir("loop-alternating-growth");
+    let h = harness_with_big_files(&root).await;
+    let prep = prep_for(&h).await;
+    let client = FakeClient::laned(
+        vec![
+            tool_response("c1", "read_file", r#"{"path":"src/big0.txt"}"#),
+            tool_response("c2", "read_file", r#"{"path":"src/big1.txt"}"#),
+            tool_response("c3", "search", r#"{"pattern":"line 7 of big file 0"}"#),
+            tool_response("c4", "read_file", r#"{"path":"src/big0.txt"}"#),
+            tool_response("c5", "search", r#"{"pattern":"line 8 of big file 1"}"#),
+            tool_response("c6", "read_file", r#"{"path":"src/big1.txt"}"#),
+            json_response(FINDING_JSON),
+        ],
+        vec![],
+        vec![],
+        vec![verifier_confirmed()],
+    );
+    let (result, _capture) = run_engine(
+        &client,
+        &prep,
+        &h.tools,
+        &inputs(&h.cfg, LoopBudgets::default()),
+    )
+    .await
+    .expect("alternating-with-growth lane completes cleanly");
+    let review = result.review.expect("review");
+    assert!(
+        !review.summary.contains("Incomplete review"),
+        "alternating repeats with growth must not degrade: {}",
+        review.summary
+    );
+    assert_eq!(review.findings.len(), 1);
+    assert_eq!(result.meta.tool_calls, 6);
+}
+
+#[tokio::test]
+async fn evidence_farming_without_candidates_still_breaks() {
+    // CAD-66 §4.5 farming cell: interleaving trivial new
+    // searches between repeats of one stuck read resets the
+    // strike count each time, but the per-pair occurrence cap
+    // still breaks the lane — and the forced-final pass
+    // preserves its findings. Growth alone must not confer
+    // perpetual immunity.
+    let root = tempdir("loop-farming");
+    let h = harness(&root).await;
+    let prep = prep_for(&h).await;
+    let client = FakeClient::laned(
+        vec![
+            tool_response("c1", "read_file", r#"{"path":"src/main.rs"}"#),
+            tool_response("c2", "search", r#"{"pattern":"println"}"#),
+            tool_response("c3", "read_file", r#"{"path":"src/main.rs"}"#),
+            tool_response("c4", "search", r#"{"pattern":"fn main"}"#),
+            tool_response("c5", "read_file", r#"{"path":"src/main.rs"}"#),
+            tool_response("c6", "search", r#"{"pattern":"world"}"#),
+            tool_response("c7", "read_file", r#"{"path":"src/main.rs"}"#),
+            json_response(FINDING_JSON),
+        ],
+        vec![],
+        vec![],
+        vec![verifier_confirmed()],
+    );
+    let (result, _capture) = run_engine(
+        &client,
+        &prep,
+        &h.tools,
+        &inputs(&h.cfg, LoopBudgets::default()),
+    )
+    .await
+    .expect("farming lane completes via the final pass");
+    let review = result.review.expect("review");
+    assert!(
+        review
+            .summary
+            .contains("repeated tool calls with no progress"),
+        "farmed growth must not reset the detector forever: {}",
+        review.summary
+    );
+    assert_eq!(review.findings.len(), 1, "findings survive the break");
+    assert_eq!(result.meta.tool_calls, 7);
+}
+
+#[tokio::test]
+async fn reread_after_diet_truncation_is_excused() {
+    // CAD-66 A1: four distinct big reads push the first result
+    // out of the retained window (dieted to a stub in the
+    // resent history); re-issuing that identical read recovers
+    // the truncated evidence — a different observation (full
+    // vs stub), excused by the detector. The lane then emits
+    // cleanly instead of breaking.
+    let root = tempdir("loop-diet-recovery");
+    let h = harness_with_big_files(&root).await;
+    let prep = prep_for(&h).await;
+    let client = FakeClient::laned(
+        vec![
+            tool_response("c1", "read_file", r#"{"path":"src/big0.txt"}"#),
+            tool_response("c2", "read_file", r#"{"path":"src/big1.txt"}"#),
+            tool_response("c3", "read_file", r#"{"path":"src/big2.txt"}"#),
+            tool_response("c4", "read_file", r#"{"path":"src/big3.txt"}"#),
+            tool_response("c5", "read_file", r#"{"path":"src/big0.txt"}"#),
+            json_response(FINDING_JSON),
+        ],
+        vec![],
+        vec![],
+        vec![verifier_confirmed()],
+    );
+    let (result, _capture) = run_engine(
+        &client,
+        &prep,
+        &h.tools,
+        &inputs(&h.cfg, LoopBudgets::default()),
+    )
+    .await
+    .expect("diet-recovery lane completes cleanly");
+    let review = result.review.expect("review");
+    assert!(
+        !review.summary.contains("Incomplete review"),
+        "re-read recovering a dieted result must not trip: {}",
+        review.summary
+    );
+    assert_eq!(review.findings.len(), 1);
+    assert_eq!(result.meta.tool_calls, 5);
 }
 
 struct FailOnceFinalClient {

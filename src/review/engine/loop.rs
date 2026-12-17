@@ -15,12 +15,14 @@
 //! Tool results are untrusted data on every round. Malformed
 //! tool-call arguments become a per-call tool error
 //! (`Rejected(InvalidArgs)`), never a whole-response failure
-//! (B3). With ≤2 rounds left a convergence nudge asks the
-//! model to emit findings while tools are still permitted,
-//! and a tool-call signature repeated in consecutive rounds
-//! breaks straight to the final pass (#552): termination is
-//! otherwise purely model-volunteered and exhaustion becomes
-//! the common path at quadratic resend cost. On exhaustion
+//! (B3). A semantic no-progress detector breaks straight to
+//! the final pass only when the same action+observation pair
+//! repeats with zero evidence growth across multiple strikes
+//! (CAD-66): a re-read recovering a diet-truncated result, or
+//! any round that grows the evidence set, never trips it.
+//! Termination is otherwise purely model-volunteered and
+//! exhaustion becomes the common path at quadratic resend
+//! cost. On exhaustion
 //! exactly one forced final no-tools call asks for findings
 //! from gathered evidence (B9), retried once on transient
 //! failure; if that cannot be decoded the finder degrades
@@ -28,7 +30,8 @@
 //! never hangs and never silently drops the review. Only
 //! cancellation propagates.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::hash::{DefaultHasher, Hasher};
 use std::time::Instant;
 
 use serde_json::Value;
@@ -270,8 +273,13 @@ fn diet_one_tool_message(content: &str) -> String {
 /// History diet (#555): truncate older retained tool results
 /// in place so resent prompt growth per round plateaus
 /// instead of compounding; the most recent
-/// `DIET_RETAIN_FULL` tool results stay verbatim.
-fn diet_history(messages: &mut [ChatMessage]) {
+/// `DIET_RETAIN_FULL` tool results stay verbatim. Every
+/// message this pass (or an earlier one) truncated is
+/// recorded in `dieted_ids` by tool-call id: daemon-side
+/// state the no-progress detector uses to tell a genuine
+/// repeat from a re-read recovering a truncated result. The
+/// set is accumulated here, never read back from marker text.
+fn diet_history(messages: &mut [ChatMessage], dieted_ids: &mut HashSet<String>) {
     let tool_idx: Vec<usize> = messages
         .iter()
         .enumerate()
@@ -281,8 +289,74 @@ fn diet_history(messages: &mut [ChatMessage]) {
     let keep_from = tool_idx.len().saturating_sub(DIET_RETAIN_FULL);
     for &i in &tool_idx[..keep_from] {
         if let Some(content) = messages[i].content.as_deref() {
-            messages[i].content = Some(diet_one_tool_message(content));
+            let dieted = diet_one_tool_message(content);
+            if dieted != content {
+                if let Some(id) = messages[i].tool_call_id.clone() {
+                    dieted_ids.insert(id);
+                }
+            }
+            messages[i].content = Some(dieted);
         }
+    }
+}
+
+/// Zero-growth repeats of one action+observation pair that
+/// break the loop to the forced-final pass (CAD-66). Two is
+/// stricter than OpenHands' same-pair threshold of four:
+/// each of our rounds costs ~20k prompt tokens against an
+/// unbounded-by-default step budget there, and the token
+/// ceiling stays the hard outer wall either way. Provisional
+/// pending per-lane repeat-run distributions from capture
+/// aggregates (slice 4); revisit when those land.
+const NO_PROGRESS_STRIKE_LIMIT: u32 = 2;
+/// Total non-excused occurrences of one action+observation
+/// pair that break the loop even when intervening rounds grew
+/// evidence (the evidence-farming backstop, CAD-66): a lane
+/// must not be able to reset strikes forever by interleaving
+/// trivial new reads between repeats of a stuck pair. Four
+/// matches the OpenHands stuck-detector same-pair pattern.
+const PAIR_OCCURRENCE_LIMIT: u32 = 4;
+
+/// Per-pair detector memory: evidence snapshot (distinct
+/// evidence keys + candidates emitted) when the pair last
+/// occurred, how many non-excused times it occurred, and the
+/// tool-call ids of its most recent round (for the
+/// diet-recovery excuse).
+struct PairInfo {
+    evidence_snapshot: usize,
+    occurrences: u32,
+    call_ids: HashSet<String>,
+}
+
+/// Record one executed call's evidence (CAD-66 §1): a served
+/// read/diff path, or a search/list that returned content.
+/// Errors evidence nothing. Keys are the tool name plus its
+/// principal argument, so growth means *new* ground covered,
+/// never the same ground re-served.
+fn record_evidence(
+    evidence: &mut HashSet<String>,
+    call: &ToolCall,
+    args: &Value,
+    result: &Result<ToolResult, String>,
+) {
+    let Ok(out) = result else {
+        return;
+    };
+    let key = match call.name.as_str() {
+        "read_file" | "file_diff" => {
+            string_arg(args, "path").map(|path| format!("{}:{path}", call.name))
+        }
+        "search" if !out.text.is_empty() => {
+            string_arg(args, "pattern").map(|pattern| format!("search:{pattern}"))
+        }
+        "list_files" if !out.text.is_empty() => Some(format!(
+            "list:{}",
+            string_arg(args, "prefix").unwrap_or_default()
+        )),
+        _ => None,
+    };
+    if let Some(key) = key {
+        evidence.insert(key);
     }
 }
 
@@ -336,7 +410,16 @@ pub async fn run_finder_loop<C: ChatClient>(
     let mut exhausted_reason: Option<String> = None;
     let mut repair_used = false;
     let mut nudged = false;
-    let mut prev_signature: Option<Vec<(String, String)>> = None;
+    // Semantic no-progress detector state (CAD-66): distinct
+    // evidence served so far, candidate items emitted on
+    // repair-continue rounds, dieted tool-call ids, per-pair
+    // repeat memory, and the consecutive zero-growth strike
+    // count. Any evidence growth resets strikes.
+    let mut evidence: HashSet<String> = HashSet::new();
+    let mut candidates_emitted: usize = 0;
+    let mut dieted_ids: HashSet<String> = HashSet::new();
+    let mut pair_seen: HashMap<(Vec<(String, String)>, u64), PairInfo> = HashMap::new();
+    let mut strikes: u32 = 0;
     let mut finder_tokens: u64 = 0;
     let mut token_nudged_50 = false;
     let mut token_nudged_80 = false;
@@ -393,7 +476,7 @@ pub async fn run_finder_loop<C: ChatClient>(
                 ));
             }
         }
-        diet_history(&mut messages);
+        diet_history(&mut messages, &mut dieted_ids);
         let mut request = ChatRequest::new(model, messages.clone());
         request.tools = RepoTools::tool_defs();
         request.tool_choice = Some("auto".to_string());
@@ -415,6 +498,7 @@ pub async fn run_finder_loop<C: ChatClient>(
                     // #507: malformed items count as attempted
                     // findings (repair accounting), never as a
                     // document decode failure.
+                    candidates_emitted += parsed.item_count;
                     let had_candidates = parsed.item_count > 0;
                     let (captures, mut drops) = resolve_candidates(
                         parsed.candidates,
@@ -431,6 +515,9 @@ pub async fn run_finder_loop<C: ChatClient>(
                     let drops = all_drops;
                     if had_candidates && captures.is_empty() && !repair_used {
                         repair_used = true;
+                        // Emitting candidates is progress: clear
+                        // any no-progress strikes (CAD-66).
+                        strikes = 0;
                         // Bounded like single-shot (A1 major 1):
                         // a many-drop reply must not resend a
                         // megabyte repair prompt to the provider.
@@ -477,25 +564,12 @@ pub async fn run_finder_loop<C: ChatClient>(
             }
         }
 
-        // Duplicate-call break (#552): the same tool-call
-        // signature as the previous round means no progress —
-        // go straight to the forced-final pass with the
-        // evidence already gathered.
-        let mut signature: Vec<(String, String)> = response
-            .tool_calls
-            .iter()
-            .map(|call| (call.name.clone(), call.arguments.clone()))
-            .collect();
-        signature.sort();
-        if prev_signature.as_ref() == Some(&signature) {
-            messages.push(assistant_message(&response));
-            exhausted_reason = Some("repeated tool calls with no progress".to_string());
-            answer_remaining(&mut messages, &response.tool_calls, 0);
-            break;
-        }
-        prev_signature = Some(signature);
-
         messages.push(assistant_message(&response));
+        // Observations for the no-progress detector below:
+        // (name, arguments, result text) per executed call.
+        // The repeat round must execute before it can be
+        // judged — action equality alone never trips.
+        let mut observations: Vec<(String, String, String)> = Vec::new();
         for (idx, call) in response.tool_calls.iter().enumerate() {
             if cancelled(inputs) {
                 return Err(CaduceusError::Cancelled);
@@ -514,13 +588,20 @@ pub async fn run_finder_loop<C: ChatClient>(
                 break 'rounds;
             }
             // B3: malformed arguments are a per-call tool error.
-            let result = match serde_json::from_str::<Value>(&call.arguments) {
-                Ok(args) if args.is_object() => execute_tool(tools, call, &args).await,
-                _ => Err(invalid_args(call, "arguments are not a JSON object")),
+            let args_value: Option<Value> = serde_json::from_str::<Value>(&call.arguments)
+                .ok()
+                .filter(Value::is_object);
+            let result = match &args_value {
+                Some(args) => execute_tool(tools, call, args).await,
+                None => Err(invalid_args(call, "arguments are not a JSON object")),
             };
+            if let Some(args) = &args_value {
+                record_evidence(&mut evidence, call, args, &result);
+            }
             executed_calls += 1;
             let text = tool_result_message(&result, inputs.secret.as_deref());
             tool_bytes = tool_bytes.saturating_add(text.len());
+            observations.push((call.name.clone(), call.arguments.clone(), text.clone()));
             messages.push(ChatMessage::tool_result(call.id.clone(), text));
             if tool_bytes >= budgets.max_tool_bytes {
                 exhausted_reason = Some(format!(
@@ -530,6 +611,81 @@ pub async fn run_finder_loop<C: ChatClient>(
                 answer_remaining(&mut messages, &response.tool_calls, idx + 1);
                 break 'rounds;
             }
+        }
+        // Semantic no-progress detector (CAD-66, OpenHands
+        // stuck-detector semantics): a round is a repeat only
+        // when its action signature AND its observation digest
+        // both match an earlier round. A repeat with zero
+        // evidence growth since that pair last occurred earns
+        // a strike; growth (new paths/spans served, searches
+        // with hits, candidates emitted) resets strikes. A
+        // repeat whose previous result the diet had truncated
+        // in the prompt just sent is excused outright — the
+        // model is recovering evidence the diet removed, and
+        // the re-serve is a different observation (full text
+        // vs stub). Persistent spinning still breaks: strikes
+        // at the limit, or one pair occurring past the
+        // occurrence cap however much intervening growth
+        // reset the strike count, goes straight to the
+        // forced-final pass with everything gathered intact.
+        observations.sort();
+        let mut hasher = DefaultHasher::new();
+        for (name, arguments, text) in &observations {
+            hasher.write(name.as_bytes());
+            hasher.write_u8(0);
+            hasher.write(arguments.as_bytes());
+            hasher.write_u8(0);
+            hasher.write(text.as_bytes());
+            hasher.write_u8(0);
+        }
+        let signature: Vec<(String, String)> = observations
+            .iter()
+            .map(|(name, arguments, _)| (name.clone(), arguments.clone()))
+            .collect();
+        let pair_key = (signature, hasher.finish());
+        let evidence_snapshot = evidence.len() + candidates_emitted;
+        let current_ids: HashSet<String> = response
+            .tool_calls
+            .iter()
+            .map(|call| call.id.clone())
+            .collect();
+        let mut break_for_no_progress = false;
+        match pair_seen.get_mut(&pair_key) {
+            Some(info) => {
+                let recovery = info.call_ids.iter().any(|id| dieted_ids.contains(id));
+                if recovery {
+                    strikes = 0;
+                    info.evidence_snapshot = evidence_snapshot;
+                    info.call_ids = current_ids;
+                } else {
+                    let growth = evidence_snapshot > info.evidence_snapshot;
+                    info.occurrences += 1;
+                    info.evidence_snapshot = evidence_snapshot;
+                    info.call_ids = current_ids;
+                    if growth {
+                        strikes = 0;
+                    } else {
+                        strikes += 1;
+                    }
+                    break_for_no_progress = strikes >= NO_PROGRESS_STRIKE_LIMIT
+                        || info.occurrences >= PAIR_OCCURRENCE_LIMIT;
+                }
+            }
+            None => {
+                pair_seen.insert(
+                    pair_key,
+                    PairInfo {
+                        evidence_snapshot,
+                        occurrences: 1,
+                        call_ids: current_ids,
+                    },
+                );
+                strikes = 0;
+            }
+        }
+        if break_for_no_progress {
+            exhausted_reason = Some("repeated tool calls with no progress".to_string());
+            break;
         }
         // A completed tool round resets the one-shot repair
         // allowance for a later decode failure (frozen loop
