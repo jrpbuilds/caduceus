@@ -382,7 +382,22 @@ pub async fn finalize_review(
             | Some(REVIEW_SCHEMA_VERSION_V2)
             | Some(REVIEW_SCHEMA_VERSION_V3)
     ) {
-        let result_v3 = parse_review_result_any(&row.result_json)?;
+        // Known-version malformed blobs ride the same recorded
+        // refusal as the else arm (#515, Barkley gen-1 on #551):
+        // claim + local mirror + `save_retryable`, never a
+        // pre-claim `?` that spins identically every poll.
+        let result_v3 = match parse_review_result_any(&row.result_json) {
+            Ok(result_v3) => result_v3,
+            Err(err) => {
+                if !claim_for_publication(store, &state)? {
+                    return Ok(FinalizeOutcome::SkipConcurrent);
+                }
+                state.publication_state = PublicationState::Publishing;
+                state.publication_attempt_count = state.publication_attempt_count.saturating_add(1);
+                state.next_publish_at = None;
+                return save_retryable(store, &mut state, due, &err, now);
+            }
+        };
         let Some(review_v3) = &result_v3.review else {
             finalize_without_publication(
                 store,
