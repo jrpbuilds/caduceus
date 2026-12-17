@@ -9,8 +9,9 @@
 use caduceus::llm::capabilities::is_snapshot_excluded_name;
 use caduceus::llm::types::ReasoningEffort;
 use caduceus::review::engine::capture::{
-    assemble_capture, persist_capture, CaptureAssembly, CapturePersist, CAPTURE_DIR_NAME,
-    CAPTURE_SCHEMA_FILE_NAME, CAPTURE_SCHEMA_VERSION,
+    assemble_capture, assemble_partial_capture, persist_capture, CaptureAssembly,
+    CaptureLaneSkip, CaptureLaneUsage, CapturePersist, PartialCaptureAssembly,
+    CAPTURE_DIR_NAME, CAPTURE_SCHEMA_FILE_NAME, CAPTURE_SCHEMA_VERSION,
 };
 use caduceus::review::engine::dedupe::{dedupe_findings, Cluster, TruncatedClusters};
 use caduceus::review::engine::finder::{CandidateCapture, CapturedDrop, FinderOutcome};
@@ -202,6 +203,9 @@ fn assembly<'a>(
         truncated,
         suspect_decode_failures: 0,
         secret: None,
+        lane_usage: &[],
+        lane_failures: &[],
+        lane_skips: &[],
     }
 }
 
@@ -1227,11 +1231,12 @@ fn span_read_threads_to_persisted_dropped_and_static_rows() {
 
 /// #541 pin 7 (capture half) · Wire byte shape: every
 /// outcome and failure leg serialises snake_case externally
-/// tagged, the record stamps literal schema version 2, and
-/// no error message text rides along (legs only, never
-/// `Display`).
+/// tagged, the record stamps literal schema version 3
+/// (sequenced bump: v2 span_read shape + v3 lane strata),
+/// and no error message text rides along (legs only,
+/// never `Display`).
 #[test]
-fn span_read_wire_byte_shape_and_schema_version_2() {
+fn span_read_wire_byte_shape_and_schema_version_3() {
     let variants: Vec<(SpanReadOutcome, bool)> = vec![
         (SpanReadOutcome::Read, true),
         (SpanReadOutcome::Empty, true),
@@ -1306,7 +1311,7 @@ fn span_read_wire_byte_shape_and_schema_version_2() {
         r#"{"failed":"secret_denied"}"#,
         r#"{"failed":"invalid_range"}"#,
         r#"{"failed":"blob_error"}"#,
-        r#""capture_schema_version":2"#,
+        r#""capture_schema_version":3"#,
     ] {
         assert!(bytes.contains(needle), "wire shape carries {needle}");
     }
@@ -1797,5 +1802,247 @@ fn union_n_records_capped_count_everywhere() {
     assert_eq!(
         row.union_n, record.clusters[0].evidence_union_n,
         "both capture fields agree"
+/// O6 · Ok-path lane strata: per-lane usage splits on the
+/// record concatenate to the whole-run finder usage, the
+/// lane-failure echo copies the wire records verbatim, and
+/// the serialised schema integer is the bumped constant.
+#[test]
+fn o6_ok_capture_carries_lane_strata_and_echo_verbatim() {
+    let mut meta = meta();
+    meta.lane_failures = vec![caduceus::review::LaneFailureRecord {
+        lane: "security".to_string(),
+        class: "infrastructure".to_string(),
+        message: "lane security failed".to_string(),
+    }];
+    let finder = FinderOutcome {
+        captures: Vec::new(),
+        drops: Vec::new(),
+        usage_responses: vec![usage(10), usage(20), None],
+        model_used: "finder-model".to_string(),
+        tool_calls: 0,
+        degraded: None,
+        suspect_decode_failures: 0,
+    };
+    let lane_usage = vec![
+        CaptureLaneUsage {
+            lane: "correctness".to_string(),
+            model_used: "finder-model".to_string(),
+            usage_responses: vec![usage(10)],
+        },
+        CaptureLaneUsage {
+            lane: "performance".to_string(),
+            model_used: "finder-model".to_string(),
+            usage_responses: vec![usage(20), None],
+        },
+    ];
+    let lane_skips = vec![CaptureLaneSkip {
+        lane: "security".to_string(),
+        reason: "skipped_deadline",
+    }];
+    let truncated = no_truncation();
+    let record = assemble_capture(CaptureAssembly {
+        run_id: ulid::Ulid::generate().to_string(),
+        meta_stamp: &meta,
+        degraded: false,
+        finder_outcome: &finder,
+        clusters: &[],
+        verified: &[],
+        decisions: &[],
+        truncated: &truncated,
+        suspect_decode_failures: 0,
+        secret: None,
+        lane_usage: &lane_usage,
+        lane_failures: &meta.lane_failures,
+        lane_skips: &lane_skips,
+    });
+    let concat: Vec<Option<TokenUsage>> = record
+        .finder_lane_usage_responses
+        .iter()
+        .flat_map(|entry| entry.usage_responses.iter().cloned())
+        .collect();
+    assert_eq!(
+        concat, record.finder_usage_responses,
+        "lane splits concatenate to the whole-run finder usage"
+    );
+    assert_eq!(
+        record.finder_lane_usage_responses.len(),
+        2,
+        "one usage entry per contributing lane"
+    );
+    assert_eq!(
+        record.lane_failures, meta.lane_failures,
+        "lane failure echo copies the wire records verbatim"
+    );
+    assert_eq!(
+        record.lane_skips.len(),
+        1,
+        "skip strata recorded beside the echo"
+    );
+    assert_eq!(
+        record.lane_skips[0].reason, "skipped_deadline",
+        "skip reason is the pinned lane-skip string"
+    );
+    assert_eq!(
+        record.capture_schema_version, CAPTURE_SCHEMA_VERSION,
+        "record stamps the schema constant symbolically"
+    );
+    let bytes = serde_json::to_vec(&record).expect("serialise record");
+    let text = String::from_utf8(bytes).expect("utf8 record");
+    assert!(
+        text.contains("\"capture_schema_version\":3"),
+        "serialised schema integer is the order-6 bump"
+    );
+}
+
+/// O6 · Partial record inventory: a waived run persists the
+/// strata gathered before the fatal lane error and nothing
+/// completed-run shaped.
+#[test]
+fn o6_partial_capture_inventory() {
+    let lane_usage = vec![CaptureLaneUsage {
+        lane: "correctness".to_string(),
+        model_used: "finder-model".to_string(),
+        usage_responses: vec![usage(10)],
+    }];
+    let lane_skips = vec![CaptureLaneSkip {
+        lane: "security".to_string(),
+        reason: "skipped_deadline",
+    }];
+    let lane_failures = vec![caduceus::review::LaneFailureRecord {
+        lane: "performance".to_string(),
+        class: "worker".to_string(),
+        message: "lane performance failed".to_string(),
+    }];
+    let drops = vec![CapturedDrop {
+        reason: "invalid_candidate",
+        label: "dropped claim".to_string(),
+        count: 1,
+    }];
+    let truncated = no_truncation();
+    let record = assemble_partial_capture(PartialCaptureAssembly {
+        run_id: ulid::Ulid::generate().to_string(),
+        started_at: None,
+        finished_at: None,
+        lane_usage: &lane_usage,
+        lane_skips: &lane_skips,
+        lane_failures: &lane_failures,
+        finder_drops: &drops,
+        truncated: &truncated,
+        suspect_decode_failures: 0,
+        secret: None,
+    });
+    assert!(record.degraded, "partial record never reads completed");
+    assert!(!record.gate_ran, "partial record carries no gate run");
+    assert_eq!(record.rubric_version, None, "partial record has no rubric");
+    assert!(
+        record.verifier_usage_responses.is_empty(),
+        "partial record carries no verifier usage"
+    );
+    assert!(record.clusters.is_empty(), "partial record carries no rows");
+    assert!(record.dropped.is_empty(), "partial record carries no drops");
+    assert_eq!(
+        record.finder_usage_responses,
+        vec![usage(10)],
+        "partial finder usage is the lane-split concatenation"
+    );
+    assert_eq!(
+        record.lane_failures, lane_failures,
+        "partial echo copies the failure records verbatim"
+    );
+    assert_eq!(
+        record.finder_drops.len(),
+        1,
+        "partial record carries completed-lane finder drops"
+    );
+    assert_eq!(
+        record.capture_schema_version, CAPTURE_SCHEMA_VERSION,
+        "partial record stamps the schema constant"
+    );
+}
+
+/// O6 · A NoPublish Debug/Display rendering never leaks
+/// record content: the failure record message rides inside
+/// the carried capture, and neither surface may show it.
+#[test]
+fn o6_no_publish_rendering_never_shows_record_content() {
+    const CANARY: &str = "sk-canary-record-marker-0000";
+    let lane_failures = vec![caduceus::review::LaneFailureRecord {
+        lane: "security".to_string(),
+        class: "infrastructure".to_string(),
+        message: CANARY.to_string(),
+    }];
+    let truncated = no_truncation();
+    let record = assemble_partial_capture(PartialCaptureAssembly {
+        run_id: ulid::Ulid::generate().to_string(),
+        started_at: None,
+        finished_at: None,
+        lane_usage: &[],
+        lane_skips: &[],
+        lane_failures: &lane_failures,
+        finder_drops: &[],
+        truncated: &truncated,
+        suspect_decode_failures: 0,
+        secret: None,
+    });
+    let err = caduceus::CaduceusError::NoPublish {
+        capture: Some(Box::new(record)),
+        source: Box::new(caduceus::CaduceusError::Other("boom".to_string())),
+    };
+    let debug = format!("{err:?}");
+    assert!(
+        !debug.contains(CANARY),
+        "Debug rendering omits record content"
+    );
+    let display = err.to_string();
+    assert!(
+        !display.contains(CANARY),
+        "Display rendering omits record content"
+    );
+}
+
+/// O6 · Partial records persist through the same fail-soft
+/// store, and a future-schema directory refuses them too.
+#[test]
+fn o6_partial_persists_and_future_dir_refuses() {
+    let root = tempdir("capture-o6-partial");
+    let state = root.join("state");
+    std::fs::create_dir_all(&state).expect("state dir");
+    let truncated = no_truncation();
+    let record = assemble_partial_capture(PartialCaptureAssembly {
+        run_id: ulid::Ulid::generate().to_string(),
+        started_at: None,
+        finished_at: None,
+        lane_usage: &[],
+        lane_skips: &[],
+        lane_failures: &[],
+        finder_drops: &[],
+        truncated: &truncated,
+        suspect_decode_failures: 0,
+        secret: None,
+    });
+    let outcome = persist_capture(&state, &record);
+    let path = match outcome {
+        CapturePersist::Written(path) => path,
+        CapturePersist::Skipped(_) => panic!("partial persist skipped"),
+    };
+    let bytes = std::fs::read(&path).expect("read partial record");
+    let text = String::from_utf8(bytes).expect("utf8 partial record");
+    assert!(
+        text.contains("\"capture_schema_version\":3"),
+        "persisted partial carries the bumped schema integer"
+    );
+
+    let state2 = root.join("state2");
+    let dir2 = state2.join(CAPTURE_DIR_NAME);
+    std::fs::create_dir_all(&dir2).expect("capture dir");
+    std::fs::write(
+        dir2.join("run-01FUTURE.json"),
+        br#"{"capture_schema_version":99}"#,
+    )
+    .expect("plant future record");
+    let outcome = persist_capture(&state2, &record);
+    assert!(
+        matches!(outcome, CapturePersist::Skipped("future_capture_schema")),
+        "future schema refuses the partial persist"
     );
 }

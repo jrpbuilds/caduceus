@@ -337,11 +337,18 @@ pub async fn run_engine<C: ChatClient>(
     let mut saw_cancelled = false;
     let mut ok_count = 0usize;
     let mut ok_notes: Vec<String> = Vec::new();
+    let mut lane_usage: Vec<capture::CaptureLaneUsage> = Vec::new();
+    let mut lane_skips: Vec<capture::CaptureLaneSkip> = Vec::new();
     for outcome in lane_outcomes {
         let lane = outcome.lane;
         match outcome.result {
             LaneResult::Ok(outcome) => {
                 ok_count += 1;
+                lane_usage.push(capture::CaptureLaneUsage {
+                    lane: lane.id.to_string(),
+                    model_used: outcome.model_used.clone(),
+                    usage_responses: outcome.usage_responses.clone(),
+                });
                 if let Some(note) = &outcome.degraded {
                     ok_notes.push(note.clone());
                 }
@@ -354,7 +361,15 @@ pub async fn run_engine<C: ChatClient>(
                     failures.push((lane, failure));
                 }
             }
-            LaneResult::Skipped(skip) => skips.push((lane, skip)),
+            LaneResult::Skipped(skip) => {
+                lane_skips.push(capture::CaptureLaneSkip {
+                    lane: lane.id.to_string(),
+                    reason: skip.as_str(),
+                });
+                skips.push((lane, skip));
+            }
+        }
+    }
         }
     }
     if saw_cancelled {
@@ -375,19 +390,46 @@ pub async fn run_engine<C: ChatClient>(
     let finder_model = ok_outcomes.first().map(|o| o.model_used.clone());
 
     let static_report = static_analysis::run_static(prep);
-    // WA-3 publish precondition \u2014 the single seat between
+    // WA-3 publish precondition — the single seat between
     // static-known and dedupe, reading `static_report`
     // directly: zero Ok lanes publish only when static
-    // produced findings (static-only publish). Bare
-    // `CaduceusError` returns; capture carriage on `Err`
-    // defers to the later capture order.
+    // produced findings (static-only publish). Capture
+    // carriage on `Err` is order 6's: the refused
+    // publication persists its lane strata as a partial
+    // record beside the preserved source error (bare
+    // `CaduceusError` classifies exactly as before).
     if ok_count == 0 && static_report.findings.is_empty() {
-        if let Some((_, first)) = failures.into_iter().next() {
-            return Err(first.error);
-        }
-        return Err(CaduceusError::Other(
-            NO_FINDER_LANE_RAN_DEADLINE_LITERAL.to_string(),
-        ));
+        let source = match failures.into_iter().next() {
+            Some((_, first)) => first.error,
+            None => CaduceusError::Other(
+                NO_FINDER_LANE_RAN_DEADLINE_LITERAL.to_string(),
+            ),
+        };
+        // Zero Ok lanes by construction: no completed-lane
+        // drops or suspect totals exist to join; the strata
+        // are the skip records and the order-5 wire failure
+        // echo (already secret-scrubbed by the mapping fn).
+        let zero_truncated = dedupe::TruncatedClusters {
+            count: 0,
+            reason: "dedupe_cap_100",
+        };
+        let partial = capture::assemble_partial_capture(capture::PartialCaptureAssembly {
+            run_id: ulid::Ulid::generate().to_string(),
+            started_at: inputs.started_at,
+            finished_at: inputs.finished_at.or_else(|| Some(chrono::Utc::now())),
+            lane_usage: &lane_usage,
+            lane_skips: &lane_skips,
+            lane_failures: &lane_failure_records,
+            finder_drops: &[],
+            truncated: &zero_truncated,
+            suspect_decode_failures: 0,
+            secret: inputs.secret.as_deref(),
+        });
+        return Err(CaduceusError::NoPublish {
+            capture: Some(Box::new(partial)),
+            source: Box::new(source),
+        });
+    }
     }
 
     // Merge Ok lanes in lane-definition order into the single
@@ -690,6 +732,9 @@ pub async fn run_engine<C: ChatClient>(
         truncated: &deduped.truncated,
         suspect_decode_failures: outcome.suspect_decode_failures,
         secret: inputs.secret.as_deref(),
+        lane_usage: &lane_usage,
+        lane_failures: &result.meta.lane_failures,
+        lane_skips: &lane_skips,
     });
 
     validate_review_result_v3(&result).map_err(|e| {

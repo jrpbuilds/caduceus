@@ -1178,6 +1178,28 @@ async fn run_review_claim_in_process(
                 return Ok(TickOutcome::Processed);
             }
             stop_merge_watch(&mut merge_watch).await;
+            // Partial-capture persist precedes classification
+            // and retry handling: a refused publication still
+            // lands its strata record. Fail-soft like the Ok
+            // path — a Skipped write warns and the original
+            // error propagates unchanged.
+            if let CaduceusError::NoPublish {
+                capture: Some(partial),
+                ..
+            } = &err
+            {
+                match crate::review::engine::capture::persist_capture(guard.state_dir(), partial) {
+                    crate::review::engine::capture::CapturePersist::Written(_) => {}
+                    crate::review::engine::capture::CapturePersist::Skipped(reason) => {
+                        tracing::warn!(
+                            target: "caduceus",
+                            event = "capture_persist_skipped",
+                            reason,
+                            "partial capture record not persisted; original error propagates"
+                        );
+                    }
+                }
+            }
             let class = classify_error(&err);
             return handle_review_infra_or_retry(cfg, guard, &err, class).await;
         }
