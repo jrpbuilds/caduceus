@@ -11,12 +11,17 @@
 //! Tool results are untrusted data on every round. Malformed
 //! tool-call arguments become a per-call tool error
 //! (`Rejected(InvalidArgs)`), never a whole-response failure
-//! (B3). On exhaustion exactly one forced final no-tools call
-//! asks for findings from gathered evidence (B9); if that
-//! cannot be decoded the finder degrades to an empty,
-//! explicitly-incomplete outcome — the run never hangs and
-//! never silently drops the review. A transport failure on
-//! the final call degrades the same way (spec M3); only
+//! (B3). With ≤2 rounds left a convergence nudge asks the
+//! model to emit findings while tools are still permitted,
+//! and a tool-call signature repeated in consecutive rounds
+//! breaks straight to the final pass (#552): termination is
+//! otherwise purely model-volunteered and exhaustion becomes
+//! the common path at quadratic resend cost. On exhaustion
+//! exactly one forced final no-tools call asks for findings
+//! from gathered evidence (B9), retried once on transport
+//! failure; if that cannot be decoded the finder degrades
+//! to an empty, explicitly-incomplete outcome — the run
+//! never hangs and never silently drops the review. Only
 //! cancellation propagates.
 
 use std::collections::HashSet;
@@ -191,14 +196,28 @@ pub async fn run_finder_loop<C: ChatClient>(
     let mut tool_bytes: usize = 0;
     let mut exhausted_reason: Option<String> = None;
     let mut repair_used = false;
+    let mut nudged = false;
+    let mut prev_signature: Option<Vec<(String, String)>> = None;
 
-    'rounds: for _round in 0..budgets.max_rounds {
+    'rounds: for round in 0..budgets.max_rounds {
         if cancelled(inputs) {
             return Err(CaduceusError::Cancelled);
         }
         if past_deadline(&budgets) {
             exhausted_reason = Some("wall-clock deadline reached".to_string());
             break;
+        }
+        // Convergence nudge (#552): with ≤2 rounds left, ask
+        // for findings now while tools remain permitted — a
+        // complying model completes cleanly (degraded None)
+        // instead of only ever exiting via forced final.
+        if !nudged && budgets.max_rounds - round <= 2 {
+            nudged = true;
+            messages.push(ChatMessage::user(
+                "Tool budget nearly exhausted. Emit your findings now as exactly one JSON \
+                 object matching the schema, citing only evidence already served to you — \
+                 call tools only if essential. If you have no supported findings, reply {\"findings\":[]}.",
+            ));
         }
         let mut request = ChatRequest::new(model, messages.clone());
         request.tools = RepoTools::tool_defs();
@@ -280,6 +299,24 @@ pub async fn run_finder_loop<C: ChatClient>(
             }
         }
 
+        // Duplicate-call break (#552): the same tool-call
+        // signature as the previous round means no progress —
+        // go straight to the forced-final pass with the
+        // evidence already gathered.
+        let mut signature: Vec<(String, String)> = response
+            .tool_calls
+            .iter()
+            .map(|call| (call.name.clone(), call.arguments.clone()))
+            .collect();
+        signature.sort();
+        if prev_signature.as_ref() == Some(&signature) {
+            messages.push(assistant_message(&response));
+            exhausted_reason = Some("repeated tool calls with no progress".to_string());
+            answer_remaining(&mut messages, &response.tool_calls, 0);
+            break;
+        }
+        prev_signature = Some(signature);
+
         messages.push(assistant_message(&response));
         for (idx, call) in response.tool_calls.iter().enumerate() {
             if cancelled(inputs) {
@@ -349,32 +386,49 @@ pub async fn run_finder_loop<C: ChatClient>(
          object matching the schema, citing only evidence already served \
          to you. If you have no supported findings, reply {\"findings\":[]}.",
     ));
-    let mut final_request = ChatRequest::new(model, messages);
-    // Import here to keep the strict-schema builder next to its use.
-    final_request.response_format = Some(super::finder::strict_response_format());
-    final_request.tool_choice = Some("none".to_string());
-    // D14: the forced-final findings emission is single-shot.
-    final_request.reasoning_effort = Some(ReasoningEffort::High);
-    let final_response: ChatResponse =
+    // One bounded retry on transport failure (#552 — the
+    // empty-PASS tail where the final synthesis call failed):
+    // a second identical send before degrading. Cancellation
+    // still propagates immediately; double failure keeps the
+    // empty degraded shape below.
+    let mut final_response: Option<ChatResponse> = None;
+    for _attempt in 0..2 {
+        if cancelled(inputs) {
+            return Err(CaduceusError::Cancelled);
+        }
+        if past_deadline(&budgets) {
+            break;
+        }
+        let mut final_request = ChatRequest::new(model, messages.clone());
+        // Import here to keep the strict-schema builder next to its use.
+        final_request.response_format = Some(super::finder::strict_response_format());
+        final_request.tool_choice = Some("none".to_string());
+        // D14: the forced-final findings emission is single-shot.
+        final_request.reasoning_effort = Some(ReasoningEffort::High);
         match client.complete(final_request, inputs.cancel.clone()).await {
-            Ok(response) => response,
-            Err(CaduceusError::Cancelled) => return Err(CaduceusError::Cancelled),
-            Err(_) => {
-                // Transport/HTTP failure on the final call degrades
-                // instead of hard-aborting (spec M3, B9 spirit).
-                return Ok(FinderOutcome {
-                    captures: Vec::new(),
-                    drops: Vec::new(),
-                    usage_responses,
-                    model_used,
-                    tool_calls: executed_calls,
-                    degraded: Some(format!(
-                        "incomplete review: {reason}; final synthesis call failed"
-                    )),
-                    suspect_decode_failures: 0,
-                });
+            Ok(response) => {
+                final_response = Some(response);
+                break;
             }
-        };
+            Err(CaduceusError::Cancelled) => return Err(CaduceusError::Cancelled),
+            Err(_) => {}
+        }
+    }
+    let Some(final_response) = final_response else {
+        // Transport/HTTP failure on both final attempts degrades
+        // instead of hard-aborting (spec M3, B9 spirit).
+        return Ok(FinderOutcome {
+            captures: Vec::new(),
+            drops: Vec::new(),
+            usage_responses,
+            model_used,
+            tool_calls: executed_calls,
+            degraded: Some(format!(
+                "incomplete review: {reason}; final synthesis call failed"
+            )),
+            suspect_decode_failures: 0,
+        });
+    };
     if !final_response.model.is_empty() {
         model_used = truncate_bytes(&final_response.model, MAX_MODEL_NAME_BYTES);
     }

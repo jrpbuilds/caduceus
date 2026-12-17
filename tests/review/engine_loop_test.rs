@@ -507,6 +507,187 @@ async fn round_budget_exhaustion_still_emits_final_findings() {
 }
 
 #[tokio::test]
+async fn convergence_nudge_completes_cleanly_within_rounds() {
+    // #552: with ≤2 rounds left the loop nudges (tools still
+    // permitted); a model that then emits findings completes
+    // cleanly — no forced final, no degraded marker.
+    let root = tempdir("loop-nudge");
+    let h = harness(&root).await;
+    let prep = prep_for(&h).await;
+    let mut queue: Vec<ChatResponse> = (0..10)
+        .map(|i| {
+            tool_response(
+                &format!("c{i}"),
+                "search",
+                &format!("{{\"pattern\":\"needle{i}\"}}"),
+            )
+        })
+        .collect();
+    queue.push(json_response(FINDING_JSON));
+    let client = FakeClient::laned(queue, vec![], vec![], vec![verifier_confirmed()]);
+    let (result, _capture) = run_engine(
+        &client,
+        &prep,
+        &h.tools,
+        &inputs(&h.cfg, LoopBudgets::default()),
+    )
+    .await
+    .expect("nudged completion succeeds");
+    let review = result.review.expect("review");
+    assert!(
+        !review.summary.contains("Incomplete review"),
+        "nudged completion must not be degraded"
+    );
+    assert_eq!(review.findings.len(), 1, "finding survives the nudge path");
+    let requests = client.requests.lock().expect("lock");
+    assert!(
+        requests.iter().any(|r| r.messages.iter().any(|m| {
+            m.content
+                .as_deref()
+                .is_some_and(|c| c.contains("nearly exhausted"))
+        })),
+        "convergence nudge must be sent"
+    );
+    assert!(
+        !requests.iter().any(|r| {
+            r.tool_choice.as_deref() == Some("none")
+                && r.messages
+                    .first()
+                    .and_then(|m| m.content.as_deref())
+                    .is_some_and(|c| c.contains("wrong behaviour"))
+        }),
+        "clean completion must not reach the forced final"
+    );
+}
+
+#[tokio::test]
+async fn duplicate_tool_call_breaks_to_forced_final() {
+    // #552: the same tool-call signature in consecutive rounds
+    // breaks straight to the forced-final pass; the duplicate
+    // round is answered but never executed.
+    let root = tempdir("loop-dup-break");
+    let h = harness(&root).await;
+    let prep = prep_for(&h).await;
+    let client = FakeClient::laned(
+        vec![
+            tool_response("c1", "read_file", r#"{"path":"src/main.rs"}"#),
+            tool_response("c2", "read_file", r#"{"path":"src/main.rs"}"#),
+            json_response(FINDING_JSON),
+        ],
+        vec![],
+        vec![],
+        vec![verifier_confirmed()],
+    );
+    let (result, _capture) = run_engine(
+        &client,
+        &prep,
+        &h.tools,
+        &inputs(&h.cfg, LoopBudgets::default()),
+    )
+    .await
+    .expect("duplicate break completes via the final pass");
+    let review = result.review.expect("review");
+    assert!(
+        review.summary.contains("Incomplete review"),
+        "duplicate break must surface the degraded final pass"
+    );
+    assert_eq!(
+        review.findings.len(),
+        1,
+        "findings survive the duplicate break"
+    );
+    assert_eq!(result.meta.tool_calls, 1, "duplicate call must not execute");
+}
+
+struct FailOnceFinalClient {
+    calls: Mutex<u32>,
+    requests: Mutex<Vec<ChatRequest>>,
+}
+
+impl ChatClient for FailOnceFinalClient {
+    fn complete(
+        &self,
+        request: ChatRequest,
+        _cancel: Option<CancellationToken>,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = CaduceusResult<ChatResponse>> + Send + '_>,
+    > {
+        let first = request
+            .messages
+            .first()
+            .and_then(|m| m.content.as_deref())
+            .unwrap_or("")
+            .to_string();
+        let focus = first
+            .split("## Lane focus")
+            .nth(1)
+            .unwrap_or("")
+            .split("\n\n## ")
+            .next()
+            .unwrap_or("");
+        if !focus.contains("wrong behaviour, crashes") {
+            if first.contains("## Lane focus") {
+                return Box::pin(async move { Ok(synth_empty_finder()) });
+            }
+            return Box::pin(async move { Ok(verifier_confirmed()) });
+        }
+        self.requests.lock().expect("lock").push(request);
+        let mut calls = self.calls.lock().expect("lock");
+        *calls += 1;
+        match *calls {
+            1 => Box::pin(async move {
+                Ok(tool_response(
+                    "c1",
+                    "read_file",
+                    r#"{"path":"src/main.rs"}"#,
+                ))
+            }),
+            2 => Box::pin(async move {
+                Err(CaduceusError::LlmApi {
+                    status: 503,
+                    message: "gateway down".to_string(),
+                })
+            }),
+            _ => Box::pin(async move { Ok(json_response(FINDING_JSON)) }),
+        }
+    }
+}
+
+#[tokio::test]
+async fn forced_final_retry_recovers_findings_after_one_transport_failure() {
+    // #552 (#479 tail): the B9 final call fails once on
+    // transport; the single bounded retry succeeds and the
+    // findings publish with the degraded reason intact —
+    // never the empty PASS.
+    let root = tempdir("loop-final-retry");
+    let h = harness(&root).await;
+    let prep = prep_for(&h).await;
+    let client = FailOnceFinalClient {
+        calls: Mutex::new(0),
+        requests: Mutex::new(Vec::new()),
+    };
+    let budgets = LoopBudgets {
+        max_rounds: 1,
+        ..LoopBudgets::default()
+    };
+    let (result, _capture) = run_engine(&client, &prep, &h.tools, &inputs(&h.cfg, budgets))
+        .await
+        .expect("retried final completes");
+    let review = result.review.expect("review");
+    assert_eq!(review.findings.len(), 1, "retry must recover the findings");
+    assert!(
+        review.summary.contains("Incomplete review"),
+        "degraded reason must stay intact after retry"
+    );
+    assert_eq!(result.meta.tool_calls, 1);
+    assert_eq!(
+        client.requests.lock().expect("lock").len(),
+        3,
+        "one finder round plus two final attempts"
+    );
+}
+
+#[tokio::test]
 async fn past_deadline_degrades_without_calling() {
     let root = tempdir("loop-deadline");
     let h = harness(&root).await;
