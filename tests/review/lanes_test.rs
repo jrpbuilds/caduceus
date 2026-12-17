@@ -134,6 +134,39 @@ impl ChatClient for PanicLaneClient {
     }
 }
 
+/// Per-lane delay port (rebase onto the #566 shared fake):
+/// sleeps the lane's scripted delay inside the future
+/// before yielding the delegated result — errors
+/// included — so completion order can be scrambled
+/// deterministically (successor to the pre-migration
+/// fake's per-lane delay map).
+struct DelayedLaneClient {
+    inner: FakeClient,
+    delays: [Duration; 3],
+}
+
+impl ChatClient for DelayedLaneClient {
+    fn complete(
+        &self,
+        request: ChatRequest,
+        cancel: Option<tokio_util::sync::CancellationToken>,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = CaduceusResult<ChatResponse>> + Send + '_>,
+    > {
+        let delay = match lane_index_of(&request) {
+            lane @ 0..=2 => self.delays[lane],
+            _ => Duration::ZERO,
+        };
+        let delegated = self.inner.complete(request, cancel);
+        Box::pin(async move {
+            if delay > Duration::ZERO {
+                tokio::time::sleep(delay).await;
+            }
+            delegated.await
+        })
+    }
+}
+
 fn json_response(body: &str) -> ChatResponse {
     ChatResponse {
         content: Some(body.to_string()),
@@ -952,6 +985,7 @@ async fn lane_transport_failure_isolates_and_others_publish() {
         .await
         .expect("one failed lane isolates; the run publishes");
     validate_review_result_v3(&result).expect("valid v3");
+    let rendered = format!("{result:?}");
     let review = result.review.expect("review present");
     assert_eq!(
         review.findings.len(),
@@ -984,8 +1018,24 @@ async fn lane_transport_failure_isolates_and_others_publish() {
             .meta
             .degraded_reason
             .as_deref()
-            .is_some_and(|note| note.contains("core/security failed")),
-        "failed lane noted in the degraded reason"
+            .is_some_and(|note| note.contains("lane core/security failed")),
+        "failed lane noted exactly in the degraded reason"
+    );
+    assert!(
+        result
+            .meta
+            .degraded_reason
+            .as_deref()
+            .is_some_and(|note| !note.contains("transport boom")),
+        "failed lane error text absent from the degraded reason"
+    );
+    assert!(
+        !review.summary.contains("transport boom"),
+        "failed lane error text absent from the summary"
+    );
+    assert!(
+        !rendered.contains("transport boom"),
+        "failed lane error text absent from the document rendering"
     );
     assert!(
         result.meta.lane_failures.is_empty(),
@@ -1124,9 +1174,19 @@ async fn panicking_lane_isolates_without_payload_leak() {
         ),
         panic_lane: 1,
     };
-    let (result, _capture) = run_engine(&client, &prep, &h.tools, &inputs(&h.cfg))
-        .await
-        .expect("panicking lane isolates; the run publishes");
+    let inp = inputs(&h.cfg);
+    let started = Instant::now();
+    let (result, _capture) = tokio::time::timeout(
+        Duration::from_secs(10),
+        run_engine(&client, &prep, &h.tools, &inp),
+    )
+    .await
+    .expect("panicking lane run finishes promptly")
+    .expect("panicking lane isolates; the run publishes");
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "panic isolation completes well under any deadline wait"
+    );
     validate_review_result_v3(&result).expect("valid v3");
     assert!(
         result
@@ -1154,6 +1214,144 @@ async fn panicking_lane_isolates_without_payload_leak() {
     assert!(
         !review.summary.contains("scripted lane panic marker"),
         "panic payload never reaches the summary"
+    );
+}
+
+/// Order-4 second-pair: lanes completing in reverse spawn
+/// order (performance, security, correctness) keep their
+/// outcomes paired to their lanes — the slow correctness
+/// lane fails last, and the failure note names correctness,
+/// not whichever lane a completion-order reap would have
+/// zipped into its slot.
+#[tokio::test]
+async fn scrambled_completion_keeps_lane_pairing() {
+    let root = tempdir("lanes-scrambled-pairing");
+    let h = harness(&root, 30).await;
+    let prep = prep_for(&h).await;
+    let security_doc = doc(vec![cand(
+        "warning",
+        "security",
+        80,
+        "security sibling",
+        "body",
+        Some("src/main.rs"),
+        Some(3),
+        None,
+    )]);
+    let performance_doc = doc(vec![cand(
+        "warning",
+        "performance",
+        80,
+        "performance sibling",
+        "body",
+        Some("src/main.rs"),
+        Some(4),
+        None,
+    )]);
+    let inner = FakeClient::no_delay(
+        vec![json_response(r#"{"findings":[]}"#)],
+        vec![json_response(&security_doc)],
+        vec![json_response(&performance_doc)],
+        vec![verifier_confirmed(), verifier_confirmed()],
+    );
+    script_error(
+        &inner,
+        0,
+        0,
+        CaduceusError::Other("correctness transport down".to_string()),
+    );
+    let client = DelayedLaneClient {
+        inner,
+        delays: [
+            Duration::from_millis(300),
+            Duration::from_millis(150),
+            Duration::ZERO,
+        ],
+    };
+    let (result, _capture) = run_engine(&client, &prep, &h.tools, &inputs(&h.cfg))
+        .await
+        .expect("slow failed lane isolates; the run publishes");
+    validate_review_result_v3(&result).expect("valid v3");
+    let review = result.review.expect("review present");
+    assert_eq!(
+        review.findings.len(),
+        2,
+        "healthy lanes publish their findings"
+    );
+    assert!(
+        review
+            .findings
+            .iter()
+            .any(|f| f.title == "security sibling" && f.source_finder == "core/security"),
+        "security finding paired to the security lane"
+    );
+    assert!(
+        review
+            .findings
+            .iter()
+            .any(|f| f.title == "performance sibling" && f.source_finder == "core/performance"),
+        "performance finding paired to the performance lane"
+    );
+    assert!(
+        result
+            .meta
+            .degraded_reason
+            .as_deref()
+            .is_some_and(|note| note.contains("lane core/correctness failed")),
+        "failure attributed to the correctness lane, not completion order"
+    );
+    assert!(
+        result
+            .meta
+            .degraded_reason
+            .as_deref()
+            .is_some_and(|note| !note.contains("correctness transport down")),
+        "failed lane error text absent from the degraded reason"
+    );
+}
+
+/// Order-4 second-pair zero-Ok boundary: every lane fails,
+/// later lanes finishing first; the run errors with the
+/// first lane's error verbatim and publishes nothing.
+#[tokio::test]
+async fn zero_ok_lanes_return_first_lane_error() {
+    let root = tempdir("lanes-zero-ok");
+    let h = harness(&root, 30).await;
+    let prep = prep_for(&h).await;
+    let inner = FakeClient::no_delay(vec![], vec![], vec![], vec![]);
+    script_error(
+        &inner,
+        0,
+        0,
+        CaduceusError::Other("zero-ok correctness down".to_string()),
+    );
+    script_error(
+        &inner,
+        1,
+        0,
+        CaduceusError::Other("zero-ok security down".to_string()),
+    );
+    script_error(
+        &inner,
+        2,
+        0,
+        CaduceusError::Other("zero-ok performance down".to_string()),
+    );
+    let client = DelayedLaneClient {
+        inner,
+        delays: [
+            Duration::from_millis(300),
+            Duration::from_millis(150),
+            Duration::ZERO,
+        ],
+    };
+    let err = run_engine(&client, &prep, &h.tools, &inputs(&h.cfg))
+        .await
+        .expect_err("zero Ok lanes refuse publication");
+    assert_eq!(
+        err.to_string(),
+        "zero-ok correctness down",
+        "first lane error propagates verbatim"
     );
 }
 
