@@ -34,6 +34,11 @@
 //!    B/C/D and suppression → finalized-without-publication (see
 //!    Terminal classification below).
 //!
+//! Schema refusals (unknown `schema_version` peek or unparseable
+//! blob, #515) ride the retryable path: claim → `FailedRetryable`
+//! with backoff, no GitHub call; a binary that later knows the
+//! version publishes the row normally (self-heal).
+//!
 //! # Terminal classification (plan, Option 2)
 //!
 //! The publication enum has no `Skipped`/`FailedNonRetryable` variant
@@ -430,7 +435,29 @@ pub async fn finalize_review(
         .await;
         (verdict, sticky, arm_merge_sha)
     } else {
-        let result = parse_review_result(&row.result_json)?;
+        // Unknown-version / corrupt rows (#515 option A): the peek
+        // is outside {1,2,3} (or absent), so the v1 parse refuses.
+        // Record the refusal on the retryable path instead of
+        // propagating pre-claim: claim first (attempt advances,
+        // backoff grows), mirror the claim into the local state
+        // (`claim_for_publication` mutates only its internal
+        // clone; `save_retryable` persists the caller's state),
+        // then `save_retryable`. No GitHub call is made; the entry
+        // guard skips later polls until the backoff instant, and
+        // a binary that later knows the version publishes the
+        // row normally (self-heal).
+        let result = match parse_review_result(&row.result_json) {
+            Ok(result) => result,
+            Err(err) => {
+                if !claim_for_publication(store, &state)? {
+                    return Ok(FinalizeOutcome::SkipConcurrent);
+                }
+                state.publication_state = PublicationState::Publishing;
+                state.publication_attempt_count = state.publication_attempt_count.saturating_add(1);
+                state.next_publish_at = None;
+                return save_retryable(store, &mut state, due, &err, now);
+            }
+        };
         let Some(review) = &result.review else {
             finalize_without_publication(
                 store,

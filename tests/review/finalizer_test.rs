@@ -838,9 +838,10 @@ async fn failed_execution_result_finalizes_without_publication() {
 }
 
 // ---------------------------------------------------------------------------
-// #517: due v1 rows publish through the canonical v3 renderer
-// (in-memory migration); unknown schema versions stay refused
-// pre-claim with the persisted blob byte-identical.
+// #517 + #515: due v1 rows publish through the canonical v3
+// renderer (in-memory migration); unknown schema versions are
+// refused (no HTTP, blob byte-identical) and recorded retryable
+// with claim+backoff instead of spinning pre-claim every poll.
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
@@ -910,49 +911,19 @@ async fn v1_row_publishes_via_canonical_v3_and_unknown_version_refused() {
         "disclosed synthesised tool-call count"
     );
 
-    // Phase 2: a hand-built schema_version 99 blob is refused on
-    // the existing error surface before any claim or HTTP call,
-    // and the persisted blob stays byte-identical (R517-C).
-    let gh = MockGitHub::start().await;
-    let (client, cfg) = mock_client(&gh);
-    let dir = tempdir("fin-v99-refused");
-    let store = ReviewStore::open(&dir).expect("store opens");
-    let mut state = ReviewState::new(repository(), PR, 1);
-    state.publication_state = PublicationState::Pending;
-    store.save_review_state(&state).expect("seed state");
-    let blob99 =
-        result_json(Some(sample_review())).replace("\"schema_version\":1", "\"schema_version\":99");
-    store
-        .append_history(ReviewHistoryRow {
-            review_run_id: "run-99".to_string(),
-            repository: repository(),
-            pull_request: PR,
-            head_sha: SHA.to_string(),
-            review_generation: 1,
-            completed_at: Utc.with_ymd_and_hms(2026, 9, 7, 12, 0, 0).unwrap(),
-            result_json: blob99.clone(),
-        })
-        .expect("seed v99 history");
-
-    let err = finalize_review(&client, &cfg, &store, &due(1), now())
-        .await
-        .expect_err("unknown schema version refused");
-    assert!(
-        err.to_string().contains("schema"),
-        "refusal names the schema version"
-    );
-    assert_eq!(gh.counts().total(), 0, "no HTTP before refusal");
-    let rows = store
-        .history_for_head_sha(&repository(), PR, SHA)
-        .expect("history read");
-    assert_eq!(
-        rows.last().expect("seeded row").result_json,
-        blob99,
-        "persisted blob byte-identical"
-    );
-    let state = load_state(&store);
-    assert_eq!(state.publication_state, PublicationState::Pending);
-    assert_eq!(state.publication_attempt_count, 0, "no claim consumed");
+    // Phase 2 (#515 option A rewrite of R517-C): a hand-built
+    // schema_version 99 blob is refused with no HTTP and the
+    // persisted blob byte-identical, but the refusal is now
+    // recorded retryable (claim → FailedRetryable + backoff)
+    // instead of spinning pre-claim on every poll. The helper
+    // also pins the write-free not-due skip and attempt/backoff
+    // growth on the second due cycle (loop-safety P-L1/P-L2).
+    assert_unknown_row_recorded_then_backs_off(
+        "fin-v99-recorded",
+        result_json(Some(sample_review())).replace("\"schema_version\":1", "\"schema_version\":99"),
+        "schema",
+    )
+    .await;
 }
 
 // ---------------------------------------------------------------------------
@@ -961,15 +932,409 @@ async fn v1_row_publishes_via_canonical_v3_and_unknown_version_refused() {
 
 #[test]
 fn backoff_schedule_is_exponential_with_one_hour_cap() {
+    // P-L4: floor (n=0) and mid-growth (n=4) now asserted too.
+    assert_eq!(backoff_delay(0), chrono::Duration::seconds(30));
     assert_eq!(backoff_delay(1), chrono::Duration::seconds(60));
     assert_eq!(backoff_delay(2), chrono::Duration::seconds(120));
     assert_eq!(backoff_delay(3), chrono::Duration::seconds(240));
+    assert_eq!(backoff_delay(4), chrono::Duration::seconds(480));
     assert_eq!(backoff_delay(5), chrono::Duration::seconds(960));
     assert_eq!(backoff_delay(6), chrono::Duration::seconds(1920));
     // Cap: 2^7 * 30s = 3840s > 3600s → 1h; everything above stays 1h.
     assert_eq!(backoff_delay(7), chrono::Duration::seconds(3600));
     assert_eq!(backoff_delay(12), chrono::Duration::seconds(3600));
     assert_eq!(backoff_delay(50), chrono::Duration::seconds(3600));
+}
+
+// ---------------------------------------------------------------------------
+// #515 option A: unknown-version + corrupt rows record a retryable
+// refusal (claim-first) instead of spinning pre-claim. Pins below
+// cover prep pins 1-5 plus loop-safety P-L1..P-L6
+// (caduceus-515-loop-safety.md).
+// ---------------------------------------------------------------------------
+
+/// Seed `blob` as the sole due row for PR 42 and drive the full
+/// refusal lifecycle: recorded retryable at attempt 1 (+60s), a
+/// write-free skip while not due, then attempt 2 with grown
+/// backoff (+120s) once due. No HTTP and no blob mutation ever.
+async fn assert_unknown_row_recorded_then_backs_off(label: &str, blob: String, error_needle: &str) {
+    let gh = MockGitHub::start().await;
+    let (client, cfg) = mock_client(&gh);
+    let dir = tempdir(label);
+    let store = ReviewStore::open(&dir).expect("store opens");
+    let mut state = ReviewState::new(repository(), PR, 1);
+    state.publication_state = PublicationState::Pending;
+    store.save_review_state(&state).expect("seed state");
+    store
+        .append_history(ReviewHistoryRow {
+            review_run_id: "run-unknown".to_string(),
+            repository: repository(),
+            pull_request: PR,
+            head_sha: SHA.to_string(),
+            review_generation: 1,
+            completed_at: Utc.with_ymd_and_hms(2026, 9, 7, 12, 0, 0).unwrap(),
+            result_json: blob.clone(),
+        })
+        .expect("seed unknown history");
+
+    let blob_intact = |store: &ReviewStore| {
+        let rows = store
+            .history_for_head_sha(&repository(), PR, SHA)
+            .expect("history read");
+        assert_eq!(
+            rows.last().expect("seeded row").result_json,
+            blob,
+            "persisted blob byte-identical"
+        );
+    };
+
+    // First refusal: recorded retryable, attempt 1, 60s backoff.
+    let t0 = now();
+    let outcome = finalize_review(&client, &cfg, &store, &due(1), t0)
+        .await
+        .expect("first refusal records a retryable outcome");
+    let next_attempt_at = match outcome {
+        FinalizeOutcome::FailedRetryable { next_attempt_at } => next_attempt_at,
+        _ => panic!("expected FailedRetryable outcome"),
+    };
+    assert_eq!(
+        next_attempt_at,
+        t0 + backoff_delay(1),
+        "first refusal backs off 60s"
+    );
+    let recorded = load_state(&store);
+    assert_eq!(
+        recorded.publication_state,
+        PublicationState::FailedRetryable,
+        "refusal recorded as failed-retryable"
+    );
+    assert_eq!(
+        recorded.publication_attempt_count, 1,
+        "claim consumed exactly once"
+    );
+    assert_eq!(
+        recorded.next_publish_at,
+        Some(t0 + backoff_delay(1)),
+        "backoff persisted"
+    );
+    assert!(
+        recorded
+            .last_publish_error
+            .as_deref()
+            .unwrap_or("")
+            .contains(error_needle),
+        "persisted error names the refusal cause"
+    );
+    assert_eq!(gh.counts().total(), 0, "no HTTP for a refused row");
+    blob_intact(&store);
+
+    // P-L2: while not due the poll is a pure skip — no re-record,
+    // no state rewrite, no HTTP.
+    let outcome = finalize_review(
+        &client,
+        &cfg,
+        &store,
+        &due(1),
+        t0 + chrono::Duration::seconds(30),
+    )
+    .await
+    .expect("not-due poll succeeds");
+    assert_eq!(
+        outcome,
+        FinalizeOutcome::SkipRetryNotDue,
+        "not-due poll skips"
+    );
+    let after_skip = load_state(&store);
+    assert_eq!(
+        after_skip.publication_attempt_count, recorded.publication_attempt_count,
+        "skip must not re-record the attempt"
+    );
+    assert_eq!(
+        after_skip.next_publish_at, recorded.next_publish_at,
+        "skip must not move the backoff"
+    );
+    assert_eq!(
+        after_skip.last_publish_error, recorded.last_publish_error,
+        "skip must not rewrite the persisted error"
+    );
+    assert_eq!(gh.counts().total(), 0, "skip makes no HTTP call");
+
+    // P-L1: once due, the refusal re-records with attempt 2 and
+    // grown backoff — catching a missing local claim mirror
+    // (which would freeze the attempt at 0 with a flat 30s delay).
+    let t1 = t0 + backoff_delay(1) + chrono::Duration::seconds(1);
+    let outcome = finalize_review(&client, &cfg, &store, &due(1), t1)
+        .await
+        .expect("due refusal re-records");
+    let next_attempt_at = match outcome {
+        FinalizeOutcome::FailedRetryable { next_attempt_at } => next_attempt_at,
+        _ => panic!("expected FailedRetryable outcome on second cycle"),
+    };
+    assert_eq!(
+        next_attempt_at,
+        t1 + backoff_delay(2),
+        "second refusal backs off 120s"
+    );
+    let recorded = load_state(&store);
+    assert_eq!(recorded.publication_attempt_count, 2, "attempt advances");
+    assert_eq!(
+        recorded.next_publish_at,
+        Some(t1 + backoff_delay(2)),
+        "grown backoff persisted"
+    );
+    assert_eq!(gh.counts().total(), 0, "still no HTTP");
+    blob_intact(&store);
+}
+
+#[tokio::test]
+async fn forward_v4_row_records_retryable_like_v99() {
+    assert_unknown_row_recorded_then_backs_off(
+        "fin-v4-recorded",
+        result_json(Some(sample_review())).replace("\"schema_version\":1", "\"schema_version\":4"),
+        "schema",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn relabelled_v3_row_records_retryable_and_genuine_v3_publishes() {
+    // Rollback shape (#515): a genuine v3 document relabelled to
+    // a version this binary does not know takes the same recorded
+    // refusal (the else arm is binary-relative). The genuine v3
+    // blob publishing proves the peek boundary behaviourally —
+    // `peek_schema_version` is private, so no direct unit assert
+    // is available from an integration test.
+    let migrated =
+        parse_review_result_any(&result_json(Some(sample_review()))).expect("sample migrates");
+    let blob_v3 = serde_json::to_string(&migrated).expect("v3 blob serializes");
+    assert!(
+        blob_v3.contains("\"schema_version\":3"),
+        "genuine v3 blob carries version 3"
+    );
+
+    let gh = MockGitHub::start().await;
+    mount_publish_open(&gh, 79).await;
+    let (client, cfg) = mock_client(&gh);
+    let dir = tempdir("fin-v3-genuine");
+    let store = ReviewStore::open(&dir).expect("store opens");
+    let mut state = ReviewState::new(repository(), PR, 1);
+    state.publication_state = PublicationState::Pending;
+    store.save_review_state(&state).expect("seed state");
+    store
+        .append_history(ReviewHistoryRow {
+            review_run_id: "run-v3".to_string(),
+            repository: repository(),
+            pull_request: PR,
+            head_sha: SHA.to_string(),
+            review_generation: 1,
+            completed_at: Utc.with_ymd_and_hms(2026, 9, 7, 12, 0, 0).unwrap(),
+            result_json: blob_v3.clone(),
+        })
+        .expect("seed v3 history");
+    let outcome = finalize_review(&client, &cfg, &store, &due(1), now())
+        .await
+        .expect("genuine v3 finalizes");
+    assert_eq!(outcome, FinalizeOutcome::Published, "genuine v3 publishes");
+    assert_eq!(gh.counts().post, 1, "one create for the genuine v3 row");
+
+    assert_unknown_row_recorded_then_backs_off(
+        "fin-v3-relabelled",
+        blob_v3.replace("\"schema_version\":3", "\"schema_version\":99"),
+        "schema",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn corrupt_blob_records_retryable_with_malformed_error() {
+    // P-L6: a corrupt blob is refused by the parse (not the
+    // version check) and the persisted error says so. The store
+    // requires valid JSON with an integer schema_version at
+    // append, so the reachable corrupt shape is a versioned
+    // document strict serde cannot deserialize (unknown field):
+    // peek is unknown-version, the v1 parse fails malformed.
+    // (A legacy None-peek row would take the identical arm.)
+    assert_unknown_row_recorded_then_backs_off(
+        "fin-corrupt-recorded",
+        "{\"schema_version\":99,\"unexpected\":true}".to_string(),
+        "malformed",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn publishing_strand_heals_into_retryable_on_next_poll() {
+    // P-L5: a post-claim crash strand (Publishing, no next due,
+    // attempt already consumed) records retryable on the next
+    // finalize instead of dead-ending.
+    let gh = MockGitHub::start().await;
+    let (client, cfg) = mock_client(&gh);
+    let dir = tempdir("fin-strand-heal");
+    let store = ReviewStore::open(&dir).expect("store opens");
+    let mut state = ReviewState::new(repository(), PR, 1);
+    state.publication_state = PublicationState::Publishing;
+    state.publication_attempt_count = 1;
+    state.next_publish_at = None;
+    store
+        .save_review_state(&state)
+        .expect("seed stranded state");
+    let blob99 =
+        result_json(Some(sample_review())).replace("\"schema_version\":1", "\"schema_version\":99");
+    store
+        .append_history(ReviewHistoryRow {
+            review_run_id: "run-strand".to_string(),
+            repository: repository(),
+            pull_request: PR,
+            head_sha: SHA.to_string(),
+            review_generation: 1,
+            completed_at: Utc.with_ymd_and_hms(2026, 9, 7, 12, 0, 0).unwrap(),
+            result_json: blob99,
+        })
+        .expect("seed stranded history");
+
+    let outcome = finalize_review(&client, &cfg, &store, &due(1), now())
+        .await
+        .expect("stranded row records a retryable outcome");
+    let next_attempt_at = match outcome {
+        FinalizeOutcome::FailedRetryable { next_attempt_at } => next_attempt_at,
+        _ => panic!("expected FailedRetryable outcome for stranded row"),
+    };
+    assert_eq!(
+        next_attempt_at,
+        now() + backoff_delay(2),
+        "healed strand backs off at attempt 2"
+    );
+    let healed = load_state(&store);
+    assert_eq!(
+        healed.publication_state,
+        PublicationState::FailedRetryable,
+        "strand healed into failed-retryable"
+    );
+    assert_eq!(
+        healed.publication_attempt_count, 2,
+        "attempt advances past the strand"
+    );
+    assert_eq!(gh.counts().total(), 0, "no HTTP for a refused row");
+}
+
+#[tokio::test]
+async fn unknown_sibling_does_not_block_same_poll_publish() {
+    // Prep pin 5 + P-L3: one poll records the unknown row exactly
+    // once (failed_retryable, not errors) while its valid sibling
+    // publishes in the same poll; an immediate second poll makes
+    // no further POST and does not re-record the refused row.
+    const PR_OTHER: u64 = 43;
+    let gh = MockGitHub::start().await;
+    gh.mount(
+        "GET",
+        &format!("/repos/{OWNER}/{REPO}/pulls/{PR_OTHER}"),
+        serde_json::json!({ "state": "open", "merged": false }),
+    )
+    .await;
+    gh.mount_paged(
+        &format!("/repos/{OWNER}/{REPO}/issues/{PR_OTHER}/comments"),
+        vec![serde_json::json!([])],
+    )
+    .await;
+    gh.mount_status(
+        "POST",
+        &format!("/repos/{OWNER}/{REPO}/issues/{PR_OTHER}/comments"),
+        201,
+        serde_json::json!({ "id": 880, "body": "" }),
+    )
+    .await;
+    let (client, cfg) = mock_client(&gh);
+    let dir = tempdir("fin-sibling");
+    let store = ReviewStore::open(&dir).expect("store opens");
+
+    // PR 42: unknown-version row.
+    let mut refused = ReviewState::new(repository(), PR, 1);
+    refused.publication_state = PublicationState::Pending;
+    store
+        .save_review_state(&refused)
+        .expect("seed refused state");
+    let blob99 =
+        result_json(Some(sample_review())).replace("\"schema_version\":1", "\"schema_version\":99");
+    store
+        .append_history(ReviewHistoryRow {
+            review_run_id: "run-sibling-unknown".to_string(),
+            repository: repository(),
+            pull_request: PR,
+            head_sha: SHA.to_string(),
+            review_generation: 1,
+            completed_at: Utc.with_ymd_and_hms(2026, 9, 7, 12, 0, 0).unwrap(),
+            result_json: blob99,
+        })
+        .expect("seed unknown history");
+
+    // PR 43: valid v1 row (publishes via canonical v3).
+    let mut valid = ReviewState::new(repository(), PR_OTHER, 1);
+    valid.publication_state = PublicationState::Pending;
+    store.save_review_state(&valid).expect("seed valid state");
+    store
+        .append_history(ReviewHistoryRow {
+            review_run_id: "run-sibling-valid".to_string(),
+            repository: repository(),
+            pull_request: PR_OTHER,
+            head_sha: SHA.to_string(),
+            review_generation: 1,
+            completed_at: Utc.with_ymd_and_hms(2026, 9, 7, 12, 0, 0).unwrap(),
+            result_json: result_json(Some(sample_review())),
+        })
+        .expect("seed valid history");
+
+    let stats = caduceus::daemon::tick::review_finalize_step::poll_publication_step_for_tests(
+        &client, &cfg, &store,
+    )
+    .await
+    .expect("poll succeeds");
+    assert_eq!(stats.failed_retryable, 1, "refusal recorded retryable");
+    assert_eq!(stats.errors, 0, "refusal is not a poll error");
+    assert_eq!(stats.published, 1, "sibling published in the same poll");
+    assert_eq!(gh.counts().post, 1, "exactly one POST in the poll");
+
+    let refused_state = store
+        .review_state(&repository(), PR)
+        .expect("state read")
+        .expect("refused state row exists");
+    assert_eq!(
+        refused_state.publication_state,
+        PublicationState::FailedRetryable,
+        "refused row recorded retryable"
+    );
+    assert_eq!(
+        refused_state.publication_attempt_count, 1,
+        "recorded exactly once"
+    );
+    let valid_state = store
+        .review_state(&repository(), PR_OTHER)
+        .expect("state read")
+        .expect("valid state row exists");
+    assert_eq!(
+        valid_state.publication_state,
+        PublicationState::Published,
+        "sibling published"
+    );
+    assert_eq!(valid_state.sticky_comment_id, Some(880));
+
+    // Immediate second poll: refused row is not-due (no
+    // re-record), published sibling stays final — still one POST.
+    let stats = caduceus::daemon::tick::review_finalize_step::poll_publication_step_for_tests(
+        &client, &cfg, &store,
+    )
+    .await
+    .expect("second poll succeeds");
+    assert_eq!(stats.failed_retryable, 0, "no re-record while not due");
+    assert_eq!(stats.errors, 0, "second poll has no errors");
+    assert_eq!(gh.counts().post, 1, "exactly one POST across two polls");
+    let refused_state = store
+        .review_state(&repository(), PR)
+        .expect("state read")
+        .expect("refused state row exists");
+    assert_eq!(
+        refused_state.publication_attempt_count, 1,
+        "attempt unchanged while not due"
+    );
 }
 
 // Publish-event capture (per-transition emission
