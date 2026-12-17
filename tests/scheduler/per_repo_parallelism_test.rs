@@ -406,6 +406,26 @@ fn per_repo_parallelism_zero_is_rejected() {
 }
 
 #[test]
+fn tick_pool_builder_carries_configured_per_repo_cap() {
+    // The config-to-pool wiring used by `run_blocking` must carry
+    // the parsed knob into the pool (auto-review gen-1 warning):
+    // dropping the builder call would otherwise leave every
+    // pool-level test green while production ignored the setting.
+    let cfg = load_config(&format!(
+        "{}worker_parallelism: 4\nper_repo_parallelism: 3\n",
+        trusted_host_base()
+    ))
+    .expect("config loads");
+    let pool = caduceus::daemon::tick::build_worker_pool(&cfg);
+    assert_eq!(pool.per_repo_parallelism(), 3);
+
+    // And the default (absent key) wires through as cap 1.
+    let cfg_default = load_config(&trusted_host_base()).expect("config loads");
+    let pool_default = caduceus::daemon::tick::build_worker_pool(&cfg_default);
+    assert_eq!(pool_default.per_repo_parallelism(), 1);
+}
+
+#[test]
 fn test_defaults_carry_per_repo_default() {
     let dir = tempfile::tempdir().expect("tempdir");
     let cfg = Config::test_defaults(dir.path());

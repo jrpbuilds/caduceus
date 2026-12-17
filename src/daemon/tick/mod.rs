@@ -104,6 +104,26 @@ pub fn run() -> CaduceusResult<u8> {
     Ok(exit_code_for(&outcome))
 }
 
+/// Build the worker pool for a tick from `cfg`: global permits
+/// from `worker_parallelism`, the per-repo cap from
+/// `per_repo_parallelism`, and the host-wide lease store rooted
+/// at `state_dir` (opened lazily on first admission). Extracted
+/// from [`run_blocking`] so the config-to-pool wiring is pinned
+/// by a test rather than duplicated in test code.
+pub fn build_worker_pool(cfg: &Config) -> Arc<Pool> {
+    Arc::new(
+        Pool::new(
+            cfg.worker_parallelism,
+            DrainConfig::from_seconds_and_ms(cfg.drain_timeout_seconds, cfg.backpressure_budget_ms),
+        )
+        .with_per_repo_parallelism(cfg.per_repo_parallelism)
+        .with_lease_store_dir(
+            cfg.state_dir.clone(),
+            std::time::Duration::from_secs(cfg.worker_lease_ttl_seconds),
+        ),
+    )
+}
+
 /// Run a single tick on a fresh `current_thread` runtime.
 /// Exposed so `status` and the CLI's other subcommands can
 /// drive a tick-style `async` driver without owning a runtime.
@@ -158,17 +178,7 @@ pub fn run_blocking(cfg: Config) -> CaduceusResult<TickOutcome> {
     // CLI contract.
     // Lease store is opened lazily on first pool.admit() — idle ticks
     // never create state.db on disk.
-    let pool = Arc::new(
-        Pool::new(
-            cfg.worker_parallelism,
-            DrainConfig::from_seconds_and_ms(cfg.drain_timeout_seconds, cfg.backpressure_budget_ms),
-        )
-        .with_per_repo_parallelism(cfg.per_repo_parallelism)
-        .with_lease_store_dir(
-            cfg.state_dir.clone(),
-            std::time::Duration::from_secs(cfg.worker_lease_ttl_seconds),
-        ),
-    );
+    let pool = build_worker_pool(&cfg);
     rt.block_on(async move {
         // Wake the runtime workers even if registration fails or the
         // closure panics, so `Runtime::drop` never deadlocks on them.
