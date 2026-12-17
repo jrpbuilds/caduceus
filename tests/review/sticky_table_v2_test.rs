@@ -9,8 +9,8 @@ use caduceus::review::sticky_comment::{
     marker_for_generation, render_sticky_comment_v3, RenderInputV3, STICKY_COMMENT_MAX_BYTES,
 };
 use caduceus::review::{
-    parse_review_result_any, Category, Evidence, FindingV3, GateStratum, ReviewV3, RunMetaV3,
-    Severity, TokenUsage, Verdict,
+    parse_review_result_any, Category, Evidence, FindingV3, GateStratum, Repro, ReproKind,
+    ReviewV3, RunMetaV3, Severity, TokenUsage, Verdict,
 };
 
 const SHA: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
@@ -87,6 +87,7 @@ fn input<'a>(review: &'a ReviewV3, meta: Option<&'a RunMetaV3>) -> RenderInputV3
         current_head_sha: None,
         review_generation: 1,
         publication_mode: PublicationMode::Update,
+        repo_full_name: None,
     }
 }
 
@@ -117,11 +118,14 @@ fn table_row_and_details_block_render_together() {
         "table row: {a}"
     );
     assert!(
-        a.contains("<details><summary>Blocking · hardcoded secret"),
+        a.contains("<details><summary><strong>Blocking</strong> · hardcoded secret"),
         "details: {a}"
     );
     assert!(a.contains("```\nlet password"), "evidence fence: {a}");
-    assert!(a.contains("**Remediation:** use env"), "remediation: {a}");
+    assert!(
+        a.contains("**Remediation:**\n\nuse env"),
+        "remediation: {a}"
+    );
     assert!(a.contains("</details>"), "details close: {a}");
 }
 
@@ -151,10 +155,10 @@ fn footer_shows_engine_model_tokens_and_tool_calls() {
     let review = review(vec![finding("x", Severity::Warning)]);
     let m = meta();
     let a = render_sticky_comment_v3(&input(&review, Some(&m)));
-    assert!(a.contains("Engine `caduceus-engine-1`"), "footer: {a}");
-    assert!(a.contains("Model `test-model`"), "footer: {a}");
-    assert!(a.contains("Tokens: 150"), "footer: {a}");
-    assert!(a.contains("Tool calls: 3"), "footer: {a}");
+    assert!(a.contains("**Engine:** `caduceus-engine-1`"), "footer: {a}");
+    assert!(a.contains("**Model:** `test-model`"), "footer: {a}");
+    assert!(a.contains("**Tokens:** 150"), "footer: {a}");
+    assert!(a.contains("**Tool calls:** 3"), "footer: {a}");
 
     let b = render_sticky_comment_v3(&input(&review, None));
     assert!(!b.contains("Tool calls:"), "no meta, no footer: {b}");
@@ -345,7 +349,10 @@ fn hostile_title_and_footer_cells_neutralise_backticks() {
     );
     // The footer's own code-span delimiters are format literals, not cell
     // content — they must still wrap the (now backtick-free) value.
-    assert!(a.contains("Engine `eng"), "footer delimiters intact:\n{a}");
+    assert!(
+        a.contains("**Engine:** `eng"),
+        "footer delimiters intact:\n{a}"
+    );
 }
 
 #[test]
@@ -446,14 +453,14 @@ fn t15_footer_token_forms_follow_wa1_display_rule() {
     m.usage_completion_n = 10;
     m.usage_total_n = 10;
     let a = render_sticky_comment_v3(&input(&rev, Some(&m)));
-    assert!(a.contains("Tokens: 150 ·"), "complete total:\n{a}");
+    assert!(a.contains("**Tokens:** 150 ·"), "complete total:\n{a}");
     assert!(!a.contains("partial sum"), "complete has no caption:\n{a}");
 
     // Partial + total → caption names the partial sum.
     m.usage_completion_n = 3;
     let a = render_sticky_comment_v3(&input(&rev, Some(&m)));
     assert!(
-        a.contains("Tokens: 150 (partial sum over reporting calls)"),
+        a.contains("**Tokens:** 150 (partial sum over reporting calls)"),
         "partial total:\n{a}"
     );
 
@@ -487,16 +494,19 @@ fn t15_footer_token_forms_follow_wa1_display_rule() {
     m.usage = None;
     m.usage_calls_total = 4;
     let a = render_sticky_comment_v3(&input(&rev, Some(&m)));
-    assert!(a.contains("Tokens: —"), "blind:\n{a}");
+    assert!(a.contains("**Tokens:** —"), "blind:\n{a}");
 
     // Verifier model + degraded reason surface when present.
     let mut m = meta();
     m.verifier_model = Some("verifier-x".to_string());
     m.degraded_reason = Some("loop exhausted".to_string());
     let a = render_sticky_comment_v3(&input(&rev, Some(&m)));
-    assert!(a.contains("Verifier `verifier-x`"), "verifier stamp:\n{a}");
     assert!(
-        a.contains("Degraded: loop exhausted"),
+        a.contains("**Verifier:** `verifier-x`"),
+        "verifier stamp:\n{a}"
+    );
+    assert!(
+        a.contains("**Degraded:** loop exhausted"),
         "degraded note:\n{a}"
     );
 }
@@ -585,10 +595,352 @@ fn t15_migrated_counts_zero_footer_is_bare_not_partial() {
     let m = meta(); // usage Some(150), all counts 0
     assert_eq!(m.usage_calls_total, 0);
     let a = render_sticky_comment_v3(&input(&rev, Some(&m)));
-    assert!(a.contains("Tokens: 150 ·"), "bare migrated figure:\n{a}");
+    assert!(
+        a.contains("**Tokens:** 150 ·"),
+        "bare migrated figure:\n{a}"
+    );
     assert!(!a.contains("partial sum"), "no partial caption:\n{a}");
     assert!(
         !a.contains("reporting calls only"),
         "no reporting-calls caption:\n{a}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Readability pins (grouped figures, bold labels, separators, blob links)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn grouped_figures_render_in_footer() {
+    let rev = review(vec![finding("x", Severity::Warning)]);
+    for (total, grouped_total) in [
+        (999u64, "999"),
+        (1_000, "1,000"),
+        (315_737, "315,737"),
+        (1_000_000, "1,000,000"),
+    ] {
+        let mut m = meta();
+        m.usage = Some(TokenUsage {
+            prompt_tokens: None,
+            completion_tokens: None,
+            total_tokens: Some(total),
+        });
+        m.tool_calls = 1234;
+        let a = render_sticky_comment_v3(&input(&rev, Some(&m)));
+        assert!(
+            a.contains(&format!("**Tokens:** {grouped_total} ·")),
+            "grouped total figure"
+        );
+        assert!(
+            a.contains("**Tool calls:** 1,234"),
+            "grouped tool-call figure"
+        );
+    }
+}
+
+#[test]
+fn token_summary_groups_partial_and_split_forms() {
+    let rev = review(vec![finding("x", Severity::Warning)]);
+    let mut m = meta();
+    m.usage_calls_total = 12_345;
+    m.usage_prompt_n = 12_345;
+    m.usage_completion_n = 1_234;
+    m.usage_total_n = 12_345;
+    m.usage = Some(TokenUsage {
+        prompt_tokens: Some(100),
+        completion_tokens: Some(50),
+        total_tokens: Some(1_234_567),
+    });
+    let a = render_sticky_comment_v3(&input(&rev, Some(&m)));
+    assert!(
+        a.contains("**Tokens:** 1,234,567 (partial sum over reporting calls)"),
+        "grouped partial total"
+    );
+
+    m.usage = Some(TokenUsage {
+        prompt_tokens: Some(123_456),
+        completion_tokens: Some(50),
+        total_tokens: None,
+    });
+    let a = render_sticky_comment_v3(&input(&rev, Some(&m)));
+    assert!(
+        a.contains("prompt 123,456 (12,345 of 12,345)"),
+        "grouped split prompt figure and counts"
+    );
+    assert!(
+        a.contains("completion 50 (1,234 of 12,345)"),
+        "grouped split completion counts"
+    );
+}
+
+#[test]
+fn location_cells_link_to_reviewed_sha() {
+    let rev = review(vec![finding("linked", Severity::Blocking)]);
+    let m = meta();
+    let mut inp = input(&rev, Some(&m));
+    inp.repo_full_name = Some("jrpbuilds/caduceus");
+    let a = render_sticky_comment_v3(&inp);
+    assert!(
+        a.contains(&format!(
+            "[src/main.rs:12](https://github.com/jrpbuilds/caduceus/blob/{SHA}/src/main.rs#L12)"
+        )),
+        "table location links to the reviewed SHA"
+    );
+}
+
+#[test]
+fn redacted_path_display_matches_link_target() {
+    let mut f = finding("redacted", Severity::Warning);
+    f.path = Some("fixtures/sk-abcdefgh12345678/key.rs".to_string());
+    let rev = review(vec![f]);
+    let m = meta();
+    let mut inp = input(&rev, Some(&m));
+    inp.repo_full_name = Some("jrpbuilds/caduceus");
+    let a = render_sticky_comment_v3(&inp);
+    assert!(
+        !a.contains("sk-abcdefgh12345678"),
+        "raw credential-shaped path text never renders"
+    );
+    assert!(
+        a.contains(&format!(
+            "[fixtures/«redacted»/key.rs:12](https://github.com/jrpbuilds/caduceus/blob/{SHA}/fixtures/%C2%ABredacted%C2%BB/key.rs#L12)"
+        )),
+        "display and href share the redacted path"
+    );
+}
+
+#[test]
+fn location_link_escapes_backslash_before_brackets() {
+    let mut f = finding("escaped", Severity::Warning);
+    f.path = Some("src/\\](https://evil.example/x).rs".to_string());
+    let rev = review(vec![f]);
+    let m = meta();
+    let mut inp = input(&rev, Some(&m));
+    inp.repo_full_name = Some("jrpbuilds/caduceus");
+    let a = render_sticky_comment_v3(&inp);
+    assert!(
+        a.contains("\\\\\\]"),
+        "backslash escaped before bracket so link text cannot terminate early"
+    );
+    assert!(
+        a.contains(&format!(
+            "](https://github.com/jrpbuilds/caduceus/blob/{SHA}/src/"
+        )),
+        "link destination is the blob URL at the reviewed SHA"
+    );
+}
+
+#[test]
+fn range_location_links_and_displays_span() {
+    let mut f = finding("ranged", Severity::Warning);
+    f.line_end = Some(20);
+    f.evidence[0].line_end = 15;
+    let rev = review(vec![f]);
+    let m = meta();
+    let mut inp = input(&rev, Some(&m));
+    inp.repo_full_name = Some("jrpbuilds/caduceus");
+    let a = render_sticky_comment_v3(&inp);
+    assert!(
+        a.contains(&format!(
+            "[src/main.rs:12-20](https://github.com/jrpbuilds/caduceus/blob/{SHA}/src/main.rs#L12-L20)"
+        )),
+        "range display and anchor in table cell"
+    );
+    assert!(
+        a.contains(&format!(
+            "**[`src/main.rs:12-15`](https://github.com/jrpbuilds/caduceus/blob/{SHA}/src/main.rs#L12-L15)**"
+        )),
+        "evidence locator links the span"
+    );
+
+    // Single-line evidence collapses to a plain #L anchor.
+    let rev = review(vec![finding("single", Severity::Warning)]);
+    let mut inp = input(&rev, Some(&m));
+    inp.repo_full_name = Some("jrpbuilds/caduceus");
+    let a = render_sticky_comment_v3(&inp);
+    assert!(
+        a.contains(&format!(
+            "**[`src/main.rs:12-12`](https://github.com/jrpbuilds/caduceus/blob/{SHA}/src/main.rs#L12)**"
+        )),
+        "single-line evidence anchor"
+    );
+    assert!(!a.contains("#L12-L12"), "no collapsed range anchor");
+}
+
+#[test]
+fn path_without_line_links_without_anchor() {
+    let mut f = finding("no line", Severity::Warning);
+    f.line = None;
+    f.line_end = None;
+    let rev = review(vec![f]);
+    let m = meta();
+    let mut inp = input(&rev, Some(&m));
+    inp.repo_full_name = Some("jrpbuilds/caduceus");
+    let a = render_sticky_comment_v3(&inp);
+    assert!(
+        a.contains(&format!(
+            "[src/main.rs](https://github.com/jrpbuilds/caduceus/blob/{SHA}/src/main.rs)"
+        )),
+        "path-only location links to the blob root"
+    );
+    let row = a
+        .lines()
+        .find(|line| line.starts_with("| Warning | [src/main.rs]("))
+        .expect("linked path-only row present");
+    assert!(
+        !row.contains('#'),
+        "no line anchor on the path-only row link"
+    );
+}
+
+#[test]
+fn no_path_stays_em_dash() {
+    let mut f = finding("no path", Severity::Warning);
+    f.path = None;
+    f.line = None;
+    f.line_end = None;
+    let rev = review(vec![f]);
+    let m = meta();
+    let mut inp = input(&rev, Some(&m));
+    inp.repo_full_name = Some("jrpbuilds/caduceus");
+    let a = render_sticky_comment_v3(&inp);
+    assert!(a.contains("| Warning | — |"), "em-dash location cell");
+    assert!(!a.contains("href"), "no anchor without a path");
+
+    // Slug absent: plain-text fallback, no blob links anywhere.
+    let rev = review(vec![finding("plain", Severity::Warning)]);
+    let a = render_sticky_comment_v3(&input(&rev, Some(&m)));
+    assert!(
+        !a.contains("github.com/jrpbuilds/caduceus/blob"),
+        "no blob links without a slug"
+    );
+    assert!(
+        a.contains("| Warning | src/main.rs:12 |"),
+        "plain location cell without a slug"
+    );
+}
+
+#[test]
+fn blob_url_percent_encodes_path_segments() {
+    let m = meta();
+    let check = |path: &str, encoded: &str| {
+        let mut f = finding("encoded", Severity::Warning);
+        f.path = Some(path.to_string());
+        f.line = Some(3);
+        f.line_end = Some(3);
+        let rev = review(vec![f]);
+        let mut inp = input(&rev, Some(&m));
+        inp.repo_full_name = Some("jrpbuilds/caduceus");
+        let a = render_sticky_comment_v3(&inp);
+        assert!(
+            a.contains(&format!(
+                "](https://github.com/jrpbuilds/caduceus/blob/{SHA}/{encoded}#L3)"
+            )),
+            "path segment percent-encoded"
+        );
+    };
+    check("src/a b#c?d%e.rs", "src/a%20b%23c%3Fd%25e.rs");
+    check("src/café.rs", "src/caf%C3%A9.rs");
+    check("src/a`b.rs", "src/a%60b.rs");
+    check("../etc/passwd", "%2E%2E/etc/passwd");
+}
+
+#[test]
+fn summary_anchor_and_finding_label_structure() {
+    let mut f = finding("hardcoded secret", Severity::Blocking);
+    f.repro = Some(Repro {
+        kind: ReproKind::Scenario,
+        detail: "steps to reproduce".to_string(),
+    });
+    let rev = review(vec![f]);
+    let m = meta();
+    let mut inp = input(&rev, Some(&m));
+    inp.repo_full_name = Some("jrpbuilds/caduceus");
+    let a = render_sticky_comment_v3(&inp);
+    assert!(
+        a.contains("<strong>Blocking</strong> · hardcoded secret"),
+        "bold severity in summary"
+    );
+    assert!(
+        a.contains(&format!(
+            "<a href=\"https://github.com/jrpbuilds/caduceus/blob/{SHA}/src/main.rs#L12\">src/main.rs:12</a>"
+        )),
+        "HTML anchor location in summary"
+    );
+    assert!(
+        a.contains("</summary>\n\n**Finding**\n\nbody text"),
+        "finding label after summary"
+    );
+    assert!(
+        a.contains("**Evidence**\n\n**[`src/main.rs:12-12`]"),
+        "bold linked evidence heading"
+    );
+    assert!(
+        a.contains("**Repro (scenario):**\n\nsteps to reproduce"),
+        "repro label owns its paragraph"
+    );
+    assert!(
+        a.contains("**Remediation:**\n\nuse env"),
+        "remediation label owns its paragraph"
+    );
+}
+
+#[test]
+fn details_blocks_separated_by_thematic_break() {
+    let rev = review(vec![
+        finding("one", Severity::Warning),
+        finding("two", Severity::Warning),
+        finding("three", Severity::Warning),
+    ]);
+    let m = meta();
+    let a = render_sticky_comment_v3(&input(&rev, Some(&m)));
+    assert_eq!(
+        a.matches("\n---\n\n").count(),
+        2,
+        "one separator per additional block"
+    );
+    let first = a.find("<details>").expect("details block present");
+    assert!(
+        !a[..first].contains("\n---\n\n"),
+        "no separator before the first block"
+    );
+}
+
+#[test]
+fn footer_is_single_line_with_bold_labels() {
+    let rev = review(vec![finding("x", Severity::Warning)]);
+    let m = meta();
+    let a = render_sticky_comment_v3(&input(&rev, Some(&m)));
+    let footer_line = a
+        .lines()
+        .find(|line| line.contains("**Engine:**"))
+        .expect("footer line present");
+    assert!(
+        footer_line.contains("**Tokens:** 150"),
+        "bold tokens label on the footer line"
+    );
+    assert!(
+        footer_line.contains("**Tool calls:** 3"),
+        "bold tool-calls label on the same line"
+    );
+}
+
+#[test]
+fn overflow_with_links_stays_under_cap() {
+    let mut findings = Vec::new();
+    for i in 0..40 {
+        let mut f = finding(&format!("finding {i}"), Severity::Warning);
+        f.body = "x".repeat(6000);
+        findings.push(f);
+    }
+    let m = meta();
+    let rev = review(findings);
+    let mut inp = input(&rev, Some(&m));
+    inp.repo_full_name = Some("jrpbuilds/caduceus");
+    let a = render_sticky_comment_v3(&inp);
+    assert!(a.len() <= STICKY_COMMENT_MAX_BYTES, "len stays under cap");
+    assert!(
+        a.contains("_Additional findings truncated to fit the comment size limit._"),
+        "whole units dropped with links enabled"
     );
 }

@@ -158,6 +158,7 @@ fn rendered_body() -> String {
         current_head_sha: None,
         review_generation: 1,
         publication_mode: PublicationMode::Update,
+        repo_full_name: None,
     })
 }
 
@@ -896,18 +897,18 @@ async fn v1_row_publishes_via_canonical_v3_and_unknown_version_refused() {
         2,
         "exactly the renderer head+tail markers; spoofs folded"
     );
-    assert!(body.contains("Tokens: —"), "synthesised token summary");
-    assert!(!body.contains("Tokens: 0"), "no fabricated zero usage");
+    assert!(body.contains("**Tokens:** —"), "synthesised token summary");
+    assert!(!body.contains("**Tokens:** 0"), "no fabricated zero usage");
     assert!(
         !body.contains("Provisional"),
         "migrated rows are not provisional"
     );
     assert!(
-        body.contains("Engine `legacy-v1-migration`"),
+        body.contains("**Engine:** `legacy-v1-migration`"),
         "synthesised engine label"
     );
     assert!(
-        body.contains("Tool calls: 0"),
+        body.contains("**Tool calls:** 0"),
         "disclosed synthesised tool-call count"
     );
 

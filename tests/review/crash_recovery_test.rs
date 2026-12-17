@@ -228,6 +228,7 @@ async fn restart_mid_publish_emits_no_duplicate_comment_and_reaches_published() 
         current_head_sha: None,
         review_generation: 1,
         publication_mode: PublicationMode::Update,
+        repo_full_name: None,
     });
     assert!(
         rendered.contains(&marker_for_generation(1)),

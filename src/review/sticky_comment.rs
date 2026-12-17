@@ -318,6 +318,9 @@ pub struct RenderInputV3<'a> {
     pub current_head_sha: Option<&'a str>,
     pub review_generation: u64,
     pub publication_mode: PublicationMode,
+    /// `"owner/repo"` slug enabling code-browser links at the
+    /// reviewed SHA; `None` keeps plain-text locations.
+    pub repo_full_name: Option<&'a str>,
 }
 
 fn severity_label(severity: Severity) -> &'static str {
@@ -408,9 +411,89 @@ fn neutralised(text: &str) -> String {
     crate::worker::prompt::sanitise_fences(&neutralise_model_text(&redacted))
 }
 
+/// Thousands-grouped decimal for footer figures
+/// (315737 -> "315,737").
+fn grouped(n: u64) -> String {
+    let digits = n.to_string();
+    let bytes = digits.as_bytes();
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
+    for (i, b) in bytes.iter().enumerate() {
+        if i > 0 && (bytes.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(*b as char);
+    }
+    out
+}
+
+/// Percent-encode one path segment for a blob URL: unreserved
+/// bytes pass through, everything else (space, `#`, `?`, `%`,
+/// backtick, `|`, parens, non-ASCII) is %XX-encoded so model
+/// text can never corrupt the URL or the `#L` anchor.
+fn encode_path_segment(segment: &str) -> String {
+    // Defuse dot segments: a literal "." or ".." would resolve
+    // outside the tree on github.com. Minting validation
+    // already rejects them; the renderer does not rely on it.
+    if segment == "." || segment == ".." {
+        return segment.replace('.', "%2E");
+    }
+    let mut out = String::with_capacity(segment.len());
+    for byte in segment.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
+                out.push(byte as char);
+            }
+            _ => out.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    out
+}
+
+/// GitHub code-browser URL for a location at the reviewed SHA:
+/// per-segment encoded path plus a `#L<start>[-L<end>]` anchor
+/// when a line is present (range form only when `end > start`).
+fn blob_url(repo: &str, sha: &str, path: &str, start: Option<u32>, end: Option<u32>) -> String {
+    let encoded = path
+        .split('/')
+        .map(encode_path_segment)
+        .collect::<Vec<_>>()
+        .join("/");
+    let mut url = format!("https://github.com/{repo}/blob/{sha}/{encoded}");
+    match (start, end) {
+        (Some(s), Some(e)) if e > s => url.push_str(&format!("#L{s}-L{e}")),
+        (Some(s), _) => url.push_str(&format!("#L{s}")),
+        _ => {}
+    }
+    url
+}
+
+/// Blob URL for a finding's own location, built from the
+/// redacted path; `None` when the finding cites no path.
+fn finding_blob_url(finding: &FindingV3, repo: &str, sha: &str) -> Option<String> {
+    let path = finding.path.as_deref()?;
+    let redacted = crate::review::engine::static_analysis::redact_all_credential_patterns(path);
+    Some(blob_url(
+        repo,
+        sha,
+        &redacted,
+        finding.line,
+        finding.line_end,
+    ))
+}
+
 fn finding_location(finding: &FindingV3) -> String {
-    match (&finding.path, finding.line) {
-        (Some(path), Some(line)) => format!("{path}:{line}"),
+    // Display shares the redacted path with the blob URL
+    // (`finding_blob_url`), so link text and target cannot diverge
+    // and credential-shaped path text never renders raw.
+    let path = finding
+        .path
+        .as_deref()
+        .map(crate::review::engine::static_analysis::redact_all_credential_patterns);
+    match (&path, finding.line) {
+        (Some(path), Some(line)) => match finding.line_end {
+            Some(end) if end > line => format!("{path}:{line}-{end}"),
+            _ => format!("{path}:{line}"),
+        },
         (Some(path), None) => path.clone(),
         (None, _) => "—".to_string(),
     }
@@ -428,11 +511,25 @@ fn repro_kind_label(kind: crate::review::ReproKind) -> &'static str {
 /// One finding's table row (rendered contiguously with all
 /// other rows — an interleaved `<details>` block would
 /// terminate the GFM table after row 1, spec M11).
-fn render_finding_row_v3(finding: &FindingV3) -> String {
+fn render_finding_row_v3(finding: &FindingV3, link: Option<(&str, &str)>) -> String {
+    let location = escape_table_cell(&finding_location(finding));
+    let location_cell = match link.and_then(|(repo, sha)| finding_blob_url(finding, repo, sha)) {
+        Some(url) => format!(
+            "[{}]({url})",
+            // Backslashes first: escaping brackets alone lets a
+            // model-cited `\]` terminate the link text early and
+            // inject an arbitrary destination.
+            location
+                .replace('\\', "\\\\")
+                .replace('[', "\\[")
+                .replace(']', "\\]")
+        ),
+        None => location,
+    };
     format!(
         "| {} | {} | {} | {} | {} |\n",
         severity_label(finding.severity),
-        escape_table_cell(&finding_location(finding)),
+        location_cell,
         escape_table_cell(&finding.title),
         category_wire_name(finding.category),
         finding.confidence,
@@ -442,17 +539,23 @@ fn render_finding_row_v3(finding: &FindingV3) -> String {
 /// One finding's details block, emitted after the full table.
 /// Row+block are budgeted as one unit (see renderer): a
 /// finding appears in both or neither.
-fn render_finding_details_v3(finding: &FindingV3) -> String {
+fn render_finding_details_v3(finding: &FindingV3, link: Option<(&str, &str)>) -> String {
+    let location = escape_table_cell(&finding_location(finding));
+    let location_html = match link.and_then(|(repo, sha)| finding_blob_url(finding, repo, sha)) {
+        Some(url) => format!("<a href=\"{url}\">{location}</a>"),
+        None => location,
+    };
     let mut block = format!(
-        "<details><summary>{} · {} · {}</summary>\n\n",
+        "<details><summary><strong>{}</strong> · {} · {}</summary>\n\n",
         severity_label(finding.severity),
         escape_table_cell(&neutralise_model_text(&finding.title)),
-        escape_table_cell(&finding_location(finding)),
+        location_html,
     );
+    block.push_str("**Finding**\n\n");
     block.push_str(&neutralised(&finding.body));
     block.push_str("\n\n");
     if !finding.evidence.is_empty() {
-        block.push_str("**Evidence:**\n\n");
+        block.push_str("**Evidence**\n\n");
         for evidence in &finding.evidence {
             // Evidence paths are model-cited: neutralise, and
             // swap backticks so the code span cannot break out
@@ -462,25 +565,45 @@ fn render_finding_details_v3(finding: &FindingV3) -> String {
                     &evidence.path,
                 );
             let safe_path = neutralise_model_text(&redacted_path).replace('`', "'");
-            block.push_str(&format!(
-                "`{}:{}-{}`\n\n```\n{}\n```\n\n",
-                safe_path,
-                evidence.line_start,
-                evidence.line_end,
-                neutralised(&evidence.snippet),
-            ));
+            match link {
+                Some((repo, sha)) => {
+                    let url = blob_url(
+                        repo,
+                        sha,
+                        &redacted_path,
+                        Some(evidence.line_start),
+                        Some(evidence.line_end),
+                    );
+                    block.push_str(&format!(
+                        "**[`{}:{}-{}`]({url})**\n\n```\n{}\n```\n\n",
+                        safe_path,
+                        evidence.line_start,
+                        evidence.line_end,
+                        neutralised(&evidence.snippet),
+                    ));
+                }
+                None => {
+                    block.push_str(&format!(
+                        "`{}:{}-{}`\n\n```\n{}\n```\n\n",
+                        safe_path,
+                        evidence.line_start,
+                        evidence.line_end,
+                        neutralised(&evidence.snippet),
+                    ));
+                }
+            }
         }
     }
     if let Some(repro) = &finding.repro {
         block.push_str(&format!(
-            "**Repro ({}):** {}\n\n",
+            "**Repro ({}):**\n\n{}\n\n",
             repro_kind_label(repro.kind),
             neutralised(&repro.detail),
         ));
     }
     if let Some(remediation) = &finding.remediation {
         block.push_str(&format!(
-            "**Remediation:** {}\n\n",
+            "**Remediation:**\n\n{}\n\n",
             neutralised(remediation)
         ));
     }
@@ -515,30 +638,34 @@ fn token_summary(meta: &RunMetaV3) -> String {
             || meta.usage_total_n < total_calls);
     if let Some(total) = usage.total_tokens {
         return if partial {
-            format!("{total} (partial sum over reporting calls)")
+            format!("{} (partial sum over reporting calls)", grouped(total))
         } else {
-            total.to_string()
+            grouped(total)
         };
     }
     let mut parts: Vec<String> = Vec::new();
     if let Some(prompt) = usage.prompt_tokens {
         if partial && total_calls > 0 {
             parts.push(format!(
-                "prompt {prompt} ({} of {})",
-                meta.usage_prompt_n, total_calls
+                "prompt {} ({} of {})",
+                grouped(prompt),
+                grouped(u64::from(meta.usage_prompt_n)),
+                grouped(u64::from(total_calls))
             ));
         } else {
-            parts.push(format!("prompt {prompt}"));
+            parts.push(format!("prompt {}", grouped(prompt)));
         }
     }
     if let Some(completion) = usage.completion_tokens {
         if partial && total_calls > 0 {
             parts.push(format!(
-                "completion {completion} ({} of {})",
-                meta.usage_completion_n, total_calls
+                "completion {} ({} of {})",
+                grouped(completion),
+                grouped(u64::from(meta.usage_completion_n)),
+                grouped(u64::from(total_calls))
             ));
         } else {
-            parts.push(format!("completion {completion}"));
+            parts.push(format!("completion {}", grouped(completion)));
         }
     }
     if parts.is_empty() {
@@ -602,20 +729,20 @@ pub fn render_sticky_comment_v3(input: &RenderInputV3<'_>) -> String {
 
     let footer = input.meta.map(|meta| {
         let mut footer = format!(
-            "\nEngine `{}` · Model `{}` · Tokens: {} · Tool calls: {}",
+            "\n**Engine:** `{}` · **Model:** `{}` · **Tokens:** {} · **Tool calls:** {}",
             escape_table_cell(&meta.engine_version),
             escape_table_cell(meta.finder_model.as_deref().unwrap_or("—")),
             token_summary(meta),
-            meta.tool_calls,
+            grouped(u64::from(meta.tool_calls)),
         );
         if let Some(verifier_model) = &meta.verifier_model {
             footer.push_str(&format!(
-                " · Verifier `{}`",
+                " · **Verifier:** `{}`",
                 escape_table_cell(verifier_model)
             ));
         }
         if let Some(degraded) = &meta.degraded_reason {
-            footer.push_str(&format!(" · Degraded: {}", escape_table_cell(degraded)));
+            footer.push_str(&format!(" · **Degraded:** {}", escape_table_cell(degraded)));
         }
         footer.push('\n');
         footer
@@ -655,17 +782,31 @@ pub fn render_sticky_comment_v3(input: &RenderInputV3<'_>) -> String {
     // row first and every details block after the table: in
     // GFM an intervening HTML block terminates the table
     // (spec M11). Order within each section is severity order.
+    // Code-browser link context (repo slug + reviewed SHA);
+    // absent slug keeps plain-text locations.
+    let link = input
+        .repo_full_name
+        .map(|repo| (repo, input.reviewed_head_sha));
+    // Thematic-break separator between details blocks.
+    const DETAILS_SEPARATOR: &str = "---\n\n";
     let mut units: Vec<(String, String)> = Vec::new();
     // +1 charges the separator newline emitted between the
     // table and the details blocks when any unit is admitted
     // (spec M11 residual: exact-boundary renders must not
-    // overflow the 64KiB voice cap by one byte).
+    // overflow the 64KiB voice cap by one byte). Each unit
+    // after the first additionally charges its
+    // DETAILS_SEPARATOR, which is emitted before its block.
     let mut units_cost = TABLE_HEADER.len() + 1;
     let mut dropped = false;
     for finding in findings_in_severity_order_v3(review) {
-        let row = render_finding_row_v3(finding);
-        let details = render_finding_details_v3(finding);
-        let cost = row.len() + details.len();
+        let row = render_finding_row_v3(finding, link);
+        let details = render_finding_details_v3(finding, link);
+        let separator_cost = if units.is_empty() {
+            0
+        } else {
+            DETAILS_SEPARATOR.len()
+        };
+        let cost = row.len() + details.len() + separator_cost;
         if cost + units_cost > remaining {
             dropped = true;
             break;
@@ -679,7 +820,10 @@ pub fn render_sticky_comment_v3(input: &RenderInputV3<'_>) -> String {
             out.push_str(row);
         }
         out.push('\n');
-        for (_, details) in &units {
+        for (index, (_, details)) in units.iter().enumerate() {
+            if index > 0 {
+                out.push_str(DETAILS_SEPARATOR);
+            }
             out.push_str(details);
         }
     }

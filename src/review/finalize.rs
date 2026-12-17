@@ -436,6 +436,7 @@ pub async fn finalize_review(
             current_head_sha: None,
             review_generation: due.run_generation,
             publication_mode,
+            repo_full_name: Some(&repo_full),
         };
         let sticky = publish_v3(
             client,
