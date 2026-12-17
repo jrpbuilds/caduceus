@@ -522,11 +522,38 @@ impl std::fmt::Debug for LlmConfig {
     }
 }
 
+/// Longest legal model id, in characters (#528): real registry ids
+/// (hosted, vendor-prefixed, local-server names) are token-shaped
+/// and stay far below this; longer values are paste accidents.
+const MAX_MODEL_ID_CHARS: usize = 256;
+
+/// Shape gate for a present model id (#528 option A): no whitespace
+/// or control characters, at most [`MAX_MODEL_ID_CHARS`] characters.
+/// Charset-permissive beyond that — provider id variance (slashes,
+/// colons, dots, underscores, hypothetical unicode local names) is
+/// admitted; existence is the provider's or `doctor --llm-probe`'s
+/// call, never load's. `field` names the value in the message
+/// (`llm.model` / `llm.verifier_model`) for the accumulated-error
+/// load surface.
+fn validate_model_shape(field: &str, value: &str) -> Result<(), String> {
+    if value.chars().count() > MAX_MODEL_ID_CHARS
+        || value.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return Err(format!(
+            "{field} must not contain whitespace or control characters and must be at most {MAX_MODEL_ID_CHARS} characters"
+        ));
+    }
+    Ok(())
+}
+
 impl LlmConfig {
     /// Resolve from the captured [`RawEnv`] snapshot. Permissive
     /// in Phase 0: values are stored trimmed; empty/whitespace-only
     /// values normalise to `None`. No URL validation yet — the
     /// Phase 1 client validates `base_url` when it consumes it.
+    /// Model shape is gated separately (`Config::from_raw` load +
+    /// the `require_*` engine-entry riders, #528); this constructor
+    /// stays infallible.
     pub fn from_raw_env(env: &RawEnv) -> Self {
         let clean = |v: &Option<String>| {
             v.as_ref()
@@ -553,14 +580,41 @@ impl LlmConfig {
     }
 
     /// Engine-entrypoint enforcement (Phase 1 calls this; Phase 0
-    /// load/doctor must not hard-fail on `None`).
+    /// load/doctor must not hard-fail on `None`). A present but
+    /// malformed value also fails here (#528 rider), so hand-built
+    /// configs that bypass `from_raw` still surface Terminal at
+    /// engine entry instead of as an opaque provider error.
     pub fn require_model(&self) -> CaduceusResult<&str> {
-        self.model.as_deref().ok_or_else(|| {
+        let model = self.model.as_deref().ok_or_else(|| {
             CaduceusError::Config(
                 "CADUCEUS_LLM_MODEL is required for the 3.0 in-process engine (no default model)"
                     .to_string(),
             )
-        })
+        })?;
+        validate_model_shape("llm.model", model).map_err(CaduceusError::Config)?;
+        Ok(model)
+    }
+
+    /// Verifier model at engine entry: the override when set, else
+    /// the base model (R04 fallback), shape-gated like
+    /// [`Self::require_model`] (#528 rider) — a shape error names
+    /// the field the resolved value actually came from.
+    pub fn require_verifier_model(&self) -> CaduceusResult<&str> {
+        match (&self.verifier_model, &self.model) {
+            (Some(verifier_model), _) => {
+                validate_model_shape("llm.verifier_model", verifier_model)
+                    .map_err(CaduceusError::Config)?;
+                Ok(verifier_model.as_str())
+            }
+            (None, Some(model)) => {
+                validate_model_shape("llm.model", model).map_err(CaduceusError::Config)?;
+                Ok(model.as_str())
+            }
+            (None, None) => Err(CaduceusError::Config(
+                "a verifier model is required for the 3.0 in-process engine (set the verifier model or the base LLM model)"
+                    .to_string(),
+            )),
+        }
     }
 }
 
@@ -1235,6 +1289,23 @@ impl Config {
             errors.push("circuit_max_degraded_seconds must be > 0".to_string());
         }
 
+        // #528 option A: present-but-malformed model ids fail load
+        // through the same accumulated-error surface as every other
+        // field. Unset/blank (normalised to `None` by
+        // `from_raw_env`) stays legal at load — presence is
+        // engine-entry's call (`require_model` rider).
+        let llm = LlmConfig::from_raw_env(&ctx.env);
+        for (field, value) in [
+            ("llm.model", llm.model.as_deref()),
+            ("llm.verifier_model", llm.verifier_model.as_deref()),
+        ] {
+            if let Some(value) = value {
+                if let Err(message) = validate_model_shape(field, value) {
+                    errors.push(message);
+                }
+            }
+        }
+
         if !errors.is_empty() {
             return Err(CaduceusError::Config(errors.join("; ")));
         }
@@ -1322,7 +1393,7 @@ impl Config {
             reduced_containment_acknowledged,
             sandbox,
             auto_review,
-            llm: LlmConfig::from_raw_env(&ctx.env),
+            llm,
         })
     }
 

@@ -209,7 +209,11 @@ runs the static engine inside the daemon tick over the bare mirror — no
 worktree, no worker — and publishes native v2 rows labelled "Provisional: no
 verifier yet" until the Phase 2 gate lands. It requires `CADUCEUS_LLM_MODEL`
 and an explicit `CADUCEUS_LLM_BASE_URL` (no silent provider default) and
-needs no sandbox section. An unknown value fails the config load.
+needs no sandbox section. An unknown value fails the config load. A present
+`CADUCEUS_LLM_MODEL` / `CADUCEUS_LLM_MODEL_VERIFIER` value is shape-checked
+at load: values containing whitespace or control characters, or longer than
+256 characters, fail the load (unset/blank remains legal at load and is
+enforced at engine entry).
 
 `auto_review.publication_mode` (`update` (default) | `new_comment`) selects the
 re-review publication policy:
