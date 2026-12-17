@@ -278,7 +278,7 @@ fn decode_outcome(content: &str, inputs: &VerifierInputs<'_>) -> Result<Verifier
 /// 401, residual 4xx, envelope `Json`, `Other`) and propagates
 /// with batch partials discarded — a contract fault must not
 /// degrade into verdict-looking rows.
-fn is_transient(error: &CaduceusError) -> bool {
+pub(super) fn is_transient(error: &CaduceusError) -> bool {
     matches!(
         error,
         CaduceusError::LlmApi { status: 429, .. }
