@@ -6,8 +6,9 @@
 //! here; the F5/F6 pre-launch short-circuits live in `mod.rs`.
 //! Synthesis never fails a review: every trigger except
 //! `Cancelled` falls back to the template, and the daemon
-//! footer (counts, ceiling line) is assembled from counted
-//! facts in both modes — never parsed from model text.
+//! footer (counts line in both modes; the ceiling provenance
+//! line only on the fallback path) is assembled from counted
+//! facts — never parsed from model text.
 
 use super::finder;
 use super::prep::PrepBundle;
@@ -425,14 +426,14 @@ pub fn build_synth_input(findings: &[FindingV3], secret: Option<&str>) -> String
 /// F7 reply-shape rejection (2.3): provisional-marker text,
 /// HTML comment opener, or a line-start code fence in the
 /// (scrubbed) reply — backtick fences and tilde fences alike
-/// (the daemon's own fence runs are 6+ tildes). Shape only —
-/// never echoes the match.
+/// (standard three-tilde runs and the daemon's own 6+ tilde
+/// runs). Shape only — never echoes the match.
 fn synth_reply_has_forbidden_shape(text: &str) -> bool {
     text.contains("<!--")
         || text.contains("Provisional: no verifier yet")
         || text
             .lines()
-            .any(|line| line.starts_with("```") || line.starts_with("~~~~~~"))
+            .any(|line| line.starts_with("```") || line.starts_with("~~~"))
 }
 
 /// Run the one synth call and judge its reply in acceptance

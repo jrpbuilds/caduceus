@@ -416,7 +416,7 @@ async fn synth_fallback_triggers_publish_template() {
         ),
         (
             "f7-tilde-fence",
-            SynthStep::Respond(text_response("Summary\n~~~~~~\ncode fence", "synth-x")),
+            SynthStep::Respond(text_response("Summary\n~~~\ncode fence", "synth-x")),
             Some("synth-x"),
         ),
         (
