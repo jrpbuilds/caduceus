@@ -89,7 +89,7 @@ fn tier_priority(finding: &FindingV3) -> u8 {
 /// default = any static tier. Flip to B =
 /// `tier == Some(Tier::A)`; flip to C = `false`. One-fn
 /// change + pins; no schema impact.
-fn exemption_applies(tier: Option<Tier>) -> bool {
+pub(crate) fn exemption_applies(tier: Option<Tier>) -> bool {
     tier.is_some()
 }
 

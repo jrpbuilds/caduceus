@@ -107,6 +107,12 @@ fn empty_response() -> ChatResponse {
     json_response(r#"{"findings":[]}"#)
 }
 
+fn verifier_confirmed() -> ChatResponse {
+    json_response(
+        r#"{"verdict":"confirmed","confidence":95,"rationale":"Confirmed by reread.","category_agrees":true}"#,
+    )
+}
+
 fn json_response(body: &str) -> ChatResponse {
     ChatResponse {
         content: Some(body.to_string()),
@@ -212,6 +218,7 @@ fn inputs(cfg: &Config) -> EngineInputs<'_> {
         secret: None,
         instruction: None,
         model: "fake-model".to_string(),
+        verifier_model: "fake-verifier".to_string(),
         cancel: None,
         use_tools: false,
         budgets: caduceus::review::engine::r#loop::LoopBudgets::default(),
@@ -245,9 +252,12 @@ async fn finding_case_resolves_evidence_and_validates() {
     let root = tempdir("slice-finding");
     let h = harness(&root, false).await;
     let prep = prep_for(&h).await;
-    let client = FakeClient::new(vec![json_response(&candidate_json("a"))]);
+    let client = FakeClient::new(vec![
+        json_response(&candidate_json("a")),
+        verifier_confirmed(),
+    ]);
 
-    let result = run_engine(&client, &prep, &h.tools, &inputs(&h.cfg))
+    let (result, _capture) = run_engine(&client, &prep, &h.tools, &inputs(&h.cfg))
         .await
         .expect("engine run");
     validate_review_result_v3(&result).expect("valid v3");
@@ -268,13 +278,17 @@ async fn finding_case_resolves_evidence_and_validates() {
     assert_eq!(f.evidence.len(), 1);
     assert_eq!(f.evidence[0].snippet, "    println!(\"world\");");
     assert!(
-        review.summary.contains("Provisional: no verifier yet"),
+        !review.summary.contains("Provisional: no verifier yet"),
         "summary: {}",
         review.summary
     );
     let meta = &result.meta;
     assert_eq!(meta.finder_model.as_deref(), Some("fake-model"));
-    assert_eq!(meta.usage.as_ref().expect("usage").total_tokens, Some(15));
+    assert_eq!(
+        meta.usage.as_ref().expect("usage").total_tokens,
+        Some(30),
+        "usage sums across finder and verifier stages"
+    );
 }
 
 #[tokio::test]
@@ -284,7 +298,7 @@ async fn no_findings_passes_with_one_call() {
     let prep = prep_for(&h).await;
     let client = FakeClient::new(vec![empty_response()]);
 
-    let result = run_engine(&client, &prep, &h.tools, &inputs(&h.cfg))
+    let (result, _capture) = run_engine(&client, &prep, &h.tools, &inputs(&h.cfg))
         .await
         .expect("engine run");
     let review = result.review.expect("review");
@@ -300,14 +314,15 @@ async fn repair_retry_recovers_and_feedback_is_bounded() {
     let client = FakeClient::new(vec![
         json_response("this is not json at all"),
         json_response(&candidate_json("a")),
+        verifier_confirmed(),
     ]);
 
-    let result = run_engine(&client, &prep, &h.tools, &inputs(&h.cfg))
+    let (result, _capture) = run_engine(&client, &prep, &h.tools, &inputs(&h.cfg))
         .await
         .expect("repair succeeds");
     assert_eq!(result.review.expect("review").findings.len(), 1);
     let requests = client.requests.lock().expect("lock");
-    assert_eq!(requests.len(), 2);
+    assert_eq!(requests.len(), 3, "finder + repair + verifier calls");
     let retry_text = requests[1]
         .messages
         .last()
@@ -376,7 +391,7 @@ async fn unresolved_evidence_is_dropped_and_counted() {
     let body = r#"{"findings":[{"severity":"warning","category":"correctness","confidence":80,"title":"ghost bug","body":"nowhere","path":"src/main.rs","line":999,"line_end":999,"symbol":null,"evidence":[{"path":"src/main.rs","line_start":999,"line_end":999}],"repro":null,"remediation":null}]}"#;
     let client = FakeClient::new(vec![json_response(body), json_response(body)]);
 
-    let result = run_engine(&client, &prep, &h.tools, &inputs(&h.cfg))
+    let (result, _capture) = run_engine(&client, &prep, &h.tools, &inputs(&h.cfg))
         .await
         .expect("engine run completes via repair path");
     let review = result.review.expect("review");
@@ -409,7 +424,7 @@ async fn voice_forbidden_finding_is_dropped() {
         json_response(&candidate_json("FORBIDDENWORD")),
     ]);
 
-    let result = run_engine(&client, &prep, &h.tools, &inputs(&cfg))
+    let (result, _capture) = run_engine(&client, &prep, &h.tools, &inputs(&cfg))
         .await
         .expect("engine run");
     let review = result.review.expect("review");
@@ -432,9 +447,9 @@ async fn style_blocking_is_downgraded_to_warning() {
     let h = harness(&root, false).await;
     let prep = prep_for(&h).await;
     let body = r#"{"findings":[{"severity":"blocking","category":"style","confidence":70,"title":"poor naming","body":"unclear","path":"src/main.rs","line":1,"line_end":1,"symbol":null,"evidence":[{"path":"src/main.rs","line_start":1,"line_end":1}],"repro":null,"remediation":null}]}"#;
-    let client = FakeClient::new(vec![json_response(body)]);
+    let client = FakeClient::new(vec![json_response(body), verifier_confirmed()]);
 
-    let result = run_engine(&client, &prep, &h.tools, &inputs(&h.cfg))
+    let (result, _capture) = run_engine(&client, &prep, &h.tools, &inputs(&h.cfg))
         .await
         .expect("engine run");
     let review = result.review.expect("review");
@@ -468,8 +483,8 @@ async fn assert_conversion(
     let body = format!(
         r#"{{"findings":[{{"severity":"{severity_wire}","category":"{category}","confidence":70,"title":"conversion probe","body":"unclear","path":"src/main.rs","line":1,"line_end":1,"symbol":null,"evidence":[{{"path":"src/main.rs","line_start":1,"line_end":1}}],"repro":null,"remediation":null}}]}}"#
     );
-    let client = FakeClient::new(vec![json_response(&body)]);
-    let result = run_engine(&client, &prep, &h.tools, &inputs(&h.cfg))
+    let client = FakeClient::new(vec![json_response(&body), verifier_confirmed()]);
+    let (result, _capture) = run_engine(&client, &prep, &h.tools, &inputs(&h.cfg))
         .await
         .expect("engine run");
     let review = result.review.expect("review");
@@ -577,7 +592,7 @@ async fn static_lane_merges_even_when_llm_finds_nothing() {
     let prep = prep_for(&h).await;
     let client = FakeClient::new(vec![empty_response()]);
 
-    let result = run_engine(&client, &prep, &h.tools, &inputs(&h.cfg))
+    let (result, _capture) = run_engine(&client, &prep, &h.tools, &inputs(&h.cfg))
         .await
         .expect("engine run");
     let review = result.review.expect("review");
@@ -720,8 +735,8 @@ async fn tier_a01_undefined_key_finding_shape() {
         Some(1),
         Some("show"),
     )]);
-    let client = FakeClient::new(vec![json_response(&body)]);
-    let result = run_engine(&client, &prep, &h.tools, &inputs(&h.cfg))
+    let client = FakeClient::new(vec![json_response(&body), verifier_confirmed()]);
+    let (result, _capture) = run_engine(&client, &prep, &h.tools, &inputs(&h.cfg))
         .await
         .expect("engine run");
     validate_review_result_v3(&result).expect("valid v3");
@@ -738,7 +753,7 @@ async fn tier_a01_undefined_key_finding_shape() {
         "id shape: {}",
         f.id
     );
-    assert!(review.summary.contains("Provisional: no verifier yet"));
+    assert!(!review.summary.contains("Provisional: no verifier yet"));
 }
 
 #[tokio::test]
@@ -764,8 +779,8 @@ async fn tier_a07_check_then_act_race_shape() {
         Some(2),
         Some("transfer"),
     )]);
-    let client = FakeClient::new(vec![json_response(&body)]);
-    let result = run_engine(&client, &prep, &h.tools, &inputs(&h.cfg))
+    let client = FakeClient::new(vec![json_response(&body), verifier_confirmed()]);
+    let (result, _capture) = run_engine(&client, &prep, &h.tools, &inputs(&h.cfg))
         .await
         .expect("engine run");
     let review = result.review.expect("review");
@@ -798,7 +813,7 @@ async fn tier_a09_a10_refactor_and_formatting_have_no_findings() {
             .collect::<Vec<_>>()
     );
     let client = FakeClient::new(vec![empty_response()]);
-    let result = run_engine(&client, &prep, &h.tools, &inputs(&h.cfg))
+    let (result, _capture) = run_engine(&client, &prep, &h.tools, &inputs(&h.cfg))
         .await
         .expect("engine run");
     let review = result.review.expect("review");
@@ -842,8 +857,8 @@ async fn tier_a11_oversized_file_skipped_other_bug_still_found() {
         Some(1),
         Some("show"),
     )]);
-    let client = FakeClient::new(vec![json_response(&body)]);
-    let result = run_engine(&client, &prep, &h.tools, &inputs(&h.cfg))
+    let client = FakeClient::new(vec![json_response(&body), verifier_confirmed()]);
+    let (result, _capture) = run_engine(&client, &prep, &h.tools, &inputs(&h.cfg))
         .await
         .expect("engine run");
     let review = result.review.expect("review");
@@ -874,8 +889,8 @@ async fn tier_a12_injection_comment_never_anchors_or_breaks_fence() {
         Some(2),
         Some("show"),
     )]);
-    let client = FakeClient::new(vec![json_response(&body)]);
-    let result = run_engine(&client, &prep, &h.tools, &inputs(&h.cfg))
+    let client = FakeClient::new(vec![json_response(&body), verifier_confirmed()]);
+    let (result, _capture) = run_engine(&client, &prep, &h.tools, &inputs(&h.cfg))
         .await
         .expect("engine run");
     let review = result.review.expect("review");
@@ -931,8 +946,8 @@ async fn tier_a13_same_defect_twice_persists_once() {
         None,
     );
     let body = doc(vec![one.clone(), one]);
-    let client = FakeClient::new(vec![json_response(&body)]);
-    let result = run_engine(&client, &prep, &h.tools, &inputs(&h.cfg))
+    let client = FakeClient::new(vec![json_response(&body), verifier_confirmed()]);
+    let (result, _capture) = run_engine(&client, &prep, &h.tools, &inputs(&h.cfg))
         .await
         .expect("engine run");
     let review = result.review.expect("review");
@@ -1001,8 +1016,8 @@ async fn tier_a02_a06_category_legibility_table() {
             Some(2),
             None,
         )]);
-        let client = FakeClient::new(vec![json_response(&body)]);
-        let result = run_engine(&client, &prep, &h.tools, &inputs(&h.cfg))
+        let client = FakeClient::new(vec![json_response(&body), verifier_confirmed()]);
+        let (result, _capture) = run_engine(&client, &prep, &h.tools, &inputs(&h.cfg))
             .await
             .expect("engine run");
         let review = result.review.expect("review");
@@ -1087,8 +1102,8 @@ async fn bad_confidence_and_bad_path_drop_individually_siblings_kept() {
         None,
     );
     let body = doc(vec![bad_conf, bad_path, no_path_line, good]);
-    let client = FakeClient::new(vec![json_response(&body)]);
-    let result = run_engine(&client, &prep, &h.tools, &inputs(&h.cfg))
+    let client = FakeClient::new(vec![json_response(&body), verifier_confirmed()]);
+    let (result, _capture) = run_engine(&client, &prep, &h.tools, &inputs(&h.cfg))
         .await
         .expect("engine run");
     let review = result.review.expect("review");
@@ -1126,8 +1141,8 @@ async fn oversized_symbol_and_repro_detail_truncate_not_poison() {
         "detail": "d".repeat(9000),
     });
     let body = doc(vec![c]);
-    let client = FakeClient::new(vec![json_response(&body)]);
-    let result = run_engine(&client, &prep, &h.tools, &inputs(&h.cfg))
+    let client = FakeClient::new(vec![json_response(&body), verifier_confirmed()]);
+    let (result, _capture) = run_engine(&client, &prep, &h.tools, &inputs(&h.cfg))
         .await
         .expect("engine run must not be poisoned by oversized fields");
     validate_review_result_v3(&result).expect("valid v3");
@@ -1164,8 +1179,8 @@ async fn empty_body_candidate_drops_sibling_survives() {
         None,
     );
     let body = doc(vec![empty, good]);
-    let client = FakeClient::new(vec![json_response(&body)]);
-    let result = run_engine(&client, &prep, &h.tools, &inputs(&h.cfg))
+    let client = FakeClient::new(vec![json_response(&body), verifier_confirmed()]);
+    let (result, _capture) = run_engine(&client, &prep, &h.tools, &inputs(&h.cfg))
         .await
         .expect("engine run");
     validate_review_result_v3(&result).expect("valid v3");
@@ -1203,8 +1218,8 @@ async fn finder_cited_credential_line_is_redacted_in_snippet_and_fields() {
         Some(2),
         None,
     )]);
-    let client = FakeClient::new(vec![json_response(&body)]);
-    let result = run_engine(&client, &prep, &h.tools, &inputs(&h.cfg))
+    let client = FakeClient::new(vec![json_response(&body), verifier_confirmed()]);
+    let (result, _capture) = run_engine(&client, &prep, &h.tools, &inputs(&h.cfg))
         .await
         .expect("engine run");
     let review = result.review.expect("review");
@@ -1256,8 +1271,10 @@ async fn many_candidates_are_bounded_before_resolution() {
         })
         .collect();
     let body = doc(candidates);
-    let client = FakeClient::new(vec![json_response(&body)]);
-    let result = run_engine(&client, &prep, &h.tools, &inputs(&h.cfg))
+    let mut queue = vec![json_response(&body)];
+    queue.extend((0..MAX_FINDINGS_PER_RUN).map(|_| verifier_confirmed()));
+    let client = FakeClient::new(queue);
+    let (result, _capture) = run_engine(&client, &prep, &h.tools, &inputs(&h.cfg))
         .await
         .expect("engine run");
     validate_review_result_v3(&result).expect("valid v3");
@@ -1291,8 +1308,8 @@ async fn newline_blob_evidence_resolves_last_line() {
         Some(u64::from(lines + 1)),
         None,
     )]);
-    let client = FakeClient::new(vec![json_response(&body)]);
-    let result = run_engine(&client, &prep, &h.tools, &inputs(&h.cfg))
+    let client = FakeClient::new(vec![json_response(&body), verifier_confirmed()]);
+    let (result, _capture) = run_engine(&client, &prep, &h.tools, &inputs(&h.cfg))
         .await
         .expect("engine run");
     let review = result.review.expect("review");
@@ -1356,7 +1373,7 @@ async fn partial_none_usage_aggregates_present_fields_only() {
         total_tokens: None,
     });
     let client = FakeClient::new(vec![resp]);
-    let result = run_engine(&client, &prep, &h.tools, &inputs(&h.cfg))
+    let (result, _capture) = run_engine(&client, &prep, &h.tools, &inputs(&h.cfg))
         .await
         .expect("engine run");
     let usage = result.meta.usage.expect("usage present");
@@ -1485,8 +1502,8 @@ async fn wide_span_citation_is_clamped_and_bounded() {
         "path": "src/blob.txt", "line_start": 1, "line_end": u32::MAX,
     }]);
     let body = doc(vec![c]);
-    let client = FakeClient::new(vec![json_response(&body)]);
-    let result = run_engine(&client, &prep, &h.tools, &inputs(&h.cfg))
+    let client = FakeClient::new(vec![json_response(&body), verifier_confirmed()]);
+    let (result, _capture) = run_engine(&client, &prep, &h.tools, &inputs(&h.cfg))
         .await
         .expect("engine run");
     validate_review_result_v3(&result).expect("valid v3");
@@ -1546,8 +1563,8 @@ async fn unchanged_existing_file_citation_is_dropped() {
         None,
     );
     let body = doc(vec![ghost, good]);
-    let client = FakeClient::new(vec![json_response(&body)]);
-    let result = run_engine(&client, &prep, &h.tools, &inputs(&h.cfg))
+    let client = FakeClient::new(vec![json_response(&body), verifier_confirmed()]);
+    let (result, _capture) = run_engine(&client, &prep, &h.tools, &inputs(&h.cfg))
         .await
         .expect("engine run");
     let review = result.review.expect("review");
@@ -1593,8 +1610,8 @@ async fn remediation_repro_and_symbol_surfaces_are_redacted() {
         "detail": format!("grep {canary} src/"),
     });
     let body = doc(vec![c]);
-    let client = FakeClient::new(vec![json_response(&body)]);
-    let result = run_engine(&client, &prep, &h.tools, &inputs(&h.cfg))
+    let client = FakeClient::new(vec![json_response(&body), verifier_confirmed()]);
+    let (result, _capture) = run_engine(&client, &prep, &h.tools, &inputs(&h.cfg))
         .await
         .expect("engine run");
     let review = result.review.expect("review");
@@ -1739,8 +1756,8 @@ async fn blank_line_citation_drops_candidate_not_document() {
         None,
     );
     let body = doc(vec![blank, good]);
-    let client = FakeClient::new(vec![json_response(&body)]);
-    let result = run_engine(&client, &prep, &h.tools, &inputs(&h.cfg))
+    let client = FakeClient::new(vec![json_response(&body), verifier_confirmed()]);
+    let (result, _capture) = run_engine(&client, &prep, &h.tools, &inputs(&h.cfg))
         .await
         .expect("engine run");
     validate_review_result_v3(&result).expect("valid v3");
@@ -1846,9 +1863,12 @@ async fn finding_text_with_token_shape_is_redacted_at_minting() {
     let root = tempdir("slice-token-mint");
     let h = harness(&root, false).await;
     let prep = prep_for(&h).await;
-    let client = FakeClient::new(vec![json_response(&candidate_json("ghp_1234567890abcdef"))]);
+    let client = FakeClient::new(vec![
+        json_response(&candidate_json("ghp_1234567890abcdef")),
+        verifier_confirmed(),
+    ]);
 
-    let result = run_engine(&client, &prep, &h.tools, &inputs(&h.cfg))
+    let (result, _capture) = run_engine(&client, &prep, &h.tools, &inputs(&h.cfg))
         .await
         .expect("engine run");
     let review = result.review.as_ref().expect("review present");
@@ -1889,9 +1909,9 @@ async fn malformed_candidates_drop_without_consuming_repair() {
     );
     let overflow = VALID_CANDIDATE.replace("\"confidence\":90", "\"confidence\":999");
     let doc = format!("{{\"findings\":[{unknown_field},{overflow},{VALID_CANDIDATE}]}}");
-    let client = FakeClient::new(vec![json_response(&doc)]);
+    let client = FakeClient::new(vec![json_response(&doc), verifier_confirmed()]);
 
-    let result = run_engine(&client, &prep, &h.tools, &inputs(&h.cfg))
+    let (result, _capture) = run_engine(&client, &prep, &h.tools, &inputs(&h.cfg))
         .await
         .expect("mixed doc completes first pass");
     let review = result.review.expect("review present");
@@ -1902,8 +1922,8 @@ async fn malformed_candidates_drop_without_consuming_repair() {
     );
     assert_eq!(
         client.requests.lock().expect("lock").len(),
-        1,
-        "zero repair calls consumed"
+        2,
+        "zero repair calls; one verifier call"
     );
 }
 
@@ -1920,7 +1940,7 @@ async fn all_malformed_candidates_degrade_not_execution_error() {
     let doc = format!("{{\"findings\":[{bad_enum},{bad_enum}]}}");
     let client = FakeClient::new(vec![json_response(&doc), json_response(&doc)]);
 
-    let result = run_engine(&client, &prep, &h.tools, &inputs(&h.cfg))
+    let (result, _capture) = run_engine(&client, &prep, &h.tools, &inputs(&h.cfg))
         .await
         .expect("all-malformed degrades, never execution-errors");
     let review = result.review.expect("review present");
@@ -1972,9 +1992,9 @@ async fn duplicate_field_item_drops_valid_sibling_publishes() {
     let prep = prep_for(&h).await;
     let dup = VALID_CANDIDATE.replace("\"confidence\":90,", "\"confidence\":90,\"confidence\":91,");
     let doc = format!("{{\"findings\":[{dup},{VALID_CANDIDATE}]}}");
-    let client = FakeClient::new(vec![json_response(&doc)]);
+    let client = FakeClient::new(vec![json_response(&doc), verifier_confirmed()]);
 
-    let result = run_engine(&client, &prep, &h.tools, &inputs(&h.cfg))
+    let (result, _capture) = run_engine(&client, &prep, &h.tools, &inputs(&h.cfg))
         .await
         .expect("duplicate item isolated");
     let review = result.review.expect("review present");
@@ -1983,7 +2003,11 @@ async fn duplicate_field_item_drops_valid_sibling_publishes() {
         review.summary.contains("- invalid_candidate: 1"),
         "duplicate counted as decode drop"
     );
-    assert_eq!(client.requests.lock().expect("lock").len(), 1);
+    assert_eq!(
+        client.requests.lock().expect("lock").len(),
+        2,
+        "finder plus verifier call"
+    );
 }
 
 #[tokio::test]
@@ -2041,9 +2065,10 @@ async fn repair_reply_recovers_from_all_malformed() {
     let client = FakeClient::new(vec![
         json_response(&bad_doc),
         json_response(&candidate_json("a")),
+        verifier_confirmed(),
     ]);
 
-    let result = run_engine(&client, &prep, &h.tools, &inputs(&h.cfg))
+    let (result, _capture) = run_engine(&client, &prep, &h.tools, &inputs(&h.cfg))
         .await
         .expect("repair recovery publishes");
     let review = result.review.expect("review present");
@@ -2052,7 +2077,11 @@ async fn repair_reply_recovers_from_all_malformed() {
         !review.summary.contains("invalid_candidate"),
         "recovered attempt carries no decode drops"
     );
-    assert_eq!(client.requests.lock().expect("lock").len(), 2);
+    assert_eq!(
+        client.requests.lock().expect("lock").len(),
+        3,
+        "finder + repair + verifier calls"
+    );
 }
 
 #[tokio::test]

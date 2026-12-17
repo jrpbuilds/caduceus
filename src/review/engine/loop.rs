@@ -255,6 +255,7 @@ pub async fn run_finder_loop<C: ChatClient>(
                         model_used,
                         tool_calls: executed_calls,
                         degraded: None,
+                        suspect_decode_failures: parsed.suspect_decode_failures,
                     });
                 }
                 Err(e) => {
@@ -336,6 +337,7 @@ pub async fn run_finder_loop<C: ChatClient>(
             model_used,
             tool_calls: executed_calls,
             degraded: Some(format!("incomplete review: {reason}")),
+            suspect_decode_failures: 0,
         });
     }
     messages.push(ChatMessage::user(
@@ -365,6 +367,7 @@ pub async fn run_finder_loop<C: ChatClient>(
                     degraded: Some(format!(
                         "incomplete review: {reason}; final synthesis call failed"
                     )),
+                    suspect_decode_failures: 0,
                 });
             }
         };
@@ -397,6 +400,7 @@ pub async fn run_finder_loop<C: ChatClient>(
                 degraded: Some(format!(
                     "incomplete review: {reason}; findings emitted in a final pass"
                 )),
+                suspect_decode_failures: parsed.suspect_decode_failures,
             })
         }
         Err(_) => Ok(FinderOutcome {
@@ -408,6 +412,7 @@ pub async fn run_finder_loop<C: ChatClient>(
             degraded: Some(format!(
                 "incomplete review: {reason}; final synthesis could not be decoded"
             )),
+            suspect_decode_failures: 0,
         }),
     }
 }

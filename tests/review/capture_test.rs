@@ -84,7 +84,7 @@ fn usage(prompt: u64) -> Option<TokenUsage> {
 
 fn meta() -> RunMetaV3 {
     RunMetaV3 {
-        engine_version: "caduceus-engine-2".to_string(),
+        engine_version: "caduceus-engine-3".to_string(),
         finder_model: Some("finder-model".to_string()),
         verifier_model: None,
         synth_model: None,
@@ -173,6 +173,7 @@ fn finder_outcome(captures: Vec<CandidateCapture>, drops: Vec<CapturedDrop>) -> 
         model_used: "finder-model".to_string(),
         tool_calls: 0,
         degraded: None,
+        suspect_decode_failures: 0,
     }
 }
 
@@ -688,7 +689,7 @@ fn r1_run_level_fields_and_finder_drops() {
     assert!(record.gate_ran, "gate_ran echoes meta");
     assert!(record.degraded, "degraded flag passes through");
     assert_eq!(
-        record.engine_version, "caduceus-engine-2",
+        record.engine_version, "caduceus-engine-3",
         "engine version provenance echoes meta"
     );
     assert_eq!(

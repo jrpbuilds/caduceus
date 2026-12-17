@@ -333,6 +333,26 @@ fn fabricated_live_row(entry: &TickCapabilityEntry) -> CapabilityRow {
     }
 }
 
+/// Scope one run's strike signal to the finder-model entry
+/// only (REV524-F4): the signal describes finder decode
+/// behaviour, so the verifier model's entry — and every other
+/// seeded entry — is forced to zero before the flush merge.
+/// The verifier row's strikes therefore never move on a
+/// finder signal.
+pub fn apply_finder_strike_scope(
+    entries: &mut [TickCapabilityEntry],
+    finder_model: &str,
+    strike_signal: u32,
+) {
+    for entry in entries.iter_mut() {
+        entry.strike_signal = if entry.model == finder_model {
+            strike_signal
+        } else {
+            0
+        };
+    }
+}
+
 /// Field-scoped merge of tick-side entries into the stored file
 /// re-read at flush. Returns `None` when the stored file's
 /// schema is newer than this binary supports (persist refused —

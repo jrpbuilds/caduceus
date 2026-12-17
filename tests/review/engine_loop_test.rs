@@ -111,6 +111,12 @@ fn json_response(body: &str) -> ChatResponse {
     }
 }
 
+fn verifier_confirmed() -> ChatResponse {
+    json_response(
+        r#"{"verdict":"confirmed","confidence":95,"rationale":"Confirmed by reread.","category_agrees":true}"#,
+    )
+}
+
 fn tool_response(id: &str, name: &str, arguments: &str) -> ChatResponse {
     ChatResponse {
         content: None,
@@ -215,6 +221,7 @@ fn inputs<'a>(cfg: &'a Config, budgets: LoopBudgets) -> EngineInputs<'a> {
         secret: None,
         instruction: None,
         model: "fake-model".to_string(),
+        verifier_model: "fake-verifier".to_string(),
         cancel: None,
         use_tools: true,
         budgets,
@@ -234,8 +241,8 @@ async fn tests_blocking_capped_in_tool_loop() {
     let h = harness(&root).await;
     let prep = prep_for(&h).await;
     let body = r#"{"findings":[{"severity":"blocking","category":"tests","confidence":70,"title":"missing coverage","body":"untested branch","path":"src/main.rs","line":1,"line_end":1,"symbol":null,"evidence":[{"path":"src/main.rs","line_start":1,"line_end":1}],"repro":null,"remediation":null}]}"#;
-    let client = FakeClient::new(vec![json_response(body)]);
-    let result = run_engine(
+    let client = FakeClient::new(vec![json_response(body), verifier_confirmed()]);
+    let (result, _capture) = run_engine(
         &client,
         &prep,
         &h.tools,
@@ -269,9 +276,10 @@ async fn tool_round_then_findings_completes_clean() {
     let client = FakeClient::new(vec![
         tool_response("c1", "read_file", r#"{"path":"src/main.rs"}"#),
         json_response(FINDING_JSON),
+        verifier_confirmed(),
     ]);
 
-    let result = run_engine(
+    let (result, _capture) = run_engine(
         &client,
         &prep,
         &h.tools,
@@ -292,8 +300,8 @@ async fn tool_round_then_findings_completes_clean() {
     let requests = client.requests.lock().expect("lock");
     assert_eq!(
         requests.len(),
-        2,
-        "exactly one tool round + one findings round"
+        3,
+        "exactly one tool round + one findings round + one verifier call"
     );
     let second = &requests[1];
     let tool_text = second
@@ -318,7 +326,7 @@ async fn malformed_arguments_become_tool_errors_not_run_failures() {
         json_response(r#"{"findings":[]}"#),
     ]);
 
-    let result = run_engine(
+    let (result, _capture) = run_engine(
         &client,
         &prep,
         &h.tools,
@@ -352,13 +360,17 @@ async fn call_budget_exhaustion_degrades_with_incomplete_summary() {
         name: "read_file".to_string(),
         arguments: r#"{"path":"src/main.rs"}"#.to_string(),
     });
-    let client = FakeClient::new(vec![two_calls, json_response(FINDING_JSON)]);
+    let client = FakeClient::new(vec![
+        two_calls,
+        json_response(FINDING_JSON),
+        verifier_confirmed(),
+    ]);
     let budgets = LoopBudgets {
         max_calls: 1,
         ..LoopBudgets::default()
     };
 
-    let result = run_engine(&client, &prep, &h.tools, &inputs(&h.cfg, budgets))
+    let (result, _capture) = run_engine(&client, &prep, &h.tools, &inputs(&h.cfg, budgets))
         .await
         .expect("exhaustion degrades, never hangs");
     let review = result.review.expect("review");
@@ -373,7 +385,10 @@ async fn call_budget_exhaustion_degrades_with_incomplete_summary() {
     // budget-error tool message before the forced-final call,
     // so strict providers never see dangling tool_calls.
     let requests = client.requests.lock().expect("lock");
-    let final_req = requests.last().expect("final request");
+    let final_req = requests
+        .iter()
+        .find(|r| r.tool_choice.as_deref() == Some("none"))
+        .expect("final request");
     assert_eq!(final_req.tool_choice.as_deref(), Some("none"));
     let answers: Vec<(&str, &str)> = final_req
         .messages
@@ -396,13 +411,14 @@ async fn round_budget_exhaustion_still_emits_final_findings() {
     let client = FakeClient::new(vec![
         tool_response("c1", "search", r#"{"pattern":"println"}"#),
         json_response(FINDING_JSON),
+        verifier_confirmed(),
     ]);
     let budgets = LoopBudgets {
         max_rounds: 1,
         ..LoopBudgets::default()
     };
 
-    let result = run_engine(&client, &prep, &h.tools, &inputs(&h.cfg, budgets))
+    let (result, _capture) = run_engine(&client, &prep, &h.tools, &inputs(&h.cfg, budgets))
         .await
         .expect("degraded completion");
     let review = result.review.expect("review");
@@ -425,7 +441,7 @@ async fn past_deadline_degrades_without_calling() {
         ..LoopBudgets::default()
     };
 
-    let result = run_engine(&client, &prep, &h.tools, &inputs(&h.cfg, budgets))
+    let (result, _capture) = run_engine(&client, &prep, &h.tools, &inputs(&h.cfg, budgets))
         .await
         .expect("deadline degrades instead of hanging");
     let review = result.review.expect("review");
@@ -487,7 +503,7 @@ async fn unknown_tool_recovers_as_per_call_error() {
         tool_response("c1", "delete_everything", "{}"),
         json_response(r#"{"findings":[]}"#),
     ]);
-    let result = run_engine(
+    let (result, _capture) = run_engine(
         &client,
         &prep,
         &h.tools,
@@ -520,12 +536,13 @@ async fn tool_bytes_exhaustion_keeps_final_findings() {
     let client = FakeClient::new(vec![
         tool_response("c1", "read_file", r#"{"path":"src/main.rs"}"#),
         json_response(FINDING_JSON),
+        verifier_confirmed(),
     ]);
     let budgets = LoopBudgets {
         max_tool_bytes: 10,
         ..LoopBudgets::default()
     };
-    let result = run_engine(&client, &prep, &h.tools, &inputs(&h.cfg, budgets))
+    let (result, _capture) = run_engine(&client, &prep, &h.tools, &inputs(&h.cfg, budgets))
         .await
         .expect("byte exhaustion degrades with final findings");
     let review = result.review.expect("review");
@@ -555,7 +572,7 @@ async fn assistant_echo_preserves_extra_ids_order_and_round_shape() {
         "thinking_blocks": [{"type": "thinking", "thinking": "plan"}],
     }));
     let client = FakeClient::new(vec![resp, json_response(r#"{"findings":[]}"#)]);
-    let result = run_engine(
+    let (result, _capture) = run_engine(
         &client,
         &prep,
         &h.tools,
@@ -646,7 +663,7 @@ async fn within_budget_garbage_repairs_once_then_degrades() {
         json_response("garbage two"),
         json_response("garbage three"),
     ]);
-    let result = run_engine(
+    let (result, _capture) = run_engine(
         &client,
         &prep,
         &h.tools,
@@ -696,7 +713,7 @@ async fn forced_final_decode_failure_degrades_empty_pass() {
         max_rounds: 1,
         ..LoopBudgets::default()
     };
-    let result = run_engine(&client, &prep, &h.tools, &inputs(&h.cfg, budgets))
+    let (result, _capture) = run_engine(&client, &prep, &h.tools, &inputs(&h.cfg, budgets))
         .await
         .expect("final decode failure degrades, never aborts");
     let review = result.review.expect("review");
@@ -708,8 +725,8 @@ async fn forced_final_decode_failure_degrades_empty_pass() {
         review.summary
     );
     assert!(
-        review.summary.contains("Provisional: no verifier yet"),
-        "T-m1 provisional on degraded loop summary: {}",
+        !review.summary.contains("Provisional: no verifier yet"),
+        "entered degraded loop summary carries no provisional line: {}",
         review.summary
     );
     assert_eq!(result.meta.tool_calls, 1);
@@ -757,7 +774,7 @@ async fn final_call_transport_failure_degrades_not_aborts() {
         max_rounds: 1,
         ..LoopBudgets::default()
     };
-    let result = run_engine(&client, &prep, &h.tools, &inputs(&h.cfg, budgets))
+    let (result, _capture) = run_engine(&client, &prep, &h.tools, &inputs(&h.cfg, budgets))
         .await
         .expect("final transport failure degrades (spec M3)");
     let review = result.review.expect("review");
@@ -779,7 +796,7 @@ async fn list_files_non_string_prefix_is_per_call_error() {
         tool_response("c1", "list_files", r#"{"prefix":42}"#),
         json_response(r#"{"findings":[]}"#),
     ]);
-    let result = run_engine(
+    let (result, _capture) = run_engine(
         &client,
         &prep,
         &h.tools,
@@ -819,9 +836,9 @@ async fn loop_malformed_candidate_drops_without_repair() {
     // on the nested `findings` field instead).
     let malformed = valid_inner.replace("\"confidence\":80", "\"confidence\":999");
     let doc = format!("{{\"findings\":[{malformed},{valid_inner}]}}");
-    let client = FakeClient::new(vec![json_response(&doc)]);
+    let client = FakeClient::new(vec![json_response(&doc), verifier_confirmed()]);
 
-    let result = run_engine(
+    let (result, _capture) = run_engine(
         &client,
         &prep,
         &h.tools,
@@ -837,8 +854,8 @@ async fn loop_malformed_candidate_drops_without_repair() {
     );
     assert_eq!(
         client.requests.lock().expect("lock").len(),
-        1,
-        "zero repair rounds consumed"
+        2,
+        "zero repair rounds consumed; one verifier call"
     );
 }
 
@@ -865,7 +882,7 @@ async fn loop_forced_final_all_malformed_degrades_with_drops() {
         max_rounds: 1,
         ..LoopBudgets::default()
     };
-    let result = run_engine(&client, &prep, &h.tools, &inputs(&h.cfg, budgets))
+    let (result, _capture) = run_engine(&client, &prep, &h.tools, &inputs(&h.cfg, budgets))
         .await
         .expect("forced-final all-malformed degrades, never aborts");
     let review = result.review.expect("review");
@@ -901,7 +918,7 @@ async fn loop_many_malformed_items_bounded_drops_and_repair_prompt() {
     let doc = format!("{{\"findings\":[{items}]}}");
     let client = FakeClient::new(vec![json_response(&doc), json_response(&doc)]);
 
-    let result = run_engine(
+    let (result, _capture) = run_engine(
         &client,
         &prep,
         &h.tools,
