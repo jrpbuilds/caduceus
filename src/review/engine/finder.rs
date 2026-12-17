@@ -1175,14 +1175,15 @@ pub(crate) async fn resolve_candidates(
 /// One no-tools finder pass with a single repair retry (M4).
 /// A second decode failure is an execution failure for the
 /// caller to route; transport errors propagate untouched.
-pub async fn run_finder_single<C: ChatClient>(
+#[allow(clippy::result_large_err)]
+pub(crate) async fn run_finder_single<C: ChatClient>(
     client: &C,
     model: &str,
     prep: &PrepBundle,
     tools: &RepoTools,
     inputs: &FinderInputs<'_>,
     lane: &LaneDef,
-) -> CaduceusResult<FinderOutcome> {
+) -> Result<FinderOutcome, super::LaneFailure> {
     let mut messages = build_messages(
         prep,
         inputs.secret.as_deref(),
@@ -1197,7 +1198,17 @@ pub async fn run_finder_single<C: ChatClient>(
 
     for attempt in 0..2 {
         let request = finder_request(model, messages.clone());
-        let response: ChatResponse = client.complete(request, inputs.cancel.clone()).await?;
+        let response: ChatResponse = match client.complete(request, inputs.cancel.clone()).await {
+            Ok(response) => response,
+            Err(error) => {
+                return Err(super::LaneFailure::new(
+                    error,
+                    usage_responses,
+                    model_used,
+                    0,
+                ));
+            }
+        };
         if !response.model.is_empty() {
             model_used = truncate_bytes(&response.model, MAX_MODEL_NAME_BYTES);
         }
@@ -1211,7 +1222,7 @@ pub async fn run_finder_single<C: ChatClient>(
                 // counts as "candidates existed" for repair
                 // accounting, exactly like all-semantic-dropped.
                 let kept_empty = parsed.item_count == 0;
-                let (captures, mut drops) = resolve_candidates(
+                let (captures, mut drops) = match resolve_candidates(
                     parsed.candidates,
                     tools,
                     inputs.voice_cfg,
@@ -1220,7 +1231,18 @@ pub async fn run_finder_single<C: ChatClient>(
                     inputs.deadline,
                     lane,
                 )
-                .await?;
+                .await
+                {
+                    Ok(pair) => pair,
+                    Err(error) => {
+                        return Err(super::LaneFailure::new(
+                            error,
+                            usage_responses,
+                            model_used,
+                            0,
+                        ));
+                    }
+                };
                 let mut all_drops = parsed.drops;
                 all_drops.append(&mut drops);
                 let drops = all_drops;
@@ -1259,7 +1281,12 @@ pub async fn run_finder_single<C: ChatClient>(
              cite evidence pointers only inside the diff."
         )));
     }
-    Err(CaduceusError::Other(format!(
-        "finder decode failed after repair retry: {last_error}"
-    )))
+    Err(super::LaneFailure::new(
+        CaduceusError::Other(format!(
+            "finder decode failed after repair retry: {last_error}"
+        )),
+        usage_responses,
+        model_used,
+        0,
+    ))
 }
