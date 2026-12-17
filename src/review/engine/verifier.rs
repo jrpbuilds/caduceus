@@ -84,8 +84,13 @@ pub struct VerifiedCluster {
 }
 
 fn fence_datum(heading: String, body: &str, secret: Option<&str>) -> String {
-    let scrubbed = scrub_blob_field_capped(body, secret, VERIFIER_CONTEXT_FENCE_BYTES);
-    untrusted_block(&heading, &scrubbed, secret)
+    // The fence bound applies to the emitted body: fence
+    // sanitisation expands backtick runs, so scrub with
+    // headroom, escape, then truncate to the bound.
+    let scrubbed = scrub_blob_field_capped(body, secret, VERIFIER_CONTEXT_FENCE_BYTES * 2);
+    let escaped = crate::worker::prompt::sanitise_fences(&scrubbed);
+    let capped = truncate_bytes(&escaped, VERIFIER_CONTEXT_FENCE_BYTES);
+    untrusted_block(&heading, &capped, secret)
 }
 
 fn budget_row() -> VerifiedCluster {
@@ -168,7 +173,11 @@ async fn build_verifier_messages(
     let claim_json = scrub_blob_field_capped(&claim_json, secret, usize::MAX);
     let claim = untrusted_block("Claim to disprove", &claim_json, secret);
 
-    let mut budget = VERIFIER_USER_MESSAGE_BUDGET_BYTES.saturating_sub(claim.len());
+    // Reserve the closing separator so sections plus the
+    // separator plus the claim never exceed the budget.
+    let mut budget = VERIFIER_USER_MESSAGE_BUDGET_BYTES
+        .saturating_sub(claim.len())
+        .saturating_sub(2);
     let mut user = String::new();
     for section in sections {
         if budget == 0 {
@@ -179,9 +188,20 @@ async fn build_verifier_messages(
         } else {
             format!("\n\n{section}")
         };
-        let piece = truncate_bytes(&piece, budget);
-        budget -= piece.len();
-        user.push_str(&piece);
+        if piece.len() <= budget {
+            budget -= piece.len();
+            user.push_str(&piece);
+        } else if budget > 4 {
+            // Cut inside the fenced body, but terminate the
+            // fence within budget so a later fence (the
+            // claim) never pairs with a dangling opener.
+            let mut cut = truncate_bytes(&piece, budget - 4);
+            cut.push_str("\n```");
+            user.push_str(&cut);
+            break;
+        } else {
+            break;
+        }
     }
     if !user.is_empty() {
         user.push_str("\n\n");
@@ -303,7 +323,7 @@ pub async fn verify_cluster<C: ChatClient>(
         Err(error) if is_transient(&error) => {
             return Ok(error_row(
                 GateErrorClass::TransportTransient,
-                1,
+                0,
                 1,
                 usage,
                 None,
@@ -352,7 +372,7 @@ pub async fn verify_cluster<C: ChatClient>(
                     return Ok(error_row(
                         GateErrorClass::TransportTransient,
                         1,
-                        sends,
+                        sends + 1,
                         usage,
                         model_reported,
                     ));

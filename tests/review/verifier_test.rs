@@ -953,6 +953,83 @@ async fn c12_bounds_caps_and_claim_survives() {
     assert_eq!(blocks[0].0, "Claim to disprove", "only the claim remains");
 }
 
+/// C12b · Budget overflow shape: a near-cap claim plus
+/// oversized context still respects the 32 KiB user budget,
+/// every emitted fence stays terminated, and the claim
+/// fence remains last and parseable.
+#[tokio::test]
+async fn c12b_budget_overflow_keeps_fences_terminated() {
+    let root = tempdir("verifier");
+    let h = harness(&root).await;
+    let prep = prep_for(&h).await;
+    let client = FakeClient::new(vec![valid_reply()]);
+    let mut finding = rep();
+    finding.body = "b".repeat(16_000);
+    finding.evidence[0].snippet = "x".repeat(50_000);
+    finding.evidence.push(Evidence {
+        path: "src/main.rs".to_string(),
+        line_start: 13,
+        line_end: 13,
+        snippet: "y".repeat(50_000),
+    });
+    let _ = verify_cluster(
+        &client,
+        "fake-model",
+        &finding,
+        &prep,
+        &h.tools,
+        &inputs(&h.cfg, None),
+    )
+    .await
+    .expect("verify succeeds");
+    let user = user_text(&client.captured()[0]);
+    assert!(
+        user.len() <= 32 * 1024,
+        "overflowed assembly respects the 32 KiB budget"
+    );
+    let blocks = fence_blocks(&user);
+    assert_eq!(
+        blocks.last().expect("blocks").0,
+        "Claim to disprove",
+        "claim fence last under overflow"
+    );
+    for (_heading, body) in &blocks[..blocks.len() - 1] {
+        assert!(
+            body.trim_end_matches('\n').len() <= 8192,
+            "context fence cap holds under overflow"
+        );
+    }
+}
+
+/// C12c · Fence cap applies post-escape: backtick-run-heavy
+/// content expands under fence sanitisation, and the
+/// emitted fence body still respects the 8 KiB cap.
+#[tokio::test]
+async fn c12c_fence_cap_applies_post_escape() {
+    let root = tempdir("verifier");
+    let h = harness(&root).await;
+    let prep = prep_for(&h).await;
+    let client = FakeClient::new(vec![valid_reply()]);
+    let mut finding = rep();
+    finding.evidence[0].snippet = "```code``` ".repeat(3000);
+    let _ = verify_cluster(
+        &client,
+        "fake-model",
+        &finding,
+        &prep,
+        &h.tools,
+        &inputs(&h.cfg, None),
+    )
+    .await
+    .expect("verify succeeds");
+    let user = user_text(&client.captured()[0]);
+    let blocks = fence_blocks(&user);
+    assert!(
+        blocks[0].1.trim_end_matches('\n').len() <= 8192,
+        "emitted fence body respects the 8 KiB cap post-escape"
+    );
+}
+
 /// C13 · #513 limitation cells at assembly (Bundle A landed):
 /// BEGIN-line remainder and escaped-newline PEMs redact
 /// green; BEGIN-less window-start body material is the
@@ -1350,9 +1427,11 @@ async fn http_error() -> CaduceusError {
 }
 
 /// C19 · Transient taxonomy + deadline: 429/5xx/Http row as
-/// TransportTransient at attempts==1; an already-passed
-/// deadline rows BudgetExhausted with zero sends and the
-/// batch remainder frozen.
+/// TransportTransient; attempts counts decode tries (0 when
+/// the first send itself fails, 1 when the repair send
+/// fails) and sends counts complete() calls. An
+/// already-passed deadline rows BudgetExhausted with zero
+/// sends and the batch remainder frozen.
 #[tokio::test]
 async fn c19_transient_rows_and_deadline_freeze() {
     let root = tempdir("verifier");
@@ -1380,7 +1459,10 @@ async fn c19_transient_rows_and_deadline_freeze() {
             VerifierHalf::Error(GateErrorClass::TransportTransient),
             "429/5xx rows as transient"
         );
-        assert_eq!(result.attempts, 1, "one decode try recorded");
+        assert_eq!(
+            result.attempts, 0,
+            "no decode try completes on a failed send"
+        );
         assert_eq!(result.sends, 1, "one send recorded");
         assert!(result.usage.is_empty(), "no answered send, no usage");
     }
@@ -1402,6 +1484,34 @@ async fn c19_transient_rows_and_deadline_freeze() {
         VerifierHalf::Error(GateErrorClass::TransportTransient),
         "Http rows as transient"
     );
+
+    // Repair-send transient: one decode try was made (the
+    // first reply failed decode) and two sends were issued.
+    let client = FakeClient::new(vec![
+        json_response("not json"),
+        Err(CaduceusError::LlmApi {
+            status: 503,
+            message: "scripted transient".to_string(),
+        }),
+    ]);
+    let finding = rep();
+    let result = verify_cluster(
+        &client,
+        "fake-model",
+        &finding,
+        &prep,
+        &h.tools,
+        &inputs(&h.cfg, None),
+    )
+    .await
+    .expect("transient rows, not errors");
+    assert_eq!(
+        result.half,
+        VerifierHalf::Error(GateErrorClass::TransportTransient),
+        "repair-send transient rows as transient"
+    );
+    assert_eq!(result.attempts, 1, "one decode try recorded");
+    assert_eq!(result.sends, 2, "two sends recorded");
 
     // Deadline already passed: no assembly sends at all.
     let mut expired = inputs(&h.cfg, None);
