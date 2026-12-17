@@ -894,7 +894,7 @@ fn h4_unwritable_dir_skips_without_error() {
     std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))
         .expect("restore capture dir mode");
     assert!(
-        matches!(outcome, CapturePersist::Skipped(_)),
+        matches!(outcome, CapturePersist::Skipped("capture_write_failed")),
         "unwritable capture dir skips fail-soft"
     );
 }

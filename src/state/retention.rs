@@ -121,8 +121,9 @@ pub fn prune_backups(state_dir: &Path, retention_days: u64) -> CaduceusResult<u6
 /// temporaries (they end in `.tmp.<pid>.<nanos>`, never in a
 /// matched suffix).
 ///
-/// Returns the number of pruned files. `Ok(0)` when the `runs/`
-/// directory is missing.
+/// Returns the number of pruned files across both legs. A
+/// missing `runs/` or `capture/` directory skips that leg;
+/// `Ok(0)` only when nothing was pruned.
 pub fn prune_run_artifacts(state_dir: &Path, retention_days: u64) -> CaduceusResult<u64> {
     let now = std::time::SystemTime::now();
     // Same huge-window rule as `prune_backups`: a window reaching

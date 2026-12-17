@@ -32,8 +32,9 @@ use crate::review::{
 /// only with a writer-side shape change).
 pub const CAPTURE_SCHEMA_VERSION: u32 = 1;
 /// Capture directory name under the daemon state dir.
-/// Single definition: the store, the retention prune leg,
-/// and the snapshot exclusion consume this const.
+/// The store and the retention prune leg consume this
+/// const; the snapshot exclusion pins the same literal
+/// via the H6 test.
 pub const CAPTURE_DIR_NAME: &str = "capture";
 
 #[derive(Clone, Debug, Serialize)]
@@ -86,6 +87,8 @@ pub struct CaptureCluster {
     /// "A" | "B" | null, from the slice-2 cluster tier.
     pub static_tier: Option<String>,
     pub representative_evidence_resolved: bool,
+    /// Cap-bounded like `CaptureRow::union_n` (dedupe's
+    /// evidence cap); see that field.
     pub evidence_union_n: usize,
 }
 
@@ -121,6 +124,9 @@ pub struct CaptureRow {
     pub finder_confidence: u8,
     pub evidence_resolved: bool,
     /// Post-dedupe evidence union size for this cluster.
+    /// Cap-bounded: dedupe stops unioning at
+    /// `MAX_EVIDENCE_PER_FINDING`, so heavily-merged
+    /// clusters record the cap, not the true union size.
     pub union_n: usize,
     /// Decoded verifier outcome (outcome rows only).
     pub verifier: Option<CaptureVerifier>,
@@ -211,6 +217,16 @@ fn tier_name(tier: super::static_analysis::Tier) -> String {
 /// proposed/finder-confidence/evidence-resolved from the
 /// finding's own stamps.
 pub fn assemble_capture(input: CaptureAssembly<'_>) -> CaptureRecord {
+    debug_assert_eq!(
+        input.clusters.len(),
+        input.verified.len(),
+        "assembly inputs must align per cluster"
+    );
+    debug_assert_eq!(
+        input.clusters.len(),
+        input.decisions.len(),
+        "assembly inputs must align per cluster"
+    );
     let secret = input.secret;
     let mut clusters_out: Vec<CaptureCluster> = Vec::new();
     let mut dropped: Vec<CaptureRow> = Vec::new();
@@ -244,6 +260,11 @@ pub fn assemble_capture(input: CaptureAssembly<'_>) -> CaptureRecord {
         let (verifier, verifier_error) = if is_static_rep {
             (None, None)
         } else {
+            debug_assert!(
+                verified.outcome.is_some()
+                    || !matches!(verified.half, VerifierHalf::Outcome { .. }),
+                "outcome half must carry an outcome record"
+            );
             match (&verified.half, &verified.outcome) {
                 (
                     VerifierHalf::Outcome {
@@ -269,6 +290,10 @@ pub fn assemble_capture(input: CaptureAssembly<'_>) -> CaptureRecord {
                 _ => (None, None),
             }
         };
+        // "high" mirrors `verifier_request`'s fixed
+        // `ReasoningEffort::High`; if the verifier ever
+        // varies effort per send, thread the sent value
+        // through `VerifiedCluster` instead of this literal.
         let verifier_effort = if is_static_rep || verified.sends == 0 {
             None
         } else {
