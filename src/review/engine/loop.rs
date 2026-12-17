@@ -20,9 +20,12 @@
 //! repeats with zero evidence growth across multiple strikes
 //! (CAD-66): a re-read recovering a diet-truncated result, or
 //! any round that grows the evidence set, never trips it.
-//! Termination is otherwise purely model-volunteered and
-//! exhaustion becomes the common path at quadratic resend
-//! cost. On exhaustion
+//! Convergence nudges key off token spend and detector
+//! stalls — never rounds-left, since rounds are a backstop
+//! — and carry a daemon-side inventory of the lane's
+//! evidence so far (CAD-66 §3). Termination is otherwise
+//! purely model-volunteered and exhaustion becomes the
+//! common path at quadratic resend cost. On exhaustion
 //! exactly one forced final no-tools call asks for findings
 //! from gathered evidence (B9), retried once on transient
 //! failure; if that cannot be decoded the finder degrades
@@ -425,6 +428,42 @@ fn record_evidence(
     }
 }
 
+/// Lane-local evidence inventory for convergence nudges
+/// (CAD-66 §3, research T4): daemon-side state the model
+/// reads instead of reconstructing progress from raw
+/// history. Paths are distinct served read/diff paths in
+/// first-read order (display-capped); searches and emitted
+/// candidates are counts — model-supplied pattern text never
+/// enters the inventory.
+fn scaffold_inventory(
+    paths_read: &[String],
+    searches_run: usize,
+    candidates_emitted: usize,
+) -> String {
+    let shown: &[String] = if paths_read.len() > 12 {
+        &paths_read[..12]
+    } else {
+        paths_read
+    };
+    let files = if shown.is_empty() {
+        "(none)".to_string()
+    } else {
+        shown.join(", ")
+    };
+    let more = if paths_read.len() > shown.len() {
+        format!(" and {} more", paths_read.len() - shown.len())
+    } else {
+        String::new()
+    };
+    truncate_bytes(
+        &format!(
+            "Evidence gathered so far: files read: {files}{more}; \
+             searches run: {searches_run}; findings emitted: {candidates_emitted}."
+        ),
+        1024,
+    )
+}
+
 /// Short, secret-free cause label for a failed forced-final
 /// send, threaded into the degraded reason so operators can
 /// tell a transient outage from a terminal misconfiguration.
@@ -474,7 +513,10 @@ pub async fn run_finder_loop<C: ChatClient>(
     let mut tool_bytes: usize = 0;
     let mut exhausted_reason: Option<String> = None;
     let mut repair_used = false;
-    let mut nudged = false;
+    // Scaffold inventory state (CAD-66 §3): distinct served
+    // read/diff paths and executed search count.
+    let mut paths_read: Vec<String> = Vec::new();
+    let mut searches_run: usize = 0;
     // Semantic no-progress detector state (CAD-66): distinct
     // evidence served so far, candidate items emitted on
     // repair-continue rounds, dieted tool-call ids, per-pair
@@ -493,7 +535,7 @@ pub async fn run_finder_loop<C: ChatClient>(
     let mut token_nudged_50 = false;
     let mut token_nudged_80 = false;
 
-    'rounds: for round in 0..budgets.max_rounds {
+    'rounds: for _round in 0..budgets.max_rounds {
         if cancelled(inputs) {
             return Err(CaduceusError::Cancelled);
         }
@@ -501,24 +543,15 @@ pub async fn run_finder_loop<C: ChatClient>(
             exhausted_reason = Some("wall-clock deadline reached".to_string());
             break;
         }
-        // Convergence nudge (#552): with ≤2 rounds left, ask
-        // for findings now while tools remain permitted — a
-        // complying model completes cleanly (degraded None)
-        // instead of only ever exiting via forced final.
-        if !nudged && budgets.max_rounds - round <= 2 {
-            nudged = true;
-            messages.push(ChatMessage::user(
-                "Tool budget nearly exhausted. Emit your findings now as exactly one JSON \
-                 object matching the schema, citing only evidence already served to you — \
-                 call tools only if essential. If you have no supported findings, reply {\"findings\":[]}.",
-            ));
-        }
         // Token ceiling (#555): launch-point checks only —
         // at cap, break to the B9 forced-final pass below
         // (bounded retry path, exactly one entry); at 50%/80%
         // of the ceiling, nudge once each while tools remain
-        // permitted. Blind gateways (no usage) count zero and
-        // never fire.
+        // permitted, carrying the scaffold inventory (CAD-66
+        // §3). Blind gateways (no usage) count zero and never
+        // fire. Rounds are a backstop only: no nudge keys off
+        // rounds-left, which at backstop distance would fire
+        // effectively never (lead objection 3).
         if budgets.max_tokens > 0 {
             if finder_tokens >= budgets.max_tokens {
                 exhausted_reason = Some(format!("token budget exhausted ({finder_tokens} tokens)"));
@@ -527,22 +560,24 @@ pub async fn run_finder_loop<C: ChatClient>(
             if !token_nudged_80 && finder_tokens as u128 * 100 >= budgets.max_tokens as u128 * 80 {
                 token_nudged_80 = true;
                 token_nudged_50 = true;
-                messages.push(ChatMessage::user(
-                    "Token budget nearly exhausted: 80% of your token budget is used. \
+                messages.push(ChatMessage::user(format!(
+                    "Token budget nearly exhausted: 80% of your token budget is used. {} \
                      Emit your findings now as exactly one JSON object matching the schema, \
                      citing only evidence already served to you. If you have no supported \
-                     findings, reply {\"findings\":[]}.",
-                ));
+                     findings, reply {{\"findings\":[]}}.",
+                    scaffold_inventory(&paths_read, searches_run, candidates_emitted)
+                )));
             } else if !token_nudged_50
                 && finder_tokens as u128 * 100 >= budgets.max_tokens as u128 * 50
             {
                 token_nudged_50 = true;
-                messages.push(ChatMessage::user(
-                    "Token budget: half of your token budget is used. Wrap up evidence \
-                     gathering and emit your findings soon as exactly one JSON object \
-                     matching the schema, citing only evidence already served to you. \
-                     If you have no supported findings, reply {\"findings\":[]}.",
-                ));
+                messages.push(ChatMessage::user(format!(
+                    "Token budget: half of your token budget is used. {} \
+                     Wrap up evidence gathering and emit your findings soon as exactly one \
+                     JSON object matching the schema, citing only evidence already served \
+                     to you. If you have no supported findings, reply {{\"findings\":[]}}.",
+                    scaffold_inventory(&paths_read, searches_run, candidates_emitted)
+                )));
             }
         }
         diet_history(&mut messages, &mut dieted_ids, &coverage_keys);
@@ -666,6 +701,16 @@ pub async fn run_finder_loop<C: ChatClient>(
             };
             if let Some(args) = &args_value {
                 record_evidence(&mut evidence, call, args, &result);
+                if call.name == "search" {
+                    searches_run += 1;
+                }
+                if result.is_ok() && matches!(call.name.as_str(), "read_file" | "file_diff") {
+                    if let Some(path) = string_arg(args, "path") {
+                        if !paths_read.contains(&path) {
+                            paths_read.push(path);
+                        }
+                    }
+                }
             }
             coverage_keys.insert(call.id.clone(), coverage_key(call, args_value.as_ref()));
             executed_calls += 1;
@@ -757,6 +802,19 @@ pub async fn run_finder_loop<C: ChatClient>(
             exhausted_reason = Some("repeated tool calls with no progress".to_string());
             break;
         }
+        // Stall scaffold (CAD-66 §3): the first strike nudges
+        // once per episode with the inventory — emit from
+        // gathered evidence or change calls. Advisory only:
+        // tools remain permitted and the detector, token
+        // ceiling, and round backstop still terminate.
+        if strikes == 1 {
+            messages.push(ChatMessage::user(format!(
+                "Repeated tool calls produced no new evidence. {} \
+                 Emit findings from the evidence already served to you, or gather new \
+                 evidence with different calls.",
+                scaffold_inventory(&paths_read, searches_run, candidates_emitted)
+            )));
+        }
         // A completed tool round resets the one-shot repair
         // allowance for a later decode failure (frozen loop
         // algorithm, spec m2).
@@ -785,11 +843,12 @@ pub async fn run_finder_loop<C: ChatClient>(
             suspect_decode_failures: 0,
         });
     }
-    messages.push(ChatMessage::user(
+    messages.push(ChatMessage::user(format!(
         "Tool budget exhausted. Emit your findings now as exactly one JSON \
          object matching the schema, citing only evidence already served \
-         to you. If you have no supported findings, reply {\"findings\":[]}.",
-    ));
+         to you. {} If you have no supported findings, reply {{\"findings\":[]}}.",
+        scaffold_inventory(&paths_read, searches_run, candidates_emitted)
+    )));
     // One bounded retry on transient failure (#552 — the
     // empty-PASS tail where the final synthesis call failed):
     // a second identical send before degrading. Terminal

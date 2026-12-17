@@ -634,26 +634,29 @@ async fn round_budget_exhaustion_still_emits_final_findings() {
 }
 
 #[tokio::test]
-async fn convergence_nudge_completes_cleanly_within_rounds() {
-    // #552: with ≤2 rounds left the loop nudges (tools still
-    // permitted); a model that then emits findings completes
-    // cleanly — no forced final, no degraded marker.
+async fn token_scaffold_nudge_completes_cleanly_and_keeps_tools_open() {
+    // CAD-66 §3 (supersedes the #552 rounds-left nudge): the
+    // scaffold nudge keys off token spend and carries the
+    // lane inventory. Control cell: the inventory text must
+    // not induce premature emit — the search issued after the
+    // 50% nudge still executes, and the lane completes clean
+    // with its finding, never reaching the forced final.
     let root = tempdir("loop-nudge");
     let h = harness(&root).await;
     let prep = prep_for(&h).await;
-    let mut queue: Vec<ChatResponse> = (0..10)
-        .map(|i| {
-            tool_response(
-                &format!("c{i}"),
-                "search",
-                &format!("{{\"pattern\":\"needle{i}\"}}"),
-            )
-        })
-        .collect();
-    queue.push(json_response(FINDING_JSON));
-    let client = FakeClient::laned(queue, vec![], vec![], vec![verifier_confirmed()]);
+    let client = FakeClient::laned(
+        vec![
+            tool_response_with_usage("c1", "read_file", r#"{"path":"src/main.rs"}"#, 260_000),
+            tool_response_with_usage("c2", "search", r#"{"pattern":"println"}"#, 200_000),
+            json_response(FINDING_JSON),
+        ],
+        vec![],
+        vec![],
+        vec![verifier_confirmed()],
+    );
     let budgets = LoopBudgets {
-        max_rounds: 12,
+        max_rounds: 40,
+        max_tokens: 500_000,
         ..LoopBudgets::default()
     };
     let (result, _capture) = run_engine(&client, &prep, &h.tools, &inputs(&h.cfg, budgets))
@@ -665,17 +668,32 @@ async fn convergence_nudge_completes_cleanly_within_rounds() {
         "nudged completion must not be degraded"
     );
     assert_eq!(review.findings.len(), 1, "finding survives the nudge path");
-    let requests = client.requests.lock().expect("lock");
+    assert_eq!(
+        result.meta.tool_calls, 2,
+        "tool call issued after the 50% scaffold nudge must still execute"
+    );
+    let lane_requests = correctness_lane_requests(&client);
     assert!(
-        requests.iter().any(|r| r.messages.iter().any(|m| {
-            m.content
-                .as_deref()
-                .is_some_and(|c| c.contains("nearly exhausted"))
+        lane_requests.iter().any(|r| r.messages.iter().any(|m| {
+            m.content.as_deref().is_some_and(|c| {
+                c.contains("Evidence gathered so far")
+                    && c.contains("files read: src/main.rs")
+                    && c.contains("half of your token budget")
+            })
         })),
-        "convergence nudge must be sent"
+        "50% scaffold nudge must carry the lane inventory"
     );
     assert!(
-        !requests.iter().any(|r| {
+        lane_requests.iter().any(|r| r.messages.iter().any(|m| {
+            m.content
+                .as_deref()
+                .is_some_and(|c| c.contains("80% of your token budget"))
+        })),
+        "80% scaffold nudge must fire"
+    );
+    let all_requests = client.requests.lock().expect("lock");
+    assert!(
+        !all_requests.iter().any(|r| {
             r.tool_choice.as_deref() == Some("none")
                 && r.messages
                     .first()
@@ -683,6 +701,67 @@ async fn convergence_nudge_completes_cleanly_within_rounds() {
                     .is_some_and(|c| c.contains("wrong behaviour"))
         }),
         "clean completion must not reach the forced final"
+    );
+}
+
+#[tokio::test]
+async fn token_bound_evidence_growing_lane_survives_to_token_ceiling() {
+    // CAD-66 A6/C1: a long lane that keeps growing evidence
+    // (distinct searches with hits) is bounded by tokens, not
+    // by the round backstop or the detector — it degrades via
+    // the token ceiling to the forced-final pass with
+    // findings intact, and the token-keyed scaffold nudge is
+    // delivered on the way.
+    let root = tempdir("loop-token-long-lane");
+    let h = harness_with_big_files(&root).await;
+    let prep = prep_for(&h).await;
+    // Exactly ten searches: the eleventh queued response is
+    // consumed by the forced-final call after the ceiling
+    // breaks the loop at the next launch.
+    let mut queue: Vec<ChatResponse> = (0..10)
+        .map(|i| {
+            tool_response_with_usage(
+                &format!("c{i}"),
+                "search",
+                &format!("{{\"pattern\":\"line {i} of big file 0\"}}"),
+                100,
+            )
+        })
+        .collect();
+    queue.push(json_response(FINDING_JSON));
+    let client = FakeClient::laned(queue, vec![], vec![], vec![verifier_confirmed()]);
+    let budgets = LoopBudgets {
+        max_rounds: 40,
+        max_tokens: 1000,
+        ..LoopBudgets::default()
+    };
+    let (result, _capture) = run_engine(&client, &prep, &h.tools, &inputs(&h.cfg, budgets))
+        .await
+        .expect("token-bound lane completes via the final pass");
+    let review = result.review.expect("review");
+    assert!(
+        review.summary.contains("token budget exhausted"),
+        "token ceiling must be the binding budget: {}",
+        review.summary
+    );
+    assert!(
+        !review.summary.contains("round budget exhausted"),
+        "rounds backstop must not cut an evidence-growing lane: {}",
+        review.summary
+    );
+    assert_eq!(review.findings.len(), 1, "findings survive the ceiling");
+    assert_eq!(
+        result.meta.tool_calls, 10,
+        "lane runs until tokens bind (10 x 100), not to the round backstop"
+    );
+    let lane_requests = correctness_lane_requests(&client);
+    assert!(
+        lane_requests.iter().any(|r| r.messages.iter().any(|m| {
+            m.content.as_deref().is_some_and(|c| {
+                c.contains("Evidence gathered so far") && c.contains("80% of your token budget")
+            })
+        })),
+        "scaffold nudge must be delivered on a token-bound lane"
     );
 }
 
@@ -736,6 +815,18 @@ async fn duplicate_tool_call_breaks_to_forced_final() {
     assert_eq!(
         result.meta.tool_calls, 3,
         "first serve plus two struck repeats execute"
+    );
+    // The first strike delivers the stall scaffold with the
+    // lane inventory before the break (CAD-66 §3).
+    let lane_requests = correctness_lane_requests(&client);
+    assert!(
+        lane_requests.iter().any(|r| r.messages.iter().any(|m| {
+            m.content.as_deref().is_some_and(|c| {
+                c.contains("Repeated tool calls produced no new evidence")
+                    && c.contains("files read: src/main.rs")
+            })
+        })),
+        "stall scaffold with inventory must be delivered after the first strike"
     );
 }
 
