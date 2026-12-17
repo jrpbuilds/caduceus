@@ -1290,3 +1290,88 @@ async fn l4_repair_send_skipped_when_first_send_crosses_cap() {
         "L5/F6: verifier spend alone crosses the pre-synth cap"
     );
 }
+
+#[tokio::test]
+async fn l3_sums_finder_spend_across_lanes() {
+    // L3 quantity pin: the finder countable sum aggregates
+    // the merged usage vec across all three lanes (400 each
+    // crosses a 1000 cap that no single lane reaches), so in
+    // production the gate goes off at ~cap/3 average per lane.
+    let root = tempdir("synth-l3-lanes");
+    let h = harness(&root).await;
+    let prep = prep_for(&h).await;
+    let client = StageClient::with_all_lanes(
+        vec![usage_response(FINDING_JSON, "fake-model", 400)],
+        vec![usage_response(r#"{"findings":[]}"#, "fake-model", 400)],
+        vec![usage_response(r#"{"findings":[]}"#, "fake-model", 400)],
+        vec![SynthStep::Respond(text_response("Never sent.", "synth-x"))],
+    );
+    let budgets = LoopBudgets {
+        max_tokens: 1000,
+        ..LoopBudgets::default()
+    };
+    let (result, _capture) = run_engine(&client, &prep, &h.tools, &inputs(&h.cfg, budgets))
+        .await
+        .expect("run publishes");
+    assert_eq!(
+        *client.verifier_calls.lock().expect("lock"),
+        0,
+        "cross-lane finder sum 1200 >= cap 1000 keeps the gate off"
+    );
+    assert!(!result.meta.gate_ran, "gate never entered");
+    assert!(
+        result
+            .meta
+            .degraded_reason
+            .as_deref()
+            .is_some_and(|note| note.contains("token_ceiling_pre_gate")),
+        "aggregate L3 labels the ceiling cause: {:?}",
+        result.meta.degraded_reason
+    );
+    assert_eq!(
+        client.synth_requests.lock().expect("lock").len(),
+        0,
+        "L5/F6: same aggregate crosses the pre-synth cap"
+    );
+}
+
+#[tokio::test]
+async fn l5_finder_plus_verifier_crossing_skips_synth() {
+    // L5 quantity pin: finder 600 + verifier 600 each sit
+    // below the 1000 cap, but the pre-synth countable sum
+    // (1200) crosses it — synth short-circuits F6 even though
+    // the gate ran clean.
+    let root = tempdir("synth-l5-cumulative");
+    let h = harness(&root).await;
+    let prep = prep_for(&h).await;
+    let verdict_json = r#"{"verdict":"confirmed","confidence":95,"rationale":"Confirmed by reread.","category_agrees":true}"#;
+    let client = StageClient::with_verifier(
+        vec![usage_response(FINDING_JSON, "fake-model", 600)],
+        vec![usage_response(verdict_json, "fake-verifier", 600)],
+        vec![SynthStep::Respond(text_response("Never sent.", "synth-x"))],
+    );
+    let budgets = LoopBudgets {
+        max_tokens: 1000,
+        ..LoopBudgets::default()
+    };
+    let (result, _capture) = run_engine(&client, &prep, &h.tools, &inputs(&h.cfg, budgets))
+        .await
+        .expect("run publishes");
+    assert_eq!(
+        *client.verifier_calls.lock().expect("lock"),
+        1,
+        "gate entered on finder spend alone below cap"
+    );
+    assert!(result.meta.gate_ran, "gate ran");
+    assert_eq!(
+        client.synth_requests.lock().expect("lock").len(),
+        0,
+        "L5 cumulative crossing short-circuits synth"
+    );
+    assert_eq!(result.meta.synth_model, None, "F6 stamps None");
+    let summary = &result.review.as_ref().expect("review").summary;
+    assert!(
+        summary.contains("Token ceiling reached (1200 reported tokens; cap 1000)."),
+        "ceiling line names the cumulative quantity: {summary}"
+    );
+}
