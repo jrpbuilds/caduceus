@@ -11,8 +11,10 @@ use caduceus::infra::error::CaduceusResult;
 use caduceus::llm::types::{ChatRequest, ChatResponse, ReasoningEffort, ResponseFormat, Role};
 use caduceus::repo::mirror::BareMirror;
 use caduceus::review::engine::prep::{build_prep, PrepBundle, PrepInputs};
-use caduceus::review::engine::tools::RepoTools;
-use caduceus::review::engine::verifier::{verify_cluster, verify_clusters, VerifierInputs};
+use caduceus::review::engine::tools::{RepoTools, SpanReadFailure};
+use caduceus::review::engine::verifier::{
+    verify_cluster, verify_clusters, SpanReadOutcome, VerifierInputs,
+};
 use caduceus::review::gate::{GateErrorClass, VerifierHalf};
 use caduceus::review::packs::CORE_PACK;
 use caduceus::review::{
@@ -1661,4 +1663,476 @@ async fn c22_sibling_isolation_and_accounting() {
         "second sibling model retained"
     );
     assert_eq!(client.captured().len(), 3, "three sends in total");
+}
+
+/// #541 pin 1 · Read: the cited-span fence carries the exact
+/// pre-change lines and the row records `Read`.
+#[tokio::test]
+async fn span_read_read_fence_and_field() {
+    let root = tempdir("verifier");
+    let h = harness(&root).await;
+    let prep = prep_for(&h).await;
+    let client = FakeClient::new(vec![valid_reply()]);
+    let finding = rep();
+    let result = verify_cluster(
+        &client,
+        "fake-model",
+        &finding,
+        &prep,
+        &h.tools,
+        &inputs(&h.cfg, None),
+    )
+    .await
+    .expect("verify_cluster succeeds on a valid reply");
+    assert_eq!(result.span_read, SpanReadOutcome::Read, "span read cleanly");
+    let user = user_text(&client.captured()[0]);
+    let blocks = fence_blocks(&user);
+    let headings: Vec<String> = blocks.iter().map(|(h, _)| h.clone()).collect();
+    assert_eq!(headings, expected_headings(), "section inventory unchanged");
+    let expected_body: String = (5..=26u32)
+        .map(|n| format!("    println!(\"line-{n}\");\n"))
+        .collect();
+    assert_eq!(
+        blocks[1].1, expected_body,
+        "span fence body byte-identical to the pre-change re-read"
+    );
+}
+
+/// #541 pin 2 · Empty: citing beyond EOF still emits the
+/// (empty) span fence; the row records `Empty`.
+#[tokio::test]
+async fn span_read_empty_beyond_eof() {
+    let root = tempdir("verifier");
+    let h = harness(&root).await;
+    let prep = prep_for(&h).await;
+    let client = FakeClient::new(vec![valid_reply()]);
+    let mut finding = rep();
+    finding.line = Some(100);
+    finding.line_end = Some(100);
+    let result = verify_cluster(
+        &client,
+        "fake-model",
+        &finding,
+        &prep,
+        &h.tools,
+        &inputs(&h.cfg, None),
+    )
+    .await
+    .expect("verify_cluster succeeds");
+    assert_eq!(
+        result.span_read,
+        SpanReadOutcome::Empty,
+        "beyond EOF is empty"
+    );
+    let user = user_text(&client.captured()[0]);
+    let blocks = fence_blocks(&user);
+    let span = blocks
+        .iter()
+        .find(|(heading, _)| heading.starts_with("cited span"))
+        .expect("empty span fence still present");
+    assert_eq!(span.0, "cited span ±10: src/main.rs:90-110");
+    assert!(span.1.trim().is_empty(), "empty body fence: {:?}", span.1);
+    assert_eq!(
+        blocks.last().expect("blocks").0,
+        "Claim to disprove",
+        "claim fence still last"
+    );
+}
+
+/// #541 pin 3 · Partial at the 512-line collection cap, plus
+/// the EOF-exactly-at-cap twin that must read `Read`. The
+/// production window is ±10 lines unless `line_end` inflates
+/// it (line 600, line_end 1110 => window 590..=1120); a
+/// nonzero `Partial` rate in production would signal such
+/// model-inflated windows, not cap pressure.
+#[tokio::test]
+async fn span_read_partial_at_cap_and_eof_at_cap_is_read() {
+    for (total_lines, expected) in [
+        (1200u32, SpanReadOutcome::Partial),
+        (1101, SpanReadOutcome::Read),
+    ] {
+        let root = tempdir("verifier");
+        let head: String = (1..=total_lines).map(|i| format!("L{i}\n")).collect();
+        let h = harness_with_head(&root, head).await;
+        let prep = prep_for(&h).await;
+        let client = FakeClient::new(vec![valid_reply()]);
+        let mut finding = rep();
+        finding.line = Some(600);
+        finding.line_end = Some(1110);
+        finding.evidence[0].snippet = "clean snippet".to_string();
+        let result = verify_cluster(
+            &client,
+            "fake-model",
+            &finding,
+            &prep,
+            &h.tools,
+            &inputs(&h.cfg, None),
+        )
+        .await
+        .expect("verify_cluster succeeds");
+        assert_eq!(
+            result.span_read, expected,
+            "total={total_lines} outcome classification"
+        );
+        let user = user_text(&client.captured()[0]);
+        let blocks = fence_blocks(&user);
+        let span = blocks
+            .iter()
+            .find(|(heading, _)| heading.starts_with("cited span"))
+            .expect("span fence present on Ok reads");
+        assert_eq!(span.0, "cited span ±10: src/main.rs:590-1120");
+        assert!(
+            span.1.contains("L1101\n"),
+            "start+511 (line 1101) present in span fence"
+        );
+        assert!(
+            !span.1.contains("L1102"),
+            "start+512 (line 1102) absent from span fence (collection cap)"
+        );
+    }
+}
+
+/// #541 pin 4 (non-secret legs) · Failed reads emit zero
+/// placeholder bytes: no span fence, no placeholder text,
+/// evidence and claim fences unchanged.
+#[tokio::test]
+async fn span_read_failed_legs_leave_no_placeholder() {
+    let root = tempdir("verifier");
+    let h = harness(&root).await;
+    let prep = prep_for(&h).await;
+    struct FailedCase {
+        path: &'static str,
+        line: u32,
+        line_end: u32,
+        failure: SpanReadFailure,
+        expected_headings: Vec<String>,
+    }
+    let cases = vec![
+        FailedCase {
+            path: "../outside.rs",
+            line: 15,
+            line_end: 16,
+            failure: SpanReadFailure::InvalidPath,
+            expected_headings: vec![
+                "src/main.rs:12-12".to_string(),
+                "Claim to disprove".to_string(),
+            ],
+        },
+        FailedCase {
+            path: "src/absent.rs",
+            line: 15,
+            line_end: 16,
+            failure: SpanReadFailure::BlobError,
+            expected_headings: vec![
+                "src/main.rs:12-12".to_string(),
+                "Claim to disprove".to_string(),
+            ],
+        },
+        FailedCase {
+            path: "src/main.rs",
+            line: 100,
+            line_end: 1,
+            failure: SpanReadFailure::InvalidRange,
+            expected_headings: vec![
+                "src/main.rs:12-12".to_string(),
+                "diff: src/main.rs".to_string(),
+                "Claim to disprove".to_string(),
+            ],
+        },
+    ];
+    for case in cases {
+        let client = FakeClient::new(vec![valid_reply()]);
+        let mut finding = rep();
+        finding.path = Some(case.path.to_string());
+        finding.line = Some(case.line);
+        finding.line_end = Some(case.line_end);
+        let result = verify_cluster(
+            &client,
+            "fake-model",
+            &finding,
+            &prep,
+            &h.tools,
+            &inputs(&h.cfg, None),
+        )
+        .await
+        .expect("verify_cluster succeeds despite failed span read");
+        assert_eq!(
+            result.span_read,
+            SpanReadOutcome::Failed(case.failure),
+            "leg classified by cause, never by message text"
+        );
+        let user = user_text(&client.captured()[0]);
+        let blocks = fence_blocks(&user);
+        let headings: Vec<String> = blocks.iter().map(|(h, _)| h.clone()).collect();
+        assert_eq!(
+            headings, case.expected_headings,
+            "span fence absent on failure; inventory otherwise unchanged"
+        );
+        for banned in [
+            "re-read unavailable",
+            "placeholder",
+            "span_read",
+            "cited span",
+        ] {
+            assert!(
+                !user.contains(banned),
+                "zero placeholder bytes on failure: {banned}"
+            );
+        }
+        assert!(
+            blocks[0].1.contains("stored snippet for the cited region"),
+            "evidence fence intact on failure"
+        );
+    }
+}
+
+/// Renamed-secret harness: `.env` renamed to a clean name, so
+/// reads of the clean name hit the renamed-from-secret deny.
+async fn harness_renamed_secret(root: &Path) -> Harness {
+    let work = root.join("work");
+    std::fs::create_dir_all(work.join("src")).expect("mkdir src");
+    run_command(
+        Command::new("git")
+            .current_dir(&work)
+            .args(["init", "-q", "-b", "main"]),
+    );
+    let env_body: String = (0..20)
+        .map(|i| format!("KEY_{i}=canaryvalue{i}\n"))
+        .collect();
+    std::fs::write(work.join(".env"), &env_body).expect("write env");
+    std::fs::write(work.join("src/main.rs"), "fn main() {}\n").expect("write main");
+    let base = commit_all(&work, "base");
+    run_command(
+        Command::new("git")
+            .current_dir(&work)
+            .args(["mv", ".env", "visible.txt"]),
+    );
+    let mut tweaked = env_body.clone();
+    tweaked.push_str("EXTRA=canaryvalue99\n");
+    std::fs::write(work.join("visible.txt"), &tweaked).expect("tweak renamed");
+    let head = commit_all(&work, "head");
+
+    let remote = root.join("remote.git");
+    run_command(Command::new("git").args([
+        "clone",
+        "--bare",
+        "-q",
+        &work.to_string_lossy(),
+        &remote.to_string_lossy(),
+    ]));
+    let mut cfg = Config::test_defaults(root);
+    cfg.repo_storage_root = root.join("repos");
+    cfg.git_timeout_seconds = 30;
+    let runner = GitRunner::new(&cfg);
+    let remote_url = format!("file://{}", remote.display());
+    let mirror = BareMirror::ensure(&runner, &cfg, "o", "r", &remote_url, "main")
+        .await
+        .expect("ensure mirror");
+    mirror.fetch_sha(&runner, &head).await.expect("fetch head");
+    let tools = RepoTools::new(mirror.clone(), runner.clone(), &base, &head)
+        .await
+        .expect("tools");
+    let target = ReviewTarget {
+        repository: RepositoryId {
+            owner: "o".to_string(),
+            repo: "r".to_string(),
+        },
+        pull_request: 7,
+        head_sha: head,
+        base_sha: base.clone(),
+        base_ref: "main".to_string(),
+        merge_base: base.clone(),
+    };
+    Harness {
+        cfg,
+        runner,
+        mirror,
+        tools,
+        target,
+    }
+}
+
+/// #541 pin 4 (secret leg) · A path renamed from a secret
+/// classifies `Failed(SecretDenied)` with the span fence
+/// absent and zero placeholder bytes.
+#[tokio::test]
+async fn span_read_secret_denied_renamed_source() {
+    let root = tempdir("verifier");
+    let h = harness_renamed_secret(&root).await;
+    let prep = prep_for(&h).await;
+    let client = FakeClient::new(vec![valid_reply()]);
+    let mut finding = rep();
+    finding.path = Some("visible.txt".to_string());
+    finding.line = Some(2);
+    finding.line_end = Some(2);
+    finding.evidence[0].path = "visible.txt".to_string();
+    let result = verify_cluster(
+        &client,
+        "fake-model",
+        &finding,
+        &prep,
+        &h.tools,
+        &inputs(&h.cfg, None),
+    )
+    .await
+    .expect("verify_cluster succeeds despite denied span read");
+    assert_eq!(
+        result.span_read,
+        SpanReadOutcome::Failed(SpanReadFailure::SecretDenied),
+        "renamed-secret leg classified SecretDenied"
+    );
+    let user = user_text(&client.captured()[0]);
+    let blocks = fence_blocks(&user);
+    assert!(
+        !blocks
+            .iter()
+            .any(|(heading, _)| heading.starts_with("cited span")),
+        "span fence absent on secret denial"
+    );
+    for banned in ["re-read unavailable", "placeholder", "span_read"] {
+        assert!(!user.contains(banned), "zero placeholder bytes: {banned}");
+    }
+    assert_eq!(
+        blocks.last().expect("blocks").0,
+        "Claim to disprove",
+        "claim fence still last"
+    );
+}
+
+/// #541 pin 5 · NotAttempted: pathless/line-less findings and
+/// the pre-assembly deadline row. (The static-exempt wiring
+/// row is pinned in capture_test; the D1 post-assembly
+/// deadline is the next test.)
+#[tokio::test]
+async fn span_read_not_attempted_pathless_and_preassembly_deadline() {
+    let root = tempdir("verifier");
+    let h = harness(&root).await;
+    let prep = prep_for(&h).await;
+
+    let pathless_cases: Vec<(Option<String>, Option<u32>, Option<u32>)> = vec![
+        (None, None, None),
+        (Some("src/main.rs".to_string()), None, None),
+        (None, Some(15), Some(16)),
+    ];
+    for (path, line, line_end) in pathless_cases {
+        let client = FakeClient::new(vec![valid_reply()]);
+        let mut finding = rep();
+        finding.path = path;
+        finding.line = line;
+        finding.line_end = line_end;
+        let result = verify_cluster(
+            &client,
+            "fake-model",
+            &finding,
+            &prep,
+            &h.tools,
+            &inputs(&h.cfg, None),
+        )
+        .await
+        .expect("verify_cluster succeeds");
+        assert_eq!(
+            result.span_read,
+            SpanReadOutcome::NotAttempted,
+            "no path/line means no read was attempted"
+        );
+        assert!(result.outcome.is_some(), "verification still proceeds");
+        let user = user_text(&client.captured()[0]);
+        assert!(
+            !user.contains("cited span"),
+            "no span fence when the read was never attempted"
+        );
+    }
+
+    let mut expired = inputs(&h.cfg, None);
+    expired.deadline = Some(std::time::Instant::now() - std::time::Duration::from_secs(1));
+    let client = FakeClient::new(vec![valid_reply()]);
+    let finding = rep();
+    let result = verify_cluster(&client, "fake-model", &finding, &prep, &h.tools, &expired)
+        .await
+        .expect("deadline rows, not errors");
+    assert_eq!(
+        result.span_read,
+        SpanReadOutcome::NotAttempted,
+        "pre-assembly deadline never attempts the read"
+    );
+    assert_eq!(
+        result.half,
+        VerifierHalf::Error(GateErrorClass::BudgetExhausted)
+    );
+    assert_eq!(result.attempts, 0);
+    assert_eq!(result.sends, 0);
+    assert!(client.captured().is_empty(), "request never sent");
+}
+
+/// #541 pin 5 (D1) · Deadline expiring after assembly attaches
+/// the computed outcome with attempts/sends still 0 and no
+/// send. Timing-based by necessity (the deadline is checked
+/// immediately before and after assembly, with the mirror
+/// read as the only await between): the 10 ms budget is
+/// consumed by the cold blob fetch over a 3000-line file,
+/// while the pre-assembly check runs microseconds after the
+/// deadline is set. Cause class if this ever flakes: timing.
+#[tokio::test]
+async fn span_read_d1_post_assembly_deadline_attaches_computed_outcome() {
+    let root = tempdir("verifier");
+    let head: String = (1..=3000u32).map(|i| format!("L{i}\n")).collect();
+    let h = harness_with_head(&root, head).await;
+    let prep = prep_for(&h).await;
+    let mut inputs = inputs(&h.cfg, None);
+    inputs.deadline = Some(std::time::Instant::now() + std::time::Duration::from_millis(10));
+    let client = FakeClient::new(vec![valid_reply()]);
+    let mut finding = rep();
+    finding.line = Some(600);
+    finding.line_end = Some(610);
+    let result = verify_cluster(&client, "fake-model", &finding, &prep, &h.tools, &inputs)
+        .await
+        .expect("deadline rows, not errors");
+    assert_eq!(
+        result.half,
+        VerifierHalf::Error(GateErrorClass::BudgetExhausted),
+        "post-assembly deadline rows budget-exhausted"
+    );
+    assert_eq!(
+        result.span_read,
+        SpanReadOutcome::Read,
+        "D1: computed assembly outcome attaches to the deadline row"
+    );
+    assert_eq!(result.attempts, 0, "no decode attempt before the deadline");
+    assert_eq!(result.sends, 0, "no send on the D1 row");
+    assert!(client.captured().is_empty(), "request never sent");
+}
+
+/// #541 pin 7 (verifier half) · Wire shape: externally
+/// tagged snake_case on both enums, exact strings.
+#[test]
+fn span_read_wire_shape_is_externally_tagged_snake_case() {
+    let cases: Vec<(SpanReadOutcome, &str)> = vec![
+        (SpanReadOutcome::Read, r#""read""#),
+        (SpanReadOutcome::Empty, r#""empty""#),
+        (SpanReadOutcome::Partial, r#""partial""#),
+        (SpanReadOutcome::NotAttempted, r#""not_attempted""#),
+        (
+            SpanReadOutcome::Failed(SpanReadFailure::InvalidPath),
+            r#"{"failed":"invalid_path"}"#,
+        ),
+        (
+            SpanReadOutcome::Failed(SpanReadFailure::SecretDenied),
+            r#"{"failed":"secret_denied"}"#,
+        ),
+        (
+            SpanReadOutcome::Failed(SpanReadFailure::InvalidRange),
+            r#"{"failed":"invalid_range"}"#,
+        ),
+        (
+            SpanReadOutcome::Failed(SpanReadFailure::BlobError),
+            r#"{"failed":"blob_error"}"#,
+        ),
+    ];
+    for (outcome, expected) in cases {
+        assert_eq!(
+            serde_json::to_string(&outcome).expect("serialize outcome"),
+            expected,
+            "wire shape for {outcome:?}"
+        );
+    }
 }

@@ -15,6 +15,7 @@
 //! Tool results are UNTRUSTED text: the loop wraps them labelled
 //! and fence-escaped on every round (see `loop`).
 
+use serde::Serialize;
 use serde_json::json;
 
 use crate::infra::error::{CaduceusError, CaduceusResult};
@@ -49,6 +50,45 @@ const MAX_HIT_TEXT_CHARS: usize = 300;
 pub struct ToolResult {
     pub text: String,
     pub truncated: bool,
+}
+
+/// Closed failure class for a classified span read (capture
+/// `span_read`): the leg that rejected the read, never message
+/// text. Unit variants only, so nothing but the tag can reach
+/// capture or a request.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SpanReadFailure {
+    InvalidPath,
+    SecretDenied,
+    InvalidRange,
+    BlobError,
+}
+
+/// Typed `read_lines` failure, classified by leg at the throw
+/// site. `BlobError` retains the underlying error for
+/// in-process diagnostics only: no log site consumes it (the
+/// decided policy is no log, so there is nothing to scrub),
+/// and capture carries only the closed `SpanReadFailure` tag.
+#[derive(Debug)]
+pub enum ReadLinesError {
+    InvalidPath,
+    SecretDenied,
+    InvalidRange,
+    BlobError(CaduceusError),
+}
+
+impl ReadLinesError {
+    /// The closed capture tag for this leg; the payload (if
+    /// any) stays behind at this layer.
+    pub fn span_read_failure(&self) -> SpanReadFailure {
+        match self {
+            Self::InvalidPath => SpanReadFailure::InvalidPath,
+            Self::SecretDenied => SpanReadFailure::SecretDenied,
+            Self::InvalidRange => SpanReadFailure::InvalidRange,
+            Self::BlobError(_) => SpanReadFailure::BlobError,
+        }
+    }
 }
 
 /// Single-entry path -> blob-bytes cache shared across clones.
@@ -311,21 +351,24 @@ impl RepoTools {
     /// `start..=end` (1-based, inclusive) of the blob at `path`,
     /// resolved through the tree listing by OID. Returns the
     /// slice plus the file's total line count; ranges past EOF
-    /// clamp to what exists.
+    /// clamp to what exists. Failures classify by leg into
+    /// `ReadLinesError`; the range leg drops its message text.
     pub async fn read_lines(
         &self,
         path: &str,
         start: u32,
         end: u32,
-    ) -> CaduceusResult<(Vec<String>, u32)> {
-        Self::validate_path(path)?;
-        self.deny_renamed_secret(path)?;
+    ) -> Result<(Vec<String>, u32), ReadLinesError> {
+        Self::validate_path(path).map_err(|_| ReadLinesError::InvalidPath)?;
+        self.deny_renamed_secret(path)
+            .map_err(|_| ReadLinesError::SecretDenied)?;
         if start == 0 || end < start {
-            return Err(CaduceusError::Other(format!(
-                "invalid line range {start}..={end}"
-            )));
+            return Err(ReadLinesError::InvalidRange);
         }
-        let bytes = self.blob_bytes(path).await?;
+        let bytes = self
+            .blob_bytes(path)
+            .await
+            .map_err(ReadLinesError::BlobError)?;
         // Stream lines over the byte slice (`str::lines` semantics:
         // LF, optional CR stripped, no trailing empty line) —
         // counting every line but allocating only the requested

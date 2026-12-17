@@ -92,6 +92,7 @@ fn no_verifier_row() -> verifier::VerifiedCluster {
         sends: 0,
         usage: Vec::new(),
         model_reported: None,
+        span_read: verifier::SpanReadOutcome::NotAttempted,
     }
 }
 
