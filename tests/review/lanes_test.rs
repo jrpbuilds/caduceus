@@ -2455,9 +2455,11 @@ fn p17_lane_failure_records_caps_class_and_scrub() {
 /// record stays at zero with the pinned reason while the
 /// capture carries the full lane-merged pool. Five marker
 /// files at the per-rule-per-file hit cap mint the 25
-/// static findings.
+/// static findings. (Caduceus auto-review gen-1 rename: this pin asserts
+/// the at-cap zero; count>0 serialisation is pinned by
+/// `r2_truncated_record_passthrough` in capture_test.rs.)
 #[tokio::test]
-async fn o6_lane_merged_overflow_records_truncation() {
+async fn o6_lane_merged_at_cap_records_zero_truncation() {
     let root = tempdir("lanes-o6-overflow");
     let mut main_content = String::from("fn main() {\n");
     for n in 2..=700 {
