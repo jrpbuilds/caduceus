@@ -780,17 +780,21 @@ pub async fn run_engine<C: ChatClient>(
     drop_histogram.sort_by(|a, b| a.0.cmp(&b.0));
 
     // Summary assembly (2.3 slice 4): accepted synth text
-    // ships with the daemon footer; every fallback publishes
-    // the template byte-identically (plus the ceiling
-    // provenance line when a launch check fired).
+    // ships with the daemon footer plus the full template
+    // provenance (B2); every fallback publishes the template
+    // byte-identically (plus the ceiling provenance line when
+    // a launch check fired).
     let summary = match &synth_stage.accepted_text {
-        Some(text) => {
-            let footer = synth::build_footer(prep, &findings, ceiling_line.as_deref());
-            synth::truncate_bytes(
-                &format!("{text}\n\n{footer}"),
-                crate::review::MAX_REVIEW_SUMMARY_BYTES,
-            )
-        }
+        Some(text) => synth::build_accepted_summary(
+            text,
+            prep,
+            &findings,
+            ceiling_line.as_deref(),
+            summary_degraded.as_deref(),
+            is_provisional(&meta, &findings),
+            &drop_histogram,
+            deduped.truncated.count,
+        ),
         None => {
             let template = synth::build_summary(
                 prep,
@@ -802,11 +806,15 @@ pub async fn run_engine<C: ChatClient>(
             );
             match &ceiling_line {
                 Some(line) if !template.ends_with(line) => {
-                    if template.ends_with('\n') {
+                    let appended = if template.ends_with('\n') {
                         format!("{template}{line}")
                     } else {
                         format!("{template}\n{line}")
-                    }
+                    };
+                    // Re-truncate after appending (L3): the
+                    // template alone can sit at the 64 KiB cap,
+                    // and an over-cap summary fails v3 validation.
+                    synth::truncate_bytes(&appended, crate::review::MAX_REVIEW_SUMMARY_BYTES)
                 }
                 _ => template,
             }

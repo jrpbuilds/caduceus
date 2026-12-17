@@ -146,6 +146,23 @@ pub fn build_summary(
     truncated_clusters: u32,
 ) -> String {
     let (blocking, warning, suggestion) = severity_counts(findings);
+    let mut out = summary_prefixes(degraded, provisional);
+    out.push_str(&format!(
+        "{} blocking, {} warning(s), {} suggestion(s) across {} reviewed file(s); {} skipped.\n",
+        blocking,
+        warning,
+        suggestion,
+        prep.changed_files.len(),
+        prep.skipped_files.len(),
+    ));
+    out.push_str(&summary_provenance(prep, drops, truncated_clusters));
+    truncate_bytes(&out, MAX_REVIEW_SUMMARY_BYTES)
+}
+
+/// Incomplete/provisional prefix lines shared by the template
+/// and accepted summaries (B2): provenance wording must not
+/// depend on which synthesis path produced the summary.
+fn summary_prefixes(degraded: Option<&str>, provisional: bool) -> String {
     let mut out = String::new();
     if let Some(note) = degraded {
         out.push_str(&format!("Incomplete review: {note}\n\n"));
@@ -155,14 +172,19 @@ pub fn build_summary(
             "Provisional: no verifier yet — findings are unverified (verifier gate off).\n\n",
         );
     }
-    out.push_str(&format!(
-        "{} blocking, {} warning(s), {} suggestion(s) across {} reviewed file(s); {} skipped.\n",
-        blocking,
-        warning,
-        suggestion,
-        prep.changed_files.len(),
-        prep.skipped_files.len(),
-    ));
+    out
+}
+
+/// Skipped-files / drop-histogram / truncated-clusters lines
+/// shared by the template and accepted summaries (B2). Each
+/// block leads with a blank line, matching the counts line's
+/// trailing newline in both compositions.
+fn summary_provenance(
+    prep: &PrepBundle,
+    drops: &[(String, u64)],
+    truncated_clusters: u32,
+) -> String {
+    let mut out = String::new();
     if !prep.skipped_files.is_empty() {
         out.push_str("\nSkipped files:\n");
         let manifest = prep.skip_manifest();
@@ -184,7 +206,7 @@ pub fn build_summary(
             "\n{truncated_clusters} deduped cluster(s) truncated at the dedupe cap.\n"
         ));
     }
-    truncate_bytes(&out, MAX_REVIEW_SUMMARY_BYTES)
+    out
 }
 
 /// The wire class for one lane failure (O-5 trio): terminal
@@ -515,10 +537,13 @@ pub async fn run_synth<C: ChatClient>(
 /// Daemon footer (2.3 slice 4): the counts line byte-exact in
 /// both modes, composed from counted facts — never parsed
 /// from synth text — plus the token-ceiling line only when a
-/// launch check fired with countable spend. Lane provenance
-/// lines ride the degraded aggregate at this base (order-5
-/// wire records are not landed here); the ceiling line is
-/// the one provenance line with a producer today.
+/// launch check fired with countable spend. The remaining
+/// provenance (degraded/provisional prefixes, skipped list,
+/// drop histogram, truncated clusters) is composed by
+/// [`build_accepted_summary`] from the same helpers the
+/// template uses, so acceptance never sheds provenance (B2).
+/// Lane provenance lines ride the degraded aggregate at this
+/// base (order-5 wire records are not landed here).
 pub fn build_footer(
     prep: &PrepBundle,
     findings: &[FindingV3],
@@ -535,6 +560,33 @@ pub fn build_footer(
         out.push_str(line);
     }
     out
+}
+
+/// Accepted-mode summary (B2): model text, then the same
+/// provenance the template carries — degraded/provisional
+/// prefixes above the daemon footer, skipped-list / drops /
+/// truncated lines below it — so an accepted summary never
+/// sheds incomplete/provisional wording or the drop and skip
+/// records. On a clean run (no prefixes, no provenance) this
+/// is exactly `{text}\n\n{footer}` as before.
+#[allow(clippy::too_many_arguments)]
+pub fn build_accepted_summary(
+    text: &str,
+    prep: &PrepBundle,
+    findings: &[FindingV3],
+    ceiling_line: Option<&str>,
+    degraded: Option<&str>,
+    provisional: bool,
+    drops: &[(String, u64)],
+    truncated_clusters: u32,
+) -> String {
+    let prefixes = summary_prefixes(degraded, provisional);
+    let footer = build_footer(prep, findings, ceiling_line);
+    let provenance = summary_provenance(prep, drops, truncated_clusters);
+    truncate_bytes(
+        &format!("{text}\n\n{prefixes}{footer}{provenance}"),
+        MAX_REVIEW_SUMMARY_BYTES,
+    )
 }
 
 /// Assemble native-run meta. `finder_model` is the model actually

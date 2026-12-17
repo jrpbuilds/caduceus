@@ -1090,3 +1090,119 @@ async fn deadline_gate_off_labels_pre_entry_deadline() {
         "F6: deadline expired before synth launch"
     );
 }
+
+#[tokio::test]
+async fn synth_accepted_carries_provisional_provenance_on_verifier_error() {
+    // B2 case 2: verifier decode failure -> VerifierError row
+    // -> provisional. The accepted summary must carry the
+    // provisional prefix, not read as a clean summary.
+    let root = tempdir("synth-b2-provisional");
+    let h = harness(&root).await;
+    let prep = prep_for(&h).await;
+    let client = StageClient::with_verifier(
+        vec![text_response(FINDING_JSON, "fake-model")],
+        vec![
+            text_response("not a verdict", "fake-verifier"),
+            text_response("still not a verdict", "fake-verifier"),
+        ],
+        vec![SynthStep::Respond(text_response(
+            "Summary despite verifier trouble.",
+            "synth-x",
+        ))],
+    );
+    let (result, _capture) = run_engine(
+        &client,
+        &prep,
+        &h.tools,
+        &inputs(&h.cfg, LoopBudgets::default()),
+    )
+    .await
+    .expect("run publishes");
+    assert!(result.meta.gate_ran, "gate entered");
+    let summary = &result.review.as_ref().expect("review").summary;
+    assert!(
+        summary.starts_with("Summary despite verifier trouble."),
+        "accepted text ships first: {summary}"
+    );
+    assert!(
+        summary.contains("Provisional: no verifier yet"),
+        "provisional provenance rides the accepted summary: {summary}"
+    );
+    assert!(
+        summary.contains(TEMPLATE_COUNTS.trim_end()),
+        "daemon counts line still ships: {summary}"
+    );
+}
+
+fn tool_call_response(id: &str, name: &str, arguments: &str) -> ChatResponse {
+    ChatResponse {
+        content: None,
+        raw_message: None,
+        tool_calls: vec![ToolCall {
+            id: id.to_string(),
+            name: name.to_string(),
+            arguments: arguments.to_string(),
+        }],
+        usage: None,
+        model: "fake-model".to_string(),
+        finish_reason: Some("tool_calls".to_string()),
+    }
+}
+
+#[tokio::test]
+async fn synth_accepted_carries_degraded_provenance_on_forced_final() {
+    // B2 case 1: tool-loop lane exhausts its single round,
+    // forced-final pass emits the finding with the outcome
+    // degraded. Gate runs clean and synth accepts — the
+    // accepted summary must carry the incomplete prefix.
+    let root = tempdir("synth-b2-degraded");
+    let h = harness(&root).await;
+    let prep = prep_for(&h).await;
+    let client = StageClient::new(
+        vec![
+            tool_call_response("c1", "read_file", r#"{"path":"src/main.rs"}"#),
+            text_response(FINDING_JSON, "fake-model"),
+        ],
+        vec![SynthStep::Respond(text_response(
+            "Wrapped up with findings.",
+            "synth-x",
+        ))],
+    );
+    let budgets = LoopBudgets {
+        max_rounds: 1,
+        ..LoopBudgets::default()
+    };
+    let mut inp = inputs(&h.cfg, budgets);
+    inp.use_tools = true;
+    let (result, _capture) = run_engine(&client, &prep, &h.tools, &inp)
+        .await
+        .expect("run publishes");
+    let review = result.review.as_ref().expect("review");
+    assert_eq!(review.findings.len(), 1, "forced-final finding publishes");
+    assert!(
+        result
+            .meta
+            .degraded_reason
+            .as_deref()
+            .is_some_and(|note| note.contains("round budget exhausted")),
+        "lane degraded note present: {:?}",
+        result.meta.degraded_reason
+    );
+    assert!(
+        review.summary.starts_with("Wrapped up with findings."),
+        "accepted text ships first: {}",
+        review.summary
+    );
+    assert!(
+        review
+            .summary
+            .contains("Incomplete review: incomplete review: round budget exhausted"),
+        "degraded provenance rides the accepted summary: {}",
+        review.summary
+    );
+    assert!(
+        review.summary.contains(TEMPLATE_COUNTS.trim_end()),
+        "daemon counts line still ships: {}",
+        review.summary
+    );
+}
