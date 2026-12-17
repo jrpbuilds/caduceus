@@ -20,6 +20,8 @@ mod crash_point;
 #[cfg(test)]
 mod doctor_report;
 #[cfg(test)]
+mod fake_llm;
+#[cfg(test)]
 mod git_daemon;
 #[cfg(test)]
 mod git_origin;
@@ -40,6 +42,9 @@ pub use crash_point::CrashPoint;
 #[cfg(test)]
 #[allow(unused_imports)]
 pub use doctor_report::{classify_doctor, DoctorVerdict};
+#[cfg(test)]
+#[allow(unused_imports)]
+pub use fake_llm::{FakeClient, FakeStep};
 #[cfg(test)]
 #[allow(unused_imports)]
 pub use git_daemon::{

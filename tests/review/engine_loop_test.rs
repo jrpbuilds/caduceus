@@ -18,7 +18,7 @@ use caduceus::worktree::GitRunner;
 mod fixtures;
 
 use fixtures::tempdir;
-use std::collections::VecDeque;
+use fixtures::FakeClient;
 use std::path::Path;
 use std::process::Command;
 use std::sync::Mutex;
@@ -66,15 +66,6 @@ fn commit_all(dir: &Path, message: &str) -> String {
     String::from_utf8_lossy(&output.stdout).trim().to_string()
 }
 
-#[derive(Debug, Default)]
-struct FakeClient {
-    correctness: Mutex<VecDeque<ChatResponse>>,
-    security: Mutex<VecDeque<ChatResponse>>,
-    performance: Mutex<VecDeque<ChatResponse>>,
-    verifier: Mutex<VecDeque<ChatResponse>>,
-    requests: Mutex<Vec<ChatRequest>>,
-}
-
 fn synth_empty_finder() -> ChatResponse {
     ChatResponse {
         content: Some("{\"findings\":[]}".to_string()),
@@ -83,68 +74,6 @@ fn synth_empty_finder() -> ChatResponse {
         usage: None,
         model: "fake-model".to_string(),
         finish_reason: Some("stop".to_string()),
-    }
-}
-
-impl FakeClient {
-    fn laned(
-        correctness: Vec<ChatResponse>,
-        security: Vec<ChatResponse>,
-        performance: Vec<ChatResponse>,
-        verifier: Vec<ChatResponse>,
-    ) -> Self {
-        Self {
-            correctness: Mutex::new(correctness.into()),
-            security: Mutex::new(security.into()),
-            performance: Mutex::new(performance.into()),
-            verifier: Mutex::new(verifier.into()),
-            requests: Mutex::new(Vec::new()),
-        }
-    }
-
-    fn lane_queue(&self, request: &ChatRequest) -> (&Mutex<VecDeque<ChatResponse>>, bool) {
-        let first = request
-            .messages
-            .first()
-            .and_then(|m| m.content.as_deref())
-            .unwrap_or("");
-        let focus = first
-            .split("## Lane focus")
-            .nth(1)
-            .unwrap_or("")
-            .split("\n\n## ")
-            .next()
-            .unwrap_or("");
-        if focus.contains("wrong behaviour, crashes") {
-            (&self.correctness, true)
-        } else if focus.contains("injection, auth bypass") {
-            (&self.security, true)
-        } else if focus.contains("unbounded work, resource leaks") {
-            (&self.performance, true)
-        } else {
-            (&self.verifier, false)
-        }
-    }
-}
-
-impl ChatClient for FakeClient {
-    fn complete(
-        &self,
-        request: ChatRequest,
-        _cancel: Option<tokio_util::sync::CancellationToken>,
-    ) -> std::pin::Pin<
-        Box<dyn std::future::Future<Output = CaduceusResult<ChatResponse>> + Send + '_>,
-    > {
-        let (queue, is_finder_lane) = self.lane_queue(&request);
-        self.requests.lock().expect("lock").push(request);
-        let response = queue.lock().expect("lock").pop_front().unwrap_or_else(|| {
-            if is_finder_lane {
-                synth_empty_finder()
-            } else {
-                panic!("FakeClient queue exhausted: test under-queued its responses");
-            }
-        });
-        Box::pin(async move { Ok(response) })
     }
 }
 

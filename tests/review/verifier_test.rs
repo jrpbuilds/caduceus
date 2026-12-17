@@ -8,7 +8,6 @@
 use caduceus::infra::config::Config;
 use caduceus::infra::error::CaduceusError;
 use caduceus::infra::error::CaduceusResult;
-use caduceus::llm::client::ChatClient;
 use caduceus::llm::types::{ChatRequest, ChatResponse, ReasoningEffort, ResponseFormat, Role};
 use caduceus::repo::mirror::BareMirror;
 use caduceus::review::engine::prep::{build_prep, PrepBundle, PrepInputs};
@@ -25,10 +24,9 @@ use caduceus::worktree::GitRunner;
 mod fixtures;
 
 use fixtures::tempdir;
-use std::collections::VecDeque;
+use fixtures::FakeClient;
 use std::path::Path;
 use std::process::Command;
-use std::sync::Mutex;
 
 fn run_command(cmd: &mut Command) {
     cmd.env_remove("GIT_CONFIG_GLOBAL")
@@ -68,46 +66,6 @@ fn commit_all(dir: &Path, message: &str) -> String {
         .output()
         .expect("rev-parse");
     String::from_utf8_lossy(&output.stdout).trim().to_string()
-}
-
-/// Scripted capturing client: records every request and
-/// replays the queued results in order.
-#[derive(Debug, Default)]
-struct FakeClient {
-    queue: Mutex<VecDeque<CaduceusResult<ChatResponse>>>,
-    requests: Mutex<Vec<ChatRequest>>,
-}
-
-impl FakeClient {
-    fn new(responses: Vec<CaduceusResult<ChatResponse>>) -> Self {
-        Self {
-            queue: Mutex::new(responses.into()),
-            requests: Mutex::new(Vec::new()),
-        }
-    }
-
-    fn captured(&self) -> Vec<ChatRequest> {
-        self.requests.lock().expect("lock").clone()
-    }
-}
-
-impl ChatClient for FakeClient {
-    fn complete(
-        &self,
-        request: ChatRequest,
-        _cancel: Option<tokio_util::sync::CancellationToken>,
-    ) -> std::pin::Pin<
-        Box<dyn std::future::Future<Output = CaduceusResult<ChatResponse>> + Send + '_>,
-    > {
-        self.requests.lock().expect("lock").push(request);
-        let response = self
-            .queue
-            .lock()
-            .expect("lock")
-            .pop_front()
-            .expect("FakeClient queue exhausted: test under-queued its responses");
-        Box::pin(async move { response })
-    }
 }
 
 fn json_response(body: &str) -> CaduceusResult<ChatResponse> {
