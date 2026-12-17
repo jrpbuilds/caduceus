@@ -207,14 +207,73 @@ fn countable_tokens(usage: &TokenUsage) -> u64 {
 /// Tool results kept verbatim at the tail of the resent
 /// history; older ones are truncated in place (#555 diet).
 const DIET_RETAIN_FULL: usize = 3;
-/// Byte cap for a truncated retained tool result.
+/// Byte cap for a dieted tool-result body, marker included.
 const DIET_TRUNCATE_TO: usize = 512;
+/// Upper bound on the rendered marker (`… {DIET_MARKER} {n}
+/// bytes omitted …]`, `n` up to 20 digits). The kept prefix
+/// budget is the cap minus this overhead, so a dieted body
+/// always fits the cap and a second pass no-ops by length
+/// alone — idempotency never reads the marker back.
+const DIET_MARKER_OVERHEAD: usize = 96;
 const DIET_MARKER: &str = "[... earlier tool result truncated for token budget";
+
+/// Wrapper `tool_result_message` emits for successful
+/// results: label, opening fence, body, closing fence. The
+/// body cannot contain a closing fence (`sanitise_fences`
+/// rewrites backtick runs of length ≥ 3), so stripping the
+/// suffix is unambiguous.
+const TOOL_RESULT_PREFIX: &str = "[untrusted tool result]\n```\n";
+const TOOL_RESULT_CLOSING: &str = "\n```";
+const TOOL_RESULT_TRUNCATED_NOTE: &str = "\n[result truncated by the tool]";
+
+/// Diet one retained tool message (#555, #556 A1): truncate
+/// INSIDE the fenced body and write the wrapper back closed,
+/// so everything after the tool result — nudges, the
+/// forced-final instruction — sits outside the untrusted
+/// body. The gate is size only: the marker is an output
+/// annotation, never an input signal, so a body that merely
+/// contains the marker text is still truncated. Non-fenced
+/// messages (tool errors) diet as plain text.
+fn diet_one_tool_message(content: &str) -> String {
+    let (head, body, tail) = match content.strip_prefix(TOOL_RESULT_PREFIX) {
+        Some(rest) => {
+            let (rest, note) = match rest.strip_suffix(TOOL_RESULT_TRUNCATED_NOTE) {
+                Some(r) => (r, TOOL_RESULT_TRUNCATED_NOTE),
+                None => (rest, ""),
+            };
+            match rest.strip_suffix(TOOL_RESULT_CLOSING) {
+                Some(b) => (
+                    TOOL_RESULT_PREFIX,
+                    b,
+                    format!("{TOOL_RESULT_CLOSING}{note}"),
+                ),
+                // Not the shape `tool_result_message` emits
+                // (unreachable while `sanitise_fences` holds);
+                // diet the whole content as plain text.
+                None => ("", content, String::new()),
+            }
+        }
+        None => ("", content, String::new()),
+    };
+    if body.len() <= DIET_TRUNCATE_TO {
+        return content.to_string();
+    }
+    let budget = DIET_TRUNCATE_TO.saturating_sub(DIET_MARKER_OVERHEAD);
+    let mut end = budget.min(body.len());
+    while !body.is_char_boundary(end) {
+        end -= 1;
+    }
+    let omitted = body.len() - end;
+    format!(
+        "{head}{}… {DIET_MARKER} {omitted} bytes omitted …]{tail}",
+        &body[..end]
+    )
+}
 
 /// History diet (#555): truncate older retained tool results
 /// in place so resent prompt growth per round plateaus
-/// instead of compounding. Idempotent (marker-checked); the
-/// most recent `DIET_RETAIN_FULL` tool results stay verbatim.
+/// instead of compounding; the most recent
+/// `DIET_RETAIN_FULL` tool results stay verbatim.
 fn diet_history(messages: &mut [ChatMessage]) {
     let tool_idx: Vec<usize> = messages
         .iter()
@@ -224,21 +283,9 @@ fn diet_history(messages: &mut [ChatMessage]) {
         .collect();
     let keep_from = tool_idx.len().saturating_sub(DIET_RETAIN_FULL);
     for &i in &tool_idx[..keep_from] {
-        let Some(content) = messages[i].content.as_deref() else {
-            continue;
-        };
-        if content.len() <= DIET_TRUNCATE_TO || content.contains(DIET_MARKER) {
-            continue;
+        if let Some(content) = messages[i].content.as_deref() {
+            messages[i].content = Some(diet_one_tool_message(content));
         }
-        let mut end = DIET_TRUNCATE_TO.min(content.len());
-        while !content.is_char_boundary(end) {
-            end -= 1;
-        }
-        let omitted = content.len() - end;
-        messages[i].content = Some(format!(
-            "{}… {DIET_MARKER} {omitted} bytes omitted …]",
-            &content[..end]
-        ));
     }
 }
 

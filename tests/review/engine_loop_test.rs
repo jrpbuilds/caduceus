@@ -250,6 +250,12 @@ async fn harness(root: &Path) -> Harness {
 /// (unchanged between base and head, so they never appear in
 /// `changed_files`) for the history-diet growth pin (#555).
 async fn harness_with_big_files(root: &Path) -> Harness {
+    harness_with_big_files_inner(root, false).await
+}
+
+/// `marker_first_file`: `src/big0.txt` opens with the diet
+/// marker text itself, for the marker-bypass pin (#556 A1).
+async fn harness_with_big_files_inner(root: &Path, marker_first_file: bool) -> Harness {
     let work = root.join("work");
     std::fs::create_dir_all(work.join("src")).expect("mkdir src");
     run_command(
@@ -260,6 +266,9 @@ async fn harness_with_big_files(root: &Path) -> Harness {
     std::fs::write(work.join("src/main.rs"), "fn main() {}\n").expect("write base");
     for n in 0..6 {
         let mut body = String::new();
+        if n == 0 && marker_first_file {
+            body.push_str("[... earlier tool result truncated for token budget\n");
+        }
         for i in 0..1200 {
             body.push_str(&format!("line {i} of big file {n} with padding text\n"));
         }
@@ -1181,6 +1190,171 @@ async fn history_diet_plateaus_prompt_growth() {
                 .is_some_and(|c| c.contains("truncated for token budget"))
         }),
         "truncation marker must reach the model"
+    );
+}
+
+#[tokio::test]
+async fn diet_restores_closing_fence_before_forced_final() {
+    // #556 A1 fence split: the diet truncates inside the
+    // fenced body and writes the wrapper back closed, so the
+    // forced-final instruction that follows the tool results
+    // sits OUTSIDE the untrusted body on the wire.
+    let root = tempdir("loop-diet-fence");
+    let h = harness_with_big_files(&root).await;
+    let prep = prep_for(&h).await;
+    let queue: Vec<ChatResponse> = (0..6)
+        .map(|i| {
+            tool_response(
+                &format!("c{i}"),
+                "read_file",
+                &format!("{{\"path\":\"src/big{i}.txt\"}}"),
+            )
+        })
+        .chain(std::iter::once(json_response(FINDING_JSON)))
+        .collect();
+    let client = FakeClient::laned(queue, vec![], vec![], vec![verifier_confirmed()]);
+    // Six tool rounds exhaust the budget; the findings then
+    // come from the B9 forced-final call (tool_choice none).
+    let budgets = LoopBudgets {
+        max_rounds: 6,
+        ..LoopBudgets::default()
+    };
+    let (result, _capture) = run_engine(&client, &prep, &h.tools, &inputs(&h.cfg, budgets))
+        .await
+        .expect("dieted loop completes via forced final");
+    let review = result.review.expect("review");
+    assert_eq!(review.findings.len(), 1, "finding survives forced final");
+
+    let requests = client.requests.lock().expect("lock");
+    let final_req = requests
+        .iter()
+        .find(|r| r.tool_choice.as_deref() == Some("none"))
+        .expect("forced-final request must exist");
+    let dieted = final_req
+        .messages
+        .iter()
+        .filter_map(|m| m.content.as_deref())
+        .find(|c| c.contains("bytes omitted"))
+        .expect("a dieted tool result must reach the forced-final request");
+    // The closing fence is restored after the marker, inside
+    // the same message — the old whole-message cut left the
+    // fence open for every retained result over the cap.
+    let marker_at = dieted.find("bytes omitted").expect("marker position");
+    let fence_at = dieted[marker_at..]
+        .find("\n```")
+        .map(|i| i + marker_at)
+        .expect("closing fence must follow the diet marker");
+    assert!(fence_at > marker_at, "fence closes after the marker text");
+    // Only the tool's own truncated note may follow the
+    // closing fence (read_file caps these big files).
+    let after_fence = &dieted[fence_at + "\n```".len()..];
+    assert!(
+        after_fence.is_empty() || after_fence == "\n[result truncated by the tool]",
+        "only the tool truncated note may follow the closing fence"
+    );
+    // The forced-final instruction begins only after the whole
+    // dieted message (closing fence included) on the wire.
+    let joined = final_req
+        .messages
+        .iter()
+        .filter_map(|m| m.content.as_deref())
+        .collect::<Vec<_>>()
+        .join("\n");
+    let dieted_at = joined.find(dieted).expect("dieted message on the wire");
+    let forced_at = joined
+        .find("Tool budget exhausted. Emit your findings now")
+        .expect("forced-final instruction on the wire");
+    assert!(
+        forced_at > dieted_at + dieted.len(),
+        "forced-final instruction must sit outside the dieted tool body"
+    );
+}
+
+#[tokio::test]
+async fn diet_truncates_body_containing_marker_text() {
+    // #556 A1 marker bypass: a tool body that itself contains
+    // the diet-marker prefix must still be truncated once it
+    // falls out of the newest-3 retain window — the marker is
+    // an output annotation only, never an input signal.
+    let root = tempdir("loop-diet-marker");
+    let h = harness_with_big_files_inner(&root, true).await;
+    let prep = prep_for(&h).await;
+    let queue: Vec<ChatResponse> = (0..4)
+        .map(|i| {
+            tool_response(
+                &format!("c{i}"),
+                "read_file",
+                &format!("{{\"path\":\"src/big{i}.txt\"}}"),
+            )
+        })
+        .chain(std::iter::once(json_response(FINDING_JSON)))
+        .collect();
+    let client = FakeClient::laned(queue, vec![], vec![], vec![verifier_confirmed()]);
+    let budgets = LoopBudgets {
+        max_rounds: 16,
+        ..LoopBudgets::default()
+    };
+    let (result, _capture) = run_engine(&client, &prep, &h.tools, &inputs(&h.cfg, budgets))
+        .await
+        .expect("dieted loop completes");
+    let review = result.review.expect("review");
+    assert_eq!(review.findings.len(), 1, "finding survives the diet");
+
+    let requests = client.requests.lock().expect("lock");
+    let lane_requests: Vec<&ChatRequest> = requests
+        .iter()
+        .filter(|r| {
+            r.tool_choice.as_deref() == Some("auto")
+                && r.messages
+                    .first()
+                    .and_then(|m| m.content.as_deref())
+                    .is_some_and(|c| {
+                        c.split("## Lane focus")
+                            .nth(1)
+                            .unwrap_or("")
+                            .split("\n\n## ")
+                            .next()
+                            .unwrap_or("")
+                            .contains("wrong behaviour, crashes")
+                    })
+        })
+        .collect();
+    assert_eq!(
+        lane_requests.len(),
+        5,
+        "four tool rounds plus the findings round"
+    );
+    // In the findings round the marker-bearing big0 result has
+    // fallen out of the retain window: it must arrive dieted
+    // (small, diet marker present from the diet itself, fence
+    // closed) even though its own text contains the marker.
+    let findings_round = lane_requests[4];
+    let big0 = findings_round
+        .messages
+        .iter()
+        .filter_map(|m| m.content.as_deref())
+        .find(|c| c.contains("line 0 of big file 0"))
+        .expect("big0 tool result must still be in history");
+    assert!(
+        big0.len() < 1024,
+        "marker-bearing body must still be truncated (was {} bytes)",
+        big0.len()
+    );
+    assert!(
+        big0.contains("bytes omitted"),
+        "diet output marker must annotate the truncated body"
+    );
+    // Closing fence restored after the diet marker; only the
+    // tool's own truncated note may follow it.
+    let marker_at = big0.find("bytes omitted").expect("diet marker position");
+    let fence_at = big0[marker_at..]
+        .find("\n```")
+        .map(|i| i + marker_at)
+        .expect("closing fence must follow the diet marker");
+    let after_fence = &big0[fence_at + "\n```".len()..];
+    assert!(
+        after_fence.is_empty() || after_fence == "\n[result truncated by the tool]",
+        "only the tool truncated note may follow the closing fence"
     );
 }
 
