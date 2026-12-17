@@ -2000,6 +2000,40 @@ fn o6_no_publish_rendering_never_shows_record_content() {
     );
 }
 
+/// Caduceus auto-review gen-1 follow-up: the lane-failure echo rides the
+/// same egress-secret scrub as every other free-text field —
+/// a message embedding the configured secret never lands in
+/// the persisted record.
+#[test]
+fn o6_lane_failure_message_scrubs_configured_secret() {
+    const SECRET: &str = "sk-secret-echo-marker-1111";
+    let lane_failures = vec![caduceus::review::LaneFailureRecord {
+        lane: "security".to_string(),
+        class: "infrastructure".to_string(),
+        message: format!("provider refused key {SECRET} at gateway"),
+    }];
+    let truncated = no_truncation();
+    let record = assemble_partial_capture(PartialCaptureAssembly {
+        run_id: ulid::Ulid::generate().to_string(),
+        started_at: None,
+        finished_at: None,
+        lane_usage: &[],
+        lane_skips: &[],
+        lane_failures: &lane_failures,
+        finder_drops: &[],
+        truncated: &truncated,
+        suspect_decode_failures: 0,
+        secret: Some(SECRET),
+    });
+    assert_eq!(record.lane_failures.len(), 1, "echo row survives scrub");
+    assert!(
+        !record.lane_failures[0].message.contains(SECRET),
+        "configured secret scrubbed from the echoed message"
+    );
+    assert_eq!(record.lane_failures[0].lane, "security");
+    assert_eq!(record.lane_failures[0].class, "infrastructure");
+}
+
 /// O6 · Partial records persist through the same fail-soft
 /// store, and a future-schema directory refuses them too.
 #[test]

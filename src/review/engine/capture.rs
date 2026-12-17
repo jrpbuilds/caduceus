@@ -458,7 +458,14 @@ pub fn assemble_capture(input: CaptureAssembly<'_>) -> CaptureRecord {
         dropped,
         finder_drops,
         finder_lane_usage_responses: input.lane_usage.to_vec(),
-        lane_failures: input.lane_failures.to_vec(),
+        lane_failures: input
+            .lane_failures
+            .iter()
+            .map(|record| LaneFailureRecord {
+                message: scrub_blob_field_capped(&record.message, secret, 80),
+                ..record.clone()
+            })
+            .collect(),
         lane_skips: input.lane_skips.to_vec(),
     }
 }
@@ -534,7 +541,14 @@ pub fn assemble_partial_capture(input: PartialCaptureAssembly<'_>) -> CaptureRec
         dropped: Vec::new(),
         finder_drops,
         finder_lane_usage_responses: input.lane_usage.to_vec(),
-        lane_failures: input.lane_failures.to_vec(),
+        lane_failures: input
+            .lane_failures
+            .iter()
+            .map(|record| LaneFailureRecord {
+                message: scrub_blob_field_capped(&record.message, input.secret, 80),
+                ..record.clone()
+            })
+            .collect(),
         lane_skips: input.lane_skips.to_vec(),
     }
 }
