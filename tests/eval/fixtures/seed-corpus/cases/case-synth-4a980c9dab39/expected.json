@@ -1,0 +1,1 @@
+{"expected_no_findings":false,"findings":[{"category":"correctness","legacy":false,"line":31,"path":"src/report.rs","severity":"blocking","source":"hand","symbol":"recent"}],"label_version":1}

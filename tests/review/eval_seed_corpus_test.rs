@@ -10,9 +10,8 @@
 //! out of the repo. Canonical rules mirror freeze spec §3
 //! (sorted keys, compact, UTF-8, floats refused, cases sorted
 //! by `case_id`, one trailing newline) — duplicated here as a
-//! small standalone reader until this branch rebases onto the
-//! Slice A harness core, at which point the harness helpers
-//! are the single home for these rules.
+//! small standalone reader; the Slice A harness core carries
+//! its own copies and dedupe is deferred.
 
 use caduceus::review::packs::RUBRIC_VERSION;
 use serde_json::Value;
@@ -114,9 +113,9 @@ fn seed_cases_bytes_match_file_and_golden_hash() {
     );
     assert_eq!(
         sha256_hex(&on_disk),
-        "3a248cfe5c9ae8dc674d9a7bfe4a231ed8f3f847dcf29bac9cbb6f8ad63fdb4e"
+        "18885ba1a2804d4ff3ad3d09e98e0e0640b320a2e997cf10fd8a47656891fb22"
     );
-    assert_eq!(&sha256_hex(&on_disk)[..8], "3a248cfe");
+    assert_eq!(&sha256_hex(&on_disk)[..8], "18885ba1");
 }
 
 #[test]
@@ -390,5 +389,102 @@ fn seed_denylist_and_synthetic_specs_recorded() {
         let rel = spec["path"].as_str().expect("spec path");
         assert!(corpus_root().join(rel).is_dir(), "spec path exists {rel}");
         assert_eq!(spec["sha256"].as_str().expect("spec sha").len(), 64);
+    }
+}
+
+#[test]
+fn seed_prep_bundles_load_and_payload_bytes_bind_labels() {
+    use caduceus::review::engine::prep::PrepBundle;
+
+    let meta_all = read_json("corpus-meta.json");
+    let specs = meta_all["synthetic_specs"]
+        .as_array()
+        .expect("synthetic_specs");
+    let spec_sha: BTreeMap<String, String> = specs
+        .iter()
+        .map(|s| {
+            (
+                s["path"].as_str().expect("spec path").to_string(),
+                s["sha256"].as_str().expect("spec sha").to_string(),
+            )
+        })
+        .collect();
+    for case in cases_index() {
+        let id = case["case_id"].as_str().expect("case_id");
+        let prep = read_json(&format!("cases/{id}/prep.json"));
+        // Strict-loader acceptance: every payload deserializes into the
+        // live PrepBundle shape (deny_unknown_fields, RepositoryId).
+        let bundle: PrepBundle =
+            serde_json::from_value(prep.clone()).expect("strict loader accepts prep");
+        assert_eq!(bundle.target.repository.owner, "synthetic-golden-seed");
+        assert_eq!(bundle.target.repository.repo, "seed-corpus");
+        let changed = prep["changed_files"].as_array().expect("changed_files");
+        // diff_hash8 recomputed from payload bytes, never trusted stored.
+        let mut concat = String::new();
+        for file in changed {
+            concat.push_str(file["diff"].as_str().expect("diff"));
+        }
+        let recomputed8 = sha256_hex(concat.as_bytes())[..8].to_string();
+        assert_eq!(
+            case["diff_hash8"].as_str(),
+            Some(recomputed8.as_str()),
+            "diff_hash8 binds payload bytes {id}"
+        );
+        // Spec sha recomputed over the core carrying the recomputed hash.
+        let meta = read_json(&format!("cases/{id}/meta.json"));
+        assert_eq!(
+            meta["diff_hash8"].as_str(),
+            Some(recomputed8.as_str()),
+            "meta diff_hash8 binds payload bytes {id}"
+        );
+        let files: Vec<Value> = changed.iter().map(|f| f["path"].clone()).collect();
+        let core = serde_json::json!({
+            "shape_id": meta["shape_id"],
+            "stratum": meta["stratum"],
+            "title": prep["pr_title"],
+            "diff_hash8": recomputed8,
+            "files": files,
+        });
+        let mut bytes = canonical_bytes(&core);
+        bytes.push(b'\n');
+        assert_eq!(
+            spec_sha.get(&format!("cases/{id}")).map(String::as_str),
+            Some(sha256_hex(&bytes).as_str()),
+            "synthetic_specs sha binds {id}"
+        );
+        // Labels bind to payload bytes: path in prep, line an added
+        // line of that file's diff, symbol present in its post-image.
+        let expected = read_json(&format!("cases/{id}/expected.json"));
+        for finding in expected["findings"].as_array().expect("findings") {
+            let path = finding["path"].as_str().expect("finding path");
+            let line = finding["line"].as_u64().expect("finding line");
+            let file = changed
+                .iter()
+                .find(|f| f["path"].as_str() == Some(path))
+                .unwrap_or_else(|| panic!("finding path {path} in prep {id}"));
+            let added: BTreeSet<u64> = file["added_lines"]
+                .as_array()
+                .expect("added_lines")
+                .iter()
+                .map(|a| a["line"].as_u64().expect("added line"))
+                .collect();
+            assert!(
+                added.contains(&line),
+                "finding line {line} is an added line in {id} {path}"
+            );
+            if let Some(symbol) = finding["symbol"].as_str() {
+                let diff = file["diff"].as_str().expect("diff");
+                let post = diff
+                    .lines()
+                    .filter(|l| (l.starts_with('+') && !l.starts_with("+++")) || l.starts_with(' '))
+                    .map(|l| &l[1..])
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                assert!(
+                    post.contains(symbol),
+                    "symbol {symbol} in post-image of {id} {path}"
+                );
+            }
+        }
     }
 }

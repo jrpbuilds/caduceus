@@ -1,1 +1,0 @@
-{"expected_no_findings":false,"findings":[{"category":"performance","legacy":false,"line":46,"path":"src/fetch.rs","severity":"warning","source":"hand","symbol":"read_chunks"}],"label_version":1}

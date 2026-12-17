@@ -1,1 +1,0 @@
-{"expected_no_findings":false,"findings":[{"category":"security","legacy":false,"line":20,"path":"src/handler.rs","severity":"warning","source":"hand","symbol":"update_notes"}],"label_version":1}

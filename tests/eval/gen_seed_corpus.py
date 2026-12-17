@@ -40,7 +40,26 @@ def finding(category, path, line, severity, symbol=None):
 
 def diff_text(path, body_lines, status="M"):
     # body_lines: list of diff lines (context/+/-) starting with hunk header.
-    return "\n".join(body_lines) + "\n"
+    # Emits daemon-faithful unified diff: git header, ---/+++ lines, and a
+    # hunk header whose counts are recomputed from the body (the spec's
+    # header supplies only the start lines).
+    header = body_lines[0]
+    assert header.startswith("@@"), header
+    parts = header.split()
+    old_start = parts[1].lstrip("-").split(",")[0]
+    new_start = parts[2].lstrip("+").split(",")[0]
+    old_n = sum(1 for l in body_lines[1:] if not l.startswith("+"))
+    new_n = sum(1 for l in body_lines[1:] if not l.startswith("-"))
+    added_file = old_start == "0" and old_n == 0
+    old_label = "/dev/null" if added_file else f"a/{path}"
+    lines = [f"diff --git a/{path} b/{path}"]
+    if added_file:
+        lines.append("new file mode 100644")
+    lines.append(f"--- {old_label}")
+    lines.append(f"+++ b/{path}")
+    lines.append(f"@@ -{old_start},{old_n} +{new_start},{new_n} @@")
+    lines += body_lines[1:]
+    return "\n".join(lines) + "\n"
 
 
 def added_lines(diff: str):
@@ -81,7 +100,7 @@ SPECS = [
             "+",
             "+pub const EXAMPLE_TOKEN: &str = \"EXAMPLE_NOT_A_SECRET\";",
         ]))],
-        "findings": [finding("security", "src/config.rs", 5, "blocking", "EXAMPLE_TOKEN")],
+        "findings": [finding("security", "src/config.rs", 6, "blocking", "EXAMPLE_TOKEN")],
         "expected_no_findings": False,
     },
     {
@@ -97,7 +116,7 @@ SPECS = [
             "     Ok(text)",
             " }",
         ]))],
-        "findings": [finding("security", "src/fetch.rs", 10, "blocking", "load_document")],
+        "findings": [finding("security", "src/fetch.rs", 9, "blocking", "load_document")],
         "expected_no_findings": False,
     },
     {
@@ -127,7 +146,7 @@ SPECS = [
             " ",
             " pub fn update_title(state: &State, id: u64, title: &str) -> Result<()> {",
         ]))],
-        "findings": [finding("security", "src/handler.rs", 20, "warning", "update_notes")],
+        "findings": [finding("security", "src/handler.rs", 21, "warning", "update_notes")],
         "expected_no_findings": False,
     },
     {
@@ -142,7 +161,7 @@ SPECS = [
             "+    digest[..8].to_string()",
             " }",
         ]))],
-        "findings": [finding("security", "src/model.rs", 14, "warning", "session_token")],
+        "findings": [finding("security", "src/model.rs", 13, "warning", "session_token")],
         "expected_no_findings": False,
     },
     {
@@ -172,7 +191,7 @@ SPECS = [
             "+    rows[rows.len() - 7..].to_vec()",
             " }",
         ]))],
-        "findings": [finding("correctness", "src/report.rs", 32, "blocking", "recent")],
+        "findings": [finding("correctness", "src/report.rs", 31, "blocking", "recent")],
         "expected_no_findings": False,
     },
     {
@@ -229,12 +248,12 @@ SPECS = [
         "shape_id": "SYN-DEP-1", "stratum": "deps",
         "title": "deps: bump serde_json to 1.0.140",
         "body": "Minor dependency bump; no API changes in this release.",
-        "files": [("Cargo.toml", "M", diff_text("Cargo.toml", [
+        "files": [("Cargo.lock", "M", diff_text("Cargo.lock", [
             "@@ -14,3 +14,3 @@",
-            " [dependencies]",
-            "-serde_json = \"1.0.139\"",
-            "+serde_json = \"1.0.140\"",
-            " serde = \"1\"",
+            " name = \"serde_json\"",
+            "-version = \"1.0.139\"",
+            "+version = \"1.0.140\"",
+            " dependencies = [",
         ]))],
         "findings": [],
         "expected_no_findings": True,
@@ -259,19 +278,19 @@ SPECS = [
                 " }",
             ])),
         ],
-        "findings": [finding("correctness", "src/parse.rs", 11, "warning", "compile")],
+        "findings": [finding("correctness", "src/parse.rs", 10, "warning", "compile")],
         "expected_no_findings": False,
     },
     {
         "shape_id": "SYN-DEP-3", "stratum": "deps",
         "title": "deps: bump walkdir to 3.1",
         "body": "Patch dependency bump with no call-site changes.",
-        "files": [("Cargo.toml", "M", diff_text("Cargo.toml", [
+        "files": [("Cargo.lock", "M", diff_text("Cargo.lock", [
             "@@ -20,3 +20,3 @@",
-            " [dependencies]",
-            "-walkdir = \"3.0\"",
-            "+walkdir = \"3.1\"",
-            " regex = \"1\"",
+            " name = \"walkdir\"",
+            "-version = \"3.0\"",
+            "+version = \"3.1\"",
+            " dependencies = [",
         ]))],
         "findings": [],
         "expected_no_findings": True,
@@ -351,7 +370,7 @@ SPECS = [
             "+        return fresh;",
             "     }",
         ]))],
-        "findings": [finding("correctness", "src/cache.rs", 24, "warning", "get")],
+        "findings": [finding("correctness", "src/cache.rs", 23, "warning", "load")],
         "expected_no_findings": False,
     },
     {
@@ -366,7 +385,7 @@ SPECS = [
             "+            skip_comma(input);",
             "         }",
         ]))],
-        "findings": [finding("correctness", "src/parse.rs", 33, "warning", "parse_list")],
+        "findings": [finding("correctness", "src/parse.rs", 33, "warning", "skip_comma")],
         "expected_no_findings": False,
     },
     {
@@ -380,7 +399,7 @@ SPECS = [
             "+        let number = index + 1;",
             "         out.push_str(&format!(\"{number}. {}\", section.title));",
         ]))],
-        "findings": [finding("correctness", "src/render.rs", 41, "warning", "render_sections")],
+        "findings": [finding("correctness", "src/render.rs", 41, "warning", "number")],
         "expected_no_findings": False,
     },
     {
@@ -394,7 +413,7 @@ SPECS = [
             "+    self.rows.iter().cloned().collect()",
             " }",
         ]))],
-        "findings": [finding("correctness", "src/store.rs", 10, "blocking", "all_rows")],
+        "findings": [finding("correctness", "src/store.rs", 9, "blocking", "all_rows")],
         "expected_no_findings": False,
     },
     {
@@ -409,7 +428,7 @@ SPECS = [
             "+        Err(e) => Err(e),",
             "     }",
         ]))],
-        "findings": [finding("correctness", "src/fetch.rs", 27, "warning", "fetch_doc")],
+        "findings": [finding("correctness", "src/fetch.rs", 26, "warning", "connect")],
         "expected_no_findings": False,
     },
     {
@@ -423,7 +442,7 @@ SPECS = [
             "+    (part / total * 100.0).clamp(0.0, 100.0)",
             " }",
         ]))],
-        "findings": [finding("correctness", "src/util.rs", 7, "warning", "percent")],
+        "findings": [finding("correctness", "src/util.rs", 6, "warning", "percent")],
         "expected_no_findings": False,
     },
     # --- feat fillers (to stratum minimum 8) ---
@@ -431,14 +450,14 @@ SPECS = [
         "shape_id": "SYN-FEAT-3", "stratum": "feat",
         "title": "report: add a weekly summary section",
         "body": "Adds a weekly summary to the report output.",
-        "files": [("src/report.rs", "M", diff_text("src/report.rs", [
-            "@@ -50,3 +50,7 @@",
+        "files": [("src/report.rs", "A", diff_text("src/report.rs", [
+            "@@ -0,0 +1,4 @@",
             "+pub fn weekly_summary(rows: &[Row]) -> String {",
             "+    let total: i64 = rows.iter().map(|r| r.amount).sum();",
             "+    format!(\"week total: {total}\")",
             "+}",
         ]))],
-        "findings": [finding("correctness", "src/report.rs", 52, "warning", "weekly_summary")],
+        "findings": [finding("correctness", "src/report.rs", 1, "warning", "weekly_summary")],
         "expected_no_findings": False,
     },
     {
@@ -466,7 +485,7 @@ SPECS = [
             "+        self.entries.pop_front();",
             "+    }",
         ]))],
-        "findings": [finding("performance", "src/cache.rs", 35, "warning", "put")],
+        "findings": [finding("performance", "src/cache.rs", 35, "warning", "pop_front")],
         "expected_no_findings": False,
     },
     {
@@ -487,14 +506,14 @@ SPECS = [
         "shape_id": "SYN-FEAT-7", "stratum": "feat",
         "title": "fetch: stream large documents in chunks",
         "body": "Large documents are read in fixed-size chunks.",
-        "files": [("src/fetch.rs", "M", diff_text("src/fetch.rs", [
-            "@@ -44,3 +44,8 @@",
+        "files": [("src/fetch.rs", "A", diff_text("src/fetch.rs", [
+            "@@ -0,0 +1,4 @@",
             "+pub fn read_chunks(path: &Path) -> Vec<Vec<u8>> {",
             "+    let bytes = read_to_string(path).unwrap_or_default();",
             "+    bytes.as_bytes().chunks(4096).map(|c| c.to_vec()).collect()",
             "+}",
         ]))],
-        "findings": [finding("performance", "src/fetch.rs", 46, "warning", "read_chunks")],
+        "findings": [finding("performance", "src/fetch.rs", 2, "warning", "read_chunks")],
         "expected_no_findings": False,
     },
     {
@@ -559,7 +578,7 @@ def build():
         prep = {
             "schema_version": 1,
             "target": {
-                "repository": "synthetic-golden-seed",
+                "repository": {"owner": "synthetic-golden-seed", "repo": "seed-corpus"},
                 "pull_request": 9000 + index,
                 "head_sha": head_sha,
                 "base_sha": base_sha,

@@ -1,1 +1,0 @@
-{"expected_no_findings":false,"findings":[{"category":"security","legacy":false,"line":14,"path":"src/model.rs","severity":"warning","source":"hand","symbol":"session_token"}],"label_version":1}
