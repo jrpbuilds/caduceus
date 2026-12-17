@@ -11,7 +11,7 @@
 use caduceus::infra::config::Config;
 use caduceus::infra::error::{CaduceusError, CaduceusResult};
 use caduceus::llm::client::ChatClient;
-use caduceus::llm::types::{ChatRequest, ChatResponse, Role};
+use caduceus::llm::types::{ChatRequest, ChatResponse, Role, ToolCall};
 use caduceus::repo::mirror::BareMirror;
 use caduceus::review::engine::lanes::{lane_for, MAX_FINDINGS_PER_LANE};
 use caduceus::review::engine::prep::{build_prep, PrepInputs};
@@ -83,13 +83,20 @@ fn script_error(client: &FakeClient, lane: usize, at: usize, error: CaduceusErro
         1 => &client.security,
         _ => &client.performance,
     };
-    queue.lock().expect("lock").insert(at, FakeStep::Fail(error));
+    queue
+        .lock()
+        .expect("lock")
+        .insert(at, FakeStep::Fail(error));
 }
 
 /// Lane index from the routed system prompt (the shared
 /// fake's lane-focus routing, mirrored for the wrapper).
 fn lane_index_of(request: &ChatRequest) -> usize {
-    let system = request.messages.first().and_then(|m| m.content.as_deref()).unwrap_or("");
+    let system = request
+        .messages
+        .first()
+        .and_then(|m| m.content.as_deref())
+        .unwrap_or("");
     let focus = system
         .split("## Lane focus")
         .nth(1)
@@ -980,7 +987,12 @@ async fn lane_transport_failure_isolates_and_others_publish() {
         vec![json_response(&performance_doc)],
         vec![verifier_confirmed(), verifier_confirmed()],
     );
-    script_error(&client, 1, 0, CaduceusError::Other("transport boom".to_string()));
+    script_error(
+        &client,
+        1,
+        0,
+        CaduceusError::Other("transport boom".to_string()),
+    );
     let (result, _capture) = run_engine(&client, &prep, &h.tools, &inputs(&h.cfg))
         .await
         .expect("one failed lane isolates; the run publishes");
@@ -1091,7 +1103,12 @@ async fn failed_lane_usage_carries_into_meta_totals() {
         vec![usage_response(&performance_doc, 300)],
         vec![verifier_confirmed(), verifier_confirmed()],
     );
-    script_error(&client, 0, 1, CaduceusError::Other("transport boom".to_string()));
+    script_error(
+        &client,
+        0,
+        1,
+        CaduceusError::Other("transport boom".to_string()),
+    );
     let mut inp = inputs(&h.cfg);
     inp.use_tools = true;
     let (result, _capture) = run_engine(&client, &prep, &h.tools, &inp)
