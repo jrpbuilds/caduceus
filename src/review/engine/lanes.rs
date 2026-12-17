@@ -84,10 +84,16 @@ pub fn lane_for(category: Category) -> &'static LaneDef {
     }
 }
 
-/// Why a lane never launched. `TokenCeiling` has no producer
-/// until the token-ceiling work lands (2.3); the variant and
-/// its stratum string ship now so that work needs no
-/// capture-shape change.
+/// Why a lane never launched. `TokenCeiling` has no
+/// producer at this base: the lane semaphore admits every
+/// lane (`permits == LANES.len()`), so the acquisition
+/// queue the 2.3 launch check (L1) would gate on is
+/// unreachable, and J1(b) rejected the shared ceiling
+/// cell such a check would have read. The variant and
+/// its stratum string ship now so a future queue with a
+/// real quantity needs no capture-shape change; the
+/// deferral and its flip evidence are recorded in the
+/// synthesis PR (#562).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LaneSkip {
     Deadline,

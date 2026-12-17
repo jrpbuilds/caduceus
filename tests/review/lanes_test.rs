@@ -2966,3 +2966,14 @@ async fn gate_stamp_absent_when_gate_not_entered() {
         "P18 biconditional: stamp absent iff gate did not run"
     );
 }
+
+#[test]
+fn lane_skip_strata_are_pinned_wire_strings() {
+    // T13/O-3: the capture stratum strings are wire
+    // contract. `TokenCeiling` ships producer-less at this
+    // base (L1 deferred; see lanes.rs LaneSkip doc) — the
+    // pin guarantees the eventual producer needs no
+    // capture-shape change.
+    assert_eq!(LaneSkip::Deadline.as_str(), "skipped_deadline");
+    assert_eq!(LaneSkip::TokenCeiling.as_str(), "skipped_token_ceiling");
+}
