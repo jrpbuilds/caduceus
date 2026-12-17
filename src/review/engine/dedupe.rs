@@ -2,9 +2,10 @@
 //! static lanes.
 //!
 //! Merge discipline (adversarial-review M2): a cluster's
-//! representative is its highest-priority member (confidence,
-//! then static-lane preference, then severity, then title/id for
-//! determinism) and contributes severity, confidence, title,
+//! representative is its highest-priority member (Tier-A
+//! static first, then confidence, then static-lane
+//! preference, then severity, then title/id for determinism)
+//! and contributes severity, confidence, title,
 //! body, position, and `source_finder` verbatim — merging never
 //! manufactures a finding no lane emitted (no cross-member max
 //! severity/confidence blending; that seam belongs to the Phase 2
@@ -14,11 +15,49 @@
 //! Clustering compares against the representative only, so ±5
 //! windows cannot chain (10~15~20 stays two clusters).
 
+use crate::review::engine::static_analysis::{static_tier_for, Tier};
 use crate::review::{category_wire_name, FindingV3, Severity};
 
+/// Tier of a cluster representative's static rule (the
+/// static lane's [`Tier`] under its dedupe-facing name).
+pub use crate::review::engine::static_analysis::Tier as StaticTier;
+
 /// Findings persisted per run (R20 applied to the single Phase 1
-/// lane; the finder conversion cap uses the same bound).
-pub const MAX_FINDINGS_PER_RUN: usize = 25;
+/// lane; the finder conversion cap uses the same bound — the
+/// (3, 100, 100) tuple per DV-4: conversion, dedupe truncate,
+/// and the persisted cap share this one bound in 2.1).
+pub const MAX_FINDINGS_PER_RUN: usize = 100;
+
+/// One dedupe cluster: the representative plus every member
+/// absorbed into it, verbatim and in priority order.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Cluster {
+    pub representative: FindingV3,
+    /// Every absorbed member, in priority order, verbatim
+    /// (own severity/confidence/gate/source_finder intact —
+    /// merged member values survive only here and in capture).
+    pub members: Vec<FindingV3>,
+    /// Tier of the representative's static rule, if static.
+    pub static_tier: Option<StaticTier>,
+}
+
+/// Over-cap cluster accounting. Carries no rows by design:
+/// truncated findings must not exist to leak downstream.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TruncatedClusters {
+    pub count: u32,
+    pub reason: &'static str,
+}
+
+/// Dedupe output: sorted clusters plus the truncation record
+/// (`count` is the excess over [`MAX_FINDINGS_PER_RUN`], 0
+/// when nothing was truncated; `reason` is always the
+/// pinned literal).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DedupedOutput {
+    pub clusters: Vec<Cluster>,
+    pub truncated: TruncatedClusters,
+}
 /// Evidence entries kept per finding after union.
 pub const MAX_EVIDENCE_PER_FINDING: usize = 4;
 /// Line-distance window for same-category/same-path clustering.
@@ -36,10 +75,29 @@ fn is_static(finding: &FindingV3) -> bool {
     finding.source_finder.starts_with("static:")
 }
 
+/// Tier-A static members outrank every other lane member for
+/// the representative slot (D7-7(i)): an exempt Tier-A row
+/// at 95 beats a verified LLM row at 100.
+fn tier_priority(finding: &FindingV3) -> u8 {
+    match static_tier_for(&finding.source_finder) {
+        Some(Tier::A) => 1,
+        _ => 0,
+    }
+}
+
+/// D-S1b record owns this predicate (brief DV-1): exempt-all
+/// default = any static tier. Flip to B =
+/// `tier == Some(Tier::A)`; flip to C = `false`. One-fn
+/// change + pins; no schema impact.
+fn exemption_applies(tier: Option<Tier>) -> bool {
+    tier.is_some()
+}
+
 /// Priority for representative selection: earlier sorts higher.
 fn priority_key(
     finding: &FindingV3,
 ) -> (
+    std::cmp::Reverse<u8>,
     std::cmp::Reverse<u8>,
     std::cmp::Reverse<bool>,
     u8,
@@ -47,6 +105,7 @@ fn priority_key(
     String,
 ) {
     (
+        std::cmp::Reverse(tier_priority(finding)),
         std::cmp::Reverse(finding.confidence),
         std::cmp::Reverse(is_static(finding)),
         severity_rank(finding.severity),
@@ -71,26 +130,33 @@ fn same_cluster(representative: &FindingV3, candidate: &FindingV3) -> bool {
     }
 }
 
-fn merge_into(representative: &mut FindingV3, member: FindingV3) {
+fn merge_into(representative: &mut FindingV3, member: &FindingV3, exempt: bool) {
     // Representative fields (including finder_confidence,
     // proposed_severity, and gate) win verbatim — merged
-    // members' values survive only in capture.
+    // members' values survive only in capture (and in
+    // `Cluster::members`, which carries the member verbatim).
     // Remediation/repro: representative wins; first non-empty
-    // member value fills an empty slot.
-    if representative.remediation.is_none() {
-        representative.remediation = member.remediation;
-    }
-    if representative.repro.is_none() {
-        representative.repro = member.repro;
+    // member value fills an empty slot — unless the
+    // representative is exempt (D7-7(ii)), where no member
+    // value may ride the exempt row. Evidence union is never
+    // skipped: daemon-resolved snippets are how the union
+    // non-empty case arises for G20.
+    if !exempt {
+        if representative.remediation.is_none() {
+            representative.remediation = member.remediation.clone();
+        }
+        if representative.repro.is_none() {
+            representative.repro = member.repro.clone();
+        }
     }
     // Evidence union, representative entries first, then the
     // member's in order; identical entries deduped; cap applies.
-    for evidence in member.evidence {
+    for evidence in &member.evidence {
         if representative.evidence.len() >= MAX_EVIDENCE_PER_FINDING {
             break;
         }
-        if !representative.evidence.contains(&evidence) {
-            representative.evidence.push(evidence);
+        if !representative.evidence.contains(evidence) {
+            representative.evidence.push(evidence.clone());
         }
     }
 }
@@ -109,24 +175,42 @@ fn sort_key(finding: &FindingV3) -> (u8, String, u32, &'static str, String, Stri
 /// Dedupe and deterministically sort merged findings, capped at
 /// [`MAX_FINDINGS_PER_RUN`]. Pure: shuffled input yields identical
 /// output.
-pub fn dedupe_findings(findings: Vec<FindingV3>) -> Vec<FindingV3> {
+pub fn dedupe_findings(findings: Vec<FindingV3>) -> DedupedOutput {
     // Priority order first so representative selection and every
     // fallback fill are input-order independent.
     let mut ordered = findings;
     ordered.sort_by_key(priority_key);
 
-    let mut clusters: Vec<FindingV3> = Vec::new();
+    let mut clusters: Vec<Cluster> = Vec::new();
     for finding in ordered {
         match clusters
             .iter()
-            .position(|representative| same_cluster(representative, &finding))
+            .position(|cluster| same_cluster(&cluster.representative, &finding))
         {
-            Some(index) => merge_into(&mut clusters[index], finding),
-            None => clusters.push(finding),
+            Some(index) => {
+                let exempt = exemption_applies(clusters[index].static_tier);
+                merge_into(&mut clusters[index].representative, &finding, exempt);
+                clusters[index].members.push(finding);
+            }
+            None => {
+                let tier = static_tier_for(&finding.source_finder);
+                clusters.push(Cluster {
+                    representative: finding,
+                    members: Vec::new(),
+                    static_tier: tier,
+                });
+            }
         }
     }
 
-    clusters.sort_by_key(sort_key);
+    clusters.sort_by_key(|cluster| sort_key(&cluster.representative));
+    let excess = clusters.len().saturating_sub(MAX_FINDINGS_PER_RUN);
     clusters.truncate(MAX_FINDINGS_PER_RUN);
-    clusters
+    DedupedOutput {
+        clusters,
+        truncated: TruncatedClusters {
+            count: u32::try_from(excess).unwrap_or(u32::MAX),
+            reason: "dedupe_cap_100",
+        },
+    }
 }

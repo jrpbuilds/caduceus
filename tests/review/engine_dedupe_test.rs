@@ -2,8 +2,10 @@
 //! ±5 window, no chaining, evidence union cap, deterministic
 //! shuffle-invariance, run cap after sort.
 
-use caduceus::review::engine::dedupe::dedupe_findings;
-use caduceus::review::{finding_fingerprint, Category, Evidence, FindingV3, GateStratum, Severity};
+use caduceus::review::engine::dedupe::{dedupe_findings, StaticTier};
+use caduceus::review::{
+    finding_fingerprint, Category, Evidence, FindingV3, GateStratum, Repro, ReproKind, Severity,
+};
 
 #[allow(clippy::too_many_arguments)]
 fn finding(
@@ -84,11 +86,21 @@ fn same_fingerprint_from_both_lanes_collapses_to_one() {
         "static:core/cloud-credential",
     );
     let out = dedupe_findings(vec![llm, statik]);
-    assert_eq!(out.len(), 1);
+    assert_eq!(out.clusters.len(), 1, "both lanes collapse to one cluster");
     // Highest confidence is the representative, verbatim.
-    assert_eq!(out[0].title, "static title");
-    assert_eq!(out[0].confidence, 85);
-    assert_eq!(out[0].source_finder, "static:core/cloud-credential");
+    let rep = &out.clusters[0].representative;
+    assert_eq!(
+        rep.title, "static title",
+        "representative is the static row verbatim"
+    );
+    assert_eq!(
+        rep.confidence, 85,
+        "representative confidence is the static row's"
+    );
+    assert_eq!(
+        rep.source_finder, "static:core/cloud-credential",
+        "representative came from the static lane"
+    );
 }
 
 #[test]
@@ -116,10 +128,17 @@ fn static_evidence_preferred_on_confidence_tie() {
     );
     statik.evidence = vec![ev("src/a.rs", 5, "daemon snippet")];
     let out = dedupe_findings(vec![llm, statik]);
-    assert_eq!(out.len(), 1);
-    assert_eq!(out[0].title, "static");
-    assert_eq!(out[0].evidence.len(), 2);
-    assert_eq!(out[0].evidence[0].snippet, "daemon snippet");
+    assert_eq!(out.clusters.len(), 1, "tie collapses to one cluster");
+    let rep = &out.clusters[0].representative;
+    assert_eq!(
+        rep.title, "static",
+        "static lane preferred on a confidence tie"
+    );
+    assert_eq!(rep.evidence.len(), 2, "evidence union keeps both entries");
+    assert_eq!(
+        rep.evidence[0].snippet, "daemon snippet",
+        "representative evidence first"
+    );
 }
 
 #[test]
@@ -147,10 +166,15 @@ fn cross_severity_cluster_keeps_primary_severity_and_confidence() {
         "core",
     );
     let out = dedupe_findings(vec![blocking, suggestion]);
-    assert_eq!(out.len(), 1);
-    assert_eq!(out[0].severity, Severity::Suggestion);
-    assert_eq!(out[0].confidence, 95);
-    assert_eq!(out[0].title, "suggestion");
+    assert_eq!(out.clusters.len(), 1, "cross-severity pair clusters");
+    let rep = &out.clusters[0].representative;
+    assert_eq!(
+        rep.severity,
+        Severity::Suggestion,
+        "representative severity verbatim"
+    );
+    assert_eq!(rep.confidence, 95, "representative confidence verbatim");
+    assert_eq!(rep.title, "suggestion", "representative title verbatim");
 }
 
 #[test]
@@ -188,7 +212,11 @@ fn line_window_boundary_is_plus_minus_five_against_representative() {
     let out = dedupe_findings(vec![a, within, beyond]);
     // 15 joins 10's cluster; 16 is measured against the
     // representative (10), not the newest member — no chaining.
-    assert_eq!(out.len(), 2, "out: {out:?}");
+    assert_eq!(
+        out.clusters.len(),
+        2,
+        "window measured against the representative only"
+    );
 }
 
 #[test]
@@ -234,7 +262,11 @@ fn different_category_or_path_never_clusters() {
         "core",
     );
     let out = dedupe_findings(vec![a, other_cat, other_path, no_line]);
-    assert_eq!(out.len(), 4, "out: {out:?}");
+    assert_eq!(
+        out.clusters.len(),
+        4,
+        "category, path, and line all gate clustering"
+    );
 }
 
 #[test]
@@ -267,8 +299,13 @@ fn evidence_union_dedupes_and_caps_at_four() {
         ev("src/a.rs", 5, "five"), // over cap
     ];
     let out = dedupe_findings(vec![member, primary]);
-    assert_eq!(out.len(), 1);
-    let snippets: Vec<&str> = out[0].evidence.iter().map(|e| e.snippet.as_str()).collect();
+    assert_eq!(out.clusters.len(), 1, "evidence pair clusters");
+    let snippets: Vec<&str> = out.clusters[0]
+        .representative
+        .evidence
+        .iter()
+        .map(|e| e.snippet.as_str())
+        .collect();
     assert_eq!(snippets, vec!["one", "two", "three", "four"]);
 }
 
@@ -297,7 +334,11 @@ fn remediation_falls_back_to_member_when_representative_has_none() {
     );
     member.remediation = Some("do the fix".to_string());
     let out = dedupe_findings(vec![primary, member]);
-    assert_eq!(out[0].remediation.as_deref(), Some("do the fix"));
+    assert_eq!(
+        out.clusters[0].representative.remediation.as_deref(),
+        Some("do the fix"),
+        "non-exempt representative fills from the member"
+    );
 }
 
 #[test]
@@ -354,7 +395,7 @@ fn shuffled_input_yields_identical_output() {
 #[test]
 fn run_cap_applies_after_severity_sort() {
     let mut input: Vec<FindingV3> = Vec::new();
-    for i in 0..30u32 {
+    for i in 0..100u32 {
         // Distinct paths so nothing clusters; suggestions only,
         // except one blocking buried at the end.
         input.push(finding(
@@ -379,9 +420,13 @@ fn run_cap_applies_after_severity_sort() {
         "core",
     ));
     let out = dedupe_findings(input);
-    assert_eq!(out.len(), 25);
     assert_eq!(
-        out[0].id, "f_block",
+        out.clusters.len(),
+        100,
+        "run cap keeps one hundred clusters"
+    );
+    assert_eq!(
+        out.clusters[0].representative.id, "f_block",
         "blocking sorts first and survives the cap"
     );
 }
@@ -455,4 +500,354 @@ fn rotations_and_shuffles_yield_identical_output() {
     reversed_evens.reverse();
     assert_eq!(dedupe_findings(evens_odds), want, "even/odd shuffle");
     assert_eq!(dedupe_findings(reversed_evens), want, "reversed shuffle");
+}
+
+/// B1/B2/F7a · Tier-A representative priority: a Tier-A
+/// static member@95 beats an LLM Blocking@100 for the
+/// representative slot (confidence-first would pick the
+/// LLM); representative fields stay the static member's
+/// verbatim, the LLM row survives verbatim in members, and
+/// the StaticExempt stamp rides the representative.
+#[test]
+fn tier_a_static_wins_representative_over_llm_confidence() {
+    let mut llm = finding(
+        "f_llm",
+        Severity::Blocking,
+        Category::Security,
+        100,
+        "LLM DISTINCTIVE CLAIM",
+        Some("src/a.rs"),
+        Some(10),
+        "core",
+    );
+    llm.body = "llm claim body text".to_string();
+    llm.remediation = Some("LLM remediation".to_string());
+    llm.repro = Some(Repro {
+        kind: ReproKind::Test,
+        detail: "llm repro".to_string(),
+    });
+    let mut statik = finding(
+        "f_static",
+        Severity::Blocking,
+        Category::Security,
+        95,
+        "static pem title",
+        Some("src/a.rs"),
+        Some(12),
+        "static:core/private-key-block",
+    );
+    statik.body = "static rule body".to_string();
+    statik.remediation = Some("static rule remediation".to_string());
+
+    let out = dedupe_findings(vec![llm, statik]);
+    assert_eq!(out.clusters.len(), 1, "mixed pair forms one cluster");
+    let cluster = &out.clusters[0];
+    assert_eq!(
+        cluster.static_tier,
+        Some(StaticTier::A),
+        "cluster carries the representative Tier-A static tier"
+    );
+    let rep = &cluster.representative;
+    assert_eq!(
+        rep.source_finder, "static:core/private-key-block",
+        "Tier-A static member is the representative"
+    );
+    assert_eq!(
+        rep.confidence, 95,
+        "representative confidence is the static row's"
+    );
+    assert_eq!(
+        rep.title, "static pem title",
+        "representative title verbatim"
+    );
+    assert_eq!(rep.body, "static rule body", "representative body verbatim");
+    assert_eq!(
+        rep.gate,
+        Some(GateStratum::StaticExempt),
+        "representative keeps the StaticExempt stamp"
+    );
+    assert!(
+        !rep.title.contains("LLM DISTINCTIVE"),
+        "LLM claim text absent from the representative"
+    );
+    assert!(
+        !rep.body.contains("llm claim body"),
+        "LLM body absent from the representative"
+    );
+    assert_eq!(cluster.members.len(), 1, "one absorbed member carried");
+    assert_eq!(
+        cluster.members[0].title, "LLM DISTINCTIVE CLAIM",
+        "LLM member survives verbatim in members"
+    );
+    assert_eq!(
+        cluster.members[0].source_finder, "core",
+        "member lane preserved verbatim"
+    );
+}
+
+/// B3 · No member fallback on exempt representatives: the
+/// exempt static representative keeps its own remediation
+/// byte-identical and its repro stays None even when the
+/// member carries both; the non-exempt control twin fills.
+#[test]
+fn exempt_representative_skips_member_fallback() {
+    let mut statik = finding(
+        "f_static",
+        Severity::Blocking,
+        Category::Correctness,
+        95,
+        "static",
+        Some("src/a.rs"),
+        Some(12),
+        "static:core/merge-conflict-marker",
+    );
+    statik.remediation = Some("static rule remediation".to_string());
+    let mut llm = finding(
+        "f_llm",
+        Severity::Blocking,
+        Category::Correctness,
+        100,
+        "llm",
+        Some("src/a.rs"),
+        Some(10),
+        "core",
+    );
+    llm.remediation = Some("LLM remediation".to_string());
+    llm.repro = Some(Repro {
+        kind: ReproKind::Test,
+        detail: "llm repro".to_string(),
+    });
+    let out = dedupe_findings(vec![llm, statik]);
+    let rep = &out.clusters[0].representative;
+    assert_eq!(
+        rep.source_finder, "static:core/merge-conflict-marker",
+        "exempt static representative selected"
+    );
+    assert_eq!(
+        rep.remediation.as_deref(),
+        Some("static rule remediation"),
+        "exempt representative remediation unchanged"
+    );
+    assert_eq!(rep.repro, None, "exempt representative repro never filled");
+
+    // Control twin: LLM representative still falls back.
+    let mut primary = finding(
+        "f_p",
+        Severity::Warning,
+        Category::Other,
+        90,
+        "p",
+        Some("src/a.rs"),
+        Some(1),
+        "core",
+    );
+    primary.remediation = None;
+    let mut member = finding(
+        "f_m",
+        Severity::Warning,
+        Category::Other,
+        80,
+        "m",
+        Some("src/a.rs"),
+        Some(1),
+        "core",
+    );
+    member.remediation = Some("member remediation".to_string());
+    member.repro = Some(Repro {
+        kind: ReproKind::Command,
+        detail: "member repro".to_string(),
+    });
+    let out = dedupe_findings(vec![primary, member]);
+    let rep = &out.clusters[0].representative;
+    assert_eq!(
+        rep.remediation.as_deref(),
+        Some("member remediation"),
+        "control representative fills remediation"
+    );
+    assert_eq!(
+        rep.repro.as_ref().map(|r| r.detail.as_str()),
+        Some("member repro"),
+        "control representative fills repro"
+    );
+}
+
+/// B5 · Cluster return shape: every cluster carries its
+/// representative, absorbed members, and explicit static
+/// tier (A/B/none), with an untruncated record at input
+/// sizes under the cap.
+#[test]
+fn cluster_return_shape_carries_members_and_tier() {
+    let tier_a = finding(
+        "f_a",
+        Severity::Blocking,
+        Category::Correctness,
+        95,
+        "tier a",
+        Some("src/a.rs"),
+        Some(5),
+        "static:core/merge-conflict-marker",
+    );
+    let absorbed = finding(
+        "f_abs",
+        Severity::Blocking,
+        Category::Correctness,
+        100,
+        "absorbed llm",
+        Some("src/a.rs"),
+        Some(7),
+        "core",
+    );
+    let tier_b = finding(
+        "f_b",
+        Severity::Warning,
+        Category::Security,
+        85,
+        "tier b",
+        Some("src/b.rs"),
+        Some(5),
+        "static:core/cloud-credential",
+    );
+    let plain = finding(
+        "f_p",
+        Severity::Warning,
+        Category::Tests,
+        70,
+        "plain llm",
+        Some("src/c.rs"),
+        Some(5),
+        "core",
+    );
+    let out = dedupe_findings(vec![absorbed, tier_b, plain, tier_a]);
+    assert_eq!(out.clusters.len(), 3, "three clusters returned");
+    assert_eq!(out.truncated.count, 0, "no truncation under the cap");
+    assert_eq!(
+        out.truncated.reason, "dedupe_cap_100",
+        "truncated reason is the pinned literal"
+    );
+
+    let by_tier = |tier: Option<StaticTier>| {
+        out.clusters
+            .iter()
+            .find(|c| c.static_tier == tier)
+            .expect("cluster with tier present")
+    };
+    assert_eq!(
+        by_tier(Some(StaticTier::A)).members.len(),
+        1,
+        "Tier-A cluster carries its absorbed member"
+    );
+    assert_eq!(
+        by_tier(Some(StaticTier::A)).representative.source_finder,
+        "static:core/merge-conflict-marker",
+        "Tier-A representative is the static row"
+    );
+    assert!(
+        by_tier(Some(StaticTier::B)).members.is_empty(),
+        "Tier-B singleton carries no members"
+    );
+    assert_eq!(
+        by_tier(None).representative.source_finder,
+        "core",
+        "non-static cluster tier is none"
+    );
+}
+
+/// B6 · Truncate struct + DV-4 cap: 101 distinct clusters
+/// return exactly 100 with count 1 and the pinned reason
+/// literal, survivors are the sort head; exactly 100 rows
+/// untruncated with count 0.
+#[test]
+fn truncate_cap_100_reason_and_boundary() {
+    let make = |n: u32| -> Vec<FindingV3> {
+        let mut input: Vec<FindingV3> = (0..n)
+            .map(|i| {
+                finding(
+                    &format!("f_{i:03}"),
+                    Severity::Suggestion,
+                    Category::Other,
+                    50,
+                    &format!("finding {i}"),
+                    Some(&format!("src/f{i}.rs")),
+                    Some(100 + i),
+                    "core",
+                )
+            })
+            .collect();
+        input.push(finding(
+            "f_block",
+            Severity::Blocking,
+            Category::Other,
+            10,
+            "the blocking one",
+            Some("src/zzz.rs"),
+            Some(1),
+            "core",
+        ));
+        input
+    };
+
+    let out = dedupe_findings(make(100));
+    assert_eq!(
+        out.clusters.len(),
+        100,
+        "101 findings truncate to 100 clusters"
+    );
+    assert_eq!(out.truncated.count, 1, "one excess cluster counted");
+    assert_eq!(
+        out.truncated.reason, "dedupe_cap_100",
+        "pinned reason literal"
+    );
+    assert_eq!(
+        out.clusters[0].representative.id, "f_block",
+        "sort head survives truncation"
+    );
+
+    let out = dedupe_findings(make(99));
+    assert_eq!(out.clusters.len(), 100, "100 findings keep 100 clusters");
+    assert_eq!(out.truncated.count, 0, "at-cap input records no truncation");
+}
+
+/// G20 dedupe half · evidence union carries the sibling
+/// member's snippet onto the representative while the
+/// member row stays verbatim in members.
+#[test]
+fn evidence_union_carries_sibling_snippet() {
+    let mut primary = finding(
+        "f_p",
+        Severity::Warning,
+        Category::Other,
+        90,
+        "p",
+        Some("src/a.rs"),
+        Some(10),
+        "core",
+    );
+    primary.evidence = Vec::new();
+    let mut member = finding(
+        "f_m",
+        Severity::Warning,
+        Category::Other,
+        80,
+        "m",
+        Some("src/a.rs"),
+        Some(12),
+        "core",
+    );
+    member.evidence = vec![ev("src/a.rs", 12, "sibling resolved snippet")];
+    let out = dedupe_findings(vec![member, primary]);
+    assert_eq!(out.clusters.len(), 1, "pair clusters");
+    let cluster = &out.clusters[0];
+    assert!(
+        cluster
+            .representative
+            .evidence
+            .iter()
+            .any(|e| e.snippet == "sibling resolved snippet"),
+        "representative evidence union carries the sibling snippet"
+    );
+    assert_eq!(cluster.members.len(), 1, "member row carried");
+    assert_eq!(
+        cluster.members[0].evidence[0].snippet, "sibling resolved snippet",
+        "member evidence verbatim in members"
+    );
 }

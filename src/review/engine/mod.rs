@@ -27,8 +27,8 @@ use crate::infra::config::Config;
 use crate::infra::error::CaduceusResult;
 use crate::llm::client::ChatClient;
 use crate::review::{
-    derive_verdict_v3, is_provisional, validate_review_result_v3, ExecutionStatus, ReviewResultV3,
-    ReviewV3, REVIEW_SCHEMA_VERSION_V3,
+    derive_verdict_v3, is_provisional, validate_review_result_v3, ExecutionStatus, FindingV3,
+    ReviewResultV3, ReviewV3, REVIEW_SCHEMA_VERSION_V3,
 };
 use tokio_util::sync::CancellationToken;
 
@@ -100,7 +100,12 @@ pub async fn run_engine<C: ChatClient>(
     let static_report = static_analysis::run_static(prep);
     let mut merged = outcome.findings();
     merged.extend(static_report.findings);
-    let findings = dedupe::dedupe_findings(merged);
+    let deduped = dedupe::dedupe_findings(merged);
+    let findings: Vec<FindingV3> = deduped
+        .clusters
+        .iter()
+        .map(|cluster| cluster.representative.clone())
+        .collect();
     let verdict = derive_verdict_v3(&findings);
     let drop_histogram = outcome.drop_histogram();
     let (usage, counts) = synth::aggregate_usage_and_counts(&outcome.usage_responses);

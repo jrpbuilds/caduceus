@@ -30,8 +30,10 @@ pub const MAX_ADDED_LINES_SCANNED: usize = 50_000;
 /// their first 8 KiB (snippets still come from the real line).
 const MAX_SCAN_LINE_BYTES: usize = 8 * 1024;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Tier {
+/// Static-rule tier: A rules are exempt from the verifier
+/// gate (D-S1b); B rules downgrade in comment/test contexts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Tier {
     A,
     B,
 }
@@ -99,6 +101,24 @@ const RULES: &[RuleDef] = &[
         redact_match: true,
     },
 ];
+
+/// Tier of a static-lane finding, derived from its
+/// `source_finder` rule id at capture/dedupe wrap. The tier
+/// is read from the rule's own `RULES` entry, so the Tier-A
+/// catalogue (D-S1b F2, R3-confirmed) cannot drift from the
+/// table the scan itself enforces. Any other `static:*` id
+/// reads Tier B — fail-safe, so an uncatalogued rule cannot
+/// silently win representative over a verified LLM row.
+/// Non-static rows are `None`.
+pub(crate) fn static_tier_for(source_finder: &str) -> Option<Tier> {
+    let id = source_finder.strip_prefix("static:")?;
+    Some(
+        RULES
+            .iter()
+            .find(|def| def.id == id)
+            .map_or(Tier::B, |def| def.tier),
+    )
+}
 
 struct CompiledRule {
     def: &'static RuleDef,
@@ -294,6 +314,33 @@ fn is_test_path(path: &str) -> bool {
         || base.ends_with("test.php")
 }
 
+/// Path-class guard for merge-conflict markers (D7-7/W2-A5):
+/// markers in docs/test/snapshot paths are usually quoted
+/// examples, so the marker rule downgrades them to Warning
+/// instead of Blocking. Guarded ⟺ test path (SI6) or a docs
+/// path (component `docs`/`doc`/`documentation` or a docs
+/// basename suffix) or a snapshot path (component containing
+/// `snapshot` or `.snap` basename). Mirrors
+/// [`is_test_path`]'s lowercasing/component style.
+fn is_guarded_marker_path(path: &str) -> bool {
+    if is_test_path(path) {
+        return true;
+    }
+    let lower = path.to_lowercase();
+    if lower.split('/').any(|component| {
+        matches!(component, "docs" | "doc" | "documentation") || component.contains("snapshot")
+    }) {
+        return true;
+    }
+    let base = lower.rsplit('/').next().unwrap_or(&lower);
+    base.ends_with(".md")
+        || base.ends_with(".markdown")
+        || base.ends_with(".rst")
+        || base.ends_with(".adoc")
+        || base.ends_with(".txt")
+        || base.ends_with(".snap")
+}
+
 fn severity_rank(severity: Severity) -> u8 {
     match severity {
         Severity::Blocking => 0,
@@ -362,6 +409,18 @@ pub fn run_static(bundle: &PrepBundle) -> StaticReport {
                     && severity == Severity::Warning
                 {
                     severity = Severity::Suggestion;
+                }
+                // Path-class guard (D7-7/W2-A5): merge-conflict
+                // markers in guarded paths downgrade to
+                // Warning; the PEM rule is never guarded. The
+                // rank gate keeps the guard monotone — it only
+                // ever lowers severity, never raises a lower
+                // base severity to Warning.
+                if rule.def.id == "core/merge-conflict-marker"
+                    && is_guarded_marker_path(&file.path)
+                    && severity_rank(severity) < severity_rank(Severity::Warning)
+                {
+                    severity = Severity::Warning;
                 }
                 let proposed_severity = if severity != rule.def.severity {
                     Some(rule.def.severity)

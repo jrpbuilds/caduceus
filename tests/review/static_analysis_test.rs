@@ -3,7 +3,7 @@
 
 use caduceus::review::engine::prep::{AddedLine, ChangedFile, PrepBundle};
 use caduceus::review::engine::static_analysis::run_static;
-use caduceus::review::{RepositoryId, ReviewTarget, Severity};
+use caduceus::review::{Category, GateStratum, RepositoryId, ReviewTarget, Severity};
 
 fn bundle_with(path: &str, lines: Vec<(u32, &str)>) -> PrepBundle {
     PrepBundle {
@@ -552,4 +552,133 @@ fn static_snippet_redacts_token_shapes_at_minting() {
         Some(caduceus::review::GateStratum::StaticExempt)
     );
     assert_eq!(report.findings[0].finder_confidence, Some(95));
+}
+
+/// E1 · Merge-conflict markers in guarded paths (docs
+/// component, docs suffix, snapshot component, `.snap`
+/// basename, landed test path) downgrade to Warning with
+/// Blocking kept as proposed — the row still fires.
+#[test]
+fn e1_marker_in_guarded_paths_downgrades_to_warning() {
+    for path in [
+        "docs/guide.md",
+        "docs/runbook",
+        "notes/readme.markdown",
+        "src/__snapshots__/x.rs",
+        "src/state.snap",
+        "tests/conflict.rs",
+    ] {
+        let bundle = bundle_with(path, vec![(12, "<<<<<<< HEAD")]);
+        let report = run_static(&bundle);
+        assert_eq!(report.findings.len(), 1, "guarded marker still fires");
+        let finding = &report.findings[0];
+        assert_eq!(
+            finding.severity,
+            Severity::Warning,
+            "guarded marker downgrades to warning"
+        );
+        assert_eq!(
+            finding.proposed_severity,
+            Some(Severity::Blocking),
+            "guard keeps the rule severity as proposed"
+        );
+        assert_eq!(
+            finding.confidence, 95,
+            "guard leaves confidence at the rule value"
+        );
+        assert_eq!(
+            finding.gate,
+            Some(GateStratum::StaticExempt),
+            "guard leaves the stratum untouched"
+        );
+    }
+}
+
+/// E1 negative: the same marker in a plain source path
+/// stays Blocking with no proposed severity.
+#[test]
+fn e1_marker_in_plain_path_stays_blocking() {
+    let bundle = bundle_with("src/main.rs", vec![(12, "<<<<<<< HEAD")]);
+    let report = run_static(&bundle);
+    assert_eq!(report.findings.len(), 1, "marker fires");
+    let finding = &report.findings[0];
+    assert_eq!(
+        finding.severity,
+        Severity::Blocking,
+        "plain path stays blocking"
+    );
+    assert_eq!(finding.proposed_severity, None, "no downgrade, no proposed");
+}
+
+/// E2 · The PEM rule is never guarded: a private-key header
+/// in a guarded path stays Blocking@95 absolute.
+#[test]
+fn e2_pem_in_guarded_path_stays_blocking() {
+    let bundle = bundle_with(
+        "docs/guide.md",
+        vec![(3, "const KEY: &str = \"-----BEGIN RSA PRIVATE KEY-----\";")],
+    );
+    let report = run_static(&bundle);
+    assert_eq!(report.findings.len(), 1, "pem rule fires");
+    let finding = &report.findings[0];
+    assert_eq!(
+        finding.source_finder, "static:core/private-key-block",
+        "pem rule fired"
+    );
+    assert_eq!(
+        finding.severity,
+        Severity::Blocking,
+        "pem stays blocking under guard"
+    );
+    assert_eq!(finding.proposed_severity, None, "pem never downgrades");
+    assert_eq!(finding.confidence, 95, "pem confidence unchanged");
+}
+
+/// CAT · Catalogue completeness: every emitted static rule
+/// sits outside the capped category set, over at least four
+/// distinct rule ids — a fifth capped-category rule reddens
+/// this pin and forces the conversion-bypass revisit.
+#[test]
+fn cat_static_catalogue_outside_capped_categories() {
+    let mut bundle = bundle_with("src/a.rs", vec![(1, "<<<<<<< HEAD")]);
+    for (path, line) in [
+        (
+            "src/b.rs",
+            "const KEY: &str = \"-----BEGIN RSA PRIVATE KEY-----\";",
+        ),
+        ("src/c.rs", "let key = \"AKIAIOSFODNN7EXAMPLE\";"),
+        ("src/d.rs", "let api_key = \"sk-live-1234567890\";"),
+    ] {
+        bundle.changed_files.push(ChangedFile {
+            path: path.to_string(),
+            orig_path: None,
+            status: 'M',
+            diff: String::new(),
+            added_lines: vec![AddedLine {
+                line: 1,
+                text: line.to_string(),
+            }],
+        });
+    }
+    let report = run_static(&bundle);
+    let mut ids: Vec<&str> = report
+        .findings
+        .iter()
+        .map(|f| f.source_finder.as_str())
+        .collect();
+    ids.sort();
+    ids.dedup();
+    assert!(
+        ids.len() >= 4,
+        "catalogue pin observes at least four distinct rules"
+    );
+    for finding in &report.findings {
+        assert!(
+            !matches!(
+                finding.category,
+                Category::Style | Category::Docs | Category::Tests | Category::Other
+            ),
+            "static catalogue stays outside the capped category set"
+        );
+    }
 }
