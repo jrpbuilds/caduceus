@@ -1173,8 +1173,10 @@ pub(crate) async fn resolve_candidates(
 }
 
 /// One no-tools finder pass with a single repair retry (M4).
-/// A second decode failure is an execution failure for the
-/// caller to route; transport errors propagate untouched.
+/// Every failure — transport, resolve, or decode after the
+/// repair retry — returns as a `LaneFailure` carrying the
+/// pre-failure usage slice and model name; the caller
+/// decides isolation vs. abort.
 #[allow(clippy::result_large_err)]
 pub(crate) async fn run_finder_single<C: ChatClient>(
     client: &C,
