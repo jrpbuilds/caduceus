@@ -422,11 +422,15 @@ pub fn build_synth_input(findings: &[FindingV3], secret: Option<&str>) -> String
 
 /// F7 reply-shape rejection (2.3): provisional-marker text,
 /// HTML comment opener, or a line-start code fence in the
-/// (scrubbed) reply. Shape only — never echoes the match.
+/// (scrubbed) reply — backtick fences and tilde fences alike
+/// (the daemon's own fence runs are 6+ tildes). Shape only —
+/// never echoes the match.
 fn synth_reply_has_forbidden_shape(text: &str) -> bool {
     text.contains("<!--")
         || text.contains("Provisional: no verifier yet")
-        || text.lines().any(|line| line.starts_with("```"))
+        || text
+            .lines()
+            .any(|line| line.starts_with("```") || line.starts_with("~~~~~~"))
 }
 
 /// Run the one synth call and judge its reply in acceptance
@@ -488,6 +492,15 @@ pub async fn run_synth<C: ChatClient>(
             usage,
         ));
     }
+    // F3 (pre-scrub): an over-cap trimmed reply is rejected
+    // here without paying the unbounded scrub scan below.
+    if trimmed.len() > MAX_SYNTH_OUTPUT_BYTES {
+        return Ok(SynthStageResult::fallback(
+            SynthOutcome::FallbackF3,
+            reported_model,
+            usage,
+        ));
+    }
     // Scrub (F9 is scrub-only acceptance): redaction runs
     // before the size and voice gates, and the scrubbed text
     // is the only text that may publish. Scrubbed UNCAPPED for
@@ -497,10 +510,9 @@ pub async fn run_synth<C: ChatClient>(
     // redactions expand it past the cap must fall back, never
     // truncate-and-publish).
     let scrubbed = scrub_blob_field_capped(trimmed, secret, usize::MAX);
-    // F3: oversize — judged on the trimmed reply pre-scrub and
-    // again post-scrub (scrubbing must never grow a publishable
-    // reply past the cap); never truncated-and-published.
-    if trimmed.len() > MAX_SYNTH_OUTPUT_BYTES || scrubbed.len() > MAX_SYNTH_OUTPUT_BYTES {
+    // F3 (post-scrub): scrubbing must never grow a publishable
+    // reply past the cap; never truncated-and-published.
+    if scrubbed.len() > MAX_SYNTH_OUTPUT_BYTES {
         return Ok(SynthStageResult::fallback(
             SynthOutcome::FallbackF3,
             reported_model,
@@ -541,30 +553,23 @@ pub async fn run_synth<C: ChatClient>(
 
 /// Daemon footer (2.3 slice 4): the counts line byte-exact in
 /// both modes, composed from counted facts — never parsed
-/// from synth text — plus the token-ceiling line only when a
-/// launch check fired with countable spend. The remaining
-/// provenance (degraded/provisional prefixes, skipped list,
-/// drop histogram, truncated clusters) is composed by
-/// [`build_accepted_summary`] from the same helpers the
-/// template uses, so acceptance never sheds provenance (B2).
-/// Lane provenance lines ride the degraded aggregate at this
-/// base (order-5 wire records are not landed here).
-pub fn build_footer(
-    prep: &PrepBundle,
-    findings: &[FindingV3],
-    ceiling_line: Option<&str>,
-) -> String {
+/// from synth text. The token-ceiling provenance line is
+/// appended by the caller on the fallback path only (ceiling
+/// ⇒ F6 no-call, so an accepted summary never carries it).
+/// The remaining provenance (degraded/provisional prefixes,
+/// skipped list, drop histogram, truncated clusters) is
+/// composed by [`build_accepted_summary`] from the same
+/// helpers the template uses, so acceptance never sheds
+/// provenance (B2). Lane provenance lines ride the degraded
+/// aggregate at this base (order-5 wire records are not
+/// landed here).
+pub fn build_footer(prep: &PrepBundle, findings: &[FindingV3]) -> String {
     let (blocking, warning, suggestion) = severity_counts(findings);
-    let mut out = format!(
+    format!(
         "{blocking} blocking, {warning} warning(s), {suggestion} suggestion(s) across {} reviewed file(s); {} skipped.",
         prep.changed_files.len(),
         prep.skipped_files.len(),
-    );
-    if let Some(line) = ceiling_line {
-        out.push('\n');
-        out.push_str(line);
-    }
-    out
+    )
 }
 
 /// Accepted-mode summary (B2): model text, then the same
@@ -579,14 +584,13 @@ pub fn build_accepted_summary(
     text: &str,
     prep: &PrepBundle,
     findings: &[FindingV3],
-    ceiling_line: Option<&str>,
     degraded: Option<&str>,
     provisional: bool,
     drops: &[(String, u64)],
     truncated_clusters: u32,
 ) -> String {
     let prefixes = summary_prefixes(degraded, provisional);
-    let footer = build_footer(prep, findings, ceiling_line);
+    let footer = build_footer(prep, findings);
     let provenance = summary_provenance(prep, drops, truncated_clusters);
     truncate_bytes(
         &format!("{text}\n\n{prefixes}{footer}{provenance}"),

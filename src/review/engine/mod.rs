@@ -793,7 +793,6 @@ pub async fn run_engine<C: ChatClient>(
             text,
             prep,
             &findings,
-            ceiling_line.as_deref(),
             summary_degraded.as_deref(),
             is_provisional(&meta, &findings),
             &drop_histogram,
@@ -809,7 +808,7 @@ pub async fn run_engine<C: ChatClient>(
                 deduped.truncated.count,
             );
             match &ceiling_line {
-                Some(line) if !template.ends_with(line) => {
+                Some(line) => {
                     let appended = if template.ends_with('\n') {
                         format!("{template}{line}")
                     } else {
