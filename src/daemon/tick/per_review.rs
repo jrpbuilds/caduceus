@@ -875,18 +875,15 @@ async fn run_review_claim_in_process(
     };
 
     // Verifier model resolved beside the finder model (VM3):
-    // unresolvable takes the same Terminal route before prep
-    // burns effort — never a silent fallback to unverified.
-    // (`model_for_verifier` falls back to the base model, so
-    // after `require_model` succeeds this arm is defensive
-    // parity, handled identically.)
-    let verifier_model = match cfg.llm.model_for_verifier() {
-        Some(verifier_model) => verifier_model.to_string(),
-        None => {
-            let err = CaduceusError::Config(
-                "a verifier model is required for the 3.0 in-process engine (set the verifier model or the base LLM model)"
-                    .to_string(),
-            );
+    // unresolvable or malformed takes the same Terminal route
+    // before prep burns effort — never a silent fallback to
+    // unverified. (`require_verifier_model` falls back to the
+    // base model and shape-gates the resolved value (#528
+    // rider), so after `require_model` succeeds the err arm is
+    // defensive parity, handled identically.)
+    let verifier_model = match cfg.llm.require_verifier_model() {
+        Ok(verifier_model) => verifier_model.to_string(),
+        Err(err) => {
             return handle_review_infra_or_retry(cfg, guard, &err, FailureClass::Terminal).await;
         }
     };

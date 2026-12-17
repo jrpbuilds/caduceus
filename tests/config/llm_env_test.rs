@@ -242,3 +242,186 @@ fn effort_env_is_ignored_r05() {
         },
     );
 }
+
+fn load_with_llm_env(
+    dir: &std::path::Path,
+    model: Option<String>,
+    verifier_model: Option<String>,
+) -> Result<Config, String> {
+    let path = minimal_config(dir);
+    let env = RawEnv {
+        caduceus_config: Some(path.to_string_lossy().to_string()),
+        caduceus_llm_model: model,
+        caduceus_llm_model_verifier: verifier_model,
+        ..RawEnv::default()
+    };
+    Config::load_with_context(&env).map_err(|err| format!("{err}"))
+}
+
+#[test]
+fn admitted_model_shapes_load() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let admitted: Vec<String> = vec![
+        "gpt-5".to_string(),
+        "claude-sonnet-4-5-20250929".to_string(),
+        "openai/gpt-4o".to_string(),
+        "llama3.1:8b".to_string(),
+        "qwen2.5-coder:32b".to_string(),
+        "org/model_name-1".to_string(),
+        // Permissive predicate admits unicode local-model names
+        // (second-pair N1 pin; A-strict would reject).
+        "café-model".to_string(),
+        "a".repeat(256),
+    ];
+    for model in admitted {
+        let cfg = load_with_llm_env(dir.path(), Some(model.clone()), None)
+            .expect("admitted model shape must load");
+        assert_eq!(
+            cfg.llm.model.as_deref(),
+            Some(model.as_str()),
+            "loaded config must keep the admitted model verbatim"
+        );
+    }
+}
+
+#[test]
+fn malformed_model_shapes_fail_load_naming_field() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let rejected: Vec<String> = vec![
+        "gpt 4o".to_string(),
+        "gpt\t4o".to_string(),
+        "gpt\n4o".to_string(),
+        "gpt\u{1}4o".to_string(),
+        "a".repeat(257),
+    ];
+    for model in rejected {
+        let err = load_with_llm_env(dir.path(), Some(model), None)
+            .expect_err("malformed model shape must fail load");
+        assert!(err.contains("llm.model"), "load error must name llm.model");
+    }
+}
+
+#[test]
+fn malformed_verifier_fails_load_valid_base_and_fallback_intact() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let err = load_with_llm_env(
+        dir.path(),
+        Some("gpt-5".to_string()),
+        Some("bad model".to_string()),
+    )
+    .expect_err("malformed verifier model must fail load");
+    assert!(
+        err.contains("llm.verifier_model"),
+        "load error must name llm.verifier_model"
+    );
+
+    let cfg = load_with_llm_env(dir.path(), Some("gpt-5".to_string()), None)
+        .expect("valid base with unset verifier must load");
+    assert_eq!(
+        cfg.llm.model_for_verifier(),
+        Some("gpt-5"),
+        "unset verifier must fall back to the base model"
+    );
+}
+
+#[test]
+fn both_malformed_models_fail_load_naming_both_fields() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let err = load_with_llm_env(
+        dir.path(),
+        Some("bad model".to_string()),
+        Some("also bad".to_string()),
+    )
+    .expect_err("both malformed models must fail load");
+    assert!(err.contains("llm.model"), "load error must name llm.model");
+    assert!(
+        err.contains("llm.verifier_model"),
+        "load error must name llm.verifier_model"
+    );
+}
+
+#[test]
+fn unset_and_blank_model_stay_legal_at_load() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cfg = load_with_llm_env(dir.path(), None, None).expect("unset model must load");
+    assert_eq!(cfg.llm.model, None, "unset model must stay None at load");
+    let cfg = load_with_llm_env(dir.path(), Some("   ".to_string()), Some("\t".to_string()))
+        .expect("blank model values must load");
+    assert_eq!(cfg.llm.model, None, "blank model must normalise to None");
+    assert_eq!(
+        cfg.llm.verifier_model, None,
+        "blank verifier must normalise to None"
+    );
+}
+
+#[test]
+fn require_model_rider_rejects_malformed_handbuilt_model() {
+    let hand_built = LlmConfig {
+        model: Some("gpt 4o".to_string()),
+        ..LlmConfig::default()
+    };
+    let err = hand_built
+        .require_model()
+        .expect_err("hand-built malformed model must fail require_model");
+    assert!(
+        format!("{err}").contains("llm.model"),
+        "rider error must name llm.model"
+    );
+
+    let too_long = LlmConfig {
+        model: Some("a".repeat(257)),
+        ..LlmConfig::default()
+    };
+    assert!(
+        too_long.require_model().is_err(),
+        "over-long hand-built model must fail require_model"
+    );
+}
+
+#[test]
+fn require_verifier_model_rider_gates_the_resolved_value() {
+    let malformed_override = LlmConfig {
+        model: Some("gpt-5".to_string()),
+        verifier_model: Some("bad model".to_string()),
+        ..LlmConfig::default()
+    };
+    let err = malformed_override
+        .require_verifier_model()
+        .expect_err("malformed verifier override must fail");
+    assert!(
+        format!("{err}").contains("llm.verifier_model"),
+        "rider error must name llm.verifier_model"
+    );
+
+    let malformed_base = LlmConfig {
+        model: Some("bad model".to_string()),
+        ..LlmConfig::default()
+    };
+    let err = malformed_base
+        .require_verifier_model()
+        .expect_err("malformed base fallback must fail");
+    assert!(
+        format!("{err}").contains("llm.model"),
+        "fallback rider error must name llm.model"
+    );
+
+    let fallback = LlmConfig {
+        model: Some("gpt-5".to_string()),
+        ..LlmConfig::default()
+    };
+    assert_eq!(
+        fallback
+            .require_verifier_model()
+            .expect("valid base fallback must resolve"),
+        "gpt-5",
+        "unset verifier must resolve to the base model"
+    );
+
+    let empty = LlmConfig::default()
+        .require_verifier_model()
+        .expect_err("no models at all must fail");
+    assert!(
+        format!("{empty}").contains("verifier model is required"),
+        "unset-pair error must keep the required message"
+    );
+}
