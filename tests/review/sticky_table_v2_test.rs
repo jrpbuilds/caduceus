@@ -689,6 +689,48 @@ fn location_cells_link_to_reviewed_sha() {
 }
 
 #[test]
+fn redacted_path_display_matches_link_target() {
+    let mut f = finding("redacted", Severity::Warning);
+    f.path = Some("fixtures/sk-abcdefgh12345678/key.rs".to_string());
+    let rev = review(vec![f]);
+    let m = meta();
+    let mut inp = input(&rev, Some(&m));
+    inp.repo_full_name = Some("jrpbuilds/caduceus");
+    let a = render_sticky_comment_v3(&inp);
+    assert!(
+        !a.contains("sk-abcdefgh12345678"),
+        "raw credential-shaped path text never renders"
+    );
+    assert!(
+        a.contains(&format!(
+            "[fixtures/«redacted»/key.rs:12](https://github.com/jrpbuilds/caduceus/blob/{SHA}/fixtures/%C2%ABredacted%C2%BB/key.rs#L12)"
+        )),
+        "display and href share the redacted path"
+    );
+}
+
+#[test]
+fn location_link_escapes_backslash_before_brackets() {
+    let mut f = finding("escaped", Severity::Warning);
+    f.path = Some("src/\\](https://evil.example/x).rs".to_string());
+    let rev = review(vec![f]);
+    let m = meta();
+    let mut inp = input(&rev, Some(&m));
+    inp.repo_full_name = Some("jrpbuilds/caduceus");
+    let a = render_sticky_comment_v3(&inp);
+    assert!(
+        a.contains("\\\\\\]"),
+        "backslash escaped before bracket so link text cannot terminate early"
+    );
+    assert!(
+        a.contains(&format!(
+            "](https://github.com/jrpbuilds/caduceus/blob/{SHA}/src/"
+        )),
+        "link destination is the blob URL at the reviewed SHA"
+    );
+}
+
+#[test]
 fn range_location_links_and_displays_span() {
     let mut f = finding("ranged", Severity::Warning);
     f.line_end = Some(20);

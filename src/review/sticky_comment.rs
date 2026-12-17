@@ -482,7 +482,14 @@ fn finding_blob_url(finding: &FindingV3, repo: &str, sha: &str) -> Option<String
 }
 
 fn finding_location(finding: &FindingV3) -> String {
-    match (&finding.path, finding.line) {
+    // Display shares the redacted path with the blob URL
+    // (`finding_blob_url`), so link text and target cannot diverge
+    // and credential-shaped path text never renders raw.
+    let path = finding
+        .path
+        .as_deref()
+        .map(crate::review::engine::static_analysis::redact_all_credential_patterns);
+    match (&path, finding.line) {
         (Some(path), Some(line)) => match finding.line_end {
             Some(end) if end > line => format!("{path}:{line}-{end}"),
             _ => format!("{path}:{line}"),
@@ -509,7 +516,13 @@ fn render_finding_row_v3(finding: &FindingV3, link: Option<(&str, &str)>) -> Str
     let location_cell = match link.and_then(|(repo, sha)| finding_blob_url(finding, repo, sha)) {
         Some(url) => format!(
             "[{}]({url})",
-            location.replace('[', "\\[").replace(']', "\\]")
+            // Backslashes first: escaping brackets alone lets a
+            // model-cited `\]` terminate the link text early and
+            // inject an arbitrary destination.
+            location
+                .replace('\\', "\\\\")
+                .replace('[', "\\[")
+                .replace(']', "\\]")
         ),
         None => location,
     };
