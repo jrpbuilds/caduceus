@@ -18,6 +18,7 @@ pub mod prep;
 pub mod static_analysis;
 pub mod synth;
 pub mod tools;
+pub mod verifier;
 
 use prep::PrepBundle;
 use tools::RepoTools;

@@ -79,10 +79,19 @@ pub fn aggregate_usage_and_counts(
 /// char-boundary truncation. Prose-only name-scrub is
 /// explicitly insufficient for persisted blob fields.
 pub fn scrub_blob_field(text: &str, secret: Option<&str>) -> String {
+    scrub_blob_field_capped(text, secret, MAX_DEGRADED_REASON_BYTES)
+}
+
+/// Same shared composition with a caller-chosen cap (the
+/// verifier's R-G1 bounds); redaction always precedes
+/// truncation so a credential straddling the cap cannot leak
+/// a below-floor residue. One implementation serves every
+/// blob field — no verifier-local copy.
+pub fn scrub_blob_field_capped(text: &str, secret: Option<&str>, max: usize) -> String {
     let named = crate::infra::error::scrub(text);
     let valued = crate::llm::client::redact_secret_value(&named, secret);
     let patterned = super::static_analysis::redact_all_credential_patterns(&valued);
-    truncate_bytes(&patterned, MAX_DEGRADED_REASON_BYTES)
+    truncate_bytes(&patterned, max)
 }
 
 /// Char-boundary-safe truncation to at most `max` bytes.
