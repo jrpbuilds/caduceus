@@ -204,9 +204,25 @@ fn countable_tokens(usage: &TokenUsage) -> u64 {
         .saturating_add(usage.completion_tokens.unwrap_or(0))
 }
 
-/// Tool results kept verbatim at the tail of the resent
-/// history; older ones are truncated in place (#555 diet).
-const DIET_RETAIN_FULL: usize = 3;
+/// Distinct coverage keys whose newest tool result stays
+/// verbatim in the resent history (CAD-66 §2); older
+/// same-key results are truncated in place, as are keys
+/// beyond the cap. Coverage-first beats plain recency: a
+/// lane cycling a handful of files keeps the newest read of
+/// each fresh instead of evicting the least recent — the
+/// re-read-after-diet trap the detector then never sees.
+const DIET_RETAIN_MAX_PATHS: usize = 5;
+/// Byte bound on the retained-verbatim set, newest result
+/// excepted (the newest result is always kept whole so the
+/// model sees at least its last observation full). Count
+/// alone is not a cost bound: five line-capped 64 KiB reads
+/// would retain ~320 KiB ≈ 80k tokens per round. With the
+/// bound, retained full text is at most ~160 KiB (≈40k
+/// tokens at 4 bytes/token) unless the single newest result
+/// alone exceeds it — worst case one 256 KiB file_diff
+/// (~265 KiB wrapped, ≈66k tokens), and then nothing else is
+/// retained. The token ceiling remains the hard outer wall.
+const DIET_RETAIN_MAX_BYTES: usize = 160 * 1024;
 /// Byte cap for a dieted tool-result body, marker included.
 const DIET_TRUNCATE_TO: usize = 512;
 /// Upper bound on the rendered marker (`… {DIET_MARKER} {n}
@@ -270,32 +286,81 @@ fn diet_one_tool_message(content: &str) -> String {
     )
 }
 
-/// History diet (#555): truncate older retained tool results
-/// in place so resent prompt growth per round plateaus
-/// instead of compounding; the most recent
-/// `DIET_RETAIN_FULL` tool results stay verbatim. Every
+/// Coverage key for diet retention (CAD-66 §2): the tool
+/// name plus its principal argument (path, pattern, or
+/// prefix), falling back to the raw arguments when no
+/// principal string parses. The newest result per key is
+/// the retention candidate; older same-key results diet.
+fn coverage_key(call: &ToolCall, args: Option<&Value>) -> String {
+    let principal = args
+        .and_then(|a| {
+            string_arg(a, "path")
+                .or_else(|| string_arg(a, "pattern"))
+                .or_else(|| string_arg(a, "prefix"))
+        })
+        .unwrap_or_else(|| call.arguments.clone());
+    format!("{}:{principal}", call.name)
+}
+
+/// History diet (#555, coverage retention CAD-66 §2):
+/// truncate retained tool results in place so resent prompt
+/// growth per round plateaus instead of compounding. The
+/// newest result per coverage key stays verbatim up to
+/// `DIET_RETAIN_MAX_PATHS` keys and `DIET_RETAIN_MAX_BYTES`
+/// retained bytes (newest result excepted from the byte
+/// bound); everything else diets to the 512B form. Every
 /// message this pass (or an earlier one) truncated is
 /// recorded in `dieted_ids` by tool-call id: daemon-side
 /// state the no-progress detector uses to tell a genuine
 /// repeat from a re-read recovering a truncated result. The
 /// set is accumulated here, never read back from marker text.
-fn diet_history(messages: &mut [ChatMessage], dieted_ids: &mut HashSet<String>) {
-    let tool_idx: Vec<usize> = messages
-        .iter()
-        .enumerate()
-        .filter(|(_, m)| matches!(m.role, crate::llm::types::Role::Tool) && m.content.is_some())
-        .map(|(i, _)| i)
-        .collect();
-    let keep_from = tool_idx.len().saturating_sub(DIET_RETAIN_FULL);
-    for &i in &tool_idx[..keep_from] {
-        if let Some(content) = messages[i].content.as_deref() {
+fn diet_history(
+    messages: &mut [ChatMessage],
+    dieted_ids: &mut HashSet<String>,
+    coverage_keys: &HashMap<String, String>,
+) {
+    let mut tool_msgs: Vec<(usize, String, usize)> = Vec::new();
+    for (i, m) in messages.iter().enumerate() {
+        if matches!(m.role, crate::llm::types::Role::Tool) {
+            if let Some(content) = &m.content {
+                let key = m
+                    .tool_call_id
+                    .as_ref()
+                    .and_then(|id| coverage_keys.get(id))
+                    .cloned()
+                    .unwrap_or_else(|| format!("call:{}", m.tool_call_id.as_deref().unwrap_or("")));
+                tool_msgs.push((i, key, content.len()));
+            }
+        }
+    }
+    let mut keep: HashSet<usize> = HashSet::new();
+    let mut seen_keys: HashSet<String> = HashSet::new();
+    let mut retained_bytes: usize = 0;
+    for (idx, key, len) in tool_msgs.iter().rev() {
+        if !seen_keys.insert(key.clone()) {
+            continue;
+        }
+        if keep.len() >= DIET_RETAIN_MAX_PATHS {
+            continue;
+        }
+        if !keep.is_empty() && retained_bytes + *len > DIET_RETAIN_MAX_BYTES {
+            continue;
+        }
+        keep.insert(*idx);
+        retained_bytes += *len;
+    }
+    for (i, _, _) in &tool_msgs {
+        if keep.contains(i) {
+            continue;
+        }
+        if let Some(content) = messages[*i].content.as_deref() {
             let dieted = diet_one_tool_message(content);
             if dieted != content {
-                if let Some(id) = messages[i].tool_call_id.clone() {
+                if let Some(id) = messages[*i].tool_call_id.clone() {
                     dieted_ids.insert(id);
                 }
             }
-            messages[i].content = Some(dieted);
+            messages[*i].content = Some(dieted);
         }
     }
 }
@@ -418,6 +483,10 @@ pub async fn run_finder_loop<C: ChatClient>(
     let mut evidence: HashSet<String> = HashSet::new();
     let mut candidates_emitted: usize = 0;
     let mut dieted_ids: HashSet<String> = HashSet::new();
+    // Tool-call id -> diet coverage key, recorded per
+    // executed call so the diet can retain the newest result
+    // per distinct path/pattern (CAD-66 §2).
+    let mut coverage_keys: HashMap<String, String> = HashMap::new();
     let mut pair_seen: HashMap<(Vec<(String, String)>, u64), PairInfo> = HashMap::new();
     let mut strikes: u32 = 0;
     let mut finder_tokens: u64 = 0;
@@ -476,7 +545,7 @@ pub async fn run_finder_loop<C: ChatClient>(
                 ));
             }
         }
-        diet_history(&mut messages, &mut dieted_ids);
+        diet_history(&mut messages, &mut dieted_ids, &coverage_keys);
         let mut request = ChatRequest::new(model, messages.clone());
         request.tools = RepoTools::tool_defs();
         request.tool_choice = Some("auto".to_string());
@@ -598,6 +667,7 @@ pub async fn run_finder_loop<C: ChatClient>(
             if let Some(args) = &args_value {
                 record_evidence(&mut evidence, call, args, &result);
             }
+            coverage_keys.insert(call.id.clone(), coverage_key(call, args_value.as_ref()));
             executed_calls += 1;
             let text = tool_result_message(&result, inputs.secret.as_deref());
             tool_bytes = tool_bytes.saturating_add(text.len());
