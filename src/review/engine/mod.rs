@@ -119,9 +119,9 @@ pub(crate) enum LaneResult {
 /// failing, carried into run totals. `error` keeps the
 /// full cause for reap classification (Cancelled aborts;
 /// the first failure in lane order is the zero-Ok return);
-/// later slices map this onto the scrubbed wire record.
-/// `model_used` is carried for that mapping (the capture
-/// join reads it); the interim totals path does not.
+/// the reap maps this onto the scrubbed wire record
+/// (`synth::lane_failure_records`). `model_used` is
+/// carried for that mapping (the capture join reads it).
 #[allow(dead_code)]
 pub(crate) struct LaneFailure {
     pub error: CaduceusError,
@@ -159,6 +159,19 @@ impl LaneFailure {
         )
     }
 }
+
+/// WA-3 all-skipped literal (O-1 shape, mirrored from the
+/// loop deadline reasons): every lane skipped pre-launch and
+/// static empty publishes nothing.
+pub const NO_FINDER_LANE_RAN_DEADLINE_LITERAL: &str =
+    "no finder lane ran: wall-clock deadline reached before any lane launched";
+
+/// Reserved WA-3 token-ceiling literal. Present-but-
+/// unreachable in 2.2: its producer is the 2.3 token-ceiling
+/// skip, and in-loop ceiling exhaustion is degraded-Ok
+/// (never a skip), so no code path emits this string.
+pub const NO_FINDER_LANE_RAN_TOKEN_CEILING_LITERAL: &str =
+    "no finder lane ran: token ceiling reached before any lane launched";
 
 async fn wait_cancelled(token: &Option<CancellationToken>) {
     match token {
@@ -307,84 +320,86 @@ pub async fn run_engine<C: ChatClient>(
         .collect();
     let lane_outcomes = futures_util::future::join_all(lane_futures).await;
 
-    // Reap (lane-definition order — each outcome carries its
-    // lane): Cancelled is never isolated — after every lane
-    // future has been reaped the run aborts with it and
-    // nothing publishes. Any other failure isolates when at
-    // least one lane is Ok: its pre-failure usage carries
-    // into the run totals and the lane is named in the
-    // degraded note. Zero Ok lanes keeps the
-    // first-failure-in-lane-order Err; all-skipped keeps the
-    // synthetic degrade below. Both zero-Ok shapes stay
-    // verbatim until the reap-rules slice owns them.
+    // Reap rules 1\u20134, in lane-definition order (join_all over
+    // LANES-ordered futures; each outcome carries its lane \u2014
+    // never completion order, never positional pairing):
+    // Rule 1 \u2014 first Cancelled aborts after the full reap,
+    // nothing publishes; Rule 2 \u2014 other failures isolate:
+    // captures/drops merge over Ok lanes only, while failed
+    // lanes contribute their carried usage/tool calls at
+    // the single merge site below; Rule 3 \u2014 degraded-Ok is
+    // in the Ok set; Rule 4 \u2014 skips collect, never failures.
+    // Zero-Ok publish shapes are WA-3's (below, once static
+    // is known), not the reap's.
     let mut ok_outcomes: Vec<finder::FinderOutcome> = Vec::new();
-    let mut failures: Vec<LaneFailure> = Vec::new();
+    let mut failures: Vec<(&'static lanes::LaneDef, LaneFailure)> = Vec::new();
+    let mut skips: Vec<(&'static lanes::LaneDef, lanes::LaneSkip)> = Vec::new();
     let mut saw_cancelled = false;
-    let mut skipped_notes: Vec<String> = Vec::new();
-    let mut failure_notes: Vec<String> = Vec::new();
+    let mut ok_count = 0usize;
+    let mut ok_notes: Vec<String> = Vec::new();
     for outcome in lane_outcomes {
         let lane = outcome.lane;
         match outcome.result {
-            LaneResult::Ok(outcome) => ok_outcomes.push(outcome),
+            LaneResult::Ok(outcome) => {
+                ok_count += 1;
+                if let Some(note) = &outcome.degraded {
+                    ok_notes.push(note.clone());
+                }
+                ok_outcomes.push(outcome);
+            }
             LaneResult::Failed(failure) => {
                 if matches!(failure.error, CaduceusError::Cancelled) {
                     saw_cancelled = true;
                 } else {
-                    // Static lane id only — no error text in
-                    // the interim note (wire mapping and
-                    // scrubbing are a later slice).
-                    failure_notes.push(format!("lane {} failed", lane.id));
-                    failures.push(failure);
+                    failures.push((lane, failure));
                 }
             }
-            LaneResult::Skipped(skip) => {
-                skipped_notes.push(format!("lane {} skipped ({})", lane.id, skip.as_str()));
-            }
+            LaneResult::Skipped(skip) => skips.push((lane, skip)),
         }
     }
     if saw_cancelled {
         return Err(CaduceusError::Cancelled);
     }
-    if ok_outcomes.is_empty() && !failures.is_empty() {
-        // Zero Ok lanes: preserve the first-failure-in-lane-
-        // order Err verbatim until the reap-rules slice owns
-        // the zero-Ok publish shapes.
-        let first = failures.into_iter().next().expect("non-empty failures");
-        return Err(first.error);
-    }
-    if ok_outcomes.is_empty() {
-        // No lane ran (every lane skipped pre-launch): preserve
-        // the pre-2.2 degrade contract — an empty pass with the
-        // shipped incomplete-review note, never a hang. The
-        // WA-3 no-publish Err for this shape is a later slice
-        // (test-spec P13).
-        ok_outcomes.push(finder::FinderOutcome {
-            captures: Vec::new(),
-            drops: Vec::new(),
-            usage_responses: Vec::new(),
-            model_used: inputs.model.clone(),
-            tool_calls: 0,
-            degraded: Some("incomplete review: wall-clock deadline reached".to_string()),
-            suspect_decode_failures: 0,
-        });
+    // Wire records from the single mapping fn; the O-6
+    // aggregate renders its `<class>` from these records.
+    let failure_refs: Vec<(&str, &CaduceusError)> = failures
+        .iter()
+        .map(|(lane, f)| (lane.id, &f.error))
+        .collect();
+    let lane_failure_records = synth::lane_failure_records(&failure_refs, inputs.secret.as_deref());
+    let class_by_lane: std::collections::HashMap<&'static str, &str> = failures
+        .iter()
+        .zip(lane_failure_records.iter())
+        .map(|((lane, _), record)| (lane.id, record.class.as_str()))
+        .collect();
+    let finder_model = ok_outcomes.first().map(|o| o.model_used.clone());
+
+    let static_report = static_analysis::run_static(prep);
+    // WA-3 publish precondition \u2014 the single seat between
+    // static-known and dedupe, reading `static_report`
+    // directly: zero Ok lanes publish only when static
+    // produced findings (static-only publish). Bare
+    // `CaduceusError` returns; capture carriage on `Err`
+    // defers to the later capture order.
+    if ok_count == 0 && static_report.findings.is_empty() {
+        if let Some((_, first)) = failures.into_iter().next() {
+            return Err(first.error);
+        }
+        return Err(CaduceusError::Other(
+            NO_FINDER_LANE_RAN_DEADLINE_LITERAL.to_string(),
+        ));
     }
 
     // Merge Ok lanes in lane-definition order into the single
     // outcome the downstream stages consume. Failed lanes
     // contribute usage and tool calls only (their captures
-    // die with the lane); this is the single interim addition
-    // point the reap-rules slice consolidates — failed usage
-    // must never be added anywhere else.
-    let model_used = ok_outcomes
-        .first()
-        .map(|o| o.model_used.clone())
-        .unwrap_or_default();
-    let mut degraded_notes: Vec<String> = ok_outcomes
-        .iter()
-        .filter_map(|o| o.degraded.clone())
-        .collect();
-    degraded_notes.extend(skipped_notes);
-    degraded_notes.extend(failure_notes);
+    // die with the lane) \u2014 this merge is the single addition
+    // point for failed-carried totals: failed usage must
+    // never be added anywhere else. The merged usage vec is
+    // the lane-ordered concatenation of Ok-lane vectors
+    // followed by failed lanes' carried usage in lane
+    // order; there are no per-lane placeholder slots.
+    let model_used = finder_model.clone().unwrap_or_default();
     let mut merged = finder::FinderOutcome {
         captures: Vec::new(),
         drops: Vec::new(),
@@ -403,16 +418,46 @@ pub async fn run_engine<C: ChatClient>(
             .suspect_decode_failures
             .saturating_add(ok.suspect_decode_failures);
     }
-    for failure in failures {
+    for (_, failure) in failures {
         merged.usage_responses.extend(failure.usage_responses);
         merged.tool_calls = merged.tool_calls.saturating_add(failure.tool_calls);
     }
-    if !degraded_notes.is_empty() {
-        merged.degraded = Some(degraded_notes.join("; "));
+    // O-6 aggregate: lane-ordered failure/skip clauses with
+    // each failure's wire `<class>`, the Ok-notes tail, and
+    // the `findings from N of M lanes` trailer; composed
+    // before the single scrub downstream (scrub site
+    // unchanged). No failed/skipped lanes \u21d2 the legacy
+    // `"; "` join of Ok notes, byte-identical. The
+    // `Incomplete review:` prefix is `build_summary`'s \u2014
+    // the note carries none of its own.
+    let mut clauses: Vec<String> = Vec::new();
+    for lane in lanes::LANES {
+        if let Some(class) = class_by_lane.get(lane.id) {
+            clauses.push(format!("lane {} failed ({class})", lane.id));
+        } else if let Some((_, skip)) = skips
+            .iter()
+            .find(|(skipped, _)| std::ptr::eq(*skipped, lane))
+        {
+            clauses.push(format!("lane {} skipped ({})", lane.id, skip.as_str()));
+        }
     }
+    merged.degraded = if clauses.is_empty() {
+        (!ok_notes.is_empty()).then(|| ok_notes.join("; "))
+    } else {
+        let mut text = format!(
+            "{}; findings from {} of {} lanes.",
+            clauses.join("; "),
+            ok_count,
+            lanes::LANES.len()
+        );
+        if !ok_notes.is_empty() {
+            text.push_str("; ");
+            text.push_str(&ok_notes.join("; "));
+        }
+        Some(text)
+    };
     let outcome = merged;
 
-    let static_report = static_analysis::run_static(prep);
     let mut merged = outcome.findings();
     merged.extend(static_report.findings);
     let deduped = dedupe::dedupe_findings(merged);
@@ -587,7 +632,7 @@ pub async fn run_engine<C: ChatClient>(
     let summary_degraded = degraded_reason.clone();
 
     let meta = synth::build_meta(
-        Some(outcome.model_used.clone()),
+        finder_model,
         verifier_model,
         gate_entered,
         usage,
@@ -598,6 +643,7 @@ pub async fn run_engine<C: ChatClient>(
         // Callers pass `None` to have the run stamped at
         // completion here — never sampled before the run (M6).
         inputs.finished_at.or_else(|| Some(chrono::Utc::now())),
+        lane_failure_records,
     );
 
     // Drop histogram: finder drops merged with gate drops
