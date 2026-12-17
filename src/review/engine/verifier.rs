@@ -25,7 +25,9 @@ use crate::llm::client::ChatClient;
 use crate::llm::types::{ChatMessage, ChatRequest, ReasoningEffort, ResponseFormat};
 use crate::review::gate::{GateErrorClass, VerifierHalf};
 use crate::review::packs::CORE_PACK;
-use crate::review::{category_wire_name, FindingV3, TokenUsage, VerifierOutcomeV3};
+use crate::review::{
+    category_wire_name, FindingV3, TokenUsage, VerifierOutcomeV3, MAX_MODEL_NAME_BYTES,
+};
 
 /// Per-context-fence body cap (R-G1).
 pub const VERIFIER_CONTEXT_FENCE_BYTES: usize = 8 * 1024;
@@ -332,7 +334,7 @@ pub async fn verify_cluster<C: ChatClient>(
         Err(error) => return Err(error),
     };
     if !response.model.is_empty() {
-        model_reported = Some(response.model.clone());
+        model_reported = Some(truncate_bytes(&response.model, MAX_MODEL_NAME_BYTES));
     }
     usage.push(response.usage);
     let mut attempts: u8 = 1;
@@ -380,7 +382,7 @@ pub async fn verify_cluster<C: ChatClient>(
                 Err(error) => return Err(error),
             };
             if !response.model.is_empty() {
-                model_reported = Some(response.model.clone());
+                model_reported = Some(truncate_bytes(&response.model, MAX_MODEL_NAME_BYTES));
             }
             usage.push(response.usage);
             match decode_outcome(response.content.as_deref().unwrap_or_default(), inputs) {

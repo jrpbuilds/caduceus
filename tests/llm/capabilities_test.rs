@@ -23,11 +23,11 @@ use caduceus::executor::{Executor, ExecutorOutcome, ExecutorSpec};
 use caduceus::github::{Client, HttpCache};
 use caduceus::install::{atomic_write_0600_calls_for_tests, recover_temp_artifacts};
 use caduceus::llm::capabilities::{
-    apply_strike, capabilities_path, is_snapshot_excluded_name, key_fingerprint, load_capabilities,
-    merge_tick_flush, normalise_origin, row_key, save_capabilities, seeded_level,
-    snapshot_copy_entries, CapabilitiesFile, CapabilityRow, LoadedCapabilities, RowSource,
-    StructuredVerdicts, TickCapabilityEntry, TierVerdict, ToolsVerdicts, CAPABILITIES_FILE_NAME,
-    MAX_CAPABILITIES_FILE_BYTES, SNAPSHOT_COPY_FILE_NAMES,
+    apply_finder_strike_scope, apply_strike, capabilities_path, is_snapshot_excluded_name,
+    key_fingerprint, load_capabilities, merge_tick_flush, normalise_origin, row_key,
+    save_capabilities, seeded_level, snapshot_copy_entries, CapabilitiesFile, CapabilityRow,
+    LoadedCapabilities, RowSource, StructuredVerdicts, TickCapabilityEntry, TierVerdict,
+    ToolsVerdicts, CAPABILITIES_FILE_NAME, MAX_CAPABILITIES_FILE_BYTES, SNAPSHOT_COPY_FILE_NAMES,
 };
 use caduceus::meta::TickOutcome;
 use caduceus::orchestration::{
@@ -117,6 +117,42 @@ fn merged_row(stored: &LoadedCapabilities, entry: &TickCapabilityEntry) -> Optio
 // ---------------------------------------------------------------------
 // Strike apply (S-04/S-05/S-06)
 // ---------------------------------------------------------------------
+
+/// REV524-F4: a finder strike signal scopes to the finder
+/// entry only; the verifier entry flushes at zero and its
+/// persisted row does not move.
+#[test]
+fn rev524_f4_strike_scoped_to_finder_entry() {
+    let finder = tick_entry(Some(tick_row(1, 1, T1)), 1, 0, T2);
+    let mut verifier = tick_entry(Some(tick_row(1, 1, T1)), 1, 0, T2);
+    verifier.model = "verifier-model".to_string();
+    verifier.key = row_key(ORIGIN, "verifier-model", "nokey");
+    let mut entries = vec![finder.clone(), verifier];
+    apply_finder_strike_scope(&mut entries, MODEL, 7);
+    assert_eq!(
+        entries[0].strike_signal, 7,
+        "finder entry carries the signal"
+    );
+    assert_eq!(entries[1].strike_signal, 0, "verifier entry stays zero");
+    let stored = stored_loaded(vec![
+        (row_key(ORIGIN, MODEL, "nokey"), tick_row(1, 1, T1)),
+        (
+            row_key(ORIGIN, "verifier-model", "nokey"),
+            tick_row(1, 1, T1),
+        ),
+    ]);
+    let merged = merge_tick_flush(&stored, &entries).expect("merge");
+    let finder_row = merged
+        .rows
+        .get(&row_key(ORIGIN, MODEL, "nokey"))
+        .expect("finder row present");
+    let verifier_row = merged
+        .rows
+        .get(&row_key(ORIGIN, "verifier-model", "nokey"))
+        .expect("verifier row present");
+    assert_eq!(finder_row.suspect_strikes, 1, "finder strike applied");
+    assert_eq!(verifier_row.suspect_strikes, 0, "verifier strikes unmoved");
+}
 
 #[test]
 #[serial_test::serial]
@@ -948,6 +984,23 @@ async fn a5_rotated_key_tick_entry_seeds_nothing() {
 // S-02 coalesced persist: exactly one write; second tick relearns 0
 // ---------------------------------------------------------------------
 
+fn capture_record_count(state_dir: &Path) -> usize {
+    let dir = state_dir.join(caduceus::review::engine::capture::CAPTURE_DIR_NAME);
+    std::fs::read_dir(&dir)
+        .map(|entries| {
+            entries
+                .filter_map(Result::ok)
+                .filter(|entry| {
+                    entry
+                        .file_name()
+                        .to_str()
+                        .is_some_and(|name| name.starts_with("run-") && name.ends_with(".json"))
+                })
+                .count()
+        })
+        .unwrap_or(0)
+}
+
 #[tokio::test]
 #[serial_test::serial]
 async fn s02_mid_run_bump_persists_once_and_reseeds() {
@@ -967,8 +1020,13 @@ async fn s02_mid_run_bump_persists_once_and_reseeds() {
     assert_eq!(outcome, TickOutcome::Processed);
     assert_eq!(
         atomic_write_0600_calls_for_tests() - before,
+        2,
+        "one coalesced capabilities flush plus one capture persist per tick"
+    );
+    assert_eq!(
+        capture_record_count(&fixture.cfg.state_dir),
         1,
-        "exactly one coalesced capabilities write per tick"
+        "exactly one capture record persisted"
     );
 
     let row = fixture_capability_row(&fixture).expect("bump persisted");
@@ -987,8 +1045,13 @@ async fn s02_mid_run_bump_persists_once_and_reseeds() {
     assert_eq!(outcome, TickOutcome::Processed);
     assert_eq!(
         atomic_write_0600_calls_for_tests() - before_second,
-        1,
-        "second tick also flushes exactly once"
+        2,
+        "second tick also flushes once plus one capture persist"
+    );
+    assert_eq!(
+        capture_record_count(&fixture.cfg.state_dir),
+        2,
+        "second tick persists exactly one more capture record"
     );
 
     let bodies = llm_bodies(&fixture.server).await;

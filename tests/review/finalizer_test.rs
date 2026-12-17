@@ -1349,7 +1349,7 @@ async fn native_v3_row_publishes_through_canonical_renderer() {
             findings: vec![],
         }),
         meta: caduceus::review::RunMetaV3 {
-            engine_version: "caduceus-engine-2".to_string(),
+            engine_version: "caduceus-engine-3".to_string(),
             finder_model: Some("test-model".to_string()),
             verifier_model: None,
             synth_model: None,

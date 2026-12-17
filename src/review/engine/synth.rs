@@ -5,13 +5,14 @@
 //! Phase 2 verifier gate lands (B7).
 
 use super::prep::PrepBundle;
+use crate::review::packs::RUBRIC_VERSION;
 use crate::review::{
     FindingV3, RunMetaV3, Severity, TokenUsage, MAX_DEGRADED_REASON_BYTES, MAX_REVIEW_SUMMARY_BYTES,
 };
 
 /// Engine version stamped into every native v3 row's meta.
 /// Provenance only — never a calibration-stratum input (R-8a).
-pub const ENGINE_VERSION: &str = "caduceus-engine-2";
+pub const ENGINE_VERSION: &str = "caduceus-engine-3";
 
 /// Per-field usage denominators (WA-1): one `complete()`
 /// response is the unit. `calls_total` counts every response
@@ -128,6 +129,7 @@ pub fn build_summary(
     drops: &[(String, u64)],
     degraded: Option<&str>,
     provisional: bool,
+    truncated_clusters: u32,
 ) -> String {
     let (blocking, warning, suggestion) = severity_counts(findings);
     let mut out = String::new();
@@ -163,19 +165,28 @@ pub fn build_summary(
             out.push_str(&format!("- {reason}: {count}\n"));
         }
     }
+    if truncated_clusters > 0 {
+        out.push_str(&format!(
+            "\n{truncated_clusters} deduped cluster(s) truncated at the dedupe cap.\n"
+        ));
+    }
     truncate_bytes(&out, MAX_REVIEW_SUMMARY_BYTES)
 }
 
 /// Assemble native-run meta. `finder_model` is the model actually
-/// called (response-reported when available, else requested).
-/// Verifier/synth model stamps and rubric emission arrive with
-/// their stage PRs (2.1/2.3) — until then they stay `None`;
-/// `gate_ran` stays `false` and `lane_failures` empty (no lanes
-/// or gate exist yet). `degraded_reason` must already be
-/// blob-scrubbed by the caller (see [`scrub_blob_field`]).
+/// called (response-reported when available, else requested);
+/// `verifier_model` is the last completed verifier response's
+/// reported model (DV-6 stage-entry stamps derive here:
+/// `rubric_version` is stamped iff `gate_entered`, so the
+/// stamp-without-flag shape is unrepresentable through this
+/// seam). `lane_failures` stays empty (lanes arrive in 2.2).
+/// `degraded_reason` must already be blob-scrubbed by the
+/// caller (see [`scrub_blob_field`]).
 #[allow(clippy::too_many_arguments)]
 pub fn build_meta(
     finder_model: Option<String>,
+    verifier_model: Option<String>,
+    gate_entered: bool,
     usage: Option<TokenUsage>,
     counts: UsageCounts,
     degraded_reason: Option<String>,
@@ -186,15 +197,15 @@ pub fn build_meta(
     RunMetaV3 {
         engine_version: ENGINE_VERSION.to_string(),
         finder_model,
-        verifier_model: None,
+        verifier_model,
         synth_model: None,
         usage,
         tool_calls,
         started_at,
         finished_at,
         migrated_from_schema_version: None,
-        rubric_version: None,
-        gate_ran: false,
+        rubric_version: gate_entered.then_some(RUBRIC_VERSION),
+        gate_ran: gate_entered,
         lane_failures: Vec::new(),
         degraded_reason,
         usage_calls_total: counts.calls_total,

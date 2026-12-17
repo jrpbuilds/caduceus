@@ -735,7 +735,7 @@ fn v3_result_doc() -> String {
         "status": "success",
         "review": { "verdict": "pass", "summary": "summary-v3", "findings": [] },
         "meta": {
-            "engine_version": "caduceus-engine-2",
+            "engine_version": "caduceus-engine-3",
             "finder_model": "finder-x",
             "verifier_model": null,
             "synth_model": null,

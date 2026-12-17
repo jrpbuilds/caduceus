@@ -261,9 +261,10 @@ pub fn assemble_capture(input: CaptureAssembly<'_>) -> CaptureRecord {
             (None, None)
         } else {
             debug_assert!(
-                verified.outcome.is_some()
-                    || !matches!(verified.half, VerifierHalf::Outcome { .. }),
-                "outcome half must carry an outcome record"
+                !matches!(verified.half, VerifierHalf::Outcome { .. })
+                    || verified.outcome.is_some()
+                    || verified.sends == 0,
+                "sent outcome rows must carry an outcome record"
             );
             match (&verified.half, &verified.outcome) {
                 (

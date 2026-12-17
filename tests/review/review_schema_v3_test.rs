@@ -156,7 +156,7 @@ fn native_v3() -> ReviewResultV3 {
             }],
         }),
         meta: RunMetaV3 {
-            engine_version: "caduceus-engine-2".to_string(),
+            engine_version: "caduceus-engine-3".to_string(),
             finder_model: Some("finder-x".to_string()),
             verifier_model: Some("verifier-x".to_string()),
             synth_model: None,
@@ -957,7 +957,7 @@ fn t24_rubric_strata_inferred_never_stored() {
         rubric_stratum(&doc.meta, &doc.review.as_ref().unwrap().findings),
         RubricStratum::Unstamped
     );
-    doc.meta.engine_version = "caduceus-engine-2".to_string();
+    doc.meta.engine_version = "caduceus-engine-3".to_string();
     assert_eq!(
         rubric_stratum(&doc.meta, &doc.review.as_ref().unwrap().findings),
         RubricStratum::Unstamped

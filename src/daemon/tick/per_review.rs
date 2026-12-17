@@ -795,6 +795,7 @@ struct CapabilityFlushGuard {
     client: Arc<crate::llm::client::ReqwestChatClient>,
     entries: Vec<crate::llm::capabilities::TickCapabilityEntry>,
     strike_signal: u32,
+    finder_model: String,
 }
 
 impl Drop for CapabilityFlushGuard {
@@ -806,9 +807,16 @@ impl Drop for CapabilityFlushGuard {
         let mut entries = std::mem::take(&mut self.entries);
         for entry in &mut entries {
             entry.live_level = self.client.model_ladder_level(&entry.model);
-            entry.strike_signal = self.strike_signal;
             entry.now.clone_from(&now);
         }
+        // REV524-F4: the strike signal describes finder
+        // behaviour — scoped to the finder-model entry only;
+        // the verifier entry flushes with zero.
+        crate::llm::capabilities::apply_finder_strike_scope(
+            &mut entries,
+            &self.finder_model,
+            self.strike_signal,
+        );
         let path = crate::llm::capabilities::capabilities_path(&self.state_dir);
         let stored = crate::llm::capabilities::load_capabilities(&path);
         match crate::llm::capabilities::merge_tick_flush(&stored, &entries) {
@@ -862,6 +870,23 @@ async fn run_review_claim_in_process(
     let model = match cfg.llm.require_model() {
         Ok(model) => model.to_string(),
         Err(err) => {
+            return handle_review_infra_or_retry(cfg, guard, &err, FailureClass::Terminal).await;
+        }
+    };
+
+    // Verifier model resolved beside the finder model (VM3):
+    // unresolvable takes the same Terminal route before prep
+    // burns effort — never a silent fallback to unverified.
+    // (`model_for_verifier` falls back to the base model, so
+    // after `require_model` succeeds this arm is defensive
+    // parity, handled identically.)
+    let verifier_model = match cfg.llm.model_for_verifier() {
+        Some(verifier_model) => verifier_model.to_string(),
+        None => {
+            let err = CaduceusError::Config(
+                "a verifier model is required for the 3.0 in-process engine (set the verifier model or the base LLM model)"
+                    .to_string(),
+            );
             return handle_review_infra_or_retry(cfg, guard, &err, FailureClass::Terminal).await;
         }
     };
@@ -943,6 +968,7 @@ async fn run_review_claim_in_process(
             // seeded below text tier — lands with 2.1 against
             // this same hand-off. Zero until then.
             strike_signal: 0,
+            finder_model: model.clone(),
         }
     };
 
@@ -1120,6 +1146,7 @@ async fn run_review_claim_in_process(
             instruction: (!cfg.worker_instruction.trim().is_empty())
                 .then(|| cfg.worker_instruction.clone()),
             model,
+            verifier_model,
             cancel: Some(run_cancel),
             use_tools: true,
             budgets: LoopBudgets {
@@ -1139,8 +1166,8 @@ async fn run_review_claim_in_process(
     if merge_skip_if_killed(&mut merge_watch, guard, &target, &run_id).await {
         return Ok(TickOutcome::Processed);
     }
-    let result = match engine_result {
-        Ok(result) => result,
+    let (result, capture) = match engine_result {
+        Ok(pair) => pair,
         Err(err) => {
             if merge_skip_if_killed(&mut merge_watch, guard, &target, &run_id).await {
                 return Ok(TickOutcome::Processed);
@@ -1150,6 +1177,23 @@ async fn run_review_claim_in_process(
             return handle_review_infra_or_retry(cfg, guard, &err, class).await;
         }
     };
+
+    // Capture persistence is fail-soft and precedes the
+    // history publish: an orphan capture on a later publish
+    // failure is harmless (retention prunes it), while a blob
+    // without its capture would be a sweep gap. A refused
+    // write warns and never alters the publish path.
+    match crate::review::engine::capture::persist_capture(guard.state_dir(), &capture) {
+        crate::review::engine::capture::CapturePersist::Written(_) => {}
+        crate::review::engine::capture::CapturePersist::Skipped(reason) => {
+            tracing::warn!(
+                target: "caduceus",
+                event = "capture_persist_skipped",
+                reason,
+                "capture record not persisted; blob publishes alone"
+            );
+        }
+    }
 
     // Persist exactly like the worker path (steps 11/11.5/12):
     // history row first, completion observation, then Done.

@@ -97,6 +97,9 @@ pub struct FinderOutcome {
     pub tool_calls: u32,
     /// Loop degradation note (Phase 1.5); `None` on clean runs.
     pub degraded: Option<String>,
+    /// Per-item decode failures in the parse that produced
+    /// this outcome (R-G4 sink; threaded into capture).
+    pub suspect_decode_failures: u32,
 }
 
 impl FinderOutcome {
@@ -173,6 +176,11 @@ pub(crate) struct ParsedCandidates {
     pub candidates: Vec<Candidate>,
     pub drops: Vec<CapturedDrop>,
     pub item_count: usize,
+    /// Per-item decode failures in this parse (R-G4 sink):
+    /// labelled drops and the excess aggregate both count,
+    /// one per malformed item; root-document faults error
+    /// instead and never reach this counter.
+    pub suspect_decode_failures: u32,
 }
 
 #[derive(Debug, Deserialize)]
@@ -311,10 +319,12 @@ pub(crate) fn parse_candidates(content: &str) -> Result<ParsedCandidates, String
     // histogram total stays exact.
     let mut labelled = 0usize;
     let mut excess: u64 = 0;
+    let mut suspect_decode_failures: u32 = 0;
     for raw in &doc.findings {
         match serde_json::from_str::<Candidate>(raw.get()) {
             Ok(cand) => candidates.push(cand),
             Err(_) => {
+                suspect_decode_failures = suspect_decode_failures.saturating_add(1);
                 if labelled < MAX_CANDIDATES_PRE_RESOLUTION {
                     drops.push(CapturedDrop {
                         reason: DROP_INVALID,
@@ -345,6 +355,7 @@ pub(crate) fn parse_candidates(content: &str) -> Result<ParsedCandidates, String
         candidates,
         drops,
         item_count,
+        suspect_decode_failures,
     })
 }
 
@@ -926,6 +937,7 @@ pub async fn run_finder_single<C: ChatClient>(
                         model_used,
                         tool_calls: 0,
                         degraded: None,
+                        suspect_decode_failures: parsed.suspect_decode_failures,
                     });
                 }
                 // Candidates existed but all dropped: one repair

@@ -148,6 +148,10 @@ name = "engine_loop_test"
 path = "tests/review/engine_loop_test.rs"
 
 [[test]]
+name = "engine_wiring_test"
+path = "tests/review/engine_wiring_test.rs"
+
+[[test]]
 name = "worktree_test"
 path = "tests/repo/worktree_test.rs"
 

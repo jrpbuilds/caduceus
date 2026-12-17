@@ -235,7 +235,7 @@ fn multibyte_snippet_respects_byte_budget_and_validates() {
             findings: report.findings,
         }),
         meta: caduceus::review::RunMetaV3 {
-            engine_version: "caduceus-engine-2".to_string(),
+            engine_version: "caduceus-engine-3".to_string(),
             finder_model: None,
             verifier_model: None,
             synth_model: None,
