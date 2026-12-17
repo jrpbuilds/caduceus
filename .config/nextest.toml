@@ -30,6 +30,25 @@ default-filter = "not test(/release_binary_canary/)"
 filter = "test(test_ac04_cron_install_happy) or test(test_ac06_doctor_and_status) or test(test_ac07_gateway_prerequisite) or test(test_ac08_update_preserves_state) or test(test_ac10_uninstall_preserves_user_state)"
 platform = "x86_64-unknown-linux-gnu"
 
+# Issue #568: AC-01/AC-05 each pay a full `hermes plugins enable`
+# (dependency resolve+install). Measured isolated enable ~32s
+# after the harness fix (lazy installs off, shared warm uv
+# cache), ~57-63s before it, and >90s under full-suite load
+# pre-fix. The two tests are serialized against each other
+# (each enable is CPU/IO-heavy; running both at once under
+# suite load is what pushed them over budget) and get a 360s
+# slow-timeout — above the worst-case chain (enable 180s inner
+# bound + list/cron 60s bounds) so the in-test bounds, not
+# nextest, remain the failure signal.
+[test-groups]
+hermes-lifecycle-serial = { max-threads = 1 }
+
+[[profile.default.overrides]]
+filter = "test(test_ac01_plugin_install) or test(test_ac05_cron_install_no_setup)"
+platform = "x86_64-unknown-linux-gnu"
+slow-timeout = "360s"
+test-group = "hermes-lifecycle-serial"
+
 # Weekly profile used by the schedule trigger in ci.yml (issue #205).
 # Profiles inherit from `default` unless `inherits` says otherwise, so
 # this profile keeps the 120s slow-timeout and the override above, and

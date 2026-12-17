@@ -91,9 +91,14 @@ const HERMES_CMD_TIMEOUT: Duration = Duration::from_secs(60);
 /// cache. 240s gives a wide margin.
 const HERMES_SETUP_TIMEOUT: Duration = Duration::from_secs(240);
 
-/// Timeout for `hermes plugins enable`. A quiet run is quick; a loaded
-/// host has been seen to take just over 30s, so the bound sits above that.
-const HERMES_ENABLE_TIMEOUT: Duration = Duration::from_secs(90);
+/// Timeout for `hermes plugins enable` (issue #568 measurements,
+/// 2026-12-17): isolated enable measured 57s (lazy installs on) /
+/// 63s (cold uv cache) / 32s (warm shared uv cache), and exceeded
+/// 90s under full-suite load on the #566/#573 gates. The bound is
+/// ~3x the worst isolated measurement and ~5.6x the fixed-path
+/// measurement; the nextest override for AC-01/AC-05 (360s) sits
+/// above the whole test chain so nextest does not kill first.
+const HERMES_ENABLE_TIMEOUT: Duration = Duration::from_secs(180);
 
 // ---------------------------------------------------------------------------
 // Harness: find the real `hermes` binary on PATH.
@@ -215,6 +220,20 @@ fn hermetic_home(label: &str) -> (TempDir, PathBuf) {
 ///
 /// Returns `(exit_code, stdout, stderr)`. Panics if `hermes` cannot be
 /// spawned. Respects a generous timeout to avoid hanging CI.
+/// Shared uv cache for hermes subprocess dependency installs
+/// (issue #568): hermes otherwise resolves and installs the
+/// plugin's Python dependencies into a per-home `cache/uv`
+/// (~1.3GB cold download per fresh test home). Pointing
+/// `UV_CACHE_DIR` at one machine-wide cache under the temp
+/// dir amortizes the download across tests and runs (uv's
+/// cache is concurrency-safe); the per-enable install step
+/// measured 63s cold vs 32s warm. Respects `TMPDIR`.
+fn shared_uv_cache() -> PathBuf {
+    let cache = std::env::temp_dir().join("caduceus-hermes-uv-cache");
+    fs::create_dir_all(&cache).expect("create shared uv cache dir");
+    cache
+}
+
 fn run_hermes(
     hermes: &Path,
     home: &Path,
@@ -223,6 +242,19 @@ fn run_hermes(
 ) -> (i32, String, String) {
     let mut child = Command::new(hermes)
         .env("HERMES_HOME", home)
+        // Hermetic runs must not pay hermes' default-plugin
+        // lazy-install pass (issue #568): every fresh
+        // HERMES_HOME otherwise fetches the plugin catalog and
+        // installs four default plugins over the network
+        // (~22s of installs plus repeated discovery, measured
+        // in logs/default-plugins.log) before the caduceus
+        // command itself runs — and `plugins enable` waits on
+        // it. These tests exercise only the caduceus plugin;
+        // disabling lazy installs changes no caduceus
+        // behaviour (verified: enable/list/cron-install
+        // outputs and exit codes unchanged).
+        .env("HERMES_DISABLE_LAZY_INSTALLS", "1")
+        .env("UV_CACHE_DIR", shared_uv_cache())
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
