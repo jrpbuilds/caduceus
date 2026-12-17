@@ -268,6 +268,9 @@ fn admitted_model_shapes_load() {
         "llama3.1:8b".to_string(),
         "qwen2.5-coder:32b".to_string(),
         "org/model_name-1".to_string(),
+        // Permissive predicate admits unicode local-model names
+        // (second-pair N1 pin; A-strict would reject).
+        "café-model".to_string(),
         "a".repeat(256),
     ];
     for model in admitted {
