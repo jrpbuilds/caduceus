@@ -21,7 +21,7 @@ use super::dedupe::{Cluster, TruncatedClusters};
 use super::finder::FinderOutcome;
 use super::static_analysis::static_tier_for;
 use super::synth::scrub_blob_field_capped;
-use super::verifier::VerifiedCluster;
+use super::verifier::{SpanReadOutcome, VerifiedCluster};
 use crate::infra::install::atomic_write_0600;
 use crate::review::gate::{GateAction, GateDecision, GateErrorClass, VerifierHalf};
 use crate::review::{
@@ -29,8 +29,10 @@ use crate::review::{
 };
 
 /// Capture record schema version (own versioning, bumped
-/// only with a writer-side shape change).
-pub const CAPTURE_SCHEMA_VERSION: u32 = 1;
+/// only with a writer-side shape change). v2 adds the
+/// non-Option `span_read` outcome on every row; v1 rows
+/// carry no such key, absent by version definition.
+pub const CAPTURE_SCHEMA_VERSION: u32 = 2;
 /// Capture directory name under the daemon state dir.
 /// The store and the retention prune leg consume this
 /// const; the snapshot exclusion pins the same literal
@@ -140,6 +142,11 @@ pub struct CaptureRow {
     /// from `GateErrorClass::as_str()` (§4 ruling); error
     /// rows only, and never on static-exempt rows.
     pub verifier_error: Option<String>,
+    /// Verifier cited-span re-read outcome (closed enum,
+    /// externally tagged); threaded from the cluster's
+    /// `VerifiedCluster`, dropped rows included.
+    /// `NotAttempted` when the read never ran.
+    pub span_read: SpanReadOutcome,
     /// Decode tries entered: the initial send counts as
     /// attempt 1 even when transport fails before any decode
     /// runs; a repair-send failure leaves attempts at 1 (one
@@ -333,6 +340,7 @@ pub fn assemble_capture(input: CaptureAssembly<'_>) -> CaptureRecord {
             union_n: rep.evidence.len(),
             verifier,
             verifier_error,
+            span_read: verified.span_read,
             verify_attempts: verified.attempts,
             verify_sends: verified.sends,
             verifier_model_reported: verified.model_reported.clone(),

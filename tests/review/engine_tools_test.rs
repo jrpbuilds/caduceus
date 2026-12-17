@@ -3,7 +3,7 @@
 
 use caduceus::config::Config;
 use caduceus::repo::mirror::BareMirror;
-use caduceus::review::engine::tools::RepoTools;
+use caduceus::review::engine::tools::{ReadLinesError, RepoTools, SpanReadFailure};
 use caduceus::worktree::GitRunner;
 #[path = "../fixtures/mod.rs"]
 mod fixtures;
@@ -434,6 +434,54 @@ async fn read_lines_rejects_secret_and_bad_ranges() {
     assert!(tools.read_lines("../outside.rs", 1, 1).await.is_err());
 }
 
+/// #541 leg classification: `read_lines` failures carry the
+/// typed leg that rejected the read (never message text),
+/// and `BlobError` retains its payload at this layer only —
+/// the closed `span_read_failure` tag is all capture ever
+/// sees. The direct-secret name maps through the
+/// `validate_path` leg (`InvalidPath`); the renamed-secret
+/// leg is pinned in the renamed-source test above.
+#[tokio::test]
+async fn read_lines_classifies_failures_by_leg() {
+    let root = tempdir("tools-readlines-legs");
+    let (tools, _base, _head) = setup_tools(&root).await;
+
+    let invalid_path = tools
+        .read_lines("../outside.rs", 1, 1)
+        .await
+        .expect_err("traversal must deny");
+    assert!(matches!(invalid_path, ReadLinesError::InvalidPath));
+    assert_eq!(
+        invalid_path.span_read_failure(),
+        SpanReadFailure::InvalidPath
+    );
+
+    for (start, end) in [(0, 1), (3, 2)] {
+        let invalid_range = tools
+            .read_lines("src/main.rs", start, end)
+            .await
+            .expect_err("bad range must deny");
+        assert!(
+            matches!(invalid_range, ReadLinesError::InvalidRange),
+            "range {start}..={end} classified InvalidRange"
+        );
+        assert_eq!(
+            invalid_range.span_read_failure(),
+            SpanReadFailure::InvalidRange
+        );
+    }
+
+    let blob_err = tools
+        .read_lines("src/missing.rs", 1, 1)
+        .await
+        .expect_err("absent path must fail at the blob leg");
+    assert!(
+        matches!(&blob_err, ReadLinesError::BlobError(payload) if payload.to_string().contains("no such file at head")),
+        "blob payload retained in-process only: {blob_err:?}"
+    );
+    assert_eq!(blob_err.span_read_failure(), SpanReadFailure::BlobError);
+}
+
 /// Security B2: a file renamed FROM a secret path is denied by
 /// every content tool, not only `file_diff` — its bytes are
 /// secret bytes under a clean name.
@@ -496,7 +544,19 @@ async fn renamed_from_secret_is_denied_by_all_content_tools() {
         .await
         .expect_err("renamed-from-secret read_file must deny");
     assert!(err.to_string().contains("renamed from a secret"), "{err}");
-    assert!(tools.read_lines("visible.txt", 1, 1).await.is_err());
+    let renamed_err = tools
+        .read_lines("visible.txt", 1, 1)
+        .await
+        .expect_err("renamed-from-secret read_lines must deny");
+    assert!(
+        matches!(renamed_err, ReadLinesError::SecretDenied),
+        "renamed-secret leg classified SecretDenied: {renamed_err:?}"
+    );
+    assert_eq!(
+        renamed_err.span_read_failure(),
+        SpanReadFailure::SecretDenied,
+        "closed capture tag for the renamed-secret leg"
+    );
     assert!(tools.file_diff("visible.txt").await.is_err());
 
     let hits = tools.search("canaryvalue").await.expect("search runs");

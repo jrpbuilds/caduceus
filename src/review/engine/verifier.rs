@@ -10,6 +10,7 @@
 //! Wiring into `run_engine` lands in a later slice; this
 //! module is deliberately not called yet.
 
+use serde::Serialize;
 use std::time::Instant;
 
 use tokio_util::sync::CancellationToken;
@@ -17,7 +18,7 @@ use tokio_util::sync::CancellationToken;
 use super::finder::{heading_safe_path, untrusted_block, MAX_REPAIR_NOTE_BYTES};
 use super::prep::PrepBundle;
 use super::synth::{scrub_blob_field_capped, truncate_bytes};
-use super::tools::RepoTools;
+use super::tools::{RepoTools, SpanReadFailure, MAX_READ_LINES_COLLECTED};
 use crate::github::client::voice::{check_voice_or_error, VoiceChannel};
 use crate::infra::config::Config;
 use crate::infra::error::{CaduceusError, CaduceusResult};
@@ -69,6 +70,24 @@ impl std::fmt::Debug for VerifierInputs<'_> {
     }
 }
 
+/// Outcome of the verifier's cited-span re-read, computed
+/// once at assembly. `NotAttempted` covers every path that
+/// never ran the read (no path/line, pre-assembly deadline,
+/// non-verifiable wiring); a post-assembly deadline row
+/// instead carries the computed outcome. Externally tagged
+/// so capture writes `"read" | "empty" | "partial" |
+/// "not_attempted" | {"failed": <leg>}` with no custom
+/// serialization.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SpanReadOutcome {
+    Read,
+    Empty,
+    Partial,
+    Failed(SpanReadFailure),
+    NotAttempted,
+}
+
 /// One cluster's verifier result: the gate half plus the
 /// accounting the capture rows need. `attempts` counts decode
 /// tries (0 when the deadline stopped the cluster before any
@@ -83,6 +102,7 @@ pub struct VerifiedCluster {
     pub sends: u32,
     pub usage: Vec<Option<TokenUsage>>,
     pub model_reported: Option<String>,
+    pub span_read: SpanReadOutcome,
 }
 
 fn fence_datum(heading: String, body: &str, secret: Option<&str>) -> String {
@@ -103,6 +123,7 @@ fn budget_row() -> VerifiedCluster {
         sends: 0,
         usage: Vec::new(),
         model_reported: None,
+        span_read: SpanReadOutcome::NotAttempted,
     }
 }
 
@@ -112,6 +133,7 @@ fn error_row(
     sends: u32,
     usage: Vec<Option<TokenUsage>>,
     model_reported: Option<String>,
+    span_read: SpanReadOutcome,
 ) -> VerifiedCluster {
     VerifiedCluster {
         half: VerifierHalf::Error(class),
@@ -120,6 +142,7 @@ fn error_row(
         sends,
         usage,
         model_reported,
+        span_read,
     }
 }
 
@@ -130,14 +153,19 @@ fn deadline_expired(inputs: &VerifierInputs<'_>) -> bool {
 /// Assemble the blinded request: pack + schema system zone;
 /// evidence fences, re-read span, diff hunk (budgeted, in
 /// that order); claim fence last. The category is read only
-/// in the claim builder.
+/// in the claim builder. Returns the messages plus the
+/// span-read outcome computed once during assembly (the
+/// repair round reuses the messages). No request bytes
+/// depend on the outcome: a failed read simply leaves the
+/// span fence out, exactly as before.
 async fn build_verifier_messages(
     rep: &FindingV3,
     prep: &PrepBundle,
     tools: &RepoTools,
     inputs: &VerifierInputs<'_>,
-) -> Vec<ChatMessage> {
+) -> (Vec<ChatMessage>, SpanReadOutcome) {
     let secret = inputs.secret.as_deref();
+    let mut span_read = SpanReadOutcome::NotAttempted;
     let mut sections: Vec<String> = Vec::new();
     for ev in &rep.evidence {
         let heading = format!(
@@ -151,9 +179,28 @@ async fn build_verifier_messages(
     if let (Some(path), Some(line)) = (&rep.path, rep.line) {
         let start = line.saturating_sub(10).max(1);
         let end = rep.line_end.unwrap_or(line).saturating_add(10);
-        if let Ok((lines, _total)) = tools.read_lines(path, start, end).await {
-            let heading = format!("cited span ±10: {}:{start}-{end}", heading_safe_path(path));
-            sections.push(fence_datum(heading, &lines.join("\n"), secret));
+        match tools.read_lines(path, start, end).await {
+            Ok((lines, total)) => {
+                let heading = format!("cited span ±10: {}:{start}-{end}", heading_safe_path(path));
+                sections.push(fence_datum(heading, &lines.join("\n"), secret));
+                // `Ok` implies `end >= start` (the range leg
+                // rejects otherwise), so the window cannot wrap.
+                let window = u64::from(end - start + 1);
+                let cap = MAX_READ_LINES_COLLECTED as u64;
+                span_read = if lines.is_empty() {
+                    SpanReadOutcome::Empty
+                } else if lines.len() == MAX_READ_LINES_COLLECTED
+                    && window > cap
+                    && u64::from(total) >= u64::from(start) + cap
+                {
+                    SpanReadOutcome::Partial
+                } else {
+                    SpanReadOutcome::Read
+                };
+            }
+            Err(error) => {
+                span_read = SpanReadOutcome::Failed(error.span_read_failure());
+            }
         }
     }
     if let Some(path) = &rep.path {
@@ -211,7 +258,10 @@ async fn build_verifier_messages(
     user.push_str(&claim);
 
     let system = format!("{}{VERIFIER_SCHEMA_SECTION}", CORE_PACK.verifier_markdown);
-    vec![ChatMessage::system(system), ChatMessage::user(user)]
+    (
+        vec![ChatMessage::system(system), ChatMessage::user(user)],
+        span_read,
+    )
 }
 
 fn verifier_schema() -> serde_json::Value {
@@ -304,9 +354,13 @@ pub async fn verify_cluster<C: ChatClient>(
     if deadline_expired(inputs) {
         return Ok(budget_row());
     }
-    let messages = build_verifier_messages(rep, prep, tools, inputs).await;
+    let (messages, span_read) = build_verifier_messages(rep, prep, tools, inputs).await;
     if deadline_expired(inputs) {
-        return Ok(budget_row());
+        // Assembly already ran the read, so the computed
+        // outcome is known and attaches; attempts/sends stay 0.
+        let mut row = budget_row();
+        row.span_read = span_read;
+        return Ok(row);
     }
     let mut usage: Vec<Option<TokenUsage>> = Vec::new();
     let mut model_reported: Option<String> = None;
@@ -329,6 +383,7 @@ pub async fn verify_cluster<C: ChatClient>(
                 1,
                 usage,
                 None,
+                span_read,
             ));
         }
         Err(error) => return Err(error),
@@ -350,6 +405,7 @@ pub async fn verify_cluster<C: ChatClient>(
                     sends,
                     usage,
                     model_reported,
+                    span_read,
                 ));
             }
             attempts = 2;
@@ -377,6 +433,7 @@ pub async fn verify_cluster<C: ChatClient>(
                         sends + 1,
                         usage,
                         model_reported,
+                        span_read,
                     ));
                 }
                 Err(error) => return Err(error),
@@ -394,6 +451,7 @@ pub async fn verify_cluster<C: ChatClient>(
                         sends,
                         usage,
                         model_reported,
+                        span_read,
                     ));
                 }
             }
@@ -410,6 +468,7 @@ pub async fn verify_cluster<C: ChatClient>(
         sends,
         usage,
         model_reported,
+        span_read,
     })
 }
 

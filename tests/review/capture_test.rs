@@ -13,7 +13,8 @@ use caduceus::review::engine::capture::{
 };
 use caduceus::review::engine::dedupe::{dedupe_findings, Cluster, TruncatedClusters};
 use caduceus::review::engine::finder::{CandidateCapture, CapturedDrop, FinderOutcome};
-use caduceus::review::engine::verifier::VerifiedCluster;
+use caduceus::review::engine::tools::SpanReadFailure;
+use caduceus::review::engine::verifier::{SpanReadOutcome, VerifiedCluster};
 use caduceus::review::gate::{
     gate, GateDecision, GateErrorClass, GateEvidence, GateInput, PreGate, VerifierHalf,
     PRODUCTION_BANDS,
@@ -126,6 +127,7 @@ fn outcome_verified(
         sends: 1,
         usage: vec![usage(10)],
         model_reported: Some("fake-model".to_string()),
+        span_read: SpanReadOutcome::NotAttempted,
     }
 }
 
@@ -137,6 +139,7 @@ fn error_verified(class: GateErrorClass, attempts: u8, sends: u32) -> VerifiedCl
         sends,
         usage: Vec::new(),
         model_reported: None,
+        span_read: SpanReadOutcome::NotAttempted,
     }
 }
 
@@ -866,7 +869,7 @@ fn h3_future_schema_refuses_and_current_passes() {
     // Twin: a current-version file does not block the write.
     std::fs::write(
         dir.join("run-01CURRENT.json"),
-        br#"{"capture_schema_version":1}"#,
+        format!(r#"{{"capture_schema_version":{CAPTURE_SCHEMA_VERSION}}}"#),
     )
     .expect("plant current record");
     std::fs::remove_file(&future_path).expect("remove future record");
@@ -993,4 +996,246 @@ fn identity_recomputation_from_capture_fields() {
         recomputed.gate_stratum, row.gate_stratum,
         "recomputed stratum matches capture"
     );
+}
+
+/// #541 pin 6 · `span_read` threading: each row carries its
+/// own cluster's `VerifiedCluster.span_read`, dropped rows
+/// included, keyed by the same zip that pairs the row with
+/// its source cluster (provenance checked via `finding_id`).
+/// The static row mirrors the `no_verifier_row` shape and
+/// records `NotAttempted`.
+#[test]
+fn span_read_threads_to_persisted_dropped_and_static_rows() {
+    let kept = finding(
+        "f_keep_sr",
+        Severity::Blocking,
+        Category::Correctness,
+        90,
+        "kept span row",
+        Some("src/a.rs"),
+        Some(10),
+        "core",
+    );
+    let dropped = finding(
+        "f_drop_sr",
+        Severity::Warning,
+        Category::Security,
+        80,
+        "dropped span row",
+        Some("src/b.rs"),
+        Some(10),
+        "core",
+    );
+    let static_rep = finding(
+        "f_static_sr",
+        Severity::Warning,
+        Category::Correctness,
+        95,
+        "static span row",
+        Some("docs/guide.md"),
+        Some(12),
+        "static:core/merge-conflict-marker",
+    );
+    let clusters = vec![
+        Cluster {
+            representative: kept,
+            members: Vec::new(),
+            static_tier: None,
+        },
+        Cluster {
+            representative: dropped,
+            members: Vec::new(),
+            static_tier: None,
+        },
+        Cluster {
+            representative: static_rep,
+            members: Vec::new(),
+            static_tier: None,
+        },
+    ];
+    let mut kept_verified = outcome_verified(Verification::Confirmed, 95, "real defect", true);
+    kept_verified.span_read = SpanReadOutcome::Read;
+    let mut dropped_verified = outcome_verified(Verification::Refuted, 95, "not a defect", true);
+    dropped_verified.span_read = SpanReadOutcome::Failed(SpanReadFailure::SecretDenied);
+    let static_verified = VerifiedCluster {
+        half: VerifierHalf::Outcome {
+            verdict: Verification::Uncertain,
+            confidence: 0,
+            category_agrees: true,
+        },
+        outcome: None,
+        attempts: 0,
+        sends: 0,
+        usage: Vec::new(),
+        model_reported: None,
+        span_read: SpanReadOutcome::NotAttempted,
+    };
+    let verified = vec![kept_verified, dropped_verified, static_verified];
+    let decisions = vec![
+        decision_for(
+            PreGate::Verifiable,
+            Severity::Blocking,
+            90,
+            Some(verified[0].half),
+            true,
+            1,
+            Category::Correctness,
+        ),
+        decision_for(
+            PreGate::Verifiable,
+            Severity::Warning,
+            80,
+            Some(verified[1].half),
+            true,
+            1,
+            Category::Security,
+        ),
+        decision_for(
+            PreGate::StaticExempt,
+            Severity::Warning,
+            95,
+            None,
+            true,
+            1,
+            Category::Correctness,
+        ),
+    ];
+    let expected: Vec<(&str, SpanReadOutcome)> = clusters
+        .iter()
+        .zip(verified.iter())
+        .map(|(c, v)| (c.representative.id.as_str(), v.span_read))
+        .collect();
+    let meta = meta();
+    let finder = finder_outcome(Vec::new(), Vec::new());
+    let record = assemble_capture(assembly(
+        &meta,
+        &finder,
+        &clusters,
+        &verified,
+        &decisions,
+        &no_truncation(),
+    ));
+    assert_eq!(record.clusters.len(), 2, "kept + static rows persist");
+    assert_eq!(record.dropped.len(), 1, "refuted row drops");
+    let persisted_row = &record.clusters[0].representative;
+    assert_eq!(
+        persisted_row.finding_id, expected[0].0,
+        "persisted row identity"
+    );
+    assert_eq!(
+        persisted_row.span_read, expected[0].1,
+        "persisted row carries its cluster span_read"
+    );
+    assert_eq!(
+        record.dropped[0].finding_id, expected[1].0,
+        "dropped row identity"
+    );
+    assert_eq!(
+        record.dropped[0].span_read, expected[1].1,
+        "dropped row carries its cluster span_read"
+    );
+    let static_row = &record.clusters[1].representative;
+    assert_eq!(static_row.finding_id, expected[2].0, "static row identity");
+    assert_eq!(
+        static_row.span_read, expected[2].1,
+        "static row carries NotAttempted from its verifier row"
+    );
+    assert_eq!(
+        static_row.span_read,
+        SpanReadOutcome::NotAttempted,
+        "static rows never record a span failure"
+    );
+}
+
+/// #541 pin 7 (capture half) · Wire byte shape: every
+/// outcome and failure leg serialises snake_case externally
+/// tagged, the record stamps literal schema version 2, and
+/// no error message text rides along (legs only, never
+/// `Display`).
+#[test]
+fn span_read_wire_byte_shape_and_schema_version_2() {
+    let variants: Vec<(SpanReadOutcome, bool)> = vec![
+        (SpanReadOutcome::Read, true),
+        (SpanReadOutcome::Empty, true),
+        (SpanReadOutcome::Partial, true),
+        (SpanReadOutcome::NotAttempted, true),
+        (SpanReadOutcome::Failed(SpanReadFailure::InvalidPath), false),
+        (
+            SpanReadOutcome::Failed(SpanReadFailure::SecretDenied),
+            false,
+        ),
+        (
+            SpanReadOutcome::Failed(SpanReadFailure::InvalidRange),
+            false,
+        ),
+        (SpanReadOutcome::Failed(SpanReadFailure::BlobError), false),
+    ];
+    let mut clusters = Vec::new();
+    let mut verified = Vec::new();
+    let mut decisions = Vec::new();
+    for (index, (outcome, is_outcome_row)) in variants.iter().enumerate() {
+        let rep = finding(
+            &format!("f_shape_{index}"),
+            Severity::Blocking,
+            Category::Correctness,
+            90,
+            "span shape row",
+            Some("src/a.rs"),
+            Some(10),
+            "core",
+        );
+        clusters.push(Cluster {
+            representative: rep,
+            members: Vec::new(),
+            static_tier: None,
+        });
+        let mut row = if *is_outcome_row {
+            outcome_verified(Verification::Confirmed, 90, "span shape rationale", true)
+        } else {
+            error_verified(GateErrorClass::DecodeFailed, 2, 2)
+        };
+        row.span_read = *outcome;
+        let half = row.half;
+        verified.push(row);
+        decisions.push(decision_for(
+            PreGate::Verifiable,
+            Severity::Blocking,
+            90,
+            Some(half),
+            true,
+            1,
+            Category::Correctness,
+        ));
+    }
+    let meta = meta();
+    let finder = finder_outcome(Vec::new(), Vec::new());
+    let record = assemble_capture(assembly(
+        &meta,
+        &finder,
+        &clusters,
+        &verified,
+        &decisions,
+        &no_truncation(),
+    ));
+    assert_eq!(record.clusters.len(), 8, "every shape row persists");
+    let bytes = serde_json::to_string(&record).expect("serialize capture");
+    for needle in [
+        r#""span_read":"read""#,
+        r#""span_read":"empty""#,
+        r#""span_read":"partial""#,
+        r#""span_read":"not_attempted""#,
+        r#"{"failed":"invalid_path"}"#,
+        r#"{"failed":"secret_denied"}"#,
+        r#"{"failed":"invalid_range"}"#,
+        r#"{"failed":"blob_error"}"#,
+        r#""capture_schema_version":2"#,
+    ] {
+        assert!(bytes.contains(needle), "wire shape carries {needle}");
+    }
+    for banned in ["no such file at head", "rejected path", "git "] {
+        assert!(
+            !bytes.contains(banned),
+            "error message text never rides capture: {banned}"
+        );
+    }
 }
