@@ -399,3 +399,52 @@ fn resolve_or_err(cfg: Config, env: &dyn TokenEnv, runner: &dyn GhRunner) -> Cad
         Err(err) => err,
     }
 }
+
+#[test]
+fn token_source_names_are_stable_snake_case() {
+    // #547: the log-facing source names are a stable contract
+    // (github_token_resolved events carry exactly these).
+    assert_eq!(TokenSource::ExplicitConfig.as_str(), "explicit_config");
+    assert_eq!(TokenSource::CaduceusEnv.as_str(), "caduceus_env");
+    assert_eq!(TokenSource::GithubEnv.as_str(), "github_env");
+    assert_eq!(TokenSource::GhCli.as_str(), "gh_cli");
+}
+
+#[test]
+#[serial]
+fn resolve_github_token_logs_source_without_value() {
+    // #547: the resolve_github_token choke point logs the
+    // resolution event naming only the source rung — never
+    // the token value.
+    let root = tempdir("token-log-source");
+    let capture = root.join("events.log");
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&capture)
+        .expect("open capture file");
+    let subscriber = caduceus::logging::build_test_subscriber(std::sync::Mutex::new(file));
+    let mut cfg = Config::test_defaults(&root);
+    cfg.github_token = None;
+    let env = MapEnv::with(&[("CADUCEUS_GITHUB_TOKEN", "sk-p5-secret-value")]);
+    let resolved = {
+        let _guard = tracing::subscriber::set_default(subscriber);
+        tracing::callsite::rebuild_interest_cache();
+        cfg.resolve_github_token(&env).expect("env token resolves")
+    };
+    tracing::callsite::rebuild_interest_cache();
+    assert_eq!(resolved.source, TokenSource::CaduceusEnv);
+    let body = std::fs::read_to_string(&capture).expect("read capture");
+    assert!(
+        body.contains("github_token_resolved"),
+        "resolution event must be logged"
+    );
+    assert!(
+        body.contains("caduceus_env"),
+        "log must name the source rung"
+    );
+    assert!(
+        !body.contains("sk-p5-secret-value"),
+        "log must never contain the token value"
+    );
+}

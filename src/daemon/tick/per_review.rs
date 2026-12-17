@@ -870,6 +870,14 @@ async fn run_review_claim_in_process(
     let model = match cfg.llm.require_model() {
         Ok(model) => model.to_string(),
         Err(err) => {
+            // #547 diagnosability: name the fault in the log before
+            // the terminal return (the claim cycle was previously
+            // silent — queued → needs_attention with no event).
+            tracing::error!(
+                event = "review_model_unavailable",
+                run_id = guard.run_id(),
+                "LLM model is required for the in-process engine (set CADUCEUS_LLM_MODEL); review terminally failed until configured"
+            );
             return handle_review_infra_or_retry(cfg, guard, &err, FailureClass::Terminal).await;
         }
     };

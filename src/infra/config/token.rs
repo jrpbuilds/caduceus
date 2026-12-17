@@ -14,6 +14,19 @@ pub enum TokenSource {
     GhCli,
 }
 
+impl TokenSource {
+    /// Stable snake-case name for structured logs (the source path
+    /// only — never the secret itself).
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            TokenSource::ExplicitConfig => "explicit_config",
+            TokenSource::CaduceusEnv => "caduceus_env",
+            TokenSource::GithubEnv => "github_env",
+            TokenSource::GhCli => "gh_cli",
+        }
+    }
+}
+
 /// Environment variable lookup abstracted over the host process or a
 /// test fixture. Implementations must never leak the value through
 /// the trait surface — only non-secret metadata.

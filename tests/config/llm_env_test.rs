@@ -425,3 +425,149 @@ fn require_verifier_model_rider_gates_the_resolved_value() {
         "unset-pair error must keep the required message"
     );
 }
+
+#[test]
+fn captured_load_populates_llm_and_dry_run_from_env() {
+    // #547: Config::load_from_captured resolves an explicit
+    // config file together with a captured process env, so the
+    // env-only LLM surface (and dry-run) survives the explicit
+    // -config CLI paths instead of silently blanking.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = minimal_config(dir.path());
+    let path_str = path.to_string_lossy().into_owned();
+    temp_env::with_vars(
+        [
+            ("CADUCEUS_CONFIG", Some(path_str.as_str())),
+            ("CADUCEUS_LLM_MODEL", Some("test-model")),
+            ("CADUCEUS_LLM_BASE_URL", Some("https://example.invalid/v1")),
+            ("CADUCEUS_LLM_API_KEY", Some("sk-p1")),
+            ("CADUCEUS_LLM_MODEL_VERIFIER", None::<&str>),
+            ("CADUCEUS_DRY_RUN", Some("true")),
+        ],
+        || {
+            let env = RawEnv::from_process_env();
+            let cfg = Config::load_from_captured(&path, &env).expect("captured load must succeed");
+            assert_eq!(cfg.llm.model.as_deref(), Some("test-model"));
+            assert_eq!(
+                cfg.llm.base_url.as_deref(),
+                Some("https://example.invalid/v1")
+            );
+            assert_eq!(cfg.llm.api_key.as_deref(), Some("sk-p1"));
+            assert!(cfg.dry_run, "dry-run must come from the captured env");
+            assert_eq!(
+                cfg.llm.require_model().expect("model must resolve"),
+                "test-model"
+            );
+        },
+    );
+}
+
+#[test]
+fn load_from_still_ignores_llm_env_seam() {
+    // #547 seam pin: the token-only Config::load_from stays
+    // env-blind for the LLM surface (diagnostics callers that
+    // load this way must not observe env-populated LLM config).
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = minimal_config(dir.path());
+    let path_str = path.to_string_lossy().into_owned();
+    temp_env::with_vars(
+        [
+            ("CADUCEUS_CONFIG", Some(path_str.as_str())),
+            ("CADUCEUS_LLM_MODEL", Some("test-model")),
+            ("CADUCEUS_LLM_BASE_URL", Some("https://example.invalid/v1")),
+            ("CADUCEUS_LLM_API_KEY", Some("sk-p2")),
+            ("CADUCEUS_DRY_RUN", Some("true")),
+        ],
+        || {
+            let cfg = Config::load_from(&path).expect("token-only load must succeed");
+            assert_eq!(cfg.llm.model, None, "load_from must not see LLM env");
+            assert_eq!(cfg.llm.base_url, None, "load_from must not see LLM env");
+            assert_eq!(cfg.llm.api_key, None, "load_from must not see LLM env");
+        },
+    );
+}
+
+#[test]
+fn canonical_load_populates_llm_env() {
+    // #547 parity pin: the canonical Config::load chain (the
+    // CLI helper's no-explicit-path arm) populates the same
+    // env LLM surface from the same process env.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = minimal_config(dir.path());
+    let path_str = path.to_string_lossy().into_owned();
+    temp_env::with_vars(
+        [
+            ("CADUCEUS_CONFIG", Some(path_str.as_str())),
+            ("CADUCEUS_LLM_MODEL", Some("test-model")),
+            ("CADUCEUS_LLM_BASE_URL", Some("https://example.invalid/v1")),
+            ("CADUCEUS_LLM_API_KEY", Some("sk-p3")),
+            ("CADUCEUS_LLM_MODEL_VERIFIER", None::<&str>),
+            ("CADUCEUS_DRY_RUN", Some("true")),
+        ],
+        || {
+            let cfg = Config::load().expect("canonical load must succeed");
+            assert_eq!(cfg.llm.model.as_deref(), Some("test-model"));
+            assert_eq!(cfg.llm.api_key.as_deref(), Some("sk-p3"));
+            assert!(cfg.dry_run, "dry-run must come from the process env");
+        },
+    );
+}
+
+#[test]
+fn load_for_cli_populates_llm_from_explicit_env_path() {
+    // #554 Barkley W1: the single CLI seam resolves the
+    // explicit $CADUCEUS_CONFIG file together with the process
+    // env — the wiring every CLI load site now goes through.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = minimal_config(dir.path());
+    let path_str = path.to_string_lossy().into_owned();
+    temp_env::with_vars(
+        [
+            ("CADUCEUS_CONFIG", Some(path_str.as_str())),
+            ("CADUCEUS_LLM_MODEL", Some("test-model")),
+            ("CADUCEUS_LLM_API_KEY", Some("sk-p7")),
+            ("CADUCEUS_DRY_RUN", Some("true")),
+        ],
+        || {
+            let cfg = Config::load_for_cli().expect("CLI seam load must succeed");
+            assert_eq!(cfg.llm.model.as_deref(), Some("test-model"));
+            assert_eq!(cfg.llm.api_key.as_deref(), Some("sk-p7"));
+            assert!(cfg.dry_run, "dry-run must come from the process env");
+        },
+    );
+}
+
+#[test]
+fn captured_load_expands_tilde_and_rejects_missing_file() {
+    // #554 Barkley W2: load_from_captured mirrors the canonical
+    // explicit branch — leading-tilde expansion and a hard
+    // is_file error naming the missing path.
+    let home = tempfile::tempdir().expect("tempdir");
+    let path = minimal_config(home.path());
+    assert!(path.ends_with("config.yaml"));
+    let home_str = home.path().to_string_lossy().into_owned();
+    temp_env::with_var("HOME", Some(home_str.as_str()), || {
+        let env = RawEnv {
+            caduceus_llm_model: Some("tilde-model".to_string()),
+            ..RawEnv::default()
+        };
+        let cfg = Config::load_from_captured(std::path::Path::new("~/config.yaml"), &env)
+            .expect("tilde-expanded captured load must succeed");
+        assert_eq!(cfg.llm.model.as_deref(), Some("tilde-model"));
+    });
+
+    let err = Config::load_from_captured(
+        std::path::Path::new("/definitely/missing/x.yaml"),
+        &RawEnv::default(),
+    )
+    .expect_err("missing explicit file must fail");
+    let text = format!("{err}");
+    assert!(
+        text.contains("points at"),
+        "missing error must name the path"
+    );
+    assert!(
+        text.contains("missing"),
+        "missing error must say the file is missing"
+    );
+}
