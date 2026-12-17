@@ -1134,7 +1134,11 @@ fn tier_a08_known_gap_is_named_and_excluded() {
 }
 
 #[tokio::test]
-async fn malformed_twice_is_execution_error_after_two_requests() {
+async fn malformed_twice_isolates_lane_and_publishes_empty() {
+    // Order-4 isolation (flips the propagate-first-error pin):
+    // the correctness lane still repair-then-fails after two
+    // decode failures, but the run isolates that lane and
+    // publishes the empty healthy lanes with the failure noted.
     let root = tempdir("slice-malformed2");
     let h = harness(&root, false).await;
     let prep = prep_for(&h).await;
@@ -1147,14 +1151,25 @@ async fn malformed_twice_is_execution_error_after_two_requests() {
         vec![],
         vec![],
     );
-    let err = run_engine(&client, &prep, &h.tools, &inputs(&h.cfg))
+    let (result, _capture) = run_engine(&client, &prep, &h.tools, &inputs(&h.cfg))
         .await
-        .expect_err("second decode failure is an execution error");
+        .expect("one lane decode failure isolates; healthy lanes publish");
+    validate_review_result_v3(&result).expect("valid v3");
+    let review = result.review.expect("review present");
+    assert!(review.findings.is_empty(), "no lane produced findings");
     assert!(
-        err.to_string().contains("decode failed"),
-        "error names decode failure: {err}"
+        result
+            .meta
+            .degraded_reason
+            .as_deref()
+            .is_some_and(|note| note.contains("core/correctness failed")),
+        "isolated lane failure noted in the degraded reason"
     );
-    assert_eq!(client.requests.lock().expect("lock").len(), 4);
+    assert_eq!(
+        client.requests.lock().expect("lock").len(),
+        4,
+        "failing lane sent twice (initial plus repair); healthy lanes once each"
+    );
 }
 
 #[tokio::test]
@@ -2154,10 +2169,13 @@ async fn all_malformed_candidates_degrade_not_execution_error() {
 }
 
 #[tokio::test]
-async fn root_unknown_field_still_fails_after_repair() {
-    // #507: root strictness unchanged — an unknown root field
-    // is a document-level fault, repaired once, then an
-    // execution error exactly as before this change.
+async fn root_unknown_field_isolates_lane_after_repair() {
+    // #507 root strictness unchanged at lane level — an unknown
+    // root field is a document fault, repaired once, then the
+    // lane fails exactly as before (#519 recovery must not
+    // accept it: two sends on the lane prove the repair path).
+    // Order-4 isolation flips the run-level expectation: the
+    // healthy empty lanes publish with the failure noted.
     let root = tempdir("slice-decode-rootbad");
     let h = harness(&root, false).await;
     let prep = prep_for(&h).await;
@@ -2169,14 +2187,25 @@ async fn root_unknown_field_still_fails_after_repair() {
         vec![],
     );
 
-    let err = run_engine(&client, &prep, &h.tools, &inputs(&h.cfg))
+    let (result, _capture) = run_engine(&client, &prep, &h.tools, &inputs(&h.cfg))
         .await
-        .expect_err("root fault still execution-errors after repair");
+        .expect("root-fault lane isolates after its repair retry");
+    validate_review_result_v3(&result).expect("valid v3");
+    let review = result.review.expect("review present");
+    assert!(review.findings.is_empty(), "no lane produced findings");
     assert!(
-        format!("{err}").contains("finder decode failed after repair retry"),
-        "got: {err}"
+        result
+            .meta
+            .degraded_reason
+            .as_deref()
+            .is_some_and(|note| note.contains("core/correctness failed")),
+        "isolated lane failure noted in the degraded reason"
     );
-    assert_eq!(client.requests.lock().expect("lock").len(), 4);
+    assert_eq!(
+        client.requests.lock().expect("lock").len(),
+        4,
+        "failing lane sent twice (initial plus repair); healthy lanes once each"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -2218,9 +2247,12 @@ async fn duplicate_field_item_drops_valid_sibling_publishes() {
 }
 
 #[tokio::test]
-async fn findings_not_array_root_fails_after_repair() {
-    // A3 m2: non-array `findings` is a root fault (type-error
-    // arm) — repair once, then execution error, as before #507.
+async fn findings_not_array_isolates_lane_after_repair() {
+    // A3 m2 root fault unchanged at lane level (type-error arm:
+    // repair once, then the lane fails; #519 recovery requires
+    // an array value and must not accept this shape). Order-4
+    // isolation flips the run-level expectation to publish the
+    // healthy empty lanes with the failure noted.
     let root = tempdir("slice-decode-notarray");
     let h = harness(&root, false).await;
     let prep = prep_for(&h).await;
@@ -2232,41 +2264,152 @@ async fn findings_not_array_root_fails_after_repair() {
         vec![],
     );
 
-    let err = run_engine(&client, &prep, &h.tools, &inputs(&h.cfg))
+    let (result, _capture) = run_engine(&client, &prep, &h.tools, &inputs(&h.cfg))
         .await
-        .expect_err("non-array findings execution-errors after repair");
+        .expect("non-array lane isolates after its repair retry");
+    validate_review_result_v3(&result).expect("valid v3");
+    let review = result.review.expect("review present");
+    assert!(review.findings.is_empty(), "no lane produced findings");
     assert!(
-        format!("{err}").contains("finder decode failed after repair retry"),
-        "root fault wording"
+        result
+            .meta
+            .degraded_reason
+            .as_deref()
+            .is_some_and(|note| note.contains("core/correctness failed")),
+        "isolated lane failure noted in the degraded reason"
     );
-    assert_eq!(client.requests.lock().expect("lock").len(), 4);
+    assert_eq!(
+        client.requests.lock().expect("lock").len(),
+        4,
+        "failing lane sent twice (initial plus repair); healthy lanes once each"
+    );
 }
 
 #[tokio::test]
-async fn syntax_broken_item_fails_whole_doc_after_repair() {
-    // A3 m3 (pinned current behaviour): an item that is invalid
-    // JSON *syntax* fails the root parse before per-item decode,
-    // so the whole document takes the document-level repair
-    // path — unlike schema-malformed items, which isolate.
+async fn syntax_broken_item_drops_and_valid_sibling_publishes() {
+    // #519 (flips the A3 m3 whole-doc pin): an item with invalid
+    // JSON *syntax* (trailing comma) drops as a counted
+    // invalid_candidate via bounded item recovery; the valid
+    // sibling publishes first-pass with zero repair calls.
     let root = tempdir("slice-decode-syntax");
     let h = harness(&root, false).await;
     let prep = prep_for(&h).await;
     let doc = format!("{{\"findings\":[{VALID_CANDIDATE},{{\"severity\":\"warning\",}}]}}");
     let client = laned_fake(
-        vec![json_response(&doc), json_response(&doc)],
         vec![],
+        vec![json_response(&doc)],
         vec![],
-        vec![],
+        vec![verifier_confirmed()],
     );
 
-    let err = run_engine(&client, &prep, &h.tools, &inputs(&h.cfg))
+    let (result, _capture) = run_engine(&client, &prep, &h.tools, &inputs(&h.cfg))
         .await
-        .expect_err("syntax-fault doc execution-errors after repair");
-    assert!(
-        format!("{err}").contains("finder decode failed after repair retry"),
-        "root fault wording"
+        .expect("syntax-fault doc recovers the valid sibling");
+    validate_review_result_v3(&result).expect("valid v3");
+    let review = result.review.expect("review present");
+    assert_eq!(
+        review.findings.len(),
+        1,
+        "valid sibling publishes first-pass"
     );
-    assert_eq!(client.requests.lock().expect("lock").len(), 4);
+    assert_eq!(review.findings[0].title, "hardcoded secret");
+    assert!(
+        review.summary.contains("- invalid_candidate: 1"),
+        "syntax-fault item counted as decode drop"
+    );
+    assert!(
+        result.meta.degraded_reason.is_none(),
+        "clean first-pass publish carries no degraded note"
+    );
+    assert_eq!(
+        client.requests.lock().expect("lock").len(),
+        4,
+        "one send per lane plus verifier; zero repair calls"
+    );
+}
+
+/// Barkley gen-1 follow-up: the recovery scanner is string-
+/// and nesting-aware — a valid item whose string fields
+/// carry `,`, `]`, `}`, `[` and an escaped quote decodes as
+/// ONE candidate (no spurious split into drops) beside a
+/// syntax-broken sibling.
+#[tokio::test]
+async fn recovery_scanner_ignores_delimiters_inside_strings() {
+    let root = tempdir("slice-decode-scanstrings");
+    let h = harness(&root, false).await;
+    let prep = prep_for(&h).await;
+    let nasty = VALID_CANDIDATE.replace("hardcoded secret", r#"a, b ] c } [ \"q\" end"#);
+    let doc = format!("{{\"findings\":[{nasty},{{\"severity\":\"warning\",}}]}}");
+    let client = FakeClient::laned(
+        vec![],
+        vec![json_response(&doc)],
+        vec![],
+        vec![verifier_confirmed()],
+    );
+
+    let (result, _capture) = run_engine(&client, &prep, &h.tools, &inputs(&h.cfg))
+        .await
+        .expect("string-delimiter doc recovers the valid sibling");
+    validate_review_result_v3(&result).expect("valid v3");
+    let review = result.review.expect("review present");
+    assert_eq!(
+        review.findings.len(),
+        1,
+        "delimiter-carrying valid item publishes as one candidate"
+    );
+    assert_eq!(review.findings[0].title, r#"a, b ] c } [ "q" end"#);
+    assert!(
+        review.summary.contains("- invalid_candidate: 1"),
+        "only the syntax-broken sibling counts as a decode drop"
+    );
+    assert!(
+        result.meta.degraded_reason.is_none(),
+        "clean first-pass publish carries no degraded note"
+    );
+    assert_eq!(
+        client.requests.lock().expect("lock").len(),
+        4,
+        "one send per lane plus verifier; zero repair calls"
+    );
+}
+
+#[tokio::test]
+async fn truncated_final_syntax_item_drops_and_sibling_publishes() {
+    // #519: output truncated mid-item (EOF inside the final
+    // item, array and root unclosed) still yields the decodable
+    // siblings; the partial tail drops as invalid_candidate.
+    let root = tempdir("slice-decode-truncated");
+    let h = harness(&root, false).await;
+    let prep = prep_for(&h).await;
+    let doc =
+        format!("{{\"findings\":[{VALID_CANDIDATE},{{\"severity\":\"warning\",\"title\":\"cut off");
+    let client = FakeClient::laned(
+        vec![],
+        vec![json_response(&doc)],
+        vec![],
+        vec![verifier_confirmed()],
+    );
+
+    let (result, _capture) = run_engine(&client, &prep, &h.tools, &inputs(&h.cfg))
+        .await
+        .expect("truncated doc recovers the valid sibling");
+    validate_review_result_v3(&result).expect("valid v3");
+    let review = result.review.expect("review present");
+    assert_eq!(
+        review.findings.len(),
+        1,
+        "valid sibling publishes first-pass"
+    );
+    assert_eq!(review.findings[0].title, "hardcoded secret");
+    assert!(
+        review.summary.contains("- invalid_candidate: 1"),
+        "truncated tail counted as decode drop"
+    );
+    assert_eq!(
+        client.requests.lock().expect("lock").len(),
+        4,
+        "one send per lane plus verifier; zero repair calls"
+    );
 }
 
 #[tokio::test]

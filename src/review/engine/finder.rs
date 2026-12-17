@@ -289,6 +289,74 @@ fn undecodable_label(raw: &str) -> String {
     }
 }
 
+/// Per-item decode accounting shared by the strict root
+/// parse and syntax-fault recovery (#519): decodable items
+/// collect; failures become counted `invalid_candidate`
+/// drops with bounded labelled enumeration — at most
+/// MAX_CANDIDATES_PRE_RESOLUTION malformed items get
+/// individual labels (label extraction reparses the item);
+/// any excess folds into one aggregate drop carrying the
+/// exact excess count, so a response of many tiny malformed
+/// items cannot mint unbounded drops while the histogram
+/// total stays exact.
+#[derive(Default)]
+struct ItemAccount {
+    candidates: Vec<Candidate>,
+    drops: Vec<CapturedDrop>,
+    labelled: usize,
+    excess: u64,
+    suspect_decode_failures: u32,
+}
+
+impl ItemAccount {
+    fn reserve(&mut self, item_count: usize) {
+        // Allocation hint only (barkley gen=2): cap
+        // preallocation at the resolution bound — an
+        // adversarial 2 MiB reply can carry ~10^5 tiny items,
+        // and hinting the full count would transiently
+        // allocate ~200 MB of Candidate slots for a reply
+        // that is almost certainly all-malformed.
+        self.candidates = Vec::with_capacity(item_count.min(MAX_CANDIDATES_PRE_RESOLUTION));
+    }
+
+    fn push(&mut self, raw: &str) {
+        match serde_json::from_str::<Candidate>(raw) {
+            Ok(cand) => self.candidates.push(cand),
+            Err(_) => {
+                self.suspect_decode_failures = self.suspect_decode_failures.saturating_add(1);
+                if self.labelled < MAX_CANDIDATES_PRE_RESOLUTION {
+                    self.drops.push(CapturedDrop {
+                        reason: DROP_INVALID,
+                        label: undecodable_label(raw),
+                        count: 1,
+                    });
+                    self.labelled += 1;
+                } else {
+                    self.excess = self.excess.saturating_add(1);
+                }
+            }
+        }
+    }
+
+    fn finish(mut self) -> (Vec<Candidate>, Vec<CapturedDrop>, u32) {
+        if self.excess > 0 {
+            // Aggregate first: repair-note truncation keeps
+            // the head of the join, so the total picture
+            // survives the byte cap even when individual
+            // labels are cut.
+            self.drops.insert(
+                0,
+                CapturedDrop {
+                    reason: DROP_INVALID,
+                    label: format!("(+{} more undecodable candidates)", self.excess),
+                    count: self.excess,
+                },
+            );
+        }
+        (self.candidates, self.drops, self.suspect_decode_failures)
+    }
+}
+
 /// Strip an optional markdown fence, then parse the candidate
 /// document (#507): the root must decode strictly (object
 /// with a `findings` array — root faults still error here and
@@ -296,6 +364,16 @@ fn undecodable_label(raw: &str) -> String {
 /// each array item decodes individually; failures become
 /// counted `invalid_candidate` drops instead of rejecting
 /// the document. Errors are short strings safe to feed back.
+///
+/// #519: when the strict root parse fails, bounded item
+/// recovery rescans the array textually and feeds each item
+/// slice through the same per-item accounting, so a
+/// syntax-fault item (trailing comma, truncated tail) drops
+/// while decodable siblings publish first-pass. Recovery
+/// only applies to a root object whose sole key is
+/// `findings` with an array value, and only when at least
+/// one item decodes; every other root fault keeps the
+/// strict error verbatim.
 pub(crate) fn parse_candidates(content: &str) -> Result<ParsedCandidates, String> {
     let trimmed = content.trim();
     let unfenced = match trimmed.strip_prefix("```") {
@@ -305,63 +383,255 @@ pub(crate) fn parse_candidates(content: &str) -> Result<ParsedCandidates, String
         }
         None => trimmed,
     };
-    let doc: CandidateDoc = serde_json::from_str(unfenced)
-        .map_err(|e| truncate_bytes(&format!("invalid findings JSON: {e}"), 512))?;
-    let item_count = doc.findings.len();
-    // Allocation hint only (barkley gen=2): cap preallocation
-    // at the resolution bound — an adversarial 2 MiB reply
-    // can carry ~10^5 tiny items, and hinting the full count
-    // would transiently allocate ~200 MB of Candidate slots
-    // for a reply that is almost certainly all-malformed.
-    let mut candidates = Vec::with_capacity(item_count.min(MAX_CANDIDATES_PRE_RESOLUTION));
-    let mut drops = Vec::new();
-    // Bounded labelled enumeration (A1 major 1): at most
-    // MAX_CANDIDATES_PRE_RESOLUTION malformed items get
-    // individual labels (label extraction reparses the item);
-    // any excess folds into one aggregate drop carrying the
-    // exact excess count, so a response of many tiny
-    // malformed items cannot mint unbounded drops while the
-    // histogram total stays exact.
-    let mut labelled = 0usize;
-    let mut excess: u64 = 0;
-    let mut suspect_decode_failures: u32 = 0;
-    for raw in &doc.findings {
-        match serde_json::from_str::<Candidate>(raw.get()) {
-            Ok(cand) => candidates.push(cand),
-            Err(_) => {
-                suspect_decode_failures = suspect_decode_failures.saturating_add(1);
-                if labelled < MAX_CANDIDATES_PRE_RESOLUTION {
-                    drops.push(CapturedDrop {
-                        reason: DROP_INVALID,
-                        label: undecodable_label(raw.get()),
-                        count: 1,
-                    });
-                    labelled += 1;
-                } else {
-                    excess = excess.saturating_add(1);
-                }
+    let mut account = ItemAccount::default();
+    let item_count = match serde_json::from_str::<CandidateDoc>(unfenced) {
+        Ok(doc) => {
+            account.reserve(doc.findings.len());
+            for raw in &doc.findings {
+                account.push(raw.get());
             }
+            doc.findings.len()
         }
-    }
-    if excess > 0 {
-        // Aggregate first: repair-note truncation keeps the
-        // head of the join, so the total picture survives the
-        // byte cap even when individual labels are cut.
-        drops.insert(
-            0,
-            CapturedDrop {
-                reason: DROP_INVALID,
-                label: format!("(+{excess} more undecodable candidates)"),
-                count: excess,
-            },
-        );
-    }
+        Err(strict_err) => {
+            let strict_msg = truncate_bytes(&format!("invalid findings JSON: {strict_err}"), 512);
+            let Some(slices) = recover_item_slices(unfenced) else {
+                return Err(strict_msg);
+            };
+            account.reserve(slices.len());
+            for slice in &slices {
+                account.push(slice);
+            }
+            if account.candidates.is_empty() {
+                return Err(strict_msg);
+            }
+            slices.len()
+        }
+    };
+    let (candidates, drops, suspect_decode_failures) = account.finish();
     Ok(ParsedCandidates {
         candidates,
         drops,
         item_count,
         suspect_decode_failures,
     })
+}
+
+fn recover_skip_ws(bytes: &[u8], mut i: usize) -> usize {
+    while i < bytes.len() && matches!(bytes[i], b' ' | b'\t' | b'\r' | b'\n') {
+        i += 1;
+    }
+    i
+}
+
+/// Scan a string token at `bytes[i] == '"'`: returns the
+/// content range and the index past the closing quote.
+fn recover_scan_string(bytes: &[u8], mut i: usize) -> Option<(std::ops::Range<usize>, usize)> {
+    let start = i + 1;
+    i += 1;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' => i += 2,
+            b'"' => return Some((start..i, i + 1)),
+            _ => i += 1,
+        }
+    }
+    None
+}
+
+/// Skip one loosely scanned value extent (root-member walk:
+/// only the extent matters, never the content).
+fn recover_skip_value(bytes: &[u8], start: usize) -> Option<usize> {
+    let mut i = recover_skip_ws(bytes, start);
+    match *bytes.get(i)? {
+        b'"' => recover_scan_string(bytes, i).map(|(_, next)| next),
+        b'{' | b'[' => {
+            let mut depth = 0usize;
+            let mut in_string = false;
+            let mut escaped = false;
+            while i < bytes.len() {
+                let b = bytes[i];
+                if in_string {
+                    if escaped {
+                        escaped = false;
+                    } else if b == b'\\' {
+                        escaped = true;
+                    } else if b == b'"' {
+                        in_string = false;
+                    }
+                } else {
+                    match b {
+                        b'"' => in_string = true,
+                        b'{' | b'[' => depth += 1,
+                        b'}' | b']' => {
+                            depth -= 1;
+                            if depth == 0 {
+                                return Some(i + 1);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                i += 1;
+            }
+            None
+        }
+        _ => {
+            while i < bytes.len()
+                && !matches!(bytes[i], b',' | b'}' | b']' | b' ' | b'\t' | b'\r' | b'\n')
+            {
+                i += 1;
+            }
+            Some(i)
+        }
+    }
+}
+
+/// Slice one `findings` array (starting at its `[`) into
+/// item texts by top-level commas; string- and nesting-aware.
+/// An EOF-truncated array still yields its slices (the
+/// partial tail included) with the end index at EOF. Empty
+/// slices (trailing-comma artefacts) are skipped.
+fn recover_scan_items(text: &str, start: usize) -> Option<(Vec<&str>, usize)> {
+    fn push_slice<'a>(slices: &mut Vec<&'a str>, text: &'a str, range: std::ops::Range<usize>) {
+        let slice = text[range].trim();
+        if !slice.is_empty() {
+            slices.push(slice);
+        }
+    }
+    let bytes = text.as_bytes();
+    let mut slices = Vec::new();
+    let mut depth = 0usize;
+    let mut in_string = false;
+    let mut escaped = false;
+    let mut item_start: Option<usize> = None;
+    let mut i = start + 1;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_string = false;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'"' => {
+                in_string = true;
+                item_start.get_or_insert(i);
+            }
+            b'{' | b'[' => {
+                depth += 1;
+                item_start.get_or_insert(i);
+            }
+            b'}' => {
+                if depth == 0 {
+                    return None;
+                }
+                depth -= 1;
+            }
+            b']' => {
+                if depth == 0 {
+                    if let Some(s) = item_start.take() {
+                        push_slice(&mut slices, text, s..i);
+                    }
+                    return Some((slices, i + 1));
+                }
+                depth -= 1;
+            }
+            b',' if depth == 0 => {
+                if let Some(s) = item_start.take() {
+                    push_slice(&mut slices, text, s..i);
+                }
+            }
+            _ => {
+                if !b.is_ascii_whitespace() {
+                    item_start.get_or_insert(i);
+                }
+            }
+        }
+        i += 1;
+    }
+    if let Some(s) = item_start.take() {
+        push_slice(&mut slices, text, s..bytes.len());
+    }
+    Some((slices, bytes.len()))
+}
+
+/// Bounded syntax-fault item recovery (#519): _linear_ byte
+/// scans only (structural chars are ASCII; bytes ≥ 0x80
+/// inside strings never match). Succeeds only for a root
+/// object whose sole depth-1 key is `findings` with an
+/// array value — duplicate/unknown keys, non-array values,
+/// and non-object roots stay document faults for the caller.
+/// The caller decodes each slice, so schema and syntax
+/// faults share the one accounting path.
+fn recover_item_slices(text: &str) -> Option<Vec<&str>> {
+    let bytes = text.as_bytes();
+    let mut i = recover_skip_ws(bytes, 0);
+    if bytes.get(i) != Some(&b'{') {
+        return None;
+    }
+    i += 1;
+    let mut keys: Vec<&str> = Vec::new();
+    let mut slices: Option<Vec<&str>> = None;
+    loop {
+        i = recover_skip_ws(bytes, i);
+        match bytes.get(i) {
+            Some(b'}') => {
+                i += 1;
+                break;
+            }
+            None => break,
+            Some(b'"') => {
+                let (range, next) = recover_scan_string(bytes, i)?;
+                let key = &text[range];
+                i = recover_skip_ws(bytes, next);
+                if bytes.get(i) != Some(&b':') {
+                    return None;
+                }
+                i += 1;
+                keys.push(key);
+                if key == "findings" {
+                    if slices.is_some() {
+                        return None;
+                    }
+                    i = recover_skip_ws(bytes, i);
+                    if bytes.get(i) != Some(&b'[') {
+                        return None;
+                    }
+                    let (found, next) = recover_scan_items(text, i)?;
+                    slices = Some(found);
+                    i = next;
+                } else {
+                    i = recover_skip_value(bytes, i)?;
+                }
+            }
+            _ => return None,
+        }
+        i = recover_skip_ws(bytes, i);
+        match bytes.get(i) {
+            Some(b',') => {
+                i += 1;
+            }
+            Some(b'}') => {
+                i += 1;
+                break;
+            }
+            None => break,
+            _ => return None,
+        }
+    }
+    if keys.len() != 1 || keys[0] != "findings" {
+        return None;
+    }
+    if recover_skip_ws(bytes, i) != bytes.len() {
+        return None;
+    }
+    slices
 }
 
 const SCHEMA_SECTION: &str = "\n\n## Output schema (trusted)\n\
@@ -903,16 +1173,19 @@ pub(crate) async fn resolve_candidates(
 }
 
 /// One no-tools finder pass with a single repair retry (M4).
-/// A second decode failure is an execution failure for the
-/// caller to route; transport errors propagate untouched.
-pub async fn run_finder_single<C: ChatClient>(
+/// Every failure — transport, resolve, or decode after the
+/// repair retry — returns as a `LaneFailure` carrying the
+/// pre-failure usage slice and model name; the caller
+/// decides isolation vs. abort.
+#[allow(clippy::result_large_err)]
+pub(crate) async fn run_finder_single<C: ChatClient>(
     client: &C,
     model: &str,
     prep: &PrepBundle,
     tools: &RepoTools,
     inputs: &FinderInputs<'_>,
     lane: &LaneDef,
-) -> CaduceusResult<FinderOutcome> {
+) -> Result<FinderOutcome, super::LaneFailure> {
     let mut messages = build_messages(
         prep,
         inputs.secret.as_deref(),
@@ -927,7 +1200,17 @@ pub async fn run_finder_single<C: ChatClient>(
 
     for attempt in 0..2 {
         let request = finder_request(model, messages.clone());
-        let response: ChatResponse = client.complete(request, inputs.cancel.clone()).await?;
+        let response: ChatResponse = match client.complete(request, inputs.cancel.clone()).await {
+            Ok(response) => response,
+            Err(error) => {
+                return Err(super::LaneFailure::new(
+                    error,
+                    usage_responses,
+                    model_used,
+                    0,
+                ));
+            }
+        };
         if !response.model.is_empty() {
             model_used = truncate_bytes(&response.model, MAX_MODEL_NAME_BYTES);
         }
@@ -941,7 +1224,7 @@ pub async fn run_finder_single<C: ChatClient>(
                 // counts as "candidates existed" for repair
                 // accounting, exactly like all-semantic-dropped.
                 let kept_empty = parsed.item_count == 0;
-                let (captures, mut drops) = resolve_candidates(
+                let (captures, mut drops) = match resolve_candidates(
                     parsed.candidates,
                     tools,
                     inputs.voice_cfg,
@@ -950,7 +1233,18 @@ pub async fn run_finder_single<C: ChatClient>(
                     inputs.deadline,
                     lane,
                 )
-                .await?;
+                .await
+                {
+                    Ok(pair) => pair,
+                    Err(error) => {
+                        return Err(super::LaneFailure::new(
+                            error,
+                            usage_responses,
+                            model_used,
+                            0,
+                        ));
+                    }
+                };
                 let mut all_drops = parsed.drops;
                 all_drops.append(&mut drops);
                 let drops = all_drops;
@@ -989,7 +1283,12 @@ pub async fn run_finder_single<C: ChatClient>(
              cite evidence pointers only inside the diff."
         )));
     }
-    Err(CaduceusError::Other(format!(
-        "finder decode failed after repair retry: {last_error}"
-    )))
+    Err(super::LaneFailure::new(
+        CaduceusError::Other(format!(
+            "finder decode failed after repair retry: {last_error}"
+        )),
+        usage_responses,
+        model_used,
+        0,
+    ))
 }

@@ -36,6 +36,7 @@ use crate::review::{
     derive_verdict_v3, is_provisional, validate_review_result_v3, ExecutionStatus, FindingV3,
     ReviewResultV3, ReviewV3, Verification, REVIEW_SCHEMA_VERSION_V3,
 };
+use futures_util::FutureExt;
 use tokio_util::sync::CancellationToken;
 
 /// Inputs for one engine run (see [`run_engine`]).
@@ -94,14 +95,66 @@ fn no_verifier_row() -> verifier::VerifiedCluster {
     }
 }
 
-/// Internal per-lane result of the fan-out (step-1 shapes:
-/// failure isolation and usage carry-out land with the lane
-/// outcome plumbing slice; here a failure keeps today's
-/// propagation semantics).
-enum LaneOutcome {
+/// Internal per-lane result of the fan-out: the lane
+/// travels with its result so the reap never re-pairs
+/// positionally. Failure isolation and usage carry-out
+/// live here; the wire record (`LaneFailureRecord`) is
+/// populated by a later slice — this internal carry type
+/// deliberately stays distinct from it.
+pub(crate) struct LaneOutcome {
+    pub lane: &'static lanes::LaneDef,
+    pub result: LaneResult,
+}
+
+pub(crate) enum LaneResult {
     Ok(finder::FinderOutcome),
-    Failed(CaduceusError),
+    Failed(LaneFailure),
     Skipped(lanes::LaneSkip),
+}
+
+/// One lane's failure with the usage it accrued before
+/// failing, carried into run totals. `error` keeps the
+/// full cause for reap classification (Cancelled aborts;
+/// the first failure in lane order is the zero-Ok return);
+/// later slices map this onto the scrubbed wire record.
+/// `model_used` is carried for that mapping (the capture
+/// join reads it); the interim totals path does not.
+#[allow(dead_code)]
+pub(crate) struct LaneFailure {
+    pub error: CaduceusError,
+    pub usage_responses: Vec<Option<crate::review::TokenUsage>>,
+    pub model_used: String,
+    pub tool_calls: u32,
+}
+
+impl LaneFailure {
+    fn new(
+        error: CaduceusError,
+        usage_responses: Vec<Option<crate::review::TokenUsage>>,
+        model_used: String,
+        tool_calls: u32,
+    ) -> Self {
+        Self {
+            error,
+            usage_responses,
+            model_used,
+            tool_calls,
+        }
+    }
+
+    /// Catch-unwind conversion: the panic payload is
+    /// classified and discarded — never stored, never
+    /// formatted (payloads can embed request fragments).
+    /// A panicking lane's loop-local usage is unwound with
+    /// it, so the carry is empty by construction.
+    fn panic(model_used: String) -> Self {
+        Self::new(
+            CaduceusError::Other("finder lane panicked".to_string()),
+            Vec::new(),
+            model_used,
+            0,
+        )
+    }
 }
 
 async fn wait_cancelled(token: &Option<CancellationToken>) {
@@ -145,98 +198,143 @@ pub async fn run_engine<C: ChatClient>(
         .map(|lane| {
             let semaphore = std::sync::Arc::clone(&semaphore);
             async move {
-                if inputs
-                    .cancel
-                    .as_ref()
-                    .is_some_and(|token| token.is_cancelled())
-                {
-                    return LaneOutcome::Failed(CaduceusError::Cancelled);
-                }
-                // Cancellable permit acquire BEFORE any finder
-                // work: a lane cancelled while queued never sends.
-                let permit = tokio::select! {
-                    permitted = semaphore.acquire_owned() => match permitted {
-                        Ok(permit) => permit,
-                        Err(_) => {
-                            return LaneOutcome::Failed(CaduceusError::Other(
-                                "lane semaphore closed".to_string(),
-                            ));
-                        }
-                    },
-                    _ = wait_cancelled(&inputs.cancel) => {
-                        return LaneOutcome::Failed(CaduceusError::Cancelled);
+                // Catch-unwind (order 4): a panicking lane
+                // future becomes a class-only `LaneFailure`
+                // instead of aborting the whole run; the
+                // payload is discarded unread.
+                match std::panic::AssertUnwindSafe(async move {
+                    let failed = |error: CaduceusError| LaneOutcome {
+                        lane,
+                        result: LaneResult::Failed(LaneFailure::new(
+                            error,
+                            Vec::new(),
+                            inputs.model.clone(),
+                            0,
+                        )),
+                    };
+                    if inputs
+                        .cancel
+                        .as_ref()
+                        .is_some_and(|token| token.is_cancelled())
+                    {
+                        return failed(CaduceusError::Cancelled);
                     }
-                };
-                // Pre-launch deadline check after acquire, on
-                // the same absolute Instant every lane shares
-                // (per-lane budgets are copies, deadline copied
-                // verbatim — never recomputed): expired =>
-                // skipped, zero sends.
-                if inputs
-                    .budgets
-                    .deadline
-                    .is_some_and(|d| std::time::Instant::now() >= d)
+                    // Cancellable permit acquire BEFORE any finder
+                    // work: a lane cancelled while queued never sends.
+                    let permit = tokio::select! {
+                        permitted = semaphore.acquire_owned() => match permitted {
+                            Ok(permit) => permit,
+                            Err(_) => {
+                                return failed(CaduceusError::Other(
+                                    "lane semaphore closed".to_string(),
+                                ));
+                            }
+                        },
+                        _ = wait_cancelled(&inputs.cancel) => {
+                            return failed(CaduceusError::Cancelled);
+                        }
+                    };
+                    // Pre-launch deadline check after acquire, on
+                    // the same absolute Instant every lane shares
+                    // (per-lane budgets are copies, deadline copied
+                    // verbatim — never recomputed): expired =>
+                    // skipped, zero sends.
+                    if inputs
+                        .budgets
+                        .deadline
+                        .is_some_and(|d| std::time::Instant::now() >= d)
+                    {
+                        return LaneOutcome {
+                            lane,
+                            result: LaneResult::Skipped(lanes::LaneSkip::Deadline),
+                        };
+                    }
+                    let _permit = permit;
+                    let finder_inputs = finder::FinderInputs {
+                        voice_cfg: inputs.voice_cfg,
+                        secret: inputs.secret.clone(),
+                        cancel: inputs.cancel.clone(),
+                        instruction: inputs.instruction.clone(),
+                        deadline: inputs.budgets.deadline,
+                    };
+                    let result = if inputs.use_tools {
+                        r#loop::run_finder_loop(
+                            client,
+                            &inputs.model,
+                            prep,
+                            tools,
+                            &finder_inputs,
+                            inputs.budgets,
+                            lane,
+                        )
+                        .await
+                    } else {
+                        finder::run_finder_single(
+                            client,
+                            &inputs.model,
+                            prep,
+                            tools,
+                            &finder_inputs,
+                            lane,
+                        )
+                        .await
+                    };
+                    match result {
+                        Ok(outcome) => LaneOutcome {
+                            lane,
+                            result: LaneResult::Ok(outcome),
+                        },
+                        Err(failure) => LaneOutcome {
+                            lane,
+                            result: LaneResult::Failed(failure),
+                        },
+                    }
+                })
+                .catch_unwind()
+                .await
                 {
-                    return LaneOutcome::Skipped(lanes::LaneSkip::Deadline);
-                }
-                let _permit = permit;
-                let finder_inputs = finder::FinderInputs {
-                    voice_cfg: inputs.voice_cfg,
-                    secret: inputs.secret.clone(),
-                    cancel: inputs.cancel.clone(),
-                    instruction: inputs.instruction.clone(),
-                    deadline: inputs.budgets.deadline,
-                };
-                let result = if inputs.use_tools {
-                    r#loop::run_finder_loop(
-                        client,
-                        &inputs.model,
-                        prep,
-                        tools,
-                        &finder_inputs,
-                        inputs.budgets,
+                    Ok(outcome) => outcome,
+                    Err(_payload) => LaneOutcome {
                         lane,
-                    )
-                    .await
-                } else {
-                    finder::run_finder_single(
-                        client,
-                        &inputs.model,
-                        prep,
-                        tools,
-                        &finder_inputs,
-                        lane,
-                    )
-                    .await
-                };
-                match result {
-                    Ok(outcome) => LaneOutcome::Ok(outcome),
-                    Err(err) => LaneOutcome::Failed(err),
+                        result: LaneResult::Failed(LaneFailure::panic(inputs.model.clone())),
+                    },
                 }
             }
         })
         .collect();
     let lane_outcomes = futures_util::future::join_all(lane_futures).await;
 
-    // Reap (lane-definition order): Cancelled is never
-    // isolated — after every lane future has been reaped the
-    // run aborts with it and nothing publishes. Any other
-    // failure keeps today's propagation (first failure in
-    // lane order). All-skipped never publishes an empty pass.
+    // Reap (lane-definition order — each outcome carries its
+    // lane): Cancelled is never isolated — after every lane
+    // future has been reaped the run aborts with it and
+    // nothing publishes. Any other failure isolates when at
+    // least one lane is Ok: its pre-failure usage carries
+    // into the run totals and the lane is named in the
+    // degraded note. Zero Ok lanes keeps the
+    // first-failure-in-lane-order Err; all-skipped keeps the
+    // synthetic degrade below. Both zero-Ok shapes stay
+    // verbatim until the reap-rules slice owns them.
     let mut ok_outcomes: Vec<finder::FinderOutcome> = Vec::new();
-    let mut first_failure: Option<CaduceusError> = None;
+    let mut failures: Vec<LaneFailure> = Vec::new();
     let mut saw_cancelled = false;
     let mut skipped_notes: Vec<String> = Vec::new();
-    for (lane, outcome) in lanes::LANES.iter().zip(lane_outcomes) {
-        match outcome {
-            LaneOutcome::Ok(outcome) => ok_outcomes.push(outcome),
-            LaneOutcome::Failed(CaduceusError::Cancelled) => saw_cancelled = true,
-            LaneOutcome::Failed(err) => {
-                if first_failure.is_none() {
-                    first_failure = Some(err);
+    let mut failure_notes: Vec<String> = Vec::new();
+    for outcome in lane_outcomes {
+        let lane = outcome.lane;
+        match outcome.result {
+            LaneResult::Ok(outcome) => ok_outcomes.push(outcome),
+            LaneResult::Failed(failure) => {
+                if matches!(failure.error, CaduceusError::Cancelled) {
+                    saw_cancelled = true;
+                } else {
+                    // Static lane id only — no error text in
+                    // the interim note (wire mapping and
+                    // scrubbing are a later slice).
+                    failure_notes.push(format!("lane {} failed", lane.id));
+                    failures.push(failure);
                 }
             }
-            LaneOutcome::Skipped(skip) => {
+            LaneResult::Skipped(skip) => {
                 skipped_notes.push(format!("lane {} skipped ({})", lane.id, skip.as_str()));
             }
         }
@@ -244,8 +342,12 @@ pub async fn run_engine<C: ChatClient>(
     if saw_cancelled {
         return Err(CaduceusError::Cancelled);
     }
-    if let Some(err) = first_failure {
-        return Err(err);
+    if ok_outcomes.is_empty() && !failures.is_empty() {
+        // Zero Ok lanes: preserve the first-failure-in-lane-
+        // order Err verbatim until the reap-rules slice owns
+        // the zero-Ok publish shapes.
+        let first = failures.into_iter().next().expect("non-empty failures");
+        return Err(first.error);
     }
     if ok_outcomes.is_empty() {
         // No lane ran (every lane skipped pre-launch): preserve
@@ -265,7 +367,11 @@ pub async fn run_engine<C: ChatClient>(
     }
 
     // Merge Ok lanes in lane-definition order into the single
-    // outcome the downstream stages consume.
+    // outcome the downstream stages consume. Failed lanes
+    // contribute usage and tool calls only (their captures
+    // die with the lane); this is the single interim addition
+    // point the reap-rules slice consolidates — failed usage
+    // must never be added anywhere else.
     let model_used = ok_outcomes
         .first()
         .map(|o| o.model_used.clone())
@@ -275,6 +381,7 @@ pub async fn run_engine<C: ChatClient>(
         .filter_map(|o| o.degraded.clone())
         .collect();
     degraded_notes.extend(skipped_notes);
+    degraded_notes.extend(failure_notes);
     let mut merged = finder::FinderOutcome {
         captures: Vec::new(),
         drops: Vec::new(),
@@ -292,6 +399,10 @@ pub async fn run_engine<C: ChatClient>(
         merged.suspect_decode_failures = merged
             .suspect_decode_failures
             .saturating_add(ok.suspect_decode_failures);
+    }
+    for failure in failures {
+        merged.usage_responses.extend(failure.usage_responses);
+        merged.tool_calls = merged.tool_calls.saturating_add(failure.tool_calls);
     }
     if !degraded_notes.is_empty() {
         merged.degraded = Some(degraded_notes.join("; "));

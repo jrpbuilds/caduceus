@@ -46,7 +46,7 @@ use super::lanes::LaneDef;
 use super::prep::PrepBundle;
 use super::synth::truncate_bytes;
 use super::tools::{RepoTools, ToolResult};
-use crate::infra::error::{scrub, CaduceusError, CaduceusResult};
+use crate::infra::error::{scrub, CaduceusError};
 use crate::llm::client::{redact_secret_value, ChatClient};
 use crate::llm::types::{ChatMessage, ChatRequest, ChatResponse, ReasoningEffort, ToolCall};
 use crate::review::{TokenUsage, MAX_MODEL_NAME_BYTES};
@@ -495,7 +495,8 @@ fn answer_remaining(messages: &mut Vec<ChatMessage>, calls: &[ToolCall], from: u
 
 /// Run the finder with tools. See module docs for the
 /// exhaustion contract.
-pub async fn run_finder_loop<C: ChatClient>(
+#[allow(clippy::result_large_err)]
+pub(crate) async fn run_finder_loop<C: ChatClient>(
     client: &C,
     model: &str,
     prep: &PrepBundle,
@@ -503,7 +504,7 @@ pub async fn run_finder_loop<C: ChatClient>(
     inputs: &FinderInputs<'_>,
     budgets: LoopBudgets,
     lane: &LaneDef,
-) -> CaduceusResult<FinderOutcome> {
+) -> Result<FinderOutcome, super::LaneFailure> {
     let mut messages = build_messages(
         prep,
         inputs.secret.as_deref(),
@@ -542,7 +543,12 @@ pub async fn run_finder_loop<C: ChatClient>(
 
     'rounds: for _round in 0..budgets.max_rounds {
         if cancelled(inputs) {
-            return Err(CaduceusError::Cancelled);
+            return Err(super::LaneFailure::new(
+                CaduceusError::Cancelled,
+                usage_responses,
+                model_used,
+                executed_calls,
+            ));
         }
         if past_deadline(&budgets) {
             exhausted_reason = Some("wall-clock deadline reached".to_string());
@@ -592,7 +598,17 @@ pub async fn run_finder_loop<C: ChatClient>(
         // D14: tool rounds send reasoning_effort=low until S2
         // proves high + verbatim thinking_blocks replay.
         request.reasoning_effort = Some(ReasoningEffort::Low);
-        let response: ChatResponse = client.complete(request, inputs.cancel.clone()).await?;
+        let response: ChatResponse = match client.complete(request, inputs.cancel.clone()).await {
+            Ok(response) => response,
+            Err(error) => {
+                return Err(super::LaneFailure::new(
+                    error,
+                    usage_responses,
+                    model_used,
+                    executed_calls,
+                ));
+            }
+        };
         if !response.model.is_empty() {
             model_used = truncate_bytes(&response.model, MAX_MODEL_NAME_BYTES);
         }
@@ -609,7 +625,7 @@ pub async fn run_finder_loop<C: ChatClient>(
                     // document decode failure.
                     candidates_emitted += parsed.item_count;
                     let had_candidates = parsed.item_count > 0;
-                    let (captures, mut drops) = resolve_candidates(
+                    let (captures, mut drops) = match resolve_candidates(
                         parsed.candidates,
                         tools,
                         inputs.voice_cfg,
@@ -618,7 +634,18 @@ pub async fn run_finder_loop<C: ChatClient>(
                         budgets.deadline,
                         lane,
                     )
-                    .await?;
+                    .await
+                    {
+                        Ok(pair) => pair,
+                        Err(error) => {
+                            return Err(super::LaneFailure::new(
+                                error,
+                                usage_responses,
+                                model_used,
+                                executed_calls,
+                            ));
+                        }
+                    };
                     let mut all_drops = parsed.drops;
                     all_drops.append(&mut drops);
                     let drops = all_drops;
@@ -681,7 +708,12 @@ pub async fn run_finder_loop<C: ChatClient>(
         let mut observations: Vec<(String, String, String)> = Vec::new();
         for (idx, call) in response.tool_calls.iter().enumerate() {
             if cancelled(inputs) {
-                return Err(CaduceusError::Cancelled);
+                return Err(super::LaneFailure::new(
+                    CaduceusError::Cancelled,
+                    usage_responses,
+                    model_used,
+                    executed_calls,
+                ));
             }
             if executed_calls as usize >= budgets.max_calls {
                 exhausted_reason = Some(format!(
@@ -835,7 +867,12 @@ pub async fn run_finder_loop<C: ChatClient>(
     // outside the tool budget). Past the deadline or cancelled,
     // degrade immediately — never hang.
     if cancelled(inputs) {
-        return Err(CaduceusError::Cancelled);
+        return Err(super::LaneFailure::new(
+            CaduceusError::Cancelled,
+            usage_responses,
+            model_used,
+            executed_calls,
+        ));
     }
     if past_deadline(&budgets) {
         return Ok(FinderOutcome {
@@ -865,7 +902,12 @@ pub async fn run_finder_loop<C: ChatClient>(
     let mut final_cause: Option<String> = None;
     for _attempt in 0..2 {
         if cancelled(inputs) {
-            return Err(CaduceusError::Cancelled);
+            return Err(super::LaneFailure::new(
+                CaduceusError::Cancelled,
+                usage_responses,
+                model_used,
+                executed_calls,
+            ));
         }
         if past_deadline(&budgets) {
             break;
@@ -881,7 +923,14 @@ pub async fn run_finder_loop<C: ChatClient>(
                 final_response = Some(response);
                 break;
             }
-            Err(CaduceusError::Cancelled) => return Err(CaduceusError::Cancelled),
+            Err(CaduceusError::Cancelled) => {
+                return Err(super::LaneFailure::new(
+                    CaduceusError::Cancelled,
+                    usage_responses,
+                    model_used,
+                    executed_calls,
+                ));
+            }
             Err(err) => {
                 let transient = super::verifier::is_transient(&err);
                 final_cause = Some(final_failure_cause(&err));
@@ -919,7 +968,7 @@ pub async fn run_finder_loop<C: ChatClient>(
     let content = final_response.content.clone().unwrap_or_default();
     match parse_candidates(&content) {
         Ok(parsed) => {
-            let (captures, mut drops) = resolve_candidates(
+            let (captures, mut drops) = match resolve_candidates(
                 parsed.candidates,
                 tools,
                 inputs.voice_cfg,
@@ -928,7 +977,18 @@ pub async fn run_finder_loop<C: ChatClient>(
                 budgets.deadline,
                 lane,
             )
-            .await?;
+            .await
+            {
+                Ok(pair) => pair,
+                Err(error) => {
+                    return Err(super::LaneFailure::new(
+                        error,
+                        usage_responses,
+                        model_used,
+                        executed_calls,
+                    ));
+                }
+            };
             let mut all_drops = parsed.drops;
             all_drops.append(&mut drops);
             let drops = all_drops;
