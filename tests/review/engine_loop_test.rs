@@ -2893,6 +2893,27 @@ fn finder_pool_counter_and_c_lite_floors() {
 }
 
 #[test]
+fn finder_pool_spend_saturates_instead_of_wrapping() {
+    // Gen-11 (PR #635): counted tokens are provider-reported
+    // and untrusted (usage.total_tokens rides verbatim), so
+    // the shared counter must saturate like the lane-local
+    // totals — a wrapping fetch-add would roll pooled spend
+    // back near zero on a near-u64::MAX report and silently
+    // disable the pool checks for the rest of the review.
+    let pool = FinderPool::new(300_000, 400_000, 3);
+    pool.add_spent(u64::MAX - 10);
+    assert_eq!(pool.spent(), u64::MAX - 10);
+    pool.add_spent(20);
+    assert_eq!(
+        pool.spent(),
+        u64::MAX,
+        "saturates at u64::MAX instead of wrapping to 10"
+    );
+    pool.add_spent(20);
+    assert_eq!(pool.spent(), u64::MAX, "stays pinned at the ceiling");
+}
+
+#[test]
 fn floor_guard_registers_on_creation_and_releases_on_drop() {
     // Gen-1 (PR #635): the RAII guard is the release
     // mechanism on every lane exit — normal return and

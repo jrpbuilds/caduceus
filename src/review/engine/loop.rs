@@ -411,10 +411,24 @@ impl FinderPool {
     }
 
     /// Feed one response's countable tokens into the shared
-    /// counter. Fetch-add wraps only after 2^64 counted
-    /// tokens — unreachable in any review.
+    /// counter. Saturating like the lane-local totals: the
+    /// counted values are provider-reported and untrusted,
+    /// so a wrapping add could roll pooled spend back near
+    /// zero and silently disable the pool checks.
     pub fn add_spent(&self, tokens: u64) {
-        self.spent.fetch_add(tokens, Ordering::Relaxed);
+        let mut current = self.spent.load(Ordering::Relaxed);
+        loop {
+            let next = current.saturating_add(tokens);
+            match self.spent.compare_exchange_weak(
+                current,
+                next,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => break,
+                Err(observed) => current = observed,
+            }
+        }
     }
 
     /// Hold `lane`'s floor (called when the lane launches).
