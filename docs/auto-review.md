@@ -557,6 +557,7 @@ auto_review:
         input: "2.50"
         cache_read: "0.40"
         output: "5.00"
+        reasoning: "5.00"
     grok-4.7:
       input: "2.00"
       cache_read: "0.50"
@@ -566,6 +567,7 @@ auto_review:
         input: "4.00"
         cache_read: "1.00"
         output: "12.00"
+        reasoning: "12.00"
 ```
 
 Maintainer-verified standard rate entries (list prices, undiscounted; refresh
