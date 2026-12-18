@@ -595,7 +595,9 @@ shipped enforcement and says so by this dating.
 | 2.5 Cutover | Flip `auto_review.engine` default `oci → in_process` on one short cutover branch (flip commit first: enum default + `None` arm + doctor advisory inversion incl. base_url-set egress naming + docs; explicit `oci` stays selectable until D7), then deletions D1–D7 each own commit, tree green between, `rg` callers=0 proof in the PR (patterns incl. env-prefix couplings): D1 OCI tail of `run_review_claim`; D2 bridge review mode (+`fixtures.rs` PR-env lists shrink, both set-equality pins); D3 contract PR arm + `WorkTarget::PullRequest` variant + supervisor flag (+`engine_probe`/`RuntimeFacts.review_worktree_root` die here); D4 `review_prompt.rs` (+audit re-export, posture-catalogue strings); D5 `resolve_review_sandbox*` (R45 superseded here — zero prod callers); D6 integrity route + `ReviewSourceMutation` (+`audit.rs:158`, `error_classify_test.rs:48`); D7 worktree create path + `ReviewEngine::Oci` (+`lib.rs:93` re-export; GC sweep retained one release behind an enumerated proof allowlist). Phase 6 boundary stays (issue path, TrustedHost, Hermes, renames, v1 reading + v1 renderer/arm, mirror/quarantine, generic OCI machinery) | Flip record completed below; post-flip AGENTS gate green |
 
 Token ceiling (wave-1 decision D6; with 2.2/2.3): `auto_review.token_ceiling:
-Option<u64>` (absent = off, `0` rejected at load; **no** fifth
+Option<u64>` in the raw layer, resolved to `u64` (absent = 6,000,000
+recommended-preset default per the limit-defaults design 2026-12-18,
+superseding wave-1 absent=off; `0` rejected at load; **no** fifth
 `CADUCEUS_LLM_*` env var — R04). Checked quantity counted **per
 response** (total ?? same-response prompt+completion; saturating;
 advisory/blind where gateways report nothing — documented at the

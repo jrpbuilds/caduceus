@@ -250,6 +250,49 @@ fn merge_poll_interval_seconds_zero_is_rejected() {
 }
 
 #[test]
+fn token_ceiling_defaults_to_six_million_when_omitted() {
+    // Recommended-preset default (limit-defaults design): sits
+    // above the STANDARD bucket worst-case pool so normal
+    // reviews never bind; only non-converging reviews scale down.
+    let cfg = load(&format!(
+        "{}auto_review:\n  enabled: false\n",
+        trusted_host_base()
+    ))
+    .expect("config loads");
+    assert_eq!(
+        cfg.auto_review().expect("block present").token_ceiling,
+        6_000_000
+    );
+}
+
+#[test]
+fn token_ceiling_explicit_value_wins() {
+    let cfg = load(&format!(
+        "{}auto_review:\n  enabled: false\n  token_ceiling: 12345\n",
+        trusted_host_base()
+    ))
+    .expect("config loads");
+    assert_eq!(
+        cfg.auto_review().expect("block present").token_ceiling,
+        12345
+    );
+}
+
+#[test]
+fn token_ceiling_zero_is_rejected() {
+    let err = load(&format!(
+        "{}auto_review:\n  enabled: false\n  token_ceiling: 0\n",
+        trusted_host_base()
+    ))
+    .expect_err("0 must fail at load (spec D6)");
+    let msg = format!("{err}");
+    assert!(
+        msg.contains("auto_review.token_ceiling must be > 0"),
+        "got: {msg}"
+    );
+}
+
+#[test]
 fn merge_poll_interval_seconds_non_integer_is_rejected() {
     let err = load(&format!(
         "{}auto_review:\n  enabled: false\n  merge_poll_interval_seconds: 30.5\n",

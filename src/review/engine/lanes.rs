@@ -84,16 +84,18 @@ pub fn lane_for(category: Category) -> &'static LaneDef {
     }
 }
 
-/// Why a lane never launched. `TokenCeiling` has no
-/// producer at this base: the lane semaphore admits every
-/// lane (`permits == LANES.len()`), so the acquisition
-/// queue the 2.3 launch check (L1) would gate on is
-/// unreachable, and J1(b) rejected the shared ceiling
-/// cell such a check would have read. The variant and
-/// its stratum string ship now so a future queue with a
-/// real quantity needs no capture-shape change; the
-/// deferral and its flip evidence are recorded in the
-/// synthesis PR (#562).
+/// Why a lane never launched. `TokenCeiling` still has no
+/// producer: lanes launch concurrently (the semaphore
+/// admits every lane, `permits == LANES.len()`), so
+/// review spend at lane launch is ~0 and a skip would
+/// never fire — J1(b) rejected the shared ceiling cell
+/// such a check would have read. The D6 review ceiling
+/// instead caps each lane's token wall at construction
+/// and binds at the pre-gate/pre-synth launch points in
+/// `mod.rs`. The variant and its stratum string ship so
+/// a future sequential launch queue needs no
+/// capture-shape change; the deferral and its flip
+/// evidence are recorded in the synthesis PR (#562).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LaneSkip {
     Deadline,

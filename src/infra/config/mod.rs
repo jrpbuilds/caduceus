@@ -134,6 +134,11 @@ pub const DEFAULT_RERUN_COMMAND: &str = "/caduceus review";
 pub const DEFAULT_CANCEL_IF_MERGED: bool = true;
 /// Default cadence for the in-flight merge watcher (seconds).
 pub const DEFAULT_MERGE_POLL_INTERVAL_SECONDS: u64 = 30;
+/// Default per-review token ceiling across all stages
+/// (recommended preset): above the STANDARD bucket worst-case
+/// pool so normal reviews never bind; only non-converging
+/// reviews scale scope down (limit-defaults design 2026-12-18).
+pub const DEFAULT_TOKEN_CEILING: u64 = 6_000_000;
 pub const DEFAULT_REPO_STORAGE_ROOT: &str = "repos";
 pub const DEFAULT_STATE_BACKEND: &str = "json";
 pub const DEFAULT_EXECUTOR_MODE: crate::executor::ExecutorKind =
@@ -278,6 +283,13 @@ pub struct AutoReviewConfig {
     /// How often the in-flight merge watcher polls GitHub while a
     /// worker runs. Default `30`. Must be `> 0`.
     pub merge_poll_interval_seconds: u64,
+    /// Per-review token ceiling across all stages (spec D6):
+    /// counted per response (prompt+completion), checked only
+    /// at stage launch points; crossing it scales scope down
+    /// and reports, never aborts a running call. Default
+    /// `6_000_000` — we recommend leaving this at the default
+    /// for the best experience. Must be `> 0`.
+    pub token_ceiling: u64,
 }
 
 /// Which review engine executes admitted reviews (Phase 1 §1.4
@@ -341,6 +353,7 @@ pub struct RawAutoReviewConfig {
     pub require_ci_pass: Option<bool>,
     pub cancel_if_merged: Option<bool>,
     pub merge_poll_interval_seconds: Option<u64>,
+    pub token_ceiling: Option<u64>,
 }
 
 /// Raw layer — mirrors the schema with all-`Option` fields.
@@ -1245,6 +1258,10 @@ impl Config {
             if merge_poll_interval_seconds == 0 {
                 errors.push("auto_review.merge_poll_interval_seconds must be > 0".to_string());
             }
+            let token_ceiling = raw_ar.token_ceiling.unwrap_or(DEFAULT_TOKEN_CEILING);
+            if token_ceiling == 0 {
+                errors.push("auto_review.token_ceiling must be > 0".to_string());
+            }
             AutoReviewConfig {
                 enabled: raw_ar.enabled.unwrap_or(false),
                 draft_pull_requests: raw_ar.draft_pull_requests.unwrap_or(false),
@@ -1257,6 +1274,7 @@ impl Config {
                 // Default ON — cancel reviews whose PR merged.
                 cancel_if_merged: raw_ar.cancel_if_merged.unwrap_or(DEFAULT_CANCEL_IF_MERGED),
                 merge_poll_interval_seconds,
+                token_ceiling,
             }
         });
         if let Some(ar) = &auto_review {
@@ -1847,6 +1865,17 @@ pub fn cancel_on_merge(cfg: &Config) -> bool {
     cfg.auto_review()
         .map(|ar| ar.cancel_if_merged)
         .unwrap_or(DEFAULT_CANCEL_IF_MERGED)
+}
+
+/// Per-review token ceiling across all stages (spec D6). The
+/// resolved `auto_review.token_ceiling` when a block is present;
+/// an absent block (e.g. `Config::test_defaults`) resolves the
+/// recommended-preset default so engine launch checks always see
+/// the same bound production runs with.
+pub fn review_token_ceiling(cfg: &Config) -> u64 {
+    cfg.auto_review()
+        .map(|ar| ar.token_ceiling)
+        .unwrap_or(DEFAULT_TOKEN_CEILING)
 }
 
 /// Resolve a raw `sandbox:` section into a validated [`SandboxConfig`].

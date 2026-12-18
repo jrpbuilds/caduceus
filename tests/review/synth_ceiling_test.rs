@@ -1632,3 +1632,146 @@ async fn l5_finder_plus_verifier_crossing_skips_synth() {
         "ceiling line names the cumulative quantity: {summary}"
     );
 }
+
+fn set_review_token_ceiling(h: &mut Harness, token_ceiling: u64) {
+    h.cfg.auto_review = Some(caduceus::infra::config::AutoReviewConfig {
+        enabled: true,
+        draft_pull_requests: false,
+        rerun_command: "/caduceus review".to_string(),
+        fork_policy: None,
+        publication_mode: caduceus::infra::config::PublicationMode::Update,
+        engine: caduceus::infra::config::ReviewEngine::Oci,
+        require_ci_pass: true,
+        cancel_if_merged: true,
+        merge_poll_interval_seconds: 30,
+        token_ceiling,
+    });
+}
+
+#[tokio::test]
+async fn review_token_ceiling_pre_gate_skips_verifier_below_tier_cap() {
+    // D6 review ceiling: finder spend reaches the review
+    // ceiling (1000) far below the tier cap (100_000). The
+    // pre-gate launch check keeps the verifier from launching
+    // (zero verifier calls, GateOff rows, ceiling cause-split
+    // note) and the pre-synth check short-circuits synth as
+    // F6. Findings still publish; the ceiling line names the
+    // review cap.
+    let root = tempdir("synth-review-ceiling-pre-gate");
+    let mut h = harness(&root).await;
+    set_review_token_ceiling(&mut h, 1000);
+    let prep = prep_for(&h).await;
+    let client = StageClient::new(
+        vec![usage_response(FINDING_JSON, "fake-model", 1000)],
+        vec![SynthStep::Respond(text_response("Never sent.", "synth-x"))],
+    );
+    let budgets = LoopBudgets {
+        max_tokens: 100_000,
+        ..LoopBudgets::default()
+    };
+    let (result, _capture) = run_engine(&client, &prep, &h.tools, &inputs(&h.cfg, budgets))
+        .await
+        .expect("run publishes");
+    assert_eq!(
+        *client.verifier_calls.lock().expect("lock"),
+        0,
+        "review ceiling must keep the verifier stage from launching"
+    );
+    assert!(!result.meta.gate_ran, "gate never entered");
+    assert!(
+        result
+            .meta
+            .degraded_reason
+            .as_deref()
+            .is_some_and(|note| note.contains("token_ceiling_pre_gate")),
+        "review-ceiling gate-off labels the ceiling cause: {:?}",
+        result.meta.degraded_reason
+    );
+    assert_eq!(
+        client.synth_requests.lock().expect("lock").len(),
+        0,
+        "pre-synth review-ceiling check short-circuits synth (F6)"
+    );
+    let review = result.review.as_ref().expect("review");
+    assert_eq!(review.findings.len(), 1, "findings still publish");
+    assert_eq!(
+        review.findings[0].gate,
+        Some(GateStratum::GateOff),
+        "row publishes GateOff"
+    );
+    assert!(
+        review
+            .summary
+            .contains("Token ceiling reached (1000 reported tokens; cap 1000)."),
+        "ceiling line names the review cap: {}",
+        review.summary
+    );
+}
+
+#[tokio::test]
+async fn review_token_ceiling_crossed_mid_call_still_publishes() {
+    // Launch-point semantics (D6): a single response carrying
+    // spend far past the review ceiling never aborts the run —
+    // `complete()` is never interrupted. The crossing is
+    // observed at the next launch points (pre-gate, pre-synth)
+    // and the review still publishes.
+    let root = tempdir("synth-review-ceiling-mid-call");
+    let mut h = harness(&root).await;
+    set_review_token_ceiling(&mut h, 1000);
+    let prep = prep_for(&h).await;
+    let client = StageClient::new(
+        vec![usage_response(FINDING_JSON, "fake-model", 5000)],
+        vec![SynthStep::Respond(text_response("Never sent.", "synth-x"))],
+    );
+    let budgets = LoopBudgets {
+        max_tokens: 100_000,
+        ..LoopBudgets::default()
+    };
+    let (result, _capture) = run_engine(&client, &prep, &h.tools, &inputs(&h.cfg, budgets))
+        .await
+        .expect("crossing the ceiling mid-call must not abort the run");
+    assert_eq!(
+        *client.verifier_calls.lock().expect("lock"),
+        0,
+        "crossing observed at pre-gate launch check"
+    );
+    let review = result.review.as_ref().expect("review");
+    assert_eq!(review.findings.len(), 1, "findings still publish");
+    assert_eq!(review.findings[0].gate, Some(GateStratum::GateOff));
+    assert!(
+        review
+            .summary
+            .contains("Token ceiling reached (5000 reported tokens; cap 1000)."),
+        "ceiling line names spend and review cap: {}",
+        review.summary
+    );
+}
+
+#[tokio::test]
+async fn default_review_token_ceiling_leaves_gate_running() {
+    // No auto_review block: the resolved ceiling is the 6M
+    // recommended-preset default, far above the 1000 tier cap,
+    // so finder spend of 100 stays below both ceilings and the
+    // verifier launches normally.
+    let root = tempdir("synth-review-ceiling-default");
+    let h = harness(&root).await;
+    let prep = prep_for(&h).await;
+    let client = StageClient::with_verifier(
+        vec![usage_response(FINDING_JSON, "fake-model", 100)],
+        vec![verifier_confirmed()],
+        vec![],
+    );
+    let budgets = LoopBudgets {
+        max_tokens: 1000,
+        ..LoopBudgets::default()
+    };
+    let (result, _capture) = run_engine(&client, &prep, &h.tools, &inputs(&h.cfg, budgets))
+        .await
+        .expect("run publishes");
+    assert_eq!(
+        *client.verifier_calls.lock().expect("lock"),
+        1,
+        "default review ceiling must not gate below-tier spend"
+    );
+    assert!(result.meta.gate_ran, "gate ran");
+}
