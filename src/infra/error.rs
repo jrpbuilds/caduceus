@@ -1005,6 +1005,7 @@ pub fn scrub(value: &str) -> String {
         "CADUCEUS_GITHUB_TOKEN",
         "GH_TOKEN",
         "CADUCEUS_LLM_API_KEY",
+        "CADUCEUS_GITHUB_APP_PRIVATE_KEY",
     ] {
         let mut search_from = 0usize;
         while let Some(pos) = scrubbed[search_from..].find(needle) {

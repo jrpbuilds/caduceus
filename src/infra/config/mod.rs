@@ -37,7 +37,189 @@ pub const DENIED_ENV_VARS: &[&str] = &[
     "CADUCEUS_GITHUB_TOKEN",
     "GH_TOKEN",
     "CADUCEUS_LLM_API_KEY",
+    "CADUCEUS_GITHUB_APP_PRIVATE_KEY",
 ];
+
+/// GitHub App credentials for installation-token authentication.
+/// When a `github_app` block is present, App auth takes
+/// precedence over the static token chain (`resolve_auth_plan`);
+/// the API client's `GitHubAppProvider` (following slice) then
+/// exchanges app JWTs for per-installation tokens. Key material
+/// itself is never stored in YAML: `private_key_path` names a
+/// `.pem` file on disk and `private_key_env` names the
+/// environment variable holding the PEM.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GitHubAppConfig {
+    /// GitHub App ID (numeric, from the app settings page). Required > 0.
+    pub app_id: u64,
+    /// Path to the app private key (`.pem` file). Mutually exclusive
+    /// with `private_key_env`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub private_key_path: Option<PathBuf>,
+    /// Name of the environment variable holding the PEM contents.
+    /// Mutually exclusive with `private_key_path`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub private_key_env: Option<String>,
+    /// Optional installation pin. When set, every repo resolves to
+    /// this installation (single-installation deployment) and even
+    /// repo-less calls use its token; when absent, the installation
+    /// is resolved per owner via the API.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub installation_id: Option<u64>,
+}
+
+/// Raw `github_app` block as decoded from YAML. `app_id` is optional
+/// here so a missing key surfaces as a validation error naming the
+/// field instead of an opaque serde failure.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RawGitHubAppConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app_id: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub private_key_path: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub private_key_env: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub installation_id: Option<u64>,
+}
+
+impl GitHubAppConfig {
+    /// Validate + resolve a raw block. Errors are the `from_raw`
+    /// push-style messages (field-named, no secret material).
+    pub fn from_raw(raw: &RawGitHubAppConfig) -> Result<Self, Vec<String>> {
+        let mut errors = Vec::new();
+        let app_id = match raw.app_id {
+            None => {
+                errors.push("github_app.app_id is required".to_string());
+                0
+            }
+            Some(0) => {
+                errors.push("github_app.app_id must be > 0".to_string());
+                0
+            }
+            Some(id) => id,
+        };
+        let private_key_path = raw
+            .private_key_path
+            .as_ref()
+            .filter(|p| !p.as_os_str().is_empty())
+            .cloned();
+        let private_key_env = raw
+            .private_key_env
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        match (&private_key_path, &private_key_env) {
+            (Some(_), Some(_)) => errors.push(
+                "github_app: set exactly one of private_key_path / private_key_env, got both"
+                    .to_string(),
+            ),
+            (None, None) => errors.push(
+                "github_app: set exactly one of private_key_path / private_key_env".to_string(),
+            ),
+            (None, Some(name)) if !is_valid_env_var_name(name) => errors.push(format!(
+                "github_app.private_key_env is not a valid environment variable name: {name:?}"
+            )),
+            _ => {}
+        }
+        if raw.installation_id == Some(0) {
+            errors.push("github_app.installation_id must be > 0 when set".to_string());
+        }
+        if errors.is_empty() {
+            Ok(Self {
+                app_id,
+                private_key_path,
+                private_key_env,
+                installation_id: raw.installation_id,
+            })
+        } else {
+            Err(errors)
+        }
+    }
+
+    /// Load the PEM private key from the configured source. The
+    /// returned value is secret: callers register it with
+    /// `register_secret_value` and never log it. Errors name only
+    /// the source (path or env var name), never key material.
+    pub fn load_private_key_pem(&self, env: &dyn token::TokenEnv) -> CaduceusResult<String> {
+        if let Some(path) = &self.private_key_path {
+            let pem = std::fs::read_to_string(path).map_err(|err| {
+                CaduceusError::TokenResolution(format!(
+                    "github_app private key read failed for {}: {err}",
+                    path.display()
+                ))
+            })?;
+            return non_empty_pem(pem).ok_or_else(|| {
+                CaduceusError::TokenResolution(format!(
+                    "github_app private key at {} is empty",
+                    path.display()
+                ))
+            });
+        }
+        let name = self.private_key_env.as_deref().ok_or_else(|| {
+            CaduceusError::TokenResolution(
+                "github_app config carries no private key source".to_string(),
+            )
+        })?;
+        let pem = env.get(name).ok_or_else(|| {
+            CaduceusError::TokenResolution(format!(
+                "github_app private key env var {name} is unset or empty"
+            ))
+        })?;
+        non_empty_pem(pem).ok_or_else(|| {
+            CaduceusError::TokenResolution(format!(
+                "github_app private key env var {name} is empty"
+            ))
+        })
+    }
+}
+
+/// Would the worker env assembly copy `name` from the parent
+/// environment — via the default exact/prefix allowlists or an
+/// operator allowlist pattern (exact name or single terminal-`*`
+/// prefix)? Mirrors `allowed_default` / `allowed_explicit` in
+/// `worker_contract`.
+fn env_name_worker_visible(name: &str, allowlist: &[String]) -> bool {
+    use crate::worker::worker_contract::{DEFAULT_ALLOWLIST_EXACT, DEFAULT_ALLOWLIST_PREFIXES};
+    if DEFAULT_ALLOWLIST_EXACT.contains(&name) {
+        return true;
+    }
+    if DEFAULT_ALLOWLIST_PREFIXES.iter().any(|pattern| {
+        pattern
+            .strip_suffix('*')
+            .is_some_and(|body| name.starts_with(body))
+    }) {
+        return true;
+    }
+    allowlist.iter().any(|entry| {
+        if entry.len() > 1 && entry.ends_with('*') && entry.matches('*').count() == 1 {
+            name.starts_with(&entry[..entry.len() - 1])
+        } else {
+            entry == name
+        }
+    })
+}
+
+fn non_empty_pem(pem: String) -> Option<String> {
+    let trimmed = pem.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+fn is_valid_env_var_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    match chars.next() {
+        Some(first) if first.is_ascii_alphabetic() || first == '_' => {}
+        _ => return false,
+    }
+    chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
 
 /// Worker command tokens that are always rejected as interpolation.
 const FORBIDDEN_INTERPOLATION_TOKENS: &[&str] = &["$HOME", "${HOME}", "~", "$USER"];
@@ -598,6 +780,10 @@ pub struct Config {
     pub comment_forbidden_strings: Vec<String>,
     pub worker_env_allowlist: Vec<String>,
     pub github_token: Option<String>,
+    /// GitHub App installation-token auth, when a `github_app`
+    /// block is configured. Takes precedence over the static token
+    /// chain (see `resolve_auth_plan`).
+    pub github_app: Option<GitHubAppConfig>,
     pub git_author_name: Option<String>,
     pub git_author_email: Option<String>,
     pub api_base: String,
@@ -884,6 +1070,8 @@ pub struct RawConfig {
     pub comment_forbidden_strings: Option<Vec<String>>,
     pub worker_env_allowlist: Option<Vec<String>>,
     pub github_token: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub github_app: Option<RawGitHubAppConfig>,
     pub git_author_name: Option<String>,
     pub git_author_email: Option<String>,
     pub api_base: Option<String>,
@@ -1042,6 +1230,11 @@ pub fn setup_config(hermes_home: &Path, dry_run: bool) -> CaduceusResult<SetupRe
 # Only non-secret fields are stored here; secrets use environment variables
 # (CADUCEUS_GITHUB_TOKEN, GITHUB_TOKEN, gh auth) and the worker env
 # allowlist.
+# Optional GitHub App auth (per-installation tokens, posting as the app):
+# github_app:
+#   app_id: 1234567
+#   private_key_path: /path/to/app-private-key.pem  # xor: private_key_env: CADUCEUS_GITHUB_APP_PRIVATE_KEY
+#   # installation_id: 123456789  # optional pin; resolved per-owner when absent
 ---
 poll_interval_seconds: 120
 state_dir: "{}"
@@ -1151,6 +1344,17 @@ impl Config {
     /// The supplied context determines where defaults live.
     pub fn from_raw(raw: RawConfig, ctx: &LoadContext) -> CaduceusResult<Self> {
         let mut errors: Vec<String> = Vec::new();
+
+        let github_app = match raw.github_app.as_ref() {
+            None => None,
+            Some(raw_app) => match GitHubAppConfig::from_raw(raw_app) {
+                Ok(cfg) => Some(cfg),
+                Err(errs) => {
+                    errors.extend(errs);
+                    None
+                }
+            },
+        };
 
         let poll_interval_seconds = raw
             .poll_interval_seconds
@@ -1310,6 +1514,25 @@ impl Config {
         let compiled_ignore_patterns =
             compile_ignore_patterns(&comment_ignore_patterns, &mut errors)?;
         validate_worker_env_allowlist(&worker_env_allowlist, &mut errors);
+
+        // The App private-key env var must never be worker-visible.
+        // The static deny lists only carry the conventional name,
+        // so reject a configured name the worker env assembly
+        // would copy: an explicit allowlist match (exact or
+        // prefix pattern) or a default-allowed name. Any other
+        // name is excluded by the worker's deny-by-default
+        // assembly (and the conventional name is hard-denied
+        // there too).
+        if let Some(name) = github_app
+            .as_ref()
+            .and_then(|app| app.private_key_env.as_deref())
+        {
+            if env_name_worker_visible(name, &worker_env_allowlist) {
+                errors.push(format!(
+                    "github_app.private_key_env {name:?} is denied from worker environments"
+                ));
+            }
+        }
 
         let api_base = raw.api_base.unwrap_or_else(|| DEFAULT_API_BASE.to_string());
         if let Err(err) = validate_api_base(&api_base) {
@@ -1695,6 +1918,7 @@ impl Config {
             comment_ignore_patterns,
             comment_forbidden_strings,
             worker_env_allowlist,
+            github_app,
             github_token: raw.github_token.and_then(|s| {
                 let trimmed = s.trim();
                 if trimmed.is_empty() {
@@ -1810,6 +2034,7 @@ impl Config {
             comment_forbidden_strings: Vec::new(),
             worker_env_allowlist: Vec::new(),
             github_token: None,
+            github_app: None,
             git_author_name: None,
             git_author_email: None,
             api_base: DEFAULT_API_BASE.to_string(),
@@ -2150,6 +2375,29 @@ impl Config {
             "github token resolved"
         );
         Ok(resolved)
+    }
+
+    /// Resolve the full GitHub auth plan for this configuration.
+    ///
+    /// A configured `github_app` block wins over the static token
+    /// chain: the plan carries the validated app config plus the
+    /// loaded PEM (registered as a secret value, never logged).
+    /// Without a block, the plan is the static chain outcome.
+    pub fn resolve_auth_plan(
+        &self,
+        env: &dyn token::TokenEnv,
+    ) -> CaduceusResult<token::AuthResolution> {
+        let plan = token::resolve_auth_plan(self, env, &token::RealGhRunner)?;
+        let source = match &plan {
+            token::AuthResolution::App { .. } => "github_app",
+            token::AuthResolution::Static(resolved) => resolved.source.as_str(),
+        };
+        tracing::info!(
+            event = "github_auth_resolved",
+            source = source,
+            "github auth resolved"
+        );
+        Ok(plan)
     }
 }
 

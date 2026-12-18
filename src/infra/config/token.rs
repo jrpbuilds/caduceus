@@ -1,6 +1,11 @@
-use super::Config;
+use super::{Config, GitHubAppConfig};
 
 use crate::infra::error::{CaduceusError, CaduceusResult};
+
+/// Conventional environment variable name for GitHub App PEM
+/// material when an operator prefers env over a key file. Denied
+/// from worker environments like every other credential name.
+pub const GITHUB_APP_PRIVATE_KEY_ENV: &str = "CADUCEUS_GITHUB_APP_PRIVATE_KEY";
 
 // Token resolution
 
@@ -131,6 +136,59 @@ impl ResolvedToken {
     pub fn new(token: String, source: TokenSource) -> Self {
         Self { token, source }
     }
+}
+
+/// Full GitHub auth outcome for one configuration: either a
+/// GitHub App credential set (validated config + loaded PEM) or a
+/// static token from the chain below. The PEM is secret — register
+/// it with `register_secret_value` (done by `resolve_auth_plan`)
+/// and never log it.
+#[derive(Clone, Eq, PartialEq)]
+pub enum AuthResolution {
+    App {
+        config: GitHubAppConfig,
+        private_key_pem: String,
+    },
+    Static(ResolvedToken),
+}
+
+impl std::fmt::Debug for AuthResolution {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::App { config, .. } => f
+                .debug_struct("App")
+                .field("app_id", &config.app_id)
+                .field("private_key_pem", &"<redacted>")
+                .finish(),
+            Self::Static(resolved) => f
+                .debug_struct("Static")
+                .field("source", &resolved.source.as_str())
+                .finish(),
+        }
+    }
+}
+
+/// Resolve the auth plan: a configured `github_app` block wins
+/// over the static chain; otherwise the static chain decides. PEM
+/// load failures are errors (the operator configured App auth —
+/// silently falling back to a user token would mask the breakage;
+/// callers that prefer availability catch and fall back).
+pub fn resolve_auth_plan(
+    cfg: &Config,
+    env: &dyn TokenEnv,
+    runner: &dyn GhRunner,
+) -> CaduceusResult<AuthResolution> {
+    if let Some(app) = &cfg.github_app {
+        let pem = app.load_private_key_pem(env)?;
+        crate::infra::error::register_secret_value(&pem);
+        return Ok(AuthResolution::App {
+            config: app.clone(),
+            private_key_pem: pem,
+        });
+    }
+    Ok(AuthResolution::Static(resolve_token_chain(
+        cfg, env, runner,
+    )?))
 }
 
 /// Implementation of the documented hierarchy. Public so tests can
