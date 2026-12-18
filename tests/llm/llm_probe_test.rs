@@ -507,6 +507,182 @@ async fn p04_all_tiers_fail_decode_level3_row_written() {
 }
 
 // ---------------------------------------------------------------------
+// CAD-56 S1 (#526): all-structured-fail-loud names its diagnostic
+// ---------------------------------------------------------------------
+
+#[tokio::test]
+async fn s1_all_structured_fail_loud_names_diagnostic_exit1() {
+    // Every structured tier refuses loudly (400) and no tier is
+    // available, but transport and tools are healthy: exit is 1
+    // (ladder level 3) and the diagnostic must name the loud
+    // structured failure — never `none` on an exit-1 path.
+    let server = MockServer::start().await;
+    mount_shape(&server, is_strict_shape, status_template(400)).await;
+    mount_shape(&server, is_nonstrict_shape, status_template(400)).await;
+    mount_shape(&server, is_json_object_shape, status_template(400)).await;
+    mount_shape(&server, is_plain_text, ok_template(PROSE, false, true)).await;
+    mount_shape(&server, is_auto_tools, ok_template("", true, true)).await;
+    mount_shape(&server, has_effort, ok_template("ok", false, true)).await;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let llm = llm_config(format!("{}/v1", server.uri()));
+    let outcome = probe(&llm, dir.path()).await;
+    assert_eq!(outcome.exit_code, 1, "no serving tier exits 1");
+    assert_eq!(
+        outcome.report.diagnostic.as_deref(),
+        Some("all_structured_fail_loud"),
+        "loud structured failure is named, not none"
+    );
+    let row = load_row(dir.path(), &llm, "test-model");
+    assert_eq!(row.ladder_level, 3);
+    assert_eq!(row.structured.strict, TierVerdict::FailLoud);
+    assert_eq!(row.structured.non_strict, TierVerdict::FailLoud);
+    assert_eq!(row.structured.json_object, TierVerdict::FailLoud);
+    assert_eq!(row.tools.auto, AutoToolsVerdict::Pass);
+    let human = outcome.report.render_human();
+    assert!(
+        human.contains("diagnostic: all_structured_fail_loud"),
+        "human form names the diagnostic"
+    );
+    assert!(
+        !human.contains("diagnostic: none"),
+        "exit-1 never renders diagnostic none"
+    );
+    assert_eq!(
+        outcome.report.to_json()["diagnostic"],
+        json!("all_structured_fail_loud"),
+        "JSON form names the diagnostic"
+    );
+    assert_key_absent(&[human, outcome.report.to_json().to_string()]);
+}
+
+#[tokio::test]
+async fn s1_tools_unusable_wins_over_all_structured_fail_loud() {
+    // P-04 shape (every tier loud, tools also unusable): the
+    // tools failure keeps precedence over the loud-structure name.
+    let server = MockServer::start().await;
+    mount_shape(&server, is_strict_shape, status_template(400)).await;
+    mount_shape(&server, is_nonstrict_shape, status_template(400)).await;
+    mount_shape(&server, is_json_object_shape, status_template(400)).await;
+    mount_shape(&server, is_plain_text, ok_template(PROSE, false, true)).await;
+    mount_shape(&server, is_auto_tools, ok_template("", false, true)).await;
+    mount_shape(&server, is_forced_tools, ok_template("", false, true)).await;
+    mount_shape(&server, has_effort, ok_template("ok", false, true)).await;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let llm = llm_config(format!("{}/v1", server.uri()));
+    let outcome = probe(&llm, dir.path()).await;
+    assert_eq!(outcome.exit_code, 1);
+    assert_eq!(
+        outcome.report.diagnostic.as_deref(),
+        Some("tools_unusable"),
+        "tools_unusable wins over all_structured_fail_loud"
+    );
+}
+
+#[tokio::test]
+async fn s1_llm_unavailable_wins_over_all_structured_fail_loud() {
+    // Two-model: the verifier model is refused with 401 on every
+    // send (unavailable) while the primary fails loud on every
+    // structured tier. The transport diagnostic keeps precedence.
+    let server = MockServer::start().await;
+    mount_shape(&server, is_verifier_model, status_template(401)).await;
+    mount_shape(&server, is_strict_shape, status_template(400)).await;
+    mount_shape(&server, is_nonstrict_shape, status_template(400)).await;
+    mount_shape(&server, is_json_object_shape, status_template(400)).await;
+    mount_shape(&server, is_plain_text, ok_template(PROSE, false, true)).await;
+    mount_shape(&server, is_auto_tools, ok_template("", true, true)).await;
+    mount_shape(&server, has_effort, ok_template("ok", false, true)).await;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut llm = llm_config(format!("{}/v1", server.uri()));
+    llm.verifier_model = Some("verifier-model".to_string());
+    let outcome = probe(&llm, dir.path()).await;
+    assert_eq!(outcome.exit_code, 1);
+    assert_eq!(
+        outcome.report.diagnostic.as_deref(),
+        Some("llm_unavailable"),
+        "llm_unavailable wins over all_structured_fail_loud"
+    );
+    let row = load_row(dir.path(), &llm, "test-model");
+    assert_eq!(row.ladder_level, 3, "primary still probed every tier loud");
+}
+
+#[tokio::test]
+async fn s1_record_write_failed_wins_over_all_structured_fail_loud() {
+    // All tiers loud, but the capabilities file belongs to a
+    // newer schema, so the persist is refused: the record-write
+    // override still wins over everything.
+    let server = MockServer::start().await;
+    mount_shape(&server, is_strict_shape, status_template(400)).await;
+    mount_shape(&server, is_nonstrict_shape, status_template(400)).await;
+    mount_shape(&server, is_json_object_shape, status_template(400)).await;
+    mount_shape(&server, is_plain_text, ok_template(PROSE, false, true)).await;
+    mount_shape(&server, is_auto_tools, ok_template("", true, true)).await;
+    mount_shape(&server, has_effort, ok_template("ok", false, true)).await;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = capabilities_path(dir.path());
+    let fixture = br#"{"schema":99,"ladder_version":1,"probe_version":1,"rows":{}}"#;
+    std::fs::write(&path, fixture).expect("seed future schema");
+    let llm = llm_config(format!("{}/v1", server.uri()));
+    let outcome = probe(&llm, dir.path()).await;
+    assert_eq!(outcome.exit_code, 1);
+    assert_eq!(
+        outcome.report.diagnostic.as_deref(),
+        Some("record_write_failed"),
+        "record_write_failed wins over all_structured_fail_loud"
+    );
+    assert_eq!(
+        std::fs::read(&path).expect("read fixture back"),
+        fixture,
+        "newer schema file bytes are unchanged"
+    );
+}
+
+#[tokio::test]
+async fn s1_partial_loud_break_names_diagnostic_exit1() {
+    // Property cell: strict refuses loudly (the client's internal
+    // downgrade walk then lands a valid non-strict 200, so the
+    // strict tier records FAIL-LOUD), then the non-strict tier's
+    // own call dies on the transport and the walk breaks with the
+    // lower tiers unprobed. Level 3 is still reached on loud
+    // structured failure alone — exit 1 must still be named,
+    // never none.
+    let server = MockServer::start().await;
+    mount_shape(&server, is_strict_shape, status_template(400)).await;
+    // First non-strict send (inside tier 0's downgrade walk)
+    // answers valid; every later non-strict send 500s, so the
+    // seeded tier-1 call terminally fails unrecorded.
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .and(BodyMatch(is_nonstrict_shape))
+        .and(OnceMatch {
+            used: AtomicBool::new(false),
+        })
+        .respond_with(ok_template(VALID_TINY, false, true))
+        .mount(&server)
+        .await;
+    mount_shape(&server, is_nonstrict_shape, status_template(500)).await;
+    mount_shape(&server, is_plain_text, ok_template(PROSE, false, true)).await;
+    mount_shape(&server, is_auto_tools, ok_template("", true, true)).await;
+    mount_shape(&server, has_effort, ok_template("ok", false, true)).await;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let llm = llm_config(format!("{}/v1", server.uri()));
+    let outcome = probe(&llm, dir.path()).await;
+    assert_eq!(
+        outcome.exit_code, 1,
+        "level 3 reached on loud failure exits 1"
+    );
+    assert_eq!(
+        outcome.report.diagnostic.as_deref(),
+        Some("all_structured_fail_loud"),
+        "partial loud break is still named, not none"
+    );
+    let row = load_row(dir.path(), &llm, "test-model");
+    assert_eq!(row.ladder_level, 3);
+    assert_eq!(row.structured.strict, TierVerdict::FailLoud);
+    assert_eq!(row.structured.non_strict, TierVerdict::Unprobed);
+    assert_eq!(row.structured.json_object, TierVerdict::Unprobed);
+}
+
+// ---------------------------------------------------------------------
 // P-05 / P-06 tools
 // ---------------------------------------------------------------------
 
