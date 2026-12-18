@@ -940,6 +940,10 @@ name = "pr_surface_test"
 path = "tests/daemon/pr_surface_test.rs"
 
 [[test]]
+name = "llm_circuit_test"
+path = "tests/daemon/llm_circuit_test.rs"
+
+[[test]]
 name = "review_ci_gate_test"
 path = "tests/daemon/review_ci_gate_test.rs"
 
