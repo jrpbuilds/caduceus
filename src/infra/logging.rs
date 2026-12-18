@@ -54,6 +54,11 @@ pub struct LogGuard {
     log_path: PathBuf,
 }
 
+/// Writes between rotation retries while `rotation_broken` is
+/// latched. Gating bounds rename churn against a persistently
+/// failing filesystem while still recovering from transients.
+const ROTATION_RETRY_WRITES: u64 = 1024;
+
 /// Append-only writer that rotates the live log by size.
 ///
 /// Rotation is enabled only when both `max_bytes` and `keep_files`
@@ -71,12 +76,9 @@ pub struct LogGuard {
 /// `log_path` on purpose.
 ///
 /// A failed rotation does not drop later records. The writer notes
-/// the error once on stderr, disables further rotation for this
-/// handle, and keeps appending to the file it has open.
-/// Writes between rotation retries while `rotation_broken` is
-/// latched. Gating bounds rename churn against a persistently
-/// failing filesystem while still recovering from transients.
-const ROTATION_RETRY_WRITES: u64 = 1024;
+/// the error once on stderr per failure episode, keeps appending to
+/// the file it has open, and retries rotation after a bounded
+/// number of further writes.
 
 #[derive(Debug)]
 pub struct SizeRotatingWriter {
@@ -117,8 +119,12 @@ impl SizeRotatingWriter {
         })
     }
 
+    fn rotation_configured(&self) -> bool {
+        self.max_bytes > 0 && self.keep_files > 0
+    }
+
     fn rotation_enabled(&self) -> bool {
-        !self.rotation_broken && self.max_bytes > 0 && self.keep_files > 0
+        !self.rotation_broken && self.rotation_configured()
     }
 
     fn disable_rotation(&mut self, err: &io::Error) {
@@ -228,7 +234,7 @@ impl Write for SizeRotatingWriter {
         if self.rotation_enabled() {
             self.resync_live_file();
         }
-        if self.max_bytes > 0 && self.keep_files > 0 && self.len >= self.max_bytes {
+        if self.rotation_configured() && self.len >= self.max_bytes {
             if self.rotation_broken {
                 self.writes_since_retry = self.writes_since_retry.saturating_add(1);
                 if self.writes_since_retry >= ROTATION_RETRY_WRITES {
