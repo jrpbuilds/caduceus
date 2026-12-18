@@ -20,9 +20,10 @@ use serde_json::json;
 
 #[cfg(target_os = "linux")]
 use caduceus::worker::supervisor::process_lifecycle::IDENTITY;
+use caduceus::Clock as _;
 #[cfg_attr(not(target_os = "linux"), allow(unused_imports))]
 use fixtures::{CrashPoint, ProcessTree};
-use fixtures::{LocalOrigin, MockGitHub, ReleaseBinary, RunSupervisorArgs};
+use fixtures::{FakeClock, LocalOrigin, MockGitHub, ReleaseBinary, RunSupervisorArgs};
 
 // -----------------------------------------------------------------------
 // AC-01: Require no network or production credentials
@@ -718,4 +719,30 @@ fn shared_tempdir_paths_are_distinct_under_parallel_same_label() {
             "path counter slot not a decimal: {file}"
         );
     }
+}
+
+// -----------------------------------------------------------------------
+// FakeClock fixture contract (moved from src/ in burn-down slice 2)
+// -----------------------------------------------------------------------
+
+#[test]
+fn fake_clock_contract() {
+    // new()/Default start at the epoch; clones share the source,
+    // so advancing one handle is visible through the other.
+    let clock = FakeClock::new();
+    assert_eq!(clock.now().timestamp(), 0);
+    assert_eq!(FakeClock::default().now().timestamp(), 0);
+    let clone = clock.clone();
+    clock.advance(90);
+    assert_eq!(clone.now().timestamp(), 90);
+    // at()/set() pin exact timestamps; advance() accumulates.
+    let clock = FakeClock::at(1_700_000_000);
+    assert_eq!(clock.now().timestamp(), 1_700_000_000);
+    clock.set(42);
+    assert_eq!(clock.now().timestamp(), 42);
+    clock.advance(8);
+    assert_eq!(clock.now().timestamp(), 50);
+    // Out-of-range timestamps fall back to the epoch
+    // (`from_timestamp(...).unwrap_or_default()`).
+    assert_eq!(FakeClock::at(i64::MAX).now().timestamp(), 0);
 }

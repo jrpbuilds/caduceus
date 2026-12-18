@@ -681,8 +681,6 @@ async fn test_migration_recovery_rollback() {
 /// surface AND `CircuitOpen` MUST block new work while open.
 #[tokio::test]
 async fn test_concurrency_fencing_circuit_injected_clock() {
-    use fixtures::FakeClock;
-
     // --- Fencing regression -------------------------------------------
     // A mutation with a fencing token lower than the lease's
     // current token surfaces as `FencingTokenRegression`.

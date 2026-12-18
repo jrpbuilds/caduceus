@@ -42,7 +42,9 @@ use tempfile::tempdir;
 /// supervisor's production writer so the
 /// `read_heartbeat_record` round-trip succeeds.
 /// (Moved from `src/daemon/status.rs`, where it carried an
-/// `allow(dead_code)` for its test-only use.)
+/// `allow(dead_code)` for its test-only use.) Keep field
+/// conventions in sync with the record constructed in
+/// `src/worker/supervisor/heartbeat.rs`.
 fn sample_heartbeat(run_id: &str, target: &str, now: DateTime<Utc>) -> Heartbeat {
     Heartbeat {
         version: HEARTBEAT_FILE_VERSION,
