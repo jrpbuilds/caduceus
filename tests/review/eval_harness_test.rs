@@ -25,7 +25,7 @@ use caduceus::review::packs::RUBRIC_VERSION;
 use fixtures::FakeClient;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -502,6 +502,651 @@ fn freeze_permitted(states: &[LabelState]) -> bool {
     // Exact boundary in integers: at the threshold passes,
     // above refuses. Never warn-and-freeze.
     (num as u32) * 100 <= UNCERTAIN_FREEZE_GATE_PCT * (den as u32)
+}
+
+// ---------------------------------------------------------------- provenance v2 (GT1 B2)
+
+/// GT1 schema-v2 provenance block (converged spec §3.2): the
+/// exact key set carried by every GT1 case's meta. Seed (schema
+/// v1) cases carry no provenance and never pass through here.
+const PROVENANCE_KEYS: [&str; 18] = [
+    "source_kind",
+    "repo",
+    "source_refs",
+    "reviewed_head_sha",
+    "merge_base_sha",
+    "merge_base_source",
+    "base_branch",
+    "fix_head_sha",
+    "review_run_id",
+    "capture_group_rule",
+    "chosen_capture_id",
+    "lag_days",
+    "pr_text",
+    "licence",
+    "tuning_uses",
+    "stage_b",
+    "adjudicated_at",
+    "dedup_note",
+];
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ProvError {
+    MissingProvenance { case_id: String },
+    UnknownKey(String),
+    MissingKey(&'static str),
+    BadVocab { field: &'static str, value: String },
+    BadSha { field: &'static str },
+    BadField { field: &'static str },
+    BadStageB,
+    OriginProvenanceMismatch { case_id: String },
+    SyntheticCapExceeded { synthetic: usize, total: usize },
+    ManifestMismatch { field: &'static str },
+}
+
+fn case_id_of(case: &Value) -> String {
+    case.get("case_id")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string()
+}
+
+fn is_sha_like(s: &str) -> bool {
+    (s.len() == 40 || s.len() == 64) && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn provenance_origin(source_kind: &str) -> Option<&'static str> {
+    match source_kind {
+        "gt2-escape" | "postmerge-fix" => Some("real"),
+        "synthetic-seeded" => Some("synthetic-seeded"),
+        _ => None,
+    }
+}
+
+fn validate_provenance(case: &Value) -> Result<(), ProvError> {
+    let case_id = case_id_of(case);
+    let missing = || ProvError::MissingProvenance {
+        case_id: case_id.clone(),
+    };
+    let prov = case.get("provenance").ok_or_else(missing)?;
+    let obj = prov.as_object().ok_or_else(missing)?;
+    for key in obj.keys() {
+        if !PROVENANCE_KEYS.contains(&key.as_str()) {
+            return Err(ProvError::UnknownKey(key.clone()));
+        }
+    }
+    for key in PROVENANCE_KEYS {
+        if !obj.contains_key(key) {
+            return Err(ProvError::MissingKey(key));
+        }
+    }
+    let vocab = |field: &'static str, allowed: &[&str]| -> Result<(), ProvError> {
+        let value = obj[field].as_str().unwrap_or_default();
+        if allowed.contains(&value) {
+            Ok(())
+        } else {
+            Err(ProvError::BadVocab {
+                field,
+                value: value.to_string(),
+            })
+        }
+    };
+    vocab(
+        "source_kind",
+        &["gt2-escape", "postmerge-fix", "synthetic-seeded"],
+    )?;
+    vocab(
+        "merge_base_source",
+        &["merge-parents", "history", "reconstructed"],
+    )?;
+    vocab(
+        "pr_text",
+        &["at-review", "current-not-at-review", "edited-after-review"],
+    )?;
+    for field in ["reviewed_head_sha", "merge_base_sha", "fix_head_sha"] {
+        match obj[field].as_str() {
+            Some(s) if is_sha_like(s) => {}
+            _ => return Err(ProvError::BadSha { field }),
+        }
+    }
+    if obj["tuning_uses"].as_u64().is_none() {
+        return Err(ProvError::BadField {
+            field: "tuning_uses",
+        });
+    }
+    if obj["lag_days"].as_i64().is_none_or(|n| n < 0) {
+        return Err(ProvError::BadField { field: "lag_days" });
+    }
+    match &obj["review_run_id"] {
+        Value::Null | Value::String(_) => {}
+        _ => {
+            return Err(ProvError::BadField {
+                field: "review_run_id",
+            });
+        }
+    }
+    if obj["licence"].as_str().is_none_or(|s| s.is_empty()) {
+        return Err(ProvError::BadField { field: "licence" });
+    }
+    // Stage B: exact keys, non-empty labeller list, and a
+    // forced-choice confidence (the uncertain-bucket trigger).
+    let stage_b = obj["stage_b"].as_object().ok_or(ProvError::BadStageB)?;
+    if stage_b.len() != 2
+        || !stage_b.contains_key("labellers")
+        || !stage_b.contains_key("confidence")
+    {
+        return Err(ProvError::BadStageB);
+    }
+    let labellers = stage_b["labellers"]
+        .as_array()
+        .ok_or(ProvError::BadStageB)?;
+    if labellers.is_empty()
+        || labellers
+            .iter()
+            .any(|l| l.as_str().is_none_or(|s| s.is_empty()))
+    {
+        return Err(ProvError::BadStageB);
+    }
+    if !matches!(stage_b["confidence"].as_str(), Some("high" | "low")) {
+        return Err(ProvError::BadStageB);
+    }
+    // Source refs: only pr / fix_commit / issue may ride along.
+    let refs = obj["source_refs"].as_object().ok_or(ProvError::BadField {
+        field: "source_refs",
+    })?;
+    for key in refs.keys() {
+        if !matches!(key.as_str(), "pr" | "fix_commit" | "issue") {
+            return Err(ProvError::UnknownKey(key.clone()));
+        }
+    }
+    if let Some(fc) = refs.get("fix_commit") {
+        if !fc.as_str().is_some_and(is_sha_like) {
+            return Err(ProvError::BadSha {
+                field: "fix_commit",
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Case-level GT1 B2 check: provenance valid AND every expected
+/// finding's `origin` agrees with provenance `source_kind` — the
+/// corpus-open agreement the B1 scorer-side refusal pairs with,
+/// with provenance as the meta-side authority.
+fn validate_case_v2(meta: &Value, expected: &Value) -> Result<(), ProvError> {
+    validate_provenance(meta)?;
+    let case_id = case_id_of(meta);
+    let kind = meta["provenance"]["source_kind"]
+        .as_str()
+        .expect("validated vocab");
+    let want_origin = provenance_origin(kind).expect("validated vocab");
+    for finding in expected["findings"].as_array().cloned().unwrap_or_default() {
+        if finding["origin"].as_str() != Some(want_origin) {
+            return Err(ProvError::OriginProvenanceMismatch { case_id });
+        }
+    }
+    Ok(())
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct GoldCounts {
+    total: usize,
+    by_severity: BTreeMap<String, usize>,
+    by_category: BTreeMap<String, usize>,
+    synthetic: usize,
+}
+
+/// Recompute freeze-manifest v2 counts from validated cases and
+/// enforce the synthetic cap (≤20% of golds, spec §7) at freeze
+/// time. Returns the counts plus the manifest fragment to pin.
+fn freeze_counts(cases: &[(Value, Value)]) -> Result<(GoldCounts, Value), ProvError> {
+    let mut counts = GoldCounts::default();
+    for (meta, expected) in cases {
+        validate_case_v2(meta, expected)?;
+        let kind = meta["provenance"]["source_kind"]
+            .as_str()
+            .expect("validated vocab");
+        for finding in expected["findings"].as_array().cloned().unwrap_or_default() {
+            counts.total += 1;
+            if kind == "synthetic-seeded" {
+                counts.synthetic += 1;
+            }
+            if let Some(sev) = finding["severity"].as_str() {
+                *counts.by_severity.entry(sev.to_string()).or_default() += 1;
+            }
+            if let Some(cat) = finding["category"].as_str() {
+                *counts.by_category.entry(cat.to_string()).or_default() += 1;
+            }
+        }
+    }
+    if counts.total > 0 && counts.synthetic * 100 > 20 * counts.total {
+        return Err(ProvError::SyntheticCapExceeded {
+            synthetic: counts.synthetic,
+            total: counts.total,
+        });
+    }
+    let fragment = json!({
+        "gold_counts": {
+            "total": counts.total,
+            "by_severity": counts.by_severity,
+            "by_category": counts.by_category,
+        },
+        "source_counts": {
+            "synthetic_seeded": counts.synthetic,
+            "real": counts.total - counts.synthetic,
+        },
+    });
+    Ok((counts, fragment))
+}
+
+fn check_manifest_counts(manifest: &Value, cases: &[(Value, Value)]) -> Result<(), ProvError> {
+    let (_, fragment) = freeze_counts(cases)?;
+    if manifest["gold_counts"] != fragment["gold_counts"] {
+        return Err(ProvError::ManifestMismatch {
+            field: "gold_counts",
+        });
+    }
+    if manifest["source_counts"] != fragment["source_counts"] {
+        return Err(ProvError::ManifestMismatch {
+            field: "source_counts",
+        });
+    }
+    Ok(())
+}
+
+fn git_out(dir: &Path, args: &[&str]) -> Option<String> {
+    let out = Command::new("git")
+        .current_dir(dir)
+        .env_remove("GIT_CONFIG_GLOBAL")
+        .env_remove("GIT_CONFIG_SYSTEM")
+        .args(args)
+        .output()
+        .ok()?;
+    if out.status.success() {
+        Some(String::from_utf8_lossy(&out.stdout).trim().to_string())
+    } else {
+        None
+    }
+}
+
+/// Merge-parents reconstruction (spec §3.2): for a merge commit,
+/// the reviewed diff's merge-base is recomputed as
+/// `git merge-base <first-parent> <second-parent>` — base tip and
+/// head tip as of the merge.
+fn reconstruct_merge_base(repo: &Path, merge_commit: &str) -> Option<String> {
+    let parents = git_out(repo, &["rev-list", "--parents", "-n", "1", merge_commit])?;
+    let parts: Vec<&str> = parents.split_whitespace().collect();
+    if parts.len() != 3 {
+        return None;
+    }
+    git_out(repo, &["merge-base", parts[1], parts[2]])
+}
+
+fn classify_merge_base_source(recorded: &str, reconstructed: Option<&str>) -> &'static str {
+    match reconstructed {
+        Some(r) if r == recorded => "merge-parents",
+        _ => "reconstructed",
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct LabelRow {
+    case_id: String,
+    category: String,
+    severity: String,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct AgreementReport {
+    total: usize,
+    agree: usize,
+    /// Cohen's kappa over joint category|severity labels.
+    kappa: f64,
+    /// Case ids routed to the uncertain bucket: labellers
+    /// disagree, or either side recorded low confidence (§8).
+    /// Low-confidence routing does not enter kappa/agree.
+    uncertain: Vec<String>,
+}
+
+/// Stage-B blind-pair agreement (spec §8): pairs labels by
+/// case_id, computes Cohen's kappa on joint labels, and routes
+/// disagreements plus low-confidence labels to uncertain.
+fn agreement_report(
+    a: &[LabelRow],
+    b: &[LabelRow],
+    low_a: &BTreeSet<String>,
+    low_b: &BTreeSet<String>,
+) -> AgreementReport {
+    let by_id_b: HashMap<&str, &LabelRow> = b.iter().map(|r| (r.case_id.as_str(), r)).collect();
+    let mut total = 0usize;
+    let mut agree = 0usize;
+    let mut uncertain: Vec<String> = Vec::new();
+    let mut marginal_a: HashMap<String, usize> = HashMap::new();
+    let mut marginal_b: HashMap<String, usize> = HashMap::new();
+    for ra in a {
+        let Some(rb) = by_id_b.get(ra.case_id.as_str()) else {
+            continue;
+        };
+        total += 1;
+        let la = format!("{}|{}", ra.category, ra.severity);
+        let lb = format!("{}|{}", rb.category, rb.severity);
+        *marginal_a.entry(la.clone()).or_default() += 1;
+        *marginal_b.entry(lb.clone()).or_default() += 1;
+        let same = la == lb;
+        if same {
+            agree += 1;
+        }
+        if !same || low_a.contains(&ra.case_id) || low_b.contains(&ra.case_id) {
+            uncertain.push(ra.case_id.clone());
+        }
+    }
+    uncertain.sort();
+    let kappa = if total == 0 {
+        0.0
+    } else {
+        let po = agree as f64 / total as f64;
+        let mut pe = 0.0f64;
+        for (label, na) in &marginal_a {
+            if let Some(nb) = marginal_b.get(label) {
+                pe += (*na as f64 / total as f64) * (*nb as f64 / total as f64);
+            }
+        }
+        if (1.0 - pe).abs() < f64::EPSILON {
+            1.0
+        } else {
+            (po - pe) / (1.0 - pe)
+        }
+    };
+    AgreementReport {
+        total,
+        agree,
+        kappa,
+        uncertain,
+    }
+}
+
+/// Stage-B outcomes as label states for the 15% freeze gate:
+/// agreement -> Adjudicated, routed uncertain -> Uncertain.
+fn stage_b_states(report: &AgreementReport, case_ids: &[String]) -> Vec<LabelState> {
+    case_ids
+        .iter()
+        .map(|id| {
+            if report.uncertain.contains(id) {
+                LabelState::Uncertain
+            } else {
+                LabelState::Adjudicated
+            }
+        })
+        .collect()
+}
+
+fn gt1_mini_case(
+    case_id: &str,
+    source_kind: &str,
+    severity: &str,
+    category: &str,
+) -> (Value, Value) {
+    let sha = "a".repeat(40);
+    let meta = json!({
+        "case_id": case_id,
+        "provenance": {
+            "source_kind": source_kind,
+            "repo": "jrpbuilds/caduceus",
+            "source_refs": {"pr": 1, "fix_commit": &sha},
+            "reviewed_head_sha": &sha,
+            "merge_base_sha": &sha,
+            "merge_base_source": "merge-parents",
+            "base_branch": "main",
+            "fix_head_sha": &sha,
+            "review_run_id": null,
+            "capture_group_rule": "latest finished_at <= completed_at",
+            "chosen_capture_id": null,
+            "lag_days": 3,
+            "pr_text": "current-not-at-review",
+            "licence": "MIT",
+            "tuning_uses": 0,
+            "stage_b": {"labellers": ["op-a", "op-b"], "confidence": "high"},
+            "adjudicated_at": "2026-12-18",
+            "dedup_note": "",
+        },
+    });
+    let origin = provenance_origin(source_kind).expect("mini kind");
+    let expected = json!({
+        "expected_no_findings": false,
+        "findings": [{
+            "category": category, "path": "src/a.rs", "line": 10,
+            "symbol": null, "severity": severity, "source": "hand",
+            "legacy": false, "origin": origin,
+        }],
+        "label_version": 1,
+    });
+    (meta, expected)
+}
+
+#[test]
+fn gt1_b2_provenance_v2_validates_and_agrees() {
+    for kind in ["gt2-escape", "postmerge-fix", "synthetic-seeded"] {
+        let (meta, expected) = gt1_mini_case("case-gt1-x", kind, "blocking", "correctness");
+        assert!(validate_case_v2(&meta, &expected).is_ok(), "{kind}");
+    }
+}
+
+#[test]
+fn gt1_b2_provenance_refusals() {
+    let (meta, _) = gt1_mini_case("case-gt1-x", "gt2-escape", "blocking", "correctness");
+    let mut unknown = meta.clone();
+    unknown["provenance"]["zzz"] = json!(1);
+    assert_eq!(
+        validate_provenance(&unknown),
+        Err(ProvError::UnknownKey("zzz".to_string()))
+    );
+    let mut missing = meta.clone();
+    missing["provenance"]
+        .as_object_mut()
+        .expect("obj")
+        .remove("licence");
+    assert_eq!(
+        validate_provenance(&missing),
+        Err(ProvError::MissingKey("licence"))
+    );
+    let mut bad_kind = meta.clone();
+    bad_kind["provenance"]["source_kind"] = json!("partner-repo");
+    assert_eq!(
+        validate_provenance(&bad_kind),
+        Err(ProvError::BadVocab {
+            field: "source_kind",
+            value: "partner-repo".to_string(),
+        })
+    );
+    let mut bad_sha = meta.clone();
+    bad_sha["provenance"]["merge_base_sha"] = json!("abc");
+    assert_eq!(
+        validate_provenance(&bad_sha),
+        Err(ProvError::BadSha {
+            field: "merge_base_sha"
+        })
+    );
+    let mut bad_tuning = meta.clone();
+    bad_tuning["provenance"]["tuning_uses"] = json!(-1);
+    assert_eq!(
+        validate_provenance(&bad_tuning),
+        Err(ProvError::BadField {
+            field: "tuning_uses"
+        })
+    );
+    let mut bad_stage_b = meta.clone();
+    bad_stage_b["provenance"]["stage_b"]["confidence"] = json!("sure");
+    assert_eq!(validate_provenance(&bad_stage_b), Err(ProvError::BadStageB));
+    let mut no_provenance = meta.clone();
+    no_provenance
+        .as_object_mut()
+        .expect("obj")
+        .remove("provenance");
+    assert_eq!(
+        validate_provenance(&no_provenance),
+        Err(ProvError::MissingProvenance {
+            case_id: "case-gt1-x".to_string(),
+        })
+    );
+}
+
+#[test]
+fn gt1_b2_origin_provenance_mismatch_both_directions() {
+    let (meta, mut expected) = gt1_mini_case("case-gt1-x", "gt2-escape", "warning", "security");
+    expected["findings"][0]["origin"] = json!("synthetic-seeded");
+    assert_eq!(
+        validate_case_v2(&meta, &expected),
+        Err(ProvError::OriginProvenanceMismatch {
+            case_id: "case-gt1-x".to_string(),
+        })
+    );
+    let (meta, mut expected) =
+        gt1_mini_case("case-gt1-y", "synthetic-seeded", "warning", "security");
+    expected["findings"][0]["origin"] = json!("real");
+    assert_eq!(
+        validate_case_v2(&meta, &expected),
+        Err(ProvError::OriginProvenanceMismatch {
+            case_id: "case-gt1-y".to_string(),
+        })
+    );
+}
+
+#[test]
+fn gt1_b2_freeze_counts_cap_and_manifest_check() {
+    let mut cases: Vec<(Value, Value)> = (0..4)
+        .map(|i| {
+            gt1_mini_case(
+                &format!("case-r{i}"),
+                "gt2-escape",
+                "blocking",
+                "correctness",
+            )
+        })
+        .collect();
+    cases.push(gt1_mini_case(
+        "case-s0",
+        "synthetic-seeded",
+        "warning",
+        "tests",
+    ));
+    let (counts, fragment) = freeze_counts(&cases).expect("1/5 synthetic is at cap, passes");
+    assert_eq!(counts.total, 5);
+    assert_eq!(counts.synthetic, 1);
+    assert_eq!(counts.by_severity.get("blocking"), Some(&4));
+    assert_eq!(fragment["source_counts"]["real"], 4);
+    let mut manifest = json!({});
+    manifest
+        .as_object_mut()
+        .expect("obj")
+        .extend(fragment.as_object().expect("obj").clone());
+    assert!(check_manifest_counts(&manifest, &cases).is_ok());
+    manifest["gold_counts"]["total"] = json!(99);
+    assert_eq!(
+        check_manifest_counts(&manifest, &cases),
+        Err(ProvError::ManifestMismatch {
+            field: "gold_counts"
+        })
+    );
+    cases.push(gt1_mini_case(
+        "case-s1",
+        "synthetic-seeded",
+        "warning",
+        "tests",
+    ));
+    assert_eq!(
+        freeze_counts(&cases).unwrap_err(),
+        ProvError::SyntheticCapExceeded {
+            synthetic: 2,
+            total: 6
+        }
+    );
+}
+
+#[test]
+fn gt1_b2_merge_base_reconstruction_from_merge_parents() {
+    let dir = std::env::temp_dir().join(format!("gt1-b2-mergebase-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("mkdir");
+    git_run(&dir, &["init", "-q", "-b", "main"]);
+    git_run(&dir, &["config", "user.email", "t@example.com"]);
+    git_run(&dir, &["config", "user.name", "t"]);
+    std::fs::write(dir.join("a.txt"), "base\n").expect("a");
+    git_run(&dir, &["add", "."]);
+    git_run(&dir, &["commit", "-q", "-m", "base"]);
+    git_run(&dir, &["checkout", "-q", "-b", "feature"]);
+    std::fs::write(dir.join("b.txt"), "feat\n").expect("b");
+    git_run(&dir, &["add", "."]);
+    git_run(&dir, &["commit", "-q", "-m", "feat"]);
+    let head = git_out(&dir, &["rev-parse", "HEAD"]).expect("head");
+    git_run(&dir, &["checkout", "-q", "main"]);
+    std::fs::write(dir.join("c.txt"), "main\n").expect("c");
+    git_run(&dir, &["add", "."]);
+    git_run(&dir, &["commit", "-q", "-m", "main2"]);
+    let base_tip = git_out(&dir, &["rev-parse", "HEAD"]).expect("base tip");
+    let recorded = git_out(&dir, &["merge-base", &head, &base_tip]).expect("recorded");
+    git_run(&dir, &["merge", "-q", "--no-ff", "-m", "merge", &head]);
+    let merge_commit = git_out(&dir, &["rev-parse", "HEAD"]).expect("merge commit");
+    let reconstructed = reconstruct_merge_base(&dir, &merge_commit);
+    assert_eq!(reconstructed.as_deref(), Some(recorded.as_str()));
+    assert_eq!(
+        classify_merge_base_source(&recorded, reconstructed.as_deref()),
+        "merge-parents"
+    );
+    assert_eq!(
+        classify_merge_base_source(&"0".repeat(40), reconstructed.as_deref()),
+        "reconstructed"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn gt1_b2_stage_b_agreement_kappa_and_gate_routing() {
+    let row = |id: &str, cat: &str, sev: &str| LabelRow {
+        case_id: id.to_string(),
+        category: cat.to_string(),
+        severity: sev.to_string(),
+    };
+    let a = vec![
+        row("c1", "correctness", "blocking"),
+        row("c2", "correctness", "blocking"),
+        row("c3", "security", "warning"),
+        row("c4", "security", "warning"),
+    ];
+    let mut b = a.clone();
+    b[3] = row("c4", "correctness", "blocking");
+    let low_b: BTreeSet<String> = ["c2".to_string()].into_iter().collect();
+    let report = agreement_report(&a, &b, &BTreeSet::new(), &low_b);
+    assert_eq!((report.total, report.agree), (4, 3));
+    // po=3/4; marginals A {cb:2, sw:2}, B {cb:3, sw:1};
+    // pe=(2/4)(3/4)+(2/4)(1/4)=1/2; kappa=(.75-.5)/(1-.5)=1/2.
+    assert!((report.kappa - 0.5).abs() < 1e-9, "kappa={}", report.kappa);
+    assert_eq!(
+        report.uncertain,
+        vec!["c2".to_string(), "c4".to_string()],
+        "disagreement c4 plus low-confidence c2 route uncertain"
+    );
+    let ids: Vec<String> = ["c1", "c2", "c3", "c4"]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+    let states = stage_b_states(&report, &ids);
+    assert_eq!(
+        states,
+        vec![
+            LabelState::Adjudicated,
+            LabelState::Uncertain,
+            LabelState::Adjudicated,
+            LabelState::Uncertain,
+        ]
+    );
+    assert!(
+        !freeze_permitted(&states),
+        "2/4 uncertain breaches the 15% gate"
+    );
+    let identical = agreement_report(&a, &a, &BTreeSet::new(), &BTreeSet::new());
+    assert_eq!((identical.total, identical.agree), (4, 4));
+    assert!((identical.kappa - 1.0).abs() < 1e-9);
+    assert!(identical.uncertain.is_empty());
 }
 
 // ---------------------------------------------------------------- capture value
