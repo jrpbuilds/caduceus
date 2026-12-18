@@ -117,6 +117,24 @@ pub enum LoopBreakReason {
     NoProgressOccurrence,
 }
 
+impl LoopBreakReason {
+    /// Short label for posting provenance (CAD-94): the
+    /// dominant-stop vocabulary the coverage block renders.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            LoopBreakReason::Clean => "clean",
+            LoopBreakReason::Rounds => "rounds",
+            LoopBreakReason::Calls => "calls",
+            LoopBreakReason::ToolBytes => "tool_bytes",
+            LoopBreakReason::Tokens => "tokens",
+            LoopBreakReason::Deadline => "deadline",
+            LoopBreakReason::Decode => "decode",
+            LoopBreakReason::NoProgressStrikes => "no_progress_strikes",
+            LoopBreakReason::NoProgressOccurrence => "no_progress_occurrence",
+        }
+    }
+}
+
 /// How the lane responded to the stall nudge, judged on the
 /// first free round after it fired (#581).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -139,7 +157,7 @@ pub enum StallNudgeOutcome {
 /// from `run_finder_loop` locals so detector calibration can
 /// be measured from captures. Every field is a count, a bool,
 /// a closed enum, or a round index — no model-supplied text.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct FinderLoopStats {
     /// Prompt-sending loop iterations (repair-continue rounds
     /// included; pre-send budget breaks excluded).
@@ -173,6 +191,10 @@ pub struct FinderLoopStats {
     pub evidence_keys_distinct: u32,
     /// Distinct read/diff paths served.
     pub paths_read_distinct: u32,
+    /// The distinct paths themselves, sorted (CAD-94): the
+    /// coverage accounting unions these across lanes. Internal
+    /// only — the capture wire row stays counts-only.
+    pub paths_read: Vec<String>,
     /// Distinct hit-bearing search patterns served
     /// (counted from the evidence set; patterns never stored
     /// in the stats).

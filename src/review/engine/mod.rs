@@ -351,6 +351,11 @@ pub async fn run_engine<C: ChatClient>(
     let mut lane_usage: Vec<capture::CaptureLaneUsage> = Vec::new();
     let mut lane_skips: Vec<capture::CaptureLaneSkip> = Vec::new();
     let mut lane_loop_stats: Vec<capture::CaptureLaneLoopStats> = Vec::new();
+    // CAD-94 coverage inputs, collected at the same reap site
+    // as the capture strata: union of tap-read paths over Ok
+    // lanes plus each launched lane's dominant stop label.
+    let mut examined_paths: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut lane_stops: Vec<(String, &'static str)> = Vec::new();
     for outcome in lane_outcomes {
         let lane = outcome.lane;
         match outcome.result {
@@ -363,6 +368,8 @@ pub async fn run_engine<C: ChatClient>(
                 });
                 if let Some(stats) = &outcome.loop_stats {
                     lane_loop_stats.push(capture::CaptureLaneLoopStats::from_tap(lane.id, stats));
+                    examined_paths.extend(stats.paths_read.iter().cloned());
+                    lane_stops.push((lane.id.to_string(), stats.break_reason.as_str()));
                 }
                 if let Some(note) = &outcome.degraded {
                     ok_notes.push(note.clone());
@@ -400,6 +407,7 @@ pub async fn run_engine<C: ChatClient>(
         .zip(lane_failure_records.iter())
         .map(|((lane, _), record)| (lane.id, record.class.as_str()))
         .collect();
+    let lane_unavailable = !failures.is_empty() || !skips.is_empty();
     let finder_model = ok_outcomes.first().map(|o| o.model_used.clone());
 
     let static_report = static_analysis::run_static(prep);
@@ -842,7 +850,17 @@ pub async fn run_engine<C: ChatClient>(
     // ships with the daemon footer plus the full template
     // provenance (B2); every fallback publishes the template
     // byte-identically (plus the ceiling provenance line when
-    // a launch check fired).
+    // a launch check fired). Coverage (CAD-94) is assembled
+    // here, where the ceiling launch-point facts live, so its
+    // partial reason agrees with the #619 ceiling labelling.
+    let coverage = synth::CoverageReport::new(
+        prep,
+        &examined_paths,
+        &lane_stops,
+        ceiling_pre_gate || ceiling_fired,
+        ok_count,
+        lane_unavailable,
+    );
     let summary = match &synth_stage.accepted_text {
         Some(text) => synth::build_accepted_summary(
             text,
@@ -852,6 +870,7 @@ pub async fn run_engine<C: ChatClient>(
             is_provisional(&meta, &findings),
             &drop_histogram,
             deduped.truncated.count,
+            &coverage,
         ),
         None => {
             let template = synth::build_summary(
@@ -861,6 +880,7 @@ pub async fn run_engine<C: ChatClient>(
                 summary_degraded.as_deref(),
                 is_provisional(&meta, &findings),
                 deduped.truncated.count,
+                &coverage,
             );
             match &ceiling_line {
                 Some(line) => {

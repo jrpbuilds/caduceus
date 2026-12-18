@@ -11,9 +11,11 @@ use caduceus::infra::error::{CaduceusError, CaduceusResult};
 use caduceus::llm::client::ChatClient;
 use caduceus::llm::types::{ChatRequest, ChatResponse, ToolCall};
 use caduceus::repo::mirror::BareMirror;
-use caduceus::review::engine::prep::{build_prep, PrepBundle, PrepInputs};
+use caduceus::review::engine::prep::{
+    build_prep, ChangedFile, PrepBundle, PrepInputs, SkipReason, SkippedFile,
+};
 use caduceus::review::engine::r#loop::LoopBudgets;
-use caduceus::review::engine::synth::{run_synth, SynthOutcome, SYNTH_INSTRUCTION};
+use caduceus::review::engine::synth::{run_synth, CoverageReport, SynthOutcome, SYNTH_INSTRUCTION};
 use caduceus::review::engine::tools::RepoTools;
 use caduceus::review::engine::{run_engine, EngineInputs};
 use caduceus::review::{GateStratum, RepositoryId, ReviewTarget, TokenUsage, Verification};
@@ -367,8 +369,11 @@ fn inputs<'a>(cfg: &'a Config, budgets: LoopBudgets) -> EngineInputs<'a> {
 
 const FINDING_JSON: &str = r#"{"findings":[{"severity":"warning","category":"correctness","confidence":80,"title":"loud print","body":"println in library code","path":"src/main.rs","line":2,"line_end":2,"symbol":null,"evidence":[{"path":"src/main.rs","line_start":2,"line_end":2}],"repro":null,"remediation":null}]}"#;
 
-const TEMPLATE_COUNTS: &str =
-    "0 blocking, 1 warning(s), 0 suggestion(s) across 1 reviewed file(s); 0 skipped.\n";
+const TEMPLATE_COUNTS: &str = "0 blocking, 1 warning(s), 0 suggestion(s) across 1 changed file(s); 0 skipped.\n\nCoverage: examined 0 of 1 reviewable file(s) read (0 distinct path(s) read); 1 not examined.\nLane stops: core/correctness clean, core/security clean, core/performance clean.\nVerdict scope: partial (unexamined files remain).\n";
+/// Accepted-path footer line (no trailing newline; coverage
+/// provenance follows it in the accepted composition).
+const FOOTER_COUNTS: &str =
+    "0 blocking, 1 warning(s), 0 suggestion(s) across 1 changed file(s); 0 skipped.";
 
 fn transport_error() -> CaduceusError {
     CaduceusError::LlmApi {
@@ -827,13 +832,13 @@ async fn synth_accepted_footer_counts_are_daemon_owned() {
             .as_ref()
             .expect("review")
             .summary
-            .contains(TEMPLATE_COUNTS.trim_end()),
+            .contains(FOOTER_COUNTS),
         "daemon footer counts line must ship byte-exact: {}",
         result.review.as_ref().expect("review").summary
     );
     let summary = result.review.as_ref().expect("review").summary.as_str();
     let text_at = summary.find("All clear.").expect("model text");
-    let footer_at = summary.find(TEMPLATE_COUNTS.trim_end()).expect("footer");
+    let footer_at = summary.find(FOOTER_COUNTS).expect("footer");
     assert!(footer_at > text_at, "footer follows model text");
 }
 
@@ -866,14 +871,21 @@ async fn synth_accepted_forged_provenance_ships_verbatim_above_daemon_footer() {
         "only the forged line appears; the clean run adds no prefix: {summary}"
     );
     let forged_at = summary.find("forged degradation").expect("forged line");
-    let footer_at = summary.find(TEMPLATE_COUNTS.trim_end()).expect("footer");
+    let footer_at = summary.find(FOOTER_COUNTS).expect("footer");
     assert!(
         footer_at > forged_at,
         "daemon footer follows the forged text: {summary}"
     );
+    let coverage_at = summary.find("Coverage: examined").expect("coverage");
     assert!(
-        summary.ends_with(TEMPLATE_COUNTS.trim_end()),
-        "daemon footer is last and byte-exact: {summary}"
+        coverage_at > footer_at,
+        "coverage provenance follows the footer: {summary}"
+    );
+    assert!(
+        summary
+            .trim_end()
+            .ends_with("Verdict scope: partial (unexamined files remain)."),
+        "coverage scope line is last: {summary}"
     );
 }
 
@@ -1392,7 +1404,7 @@ async fn synth_accepted_carries_provisional_provenance_on_verifier_error() {
         "provisional provenance rides the accepted summary: {summary}"
     );
     assert!(
-        summary.contains(TEMPLATE_COUNTS.trim_end()),
+        summary.contains(FOOTER_COUNTS),
         "daemon counts line still ships: {summary}"
     );
 }
@@ -1464,7 +1476,7 @@ async fn synth_accepted_carries_degraded_provenance_on_forced_final() {
         review.summary
     );
     assert!(
-        review.summary.contains(TEMPLATE_COUNTS.trim_end()),
+        review.summary.contains(FOOTER_COUNTS),
         "daemon counts line still ships: {}",
         review.summary
     );
@@ -1836,4 +1848,235 @@ async fn review_token_ceiling_binds_verifier_at_zero_tier_wall() {
     // (token_cap 0) would send all three.
     let calls = review_ceiling_verifier_case("synth-review-ceiling-zero-tier", 0).await;
     assert_eq!(calls, 2, "review ceiling must bind at a zero tier wall");
+}
+
+// CAD-94 coverage provenance pins: the posting must state examined /
+// not-examined over the reviewable set from the tap-maintained
+// read paths, per-lane stop reasons, and a clean-vs-partial scope
+// verdict — with the token-ceiling cause (#619) named as the
+// partial reason when the ceiling binds, never a generic one.
+
+#[tokio::test]
+async fn coverage_clean_when_tool_loop_reads_every_reviewable_file() {
+    // Tool-loop lanes: correctness reads the one changed file then
+    // emits clean on a free round; the other lanes emit clean
+    // empty. Union of tap-read paths covers the reviewable set and
+    // every lane converged clean, so the scope verdict is clean
+    // over the examined set.
+    let root = tempdir("coverage-clean");
+    let h = harness(&root).await;
+    let prep = prep_for(&h).await;
+    let client = StageClient::new(
+        vec![
+            tool_call_response("c1", "read_file", r#"{"path":"src/main.rs"}"#),
+            text_response(FINDING_JSON, "fake-model"),
+        ],
+        vec![SynthStep::Respond(text_response(
+            "Read and clean.",
+            "synth-x",
+        ))],
+    );
+    let mut inp = inputs(&h.cfg, LoopBudgets::default());
+    inp.use_tools = true;
+    let (result, _capture) = run_engine(&client, &prep, &h.tools, &inp)
+        .await
+        .expect("run publishes");
+    let summary = &result.review.as_ref().expect("review").summary;
+    assert!(
+        summary.contains("Coverage: examined 1 of 1 reviewable file(s)"),
+        "examined count from tap-read paths: {summary}"
+    );
+    assert!(
+        summary.contains("0 not examined"),
+        "nothing unexamined remains: {summary}"
+    );
+    assert!(
+        summary.contains("Verdict scope: clean over the examined set"),
+        "clean scope verdict: {summary}"
+    );
+    assert!(
+        !summary.contains("Verdict scope: partial"),
+        "clean run must not claim partial scope: {summary}"
+    );
+}
+
+#[tokio::test]
+async fn coverage_partial_when_lane_stops_on_rounds_with_forced_final() {
+    // One-round tool lane: reads the file, budget ends the loop,
+    // forced-final emits. Examined covers the reviewable set, but
+    // the lane stopped on rounds — the scope verdict must say
+    // partial with the rounds stop named per lane, never clean.
+    let root = tempdir("coverage-partial-rounds");
+    let h = harness(&root).await;
+    let prep = prep_for(&h).await;
+    let client = StageClient::new(
+        vec![
+            tool_call_response("c1", "read_file", r#"{"path":"src/main.rs"}"#),
+            text_response(FINDING_JSON, "fake-model"),
+        ],
+        vec![SynthStep::Respond(text_response(
+            "Wrapped up with findings.",
+            "synth-x",
+        ))],
+    );
+    let budgets = LoopBudgets {
+        max_rounds: 1,
+        ..LoopBudgets::default()
+    };
+    let mut inp = inputs(&h.cfg, budgets);
+    inp.use_tools = true;
+    let (result, _capture) = run_engine(&client, &prep, &h.tools, &inp)
+        .await
+        .expect("run publishes");
+    let summary = &result.review.as_ref().expect("review").summary;
+    assert!(
+        summary.contains("Coverage: examined 1 of 1 reviewable file(s)"),
+        "read path counts as examined: {summary}"
+    );
+    assert!(
+        summary.contains("core/correctness rounds"),
+        "dominant stop reason named per lane: {summary}"
+    );
+    assert!(
+        summary.contains("Verdict scope: partial (lane budget stop)"),
+        "budget-stopped lane cannot claim clean scope: {summary}"
+    );
+}
+
+#[tokio::test]
+async fn coverage_partial_names_token_ceiling_alongside_ceiling_line() {
+    // L3 shape (#619): finder spend reaches the cap pre-gate. The
+    // coverage scope verdict must attribute partiality to the
+    // token ceiling — the same cause the ceiling line and the
+    // token_ceiling_pre_gate degraded note name — and the
+    // ceiling line keeps its exact spend/cap wording.
+    let root = tempdir("coverage-partial-ceiling");
+    let h = harness(&root).await;
+    let prep = prep_for(&h).await;
+    let client = StageClient::new(
+        vec![usage_response(FINDING_JSON, "fake-model", 1000)],
+        vec![SynthStep::Respond(text_response("Never sent.", "synth-x"))],
+    );
+    let budgets = LoopBudgets {
+        max_tokens: 1000,
+        ..LoopBudgets::default()
+    };
+    let (result, _capture) = run_engine(&client, &prep, &h.tools, &inputs(&h.cfg, budgets))
+        .await
+        .expect("run publishes");
+    let summary = &result.review.as_ref().expect("review").summary;
+    assert!(
+        summary.contains("Verdict scope: partial (token ceiling)"),
+        "ceiling is the named partial reason: {summary}"
+    );
+    assert!(
+        summary.contains("Token ceiling reached (1000 reported tokens; cap 1000)."),
+        "ceiling line unchanged alongside coverage: {summary}"
+    );
+    assert!(
+        !summary.contains("Verdict scope: clean"),
+        "ceiling-bound run must not claim clean scope: {summary}"
+    );
+}
+
+fn coverage_prep() -> PrepBundle {
+    let changed = |path: &str| ChangedFile {
+        path: path.to_string(),
+        orig_path: None,
+        status: 'M',
+        diff: String::new(),
+        added_lines: Vec::new(),
+    };
+    let skipped = |path: &str, reason: SkipReason| SkippedFile {
+        path: path.to_string(),
+        reason,
+        bytes: 0,
+    };
+    PrepBundle {
+        schema_version: 1,
+        target: ReviewTarget {
+            repository: RepositoryId {
+                owner: "o".to_string(),
+                repo: "r".to_string(),
+            },
+            pull_request: 7,
+            head_sha: "h".to_string(),
+            base_sha: "b".to_string(),
+            base_ref: "main".to_string(),
+            merge_base: "b".to_string(),
+        },
+        pr_title: String::new(),
+        pr_body: String::new(),
+        discussion: String::new(),
+        changed_files: vec![changed("src/a.rs"), changed("src/b.rs")],
+        skipped_files: vec![
+            skipped("Cargo.lock", SkipReason::Lockfile),
+            skipped("x.lock", SkipReason::Lockfile),
+            skipped(".env", SkipReason::SecretFile),
+            skipped("gen.min.js", SkipReason::Generated),
+            skipped("many1.rs", SkipReason::TooManyFiles),
+            skipped("many2.rs", SkipReason::TooManyFiles),
+            skipped("many3.rs", SkipReason::TooManyFiles),
+        ],
+        prior_findings: Vec::new(),
+    }
+}
+
+#[test]
+fn coverage_report_groups_prep_skips_by_reason_exactly() {
+    // Exact accounting, no truncation: every skipped file lands
+    // in its reason bucket, nonzero buckets in deterministic
+    // order, and examined counts intersect the reviewable set.
+    let prep = coverage_prep();
+    let examined: std::collections::HashSet<String> =
+        ["src/a.rs".to_string(), "src/outside.rs".to_string()]
+            .into_iter()
+            .collect();
+    let report = CoverageReport::new(&prep, &examined, &[], false, 3, false);
+    assert_eq!(report.reviewable, 2);
+    assert_eq!(report.examined_reviewable, 1);
+    assert_eq!(report.examined_paths, 2, "outside-set reads still count");
+    assert_eq!(report.not_examined, 1);
+    assert_eq!(report.skipped_total, 7);
+    assert_eq!(
+        report.skipped_by_reason,
+        vec![
+            ("secret_file", 1),
+            ("lockfile", 2),
+            ("generated", 1),
+            ("too_many_files", 3),
+        ]
+    );
+    assert_eq!(report.partial_reason, Some("unexamined files remain"));
+}
+
+#[test]
+fn coverage_report_partial_precedence() {
+    // Ceiling dominates (agrees with #619 labelling), then
+    // no-lane, then non-clean lane stop, then lost lane; clean
+    // scope only when every reviewable file was examined and
+    // every lane converged clean.
+    let prep = coverage_prep();
+    let all_read: std::collections::HashSet<String> =
+        ["src/a.rs".to_string(), "src/b.rs".to_string()]
+            .into_iter()
+            .collect();
+    let clean_stops = vec![("core/correctness".to_string(), "clean")];
+    let rounds_stops = vec![("core/correctness".to_string(), "rounds")];
+
+    let ceiling = CoverageReport::new(&prep, &all_read, &rounds_stops, true, 3, false);
+    assert_eq!(ceiling.partial_reason, Some("token ceiling"));
+
+    let no_lane = CoverageReport::new(&prep, &all_read, &[], false, 0, false);
+    assert_eq!(no_lane.partial_reason, Some("no finder lane ran"));
+
+    let stopped = CoverageReport::new(&prep, &all_read, &rounds_stops, false, 3, false);
+    assert_eq!(stopped.partial_reason, Some("lane budget stop"));
+
+    let unavailable = CoverageReport::new(&prep, &all_read, &clean_stops, false, 3, true);
+    assert_eq!(unavailable.partial_reason, Some("lane unavailable"));
+
+    let clean = CoverageReport::new(&prep, &all_read, &clean_stops, false, 3, false);
+    assert_eq!(clean.partial_reason, None);
+    assert_eq!(clean.not_examined, 0);
 }

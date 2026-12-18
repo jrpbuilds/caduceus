@@ -509,6 +509,12 @@ impl LoopTaps {
             diet_excuses_taken: self.diet_excuses_taken,
             evidence_keys_distinct: evidence.len() as u32,
             paths_read_distinct: paths_read.len() as u32,
+            paths_read: {
+                let mut sorted: Vec<String> = paths_read.to_vec();
+                sorted.sort_unstable();
+                sorted.dedup();
+                sorted
+            },
             searches_with_hits_distinct: evidence
                 .iter()
                 .filter(|key| key.starts_with("search:"))
