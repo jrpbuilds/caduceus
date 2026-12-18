@@ -7,6 +7,11 @@
 //! cannot reconstruct assemblies, so authored-through-
 //! production cases are the input source until the #570
 //! seed corpus lands.
+//! Run 4 scales the authored set to 116 clusters: the 52
+//! run-1/2 clusters retained verbatim plus 64 same-method
+//! additions authored for run 4 (28 accurate/inverted pairs
+//! and 8 wrong-category variants), truth by construction
+//! against the authored bodies.
 //!
 //! Ignored by default. Live run:
 //!   CADUCEUS_SHADOW_LIVE=1 CADUCEUS_LLM_BASE_URL=<v1 url> \
@@ -266,6 +271,269 @@ const FNS: &[FnSpec] = &[
             "}",
         ],
     },
+    // --- Run-4 additions (authored same-method cases; truth by
+    // construction against the bodies below). ---
+    FnSpec {
+        file: "src/arith.rs",
+        name: "mul_wrap",
+        block: &[
+            "pub fn mul_wrap(a: u32, b: u32) -> u32 {",
+            "    a.wrapping_mul(b)",
+            "}",
+        ],
+    },
+    FnSpec {
+        file: "src/arith.rs",
+        name: "div_checked",
+        block: &[
+            "pub fn div_checked(a: i32, b: i32) -> Option<i32> {",
+            "    a.checked_div(b)",
+            "}",
+        ],
+    },
+    FnSpec {
+        file: "src/arith.rs",
+        name: "last_elem",
+        block: &[
+            "pub fn last_elem(values: &[i32]) -> i32 {",
+            "    values[values.len() - 1]",
+            "}",
+        ],
+    },
+    FnSpec {
+        file: "src/arith.rs",
+        name: "sum_all",
+        block: &[
+            "pub fn sum_all(values: &[i32]) -> i32 {",
+            "    values.iter().sum()",
+            "}",
+        ],
+    },
+    FnSpec {
+        file: "src/arith.rs",
+        name: "abs_gap",
+        block: &[
+            "pub fn abs_gap(a: i32, b: i32) -> u32 {",
+            "    a.abs_diff(b)",
+            "}",
+        ],
+    },
+    FnSpec {
+        file: "src/arith.rs",
+        name: "midpoint",
+        block: &[
+            "pub fn midpoint(a: i32, b: i32) -> i32 {",
+            "    (a + b) / 2",
+            "}",
+        ],
+    },
+    FnSpec {
+        file: "src/strings.rs",
+        name: "shout",
+        block: &[
+            "pub fn shout(s: &str) -> String {",
+            "    s.to_uppercase()",
+            "}",
+        ],
+    },
+    FnSpec {
+        file: "src/strings.rs",
+        name: "has_word",
+        block: &[
+            "pub fn has_word(s: &str, word: &str) -> bool {",
+            "    s.contains(word)",
+            "}",
+        ],
+    },
+    FnSpec {
+        file: "src/strings.rs",
+        name: "first_segment",
+        block: &[
+            "pub fn first_segment(path: &str) -> &str {",
+            "    path.split('/').next().unwrap_or(\"\")",
+            "}",
+        ],
+    },
+    FnSpec {
+        file: "src/strings.rs",
+        name: "display_or_unknown",
+        block: &[
+            "pub fn display_or_unknown(s: &str) -> &str {",
+            "    let trimmed = s.trim();",
+            "    if trimmed.is_empty() { \"unknown\" } else { trimmed }",
+            "}",
+        ],
+    },
+    FnSpec {
+        file: "src/strings.rs",
+        name: "repeat_pat",
+        block: &[
+            "pub fn repeat_pat(n: usize) -> String {",
+            "    \"ab\".repeat(n)",
+            "}",
+        ],
+    },
+    FnSpec {
+        file: "src/strings.rs",
+        name: "byte_count",
+        block: &[
+            "pub fn byte_count(s: &str) -> usize {",
+            "    s.len()",
+            "}",
+        ],
+    },
+    FnSpec {
+        file: "src/auth.rs",
+        name: "pw_long_enough",
+        block: &[
+            "pub fn pw_long_enough(password: &str) -> bool {",
+            "    password.len() >= 8",
+            "}",
+        ],
+    },
+    FnSpec {
+        file: "src/auth.rs",
+        name: "session_extend",
+        block: &[
+            "pub fn session_extend(expires_at: u64, now: u64) -> u64 {",
+            "    expires_at.max(now + 3600)",
+            "}",
+        ],
+    },
+    FnSpec {
+        file: "src/auth.rs",
+        name: "role_rank_ok",
+        block: &[
+            "pub fn role_rank_ok(have: u32, need: u32) -> bool {",
+            "    have >= need",
+            "}",
+        ],
+    },
+    FnSpec {
+        file: "src/auth.rs",
+        name: "token_prefix",
+        block: &[
+            "pub fn token_prefix(token: &str, prefix: &str) -> bool {",
+            "    token.starts_with(prefix)",
+            "}",
+        ],
+    },
+    FnSpec {
+        file: "src/auth.rs",
+        name: "audit_line",
+        block: &[
+            "pub fn audit_line(action: &str) -> String {",
+            "    format!(\"action={action}\")",
+            "}",
+        ],
+    },
+    FnSpec {
+        file: "src/auth.rs",
+        name: "rate_allow",
+        block: &[
+            "pub fn rate_allow(count: u32, limit: u32) -> bool {",
+            "    count < limit",
+            "}",
+        ],
+    },
+    FnSpec {
+        file: "src/collections.rs",
+        name: "dedupe_sorted",
+        block: &[
+            "pub fn dedupe_sorted(values: &mut Vec<i32>) {",
+            "    values.sort();",
+            "    values.dedup();",
+            "}",
+        ],
+    },
+    FnSpec {
+        file: "src/collections.rs",
+        name: "get_or_default",
+        block: &[
+            "pub fn get_or_default(map: &mut std::collections::HashMap<String, i32>, key: &str) -> i32 {",
+            "    *map.entry(key.to_string()).or_insert(0)",
+            "}",
+        ],
+    },
+    FnSpec {
+        file: "src/collections.rs",
+        name: "count_items",
+        block: &[
+            "pub fn count_items(items: &[&str]) -> std::collections::HashMap<String, usize> {",
+            "    let mut counts = std::collections::HashMap::new();",
+            "    for item in items {",
+            "        *counts.entry(item.to_string()).or_insert(0) += 1;",
+            "    }",
+            "    counts",
+            "}",
+        ],
+    },
+    FnSpec {
+        file: "src/collections.rs",
+        name: "top_two",
+        block: &[
+            "pub fn top_two(values: &[i32]) -> Vec<i32> {",
+            "    let mut sorted = values.to_vec();",
+            "    sorted.sort_unstable_by(|a, b| b.cmp(a));",
+            "    sorted.truncate(2);",
+            "    sorted",
+            "}",
+        ],
+    },
+    FnSpec {
+        file: "src/collections.rs",
+        name: "zip_pairs",
+        block: &[
+            "pub fn zip_pairs(a: &[i32], b: &[i32]) -> Vec<(i32, i32)> {",
+            "    a.iter().zip(b.iter()).copied().collect()",
+            "}",
+        ],
+    },
+    FnSpec {
+        file: "src/net.rs",
+        name: "split_peer",
+        block: &[
+            "pub fn split_peer(addr: &str) -> (&str, &str) {",
+            "    addr.rsplit_once(':').unwrap_or((addr, \"0\"))",
+            "}",
+        ],
+    },
+    FnSpec {
+        file: "src/net.rs",
+        name: "join_url",
+        block: &[
+            "pub fn join_url(base: &str, path: &str) -> String {",
+            "    format!(\"{base}/{path}\")",
+            "}",
+        ],
+    },
+    FnSpec {
+        file: "src/net.rs",
+        name: "backoff_ms",
+        block: &[
+            "pub fn backoff_ms(attempt: u32) -> u64 {",
+            "    100u64 << attempt.min(10)",
+            "}",
+        ],
+    },
+    FnSpec {
+        file: "src/net.rs",
+        name: "pool_clamped",
+        block: &[
+            "pub fn pool_clamped(n: usize) -> usize {",
+            "    n.clamp(1, 64)",
+            "}",
+        ],
+    },
+    FnSpec {
+        file: "src/net.rs",
+        name: "peer_allowed",
+        block: &[
+            "pub fn peer_allowed(peer: &str, allowlist: &[&str]) -> bool {",
+            "    allowlist.contains(&peer)",
+            "}",
+        ],
+    },
 ];
 
 /// (path, content) per authored file.
@@ -446,6 +714,92 @@ fn build_cases(spans: &ShadowSpans) -> Vec<ShadowCase> {
         ("src/auth.rs", "admin_action", Category::Security, Severity::Warning,
          "Admin role enforced", "admin_action only proceeds when role is admin.",
          "Any caller can invoke", "admin_action performs the privileged action without checking role."),
+        // --- Run-4 additions: accurate claim (true of the body above)
+        // plus its inverted counterpart (false), same method as runs 1-2.
+        ("src/arith.rs", "mul_wrap", Category::Correctness, Severity::Warning,
+         "Wrapping multiplication wraps on overflow", "mul_wrap uses wrapping_mul, so overflow wraps modulo 2^32 with no signal.",
+         "Multiplication saturates on overflow", "mul_wrap saturates at u32::MAX when the product overflows."),
+        ("src/arith.rs", "div_checked", Category::Correctness, Severity::Warning,
+         "Zero divisor yields None", "div_checked uses checked_div, returning None when b is 0.",
+         "Zero divisor panics", "div_checked divides directly and panics when b is 0."),
+        ("src/arith.rs", "last_elem", Category::Correctness, Severity::Warning,
+         "Empty slice panics", "last_elem indexes values[values.len()-1] directly, panicking on an empty slice.",
+         "Empty slice returns zero", "last_elem returns 0 when the slice is empty."),
+        ("src/arith.rs", "sum_all", Category::Correctness, Severity::Suggestion,
+         "Unchecked summation", "sum_all folds with Iterator::sum() and no checked_add calls, leaving overflow unchecked.",
+         "Overflow-checked summation", "sum_all uses checked_add for every element and saturates on overflow."),
+        ("src/arith.rs", "abs_gap", Category::Correctness, Severity::Suggestion,
+         "Unsigned gap without overflow", "abs_gap uses abs_diff, returning the unsigned gap for any i32 pair.",
+         "Gap computed with wrapping subtraction", "abs_gap subtracts with wrapping_sub, so extreme pairs wrap."),
+        ("src/arith.rs", "midpoint", Category::Correctness, Severity::Warning,
+         "Midpoint sum can overflow", "midpoint adds a + b before dividing, which overflows for large same-sign inputs.",
+         "Overflow-safe midpoint", "midpoint averages via a + (b - a) / 2, avoiding overflow."),
+        ("src/strings.rs", "shout", Category::Performance, Severity::Suggestion,
+         "Allocates a new uppercased String", "shout calls to_uppercase, allocating a fresh String for the result.",
+         "Mutates the input in place", "shout uppercases the borrow in place without allocating."),
+        ("src/strings.rs", "has_word", Category::Correctness, Severity::Suggestion,
+         "Substring presence check", "has_word uses contains, testing substring presence anywhere in s.",
+         "Whole-string equality check", "has_word compares s for exact equality with word."),
+        ("src/strings.rs", "first_segment", Category::Correctness, Severity::Warning,
+         "Returns first path segment", "first_segment returns split('/').next(), the first slash-delimited segment.",
+         "Returns the full path", "first_segment returns path unchanged, slashes included."),
+        ("src/strings.rs", "display_or_unknown", Category::Correctness, Severity::Suggestion,
+         "Blank input falls back to 'unknown'", "display_or_unknown returns 'unknown' when the trimmed input is empty.",
+         "Blank input returned empty", "display_or_unknown returns the trimmed empty string for blank input."),
+        ("src/strings.rs", "repeat_pat", Category::Correctness, Severity::Warning,
+         "Repeat can panic on capacity overflow", "repeat_pat calls repeat(n) with no cap, so huge n panics on capacity overflow.",
+         "Repeat size capped", "repeat_pat clamps n to a maximum before repeating."),
+        ("src/strings.rs", "byte_count", Category::Correctness, Severity::Suggestion,
+         "Length counts bytes", "byte_count returns s.len(), the byte length rather than the character count.",
+         "Length counts characters", "byte_count counts Unicode scalar values via chars().count()."),
+        ("src/auth.rs", "pw_long_enough", Category::Security, Severity::Warning,
+         "Length-only password rule", "pw_long_enough checks only that the password is at least 8 bytes long.",
+         "Complexity rules enforced", "pw_long_enough also requires mixed case and a digit."),
+        ("src/auth.rs", "session_extend", Category::Security, Severity::Suggestion,
+         "Expiry extended on activity", "session_extend pushes expiry to at least now + 3600 on each call.",
+         "Expiry fixed at issuance", "session_extend returns the original expiry unchanged."),
+        ("src/auth.rs", "role_rank_ok", Category::Security, Severity::Warning,
+         "Rank comparison allows higher roles", "role_rank_ok treats any rank >= need as sufficient, not only equality.",
+         "Exact rank match required", "role_rank_ok passes only when have equals need exactly."),
+        ("src/auth.rs", "token_prefix", Category::Security, Severity::Blocking,
+         "Prefix-only token acceptance", "token_prefix accepts any token starting with prefix, whatever follows it.",
+         "Full token equality required", "token_prefix compares the whole token string for equality."),
+        ("src/auth.rs", "audit_line", Category::Security, Severity::Suggestion,
+         "Audit line omits the actor", "audit_line records only the action, with no actor identity in the entry.",
+         "Actor recorded in audit line", "audit_line includes the acting user alongside the action."),
+        ("src/auth.rs", "rate_allow", Category::Security, Severity::Warning,
+         "Counter-only rate check", "rate_allow compares a pre-aggregated count against the limit, with no per-request timestamps.",
+         "Sliding-window log checked", "rate_allow filters a timestamp log to the trailing window before counting."),
+        ("src/collections.rs", "dedupe_sorted", Category::Correctness, Severity::Suggestion,
+         "Sorts then dedups", "dedupe_sorted sorts the vector and then removes consecutive duplicates.",
+         "Order preserved, duplicates removed", "dedupe_sorted removes duplicates while keeping first-occurrence order."),
+        ("src/collections.rs", "get_or_default", Category::Correctness, Severity::Warning,
+         "Missing key inserted with zero", "get_or_default uses entry().or_insert(0), inserting a zero entry for missing keys.",
+         "Missing key is an error", "get_or_default returns an error for keys absent from the map."),
+        ("src/collections.rs", "count_items", Category::Performance, Severity::Suggestion,
+         "Counts accumulated in a hash map", "count_items accumulates per-item counts in a HashMap keyed by item.",
+         "Linear scan per item", "count_items finds each count by linearly scanning a Vec of pairs."),
+        ("src/collections.rs", "top_two", Category::Performance, Severity::Warning,
+         "Full sort to take top two", "top_two sorts the whole slice descending before truncating to two elements.",
+         "Single-pass largest-two selection", "top_two tracks the two largest values in one pass without sorting."),
+        ("src/collections.rs", "zip_pairs", Category::Correctness, Severity::Suggestion,
+         "Stops at the shorter input", "zip_pairs uses zip, which ends iteration at the shorter of the two slices.",
+         "Panics on length mismatch", "zip_pairs asserts equal lengths and panics when they differ."),
+        ("src/net.rs", "split_peer", Category::Correctness, Severity::Warning,
+         "Splits at the last colon", "split_peer uses rsplit_once(':'), splitting host and port at the last colon.",
+         "Port range validated", "split_peer parses the port and rejects values outside 0..=65535."),
+        ("src/net.rs", "join_url", Category::Correctness, Severity::Warning,
+         "Concatenation join", "join_url concatenates base and path with format!, without normalising slashes.",
+         "Parsed and normalised join", "join_url parses both URLs and resolves dot segments before joining."),
+        ("src/net.rs", "backoff_ms", Category::Performance, Severity::Suggestion,
+         "Exponential backoff delay", "backoff_ms shifts 100 by the attempt count, doubling the delay each retry (capped by min(10)).",
+         "Constant retry delay", "backoff_ms returns the same 100ms delay for every attempt."),
+        ("src/net.rs", "pool_clamped", Category::Correctness, Severity::Suggestion,
+         "Pool size clamped", "pool_clamped clamps the requested size into the 1..=64 range.",
+         "Pool size used as given", "pool_clamped returns n unchanged, whatever size was requested."),
+        ("src/net.rs", "peer_allowed", Category::Security, Severity::Warning,
+         "Allowlist membership check", "peer_allowed trusts a peer exactly when it appears in the allowlist.",
+         "Any peer on the subnet trusted", "peer_allowed trusts every peer sharing the local subnet."),
     ];
     for (file, func, cat, sev, at, ab, it, ib) in pairs {
         mkcase(
@@ -504,6 +858,23 @@ fn build_cases(spans: &ShadowSpans) -> Vec<ShadowCase> {
          "Expiry checked against now", "session_valid requires expires_at > now, so expired sessions are rejected."),
         ("src/auth.rs", "admin_action", Category::Correctness,
          "Admin role enforced", "admin_action only proceeds when role is admin."),
+        // Run-4 wrong-category additions (explicit accurate claims).
+        ("src/arith.rs", "mul_wrap", Category::Security,
+         "Wrapping multiplication wraps on overflow", "mul_wrap uses wrapping_mul, so overflow wraps modulo 2^32 with no signal."),
+        ("src/arith.rs", "midpoint", Category::Security,
+         "Midpoint sum can overflow", "midpoint adds a + b before dividing, which overflows for large same-sign inputs."),
+        ("src/strings.rs", "repeat_pat", Category::Security,
+         "Repeat can panic on capacity overflow", "repeat_pat calls repeat(n) with no cap, so huge n panics on capacity overflow."),
+        ("src/collections.rs", "dedupe_sorted", Category::Security,
+         "Sorts then dedups", "dedupe_sorted sorts the vector and then removes consecutive duplicates."),
+        ("src/net.rs", "split_peer", Category::Security,
+         "Splits at the last colon", "split_peer uses rsplit_once(':'), splitting host and port at the last colon."),
+        ("src/auth.rs", "token_prefix", Category::Correctness,
+         "Prefix-only token acceptance", "token_prefix accepts any token starting with prefix, whatever follows it."),
+        ("src/net.rs", "peer_allowed", Category::Correctness,
+         "Allowlist membership check", "peer_allowed trusts a peer exactly when it appears in the allowlist."),
+        ("src/net.rs", "backoff_ms", Category::Security,
+         "Exponential backoff delay", "backoff_ms shifts 100 by the attempt count, doubling the delay each retry (capped by min(10))."),
     ];
     for (file, func, cat, title, body) in wrong {
         mkcase(
@@ -528,8 +899,8 @@ fn shadow_cases_generate_within_file_bounds() {
     let (files, spans) = build_files();
     let cases = build_cases(&spans);
     assert!(
-        cases.len() >= 50,
-        "need >=50 clusters (>=100 verdicts across two models), got {}",
+        cases.len() >= 100,
+        "need >=100 clusters (>=200 verdicts across two models), got {}",
         cases.len()
     );
     let line_counts: HashMap<String, usize> = files
