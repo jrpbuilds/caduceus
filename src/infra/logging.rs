@@ -73,6 +73,11 @@ pub struct LogGuard {
 /// A failed rotation does not drop later records. The writer notes
 /// the error once on stderr, disables further rotation for this
 /// handle, and keeps appending to the file it has open.
+/// Writes between rotation retries while `rotation_broken` is
+/// latched. Gating bounds rename churn against a persistently
+/// failing filesystem while still recovering from transients.
+const ROTATION_RETRY_WRITES: u64 = 1024;
+
 #[derive(Debug)]
 pub struct SizeRotatingWriter {
     path: PathBuf,
@@ -80,7 +85,14 @@ pub struct SizeRotatingWriter {
     keep_files: u32,
     file: File,
     len: u64,
+    /// Latched when a rotation (or resync) fails; cleared by a
+    /// later successful retry. Appends continue either way.
     rotation_broken: bool,
+    /// Whether the current failure episode was already announced
+    /// on stderr; reset when rotation recovers.
+    rotation_announced: bool,
+    /// Writes since the last failed rotation attempt; gates retries.
+    writes_since_retry: u64,
 }
 
 impl SizeRotatingWriter {
@@ -100,6 +112,8 @@ impl SizeRotatingWriter {
             file,
             len,
             rotation_broken: false,
+            rotation_announced: false,
+            writes_since_retry: 0,
         })
     }
 
@@ -108,13 +122,15 @@ impl SizeRotatingWriter {
     }
 
     fn disable_rotation(&mut self, err: &io::Error) {
-        if !self.rotation_broken {
+        if !self.rotation_announced {
             eprintln!(
-                "caduceus: processor log rotation disabled after error ({err}); appending to {}",
+                "caduceus: processor log rotation failing ({err}); appending to {} and retrying",
                 self.path.display()
             );
+            self.rotation_announced = true;
         }
         self.rotation_broken = true;
+        self.writes_since_retry = 0;
     }
 
     /// If another process renamed the live file out from under this
@@ -192,6 +208,19 @@ impl SizeRotatingWriter {
             }
         }
     }
+
+    /// Retry a rotation a previous failure disabled. Success clears
+    /// the broken latch (and re-arms the stderr announcement);
+    /// failure stays latched without re-announcing.
+    fn retry_rotation(&mut self) {
+        match self.rotate() {
+            Ok(()) => {
+                self.rotation_broken = false;
+                self.rotation_announced = false;
+            }
+            Err(err) => self.disable_rotation(&err),
+        }
+    }
 }
 
 impl Write for SizeRotatingWriter {
@@ -199,8 +228,14 @@ impl Write for SizeRotatingWriter {
         if self.rotation_enabled() {
             self.resync_live_file();
         }
-        if self.rotation_enabled() && self.len >= self.max_bytes {
-            if let Err(err) = self.rotate() {
+        if self.max_bytes > 0 && self.keep_files > 0 && self.len >= self.max_bytes {
+            if self.rotation_broken {
+                self.writes_since_retry = self.writes_since_retry.saturating_add(1);
+                if self.writes_since_retry >= ROTATION_RETRY_WRITES {
+                    self.writes_since_retry = 0;
+                    self.retry_rotation();
+                }
+            } else if let Err(err) = self.rotate() {
                 self.disable_rotation(&err);
             }
         }
@@ -214,18 +249,27 @@ impl Write for SizeRotatingWriter {
     }
 }
 
-/// Delete `processor.log.{keep+1}` and above until a number is
-/// missing, so a lowered `log_keep_files` takes effect on open.
-/// `keep_files == 0` is not called: disabling rotation leaves
+/// Delete `processor.log.{keep+1}` and above so a lowered
+/// `log_keep_files` takes effect on open. Missing indices are
+/// skipped (a gap must not strand higher archives); the sweep stops
+/// after a run of consecutive missing numbers or on any other
+/// error. `keep_files == 0` is not called: disabling rotation leaves
 /// existing archives in place.
 fn prune_excess_archives(path: &Path, keep_files: u32) {
     const SWEEP_LIMIT: u32 = 4096;
+    const MAX_CONSECUTIVE_MISSING: u32 = 8;
     let start = keep_files.saturating_add(1);
     let end = start.saturating_add(SWEEP_LIMIT);
+    let mut consecutive_missing = 0u32;
     for n in start..end {
         match std::fs::remove_file(archive_path(path, n)) {
-            Ok(()) => {}
-            Err(err) if err.kind() == io::ErrorKind::NotFound => break,
+            Ok(()) => consecutive_missing = 0,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                consecutive_missing += 1;
+                if consecutive_missing > MAX_CONSECUTIVE_MISSING {
+                    break;
+                }
+            }
             Err(_) => break,
         }
     }

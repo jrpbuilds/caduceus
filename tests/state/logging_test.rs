@@ -374,6 +374,40 @@ fn size_rotating_writer_failed_rotate_keeps_appending() {
 }
 
 #[test]
+fn size_rotating_writer_recovers_rotation_after_transient_failure() {
+    let root = tempdir("rotate-recover");
+    let path = root.join("processor.log");
+    std::fs::write(&path, b"0123456789").unwrap();
+    // Block rotation the same way the failed-rotate test does:
+    // `.1` as a directory with `.2` a non-empty directory.
+    std::fs::create_dir(archive_path(&path, 1)).unwrap();
+    let blocked = archive_path(&path, 2);
+    std::fs::create_dir(&blocked).unwrap();
+    std::fs::write(blocked.join("keep"), b"x").unwrap();
+
+    let mut writer = SizeRotatingWriter::open(&path, 8, 2).expect("open");
+    writer
+        .write_all(b"AAA")
+        .expect("append while rotation is failing");
+
+    // Clear the blockage; rotation must recover on a later write
+    // instead of staying disabled for the handle's lifetime.
+    std::fs::remove_dir_all(archive_path(&path, 1)).unwrap();
+    std::fs::remove_dir_all(&blocked).unwrap();
+    let mut recovered = false;
+    for _ in 0..2100 {
+        writer.write_all(b"B").expect("write during recovery");
+        let first = archive_path(&path, 1);
+        if first.is_file() && std::fs::read(&first).unwrap().starts_with(b"0123456789AAA") {
+            recovered = true;
+            break;
+        }
+    }
+    writer.flush().expect("flush");
+    assert!(recovered, "rotation must recover after the blockage clears");
+}
+
+#[test]
 fn size_rotating_writer_open_drops_archives_above_keep_files() {
     let root = tempdir("rotate-prune-open");
     let path = root.join("processor.log");
@@ -389,6 +423,28 @@ fn size_rotating_writer_open_drops_archives_above_keep_files() {
     assert!(archive_path(&path, 2).is_file());
     assert!(!archive_path(&path, 3).exists());
     assert!(!archive_path(&path, 4).exists());
+}
+
+#[test]
+fn size_rotating_writer_open_prunes_archives_above_gap() {
+    let root = tempdir("rotate-prune-gap");
+    let path = root.join("processor.log");
+    std::fs::write(&path, b"live").unwrap();
+    // keep=2: `.3` and `.5` exist but `.4` is missing. Pruning must
+    // skip the gap instead of stopping at it and stranding `.5`.
+    for n in [1, 2, 3, 5] {
+        std::fs::write(archive_path(&path, n), format!("a{n}")).unwrap();
+    }
+
+    let _writer = SizeRotatingWriter::open(&path, 1024, 2).expect("open");
+
+    assert!(archive_path(&path, 1).is_file());
+    assert!(archive_path(&path, 2).is_file());
+    assert!(!archive_path(&path, 3).exists());
+    assert!(
+        !archive_path(&path, 5).exists(),
+        "archives above a missing index must still be pruned"
+    );
 }
 
 #[test]
