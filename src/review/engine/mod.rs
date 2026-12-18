@@ -122,10 +122,21 @@ pub(crate) enum LaneResult {
 /// the first failure in lane order is the zero-Ok return);
 /// the reap maps this onto the scrubbed wire record
 /// (`synth::lane_failure_records`).
+///
+/// `captures`/`drops` are the L4 S4 salvage payload:
+/// candidates the lane had already emitted and resolved
+/// before dying (tool-loop error paths only — the
+/// single-shot path has no resolved captures at any of
+/// its exits, and the panic/pre-launch paths carry empty
+/// by construction). The merge salvages them flagged
+/// lane-unavailable: GateOff/provisional, never
+/// verifier-confirmed (see the PreGate arm in `run_engine`).
 pub(crate) struct LaneFailure {
     pub error: CaduceusError,
     pub usage_responses: Vec<Option<crate::review::TokenUsage>>,
     pub tool_calls: u32,
+    pub captures: Vec<finder::CandidateCapture>,
+    pub drops: Vec<finder::CapturedDrop>,
 }
 
 impl LaneFailure {
@@ -133,24 +144,31 @@ impl LaneFailure {
         error: CaduceusError,
         usage_responses: Vec<Option<crate::review::TokenUsage>>,
         tool_calls: u32,
+        captures: Vec<finder::CandidateCapture>,
+        drops: Vec<finder::CapturedDrop>,
     ) -> Self {
         Self {
             error,
             usage_responses,
             tool_calls,
+            captures,
+            drops,
         }
     }
 
     /// Catch-unwind conversion: the panic payload is
     /// classified and discarded — never stored, never
     /// formatted (payloads can embed request fragments).
-    /// A panicking lane's loop-local usage is unwound with
-    /// it, so the carry is empty by construction.
+    /// A panicking lane's loop-local usage and salvage
+    /// accumulator are unwound with it, so the carry is
+    /// empty by construction — panic salvages nothing.
     fn panic() -> Self {
         Self::new(
             CaduceusError::Other("finder lane panicked".to_string()),
             Vec::new(),
             0,
+            Vec::new(),
+            Vec::new(),
         )
     }
 }
@@ -293,7 +311,13 @@ pub async fn run_engine<C: ChatClient>(
                 match std::panic::AssertUnwindSafe(async move {
                     let failed = |error: CaduceusError| LaneOutcome {
                         lane,
-                        result: LaneResult::Failed(LaneFailure::new(error, Vec::new(), 0)),
+                        result: LaneResult::Failed(LaneFailure::new(
+                            error,
+                            Vec::new(),
+                            0,
+                            Vec::new(),
+                            Vec::new(),
+                        )),
                     };
                     if inputs
                         .cancel
@@ -555,10 +579,11 @@ pub async fn run_engine<C: ChatClient>(
 
     // Merge Ok lanes in lane-definition order into the single
     // outcome the downstream stages consume. Failed lanes
-    // contribute usage and tool calls only (their captures
-    // die with the lane) \u2014 this merge is the single addition
-    // point for failed-carried totals: failed usage must
-    // never be added anywhere else. The merged usage vec is
+    // contribute usage, tool calls, and their L4 S4 salvage
+    // payload (already-emitted captures/drops) - this merge
+    // is the single addition point for failed-carried totals:
+    // failed usage must never be added anywhere else. The
+    // merged usage vec is
     // the lane-ordered concatenation of Ok-lane vectors
     // followed by failed lanes' carried usage in lane
     // order; there are no per-lane placeholder slots.
@@ -584,7 +609,19 @@ pub async fn run_engine<C: ChatClient>(
             .suspect_decode_failures
             .saturating_add(ok.suspect_decode_failures);
     }
+    // L4 S4 (CAD-118): lanes whose failure carries salvage
+    // captures — their findings ride the merged outcome but
+    // classify GateOff below (the L1 gate-off stamp path),
+    // never verifier-confirmed: the producing lane is
+    // unavailable, so its claims stay provisional.
+    let salvaged_lanes: std::collections::HashSet<&'static str> = failures
+        .iter()
+        .filter(|(_, failure)| !failure.captures.is_empty())
+        .map(|(lane, _)| lane.id)
+        .collect();
     for (_, failure) in failures {
+        merged.captures.extend(failure.captures);
+        merged.drops.extend(failure.drops);
         merged.usage_responses.extend(failure.usage_responses);
         merged.tool_calls = merged.tool_calls.saturating_add(failure.tool_calls);
     }
@@ -688,7 +725,13 @@ pub async fn run_engine<C: ChatClient>(
                 PreGate::Legacy
             } else if dedupe::exemption_applies(cluster.static_tier) {
                 PreGate::StaticExempt
-            } else if !gate_entered {
+            } else if !gate_entered
+                || salvaged_lanes.contains(cluster.representative.source_finder.as_str())
+            {
+                // GateOff arm doubles as the L4 S4 salvage
+                // stamp: a representative the failed lane
+                // produced publishes provisional, exactly
+                // like a ceiling gate-off.
                 PreGate::GateOff
             } else {
                 PreGate::Verifiable

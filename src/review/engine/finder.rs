@@ -1353,7 +1353,13 @@ pub(crate) async fn run_finder_single<C: ChatClient>(
         let response: ChatResponse = match client.complete(request, inputs.cancel.clone()).await {
             Ok(response) => response,
             Err(error) => {
-                return Err(super::LaneFailure::new(error, usage_responses, 0));
+                return Err(super::LaneFailure::new(
+                    error,
+                    usage_responses,
+                    0,
+                    Vec::new(),
+                    Vec::new(),
+                ));
             }
         };
         if !response.model.is_empty() {
@@ -1366,7 +1372,13 @@ pub(crate) async fn run_finder_single<C: ChatClient>(
         // retry (which would refuse again) and no mislabelled
         // decode failure.
         if let Some(error) = response.refusal_error(inputs.secret.as_deref()) {
-            return Err(super::LaneFailure::new(error, usage_responses, 0));
+            return Err(super::LaneFailure::new(
+                error,
+                usage_responses,
+                0,
+                Vec::new(),
+                Vec::new(),
+            ));
         }
 
         let content = response.content.clone().unwrap_or_default();
@@ -1390,7 +1402,13 @@ pub(crate) async fn run_finder_single<C: ChatClient>(
                 {
                     Ok(pair) => pair,
                     Err(error) => {
-                        return Err(super::LaneFailure::new(error, usage_responses, 0));
+                        return Err(super::LaneFailure::new(
+                            error,
+                            usage_responses,
+                            0,
+                            Vec::new(),
+                            Vec::new(),
+                        ));
                     }
                 };
                 let mut all_drops = parsed.drops;
@@ -1444,5 +1462,7 @@ pub(crate) async fn run_finder_single<C: ChatClient>(
         )),
         usage_responses,
         0,
+        Vec::new(),
+        Vec::new(),
     ))
 }

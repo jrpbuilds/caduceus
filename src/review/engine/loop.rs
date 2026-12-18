@@ -41,10 +41,10 @@ use std::time::Instant;
 use serde_json::Value;
 
 use super::finder::{
-    build_messages, parse_candidates, resolve_candidates, FinderInputs, FinderLoopStats,
-    FinderOutcome, LoopBreakReason, StallNudgeOutcome,
+    build_messages, parse_candidates, resolve_candidates, CandidateCapture, CapturedDrop,
+    FinderInputs, FinderLoopStats, FinderOutcome, LoopBreakReason, StallNudgeOutcome,
 };
-use super::lanes::LaneDef;
+use super::lanes::{LaneDef, MAX_FINDINGS_PER_LANE};
 use super::prep::PrepBundle;
 use super::synth::truncate_bytes;
 use super::tools::{RepoTools, ToolResult};
@@ -1085,6 +1085,13 @@ pub(crate) async fn run_finder_loop<C: ChatClient>(
     let mut stagnation_streak: u32 = 0;
     let mut prev_snapshot: usize = 0;
     let mut finder_tokens: u64 = 0;
+    // L4 S4 (CAD-118) salvage accumulator: candidates a
+    // tool round already emitted (harvested below), ridden
+    // out on the LaneFailure if this lane later dies, so
+    // emitted evidence does not die with the lane. Empty
+    // on every Ok return — the live captures supersede.
+    let mut salvage_captures: Vec<CandidateCapture> = Vec::new();
+    let mut salvage_drops: Vec<CapturedDrop> = Vec::new();
     let mut token_nudged_50 = false;
     let mut token_nudged_80 = false;
     let mut pool_nudged = false;
@@ -1099,6 +1106,8 @@ pub(crate) async fn run_finder_loop<C: ChatClient>(
                 CaduceusError::Cancelled,
                 usage_responses,
                 executed_calls,
+                salvage_captures,
+                salvage_drops,
             ));
         }
         if past_deadline(&budgets) {
@@ -1209,6 +1218,8 @@ pub(crate) async fn run_finder_loop<C: ChatClient>(
                     error,
                     usage_responses,
                     executed_calls,
+                    salvage_captures,
+                    salvage_drops,
                 ));
             }
         };
@@ -1232,6 +1243,8 @@ pub(crate) async fn run_finder_loop<C: ChatClient>(
                 error,
                 usage_responses,
                 executed_calls,
+                salvage_captures,
+                salvage_drops,
             ));
         }
         if response.tool_calls.is_empty() {
@@ -1260,6 +1273,8 @@ pub(crate) async fn run_finder_loop<C: ChatClient>(
                                 error,
                                 usage_responses,
                                 executed_calls,
+                                salvage_captures,
+                                salvage_drops,
                             ));
                         }
                     };
@@ -1331,6 +1346,43 @@ pub(crate) async fn run_finder_loop<C: ChatClient>(
                 }
             }
         }
+        // L4 S4 (CAD-118) salvage harvest: a tool round's
+        // content is never parsed on the live path (the
+        // tool calls above took precedence), so a lane
+        // that emitted findings alongside tool calls and
+        // then dies keeps them only if harvested here.
+        // Best-effort by construction: prose content,
+        // decode faults, all-dropped parses, and
+        // cancel/deadline during resolve harvest nothing
+        // and never fail the round. Harvested items do
+        // not touch `candidates_emitted` (the model's
+        // round outcome is unchanged) and the accumulator
+        // respects the per-lane keep cap.
+        if let Some(content) = response.content.as_deref() {
+            if !content.trim().is_empty() {
+                if let Ok(parsed) = parse_candidates(content) {
+                    if parsed.item_count > 0 {
+                        if let Ok((captures, drops)) = resolve_candidates(
+                            parsed.candidates,
+                            tools,
+                            inputs.voice_cfg,
+                            &changed_paths,
+                            inputs.cancel.as_ref(),
+                            budgets.deadline,
+                            lane,
+                        )
+                        .await
+                        {
+                            let mut all_drops = parsed.drops;
+                            all_drops.extend(drops);
+                            let room = MAX_FINDINGS_PER_LANE.saturating_sub(salvage_captures.len());
+                            salvage_captures.extend(captures.into_iter().take(room));
+                            salvage_drops.extend(all_drops);
+                        }
+                    }
+                }
+            }
+        }
 
         messages.push(assistant_message(&response));
         // Observations for the no-progress detector below:
@@ -1344,6 +1396,8 @@ pub(crate) async fn run_finder_loop<C: ChatClient>(
                     CaduceusError::Cancelled,
                     usage_responses,
                     executed_calls,
+                    salvage_captures,
+                    salvage_drops,
                 ));
             }
             if executed_calls as usize >= budgets.max_calls {
@@ -1602,6 +1656,8 @@ pub(crate) async fn run_finder_loop<C: ChatClient>(
             CaduceusError::Cancelled,
             usage_responses,
             executed_calls,
+            salvage_captures,
+            salvage_drops,
         ));
     }
     if past_deadline(&budgets) {
@@ -1649,6 +1705,8 @@ pub(crate) async fn run_finder_loop<C: ChatClient>(
                 CaduceusError::Cancelled,
                 usage_responses,
                 executed_calls,
+                salvage_captures,
+                salvage_drops,
             ));
         }
         if past_deadline(&budgets) {
@@ -1671,6 +1729,8 @@ pub(crate) async fn run_finder_loop<C: ChatClient>(
                     CaduceusError::Cancelled,
                     usage_responses,
                     executed_calls,
+                    salvage_captures,
+                    salvage_drops,
                 ));
             }
             Err(err) => {
@@ -1780,6 +1840,8 @@ pub(crate) async fn run_finder_loop<C: ChatClient>(
                         error,
                         usage_responses,
                         executed_calls,
+                        salvage_captures,
+                        salvage_drops,
                     ));
                 }
             };

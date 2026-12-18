@@ -8,6 +8,19 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/).
 
 ### Added
 
+- **Failed-lane capture salvage (L4 S4).** Candidates a finder
+  lane already emitted no longer die with the lane: tool-loop
+  error paths carry the lane's resolved captures and drops
+  on the failure, and the merge salvages them into the
+  published outcome flagged lane-unavailable — stamped
+  through the L1 gate-off path, so salvaged findings publish
+  provisional and are never verifier-confirmed, while the
+  degraded note names the failed lane as before. The panic
+  path still carries nothing (its accumulator unwinds with
+  the lane); single-shot lanes have no resolved captures at
+  their exits and are unchanged. No capture-schema change:
+  salvaged rows ride the existing capture shapes with their
+  `source_finder` stamp intact.
 - **Finder pool drain-stop (L4 S3).** The shared per-review token
   pool now stops lanes, not just nudges them: once a lane's
   borrowable headroom (pool cap less pooled spend and the
