@@ -178,6 +178,12 @@ async fn wait_cancelled(token: &Option<CancellationToken>) {
     }
 }
 
+/// The verifier minimum reserve (J1, CAD-118), defined in
+/// `loop` beside the pool it carves out of. Re-exported here
+/// because #640 published it at this path first; keep both
+/// paths working (gen-10 review, PR #635).
+pub use r#loop::VERIFIER_MINIMUM_TOKENS;
+
 /// Lane token wall after the review-ceiling clamp (D6): a
 /// zero ceiling leaves the bucket wall untouched; a zero
 /// wall (unlimited tier) takes the ceiling; otherwise the

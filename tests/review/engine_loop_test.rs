@@ -2955,8 +2955,10 @@ fn finder_pool_floor_never_exceeds_own_borrowable_share() {
 #[tokio::test]
 async fn pool_nudge_fires_at_three_quarters_of_pool_without_stopping() {
     // L4 S2 (CAD-118): ceiling 400k makes P = min(400_000 −
-    // 100_000, 500_000 × 3) = 300_000; 260k of scripted usage
-    // crosses 75% (225_000) after the first response. The
+    // 100_000, 400_000 × 3) = 300_000 (the wall term uses the
+    // ceiling-clamped effective wall, 400k, not the raw 500k
+    // bucket wall); 260k of scripted usage crosses 75%
+    // (225_000) after the first response. The
     // nudge is advisory in S2: the lane still completes with
     // its finding (the drain-stop is S3).
     let root = tempdir("loop-pool-nudge");
@@ -3076,6 +3078,67 @@ fn set_usd_ceiling(h: &mut Harness, token_ceiling: u64, usd_ceiling_micro: u64) 
         ar.usd_ceiling_micro = Some(usd_ceiling_micro);
         ar.usd_rates = rates;
     }
+}
+
+#[tokio::test]
+async fn pool_nudge_fires_once_per_lane() {
+    // Gen-10 (PR #635): the pool nudge is one-shot per lane.
+    // The lane crosses 75% on round 1 (260k of P=300k), then
+    // keeps spending for three more tool rounds — every
+    // round-start check sees the crossed pool. Without the
+    // one-shot guard each check would push another nudge
+    // message into the history; assert no single recorded
+    // request carries more than one pool-nudge marker, and
+    // at least one carries it (the marker is absent here if
+    // the nudge never fired at all).
+    let root = tempdir("loop-pool-nudge-once");
+    let mut h = harness(&root).await;
+    set_small_review_ceiling(&mut h, 400_000);
+    let prep = prep_for(&h).await;
+    let client = FakeClient::laned(
+        vec![
+            tool_response_with_usage("c1", "search", r#"{"pattern":"alpha"}"#, 260_000),
+            tool_response_with_usage("c2", "search", r#"{"pattern":"beta"}"#, 10_000),
+            tool_response_with_usage("c3", "search", r#"{"pattern":"gamma"}"#, 10_000),
+            tool_response_with_usage("c4", "search", r#"{"pattern":"delta"}"#, 10_000),
+            json_response(FINDING_JSON),
+        ],
+        vec![],
+        vec![],
+        vec![verifier_confirmed()],
+    );
+    let budgets = LoopBudgets {
+        max_rounds: 16,
+        max_tokens: 500_000,
+        ..LoopBudgets::default()
+    };
+    let (result, capture) = run_engine(&client, &prep, &h.tools, &inputs(&h.cfg, budgets))
+        .await
+        .expect("one-shot nudge run completes");
+    let review = result.review.expect("review");
+    assert_eq!(review.findings.len(), 1);
+    assert!(correctness_stats(&capture).pool_nudge_fired);
+    let requests = client.requests.lock().expect("lock");
+    let marker = "shared review token pool";
+    let max_per_request = requests
+        .iter()
+        .map(|r| {
+            r.messages
+                .iter()
+                .map(|m| {
+                    m.content
+                        .as_deref()
+                        .map(|c| c.matches(marker).count())
+                        .unwrap_or(0)
+                })
+                .sum::<usize>()
+        })
+        .max()
+        .unwrap_or(0);
+    assert_eq!(
+        max_per_request, 1,
+        "pool nudge is one-shot per lane: no request history carries it twice"
+    );
 }
 
 #[tokio::test]
