@@ -147,9 +147,10 @@ pub struct LiveWorker {
     pub started_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
     pub transcript_path: PathBuf,
-    /// "fresh" (<90s) or "stale" (>=90s). The reporter
-    /// surfaces both so the operator can tell whether
-    /// the daemon is keeping up.
+    /// `"fresh"` when the heartbeat age is at most
+    /// [`HEARTBEAT_STALE_SECONDS`] seconds, else
+    /// `"stale"`. The reporter surfaces both so the
+    /// operator can tell whether the daemon is keeping up.
     pub freshness: String,
 }
 

@@ -105,6 +105,15 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/).
   suppressions in `src/`; the crate is `publish = false`, so no
   downstream consumer is affected — recorded because the bounded
   re-export list in `src/lib.rs` changed.
+- **`caduceus::status::live_worker_from_heartbeat` moved into the
+  status tests (#623).** The test-only `LiveWorker` builder (zero
+  production callers, carried `allow(dead_code)`) now lives as a
+  test-local mirror in `tests/daemon/status_test.rs`; the
+  staleness threshold it reads is the newly published
+  `caduceus::status::HEARTBEAT_STALE_SECONDS`, the same const
+  production uses. The crate is `publish = false`, so no
+  downstream consumer is affected — recorded because the
+  reachable `caduceus::status` surface changed.
 - **Recommended finder model is now `deepseek-flash-latest`.** The
   verifier-shadow harness's model-A candidate default switches from
   `deepseek-v4.1-flash-1214-uncensored` (whose `:free` promo ends

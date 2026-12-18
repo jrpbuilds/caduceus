@@ -63,9 +63,11 @@ fn sample_heartbeat(run_id: &str, target: &str, now: DateTime<Utc>) -> Heartbeat
 /// of the production construction in
 /// `collect_live_workers` (`src/daemon/status.rs`); the
 /// staleness threshold comes from the published
-/// [`HEARTBEAT_STALE_SECONDS`] const so the fresh/stale
-/// boundary cannot drift (#623 item 2). Moved from
-/// `src/daemon/status.rs`, where it carried an
+/// [`HEARTBEAT_STALE_SECONDS`] const so the threshold
+/// value cannot drift (#623 item 2). The production
+/// comparison itself is pinned through the disk path by
+/// `heartbeat_boundary_pins_production_path_within_margins`.
+/// Moved from `src/daemon/status.rs`, where it carried an
 /// `allow(dead_code)` for its test-only use.
 fn live_worker_from_heartbeat(record: &Heartbeat, now: DateTime<Utc>) -> LiveWorker {
     let elapsed = now.signed_duration_since(record.updated_at);
@@ -519,6 +521,46 @@ fn heartbeat_freshness_boundary_uses_published_stale_const() {
         live_worker_from_heartbeat(&past_boundary, now).freshness,
         "stale"
     );
+}
+
+#[test]
+fn heartbeat_boundary_pins_production_path_within_margins() {
+    // Production-path companion to the exact-boundary
+    // mirror pin above: heartbeat files just inside /
+    // outside the published window must surface
+    // fresh / stale via `build_report` (the
+    // `collect_live_workers` comparison that ships).
+    // Offsets sit 2s inside / outside the const because
+    // `build_report` stamps its own `Utc::now()` at scan
+    // time — an exact-boundary disk assertion would be
+    // flaky by construction (sub-second scan delay
+    // crossing the boundary second). The exact `<=`
+    // boundary is pinned against the const by
+    // `heartbeat_freshness_boundary_uses_published_stale_const`.
+    let dir = tempdir().expect("tempdir");
+    let cfg = empty_config(dir.path());
+    std::fs::create_dir_all(&cfg.state_dir).expect("state dir");
+    let runs_dir = cfg.state_dir.join("runs");
+    std::fs::create_dir_all(&runs_dir).expect("runs dir");
+    let now = Utc::now();
+    for (run_id, age) in [
+        ("RUN-IN-WINDOW", HEARTBEAT_STALE_SECONDS - 2),
+        ("RUN-OUT-WINDOW", HEARTBEAT_STALE_SECONDS + 2),
+    ] {
+        let record = sample_heartbeat(run_id, "owner/repo#1", now - chrono::Duration::seconds(age));
+        let hb_path = runs_dir.join(format!("{run_id}.heartbeat"));
+        write_heartbeat_record(&record, &hb_path).expect("write");
+    }
+    let (report, _) = build_report(&cfg.state_dir, "json").expect("report");
+    let freshness = |run_id: &str| {
+        report
+            .live_workers
+            .iter()
+            .find(|w| w.run_id == run_id)
+            .map(|w| w.freshness.as_str())
+    };
+    assert_eq!(freshness("RUN-IN-WINDOW"), Some("fresh"));
+    assert_eq!(freshness("RUN-OUT-WINDOW"), Some("stale"));
 }
 
 #[test]
