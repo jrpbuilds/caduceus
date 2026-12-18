@@ -38,7 +38,7 @@ def finding(category, path, line, severity, symbol=None):
     }
 
 
-def diff_text(path, body_lines, status="M"):
+def diff_text(path, body_lines):
     # body_lines: list of diff lines (context/+/-) starting with hunk header.
     # Emits daemon-faithful unified diff: git header, ---/+++ lines, and a
     # hunk header whose counts are recomputed from the body (the spec's
@@ -244,6 +244,14 @@ SPECS = [
         "expected_no_findings": False,
     },
     # --- deps (SYN-DEP-1, SYN-DEP-2 + one quiet variant) ---
+    # Modelling deviation (recorded, gen-1 W1): the live prep builder
+    # routes Cargo.lock to skipped_files (classify_path_skip ->
+    # SkipReason::Lockfile) and never loads its diff. The DEP-1/3
+    # fixtures below carry the lockfile diff in changed_files so the
+    # label-binding pins have payload bytes to bind. Pinned explicitly
+    # in seed_prep_files_are_strict_eight_keys_without_leakage; a
+    # daemon-faithful restructure (Cargo.toml changed + Cargo.lock
+    # skipped) changes approved payloads and needs re-approval.
     {
         "shape_id": "SYN-DEP-1", "stratum": "deps",
         "title": "deps: bump serde_json to 1.0.140",

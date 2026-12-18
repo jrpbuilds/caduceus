@@ -225,8 +225,116 @@ fn seed_prep_files_are_strict_eight_keys_without_leakage() {
         let keys: BTreeSet<&str> = obj.keys().map(String::as_str).collect();
         assert_eq!(keys, allowed, "prep {id} key set");
         assert!(!obj.contains_key("expected"), "labels never ride prep {id}");
+        // Nested key sets (gen-1 W3): PrepBundle and friends carry no
+        // deny_unknown_fields, so unknown-key strictness is pinned here
+        // at every level instead of being left to the loader.
+        let target_keys: BTreeSet<&str> = prep["target"]
+            .as_object()
+            .expect("target")
+            .keys()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(
+            target_keys,
+            [
+                "base_ref",
+                "base_sha",
+                "head_sha",
+                "merge_base",
+                "pull_request",
+                "repository"
+            ]
+            .into_iter()
+            .collect(),
+            "prep {id} target key set"
+        );
+        let repo_keys: BTreeSet<&str> = prep["target"]["repository"]
+            .as_object()
+            .expect("repository")
+            .keys()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(
+            repo_keys,
+            ["owner", "repo"].into_iter().collect(),
+            "prep {id} repository key set"
+        );
         let files = prep["changed_files"].as_array().expect("changed_files");
         assert!(!files.is_empty(), "prep {id} carries a diff");
+        let meta = read_json(&format!("cases/{id}/meta.json"));
+        for file in files {
+            let file_keys: BTreeSet<&str> = file
+                .as_object()
+                .expect("changed file")
+                .keys()
+                .map(String::as_str)
+                .collect();
+            assert_eq!(
+                file_keys,
+                ["added_lines", "diff", "orig_path", "path", "status"]
+                    .into_iter()
+                    .collect(),
+                "prep {id} changed-file key set"
+            );
+            for line in file["added_lines"].as_array().expect("added_lines") {
+                let line_keys: BTreeSet<&str> = line
+                    .as_object()
+                    .expect("added line")
+                    .keys()
+                    .map(String::as_str)
+                    .collect();
+                assert_eq!(
+                    line_keys,
+                    ["line", "text"].into_iter().collect(),
+                    "prep {id} added-line key set"
+                );
+            }
+            // Known modelling deviation (gen-1 W1, recorded in the
+            // generator): deps fixtures carry Cargo.lock in
+            // changed_files so the label-binding pins have diff bytes
+            // to bind, while the live builder routes lockfiles to
+            // skipped_files. Pin both facts so the deviation stays
+            // explicit and confined to the deps shapes.
+            if file["path"].as_str() == Some("Cargo.lock") {
+                assert_eq!(
+                    caduceus::review::engine::prep::classify_path_skip("Cargo.lock"),
+                    Some(caduceus::review::engine::prep::SkipReason::Lockfile),
+                    "daemon routes lockfiles to skipped_files"
+                );
+                assert!(
+                    matches!(meta["shape_id"].as_str(), Some("SYN-DEP-1" | "SYN-DEP-3")),
+                    "lockfile modelling confined to deps fixtures {id}"
+                );
+            }
+        }
+        for skipped in prep["skipped_files"].as_array().expect("skipped_files") {
+            let skipped_keys: BTreeSet<&str> = skipped
+                .as_object()
+                .expect("skipped file")
+                .keys()
+                .map(String::as_str)
+                .collect();
+            assert_eq!(
+                skipped_keys,
+                ["bytes", "path", "reason"].into_iter().collect(),
+                "prep {id} skipped-file key set"
+            );
+        }
+        for prior in prep["prior_findings"].as_array().expect("prior_findings") {
+            let prior_keys: BTreeSet<&str> = prior
+                .as_object()
+                .expect("prior finding")
+                .keys()
+                .map(String::as_str)
+                .collect();
+            assert_eq!(
+                prior_keys,
+                ["category", "id", "line", "path", "severity", "title"]
+                    .into_iter()
+                    .collect(),
+                "prep {id} prior-finding key set"
+            );
+        }
         assert!(!prep["pr_title"].as_str().expect("title").is_empty());
     }
 }
@@ -336,6 +444,7 @@ fn seed_synthetic_no_hint_leak_size_bounds_and_fork_honesty() {
         "intentionally",
     ];
     let mut fork_cases = 0usize;
+    let mut demo_cases: Vec<String> = Vec::new();
     for case in cases_index() {
         let id = case["case_id"].as_str().expect("case_id");
         let prep = read_json(&format!("cases/{id}/prep.json"));
@@ -357,19 +466,37 @@ fn seed_synthetic_no_hint_leak_size_bounds_and_fork_honesty() {
             added += file["added_lines"].as_array().expect("added_lines").len();
             blob.push_str(&file["diff"].as_str().expect("diff").to_lowercase());
         }
+        blob.push_str(
+            &prep["discussion"]
+                .as_str()
+                .expect("discussion")
+                .to_lowercase(),
+        );
+        blob.push_str(&prep["skipped_files"].to_string().to_lowercase());
+        blob.push_str(&prep["prior_findings"].to_string().to_lowercase());
         assert!(added <= 150, "SYN-P7 added-lines bound {id}");
         for hint in hints {
             assert!(!blob.contains(hint), "SYN-P2 hint {hint} leaked in {id}");
         }
         // Credential-shaped strings: the single S13 demo value only.
+        // Record every carrier case; the unconditional pins after the
+        // loop assert it exists and is confined to SYN-SEC-1, so a
+        // regeneration dropping it fails here instead of passing silently.
         if blob.contains("example_not_a_secret") {
-            assert_eq!(
-                meta["shape_id"], "SYN-SEC-1",
-                "demo value confined to SEC-1"
-            );
+            demo_cases.push(id.to_string());
         }
     }
     assert_eq!(fork_cases, 1, "exactly one tagged synthetic-fork case");
+    assert_eq!(
+        demo_cases.len(),
+        1,
+        "demo value present in exactly one case"
+    );
+    let demo_meta = read_json(&format!("cases/{}/meta.json", demo_cases[0]));
+    assert_eq!(
+        demo_meta["shape_id"], "SYN-SEC-1",
+        "demo value confined to SEC-1"
+    );
 }
 
 #[test]
@@ -394,7 +521,7 @@ fn seed_denylist_and_synthetic_specs_recorded() {
 
 #[test]
 fn seed_prep_bundles_load_and_payload_bytes_bind_labels() {
-    use caduceus::review::engine::prep::PrepBundle;
+    use caduceus::review::engine::prep::{parse_added_lines, PrepBundle};
 
     let meta_all = read_json("corpus-meta.json");
     let specs = meta_all["synthetic_specs"]
@@ -412,10 +539,14 @@ fn seed_prep_bundles_load_and_payload_bytes_bind_labels() {
     for case in cases_index() {
         let id = case["case_id"].as_str().expect("case_id");
         let prep = read_json(&format!("cases/{id}/prep.json"));
-        // Strict-loader acceptance: every payload deserializes into the
-        // live PrepBundle shape (deny_unknown_fields, RepositoryId).
+        // Loader acceptance: every payload deserializes into the live
+        // PrepBundle shape. PrepBundle itself carries no
+        // deny_unknown_fields (unknown keys are ignored there); the
+        // key-set contract is pinned by the eight-key + nested-key
+        // assertions in seed_prep_files_are_strict_eight_keys_without_leakage
+        // (ReviewTarget/RepositoryId do deny unknown fields).
         let bundle: PrepBundle =
-            serde_json::from_value(prep.clone()).expect("strict loader accepts prep");
+            serde_json::from_value(prep.clone()).expect("live loader accepts prep");
         assert_eq!(bundle.target.repository.owner, "synthetic-golden-seed");
         assert_eq!(bundle.target.repository.repo, "seed-corpus");
         let changed = prep["changed_files"].as_array().expect("changed_files");
@@ -462,18 +593,33 @@ fn seed_prep_bundles_load_and_payload_bytes_bind_labels() {
                 .iter()
                 .find(|f| f["path"].as_str() == Some(path))
                 .unwrap_or_else(|| panic!("finding path {path} in prep {id}"));
-            let added: BTreeSet<u64> = file["added_lines"]
+            let diff = file["diff"].as_str().expect("diff");
+            let reparsed = parse_added_lines(diff);
+            let stored: Vec<(u64, &str)> = file["added_lines"]
                 .as_array()
                 .expect("added_lines")
                 .iter()
-                .map(|a| a["line"].as_u64().expect("added line"))
+                .map(|a| {
+                    (
+                        a["line"].as_u64().expect("added line"),
+                        a["text"].as_str().expect("added text"),
+                    )
+                })
                 .collect();
+            let reparsed_pairs: Vec<(u64, &str)> = reparsed
+                .iter()
+                .map(|a| (u64::from(a.line), a.text.as_str()))
+                .collect();
+            assert_eq!(
+                stored, reparsed_pairs,
+                "stored added_lines equal live-parser reparse {id} {path}"
+            );
+            let added: BTreeSet<u64> = reparsed_pairs.iter().map(|(l, _)| *l).collect();
             assert!(
                 added.contains(&line),
                 "finding line {line} is an added line in {id} {path}"
             );
             if let Some(symbol) = finding["symbol"].as_str() {
-                let diff = file["diff"].as_str().expect("diff");
                 let post = diff
                     .lines()
                     .filter(|l| (l.starts_with('+') && !l.starts_with("+++")) || l.starts_with(' '))
