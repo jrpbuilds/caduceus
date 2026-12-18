@@ -24,7 +24,7 @@ use crate::readiness::{ReadinessReport, ReadinessVerdict};
 use crate::state::meta::{MetaStore, StateMeta, TickOutcome};
 use crate::state::queue::{Phase, QueueState, StateStore};
 use crate::state::review::{parse_review_queue_state, ReviewPhase, REVIEW_QUEUE_FILENAME};
-use crate::worker::supervisor::{read_heartbeat_record, Heartbeat};
+use crate::worker::supervisor::read_heartbeat_record;
 
 /// Distinct diagnostic the reporter can surface. The CLI
 /// surfaces a missing state directory as a friendly hint to
@@ -187,7 +187,10 @@ const MAX_RECENT_ERRORS: usize = 10;
 /// Staleness threshold for live workers. A heartbeat
 /// older than this is reported as `stale` rather than
 /// `fresh`. The contract pins the value at 90 seconds.
-const HEARTBEAT_STALE_SECONDS: i64 = 90;
+/// Published so tests pin the fresh/stale boundary
+/// against this const instead of duplicating the
+/// threshold literal (#623 item 2).
+pub const HEARTBEAT_STALE_SECONDS: i64 = 90;
 
 /// Build a [`StatusReport`] for `state_dir` without
 /// consuming the lock. The reporter is read-only and
@@ -267,51 +270,37 @@ pub fn build_report(
         }
     };
 
-    // 3. Phase counts (including `Previewed`).
-    let mut phases = empty_phases();
-    for entry in queue.entries.values() {
-        let key = phase_label(entry.phase).to_string();
-        *phases.entry(key).or_insert(0) += 1;
-    }
+    // 3. Shared assembly core. Phase counts (including
+    //    `Previewed`), the FIFO eligible head, recent
+    //    errors, blocked issues, and the metadata fields
+    //    are derived from the snapshots alone — the same
+    //    core the synthetic-snapshot seam
+    //    (`build_report_from_state`) runs. Disk-derived
+    //    fields overwrite the core's defaults below.
+    let meta_snapshot = meta.snapshot();
+    let mut report = build_report_from_state(state_dir, &meta_snapshot, &queue);
 
-    // 4. FIFO eligible head. The first `Queued` entry
-    //    whose `next_attempt_at` is in the past (or
-    //    unset) is the next head; if every queued entry
-    //    is backed off, surface the earliest eligibility.
-    let (next_head, next_head_earliest) = compute_next_head(&queue, Utc::now());
-
-    // 5. Recent errors. The queue entries' `last_error` plus
-    //    the metadata's `last_error` plus the metadata
-    //    diagnostics, capped at 10.
-    let recent_errors = collect_recent_errors(&queue, &meta.snapshot());
-
-    // 5b. Dedicated blocked-issues surface — only queue
-    //     entries in `NeedsAttention` with typed block
-    //     metadata contribute. The section is omitted from
-    //     the human render when empty; the JSON field is
-    //     always present (additive over 7.5.0).
-    let blocked_issues = collect_blocked_issues(&queue);
-
-    // 6. Live workers from heartbeats. The reporter
+    // 4. Live workers from heartbeats. The reporter
     //    filters for `*.heartbeat` regular files whose
     //    mtime is within the staleness window. The
     //    `read_heartbeat_record` helper parses the
     //    supervisor's versioned envelope.
-    let live_workers = collect_live_workers(state_dir);
+    report.live_workers = collect_live_workers(state_dir);
 
-    // 6b. Review-queue phase counts. Best-effort: a missing
+    // 5. Review-queue phase counts. Best-effort: a missing
     //     or empty store zero-fills; a corrupt store leaves
     //     zeros and records a diagnostic note so issue-queue
     //     status still succeeds (exit codes stay on meta/queue).
     let mut diagnostics = Vec::new();
-    let review_phases = collect_review_phases(state_dir, state_backend, &mut diagnostics);
+    report.review_phases = collect_review_phases(state_dir, state_backend, &mut diagnostics);
+    report.diagnostics = diagnostics;
 
-    // 7. The metadata reports `state_corrupt` if the
+    // 6. The metadata reports `state_corrupt` if the
     //    marker file is present. The CLI refuses to tick
     //    in that mode.
-    let state_corrupt = meta.is_corrupt();
+    report.state_corrupt = meta.is_corrupt();
 
-    // 8. Readiness diagnostics: check bridge existence
+    // 7. Readiness diagnostics: check bridge existence
     //    and provider status.
     let mut readiness = BTreeMap::new();
     let bridge_path = state_dir
@@ -328,29 +317,8 @@ pub fn build_report(
         }
     }
     readiness.insert("provider".to_string(), "not-applicable".to_string());
+    report.readiness = Some(readiness);
 
-    let report = StatusReport {
-        version: STATUS_SCHEMA_VERSION.to_string(),
-        state_dir: state_dir.to_path_buf(),
-        last_tick_started: meta.snapshot().last_tick_started,
-        last_tick_finished: meta.snapshot().last_tick_finished,
-        last_outcome: meta.snapshot().last_outcome,
-        last_http_status: meta.snapshot().last_http_status,
-        next_allowed_poll_at: meta.snapshot().next_allowed_poll_at,
-        phases,
-        review_phases,
-        next_head,
-        next_head_earliest_eligibility: next_head_earliest,
-        recent_errors,
-        blocked_issues,
-        rate_limit: meta.snapshot().rate_limit,
-        live_workers,
-        diagnostics,
-        state_corrupt,
-        readiness: Some(readiness),
-        pool_state: None,
-        doctor: read_doctor_status(state_dir),
-    };
     Ok((report, None))
 }
 
@@ -675,8 +643,9 @@ fn collect_live_workers(state_dir: &Path) -> Vec<LiveWorker> {
         let Some(record) = read_heartbeat_record(&path) else {
             continue;
         };
-        // The contract pins the staleness window at 90s
-        // regardless of mtime. The reporter uses
+        // The contract pins the staleness window at
+        // `HEARTBEAT_STALE_SECONDS` regardless of mtime.
+        // The reporter uses
         // saturating elapsed-time arithmetic so a future
         // heartbeat (record.updated_at > now) is
         // surfaced as `fresh` with `age = 0`.
@@ -1238,10 +1207,15 @@ pub fn report(
 }
 
 /// Build a [`StatusReport`] directly from a [`StateMeta`]
-/// snapshot and a [`QueueState`] snapshot. Used by the
-/// integration tests that already have both in scope and
-/// don't want to round-trip through the on-disk format.
-#[allow(dead_code)]
+/// snapshot and a [`QueueState`] snapshot. This is the
+/// shared assembly core: the production disk path
+/// (`build_report`) runs it over the loaded snapshots and
+/// then overwrites the disk-derived fields (live workers,
+/// review phases, readiness, `state_corrupt`), while the
+/// integration tests call it directly with synthetic
+/// snapshots they already have in scope (#623 item 1,
+/// option (a)). Fields the core cannot derive from the
+/// snapshots keep synthetic defaults here.
 pub fn build_report_from_state(
     state_dir: &Path,
     meta: &StateMeta,
@@ -1276,28 +1250,5 @@ pub fn build_report_from_state(
         readiness: None,
         pool_state: None,
         doctor: read_doctor_status(state_dir),
-    }
-}
-
-/// Build a [`LiveWorker`] from a [`Heartbeat`] and the
-/// `now` time. Used by tests that drive the heartbeat
-/// path without touching the on-disk file.
-#[allow(dead_code)]
-pub fn live_worker_from_heartbeat(record: &Heartbeat, now: DateTime<Utc>) -> LiveWorker {
-    let elapsed = now.signed_duration_since(record.updated_at);
-    let age_seconds = elapsed.num_seconds().max(0);
-    let freshness = if age_seconds <= HEARTBEAT_STALE_SECONDS {
-        "fresh".to_string()
-    } else {
-        "stale".to_string()
-    };
-    LiveWorker {
-        run_id: record.run_id.clone(),
-        issue: record.target.clone(),
-        pid: record.pid,
-        started_at: record.started_at,
-        updated_at: record.updated_at,
-        transcript_path: record.transcript_path.clone(),
-        freshness,
     }
 }

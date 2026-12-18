@@ -31,8 +31,8 @@ use caduceus::queue::{
 };
 use caduceus::readiness::{assemble_report, CheckId, CheckResult, CheckStatus};
 use caduceus::status::{
-    build_report, build_report_from_state, live_worker_from_heartbeat, render_human, render_json,
-    report, StatusDiagnostic, HEARTBEAT_STALE_SECONDS, STATUS_SCHEMA_VERSION,
+    build_report, build_report_from_state, render_human, render_json, report, LiveWorker,
+    StatusDiagnostic, HEARTBEAT_STALE_SECONDS, STATUS_SCHEMA_VERSION,
 };
 use caduceus::worker_supervisor::{write_heartbeat_record, Heartbeat, HEARTBEAT_FILE_VERSION};
 use chrono::{DateTime, Utc};
@@ -54,6 +54,35 @@ fn sample_heartbeat(run_id: &str, target: &str, now: DateTime<Utc>) -> Heartbeat
         updated_at: now,
         target: target.to_string(),
         transcript_path: PathBuf::from(format!("/tmp/runs/{run_id}.log")),
+    }
+}
+
+/// Build a [`LiveWorker`] from a [`Heartbeat`] and the
+/// `now` time, for tests that drive the heartbeat path
+/// without touching the on-disk file. Test-local mirror
+/// of the production construction in
+/// `collect_live_workers` (`src/daemon/status.rs`); the
+/// staleness threshold comes from the published
+/// [`HEARTBEAT_STALE_SECONDS`] const so the fresh/stale
+/// boundary cannot drift (#623 item 2). Moved from
+/// `src/daemon/status.rs`, where it carried an
+/// `allow(dead_code)` for its test-only use.
+fn live_worker_from_heartbeat(record: &Heartbeat, now: DateTime<Utc>) -> LiveWorker {
+    let elapsed = now.signed_duration_since(record.updated_at);
+    let age_seconds = elapsed.num_seconds().max(0);
+    let freshness = if age_seconds <= HEARTBEAT_STALE_SECONDS {
+        "fresh".to_string()
+    } else {
+        "stale".to_string()
+    };
+    LiveWorker {
+        run_id: record.run_id.clone(),
+        issue: record.target.clone(),
+        pid: record.pid,
+        started_at: record.started_at,
+        updated_at: record.updated_at,
+        transcript_path: record.transcript_path.clone(),
+        freshness,
     }
 }
 
@@ -426,15 +455,16 @@ fn stale_heartbeat_surfaces_with_stale_marker() {
     std::fs::create_dir_all(&cfg.state_dir).expect("state dir");
     let runs_dir = cfg.state_dir.join("runs");
     std::fs::create_dir_all(&runs_dir).expect("runs dir");
-    // A heartbeat written 120 seconds ago is stale per
-    // the 90s contract window.
+    // A heartbeat older than the published staleness
+    // window is stale.
     let now = Utc::now();
+    let stale_age = chrono::Duration::seconds(HEARTBEAT_STALE_SECONDS + 30);
     let record = Heartbeat {
         version: HEARTBEAT_FILE_VERSION,
         run_id: "RUN-STALE".to_string(),
         pid: std::process::id(),
-        started_at: now - chrono::Duration::seconds(120),
-        updated_at: now - chrono::Duration::seconds(120),
+        started_at: now - stale_age,
+        updated_at: now - stale_age,
         target: "owner/repo#1".to_string(),
         transcript_path: PathBuf::from("/tmp/runs/RUN-STALE.log"),
     };
