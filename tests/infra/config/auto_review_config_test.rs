@@ -573,14 +573,14 @@ fn load_usd(
     );
     std::fs::write(&path, body).expect("write config");
     let env = caduceus::infra::config::RawEnv {
-        caduceus_config: Some(path.to_string_lossy().to_string()),
         caduceus_llm_model: finder.map(str::to_string),
         caduceus_llm_model_verifier: verifier.map(str::to_string),
         ..Default::default()
     };
-    let result = Config::load_with_context(&env);
-    std::mem::forget(dir);
-    result
+    // `load_from_captured`: explicit file + captured env, and —
+    // unlike the canonical chain — no `gh auth token` resolution,
+    // so the pin is hermetic in CI as well as locally.
+    Config::load_from_captured(&path, &env)
 }
 
 const FINDER_RATES: &str = "  usd_rates:\n    \
