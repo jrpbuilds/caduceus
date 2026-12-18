@@ -113,9 +113,9 @@ fn seed_cases_bytes_match_file_and_golden_hash() {
     );
     assert_eq!(
         sha256_hex(&on_disk),
-        "18885ba1a2804d4ff3ad3d09e98e0e0640b320a2e997cf10fd8a47656891fb22"
+        "c42e06dd400acdd2b826c40a142d419c1865d66f1df0cecb3c5e70582c0aec23"
     );
-    assert_eq!(&sha256_hex(&on_disk)[..8], "18885ba1");
+    assert_eq!(&sha256_hex(&on_disk)[..8], "c42e06dd");
 }
 
 #[test]
@@ -261,7 +261,6 @@ fn seed_prep_files_are_strict_eight_keys_without_leakage() {
         );
         let files = prep["changed_files"].as_array().expect("changed_files");
         assert!(!files.is_empty(), "prep {id} carries a diff");
-        let meta = read_json(&format!("cases/{id}/meta.json"));
         for file in files {
             let file_keys: BTreeSet<&str> = file
                 .as_object()
@@ -289,23 +288,16 @@ fn seed_prep_files_are_strict_eight_keys_without_leakage() {
                     "prep {id} added-line key set"
                 );
             }
-            // Known modelling deviation (gen-1 W1, recorded in the
-            // generator): deps fixtures carry Cargo.lock in
-            // changed_files so the label-binding pins have diff bytes
-            // to bind, while the live builder routes lockfiles to
-            // skipped_files. Pin both facts so the deviation stays
-            // explicit and confined to the deps shapes.
-            if file["path"].as_str() == Some("Cargo.lock") {
-                assert_eq!(
-                    caduceus::review::engine::prep::classify_path_skip("Cargo.lock"),
-                    Some(caduceus::review::engine::prep::SkipReason::Lockfile),
-                    "daemon routes lockfiles to skipped_files"
-                );
-                assert!(
-                    matches!(meta["shape_id"].as_str(), Some("SYN-DEP-1" | "SYN-DEP-3")),
-                    "lockfile modelling confined to deps fixtures {id}"
-                );
-            }
+            // Partition fidelity (gen-1 W1 option a): a changed path
+            // must be one the live builder would include (no skip
+            // classification) — lockfiles and friends belong in
+            // skipped_files, asserted in the loop below.
+            let changed_path = file["path"].as_str().expect("changed path");
+            assert_eq!(
+                caduceus::review::engine::prep::classify_path_skip(changed_path),
+                None,
+                "changed path {changed_path} in {id} must not be builder-skipped"
+            );
         }
         for skipped in prep["skipped_files"].as_array().expect("skipped_files") {
             let skipped_keys: BTreeSet<&str> = skipped
@@ -318,6 +310,21 @@ fn seed_prep_files_are_strict_eight_keys_without_leakage() {
                 skipped_keys,
                 ["bytes", "path", "reason"].into_iter().collect(),
                 "prep {id} skipped-file key set"
+            );
+            let skipped_path = skipped["path"].as_str().expect("skipped path");
+            let live_reason = caduceus::review::engine::prep::classify_path_skip(skipped_path)
+                .unwrap_or_else(|| {
+                    panic!("skipped path {skipped_path} in {id} is not builder-classified")
+                });
+            assert_eq!(
+                skipped["reason"].as_str(),
+                Some(live_reason.as_str()),
+                "skipped reason for {skipped_path} in {id} matches live classification"
+            );
+            assert_eq!(
+                skipped["bytes"].as_u64(),
+                Some(0),
+                "path-classified skips carry bytes 0 in {id}"
             );
         }
         for prior in prep["prior_findings"].as_array().expect("prior_findings") {

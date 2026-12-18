@@ -244,25 +244,25 @@ SPECS = [
         "expected_no_findings": False,
     },
     # --- deps (SYN-DEP-1, SYN-DEP-2 + one quiet variant) ---
-    # Modelling deviation (recorded, gen-1 W1): the live prep builder
-    # routes Cargo.lock to skipped_files (classify_path_skip ->
-    # SkipReason::Lockfile) and never loads its diff. The DEP-1/3
-    # fixtures below carry the lockfile diff in changed_files so the
-    # label-binding pins have payload bytes to bind. Pinned explicitly
-    # in seed_prep_files_are_strict_eight_keys_without_leakage; a
-    # daemon-faithful restructure (Cargo.toml changed + Cargo.lock
-    # skipped) changes approved payloads and needs re-approval.
+    # Daemon-faithful lockfile modelling (gen-1 W1 option a): the live
+    # prep builder routes Cargo.lock to skipped_files
+    # (classify_path_skip -> SkipReason::Lockfile, bytes 0; the diff is
+    # never loaded) and carries the manifest bump in changed_files.
+    # DEP-1/3 model exactly that partition; the corpus-wide fidelity
+    # pin in eval_seed_corpus_test.rs asserts every fixture path
+    # against classify_path_skip so this class cannot recur silently.
     {
         "shape_id": "SYN-DEP-1", "stratum": "deps",
         "title": "deps: bump serde_json to 1.0.140",
         "body": "Minor dependency bump; no API changes in this release.",
-        "files": [("Cargo.lock", "M", diff_text("Cargo.lock", [
+        "files": [("Cargo.toml", "M", diff_text("Cargo.toml", [
             "@@ -14,3 +14,3 @@",
-            " name = \"serde_json\"",
-            "-version = \"1.0.139\"",
-            "+version = \"1.0.140\"",
-            " dependencies = [",
+            " [dependencies]",
+            "-serde_json = \"1.0.139\"",
+            "+serde_json = \"1.0.140\"",
+            " serde = \"1\"",
         ]))],
+        "skipped_files": [("Cargo.lock", "lockfile")],
         "findings": [],
         "expected_no_findings": True,
     },
@@ -293,13 +293,14 @@ SPECS = [
         "shape_id": "SYN-DEP-3", "stratum": "deps",
         "title": "deps: bump walkdir to 3.1",
         "body": "Patch dependency bump with no call-site changes.",
-        "files": [("Cargo.lock", "M", diff_text("Cargo.lock", [
+        "files": [("Cargo.toml", "M", diff_text("Cargo.toml", [
             "@@ -20,3 +20,3 @@",
-            " name = \"walkdir\"",
-            "-version = \"3.0\"",
-            "+version = \"3.1\"",
-            " dependencies = [",
+            " [dependencies]",
+            "-walkdir = \"3.0\"",
+            "+walkdir = \"3.1\"",
+            " regex = \"1\"",
         ]))],
+        "skipped_files": [("Cargo.lock", "lockfile")],
         "findings": [],
         "expected_no_findings": True,
     },
@@ -597,7 +598,10 @@ def build():
             "pr_body": spec["body"],
             "discussion": "",
             "changed_files": changed_files,
-            "skipped_files": [],
+            "skipped_files": [
+                {"path": p, "reason": r, "bytes": 0}
+                for p, r in spec.get("skipped_files", [])
+            ],
             "prior_findings": [],
         }
         expected = {
