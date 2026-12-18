@@ -1514,14 +1514,19 @@ async fn operator_instruction_lands_in_trusted_zone_before_schema() {
     let client = laned_fake(vec![], vec![], vec![], vec![]);
     let mut inp = inputs(&h.cfg);
     inp.instruction = Some("Always check the ``` fences first".to_string());
+    // Pin the #614 retention call for the current finder slug:
+    // deepseek-flash-latest lists "none" among its supported
+    // reasoning efforts, so strict emission keeps sending it.
+    inp.model = "deepseek-flash-latest".to_string();
     let _ = run_engine(&client, &prep, &h.tools, &inp)
         .await
         .expect("engine run");
     let requests = client.requests.lock().expect("lock");
+    assert_eq!(requests[0].model, "deepseek-flash-latest");
     assert_eq!(
         requests[0].reasoning_effort,
         Some(caduceus::llm::types::ReasoningEffort::None),
-        "strict emission sends reasoning_effort none"
+        "strict emission sends reasoning_effort none for deepseek-flash-latest"
     );
     let system = requests[0]
         .messages

@@ -105,6 +105,17 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/).
   suppressions in `src/`; the crate is `publish = false`, so no
   downstream consumer is affected — recorded because the bounded
   re-export list in `src/lib.rs` changed.
+- **Recommended finder model is now `deepseek-flash-latest`.** The
+  shadow-replay harness default finder slug switches from
+  `deepseek-v4.1-flash-1214-uncensored` (whose `:free` promo ends
+  2026-12-19 01:00 GMT and which carries no Pro discount) to
+  `deepseek-flash-latest` (Pro plan-free, 1.05M context, tool
+  calling, `zdr_all_rungs`). The engine still has no silent model
+  default (R04): operators set `CADUCEUS_LLM_MODEL` accordingly;
+  pinned `deepseek-v4.1-flash-1214` remains the runner-up. Finder
+  strict emission keeps `reasoning_effort=none` (#614), which the
+  new slug's catalogue entry lists as a supported effort. The
+  verifier (`claude-haiku-5.5`) is unchanged.
 
 ### Fixed
 

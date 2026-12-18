@@ -251,7 +251,12 @@ needs no sandbox section. An unknown value fails the config load. A present
 `CADUCEUS_LLM_MODEL` / `CADUCEUS_LLM_MODEL_VERIFIER` value is shape-checked
 at load: interior whitespace or control characters (values are trimmed
 first), or a length over 256 characters, fail the load (unset/blank
-remains legal at load and is enforced at engine entry).
+remains legal at load and is enforced at engine entry). The recommended
+finder value on Experiential credits is `deepseek-flash-latest` (Pro
+plan-free; pinned `deepseek-v4.1-flash-1214` is the runner-up if alias
+drift is unacceptable during calibration) — operator-set env, not a code
+default (R04). The verifier value (`claude-haiku-5.5` where configured)
+is unchanged.
 
 `auto_review.publication_mode` (`update` (default) | `new_comment`) selects the
 re-review publication policy:
