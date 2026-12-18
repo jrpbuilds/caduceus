@@ -79,6 +79,17 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/).
 
 ### Changed
 
+- **Finder loop budgets derive from diff-size buckets
+  (B0-B3).** Reviewable files and churn (added+deleted
+  lines, now counted in prep) select the bucket at launch
+  (B0 ≤5 files/≤250 churn, B1 ≤15/≤1500, B2 ≤60/≤6000, else
+  B3), replacing the file-count SMALL/MEDIUM/LARGE tiers.
+  Rounds (40/56/72/96) and token walls (1.3M/1.8M/2.6M/
+  3.4M per lane) land together from the capture derivation
+  (p95 31.1k tokens/round); the verifier/gate threshold
+  reads the same bucket token wall. Bucket edges are
+  percentile-anchored and not yet calibrated from capture
+  F/C distributions (admission logging pending).
 - **`caduceus run --loop` loops ticks in-process (opt-in).** The
   default remains a single tick per invocation (cron contract
   unchanged). With `--loop`, tick iterations retain one dispatch
