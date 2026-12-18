@@ -30,6 +30,8 @@ use std::io::{self, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use chrono::Utc;
+
 use crate::infra::config::{DEFAULT_LOG_KEEP_FILES, DEFAULT_LOG_MAX_BYTES};
 
 use tracing_appender::non_blocking::WorkerGuard;
@@ -76,9 +78,16 @@ const ROTATION_RETRY_WRITES: u64 = 1024;
 /// `log_path` on purpose.
 ///
 /// A failed rotation does not drop later records. The writer notes
-/// the error once on stderr per failure episode, keeps appending to
-/// the file it has open, and retries rotation after a bounded
-/// number of further writes.
+/// the error once on stderr per failure episode and queues a
+/// structured `WARN` line for the log itself (#470), keeps
+/// appending to the file it has open, and retries rotation after a
+/// bounded number of further writes.
+///
+/// Rotation only fires at record boundaries: while a partial
+/// `write` is in flight (the non-blocking worker's `write_all` loop
+/// has not yet consumed the record), the rotation check is
+/// suppressed so a record can never split across the
+/// live/archive boundary (#474).
 
 #[derive(Debug)]
 pub struct SizeRotatingWriter {
@@ -95,6 +104,16 @@ pub struct SizeRotatingWriter {
     rotation_announced: bool,
     /// Writes since the last failed rotation attempt; gates retries.
     writes_since_retry: u64,
+    /// True while a `write_all` caller is mid-record: the last
+    /// `write` returned fewer bytes than it was given, so the
+    /// remainder is still coming. Rotation (and rotation retry)
+    /// is suppressed in this state (#474).
+    partial_in_flight: bool,
+    /// Rotation-failure WARN queued by `disable_rotation` (the
+    /// error text); flushed into the log by `write` once the
+    /// in-flight record completes (#470). Emitting a tracing
+    /// event from inside `write` would re-enter this writer.
+    pending_rotation_warn: Option<String>,
 }
 
 impl SizeRotatingWriter {
@@ -116,6 +135,8 @@ impl SizeRotatingWriter {
             rotation_broken: false,
             rotation_announced: false,
             writes_since_retry: 0,
+            partial_in_flight: false,
+            pending_rotation_warn: None,
         })
     }
 
@@ -134,9 +155,40 @@ impl SizeRotatingWriter {
                 self.path.display()
             );
             self.rotation_announced = true;
+            // Queue the in-log structured WARN (#470 AC1). It is
+            // flushed by `write` after the in-flight record
+            // completes — never mid-record, and never via a
+            // tracing event emitted from inside this writer.
+            self.pending_rotation_warn = Some(err.to_string());
         }
         self.rotation_broken = true;
         self.writes_since_retry = 0;
+    }
+
+    /// Write the queued rotation-failure WARN as one JSON line
+    /// directly to the log file, mirroring the fmt layer's shape
+    /// (`timestamp` / `level` / `fields` / `target`). Best-effort:
+    /// rotation is already failing, so a failed WARN write only
+    /// loses the in-log signal, never records.
+    fn flush_pending_rotation_warn(&mut self) {
+        let Some(err) = self.pending_rotation_warn.take() else {
+            return;
+        };
+        let value = serde_json::json!({
+            "timestamp": Utc::now().format("%Y-%m-%dT%H:%M:%S%.6fZ").to_string(),
+            "level": "WARN",
+            "fields": {
+                "message": "processor log rotation failed; appending unbounded until a retry succeeds",
+                "event": "log_rotation_failed",
+                "error": redact(&err),
+                "path": self.path.display().to_string(),
+            },
+            "target": "caduceus::logging",
+        });
+        let line = format!("{value}\n");
+        if self.file.write_all(line.as_bytes()).is_ok() {
+            self.len = self.len.saturating_add(line.len() as u64);
+        }
     }
 
     /// If another process renamed the live file out from under this
@@ -231,10 +283,17 @@ impl SizeRotatingWriter {
 
 impl Write for SizeRotatingWriter {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        if self.rotation_enabled() {
+        // Suppress the resync reopen as well as rotation while a
+        // partial write is in flight: if another process rotated
+        // the live file mid-record, resyncing here would reopen
+        // the fresh live path and land this record's tail there
+        // while its head sits in the archive (#474). The
+        // remainder finishes in the current handle; resync defers
+        // to the next record boundary.
+        if !self.partial_in_flight && self.rotation_enabled() {
             self.resync_live_file();
         }
-        if self.rotation_configured() && self.len >= self.max_bytes {
+        if !self.partial_in_flight && self.rotation_configured() && self.len >= self.max_bytes {
             if self.rotation_broken {
                 self.writes_since_retry = self.writes_since_retry.saturating_add(1);
                 if self.writes_since_retry >= ROTATION_RETRY_WRITES {
@@ -247,6 +306,10 @@ impl Write for SizeRotatingWriter {
         }
         let n = self.file.write(buf)?;
         self.len = self.len.saturating_add(n as u64);
+        self.partial_in_flight = n < buf.len();
+        if !self.partial_in_flight {
+            self.flush_pending_rotation_warn();
+        }
         Ok(n)
     }
 

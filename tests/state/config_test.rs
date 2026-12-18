@@ -8,7 +8,7 @@ use caduceus::config::{
     expand_leading_tilde, is_valid_repo_slug, Config, LoadContext, RawConfig, RawEnv,
     DEFAULT_API_BASE, DEFAULT_LOG_KEEP_FILES, DEFAULT_LOG_MAX_BYTES,
     DEFAULT_MAX_REVIEWS_PER_TICK_MULTIPLIER, DEFAULT_TICKET_LABEL_CODE, DEFAULT_WORKER_PARALLELISM,
-    MAX_LOG_KEEP_FILES,
+    MAX_LOG_KEEP_FILES, MIN_LOG_MAX_BYTES,
 };
 #[path = "../fixtures/mod.rs"]
 mod fixtures;
@@ -165,6 +165,49 @@ fn log_keep_files_above_cap_is_rejected() {
     let err = Config::from_raw(raw, &ctx(&root)).expect_err("over-cap keep count");
     let msg = format!("{err:?}");
     assert!(msg.contains("log_keep_files"), "got: {msg}");
+}
+
+#[test]
+fn log_max_bytes_below_floor_is_rejected() {
+    // #472: a tiny positive log_max_bytes (e.g. 1) would make
+    // nearly every record pay a rotation attempt on the writer
+    // thread. 0 < value < MIN_LOG_MAX_BYTES is rejected at load;
+    // 0 remains the documented disable.
+    let yaml = format!(
+        "log_max_bytes: {}\n\
+         worker_command: [\"python3\", \"/path/to/bridge.py\"]\n\
+         reduced_containment_acknowledged: true\n",
+        MIN_LOG_MAX_BYTES - 1
+    );
+    let raw: RawConfig = serde_yaml::from_str(&yaml).expect("yaml parses");
+    let root = tempdir("log-max-below-floor");
+    let err = Config::from_raw(raw, &ctx(&root)).expect_err("below-floor log_max_bytes");
+    let msg = format!("{err:?}");
+    assert!(msg.contains("log_max_bytes"), "got: {msg}");
+}
+
+#[test]
+fn log_max_bytes_at_floor_is_accepted() {
+    let yaml = format!(
+        "log_max_bytes: {MIN_LOG_MAX_BYTES}\n\
+         worker_command: [\"python3\", \"/path/to/bridge.py\"]\n\
+         reduced_containment_acknowledged: true\n"
+    );
+    let raw: RawConfig = serde_yaml::from_str(&yaml).expect("yaml parses");
+    let root = tempdir("log-max-at-floor");
+    let cfg = Config::from_raw(raw, &ctx(&root)).expect("floor value is valid");
+    assert_eq!(cfg.log_max_bytes, MIN_LOG_MAX_BYTES);
+}
+
+#[test]
+fn log_max_bytes_zero_still_disables_rotation() {
+    let yaml = "log_max_bytes: 0\n\
+        worker_command: [\"python3\", \"/path/to/bridge.py\"]\n\
+        reduced_containment_acknowledged: true\n";
+    let raw: RawConfig = serde_yaml::from_str(yaml).expect("yaml parses");
+    let root = tempdir("log-max-zero");
+    let cfg = Config::from_raw(raw, &ctx(&root)).expect("0 disables rotation");
+    assert_eq!(cfg.log_max_bytes, 0);
 }
 
 // List replacement semantics

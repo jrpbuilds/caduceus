@@ -183,7 +183,7 @@ Resolution: `$CADUCEUS_CONFIG` → `$HERMES_HOME/config.yaml` `caduceus:` →
 | `auto_review` | opt-in PR review block |
 | `dry_run` | preview without GitHub side effects |
 | `state_backend` | `json` (default) or `sqlite` |
-| `log_max_bytes` | rotate `processor.log` at this size; default `10485760`; `0` = unbounded |
+| `log_max_bytes` | rotate `processor.log` at this size; default `10485760`; `0` = unbounded; positive values below `4096` are rejected at config load |
 | `log_keep_files` | rotated archives to keep (`processor.log.1` …); default `5`; max `1024`; `0` = unbounded |
 
 `sandbox.network`: `none` (loopback) or `unrestricted` (engine bridge —

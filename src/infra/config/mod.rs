@@ -62,6 +62,11 @@ pub const DEFAULT_LOG_KEEP_FILES: u32 = 5;
 /// Highest `log_keep_files` accepted. Each rotation renames one file
 /// per kept archive; a larger value would stall the log writer.
 pub const MAX_LOG_KEEP_FILES: u32 = 1024;
+/// Lowest positive `log_max_bytes` accepted. A smaller positive
+/// value would make nearly every record pay a rotation attempt
+/// (stat + archive shift + reopen) on the writer thread; `0`
+/// disables rotation and stays accepted.
+pub const MIN_LOG_MAX_BYTES: u64 = 4096;
 pub const DEFAULT_RUN_RETENTION_DAYS: u64 = 30;
 pub const DEFAULT_STALE_RUN_HOURS: u64 = 1;
 pub const DEFAULT_WORKTREE_GC_OLDER_THAN_DAYS: u64 = 1;
@@ -458,7 +463,8 @@ pub struct Config {
     pub state_backend: String,
     pub log_path: PathBuf,
     /// Rotate the live log after this many bytes. `0` disables
-    /// rotation (current-file unbounded). Default
+    /// rotation (current-file unbounded). Positive values below
+    /// [`MIN_LOG_MAX_BYTES`] are rejected. Default
     /// [`DEFAULT_LOG_MAX_BYTES`].
     pub log_max_bytes: u64,
     /// Number of rotated archives to keep beside the live log.
@@ -1092,6 +1098,11 @@ impl Config {
         if log_keep_files > MAX_LOG_KEEP_FILES {
             errors.push(format!(
                 "log_keep_files must be <= {MAX_LOG_KEEP_FILES} (0 disables rotation), got: {log_keep_files}"
+            ));
+        }
+        if log_max_bytes > 0 && log_max_bytes < MIN_LOG_MAX_BYTES {
+            errors.push(format!(
+                "log_max_bytes must be 0 (disable rotation) or >= {MIN_LOG_MAX_BYTES}, got: {log_max_bytes}"
             ));
         }
 
