@@ -472,6 +472,15 @@ pub enum CaduceusError {
     #[error("LLM API status {status}: {message}")]
     LlmApi { status: u16, message: String },
 
+    /// The model refused the request (refusal content/field, a
+    /// content-filter finish reason, or a refusal-shaped API
+    /// error). `reason` is bounded and secret-scrubbed by the
+    /// constructor call sites (see `ChatResponse::refusal_error`).
+    /// Deterministic per prompt/model, so it classifies Terminal
+    /// — never a silent empty result or a retry loop.
+    #[error("model refusal: {reason}")]
+    ModelRefusal { reason: String },
+
     #[error("{0}")]
     Other(String),
 }
@@ -811,6 +820,9 @@ impl fmt::Debug for CaduceusError {
             }
             CaduceusError::LlmApi { status, message } => {
                 format!("LlmApi {{ status: {status}, message: {} }}", scrub(message))
+            }
+            CaduceusError::ModelRefusal { reason } => {
+                format!("ModelRefusal {{ reason: {} }}", scrub(reason))
             }
             CaduceusError::Other(s) => format!("Other({})", scrub(s)),
         };

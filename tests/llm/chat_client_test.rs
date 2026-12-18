@@ -370,6 +370,56 @@ async fn plain_400_walks_ladder_then_fails() {
     assert_eq!(body(3)["response_format"]["type"], json!("text"));
 }
 
+#[tokio::test]
+async fn content_filter_400_is_refusal_not_ladder_downgrade() {
+    // A refusal-shaped API error (400 + content_filter code) is
+    // deterministic: terminal typed refusal naming the reason —
+    // never a ladder downgrade walk (which would poison the
+    // per-model ladder cache for every later call).
+    let server = MockServer::start().await;
+    mount_completion(
+        &server,
+        ResponseTemplate::new(400).set_body_json(json!({
+            "error": {
+                "code": "content_filter",
+                "message": "content blocked by policy"
+            }
+        })),
+    )
+    .await;
+
+    let client = client_for(&server);
+    let mut request = ChatRequest::new("test-model", vec![ChatMessage::user("hi")]);
+    request.response_format = Some(ResponseFormat::JsonSchemaStrict {
+        name: "findings".to_string(),
+        schema: json!({"type": "object"}),
+    });
+    let err = client
+        .complete(request, None)
+        .await
+        .expect_err("content_filter 400 must fail as refusal");
+    let text = err.to_string();
+    assert!(
+        text.contains("model refusal"),
+        "typed refusal error: {text}"
+    );
+    assert!(
+        text.contains("content blocked by policy"),
+        "refusal reason preserved: {text}"
+    );
+    assert!(
+        !text.contains(SECRET),
+        "configured secret never rides the refusal error"
+    );
+    let received = server.received_requests().await.expect("requests recorded");
+    assert_eq!(received.len(), 1, "no downgrade resends after a refusal");
+    assert_eq!(
+        client.model_ladder_level("test-model"),
+        0,
+        "ladder cache unpoisoned by a refusal"
+    );
+}
+
 /// Matches bodies whose `response_format` is the strict
 /// json_schema variant (ladder rung 0 sends).
 struct StrictShape;

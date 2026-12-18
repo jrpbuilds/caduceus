@@ -731,6 +731,18 @@ pub(crate) async fn run_finder_loop<C: ChatClient>(
         if let Some(usage) = &response.usage {
             finder_tokens = finder_tokens.saturating_add(countable_tokens(usage));
         }
+        // A model refusal is deterministic for this prompt: it
+        // must never degrade into a decode failure + repair round
+        // (which would refuse again) or an empty-findings result.
+        // Surface it as the typed refusal error, reason preserved.
+        if let Some(error) = response.refusal_error(inputs.secret.as_deref()) {
+            return Err(super::LaneFailure::new(
+                error,
+                usage_responses,
+                model_used,
+                executed_calls,
+            ));
+        }
         if response.tool_calls.is_empty() {
             let content = response.content.clone().unwrap_or_default();
             match parse_candidates(&content) {
@@ -1150,6 +1162,34 @@ pub(crate) async fn run_finder_loop<C: ChatClient>(
         model_used = truncate_bytes(&final_response.model, MAX_MODEL_NAME_BYTES);
     }
     usage_responses.push(final_response.usage.clone());
+    if let Some(error) = final_response.refusal_error(inputs.secret.as_deref()) {
+        // Final-pass refusal degrades like a final-call failure
+        // (spec M3): the review publishes incomplete with the
+        // refusal reason named, never a silent empty result.
+        return Ok(FinderOutcome {
+            captures: Vec::new(),
+            drops: Vec::new(),
+            usage_responses,
+            model_used,
+            tool_calls: executed_calls,
+            degraded: Some(format!(
+                "incomplete review: {reason}; final synthesis refused: {error}"
+            )),
+            suspect_decode_failures: 0,
+            loop_stats: Some(taps.finish(
+                &evidence,
+                &pair_seen,
+                &paths_read,
+                executed_calls,
+                break_reason,
+                StallNudgeOutcome::LaneEndedOther,
+                token_nudged_50,
+                token_nudged_80,
+                true,
+                None,
+            )),
+        });
+    }
     let final_completion = completion_tokens_u32(&final_response.usage);
 
     let content = final_response.content.clone().unwrap_or_default();

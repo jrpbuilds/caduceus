@@ -356,6 +356,21 @@ pub fn json_response(body: &str) -> ChatResponse {
     }
 }
 
+/// Provider refusal-shaped response: no content, no tool
+/// calls, `finish_reason` set to `content_filter` and the
+/// refusal reason in the provider-unknown `refusal` message
+/// field (raw_message), as OpenAI-style gateways emit it.
+pub fn refusal_response(reason: &str) -> ChatResponse {
+    ChatResponse {
+        content: None,
+        tool_calls: Vec::new(),
+        raw_message: Some(serde_json::json!({ "refusal": reason })),
+        usage: None,
+        model: "fake-model".to_string(),
+        finish_reason: Some("content_filter".to_string()),
+    }
+}
+
 /// One tool-call response (the loop home's local helper
 /// shape).
 pub fn tool_response(id: &str, name: &str, arguments: &str) -> ChatResponse {

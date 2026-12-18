@@ -411,6 +411,12 @@ pub async fn verify_cluster<C: ChatClient>(
         }
         Err(error) => return Err(error),
     };
+    // A model refusal is deterministic for this prompt: terminal
+    // typed refusal, never a repair round (which would refuse
+    // again) or a DecodeFailed row that mislabels the cause.
+    if let Some(error) = response.refusal_error(inputs.secret.as_deref()) {
+        return Err(error);
+    }
     if !response.model.is_empty() {
         model_reported = Some(truncate_bytes(&response.model, MAX_MODEL_NAME_BYTES));
     }
@@ -482,6 +488,9 @@ pub async fn verify_cluster<C: ChatClient>(
                 }
                 Err(error) => return Err(error),
             };
+            if let Some(error) = response.refusal_error(inputs.secret.as_deref()) {
+                return Err(error);
+            }
             if !response.model.is_empty() {
                 model_reported = Some(truncate_bytes(&response.model, MAX_MODEL_NAME_BYTES));
             }

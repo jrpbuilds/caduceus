@@ -25,6 +25,7 @@ use caduceus::worktree::GitRunner;
 #[path = "../fixtures/mod.rs"]
 mod fixtures;
 
+use fixtures::refusal_response;
 use fixtures::tempdir;
 use fixtures::FakeClient;
 use std::path::Path;
@@ -268,6 +269,83 @@ fn expected_headings() -> Vec<String> {
         "diff: src/main.rs".to_string(),
         "Claim to disprove".to_string(),
     ]
+}
+
+/// Refusal pin: a refusal-shaped verifier reply is
+/// deterministic — terminal typed error naming the reason, no
+/// repair send spent, never a DecodeFailed row with the reason
+/// lost.
+#[tokio::test]
+async fn verifier_model_refusal_is_terminal_typed_error() {
+    let root = tempdir("verifier-refusal");
+    let h = harness(&root).await;
+    let prep = prep_for(&h).await;
+    let client = FakeClient::new(vec![Ok(refusal_response("verifier refusal reason"))]);
+    let finding = rep();
+    let err = verify_cluster(
+        &client,
+        "fake-model",
+        &finding,
+        &prep,
+        &h.tools,
+        &inputs(&h.cfg, None),
+    )
+    .await
+    .expect_err("verifier refusal must propagate as terminal");
+    let text = err.to_string();
+    assert!(
+        text.contains("model refusal"),
+        "typed refusal error: {text}"
+    );
+    assert!(
+        text.contains("verifier refusal reason"),
+        "refusal reason preserved: {text}"
+    );
+    assert_eq!(
+        client.captured().len(),
+        1,
+        "no repair send spent on a refusal"
+    );
+}
+
+/// Refusal pin (repair round): round 1 returns marker-free
+/// undecodable prose, entering the repair round; a refusal
+/// there is still terminal typed — never a DecodeFailed row,
+/// and no third send.
+#[tokio::test]
+async fn verifier_repair_round_refusal_is_terminal_typed_error() {
+    let root = tempdir("verifier-repair-refusal");
+    let h = harness(&root).await;
+    let prep = prep_for(&h).await;
+    let client = FakeClient::new(vec![
+        json_response("this is not verifier JSON"),
+        Ok(refusal_response("repair round refusal reason")),
+    ]);
+    let finding = rep();
+    let err = verify_cluster(
+        &client,
+        "fake-model",
+        &finding,
+        &prep,
+        &h.tools,
+        &inputs(&h.cfg, None),
+    )
+    .await
+    .expect_err("repair-round refusal must propagate as terminal");
+    let text = err.to_string();
+    assert!(
+        text.contains("model refusal"),
+        "typed refusal error: {text}"
+    );
+    assert!(
+        text.contains("repair round refusal reason"),
+        "refusal reason preserved: {text}"
+    );
+    assert_eq!(
+        client.captured().len(),
+        2,
+        "repair send spent, no third send after the refusal"
+    );
 }
 
 /// C1 · Section inventory + C5 · code-before-claim order:
