@@ -658,7 +658,6 @@ pub(crate) async fn run_finder_loop<C: ChatClient>(
             return Err(super::LaneFailure::new(
                 CaduceusError::Cancelled,
                 usage_responses,
-                model_used,
                 executed_calls,
             ));
         }
@@ -719,7 +718,6 @@ pub(crate) async fn run_finder_loop<C: ChatClient>(
                 return Err(super::LaneFailure::new(
                     error,
                     usage_responses,
-                    model_used,
                     executed_calls,
                 ));
             }
@@ -739,7 +737,6 @@ pub(crate) async fn run_finder_loop<C: ChatClient>(
             return Err(super::LaneFailure::new(
                 error,
                 usage_responses,
-                model_used,
                 executed_calls,
             ));
         }
@@ -768,7 +765,6 @@ pub(crate) async fn run_finder_loop<C: ChatClient>(
                             return Err(super::LaneFailure::new(
                                 error,
                                 usage_responses,
-                                model_used,
                                 executed_calls,
                             ));
                         }
@@ -852,7 +848,6 @@ pub(crate) async fn run_finder_loop<C: ChatClient>(
                 return Err(super::LaneFailure::new(
                     CaduceusError::Cancelled,
                     usage_responses,
-                    model_used,
                     executed_calls,
                 ));
             }
@@ -1044,7 +1039,6 @@ pub(crate) async fn run_finder_loop<C: ChatClient>(
         return Err(super::LaneFailure::new(
             CaduceusError::Cancelled,
             usage_responses,
-            model_used,
             executed_calls,
         ));
     }
@@ -1091,7 +1085,6 @@ pub(crate) async fn run_finder_loop<C: ChatClient>(
             return Err(super::LaneFailure::new(
                 CaduceusError::Cancelled,
                 usage_responses,
-                model_used,
                 executed_calls,
             ));
         }
@@ -1113,7 +1106,6 @@ pub(crate) async fn run_finder_loop<C: ChatClient>(
                 return Err(super::LaneFailure::new(
                     CaduceusError::Cancelled,
                     usage_responses,
-                    model_used,
                     executed_calls,
                 ));
             }
@@ -1211,7 +1203,6 @@ pub(crate) async fn run_finder_loop<C: ChatClient>(
                     return Err(super::LaneFailure::new(
                         error,
                         usage_responses,
-                        model_used,
                         executed_calls,
                     ));
                 }
