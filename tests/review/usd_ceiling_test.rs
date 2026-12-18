@@ -17,7 +17,7 @@ use caduceus::review::engine::prep::{build_prep, PrepBundle, PrepInputs};
 use caduceus::review::engine::synth::SYNTH_INSTRUCTION;
 use caduceus::review::engine::tools::RepoTools;
 use caduceus::review::engine::usd::{
-    affordable_tokens, format_micro_usd, judge_response, CostSource,
+    affordable_tokens, format_micro_usd, judge_response, CostSource, UsdAccumulator,
 };
 use caduceus::review::engine::{run_engine, EngineInputs};
 use caduceus::review::{RepositoryId, ReviewTarget, TokenUsage};
@@ -99,6 +99,126 @@ fn upstream_basis_needs_no_rates() {
     let (micro, source, _) = judge_response(Some(&usage), None);
     assert_eq!(micro, 301_200);
     assert_eq!(source, CostSource::Upstream);
+}
+
+#[test]
+fn accumulator_splits_by_judged_source() {
+    let card = standard_card();
+    let mut acc = UsdAccumulator::default();
+
+    // Rung 1: upstream basis judges directly.
+    let mut upstream = worked_example_usage();
+    upstream.upstream_micro_usd = Some(10);
+    acc.add(Some(&upstream), Some(&card));
+
+    // Rung 2: legs complete, priced at standard rates.
+    acc.add(Some(&worked_example_usage()), Some(&card));
+
+    // Rung 3: partial legs (prompt/completion only, no detail
+    // split) — superset quantities at standard rates:
+    // 1,000,000 × $0.30/Mtok + 50,000 × $1.20/Mtok = $0.36.
+    let partial = TokenUsage {
+        prompt_tokens: Some(1_000_000),
+        completion_tokens: Some(50_000),
+        total_tokens: Some(1_050_000),
+        input_uncached: None,
+        cache_read: None,
+        cache_write: None,
+        output_visible: None,
+        reasoning: None,
+        reported_charged_micro_usd: None,
+        upstream_micro_usd: None,
+        is_byok: None,
+        legs_complete: false,
+    };
+    acc.add(Some(&partial), Some(&card));
+
+    // Rung 5: no usage at all, and usage with no rate card —
+    // both judge $0 and count as missing coverage.
+    acc.add(None, Some(&card));
+    acc.add(Some(&worked_example_usage()), None);
+
+    assert_eq!(acc.upstream_micro, 10, "rung-1 split");
+    assert_eq!(acc.computed_micro, 301_200, "rung-2 split");
+    assert_eq!(acc.estimated_micro, 360_000, "rung-3 split");
+    assert_eq!(acc.missing, 2, "only Unavailable responses count missing");
+    assert_eq!(
+        acc.micro_usd,
+        acc.upstream_micro + acc.computed_micro + acc.estimated_micro,
+        "judged total equals the per-source split sum"
+    );
+    assert_eq!(acc.micro_usd, 661_210);
+}
+
+#[tokio::test]
+async fn engine_meta_persists_usd_ceiling_pooled_and_source_splits() {
+    // #658 footer wiring pin: a ceiling-set run with one judged
+    // source per stage — finder Computed ($0.3012), verifier
+    // Upstream ($0.50), synth Estimated ($0.36) — persists all
+    // five meta usd_* scalars. Every value is distinct, so any
+    // positional transposition at the build_meta call site
+    // (five same-typed u64s) fails an assertion below.
+    let root = tempdir("usd-meta-wiring");
+    let mut h = harness(&root).await;
+    set_usd(&mut h, Some(100_000_000), both_models(standard_card()));
+    let prep = prep_for(&h).await;
+    let verdict = r#"{"verdict":"confirmed","confidence":95,"rationale":"Confirmed by reread.","category_agrees":true}"#;
+    let mut verifier_usage = worked_example_usage();
+    verifier_usage.upstream_micro_usd = Some(500_000);
+    let synth_usage = TokenUsage {
+        prompt_tokens: Some(1_000_000),
+        completion_tokens: Some(50_000),
+        total_tokens: Some(1_050_000),
+        input_uncached: None,
+        cache_read: None,
+        cache_write: None,
+        output_visible: None,
+        reasoning: None,
+        reported_charged_micro_usd: None,
+        upstream_micro_usd: None,
+        is_byok: None,
+        legs_complete: false,
+    };
+    let client = StageClient::new(
+        vec![with_usage(
+            text_response(FINDING_JSON, "fake-model"),
+            worked_example_usage(),
+        )],
+        vec![with_usage(
+            text_response(verdict, "fake-verifier"),
+            verifier_usage,
+        )],
+        vec![SynthStep::Respond(with_usage(
+            text_response("Summary.", "fake-model"),
+            synth_usage,
+        ))],
+    );
+    // Huge tier wall: only the USD governor is on trial.
+    let budgets = caduceus::review::engine::r#loop::LoopBudgets {
+        max_tokens: 100_000_000,
+        ..caduceus::review::engine::r#loop::LoopBudgets::default()
+    };
+    let (result, _) = run_engine(
+        &client,
+        &prep,
+        &h.tools,
+        &inputs_with_budgets(&h.cfg, budgets),
+    )
+    .await
+    .expect("run publishes");
+    assert_eq!(
+        *client.verifier_calls.lock().expect("lock"),
+        1,
+        "gate entered: all three stages judged"
+    );
+    assert_eq!(result.meta.usd_ceiling_micro, 100_000_000, "ceiling echo");
+    assert_eq!(result.meta.usd_computed_micro, 301_200, "finder split");
+    assert_eq!(result.meta.usd_upstream_micro, 500_000, "verifier split");
+    assert_eq!(result.meta.usd_estimated_micro, 360_000, "synth split");
+    assert_eq!(
+        result.meta.usd_pooled_micro, 1_161_200,
+        "pooled judged spend across stages"
+    );
 }
 
 #[test]

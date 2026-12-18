@@ -610,7 +610,8 @@ four wire counts (partial ⟺ any field n < total): complete+total →
 `**Tokens:** {total}`; partial+total → `**Tokens:** {total} (partial sum
 over reporting calls)`; parts forms carry `(reporting calls only)`
 (complete) or per-figure `(n of m)` + partial caption; `usage: None`
-→ `**Tokens:** —`. Migrated rows (usage present, all counts 0) render the legacy bare forms with no caption and no `(n of m)`, never partial. Footer labels render bold on one line (`**Engine:**`, `**Model:**`, `**Tool calls:**`, optional `**Verifier:**`/`**Degraded:**`) with thousands-grouped figures; details blocks are separated by a `---` thematic break and finding locations link to the reviewed SHA when the repository slug is known. Q4 tokens/PR: headline median/p95 over
+→ `**Tokens:** —`. Migrated rows (usage present, all counts 0) render the legacy bare forms with no caption and no `(n of m)`, never partial. Footer labels render bold on one line (`**Engine:**`, `**Model:**`, `**Tool calls:**`, optional `**Verifier:**`/`**USD spend:**` (only when a USD ceiling
+was set)/`**Degraded:**`) with thousands-grouped figures; details blocks are separated by a `---` thematic break and finding locations link to the reviewed SHA when the repository slug is known. Q4 tokens/PR: headline median/p95 over
 complete-reporting runs only; partial = labelled lower-bound
 stratum; blind = own row; stage-join aggregate (finder-only vs
 all-stage) is a named stratum break.

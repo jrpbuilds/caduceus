@@ -741,6 +741,30 @@ pub fn render_sticky_comment_v3(input: &RenderInputV3<'_>) -> String {
                 escape_table_cell(verifier_model)
             ));
         }
+        if meta.usd_ceiling_micro > 0 {
+            let fmt = crate::review::engine::usd::format_micro_usd;
+            let mut parts: Vec<String> = Vec::new();
+            if meta.usd_upstream_micro > 0 {
+                parts.push(format!("upstream ${}", fmt(meta.usd_upstream_micro)));
+            }
+            if meta.usd_computed_micro > 0 {
+                parts.push(format!("computed ${}", fmt(meta.usd_computed_micro)));
+            }
+            if meta.usd_estimated_micro > 0 {
+                parts.push(format!("estimated ${}", fmt(meta.usd_estimated_micro)));
+            }
+            let provenance = if parts.is_empty() {
+                " (no judged spend)".to_string()
+            } else {
+                format!(" ({})", parts.join(" · "))
+            };
+            footer.push_str(&format!(
+                " · **USD spend:** ${} of ${} at standard rates{}",
+                fmt(meta.usd_pooled_micro),
+                fmt(meta.usd_ceiling_micro),
+                provenance
+            ));
+        }
         if let Some(degraded) = &meta.degraded_reason {
             footer.push_str(&format!(" · **Degraded:** {}", escape_table_cell(degraded)));
         }

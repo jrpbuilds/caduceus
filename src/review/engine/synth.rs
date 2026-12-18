@@ -924,6 +924,11 @@ pub fn build_meta(
     started_at: Option<chrono::DateTime<chrono::Utc>>,
     finished_at: Option<chrono::DateTime<chrono::Utc>>,
     lane_failures: Vec<LaneFailureRecord>,
+    usd_ceiling_micro: u64,
+    usd_pooled_micro: u64,
+    usd_upstream_micro: u64,
+    usd_computed_micro: u64,
+    usd_estimated_micro: u64,
 ) -> RunMetaV3 {
     RunMetaV3 {
         engine_version: ENGINE_VERSION.to_string(),
@@ -943,5 +948,10 @@ pub fn build_meta(
         usage_prompt_n: counts.prompt_n,
         usage_completion_n: counts.completion_n,
         usage_total_n: counts.total_n,
+        usd_ceiling_micro,
+        usd_pooled_micro,
+        usd_upstream_micro,
+        usd_computed_micro,
+        usd_estimated_micro,
     }
 }

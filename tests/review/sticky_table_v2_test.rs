@@ -48,6 +48,11 @@ fn meta() -> RunMetaV3 {
         usage_prompt_n: 0,
         usage_completion_n: 0,
         usage_total_n: 0,
+        usd_ceiling_micro: 0,
+        usd_pooled_micro: 0,
+        usd_upstream_micro: 0,
+        usd_computed_micro: 0,
+        usd_estimated_micro: 0,
     }
 }
 
@@ -526,6 +531,53 @@ fn t15_footer_token_forms_follow_wa1_display_rule() {
     assert!(
         a.contains("**Degraded:** loop exhausted"),
         "degraded note:\n{a}"
+    );
+}
+
+#[test]
+fn t16_footer_usd_spend_line_follows_ceiling_and_source_split() {
+    let rev = review(vec![finding("x", Severity::Warning)]);
+
+    // No ceiling → no spend line, even with judged spend
+    // persisted (byte-identical to the pre-#658 footer).
+    let mut m = meta();
+    m.usd_pooled_micro = 1_500_000;
+    m.usd_computed_micro = 1_500_000;
+    let a = render_sticky_comment_v3(&input(&rev, Some(&m)));
+    assert!(!a.contains("USD spend"), "no ceiling, no line:\n{a}");
+
+    // Ceiling set, computed only → judged vs ceiling with the
+    // computed provenance named.
+    m.usd_ceiling_micro = 2_500_000;
+    let a = render_sticky_comment_v3(&input(&rev, Some(&m)));
+    assert!(
+        a.contains("**USD spend:** $1.5 of $2.5 at standard rates (computed $1.5)"),
+        "computed-only spend line:\n{a}"
+    );
+
+    // Mixed sources → every nonzero split named, in rung order.
+    let mut m = meta();
+    m.usd_ceiling_micro = 2_500_000;
+    m.usd_pooled_micro = 750_000;
+    m.usd_upstream_micro = 500_000;
+    m.usd_estimated_micro = 250_000;
+    let a = render_sticky_comment_v3(&input(&rev, Some(&m)));
+    assert!(
+        a.contains(
+            "**USD spend:** $0.75 of $2.5 at standard rates \
+             (upstream $0.5 · estimated $0.25)"
+        ),
+        "mixed-source spend line:\n{a}"
+    );
+
+    // Ceiling set but nothing judged (all responses missing
+    // coverage) → the line says so rather than going silent.
+    let mut m = meta();
+    m.usd_ceiling_micro = 2_500_000;
+    let a = render_sticky_comment_v3(&input(&rev, Some(&m)));
+    assert!(
+        a.contains("**USD spend:** $0 of $2.5 at standard rates (no judged spend)"),
+        "no judged spend:\n{a}"
     );
 }
 
