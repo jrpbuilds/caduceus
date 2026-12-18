@@ -1093,6 +1093,7 @@ pub(crate) async fn run_finder_loop<C: ChatClient>(
     // on every Ok return — the live captures supersede.
     let mut salvage_captures: Vec<CandidateCapture> = Vec::new();
     let mut salvage_drops: Vec<CapturedDrop> = Vec::new();
+    let mut salvage_suspects: u32 = 0;
     let mut token_nudged_50 = false;
     let mut token_nudged_80 = false;
     let mut pool_nudged = false;
@@ -1109,6 +1110,7 @@ pub(crate) async fn run_finder_loop<C: ChatClient>(
                 executed_calls,
                 salvage_captures,
                 salvage_drops,
+                salvage_suspects,
             ));
         }
         if past_deadline(&budgets) {
@@ -1221,6 +1223,7 @@ pub(crate) async fn run_finder_loop<C: ChatClient>(
                     executed_calls,
                     salvage_captures,
                     salvage_drops,
+                    salvage_suspects,
                 ));
             }
         };
@@ -1246,6 +1249,7 @@ pub(crate) async fn run_finder_loop<C: ChatClient>(
                 executed_calls,
                 salvage_captures,
                 salvage_drops,
+                salvage_suspects,
             ));
         }
         if response.tool_calls.is_empty() {
@@ -1276,6 +1280,7 @@ pub(crate) async fn run_finder_loop<C: ChatClient>(
                                 executed_calls,
                                 salvage_captures,
                                 salvage_drops,
+                                salvage_suspects,
                             ));
                         }
                     };
@@ -1353,9 +1358,11 @@ pub(crate) async fn run_finder_loop<C: ChatClient>(
         // that emitted findings alongside tool calls and
         // then dies keeps them only if harvested here.
         // Best-effort by construction: prose content,
-        // decode faults, all-dropped parses, and
-        // cancel/deadline during resolve harvest nothing
-        // and never fail the round. Harvested items do
+        // root decode faults, and cancel/deadline during
+        // resolve harvest nothing and never fail the round;
+        // per-item decode faults (and all-dropped parses)
+        // still salvage their drops and suspect counts.
+        // Harvested items do
         // not touch `candidates_emitted` (the model's
         // round outcome is unchanged). Captures are kept
         // to the per-lane keep cap with the excess recorded
@@ -1377,6 +1384,8 @@ pub(crate) async fn run_finder_loop<C: ChatClient>(
                         )
                         .await
                         {
+                            salvage_suspects =
+                                salvage_suspects.saturating_add(parsed.suspect_decode_failures);
                             let mut all_drops = parsed.drops;
                             all_drops.extend(drops);
                             let room = MAX_FINDINGS_PER_LANE.saturating_sub(salvage_captures.len());
@@ -1411,6 +1420,7 @@ pub(crate) async fn run_finder_loop<C: ChatClient>(
                     executed_calls,
                     salvage_captures,
                     salvage_drops,
+                    salvage_suspects,
                 ));
             }
             if executed_calls as usize >= budgets.max_calls {
@@ -1671,6 +1681,7 @@ pub(crate) async fn run_finder_loop<C: ChatClient>(
             executed_calls,
             salvage_captures,
             salvage_drops,
+            salvage_suspects,
         ));
     }
     if past_deadline(&budgets) {
@@ -1720,6 +1731,7 @@ pub(crate) async fn run_finder_loop<C: ChatClient>(
                 executed_calls,
                 salvage_captures,
                 salvage_drops,
+                salvage_suspects,
             ));
         }
         if past_deadline(&budgets) {
@@ -1744,6 +1756,7 @@ pub(crate) async fn run_finder_loop<C: ChatClient>(
                     executed_calls,
                     salvage_captures,
                     salvage_drops,
+                    salvage_suspects,
                 ));
             }
             Err(err) => {
@@ -1855,6 +1868,7 @@ pub(crate) async fn run_finder_loop<C: ChatClient>(
                         executed_calls,
                         salvage_captures,
                         salvage_drops,
+                        salvage_suspects,
                     ));
                 }
             };

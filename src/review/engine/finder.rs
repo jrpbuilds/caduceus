@@ -1359,6 +1359,7 @@ pub(crate) async fn run_finder_single<C: ChatClient>(
                     0,
                     Vec::new(),
                     Vec::new(),
+                    0,
                 ));
             }
         };
@@ -1378,6 +1379,7 @@ pub(crate) async fn run_finder_single<C: ChatClient>(
                 0,
                 Vec::new(),
                 Vec::new(),
+                0,
             ));
         }
 
@@ -1408,6 +1410,7 @@ pub(crate) async fn run_finder_single<C: ChatClient>(
                             0,
                             Vec::new(),
                             Vec::new(),
+                            0,
                         ));
                     }
                 };
@@ -1464,5 +1467,6 @@ pub(crate) async fn run_finder_single<C: ChatClient>(
         0,
         Vec::new(),
         Vec::new(),
+        0,
     ))
 }

@@ -1838,6 +1838,78 @@ async fn salvage_over_cap_records_drop_accounting() {
     );
 }
 
+/// L4 S4 gen-3 pin (PR #686): per-item decode failures in a
+/// harvested document ride the failure's suspect counter,
+/// so capture accounting matches the salvaged drops.
+#[tokio::test]
+async fn salvage_suspect_decode_failures_ride_failure() {
+    let root = tempdir("lanes-salvage-suspect");
+    let h = harness(&root, 30).await;
+    let prep = prep_for(&h).await;
+    let mut emitting = tool_call_response("c1", "read_file", r#"{"path":"src/main.rs"}"#, None);
+    emitting.content = Some(format!(
+        "{{\"findings\":[{}, {{\"bogus\":true}}]}}",
+        cand(
+            "warning",
+            "correctness",
+            80,
+            "salvaged suspect claim",
+            "body",
+            Some("src/main.rs"),
+            Some(2),
+            None,
+        )
+    ));
+    let client = FakeClient::no_delay(
+        vec![emitting],
+        vec![json_response(&doc(vec![cand(
+            "warning",
+            "security",
+            80,
+            "security sibling",
+            "body",
+            Some("src/main.rs"),
+            Some(12),
+            None,
+        )]))],
+        vec![json_response(&doc(vec![cand(
+            "warning",
+            "performance",
+            80,
+            "performance sibling",
+            "body",
+            Some("src/main.rs"),
+            Some(22),
+            None,
+        )]))],
+        vec![verifier_confirmed(), verifier_confirmed()],
+    );
+    script_error(
+        &client,
+        0,
+        1,
+        CaduceusError::Other("transport down".to_string()),
+    );
+    let mut inp = inputs(&h.cfg);
+    inp.use_tools = true;
+    let (result, capture) = run_engine(&client, &prep, &h.tools, &inp)
+        .await
+        .expect("engine run");
+    validate_review_result_v3(&result).expect("valid v3");
+    assert_eq!(
+        capture.suspect_decode_failures, 1,
+        "salvaged suspect decode failure counted once"
+    );
+    let review = result.review.expect("review present");
+    assert!(
+        review
+            .findings
+            .iter()
+            .any(|f| f.title == "salvaged suspect claim" && f.gate == Some(GateStratum::GateOff)),
+        "valid sibling from the same document salvages GateOff"
+    );
+}
+
 /// Order-4 second-pair: lanes completing in reverse spawn
 /// order (performance, security, correctness) keep their
 /// outcomes paired to their lanes — the slow correctness

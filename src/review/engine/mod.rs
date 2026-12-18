@@ -123,20 +123,23 @@ pub(crate) enum LaneResult {
 /// the reap maps this onto the scrubbed wire record
 /// (`synth::lane_failure_records`).
 ///
-/// `captures`/`drops` are the L4 S4 salvage payload:
-/// candidates the lane had already emitted and resolved
-/// before dying (tool-loop error paths only — the
-/// single-shot path has no resolved captures at any of
-/// its exits, and the panic/pre-launch paths carry empty
-/// by construction). The merge salvages them flagged
-/// lane-unavailable: GateOff/provisional, never
-/// verifier-confirmed (see the PreGate arm in `run_engine`).
+/// `captures`/`drops`/`suspect_decode_failures` are the
+/// L4 S4 salvage payload: candidates the lane had already
+/// emitted and resolved before dying, with their drop and
+/// per-item decode-failure accounting (tool-loop error
+/// paths only — the single-shot path has no resolved
+/// captures at any of its exits, and the panic/pre-launch
+/// paths carry empty by construction). The merge salvages
+/// them flagged lane-unavailable: GateOff/provisional,
+/// never verifier-confirmed (see the PreGate arm in
+/// `run_engine`).
 pub(crate) struct LaneFailure {
     pub error: CaduceusError,
     pub usage_responses: Vec<Option<crate::review::TokenUsage>>,
     pub tool_calls: u32,
     pub captures: Vec<finder::CandidateCapture>,
     pub drops: Vec<finder::CapturedDrop>,
+    pub suspect_decode_failures: u32,
 }
 
 impl LaneFailure {
@@ -146,6 +149,7 @@ impl LaneFailure {
         tool_calls: u32,
         captures: Vec<finder::CandidateCapture>,
         drops: Vec<finder::CapturedDrop>,
+        suspect_decode_failures: u32,
     ) -> Self {
         Self {
             error,
@@ -153,6 +157,7 @@ impl LaneFailure {
             tool_calls,
             captures,
             drops,
+            suspect_decode_failures,
         }
     }
 
@@ -169,6 +174,7 @@ impl LaneFailure {
             0,
             Vec::new(),
             Vec::new(),
+            0,
         )
     }
 }
@@ -317,6 +323,7 @@ pub async fn run_engine<C: ChatClient>(
                             0,
                             Vec::new(),
                             Vec::new(),
+                            0,
                         )),
                     };
                     if inputs
@@ -622,6 +629,9 @@ pub async fn run_engine<C: ChatClient>(
     for (_, failure) in failures {
         merged.captures.extend(failure.captures);
         merged.drops.extend(failure.drops);
+        merged.suspect_decode_failures = merged
+            .suspect_decode_failures
+            .saturating_add(failure.suspect_decode_failures);
         merged.usage_responses.extend(failure.usage_responses);
         merged.tool_calls = merged.tool_calls.saturating_add(failure.tool_calls);
     }
