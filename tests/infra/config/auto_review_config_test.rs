@@ -293,6 +293,19 @@ fn token_ceiling_zero_is_rejected() {
 }
 
 #[test]
+fn review_token_ceiling_absent_block_resolves_default() {
+    // Distinct from absent=off: a missing block (e.g.
+    // Config::test_defaults) still resolves the 6M ceiling,
+    // so engine launch checks always see the production bound.
+    let cfg = load(&trusted_host_base()).expect("no block = disabled");
+    assert!(cfg.auto_review.is_none());
+    assert_eq!(
+        caduceus::infra::config::review_token_ceiling(&cfg),
+        6_000_000
+    );
+}
+
+#[test]
 fn merge_poll_interval_seconds_non_integer_is_rejected() {
     let err = load(&format!(
         "{}auto_review:\n  enabled: false\n  merge_poll_interval_seconds: 30.5\n",

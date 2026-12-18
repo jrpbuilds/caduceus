@@ -137,8 +137,17 @@ pub const DEFAULT_MERGE_POLL_INTERVAL_SECONDS: u64 = 30;
 /// Default per-review token ceiling across all stages
 /// (recommended preset): above the STANDARD bucket worst-case
 /// pool so normal reviews never bind; only non-converging
-/// reviews scale scope down (limit-defaults design 2026-12-18).
+/// reviews reach it, where later stages are skipped at their
+/// launch checks and the review publishes partial coverage
+/// (limit-defaults design 2026-12-18).
 pub const DEFAULT_TOKEN_CEILING: u64 = 6_000_000;
+
+/// Serde default for [`AutoReviewConfig::token_ceiling`]: payloads
+/// written before the field existed deserialize with the
+/// recommended-preset ceiling instead of failing load.
+fn default_token_ceiling() -> u64 {
+    DEFAULT_TOKEN_CEILING
+}
 pub const DEFAULT_REPO_STORAGE_ROOT: &str = "repos";
 pub const DEFAULT_STATE_BACKEND: &str = "json";
 pub const DEFAULT_EXECUTOR_MODE: crate::executor::ExecutorKind =
@@ -285,10 +294,12 @@ pub struct AutoReviewConfig {
     pub merge_poll_interval_seconds: u64,
     /// Per-review token ceiling across all stages (spec D6):
     /// counted per response (prompt+completion), checked only
-    /// at stage launch points; crossing it scales scope down
-    /// and reports, never aborts a running call. Default
+    /// at stage launch points; crossing it skips later stages
+    /// at their launch checks and the review reports partial
+    /// coverage — never aborts a running call. Default
     /// `6_000_000` — we recommend leaving this at the default
     /// for the best experience. Must be `> 0`.
+    #[serde(default = "default_token_ceiling")]
     pub token_ceiling: u64,
 }
 
