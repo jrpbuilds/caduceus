@@ -1,12 +1,14 @@
 //! GitHub auth seam (Phase 0.2).
 //!
 //! [`AuthProvider`] abstracts how the HTTP client obtains a bearer
-//! token so the Phase 3 GitHub App installation provider can slot
-//! in without client rework. Phase 0 ships a single implementation,
-//! [`StaticTokenProvider`], wrapping today's PAT resolution chain —
-//! default-path behaviour is unchanged.
+//! token. Two implementations exist: [`StaticTokenProvider`]
+//! (today's PAT resolution chain, repo-agnostic) and
+//! `GitHubAppProvider` (per-installation tokens minted from a
+//! GitHub App JWT; see `app_provider.rs`).
 
 use std::fmt;
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
 
 use sha2::{Digest, Sha256};
@@ -19,13 +21,28 @@ pub const ANON_CACHE_DISCRIMINANT: &str = "anon";
 /// Seam-forward GitHub auth. Implementations must never log the
 /// bearer returned here.
 pub trait AuthProvider: Send + Sync + fmt::Debug {
-    /// Bearer credential for `repo` (installation routing lands in
-    /// Phase 3). `None` = send no Authorization header.
+    /// Bearer credential for `repo`, synchronously. `None` = send
+    /// no Authorization header. Providers whose credential must be
+    /// minted or exchanged over HTTP (GitHub App) can only answer
+    /// this from cache; the transport uses
+    /// [`AuthProvider::bearer_for_repo`] instead.
     fn bearer(&self, repo: &RepositoryId) -> Option<&str>;
+
+    /// Bearer credential for `repo`, resolving (and if necessary
+    /// minting/exchanging) the credential asynchronously. The
+    /// default wraps the synchronous [`AuthProvider::bearer`].
+    /// Implementations return `None` when no credential is
+    /// available for the repo — never another repo's credential.
+    fn bearer_for_repo<'a>(
+        &'a self,
+        repo: &'a RepositoryId,
+    ) -> Pin<Box<dyn Future<Output = Option<String>> + Send + 'a>> {
+        Box::pin(async move { self.bearer(repo).map(str::to_owned) })
+    }
 
     /// Username presented to git credential prompts.
     /// PAT chain: `Some("token")`; App providers:
-    /// `Some("x-access-token")` (Phase 3).
+    /// `Some("x-access-token")`.
     fn git_username(&self) -> Option<&str>;
 
     /// Stable, non-secret cache namespace for this credential.
