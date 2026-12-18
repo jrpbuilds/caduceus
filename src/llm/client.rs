@@ -709,19 +709,160 @@ struct WireMessage {
 /// usage value with no numeric field yields `None` (reported as
 /// absent downstream), never a parse failure of the whole
 /// response.
+///
+/// Canonical legs (CAD-119) derive under the OpenAI-wire subset
+/// convention shared by every Tier 1 endpoint (prompt inclusive
+/// of cache subsets; reasoning inside completion): Experiential
+/// Chat, OpenRouter Chat, and LiteLLM's single normalised shape
+/// all present it. `provider_total` is the reconciliation
+/// witness: the disjoint reasoning derivation is chosen only
+/// when the subset reading fails to reconcile and the disjoint
+/// reading matches. Unresolved mismatches keep the subset legs
+/// with `legs_complete = false`; token counting stays
+/// total-preferred regardless. Cost witnesses convert once to
+/// integer micro-USD here: `cost` is charged telemetry (discounts
+/// and fees never judge); `cost_details.upstream_*` is the
+/// undiscounted upstream basis where a gateway exposes it.
 fn extract_usage(value: &serde_json::Value) -> Option<TokenUsage> {
     let object = value.as_object()?;
     let numeric = |field: &str| object.get(field).and_then(serde_json::Value::as_u64);
     let prompt_tokens = numeric("prompt_tokens");
     let completion_tokens = numeric("completion_tokens");
     let total_tokens = numeric("total_tokens");
-    if prompt_tokens.is_none() && completion_tokens.is_none() && total_tokens.is_none() {
+    let detail = |parent: &str, field: &str| -> Option<u64> {
+        object
+            .get(parent)
+            .and_then(serde_json::Value::as_object)
+            .and_then(|map| map.get(field))
+            .and_then(serde_json::Value::as_u64)
+    };
+    let cache_read = detail("prompt_tokens_details", "cached_tokens");
+    let cache_write = detail("prompt_tokens_details", "cache_write_tokens");
+    let reasoning_reported = detail("completion_tokens_details", "reasoning_tokens");
+    let dollars_to_micro = |dollars: f64| -> Option<u64> {
+        // Bounded conversion: a finite-but-astronomical provider
+        // value must read as absent, never saturate to u64::MAX
+        // (rung-1 judging would fire any ceiling on garbage).
+        let scaled = dollars * 1_000_000.0;
+        if dollars.is_finite() && dollars >= 0.0 && scaled.is_finite() && scaled < u64::MAX as f64 {
+            Some(scaled.round() as u64)
+        } else {
+            None
+        }
+    };
+    let reported_charged_micro_usd = object
+        .get("cost")
+        .and_then(serde_json::Value::as_f64)
+        .and_then(dollars_to_micro);
+    let cost_detail = |field: &str| -> Option<f64> {
+        object
+            .get("cost_details")
+            .and_then(serde_json::Value::as_object)
+            .and_then(|map| map.get(field))
+            .and_then(serde_json::Value::as_f64)
+    };
+    let upstream_micro_usd = match cost_detail("upstream_inference_cost") {
+        Some(combined) => dollars_to_micro(combined),
+        None => {
+            let prompt_cost = cost_detail("upstream_inference_prompt_cost");
+            let completion_cost = cost_detail("upstream_inference_completions_cost");
+            match (prompt_cost, completion_cost) {
+                (None, None) => None,
+                _ => dollars_to_micro(prompt_cost.unwrap_or(0.0) + completion_cost.unwrap_or(0.0)),
+            }
+        }
+    };
+    let is_byok = object.get("is_byok").and_then(serde_json::Value::as_bool);
+    if prompt_tokens.is_none()
+        && completion_tokens.is_none()
+        && total_tokens.is_none()
+        && cache_read.is_none()
+        && cache_write.is_none()
+        && reasoning_reported.is_none()
+        && reported_charged_micro_usd.is_none()
+        && upstream_micro_usd.is_none()
+        && is_byok.is_none()
+    {
         return None;
     }
+    let input_uncached = match (prompt_tokens, cache_read, cache_write) {
+        (Some(prompt), Some(read), write) => Some(
+            prompt
+                .saturating_sub(read)
+                .saturating_sub(write.unwrap_or(0)),
+        ),
+        (Some(prompt), None, Some(write)) => Some(prompt.saturating_sub(write)),
+        _ => None,
+    };
+    let input_side = match input_uncached {
+        Some(value) => value
+            .saturating_add(cache_read.unwrap_or(0))
+            .saturating_add(cache_write.unwrap_or(0)),
+        None => prompt_tokens.unwrap_or(0),
+    };
+    let (output_visible, reasoning, output_reconciled) =
+        match (completion_tokens, reasoning_reported) {
+            (Some(completion), Some(reasoning)) => {
+                let subset_ok =
+                    total_tokens.is_none_or(|total| input_side.saturating_add(completion) == total);
+                let disjoint_ok = total_tokens.is_some_and(|total| {
+                    input_side
+                        .saturating_add(completion)
+                        .saturating_add(reasoning)
+                        == total
+                });
+                if subset_ok {
+                    (
+                        Some(completion.saturating_sub(reasoning)),
+                        Some(reasoning),
+                        true,
+                    )
+                } else if disjoint_ok {
+                    (Some(completion), Some(reasoning), true)
+                } else {
+                    (
+                        Some(completion.saturating_sub(reasoning)),
+                        Some(reasoning),
+                        false,
+                    )
+                }
+            }
+            (Some(completion), None) => {
+                let reconciled =
+                    total_tokens.is_none_or(|total| input_side.saturating_add(completion) == total);
+                (Some(completion), None, reconciled)
+            }
+            (None, Some(reasoning)) => (None, Some(reasoning), false),
+            (None, None) => (None, None, total_tokens.is_none()),
+        };
+    let legs_complete = output_reconciled
+        && input_uncached.is_some()
+        && cache_read.is_some()
+        && cache_write.is_some()
+        && output_visible.is_some()
+        && reasoning.is_some()
+        && total_tokens.is_none_or(|total| {
+            input_uncached
+                .unwrap_or(0)
+                .saturating_add(cache_read.unwrap_or(0))
+                .saturating_add(cache_write.unwrap_or(0))
+                .saturating_add(output_visible.unwrap_or(0))
+                .saturating_add(reasoning.unwrap_or(0))
+                == total
+        });
     Some(TokenUsage {
         prompt_tokens,
         completion_tokens,
         total_tokens,
+        input_uncached,
+        cache_read,
+        cache_write,
+        output_visible,
+        reasoning,
+        reported_charged_micro_usd,
+        upstream_micro_usd,
+        is_byok,
+        legs_complete,
     })
 }
 

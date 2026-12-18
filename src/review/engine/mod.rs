@@ -21,6 +21,7 @@ pub mod prep;
 pub mod static_analysis;
 pub mod synth;
 pub mod tools;
+pub mod usd;
 pub mod verifier;
 
 use prep::PrepBundle;
@@ -217,6 +218,20 @@ pub async fn run_engine<C: ChatClient>(
     // construction below, pre-gate, between verifier calls via
     // the verifier cap, pre-synth) — never mid-call.
     let review_token_ceiling = crate::infra::config::review_token_ceiling(inputs.voice_cfg);
+    // USD ceiling (CAD-119): judged in parallel at the same
+    // launch points, standard undiscounted rates (fairness
+    // basis). Lanes launch concurrently with ~0 spent, so the
+    // lane-wall conversion uses the conservative max-rate
+    // fallback; later launch points convert at the accumulated
+    // mix (see `usd::affordable_tokens`).
+    let usd_ceiling_micro = crate::infra::config::review_usd_ceiling_micro(inputs.voice_cfg);
+    let usd_rates = crate::infra::config::review_usd_rates(inputs.voice_cfg);
+    let finder_rates = usd_rates.and_then(|rates| rates.get(inputs.model.as_str()));
+    let verifier_rates = usd_rates.and_then(|rates| rates.get(inputs.verifier_model.as_str()));
+    let lane_usd_cap: Option<u64> = match (usd_ceiling_micro, finder_rates) {
+        (Some(ceiling), Some(rates)) => Some(usd::affordable_tokens(ceiling, rates, 0, 0).max(1)),
+        _ => None,
+    };
     let semaphore = std::sync::Arc::new(tokio::sync::Semaphore::new(lanes::LANES.len()));
     let lane_futures: Vec<_> = lanes::LANES
         .iter()
@@ -289,6 +304,18 @@ pub async fn run_engine<C: ChatClient>(
                             review_token_ceiling
                         } else {
                             lane_budgets.max_tokens.min(review_token_ceiling)
+                        };
+                    }
+                    // USD lane-launch cap (CAD-119): parallel to
+                    // the token cap above, converting the full
+                    // ceiling at the finder model's standard
+                    // rates (spent ≈ 0 here; the pooled bound
+                    // lands at the later launch points).
+                    if let Some(cap) = lane_usd_cap {
+                        lane_budgets.max_tokens = if lane_budgets.max_tokens == 0 {
+                            cap
+                        } else {
+                            lane_budgets.max_tokens.min(cap)
                         };
                     }
                     let result = if inputs.use_tools {
@@ -453,6 +480,18 @@ pub async fn run_engine<C: ChatClient>(
             secret: inputs.secret.as_deref(),
             review_token_ceiling,
             bucket_token_wall: inputs.budgets.max_tokens,
+            review_usd_ceiling_micro: usd_ceiling_micro.unwrap_or(0),
+            pooled_judged_micro_usd: {
+                // Partial path (no stage accumulators yet):
+                // price each lane's split at its own model's
+                // standard rates for the visibility echo.
+                let mut acc = usd::UsdAccumulator::default();
+                for entry in &lane_usage {
+                    let rates = usd_rates.and_then(|rates| rates.get(entry.model_used.as_str()));
+                    acc.accumulate(&entry.usage_responses, rates);
+                }
+                acc.micro_usd
+            },
         });
         return Err(CaduceusError::NoPublish {
             capture: Some(Box::new(partial)),
@@ -573,8 +612,16 @@ pub async fn run_engine<C: ChatClient>(
     // ceiling is already consumed by the verifier reserve, so
     // any positive finder spend gates off. Zero finder spend
     // (blind gateway) always enters — fail-open.
-    let ceiling_pre_gate =
+    let token_ceiling_pre_gate =
         pooled_finder_cap.is_some_and(|cap| finder_only_tokens > 0 && finder_only_tokens >= cap);
+    // USD pre-gate (CAD-119): the same finder responses judged
+    // at standard rates against the USD ceiling; either
+    // ceiling keeps the gate off.
+    let mut finder_usd = usd::UsdAccumulator::default();
+    finder_usd.accumulate(&outcome.usage_responses, finder_rates);
+    let usd_ceiling_pre_gate = usd_ceiling_micro
+        .is_some_and(|ceiling| finder_usd.micro_usd >= ceiling && finder_usd.micro_usd > 0);
+    let ceiling_pre_gate = token_ceiling_pre_gate || usd_ceiling_pre_gate;
     let gate_entered = !ceiling_pre_gate
         && !inputs
             .budgets
@@ -742,8 +789,19 @@ pub async fn run_engine<C: ChatClient>(
             .saturating_mul(lanes::LANES.len() as u64 + 1)
             .min(ceiling),
     };
-    let ceiling_fired =
+    let token_ceiling_fired =
         pooled_total_cap > 0 && pre_synth_tokens >= pooled_total_cap && pre_synth_tokens > 0;
+    // USD pre-synth launch check (CAD-119): finder + verifier
+    // judged spend (each stage at its own model's standard
+    // rates) against the pooled USD ceiling.
+    let mut verifier_usd = usd::UsdAccumulator::default();
+    for verified in &verified_all {
+        verifier_usd.accumulate(&verified.usage, verifier_rates);
+    }
+    let pre_synth_usd_micro = finder_usd.micro_usd.saturating_add(verifier_usd.micro_usd);
+    let usd_ceiling_fired = usd_ceiling_micro
+        .is_some_and(|ceiling| pre_synth_usd_micro >= ceiling && pre_synth_usd_micro > 0);
+    let ceiling_fired = token_ceiling_fired || usd_ceiling_fired;
     let synth_deadline_expired = inputs
         .budgets
         .deadline
@@ -772,6 +830,15 @@ pub async fn run_engine<C: ChatClient>(
         }
     };
     let ceiling_line = ceiling_fired.then(|| {
+        if usd_ceiling_fired && !token_ceiling_fired {
+            // USD is the sole binder: name it (and the judged
+            // basis) instead of the token figures.
+            return format!(
+                "USD ceiling reached (${} of ${} at standard rates).",
+                usd::format_micro_usd(pre_synth_usd_micro),
+                usd::format_micro_usd(usd_ceiling_micro.unwrap_or(0))
+            );
+        }
         format!(
             "Token ceiling reached ({pre_synth_tokens} reported tokens; cap {pooled_total_cap})."
         )
@@ -815,8 +882,10 @@ pub async fn run_engine<C: ChatClient>(
         // Cause-split (B1): the note is persisted provenance
         // (meta/capture/sticky) — an L3 ceiling gate-off must
         // never read as a deadline expiry that did not happen.
-        Some(if ceiling_pre_gate {
+        Some(if token_ceiling_pre_gate {
             "verifier gate incomplete: token_ceiling_pre_gate"
+        } else if usd_ceiling_pre_gate {
+            "verifier gate incomplete: usd_ceiling_pre_gate"
         } else {
             "verifier gate incomplete: pre_entry_deadline"
         })
@@ -828,12 +897,45 @@ pub async fn run_engine<C: ChatClient>(
     } else {
         None
     };
+    // USD missing-coverage accounting (CAD-119 rung 5): blind
+    // responses judge $0 but must never silently defeat a set
+    // ceiling — counted across stages and surfaced below.
+    // Operator-declared $0 rates judge Computed and never count.
+    let mut synth_usd = usd::UsdAccumulator::default();
+    if synth_stage.attempts > 0 && !synth_no_response {
+        synth_usd.add(synth_stage.usage.as_ref(), finder_rates);
+    }
+    let usd_missing_responses = finder_usd
+        .missing
+        .saturating_add(verifier_usd.missing)
+        .saturating_add(synth_usd.missing);
+    let usd_coverage_note = (usd_ceiling_micro.is_some() && usd_missing_responses > 0).then(|| {
+        format!(
+            "USD ceiling: {usd_missing_responses} response(s) reported no usable usage (judged $0, missing coverage)"
+        )
+    });
     let degraded_reason = outcome
         .degraded
         .as_deref()
         .or(gate_stage_note)
         .map(|note| synth::scrub_blob_field(note, inputs.secret.as_deref()))
         .filter(|note| !note.is_empty());
+    let degraded_reason = match (degraded_reason, &usd_coverage_note) {
+        (Some(base), Some(note)) => {
+            let note = synth::scrub_blob_field(note, inputs.secret.as_deref());
+            if note.is_empty() {
+                Some(base)
+            } else {
+                Some(format!("{base}; {note}"))
+            }
+        }
+        (Some(base), None) => Some(base),
+        (None, Some(note)) => {
+            let note = synth::scrub_blob_field(note, inputs.secret.as_deref());
+            (!note.is_empty()).then_some(note)
+        }
+        (None, None) => None,
+    };
     let capture_degraded = degraded_reason.is_some();
     // The summary carries the same scrubbed note as the wire
     // `degraded_reason` (M1): the blob summary is a persisted
@@ -938,6 +1040,7 @@ pub async fn run_engine<C: ChatClient>(
         run_id: ulid::Ulid::generate().to_string(),
         meta_stamp: &result.meta,
         degraded: capture_degraded,
+        degraded_reason: summary_degraded,
         finder_outcome: &outcome,
         clusters,
         verified: &verified_all,
@@ -951,6 +1054,14 @@ pub async fn run_engine<C: ChatClient>(
         lane_loop_stats: &lane_loop_stats,
         review_token_ceiling,
         bucket_token_wall: inputs.budgets.max_tokens,
+        synth_outcome: Some(synth_stage.outcome.as_str().to_string()),
+        synth_attempts: synth_stage.attempts,
+        ceiling_pre_gate,
+        review_usd_ceiling_micro: usd_ceiling_micro.unwrap_or(0),
+        pooled_judged_micro_usd: finder_usd
+            .micro_usd
+            .saturating_add(verifier_usd.micro_usd)
+            .saturating_add(synth_usd.micro_usd),
     });
 
     validate_review_result_v3(&result).map_err(|e| {

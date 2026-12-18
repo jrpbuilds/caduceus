@@ -138,6 +138,8 @@ fn ar_config(enabled: bool) -> AutoReviewConfig {
         token_ceiling: 6_000_000,
         budget_preset: caduceus::infra::config::BudgetPreset::Recommended,
         limits: caduceus::infra::config::ExpertLimits::default(),
+        usd_ceiling_micro: None,
+        usd_rates: Default::default(),
     }
 }
 
@@ -155,6 +157,8 @@ fn ar_config_drafts(enabled: bool, drafts: bool) -> AutoReviewConfig {
         token_ceiling: 6_000_000,
         budget_preset: caduceus::infra::config::BudgetPreset::Recommended,
         limits: caduceus::infra::config::ExpertLimits::default(),
+        usd_ceiling_micro: None,
+        usd_rates: Default::default(),
     }
 }
 

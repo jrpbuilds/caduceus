@@ -84,6 +84,15 @@ pub fn aggregate_usage_and_counts(
             prompt_tokens: prompt,
             completion_tokens: completion,
             total_tokens: total,
+            input_uncached: None,
+            cache_read: None,
+            cache_write: None,
+            output_visible: None,
+            reasoning: None,
+            reported_charged_micro_usd: None,
+            upstream_micro_usd: None,
+            is_byok: None,
+            legs_complete: false,
         })
     };
     (usage, counts)

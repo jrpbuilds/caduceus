@@ -549,3 +549,267 @@ fn rerun_command_invalid_plus_enabled_trusted_host_names_both_errors() {
     assert!(msg.contains("rerun_command"), "got: {msg}");
     assert!(msg.contains("auto_review.enabled"), "got: {msg}");
 }
+
+// USD ceiling surface (CAD-119): `usd_ceiling` + per-leg-category
+// `usd_rates` (decimal $/Mtok strings parsed exactly to integer
+// nano-USD/Mtok). Stage models arrive via RawEnv (finder
+// `llm.model`, optional verifier override); coverage validation
+// runs against the resolved pair.
+
+fn load_usd(
+    extra_auto_review: &str,
+    finder: Option<&str>,
+    verifier: Option<&str>,
+) -> Result<Config, CaduceusError> {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("config.yaml");
+    let body = format!(
+        "worker_command: [\"python3\", \"/tmp/bridge.py\"]\n\
+         state_dir: \"{}/state\"\n\
+         reduced_containment_acknowledged: true\n\
+         auto_review:\n{}",
+        dir.path().display(),
+        extra_auto_review
+    );
+    std::fs::write(&path, body).expect("write config");
+    let env = caduceus::infra::config::RawEnv {
+        caduceus_llm_model: finder.map(str::to_string),
+        caduceus_llm_model_verifier: verifier.map(str::to_string),
+        ..Default::default()
+    };
+    // `load_from_captured`: explicit file + captured env, and —
+    // unlike the canonical chain — no `gh auth token` resolution,
+    // so the pin is hermetic in CI as well as locally.
+    Config::load_from_captured(&path, &env)
+}
+
+const FINDER_RATES: &str = "  usd_rates:\n    \
+    deepseek-flash-latest: { input: \"0.30\", cache_read: \"0.006\", output: \"1.20\" }\n";
+
+#[test]
+fn usd_absent_defaults_unset() {
+    let cfg = load(&format!(
+        "{}auto_review:\n  enabled: false\n",
+        trusted_host_base()
+    ))
+    .expect("config loads");
+    assert_eq!(
+        caduceus::infra::config::review_usd_ceiling_micro(&cfg),
+        None,
+        "no usd_ceiling => USD governor off"
+    );
+    let rates = caduceus::infra::config::review_usd_rates(&cfg).expect("block present");
+    assert!(
+        rates.is_empty(),
+        "absent rates resolve empty, got: {rates:?}"
+    );
+}
+
+#[test]
+fn usd_ceiling_and_complete_rates_resolve() {
+    let cfg = load_usd(
+        "  usd_ceiling: 1.50\n  usd_rates:\n    \
+         deepseek-flash-latest: { input: \"0.30\", cache_read: \"0.006\", \
+         cache_write: \"0.30\", output: \"1.20\", reasoning: \"1.20\" }\n",
+        Some("deepseek-flash-latest"),
+        None,
+    )
+    .expect("config loads");
+    assert_eq!(
+        caduceus::infra::config::review_usd_ceiling_micro(&cfg),
+        Some(1_500_000),
+        "$1.50 ceiling resolves to integer micro-USD"
+    );
+    let rates = caduceus::infra::config::review_usd_rates(&cfg).expect("rates present");
+    let entry = rates
+        .get("deepseek-flash-latest")
+        .expect("finder entry present");
+    assert_eq!(entry.input_nano, 300_000_000, "\"0.30\" $/Mtok in nano");
+    assert_eq!(entry.cache_read_nano, 6_000_000, "\"0.006\" $/Mtok in nano");
+    assert_eq!(entry.cache_write_nano, Some(300_000_000));
+    assert_eq!(entry.output_nano, 1_200_000_000);
+    assert_eq!(entry.reasoning_nano, Some(1_200_000_000));
+    assert!(entry.long_context.is_none());
+}
+
+#[test]
+fn usd_long_context_resolves_partial_fields() {
+    let cfg = load_usd(
+        "  usd_ceiling: 2.00\n  usd_rates:\n    \
+         deepseek-flash-latest: { input: \"0.30\", cache_read: \"0.006\", \
+         output: \"1.20\", long_context: { threshold_tokens: 200000, output: \"2.40\" } }\n",
+        Some("deepseek-flash-latest"),
+        None,
+    )
+    .expect("config loads");
+    let rates = caduceus::infra::config::review_usd_rates(&cfg).expect("rates present");
+    let lc = rates
+        .get("deepseek-flash-latest")
+        .expect("finder entry")
+        .long_context
+        .as_ref()
+        .expect("long_context present");
+    assert_eq!(lc.threshold_tokens, 200_000);
+    assert_eq!(lc.output_nano, Some(2_400_000_000));
+    assert_eq!(
+        lc.input_nano, None,
+        "absent tier fields stay unset (base defaults)"
+    );
+}
+
+#[test]
+fn usd_ceiling_without_rates_is_load_error() {
+    let err = load_usd("  usd_ceiling: 1.50\n", Some("deepseek-flash-latest"), None)
+        .expect_err("ceiling without any rates must fail at load");
+    let msg = format!("{err}");
+    assert!(msg.contains("usd_rates"), "got: {msg}");
+}
+
+#[test]
+fn usd_ceiling_empty_rates_map_is_load_error() {
+    // An explicit `usd_rates: {}` is absent for load-contract
+    // purposes: required-rates error, never a fail-open ceiling.
+    let err = load_usd(
+        "  usd_ceiling: 1.50\n  usd_rates: {}\n",
+        Some("deepseek-flash-latest"),
+        None,
+    )
+    .expect_err("ceiling with an explicit empty rates map must fail at load");
+    let msg = format!("{err}");
+    assert!(
+        msg.contains("usd_rates is required while usd_ceiling is set"),
+        "got: {msg}"
+    );
+    assert!(
+        msg.contains("no entry for llm.model (finder) 'deepseek-flash-latest'"),
+        "coverage error names the finder model, got: {msg}"
+    );
+}
+
+#[test]
+fn usd_missing_finder_rate_is_load_error() {
+    let err = load_usd(
+        "  usd_ceiling: 1.50\n  usd_rates:\n    \
+         other-model: { input: \"0.30\", cache_read: \"0.006\", output: \"1.20\" }\n",
+        Some("deepseek-flash-latest"),
+        None,
+    )
+    .expect_err("finder model without a rate entry must fail at load");
+    let msg = format!("{err}");
+    assert!(
+        msg.contains("deepseek-flash-latest"),
+        "error names the uncovered finder model, got: {msg}"
+    );
+}
+
+#[test]
+fn usd_missing_verifier_rate_is_load_error() {
+    let err = load_usd(
+        &format!("  usd_ceiling: 1.50\n{FINDER_RATES}"),
+        Some("deepseek-flash-latest"),
+        Some("claude-haiku-5.5"),
+    )
+    .expect_err("verifier model without a rate entry must fail at load");
+    let msg = format!("{err}");
+    assert!(
+        msg.contains("claude-haiku-5.5"),
+        "error names the uncovered verifier model, got: {msg}"
+    );
+}
+
+#[test]
+fn usd_ceiling_must_be_positive() {
+    for literal in ["0", "-1.50", "0.0000001"] {
+        let err = load_usd(
+            &format!("  usd_ceiling: {literal}\n{FINDER_RATES}"),
+            Some("deepseek-flash-latest"),
+            None,
+        )
+        .expect_err("non-positive / sub-micro ceiling must fail at load");
+        let msg = format!("{err}");
+        assert!(msg.contains("usd_ceiling"), "{literal} => got: {msg}");
+    }
+}
+
+#[test]
+fn usd_missing_cache_read_rejected_when_ceiling_set() {
+    let err = load_usd(
+        "  usd_ceiling: 1.50\n  usd_rates:\n    \
+         deepseek-flash-latest: { input: \"0.30\", output: \"1.20\" }\n",
+        Some("deepseek-flash-latest"),
+        None,
+    )
+    .expect_err("cache_read rate is required while a ceiling is set");
+    let msg = format!("{err}");
+    assert!(msg.contains("cache_read"), "got: {msg}");
+}
+
+#[test]
+fn usd_cache_read_optional_when_ceiling_unset() {
+    let cfg = load_usd(
+        "  usd_rates:\n    \
+         deepseek-flash-latest: { input: \"0.30\", output: \"1.20\" }\n",
+        Some("deepseek-flash-latest"),
+        None,
+    )
+    .expect("rates without a ceiling are inert but loadable");
+    assert_eq!(
+        caduceus::infra::config::review_usd_ceiling_micro(&cfg),
+        None
+    );
+}
+
+#[test]
+fn usd_missing_input_rate_rejected() {
+    let err = load_usd(
+        "  usd_ceiling: 1.50\n  usd_rates:\n    \
+         deepseek-flash-latest: { cache_read: \"0.006\", output: \"1.20\" }\n",
+        Some("deepseek-flash-latest"),
+        None,
+    )
+    .expect_err("input rate is a required field of every entry");
+    let msg = format!("{err}");
+    assert!(msg.contains("input"), "got: {msg}");
+}
+
+#[test]
+fn usd_bad_rate_decimals_rejected() {
+    for bad in ["abc", "-1.00", "1.2.3", "0.0000000001", ""] {
+        let err = load_usd(
+            &format!(
+                "  usd_ceiling: 1.50\n  usd_rates:\n    \
+                 deepseek-flash-latest: {{ input: \"{bad}\", cache_read: \"0.006\", output: \"1.20\" }}\n"
+            ),
+            Some("deepseek-flash-latest"),
+            None,
+        )
+        .expect_err("malformed decimal rate must fail at load");
+        let msg = format!("{err}");
+        assert!(
+            msg.contains("usd_rates") && msg.contains("input"),
+            "{bad:?} => got: {msg}"
+        );
+    }
+}
+
+#[test]
+fn usd_zero_rates_are_legal() {
+    // Operator-declared free/local model: judged $0 by configuration.
+    let cfg = load_usd(
+        "  usd_ceiling: 1.00\n  usd_rates:\n    \
+         local-model: { input: \"0\", cache_read: \"0\", output: \"0\" }\n",
+        Some("local-model"),
+        None,
+    )
+    .expect("all-zero rates load (declared-free model)");
+    let rates = caduceus::infra::config::review_usd_rates(&cfg).expect("rates present");
+    assert_eq!(rates.get("local-model").expect("entry").input_nano, 0);
+}
+
+#[test]
+fn usd_ceiling_without_finder_model_is_load_error() {
+    let err = load_usd(&format!("  usd_ceiling: 1.50\n{FINDER_RATES}"), None, None)
+        .expect_err("ceiling set but llm.model unset cannot be covered");
+    let msg = format!("{err}");
+    assert!(msg.contains("llm.model"), "got: {msg}");
+}

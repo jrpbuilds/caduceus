@@ -136,6 +136,14 @@ name = "chat_client_test"
 path = "tests/llm/chat_client_test.rs"
 
 [[test]]
+name = "usage_extract_test"
+path = "tests/llm/usage_extract_test.rs"
+
+[[test]]
+name = "usd_ceiling_test"
+path = "tests/review/usd_ceiling_test.rs"
+
+[[test]]
 name = "llm_probe_test"
 path = "tests/llm/llm_probe_test.rs"
 

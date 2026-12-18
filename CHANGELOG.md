@@ -8,6 +8,22 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/).
 
 ### Added
 
+- **USD spend ceiling judged at standard rates (CAD-119).** New
+  `auto_review.usd_ceiling` (dollars) bounds per-review estimated spend
+  alongside the token ceiling, enforced at stage launch and before the
+  verifier gate. Judged spend uses a fairness precedence — upstream
+  undiscounted reported cost, then canonical token legs priced at
+  operator-declared standard undiscounted rates (`auto_review.usd_rates`,
+  nano-USD per Mtok per model, required while the ceiling is set), then
+  labelled partial-legs and totals fallbacks, then $0 with a counted
+  missing-coverage note; discounted/charged figures stay telemetry only.
+  Capture schema bumps to v8 (usage legs and cost witnesses, synth
+  outcome/attempts echoes, USD ceiling and pooled judged-spend echoes,
+  the `review_run_id` claim stamp for GT2 joins, and the
+  `degraded_reason` echo closing the CP4 P2 driver gap); v≤7 payloads
+  read back unchanged via serde defaults. Tier 1 provider
+  rows only (Experiential, OpenRouter, LiteLLM standard shape); see
+  `docs/auto-review.md`.
 - **LLM-provider circuit gate for review claims (#615, slice 1).**
   The review dispatch now checks an LLM-scoped circuit row keyed
   by the normalised `llm.base_url` origin alongside the legacy

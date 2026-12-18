@@ -1313,7 +1313,11 @@ async fn run_review_claim_in_process(
                 ..
             } = &err
             {
-                match crate::review::engine::capture::persist_capture(guard.state_dir(), partial) {
+                match crate::review::engine::capture::persist_capture(
+                    guard.state_dir(),
+                    partial,
+                    &run_id,
+                ) {
                     crate::review::engine::capture::CapturePersist::Written(_) => {}
                     crate::review::engine::capture::CapturePersist::Skipped(reason) => {
                         tracing::warn!(
@@ -1335,7 +1339,7 @@ async fn run_review_claim_in_process(
     // failure is harmless (retention prunes it), while a blob
     // without its capture would be a sweep gap. A refused
     // write warns and never alters the publish path.
-    match crate::review::engine::capture::persist_capture(guard.state_dir(), &capture) {
+    match crate::review::engine::capture::persist_capture(guard.state_dir(), &capture, &run_id) {
         crate::review::engine::capture::CapturePersist::Written(_) => {}
         crate::review::engine::capture::CapturePersist::Skipped(reason) => {
             tracing::warn!(

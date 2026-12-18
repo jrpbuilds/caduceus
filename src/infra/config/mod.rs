@@ -327,6 +327,58 @@ pub struct AutoReviewConfig {
     /// only accepted at load — under `budget_preset: expert`).
     #[serde(default)]
     pub limits: ExpertLimits,
+    /// Per-review USD ceiling in integer micro-USD, judged at
+    /// standard undiscounted rates (CAD-119); `None` = unset
+    /// (governor off, no USD line anywhere). Derived at load
+    /// from the YAML dollar value; never accumulated in floats.
+    #[serde(default)]
+    pub usd_ceiling_micro: Option<u64>,
+    /// Standard (undiscounted manufacturer-list) rates per
+    /// configured model id, integer nano-USD per million
+    /// tokens per leg category. Empty when unset. While a
+    /// ceiling is set every configured stage model must have
+    /// an entry (load error otherwise).
+    #[serde(default)]
+    pub usd_rates: std::collections::BTreeMap<String, UsdRates>,
+}
+
+/// Standard-rate card for one configured model id (CAD-119,
+/// fairness basis): manufacturer-list undiscounted prices as
+/// integer nano-USD per million tokens, per canonical leg
+/// category. `cache_write` defaults to `input` and `reasoning`
+/// to `output` at pricing time when unset.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UsdRates {
+    pub input_nano: u64,
+    pub cache_read_nano: u64,
+    #[serde(default)]
+    pub cache_write_nano: Option<u64>,
+    pub output_nano: u64,
+    #[serde(default)]
+    pub reasoning_nano: Option<u64>,
+    #[serde(default)]
+    pub long_context: Option<UsdLongContextRates>,
+}
+
+/// Long-context tier of a standard-rate card: applies to every
+/// leg of a response whose billable input reaches
+/// `threshold_tokens`; each unset leg falls back to the base
+/// card's rate for that leg.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UsdLongContextRates {
+    pub threshold_tokens: u64,
+    #[serde(default)]
+    pub input_nano: Option<u64>,
+    #[serde(default)]
+    pub cache_read_nano: Option<u64>,
+    #[serde(default)]
+    pub cache_write_nano: Option<u64>,
+    #[serde(default)]
+    pub output_nano: Option<u64>,
+    #[serde(default)]
+    pub reasoning_nano: Option<u64>,
 }
 
 /// Which review engine executes admitted reviews (Phase 1 §1.4
@@ -435,6 +487,35 @@ pub struct RawAutoReviewConfig {
     pub token_ceiling: Option<u64>,
     pub budget_preset: Option<String>,
     pub limits: Option<RawExpertLimits>,
+    pub usd_ceiling: Option<f64>,
+    pub usd_rates: Option<std::collections::BTreeMap<String, RawUsdRates>>,
+}
+
+/// Raw layer — one model's standard-rate card as written:
+/// decimal $/Mtok strings, parsed exactly to integer
+/// nano-USD/Mtok at resolution (never via floats).
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RawUsdRates {
+    pub input: Option<String>,
+    pub cache_read: Option<String>,
+    pub cache_write: Option<String>,
+    pub output: Option<String>,
+    pub reasoning: Option<String>,
+    pub long_context: Option<RawUsdLongContextRates>,
+}
+
+/// Raw layer — long-context tier as written (see
+/// [`UsdLongContextRates`]).
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RawUsdLongContextRates {
+    pub threshold_tokens: Option<u64>,
+    pub input: Option<String>,
+    pub cache_read: Option<String>,
+    pub cache_write: Option<String>,
+    pub output: Option<String>,
+    pub reasoning: Option<String>,
 }
 
 /// Raw layer — expert limit overrides as written (all `u64`;
@@ -1395,6 +1476,31 @@ impl Config {
             if token_ceiling == 0 {
                 errors.push("auto_review.token_ceiling must be > 0".to_string());
             }
+            // USD ceiling (CAD-119): YAML dollars convert once to
+            // integer micro-USD; the accounting itself never
+            // touches floats. Rates are standard (undiscounted)
+            // manufacturer-list decimal $/Mtok strings parsed
+            // exactly to integer nano-USD/Mtok.
+            let usd_ceiling_set = raw_ar.usd_ceiling.is_some();
+            let usd_ceiling_micro = match raw_ar.usd_ceiling {
+                None => None,
+                Some(value) if !value.is_finite() || value <= 0.0 => {
+                    errors.push("auto_review.usd_ceiling must be finite and > 0".to_string());
+                    None
+                }
+                Some(value) => {
+                    let micro = (value * 1_000_000.0).round();
+                    if micro < 1.0 || micro > u64::MAX as f64 {
+                        errors.push(
+                            "auto_review.usd_ceiling is outside the supported range".to_string(),
+                        );
+                        None
+                    } else {
+                        Some(micro as u64)
+                    }
+                }
+            };
+            let usd_rates = resolve_usd_rates(raw_ar.usd_rates, usd_ceiling_set, &mut errors);
             AutoReviewConfig {
                 enabled: raw_ar.enabled.unwrap_or(false),
                 draft_pull_requests: raw_ar.draft_pull_requests.unwrap_or(false),
@@ -1411,6 +1517,8 @@ impl Config {
                 token_ceiling,
                 budget_preset,
                 limits,
+                usd_ceiling_micro,
+                usd_rates,
             }
         });
         if let Some(ar) = &auto_review {
@@ -1499,6 +1607,41 @@ impl Config {
             if let Some(value) = value {
                 if let Err(message) = validate_model_shape(field, value) {
                     errors.push(message);
+                }
+            }
+        }
+
+        // USD stage-model coverage (CAD-119): while a ceiling is
+        // set, every configured stage model needs a standard-rate
+        // entry — silent free-riding on unknown rates is the
+        // silent-failure class load validation exists to remove.
+        if let Some(ar) = &auto_review {
+            // Ungated on map emptiness: an absent or explicitly
+            // empty rates map reports here as missing entries for
+            // both stage models (the required-rates error in
+            // `resolve_usd_rates` names the map itself).
+            if ar.usd_ceiling_micro.is_some() {
+                let stage_models = [
+                    ("llm.model (finder)", llm.model.as_deref()),
+                    (
+                        "llm.verifier_model (verifier, resolved)",
+                        llm.verifier_model.as_deref().or(llm.model.as_deref()),
+                    ),
+                ];
+                for (label, model) in stage_models {
+                    match model {
+                        None => errors.push(format!(
+                            "auto_review.usd_ceiling requires {label} to be set \
+                             (rate coverage cannot be established)"
+                        )),
+                        Some(model) if !ar.usd_rates.contains_key(model) => {
+                            errors.push(format!(
+                                "auto_review.usd_rates has no entry for {label} \
+                                 '{model}' (required while usd_ceiling is set)"
+                            ));
+                        }
+                        _ => {}
+                    }
                 }
             }
         }
@@ -2026,6 +2169,200 @@ pub fn review_budget_preset(cfg: &Config) -> BudgetPreset {
 /// otherwise (mirrors [`review_token_ceiling`]).
 pub fn review_expert_limits(cfg: &Config) -> ExpertLimits {
     cfg.auto_review().map(|ar| ar.limits).unwrap_or_default()
+}
+
+/// Resolved USD ceiling in integer micro-USD, or `None` when
+/// unset (the USD governor is off; mirrors
+/// [`review_token_ceiling`]'s absent-block posture).
+pub fn review_usd_ceiling_micro(cfg: &Config) -> Option<u64> {
+    cfg.auto_review().and_then(|ar| ar.usd_ceiling_micro)
+}
+
+/// Resolved standard-rate cards keyed by configured model id,
+/// or `None` when no `auto_review` block is present.
+pub fn review_usd_rates(cfg: &Config) -> Option<&std::collections::BTreeMap<String, UsdRates>> {
+    cfg.auto_review().map(|ar| &ar.usd_rates)
+}
+
+/// Parse one decimal $/Mtok rate string exactly into integer
+/// nano-USD per million tokens (CAD-119). Accepts plain
+/// non-negative decimals (`"0.30"`, `"1"`, `".5"`); rejects
+/// signs, exponents, sub-nano precision (more than 9 fractional
+/// digits) and overflow rather than rounding silently.
+fn parse_usd_rate_nano(raw: &str) -> Option<u64> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let (int_part, frac_part) = match raw.split_once('.') {
+        Some((int_part, frac_part)) => (int_part, frac_part),
+        None => (raw, ""),
+    };
+    if int_part.is_empty() && frac_part.is_empty() {
+        return None;
+    }
+    if !int_part.bytes().all(|b| b.is_ascii_digit())
+        || !frac_part.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    if frac_part.len() > 9 {
+        return None;
+    }
+    let int_value: u64 = if int_part.is_empty() {
+        0
+    } else {
+        int_part.parse().ok()?
+    };
+    let mut nano = int_value.checked_mul(1_000_000_000)?;
+    if !frac_part.is_empty() {
+        let frac_value: u64 = frac_part.parse().ok()?;
+        let scale = 10u64.checked_pow((9 - frac_part.len()) as u32)?;
+        nano = nano.checked_add(frac_value.checked_mul(scale)?)?;
+    }
+    Some(nano)
+}
+
+/// Resolve one raw rate field at `path`: malformed decimals are
+/// always a load error; absence is an error only when
+/// `required` (the caller applies the ceiling-set rule for
+/// `cache_read`).
+fn usd_rate_required(
+    path: &str,
+    raw: Option<&String>,
+    required: bool,
+    errors: &mut Vec<String>,
+) -> Option<u64> {
+    match raw {
+        Some(value) => match parse_usd_rate_nano(value) {
+            Some(nano) => Some(nano),
+            None => {
+                errors.push(format!(
+                    "{path}: '{value}' is not a non-negative decimal $/Mtok value"
+                ));
+                None
+            }
+        },
+        None if required => {
+            errors.push(format!("{path} is required"));
+            None
+        }
+        None => None,
+    }
+}
+
+/// Resolve the raw `usd_rates` map into standard-rate cards.
+/// `input`/`output` are always required per entry; `cache_read`
+/// is required while a ceiling is set (the discount is too
+/// large to guess silently in either direction); `cache_write`
+/// and `reasoning` stay optional with pricing-time defaults.
+fn resolve_usd_rates(
+    raw: Option<std::collections::BTreeMap<String, RawUsdRates>>,
+    ceiling_set: bool,
+    errors: &mut Vec<String>,
+) -> std::collections::BTreeMap<String, UsdRates> {
+    let mut resolved = std::collections::BTreeMap::new();
+    let Some(raw_map) = raw else {
+        if ceiling_set {
+            errors.push("auto_review.usd_rates is required while usd_ceiling is set".to_string());
+        }
+        return resolved;
+    };
+    if ceiling_set && raw_map.is_empty() {
+        // An explicit empty map (`usd_rates: {}`) is absent for
+        // load-contract purposes: no model can be priced, so the
+        // ceiling would silently never bind.
+        errors.push("auto_review.usd_rates is required while usd_ceiling is set".to_string());
+    }
+    for (model, entry) in raw_map {
+        let base = format!("auto_review.usd_rates.{model}");
+        let input_nano =
+            usd_rate_required(&format!("{base}.input"), entry.input.as_ref(), true, errors)
+                .unwrap_or(0);
+        let cache_read_nano = usd_rate_required(
+            &format!("{base}.cache_read"),
+            entry.cache_read.as_ref(),
+            ceiling_set,
+            errors,
+        )
+        .unwrap_or(0);
+        let cache_write_nano = usd_rate_required(
+            &format!("{base}.cache_write"),
+            entry.cache_write.as_ref(),
+            false,
+            errors,
+        );
+        let output_nano = usd_rate_required(
+            &format!("{base}.output"),
+            entry.output.as_ref(),
+            true,
+            errors,
+        )
+        .unwrap_or(0);
+        let reasoning_nano = usd_rate_required(
+            &format!("{base}.reasoning"),
+            entry.reasoning.as_ref(),
+            false,
+            errors,
+        );
+        let long_context = entry.long_context.map(|lc| {
+            let lc_base = format!("{base}.long_context");
+            let threshold_tokens = match lc.threshold_tokens {
+                Some(v) if v > 0 => v,
+                _ => {
+                    errors.push(format!(
+                        "{lc_base}.threshold_tokens is required and must be > 0"
+                    ));
+                    0
+                }
+            };
+            UsdLongContextRates {
+                threshold_tokens,
+                input_nano: usd_rate_required(
+                    &format!("{lc_base}.input"),
+                    lc.input.as_ref(),
+                    false,
+                    errors,
+                ),
+                cache_read_nano: usd_rate_required(
+                    &format!("{lc_base}.cache_read"),
+                    lc.cache_read.as_ref(),
+                    false,
+                    errors,
+                ),
+                cache_write_nano: usd_rate_required(
+                    &format!("{lc_base}.cache_write"),
+                    lc.cache_write.as_ref(),
+                    false,
+                    errors,
+                ),
+                output_nano: usd_rate_required(
+                    &format!("{lc_base}.output"),
+                    lc.output.as_ref(),
+                    false,
+                    errors,
+                ),
+                reasoning_nano: usd_rate_required(
+                    &format!("{lc_base}.reasoning"),
+                    lc.reasoning.as_ref(),
+                    false,
+                    errors,
+                ),
+            }
+        });
+        resolved.insert(
+            model,
+            UsdRates {
+                input_nano,
+                cache_read_nano,
+                cache_write_nano,
+                output_nano,
+                reasoning_nano,
+                long_context,
+            },
+        );
+    }
+    resolved
 }
 
 /// Resolve one expert `usize` limit: absent stays absent, zero

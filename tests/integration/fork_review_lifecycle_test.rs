@@ -96,6 +96,8 @@ async fn fork_review_lifecycle_end_to_end() {
         token_ceiling: 6_000_000,
         budget_preset: caduceus::infra::config::BudgetPreset::Recommended,
         limits: caduceus::infra::config::ExpertLimits::default(),
+        usd_ceiling_micro: None,
+        usd_rates: Default::default(),
     });
 
     let fork_url = h.fork_url();

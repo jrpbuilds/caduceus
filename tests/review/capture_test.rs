@@ -82,6 +82,15 @@ fn usage(prompt: u64) -> Option<TokenUsage> {
         prompt_tokens: Some(prompt),
         completion_tokens: Some(5),
         total_tokens: Some(prompt + 5),
+        input_uncached: None,
+        cache_read: None,
+        cache_write: None,
+        output_visible: None,
+        reasoning: None,
+        reported_charged_micro_usd: None,
+        upstream_micro_usd: None,
+        is_byok: None,
+        legs_complete: false,
     })
 }
 
@@ -197,6 +206,7 @@ fn assembly<'a>(
         run_id: ulid::Ulid::generate().to_string(),
         meta_stamp,
         degraded: false,
+        degraded_reason: None,
         finder_outcome: finder,
         clusters,
         verified,
@@ -210,6 +220,11 @@ fn assembly<'a>(
         lane_loop_stats: &[],
         review_token_ceiling: 0,
         bucket_token_wall: 0,
+        synth_outcome: None,
+        synth_attempts: 0,
+        ceiling_pre_gate: false,
+        review_usd_ceiling_micro: 0,
+        pooled_judged_micro_usd: 0,
     }
 }
 
@@ -855,10 +870,14 @@ fn h1_store_dir_mode_and_symlink_refusal() {
     let meta = meta();
     let finder = finder_outcome(Vec::new(), Vec::new());
     let record = assemble_capture(assembly(&meta, &finder, &[], &[], &[], &no_truncation()));
-    let outcome = persist_capture(&state, &record);
+    let outcome = persist_capture(&state, &record, "claim-h1");
     assert!(
         matches!(outcome, CapturePersist::Written(_)),
         "fresh persist writes the record"
+    );
+    assert_eq!(
+        record.review_run_id, "",
+        "persist stamps a clone; the caller's record is never mutated"
     );
     assert_eq!(
         mode_of(&state.join(CAPTURE_DIR_NAME)),
@@ -874,7 +893,7 @@ fn h1_store_dir_mode_and_symlink_refusal() {
     std::fs::create_dir_all(&state2).expect("state2 dir");
     std::fs::create_dir_all(&target).expect("target dir");
     std::os::unix::fs::symlink(&target, state2.join(CAPTURE_DIR_NAME)).expect("plant symlink");
-    let outcome = persist_capture(&state2, &record);
+    let outcome = persist_capture(&state2, &record, "claim-h1");
     assert!(
         matches!(outcome, CapturePersist::Skipped("capture_dir_refused")),
         "symlinked capture dir refused"
@@ -898,7 +917,7 @@ fn h2_file_mode_naming_and_distinct_runs() {
     let mut first = assembly(&meta, &finder, &[], &[], &[], &truncated);
     let first_run_id = ulid::Ulid::generate().to_string();
     first.run_id = first_run_id.clone();
-    let first_path = match persist_capture(&state, &assemble_capture(first)) {
+    let first_path = match persist_capture(&state, &assemble_capture(first), "claim-h2") {
         CapturePersist::Written(path) => path,
         CapturePersist::Skipped(_) => panic!("first persist skipped"),
     };
@@ -912,10 +931,15 @@ fn h2_file_mode_naming_and_distinct_runs() {
         format!("run-{first_run_id}.json"),
         "capture file naming is run-<ulid>.json"
     );
+    let first_text = std::fs::read_to_string(&first_path).expect("first capture readable");
+    assert!(
+        first_text.contains("\"review_run_id\":\"claim-h2\""),
+        "written record carries the claim ULID stamp (GT2 join)"
+    );
 
     let mut second = assembly(&meta, &finder, &[], &[], &[], &truncated);
     second.run_id = ulid::Ulid::generate().to_string();
-    let second_path = match persist_capture(&state, &assemble_capture(second)) {
+    let second_path = match persist_capture(&state, &assemble_capture(second), "claim-h2b") {
         CapturePersist::Written(path) => path,
         CapturePersist::Skipped(_) => panic!("second persist skipped"),
     };
@@ -938,7 +962,7 @@ fn h3_future_schema_refuses_and_current_passes() {
     let meta = meta();
     let finder = finder_outcome(Vec::new(), Vec::new());
     let record = assemble_capture(assembly(&meta, &finder, &[], &[], &[], &no_truncation()));
-    let outcome = persist_capture(&state, &record);
+    let outcome = persist_capture(&state, &record, "claim-h1");
     assert!(
         matches!(outcome, CapturePersist::Skipped("future_capture_schema")),
         "future schema refuses the persist"
@@ -958,7 +982,7 @@ fn h3_future_schema_refuses_and_current_passes() {
     )
     .expect("plant current record");
     std::fs::remove_file(&future_path).expect("remove future record");
-    let outcome = persist_capture(&state, &record);
+    let outcome = persist_capture(&state, &record, "claim-h1");
     assert!(
         matches!(outcome, CapturePersist::Written(_)),
         "current schema twin persists normally"
@@ -979,7 +1003,7 @@ fn h4_unwritable_dir_skips_without_error() {
     let meta = meta();
     let finder = finder_outcome(Vec::new(), Vec::new());
     let record = assemble_capture(assembly(&meta, &finder, &[], &[], &[], &no_truncation()));
-    let outcome = persist_capture(&state, &record);
+    let outcome = persist_capture(&state, &record, "claim-h1");
     std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))
         .expect("restore capture dir mode");
     assert!(
@@ -1315,7 +1339,7 @@ fn span_read_wire_byte_shape_and_schema_version_4() {
         r#"{"failed":"secret_denied"}"#,
         r#"{"failed":"invalid_range"}"#,
         r#"{"failed":"blob_error"}"#,
-        r#""capture_schema_version":7"#,
+        r#""capture_schema_version":8"#,
     ] {
         assert!(bytes.contains(needle), "wire shape carries {needle}");
     }
@@ -1365,7 +1389,7 @@ fn schema_stamp_machine_cells() {
         std::fs::create_dir_all(&dir).expect("capture dir");
         std::fs::write(stamp_path(&dir), "99").expect("seed future stamp");
         std::fs::write(dir.join("run-GARBAGE.json"), b"not json").expect("plant garbage");
-        let outcome = persist_capture(&state, &empty_record());
+        let outcome = persist_capture(&state, &empty_record(), "claim-empty");
         assert!(
             matches!(outcome, CapturePersist::Skipped("future_capture_schema")),
             "future stamp refuses without scanning"
@@ -1388,7 +1412,7 @@ fn schema_stamp_machine_cells() {
             br#"{"capture_schema_version":99}"#,
         )
         .expect("plant future record");
-        let outcome = persist_capture(&state, &empty_record());
+        let outcome = persist_capture(&state, &empty_record(), "claim-empty");
         assert!(
             matches!(outcome, CapturePersist::Skipped("future_capture_schema")),
             "scan fallback finds the future record"
@@ -1405,7 +1429,7 @@ fn schema_stamp_machine_cells() {
         let state = root.join("state");
         let dir = state.join(CAPTURE_DIR_NAME);
         std::fs::create_dir_all(&dir).expect("capture dir");
-        let outcome = persist_capture(&state, &empty_record());
+        let outcome = persist_capture(&state, &empty_record(), "claim-empty");
         assert!(
             matches!(outcome, CapturePersist::Written(_)),
             "clean dir persists"
@@ -1420,7 +1444,7 @@ fn schema_stamp_machine_cells() {
         let dir = state.join(CAPTURE_DIR_NAME);
         std::fs::create_dir_all(&dir).expect("capture dir");
         std::fs::write(stamp_path(&dir), "0").expect("seed older stamp");
-        let outcome = persist_capture(&state, &empty_record());
+        let outcome = persist_capture(&state, &empty_record(), "claim-empty");
         assert!(
             matches!(outcome, CapturePersist::Written(_)),
             "older stamp scans clean and persists"
@@ -1435,7 +1459,7 @@ fn schema_stamp_machine_cells() {
         let dir = state.join(CAPTURE_DIR_NAME);
         std::fs::create_dir_all(&dir).expect("capture dir");
         std::fs::write(stamp_path(&dir), "not-a-version").expect("seed malformed stamp");
-        let outcome = persist_capture(&state, &empty_record());
+        let outcome = persist_capture(&state, &empty_record(), "claim-empty");
         assert!(
             matches!(outcome, CapturePersist::Written(_)),
             "malformed stamp falls back to a clean scan"
@@ -1456,7 +1480,7 @@ fn schema_stamp_machine_cells() {
             br#"{"capture_schema_version":99}"#,
         )
         .expect("plant future record");
-        let outcome = persist_capture(&state, &empty_record());
+        let outcome = persist_capture(&state, &empty_record(), "claim-empty");
         assert!(
             matches!(outcome, CapturePersist::Skipped("future_capture_schema")),
             "malformed stamp still scans and refuses"
@@ -1483,7 +1507,7 @@ fn v3_record_in_dir_self_heals_under_v4_writer() {
     std::fs::write(stamp_path(&dir), "3").expect("seed v3 stamp");
     let v3 = br#"{"capture_schema_version":3,"run_id":"01V3ROW","finder_lane_usage_responses":[]}"#;
     std::fs::write(dir.join("run-01V3ROW.json"), v3).expect("plant v3 record");
-    let outcome = persist_capture(&state, &empty_record());
+    let outcome = persist_capture(&state, &empty_record(), "claim-empty");
     assert!(
         matches!(outcome, CapturePersist::Written(_)),
         "v3 dir persists under the v4 writer"
@@ -1576,7 +1600,7 @@ fn schema_stamp_symlink_is_replaced_never_followed() {
     std::fs::write(&victim, "99").expect("plant victim");
     std::os::unix::fs::symlink(&victim, stamp_path(&dir)).expect("plant stamp symlink");
 
-    let outcome = persist_capture(&state, &empty_record());
+    let outcome = persist_capture(&state, &empty_record(), "claim-empty");
     assert!(
         matches!(outcome, CapturePersist::Written(_)),
         "symlink stamp treated as absent; clean scan persists"
@@ -1614,7 +1638,7 @@ fn schema_stamp_fifo_is_scan_fallback_never_opened() {
         .expect("mkfifo runs");
     assert!(status.success(), "fifo stamp planted");
 
-    let outcome = persist_capture(&state, &empty_record());
+    let outcome = persist_capture(&state, &empty_record(), "claim-empty");
     assert!(
         matches!(outcome, CapturePersist::Written(_)),
         "fifo stamp treated as absent; clean scan persists"
@@ -1637,7 +1661,7 @@ fn uncreatable_capture_dir_is_unavailable() {
     std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o500))
         .expect("make parent read-only");
 
-    let outcome = persist_capture(&state, &empty_record());
+    let outcome = persist_capture(&state, &empty_record(), "claim-empty");
     std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o700))
         .expect("restore parent mode");
     assert!(
@@ -1969,6 +1993,7 @@ fn o6_ok_capture_carries_lane_strata_and_echo_verbatim() {
         run_id: ulid::Ulid::generate().to_string(),
         meta_stamp: &meta,
         degraded: false,
+        degraded_reason: None,
         finder_outcome: &finder,
         clusters: &[],
         verified: &[],
@@ -1982,6 +2007,11 @@ fn o6_ok_capture_carries_lane_strata_and_echo_verbatim() {
         lane_loop_stats: &lane_loop_stats,
         review_token_ceiling: 0,
         bucket_token_wall: 0,
+        synth_outcome: None,
+        synth_attempts: 0,
+        ceiling_pre_gate: false,
+        review_usd_ceiling_micro: 0,
+        pooled_judged_micro_usd: 0,
     });
     let concat: Vec<Option<TokenUsage>> = record
         .finder_lane_usage_responses
@@ -2030,7 +2060,7 @@ fn o6_ok_capture_carries_lane_strata_and_echo_verbatim() {
     let bytes = serde_json::to_vec(&record).expect("serialise record");
     let text = String::from_utf8(bytes).expect("utf8 record");
     assert!(
-        text.contains("\"capture_schema_version\":7"),
+        text.contains("\"capture_schema_version\":8"),
         "serialised schema integer is the current bump"
     );
     assert!(
@@ -2091,6 +2121,8 @@ fn o6_partial_capture_inventory() {
         secret: None,
         review_token_ceiling: 0,
         bucket_token_wall: 0,
+        review_usd_ceiling_micro: 0,
+        pooled_judged_micro_usd: 0,
     });
     assert!(record.degraded, "partial record never reads completed");
     assert!(!record.gate_ran, "partial record carries no gate run");
@@ -2156,6 +2188,8 @@ fn o6_no_publish_rendering_never_shows_record_content() {
         secret: None,
         review_token_ceiling: 0,
         bucket_token_wall: 0,
+        review_usd_ceiling_micro: 0,
+        pooled_judged_micro_usd: 0,
     });
     let err = caduceus::CaduceusError::NoPublish {
         capture: Some(Box::new(record)),
@@ -2200,6 +2234,8 @@ fn o6_lane_failure_message_scrubs_configured_secret() {
         secret: Some(SECRET),
         review_token_ceiling: 0,
         bucket_token_wall: 0,
+        review_usd_ceiling_micro: 0,
+        pooled_judged_micro_usd: 0,
     });
     assert_eq!(record.lane_failures.len(), 1, "echo row survives scrub");
     assert!(
@@ -2232,8 +2268,10 @@ fn o6_partial_persists_and_future_dir_refuses() {
         secret: None,
         review_token_ceiling: 0,
         bucket_token_wall: 0,
+        review_usd_ceiling_micro: 0,
+        pooled_judged_micro_usd: 0,
     });
-    let outcome = persist_capture(&state, &record);
+    let outcome = persist_capture(&state, &record, "claim-h1");
     let path = match outcome {
         CapturePersist::Written(path) => path,
         CapturePersist::Skipped(_) => panic!("partial persist skipped"),
@@ -2241,7 +2279,7 @@ fn o6_partial_persists_and_future_dir_refuses() {
     let bytes = std::fs::read(&path).expect("read partial record");
     let text = String::from_utf8(bytes).expect("utf8 partial record");
     assert!(
-        text.contains("\"capture_schema_version\":7"),
+        text.contains("\"capture_schema_version\":8"),
         "persisted partial carries the bumped schema integer"
     );
 
@@ -2253,7 +2291,7 @@ fn o6_partial_persists_and_future_dir_refuses() {
         br#"{"capture_schema_version":99}"#,
     )
     .expect("plant future record");
-    let outcome = persist_capture(&state2, &record);
+    let outcome = persist_capture(&state2, &record, "claim-h1");
     assert!(
         matches!(outcome, CapturePersist::Skipped("future_capture_schema")),
         "future schema refuses the partial persist"
@@ -2283,6 +2321,15 @@ fn pooled_finder_attribution_from_lane_rows() {
                     prompt_tokens: Some(30),
                     completion_tokens: Some(20),
                     total_tokens: None,
+                    input_uncached: None,
+                    cache_read: None,
+                    cache_write: None,
+                    output_visible: None,
+                    reasoning: None,
+                    reported_charged_micro_usd: None,
+                    upstream_micro_usd: None,
+                    is_byok: None,
+                    legs_complete: false,
                 }),
                 None,
             ],
@@ -2306,7 +2353,8 @@ fn pooled_finder_attribution_from_lane_rows() {
     let record = assemble_capture(CaptureAssembly {
         run_id: ulid::Ulid::generate().to_string(),
         meta_stamp: &meta,
-        degraded: false,
+        degraded: true,
+        degraded_reason: Some("verifier gate incomplete: usd_ceiling_pre_gate".to_string()),
         finder_outcome: &finder,
         clusters: &[],
         verified: &[],
@@ -2320,10 +2368,15 @@ fn pooled_finder_attribution_from_lane_rows() {
         lane_loop_stats: &lane_loop_stats,
         review_token_ceiling: 6_000_000,
         bucket_token_wall: 1_800_000,
+        synth_outcome: Some("synth_final".to_string()),
+        synth_attempts: 2,
+        ceiling_pre_gate: true,
+        review_usd_ceiling_micro: 750_000,
+        pooled_judged_micro_usd: 301_200,
     });
     assert_eq!(
-        record.capture_schema_version, 7,
-        "current schema stamps the pooled-attribution shape"
+        record.capture_schema_version, 8,
+        "v8 stamps the pooled-attribution, synth-outcome and USD echo shape"
     );
     assert_eq!(
         record.pooled_finder_tokens, 90,
@@ -2346,6 +2399,48 @@ fn pooled_finder_attribution_from_lane_rows() {
     );
     assert_eq!(record.review_token_ceiling, 6_000_000);
     assert_eq!(record.bucket_token_wall, 1_800_000);
+    assert!(record.degraded, "v8 test run reads degraded");
+    assert_eq!(
+        record.degraded_reason.as_deref(),
+        Some("verifier gate incomplete: usd_ceiling_pre_gate"),
+        "v8 echoes the scrubbed degraded-driver reason (CP4 P2)"
+    );
+    assert_eq!(
+        record.review_run_id, "",
+        "assembled records carry no claim stamp until persist (GT2)"
+    );
+    assert_eq!(
+        record.synth_outcome.as_deref(),
+        Some("synth_final"),
+        "v7 echoes the synth outcome string"
+    );
+    assert_eq!(
+        record.synth_attempts, 2,
+        "v7 echoes the synth attempt count"
+    );
+    assert!(
+        record.ceiling_pre_gate,
+        "v7 echoes the pre-gate ceiling flag"
+    );
+    assert_eq!(
+        record.review_usd_ceiling_micro, 750_000,
+        "v7 echoes the configured USD ceiling (micro, 0 = unset)"
+    );
+    assert_eq!(
+        record.pooled_judged_micro_usd, 301_200,
+        "v7 echoes pooled judged USD spend (visibility only)"
+    );
+    let json = serde_json::to_string(&record).expect("record serialises");
+    for key in [
+        "\"synth_outcome\":\"synth_final\"",
+        "\"synth_attempts\":2",
+        "\"ceiling_pre_gate\":true",
+        "\"review_usd_ceiling_micro\":750000",
+        "\"pooled_judged_micro_usd\":301200",
+        "\"degraded_reason\":\"verifier gate incomplete: usd_ceiling_pre_gate\"",
+    ] {
+        assert!(json.contains(key), "capture JSON carries {key}");
+    }
 }
 
 /// L4-S1 visibility on the partial path: one completed lane
@@ -2377,12 +2472,34 @@ fn pooled_finder_attribution_partial_rows() {
         secret: None,
         review_token_ceiling: 6_000_000,
         bucket_token_wall: 3_400_000,
+        review_usd_ceiling_micro: 0,
+        pooled_judged_micro_usd: 0,
     });
     assert_eq!(record.pooled_finder_tokens, 42);
     assert_eq!(record.dominant_finder_lane.as_deref(), Some("security"));
     assert_eq!(record.finder_lane_loop_stats[0].finder_tokens, 42);
     assert_eq!(record.review_token_ceiling, 6_000_000);
     assert_eq!(record.bucket_token_wall, 3_400_000);
+    assert_eq!(
+        record.synth_outcome, None,
+        "partial rows carry no synth outcome (synth never ran)"
+    );
+    assert_eq!(
+        record.synth_attempts, 0,
+        "partial rows carry zero synth attempts"
+    );
+    assert!(
+        !record.ceiling_pre_gate,
+        "partial rows carry a false pre-gate ceiling flag"
+    );
+    assert_eq!(
+        record.review_usd_ceiling_micro, 0,
+        "partial rows echo the unset USD ceiling sentinel"
+    );
+    assert_eq!(
+        record.degraded_reason, None,
+        "partial rows carry no degraded-driver reason (CP4 P2)"
+    );
 
     let empty = assemble_partial_capture(PartialCaptureAssembly {
         run_id: ulid::Ulid::generate().to_string(),
@@ -2398,6 +2515,8 @@ fn pooled_finder_attribution_partial_rows() {
         secret: None,
         review_token_ceiling: 0,
         bucket_token_wall: 0,
+        review_usd_ceiling_micro: 0,
+        pooled_judged_micro_usd: 0,
     });
     assert_eq!(empty.pooled_finder_tokens, 0);
     assert_eq!(empty.dominant_finder_lane, None);
@@ -2435,6 +2554,8 @@ fn dominant_lane_tie_breaks_first_and_zero_is_none() {
             secret: None,
             review_token_ceiling: 0,
             bucket_token_wall: 0,
+            review_usd_ceiling_micro: 0,
+            pooled_judged_micro_usd: 0,
         })
     };
 
@@ -2508,6 +2629,8 @@ fn pooled_attribution_pairs_by_lane_id_not_position() {
         secret: None,
         review_token_ceiling: 0,
         bucket_token_wall: 0,
+        review_usd_ceiling_micro: 0,
+        pooled_judged_micro_usd: 0,
     });
     assert_eq!(record.pooled_finder_tokens, 65);
     assert_eq!(record.dominant_finder_lane.as_deref(), Some("security"));
@@ -2521,4 +2644,34 @@ fn pooled_attribution_pairs_by_lane_id_not_position() {
         vec![("security", 50), ("correctness", 15)],
         "each stats row carries its own lane's tokens"
     );
+}
+
+/// CAD-119 read-compat: a pre-legs TokenUsage payload (the
+/// prompt/completion/total trio only, as persisted by
+/// capture schemas up to v6) deserialises with every
+/// disjoint leg and cost witness absent and
+/// `legs_complete` false — None is preserved, never read
+/// as an observed zero.
+#[test]
+fn token_usage_old_shape_deserialises_with_absent_legs() {
+    let usage: TokenUsage =
+        serde_json::from_str(r#"{"prompt_tokens":11,"completion_tokens":7,"total_tokens":18}"#)
+            .expect("old trio shape deserialises");
+    assert_eq!(usage.prompt_tokens, Some(11));
+    assert_eq!(usage.completion_tokens, Some(7));
+    assert_eq!(usage.total_tokens, Some(18));
+    assert_eq!(usage.input_uncached, None);
+    assert_eq!(usage.cache_read, None);
+    assert_eq!(usage.cache_write, None);
+    assert_eq!(usage.output_visible, None);
+    assert_eq!(usage.reasoning, None);
+    assert_eq!(usage.reported_charged_micro_usd, None);
+    assert_eq!(usage.upstream_micro_usd, None);
+    assert_eq!(usage.is_byok, None);
+    assert!(!usage.legs_complete);
+
+    let empty: TokenUsage = serde_json::from_str("{}").expect("empty object deserialises");
+    assert_eq!(empty.prompt_tokens, None);
+    assert_eq!(empty.input_uncached, None);
+    assert!(!empty.legs_complete);
 }

@@ -316,6 +316,8 @@ async fn merged_pr_publishes_when_cancel_disabled() {
             token_ceiling: 6_000_000,
             budget_preset: caduceus::infra::config::BudgetPreset::Recommended,
             limits: caduceus::infra::config::ExpertLimits::default(),
+            usd_ceiling_micro: None,
+            usd_rates: Default::default(),
         });
         cfg
     };
@@ -1519,6 +1521,8 @@ fn new_comment_cfg(mut cfg: Config) -> Config {
         token_ceiling: 6_000_000,
         budget_preset: caduceus::infra::config::BudgetPreset::Recommended,
         limits: caduceus::infra::config::ExpertLimits::default(),
+        usd_ceiling_micro: None,
+        usd_rates: Default::default(),
     });
     cfg
 }

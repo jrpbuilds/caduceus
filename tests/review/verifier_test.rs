@@ -80,6 +80,15 @@ fn json_response(body: &str) -> CaduceusResult<ChatResponse> {
             prompt_tokens: Some(10),
             completion_tokens: Some(5),
             total_tokens: Some(15),
+            input_uncached: None,
+            cache_read: None,
+            cache_write: None,
+            output_visible: None,
+            reasoning: None,
+            reported_charged_micro_usd: None,
+            upstream_micro_usd: None,
+            is_byok: None,
+            legs_complete: false,
         }),
         model: "fake-model".to_string(),
         finish_reason: Some("stop".to_string()),
@@ -1831,6 +1840,15 @@ async fn l4_repair_guard_uses_stage_accumulation() {
             prompt_tokens: Some(600),
             completion_tokens: Some(0),
             total_tokens: Some(600),
+            input_uncached: None,
+            cache_read: None,
+            cache_write: None,
+            output_visible: None,
+            reasoning: None,
+            reported_charged_micro_usd: None,
+            upstream_micro_usd: None,
+            is_byok: None,
+            legs_complete: false,
         });
         Ok(r)
     }
@@ -1882,6 +1900,15 @@ async fn l4_stage_before_seeds_stage_accumulation() {
             prompt_tokens: Some(600),
             completion_tokens: Some(0),
             total_tokens: Some(600),
+            input_uncached: None,
+            cache_read: None,
+            cache_write: None,
+            output_visible: None,
+            reasoning: None,
+            reported_charged_micro_usd: None,
+            upstream_micro_usd: None,
+            is_byok: None,
+            legs_complete: false,
         });
         Ok(r)
     }
