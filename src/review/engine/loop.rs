@@ -493,7 +493,7 @@ impl FinderPool {
     /// before this lane's first check can still draw
     /// borrowable to zero, so a lane can pool-break at
     /// round 0 (overshoot past the line is bounded by one
-    /// in-flight response per lane).
+    /// in-flight plus one forced-final response per lane).
     pub fn drained_for(&self, lane: usize) -> bool {
         self.borrowable_for(lane) == 0
     }
