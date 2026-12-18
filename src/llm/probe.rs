@@ -396,6 +396,12 @@ struct ModelRun {
     /// fail-drop verdict (drives the fail_drop diagnostic
     /// precedence over tools_unusable).
     serving_fail_drop: bool,
+    /// Level 3 reached on loud structured failure: a structured
+    /// tier refused loudly (no tier passed, none dropped
+    /// silently — a fail-drop tier would have set
+    /// `serving_fail_drop` instead). Names the exit-1 loud
+    /// structured failure (#526).
+    structured_fail_loud: bool,
     /// Text-tier judge outcome (internal only — the row schema
     /// has no text field and the exit matrix does not read it;
     /// P-19 pins the judge criterion directly).
@@ -622,6 +628,7 @@ async fn probe_model(
             tools_unusable: false,
             any_fail_drop: false,
             serving_fail_drop: false,
+            structured_fail_loud: false,
             text_pass,
         };
     }
@@ -681,6 +688,13 @@ async fn probe_model(
             report.structured.json_object,
         ]
         .contains(&TierVerdict::FailDrop);
+    let structured_fail_loud = ladder_level == 3
+        && [
+            report.structured.strict,
+            report.structured.non_strict,
+            report.structured.json_object,
+        ]
+        .contains(&TierVerdict::FailLoud);
     ModelRun {
         report,
         row: Some(row),
@@ -689,6 +703,7 @@ async fn probe_model(
         tools_unusable,
         any_fail_drop,
         serving_fail_drop,
+        structured_fail_loud,
         text_pass,
     }
 }
@@ -845,6 +860,7 @@ pub async fn run_probe(
     let mut any_unavailable = false;
     let mut any_serving_fail_drop = false;
     let mut any_tools_unusable = false;
+    let mut any_structured_fail_loud = false;
     let mut any_fail_drop = false;
     for (run, persisted) in runs.iter_mut().zip(deposited_persisted.iter().copied()) {
         if persisted {
@@ -855,6 +871,7 @@ pub async fn run_probe(
         any_unavailable |= run.unavailable;
         any_serving_fail_drop |= run.serving_fail_drop;
         any_tools_unusable |= run.tools_unusable;
+        any_structured_fail_loud |= run.structured_fail_loud;
         any_fail_drop |= run.any_fail_drop;
         if run.tools_unusable || run.report.ladder_level == Some(3) {
             exit_code = 1;
@@ -863,8 +880,10 @@ pub async fn run_probe(
     // Diagnostic precedence: unavailable and record-write
     // failures name the transport/persist fault; a serving-tier
     // FAIL-DROP names the tier failure; tools_unusable names the
-    // tools failure; a higher-tier FAIL-DROP alone is the
-    // exit-0 loud warning.
+    // tools failure; all_structured_fail_loud names the level-3
+    // loud structured failure (#526 — an exit-1 path must never
+    // render `diagnostic: none`); a higher-tier FAIL-DROP alone
+    // is the exit-0 loud warning.
     let mut diagnostic: Option<String> = None;
     if any_unavailable {
         exit_code = 1;
@@ -873,6 +892,8 @@ pub async fn run_probe(
         diagnostic = Some("fail_drop".to_string());
     } else if any_tools_unusable {
         diagnostic = Some("tools_unusable".to_string());
+    } else if any_structured_fail_loud {
+        diagnostic = Some("all_structured_fail_loud".to_string());
     } else if any_fail_drop {
         diagnostic = Some("fail_drop".to_string());
     }
