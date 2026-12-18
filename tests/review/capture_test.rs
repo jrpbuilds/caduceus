@@ -1344,7 +1344,7 @@ fn span_read_wire_byte_shape_and_schema_version_4() {
         r#"{"failed":"secret_denied"}"#,
         r#"{"failed":"invalid_range"}"#,
         r#"{"failed":"blob_error"}"#,
-        r#""capture_schema_version":9"#,
+        r#""capture_schema_version":10"#,
     ] {
         assert!(bytes.contains(needle), "wire shape carries {needle}");
     }
@@ -1527,7 +1527,7 @@ fn v3_record_in_dir_self_heals_under_v4_writer() {
 /// string field, so no args/pattern/pair-key/result text can
 /// ride the stats surface.
 #[test]
-fn v9_loop_stats_serialise_counts_only_keys() {
+fn v10_loop_stats_serialise_counts_only_keys() {
     let row = CaptureLaneLoopStats::from_tap(
         "core/correctness",
         &caduceus::review::engine::finder::FinderLoopStats {
@@ -1592,6 +1592,19 @@ fn v9_loop_stats_serialise_counts_only_keys() {
     assert!(
         stagnation_text.contains("\"break_reason\":\"no_progress_stagnation\""),
         "stagnation break reason serialises snake_case: {stagnation_text}"
+    );
+    // The v10 bump exists for this wire value: pin the literal.
+    let pool_row = CaptureLaneLoopStats::from_tap(
+        "core/correctness",
+        &caduceus::review::engine::finder::FinderLoopStats {
+            break_reason: caduceus::review::engine::finder::LoopBreakReason::Pool,
+            ..caduceus::review::engine::finder::FinderLoopStats::default()
+        },
+    );
+    let pool_text = serde_json::to_string(&pool_row).expect("serialise pool row");
+    assert!(
+        pool_text.contains("\"break_reason\":\"pool\""),
+        "pool break reason serialises snake_case: {pool_text}"
     );
 }
 
@@ -2070,7 +2083,7 @@ fn o6_ok_capture_carries_lane_strata_and_echo_verbatim() {
     let bytes = serde_json::to_vec(&record).expect("serialise record");
     let text = String::from_utf8(bytes).expect("utf8 record");
     assert!(
-        text.contains("\"capture_schema_version\":9"),
+        text.contains("\"capture_schema_version\":10"),
         "serialised schema integer is the current bump"
     );
     assert!(
@@ -2289,7 +2302,7 @@ fn o6_partial_persists_and_future_dir_refuses() {
     let bytes = std::fs::read(&path).expect("read partial record");
     let text = String::from_utf8(bytes).expect("utf8 partial record");
     assert!(
-        text.contains("\"capture_schema_version\":9"),
+        text.contains("\"capture_schema_version\":10"),
         "persisted partial carries the bumped schema integer"
     );
 
@@ -2385,8 +2398,8 @@ fn pooled_finder_attribution_from_lane_rows() {
         pooled_judged_micro_usd: 301_200,
     });
     assert_eq!(
-        record.capture_schema_version, 9,
-        "v9 stamps the pooled-attribution, synth-outcome, USD echo and pool-nudge shape"
+        record.capture_schema_version, 10,
+        "v10 stamps the pooled-attribution, synth-outcome, USD echo, pool-nudge and pool-break shape"
     );
     assert_eq!(
         record.pooled_finder_tokens, 90,

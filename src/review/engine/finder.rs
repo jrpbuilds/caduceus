@@ -118,6 +118,10 @@ pub enum LoopBreakReason {
     /// Consecutive rounds with no new evidence reached the
     /// stagnation limit (#572 F2).
     NoProgressStagnation,
+    /// Shared review token pool drained to the other lanes'
+    /// floor line (L4 S3): the pool, not this lane's wall,
+    /// bound the run.
+    Pool,
 }
 
 impl LoopBreakReason {
@@ -135,6 +139,7 @@ impl LoopBreakReason {
             LoopBreakReason::NoProgressStrikes => "no_progress_strikes",
             LoopBreakReason::NoProgressOccurrence => "no_progress_occurrence",
             LoopBreakReason::NoProgressStagnation => "no_progress_stagnation",
+            LoopBreakReason::Pool => "pool",
         }
     }
 }
