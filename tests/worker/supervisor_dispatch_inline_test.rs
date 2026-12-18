@@ -5,9 +5,10 @@
 #[cfg(target_os = "linux")]
 use caduceus::worker_supervisor::parse_starttime_from_stat_for_tests;
 use caduceus::worker_supervisor::{
-    clear_heartbeat, decide_deadline_kill, decode_frame, encode_frame, open_transcript,
-    read_heartbeat, truncate_transcript, write_heartbeat, BoundedTranscriptWriter, ControlFrame,
-    DeadlineKillDecision, ProcessIdentity, WorkerRunPaths, MAX_FRAME_BYTES,
+    clear_heartbeat, decide_deadline_kill, decode_frame, encode_frame, is_transcript_truncation,
+    open_transcript, read_heartbeat, truncate_transcript, write_heartbeat, BoundedTranscriptWriter,
+    ControlFrame, DeadlineKillDecision, ProcessIdentity, WorkerRunPaths, MAX_FRAME_BYTES,
+    TRANSCRIPT_TRUNCATED_CONTEXT,
 };
 #[cfg_attr(not(target_os = "linux"), allow(unused_imports))]
 use caduceus::worker_supervisor::{read_proc_starttime, verify_identity};
@@ -248,6 +249,61 @@ fn bounded_writer_drops_writes_after_truncation() {
     assert!(
         msg.contains("1000 further bytes dropped"),
         "error must report dropped bytes, got {msg}"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn bounded_writer_truncation_message_includes_write_failures() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("bw_both.log");
+    let mut writer = BoundedTranscriptWriter::new(path.clone(), 50).expect("new");
+    // Fail one write before any truncation.
+    writer.file = std::fs::File::open("/dev/full").expect("open /dev/full");
+    writer.write_bytes(&[b'a'; 10]);
+    assert_eq!(writer.write_failures, 1, "pre-truncation failure counted");
+    // Restore a writable append handle and cross the cap.
+    writer.file = std::fs::OpenOptions::new()
+        .append(true)
+        .open(&path)
+        .expect("reopen transcript");
+    writer.write_bytes(&[b'b'; 100]);
+    assert!(writer.truncated, "second phase should truncate");
+    let err = writer.finalize().expect_err("finalize should fail");
+    let msg = format!("{err:?}");
+    assert!(
+        msg.contains("truncated"),
+        "error must mention truncated, got {msg}"
+    );
+    assert!(
+        msg.contains("1 write failure(s)"),
+        "error must keep the write failure count, got {msg}"
+    );
+    assert!(
+        is_transcript_truncation(&err),
+        "predicate must recognise the truncation outcome"
+    );
+}
+
+#[test]
+fn transcript_truncation_context_is_shared() {
+    assert_eq!(
+        TRANSCRIPT_TRUNCATED_CONTEXT,
+        "supervisor:transcript:truncated"
+    );
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("bw_ctx.log");
+    let mut writer = BoundedTranscriptWriter::new(path.clone(), 10).expect("new");
+    writer.write_bytes(&[b'a'; 20]);
+    let err = writer.finalize().expect_err("finalize should fail");
+    assert!(is_transcript_truncation(&err));
+    let other_error = caduceus::CaduceusError::Worker {
+        context: "supervisor:transcript:write_failures",
+        stderr: "1 write failure(s)".to_string(),
+    };
+    assert!(
+        !is_transcript_truncation(&other_error),
+        "write-failure outcome must not classify as truncation"
     );
 }
 

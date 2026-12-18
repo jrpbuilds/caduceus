@@ -23,8 +23,8 @@ use crate::infra::config::Config;
 use crate::infra::error::{CaduceusError, CaduceusResult};
 use crate::state::oci_run::{ContainerRunRow, OciLifecycleState, OciRunState};
 use crate::worker::supervisor::{
-    clear_heartbeat, write_heartbeat_record, BoundedTranscriptWriter, Heartbeat, SupervisorOutcome,
-    WorkerRunPaths, HEARTBEAT_FILE_VERSION,
+    clear_heartbeat, is_transcript_truncation, write_heartbeat_record, BoundedTranscriptWriter,
+    Heartbeat, SupervisorOutcome, WorkerRunPaths, HEARTBEAT_FILE_VERSION,
 };
 
 /// Maximum time spent on one engine command during teardown.
@@ -436,8 +436,7 @@ async fn capture_engine_logs(
     match tokio::time::timeout(capture_timeout, drain).await {
         Ok(Ok(())) => {}
         Ok(Err(err)) => {
-            if matches!(&err, CaduceusError::Worker { context, .. } if *context == "supervisor:transcript:truncated")
-            {
+            if is_transcript_truncation(&err) {
                 tracing::info!(
                     error = %err,
                     "OCI diagnostic capture truncated at cap; keeping bounded log"
