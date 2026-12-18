@@ -93,7 +93,8 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/).
   drain surfaces as a failure exit. Breaking-for-embedders note:
   `run_blocking` gained a required `long_lived: bool` parameter
   and `run_with_config` likewise; `tick_inner` is newly exported
-  for loop drivers. In-tree callers updated; the Python plugin
+  for loop drivers, and `Command::Run` became a struct variant
+  carrying `loop_mode`. In-tree callers updated; the Python plugin
   drives the binary CLI, not the Rust API.
 
 ### Fixed

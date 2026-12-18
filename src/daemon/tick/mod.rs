@@ -198,22 +198,36 @@ pub fn run_blocking(cfg: Config, long_lived: bool) -> CaduceusResult<TickOutcome
         // the second-signal escalation path stays fully unblocked.
         signals::unblock_idle_signals()
             .map_err(|err| CaduceusError::Other(format!("unblock idle signals: {err}")))?;
+        let mut run_fut = Box::pin(run_with_config(
+            cfg,
+            Arc::clone(&pool),
+            cancellation.clone(),
+            long_lived,
+        ));
         tokio::select! {
-        outcome = run_with_config(cfg, Arc::clone(&pool), cancellation.clone(), long_lived) => outcome,
-        // The signal listener's first signal drains the worker
-        // pool and then cancels the shared token, so the tick
-        // side returns on its own with `TickOutcome::Cancelled`.
-        // The listener itself continues to await a possible
-        // second signal so the orchestrator can escalate to
-        // immediate kill.
-        res = signals::listen_on(pool, cancellation.clone(), int_stream, term_stream) => {
-        match res {
-        Ok(()) => Ok(TickOutcome::Cancelled),
-        Err(err) => Err(CaduceusError::Other(format!(
-        "signal listener: {err}"
-        ))),
-        }
-        }
+            outcome = run_fut.as_mut() => outcome,
+            // The signal listener's first signal drains the worker
+            // pool and then cancels the shared token, so the tick
+            // side returns on its own with `TickOutcome::Cancelled`.
+            // The listener itself continues to await a possible
+            // second signal so the orchestrator can escalate to
+            // immediate kill.
+            res = signals::listen_on(pool, cancellation.clone(), int_stream, term_stream) => {
+                match res {
+                    // Grace expired without a second signal. In
+                    // loop mode the tick owns a bounded final
+                    // drain that must run to its timeout (fold +
+                    // persistence + abandon surfacing); dropping
+                    // the future here would cut it short at the
+                    // grace boundary. One-shot mode keeps the
+                    // hard-stop semantics it always had.
+                    Ok(()) if long_lived => run_fut.await,
+                    Ok(()) => Ok(TickOutcome::Cancelled),
+                    Err(err) => Err(CaduceusError::Other(format!(
+                        "signal listener: {err}"
+                    ))),
+                }
+            }
         }
     })
 }
