@@ -139,9 +139,12 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/).
   distinct coverage keys whose newest tool result stays verbatim in
   the resent history scales with the bucket (5/8/10/12 retained
   results per finder lane, smallest to largest diff); the 160 KiB
-  retained-byte plateau is unchanged in every bucket. Internal
-  mechanics only — no new config knob. The smallest bucket keeps
-  the former fixed cap, so small-diff behaviour is unchanged.
+  retained-byte plateau is unchanged in every bucket. No new
+  config knob. The smallest bucket keeps the former fixed cap, so
+  small-diff behaviour is unchanged. Embedder note:
+  `LoopBudgets` gains the public `diet_retain_keys` field and
+  `BUCKET_B0..B3` widen from 4- to 5-tuples (retention keys last)
+  (crate is `publish = false`; in-tree callers updated).
 
 ### Fixed
 
