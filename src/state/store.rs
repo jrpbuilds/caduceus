@@ -247,6 +247,7 @@ CREATE TABLE IF NOT EXISTS review_history (
 CREATE INDEX IF NOT EXISTS idx_review_history_repo ON review_history(owner, repo, pull_request);
 CREATE INDEX IF NOT EXISTS idx_review_history_pr ON review_history(pull_request);
 CREATE INDEX IF NOT EXISTS idx_review_history_head_sha ON review_history(owner, repo, pull_request, head_sha);
+CREATE INDEX IF NOT EXISTS idx_review_history_completed_at ON review_history(completed_at);
 
 CREATE TABLE IF NOT EXISTS review_ci_rejections (
     owner        TEXT NOT NULL,

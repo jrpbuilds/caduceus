@@ -855,6 +855,28 @@ pub async fn tick_inner(
         ),
     }
 
+    // 3.5h. Prune expired review-history rows older than
+    //      `review_history_retention_days` (the newest row per
+    //      (repo, pr, head) is always kept — publication
+    //      finalize depends on it). Best-effort like its
+    //      siblings; the log line carries rows + result_json
+    //      bytes so operators see exactly what aged out.
+    match crate::state::review::prune_expired_review_history(
+        &state_dir,
+        cfg.review_history_retention_days,
+        use_sqlite,
+    ) {
+        Ok((0, _)) => {}
+        Ok((pruned, result_json_bytes)) => info!(
+            pruned,
+            result_json_bytes, "review history retention sweep completed"
+        ),
+        Err(err) => tracing::warn!(
+            error = %err,
+            "review history retention sweep failed; continuing tick"
+        ),
+    }
+
     // 3.6. Open the SQLite state store for circuit breaker access.
     // Wrapped in a Mutex so the PR-surface helpers (Send-bound across
     // `.await`) and the later dispatch probes share one connection

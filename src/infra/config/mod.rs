@@ -68,6 +68,11 @@ pub const MAX_LOG_KEEP_FILES: u32 = 1024;
 /// disables rotation and stays accepted.
 pub const MIN_LOG_MAX_BYTES: u64 = 4096;
 pub const DEFAULT_RUN_RETENTION_DAYS: u64 = 30;
+/// Default age bound for review-history rows. The newest row per
+/// `(repo, pr, head_sha)` is always retained (the publication
+/// finalize path requires it); older rows past this window are
+/// pruned in batches on the tick.
+pub const DEFAULT_REVIEW_HISTORY_RETENTION_DAYS: u64 = 90;
 pub const DEFAULT_STALE_RUN_HOURS: u64 = 1;
 pub const DEFAULT_WORKTREE_GC_OLDER_THAN_DAYS: u64 = 1;
 pub const DEFAULT_WORKTREE_GC_DISABLED: bool = false;
@@ -564,6 +569,9 @@ pub struct Config {
     pub git_timeout_seconds: u64,
     pub transcript_max_bytes: u64,
     pub run_retention_days: u64,
+    /// Age bound (days) for review-history rows; the newest row
+    /// per `(repo, pr, head_sha)` is never pruned. Must be > 0.
+    pub review_history_retention_days: u64,
     pub stale_run_hours: u64,
     /// Days of inactivity before a worktree is eligible for
     /// automatic GC. Default 1; set to a higher value to keep
@@ -861,6 +869,7 @@ pub struct RawConfig {
     pub git_timeout_seconds: Option<u64>,
     pub transcript_max_bytes: Option<u64>,
     pub run_retention_days: Option<u64>,
+    pub review_history_retention_days: Option<u64>,
     pub stale_run_hours: Option<u64>,
     pub worktree_gc_older_than_days: Option<u64>,
     pub worktree_gc_disabled: Option<bool>,
@@ -1238,6 +1247,12 @@ impl Config {
         let run_retention_days = raw.run_retention_days.unwrap_or(DEFAULT_RUN_RETENTION_DAYS);
         if run_retention_days == 0 {
             errors.push("run_retention_days must be > 0".to_string());
+        }
+        let review_history_retention_days = raw
+            .review_history_retention_days
+            .unwrap_or(DEFAULT_REVIEW_HISTORY_RETENTION_DAYS);
+        if review_history_retention_days == 0 {
+            errors.push("review_history_retention_days must be > 0".to_string());
         }
         let stale_run_hours = raw.stale_run_hours.unwrap_or(DEFAULT_STALE_RUN_HOURS);
         if stale_run_hours == 0 {
@@ -1666,6 +1681,7 @@ impl Config {
             git_timeout_seconds,
             transcript_max_bytes,
             run_retention_days,
+            review_history_retention_days,
             stale_run_hours,
             worktree_gc_older_than_days,
             worktree_gc_disabled,
@@ -1779,6 +1795,7 @@ impl Config {
             git_timeout_seconds: DEFAULT_GIT_TIMEOUT_SECONDS,
             transcript_max_bytes: DEFAULT_TRANSCRIPT_MAX_BYTES,
             run_retention_days: DEFAULT_RUN_RETENTION_DAYS,
+            review_history_retention_days: DEFAULT_REVIEW_HISTORY_RETENTION_DAYS,
             stale_run_hours: DEFAULT_STALE_RUN_HOURS,
             worktree_gc_older_than_days: DEFAULT_WORKTREE_GC_OLDER_THAN_DAYS,
             worktree_gc_disabled: DEFAULT_WORKTREE_GC_DISABLED,
