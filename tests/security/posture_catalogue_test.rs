@@ -100,6 +100,79 @@ const SECURITY_TESTS: &[(&str, &str, &str)] = &[
         "tests/integration/fork_review_lifecycle_test.rs",
         "fork_review_lifecycle_end_to_end",
     ),
+    // Phase-2 engine adversarial pins (CAD-58 G-C): verifier
+    // C-cells, capture re-scrubs, sticky hostility, synth
+    // fallback shapes, and the loop-turn fence escapes.
+    (
+        "verifier-blinding",
+        "tests/review/verifier_test.rs",
+        "c2_blinding_absence_over_framing_only",
+    ),
+    (
+        "verifier-secret-fence",
+        "tests/review/verifier_test.rs",
+        "c7_secret_threaded_through_every_fence",
+    ),
+    (
+        "verifier-heading-safety",
+        "tests/review/verifier_test.rs",
+        "c8_heading_safety_neutralises_hostile_path",
+    ),
+    (
+        "verifier-canary-suite",
+        "tests/review/verifier_test.rs",
+        "c10_canary_suite_per_datum_class",
+    ),
+    (
+        "verifier-redact-truncate",
+        "tests/review/verifier_test.rs",
+        "c11_redact_before_truncate_at_fence_boundary",
+    ),
+    (
+        "verifier-repair-no-echo",
+        "tests/review/verifier_test.rs",
+        "c17_repair_once_no_echo",
+    ),
+    (
+        "capture-rationale-rescrub",
+        "tests/review/capture_test.rs",
+        "n2_rationale_rescrubbed_at_capture_write",
+    ),
+    (
+        "capture-lane-echo-scrub",
+        "tests/review/capture_test.rs",
+        "o6_lane_failure_message_scrubs_configured_secret",
+    ),
+    (
+        "sticky-hostile-marker",
+        "tests/review/sticky_table_v2_test.rs",
+        "hostile_marker_and_details_text_is_neutralised",
+    ),
+    (
+        "sticky-hostile-evidence",
+        "tests/review/sticky_table_v2_test.rs",
+        "hostile_evidence_path_and_title_are_neutralised",
+    ),
+    (
+        "synth-fallback-template",
+        "tests/review/synth_ceiling_test.rs",
+        "synth_fallback_triggers_publish_template",
+    ),
+    (
+        "synth-f4-voice",
+        "tests/review/synth_ceiling_test.rs",
+        "synth_f4_voice_rejection_falls_back_without_leaking",
+    ),
+    (
+        "loop-result-fence",
+        "tests/review/engine_loop_test.rs",
+        "loop_tool_result_fence_escape_neutralised",
+    ),
+    (
+        "loop-error-fence",
+        "tests/review/engine_loop_test.rs",
+        "loop_tool_error_fence_escape_neutralised",
+    ),
 ];
 
 #[test]
