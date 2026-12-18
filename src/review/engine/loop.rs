@@ -40,7 +40,8 @@ use std::time::Instant;
 use serde_json::Value;
 
 use super::finder::{
-    build_messages, parse_candidates, resolve_candidates, FinderInputs, FinderOutcome,
+    build_messages, parse_candidates, resolve_candidates, FinderInputs, FinderLoopStats,
+    FinderOutcome, LoopBreakReason, StallNudgeOutcome,
 };
 use super::lanes::LaneDef;
 use super::prep::PrepBundle;
@@ -403,19 +404,121 @@ struct PairInfo {
     call_ids: HashSet<String>,
 }
 
+type PairSeenMap = HashMap<(Vec<(String, String)>, u64), PairInfo>;
+
+/// Calibration accumulators for one lane (#581): tapped at
+/// the detector/budget sites in `run_finder_loop` and folded
+/// into a [`FinderLoopStats`] at each return. Observation
+/// only — nothing here feeds a detector decision.
+#[derive(Default)]
+struct LoopTaps {
+    rounds_run: u32,
+    stubbed_calls: u32,
+    first_repeat_round: Option<u32>,
+    first_strike_round: Option<u32>,
+    repeat_events_total: u32,
+    strikes_earned_total: u32,
+    diet_excuses_taken: u32,
+    results_empty_or_error: u32,
+    stall_nudge_fired: bool,
+    stall_nudge_outcome: StallNudgeOutcome,
+    nudge_pending: bool,
+}
+
+impl LoopTaps {
+    /// Judge a pending stall nudge on the first free round
+    /// after it fired (the first judged outcome sticks).
+    fn judge_nudge(&mut self, repeated_again: bool) {
+        if self.nudge_pending {
+            self.stall_nudge_outcome = if repeated_again {
+                StallNudgeOutcome::RepeatedAgain
+            } else {
+                StallNudgeOutcome::CompliedNewEvidence
+            };
+            self.nudge_pending = false;
+        }
+    }
+
+    /// Fold the accumulators plus final set-derived counts
+    /// into the lane's stats row. A still-pending nudge at
+    /// lane end reads as `lane_ended_other`.
+    #[allow(clippy::too_many_arguments)]
+    fn finish(
+        &self,
+        evidence: &HashSet<String>,
+        pair_seen: &PairSeenMap,
+        paths_read: &[String],
+        executed_calls: u32,
+        break_reason: LoopBreakReason,
+        pending_outcome: StallNudgeOutcome,
+        tokens_50: bool,
+        tokens_80: bool,
+        final_pass_ran: bool,
+        final_pass_completion_tokens: Option<u32>,
+    ) -> FinderLoopStats {
+        FinderLoopStats {
+            rounds_run: self.rounds_run,
+            executed_calls,
+            stubbed_calls: self.stubbed_calls,
+            break_reason,
+            first_repeat_round: self.first_repeat_round,
+            first_strike_round: self.first_strike_round,
+            repeat_pairs_distinct: pair_seen
+                .values()
+                .filter(|info| info.occurrences >= 2)
+                .count() as u32,
+            repeat_events_total: self.repeat_events_total,
+            max_pair_occurrences: pair_seen
+                .values()
+                .map(|info| info.occurrences)
+                .max()
+                .unwrap_or(0),
+            strikes_earned_total: self.strikes_earned_total,
+            stall_nudge_fired: self.stall_nudge_fired,
+            stall_nudge_outcome: if self.nudge_pending {
+                pending_outcome
+            } else {
+                self.stall_nudge_outcome
+            },
+            diet_excuses_taken: self.diet_excuses_taken,
+            evidence_keys_distinct: evidence.len() as u32,
+            paths_read_distinct: paths_read.len() as u32,
+            searches_with_hits_distinct: evidence
+                .iter()
+                .filter(|key| key.starts_with("search:"))
+                .count() as u32,
+            results_empty_or_error: self.results_empty_or_error,
+            token_nudge_50_fired: tokens_50,
+            token_nudge_80_fired: tokens_80,
+            final_pass_ran,
+            final_pass_completion_tokens,
+        }
+    }
+}
+
+/// Completion tokens of a response usage, narrowed for the
+/// capture stats field.
+fn completion_tokens_u32(usage: &Option<TokenUsage>) -> Option<u32> {
+    usage
+        .as_ref()
+        .and_then(|value| value.completion_tokens)
+        .map(|tokens| u32::try_from(tokens).unwrap_or(u32::MAX))
+}
+
 /// Record one executed call's evidence (CAD-66 §1): a served
 /// read/diff path, or a search/list that returned content.
 /// Errors evidence nothing. Keys are the tool name plus its
 /// principal argument, so growth means *new* ground covered,
-/// never the same ground re-served.
+/// never the same ground re-served. Returns whether an
+/// evidence key was recorded (the #581 serve-miss tap).
 fn record_evidence(
     evidence: &mut HashSet<String>,
     call: &ToolCall,
     args: &Value,
     result: &Result<ToolResult, String>,
-) {
+) -> bool {
     let Ok(out) = result else {
-        return;
+        return false;
     };
     let key = match call.name.as_str() {
         "read_file" | "file_diff" => {
@@ -432,7 +535,9 @@ fn record_evidence(
     };
     if let Some(key) = key {
         evidence.insert(key);
+        return true;
     }
+    false
 }
 
 /// Lane-local evidence inventory for convergence nudges
@@ -486,13 +591,14 @@ fn final_failure_cause(error: &CaduceusError) -> String {
 /// synthetic budget error (spec M3): strict providers reject a
 /// history whose `tool_calls` go unanswered, which would turn
 /// the B9 forced-final call into a 400 exactly when it matters.
-fn answer_remaining(messages: &mut Vec<ChatMessage>, calls: &[ToolCall], from: usize) {
+fn answer_remaining(messages: &mut Vec<ChatMessage>, calls: &[ToolCall], from: usize) -> u32 {
     for call in calls.iter().skip(from) {
         messages.push(ChatMessage::tool_result(
             call.id.clone(),
             "[tool error] budget exhausted; call not executed",
         ));
     }
+    calls.len().saturating_sub(from) as u32
 }
 
 /// Run the finder with tools. See module docs for the
@@ -537,13 +643,17 @@ pub(crate) async fn run_finder_loop<C: ChatClient>(
     // executed call so the diet can retain the newest result
     // per distinct path/pattern (CAD-66 §2).
     let mut coverage_keys: HashMap<String, String> = HashMap::new();
-    let mut pair_seen: HashMap<(Vec<(String, String)>, u64), PairInfo> = HashMap::new();
+    let mut pair_seen: PairSeenMap = HashMap::new();
     let mut strikes: u32 = 0;
     let mut finder_tokens: u64 = 0;
     let mut token_nudged_50 = false;
     let mut token_nudged_80 = false;
+    // #581 calibration taps (observation only) and the
+    // explicit break-reason mirror of `exhausted_reason`.
+    let mut taps = LoopTaps::default();
+    let mut break_reason = LoopBreakReason::Clean;
 
-    'rounds: for _round in 0..budgets.max_rounds {
+    'rounds: for round in 0..budgets.max_rounds {
         if cancelled(inputs) {
             return Err(super::LaneFailure::new(
                 CaduceusError::Cancelled,
@@ -554,6 +664,7 @@ pub(crate) async fn run_finder_loop<C: ChatClient>(
         }
         if past_deadline(&budgets) {
             exhausted_reason = Some("wall-clock deadline reached".to_string());
+            break_reason = LoopBreakReason::Deadline;
             break;
         }
         // Token ceiling (#555): launch-point checks only —
@@ -568,6 +679,7 @@ pub(crate) async fn run_finder_loop<C: ChatClient>(
         if budgets.max_tokens > 0 {
             if finder_tokens >= budgets.max_tokens {
                 exhausted_reason = Some(format!("token budget exhausted ({finder_tokens} tokens)"));
+                break_reason = LoopBreakReason::Tokens;
                 break;
             }
             if !token_nudged_80 && finder_tokens as u128 * 100 >= budgets.max_tokens as u128 * 80 {
@@ -594,6 +706,7 @@ pub(crate) async fn run_finder_loop<C: ChatClient>(
             }
         }
         diet_history(&mut messages, &mut dieted_ids, &coverage_keys);
+        taps.rounds_run += 1;
         let mut request = ChatRequest::new(model, messages.clone());
         request.tools = RepoTools::tool_defs();
         request.tool_choice = Some("auto".to_string());
@@ -674,6 +787,18 @@ pub(crate) async fn run_finder_loop<C: ChatClient>(
                         )));
                         continue;
                     }
+                    let stats = taps.finish(
+                        &evidence,
+                        &pair_seen,
+                        &paths_read,
+                        executed_calls,
+                        LoopBreakReason::Clean,
+                        StallNudgeOutcome::FindingsEmitted,
+                        token_nudged_50,
+                        token_nudged_80,
+                        false,
+                        None,
+                    );
                     return Ok(FinderOutcome {
                         captures,
                         drops,
@@ -682,11 +807,13 @@ pub(crate) async fn run_finder_loop<C: ChatClient>(
                         tool_calls: executed_calls,
                         degraded: None,
                         suspect_decode_failures: parsed.suspect_decode_failures,
+                        loop_stats: Some(stats),
                     });
                 }
                 Err(e) => {
                     if repair_used {
                         exhausted_reason = Some(format!("final findings decode failed: {e}"));
+                        break_reason = LoopBreakReason::Decode;
                         break;
                     }
                     repair_used = true;
@@ -722,12 +849,14 @@ pub(crate) async fn run_finder_loop<C: ChatClient>(
                     "tool-call budget exhausted ({} calls)",
                     budgets.max_calls
                 ));
-                answer_remaining(&mut messages, &response.tool_calls, idx);
+                break_reason = LoopBreakReason::Calls;
+                taps.stubbed_calls += answer_remaining(&mut messages, &response.tool_calls, idx);
                 break 'rounds;
             }
             if past_deadline(&budgets) {
                 exhausted_reason = Some("wall-clock deadline reached".to_string());
-                answer_remaining(&mut messages, &response.tool_calls, idx);
+                break_reason = LoopBreakReason::Deadline;
+                taps.stubbed_calls += answer_remaining(&mut messages, &response.tool_calls, idx);
                 break 'rounds;
             }
             // B3: malformed arguments are a per-call tool error.
@@ -738,8 +867,14 @@ pub(crate) async fn run_finder_loop<C: ChatClient>(
                 Some(args) => execute_tool(tools, call, args).await,
                 None => Err(invalid_args(call, "arguments are not a JSON object")),
             };
+            let served = match &args_value {
+                Some(args) => record_evidence(&mut evidence, call, args, &result),
+                None => false,
+            };
+            if !served {
+                taps.results_empty_or_error += 1;
+            }
             if let Some(args) = &args_value {
-                record_evidence(&mut evidence, call, args, &result);
                 if call.name == "search" {
                     searches_run += 1;
                 }
@@ -762,7 +897,9 @@ pub(crate) async fn run_finder_loop<C: ChatClient>(
                     "tool-byte budget exhausted ({} bytes)",
                     budgets.max_tool_bytes
                 ));
-                answer_remaining(&mut messages, &response.tool_calls, idx + 1);
+                break_reason = LoopBreakReason::ToolBytes;
+                taps.stubbed_calls +=
+                    answer_remaining(&mut messages, &response.tool_calls, idx + 1);
                 break 'rounds;
             }
         }
@@ -808,17 +945,25 @@ pub(crate) async fn run_finder_loop<C: ChatClient>(
             Some(info) => {
                 let recovery = info.call_ids.iter().any(|id| dieted_ids.contains(id));
                 if recovery {
+                    taps.diet_excuses_taken += 1;
+                    taps.judge_nudge(false);
                     strikes = 0;
                     info.evidence_snapshot = evidence_snapshot;
                     info.call_ids = current_ids;
                 } else {
+                    taps.repeat_events_total += 1;
+                    taps.first_repeat_round.get_or_insert((round + 1) as u32);
                     let growth = evidence_snapshot > info.evidence_snapshot;
                     info.occurrences += 1;
                     info.evidence_snapshot = evidence_snapshot;
                     info.call_ids = current_ids;
                     if growth {
+                        taps.judge_nudge(false);
                         strikes = 0;
                     } else {
+                        taps.judge_nudge(true);
+                        taps.strikes_earned_total += 1;
+                        taps.first_strike_round.get_or_insert((round + 1) as u32);
                         strikes += 1;
                     }
                     break_for_no_progress = strikes >= NO_PROGRESS_STRIKE_LIMIT
@@ -826,6 +971,7 @@ pub(crate) async fn run_finder_loop<C: ChatClient>(
                 }
             }
             None => {
+                taps.judge_nudge(false);
                 pair_seen.insert(
                     pair_key,
                     PairInfo {
@@ -839,6 +985,11 @@ pub(crate) async fn run_finder_loop<C: ChatClient>(
         }
         if break_for_no_progress {
             exhausted_reason = Some("repeated tool calls with no progress".to_string());
+            break_reason = if strikes >= NO_PROGRESS_STRIKE_LIMIT {
+                LoopBreakReason::NoProgressStrikes
+            } else {
+                LoopBreakReason::NoProgressOccurrence
+            };
             break;
         }
         // Stall scaffold (CAD-66 §3): the first strike nudges
@@ -847,6 +998,10 @@ pub(crate) async fn run_finder_loop<C: ChatClient>(
         // tools remain permitted and the detector, token
         // ceiling, and round backstop still terminate.
         if strikes == 1 {
+            taps.stall_nudge_fired = true;
+            if taps.stall_nudge_outcome == StallNudgeOutcome::NotFired && !taps.nudge_pending {
+                taps.nudge_pending = true;
+            }
             messages.push(ChatMessage::user(format!(
                 "Repeated tool calls produced no new evidence. {} \
                  Emit findings from the evidence already served to you, or gather new \
@@ -862,8 +1017,13 @@ pub(crate) async fn run_finder_loop<C: ChatClient>(
         }
     }
 
-    let reason = exhausted_reason
-        .unwrap_or_else(|| format!("round budget exhausted ({} rounds)", budgets.max_rounds));
+    let reason = match &exhausted_reason {
+        Some(existing) => existing.clone(),
+        None => {
+            break_reason = LoopBreakReason::Rounds;
+            format!("round budget exhausted ({} rounds)", budgets.max_rounds)
+        }
+    };
 
     // B9: one forced final no-tools call (inside the deadline,
     // outside the tool budget). Past the deadline or cancelled,
@@ -885,6 +1045,18 @@ pub(crate) async fn run_finder_loop<C: ChatClient>(
             tool_calls: executed_calls,
             degraded: Some(format!("incomplete review: {reason}")),
             suspect_decode_failures: 0,
+            loop_stats: Some(taps.finish(
+                &evidence,
+                &pair_seen,
+                &paths_read,
+                executed_calls,
+                break_reason,
+                StallNudgeOutcome::LaneEndedOther,
+                token_nudged_50,
+                token_nudged_80,
+                false,
+                None,
+            )),
         });
     }
     messages.push(ChatMessage::user(format!(
@@ -960,12 +1132,25 @@ pub(crate) async fn run_finder_loop<C: ChatClient>(
                 "incomplete review: {reason}; final synthesis call failed{cause_suffix}"
             )),
             suspect_decode_failures: 0,
+            loop_stats: Some(taps.finish(
+                &evidence,
+                &pair_seen,
+                &paths_read,
+                executed_calls,
+                break_reason,
+                StallNudgeOutcome::LaneEndedOther,
+                token_nudged_50,
+                token_nudged_80,
+                true,
+                None,
+            )),
         });
     };
     if !final_response.model.is_empty() {
         model_used = truncate_bytes(&final_response.model, MAX_MODEL_NAME_BYTES);
     }
     usage_responses.push(final_response.usage.clone());
+    let final_completion = completion_tokens_u32(&final_response.usage);
 
     let content = final_response.content.clone().unwrap_or_default();
     match parse_candidates(&content) {
@@ -1004,6 +1189,18 @@ pub(crate) async fn run_finder_loop<C: ChatClient>(
                     "incomplete review: {reason}; findings emitted in a final pass"
                 )),
                 suspect_decode_failures: parsed.suspect_decode_failures,
+                loop_stats: Some(taps.finish(
+                    &evidence,
+                    &pair_seen,
+                    &paths_read,
+                    executed_calls,
+                    break_reason,
+                    StallNudgeOutcome::LaneEndedOther,
+                    token_nudged_50,
+                    token_nudged_80,
+                    true,
+                    final_completion,
+                )),
             })
         }
         Err(_) => Ok(FinderOutcome {
@@ -1016,6 +1213,18 @@ pub(crate) async fn run_finder_loop<C: ChatClient>(
                 "incomplete review: {reason}; final synthesis could not be decoded"
             )),
             suspect_decode_failures: 0,
+            loop_stats: Some(taps.finish(
+                &evidence,
+                &pair_seen,
+                &paths_read,
+                executed_calls,
+                break_reason,
+                StallNudgeOutcome::LaneEndedOther,
+                token_nudged_50,
+                token_nudged_80,
+                true,
+                final_completion,
+            )),
         }),
     }
 }

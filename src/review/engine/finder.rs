@@ -90,6 +90,106 @@ pub struct CandidateCapture {
     pub downgraded: bool,
 }
 
+/// Why a finder lane's tool loop ended (#581 calibration
+/// tap): set explicitly at each break site in `run_finder_loop`,
+/// never parsed back from the degraded-reason string. Counts
+/// and closed enums only — no payload text ever rides here.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum LoopBreakReason {
+    /// Findings emitted on a free round; no limit bound.
+    #[default]
+    Clean,
+    /// Round budget ran out (the residual fallback).
+    Rounds,
+    /// Tool-call budget exhausted.
+    Calls,
+    /// Tool-byte budget exhausted.
+    ToolBytes,
+    /// Token ceiling reached.
+    Tokens,
+    /// Wall-clock deadline reached.
+    Deadline,
+    /// Findings decode failed after the repair allowance.
+    Decode,
+    /// Consecutive zero-growth strikes reached the limit.
+    NoProgressStrikes,
+    /// One pair's total occurrences reached the cap.
+    NoProgressOccurrence,
+}
+
+/// How the lane responded to the stall nudge, judged on the
+/// first free round after it fired (#581).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum StallNudgeOutcome {
+    /// The nudge never fired.
+    #[default]
+    NotFired,
+    /// The next round gathered new evidence or changed calls.
+    CompliedNewEvidence,
+    /// The next round repeated with zero growth (strike).
+    RepeatedAgain,
+    /// Findings emitted cleanly on the round after the nudge.
+    FindingsEmitted,
+    /// The lane ended (budgets/final pass) before a free
+    /// judging round.
+    LaneEndedOther,
+}
+
+/// Per-lane finder-loop aggregates (#581): counters tapped
+/// from `run_finder_loop` locals so detector calibration can
+/// be measured from captures. Every field is a count, a bool,
+/// a closed enum, or a round index — no model-supplied text.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FinderLoopStats {
+    /// Prompt-sending loop iterations (repair-continue rounds
+    /// included; pre-send budget breaks excluded).
+    pub rounds_run: u32,
+    /// Executed tool calls (equals this lane's `tool_calls`).
+    pub executed_calls: u32,
+    /// Calls answered with the synthetic budget stub.
+    pub stubbed_calls: u32,
+    /// Limit that ended the loop.
+    pub break_reason: LoopBreakReason,
+    /// 1-indexed round of the first non-excused repeat.
+    pub first_repeat_round: Option<u32>,
+    /// 1-indexed round of the first zero-growth strike.
+    pub first_strike_round: Option<u32>,
+    /// Distinct pairs seen at least twice.
+    pub repeat_pairs_distinct: u32,
+    /// Non-excused repeat judgments, all pairs summed.
+    pub repeat_events_total: u32,
+    /// Largest per-pair occurrence count.
+    pub max_pair_occurrences: u32,
+    /// Cumulative strike increments (the live strike count
+    /// resets on growth; this total does not).
+    pub strikes_earned_total: u32,
+    /// The stall scaffold nudge fired at least once.
+    pub stall_nudge_fired: bool,
+    /// First nudge's judged outcome.
+    pub stall_nudge_outcome: StallNudgeOutcome,
+    /// Diet-recovery excuses taken.
+    pub diet_excuses_taken: u32,
+    /// Distinct evidence keys served.
+    pub evidence_keys_distinct: u32,
+    /// Distinct read/diff paths served.
+    pub paths_read_distinct: u32,
+    /// Distinct hit-bearing search patterns served
+    /// (counted from the evidence set; patterns never stored
+    /// in the stats).
+    pub searches_with_hits_distinct: u32,
+    /// Executed calls whose result errored or recorded no
+    /// evidence (empty/failed serves).
+    pub results_empty_or_error: u32,
+    /// Token nudges fired at 50% / 80% of the ceiling.
+    pub token_nudge_50_fired: bool,
+    pub token_nudge_80_fired: bool,
+    /// The B9 forced-final pass was entered.
+    pub final_pass_ran: bool,
+    /// Final-pass completion tokens, when a final response
+    /// was received.
+    pub final_pass_completion_tokens: Option<u32>,
+}
+
 /// Everything one finder pass produced, before dedupe.
 #[derive(Clone, Debug)]
 pub struct FinderOutcome {
@@ -105,6 +205,10 @@ pub struct FinderOutcome {
     /// Per-item decode failures in the parse that produced
     /// this outcome (R-G4 sink; threaded into capture).
     pub suspect_decode_failures: u32,
+    /// Loop aggregates for this lane (#581). `Some` for every
+    /// launched lane (tool loop and single-shot alike); `None`
+    /// only on synthetic/test outcomes that never ran a lane.
+    pub loop_stats: Option<FinderLoopStats>,
 }
 
 impl FinderOutcome {
@@ -1257,6 +1361,13 @@ pub(crate) async fn run_finder_single<C: ChatClient>(
                         tool_calls: 0,
                         degraded: None,
                         suspect_decode_failures: parsed.suspect_decode_failures,
+                        // #581 decision (i): single-shot lanes
+                        // carry a zeroed clean row so every
+                        // launched lane has stats.
+                        loop_stats: Some(FinderLoopStats {
+                            break_reason: LoopBreakReason::Clean,
+                            ..FinderLoopStats::default()
+                        }),
                     });
                 }
                 // Candidates existed but all dropped: one repair

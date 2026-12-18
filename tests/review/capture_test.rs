@@ -9,9 +9,9 @@
 use caduceus::llm::capabilities::is_snapshot_excluded_name;
 use caduceus::llm::types::ReasoningEffort;
 use caduceus::review::engine::capture::{
-    assemble_capture, assemble_partial_capture, persist_capture, CaptureAssembly, CaptureLaneSkip,
-    CaptureLaneUsage, CapturePersist, PartialCaptureAssembly, CAPTURE_DIR_NAME,
-    CAPTURE_SCHEMA_FILE_NAME, CAPTURE_SCHEMA_VERSION,
+    assemble_capture, assemble_partial_capture, persist_capture, CaptureAssembly,
+    CaptureLaneLoopStats, CaptureLaneSkip, CaptureLaneUsage, CapturePersist,
+    PartialCaptureAssembly, CAPTURE_DIR_NAME, CAPTURE_SCHEMA_FILE_NAME, CAPTURE_SCHEMA_VERSION,
 };
 use caduceus::review::engine::dedupe::{dedupe_findings, Cluster, TruncatedClusters};
 use caduceus::review::engine::finder::{CandidateCapture, CapturedDrop, FinderOutcome};
@@ -181,6 +181,7 @@ fn finder_outcome(captures: Vec<CandidateCapture>, drops: Vec<CapturedDrop>) -> 
         tool_calls: 0,
         degraded: None,
         suspect_decode_failures: 0,
+        loop_stats: None,
     }
 }
 
@@ -206,6 +207,7 @@ fn assembly<'a>(
         lane_usage: &[],
         lane_failures: &[],
         lane_skips: &[],
+        lane_loop_stats: &[],
     }
 }
 
@@ -1231,12 +1233,12 @@ fn span_read_threads_to_persisted_dropped_and_static_rows() {
 
 /// #541 pin 7 (capture half) · Wire byte shape: every
 /// outcome and failure leg serialises snake_case externally
-/// tagged, the record stamps literal schema version 3
-/// (sequenced bump: v2 span_read shape + v3 lane strata),
-/// and no error message text rides along (legs only,
-/// never `Display`).
+/// tagged, the record stamps literal schema version 4
+/// (v2 span_read shape, v3 lane strata, v4 loop stats) and
+/// no error message text rides along (legs only, never
+/// `Display`).
 #[test]
-fn span_read_wire_byte_shape_and_schema_version_3() {
+fn span_read_wire_byte_shape_and_schema_version_4() {
     let variants: Vec<(SpanReadOutcome, bool)> = vec![
         (SpanReadOutcome::Read, true),
         (SpanReadOutcome::Empty, true),
@@ -1311,7 +1313,7 @@ fn span_read_wire_byte_shape_and_schema_version_3() {
         r#"{"failed":"secret_denied"}"#,
         r#"{"failed":"invalid_range"}"#,
         r#"{"failed":"blob_error"}"#,
-        r#""capture_schema_version":3"#,
+        r#""capture_schema_version":4"#,
     ] {
         assert!(bytes.contains(needle), "wire shape carries {needle}");
     }
@@ -1463,6 +1465,83 @@ fn schema_stamp_machine_cells() {
             "no upsert on a future-found refusal"
         );
     }
+}
+
+/// #581 AC1 · v3 fixture self-heal: a v3 record (schema 3, no
+/// `finder_lane_loop_stats` key) under stamp "3" is older
+/// than the v4 writer — the clean scan persists and upserts
+/// the stamp to current; the historical row stays untouched
+/// generic JSON for the sweep.
+#[test]
+fn v3_record_in_dir_self_heals_under_v4_writer() {
+    let root = tempdir("capture-v3-selfheal");
+    let state = root.join("state");
+    let dir = state.join(CAPTURE_DIR_NAME);
+    std::fs::create_dir_all(&dir).expect("capture dir");
+    std::fs::write(stamp_path(&dir), "3").expect("seed v3 stamp");
+    let v3 = br#"{"capture_schema_version":3,"run_id":"01V3ROW","finder_lane_usage_responses":[]}"#;
+    std::fs::write(dir.join("run-01V3ROW.json"), v3).expect("plant v3 record");
+    let outcome = persist_capture(&state, &empty_record());
+    assert!(
+        matches!(outcome, CapturePersist::Written(_)),
+        "v3 dir persists under the v4 writer"
+    );
+    assert_stamp_is_current(&dir);
+    let kept = std::fs::read(dir.join("run-01V3ROW.json")).expect("v3 row kept");
+    assert_eq!(kept, v3, "historical v3 row untouched");
+}
+
+/// #581 AC4 (shape half) · The serialised stats row carries
+/// exactly the counts/enums key set — `lane` is the only
+/// string field, so no args/pattern/pair-key/result text can
+/// ride the stats surface.
+#[test]
+fn v4_loop_stats_serialise_counts_only_keys() {
+    let row = CaptureLaneLoopStats::from_tap(
+        "core/correctness",
+        &caduceus::review::engine::finder::FinderLoopStats::default(),
+    );
+    let value = serde_json::to_value(&row).expect("serialise row");
+    let object = value.as_object().expect("stats row object");
+    let keys: Vec<&str> = object.keys().map(String::as_str).collect();
+    assert_eq!(
+        keys,
+        vec![
+            "break_reason",
+            "diet_excuses_taken",
+            "evidence_keys_distinct",
+            "executed_calls",
+            "final_pass_completion_tokens",
+            "final_pass_ran",
+            "first_repeat_round",
+            "first_strike_round",
+            "lane",
+            "max_pair_occurrences",
+            "paths_read_distinct",
+            "repeat_events_total",
+            "repeat_pairs_distinct",
+            "results_empty_or_error",
+            "rounds_run",
+            "searches_with_hits_distinct",
+            "stall_nudge_fired",
+            "stall_nudge_outcome",
+            "strikes_earned_total",
+            "stubbed_calls",
+            "token_nudge_50_fired",
+            "token_nudge_80_fired",
+        ],
+        "stats wire keys are the pinned counts/enums set"
+    );
+    assert_eq!(value["break_reason"], "clean", "default break reason");
+    assert_eq!(
+        value["stall_nudge_outcome"], "not_fired",
+        "default nudge outcome"
+    );
+    assert_eq!(
+        value["first_repeat_round"],
+        serde_json::Value::Null,
+        "absent rounds serialise null, never a fabricated zero"
+    );
 }
 
 /// #542 (A1 S1/S2) · A planted symlink at the stamp path is
@@ -1825,6 +1904,7 @@ fn o6_ok_capture_carries_lane_strata_and_echo_verbatim() {
         tool_calls: 0,
         degraded: None,
         suspect_decode_failures: 0,
+        loop_stats: None,
     };
     let lane_usage = vec![
         CaptureLaneUsage {
@@ -1842,6 +1922,31 @@ fn o6_ok_capture_carries_lane_strata_and_echo_verbatim() {
         lane: "security".to_string(),
         reason: "skipped_deadline",
     }];
+    // #581: one stats row per usage split, same lane order
+    // (the skipped lane has neither split nor stats row).
+    let lane_loop_stats = vec![
+        CaptureLaneLoopStats::from_tap(
+            "core/correctness",
+            &caduceus::review::engine::finder::FinderLoopStats {
+                rounds_run: 4,
+                executed_calls: 3,
+                break_reason: caduceus::review::engine::finder::LoopBreakReason::Clean,
+                ..caduceus::review::engine::finder::FinderLoopStats::default()
+            },
+        ),
+        CaptureLaneLoopStats::from_tap(
+            "core/performance",
+            &caduceus::review::engine::finder::FinderLoopStats {
+                rounds_run: 6,
+                executed_calls: 9,
+                break_reason: caduceus::review::engine::finder::LoopBreakReason::NoProgressStrikes,
+                stall_nudge_fired: true,
+                stall_nudge_outcome:
+                    caduceus::review::engine::finder::StallNudgeOutcome::RepeatedAgain,
+                ..caduceus::review::engine::finder::FinderLoopStats::default()
+            },
+        ),
+    ];
     let truncated = no_truncation();
     let record = assemble_capture(CaptureAssembly {
         run_id: ulid::Ulid::generate().to_string(),
@@ -1857,6 +1962,7 @@ fn o6_ok_capture_carries_lane_strata_and_echo_verbatim() {
         lane_usage: &lane_usage,
         lane_failures: &meta.lane_failures,
         lane_skips: &lane_skips,
+        lane_loop_stats: &lane_loop_stats,
     });
     let concat: Vec<Option<TokenUsage>> = record
         .finder_lane_usage_responses
@@ -1889,11 +1995,32 @@ fn o6_ok_capture_carries_lane_strata_and_echo_verbatim() {
         record.capture_schema_version, CAPTURE_SCHEMA_VERSION,
         "record stamps the schema constant symbolically"
     );
+    assert_eq!(
+        record.finder_lane_loop_stats.len(),
+        record.finder_lane_usage_responses.len(),
+        "loop stats align 1:1 with usage splits"
+    );
+    assert_eq!(
+        record.finder_lane_loop_stats[1].lane, "core/performance",
+        "stats rows carry the lane-order join key"
+    );
+    assert_eq!(
+        record.finder_lane_loop_stats[1].executed_calls, 9,
+        "stats counters copy verbatim"
+    );
     let bytes = serde_json::to_vec(&record).expect("serialise record");
     let text = String::from_utf8(bytes).expect("utf8 record");
     assert!(
-        text.contains("\"capture_schema_version\":3"),
-        "serialised schema integer is the order-6 bump"
+        text.contains("\"capture_schema_version\":4"),
+        "serialised schema integer is the #581 bump"
+    );
+    assert!(
+        text.contains("\"break_reason\":\"no_progress_strikes\""),
+        "break reason serialises snake_case"
+    );
+    assert!(
+        text.contains("\"stall_nudge_outcome\":\"repeated_again\""),
+        "nudge outcome serialises snake_case"
     );
 }
 
@@ -1916,6 +2043,15 @@ fn o6_partial_capture_inventory() {
         class: "worker".to_string(),
         message: "lane performance failed".to_string(),
     }];
+    let lane_loop_stats = vec![CaptureLaneLoopStats::from_tap(
+        "correctness",
+        &caduceus::review::engine::finder::FinderLoopStats {
+            rounds_run: 3,
+            executed_calls: 2,
+            break_reason: caduceus::review::engine::finder::LoopBreakReason::Tokens,
+            ..caduceus::review::engine::finder::FinderLoopStats::default()
+        },
+    )];
     let drops = vec![CapturedDrop {
         reason: "invalid_candidate",
         label: "dropped claim".to_string(),
@@ -1930,6 +2066,7 @@ fn o6_partial_capture_inventory() {
         lane_skips: &lane_skips,
         lane_failures: &lane_failures,
         finder_drops: &drops,
+        lane_loop_stats: &lane_loop_stats,
         truncated: &truncated,
         suspect_decode_failures: 0,
         secret: None,
@@ -1958,6 +2095,15 @@ fn o6_partial_capture_inventory() {
         "partial record carries completed-lane finder drops"
     );
     assert_eq!(
+        record.finder_lane_loop_stats.len(),
+        record.finder_lane_usage_responses.len(),
+        "partial stats align 1:1 with usage splits (#581 gen-1)"
+    );
+    assert_eq!(
+        record.finder_lane_loop_stats[0].rounds_run, 3,
+        "partial record carries the completed lane's stats row"
+    );
+    assert_eq!(
         record.capture_schema_version, CAPTURE_SCHEMA_VERSION,
         "partial record stamps the schema constant"
     );
@@ -1983,6 +2129,7 @@ fn o6_no_publish_rendering_never_shows_record_content() {
         lane_skips: &[],
         lane_failures: &lane_failures,
         finder_drops: &[],
+        lane_loop_stats: &[],
         truncated: &truncated,
         suspect_decode_failures: 0,
         secret: None,
@@ -2024,6 +2171,7 @@ fn o6_lane_failure_message_scrubs_configured_secret() {
         lane_skips: &[],
         lane_failures: &lane_failures,
         finder_drops: &[],
+        lane_loop_stats: &[],
         truncated: &truncated,
         suspect_decode_failures: 0,
         secret: Some(SECRET),
@@ -2053,6 +2201,7 @@ fn o6_partial_persists_and_future_dir_refuses() {
         lane_skips: &[],
         lane_failures: &[],
         finder_drops: &[],
+        lane_loop_stats: &[],
         truncated: &truncated,
         suspect_decode_failures: 0,
         secret: None,
@@ -2065,7 +2214,7 @@ fn o6_partial_persists_and_future_dir_refuses() {
     let bytes = std::fs::read(&path).expect("read partial record");
     let text = String::from_utf8(bytes).expect("utf8 partial record");
     assert!(
-        text.contains("\"capture_schema_version\":3"),
+        text.contains("\"capture_schema_version\":4"),
         "persisted partial carries the bumped schema integer"
     );
 

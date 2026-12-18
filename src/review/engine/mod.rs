@@ -339,6 +339,7 @@ pub async fn run_engine<C: ChatClient>(
     let mut ok_notes: Vec<String> = Vec::new();
     let mut lane_usage: Vec<capture::CaptureLaneUsage> = Vec::new();
     let mut lane_skips: Vec<capture::CaptureLaneSkip> = Vec::new();
+    let mut lane_loop_stats: Vec<capture::CaptureLaneLoopStats> = Vec::new();
     for outcome in lane_outcomes {
         let lane = outcome.lane;
         match outcome.result {
@@ -349,6 +350,9 @@ pub async fn run_engine<C: ChatClient>(
                     model_used: outcome.model_used.clone(),
                     usage_responses: outcome.usage_responses.clone(),
                 });
+                if let Some(stats) = &outcome.loop_stats {
+                    lane_loop_stats.push(capture::CaptureLaneLoopStats::from_tap(lane.id, stats));
+                }
                 if let Some(note) = &outcome.degraded {
                     ok_notes.push(note.clone());
                 }
@@ -417,6 +421,7 @@ pub async fn run_engine<C: ChatClient>(
             lane_skips: &lane_skips,
             lane_failures: &lane_failure_records,
             finder_drops: &[],
+            lane_loop_stats: &lane_loop_stats,
             truncated: &zero_truncated,
             suspect_decode_failures: 0,
             secret: inputs.secret.as_deref(),
@@ -445,6 +450,9 @@ pub async fn run_engine<C: ChatClient>(
         tool_calls: 0,
         degraded: None,
         suspect_decode_failures: 0,
+        // Synthetic merge of per-lane outcomes; their stats
+        // ride the reap-collected rows, not this aggregate.
+        loop_stats: None,
     };
     for ok in ok_outcomes {
         merged.captures.extend(ok.captures);
@@ -848,6 +856,7 @@ pub async fn run_engine<C: ChatClient>(
         lane_usage: &lane_usage,
         lane_failures: &result.meta.lane_failures,
         lane_skips: &lane_skips,
+        lane_loop_stats: &lane_loop_stats,
     });
 
     validate_review_result_v3(&result).map_err(|e| {
