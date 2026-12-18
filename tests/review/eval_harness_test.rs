@@ -752,11 +752,16 @@ fn harness_canonical_encoding_refuses_floats_and_hashmap_order() {
 
 #[test]
 fn harness_canonical_key_order_pinned_bytewise() {
-    // Keys inserted in scrambled (non-sorted) order, including a
-    // nested object: canonical bytes must be bytewise-sorted at
-    // every level regardless of construction order. Exact-bytes
-    // pin (#571 item 1): any ordering regression in the writer
-    // changes these bytes.
+    // Keys inserted in scrambled order, including a nested
+    // object: canonical bytes must be bytewise-sorted at every
+    // level. Exact-bytes pin (#571 item 1) over the writer's
+    // OUTPUT ordering. Scope note: with this build's serde_json
+    // feature set (no preserve_order), Map is a BTreeMap, so
+    // insertion order is discarded at construction and the
+    // writer's explicit keys.sort() is redundant — removing it
+    // leaves these bytes unchanged (mutation a1, recorded in
+    // the PR). The pin catches writer ordering regressions
+    // that alter output (e.g. reversed sort — mutation a2).
     let mut inner = serde_json::Map::new();
     inner.insert("b".to_string(), json!(2));
     inner.insert("a".to_string(), json!(1));
