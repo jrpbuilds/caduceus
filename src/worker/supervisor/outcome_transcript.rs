@@ -155,6 +155,17 @@ pub fn truncate_transcript(path: &Path, max_bytes: u64) -> CaduceusResult<bool> 
 
 // BoundedTranscriptWriter — bounded worker output capture
 
+/// `CaduceusError::Worker` context for a truncated transcript.
+/// Shared by the producer (`finalize`) and consumers that classify
+/// the outcome (engine diagnostic capture), so the two cannot drift.
+pub const TRANSCRIPT_TRUNCATED_CONTEXT: &str = "supervisor:transcript:truncated";
+
+/// True when *err* is the truncation outcome reported by
+/// [`BoundedTranscriptWriter::finalize`].
+pub fn is_transcript_truncation(err: &CaduceusError) -> bool {
+    matches!(err, CaduceusError::Worker { context, .. } if *context == TRANSCRIPT_TRUNCATED_CONTEXT)
+}
+
 /// Bounded writer that wraps a transcript file with a byte cap.
 /// A write that exceeds the cap triggers truncation to the first
 /// `max_bytes` plus a marker; subsequent writes are dropped
@@ -221,16 +232,15 @@ impl BoundedTranscriptWriter {
     /// - `Ok(())` otherwise.
     pub fn finalize(self) -> CaduceusResult<()> {
         if self.truncated {
-            let stderr = if self.dropped_bytes > 0 {
-                format!(
-                    "transcript truncated at {} bytes; {} further bytes dropped",
-                    self.max_bytes, self.dropped_bytes
-                )
-            } else {
-                format!("transcript truncated at {} bytes", self.max_bytes)
-            };
+            let mut stderr = format!("transcript truncated at {} bytes", self.max_bytes);
+            if self.dropped_bytes > 0 {
+                stderr.push_str(&format!("; {} further bytes dropped", self.dropped_bytes));
+            }
+            if self.write_failures > 0 {
+                stderr.push_str(&format!("; {} write failure(s)", self.write_failures));
+            }
             return Err(CaduceusError::Worker {
-                context: "supervisor:transcript:truncated",
+                context: TRANSCRIPT_TRUNCATED_CONTEXT,
                 stderr,
             });
         }
