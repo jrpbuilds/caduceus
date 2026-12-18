@@ -965,7 +965,10 @@ fn finder_request(model: &str, messages: Vec<ChatMessage>) -> ChatRequest {
     request.response_format = Some(strict_response_format());
     // Strict emission sends reasoning_effort=none: thinking-on
     // corrupts strict-JSON values on the DeepSeek family; the
-    // endpoint accepts "none" with reasoning off (probe 2026-12-18).
+    // endpoint accepts "none" with reasoning off (probe 2026-12-18
+    // on the uncensored slug; deepseek-flash-latest's catalogue
+    // entry lists "none" in supported_reasoning_efforts on its
+    // openrelay/experiential_cloud rungs, re-read 2026-12-18).
     request.reasoning_effort = Some(ReasoningEffort::None);
     request
 }

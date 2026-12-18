@@ -13,8 +13,8 @@
 //!   CADUCEUS_LLM_API_KEY=<key> \
 //!   cargo test --test verifier_shadow_test -- --ignored \
 //!     --exact verifier_shadow_replay_live --nocapture
-//! Optional env: CADUCEUS_SHADOW_MODEL_A / _B (defaults:
-//! deepseek-v4.1-flash-1214-uncensored / claude-haiku-5.5),
+//! Optional env: CADUCEUS_SHADOW_MODEL_A / _B (verifier-candidate
+//! defaults: deepseek-flash-latest / claude-haiku-5.5),
 //! CADUCEUS_SHADOW_OUT (report path).
 
 use std::collections::HashMap;
@@ -604,10 +604,7 @@ async fn verifier_shadow_replay_live() {
         .expect("CADUCEUS_LLM_BASE_URL required for live shadow replay");
     let api_key = std::env::var("CADUCEUS_LLM_API_KEY")
         .expect("CADUCEUS_LLM_API_KEY required for live shadow replay");
-    let model_a = env_or(
-        "CADUCEUS_SHADOW_MODEL_A",
-        "deepseek-v4.1-flash-1214-uncensored",
-    );
+    let model_a = env_or("CADUCEUS_SHADOW_MODEL_A", "deepseek-flash-latest");
     let model_b = env_or("CADUCEUS_SHADOW_MODEL_B", "claude-haiku-5.5");
     let llm = LlmConfig {
         base_url: Some(base_url),
