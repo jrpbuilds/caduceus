@@ -10,7 +10,7 @@
 
 use caduceus::daemon::tick::llm_circuit::{
     admit, observe_failure, observe_success, scope_id_for, stage_delay_seconds, LlmAdmission,
-    LLM_PROVIDER_SCOPE, PROBE_PENDING_SECONDS,
+    LLM_PROVIDER_SCOPE, MAX_DEGRADED_PROBE_FAILURES, PROBE_PENDING_SECONDS,
 };
 use caduceus::llm::capabilities::normalise_origin;
 use caduceus::scheduler::circuit::{CircuitConfig, CircuitState, CircuitStore};
@@ -365,4 +365,133 @@ fn stage_delay_seconds_indexed_from_threshold_crossing() {
     assert_eq!(stage_delay_seconds(5, 3, &stages), Some(600));
     assert_eq!(stage_delay_seconds(99, 3, &stages), Some(600));
     assert_eq!(stage_delay_seconds(3, 3, &[]), None);
+}
+
+// ---------------------------------------------------------------------------
+// Slice 3: K consecutive failed probes → Exhausted sweep admission
+// ---------------------------------------------------------------------------
+
+/// Drive one failed probe cycle: advance past the open interval
+/// (half-open), assert the admission probes, record its failure.
+fn seed_probe_failure(store: &CircuitStore, clock: &FakeClock) {
+    clock.advance(1800);
+    assert_eq!(
+        admit(store, clock, &origin()).expect("probe admit"),
+        LlmAdmission::Go { probing: true }
+    );
+    let outcome = observe_failure(store, clock, &origin(), true).expect("probe failure");
+    assert!(!outcome.just_opened, "probe failure from Open stays Open");
+}
+
+#[test]
+fn exhausted_after_k_consecutive_probe_failures() {
+    let (store, clock) = circuit_store();
+    seed_open(&store, &clock);
+    for _ in 0..MAX_DEGRADED_PROBE_FAILURES {
+        seed_probe_failure(&store, &clock);
+    }
+    assert_eq!(row(&store).consecutive_failures, 6, "threshold 3 + K 3");
+    assert_eq!(
+        admit(&store, &clock, &origin()).expect("admit"),
+        LlmAdmission::Exhausted {
+            retry_after: PROBE_PENDING_SECONDS,
+            consecutive_failures: 6,
+            last_failure_at: Some(T0 + 5400),
+            opened_at: Some(T0 + 5400),
+        }
+    );
+}
+
+#[test]
+fn below_k_probe_failures_still_admit_probes() {
+    let (store, clock) = circuit_store();
+    seed_open(&store, &clock);
+    for _ in 0..(MAX_DEGRADED_PROBE_FAILURES - 1) {
+        seed_probe_failure(&store, &clock);
+    }
+    clock.advance(1800);
+    assert_eq!(
+        admit(&store, &clock, &origin()).expect("admit"),
+        LlmAdmission::Go { probing: true },
+        "K-1 probe failures do not exhaust"
+    );
+}
+
+#[test]
+fn exhausted_reprobes_after_pending_window() {
+    let (store, clock) = circuit_store();
+    seed_open(&store, &clock);
+    for _ in 0..MAX_DEGRADED_PROBE_FAILURES {
+        seed_probe_failure(&store, &clock);
+    }
+    assert!(matches!(
+        admit(&store, &clock, &origin()).expect("admit"),
+        LlmAdmission::Exhausted { .. }
+    ));
+    clock.advance(PROBE_PENDING_SECONDS + 1);
+    assert_eq!(
+        admit(&store, &clock, &origin()).expect("re-probe admit"),
+        LlmAdmission::Go { probing: true },
+        "stale mark admits one discovery probe (single-flight preserved)"
+    );
+}
+
+#[test]
+fn success_resets_probe_failure_count() {
+    let (store, clock) = circuit_store();
+    seed_open(&store, &clock);
+    for _ in 0..(MAX_DEGRADED_PROBE_FAILURES - 1) {
+        seed_probe_failure(&store, &clock);
+    }
+    observe_success(&store, &clock, &origin()).expect("success resets");
+    let reset = row(&store);
+    assert_eq!(reset.state, CircuitState::Closed);
+    assert_eq!(reset.consecutive_failures, 0);
+    assert_eq!(
+        admit(&store, &clock, &origin()).expect("admit"),
+        LlmAdmission::Go { probing: false }
+    );
+    // The streak restarts from zero: two failures stay Closed,
+    // the third re-opens, and the next probe is a fresh cycle —
+    // not Exhausted.
+    for _ in 0..2 {
+        store
+            .record_failure(LLM_PROVIDER_SCOPE, &origin(), &clock)
+            .expect("record failure");
+    }
+    assert_eq!(row(&store).state, CircuitState::Closed);
+    store
+        .record_failure(LLM_PROVIDER_SCOPE, &origin(), &clock)
+        .expect("record failure");
+    assert_eq!(row(&store).state, CircuitState::Open);
+    clock.advance(1800);
+    assert_eq!(
+        admit(&store, &clock, &origin()).expect("admit"),
+        LlmAdmission::Go { probing: true },
+        "post-reset probe budget is restored"
+    );
+}
+
+#[test]
+fn probe_success_resets_count() {
+    let (store, clock) = circuit_store();
+    seed_open(&store, &clock);
+    for _ in 0..(MAX_DEGRADED_PROBE_FAILURES - 1) {
+        seed_probe_failure(&store, &clock);
+    }
+    clock.advance(1800);
+    assert_eq!(
+        admit(&store, &clock, &origin()).expect("probe admit"),
+        LlmAdmission::Go { probing: true }
+    );
+    observe_success(&store, &clock, &origin()).expect("probe success");
+    let row = row(&store);
+    assert_eq!(row.state, CircuitState::Closed);
+    assert_eq!(row.consecutive_failures, 0);
+    assert_eq!(row.opened_at, None);
+    assert_eq!(row.last_probe_at, None);
+    assert_eq!(
+        admit(&store, &clock, &origin()).expect("admit"),
+        LlmAdmission::Go { probing: false }
+    );
 }
