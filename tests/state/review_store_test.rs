@@ -822,6 +822,52 @@ fn json_history_rejects_duplicate_run_id() {
 }
 
 #[test]
+fn sqlite_history_append_and_lookups_preserve_order_and_duplicates() {
+    let dir = tempdir("rv-hist-sq-append");
+    let store = ReviewStore::open_sqlite(&dir).unwrap();
+    store
+        .append_history(history_row("run-s1", SHA_A, 1))
+        .unwrap();
+    // Duplicate run id is a hard error even with a different payload,
+    // and writes nothing.
+    let err = store
+        .append_history(history_row("run-s1", SHA_B, 9))
+        .expect_err("duplicate run id");
+    assert!(
+        format!("{err:?}").contains("duplicate review_run_id"),
+        "got: {err:?}"
+    );
+    store
+        .append_history(history_row("run-s2", SHA_A, 2))
+        .unwrap();
+    store
+        .append_history(history_row("run-s3", SHA_B, 1))
+        .unwrap();
+
+    let all = store.history_for_repository(&sample_repository()).unwrap();
+    let ids: Vec<&str> = all.iter().map(|r| r.review_run_id.as_str()).collect();
+    assert_eq!(ids, ["run-s1", "run-s2", "run-s3"], "append order preserved");
+
+    let by_pr = store
+        .history_for_pull_request(&sample_repository(), PR)
+        .unwrap();
+    assert_eq!(by_pr.len(), 3);
+
+    let sha_a = store
+        .history_for_head_sha(&sample_repository(), PR, SHA_A)
+        .unwrap();
+    let sha_a_ids: Vec<&str> = sha_a.iter().map(|r| r.review_run_id.as_str()).collect();
+    assert_eq!(sha_a_ids, ["run-s1", "run-s2"]);
+
+    let wrong_pr = store
+        .history_for_pull_request(&sample_repository(), PR + 1)
+        .unwrap();
+    assert!(wrong_pr.is_empty(), "other PR has no rows");
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn json_dedup_is_state_plus_active_queue_not_history() {
     let dir = tempdir("rv-dedup");
     let store = ReviewStore::open(&dir).unwrap();

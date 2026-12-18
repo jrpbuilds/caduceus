@@ -324,6 +324,35 @@ impl ReviewStore {
         }
     }
 
+    /// Run a parameterized `review_history` SELECT on an open
+    /// connection and decode every row. Callers supply the
+    /// indexed WHERE clause; order is the caller's `ORDER BY`.
+    fn query_history_sqlite(
+        &self,
+        conn: &rusqlite::Connection,
+        sql: &str,
+        params: impl rusqlite::Params,
+    ) -> CaduceusResult<Vec<ReviewHistoryRow>> {
+        let db_path = self.state_dir.join(crate::state::store::DB_FILENAME);
+        let mut stmt = conn.prepare(sql).map_err(|e| {
+            corrupt(
+                &db_path,
+                format!("cannot prepare review_history select: {e}"),
+            )
+        })?;
+        let mut rows = stmt
+            .query(params)
+            .map_err(|e| corrupt(&db_path, format!("cannot read review_history: {e}")))?;
+        let mut out = Vec::new();
+        while let Some(row) = rows
+            .next()
+            .map_err(|e| corrupt(&db_path, format!("cannot read review_history: {e}")))?
+        {
+            out.push(decode_history_row(row, &db_path)?);
+        }
+        Ok(out)
+    }
+
     fn load_ci_rejections(&self, conn: &ReviewConn) -> CaduceusResult<CiRejectionFile> {
         match conn {
             ReviewConn::Json => {
@@ -1115,23 +1144,23 @@ impl ReviewStore {
     /// idempotent via `sticky_comment_id`, not via history re-append).
     pub fn append_history(&self, row: ReviewHistoryRow) -> CaduceusResult<()> {
         validate_history_row(&row)?;
-        self.with_exclusive(|store, conn| {
-            let mut history = store.load_history(conn)?;
-            if history
-                .rows
-                .iter()
-                .any(|r| r.review_run_id == row.review_run_id)
-            {
-                return Err(CaduceusError::StateCorrupt {
-                    path: PathBuf::from("<review-history>"),
-                    message: format!(
-                        "duplicate review_run_id {} — completed runs are never re-appended",
-                        row.review_run_id
-                    ),
-                });
+        self.with_exclusive(|store, conn| match conn {
+            // SQLite appends exactly one row (indexed PK conflict
+            // is the duplicate check); the JSON legacy leg keeps
+            // its load-push-rewrite shape.
+            ReviewConn::Sqlite(conn) => append_history_sqlite(conn, &row),
+            ReviewConn::Json => {
+                let mut history = store.load_history(conn)?;
+                if history
+                    .rows
+                    .iter()
+                    .any(|r| r.review_run_id == row.review_run_id)
+                {
+                    return Err(duplicate_history_error(&row.review_run_id));
+                }
+                history.rows.push(row);
+                store.persist_history(conn, &history)
             }
-            history.rows.push(row);
-            store.persist_history(conn, &history)
         })
     }
 
@@ -1143,17 +1172,28 @@ impl ReviewStore {
     ) -> CaduceusResult<Vec<ReviewHistoryRow>> {
         let owner = repo.owner.to_lowercase();
         let name = repo.repo.to_lowercase();
-        self.with_shared(|store, conn| {
-            let history = store.load_history(conn)?;
-            Ok(history
-                .rows
-                .into_iter()
-                .filter(|r| {
-                    r.repository.owner.to_lowercase() == owner
-                        && r.repository.repo.to_lowercase() == name
-                        && r.pull_request == pr
-                })
-                .collect())
+        self.with_shared(|store, conn| match conn {
+            ReviewConn::Sqlite(conn) => store.query_history_sqlite(
+                conn,
+                "SELECT review_run_id, owner, repo, pull_request, head_sha,
+                        review_generation, completed_at, result_json
+                 FROM review_history
+                 WHERE owner = ?1 AND repo = ?2 AND pull_request = ?3
+                 ORDER BY rowid ASC",
+                rusqlite::params![owner, name, pr as i64],
+            ),
+            ReviewConn::Json => {
+                let history = store.load_history(conn)?;
+                Ok(history
+                    .rows
+                    .into_iter()
+                    .filter(|r| {
+                        r.repository.owner.to_lowercase() == owner
+                            && r.repository.repo.to_lowercase() == name
+                            && r.pull_request == pr
+                    })
+                    .collect())
+            }
         })
     }
 
@@ -1165,11 +1205,33 @@ impl ReviewStore {
         pr: u64,
         head_sha: &str,
     ) -> CaduceusResult<Vec<ReviewHistoryRow>> {
-        Ok(self
-            .history_for_pull_request(repo, pr)?
-            .into_iter()
-            .filter(|r| r.head_sha == head_sha)
-            .collect())
+        let owner = repo.owner.to_lowercase();
+        let name = repo.repo.to_lowercase();
+        self.with_shared(|store, conn| match conn {
+            ReviewConn::Sqlite(conn) => store.query_history_sqlite(
+                conn,
+                "SELECT review_run_id, owner, repo, pull_request, head_sha,
+                        review_generation, completed_at, result_json
+                 FROM review_history
+                 WHERE owner = ?1 AND repo = ?2 AND pull_request = ?3
+                   AND head_sha = ?4
+                 ORDER BY rowid ASC",
+                rusqlite::params![owner, name, pr as i64, head_sha],
+            ),
+            ReviewConn::Json => {
+                let history = store.load_history(conn)?;
+                Ok(history
+                    .rows
+                    .into_iter()
+                    .filter(|r| {
+                        r.repository.owner.to_lowercase() == owner
+                            && r.repository.repo.to_lowercase() == name
+                            && r.pull_request == pr
+                            && r.head_sha == head_sha
+                    })
+                    .collect())
+            }
+        })
     }
 
     /// All rows for one repository (append order).
@@ -1179,16 +1241,27 @@ impl ReviewStore {
     ) -> CaduceusResult<Vec<ReviewHistoryRow>> {
         let owner = repo.owner.to_lowercase();
         let name = repo.repo.to_lowercase();
-        self.with_shared(|store, conn| {
-            let history = store.load_history(conn)?;
-            Ok(history
-                .rows
-                .into_iter()
-                .filter(|r| {
-                    r.repository.owner.to_lowercase() == owner
-                        && r.repository.repo.to_lowercase() == name
-                })
-                .collect())
+        self.with_shared(|store, conn| match conn {
+            ReviewConn::Sqlite(conn) => store.query_history_sqlite(
+                conn,
+                "SELECT review_run_id, owner, repo, pull_request, head_sha,
+                        review_generation, completed_at, result_json
+                 FROM review_history
+                 WHERE owner = ?1 AND repo = ?2
+                 ORDER BY rowid ASC",
+                rusqlite::params![owner, name],
+            ),
+            ReviewConn::Json => {
+                let history = store.load_history(conn)?;
+                Ok(history
+                    .rows
+                    .into_iter()
+                    .filter(|r| {
+                        r.repository.owner.to_lowercase() == owner
+                            && r.repository.repo.to_lowercase() == name
+                    })
+                    .collect())
+            }
         })
     }
 
@@ -1920,6 +1993,38 @@ pub(crate) fn persist_state_map_sqlite(
     Ok(())
 }
 
+/// Decode one `review_history` result row (the eight-column
+/// SELECT shape shared by every history query) into a validated
+/// [`ReviewHistoryRow`].
+fn decode_history_row(
+    row: &rusqlite::Row<'_>,
+    db_path: &Path,
+) -> CaduceusResult<ReviewHistoryRow> {
+    let decode = |e: rusqlite::Error| {
+        corrupt(db_path, format!("cannot decode review history row: {e}"))
+    };
+    let review_run_id: String = row.get(0).map_err(decode)?;
+    let owner: String = row.get(1).map_err(decode)?;
+    let repo: String = row.get(2).map_err(decode)?;
+    let pull_request: i64 = row.get(3).map_err(decode)?;
+    let head_sha: String = row.get(4).map_err(decode)?;
+    let review_generation: i64 = row.get(5).map_err(decode)?;
+    let completed_at: String = row.get(6).map_err(decode)?;
+    let result_json: String = row.get(7).map_err(decode)?;
+    let pr = parse_pr_u64(pull_request).map_err(|e| corrupt(db_path, e.to_string()))?;
+    let decoded = ReviewHistoryRow {
+        review_run_id,
+        repository: repository_from_columns(&owner, &repo),
+        pull_request: pr,
+        head_sha,
+        review_generation: parse_generation(review_generation),
+        completed_at: parse_timestamp(completed_at, "completed_at", db_path)?,
+        result_json,
+    };
+    validate_history_row(&decoded).map_err(|e| corrupt(db_path, e.to_string()))?;
+    Ok(decoded)
+}
+
 fn load_history_sqlite(
     conn: &rusqlite::Connection,
     state_dir: &Path,
@@ -1938,45 +2043,15 @@ fn load_history_sqlite(
                 format!("cannot prepare review_history select: {e}"),
             )
         })?;
-    let rows = stmt
-        .query_map([], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, String>(2)?,
-                row.get::<_, i64>(3)?,
-                row.get::<_, String>(4)?,
-                row.get::<_, i64>(5)?,
-                row.get::<_, String>(6)?,
-                row.get::<_, String>(7)?,
-            ))
-        })
+    let mut rows = stmt
+        .query([])
         .map_err(|e| corrupt(&db_path, format!("cannot read review_history: {e}")))?;
-
     let mut out = Vec::new();
-    for row in rows {
-        let (
-            review_run_id,
-            owner,
-            repo,
-            pull_request,
-            head_sha,
-            review_generation,
-            completed_at,
-            result_json,
-        ) = row.map_err(|e| corrupt(&db_path, format!("cannot decode review history row: {e}")))?;
-        let pr = parse_pr_u64(pull_request).map_err(|e| corrupt(&db_path, e.to_string()))?;
-        let row = ReviewHistoryRow {
-            review_run_id,
-            repository: repository_from_columns(&owner, &repo),
-            pull_request: pr,
-            head_sha,
-            review_generation: parse_generation(review_generation),
-            completed_at: parse_timestamp(completed_at, "completed_at", &db_path)?,
-            result_json,
-        };
-        validate_history_row(&row).map_err(|e| corrupt(&db_path, e.to_string()))?;
-        out.push(row);
+    while let Some(row) = rows
+        .next()
+        .map_err(|e| corrupt(&db_path, format!("cannot read review_history: {e}")))?
+    {
+        out.push(decode_history_row(row, &db_path)?);
     }
     Ok(ReviewHistoryFile {
         version: REVIEW_HISTORY_FILE_VERSION,
@@ -2016,6 +2091,55 @@ pub(crate) fn persist_history_sqlite(
                 row.review_run_id
             ))
         })?;
+    }
+    Ok(())
+}
+
+/// The duplicate-append error shared by both backends: a second
+/// append of the same `review_run_id` is a hard error, never a
+/// dedup (see [`ReviewStore::append_history`]).
+fn duplicate_history_error(run_id: &str) -> CaduceusError {
+    CaduceusError::StateCorrupt {
+        path: PathBuf::from("<review-history>"),
+        message: format!(
+            "duplicate review_run_id {run_id} — completed runs are never re-appended"
+        ),
+    }
+}
+
+/// Append exactly one history row on SQLite. The `review_run_id`
+/// PK conflict affects zero rows, which surfaces as the shared
+/// duplicate error — no table load, no re-insert of prior rows.
+fn append_history_sqlite(
+    conn: &rusqlite::Connection,
+    row: &ReviewHistoryRow,
+) -> CaduceusResult<()> {
+    let inserted = conn
+        .execute(
+            "INSERT INTO review_history
+             (review_run_id, owner, repo, pull_request, head_sha, review_generation,
+              completed_at, result_json)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+             ON CONFLICT(review_run_id) DO NOTHING",
+            params![
+                row.review_run_id,
+                row.repository.owner.to_lowercase(),
+                row.repository.repo.to_lowercase(),
+                row.pull_request as i64,
+                row.head_sha,
+                row.review_generation as i64,
+                row.completed_at.to_rfc3339(),
+                row.result_json,
+            ],
+        )
+        .map_err(|e| {
+            corrupt_store(format!(
+                "cannot append review history row {}: {e}",
+                row.review_run_id
+            ))
+        })?;
+    if inserted == 0 {
+        return Err(duplicate_history_error(&row.review_run_id));
     }
     Ok(())
 }
