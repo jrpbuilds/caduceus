@@ -506,7 +506,10 @@ fn heartbeat_freshness_boundary_uses_published_stale_const() {
         "owner/repo#1",
         now - chrono::Duration::seconds(HEARTBEAT_STALE_SECONDS),
     );
-    assert_eq!(live_worker_from_heartbeat(&at_boundary, now).freshness, "fresh");
+    assert_eq!(
+        live_worker_from_heartbeat(&at_boundary, now).freshness,
+        "fresh"
+    );
     let past_boundary = sample_heartbeat(
         "RUN-PAST-BOUNDARY",
         "owner/repo#1",
@@ -649,9 +652,7 @@ fn disk_and_synthetic_reports_agree_on_shared_fields() {
     blocked.blocked_source = Some("worktree/dirty_main".to_string());
     blocked.blocked_recovery_hint =
         Some("caduceus queue reset --force-finalization-reset owner/repo#2".to_string());
-    state
-        .entries
-        .insert("owner/repo#2".to_string(), blocked);
+    state.entries.insert("owner/repo#2".to_string(), blocked);
     let meta = StateMeta {
         version: caduceus::meta::META_VERSION,
         last_tick_started: Some(now),
@@ -683,7 +684,10 @@ fn disk_and_synthetic_reports_agree_on_shared_fields() {
     std::fs::write(cfg.state_dir.join("state.json"), queue_body).expect("write queue");
     std::fs::create_dir_all(cfg.state_dir.join("runs")).expect("runs dir");
     let (disk, diagnostic) = build_report(&cfg.state_dir, "json").expect("report");
-    assert!(diagnostic.is_none(), "unexpected diagnostic: {diagnostic:?}");
+    assert!(
+        diagnostic.is_none(),
+        "unexpected diagnostic: {diagnostic:?}"
+    );
     assert_eq!(disk.phases, synthetic.phases);
     assert_eq!(disk.next_head, synthetic.next_head);
     assert_eq!(
