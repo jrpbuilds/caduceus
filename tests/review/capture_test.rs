@@ -113,6 +113,11 @@ fn meta() -> RunMetaV3 {
         usage_prompt_n: 0,
         usage_completion_n: 0,
         usage_total_n: 0,
+        usd_ceiling_micro: 0,
+        usd_pooled_micro: 0,
+        usd_upstream_micro: 0,
+        usd_computed_micro: 0,
+        usd_estimated_micro: 0,
     }
 }
 

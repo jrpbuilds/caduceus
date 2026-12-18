@@ -27,12 +27,19 @@ pub enum CostSource {
 
 /// Integer micro-USD accumulator over one stage's responses,
 /// with the countable-token sum (for mix-weighted conversion)
-/// and the missing-coverage response count.
+/// and the missing-coverage response count. The judged total
+/// `micro_usd` always equals the saturating sum of the three
+/// per-source splits (upstream/computed/estimated); Unavailable
+/// responses judge $0 and feed no split — their provenance is
+/// the missing count.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct UsdAccumulator {
     pub micro_usd: u64,
     pub tokens: u64,
     pub missing: usize,
+    pub upstream_micro: u64,
+    pub computed_micro: u64,
+    pub estimated_micro: u64,
 }
 
 impl UsdAccumulator {
@@ -43,6 +50,18 @@ impl UsdAccumulator {
     pub fn add(&mut self, usage: Option<&TokenUsage>, rates: Option<&UsdRates>) {
         let (micro_usd, source, _) = judge_response(usage, rates);
         self.micro_usd = self.micro_usd.saturating_add(micro_usd);
+        match source {
+            CostSource::Upstream => {
+                self.upstream_micro = self.upstream_micro.saturating_add(micro_usd);
+            }
+            CostSource::Computed => {
+                self.computed_micro = self.computed_micro.saturating_add(micro_usd);
+            }
+            CostSource::Estimated => {
+                self.estimated_micro = self.estimated_micro.saturating_add(micro_usd);
+            }
+            CostSource::Unavailable => {}
+        }
         if let Some(usage) = usage {
             self.tokens = self
                 .tokens

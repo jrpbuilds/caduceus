@@ -195,6 +195,11 @@ fn native_v3() -> ReviewResultV3 {
             usage_prompt_n: 2,
             usage_completion_n: 2,
             usage_total_n: 2,
+            usd_ceiling_micro: 0,
+            usd_pooled_micro: 0,
+            usd_upstream_micro: 0,
+            usd_computed_micro: 0,
+            usd_estimated_micro: 0,
         },
     }
 }
@@ -360,6 +365,11 @@ fn t4_native_v3_round_trips_and_carries_wire_fields() {
         "\"usage_prompt_n\":2",
         "\"usage_completion_n\":2",
         "\"usage_total_n\":2",
+        "\"usd_ceiling_micro\":0",
+        "\"usd_pooled_micro\":0",
+        "\"usd_upstream_micro\":0",
+        "\"usd_computed_micro\":0",
+        "\"usd_estimated_micro\":0",
     ] {
         assert!(json.contains(needle), "missing {needle} in {json}");
     }

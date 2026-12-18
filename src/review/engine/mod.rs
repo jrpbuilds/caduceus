@@ -1009,6 +1009,23 @@ pub async fn run_engine<C: ChatClient>(
         // completion here — never sampled before the run (M6).
         inputs.finished_at.or_else(|| Some(chrono::Utc::now())),
         lane_failure_records,
+        usd_ceiling_micro.unwrap_or(0),
+        finder_usd
+            .micro_usd
+            .saturating_add(verifier_usd.micro_usd)
+            .saturating_add(synth_usd.micro_usd),
+        finder_usd
+            .upstream_micro
+            .saturating_add(verifier_usd.upstream_micro)
+            .saturating_add(synth_usd.upstream_micro),
+        finder_usd
+            .computed_micro
+            .saturating_add(verifier_usd.computed_micro)
+            .saturating_add(synth_usd.computed_micro),
+        finder_usd
+            .estimated_micro
+            .saturating_add(verifier_usd.estimated_micro)
+            .saturating_add(synth_usd.estimated_micro),
     );
 
     // Drop histogram: finder drops merged with gate drops

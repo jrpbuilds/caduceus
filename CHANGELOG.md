@@ -8,6 +8,14 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/).
 
 ### Added
 
+- **USD footer spend line in published reviews (#658).** When a
+  `usd_ceiling` is set, the sticky comment footer now shows pooled
+  judged spend against the ceiling at standard rates with the
+  judged-source split (upstream/computed/estimated) named; the
+  no-ceiling rendering is byte-identical and the missing-coverage
+  note remains in the Degraded segment. Review meta persists the
+  ceiling, pooled spend, and per-source splits (serde-defaulted, so
+  pre-existing rows read back unchanged).
 - **GC M6+L7: per-class byte ceilings, bounded log degradation (#663).**
   Retention sweeps enforce per-class byte ceilings
   (`run_artifact_bytes_ceiling` and `capture_bytes_ceiling` at 512 MiB,

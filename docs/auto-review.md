@@ -650,6 +650,15 @@ $1.5 out; cached input up to 90% off), fetched 2026-12-18. Re-verify the
 per-model/variant card on La Plateforme before relying on these numbers;
 the example above carries them only as a starting card.
 
+When a ceiling is set, the published sticky comment's footer carries a
+USD spend line — pooled judged spend against the ceiling at standard
+rates, with the judged-source split named (upstream / computed /
+estimated), e.g. `**USD spend:** $1.5 of $2.5 at standard rates
+(computed $1.5)`. A ceiling with no judged spend renders `(no judged
+spend)`; responses without usable usage still surface through the
+missing-coverage note in the Degraded segment. Reviews run without a
+ceiling render exactly as before.
+
 ### The `autoreview` label
 
 The `autoreview` GitHub label is **reserved and inert**:

@@ -699,6 +699,23 @@ pub struct RunMetaV3 {
     pub usage_completion_n: u32,
     #[serde(default)]
     pub usage_total_n: u32,
+    /// USD ceiling in force for the run (micro-USD); `0` means
+    /// no ceiling was set. Drives the sticky footer spend line.
+    #[serde(default)]
+    pub usd_ceiling_micro: u64,
+    /// Pooled judged spend across finder/verifier/synth stages
+    /// (micro-USD), persisted for the footer spend line.
+    #[serde(default)]
+    pub usd_pooled_micro: u64,
+    /// Pooled judged spend by rung: upstream-reported,
+    /// computed at standard rates, estimated at standard rates.
+    /// Unavailable responses judge $0 and feed no split.
+    #[serde(default)]
+    pub usd_upstream_micro: u64,
+    #[serde(default)]
+    pub usd_computed_micro: u64,
+    #[serde(default)]
+    pub usd_estimated_micro: u64,
 }
 
 /// v2 review payload. `verdict` is the wire copy of
@@ -1008,6 +1025,11 @@ pub fn migrate_v2_to_v3(v2: ReviewResultV2) -> ReviewResultV3 {
             usage_prompt_n: 0,
             usage_completion_n: 0,
             usage_total_n: 0,
+            usd_ceiling_micro: 0,
+            usd_pooled_micro: 0,
+            usd_upstream_micro: 0,
+            usd_computed_micro: 0,
+            usd_estimated_micro: 0,
         },
     }
 }
