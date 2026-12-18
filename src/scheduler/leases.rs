@@ -297,6 +297,59 @@ impl LeaseStore {
         }
         Ok(())
     }
+
+    /// Garbage-collect lease rows past the retention grace
+    /// bound: deletes rows with `expires_at < now - grace`, in
+    /// bounded batches, and returns the total number deleted.
+    ///
+    /// The grace must cover the longest possible `LeaseGuard`
+    /// lifetime — callers pass `max(worker_lease_ttl_seconds,
+    /// worker_timeout_seconds)` plus a supervisor-teardown
+    /// allowance (stop grace, the kill/rm/absent-confirm
+    /// bounds, and slack), because the guard drops only when
+    /// the supervising future returns, after teardown.
+    /// Deletion recycles the fencing token (a fresh insert
+    /// starts at 1), so with a TTL-only grace a same-owner
+    /// zombie guard from a superseded incarnation could drop
+    /// after recycling and CAS-release a lease it no longer
+    /// owns (`owner_id` is per-process, so cross-process
+    /// zombies cannot match). Guard lifetime is bounded by
+    /// the worker timeout plus teardown (workers are killed
+    /// then), and a row's `expires_at` is at least
+    /// acquire-time + TTL, so deletion at
+    /// `now > expires_at + grace` with the widened grace
+    /// guarantees no live guard from that incarnation can
+    /// still drop for any TTL ≥ 0. Held and
+    /// unexpired rows never satisfy the predicate; `held`
+    /// expired, `released`, and vestigial `expired` rows all
+    /// age out under the same rule. Freed pages return to the
+    /// freelist — steady-state growth stops, but an already
+    /// bloated file shrinks only via an operator `VACUUM`.
+    pub fn gc_expired(&mut self, now: i64, grace: Duration) -> CaduceusResult<u64> {
+        const BATCH_LIMIT: i64 = 1000;
+        let grace_secs = i64::try_from(grace.as_secs()).unwrap_or(i64::MAX);
+        let cutoff = now.saturating_sub(grace_secs);
+        let mut total: u64 = 0;
+        loop {
+            let deleted = self
+                .conn
+                .execute(
+                    "DELETE FROM leases WHERE rowid IN (
+                         SELECT rowid FROM leases WHERE expires_at < ?1 LIMIT ?2
+                     )",
+                    params![cutoff, BATCH_LIMIT],
+                )
+                .map_err(|e| CaduceusError::LeaseStale {
+                    context: "gc_expired",
+                    stderr: format!("{e}"),
+                })?;
+            total += deleted as u64;
+            if (deleted as i64) < BATCH_LIMIT {
+                break;
+            }
+        }
+        Ok(total)
+    }
 }
 
 /// RAII guard that releases a lease on drop.

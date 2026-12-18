@@ -17,8 +17,10 @@
 //!    `last_tick_started` and the gated outcome.
 //! 4. Reap stale claims / abandoned worktrees; prune state-dir
 //!    backup/corruption archives, finished-run artifacts
-//!    (transcripts, results, previews, stale heartbeats), and
-//!    terminal OCI run directories past `run_retention_days`.
+//!    (transcripts, results, previews, stale heartbeats),
+//!    terminal OCI run directories past `run_retention_days`,
+//!    and lease rows past the lease-retention grace bound
+//!    (#580).
 //! 5. Build the typed GitHub [`Client`], discover watched
 //!    repos, poll typed open issues, enqueue summaries.
 //!    Step 5.5 (between issue polling and the
@@ -548,6 +550,55 @@ pub async fn tick(
         Err(err) => tracing::warn!(
             error = %err,
             "oci run dir retention sweep skipped; state store unavailable"
+        ),
+    }
+
+    // 3.5e. Garbage-collect lease rows past the retention
+    //      grace bound `now - (max(worker_lease_ttl_seconds,
+    //      worker_timeout_seconds) + teardown_allowance)`:
+    //      per-target lease keys otherwise mint one permanent
+    //      row per review revision (#580). Best-effort like
+    //      its siblings: a failure logs and never aborts the
+    //      tick. The grace must cover the worker timeout plus
+    //      supervisor teardown (stop grace + kill/rm/absent
+    //      bounds + slack), not TTL alone, so no live
+    //      `LeaseGuard` from a superseded incarnation can drop
+    //      after fencing-token recycling (see
+    //      `LeaseStore::gc_expired`).
+    match crate::state::store::open_in(&state_dir) {
+        Ok(conn) => {
+            let mut leases = crate::scheduler::LeaseStore::new(conn);
+            // `cfg.sandbox()` panics when the section is absent
+            // (guarded access is the tick convention); with no
+            // section there is no OCI teardown path, and the
+            // defaults keep the allowance conservative anyway.
+            let (stop_timeout_seconds, kill_timeout_seconds) = match cfg.sandbox.as_ref() {
+                Some(sandbox) => (sandbox.stop_timeout_seconds, sandbox.kill_timeout_seconds),
+                None => (
+                    crate::config::DEFAULT_SANDBOX_STOP_TIMEOUT_SECONDS,
+                    crate::config::DEFAULT_SANDBOX_KILL_TIMEOUT_SECONDS,
+                ),
+            };
+            let teardown_allowance = stop_timeout_seconds
+                .saturating_add(kill_timeout_seconds.saturating_mul(3))
+                .saturating_add(60);
+            let grace = std::time::Duration::from_secs(
+                cfg.worker_lease_ttl_seconds
+                    .max(cfg.worker_timeout_seconds)
+                    .saturating_add(teardown_allowance),
+            );
+            match leases.gc_expired(services.clock.now().timestamp(), grace) {
+                Ok(0) => {}
+                Ok(pruned) => info!(pruned, "lease retention sweep completed"),
+                Err(err) => tracing::warn!(
+                    error = %err,
+                    "lease retention sweep failed; continuing tick"
+                ),
+            }
+        }
+        Err(err) => tracing::warn!(
+            error = %err,
+            "lease retention sweep skipped; state store unavailable"
         ),
     }
 

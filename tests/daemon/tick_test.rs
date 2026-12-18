@@ -574,6 +574,109 @@ async fn oci_run_dir_retention_sweep_on_tick() {
     );
 }
 
+fn lease_row_exists(state_dir: &Path, key: &str) -> bool {
+    let conn = caduceus::state::store::open_in(state_dir).expect("open store");
+    conn.query_row(
+        "SELECT 1 FROM leases WHERE issue_key = ?1",
+        rusqlite::params![key],
+        |row| row.get::<_, i64>(0),
+    )
+    .is_ok()
+}
+
+/// #580 · The tick lease sweep derives its grace as
+/// `max(worker_lease_ttl_seconds, worker_timeout_seconds)`
+/// plus the supervisor-teardown allowance: a row past that
+/// combined cutoff is swept; rows inside either component
+/// survive. Pins the zombie-guard bound end-to-end (a
+/// TTL-only grace would delete `tick-gc/max-grace`).
+#[tokio::test]
+async fn lease_retention_sweep_on_tick_uses_max_grace_plus_teardown() {
+    let base = tempfile::Builder::new()
+        .prefix("caduceus-tick-lease-gc-")
+        .tempdir_in(std::env::current_dir().unwrap())
+        .expect("base");
+    let state_dir = base.path().join("state");
+
+    let mut cfg = tick_config(base.path(), vec!["owner/r".to_string()], None, None);
+    cfg.worker_lease_ttl_seconds = 600;
+    cfg.worker_timeout_seconds = 7200;
+    // tick_config sets no sandbox section, so the tick applies
+    // the default stop/kill bounds to the allowance.
+    let allowance = i64::try_from(
+        caduceus::config::DEFAULT_SANDBOX_STOP_TIMEOUT_SECONDS
+            + 3 * caduceus::config::DEFAULT_SANDBOX_KILL_TIMEOUT_SECONDS
+            + 60,
+    )
+    .expect("allowance fits i64");
+    let now = Utc::now().timestamp();
+    std::fs::create_dir_all(&state_dir).expect("mkdir state");
+    {
+        let conn = caduceus::state::store::open_in(&state_dir).expect("open store");
+        for (key, expires_at, state) in [
+            ("tick-gc/aged", now - 7200 - allowance - 100, "released"),
+            ("tick-gc/allowance", now - 7200 - 5, "held"),
+            ("tick-gc/max-grace", now - 4000, "released"),
+            ("tick-gc/fresh", now + 600, "held"),
+        ] {
+            conn.execute(
+                "INSERT INTO leases (issue_key, owner_id, fencing_token, expires_at, state)
+                 VALUES (?1, 'daemon-test', 1, ?2, ?3)",
+                rusqlite::params![key, expires_at, state],
+            )
+            .expect("seed lease row");
+        }
+    }
+
+    let server = MockServer::start().await;
+    let outcome = run_tick(cfg, &server).await.expect("tick");
+
+    assert_eq!(outcome, TickOutcome::IdleEmpty);
+    assert!(
+        !lease_row_exists(&state_dir, "tick-gc/aged"),
+        "row past max+allowance cutoff must be swept"
+    );
+    assert!(
+        lease_row_exists(&state_dir, "tick-gc/allowance"),
+        "row inside the teardown allowance must survive"
+    );
+    assert!(
+        lease_row_exists(&state_dir, "tick-gc/max-grace"),
+        "row inside the timeout grace must survive (max, not TTL alone)"
+    );
+    assert!(lease_row_exists(&state_dir, "tick-gc/fresh"));
+}
+
+/// #580 · A failing lease sweep (here: `leases` replaced by
+/// a view so the DELETE errors) is swallowed — the tick
+/// still completes normally.
+#[tokio::test]
+async fn lease_gc_failure_does_not_abort_tick() {
+    let base = tempfile::Builder::new()
+        .prefix("caduceus-tick-lease-gc-fail-")
+        .tempdir_in(std::env::current_dir().unwrap())
+        .expect("base");
+    let state_dir = base.path().join("state");
+
+    let cfg = tick_config(base.path(), vec!["owner/r".to_string()], None, None);
+    std::fs::create_dir_all(&state_dir).expect("mkdir state");
+    {
+        let conn = caduceus::state::store::open_in(&state_dir).expect("open store");
+        conn.execute("DROP TABLE leases", [])
+            .expect("drop leases table");
+        conn.execute("CREATE VIEW leases AS SELECT 1 AS issue_key", [])
+            .expect("view replaces leases");
+    }
+
+    let server = MockServer::start().await;
+    let outcome = run_tick(cfg, &server).await.expect("tick");
+    assert_eq!(
+        outcome,
+        TickOutcome::IdleEmpty,
+        "tick completes despite the broken lease sweep"
+    );
+}
+
 #[tokio::test]
 async fn auto_gc_disabled_leaves_stale_worktree_intact() {
     let base = tempfile::Builder::new()
