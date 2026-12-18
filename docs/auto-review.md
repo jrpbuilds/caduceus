@@ -761,8 +761,9 @@ repo is ever polled. Under a static token, discovery keeps the
 
 Failure semantics are deliberate: if the PEM cannot be loaded
 (missing env var, unreadable key file) or cannot be parsed, client
-construction fails fast with an error naming only the source (path
-or env var name) — the daemon never degrades to unauthenticated
+construction fails fast — load failures name only the source (path
+or env var name), parse failures report the parse error itself —
+and the daemon never degrades to unauthenticated
 calls, which would surface as an anonymous rate-limit 403 loop
 indistinguishable from a GitHub outage. (This applies to the
 *daemon's* environment: a key readable in an interactive shell —

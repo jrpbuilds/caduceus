@@ -87,8 +87,16 @@ pub(crate) fn app_provider_from_config(cfg: &Config) -> Option<Arc<dyn AuthProvi
     let base_url = Url::parse(&cfg.api_base).ok()?;
     // Construction failure collapses to `None`; with
     // `cfg.github_app` present callers read that as broken-App
-    // (fail closed), per the doc contract above.
-    auth_from_config(cfg, &base_url).ok().flatten()
+    // (fail closed), per the doc contract above. Log the cause
+    // here: this is the only place it reaches the logs for
+    // callers that swallow the result.
+    match auth_from_config(cfg, &base_url) {
+        Ok(provider) => provider,
+        Err(err) => {
+            tracing::warn!(error = %err, "github_app provider construction failed; git credential pipe failing closed");
+            None
+        }
+    }
 }
 
 /// Extract the repository named by a `…/repos/{owner}/{repo}/…`
