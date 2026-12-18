@@ -166,6 +166,11 @@ pub struct LiveWorker {
 /// Schema version. Bumped when a new field is added so
 /// the `--json` consumer can detect the version.
 ///
+/// 7.9.0 — added `doctor.disk_classes` (per-class artefact
+/// bytes) and `doctor.processor_log_degraded` so status
+/// surfaces the doctor disk/log diagnostics without opening
+/// doctor.json.
+///
 /// 7.8.0 — added `review_phases` (zero-filled auto-review
 /// queue counts) so `caduceus status` / `/caduceus-status`
 /// surface dual-job activity without a second subprocess.
@@ -179,7 +184,7 @@ pub struct LiveWorker {
 /// is additive: the section is omitted from the human
 /// output when empty, and the JSON array is always
 /// present (empty array on a healthy state).
-pub const STATUS_SCHEMA_VERSION: &str = "7.8.0";
+pub const STATUS_SCHEMA_VERSION: &str = "7.9.0";
 
 const REVIEW_PHASE_VARIANTS: &[ReviewPhase] = &[
     ReviewPhase::Queued,

@@ -134,8 +134,8 @@ pub struct DiagnosticCanary {
     pub detail: String,
 }
 
-/// Rotation state of `<state_dir>/processor.log`. Reported only
-/// while degraded; see `crate::logging::rotation_degraded`.
+/// Rotation state of the configured processor log. Reported
+/// only while degraded; see `crate::logging::rotation_degraded`.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct ProcessorLogStatus {
     pub degraded: bool,
@@ -208,8 +208,7 @@ fn sqlite_store_report(cfg: &Config) -> Option<crate::store::SqliteStoreReport> 
 /// Rotation-degraded marker for the processor log: present
 /// only while the writer is in a failed episode.
 fn processor_log_status(cfg: &Config) -> Option<ProcessorLogStatus> {
-    let path = cfg.state_dir.join("processor.log");
-    if crate::logging::rotation_degraded(&path) {
+    if crate::logging::rotation_degraded(&cfg.log_path) {
         Some(ProcessorLogStatus { degraded: true })
     } else {
         None

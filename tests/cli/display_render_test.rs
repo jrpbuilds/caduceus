@@ -105,7 +105,7 @@ fn sample_report() -> StatusReport {
     let long_reason = "main checkout is dirty at /home/agent/projects/zed/repo; refusing to operate until the operator commits or stashes the pending edits";
     let long_error = "worker supervision failure during result: commit_message exceeds limit of 256 bytes (got 425) — the run was discarded and the entry requeued";
     StatusReport {
-        version: "7.8.0".to_string(),
+        version: "7.9.0".to_string(),
         state_dir: PathBuf::from("/state"),
         last_tick_started: Some(Utc::now()),
         last_tick_finished: Some(Utc::now()),

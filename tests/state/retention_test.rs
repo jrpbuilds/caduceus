@@ -652,6 +652,75 @@ fn capture_ceiling_prunes_oldest_first_and_keeps_newest() {
 }
 
 #[test]
+fn huge_window_still_enforces_run_and_capture_ceilings() {
+    let d = dir();
+    // A retention window reaching past the epoch disables the
+    // age leg only: the byte ceilings must still prune
+    // oldest-first.
+    let runs_dir = d.join("runs");
+    let mut logs = Vec::new();
+    for i in 0..4u64 {
+        logs.push(sized_file(
+            &runs_dir.join(format!("run-{i}.log")),
+            100,
+            days_ago(3 + i),
+        ));
+    }
+    let capture_dir = d.join("capture");
+    let mut captures = Vec::new();
+    for i in 0..3u64 {
+        captures.push(sized_file(
+            &capture_dir.join(format!("run-capture-{i}.json")),
+            100,
+            days_ago(2 + i),
+        ));
+    }
+
+    let outcome = prune_run_artifacts_with_ceilings(&d, u64::MAX, 200, 100).expect("sweep");
+    assert_eq!(outcome.pruned_files, 4, "2 run logs + 2 captures pruned");
+    assert_eq!(outcome.pruned_bytes, 400);
+    assert_eq!(outcome.ceiling_unmet_bytes, 0);
+    assert!(
+        !logs[3].exists() && !logs[2].exists(),
+        "oldest transcripts pruned"
+    );
+    assert!(
+        logs[0].exists() && logs[1].exists(),
+        "newest transcripts kept"
+    );
+    assert!(
+        !captures[2].exists() && !captures[1].exists(),
+        "oldest captures pruned"
+    );
+    assert!(captures[0].exists(), "newest capture kept");
+
+    let _ = fs::remove_dir_all(&d);
+}
+
+#[test]
+fn huge_window_still_enforces_oci_ceiling() {
+    let d = dir();
+    let oci_runs = oci_runs_dir(&d);
+    let seed_sized = |run_id: &str, mtime: SystemTime| -> PathBuf {
+        let run_dir = oci_runs.join(run_id);
+        sized_file(&run_dir.join("payload"), 100, mtime);
+        set_mtime(&run_dir, mtime);
+        run_dir
+    };
+    let older = seed_sized("older-run", days_ago(4));
+    let newer = seed_sized("newer-run", days_ago(3));
+
+    let dao = empty_oci_dao();
+    let outcome = prune_oci_run_dirs_with_ceiling(&d, u64::MAX, &dao, 100).expect("sweep");
+    assert_eq!(outcome.pruned_files, 1, "oldest dir pruned by the ceiling");
+    assert_eq!(outcome.pruned_bytes, 100);
+    assert!(!older.exists(), "oldest OCI dir removed");
+    assert!(newer.exists(), "newest OCI dir kept");
+
+    let _ = fs::remove_dir_all(&d);
+}
+
+#[test]
 fn capture_ceiling_yields_to_freshness_floor_and_reports_unmet() {
     let d = dir();
     let capture_dir = d.join("capture");

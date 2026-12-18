@@ -319,6 +319,10 @@ impl SizeRotatingWriter {
             Ok(()) => {
                 self.rotation_broken = false;
                 self.rotation_announced = false;
+                // A failure marker queued before recovery (e.g.
+                // stuck behind a partial write) lands first, so
+                // the recovered marker stays the newest.
+                self.flush_pending_rotation_warn();
                 self.flush_rotation_recovered();
             }
             Err(err) => self.disable_rotation(&err),
@@ -424,6 +428,11 @@ impl Write for SizeRotatingWriter {
                     self.path.display()
                 );
             }
+            // The queued failure marker must land even when
+            // every record is dropped: doctor derives the
+            // degraded state from it, and a marker replayed
+            // after recovery would read as still-degraded.
+            self.flush_pending_rotation_warn();
             return Ok(buf.len());
         }
         let n = self.file.write(buf)?;

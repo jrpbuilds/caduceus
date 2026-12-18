@@ -377,7 +377,12 @@ fn disk_classes_and_processor_log_absent_by_default() {
 #[tokio::test]
 async fn live_probe_reports_disk_classes_and_degraded_processor_log() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let config = Config::test_defaults(dir.path());
+    let mut config = Config::test_defaults(dir.path());
+    // The processor log lives at a custom log_path: the probe
+    // must scan the configured path, not the default
+    // `<state_dir>/processor.log`.
+    config.log_path = dir.path().join("custom").join("processor.log");
+    std::fs::create_dir_all(config.log_path.parent().expect("log parent")).expect("mkdir log dir");
     std::fs::create_dir_all(&config.state_dir).expect("mkdir state dir");
     std::fs::create_dir_all(config.state_dir.join("runs")).expect("mkdir runs");
     std::fs::write(
@@ -385,11 +390,8 @@ async fn live_probe_reports_disk_classes_and_degraded_processor_log() {
         vec![b'x'; 100],
     )
     .expect("seed run artifact");
-    std::fs::write(
-        config.state_dir.join("processor.log"),
-        "{\"event\":\"log_rotation_failed\"}\n",
-    )
-    .expect("seed degraded marker");
+    std::fs::write(&config.log_path, "{\"event\":\"log_rotation_failed\"}\n")
+        .expect("seed degraded marker");
 
     let report = run_live_with_options(&config, &ProbeOptions::default()).await;
     let runs = report
@@ -402,11 +404,7 @@ async fn live_probe_reports_disk_classes_and_degraded_processor_log() {
     assert!(log.degraded);
 
     // Healthy log: no processor_log section.
-    std::fs::write(
-        config.state_dir.join("processor.log"),
-        "{\"event\":\"ok\"}\n",
-    )
-    .expect("seed healthy log");
+    std::fs::write(&config.log_path, "{\"event\":\"ok\"}\n").expect("seed healthy log");
     let report = run_live_with_options(&config, &ProbeOptions::default()).await;
     assert!(
         report.processor_log.is_none(),

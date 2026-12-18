@@ -761,6 +761,49 @@ fn rotation_failure_bounds_writes_and_recovers() {
 }
 
 #[test]
+fn rotation_failure_marker_lands_when_log_opens_oversized() {
+    let root = tempdir("rotate-degraded-oversized");
+    let path = root.join("processor.log");
+    // A restarted daemon can open a live file already beyond
+    // the degraded bound (2 * max_bytes): the first failing
+    // rotation queues the failure marker, but every record is
+    // dropped by the degraded bound. The marker must still
+    // land, or doctor reads the log as healthy while records
+    // are being dropped.
+    std::fs::write(&path, vec![b'x'; 3000]).unwrap();
+    let blocker1 = archive_path(&path, 1);
+    std::fs::create_dir(&blocker1).unwrap();
+    let blocker2 = archive_path(&path, 2);
+    std::fs::create_dir(&blocker2).unwrap();
+    std::fs::write(blocker2.join("keep"), b"x").unwrap();
+
+    let record = [b'x'; 100];
+    let mut writer = SizeRotatingWriter::open(&path, 1024, 2).expect("open");
+    for _ in 0..5 {
+        writer.write_all(&record).expect("write while degraded");
+    }
+    writer.flush().expect("flush");
+    assert!(
+        rotation_degraded(&path),
+        "failure marker must land even when all records are dropped"
+    );
+
+    // Recovery: no stale failure marker may replay after the
+    // recovered marker.
+    std::fs::remove_dir_all(&blocker1).unwrap();
+    std::fs::remove_dir_all(&blocker2).unwrap();
+    for _ in 0..1200 {
+        writer.write_all(b"x").expect("write during recovery");
+    }
+    writer.flush().expect("flush");
+    drop(writer);
+    assert!(
+        !rotation_degraded(&path),
+        "recovered marker must stay the newest after recovery"
+    );
+}
+
+#[test]
 fn rotation_degraded_tail_scan_reads_newest_marker() {
     let root = tempdir("rotate-degraded-scan");
     let path = root.join("processor.log");

@@ -125,15 +125,18 @@ fn collect_files(dir: &Path, keep: impl Fn(&str) -> bool) -> Vec<ClassFile> {
 
 /// Age-prune then ceiling-prune one file class, oldest first.
 ///
-/// The age leg deletes files older than `cutoff`; the ceiling
-/// leg (active when `ceiling_bytes > 0`) then deletes the
-/// oldest remaining files until the class total is at or under
-/// the ceiling. Nothing with `modified >= fresh_floor` is ever
-/// deleted by either leg, and any overage that remains because
-/// of the floor lands in `outcome.ceiling_unmet_bytes`.
+/// The age leg deletes files older than `cutoff` (skipped
+/// entirely when `cutoff` is `None`: a retention window
+/// reaching past the epoch prunes nothing by age, but the
+/// byte ceiling still applies); the ceiling leg (active when
+/// `ceiling_bytes > 0`) then deletes the oldest remaining
+/// files until the class total is at or under the ceiling.
+/// Nothing with `modified >= fresh_floor` is ever deleted by
+/// either leg, and any overage that remains because of the
+/// floor lands in `outcome.ceiling_unmet_bytes`.
 fn sweep_file_leg(
     files: Vec<ClassFile>,
-    cutoff: SystemTime,
+    cutoff: Option<SystemTime>,
     fresh_floor: SystemTime,
     ceiling_bytes: u64,
     outcome: &mut SweepOutcome,
@@ -143,7 +146,7 @@ fn sweep_file_leg(
 
     for (i, file) in files.iter().enumerate() {
         if file.modified < fresh_floor
-            && file.modified < cutoff
+            && cutoff.is_some_and(|cutoff| file.modified < cutoff)
             && fs::remove_file(&file.path).is_ok()
         {
             removed[i] = true;
@@ -291,13 +294,12 @@ pub fn prune_run_artifacts_with_ceilings(
 ) -> CaduceusResult<SweepOutcome> {
     let now = std::time::SystemTime::now();
     // Same huge-window rule as `prune_backups`: a window reaching
-    // back past the epoch means nothing can be older than it —
-    // prune nothing rather than panicking.
-    let Some(cutoff) = now.checked_sub(std::time::Duration::from_secs(
+    // back past the epoch means nothing can be older than it, so
+    // the age leg is skipped (`None` cutoff) — but only the age
+    // leg: the byte ceilings below still apply.
+    let cutoff = now.checked_sub(std::time::Duration::from_secs(
         retention_days.saturating_mul(86400),
-    )) else {
-        return Ok(SweepOutcome::default());
-    };
+    ));
     // Heartbeat-freshness floor mirroring `worktree/gc.rs` (1h):
     // files modified within the last hour are never eligible,
     // regardless of the retention window. `checked_sub` again so
@@ -381,12 +383,11 @@ pub fn prune_oci_run_dirs_with_ceiling(
     let now = SystemTime::now();
     // Same huge-window rule as the sibling sweeps: a window
     // reaching back past the epoch means nothing can be older
-    // than it — prune nothing rather than panicking.
-    let Some(cutoff) = now.checked_sub(std::time::Duration::from_secs(
+    // than it, so the age leg is skipped (`None` cutoff) — but
+    // only the age leg: the byte ceiling below still applies.
+    let cutoff = now.checked_sub(std::time::Duration::from_secs(
         retention_days.saturating_mul(86400),
-    )) else {
-        return Ok(SweepOutcome::default());
-    };
+    ));
     let Some(fresh_floor) = now.checked_sub(std::time::Duration::from_secs(3600)) else {
         return Ok(SweepOutcome::default());
     };
@@ -453,7 +454,7 @@ pub fn prune_oci_run_dirs_with_ceiling(
     for (i, dir) in dirs.iter().enumerate() {
         if dir.deletable
             && dir.newest < fresh_floor
-            && dir.newest < cutoff
+            && cutoff.is_some_and(|cutoff| dir.newest < cutoff)
             && fs::remove_dir_all(&dir.path).is_ok()
         {
             removed[i] = true;
@@ -589,10 +590,13 @@ fn tree_stats(root: &Path) -> Option<(SystemTime, u64)> {
 /// Per-class on-disk bytes for the classes the retention
 /// sweeps govern, in a stable order: run artifacts, captures,
 /// OCI run dirs, attic archives, and timestamped state backups.
-/// Only regular files matching each class's predicate count
-/// (operator drops and foreign files are excluded, exactly as
-/// the sweeps exclude them); unreadable subtrees contribute
-/// nothing rather than failing the report.
+/// Runs, captures, and backups count only files matching the
+/// same predicates the sweeps prune (operator drops and
+/// foreign files are excluded, exactly as the sweeps exclude
+/// them). The attic directory is fully daemon-governed, so
+/// every regular file under it counts as attic usage, matching
+/// the attic sweep. Unreadable subtrees contribute nothing
+/// rather than failing the report.
 pub fn disk_class_usage(state_dir: &Path) -> Vec<StateClassUsage> {
     let sum_files = |files: Vec<ClassFile>| StateClassUsage {
         class: String::new(),
@@ -634,8 +638,9 @@ pub fn disk_class_usage(state_dir: &Path) -> Vec<StateClassUsage> {
     attic.class = "attic".to_string();
     usage.push(attic);
 
-    // Backups use the prune_backups predicate (which follows
-    // symlinks like the sweep does); count by metadata length.
+    // Backups use the prune_backups predicate, counted with
+    // followed metadata like the sweep, so the total matches
+    // what a sweep would observe.
     let mut backup_bytes = 0u64;
     if let Ok(entries) = fs::read_dir(state_dir) {
         for entry in entries.flatten() {
@@ -647,7 +652,7 @@ pub fn disk_class_usage(state_dir: &Path) -> Vec<StateClassUsage> {
                 continue;
             };
             if is_backup_name(name) {
-                if let Ok(meta) = entry.metadata() {
+                if let Ok(meta) = fs::metadata(&path) {
                     backup_bytes = backup_bytes.saturating_add(meta.len());
                 }
             }
