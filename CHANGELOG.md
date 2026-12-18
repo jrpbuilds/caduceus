@@ -69,6 +69,17 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/).
   exhausted, so recovery is found automatically.
   Thresholds are inherited
   SCHED-002 defaults, labelled PROVISIONAL pending telemetry.
+- **Shared finder token pool accounting (L4 S2).** Every finder
+  response now also feeds one per-review pool counter sized
+  `min(ceiling − 100k verifier minimum, bucket wall × lanes)`; a
+  lane crossing 75% of the pool gets a one-shot wrap-up nudge,
+  recorded per lane in captures (schema v8), and each running
+  lane's 25%-of-wall C-lite floor is tracked and released on
+  exit. The pool does not stop lanes yet — the floors-aware
+  drain-stop is the next slice. At the recommended 6M ceiling
+  with B0/B1 walls the pool stays inert-equivalent (the
+  wall×lanes term binds below the carve); for B2/B3 the
+  carve binds and the 75% nudge is live.
 - **L2 sampling priority order, sampled coverage, priority diet
   retention (#632).** Prep now orders the reviewable set by deterministic
   priority (hunk-bearing first, churn descending, production

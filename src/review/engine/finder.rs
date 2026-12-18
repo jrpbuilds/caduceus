@@ -216,6 +216,9 @@ pub struct FinderLoopStats {
     /// Token nudges fired at 50% / 80% of the ceiling.
     pub token_nudge_50_fired: bool,
     pub token_nudge_80_fired: bool,
+    /// L4 S2 (CAD-118): the shared-pool 75% nudge fired for
+    /// this lane.
+    pub pool_nudge_fired: bool,
     /// The B9 forced-final pass was entered.
     pub final_pass_ran: bool,
     /// Final-pass completion tokens, when a final response

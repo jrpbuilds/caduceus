@@ -1339,7 +1339,7 @@ fn span_read_wire_byte_shape_and_schema_version_4() {
         r#"{"failed":"secret_denied"}"#,
         r#"{"failed":"invalid_range"}"#,
         r#"{"failed":"blob_error"}"#,
-        r#""capture_schema_version":8"#,
+        r#""capture_schema_version":9"#,
     ] {
         assert!(bytes.contains(needle), "wire shape carries {needle}");
     }
@@ -1525,8 +1525,12 @@ fn v3_record_in_dir_self_heals_under_v4_writer() {
 fn v7_loop_stats_serialise_counts_only_keys() {
     let row = CaptureLaneLoopStats::from_tap(
         "core/correctness",
-        &caduceus::review::engine::finder::FinderLoopStats::default(),
+        &caduceus::review::engine::finder::FinderLoopStats {
+            pool_nudge_fired: true,
+            ..caduceus::review::engine::finder::FinderLoopStats::default()
+        },
     );
+    assert!(row.pool_nudge_fired, "from_tap copies the pool nudge flag");
     let value = serde_json::to_value(&row).expect("serialise row");
     let object = value.as_object().expect("stats row object");
     let keys: Vec<&str> = object.keys().map(String::as_str).collect();
@@ -1545,6 +1549,7 @@ fn v7_loop_stats_serialise_counts_only_keys() {
             "lane",
             "max_pair_occurrences",
             "paths_read_distinct",
+            "pool_nudge_fired",
             "repeat_events_total",
             "repeat_pairs_distinct",
             "results_empty_or_error",
@@ -2060,7 +2065,7 @@ fn o6_ok_capture_carries_lane_strata_and_echo_verbatim() {
     let bytes = serde_json::to_vec(&record).expect("serialise record");
     let text = String::from_utf8(bytes).expect("utf8 record");
     assert!(
-        text.contains("\"capture_schema_version\":8"),
+        text.contains("\"capture_schema_version\":9"),
         "serialised schema integer is the current bump"
     );
     assert!(
@@ -2279,7 +2284,7 @@ fn o6_partial_persists_and_future_dir_refuses() {
     let bytes = std::fs::read(&path).expect("read partial record");
     let text = String::from_utf8(bytes).expect("utf8 partial record");
     assert!(
-        text.contains("\"capture_schema_version\":8"),
+        text.contains("\"capture_schema_version\":9"),
         "persisted partial carries the bumped schema integer"
     );
 
@@ -2375,8 +2380,8 @@ fn pooled_finder_attribution_from_lane_rows() {
         pooled_judged_micro_usd: 301_200,
     });
     assert_eq!(
-        record.capture_schema_version, 8,
-        "v8 stamps the pooled-attribution, synth-outcome and USD echo shape"
+        record.capture_schema_version, 9,
+        "v9 stamps the pooled-attribution, synth-outcome, USD echo and pool-nudge shape"
     );
     assert_eq!(
         record.pooled_finder_tokens, 90,

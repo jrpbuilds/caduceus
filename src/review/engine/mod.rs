@@ -232,12 +232,32 @@ pub async fn run_engine<C: ChatClient>(
         (Some(ceiling), Some(rates)) => Some(usd::affordable_tokens(ceiling, rates, 0, 0).max(1)),
         _ => None,
     };
+    // L4 S2 (CAD-118): shared finder pool, sized once per run
+    // from the same ceiling and bucket wall the lanes launch
+    // against. `None` when the cap is 0 (ceiling off, or not
+    // above the verifier minimum) — the pool then never
+    // nudges and registers nothing.
+    let pool_cap = r#loop::pool_cap_tokens(
+        review_token_ceiling,
+        inputs.budgets.max_tokens,
+        lanes::LANES.len(),
+    );
+    let pool: Option<std::sync::Arc<r#loop::FinderPool>> = (pool_cap > 0).then(|| {
+        std::sync::Arc::new(r#loop::FinderPool::new(
+            pool_cap,
+            inputs.budgets.max_tokens,
+            lanes::LANES.len(),
+        ))
+    });
     let semaphore = std::sync::Arc::new(tokio::sync::Semaphore::new(lanes::LANES.len()));
     let lane_futures: Vec<_> = lanes::LANES
         .iter()
-        .map(|lane| {
+        .enumerate()
+        .map(|(lane_index, lane)| {
             let semaphore = std::sync::Arc::clone(&semaphore);
+            let pool = pool.clone();
             async move {
+                let pool_inner = pool.clone();
                 // Catch-unwind (order 4): a panicking lane
                 // future becomes a class-only `LaneFailure`
                 // instead of aborting the whole run; the
@@ -285,6 +305,12 @@ pub async fn run_engine<C: ChatClient>(
                         };
                     }
                     let _permit = permit;
+                    // L4 S2 (CAD-118): this lane now holds its
+                    // C-lite floor; released on every exit
+                    // below (the result arms and the panic arm).
+                    if let Some(pool) = &pool_inner {
+                        pool.register_lane(lane_index);
+                    }
                     let finder_inputs = finder::FinderInputs {
                         voice_cfg: inputs.voice_cfg,
                         secret: inputs.secret.clone(),
@@ -327,6 +353,7 @@ pub async fn run_engine<C: ChatClient>(
                             &finder_inputs,
                             lane_budgets,
                             lane,
+                            pool_inner.as_deref(),
                         )
                         .await
                     } else {
@@ -340,6 +367,9 @@ pub async fn run_engine<C: ChatClient>(
                         )
                         .await
                     };
+                    if let Some(pool) = &pool_inner {
+                        pool.release_lane(lane_index);
+                    }
                     match result {
                         Ok(outcome) => LaneOutcome {
                             lane,
@@ -355,10 +385,15 @@ pub async fn run_engine<C: ChatClient>(
                 .await
                 {
                     Ok(outcome) => outcome,
-                    Err(_payload) => LaneOutcome {
-                        lane,
-                        result: LaneResult::Failed(LaneFailure::panic()),
-                    },
+                    Err(_payload) => {
+                        if let Some(pool) = &pool {
+                            pool.release_lane(lane_index);
+                        }
+                        LaneOutcome {
+                            lane,
+                            result: LaneResult::Failed(LaneFailure::panic()),
+                        }
+                    }
                 }
             }
         })

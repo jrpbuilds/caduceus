@@ -12,7 +12,9 @@ use caduceus::review::engine::capture::{
     CaptureLaneLoopStats, CaptureLoopBreakReason, CaptureStallNudgeOutcome,
 };
 use caduceus::review::engine::prep::{build_prep, ChangedFile, PrepBundle, PrepInputs};
-use caduceus::review::engine::r#loop::LoopBudgets;
+use caduceus::review::engine::r#loop::{
+    pool_cap_tokens, FinderPool, LoopBudgets, VERIFIER_MINIMUM_TOKENS,
+};
 use caduceus::review::engine::tools::RepoTools;
 use caduceus::review::engine::{run_engine, EngineInputs};
 use caduceus::review::{RepositoryId, ReviewTarget, Severity, TokenUsage};
@@ -2789,6 +2791,203 @@ async fn token_nudges_fire_at_half_and_eighty_percent() {
         has_marker("80% of your token budget"),
         "80% nudge must fire"
     );
+}
+
+/// L4 S2 (CAD-118): give the harness a small review token
+/// ceiling so the shared finder pool binds below the walls.
+fn set_small_review_ceiling(h: &mut Harness, token_ceiling: u64) {
+    h.cfg.auto_review = Some(caduceus::infra::config::AutoReviewConfig {
+        enabled: true,
+        draft_pull_requests: false,
+        rerun_command: "/caduceus review".to_string(),
+        fork_policy: None,
+        publication_mode: caduceus::infra::config::PublicationMode::Update,
+        engine: caduceus::infra::config::ReviewEngine::Oci,
+        require_ci_pass: true,
+        cancel_if_merged: true,
+        merge_poll_interval_seconds: 30,
+        token_ceiling,
+    });
+}
+
+#[test]
+fn pool_cap_formula_pins() {
+    // P = min(ceiling − V, wall × N); 0 means the pool is
+    // disabled (ceiling off, or nothing left after the carve).
+    assert_eq!(VERIFIER_MINIMUM_TOKENS, 100_000);
+    assert_eq!(
+        pool_cap_tokens(0, 1_800_000, 3),
+        0,
+        "ceiling 0 disables the pool"
+    );
+    assert_eq!(
+        pool_cap_tokens(6_000_000, 1_800_000, 3),
+        5_400_000,
+        "wall-bound at B1 geometry: inert against the 6M ceiling"
+    );
+    assert_eq!(
+        pool_cap_tokens(6_000_000, 0, 3),
+        5_900_000,
+        "unlimited wall leaves only the verifier carve"
+    );
+    assert_eq!(
+        pool_cap_tokens(3_000_000, 1_800_000, 3),
+        2_900_000,
+        "ceiling-bound at frugal-sized geometry (raw arithmetic)"
+    );
+    assert_eq!(
+        pool_cap_tokens(100_000, 1_800_000, 3),
+        0,
+        "ceiling at the verifier minimum leaves no pool"
+    );
+    assert_eq!(pool_cap_tokens(50_000, 1_800_000, 3), 0);
+    assert_eq!(pool_cap_tokens(150_000, 0, 3), 50_000);
+}
+
+#[test]
+fn finder_pool_counter_and_c_lite_floors() {
+    // Wall 400k, 3 lanes: C-lite floor is 25% of wall per lane.
+    // Lanes register their floors at launch (mod.rs wiring).
+    let pool = FinderPool::new(300_000, 400_000, 3);
+    pool.register_lane(0);
+    pool.register_lane(1);
+    pool.register_lane(2);
+    assert_eq!(pool.cap(), 300_000);
+    assert_eq!(pool.spent(), 0);
+    assert_eq!(
+        pool.borrowable_for(0),
+        100_000,
+        "own floor stays borrowable; the other two are held back"
+    );
+    pool.add_spent(260_000);
+    assert_eq!(pool.spent(), 260_000);
+    assert_eq!(
+        pool.borrowable_for(0),
+        0,
+        "borrowable saturates at zero, never underflows"
+    );
+    pool.release_lane(1);
+    assert_eq!(pool.floors_held(), 200_000);
+    pool.release_lane(1);
+    assert_eq!(
+        pool.floors_held(),
+        200_000,
+        "release is idempotent: a double release frees one floor once"
+    );
+    pool.release_lane(0);
+    pool.release_lane(2);
+    assert_eq!(pool.floors_held(), 0);
+    assert_eq!(
+        pool.borrowable_for(0),
+        40_000,
+        "with every floor released, borrowable is cap − spent"
+    );
+    // Unlimited wall: no per-lane floor is held back.
+    let unwallled = FinderPool::new(5_900_000, 0, 3);
+    assert_eq!(unwallled.borrowable_for(0), 5_900_000);
+    assert_eq!(unwallled.floors_held(), 0);
+}
+
+#[tokio::test]
+async fn pool_nudge_fires_at_three_quarters_of_pool_without_stopping() {
+    // L4 S2 (CAD-118): ceiling 400k makes P = min(400_000 −
+    // 100_000, 500_000 × 3) = 300_000; 260k of scripted usage
+    // crosses 75% (225_000) after the first response. The
+    // nudge is advisory in S2: the lane still completes with
+    // its finding (the drain-stop is S3).
+    let root = tempdir("loop-pool-nudge");
+    let mut h = harness(&root).await;
+    set_small_review_ceiling(&mut h, 400_000);
+    let prep = prep_for(&h).await;
+    let client = FakeClient::laned(
+        vec![
+            tool_response_with_usage("c1", "search", r#"{"pattern":"alpha"}"#, 260_000),
+            json_response(FINDING_JSON),
+        ],
+        vec![],
+        vec![],
+        vec![verifier_confirmed()],
+    );
+    let budgets = LoopBudgets {
+        max_rounds: 16,
+        max_tokens: 500_000,
+        ..LoopBudgets::default()
+    };
+    let (result, capture) = run_engine(&client, &prep, &h.tools, &inputs(&h.cfg, budgets))
+        .await
+        .expect("pool nudge does not stop the lane");
+    let review = result.review.expect("review");
+    assert_eq!(review.findings.len(), 1, "findings survive the pool nudge");
+    assert!(
+        !review.summary.contains("token pool"),
+        "S2 must not degrade on the pool (drain-stop is S3): {}",
+        review.summary
+    );
+    let stats = correctness_stats(&capture);
+    assert!(stats.pool_nudge_fired, "hot lane records the pool nudge");
+    // Any other lane whose round-start check lands after the
+    // crossing also nudges (the pool really is hot by then);
+    // that is launch-point semantics, not a leak. What S2
+    // guarantees is that no lane ends because of the pool:
+    // every row still ends clean on its own findings.
+    for row in &capture.finder_lane_loop_stats {
+        assert_eq!(
+            row.break_reason,
+            CaptureLoopBreakReason::Clean,
+            "lane {} must not end on the pool in S2",
+            row.lane
+        );
+    }
+    assert_eq!(
+        capture.pooled_finder_tokens, 260_000,
+        "the S1 pooled total matches the scripted countable spend"
+    );
+    let requests = client.requests.lock().expect("lock");
+    let has_marker = requests.iter().any(|r| {
+        r.messages.iter().any(|m| {
+            m.content
+                .as_deref()
+                .is_some_and(|c| c.contains("shared review token pool"))
+        })
+    });
+    assert!(has_marker, "pool nudge message must reach the lane");
+}
+
+#[tokio::test]
+async fn pool_nudge_silent_below_three_quarters_of_pool() {
+    // L4 S2 (CAD-118): below 75% of the pool no lane records
+    // a pool nudge (same geometry as the firing pin).
+    let root = tempdir("loop-pool-nudge-quiet");
+    let mut h = harness(&root).await;
+    set_small_review_ceiling(&mut h, 400_000);
+    let prep = prep_for(&h).await;
+    let client = FakeClient::laned(
+        vec![
+            tool_response_with_usage("c1", "search", r#"{"pattern":"alpha"}"#, 100_000),
+            json_response(FINDING_JSON),
+        ],
+        vec![],
+        vec![],
+        vec![verifier_confirmed()],
+    );
+    let budgets = LoopBudgets {
+        max_rounds: 16,
+        max_tokens: 500_000,
+        ..LoopBudgets::default()
+    };
+    let (result, capture) = run_engine(&client, &prep, &h.tools, &inputs(&h.cfg, budgets))
+        .await
+        .expect("quiet pool run completes");
+    let review = result.review.expect("review");
+    assert_eq!(review.findings.len(), 1);
+    assert!(
+        capture
+            .finder_lane_loop_stats
+            .iter()
+            .all(|row| !row.pool_nudge_fired),
+        "no lane nudges below 75% of the pool"
+    );
+    assert_eq!(capture.pooled_finder_tokens, 100_000);
 }
 
 #[tokio::test]
