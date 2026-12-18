@@ -312,7 +312,7 @@ fn run_review_reset(
                         "previous_phase": entry.phase.as_str(),
                         "review_generation": entry.review_generation,
                     }),
-                ),
+                )?,
             )?;
             return Ok(());
         }
@@ -329,7 +329,7 @@ fn run_review_reset(
     if json {
         print_review_json(
             &config.state_dir,
-            mutation_envelope("reset", false, serde_json::to_value(&outcome)?),
+            mutation_envelope("reset", false, serde_json::to_value(&outcome)?)?,
         )?;
         return Ok(());
     }
@@ -385,7 +385,7 @@ fn run_review_reprocess(
                         "previous_generation": previous_generation,
                         "new_generation": predicted_new,
                     }),
-                ),
+                )?,
             )?;
             return Ok(());
         }
@@ -402,7 +402,7 @@ fn run_review_reprocess(
     if json {
         print_review_json(
             &config.state_dir,
-            mutation_envelope("reprocess", false, serde_json::to_value(&outcome)?),
+            mutation_envelope("reprocess", false, serde_json::to_value(&outcome)?)?,
         )?;
         return Ok(());
     }
@@ -470,7 +470,7 @@ fn run_review_remove(
                         "dropped_state": state.is_some(),
                         "removed_queue_keys": removed_keys,
                     }),
-                ),
+                )?,
             )?;
         } else {
             println!(
@@ -487,7 +487,7 @@ fn run_review_remove(
     if json {
         print_review_json(
             &config.state_dir,
-            mutation_envelope("remove", false, serde_json::to_value(&outcome)?),
+            mutation_envelope("remove", false, serde_json::to_value(&outcome)?)?,
         )?;
         return Ok(());
     }
@@ -1171,22 +1171,27 @@ fn verdict_color_for(status: &str) -> Option<&'static str> {
 }
 
 /// Uniform mutation envelope (#475, `review/1.2`): merge
-/// `action` + `dry_run` ahead of the outcome fields so every
+/// `action` + `dry_run` into the outcome object so every
 /// `reset` / `reprocess` / `remove` `--json` payload — dry-run
-/// or live — shares one keyable shape. `outcome` is always an
-/// object (hand-built planned-change object or a serialised
-/// outcome struct); a non-object degrades to the wrapper alone.
-fn mutation_envelope(action: &str, dry_run: bool, outcome: serde_json::Value) -> serde_json::Value {
-    let mut envelope = serde_json::Map::new();
+/// or live — shares one keyable shape. Wrapper keys are
+/// inserted after the outcome fields so they win any collision;
+/// a non-object outcome is an error, never silently dropped.
+fn mutation_envelope(
+    action: &str,
+    dry_run: bool,
+    outcome: serde_json::Value,
+) -> CaduceusResult<serde_json::Value> {
+    let serde_json::Value::Object(mut envelope) = outcome else {
+        return Err(CaduceusError::Other(format!(
+            "mutation outcome for {action} is not a JSON object"
+        )));
+    };
     envelope.insert(
         "action".to_string(),
         serde_json::Value::String(action.to_string()),
     );
     envelope.insert("dry_run".to_string(), serde_json::Value::Bool(dry_run));
-    if let serde_json::Value::Object(fields) = outcome {
-        envelope.extend(fields);
-    }
-    serde_json::Value::Object(envelope)
+    Ok(serde_json::Value::Object(envelope))
 }
 
 /// Print a versioned JSON envelope to stdout.

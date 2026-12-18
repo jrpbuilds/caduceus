@@ -247,7 +247,8 @@ lock; `--dry-run` mirrors the same guards read-only. `--json` emits a
 
 All three mutation commands share one `--json` payload shape in both modes:
 `action` (`"reset"` / `"reprocess"` / `"remove"`) and boolean `dry_run`
-first, then the outcome fields. A dry-run payload and its live counterpart
+alongside the outcome fields (key order is not significant). A dry-run
+payload and its live counterpart
 differ only in `dry_run` (and in predicted vs applied values where the
 command reports them), so scripts can key off `action`/`dry_run` without
 tracking how the command was invoked. The `queue` commands still emit their
