@@ -91,6 +91,12 @@ fn init_remote_with_tree(root: &Path) -> (std::path::PathBuf, String, String) {
     std::fs::write(spaced_dir.join("a file.txt"), "world again\n").expect("write spaced");
     std::os::unix::fs::symlink("main.txt", work.join("link-to-main")).expect("symlink");
     std::fs::write(work.join(".env"), "API_KEY=supersecret\n").expect("write env");
+    // CAD-57 S2 byte-cap fixture: three ~40 KiB hit lines (needle
+    // unique to this file, so "world" counts elsewhere are exact).
+    let huge: String = (1..=3)
+        .map(|_| format!("cad57phantom {}\n", "x".repeat(40_000)))
+        .collect();
+    std::fs::write(work.join("huge.txt"), huge).expect("write huge");
     let head = commit_all(&work, "head");
 
     let remote = root.join("remote.git");
@@ -225,6 +231,44 @@ async fn grep_fixed_string_finds_hits_incl_spaced_paths() {
         .await
         .expect("grep empty");
     assert!(empty.is_empty());
+}
+
+#[tokio::test]
+async fn grep_with_truncation_flags_and_drops_phantom_partial_hit() {
+    let root = tempdir("mirror-engine-grep-truncated");
+    let (mirror, runner, _cfg, _base, head) = setup_mirror(&root).await;
+
+    // Cap inside the first record's text: the partial hit is
+    // dropped, not served as a fragment.
+    let (hits, truncated) = mirror
+        .grep_with_truncation(&runner, &head, "cad57phantom", 100, 4096)
+        .await
+        .expect("grep tiny cap");
+    assert!(truncated, "byte cap must flag");
+    assert!(hits.is_empty(), "phantom hit must be dropped: {hits:?}");
+
+    // Cap inside the second record's text: first hit complete.
+    let (hits, truncated) = mirror
+        .grep_with_truncation(&runner, &head, "cad57phantom", 100, 41_000)
+        .await
+        .expect("grep mid cap");
+    assert!(truncated, "byte cap must flag");
+    assert_eq!(hits.len(), 1, "hits: {hits:?}");
+    assert_eq!(hits[0].path, "huge.txt");
+    assert_eq!(hits[0].line, 1);
+    assert!(
+        hits[0].text.chars().count() > 40_000,
+        "served hit must be the complete record, {} chars",
+        hits[0].text.chars().count()
+    );
+
+    // Generous cap: all three complete hits, no flag.
+    let (hits, truncated) = mirror
+        .grep_with_truncation(&runner, &head, "cad57phantom", 100, 8 * 1024 * 1024)
+        .await
+        .expect("grep generous cap");
+    assert!(!truncated);
+    assert_eq!(hits.len(), 3, "hits: {hits:?}");
 }
 
 #[tokio::test]

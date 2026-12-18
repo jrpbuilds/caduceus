@@ -475,8 +475,28 @@ impl BareMirror {
         pattern: &str,
         max_hits: usize,
     ) -> CaduceusResult<Vec<GrepHit>> {
+        Ok(self
+            .grep_with_truncation(runner, sha, pattern, max_hits, MAX_GREP_OUTPUT_BYTES)
+            .await?
+            .0)
+    }
+
+    /// Like [`Self::grep`], plus whether the grep output was
+    /// truncated at `cap_bytes`: the runner drains past the cap
+    /// and git still exits 0, so the stored prefix parses as a
+    /// shorter, complete-looking result unless the flag is
+    /// carried. When the cap cut lands mid-text, the partial
+    /// trailing hit is dropped rather than served as a fragment.
+    pub async fn grep_with_truncation(
+        &self,
+        runner: &GitRunner,
+        sha: &str,
+        pattern: &str,
+        max_hits: usize,
+        cap_bytes: usize,
+    ) -> CaduceusResult<(Vec<GrepHit>, bool)> {
         if pattern.is_empty() || max_hits == 0 {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), false));
         }
         let output = runner
             .run_args_raw_capped(
@@ -495,12 +515,12 @@ impl BareMirror {
                     pattern,
                     sha,
                 ],
-                MAX_GREP_OUTPUT_BYTES,
+                cap_bytes,
             )
             .await?;
-        // Truncated output parses what was stored: the hit cap
-        // binds first in every realistic tree, and a partial
-        // trailing record is ignored by the token walker.
+        // Capture the flag before the cancelled/status checks so
+        // timeouts still error rather than flag (list_tree order).
+        let truncated = output.stdout_truncated;
         if output.cancelled {
             return Err(CaduceusError::Cancelled);
         }
@@ -518,6 +538,7 @@ impl BareMirror {
         let mut hits = Vec::new();
         let mut tokens = output.stdout.split(|byte| *byte == 0).peekable();
         let mut pending_head: Option<String> = None;
+        let mut last_had_newline = true;
         while hits.len() < max_hits {
             let head_token = match pending_head.take() {
                 Some(head) => Some(head),
@@ -540,11 +561,17 @@ impl BareMirror {
             };
             let text_all = String::from_utf8_lossy(text_token).into_owned();
             let (text, next_head) = match text_all.find('\n') {
-                Some(pos) => (
-                    text_all[..pos].to_string(),
-                    Some(text_all[pos + 1..].to_string()),
-                ),
-                None => (text_all, None),
+                Some(pos) => {
+                    last_had_newline = true;
+                    (
+                        text_all[..pos].to_string(),
+                        Some(text_all[pos + 1..].to_string()),
+                    )
+                }
+                None => {
+                    last_had_newline = false;
+                    (text_all, None)
+                }
             };
             hits.push(GrepHit {
                 path: path.to_string(),
@@ -553,7 +580,14 @@ impl BareMirror {
             });
             pending_head = next_head;
         }
-        Ok(hits)
+        // Byte-truncated output cut mid-text leaves a phantom
+        // final hit whose text token never saw its newline; drop
+        // it (list_tree/diff_names pop precedents). A clean-EOF
+        // final hit without a newline is genuine and kept.
+        if truncated && !last_had_newline {
+            hits.pop();
+        }
+        Ok((hits, truncated))
     }
 
     /// Changed-file names between two endpoints
