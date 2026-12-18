@@ -239,6 +239,8 @@ fn ar_config(enabled: bool) -> AutoReviewConfig {
         cancel_if_merged: true,
         merge_poll_interval_seconds: 30,
         token_ceiling: 6_000_000,
+        budget_preset: caduceus::infra::config::BudgetPreset::Recommended,
+        limits: caduceus::infra::config::ExpertLimits::default(),
     }
 }
 

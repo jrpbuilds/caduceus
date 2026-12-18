@@ -40,6 +40,8 @@ fn ar_gated(enabled: bool) -> AutoReviewConfig {
         cancel_if_merged: true,
         merge_poll_interval_seconds: 30,
         token_ceiling: 6_000_000,
+        budget_preset: caduceus::config::BudgetPreset::Recommended,
+        limits: caduceus::config::ExpertLimits::default(),
     }
 }
 
@@ -388,6 +390,8 @@ async fn require_ci_pass_false_skips_commits_api() {
         cancel_if_merged: true,
         merge_poll_interval_seconds: 30,
         token_ceiling: 6_000_000,
+        budget_preset: caduceus::config::BudgetPreset::Recommended,
+        limits: caduceus::config::ExpertLimits::default(),
     });
     // Even with a prior rejection, flag-off must admit without CI GETs.
     let repo = RepositoryId {
@@ -456,6 +460,8 @@ async fn allowed_fork_failed_ci_skips_before_quarantine() {
         cancel_if_merged: true,
         merge_poll_interval_seconds: 30,
         token_ceiling: 6_000_000,
+        budget_preset: caduceus::config::BudgetPreset::Recommended,
+        limits: caduceus::config::ExpertLimits::default(),
     });
     h.mount_pulls(vec![fork_pr_row(7, &h.tip_sha, &h.base_sha)])
         .await;

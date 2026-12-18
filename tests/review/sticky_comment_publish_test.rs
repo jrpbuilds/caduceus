@@ -679,6 +679,8 @@ async fn pr_merged_publishes_when_cancel_disabled() {
         cancel_if_merged: false,
         merge_poll_interval_seconds: 30,
         token_ceiling: 6_000_000,
+        budget_preset: caduceus::config::BudgetPreset::Recommended,
+        limits: caduceus::config::ExpertLimits::default(),
     });
     let r = review();
     let outcome = publish(

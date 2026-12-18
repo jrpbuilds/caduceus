@@ -142,6 +142,12 @@ pub const DEFAULT_MERGE_POLL_INTERVAL_SECONDS: u64 = 30;
 /// (limit-defaults design 2026-12-18).
 pub const DEFAULT_TOKEN_CEILING: u64 = 6_000_000;
 
+/// Default per-review token ceiling under the `frugal` budget
+/// preset: half the recommended ceiling, still above typical
+/// (converging) pooled spend so ordinary reviews never bind
+/// (budget-preset design §6.4).
+pub const DEFAULT_TOKEN_CEILING_FRUGAL: u64 = 3_000_000;
+
 /// Serde default for [`AutoReviewConfig::token_ceiling`]: payloads
 /// written before the field existed deserialize with the
 /// recommended-preset ceiling instead of failing load.
@@ -301,6 +307,20 @@ pub struct AutoReviewConfig {
     /// for the best experience. Must be `> 0`.
     #[serde(default = "default_token_ceiling")]
     pub token_ceiling: u64,
+    /// Per-review budget posture: how the derived bucket walls
+    /// and the default token ceiling are scaled. `recommended`
+    /// (default) is behaviour-identical to the pre-preset config;
+    /// `frugal` geometry-preserving scales the walls and halves
+    /// the ceiling default; `expert` keeps recommended walls and
+    /// honours `limits` overrides. Unknown value = hard config
+    /// error. An explicit `token_ceiling` always wins over the
+    /// preset default.
+    #[serde(default)]
+    pub budget_preset: BudgetPreset,
+    /// Expert per-field budget overrides (only honoured — and
+    /// only accepted at load — under `budget_preset: expert`).
+    #[serde(default)]
+    pub limits: ExpertLimits,
 }
 
 /// Which review engine executes admitted reviews (Phase 1 §1.4
@@ -326,6 +346,48 @@ pub enum PublicationMode {
     #[default]
     Update,
     NewComment,
+}
+
+/// Per-review budget posture (`auto_review.budget_preset`):
+/// scales the diff-derived bucket walls and picks the default
+/// token ceiling. `Recommended` (default) leaves every derived
+/// value untouched; `Frugal` applies the geometry-preserving
+/// scale derived in the budget-preset design (§6.4: rounds
+/// floored at the measured pooled t90, tokens/calls scaled by
+/// the same effective ratio, ceiling default halved); `Expert`
+/// keeps recommended walls and honours [`ExpertLimits`]
+/// field-by-field. Absent key = `Recommended`; unknown value =
+/// hard config error (resolution-site match, the house lesson).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BudgetPreset {
+    #[default]
+    Recommended,
+    Frugal,
+    Expert,
+}
+
+impl BudgetPreset {
+    /// Default per-review token ceiling when `token_ceiling` is
+    /// unset in config.
+    pub fn default_token_ceiling(self) -> u64 {
+        match self {
+            BudgetPreset::Frugal => DEFAULT_TOKEN_CEILING_FRUGAL,
+            BudgetPreset::Recommended | BudgetPreset::Expert => DEFAULT_TOKEN_CEILING,
+        }
+    }
+}
+
+/// Expert per-field budget overrides (`auto_review.limits`).
+/// Each `Some` replaces the corresponding bucket-derived (or
+/// preset-scaled) loop-budget field; `None` keeps the derived
+/// value. Only accepted under `budget_preset: expert`.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ExpertLimits {
+    pub rounds: Option<usize>,
+    pub calls: Option<usize>,
+    pub tokens: Option<u64>,
+    pub tool_bytes: Option<usize>,
 }
 
 /// Per-repo fork trust policy. Default OFF:
@@ -365,6 +427,19 @@ pub struct RawAutoReviewConfig {
     pub cancel_if_merged: Option<bool>,
     pub merge_poll_interval_seconds: Option<u64>,
     pub token_ceiling: Option<u64>,
+    pub budget_preset: Option<String>,
+    pub limits: Option<RawExpertLimits>,
+}
+
+/// Raw layer — expert limit overrides as written (all `u64`;
+/// range-checked at resolution).
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RawExpertLimits {
+    pub rounds: Option<u64>,
+    pub calls: Option<u64>,
+    pub tokens: Option<u64>,
+    pub tool_bytes: Option<u64>,
 }
 
 /// Raw layer — mirrors the schema with all-`Option` fields.
@@ -1269,7 +1344,42 @@ impl Config {
             if merge_poll_interval_seconds == 0 {
                 errors.push("auto_review.merge_poll_interval_seconds must be > 0".to_string());
             }
-            let token_ceiling = raw_ar.token_ceiling.unwrap_or(DEFAULT_TOKEN_CEILING);
+            let budget_preset = match raw_ar.budget_preset.as_deref() {
+                None | Some("recommended") => BudgetPreset::Recommended,
+                Some("frugal") => BudgetPreset::Frugal,
+                Some("expert") => BudgetPreset::Expert,
+                Some(other) => {
+                    errors.push(format!(
+                        "auto_review.budget_preset: unknown value '{other}' \
+                         (expected 'recommended', 'frugal' or 'expert')"
+                    ));
+                    BudgetPreset::Recommended
+                }
+            };
+            let limits = match raw_ar.limits {
+                None => ExpertLimits::default(),
+                Some(raw_limits) => {
+                    if budget_preset != BudgetPreset::Expert {
+                        errors
+                            .push("auto_review.limits requires budget_preset: expert".to_string());
+                        ExpertLimits::default()
+                    } else {
+                        ExpertLimits {
+                            rounds: expert_limit_usize(raw_limits.rounds, "rounds", &mut errors),
+                            calls: expert_limit_usize(raw_limits.calls, "calls", &mut errors),
+                            tokens: expert_limit_positive(raw_limits.tokens, &mut errors),
+                            tool_bytes: expert_limit_usize(
+                                raw_limits.tool_bytes,
+                                "tool_bytes",
+                                &mut errors,
+                            ),
+                        }
+                    }
+                }
+            };
+            let token_ceiling = raw_ar
+                .token_ceiling
+                .unwrap_or_else(|| budget_preset.default_token_ceiling());
             if token_ceiling == 0 {
                 errors.push("auto_review.token_ceiling must be > 0".to_string());
             }
@@ -1286,6 +1396,8 @@ impl Config {
                 cancel_if_merged: raw_ar.cancel_if_merged.unwrap_or(DEFAULT_CANCEL_IF_MERGED),
                 merge_poll_interval_seconds,
                 token_ceiling,
+                budget_preset,
+                limits,
             }
         });
         if let Some(ar) = &auto_review {
@@ -1887,6 +1999,50 @@ pub fn review_token_ceiling(cfg: &Config) -> u64 {
     cfg.auto_review()
         .map(|ar| ar.token_ceiling)
         .unwrap_or(DEFAULT_TOKEN_CEILING)
+}
+
+/// Resolved `auto_review.budget_preset` when a block is present;
+/// `Recommended` otherwise (mirrors [`review_token_ceiling`]).
+pub fn review_budget_preset(cfg: &Config) -> BudgetPreset {
+    cfg.auto_review()
+        .map(|ar| ar.budget_preset)
+        .unwrap_or_default()
+}
+
+/// Resolved expert limits when a block is present; all-`None`
+/// otherwise (mirrors [`review_token_ceiling`]).
+pub fn review_expert_limits(cfg: &Config) -> ExpertLimits {
+    cfg.auto_review().map(|ar| ar.limits).unwrap_or_default()
+}
+
+/// Resolve one expert `usize` limit: absent stays absent, zero
+/// is a load error (same posture as `token_ceiling`).
+fn expert_limit_usize(value: Option<u64>, field: &str, errors: &mut Vec<String>) -> Option<usize> {
+    let value = value?;
+    if value == 0 {
+        errors.push(format!("auto_review.limits.{field} must be > 0"));
+        return None;
+    }
+    match usize::try_from(value) {
+        Ok(v) => Some(v),
+        Err(_) => {
+            errors.push(format!(
+                "auto_review.limits.{field} exceeds the supported range"
+            ));
+            None
+        }
+    }
+}
+
+/// Resolve the expert token limit (already `u64`): absent stays
+/// absent, zero is a load error.
+fn expert_limit_positive(value: Option<u64>, errors: &mut Vec<String>) -> Option<u64> {
+    let value = value?;
+    if value == 0 {
+        errors.push("auto_review.limits.tokens must be > 0".to_string());
+        return None;
+    }
+    Some(value)
 }
 
 /// Resolve a raw `sandbox:` section into a validated [`SandboxConfig`].

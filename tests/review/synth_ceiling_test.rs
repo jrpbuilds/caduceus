@@ -1659,6 +1659,8 @@ fn set_review_token_ceiling(h: &mut Harness, token_ceiling: u64) {
         cancel_if_merged: true,
         merge_poll_interval_seconds: 30,
         token_ceiling,
+        budget_preset: caduceus::infra::config::BudgetPreset::Recommended,
+        limits: caduceus::infra::config::ExpertLimits::default(),
     });
 }
 
