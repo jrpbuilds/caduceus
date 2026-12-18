@@ -163,6 +163,12 @@ pub enum Command {
         /// Migrate to the SQLite state store.
         #[arg(long, default_value_t = false, conflicts_with = "from")]
         to_sqlite: bool,
+        /// Rebuild the SQLite store with auto_vacuum=INCREMENTAL.
+        #[arg(long, default_value_t = false, conflicts_with_all = ["from", "to_sqlite", "full_vacuum"])]
+        rebuild_incremental_vacuum: bool,
+        /// Run a full VACUUM on the SQLite store now.
+        #[arg(long, default_value_t = false, conflicts_with_all = ["from", "to_sqlite", "rebuild_incremental_vacuum"])]
+        full_vacuum: bool,
     },
     /// Generate minimal non-secret configuration.
     #[command(
@@ -393,8 +399,14 @@ pub fn run() -> CaduceusResult<()> {
             from,
             dry_run,
             to_sqlite,
+            rebuild_incremental_vacuum,
+            full_vacuum,
         }) => {
-            if to_sqlite {
+            if rebuild_incremental_vacuum {
+                run_migrate_state_rebuild_vacuum(dry_run)
+            } else if full_vacuum {
+                run_migrate_state_full_vacuum(dry_run)
+            } else if to_sqlite {
                 run_migrate_state_to_sqlite(dry_run)
             } else if let Some(from_path) = from {
                 run_migrate_state(&from_path, dry_run)
@@ -1259,6 +1271,67 @@ fn run_migrate_state_to_sqlite(dry_run: bool) -> CaduceusResult<()> {
         caduceus::migrate_to_sqlite::SqliteMigrationOutcome::AlreadyCurrent => {
             println!("caduceus migrate-state: already current; backend: json");
         }
+    }
+    Ok(())
+}
+
+/// `caduceus migrate-state --rebuild-incremental-vacuum [--dry-run]` —
+/// retrofit `auto_vacuum=INCREMENTAL` onto the SQLite store via a
+/// verified `VACUUM INTO` rebuild. Refuses while another process
+/// holds the daemon lock.
+fn run_migrate_state_rebuild_vacuum(dry_run: bool) -> CaduceusResult<()> {
+    let config = Config::load_for_cli()?;
+    let report =
+        caduceus::migrate_to_sqlite::rebuild_incremental_vacuum(&config.state_dir, dry_run)?;
+    match &report.outcome {
+        caduceus::migrate_to_sqlite::VacuumRebuildOutcome::Rebuilt {
+            rows_verified,
+            bytes_before,
+            bytes_after,
+            backup_path,
+        } => {
+            println!(
+                "caduceus migrate-state: rebuilt SQLite store with auto_vacuum=INCREMENTAL \
+                 ({rows_verified} rows verified, {bytes_before} -> {bytes_after} bytes); \
+                 prior database preserved at {}",
+                backup_path.display()
+            );
+        }
+        caduceus::migrate_to_sqlite::VacuumRebuildOutcome::AlreadyIncremental { bytes } => {
+            println!(
+                "caduceus migrate-state: SQLite store already uses auto_vacuum=INCREMENTAL \
+                 ({bytes} bytes); nothing to rebuild"
+            );
+        }
+        caduceus::migrate_to_sqlite::VacuumRebuildOutcome::DryRun { auto_vacuum_mode } => {
+            println!(
+                "caduceus migrate-state: dry-run; SQLite store auto_vacuum={auto_vacuum_mode} \
+                 (rebuild would set INCREMENTAL)"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// `caduceus migrate-state --full-vacuum [--dry-run]` — reclaim the
+/// whole freelist now. Refuses while another process holds the
+/// daemon lock.
+fn run_migrate_state_full_vacuum(dry_run: bool) -> CaduceusResult<()> {
+    let config = Config::load_for_cli()?;
+    let report = caduceus::migrate_to_sqlite::full_vacuum(&config.state_dir, dry_run)?;
+    if report.dry_run {
+        println!(
+            "caduceus migrate-state: dry-run; SQLite store is {} bytes with {} freelist pages",
+            report.bytes_before, report.freelist_pages_before
+        );
+    } else {
+        println!(
+            "caduceus migrate-state: full VACUUM complete ({} -> {} bytes, freelist {} -> {} pages)",
+            report.bytes_before,
+            report.bytes_after,
+            report.freelist_pages_before,
+            report.freelist_pages_after
+        );
     }
     Ok(())
 }

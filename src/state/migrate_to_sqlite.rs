@@ -4,6 +4,7 @@
 //! JSON queue state, metadata, and Auto Review sidecars and imports
 //! them into the SQLite store in one transaction.
 
+use std::collections::BTreeMap;
 use std::path::Path;
 
 use chrono::Utc;
@@ -444,4 +445,314 @@ pub(crate) fn write_state_backend_config(
         ))
     })?;
     Ok(())
+}
+
+/// Outcome of [`rebuild_incremental_vacuum`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VacuumRebuildOutcome {
+    /// The store was rebuilt with `auto_vacuum=INCREMENTAL` via
+    /// `VACUUM INTO` and atomically swapped in; the prior file is
+    /// preserved under `state.db.backup-*` (never pruned by the
+    /// retention sweeps) for operator rollback.
+    Rebuilt {
+        /// Total user-table rows verified identical before/after.
+        rows_verified: u64,
+        /// `state.db` size before the rebuild.
+        bytes_before: u64,
+        /// `state.db` size after the rebuild.
+        bytes_after: u64,
+        /// Where the prior database file was preserved.
+        backup_path: std::path::PathBuf,
+    },
+    /// The store already uses `auto_vacuum=INCREMENTAL`.
+    AlreadyIncremental {
+        /// Current `state.db` size.
+        bytes: u64,
+    },
+    /// Dry-run: nothing was modified.
+    DryRun {
+        /// Current `auto_vacuum` mode name.
+        auto_vacuum_mode: String,
+    },
+}
+
+/// Result of [`rebuild_incremental_vacuum`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VacuumRebuildReport {
+    pub outcome: VacuumRebuildOutcome,
+}
+
+/// Result of [`full_vacuum`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FullVacuumReport {
+    pub dry_run: bool,
+    pub bytes_before: u64,
+    pub bytes_after: u64,
+    pub freelist_pages_before: u64,
+    pub freelist_pages_after: u64,
+}
+
+fn vacuum_lock(
+    state_dir: &Path,
+    action: &'static str,
+) -> CaduceusResult<crate::state::queue::DaemonLock> {
+    crate::state::queue::DaemonLock::try_acquire(state_dir)?.ok_or_else(|| CaduceusError::Queue {
+        context: action,
+        stderr: "another tick holds daemon.lock; refusing to vacuum the SQLite store".to_string(),
+    })
+}
+
+fn require_store(state_dir: &Path, action: &str) -> CaduceusResult<std::path::PathBuf> {
+    let db_path = state_dir.join(store::DB_FILENAME);
+    if !db_path.exists() {
+        return Err(CaduceusError::StateCorrupt {
+            path: db_path,
+            message: format!(
+                "no SQLite store to {action}; run `caduceus migrate-state --to-sqlite` first"
+            ),
+        });
+    }
+    Ok(db_path)
+}
+
+fn user_table_counts(
+    conn: &rusqlite::Connection,
+    state_dir: &Path,
+) -> CaduceusResult<BTreeMap<String, i64>> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT name FROM sqlite_master WHERE type='table' \
+             AND name NOT LIKE 'sqlite_%' ORDER BY name",
+        )
+        .map_err(|e| CaduceusError::StateCorrupt {
+            path: state_dir.join(store::DB_FILENAME),
+            message: format!("cannot list tables: {e}"),
+        })?;
+    let names: Vec<String> = stmt
+        .query_map([], |row| row.get(0))
+        .map_err(|e| CaduceusError::StateCorrupt {
+            path: state_dir.join(store::DB_FILENAME),
+            message: format!("cannot list tables: {e}"),
+        })?
+        .collect::<Result<_, _>>()
+        .map_err(|e| CaduceusError::StateCorrupt {
+            path: state_dir.join(store::DB_FILENAME),
+            message: format!("cannot list tables: {e}"),
+        })?;
+    drop(stmt);
+    let mut counts = BTreeMap::new();
+    for name in names {
+        counts.insert(name.clone(), table_row_count(conn, state_dir, &name)?);
+    }
+    Ok(counts)
+}
+
+fn verify_rebuilt_store(
+    rebuilt_path: &Path,
+    expected: &BTreeMap<String, i64>,
+    state_dir: &Path,
+) -> CaduceusResult<()> {
+    let corrupt = |message: String| CaduceusError::StateCorrupt {
+        path: rebuilt_path.to_path_buf(),
+        message,
+    };
+    let conn = rusqlite::Connection::open(rebuilt_path)
+        .map_err(|e| corrupt(format!("cannot open rebuilt store for verification: {e}")))?;
+    let mode: i64 = conn
+        .query_row("PRAGMA auto_vacuum", [], |row| row.get(0))
+        .map_err(|e| corrupt(format!("cannot read rebuilt auto_vacuum: {e}")))?;
+    if mode != 2 {
+        return Err(corrupt(format!(
+            "rebuilt store reports auto_vacuum={mode}, expected 2 (INCREMENTAL)"
+        )));
+    }
+    let mut stmt = conn
+        .prepare("PRAGMA quick_check")
+        .map_err(|e| corrupt(format!("cannot prepare quick_check: {e}")))?;
+    let checks: Vec<String> = stmt
+        .query_map([], |row| row.get(0))
+        .map_err(|e| corrupt(format!("quick_check failed: {e}")))?
+        .collect::<Result<_, _>>()
+        .map_err(|e| corrupt(format!("quick_check failed: {e}")))?;
+    drop(stmt);
+    if checks.len() != 1 || checks[0] != "ok" {
+        return Err(corrupt(format!(
+            "rebuilt store failed quick_check: {checks:?}"
+        )));
+    }
+    let actual = user_table_counts(&conn, state_dir)?;
+    if actual != *expected {
+        return Err(corrupt(format!(
+            "rebuilt store row counts differ from source: expected {expected:?}, got {actual:?}"
+        )));
+    }
+    Ok(())
+}
+
+/// Retrofit `auto_vacuum=INCREMENTAL` onto an existing store by
+/// rebuilding it with `VACUUM INTO` (the pragma set on the source
+/// connection before the copy becomes the destination file
+/// format) and swapping the rebuilt file in.
+///
+/// The daemon lock must be free — another process holding it
+/// refuses the rebuild, so the vacuum never runs against a live
+/// tick. The prior file is renamed to
+/// `state.db.backup-<ts>.pre-vacuum` before the swap (the
+/// operator-backup class the retention sweeps never prune), and
+/// a failed install renames it back. Row counts for every user
+/// table plus a `quick_check` are verified on the rebuilt file
+/// before the swap and again after it.
+pub fn rebuild_incremental_vacuum(
+    state_dir: &Path,
+    dry_run: bool,
+) -> CaduceusResult<VacuumRebuildReport> {
+    let db_path = require_store(state_dir, "rebuild")?;
+
+    if dry_run {
+        let report = store::store_report(state_dir)?;
+        return Ok(VacuumRebuildReport {
+            outcome: VacuumRebuildOutcome::DryRun {
+                auto_vacuum_mode: report.auto_vacuum_mode,
+            },
+        });
+    }
+
+    let _lock = vacuum_lock(state_dir, "vacuum-rebuild")?;
+
+    let before = store::store_report(state_dir)?;
+    if before.auto_vacuum_mode == "incremental" {
+        return Ok(VacuumRebuildReport {
+            outcome: VacuumRebuildOutcome::AlreadyIncremental {
+                bytes: before.db_bytes,
+            },
+        });
+    }
+
+    let tmp_path = state_dir.join(format!(
+        "{}-vacuum-{}",
+        store::DB_FILENAME,
+        std::process::id()
+    ));
+    let _ = std::fs::remove_file(&tmp_path);
+
+    let conn = store::open_in(state_dir)?;
+    let counts_before = user_table_counts(&conn, state_dir)?;
+    let rebuild = conn
+        .execute_batch("PRAGMA auto_vacuum=INCREMENTAL;")
+        .and_then(|()| {
+            conn.execute(
+                &format!(
+                    "VACUUM INTO '{}'",
+                    tmp_path.display().to_string().replace('\'', "''")
+                ),
+                [],
+            )
+            .map(|_| ())
+        });
+    if let Err(e) = rebuild {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(CaduceusError::StateCorrupt {
+            path: db_path.clone(),
+            message: format!("VACUUM INTO rebuild failed: {e}"),
+        });
+    }
+    if let Err(e) = verify_rebuilt_store(&tmp_path, &counts_before, state_dir) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(e);
+    }
+
+    // Fold the WAL into the main file, then release the source
+    // connection so the rename below cannot strand frames.
+    store::checkpoint_wal(state_dir)?;
+    drop(conn);
+
+    let backup_path = state_dir.join(format!(
+        "state.db.backup-{}.pre-vacuum",
+        Utc::now().timestamp()
+    ));
+    std::fs::rename(&db_path, &backup_path).map_err(|e| CaduceusError::StateCorrupt {
+        path: db_path.clone(),
+        message: format!("cannot preserve prior store before vacuum swap: {e}"),
+    })?;
+    for suffix in ["-wal", "-shm"] {
+        let _ = std::fs::remove_file(state_dir.join(format!("{}{suffix}", store::DB_FILENAME)));
+    }
+    if let Err(e) = std::fs::rename(&tmp_path, &db_path) {
+        let restored = std::fs::rename(&backup_path, &db_path).is_ok();
+        return Err(CaduceusError::StateCorrupt {
+            path: db_path.clone(),
+            message: format!(
+                "cannot install rebuilt store: {e}; prior database {}",
+                if restored {
+                    "restored in place".to_string()
+                } else {
+                    format!("preserved at {}", backup_path.display())
+                }
+            ),
+        });
+    }
+    #[cfg(unix)]
+    if let Ok(dir) = std::fs::File::open(state_dir) {
+        let _ = dir.sync_all();
+    }
+
+    let conn = store::open_in(state_dir)?;
+    let counts_after = user_table_counts(&conn, state_dir)?;
+    if counts_after != counts_before {
+        return Err(CaduceusError::StateCorrupt {
+            path: db_path.clone(),
+            message: format!(
+                "installed store row counts differ from source; \
+                 prior database preserved at {}",
+                backup_path.display()
+            ),
+        });
+    }
+    drop(conn);
+
+    let after = store::store_report(state_dir)?;
+    Ok(VacuumRebuildReport {
+        outcome: VacuumRebuildOutcome::Rebuilt {
+            rows_verified: counts_before.values().sum::<i64>().max(0) as u64,
+            bytes_before: before.db_bytes,
+            bytes_after: after.db_bytes,
+            backup_path,
+        },
+    })
+}
+
+/// Run a full in-place `VACUUM` (plus `PRAGMA optimize`) on the
+/// store, reclaiming the entire freelist immediately on any
+/// `auto_vacuum` mode. Operator-opt-in: requires the daemon
+/// lock to be free, like [`rebuild_incremental_vacuum`].
+pub fn full_vacuum(state_dir: &Path, dry_run: bool) -> CaduceusResult<FullVacuumReport> {
+    let db_path = require_store(state_dir, "vacuum")?;
+    let before = store::store_report(state_dir)?;
+    if dry_run {
+        return Ok(FullVacuumReport {
+            dry_run: true,
+            bytes_before: before.db_bytes,
+            bytes_after: before.db_bytes,
+            freelist_pages_before: before.freelist_pages,
+            freelist_pages_after: before.freelist_pages,
+        });
+    }
+
+    let _lock = vacuum_lock(state_dir, "full-vacuum")?;
+    let conn = store::open_in(state_dir)?;
+    conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE); VACUUM; PRAGMA optimize;")
+        .map_err(|e| CaduceusError::StateCorrupt {
+            path: db_path.clone(),
+            message: format!("full VACUUM failed: {e}"),
+        })?;
+    drop(conn);
+
+    let after = store::store_report(state_dir)?;
+    Ok(FullVacuumReport {
+        dry_run: false,
+        bytes_before: before.db_bytes,
+        bytes_after: after.db_bytes,
+        freelist_pages_before: before.freelist_pages,
+        freelist_pages_after: after.freelist_pages,
+    })
 }
