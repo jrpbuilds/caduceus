@@ -24,6 +24,14 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/).
   read back unchanged via serde defaults. Tier 1 provider
   rows only (Experiential, OpenRouter, LiteLLM standard shape); see
   `docs/auto-review.md`.
+- **DeepSeek direct USD provider row (Tier-2).** The OpenAI-compat base
+  `https://api.deepseek.com` is now a documented Tier-2 row: cache-hit/miss
+  input split via `prompt_tokens_details.cached_tokens`, reasoning inside
+  completion, no cache-write leg — responses judge Estimated (exact
+  quantities) at the declared off-peak standard card (peak 2× disclosed,
+  not judged). Docs, wiremock fixtures, and this entry only; no `src/`
+  change. Fixtures are synthetic shapes from DeepSeek's documented usage
+  schema pending live capture with a maintainer key.
 - **LLM-provider circuit gate for review claims (#615, slice 1).**
   The review dispatch now checks an LLM-scoped circuit row keyed
   by the normalised `llm.base_url` origin alongside the legacy

@@ -387,14 +387,16 @@ Time-varying pricing (peak/off-peak multipliers): declare the single
 one rate, so a peak-hour review is judged at the base rate even if the wallet
 was charged double — the ceiling bounds standard-rate spend, not wallet spend.
 
-Required-fields summary per Tier 1 provider row (the token-leg fields the
-client extracts; your rate entry must cover every leg the row can report):
+Required-fields summary per provider row (Tier 1 and Tier 2; the token-leg
+fields the client extracts — your rate entry must cover every leg the row
+can report):
 
 | Provider row | Legs reported | Rate entry must declare |
 |---|---|---|
 | Experiential (OpenAI-wire) | input (split uncached/cache-read/cache-write), output (visible + reasoning), `cost` charged witness | `input`, `output`, `cache_read` while ceiling set; `cache_write`/`reasoning` optional (default to `input`/`output`) |
 | OpenRouter (OpenAI-wire) | input/output totals (no cache detail in the standard shape), `cost`, `cost_details.upstream_inference_*` witnesses, `is_byok` | `input`, `output`, `cache_read` while ceiling set (priced at $0 for unreported cache legs) |
 | LiteLLM proxy (standard OpenAI-wire shape) | same standard shape as the underlying route; `response_cost` is charged telemetry only | key the entry by the proxy **alias** with the underlying model's standard rates |
+| DeepSeek direct (OpenAI-compat base `https://api.deepseek.com`) | input split miss/cache-read via `prompt_tokens_details.cached_tokens` (duplicated top-level as `prompt_cache_hit_tokens`/`prompt_cache_miss_tokens`), output incl. `reasoning_tokens` when present; no cache-write leg (implicit caching), no cost field — judged **Estimated** (exact quantities) at the declared card | `input` (cache-miss), `output`, `cache_read` (cache-hit) while ceiling set; key by the exact configured model id (`deepseek-flash`, `deepseek-v4-pro`) |
 
 LiteLLM routing example — point Caduceus at the proxy and key rates by alias:
 
@@ -431,6 +433,42 @@ auto_review:
       output: "2.00"
 ```
 
+DeepSeek direct example — the LLM surface is env-only (a YAML `llm:` block
+is rejected at load), so point Caduceus at the OpenAI-format base via
+environment and declare the published **off-peak** standard card in the
+`auto_review` config fragment (peak hours, Mon–Fri 01:00–04:00 and
+06:00–10:00 UTC, bill at 2× in the wallet but are judged at the base card
+per the single-standard rule above):
+
+```bash
+CADUCEUS_LLM_BASE_URL=https://api.deepseek.com
+CADUCEUS_LLM_MODEL=deepseek-flash
+CADUCEUS_LLM_MODEL_VERIFIER=deepseek-v4-pro
+CADUCEUS_LLM_API_KEY=...  # your DeepSeek API key
+```
+
+```yaml
+# config fragment (see the config docs for the mandatory
+# executor_mode/sandbox blocks that accompany auto_review):
+auto_review:
+  enabled: true
+  usd_ceiling: 2.50
+  usd_rates:
+    deepseek-flash:
+      input: "0.15"        # cache-miss input
+      cache_read: "0.003"  # cache-hit input
+      output: "0.60"
+    deepseek-v4-pro:
+      input: "0.66"
+      cache_read: "0.022"
+      output: "1.98"
+```
+
+DeepSeek reports no cache-write quantity (implicit caching), so responses
+judge **Estimated** with exact quantities rather than Computed; declare the
+card above as-is (no `cache_write` entry needed — it would price a leg
+DeepSeek never reports).
+
 Maintainer-verified standard rate entries (list prices, undiscounted; refresh
 on provider price changes and re-verify before editing):
 
@@ -438,6 +476,8 @@ on provider price changes and re-verify before editing):
 |---|---|---|---|---|---|
 | `deepseek-flash-latest` (Experiential route) | `0.30` | `0.006` | `0.30` | `1.20` | Experiential catalogue, fetched 2026-12-18 |
 | `deepseek/deepseek-v4.1-flash-1214` (OpenRouter route) | `0.034` | `0.0135` | — | `0.55` | OpenRouter models API, fetched 2026-12-18 |
+| `deepseek-flash` (DeepSeek direct, off-peak standard) | `0.15` | `0.003` | — (implicit caching) | `0.60` | DeepSeek published pricing (api-docs.deepseek.com), fetched 2026-12-18; peak = 2×, judged at base card |
+| `deepseek-v4-pro` (DeepSeek direct, off-peak standard) | `0.66` | `0.022` | — (implicit caching) | `1.98` | DeepSeek published pricing (api-docs.deepseek.com), fetched 2026-12-18; peak = 2×, judged at base card |
 
 ### The `autoreview` label
 

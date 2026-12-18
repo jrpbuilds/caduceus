@@ -4,11 +4,19 @@
 //! client parse path. Fixtures are docs-derived shapes (the
 //! §3 worked-example token shape: prompt 1000 incl. 200 cached,
 //! completion 50 incl. 10 reasoning, total 1050).
+//!
+//! Tier-2 DeepSeek direct shapes below are synthetic wiremock
+//! fixtures built from DeepSeek's documented usage schema
+//! (hit/miss split duplicated in `prompt_tokens_details`), not
+//! live captures; live-capture replacement is tracked in the
+//! Tier-2 prep (a details-absent live variant would be a core
+//! extractor escalation, pinned by the fallback case).
 
 use std::time::Duration;
 
-use caduceus::config::LlmConfig;
+use caduceus::config::{LlmConfig, UsdRates};
 use caduceus::llm::{ChatClient, ChatRequest, ReqwestChatClient};
+use caduceus::review::engine::usd::{judge_response, CostSource};
 use serde_json::{json, Value};
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -318,4 +326,90 @@ async fn absurd_cost_reads_absent_not_saturated() {
     assert_eq!(usage.upstream_micro_usd, None);
     assert_eq!(usage.prompt_tokens, Some(1000));
     assert_eq!(usage.completion_tokens, Some(50));
+}
+
+#[tokio::test]
+async fn deepseek_reasoner_cache_hit_shape_derives_legs_and_judges_estimated() {
+    // DeepSeek direct documented shape: prompt = hit + miss,
+    // hit duplicated as prompt_tokens_details.cached_tokens and
+    // top-level prompt_cache_hit_tokens; reasoning inside
+    // completion; cache writes implicit (never reported).
+    let usage = usage_of(json!({
+        "prompt_tokens": 1000,
+        "prompt_cache_hit_tokens": 200,
+        "prompt_cache_miss_tokens": 800,
+        "completion_tokens": 50,
+        "total_tokens": 1050,
+        "prompt_tokens_details": {"cached_tokens": 200},
+        "completion_tokens_details": {"reasoning_tokens": 10}
+    }))
+    .await;
+    assert_eq!(usage.input_uncached, Some(800), "miss = prompt - hit");
+    assert_eq!(usage.cache_read, Some(200));
+    assert_eq!(usage.cache_write, None, "implicit caching: write unmetered");
+    assert_eq!(usage.output_visible, Some(40));
+    assert_eq!(usage.reasoning, Some(10));
+    assert!(!usage.legs_complete, "unreported write leg keeps Estimated");
+    assert_eq!(usage.upstream_micro_usd, None);
+    assert_eq!(usage.reported_charged_micro_usd, None);
+
+    // deepseek-flash off-peak standard card (DeepSeek published
+    // pricing, fetched 2026-12-18): miss $0.15, hit $0.003,
+    // output $0.60 per Mtok; reasoning defaults to output.
+    let rates = UsdRates {
+        input_nano: 150_000_000,
+        cache_read_nano: 3_000_000,
+        cache_write_nano: None,
+        output_nano: 600_000_000,
+        reasoning_nano: None,
+        long_context: None,
+    };
+    let (micro_usd, source, legs_complete) = judge_response(Some(&usage), Some(&rates));
+    assert_eq!(micro_usd, 151, "800 miss + 200 hit + 50 output-priced");
+    assert_eq!(source, CostSource::Estimated);
+    assert!(!legs_complete);
+}
+
+#[tokio::test]
+async fn deepseek_chat_cold_request_reports_zero_hit() {
+    // Cold request: hit reported as exact zero (a known leg),
+    // no reasoning detail on the non-thinking shape.
+    let usage = usage_of(json!({
+        "prompt_tokens": 1000,
+        "prompt_cache_hit_tokens": 0,
+        "prompt_cache_miss_tokens": 1000,
+        "completion_tokens": 50,
+        "total_tokens": 1050,
+        "prompt_tokens_details": {"cached_tokens": 0}
+    }))
+    .await;
+    assert_eq!(usage.input_uncached, Some(1000));
+    assert_eq!(usage.cache_read, Some(0), "reported zero is a known leg");
+    assert_eq!(usage.cache_write, None);
+    assert_eq!(usage.output_visible, Some(50));
+    assert_eq!(usage.reasoning, None);
+    assert!(!usage.legs_complete);
+}
+
+#[tokio::test]
+async fn deepseek_top_level_hit_miss_without_details_stays_unknown() {
+    // Contingency pin (prep §7.1): if any live DeepSeek variant
+    // emits only the top-level hit/miss fields without
+    // prompt_tokens_details, extraction keeps legs unknown
+    // rather than guessing — the slice then escalates to a core
+    // fallback instead of silently mispricing.
+    let usage = usage_of(json!({
+        "prompt_tokens": 1000,
+        "prompt_cache_hit_tokens": 200,
+        "prompt_cache_miss_tokens": 800,
+        "completion_tokens": 50,
+        "total_tokens": 1050,
+        "completion_tokens_details": {"reasoning_tokens": 10}
+    }))
+    .await;
+    assert_eq!(usage.input_uncached, None);
+    assert_eq!(usage.cache_read, None);
+    assert_eq!(usage.output_visible, Some(40));
+    assert_eq!(usage.reasoning, Some(10));
+    assert!(!usage.legs_complete);
 }
