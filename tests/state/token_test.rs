@@ -12,7 +12,8 @@
 //! helper (which restores every variable it touched).
 
 use caduceus::config::{
-    Config, GhRunner, GhRunnerOutput, OsEnv, ResolvedToken, TokenEnv, TokenSource,
+    resolve_auth_plan, AuthResolution, Config, GhRunner, GhRunnerOutput, GitHubAppConfig, OsEnv,
+    ResolvedToken, TokenEnv, TokenSource,
 };
 use caduceus::error::CaduceusError;
 use serial_test::serial;
@@ -446,5 +447,101 @@ fn resolve_github_token_logs_source_without_value() {
     assert!(
         !body.contains("sk-p5-secret-value"),
         "log must never contain the token value"
+    );
+}
+
+#[test]
+fn auth_plan_prefers_github_app_over_static_chain() {
+    let root = tempdir("auth-plan-app");
+    let mut cfg = Config::test_defaults(&root);
+    // Static credentials are also present; the App block must win.
+    cfg.github_token = Some("static-token-value".to_string());
+    cfg.github_app = Some(GitHubAppConfig {
+        app_id: 1234567,
+        private_key_path: None,
+        private_key_env: Some("CADUCEUS_GITHUB_APP_PRIVATE_KEY".to_string()),
+        installation_id: Some(194573525),
+    });
+    let env = MapEnv::with(&[(
+        "CADUCEUS_GITHUB_APP_PRIVATE_KEY",
+        "-----BEGIN RSA PRIVATE KEY-----\nfake-key-body\n-----END RSA PRIVATE KEY-----",
+    )]);
+    let gh = StubGh { output: Err(()) };
+    let plan = resolve_auth_plan(&cfg, &env, &gh).expect("app plan resolves");
+    let rendered = format!("{plan:?}");
+    assert!(
+        !rendered.contains("fake-key-body"),
+        "AuthResolution Debug must redact the PEM: {rendered}"
+    );
+    match plan {
+        AuthResolution::App {
+            config,
+            private_key_pem,
+        } => {
+            assert_eq!(config.app_id, 1234567);
+            assert_eq!(config.installation_id, Some(194573525));
+            assert!(private_key_pem.starts_with("-----BEGIN"));
+        }
+        AuthResolution::Static(_) => panic!("expected App plan"),
+    }
+}
+
+#[test]
+fn auth_plan_without_block_uses_static_chain() {
+    let root = tempdir("auth-plan-static");
+    let mut cfg = Config::test_defaults(&root);
+    cfg.github_token = Some("static-token-value".to_string());
+    let env = MapEnv::with(&[]);
+    let gh = StubGh { output: Err(()) };
+    let plan = resolve_auth_plan(&cfg, &env, &gh).expect("static plan resolves");
+    let rendered = format!("{plan:?}");
+    assert!(
+        !rendered.contains("static-token-value"),
+        "AuthResolution Debug must redact the static token: {rendered}"
+    );
+    match plan {
+        AuthResolution::Static(resolved) => {
+            assert_eq!(resolved.source, TokenSource::ExplicitConfig);
+            assert_eq!(resolved.token, "static-token-value");
+        }
+        AuthResolution::App { .. } => panic!("expected Static plan"),
+    }
+}
+
+#[test]
+fn github_app_pem_loads_from_path() {
+    let root = tempdir("app-pem-path");
+    let key_path = root.join("key.pem");
+    std::fs::write(
+        &key_path,
+        "-----BEGIN RSA PRIVATE KEY-----\nfrom-path\n-----END RSA PRIVATE KEY-----\n",
+    )
+    .expect("write key fixture");
+    let cfg = GitHubAppConfig {
+        app_id: 7,
+        private_key_path: Some(key_path),
+        private_key_env: None,
+        installation_id: None,
+    };
+    let pem = cfg
+        .load_private_key_pem(&MapEnv::with(&[]))
+        .expect("pem loads from path");
+    assert!(pem.contains("from-path"));
+}
+
+#[test]
+fn github_app_pem_missing_env_names_var_not_value() {
+    let cfg = GitHubAppConfig {
+        app_id: 7,
+        private_key_path: None,
+        private_key_env: Some("CADUCEUS_GITHUB_APP_PRIVATE_KEY".to_string()),
+        installation_id: None,
+    };
+    let err = cfg
+        .load_private_key_pem(&MapEnv::with(&[]))
+        .expect_err("unset env var must fail");
+    assert!(
+        err.to_string().contains("CADUCEUS_GITHUB_APP_PRIVATE_KEY"),
+        "got: {err}"
     );
 }

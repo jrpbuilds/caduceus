@@ -958,4 +958,122 @@ fn discovery_max_pages_zero_rejected() {
     );
 }
 
+#[test]
+fn github_app_block_resolves() {
+    let yaml = r#"github_app:
+  app_id: 1234567
+  private_key_env: CADUCEUS_GITHUB_APP_PRIVATE_KEY
+  installation_id: 194573525
+worker_command: ["python3", "/path/to/bridge.py"]
+reduced_containment_acknowledged: true
+"#;
+    let raw: RawConfig = serde_yaml::from_str(yaml).expect("yaml parses");
+    let root = tempdir("ghapp-block");
+    let cfg = Config::from_raw(raw, &ctx(&root)).expect("github_app block validates");
+    let app = cfg.github_app.expect("resolved github_app config");
+    assert_eq!(app.app_id, 1234567);
+    assert_eq!(app.private_key_path, None);
+    assert_eq!(
+        app.private_key_env.as_deref(),
+        Some("CADUCEUS_GITHUB_APP_PRIVATE_KEY")
+    );
+    assert_eq!(app.installation_id, Some(194573525));
+}
+
+#[test]
+fn github_app_missing_app_id_is_rejected() {
+    let yaml = r#"github_app:
+  private_key_env: CADUCEUS_GITHUB_APP_PRIVATE_KEY
+worker_command: ["python3", "/path/to/bridge.py"]
+reduced_containment_acknowledged: true
+"#;
+    let raw: RawConfig = serde_yaml::from_str(yaml).expect("yaml parses");
+    let root = tempdir("ghapp-no-app-id");
+    let err = Config::from_raw(raw, &ctx(&root)).expect_err("missing app_id must fail");
+    assert!(err.to_string().contains("github_app.app_id"), "got: {err}");
+}
+
+#[test]
+fn github_app_zero_app_id_is_rejected() {
+    let yaml = r#"github_app:
+  app_id: 0
+  private_key_path: /tmp/key.pem
+worker_command: ["python3", "/path/to/bridge.py"]
+reduced_containment_acknowledged: true
+"#;
+    let raw: RawConfig = serde_yaml::from_str(yaml).expect("yaml parses");
+    let root = tempdir("ghapp-zero-app-id");
+    let err = Config::from_raw(raw, &ctx(&root)).expect_err("zero app_id must fail");
+    assert!(err.to_string().contains("github_app.app_id"), "got: {err}");
+}
+
+#[test]
+fn github_app_both_key_sources_are_rejected() {
+    let yaml = r#"github_app:
+  app_id: 1234567
+  private_key_path: /tmp/key.pem
+  private_key_env: CADUCEUS_GITHUB_APP_PRIVATE_KEY
+worker_command: ["python3", "/path/to/bridge.py"]
+reduced_containment_acknowledged: true
+"#;
+    let raw: RawConfig = serde_yaml::from_str(yaml).expect("yaml parses");
+    let root = tempdir("ghapp-both-keys");
+    let err = Config::from_raw(raw, &ctx(&root)).expect_err("both key sources must fail");
+    assert!(err.to_string().contains("exactly one of"), "got: {err}");
+}
+
+#[test]
+fn github_app_no_key_source_is_rejected() {
+    let yaml = r#"github_app:
+  app_id: 1234567
+worker_command: ["python3", "/path/to/bridge.py"]
+reduced_containment_acknowledged: true
+"#;
+    let raw: RawConfig = serde_yaml::from_str(yaml).expect("yaml parses");
+    let root = tempdir("ghapp-no-key");
+    let err = Config::from_raw(raw, &ctx(&root)).expect_err("missing key source must fail");
+    assert!(err.to_string().contains("exactly one of"), "got: {err}");
+}
+
+#[test]
+fn github_app_invalid_env_name_is_rejected() {
+    let yaml = r#"github_app:
+  app_id: 1234567
+  private_key_env: 1BAD-NAME
+worker_command: ["python3", "/path/to/bridge.py"]
+reduced_containment_acknowledged: true
+"#;
+    let raw: RawConfig = serde_yaml::from_str(yaml).expect("yaml parses");
+    let root = tempdir("ghapp-bad-env");
+    let err = Config::from_raw(raw, &ctx(&root)).expect_err("invalid env name must fail");
+    assert!(err.to_string().contains("private_key_env"), "got: {err}");
+}
+
+#[test]
+fn github_app_zero_installation_is_rejected() {
+    let yaml = r#"github_app:
+  app_id: 1234567
+  private_key_path: /tmp/key.pem
+  installation_id: 0
+worker_command: ["python3", "/path/to/bridge.py"]
+reduced_containment_acknowledged: true
+"#;
+    let raw: RawConfig = serde_yaml::from_str(yaml).expect("yaml parses");
+    let root = tempdir("ghapp-zero-install");
+    let err = Config::from_raw(raw, &ctx(&root)).expect_err("zero installation_id must fail");
+    assert!(err.to_string().contains("installation_id"), "got: {err}");
+}
+
+#[test]
+fn github_app_private_key_env_is_denied_from_worker_allowlist() {
+    let yaml = "worker_command: [\"python3\", \"/path/to/bridge.py\"]\n\
+                worker_env_allowlist: [\"CADUCEUS_GITHUB_APP_PRIVATE_KEY\"]\n\
+                reduced_containment_acknowledged: true\n";
+    let raw: RawConfig = serde_yaml::from_str(yaml).expect("yaml parses");
+    let root = tempdir("ghapp-denied-env");
+    let err =
+        Config::from_raw(raw, &ctx(&root)).expect_err("denied credential in allowlist must fail");
+    assert!(err.to_string().contains("denied"), "got: {err}");
+}
+
 // Test helpers
