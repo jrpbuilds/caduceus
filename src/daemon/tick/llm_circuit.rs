@@ -68,14 +68,33 @@
 //! # Slice status
 //!
 //! Slice 1: helpers, gate check at dispatch 6.5a.2, probing
-//! binding threaded into the claim. Slice 2 (this landing):
-//! recording wired at the in-process engine arms — success
-//! recorded before publish, Infrastructure failures counted,
-//! every probe outcome audit-emitted including Open→Open. The
-//! K=3 consecutive-failed-probe NeedsAttention sweep is the
-//! next slice per the hybrid D4. The gate also covers
+//! binding threaded into the claim. Slice 2: recording wired
+//! at the in-process engine arms — success recorded before
+//! publish, Infrastructure failures counted, every probe
+//! outcome audit-emitted including Open→Open. Slice 3: after
+//! K=3 consecutive failed probes the dispatch arm sweeps
+//! claims to NeedsAttention per-entry (single-flight marking
+//! preserved: one discovery re-probe per pending window), so
+//! recovery is still found automatically after an operator
+//! fixes the endpoint and requeues. The gate also covers
 //! OCI-engine claims; recording is in-process only (accepted
 //! asymmetry, D5).
+//!
+//! # Exhaustion sweep (hybrid D4)
+//!
+//! While Open, every recorded failure is a probe failure
+//! (ordinary admissions are Skip or probing), so
+//! `consecutive_failures - failure_threshold` counts
+//! consecutive failed probes since opening; any success —
+//! ordinary or probe — resets it. At
+//! [`MAX_DEGRADED_PROBE_FAILURES`] [`admit`] returns
+//! [`LlmAdmission::Exhausted`] and the dispatch arm finishes
+//! the claim NeedsAttention instead of requeueing. The sweep
+//! is per-entry at claim time (never bulk): the backlog drains
+//! quota-bounded with zero LLM spend, and a single-flight
+//! discovery probe still runs once per pending window so
+//! healing is discovered without operator action on the
+//! circuit row itself.
 
 use std::sync::{Arc, Mutex};
 
@@ -94,6 +113,16 @@ pub const LLM_PROVIDER_SCOPE: &str = "provider";
 /// How long a forced-probe mark counts as in-flight. PROVISIONAL
 /// (see module doc): 2× the 3600s worker-timeout default.
 pub const PROBE_PENDING_SECONDS: i64 = 7200;
+
+/// Consecutive failed probes (half-open or forced, no
+/// intervening success) after which claims sweep to
+/// NeedsAttention instead of launching (hybrid D4, slice 3).
+/// PROVISIONAL with the thresholds above. The count is
+/// `consecutive_failures - failure_threshold` while Open: the
+/// threshold failures open the row, every later recorded
+/// failure is a probe failure, and any success resets the
+/// streak to zero.
+pub const MAX_DEGRADED_PROBE_FAILURES: u32 = 3;
 
 /// Normalised LLM origin for circuit keying: the identical
 /// derivation capability seeding uses in-claim. `None` (unset or
@@ -117,6 +146,18 @@ pub enum LlmAdmission {
     Skip {
         retry_after: i64,
         probe_in_flight: bool,
+    },
+    /// K consecutive probes have failed (module doc): do not
+    /// launch and do not requeue — the dispatch arm sweeps the
+    /// claim to NeedsAttention. `retry_after` is the remaining
+    /// pending window before a discovery re-probe is admitted;
+    /// the row fields echo the exhausted record for the
+    /// needs-attention audit event.
+    Exhausted {
+        retry_after: i64,
+        consecutive_failures: u32,
+        last_failure_at: Option<i64>,
+        opened_at: Option<i64>,
     },
 }
 
@@ -154,8 +195,32 @@ pub fn admit(
     let prior = store.get_record(LLM_PROVIDER_SCOPE, origin)?;
     if let Some(record) = &prior {
         if record.state == CircuitState::Open {
+            let now = clock.now_unix();
+            let exhausted_floor = store.config().failure_threshold + MAX_DEGRADED_PROBE_FAILURES;
+            if record.consecutive_failures >= exhausted_floor {
+                // K consecutive probe failures: sweep instead
+                // of launching, unless the last probe mark has
+                // aged out of the pending window — then fall
+                // through so one discovery probe runs (a success
+                // resets the streak and restores ordinary flow).
+                // The fresh-mark condition preserves slice-1
+                // single-flight: exhausted claims never stampede
+                // a second probe inside the window.
+                let fresh_mark = record
+                    .last_probe_at
+                    .is_some_and(|marked| now - marked < PROBE_PENDING_SECONDS);
+                if fresh_mark {
+                    let marked = record.last_probe_at.expect("fresh mark implies present");
+                    return Ok(LlmAdmission::Exhausted {
+                        retry_after: (PROBE_PENDING_SECONDS - (now - marked))
+                            .clamp(0, PROBE_PENDING_SECONDS),
+                        consecutive_failures: record.consecutive_failures,
+                        last_failure_at: record.last_failure_at,
+                        opened_at: record.opened_at,
+                    });
+                }
+            }
             if let (Some(opened_at), Some(marked_at)) = (record.opened_at, record.last_probe_at) {
-                let now = clock.now_unix();
                 let max_degraded = store.config().max_degraded_seconds as i64;
                 // A mark stamped after the row opened, with no
                 // outcome recorded since (an outcome refreshes

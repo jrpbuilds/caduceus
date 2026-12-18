@@ -1372,16 +1372,65 @@ pub async fn tick_inner(
                 continue 'review_dispatch;
             }
 
-            // 6.5a.2b. LLM-provider circuit (#615 slice 1): same
-            // requeue contract as the legacy scopes, but the
-            // synthesized error carries the actual admission
-            // detail (origin scope_id, retry_after,
-            // probe_in_flight) instead of hardcoded constants.
-            // Inert until slice-2 recording writes LLM rows: a
-            // never-seen origin admits as Go{probing: false}.
+            // 6.5a.2b. LLM-provider circuit (#615): same requeue
+            // contract as the legacy scopes, but the synthesized
+            // error carries the actual admission detail (origin
+            // scope_id, retry_after, probe_in_flight) instead of
+            // hardcoded constants. After K consecutive failed
+            // probes the claim sweeps to NeedsAttention instead
+            // of requeueing (slice 3, hybrid D4).
             let llm_probing = match &llm_admission {
                 None => false,
                 Some(llm_circuit::LlmAdmission::Go { probing }) => *probing,
+                Some(llm_circuit::LlmAdmission::Exhausted {
+                    retry_after,
+                    consecutive_failures,
+                    last_failure_at,
+                    opened_at,
+                }) => {
+                    let origin = llm_origin
+                        .as_deref()
+                        .expect("LLM Exhausted implies an origin was checked");
+                    let log_path = state_dir.join("processor.log");
+                    let mut guard = ReviewRunGuard::new(
+                        claimed.claim.clone(),
+                        Arc::clone(&review_store),
+                        log_path,
+                        claimed.entry.target.clone(),
+                        review_runner.clone(),
+                    );
+                    let err = CaduceusError::CircuitOpen {
+                        scope: llm_circuit::LLM_PROVIDER_SCOPE,
+                        scope_id: origin.to_string(),
+                        retry_after: *retry_after,
+                        probe_in_flight: false,
+                    };
+                    let error_text = err.to_string();
+                    crate::runtime::audit::emit_needs_attention(
+                        llm_circuit::LLM_PROVIDER_SCOPE,
+                        origin,
+                        "llm_circuit_exhausted",
+                        &crate::scheduler::circuit::ExhaustedEntry {
+                            scope: llm_circuit::LLM_PROVIDER_SCOPE.to_string(),
+                            scope_id: origin.to_string(),
+                            consecutive_failures: *consecutive_failures,
+                            last_failure_at: *last_failure_at,
+                            opened_at: *opened_at,
+                        },
+                    );
+                    guard
+                        .finish_needs_attention(
+                            &error_text,
+                            "llm_circuit_exhausted",
+                            "LLM provider unreachable after repeated failed probes; \
+                             fix the endpoint or config, then requeue the entry",
+                        )
+                        .await?;
+                    if last_error.is_none() {
+                        last_error = Some(err);
+                    }
+                    continue 'review_dispatch;
+                }
                 Some(llm_circuit::LlmAdmission::Skip {
                     retry_after,
                     probe_in_flight,
