@@ -80,14 +80,14 @@ use crate::review::{TokenUsage, MAX_MODEL_NAME_BYTES};
 /// no F/C) — do not present them as measured. Settling
 /// evidence: admission-time F/C logging plus v5 soak
 /// distributions (#581/#608 follow-ups).
-pub const BUCKET_B0: (usize, usize, usize, u64) = (40, 160, 2 * 1024 * 1024, 1_300_000);
 /// Micro bucket (≤5 files, ≤250 churn).
-pub const BUCKET_B1: (usize, usize, usize, u64) = (56, 224, 3 * 1024 * 1024, 1_800_000);
+pub const BUCKET_B0: (usize, usize, usize, u64) = (40, 160, 2 * 1024 * 1024, 1_300_000);
 /// Standard bucket (≤15 files, ≤1500 churn).
-pub const BUCKET_B2: (usize, usize, usize, u64) = (72, 288, 4 * 1024 * 1024, 2_600_000);
+pub const BUCKET_B1: (usize, usize, usize, u64) = (56, 224, 3 * 1024 * 1024, 1_800_000);
 /// Large bucket (≤60 files, ≤6000 churn).
-pub const BUCKET_B3: (usize, usize, usize, u64) = (96, 384, 4 * 1024 * 1024, 3_400_000);
+pub const BUCKET_B2: (usize, usize, usize, u64) = (72, 288, 4 * 1024 * 1024, 2_600_000);
 /// Heavy bucket (above B2 bounds; sampling governs coverage).
+pub const BUCKET_B3: (usize, usize, usize, u64) = (96, 384, 4 * 1024 * 1024, 3_400_000);
 
 /// Loop limits plus the wall-clock deadline.
 #[derive(Clone, Copy, Debug)]
