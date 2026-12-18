@@ -568,6 +568,10 @@ pub async fn gc_review_worktrees(
             Some(BareMirror {
                 path: mirror_path,
                 remote_url: String::new(),
+                repository_id: RepositoryId {
+                    owner: owner.clone(),
+                    repo: repo_name.clone(),
+                },
             })
         } else {
             None

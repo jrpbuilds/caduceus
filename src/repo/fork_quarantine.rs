@@ -39,7 +39,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::infra::error::{CaduceusError, CaduceusResult};
-use crate::review::ReviewTarget;
+use crate::review::{RepositoryId, ReviewTarget};
 use crate::worktree::GitRunner;
 
 use super::mirror::BareMirror;
@@ -303,9 +303,20 @@ impl ForkQuarantine {
     /// `remote_url` is deliberately empty — the quarantine has no
     /// production-origin remote contract.
     pub fn as_bare_mirror(&self) -> BareMirror {
+        let repository_id = match &self.marker {
+            Some(marker) => RepositoryId {
+                owner: marker.owner.clone(),
+                repo: marker.repo.clone(),
+            },
+            None => RepositoryId {
+                owner: String::new(),
+                repo: String::new(),
+            },
+        };
         BareMirror {
             path: self.path.clone(),
             remote_url: String::new(),
+            repository_id,
         }
     }
 

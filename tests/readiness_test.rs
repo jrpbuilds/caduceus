@@ -1,15 +1,19 @@
-use caduceus::config::Config;
+use caduceus::config::{Config, GhRunner, GhRunnerOutput, GitHubAppConfig, TokenEnv};
+use caduceus::error::CaduceusError;
 use caduceus::executor::oci_platform::host_platform;
 use caduceus::readiness::{
-    assemble_report, render_human, run_live_with_options, CheckId, CheckResult, CheckStatus,
-    DiagnosticCanary, DiagnosticStatus, ProbeOptions, ReadinessVerdict,
+    assemble_report, probe_github_app, render_human, run_live_with_options, CheckId, CheckResult,
+    CheckStatus, DiagnosticCanary, DiagnosticStatus, GithubAppDiagnostic, ProbeOptions,
+    ReadinessVerdict,
 };
 #[path = "fixtures/mod.rs"]
 mod fixtures;
-use fixtures::write_executable_script;
+use fixtures::{tempdir, test_private_key_pem, write_executable_script};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use tempfile::TempDir;
+use wiremock::matchers::{method, path};
+use wiremock::{Mock, MockServer, ResponseTemplate};
 
 fn checks(status: CheckStatus) -> Vec<CheckResult> {
     CheckId::ALL
@@ -340,6 +344,74 @@ async fn live_probe_reports_sqlite_store_for_sqlite_backend() {
 }
 
 #[test]
+fn human_render_includes_sqlite_store_line() {
+    let mut report = assemble_report(checks(CheckStatus::Pass));
+    report.sqlite_store = Some(caduceus::store::SqliteStoreReport {
+        present: true,
+        db_bytes: 12345,
+        wal_bytes: 67,
+        freelist_pages: 8,
+        page_count: 42,
+        auto_vacuum_mode: "incremental".to_string(),
+        quick_check_ok: true,
+    });
+    let rendered = render_human(&report);
+    assert!(
+        rendered.contains("sqlite store: state.db 12345 bytes, wal 67 bytes"),
+        "got: {rendered}"
+    );
+    assert!(rendered.contains("freelist 8 of 42 pages"));
+    assert!(rendered.contains("auto_vacuum=incremental"));
+    assert!(rendered.contains("quick_check=ok"));
+
+    let value = serde_json::to_value(&report).expect("serialize report");
+    assert_eq!(value["sqlite_store"]["auto_vacuum_mode"], "incremental");
+    assert_eq!(value["sqlite_store"]["freelist_pages"], 8);
+}
+
+#[test]
+fn sqlite_store_field_absent_without_sqlite_backend() {
+    let report = assemble_report(checks(CheckStatus::Pass));
+    assert!(report.sqlite_store.is_none());
+    let value = serde_json::to_value(&report).expect("serialize report");
+    assert!(value.get("sqlite_store").is_none());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn live_probe_reports_sqlite_store_for_sqlite_backend() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut config = Config::test_defaults(dir.path());
+    std::fs::create_dir_all(&config.state_dir).expect("mkdir state dir");
+
+    // JSON backend: no store section.
+    let json_report = run_live_with_options(&config, &ProbeOptions::default()).await;
+    assert!(json_report.sqlite_store.is_none());
+
+    // Seed an INCREMENTAL store and switch the backend.
+    let db_path = config.state_dir.join(caduceus::store::DB_FILENAME);
+    {
+        let raw = rusqlite::Connection::open(&db_path).expect("open raw db");
+        raw.execute_batch("PRAGMA auto_vacuum=INCREMENTAL; PRAGMA journal_mode=WAL;")
+            .expect("set pragmas on empty file");
+    }
+    caduceus::store::open_in(&config.state_dir)
+        .expect("open store")
+        .execute_batch("CREATE TABLE doctor_probe (data TEXT NOT NULL);")
+        .expect("create probe table");
+    caduceus::store::checkpoint_wal(&config.state_dir).expect("checkpoint probe");
+    config.state_backend = "sqlite".to_string();
+
+    let report = run_live_with_options(&config, &ProbeOptions::default()).await;
+    let store = report.sqlite_store.as_ref().expect("sqlite store reported");
+    assert!(store.present);
+    assert_eq!(store.auto_vacuum_mode, "incremental");
+    assert!(store.db_bytes > 0);
+    assert!(store.quick_check_ok);
+    assert!(render_human(&report).contains("sqlite store:"));
+}
+
+#[test]
 fn human_render_includes_disk_classes_and_degraded_log() {
     let mut report = assemble_report(checks(CheckStatus::Pass));
     report.disk_classes = vec![caduceus::state::retention::StateClassUsage {
@@ -410,4 +482,165 @@ async fn live_probe_reports_disk_classes_and_degraded_processor_log() {
         report.processor_log.is_none(),
         "healthy log reports no section"
     );
+}
+
+// GitHub App doctor probe (slice 3).
+
+#[derive(Default)]
+struct MapEnv {
+    map: std::collections::HashMap<String, String>,
+}
+
+impl MapEnv {
+    fn with(pairs: &[(&str, &str)]) -> Self {
+        let mut env = Self::default();
+        for (k, v) in pairs {
+            env.map.insert((*k).to_string(), (*v).to_string());
+        }
+        env
+    }
+}
+
+impl TokenEnv for MapEnv {
+    fn get(&self, name: &str) -> Option<String> {
+        self.map
+            .get(name)
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+    }
+}
+
+struct StubGh {
+    output: Result<GhRunnerOutput, ()>,
+}
+
+impl GhRunner for StubGh {
+    fn run(&self) -> Result<GhRunnerOutput, CaduceusError> {
+        match &self.output {
+            Ok(out) => Ok(out.clone()),
+            Err(()) => Err(CaduceusError::TokenResolution(
+                "`gh` executable not found in PATH".to_string(),
+            )),
+        }
+    }
+}
+
+const PROBE_INSTALLATION_ID: u64 = 194573525;
+const PROBE_MOCK_TOKEN: &str = "ghs_probe_mock_token_value";
+
+fn app_cfg(state_dir: &Path, api_base: &str, pinned: Option<u64>) -> Config {
+    let mut cfg = Config::test_defaults(state_dir);
+    cfg.api_base = api_base.to_string();
+    cfg.github_app = Some(GitHubAppConfig {
+        app_id: 1234567,
+        private_key_path: None,
+        private_key_env: Some("CADUCEUS_GITHUB_APP_PRIVATE_KEY".to_string()),
+        installation_id: pinned,
+    });
+    cfg
+}
+
+fn pem_env() -> MapEnv {
+    MapEnv::with(&[("CADUCEUS_GITHUB_APP_PRIVATE_KEY", test_private_key_pem())])
+}
+
+async fn mock_probe_exchange(server: &MockServer, status: u16, token: &str) {
+    Mock::given(method("POST"))
+        .and(path(format!(
+            "/app/installations/{PROBE_INSTALLATION_ID}/access_tokens"
+        )))
+        .respond_with(
+            ResponseTemplate::new(status).set_body_json(serde_json::json!({
+                "token": token,
+                "expires_at": "2030-01-01T00:00:00Z",
+            })),
+        )
+        .mount(server)
+        .await;
+}
+
+#[tokio::test]
+async fn github_app_probe_is_absent_without_block() {
+    let dir = tempdir("probe-absent");
+    let cfg = Config::test_defaults(&dir);
+    let diagnostic = probe_github_app(&cfg, &MapEnv::with(&[]), &StubGh { output: Err(()) }).await;
+    assert!(diagnostic.is_none(), "no github_app block, no diagnostic");
+}
+
+#[tokio::test]
+async fn github_app_probe_passes_with_pinned_installation() {
+    let server = MockServer::start().await;
+    mock_probe_exchange(&server, 201, PROBE_MOCK_TOKEN).await;
+    let dir = tempdir("probe-pass");
+    let cfg = app_cfg(&dir, &server.uri(), Some(PROBE_INSTALLATION_ID));
+    let diagnostic = probe_github_app(&cfg, &pem_env(), &StubGh { output: Err(()) })
+        .await
+        .expect("diagnostic present");
+    assert_eq!(diagnostic.status, DiagnosticStatus::Pass);
+    assert!(
+        diagnostic
+            .detail
+            .contains(&PROBE_INSTALLATION_ID.to_string()),
+        "got: {}",
+        diagnostic.detail
+    );
+    assert!(
+        !diagnostic.detail.contains(PROBE_MOCK_TOKEN),
+        "detail must never carry the minted token"
+    );
+}
+
+#[tokio::test]
+async fn github_app_probe_fails_when_exchange_rejected() {
+    let server = MockServer::start().await;
+    mock_probe_exchange(&server, 500, PROBE_MOCK_TOKEN).await;
+    let dir = tempdir("probe-rejected");
+    let cfg = app_cfg(&dir, &server.uri(), Some(PROBE_INSTALLATION_ID));
+    let diagnostic = probe_github_app(&cfg, &pem_env(), &StubGh { output: Err(()) })
+        .await
+        .expect("diagnostic present");
+    assert_eq!(diagnostic.status, DiagnosticStatus::Failure);
+    assert!(!diagnostic.detail.contains(PROBE_MOCK_TOKEN));
+}
+
+#[tokio::test]
+async fn github_app_probe_fails_closed_without_pem_even_with_static_token() {
+    let dir = tempdir("probe-no-pem");
+    let mut cfg = app_cfg(&dir, "https://api.github.com", Some(PROBE_INSTALLATION_ID));
+    cfg.github_token = Some("static-token-value".to_string());
+    let gh = StubGh {
+        output: Ok(GhRunnerOutput {
+            exit_status: 0,
+            stdout: "gh-token-value".to_string(),
+            stderr: String::new(),
+        }),
+    };
+    let diagnostic = probe_github_app(&cfg, &MapEnv::with(&[]), &gh)
+        .await
+        .expect("diagnostic present");
+    assert_eq!(diagnostic.status, DiagnosticStatus::Failure);
+    assert!(
+        diagnostic
+            .detail
+            .contains("CADUCEUS_GITHUB_APP_PRIVATE_KEY"),
+        "got: {}",
+        diagnostic.detail
+    );
+}
+
+#[test]
+fn github_app_diagnostic_renders_in_human_report() {
+    let mut report = assemble_report(vec![]);
+    report.diagnostic_github_app = Some(GithubAppDiagnostic {
+        status: DiagnosticStatus::Pass,
+        detail: "github app installation token minted (pinned installation 194573525)".to_string(),
+    });
+    let rendered = render_human(&report);
+    assert!(
+        rendered.contains("diagnostic github_app: PASS:"),
+        "got: {rendered}"
+    );
+    // And it stays out of the mandatory verdict.
+    assert_eq!(report.verdict, ReadinessVerdict::Ready);
+}
 }

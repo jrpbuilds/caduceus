@@ -3,37 +3,24 @@
 //! fail-closed empty-repo behaviour, and transport-level
 //! per-repo routing through `Client`.
 
-use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
+use base64::Engine;
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 use caduceus::config::{Config, GitHubAppConfig};
 use caduceus::github::{AuthProvider, Client, GitHubAppProvider, HttpCache};
 use caduceus::review::RepositoryId;
+use caduceus::worktree::GitRunner;
 
 #[path = "../fixtures/mod.rs"]
 mod fixtures;
 
-use fixtures::tempdir;
+use fixtures::{tempdir, test_private_key_pem};
 
 const APP_ID: u64 = 1234567;
 const INSTALLATION_ID: u64 = 194573525;
 const MOCK_TOKEN: &str = "ghs_mock_installation_token_value";
-
-/// Throwaway RSA key generated fresh for this test process.
-/// Never committed: no key material lives in the tree.
-fn test_private_key_pem() -> &'static str {
-    static KEY: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-    KEY.get_or_init(|| {
-        use rsa::pkcs8::{EncodePrivateKey, LineEnding};
-        let mut rng = getrandom::SysRng;
-        rsa::PrivateKey::new(&mut rng, 2048)
-            .expect("test key generates")
-            .to_pkcs8_pem(LineEnding::LF)
-            .expect("test key encodes as PEM")
-            .to_string()
-    })
-}
 
 fn repo(owner: &str, name: &str) -> RepositoryId {
     RepositoryId {
@@ -496,4 +483,159 @@ async fn transport_without_pin_resolves_installation_from_repo_url() {
         .to_str()
         .expect("authorization is text");
     assert_eq!(auth, format!("Bearer {MOCK_TOKEN}"));
+}
+
+// Git credential pipe (slice 3): per-invocation askpass delivery
+// of the provider-resolved (username, token) to git transport.
+
+async fn mock_git_401(server: &MockServer) {
+    Mock::given(method("GET"))
+        .and(path("/repo.git/info/refs"))
+        .respond_with(
+            ResponseTemplate::new(401)
+                .insert_header("WWW-Authenticate", "Basic realm=\"git\"")
+                .set_body_string("authentication required"),
+        )
+        .mount(server)
+        .await;
+}
+
+async fn bare_target(runner: &GitRunner, label: &str) -> std::path::PathBuf {
+    let dir = tempdir(label);
+    let out = runner
+        .run_args(
+            "init-bare",
+            ["init", "--bare", "-q", &dir.to_string_lossy()],
+        )
+        .await
+        .expect("git init runs");
+    assert_eq!(out.status, Some(0), "git init failed: {}", out.stderr);
+    dir
+}
+
+/// Recorded `Authorization: Basic …` headers (git transport
+/// credentials only; the provider's own Bearer JWT exchange
+/// traffic to the same mock server is excluded).
+async fn recorded_auth_headers(server: &MockServer) -> Vec<String> {
+    server
+        .received_requests()
+        .await
+        .expect("recorded requests")
+        .iter()
+        .filter_map(|r| r.headers.get("authorization"))
+        .map(|v| v.to_str().expect("authorization is text").to_string())
+        .filter(|v| v.starts_with("Basic "))
+        .collect()
+}
+
+fn basic_auth(username: &str, token: &str) -> String {
+    format!("Basic {}", STANDARD.encode(format!("{username}:{token}")))
+}
+
+#[tokio::test]
+async fn git_pipe_sends_installation_token_with_app_username() {
+    let server = MockServer::start().await;
+    mock_exchange(&server, INSTALLATION_ID, MOCK_TOKEN, "2030-01-01T00:00:00Z").await;
+    mock_git_401(&server).await;
+
+    let state_dir = tempdir("git-pipe-app");
+    let mut cfg = Config::test_defaults(&state_dir);
+    cfg.api_base = server.uri();
+    cfg.github_app = Some(app_config(Some(INSTALLATION_ID)));
+    let runner = temp_env::with_var(
+        "CADUCEUS_GITHUB_APP_PRIVATE_KEY",
+        Some(test_private_key_pem()),
+        || GitRunner::new(&cfg),
+    );
+    let dir = bare_target(&runner, "git-pipe-app-repo").await;
+    let remote_url = format!("{}/repo.git", server.uri());
+    let out = runner
+        .run_args_with_repo_credential(
+            "test-fetch",
+            ["-C", &dir.to_string_lossy(), "fetch", &remote_url],
+            &repo("octocat", "hello-world"),
+        )
+        .await
+        .expect("runner returns output");
+    // The mock demands auth forever, so the fetch itself fails —
+    // but the retry must carry the installation token.
+    assert_ne!(out.status, Some(0), "401 fetch must not succeed");
+    let auths = recorded_auth_headers(&server).await;
+    assert!(
+        auths.contains(&basic_auth("x-access-token", MOCK_TOKEN)),
+        "git retry carried installation token via askpass pipe; recorded: {auths:?}"
+    );
+}
+
+#[tokio::test]
+async fn git_pipe_without_app_config_sends_no_credential() {
+    let server = MockServer::start().await;
+    mock_git_401(&server).await;
+
+    let state_dir = tempdir("git-pipe-plain");
+    let mut cfg = Config::test_defaults(&state_dir);
+    cfg.api_base = server.uri();
+    let runner = GitRunner::new(&cfg);
+    let dir = bare_target(&runner, "git-pipe-plain-repo").await;
+    let remote_url = format!("{}/repo.git", server.uri());
+    let out = runner
+        .run_args_with_repo_credential(
+            "test-fetch",
+            ["-C", &dir.to_string_lossy(), "fetch", &remote_url],
+            &repo("octocat", "hello-world"),
+        )
+        .await
+        .expect("runner returns output");
+    assert_ne!(out.status, Some(0));
+    let auths = recorded_auth_headers(&server).await;
+    assert!(
+        auths.is_empty(),
+        "no credential may be sent without App config or a seeded token: {auths:?}"
+    );
+}
+
+#[tokio::test]
+async fn git_pipe_app_failure_never_falls_back_to_seeded_token() {
+    let server = MockServer::start().await;
+    // Exchange always fails: under App auth the pipe must stay
+    // empty even though a static seeded token also exists.
+    Mock::given(method("POST"))
+        .and(path(format!(
+            "/app/installations/{INSTALLATION_ID}/access_tokens"
+        )))
+        .respond_with(ResponseTemplate::new(500).set_body_string("boom"))
+        .mount(&server)
+        .await;
+    mock_git_401(&server).await;
+
+    let state_dir = tempdir("git-pipe-denied");
+    let mut cfg = Config::test_defaults(&state_dir);
+    cfg.api_base = server.uri();
+    cfg.github_token = Some("static-seeded-token-value".to_string());
+    cfg.github_app = Some(app_config(Some(INSTALLATION_ID)));
+    let runner = temp_env::with_var(
+        "CADUCEUS_GITHUB_APP_PRIVATE_KEY",
+        Some(test_private_key_pem()),
+        || GitRunner::new(&cfg),
+    );
+    let dir = bare_target(&runner, "git-pipe-denied-repo").await;
+    let remote_url = format!("{}/repo.git", server.uri());
+    let out = runner
+        .run_args_with_repo_credential(
+            "test-fetch",
+            ["-C", &dir.to_string_lossy(), "fetch", &remote_url],
+            &repo("octocat", "hello-world"),
+        )
+        .await
+        .expect("runner returns output");
+    assert_ne!(out.status, Some(0));
+    let auths = recorded_auth_headers(&server).await;
+    assert!(
+        !auths.contains(&basic_auth("token", "static-seeded-token-value")),
+        "seeded static token must never leak under App auth: {auths:?}"
+    );
+    assert!(
+        auths.is_empty(),
+        "failed App exchange sends no credential at all: {auths:?}"
+    );
 }

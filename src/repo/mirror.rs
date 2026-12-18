@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 
 use crate::infra::config::Config;
 use crate::infra::error::{CaduceusError, CaduceusResult};
+use crate::review::RepositoryId;
 use crate::worktree::GitRunner;
 
 /// Largest blob the mirror readers will load into memory. Blob
@@ -64,6 +65,11 @@ pub struct BareMirror {
     pub path: PathBuf,
     /// Configured remote URL.
     pub remote_url: String,
+    /// Identity of the mirrored repository. Credentialed fetches
+    /// resolve their git credential for this repo (App
+    /// installation routing); local-only mirrors may carry an
+    /// empty identity.
+    pub repository_id: RepositoryId,
 }
 
 impl BareMirror {
@@ -85,6 +91,10 @@ impl BareMirror {
             .join("mirrors")
             .join(owner)
             .join(format!("{repo}.git"));
+        let repository_id = RepositoryId {
+            owner: owner.to_string(),
+            repo: repo.to_string(),
+        };
 
         // Create parent directories with correct mode.
         if let Some(parent) = path.parent() {
@@ -156,7 +166,7 @@ impl BareMirror {
         // Fetch the base branch
         if !base_branch.is_empty() {
             let fetch_output = runner
-                .run_args(
+                .run_args_with_repo_credential(
                     "mirror-fetch",
                     [
                         "-C",
@@ -166,6 +176,7 @@ impl BareMirror {
                         "origin",
                         base_branch,
                     ],
+                    &repository_id,
                 )
                 .await?;
             if fetch_output.status != Some(0) {
@@ -179,6 +190,7 @@ impl BareMirror {
         Ok(Self {
             path,
             remote_url: remote_url.to_string(),
+            repository_id,
         })
     }
 
@@ -186,7 +198,7 @@ impl BareMirror {
     /// already current (respects `--prune`).
     pub async fn fetch(&self, runner: &GitRunner, base_branch: &str) -> CaduceusResult<()> {
         let output = runner
-            .run_args(
+            .run_args_with_repo_credential(
                 "mirror-fetch",
                 [
                     "-C",
@@ -196,6 +208,7 @@ impl BareMirror {
                     "origin",
                     base_branch,
                 ],
+                &self.repository_id,
             )
             .await?;
         if output.status != Some(0) {
@@ -244,9 +257,10 @@ impl BareMirror {
     /// the structured error the skip route matches on.
     pub async fn fetch_sha(&self, runner: &GitRunner, sha: &str) -> CaduceusResult<()> {
         let output = runner
-            .run_args(
+            .run_args_with_repo_credential(
                 "mirror-fetch-sha",
                 ["-C", &self.path.to_string_lossy(), "fetch", "origin", sha],
+                &self.repository_id,
             )
             .await?;
 

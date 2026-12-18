@@ -342,6 +342,10 @@ failure, not a silent ignore.
 | `state_backend` | `String` | `"json"` | `:319` | `"json"` or `"sqlite"`; review supports both |
 | `executor_mode` | `ExecutorKind` | `TrustedHost` | `:425` | Auto Review requires `oci` |
 | `sandbox` | block | absent | `:136, :437` | Required when `executor_mode: oci` |
+| `github_app` | block | absent | `GitHubAppConfig` | GitHub App installation-token auth. When present it takes precedence over the static token chain (config `github_token` → `$CADUCEUS_GITHUB_TOKEN` → `$GITHUB_TOKEN` → `gh auth token`); a PEM load failure is a hard error with **no fallback** to a user PAT. See "GitHub App authentication" under Troubleshooting |
+| `github_app.app_id` | `u64` | required | | GitHub App ID; must be `> 0` |
+| `github_app.private_key_path` / `github_app.private_key_env` | string | exactly one required | | PEM source: a `.pem` path on disk, or the name of the env var holding the PEM. Both set (or neither) is a load error. The env name must not be worker-visible: a name matched by `worker_env_allowlist` or a default worker allowlist entry is rejected at load (the conventional `CADUCEUS_GITHUB_APP_PRIVATE_KEY` is hard-denied from workers like every credential name) |
+| `github_app.installation_id` | `u64` | absent | | Installation pin (`> 0` when set): every repo uses this installation. Absent = resolve the installation per repo owner via the API (cached per owner) |
 
 ### USD ceiling and standard rates
 
@@ -668,6 +672,30 @@ may be blocked by:
 - A finalize merge skip (`last_publish_error: merged`, event
   `review_skipped_pr_merged`) — the worker finished; only the sticky comment
   was suppressed. Queue phase stays `Done`.
+
+### GitHub App authentication
+
+With a `github_app` block configured, every GitHub API call and git
+fetch authenticates as the App: the daemon mints a short-lived RS256
+JWT from the App private key, exchanges it for a per-installation
+token (`POST /app/installations/{id}/access_tokens`, cached until five
+minutes before expiry), and presents git transport with username
+`x-access-token`. Resolution is per repository — the URL's
+`/repos/{owner}/{repo}` segment (API) or the mirror's repo identity
+(git) selects the installation; an `installation_id` pin routes
+everything to one installation. A request that cannot be attributed
+to a repo fails closed (no credential) unless an installation is
+pinned; it never borrows another repo's token.
+
+Failure semantics are deliberate: if the PEM cannot be loaded or the
+exchange fails, the daemon does **not** fall back to a user PAT — it
+logs a warning naming only the source (path or env var name) and
+continues unauthenticated. `caduceus doctor` surfaces the cause on
+its `diagnostic github_app` line (PASS: token minted; FAILURE:
+credentials unloadable, key rejected, or exchange failed; SKIP: no
+pin and no parseable `watched_repos` entry to probe). The line never
+contains token or key material and never changes the readiness
+verdict.
 
 ### Failed finalization or publication
 
