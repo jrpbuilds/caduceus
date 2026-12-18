@@ -538,13 +538,16 @@ const PAIR_LIFETIME_LIMIT: u32 = 8;
 /// evidence keys + candidates emitted) when the pair last
 /// occurred, how many non-excused times it occurred in total
 /// (capture stats), how many of those repeats earned no
-/// evidence growth (the occurrence-cap counter), and the
-/// tool-call ids of its most recent round (for the
+/// evidence growth (the occurrence-cap counter), how many
+/// diet-recovery excuses it has taken (#572 F1: recoveries
+/// after the first count toward both occurrence counters),
+/// and the tool-call ids of its most recent round (for the
 /// diet-recovery excuse).
 struct PairInfo {
     evidence_snapshot: usize,
     occurrences: u32,
     zero_growth_occurrences: u32,
+    recoveries: u32,
     call_ids: HashSet<String>,
 }
 
@@ -1175,8 +1178,21 @@ pub(crate) async fn run_finder_loop<C: ChatClient>(
                     taps.diet_excuses_taken += 1;
                     taps.judge_nudge(false);
                     strikes = 0;
+                    // F1 (#572): the first recovery per pair stays
+                    // fully excused (the A1 case); later recoveries
+                    // advance both occurrence counters, so a cyclic
+                    // re-read loop across diet-evicted paths breaks
+                    // via the occurrence arms instead of burning to
+                    // the outer walls detector-blind.
+                    info.recoveries += 1;
+                    if info.recoveries > 1 {
+                        info.occurrences += 1;
+                        info.zero_growth_occurrences += 1;
+                    }
                     info.evidence_snapshot = evidence_snapshot;
                     info.call_ids = current_ids;
+                    break_for_no_progress = info.zero_growth_occurrences >= PAIR_OCCURRENCE_LIMIT
+                        || info.occurrences >= PAIR_LIFETIME_LIMIT;
                 } else {
                     taps.repeat_events_total += 1;
                     taps.first_repeat_round.get_or_insert((round + 1) as u32);
@@ -1207,6 +1223,7 @@ pub(crate) async fn run_finder_loop<C: ChatClient>(
                         evidence_snapshot,
                         occurrences: 1,
                         zero_growth_occurrences: 0,
+                        recoveries: 0,
                         call_ids: current_ids,
                     },
                 );

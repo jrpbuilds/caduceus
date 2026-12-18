@@ -1716,6 +1716,52 @@ async fn loop_stats_diet_excuse_counted() {
     assert_eq!(stats.paths_read_distinct, 6);
 }
 
+/// F1 (#572): cyclic diet-recovery re-reads across 6 paths.
+/// Each re-read's previous result was diet-truncated, so the
+/// diet excuse applies — but recoveries after the first per
+/// pair count toward the occurrence counters, so the cycle
+/// breaks via the detector at round 31 (big0's 5th recovery:
+/// first free, then 4 counted zero-growth repeats) instead
+/// of running to the round wall. Findings survive the break.
+#[tokio::test]
+async fn loop_stats_cyclic_recovery_breaks_via_detector() {
+    let root = tempdir("loop-stats-cyclic-recovery");
+    let h = harness_with_big_files(&root).await;
+    let prep = prep_for(&h).await;
+    let mut script: Vec<ChatResponse> = Vec::new();
+    for round in 0..31 {
+        let n = round % 6;
+        script.push(tool_response(
+            &format!("c{}", round + 1),
+            "read_file",
+            &format!(r#"{{"path":"src/big{n}.txt"}}"#),
+        ));
+    }
+    script.push(json_response(FINDING_JSON));
+    let client = FakeClient::laned(script, vec![], vec![], vec![verifier_confirmed()]);
+    let (result, capture) = run_engine(
+        &client,
+        &prep,
+        &h.tools,
+        &inputs(&h.cfg, LoopBudgets::default()),
+    )
+    .await
+    .expect("cyclic lane completes via the final pass");
+    assert_eq!(result.review.expect("review").findings.len(), 1);
+    let stats = correctness_stats(&capture);
+    assert_eq!(
+        stats.break_reason,
+        CaptureLoopBreakReason::NoProgressOccurrence
+    );
+    assert_eq!(stats.rounds_run, 31);
+    assert!(
+        stats.diet_excuses_taken >= 5,
+        "cycle ran on diet-recovery excuses: {}",
+        stats.diet_excuses_taken
+    );
+    assert!(stats.final_pass_ran);
+}
+
 /// Bucket-scaled diet retention: under B1 budgets (8 retained
 /// keys) the same six-read script keeps the first big0 result
 /// verbatim, so the big0 re-read is a genuine repeat — counted,
