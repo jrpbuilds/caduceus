@@ -555,6 +555,11 @@ async fn call_budget_exhaustion_degrades_with_incomplete_summary() {
         .find(|r| r.tool_choice.as_deref() == Some("none"))
         .expect("final request");
     assert_eq!(final_req.tool_choice.as_deref(), Some("none"));
+    assert_eq!(
+        final_req.reasoning_effort,
+        Some(caduceus::llm::types::ReasoningEffort::None),
+        "forced-final sends reasoning_effort none"
+    );
     let answers: Vec<(&str, &str)> = final_req
         .messages
         .iter()
