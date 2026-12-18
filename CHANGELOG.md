@@ -74,6 +74,17 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/).
   and this entry only; no `src/` change. Fixtures are synthetic shapes
   from xAI's documented schema pending live capture (the live
   inclusion arithmetic is the deciding capture).
+- **OpenAI direct USD provider row (Tier-2).** Chat Completions is now
+  a documented Tier-2 row: with all detail legs reported (cached,
+  cache-write, reasoning subset) responses judge **Computed** at the
+  declared standard card — the only Tier-2 endpoint that reaches rung 2
+  on the standard path. One blended `cache_write` rate judges all TTL
+  writes (30m/12h sub-pricing is not modelled), `service_tier` is
+  ignored, and the ≥272000-token long tier (all-tokens repricing)
+  rides the `long_context` block. Docs, wiremock fixtures, and this
+  entry only; no `src/` change. Fixtures are synthetic shapes from
+  OpenAI's documented schema pending live capture (the long-context
+  shape is docs-arithmetic synthetic by design).
 - **LLM-provider circuit gate for review claims (#615, slice 1).**
   The review dispatch now checks an LLM-scoped circuit row keyed
   by the normalised `llm.base_url` origin alongside the legacy
