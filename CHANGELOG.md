@@ -8,6 +8,18 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/).
 
 ### Added
 
+- **LLM-provider circuit gate for review claims (#615, slice 1).**
+  The review dispatch now checks an LLM-scoped circuit row keyed
+  by the normalised `llm.base_url` origin alongside the legacy
+  repository/GitHub checks, synthesising a truthful
+  `CircuitOpen` (origin, retry-after, probe-in-flight) and
+  requeueing flat as today. Forced probes at max-degraded age
+  are single-flight: the first admission marks the probe
+  pending and later claims block until an outcome lands. The
+  admission/probing binding threads into the claim inertly;
+  recording engine outcomes lands in slice 2, so the gate is
+  behaviour-inert until then. Thresholds are inherited
+  SCHED-002 defaults, labelled PROVISIONAL pending telemetry.
 - **L2 sampling priority order, sampled coverage, priority diet
   retention (#632).** Prep now orders the reviewable set by deterministic
   priority (hunk-bearing first, churn descending, production

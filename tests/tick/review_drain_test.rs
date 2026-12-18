@@ -304,3 +304,65 @@ async fn pool_saturation_requeues_review_with_backoff() {
         "requeue reason must record the pool-saturation error"
     );
 }
+
+/// #615 slice 1 dispatch pin: a seeded-open LLM-provider circuit
+/// blocks the claim at the dispatch gate — the entry requeues
+/// infrastructure-classed (attempts untouched, backoff set) and
+/// the LLM endpoint is never called. Slice 1 is inert in
+/// production (nothing writes LLM rows yet); this pin proves
+/// the gate wiring itself.
+#[tokio::test]
+async fn llm_circuit_open_blocks_claim_before_engine() {
+    let base = tempdir("review-drain-llm-circuit");
+    let server = MockServer::start().await;
+    let mut cfg = tick_cfg(&base, &server.uri(), Some(ar_config(true)));
+    cfg.llm.base_url = Some(server.uri());
+    cfg.git_timeout_seconds = 30;
+    seed_review_entries(&cfg.state_dir, 1);
+
+    let origin = caduceus::daemon::tick::llm_circuit::scope_id_for(cfg.llm.base_url.as_deref())
+        .expect("fake LLM origin normalises");
+    {
+        let conn = caduceus::state::store::open_in(&cfg.state_dir).expect("state connection opens");
+        let store = caduceus::scheduler::circuit::CircuitStore::new(
+            conn,
+            caduceus::scheduler::circuit::CircuitConfig::from_config(&cfg),
+        );
+        for _ in 0..3 {
+            store
+                .record_failure("provider", &origin, &SystemClock)
+                .expect("seed LLM failure");
+        }
+    }
+
+    run_tick(cfg.clone(), &server, make_pool(&cfg))
+        .await
+        .expect("tick completes");
+
+    let entry = ReviewStore::open(&cfg.state_dir)
+        .expect("review store opens")
+        .review_queue_snapshot()
+        .expect("snapshot")
+        .entries
+        .values()
+        .find(|e| e.target.pull_request == 1)
+        .expect("review entry")
+        .clone();
+    assert_eq!(
+        entry.phase,
+        ReviewPhase::Queued,
+        "circuit-blocked claim requeues instead of quiet-skipping"
+    );
+    assert_eq!(
+        entry.attempts, 0,
+        "circuit block is not worker-attributable"
+    );
+    assert!(entry.next_attempt_at.is_some(), "backoff must be scheduled");
+
+    let requests = server.received_requests().await.expect("request log");
+    let paths: Vec<&str> = requests.iter().map(|r| r.url.path()).collect();
+    assert!(
+        paths.iter().all(|p| !p.contains("chat")),
+        "gate blocks before any LLM call; saw {paths:?}"
+    );
+}
