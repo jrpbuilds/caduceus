@@ -9,7 +9,7 @@ use caduceus::llm::types::ChatResponse;
 use caduceus::repo::mirror::BareMirror;
 use caduceus::review::engine::capture::{CaptureCluster, CaptureRow};
 use caduceus::review::engine::prep::{build_prep, PrepInputs};
-use caduceus::review::engine::synth::build_summary;
+use caduceus::review::engine::synth::{build_summary, CoverageReport};
 use caduceus::review::engine::tools::RepoTools;
 use caduceus::review::engine::{run_engine, EngineInputs};
 use caduceus::review::gate::{
@@ -1276,12 +1276,20 @@ async fn truncated_summary_line_golden() {
     let root = tempdir("trunc-line");
     let h = harness(&root, false).await;
     let prep = prep_for(&h).await;
-    let summary = build_summary(&prep, &[], &[], None, false, 3);
+    let coverage = CoverageReport::new(
+        &prep,
+        &std::collections::HashSet::new(),
+        &[],
+        false,
+        3,
+        false,
+    );
+    let summary = build_summary(&prep, &[], &[], None, false, 3, &coverage);
     assert!(
         summary.contains("3 deduped cluster(s) truncated at the dedupe cap."),
         "truncated line rendered when count positive"
     );
-    let summary_zero = build_summary(&prep, &[], &[], None, false, 0);
+    let summary_zero = build_summary(&prep, &[], &[], None, false, 0, &coverage);
     assert!(
         !summary_zero.contains("truncated at the dedupe cap"),
         "truncated line absent at zero"

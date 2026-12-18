@@ -134,6 +134,153 @@ fn severity_counts(findings: &[FindingV3]) -> (usize, usize, usize) {
     counts
 }
 
+/// Coverage provenance for one run (CAD-94, design §1.4):
+/// exact counts over the reviewable set — files examined via
+/// the lanes' read taps, prep-skipped by reason, each launched
+/// lane's dominant stop, and the clean-vs-partial scope verdict.
+/// Counts are exact and never capped: no path lists are
+/// rendered, so no truncation can silently drop accounting
+/// (the pre-existing skip manifest below still lists paths
+/// under its own byte cap with an explicit omitted count).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CoverageReport {
+    /// Reviewable changed files (post-exclusion prep set).
+    pub reviewable: usize,
+    /// Distinct tap-read paths inside the reviewable set.
+    pub examined_reviewable: usize,
+    /// Distinct tap-read paths across all lanes (may include
+    /// paths outside the changed set).
+    pub examined_paths: usize,
+    /// Reviewable files no lane read.
+    pub not_examined: usize,
+    /// Prep-skipped total (sums `skipped_by_reason`).
+    pub skipped_total: usize,
+    /// Nonzero prep-skip counts by reason, deterministic order.
+    pub skipped_by_reason: Vec<(&'static str, usize)>,
+    /// (lane id, dominant-stop label) per launched Ok lane,
+    /// lane-definition order.
+    pub lane_stops: Vec<(String, &'static str)>,
+    /// `None` iff the verdict may claim clean scope: every
+    /// reviewable file examined and every lane converged clean
+    /// with no ceiling bound hit. Otherwise the dominant
+    /// partial reason, ceiling first so the coverage verdict
+    /// agrees with the #619 ceiling labelling.
+    pub partial_reason: Option<&'static str>,
+}
+
+impl CoverageReport {
+    /// Assemble from prep, the union of tap-read paths across
+    /// Ok lanes, per-lane stop labels, and the run-level facts
+    /// (ceiling bound at either launch point, lanes that ran,
+    /// lanes lost to failure/skip). Precedence: token ceiling,
+    /// then no lane ran, then a budget-type lane stop, then a
+    /// non-converged lane stop (decode / no-progress), then a
+    /// lost lane, then unexamined files remain.
+    pub fn new(
+        prep: &PrepBundle,
+        examined: &std::collections::HashSet<String>,
+        lane_stops: &[(String, &'static str)],
+        ceiling_bound: bool,
+        lanes_ran: usize,
+        lane_unavailable: bool,
+    ) -> Self {
+        let reviewable_paths: std::collections::HashSet<&str> =
+            prep.changed_files.iter().map(|f| f.path.as_str()).collect();
+        let examined_reviewable = examined
+            .iter()
+            .filter(|p| reviewable_paths.contains(p.as_str()))
+            .count();
+        let not_examined = prep.changed_files.len() - examined_reviewable;
+        let mut skipped_by_reason: Vec<(&'static str, usize)> = Vec::new();
+        for reason in [
+            super::prep::SkipReason::SecretFile,
+            super::prep::SkipReason::Lockfile,
+            super::prep::SkipReason::Vendor,
+            super::prep::SkipReason::Generated,
+            super::prep::SkipReason::Binary,
+            super::prep::SkipReason::OversizedDiff,
+            super::prep::SkipReason::TooManyFiles,
+        ] {
+            let n = prep
+                .skipped_files
+                .iter()
+                .filter(|s| s.reason == reason)
+                .count();
+            if n > 0 {
+                skipped_by_reason.push((reason.as_str(), n));
+            }
+        }
+        let partial_reason = if ceiling_bound {
+            Some("token ceiling")
+        } else if lanes_ran == 0 {
+            Some("no finder lane ran")
+        } else if lane_stops.iter().any(|(_, label)| {
+            matches!(
+                *label,
+                "rounds" | "calls" | "tool_bytes" | "tokens" | "deadline"
+            )
+        }) {
+            Some("lane budget stop")
+        } else if lane_stops.iter().any(|(_, label)| *label != "clean") {
+            Some("lane did not converge")
+        } else if lane_unavailable {
+            Some("lane unavailable")
+        } else if not_examined > 0 {
+            Some("unexamined files remain")
+        } else {
+            None
+        };
+        Self {
+            reviewable: prep.changed_files.len(),
+            examined_reviewable,
+            examined_paths: examined.len(),
+            not_examined,
+            skipped_total: prep.skipped_files.len(),
+            skipped_by_reason,
+            lane_stops: lane_stops.to_vec(),
+            partial_reason,
+        }
+    }
+}
+
+/// Coverage block lines (CAD-94): leading newline follows the
+/// provenance block convention (blank line after the template
+/// counts line; single newline after the accepted footer).
+fn summary_coverage(report: &CoverageReport) -> String {
+    let mut out = format!(
+        "\nCoverage: examined {} of {} reviewable file(s) read ({} distinct path(s) read); {} not examined.\n",
+        report.examined_reviewable,
+        report.reviewable,
+        report.examined_paths,
+        report.not_examined,
+    );
+    if report.skipped_total > 0 {
+        let parts: Vec<String> = report
+            .skipped_by_reason
+            .iter()
+            .map(|(reason, n)| format!("{reason} {n}"))
+            .collect();
+        out.push_str(&format!(
+            "Prep-skipped: {} ({}).\n",
+            report.skipped_total,
+            parts.join(", ")
+        ));
+    }
+    if !report.lane_stops.is_empty() {
+        let parts: Vec<String> = report
+            .lane_stops
+            .iter()
+            .map(|(lane, label)| format!("{lane} {label}"))
+            .collect();
+        out.push_str(&format!("Lane stops: {}.\n", parts.join(", ")));
+    }
+    match report.partial_reason {
+        Some(reason) => out.push_str(&format!("Verdict scope: partial ({reason}).\n")),
+        None => out.push_str("Verdict scope: clean over the examined set.\n"),
+    }
+    out
+}
+
 /// Template summary for one engine run. `degraded` carries the
 /// loop-exhaustion note (Phase 1.5) and renders the
 /// "incomplete review" wording; `drops` is the drop-reason
@@ -145,18 +292,24 @@ pub fn build_summary(
     degraded: Option<&str>,
     provisional: bool,
     truncated_clusters: u32,
+    coverage: &CoverageReport,
 ) -> String {
     let (blocking, warning, suggestion) = severity_counts(findings);
     let mut out = summary_prefixes(degraded, provisional);
     out.push_str(&format!(
-        "{} blocking, {} warning(s), {} suggestion(s) across {} reviewed file(s); {} skipped.\n",
+        "{} blocking, {} warning(s), {} suggestion(s) across {} changed file(s); {} skipped.\n",
         blocking,
         warning,
         suggestion,
         prep.changed_files.len(),
         prep.skipped_files.len(),
     ));
-    out.push_str(&summary_provenance(prep, drops, truncated_clusters));
+    out.push_str(&summary_provenance(
+        prep,
+        drops,
+        truncated_clusters,
+        coverage,
+    ));
     truncate_bytes(&out, MAX_REVIEW_SUMMARY_BYTES)
 }
 
@@ -186,8 +339,9 @@ fn summary_provenance(
     prep: &PrepBundle,
     drops: &[(String, u64)],
     truncated_clusters: u32,
+    coverage: &CoverageReport,
 ) -> String {
-    let mut out = String::new();
+    let mut out = summary_coverage(coverage);
     if !prep.skipped_files.is_empty() {
         out.push_str("\nSkipped files:\n");
         let manifest = prep.skip_manifest();
@@ -661,7 +815,7 @@ pub async fn run_synth<C: ChatClient>(
 pub fn build_footer(prep: &PrepBundle, findings: &[FindingV3]) -> String {
     let (blocking, warning, suggestion) = severity_counts(findings);
     format!(
-        "{blocking} blocking, {warning} warning(s), {suggestion} suggestion(s) across {} reviewed file(s); {} skipped.",
+        "{blocking} blocking, {warning} warning(s), {suggestion} suggestion(s) across {} changed file(s); {} skipped.",
         prep.changed_files.len(),
         prep.skipped_files.len(),
     )
@@ -669,8 +823,8 @@ pub fn build_footer(prep: &PrepBundle, findings: &[FindingV3]) -> String {
 
 /// Accepted-mode summary (B2): model text, then the same
 /// provenance the template carries — degraded/provisional
-/// prefixes above the daemon footer, skipped-list / drops /
-/// truncated lines below it — so an accepted summary never
+/// prefixes above the daemon footer, coverage / skipped-list /
+/// drops / truncated lines below it — so an accepted summary never
 /// sheds incomplete/provisional wording or the drop and skip
 /// records. On a clean run (no prefixes, no provenance) this
 /// is exactly `{text}\n\n{footer}` as before.
@@ -683,10 +837,11 @@ pub fn build_accepted_summary(
     provisional: bool,
     drops: &[(String, u64)],
     truncated_clusters: u32,
+    coverage: &CoverageReport,
 ) -> String {
     let prefixes = summary_prefixes(degraded, provisional);
     let footer = build_footer(prep, findings);
-    let provenance = summary_provenance(prep, drops, truncated_clusters);
+    let provenance = summary_provenance(prep, drops, truncated_clusters, coverage);
     truncate_bytes(
         &format!("{text}\n\n{prefixes}{footer}{provenance}"),
         MAX_REVIEW_SUMMARY_BYTES,
