@@ -32,11 +32,28 @@ use caduceus::queue::{
 use caduceus::readiness::{assemble_report, CheckId, CheckResult, CheckStatus};
 use caduceus::status::{
     build_report, build_report_from_state, live_worker_from_heartbeat, render_human, render_json,
-    report, sample_heartbeat, StatusDiagnostic, STATUS_SCHEMA_VERSION,
+    report, StatusDiagnostic, STATUS_SCHEMA_VERSION,
 };
 use caduceus::worker_supervisor::{write_heartbeat_record, Heartbeat, HEARTBEAT_FILE_VERSION};
 use chrono::{DateTime, Utc};
 use tempfile::tempdir;
+
+/// Build a fresh [`Heartbeat`] for tests. Mirrors the
+/// supervisor's production writer so the
+/// `read_heartbeat_record` round-trip succeeds.
+/// (Moved from `src/daemon/status.rs`, where it carried an
+/// `allow(dead_code)` for its test-only use.)
+fn sample_heartbeat(run_id: &str, target: &str, now: DateTime<Utc>) -> Heartbeat {
+    Heartbeat {
+        version: HEARTBEAT_FILE_VERSION,
+        run_id: run_id.to_string(),
+        pid: std::process::id(),
+        started_at: now,
+        updated_at: now,
+        target: target.to_string(),
+        transcript_path: PathBuf::from(format!("/tmp/runs/{run_id}.log")),
+    }
+}
 
 fn empty_config(state_dir: &Path) -> Config {
     let raw = RawConfig {
