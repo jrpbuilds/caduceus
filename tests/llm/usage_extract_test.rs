@@ -5,7 +5,7 @@
 //! §3 worked-example token shape: prompt 1000 incl. 200 cached,
 //! completion 50 incl. 10 reasoning, total 1050).
 //!
-//! Tier-2 DeepSeek direct, Z.ai, Mistral, and xAI shapes below are synthetic
+//! Tier-2 DeepSeek direct, Z.ai, Mistral, xAI, and OpenAI shapes below are synthetic
 //! wiremock fixtures built from each provider's documented
 //! usage schema, not live captures; live-capture replacement
 //! is tracked in the Tier-2 prep (a details-absent live
@@ -708,4 +708,142 @@ async fn xai_cold_cached_zero_without_reasoning_detail() {
     let (micro_usd, source, _) = judge_response(Some(&usage), Some(&xai_grok_rates()));
     assert_eq!(micro_usd, 1375, "1000 input + 50 output");
     assert_eq!(source, CostSource::Estimated);
+}
+
+/// gpt-6.2-sol standard card (OpenAI published pricing,
+/// fetched 2026-12-18): short input $2.00, cached $0.10,
+/// 30m cache-write $2.50, output $10.00 per Mtok; long
+/// tier (≥272000 billable input) input $4.00, cached $0.20,
+/// 30m write $5.00, output $15.00. Reasoning defaults to
+/// the tier's output rate (declared explicitly in long_context
+/// so it does not fall back to the base rate).
+fn openai_sol_rates() -> UsdRates {
+    UsdRates {
+        input_nano: 2_000_000_000,
+        cache_read_nano: 100_000_000,
+        cache_write_nano: Some(2_500_000_000),
+        output_nano: 10_000_000_000,
+        reasoning_nano: None,
+        long_context: Some(caduceus::config::UsdLongContextRates {
+            threshold_tokens: 272_000,
+            input_nano: Some(4_000_000_000),
+            cache_read_nano: Some(200_000_000),
+            cache_write_nano: Some(5_000_000_000),
+            output_nano: Some(15_000_000_000),
+            reasoning_nano: Some(15_000_000_000),
+        }),
+    }
+}
+
+#[tokio::test]
+async fn openai_full_details_derive_complete_legs_and_judge_computed() {
+    // Richest Tier-2 shape: every leg reported incl. cache
+    // writes (TTL sub-detail rides along and is ignored —
+    // one blended declared cache_write rate judges) and
+    // predicted-output extras inside completion. Unknown
+    // usage fields such as service_tier are ignored: the
+    // judged figure below is the no-service_tier figure.
+    let usage = usage_of(json!({
+        "prompt_tokens": 1000,
+        "completion_tokens": 50,
+        "total_tokens": 1050,
+        "prompt_tokens_details": {
+            "cached_tokens": 200,
+            "cache_write_tokens": 100,
+            "cache_write_tokens_details": {"ttl_30m_tokens": 100}
+        },
+        "completion_tokens_details": {
+            "reasoning_tokens": 10,
+            "accepted_prediction_tokens": 4,
+            "rejected_prediction_tokens": 1
+        },
+        "service_tier": "flex"
+    }))
+    .await;
+    assert_eq!(usage.input_uncached, Some(700), "prompt minus cache legs");
+    assert_eq!(usage.cache_read, Some(200));
+    assert_eq!(usage.cache_write, Some(100));
+    assert_eq!(usage.output_visible, Some(40));
+    assert_eq!(usage.reasoning, Some(10));
+    assert!(usage.legs_complete, "all legs observed: the Computed rung");
+
+    let (micro_usd, source, legs_complete) =
+        judge_response(Some(&usage), Some(&openai_sol_rates()));
+    assert_eq!(
+        micro_usd, 2170,
+        "700 + 200 cached + 100 write + 50 output-priced"
+    );
+    assert_eq!(source, CostSource::Computed);
+    assert!(legs_complete);
+}
+
+#[tokio::test]
+async fn openai_reasoning_subset_shape_judges_computed() {
+    // Reasoning inside completion (subset), zero cache legs
+    // reported: still Computed — reported zeros are known legs.
+    let usage = usage_of(json!({
+        "prompt_tokens": 1000,
+        "completion_tokens": 50,
+        "total_tokens": 1050,
+        "prompt_tokens_details": {"cached_tokens": 0, "cache_write_tokens": 0},
+        "completion_tokens_details": {"reasoning_tokens": 10}
+    }))
+    .await;
+    assert_eq!(usage.input_uncached, Some(1000));
+    assert_eq!(usage.cache_read, Some(0));
+    assert_eq!(usage.cache_write, Some(0));
+    assert_eq!(usage.output_visible, Some(40));
+    assert_eq!(usage.reasoning, Some(10));
+    assert!(usage.legs_complete);
+
+    let (micro_usd, source, _) = judge_response(Some(&usage), Some(&openai_sol_rates()));
+    assert_eq!(
+        micro_usd, 2500,
+        "1000 input + 40 visible + 10 reasoning at output"
+    );
+    assert_eq!(source, CostSource::Computed);
+}
+
+#[tokio::test]
+async fn openai_details_absent_degrades_to_estimated_superset() {
+    // Route/model variants that omit detail subfields never
+    // reach Computed: legs unknown, prompt at input rate.
+    let usage = usage_of(json!({
+        "prompt_tokens": 1000,
+        "completion_tokens": 50,
+        "total_tokens": 1050
+    }))
+    .await;
+    assert_eq!(usage.input_uncached, None);
+    assert_eq!(usage.cache_read, None);
+    assert_eq!(usage.output_visible, Some(50));
+    assert!(!usage.legs_complete);
+
+    let (micro_usd, source, _) = judge_response(Some(&usage), Some(&openai_sol_rates()));
+    assert_eq!(micro_usd, 2500, "1000 at input + 50 at output (superset)");
+    assert_eq!(source, CostSource::Estimated);
+}
+
+#[tokio::test]
+async fn openai_long_context_shape_judges_at_long_tier() {
+    // Synthetic counts (no live >272k capture — prep §7.3):
+    // billable input 300000 ≥ 272000 selects the long tier
+    // for every leg of the response.
+    let usage = usage_of(json!({
+        "prompt_tokens": 300000,
+        "completion_tokens": 1000,
+        "total_tokens": 301000,
+        "prompt_tokens_details": {"cached_tokens": 100000, "cache_write_tokens": 0},
+        "completion_tokens_details": {"reasoning_tokens": 100}
+    }))
+    .await;
+    assert_eq!(usage.input_uncached, Some(200000));
+    assert_eq!(usage.cache_read, Some(100000));
+    assert_eq!(usage.output_visible, Some(900));
+    assert_eq!(usage.reasoning, Some(100));
+    assert!(usage.legs_complete);
+
+    let (micro_usd, source, _) = judge_response(Some(&usage), Some(&openai_sol_rates()));
+    assert_eq!(micro_usd, 835_000, "all legs at long-tier rates");
+    assert_eq!(source, CostSource::Computed);
 }

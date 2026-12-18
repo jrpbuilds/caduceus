@@ -400,6 +400,7 @@ can report):
 | Z.ai direct (GLM, base `https://api.z.ai/api/paas/v4`) | trio plus optional `prompt_tokens_details.cached_tokens` (implicit context reuse); no reasoning count (thinking rides content), no cache-write leg, no cost field — judged **Estimated**; with cached detail present quantities are exact, without it the prompt prices at the input rate (superset estimate) | `input`, `output`, `cache_read` (cached input) while ceiling set, declared even though reporting is intermittent; key by the exact configured model id (`glm-5.4`, `glm-5.3-flash`) |
 | Mistral direct (La Plateforme OpenAI-compat base `https://api.mistral.ai/openai/v1`, public preview) | trio plus `prompt_tokens_details.cached_tokens` when the compat base returns native detail (prompt incl. cached, 64-token blocks); `audio_tokens`/`service_tier` ignored; no reasoning count, no cache-write leg — judged **Estimated** (exact when detail present, input-rate superset on the compat bare-trio shape) | `input`, `output`, `cache_read` while ceiling set (10%-of-input standard where the model row shows no cached price); key by the exact configured model id (`mistral-large-latest`, …) and declare the card for your configured endpoint variant (Standard/Batch/Priority, regional) |
 | xAI direct (Grok, base `https://api.x.ai/v1`) | OpenAI names: prompt incl. `prompt_tokens_details.cached_tokens`, reasoning reported in `completion_tokens_details` either inside completion (subset) or outside it (disjoint — core reconciliation against `total_tokens` picks the reading that reconciles); no cache-write leg, no judged cost field (`usage.cost_in_usd_ticks` is billed-after-discount telemetry core does not read) — judged **Estimated** (exact quantities) at the declared card | `input`, `output`, `cache_read` while ceiling set; key by the exact configured model id (`grok-4.20`, `grok-4.7`); declare the `long_context` tier (threshold 200000 on current models, 2× legs) where applicable; `reasoning` defaults to `output` |
+| OpenAI direct (Chat Completions, base `https://api.openai.com/v1`) | richest Tier-2 shape: `prompt_tokens_details{cached_tokens, cache_write_tokens}` (cache-write TTL sub-detail ignored), `completion_tokens_details{reasoning_tokens}` inside completion (predicted-output rejects ride inside completion and price at output); no cost field; response `service_tier` ignored — judged **Computed** when all legs report, Estimated when a route omits detail subfields | `input`, `output`, `cache_read` while ceiling set; declare `cache_write` at the one TTL standard your traffic writes — 30m vs 12h are not sub-priced in core (prep §7.2); declare the `long_context` tier (threshold 272000 incl. cached on current models, all-tokens repricing) per configured tier card (Standard/Fast/Batch differ); key by the exact configured model id |
 
 LiteLLM routing example — point Caduceus at the proxy and key rates by alias:
 
@@ -570,6 +571,56 @@ auto_review:
         reasoning: "12.00"
 ```
 
+OpenAI direct example — same env-only LLM surface (see the DeepSeek
+example above). Declare the card for the service tier you configure
+(Standard below; Fast and Batch/Flex publish different cards, and the
+response `service_tier` is ignored for judging). `cache_write` is the
+single blended rate for the TTL your traffic writes (30m values shown;
+12h writes publish at 2× the 30m rate). Long tier applies to every leg
+once billable input (including cached) reaches 272000 tokens, so declare
+`reasoning` inside `long_context` too — an unset long-context leg falls
+back to the base card, not the long rate:
+
+```bash
+CADUCEUS_LLM_BASE_URL=https://api.openai.com/v1
+CADUCEUS_LLM_MODEL=gpt-6.2-sol
+CADUCEUS_LLM_MODEL_VERIFIER=gpt-6.3-astra
+CADUCEUS_LLM_API_KEY=...  # your OpenAI API key
+```
+
+```yaml
+# config fragment (see the config docs for the mandatory
+# executor_mode/sandbox blocks that accompany auto_review):
+auto_review:
+  enabled: true
+  usd_ceiling: 2.50
+  usd_rates:
+    gpt-6.2-sol:
+      input: "2.00"
+      cache_read: "0.10"
+      cache_write: "2.50"   # 30m write standard
+      output: "10.00"
+      long_context:
+        threshold_tokens: 272000
+        input: "4.00"
+        cache_read: "0.20"
+        cache_write: "5.00"
+        output: "15.00"
+        reasoning: "15.00"
+    gpt-6.3-astra:
+      input: "8.00"
+      cache_read: "0.40"
+      cache_write: "10.00"
+      output: "40.00"
+      long_context:
+        threshold_tokens: 272000
+        input: "16.00"
+        cache_read: "0.80"
+        cache_write: "20.00"
+        output: "60.00"
+        reasoning: "60.00"
+```
+
 Maintainer-verified standard rate entries (list prices, undiscounted; refresh
 on provider price changes and re-verify before editing):
 
@@ -583,6 +634,8 @@ on provider price changes and re-verify before editing):
 | `glm-5.3-flash` (Z.ai direct) | `0.15` | `0.03` | — (implicit reuse; storage excluded) | `0.50` | Z.ai published pricing (docs.z.ai), fetched 2026-12-18 |
 | `grok-4.20` (xAI direct) | `1.25` | `0.20` | — (implicit caching) | `2.50` | xAI published models & pricing (docs.x.ai), fetched 2026-12-18; long-context (≥200000) 2×: `2.50`/`0.40`/`5.00` |
 | `grok-4.7` (xAI direct) | `2.00` | `0.50` | — (implicit caching) | `6.00` | xAI published models & pricing (docs.x.ai), fetched 2026-12-18; long-context (≥200000) 2×: `4.00`/`1.00`/`12.00` |
+| `gpt-6.2-sol` (OpenAI direct, Standard) | `2.00` | `0.10` | `2.50` (30m write; 12h publishes at 2×) | `10.00` | OpenAI published pricing (developers.openai.com), fetched 2026-12-18; long (≥272000) `4.00`/`0.20`/`5.00`/`15.00` |
+| `gpt-6.3-astra` (OpenAI direct, Standard) | `8.00` | `0.40` | `10.00` (30m write; 12h publishes at 2×) | `40.00` | OpenAI published pricing (developers.openai.com), fetched 2026-12-18; long (≥272000) `16.00`/`0.80`/`20.00`/`60.00` |
 
 Pending verification (not maintainer-verified — do not treat as list
 pricing until confirmed): `mistral-large-latest` (Mistral direct,
