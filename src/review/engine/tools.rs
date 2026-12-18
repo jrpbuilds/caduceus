@@ -207,7 +207,7 @@ impl RepoTools {
         vec![
             ToolDef {
                 name: "read_file".to_string(),
-                description: "Read a text file at the PR head commit. Output is line-numbered (line|content) and capped at 64 KiB."
+                description: "Read a text file at the PR head commit. Output is line-numbered (line|content) and capped at 64 KiB and 400 lines."
                     .to_string(),
                 parameters: json!({
                     "type": "object",
@@ -333,13 +333,24 @@ impl RepoTools {
         // m1: cap served lines as well as bytes, so many tiny
         // lines cannot inflate the numbered output unboundedly.
         let line_count = text.lines().count();
-        let truncated = total > MAX_READ_FILE_BYTES || line_count > MAX_READ_FILE_LINES;
+        let byte_capped = total > MAX_READ_FILE_BYTES;
+        let line_capped = line_count > MAX_READ_FILE_LINES;
+        let truncated = byte_capped || line_capped;
         let mut numbered = String::with_capacity(text.len());
         for (index, line) in text.lines().take(MAX_READ_FILE_LINES).enumerate() {
             numbered.push_str(&format!("{:>6}| {}\n", index + 1, line));
         }
-        if truncated {
-            numbered.push_str("[truncated at 64 KiB]\n");
+        // The marker names the cap that actually binds. line_count
+        // is window-based, so a file can exceed 400 lines in total
+        // yet byte-cap alone.
+        let marker = match (byte_capped, line_capped) {
+            (true, true) => Some("[truncated at 64 KiB and 400 lines]\n"),
+            (true, false) => Some("[truncated at 64 KiB]\n"),
+            (false, true) => Some("[truncated at 400 lines]\n"),
+            (false, false) => None,
+        };
+        if let Some(marker) = marker {
+            numbered.push_str(marker);
         }
         Ok(ToolResult {
             text: numbered,

@@ -97,6 +97,22 @@ fn init_remote(root: &Path) -> (std::path::PathBuf, String, String) {
         })
         .collect();
     std::fs::write(work.join("bulk.txt"), bulk).expect("write bulk");
+    // CAD-57 S1 marker fixtures (root level, unique strings): each
+    // file isolates one read_file cap combination.
+    let many_lines: String = (1..=2000).map(|i| format!("cad57-many-{i:04}\n")).collect();
+    std::fs::write(work.join("many-lines.txt"), many_lines).expect("write many-lines");
+    let long_lines: String = (1..=500)
+        .map(|i| format!("cad57-long-{i:04}-{}\n", "x".repeat(385)))
+        .collect();
+    std::fs::write(work.join("long-lines.txt"), long_lines).expect("write long-lines");
+    let both_caps: String = (1..=1000)
+        .map(|i| format!("cad57-both-{i:04}-{}\n", "y".repeat(84)))
+        .collect();
+    std::fs::write(work.join("both-caps.txt"), both_caps).expect("write both-caps");
+    let exact_64k: String = (1..=8).map(|_| format!("{}\n", "z".repeat(8191))).collect();
+    std::fs::write(work.join("exact-64k.txt"), exact_64k).expect("write exact-64k");
+    let exact_400: String = (1..=400).map(|i| format!("cad57-exact-{i:04}\n")).collect();
+    std::fs::write(work.join("exact-400.txt"), exact_400).expect("write exact-400");
     let head = commit_all(&work, "head");
 
     let remote = root.join("remote.git");
@@ -170,6 +186,75 @@ async fn read_file_numbers_lines_and_reads_symlink_blob_text() {
         .read_file("src/missing.rs")
         .await
         .expect_err("missing file must error");
+}
+
+#[tokio::test]
+async fn read_file_marker_names_the_cap_that_binds() {
+    let root = tempdir("tools-marker");
+    let (tools, _base, _head) = setup_tools(&root).await;
+
+    // 2000 tiny lines, ~32 KiB: only the line cap binds.
+    let lines = tools.read_file("many-lines.txt").await.expect("many lines");
+    assert!(lines.truncated, "line-cap truncation must flag");
+    assert!(
+        lines.text.ends_with("[truncated at 400 lines]\n"),
+        "line-only marker must name the line cap"
+    );
+    assert!(
+        !lines.text.contains("[truncated at 64 KiB]"),
+        "line-only marker must not claim the byte cap"
+    );
+
+    // 1000 lines of ~100 bytes: both caps bind inside the window.
+    let both = tools.read_file("both-caps.txt").await.expect("both caps");
+    assert!(both.truncated, "both-cap truncation must flag");
+    assert!(
+        both.text.ends_with("[truncated at 64 KiB and 400 lines]\n"),
+        "both-bind marker must name both caps"
+    );
+
+    // Window semantics (#509 "within the byte cap"): 500 long lines
+    // exceed 400 lines in total, but the 64 KiB window holds only
+    // ~163 of them, so the byte cap alone binds.
+    let windowed = tools.read_file("long-lines.txt").await.expect("long lines");
+    assert!(windowed.truncated, "byte-cap truncation must flag");
+    assert!(
+        windowed.text.ends_with("[truncated at 64 KiB]\n"),
+        "window line count is under the cap: byte-only marker"
+    );
+    assert!(
+        !windowed.text.contains("400 lines"),
+        "total line count must not trigger the combined marker"
+    );
+}
+
+#[tokio::test]
+async fn read_file_exact_caps_are_not_truncated() {
+    let root = tempdir("tools-marker-exact");
+    let (tools, _base, _head) = setup_tools(&root).await;
+
+    let exact_bytes = tools
+        .read_file("exact-64k.txt")
+        .await
+        .expect("exact 64 KiB");
+    assert!(!exact_bytes.truncated, "exactly 64 KiB is not byte-capped");
+    assert!(
+        !exact_bytes.text.contains("[truncated at"),
+        "no marker at the exact byte cap"
+    );
+
+    let exact_lines = tools
+        .read_file("exact-400.txt")
+        .await
+        .expect("exact 400 lines");
+    assert!(
+        !exact_lines.truncated,
+        "exactly 400 lines is not line-capped"
+    );
+    assert!(
+        !exact_lines.text.contains("[truncated at"),
+        "no marker at the exact line cap"
+    );
 }
 
 #[tokio::test]
