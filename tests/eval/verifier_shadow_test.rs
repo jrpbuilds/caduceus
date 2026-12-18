@@ -366,7 +366,7 @@ fn mkcase(out: &mut Vec<ShadowCase>, spans: &ShadowSpans, spec: &CaseSpec) {
             proposed_severity: None,
             gate: None,
         },
-        tag: *tag,
+        tag,
         file: file.to_string(),
         func: func.to_string(),
     });
