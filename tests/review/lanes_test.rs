@@ -12,10 +12,10 @@ use caduceus::infra::config::Config;
 use caduceus::infra::error::{CaduceusError, CaduceusResult};
 use caduceus::llm::client::ChatClient;
 use caduceus::llm::types::{ChatRequest, ChatResponse, Role, ToolCall};
-use caduceus::repo::mirror::BareMirror;
-use caduceus::review::engine::lanes::{lane_for, LaneSkip, MAX_FINDINGS_PER_LANE};
 use caduceus::orchestration::classify_error;
+use caduceus::repo::mirror::BareMirror;
 use caduceus::review::engine::capture::CAPTURE_SCHEMA_VERSION;
+use caduceus::review::engine::lanes::{lane_for, LaneSkip, MAX_FINDINGS_PER_LANE};
 use caduceus::review::engine::prep::{build_prep, PrepInputs};
 use caduceus::review::engine::synth::lane_failure_records;
 use caduceus::review::engine::tools::RepoTools;
@@ -236,16 +236,6 @@ fn verifier_confirmed() -> ChatResponse {
     json_response(
         r#"{"verdict":"confirmed","confidence":95,"rationale":"Confirmed by reread.","category_agrees":true}"#,
     )
-}
-
-fn usage_response(body: &str, total_tokens: u64) -> ChatResponse {
-    let mut response = json_response(body);
-    response.usage = Some(TokenUsage {
-        prompt_tokens: Some(total_tokens),
-        completion_tokens: Some(0),
-        total_tokens: Some(total_tokens),
-    });
-    response
 }
 
 fn tool_call_response(
@@ -975,9 +965,28 @@ async fn expired_deadline_at_entry_no_publish_without_sends() {
         Err(err) => err,
     };
     assert!(
-        matches!(&err, CaduceusError::Other(msg) if msg == NO_FINDER_LANE_RAN_DEADLINE_LITERAL),
+        matches!(
+            err.source_error(),
+            CaduceusError::Other(msg) if msg == NO_FINDER_LANE_RAN_DEADLINE_LITERAL
+        ),
         "P13 carries the exact WA-3 deadline literal"
     );
+    // Order 6: the refusal carries the skip strata partial.
+    match &err {
+        CaduceusError::NoPublish { capture, .. } => {
+            let capture = capture.as_ref().expect("partial capture carried");
+            assert_eq!(
+                capture.lane_skips.len(),
+                3,
+                "every skipped lane joins the partial"
+            );
+            assert!(
+                capture.lane_failures.is_empty(),
+                "skips never echo as failures"
+            );
+        }
+        _other => panic!("expected NoPublish wrap"),
+    }
     assert_eq!(
         NO_FINDER_LANE_RAN_DEADLINE_LITERAL,
         "no finder lane ran: wall-clock deadline reached before any lane launched",
@@ -1518,11 +1527,33 @@ async fn zero_ok_lanes_return_first_lane_error() {
     let err = run_engine(&client, &prep, &h.tools, &inputs(&h.cfg))
         .await
         .expect_err("zero Ok lanes refuse publication");
+    // Order 6: the first lane error rides as the NoPublish
+    // source verbatim; Display stays the static refusal.
+    assert_eq!(
+        err.source_error().to_string(),
+        "zero-ok correctness down",
+        "first lane error propagates verbatim as the source"
+    );
     assert_eq!(
         err.to_string(),
-        "zero-ok correctness down",
-        "first lane error propagates verbatim"
+        "review did not publish",
+        "Display is the static refusal string"
     );
+    match &err {
+        CaduceusError::NoPublish { capture, .. } => {
+            let capture = capture.as_ref().expect("partial capture carried");
+            assert_eq!(
+                capture.lane_failures.len(),
+                3,
+                "all three failures echo into the partial"
+            );
+            assert_eq!(
+                capture.lane_failures[0].lane, "core/correctness",
+                "echo preserves lane order"
+            );
+        }
+        _other => panic!("expected NoPublish wrap"),
+    }
 }
 
 /// Order-4 P15: a Cancelled lane aborts the run after every
@@ -1614,6 +1645,26 @@ async fn degraded_ok_lanes_count_as_ran() {
         .await
         .expect("degraded-Ok lanes publish their findings");
     validate_review_result_v3(&result).expect("valid v3");
+    let review = result.review.expect("review present");
+    assert_eq!(
+        review.findings.len(),
+        3,
+        "every degraded-Ok lane contributes its findings"
+    );
+    assert!(
+        result
+            .meta
+            .degraded_reason
+            .as_deref()
+            .is_some_and(|note| note.contains("round budget exhausted")),
+        "degraded reasons survive the merge"
+    );
+    assert!(
+        result.meta.lane_failures.is_empty(),
+        "degraded-Ok is not a lane failure"
+    );
+}
+
 /// O6 · Ok-path capture: per-lane usage splits concatenate
 /// to the whole-run finder usage, in lane order.
 #[tokio::test]
@@ -1670,19 +1721,57 @@ async fn o6_mixed_ok_capture_splits_concatenate() {
     assert_eq!(
         review.findings.len(),
         3,
-        "every degraded-Ok lane contributes its findings"
+        "every lane finding publishes on the mixed run"
+    );
+    assert_eq!(
+        capture.capture_schema_version, CAPTURE_SCHEMA_VERSION,
+        "capture stamps the schema constant"
+    );
+    let lanes: Vec<&str> = capture
+        .finder_lane_usage_responses
+        .iter()
+        .map(|entry| entry.lane.as_str())
+        .collect();
+    assert_eq!(
+        lanes,
+        vec!["core/correctness", "core/security", "core/performance"],
+        "lane usage entries in lane order"
+    );
+    let split_totals: Vec<Option<u64>> = capture
+        .finder_lane_usage_responses
+        .iter()
+        .flat_map(|entry| {
+            entry
+                .usage_responses
+                .iter()
+                .map(|u| u.as_ref().and_then(|t| t.total_tokens))
+        })
+        .collect();
+    let whole_totals: Vec<Option<u64>> = capture
+        .finder_usage_responses
+        .iter()
+        .map(|u| u.as_ref().and_then(|t| t.total_tokens))
+        .collect();
+    assert_eq!(
+        split_totals,
+        vec![Some(100), Some(200), Some(300)],
+        "lane splits carry each lane usage"
+    );
+    assert_eq!(
+        split_totals, whole_totals,
+        "lane splits concatenate to the whole-run finder usage"
     );
     assert!(
-        result
-            .meta
-            .degraded_reason
-            .as_deref()
-            .is_some_and(|note| note.contains("round budget exhausted")),
-        "degraded reasons survive the merge"
+        capture.lane_failures.is_empty(),
+        "clean run carries an empty failure echo"
     );
     assert!(
-        result.meta.lane_failures.is_empty(),
-        "degraded-Ok is not a lane failure"
+        capture.lane_skips.is_empty(),
+        "clean run carries no skip strata"
+    );
+    assert_eq!(
+        capture.lane_failures, result.meta.lane_failures,
+        "capture echo equals the published wire records"
     );
 }
 

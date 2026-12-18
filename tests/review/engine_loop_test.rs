@@ -1836,7 +1836,7 @@ async fn past_deadline_no_publish_without_calling() {
     };
     assert!(
         matches!(
-            &err,
+            err.source_error(),
             CaduceusError::Other(msg)
                 if msg == "no finder lane ran: wall-clock deadline reached before any lane launched"
         ),

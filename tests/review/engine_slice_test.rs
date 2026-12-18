@@ -2414,7 +2414,9 @@ async fn syntax_broken_item_drops_and_valid_sibling_publishes() {
 
 /// Caduceus auto-review gen-1 follow-up: the recovery scanner is string-
 /// and nesting-aware — a valid item whose string fields
-/// carry `,`, `]`, `}`, `[` and an escaped quote decodes as
+/// carry `,`, `]`, `}`, `[`, an escaped quote, and further
+/// delimiters riding between the escaped quotes (so an
+/// escape-naive scanner also splits wrongly) decodes as
 /// ONE candidate (no spurious split into drops) beside a
 /// syntax-broken sibling.
 #[tokio::test]
@@ -2422,7 +2424,7 @@ async fn recovery_scanner_ignores_delimiters_inside_strings() {
     let root = tempdir("slice-decode-scanstrings");
     let h = harness(&root, false).await;
     let prep = prep_for(&h).await;
-    let nasty = VALID_CANDIDATE.replace("hardcoded secret", r#"a, b ] c } [ \"q\" end"#);
+    let nasty = VALID_CANDIDATE.replace("hardcoded secret", r#"a, b ] c } [ \"q ] , [\" end"#);
     let doc = format!("{{\"findings\":[{nasty},{{\"severity\":\"warning\",}}]}}");
     let client = FakeClient::laned(
         vec![],
@@ -2441,7 +2443,7 @@ async fn recovery_scanner_ignores_delimiters_inside_strings() {
         1,
         "delimiter-carrying valid item publishes as one candidate"
     );
-    assert_eq!(review.findings[0].title, r#"a, b ] c } [ "q" end"#);
+    assert_eq!(review.findings[0].title, r#"a, b ] c } [ "q ] , [" end"#);
     assert!(
         review.summary.contains("- invalid_candidate: 1"),
         "only the syntax-broken sibling counts as a decode drop"

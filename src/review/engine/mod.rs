@@ -370,8 +370,6 @@ pub async fn run_engine<C: ChatClient>(
             }
         }
     }
-        }
-    }
     if saw_cancelled {
         return Err(CaduceusError::Cancelled);
     }
@@ -401,9 +399,7 @@ pub async fn run_engine<C: ChatClient>(
     if ok_count == 0 && static_report.findings.is_empty() {
         let source = match failures.into_iter().next() {
             Some((_, first)) => first.error,
-            None => CaduceusError::Other(
-                NO_FINDER_LANE_RAN_DEADLINE_LITERAL.to_string(),
-            ),
+            None => CaduceusError::Other(NO_FINDER_LANE_RAN_DEADLINE_LITERAL.to_string()),
         };
         // Zero Ok lanes by construction: no completed-lane
         // drops or suspect totals exist to join; the strata
@@ -429,7 +425,6 @@ pub async fn run_engine<C: ChatClient>(
             capture: Some(Box::new(partial)),
             source: Box::new(source),
         });
-    }
     }
 
     // Merge Ok lanes in lane-definition order into the single

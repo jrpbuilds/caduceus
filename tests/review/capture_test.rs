@@ -9,9 +9,9 @@
 use caduceus::llm::capabilities::is_snapshot_excluded_name;
 use caduceus::llm::types::ReasoningEffort;
 use caduceus::review::engine::capture::{
-    assemble_capture, assemble_partial_capture, persist_capture, CaptureAssembly,
-    CaptureLaneSkip, CaptureLaneUsage, CapturePersist, PartialCaptureAssembly,
-    CAPTURE_DIR_NAME, CAPTURE_SCHEMA_FILE_NAME, CAPTURE_SCHEMA_VERSION,
+    assemble_capture, assemble_partial_capture, persist_capture, CaptureAssembly, CaptureLaneSkip,
+    CaptureLaneUsage, CapturePersist, PartialCaptureAssembly, CAPTURE_DIR_NAME,
+    CAPTURE_SCHEMA_FILE_NAME, CAPTURE_SCHEMA_VERSION,
 };
 use caduceus::review::engine::dedupe::{dedupe_findings, Cluster, TruncatedClusters};
 use caduceus::review::engine::finder::{CandidateCapture, CapturedDrop, FinderOutcome};
@@ -1802,6 +1802,9 @@ fn union_n_records_capped_count_everywhere() {
     assert_eq!(
         row.union_n, record.clusters[0].evidence_union_n,
         "both capture fields agree"
+    );
+}
+
 /// O6 · Ok-path lane strata: per-lane usage splits on the
 /// record concatenate to the whole-run finder usage, the
 /// lane-failure echo copies the wire records verbatim, and
