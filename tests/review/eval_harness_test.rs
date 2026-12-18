@@ -555,6 +555,13 @@ fn is_sha_like(s: &str) -> bool {
     (s.len() == 40 || s.len() == 64) && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
+/// Origin vocabulary here is the GT1 expected-finding `origin`
+/// field (spec §3.1; B1 matcher `UnknownOrigin` boundary):
+/// `real` | `synthetic-seeded`. That is a different layer from
+/// the v1 seed corpus index vocab (`real` | `synthetic` in
+/// `open_corpus` / `brand::Origin::wire`) — same words, different
+/// fields; the crosswalk is pinned literally in the B2 tests so
+/// neither helper can drift silently.
 fn provenance_origin(source_kind: &str) -> Option<&'static str> {
     match source_kind {
         "gt2-escape" | "postmerge-fix" => Some("real"),
@@ -803,8 +810,11 @@ struct AgreementReport {
     /// Cohen's kappa over joint category|severity labels.
     kappa: f64,
     /// Case ids routed to the uncertain bucket: labellers
-    /// disagree, or either side recorded low confidence (§8).
-    /// Low-confidence routing does not enter kappa/agree.
+    /// disagree, either side recorded low confidence (§8), or
+    /// the case is unpaired (labelled by only one labeller — a
+    /// missing pair is never agreement). Low-confidence and
+    /// unpaired routing do not enter kappa/agree, which are
+    /// computed over complete pairs only.
     uncertain: Vec<String>,
 }
 
@@ -839,6 +849,14 @@ fn agreement_report(
         if !same || low_a.contains(&ra.case_id) || low_b.contains(&ra.case_id) {
             uncertain.push(ra.case_id.clone());
         }
+    }
+    // Unpaired labels (present for exactly one labeller) route
+    // uncertain: without this, stage_b_states would emit
+    // Adjudicated for a case with no complete pair.
+    let ids_a: BTreeSet<&str> = a.iter().map(|r| r.case_id.as_str()).collect();
+    let ids_b: BTreeSet<&str> = b.iter().map(|r| r.case_id.as_str()).collect();
+    for id in ids_a.symmetric_difference(&ids_b) {
+        uncertain.push((*id).to_string());
     }
     uncertain.sort();
     let kappa = if total == 0 {
@@ -925,6 +943,20 @@ fn gt1_mini_case(
 
 #[test]
 fn gt1_b2_provenance_v2_validates_and_agrees() {
+    // Literal vocabulary pins (gen-1 #675): GT1 expected-finding
+    // origin is `real` | `synthetic-seeded` (B1 matcher vocab),
+    // NOT the v1 seed index vocab `real` | `synthetic`.
+    assert_eq!(provenance_origin("gt2-escape"), Some("real"));
+    assert_eq!(provenance_origin("postmerge-fix"), Some("real"));
+    assert_eq!(
+        provenance_origin("synthetic-seeded"),
+        Some("synthetic-seeded")
+    );
+    assert_eq!(
+        provenance_origin("synthetic"),
+        None,
+        "v1 seed vocab is not a GT1 source_kind"
+    );
     for kind in ["gt2-escape", "postmerge-fix", "synthetic-seeded"] {
         let (meta, expected) = gt1_mini_case("case-gt1-x", kind, "blocking", "correctness");
         assert!(validate_case_v2(&meta, &expected).is_ok(), "{kind}");
@@ -1147,6 +1179,40 @@ fn gt1_b2_stage_b_agreement_kappa_and_gate_routing() {
     assert_eq!((identical.total, identical.agree), (4, 4));
     assert!((identical.kappa - 1.0).abs() < 1e-9);
     assert!(identical.uncertain.is_empty());
+}
+
+#[test]
+fn gt1_b2_stage_b_unpaired_labels_route_uncertain() {
+    // Gen-1 #675: a case labelled by only one labeller must
+    // never read as agreement (stage_b_states would otherwise
+    // emit Adjudicated for a case with no complete pair).
+    let row = |id: &str| LabelRow {
+        case_id: id.to_string(),
+        category: "correctness".to_string(),
+        severity: "blocking".to_string(),
+    };
+    let a = vec![row("c1"), row("c2")]; // c1 A-only
+    let b = vec![row("c2"), row("c3")]; // c3 B-only
+    let report = agreement_report(&a, &b, &BTreeSet::new(), &BTreeSet::new());
+    assert_eq!(
+        (report.total, report.agree),
+        (1, 1),
+        "kappa over the one pair"
+    );
+    assert_eq!(
+        report.uncertain,
+        vec!["c1".to_string(), "c3".to_string()],
+        "both unpaired directions route uncertain"
+    );
+    let ids: Vec<String> = ["c1", "c2", "c3"].iter().map(|s| s.to_string()).collect();
+    assert_eq!(
+        stage_b_states(&report, &ids),
+        vec![
+            LabelState::Uncertain,
+            LabelState::Adjudicated,
+            LabelState::Uncertain,
+        ]
+    );
 }
 
 // ---------------------------------------------------------------- capture value
