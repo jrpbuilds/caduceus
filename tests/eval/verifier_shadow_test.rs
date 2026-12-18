@@ -16,16 +16,23 @@
 //! Optional env: CADUCEUS_SHADOW_MODEL_A / _B (defaults:
 //! deepseek-v4.1-flash-1214-uncensored / claude-haiku-5.5),
 //! CADUCEUS_SHADOW_OUT (report path).
+//! Set CADUCEUS_SHADOW_CORPUS=1 to replay the #570 seed corpus
+//! (tests/eval/fixtures/seed-corpus) instead of the authored
+//! cases: one cluster per gold finding over the corpus prep
+//! payloads, with claim title/body templated deterministically
+//! from the gold location + cited diff line (the corpus carries
+//! no finding prose). Span reads against synthetic paths fail
+//! and degrade to no span fence (recorded per record).
 
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
 use caduceus::infra::config::{Config, LlmConfig};
 use caduceus::llm::ReqwestChatClient;
 use caduceus::repo::mirror::BareMirror;
-use caduceus::review::engine::prep::{build_prep, PrepInputs};
+use caduceus::review::engine::prep::{build_prep, PrepBundle, PrepInputs};
 use caduceus::review::engine::tools::RepoTools;
 use caduceus::review::engine::verifier::{verify_cluster, VerifierInputs};
 use caduceus::review::gate::VerifierHalf;
@@ -311,6 +318,8 @@ struct ShadowCase {
     tag: &'static str,
     file: String,
     func: String,
+    /// Per-case prep override (corpus mode); None = shared prep.
+    prep: Option<PrepBundle>,
 }
 
 struct CaseSpec<'a> {
@@ -368,6 +377,7 @@ fn mkcase(out: &mut Vec<ShadowCase>, spans: &ShadowSpans, spec: &CaseSpec) {
         tag,
         file: file.to_string(),
         func: func.to_string(),
+        prep: None,
     });
 }
 
@@ -592,9 +602,7 @@ fn env_or(key: &str, default: &str) -> String {
         .unwrap_or_else(|| default.to_string())
 }
 
-#[tokio::test]
-#[ignore = "live shadow replay: set CADUCEUS_SHADOW_LIVE=1 plus gateway env"]
-async fn verifier_shadow_replay_live() {
+fn live_shadow_client() -> (ReqwestChatClient, String, String) {
     assert_eq!(
         std::env::var("CADUCEUS_SHADOW_LIVE").as_deref(),
         Ok("1"),
@@ -616,7 +624,211 @@ async fn verifier_shadow_replay_live() {
         api_key: Some(api_key),
     };
     let client = ReqwestChatClient::new(&llm, Duration::from_secs(180)).expect("live client");
+    (client, model_a, model_b)
+}
 
+fn shadow_inputs(cfg: &Config) -> VerifierInputs<'_> {
+    VerifierInputs {
+        voice_cfg: cfg,
+        // Mirror production (per_review.rs): the API key is the redaction
+        // secret, so it never leaks into egress even if a span contained it.
+        secret: std::env::var("CADUCEUS_LLM_API_KEY")
+            .ok()
+            .filter(|s| !s.is_empty()),
+        cancel: None,
+        deadline: None,
+        token_cap: 0,
+        stage_before: 0,
+    }
+}
+
+fn corpus_root() -> PathBuf {
+    // Env override lets the live run execute from a copied corpus
+    // tree on another host (the binary otherwise reads the
+    // compile-time manifest path, as the pin test does).
+    if let Ok(dir) = std::env::var("CADUCEUS_SHADOW_CORPUS_DIR") {
+        if !dir.is_empty() {
+            return PathBuf::from(dir);
+        }
+    }
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/eval/fixtures/seed-corpus")
+}
+
+fn corpus_category(s: &str) -> Category {
+    match s {
+        "correctness" => Category::Correctness,
+        "security" => Category::Security,
+        "performance" => Category::Performance,
+        "api_compat" => Category::ApiCompat,
+        "tests" => Category::Tests,
+        "docs" => Category::Docs,
+        "style" => Category::Style,
+        _ => Category::Other,
+    }
+}
+
+fn corpus_severity(s: &str) -> Severity {
+    match s {
+        "blocking" => Severity::Blocking,
+        "warning" => Severity::Warning,
+        _ => Severity::Suggestion,
+    }
+}
+
+/// Build one ShadowCase per gold finding in the #570 seed corpus.
+/// The corpus carries no finding prose (locations/categories only),
+/// so claim title/body are templated deterministically from the
+/// gold location and its cited diff line; the prep is the corpus
+/// payload itself. Cases with expected_no_findings yield none.
+fn build_corpus_cases() -> Vec<ShadowCase> {
+    let root = corpus_root();
+    let read = |rel: &str| -> serde_json::Value {
+        let raw = std::fs::read_to_string(root.join(rel)).expect("corpus fixture readable");
+        serde_json::from_str(&raw).expect("corpus fixture parses")
+    };
+    let index = read("cases.json").as_array().expect("cases array").clone();
+    let mut out = Vec::new();
+    for entry in &index {
+        let id = entry["case_id"].as_str().expect("case_id");
+        let prep_val = read(&format!("cases/{id}/prep.json"));
+        let bundle: PrepBundle =
+            serde_json::from_value(prep_val.clone()).expect("corpus prep loads");
+        let expected = read(&format!("cases/{id}/expected.json"));
+        let findings = expected["findings"].as_array().expect("findings");
+        for (idx, f) in findings.iter().enumerate() {
+            let path = f["path"].as_str().expect("finding path");
+            let line = f["line"].as_u64().expect("finding line") as u32;
+            let file = prep_val["changed_files"]
+                .as_array()
+                .expect("changed_files")
+                .iter()
+                .find(|c| c["path"].as_str() == Some(path))
+                .expect("finding path in prep");
+            let line_text = file["added_lines"]
+                .as_array()
+                .expect("added_lines")
+                .iter()
+                .find(|a| a["line"].as_u64() == Some(u64::from(line)))
+                .expect("finding line is an added line")["text"]
+                .as_str()
+                .expect("added line text")
+                .to_string();
+            let category_s = f["category"].as_str().expect("finding category");
+            let severity_s = f["severity"].as_str().expect("finding severity");
+            let symbol = f["symbol"].as_str().map(str::to_string);
+            let sym_part = symbol
+                .as_ref()
+                .map(|s| format!(" ({s})"))
+                .unwrap_or_default();
+            let rep = FindingV3 {
+                id: format!("{id}#{idx}"),
+                severity: corpus_severity(severity_s),
+                category: corpus_category(category_s),
+                confidence: 85,
+                title: format!("{category_s} defect at {path}:{line}"),
+                body: format!(
+                    "The diff introduces a {category_s} issue at {path}:{line}{sym_part}: `{line_text}` Filed as {severity_s}."
+                ),
+                path: Some(path.to_string()),
+                line: Some(line),
+                line_end: Some(line),
+                symbol: symbol.clone(),
+                evidence: vec![Evidence {
+                    path: path.to_string(),
+                    line_start: line,
+                    line_end: line,
+                    snippet: line_text,
+                }],
+                repro: None,
+                remediation: None,
+                source_finder: "seed-corpus".to_string(),
+                verifier: None,
+                legacy: f["legacy"].as_bool().unwrap_or(false),
+                finder_confidence: Some(80),
+                proposed_severity: None,
+                gate: None,
+            };
+            out.push(ShadowCase {
+                func: symbol.unwrap_or_default(),
+                rep,
+                tag: "corpus",
+                file: path.to_string(),
+                prep: Some(bundle.clone()),
+            });
+        }
+    }
+    out
+}
+
+#[test]
+fn corpus_cases_build_from_seed_corpus() {
+    let cases = build_corpus_cases();
+    let root = corpus_root();
+    let index: Vec<serde_json::Value> = serde_json::from_str(
+        &std::fs::read_to_string(root.join("cases.json")).expect("cases.json readable"),
+    )
+    .expect("cases parse");
+    let mut gold = 0usize;
+    for entry in &index {
+        let id = entry["case_id"].as_str().expect("case_id");
+        let expected: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(root.join(format!("cases/{id}/expected.json")))
+                .expect("expected readable"),
+        )
+        .expect("expected parses");
+        gold += expected["findings"].as_array().expect("findings").len();
+    }
+    assert_eq!(cases.len(), gold, "one shadow case per gold finding");
+    for c in &cases {
+        assert_eq!(c.tag, "corpus");
+        assert!(c.prep.is_some(), "corpus case carries its prep payload");
+        assert!(c.rep.line.is_some());
+    }
+}
+
+/// Corpus-mode setup: dummy one-commit repo for RepoTools (span
+/// reads against synthetic paths fail and degrade to no span
+/// fence, recorded via span_read) plus the corpus cases.
+async fn corpus_setup() -> (Vec<ShadowCase>, PrepBundle, RepoTools, Config) {
+    let root = tempdir("verifier-shadow-corpus");
+    let work = root.join("work");
+    std::fs::create_dir_all(work.join("src")).expect("mkdir src");
+    run_command(
+        Command::new("git")
+            .current_dir(&work)
+            .args(["init", "-q", "-b", "main"]),
+    );
+    std::fs::write(work.join("src/lib.rs"), "// corpus replay dummy head\n").expect("write");
+    let head = commit_all(&work, "base");
+    let remote = root.join("remote.git");
+    run_command(Command::new("git").args([
+        "clone",
+        "--bare",
+        "-q",
+        &work.to_string_lossy(),
+        &remote.to_string_lossy(),
+    ]));
+    let mut cfg = Config::test_defaults(&root);
+    cfg.repo_storage_root = root.join("repos");
+    cfg.git_timeout_seconds = 30;
+    let runner = GitRunner::new(&cfg);
+    let remote_url = format!("file://{}", remote.display());
+    let mirror = BareMirror::ensure(&runner, &cfg, "o", "r", &remote_url, "main")
+        .await
+        .expect("ensure mirror");
+    mirror.fetch_sha(&runner, &head).await.expect("fetch head");
+    let tools = RepoTools::new(mirror.clone(), runner.clone(), &head, &head)
+        .await
+        .expect("tools");
+    let cases = build_corpus_cases();
+    let shared_prep = cases
+        .first()
+        .and_then(|c| c.prep.clone())
+        .expect("corpus has at least one prep");
+    (cases, shared_prep, tools, cfg)
+}
+
+async fn authored_setup() -> (Vec<ShadowCase>, PrepBundle, RepoTools, Config) {
     let root = tempdir("verifier-shadow");
     let work = root.join("work");
     std::fs::create_dir_all(work.join("src")).expect("mkdir src");
@@ -682,26 +894,37 @@ async fn verifier_shadow_replay_live() {
     )
     .await
     .expect("prep");
-    let inputs = VerifierInputs {
-        voice_cfg: &cfg,
-        // Mirror production (per_review.rs): the API key is the redaction
-        // secret, so it never leaks into egress even if a span contained it.
-        secret: std::env::var("CADUCEUS_LLM_API_KEY")
-            .ok()
-            .filter(|s| !s.is_empty()),
-        cancel: None,
-        deadline: None,
-        token_cap: 0,
-        stage_before: 0,
-    };
 
     let cases = build_cases(&spans);
+    (cases, prep, tools, cfg)
+}
+
+#[tokio::test]
+#[ignore = "live shadow replay: set CADUCEUS_SHADOW_LIVE=1 plus gateway env"]
+async fn verifier_shadow_replay_live() {
+    let (client, model_a, model_b) = live_shadow_client();
+
+    let corpus_mode = std::env::var("CADUCEUS_SHADOW_CORPUS").as_deref() == Ok("1");
+    let (cases, prep, tools, cfg) = if corpus_mode {
+        corpus_setup().await
+    } else {
+        authored_setup().await
+    };
+    let inputs = shadow_inputs(&cfg);
     let models: [(&str, &str); 2] = [("a", &model_a), ("b", &model_b)];
     let mut records: Vec<serde_json::Value> = Vec::new();
     for case in &cases {
         for (label, model) in models {
             let started = Instant::now();
-            let rec = match verify_cluster(&client, model, &case.rep, &prep, &tools, &inputs).await
+            let rec = match verify_cluster(
+                &client,
+                model,
+                &case.rep,
+                case.prep.as_ref().unwrap_or(&prep),
+                &tools,
+                &inputs,
+            )
+            .await
             {
                 Ok(row) => {
                     let (mut prompt_tok, mut completion_tok) = (0u64, 0u64);
@@ -740,6 +963,7 @@ async fn verifier_shadow_replay_live() {
                         "prompt_tokens": prompt_tok,
                         "completion_tokens": completion_tok,
                         "ms": started.elapsed().as_millis() as u64,
+                        "span_read": format!("{:?}", row.span_read),
                         "terminal_error": null,
                     })
                 }
@@ -759,6 +983,7 @@ async fn verifier_shadow_replay_live() {
                     "prompt_tokens": 0,
                     "completion_tokens": 0,
                     "ms": started.elapsed().as_millis() as u64,
+                    "span_read": null,
                     "terminal_error": e.to_string(),
                 }),
             };
