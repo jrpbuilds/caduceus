@@ -1023,6 +1023,27 @@ fn matcher_mixed_real_and_synthetic_headline_denominator() {
 }
 
 #[test]
+fn matcher_verdict_row_synthetic_origin_never_expected_fail() {
+    // Gen-1 warning on #647: verdict_row's origin exclusion must
+    // be pinned directly — removing `e.origin == "real"` from its
+    // predicate must turn this red.
+    let mut synth = expected("security", "src/a.rs", 10); // blocking
+    synth.origin = "synthetic-seeded";
+    synth.source_kind = "synthetic-seeded";
+    assert_eq!(
+        verdict_row(std::slice::from_ref(&synth), &[]),
+        (false, false),
+        "synthetic blocking gold never reads as expected-fail"
+    );
+    let real = expected("security", "src/b.rs", 10); // blocking, real origin
+    assert_eq!(
+        verdict_row(&[synth, real], &[]),
+        (true, false),
+        "real blocking gold still reads as expected-fail"
+    );
+}
+
+#[test]
 fn matcher_origin_provenance_agreement_refusals() {
     // GT1 B1 freeze-time agreement at the checked boundary:
     // origin and provenance source_kind must agree on synthetic.
