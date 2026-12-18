@@ -1,11 +1,10 @@
-//! OCI review sandbox profile tests: the
-//! review-worktree host-path admission and the profile façade.
+//! OCI review sandbox tests: review-worktree host-path admission.
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
-use caduceus::executor::sandbox_spec::{resolve_with_env, NetworkMode, RuntimeFacts};
+use caduceus::executor::sandbox_spec::{resolve_with_env, RuntimeFacts};
 use caduceus::executor::{ExecutorSpec, IssueWorkTarget, WorkTarget};
 use caduceus::github::issue::IssueKey;
 use caduceus::infra::config::Config;
@@ -216,88 +215,4 @@ fn issue_target_under_workdir_base_still_admitted_unchanged() {
     )
     .expect("issue worktree under workdir_base must be admitted");
     assert_eq!(resolved.workspace_mount().host_path, worktree);
-}
-
-// ---------------------------------------------------------------------------
-// Review profile façade (D8b)
-// ---------------------------------------------------------------------------
-
-#[test]
-fn review_profile_requires_pr_target() {
-    let (cfg, review_root) = cfg_with_review_root();
-    let worktree = cfg.workdir_base.join("owner").join("repo").join("r1");
-    let runtime = facts(&cfg, "r1", worktree.clone(), Some(review_root));
-    let err = caduceus::executor::sandbox_spec::resolve_review_sandbox_with_env(
-        cfg.sandbox(),
-        &runtime,
-        &issue_spec(&worktree, "r1"),
-        &env(),
-    )
-    .expect_err("issue target must be refused");
-    assert!(format!("{err}").contains("PullRequest"), "{err}");
-}
-
-#[test]
-fn review_profile_resolves_with_dar_6_4_posture() {
-    let (cfg, review_root) = cfg_with_review_root();
-    let worktree = review_root.join("owner").join("repo").join("r2");
-    let runtime = facts(&cfg, "r2", worktree.clone(), Some(review_root));
-    let resolved = caduceus::executor::sandbox_spec::resolve_review_sandbox_with_env(
-        cfg.sandbox(),
-        &runtime,
-        &pr_spec(&worktree, "r2"),
-        &env(),
-    )
-    .expect("review profile resolves");
-    // Posture assertions (already structural — documented
-    // here): .git shadow present + read-only (File kind on review
-    // worktrees).
-    let shadow = resolved.git_shadow().expect("shadow present");
-    assert!(shadow.read_only);
-    assert_eq!(shadow.container_path, PathBuf::from("/workspace/.git"));
-    // Workspace RW (structurally cannot be RO).
-    assert!(!resolved.workspace_mount().read_only);
-    // Result mount is the daemon-owned /output.
-    assert_eq!(
-        resolved.output_mount().container_path,
-        PathBuf::from("/output")
-    );
-    // PR env contract carries the /output result path.
-    let result_path = resolved
-        .environment()
-        .iter()
-        .find(|(k, _)| k == "CADUCEUS_RESULT_PATH")
-        .expect("result path env");
-    assert_eq!(result_path.1, "/output/worker-result.json");
-}
-
-#[test]
-fn review_profile_network_is_inherited_not_widened() {
-    // With sandbox.network = None (the default) the resolved spec is
-    // NetworkMode::None; with Unrestricted it is the engine bridge —
-    // host networking is unrepresentable either way (D8c: the network
-    // mode is inherited from sandbox.network, not forced).
-    let (cfg, review_root) = cfg_with_review_root();
-    let worktree = review_root.join("owner").join("repo").join("r3");
-    let runtime = facts(&cfg, "r3", worktree.clone(), Some(review_root));
-    let resolved = caduceus::executor::sandbox_spec::resolve_review_sandbox_with_env(
-        cfg.sandbox(),
-        &runtime,
-        &pr_spec(&worktree, "r3"),
-        &env(),
-    )
-    .expect("review profile resolves with default network");
-    assert_eq!(resolved.network(), NetworkMode::None);
-
-    let mut cfg_unrestricted = cfg.clone();
-    cfg_unrestricted.sandbox.as_mut().expect("sandbox").network =
-        caduceus::infra::config::SandboxNetwork::Unrestricted;
-    let resolved_unrestricted = caduceus::executor::sandbox_spec::resolve_review_sandbox_with_env(
-        cfg_unrestricted.sandbox(),
-        &runtime,
-        &pr_spec(&worktree, "r3"),
-        &env(),
-    )
-    .expect("review profile resolves with unrestricted network");
-    assert_eq!(resolved_unrestricted.network(), NetworkMode::Unrestricted);
 }

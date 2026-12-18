@@ -120,13 +120,10 @@ pub(crate) enum LaneResult {
 /// full cause for reap classification (Cancelled aborts;
 /// the first failure in lane order is the zero-Ok return);
 /// the reap maps this onto the scrubbed wire record
-/// (`synth::lane_failure_records`). `model_used` is
-/// carried for that mapping (the capture join reads it).
-#[allow(dead_code)]
+/// (`synth::lane_failure_records`).
 pub(crate) struct LaneFailure {
     pub error: CaduceusError,
     pub usage_responses: Vec<Option<crate::review::TokenUsage>>,
-    pub model_used: String,
     pub tool_calls: u32,
 }
 
@@ -134,13 +131,11 @@ impl LaneFailure {
     fn new(
         error: CaduceusError,
         usage_responses: Vec<Option<crate::review::TokenUsage>>,
-        model_used: String,
         tool_calls: u32,
     ) -> Self {
         Self {
             error,
             usage_responses,
-            model_used,
             tool_calls,
         }
     }
@@ -150,11 +145,10 @@ impl LaneFailure {
     /// formatted (payloads can embed request fragments).
     /// A panicking lane's loop-local usage is unwound with
     /// it, so the carry is empty by construction.
-    fn panic(model_used: String) -> Self {
+    fn panic() -> Self {
         Self::new(
             CaduceusError::Other("finder lane panicked".to_string()),
             Vec::new(),
-            model_used,
             0,
         )
     }
@@ -221,12 +215,7 @@ pub async fn run_engine<C: ChatClient>(
                 match std::panic::AssertUnwindSafe(async move {
                     let failed = |error: CaduceusError| LaneOutcome {
                         lane,
-                        result: LaneResult::Failed(LaneFailure::new(
-                            error,
-                            Vec::new(),
-                            inputs.model.clone(),
-                            0,
-                        )),
+                        result: LaneResult::Failed(LaneFailure::new(error, Vec::new(), 0)),
                     };
                     if inputs
                         .cancel
@@ -312,7 +301,7 @@ pub async fn run_engine<C: ChatClient>(
                     Ok(outcome) => outcome,
                     Err(_payload) => LaneOutcome {
                         lane,
-                        result: LaneResult::Failed(LaneFailure::panic(inputs.model.clone())),
+                        result: LaneResult::Failed(LaneFailure::panic()),
                     },
                 }
             }
