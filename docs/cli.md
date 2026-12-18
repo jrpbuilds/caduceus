@@ -25,6 +25,8 @@ caduceus review reprocess <owner/repo> <pr> [--dry-run] [--json]
 caduceus review remove <owner/repo> <pr> [--dry-run] [--force] [--json]
 caduceus migrate-state --from <path> [--dry-run]
 caduceus migrate-state --to-sqlite [--dry-run]
+caduceus migrate-state --rebuild-incremental-vacuum [--dry-run]
+caduceus migrate-state --full-vacuum [--dry-run]
 caduceus setup [--dry-run]
 ```
 
@@ -285,7 +287,34 @@ alongside the SQLite store; rollback is config-side. Review tables that already
 contain rows are skipped so a later re-run cannot overwrite newer SQLite data
 from leftover JSON backups. `review-claims/` stays on disk for both backends.
 
-`--from` and `--to-sqlite` are mutually exclusive; one is required.
+`--from` and `--to-sqlite` are mutually exclusive;
+`--rebuild-incremental-vacuum` and `--full-vacuum` conflict with both
+(and with each other). Exactly one migrate-state mode is required.
+
+## migrate-state --rebuild-incremental-vacuum [--dry-run]
+
+Retrofit `auto_vacuum=INCREMENTAL` onto an existing SQLite store via a
+verified `VACUUM INTO` rebuild: every user table's row count and a
+`quick_check` are compared before and after the swap, the prior
+database is preserved as `state.db.backup-<ts>.pre-vacuum` (the backup
+class retention never prunes), and a failed install — including the
+post-install verification — restores it. Afterwards the tick's
+incremental vacuum (step 3.5i) returns pages freed by retention
+deletions to the operating system instead of leaving them on the
+freelist. Refuses to run while a tick holds either the scheduler
+leadership lock or `daemon.lock`. `--dry-run` reports the current
+`auto_vacuum` mode without changing anything. A store that already
+uses `INCREMENTAL` is reported as current.
+
+## migrate-state --full-vacuum [--dry-run]
+
+Run a full in-place `VACUUM` (plus `PRAGMA optimize`) now, reclaiming
+the entire freelist immediately on any `auto_vacuum` mode. Same lock
+requirements as `--rebuild-incremental-vacuum`; reports database size
+and freelist pages before and after. `--dry-run` reports the current
+sizes without vacuuming. For steady-state operation prefer the
+incremental retrofit above and let the tick rhythm reclaim pages
+gradually.
 
 ## setup [--dry-run]
 

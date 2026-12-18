@@ -19,6 +19,7 @@
 use std::path::Path;
 
 use rusqlite::{params, Connection, Transaction};
+use serde::{Deserialize, Serialize};
 
 use crate::infra::error::{store_version_guidance, CaduceusError, CaduceusResult};
 
@@ -776,4 +777,132 @@ pub fn checkpoint_wal(state_dir: &Path) -> CaduceusResult<()> {
         })?;
     let _ = busy;
     Ok(())
+}
+
+/// Operator-facing name for a `PRAGMA auto_vacuum` value.
+pub fn auto_vacuum_mode_name(mode: i64) -> &'static str {
+    match mode {
+        1 => "full",
+        2 => "incremental",
+        _ => "none",
+    }
+}
+
+/// Size and integrity snapshot of the SQLite store in a state
+/// directory, as reported by `caduceus doctor` and consumed by
+/// the vacuum paths to prove their effect. A missing database
+/// reports `present: false` with zeroed sizes rather than
+/// creating an empty store as a side effect.
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+pub struct SqliteStoreReport {
+    /// Whether `state.db` exists at all.
+    pub present: bool,
+    /// Main database file size in bytes.
+    pub db_bytes: u64,
+    /// WAL sidecar size in bytes (0 when absent).
+    pub wal_bytes: u64,
+    /// Pages on the freelist: freed by deletes but not yet
+    /// returned to the operating system.
+    pub freelist_pages: u64,
+    /// Total pages in the database file.
+    pub page_count: u64,
+    /// `auto_vacuum` mode name: `none`, `full`, or `incremental`.
+    pub auto_vacuum_mode: String,
+    /// Whether `PRAGMA quick_check` returned exactly `ok`.
+    pub quick_check_ok: bool,
+}
+
+/// Snapshot the store in `state_dir` without mutating rows. The
+/// database is opened through the normal path, which validates
+/// the schema version and applies idempotent schema additions.
+pub fn store_report(state_dir: &Path) -> CaduceusResult<SqliteStoreReport> {
+    let db_path = state_dir.join(DB_FILENAME);
+    if !db_path.exists() {
+        return Ok(SqliteStoreReport {
+            auto_vacuum_mode: auto_vacuum_mode_name(0).to_string(),
+            quick_check_ok: true,
+            ..Default::default()
+        });
+    }
+    let conn = open_in(state_dir)?;
+    let pragma_i64 = |sql: &str| -> CaduceusResult<i64> {
+        conn.query_row(sql, [], |row| row.get(0))
+            .map_err(|e| CaduceusError::StateCorrupt {
+                path: db_path.clone(),
+                message: format!("cannot read {sql}: {e}"),
+            })
+    };
+    let freelist_pages = pragma_i64("PRAGMA freelist_count")?;
+    let page_count = pragma_i64("PRAGMA page_count")?;
+    let auto_vacuum = pragma_i64("PRAGMA auto_vacuum")?;
+
+    let quick_check_rows: Vec<String> = {
+        let mut stmt =
+            conn.prepare("PRAGMA quick_check")
+                .map_err(|e| CaduceusError::StateCorrupt {
+                    path: db_path.clone(),
+                    message: format!("cannot prepare quick_check: {e}"),
+                })?;
+        let rows = stmt
+            .query_map([], |row| row.get::<_, String>(0))
+            .map_err(|e| CaduceusError::StateCorrupt {
+                path: db_path.clone(),
+                message: format!("quick_check failed: {e}"),
+            })?;
+        let mut collected = Vec::new();
+        for row in rows {
+            collected.push(row.map_err(|e| CaduceusError::StateCorrupt {
+                path: db_path.clone(),
+                message: format!("quick_check failed: {e}"),
+            })?);
+        }
+        collected
+    };
+
+    let db_bytes = std::fs::metadata(&db_path).map_or(0, |m| m.len());
+    let wal_bytes =
+        std::fs::metadata(state_dir.join(format!("{DB_FILENAME}-wal"))).map_or(0, |m| m.len());
+
+    Ok(SqliteStoreReport {
+        present: true,
+        db_bytes,
+        wal_bytes,
+        freelist_pages: u64::try_from(freelist_pages).unwrap_or(0),
+        page_count: u64::try_from(page_count).unwrap_or(0),
+        auto_vacuum_mode: auto_vacuum_mode_name(auto_vacuum).to_string(),
+        quick_check_ok: quick_check_rows.len() == 1 && quick_check_rows[0] == "ok",
+    })
+}
+
+/// Return up to 1024 freed pages to the operating system and
+/// refresh planner statistics (`PRAGMA optimize`). Returns the
+/// number of freelist pages released. On stores whose
+/// `auto_vacuum` mode is not `INCREMENTAL` the vacuum pragma is
+/// a silent no-op and this returns 0; retrofitting a store is
+/// an operator action (`migrate-state
+/// --rebuild-incremental-vacuum`).
+pub fn incremental_vacuum(state_dir: &Path) -> CaduceusResult<u64> {
+    let db_path = state_dir.join(DB_FILENAME);
+    if !db_path.exists() {
+        return Ok(0);
+    }
+    let conn = open_in(state_dir)?;
+    let before: i64 = conn
+        .query_row("PRAGMA freelist_count", [], |row| row.get(0))
+        .map_err(|e| CaduceusError::StateCorrupt {
+            path: db_path.clone(),
+            message: format!("cannot read freelist_count: {e}"),
+        })?;
+    conn.execute_batch("PRAGMA incremental_vacuum(1024); PRAGMA optimize;")
+        .map_err(|e| CaduceusError::StateCorrupt {
+            path: db_path.clone(),
+            message: format!("incremental_vacuum failed: {e}"),
+        })?;
+    let after: i64 = conn
+        .query_row("PRAGMA freelist_count", [], |row| row.get(0))
+        .map_err(|e| CaduceusError::StateCorrupt {
+            path: db_path.clone(),
+            message: format!("cannot read freelist_count: {e}"),
+        })?;
+    Ok(u64::try_from(before.saturating_sub(after)).unwrap_or(0))
 }

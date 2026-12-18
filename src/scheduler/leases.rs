@@ -323,8 +323,13 @@ impl LeaseStore {
     /// unexpired rows never satisfy the predicate; `held`
     /// expired, `released`, and vestigial `expired` rows all
     /// age out under the same rule. Freed pages return to the
-    /// freelist — steady-state growth stops, but an already
-    /// bloated file shrinks only via an operator `VACUUM`.
+    /// freelist — steady-state growth stops. The tick's
+    /// incremental vacuum (step 3.5i) hands freed pages back to
+    /// the OS on stores retrofitted with
+    /// `auto_vacuum=INCREMENTAL` (`migrate-state
+    /// --rebuild-incremental-vacuum`); an operator
+    /// `migrate-state --full-vacuum` reclaims the whole file
+    /// immediately on any store.
     pub fn gc_expired(&mut self, now: i64, grace: Duration) -> CaduceusResult<u64> {
         const BATCH_LIMIT: i64 = 1000;
         let grace_secs = i64::try_from(grace.as_secs()).unwrap_or(i64::MAX);

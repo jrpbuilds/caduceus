@@ -877,6 +877,32 @@ pub async fn tick_inner(
         ),
     }
 
+    // 3.5i. Return freed pages to the OS on INCREMENTAL stores
+    //      (retention deletions above and in earlier ticks leave
+    //      them on the freelist) and refresh planner statistics.
+    //      Runs under a freshly acquired DaemonLock like 3.4/3.5:
+    //      vacuuming while another process holds the lock is
+    //      skipped, never contended. On stores without
+    //      auto_vacuum=INCREMENTAL the pragma is a no-op.
+    //      Best-effort like its siblings.
+    if use_sqlite {
+        match DaemonLock::try_acquire(&state_dir) {
+            Ok(Some(_vacuum_lock)) => match crate::state::store::incremental_vacuum(&state_dir) {
+                Ok(0) => {}
+                Ok(freed) => info!(freed, "incremental vacuum completed"),
+                Err(err) => tracing::warn!(
+                    error = %err,
+                    "incremental vacuum failed; continuing tick"
+                ),
+            },
+            Ok(None) => {}
+            Err(err) => tracing::warn!(
+                error = %err,
+                "incremental vacuum lock failed; continuing tick"
+            ),
+        }
+    }
+
     // 3.6. Open the SQLite state store for circuit breaker access.
     // Wrapped in a Mutex so the PR-surface helpers (Send-bound across
     // `.await`) and the later dispatch probes share one connection

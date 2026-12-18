@@ -3,7 +3,9 @@
 use std::fs;
 use std::path::PathBuf;
 
-use caduceus::store::{checkpoint_wal, open, open_in, DB_FILENAME, SCHEMA_VERSION};
+use caduceus::store::{
+    checkpoint_wal, incremental_vacuum, open, open_in, store_report, DB_FILENAME, SCHEMA_VERSION,
+};
 use rusqlite::{params, Connection};
 
 fn db_path() -> PathBuf {
@@ -525,5 +527,134 @@ fn checkpoint_wal_busy_reader_is_ok() {
         .expect("count rows");
     assert_eq!(count, 1, "rows preserved across busy checkpoints");
     writer.close().expect("close writer");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+fn churned_state_dir(incremental: bool) -> PathBuf {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(1000);
+    let n = COUNTER.fetch_add(1, Ordering::SeqCst);
+    let dir = std::env::temp_dir().join(format!("sqlite-vacuum-test-{}-{}", std::process::id(), n));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+
+    let db = dir.join(DB_FILENAME);
+    {
+        // `auto_vacuum` is a file-format choice that must be set
+        // before any table exists; mirror the migrate-state
+        // rebuild recipe (pragma on an empty file, then schema).
+        let raw = Connection::open(&db).expect("open raw db");
+        if incremental {
+            raw.execute_batch("PRAGMA auto_vacuum=INCREMENTAL;")
+                .expect("set auto_vacuum");
+        }
+        raw.execute_batch("PRAGMA journal_mode=WAL;")
+            .expect("enable WAL");
+    }
+
+    let conn = open_in(&dir).expect("open store");
+    conn.execute_batch("CREATE TABLE vacuum_probe (data TEXT NOT NULL);")
+        .expect("create probe table");
+    let payload = "x".repeat(8192);
+    for _ in 0..300 {
+        conn.execute(
+            "INSERT INTO vacuum_probe (data) VALUES (?1)",
+            params![payload],
+        )
+        .expect("insert probe row");
+    }
+    drop(conn);
+    checkpoint_wal(&dir).expect("checkpoint after inserts");
+
+    // Delete the tail rows so the freed pages sit at the end of
+    // the file, where incremental_vacuum can release them.
+    let conn = open_in(&dir).expect("reopen store");
+    conn.execute_batch("DELETE FROM vacuum_probe WHERE rowid > 10;")
+        .expect("delete tail probe rows");
+    drop(conn);
+    checkpoint_wal(&dir).expect("checkpoint after deletes");
+    dir
+}
+
+#[test]
+fn store_report_on_missing_db_is_absent_not_created() {
+    let dir = churned_state_dir(false);
+    let absent = dir.join("absent-state");
+    fs::create_dir_all(&absent).unwrap();
+
+    let report = store_report(&absent).expect("report missing store");
+    assert!(!report.present);
+    assert_eq!(report.db_bytes, 0);
+    assert_eq!(report.wal_bytes, 0);
+    assert_eq!(report.freelist_pages, 0);
+    assert_eq!(report.auto_vacuum_mode, "none");
+    assert!(
+        !absent.join(DB_FILENAME).exists(),
+        "reporting must not create a store"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn store_report_describes_incremental_store_with_freelist() {
+    let dir = churned_state_dir(true);
+
+    let report = store_report(&dir).expect("report store");
+    assert!(report.present);
+    assert_eq!(report.auto_vacuum_mode, "incremental");
+    assert!(report.db_bytes > 0, "db bytes reported");
+    assert!(report.page_count > 0, "page count reported");
+    assert!(
+        report.freelist_pages > 0,
+        "tail deletes must leave freelist pages before any vacuum, got {}",
+        report.freelist_pages
+    );
+    assert!(
+        report.quick_check_ok,
+        "quick_check must pass on a healthy store"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn incremental_vacuum_shrinks_file_and_reduces_freelist() {
+    let dir = churned_state_dir(true);
+    let db = dir.join(DB_FILENAME);
+
+    let before = store_report(&dir).expect("report before");
+    let size_before = fs::metadata(&db).expect("db metadata").len();
+
+    let freed = incremental_vacuum(&dir).expect("incremental vacuum");
+    assert!(freed > 0, "vacuum must release tail freelist pages");
+
+    let after = store_report(&dir).expect("report after");
+    let size_after = fs::metadata(&db).expect("db metadata").len();
+    assert!(
+        after.freelist_pages < before.freelist_pages,
+        "freelist must shrink: {} -> {}",
+        before.freelist_pages,
+        after.freelist_pages
+    );
+    assert!(
+        size_after < size_before,
+        "db file must shrink: {size_before} -> {size_after}"
+    );
+    assert!(after.quick_check_ok);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn incremental_vacuum_on_none_mode_store_is_a_noop() {
+    let dir = churned_state_dir(false);
+
+    let before = store_report(&dir).expect("report before");
+    assert_eq!(before.auto_vacuum_mode, "none");
+    assert!(before.freelist_pages > 0, "fixture needs a freelist");
+
+    let freed = incremental_vacuum(&dir).expect("incremental vacuum");
+    assert_eq!(freed, 0, "NONE-mode stores cannot incremental-vacuum");
+
+    let after = store_report(&dir).expect("report after");
+    assert_eq!(after.freelist_pages, before.freelist_pages);
     let _ = fs::remove_dir_all(&dir);
 }
