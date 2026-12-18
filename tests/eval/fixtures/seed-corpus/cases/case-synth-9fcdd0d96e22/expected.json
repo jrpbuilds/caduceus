@@ -1,1 +1,1 @@
-{"expected_no_findings":false,"findings":[{"category":"security","legacy":false,"line":9,"path":"src/fetch.rs","severity":"blocking","source":"hand","symbol":"load_document"}],"label_version":1}
+{"expected_no_findings":false,"findings":[{"category":"security","legacy":false,"line":9,"origin":"synthetic-seeded","path":"src/fetch.rs","severity":"blocking","source":"hand","symbol":"load_document"}],"label_version":1}

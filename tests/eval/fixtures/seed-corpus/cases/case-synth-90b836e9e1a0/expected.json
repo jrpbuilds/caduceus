@@ -1,1 +1,1 @@
-{"expected_no_findings":false,"findings":[{"category":"correctness","legacy":false,"line":28,"path":"src/worker.rs","severity":"suggestion","source":"hand","symbol":"completed"}],"label_version":1}
+{"expected_no_findings":false,"findings":[{"category":"correctness","legacy":false,"line":28,"origin":"synthetic-seeded","path":"src/worker.rs","severity":"suggestion","source":"hand","symbol":"completed"}],"label_version":1}

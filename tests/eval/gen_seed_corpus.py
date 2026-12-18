@@ -35,6 +35,10 @@ def finding(category, path, line, severity, symbol=None):
         "severity": severity,
         "source": "hand",
         "legacy": False,
+        # GT1 B1: seed golds are synthetic-origin by construction;
+        # the matcher excludes them from headline denominators on
+        # this field (source "hand" alone would leak them in).
+        "origin": "synthetic-seeded",
     }
 
 
