@@ -678,6 +678,7 @@ async fn pr_merged_publishes_when_cancel_disabled() {
         require_ci_pass: false,
         cancel_if_merged: false,
         merge_poll_interval_seconds: 30,
+        token_ceiling: 6_000_000,
     });
     let r = review();
     let outcome = publish(

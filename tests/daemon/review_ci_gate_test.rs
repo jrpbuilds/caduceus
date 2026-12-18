@@ -39,6 +39,7 @@ fn ar_gated(enabled: bool) -> AutoReviewConfig {
         require_ci_pass: true,
         cancel_if_merged: true,
         merge_poll_interval_seconds: 30,
+        token_ceiling: 6_000_000,
     }
 }
 
@@ -386,6 +387,7 @@ async fn require_ci_pass_false_skips_commits_api() {
         require_ci_pass: false,
         cancel_if_merged: true,
         merge_poll_interval_seconds: 30,
+        token_ceiling: 6_000_000,
     });
     // Even with a prior rejection, flag-off must admit without CI GETs.
     let repo = RepositoryId {
@@ -453,6 +455,7 @@ async fn allowed_fork_failed_ci_skips_before_quarantine() {
         require_ci_pass: true,
         cancel_if_merged: true,
         merge_poll_interval_seconds: 30,
+        token_ceiling: 6_000_000,
     });
     h.mount_pulls(vec![fork_pr_row(7, &h.tip_sha, &h.base_sha)])
         .await;

@@ -337,6 +337,7 @@ async fn claim_fixture(
         require_ci_pass: false,
         cancel_if_merged: true,
         merge_poll_interval_seconds: 30,
+        token_ceiling: 6_000_000,
     });
     cfg.git_timeout_seconds = 30;
 

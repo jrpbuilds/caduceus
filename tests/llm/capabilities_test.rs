@@ -667,6 +667,7 @@ async fn tick_fixture(label: &str) -> TickFixture {
         require_ci_pass: false,
         cancel_if_merged: true,
         merge_poll_interval_seconds: 30,
+        token_ceiling: 6_000_000,
     });
     cfg.llm.base_url = Some(format!("{}/v1", server.uri()));
     cfg.llm.model = Some(MODEL.to_string());

@@ -45,6 +45,7 @@ sandbox:
 auto_review:
   enabled: true
   # require_ci_pass: true   # default — omit, or set false for fire-on-push
+  # token_ceiling: 6000000  # default — omit for the best experience; launch-point ceiling on tokens per review
 ```
 
 Before enabling, run `caduceus doctor` to confirm OCI readiness.
@@ -305,6 +306,7 @@ failure, not a silent ignore.
 | `auto_review.require_ci_pass` | `bool` | `true` | `:247` | Gate admission on green CI; `false` restores fire-on-push |
 | `auto_review.cancel_if_merged` | `bool` | `true` | `:251` | Cancel reviews whose PR merges; `false` restores publish-on-merge |
 | `auto_review.merge_poll_interval_seconds` | `u64` | `30` | `:254` | In-flight merge-watcher poll interval; must be `> 0` |
+| `auto_review.token_ceiling` | `u64` | `6000000` | `DEFAULT_TOKEN_CEILING` | Per-review token ceiling, enforced at stage launch points. We recommend leaving this at the default for the best experience: the default is set high so reviews complete properly on projects of any size, and the ceiling only binds on a review whose lanes fail to converge. Enforcement: each finder lane's token wall is capped at this value, and once cumulative spend reaches it the verifier and synth stages are skipped rather than started; the published review then reports the ceiling and its partial coverage. A review never hard-fails mid-run because of this limit. Note the finder lanes run concurrently, so finder-stage spend can overshoot the ceiling before the cumulative check fires — lower it to bound worst-case per-review cost (at the extreme, e.g. `100000`, most reviews publish partial coverage); raise it if your reviews legitimately need more room (the per-review wall-clock limit still applies). Must be `> 0`; `0` is rejected at load |
 | `max_reviews_per_tick` | `u32` | `worker_parallelism × 4` | `:378` | Top-level; `0` = unbounded |
 | `worker_parallelism` | `u32` | `1` | `:415` | Top-level global pool permits (all repos, issues + reviews) |
 | `per_repo_parallelism` | `u32` | `1` | `:433` | Top-level per-repo cap **per tick process** (overlapping ticks multiply it host-wide); effective same-repo concurrency per process = `min(global permits available, per_repo_parallelism)`; must be `> 0` |

@@ -93,6 +93,7 @@ async fn fork_review_lifecycle_end_to_end() {
         require_ci_pass: false,
         cancel_if_merged: true,
         merge_poll_interval_seconds: 30,
+        token_ceiling: 6_000_000,
     });
 
     let fork_url = h.fork_url();

@@ -160,10 +160,13 @@ impl LaneFailure {
 pub const NO_FINDER_LANE_RAN_DEADLINE_LITERAL: &str =
     "no finder lane ran: wall-clock deadline reached before any lane launched";
 
-/// Reserved WA-3 token-ceiling literal. Present-but-
-/// unreachable in 2.2: its producer is the 2.3 token-ceiling
-/// skip, and in-loop ceiling exhaustion is degraded-Ok
-/// (never a skip), so no code path emits this string.
+/// Reserved WA-3 token-ceiling literal. Still unreachable:
+/// its producer would be a lane-launch token-ceiling skip
+/// (`LaneSkip::TokenCeiling`), but lanes launch concurrently
+/// (spend ~0 at launch), so the D6 review ceiling binds via
+/// per-lane caps and pre-gate/pre-synth launch checks instead,
+/// and in-loop ceiling exhaustion is degraded-Ok (never a
+/// skip) — no code path emits this string.
 pub const NO_FINDER_LANE_RAN_TOKEN_CEILING_LITERAL: &str =
     "no finder lane ran: token ceiling reached before any lane launched";
 
@@ -202,6 +205,11 @@ pub async fn run_engine<C: ChatClient>(
     // scheduler pool permit the caller already holds — lanes
     // must never acquire Pool::admit (self-deadlock at
     // worker_parallelism = 1, scheduler pool contract).
+    // Review-level token ceiling (spec D6): resolved once per
+    // run and consulted only at launch points (per-lane budget
+    // construction below, pre-gate, between verifier calls via
+    // the verifier cap, pre-synth) — never mid-call.
+    let review_token_ceiling = crate::infra::config::review_token_ceiling(inputs.voice_cfg);
     let semaphore = std::sync::Arc::new(tokio::sync::Semaphore::new(lanes::LANES.len()));
     let lane_futures: Vec<_> = lanes::LANES
         .iter()
@@ -262,6 +270,20 @@ pub async fn run_engine<C: ChatClient>(
                         instruction: inputs.instruction.clone(),
                         deadline: inputs.budgets.deadline,
                     };
+                    // Lane-launch ceiling check (D6): the lane's
+                    // token wall is capped at the review ceiling
+                    // (lanes launch concurrently, so spent is ~0
+                    // here; the pooled bound lands at the later
+                    // launch points). A zero tier wall (unlimited)
+                    // takes the review ceiling as its wall.
+                    let mut lane_budgets = inputs.budgets;
+                    if review_token_ceiling > 0 {
+                        lane_budgets.max_tokens = if lane_budgets.max_tokens == 0 {
+                            review_token_ceiling
+                        } else {
+                            lane_budgets.max_tokens.min(review_token_ceiling)
+                        };
+                    }
                     let result = if inputs.use_tools {
                         r#loop::run_finder_loop(
                             client,
@@ -269,7 +291,7 @@ pub async fn run_engine<C: ChatClient>(
                             prep,
                             tools,
                             &finder_inputs,
-                            inputs.budgets,
+                            lane_budgets,
                             lane,
                         )
                         .await
@@ -512,9 +534,15 @@ pub async fn run_engine<C: ChatClient>(
         .filter_map(|u| u.as_ref())
         .map(r#loop::countable_tokens)
         .fold(0u64, u64::saturating_add);
-    let ceiling_pre_gate = inputs.budgets.max_tokens > 0
+    let tier_ceiling_pre_gate = inputs.budgets.max_tokens > 0
         && finder_only_tokens >= inputs.budgets.max_tokens
         && finder_only_tokens > 0;
+    // D6 review ceiling: same finder-only sum against the
+    // per-review bound; either ceiling keeps the gate off.
+    let review_ceiling_pre_gate = review_token_ceiling > 0
+        && finder_only_tokens >= review_token_ceiling
+        && finder_only_tokens > 0;
+    let ceiling_pre_gate = tier_ceiling_pre_gate || review_ceiling_pre_gate;
     let gate_entered = !ceiling_pre_gate
         && !inputs
             .budgets
@@ -558,11 +586,22 @@ pub async fn run_engine<C: ChatClient>(
                 secret: inputs.secret.clone(),
                 cancel: inputs.cancel.clone(),
                 deadline: inputs.budgets.deadline,
-                // L4 (J1(b)): the verifier stage's own
-                // accumulation is checked against the same
-                // run token ceiling.
-                token_cap: inputs.budgets.max_tokens,
-                stage_before: 0,
+                // L4 (J1(b)) + D6: verifier accumulation is
+                // checked against the run token ceiling with
+                // finder spend seeded as `stage_before`, so
+                // finder+verifier share one cap. The cap is the
+                // tighter of tier+finder (the verifier alone
+                // bounded by the tier wall, exactly as before
+                // this wiring) and the review ceiling; a zero
+                // wall on either side defers to the other, and
+                // both zero stays uncapped (the pre-D6 meaning).
+                token_cap: match (inputs.budgets.max_tokens, review_token_ceiling) {
+                    (0, 0) => 0,
+                    (0, review) => review,
+                    (tier, 0) => tier.saturating_add(finder_only_tokens),
+                    (tier, review) => tier.saturating_add(finder_only_tokens).min(review),
+                },
+                stage_before: finder_only_tokens,
             },
         )
         .await?
@@ -659,9 +698,15 @@ pub async fn run_engine<C: ChatClient>(
         .filter_map(|u| u.as_ref())
         .map(r#loop::countable_tokens)
         .fold(0u64, u64::saturating_add);
-    let ceiling_fired = inputs.budgets.max_tokens > 0
+    let tier_ceiling_fired = inputs.budgets.max_tokens > 0
         && pre_synth_tokens >= inputs.budgets.max_tokens
         && pre_synth_tokens > 0;
+    // D6 review ceiling at the pre-synth launch point: same
+    // finder+verifier sum against the per-review bound.
+    let review_ceiling_fired = review_token_ceiling > 0
+        && pre_synth_tokens >= review_token_ceiling
+        && pre_synth_tokens > 0;
+    let ceiling_fired = tier_ceiling_fired || review_ceiling_fired;
     let synth_deadline_expired = inputs
         .budgets
         .deadline
@@ -690,10 +735,14 @@ pub async fn run_engine<C: ChatClient>(
         }
     };
     let ceiling_line = ceiling_fired.then(|| {
-        format!(
-            "Token ceiling reached ({pre_synth_tokens} reported tokens; cap {}).",
-            inputs.budgets.max_tokens
-        )
+        // Name the binding cap: the tighter of tier wall and
+        // review ceiling (a zero wall is unlimited, never binding).
+        let cap = match (inputs.budgets.max_tokens, review_token_ceiling) {
+            (0, review) => review,
+            (tier, 0) => tier,
+            (tier, review) => tier.min(review),
+        };
+        format!("Token ceiling reached ({pre_synth_tokens} reported tokens; cap {cap}).")
     });
 
     // Usage stage-join: finder responses plus every verifier

@@ -46,6 +46,7 @@ fn discovery_config(root: &Path, api_base: &str) -> Config {
         require_ci_pass: false,
         cancel_if_merged: true,
         merge_poll_interval_seconds: 30,
+        token_ceiling: 6_000_000,
     });
     cfg
 }
