@@ -171,13 +171,6 @@ pub const NO_FINDER_LANE_RAN_DEADLINE_LITERAL: &str =
 pub const NO_FINDER_LANE_RAN_TOKEN_CEILING_LITERAL: &str =
     "no finder lane ran: token ceiling reached before any lane launched";
 
-/// Interim verifier minimum reserve (J1, CAD-118): tokens the
-/// pooled pre-gate cap always leaves for the verifier stage.
-/// Mirrors `loop::VERIFIER_MINIMUM_TOKENS` in #635 (same value;
-/// dedupe when both land). Generous interim sizing — revisit
-/// at the v6 census refresh, not from today's thin data.
-pub const VERIFIER_MINIMUM_TOKENS: u64 = 100_000;
-
 async fn wait_cancelled(token: &Option<CancellationToken>) {
     match token {
         Some(token) => token.cancelled().await,
@@ -631,10 +624,10 @@ pub async fn run_engine<C: ChatClient>(
     let pooled_finder_cap = match (review_token_ceiling, inputs.budgets.max_tokens) {
         (0, 0) => None,
         (0, wall) => Some(wall.saturating_mul(lanes::LANES.len() as u64)),
-        (ceiling, 0) => Some(ceiling.saturating_sub(VERIFIER_MINIMUM_TOKENS)),
+        (ceiling, 0) => Some(ceiling.saturating_sub(r#loop::VERIFIER_MINIMUM_TOKENS)),
         (ceiling, wall) => Some(
             ceiling
-                .saturating_sub(VERIFIER_MINIMUM_TOKENS)
+                .saturating_sub(r#loop::VERIFIER_MINIMUM_TOKENS)
                 .min(wall.saturating_mul(lanes::LANES.len() as u64)),
         ),
     };

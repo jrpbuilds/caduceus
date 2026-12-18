@@ -339,7 +339,11 @@ pub const VERIFIER_MINIMUM_TOKENS: u64 = 100_000;
 /// leaves only the carve. At recommended geometry (6M
 /// ceiling, B1 wall 1.8M × 3 lanes = 5.4M) the wall term
 /// binds below the carve, so the pool stays inert-equivalent
-/// until a preset lowers the ceiling below the walls.
+/// until a preset lowers the ceiling below the walls. The
+/// pooled pre-gate cap in `mod.rs` (#640) shares this
+/// formula at nonzero ceilings but defers to `wall × lanes`
+/// at a zero ceiling (gate-off semantics); this live pool
+/// disables there instead (advisory accounting only).
 pub fn pool_cap_tokens(ceiling: u64, wall: u64, lanes: usize) -> u64 {
     if ceiling == 0 {
         return 0;
