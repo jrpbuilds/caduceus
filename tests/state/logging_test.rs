@@ -413,6 +413,53 @@ fn size_rotating_writer_recovers_rotation_after_transient_failure() {
 }
 
 #[test]
+fn size_rotating_writer_failed_retry_stays_latched_until_next_gate() {
+    let root = tempdir("rotate-retry-fail");
+    let path = root.join("processor.log");
+    std::fs::write(&path, b"0123456789").unwrap();
+    // Block rotation the same way the failed-rotate test does:
+    // `.1` as a directory with `.2` a non-empty directory.
+    std::fs::create_dir(archive_path(&path, 1)).unwrap();
+    let blocked = archive_path(&path, 2);
+    std::fs::create_dir(&blocked).unwrap();
+    std::fs::write(blocked.join("keep"), b"x").unwrap();
+
+    let mut writer = SizeRotatingWriter::open(&path, 8, 2).expect("open");
+    writer
+        .write_all(b"AAA")
+        .expect("append while rotation is failing");
+    // Keep the blockage through a full retry cycle: the gated retry
+    // fails, rotation stays latched, and the write counter resets.
+    for _ in 0..1024 {
+        writer.write_all(b"B").expect("write while retry failing");
+    }
+    assert!(
+        !archive_path(&path, 1).is_file(),
+        "a failed retry must not archive"
+    );
+
+    // Clear the blockage: recovery needs another full gate cycle,
+    // proving the failed retry reset the counter instead of
+    // retrying on the next write.
+    std::fs::remove_dir_all(archive_path(&path, 1)).unwrap();
+    std::fs::remove_dir_all(&blocked).unwrap();
+    for _ in 0..1023 {
+        writer.write_all(b"C").expect("write during second gate");
+    }
+    assert!(
+        !archive_path(&path, 1).exists(),
+        "failed retry must reset the gate counter"
+    );
+    writer.write_all(b"C").expect("write at second gate");
+    writer.flush().expect("flush");
+    let archived = std::fs::read(archive_path(&path, 1)).expect("archive after recovery");
+    assert!(
+        archived.starts_with(b"0123456789AAA"),
+        "recovery must archive prior live content: {archived:?}"
+    );
+}
+
+#[test]
 fn size_rotating_writer_open_drops_archives_above_keep_files() {
     let root = tempdir("rotate-prune-open");
     let path = root.join("processor.log");

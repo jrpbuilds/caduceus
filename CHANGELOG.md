@@ -77,6 +77,16 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/).
   admissions now defer via the existing requeue path (default
   backoff 300s) instead of waiting in-tick.
 
+### Fixed
+
+- **A failed `processor.log` rotation now retries instead of
+  turning rotation off.** A transient rotation failure latched
+  rotation off for the process; the writer now keeps appending and
+  retries rotation after a bounded number of further writes
+  (1024), recovering without a restart (CAD-78). This supersedes
+  the "turns rotation off for that process" wording in the 2.3.0
+  entry.
+
 ## [2.3.0] - 2026-12-13
 
 ### Added
