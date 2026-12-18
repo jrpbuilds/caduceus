@@ -26,6 +26,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use jsonwebtoken::{encode, Algorithm, EncodingKey, Header};
 use serde::Serialize;
+use url::Url;
 
 use crate::infra::config::GitHubAppConfig;
 use crate::infra::error::{register_secret_value, CaduceusError, CaduceusResult};
@@ -219,11 +220,49 @@ impl GitHubAppProvider {
     /// `GET /repos/{owner}/{repo}/installation` under a fresh JWT;
     /// returns the installation id from the response body.
     async fn fetch_installation_id(&self, owner: &str, repo: &str) -> Option<u64> {
+        if !is_path_segment_safe(owner) || !is_path_segment_safe(repo) {
+            tracing::warn!(
+                event = "github_app_installation_resolve_rejected",
+                app_id = self.app_id,
+                owner = owner,
+                repo = repo,
+                "github app installation resolution rejected: unsafe owner/repo segment"
+            );
+            return None;
+        }
         let jwt = self.mint_jwt().ok()?;
-        let url = format!("{}/repos/{owner}/{repo}/installation", self.api_base);
+        let mut url = match Url::parse(&self.api_base) {
+            Ok(url) => url,
+            Err(err) => {
+                tracing::warn!(
+                    event = "github_app_installation_resolve_failed",
+                    app_id = self.app_id,
+                    error = %err,
+                    "github app installation resolution failed: unparseable api_base"
+                );
+                return None;
+            }
+        };
+        match url.path_segments_mut() {
+            Ok(mut segments) => {
+                segments
+                    .push("repos")
+                    .push(owner)
+                    .push(repo)
+                    .push("installation");
+            }
+            Err(()) => {
+                tracing::warn!(
+                    event = "github_app_installation_resolve_failed",
+                    app_id = self.app_id,
+                    "github app installation resolution failed: api_base has no path"
+                );
+                return None;
+            }
+        }
         let response = match self
             .http
-            .get(&url)
+            .get(url)
             .bearer_auth(&jwt)
             .header("Accept", "application/vnd.github+json")
             .header("X-GitHub-Api-Version", GITHUB_API_VERSION_VALUE)
@@ -316,6 +355,15 @@ impl AuthProvider for GitHubAppProvider {
     fn cache_discriminant(&self) -> &str {
         &self.discriminant
     }
+}
+
+/// Whether `segment` is safe to interpolate as one API path
+/// segment: non-empty, not a dot segment, and free of characters
+/// that would alter the request path or inject a query/fragment.
+/// (Percent-encoding of the remaining characters happens in
+/// `Url::path_segments_mut`.)
+fn is_path_segment_safe(segment: &str) -> bool {
+    !segment.is_empty() && segment != "." && segment != ".." && !segment.contains(['/', '?', '#'])
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {

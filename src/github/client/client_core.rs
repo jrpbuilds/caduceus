@@ -171,8 +171,8 @@ impl Client {
     /// repo-agnostic callers only (existing tests); new code should
     /// use [`Client::token_for`] or
     /// [`Client::token_for_repo_async`]. Under a GitHub App
-    /// provider a repo-less bearer is meaningless, so this
-    /// resolves against an empty repository identity (pin-only).
+    /// provider this always returns `None` — the sync path cannot
+    /// mint or exchange, even when an installation is pinned.
     pub fn token(&self) -> Option<&str> {
         self.bearer_token()
     }
@@ -215,9 +215,9 @@ impl Client {
     /// Synchronous repo-less bearer for the legacy [`Client::token`]
     /// shim: resolved against an empty repository identity.
     /// `StaticTokenProvider` ignores the repo; a GitHub App
-    /// provider answers only from a pinned installation (and its
-    /// sync path is always `None`, so this is `None` under App
-    /// auth). Transport code must use [`Client::bearer_for_url`].
+    /// provider's sync path is always `None`, so this is `None`
+    /// under App auth even when an installation is pinned.
+    /// Transport code must use [`Client::bearer_for_url`].
     fn bearer_token(&self) -> Option<&str> {
         self.auth.as_ref().and_then(|a| {
             a.bearer(&crate::review::RepositoryId {
@@ -713,5 +713,53 @@ impl Client {
     /// (see `src/state/checkpoints.rs`).
     pub fn enable_auto_merge(&self) -> CaduceusResult<()> {
         crate::runtime::audit::refuse_auto_merge()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parsed(path: &str) -> Url {
+        Url::parse(&format!("https://api.github.com{path}")).expect("test url parses")
+    }
+
+    #[test]
+    fn repo_from_url_extracts_owner_and_repo() {
+        let repo = repo_from_url(&parsed("/repos/octocat/hello-world/issues/7/comments"))
+            .expect("repo path parses");
+        assert_eq!(repo.owner, "octocat");
+        assert_eq!(repo.repo, "hello-world");
+    }
+
+    #[test]
+    fn repo_from_url_exact_repo_path() {
+        let repo = repo_from_url(&parsed("/repos/octocat/hello-world")).expect("exact path parses");
+        assert_eq!(
+            (repo.owner.as_str(), repo.repo.as_str()),
+            ("octocat", "hello-world")
+        );
+    }
+
+    #[test]
+    fn repo_from_url_tolerates_api_base_prefix() {
+        let repo = repo_from_url(&parsed("/api/v3/repos/octocat/hello-world/pulls"))
+            .expect("prefixed path parses");
+        assert_eq!(
+            (repo.owner.as_str(), repo.repo.as_str()),
+            ("octocat", "hello-world")
+        );
+    }
+
+    #[test]
+    fn repo_from_url_none_for_non_repo_paths() {
+        assert!(repo_from_url(&parsed("/user")).is_none());
+        assert!(repo_from_url(&parsed("/")).is_none());
+    }
+
+    #[test]
+    fn repo_from_url_none_without_repo_segment() {
+        assert!(repo_from_url(&parsed("/repos/octocat")).is_none());
+        assert!(repo_from_url(&parsed("/repos")).is_none());
     }
 }

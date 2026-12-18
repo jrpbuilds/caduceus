@@ -372,3 +372,128 @@ async fn transport_without_pin_sends_no_auth_for_non_repo_urls() {
         0
     );
 }
+
+#[tokio::test]
+async fn exchange_failure_yields_none() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path(format!(
+            "/app/installations/{INSTALLATION_ID}/access_tokens"
+        )))
+        .respond_with(ResponseTemplate::new(500))
+        .mount(&server)
+        .await;
+    let provider = provider(&server.uri(), Some(INSTALLATION_ID));
+    assert_eq!(
+        provider
+            .token_for_repo(&repo("octocat", "hello-world"))
+            .await,
+        None,
+        "non-2xx exchange fails closed"
+    );
+}
+
+#[tokio::test]
+async fn installation_resolution_failure_yields_none() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/repos/octocat/hello-world/installation"))
+        .respond_with(ResponseTemplate::new(404))
+        .mount(&server)
+        .await;
+    let provider = provider(&server.uri(), None);
+    assert_eq!(
+        provider
+            .token_for_repo(&repo("octocat", "hello-world"))
+            .await,
+        None,
+        "unresolvable installation fails closed"
+    );
+    assert_eq!(
+        request_count(
+            &server,
+            &format!("/app/installations/{INSTALLATION_ID}/access_tokens")
+        )
+        .await,
+        0,
+        "no exchange attempted without a resolved installation"
+    );
+}
+
+#[tokio::test]
+async fn unsafe_repo_segment_fails_closed_without_http() {
+    let server = MockServer::start().await;
+    let provider = provider(&server.uri(), None);
+    for bad in [
+        repo("octo?admin=1", "hello-world"),
+        repo("octocat", "../hello-world"),
+        repo("..", "hello-world"),
+        repo("octocat", "a/b"),
+    ] {
+        assert_eq!(
+            provider.token_for_repo(&bad).await,
+            None,
+            "{bad:?} rejected"
+        );
+    }
+    assert!(
+        server
+            .received_requests()
+            .await
+            .expect("recorded")
+            .is_empty(),
+        "unsafe segments never reach HTTP"
+    );
+}
+
+#[tokio::test]
+async fn transport_without_pin_resolves_installation_from_repo_url() {
+    let server = MockServer::start().await;
+    mock_installation(&server, "octocat", "hello-world", INSTALLATION_ID).await;
+    mock_exchange(&server, INSTALLATION_ID, MOCK_TOKEN, "2030-01-01T00:00:00Z").await;
+    Mock::given(method("POST"))
+        .and(path("/repos/octocat/hello-world/issues/7/comments"))
+        .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({"id": 1})))
+        .mount(&server)
+        .await;
+
+    let state_dir = tempdir("app-provider-transport-nopin");
+    let mut cfg = Config::test_defaults(&state_dir);
+    cfg.api_base = server.uri();
+    cfg.github_app = Some(app_config(None));
+    let client = temp_env::with_var(
+        "CADUCEUS_GITHUB_APP_PRIVATE_KEY",
+        Some(test_private_key_pem()),
+        || {
+            let cache = HttpCache::open(&state_dir).expect("cache opens");
+            Client::with_cache(&cfg, cache).expect("client builds")
+        },
+    );
+
+    client
+        .post(
+            "/repos/octocat/hello-world/issues/7/comments",
+            "application/vnd.github+json",
+            b"{\"body\":\"hi\"}",
+        )
+        .await
+        .expect("post succeeds");
+
+    assert_eq!(
+        request_count(&server, "/repos/octocat/hello-world/installation").await,
+        1,
+        "installation resolved from the owner/repo in the request URL"
+    );
+    let requests = server.received_requests().await.expect("recorded");
+    let comment = requests
+        .iter()
+        .find(|r| r.url.path() == "/repos/octocat/hello-world/issues/7/comments")
+        .expect("comment request recorded");
+    let auth = comment
+        .headers
+        .get("authorization")
+        .expect("transport attaches Authorization")
+        .to_str()
+        .expect("authorization is text");
+    assert_eq!(auth, format!("Bearer {MOCK_TOKEN}"));
+}
