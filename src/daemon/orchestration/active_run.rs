@@ -1,5 +1,3 @@
-use super::Clock;
-
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -400,61 +398,3 @@ static KEY_PLACEHOLDER: IssueKey = IssueKey {
     repo: String::new(),
     number: 0,
 };
-
-/// Controllable clock for deterministic testing. Holds an
-/// `Arc<Mutex<i64>>` so clones share the same time source.
-/// Use [`FakeClock::advance`] and [`FakeClock::set`] to control
-/// the reported time.
-#[cfg_attr(not(test), allow(dead_code))]
-#[derive(Clone, Debug)]
-pub struct FakeClock {
-    now_unix: std::sync::Arc<std::sync::Mutex<i64>>,
-}
-
-#[cfg_attr(not(test), allow(dead_code))]
-impl FakeClock {
-    /// Create a new fake clock at Unix epoch 0.
-    pub fn new() -> Self {
-        Self {
-            now_unix: std::sync::Arc::new(std::sync::Mutex::new(0)),
-        }
-    }
-
-    /// Create a new fake clock at the given Unix timestamp.
-    pub fn at(unix: i64) -> Self {
-        Self {
-            now_unix: std::sync::Arc::new(std::sync::Mutex::new(unix)),
-        }
-    }
-
-    /// Advance the clock by `seconds`.
-    pub fn advance(&self, seconds: i64) {
-        let mut val = self.now_unix.lock().expect("fake clock lock");
-        *val += seconds;
-    }
-
-    /// Set the clock to an exact Unix timestamp.
-    pub fn set(&self, unix: i64) {
-        let mut val = self.now_unix.lock().expect("fake clock lock");
-        *val = unix;
-    }
-
-    fn read(&self) -> i64 {
-        *self.now_unix.lock().expect("fake clock lock")
-    }
-}
-
-#[cfg_attr(not(test), allow(dead_code))]
-impl Default for FakeClock {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-#[cfg_attr(not(test), allow(dead_code))]
-impl Clock for FakeClock {
-    fn now(&self) -> DateTime<Utc> {
-        let unix = self.read();
-        DateTime::from_timestamp(unix, 0).unwrap_or_default()
-    }
-}

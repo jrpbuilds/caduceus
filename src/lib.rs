@@ -85,8 +85,7 @@ pub use crate::daemon::tick;
 // Bounded symbol re-exports.
 
 pub use crate::daemon::orchestration::{
-    ActiveRunGuard, Clock, FailureClass, FakeClock, FinishOutcome, Git, GithubClient, Services,
-    SystemClock,
+    ActiveRunGuard, Clock, FailureClass, FinishOutcome, Git, GithubClient, Services, SystemClock,
 };
 pub use crate::github::issue::{IssueDetail, IssueKey};
 pub use crate::infra::error::{CaduceusError, CaduceusResult};

@@ -8,7 +8,10 @@ use std::sync::Arc;
 
 use caduceus::scheduler::circuit::{CircuitConfig, CircuitStore};
 use caduceus::scheduler::{DrainConfig, Pool};
-use caduceus::FakeClock;
+#[path = "../fixtures/mod.rs"]
+mod fixtures;
+
+use fixtures::FakeClock;
 
 fn drain_config() -> DrainConfig {
     DrainConfig::from_seconds_and_ms(5, 100) // 5s drain, 100ms backpressure

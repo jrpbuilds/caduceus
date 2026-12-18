@@ -10,7 +10,10 @@
 //! - Two counters never overlap
 
 use caduceus::scheduler::circuit::{CircuitConfig, CircuitState, CircuitStore};
-use caduceus::FakeClock;
+#[path = "../fixtures/mod.rs"]
+mod fixtures;
+
+use fixtures::FakeClock;
 
 fn circuit_store() -> (CircuitStore, FakeClock) {
     let conn = rusqlite::Connection::open_in_memory().expect("in-memory db");

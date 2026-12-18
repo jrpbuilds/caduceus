@@ -10,7 +10,10 @@
 use caduceus::scheduler::circuit::{
     AdmissionResult, CircuitConfig, CircuitScope, CircuitState, CircuitStore,
 };
-use caduceus::FakeClock;
+#[path = "../fixtures/mod.rs"]
+mod fixtures;
+
+use fixtures::FakeClock;
 
 /// Create an in-memory circuit store with the `circuit_state` table
 /// and a FakeClock at epoch 0.

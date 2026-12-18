@@ -22,7 +22,7 @@ use caduceus::review::RepositoryId;
 use caduceus::scheduler::circuit::{CircuitConfig, CircuitState, CircuitStore};
 use caduceus::state::review::ReviewStore;
 use caduceus::worktree::GitRunner;
-use caduceus::FakeClock;
+use fixtures::FakeClock;
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
