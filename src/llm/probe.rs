@@ -415,11 +415,6 @@ struct ModelRun {
     /// `serving_fail_drop` instead). Names the exit-1 loud
     /// structured failure (#526).
     structured_fail_loud: bool,
-    /// Text-tier judge outcome (internal only — the row schema
-    /// has no text field and the exit matrix does not read it;
-    /// P-19 pins the judge criterion directly).
-    #[allow(dead_code)]
-    text_pass: bool,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -448,7 +443,6 @@ async fn probe_model(
         suspect_last_at: prior.and_then(|row| row.suspect_last_at.clone()),
         probed_at: None,
     };
-    let mut text_pass = false;
     let mut usage_seen: Option<bool> = None;
     let mut record_usage = |response: &ChatResponse| {
         let present = response.usage.is_some();
@@ -621,7 +615,6 @@ async fn probe_model(
                 }
                 if let Some(response) = &outcome.response {
                     record_usage(response);
-                    text_pass = judge_text_content(response.content.as_deref());
                 }
             }
         }
@@ -643,7 +636,6 @@ async fn probe_model(
             any_fail_drop: false,
             serving_fail_drop: false,
             structured_fail_loud: false,
-            text_pass,
         };
     }
 
@@ -718,7 +710,6 @@ async fn probe_model(
         any_fail_drop,
         serving_fail_drop,
         structured_fail_loud,
-        text_pass,
     }
 }
 
