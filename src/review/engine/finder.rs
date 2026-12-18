@@ -392,7 +392,7 @@ fn repro_kind(kind: &str) -> Option<ReproKind> {
 /// are minted to the same standard as every other
 /// republication surface. Never echoes raw item text beyond
 /// the (redacted) title string.
-fn drop_label(title: &str) -> String {
+pub(crate) fn drop_label(title: &str) -> String {
     let redacted = redact_all_credential_patterns(title);
     let flattened: String = redacted
         .chars()

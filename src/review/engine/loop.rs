@@ -41,8 +41,9 @@ use std::time::Instant;
 use serde_json::Value;
 
 use super::finder::{
-    build_messages, parse_candidates, resolve_candidates, CandidateCapture, CapturedDrop,
-    FinderInputs, FinderLoopStats, FinderOutcome, LoopBreakReason, StallNudgeOutcome,
+    build_messages, drop_label, parse_candidates, resolve_candidates, CandidateCapture,
+    CapturedDrop, FinderInputs, FinderLoopStats, FinderOutcome, LoopBreakReason, StallNudgeOutcome,
+    DROP_OVER_CAP,
 };
 use super::lanes::{LaneDef, MAX_FINDINGS_PER_LANE};
 use super::prep::PrepBundle;
@@ -1356,8 +1357,11 @@ pub(crate) async fn run_finder_loop<C: ChatClient>(
         // cancel/deadline during resolve harvest nothing
         // and never fail the round. Harvested items do
         // not touch `candidates_emitted` (the model's
-        // round outcome is unchanged) and the accumulator
-        // respects the per-lane keep cap.
+        // round outcome is unchanged). Captures are kept
+        // to the per-lane keep cap with the excess recorded
+        // as over_cap drops (mirroring resolve's own drain
+        // on the live path, gen-1 review PR #686); drop rows
+        // themselves aggregate uncapped, as on the live path.
         if let Some(content) = response.content.as_deref() {
             if !content.trim().is_empty() {
                 if let Ok(parsed) = parse_candidates(content) {
@@ -1376,7 +1380,16 @@ pub(crate) async fn run_finder_loop<C: ChatClient>(
                             let mut all_drops = parsed.drops;
                             all_drops.extend(drops);
                             let room = MAX_FINDINGS_PER_LANE.saturating_sub(salvage_captures.len());
-                            salvage_captures.extend(captures.into_iter().take(room));
+                            let mut kept = captures;
+                            let excess = kept.split_off(room.min(kept.len()));
+                            for extra in excess {
+                                all_drops.push(CapturedDrop {
+                                    count: 1,
+                                    reason: DROP_OVER_CAP,
+                                    label: drop_label(&extra.finding.title),
+                                });
+                            }
+                            salvage_captures.extend(kept);
                             salvage_drops.extend(all_drops);
                         }
                     }

@@ -1756,6 +1756,88 @@ async fn prose_tool_round_harvests_no_salvage() {
     );
 }
 
+/// L4 S4 gen-1 pin (PR #686): salvage captures past the
+/// per-lane keep cap are recorded as over_cap drops, not
+/// silently discarded — two harvest rounds of 20 candidates
+/// keep 25 and drop-account the other 15.
+#[tokio::test]
+async fn salvage_over_cap_records_drop_accounting() {
+    let root = tempdir("lanes-salvage-overcap");
+    let h = harness(&root, 90).await;
+    let prep = prep_for(&h).await;
+    let round = |base: u64, tag: &str| {
+        let mut resp = tool_call_response("c1", "read_file", r#"{"path":"src/main.rs"}"#, None);
+        resp.content = Some(doc((0..20u64)
+            .map(|i| {
+                cand(
+                    "warning",
+                    "correctness",
+                    80,
+                    &format!("salvaged over cap {tag} claim {i}"),
+                    "body",
+                    Some("src/main.rs"),
+                    Some(base + i * 2),
+                    None,
+                )
+            })
+            .collect()));
+        resp
+    };
+    let client = FakeClient::no_delay(
+        vec![round(2, "first"), round(42, "second")],
+        vec![json_response(&doc(vec![cand(
+            "warning",
+            "security",
+            80,
+            "security sibling",
+            "body",
+            Some("src/main.rs"),
+            Some(84),
+            None,
+        )]))],
+        vec![json_response(&doc(vec![cand(
+            "warning",
+            "performance",
+            80,
+            "performance sibling",
+            "body",
+            Some("src/main.rs"),
+            Some(86),
+            None,
+        )]))],
+        vec![verifier_confirmed(), verifier_confirmed()],
+    );
+    script_error(
+        &client,
+        0,
+        2,
+        CaduceusError::Other("transport down".to_string()),
+    );
+    let mut inp = inputs(&h.cfg);
+    inp.use_tools = true;
+    let (result, capture) = run_engine(&client, &prep, &h.tools, &inp)
+        .await
+        .expect("engine run");
+    validate_review_result_v3(&result).expect("valid v3");
+    let over_cap_rows = capture
+        .finder_drops
+        .iter()
+        .filter(|d| d.reason == "over_cap" && d.label.contains("salvaged over cap"))
+        .count();
+    assert_eq!(
+        over_cap_rows, 15,
+        "accumulator truncation past the keep cap is drop-accounted"
+    );
+    let review = result.review.expect("review present");
+    assert!(
+        review
+            .findings
+            .iter()
+            .any(|f| f.source_finder == "core/correctness" && f.gate == Some(GateStratum::GateOff)),
+        "kept salvage still publishes GateOff"
+    );
+}
+
 /// Order-4 second-pair: lanes completing in reverse spawn
 /// order (performance, security, correctness) keep their
 /// outcomes paired to their lanes — the slow correctness
