@@ -170,7 +170,7 @@ Resolution: `$CADUCEUS_CONFIG` → `$HERMES_HOME/config.yaml` `caduceus:` →
 
 | Key | Notes |
 | --- | --- |
-| `watched_repos` | `owner/repo` list; empty = discover |
+| `watched_repos` | `owner/repo` list; empty = discover (via `/user/repos` under a static token; via the App's installation repositories under `github_app`) |
 | `github_app` | GitHub App auth: `app_id` + exactly one of `private_key_path`/`private_key_env`, optional `installation_id` pin; beats the static token chain; PEM load failure is a hard error (no PAT fallback); the key env name is hard-denied from workers |
 | `ticket_label_code` | default `autofix`; legacy emoji remaps at read |
 | `worker_command` | required for standalone |

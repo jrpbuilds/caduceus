@@ -32,7 +32,7 @@ use crate::infra::config::GitHubAppConfig;
 use crate::infra::error::{register_secret_value, CaduceusError, CaduceusResult};
 use crate::review::RepositoryId;
 
-use super::auth::AuthProvider;
+use super::auth::{AccessibleReposFuture, AuthProvider};
 use super::http_helpers::{CONNECT_TIMEOUT_SECONDS, GITHUB_API_VERSION_VALUE, USER_AGENT_PREFIX};
 
 /// Re-mint when the cached token expires within this window.
@@ -43,6 +43,12 @@ const JWT_IAT_BACKDATE_SECONDS: i64 = 60;
 const JWT_LIFETIME_SECONDS: i64 = 540;
 /// Overall timeout for provider-internal HTTP calls.
 const PROVIDER_HTTP_TIMEOUT_SECONDS: u64 = 30;
+/// Page cap for App-native discovery listings (mirrors the poll
+/// layer's per-endpoint cap: error rather than silently truncate).
+const DISCOVERY_MAX_PAGES: usize = 20;
+/// Rows per page on the discovery listings (GitHub's documented
+/// maximum page size).
+const DISCOVERY_PER_PAGE: u32 = 100;
 /// Username git presents for App installation tokens.
 const APP_GIT_USERNAME: &str = "x-access-token";
 
@@ -310,6 +316,172 @@ impl GitHubAppProvider {
         })
     }
 
+    /// App-native repo discovery: every non-archived (and not
+    /// disabled) repository visible to this App's installations —
+    /// or only the pinned installation's when one is configured.
+    /// Uses the JWT-scoped listing endpoints; `/user/repos` is a
+    /// user-scoped endpoint that rejects App credentials, so it
+    /// can never answer discovery under App auth.
+    async fn list_accessible_repos(&self) -> CaduceusResult<Option<Vec<String>>> {
+        let installation_ids = match self.pinned_installation {
+            Some(id) => vec![id],
+            None => self.list_installation_ids().await?,
+        };
+        let mut full_names = Vec::new();
+        for installation_id in installation_ids {
+            full_names.extend(self.list_installation_repositories(installation_id).await?);
+        }
+        Ok(Some(full_names))
+    }
+
+    /// Every installation id this App is installed on, via
+    /// `GET /app/installations` under a fresh JWT (paginated).
+    async fn list_installation_ids(&self) -> CaduceusResult<Vec<u64>> {
+        let mut next = Some(self.discovery_url("/app/installations")?);
+        let mut ids = Vec::new();
+        let mut pages = 0usize;
+        while let Some(url) = next.take() {
+            if pages >= DISCOVERY_MAX_PAGES {
+                return Err(CaduceusError::Other(format!(
+                    "github app installations listing exceeded {DISCOVERY_MAX_PAGES} pages"
+                )));
+            }
+            pages += 1;
+            let (body, following) = self.jwt_get_page(&url).await?;
+            let installations = body.as_array().ok_or_else(|| {
+                CaduceusError::Other(
+                    "github app installations listing malformed: expected an array".to_string(),
+                )
+            })?;
+            for installation in installations {
+                let id = installation
+                    .get("id")
+                    .and_then(serde_json::Value::as_u64)
+                    .ok_or_else(|| {
+                        CaduceusError::Other(
+                            "github app installations listing malformed: missing numeric id"
+                                .to_string(),
+                        )
+                    })?;
+                ids.push(id);
+            }
+            next = following;
+        }
+        Ok(ids)
+    }
+
+    /// Every non-archived, non-disabled repository full name in
+    /// one installation, via
+    /// `GET /app/installations/{id}/repositories` under a fresh
+    /// JWT (paginated).
+    async fn list_installation_repositories(
+        &self,
+        installation_id: u64,
+    ) -> CaduceusResult<Vec<String>> {
+        let start = format!("/app/installations/{installation_id}/repositories");
+        let mut next = Some(self.discovery_url(&start)?);
+        let mut full_names = Vec::new();
+        let mut pages = 0usize;
+        while let Some(url) = next.take() {
+            if pages >= DISCOVERY_MAX_PAGES {
+                return Err(CaduceusError::Other(format!(
+                    "github app repositories listing for installation {installation_id} \
+                     exceeded {DISCOVERY_MAX_PAGES} pages"
+                )));
+            }
+            pages += 1;
+            let (body, following) = self.jwt_get_page(&url).await?;
+            let repositories = body
+                .get("repositories")
+                .and_then(serde_json::Value::as_array)
+                .ok_or_else(|| {
+                    CaduceusError::Other(format!(
+                        "github app repositories listing for installation \
+                         {installation_id} malformed: missing repositories array"
+                    ))
+                })?;
+            for repository in repositories {
+                let full_name = repository
+                    .get("full_name")
+                    .and_then(serde_json::Value::as_str)
+                    .ok_or_else(|| {
+                        CaduceusError::Other(format!(
+                            "github app repositories listing for installation \
+                             {installation_id} malformed: missing full_name"
+                        ))
+                    })?;
+                let archived = repository
+                    .get("archived")
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(false);
+                let disabled = repository
+                    .get("disabled")
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(false);
+                if !archived && !disabled {
+                    full_names.push(full_name.to_string());
+                }
+            }
+            next = following;
+        }
+        Ok(full_names)
+    }
+
+    /// Discovery start URL for `path` under the configured API
+    /// base, with the maximum documented page size.
+    fn discovery_url(&self, path: &str) -> CaduceusResult<Url> {
+        Url::parse(&format!(
+            "{}{path}?per_page={DISCOVERY_PER_PAGE}",
+            self.api_base
+        ))
+        .map_err(|err| {
+            CaduceusError::Other(format!(
+                "github app discovery URL for {path} unparseable: {err}"
+            ))
+        })
+    }
+
+    /// Fetch one JWT-authenticated JSON page. Returns the parsed
+    /// body plus the `rel="next"` URL when the server paginates.
+    /// Errors name only the path and status — never the JWT.
+    async fn jwt_get_page(&self, url: &Url) -> CaduceusResult<(serde_json::Value, Option<Url>)> {
+        let jwt = self.mint_jwt()?;
+        let response = self
+            .http
+            .get(url.clone())
+            .bearer_auth(&jwt)
+            .header("Accept", "application/vnd.github+json")
+            .header("X-GitHub-Api-Version", GITHUB_API_VERSION_VALUE)
+            .send()
+            .await
+            .map_err(|err| {
+                CaduceusError::Other(format!(
+                    "github app discovery request to {} failed: {err}",
+                    url.path()
+                ))
+            })?;
+        let status = response.status().as_u16();
+        let next = response
+            .headers()
+            .get(reqwest::header::LINK)
+            .and_then(|value| value.to_str().ok())
+            .and_then(crate::github::link_header::next_url_from_link_header)
+            .and_then(|raw| Url::parse(&raw).ok());
+        if !(200..300).contains(&status) {
+            return Err(CaduceusError::Other(format!(
+                "github app discovery request to {} rejected with status {status}",
+                url.path()
+            )));
+        }
+        let body = response.json().await.map_err(|err| {
+            CaduceusError::Other(format!(
+                "github app discovery response from {} unreadable: {err}",
+                url.path()
+            ))
+        })?;
+        Ok((body, next))
+    }
+
     /// A still-comfortably-valid cached token, if one is held.
     fn cached_token(&self, installation_id: u64) -> Option<String> {
         let tokens = lock(&self.tokens);
@@ -346,6 +518,10 @@ impl AuthProvider for GitHubAppProvider {
         repo: &'a RepositoryId,
     ) -> Pin<Box<dyn Future<Output = Option<String>> + Send + 'a>> {
         Box::pin(async move { self.token_for_repo(repo).await })
+    }
+
+    fn accessible_repos<'a>(&'a self) -> AccessibleReposFuture<'a> {
+        Box::pin(async move { self.list_accessible_repos().await })
     }
 
     fn git_username(&self) -> Option<&str> {

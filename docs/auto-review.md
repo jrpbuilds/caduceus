@@ -740,6 +740,16 @@ everything to one installation. A request that cannot be attributed
 to a repo fails closed (no credential) unless an installation is
 pinned; it never borrows another repo's token.
 
+When `watched_repos` is empty, discovery under App auth lists the
+App's installation repositories (`GET /app/installations`, then
+`GET /app/installations/{id}/repositories`, JWT-scoped; a pinned
+`installation_id` lists only that installation) instead of
+`GET /user/repos` — that endpoint is user-scoped and rejects App
+credentials, so routing discovery through it under App auth would
+send no credential and fail as anonymous rate-limit 403s before any
+repo is ever polled. Under a static token, discovery keeps the
+`/user/repos` path.
+
 Failure semantics are deliberate: if the PEM cannot be loaded or the
 exchange fails, the daemon does **not** fall back to a user PAT — it
 logs a warning naming only the source (path or env var name) and

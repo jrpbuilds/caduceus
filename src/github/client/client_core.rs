@@ -211,6 +211,20 @@ impl Client {
         }
     }
 
+    /// Repositories visible to a GitHub App credential, for
+    /// API-based discovery. `Ok(None)` when the configured
+    /// credential cannot answer discovery (static token or no
+    /// auth — callers keep the legacy `/user/repos` path, which
+    /// App credentials cannot use); `Ok(Some(repos))` under a
+    /// GitHub App provider; `Err` when App discovery was
+    /// attempted and failed.
+    pub async fn github_app_accessible_repos(&self) -> CaduceusResult<Option<Vec<String>>> {
+        match self.auth.as_ref() {
+            Some(auth) => auth.accessible_repos().await,
+            None => Ok(None),
+        }
+    }
+
     /// Git-transport username from the configured auth provider
     /// (`Some("token")` for PAT, `Some("x-access-token")` for a
     /// GitHub App provider).
