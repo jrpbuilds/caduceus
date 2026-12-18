@@ -1520,8 +1520,8 @@ async fn operator_instruction_lands_in_trusted_zone_before_schema() {
     let requests = client.requests.lock().expect("lock");
     assert_eq!(
         requests[0].reasoning_effort,
-        Some(caduceus::llm::types::ReasoningEffort::High),
-        "D14 single-shot reasoning"
+        Some(caduceus::llm::types::ReasoningEffort::None),
+        "strict emission sends reasoning_effort none"
     );
     let system = requests[0]
         .messages

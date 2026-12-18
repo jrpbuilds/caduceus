@@ -959,8 +959,10 @@ pub(crate) fn strict_response_format() -> ResponseFormat {
 fn finder_request(model: &str, messages: Vec<ChatMessage>) -> ChatRequest {
     let mut request = ChatRequest::new(model, messages);
     request.response_format = Some(strict_response_format());
-    // D14: single-shot finder sends reasoning_effort=high.
-    request.reasoning_effort = Some(ReasoningEffort::High);
+    // Strict emission sends reasoning_effort=none: thinking-on
+    // corrupts strict-JSON values on the DeepSeek family; the
+    // endpoint accepts "none" with reasoning off (probe 2026-12-18).
+    request.reasoning_effort = Some(ReasoningEffort::None);
     request
 }
 

@@ -1102,8 +1102,9 @@ pub(crate) async fn run_finder_loop<C: ChatClient>(
         // Import here to keep the strict-schema builder next to its use.
         final_request.response_format = Some(super::finder::strict_response_format());
         final_request.tool_choice = Some("none".to_string());
-        // D14: the forced-final findings emission is single-shot.
-        final_request.reasoning_effort = Some(ReasoningEffort::High);
+        // Forced-final findings emission is single-shot strict
+        // JSON: reasoning_effort=none (see finder_request).
+        final_request.reasoning_effort = Some(ReasoningEffort::None);
         match client.complete(final_request, inputs.cancel.clone()).await {
             Ok(response) => {
                 final_response = Some(response);
