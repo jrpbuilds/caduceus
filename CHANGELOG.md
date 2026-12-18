@@ -8,6 +8,25 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/).
 
 ### Added
 
+- **Finder pool drain-stop (L4 S3).** The shared per-review token
+  pool now stops lanes, not just nudges them: once a lane's
+  borrowable headroom (pool cap less pooled spend and the
+  other undrained lanes' C-lite floors) reaches zero, the lane
+  stops starting rounds and takes the forced-final path under
+  the distinct `pool` break reason — never the lane-wall
+  `tokens` label — so posted coverage provenance and
+  calibration censoring attribute the stop to the pool. Pooled
+  finder spend stays within the pool cap plus one in-flight
+  and one forced-final response per lane; a lane's own floor
+  remains spendable to the last token, and a sibling's exit
+  (clean, drain, failure,
+  deadline) re-opens headroom for lanes still running. Inert
+  for ordinary converging reviews at every preset; under
+  full contention at the recommended B0/B1 shape (cap equals
+  the summed lane walls) the stop line sits at the cap less
+  the other lanes' floors, so only hot pools bind; capture
+  schema bumps to v10 (the `pool` break reason) — the version
+  this release writes.
 - **USD footer spend line in published reviews (#658).** When a
   `usd_ceiling` is set, the sticky comment footer now shows pooled
   judged spend against the ceiling at standard rates with the
@@ -41,8 +60,8 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/).
   outcome/attempts echoes, USD ceiling and pooled judged-spend echoes,
   the `review_run_id` claim stamp for GT2 joins, and the
   `degraded_reason` echo closing the CP4 P2 driver gap; v9 adds the
-  pool-nudge row key below, and is the version this release
-  writes); v≤7 payloads
+  pool-nudge row key below; v10 (finder pool drain-stop, above)
+  is the version this release writes); v≤7 payloads
   read back unchanged via serde defaults. Tier 1 provider
   rows only (Experiential, OpenRouter, LiteLLM standard shape); see
   `docs/auto-review.md`.

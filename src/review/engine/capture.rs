@@ -52,9 +52,12 @@ use crate::review::{
 /// combined diff landed as a single assignment at 8. v9
 /// adds `pool_nudge_fired` to each stats row (L4-S2: the
 /// shared-pool 75% nudge, CAD-118 — visibility only; the
-/// pool still does not stop lanes); the current assignment
-/// is 9.
-pub const CAPTURE_SCHEMA_VERSION: u32 = 9;
+/// pool still does not stop lanes); v10 adds the `pool`
+/// break reason (L4-S3: the pool drain-stop is the first
+/// pool-applied stop — a new break-reason value on the wire
+/// mirrors the v7 precedent); the current assignment
+/// is 10.
+pub const CAPTURE_SCHEMA_VERSION: u32 = 10;
 /// Capture directory name under the daemon state dir.
 /// The store and the retention prune leg consume this
 /// const; the snapshot exclusion pins the same literal
@@ -180,6 +183,7 @@ pub enum CaptureLoopBreakReason {
     NoProgressStrikes,
     NoProgressOccurrence,
     NoProgressStagnation,
+    Pool,
 }
 
 /// Wire form of [`StallNudgeOutcome`]; see above.
@@ -252,6 +256,7 @@ impl CaptureLaneLoopStats {
                 LoopBreakReason::NoProgressStagnation => {
                     CaptureLoopBreakReason::NoProgressStagnation
                 }
+                LoopBreakReason::Pool => CaptureLoopBreakReason::Pool,
             },
             first_repeat_round: stats.first_repeat_round,
             first_strike_round: stats.first_strike_round,

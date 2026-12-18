@@ -1834,9 +1834,17 @@ const STATIC_TIER_A_LINE: &str = concat!(
 );
 
 fn ceiling_queue() -> Vec<ChatResponse> {
+    // The second response also carries an empty-findings
+    // body: in-loop it is ignored (tool calls take
+    // precedence), but a lane the S3 pool drain-stop ends
+    // at its round-1 check consumes it in the forced-final
+    // pass, which must still parse (legacy-join pin below).
+    let mut second =
+        tool_response_with_usage("c2", "read_file", r#"{"path":"src/main.rs"}"#, 30, 30);
+    second.content = Some(r#"{"findings":[]}"#.to_string());
     vec![
         tool_response_with_usage("c1", "search", r#"{"pattern":"println"}"#, 30, 30),
-        tool_response_with_usage("c2", "read_file", r#"{"path":"src/main.rs"}"#, 30, 30),
+        second,
     ]
 }
 
@@ -2281,10 +2289,14 @@ async fn mixed_run_golden_first_ok_model_and_usage() {
     );
 }
 
-/// All-ceiling twin: every lane exhausts the in-loop token
-/// ceiling (degraded-Ok, Rule 3) ⇒ publishes with empty wire
+/// All-ceiling twin: every lane exhausts a budget
+/// (degraded-Ok, Rule 3) ⇒ publishes with empty wire
 /// failures and the verbatim legacy `"; "` note join — never
-/// the WA-3 Err, never skipped clauses.
+/// the WA-3 Err, never skipped clauses. Under S3 the pool
+/// cap (300) binds below the summed walls (360), so the
+/// slowest lane in poll order pool-drains below its own
+/// wall while the lanes that reached theirs keep the
+/// `tokens` note (wall-first labelling).
 #[tokio::test]
 async fn all_ceiling_lanes_publish_legacy_join() {
     let root = tempdir("lanes-all-ceiling");
@@ -2304,7 +2316,10 @@ async fn all_ceiling_lanes_publish_legacy_join() {
     );
     let note = "incomplete review: token budget exhausted (120 tokens); \
                 findings emitted in a final pass";
-    let expected = format!("{note}; {note}; {note}");
+    let pool_note = "incomplete review: shared review token pool drained \
+                     (300 of 300 pool tokens spent); \
+                     findings emitted in a final pass";
+    let expected = format!("{note}; {note}; {pool_note}");
     assert_eq!(
         result.meta.degraded_reason.as_deref(),
         Some(expected.as_str()),

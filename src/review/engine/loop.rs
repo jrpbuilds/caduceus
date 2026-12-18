@@ -340,9 +340,12 @@ pub const VERIFIER_MINIMUM_TOKENS: u64 = 100_000;
 /// leaves only the carve. At recommended geometry (6M
 /// ceiling, B1 wall 1.8M × 3 lanes = 5.4M) the wall term
 /// binds below the carve, so the cap equals the summed lane
-/// walls and adds no constraint beyond them (the 75% nudge
-/// can still fire when pooled spend crosses it); for B2/B3
-/// the carve binds below the aggregate walls instead. The
+/// walls and the cap alone adds no constraint beyond them —
+/// but the S3 drain-stop line sits at cap less the other
+/// lanes' held floors, so a fully-contended hot pool still
+/// stops on the pool (the 75% nudge fires earlier, at
+/// pooled ≥ 75% of cap); for B2/B3 the carve binds below
+/// the aggregate walls instead. The
 /// pooled pre-gate cap in `mod.rs` (#640) shares this
 /// formula's SHAPE at nonzero ceilings but sizes its wall
 /// term from the raw bucket wall (gate-off semantics,
@@ -368,11 +371,12 @@ pub fn pool_cap_tokens(ceiling: u64, wall: u64, lanes: usize) -> u64 {
 /// lane's own floor is always borrowable
 /// by itself, and the floor releases when the lane exits
 /// (deadline-skipped or cancelled-while-queued lanes never
-/// register). S2 consumes the counter (the 75% nudge) and
-/// the register/release bookkeeping; S3 consumes
-/// `borrowable_for` for the floors-aware drain-stop. The
-/// pool is accounting only, observed at launch points and
-/// never waited on — lanes acquire nothing here.
+/// register). S2 shipped the counter (the 75% nudge) and
+/// the register/release bookkeeping; S3 adds the
+/// floors-aware drain-stop (`drained_for`, consuming
+/// `borrowable_for`). The pool is observed at round
+/// boundaries and never waited on — lanes acquire nothing
+/// here.
 #[derive(Debug)]
 pub struct FinderPool {
     cap: u64,
@@ -471,6 +475,27 @@ impl FinderPool {
         self.cap
             .saturating_sub(self.spent())
             .saturating_sub(others_held)
+    }
+
+    /// Drain-stop line (L4 S3): `lane` stops starting rounds
+    /// once nothing borrowable remains to it — pooled spend
+    /// has drawn the pool's remaining headroom down to the
+    /// other undrained lanes' unreleased floors. Undrained
+    /// siblings' floors are therefore never borrowed: each
+    /// sibling's own drain-stop fires with those floors
+    /// still inside the remaining headroom, and exits
+    /// (clean, drain, failure, deadline) release floors
+    /// back to lanes still running. The lane's own floor
+    /// stays spendable to the last token — at zero pooled
+    /// spend `borrowable_for` never drops below it (`new`)
+    /// — but that is an accounting invariant, not a rounds
+    /// guarantee: siblings landing in-flight responses
+    /// before this lane's first check can still draw
+    /// borrowable to zero, so a lane can pool-break at
+    /// round 0 (overshoot past the line is bounded by one
+    /// in-flight plus one forced-final response per lane).
+    pub fn drained_for(&self, lane: usize) -> bool {
+        self.borrowable_for(lane) == 0
     }
 }
 
@@ -1012,6 +1037,7 @@ pub(crate) async fn run_finder_loop<C: ChatClient>(
     inputs: &FinderInputs<'_>,
     budgets: LoopBudgets,
     lane: &LaneDef,
+    lane_index: usize,
     pool: Option<&FinderPool>,
 ) -> Result<FinderOutcome, super::LaneFailure> {
     let mut messages = build_messages(
@@ -1089,12 +1115,35 @@ pub(crate) async fn run_finder_loop<C: ChatClient>(
         // fire. Rounds are a backstop only: no nudge keys off
         // rounds-left, which at backstop distance would fire
         // effectively never (lead objection 3).
-        if budgets.max_tokens > 0 {
-            if finder_tokens >= budgets.max_tokens {
-                exhausted_reason = Some(format!("token budget exhausted ({finder_tokens} tokens)"));
-                break_reason = LoopBreakReason::Tokens;
+        if budgets.max_tokens > 0 && finder_tokens >= budgets.max_tokens {
+            exhausted_reason = Some(format!("token budget exhausted ({finder_tokens} tokens)"));
+            break_reason = LoopBreakReason::Tokens;
+            break;
+        }
+        // L4 S3 (CAD-118): pool drain-stop. Once nothing
+        // borrowable remains to this lane, it stops starting
+        // rounds and takes the B9 forced-final pass below
+        // with the distinct `pool` break reason — never the
+        // lane-wall `tokens` label when the pool is what
+        // bound (posted provenance and calibration censoring
+        // read the arm). Checked after cancel/deadline
+        // (their precedence is unchanged) and after the
+        // lane-local token wall above (a lane at its own
+        // wall keeps the wall label; the pool bounds every
+        // round the wall does not). No pool (ceiling off)
+        // → inert.
+        if let Some(pool) = pool {
+            if pool.drained_for(lane_index) {
+                exhausted_reason = Some(format!(
+                    "shared review token pool drained ({} of {} pool tokens spent)",
+                    pool.spent(),
+                    pool.cap()
+                ));
+                break_reason = LoopBreakReason::Pool;
                 break;
             }
+        }
+        if budgets.max_tokens > 0 {
             if !token_nudged_80 && finder_tokens as u128 * 100 >= budgets.max_tokens as u128 * 80 {
                 token_nudged_80 = true;
                 token_nudged_50 = true;
@@ -1120,9 +1169,9 @@ pub(crate) async fn run_finder_loop<C: ChatClient>(
         }
         // L4 S2 (CAD-118): shared-pool 75% nudge, once per
         // lane, at the same launch-point cadence as the token
-        // nudges above. Advisory only in S2 — the
-        // floors-aware drain-stop is S3, so the pool never
-        // ends a lane here.
+        // nudges above. The floors-aware drain-stop above
+        // ends the lane at the pool line; this nudge is the
+        // earlier soft signal.
         if !pool_nudged {
             if let Some(pool) = pool {
                 if pool.cap() > 0 && pool.spent() as u128 * 4 >= pool.cap() as u128 * 3 {
@@ -1670,6 +1719,16 @@ pub(crate) async fn run_finder_loop<C: ChatClient>(
         model_used = truncate_bytes(&final_response.model, MAX_MODEL_NAME_BYTES);
     }
     usage_responses.push(final_response.usage.clone());
+    // L4 S3 (CAD-118): the forced-final response is a finder
+    // call like any other — feed its countable tokens into
+    // the shared pool so siblings still looping see the
+    // true pooled spend, not the pre-forced-final total
+    // (gen-1 review, PR #680).
+    if let Some(pool) = pool {
+        if let Some(usage) = &final_response.usage {
+            pool.add_spent(countable_tokens(usage));
+        }
+    }
     if let Some(error) = final_response.refusal_error(inputs.secret.as_deref()) {
         // Final-pass refusal degrades like a final-call failure
         // (spec M3): the review publishes incomplete with the

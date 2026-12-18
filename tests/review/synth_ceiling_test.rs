@@ -2192,6 +2192,25 @@ fn coverage_report_partial_precedence() {
     );
     assert_eq!(stopped.partial_reason, Some("lane budget stop"));
 
+    // L4 S3 (gen-2, PR #680): a pool drain-stop is a budget
+    // stop (shared-pool exhaustion), never a convergence
+    // failure.
+    let pool_stops = vec![("core/correctness".to_string(), "pool")];
+    let pool_report = CoverageReport::new(
+        &prep,
+        &all_read,
+        &pool_stops,
+        false,
+        3,
+        false,
+        prep.changed_files.len(),
+    );
+    assert_eq!(
+        pool_report.partial_reason,
+        Some("lane budget stop"),
+        "pool drain-stop classifies as a budget stop"
+    );
+
     // Non-budget stops (decode / no-progress) must not be
     // mislabelled as budget stops (gen-1 suggestion).
     for label in ["decode", "no_progress_strikes", "no_progress_occurrence"] {

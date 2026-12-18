@@ -379,6 +379,7 @@ pub async fn run_engine<C: ChatClient>(
                             &finder_inputs,
                             lane_budgets,
                             lane,
+                            lane_index,
                             pool_inner.as_deref(),
                         )
                         .await
