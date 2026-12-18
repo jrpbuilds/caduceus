@@ -460,6 +460,107 @@ fn size_rotating_writer_failed_retry_stays_latched_until_next_gate() {
 }
 
 #[test]
+fn size_rotating_writer_partial_write_never_splits_record_across_rotation() {
+    // #474: tracing-appender's worker drives records through
+    // `write_all`, which loops `write` until the buffer is
+    // consumed. A partial `write` mid-record must suppress the
+    // rotation check on the next call so the record's tail can
+    // never land in an archive while its head stays live. The
+    // chunked `write` calls below simulate exactly that loop.
+    let root = tempdir("rotate-partial-record");
+    let path = root.join("processor.log");
+    let mut writer = SizeRotatingWriter::open(&path, 32, 2).expect("open");
+    let rec1 = b"{\"n\":1}\n";
+    for _ in 0..3 {
+        writer.write_all(rec1).expect("seed record");
+    }
+    // len = 24 < 32: no rotation yet. First half of record 2.
+    let rec2_head = b"{\"n\":2222";
+    let rec2_tail = b"22222}\n";
+    assert_eq!(
+        writer.write(rec2_head).expect("head chunk"),
+        rec2_head.len()
+    );
+    // len = 33 >= 32, but a partial write is in flight: this
+    // write must append the tail WITHOUT rotating first.
+    assert_eq!(
+        writer.write(rec2_tail).expect("tail chunk"),
+        rec2_tail.len()
+    );
+    assert!(
+        !archive_path(&path, 1).exists(),
+        "rotation must be suppressed while a partial write is in flight"
+    );
+    // Record complete and over the cap: the next write rotates.
+    writer
+        .write_all(b"{\"n\":3}\n")
+        .expect("next record rotates");
+    writer.flush().expect("flush");
+    drop(writer);
+
+    let archived = std::fs::read_to_string(archive_path(&path, 1)).expect("archive");
+    let expected_archive = "{\"n\":1}\n{\"n\":1}\n{\"n\":1}\n{\"n\":222222222}\n";
+    assert_eq!(
+        archived, expected_archive,
+        "archive lines must stay intact"
+    );
+    for line in archived.lines() {
+        let _: serde_json::Value =
+            serde_json::from_str(line).expect("archive line is intact JSON");
+    }
+    assert_eq!(
+        std::fs::read_to_string(&path).expect("live"),
+        "{\"n\":3}\n"
+    );
+}
+
+#[test]
+fn size_rotating_writer_failed_rotation_emits_warn_into_log() {
+    // #470 AC1: a failed rotation must leave a structured WARN
+    // in processor.log itself (visible via `caduceus logs`), not
+    // only the stderr line. The WARN is queued by the writer and
+    // flushed after the triggering record, once per episode.
+    let root = tempdir("rotate-fail-warn");
+    let path = root.join("processor.log");
+    std::fs::write(&path, b"{\"seed\":1}\n").unwrap();
+    // Block rotation the same way the failed-rotate test does:
+    // `.1` as a directory with `.2` a non-empty directory.
+    std::fs::create_dir(archive_path(&path, 1)).unwrap();
+    let blocked = archive_path(&path, 2);
+    std::fs::create_dir(&blocked).unwrap();
+    std::fs::write(blocked.join("keep"), b"x").unwrap();
+
+    let mut writer = SizeRotatingWriter::open(&path, 8, 2).expect("open");
+    writer
+        .write_all(b"{\"n\":2}\n")
+        .expect("triggering record appends");
+    writer.write_all(b"{\"n\":3}\n").expect("later record appends");
+    writer.flush().expect("flush");
+    drop(writer);
+
+    let live = std::fs::read_to_string(&path).expect("live");
+    let lines: Vec<&str> = live.lines().collect();
+    assert_eq!(lines.len(), 4, "seed + 2 records + 1 WARN: {live}");
+    let parsed: Vec<serde_json::Value> = lines
+        .iter()
+        .map(|l| serde_json::from_str(l).expect("line is intact JSON"))
+        .collect();
+    assert_eq!(parsed[2]["level"], "WARN");
+    assert_eq!(parsed[2]["fields"]["event"], "log_rotation_failed");
+    assert!(
+        parsed[2]["fields"]["message"]
+            .as_str()
+            .expect("message field")
+            .contains("rotation")
+    );
+    assert_eq!(
+        parsed.iter().filter(|v| v["level"] == "WARN").count(),
+        1,
+        "exactly one WARN per failure episode: {live}"
+    );
+}
+
+#[test]
 fn size_rotating_writer_open_drops_archives_above_keep_files() {
     let root = tempdir("rotate-prune-open");
     let path = root.join("processor.log");
