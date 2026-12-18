@@ -429,25 +429,27 @@ pub fn build_synth_input(findings: &[FindingV3], secret: Option<&str>) -> String
 /// HTML comment opener, or a fence-shaped line in the
 /// (scrubbed) reply — backtick fences and tilde fences alike
 /// (standard three-tilde runs and the daemon's own 6+ tilde
-/// runs), at column 0, indented, or blockquoted. Shape only —
-/// never echoes the match.
+/// runs), at column 0, indented, blockquoted at any nesting,
+/// or list-prefixed. Shape only — never echoes the match.
 fn synth_reply_has_forbidden_shape(text: &str) -> bool {
     text.contains("<!--")
         || text.contains("Provisional: no verifier yet")
         || text.lines().any(fence_shaped)
 }
 
-/// Line-anchored fence test (F7): leading spaces/tabs and an
-/// optional blockquote marker are stripped first, so indented
-/// and quoted fences trip the gate alike. Unlimited trim
-/// rather than CommonMark's three-space rule — overreach is
-/// the safe direction (worst case a fence-shaped prose line
-/// falls back to the template; findings are unaffected).
+/// Line-anchored fence test (F7): leading spaces/tabs and
+/// any run of blockquote/list markers (`>`, `-`, `*`, `+`,
+/// each followed by more trim) are stripped first, so
+/// indented, nested-quoted, and list-item fences trip the
+/// gate alike. Unlimited trim rather than CommonMark's
+/// three-space rule — overreach is the safe direction
+/// (worst case a fence-shaped prose line falls back to the
+/// template; findings are unaffected).
 fn fence_shaped(line: &str) -> bool {
-    let t = line.trim_start_matches([' ', '\t']);
-    let t = t
-        .strip_prefix('>')
-        .map_or(t, |r| r.trim_start_matches([' ', '\t']));
+    let mut t = line.trim_start_matches([' ', '\t']);
+    while let Some(rest) = t.strip_prefix(|c| matches!(c, '>' | '-' | '*' | '+')) {
+        t = rest.trim_start_matches([' ', '\t']);
+    }
     t.starts_with("```") || t.starts_with("~~~")
 }
 

@@ -1581,7 +1581,9 @@ async fn c20_terminal_errors_propagate() {
 /// #584 pin · L4 repair guard sums the stage accumulation:
 /// cluster 1 confirms at 600 countable tokens; cluster 2's
 /// first send (600, malformed) crosses the 1000 cap only
-/// stage-wide (600 + 600), so no repair send may fire.
+/// stage-wide (600 + 600), so no repair send may fire, and
+/// cluster 3 is budget-rowed unsent at the loop top (the
+/// guard's error row carries the crossing send's usage).
 #[tokio::test]
 async fn l4_repair_guard_uses_stage_accumulation() {
     let root = tempdir("verifier");
@@ -1604,11 +1606,11 @@ async fn l4_repair_guard_uses_stage_accumulation() {
         ),
         usage600(r#"{"verdict":"confirmed","confidence":90,"rationale":"missing agrees"}"#),
     ]);
-    let reps = vec![rep(), rep()];
+    let reps = vec![rep(), rep(), rep()];
     let rows = verify_clusters(&client, "fake-model", &reps, &prep, &h.tools, &inputs)
         .await
         .expect("batch rows, not errors");
-    assert_eq!(rows.len(), 2, "every cluster rowed");
+    assert_eq!(rows.len(), 3, "every cluster rowed");
     assert!(rows[0].outcome.is_some(), "cluster 1 verdict installed");
     assert_eq!(rows[0].attempts, 1, "cluster 1 first send accepted");
     assert_eq!(rows[0].sends, 1, "cluster 1 single send");
@@ -1619,7 +1621,52 @@ async fn l4_repair_guard_uses_stage_accumulation() {
     );
     assert_eq!(rows[1].attempts, 1, "no repair attempt");
     assert_eq!(rows[1].sends, 1, "no repair send");
+    assert_eq!(
+        rows[2].half,
+        VerifierHalf::Error(GateErrorClass::BudgetExhausted),
+        "cluster 3 budget-rowed at the loop top, never sent"
+    );
+    assert_eq!(rows[2].attempts, 0, "cluster 3 never attempted");
+    assert_eq!(rows[2].sends, 0, "cluster 3 never sent");
     assert_eq!(client.captured().len(), 2, "initial sends only");
+}
+
+/// #584 pin · an incoming `stage_before` seeds the stage
+/// accumulator: 500 prior + a 600-token malformed first send
+/// crosses the 1000 cap, so no repair send fires.
+#[tokio::test]
+async fn l4_stage_before_seeds_stage_accumulation() {
+    let root = tempdir("verifier");
+    let h = harness(&root).await;
+    let prep = prep_for(&h).await;
+    let mut inputs = inputs(&h.cfg, None);
+    inputs.token_cap = 1000;
+    inputs.stage_before = 500;
+    fn usage600(body: &str) -> CaduceusResult<ChatResponse> {
+        let mut r = json_response(body).expect("scripted reply");
+        r.usage = Some(TokenUsage {
+            prompt_tokens: Some(600),
+            completion_tokens: Some(0),
+            total_tokens: Some(600),
+        });
+        Ok(r)
+    }
+    let client = FakeClient::new(vec![usage600(
+        r#"{"verdict":"confirmed","confidence":90,"rationale":"missing agrees"}"#,
+    )]);
+    let reps = vec![rep()];
+    let rows = verify_clusters(&client, "fake-model", &reps, &prep, &h.tools, &inputs)
+        .await
+        .expect("batch rows, not errors");
+    assert_eq!(rows.len(), 1, "the single cluster rowed");
+    assert_eq!(
+        rows[0].half,
+        VerifierHalf::Error(GateErrorClass::BudgetExhausted),
+        "repair suppressed at the seeded cap"
+    );
+    assert_eq!(rows[0].attempts, 1, "no repair attempt");
+    assert_eq!(rows[0].sends, 1, "no repair send");
+    assert_eq!(client.captured().len(), 1, "initial send only");
 }
 
 /// C21 · No-tools + effort regression on every send,
