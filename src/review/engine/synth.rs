@@ -153,6 +153,15 @@ pub struct CoverageReport {
     pub examined_paths: usize,
     /// Reviewable files no lane read.
     pub not_examined: usize,
+    /// Priority-set size under L2 sampling: the head of the
+    /// priority-ordered reviewable set sampling engages on;
+    /// equals `reviewable` when sampling is not engaged.
+    pub priority_set: usize,
+    /// Priority-set files no lane read.
+    pub priority_unexamined: usize,
+    /// Sampling engaged: the priority set is smaller than the
+    /// reviewable set, so part of the set was never in scope.
+    pub sampled: bool,
     /// Prep-skipped total (sums `skipped_by_reason`).
     pub skipped_total: usize,
     /// Nonzero prep-skip counts by reason, deterministic order.
@@ -168,14 +177,26 @@ pub struct CoverageReport {
     pub partial_reason: Option<&'static str>,
 }
 
+/// L2 engagement (limit-defaults §1.3, design Q2): the priority
+/// set caps at ceil(0.4 x per-lane calls) reads; at or below the
+/// cap the set is the whole reviewable set and sampling never
+/// engages. A zero calls budget disables engagement.
+pub fn priority_set_size(reviewable: usize, max_calls: usize) -> usize {
+    if max_calls == 0 {
+        return reviewable;
+    }
+    reviewable.min(max_calls.saturating_mul(2).div_ceil(5))
+}
+
 impl CoverageReport {
     /// Assemble from prep, the union of tap-read paths across
     /// Ok lanes, per-lane stop labels, and the run-level facts
     /// (ceiling bound at either launch point, lanes that ran,
-    /// lanes lost to failure/skip). Precedence: token ceiling,
-    /// then no lane ran, then a budget-type lane stop, then a
-    /// non-converged lane stop (decode / no-progress), then a
-    /// lost lane, then unexamined files remain.
+    /// lanes lost to failure/skip, L2 priority-set size).
+    /// Precedence: token ceiling, then no lane ran, then a
+    /// budget-type lane stop, then a non-converged lane stop
+    /// (decode / no-progress), then a lost lane, then sampled
+    /// priority files unexamined, then unexamined files remain.
     pub fn new(
         prep: &PrepBundle,
         examined: &std::collections::HashSet<String>,
@@ -183,6 +204,7 @@ impl CoverageReport {
         ceiling_bound: bool,
         lanes_ran: usize,
         lane_unavailable: bool,
+        priority_set: usize,
     ) -> Self {
         let reviewable_paths: std::collections::HashSet<&str> =
             prep.changed_files.iter().map(|f| f.path.as_str()).collect();
@@ -191,6 +213,14 @@ impl CoverageReport {
             .filter(|p| reviewable_paths.contains(p.as_str()))
             .count();
         let not_examined = prep.changed_files.len() - examined_reviewable;
+        let priority_set = priority_set.min(prep.changed_files.len());
+        let sampled = priority_set < prep.changed_files.len();
+        let priority_unexamined = prep
+            .changed_files
+            .iter()
+            .take(priority_set)
+            .filter(|f| !examined.contains(&f.path))
+            .count();
         let mut skipped_by_reason: Vec<(&'static str, usize)> = Vec::new();
         for reason in [
             super::prep::SkipReason::SecretFile,
@@ -225,6 +255,8 @@ impl CoverageReport {
             Some("lane did not converge")
         } else if lane_unavailable {
             Some("lane unavailable")
+        } else if sampled && priority_unexamined > 0 {
+            Some("sampled files unexamined")
         } else if not_examined > 0 {
             Some("unexamined files remain")
         } else {
@@ -235,6 +267,9 @@ impl CoverageReport {
             examined_reviewable,
             examined_paths: examined.len(),
             not_examined,
+            priority_set,
+            priority_unexamined,
+            sampled,
             skipped_total: prep.skipped_files.len(),
             skipped_by_reason,
             lane_stops: lane_stops.to_vec(),
@@ -264,6 +299,12 @@ fn summary_coverage(report: &CoverageReport) -> String {
             "Prep-skipped: {} ({}).\n",
             report.skipped_total,
             parts.join(", ")
+        ));
+    }
+    if report.sampled {
+        out.push_str(&format!(
+            "Sampled (priority order): {} of {} priority file(s) unexamined.\n",
+            report.priority_unexamined, report.priority_set
         ));
     }
     if !report.lane_stops.is_empty() {

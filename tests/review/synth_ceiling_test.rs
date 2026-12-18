@@ -15,7 +15,9 @@ use caduceus::review::engine::prep::{
     build_prep, ChangedFile, PrepBundle, PrepInputs, SkipReason, SkippedFile,
 };
 use caduceus::review::engine::r#loop::LoopBudgets;
-use caduceus::review::engine::synth::{run_synth, CoverageReport, SynthOutcome, SYNTH_INSTRUCTION};
+use caduceus::review::engine::synth::{
+    build_summary, priority_set_size, run_synth, CoverageReport, SynthOutcome, SYNTH_INSTRUCTION,
+};
 use caduceus::review::engine::tools::RepoTools;
 use caduceus::review::engine::{run_engine, EngineInputs};
 use caduceus::review::{GateStratum, RepositoryId, ReviewTarget, TokenUsage, Verification};
@@ -2032,7 +2034,15 @@ fn coverage_report_groups_prep_skips_by_reason_exactly() {
         ["src/a.rs".to_string(), "src/outside.rs".to_string()]
             .into_iter()
             .collect();
-    let report = CoverageReport::new(&prep, &examined, &[], false, 3, false);
+    let report = CoverageReport::new(
+        &prep,
+        &examined,
+        &[],
+        false,
+        3,
+        false,
+        prep.changed_files.len(),
+    );
     assert_eq!(report.reviewable, 2);
     assert_eq!(report.examined_reviewable, 1);
     assert_eq!(report.examined_paths, 2, "outside-set reads still count");
@@ -2064,20 +2074,52 @@ fn coverage_report_partial_precedence() {
     let clean_stops = vec![("core/correctness".to_string(), "clean")];
     let rounds_stops = vec![("core/correctness".to_string(), "rounds")];
 
-    let ceiling = CoverageReport::new(&prep, &all_read, &rounds_stops, true, 3, false);
+    let ceiling = CoverageReport::new(
+        &prep,
+        &all_read,
+        &rounds_stops,
+        true,
+        3,
+        false,
+        prep.changed_files.len(),
+    );
     assert_eq!(ceiling.partial_reason, Some("token ceiling"));
 
-    let no_lane = CoverageReport::new(&prep, &all_read, &[], false, 0, false);
+    let no_lane = CoverageReport::new(
+        &prep,
+        &all_read,
+        &[],
+        false,
+        0,
+        false,
+        prep.changed_files.len(),
+    );
     assert_eq!(no_lane.partial_reason, Some("no finder lane ran"));
 
-    let stopped = CoverageReport::new(&prep, &all_read, &rounds_stops, false, 3, false);
+    let stopped = CoverageReport::new(
+        &prep,
+        &all_read,
+        &rounds_stops,
+        false,
+        3,
+        false,
+        prep.changed_files.len(),
+    );
     assert_eq!(stopped.partial_reason, Some("lane budget stop"));
 
     // Non-budget stops (decode / no-progress) must not be
     // mislabelled as budget stops (gen-1 suggestion).
     for label in ["decode", "no_progress_strikes", "no_progress_occurrence"] {
         let stops = vec![("core/correctness".to_string(), label)];
-        let report = CoverageReport::new(&prep, &all_read, &stops, false, 3, false);
+        let report = CoverageReport::new(
+            &prep,
+            &all_read,
+            &stops,
+            false,
+            3,
+            false,
+            prep.changed_files.len(),
+        );
         assert_eq!(
             report.partial_reason,
             Some("lane did not converge"),
@@ -2085,12 +2127,124 @@ fn coverage_report_partial_precedence() {
         );
     }
 
-    let unavailable = CoverageReport::new(&prep, &all_read, &clean_stops, false, 3, true);
+    let unavailable = CoverageReport::new(
+        &prep,
+        &all_read,
+        &clean_stops,
+        false,
+        3,
+        true,
+        prep.changed_files.len(),
+    );
     assert_eq!(unavailable.partial_reason, Some("lane unavailable"));
 
-    let clean = CoverageReport::new(&prep, &all_read, &clean_stops, false, 3, false);
+    let clean = CoverageReport::new(
+        &prep,
+        &all_read,
+        &clean_stops,
+        false,
+        3,
+        false,
+        prep.changed_files.len(),
+    );
     assert_eq!(clean.partial_reason, None);
     assert_eq!(clean.not_examined, 0);
+}
+
+fn sampled_coverage_prep(files: usize) -> PrepBundle {
+    let changed = |i: usize| ChangedFile {
+        path: format!("src/p{i}.rs"),
+        orig_path: None,
+        status: 'M',
+        diff: String::new(),
+        added_lines: Vec::new(),
+    };
+    PrepBundle {
+        schema_version: 1,
+        target: ReviewTarget {
+            repository: RepositoryId {
+                owner: "o".to_string(),
+                repo: "r".to_string(),
+            },
+            pull_request: 7,
+            head_sha: "h".to_string(),
+            base_sha: "b".to_string(),
+            base_ref: "main".to_string(),
+            merge_base: "b".to_string(),
+        },
+        pr_title: String::new(),
+        pr_body: String::new(),
+        discussion: String::new(),
+        changed_files: (0..files).map(changed).collect(),
+        skipped_files: Vec::new(),
+        prior_findings: Vec::new(),
+    }
+}
+
+#[test]
+fn coverage_report_sampled_priority_unexamined_is_named_partial() {
+    // L2 S3: with sampling engaged (priority set smaller than the
+    // reviewable set), unexamined priority files are named in the
+    // partial reason and the summary — a sampled review never
+    // claims clean scope, even with every lane converged clean.
+    let prep = sampled_coverage_prep(6);
+    let examined: std::collections::HashSet<String> =
+        ["src/p0.rs".to_string(), "src/p1.rs".to_string()]
+            .into_iter()
+            .collect();
+    let clean_stops = vec![("core/correctness".to_string(), "clean")];
+    let report = CoverageReport::new(&prep, &examined, &clean_stops, false, 3, false, 3);
+    assert!(report.sampled, "priority set below reviewable set");
+    assert_eq!(report.priority_set, 3);
+    assert_eq!(report.priority_unexamined, 1, "p2 is in the priority head");
+    assert_eq!(report.partial_reason, Some("sampled files unexamined"));
+    let summary = build_summary(&prep, &[], &[], None, false, 0, &report);
+    assert!(
+        summary.contains("Sampled (priority order): 1 of 3 priority file(s) unexamined."),
+        "{summary}"
+    );
+    assert!(
+        summary.contains("Verdict scope: partial (sampled files unexamined)."),
+        "{summary}"
+    );
+    assert!(
+        !summary.contains("clean over the examined set"),
+        "sampled scope never reads clean: {summary}"
+    );
+}
+
+#[test]
+fn coverage_report_sampled_tail_only_keeps_generic_reason() {
+    // Whole priority head examined but sampled tail untouched:
+    // the generic unexamined reason stands (sampling is not the
+    // dominant cause to name — the head was covered).
+    let prep = sampled_coverage_prep(6);
+    let examined: std::collections::HashSet<String> = [
+        "src/p0.rs".to_string(),
+        "src/p1.rs".to_string(),
+        "src/p2.rs".to_string(),
+    ]
+    .into_iter()
+    .collect();
+    let clean_stops = vec![("core/correctness".to_string(), "clean")];
+    let report = CoverageReport::new(&prep, &examined, &clean_stops, false, 3, false, 3);
+    assert!(report.sampled);
+    assert_eq!(report.priority_unexamined, 0);
+    assert_eq!(report.partial_reason, Some("unexamined files remain"));
+}
+
+#[test]
+fn priority_set_size_engages_only_above_forty_percent_of_calls() {
+    // Engagement (design Q2): priority set caps at ceil(0.4 x calls);
+    // below the cap the set is the whole reviewable set (no sampling).
+    assert_eq!(priority_set_size(200, 384), 154, "B3 calls cap the set");
+    assert_eq!(priority_set_size(60, 384), 60, "under cap: no sampling");
+    assert_eq!(priority_set_size(5, 160), 5, "B0 never engages");
+    assert_eq!(
+        priority_set_size(200, 0),
+        200,
+        "no calls budget: no engagement"
+    );
 }
 
 #[tokio::test]
