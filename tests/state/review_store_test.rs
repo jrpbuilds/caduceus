@@ -846,7 +846,11 @@ fn sqlite_history_append_and_lookups_preserve_order_and_duplicates() {
 
     let all = store.history_for_repository(&sample_repository()).unwrap();
     let ids: Vec<&str> = all.iter().map(|r| r.review_run_id.as_str()).collect();
-    assert_eq!(ids, ["run-s1", "run-s2", "run-s3"], "append order preserved");
+    assert_eq!(
+        ids,
+        ["run-s1", "run-s2", "run-s3"],
+        "append order preserved"
+    );
 
     let by_pr = store
         .history_for_pull_request(&sample_repository(), PR)
@@ -865,6 +869,69 @@ fn sqlite_history_append_and_lookups_preserve_order_and_duplicates() {
     assert!(wrong_pr.is_empty(), "other PR has no rows");
 
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn review_history_retention_prunes_expired_keeps_latest_per_head() {
+    fn aged(run_id: &str, sha: &str, generation: u64, days_ago: i64) -> ReviewHistoryRow {
+        let mut row = history_row(run_id, sha, generation);
+        row.completed_at = Utc::now() - chrono::Duration::days(days_ago);
+        row
+    }
+    for use_sqlite in [false, true] {
+        let dir = tempdir("rv-hist-retention");
+        let store = if use_sqlite {
+            ReviewStore::open_sqlite(&dir).unwrap()
+        } else {
+            ReviewStore::open(&dir).unwrap()
+        };
+        let old_same = aged("run-old-same", SHA_A, 1, 200);
+        let mid_same = aged("run-mid-same", SHA_A, 2, 100);
+        let old_other = aged("run-old-other", SHA_B, 1, 200);
+        let fresh_other = aged("run-fresh-other", SHA_B, 2, 1);
+        let expected_bytes = (old_same.result_json.len() + old_other.result_json.len()) as u64;
+        for row in [old_same, mid_same, old_other, fresh_other] {
+            store.append_history(row).unwrap();
+        }
+
+        let (pruned, bytes) =
+            caduceus::state::review::prune_expired_review_history(&dir, 90, use_sqlite).unwrap();
+        assert_eq!(
+            pruned, 2,
+            "expired non-latest rows pruned (sqlite={use_sqlite})"
+        );
+        assert_eq!(bytes, expected_bytes, "pruned result_json bytes reported");
+
+        let remaining = store.history_for_repository(&sample_repository()).unwrap();
+        let ids: Vec<&str> = remaining.iter().map(|r| r.review_run_id.as_str()).collect();
+        assert_eq!(
+            ids,
+            ["run-mid-same", "run-fresh-other"],
+            "newest row per (repo, pr, head) survives regardless of age"
+        );
+
+        let (again, again_bytes) =
+            caduceus::state::review::prune_expired_review_history(&dir, 90, use_sqlite).unwrap();
+        assert_eq!((again, again_bytes), (0, 0), "second sweep is a no-op");
+
+        let (huge, huge_bytes) =
+            caduceus::state::review::prune_expired_review_history(&dir, 36_501, use_sqlite)
+                .unwrap();
+        assert_eq!(
+            (huge, huge_bytes),
+            (0, 0),
+            "century-plus window prunes nothing"
+        );
+        assert_eq!(
+            store
+                .history_for_repository(&sample_repository())
+                .unwrap()
+                .len(),
+            2
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }
 
 #[test]

@@ -571,6 +571,69 @@ async fn quarantine_marker_retention_sweep_on_tick() {
 }
 
 #[tokio::test]
+async fn review_history_retention_sweep_on_tick() {
+    use rusqlite::params;
+
+    let base = tempfile::Builder::new()
+        .prefix("caduceus-tick-history-retention-")
+        .tempdir_in(std::env::current_dir().unwrap())
+        .expect("base");
+    let mut cfg = tick_config(base.path(), vec!["owner/r".to_string()], None, None);
+    cfg.state_backend = "sqlite".to_string();
+    std::fs::create_dir_all(&cfg.state_dir).expect("mkdir state");
+
+    // Seed history rows directly in SQLite (the tick retention leg
+    // is SQL-only and never opens the ReviewStore). Two expired
+    // rows share SHA_A with a fresh third row, so both expired
+    // rows are prunable; the lone SHA_B row is the newest for its
+    // head and must survive despite its age.
+    let old = (chrono::Utc::now() - chrono::Duration::days(200)).to_rfc3339();
+    let fresh = chrono::Utc::now().to_rfc3339();
+    let sha_a = "a".repeat(40);
+    let sha_b = "b".repeat(40);
+    {
+        let conn = caduceus::state::store::open_in(&cfg.state_dir).expect("open store");
+        for (run_id, sha, completed_at) in [
+            ("hist-old-1", sha_a.as_str(), old.as_str()),
+            ("hist-old-2", sha_a.as_str(), old.as_str()),
+            ("hist-fresh", sha_a.as_str(), fresh.as_str()),
+            ("hist-other-old", sha_b.as_str(), old.as_str()),
+        ] {
+            conn.execute(
+                "INSERT INTO review_history
+                 (review_run_id, owner, repo, pull_request, head_sha,
+                  review_generation, completed_at, result_json)
+                 VALUES (?1, 'owner', 'r', 42, ?2, 1, ?3, '{}')",
+                params![run_id, sha, completed_at],
+            )
+            .expect("seed history row");
+        }
+    }
+
+    let server = MockServer::start().await;
+    let outcome = run_tick(cfg.clone(), &server).await.expect("tick");
+    assert_eq!(outcome, TickOutcome::IdleEmpty);
+
+    let conn = caduceus::state::store::open_in(&cfg.state_dir).expect("reopen store");
+    let count_for = |run_id: &str| -> i64 {
+        conn.query_row(
+            "SELECT COUNT(*) FROM review_history WHERE review_run_id = ?1",
+            params![run_id],
+            |row| row.get(0),
+        )
+        .expect("count run rows")
+    };
+    assert_eq!(count_for("hist-old-1"), 0, "expired superseded row pruned");
+    assert_eq!(count_for("hist-old-2"), 0, "expired superseded row pruned");
+    assert_eq!(count_for("hist-fresh"), 1, "fresh row retained");
+    assert_eq!(
+        count_for("hist-other-old"),
+        1,
+        "newest row per head retained regardless of age"
+    );
+}
+
+#[tokio::test]
 async fn run_artifact_retention_sweep_on_tick() {
     let base = tempfile::Builder::new()
         .prefix("caduceus-tick-runs-retention-")

@@ -1996,13 +1996,9 @@ pub(crate) fn persist_state_map_sqlite(
 /// Decode one `review_history` result row (the eight-column
 /// SELECT shape shared by every history query) into a validated
 /// [`ReviewHistoryRow`].
-fn decode_history_row(
-    row: &rusqlite::Row<'_>,
-    db_path: &Path,
-) -> CaduceusResult<ReviewHistoryRow> {
-    let decode = |e: rusqlite::Error| {
-        corrupt(db_path, format!("cannot decode review history row: {e}"))
-    };
+fn decode_history_row(row: &rusqlite::Row<'_>, db_path: &Path) -> CaduceusResult<ReviewHistoryRow> {
+    let decode =
+        |e: rusqlite::Error| corrupt(db_path, format!("cannot decode review history row: {e}"));
     let review_run_id: String = row.get(0).map_err(decode)?;
     let owner: String = row.get(1).map_err(decode)?;
     let repo: String = row.get(2).map_err(decode)?;
@@ -2063,10 +2059,11 @@ pub(crate) fn persist_history_sqlite(
     conn: &rusqlite::Connection,
     history: &ReviewHistoryFile,
 ) -> CaduceusResult<()> {
-    // INSERT-only: history is append-only (AC3) — no UPDATE/DELETE
-    // method exists on this store. The unique run_id PK makes a
-    // re-append idempotent no-op at the SQL level while the store's
-    // duplicate check makes the second append a hard error above.
+    // Bulk-import insert-only (the migration path). The unique
+    // run_id PK makes a re-import idempotent no-op at the SQL
+    // level. The one DELETE path in this store is retention
+    // pruning (`prune_expired_review_history_sqlite`), which
+    // protection-guards the newest row per (repo, pr, head).
     for row in &history.rows {
         conn.execute(
             "INSERT INTO review_history
@@ -2101,9 +2098,7 @@ pub(crate) fn persist_history_sqlite(
 fn duplicate_history_error(run_id: &str) -> CaduceusError {
     CaduceusError::StateCorrupt {
         path: PathBuf::from("<review-history>"),
-        message: format!(
-            "duplicate review_run_id {run_id} — completed runs are never re-appended"
-        ),
+        message: format!("duplicate review_run_id {run_id} — completed runs are never re-appended"),
     }
 }
 
@@ -2142,6 +2137,154 @@ fn append_history_sqlite(
         return Err(duplicate_history_error(&row.review_run_id));
     }
     Ok(())
+}
+
+/// Rows deletable by retention share one predicate: completed
+/// before the cutoff AND not the newest row for their
+/// `(owner, repo, pull_request, head_sha)` tuple. The
+/// newest-row protection is load-bearing — the publication
+/// finalize path requires the latest history row for its head
+/// to exist (`history_for_head_sha(...).last()`), so a pending
+/// publication's row must never age out from under it.
+const HISTORY_RETENTION_PREDICATE: &str = "h.completed_at < ?1 AND EXISTS \
+    (SELECT 1 FROM review_history n \
+     WHERE n.owner = h.owner AND n.repo = h.repo \
+       AND n.pull_request = h.pull_request AND n.head_sha = h.head_sha \
+       AND n.rowid > h.rowid)";
+
+/// Prune review-history rows older than `retention_days`,
+/// returning `(rows_pruned, result_json_bytes_pruned)` for
+/// honest operator reporting. The newest row per `(repo, pr,
+/// head_sha)` tuple is always retained (see
+/// [`HISTORY_RETENTION_PREDICATE`]). Windows past ~100 years
+/// prune nothing (nothing can be that old, and the bound keeps
+/// the date math overflow-free). SQLite deletes in batches of
+/// 1000 inside one immediate transaction; the JSON legacy leg
+/// rewrites the file only when something was pruned.
+pub fn prune_expired_review_history(
+    state_dir: &Path,
+    retention_days: u64,
+    use_sqlite: bool,
+) -> CaduceusResult<(u64, u64)> {
+    if retention_days > 36_500 {
+        return Ok((0, 0));
+    }
+    // The 36_500-day bound above keeps this subtraction inside
+    // chrono's representable range (same idiom as the attic sweep).
+    let cutoff = Utc::now() - chrono::TimeDelta::days(retention_days as i64);
+    if use_sqlite {
+        prune_expired_review_history_sqlite(state_dir, &cutoff.to_rfc3339())
+    } else {
+        prune_expired_review_history_json(state_dir, cutoff)
+    }
+}
+
+fn prune_expired_review_history_sqlite(
+    state_dir: &Path,
+    cutoff_rfc3339: &str,
+) -> CaduceusResult<(u64, u64)> {
+    let db_path = state_dir.join(crate::state::store::DB_FILENAME);
+    let conn = crate::state::store::open_in(state_dir)?;
+    conn.execute("BEGIN IMMEDIATE", [])
+        .map_err(|e| CaduceusError::StateCorrupt {
+            path: db_path.clone(),
+            message: format!("cannot begin review history retention transaction: {e}"),
+        })?;
+    let outcome = prune_expired_review_history_sqlite_inner(&conn, cutoff_rfc3339);
+    match &outcome {
+        Ok(_) => {
+            conn.execute("COMMIT", [])
+                .map_err(|e| CaduceusError::StateCorrupt {
+                    path: db_path.clone(),
+                    message: format!("cannot commit review history retention: {e}"),
+                })?;
+        }
+        Err(_) => {
+            let _ = conn.execute("ROLLBACK", []);
+        }
+    }
+    outcome
+}
+
+fn prune_expired_review_history_sqlite_inner(
+    conn: &rusqlite::Connection,
+    cutoff_rfc3339: &str,
+) -> CaduceusResult<(u64, u64)> {
+    let count_sql = format!(
+        "SELECT COUNT(*), COALESCE(SUM(LENGTH(result_json)), 0) \
+         FROM review_history h WHERE {HISTORY_RETENTION_PREDICATE}"
+    );
+    let (rows, bytes): (i64, i64) = conn
+        .query_row(&count_sql, params![cutoff_rfc3339], |row| {
+            Ok((row.get(0)?, row.get(1)?))
+        })
+        .map_err(|e| corrupt_store(format!("cannot count expired review history rows: {e}")))?;
+    if rows == 0 {
+        return Ok((0, 0));
+    }
+    let delete_sql = format!(
+        "DELETE FROM review_history WHERE rowid IN \
+         (SELECT rowid FROM review_history h WHERE {HISTORY_RETENTION_PREDICATE} LIMIT 1000)"
+    );
+    let mut pruned: u64 = 0;
+    loop {
+        let removed = conn
+            .execute(&delete_sql, params![cutoff_rfc3339])
+            .map_err(|e| corrupt_store(format!("cannot prune expired review history rows: {e}")))?;
+        pruned += removed as u64;
+        if removed == 0 {
+            break;
+        }
+    }
+    Ok((pruned, bytes.max(0) as u64))
+}
+
+fn prune_expired_review_history_json(
+    state_dir: &Path,
+    cutoff: DateTime<Utc>,
+) -> CaduceusResult<(u64, u64)> {
+    let path = state_dir.join(REVIEW_HISTORY_FILENAME);
+    let mut file = load_history_json(&path)?;
+    // Newest-row protection, same rule as the SQLite predicate:
+    // the last row per (owner, repo, pr, head) in append order
+    // is never pruned, however old.
+    let mut last_index: BTreeMap<(String, String, u64, String), usize> = BTreeMap::new();
+    for (index, row) in file.rows.iter().enumerate() {
+        last_index.insert(
+            (
+                row.repository.owner.to_lowercase(),
+                row.repository.repo.to_lowercase(),
+                row.pull_request,
+                row.head_sha.clone(),
+            ),
+            index,
+        );
+    }
+    let mut kept: Vec<ReviewHistoryRow> = Vec::with_capacity(file.rows.len());
+    let mut pruned: u64 = 0;
+    let mut bytes: u64 = 0;
+    for (index, row) in file.rows.into_iter().enumerate() {
+        let key = (
+            row.repository.owner.to_lowercase(),
+            row.repository.repo.to_lowercase(),
+            row.pull_request,
+            row.head_sha.clone(),
+        );
+        let protected = last_index.get(&key) == Some(&index);
+        if !protected && row.completed_at < cutoff {
+            pruned += 1;
+            bytes += row.result_json.len() as u64;
+        } else {
+            kept.push(row);
+        }
+    }
+    if pruned > 0 {
+        file.rows = kept;
+        let body = serialize_review_history(&file)?;
+        atomic_write(&path, body.as_bytes())?;
+        sync_dir(state_dir)?;
+    }
+    Ok((pruned, bytes))
 }
 
 fn load_ci_rejections_sqlite(

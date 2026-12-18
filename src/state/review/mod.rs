@@ -58,8 +58,9 @@ pub(crate) use state::{
 };
 pub use state::{
     parse_review_ci_rejections, parse_review_history, parse_review_queue_state,
-    parse_review_state_map, serialize_review_ci_rejections, serialize_review_history,
-    serialize_review_queue_state, serialize_review_state_map, ReviewStateMap, ReviewStore,
+    parse_review_state_map, prune_expired_review_history, serialize_review_ci_rejections,
+    serialize_review_history, serialize_review_queue_state, serialize_review_state_map,
+    ReviewStateMap, ReviewStore,
 };
 
 use crate::review::ReviewTarget;
