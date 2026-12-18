@@ -1040,6 +1040,7 @@ pub async fn run_engine<C: ChatClient>(
         run_id: ulid::Ulid::generate().to_string(),
         meta_stamp: &result.meta,
         degraded: capture_degraded,
+        degraded_reason: summary_degraded,
         finder_outcome: &outcome,
         clusters,
         verified: &verified_all,

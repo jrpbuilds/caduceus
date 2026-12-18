@@ -44,12 +44,11 @@ use crate::review::{
 /// on stats rows plus pooled/dominant/ceiling/wall on the
 /// record — visibility only, nothing enforces against
 /// these fields); v7 adds the `no_progress_stagnation`
-/// break reason (#572 F2); v8 is the consolidated USD +
-/// #562-slice-6 bump (CAD-119): `TokenUsage` gains canonical
-/// legs and cost witnesses (serde-defaulted, so v≤7 payloads
-/// still read), plus slice-6 producers next to USD visibility
-/// echoes (synth outcome/attempts, ceiling pre-gate, USD
-/// ceiling and pooled judged spend — all visibility only).
+/// break reason (#572 F2); v8 is the consolidated bump:
+/// USD legs/witnesses plus #562 slice-6 producers and USD
+/// visibility echoes (CAD-119; serde-defaulted, so v≤7
+/// payloads still read), the `review_run_id` claim stamp
+/// (GT2), and the `degraded_reason` echo (CP4 P2).
 /// The combined diff lands as a single assignment at 8.
 pub const CAPTURE_SCHEMA_VERSION: u32 = 8;
 /// Capture directory name under the daemon state dir.
@@ -73,12 +72,24 @@ pub struct CaptureRecord {
     pub capture_schema_version: u32,
     /// ULID; also the persisted file's name stem.
     pub run_id: String,
+    /// Queue-claim ULID (history's `review_run_id`), stamped
+    /// by `persist_capture` at the write seam so captures join
+    /// deterministically to their history row (GT2); empty on
+    /// pre-v8 rows read back and on records never persisted
+    /// through the seam. `run_id` above stays the file stem.
+    #[serde(default)]
+    pub review_run_id: String,
     /// Provenance echo of the run meta (never a stratum input).
     pub engine_version: String,
     /// Rubric stamp as written to the blob (echo).
     pub rubric_version: Option<u32>,
     pub gate_ran: bool,
     pub degraded: bool,
+    /// Scrubbed degraded-driver reason echo (CP4 P2/F-D1):
+    /// the same note the published summary carries; `None`
+    /// when the run did not degrade and on the partial path.
+    #[serde(default)]
+    pub degraded_reason: Option<String>,
     pub started_at: Option<DateTime<Utc>>,
     pub finished_at: Option<DateTime<Utc>>,
     /// Per-stage usage kept separate, never merged (DV-8).
@@ -396,6 +407,9 @@ pub struct CaptureAssembly<'a> {
     /// `gate_ran`, run timestamps).
     pub meta_stamp: &'a RunMetaV3,
     pub degraded: bool,
+    /// Scrubbed degraded-driver reason (CP4 P2); echoed
+    /// onto the record beside `degraded`.
+    pub degraded_reason: Option<String>,
     pub finder_outcome: &'a FinderOutcome,
     pub clusters: &'a [Cluster],
     pub verified: &'a [VerifiedCluster],
@@ -674,10 +688,12 @@ pub fn assemble_capture(input: CaptureAssembly<'_>) -> CaptureRecord {
     CaptureRecord {
         capture_schema_version: CAPTURE_SCHEMA_VERSION,
         run_id: input.run_id,
+        review_run_id: String::new(),
         engine_version: input.meta_stamp.engine_version.clone(),
         rubric_version: input.meta_stamp.rubric_version,
         gate_ran: input.meta_stamp.gate_ran,
         degraded: input.degraded,
+        degraded_reason: input.degraded_reason,
         started_at: input.meta_stamp.started_at,
         finished_at: input.meta_stamp.finished_at,
         finder_usage_responses: input.finder_outcome.usage_responses.clone(),
@@ -794,10 +810,12 @@ pub fn assemble_partial_capture(input: PartialCaptureAssembly<'_>) -> CaptureRec
     CaptureRecord {
         capture_schema_version: CAPTURE_SCHEMA_VERSION,
         run_id: input.run_id,
+        review_run_id: String::new(),
         engine_version: super::synth::ENGINE_VERSION.to_string(),
         rubric_version: None,
         gate_ran: false,
         degraded: true,
+        degraded_reason: None,
         started_at: input.started_at,
         finished_at: input.finished_at,
         finder_usage_responses,
@@ -939,7 +957,17 @@ fn capture_dir_has_future_schema(dir: &Path) -> bool {
 /// upsert-on-older branch is load-bearing: without it a
 /// future bump would leave an older stamp silently
 /// disabling the scan while newer records accumulate.
-pub fn persist_capture(state_dir: &Path, record: &CaptureRecord) -> CapturePersist {
+pub fn persist_capture(
+    state_dir: &Path,
+    record: &CaptureRecord,
+    review_run_id: &str,
+) -> CapturePersist {
+    // GT2 join stamp: the claim ULID is written onto a clone
+    // at this one seam (both complete and partial paths); the
+    // caller's record is never mutated, and the file stem
+    // keeps the capture's own `run_id`.
+    let mut stamped = record.clone();
+    stamped.review_run_id = review_run_id.to_string();
     let dir = state_dir.join(CAPTURE_DIR_NAME);
     match fs::symlink_metadata(&dir) {
         Ok(metadata) => {
@@ -980,7 +1008,7 @@ pub fn persist_capture(state_dir: &Path, record: &CaptureRecord) -> CapturePersi
     }
 
     let path = dir.join(format!("run-{}.json", record.run_id));
-    let Ok(data) = serde_json::to_vec(record) else {
+    let Ok(data) = serde_json::to_vec(&stamped) else {
         return CapturePersist::Skipped("capture_write_failed");
     };
     match atomic_write_0600(&path, &data) {

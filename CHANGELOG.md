@@ -17,9 +17,11 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/).
   nano-USD per Mtok per model, required while the ceiling is set), then
   labelled partial-legs and totals fallbacks, then $0 with a counted
   missing-coverage note; discounted/charged figures stay telemetry only.
-  Capture schema bumps to v7 (usage legs and cost witnesses, synth
-  outcome/attempts echoes, USD ceiling and pooled judged-spend echoes);
-  v≤6 payloads read back unchanged via serde defaults. Tier 1 provider
+  Capture schema bumps to v8 (usage legs and cost witnesses, synth
+  outcome/attempts echoes, USD ceiling and pooled judged-spend echoes,
+  the `review_run_id` claim stamp for GT2 joins, and the
+  `degraded_reason` echo closing the CP4 P2 driver gap); v≤7 payloads
+  read back unchanged via serde defaults. Tier 1 provider
   rows only (Experiential, OpenRouter, LiteLLM standard shape); see
   `docs/auto-review.md`.
 - **LLM-provider circuit gate for review claims (#615, slice 1).**

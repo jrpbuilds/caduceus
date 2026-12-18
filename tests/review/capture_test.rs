@@ -206,6 +206,7 @@ fn assembly<'a>(
         run_id: ulid::Ulid::generate().to_string(),
         meta_stamp,
         degraded: false,
+        degraded_reason: None,
         finder_outcome: finder,
         clusters,
         verified,
@@ -869,10 +870,14 @@ fn h1_store_dir_mode_and_symlink_refusal() {
     let meta = meta();
     let finder = finder_outcome(Vec::new(), Vec::new());
     let record = assemble_capture(assembly(&meta, &finder, &[], &[], &[], &no_truncation()));
-    let outcome = persist_capture(&state, &record);
+    let outcome = persist_capture(&state, &record, "claim-h1");
     assert!(
         matches!(outcome, CapturePersist::Written(_)),
         "fresh persist writes the record"
+    );
+    assert_eq!(
+        record.review_run_id, "",
+        "persist stamps a clone; the caller's record is never mutated"
     );
     assert_eq!(
         mode_of(&state.join(CAPTURE_DIR_NAME)),
@@ -888,7 +893,7 @@ fn h1_store_dir_mode_and_symlink_refusal() {
     std::fs::create_dir_all(&state2).expect("state2 dir");
     std::fs::create_dir_all(&target).expect("target dir");
     std::os::unix::fs::symlink(&target, state2.join(CAPTURE_DIR_NAME)).expect("plant symlink");
-    let outcome = persist_capture(&state2, &record);
+    let outcome = persist_capture(&state2, &record, "claim-h1");
     assert!(
         matches!(outcome, CapturePersist::Skipped("capture_dir_refused")),
         "symlinked capture dir refused"
@@ -912,7 +917,7 @@ fn h2_file_mode_naming_and_distinct_runs() {
     let mut first = assembly(&meta, &finder, &[], &[], &[], &truncated);
     let first_run_id = ulid::Ulid::generate().to_string();
     first.run_id = first_run_id.clone();
-    let first_path = match persist_capture(&state, &assemble_capture(first)) {
+    let first_path = match persist_capture(&state, &assemble_capture(first), "claim-h2") {
         CapturePersist::Written(path) => path,
         CapturePersist::Skipped(_) => panic!("first persist skipped"),
     };
@@ -926,10 +931,15 @@ fn h2_file_mode_naming_and_distinct_runs() {
         format!("run-{first_run_id}.json"),
         "capture file naming is run-<ulid>.json"
     );
+    let first_text = std::fs::read_to_string(&first_path).expect("first capture readable");
+    assert!(
+        first_text.contains("\"review_run_id\":\"claim-h2\""),
+        "written record carries the claim ULID stamp (GT2 join)"
+    );
 
     let mut second = assembly(&meta, &finder, &[], &[], &[], &truncated);
     second.run_id = ulid::Ulid::generate().to_string();
-    let second_path = match persist_capture(&state, &assemble_capture(second)) {
+    let second_path = match persist_capture(&state, &assemble_capture(second), "claim-h2b") {
         CapturePersist::Written(path) => path,
         CapturePersist::Skipped(_) => panic!("second persist skipped"),
     };
@@ -952,7 +962,7 @@ fn h3_future_schema_refuses_and_current_passes() {
     let meta = meta();
     let finder = finder_outcome(Vec::new(), Vec::new());
     let record = assemble_capture(assembly(&meta, &finder, &[], &[], &[], &no_truncation()));
-    let outcome = persist_capture(&state, &record);
+    let outcome = persist_capture(&state, &record, "claim-h1");
     assert!(
         matches!(outcome, CapturePersist::Skipped("future_capture_schema")),
         "future schema refuses the persist"
@@ -972,7 +982,7 @@ fn h3_future_schema_refuses_and_current_passes() {
     )
     .expect("plant current record");
     std::fs::remove_file(&future_path).expect("remove future record");
-    let outcome = persist_capture(&state, &record);
+    let outcome = persist_capture(&state, &record, "claim-h1");
     assert!(
         matches!(outcome, CapturePersist::Written(_)),
         "current schema twin persists normally"
@@ -993,7 +1003,7 @@ fn h4_unwritable_dir_skips_without_error() {
     let meta = meta();
     let finder = finder_outcome(Vec::new(), Vec::new());
     let record = assemble_capture(assembly(&meta, &finder, &[], &[], &[], &no_truncation()));
-    let outcome = persist_capture(&state, &record);
+    let outcome = persist_capture(&state, &record, "claim-h1");
     std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))
         .expect("restore capture dir mode");
     assert!(
@@ -1379,7 +1389,7 @@ fn schema_stamp_machine_cells() {
         std::fs::create_dir_all(&dir).expect("capture dir");
         std::fs::write(stamp_path(&dir), "99").expect("seed future stamp");
         std::fs::write(dir.join("run-GARBAGE.json"), b"not json").expect("plant garbage");
-        let outcome = persist_capture(&state, &empty_record());
+        let outcome = persist_capture(&state, &empty_record(), "claim-empty");
         assert!(
             matches!(outcome, CapturePersist::Skipped("future_capture_schema")),
             "future stamp refuses without scanning"
@@ -1402,7 +1412,7 @@ fn schema_stamp_machine_cells() {
             br#"{"capture_schema_version":99}"#,
         )
         .expect("plant future record");
-        let outcome = persist_capture(&state, &empty_record());
+        let outcome = persist_capture(&state, &empty_record(), "claim-empty");
         assert!(
             matches!(outcome, CapturePersist::Skipped("future_capture_schema")),
             "scan fallback finds the future record"
@@ -1419,7 +1429,7 @@ fn schema_stamp_machine_cells() {
         let state = root.join("state");
         let dir = state.join(CAPTURE_DIR_NAME);
         std::fs::create_dir_all(&dir).expect("capture dir");
-        let outcome = persist_capture(&state, &empty_record());
+        let outcome = persist_capture(&state, &empty_record(), "claim-empty");
         assert!(
             matches!(outcome, CapturePersist::Written(_)),
             "clean dir persists"
@@ -1434,7 +1444,7 @@ fn schema_stamp_machine_cells() {
         let dir = state.join(CAPTURE_DIR_NAME);
         std::fs::create_dir_all(&dir).expect("capture dir");
         std::fs::write(stamp_path(&dir), "0").expect("seed older stamp");
-        let outcome = persist_capture(&state, &empty_record());
+        let outcome = persist_capture(&state, &empty_record(), "claim-empty");
         assert!(
             matches!(outcome, CapturePersist::Written(_)),
             "older stamp scans clean and persists"
@@ -1449,7 +1459,7 @@ fn schema_stamp_machine_cells() {
         let dir = state.join(CAPTURE_DIR_NAME);
         std::fs::create_dir_all(&dir).expect("capture dir");
         std::fs::write(stamp_path(&dir), "not-a-version").expect("seed malformed stamp");
-        let outcome = persist_capture(&state, &empty_record());
+        let outcome = persist_capture(&state, &empty_record(), "claim-empty");
         assert!(
             matches!(outcome, CapturePersist::Written(_)),
             "malformed stamp falls back to a clean scan"
@@ -1470,7 +1480,7 @@ fn schema_stamp_machine_cells() {
             br#"{"capture_schema_version":99}"#,
         )
         .expect("plant future record");
-        let outcome = persist_capture(&state, &empty_record());
+        let outcome = persist_capture(&state, &empty_record(), "claim-empty");
         assert!(
             matches!(outcome, CapturePersist::Skipped("future_capture_schema")),
             "malformed stamp still scans and refuses"
@@ -1497,7 +1507,7 @@ fn v3_record_in_dir_self_heals_under_v4_writer() {
     std::fs::write(stamp_path(&dir), "3").expect("seed v3 stamp");
     let v3 = br#"{"capture_schema_version":3,"run_id":"01V3ROW","finder_lane_usage_responses":[]}"#;
     std::fs::write(dir.join("run-01V3ROW.json"), v3).expect("plant v3 record");
-    let outcome = persist_capture(&state, &empty_record());
+    let outcome = persist_capture(&state, &empty_record(), "claim-empty");
     assert!(
         matches!(outcome, CapturePersist::Written(_)),
         "v3 dir persists under the v4 writer"
@@ -1590,7 +1600,7 @@ fn schema_stamp_symlink_is_replaced_never_followed() {
     std::fs::write(&victim, "99").expect("plant victim");
     std::os::unix::fs::symlink(&victim, stamp_path(&dir)).expect("plant stamp symlink");
 
-    let outcome = persist_capture(&state, &empty_record());
+    let outcome = persist_capture(&state, &empty_record(), "claim-empty");
     assert!(
         matches!(outcome, CapturePersist::Written(_)),
         "symlink stamp treated as absent; clean scan persists"
@@ -1628,7 +1638,7 @@ fn schema_stamp_fifo_is_scan_fallback_never_opened() {
         .expect("mkfifo runs");
     assert!(status.success(), "fifo stamp planted");
 
-    let outcome = persist_capture(&state, &empty_record());
+    let outcome = persist_capture(&state, &empty_record(), "claim-empty");
     assert!(
         matches!(outcome, CapturePersist::Written(_)),
         "fifo stamp treated as absent; clean scan persists"
@@ -1651,7 +1661,7 @@ fn uncreatable_capture_dir_is_unavailable() {
     std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o500))
         .expect("make parent read-only");
 
-    let outcome = persist_capture(&state, &empty_record());
+    let outcome = persist_capture(&state, &empty_record(), "claim-empty");
     std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o700))
         .expect("restore parent mode");
     assert!(
@@ -1983,6 +1993,7 @@ fn o6_ok_capture_carries_lane_strata_and_echo_verbatim() {
         run_id: ulid::Ulid::generate().to_string(),
         meta_stamp: &meta,
         degraded: false,
+        degraded_reason: None,
         finder_outcome: &finder,
         clusters: &[],
         verified: &[],
@@ -2260,7 +2271,7 @@ fn o6_partial_persists_and_future_dir_refuses() {
         review_usd_ceiling_micro: 0,
         pooled_judged_micro_usd: 0,
     });
-    let outcome = persist_capture(&state, &record);
+    let outcome = persist_capture(&state, &record, "claim-h1");
     let path = match outcome {
         CapturePersist::Written(path) => path,
         CapturePersist::Skipped(_) => panic!("partial persist skipped"),
@@ -2280,7 +2291,7 @@ fn o6_partial_persists_and_future_dir_refuses() {
         br#"{"capture_schema_version":99}"#,
     )
     .expect("plant future record");
-    let outcome = persist_capture(&state2, &record);
+    let outcome = persist_capture(&state2, &record, "claim-h1");
     assert!(
         matches!(outcome, CapturePersist::Skipped("future_capture_schema")),
         "future schema refuses the partial persist"
@@ -2342,7 +2353,8 @@ fn pooled_finder_attribution_from_lane_rows() {
     let record = assemble_capture(CaptureAssembly {
         run_id: ulid::Ulid::generate().to_string(),
         meta_stamp: &meta,
-        degraded: false,
+        degraded: true,
+        degraded_reason: Some("verifier gate incomplete: usd_ceiling_pre_gate".to_string()),
         finder_outcome: &finder,
         clusters: &[],
         verified: &[],
@@ -2387,6 +2399,16 @@ fn pooled_finder_attribution_from_lane_rows() {
     );
     assert_eq!(record.review_token_ceiling, 6_000_000);
     assert_eq!(record.bucket_token_wall, 1_800_000);
+    assert!(record.degraded, "v8 test run reads degraded");
+    assert_eq!(
+        record.degraded_reason.as_deref(),
+        Some("verifier gate incomplete: usd_ceiling_pre_gate"),
+        "v8 echoes the scrubbed degraded-driver reason (CP4 P2)"
+    );
+    assert_eq!(
+        record.review_run_id, "",
+        "assembled records carry no claim stamp until persist (GT2)"
+    );
     assert_eq!(
         record.synth_outcome.as_deref(),
         Some("synth_final"),
@@ -2415,6 +2437,7 @@ fn pooled_finder_attribution_from_lane_rows() {
         "\"ceiling_pre_gate\":true",
         "\"review_usd_ceiling_micro\":750000",
         "\"pooled_judged_micro_usd\":301200",
+        "\"degraded_reason\":\"verifier gate incomplete: usd_ceiling_pre_gate\"",
     ] {
         assert!(json.contains(key), "capture JSON carries {key}");
     }
@@ -2472,6 +2495,10 @@ fn pooled_finder_attribution_partial_rows() {
     assert_eq!(
         record.review_usd_ceiling_micro, 0,
         "partial rows echo the unset USD ceiling sentinel"
+    );
+    assert_eq!(
+        record.degraded_reason, None,
+        "partial rows carry no degraded-driver reason (CP4 P2)"
     );
 
     let empty = assemble_partial_capture(PartialCaptureAssembly {
