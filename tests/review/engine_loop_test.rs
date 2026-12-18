@@ -1837,10 +1837,11 @@ async fn loop_stats_diet_excuse_counted() {
 /// F1 (#572): cyclic diet-recovery re-reads across 6 paths.
 /// Each re-read's previous result was diet-truncated, so the
 /// diet excuse applies — but recoveries after the first per
-/// pair count toward the occurrence counters, so the cycle
-/// breaks via the detector at round 31 (big0's 5th recovery:
-/// first free, then 4 counted zero-growth repeats) instead
-/// of running to the round wall. Findings survive the break.
+/// pair count toward the occurrence counters and advance the
+/// stagnation streak, so the cycle breaks via the detector
+/// at round 18 (stagnation; the occurrence arm would bind at
+/// round 31) instead of running to the round wall. Findings
+/// survive the break.
 #[tokio::test]
 async fn loop_stats_cyclic_recovery_breaks_via_detector() {
     let root = tempdir("loop-stats-cyclic-recovery");
@@ -1879,6 +1880,71 @@ async fn loop_stats_cyclic_recovery_breaks_via_detector() {
         stats.diet_excuses_taken >= 5,
         "cycle ran on diet-recovery excuses: {}",
         stats.diet_excuses_taken
+    );
+    assert!(stats.final_pass_ran);
+}
+
+/// Counted-recovery occurrence arm (#572 F1 regression pin):
+/// big0 is re-read after each block of 5 hit-searches (new
+/// evidence every block, so the stagnation streak resets and
+/// strikes never accumulate). Each big0 re-read is a diet
+/// recovery (5 newer keys evict it); recoveries after the
+/// first advance its counters, so the zero-growth occurrence
+/// cap breaks the lane at round 31 (5th recovery) via
+/// `NoProgressOccurrence` — the arm the pure cyclic fixture
+/// no longer reaches because stagnation binds first there.
+#[tokio::test]
+async fn loop_stats_counted_recoveries_break_via_occurrence_arm() {
+    let root = tempdir("loop-stats-counted-recovery-occurrence");
+    let h = harness_with_big_files(&root).await;
+    let prep = prep_for(&h).await;
+    let mut script: Vec<ChatResponse> = Vec::new();
+    let mut id = 0;
+    let mut pattern = 0;
+    id += 1;
+    script.push(tool_response(
+        &format!("c{id}"),
+        "read_file",
+        r#"{"path":"src/big0.txt"}"#,
+    ));
+    for _block in 0..5 {
+        for _ in 0..5 {
+            id += 1;
+            script.push(tool_response(
+                &format!("c{id}"),
+                "search",
+                &format!(r#"{{"pattern":"line {pattern} of"}}"#),
+            ));
+            pattern += 1;
+        }
+        id += 1;
+        script.push(tool_response(
+            &format!("c{id}"),
+            "read_file",
+            r#"{"path":"src/big0.txt"}"#,
+        ));
+    }
+    script.push(json_response(FINDING_JSON));
+    let client = FakeClient::laned(script, vec![], vec![], vec![verifier_confirmed()]);
+    let (result, capture) = run_engine(
+        &client,
+        &prep,
+        &h.tools,
+        &inputs(&h.cfg, LoopBudgets::default()),
+    )
+    .await
+    .expect("counted-recovery lane completes via the final pass");
+    assert_eq!(result.review.expect("review").findings.len(), 1);
+    let stats = correctness_stats(&capture);
+    assert_eq!(
+        stats.break_reason,
+        CaptureLoopBreakReason::NoProgressOccurrence
+    );
+    assert_eq!(stats.rounds_run, 31);
+    assert_eq!(stats.diet_excuses_taken, 5);
+    assert_eq!(
+        stats.max_pair_occurrences, 5,
+        "first serve plus 4 counted recoveries"
     );
     assert!(stats.final_pass_ran);
 }
