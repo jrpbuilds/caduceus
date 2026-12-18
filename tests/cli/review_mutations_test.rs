@@ -2,7 +2,9 @@
 //!
 //! Drives the binary against BOTH backends and checks dry-run
 //! locklessness, daemon.lock contention, claim-file refusal, phase
-//! guards, generation/publication semantics, and envelope version.
+//! guards, generation/publication semantics, envelope version, and
+//! (CAD-56 S2 / #476) multi-entry ambiguity refusal plus
+//! NeedsAttention recovery.
 
 use std::fs;
 use std::path::Path;
@@ -529,4 +531,186 @@ fn bare_queue_defaults_to_list() {
         .output()
         .unwrap();
     assert_success(&output);
+}
+
+fn seed_needs_attention(store: &ReviewStore, repository: &RepositoryId, pr: u64, sha: &str) {
+    store.enqueue_review(&target(repository, pr, sha)).unwrap();
+    let claimed = store
+        .acquire_next_review("RUN-NA", std::process::id(), Utc::now())
+        .unwrap()
+        .unwrap();
+    store
+        .route_review_to_needs_attention(
+            claimed.claim,
+            "mutation violation",
+            "test-seed",
+            "operator review required",
+        )
+        .unwrap();
+    let snap = store.review_queue_snapshot().unwrap();
+    let entry = snap.entries.values().next().unwrap();
+    assert_eq!(entry.phase, ReviewPhase::NeedsAttention);
+}
+
+fn seed_two_failed(store: &ReviewStore, repository: &RepositoryId, pr: u64) {
+    seed_failed(store, repository, pr, &"a".repeat(40));
+    seed_failed(store, repository, pr, &"b".repeat(40));
+    let snap = store.review_queue_snapshot().unwrap();
+    assert_eq!(snap.entries.len(), 2, "two terminal entries seeded");
+    assert!(snap
+        .entries
+        .values()
+        .all(|entry| entry.phase == ReviewPhase::Failed));
+}
+
+#[test]
+fn ambiguous_entries_refuse_reset_and_reprocess_cli() {
+    // CAD-56 S2 (#476): two terminal entries for one (repo, pr)
+    // must refuse through the CLI matcher (`find_unique_entry`) on
+    // both commands, in dry-run and live modes, on both backends.
+    // Degrading the matcher to first-match-wins fails this pin.
+    for backend in [Backend::Json, Backend::Sqlite] {
+        for (command, pr) in [("reset", 30_u64), ("reprocess", 31_u64)] {
+            let dir = tempdir(&format!("review-ambig-{command}-{backend:?}"));
+            let store = open_store(&dir, backend);
+            let repository = repo("Owner", "Repo");
+            seed_two_failed(&store, &repository, pr);
+            let pr_text = pr.to_string();
+            for dry_run in [true, false] {
+                let mut args: Vec<&str> = vec!["review", command, "Owner/Repo", pr_text.as_str()];
+                if dry_run {
+                    args.push("--dry-run");
+                }
+                let output = run_cli(&dir, backend, &args);
+                assert!(
+                    !output.status.success(),
+                    "ambiguous {command} must refuse (dry_run={dry_run}); got {}",
+                    combined(&output)
+                );
+                assert!(
+                    combined(&output).contains(&format!(
+                        "ambiguous {command} for owner/repo#{pr}: 2 queue entries"
+                    )),
+                    "got {}",
+                    combined(&output)
+                );
+            }
+            // Refusals mutated nothing.
+            let store = open_store(&dir, backend);
+            let snap = store.review_queue_snapshot().unwrap();
+            assert_eq!(snap.entries.len(), 2);
+            assert!(snap
+                .entries
+                .values()
+                .all(|entry| entry.phase == ReviewPhase::Failed));
+        }
+    }
+}
+
+#[test]
+fn ambiguous_entries_refuse_store_reset_and_reprocess() {
+    // Store-level twins (#476): direct `reset_review` /
+    // `reprocess_review` calls refuse through
+    // `find_unique_entry_mut` with the identical ambiguity message.
+    for backend in [Backend::Json, Backend::Sqlite] {
+        let dir = tempdir(&format!("review-ambig-store-{backend:?}"));
+        let store = open_store(&dir, backend);
+        let repository = repo("Owner", "Repo");
+        seed_two_failed(&store, &repository, 32);
+        match store.reset_review(&repository, 32) {
+            Ok(_) => panic!("ambiguous store reset must refuse"),
+            Err(caduceus::CaduceusError::Queue { context, stderr }) => {
+                assert_eq!(context, "reset");
+                assert!(
+                    stderr.contains("ambiguous reset for owner/repo#32: 2 queue entries"),
+                    "got {stderr}"
+                );
+            }
+            Err(other) => panic!("expected Queue error, got {other:?}"),
+        }
+        match store.reprocess_review(&repository, 32) {
+            Ok(_) => panic!("ambiguous store reprocess must refuse"),
+            Err(caduceus::CaduceusError::Queue { context, stderr }) => {
+                assert_eq!(context, "reprocess");
+                assert!(
+                    stderr.contains("ambiguous reprocess for owner/repo#32: 2 queue entries"),
+                    "got {stderr}"
+                );
+            }
+            Err(other) => panic!("expected Queue error, got {other:?}"),
+        }
+        let snap = store.review_queue_snapshot().unwrap();
+        assert_eq!(snap.entries.len(), 2);
+        assert!(snap
+            .entries
+            .values()
+            .all(|entry| entry.phase == ReviewPhase::Failed));
+    }
+}
+
+#[test]
+fn reset_needs_attention_to_queued_preserves_generation() {
+    // CAD-56 S2 (#476): NeedsAttention is the fourth terminal
+    // phase reset admits (Failed/Skipped landed earlier pins).
+    for backend in [Backend::Json, Backend::Sqlite] {
+        let dir = tempdir(&format!("review-reset-na-{backend:?}"));
+        let store = open_store(&dir, backend);
+        let repository = repo("Owner", "Repo");
+        seed_needs_attention(&store, &repository, 33, &"n".repeat(40));
+        let output = run_cli(
+            &dir,
+            backend,
+            &["review", "reset", "Owner/Repo", "33", "--json"],
+        );
+        assert_success(&output);
+        let envelope = parse_json(&output);
+        assert_eq!(envelope["payload"]["previous_phase"], "needs_attention");
+        assert_eq!(envelope["payload"]["review_generation"], 1);
+        let store = open_store(&dir, backend);
+        let entry = store
+            .review_queue_snapshot()
+            .unwrap()
+            .entries
+            .values()
+            .next()
+            .unwrap()
+            .clone();
+        assert_eq!(entry.phase, ReviewPhase::Queued);
+        assert_eq!(entry.review_generation, 1);
+        assert_eq!(entry.attempts, 0);
+        assert!(entry.blocked_source.is_none());
+        assert!(entry.blocked_recovery_hint.is_none());
+    }
+}
+
+#[test]
+fn reprocess_needs_attention_bumps_generation() {
+    for backend in [Backend::Json, Backend::Sqlite] {
+        let dir = tempdir(&format!("review-reprocess-na-{backend:?}"));
+        let store = open_store(&dir, backend);
+        let repository = repo("Owner", "Repo");
+        seed_needs_attention(&store, &repository, 34, &"n".repeat(40));
+        let output = run_cli(
+            &dir,
+            backend,
+            &["review", "reprocess", "Owner/Repo", "34", "--json"],
+        );
+        assert_success(&output);
+        let envelope = parse_json(&output);
+        assert_eq!(envelope["payload"]["previous_generation"], 1);
+        assert_eq!(envelope["payload"]["new_generation"], 2);
+        let store = open_store(&dir, backend);
+        let entry = store
+            .review_queue_snapshot()
+            .unwrap()
+            .entries
+            .values()
+            .next()
+            .unwrap()
+            .clone();
+        assert_eq!(entry.phase, ReviewPhase::Queued);
+        assert_eq!(entry.review_generation, 2);
+        assert!(entry.blocked_source.is_none());
+        assert!(entry.blocked_recovery_hint.is_none());
+    }
 }
