@@ -178,8 +178,10 @@ fn summary_prefixes(degraded: Option<&str>, provisional: bool) -> String {
 
 /// Skipped-files / drop-histogram / truncated-clusters lines
 /// shared by the template and accepted summaries (B2). Each
-/// block leads with a blank line, matching the counts line's
-/// trailing newline in both compositions.
+/// block leads with a newline: in the template composition it
+/// forms a blank line after the counts line (which carries a
+/// trailing newline); in the accepted composition it merely
+/// terminates the footer line (which has none).
 fn summary_provenance(
     prep: &PrepBundle,
     drops: &[(String, u64)],
