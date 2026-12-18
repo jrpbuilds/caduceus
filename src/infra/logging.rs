@@ -26,7 +26,7 @@
 //! the log stream.
 
 use std::fs::{File, OpenOptions};
-use std::io::{self, IsTerminal, Write};
+use std::io::{self, IsTerminal, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -77,11 +77,17 @@ const ROTATION_RETRY_WRITES: u64 = 1024;
 /// the same instant can race — do not point two daemons at one
 /// `log_path` on purpose.
 ///
-/// A failed rotation does not drop later records. The writer notes
-/// the error once on stderr per failure episode and queues a
-/// structured `WARN` line for the log itself (#470), keeps
-/// appending to the file it has open, and retries rotation after a
-/// bounded number of further writes.
+/// A failed rotation degrades the writer instead of appending
+/// without bound (L7). The writer notes the error once on stderr
+/// per failure episode and queues a structured `WARN` line for
+/// the log itself (#470), keeps appending while the live file is
+/// under twice `max_bytes`, and retries rotation after a bounded
+/// number of further writes. Past that bound records are dropped
+/// (counted, with a backed-off stderr warning) until a retry
+/// succeeds; recovery queues a structured recovered line carrying
+/// the dropped count. `doctor` derives the degraded state from
+/// the last failed/recovered pair in the log tail
+/// ([`rotation_degraded`]).
 ///
 /// Rotation only fires at record boundaries: while a partial
 /// `write` is in flight (the non-blocking worker's `write_all` loop
@@ -114,6 +120,11 @@ pub struct SizeRotatingWriter {
     /// in-flight record completes (#470). Emitting a tracing
     /// event from inside `write` would re-enter this writer.
     pending_rotation_warn: Option<String>,
+    /// Records dropped while degraded past the bound, this
+    /// failure episode.
+    dropped_records: u64,
+    /// Dropped records since the last stderr backoff warning.
+    dropped_since_warn: u64,
 }
 
 impl SizeRotatingWriter {
@@ -137,6 +148,8 @@ impl SizeRotatingWriter {
             writes_since_retry: 0,
             partial_in_flight: false,
             pending_rotation_warn: None,
+            dropped_records: 0,
+            dropped_since_warn: 0,
         })
     }
 
@@ -148,10 +161,18 @@ impl SizeRotatingWriter {
         !self.rotation_broken && self.rotation_configured()
     }
 
+    /// Live-file size ceiling while rotation is failing: twice
+    /// the rotation size, so a degraded episode overshoots the
+    /// configured bound by at most one `max_bytes` (plus one
+    /// in-flight record) before writes start dropping.
+    fn degraded_cap(&self) -> u64 {
+        self.max_bytes.saturating_mul(2)
+    }
+
     fn disable_rotation(&mut self, err: &io::Error) {
         if !self.rotation_announced {
             eprintln!(
-                "caduceus: processor log rotation failing ({err}); appending to {} and retrying",
+                "caduceus: processor log rotation failing ({err}); bounding {} writes and retrying",
                 self.path.display()
             );
             self.rotation_announced = true;
@@ -178,7 +199,7 @@ impl SizeRotatingWriter {
             "timestamp": Utc::now().format("%Y-%m-%dT%H:%M:%S%.6fZ").to_string(),
             "level": "WARN",
             "fields": {
-                "message": "processor log rotation failed; appending unbounded until a retry succeeds",
+                "message": "processor log rotation failed; writes are bounded and dropped beyond the bound until rotation recovers",
                 "event": "log_rotation_failed",
                 "error": redact(&err),
                 "path": self.path.display().to_string(),
@@ -267,6 +288,29 @@ impl SizeRotatingWriter {
         }
     }
 
+    /// Write the recovery line after a successful retry,
+    /// carrying how many records the degraded bound dropped.
+    /// Best-effort like the failure WARN.
+    fn flush_rotation_recovered(&mut self) {
+        let dropped = std::mem::take(&mut self.dropped_records);
+        self.dropped_since_warn = 0;
+        let value = serde_json::json!({
+            "timestamp": Utc::now().format("%Y-%m-%dT%H:%M:%S%.6fZ").to_string(),
+            "level": "WARN",
+            "fields": {
+                "message": "processor log rotation recovered",
+                "event": "log_rotation_recovered",
+                "dropped_records": dropped,
+                "path": self.path.display().to_string(),
+            },
+            "target": "caduceus::logging",
+        });
+        let line = format!("{value}\n");
+        if self.file.write_all(line.as_bytes()).is_ok() {
+            self.len = self.len.saturating_add(line.len() as u64);
+        }
+    }
+
     /// Retry a rotation a previous failure disabled. Success clears
     /// the broken latch (and re-arms the stderr announcement);
     /// failure stays latched without re-announcing.
@@ -275,10 +319,62 @@ impl SizeRotatingWriter {
             Ok(()) => {
                 self.rotation_broken = false;
                 self.rotation_announced = false;
+                self.flush_rotation_recovered();
             }
             Err(err) => self.disable_rotation(&err),
         }
     }
+}
+
+/// Whether the log at `path` is in a rotation-failed (degraded)
+/// episode: the newest `log_rotation_failed` marker in the file
+/// has no later `log_rotation_recovered` marker after it.
+///
+/// Scans backwards from the end in chunks so the common case
+/// (markers near the tail) stays cheap on multi-megabyte logs
+/// while remaining correct however much was written since the
+/// failure. A missing or unreadable file reports `false` —
+/// degraded is a positive signal, never a guess.
+pub fn rotation_degraded(path: &Path) -> bool {
+    let Ok(mut file) = File::open(path) else {
+        return false;
+    };
+    let Ok(len) = file.metadata().map(|m| m.len()) else {
+        return false;
+    };
+    const CHUNK: u64 = 64 * 1024;
+    let mut end = len;
+    // Head of the already-scanned newer text, so a marker
+    // spanning a chunk boundary is still matched whole.
+    let mut newer_head = String::new();
+    while end > 0 {
+        let start = end.saturating_sub(CHUNK);
+        if file.seek(SeekFrom::Start(start)).is_err() {
+            return false;
+        }
+        let mut buf = vec![0u8; (end - start) as usize];
+        if file.read_exact(&mut buf).is_err() {
+            return false;
+        }
+        let mut text = String::from_utf8_lossy(&buf).into_owned();
+        text.push_str(&newer_head);
+        // The first marker found scanning older-ward is the
+        // newest in the file: a failed marker with no recovered
+        // marker after it (in this or newer text, already
+        // scanned marker-free) means still degraded.
+        if let Some(failed) = text.rfind("log_rotation_failed") {
+            return match text.rfind("log_rotation_recovered") {
+                Some(recovered) => failed > recovered,
+                None => true,
+            };
+        }
+        if text.rfind("log_rotation_recovered").is_some() {
+            return false;
+        }
+        newer_head = text.chars().take(32).collect();
+        end = start;
+    }
+    false
 }
 
 impl Write for SizeRotatingWriter {
@@ -303,6 +399,32 @@ impl Write for SizeRotatingWriter {
             } else if let Err(err) = self.rotate() {
                 self.disable_rotation(&err);
             }
+        }
+        // Degraded bound: while rotation is failing the live
+        // file may grow to twice the rotation size; beyond that,
+        // records are dropped — counted, with a backed-off
+        // stderr warning — instead of appending without bound.
+        // Dropped writes already advanced the retry gate above,
+        // so recovery probes continue while dropping. Mid-record
+        // remainders always finish their record (the
+        // `partial_in_flight` guard above), overshooting the
+        // bound by at most one record.
+        if !self.partial_in_flight
+            && self.rotation_broken
+            && self.rotation_configured()
+            && self.len >= self.degraded_cap()
+        {
+            self.dropped_records = self.dropped_records.saturating_add(1);
+            self.dropped_since_warn = self.dropped_since_warn.saturating_add(1);
+            if self.dropped_since_warn >= ROTATION_RETRY_WRITES {
+                self.dropped_since_warn = 0;
+                eprintln!(
+                    "caduceus: processor log rotation still failing; dropped {} record(s) so far to keep {} bounded",
+                    self.dropped_records,
+                    self.path.display()
+                );
+            }
+            return Ok(buf.len());
         }
         let n = self.file.write(buf)?;
         self.len = self.len.saturating_add(n as u64);

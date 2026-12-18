@@ -15,7 +15,7 @@
 
 use caduceus::logging::{
     archive_path, build_test_subscriber, init, init_for_test, is_initialised, redact,
-    SizeRotatingWriter,
+    rotation_degraded, SizeRotatingWriter,
 };
 #[path = "../fixtures/mod.rs"]
 mod fixtures;
@@ -337,7 +337,11 @@ fn size_rotating_writer_zero_max_bytes_never_rotates() {
 fn size_rotating_writer_failed_rotate_keeps_appending() {
     let root = tempdir("rotate-fail");
     let path = root.join("processor.log");
-    std::fs::write(&path, b"0123456789").unwrap();
+    // Seed past the 1024-byte rotation size so the first write
+    // attempts rotation. The degraded bound is twice the size,
+    // so the failure WARN plus both records still append (L7:
+    // drops only start past the bound).
+    std::fs::write(&path, "0123456789".repeat(103)).unwrap();
     // `.2` is a non-empty directory, so shifting `.1` onto it fails
     // and rotation must give up without dropping later appends.
     std::fs::create_dir(archive_path(&path, 1)).unwrap();
@@ -345,7 +349,7 @@ fn size_rotating_writer_failed_rotate_keeps_appending() {
     std::fs::create_dir(&blocked).unwrap();
     std::fs::write(blocked.join("keep"), b"x").unwrap();
 
-    let mut writer = SizeRotatingWriter::open(&path, 8, 2).expect("open");
+    let mut writer = SizeRotatingWriter::open(&path, 1024, 2).expect("open");
     writer.write_all(b"AAA").expect("first write still appends");
     writer
         .write_all(b"BBB")
@@ -579,7 +583,12 @@ fn size_rotating_writer_failed_rotation_emits_warn_into_log() {
     // flushed after the triggering record, once per episode.
     let root = tempdir("rotate-fail-warn");
     let path = root.join("processor.log");
-    std::fs::write(&path, b"{\"seed\":1}\n").unwrap();
+    // Seed past the 1024-byte rotation size so the first record
+    // attempts rotation; the degraded bound (2x size) stays
+    // above seed + records + WARN so both records append (L7:
+    // past the bound records drop instead).
+    let seed = format!("{{\"seed\":1,\"pad\":\"{}\"}}\n", "x".repeat(1024));
+    std::fs::write(&path, seed.as_bytes()).unwrap();
     // Block rotation the same way the failed-rotate test does:
     // `.1` as a directory with `.2` a non-empty directory.
     std::fs::create_dir(archive_path(&path, 1)).unwrap();
@@ -587,7 +596,7 @@ fn size_rotating_writer_failed_rotation_emits_warn_into_log() {
     std::fs::create_dir(&blocked).unwrap();
     std::fs::write(blocked.join("keep"), b"x").unwrap();
 
-    let mut writer = SizeRotatingWriter::open(&path, 8, 2).expect("open");
+    let mut writer = SizeRotatingWriter::open(&path, 1024, 2).expect("open");
     writer
         .write_all(b"{\"n\":2}\n")
         .expect("triggering record appends");
@@ -688,4 +697,99 @@ fn size_rotating_writer_reopens_after_another_process_rotates() {
 
     assert_eq!(std::fs::read(&path).unwrap(), b"bbb");
     assert_eq!(std::fs::read(archive_path(&path, 1)).unwrap(), b"aaa");
+}
+
+#[test]
+fn rotation_failure_bounds_writes_and_recovers() {
+    let root = tempdir("rotate-degraded");
+    let path = root.join("processor.log");
+    // Induce rotation failure the same way the failed-rotate
+    // test does: `.1` as a directory with `.2` a non-empty
+    // directory, so shifting archives onto `.2` always fails.
+    let blocker1 = archive_path(&path, 1);
+    std::fs::create_dir(&blocker1).unwrap();
+    let blocker2 = archive_path(&path, 2);
+    std::fs::create_dir(&blocker2).unwrap();
+    std::fs::write(blocker2.join("keep"), b"x").unwrap();
+
+    let record = [b'x'; 100];
+    let mut writer = SizeRotatingWriter::open(&path, 4096, 2).expect("open");
+    // 300 records = 30,000 bytes attempted against a 4096 cap.
+    for _ in 0..300 {
+        writer.write_all(&record).expect("write while degraded");
+    }
+    writer.flush().expect("flush");
+    let degraded_len = std::fs::metadata(&path).unwrap().len();
+    assert!(
+        degraded_len < 9000,
+        "degraded writes must stay bounded near 2*4096, got {degraded_len}"
+    );
+    assert!(
+        rotation_degraded(&path),
+        "doctor-facing degraded state must read from the failed marker"
+    );
+
+    // Recovery: clear the blockers; writes past the retry gate
+    // rotate successfully and restore normal operation.
+    std::fs::remove_dir_all(&blocker1).unwrap();
+    std::fs::remove_dir_all(&blocker2).unwrap();
+    // 1-byte records: the retry gate counts writes, not bytes,
+    // and small records keep the post-recovery live file under
+    // the rotation size so no second rotation carries the
+    // recovered marker into the archive.
+    for _ in 0..1200 {
+        writer.write_all(b"x").expect("write during recovery");
+    }
+    writer.flush().expect("flush");
+    drop(writer);
+
+    assert!(
+        !rotation_degraded(&path),
+        "recovered state must supersede the failed marker"
+    );
+    let archived = std::fs::read(archive_path(&path, 1)).expect("rotated archive");
+    assert!(
+        archived.len() > 4096,
+        "the oversized degraded file was rotated into .1, got {} bytes",
+        archived.len()
+    );
+    let live = std::fs::read_to_string(&path).expect("live log");
+    assert!(
+        live.contains("log_rotation_recovered"),
+        "recovery line landed in the fresh live file: {live}"
+    );
+}
+
+#[test]
+fn rotation_degraded_tail_scan_reads_newest_marker() {
+    let root = tempdir("rotate-degraded-scan");
+    let path = root.join("processor.log");
+
+    assert!(!rotation_degraded(&path), "missing log is not degraded");
+
+    let failed = "{\"event\":\"log_rotation_failed\"}\n";
+    let recovered = "{\"event\":\"log_rotation_recovered\",\"dropped_records\":3}\n";
+    std::fs::write(&path, failed).unwrap();
+    assert!(rotation_degraded(&path), "failed marker alone is degraded");
+
+    std::fs::write(&path, recovered).unwrap();
+    assert!(
+        !rotation_degraded(&path),
+        "recovered marker clears degraded"
+    );
+
+    // Markers separated by more than one scan chunk: the newest
+    // marker (at the end) decides, whichever it is.
+    let filler = "x".repeat(200 * 1024);
+    std::fs::write(&path, format!("{recovered}{filler}{failed}")).unwrap();
+    assert!(
+        rotation_degraded(&path),
+        "trailing failed marker after a chunk of filler is degraded"
+    );
+
+    std::fs::write(&path, format!("{failed}{filler}{recovered}")).unwrap();
+    assert!(
+        !rotation_degraded(&path),
+        "trailing recovered marker supersedes an old failure"
+    );
 }
