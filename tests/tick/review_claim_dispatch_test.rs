@@ -44,6 +44,7 @@ use caduceus::orchestration::{
 use caduceus::repo::ForkQuarantine;
 use caduceus::review::engine::prep::{parse_added_lines, ChangedFile, PrepBundle};
 use caduceus::review::{RepositoryId, ReviewTarget};
+use caduceus::scheduler::circuit::{CircuitConfig, CircuitState, CircuitStore};
 use caduceus::scheduler::{DrainConfig, Pool};
 use caduceus::state::review::{
     ClaimedReview, EnqueueReason, ReviewEnqueueOutcome, ReviewHistoryRow, ReviewPhase,
@@ -1815,6 +1816,364 @@ async fn in_process_missing_model_is_terminal() {
     assert!(
         body.contains("review_model_unavailable"),
         "terminal route must log review_model_unavailable"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// #615 slice 2: LLM circuit recording at the in-process engine arms
+// ---------------------------------------------------------------------------
+
+fn in_process_llm(fixture: &mut ClaimFixture) {
+    fixture
+        .cfg
+        .auto_review
+        .as_mut()
+        .expect("auto_review present")
+        .engine = caduceus::config::ReviewEngine::InProcess;
+    fixture.cfg.llm.base_url = Some(format!("{}/v1", fixture.server.uri()));
+    fixture.cfg.llm.model = Some("fake-model".to_string());
+    fixture.cfg.llm.api_key = None;
+}
+
+/// Open the tick's circuit store on the fixture state dir and
+/// return it (shared Arc) plus the normalised LLM origin.
+fn llm_circuit_parts(fixture: &ClaimFixture) -> (Arc<std::sync::Mutex<CircuitStore>>, String) {
+    let conn =
+        caduceus::state::store::open_in(&fixture.cfg.state_dir).expect("state connection opens");
+    let store = Arc::new(std::sync::Mutex::new(CircuitStore::new(
+        conn,
+        CircuitConfig::from_config(&fixture.cfg),
+    )));
+    let origin =
+        caduceus::daemon::tick::llm_circuit::scope_id_for(fixture.cfg.llm.base_url.as_deref())
+            .expect("fake LLM origin normalises");
+    (store, origin)
+}
+
+fn seed_llm_failures(store: &Arc<std::sync::Mutex<CircuitStore>>, origin: &str, count: u32) {
+    let guard = store.lock().expect("circuit lock");
+    for _ in 0..count {
+        guard
+            .record_failure("provider", origin, &SystemClock)
+            .expect("seed LLM failure");
+    }
+}
+
+fn llm_binding(
+    store: &Arc<std::sync::Mutex<CircuitStore>>,
+    origin: &str,
+    probing: bool,
+) -> caduceus::daemon::tick::llm_circuit::LlmProbeBinding {
+    caduceus::daemon::tick::llm_circuit::LlmProbeBinding {
+        store: Arc::clone(store),
+        origin: origin.to_string(),
+        probing,
+    }
+}
+
+fn llm_row(
+    store: &Arc<std::sync::Mutex<CircuitStore>>,
+    origin: &str,
+) -> caduceus::scheduler::circuit::CircuitRecord {
+    store
+        .lock()
+        .expect("circuit lock")
+        .get_record("provider", origin)
+        .expect("read row")
+        .expect("row exists")
+}
+
+async fn run_claim_with_llm_binding(
+    fixture: &ClaimFixture,
+    guard: &mut ReviewRunGuard,
+    binding: caduceus::daemon::tick::llm_circuit::LlmProbeBinding,
+) -> CaduceusResult<TickOutcome> {
+    let mock: Arc<dyn Executor> = Arc::new(MockExecutor {
+        f: move |_spec: &ExecutorSpec| panic!("executor must not run on the in-process path"),
+    });
+    let services = Services::for_tests(
+        Arc::new(SystemClock),
+        Arc::new(GithubClientAdapter::new(Arc::clone(&fixture.client))),
+        Arc::new(GitRunnerAdapter::new(fixture.runner.clone())),
+        mock,
+        Arc::clone(&fixture.pool),
+    );
+    let admit = fixture
+        .pool
+        .admit("repo:owner/r", "owner/r")
+        .await
+        .expect("pool admits under cap");
+    caduceus::daemon::tick::per_review::run_review_claim_for_tests_with_llm_binding(
+        fixture.cfg.clone(),
+        &services,
+        Arc::clone(&fixture.client),
+        fixture.store.as_ref(),
+        fixture.claimed.clone(),
+        guard,
+        CancellationToken::new(),
+        &mut None,
+        admit,
+        fixture.resolve_remote(),
+        Some(binding),
+    )
+    .await
+}
+
+fn mount_llm_ok(server: &MockServer) -> impl Future<Output = ()> + '_ {
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "model": "fake-model",
+            "choices": [{
+                "message": {"role": "assistant", "content": "{\"findings\":[]}"},
+                "finish_reason": "stop"
+            }],
+            "usage": {"prompt_tokens": 3, "completion_tokens": 2, "total_tokens": 5}
+        })))
+        .mount(server)
+}
+
+fn mount_llm_status(server: &MockServer, status: u16) -> impl Future<Output = ()> + '_ {
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(
+            ResponseTemplate::new(status)
+                .insert_header("retry-after", "0")
+                .set_body_json(json!({"error": {"message": "upstream unavailable"}})),
+        )
+        .mount(server)
+}
+
+/// Slice 2 success pin: a completing in-process engine run
+/// resets a seeded failure streak (observe_success at the Ok arm).
+#[tokio::test]
+#[serial_test::serial]
+async fn llm_circuit_success_resets_failure_streak() {
+    let (remote_dir, base_sha, _mid, head_sha) = fresh_remote("claim-llmcircuit-ok-git");
+    let mut fixture = claim_fixture(
+        "claim-llmcircuit-ok",
+        remote_dir,
+        base_sha,
+        head_sha.clone(),
+        pr_row_open(&head_sha),
+    )
+    .await;
+    in_process_llm(&mut fixture);
+    mount_llm_ok(&fixture.server).await;
+    let (store, origin) = llm_circuit_parts(&fixture);
+    seed_llm_failures(&store, &origin, 2);
+
+    let mut guard = fixture.new_guard();
+    let outcome =
+        run_claim_with_llm_binding(&fixture, &mut guard, llm_binding(&store, &origin, false))
+            .await
+            .expect("claim runs");
+    assert_eq!(outcome, TickOutcome::Processed);
+    assert_eq!(queue_entry(&fixture.store).phase, ReviewPhase::Done);
+
+    let row = llm_row(&store, &origin);
+    assert_eq!(row.state, CircuitState::Closed);
+    assert_eq!(
+        row.consecutive_failures, 0,
+        "engine success resets the streak"
+    );
+    assert_eq!(row.opened_at, None);
+}
+
+/// Slice 2 failure pin: provider 503 exhaustion classifies
+/// Infrastructure at the engine arm and records — the third
+/// consecutive failure opens the circuit (run still requeues,
+/// attempts untouched).
+#[tokio::test]
+#[serial_test::serial]
+async fn llm_circuit_infra_failure_counts_and_opens_at_threshold() {
+    let (remote_dir, base_sha, _mid, head_sha) = fresh_remote("claim-llmcircuit-503-git");
+    let mut fixture = claim_fixture(
+        "claim-llmcircuit-503",
+        remote_dir,
+        base_sha,
+        head_sha.clone(),
+        pr_row_open(&head_sha),
+    )
+    .await;
+    in_process_llm(&mut fixture);
+    mount_llm_status(&fixture.server, 503).await;
+    let (store, origin) = llm_circuit_parts(&fixture);
+    seed_llm_failures(&store, &origin, 2);
+
+    let mut guard = fixture.new_guard();
+    let outcome =
+        run_claim_with_llm_binding(&fixture, &mut guard, llm_binding(&store, &origin, false))
+            .await
+            .expect("claim routes, not Err");
+    assert_eq!(
+        outcome,
+        TickOutcome::Failed,
+        "infrastructure routing reports Failed for the attempt"
+    );
+    let entry = queue_entry(&fixture.store);
+    assert_eq!(entry.phase, ReviewPhase::Queued, "infra failure requeues");
+    assert_eq!(entry.attempts, 0, "run survival: attempts untouched");
+
+    let row = llm_row(&store, &origin);
+    assert_eq!(row.state, CircuitState::Open, "third failure opens");
+    assert_eq!(row.consecutive_failures, 3);
+    assert!(row.opened_at.is_some());
+}
+
+/// Slice 2 non-recording pin (Terminal): a deterministic 400
+/// classifies Terminal at the engine arm and leaves the LLM
+/// row untouched.
+#[tokio::test]
+#[serial_test::serial]
+async fn llm_circuit_terminal_error_not_recorded() {
+    let (remote_dir, base_sha, _mid, head_sha) = fresh_remote("claim-llmcircuit-400-git");
+    let mut fixture = claim_fixture(
+        "claim-llmcircuit-400",
+        remote_dir,
+        base_sha,
+        head_sha.clone(),
+        pr_row_open(&head_sha),
+    )
+    .await;
+    in_process_llm(&mut fixture);
+    mount_llm_status(&fixture.server, 400).await;
+    let (store, origin) = llm_circuit_parts(&fixture);
+    seed_llm_failures(&store, &origin, 2);
+    let before = llm_row(&store, &origin);
+
+    let mut guard = fixture.new_guard();
+    let _outcome =
+        run_claim_with_llm_binding(&fixture, &mut guard, llm_binding(&store, &origin, false))
+            .await
+            .expect("claim routes");
+    assert_eq!(
+        queue_entry(&fixture.store).phase,
+        ReviewPhase::NeedsAttention,
+        "terminal route"
+    );
+
+    let after = llm_row(&store, &origin);
+    assert_eq!(after.consecutive_failures, 2, "terminal records nothing");
+    assert_eq!(after.state, CircuitState::Closed);
+    assert_eq!(after.last_failure_at, before.last_failure_at);
+}
+
+/// Slice 2 non-recording pin (wrong site): a GitHub PR-fetch
+/// 500 is Infrastructure-classed by the handler but arises
+/// before the engine — the LLM row must stay untouched
+/// (site-based attribution).
+#[tokio::test]
+#[serial_test::serial]
+async fn llm_circuit_github_fetch_failure_not_recorded() {
+    let (remote_dir, base_sha, _mid, head_sha) = fresh_remote("claim-llmcircuit-gh-git");
+    let mut fixture = claim_fixture(
+        "claim-llmcircuit-gh",
+        remote_dir,
+        base_sha,
+        head_sha.clone(),
+        pr_row_open(&head_sha),
+    )
+    .await;
+    in_process_llm(&mut fixture);
+    let (store, origin) = llm_circuit_parts(&fixture);
+    seed_llm_failures(&store, &origin, 2);
+
+    Mock::given(method("GET"))
+        .and(path("/repos/owner/r/pulls/7"))
+        .respond_with(ResponseTemplate::new(500))
+        .with_priority(1)
+        .mount(&fixture.server)
+        .await;
+
+    let mut guard = fixture.new_guard();
+    let _outcome =
+        run_claim_with_llm_binding(&fixture, &mut guard, llm_binding(&store, &origin, false))
+            .await
+            .expect("claim routes");
+    let entry = queue_entry(&fixture.store);
+    assert_eq!(entry.phase, ReviewPhase::Queued, "GitHub infra requeues");
+    assert_eq!(entry.attempts, 0);
+
+    let row = llm_row(&store, &origin);
+    assert_eq!(
+        row.consecutive_failures, 2,
+        "pre-engine failure records nothing"
+    );
+    assert_eq!(row.state, CircuitState::Closed);
+}
+
+/// Slice 2 probe pin: a probing claim's engine failure reopens
+/// via the probe path (opened_at refreshed) AND emits the
+/// transition audit event even though the row stays Open
+/// (Open→Open was silent in the pr-surface precedent).
+#[tokio::test]
+#[serial_test::serial]
+async fn llm_circuit_probe_failure_reopens_and_audit_emits() {
+    let (remote_dir, base_sha, _mid, head_sha) = fresh_remote("claim-llmcircuit-probe-git");
+    let mut fixture = claim_fixture(
+        "claim-llmcircuit-probe",
+        remote_dir,
+        base_sha,
+        head_sha.clone(),
+        pr_row_open(&head_sha),
+    )
+    .await;
+    in_process_llm(&mut fixture);
+    mount_llm_status(&fixture.server, 503).await;
+    let (store, origin) = llm_circuit_parts(&fixture);
+    seed_llm_failures(&store, &origin, 3);
+    // Age the open row into half-open probe shape.
+    let seeded_opened_at = {
+        use caduceus::orchestration::Clock as _;
+        let now = SystemClock.now_unix();
+        let guard = store.lock().expect("circuit lock");
+        guard
+            .conn()
+            .execute(
+                "UPDATE circuit_state SET state = 'half_open', opened_at = ?1, last_probe_at = ?2 \
+                 WHERE scope = 'provider' AND scope_id = ?3",
+                rusqlite::params![now - 2000, now - 1900, origin],
+            )
+            .expect("seed half-open row");
+        now - 2000
+    };
+
+    let capture_dir = tempfile::tempdir().expect("capture tempdir");
+    let capture = capture_dir.path().join("events.log");
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&capture)
+        .expect("open capture file");
+    let subscriber = build_test_subscriber(std::sync::Mutex::new(file));
+    let mut guard = fixture.new_guard();
+    let outcome = {
+        let _log_guard = tracing::subscriber::set_default(subscriber);
+        tracing::callsite::rebuild_interest_cache();
+        run_claim_with_llm_binding(&fixture, &mut guard, llm_binding(&store, &origin, true))
+            .await
+            .expect("claim routes")
+    };
+    tracing::callsite::rebuild_interest_cache();
+    assert_eq!(
+        outcome,
+        TickOutcome::Failed,
+        "infrastructure routing reports Failed for the attempt"
+    );
+
+    let row = llm_row(&store, &origin);
+    assert_eq!(row.state, CircuitState::Open, "failed probe reopens");
+    assert_eq!(row.consecutive_failures, 4);
+    assert!(
+        row.opened_at.expect("opened_at") > seeded_opened_at,
+        "probe failure refreshes opened_at"
+    );
+
+    let body = std::fs::read_to_string(&capture).expect("read capture");
+    assert!(
+        body.contains("circuit state transition"),
+        "every probe outcome audit-emits, Open→Open included; log: {body}"
     );
 }
 
