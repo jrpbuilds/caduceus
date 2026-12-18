@@ -131,6 +131,54 @@ fn status_surfaces_doctor_cache_as_informational() {
 }
 
 #[test]
+fn status_surfaces_doctor_disk_classes_and_degraded_log() {
+    let dir = tempdir().expect("tempdir");
+    let cfg = empty_config(dir.path());
+    std::fs::create_dir_all(&cfg.state_dir).expect("state dir");
+    let checks = CheckId::ALL
+        .into_iter()
+        .map(|id| CheckResult {
+            id,
+            status: CheckStatus::Pass,
+            detail: "fixture".to_string(),
+            remediation: None,
+        })
+        .collect();
+    let mut doctor = assemble_report(checks);
+    doctor.disk_classes = vec![
+        caduceus::state::retention::StateClassUsage {
+            class: "run_artifacts".to_string(),
+            bytes: 100,
+        },
+        caduceus::state::retention::StateClassUsage {
+            class: "captures".to_string(),
+            bytes: 50,
+        },
+    ];
+    doctor.processor_log = Some(caduceus::readiness::ProcessorLogStatus { degraded: true });
+    caduceus::readiness::write_informational_report(&cfg.state_dir, &doctor)
+        .expect("write doctor report");
+
+    let (report, diagnostic) = build_report(&cfg.state_dir, "json").expect("status report");
+    assert!(diagnostic.is_none());
+    let doctor = report.doctor.as_ref().expect("doctor status");
+    assert_eq!(doctor.disk_classes.len(), 2);
+    assert_eq!(doctor.disk_classes[0].class, "run_artifacts");
+    assert_eq!(doctor.disk_classes[0].bytes, 100);
+    assert!(doctor.processor_log_degraded);
+
+    let human = render_human(&report, None);
+    assert!(
+        human.contains("disk classes (bytes): run_artifacts=100, captures=50"),
+        "got: {human}"
+    );
+    assert!(
+        human.contains("processor log: rotation DEGRADED"),
+        "got: {human}"
+    );
+}
+
+#[test]
 fn status_ignores_doctor_cache_with_unknown_schema() {
     let dir = tempdir().expect("tempdir");
     let cfg = empty_config(dir.path());

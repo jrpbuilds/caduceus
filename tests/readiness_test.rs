@@ -338,3 +338,78 @@ async fn live_probe_reports_sqlite_store_for_sqlite_backend() {
     assert!(store.quick_check_ok);
     assert!(render_human(&report).contains("sqlite store:"));
 }
+
+#[test]
+fn human_render_includes_disk_classes_and_degraded_log() {
+    let mut report = assemble_report(checks(CheckStatus::Pass));
+    report.disk_classes = vec![caduceus::state::retention::StateClassUsage {
+        class: "attic".to_string(),
+        bytes: 70,
+    }];
+    report.processor_log = Some(caduceus::readiness::ProcessorLogStatus { degraded: true });
+
+    let rendered = render_human(&report);
+    assert!(
+        rendered.contains("disk classes (bytes): attic=70"),
+        "got: {rendered}"
+    );
+    assert!(
+        rendered.contains("processor log: rotation DEGRADED"),
+        "got: {rendered}"
+    );
+
+    let value = serde_json::to_value(&report).expect("serialize report");
+    assert_eq!(value["disk_classes"][0]["bytes"], 70);
+    assert_eq!(value["processor_log"]["degraded"], true);
+}
+
+#[test]
+fn disk_classes_and_processor_log_absent_by_default() {
+    let report = assemble_report(checks(CheckStatus::Pass));
+    assert!(report.disk_classes.is_empty());
+    assert!(report.processor_log.is_none());
+    let value = serde_json::to_value(&report).expect("serialize report");
+    assert!(value.get("disk_classes").is_none());
+    assert!(value.get("processor_log").is_none());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn live_probe_reports_disk_classes_and_degraded_processor_log() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let config = Config::test_defaults(dir.path());
+    std::fs::create_dir_all(&config.state_dir).expect("mkdir state dir");
+    std::fs::create_dir_all(config.state_dir.join("runs")).expect("mkdir runs");
+    std::fs::write(
+        config.state_dir.join("runs").join("run-1.log"),
+        vec![b'x'; 100],
+    )
+    .expect("seed run artifact");
+    std::fs::write(
+        config.state_dir.join("processor.log"),
+        "{\"event\":\"log_rotation_failed\"}\n",
+    )
+    .expect("seed degraded marker");
+
+    let report = run_live_with_options(&config, &ProbeOptions::default()).await;
+    let runs = report
+        .disk_classes
+        .iter()
+        .find(|class| class.class == "run_artifacts")
+        .expect("run_artifacts usage reported");
+    assert_eq!(runs.bytes, 100);
+    let log = report.processor_log.expect("degraded log reported");
+    assert!(log.degraded);
+
+    // Healthy log: no processor_log section.
+    std::fs::write(
+        config.state_dir.join("processor.log"),
+        "{\"event\":\"ok\"}\n",
+    )
+    .expect("seed healthy log");
+    let report = run_live_with_options(&config, &ProbeOptions::default()).await;
+    assert!(
+        report.processor_log.is_none(),
+        "healthy log reports no section"
+    );
+}
