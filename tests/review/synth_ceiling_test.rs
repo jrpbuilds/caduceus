@@ -2276,3 +2276,52 @@ async fn bucket_token_wall_keeps_gate_reachable_above_old_small_cap() {
         "verifier launched under the bucket wall"
     );
 }
+
+#[tokio::test]
+async fn frugal_bucket_wall_scales_gate_threshold() {
+    // The verifier/gate threshold reads budgets.max_tokens, so
+    // frugal scaling moves it with the wall (design §6.4):
+    // frugal B0 = 975k. Finder spend 900k enters the gate;
+    // 1.1M (above the frugal wall, below recommended 1.3M)
+    // does not.
+    let root = tempdir("synth-frugal-gate-threshold");
+    let h = harness(&root).await;
+    let prep = prep_for(&h).await;
+    let frugal = LoopBudgets::bucketed(
+        2,
+        100,
+        caduceus::infra::config::BudgetPreset::Frugal,
+        &caduceus::infra::config::ExpertLimits::default(),
+    );
+    assert_eq!(frugal.max_tokens, 975_000);
+
+    let client = StageClient::with_verifier(
+        vec![usage_response(FINDING_JSON, "fake-model", 900_000)],
+        vec![verifier_confirmed()],
+        vec![],
+    );
+    let (result, _capture) = run_engine(&client, &prep, &h.tools, &inputs(&h.cfg, frugal))
+        .await
+        .expect("run publishes");
+    assert!(result.meta.gate_ran, "gate entered under frugal wall");
+    assert_eq!(
+        *client.verifier_calls.lock().expect("lock"),
+        1,
+        "verifier launched under frugal wall"
+    );
+
+    let client = StageClient::with_verifier(
+        vec![usage_response(FINDING_JSON, "fake-model", 1_100_000)],
+        vec![verifier_confirmed()],
+        vec![],
+    );
+    let (result, _capture) = run_engine(&client, &prep, &h.tools, &inputs(&h.cfg, frugal))
+        .await
+        .expect("run publishes");
+    assert!(!result.meta.gate_ran, "gate held above frugal wall");
+    assert_eq!(
+        *client.verifier_calls.lock().expect("lock"),
+        0,
+        "verifier not launched above frugal wall"
+    );
+}

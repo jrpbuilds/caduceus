@@ -3,7 +3,7 @@
 //! exhaustion degrading instead of hanging (B9), and
 //! pre-cancelled tokens.
 
-use caduceus::infra::config::Config;
+use caduceus::infra::config::{BudgetPreset, Config, ExpertLimits};
 use caduceus::infra::error::{CaduceusError, CaduceusResult};
 use caduceus::llm::client::ChatClient;
 use caduceus::llm::types::{ChatRequest, ChatResponse, ToolCall};
@@ -2359,6 +2359,83 @@ fn bucket_budgets_by_files_and_churn() {
         (96, 384, 4 * 1024 * 1024, 3_400_000)
     );
     assert_eq!(b3.diet_retain_keys, 12);
+}
+
+#[test]
+fn bucketed_recommended_matches_tiered() {
+    // tiered() delegates to bucketed(Recommended): identical
+    // walls at every bucket edge (behaviour-neutral S1+S2).
+    for (files, churn) in [(0, 0), (5, 250), (15, 1500), (60, 6000), (500, 50_000)] {
+        let t = LoopBudgets::tiered(files, churn);
+        let b = LoopBudgets::bucketed(
+            files,
+            churn,
+            BudgetPreset::Recommended,
+            &ExpertLimits::default(),
+        );
+        assert_eq!(
+            (b.max_rounds, b.max_calls, b.max_tool_bytes, b.max_tokens),
+            (t.max_rounds, t.max_calls, t.max_tool_bytes, t.max_tokens),
+            "{files}/{churn}"
+        );
+    }
+}
+
+#[test]
+fn bucketed_frugal_scales_geometry_preserving() {
+    // Design §6.4: rounds ×0.6 floored at measured pooled t90
+    // (30); tokens/calls scale by the same effective ratio;
+    // tool bytes unchanged.
+    let cases = [
+        ((5, 250), (30, 120, 2 * 1024 * 1024, 975_000)),
+        ((15, 1500), (33, 134, 3 * 1024 * 1024, 1_080_000)),
+        ((60, 6000), (43, 172, 4 * 1024 * 1024, 1_560_000)),
+        ((500, 50_000), (57, 230, 4 * 1024 * 1024, 2_040_000)),
+    ];
+    for ((files, churn), want) in cases {
+        let b = LoopBudgets::bucketed(files, churn, BudgetPreset::Frugal, &ExpertLimits::default());
+        assert_eq!(
+            (b.max_rounds, b.max_calls, b.max_tool_bytes, b.max_tokens),
+            want,
+            "{files}/{churn}"
+        );
+    }
+}
+
+#[test]
+fn bucketed_frugal_token_wall_binds_after_rounds_at_p95_rate() {
+    // Geometry invariant behind the §6.4 revision: at the
+    // measured p95 burn rate (31.1k tok/round) the frugal token
+    // wall must not bind before the rounds wall in any bucket
+    // (the rejected ×0.5-tokens shape violated this at B0).
+    for (files, churn) in [(5, 250), (15, 1500), (60, 6000), (500, 50_000)] {
+        let b = LoopBudgets::bucketed(files, churn, BudgetPreset::Frugal, &ExpertLimits::default());
+        assert!(
+            b.max_tokens >= b.max_rounds as u64 * 31_100,
+            "{files}/{churn}: {} tokens < {} rounds x 31100",
+            b.max_tokens,
+            b.max_rounds
+        );
+    }
+}
+
+#[test]
+fn bucketed_expert_limits_replace_single_fields() {
+    let limits = ExpertLimits {
+        rounds: None,
+        calls: Some(999),
+        tokens: Some(42),
+        tool_bytes: None,
+    };
+    let b = LoopBudgets::bucketed(5, 250, BudgetPreset::Expert, &limits);
+    assert_eq!(
+        (b.max_rounds, b.max_calls, b.max_tool_bytes, b.max_tokens),
+        (40, 999, 2 * 1024 * 1024, 42)
+    );
+    // Overrides apply under Expert only (config load rejects the
+    // combination elsewhere; bucketed stays total regardless).
+    let f = LoopBudgets::bucketed(5, 250, BudgetPreset::Frugal, &limits);
+    assert_eq!((f.max_rounds, f.max_tokens), (30, 975_000));
 }
 
 fn tool_response_with_usage(

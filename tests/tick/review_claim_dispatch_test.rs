@@ -1865,7 +1865,12 @@ fn loop_budgets_for_prep_uses_churn_not_only_file_count() {
         file("src/a.rs", churn_diff),
         file("src/b.rs", String::new()),
     ]);
-    let budgets = loop_budgets_for_prep(&high_churn, deadline);
+    let budgets = loop_budgets_for_prep(
+        &high_churn,
+        deadline,
+        caduceus::infra::config::BudgetPreset::Recommended,
+        &caduceus::infra::config::ExpertLimits::default(),
+    );
     assert_eq!(budgets.max_rounds, 56, "churn>250 must promote B0->B1");
     assert_eq!(budgets.max_tokens, 1_800_000);
     assert_eq!(budgets.diet_retain_keys, 8, "B1 diet retention keys");
@@ -1876,7 +1881,12 @@ fn loop_budgets_for_prep_uses_churn_not_only_file_count() {
         file("src/a.rs", "@@ -1,1 +1,1 @@\n+x\n".to_string()),
         file("src/b.rs", String::new()),
     ]);
-    let budgets = loop_budgets_for_prep(&low_churn, deadline);
+    let budgets = loop_budgets_for_prep(
+        &low_churn,
+        deadline,
+        caduceus::infra::config::BudgetPreset::Recommended,
+        &caduceus::infra::config::ExpertLimits::default(),
+    );
     assert_eq!(budgets.max_rounds, 40);
     assert_eq!(budgets.max_tokens, 1_300_000);
     assert_eq!(
@@ -1891,7 +1901,12 @@ fn loop_budgets_for_prep_uses_churn_not_only_file_count() {
             .map(|i| file(&format!("src/f{i}.rs"), "@@ -1,1 +1,1 @@\n+x\n".to_string()))
             .collect(),
     );
-    let budgets = loop_budgets_for_prep(&many_files, deadline);
+    let budgets = loop_budgets_for_prep(
+        &many_files,
+        deadline,
+        caduceus::config::BudgetPreset::Recommended,
+        &caduceus::config::ExpertLimits::default(),
+    );
     assert_eq!(budgets.max_rounds, 72, "16 files must promote B1->B2");
     assert_eq!(budgets.diet_retain_keys, 10, "B2 diet retention keys");
 }
