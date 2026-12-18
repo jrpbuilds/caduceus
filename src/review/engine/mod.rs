@@ -573,6 +573,7 @@ pub async fn run_engine<C: ChatClient>(
                 // accumulation is checked against the same
                 // run token ceiling.
                 token_cap: inputs.budgets.max_tokens,
+                stage_before: 0,
             },
         )
         .await?

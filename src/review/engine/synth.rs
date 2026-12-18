@@ -178,8 +178,10 @@ fn summary_prefixes(degraded: Option<&str>, provisional: bool) -> String {
 
 /// Skipped-files / drop-histogram / truncated-clusters lines
 /// shared by the template and accepted summaries (B2). Each
-/// block leads with a blank line, matching the counts line's
-/// trailing newline in both compositions.
+/// block leads with a newline: in the template composition it
+/// forms a blank line after the counts line (which carries a
+/// trailing newline); in the accepted composition it merely
+/// terminates the footer line (which has none).
 fn summary_provenance(
     prep: &PrepBundle,
     drops: &[(String, u64)],
@@ -424,16 +426,29 @@ pub fn build_synth_input(findings: &[FindingV3], secret: Option<&str>) -> String
 }
 
 /// F7 reply-shape rejection (2.3): provisional-marker text,
-/// HTML comment opener, or a line-start code fence in the
+/// HTML comment opener, or a fence-shaped line in the
 /// (scrubbed) reply — backtick fences and tilde fences alike
 /// (standard three-tilde runs and the daemon's own 6+ tilde
-/// runs). Shape only — never echoes the match.
+/// runs), at column 0, indented, or blockquoted. Shape only —
+/// never echoes the match.
 fn synth_reply_has_forbidden_shape(text: &str) -> bool {
     text.contains("<!--")
         || text.contains("Provisional: no verifier yet")
-        || text
-            .lines()
-            .any(|line| line.starts_with("```") || line.starts_with("~~~"))
+        || text.lines().any(fence_shaped)
+}
+
+/// Line-anchored fence test (F7): leading spaces/tabs and an
+/// optional blockquote marker are stripped first, so indented
+/// and quoted fences trip the gate alike. Unlimited trim
+/// rather than CommonMark's three-space rule — overreach is
+/// the safe direction (worst case a fence-shaped prose line
+/// falls back to the template; findings are unaffected).
+fn fence_shaped(line: &str) -> bool {
+    let t = line.trim_start_matches([' ', '\t']);
+    let t = t
+        .strip_prefix('>')
+        .map_or(t, |r| r.trim_start_matches([' ', '\t']));
+    t.starts_with("```") || t.starts_with("~~~")
 }
 
 /// Run the one synth call and judge its reply in acceptance
