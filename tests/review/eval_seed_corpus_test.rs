@@ -9,10 +9,8 @@
 //! operator seed (enumeration, labelling, freeze acts) stays
 //! out of the repo. Canonical rules mirror freeze spec §3
 //! (sorted keys, compact, UTF-8, floats refused, cases sorted
-//! by `case_id`, one trailing newline) — duplicated here as a
-//! small standalone reader; the Slice A harness core carries
-//! its own narrower reader; the canonical writer itself is
-//! shared via `tests/fixtures/canonical.rs` (GT1 B3).
+//! by `case_id`, one trailing newline); the canonical writer
+//! is shared via `tests/fixtures/canonical.rs` (GT1 B3).
 
 use caduceus::review::packs::RUBRIC_VERSION;
 use serde_json::Value;
