@@ -420,6 +420,26 @@ async fn synth_fallback_triggers_publish_template() {
             Some("synth-x"),
         ),
         (
+            "f7-indented-backtick",
+            SynthStep::Respond(text_response("Summary\n  ```\ncode fence", "synth-x")),
+            Some("synth-x"),
+        ),
+        (
+            "f7-indented-tilde",
+            SynthStep::Respond(text_response("Summary\n   ~~~\ncode fence", "synth-x")),
+            Some("synth-x"),
+        ),
+        (
+            "f7-blockquote-backtick",
+            SynthStep::Respond(text_response("Summary\n> ```\ncode fence", "synth-x")),
+            Some("synth-x"),
+        ),
+        (
+            "f7-blockquote-tilde",
+            SynthStep::Respond(text_response("Summary\n> ~~~\ncode fence", "synth-x")),
+            Some("synth-x"),
+        ),
+        (
             "f7-marker",
             SynthStep::Respond(text_response(
                 "Provisional: no verifier yet — summary",
@@ -469,6 +489,31 @@ async fn synth_fallback_triggers_publish_template() {
             );
         }
     }
+    // Negative pin: a mid-line fence mention is not a
+    // fence-shaped line — the reply accepts. Guards the F7
+    // fence test against contains-style overreach.
+    let root = tempdir("synth-f7-midline");
+    let (result, client) = run_case(
+        &root,
+        vec![text_response(FINDING_JSON, "fake-model")],
+        vec![SynthStep::Respond(text_response(
+            "Use ``` inline here.",
+            "synth-x",
+        ))],
+        LoopBudgets::default(),
+    )
+    .await;
+    let summary = &result.review.as_ref().expect("review").summary;
+    assert!(
+        summary.starts_with("Use ``` inline here."),
+        "mid-line backticks must accept, got: {summary}"
+    );
+    assert_eq!(
+        client.synth_requests.lock().expect("lock").len(),
+        1,
+        "mid-line: exactly one synth attempt"
+    );
+
     // F8: stray tool calls reject the whole reply first.
     let root = tempdir("synth-f8");
     let mut reply = text_response("A perfectly valid summary.", "synth-x");
