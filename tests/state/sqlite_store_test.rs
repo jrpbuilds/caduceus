@@ -467,3 +467,63 @@ fn checkpoint_wal_missing_database_is_noop() {
     );
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn checkpoint_wal_busy_reader_is_ok() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let n = COUNTER.fetch_add(1, Ordering::SeqCst);
+    let dir = std::env::temp_dir().join(format!("sqlite-ckpt-busy-{}-{}", std::process::id(), n));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("mkdir");
+    let path = dir.join(DB_FILENAME);
+    let wal_path = dir.join(format!("{DB_FILENAME}-wal"));
+
+    let writer = open(&path).expect("open writer");
+    writer
+        .execute(
+            "INSERT INTO circuit_state (scope, scope_id, state) VALUES ('busy-test', 's1', 'closed')",
+            [],
+        )
+        .expect("insert row");
+
+    // Reader holds a WAL snapshot via an open read transaction:
+    // the TRUNCATE checkpoint must report busy internally but
+    // still return Ok (documented contract), folding nothing.
+    let reader = open(&path).expect("open reader");
+    reader.execute_batch("BEGIN").expect("begin reader");
+    let seen: i64 = reader
+        .query_row(
+            "SELECT COUNT(*) FROM circuit_state WHERE scope = 'busy-test'",
+            [],
+            |row| row.get(0),
+        )
+        .expect("reader snapshot query");
+    assert_eq!(seen, 1);
+
+    checkpoint_wal(&dir).expect("busy checkpoint is Ok, not an error");
+
+    reader.execute_batch("ROLLBACK").expect("release reader");
+    drop(reader);
+
+    // With the reader gone the next checkpoint folds and truncates.
+    checkpoint_wal(&dir).expect("checkpoint after reader release");
+    if wal_path.exists() {
+        assert_eq!(
+            fs::metadata(&wal_path).expect("wal metadata").len(),
+            0,
+            "wal truncated once readers release"
+        );
+    }
+
+    let count: i64 = writer
+        .query_row(
+            "SELECT COUNT(*) FROM circuit_state WHERE scope = 'busy-test'",
+            [],
+            |row| row.get(0),
+        )
+        .expect("count rows");
+    assert_eq!(count, 1, "rows preserved across busy checkpoints");
+    writer.close().expect("close writer");
+    let _ = fs::remove_dir_all(&dir);
+}

@@ -7,9 +7,10 @@
 //! archived results, dry-run previews, stale heartbeats) from
 //! `<state_dir>/runs/`, terminal OCI run directories from
 //! `<state_dir>/oci-runs/`, and fork-quarantine forensic
-//! removal markers, with a freshness guard that mirrors
-//! the worktree-GC liveness rule so in-flight runs are never
-//! touched.
+//! removal markers. The `runs/` and `oci-runs/` legs carry a
+//! freshness guard that mirrors the worktree-GC liveness rule
+//! so in-flight runs are never touched; markers are
+//! write-once and age out on the cutoff alone.
 
 use std::fs;
 use std::path::Path;
@@ -389,8 +390,7 @@ pub fn prune_quarantine_markers(state_dir: &Path, retention_days: u64) -> Caduce
         let Ok(modified) = meta.modified() else {
             continue;
         };
-        if modified < cutoff {
-            let _ = fs::remove_file(&path);
+        if modified < cutoff && fs::remove_file(&path).is_ok() {
             pruned += 1;
         }
     }

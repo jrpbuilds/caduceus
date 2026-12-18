@@ -11,9 +11,7 @@
 //!
 //! 1. Load + validate config, initialise structured logging.
 //! 2. Take the whole-tick [`DaemonLock`]. On contention return
-//!    [`TickOutcome::SkippedConcurrent`] / exit 0. Orphaned
-//!    atomic-write temporaries in the state root are recovered
-//!    right after the leadership check.
+//!    [`TickOutcome::SkippedConcurrent`] / exit 0.
 //! 3. Open [`StateStore`], [`MetaStore`], [`CadenceGate`], and
 //!    enforce the rate-limit and cadence gates; persist
 //!    `last_tick_started` and the gated outcome.
@@ -22,7 +20,9 @@
 //!    (transcripts, results, previews, stale heartbeats),
 //!    terminal OCI run directories past `run_retention_days`,
 //!    and lease rows past the lease-retention grace bound
-//!    (#580).
+//!    (#580). Orphaned atomic-write temporaries in the state
+//!    root are recovered under the DaemonLock just before the
+//!    worktree GC (step 3.4).
 //! 5. Build the typed GitHub [`Client`], discover watched
 //!    repos, poll typed open issues, enqueue summaries.
 //!    Step 5.5 (between issue polling and the
@@ -547,25 +547,6 @@ pub async fn tick_inner(
     // lock again via `LeaderToken::with_lock`.
     drop(_leader_guard);
 
-    // 1.5. Recover orphaned atomic-write temporaries in the
-    //      state root (`<target>.tmp.<16hex>` left behind by
-    //      interrupted writes). Best-effort like the 3.5
-    //      retention sweeps: a failure logs and never aborts
-    //      the tick. Deliberately not cadence-gated — crash
-    //      cleanup is one directory scan, and orphans from
-    //      interrupted CLI writes between ticks are collected
-    //      too.
-    match crate::infra::install::recover_temp_artifacts(&state_dir) {
-        Ok(0) => {}
-        Ok(removed) => info!(removed, "orphaned temp artifacts recovered"),
-        Err(err) => {
-            tracing::warn!(
-                error = %err,
-                "temp artifact recovery failed; continuing tick"
-            )
-        }
-    }
-
     // 2. Open the metadata + state stores and enforce the
     //    rate-limit and cadence gates.
     let use_sqlite = cfg.state_backend == "sqlite";
@@ -667,6 +648,37 @@ pub async fn tick_inner(
         cfg.stale_run_hours,
     )
     .await;
+
+    // 3.4. Recover orphaned atomic-write temporaries in the
+    //      state root (`<target>.tmp.<16hex>` left behind by
+    //      interrupted writes). Runs under the DaemonLock so a
+    //      concurrent tick that loses the lock (and returns
+    //      SkippedConcurrent) can never unlink a temp file the
+    //      lock holder is mid-rename on. Contention is a silent
+    //      skip — the holder recovers on its own tick.
+    //      Best-effort like the 3.5 sweeps: a failure logs and
+    //      never aborts the tick.
+    match DaemonLock::try_acquire(&state_dir) {
+        Ok(Some(_recover_lock)) => {
+            match crate::infra::install::recover_temp_artifacts(&state_dir) {
+                Ok(0) => {}
+                Ok(removed) => info!(removed, "orphaned temp artifacts recovered"),
+                Err(err) => {
+                    tracing::warn!(
+                        error = %err,
+                        "temp artifact recovery failed; continuing tick"
+                    )
+                }
+            }
+        }
+        Ok(None) => {}
+        Err(err) => {
+            tracing::warn!(
+                error = %err,
+                "temp artifact recovery lock failed; continuing tick"
+            )
+        }
+    }
 
     // 3.5. Reclaim stale, unclaimed worktrees (best-effort).
     if !cfg.worktree_gc_disabled {
