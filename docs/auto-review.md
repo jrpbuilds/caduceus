@@ -387,8 +387,9 @@ Time-varying pricing (peak/off-peak multipliers): declare the single
 one rate, so a peak-hour review is judged at the base rate even if the wallet
 was charged double — the ceiling bounds standard-rate spend, not wallet spend.
 
-Required-fields summary per Tier 1 provider row (the token-leg fields the
-client extracts; your rate entry must cover every leg the row can report):
+Required-fields summary per provider row (Tier 1 and Tier 2; the token-leg
+fields the client extracts — your rate entry must cover every leg the row
+can report):
 
 | Provider row | Legs reported | Rate entry must declare |
 |---|---|---|
@@ -432,16 +433,23 @@ auto_review:
       output: "2.00"
 ```
 
-DeepSeek direct example — point Caduceus at the OpenAI-format base and
-declare the published **off-peak** standard card (peak hours, Mon–Fri
-01:00–04:00 and 06:00–10:00 UTC, bill at 2× in the wallet but are judged
-at the base card per the single-standard rule above):
+DeepSeek direct example — the LLM surface is env-only (a YAML `llm:` block
+is rejected at load), so point Caduceus at the OpenAI-format base via
+environment and declare the published **off-peak** standard card in the
+`auto_review` config fragment (peak hours, Mon–Fri 01:00–04:00 and
+06:00–10:00 UTC, bill at 2× in the wallet but are judged at the base card
+per the single-standard rule above):
+
+```bash
+CADUCEUS_LLM_BASE_URL=https://api.deepseek.com
+CADUCEUS_LLM_MODEL=deepseek-flash
+CADUCEUS_LLM_MODEL_VERIFIER=deepseek-v4-pro
+CADUCEUS_LLM_API_KEY=...  # your DeepSeek API key
+```
 
 ```yaml
-llm:
-  base_url: https://api.deepseek.com
-  model: deepseek-flash
-  verifier_model: deepseek-v4-pro
+# config fragment (see the config docs for the mandatory
+# executor_mode/sandbox blocks that accompany auto_review):
 auto_review:
   enabled: true
   usd_ceiling: 2.50
