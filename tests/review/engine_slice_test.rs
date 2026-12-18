@@ -286,6 +286,49 @@ async fn no_findings_passes_with_one_call() {
     let review = result.review.expect("review");
     assert!(review.findings.is_empty());
     assert_eq!(client.requests.lock().expect("lock").len(), 3);
+    // #571 item 4: every finder lane was served by the
+    // empty-finder template (all queues scripted empty), so
+    // the scripted counter excludes all three calls explicitly.
+    assert_eq!(client.request_count(), 3);
+    assert_eq!(
+        client.scripted_served_count(),
+        0,
+        "template serves never count as scripted"
+    );
+    client.assert_exhausted();
+}
+
+#[tokio::test]
+async fn counter_pair_counts_scripted_and_excludes_template_and_synth() {
+    // #571 item 4: counter pair end-to-end through run_engine.
+    // Expected counts written from the scenario, not derived
+    // from the counters: 3 finder calls (1 scripted security +
+    // 2 empty-template correctness/performance) + 1 scripted
+    // verifier + 1 synth call (recorded, never counted as
+    // scripted) = 5 requests, 2 scripted serves.
+    let root = tempdir("slice-counter-pair");
+    let h = harness(&root, false).await;
+    let prep = prep_for(&h).await;
+    let client = laned_fake(
+        vec![],
+        vec![json_response(&candidate_json("a"))],
+        vec![],
+        vec![verifier_confirmed()],
+    );
+    let (result, _capture) = run_engine(&client, &prep, &h.tools, &inputs(&h.cfg))
+        .await
+        .expect("engine run");
+    let review = result.review.expect("review present");
+    assert_eq!(review.findings.len(), 1);
+    assert_eq!(review.findings[0].severity, Severity::Blocking);
+    assert_eq!(client.request_count(), 5);
+    assert_eq!(
+        client.scripted_served_count(),
+        2,
+        "security finder + verifier scripted; template serves and synth excluded"
+    );
+    assert_eq!(client.requests.lock().expect("lock").len(), 5);
+    client.assert_exhausted();
 }
 
 #[tokio::test]
