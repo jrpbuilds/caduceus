@@ -2712,6 +2712,21 @@ impl ChatClient for GatedFake {
     ) -> std::pin::Pin<
         Box<dyn std::future::Future<Output = CaduceusResult<ChatResponse>> + Send + '_>,
     > {
+        // The 2.3 synth call is unrouted like a verifier send
+        // but must not consume the verifier queue: answer it
+        // empty (F2 template fallback), as the fixture does.
+        if is_synth_request(&request) {
+            return Box::pin(async move {
+                Ok(ChatResponse {
+                    content: Some(String::new()),
+                    tool_calls: Vec::new(),
+                    raw_message: None,
+                    usage: None,
+                    model: String::new(),
+                    finish_reason: Some("stop".to_string()),
+                })
+            });
+        }
         let idx = lane_index_of(&request);
         if idx == 3 && has_lane_focus(&request) {
             panic!("GatedFake: lane request matched no lane gloss");
