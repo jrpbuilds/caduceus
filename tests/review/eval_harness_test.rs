@@ -24,7 +24,6 @@ use caduceus::llm::types::{ChatMessage, ChatRequest, ChatResponse, ReasoningEffo
 use caduceus::review::packs::RUBRIC_VERSION;
 use fixtures::FakeClient;
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -32,87 +31,7 @@ use std::process::Command;
 #[path = "../fixtures/mod.rs"]
 mod fixtures;
 
-// ---------------------------------------------------------------- canonical
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-enum CanonError {
-    Float,
-    MissingCaseId,
-}
-
-fn write_canonical(value: &Value, out: &mut String) -> Result<(), CanonError> {
-    match value {
-        Value::Null => out.push_str("null"),
-        Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
-        Value::Number(n) => {
-            if let Some(i) = n.as_i64() {
-                out.push_str(&i.to_string());
-            } else if let Some(u) = n.as_u64() {
-                out.push_str(&u.to_string());
-            } else {
-                return Err(CanonError::Float);
-            }
-        }
-        Value::String(s) => out.push_str(&serde_json::to_string(s).expect("string encode")),
-        Value::Array(items) => {
-            out.push('[');
-            for (i, item) in items.iter().enumerate() {
-                if i > 0 {
-                    out.push(',');
-                }
-                write_canonical(item, out)?;
-            }
-            out.push(']');
-        }
-        Value::Object(map) => {
-            let mut keys: Vec<&String> = map.keys().collect();
-            keys.sort();
-            out.push('{');
-            for (i, key) in keys.iter().enumerate() {
-                if i > 0 {
-                    out.push(',');
-                }
-                out.push_str(&serde_json::to_string(key).expect("key encode"));
-                out.push(':');
-                write_canonical(&map[*key], out)?;
-            }
-            out.push('}');
-        }
-    }
-    Ok(())
-}
-
-fn canonical_bytes(value: &Value) -> Result<Vec<u8>, CanonError> {
-    let mut s = String::new();
-    write_canonical(value, &mut s)?;
-    Ok(s.into_bytes())
-}
-
-/// Cases-index bytes: sorted by `case_id`, plus one `\n`.
-fn canonical_cases_bytes(cases: &[Value]) -> Result<Vec<u8>, CanonError> {
-    let mut sorted: Vec<Value> = cases.to_vec();
-    for case in &sorted {
-        if case.get("case_id").and_then(Value::as_str).is_none() {
-            return Err(CanonError::MissingCaseId);
-        }
-    }
-    sorted.sort_by(|a, b| {
-        a["case_id"]
-            .as_str()
-            .expect("case_id checked")
-            .cmp(b["case_id"].as_str().expect("case_id checked"))
-    });
-    let mut bytes = canonical_bytes(&Value::Array(sorted))?;
-    bytes.push(b'\n');
-    Ok(bytes)
-}
-
-fn sha256_hex(bytes: &[u8]) -> String {
-    Sha256::digest(bytes)
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect()
-}
+use fixtures::{canonical_bytes, canonical_cases_bytes, sha256_hex, CanonError};
 
 fn hash8(bytes: &[u8]) -> String {
     sha256_hex(bytes)[..8].to_string()

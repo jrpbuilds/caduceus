@@ -49,19 +49,32 @@ enum GateDecision {
     ErrorPersist,
 }
 
+/// GT1 B3 8-field run stamp tuple: {finder_model,
+/// verifier_model, synth_model, rubric_version, band_pair,
+/// budget_preset, binary_tree_sha, corpus_hash8 +
+/// corpus_label_version}. `cases_sha256` rides along as the
+/// binding-internal full hash. Scores are comparable only
+/// within one uniform tuple (StampMismatch) bound to one
+/// corpus (StaleBinding).
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Stamps {
+    finder_model: String,
     verifier_model: String,
+    synth_model: String,
     rubric_version: u32,
     band_pair: String,
+    budget_preset: String,
+    binary_tree_sha: String,
     corpus_hash8: String,
     cases_sha256: String,
+    corpus_label_version: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct CorpusBinding {
     corpus_hash8: String,
     cases_sha256: String,
+    corpus_label_version: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -98,11 +111,16 @@ struct Predicted {
 /// Uniform stamps for shipped Phase-1 fixture rows.
 fn test_stamps() -> Stamps {
     Stamps {
+        finder_model: "f-test".to_string(),
         verifier_model: "m-test".to_string(),
+        synth_model: "s-test".to_string(),
         rubric_version: 1,
         band_pair: "test".to_string(),
+        budget_preset: "test".to_string(),
+        binary_tree_sha: "1".repeat(40),
         corpus_hash8: "abcd1234".to_string(),
         cases_sha256: "0".repeat(64),
+        corpus_label_version: "v1".to_string(),
     }
 }
 
@@ -466,7 +484,10 @@ fn score_checked(
         }
     }
     if let Some(f) = first {
-        if f.corpus_hash8 != binding.corpus_hash8 || f.cases_sha256 != binding.cases_sha256 {
+        if f.corpus_hash8 != binding.corpus_hash8
+            || f.cases_sha256 != binding.cases_sha256
+            || f.corpus_label_version != binding.corpus_label_version
+        {
             return Err(MatcherError::StaleBinding);
         }
     }
@@ -791,6 +812,7 @@ fn binding_of(stamps: &Stamps) -> CorpusBinding {
     CorpusBinding {
         corpus_hash8: stamps.corpus_hash8.clone(),
         cases_sha256: stamps.cases_sha256.clone(),
+        corpus_label_version: stamps.corpus_label_version.clone(),
     }
 }
 
@@ -929,6 +951,7 @@ fn matcher_score_checked_refusals() {
     let wrong_binding = CorpusBinding {
         corpus_hash8: "deadbeef".to_string(),
         cases_sha256: "0".repeat(64),
+        corpus_label_version: "v1".to_string(),
     };
     assert_eq!(
         score_checked(&cases, std::slice::from_ref(&good), &wrong_binding),
@@ -959,6 +982,7 @@ fn matcher_score_checked_empty_predictions_semantics_are_intended() {
     let wrong_binding = CorpusBinding {
         corpus_hash8: "deadbeef".to_string(),
         cases_sha256: "0".repeat(64),
+        corpus_label_version: "v1".to_string(),
     };
     // No predictions -> no stamps -> nothing contradicts even
     // a wrong binding: the sole expected case scores as FN.
@@ -1216,6 +1240,10 @@ fn matcher_parity_fixtures() {
                     None
                 } else {
                     Some(Stamps {
+                        finder_model: p["stamps"]["finder_model"]
+                            .as_str()
+                            .unwrap_or("f-test")
+                            .to_string(),
                         verifier_model: p["stamps"]["verifier_model"]
                             .as_str()
                             .expect("verifier_model")
@@ -1224,9 +1252,21 @@ fn matcher_parity_fixtures() {
                             .as_u64()
                             .expect("rubric_version")
                             as u32,
+                        synth_model: p["stamps"]["synth_model"]
+                            .as_str()
+                            .unwrap_or("s-test")
+                            .to_string(),
                         band_pair: p["stamps"]["band_pair"]
                             .as_str()
                             .expect("band_pair")
+                            .to_string(),
+                        budget_preset: p["stamps"]["budget_preset"]
+                            .as_str()
+                            .unwrap_or("test")
+                            .to_string(),
+                        binary_tree_sha: p["stamps"]["binary_tree_sha"]
+                            .as_str()
+                            .unwrap_or("1111111111111111111111111111111111111111")
                             .to_string(),
                         corpus_hash8: p["stamps"]["corpus_hash8"]
                             .as_str()
@@ -1235,6 +1275,10 @@ fn matcher_parity_fixtures() {
                         cases_sha256: p["stamps"]["cases_sha256"]
                             .as_str()
                             .expect("cases_sha256")
+                            .to_string(),
+                        corpus_label_version: p["stamps"]["corpus_label_version"]
+                            .as_str()
+                            .unwrap_or("v1")
                             .to_string(),
                     })
                 },
@@ -1250,6 +1294,10 @@ fn matcher_parity_fixtures() {
                     .expect("binding hash8")
                     .to_string(),
                 cases_sha256: b["cases_sha256"].as_str().expect("binding sha").to_string(),
+                corpus_label_version: b["corpus_label_version"]
+                    .as_str()
+                    .unwrap_or("v1")
+                    .to_string(),
             };
             let err = score_checked(&cases, &preds, &binding).expect_err("refusal expected");
             let got = match err {
@@ -1348,4 +1396,144 @@ fn matcher_parity_fixtures() {
             );
         }
     }
+}
+
+#[test]
+fn gt1_b3_stamp_tuple_mixed_fields_refuse_and_rescore_is_free() {
+    // GT1 B3: any mixed field of the 8-field stamp tuple
+    // refuses pooling; label-version drift against the
+    // binding refuses as stale.
+    let cases = [expected("correctness", "src/a.rs", 10)];
+    let binding = binding_of(&test_stamps());
+    let good = predicted("p1", "correctness", "src/a.rs", 10);
+    assert!(
+        score_checked(&cases, std::slice::from_ref(&good), &binding).is_ok(),
+        "uniform 8-field tuple scores"
+    );
+
+    let mutators: Vec<fn(&mut Stamps)> = vec![
+        |s| s.finder_model = "other-finder".to_string(),
+        |s| s.verifier_model = "other-verifier".to_string(),
+        |s| s.synth_model = "other-synth".to_string(),
+        |s| s.rubric_version = 99,
+        |s| s.band_pair = "other-band".to_string(),
+        |s| s.budget_preset = "other-preset".to_string(),
+        |s| s.binary_tree_sha = "2".repeat(40),
+        |s| s.corpus_hash8 = "deadbeef".to_string(),
+        |s| s.corpus_label_version = "v-other".to_string(),
+    ];
+    for mutate in mutators {
+        let mut other = good.clone();
+        other.id = "p2".to_string();
+        let mut stamps = test_stamps();
+        mutate(&mut stamps);
+        other.stamps = Some(stamps);
+        assert_eq!(
+            score_checked(&cases, &[good.clone(), other], &binding),
+            Err(MatcherError::StampMismatch)
+        );
+    }
+
+    let mut wrong_label = binding_of(&test_stamps());
+    wrong_label.corpus_label_version = "v-other".to_string();
+    assert_eq!(
+        score_checked(&cases, std::slice::from_ref(&good), &wrong_label),
+        Err(MatcherError::StaleBinding)
+    );
+
+    // Free rescore: persisted capture rows rescore under any
+    // band pair with zero model calls (score_band_pair is pure
+    // over the rows); a JSON round-trip in the CaptureRecord
+    // cluster-row shape rescores identically.
+    let cases = [
+        expected("correctness", "src/a.rs", 10),
+        expected("performance", "src/c.rs", 7),
+    ];
+    let captures = [
+        SweepCaptureRow {
+            id: "c1".to_string(),
+            category: "correctness".to_string(),
+            path: Some("src/a.rs".to_string()),
+            line: Some(10),
+            symbol: None,
+            proposed_severity: "warning".to_string(),
+            final_confidence: Some(80),
+            source_finder: "core".to_string(),
+            recorded_gate_decision: GateDecision::Persist,
+        },
+        SweepCaptureRow {
+            id: "c2".to_string(),
+            category: "performance".to_string(),
+            path: Some("src/c.rs".to_string()),
+            line: Some(7),
+            symbol: None,
+            proposed_severity: "blocking".to_string(),
+            final_confidence: Some(50),
+            source_finder: "core".to_string(),
+            recorded_gate_decision: GateDecision::Persist,
+        },
+    ];
+    let narrow = BandPair {
+        persist_at: 70,
+        blocking_at: 70,
+    };
+    let wide = BandPair {
+        persist_at: 40,
+        blocking_at: 40,
+    };
+    let s_narrow = score_band_pair(&cases, &captures, narrow);
+    let s_wide = score_band_pair(&cases, &captures, wide);
+    assert_eq!((s_narrow.tp, s_narrow.fp, s_narrow.fn_), (1, 0, 1));
+    assert_eq!((s_wide.tp, s_wide.fp, s_wide.fn_), (2, 0, 0));
+    // Deterministic: same persisted rows + pair, same score.
+    let s_wide_again = score_band_pair(&cases, &captures, wide);
+    assert_eq!(
+        (s_wide_again.tp, s_wide_again.fp, s_wide_again.fn_),
+        (s_wide.tp, s_wide.fp, s_wide.fn_)
+    );
+
+    // Persisted-shape round-trip: rows as CaptureRecord-shaped
+    // JSON (cluster-row keys) rescore identically.
+    let persisted_json = serde_json::json!([
+        {"id": "c1", "category": "correctness", "path": "src/a.rs", "line": 10,
+         "symbol": null, "proposed_severity": "warning", "final_confidence": 80,
+         "source_finder": "core", "recorded_gate_decision": "persist"},
+        {"id": "c2", "category": "performance", "path": "src/c.rs", "line": 7,
+         "symbol": null, "proposed_severity": "blocking", "final_confidence": 50,
+         "source_finder": "core", "recorded_gate_decision": "persist"},
+    ]);
+    let persisted: Vec<SweepCaptureRow> = persisted_json
+        .as_array()
+        .expect("rows array")
+        .iter()
+        .map(|r| SweepCaptureRow {
+            id: r["id"].as_str().expect("id").to_string(),
+            category: r["category"].as_str().expect("category").to_string(),
+            path: r["path"].as_str().map(str::to_string),
+            line: r["line"].as_i64(),
+            symbol: r["symbol"].as_str().map(str::to_string),
+            proposed_severity: r["proposed_severity"]
+                .as_str()
+                .expect("proposed_severity")
+                .to_string(),
+            final_confidence: r["final_confidence"].as_u64().map(|v| v as u8),
+            source_finder: r["source_finder"]
+                .as_str()
+                .expect("source_finder")
+                .to_string(),
+            recorded_gate_decision: match r["recorded_gate_decision"]
+                .as_str()
+                .expect("recorded_gate_decision")
+            {
+                "persist" => GateDecision::Persist,
+                "dropped" => GateDecision::Dropped,
+                other => panic!("unknown recorded_gate_decision {other}"),
+            },
+        })
+        .collect();
+    let s_persisted = score_band_pair(&cases, &persisted, wide);
+    assert_eq!(
+        (s_persisted.tp, s_persisted.fp, s_persisted.fn_),
+        (s_wide.tp, s_wide.fp, s_wide.fn_)
+    );
 }
