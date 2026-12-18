@@ -79,27 +79,40 @@ pub async fn archive(
     Ok(dest)
 }
 
-/// Remove attic archives older than `cfg.attic_retention_days`.
+/// Remove attic archives older than `cfg.attic_retention_days`,
+/// then enforce `cfg.attic_bytes_ceiling` oldest-first.
 ///
-/// Returns the number of files removed. Non-file entries are ignored.
-/// Errors deleting individual archives are logged but do not abort the
-/// sweep.
-pub async fn sweep(cfg: &Config) -> CaduceusResult<usize> {
+/// Returns what was removed. Non-file entries are ignored.
+/// Errors deleting individual archives are logged but do not abort
+/// the sweep. The ceiling leg never touches archives modified
+/// within the last hour (an archive build may still be writing
+/// one); any overage that leaves behind is reported in
+/// `ceiling_unmet_bytes`. A `0` ceiling disables the byte bound.
+pub async fn sweep(cfg: &Config) -> CaduceusResult<crate::state::retention::SweepOutcome> {
+    use crate::state::retention::SweepOutcome;
+
     let dir = attic_dir(cfg);
+    let mut outcome = SweepOutcome::default();
     if !dir.is_dir() {
-        return Ok(0);
+        return Ok(outcome);
     }
 
-    let cutoff = Utc::now() - chrono::Duration::days(cfg.attic_retention_days as i64);
-    let mut removed = 0usize;
+    let now = Utc::now();
+    let cutoff = now - chrono::Duration::days(cfg.attic_retention_days as i64);
+    let fresh_floor = now - chrono::Duration::hours(1);
 
     let entries = fs::read_dir(&dir).map_err(|err| CaduceusError::Worktree {
         context: "attic-sweep",
         stderr: format!("read attic dir {}: {err}", dir.display()),
     })?;
 
+    struct Archive {
+        path: PathBuf,
+        mtime: DateTime<Utc>,
+        len: u64,
+    }
+    let mut archives: Vec<Archive> = Vec::new();
     for entry in entries.flatten() {
-        let path = entry.path();
         let Ok(meta) = entry.metadata() else {
             continue;
         };
@@ -113,17 +126,53 @@ pub async fn sweep(cfg: &Config) -> CaduceusResult<usize> {
         else {
             continue;
         };
-        let mtime =
-            DateTime::<Utc>::from_timestamp(modified.as_secs() as i64, 0).unwrap_or_else(Utc::now);
-        if mtime < cutoff {
-            if let Err(err) = fs::remove_file(&path) {
-                tracing::warn!(path = %path.display(), error = %err, "failed to remove stale attic archive");
-            } else {
-                removed += 1;
-                tracing::info!(path = %path.display(), "removed stale attic archive");
+        let mtime = DateTime::<Utc>::from_timestamp(modified.as_secs() as i64, 0).unwrap_or(now);
+        archives.push(Archive {
+            path: entry.path(),
+            mtime,
+            len: meta.len(),
+        });
+    }
+    archives.sort_by(|a, b| a.mtime.cmp(&b.mtime).then_with(|| a.path.cmp(&b.path)));
+
+    let mut total: u64 = archives.iter().map(|a| a.len).sum();
+    let mut removed = vec![false; archives.len()];
+
+    for (i, archive) in archives.iter().enumerate() {
+        if archive.mtime < cutoff {
+            match fs::remove_file(&archive.path) {
+                Ok(()) => {
+                    removed[i] = true;
+                    total = total.saturating_sub(archive.len);
+                    outcome.pruned_files += 1;
+                    outcome.pruned_bytes += archive.len;
+                    tracing::info!(path = %archive.path.display(), "removed stale attic archive");
+                }
+                Err(err) => {
+                    tracing::warn!(path = %archive.path.display(), error = %err, "failed to remove stale attic archive");
+                }
             }
         }
     }
 
-    Ok(removed)
+    let ceiling = cfg.attic_bytes_ceiling;
+    if ceiling > 0 {
+        for (i, archive) in archives.iter().enumerate() {
+            if total <= ceiling {
+                break;
+            }
+            if removed[i] || archive.mtime >= fresh_floor {
+                continue;
+            }
+            if fs::remove_file(&archive.path).is_ok() {
+                total = total.saturating_sub(archive.len);
+                outcome.pruned_files += 1;
+                outcome.pruned_bytes += archive.len;
+                tracing::info!(path = %archive.path.display(), "removed attic archive over byte ceiling");
+            }
+        }
+        outcome.ceiling_unmet_bytes += total.saturating_sub(ceiling);
+    }
+
+    Ok(outcome)
 }

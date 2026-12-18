@@ -70,7 +70,7 @@ Report daemon state: issue-queue phase counts, **review-queue phase counts**
 fresh/stale within 90s), recent errors, and last tick. When workers are live
 and the current tick has not finished, human output annotates that
 finished/outcome describe the last *completed* tick. `--json` prints the
-machine-readable report (`version` currently `7.8.0`). Hermes
+machine-readable report (`version` currently `7.9.0`). Hermes
 `/caduceus-status` renders the same facts in a compact chat summary. Exits
 `2` when no state exists yet, `1` on corrupt state or queue, `0` otherwise.
 

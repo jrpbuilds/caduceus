@@ -542,11 +542,13 @@ fn raw_env_from_process_env_handles_unset_vars() {
 
 #[test]
 fn status_schema_version_bumped_to_7_6_0() {
-    // 7.8.0 lands `review_phases` on `StatusReport` so
-    // dual-job activity is visible from `caduceus status`.
+    // 7.9.0 lands `doctor.disk_classes` and
+    // `doctor.processor_log_degraded` on `StatusReport` so the
+    // doctor disk/log diagnostics are visible from
+    // `caduceus status`.
     assert_eq!(
         caduceus::status::STATUS_SCHEMA_VERSION,
-        "7.8.0",
-        "schema version should be 7.8.0 for review_phases"
+        "7.9.0",
+        "schema version should be 7.9.0 for doctor disk/log fields"
     );
 }

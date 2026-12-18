@@ -8,6 +8,18 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/).
 
 ### Added
 
+- **GC M6+L7: per-class byte ceilings, bounded log degradation (#663).**
+  Retention sweeps enforce per-class byte ceilings
+  (`run_artifact_bytes_ceiling` and `capture_bytes_ceiling` at 512 MiB,
+  `oci_run_bytes_ceiling` and `attic_bytes_ceiling` at 2 GiB; `0`
+  disables) after the age legs, oldest-first and never inside the
+  1-hour freshness floor, with unmet overage reported in sweep
+  outcomes and tick logs. `processor.log` writes stay bounded while
+  rotation is failing — records beyond twice `log_max_bytes` are
+  dropped and counted, recovery is marked in-log — instead of
+  appending without bound. `doctor` reports per-class disk bytes and
+  degraded log rotation; `caduceus status` schema bumps to 7.9.0
+  (`doctor.disk_classes`, `doctor.processor_log_degraded`).
 - **USD spend ceiling judged at standard rates (CAD-119).** New
   `auto_review.usd_ceiling` (dollars) bounds per-review estimated spend
   alongside the token ceiling, enforced at stage launch and before the

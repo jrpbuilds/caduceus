@@ -714,11 +714,21 @@ pub async fn tick_inner(
         }
     }
 
-    // 3.5a. Prune archived worktrees older than the retention cap.
+    // 3.5a. Prune archived worktrees older than the retention cap,
+    //      then enforce the attic byte ceiling oldest-first.
     match crate::worktree::attic::sweep(&cfg).await {
-        Ok(removed) => {
-            if removed > 0 {
-                info!(removed, "auto attic sweep completed")
+        Ok(outcome) if outcome.is_blank() => {}
+        Ok(outcome) => {
+            info!(
+                pruned = outcome.pruned_files,
+                pruned_bytes = outcome.pruned_bytes,
+                "auto attic sweep completed"
+            );
+            if outcome.ceiling_unmet_bytes > 0 {
+                tracing::warn!(
+                    ceiling_unmet_bytes = outcome.ceiling_unmet_bytes,
+                    "attic byte ceiling cannot be met; freshness floor retains overage"
+                );
             }
         }
         Err(err) => tracing::warn!(error = %err, "auto attic sweep failed; continuing tick"),
@@ -731,8 +741,12 @@ pub async fn tick_inner(
     //      archive classes; untimed corrupt markers and active state
     //      files are never eligible.
     match crate::state::retention::prune_backups(&state_dir, cfg.run_retention_days) {
-        Ok(0) => {}
-        Ok(pruned) => info!(pruned, "state backup retention sweep completed"),
+        Ok(outcome) if outcome.is_blank() => {}
+        Ok(outcome) => info!(
+            pruned = outcome.pruned_files,
+            pruned_bytes = outcome.pruned_bytes,
+            "state backup retention sweep completed"
+        ),
         Err(err) => {
             tracing::warn!(error = %err, "state backup retention sweep failed; continuing tick")
         }
@@ -746,9 +760,26 @@ pub async fn tick_inner(
     //      heartbeat-freshness guard inside the sweep mirrors the
     //      worktree-GC liveness rule, so an in-flight run's files
     //      are never touched.
-    match crate::state::retention::prune_run_artifacts(&state_dir, cfg.run_retention_days) {
-        Ok(0) => {}
-        Ok(pruned) => info!(pruned, "run artifact retention sweep completed"),
+    match crate::state::retention::prune_run_artifacts_with_ceilings(
+        &state_dir,
+        cfg.run_retention_days,
+        cfg.run_artifact_bytes_ceiling,
+        cfg.capture_bytes_ceiling,
+    ) {
+        Ok(outcome) if outcome.is_blank() => {}
+        Ok(outcome) => {
+            info!(
+                pruned = outcome.pruned_files,
+                pruned_bytes = outcome.pruned_bytes,
+                "run artifact retention sweep completed"
+            );
+            if outcome.ceiling_unmet_bytes > 0 {
+                tracing::warn!(
+                    ceiling_unmet_bytes = outcome.ceiling_unmet_bytes,
+                    "run artifact/capture byte ceiling cannot be met; freshness floor retains overage"
+                );
+            }
+        }
         Err(err) => {
             tracing::warn!(error = %err, "run artifact retention sweep failed; continuing tick")
         }
@@ -763,13 +794,26 @@ pub async fn tick_inner(
     match crate::state::store::open_in(&state_dir) {
         Ok(conn) => {
             let oci_runs = crate::state::oci_run::OciRunDao::new(conn);
-            match crate::state::retention::prune_oci_run_dirs(
+            match crate::state::retention::prune_oci_run_dirs_with_ceiling(
                 &state_dir,
                 cfg.run_retention_days,
                 &oci_runs,
+                cfg.oci_run_bytes_ceiling,
             ) {
-                Ok(0) => {}
-                Ok(pruned) => info!(pruned, "oci run dir retention sweep completed"),
+                Ok(outcome) if outcome.is_blank() => {}
+                Ok(outcome) => {
+                    info!(
+                        pruned = outcome.pruned_files,
+                        pruned_bytes = outcome.pruned_bytes,
+                        "oci run dir retention sweep completed"
+                    );
+                    if outcome.ceiling_unmet_bytes > 0 {
+                        tracing::warn!(
+                            ceiling_unmet_bytes = outcome.ceiling_unmet_bytes,
+                            "oci run dir byte ceiling cannot be met; freshness/live rows retain overage"
+                        );
+                    }
+                }
                 Err(err) => tracing::warn!(
                     error = %err,
                     "oci run dir retention sweep failed; continuing tick"
@@ -847,8 +891,12 @@ pub async fn tick_inner(
     //      are already gone, so ageing markers out loses no
     //      live state.
     match crate::state::retention::prune_quarantine_markers(&state_dir, cfg.run_retention_days) {
-        Ok(0) => {}
-        Ok(pruned) => info!(pruned, "quarantine marker retention sweep completed"),
+        Ok(outcome) if outcome.is_blank() => {}
+        Ok(outcome) => info!(
+            pruned = outcome.pruned_files,
+            pruned_bytes = outcome.pruned_bytes,
+            "quarantine marker retention sweep completed"
+        ),
         Err(err) => tracing::warn!(
             error = %err,
             "quarantine marker retention sweep failed; continuing tick"

@@ -134,6 +134,13 @@ pub struct DiagnosticCanary {
     pub detail: String,
 }
 
+/// Rotation state of the configured processor log. Reported
+/// only while degraded; see `crate::logging::rotation_degraded`.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct ProcessorLogStatus {
+    pub degraded: bool,
+}
+
 /// Stable report consumed by people and tooling.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct ReadinessReport {
@@ -147,6 +154,15 @@ pub struct ReadinessReport {
     /// part of the mandatory verdict.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sqlite_store: Option<crate::store::SqliteStoreReport>,
+    /// Per-class artefact disk usage (runs, captures, OCI dirs,
+    /// attic, backups) for operator visibility; informational
+    /// like the canary and never part of the verdict.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub disk_classes: Vec<crate::state::retention::StateClassUsage>,
+    /// Present only while `processor.log` rotation is in a
+    /// failed (degraded) episode; absent on a healthy log.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub processor_log: Option<ProcessorLogStatus>,
     #[serde(skip)]
     pub verified_image: Option<ImageAcquisition>,
 }
@@ -173,6 +189,8 @@ pub fn assemble_report(checks: Vec<CheckResult>) -> ReadinessReport {
         checks,
         diagnostic_canary: None,
         sqlite_store: None,
+        disk_classes: Vec::new(),
+        processor_log: None,
         verified_image: None,
     }
 }
@@ -185,6 +203,16 @@ fn sqlite_store_report(cfg: &Config) -> Option<crate::store::SqliteStoreReport> 
         return None;
     }
     crate::store::store_report(&cfg.state_dir).ok()
+}
+
+/// Rotation-degraded marker for the processor log: present
+/// only while the writer is in a failed episode.
+fn processor_log_status(cfg: &Config) -> Option<ProcessorLogStatus> {
+    if crate::logging::rotation_degraded(&cfg.log_path) {
+        Some(ProcessorLogStatus { degraded: true })
+    } else {
+        None
+    }
 }
 
 /// Test and production seams for host-derived paths.
@@ -215,14 +243,15 @@ pub async fn run_live_with_options(cfg: &Config, options: &ProbeOptions) -> Read
     run_live_inner(cfg, options, true).await
 }
 
-/// Shared live-probe body. The SQLite store snapshot (which runs
-/// a full `quick_check` scan) is doctor presentation only; the
-/// dispatch-time `assert_live` path passes `false` so OCI
-/// dispatch never pays for an informational report field.
+/// Shared live-probe body. The diagnostic snapshots (SQLite
+/// store `quick_check` scan, per-class disk walk, processor-log
+/// tail scan) are doctor presentation only; the dispatch-time
+/// `assert_live` path passes `false` so OCI dispatch never pays
+/// for informational report fields.
 async fn run_live_inner(
     cfg: &Config,
     options: &ProbeOptions,
-    include_sqlite_store: bool,
+    include_diagnostics: bool,
 ) -> ReadinessReport {
     let Some(sandbox) = cfg.sandbox.as_ref() else {
         let mut report = assemble_report(vec![CheckResult::fail(
@@ -230,8 +259,10 @@ async fn run_live_inner(
             "no sandbox configuration is present",
             "configure executor_mode: oci and a complete sandbox section, or keep trusted_host mode",
         )]);
-        if include_sqlite_store {
+        if include_diagnostics {
             report.sqlite_store = sqlite_store_report(cfg);
+            report.disk_classes = crate::state::retention::disk_class_usage(&cfg.state_dir);
+            report.processor_log = processor_log_status(cfg);
         }
         return report;
     };
@@ -359,8 +390,10 @@ async fn run_live_inner(
     checks.sort_by_key(|check| check.id);
     let mut report = assemble_report(checks);
     report.verified_image = verified_image;
-    if include_sqlite_store {
+    if include_diagnostics {
         report.sqlite_store = sqlite_store_report(cfg);
+        report.disk_classes = crate::state::retention::disk_class_usage(&cfg.state_dir);
+        report.processor_log = processor_log_status(cfg);
     }
     report
 }
@@ -824,6 +857,22 @@ pub fn render_human(report: &ReadinessReport) -> String {
             ));
         } else {
             output.push_str("  sqlite store: not present\n");
+        }
+    }
+    if !report.disk_classes.is_empty() {
+        let parts: Vec<String> = report
+            .disk_classes
+            .iter()
+            .map(|class| format!("{}={}", class.class, class.bytes))
+            .collect();
+        output.push_str(&format!("  disk classes (bytes): {}\n", parts.join(", ")));
+    }
+    if let Some(log) = &report.processor_log {
+        if log.degraded {
+            output.push_str(
+                "  processor log: rotation DEGRADED (log writes bounded/dropped; \
+                 see processor.log)\n",
+            );
         }
     }
     output

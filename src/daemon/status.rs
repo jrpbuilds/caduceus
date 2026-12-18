@@ -91,6 +91,10 @@ pub struct DoctorStatus {
     pub generated_at: DateTime<Utc>,
     pub informational: bool,
     pub failed_checks: Vec<String>,
+    /// Per-class artefact bytes from the doctor report.
+    pub disk_classes: Vec<crate::state::retention::StateClassUsage>,
+    /// Whether the doctor run saw processor-log rotation degraded.
+    pub processor_log_degraded: bool,
 }
 
 fn read_doctor_status(state_dir: &Path) -> Option<DoctorStatus> {
@@ -112,6 +116,11 @@ fn read_doctor_status(state_dir: &Path) -> Option<DoctorStatus> {
             .filter(|check| check.status == crate::readiness::CheckStatus::Fail)
             .map(|check| check.id.to_string())
             .collect(),
+        disk_classes: report.disk_classes,
+        processor_log_degraded: report
+            .processor_log
+            .as_ref()
+            .is_some_and(|status| status.degraded),
     })
 }
 
@@ -157,6 +166,11 @@ pub struct LiveWorker {
 /// Schema version. Bumped when a new field is added so
 /// the `--json` consumer can detect the version.
 ///
+/// 7.9.0 — added `doctor.disk_classes` (per-class artefact
+/// bytes) and `doctor.processor_log_degraded` so status
+/// surfaces the doctor disk/log diagnostics without opening
+/// doctor.json.
+///
 /// 7.8.0 — added `review_phases` (zero-filled auto-review
 /// queue counts) so `caduceus status` / `/caduceus-status`
 /// surface dual-job activity without a second subprocess.
@@ -170,7 +184,7 @@ pub struct LiveWorker {
 /// is additive: the section is omitted from the human
 /// output when empty, and the JSON array is always
 /// present (empty array on a healthy state).
-pub const STATUS_SCHEMA_VERSION: &str = "7.8.0";
+pub const STATUS_SCHEMA_VERSION: &str = "7.9.0";
 
 const REVIEW_PHASE_VARIANTS: &[ReviewPhase] = &[
     ReviewPhase::Queued,
@@ -770,6 +784,17 @@ fn render_human_plain(report: &StatusReport, diagnostic: Option<&StatusDiagnosti
             doctor.verdict,
             doctor.generated_at.to_rfc3339()
         ));
+        if !doctor.disk_classes.is_empty() {
+            let parts: Vec<String> = doctor
+                .disk_classes
+                .iter()
+                .map(|class| format!("{}={}", class.class, class.bytes))
+                .collect();
+            out.push_str(&format!("  disk classes (bytes): {}\n", parts.join(", ")));
+        }
+        if doctor.processor_log_degraded {
+            out.push_str("  processor log: rotation DEGRADED\n");
+        }
     }
     out.push_str("  phases:\n");
     for (label, count) in &report.phases {
@@ -1010,6 +1035,33 @@ fn render_human_interactive(
             ),
             None,
         );
+        if !doctor.disk_classes.is_empty() {
+            let parts: Vec<String> = doctor
+                .disk_classes
+                .iter()
+                .map(|class| format!("{}={}", class.class, class.bytes))
+                .collect();
+            display::push_labelled(
+                &mut out,
+                style,
+                width,
+                2,
+                "disk classes",
+                &parts.join(", "),
+                None,
+            );
+        }
+        if doctor.processor_log_degraded {
+            display::push_labelled(
+                &mut out,
+                style,
+                width,
+                2,
+                "processor log",
+                "rotation DEGRADED",
+                None,
+            );
+        }
     }
     out.push_str("  phases:\n");
     for (label, count) in &report.phases {
