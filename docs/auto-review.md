@@ -399,6 +399,7 @@ can report):
 | DeepSeek direct (OpenAI-compat base `https://api.deepseek.com`) | input split miss/cache-read via `prompt_tokens_details.cached_tokens` (duplicated top-level as `prompt_cache_hit_tokens`/`prompt_cache_miss_tokens`), output incl. `reasoning_tokens` when present; no cache-write leg (implicit caching), no cost field — judged **Estimated** (exact quantities) at the declared card | `input` (cache-miss), `output`, `cache_read` (cache-hit) while ceiling set; key by the exact configured model id (`deepseek-flash`, `deepseek-v4-pro`) |
 | Z.ai direct (GLM, base `https://api.z.ai/api/paas/v4`) | trio plus optional `prompt_tokens_details.cached_tokens` (implicit context reuse); no reasoning count (thinking rides content), no cache-write leg, no cost field — judged **Estimated**; with cached detail present quantities are exact, without it the prompt prices at the input rate (superset estimate) | `input`, `output`, `cache_read` (cached input) while ceiling set, declared even though reporting is intermittent; key by the exact configured model id (`glm-5.4`, `glm-5.3-flash`) |
 | Mistral direct (La Plateforme OpenAI-compat base `https://api.mistral.ai/openai/v1`, public preview) | trio plus `prompt_tokens_details.cached_tokens` when the compat base returns native detail (prompt incl. cached, 64-token blocks); `audio_tokens`/`service_tier` ignored; no reasoning count, no cache-write leg — judged **Estimated** (exact when detail present, input-rate superset on the compat bare-trio shape) | `input`, `output`, `cache_read` while ceiling set (10%-of-input standard where the model row shows no cached price); key by the exact configured model id (`mistral-large-latest`, …) and declare the card for your configured endpoint variant (Standard/Batch/Priority, regional) |
+| xAI direct (Grok, base `https://api.x.ai/v1`) | OpenAI names: prompt incl. `prompt_tokens_details.cached_tokens`, reasoning reported in `completion_tokens_details` either inside completion (subset) or outside it (disjoint — core reconciliation against `total_tokens` picks the reading that reconciles); no cache-write leg, no judged cost field (`usage.cost_in_usd_ticks` is billed-after-discount telemetry core does not read) — judged **Estimated** (exact quantities) at the declared card | `input`, `output`, `cache_read` while ceiling set; key by the exact configured model id (`grok-4.20`, `grok-4.7`); declare the `long_context` tier (threshold 200000 on current models, 2× legs) where applicable; `reasoning` defaults to `output` |
 
 LiteLLM routing example — point Caduceus at the proxy and key rates by alias:
 
@@ -528,6 +529,47 @@ auto_review:
       output: "1.50"
 ```
 
+xAI direct example — same env-only LLM surface (see the DeepSeek example
+above). The long-context tier (≥200000 billable input tokens on current
+models, priced 2×) rides the optional `long_context` block; server-side
+tool fees are outside token judging:
+
+```bash
+CADUCEUS_LLM_BASE_URL=https://api.x.ai/v1
+CADUCEUS_LLM_MODEL=grok-4.20
+CADUCEUS_LLM_MODEL_VERIFIER=grok-4.7
+CADUCEUS_LLM_API_KEY=...  # your xAI API key
+```
+
+```yaml
+# config fragment (see the config docs for the mandatory
+# executor_mode/sandbox blocks that accompany auto_review):
+auto_review:
+  enabled: true
+  usd_ceiling: 2.50
+  usd_rates:
+    grok-4.20:
+      input: "1.25"
+      cache_read: "0.20"
+      output: "2.50"
+      long_context:
+        threshold_tokens: 200000
+        input: "2.50"
+        cache_read: "0.40"
+        output: "5.00"
+        reasoning: "5.00"
+    grok-4.7:
+      input: "2.00"
+      cache_read: "0.50"
+      output: "6.00"
+      long_context:
+        threshold_tokens: 200000
+        input: "4.00"
+        cache_read: "1.00"
+        output: "12.00"
+        reasoning: "12.00"
+```
+
 Maintainer-verified standard rate entries (list prices, undiscounted; refresh
 on provider price changes and re-verify before editing):
 
@@ -539,6 +581,8 @@ on provider price changes and re-verify before editing):
 | `deepseek-v4-pro` (DeepSeek direct, off-peak standard) | `0.66` | `0.022` | — (implicit caching) | `1.98` | DeepSeek published pricing (api-docs.deepseek.com), fetched 2026-12-18; peak = 2×, judged at base card |
 | `glm-5.4` (Z.ai direct) | `1.40` | `0.26` | — (implicit reuse; storage excluded) | `4.40` | Z.ai published pricing (docs.z.ai), fetched 2026-12-18 |
 | `glm-5.3-flash` (Z.ai direct) | `0.15` | `0.03` | — (implicit reuse; storage excluded) | `0.50` | Z.ai published pricing (docs.z.ai), fetched 2026-12-18 |
+| `grok-4.20` (xAI direct) | `1.25` | `0.20` | — (implicit caching) | `2.50` | xAI published models & pricing (docs.x.ai), fetched 2026-12-18; long-context (≥200000) 2×: `2.50`/`0.40`/`5.00` |
+| `grok-4.7` (xAI direct) | `2.00` | `0.50` | — (implicit caching) | `6.00` | xAI published models & pricing (docs.x.ai), fetched 2026-12-18; long-context (≥200000) 2×: `4.00`/`1.00`/`12.00` |
 
 Pending verification (not maintainer-verified — do not treat as list
 pricing until confirmed): `mistral-large-latest` (Mistral direct,

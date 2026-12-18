@@ -64,6 +64,16 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/).
   wiremock fixtures, and this entry only; no `src/` change. Fixtures are
   synthetic shapes from Mistral's documented schema pending live capture
   on the compat base (preview drift = re-capture duty).
+- **xAI (Grok) USD provider row (Tier-2).** The base
+  `https://api.x.ai/v1` is now a documented Tier-2 row: cached-token
+  detail inside prompt, reasoning reported disjoint or subset (core
+  reconciliation against `total_tokens` decides), no cache-write leg —
+  responses judge Estimated (exact quantities) at the declared card,
+  with the ≥200000-token long-context tier (2×) declared per model;
+  `cost_in_usd_ticks` stays unread telemetry. Docs, wiremock fixtures,
+  and this entry only; no `src/` change. Fixtures are synthetic shapes
+  from xAI's documented schema pending live capture (the live
+  inclusion arithmetic is the deciding capture).
 - **LLM-provider circuit gate for review claims (#615, slice 1).**
   The review dispatch now checks an LLM-scoped circuit row keyed
   by the normalised `llm.base_url` origin alongside the legacy

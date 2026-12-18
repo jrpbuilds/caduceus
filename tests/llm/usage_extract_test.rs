@@ -5,7 +5,7 @@
 //! §3 worked-example token shape: prompt 1000 incl. 200 cached,
 //! completion 50 incl. 10 reasoning, total 1050).
 //!
-//! Tier-2 DeepSeek direct, Z.ai, and Mistral shapes below are synthetic
+//! Tier-2 DeepSeek direct, Z.ai, Mistral, and xAI shapes below are synthetic
 //! wiremock fixtures built from each provider's documented
 //! usage schema, not live captures; live-capture replacement
 //! is tracked in the Tier-2 prep (a details-absent live
@@ -608,4 +608,104 @@ async fn mistral_cached_zero_is_a_known_leg() {
         !usage.legs_complete,
         "write/reasoning legs still unreported"
     );
+}
+
+/// grok-4.20 standard card (xAI published models & pricing,
+/// fetched 2026-12-18): input $1.25, cached $0.20, output
+/// $2.50 per Mtok; reasoning defaults to output (xAI bills
+/// reasoning at full completion price).
+fn xai_grok_rates() -> UsdRates {
+    UsdRates {
+        input_nano: 1_250_000_000,
+        cache_read_nano: 200_000_000,
+        cache_write_nano: None,
+        output_nano: 2_500_000_000,
+        reasoning_nano: None,
+        long_context: None,
+    }
+}
+
+#[tokio::test]
+async fn xai_disjoint_reasoning_shape_derives_legs_and_judges_estimated() {
+    // xAI official worked-example arithmetic (32+9+94=135):
+    // reasoning sits OUTSIDE completion (disjoint reading);
+    // core reconciliation picks it against total_tokens.
+    // No cache_write_tokens (implicit) keeps Estimated —
+    // unlike the #643 disjoint fixture, which reported 0.
+    let usage = usage_of(json!({
+        "prompt_tokens": 32,
+        "completion_tokens": 9,
+        "total_tokens": 135,
+        "prompt_tokens_details": {"cached_tokens": 0},
+        "completion_tokens_details": {"reasoning_tokens": 94}
+    }))
+    .await;
+    assert_eq!(
+        usage.output_visible,
+        Some(9),
+        "disjoint: completion visible-only"
+    );
+    assert_eq!(usage.reasoning, Some(94));
+    assert_eq!(usage.cache_write, None);
+    assert!(!usage.legs_complete, "unreported write leg keeps Estimated");
+
+    let (micro_usd, source, legs_complete) = judge_response(Some(&usage), Some(&xai_grok_rates()));
+    assert_eq!(
+        micro_usd, 298,
+        "32 input + 9 visible + 94 reasoning at output"
+    );
+    assert_eq!(source, CostSource::Estimated);
+    assert!(!legs_complete);
+}
+
+#[tokio::test]
+async fn xai_cache_hit_subset_shape_derives_legs_and_judges_estimated() {
+    // Subset reading reconciles (1000 + 50 = 1050): cached
+    // inside prompt, reasoning inside completion.
+    let usage = usage_of(json!({
+        "prompt_tokens": 1000,
+        "completion_tokens": 50,
+        "total_tokens": 1050,
+        "prompt_tokens_details": {"cached_tokens": 200},
+        "completion_tokens_details": {"reasoning_tokens": 10},
+        "cost_in_usd_ticks": 11650000
+    }))
+    .await;
+    assert_eq!(
+        usage.reported_charged_micro_usd, None,
+        "cost_in_usd_ticks is never read as a cost witness"
+    );
+    assert_eq!(usage.upstream_micro_usd, None);
+    assert_eq!(usage.input_uncached, Some(800));
+    assert_eq!(usage.cache_read, Some(200));
+    assert_eq!(usage.cache_write, None);
+    assert_eq!(usage.output_visible, Some(40));
+    assert_eq!(usage.reasoning, Some(10));
+    assert!(!usage.legs_complete);
+
+    let (micro_usd, source, legs_complete) = judge_response(Some(&usage), Some(&xai_grok_rates()));
+    assert_eq!(micro_usd, 1165, "800 input + 200 cached + 50 output-priced");
+    assert_eq!(source, CostSource::Estimated);
+    assert!(!legs_complete);
+}
+
+#[tokio::test]
+async fn xai_cold_cached_zero_without_reasoning_detail() {
+    let usage = usage_of(json!({
+        "prompt_tokens": 1000,
+        "completion_tokens": 50,
+        "total_tokens": 1050,
+        "prompt_tokens_details": {"cached_tokens": 0}
+    }))
+    .await;
+    assert_eq!(usage.input_uncached, Some(1000));
+    assert_eq!(usage.cache_read, Some(0), "reported zero is a known leg");
+    assert_eq!(usage.cache_write, None);
+    assert_eq!(usage.output_visible, Some(50));
+    assert_eq!(usage.reasoning, None);
+    assert!(!usage.legs_complete);
+
+    let (micro_usd, source, _) = judge_response(Some(&usage), Some(&xai_grok_rates()));
+    assert_eq!(micro_usd, 1375, "1000 input + 50 output");
+    assert_eq!(source, CostSource::Estimated);
 }
