@@ -450,6 +450,7 @@ impl LoopTaps {
         paths_read: &[String],
         executed_calls: u32,
         break_reason: LoopBreakReason,
+        pending_outcome: StallNudgeOutcome,
         tokens_50: bool,
         tokens_80: bool,
         final_pass_ran: bool,
@@ -475,7 +476,7 @@ impl LoopTaps {
             strikes_earned_total: self.strikes_earned_total,
             stall_nudge_fired: self.stall_nudge_fired,
             stall_nudge_outcome: if self.nudge_pending {
-                StallNudgeOutcome::LaneEndedOther
+                pending_outcome
             } else {
                 self.stall_nudge_outcome
             },
@@ -786,20 +787,18 @@ pub(crate) async fn run_finder_loop<C: ChatClient>(
                         )));
                         continue;
                     }
-                    let mut stats = taps.finish(
+                    let stats = taps.finish(
                         &evidence,
                         &pair_seen,
                         &paths_read,
                         executed_calls,
                         LoopBreakReason::Clean,
+                        StallNudgeOutcome::FindingsEmitted,
                         token_nudged_50,
                         token_nudged_80,
                         false,
                         None,
                     );
-                    if taps.nudge_pending {
-                        stats.stall_nudge_outcome = StallNudgeOutcome::FindingsEmitted;
-                    }
                     return Ok(FinderOutcome {
                         captures,
                         drops,
@@ -1052,6 +1051,7 @@ pub(crate) async fn run_finder_loop<C: ChatClient>(
                 &paths_read,
                 executed_calls,
                 break_reason,
+                StallNudgeOutcome::LaneEndedOther,
                 token_nudged_50,
                 token_nudged_80,
                 false,
@@ -1138,6 +1138,7 @@ pub(crate) async fn run_finder_loop<C: ChatClient>(
                 &paths_read,
                 executed_calls,
                 break_reason,
+                StallNudgeOutcome::LaneEndedOther,
                 token_nudged_50,
                 token_nudged_80,
                 true,
@@ -1194,6 +1195,7 @@ pub(crate) async fn run_finder_loop<C: ChatClient>(
                     &paths_read,
                     executed_calls,
                     break_reason,
+                    StallNudgeOutcome::LaneEndedOther,
                     token_nudged_50,
                     token_nudged_80,
                     true,
@@ -1217,6 +1219,7 @@ pub(crate) async fn run_finder_loop<C: ChatClient>(
                 &paths_read,
                 executed_calls,
                 break_reason,
+                StallNudgeOutcome::LaneEndedOther,
                 token_nudged_50,
                 token_nudged_80,
                 true,

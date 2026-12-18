@@ -2043,6 +2043,15 @@ fn o6_partial_capture_inventory() {
         class: "worker".to_string(),
         message: "lane performance failed".to_string(),
     }];
+    let lane_loop_stats = vec![CaptureLaneLoopStats::from_tap(
+        "correctness",
+        &caduceus::review::engine::finder::FinderLoopStats {
+            rounds_run: 3,
+            executed_calls: 2,
+            break_reason: caduceus::review::engine::finder::LoopBreakReason::Tokens,
+            ..caduceus::review::engine::finder::FinderLoopStats::default()
+        },
+    )];
     let drops = vec![CapturedDrop {
         reason: "invalid_candidate",
         label: "dropped claim".to_string(),
@@ -2057,6 +2066,7 @@ fn o6_partial_capture_inventory() {
         lane_skips: &lane_skips,
         lane_failures: &lane_failures,
         finder_drops: &drops,
+        lane_loop_stats: &lane_loop_stats,
         truncated: &truncated,
         suspect_decode_failures: 0,
         secret: None,
@@ -2085,6 +2095,15 @@ fn o6_partial_capture_inventory() {
         "partial record carries completed-lane finder drops"
     );
     assert_eq!(
+        record.finder_lane_loop_stats.len(),
+        record.finder_lane_usage_responses.len(),
+        "partial stats align 1:1 with usage splits (#581 gen-1)"
+    );
+    assert_eq!(
+        record.finder_lane_loop_stats[0].rounds_run, 3,
+        "partial record carries the completed lane's stats row"
+    );
+    assert_eq!(
         record.capture_schema_version, CAPTURE_SCHEMA_VERSION,
         "partial record stamps the schema constant"
     );
@@ -2110,6 +2129,7 @@ fn o6_no_publish_rendering_never_shows_record_content() {
         lane_skips: &[],
         lane_failures: &lane_failures,
         finder_drops: &[],
+        lane_loop_stats: &[],
         truncated: &truncated,
         suspect_decode_failures: 0,
         secret: None,
@@ -2151,6 +2171,7 @@ fn o6_lane_failure_message_scrubs_configured_secret() {
         lane_skips: &[],
         lane_failures: &lane_failures,
         finder_drops: &[],
+        lane_loop_stats: &[],
         truncated: &truncated,
         suspect_decode_failures: 0,
         secret: Some(SECRET),
@@ -2180,6 +2201,7 @@ fn o6_partial_persists_and_future_dir_refuses() {
         lane_skips: &[],
         lane_failures: &[],
         finder_drops: &[],
+        lane_loop_stats: &[],
         truncated: &truncated,
         suspect_decode_failures: 0,
         secret: None,

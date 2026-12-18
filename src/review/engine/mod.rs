@@ -421,6 +421,7 @@ pub async fn run_engine<C: ChatClient>(
             lane_skips: &lane_skips,
             lane_failures: &lane_failure_records,
             finder_drops: &[],
+            lane_loop_stats: &lane_loop_stats,
             truncated: &zero_truncated,
             suspect_decode_failures: 0,
             secret: inputs.secret.as_deref(),

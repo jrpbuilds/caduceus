@@ -607,6 +607,8 @@ pub struct PartialCaptureAssembly<'a> {
     pub lane_failures: &'a [LaneFailureRecord],
     /// Finder drops from completed lanes.
     pub finder_drops: &'a [CapturedDrop],
+    /// Per-lane loop stats aligned 1:1 with `lane_usage`.
+    pub lane_loop_stats: &'a [CaptureLaneLoopStats],
     pub truncated: &'a TruncatedClusters,
     pub suspect_decode_failures: u32,
     /// Egress secret for the finder-drop label re-scrub.
@@ -619,6 +621,7 @@ impl std::fmt::Debug for PartialCaptureAssembly<'_> {
             .field("secret", &self.secret.map(|_| "<redacted>"))
             .field("lane_usage", &self.lane_usage.len())
             .field("lane_skips", &self.lane_skips.len())
+            .field("lane_loop_stats", &self.lane_loop_stats.len())
             .field("finder_drops", &self.finder_drops.len())
             .field("suspect_decode_failures", &self.suspect_decode_failures)
             .finish_non_exhaustive()
@@ -630,6 +633,11 @@ impl std::fmt::Debug for PartialCaptureAssembly<'_> {
 /// no gate, no rubric, no verifier or cluster rows). The
 /// whole-run finder usage is the lane-split concatenation.
 pub fn assemble_partial_capture(input: PartialCaptureAssembly<'_>) -> CaptureRecord {
+    debug_assert_eq!(
+        input.lane_loop_stats.len(),
+        input.lane_usage.len(),
+        "loop stats align 1:1 with lane usage splits"
+    );
     let finder_usage_responses: Vec<Option<TokenUsage>> = input
         .lane_usage
         .iter()
@@ -663,10 +671,7 @@ pub fn assemble_partial_capture(input: PartialCaptureAssembly<'_>) -> CaptureRec
         dropped: Vec::new(),
         finder_drops,
         finder_lane_usage_responses: input.lane_usage.to_vec(),
-        // No lane completed on the refused path, so no
-        // launched-lane stats rows exist (skips carry the
-        // strata instead).
-        finder_lane_loop_stats: Vec::new(),
+        finder_lane_loop_stats: input.lane_loop_stats.to_vec(),
         lane_failures: input
             .lane_failures
             .iter()
