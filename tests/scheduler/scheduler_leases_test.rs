@@ -211,3 +211,245 @@ fn verify_fencing_token_with_current_token_succeeds() {
     ls.verify_fencing_token("owner/repo#102", "holder-A", lease.fencing_token)
         .expect("verify with current token must succeed");
 }
+
+/// Force a lease row's `expires_at`/`state` via a separate
+/// connection (the store's clock is real time; GC tests
+/// inject their own `now`).
+fn force_lease_row(dir: &std::path::Path, key: &str, expires_at: i64, state: &str) {
+    let conn = store::open_in(dir).expect("open for force");
+    conn.execute(
+        "UPDATE leases SET expires_at = ?1, state = ?2 WHERE issue_key = ?3",
+        rusqlite::params![expires_at, state, key],
+    )
+    .expect("force lease row");
+}
+
+fn lease_row_count(dir: &std::path::Path) -> i64 {
+    let conn = store::open_in(dir).expect("open for count");
+    conn.query_row("SELECT COUNT(*) FROM leases", [], |row| row.get(0))
+        .expect("count leases")
+}
+
+fn lease_exists(dir: &std::path::Path, key: &str) -> bool {
+    let conn = store::open_in(dir).expect("open for exists");
+    let found: Option<i64> = conn
+        .query_row(
+            "SELECT expires_at FROM leases WHERE issue_key = ?1",
+            rusqlite::params![key],
+            |row| row.get(0),
+        )
+        .ok();
+    found.is_some()
+}
+
+/// #580 AC1 · Age rule boundary: with `now = 10_000` and
+/// grace `3600`, the cutoff is `6400` — rows below it are
+/// deleted under every state label, the row exactly at the
+/// cutoff and above it survive.
+#[test]
+fn gc_expired_boundary_pin() {
+    let dir = temp_state_dir();
+    let mut ls = open_lease_store(dir.path());
+    for key in [
+        "gc/below-held",
+        "gc/below-released",
+        "gc/below-expired",
+        "gc/at-cutoff",
+        "gc/above",
+    ] {
+        ls.acquire(key, "holder-A", Duration::from_secs(60))
+            .expect("seed acquire");
+    }
+    force_lease_row(dir.path(), "gc/below-held", 6399, "held");
+    force_lease_row(dir.path(), "gc/below-released", 6399, "released");
+    force_lease_row(dir.path(), "gc/below-expired", 0, "expired");
+    force_lease_row(dir.path(), "gc/at-cutoff", 6400, "held");
+    force_lease_row(dir.path(), "gc/above", 6401, "released");
+
+    let deleted = ls
+        .gc_expired(10_000, Duration::from_secs(3600))
+        .expect("gc runs");
+    assert_eq!(deleted, 3, "only sub-cutoff rows deleted");
+    assert!(!lease_exists(dir.path(), "gc/below-held"));
+    assert!(!lease_exists(dir.path(), "gc/below-released"));
+    assert!(!lease_exists(dir.path(), "gc/below-expired"));
+    assert!(lease_exists(dir.path(), "gc/at-cutoff"), "at cutoff kept");
+    assert!(lease_exists(dir.path(), "gc/above"), "above cutoff kept");
+    assert_eq!(lease_row_count(dir.path()), 2);
+}
+
+/// #580 AC2 · A held, unexpired row is never deleted and
+/// still contends exactly as before the GC existed.
+#[test]
+fn gc_expired_keeps_live_held_row_contended() {
+    let dir = temp_state_dir();
+    let mut ls = open_lease_store(dir.path());
+    let lease = ls
+        .acquire("gc/live", "holder-A", Duration::from_secs(600))
+        .expect("acquire live lease");
+
+    let deleted = ls
+        .gc_expired(lease.expires_at, Duration::from_secs(3600))
+        .expect("gc runs");
+    assert_eq!(deleted, 0, "live held row survives gc");
+
+    let contended = ls.acquire("gc/live", "holder-B", Duration::from_secs(600));
+    assert!(
+        matches!(contended, Err(CaduceusError::LeadershipContended { .. })),
+        "live revision still contended after gc: {contended:?}"
+    );
+}
+
+/// #580 AC3 · Zombie-token safety. Deletion recycles the
+/// fencing token (fresh insert = 1). The hazard: a
+/// same-owner zombie guard from incarnation 1 drops after
+/// recycling and CAS-matches `(owner, token=1)`, releasing
+/// a live lease. A guard created at acquire time T dies by
+/// T + worker_timeout (workers are killed then), and its
+/// row's `expires_at >= T + TTL > T`, so with
+/// `grace >= worker_timeout` the predicate
+/// (`now > expires_at + grace`) cannot fire while any guard
+/// from that incarnation may still live. This pin walks
+/// the incarnation chain and asserts no recycling happens
+/// at or inside the bound, and that recycling (with its
+/// CAS hazard) is reachable only past it.
+#[test]
+fn gc_expired_zombie_recycle_unreachable_within_grace() {
+    let dir = temp_state_dir();
+    let mut ls = open_lease_store(dir.path());
+    let key = "gc/zombie";
+    let owner = "daemon-P";
+    let grace = Duration::from_secs(3600); // worker_timeout stand-in
+    let expiry: i64 = 1000;
+
+    // Incarnation 1 (the future zombie guard's token), then
+    // same-owner takeover (token 2) which completes+releases.
+    let first = ls
+        .acquire(key, owner, Duration::from_secs(60))
+        .expect("incarnation 1 acquires");
+    assert_eq!(first.fencing_token, 1);
+    force_lease_row(dir.path(), key, expiry, "held");
+    let second = ls
+        .acquire(key, owner, Duration::from_secs(60))
+        .expect("same-owner takeover acquires");
+    assert_eq!(second.fencing_token, 2);
+    force_lease_row(dir.path(), key, expiry, "held");
+    ls.release_definitively_dead(key, owner, second.fencing_token)
+        .expect("incarnation 2 releases");
+
+    // At the bound (now == expires_at + grace) the row is
+    // kept and a fresh acquire increments (3) — no recycle,
+    // so the zombie CAS on token 1 cannot match.
+    let deleted = ls.gc_expired(expiry + 3600, grace).expect("gc at bound");
+    assert_eq!(deleted, 0, "row kept at the grace bound");
+    let third = ls
+        .acquire(key, owner, Duration::from_secs(60))
+        .expect("fresh acquire inside grace");
+    assert_eq!(
+        third.fencing_token, 3,
+        "no token recycling inside the grace bound"
+    );
+    ls.release_definitively_dead(key, owner, third.fencing_token)
+        .expect("incarnation 3 releases");
+    force_lease_row(dir.path(), key, expiry, "released");
+
+    // One second past the bound the row ages out; only now
+    // does the token recycle to 1 — at which point any
+    // incarnation-1 guard is dead by construction (its
+    // worker was killed at acquire + worker_timeout).
+    let deleted = ls.gc_expired(expiry + 3601, grace).expect("gc past bound");
+    assert_eq!(deleted, 1, "row deleted past the grace bound");
+    let recycled = ls
+        .acquire(key, owner, Duration::from_secs(60))
+        .expect("acquire after gc");
+    assert_eq!(recycled.fencing_token, 1, "token recycled only past bound");
+    // The hazard, documented: a hypothetical still-live
+    // zombie CAS would match the recycled row. The bound
+    // above is what makes that guard impossible in
+    // production; cross-process zombies additionally fail
+    // the owner CAS outright.
+    ls.release_definitively_dead(key, owner, first.fencing_token)
+        .expect("zombie CAS matches recycled row (hazard exists past bound)");
+}
+
+/// #580 AC4/AC6 · Bounded growth: thousands of aged-out
+/// per-revision rows are swept to the live + in-grace set
+/// (the batched loop deletes every aged row; the batch
+/// LIMIT bounds each statement, not the sweep total).
+#[test]
+fn gc_expired_bounds_growth_to_live_plus_in_grace() {
+    let dir = temp_state_dir();
+    let mut ls = open_lease_store(dir.path());
+    {
+        let mut conn = store::open_in(dir.path()).expect("open for seed");
+        let tx = conn.transaction().expect("seed tx");
+        for n in 0..5000 {
+            tx.execute(
+                "INSERT INTO leases (issue_key, owner_id, fencing_token, expires_at, state)
+                 VALUES (?1, 'holder-A', 1, 0, 'released')",
+                rusqlite::params![format!("repo:o/r#{n}@sha{n}")],
+            )
+            .expect("seed aged row");
+        }
+        // Live held rows (future expiry) and in-grace rows
+        // (above the 6400 cutoff at now=10_000, grace=3600).
+        tx.execute(
+            "INSERT INTO leases (issue_key, owner_id, fencing_token, expires_at, state)
+             VALUES ('gc/live-1', 'holder-A', 1, 999999, 'held'),
+                    ('gc/live-2', 'holder-A', 1, 999999, 'held'),
+                    ('gc/grace-1', 'holder-A', 2, 6405, 'held'),
+                    ('gc/grace-2', 'holder-A', 2, 6405, 'released')",
+            [],
+        )
+        .expect("seed live rows");
+        tx.commit().expect("seed commit");
+    }
+    assert_eq!(lease_row_count(dir.path()), 5004, "seeded table");
+
+    let deleted = ls
+        .gc_expired(10_000, Duration::from_secs(3600))
+        .expect("gc runs");
+    assert_eq!(deleted, 5000, "all aged rows swept in batches");
+    assert_eq!(
+        lease_row_count(dir.path()),
+        4,
+        "bounded to live + in-grace rows"
+    );
+}
+
+/// Gen-1 suggestion · An absurd grace must saturate, not
+/// wrap: `grace.as_secs()` beyond `i64::MAX` pins the
+/// cutoff at the floor and deletes nothing.
+#[test]
+fn gc_expired_huge_grace_deletes_nothing() {
+    let dir = temp_state_dir();
+    let mut ls = open_lease_store(dir.path());
+    ls.acquire("gc/huge", "holder-A", Duration::from_secs(60))
+        .expect("seed acquire");
+    force_lease_row(dir.path(), "gc/huge", 0, "released");
+
+    let deleted = ls
+        .gc_expired(10_000, Duration::from_secs(u64::MAX))
+        .expect("gc runs");
+    assert_eq!(deleted, 0, "saturated grace deletes nothing");
+    assert!(lease_exists(dir.path(), "gc/huge"), "row survives");
+}
+
+/// #580 AC5 (store seam) · A GC failure surfaces as an
+/// error the tick's best-effort wrapper logs and continues
+/// past — never a panic or abort.
+#[test]
+fn gc_expired_failure_is_error() {
+    let dir = temp_state_dir();
+    let mut ls = open_lease_store(dir.path());
+    {
+        let conn = store::open_in(dir.path()).expect("open to break schema");
+        conn.execute("DROP TABLE leases", [])
+            .expect("drop leases table");
+    }
+    let result = ls.gc_expired(10_000, Duration::from_secs(3600));
+    assert!(
+        matches!(result, Err(CaduceusError::LeaseStale { .. })),
+        "broken schema surfaces LeaseStale: {result:?}"
+    );
+}
