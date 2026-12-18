@@ -5,8 +5,7 @@
 
 use caduceus::config::{AutoReviewConfig, Config, ForkPolicy, PublicationMode};
 use caduceus::daemon::tick::review_discovery::{
-    emit_skipped_ci_failed_for_tests, emit_skipped_ci_pending_for_tests,
-    poll_review_step_for_tests, SKIPPED_CI_FAILED_EVENT, SKIPPED_CI_PENDING_EVENT,
+    emit_skipped_ci_failed_for_tests, poll_review_step_for_tests, SKIPPED_CI_FAILED_EVENT,
 };
 use caduceus::error::CaduceusError;
 use caduceus::github::{Client, HttpCache};
@@ -248,53 +247,30 @@ async fn no_checks_admits() {
     h.mount_ci(&h.tip_sha, st, ck).await;
     let stats = h.poll().await;
     assert_eq!(stats.admitted, 1);
-    assert_eq!(stats.skipped_ci_pending, 0);
     assert_eq!(stats.skipped_ci_failed, 0);
 }
 
-#[test]
-#[serial]
-fn ci_pending_event_emits_structured_line() {
-    let root = tempdir("ci-pending-event");
-    let log_path = root.join("e.log");
-    let file = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&log_path)
-        .expect("open");
-    let (writer, guard) = tracing_appender::non_blocking(file);
-    let subscriber = build_test_subscriber(writer);
-    tracing::subscriber::with_default(subscriber, || {
-        emit_skipped_ci_pending_for_tests("o/r", 7, "abc");
-    });
-    drop(guard);
-    let body = std::fs::read_to_string(&log_path).expect("read");
-    assert!(
-        body.contains(&format!("\"event\":\"{SKIPPED_CI_PENDING_EVENT}\"")),
-        "{body}"
-    );
-    assert!(
-        body.contains("\"level\":\"DEBUG\""),
-        "CI-pending skip must be DEBUG so idle ticks stay quiet: {body}"
-    );
-}
-
 #[tokio::test]
-async fn pending_skips_without_enqueue_and_retries() {
+async fn pending_ci_admits_then_dedups() {
+    // Fast-merge coverage: a head whose CI is still pending at
+    // first sight admits immediately instead of waiting for a
+    // green observation a quick merge can beat (the ready+green
+    // window can be narrower than one poll). The next poll
+    // dedups on the active queue entry (already-complete path).
     let h = GateHarness::start("ci-pending").await;
     h.mount_pulls(vec![pr_row(7, &h.tip_sha, &h.base_sha)])
         .await;
     let (st, ck) = pending_ci();
     h.mount_ci(&h.tip_sha, st, ck).await;
     let stats = h.poll().await;
-    assert_eq!(stats.admitted, 0);
-    assert_eq!(stats.discovered, 0);
-    assert_eq!(stats.skipped_ci_pending, 1);
-    assert!(h.store.review_queue_snapshot().unwrap().entries.is_empty());
+    assert_eq!(stats.admitted, 1);
+    assert_eq!(stats.discovered, 1);
+    assert_eq!(h.store.review_queue_snapshot().unwrap().entries.len(), 1);
     let stats2 = h.poll().await;
-    assert_eq!(stats2.skipped_ci_pending, 1);
+    assert_eq!(stats2.skipped_already_complete, 1);
     assert_eq!(stats2.discovered, 0);
     assert_eq!(stats2.admitted, 0);
+    assert_eq!(h.store.review_queue_snapshot().unwrap().entries.len(), 1);
 }
 
 #[test]
@@ -496,16 +472,23 @@ async fn allowed_fork_failed_ci_skips_before_quarantine() {
 }
 
 #[tokio::test]
-async fn pending_does_not_consume_budget() {
+async fn pending_admission_consumes_budget() {
     let h = GateHarness::start("ci-budget").await;
     let mut cfg = h.cfg.clone();
     cfg.max_reviews_per_tick = 1;
-    // One pending PR must leave the budget unused so a later green
-    // candidate in the same tick could still admit.
-    h.mount_pulls(vec![pr_row(1, &h.tip_sha, &h.base_sha)])
-        .await;
+    // A pending-CI head admits immediately (fast-merge coverage),
+    // so it consumes the tick budget like any other admission:
+    // the sibling candidate is budget-blocked this tick and
+    // re-discovered next tick.
+    h.mount_pulls(vec![
+        pr_row(1, &h.tip_sha, &h.base_sha),
+        pr_row(2, &h.base_sha, &h.base_sha),
+    ])
+    .await;
     let (st, ck) = pending_ci();
     h.mount_ci(&h.tip_sha, st, ck).await;
+    let (st2, ck2) = empty_ci();
+    h.mount_ci(&h.base_sha, st2, ck2).await;
 
     let remote = h.remote_url();
     let stats = poll_review_step_for_tests(
@@ -522,12 +505,12 @@ async fn pending_does_not_consume_budget() {
     )
     .await
     .expect("ok");
-    assert_eq!(stats.skipped_ci_pending, 1);
-    assert_eq!(stats.admitted, 0);
+    assert_eq!(stats.admitted, 1);
     assert!(
-        !stats.budget_exhausted,
-        "pending must not count toward max_reviews_per_tick"
+        stats.budget_exhausted,
+        "the pending admission must spend the single budget slot"
     );
+    assert_eq!(h.store.review_queue_snapshot().unwrap().entries.len(), 1);
 }
 
 #[tokio::test]

@@ -291,10 +291,11 @@ pub struct AutoReviewConfig {
     pub publication_mode: PublicationMode,
     /// Engine selector: `oci` (default) or `in_process`.
     pub engine: ReviewEngine,
-    /// Gate auto-review admission on green CI for the head SHA
-    ///. Default `true`: admit only when combined
-    /// statuses + check runs are success, or when no CI is reported
-    /// at all. `false` restores fire-on-push admission.
+    /// Hold back auto-review admission for heads whose CI is
+    /// already known-red. Default `true`: a head with failed CI
+    /// is rejected durably (never re-reviewed); pending or absent
+    /// CI admits immediately. `false` admits every head,
+    /// including known-red ones.
     pub require_ci_pass: bool,
     /// Cancel a review when its PR merges (pre-dispatch skip,
     /// in-flight kill, finalize quiet skip). Default `true`.
@@ -1401,7 +1402,8 @@ impl Config {
                 fork_policy,
                 publication_mode,
                 engine,
-                // Default ON — skip red revisions.
+                // Default ON — skip known-red revisions (pending
+                // CI admits; see the field doc).
                 require_ci_pass: raw_ar.require_ci_pass.unwrap_or(true),
                 // Default ON — cancel reviews whose PR merged.
                 cancel_if_merged: raw_ar.cancel_if_merged.unwrap_or(DEFAULT_CANCEL_IF_MERGED),

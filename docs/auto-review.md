@@ -44,7 +44,7 @@ sandbox:
   # ... other sandbox fields as documented in the wiki
 auto_review:
   enabled: true
-  # require_ci_pass: true   # default — omit, or set false for fire-on-push
+  # require_ci_pass: true   # default — omit; false also admits known-red heads
   # token_ceiling: 6000000  # default (3000000 under budget_preset: frugal) — omit for the best experience; launch-point ceiling on tokens per review; an explicit value always wins over the preset default
   # budget_preset: recommended  # recommended (default) | frugal | expert — scales the finder loop's bucket walls; frugal is geometry-preserving (rounds max(0.6×bucket, 30), tokens/calls scaled by the same ratio)
   # limits:  # expert only — per-field loop budget overrides; a limits block without budget_preset: expert is rejected at load
@@ -89,10 +89,10 @@ A PR is admitted for review only when **all** of the following hold:
   per-PR quarantine clone — a throwaway clone that is never a second remote on
   the persistent mirror; see
   [docs/security/fork-trust-posture.md](security/fork-trust-posture.md).
-- With `require_ci_pass: true` (the default): the head SHA's combined commit
-  status + check runs on the **watched base repo** are success, or no CI is
-  reported at all. Pending checks defer admission; a failing SHA is skipped
-  durably.
+- With `require_ci_pass: true` (the default): a head SHA whose combined
+  commit status + check runs on the **watched base repo** are already known
+  failing is skipped durably. Pending or absent CI admits immediately —
+  waiting for a green observation loses PRs merged inside that window.
 
 When a PR does not qualify, the daemon emits a structured skip event rather than
 silently ignoring it:
@@ -102,13 +102,15 @@ silently ignoring it:
 | Draft PR | `review_skipped_draft` |
 | Fork PR (not in `allow_fork_prs`) | `review_skipped_fork_unsupported` |
 | Already-reviewed / queued / CI-failed SHA | `review_skipped_already_complete` |
-| CI still pending (or `action_required`) | `review_skipped_ci_pending` |
 | CI failed (first sight) | `review_skipped_ci_failed` |
 | Closed or merged PR | Never admitted |
 
 ### CI gate limits (v1)
 
-- Stuck pending (checks never complete) is never reviewed.
+- Pending CI admits on first sight, so a head whose CI later fails may
+  already be reviewed. A PR merged before the first poll after it leaves
+  draft still gets no review (closed/merged rows are never admitted), and
+  `cancel_if_merged` (default) suppresses a review whose PR merges mid-run.
 - A green re-run of a previously failed SHA (same commit) is not auto-admitted;
   use `/caduceus review` or push a new head.
 - Optional check failures block (no required-checks-only filter).
@@ -316,7 +318,7 @@ failure, not a silent ignore.
 | `auto_review.draft_pull_requests` | `bool` | `false` | `:222` | When `false`, drafts skip with `review_skipped_draft` |
 | `auto_review.rerun_command` | `string` | `/caduceus review` | `:229` | Trusted-comment re-review trigger; must be non-empty and start with `/` |
 | `auto_review.fork_policy.allow_fork_prs` | `list[string]` | `[]` | `:236, :279` | Per-repo opt-in for fork PRs; empty = fail-closed, no fork review |
-| `auto_review.require_ci_pass` | `bool` | `true` | `:247` | Gate admission on green CI; `false` restores fire-on-push |
+| `auto_review.require_ci_pass` | `bool` | `true` | `:247` | Hold back heads with known-red CI; `false` admits red heads too |
 | `auto_review.cancel_if_merged` | `bool` | `true` | `:251` | Cancel reviews whose PR merges; `false` restores publish-on-merge |
 | `auto_review.merge_poll_interval_seconds` | `u64` | `30` | `:254` | In-flight merge-watcher poll interval; must be `> 0` |
 | `auto_review.budget_preset` | enum | `recommended` | `BudgetPreset` | Per-review budget posture: `recommended` (default) is behaviour-identical to the pre-preset config; `frugal` scales the finder loop's bucket walls geometry-preserving (rounds `max(0.6×bucket, 30)`, tokens/calls by the same effective ratio, tool bytes unchanged) and defaults `token_ceiling` to `3000000`; `expert` keeps the recommended walls and honours `auto_review.limits`. Any other value is a hard config error at load |
@@ -379,8 +381,8 @@ Checklist:
 3. Does `caduceus review` / `review list` show queued or in-progress entries?
 4. Are PRs open, non-draft (or `draft_pull_requests: true` set), and not forks
    (or listed in `allow_fork_prs`)?
-5. With the default CI gate: are checks green (or absent)? Look for
-   `review_skipped_ci_pending` / `review_skipped_ci_failed`. A 401/403 in the
+5. With the default CI gate: is the head's CI already known-red (durably
+   skipped)? Look for `review_skipped_ci_failed`. A 401/403 in the
    log means the token cannot read Checks / Commit statuses (fine-grained
    tokens need those permissions; classic `repo` already covers both).
 6. Check the daemon log for other skip events (`review_skipped_draft`,

@@ -149,7 +149,7 @@ pub mod review_events {
     };
     pub use crate::daemon::tick::review_discovery::{
         ADMITTED_EVENT, DISCOVERED_EVENT, SKIPPED_ALREADY_COMPLETE_EVENT, SKIPPED_CI_FAILED_EVENT,
-        SKIPPED_CI_PENDING_EVENT, SKIPPED_DRAFT_EVENT, STALE_SHA_EVENT,
+        SKIPPED_DRAFT_EVENT, STALE_SHA_EVENT,
     };
     pub use crate::daemon::tick::review_rerun::{
         RERUN_REQUESTED_EVENT, RERUN_SKIPPED_IN_PROGRESS_EVENT, RERUN_SKIPPED_UNTRUSTED_EVENT,

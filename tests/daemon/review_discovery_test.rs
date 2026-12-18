@@ -361,10 +361,6 @@ fn event_constants_match_dar_13_catalog() {
     assert_eq!(STALE_SHA_EVENT, "review_stale_sha_observed");
     assert_eq!(FORK_SKIP_EVENT, "review_skipped_fork_unsupported");
     assert_eq!(
-        caduceus::daemon::tick::review_discovery::SKIPPED_CI_PENDING_EVENT,
-        "review_skipped_ci_pending"
-    );
-    assert_eq!(
         caduceus::daemon::tick::review_discovery::SKIPPED_CI_FAILED_EVENT,
         "review_skipped_ci_failed"
     );

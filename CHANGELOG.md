@@ -210,6 +210,15 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/).
 
 ### Fixed
 
+- **Fast-merged PRs no longer lose their auto-review to the CI
+  gate.** With `require_ci_pass` (default), discovery previously
+  waited for a poll that observed the head's CI green; a PR
+  merged inside that window (or while CI was still pending)
+  was never admitted. Pending or absent CI now admits
+  immediately; only heads whose CI is already known-red are
+  held back (durably, as before). The `review_skipped_ci_pending`
+  event and its discovery counter are retired. Draft gating
+  and `cancel_if_merged` suppression are unchanged.
 - **Tiny positive `log_max_bytes` values are rejected at config
   load (#472).** A positive value below the 4096-byte floor would
   rotate on nearly every record; it is now a config error
