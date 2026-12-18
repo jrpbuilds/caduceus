@@ -462,15 +462,18 @@ fn auth_plan_prefers_github_app_over_static_chain() {
         private_key_env: Some("CADUCEUS_GITHUB_APP_PRIVATE_KEY".to_string()),
         installation_id: Some(194573525),
     });
+    // PEM loading does not parse the key (that is the provider's
+    // job in slice 2), so a sentinel body suffices — and keeps
+    // PEM-shaped strings out of the tree.
     let env = MapEnv::with(&[(
         "CADUCEUS_GITHUB_APP_PRIVATE_KEY",
-        "-----BEGIN RSA PRIVATE KEY-----\nfake-key-body\n-----END RSA PRIVATE KEY-----",
+        "fake-pem-body-not-a-real-key",
     )]);
     let gh = StubGh { output: Err(()) };
     let plan = resolve_auth_plan(&cfg, &env, &gh).expect("app plan resolves");
     let rendered = format!("{plan:?}");
     assert!(
-        !rendered.contains("fake-key-body"),
+        !rendered.contains("fake-pem-body"),
         "AuthResolution Debug must redact the PEM: {rendered}"
     );
     match plan {
@@ -480,7 +483,7 @@ fn auth_plan_prefers_github_app_over_static_chain() {
         } => {
             assert_eq!(config.app_id, 1234567);
             assert_eq!(config.installation_id, Some(194573525));
-            assert!(private_key_pem.starts_with("-----BEGIN"));
+            assert_eq!(private_key_pem, "fake-pem-body-not-a-real-key");
         }
         AuthResolution::Static(_) => panic!("expected App plan"),
     }
@@ -512,11 +515,7 @@ fn auth_plan_without_block_uses_static_chain() {
 fn github_app_pem_loads_from_path() {
     let root = tempdir("app-pem-path");
     let key_path = root.join("key.pem");
-    std::fs::write(
-        &key_path,
-        "-----BEGIN RSA PRIVATE KEY-----\nfrom-path\n-----END RSA PRIVATE KEY-----\n",
-    )
-    .expect("write key fixture");
+    std::fs::write(&key_path, "from-path-key-text\n").expect("write key fixture");
     let cfg = GitHubAppConfig {
         app_id: 7,
         private_key_path: Some(key_path),
@@ -544,4 +543,62 @@ fn github_app_pem_missing_env_names_var_not_value() {
         err.to_string().contains("CADUCEUS_GITHUB_APP_PRIVATE_KEY"),
         "got: {err}"
     );
+}
+
+#[test]
+fn auth_plan_app_pem_failure_never_falls_back_to_static() {
+    // The advertised guarantee: with a github_app block present, a
+    // PEM load failure is a hard error even when static credentials
+    // are available at every rung of the chain.
+    let root = tempdir("auth-plan-no-fallback");
+    let mut cfg = Config::test_defaults(&root);
+    cfg.github_token = Some("static-token-value".to_string());
+    cfg.github_app = Some(GitHubAppConfig {
+        app_id: 1234567,
+        private_key_path: None,
+        private_key_env: Some("CADUCEUS_GITHUB_APP_PRIVATE_KEY".to_string()),
+        installation_id: None,
+    });
+    let env = MapEnv::with(&[("CADUCEUS_GITHUB_TOKEN", "env-token-value")]);
+    let gh = StubGh {
+        output: Ok(GhRunnerOutput {
+            exit_status: 0,
+            stdout: "gh-token-value".to_string(),
+            stderr: String::new(),
+        }),
+    };
+    let err = resolve_auth_plan(&cfg, &env, &gh)
+        .expect_err("PEM failure must not fall back to the static chain");
+    assert!(
+        err.to_string().contains("CADUCEUS_GITHUB_APP_PRIVATE_KEY"),
+        "got: {err}"
+    );
+}
+
+#[test]
+fn github_app_pem_unreadable_and_empty_path_error() {
+    let root = tempdir("app-pem-path-errors");
+    let missing = GitHubAppConfig {
+        app_id: 7,
+        private_key_path: Some(root.join("does-not-exist.pem")),
+        private_key_env: None,
+        installation_id: None,
+    };
+    let err = missing
+        .load_private_key_pem(&MapEnv::with(&[]))
+        .expect_err("unreadable path must fail");
+    assert!(err.to_string().contains("read failed"), "got: {err}");
+
+    let empty_path = root.join("empty.pem");
+    std::fs::write(&empty_path, "  \n").expect("write empty fixture");
+    let empty = GitHubAppConfig {
+        app_id: 7,
+        private_key_path: Some(empty_path),
+        private_key_env: None,
+        installation_id: None,
+    };
+    let err = empty
+        .load_private_key_pem(&MapEnv::with(&[]))
+        .expect_err("empty key file must fail");
+    assert!(err.to_string().contains("empty"), "got: {err}");
 }

@@ -41,12 +41,13 @@ pub const DENIED_ENV_VARS: &[&str] = &[
 ];
 
 /// GitHub App credentials for installation-token authentication.
-/// When a `github_app` block is present, the API client exchanges
-/// app JWTs for per-installation tokens (see
-/// `crate::github::client::GitHubAppProvider`) instead of the static
-/// token chain. Key material itself is never stored in
-/// YAML: `private_key_path` names a `.pem` file on disk and
-/// `private_key_env` names the environment variable holding the PEM.
+/// When a `github_app` block is present, App auth takes
+/// precedence over the static token chain (`resolve_auth_plan`);
+/// the API client's `GitHubAppProvider` (following slice) then
+/// exchanges app JWTs for per-installation tokens. Key material
+/// itself is never stored in YAML: `private_key_path` names a
+/// `.pem` file on disk and `private_key_env` names the
+/// environment variable holding the PEM.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct GitHubAppConfig {
@@ -174,6 +175,32 @@ impl GitHubAppConfig {
             ))
         })
     }
+}
+
+/// Would the worker env assembly copy `name` from the parent
+/// environment — via the default exact/prefix allowlists or an
+/// operator allowlist pattern (exact name or single terminal-`*`
+/// prefix)? Mirrors `allowed_default` / `allowed_explicit` in
+/// `worker_contract`.
+fn env_name_worker_visible(name: &str, allowlist: &[String]) -> bool {
+    use crate::worker::worker_contract::{DEFAULT_ALLOWLIST_EXACT, DEFAULT_ALLOWLIST_PREFIXES};
+    if DEFAULT_ALLOWLIST_EXACT.contains(&name) {
+        return true;
+    }
+    if DEFAULT_ALLOWLIST_PREFIXES.iter().any(|pattern| {
+        pattern
+            .strip_suffix('*')
+            .is_some_and(|body| name.starts_with(body))
+    }) {
+        return true;
+    }
+    allowlist.iter().any(|entry| {
+        if entry.len() > 1 && entry.ends_with('*') && entry.matches('*').count() == 1 {
+            name.starts_with(&entry[..entry.len() - 1])
+        } else {
+            entry == name
+        }
+    })
 }
 
 fn non_empty_pem(pem: String) -> Option<String> {
@@ -1472,6 +1499,25 @@ impl Config {
         let compiled_ignore_patterns =
             compile_ignore_patterns(&comment_ignore_patterns, &mut errors)?;
         validate_worker_env_allowlist(&worker_env_allowlist, &mut errors);
+
+        // The App private-key env var must never be worker-visible.
+        // The static deny lists only carry the conventional name,
+        // so reject a configured name the worker env assembly
+        // would copy: an explicit allowlist match (exact or
+        // prefix pattern) or a default-allowed name. Any other
+        // name is excluded by the worker's deny-by-default
+        // assembly (and the conventional name is hard-denied
+        // there too).
+        if let Some(name) = github_app
+            .as_ref()
+            .and_then(|app| app.private_key_env.as_deref())
+        {
+            if env_name_worker_visible(name, &worker_env_allowlist) {
+                errors.push(format!(
+                    "github_app.private_key_env {name:?} is denied from worker environments"
+                ));
+            }
+        }
 
         let api_base = raw.api_base.unwrap_or_else(|| DEFAULT_API_BASE.to_string());
         if let Err(err) = validate_api_base(&api_base) {

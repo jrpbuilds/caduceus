@@ -1076,4 +1076,61 @@ fn github_app_private_key_env_is_denied_from_worker_allowlist() {
     assert!(err.to_string().contains("denied"), "got: {err}");
 }
 
+#[test]
+fn github_app_unknown_field_is_rejected() {
+    let yaml = r#"github_app:
+  app_id: 1234567
+  private_key_env: CADUCEUS_GITHUB_APP_PRIVATE_KEY
+  bogus_field: 1
+worker_command: ["python3", "/path/to/bridge.py"]
+reduced_containment_acknowledged: true
+"#;
+    let err = serde_yaml::from_str::<RawConfig>(yaml)
+        .expect_err("unknown github_app field must fail to parse");
+    assert!(err.to_string().contains("bogus_field"), "got: {err}");
+}
+
+#[test]
+fn github_app_key_env_in_worker_allowlist_is_rejected() {
+    // A non-conventional key env name is not in the static deny
+    // lists; allowlisting it must still be rejected because the
+    // configured name is the App private key.
+    let yaml = r#"github_app:
+  app_id: 1234567
+  private_key_env: MY_APP_PEM
+worker_command: ["python3", "/path/to/bridge.py"]
+worker_env_allowlist: ["MY_APP_PEM"]
+reduced_containment_acknowledged: true
+"#;
+    let raw: RawConfig = serde_yaml::from_str(yaml).expect("yaml parses");
+    let root = tempdir("ghapp-key-env-allowlisted");
+    let err =
+        Config::from_raw(raw, &ctx(&root)).expect_err("worker-visible private_key_env must fail");
+    assert!(
+        err.to_string().contains("denied from worker environments"),
+        "got: {err}"
+    );
+}
+
+#[test]
+fn github_app_key_env_matching_default_prefix_is_rejected() {
+    // OPENAI_* is a default worker allowlist prefix: a key env var
+    // under it would be copied into workers by the deny-by-default
+    // assembly unless config rejects the name up front.
+    let yaml = r#"github_app:
+  app_id: 1234567
+  private_key_env: OPENAI_APP_PEM
+worker_command: ["python3", "/path/to/bridge.py"]
+reduced_containment_acknowledged: true
+"#;
+    let raw: RawConfig = serde_yaml::from_str(yaml).expect("yaml parses");
+    let root = tempdir("ghapp-key-env-default-prefix");
+    let err =
+        Config::from_raw(raw, &ctx(&root)).expect_err("default-allowed private_key_env must fail");
+    assert!(
+        err.to_string().contains("denied from worker environments"),
+        "got: {err}"
+    );
+}
+
 // Test helpers
