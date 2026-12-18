@@ -13,17 +13,6 @@ use caduceus::finalize::{
     DEFAULT_PR_TITLE_MAX_BYTES,
 };
 use caduceus::github::{check_voice_or_error, VoiceChannel};
-use caduceus::issue::IssueKey;
-
-#[allow(dead_code)]
-fn sample_issue() -> IssueKey {
-    IssueKey {
-        owner: "owner".to_string(),
-        repo: "repo".to_string(),
-        number: 1,
-    }
-}
-
 fn sample_config(extra_forbidden: &[&str]) -> Config {
     let mut cfg = Config::test_defaults(&std::env::temp_dir());
     cfg.comment_forbidden_strings = extra_forbidden.iter().map(|s| s.to_string()).collect();
@@ -314,11 +303,4 @@ fn first_forbidden_term_skips_empty_entries() {
     )
     .expect("found");
     assert_eq!(found, "sensitiveword");
-}
-
-// Suppress unused-import warnings when running with default features.
-
-#[allow(dead_code)]
-fn _suppress_unused_imports() -> Result<(), caduceus::error::VoiceError> {
-    Ok(())
 }

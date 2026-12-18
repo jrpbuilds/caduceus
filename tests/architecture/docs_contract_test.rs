@@ -737,11 +737,6 @@ fn camel_to_snake(s: &str) -> String {
     out
 }
 
-#[allow(dead_code)]
-fn file_extension(path: &Path) -> Option<&OsStr> {
-    path.extension()
-}
-
 // ---------------------------------------------------------------------------
 // Repository-search guard — the worker-result filename has a single
 // authority: `worker_contract::WORKER_RESULT_FILE`. Executors return

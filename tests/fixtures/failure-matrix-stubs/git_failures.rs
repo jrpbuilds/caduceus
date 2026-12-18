@@ -6,6 +6,9 @@
 //! these helpers add the forced-collision scenario (a
 //! non-fast-forward push that the daemon must refuse).
 
+// Module-level allow retained per #623 item-3 decision
+// (2026-12-18): failure-matrix stub surface; each scenario
+// exercises only a subset. See `mod.rs` in this directory.
 #![allow(dead_code)]
 
 use std::fs;

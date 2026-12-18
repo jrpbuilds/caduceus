@@ -14,6 +14,10 @@
 //! * **CI-004** — the supervisor's signal handling is exercised
 //!   through `CrashPoint`'s marker-driven kill/abort/term paths.
 
+// Module-level allow retained per #623 item-3 decision
+// (2026-12-18): shared fixture compiled into multiple test
+// binaries; items unused in a given binary are normal. See
+// `tests/fixtures/mod.rs` for the standing policy.
 #![allow(dead_code)]
 
 use std::fs;

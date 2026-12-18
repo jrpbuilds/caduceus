@@ -6,6 +6,9 @@
 //! `.corrupt` marker and backs up the corrupt file, so these
 //! helpers just pre-seed the corrupted file on disk.
 
+// Module-level allow retained per #623 item-3 decision
+// (2026-12-18): failure-matrix stub surface; each scenario
+// exercises only a subset. See `mod.rs` in this directory.
 #![allow(dead_code)]
 
 use std::fs;

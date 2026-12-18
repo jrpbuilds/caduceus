@@ -62,6 +62,9 @@ pub fn runtime_facts(cfg: &Config, run_id: &str, worktree: &Path) -> RuntimeFact
 /// `RuntimeFacts` defaults: same run id and issue key, with fixed
 /// representative title/body/labels/branch/context values. Tests
 /// needing non-default spec inputs mutate the returned struct.
+// Retained per #623 item-3 decision (2026-12-18): shared
+// executor support compiled into every executor test binary;
+// unused-in-this-binary is normal.
 #[allow(dead_code)]
 pub fn executor_spec(runtime: &RuntimeFacts) -> caduceus::executor::ExecutorSpec {
     let key = IssueKey::parse(&runtime.target).expect("fixture target parses as issue key");
