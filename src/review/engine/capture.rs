@@ -44,9 +44,14 @@ use crate::review::{
 /// on stats rows plus pooled/dominant/ceiling/wall on the
 /// record — visibility only, nothing enforces against
 /// these fields); v7 adds the `no_progress_stagnation`
-/// break reason (#572 F2). The combined diff lands as a
-/// single assignment at 7.
-pub const CAPTURE_SCHEMA_VERSION: u32 = 7;
+/// break reason (#572 F2); v8 is the consolidated USD +
+/// #562-slice-6 bump (CAD-119): `TokenUsage` gains canonical
+/// legs and cost witnesses (serde-defaulted, so v≤7 payloads
+/// still read), plus slice-6 producers next to USD visibility
+/// echoes (synth outcome/attempts, ceiling pre-gate, USD
+/// ceiling and pooled judged spend — all visibility only).
+/// The combined diff lands as a single assignment at 8.
+pub const CAPTURE_SCHEMA_VERSION: u32 = 8;
 /// Capture directory name under the daemon state dir.
 /// The store and the retention prune leg consume this
 /// const; the snapshot exclusion pins the same literal
@@ -112,6 +117,21 @@ pub struct CaptureRecord {
     pub dominant_finder_lane: Option<String>,
     pub review_token_ceiling: u64,
     pub bucket_token_wall: u64,
+    /// Synth-stage outcome discriminant (`accepted` /
+    /// `fallback:f*`); `None` on partial captures where the
+    /// synth stage never ran (#562 slice 6).
+    pub synth_outcome: Option<String>,
+    /// Synth attempts actually sent (0 = stage never launched).
+    pub synth_attempts: u32,
+    /// A token/USD ceiling kept the verifier gate off at the
+    /// pre-gate launch check (#562 slice 6).
+    pub ceiling_pre_gate: bool,
+    /// Resolved USD ceiling echo in micro-USD (`0` = unset);
+    /// visibility only, mirrors `review_token_ceiling`.
+    pub review_usd_ceiling_micro: u64,
+    /// Pooled judged USD spend across stages at capture time
+    /// (visibility only; nothing enforces against it).
+    pub pooled_judged_micro_usd: u64,
 }
 
 /// One lane's finder usage split.
@@ -399,6 +419,17 @@ pub struct CaptureAssembly<'a> {
     pub review_token_ceiling: u64,
     /// Bucket token wall echo (`0` = unlimited); same.
     pub bucket_token_wall: u64,
+    /// Synth outcome discriminant echo (slice 6); see
+    /// [`CaptureRecord::synth_outcome`].
+    pub synth_outcome: Option<String>,
+    /// Synth attempts sent (slice 6).
+    pub synth_attempts: u32,
+    /// Ceiling pre-gate fact (slice 6).
+    pub ceiling_pre_gate: bool,
+    /// Resolved USD ceiling echo, micro-USD (`0` = unset).
+    pub review_usd_ceiling_micro: u64,
+    /// Pooled judged USD spend echo, micro-USD.
+    pub pooled_judged_micro_usd: u64,
 }
 
 impl std::fmt::Debug for CaptureAssembly<'_> {
@@ -678,6 +709,11 @@ pub fn assemble_capture(input: CaptureAssembly<'_>) -> CaptureRecord {
         dominant_finder_lane,
         review_token_ceiling: input.review_token_ceiling,
         bucket_token_wall: input.bucket_token_wall,
+        synth_outcome: input.synth_outcome,
+        synth_attempts: input.synth_attempts,
+        ceiling_pre_gate: input.ceiling_pre_gate,
+        review_usd_ceiling_micro: input.review_usd_ceiling_micro,
+        pooled_judged_micro_usd: input.pooled_judged_micro_usd,
     }
 }
 
@@ -707,6 +743,11 @@ pub struct PartialCaptureAssembly<'a> {
     pub review_token_ceiling: u64,
     /// Bucket token wall echo (`0` = unlimited); same.
     pub bucket_token_wall: u64,
+    /// Resolved USD ceiling echo, micro-USD (`0` = unset).
+    pub review_usd_ceiling_micro: u64,
+    /// Pooled judged USD spend over the lane splits,
+    /// micro-USD (synth never ran on this path).
+    pub pooled_judged_micro_usd: u64,
 }
 
 impl std::fmt::Debug for PartialCaptureAssembly<'_> {
@@ -784,6 +825,13 @@ pub fn assemble_partial_capture(input: PartialCaptureAssembly<'_>) -> CaptureRec
         dominant_finder_lane,
         review_token_ceiling: input.review_token_ceiling,
         bucket_token_wall: input.bucket_token_wall,
+        // Pre-failure path: synth never ran, gate never
+        // reached; USD echoes price the lane splits only.
+        synth_outcome: None,
+        synth_attempts: 0,
+        ceiling_pre_gate: false,
+        review_usd_ceiling_micro: input.review_usd_ceiling_micro,
+        pooled_judged_micro_usd: input.pooled_judged_micro_usd,
     }
 }
 

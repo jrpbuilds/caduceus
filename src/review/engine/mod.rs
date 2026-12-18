@@ -480,6 +480,18 @@ pub async fn run_engine<C: ChatClient>(
             secret: inputs.secret.as_deref(),
             review_token_ceiling,
             bucket_token_wall: inputs.budgets.max_tokens,
+            review_usd_ceiling_micro: usd_ceiling_micro.unwrap_or(0),
+            pooled_judged_micro_usd: {
+                // Partial path (no stage accumulators yet):
+                // price each lane's split at its own model's
+                // standard rates for the visibility echo.
+                let mut acc = usd::UsdAccumulator::default();
+                for entry in &lane_usage {
+                    let rates = usd_rates.and_then(|rates| rates.get(entry.model_used.as_str()));
+                    acc.accumulate(&entry.usage_responses, rates);
+                }
+                acc.micro_usd
+            },
         });
         return Err(CaduceusError::NoPublish {
             capture: Some(Box::new(partial)),
@@ -1041,6 +1053,14 @@ pub async fn run_engine<C: ChatClient>(
         lane_loop_stats: &lane_loop_stats,
         review_token_ceiling,
         bucket_token_wall: inputs.budgets.max_tokens,
+        synth_outcome: Some(synth_stage.outcome.as_str().to_string()),
+        synth_attempts: synth_stage.attempts,
+        ceiling_pre_gate,
+        review_usd_ceiling_micro: usd_ceiling_micro.unwrap_or(0),
+        pooled_judged_micro_usd: finder_usd
+            .micro_usd
+            .saturating_add(verifier_usd.micro_usd)
+            .saturating_add(synth_usd.micro_usd),
     });
 
     validate_review_result_v3(&result).map_err(|e| {

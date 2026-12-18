@@ -219,6 +219,11 @@ fn assembly<'a>(
         lane_loop_stats: &[],
         review_token_ceiling: 0,
         bucket_token_wall: 0,
+        synth_outcome: None,
+        synth_attempts: 0,
+        ceiling_pre_gate: false,
+        review_usd_ceiling_micro: 0,
+        pooled_judged_micro_usd: 0,
     }
 }
 
@@ -1324,7 +1329,7 @@ fn span_read_wire_byte_shape_and_schema_version_4() {
         r#"{"failed":"secret_denied"}"#,
         r#"{"failed":"invalid_range"}"#,
         r#"{"failed":"blob_error"}"#,
-        r#""capture_schema_version":7"#,
+        r#""capture_schema_version":8"#,
     ] {
         assert!(bytes.contains(needle), "wire shape carries {needle}");
     }
@@ -1991,6 +1996,11 @@ fn o6_ok_capture_carries_lane_strata_and_echo_verbatim() {
         lane_loop_stats: &lane_loop_stats,
         review_token_ceiling: 0,
         bucket_token_wall: 0,
+        synth_outcome: None,
+        synth_attempts: 0,
+        ceiling_pre_gate: false,
+        review_usd_ceiling_micro: 0,
+        pooled_judged_micro_usd: 0,
     });
     let concat: Vec<Option<TokenUsage>> = record
         .finder_lane_usage_responses
@@ -2039,7 +2049,7 @@ fn o6_ok_capture_carries_lane_strata_and_echo_verbatim() {
     let bytes = serde_json::to_vec(&record).expect("serialise record");
     let text = String::from_utf8(bytes).expect("utf8 record");
     assert!(
-        text.contains("\"capture_schema_version\":7"),
+        text.contains("\"capture_schema_version\":8"),
         "serialised schema integer is the current bump"
     );
     assert!(
@@ -2100,6 +2110,8 @@ fn o6_partial_capture_inventory() {
         secret: None,
         review_token_ceiling: 0,
         bucket_token_wall: 0,
+        review_usd_ceiling_micro: 0,
+        pooled_judged_micro_usd: 0,
     });
     assert!(record.degraded, "partial record never reads completed");
     assert!(!record.gate_ran, "partial record carries no gate run");
@@ -2165,6 +2177,8 @@ fn o6_no_publish_rendering_never_shows_record_content() {
         secret: None,
         review_token_ceiling: 0,
         bucket_token_wall: 0,
+        review_usd_ceiling_micro: 0,
+        pooled_judged_micro_usd: 0,
     });
     let err = caduceus::CaduceusError::NoPublish {
         capture: Some(Box::new(record)),
@@ -2209,6 +2223,8 @@ fn o6_lane_failure_message_scrubs_configured_secret() {
         secret: Some(SECRET),
         review_token_ceiling: 0,
         bucket_token_wall: 0,
+        review_usd_ceiling_micro: 0,
+        pooled_judged_micro_usd: 0,
     });
     assert_eq!(record.lane_failures.len(), 1, "echo row survives scrub");
     assert!(
@@ -2241,6 +2257,8 @@ fn o6_partial_persists_and_future_dir_refuses() {
         secret: None,
         review_token_ceiling: 0,
         bucket_token_wall: 0,
+        review_usd_ceiling_micro: 0,
+        pooled_judged_micro_usd: 0,
     });
     let outcome = persist_capture(&state, &record);
     let path = match outcome {
@@ -2250,7 +2268,7 @@ fn o6_partial_persists_and_future_dir_refuses() {
     let bytes = std::fs::read(&path).expect("read partial record");
     let text = String::from_utf8(bytes).expect("utf8 partial record");
     assert!(
-        text.contains("\"capture_schema_version\":7"),
+        text.contains("\"capture_schema_version\":8"),
         "persisted partial carries the bumped schema integer"
     );
 
@@ -2338,10 +2356,15 @@ fn pooled_finder_attribution_from_lane_rows() {
         lane_loop_stats: &lane_loop_stats,
         review_token_ceiling: 6_000_000,
         bucket_token_wall: 1_800_000,
+        synth_outcome: Some("synth_final".to_string()),
+        synth_attempts: 2,
+        ceiling_pre_gate: true,
+        review_usd_ceiling_micro: 750_000,
+        pooled_judged_micro_usd: 301_200,
     });
     assert_eq!(
-        record.capture_schema_version, 7,
-        "current schema stamps the pooled-attribution shape"
+        record.capture_schema_version, 8,
+        "v8 stamps the pooled-attribution, synth-outcome and USD echo shape"
     );
     assert_eq!(
         record.pooled_finder_tokens, 90,
@@ -2364,6 +2387,37 @@ fn pooled_finder_attribution_from_lane_rows() {
     );
     assert_eq!(record.review_token_ceiling, 6_000_000);
     assert_eq!(record.bucket_token_wall, 1_800_000);
+    assert_eq!(
+        record.synth_outcome.as_deref(),
+        Some("synth_final"),
+        "v7 echoes the synth outcome string"
+    );
+    assert_eq!(
+        record.synth_attempts, 2,
+        "v7 echoes the synth attempt count"
+    );
+    assert!(
+        record.ceiling_pre_gate,
+        "v7 echoes the pre-gate ceiling flag"
+    );
+    assert_eq!(
+        record.review_usd_ceiling_micro, 750_000,
+        "v7 echoes the configured USD ceiling (micro, 0 = unset)"
+    );
+    assert_eq!(
+        record.pooled_judged_micro_usd, 301_200,
+        "v7 echoes pooled judged USD spend (visibility only)"
+    );
+    let json = serde_json::to_string(&record).expect("record serialises");
+    for key in [
+        "\"synth_outcome\":\"synth_final\"",
+        "\"synth_attempts\":2",
+        "\"ceiling_pre_gate\":true",
+        "\"review_usd_ceiling_micro\":750000",
+        "\"pooled_judged_micro_usd\":301200",
+    ] {
+        assert!(json.contains(key), "capture JSON carries {key}");
+    }
 }
 
 /// L4-S1 visibility on the partial path: one completed lane
@@ -2395,12 +2449,30 @@ fn pooled_finder_attribution_partial_rows() {
         secret: None,
         review_token_ceiling: 6_000_000,
         bucket_token_wall: 3_400_000,
+        review_usd_ceiling_micro: 0,
+        pooled_judged_micro_usd: 0,
     });
     assert_eq!(record.pooled_finder_tokens, 42);
     assert_eq!(record.dominant_finder_lane.as_deref(), Some("security"));
     assert_eq!(record.finder_lane_loop_stats[0].finder_tokens, 42);
     assert_eq!(record.review_token_ceiling, 6_000_000);
     assert_eq!(record.bucket_token_wall, 3_400_000);
+    assert_eq!(
+        record.synth_outcome, None,
+        "partial rows carry no synth outcome (synth never ran)"
+    );
+    assert_eq!(
+        record.synth_attempts, 0,
+        "partial rows carry zero synth attempts"
+    );
+    assert!(
+        !record.ceiling_pre_gate,
+        "partial rows carry a false pre-gate ceiling flag"
+    );
+    assert_eq!(
+        record.review_usd_ceiling_micro, 0,
+        "partial rows echo the unset USD ceiling sentinel"
+    );
 
     let empty = assemble_partial_capture(PartialCaptureAssembly {
         run_id: ulid::Ulid::generate().to_string(),
@@ -2416,6 +2488,8 @@ fn pooled_finder_attribution_partial_rows() {
         secret: None,
         review_token_ceiling: 0,
         bucket_token_wall: 0,
+        review_usd_ceiling_micro: 0,
+        pooled_judged_micro_usd: 0,
     });
     assert_eq!(empty.pooled_finder_tokens, 0);
     assert_eq!(empty.dominant_finder_lane, None);
@@ -2453,6 +2527,8 @@ fn dominant_lane_tie_breaks_first_and_zero_is_none() {
             secret: None,
             review_token_ceiling: 0,
             bucket_token_wall: 0,
+            review_usd_ceiling_micro: 0,
+            pooled_judged_micro_usd: 0,
         })
     };
 
@@ -2526,6 +2602,8 @@ fn pooled_attribution_pairs_by_lane_id_not_position() {
         secret: None,
         review_token_ceiling: 0,
         bucket_token_wall: 0,
+        review_usd_ceiling_micro: 0,
+        pooled_judged_micro_usd: 0,
     });
     assert_eq!(record.pooled_finder_tokens, 65);
     assert_eq!(record.dominant_finder_lane.as_deref(), Some("security"));
@@ -2539,4 +2617,34 @@ fn pooled_attribution_pairs_by_lane_id_not_position() {
         vec![("security", 50), ("correctness", 15)],
         "each stats row carries its own lane's tokens"
     );
+}
+
+/// CAD-119 read-compat: a pre-legs TokenUsage payload (the
+/// prompt/completion/total trio only, as persisted by
+/// capture schemas up to v6) deserialises with every
+/// disjoint leg and cost witness absent and
+/// `legs_complete` false — None is preserved, never read
+/// as an observed zero.
+#[test]
+fn token_usage_old_shape_deserialises_with_absent_legs() {
+    let usage: TokenUsage =
+        serde_json::from_str(r#"{"prompt_tokens":11,"completion_tokens":7,"total_tokens":18}"#)
+            .expect("old trio shape deserialises");
+    assert_eq!(usage.prompt_tokens, Some(11));
+    assert_eq!(usage.completion_tokens, Some(7));
+    assert_eq!(usage.total_tokens, Some(18));
+    assert_eq!(usage.input_uncached, None);
+    assert_eq!(usage.cache_read, None);
+    assert_eq!(usage.cache_write, None);
+    assert_eq!(usage.output_visible, None);
+    assert_eq!(usage.reasoning, None);
+    assert_eq!(usage.reported_charged_micro_usd, None);
+    assert_eq!(usage.upstream_micro_usd, None);
+    assert_eq!(usage.is_byok, None);
+    assert!(!usage.legs_complete);
+
+    let empty: TokenUsage = serde_json::from_str("{}").expect("empty object deserialises");
+    assert_eq!(empty.prompt_tokens, None);
+    assert_eq!(empty.input_uncached, None);
+    assert!(!empty.legs_complete);
 }
