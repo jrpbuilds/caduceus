@@ -129,8 +129,17 @@ struct GitRunnerInner {
     /// ([`GitRunner::run_args_with_repo_credential`]) resolve a
     /// per-installation `(username, token)` through it and feed
     /// a fresh per-invocation token file; `None` keeps the
-    /// seeded-PAT broker behaviour above.
+    /// seeded-PAT broker behaviour above — unless
+    /// `app_configured` is set (block present but provider
+    /// construction failed), in which case repo-credential
+    /// invocations fail closed with no credential at all.
     app_provider: Option<Arc<dyn AuthProvider>>,
+    /// Whether a `github_app` block is configured, independent
+    /// of whether the provider could be constructed. Lets
+    /// repo-credential invocations distinguish "no App auth"
+    /// (seeded broker) from "App auth configured but broken"
+    /// (deny — never fall back to the seeded PAT).
+    app_configured: bool,
     /// Atomic flag flipped by [`GitRunner::cancel`]. Every
     /// in-flight `run` checks the flag before returning so the
     /// daemon's SIGINT/SIGTERM handler can tear down pending git
@@ -149,6 +158,7 @@ impl fmt::Debug for GitRunnerInner {
             &self.seeded_token.as_ref().map(|_| "[redacted]"),
         );
         dbg.field("app_provider", &self.app_provider)
+            .field("app_configured", &self.app_configured)
             .field("cancelled", &self.cancelled)
             .finish()
     }
@@ -181,6 +191,7 @@ impl GitRunner {
         #[cfg(unix)]
         let seeded_token = cfg.github_token.clone();
         let app_provider = app_provider_from_config(cfg);
+        let app_configured = cfg.github_app.is_some();
         Self {
             inner: Arc::new(GitRunnerInner {
                 timeout: Duration::from_secs(timeout_seconds),
@@ -188,6 +199,7 @@ impl GitRunner {
                 #[cfg(unix)]
                 seeded_token,
                 app_provider,
+                app_configured,
                 cancelled: Arc::new(AtomicBool::new(false)),
             }),
         }
@@ -256,9 +268,19 @@ impl GitRunner {
         repo: &RepositoryId,
     ) -> CaduceusResult<GitOutput> {
         let Some(provider) = &self.inner.app_provider else {
-            return self
-                .run_in_inner(operation, args, None, InvocationCredential::Seeded)
-                .await;
+            // No provider: either no `github_app` block is
+            // configured (seeded broker — the pre-App behaviour)
+            // or the block is configured but the provider could
+            // not be constructed (PEM load / key parse failure).
+            // The latter fails closed with no credential at all:
+            // the documented contract is no PAT fallback when
+            // App auth is configured but broken.
+            let credential = if self.inner.app_configured {
+                InvocationCredential::Denied
+            } else {
+                InvocationCredential::Seeded
+            };
+            return self.run_in_inner(operation, args, None, credential).await;
         };
         let token = provider.bearer_for_repo(repo).await;
         let username = provider.git_username().unwrap_or("token");
@@ -313,13 +335,13 @@ impl GitRunner {
             credential_token,
             credential_username,
         );
+        let _credential_files = CredentialFiles(credential_cleanup);
         let timeout = self.inner.timeout;
         let cancelled = Arc::clone(&self.inner.cancelled);
 
         let child = match command.spawn() {
             Ok(child) => child,
             Err(err) => {
-                cleanup_credential_files(&credential_cleanup);
                 return Err(CaduceusError::Git {
                     operation,
                     stderr: scrub(&format!("spawn: {err}")),
@@ -354,7 +376,6 @@ impl GitRunner {
                 stderr: scrub(&format!("wait: {err}")),
             }),
         };
-        cleanup_credential_files(&credential_cleanup);
         result
     }
 
@@ -434,13 +455,13 @@ impl GitRunner {
             self.inner.seeded_token.as_deref(),
             "token",
         );
+        let _credential_files = CredentialFiles(credential_cleanup);
         let timeout = self.inner.timeout;
         let cancelled = Arc::clone(&self.inner.cancelled);
 
         let child = match command.spawn() {
             Ok(child) => child,
             Err(err) => {
-                cleanup_credential_files(&credential_cleanup);
                 return Err(CaduceusError::Git {
                     operation,
                     stderr: scrub(&format!("spawn: {err}")),
@@ -478,7 +499,6 @@ impl GitRunner {
                 stderr: scrub(&format!("wait: {err}")),
             }),
         };
-        cleanup_credential_files(&credential_cleanup);
         result
     }
 
@@ -742,6 +762,19 @@ fn cleanup_credential_files(paths: &[std::path::PathBuf]) {
     }
 }
 
+/// RAII guard for per-invocation credential files: deletes the
+/// token file and helper script on drop, including when the
+/// runner future is dropped mid-await (task abort), where an
+/// explicit cleanup after the await would never run and the
+/// token file would leak in the temp dir.
+struct CredentialFiles(Vec<std::path::PathBuf>);
+
+impl Drop for CredentialFiles {
+    fn drop(&mut self) {
+        cleanup_credential_files(&self.0);
+    }
+}
+
 /// Write a credential helper script to a temp directory and return
 /// its path. The helper implements git's credential-helper
 /// protocol (`get` → `username=`/`password=` lines on stdout),
@@ -780,13 +813,16 @@ fn write_credential_helper(
     let script = format!(
         "#!/bin/sh\n[ \"$1\" = get ] || exit 0\nread -r token < '{token_path}'\nprintf 'username={username}\\npassword=%s\\n' \"$token\"\n"
     );
-    let mut file = std::fs::File::create(&helper_path).ok()?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        file.set_permissions(std::fs::Permissions::from_mode(0o700))
-            .ok()?;
-    }
+    // create_new + restrictive mode (mirrors write_token_file):
+    // a predictable temp path must never follow a pre-planted
+    // symlink to an attacker-chosen target.
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o700)
+        .open(&helper_path)
+        .ok()?;
     file.write_all(script.as_bytes()).ok()?;
     drop(file);
     Some(helper_path)
@@ -818,8 +854,10 @@ fn build_command(
     cwd: Option<&Path>,
     extras: &[String],
     #[cfg(unix)] credential_token: Option<&str>,
-    _credential_username: &str,
+    credential_username: &str,
 ) -> (TokioCommand, Vec<std::path::PathBuf>) {
+    #[cfg(not(unix))]
+    let _ = credential_username;
     let mut command = TokioCommand::new("git");
     // Prepend `-c core.hooksPath=/dev/null` BEFORE user args so
     // hooks can never fire.
@@ -833,7 +871,7 @@ fn build_command(
     #[cfg(unix)]
     if let Some(token) = credential_token {
         if let Some(token_path) = write_token_file(token) {
-            match write_credential_helper(&token_path, _credential_username) {
+            match write_credential_helper(&token_path, credential_username) {
                 Some(helper_path) => {
                     command.arg("-c");
                     command.arg(format!("credential.helper={}", helper_path.display()));

@@ -565,14 +565,14 @@ pub async fn gc_review_worktrees(
         // registration set is empty and the orphan sweep is the only
         // work (crash leftovers with no mirror are swept, not skipped).
         let mirror_opt = if mirror_path.is_dir() {
-            Some(BareMirror {
-                path: mirror_path,
-                remote_url: String::new(),
-                repository_id: RepositoryId {
+            Some(BareMirror::new(
+                mirror_path,
+                String::new(),
+                RepositoryId {
                     owner: owner.clone(),
                     repo: repo_name.clone(),
                 },
-            })
+            ))
         } else {
             None
         };

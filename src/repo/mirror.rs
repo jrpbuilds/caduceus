@@ -68,11 +68,24 @@ pub struct BareMirror {
     /// Identity of the mirrored repository. Credentialed fetches
     /// resolve their git credential for this repo (App
     /// installation routing); local-only mirrors may carry an
-    /// empty identity.
-    pub repository_id: RepositoryId,
+    /// empty identity. Private so the field set can grow
+    /// without breaking struct-literal construction elsewhere;
+    /// use [`BareMirror::new`].
+    repository_id: RepositoryId,
 }
 
 impl BareMirror {
+    /// Build a mirror handle from its parts. Local-only mirrors
+    /// (no fetched remote) may pass an empty `remote_url` and
+    /// an empty repository identity.
+    pub fn new(path: PathBuf, remote_url: String, repository_id: RepositoryId) -> Self {
+        Self {
+            path,
+            remote_url,
+            repository_id,
+        }
+    }
+
     /// Ensure a bare mirror exists for `(owner, repo)`.
     /// Creates parent directories (mode 0700), runs `git init --bare`
     /// if absent, fetches the remote via the hardened runner, and

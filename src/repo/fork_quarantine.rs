@@ -313,11 +313,7 @@ impl ForkQuarantine {
                 repo: String::new(),
             },
         };
-        BareMirror {
-            path: self.path.clone(),
-            remote_url: String::new(),
-            repository_id,
-        }
+        BareMirror::new(self.path.clone(), String::new(), repository_id)
     }
 
     /// The quarantine directory path.

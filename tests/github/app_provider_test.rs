@@ -640,3 +640,38 @@ async fn git_pipe_app_failure_never_falls_back_to_seeded_token() {
         "failed App exchange sends no credential at all: {auths:?}"
     );
 }
+
+#[tokio::test]
+async fn git_pipe_broken_app_config_never_falls_back_to_seeded_token() {
+    let server = MockServer::start().await;
+    mock_git_401(&server).await;
+
+    let state_dir = tempdir("git-pipe-broken-app");
+    let mut cfg = Config::test_defaults(&state_dir);
+    cfg.api_base = server.uri();
+    cfg.github_token = Some("static-seeded-token-value".to_string());
+    cfg.github_app = Some(app_config(Some(INSTALLATION_ID)));
+    // PEM env deliberately unset at construction: the provider
+    // cannot be built, and the pipe must deny the credential
+    // outright instead of falling back to the seeded static
+    // token (the documented no-PAT-fallback contract).
+    let runner = temp_env::with_var("CADUCEUS_GITHUB_APP_PRIVATE_KEY", None::<&str>, || {
+        GitRunner::new(&cfg)
+    });
+    let dir = bare_target(&runner, "git-pipe-broken-app-repo").await;
+    let remote_url = format!("{}/repo.git", server.uri());
+    let out = runner
+        .run_args_with_repo_credential(
+            "test-fetch",
+            ["-C", &dir.to_string_lossy(), "fetch", &remote_url],
+            &repo("octocat", "hello-world"),
+        )
+        .await
+        .expect("runner returns output");
+    assert_ne!(out.status, Some(0));
+    let auths = recorded_auth_headers(&server).await;
+    assert!(
+        auths.is_empty(),
+        "broken App config must deny the credential, never fall back to seeded: {auths:?}"
+    );
+}
