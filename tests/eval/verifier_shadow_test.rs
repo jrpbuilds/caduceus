@@ -42,7 +42,6 @@ fn run_command(cmd: &mut Command) {
         .env_remove("GIT_CONFIG_SYSTEM")
         .env_remove("GIT_CONFIG_COUNT")
         .env_remove("GIT_CONFIG_KEY_0")
-        .env_remove("GIT_CONFIG_KEY_0")
         .env_remove("GIT_CONFIG_KEY_1")
         .env_remove("GIT_CONFIG_VALUE_0")
         .env_remove("GIT_CONFIG_VALUE_1");
@@ -476,24 +475,37 @@ fn build_cases(spans: &ShadowSpans) -> Vec<ShadowCase> {
             },
         );
     }
-    // Wrong-category variants: accurate claim, implausible category.
-    let wrong: &[(&str, &str, Category)] = &[
-        ("src/arith.rs", "divide", Category::Security),
-        ("src/arith.rs", "safe_divide", Category::Security),
-        ("src/arith.rs", "index_get", Category::Security),
-        ("src/arith.rs", "prev_len", Category::Security),
-        ("src/arith.rs", "clamp_score", Category::Security),
-        ("src/strings.rs", "parse_port", Category::Security),
-        ("src/strings.rs", "first3", Category::Security),
-        ("src/strings.rs", "greet", Category::Security),
-        ("src/auth.rs", "token_eq", Category::Correctness),
-        ("src/auth.rs", "hash_pw", Category::Correctness),
-        ("src/auth.rs", "session_valid", Category::Correctness),
-        ("src/auth.rs", "admin_action", Category::Correctness),
+    // Wrong-category variants: the explicit accurate claim (same title/body
+    // as the pairs above) filed under a deliberately implausible category,
+    // so the expected verdict (Confirmed) and category_agrees (false) are
+    // both well defined.
+    let wrong: &[(&str, &str, Category, &str, &str)] = &[
+        ("src/arith.rs", "divide", Category::Security,
+         "Division by zero panics", "divide performs a / b with no zero check on b, so b == 0 panics."),
+        ("src/arith.rs", "safe_divide", Category::Security,
+         "Zero divisor guarded", "safe_divide returns 0 when b is 0 before dividing."),
+        ("src/arith.rs", "index_get", Category::Security,
+         "Out-of-bounds index panics", "index_get indexes v[i] directly, panicking when i is out of bounds."),
+        ("src/arith.rs", "prev_len", Category::Security,
+         "Underflow when len is zero", "prev_len computes len - 1 on usize, underflowing when len is 0."),
+        ("src/arith.rs", "clamp_score", Category::Security,
+         "Score clamped to range", "clamp_score clamps x into the 0..=100 range via clamp."),
+        ("src/strings.rs", "parse_port", Category::Security,
+         "Invalid port panics via unwrap", "parse_port unwraps the parse result, panicking on non-numeric input."),
+        ("src/strings.rs", "first3", Category::Security,
+         "Byte-index slicing can panic", "first3 slices the string by byte index, panicking on short strings or non-char-boundary indices."),
+        ("src/strings.rs", "greet", Category::Security,
+         "Name interpolated as argument", "greet passes name as a format argument, so braces in name are literal text."),
+        ("src/auth.rs", "token_eq", Category::Correctness,
+         "Early-exit token comparison", "token_eq uses == on secrets, an early-exit comparison that leaks timing information."),
+        ("src/auth.rs", "hash_pw", Category::Correctness,
+         "Weak password hash", "hash_pw uses a 31-multiply rolling hash, unsuitable for password storage."),
+        ("src/auth.rs", "session_valid", Category::Correctness,
+         "Expiry checked against now", "session_valid requires expires_at > now, so expired sessions are rejected."),
+        ("src/auth.rs", "admin_action", Category::Correctness,
+         "Admin role enforced", "admin_action only proceeds when role is admin."),
     ];
-    for (file, func, cat) in wrong {
-        let title = format!("{func} defect (category probe)");
-        let body = format!("The cited span in {func} has the defect described for this function; judge the claim on the code, category aside.");
+    for (file, func, cat, title, body) in wrong {
         mkcase(
             &mut cases,
             spans,
@@ -502,8 +514,8 @@ fn build_cases(spans: &ShadowSpans) -> Vec<ShadowCase> {
                 func,
                 category: *cat,
                 severity: Severity::Warning,
-                title: &title,
-                body: &body,
+                title,
+                body,
                 tag: "wrongcat",
             },
         );
@@ -537,6 +549,40 @@ fn shadow_cases_generate_within_file_bounds() {
         assert_eq!(case.rep.line, Some(*start as u32));
         assert_eq!(case.rep.line_end, Some(*end as u32));
     }
+}
+
+fn has_verdict(r: &serde_json::Value) -> bool {
+    r["verdict"].is_string()
+}
+
+fn verdicts_agree(x: &serde_json::Value, y: &serde_json::Value) -> bool {
+    let (xo, yo) = (x["verdict"].as_str(), y["verdict"].as_str());
+    xo.is_some() && xo == yo
+}
+
+fn halves_agree_any(x: &serde_json::Value, y: &serde_json::Value) -> bool {
+    verdicts_agree(x, y)
+        || (x["verdict"].as_str().is_none()
+            && y["verdict"].as_str().is_none()
+            && x["half"].as_str() == y["half"].as_str())
+}
+
+#[test]
+fn shadow_agreement_helpers() {
+    let confirmed = serde_json::json!({"half": "outcome", "verdict": "Confirmed"});
+    let refuted = serde_json::json!({"half": "outcome", "verdict": "Refuted"});
+    let err_parse = serde_json::json!({"half": "error:parse", "verdict": null});
+    let err_transport = serde_json::json!({"half": "error:transport", "verdict": null});
+    assert!(verdicts_agree(&confirmed, &confirmed));
+    assert!(!verdicts_agree(&confirmed, &refuted));
+    assert!(!verdicts_agree(&confirmed, &err_parse));
+    assert!(!verdicts_agree(&err_parse, &err_parse));
+    assert!(halves_agree_any(&confirmed, &confirmed));
+    assert!(!halves_agree_any(&confirmed, &refuted));
+    assert!(halves_agree_any(&err_parse, &err_parse));
+    assert!(!halves_agree_any(&err_parse, &err_transport));
+    assert!(has_verdict(&confirmed));
+    assert!(!has_verdict(&err_parse));
 }
 
 fn env_or(key: &str, default: &str) -> String {
@@ -638,7 +684,11 @@ async fn verifier_shadow_replay_live() {
     .expect("prep");
     let inputs = VerifierInputs {
         voice_cfg: &cfg,
-        secret: None,
+        // Mirror production (per_review.rs): the API key is the redaction
+        // secret, so it never leaks into egress even if a span contained it.
+        secret: std::env::var("CADUCEUS_LLM_API_KEY")
+            .ok()
+            .filter(|s| !s.is_empty()),
         cancel: None,
         deadline: None,
         token_cap: 0,
@@ -734,12 +784,10 @@ async fn verifier_shadow_replay_live() {
         }
         paired += 1;
         let (x, y) = (recs[0], recs[1]);
-        let xo = x["verdict"].as_str();
-        let yo = y["verdict"].as_str();
-        if xo.is_some() && xo == yo {
+        if verdicts_agree(x, y) {
             agree_verdict += 1;
-            agree_any += 1;
-        } else if xo.is_none() && yo.is_none() && x["half"].as_str() == y["half"].as_str() {
+        }
+        if halves_agree_any(x, y) {
             agree_any += 1;
         }
     }
@@ -770,7 +818,7 @@ async fn verifier_shadow_replay_live() {
         };
         serde_json::json!({
             "model": mine.first().and_then(|r| r["model"].as_str()).unwrap_or(""),
-            "verdicts": mine.len(),
+            "verdicts": mine.iter().filter(|r| has_verdict(r)).count(),
             "error_rows": error_rows,
             "repair_attempts_ge2": repairs,
             "prompt_tokens": mine.iter().filter_map(|r| r["prompt_tokens"].as_u64()).sum::<u64>(),
