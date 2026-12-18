@@ -48,9 +48,13 @@ use crate::review::{
 /// USD legs/witnesses plus #562 slice-6 producers and USD
 /// visibility echoes (CAD-119; serde-defaulted, so v≤7
 /// payloads still read), the `review_run_id` claim stamp
-/// (GT2), and the `degraded_reason` echo (CP4 P2).
-/// The combined diff lands as a single assignment at 8.
-pub const CAPTURE_SCHEMA_VERSION: u32 = 8;
+/// (GT2), and the `degraded_reason` echo (CP4 P2) — that
+/// combined diff landed as a single assignment at 8. v9
+/// adds `pool_nudge_fired` to each stats row (L4-S2: the
+/// shared-pool 75% nudge, CAD-118 — visibility only; the
+/// pool still does not stop lanes); the current assignment
+/// is 9.
+pub const CAPTURE_SCHEMA_VERSION: u32 = 9;
 /// Capture directory name under the daemon state dir.
 /// The store and the retention prune leg consume this
 /// const; the snapshot exclusion pins the same literal
@@ -216,6 +220,7 @@ pub struct CaptureLaneLoopStats {
     pub results_truncated: u32,
     pub token_nudge_50_fired: bool,
     pub token_nudge_80_fired: bool,
+    pub pool_nudge_fired: bool,
     pub final_pass_ran: bool,
     pub final_pass_completion_tokens: Option<u32>,
     /// Countable finder tokens for this lane, filled by
@@ -272,6 +277,7 @@ impl CaptureLaneLoopStats {
             results_truncated: stats.results_truncated,
             token_nudge_50_fired: stats.token_nudge_50_fired,
             token_nudge_80_fired: stats.token_nudge_80_fired,
+            pool_nudge_fired: stats.pool_nudge_fired,
             final_pass_ran: stats.final_pass_ran,
             final_pass_completion_tokens: stats.final_pass_completion_tokens,
             finder_tokens: 0,

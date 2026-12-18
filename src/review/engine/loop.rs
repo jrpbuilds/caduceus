@@ -35,6 +35,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::hash::{DefaultHasher, Hasher};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Instant;
 
 use serde_json::Value;
@@ -314,6 +315,189 @@ pub(crate) fn countable_tokens(usage: &TokenUsage) -> u64 {
         .prompt_tokens
         .unwrap_or(0)
         .saturating_add(usage.completion_tokens.unwrap_or(0))
+}
+
+/// Verifier minimum carve-out (L4 S2, CAD-118): the finder
+/// pool never claims the last this-many tokens of the review
+/// ceiling, so the verifier stage always launches with
+/// headroom even when every lane drains early. Sized from
+/// the S1 visibility data (#634): pooled finder spend under
+/// the old per-lane caps never threatened a 100k reserve and
+/// the gate-on verifier-spend distribution does not exist
+/// yet, so the design's 100k figure stands as v1; revisit
+/// once soak captures show actual verifier spend. Zero
+/// headroom would starve the stage the ceiling protects.
+pub const VERIFIER_MINIMUM_TOKENS: u64 = 100_000;
+
+/// Shared finder token pool cap (L4 S2, CAD-118):
+/// `P = min(ceiling − V, wall × N)` with `V` the verifier
+/// minimum, `wall` one lane's EFFECTIVE token wall
+/// (ceiling- and USD-clamped, as lanes actually run), `N`
+/// the lane count. `0` disables the pool: either the ceiling is
+/// off (`ceiling == 0`, the unbounded configuration) or the
+/// carve leaves nothing (`ceiling <= V` — the verifier stage
+/// keeps the whole ceiling). An unlimited wall (`wall == 0`)
+/// leaves only the carve. At recommended geometry (6M
+/// ceiling, B1 wall 1.8M × 3 lanes = 5.4M) the wall term
+/// binds below the carve, so the cap equals the summed lane
+/// walls and adds no constraint beyond them (the 75% nudge
+/// can still fire when pooled spend crosses it); for B2/B3
+/// the carve binds below the aggregate walls instead. The
+/// pooled pre-gate cap in `mod.rs` (#640) shares this
+/// formula's SHAPE at nonzero ceilings but sizes its wall
+/// term from the raw bucket wall (gate-off semantics,
+/// including its zero-ceiling deferral to `wall × lanes`),
+/// while this live pool sizes from the effective wall and
+/// disables at a zero ceiling (advisory accounting only).
+pub fn pool_cap_tokens(ceiling: u64, wall: u64, lanes: usize) -> u64 {
+    if ceiling == 0 {
+        return 0;
+    }
+    let carve = ceiling.saturating_sub(VERIFIER_MINIMUM_TOKENS);
+    if wall == 0 {
+        return carve;
+    }
+    carve.min(wall.saturating_mul(lanes as u64))
+}
+
+/// Shared finder token pool (L4 S2, CAD-118): one counter
+/// per review, fed by every lane's per-response countable
+/// tokens, plus C-lite floor bookkeeping. Each running lane
+/// holds a floor of 25% of its effective wall (bounded by
+/// its cap share) that other lanes cannot borrow against; a
+/// lane's own floor is always borrowable
+/// by itself, and the floor releases when the lane exits
+/// (deadline-skipped or cancelled-while-queued lanes never
+/// register). S2 consumes the counter (the 75% nudge) and
+/// the register/release bookkeeping; S3 consumes
+/// `borrowable_for` for the floors-aware drain-stop. The
+/// pool is accounting only, observed at launch points and
+/// never waited on — lanes acquire nothing here.
+#[derive(Debug)]
+pub struct FinderPool {
+    cap: u64,
+    spent: AtomicU64,
+    floor_per_lane: u64,
+    floor_held: Vec<AtomicBool>,
+}
+
+impl FinderPool {
+    /// Build a pool of `cap` tokens for `lanes` lanes with
+    /// effective (ceiling-clamped) lane token wall `wall`.
+    /// The per-lane floor is `min(wall / 4, cap / lanes)`
+    /// (integer division; an unlimited wall holds no floor):
+    /// 25% of the effective wall per the C-lite design, but
+    /// never more than an equal cap share, so at zero spend
+    /// `borrowable_for` can never drop below a lane's own
+    /// floor — with a ceiling below the bucket wall an
+    /// unbounded wall/4 floor can exceed the whole cap when
+    /// summed over lanes (gen-2 review, PR #635).
+    pub fn new(cap: u64, wall: u64, lanes: usize) -> Self {
+        let cap_share = if lanes == 0 { 0 } else { cap / lanes as u64 };
+        Self {
+            cap,
+            spent: AtomicU64::new(0),
+            floor_per_lane: (wall / 4).min(cap_share),
+            floor_held: (0..lanes).map(|_| AtomicBool::new(false)).collect(),
+        }
+    }
+
+    pub fn cap(&self) -> u64 {
+        self.cap
+    }
+
+    pub fn spent(&self) -> u64 {
+        self.spent.load(Ordering::Relaxed)
+    }
+
+    /// Feed one response's countable tokens into the shared
+    /// counter. Saturating like the lane-local totals: the
+    /// counted values are provider-reported and untrusted,
+    /// so a wrapping add could roll pooled spend back near
+    /// zero and silently disable the pool checks.
+    pub fn add_spent(&self, tokens: u64) {
+        let mut current = self.spent.load(Ordering::Relaxed);
+        loop {
+            let next = current.saturating_add(tokens);
+            match self.spent.compare_exchange_weak(
+                current,
+                next,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => break,
+                Err(observed) => current = observed,
+            }
+        }
+    }
+
+    /// Hold `lane`'s floor (called when the lane launches).
+    pub fn register_lane(&self, lane: usize) {
+        if let Some(held) = self.floor_held.get(lane) {
+            held.store(true, Ordering::Relaxed);
+        }
+    }
+
+    /// Release `lane`'s floor (called on every lane exit).
+    /// Idempotent: held floors are derived from the flags,
+    /// so a second release frees the same floor once.
+    pub fn release_lane(&self, lane: usize) {
+        if let Some(held) = self.floor_held.get(lane) {
+            held.store(false, Ordering::Relaxed);
+        }
+    }
+
+    /// Sum of floors currently held back from borrowing.
+    pub fn floors_held(&self) -> u64 {
+        self.floor_held
+            .iter()
+            .filter(|held| held.load(Ordering::Relaxed))
+            .count() as u64
+            * self.floor_per_lane
+    }
+
+    /// Tokens `lane` may still spend: the pool cap less
+    /// everything already spent and every *other* lane's
+    /// held floor. Saturates at zero. The lane's own floor
+    /// is included (it can always borrow against itself).
+    pub fn borrowable_for(&self, lane: usize) -> u64 {
+        let others_held = self
+            .floor_held
+            .iter()
+            .enumerate()
+            .filter(|(idx, held)| *idx != lane && held.load(Ordering::Relaxed))
+            .count() as u64
+            * self.floor_per_lane;
+        self.cap
+            .saturating_sub(self.spent())
+            .saturating_sub(others_held)
+    }
+}
+
+/// RAII floor hold (L4 S2, CAD-118): constructing registers
+/// the lane's floor; dropping releases it. Every lane exit
+/// — clean return, failure return, and catch-unwind panic —
+/// passes through drop, so the release cannot be missed on
+/// any path (gen-1 review, PR #635). The guard is created
+/// after the deadline skip in `run_engine`, so skipped or
+/// cancelled-while-queued lanes never register.
+#[derive(Debug)]
+pub struct FloorGuard<'a> {
+    pool: &'a FinderPool,
+    lane: usize,
+}
+
+impl<'a> FloorGuard<'a> {
+    pub fn new(pool: &'a FinderPool, lane: usize) -> Self {
+        pool.register_lane(lane);
+        Self { pool, lane }
+    }
+}
+
+impl Drop for FloorGuard<'_> {
+    fn drop(&mut self) {
+        self.pool.release_lane(self.lane);
+    }
 }
 
 /// History-diet retention (CAD-66 §2): distinct coverage
@@ -613,6 +797,7 @@ impl LoopTaps {
         pending_outcome: StallNudgeOutcome,
         tokens_50: bool,
         tokens_80: bool,
+        pool_nudged: bool,
         final_pass_ran: bool,
         final_pass_completion_tokens: Option<u32>,
     ) -> FinderLoopStats {
@@ -657,6 +842,7 @@ impl LoopTaps {
             results_truncated: self.results_truncated,
             token_nudge_50_fired: tokens_50,
             token_nudge_80_fired: tokens_80,
+            pool_nudge_fired: pool_nudged,
             final_pass_ran,
             final_pass_completion_tokens,
         }
@@ -817,6 +1003,7 @@ fn answer_remaining(messages: &mut Vec<ChatMessage>, calls: &[ToolCall], from: u
 /// Run the finder with tools. See module docs for the
 /// exhaustion contract.
 #[allow(clippy::result_large_err)]
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn run_finder_loop<C: ChatClient>(
     client: &C,
     model: &str,
@@ -825,6 +1012,7 @@ pub(crate) async fn run_finder_loop<C: ChatClient>(
     inputs: &FinderInputs<'_>,
     budgets: LoopBudgets,
     lane: &LaneDef,
+    pool: Option<&FinderPool>,
 ) -> Result<FinderOutcome, super::LaneFailure> {
     let mut messages = build_messages(
         prep,
@@ -873,6 +1061,7 @@ pub(crate) async fn run_finder_loop<C: ChatClient>(
     let mut finder_tokens: u64 = 0;
     let mut token_nudged_50 = false;
     let mut token_nudged_80 = false;
+    let mut pool_nudged = false;
     // #581 calibration taps (observation only) and the
     // explicit break-reason mirror of `exhausted_reason`.
     let mut taps = LoopTaps::default();
@@ -929,6 +1118,27 @@ pub(crate) async fn run_finder_loop<C: ChatClient>(
                 )));
             }
         }
+        // L4 S2 (CAD-118): shared-pool 75% nudge, once per
+        // lane, at the same launch-point cadence as the token
+        // nudges above. Advisory only in S2 — the
+        // floors-aware drain-stop is S3, so the pool never
+        // ends a lane here.
+        if !pool_nudged {
+            if let Some(pool) = pool {
+                if pool.cap() > 0 && pool.spent() as u128 * 4 >= pool.cap() as u128 * 3 {
+                    pool_nudged = true;
+                    messages.push(ChatMessage::user(format!(
+                        "Review token pool nearly exhausted: at least 75% of the \
+                         shared review token pool is used. {} \
+                         Wrap up evidence gathering and emit your findings soon as \
+                         exactly one JSON object matching the schema, citing only \
+                         evidence already served to you. If you have no supported \
+                         findings, reply {{\"findings\":[]}}.",
+                        scaffold_inventory(&paths_read, searches_run, candidates_emitted)
+                    )));
+                }
+            }
+        }
         diet_history(
             &mut messages,
             &mut dieted_ids,
@@ -958,7 +1168,11 @@ pub(crate) async fn run_finder_loop<C: ChatClient>(
         }
         usage_responses.push(response.usage.clone());
         if let Some(usage) = &response.usage {
-            finder_tokens = finder_tokens.saturating_add(countable_tokens(usage));
+            let counted = countable_tokens(usage);
+            finder_tokens = finder_tokens.saturating_add(counted);
+            if let Some(pool) = pool {
+                pool.add_spent(counted);
+            }
         }
         // A model refusal is deterministic for this prompt: it
         // must never degrade into a decode failure + repair round
@@ -1035,6 +1249,7 @@ pub(crate) async fn run_finder_loop<C: ChatClient>(
                         StallNudgeOutcome::FindingsEmitted,
                         token_nudged_50,
                         token_nudged_80,
+                        pool_nudged,
                         false,
                         None,
                     );
@@ -1358,6 +1573,7 @@ pub(crate) async fn run_finder_loop<C: ChatClient>(
                 StallNudgeOutcome::LaneEndedOther,
                 token_nudged_50,
                 token_nudged_80,
+                pool_nudged,
                 false,
                 None,
             )),
@@ -1444,6 +1660,7 @@ pub(crate) async fn run_finder_loop<C: ChatClient>(
                 StallNudgeOutcome::LaneEndedOther,
                 token_nudged_50,
                 token_nudged_80,
+                pool_nudged,
                 true,
                 None,
             )),
@@ -1476,6 +1693,7 @@ pub(crate) async fn run_finder_loop<C: ChatClient>(
                 StallNudgeOutcome::LaneEndedOther,
                 token_nudged_50,
                 token_nudged_80,
+                pool_nudged,
                 true,
                 None,
             )),
@@ -1528,6 +1746,7 @@ pub(crate) async fn run_finder_loop<C: ChatClient>(
                     StallNudgeOutcome::LaneEndedOther,
                     token_nudged_50,
                     token_nudged_80,
+                    pool_nudged,
                     true,
                     final_completion,
                 )),
@@ -1552,6 +1771,7 @@ pub(crate) async fn run_finder_loop<C: ChatClient>(
                 StallNudgeOutcome::LaneEndedOther,
                 token_nudged_50,
                 token_nudged_80,
+                pool_nudged,
                 true,
                 final_completion,
             )),

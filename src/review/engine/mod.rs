@@ -171,17 +171,35 @@ pub const NO_FINDER_LANE_RAN_DEADLINE_LITERAL: &str =
 pub const NO_FINDER_LANE_RAN_TOKEN_CEILING_LITERAL: &str =
     "no finder lane ran: token ceiling reached before any lane launched";
 
-/// Interim verifier minimum reserve (J1, CAD-118): tokens the
-/// pooled pre-gate cap always leaves for the verifier stage.
-/// Mirrors `loop::VERIFIER_MINIMUM_TOKENS` in #635 (same value;
-/// dedupe when both land). Generous interim sizing — revisit
-/// at the v6 census refresh, not from today's thin data.
-pub const VERIFIER_MINIMUM_TOKENS: u64 = 100_000;
-
 async fn wait_cancelled(token: &Option<CancellationToken>) {
     match token {
         Some(token) => token.cancelled().await,
         None => std::future::pending::<()>().await,
+    }
+}
+
+/// The verifier minimum reserve (J1, CAD-118), defined in
+/// `loop` beside the pool it carves out of. Re-exported here
+/// because #640 published it at this path first; keep both
+/// paths working (gen-10 review, PR #635).
+pub use r#loop::VERIFIER_MINIMUM_TOKENS;
+
+/// Lane token wall after the review-ceiling clamp (D6): a
+/// zero ceiling leaves the bucket wall untouched; a zero
+/// wall (unlimited tier) takes the ceiling; otherwise the
+/// tighter of the two. Single definition shared by the
+/// per-lane budget construction and the shared pool's
+/// effective wall, so floor sizing cannot drift from the
+/// walls lanes actually run with (gen-4 review, PR #635).
+fn clamped_lane_wall(ceiling: u64, wall: u64) -> u64 {
+    if ceiling > 0 {
+        if wall == 0 {
+            ceiling
+        } else {
+            wall.min(ceiling)
+        }
+    } else {
+        wall
     }
 }
 
@@ -232,12 +250,42 @@ pub async fn run_engine<C: ChatClient>(
         (Some(ceiling), Some(rates)) => Some(usd::affordable_tokens(ceiling, rates, 0, 0).max(1)),
         _ => None,
     };
+    // L4 S2 (CAD-118): shared finder pool, sized once per run
+    // from the same ceiling and EFFECTIVE lane wall the lanes
+    // launch against (token clamp and USD lane cap included,
+    // gen-7 review, PR #635: sizing the cap term from the raw
+    // bucket wall while floors used the clamped wall made
+    // the 75% nudge unreachable under a binding USD ceiling).
+    // `None` when the cap is 0 (ceiling off, or not above the
+    // verifier minimum) — the pool then never nudges and
+    // registers nothing. Floors likewise size from the
+    // effective wall, never the raw bucket wall: with the
+    // ceiling below the wall a raw-wall floor can exceed the
+    // lane's own borrowable share of the cap (gen-2 review).
+    let effective_wall = clamped_lane_wall(review_token_ceiling, inputs.budgets.max_tokens);
+    let effective_wall = match lane_usd_cap {
+        Some(cap) if effective_wall == 0 => cap,
+        Some(cap) => effective_wall.min(cap),
+        None => effective_wall,
+    };
+    let pool_cap =
+        r#loop::pool_cap_tokens(review_token_ceiling, effective_wall, lanes::LANES.len());
+    let pool: Option<std::sync::Arc<r#loop::FinderPool>> = (pool_cap > 0).then(|| {
+        std::sync::Arc::new(r#loop::FinderPool::new(
+            pool_cap,
+            effective_wall,
+            lanes::LANES.len(),
+        ))
+    });
     let semaphore = std::sync::Arc::new(tokio::sync::Semaphore::new(lanes::LANES.len()));
     let lane_futures: Vec<_> = lanes::LANES
         .iter()
-        .map(|lane| {
+        .enumerate()
+        .map(|(lane_index, lane)| {
             let semaphore = std::sync::Arc::clone(&semaphore);
+            let pool = pool.clone();
             async move {
+                let pool_inner = pool.clone();
                 // Catch-unwind (order 4): a panicking lane
                 // future becomes a class-only `LaneFailure`
                 // instead of aborting the whole run; the
@@ -285,6 +333,15 @@ pub async fn run_engine<C: ChatClient>(
                         };
                     }
                     let _permit = permit;
+                    // L4 S2 (CAD-118): this lane now holds its
+                    // C-lite floor via the RAII guard — drop
+                    // releases it on every exit (return,
+                    // failure, unwind). Created after the
+                    // deadline skip above, so skipped lanes
+                    // never register.
+                    let _floor_guard = pool_inner
+                        .as_deref()
+                        .map(|pool| r#loop::FloorGuard::new(pool, lane_index));
                     let finder_inputs = finder::FinderInputs {
                         voice_cfg: inputs.voice_cfg,
                         secret: inputs.secret.clone(),
@@ -299,13 +356,8 @@ pub async fn run_engine<C: ChatClient>(
                     // launch points). A zero tier wall (unlimited)
                     // takes the review ceiling as its wall.
                     let mut lane_budgets = inputs.budgets;
-                    if review_token_ceiling > 0 {
-                        lane_budgets.max_tokens = if lane_budgets.max_tokens == 0 {
-                            review_token_ceiling
-                        } else {
-                            lane_budgets.max_tokens.min(review_token_ceiling)
-                        };
-                    }
+                    lane_budgets.max_tokens =
+                        clamped_lane_wall(review_token_ceiling, lane_budgets.max_tokens);
                     // USD lane-launch cap (CAD-119): parallel to
                     // the token cap above, converting the full
                     // ceiling at the finder model's standard
@@ -327,6 +379,7 @@ pub async fn run_engine<C: ChatClient>(
                             &finder_inputs,
                             lane_budgets,
                             lane,
+                            pool_inner.as_deref(),
                         )
                         .await
                     } else {
@@ -601,10 +654,10 @@ pub async fn run_engine<C: ChatClient>(
     let pooled_finder_cap = match (review_token_ceiling, inputs.budgets.max_tokens) {
         (0, 0) => None,
         (0, wall) => Some(wall.saturating_mul(lanes::LANES.len() as u64)),
-        (ceiling, 0) => Some(ceiling.saturating_sub(VERIFIER_MINIMUM_TOKENS)),
+        (ceiling, 0) => Some(ceiling.saturating_sub(r#loop::VERIFIER_MINIMUM_TOKENS)),
         (ceiling, wall) => Some(
             ceiling
-                .saturating_sub(VERIFIER_MINIMUM_TOKENS)
+                .saturating_sub(r#loop::VERIFIER_MINIMUM_TOKENS)
                 .min(wall.saturating_mul(lanes::LANES.len() as u64)),
         ),
     };
