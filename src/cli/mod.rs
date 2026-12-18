@@ -83,8 +83,14 @@ pub struct Cli {
 /// entry point prints help and exits 0.
 #[derive(Debug, Subcommand)]
 pub enum Command {
-    /// Run a single tick.
-    Run,
+    /// Run a single tick, or loop ticks in-process with `--loop`
+    /// (retaining in-flight reviews across iterations).
+    Run {
+        /// Loop ticks in-process until SIGINT/SIGTERM instead of
+        /// exiting after a single tick.
+        #[arg(long = "loop")]
+        loop_mode: bool,
+    },
     /// Report daemon state.
     Status {
         /// Print machine-readable JSON instead of the human summary.
@@ -298,7 +304,7 @@ pub fn run() -> CaduceusResult<()> {
             older_than_days,
             dry_run,
         }) => run_worktree_gc(older_than_days, dry_run),
-        Some(Command::Run) => {
+        Some(Command::Run { loop_mode }) => {
             // Resolve the config through the same env-aware
             // chain the other subcommands use. Cron never sets
             // `CADUCEUS_CONFIG`, so a missing env var still
@@ -324,7 +330,7 @@ pub fn run() -> CaduceusResult<()> {
             {
                 tracing::warn!("git_author: no config or host identity resolved — falling back to \"Caduceus Daemon <caduceus@daemon.local>\". Configure git_author_name + git_author_email in the caduceus: config block to silence this warning.");
             }
-            let outcome = caduceus::tick::run_blocking(cfg)?;
+            let outcome = caduceus::tick::run_blocking(cfg, loop_mode)?;
             // `std::process::exit` runs no destructors; drop the guard
             // so the non-blocking writer flushes pending events before
             // the process terminates.

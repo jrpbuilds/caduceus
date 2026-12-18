@@ -5,7 +5,7 @@ and the `hermes caduceus` wrapper surface. The daemon is driven by a cron job
 that runs `caduceus run`; everything else here is operator tooling.
 
 ```text
-caduceus run
+caduceus run [--loop]
 caduceus status [--json]
 caduceus doctor [--json] [--skip-canary] [--canary-image IMG]
               [--config-check] [--config PATH]
@@ -53,6 +53,13 @@ caduceus setup [--dry-run]
 Run a single tick: poll GitHub, claim at most `max_issues_per_tick` entries,
 supervise workers, finalise results. This is the cron entry point. Success is
 silent.
+
+`--loop` runs ticks in-process in a single long-lived process instead of
+exiting after one tick: iterations are paced by `poll_interval_seconds`,
+in-flight reviews carry over across iterations (bounded by the same pool
+permits and per-repo cap), and shutdown drains in-flight work under
+`drain_timeout_seconds`. Use it under a supervisor instead of a
+fresh-process-per-tick cron loop when same-repo reviews should overlap.
 
 ## status [--json]
 

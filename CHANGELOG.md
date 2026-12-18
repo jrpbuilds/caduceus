@@ -77,6 +77,26 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/).
   admissions now defer via the existing requeue path (default
   backoff 300s) instead of waiting in-tick.
 
+### Changed
+
+- **`caduceus run --loop` loops ticks in-process (opt-in).** The
+  default remains a single tick per invocation (cron contract
+  unchanged). With `--loop`, tick iterations retain one dispatch
+  JoinSet across iterations: admissions and dispatches keep
+  flowing (paced by `poll_interval_seconds`, cancellation-aware)
+  while earlier reviews are still running, bounded by the same
+  pool permits and per-repo cap — so same-repo reviews admitted
+  in later iterations overlap in-flight ones instead of waiting
+  for each tick process to drain and exit. Shutdown drains
+  in-flight tasks under a bounded timeout; folded shutdown
+  errors are persisted like a tick finish, and a timed-out
+  drain surfaces as a failure exit. Breaking-for-embedders note:
+  `run_blocking` gained a required `long_lived: bool` parameter
+  and `run_with_config` likewise; `tick_inner` is newly exported
+  for loop drivers, and `Command::Run` became a struct variant
+  carrying `loop_mode`. In-tree callers updated; the Python plugin
+  drives the binary CLI, not the Rust API.
+
 ### Fixed
 
 - **A failed `processor.log` rotation now retries instead of
