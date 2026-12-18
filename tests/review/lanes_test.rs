@@ -98,6 +98,10 @@ fn script_error(client: &FakeClient, lane: usize, at: usize, error: CaduceusErro
 
 /// Lane index from the routed system prompt (the shared
 /// fake's lane-focus routing, mirrored for the wrapper).
+/// The gloss literals mirror the `focus_markdown` fields in
+/// `src/review/engine/lanes.rs` (heading assembled in
+/// `finder.rs`); if that prose changes, update them here —
+/// a miss routes to index 3, where GatedFake panics by name.
 fn lane_index_of(request: &ChatRequest) -> usize {
     let system = request
         .messages
@@ -2615,5 +2619,350 @@ async fn o6_lane_merged_at_cap_records_zero_truncation() {
     assert_eq!(
         capture.truncated_clusters.reason, "dedupe_cap_100",
         "pinned truncation reason recorded on the capture"
+    );
+}
+
+// ── Order 7 P18: gate-stamp passthrough cells ─────────────────────
+//
+// Pre-recorded flake policy (order-7 pack §3 / A1 S4, recorded
+// before the first run of these cells): the rerun budget for
+// assertion-class failures is ZERO — a red cell is investigated
+// and dispositioned by error shape, never rerun-to-green. Only
+// timeout/connect-shaped infra failures (the hermes_lifecycle
+// class) are discriminated by their failure text, named in the
+// PR body, and not counted as product failures.
+
+use std::collections::VecDeque;
+use std::sync::atomic::AtomicUsize;
+use std::sync::Mutex;
+
+/// Permit-gated finder double for P18: each lane's response is
+/// held until the test releases that lane's `Notify` permit, so
+/// completion order is injected data set before the run — never
+/// `sleep` or wall-clock (A1 S3). The shared delayed
+/// `FakeClient` remains the semaphore-peak cell only.
+struct GatedFake {
+    correctness: Mutex<VecDeque<ChatResponse>>,
+    security: Mutex<VecDeque<ChatResponse>>,
+    performance: Mutex<VecDeque<ChatResponse>>,
+    verifier: Mutex<VecDeque<ChatResponse>>,
+    gates: [tokio::sync::Notify; 3],
+    done: [tokio::sync::Notify; 3],
+    completion_log: Mutex<Vec<&'static str>>,
+    verifier_calls: AtomicUsize,
+}
+
+const P18_LANES: [&str; 3] = ["correctness", "security", "performance"];
+
+impl GatedFake {
+    fn new(
+        correctness: Vec<ChatResponse>,
+        security: Vec<ChatResponse>,
+        performance: Vec<ChatResponse>,
+        verifier: Vec<ChatResponse>,
+    ) -> Self {
+        Self {
+            correctness: Mutex::new(correctness.into()),
+            security: Mutex::new(security.into()),
+            performance: Mutex::new(performance.into()),
+            verifier: Mutex::new(verifier.into()),
+            gates: [
+                tokio::sync::Notify::new(),
+                tokio::sync::Notify::new(),
+                tokio::sync::Notify::new(),
+            ],
+            done: [
+                tokio::sync::Notify::new(),
+                tokio::sync::Notify::new(),
+                tokio::sync::Notify::new(),
+            ],
+            completion_log: Mutex::new(Vec::new()),
+            verifier_calls: AtomicUsize::new(0),
+        }
+    }
+}
+
+/// True when the request carries a lane-focus section
+/// (assembled in finder.rs from `lane.focus_markdown`).
+fn has_lane_focus(request: &ChatRequest) -> bool {
+    let system = request
+        .messages
+        .first()
+        .and_then(|m| m.content.as_deref())
+        .unwrap_or("");
+    system.split("## Lane focus").nth(1).is_some()
+}
+
+impl ChatClient for GatedFake {
+    fn complete(
+        &self,
+        request: ChatRequest,
+        _cancel: Option<tokio_util::sync::CancellationToken>,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = CaduceusResult<ChatResponse>> + Send + '_>,
+    > {
+        let idx = lane_index_of(&request);
+        if idx == 3 && has_lane_focus(&request) {
+            panic!("GatedFake: lane request matched no lane gloss");
+        }
+        let lane = match idx {
+            0..=2 => Some(idx),
+            _ => None,
+        };
+        let queue = match lane {
+            Some(0) => &self.correctness,
+            Some(1) => &self.security,
+            Some(2) => &self.performance,
+            _ => &self.verifier,
+        };
+        let response = match queue.lock().expect("lock").pop_front() {
+            Some(response) => response,
+            None if lane.is_none() => {
+                panic!("GatedFake verifier queue exhausted: test under-queued its responses")
+            }
+            None => panic!("GatedFake lane queue exhausted: test under-queued its responses"),
+        };
+        if lane.is_none() {
+            self.verifier_calls.fetch_add(1, Ordering::SeqCst);
+        }
+        Box::pin(async move {
+            if let Some(i) = lane {
+                self.gates[i].notified().await;
+                self.completion_log.lock().expect("lock").push(P18_LANES[i]);
+                self.done[i].notify_one();
+            }
+            Ok(response)
+        })
+    }
+}
+
+fn p18_usage_response(body: &str, model: &str, prompt_tokens: u64) -> ChatResponse {
+    ChatResponse {
+        content: Some(body.to_string()),
+        tool_calls: Vec::new(),
+        raw_message: None,
+        usage: Some(caduceus::review::TokenUsage {
+            prompt_tokens: Some(prompt_tokens),
+            completion_tokens: Some(2),
+            total_tokens: Some(prompt_tokens + 2),
+        }),
+        model: model.to_string(),
+        finish_reason: Some("stop".to_string()),
+    }
+}
+
+/// One P18 run under an injected lane-release order: scripted
+/// distinct finding, usage, and model per lane (A1 S2 shapes),
+/// released in `order` while `run_engine` is joined
+/// concurrently. Assertions over the run are sorted multisets
+/// (titles, lane stamps, prompt tokens) — per-lane
+/// finding/usage/model pairing and model readback are NOT
+/// asserted (accepted limit, recorded in the PR body). The
+/// releaser awaits each lane's completion `Notify` before
+/// releasing the next, so the completion log must equal the
+/// injected order exactly.
+async fn p18_run(
+    tag: &str,
+    order: [&'static str; 3],
+) -> (
+    caduceus::review::ReviewResultV3,
+    caduceus::review::engine::capture::CaptureRecord,
+    Vec<&'static str>,
+    usize,
+) {
+    let root = tempdir(tag);
+    let h = harness(&root, 60).await;
+    let prep = prep_for(&h).await;
+    let correctness_doc = doc(vec![cand(
+        "warning",
+        "correctness",
+        80,
+        "p18 correctness claim",
+        "p18 correctness body",
+        Some("src/main.rs"),
+        Some(2),
+        None,
+    )]);
+    let security_doc = doc(vec![cand(
+        "warning",
+        "security",
+        80,
+        "p18 security claim",
+        "p18 security body",
+        Some("src/main.rs"),
+        Some(12),
+        None,
+    )]);
+    let performance_doc = doc(vec![cand(
+        "warning",
+        "performance",
+        80,
+        "p18 performance claim",
+        "p18 performance body",
+        Some("src/main.rs"),
+        Some(22),
+        None,
+    )]);
+    let client = GatedFake::new(
+        vec![p18_usage_response(
+            &correctness_doc,
+            "fake-correctness",
+            1101,
+        )],
+        vec![p18_usage_response(&security_doc, "fake-security", 2202)],
+        vec![p18_usage_response(
+            &performance_doc,
+            "fake-performance",
+            3303,
+        )],
+        vec![
+            verifier_confirmed(),
+            verifier_confirmed(),
+            verifier_confirmed(),
+        ],
+    );
+    let releaser = async {
+        for lane_name in order.iter() {
+            let idx = P18_LANES
+                .iter()
+                .position(|l| l == lane_name)
+                .expect("known lane");
+            client.gates[idx].notify_one();
+            client.done[idx].notified().await;
+        }
+    };
+    let inp = inputs(&h.cfg);
+    let (run, ()) = tokio::join!(run_engine(&client, &prep, &h.tools, &inp), releaser);
+    let (result, capture) = run.expect("engine run");
+    let completion = client.completion_log.lock().expect("lock").clone();
+    let verifier_calls = client.verifier_calls.load(Ordering::SeqCst);
+    (result, capture, completion, verifier_calls)
+}
+
+/// P18 (order-7 pack §2, A1 S3): with ≥1 Ok lane the capture
+/// stamp is the full biconditional `rubric_version=Some(1) ⟺
+/// gate_ran`, under two injected completion orders. Distinct
+/// per-lane outcomes (A1 S2) so a duplicated delivery cannot
+/// masquerade as a lane-attributed run.
+#[tokio::test]
+async fn gate_stamp_passthrough_not_reset_by_lanes() {
+    let orders: [[&'static str; 3]; 2] = [
+        ["performance", "security", "correctness"],
+        ["correctness", "performance", "security"],
+    ];
+    for (n, order) in orders.iter().enumerate() {
+        let tag = format!("lanes-p18-{n}");
+        let (result, capture, completion, verifier_calls) = p18_run(&tag, *order).await;
+        assert_eq!(
+            completion.as_slice(),
+            order.as_slice(),
+            "completion order is the injected order"
+        );
+        validate_review_result_v3(&result).expect("valid v3");
+        let review = result.review.expect("review present");
+        let mut titles: Vec<&str> = review.findings.iter().map(|f| f.title.as_str()).collect();
+        titles.sort_unstable();
+        assert_eq!(
+            titles,
+            [
+                "p18 correctness claim",
+                "p18 performance claim",
+                "p18 security claim"
+            ],
+            "all three distinct lane findings publish"
+        );
+        let mut stamps: Vec<&str> = review
+            .findings
+            .iter()
+            .map(|f| f.source_finder.as_str())
+            .collect();
+        stamps.sort_unstable();
+        assert_eq!(
+            stamps,
+            ["core/correctness", "core/performance", "core/security"],
+            "published rows carry their own lane stamps"
+        );
+        assert!(
+            capture.gate_ran,
+            "gate entered on a live-deadline run with Ok lanes"
+        );
+        assert_eq!(
+            capture.rubric_version,
+            Some(caduceus::review::packs::RUBRIC_VERSION),
+            "rubric stamp is the landed const value, not reset by lanes"
+        );
+        assert_eq!(
+            capture.rubric_version.is_some(),
+            capture.gate_ran,
+            "P18 biconditional: stamp present iff gate ran"
+        );
+        let mut prompts: Vec<u64> = capture
+            .finder_usage_responses
+            .iter()
+            .filter_map(|u| u.as_ref().and_then(|u| u.prompt_tokens))
+            .collect();
+        prompts.sort_unstable();
+        assert_eq!(
+            prompts,
+            [1101, 2202, 3303],
+            "distinct per-lane usage survives the fan-out"
+        );
+        assert_eq!(verifier_calls, 3, "gate verified one row per lane finding");
+    }
+}
+
+/// P18 other direction: when the gate is not entered (expired
+/// deadline at entry; landed shape refuses via NoPublish
+/// carrying the partial capture), the stamp pair
+/// is `rubric_version=None` with `gate_ran=false` — the ⟸ half
+/// of the biconditional. The verifier queue is empty and panics
+/// on any call, so zero verifier calls cannot pass silently.
+#[tokio::test]
+async fn gate_stamp_absent_when_gate_not_entered() {
+    let root = tempdir("lanes-p18-gateoff");
+    let h = harness(&root, 30).await;
+    let prep = prep_for(&h).await;
+    let security_doc = doc(vec![cand(
+        "warning",
+        "security",
+        80,
+        "p18 gateoff claim",
+        "p18 gateoff body",
+        Some("src/main.rs"),
+        Some(12),
+        None,
+    )]);
+    let client = FakeClient::no_delay(vec![], vec![json_response(&security_doc)], vec![], vec![]);
+    let mut inp = inputs(&h.cfg);
+    inp.budgets.deadline = Some(
+        Instant::now()
+            .checked_sub(Duration::from_secs(1))
+            .unwrap_or_else(Instant::now),
+    );
+    let err = run_engine(&client, &prep, &h.tools, &inp)
+        .await
+        .expect_err("expired deadline at entry refuses publication");
+    let capture = match &err {
+        CaduceusError::NoPublish { capture, .. } => {
+            capture.as_ref().expect("partial capture carried")
+        }
+        _other => panic!("expected NoPublish wrap"),
+    };
+    assert!(
+        client.requests.lock().expect("lock").is_empty(),
+        "no lane launched past the shared deadline (base shape)"
+    );
+    assert!(
+        !capture.gate_ran,
+        "gate not entered on an expired-deadline run"
+    );
+    assert_eq!(
+        capture.rubric_version, None,
+        "P18 other direction: no stamp when the gate did not run"
+    );
+    assert_eq!(
+        capture.rubric_version.is_some(),
+        capture.gate_ran,
+        "P18 biconditional: stamp absent iff gate did not run"
     );
 }
