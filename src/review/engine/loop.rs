@@ -533,6 +533,17 @@ const PAIR_OCCURRENCE_LIMIT: u32 = 4;
 /// preserved by the forced-final pass. Provisional pending
 /// the same capture distributions as the strike limit.
 const PAIR_LIFETIME_LIMIT: u32 = 8;
+/// Consecutive rounds with no new evidence (evidence keys +
+/// candidates emitted unchanged) that break the loop (#572
+/// F2): rotating distinct-argument farming never repeats a
+/// pair, so strikes and occurrence caps cannot see it — this
+/// bounds the shape they miss. Recovery rounds neither
+/// advance nor are excused by this counter (the F1 counters
+/// own them). Provisional: grounded on capture distributions
+/// (2026-12-18: max 6 empty-or-error results per lane over
+/// ≤49 rounds, median 16 evidence keys per lane; OpenHands
+/// ping-pong pattern at 6) pending per-round streak data.
+const EVIDENCE_STAGNATION_LIMIT: u32 = 6;
 
 /// Per-pair detector memory: evidence snapshot (distinct
 /// evidence keys + candidates emitted) when the pair last
@@ -854,6 +865,10 @@ pub(crate) async fn run_finder_loop<C: ChatClient>(
     let mut coverage_keys: HashMap<String, String> = HashMap::new();
     let mut pair_seen: PairSeenMap = HashMap::new();
     let mut strikes: u32 = 0;
+    // Evidence-stagnation streak (#572 F2): consecutive tool
+    // rounds whose evidence snapshot did not move.
+    let mut stagnation_streak: u32 = 0;
+    let mut prev_snapshot: usize = 0;
     let mut finder_tokens: u64 = 0;
     let mut token_nudged_50 = false;
     let mut token_nudged_80 = false;
@@ -1171,9 +1186,11 @@ pub(crate) async fn run_finder_loop<C: ChatClient>(
             .map(|call| call.id.clone())
             .collect();
         let mut break_for_no_progress = false;
+        let mut round_was_recovery = false;
         match pair_seen.get_mut(&pair_key) {
             Some(info) => {
                 let recovery = info.call_ids.iter().any(|id| dieted_ids.contains(id));
+                round_was_recovery = recovery;
                 if recovery {
                     taps.diet_excuses_taken += 1;
                     taps.judge_nudge(false);
@@ -1237,6 +1254,24 @@ pub(crate) async fn run_finder_loop<C: ChatClient>(
             } else {
                 LoopBreakReason::NoProgressOccurrence
             };
+            break;
+        }
+        // Evidence-stagnation bound (#572 F2): recovery rounds
+        // reset the streak (F1 counters own them); any other
+        // round whose snapshot did not move advances it.
+        if round_was_recovery {
+            stagnation_streak = 0;
+        } else if evidence_snapshot == prev_snapshot {
+            stagnation_streak += 1;
+        } else {
+            stagnation_streak = 0;
+        }
+        prev_snapshot = evidence_snapshot;
+        if stagnation_streak >= EVIDENCE_STAGNATION_LIMIT {
+            exhausted_reason = Some(format!(
+                "no new evidence in {EVIDENCE_STAGNATION_LIMIT} consecutive rounds"
+            ));
+            break_reason = LoopBreakReason::NoProgressStagnation;
             break;
         }
         // Stall scaffold (CAD-66 §3, D8): any strike below

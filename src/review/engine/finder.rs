@@ -115,6 +115,9 @@ pub enum LoopBreakReason {
     NoProgressStrikes,
     /// One pair's total occurrences reached the cap.
     NoProgressOccurrence,
+    /// Consecutive rounds with no new evidence reached the
+    /// stagnation limit (#572 F2).
+    NoProgressStagnation,
 }
 
 impl LoopBreakReason {
@@ -131,6 +134,7 @@ impl LoopBreakReason {
             LoopBreakReason::Decode => "decode",
             LoopBreakReason::NoProgressStrikes => "no_progress_strikes",
             LoopBreakReason::NoProgressOccurrence => "no_progress_occurrence",
+            LoopBreakReason::NoProgressStagnation => "no_progress_stagnation",
         }
     }
 }

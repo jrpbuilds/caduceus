@@ -43,9 +43,10 @@ use crate::review::{
 /// finder-spend attribution (L4-S1: per-lane `finder_tokens`
 /// on stats rows plus pooled/dominant/ceiling/wall on the
 /// record — visibility only, nothing enforces against
-/// these fields). The combined diff lands as a single
-/// assignment at 6.
-pub const CAPTURE_SCHEMA_VERSION: u32 = 6;
+/// these fields); v7 adds the `no_progress_stagnation`
+/// break reason (#572 F2). The combined diff lands as a
+/// single assignment at 7.
+pub const CAPTURE_SCHEMA_VERSION: u32 = 7;
 /// Capture directory name under the daemon state dir.
 /// The store and the retention prune leg consume this
 /// const; the snapshot exclusion pins the same literal
@@ -143,6 +144,7 @@ pub enum CaptureLoopBreakReason {
     Decode,
     NoProgressStrikes,
     NoProgressOccurrence,
+    NoProgressStagnation,
 }
 
 /// Wire form of [`StallNudgeOutcome`]; see above.
@@ -210,6 +212,9 @@ impl CaptureLaneLoopStats {
                 LoopBreakReason::NoProgressStrikes => CaptureLoopBreakReason::NoProgressStrikes,
                 LoopBreakReason::NoProgressOccurrence => {
                     CaptureLoopBreakReason::NoProgressOccurrence
+                }
+                LoopBreakReason::NoProgressStagnation => {
+                    CaptureLoopBreakReason::NoProgressStagnation
                 }
             },
             first_repeat_round: stats.first_repeat_round,

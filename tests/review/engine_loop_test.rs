@@ -1624,11 +1624,17 @@ async fn reformatted_duplicate_breaks_to_forced_final() {
 
 /// Zero-growth repeats of one pair, separated by evidence-free
 /// new-pair rounds (empty searches) that reset the strike
-/// count: strikes never reach the limit, so the zero-growth
-/// occurrence cap is the backstop that breaks the lane.
+/// count: strikes never reach the limit, so the
+/// evidence-stagnation bound is what breaks the lane.
 #[tokio::test]
-async fn loop_stats_zero_growth_occurrence_cap_breaks() {
-    let root = tempdir("loop-stats-zero-growth-occurrence");
+async fn loop_stats_evidence_stagnation_interleaved_breaks() {
+    // F2 (#572): zero-growth repeats separated by evidence-free
+    // new-pair rounds (empty searches) reset the strike count
+    // each time — the shape the zero-growth occurrence cap
+    // used to backstop. The evidence-stagnation bound now
+    // breaks it first: 6 consecutive rounds with no new
+    // evidence (snapshot unchanged) end the lane at round 7.
+    let root = tempdir("loop-stats-stagnation-interleaved");
     let h = harness(&root).await;
     let prep = prep_for(&h).await;
     let client = FakeClient::laned(
@@ -1640,7 +1646,6 @@ async fn loop_stats_zero_growth_occurrence_cap_breaks() {
             tool_response("c5", "search", r#"{"pattern":"zzz_absent_2"}"#),
             tool_response("c6", "read_file", r#"{"path":"src/main.rs"}"#),
             tool_response("c7", "search", r#"{"pattern":"zzz_absent_3"}"#),
-            tool_response("c8", "read_file", r#"{"path":"src/main.rs"}"#),
             json_response(FINDING_JSON),
         ],
         vec![],
@@ -1654,18 +1659,66 @@ async fn loop_stats_zero_growth_occurrence_cap_breaks() {
         &inputs(&h.cfg, LoopBudgets::default()),
     )
     .await
-    .expect("zero-growth lane completes via the final pass");
+    .expect("stagnating lane completes via the final pass");
     assert_eq!(result.review.expect("review").findings.len(), 1);
     let stats = correctness_stats(&capture);
     assert_eq!(
         stats.break_reason,
-        CaptureLoopBreakReason::NoProgressOccurrence
+        CaptureLoopBreakReason::NoProgressStagnation
     );
-    assert_eq!(stats.strikes_earned_total, 4);
-    assert_eq!(stats.repeat_events_total, 4);
-    assert_eq!(stats.max_pair_occurrences, 5);
-    assert_eq!(stats.rounds_run, 8);
-    assert_eq!(stats.executed_calls, 8);
+    assert_eq!(stats.strikes_earned_total, 3);
+    assert_eq!(stats.repeat_events_total, 3);
+    assert_eq!(stats.max_pair_occurrences, 4);
+    assert_eq!(stats.rounds_run, 7);
+    assert_eq!(stats.executed_calls, 7);
+    assert!(stats.final_pass_ran);
+}
+
+/// F2 (#572): rotating distinct-argument farming — every
+/// round is a brand-new pair (distinct absent patterns), so
+/// strikes and occurrence caps never see a repeat. The
+/// evidence-stagnation bound breaks the lane at round 6,
+/// measurably earlier than any outer wall.
+#[tokio::test]
+async fn loop_stats_rotating_absent_searches_stagnate() {
+    let root = tempdir("loop-stats-rotating-stagnation");
+    let h = harness(&root).await;
+    let prep = prep_for(&h).await;
+    let mut script: Vec<ChatResponse> = (1..=6)
+        .map(|i| {
+            tool_response(
+                &format!("c{i}"),
+                "search",
+                &format!(r#"{{"pattern":"zzz_absent_{i}"}}"#),
+            )
+        })
+        .collect();
+    script.push(json_response(FINDING_JSON));
+    let client = FakeClient::laned(script, vec![], vec![], vec![verifier_confirmed()]);
+    let (result, capture) = run_engine(
+        &client,
+        &prep,
+        &h.tools,
+        &inputs(&h.cfg, LoopBudgets::default()),
+    )
+    .await
+    .expect("rotating lane completes via the final pass");
+    let review = result.review.expect("review");
+    assert_eq!(review.findings.len(), 1);
+    assert!(
+        review
+            .summary
+            .contains("no new evidence in 6 consecutive rounds"),
+        "degraded reason names the stagnation bound"
+    );
+    let stats = correctness_stats(&capture);
+    assert_eq!(
+        stats.break_reason,
+        CaptureLoopBreakReason::NoProgressStagnation
+    );
+    assert_eq!(stats.rounds_run, 6);
+    assert_eq!(stats.executed_calls, 6);
+    assert_eq!(stats.repeat_events_total, 0);
     assert!(stats.final_pass_ran);
 }
 
