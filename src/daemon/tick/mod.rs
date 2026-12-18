@@ -183,7 +183,8 @@ pub fn run_blocking(cfg: Config, long_lived: bool) -> CaduceusResult<TickOutcome
     // Lease store is opened lazily on first pool.admit() — idle ticks
     // never create state.db on disk.
     let pool = build_worker_pool(&cfg);
-    rt.block_on(async move {
+    let state_dir = cfg.state_dir.clone();
+    let outcome = rt.block_on(async move {
         // Wake the runtime workers even if registration fails or the
         // closure panics, so `Runtime::drop` never deadlocks on them.
         let _wake_workers = signals::WakeWorkersGuard;
@@ -231,7 +232,14 @@ pub fn run_blocking(cfg: Config, long_lived: bool) -> CaduceusResult<TickOutcome
                 }
             }
         }
-    })
+    });
+    // Shutdown WAL checkpoint: fold frames back into the main
+    // database file and truncate the -wal so the next start
+    // does not depend on WAL recovery. Best-effort — a failure
+    // (e.g. another reader holding the WAL) leaves the frames
+    // for the next open to recover.
+    let _ = crate::state::store::checkpoint_wal(&state_dir);
+    outcome
 }
 
 /// Like [`run`] but accepts a pre-loaded [`Config`] and a
@@ -809,6 +817,15 @@ pub async fn tick_inner(
             error = %err,
             "lease retention sweep skipped; state store unavailable"
         ),
+    }
+
+    // 3.5f. Checkpoint the WAL (TRUNCATE): fold frames into the
+    //      main database file and reset the -wal so it cannot
+    //      grow without bound between process starts. Readers
+    //      holding the WAL make the checkpoint a no-op; the
+    //      next tick retries. Best-effort like its siblings.
+    if let Err(err) = crate::state::store::checkpoint_wal(&state_dir) {
+        tracing::warn!(error = %err, "wal checkpoint failed; continuing tick");
     }
 
     // 3.6. Open the SQLite state store for circuit breaker access.

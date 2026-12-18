@@ -3,7 +3,7 @@
 use std::fs;
 use std::path::PathBuf;
 
-use caduceus::store::{open, open_in, DB_FILENAME, SCHEMA_VERSION};
+use caduceus::store::{checkpoint_wal, open, open_in, DB_FILENAME, SCHEMA_VERSION};
 use rusqlite::{params, Connection};
 
 fn db_path() -> PathBuf {
@@ -381,4 +381,89 @@ fn migrates_v5_to_v6_adds_block_columns() {
 
     conn.close().expect("close");
     let _ = fs::remove_file(&path);
+}
+
+#[test]
+fn open_sets_wal_and_busy_timeout() {
+    let path = db_path();
+    let conn = open(&path).expect("open fresh db");
+
+    let journal_mode: String = conn
+        .query_row("PRAGMA journal_mode", [], |row| row.get(0))
+        .expect("read journal_mode");
+    assert_eq!(journal_mode, "wal");
+
+    let busy_timeout: i64 = conn
+        .query_row("PRAGMA busy_timeout", [], |row| row.get(0))
+        .expect("read busy_timeout");
+    assert_eq!(busy_timeout, 5000, "busy timeout must be 5s");
+
+    conn.close().expect("close");
+    let _ = fs::remove_file(&path);
+}
+
+#[test]
+fn checkpoint_wal_truncates_wal_and_preserves_rows() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let n = COUNTER.fetch_add(1, Ordering::SeqCst);
+    let dir = std::env::temp_dir().join(format!("sqlite-ckpt-{}-{}", std::process::id(), n));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("mkdir");
+    // checkpoint_wal keys off DB_FILENAME inside the state dir.
+    let path = dir.join(DB_FILENAME);
+    let wal_path = dir.join(format!("{DB_FILENAME}-wal"));
+
+    let conn = open(&path).expect("open fresh db");
+    for n in 0..16 {
+        conn.execute(
+            "INSERT INTO circuit_state (scope, scope_id, state) VALUES (?1, ?2, 'closed')",
+            params!["lease-gc-test", format!("scope-{n}")],
+        )
+        .expect("insert row");
+    }
+
+    // Checkpoint while `conn` is still open (no read transaction
+    // held): the TRUNCATE must fold the frames and reset the WAL.
+    checkpoint_wal(&dir).expect("checkpoint wal");
+    if wal_path.exists() {
+        assert_eq!(
+            fs::metadata(&wal_path).expect("wal metadata").len(),
+            0,
+            "wal must be truncated to zero"
+        );
+    }
+
+    // Rows survive the checkpoint (read back through the still-open
+    // connection, then through a fresh one).
+    let count: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM circuit_state WHERE scope = 'lease-gc-test'",
+            [],
+            |row| row.get(0),
+        )
+        .expect("count rows");
+    assert_eq!(count, 16);
+    conn.close().expect("close");
+
+    // Idempotent: a second checkpoint on a quiet database is fine.
+    checkpoint_wal(&dir).expect("second checkpoint wal");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn checkpoint_wal_missing_database_is_noop() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let n = COUNTER.fetch_add(1, Ordering::SeqCst);
+    let dir = std::env::temp_dir().join(format!("sqlite-nowal-{}-{}", std::process::id(), n));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("mkdir");
+
+    checkpoint_wal(&dir).expect("checkpoint with no database");
+    assert!(
+        !dir.join(DB_FILENAME).exists(),
+        "checkpoint must not create a database"
+    );
+    let _ = fs::remove_dir_all(&dir);
 }

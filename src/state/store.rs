@@ -282,8 +282,13 @@ pub fn open(path: &Path) -> CaduceusResult<Connection> {
         message: format!("cannot open SQLite store at {}: {e}", path.display()),
     })?;
 
-    // Enable WAL mode for read concurrency.
-    conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;")
+    // Enable WAL mode for read concurrency. The busy timeout
+    // (5 s) keeps daemon/CLI writer contention on the single
+    // WAL write slot from surfacing as an instant SQLITE_BUSY;
+    // the default timeout is 0.
+    conn.execute_batch(
+        "PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;",
+    )
         .map_err(|e| CaduceusError::StateCorrupt {
             path: db_path.clone(),
             message: format!("cannot set pragmas: {e}"),
@@ -743,4 +748,31 @@ fn m_v9_v10(tx: &Transaction) -> CaduceusResult<()> {
 pub fn open_in(state_dir: &Path) -> CaduceusResult<Connection> {
     let path = state_dir.join(DB_FILENAME);
     open(&path)
+}
+
+/// Checkpoint the WAL for the store in `state_dir` with
+/// TRUNCATE semantics: fold frames back into the main database
+/// file and reset the `-wal` file to zero length so it cannot
+/// grow without bound between process starts. When readers hold
+/// the WAL the checkpoint reports busy and folds nothing — that
+/// is not an error (the next checkpoint retries, and un-checkpointed
+/// frames remain recoverable on next open). A missing database
+/// is a no-op rather than creating an empty store just to
+/// checkpoint it.
+pub fn checkpoint_wal(state_dir: &Path) -> CaduceusResult<()> {
+    let db_path = state_dir.join(DB_FILENAME);
+    if !db_path.exists() {
+        return Ok(());
+    }
+    let conn = open_in(state_dir)?;
+    let (busy, _log_frames, _checkpointed_frames): (i64, i64, i64) = conn
+        .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+        })
+        .map_err(|e| CaduceusError::StateCorrupt {
+            path: db_path.clone(),
+            message: format!("wal_checkpoint failed: {e}"),
+        })?;
+    let _ = busy;
+    Ok(())
 }
