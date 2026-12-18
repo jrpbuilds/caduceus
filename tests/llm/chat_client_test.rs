@@ -530,6 +530,153 @@ async fn mid_body_drop_is_retried_then_succeeds() {
     assert_eq!(response.content.as_deref(), Some("after drop"));
 }
 
+/// Persistent mid-body drops exhaust into the synthesized
+/// `LlmApi` 503 (Infrastructure) after the full default budget —
+/// never a terminal `Http`, never the status-0 shape. Pins the
+/// run-survival contract for the body-stream retry path.
+#[tokio::test]
+async fn mid_body_drop_every_connection_exhausts_to_503() {
+    use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind stub");
+    let addr = listener.local_addr().expect("stub addr");
+    let connections = std::sync::Arc::new(AtomicUsize::new(0));
+    let counter = connections.clone();
+    // Default budget = 1 initial + 5 retries = 6 sends; truncate
+    // every one. A 7th accept would hang the stub, which the
+    // client's overall test timeout below guards against.
+    let stub = tokio::spawn(async move {
+        for _ in 0..6 {
+            let (mut sock, _) = listener.accept().await.expect("accept drop");
+            counter.fetch_add(1, AtomicOrdering::SeqCst);
+            let mut buf = vec![0u8; 8192];
+            let _ = tokio::time::timeout(Duration::from_secs(2), sock.read(&mut buf)).await;
+            let _ = sock
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 4096\r\nConnection: close\r\n\r\n{\"model\":",
+                )
+                .await;
+            let _ = sock.shutdown().await;
+        }
+    });
+
+    let client = ReqwestChatClient::new(
+        &llm_config(format!("http://{addr}/v1")),
+        Duration::from_secs(10),
+    )
+    .expect("client builds")
+    .with_base_delay(Duration::ZERO);
+    let outcome = tokio::time::timeout(
+        Duration::from_secs(15),
+        client.complete(
+            ChatRequest::new("test-model", vec![ChatMessage::user("hi")]),
+            None,
+        ),
+    )
+    .await
+    .expect("client must exhaust and fail, never hang");
+    let _ = tokio::time::timeout(Duration::from_secs(2), stub).await;
+    let err = outcome.expect_err("persistent mid-body drops must fail");
+    match &err {
+        CaduceusError::LlmApi { status, .. } => assert_eq!(*status, 503),
+        other => panic!("expected synthesized LlmApi 503, got {other:?}"),
+    }
+    assert_eq!(
+        connections.load(AtomicOrdering::SeqCst),
+        6,
+        "1 initial send + 5 default retries, every body dropped"
+    );
+}
+
+/// Cumulative sleep budget: server-directed `Retry-After: 1`
+/// floors each wait at 1s; with a 1.5s cumulative budget the
+/// loop sleeps once, then stops instead of sleeping a second
+/// time past the budget — exhaustion surfaces at send 2, long
+/// before the 5-retry count is spent.
+#[tokio::test]
+async fn cumulative_sleep_budget_stops_retries_at_cap() {
+    let server = MockServer::start().await;
+    mount_completion(
+        &server,
+        ResponseTemplate::new(503)
+            .insert_header("Retry-After", "1")
+            .set_body_string("unavailable"),
+    )
+    .await;
+
+    let client = client_for(&server).with_retry_sleep_budget(Duration::from_millis(1500));
+    let started = std::time::Instant::now();
+    let err = client
+        .complete(
+            ChatRequest::new("test-model", vec![ChatMessage::user("hi")]),
+            None,
+        )
+        .await
+        .expect_err("cumulative budget must stop the loop");
+    let elapsed = started.elapsed();
+    match &err {
+        CaduceusError::LlmApi { status, .. } => assert_eq!(*status, 503),
+        other => panic!("expected LlmApi 503, got {other:?}"),
+    }
+    let received = server.received_requests().await.expect("requests recorded");
+    assert_eq!(
+        received.len(),
+        2,
+        "one floored sleep fits, the next would exceed"
+    );
+    assert!(
+        elapsed >= Duration::from_millis(900),
+        "the one permitted Retry-After sleep happened (elapsed {elapsed:?})"
+    );
+    assert!(
+        elapsed < Duration::from_secs(5),
+        "no second floored sleep past the cumulative budget (elapsed {elapsed:?})"
+    );
+}
+
+/// Cancellation during a (floored, long) backoff sleep returns
+/// `Cancelled` promptly instead of sleeping the full wait.
+#[tokio::test]
+async fn cancellation_during_backoff_sleep_returns_cancelled_promptly() {
+    let server = MockServer::start().await;
+    mount_completion(
+        &server,
+        ResponseTemplate::new(503)
+            .insert_header("Retry-After", "60")
+            .set_body_string("unavailable"),
+    )
+    .await;
+
+    let token = tokio_util::sync::CancellationToken::new();
+    let canceller = token.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        canceller.cancel();
+    });
+
+    let client = client_for(&server);
+    let started = std::time::Instant::now();
+    let err = client
+        .complete(
+            ChatRequest::new("test-model", vec![ChatMessage::user("hi")]),
+            Some(token),
+        )
+        .await
+        .expect_err("cancelled during sleep must fail");
+    let elapsed = started.elapsed();
+    assert!(
+        matches!(err, CaduceusError::Cancelled),
+        "expected Cancelled, got {err:?}"
+    );
+    assert!(
+        elapsed < Duration::from_secs(5),
+        "cancellation interrupts the floored sleep (elapsed {elapsed:?})"
+    );
+}
+
 #[tokio::test]
 async fn schema_shaped_400_downgrades_strict_to_non_strict() {
     let server = MockServer::start().await;

@@ -135,6 +135,14 @@ pub const DEFAULT_MAX_RETRIES: usize = 5;
 /// as a floor, every delay capped at [`MAX_RETRY_DELAY`].
 pub const DEFAULT_BASE_DELAY: Duration = Duration::from_secs(1);
 const MAX_RETRY_DELAY: Duration = Duration::from_secs(60);
+/// Cumulative ceiling on backoff sleep across one `complete()`
+/// call. The per-delay cap alone would let five server-directed
+/// 60s `Retry-After` floors sum to 300s of sleeps on top of
+/// attempt time; once the next delay would exceed this budget
+/// the retry loop stops and surfaces exhaustion exactly like a
+/// spent retry count. Attempt durations remain bounded by the
+/// per-request timeout, and the engine deadline bounds the run.
+const MAX_RETRY_SLEEP_BUDGET: Duration = Duration::from_secs(120);
 const RETRYABLE_STATUSES: [u16; 5] = [429, 500, 502, 503, 504];
 
 /// Replace every occurrence of the resolved secret value (when at
@@ -198,6 +206,7 @@ pub struct ReqwestChatClient {
     http: reqwest::Client,
     max_retries: usize,
     base_delay: Duration,
+    retry_sleep_budget: Duration,
     /// Per-model ladder level: 0 strict, 1 non-strict, 2
     /// json_object, 3 text.
     ladder: Mutex<HashMap<String, u8>>,
@@ -227,6 +236,7 @@ impl std::fmt::Debug for ReqwestChatClient {
             .field("api_key", &self.api_key.as_ref().map(|_| "<redacted>"))
             .field("max_retries", &self.max_retries)
             .field("base_delay", &self.base_delay)
+            .field("retry_sleep_budget", &self.retry_sleep_budget)
             .finish()
     }
 }
@@ -316,6 +326,7 @@ impl ReqwestChatClient {
             http,
             max_retries: DEFAULT_MAX_RETRIES,
             base_delay: DEFAULT_BASE_DELAY,
+            retry_sleep_budget: MAX_RETRY_SLEEP_BUDGET,
             ladder: Mutex::new(HashMap::new()),
             sends: AtomicU64::new(0),
             jitter_state: AtomicU64::new(
@@ -337,6 +348,12 @@ impl ReqwestChatClient {
     /// Test seam: override the first backoff delay.
     pub fn with_base_delay(mut self, base_delay: Duration) -> Self {
         self.base_delay = base_delay;
+        self
+    }
+
+    /// Test seam: override the cumulative retry-sleep budget.
+    pub fn with_retry_sleep_budget(mut self, budget: Duration) -> Self {
+        self.retry_sleep_budget = budget;
         self
     }
 
@@ -766,6 +783,7 @@ impl ReqwestChatClient {
         let requested_format = request.response_format.clone();
         let mut retries_left = self.max_retries;
         let mut retry_index = 0usize;
+        let mut slept = Duration::ZERO;
         loop {
             if let Some(token) = &cancel {
                 if token.is_cancelled() {
@@ -794,13 +812,18 @@ impl ReqwestChatClient {
                     status,
                     retry_after,
                 }) => {
-                    if retries_left == 0 {
-                        // Status 0 here means transport exhaustion
-                        // (timeout/connect), which is infrastructure,
-                        // not the terminal not-configured shape the
-                        // same sentinel means at construction (M1):
-                        // surface it as 503 so classification keeps
-                        // gateway outages retryable.
+                    let delay = self.backoff(retry_index, retry_after);
+                    // Exhausted when the retry count is spent OR
+                    // the next sleep would exceed the cumulative
+                    // sleep budget (per-delay caps alone would let
+                    // server-directed 60s floors sum unboundedly).
+                    // Status 0 here means transport exhaustion
+                    // (timeout/connect), which is infrastructure,
+                    // not the terminal not-configured shape the
+                    // same sentinel means at construction (M1):
+                    // surface it as 503 so classification keeps
+                    // gateway outages retryable.
+                    if retries_left == 0 || slept + delay > self.retry_sleep_budget {
                         let status = if status == 0 { 503 } else { status };
                         return Err(CaduceusError::LlmApi {
                             status,
@@ -808,8 +831,8 @@ impl ReqwestChatClient {
                         });
                     }
                     retries_left -= 1;
-                    let delay = self.backoff(retry_index, retry_after);
                     retry_index += 1;
+                    slept += delay;
                     Self::sleep_or_cancelled(delay, &cancel).await?;
                 }
                 Err(SendOutcome::Terminal(err)) => return Err(err),
