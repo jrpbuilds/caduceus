@@ -398,6 +398,7 @@ can report):
 | LiteLLM proxy (standard OpenAI-wire shape) | same standard shape as the underlying route; `response_cost` is charged telemetry only | key the entry by the proxy **alias** with the underlying model's standard rates |
 | DeepSeek direct (OpenAI-compat base `https://api.deepseek.com`) | input split miss/cache-read via `prompt_tokens_details.cached_tokens` (duplicated top-level as `prompt_cache_hit_tokens`/`prompt_cache_miss_tokens`), output incl. `reasoning_tokens` when present; no cache-write leg (implicit caching), no cost field — judged **Estimated** (exact quantities) at the declared card | `input` (cache-miss), `output`, `cache_read` (cache-hit) while ceiling set; key by the exact configured model id (`deepseek-flash`, `deepseek-v4-pro`) |
 | Z.ai direct (GLM, base `https://api.z.ai/api/paas/v4`) | trio plus optional `prompt_tokens_details.cached_tokens` (implicit context reuse); no reasoning count (thinking rides content), no cache-write leg, no cost field — judged **Estimated**; with cached detail present quantities are exact, without it the prompt prices at the input rate (superset estimate) | `input`, `output`, `cache_read` (cached input) while ceiling set, declared even though reporting is intermittent; key by the exact configured model id (`glm-5.4`, `glm-5.3-flash`) |
+| Mistral direct (La Plateforme OpenAI-compat base `https://api.mistral.ai/openai/v1`, public preview) | trio plus `prompt_tokens_details.cached_tokens` when the compat base returns native detail (prompt incl. cached, 64-token blocks); `audio_tokens`/`service_tier` ignored; no reasoning count, no cache-write leg — judged **Estimated** (exact when detail present, input-rate superset on the compat bare-trio shape) | `input`, `output`, `cache_read` while ceiling set (10%-of-input standard where the model row shows no cached price); key by the exact configured model id (`mistral-large-latest`, …) and declare the card for your configured endpoint variant (Standard/Batch/Priority, regional) |
 
 LiteLLM routing example — point Caduceus at the proxy and key rates by alias:
 
@@ -499,6 +500,34 @@ auto_review:
       output: "4.40"
 ```
 
+Mistral direct example — same env-only LLM surface (see the DeepSeek
+example above), pinned to the OpenAI-compatible preview base. The
+response `service_tier` is ignored for judging: declare the standard card
+for the endpoint variant you configured (Standard, Batch, Priority, or a
+regional endpoint) under your configured model id. Because the compat
+base is a public preview, re-capture the usage fixtures if Mistral
+changes its shape:
+
+```bash
+CADUCEUS_LLM_BASE_URL=https://api.mistral.ai/openai/v1
+CADUCEUS_LLM_MODEL=mistral-large-latest
+CADUCEUS_LLM_MODEL_VERIFIER=mistral-large-latest
+CADUCEUS_LLM_API_KEY=...  # your Mistral API key
+```
+
+```yaml
+# config fragment (see the config docs for the mandatory
+# executor_mode/sandbox blocks that accompany auto_review):
+auto_review:
+  enabled: true
+  usd_ceiling: 2.50
+  usd_rates:
+    mistral-large-latest:   # re-verify against La Plateforme before relying on these
+      input: "0.50"
+      cache_read: "0.05"    # 10%-of-input cached standard
+      output: "1.50"
+```
+
 Maintainer-verified standard rate entries (list prices, undiscounted; refresh
 on provider price changes and re-verify before editing):
 
@@ -510,6 +539,7 @@ on provider price changes and re-verify before editing):
 | `deepseek-v4-pro` (DeepSeek direct, off-peak standard) | `0.66` | `0.022` | — (implicit caching) | `1.98` | DeepSeek published pricing (api-docs.deepseek.com), fetched 2026-12-18; peak = 2×, judged at base card |
 | `glm-5.4` (Z.ai direct) | `1.40` | `0.26` | — (implicit reuse; storage excluded) | `4.40` | Z.ai published pricing (docs.z.ai), fetched 2026-12-18 |
 | `glm-5.3-flash` (Z.ai direct) | `0.15` | `0.03` | — (implicit reuse; storage excluded) | `0.50` | Z.ai published pricing (docs.z.ai), fetched 2026-12-18 |
+| `mistral-large-latest` (Mistral direct, Standard variant) | `0.50` | `0.05` (10%-of-input cached standard) | — (implicit prefix caching) | `1.50` | Mistral docs pricing FAQ worked example ($0.5 in / $1.5 out; cached input up to 90% off), fetched 2026-12-18 — re-verify per-model/variant card on La Plateforme before relying |
 
 ### The `autoreview` label
 

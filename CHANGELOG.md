@@ -40,6 +40,16 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/).
   excluded from the judged card. Docs, wiremock fixtures, and this entry
   only; no `src/` change. Fixtures are synthetic shapes from Z.ai's
   documented schema pending live capture with a maintainer key.
+- **Mistral (La Plateforme) USD provider row (Tier-2).** The
+  OpenAI-compatible preview base `https://api.mistral.ai/openai/v1` is now
+  a documented Tier-2 row: cached-token detail when the compat base
+  returns it (prompt-inclusive subset), no reasoning count or cache-write
+  leg — responses judge Estimated (exact with detail, input-rate
+  superset on the bare-trio shape); `service_tier` is ignored and each
+  configured endpoint variant declares its own standard card. Docs,
+  wiremock fixtures, and this entry only; no `src/` change. Fixtures are
+  synthetic shapes from Mistral's documented schema pending live capture
+  on the compat base (preview drift = re-capture duty).
 - **LLM-provider circuit gate for review claims (#615, slice 1).**
   The review dispatch now checks an LLM-scoped circuit row keyed
   by the normalised `llm.base_url` origin alongside the legacy
