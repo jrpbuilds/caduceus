@@ -667,9 +667,15 @@ async fn xai_cache_hit_subset_shape_derives_legs_and_judges_estimated() {
         "completion_tokens": 50,
         "total_tokens": 1050,
         "prompt_tokens_details": {"cached_tokens": 200},
-        "completion_tokens_details": {"reasoning_tokens": 10}
+        "completion_tokens_details": {"reasoning_tokens": 10},
+        "cost_in_usd_ticks": 11650000
     }))
     .await;
+    assert_eq!(
+        usage.reported_charged_micro_usd, None,
+        "cost_in_usd_ticks is never read as a cost witness"
+    );
+    assert_eq!(usage.upstream_micro_usd, None);
     assert_eq!(usage.input_uncached, Some(800));
     assert_eq!(usage.cache_read, Some(200));
     assert_eq!(usage.cache_write, None);
