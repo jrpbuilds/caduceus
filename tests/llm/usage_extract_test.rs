@@ -740,7 +740,9 @@ async fn openai_full_details_derive_complete_legs_and_judge_computed() {
     // Richest Tier-2 shape: every leg reported incl. cache
     // writes (TTL sub-detail rides along and is ignored —
     // one blended declared cache_write rate judges) and
-    // predicted-output extras inside completion.
+    // predicted-output extras inside completion. Unknown
+    // usage fields such as service_tier are ignored: the
+    // judged figure below is the no-service_tier figure.
     let usage = usage_of(json!({
         "prompt_tokens": 1000,
         "completion_tokens": 50,
@@ -754,7 +756,8 @@ async fn openai_full_details_derive_complete_legs_and_judge_computed() {
             "reasoning_tokens": 10,
             "accepted_prediction_tokens": 4,
             "rejected_prediction_tokens": 1
-        }
+        },
+        "service_tier": "flex"
     }))
     .await;
     assert_eq!(usage.input_uncached, Some(700), "prompt minus cache legs");
