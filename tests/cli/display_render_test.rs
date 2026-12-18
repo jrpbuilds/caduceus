@@ -156,6 +156,8 @@ fn sample_report() -> StatusReport {
             generated_at: Utc::now(),
             informational: true,
             failed_checks: Vec::new(),
+            disk_classes: Vec::new(),
+            processor_log_degraded: false,
         }),
     }
 }

@@ -39,12 +39,6 @@ pub struct SweepOutcome {
 }
 
 impl SweepOutcome {
-    fn absorb(&mut self, other: SweepOutcome) {
-        self.pruned_files += other.pruned_files;
-        self.pruned_bytes += other.pruned_bytes;
-        self.ceiling_unmet_bytes += other.ceiling_unmet_bytes;
-    }
-
     /// True when nothing was pruned and no ceiling is unmet.
     pub fn is_blank(&self) -> bool {
         self.pruned_files == 0 && self.ceiling_unmet_bytes == 0

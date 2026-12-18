@@ -443,7 +443,7 @@ fn attic_sweep_removes_expired_archives_only() {
         .unwrap()
         .block_on(caduceus::worktree::sweep(&cfg))
         .expect("sweep");
-    assert_eq!(removed, 1);
+    assert_eq!(removed.pruned_files, 1);
     assert!(!old.exists());
     assert!(fresh.exists());
 }

@@ -126,8 +126,7 @@ pub async fn sweep(cfg: &Config) -> CaduceusResult<crate::state::retention::Swee
         else {
             continue;
         };
-        let mtime =
-            DateTime::<Utc>::from_timestamp(modified.as_secs() as i64, 0).unwrap_or_else(|| now);
+        let mtime = DateTime::<Utc>::from_timestamp(modified.as_secs() as i64, 0).unwrap_or(now);
         archives.push(Archive {
             path: entry.path(),
             mtime,
