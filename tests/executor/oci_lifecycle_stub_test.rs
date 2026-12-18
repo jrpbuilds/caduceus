@@ -265,7 +265,10 @@ async fn container_id_is_persisted_before_start_failure() {
 /// - `STUB_WAIT_SLEEP`: seconds `wait` sleeps before printing `0`
 ///   (lets the test cancel mid-wait);
 /// - `STUB_LOG_BYTES`: byte count `logs` emits (over-feeds the
-///   diagnostic capture when large).
+///   diagnostic capture when large);
+/// - `STUB_LOGS_HANG`: seconds `logs` sleeps (emitting nothing)
+///   before falling through (hangs the diagnostics capture so
+///   the lifecycle's capture bound can be pinned).
 const STUB_SCRIPT: &str = r#"#!/bin/sh
 DIR="$(dirname "$0")"
 case "$1" in
@@ -281,6 +284,7 @@ case "$1" in
   inspect)
     if [ -n "$STUB_INSPECT_PRESENT" ]; then echo "container still present"; else echo "container not found" >&2; exit 1; fi ;;
   logs)
+    if [ -n "$STUB_LOGS_HANG" ]; then sleep "$STUB_LOGS_HANG"; fi
     if [ -n "$STUB_LOG_BYTES" ]; then
       head -c "$STUB_LOG_BYTES" /dev/zero | tr '\0' 'x'
     else
@@ -328,6 +332,7 @@ impl Drop for StubEngine {
         }
         std::env::remove_var("STUB_WAIT_SLEEP");
         std::env::remove_var("STUB_LOG_BYTES");
+        std::env::remove_var("STUB_LOGS_HANG");
         std::env::remove_var("STUB_STOP_FAIL");
         std::env::remove_var("STUB_START_FAIL");
         std::env::remove_var("STUB_KILL_FAIL");
@@ -869,6 +874,49 @@ async fn diagnostic_capture_is_bounded_with_truncation_marker() {
     assert!(
         body.contains("...<truncated"),
         "over-fed capture must carry the truncation marker"
+    );
+}
+
+/// #587 · A hung engine `logs` subprocess must not hang the
+/// lifecycle: diagnostics capture is bounded by
+/// `kill_timeout`, so the post-timeout path still completes
+/// (timed-out outcome, partial diagnostic log kept) instead
+/// of draining forever.
+#[tokio::test]
+#[serial]
+async fn diagnostics_capture_hang_is_bounded_by_kill_timeout() {
+    let mut cfg = Config::test_defaults(Path::new("/tmp"));
+    cfg.worker_timeout_seconds = 1;
+    if let Some(sandbox) = cfg.sandbox.as_mut() {
+        sandbox.kill_timeout_seconds = 1;
+        sandbox.stop_timeout_seconds = 1;
+    }
+    let _stub = StubEngine::new();
+    std::env::set_var("STUB_WAIT_SLEEP", "30");
+    std::env::set_var("STUB_LOGS_HANG", "30");
+    let state = Arc::new(FakeOciRunState::new());
+    let spec = test_spec("stub-capture-hang-bound");
+
+    let started = std::time::Instant::now();
+    let outcome = run_lifecycle(
+        &cfg,
+        &spec,
+        state,
+        CancellationToken::new(),
+        CancellationToken::new(),
+    )
+    .await
+    .expect("lifecycle ends despite hung logs capture");
+    let elapsed = started.elapsed();
+
+    assert!(outcome.timed_out, "worker timeout must fire: {outcome:?}");
+    assert!(
+        elapsed < Duration::from_secs(20),
+        "post-timeout path must stay bounded (capture <= kill_timeout), elapsed={elapsed:?}"
+    );
+    assert!(
+        engine_log_path(&cfg, &spec.run_id).exists(),
+        "partial diagnostic log must be kept"
     );
 }
 
