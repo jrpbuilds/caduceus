@@ -201,9 +201,8 @@ fn log_max_bytes_at_floor_is_accepted() {
 
 #[test]
 fn log_max_bytes_zero_still_disables_rotation() {
-    let yaml = "\
-        log_max_bytes: 0
-        worker_command: [\"python3\", \"/path/to/bridge.py\"]
+    let yaml = "log_max_bytes: 0\n\
+        worker_command: [\"python3\", \"/path/to/bridge.py\"]\n\
         reduced_containment_acknowledged: true\n";
     let raw: RawConfig = serde_yaml::from_str(yaml).expect("yaml parses");
     let root = tempdir("log-max-zero");
