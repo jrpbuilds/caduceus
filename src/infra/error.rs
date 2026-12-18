@@ -40,6 +40,14 @@ pub enum CaduceusError {
     #[error("caduceus configuration error: {0}")]
     Config(String),
 
+    /// A Hermes-shaped config file without a `caduceus:` section.
+    /// Typed signal replacing the former substring-matched
+    /// `Config` messages: the load walks match on this variant to
+    /// fall through to the standalone candidate. Display keeps
+    /// the `caduceus configuration error: ` prefix byte-identically.
+    #[error("caduceus configuration error: Hermes config at {path} has no 'caduceus:' section")]
+    ConfigMissingSection { path: String },
+
     #[error(transparent)]
     Io(#[from] std::io::Error),
 
@@ -513,6 +521,9 @@ impl fmt::Debug for CaduceusError {
         // a resolved token.
         let rendered = match self {
             CaduceusError::Config(s) => format!("Config({})", scrub(s)),
+            CaduceusError::ConfigMissingSection { path } => {
+                format!("ConfigMissingSection {{ path: {} }}", scrub(path))
+            }
             CaduceusError::Io(err) => format!("Io({})", scrub(&err.to_string())),
             CaduceusError::Json(err) => format!("Json({})", scrub(&err.to_string())),
             CaduceusError::Yaml(err) => format!("Yaml({})", scrub(&err.to_string())),

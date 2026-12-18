@@ -379,6 +379,7 @@ fn summary_provenance(
 fn lane_failure_class(error: &CaduceusError) -> &'static str {
     match error {
         CaduceusError::Config(_) => "terminal",
+        CaduceusError::ConfigMissingSection { .. } => "terminal",
         CaduceusError::Http(_) => "infrastructure",
         CaduceusError::LlmApi { status, .. } => {
             if *status == 0 || *status == 401 {

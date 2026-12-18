@@ -4,6 +4,7 @@
 //! ``CADUCEUS_DRY_RUN`` variable (serialised under ``ENV_LOCK``).
 
 use caduceus::config::Config;
+use caduceus::error::CaduceusError;
 #[path = "../fixtures/mod.rs"]
 mod fixtures;
 
@@ -243,6 +244,43 @@ fn hermes_without_caduceus_section_and_no_standalone_reports_missing_section() {
         msg.contains("missing 'caduceus:' section") || msg.contains("has no 'caduceus:' section"),
         "got: {msg}"
     );
+}
+
+#[test]
+fn read_config_section_missing_section_is_typed_signal() {
+    let root = tempdir("read-config-section-missing");
+    let path = root.join("home").join("config.yaml");
+    write(&path, "model:\n  default: hermes-only\n");
+    let err = caduceus::config::load::read_config_section(&path)
+        .expect_err("hermes-style root without caduceus section must error");
+    // Typed signal (CAD-57 S3), not the stringly Config arm the
+    // walks used to substring-match.
+    assert!(
+        matches!(err, CaduceusError::ConfigMissingSection { .. }),
+        "missing-section must be the typed variant: {err:?}"
+    );
+    // Rendered byte-identically to the pre-typed Config string,
+    // prefix included.
+    assert_eq!(
+        err.to_string(),
+        format!(
+            "caduceus configuration error: Hermes config at {} has no 'caduceus:' section",
+            path.display()
+        )
+    );
+}
+
+#[test]
+fn read_config_section_hermes_shaped_extracts_section() {
+    let root = tempdir("read-config-section-hermes");
+    let path = root.join("config.yaml");
+    write(
+        &path,
+        "caduceus:\n  worker_command: [\"python3\", \"/x.py\"]\n",
+    );
+    let section = caduceus::config::load::read_config_section(&path)
+        .expect("hermes-shaped file yields its caduceus section");
+    assert_eq!(section["worker_command"][1], "/x.py");
 }
 
 // CADUCEUS_DRY_RUN truth table
