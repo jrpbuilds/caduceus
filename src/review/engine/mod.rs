@@ -170,6 +170,13 @@ pub const NO_FINDER_LANE_RAN_DEADLINE_LITERAL: &str =
 pub const NO_FINDER_LANE_RAN_TOKEN_CEILING_LITERAL: &str =
     "no finder lane ran: token ceiling reached before any lane launched";
 
+/// Interim verifier minimum reserve (J1, CAD-118): tokens the
+/// pooled pre-gate cap always leaves for the verifier stage.
+/// Mirrors `loop::VERIFIER_MINIMUM_TOKENS` in #635 (same value;
+/// dedupe when both land). Generous interim sizing — revisit
+/// at the v6 census refresh, not from today's thin data.
+pub const VERIFIER_MINIMUM_TOKENS: u64 = 100_000;
+
 async fn wait_cancelled(token: &Option<CancellationToken>) {
     match token {
         Some(token) => token.cancelled().await,
@@ -531,28 +538,43 @@ pub async fn run_engine<C: ChatClient>(
 
     // Stage entry (DV-6), single site immediately after
     // dedupe: entered iff the run deadline has not expired
-    // and the finder-only countable spend has not already
-    // reached the token ceiling (L3, J1(b) per-stage
-    // counters: L3 reads the finder countable sum via the
-    // one `countable_tokens`). Past the ceiling the gate
+    // and the pooled finder-only countable spend has not
+    // reached the pooled pre-gate cap below (L3 quantity via
+    // the one `countable_tokens`). Past the cap the gate
     // stays off — zero verifier sends, findings publish
     // GateOff/provisional — and the L5 sum below includes
-    // the same finder spend, so synth short-circuits F6.
+    // the same finder spend against its pooled cap.
     let finder_only_tokens: u64 = outcome
         .usage_responses
         .iter()
         .filter_map(|u| u.as_ref())
         .map(r#loop::countable_tokens)
         .fold(0u64, u64::saturating_add);
-    let tier_ceiling_pre_gate = inputs.budgets.max_tokens > 0
-        && finder_only_tokens >= inputs.budgets.max_tokens
-        && finder_only_tokens > 0;
-    // D6 review ceiling: same finder-only sum against the
-    // per-review bound; either ceiling keeps the gate off.
-    let review_ceiling_pre_gate = review_token_ceiling > 0
-        && finder_only_tokens >= review_token_ceiling
-        && finder_only_tokens > 0;
-    let ceiling_pre_gate = tier_ceiling_pre_gate || review_ceiling_pre_gate;
+    // Pooled pre-gate cap (J1/CAD-118 shape): the finder-only
+    // sum is POOLED across lanes, so it is compared against
+    // the pooled cap `min(ceiling − V, wall × N)` — never a
+    // single lane's wall (#636: three clean lanes pooling
+    // 1.42M starved the verifier against the 1.3M B0 lane
+    // wall). V is the verifier minimum reserve; the review
+    // ceiling remains the hard outer bound at the verifier
+    // and synth caps. A zero ceiling defers to the pooled
+    // wall; both zero disables the gate-off (uncapped).
+    let pooled_finder_cap = match (review_token_ceiling, inputs.budgets.max_tokens) {
+        (0, 0) => None,
+        (0, wall) => Some(wall.saturating_mul(lanes::LANES.len() as u64)),
+        (ceiling, 0) => Some(ceiling.saturating_sub(VERIFIER_MINIMUM_TOKENS)),
+        (ceiling, wall) => Some(
+            ceiling
+                .saturating_sub(VERIFIER_MINIMUM_TOKENS)
+                .min(wall.saturating_mul(lanes::LANES.len() as u64)),
+        ),
+    };
+    // `None` = uncapped (both bounds zero); `Some(0)` = the
+    // ceiling is already consumed by the verifier reserve, so
+    // any positive finder spend gates off. Zero finder spend
+    // (blind gateway) always enters — fail-open.
+    let ceiling_pre_gate =
+        pooled_finder_cap.is_some_and(|cap| finder_only_tokens > 0 && finder_only_tokens >= cap);
     let gate_entered = !ceiling_pre_gate
         && !inputs
             .budgets
@@ -708,15 +730,20 @@ pub async fn run_engine<C: ChatClient>(
         .filter_map(|u| u.as_ref())
         .map(r#loop::countable_tokens)
         .fold(0u64, u64::saturating_add);
-    let tier_ceiling_fired = inputs.budgets.max_tokens > 0
-        && pre_synth_tokens >= inputs.budgets.max_tokens
-        && pre_synth_tokens > 0;
-    // D6 review ceiling at the pre-synth launch point: same
-    // finder+verifier sum against the per-review bound.
-    let review_ceiling_fired = review_token_ceiling > 0
-        && pre_synth_tokens >= review_token_ceiling
-        && pre_synth_tokens > 0;
-    let ceiling_fired = tier_ceiling_fired || review_ceiling_fired;
+    // Pooled pre-synth cap: finder (≤ wall × N) plus verifier
+    // (≤ wall) legitimately reach wall × (N+1) pooled; the
+    // review ceiling bounds the total when tighter. A zero
+    // wall defers to the ceiling; both zero never fires.
+    let pooled_total_cap = match (inputs.budgets.max_tokens, review_token_ceiling) {
+        (0, 0) => 0,
+        (0, ceiling) => ceiling,
+        (wall, 0) => wall.saturating_mul(lanes::LANES.len() as u64 + 1),
+        (wall, ceiling) => wall
+            .saturating_mul(lanes::LANES.len() as u64 + 1)
+            .min(ceiling),
+    };
+    let ceiling_fired =
+        pooled_total_cap > 0 && pre_synth_tokens >= pooled_total_cap && pre_synth_tokens > 0;
     let synth_deadline_expired = inputs
         .budgets
         .deadline
@@ -745,14 +772,9 @@ pub async fn run_engine<C: ChatClient>(
         }
     };
     let ceiling_line = ceiling_fired.then(|| {
-        // Name the binding cap: the tighter of tier wall and
-        // review ceiling (a zero wall is unlimited, never binding).
-        let cap = match (inputs.budgets.max_tokens, review_token_ceiling) {
-            (0, review) => review,
-            (tier, 0) => tier,
-            (tier, review) => tier.min(review),
-        };
-        format!("Token ceiling reached ({pre_synth_tokens} reported tokens; cap {cap}).")
+        format!(
+            "Token ceiling reached ({pre_synth_tokens} reported tokens; cap {pooled_total_cap})."
+        )
     });
 
     // Usage stage-join: finder responses plus every verifier
