@@ -95,6 +95,15 @@ fn usage_response(body: &str, model: &str, total: u64) -> ChatResponse {
         prompt_tokens: Some(total),
         completion_tokens: Some(0),
         total_tokens: Some(total),
+        input_uncached: None,
+        cache_read: None,
+        cache_write: None,
+        output_visible: None,
+        reasoning: None,
+        reported_charged_micro_usd: None,
+        upstream_micro_usd: None,
+        is_byok: None,
+        legs_complete: false,
     });
     response
 }
@@ -1153,6 +1162,15 @@ async fn synth_usage_joins_all_stages_totals() {
         prompt_tokens: Some(25),
         completion_tokens: Some(0),
         total_tokens: Some(25),
+        input_uncached: None,
+        cache_read: None,
+        cache_write: None,
+        output_visible: None,
+        reasoning: None,
+        reported_charged_micro_usd: None,
+        upstream_micro_usd: None,
+        is_byok: None,
+        legs_complete: false,
     });
     let client = StageClient::with_verifier(
         vec![usage_response(FINDING_JSON, "fake-model", 100)],

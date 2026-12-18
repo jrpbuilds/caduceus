@@ -592,6 +592,38 @@ pub struct TokenUsage {
     pub prompt_tokens: Option<u64>,
     pub completion_tokens: Option<u64>,
     pub total_tokens: Option<u64>,
+    /// Canonical disjoint legs (CAD-119), derived at the wire
+    /// boundary (`extract_usage`) under the OpenAI-wire subset
+    /// convention with totals reconciliation. `None` = the
+    /// provider did not report the leg — unknown, never assumed
+    /// 0. Serde defaults keep pre-USD captures readable.
+    #[serde(default)]
+    pub input_uncached: Option<u64>,
+    #[serde(default)]
+    pub cache_read: Option<u64>,
+    #[serde(default)]
+    pub cache_write: Option<u64>,
+    #[serde(default)]
+    pub output_visible: Option<u64>,
+    #[serde(default)]
+    pub reasoning: Option<u64>,
+    /// Charged cost as reported by the gateway (post-discount /
+    /// credit semantics vary by provider) in integer micro-USD:
+    /// telemetry and divergence signal only — never the judging
+    /// basis under the fairness rule.
+    #[serde(default)]
+    pub reported_charged_micro_usd: Option<u64>,
+    /// Upstream-undiscounted inference cost where the gateway
+    /// exposes it (OpenRouter/Experiential `cost_details`), in
+    /// integer micro-USD: the rung-1 judging basis.
+    #[serde(default)]
+    pub upstream_micro_usd: Option<u64>,
+    #[serde(default)]
+    pub is_byok: Option<bool>,
+    /// True when every canonical leg was reported and the
+    /// derivation reconciles against `total_tokens`.
+    #[serde(default)]
+    pub legs_complete: bool,
 }
 
 /// Run provenance: engine/models that ran, provider-reported

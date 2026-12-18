@@ -2010,6 +2010,15 @@ async fn loop_stats_token_break_taps_final_completion() {
         prompt_tokens: Some(10),
         completion_tokens: Some(42),
         total_tokens: Some(52),
+        input_uncached: None,
+        cache_read: None,
+        cache_write: None,
+        output_visible: None,
+        reasoning: None,
+        reported_charged_micro_usd: None,
+        upstream_micro_usd: None,
+        is_byok: None,
+        legs_complete: false,
     });
     let client = FakeClient::laned(
         vec![
@@ -2682,6 +2691,15 @@ fn tool_response_with_usage(
         prompt_tokens: Some(total_tokens),
         completion_tokens: Some(0),
         total_tokens: Some(total_tokens),
+        input_uncached: None,
+        cache_read: None,
+        cache_write: None,
+        output_visible: None,
+        reasoning: None,
+        reported_charged_micro_usd: None,
+        upstream_micro_usd: None,
+        is_byok: None,
+        legs_complete: false,
     });
     response
 }

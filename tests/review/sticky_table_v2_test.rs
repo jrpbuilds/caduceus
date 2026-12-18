@@ -26,6 +26,15 @@ fn meta() -> RunMetaV3 {
             prompt_tokens: Some(100),
             completion_tokens: Some(50),
             total_tokens: Some(150),
+            input_uncached: None,
+            cache_read: None,
+            cache_write: None,
+            output_visible: None,
+            reasoning: None,
+            reported_charged_micro_usd: None,
+            upstream_micro_usd: None,
+            is_byok: None,
+            legs_complete: false,
         }),
         tool_calls: 3,
         started_at: None,
@@ -470,6 +479,15 @@ fn t15_footer_token_forms_follow_wa1_display_rule() {
         prompt_tokens: Some(100),
         completion_tokens: Some(50),
         total_tokens: None,
+        input_uncached: None,
+        cache_read: None,
+        cache_write: None,
+        output_visible: None,
+        reasoning: None,
+        reported_charged_micro_usd: None,
+        upstream_micro_usd: None,
+        is_byok: None,
+        legs_complete: false,
     });
     m.usage_calls_total = 10;
     m.usage_prompt_n = 10;
@@ -624,6 +642,15 @@ fn grouped_figures_render_in_footer() {
             prompt_tokens: None,
             completion_tokens: None,
             total_tokens: Some(total),
+            input_uncached: None,
+            cache_read: None,
+            cache_write: None,
+            output_visible: None,
+            reasoning: None,
+            reported_charged_micro_usd: None,
+            upstream_micro_usd: None,
+            is_byok: None,
+            legs_complete: false,
         });
         m.tool_calls = 1234;
         let a = render_sticky_comment_v3(&input(&rev, Some(&m)));
@@ -650,6 +677,15 @@ fn token_summary_groups_partial_and_split_forms() {
         prompt_tokens: Some(100),
         completion_tokens: Some(50),
         total_tokens: Some(1_234_567),
+        input_uncached: None,
+        cache_read: None,
+        cache_write: None,
+        output_visible: None,
+        reasoning: None,
+        reported_charged_micro_usd: None,
+        upstream_micro_usd: None,
+        is_byok: None,
+        legs_complete: false,
     });
     let a = render_sticky_comment_v3(&input(&rev, Some(&m)));
     assert!(
@@ -661,6 +697,15 @@ fn token_summary_groups_partial_and_split_forms() {
         prompt_tokens: Some(123_456),
         completion_tokens: Some(50),
         total_tokens: None,
+        input_uncached: None,
+        cache_read: None,
+        cache_write: None,
+        output_visible: None,
+        reasoning: None,
+        reported_charged_micro_usd: None,
+        upstream_micro_usd: None,
+        is_byok: None,
+        legs_complete: false,
     });
     let a = render_sticky_comment_v3(&input(&rev, Some(&m)));
     assert!(
