@@ -68,7 +68,8 @@ pub struct VerifierInputs<'a> {
     pub token_cap: u64,
     /// Countable tokens already spent by earlier clusters in
     /// this stage run (L4): `verify_clusters` sets it on a
-    /// cloned copy per cluster; direct `verify_cluster`
+    /// cloned copy per cluster, and seeds its accumulator
+    /// from the incoming value; direct `verify_cluster`
     /// callers leave it 0. The repair-send guard sums it
     /// with the current cluster's usage.
     pub stage_before: u64,
@@ -532,7 +533,7 @@ pub async fn verify_clusters<C: ChatClient>(
     inputs: &VerifierInputs<'_>,
 ) -> CaduceusResult<Vec<VerifiedCluster>> {
     let mut out = Vec::with_capacity(reps.len());
-    let mut verifier_tokens: u64 = 0;
+    let mut verifier_tokens: u64 = inputs.stage_before;
     for rep in reps {
         if inputs.token_cap > 0 && verifier_tokens >= inputs.token_cap && verifier_tokens > 0 {
             out.push(budget_row());

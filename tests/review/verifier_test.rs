@@ -1622,6 +1622,44 @@ async fn l4_repair_guard_uses_stage_accumulation() {
     assert_eq!(client.captured().len(), 2, "initial sends only");
 }
 
+/// #584 pin · an incoming `stage_before` seeds the stage
+/// accumulator: 500 prior + a 600-token malformed first send
+/// crosses the 1000 cap, so no repair send fires.
+#[tokio::test]
+async fn l4_stage_before_seeds_stage_accumulation() {
+    let root = tempdir("verifier");
+    let h = harness(&root).await;
+    let prep = prep_for(&h).await;
+    let mut inputs = inputs(&h.cfg, None);
+    inputs.token_cap = 1000;
+    inputs.stage_before = 500;
+    fn usage600(body: &str) -> CaduceusResult<ChatResponse> {
+        let mut r = json_response(body).expect("scripted reply");
+        r.usage = Some(TokenUsage {
+            prompt_tokens: Some(600),
+            completion_tokens: Some(0),
+            total_tokens: Some(600),
+        });
+        Ok(r)
+    }
+    let client = FakeClient::new(vec![usage600(
+        r#"{"verdict":"confirmed","confidence":90,"rationale":"missing agrees"}"#,
+    )]);
+    let reps = vec![rep()];
+    let rows = verify_clusters(&client, "fake-model", &reps, &prep, &h.tools, &inputs)
+        .await
+        .expect("batch rows, not errors");
+    assert_eq!(rows.len(), 1, "the single cluster rowed");
+    assert_eq!(
+        rows[0].half,
+        VerifierHalf::Error(GateErrorClass::BudgetExhausted),
+        "repair suppressed at the seeded cap"
+    );
+    assert_eq!(rows[0].attempts, 1, "no repair attempt");
+    assert_eq!(rows[0].sends, 1, "no repair send");
+    assert_eq!(client.captured().len(), 1, "initial send only");
+}
+
 /// C21 · No-tools + effort regression on every send,
 /// initial and repair alike.
 #[tokio::test]
