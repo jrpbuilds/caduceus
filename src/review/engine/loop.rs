@@ -363,8 +363,12 @@ fn coverage_key(call: &ToolCall, args: Option<&Value>) -> String {
 /// newest result per coverage key stays verbatim up to
 /// `retain_keys` keys (`LoopBudgets::diet_retain_keys`,
 /// bucket-scaled 5/8/10/12) and `DIET_RETAIN_MAX_BYTES`
-/// retained bytes (newest result excepted from the byte
-/// bound); everything else diets to the 512B form. Every
+/// retained bytes (first kept result excepted from the byte
+/// bound); everything else diets to the 512B form. Per-key
+/// winners fill the budget in prep priority order (L2 S4:
+/// `priority_rank` of the key's principal path, recency as
+/// tie-break) so top-priority examined paths keep their
+/// verbatim slots over newer low-priority reads. Every
 /// message this pass (or an earlier one) truncated is
 /// recorded in `dieted_ids` by tool-call id: daemon-side
 /// state the no-progress detector uses to tell a genuine
@@ -375,6 +379,7 @@ fn diet_history(
     dieted_ids: &mut HashSet<String>,
     coverage_keys: &HashMap<String, String>,
     retain_keys: usize,
+    priority_rank: &HashMap<String, usize>,
 ) {
     let mut tool_msgs: Vec<(usize, String, usize)> = Vec::new();
     for (i, m) in messages.iter().enumerate() {
@@ -390,13 +395,31 @@ fn diet_history(
             }
         }
     }
-    let mut keep: HashSet<usize> = HashSet::new();
+    // Newest result per coverage key first (existing semantics),
+    // then order the per-key winners by priority rank of the
+    // key's principal path (unranked keys last), recency as the
+    // tie-break, and fill the retain budget in that order.
+    let mut winners: Vec<(usize, String, usize)> = Vec::new();
     let mut seen_keys: HashSet<String> = HashSet::new();
-    let mut retained_bytes: usize = 0;
     for (idx, key, len) in tool_msgs.iter().rev() {
-        if !seen_keys.insert(key.clone()) {
-            continue;
+        if seen_keys.insert(key.clone()) {
+            winners.push((*idx, key.clone(), *len));
         }
+    }
+    let rank_of = |key: &str| -> usize {
+        key.split_once(':')
+            .and_then(|(_, principal)| priority_rank.get(principal))
+            .copied()
+            .unwrap_or(usize::MAX)
+    };
+    winners.sort_by(|a, b| {
+        rank_of(&a.1)
+            .cmp(&rank_of(&b.1))
+            .then_with(|| b.0.cmp(&a.0))
+    });
+    let mut keep: HashSet<usize> = HashSet::new();
+    let mut retained_bytes: usize = 0;
+    for (idx, _key, len) in &winners {
         if keep.len() >= retain_keys {
             continue;
         }
@@ -736,6 +759,14 @@ pub(crate) async fn run_finder_loop<C: ChatClient>(
     );
     let changed_paths: HashSet<String> =
         prep.changed_files.iter().map(|f| f.path.clone()).collect();
+    // Prep order is the L2 priority order (S1): diet retention
+    // ranks coverage keys by their principal path's position.
+    let priority_rank: HashMap<String, usize> = prep
+        .changed_files
+        .iter()
+        .enumerate()
+        .map(|(rank, file)| (file.path.clone(), rank))
+        .collect();
     let mut usage_responses: Vec<Option<TokenUsage>> = Vec::new();
     let mut model_used = model.to_string();
     let mut executed_calls: u32 = 0;
@@ -824,6 +855,7 @@ pub(crate) async fn run_finder_loop<C: ChatClient>(
             &mut dieted_ids,
             &coverage_keys,
             budgets.diet_retain_keys,
+            &priority_rank,
         );
         taps.rounds_run += 1;
         let mut request = ChatRequest::new(model, messages.clone());

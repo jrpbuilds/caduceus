@@ -11,7 +11,7 @@ use caduceus::repo::mirror::BareMirror;
 use caduceus::review::engine::capture::{
     CaptureLaneLoopStats, CaptureLoopBreakReason, CaptureStallNudgeOutcome,
 };
-use caduceus::review::engine::prep::{build_prep, PrepBundle, PrepInputs};
+use caduceus::review::engine::prep::{build_prep, ChangedFile, PrepBundle, PrepInputs};
 use caduceus::review::engine::r#loop::LoopBudgets;
 use caduceus::review::engine::tools::RepoTools;
 use caduceus::review::engine::{run_engine, EngineInputs};
@@ -2884,6 +2884,77 @@ async fn diet_retention_keys_scale_with_bucket_b1() {
     assert!(
         big0.len() > 4096 && big0.contains("line 399 of big file 0"),
         "oldest distinct result must stay verbatim under B1 retention keys"
+    );
+}
+
+#[tokio::test]
+async fn diet_keeps_priority_paths_verbatim_over_newer_low_priority() {
+    // L2 S4: within the retain budget, prep priority order wins
+    // over recency. Reads run big5 (top priority) first through
+    // big0 (lowest priority) last; under B0 retention (5 keys)
+    // recency alone would diet big5 and keep big0 — priority
+    // retention must invert that.
+    let root = tempdir("loop-diet-priority");
+    let h = harness_with_medium_files(&root).await;
+    let mut prep = prep_for(&h).await;
+    // The fixture's own diff touches only main.rs (which the
+    // scripted finding cites); append the big files in priority
+    // order (big5 first) so diet ranks come from prep order.
+    prep.changed_files.extend((0..6).rev().map(|n| ChangedFile {
+        path: format!("src/big{n}.txt"),
+        orig_path: None,
+        status: 'M',
+        diff: "@@ -0,0 +1 @@\n+x\n".to_string(),
+        added_lines: Vec::new(),
+    }));
+    let queue: Vec<ChatResponse> = (0..6)
+        .map(|i| {
+            let n = 5 - i;
+            tool_response(
+                &format!("c{i}"),
+                "read_file",
+                &format!("{{\"path\":\"src/big{n}.txt\"}}"),
+            )
+        })
+        .chain(std::iter::once(json_response(FINDING_JSON)))
+        .collect();
+    let client = FakeClient::laned(queue, vec![], vec![], vec![verifier_confirmed()]);
+    let (result, _capture) = run_engine(
+        &client,
+        &prep,
+        &h.tools,
+        &inputs(&h.cfg, LoopBudgets::default()),
+    )
+    .await
+    .expect("priority diet lane completes");
+    let review = result.review.expect("review");
+    assert_eq!(review.findings.len(), 1, "finding survives the diet");
+
+    let lane_requests = correctness_lane_requests(&client);
+    let findings_round = lane_requests.last().expect("findings round");
+    let tool_texts: Vec<&str> = findings_round
+        .messages
+        .iter()
+        .filter(|m| matches!(m.role, caduceus::llm::types::Role::Tool))
+        .filter_map(|m| m.content.as_deref())
+        .collect();
+    let big5 = tool_texts
+        .iter()
+        .find(|c| c.contains("line 0 of big file 5"))
+        .expect("big5 result in history");
+    assert!(
+        big5.len() > 4096 && big5.contains("line 399 of big file 5"),
+        "top-priority oldest read must stay verbatim (len {})",
+        big5.len()
+    );
+    let big0 = tool_texts
+        .iter()
+        .find(|c| c.contains("line 0 of big file 0"))
+        .expect("big0 result in history");
+    assert!(
+        big0.len() < 1024 && big0.contains("bytes omitted"),
+        "lowest-priority newest read must diet (len {})",
+        big0.len()
     );
 }
 
