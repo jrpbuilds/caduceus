@@ -5,16 +5,19 @@
 //! window plus active state, claims, checkpoints, and corruption
 //! evidence. Also prunes finished-run artifacts (transcripts,
 //! archived results, dry-run previews, stale heartbeats) from
-//! `<state_dir>/runs/`, and terminal OCI run directories from
-//! `<state_dir>/oci-runs/`, with a freshness guard that mirrors
-//! the worktree-GC liveness rule so in-flight runs are never
-//! touched.
+//! `<state_dir>/runs/`, terminal OCI run directories from
+//! `<state_dir>/oci-runs/`, and fork-quarantine forensic
+//! removal markers. The `runs/` and `oci-runs/` legs carry a
+//! freshness guard that mirrors the worktree-GC liveness rule
+//! so in-flight runs are never touched; markers are
+//! write-once and age out on the cutoff alone.
 
 use std::fs;
 use std::path::Path;
 use std::time::SystemTime;
 
 use crate::infra::error::CaduceusResult;
+use crate::repo::fork_quarantine::{FORK_QUARANTINE_DIRNAME, REMOVED_DIRNAME};
 use crate::review::engine::capture::CAPTURE_DIR_NAME;
 use crate::state::oci_run::OciRunState;
 
@@ -322,6 +325,72 @@ pub fn prune_oci_run_dirs(
         }
 
         if fs::remove_dir_all(&path).is_ok() {
+            pruned += 1;
+        }
+    }
+
+    Ok(pruned)
+}
+
+/// Prune fork-quarantine forensic removal markers
+/// (`<state_dir>/fork-quarantine/.removed/<ts>-<leaf>.removed`)
+/// older than `retention_days`.
+///
+/// One marker is written per quarantine-clone removal, and the
+/// quarantine orphan sweep deliberately skips the `.removed/`
+/// directory — without this sweep the markers accumulate
+/// forever. Markers are write-once and never updated after
+/// the clone they record is gone, so (unlike run artifacts,
+/// which a live supervisor keeps refreshing) no freshness
+/// floor is needed: a marker younger than the window always
+/// survives on age alone.
+///
+/// Preserves: the quarantine clones themselves (owned by the
+/// quarantine orphan sweep), directories and symlinks, and
+/// any file not ending in `.removed` (operator drops).
+///
+/// Returns the number of pruned markers. `Ok(0)` when the
+/// `.removed/` directory is missing or the retention window
+/// reaches back past the epoch.
+pub fn prune_quarantine_markers(state_dir: &Path, retention_days: u64) -> CaduceusResult<u64> {
+    // Same huge-window rule as the sibling sweeps.
+    let Some(cutoff) = SystemTime::now().checked_sub(std::time::Duration::from_secs(
+        retention_days.saturating_mul(86400),
+    )) else {
+        return Ok(0);
+    };
+
+    let removed_dir = state_dir
+        .join(FORK_QUARANTINE_DIRNAME)
+        .join(REMOVED_DIRNAME);
+    let Ok(entries) = fs::read_dir(&removed_dir) else {
+        return Ok(0);
+    };
+
+    let mut pruned = 0u64;
+    for entry in entries.flatten() {
+        // `entry.file_type()` stats the link itself (no follow):
+        // symlinks and directories are never removed.
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if !file_type.is_file() {
+            continue;
+        }
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if !name.ends_with(".removed") {
+            continue;
+        }
+        let Ok(meta) = fs::metadata(&path) else {
+            continue;
+        };
+        let Ok(modified) = meta.modified() else {
+            continue;
+        };
+        if modified < cutoff && fs::remove_file(&path).is_ok() {
             pruned += 1;
         }
     }

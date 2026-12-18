@@ -50,8 +50,10 @@ use caduceus::github::Client;
 use caduceus::issue::IssueKey;
 use caduceus::orchestration::{classify_error, ActiveRunGuard, FailureClass};
 use caduceus::queue::Phase;
+use caduceus::state::checkpoints::{checkpoint_for_run, persist_checkpoint};
 use caduceus::state::meta::TickOutcome;
 use caduceus::state::queue::{FinalizationCheckpoint, FinalizationStage};
+use caduceus::state::store;
 use caduceus::{queue::TicketType, CaduceusError};
 use serde_json::json;
 
@@ -369,6 +371,142 @@ async fn merged_to_done_removes_label_once() {
         .clone();
     assert_eq!(entry.phase, Phase::Done);
     assert_eq!(gh.counts().delete, 1, "expected exactly one DELETE");
+}
+
+fn seed_checkpoint_rows(state_dir: &std::path::Path, run_id: &str) {
+    std::fs::create_dir_all(state_dir).expect("mkdir state dir");
+    let conn = store::open_in(state_dir).expect("open store");
+    persist_checkpoint(
+        &conn,
+        run_id,
+        FinalizationStage::Committed,
+        None,
+        None,
+        None,
+    )
+    .expect("persist committed");
+    persist_checkpoint(
+        &conn,
+        run_id,
+        FinalizationStage::AwaitingReview,
+        None,
+        None,
+        None,
+    )
+    .expect("persist awaiting review");
+    persist_checkpoint(
+        &conn,
+        "other-run",
+        FinalizationStage::Committed,
+        None,
+        None,
+        None,
+    )
+    .expect("persist other run");
+}
+
+fn fin_run_id(store: &Arc<caduceus::queue::StateStore>, key: &IssueKey) -> String {
+    store
+        .snapshot()
+        .expect("snapshot")
+        .entry(key)
+        .expect("entry")
+        .finalization
+        .as_ref()
+        .expect("finalization checkpoint")
+        .run_id
+        .clone()
+}
+
+#[tokio::test]
+async fn merged_to_done_deletes_run_checkpoints() {
+    let state_dir = tempdir("merged-deletes-checkpoints");
+    let (store, key) = seed_awaiting_review(&state_dir, 42).await;
+    let run_id = fin_run_id(&store, &key);
+    let mut cfg = cfg(&state_dir);
+    // Checkpoint rows live in the SQLite store at cfg.state_dir
+    // (test_defaults roots it at `<tmp>/state`), independent of
+    // the queue backend the test store opened.
+    seed_checkpoint_rows(&cfg.state_dir, &run_id);
+
+    let gh = MockGitHub::start().await;
+    cfg.api_base = gh.uri();
+    gh.mount(
+        "GET",
+        "/repos/owner/repo/pulls/42",
+        json!({ "merged": true, "state": "closed", "merge_commit_sha": "abc123" }),
+    )
+    .await;
+    gh.mount_status(
+        "DELETE",
+        "/repos/owner/repo/issues/1/labels/autofix",
+        204,
+        json!({}),
+    )
+    .await;
+
+    let client = Client::new(cfg.api_base.as_str());
+    poll_awaiting_review_entries_for_tests(&store, &client, &cfg)
+        .await
+        .expect("poll succeeds");
+
+    let entry = store
+        .snapshot()
+        .expect("snapshot")
+        .entry(&key)
+        .expect("entry")
+        .clone();
+    assert_eq!(entry.phase, Phase::Done);
+
+    let conn = store::open_in(&cfg.state_dir).expect("reopen store");
+    let rows = checkpoint_for_run(&conn, &run_id).expect("query run checkpoints");
+    assert!(
+        rows.is_empty(),
+        "terminal run's checkpoint rows must be pruned on merge"
+    );
+    let other = checkpoint_for_run(&conn, "other-run").expect("query other run");
+    assert_eq!(other.len(), 1, "unrelated run's rows untouched");
+}
+
+#[tokio::test]
+async fn closed_without_merge_keeps_run_checkpoints() {
+    let state_dir = tempdir("closed-keeps-checkpoints");
+    let (store, key) = seed_awaiting_review(&state_dir, 42).await;
+    let run_id = fin_run_id(&store, &key);
+    let mut cfg = cfg(&state_dir);
+    seed_checkpoint_rows(&cfg.state_dir, &run_id);
+
+    let gh = MockGitHub::start().await;
+    cfg.api_base = gh.uri();
+    gh.mount(
+        "GET",
+        "/repos/owner/repo/pulls/42",
+        json!({ "merged": false, "state": "closed" }),
+    )
+    .await;
+
+    let client = Client::new(cfg.api_base.as_str());
+    poll_awaiting_review_entries_for_tests(&store, &client, &cfg)
+        .await
+        .expect("poll succeeds");
+
+    let entry = store
+        .snapshot()
+        .expect("snapshot")
+        .entry(&key)
+        .expect("entry")
+        .clone();
+    assert_eq!(entry.phase, Phase::NeedsAttention);
+
+    // NeedsAttention retains the rows: the operator may resume the
+    // entry, and resume consults them.
+    let conn = store::open_in(&cfg.state_dir).expect("reopen store");
+    let rows = checkpoint_for_run(&conn, &run_id).expect("query run checkpoints");
+    assert_eq!(
+        rows.len(),
+        2,
+        "NeedsAttention run keeps its checkpoint rows"
+    );
 }
 
 #[tokio::test]

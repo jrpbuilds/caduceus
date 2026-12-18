@@ -20,7 +20,9 @@
 //!    (transcripts, results, previews, stale heartbeats),
 //!    terminal OCI run directories past `run_retention_days`,
 //!    and lease rows past the lease-retention grace bound
-//!    (#580).
+//!    (#580). Orphaned atomic-write temporaries in the state
+//!    root are recovered under the DaemonLock just before the
+//!    worktree GC (step 3.4).
 //! 5. Build the typed GitHub [`Client`], discover watched
 //!    repos, poll typed open issues, enqueue summaries.
 //!    Step 5.5 (between issue polling and the
@@ -181,7 +183,8 @@ pub fn run_blocking(cfg: Config, long_lived: bool) -> CaduceusResult<TickOutcome
     // Lease store is opened lazily on first pool.admit() — idle ticks
     // never create state.db on disk.
     let pool = build_worker_pool(&cfg);
-    rt.block_on(async move {
+    let state_dir = cfg.state_dir.clone();
+    let outcome = rt.block_on(async move {
         // Wake the runtime workers even if registration fails or the
         // closure panics, so `Runtime::drop` never deadlocks on them.
         let _wake_workers = signals::WakeWorkersGuard;
@@ -229,7 +232,14 @@ pub fn run_blocking(cfg: Config, long_lived: bool) -> CaduceusResult<TickOutcome
                 }
             }
         }
-    })
+    });
+    // Shutdown WAL checkpoint: fold frames back into the main
+    // database file and truncate the -wal so the next start
+    // does not depend on WAL recovery. Best-effort — a failure
+    // (e.g. another reader holding the WAL) leaves the frames
+    // for the next open to recover.
+    let _ = crate::state::store::checkpoint_wal(&state_dir);
+    outcome
 }
 
 /// Like [`run`] but accepts a pre-loaded [`Config`] and a
@@ -639,6 +649,37 @@ pub async fn tick_inner(
     )
     .await;
 
+    // 3.4. Recover orphaned atomic-write temporaries in the
+    //      state root (`<target>.tmp.<16hex>` left behind by
+    //      interrupted writes). Runs under the DaemonLock so a
+    //      concurrent tick that loses the lock (and returns
+    //      SkippedConcurrent) can never unlink a temp file the
+    //      lock holder is mid-rename on. Contention is a silent
+    //      skip — the holder recovers on its own tick.
+    //      Best-effort like the 3.5 sweeps: a failure logs and
+    //      never aborts the tick.
+    match DaemonLock::try_acquire(&state_dir) {
+        Ok(Some(_recover_lock)) => {
+            match crate::infra::install::recover_temp_artifacts(&state_dir) {
+                Ok(0) => {}
+                Ok(removed) => info!(removed, "orphaned temp artifacts recovered"),
+                Err(err) => {
+                    tracing::warn!(
+                        error = %err,
+                        "temp artifact recovery failed; continuing tick"
+                    )
+                }
+            }
+        }
+        Ok(None) => {}
+        Err(err) => {
+            tracing::warn!(
+                error = %err,
+                "temp artifact recovery lock failed; continuing tick"
+            )
+        }
+    }
+
     // 3.5. Reclaim stale, unclaimed worktrees (best-effort).
     if !cfg.worktree_gc_disabled {
         match DaemonLock::try_acquire(&state_dir) {
@@ -787,6 +828,30 @@ pub async fn tick_inner(
         Err(err) => tracing::warn!(
             error = %err,
             "lease retention sweep skipped; state store unavailable"
+        ),
+    }
+
+    // 3.5f. Checkpoint the WAL (TRUNCATE): fold frames into the
+    //      main database file and reset the -wal so it cannot
+    //      grow without bound between process starts. Readers
+    //      holding the WAL make the checkpoint a no-op; the
+    //      next tick retries. Best-effort like its siblings.
+    if let Err(err) = crate::state::store::checkpoint_wal(&state_dir) {
+        tracing::warn!(error = %err, "wal checkpoint failed; continuing tick");
+    }
+
+    // 3.5g. Prune fork-quarantine forensic removal markers
+    //      older than `run_retention_days`. Best-effort like
+    //      its siblings. Markers are write-once breadcrumbs
+    //      left by quarantine teardown; the clones they record
+    //      are already gone, so ageing markers out loses no
+    //      live state.
+    match crate::state::retention::prune_quarantine_markers(&state_dir, cfg.run_retention_days) {
+        Ok(0) => {}
+        Ok(pruned) => info!(pruned, "quarantine marker retention sweep completed"),
+        Err(err) => tracing::warn!(
+            error = %err,
+            "quarantine marker retention sweep failed; continuing tick"
         ),
     }
 

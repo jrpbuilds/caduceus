@@ -2,8 +2,8 @@
 
 use caduceus::queue::FinalizationStage;
 use caduceus::state::checkpoints::{
-    checkpoint_for_run, delete_checkpoints_for_run, last_checkpoint_for_run, persist_checkpoint,
-    CheckpointRow,
+    checkpoint_for_run, delete_checkpoints_for_run, delete_checkpoints_for_run_in,
+    last_checkpoint_for_run, persist_checkpoint, CheckpointRow,
 };
 use caduceus::state::store;
 
@@ -115,6 +115,52 @@ fn delete_checkpoints_for_run_test() {
 
     let rows: Vec<CheckpointRow> = checkpoint_for_run(&conn, run_id).expect("query");
     assert!(rows.is_empty(), "all checkpoints deleted");
+
+    let _ = std::fs::remove_dir_all(&path);
+}
+
+#[test]
+fn delete_for_run_in_removes_only_target_run_rows() {
+    let path = std::env::temp_dir().join(format!("cp-unit-delin-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&path);
+    std::fs::create_dir_all(&path).unwrap();
+
+    let conn = store::open_in(&path).expect("open store in state dir");
+    persist_checkpoint(
+        &conn,
+        "run-a",
+        FinalizationStage::Committed,
+        None,
+        None,
+        None,
+    )
+    .expect("persist a1");
+    persist_checkpoint(&conn, "run-a", FinalizationStage::Pushed, None, None, None)
+        .expect("persist a2");
+    persist_checkpoint(
+        &conn,
+        "run-b",
+        FinalizationStage::Committed,
+        None,
+        None,
+        None,
+    )
+    .expect("persist b1");
+    drop(conn);
+
+    let removed = delete_checkpoints_for_run_in(&path, "run-a").expect("delete in");
+    assert_eq!(removed, 2, "both run-a rows removed");
+
+    let conn = store::open_in(&path).expect("reopen store");
+    let rows_a: Vec<CheckpointRow> = checkpoint_for_run(&conn, "run-a").expect("query a");
+    assert!(rows_a.is_empty(), "run-a rows gone");
+    let rows_b: Vec<CheckpointRow> = checkpoint_for_run(&conn, "run-b").expect("query b");
+    assert_eq!(rows_b.len(), 1, "other run's rows untouched");
+    drop(conn);
+
+    // Idempotent: deleting again removes nothing.
+    let removed_again = delete_checkpoints_for_run_in(&path, "run-a").expect("delete again");
+    assert_eq!(removed_again, 0);
 
     let _ = std::fs::remove_dir_all(&path);
 }

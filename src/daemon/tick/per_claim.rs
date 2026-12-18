@@ -6,7 +6,7 @@ use super::{
 use std::sync::Arc;
 
 use tokio_util::sync::CancellationToken;
-use tracing::info;
+use tracing::{info, warn};
 
 use crate::daemon::orchestration::{classify_error, ActiveRunGuard, Services};
 use crate::finalize::{archive_worker_result, dry_run_finalize, FinalizeContext, FinalizeRequest};
@@ -55,6 +55,26 @@ pub(crate) async fn run_claim(
                 issue = %claimed.entry.key.display_key(),
                 "durable Done finalization checkpoint; preserving terminal state"
             );
+            // The queue entry is durably Done, so no resume path
+            // can consult this run's SQLite checkpoint rows again;
+            // prune them. Best-effort: a failure leaves the rows
+            // for the next terminal transition to retry.
+            match crate::state::checkpoints::delete_checkpoints_for_run_in(
+                &cfg.state_dir,
+                &fin.run_id,
+            ) {
+                Ok(0) => {}
+                Ok(pruned) => info!(
+                    pruned,
+                    run_id = %fin.run_id,
+                    "pruned terminal run checkpoints"
+                ),
+                Err(err) => warn!(
+                    error = %err,
+                    run_id = %fin.run_id,
+                    "failed to prune terminal run checkpoints; continuing"
+                ),
+            }
             guard.finish_success().await?;
             return Ok(TickOutcome::Processed);
         }

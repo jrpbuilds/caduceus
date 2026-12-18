@@ -42,6 +42,8 @@
 //! save, so the queue field never advertises a stage whose SQLite row
 //! is missing.
 
+use std::path::Path;
+
 use rusqlite::{params, Connection};
 
 use crate::infra::error::{CaduceusError, CaduceusResult};
@@ -199,15 +201,29 @@ pub fn last_checkpoint_for_run(
     Ok(result)
 }
 
-/// Delete all checkpoints for a given `run_id`. Used when a
-/// generation completes or is archived.
-pub fn delete_checkpoints_for_run(conn: &Connection, run_id: &str) -> CaduceusResult<()> {
-    conn.execute("DELETE FROM checkpoints WHERE run_id = ?1", params![run_id])
+/// Delete all checkpoints for a given `run_id`, returning the
+/// number of rows removed. Used when a generation completes or
+/// is archived.
+pub fn delete_checkpoints_for_run(conn: &Connection, run_id: &str) -> CaduceusResult<u64> {
+    let removed = conn
+        .execute("DELETE FROM checkpoints WHERE run_id = ?1", params![run_id])
         .map_err(|e| CaduceusError::StateCorrupt {
             path: std::path::PathBuf::from("<checkpoints>"),
             message: format!("cannot delete checkpoints for run {run_id}: {e}"),
         })?;
-    Ok(())
+    Ok(removed as u64)
+}
+
+/// Delete all checkpoint rows for `run_id` from the store rooted
+/// at `state_dir`, returning the number of rows removed.
+///
+/// Production callers invoke this only at terminal run
+/// transitions (durable `Done`): resume paths consult these
+/// rows only while a run is in flight, so a completed run's
+/// rows are dead weight. In-flight runs are never passed here.
+pub fn delete_checkpoints_for_run_in(state_dir: &Path, run_id: &str) -> CaduceusResult<u64> {
+    let conn = crate::state::store::open_in(state_dir)?;
+    delete_checkpoints_for_run(&conn, run_id)
 }
 
 /// Delete a specific checkpoint for a given `(run_id, stage)`.

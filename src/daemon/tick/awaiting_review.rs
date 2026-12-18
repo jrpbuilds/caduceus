@@ -68,6 +68,28 @@ pub(crate) async fn poll_awaiting_review_entries(
                     );
                     continue;
                 }
+                // The entry is durably Done; prune the SQLite
+                // checkpoint rows for its run — no resume path
+                // consults them once the run is complete.
+                // Best-effort: a failure leaves the rows behind.
+                if let Some(fin) = entry.finalization.as_ref() {
+                    match crate::state::checkpoints::delete_checkpoints_for_run_in(
+                        &config.state_dir,
+                        &fin.run_id,
+                    ) {
+                        Ok(0) => {}
+                        Ok(pruned) => info!(
+                            pruned,
+                            run_id = %fin.run_id,
+                            "pruned terminal run checkpoints"
+                        ),
+                        Err(err) => warn!(
+                            error = %err,
+                            run_id = %fin.run_id,
+                            "failed to prune terminal run checkpoints; continuing"
+                        ),
+                    }
+                }
                 if config.remove_label_on_completion {
                     match client
                         .remove_issue_label(
@@ -98,6 +120,10 @@ pub(crate) async fn poll_awaiting_review_entries(
                 pr = %pr_number,
                 "PR closed without merge; routing to NeedsAttention"
                 );
+                // Checkpoint rows are deliberately retained on
+                // this path: the operator inspects the
+                // NeedsAttention entry and may resume it, which
+                // still consults those rows.
                 if let Err(err) = store.route_to_needs_attention(
                     key,
                     &format!("PR #{pr_number} was closed without merge — operator must inspect"),
