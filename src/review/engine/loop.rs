@@ -533,18 +533,32 @@ const PAIR_OCCURRENCE_LIMIT: u32 = 4;
 /// preserved by the forced-final pass. Provisional pending
 /// the same capture distributions as the strike limit.
 const PAIR_LIFETIME_LIMIT: u32 = 8;
+/// Consecutive rounds with no new evidence (evidence keys +
+/// candidates emitted unchanged) that break the loop (#572
+/// F2): rotating distinct-argument farming never repeats a
+/// pair, so strikes and occurrence caps cannot see it — this
+/// bounds the shape they miss. Recovery rounds neither
+/// advance nor are excused by this counter (the F1 counters
+/// own them). Provisional: grounded on capture distributions
+/// (2026-12-18: max 6 empty-or-error results per lane over
+/// ≤49 rounds, median 16 evidence keys per lane; OpenHands
+/// ping-pong pattern at 6) pending per-round streak data.
+const EVIDENCE_STAGNATION_LIMIT: u32 = 6;
 
 /// Per-pair detector memory: evidence snapshot (distinct
 /// evidence keys + candidates emitted) when the pair last
 /// occurred, how many non-excused times it occurred in total
 /// (capture stats), how many of those repeats earned no
-/// evidence growth (the occurrence-cap counter), and the
-/// tool-call ids of its most recent round (for the
+/// evidence growth (the occurrence-cap counter), how many
+/// diet-recovery excuses it has taken (#572 F1: recoveries
+/// after the first count toward both occurrence counters),
+/// and the tool-call ids of its most recent round (for the
 /// diet-recovery excuse).
 struct PairInfo {
     evidence_snapshot: usize,
     occurrences: u32,
     zero_growth_occurrences: u32,
+    recoveries: u32,
     call_ids: HashSet<String>,
 }
 
@@ -851,6 +865,10 @@ pub(crate) async fn run_finder_loop<C: ChatClient>(
     let mut coverage_keys: HashMap<String, String> = HashMap::new();
     let mut pair_seen: PairSeenMap = HashMap::new();
     let mut strikes: u32 = 0;
+    // Evidence-stagnation streak (#572 F2): consecutive tool
+    // rounds whose evidence snapshot did not move.
+    let mut stagnation_streak: u32 = 0;
+    let mut prev_snapshot: usize = 0;
     let mut finder_tokens: u64 = 0;
     let mut token_nudged_50 = false;
     let mut token_nudged_80 = false;
@@ -1168,15 +1186,32 @@ pub(crate) async fn run_finder_loop<C: ChatClient>(
             .map(|call| call.id.clone())
             .collect();
         let mut break_for_no_progress = false;
+        let mut round_was_recovery = false;
+        let mut round_was_counted_recovery = false;
         match pair_seen.get_mut(&pair_key) {
             Some(info) => {
                 let recovery = info.call_ids.iter().any(|id| dieted_ids.contains(id));
+                round_was_recovery = recovery;
                 if recovery {
                     taps.diet_excuses_taken += 1;
                     taps.judge_nudge(false);
                     strikes = 0;
+                    // F1 (#572): the first recovery per pair stays
+                    // fully excused (the A1 case); later recoveries
+                    // advance both occurrence counters, so a cyclic
+                    // re-read loop across diet-evicted paths breaks
+                    // via the occurrence arms instead of burning to
+                    // the outer walls detector-blind.
+                    info.recoveries += 1;
+                    if info.recoveries > 1 {
+                        round_was_counted_recovery = true;
+                        info.occurrences += 1;
+                        info.zero_growth_occurrences += 1;
+                    }
                     info.evidence_snapshot = evidence_snapshot;
                     info.call_ids = current_ids;
+                    break_for_no_progress = info.zero_growth_occurrences >= PAIR_OCCURRENCE_LIMIT
+                        || info.occurrences >= PAIR_LIFETIME_LIMIT;
                 } else {
                     taps.repeat_events_total += 1;
                     taps.first_repeat_round.get_or_insert((round + 1) as u32);
@@ -1207,6 +1242,7 @@ pub(crate) async fn run_finder_loop<C: ChatClient>(
                         evidence_snapshot,
                         occurrences: 1,
                         zero_growth_occurrences: 0,
+                        recoveries: 0,
                         call_ids: current_ids,
                     },
                 );
@@ -1220,6 +1256,26 @@ pub(crate) async fn run_finder_loop<C: ChatClient>(
             } else {
                 LoopBreakReason::NoProgressOccurrence
             };
+            break;
+        }
+        // Evidence-stagnation bound (#572 F2): a first
+        // (fully excused) recovery resets the streak; a
+        // counted recovery serves no new evidence and
+        // advances it like any zero-growth round, so cycling
+        // recoveries cannot clear the bound forever.
+        if round_was_recovery && !round_was_counted_recovery {
+            stagnation_streak = 0;
+        } else if evidence_snapshot == prev_snapshot {
+            stagnation_streak += 1;
+        } else {
+            stagnation_streak = 0;
+        }
+        prev_snapshot = evidence_snapshot;
+        if stagnation_streak >= EVIDENCE_STAGNATION_LIMIT {
+            exhausted_reason = Some(format!(
+                "no new evidence in {EVIDENCE_STAGNATION_LIMIT} consecutive rounds"
+            ));
+            break_reason = LoopBreakReason::NoProgressStagnation;
             break;
         }
         // Stall scaffold (CAD-66 §3, D8): any strike below

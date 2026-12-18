@@ -1315,7 +1315,7 @@ fn span_read_wire_byte_shape_and_schema_version_4() {
         r#"{"failed":"secret_denied"}"#,
         r#"{"failed":"invalid_range"}"#,
         r#"{"failed":"blob_error"}"#,
-        r#""capture_schema_version":6"#,
+        r#""capture_schema_version":7"#,
     ] {
         assert!(bytes.contains(needle), "wire shape carries {needle}");
     }
@@ -1498,7 +1498,7 @@ fn v3_record_in_dir_self_heals_under_v4_writer() {
 /// string field, so no args/pattern/pair-key/result text can
 /// ride the stats surface.
 #[test]
-fn v5_loop_stats_serialise_counts_only_keys() {
+fn v7_loop_stats_serialise_counts_only_keys() {
     let row = CaptureLaneLoopStats::from_tap(
         "core/correctness",
         &caduceus::review::engine::finder::FinderLoopStats::default(),
@@ -2017,7 +2017,7 @@ fn o6_ok_capture_carries_lane_strata_and_echo_verbatim() {
     let bytes = serde_json::to_vec(&record).expect("serialise record");
     let text = String::from_utf8(bytes).expect("utf8 record");
     assert!(
-        text.contains("\"capture_schema_version\":6"),
+        text.contains("\"capture_schema_version\":7"),
         "serialised schema integer is the current bump"
     );
     assert!(
@@ -2228,7 +2228,7 @@ fn o6_partial_persists_and_future_dir_refuses() {
     let bytes = std::fs::read(&path).expect("read partial record");
     let text = String::from_utf8(bytes).expect("utf8 partial record");
     assert!(
-        text.contains("\"capture_schema_version\":6"),
+        text.contains("\"capture_schema_version\":7"),
         "persisted partial carries the bumped schema integer"
     );
 
@@ -2309,8 +2309,8 @@ fn pooled_finder_attribution_from_lane_rows() {
         bucket_token_wall: 1_800_000,
     });
     assert_eq!(
-        record.capture_schema_version, 6,
-        "v6 stamps the pooled-attribution shape"
+        record.capture_schema_version, 7,
+        "current schema stamps the pooled-attribution shape"
     );
     assert_eq!(
         record.pooled_finder_tokens, 90,
