@@ -44,23 +44,6 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-/// Find the `caduceus` binary as a sibling of the test
-/// binary. The test binary is the test executable, not the
-/// daemon, so we walk the parent directories looking for the
-/// built binary the same way `worker_process_test` does.
-#[allow(dead_code)]
-fn find_self_exe() -> PathBuf {
-    let mut here = std::env::current_exe().expect("current_exe");
-    loop {
-        if here.join("caduceus").is_file() {
-            return here.join("caduceus");
-        }
-        if !here.pop() {
-            panic!("could not find caduceus binary in target/debug");
-        }
-    }
-}
-
 fn write_script(path: &PathBuf, body: &str) {
     fs::write(path, body).expect("write script");
     let mut mode = fs::metadata(path).expect("stat").permissions();

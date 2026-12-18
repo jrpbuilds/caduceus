@@ -4,6 +4,9 @@
 //! token, missing state_dir, unacknowledged reduced containment —
 //! so `Config::from_raw` surfaces the expected typed error.
 
+// Module-level allow retained per #623 item-3 decision
+// (2026-12-18): failure-matrix stub surface; each scenario
+// exercises only a subset. See `mod.rs` in this directory.
 #![allow(dead_code)]
 
 /// YAML that is syntactically valid but has no `caduceus:` mapping

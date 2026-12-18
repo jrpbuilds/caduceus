@@ -1018,6 +1018,8 @@ async fn test_scenario_10_schema_v7_idempotent() {
 
 // ---------------------------------------------------------------------------
 // Compile-time guard: the banned tokens must remain zero hits.
+// Retained per #623 item-3 decision (2026-12-18): AC11 guard
+// scaffolding for the token scan below, not a dead helper.
 // ---------------------------------------------------------------------------
 
 #[allow(dead_code)]

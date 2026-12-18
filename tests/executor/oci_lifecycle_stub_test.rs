@@ -39,6 +39,8 @@ use caduceus::state::oci_run::{ContainerRunRow, OciLifecycleState, OciRunState};
 mod fixtures;
 use fixtures::write_executable_script;
 
+// Per #623 item-3 decision (2026-12-18): shared support
+// module; items unused in this binary are normal.
 #[allow(dead_code)]
 mod support;
 

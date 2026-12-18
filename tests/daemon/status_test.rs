@@ -22,13 +22,9 @@
 use std::path::{Path, PathBuf};
 
 use caduceus::config::{Config, LoadContext, RawConfig};
-use caduceus::error::CaduceusError;
 use caduceus::issue::IssueKey;
 use caduceus::meta::{MetaStore, RateLimitObservation, StateMeta, TickOutcome};
-use caduceus::queue::{
-    parse_queue_state, serialize_queue_state, ClaimToken, Phase, QueueEntry, QueueState,
-    TicketType, QUEUE_FILE_VERSION,
-};
+use caduceus::queue::{serialize_queue_state, Phase, QueueEntry, QueueState, TicketType};
 use caduceus::readiness::{assemble_report, CheckId, CheckResult, CheckStatus};
 use caduceus::status::{
     build_report, build_report_from_state, render_human, render_json, report, LiveWorker,
@@ -1108,17 +1104,6 @@ fn entry(_now: DateTime<Utc>, phase: Phase, next_attempt_at: Option<DateTime<Utc
         updated_at: _now,
         generation: 1,
     }
-}
-
-// Compile-time guards: ensure the queue helpers we use
-// still exist after the refactor.
-#[allow(dead_code)]
-fn _queue_helpers_exist() {
-    let _ = serialize_queue_state;
-    let _ = parse_queue_state;
-    let _ = QUEUE_FILE_VERSION;
-    let _ = ClaimToken::for_test;
-    let _ = CaduceusError::Config;
 }
 
 // Shell-level exit code tests — assert the process exit status
