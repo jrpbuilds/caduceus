@@ -2916,6 +2916,40 @@ fn floor_guard_registers_on_creation_and_releases_on_drop() {
     assert_eq!(pool.borrowable_for(0), 300_000);
 }
 
+#[test]
+fn finder_pool_floor_never_exceeds_own_borrowable_share() {
+    // Gen-2 (PR #635): the floor is min(wall/4, cap/lanes), so
+    // at zero spend borrowable_for never drops below the
+    // lane's own floor — even when the ceiling (hence the
+    // cap) sits far below the bucket wall.
+    // Ceiling-below-wall geometry (cap 300k, wall 500k):
+    let pool = FinderPool::new(300_000, 500_000, 3);
+    pool.register_lane(0);
+    pool.register_lane(1);
+    pool.register_lane(2);
+    assert_eq!(pool.floors_held(), 300_000, "3 floors capped at the cap");
+    assert_eq!(
+        pool.borrowable_for(0),
+        100_000,
+        "own floor (cap share) stays borrowable at zero spend"
+    );
+    // Tiny-cap geometry (ceiling 150k ⇒ cap 50k, wall 150k):
+    let tiny = FinderPool::new(50_000, 150_000, 3);
+    tiny.register_lane(0);
+    tiny.register_lane(1);
+    tiny.register_lane(2);
+    assert_eq!(
+        tiny.floors_held(),
+        49_998,
+        "floor = cap/3, integer division"
+    );
+    assert_eq!(
+        tiny.borrowable_for(0),
+        16_668,
+        "borrowable saturates at the own-floor share, never below it"
+    );
+}
+
 #[tokio::test]
 async fn pool_nudge_fires_at_three_quarters_of_pool_without_stopping() {
     // L4 S2 (CAD-118): ceiling 400k makes P = min(400_000 −

@@ -358,8 +358,9 @@ pub fn pool_cap_tokens(ceiling: u64, wall: u64, lanes: usize) -> u64 {
 /// Shared finder token pool (L4 S2, CAD-118): one counter
 /// per review, fed by every lane's per-response countable
 /// tokens, plus C-lite floor bookkeeping. Each running lane
-/// holds a floor of 25% of its wall that other lanes cannot
-/// borrow against; a lane's own floor is always borrowable
+/// holds a floor of 25% of its effective wall (bounded by
+/// its cap share) that other lanes cannot borrow against; a
+/// lane's own floor is always borrowable
 /// by itself, and the floor releases when the lane exits
 /// (deadline-skipped or cancelled-while-queued lanes never
 /// register). S2 consumes the counter (the 75% nudge) and
@@ -377,13 +378,21 @@ pub struct FinderPool {
 
 impl FinderPool {
     /// Build a pool of `cap` tokens for `lanes` lanes with
-    /// bucket token wall `wall` (floor = wall / 4, integer
-    /// division; an unlimited wall holds no floor).
+    /// effective (ceiling-clamped) lane token wall `wall`.
+    /// The per-lane floor is `min(wall / 4, cap / lanes)`
+    /// (integer division; an unlimited wall holds no floor):
+    /// 25% of the effective wall per the C-lite design, but
+    /// never more than an equal cap share, so at zero spend
+    /// `borrowable_for` can never drop below a lane's own
+    /// floor — with a ceiling below the bucket wall an
+    /// unbounded wall/4 floor can exceed the whole cap when
+    /// summed over lanes (gen-2 review, PR #635).
     pub fn new(cap: u64, wall: u64, lanes: usize) -> Self {
+        let cap_share = if lanes == 0 { 0 } else { cap / lanes as u64 };
         Self {
             cap,
             spent: AtomicU64::new(0),
-            floor_per_lane: wall / 4,
+            floor_per_lane: (wall / 4).min(cap_share),
             floor_held: (0..lanes).map(|_| AtomicBool::new(false)).collect(),
         }
     }

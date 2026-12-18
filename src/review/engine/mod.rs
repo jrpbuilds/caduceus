@@ -235,10 +235,24 @@ pub async fn run_engine<C: ChatClient>(
         inputs.budgets.max_tokens,
         lanes::LANES.len(),
     );
+    // Floors size from the EFFECTIVE lane wall (the same
+    // ceiling clamp the lane budgets get below), never the
+    // raw bucket wall: with the ceiling below the wall a
+    // raw-wall floor can exceed the lane's own borrowable
+    // share of the cap (gen-2 review, PR #635).
+    let effective_wall = if review_token_ceiling > 0 {
+        if inputs.budgets.max_tokens == 0 {
+            review_token_ceiling
+        } else {
+            inputs.budgets.max_tokens.min(review_token_ceiling)
+        }
+    } else {
+        inputs.budgets.max_tokens
+    };
     let pool: Option<std::sync::Arc<r#loop::FinderPool>> = (pool_cap > 0).then(|| {
         std::sync::Arc::new(r#loop::FinderPool::new(
             pool_cap,
-            inputs.budgets.max_tokens,
+            effective_wall,
             lanes::LANES.len(),
         ))
     });
