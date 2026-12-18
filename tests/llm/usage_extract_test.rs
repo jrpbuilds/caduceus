@@ -540,7 +540,7 @@ async fn mistral_cached_present_shape_derives_legs_and_judges_estimated() {
         "prompt_tokens": 1024,
         "completion_tokens": 50,
         "total_tokens": 1074,
-        "prompt_tokens_details": {"audio_tokens": 0, "cached_tokens": 256},
+        "prompt_tokens_details": {"audio_tokens": 64, "cached_tokens": 256},
         "prompt_audio_seconds": 0,
         "service_tier": "standard"
     }))
