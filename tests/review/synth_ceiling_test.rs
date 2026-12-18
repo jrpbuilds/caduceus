@@ -2189,7 +2189,9 @@ fn coverage_report_sampled_priority_unexamined_is_named_partial() {
     // claims clean scope, even with every lane converged clean.
     let prep = sampled_coverage_prep(6);
     let examined: std::collections::HashSet<String> =
-        ["src/p0.rs".to_string(), "src/p1.rs".to_string()].into_iter().collect();
+        ["src/p0.rs".to_string(), "src/p1.rs".to_string()]
+            .into_iter()
+            .collect();
     let clean_stops = vec![("core/correctness".to_string(), "clean")];
     let report = CoverageReport::new(&prep, &examined, &clean_stops, false, 3, false, 3);
     assert!(report.sampled, "priority set below reviewable set");
@@ -2217,9 +2219,13 @@ fn coverage_report_sampled_tail_only_keeps_generic_reason() {
     // the generic unexamined reason stands (sampling is not the
     // dominant cause to name — the head was covered).
     let prep = sampled_coverage_prep(6);
-    let examined: std::collections::HashSet<String> = ["src/p0.rs".to_string(), "src/p1.rs".to_string(), "src/p2.rs".to_string()]
-        .into_iter()
-        .collect();
+    let examined: std::collections::HashSet<String> = [
+        "src/p0.rs".to_string(),
+        "src/p1.rs".to_string(),
+        "src/p2.rs".to_string(),
+    ]
+    .into_iter()
+    .collect();
     let clean_stops = vec![("core/correctness".to_string(), "clean")];
     let report = CoverageReport::new(&prep, &examined, &clean_stops, false, 3, false, 3);
     assert!(report.sampled);
@@ -2234,7 +2240,11 @@ fn priority_set_size_engages_only_above_forty_percent_of_calls() {
     assert_eq!(priority_set_size(200, 384), 154, "B3 calls cap the set");
     assert_eq!(priority_set_size(60, 384), 60, "under cap: no sampling");
     assert_eq!(priority_set_size(5, 160), 5, "B0 never engages");
-    assert_eq!(priority_set_size(200, 0), 200, "no calls budget: no engagement");
+    assert_eq!(
+        priority_set_size(200, 0),
+        200,
+        "no calls budget: no engagement"
+    );
 }
 
 #[tokio::test]

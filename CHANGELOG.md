@@ -8,6 +8,16 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/).
 
 ### Added
 
+- **L2 sampling priority order, sampled coverage, priority diet
+  retention.** Prep now orders the reviewable set by deterministic
+  priority (hunk-bearing first, churn descending, production
+  before tests/docs, name-only files last) instead of path order;
+  when the priority set caps at 40% of per-lane calls, coverage
+  reporting names unexamined priority files as sampled-partial —
+  sampled scope never reads clean — and diet retention spends its
+  verbatim slots in priority order within the bucket retain
+  budget. The in-flight coverage nudge remains gated on
+  seeded-defect soak evidence.
 - **Due v1 review rows publish through the canonical v3 renderer
   (#517).** The finalizer's schema peek now routes persisted v1
   rows through in-memory migration (`parse_review_result_any`)
