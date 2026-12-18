@@ -385,22 +385,37 @@ fn diet_history(
 /// pending per-lane repeat-run distributions from capture
 /// aggregates (slice 4); revisit when those land.
 const NO_PROGRESS_STRIKE_LIMIT: u32 = 2;
-/// Total non-excused occurrences of one action+observation
-/// pair that break the loop even when intervening rounds grew
-/// evidence (the evidence-farming backstop, CAD-66): a lane
-/// must not be able to reset strikes forever by interleaving
-/// trivial new reads between repeats of a stuck pair. Four
-/// matches the OpenHands stuck-detector same-pair pattern.
+/// Zero-growth repeats of one action+observation pair that
+/// break the loop even when intervening evidence-free rounds
+/// reset the strike count (the backstop behind the strike
+/// limit): a lane must not be able to reset strikes forever
+/// without ever covering new ground. Repeats that follow
+/// evidence growth do not advance this counter — live #581
+/// taps (2026-12-18) showed the previous total-occurrence cap
+/// breaking lanes at rounds 6–10 that were still gathering
+/// evidence; spinning stays bounded by strikes, the token
+/// ceiling, rounds and calls.
 const PAIR_OCCURRENCE_LIMIT: u32 = 4;
+/// Lifetime non-excused occurrences of one action+observation
+/// pair that break the loop regardless of intervening
+/// evidence growth (D3 safeguard): growth-farming a stuck
+/// pair between trivial new reads cannot confer immunity —
+/// the lane still breaks here, bounded-waste, with findings
+/// preserved by the forced-final pass. Provisional pending
+/// the same capture distributions as the strike limit.
+const PAIR_LIFETIME_LIMIT: u32 = 8;
 
 /// Per-pair detector memory: evidence snapshot (distinct
 /// evidence keys + candidates emitted) when the pair last
-/// occurred, how many non-excused times it occurred, and the
+/// occurred, how many non-excused times it occurred in total
+/// (capture stats), how many of those repeats earned no
+/// evidence growth (the occurrence-cap counter), and the
 /// tool-call ids of its most recent round (for the
 /// diet-recovery excuse).
 struct PairInfo {
     evidence_snapshot: usize,
     occurrences: u32,
+    zero_growth_occurrences: u32,
     call_ids: HashSet<String>,
 }
 
@@ -420,6 +435,7 @@ struct LoopTaps {
     strikes_earned_total: u32,
     diet_excuses_taken: u32,
     results_empty_or_error: u32,
+    results_truncated: u32,
     stall_nudge_fired: bool,
     stall_nudge_outcome: StallNudgeOutcome,
     nudge_pending: bool,
@@ -488,6 +504,7 @@ impl LoopTaps {
                 .filter(|key| key.starts_with("search:"))
                 .count() as u32,
             results_empty_or_error: self.results_empty_or_error,
+            results_truncated: self.results_truncated,
             token_nudge_50_fired: tokens_50,
             token_nudge_80_fired: tokens_80,
             final_pass_ran,
@@ -509,8 +526,13 @@ fn completion_tokens_u32(usage: &Option<TokenUsage>) -> Option<u32> {
 /// read/diff path, or a search/list that returned content.
 /// Errors evidence nothing. Keys are the tool name plus its
 /// principal argument, so growth means *new* ground covered,
-/// never the same ground re-served. Returns whether an
-/// evidence key was recorded (the #581 serve-miss tap).
+/// never the same ground re-served. Range/scope args are
+/// deliberately not keyed (D6 deferred): the tool schemas
+/// advertise no range parameters (`additionalProperties:
+/// false`) and execution ignores them, so keying on them
+/// would register fresh evidence for identical serves.
+/// Returns whether an evidence key was recorded (the #581
+/// serve-miss tap).
 fn record_evidence(
     evidence: &mut HashSet<String>,
     call: &ToolCall,
@@ -538,6 +560,47 @@ fn record_evidence(
         return true;
     }
     false
+}
+
+/// Canonical JSON rendering for pair identity (D7):
+/// object keys sorted recursively, no insignificant
+/// whitespace — the same call re-emitted with reordered
+/// keys or different spacing is the same pair. Unparseable
+/// arguments fall back to the raw string (they already
+/// became per-call errors at execution).
+fn canonical_value(value: &Value) -> String {
+    match value {
+        Value::Null => "null".to_string(),
+        Value::Bool(flag) => flag.to_string(),
+        Value::Number(number) => number.to_string(),
+        Value::String(text) => serde_json::to_string(text).unwrap_or_default(),
+        Value::Array(items) => {
+            let inner: Vec<String> = items.iter().map(canonical_value).collect();
+            format!("[{}]", inner.join(","))
+        }
+        Value::Object(map) => {
+            let mut entries: Vec<(&String, &Value)> = map.iter().collect();
+            entries.sort_by(|a, b| a.0.cmp(b.0));
+            let inner: Vec<String> = entries
+                .iter()
+                .map(|(key, val)| {
+                    format!(
+                        "{}:{}",
+                        serde_json::to_string(key).unwrap_or_default(),
+                        canonical_value(val)
+                    )
+                })
+                .collect();
+            format!("{{{}}}", inner.join(","))
+        }
+    }
+}
+
+fn canonical_arguments(raw: &str) -> String {
+    match serde_json::from_str::<Value>(raw) {
+        Ok(value) => canonical_value(&value),
+        Err(_) => raw.to_string(),
+    }
 }
 
 /// Lane-local evidence inventory for convergence nudges
@@ -881,6 +944,9 @@ pub(crate) async fn run_finder_loop<C: ChatClient>(
             if !served {
                 taps.results_empty_or_error += 1;
             }
+            if matches!(&result, Ok(out) if out.truncated) {
+                taps.results_truncated += 1;
+            }
             if let Some(args) = &args_value {
                 if call.name == "search" {
                     searches_run += 1;
@@ -897,7 +963,11 @@ pub(crate) async fn run_finder_loop<C: ChatClient>(
             executed_calls += 1;
             let text = tool_result_message(&result, inputs.secret.as_deref());
             tool_bytes = tool_bytes.saturating_add(text.len());
-            observations.push((call.name.clone(), call.arguments.clone(), text.clone()));
+            observations.push((
+                call.name.clone(),
+                canonical_arguments(&call.arguments),
+                text.clone(),
+            ));
             messages.push(ChatMessage::tool_result(call.id.clone(), text));
             if tool_bytes >= budgets.max_tool_bytes {
                 exhausted_reason = Some(format!(
@@ -922,23 +992,24 @@ pub(crate) async fn run_finder_loop<C: ChatClient>(
         // model is recovering evidence the diet removed, and
         // the re-serve is a different observation (full text
         // vs stub). Persistent spinning still breaks: strikes
-        // at the limit, or one pair occurring past the
-        // occurrence cap however much intervening growth
-        // reset the strike count, goes straight to the
-        // forced-final pass with everything gathered intact.
+        // at the limit, or one pair's zero-growth repeats past
+        // the occurrence cap however much intervening
+        // evidence-free rounds reset the strike count, goes
+        // straight to the forced-final pass with everything
+        // gathered intact.
         observations.sort();
         let mut hasher = DefaultHasher::new();
         for (name, arguments, text) in &observations {
             hasher.write(name.as_bytes());
             hasher.write_u8(0);
-            hasher.write(arguments.as_bytes());
+            hasher.write(canonical_arguments(arguments).as_bytes());
             hasher.write_u8(0);
             hasher.write(text.as_bytes());
             hasher.write_u8(0);
         }
         let signature: Vec<(String, String)> = observations
             .iter()
-            .map(|(name, arguments, _)| (name.clone(), arguments.clone()))
+            .map(|(name, arguments, _)| (name.clone(), canonical_arguments(arguments)))
             .collect();
         let pair_key = (signature, hasher.finish());
         let evidence_snapshot = evidence.len() + candidates_emitted;
@@ -972,9 +1043,11 @@ pub(crate) async fn run_finder_loop<C: ChatClient>(
                         taps.strikes_earned_total += 1;
                         taps.first_strike_round.get_or_insert((round + 1) as u32);
                         strikes += 1;
+                        info.zero_growth_occurrences += 1;
                     }
                     break_for_no_progress = strikes >= NO_PROGRESS_STRIKE_LIMIT
-                        || info.occurrences >= PAIR_OCCURRENCE_LIMIT;
+                        || info.zero_growth_occurrences >= PAIR_OCCURRENCE_LIMIT
+                        || info.occurrences >= PAIR_LIFETIME_LIMIT;
                 }
             }
             None => {
@@ -984,6 +1057,7 @@ pub(crate) async fn run_finder_loop<C: ChatClient>(
                     PairInfo {
                         evidence_snapshot,
                         occurrences: 1,
+                        zero_growth_occurrences: 0,
                         call_ids: current_ids,
                     },
                 );
@@ -999,18 +1073,34 @@ pub(crate) async fn run_finder_loop<C: ChatClient>(
             };
             break;
         }
-        // Stall scaffold (CAD-66 §3): the first strike nudges
-        // once per episode with the inventory — emit from
-        // gathered evidence or change calls. Advisory only:
-        // tools remain permitted and the detector, token
-        // ceiling, and round backstop still terminate.
-        if strikes == 1 {
+        // Stall scaffold (CAD-66 §3, D8): any strike below
+        // the limit nudges with the inventory AND the repeated
+        // actions named (tool + principal only, sorted,
+        // capped — prompt-side guidance to the emitting
+        // model, never observation text) — emit from gathered
+        // evidence or change calls. Advisory only: tools
+        // remain permitted and the detector, token ceiling,
+        // and round backstop still terminate.
+        if (1..NO_PROGRESS_STRIKE_LIMIT).contains(&strikes) {
             taps.stall_nudge_fired = true;
             if taps.stall_nudge_outcome == StallNudgeOutcome::NotFired && !taps.nudge_pending {
                 taps.nudge_pending = true;
             }
+            let mut repeated: Vec<String> = response
+                .tool_calls
+                .iter()
+                .map(|call| {
+                    let args = serde_json::from_str::<Value>(&call.arguments)
+                        .ok()
+                        .filter(Value::is_object);
+                    coverage_key(call, args.as_ref())
+                })
+                .collect();
+            repeated.sort();
+            repeated.dedup();
+            let repeated = truncate_bytes(&repeated.join(", "), 256);
             messages.push(ChatMessage::user(format!(
-                "Repeated tool calls produced no new evidence. {} \
+                "Repeated tool calls produced no new evidence. Repeated: {repeated}. {} \
                  Emit findings from the evidence already served to you, or gather new \
                  evidence with different calls.",
                 scaffold_inventory(&paths_read, searches_run, candidates_emitted)

@@ -180,6 +180,10 @@ pub struct FinderLoopStats {
     /// Executed calls whose result errored or recorded no
     /// evidence (empty/failed serves).
     pub results_empty_or_error: u32,
+    /// Executed calls whose result was truncated by a tool
+    /// cap (D6 tap: splits source-truncated re-reads from
+    /// hot-file re-checks).
+    pub results_truncated: u32,
     /// Token nudges fired at 50% / 80% of the ceiling.
     pub token_nudge_50_fired: bool,
     pub token_nudge_80_fired: bool,
