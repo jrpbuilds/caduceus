@@ -1546,6 +1546,19 @@ fn v7_loop_stats_serialise_counts_only_keys() {
         serde_json::Value::Null,
         "absent rounds serialise null, never a fabricated zero"
     );
+    // The v7 bump exists for this wire value: pin the literal.
+    let stagnation = CaptureLaneLoopStats::from_tap(
+        "core/correctness",
+        &caduceus::review::engine::finder::FinderLoopStats {
+            break_reason: caduceus::review::engine::finder::LoopBreakReason::NoProgressStagnation,
+            ..caduceus::review::engine::finder::FinderLoopStats::default()
+        },
+    );
+    let stagnation_text = serde_json::to_string(&stagnation).expect("serialise stagnation row");
+    assert!(
+        stagnation_text.contains("\"break_reason\":\"no_progress_stagnation\""),
+        "stagnation break reason serialises snake_case: {stagnation_text}"
+    );
 }
 
 /// #542 (A1 S1/S2) · A planted symlink at the stamp path is

@@ -537,9 +537,10 @@ const PAIR_LIFETIME_LIMIT: u32 = 8;
 /// candidates emitted unchanged) that break the loop (#572
 /// F2): rotating distinct-argument farming never repeats a
 /// pair, so strikes and occurrence caps cannot see it — this
-/// bounds the shape they miss. Recovery rounds neither
-/// advance nor are excused by this counter (the F1 counters
-/// own them). Provisional: grounded on capture distributions
+/// bounds the shape they miss. A first (fully excused)
+/// recovery resets the streak; a counted recovery serves no
+/// new evidence and advances it like any zero-growth round.
+/// Provisional: grounded on capture distributions
 /// (2026-12-18: max 6 empty-or-error results per lane over
 /// ≤49 rounds, median 16 evidence keys per lane; OpenHands
 /// ping-pong pattern at 6) pending per-round streak data.
@@ -1198,10 +1199,12 @@ pub(crate) async fn run_finder_loop<C: ChatClient>(
                     strikes = 0;
                     // F1 (#572): the first recovery per pair stays
                     // fully excused (the A1 case); later recoveries
-                    // advance both occurrence counters, so a cyclic
-                    // re-read loop across diet-evicted paths breaks
-                    // via the occurrence arms instead of burning to
-                    // the outer walls detector-blind.
+                    // advance both occurrence counters and the
+                    // stagnation streak, so a cyclic re-read loop
+                    // across diet-evicted paths breaks via the
+                    // detector (typically stagnation first, the
+                    // occurrence arms when growth interleaves)
+                    // instead of burning to the outer walls blind.
                     info.recoveries += 1;
                     if info.recoveries > 1 {
                         round_was_counted_recovery = true;
