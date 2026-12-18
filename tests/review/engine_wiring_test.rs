@@ -1283,6 +1283,7 @@ async fn truncated_summary_line_golden() {
         false,
         3,
         false,
+        prep.changed_files.len(),
     );
     let summary = build_summary(&prep, &[], &[], None, false, 3, &coverage);
     assert!(
