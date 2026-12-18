@@ -5,12 +5,12 @@
 //! §3 worked-example token shape: prompt 1000 incl. 200 cached,
 //! completion 50 incl. 10 reasoning, total 1050).
 //!
-//! Tier-2 DeepSeek direct shapes below are synthetic wiremock
-//! fixtures built from DeepSeek's documented usage schema
-//! (hit/miss split duplicated in `prompt_tokens_details`), not
-//! live captures; live-capture replacement is tracked in the
-//! Tier-2 prep (a details-absent live variant would be a core
-//! extractor escalation, pinned by the fallback case).
+//! Tier-2 DeepSeek direct and Z.ai shapes below are synthetic
+//! wiremock fixtures built from each provider's documented
+//! usage schema, not live captures; live-capture replacement
+//! is tracked in the Tier-2 prep (a details-absent live
+//! variant would be a core extractor escalation, pinned by
+//! the fallback cases).
 
 use std::time::Duration;
 
@@ -412,4 +412,104 @@ async fn deepseek_top_level_hit_miss_without_details_stays_unknown() {
     assert_eq!(usage.output_visible, Some(40));
     assert_eq!(usage.reasoning, Some(10));
     assert!(!usage.legs_complete);
+}
+
+#[tokio::test]
+async fn zai_cached_present_shape_derives_legs_and_judges_estimated() {
+    // Z.ai documented shape: trio plus
+    // prompt_tokens_details.cached_tokens; no reasoning count
+    // (thinking rides content), no cache-write, no cost.
+    let usage = usage_of(json!({
+        "prompt_tokens": 1000,
+        "completion_tokens": 50,
+        "total_tokens": 1050,
+        "prompt_tokens_details": {"cached_tokens": 200}
+    }))
+    .await;
+    assert_eq!(
+        usage.input_uncached,
+        Some(800),
+        "prompt minus cached subset"
+    );
+    assert_eq!(usage.cache_read, Some(200));
+    assert_eq!(usage.cache_write, None, "implicit reuse: write unmetered");
+    assert_eq!(
+        usage.output_visible,
+        Some(50),
+        "thinking tokens price as output"
+    );
+    assert_eq!(usage.reasoning, None);
+    assert!(!usage.legs_complete, "structurally Estimated on this row");
+    assert_eq!(usage.upstream_micro_usd, None);
+    assert_eq!(usage.reported_charged_micro_usd, None);
+
+    // glm-5.3-flash standard card (Z.ai published pricing,
+    // fetched 2026-12-18): input $0.15, cached $0.03,
+    // output $0.50 per Mtok. Storage fee excluded (free at fetch).
+    let rates = UsdRates {
+        input_nano: 150_000_000,
+        cache_read_nano: 30_000_000,
+        cache_write_nano: None,
+        output_nano: 500_000_000,
+        reasoning_nano: None,
+        long_context: None,
+    };
+    let (micro_usd, source, legs_complete) = judge_response(Some(&usage), Some(&rates));
+    assert_eq!(micro_usd, 151, "800 input + 200 cached + 50 output");
+    assert_eq!(source, CostSource::Estimated);
+    assert!(!legs_complete);
+}
+
+#[tokio::test]
+async fn zai_details_absent_prices_prompt_at_input_superset() {
+    // Degraded/trio-only shape (prep §4 twin): cached reporting
+    // is intermittent, so absence keeps both cache legs
+    // unknown and judging prices the whole prompt at the input
+    // rate (rung-3 superset estimate, labelled Estimated).
+    let usage = usage_of(json!({
+        "prompt_tokens": 1000,
+        "completion_tokens": 50,
+        "total_tokens": 1050
+    }))
+    .await;
+    assert_eq!(usage.input_uncached, None);
+    assert_eq!(usage.cache_read, None);
+    assert_eq!(usage.cache_write, None);
+    assert_eq!(usage.output_visible, Some(50));
+    assert_eq!(usage.reasoning, None);
+    assert!(!usage.legs_complete);
+
+    let rates = UsdRates {
+        input_nano: 150_000_000,
+        cache_read_nano: 30_000_000,
+        cache_write_nano: None,
+        output_nano: 500_000_000,
+        reasoning_nano: None,
+        long_context: None,
+    };
+    let (micro_usd, source, legs_complete) = judge_response(Some(&usage), Some(&rates));
+    assert_eq!(micro_usd, 175, "1000 at input (cached inside) + 50 output");
+    assert_eq!(source, CostSource::Estimated);
+    assert!(!legs_complete);
+}
+
+#[tokio::test]
+async fn zai_cached_zero_is_a_known_leg() {
+    // Cold request reporting cached_tokens: 0 — zero is
+    // observed, distinct from the details-absent unknown.
+    let usage = usage_of(json!({
+        "prompt_tokens": 1000,
+        "completion_tokens": 50,
+        "total_tokens": 1050,
+        "prompt_tokens_details": {"cached_tokens": 0}
+    }))
+    .await;
+    assert_eq!(usage.input_uncached, Some(1000));
+    assert_eq!(usage.cache_read, Some(0), "reported zero is a known leg");
+    assert_eq!(usage.cache_write, None);
+    assert_eq!(usage.reasoning, None);
+    assert!(
+        !usage.legs_complete,
+        "write/reasoning legs still unreported"
+    );
 }

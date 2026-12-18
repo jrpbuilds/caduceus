@@ -32,6 +32,14 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/).
   not judged). Docs, wiremock fixtures, and this entry only; no `src/`
   change. Fixtures are synthetic shapes from DeepSeek's documented usage
   schema pending live capture with a maintainer key.
+- **Z.ai (GLM) USD provider row (Tier-2).** The international GLM base
+  `https://api.z.ai/api/paas/v4` is now a documented Tier-2 row: optional
+  `cached_tokens` detail (intermittent), no reasoning count or cache-write
+  leg — responses judge Estimated, exact when cached detail is present and
+  at the input-rate superset when it is not; cached-input storage fees stay
+  excluded from the judged card. Docs, wiremock fixtures, and this entry
+  only; no `src/` change. Fixtures are synthetic shapes from Z.ai's
+  documented schema pending live capture with a maintainer key.
 - **LLM-provider circuit gate for review claims (#615, slice 1).**
   The review dispatch now checks an LLM-scoped circuit row keyed
   by the normalised `llm.base_url` origin alongside the legacy
