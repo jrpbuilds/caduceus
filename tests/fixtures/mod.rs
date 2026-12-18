@@ -26,6 +26,8 @@
 //! churn without signal.
 
 #[cfg(test)]
+mod canonical;
+#[cfg(test)]
 mod crash_point;
 #[cfg(test)]
 mod doctor_report;
@@ -48,6 +50,9 @@ mod script;
 #[cfg(test)]
 mod tempdir;
 
+#[cfg(test)]
+#[allow(unused_imports)]
+pub use canonical::{canonical_bytes, canonical_cases_bytes, sha256_hex, CanonError};
 #[cfg(test)]
 #[allow(unused_imports)]
 pub use crash_point::CrashPoint;

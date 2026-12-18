@@ -11,13 +11,18 @@
 //! (sorted keys, compact, UTF-8, floats refused, cases sorted
 //! by `case_id`, one trailing newline) — duplicated here as a
 //! small standalone reader; the Slice A harness core carries
-//! its own copies and dedupe is deferred.
+//! its own narrower reader; the canonical writer itself is
+//! shared via `tests/fixtures/canonical.rs` (GT1 B3).
 
 use caduceus::review::packs::RUBRIC_VERSION;
 use serde_json::Value;
-use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
+
+#[path = "../fixtures/mod.rs"]
+mod fixtures;
+
+use fixtures::{canonical_bytes, canonical_cases_bytes, sha256_hex};
 
 fn corpus_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/eval/fixtures/seed-corpus")
@@ -27,73 +32,6 @@ fn read_json(rel: &str) -> Value {
     let path = corpus_root().join(rel);
     let raw = std::fs::read_to_string(&path).expect("fixture readable");
     serde_json::from_str(&raw).expect("fixture parses")
-}
-
-fn write_canonical(value: &Value, out: &mut String) {
-    match value {
-        Value::Null => out.push_str("null"),
-        Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
-        Value::Number(n) => {
-            if let Some(i) = n.as_i64() {
-                out.push_str(&i.to_string());
-            } else if let Some(u) = n.as_u64() {
-                out.push_str(&u.to_string());
-            } else {
-                panic!("float in canonical fixture bytes");
-            }
-        }
-        Value::String(s) => out.push_str(&serde_json::to_string(s).expect("string encode")),
-        Value::Array(items) => {
-            out.push('[');
-            for (i, item) in items.iter().enumerate() {
-                if i > 0 {
-                    out.push(',');
-                }
-                write_canonical(item, out);
-            }
-            out.push(']');
-        }
-        Value::Object(map) => {
-            let mut keys: Vec<&String> = map.keys().collect();
-            keys.sort();
-            out.push('{');
-            for (i, key) in keys.iter().enumerate() {
-                if i > 0 {
-                    out.push(',');
-                }
-                out.push_str(&serde_json::to_string(key).expect("key encode"));
-                out.push(':');
-                write_canonical(&map[*key], out);
-            }
-            out.push('}');
-        }
-    }
-}
-
-fn canonical_bytes(value: &Value) -> Vec<u8> {
-    let mut s = String::new();
-    write_canonical(value, &mut s);
-    s.into_bytes()
-}
-
-fn canonical_cases_bytes(cases: &[Value]) -> Vec<u8> {
-    let mut sorted: Vec<Value> = cases.to_vec();
-    sorted.sort_by(|a, b| {
-        a["case_id"]
-            .as_str()
-            .expect("case_id")
-            .cmp(b["case_id"].as_str().expect("case_id"))
-    });
-    let mut bytes = canonical_bytes(&Value::Array(sorted));
-    bytes.push(b'\n');
-    bytes
-}
-
-fn sha256_hex(bytes: &[u8]) -> String {
-    Sha256::digest(bytes)
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect()
 }
 
 fn cases_index() -> Vec<Value> {
@@ -106,7 +44,7 @@ fn cases_index() -> Vec<Value> {
 #[test]
 fn seed_cases_bytes_match_file_and_golden_hash() {
     let on_disk = std::fs::read(corpus_root().join("cases.json")).expect("cases.json bytes");
-    let recomputed = canonical_cases_bytes(&cases_index());
+    let recomputed = canonical_cases_bytes(&cases_index()).expect("canonical cases");
     assert_eq!(
         recomputed, on_disk,
         "committed cases.json is canonical byte-exact"
@@ -438,7 +376,7 @@ fn seed_dedupe_and_case_id_scheme() {
             "diff_hash8": case["diff_hash8"],
             "files": files,
         });
-        let mut bytes = canonical_bytes(&core);
+        let mut bytes = canonical_bytes(&core).expect("canonical core");
         bytes.push(b'\n');
         let expect_id = format!("case-synth-{}", &sha256_hex(&bytes)[..12]);
         assert_eq!(id, expect_id, "synthetic case-id scheme");
@@ -590,7 +528,7 @@ fn seed_prep_bundles_load_and_payload_bytes_bind_labels() {
             "diff_hash8": recomputed8,
             "files": files,
         });
-        let mut bytes = canonical_bytes(&core);
+        let mut bytes = canonical_bytes(&core).expect("canonical core");
         bytes.push(b'\n');
         assert_eq!(
             spec_sha.get(&format!("cases/{id}")).map(String::as_str),
