@@ -45,7 +45,13 @@ sandbox:
 auto_review:
   enabled: true
   # require_ci_pass: true   # default — omit, or set false for fire-on-push
-  # token_ceiling: 6000000  # default — omit for the best experience; launch-point ceiling on tokens per review
+  # token_ceiling: 6000000  # default (3000000 under budget_preset: frugal) — omit for the best experience; launch-point ceiling on tokens per review; an explicit value always wins over the preset default
+  # budget_preset: recommended  # recommended (default) | frugal | expert — scales the finder loop's bucket walls; frugal is geometry-preserving (rounds max(0.6×bucket, 30), tokens/calls scaled by the same ratio)
+  # limits:  # expert only — per-field loop budget overrides; a limits block without budget_preset: expert is rejected at load
+  #   rounds: 96        # each present field replaces that bucket wall; absent fields keep the recommended wall; every value must be > 0
+  #   calls: 384
+  #   tool_bytes: 4194304
+  #   tokens: 3400000
 ```
 
 Before enabling, run `caduceus doctor` to confirm OCI readiness.
@@ -313,7 +319,9 @@ failure, not a silent ignore.
 | `auto_review.require_ci_pass` | `bool` | `true` | `:247` | Gate admission on green CI; `false` restores fire-on-push |
 | `auto_review.cancel_if_merged` | `bool` | `true` | `:251` | Cancel reviews whose PR merges; `false` restores publish-on-merge |
 | `auto_review.merge_poll_interval_seconds` | `u64` | `30` | `:254` | In-flight merge-watcher poll interval; must be `> 0` |
-| `auto_review.token_ceiling` | `u64` | `6000000` | `DEFAULT_TOKEN_CEILING` | Per-review token ceiling, enforced at stage launch points. We recommend leaving this at the default for the best experience: the default is set high so reviews complete properly on projects of any size, and the ceiling only binds on a review whose lanes fail to converge. Enforcement: each finder lane's token wall is capped at this value, and once cumulative spend reaches it the verifier and synth stages are skipped rather than started; the published review then reports the ceiling and its partial coverage. A review never hard-fails mid-run because of this limit. Note the finder lanes run concurrently, so finder-stage spend can overshoot the ceiling before the cumulative check fires — lower it to bound worst-case per-review cost (at the extreme, e.g. `100000`, most reviews publish partial coverage); raise it if your reviews legitimately need more room (the per-review wall-clock limit still applies). Must be `> 0`; `0` is rejected at load |
+| `auto_review.budget_preset` | enum | `recommended` | `BudgetPreset` | Per-review budget posture: `recommended` (default) is behaviour-identical to the pre-preset config; `frugal` scales the finder loop's bucket walls geometry-preserving (rounds `max(0.6×bucket, 30)`, tokens/calls by the same effective ratio, tool bytes unchanged) and defaults `token_ceiling` to `3000000`; `expert` keeps the recommended walls and honours `auto_review.limits`. Any other value is a hard config error at load |
+| `auto_review.limits` | block | absent (no overrides) | `ExpertLimits` | Expert per-field loop-budget overrides (`rounds`/`calls`/`tool_bytes`: `usize`, `tokens`: `u64`); each present field replaces that bucket wall, absent fields keep the recommended wall. Present without `budget_preset: expert` is rejected at load; every value must be `> 0` |
+| `auto_review.token_ceiling` | `u64` | `6000000` (`3000000` under `budget_preset: frugal`) | `DEFAULT_TOKEN_CEILING` / `DEFAULT_TOKEN_CEILING_FRUGAL` | Per-review token ceiling, enforced at stage launch points; an explicit value always wins over the preset default. We recommend leaving this at the default for the best experience: the default is set high so reviews complete properly on projects of any size, and the ceiling only binds on a review whose lanes fail to converge. Enforcement: each finder lane's token wall is capped at this value, and once cumulative spend reaches it the verifier and synth stages are skipped rather than started; the published review then reports the ceiling and its partial coverage. A review never hard-fails mid-run because of this limit. Note the finder lanes run concurrently, so finder-stage spend can overshoot the ceiling before the cumulative check fires — lower it to bound worst-case per-review cost (at the extreme, e.g. `100000`, most reviews publish partial coverage); raise it if your reviews legitimately need more room (the per-review wall-clock limit still applies). Must be `> 0`; `0` is rejected at load |
 | `max_reviews_per_tick` | `u32` | `worker_parallelism × 4` | `:378` | Top-level; `0` = unbounded |
 | `worker_parallelism` | `u32` | `1` | `:415` | Top-level global pool permits (all repos, issues + reviews) |
 | `per_repo_parallelism` | `u32` | `1` | `:433` | Top-level per-repo cap **per tick process** (overlapping ticks multiply it host-wide); effective same-repo concurrency per process = `min(global permits available, per_repo_parallelism)`; must be `> 0` |
