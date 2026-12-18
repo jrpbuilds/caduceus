@@ -55,8 +55,7 @@ use crate::review::{
 /// pool still does not stop lanes); v10 adds the `pool`
 /// break reason (L4-S3: the pool drain-stop is the first
 /// pool-applied stop — a new break-reason value on the wire
-/// mirrors the v7 precedent; serde-defaulted mirror variant
-/// so v≤9 payloads still read); the current assignment
+/// mirrors the v7 precedent); the current assignment
 /// is 10.
 pub const CAPTURE_SCHEMA_VERSION: u32 = 10;
 /// Capture directory name under the daemon state dir.

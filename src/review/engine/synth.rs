@@ -256,7 +256,7 @@ impl CoverageReport {
         } else if lane_stops.iter().any(|(_, label)| {
             matches!(
                 *label,
-                "rounds" | "calls" | "tool_bytes" | "tokens" | "deadline"
+                "rounds" | "calls" | "tool_bytes" | "tokens" | "deadline" | "pool"
             )
         }) {
             Some("lane budget stop")
