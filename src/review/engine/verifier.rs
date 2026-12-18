@@ -370,15 +370,22 @@ pub(super) fn is_transient(error: &CaduceusError) -> bool {
 /// `sends`; decode-attempt accounting is untouched — the resend
 /// is transport recovery, not a new decode try. Non-transient
 /// errors (terminal, refusal-typed, cancelled) return as-is.
+/// The resend honours the caller's deadline like every send:
+/// once it has passed, the transient error stands and no
+/// second launch fires.
 async fn send_with_transient_resend<C: ChatClient>(
     client: &C,
     request: ChatRequest,
     cancel: Option<CancellationToken>,
+    deadline: Option<Instant>,
     sends: &mut u32,
 ) -> CaduceusResult<ChatResponse> {
     *sends += 1;
     match client.complete(request.clone(), cancel.clone()).await {
         Err(error) if is_transient(&error) => {
+            if matches!(deadline, Some(d) if Instant::now() >= d) {
+                return Err(error);
+            }
             *sends += 1;
             client.complete(request, cancel).await
         }
@@ -415,6 +422,7 @@ pub async fn verify_cluster<C: ChatClient>(
         client,
         verifier_request(model, messages.clone()),
         inputs.cancel.clone(),
+        inputs.deadline,
         &mut sends,
     )
     .await
@@ -490,6 +498,7 @@ pub async fn verify_cluster<C: ChatClient>(
                 client,
                 verifier_request(model, repair_messages),
                 inputs.cancel.clone(),
+                inputs.deadline,
                 &mut sends,
             )
             .await

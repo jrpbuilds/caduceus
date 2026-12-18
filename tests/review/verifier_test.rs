@@ -1539,6 +1539,75 @@ async fn transient_resend_recovers_first_and_repair_send() {
     assert_eq!(result.sends, 3, "initial + repair + resend recorded");
 }
 
+/// Slow transient client for the resend-deadline pin: every
+/// send sleeps, then fails transiently.
+struct SlowTransientClient {
+    calls: std::sync::atomic::AtomicUsize,
+}
+
+impl caduceus::llm::client::ChatClient for SlowTransientClient {
+    fn complete(
+        &self,
+        _request: ChatRequest,
+        _cancel: Option<tokio_util::sync::CancellationToken>,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = CaduceusResult<ChatResponse>> + Send + '_>,
+    > {
+        self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Box::pin(async {
+            tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+            Err(CaduceusError::LlmApi {
+                status: 503,
+                message: "slow transient".to_string(),
+            })
+        })
+    }
+}
+
+/// The transient resend honours the verifier deadline: when the
+/// deadline passes during the first (slow, transient) send, no
+/// resend launches — the `TransportTransient` row forms with
+/// the single launched send counted (gen-1 warning on the
+/// retry5 PR).
+#[tokio::test]
+async fn transient_resend_honours_deadline() {
+    let root = tempdir("verifier");
+    let h = harness(&root).await;
+    let prep = prep_for(&h).await;
+
+    let client = SlowTransientClient {
+        calls: std::sync::atomic::AtomicUsize::new(0),
+    };
+    let finding = rep();
+    let mut deadline_inputs = inputs(&h.cfg, None);
+    deadline_inputs.deadline =
+        Some(std::time::Instant::now() + std::time::Duration::from_millis(150));
+    let result = verify_cluster(
+        &client,
+        "fake-model",
+        &finding,
+        &prep,
+        &h.tools,
+        &deadline_inputs,
+    )
+    .await
+    .expect("transient rows, not errors");
+    assert_eq!(
+        result.half,
+        VerifierHalf::Error(GateErrorClass::TransportTransient),
+        "slow transient rows as transient"
+    );
+    assert_eq!(
+        result.sends, 1,
+        "deadline passed mid-send: no resend launched"
+    );
+    assert_eq!(
+        client.calls.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "client saw exactly one launch"
+    );
+}
+
 /// C19 · Transient taxonomy + deadline: 429/5xx/Http row as
 /// TransportTransient (after the one transient resend also
 /// fails); attempts counts decode tries (0 when

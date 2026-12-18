@@ -544,7 +544,7 @@ async fn synth_fallback_triggers_publish_template() {
     // Y1 (F1/F2/F3/F7/F8 cells): every trigger publishes the
     // byte-identical template, the model text absent, exactly
     // one attempt. F4 lives in its own test (needs voice cfg).
-    // The f1 case lives in `synth_transient_resend_once_*` below:
+    // The f1 case lives in `synth_transient_resend_once_*` above:
     // a transient send now resends once before the template, so
     // its attempt accounting differs from this loop's one-shot
     // response-gate cases.
