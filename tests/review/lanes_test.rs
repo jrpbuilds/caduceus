@@ -1447,6 +1447,469 @@ async fn panicking_lane_isolates_without_payload_leak() {
     );
 }
 
+/// Panic-on-Nth-call port: panics inside the future on the
+/// `panic_call`-th (1-based) call routed to one lane, after
+/// recording the request — the L4 S4 lane emits candidates
+/// on earlier calls, then dies mid-loop.
+struct PanicOnCallClient {
+    inner: FakeClient,
+    panic_lane: usize,
+    panic_call: usize,
+    seen: AtomicUsize,
+}
+
+impl ChatClient for PanicOnCallClient {
+    fn complete(
+        &self,
+        request: ChatRequest,
+        cancel: Option<tokio_util::sync::CancellationToken>,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = CaduceusResult<ChatResponse>> + Send + '_>,
+    > {
+        if lane_index_of(&request) == self.panic_lane
+            && self.seen.fetch_add(1, Ordering::SeqCst) + 1 == self.panic_call
+        {
+            self.inner.requests.lock().expect("lock").push(request);
+            return Box::pin(async move {
+                panic!("scripted late lane panic marker");
+            });
+        }
+        self.inner.complete(request, cancel)
+    }
+}
+
+/// L4 S4 (G1) pin: a lane that infra-fails after emitting a
+/// candidate (tool round carrying findings content, then a
+/// transport failure) contributes that finding posthumously
+/// — flagged lane-unavailable: GateOff/provisional via the
+/// L1 gate-off stamp path, never verifier-confirmed, while
+/// live-lane siblings gate normally and the posting names
+/// the failed lane.
+#[tokio::test]
+async fn infra_failed_lane_salvage_publishes_provisional() {
+    let root = tempdir("lanes-salvage-infra");
+    let h = harness(&root, 30).await;
+    let prep = prep_for(&h).await;
+    let mut salvaging = tool_call_response("c1", "read_file", r#"{"path":"src/main.rs"}"#, None);
+    salvaging.content = Some(doc(vec![cand(
+        "warning",
+        "correctness",
+        80,
+        "salvaged correctness claim",
+        "body",
+        Some("src/main.rs"),
+        Some(2),
+        None,
+    )]));
+    let client = FakeClient::no_delay(
+        vec![salvaging],
+        vec![json_response(&doc(vec![cand(
+            "warning",
+            "security",
+            80,
+            "security sibling",
+            "body",
+            Some("src/main.rs"),
+            Some(12),
+            None,
+        )]))],
+        vec![json_response(&doc(vec![cand(
+            "warning",
+            "performance",
+            80,
+            "performance sibling",
+            "body",
+            Some("src/main.rs"),
+            Some(22),
+            None,
+        )]))],
+        vec![verifier_confirmed(), verifier_confirmed()],
+    );
+    script_error(
+        &client,
+        0,
+        1,
+        CaduceusError::Other("transport down".to_string()),
+    );
+    let mut inp = inputs(&h.cfg);
+    inp.use_tools = true;
+    let (result, capture) = run_engine(&client, &prep, &h.tools, &inp)
+        .await
+        .expect("engine run");
+    validate_review_result_v3(&result).expect("valid v3");
+    let review = result.review.expect("review present");
+    assert_eq!(
+        review.findings.len(),
+        3,
+        "salvaged finding survives its lane"
+    );
+    let salvaged = review
+        .findings
+        .iter()
+        .find(|f| f.title == "salvaged correctness claim")
+        .expect("salvaged row present");
+    assert_eq!(
+        salvaged.source_finder, "core/correctness",
+        "salvage keeps its lane stamp"
+    );
+    assert_eq!(
+        salvaged.gate,
+        Some(GateStratum::GateOff),
+        "salvage rides the gate-off stamp"
+    );
+    assert!(
+        salvaged.verifier.is_none(),
+        "salvage is never verifier-confirmed"
+    );
+    for sibling in review
+        .findings
+        .iter()
+        .filter(|f| f.title != "salvaged correctness claim")
+    {
+        assert_ne!(
+            sibling.gate,
+            Some(GateStratum::GateOff),
+            "live-lane siblings still gate normally"
+        );
+        assert!(
+            sibling.verifier.is_some(),
+            "live-lane siblings are verified"
+        );
+    }
+    assert!(
+        result
+            .meta
+            .degraded_reason
+            .as_deref()
+            .is_some_and(|note| note.contains("core/correctness failed")),
+        "posting names the failed lane"
+    );
+    assert!(
+        review.summary.contains("Provisional"),
+        "salvage renders provisional"
+    );
+    assert_eq!(
+        verifier_send_count(&client),
+        2,
+        "verifier never sees the salvaged row"
+    );
+    assert!(
+        capture
+            .lane_failures
+            .iter()
+            .any(|f| f.lane == "core/correctness"),
+        "capture records the failed lane"
+    );
+}
+
+/// L4 S4 panic pin: a lane that panics AFTER emitting a
+/// candidate still carries nothing — the salvage
+/// accumulator unwinds with the lane and the panic
+/// conversion stays empty by construction.
+#[tokio::test]
+async fn panicking_lane_after_emission_carries_no_salvage() {
+    let root = tempdir("lanes-salvage-panic");
+    let h = harness(&root, 30).await;
+    let prep = prep_for(&h).await;
+    let mut emitting = tool_call_response("c1", "read_file", r#"{"path":"src/main.rs"}"#, None);
+    emitting.content = Some(doc(vec![cand(
+        "warning",
+        "correctness",
+        80,
+        "panic-lane claim",
+        "body",
+        Some("src/main.rs"),
+        Some(2),
+        None,
+    )]));
+    let client = PanicOnCallClient {
+        inner: FakeClient::no_delay(
+            vec![emitting],
+            vec![json_response(&doc(vec![cand(
+                "warning",
+                "security",
+                80,
+                "security sibling",
+                "body",
+                Some("src/main.rs"),
+                Some(12),
+                None,
+            )]))],
+            vec![json_response(&doc(vec![cand(
+                "warning",
+                "performance",
+                80,
+                "performance sibling",
+                "body",
+                Some("src/main.rs"),
+                Some(22),
+                None,
+            )]))],
+            vec![verifier_confirmed(), verifier_confirmed()],
+        ),
+        panic_lane: 0,
+        panic_call: 2,
+        seen: AtomicUsize::new(0),
+    };
+    let mut inp = inputs(&h.cfg);
+    inp.use_tools = true;
+    let (result, _capture) = run_engine(&client, &prep, &h.tools, &inp)
+        .await
+        .expect("engine run");
+    validate_review_result_v3(&result).expect("valid v3");
+    let rendered = format!("{result:?}");
+    let review = result.review.expect("review present");
+    assert_eq!(review.findings.len(), 2, "only live-lane findings publish");
+    assert!(
+        review
+            .findings
+            .iter()
+            .all(|f| f.source_finder != "core/correctness"),
+        "panic salvage carries nothing from the dead lane"
+    );
+    assert!(
+        !rendered.contains("panic-lane claim"),
+        "emitted-then-panicked candidate never reaches the document"
+    );
+    assert!(
+        result
+            .meta
+            .degraded_reason
+            .as_deref()
+            .is_some_and(|note| note.contains("core/correctness failed")),
+        "posting names the panicked lane"
+    );
+    assert_eq!(
+        result.meta.lane_failures.len(),
+        1,
+        "panicked lane recorded once on the wire"
+    );
+    assert_eq!(
+        result.meta.lane_failures[0].lane, "core/correctness",
+        "panic attributed to the correctness lane"
+    );
+}
+
+/// L4 S4 harvest-discipline pin: prose content on a tool
+/// round harvests nothing (parse failure swallowed), and
+/// the lane's later infra failure salvages only failure
+/// accounting — no GateOff rows appear.
+#[tokio::test]
+async fn prose_tool_round_harvests_no_salvage() {
+    let root = tempdir("lanes-salvage-prose");
+    let h = harness(&root, 30).await;
+    let prep = prep_for(&h).await;
+    let mut prose = tool_call_response("c1", "read_file", r#"{"path":"src/main.rs"}"#, None);
+    prose.content = Some("Let me look at the code first.".to_string());
+    let client = FakeClient::no_delay(
+        vec![prose],
+        vec![json_response(&doc(vec![cand(
+            "warning",
+            "security",
+            80,
+            "security sibling",
+            "body",
+            Some("src/main.rs"),
+            Some(12),
+            None,
+        )]))],
+        vec![json_response(&doc(vec![cand(
+            "warning",
+            "performance",
+            80,
+            "performance sibling",
+            "body",
+            Some("src/main.rs"),
+            Some(22),
+            None,
+        )]))],
+        vec![verifier_confirmed(), verifier_confirmed()],
+    );
+    script_error(
+        &client,
+        0,
+        1,
+        CaduceusError::Other("transport down".to_string()),
+    );
+    let mut inp = inputs(&h.cfg);
+    inp.use_tools = true;
+    let (result, _capture) = run_engine(&client, &prep, &h.tools, &inp)
+        .await
+        .expect("engine run");
+    validate_review_result_v3(&result).expect("valid v3");
+    let review = result.review.expect("review present");
+    assert_eq!(review.findings.len(), 2, "prose harvest adds no findings");
+    assert!(
+        review
+            .findings
+            .iter()
+            .all(|f| f.gate != Some(GateStratum::GateOff)),
+        "no GateOff salvage rows from prose"
+    );
+    assert!(
+        result
+            .meta
+            .degraded_reason
+            .as_deref()
+            .is_some_and(|note| note.contains("core/correctness failed")),
+        "posting still names the failed lane"
+    );
+}
+
+/// L4 S4 gen-1 pin (PR #686): salvage captures past the
+/// per-lane keep cap are recorded as over_cap drops, not
+/// silently discarded — two harvest rounds of 20 candidates
+/// keep 25 and drop-account the other 15.
+#[tokio::test]
+async fn salvage_over_cap_records_drop_accounting() {
+    let root = tempdir("lanes-salvage-overcap");
+    let h = harness(&root, 90).await;
+    let prep = prep_for(&h).await;
+    let round = |base: u64, tag: &str| {
+        let mut resp = tool_call_response("c1", "read_file", r#"{"path":"src/main.rs"}"#, None);
+        resp.content = Some(doc((0..20u64)
+            .map(|i| {
+                cand(
+                    "warning",
+                    "correctness",
+                    80,
+                    &format!("salvaged over cap {tag} claim {i}"),
+                    "body",
+                    Some("src/main.rs"),
+                    Some(base + i * 2),
+                    None,
+                )
+            })
+            .collect()));
+        resp
+    };
+    let client = FakeClient::no_delay(
+        vec![round(2, "first"), round(42, "second")],
+        vec![json_response(&doc(vec![cand(
+            "warning",
+            "security",
+            80,
+            "security sibling",
+            "body",
+            Some("src/main.rs"),
+            Some(84),
+            None,
+        )]))],
+        vec![json_response(&doc(vec![cand(
+            "warning",
+            "performance",
+            80,
+            "performance sibling",
+            "body",
+            Some("src/main.rs"),
+            Some(86),
+            None,
+        )]))],
+        vec![verifier_confirmed(), verifier_confirmed()],
+    );
+    script_error(
+        &client,
+        0,
+        2,
+        CaduceusError::Other("transport down".to_string()),
+    );
+    let mut inp = inputs(&h.cfg);
+    inp.use_tools = true;
+    let (result, capture) = run_engine(&client, &prep, &h.tools, &inp)
+        .await
+        .expect("engine run");
+    validate_review_result_v3(&result).expect("valid v3");
+    let over_cap_rows = capture
+        .finder_drops
+        .iter()
+        .filter(|d| d.reason == "over_cap" && d.label.contains("salvaged over cap"))
+        .count();
+    assert_eq!(
+        over_cap_rows, 15,
+        "accumulator truncation past the keep cap is drop-accounted"
+    );
+    let review = result.review.expect("review present");
+    assert!(
+        review
+            .findings
+            .iter()
+            .any(|f| f.source_finder == "core/correctness" && f.gate == Some(GateStratum::GateOff)),
+        "kept salvage still publishes GateOff"
+    );
+}
+
+/// L4 S4 gen-3 pin (PR #686): per-item decode failures in a
+/// harvested document ride the failure's suspect counter,
+/// so capture accounting matches the salvaged drops.
+#[tokio::test]
+async fn salvage_suspect_decode_failures_ride_failure() {
+    let root = tempdir("lanes-salvage-suspect");
+    let h = harness(&root, 30).await;
+    let prep = prep_for(&h).await;
+    let mut emitting = tool_call_response("c1", "read_file", r#"{"path":"src/main.rs"}"#, None);
+    emitting.content = Some(format!(
+        "{{\"findings\":[{}, {{\"bogus\":true}}]}}",
+        cand(
+            "warning",
+            "correctness",
+            80,
+            "salvaged suspect claim",
+            "body",
+            Some("src/main.rs"),
+            Some(2),
+            None,
+        )
+    ));
+    let client = FakeClient::no_delay(
+        vec![emitting],
+        vec![json_response(&doc(vec![cand(
+            "warning",
+            "security",
+            80,
+            "security sibling",
+            "body",
+            Some("src/main.rs"),
+            Some(12),
+            None,
+        )]))],
+        vec![json_response(&doc(vec![cand(
+            "warning",
+            "performance",
+            80,
+            "performance sibling",
+            "body",
+            Some("src/main.rs"),
+            Some(22),
+            None,
+        )]))],
+        vec![verifier_confirmed(), verifier_confirmed()],
+    );
+    script_error(
+        &client,
+        0,
+        1,
+        CaduceusError::Other("transport down".to_string()),
+    );
+    let mut inp = inputs(&h.cfg);
+    inp.use_tools = true;
+    let (result, capture) = run_engine(&client, &prep, &h.tools, &inp)
+        .await
+        .expect("engine run");
+    validate_review_result_v3(&result).expect("valid v3");
+    assert_eq!(
+        capture.suspect_decode_failures, 1,
+        "salvaged suspect decode failure counted once"
+    );
+    let review = result.review.expect("review present");
+    assert!(
+        review
+            .findings
+            .iter()
+            .any(|f| f.title == "salvaged suspect claim" && f.gate == Some(GateStratum::GateOff)),
+        "valid sibling from the same document salvages GateOff"
+    );
+}
+
 /// Order-4 second-pair: lanes completing in reverse spawn
 /// order (performance, security, correctness) keep their
 /// outcomes paired to their lanes — the slow correctness
