@@ -283,12 +283,16 @@ impl SizeRotatingWriter {
 
 impl Write for SizeRotatingWriter {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        if self.rotation_enabled() {
+        // Suppress the resync reopen as well as rotation while a
+        // partial write is in flight: if another process rotated
+        // the live file mid-record, resyncing here would reopen
+        // the fresh live path and land this record's tail there
+        // while its head sits in the archive (#474). The
+        // remainder finishes in the current handle; resync defers
+        // to the next record boundary.
+        if !self.partial_in_flight && self.rotation_enabled() {
             self.resync_live_file();
         }
-        // Suppress rotation (and its retry) while a partial write
-        // is in flight: rotating here would split one record
-        // across the live/archive boundary (#474).
         if !self.partial_in_flight && self.rotation_configured() && self.len >= self.max_bytes {
             if self.rotation_broken {
                 self.writes_since_retry = self.writes_since_retry.saturating_add(1);

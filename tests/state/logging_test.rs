@@ -463,18 +463,58 @@ fn size_rotating_writer_failed_retry_stays_latched_until_next_gate() {
 fn size_rotating_writer_partial_write_never_splits_record_across_rotation() {
     // #474: tracing-appender's worker drives records through
     // `write_all`, which loops `write` until the buffer is
-    // consumed. A partial `write` mid-record must suppress the
-    // rotation check on the next call so the record's tail can
-    // never land in an archive while its head stays live.
+    // consumed. A partial `write` mid-record must suppress BOTH
+    // the rotation check and the live-file resync on the next
+    // call, so the record's tail can never land in a different
+    // file than its head — whether the boundary move came from
+    // this writer's own rotation or from a concurrent process
+    // rotating the live file (overlapping ticks are supported).
     //
     // A regular-file `write` only returns short when a limit
     // caps it, so force one with `RLIMIT_FSIZE`: capping the
     // file 10 bytes past the seeded length makes the kernel
     // write the record short (10 of 16 bytes), exactly the
-    // partial-write shape `write_all` then retries. The limit
-    // and SIGXFSZ disposition are restored immediately after
-    // the capped write, before any assertion can panic; the
-    // gate also runs each test in its own process (nextest).
+    // partial-write shape `write_all` then retries. A drop
+    // guard restores the limit and SIGXFSZ disposition on every
+    // exit path; the gate also runs each test in its own
+    // process (nextest), so the process-wide cap stays scoped.
+    struct FileSizeCap {
+        saved: libc::rlimit,
+        prev_handler: usize,
+    }
+    impl FileSizeCap {
+        fn install(cur: u64) -> Self {
+            let mut saved = libc::rlimit {
+                rlim_cur: 0,
+                rlim_max: 0,
+            };
+            assert_eq!(
+                unsafe { libc::getrlimit(libc::RLIMIT_FSIZE, &mut saved) },
+                0
+            );
+            // The default SIGXFSZ action kills the process;
+            // ignore it so the capped write returns short.
+            let prev_handler = unsafe { libc::signal(libc::SIGXFSZ, libc::SIG_IGN) };
+            let capped = libc::rlimit {
+                rlim_cur: cur,
+                rlim_max: saved.rlim_max,
+            };
+            assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_FSIZE, &capped) }, 0);
+            Self {
+                saved,
+                prev_handler,
+            }
+        }
+    }
+    impl Drop for FileSizeCap {
+        fn drop(&mut self) {
+            unsafe {
+                libc::setrlimit(libc::RLIMIT_FSIZE, &self.saved);
+                libc::signal(libc::SIGXFSZ, self.prev_handler);
+            }
+        }
+    }
+
     let root = tempdir("rotate-partial-record");
     let path = root.join("processor.log");
     let mut writer = SizeRotatingWriter::open(&path, 32, 2).expect("open");
@@ -487,58 +527,47 @@ fn size_rotating_writer_partial_write_never_splits_record_across_rotation() {
     // then (after the short return) a retry with the unwritten
     // remainder. The capped first write lands 10 of 16 bytes.
     let rec2 = b"{\"n\":222222222}\n";
-    let mut saved = libc::rlimit {
-        rlim_cur: 0,
-        rlim_max: 0,
+    let head_result = {
+        let _cap = FileSizeCap::install(34);
+        writer.write(rec2)
     };
-    assert_eq!(
-        unsafe { libc::getrlimit(libc::RLIMIT_FSIZE, &mut saved) },
-        0
-    );
-    // The default SIGXFSZ action kills the process; ignore it so
-    // the capped write returns a short count instead.
-    let prev_handler = unsafe { libc::signal(libc::SIGXFSZ, libc::SIG_IGN) };
-    let capped = libc::rlimit {
-        rlim_cur: 34,
-        rlim_max: saved.rlim_max,
-    };
-    assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_FSIZE, &capped) }, 0);
-    let head_result = writer.write(rec2);
-    assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_FSIZE, &saved) }, 0);
-    unsafe {
-        libc::signal(libc::SIGXFSZ, prev_handler);
-    }
     assert_eq!(
         head_result.expect("head chunk"),
         10,
         "the rlimit must force a genuinely short write"
     );
-    // len = 34 >= 32, but a partial write is in flight: this
-    // retry — `write_all`'s second call with the unwritten
-    // remainder — must append WITHOUT rotating first. That is
-    // the exact moment the unguarded writer split the record
-    // across the live/archive boundary.
+    // len = 34 >= 32 and a partial write is in flight. Another
+    // process rotates the live file mid-record (rename to `.1`,
+    // fresh live created). The remainder retry must finish in
+    // the CURRENT handle — now the `.1` inode — without rotating
+    // and without resyncing onto the fresh live path. Either
+    // guard missing splits the record across the boundary.
+    std::fs::rename(&path, archive_path(&path, 1)).unwrap();
+    std::fs::write(&path, b"").unwrap();
     assert_eq!(
         writer.write(&rec2[10..]).expect("remainder"),
         rec2.len() - 10
     );
-    assert!(
-        !archive_path(&path, 1).exists(),
-        "rotation must be suppressed while a partial write is in flight"
-    );
-    // Record complete and over the cap: the next write rotates.
-    writer
-        .write_all(b"{\"n\":3}\n")
-        .expect("next record rotates");
-    writer.flush().expect("flush");
-    drop(writer);
-
     let archived = std::fs::read_to_string(archive_path(&path, 1)).expect("archive");
-    let expected_archive = "{\"n\":1}\n{\"n\":1}\n{\"n\":1}\n{\"n\":222222222}\n";
-    assert_eq!(archived, expected_archive, "archive lines must stay intact");
+    assert_eq!(
+        archived, "{\"n\":1}\n{\"n\":1}\n{\"n\":1}\n{\"n\":222222222}\n",
+        "the whole record must land in the file its head started in"
+    );
     for line in archived.lines() {
         let _: serde_json::Value = serde_json::from_str(line).expect("archive line is intact JSON");
     }
+    assert_eq!(
+        std::fs::read_to_string(&path).expect("live"),
+        "",
+        "the remainder must not resync onto the fresh live file mid-record"
+    );
+    // Record complete: the next write resyncs onto the fresh
+    // live path and appends there.
+    writer
+        .write_all(b"{\"n\":3}\n")
+        .expect("next record resyncs");
+    writer.flush().expect("flush");
+    drop(writer);
     assert_eq!(std::fs::read_to_string(&path).expect("live"), "{\"n\":3}\n");
 }
 
