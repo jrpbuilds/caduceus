@@ -494,6 +494,42 @@ async fn retention_prunes_old_backups_on_tick() {
 }
 
 #[tokio::test]
+async fn orphan_temp_artifacts_recovered_on_tick() {
+    let base = tempfile::Builder::new()
+        .prefix("caduceus-tick-tmp-recovery-")
+        .tempdir_in(std::env::current_dir().unwrap())
+        .expect("base");
+    let state_dir = base.path().join("state");
+    std::fs::create_dir_all(&state_dir).expect("mkdir state");
+
+    // Orphan from an interrupted atomic write: `<target>.tmp.<16hex>`.
+    let orphan = state_dir.join("state.json.tmp.a1b2c3d4e5f6a7b8");
+    std::fs::write(&orphan, b"orphan").expect("write orphan");
+    // A non-matching `.tmp.` name (suffix is not 16 hex chars) and an
+    // operator sentinel must both survive the recovery sweep.
+    let non_matching = state_dir.join("state.json.tmp.short");
+    std::fs::write(&non_matching, b"keep").expect("write non-matching");
+    let sentinel = state_dir.join("operator-note.txt");
+    std::fs::write(&sentinel, b"operator data").expect("write sentinel");
+
+    let cfg = tick_config(base.path(), vec!["owner/r".to_string()], None, None);
+    let server = MockServer::start().await;
+    let outcome = run_tick(cfg, &server).await.expect("tick");
+
+    assert_eq!(outcome, TickOutcome::IdleEmpty);
+    assert!(!orphan.exists(), "orphaned temp must be recovered by the tick");
+    assert!(
+        non_matching.exists(),
+        "non-matching .tmp. name must survive recovery"
+    );
+    assert_eq!(
+        std::fs::read(&sentinel).expect("read sentinel"),
+        b"operator data",
+        "operator file must be untouched"
+    );
+}
+
+#[tokio::test]
 async fn run_artifact_retention_sweep_on_tick() {
     let base = tempfile::Builder::new()
         .prefix("caduceus-tick-runs-retention-")

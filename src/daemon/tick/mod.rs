@@ -11,7 +11,9 @@
 //!
 //! 1. Load + validate config, initialise structured logging.
 //! 2. Take the whole-tick [`DaemonLock`]. On contention return
-//!    [`TickOutcome::SkippedConcurrent`] / exit 0.
+//!    [`TickOutcome::SkippedConcurrent`] / exit 0. Orphaned
+//!    atomic-write temporaries in the state root are recovered
+//!    right after the leadership check.
 //! 3. Open [`StateStore`], [`MetaStore`], [`CadenceGate`], and
 //!    enforce the rate-limit and cadence gates; persist
 //!    `last_tick_started` and the gated outcome.
@@ -536,6 +538,25 @@ pub async fn tick_inner(
     // contention. State-mutation sections below acquire the
     // lock again via `LeaderToken::with_lock`.
     drop(_leader_guard);
+
+    // 1.5. Recover orphaned atomic-write temporaries in the
+    //      state root (`<target>.tmp.<16hex>` left behind by
+    //      interrupted writes). Best-effort like the 3.5
+    //      retention sweeps: a failure logs and never aborts
+    //      the tick. Deliberately not cadence-gated — crash
+    //      cleanup is one directory scan, and orphans from
+    //      interrupted CLI writes between ticks are collected
+    //      too.
+    match crate::infra::install::recover_temp_artifacts(&state_dir) {
+        Ok(0) => {}
+        Ok(removed) => info!(removed, "orphaned temp artifacts recovered"),
+        Err(err) => {
+            tracing::warn!(
+                error = %err,
+                "temp artifact recovery failed; continuing tick"
+            )
+        }
+    }
 
     // 2. Open the metadata + state stores and enforce the
     //    rate-limit and cadence gates.
