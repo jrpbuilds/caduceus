@@ -2073,6 +2073,18 @@ fn coverage_report_partial_precedence() {
     let stopped = CoverageReport::new(&prep, &all_read, &rounds_stops, false, 3, false);
     assert_eq!(stopped.partial_reason, Some("lane budget stop"));
 
+    // Non-budget stops (decode / no-progress) must not be
+    // mislabelled as budget stops (gen-1 suggestion).
+    for label in ["decode", "no_progress_strikes", "no_progress_occurrence"] {
+        let stops = vec![("core/correctness".to_string(), label)];
+        let report = CoverageReport::new(&prep, &all_read, &stops, false, 3, false);
+        assert_eq!(
+            report.partial_reason,
+            Some("lane did not converge"),
+            "{label} stop is not a budget stop"
+        );
+    }
+
     let unavailable = CoverageReport::new(&prep, &all_read, &clean_stops, false, 3, true);
     assert_eq!(unavailable.partial_reason, Some("lane unavailable"));
 

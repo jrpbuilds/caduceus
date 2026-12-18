@@ -156,7 +156,10 @@ pub enum StallNudgeOutcome {
 /// Per-lane finder-loop aggregates (#581): counters tapped
 /// from `run_finder_loop` locals so detector calibration can
 /// be measured from captures. Every field is a count, a bool,
-/// a closed enum, or a round index — no model-supplied text.
+/// a closed enum, or a round index — no model-supplied text —
+/// except `paths_read`, which holds tap-maintained
+/// repo-relative paths for coverage accounting (internal
+/// only; the capture wire row stays counts-only).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct FinderLoopStats {
     /// Prompt-sending loop iterations (repair-continue rounds

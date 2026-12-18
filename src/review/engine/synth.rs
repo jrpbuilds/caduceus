@@ -173,7 +173,8 @@ impl CoverageReport {
     /// Ok lanes, per-lane stop labels, and the run-level facts
     /// (ceiling bound at either launch point, lanes that ran,
     /// lanes lost to failure/skip). Precedence: token ceiling,
-    /// then no lane ran, then a non-clean lane stop, then a
+    /// then no lane ran, then a budget-type lane stop, then a
+    /// non-converged lane stop (decode / no-progress), then a
     /// lost lane, then unexamined files remain.
     pub fn new(
         prep: &PrepBundle,
@@ -213,8 +214,15 @@ impl CoverageReport {
             Some("token ceiling")
         } else if lanes_ran == 0 {
             Some("no finder lane ran")
-        } else if lane_stops.iter().any(|(_, label)| *label != "clean") {
+        } else if lane_stops.iter().any(|(_, label)| {
+            matches!(
+                *label,
+                "rounds" | "calls" | "tool_bytes" | "tokens" | "deadline"
+            )
+        }) {
             Some("lane budget stop")
+        } else if lane_stops.iter().any(|(_, label)| *label != "clean") {
+            Some("lane did not converge")
         } else if lane_unavailable {
             Some("lane unavailable")
         } else if not_examined > 0 {
