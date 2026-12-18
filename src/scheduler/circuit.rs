@@ -218,6 +218,35 @@ impl CircuitStore {
         Self { conn, config }
     }
 
+    /// The store's breaker configuration.
+    pub fn config(&self) -> &CircuitConfig {
+        &self.config
+    }
+
+    /// Stamp `last_probe_at` on an existing row without changing
+    /// its state. Backs the LLM circuit's single-flight
+    /// forced-probe marking (#615 slice 1): at max-degraded age
+    /// `try_admit` returns `MaxDegradedAgeExceeded` with no state
+    /// write, so the first admitted forced probe persists this
+    /// mark and later admissions observe it and block until an
+    /// outcome lands. The caller owns the pending policy (which
+    /// mark ages count as in-flight).
+    pub fn mark_forced_probe(
+        &self,
+        scope: &str,
+        scope_id: &str,
+        clock: &dyn Clock,
+    ) -> CaduceusResult<()> {
+        let now = clock.now_unix();
+        self.conn
+            .execute(
+                "UPDATE circuit_state SET last_probe_at = ?1 WHERE scope = ?2 AND scope_id = ?3",
+                params![now, scope, scope_id],
+            )
+            .map_err(|e| CaduceusError::Other(format!("circuit forced-probe mark: {e}")))?;
+        Ok(())
+    }
+
     /// Record an infrastructure failure for the given scope and
     /// scope_id. Returns the updated [`CircuitRecord`].
     ///
