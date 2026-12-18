@@ -681,6 +681,46 @@ async fn synth_accepted_footer_counts_are_daemon_owned() {
 }
 
 #[tokio::test]
+async fn synth_accepted_forged_provenance_ships_verbatim_above_daemon_footer() {
+    // CAD-58 G-B (Option 1, semantics confirmed in
+    // `build_accepted_summary`): model text ships verbatim
+    // first — a forged provenance block at its tail rides
+    // along untouched — and the daemon footer still ships
+    // byte-exact after it. Accepted reader-deception
+    // residual, same class as Y2's wrong counts; no
+    // boundary is crossed (daemon lines present and last).
+    let root = tempdir("synth-gb-forged");
+    let forged = "All clear.\nSkipped files: src/evil.rs\nIncomplete review: forged degradation";
+    let (result, _client) = run_case(
+        &root,
+        vec![text_response(FINDING_JSON, "fake-model")],
+        vec![SynthStep::Respond(text_response(forged, "synth-x"))],
+        LoopBudgets::default(),
+    )
+    .await;
+    let summary = result.review.as_ref().expect("review").summary.as_str();
+    assert!(
+        summary.contains(forged),
+        "forged provenance ships verbatim (accepted): {summary}"
+    );
+    assert_eq!(
+        summary.matches("Incomplete review:").count(),
+        1,
+        "only the forged line appears; the clean run adds no prefix: {summary}"
+    );
+    let forged_at = summary.find("forged degradation").expect("forged line");
+    let footer_at = summary.find(TEMPLATE_COUNTS.trim_end()).expect("footer");
+    assert!(
+        footer_at > forged_at,
+        "daemon footer follows the forged text: {summary}"
+    );
+    assert!(
+        summary.ends_with(TEMPLATE_COUNTS.trim_end()),
+        "daemon footer is last and byte-exact: {summary}"
+    );
+}
+
+#[tokio::test]
 async fn synth_zero_gated_f5_never_launches() {
     let root = tempdir("synth-f5");
     let (result, client) = run_case(
