@@ -1183,6 +1183,12 @@ fn paired_cluster_bootstrap(
     if clusters.is_empty() || total_units == 0 || iterations == 0 {
         return (f64::NEG_INFINITY, f64::INFINITY);
     }
+    // Empty clusters carry no units; drop them so a replicate
+    // can never resample its way to zero units (NaN diff).
+    let clusters: Vec<&PairedCluster> = clusters
+        .iter()
+        .filter(|(_, units)| !units.is_empty())
+        .collect();
     let mut rng = SplitMix64(seed);
     let mut diffs: Vec<f64> = Vec::with_capacity(iterations);
     for _ in 0..iterations {
@@ -1284,8 +1290,12 @@ fn render_adoption_readout(inputs: &AdoptionInputs) -> String {
         format!("margin M(N)={m:.1}pt at N={}", inputs.n_gold),
         format!("verdict: {verdict}"),
     ];
-    if inputs.carve_out {
+    if inputs.carve_out && inputs.saving_proven {
         lines.push("path: coverage carve-out — pure waste fix, burden on the claimant".to_string());
+    } else if inputs.carve_out {
+        lines.push(
+            "path: coverage carve-out claim not honoured — waste saving unproven".to_string(),
+        );
     }
     if inputs.n_gold < 50 {
         lines.push("provisional — single-repo corpus".to_string());
@@ -1369,6 +1379,14 @@ fn gt1_b4_bootstrap_known_answer_and_edges() {
         paired_cluster_bootstrap(&[], 500, 7),
         (f64::NEG_INFINITY, f64::INFINITY)
     );
+
+    // Empty clusters mixed with unit-bearing ones: dropped
+    // before resampling, so no replicate lands on zero units.
+    let mixed: Vec<PairedCluster> = vec![
+        ("pr-empty".to_string(), vec![]),
+        ("pr-1".to_string(), vec![(true, false)]),
+    ];
+    assert_eq!(paired_cluster_bootstrap(&mixed, 100, 0), (-100.0, -100.0));
 }
 
 #[test]
@@ -1461,6 +1479,16 @@ fn gt1_b4_readout_labels_and_tuning_use() {
     assert!(out.contains("coverage carve-out"), "{out}");
     assert!(out.contains("burden on the claimant"), "{out}");
     assert!(out.contains("verdict: ADOPT"), "{out}");
+
+    // Carve-out claimed without the waste proof: no bypass
+    // line, an explicit not-honoured line instead.
+    let mut unproven_carve = gt1_b4_inputs((-30.0, -5.0), (-30.0, -5.0));
+    unproven_carve.carve_out = true;
+    unproven_carve.saving_proven = false;
+    let out = render_adoption_readout(&unproven_carve);
+    assert!(out.contains("verdict: REJECT"), "{out}");
+    assert!(out.contains("not honoured"), "{out}");
+    assert!(!out.contains("path: coverage carve-out —"), "{out}");
 
     // Adoption increments tuning_uses on the provenance and
     // the incremented case still validates.
