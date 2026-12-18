@@ -440,6 +440,16 @@ async fn synth_fallback_triggers_publish_template() {
             Some("synth-x"),
         ),
         (
+            "f7-nested-blockquote",
+            SynthStep::Respond(text_response("Summary\n> > ```\ncode fence", "synth-x")),
+            Some("synth-x"),
+        ),
+        (
+            "f7-list-item",
+            SynthStep::Respond(text_response("Summary\n- ~~~\ncode fence", "synth-x")),
+            Some("synth-x"),
+        ),
+        (
             "f7-marker",
             SynthStep::Respond(text_response(
                 "Provisional: no verifier yet — summary",
