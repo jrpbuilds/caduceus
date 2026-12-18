@@ -326,8 +326,9 @@ impl SynthOutcome {
 
 /// One synth stage result. `accepted_text` is `Some` only on
 /// [`SynthOutcome::Accepted`] (scrubbed model text);
-/// `attempts` is 0 for the F5/F6 no-call outcomes and 1 for
-/// every launched call; `model` is the completed call's
+/// `attempts` is 0 for the F5/F6 no-call outcomes, 1 for a
+/// launched call, and 2 when the one transient resend also
+/// launched; `model` is the completed call's
 /// reported model — stamped iff a call completed, never the
 /// configured name (WA-5).
 #[derive(Debug)]
@@ -351,11 +352,16 @@ impl SynthStageResult {
         }
     }
 
-    fn fallback(outcome: SynthOutcome, model: Option<String>, usage: Option<TokenUsage>) -> Self {
+    fn fallback(
+        outcome: SynthOutcome,
+        model: Option<String>,
+        usage: Option<TokenUsage>,
+        attempts: u32,
+    ) -> Self {
         Self {
             accepted_text: None,
             outcome,
-            attempts: 1,
+            attempts,
             model,
             usage,
         }
@@ -461,9 +467,12 @@ fn fence_shaped(line: &str) -> bool {
     t.starts_with("```") || t.starts_with("~~~")
 }
 
-/// Run the one synth call and judge its reply in acceptance
-/// order F8→F2→scrub(F9)→F3→F4→F7 (2.3 slice 3). The caller
-/// owns the F5/F6 pre-launch short-circuits. Only `Cancelled`
+/// Run the synth call and judge its reply in acceptance
+/// order F8→F2→scrub(F9)→F3→F4→F7 (2.3 slice 3). A transient
+/// provider failure resends exactly once before the F1
+/// template forms; refusals and non-transient errors never
+/// resend. The caller owns the F5/F6 pre-launch
+/// short-circuits. Only `Cancelled`
 /// propagates as `Err`; every other failure is a fallback
 /// outcome with the template left to the caller. Stray
 /// `tool_calls` are shape-rejected whole — never executed.
@@ -484,7 +493,16 @@ pub async fn run_synth<C: ChatClient>(
         ],
     );
     request.reasoning_effort = Some(ReasoningEffort::Low);
-    let response = match client.complete(request, cancel).await {
+    // One launch, plus exactly one resend when the first outcome
+    // is a transient provider failure (the class that classifies
+    // Infrastructure and requeues): a recovering gateway should
+    // not cost this run its summary. Refusals and non-transient
+    // errors are deterministic — template at once, no resend.
+    // `launched` counts launched sends for the result's
+    // `attempts`.
+    let mut launched: u32 = 1;
+    let first = client.complete(request.clone(), cancel.clone()).await;
+    let response = match first {
         Ok(response) => response,
         Err(CaduceusError::Cancelled) => return Err(CaduceusError::Cancelled),
         Err(CaduceusError::ModelRefusal { .. }) => {
@@ -492,13 +510,38 @@ pub async fn run_synth<C: ChatClient>(
                 SynthOutcome::FallbackRefused,
                 None,
                 None,
+                launched,
             ));
+        }
+        Err(error) if super::verifier::is_transient(&error) => {
+            launched += 1;
+            match client.complete(request, cancel).await {
+                Ok(response) => response,
+                Err(CaduceusError::Cancelled) => return Err(CaduceusError::Cancelled),
+                Err(CaduceusError::ModelRefusal { .. }) => {
+                    return Ok(SynthStageResult::fallback(
+                        SynthOutcome::FallbackRefused,
+                        None,
+                        None,
+                        launched,
+                    ));
+                }
+                Err(_) => {
+                    return Ok(SynthStageResult::fallback(
+                        SynthOutcome::FallbackF1,
+                        None,
+                        None,
+                        launched,
+                    ));
+                }
+            }
         }
         Err(_) => {
             return Ok(SynthStageResult::fallback(
                 SynthOutcome::FallbackF1,
                 None,
                 None,
+                launched,
             ));
         }
     };
@@ -516,6 +559,7 @@ pub async fn run_synth<C: ChatClient>(
             SynthOutcome::FallbackRefused,
             reported_model,
             usage,
+            launched,
         ));
     }
     // F8 first: stray tool calls reject the whole reply before
@@ -525,6 +569,7 @@ pub async fn run_synth<C: ChatClient>(
             SynthOutcome::FallbackF8,
             reported_model,
             usage,
+            launched,
         ));
     }
     // F2: empty / whitespace-only / missing content.
@@ -535,6 +580,7 @@ pub async fn run_synth<C: ChatClient>(
             SynthOutcome::FallbackF2,
             reported_model,
             usage,
+            launched,
         ));
     }
     // F3 (pre-scrub): an over-cap trimmed reply is rejected
@@ -544,6 +590,7 @@ pub async fn run_synth<C: ChatClient>(
             SynthOutcome::FallbackF3,
             reported_model,
             usage,
+            launched,
         ));
     }
     // Scrub (F9 is scrub-only acceptance): redaction runs
@@ -562,6 +609,7 @@ pub async fn run_synth<C: ChatClient>(
             SynthOutcome::FallbackF3,
             reported_model,
             usage,
+            launched,
         ));
     }
     // F4: the shared publish-path voice gate — synth text
@@ -577,6 +625,7 @@ pub async fn run_synth<C: ChatClient>(
             SynthOutcome::FallbackF4,
             reported_model,
             usage,
+            launched,
         ));
     }
     // F7: marker / comment / fence shapes.
@@ -585,12 +634,13 @@ pub async fn run_synth<C: ChatClient>(
             SynthOutcome::FallbackF7,
             reported_model,
             usage,
+            launched,
         ));
     }
     Ok(SynthStageResult {
         accepted_text: Some(scrubbed),
         outcome: SynthOutcome::Accepted,
-        attempts: 1,
+        attempts: launched,
         model: reported_model,
         usage,
     })

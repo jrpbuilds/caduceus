@@ -1466,8 +1466,151 @@ async fn http_error() -> CaduceusError {
     CaduceusError::Http(err)
 }
 
+/// Transient resend recovery: a transient first send (or repair
+/// send) is resent exactly once at the verifier seam; a
+/// successful resend verifies normally. `attempts` still counts
+/// decode tries only — the resend is transport recovery, not a
+/// new decode attempt — while `sends` counts every send.
+#[tokio::test]
+async fn transient_resend_recovers_first_and_repair_send() {
+    let root = tempdir("verifier");
+    let h = harness(&root).await;
+    let prep = prep_for(&h).await;
+
+    // First send transient, resend answers: verified outcome,
+    // one decode attempt, two sends.
+    let client = FakeClient::new(vec![
+        Err(CaduceusError::LlmApi {
+            status: 503,
+            message: "scripted transient".to_string(),
+        }),
+        valid_reply(),
+    ]);
+    let finding = rep();
+    let result = verify_cluster(
+        &client,
+        "fake-model",
+        &finding,
+        &prep,
+        &h.tools,
+        &inputs(&h.cfg, None),
+    )
+    .await
+    .expect("resend recovery verifies, no row");
+    assert!(
+        matches!(result.half, VerifierHalf::Outcome { .. }),
+        "resend success yields a verdict half, got {:?}",
+        result.half
+    );
+    assert_eq!(
+        result.attempts, 1,
+        "one decode attempt (resend is transport)"
+    );
+    assert_eq!(result.sends, 2, "failed send + resend recorded");
+    assert_eq!(client.captured().len(), 2, "exactly two requests sent");
+
+    // Repair send transient, its resend answers: verified outcome,
+    // two decode attempts, three sends.
+    let client = FakeClient::new(vec![
+        json_response("not json"),
+        Err(CaduceusError::LlmApi {
+            status: 503,
+            message: "scripted transient".to_string(),
+        }),
+        valid_reply(),
+    ]);
+    let finding = rep();
+    let result = verify_cluster(
+        &client,
+        "fake-model",
+        &finding,
+        &prep,
+        &h.tools,
+        &inputs(&h.cfg, None),
+    )
+    .await
+    .expect("repair resend recovery verifies, no row");
+    assert!(
+        matches!(result.half, VerifierHalf::Outcome { .. }),
+        "repair resend success yields a verdict half, got {:?}",
+        result.half
+    );
+    assert_eq!(result.attempts, 2, "two decode attempts recorded");
+    assert_eq!(result.sends, 3, "initial + repair + resend recorded");
+}
+
+/// Slow transient client for the resend-deadline pin: every
+/// send sleeps, then fails transiently.
+struct SlowTransientClient {
+    calls: std::sync::atomic::AtomicUsize,
+}
+
+impl caduceus::llm::client::ChatClient for SlowTransientClient {
+    fn complete(
+        &self,
+        _request: ChatRequest,
+        _cancel: Option<tokio_util::sync::CancellationToken>,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = CaduceusResult<ChatResponse>> + Send + '_>,
+    > {
+        self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Box::pin(async {
+            tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+            Err(CaduceusError::LlmApi {
+                status: 503,
+                message: "slow transient".to_string(),
+            })
+        })
+    }
+}
+
+/// The transient resend honours the verifier deadline: when the
+/// deadline passes during the first (slow, transient) send, no
+/// resend launches — the `TransportTransient` row forms with
+/// the single launched send counted (gen-1 warning on the
+/// retry5 PR).
+#[tokio::test]
+async fn transient_resend_honours_deadline() {
+    let root = tempdir("verifier");
+    let h = harness(&root).await;
+    let prep = prep_for(&h).await;
+
+    let client = SlowTransientClient {
+        calls: std::sync::atomic::AtomicUsize::new(0),
+    };
+    let finding = rep();
+    let mut deadline_inputs = inputs(&h.cfg, None);
+    deadline_inputs.deadline =
+        Some(std::time::Instant::now() + std::time::Duration::from_millis(150));
+    let result = verify_cluster(
+        &client,
+        "fake-model",
+        &finding,
+        &prep,
+        &h.tools,
+        &deadline_inputs,
+    )
+    .await
+    .expect("transient rows, not errors");
+    assert_eq!(
+        result.half,
+        VerifierHalf::Error(GateErrorClass::TransportTransient),
+        "slow transient rows as transient"
+    );
+    assert_eq!(
+        result.sends, 1,
+        "deadline passed mid-send: no resend launched"
+    );
+    assert_eq!(
+        client.calls.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "client saw exactly one launch"
+    );
+}
+
 /// C19 · Transient taxonomy + deadline: 429/5xx/Http row as
-/// TransportTransient; attempts counts decode tries (0 when
+/// TransportTransient (after the one transient resend also
+/// fails); attempts counts decode tries (0 when
 /// the first send itself fails, 1 when the repair send
 /// fails) and sends counts complete() calls. An
 /// already-passed deadline rows BudgetExhausted with zero
@@ -1479,10 +1622,18 @@ async fn c19_transient_rows_and_deadline_freeze() {
     let prep = prep_for(&h).await;
 
     for status in [429u16, 503] {
-        let client = FakeClient::new(vec![Err(CaduceusError::LlmApi {
-            status,
-            message: "scripted transient".to_string(),
-        })]);
+        // Send and its one transient resend both fail transiently:
+        // only then does the TransportTransient row form.
+        let client = FakeClient::new(vec![
+            Err(CaduceusError::LlmApi {
+                status,
+                message: "scripted transient".to_string(),
+            }),
+            Err(CaduceusError::LlmApi {
+                status,
+                message: "scripted transient".to_string(),
+            }),
+        ]);
         let finding = rep();
         let result = verify_cluster(
             &client,
@@ -1503,11 +1654,11 @@ async fn c19_transient_rows_and_deadline_freeze() {
             result.attempts, 0,
             "no decode try completes on a failed send"
         );
-        assert_eq!(result.sends, 1, "one send recorded");
+        assert_eq!(result.sends, 2, "send + one resend recorded");
         assert!(result.usage.is_empty(), "no answered send, no usage");
     }
 
-    let client = FakeClient::new(vec![Err(http_error().await)]);
+    let client = FakeClient::new(vec![Err(http_error().await), Err(http_error().await)]);
     let finding = rep();
     let result = verify_cluster(
         &client,
@@ -1525,10 +1676,15 @@ async fn c19_transient_rows_and_deadline_freeze() {
         "Http rows as transient"
     );
 
-    // Repair-send transient: one decode try was made (the
-    // first reply failed decode) and two sends were issued.
+    // Repair-send transient (and its resend transient too): one
+    // decode try was made (the first reply failed decode) and
+    // three sends were issued (initial + repair + resend).
     let client = FakeClient::new(vec![
         json_response("not json"),
+        Err(CaduceusError::LlmApi {
+            status: 503,
+            message: "scripted transient".to_string(),
+        }),
         Err(CaduceusError::LlmApi {
             status: 503,
             message: "scripted transient".to_string(),
@@ -1551,7 +1707,7 @@ async fn c19_transient_rows_and_deadline_freeze() {
         "repair-send transient rows as transient"
     );
     assert_eq!(result.attempts, 1, "one decode try recorded");
-    assert_eq!(result.sends, 2, "two sends recorded");
+    assert_eq!(result.sends, 3, "initial + repair + resend recorded");
 
     // Deadline already passed: no assembly sends at all.
     let mut expired = inputs(&h.cfg, None);
@@ -2366,10 +2522,18 @@ async fn effort_records_from_production_constructors() {
     );
     assert_eq!(result.sends, 1, "effort does not change send counts");
 
-    let client = FakeClient::new(vec![Err(CaduceusError::LlmApi {
-        status: 503,
-        message: "scripted transient".to_string(),
-    })]);
+    // Send and its one transient resend both fail: the row
+    // records the sent effort and both launched sends count.
+    let client = FakeClient::new(vec![
+        Err(CaduceusError::LlmApi {
+            status: 503,
+            message: "scripted transient".to_string(),
+        }),
+        Err(CaduceusError::LlmApi {
+            status: 503,
+            message: "scripted transient".to_string(),
+        }),
+    ]);
     let finding = rep();
     let result = verify_cluster(
         &client,
@@ -2386,7 +2550,7 @@ async fn effort_records_from_production_constructors() {
         Some(ReasoningEffort::High),
         "sent error row records the sent effort"
     );
-    assert_eq!(result.sends, 1, "the failed send still counts once");
+    assert_eq!(result.sends, 2, "failed send + resend both count");
 
     let mut expired = inputs(&h.cfg, None);
     expired.deadline = Some(std::time::Instant::now() - std::time::Duration::from_secs(1));

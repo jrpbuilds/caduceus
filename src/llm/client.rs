@@ -7,8 +7,10 @@
 //!   request URL is built from the configured origin, so the key
 //!   cannot leak cross-origin through this client).
 //! - Response bodies capped at 2 MiB while streaming.
-//! - Retry ×3 with backoff only on 429/500/502/503/504 (honouring
-//!   `Retry-After`, capped at 60 s); never on 400/401/404. 401 is a
+//! - Retry ×5 with jittered exponential backoff only on
+//!   429/500/502/503/504 and transport failures (send-stage and
+//!   mid-body drops); `Retry-After` is a floor on the wait, every
+//!   delay capped at 60 s; never on 400/401/404. 401 is a
 //!   terminal operator fault (classified in `failure_class`).
 //! - Structured-output downgrade ladder cached per model:
 //!   strict json_schema → json_schema → json_object → text. A
@@ -122,11 +124,25 @@ pub fn classify_http_host(url: &Url) -> HttpHostClass {
 pub const LLM_REQUEST_TIMEOUT: Duration = Duration::from_secs(300);
 
 pub const MAX_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
-/// Retries after the first attempt for retryable statuses.
-pub const DEFAULT_MAX_RETRIES: usize = 3;
-/// First backoff delay; doubles per retry, capped with Retry-After.
+/// Retries after the first attempt for retryable statuses and
+/// transport failures: five retries (six sends) with sleeps
+/// between attempts before the failure surfaces — the
+/// run-survival contract the daemon's Infrastructure requeue
+/// builds on (provider-retry audit, 2026-12-18).
+pub const DEFAULT_MAX_RETRIES: usize = 5;
+/// First backoff delay; doubles per retry under equal jitter
+/// (actual wait in `[nominal/2, nominal]`), `Retry-After` acting
+/// as a floor, every delay capped at [`MAX_RETRY_DELAY`].
 pub const DEFAULT_BASE_DELAY: Duration = Duration::from_secs(1);
 const MAX_RETRY_DELAY: Duration = Duration::from_secs(60);
+/// Cumulative ceiling on backoff sleep across one `complete()`
+/// call. The per-delay cap alone would let five server-directed
+/// 60s `Retry-After` floors sum to 300s of sleeps on top of
+/// attempt time; once the next delay would exceed this budget
+/// the retry loop stops and surfaces exhaustion exactly like a
+/// spent retry count. Attempt durations remain bounded by the
+/// per-request timeout, and the engine deadline bounds the run.
+const MAX_RETRY_SLEEP_BUDGET: Duration = Duration::from_secs(120);
 const RETRYABLE_STATUSES: [u16; 5] = [429, 500, 502, 503, 504];
 
 /// Replace every occurrence of the resolved secret value (when at
@@ -190,6 +206,7 @@ pub struct ReqwestChatClient {
     http: reqwest::Client,
     max_retries: usize,
     base_delay: Duration,
+    retry_sleep_budget: Duration,
     /// Per-model ladder level: 0 strict, 1 non-strict, 2
     /// json_object, 3 text.
     ladder: Mutex<HashMap<String, u8>>,
@@ -198,6 +215,11 @@ pub struct ReqwestChatClient {
     /// downgrade resends). The probe budgets attempts from this
     /// counter's delta; it is never derived from usage counts.
     sends: AtomicU64,
+    /// SplitMix64 state for backoff jitter. Seeded per client;
+    /// `with_jitter_seed` pins it for deterministic tests. The
+    /// jitter only spreads retry waits — it carries no entropy
+    /// requirement.
+    jitter_state: AtomicU64,
 }
 
 /// Ladder format-order version, part of the capability-row key
@@ -214,6 +236,7 @@ impl std::fmt::Debug for ReqwestChatClient {
             .field("api_key", &self.api_key.as_ref().map(|_| "<redacted>"))
             .field("max_retries", &self.max_retries)
             .field("base_delay", &self.base_delay)
+            .field("retry_sleep_budget", &self.retry_sleep_budget)
             .finish()
     }
 }
@@ -303,8 +326,16 @@ impl ReqwestChatClient {
             http,
             max_retries: DEFAULT_MAX_RETRIES,
             base_delay: DEFAULT_BASE_DELAY,
+            retry_sleep_budget: MAX_RETRY_SLEEP_BUDGET,
             ladder: Mutex::new(HashMap::new()),
             sends: AtomicU64::new(0),
+            jitter_state: AtomicU64::new(
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_nanos() as u64)
+                    .unwrap_or(0x9E37_79B9_7F4A_7C15)
+                    ^ (std::process::id() as u64).wrapping_mul(0x2545_F491_4F6C_DD1D),
+            ),
         })
     }
 
@@ -318,6 +349,31 @@ impl ReqwestChatClient {
     pub fn with_base_delay(mut self, base_delay: Duration) -> Self {
         self.base_delay = base_delay;
         self
+    }
+
+    /// Test seam: override the cumulative retry-sleep budget.
+    pub fn with_retry_sleep_budget(mut self, budget: Duration) -> Self {
+        self.retry_sleep_budget = budget;
+        self
+    }
+
+    /// Test seam: pin the jitter source so backoff sequences are
+    /// deterministic under test (bounds assertions on
+    /// `retry_delay_for_tests`).
+    pub fn with_jitter_seed(self, seed: u64) -> Self {
+        self.jitter_state.store(seed, Ordering::SeqCst);
+        self
+    }
+
+    /// Test seam (mirrors the `*_for_tests` predicates elsewhere):
+    /// the backoff delay this client would sleep after retry
+    /// index `retry_index` given an optional server `Retry-After`.
+    pub fn retry_delay_for_tests(
+        &self,
+        retry_index: usize,
+        retry_after: Option<Duration>,
+    ) -> Duration {
+        self.backoff(retry_index, retry_after)
     }
 
     /// HTTP sends performed by this client so far (first
@@ -410,12 +466,41 @@ impl ReqwestChatClient {
         clean_error_text(&excerpt, self.api_key.as_deref())
     }
 
+    /// Next SplitMix64 output: the jitter source. Advances the
+    /// counter by the golden-gamma increment and mixes, so
+    /// consecutive calls are uncorrelated enough to spread waits.
+    fn next_jitter(&self) -> u64 {
+        let mut z = self
+            .jitter_state
+            .fetch_add(0x9E37_79B9_7F4A_7C15, Ordering::SeqCst)
+            .wrapping_add(0x9E37_79B9_7F4A_7C15);
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+
+    /// Equal-jitter exponential backoff: the nominal delay
+    /// doubles per retry (`base_delay * 2^retry_index`, capped);
+    /// the actual wait is uniform in `[nominal/2, nominal]` so
+    /// concurrent clients do not retry in lockstep against a
+    /// recovering gateway. A server `Retry-After` is a FLOOR on
+    /// the wait (itself capped), never an override below the
+    /// jittered exponential; the total wait stays capped.
     fn backoff(&self, retry_index: usize, retry_after: Option<Duration>) -> Duration {
-        if let Some(delay) = retry_after {
-            return delay.min(MAX_RETRY_DELAY);
-        }
         let factor = 1u32.checked_shl(retry_index as u32).unwrap_or(u32::MAX);
-        (self.base_delay * factor).min(MAX_RETRY_DELAY)
+        let nominal = (self.base_delay * factor).min(MAX_RETRY_DELAY);
+        let half = nominal / 2;
+        let half_ms = half.as_millis() as u64;
+        let jitter = if half_ms == 0 {
+            Duration::ZERO
+        } else {
+            Duration::from_millis(self.next_jitter() % (half_ms + 1))
+        };
+        let mut delay = half + jitter;
+        if let Some(server_min) = retry_after {
+            delay = delay.max(server_min.min(MAX_RETRY_DELAY));
+        }
+        delay.min(MAX_RETRY_DELAY)
     }
 
     async fn sleep_or_cancelled(
@@ -483,6 +568,14 @@ impl ReqwestChatClient {
                             status: 413,
                             message: "response body exceeded the 2 MiB cap".to_string(),
                         }),
+                        // Transport failure surfaced while streaming
+                        // the body (mid-response drop): retryable
+                        // exactly like a send-stage timeout/connect
+                        // failure — never a terminal Http.
+                        CaduceusError::Http(_) => SendOutcome::Retryable {
+                            status: 0,
+                            retry_after: None,
+                        },
                         other => SendOutcome::Terminal(other),
                     })?;
             return parse_wire_response(&bytes, self.api_key.as_deref()).map_err(|message| {
@@ -690,6 +783,7 @@ impl ReqwestChatClient {
         let requested_format = request.response_format.clone();
         let mut retries_left = self.max_retries;
         let mut retry_index = 0usize;
+        let mut slept = Duration::ZERO;
         loop {
             if let Some(token) = &cancel {
                 if token.is_cancelled() {
@@ -718,13 +812,18 @@ impl ReqwestChatClient {
                     status,
                     retry_after,
                 }) => {
-                    if retries_left == 0 {
-                        // Status 0 here means transport exhaustion
-                        // (timeout/connect), which is infrastructure,
-                        // not the terminal not-configured shape the
-                        // same sentinel means at construction (M1):
-                        // surface it as 503 so classification keeps
-                        // gateway outages retryable.
+                    let delay = self.backoff(retry_index, retry_after);
+                    // Exhausted when the retry count is spent OR
+                    // the next sleep would exceed the cumulative
+                    // sleep budget (per-delay caps alone would let
+                    // server-directed 60s floors sum unboundedly).
+                    // Status 0 here means transport exhaustion
+                    // (timeout/connect), which is infrastructure,
+                    // not the terminal not-configured shape the
+                    // same sentinel means at construction (M1):
+                    // surface it as 503 so classification keeps
+                    // gateway outages retryable.
+                    if retries_left == 0 || slept + delay > self.retry_sleep_budget {
                         let status = if status == 0 { 503 } else { status };
                         return Err(CaduceusError::LlmApi {
                             status,
@@ -732,8 +831,8 @@ impl ReqwestChatClient {
                         });
                     }
                     retries_left -= 1;
-                    let delay = self.backoff(retry_index, retry_after);
                     retry_index += 1;
+                    slept += delay;
                     Self::sleep_or_cancelled(delay, &cancel).await?;
                 }
                 Err(SendOutcome::Terminal(err)) => return Err(err),

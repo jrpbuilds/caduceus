@@ -836,8 +836,8 @@ async fn p07_unreachable_gateway_exit1_no_row() {
     );
     assert_eq!(outcome.report.models[0].ladder_level, None);
     assert_eq!(
-        outcome.report.models[0].attempts, 4,
-        "initial send plus three classified retries"
+        outcome.report.models[0].attempts, 6,
+        "initial send plus five classified retries"
     );
     assert_key_absent(&[
         outcome.report.render_human(),
