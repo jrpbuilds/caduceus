@@ -18,7 +18,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use super::dedupe::{Cluster, TruncatedClusters};
-use super::finder::{CapturedDrop, FinderOutcome};
+use super::finder::{
+    CapturedDrop, FinderLoopStats, FinderOutcome, LoopBreakReason, StallNudgeOutcome,
+};
 use super::static_analysis::static_tier_for;
 use super::synth::scrub_blob_field_capped;
 use super::verifier::{SpanReadOutcome, VerifiedCluster};
@@ -34,9 +36,10 @@ use crate::review::{
 /// only with a writer-side shape change). v2 adds the
 /// non-Option `span_read` outcome on every row; v1 rows
 /// carry no such key, absent by version definition. v3
-/// adds the lane-strata fields (order 6); the combined
-/// diff lands as a single assignment at 3.
-pub const CAPTURE_SCHEMA_VERSION: u32 = 3;
+/// adds the lane-strata fields (order 6); v4 adds the
+/// per-lane loop stats (#581). The combined diff lands as
+/// a single assignment at 4.
+pub const CAPTURE_SCHEMA_VERSION: u32 = 4;
 /// Capture directory name under the daemon state dir.
 /// The store and the retention prune leg consume this
 /// const; the snapshot exclusion pins the same literal
@@ -84,6 +87,9 @@ pub struct CaptureRecord {
     /// Per-lane finder usage splits in lane order; the
     /// concatenation equals `finder_usage_responses`.
     pub finder_lane_usage_responses: Vec<CaptureLaneUsage>,
+    /// Per-lane loop aggregates (#581), aligned 1:1 with
+    /// `finder_lane_usage_responses` (same lane order).
+    pub finder_lane_loop_stats: Vec<CaptureLaneLoopStats>,
     /// Verbatim echo of the published wire records.
     pub lane_failures: Vec<LaneFailureRecord>,
     /// Lanes that never launched, in lane order.
@@ -104,6 +110,113 @@ pub struct CaptureLaneUsage {
 pub struct CaptureLaneSkip {
     pub lane: String,
     pub reason: &'static str,
+}
+
+/// Wire form of [`LoopBreakReason`] (snake_case); mirrored
+/// exhaustively in `from_tap` so the two enums cannot drift.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CaptureLoopBreakReason {
+    Clean,
+    Rounds,
+    Calls,
+    ToolBytes,
+    Tokens,
+    Deadline,
+    Decode,
+    NoProgressStrikes,
+    NoProgressOccurrence,
+}
+
+/// Wire form of [`StallNudgeOutcome`]; see above.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CaptureStallNudgeOutcome {
+    NotFired,
+    CompliedNewEvidence,
+    RepeatedAgain,
+    FindingsEmitted,
+    LaneEndedOther,
+}
+
+/// One launched lane's loop aggregates (#581): counts, bools,
+/// closed enums, and round indices only — no model-supplied
+/// text (no arguments, patterns, pair keys, or results), so
+/// the stats need no scrubbing at write.
+#[derive(Clone, Debug, Serialize)]
+pub struct CaptureLaneLoopStats {
+    pub lane: String,
+    pub rounds_run: u32,
+    pub executed_calls: u32,
+    pub stubbed_calls: u32,
+    pub break_reason: CaptureLoopBreakReason,
+    pub first_repeat_round: Option<u32>,
+    pub first_strike_round: Option<u32>,
+    pub repeat_pairs_distinct: u32,
+    pub repeat_events_total: u32,
+    pub max_pair_occurrences: u32,
+    pub strikes_earned_total: u32,
+    pub stall_nudge_fired: bool,
+    pub stall_nudge_outcome: CaptureStallNudgeOutcome,
+    pub diet_excuses_taken: u32,
+    pub evidence_keys_distinct: u32,
+    pub paths_read_distinct: u32,
+    pub searches_with_hits_distinct: u32,
+    pub results_empty_or_error: u32,
+    pub token_nudge_50_fired: bool,
+    pub token_nudge_80_fired: bool,
+    pub final_pass_ran: bool,
+    pub final_pass_completion_tokens: Option<u32>,
+}
+
+impl CaptureLaneLoopStats {
+    /// Map one lane's tapped stats to its capture row.
+    pub fn from_tap(lane: &str, stats: &FinderLoopStats) -> Self {
+        Self {
+            lane: lane.to_string(),
+            rounds_run: stats.rounds_run,
+            executed_calls: stats.executed_calls,
+            stubbed_calls: stats.stubbed_calls,
+            break_reason: match stats.break_reason {
+                LoopBreakReason::Clean => CaptureLoopBreakReason::Clean,
+                LoopBreakReason::Rounds => CaptureLoopBreakReason::Rounds,
+                LoopBreakReason::Calls => CaptureLoopBreakReason::Calls,
+                LoopBreakReason::ToolBytes => CaptureLoopBreakReason::ToolBytes,
+                LoopBreakReason::Tokens => CaptureLoopBreakReason::Tokens,
+                LoopBreakReason::Deadline => CaptureLoopBreakReason::Deadline,
+                LoopBreakReason::Decode => CaptureLoopBreakReason::Decode,
+                LoopBreakReason::NoProgressStrikes => CaptureLoopBreakReason::NoProgressStrikes,
+                LoopBreakReason::NoProgressOccurrence => {
+                    CaptureLoopBreakReason::NoProgressOccurrence
+                }
+            },
+            first_repeat_round: stats.first_repeat_round,
+            first_strike_round: stats.first_strike_round,
+            repeat_pairs_distinct: stats.repeat_pairs_distinct,
+            repeat_events_total: stats.repeat_events_total,
+            max_pair_occurrences: stats.max_pair_occurrences,
+            strikes_earned_total: stats.strikes_earned_total,
+            stall_nudge_fired: stats.stall_nudge_fired,
+            stall_nudge_outcome: match stats.stall_nudge_outcome {
+                StallNudgeOutcome::NotFired => CaptureStallNudgeOutcome::NotFired,
+                StallNudgeOutcome::CompliedNewEvidence => {
+                    CaptureStallNudgeOutcome::CompliedNewEvidence
+                }
+                StallNudgeOutcome::RepeatedAgain => CaptureStallNudgeOutcome::RepeatedAgain,
+                StallNudgeOutcome::FindingsEmitted => CaptureStallNudgeOutcome::FindingsEmitted,
+                StallNudgeOutcome::LaneEndedOther => CaptureStallNudgeOutcome::LaneEndedOther,
+            },
+            diet_excuses_taken: stats.diet_excuses_taken,
+            evidence_keys_distinct: stats.evidence_keys_distinct,
+            paths_read_distinct: stats.paths_read_distinct,
+            searches_with_hits_distinct: stats.searches_with_hits_distinct,
+            results_empty_or_error: stats.results_empty_or_error,
+            token_nudge_50_fired: stats.token_nudge_50_fired,
+            token_nudge_80_fired: stats.token_nudge_80_fired,
+            final_pass_ran: stats.final_pass_ran,
+            final_pass_completion_tokens: stats.final_pass_completion_tokens,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -249,6 +362,9 @@ pub struct CaptureAssembly<'a> {
     pub lane_failures: &'a [LaneFailureRecord],
     /// Lanes that never launched, in lane order.
     pub lane_skips: &'a [CaptureLaneSkip],
+    /// Per-lane loop stats aligned 1:1 with `lane_usage`
+    /// (same lane order; skipped lanes have no row).
+    pub lane_loop_stats: &'a [CaptureLaneLoopStats],
 }
 
 impl std::fmt::Debug for CaptureAssembly<'_> {
@@ -285,6 +401,11 @@ pub fn assemble_capture(input: CaptureAssembly<'_>) -> CaptureRecord {
         input.clusters.len(),
         input.decisions.len(),
         "assembly inputs must align per cluster"
+    );
+    debug_assert_eq!(
+        input.lane_loop_stats.len(),
+        input.lane_usage.len(),
+        "loop stats align 1:1 with lane usage splits"
     );
     let secret = input.secret;
     let mut clusters_out: Vec<CaptureCluster> = Vec::new();
@@ -458,6 +579,7 @@ pub fn assemble_capture(input: CaptureAssembly<'_>) -> CaptureRecord {
         dropped,
         finder_drops,
         finder_lane_usage_responses: input.lane_usage.to_vec(),
+        finder_lane_loop_stats: input.lane_loop_stats.to_vec(),
         lane_failures: input
             .lane_failures
             .iter()
@@ -541,6 +663,10 @@ pub fn assemble_partial_capture(input: PartialCaptureAssembly<'_>) -> CaptureRec
         dropped: Vec::new(),
         finder_drops,
         finder_lane_usage_responses: input.lane_usage.to_vec(),
+        // No lane completed on the refused path, so no
+        // launched-lane stats rows exist (skips carry the
+        // strata instead).
+        finder_lane_loop_stats: Vec::new(),
         lane_failures: input
             .lane_failures
             .iter()

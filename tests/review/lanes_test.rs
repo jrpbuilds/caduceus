@@ -2097,6 +2097,15 @@ async fn p12_twin_all_skipped_static_tier_a_publishes_static_only() {
         _capture.finder_lane_usage_responses.is_empty(),
         "no fabricated usage splits for never-launched lanes"
     );
+    assert!(
+        _capture.finder_lane_loop_stats.is_empty(),
+        "never-launched lanes carry no loop stats rows (#581)"
+    );
+    assert_eq!(
+        _capture.finder_lane_loop_stats.len(),
+        _capture.finder_lane_usage_responses.len(),
+        "stats/splits alignment holds at zero launched lanes"
+    );
 }
 
 /// Aggregation cells + P17 golden: mixed run (1 failed, 2 Ok)

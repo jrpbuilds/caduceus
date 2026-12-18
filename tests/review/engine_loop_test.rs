@@ -8,6 +8,9 @@ use caduceus::infra::error::{CaduceusError, CaduceusResult};
 use caduceus::llm::client::ChatClient;
 use caduceus::llm::types::{ChatRequest, ChatResponse, ToolCall};
 use caduceus::repo::mirror::BareMirror;
+use caduceus::review::engine::capture::{
+    CaptureLaneLoopStats, CaptureLoopBreakReason, CaptureStallNudgeOutcome,
+};
 use caduceus::review::engine::prep::{build_prep, PrepBundle, PrepInputs};
 use caduceus::review::engine::r#loop::LoopBudgets;
 use caduceus::review::engine::tools::RepoTools;
@@ -995,6 +998,384 @@ async fn reread_after_diet_truncation_is_excused() {
     );
     assert_eq!(review.findings.len(), 1);
     assert_eq!(result.meta.tool_calls, 7);
+}
+
+fn correctness_stats(
+    capture: &caduceus::review::engine::capture::CaptureRecord,
+) -> &CaptureLaneLoopStats {
+    capture
+        .finder_lane_loop_stats
+        .iter()
+        .find(|row| row.lane == "core/correctness")
+        .expect("correctness lane stats row")
+}
+
+/// #581 AC2f: a clean lane still carries its stats row —
+/// clean lanes are the calibration denominators, and rows
+/// align 1:1 with the usage splits in lane order.
+#[tokio::test]
+async fn loop_stats_clean_lane_row_present() {
+    let root = tempdir("loop-stats-clean");
+    let h = harness(&root).await;
+    let prep = prep_for(&h).await;
+    let client = FakeClient::laned(
+        vec![json_response(FINDING_JSON)],
+        vec![],
+        vec![],
+        vec![verifier_confirmed()],
+    );
+    let (_result, capture) = run_engine(
+        &client,
+        &prep,
+        &h.tools,
+        &inputs(&h.cfg, LoopBudgets::default()),
+    )
+    .await
+    .expect("clean loop completes");
+    assert_eq!(
+        capture.finder_lane_loop_stats.len(),
+        capture.finder_lane_usage_responses.len(),
+        "stats align 1:1 with usage splits"
+    );
+    assert_eq!(
+        capture.finder_lane_loop_stats.len(),
+        3,
+        "every launched lane has a stats row"
+    );
+    let stats = correctness_stats(&capture);
+    assert_eq!(stats.break_reason, CaptureLoopBreakReason::Clean);
+    assert!(!stats.final_pass_ran, "clean exit never enters B9");
+    assert_eq!(stats.rounds_run, 1);
+    assert_eq!(stats.executed_calls, 0);
+    assert_eq!(
+        stats.stall_nudge_outcome,
+        CaptureStallNudgeOutcome::NotFired
+    );
+    assert_eq!(stats.first_repeat_round, None);
+    assert_eq!(stats.final_pass_completion_tokens, None);
+}
+
+/// #581 AC2a: round-2 bare repeat earns the first strike and
+/// the stall nudge; the next round gathering new evidence
+/// judges the nudge complied, and the lane emits cleanly.
+#[tokio::test]
+async fn loop_stats_repeat_then_comply() {
+    let root = tempdir("loop-stats-comply");
+    let h = harness(&root).await;
+    let prep = prep_for(&h).await;
+    let client = FakeClient::laned(
+        vec![
+            tool_response("c1", "read_file", r#"{"path":"src/main.rs"}"#),
+            tool_response("c2", "read_file", r#"{"path":"src/main.rs"}"#),
+            tool_response("c3", "search", r#"{"pattern":"println"}"#),
+            tool_response("c4", "read_file", r#"{"path":"src/main.rs"}"#),
+            json_response(FINDING_JSON),
+        ],
+        vec![],
+        vec![],
+        vec![verifier_confirmed()],
+    );
+    let (result, capture) = run_engine(
+        &client,
+        &prep,
+        &h.tools,
+        &inputs(&h.cfg, LoopBudgets::default()),
+    )
+    .await
+    .expect("comply lane completes cleanly");
+    assert_eq!(result.review.expect("review").findings.len(), 1);
+    let stats = correctness_stats(&capture);
+    assert_eq!(stats.break_reason, CaptureLoopBreakReason::Clean);
+    assert_eq!(stats.first_repeat_round, Some(2));
+    assert_eq!(stats.first_strike_round, Some(2));
+    assert_eq!(stats.strikes_earned_total, 1);
+    assert!(stats.stall_nudge_fired, "first strike fired the nudge");
+    assert_eq!(
+        stats.stall_nudge_outcome,
+        CaptureStallNudgeOutcome::CompliedNewEvidence
+    );
+    assert_eq!(stats.repeat_events_total, 2);
+    assert_eq!(stats.repeat_pairs_distinct, 1);
+    assert_eq!(stats.max_pair_occurrences, 3);
+    assert_eq!(stats.rounds_run, 5);
+    assert_eq!(stats.executed_calls, 4);
+    assert_eq!(stats.stubbed_calls, 0);
+    assert_eq!(stats.evidence_keys_distinct, 2);
+    assert_eq!(stats.paths_read_distinct, 1);
+    assert_eq!(stats.searches_with_hits_distinct, 1);
+    assert_eq!(stats.results_empty_or_error, 0);
+    assert_eq!(stats.diet_excuses_taken, 0);
+    assert!(!stats.final_pass_ran);
+}
+
+/// #581 AC2b: repeating again right after the nudge earns
+/// the second strike and breaks on the strikes clause; the
+/// degraded string stays byte-identical to the pre-tap shape.
+#[tokio::test]
+async fn loop_stats_second_strike_breaks() {
+    let root = tempdir("loop-stats-strikes");
+    let h = harness(&root).await;
+    let prep = prep_for(&h).await;
+    let client = FakeClient::laned(
+        vec![
+            tool_response("c1", "read_file", r#"{"path":"src/main.rs"}"#),
+            tool_response("c2", "read_file", r#"{"path":"src/main.rs"}"#),
+            tool_response("c3", "read_file", r#"{"path":"src/main.rs"}"#),
+            json_response(FINDING_JSON),
+        ],
+        vec![],
+        vec![],
+        vec![verifier_confirmed()],
+    );
+    let (result, capture) = run_engine(
+        &client,
+        &prep,
+        &h.tools,
+        &inputs(&h.cfg, LoopBudgets::default()),
+    )
+    .await
+    .expect("struck lane completes via the final pass");
+    assert_eq!(
+        result.meta.degraded_reason.as_deref(),
+        Some(
+            "incomplete review: repeated tool calls with no progress; \
+             findings emitted in a final pass"
+        ),
+        "degraded note byte-identical under the tap"
+    );
+    let stats = correctness_stats(&capture);
+    assert_eq!(
+        stats.break_reason,
+        CaptureLoopBreakReason::NoProgressStrikes
+    );
+    assert_eq!(stats.first_strike_round, Some(2));
+    assert_eq!(stats.strikes_earned_total, 2);
+    assert_eq!(stats.first_repeat_round, Some(2));
+    assert_eq!(
+        stats.stall_nudge_outcome,
+        CaptureStallNudgeOutcome::RepeatedAgain
+    );
+    assert_eq!(stats.rounds_run, 3);
+    assert_eq!(stats.executed_calls, 3);
+    assert_eq!(stats.repeat_events_total, 2);
+    assert_eq!(stats.max_pair_occurrences, 3);
+    assert!(stats.final_pass_ran);
+    assert_eq!(stats.final_pass_completion_tokens, None);
+}
+
+/// #581 AC2c: growth between repeats of one pair resets
+/// strikes every time, so only the occurrence cap can bind.
+#[tokio::test]
+async fn loop_stats_occurrence_cap_breaks() {
+    let root = tempdir("loop-stats-occurrence");
+    let h = harness(&root).await;
+    let prep = prep_for(&h).await;
+    let client = FakeClient::laned(
+        vec![
+            tool_response("c1", "read_file", r#"{"path":"src/main.rs"}"#),
+            tool_response("c2", "search", r#"{"pattern":"println"}"#),
+            tool_response("c3", "read_file", r#"{"path":"src/main.rs"}"#),
+            tool_response("c4", "search", r#"{"pattern":"fn main"}"#),
+            tool_response("c5", "read_file", r#"{"path":"src/main.rs"}"#),
+            tool_response("c6", "search", r#"{"pattern":"world"}"#),
+            tool_response("c7", "read_file", r#"{"path":"src/main.rs"}"#),
+            json_response(FINDING_JSON),
+        ],
+        vec![],
+        vec![],
+        vec![verifier_confirmed()],
+    );
+    let (_result, capture) = run_engine(
+        &client,
+        &prep,
+        &h.tools,
+        &inputs(&h.cfg, LoopBudgets::default()),
+    )
+    .await
+    .expect("farmed lane completes via the final pass");
+    let stats = correctness_stats(&capture);
+    assert_eq!(
+        stats.break_reason,
+        CaptureLoopBreakReason::NoProgressOccurrence
+    );
+    assert_eq!(stats.strikes_earned_total, 0, "growth reset every strike");
+    assert_eq!(stats.first_strike_round, None);
+    assert!(!stats.stall_nudge_fired, "no strike, no nudge");
+    assert_eq!(
+        stats.stall_nudge_outcome,
+        CaptureStallNudgeOutcome::NotFired
+    );
+    assert_eq!(stats.repeat_events_total, 3);
+    assert_eq!(stats.repeat_pairs_distinct, 1);
+    assert_eq!(stats.max_pair_occurrences, 4);
+    assert_eq!(stats.rounds_run, 7);
+    assert_eq!(stats.executed_calls, 7);
+    assert_eq!(stats.evidence_keys_distinct, 4);
+    assert_eq!(stats.searches_with_hits_distinct, 3);
+    assert!(stats.final_pass_ran);
+}
+
+/// #581 AC2d: a re-read recovering diet-truncated evidence
+/// is excused — counted in diet excuses, never as a repeat
+/// event, and the pair's occurrence count does not advance.
+#[tokio::test]
+async fn loop_stats_diet_excuse_counted() {
+    let root = tempdir("loop-stats-diet");
+    let h = harness_with_big_files(&root).await;
+    let prep = prep_for(&h).await;
+    let client = FakeClient::laned(
+        vec![
+            tool_response("c1", "read_file", r#"{"path":"src/big0.txt"}"#),
+            tool_response("c2", "read_file", r#"{"path":"src/big1.txt"}"#),
+            tool_response("c3", "read_file", r#"{"path":"src/big2.txt"}"#),
+            tool_response("c4", "read_file", r#"{"path":"src/big3.txt"}"#),
+            tool_response("c5", "read_file", r#"{"path":"src/big4.txt"}"#),
+            tool_response("c6", "read_file", r#"{"path":"src/big5.txt"}"#),
+            tool_response("c7", "read_file", r#"{"path":"src/big0.txt"}"#),
+            json_response(FINDING_JSON),
+        ],
+        vec![],
+        vec![],
+        vec![verifier_confirmed()],
+    );
+    let (_result, capture) = run_engine(
+        &client,
+        &prep,
+        &h.tools,
+        &inputs(&h.cfg, LoopBudgets::default()),
+    )
+    .await
+    .expect("diet-recovery lane completes cleanly");
+    let stats = correctness_stats(&capture);
+    assert_eq!(stats.diet_excuses_taken, 1);
+    assert_eq!(stats.break_reason, CaptureLoopBreakReason::Clean);
+    assert_eq!(stats.repeat_events_total, 0, "excused repeats never count");
+    assert_eq!(stats.first_repeat_round, None);
+    assert_eq!(
+        stats.max_pair_occurrences, 1,
+        "the excuse leaves the occurrence count unadvanced"
+    );
+    assert_eq!(stats.repeat_pairs_distinct, 0);
+    assert_eq!(stats.rounds_run, 8);
+    assert_eq!(stats.executed_calls, 7);
+    assert_eq!(stats.evidence_keys_distinct, 6);
+    assert_eq!(stats.paths_read_distinct, 6);
+}
+
+/// #581 AC2e: the token ceiling binds at a launch check
+/// (that iteration sends no prompt, so rounds_run stops at
+/// the last sent round) and the final pass's completion
+/// tokens land on the stats row.
+#[tokio::test]
+async fn loop_stats_token_break_taps_final_completion() {
+    let root = tempdir("loop-stats-tokens");
+    let h = harness(&root).await;
+    let prep = prep_for(&h).await;
+    let mut final_response = json_response(FINDING_JSON);
+    final_response.usage = Some(TokenUsage {
+        prompt_tokens: Some(10),
+        completion_tokens: Some(42),
+        total_tokens: Some(52),
+    });
+    let client = FakeClient::laned(
+        vec![
+            tool_response_with_usage("c1", "search", r#"{"pattern":"alpha"}"#, 300_000),
+            tool_response_with_usage("c2", "search", r#"{"pattern":"beta"}"#, 300_000),
+            final_response,
+        ],
+        vec![],
+        vec![],
+        vec![verifier_confirmed()],
+    );
+    let budgets = LoopBudgets {
+        max_rounds: 16,
+        max_tokens: 500_000,
+        ..LoopBudgets::default()
+    };
+    let (_result, capture) = run_engine(&client, &prep, &h.tools, &inputs(&h.cfg, budgets))
+        .await
+        .expect("token-broken lane completes via the final pass");
+    let stats = correctness_stats(&capture);
+    assert_eq!(stats.break_reason, CaptureLoopBreakReason::Tokens);
+    assert!(stats.final_pass_ran);
+    assert_eq!(stats.final_pass_completion_tokens, Some(42));
+    assert!(stats.token_nudge_50_fired);
+    assert!(!stats.token_nudge_80_fired);
+    assert_eq!(stats.rounds_run, 2, "the breaking launch sent no prompt");
+    assert_eq!(stats.executed_calls, 2);
+}
+
+/// #581 AC4 (engine half) + clean-follow-through: a
+/// credential-shaped repeated search pattern executes
+/// twice (strike, nudge, then clean findings) while no
+/// pattern/args/result text reaches the serialized capture;
+/// the nudge judges findings_emitted on the clean round.
+#[tokio::test]
+async fn loop_stats_capture_carries_no_payload_text() {
+    let root = tempdir("loop-stats-privacy");
+    let h = harness(&root).await;
+    let prep = prep_for(&h).await;
+    let client = FakeClient::laned(
+        vec![
+            tool_response("c1", "search", r#"{"pattern":"SECRETXYZpattern"}"#),
+            tool_response("c2", "search", r#"{"pattern":"SECRETXYZpattern"}"#),
+            json_response(FINDING_JSON),
+        ],
+        vec![],
+        vec![],
+        vec![verifier_confirmed()],
+    );
+    let (_result, capture) = run_engine(
+        &client,
+        &prep,
+        &h.tools,
+        &inputs(&h.cfg, LoopBudgets::default()),
+    )
+    .await
+    .expect("privacy lane completes cleanly");
+    let stats = correctness_stats(&capture);
+    assert_eq!(stats.results_empty_or_error, 2, "both serves missed");
+    assert_eq!(stats.searches_with_hits_distinct, 0);
+    assert_eq!(stats.evidence_keys_distinct, 0);
+    assert_eq!(stats.first_strike_round, Some(2));
+    assert_eq!(
+        stats.stall_nudge_outcome,
+        CaptureStallNudgeOutcome::FindingsEmitted
+    );
+    let text = serde_json::to_string(&capture).expect("serialise capture");
+    for banned in ["SECRETXYZpattern", "search:SECRETXYZ"] {
+        assert!(
+            !text.contains(banned),
+            "no payload text rides the capture: {banned}"
+        );
+    }
+}
+
+/// #581 decision (i): single-shot lanes (tools off) carry a
+/// zeroed clean stats row, keeping the 1:1 alignment total.
+#[tokio::test]
+async fn loop_stats_single_shot_zeroed_clean_rows() {
+    let root = tempdir("loop-stats-single");
+    let h = harness(&root).await;
+    let prep = prep_for(&h).await;
+    let client = FakeClient::laned(
+        vec![json_response(FINDING_JSON)],
+        vec![],
+        vec![],
+        vec![verifier_confirmed()],
+    );
+    let mut inp = inputs(&h.cfg, LoopBudgets::default());
+    inp.use_tools = false;
+    let (_result, capture) = run_engine(&client, &prep, &h.tools, &inp)
+        .await
+        .expect("single-shot run completes");
+    assert_eq!(capture.finder_lane_loop_stats.len(), 3);
+    for row in &capture.finder_lane_loop_stats {
+        assert_eq!(row.break_reason, CaptureLoopBreakReason::Clean);
+        assert_eq!(row.rounds_run, 0);
+        assert_eq!(row.executed_calls, 0);
+        assert!(!row.final_pass_ran);
+    }
 }
 
 struct FailOnceFinalClient {
