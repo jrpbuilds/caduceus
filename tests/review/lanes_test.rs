@@ -12,7 +12,9 @@ use caduceus::infra::config::Config;
 use caduceus::infra::error::{CaduceusError, CaduceusResult};
 use caduceus::llm::client::ChatClient;
 use caduceus::llm::types::{ChatRequest, ChatResponse, Role, ToolCall};
+use caduceus::orchestration::classify_error;
 use caduceus::repo::mirror::BareMirror;
+use caduceus::review::engine::capture::CAPTURE_SCHEMA_VERSION;
 use caduceus::review::engine::lanes::{lane_for, LaneSkip, MAX_FINDINGS_PER_LANE};
 use caduceus::review::engine::prep::{build_prep, PrepInputs};
 use caduceus::review::engine::synth::lane_failure_records;
@@ -215,20 +217,25 @@ fn json_response(body: &str) -> ChatResponse {
     }
 }
 
+fn usage_response(body: &str, total: u64) -> ChatResponse {
+    ChatResponse {
+        content: Some(body.to_string()),
+        tool_calls: Vec::new(),
+        raw_message: None,
+        usage: Some(TokenUsage {
+            prompt_tokens: Some(total),
+            completion_tokens: Some(0),
+            total_tokens: Some(total),
+        }),
+        model: "fake-model".to_string(),
+        finish_reason: Some("stop".to_string()),
+    }
+}
+
 fn verifier_confirmed() -> ChatResponse {
     json_response(
         r#"{"verdict":"confirmed","confidence":95,"rationale":"Confirmed by reread.","category_agrees":true}"#,
     )
-}
-
-fn usage_response(body: &str, total_tokens: u64) -> ChatResponse {
-    let mut response = json_response(body);
-    response.usage = Some(TokenUsage {
-        prompt_tokens: Some(total_tokens),
-        completion_tokens: Some(0),
-        total_tokens: Some(total_tokens),
-    });
-    response
 }
 
 fn tool_call_response(
@@ -317,15 +324,6 @@ async fn harness_with_extra_line(
     head_lines: u32,
     extra_line: Option<&str>,
 ) -> Harness {
-    let work = root.join("work");
-    std::fs::create_dir_all(work.join("src")).expect("mkdir src");
-    run_command(
-        Command::new("git")
-            .current_dir(&work)
-            .args(["init", "-q", "-b", "main"]),
-    );
-    std::fs::write(work.join("src/main.rs"), "fn main() {}\n").expect("write base");
-    let base = commit_all(&work, "base");
     let mut head_content = String::from("fn main() {\n");
     for n in 2..=(head_lines + 1) {
         head_content.push_str(&format!("    println!(\"line-{n}\");\n"));
@@ -335,7 +333,27 @@ async fn harness_with_extra_line(
         head_content.push('\n');
     }
     head_content.push_str("}\n");
+    harness_with_head(root, head_content, &[]).await
+}
+
+async fn harness_with_head(
+    root: &Path,
+    head_content: String,
+    extra_files: &[(String, String)],
+) -> Harness {
+    let work = root.join("work");
+    std::fs::create_dir_all(work.join("src")).expect("mkdir src");
+    run_command(
+        Command::new("git")
+            .current_dir(&work)
+            .args(["init", "-q", "-b", "main"]),
+    );
+    std::fs::write(work.join("src/main.rs"), "fn main() {}\n").expect("write base");
+    let base = commit_all(&work, "base");
     std::fs::write(work.join("src/main.rs"), head_content).expect("write head");
+    for (rel, content) in extra_files {
+        std::fs::write(work.join(rel), content).expect("write extra head file");
+    }
     let head = commit_all(&work, "head");
 
     let remote = root.join("remote.git");
@@ -947,9 +965,28 @@ async fn expired_deadline_at_entry_no_publish_without_sends() {
         Err(err) => err,
     };
     assert!(
-        matches!(&err, CaduceusError::Other(msg) if msg == NO_FINDER_LANE_RAN_DEADLINE_LITERAL),
+        matches!(
+            err.source_error(),
+            CaduceusError::Other(msg) if msg == NO_FINDER_LANE_RAN_DEADLINE_LITERAL
+        ),
         "P13 carries the exact WA-3 deadline literal"
     );
+    // Order 6: the refusal carries the skip strata partial.
+    match &err {
+        CaduceusError::NoPublish { capture, .. } => {
+            let capture = capture.as_ref().expect("partial capture carried");
+            assert_eq!(
+                capture.lane_skips.len(),
+                3,
+                "every skipped lane joins the partial"
+            );
+            assert!(
+                capture.lane_failures.is_empty(),
+                "skips never echo as failures"
+            );
+        }
+        _other => panic!("expected NoPublish wrap"),
+    }
     assert_eq!(
         NO_FINDER_LANE_RAN_DEADLINE_LITERAL,
         "no finder lane ran: wall-clock deadline reached before any lane launched",
@@ -1490,11 +1527,33 @@ async fn zero_ok_lanes_return_first_lane_error() {
     let err = run_engine(&client, &prep, &h.tools, &inputs(&h.cfg))
         .await
         .expect_err("zero Ok lanes refuse publication");
+    // Order 6: the first lane error rides as the NoPublish
+    // source verbatim; Display stays the static refusal.
+    assert_eq!(
+        err.source_error().to_string(),
+        "zero-ok correctness down",
+        "first lane error propagates verbatim as the source"
+    );
     assert_eq!(
         err.to_string(),
-        "zero-ok correctness down",
-        "first lane error propagates verbatim"
+        "review did not publish",
+        "Display is the static refusal string"
     );
+    match &err {
+        CaduceusError::NoPublish { capture, .. } => {
+            let capture = capture.as_ref().expect("partial capture carried");
+            assert_eq!(
+                capture.lane_failures.len(),
+                3,
+                "all three failures echo into the partial"
+            );
+            assert_eq!(
+                capture.lane_failures[0].lane, "core/correctness",
+                "echo preserves lane order"
+            );
+        }
+        _other => panic!("expected NoPublish wrap"),
+    }
 }
 
 /// Order-4 P15: a Cancelled lane aborts the run after every
@@ -1606,6 +1665,116 @@ async fn degraded_ok_lanes_count_as_ran() {
     );
 }
 
+/// O6 · Ok-path capture: per-lane usage splits concatenate
+/// to the whole-run finder usage, in lane order.
+#[tokio::test]
+async fn o6_mixed_ok_capture_splits_concatenate() {
+    let root = tempdir("lanes-o6-splits");
+    let h = harness(&root, 40).await;
+    let prep = prep_for(&h).await;
+    let client = FakeClient::no_delay(
+        vec![usage_response(
+            &doc(vec![cand(
+                "warning",
+                "correctness",
+                80,
+                "split correctness claim",
+                "body",
+                Some("src/main.rs"),
+                Some(2),
+                None,
+            )]),
+            100,
+        )],
+        vec![usage_response(
+            &doc(vec![cand(
+                "warning",
+                "security",
+                80,
+                "split security claim",
+                "body",
+                Some("src/main.rs"),
+                Some(12),
+                None,
+            )]),
+            200,
+        )],
+        vec![usage_response(
+            &doc(vec![cand(
+                "warning",
+                "performance",
+                80,
+                "split performance claim",
+                "body",
+                Some("src/main.rs"),
+                Some(22),
+                None,
+            )]),
+            300,
+        )],
+        vec![verifier_confirmed(); 3],
+    );
+    let (result, capture) = run_engine(&client, &prep, &h.tools, &inputs(&h.cfg))
+        .await
+        .expect("engine run");
+    let review = result.review.expect("review present");
+    assert_eq!(
+        review.findings.len(),
+        3,
+        "every lane finding publishes on the mixed run"
+    );
+    assert_eq!(
+        capture.capture_schema_version, CAPTURE_SCHEMA_VERSION,
+        "capture stamps the schema constant"
+    );
+    let lanes: Vec<&str> = capture
+        .finder_lane_usage_responses
+        .iter()
+        .map(|entry| entry.lane.as_str())
+        .collect();
+    assert_eq!(
+        lanes,
+        vec!["core/correctness", "core/security", "core/performance"],
+        "lane usage entries in lane order"
+    );
+    let split_totals: Vec<Option<u64>> = capture
+        .finder_lane_usage_responses
+        .iter()
+        .flat_map(|entry| {
+            entry
+                .usage_responses
+                .iter()
+                .map(|u| u.as_ref().and_then(|t| t.total_tokens))
+        })
+        .collect();
+    let whole_totals: Vec<Option<u64>> = capture
+        .finder_usage_responses
+        .iter()
+        .map(|u| u.as_ref().and_then(|t| t.total_tokens))
+        .collect();
+    assert_eq!(
+        split_totals,
+        vec![Some(100), Some(200), Some(300)],
+        "lane splits carry each lane usage"
+    );
+    assert_eq!(
+        split_totals, whole_totals,
+        "lane splits concatenate to the whole-run finder usage"
+    );
+    assert!(
+        capture.lane_failures.is_empty(),
+        "clean run carries an empty failure echo"
+    );
+    assert!(
+        capture.lane_skips.is_empty(),
+        "clean run carries no skip strata"
+    );
+    assert_eq!(
+        capture.lane_failures, result.meta.lane_failures,
+        "capture echo equals the published wire records"
+    );
+}
+
 /// Tier-A static trigger line for the WA-3 static-publish
 /// cells (private-key rule fires on any added line).
 const STATIC_TIER_A_LINE: &str = concat!(
@@ -1630,8 +1799,9 @@ fn ceiling_budgets() -> caduceus::review::engine::r#loop::LoopBudgets {
     }
 }
 
-/// P11: all lanes failed + static empty ⇒ Err is the first
-/// failure in lane order, verbatim; zero verifier sends.
+/// P11: all lanes failed + static empty ⇒ Err wraps the
+/// first failure in lane order (NoPublish source verbatim)
+/// with the partial capture; zero verifier sends.
 #[tokio::test]
 async fn p11_all_failed_static_empty_no_publish() {
     let root = tempdir("lanes-p11");
@@ -1663,9 +1833,41 @@ async fn p11_all_failed_static_empty_no_publish() {
         Ok(_) => panic!("all-failed static-empty must not publish"),
         Err(err) => err,
     };
+    // Order 6: the refusal wraps the first failure in lane
+    // order with its partial capture; classification follows
+    // the preserved source exactly.
+    let (capture, source) = match &err {
+        CaduceusError::NoPublish { capture, source } => {
+            (capture.as_ref().expect("partial capture carried"), source)
+        }
+        _other => panic!("expected NoPublish wrap"),
+    };
     assert!(
-        matches!(&err, CaduceusError::LlmApi { status: 401, .. }),
-        "P11 Err is the first failure in lane order"
+        matches!(&**source, CaduceusError::LlmApi { status: 401, .. }),
+        "P11 source is the first failure in lane order"
+    );
+    assert_eq!(
+        classify_error(&err),
+        classify_error(source),
+        "classification follows the preserved source"
+    );
+    assert!(capture.degraded, "partial record is degraded");
+    assert!(!capture.gate_ran, "partial record ran no gate");
+    assert_eq!(capture.rubric_version, None, "partial carries no rubric");
+    assert!(
+        capture.finder_lane_usage_responses.is_empty(),
+        "zero Ok lanes: no completed splits to join"
+    );
+    assert!(capture.lane_skips.is_empty(), "no lane skipped");
+    let echo_classes: Vec<&str> = capture
+        .lane_failures
+        .iter()
+        .map(|record| record.class.as_str())
+        .collect();
+    assert_eq!(
+        echo_classes,
+        vec!["terminal", "infrastructure", "worker"],
+        "partial echo carries the wire trio in lane order"
     );
     assert_eq!(verifier_send_count(&client), 0, "P11 zero verifier sends");
     assert_eq!(
@@ -1796,6 +1998,15 @@ async fn p12_all_failed_static_tier_a_publishes_static_only() {
         result.meta.usage_calls_total, 0,
         "first-call failures carry no usage element"
     );
+    assert_eq!(
+        _capture.lane_failures, result.meta.lane_failures,
+        "order-6 capture echoes the wire trio verbatim"
+    );
+    assert!(
+        _capture.finder_lane_usage_responses.is_empty(),
+        "zero Ok lanes: no completed splits to join"
+    );
+    assert!(_capture.lane_skips.is_empty(), "no lane skipped");
 }
 
 /// P12 twin (lead §12): all lanes deadline-skipped pre-launch
@@ -1844,6 +2055,32 @@ async fn p12_twin_all_skipped_static_tier_a_publishes_static_only() {
     assert!(
         client.requests.lock().expect("lock").is_empty(),
         "zero sends past the shared deadline"
+    );
+    assert_eq!(_capture.lane_skips.len(), 3, "every skip joins the capture");
+    let skip_lanes: Vec<&str> = _capture
+        .lane_skips
+        .iter()
+        .map(|skip| skip.lane.as_str())
+        .collect();
+    assert_eq!(
+        skip_lanes,
+        vec!["core/correctness", "core/security", "core/performance"],
+        "skip strata in lane order"
+    );
+    assert!(
+        _capture
+            .lane_skips
+            .iter()
+            .all(|skip| skip.reason == "skipped_deadline"),
+        "deadline skip reason pinned on every stratum"
+    );
+    assert!(
+        _capture.lane_failures.is_empty(),
+        "skips never echo as failures"
+    );
+    assert!(
+        _capture.finder_lane_usage_responses.is_empty(),
+        "no fabricated usage splits for never-launched lanes"
     );
 }
 
@@ -2298,5 +2535,85 @@ fn p17_lane_failure_records_caps_class_and_scrub() {
         records[0].message.len(),
         512,
         "message truncated to 512 bytes"
+    );
+}
+
+/// O6 · Lane-merged boundary: the shipped caps (25 kept
+/// findings per lane, 25 static findings) bound the merged
+/// pool at exactly the 100 run cap, so the truncation
+/// record stays at zero with the pinned reason while the
+/// capture carries the full lane-merged pool. Five marker
+/// files at the per-rule-per-file hit cap mint the 25
+/// static findings. (Caduceus auto-review gen-1 rename: this pin asserts
+/// the at-cap zero; count>0 serialisation is pinned by
+/// `r2_truncated_record_passthrough` in capture_test.rs.)
+#[tokio::test]
+async fn o6_lane_merged_at_cap_records_zero_truncation() {
+    let root = tempdir("lanes-o6-overflow");
+    let mut main_content = String::from("fn main() {\n");
+    for n in 2..=700 {
+        main_content.push_str(&format!("    println!(\"line-{n}\");\n"));
+    }
+    main_content.push_str("}\n");
+    let marker_file = |name: &str| {
+        let mut content = String::from("fn m() {\n");
+        for _ in 0..5 {
+            content.push_str("<<<<<<< HEAD\n");
+            for _ in 0..11 {
+                content.push_str("    println!(\"filler\");\n");
+            }
+        }
+        content.push_str("}\n");
+        (format!("src/{name}.rs"), content)
+    };
+    let extra_files: Vec<(String, String)> =
+        (0..5).map(|i| marker_file(&format!("m{i}"))).collect();
+    let h = harness_with_head(&root, main_content, &extra_files).await;
+    let prep = prep_for(&h).await;
+    let lane_doc = |category: &str, first_line: u32| {
+        let cands: Vec<_> = (0..26)
+            .map(|i| {
+                cand(
+                    "warning",
+                    category,
+                    80,
+                    &format!("overflow {category} claim {i}"),
+                    "body",
+                    Some("src/main.rs"),
+                    Some(u64::from(first_line + 6 * i)),
+                    None,
+                )
+            })
+            .collect();
+        doc(cands)
+    };
+    let client = FakeClient::no_delay(
+        vec![json_response(&lane_doc("correctness", 190))],
+        vec![json_response(&lane_doc("security", 360))],
+        vec![json_response(&lane_doc("performance", 530))],
+        vec![verifier_confirmed(); 100],
+    );
+    let (result, capture) = run_engine(&client, &prep, &h.tools, &inputs(&h.cfg))
+        .await
+        .expect("engine run");
+    let review = result.review.expect("review present");
+    let static_n = capture
+        .clusters
+        .iter()
+        .filter(|c| c.representative.source_finder.starts_with("static:"))
+        .count();
+    assert_eq!(
+        review.findings.len(),
+        100,
+        "run cap holds at one hundred findings"
+    );
+    assert_eq!(static_n, 25, "static cap contributes twenty-five findings");
+    assert_eq!(
+        capture.truncated_clusters.count, 0,
+        "pool at the cap records zero truncation"
+    );
+    assert_eq!(
+        capture.truncated_clusters.reason, "dedupe_cap_100",
+        "pinned truncation reason recorded on the capture"
     );
 }

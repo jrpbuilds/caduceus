@@ -18,7 +18,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use super::dedupe::{Cluster, TruncatedClusters};
-use super::finder::FinderOutcome;
+use super::finder::{CapturedDrop, FinderOutcome};
 use super::static_analysis::static_tier_for;
 use super::synth::scrub_blob_field_capped;
 use super::verifier::{SpanReadOutcome, VerifiedCluster};
@@ -26,14 +26,17 @@ use crate::infra::install::atomic_write_0600;
 use crate::llm::types::ReasoningEffort;
 use crate::review::gate::{GateAction, GateDecision, GateErrorClass, VerifierHalf};
 use crate::review::{
-    category_wire_name, Evidence, GateStratum, RunMetaV3, Severity, TokenUsage, Verification,
+    category_wire_name, Evidence, GateStratum, LaneFailureRecord, RunMetaV3, Severity, TokenUsage,
+    Verification,
 };
 
 /// Capture record schema version (own versioning, bumped
 /// only with a writer-side shape change). v2 adds the
 /// non-Option `span_read` outcome on every row; v1 rows
-/// carry no such key, absent by version definition.
-pub const CAPTURE_SCHEMA_VERSION: u32 = 2;
+/// carry no such key, absent by version definition. v3
+/// adds the lane-strata fields (order 6); the combined
+/// diff lands as a single assignment at 3.
+pub const CAPTURE_SCHEMA_VERSION: u32 = 3;
 /// Capture directory name under the daemon state dir.
 /// The store and the retention prune leg consume this
 /// const; the snapshot exclusion pins the same literal
@@ -78,6 +81,29 @@ pub struct CaptureRecord {
     pub dropped: Vec<CaptureRow>,
     /// Finder conversion drops: reason + scrubbed label.
     pub finder_drops: Vec<CaptureFinderDrop>,
+    /// Per-lane finder usage splits in lane order; the
+    /// concatenation equals `finder_usage_responses`.
+    pub finder_lane_usage_responses: Vec<CaptureLaneUsage>,
+    /// Verbatim echo of the published wire records.
+    pub lane_failures: Vec<LaneFailureRecord>,
+    /// Lanes that never launched, in lane order.
+    pub lane_skips: Vec<CaptureLaneSkip>,
+}
+
+/// One lane's finder usage split.
+#[derive(Clone, Debug, Serialize)]
+pub struct CaptureLaneUsage {
+    pub lane: String,
+    pub model_used: String,
+    pub usage_responses: Vec<Option<TokenUsage>>,
+}
+
+/// One lane that never launched, with the pinned skip
+/// reason string.
+#[derive(Clone, Debug, Serialize)]
+pub struct CaptureLaneSkip {
+    pub lane: String,
+    pub reason: &'static str,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -217,6 +243,12 @@ pub struct CaptureAssembly<'a> {
     /// Egress secret for the write-side re-scrubs (rationale,
     /// finder-drop labels).
     pub secret: Option<&'a str>,
+    /// Per-lane usage splits in lane order.
+    pub lane_usage: &'a [CaptureLaneUsage],
+    /// Lane-failure echo source (the wire records verbatim).
+    pub lane_failures: &'a [LaneFailureRecord],
+    /// Lanes that never launched, in lane order.
+    pub lane_skips: &'a [CaptureLaneSkip],
 }
 
 impl std::fmt::Debug for CaptureAssembly<'_> {
@@ -425,6 +457,99 @@ pub fn assemble_capture(input: CaptureAssembly<'_>) -> CaptureRecord {
         clusters: clusters_out,
         dropped,
         finder_drops,
+        finder_lane_usage_responses: input.lane_usage.to_vec(),
+        lane_failures: input
+            .lane_failures
+            .iter()
+            .map(|record| LaneFailureRecord {
+                message: scrub_blob_field_capped(&record.message, secret, 80),
+                ..record.clone()
+            })
+            .collect(),
+        lane_skips: input.lane_skips.to_vec(),
+    }
+}
+
+/// Partial assembly inputs: the strata gathered before a
+/// fatal lane error refused publication. No completed-run
+/// fields exist here by construction.
+pub struct PartialCaptureAssembly<'a> {
+    pub run_id: String,
+    pub started_at: Option<DateTime<Utc>>,
+    pub finished_at: Option<DateTime<Utc>>,
+    /// Completed-lane usage splits in lane order.
+    pub lane_usage: &'a [CaptureLaneUsage],
+    /// Lanes that never launched, in lane order.
+    pub lane_skips: &'a [CaptureLaneSkip],
+    /// Lane-failure echo source (the wire records verbatim).
+    pub lane_failures: &'a [LaneFailureRecord],
+    /// Finder drops from completed lanes.
+    pub finder_drops: &'a [CapturedDrop],
+    pub truncated: &'a TruncatedClusters,
+    pub suspect_decode_failures: u32,
+    /// Egress secret for the finder-drop label re-scrub.
+    pub secret: Option<&'a str>,
+}
+
+impl std::fmt::Debug for PartialCaptureAssembly<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PartialCaptureAssembly")
+            .field("secret", &self.secret.map(|_| "<redacted>"))
+            .field("lane_usage", &self.lane_usage.len())
+            .field("lane_skips", &self.lane_skips.len())
+            .field("finder_drops", &self.finder_drops.len())
+            .field("suspect_decode_failures", &self.suspect_decode_failures)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Pure partial assembly: pre-failure strata → a record
+/// that never reads as a completed run (`degraded` true,
+/// no gate, no rubric, no verifier or cluster rows). The
+/// whole-run finder usage is the lane-split concatenation.
+pub fn assemble_partial_capture(input: PartialCaptureAssembly<'_>) -> CaptureRecord {
+    let finder_usage_responses: Vec<Option<TokenUsage>> = input
+        .lane_usage
+        .iter()
+        .flat_map(|entry| entry.usage_responses.iter().cloned())
+        .collect();
+    let finder_drops = input
+        .finder_drops
+        .iter()
+        .map(|drop| CaptureFinderDrop {
+            reason: drop.reason.to_string(),
+            label: scrub_blob_field_capped(&drop.label, input.secret, 80),
+        })
+        .collect();
+    CaptureRecord {
+        capture_schema_version: CAPTURE_SCHEMA_VERSION,
+        run_id: input.run_id,
+        engine_version: super::synth::ENGINE_VERSION.to_string(),
+        rubric_version: None,
+        gate_ran: false,
+        degraded: true,
+        started_at: input.started_at,
+        finished_at: input.finished_at,
+        finder_usage_responses,
+        verifier_usage_responses: Vec::new(),
+        suspect_decode_failures: input.suspect_decode_failures,
+        truncated_clusters: CaptureTruncated {
+            count: input.truncated.count,
+            reason: input.truncated.reason,
+        },
+        clusters: Vec::new(),
+        dropped: Vec::new(),
+        finder_drops,
+        finder_lane_usage_responses: input.lane_usage.to_vec(),
+        lane_failures: input
+            .lane_failures
+            .iter()
+            .map(|record| LaneFailureRecord {
+                message: scrub_blob_field_capped(&record.message, input.secret, 80),
+                ..record.clone()
+            })
+            .collect(),
+        lane_skips: input.lane_skips.to_vec(),
     }
 }
 

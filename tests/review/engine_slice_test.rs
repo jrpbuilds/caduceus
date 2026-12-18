@@ -1173,6 +1173,18 @@ async fn malformed_twice_isolates_and_publishes_after_two_requests() {
         "wire message names decode failure"
     );
     assert_eq!(
+        _capture.lane_failures.len(),
+        1,
+        "order-6 capture echoes the wire failure record"
+    );
+    assert_eq!(_capture.lane_failures[0].lane, "core/correctness");
+    assert_eq!(
+        _capture.finder_lane_usage_responses.len(),
+        2,
+        "the two Ok lane usage splits join the capture"
+    );
+    assert!(_capture.lane_skips.is_empty(), "no lane skipped");
+    assert_eq!(
         client.requests.lock().expect("lock").len(),
         4,
         "failing lane sent twice (initial plus repair); healthy lanes once each"
@@ -2221,6 +2233,18 @@ async fn root_unknown_field_isolates_after_repair() {
         "wire message carries the root-fault wording"
     );
     assert_eq!(
+        _capture.lane_failures.len(),
+        1,
+        "order-6 capture echoes the wire failure record"
+    );
+    assert_eq!(_capture.lane_failures[0].lane, "core/correctness");
+    assert_eq!(
+        _capture.finder_lane_usage_responses.len(),
+        2,
+        "the two Ok lane usage splits join the capture"
+    );
+    assert!(_capture.lane_skips.is_empty(), "no lane skipped");
+    assert_eq!(
         client.requests.lock().expect("lock").len(),
         4,
         "failing lane sent twice (initial plus repair); healthy lanes once each"
@@ -2310,6 +2334,18 @@ async fn findings_not_array_root_isolates_after_repair() {
         "wire message carries the root-fault wording"
     );
     assert_eq!(
+        _capture.lane_failures.len(),
+        1,
+        "order-6 capture echoes the wire failure record"
+    );
+    assert_eq!(_capture.lane_failures[0].lane, "core/correctness");
+    assert_eq!(
+        _capture.finder_lane_usage_responses.len(),
+        2,
+        "the two Ok lane usage splits join the capture"
+    );
+    assert!(_capture.lane_skips.is_empty(), "no lane skipped");
+    assert_eq!(
         client.requests.lock().expect("lock").len(),
         4,
         "failing lane sent twice (initial plus repair); healthy lanes once each"
@@ -2360,6 +2396,15 @@ async fn syntax_broken_item_drops_and_valid_sibling_publishes() {
         result.meta.degraded_reason.is_none(),
         "clean first-pass publish carries no degraded note"
     );
+    assert!(
+        _capture.lane_failures.is_empty(),
+        "recovered lane publishes clean; no failure echo"
+    );
+    assert_eq!(
+        _capture.finder_lane_usage_responses.len(),
+        3,
+        "all three lane usage splits join the capture"
+    );
     assert_eq!(
         client.requests.lock().expect("lock").len(),
         4,
@@ -2369,7 +2414,9 @@ async fn syntax_broken_item_drops_and_valid_sibling_publishes() {
 
 /// Caduceus auto-review gen-1 follow-up: the recovery scanner is string-
 /// and nesting-aware — a valid item whose string fields
-/// carry `,`, `]`, `}`, `[` and an escaped quote decodes as
+/// carry `,`, `]`, `}`, `[`, an escaped quote, and further
+/// delimiters riding between the escaped quotes (so an
+/// escape-naive scanner also splits wrongly) decodes as
 /// ONE candidate (no spurious split into drops) beside a
 /// syntax-broken sibling.
 #[tokio::test]
@@ -2377,7 +2424,7 @@ async fn recovery_scanner_ignores_delimiters_inside_strings() {
     let root = tempdir("slice-decode-scanstrings");
     let h = harness(&root, false).await;
     let prep = prep_for(&h).await;
-    let nasty = VALID_CANDIDATE.replace("hardcoded secret", r#"a, b ] c } [ \"q\" end"#);
+    let nasty = VALID_CANDIDATE.replace("hardcoded secret", r#"a, b ] c } [ \"q ] , [\" end"#);
     let doc = format!("{{\"findings\":[{nasty},{{\"severity\":\"warning\",}}]}}");
     let client = FakeClient::laned(
         vec![],
@@ -2396,7 +2443,7 @@ async fn recovery_scanner_ignores_delimiters_inside_strings() {
         1,
         "delimiter-carrying valid item publishes as one candidate"
     );
-    assert_eq!(review.findings[0].title, r#"a, b ] c } [ "q" end"#);
+    assert_eq!(review.findings[0].title, r#"a, b ] c } [ "q ] , [" end"#);
     assert!(
         review.summary.contains("- invalid_candidate: 1"),
         "only the syntax-broken sibling counts as a decode drop"
@@ -2443,6 +2490,15 @@ async fn truncated_final_syntax_item_drops_and_sibling_publishes() {
     assert!(
         review.summary.contains("- invalid_candidate: 1"),
         "truncated tail counted as decode drop"
+    );
+    assert!(
+        _capture.lane_failures.is_empty(),
+        "recovered lane publishes clean; no failure echo"
+    );
+    assert_eq!(
+        _capture.finder_lane_usage_responses.len(),
+        3,
+        "all three lane usage splits join the capture"
     );
     assert_eq!(
         client.requests.lock().expect("lock").len(),

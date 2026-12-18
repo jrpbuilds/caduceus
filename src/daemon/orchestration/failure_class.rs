@@ -124,6 +124,10 @@ pub fn classify_error(err: &CaduceusError) -> FailureClass {
         // not_before = now.
         CaduceusError::Cancelled => FailureClass::Cancellation,
 
+        // Capture-carrying refusal to publish: routing follows
+        // the preserved source error unchanged.
+        CaduceusError::NoPublish { source, .. } => classify_error(source),
+
         // Typed rate-limit observation — orchestrator persists
         // reset_at and returns.
         CaduceusError::RateLimited { reset_at, .. } => FailureClass::RateLimit {
