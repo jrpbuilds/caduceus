@@ -20,37 +20,20 @@ const APP_ID: u64 = 1234567;
 const INSTALLATION_ID: u64 = 194573525;
 const MOCK_TOKEN: &str = "ghs_mock_installation_token_value";
 
-/// Throwaway 2048-bit RSA key generated solely for these tests.
-/// Not a real GitHub App credential; never reuse elsewhere.
-const TEST_PRIVATE_KEY_PEM: &str = "-----BEGIN PRIVATE KEY-----
-MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQCYDseaPc/9Kn3w
-7RvzvRZny1byLTpoyaSMmx5hQYp1VhHFgOvPN273pPrc/xFAuiv3hC99DzBTQeIn
-BgRb9C04ZV7YtItRguxukpCbHe1nTXZGaRLz43p2z6bSpBlSjw2vihWlGEniBIux
-G55pw6W+BGDvyETJZ/ElVWk1/ne09VwCU1Nsjk3ZoI0DyaGBsC7GxHypF0e720Ww
-B/EEWSIjm874ZG7DMXD2T0X6Bt10Bjt2RNKnIYk69W5lg6fCSsP/3QL/wGTZishO
-BVHHbECSj6+nBI1zuuDPm45uOfHrtOZptDkbOIVg96Mdp+FRTX+svnQ9jnlhmPGW
-WZtmGEr7AgMBAAECggEAOJR3TTtm4ysmhbmUxxM6/RA6oA6YR1mQswkdOs8qeBK4
-ticMl6Rm1Bs9hXIbt1wO9CDpkr1OHAzN2/tvL9Ah63Q84KH9nSz8UQCUckOmjOPT
-+MssVDf237LQvlx1V7UHQKQ+/ZmWFFXgrNw8C9rTF2uFrnN0tQTKRDwN1BuF6302
-A7PtXM43U/vUXEdroTF20LL1JRdXeB0WCf86DxMzxuF0X4xrdm5EBdF1bW7hnE0+
-BA3WlQe6p3ZMJK1SK2ZzmRr5fSSogBgypFwLG4BR9a0TFaR/JHHrl2lO8830Sm1f
-vg6cJ6OFBJdRdA5pn0SSkf3EegmiI1XL1WqBGFUfIQKBgQDLWvzyW5ykJmmIgotH
-CuTjtkKQ/F3fsdzQc7V6h98xqvVo9UPGMvMyQek4liz8X3GVYG3zhZ37Fq1+ipJd
-HYR+CNOu0ORqRR8y/0nSXzPLy4OrBfirUj/2VOPhClIHxt252cy2aGbCu/WNoyOT
-rmvDounio6e8jjetuqOl7YsCSQKBgQC/bCFanOJrLEOBo0eiaOItqzoTOuF10WJF
-CguUt4C7pTX5fwO8oFmDdu3GsDWDqIcv7d16grhyVLqejMKmvnd3VJZJlDmKCQB0
-p0juFHmRwGbGOPRRZdoRXs4Iquy4vLSiaqzjcaGcQ2q0bBgdtN99XEbX2sw33v3B
-IGeuhI8jIwKBgQCZR9k3+VPl60pK6lN/VjfXaI9eZ8t+jLurqDwXwwi6kGlxFsZi
-RA9KR6I60//Or0aXWNsn3wSIubxGkL7oTxKKSa79q1kwvS9aKlGDr90D9UAnDlY1
-FMc/rxchjrzsPbrtlr0WlTU3/aOGgnyTmbqC+W6gNcl+eBiB7BfkP1wzeQKBgEgB
-GJrJILJHuCzvimahJVMgcXwCTgTPejOWD70lOZtcDe2HxZQSjRlShyaR6c9YeWGi
-DAmlWlRHYtt4/09RngaZHt8Wjn5J3I4Ezv4fXYth4Eb37Y8gzOJz0vSXtuvWr+vY
-TKhRegUZpu2vK3MhMmApccyIVQE/NByNX/LZki4ZAoGANMQ6jMJWQeClS8h8cBmb
-+yAWxzSbK6IWnsKIFb1YFVMzSgNKCSDCz3/PfeEXEk+/JHP/uiZdXZDhJPdDioOe
-/19tCKi40nOzxQDWnpqac8VGhq/g6235zQzs54Sxb4wEM4LC2mydw8eW5X7dbiD9
-h+mAMz+UG/wgTVeci/9V7eQ=
------END PRIVATE KEY-----
-";
+/// Throwaway RSA key generated fresh for this test process.
+/// Never committed: no key material lives in the tree.
+fn test_private_key_pem() -> &'static str {
+    static KEY: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    KEY.get_or_init(|| {
+        use rsa::pkcs8::{EncodePrivateKey, LineEnding};
+        let mut rng = getrandom::SysRng;
+        rsa::RsaPrivateKey::new(&mut rng, 2048)
+            .expect("test key generates")
+            .to_pkcs8_pem(LineEnding::LF)
+            .expect("test key encodes as PEM")
+            .to_string()
+    })
+}
 
 fn repo(owner: &str, name: &str) -> RepositoryId {
     RepositoryId {
@@ -69,7 +52,7 @@ fn app_config(pinned: Option<u64>) -> GitHubAppConfig {
 }
 
 fn provider(api_base: &str, pinned: Option<u64>) -> GitHubAppProvider {
-    GitHubAppProvider::new(&app_config(pinned), TEST_PRIVATE_KEY_PEM, api_base)
+    GitHubAppProvider::new(&app_config(pinned), test_private_key_pem(), api_base)
         .expect("provider builds from test key")
 }
 
@@ -312,7 +295,7 @@ async fn transport_sends_installation_token_for_repo_urls() {
     cfg.github_app = Some(app_config(Some(INSTALLATION_ID)));
     let client = temp_env::with_var(
         "CADUCEUS_GITHUB_APP_PRIVATE_KEY",
-        Some(TEST_PRIVATE_KEY_PEM),
+        Some(test_private_key_pem()),
         || {
             let cache = HttpCache::open(&state_dir).expect("cache opens");
             Client::with_cache(&cfg, cache).expect("client builds")
@@ -360,7 +343,7 @@ async fn transport_without_pin_sends_no_auth_for_non_repo_urls() {
     cfg.github_app = Some(app_config(None));
     let client = temp_env::with_var(
         "CADUCEUS_GITHUB_APP_PRIVATE_KEY",
-        Some(TEST_PRIVATE_KEY_PEM),
+        Some(test_private_key_pem()),
         || {
             let cache = HttpCache::open(&state_dir).expect("cache opens");
             Client::with_cache(&cfg, cache).expect("client builds")

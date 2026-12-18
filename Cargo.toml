@@ -51,6 +51,8 @@ terminal_size = "0.4"
 jsonwebtoken = { version = "12.0.0", features = ["rust_crypto"] }
 
 [dev-dependencies]
+getrandom = { version = "0.4", features = ["sys_rng"] }
+rsa = "0.10"
 tempfile = "3"
 wiremock = "0.6"
 assert_fs = "1"
