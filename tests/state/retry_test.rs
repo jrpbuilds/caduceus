@@ -14,7 +14,7 @@
 
 #![allow(unused_variables, unused_imports, clippy::unnecessary_min_or_max)]
 
-use chrono::{TimeZone, Utc};
+use chrono::Utc;
 
 use caduceus::queue::{
     ClaimToken, Phase, QueueEntry, QueueState, StateStore, TicketType, QUEUE_FILE_VERSION,
@@ -579,11 +579,4 @@ fn large_error_string_is_accepted() {
     let snap = store.snapshot().unwrap();
     let e = snap.entry(&key("Owner", "Repo", 1)).expect("present");
     assert_eq!(e.last_error.as_deref(), Some(big.as_str()));
-}
-
-// helpers: keep Utc::TimeZone referenced for the imports
-
-#[allow(dead_code)]
-fn _tz_keep() {
-    let _ = Utc.timestamp_opt(0, 0);
 }

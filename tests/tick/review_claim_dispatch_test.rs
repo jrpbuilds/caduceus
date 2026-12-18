@@ -33,7 +33,7 @@ use caduceus::daemon::tick::per_review::{
     REVIEW_PASSED_EVENT, REVIEW_RETRY_SCHEDULED_EVENT, REVIEW_STARTED_EVENT,
     REVIEW_WORKER_COMPLETED_EVENT,
 };
-use caduceus::error::{CaduceusError, CaduceusResult};
+use caduceus::error::CaduceusResult;
 use caduceus::executor::{Executor, ExecutorOutcome, ExecutorSpec};
 use caduceus::github::{Client, HttpCache};
 use caduceus::infra::logging::build_test_subscriber;
@@ -1671,9 +1671,6 @@ async fn fork_retry_reuses_quarantine_production_mirror_never_consulted() {
         "terminal Done must REMOVE the quarantine after the reused run"
     );
 }
-
-#[allow(dead_code)]
-fn _unused(_: &CaduceusError) {}
 
 // ---------------------------------------------------------------------------
 // Phase 1 wiring: in-process engine dispatch

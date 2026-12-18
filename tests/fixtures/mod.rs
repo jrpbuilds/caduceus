@@ -14,6 +14,16 @@
 //! The fixture is gated to dev-only code paths because every
 //! module pulls in `wiremock`, `tempfile`, and `tokio` and none
 //! of those should leak into the production binary.
+//!
+//! Module-level `dead_code` policy (#623 item-3 decision,
+//! 2026-12-18): fixture files are a shared toolbox compiled
+//! into every including test binary via `#[path]`, so an item
+//! being unused in one binary is normal, not dead by default.
+//! Whole-module `#![allow(dead_code)]` is therefore retained
+//! per file, with the rationale recorded alongside it. The
+//! zero-reference items were audited individually in the #623
+//! item-3 slice; narrow per-item allows were rejected as
+//! churn without signal.
 
 #[cfg(test)]
 mod crash_point;

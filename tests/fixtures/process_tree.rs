@@ -18,6 +18,10 @@
 //!   `prctl(PR_SET_CHILD_SUBREAPER)` plus the process-tree seam,
 //!   and `ProcessTree` is the fixture that exercises it.
 
+// Module-level allow retained per #623 item-3 decision
+// (2026-12-18): shared fixture compiled into multiple test
+// binaries; items unused in a given binary are normal. See
+// `tests/fixtures/mod.rs` for the standing policy.
 #![allow(dead_code)]
 
 #[cfg_attr(

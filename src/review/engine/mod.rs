@@ -862,6 +862,7 @@ pub async fn run_engine<C: ChatClient>(
         ceiling_pre_gate || ceiling_fired,
         ok_count,
         lane_unavailable,
+        synth::priority_set_size(prep.changed_files.len(), inputs.budgets.max_calls),
     );
     let summary = match &synth_stage.accepted_text {
         Some(text) => synth::build_accepted_summary(

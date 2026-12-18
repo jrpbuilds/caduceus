@@ -299,7 +299,7 @@ fn is_comment_line(text: &str) -> bool {
         || trimmed.starts_with('*')
 }
 
-fn is_test_path(path: &str) -> bool {
+pub(crate) fn is_test_path(path: &str) -> bool {
     let lower = path.to_lowercase();
     if lower
         .split('/')

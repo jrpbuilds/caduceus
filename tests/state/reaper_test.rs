@@ -11,8 +11,8 @@ use std::path::{Path, PathBuf};
 use caduceus::config::Config;
 use caduceus::issue::IssueKey;
 use caduceus::queue::{
-    parse_queue_state, reap_stale_claims, serialize_queue_state, ClaimFileBody, ClaimToken, Phase,
-    QueueEntry, QueueState, TicketType, CLAIMS_CORRUPT_DIRNAME, CLAIMS_DIRNAME, CLAIM_FILE_VERSION,
+    parse_queue_state, reap_stale_claims, serialize_queue_state, ClaimFileBody, Phase, QueueEntry,
+    QueueState, TicketType, CLAIMS_CORRUPT_DIRNAME, CLAIMS_DIRNAME, CLAIM_FILE_VERSION,
 };
 use chrono::{DateTime, Utc};
 use sha2::{Digest, Sha256};
@@ -384,14 +384,6 @@ fn tokio_test_block_on<F: std::future::Future>(f: F) -> F::Output {
 fn reap(state: &Path, now: DateTime<Utc>, stale_hours: u64) -> caduceus::queue::ReapReport {
     let r = tokio_test_block_on(reap_stale_claims(state, now, stale_hours));
     r.expect("reap")
-}
-
-#[allow(dead_code)]
-fn _claim_token_is_compatible(token: &ClaimToken) {
-    // The reaper tests do not need a real `ClaimToken`, but
-    // we keep this stub so the import remains in scope if a
-    // future test wants to construct one.
-    let _ = token.digest();
 }
 
 #[cfg(target_os = "macos")]

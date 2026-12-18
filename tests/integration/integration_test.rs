@@ -89,21 +89,6 @@ impl WiremockServer {
     async fn register(&self, mock: Mock) {
         self.server.register(mock).await;
     }
-
-    /// Verify that every expected call was made. The daemon
-    /// does not have a `ReceivedRequests` summary on this
-    /// version of wiremock; the per-test scenario asserts
-    /// via the daemon's exit code + the state file shape.
-    #[allow(dead_code)]
-    fn received_requests_count(&self) -> u64 {
-        // wiremock 0.6 exposes `received_requests().await`
-        // on the server; we wrap it synchronously so
-        // scenario assertions can read it.
-        // (The integration scenarios do not strictly need
-        // this count; the daemon's exit code + state file
-        // shape are the canonical assertions.)
-        0
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -172,31 +157,6 @@ impl IsolatedState {
         fs::write(&self.config_path, yaml).expect("write config");
     }
 
-    /// Variant of `write_config` that sets a watched
-    /// repositories list. Used by scenarios that need
-    /// the daemon to reach the issue-poll path.
-    #[allow(dead_code)]
-    fn write_config_with_repos(
-        &self,
-        worker: &WorkerScript,
-        poll_interval_seconds: u64,
-        dry_run: bool,
-        repos: &[&str],
-    ) {
-        let repos_yaml: Vec<String> = repos.iter().map(|r| format!("    - \"{r}\"")).collect();
-        let repos_block = repos_yaml.join("\n");
-        let yaml = format!(
-            "caduceus:\n  state_dir: \"{}\"\n  api_base: \"{}\"\n  github_token: \"ghp_test_token_xyz\"\n  poll_interval_seconds: {}\n  watched_repos:\n{}\n  worker_command:\n    - \"{}\"\n  dry_run: {}\n  reduced_containment_acknowledged: true\n",
-            self.state_dir.display(),
-            self.api_base,
-            poll_interval_seconds,
-            repos_block,
-            worker.path().display(),
-            dry_run,
-        );
-        fs::write(&self.config_path, yaml).expect("write config");
-    }
-
     /// Seed the metadata file with a recent `last_tick_finished`
     /// so the cadence gate short-circuits to `SkippedCadence`
     /// without making any HTTP calls.
@@ -227,6 +187,10 @@ impl IsolatedState {
 
     /// Seed a `Queued` entry so the daemon picks it up
     /// when the gate lets the tick proceed.
+    // Retained per #623 item-3 decision (2026-12-18):
+    // canonical Queued seeder for this harness; sibling
+    // binaries carry their own free-fn seeders. Unused
+    // until a scenario needs it.
     #[allow(dead_code)]
     fn seed_queued(&self, owner: &str, repo: &str, number: u64) -> String {
         let k = format!("{owner}/{repo}#{number}");
@@ -632,6 +596,9 @@ async fn scenario_dry_run_does_not_mutate_git_or_github() {
 // Compile-time guard: ensure the fixture surface stays wired
 // to the canonical types so future scenarios can compose
 // without forgetting the schema-level fields.
+// Retained per #623 item-3 decision (2026-12-18): intentional
+// compile-existence pin for the shared fixture surface — the
+// anchor of the fixtures-compile policy, not a dead helper.
 // ---------------------------------------------------------------------------
 
 #[allow(dead_code)]

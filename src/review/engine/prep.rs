@@ -13,6 +13,7 @@
 use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 
+use super::static_analysis::is_test_path;
 use crate::infra::error::{CaduceusError, CaduceusResult};
 use crate::repo::mirror::BareMirror;
 use crate::review::{Category, ReviewResultV3, ReviewTarget, Severity};
@@ -150,11 +151,51 @@ impl PrepBundle {
     /// deleted and mode-only files are name-only in prep and
     /// contribute 0.
     pub fn reviewable_churn(&self) -> usize {
-        self.changed_files
-            .iter()
-            .map(|file| file.added_lines.len() + count_deleted_lines(&file.diff))
-            .sum()
+        self.changed_files.iter().map(file_churn).sum()
     }
+}
+
+/// Added plus deleted lines in one included file's hunks
+/// (deleted and mode-only files carry no diff text: 0).
+fn file_churn(file: &ChangedFile) -> usize {
+    file.added_lines.len() + count_deleted_lines(&file.diff)
+}
+
+/// Sampling path class for [`sort_changed_files_by_priority`]:
+/// production source (0) before tests (1) before docs (2).
+fn path_priority_class(path: &str) -> u8 {
+    if is_test_path(path) {
+        return 1;
+    }
+    let lower = path.to_lowercase();
+    if lower
+        .split('/')
+        .any(|component| matches!(component, "docs" | "doc" | "documentation"))
+    {
+        return 2;
+    }
+    let base = lower.rsplit('/').next().unwrap_or(&lower);
+    if base.ends_with(".md") || base.ends_with(".rst") || base.ends_with(".adoc") {
+        return 2;
+    }
+    0
+}
+
+/// L2 sampling order (limit-defaults §1.3): deterministic priority
+/// order for the reviewable set — hunk-bearing files first, churn
+/// descending, production source before tests before docs at equal
+/// churn, name-only files (deleted / mode-only, empty diff in the
+/// bundle) last, path ascending as the final tie-break. Ordering
+/// only: nothing is dropped here (prep caps already applied).
+pub fn sort_changed_files_by_priority(files: &mut [ChangedFile]) {
+    files.sort_by(|a, b| {
+        let tier = |f: &ChangedFile| if f.diff.is_empty() { 1 } else { 0 };
+        tier(a)
+            .cmp(&tier(b))
+            .then_with(|| file_churn(b).cmp(&file_churn(a)))
+            .then_with(|| path_priority_class(&a.path).cmp(&path_priority_class(&b.path)))
+            .then_with(|| a.path.cmp(&b.path))
+    });
 }
 
 /// Path text safe for the text summary/sticky: control
@@ -514,6 +555,7 @@ pub async fn build_prep(
             bytes: 0,
         });
     }
+    sort_changed_files_by_priority(&mut changed_files);
     Ok(PrepBundle {
         schema_version: PREP_BUNDLE_SCHEMA_VERSION,
         target: target.clone(),
