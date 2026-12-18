@@ -391,20 +391,25 @@ fn size_rotating_writer_recovers_rotation_after_transient_failure() {
         .expect("append while rotation is failing");
 
     // Clear the blockage; rotation must recover on a later write
-    // instead of staying disabled for the handle's lifetime.
+    // instead of staying disabled for the handle's lifetime. The
+    // retry is gated: no attempt before the 1024th write after the
+    // failure (ROTATION_RETRY_WRITES), recovery on that write.
     std::fs::remove_dir_all(archive_path(&path, 1)).unwrap();
     std::fs::remove_dir_all(&blocked).unwrap();
-    let mut recovered = false;
-    for _ in 0..2100 {
-        writer.write_all(b"B").expect("write during recovery");
-        let first = archive_path(&path, 1);
-        if first.is_file() && std::fs::read(&first).unwrap().starts_with(b"0123456789AAA") {
-            recovered = true;
-            break;
-        }
+    for _ in 0..1023 {
+        writer.write_all(b"B").expect("write during recovery gate");
     }
+    assert!(
+        !archive_path(&path, 1).exists(),
+        "rotation must not be retried before the retry gate"
+    );
+    writer.write_all(b"B").expect("write at the retry gate");
     writer.flush().expect("flush");
-    assert!(recovered, "rotation must recover after the blockage clears");
+    let archived = std::fs::read(archive_path(&path, 1)).expect("archive after recovery");
+    assert!(
+        archived.starts_with(b"0123456789AAA"),
+        "recovered rotation must archive prior live content: {archived:?}"
+    );
 }
 
 #[test]
