@@ -2,8 +2,8 @@
 //! manifest, and added-line parsing.
 
 use caduceus::review::engine::prep::{
-    classify_path_skip, count_deleted_lines, is_secret_path, parse_added_lines, ChangedFile,
-    PrepBundle, SkipReason, SkippedFile,
+    classify_path_skip, count_deleted_lines, is_secret_path, parse_added_lines,
+    sort_changed_files_by_priority, AddedLine, ChangedFile, PrepBundle, SkipReason, SkippedFile,
 };
 use caduceus::review::{RepositoryId, ReviewTarget};
 #[path = "../fixtures/mod.rs"]
@@ -1064,5 +1064,55 @@ fn skip_manifest_neutralises_multibyte_prefixed_needle() {
     assert!(
         !manifest.contains("</details>"),
         "raw closer must not survive in manifest: {manifest}"
+    );
+}
+
+fn priority_file(path: &str, status: char, hunk: bool, added: usize) -> ChangedFile {
+    ChangedFile {
+        path: path.to_string(),
+        orig_path: None,
+        status,
+        diff: if hunk {
+            "@@ -1 +1 @@\n+line\n".to_string()
+        } else {
+            String::new()
+        },
+        added_lines: (0..added)
+            .map(|i| AddedLine {
+                line: (i + 1) as u32,
+                text: "line".to_string(),
+            })
+            .collect(),
+    }
+}
+
+#[test]
+fn priority_order_hunk_first_churn_desc_prod_before_tests_deleted_last() {
+    // L2 sampling (S1): deterministic priority order — hunk-bearing
+    // first, churn descending, production before tests before docs
+    // at equal churn, name-only (deleted/mode-only) files last,
+    // path ascending as the final tie-break.
+    let mut files = vec![
+        priority_file("src/mode.rs", 'M', false, 0),
+        priority_file("tests/small_test.rs", 'M', true, 2),
+        priority_file("docs/big.md", 'M', true, 50),
+        priority_file("src/gone.rs", 'D', false, 0),
+        priority_file("tests/big_test.rs", 'M', true, 50),
+        priority_file("src/small.rs", 'M', true, 2),
+        priority_file("src/big.rs", 'M', true, 50),
+    ];
+    sort_changed_files_by_priority(&mut files);
+    let ordered: Vec<&str> = files.iter().map(|f| f.path.as_str()).collect();
+    assert_eq!(
+        ordered,
+        vec![
+            "src/big.rs",
+            "tests/big_test.rs",
+            "docs/big.md",
+            "src/small.rs",
+            "tests/small_test.rs",
+            "src/gone.rs",
+            "src/mode.rs",
+        ]
     );
 }
