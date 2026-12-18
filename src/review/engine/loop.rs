@@ -1,7 +1,7 @@
 //! Budgeted finder tool loop (Phase 1 §1.5).
 //!
 //! Rounds, calls, tool bytes, total tokens, and wall-clock
-//! all bound the loop (tiered by diff size, #555); older
+//! all bound the loop (bucketed by diff size; see below); older
 //! retained tool results are truncated in the resent history
 //! so per-round prompt growth plateaus instead of compounding
 //! quadratically. Cancellation is checked between rounds
@@ -52,31 +52,42 @@ use crate::llm::client::{redact_secret_value, ChatClient};
 use crate::llm::types::{ChatMessage, ChatRequest, ChatResponse, ReasoningEffort, ToolCall};
 use crate::review::{TokenUsage, MAX_MODEL_NAME_BYTES};
 
-/// Tiered loop budgets by diff size (#555, CAD-66): (rounds,
-/// calls, tool bytes, total tokens). Token ceilings are the
-/// binding runaway wall and are unchanged; rounds are a
-/// generous backstop only, raised from 16/24/32 to 20/32/40
-/// (small calls 60→80) on the 12-capture investigation
-/// (rounds bound every substantive lane, tokens never did)
-/// and approved only together with the semantic
-/// no-progress detector, the coverage diet, and the
-/// forced-final pass. Recalibrate from clean p95 captures
-/// once per-tier sample sizes suffice (calibration doc §6).
+/// Bucketed loop budgets by diff size: (rounds, calls, tool
+/// bytes, total tokens) per bucket. Supersedes the #555
+/// file-count tiers (SMALL/MEDIUM/LARGE ≤10/≤50/>50 files,
+/// tokens 500k/1M/2M; history in git) and the interim
+/// #608 AC1 rounds-only raise (40/56/72): rounds and token
+/// walls now land together, because at measured burn rates
+/// the old token walls bound lanes before the raised
+/// rounds budgets (the verifier/gate threshold reads the
+/// same bucket token wall via `budgets.max_tokens`).
 ///
-/// Interim #608 AC1 decision (2026-12-18, provisional):
-/// rounds raised 20/32/40 → 40/56/72 on censoring evidence
-/// (median rounds_run == cap in every tier of soak captures,
-/// ~75% of lanes at cap still gathering evidence — under an
-/// adequate cap the median converges below it). Tokens,
-/// calls, bytes and detector constants untouched, so
-/// worst-case spend per round and the runaway walls are
-/// unchanged. Sunset: bucket derivation + soak-calibrated
-/// values (#581/#608 follow-ups) replace these.
-pub const TIER_SMALL: (usize, usize, usize, u64) = (40, 80, 2 * 1024 * 1024, 500_000);
-/// Medium-diff tier (≤50 changed files).
-pub const TIER_MEDIUM: (usize, usize, usize, u64) = (56, 100, 3 * 1024 * 1024, 1_000_000);
-/// Large-diff tier (>50 changed files).
-pub const TIER_LARGE: (usize, usize, usize, u64) = (72, 140, 4 * 1024 * 1024, 2_000_000);
+/// Derivation (2026-12-18; v4 captures, 27 runs/81 lanes):
+/// pooled Kaplan–Meier rounds-to-clean t95=30 (SMALL-
+/// revealed S(20)=0.69 — median above the old cap) and p95
+/// 31.1k tokens/round excluding the final pass, giving
+/// rounds 40/56/72/96 and tokens = rounds x 31.1k +
+/// final-pass p95 (~32k) = 1.3M/1.8M/2.6M/3.4M (B2/B3 keep
+/// the 35k planning rate — no large-PR captures support a
+/// measured rate yet). Calls = rounds x4 planning factor
+/// (the dogfood model is batch-1, so captures do not
+/// calibrate it).
+///
+/// Bucket edges (reviewable files F, churn C): B0
+/// F<=5/<=250, B1 F<=15/<=1500, B2 F<=60/<=6000, else B3.
+/// Edges are anchored to researched PR-size percentiles,
+/// NOT calibratable from dogfood captures (captures log
+/// no F/C) — do not present them as measured. Settling
+/// evidence: admission-time F/C logging plus v5 soak
+/// distributions (#581/#608 follow-ups).
+pub const BUCKET_B0: (usize, usize, usize, u64) = (40, 160, 2 * 1024 * 1024, 1_300_000);
+/// Micro bucket (≤5 files, ≤250 churn).
+pub const BUCKET_B1: (usize, usize, usize, u64) = (56, 224, 3 * 1024 * 1024, 1_800_000);
+/// Standard bucket (≤15 files, ≤1500 churn).
+pub const BUCKET_B2: (usize, usize, usize, u64) = (72, 288, 4 * 1024 * 1024, 2_600_000);
+/// Large bucket (≤60 files, ≤6000 churn).
+pub const BUCKET_B3: (usize, usize, usize, u64) = (96, 384, 4 * 1024 * 1024, 3_400_000);
+/// Heavy bucket (above B2 bounds; sampling governs coverage).
 
 /// Loop limits plus the wall-clock deadline.
 #[derive(Clone, Copy, Debug)]
@@ -93,22 +104,26 @@ pub struct LoopBudgets {
 
 impl Default for LoopBudgets {
     fn default() -> Self {
-        Self::tiered(0)
+        Self::tiered(0, 0)
     }
 }
 
 impl LoopBudgets {
-    /// Budgets for a diff of `changed_files` files (honest
-    /// count from `PrepBundle.changed_files` at the loop
-    /// seam): ≤10 small, ≤50 medium, else large.
-    pub fn tiered(changed_files: usize) -> Self {
-        let (max_rounds, max_calls, max_tool_bytes, max_tokens) = if changed_files <= 10 {
-            TIER_SMALL
-        } else if changed_files <= 50 {
-            TIER_MEDIUM
-        } else {
-            TIER_LARGE
-        };
+    /// Budgets for a diff with `changed_files` reviewable
+    /// files and `churn` reviewable added+deleted lines
+    /// (both from prep at the loop seam): the smallest
+    /// bucket whose both bounds hold, else B3.
+    pub fn tiered(changed_files: usize, churn: usize) -> Self {
+        let (max_rounds, max_calls, max_tool_bytes, max_tokens) =
+            if changed_files <= 5 && churn <= 250 {
+                BUCKET_B0
+            } else if changed_files <= 15 && churn <= 1500 {
+                BUCKET_B1
+            } else if changed_files <= 60 && churn <= 6000 {
+                BUCKET_B2
+            } else {
+                BUCKET_B3
+            };
         Self {
             max_rounds,
             max_calls,
