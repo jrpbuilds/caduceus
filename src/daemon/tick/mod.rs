@@ -102,7 +102,7 @@ pub fn run() -> CaduceusResult<u8> {
     let cfg = Config::load()?;
     let log_path = cfg.log_path.clone();
     let _log_guard = logging::init_with_rotation(&log_path, cfg.log_max_bytes, cfg.log_keep_files)?;
-    let outcome = run_blocking(cfg)?;
+    let outcome = run_blocking(cfg, false)?;
     Ok(exit_code_for(&outcome))
 }
 
@@ -133,7 +133,7 @@ pub fn build_worker_pool(cfg: &Config) -> Arc<Pool> {
 /// shares the `CancellationToken` so a SIGINT or SIGTERM
 /// cancels the in-flight work and the orchestrator returns
 /// `TickOutcome::Cancelled` / exit 0.
-pub fn run_blocking(cfg: Config) -> CaduceusResult<TickOutcome> {
+pub fn run_blocking(cfg: Config, long_lived: bool) -> CaduceusResult<TickOutcome> {
     // Block SIGINT/SIGTERM before the runtime spawns its worker
     // threads. Every worker thread inherits the blocked
     // mask and restores its own mask via the `on_thread_start` hook
@@ -199,7 +199,7 @@ pub fn run_blocking(cfg: Config) -> CaduceusResult<TickOutcome> {
         signals::unblock_idle_signals()
             .map_err(|err| CaduceusError::Other(format!("unblock idle signals: {err}")))?;
         tokio::select! {
-        outcome = run_with_config(cfg, Arc::clone(&pool), cancellation.clone()) => outcome,
+        outcome = run_with_config(cfg, Arc::clone(&pool), cancellation.clone(), long_lived) => outcome,
         // The signal listener's first signal drains the worker
         // pool and then cancels the shared token, so the tick
         // side returns on its own with `TickOutcome::Cancelled`.
@@ -222,11 +222,14 @@ pub fn run_blocking(cfg: Config) -> CaduceusResult<TickOutcome> {
 /// [`CancellationToken`]. Tests use this signature so they
 /// can drive a tick with a custom config and cancel the
 /// tick before it returns. Production code paths go through
-/// [`run`].
+/// [`run`]. With `long_lived`, ticks iterate in-process over a
+/// retained dispatch JoinSet until cancellation; otherwise a
+/// single draining tick runs (the cron contract).
 pub async fn run_with_config(
     cfg: Config,
     pool: Arc<Pool>,
     cancellation: CancellationToken,
+    long_lived: bool,
 ) -> CaduceusResult<TickOutcome> {
     let clock: Arc<dyn crate::daemon::orchestration::Clock> = Arc::new(SystemClock);
     let client = Arc::new(Client::with_config(&cfg)?);
@@ -240,24 +243,151 @@ pub async fn run_with_config(
         Arc::clone(&pool),
         disk,
     );
-    let outcome = tick(cfg, services, pool, cancellation).await;
+    if !long_lived {
+        let outcome = tick(cfg, services, pool, cancellation).await;
+        // Coalesce every in-tick cache put into one atomic rewrite.
+        // Drop also flushes; an explicit call surfaces I/O errors.
+        if let Err(err) = client.cache().flush() {
+            tracing::warn!(error = %err, "http cache flush failed");
+        }
+        return outcome;
+    }
+    // Long-lived loop: iterate ticks in-process, retaining the
+    // dispatch JoinSet across iterations so admissions and
+    // dispatches keep flowing while earlier reviews are still
+    // running (bounded by the same pool permits and per-repo cap).
+    // One-shot callers/tests use `tick`, which drains fully.
+    let mut set: JoinSet<(CaduceusResult<TickOutcome>, Option<u16>)> = JoinSet::new();
+    let mut first = true;
+    let result: CaduceusResult<TickOutcome> = loop {
+        let started = tokio::time::Instant::now();
+        let outcome = tick_inner(
+            cfg.clone(),
+            services.clone(),
+            Arc::clone(&pool),
+            cancellation.clone(),
+            &mut set,
+            false,
+            first,
+        )
+        .await;
+        first = false;
+        match outcome {
+            Ok(TickOutcome::Cancelled) => break Ok(TickOutcome::Cancelled),
+            Ok(_) if cancellation.is_cancelled() => break Ok(TickOutcome::Cancelled),
+            Ok(_) => {}
+            Err(err) => break Err(err),
+        }
+        let pace = std::time::Duration::from_secs(cfg.poll_interval_seconds.max(1));
+        let elapsed = started.elapsed();
+        if elapsed < pace {
+            tokio::time::sleep(pace - elapsed).await;
+        }
+    };
+    // Final drain on shutdown: bounded wait for in-flight tasks.
+    // The signal listener has already drained pool permits; tasks
+    // still running at the deadline are abandoned on runtime drop
+    // and their claims reaped by a later tick.
+    let drain_timeout = std::time::Duration::from_secs(cfg.drain_timeout_seconds.max(1));
+    let mut http_status: Option<u16> = None;
+    let mut last_error: Option<CaduceusError> = None;
+    let drained = tokio::time::timeout(drain_timeout, async {
+        while let Some(joined) = set.join_next().await {
+            fold_joined(
+                joined,
+                &mut http_status,
+                &mut last_error,
+                "worker task join error",
+            );
+        }
+    })
+    .await;
+    if drained.is_err() {
+        tracing::warn!(
+            remaining = set.len(),
+            "final drain timed out; abandoning in-flight tasks"
+        );
+    }
+    if let Some(err) = &last_error {
+        tracing::warn!(error = %err, "final drain folded a task error");
+    }
     // Coalesce every in-tick cache put into one atomic rewrite.
     // Drop also flushes; an explicit call surfaces I/O errors.
     if let Err(err) = client.cache().flush() {
         tracing::warn!(error = %err, "http cache flush failed");
     }
-    outcome
+    result
+}
+
+/// Fold one finished dispatch task's result into the tick's
+/// `http_status` / `last_error` slots (first-writer-wins).
+fn fold_joined(
+    joined: Result<(CaduceusResult<TickOutcome>, Option<u16>), tokio::task::JoinError>,
+    http_status: &mut Option<u16>,
+    last_error: &mut Option<CaduceusError>,
+    join_error_prefix: &str,
+) {
+    match joined {
+        Ok((Ok(_outcome), Some(status))) => {
+            if http_status.is_none() {
+                *http_status = Some(status);
+            }
+        }
+        Ok((Ok(_outcome), None)) => {}
+        Ok((Err(err), status_opt)) => {
+            if let Some(s) = status_opt {
+                if http_status.is_none() {
+                    *http_status = Some(s);
+                }
+            }
+            if last_error.is_none() {
+                *last_error = Some(err);
+            }
+        }
+        Err(join_err) => {
+            if last_error.is_none() {
+                *last_error = Some(CaduceusError::Other(format!(
+                    "{join_error_prefix}: {join_err}"
+                )));
+            }
+        }
+    }
 }
 
 /// The canonical per-tick controller. Takes ownership of the
 /// [`Config`] and a [`Services`] bundle so the tests can swap
 /// fakes. The function follows the contractually-documented
-/// order exactly and never panics on external input.
+/// order exactly and never panics on external input. It drains
+/// its dispatch JoinSet to empty before returning (one-shot
+/// semantics). The long-lived loop in `run_with_config` drives
+/// `tick_inner` with a shared JoinSet instead.
 pub async fn tick(
     cfg: Config,
     services: Services,
     pool: Arc<Pool>,
     cancellation: CancellationToken,
+) -> CaduceusResult<TickOutcome> {
+    let mut set: JoinSet<(CaduceusResult<TickOutcome>, Option<u16>)> = JoinSet::new();
+    tick_inner(cfg, services, pool, cancellation, &mut set, true, true).await
+}
+
+/// One tick iteration over a caller-owned dispatch JoinSet. With
+/// `drain_all`, remaining in-flight tasks are awaited to empty
+/// (one-shot semantics). Without it, only already-finished tasks
+/// are folded in (`try_join_next`) and still-running tasks carry
+/// over to the next iteration, so admissions and dispatches keep
+/// flowing while earlier reviews run — bounded by the same pool
+/// permits and per-repo cap. `spawn_disk_sampler` is set only on
+/// the first iteration of a long-lived process.
+#[allow(clippy::too_many_arguments)]
+pub async fn tick_inner(
+    cfg: Config,
+    services: Services,
+    pool: Arc<Pool>,
+    cancellation: CancellationToken,
+    set: &mut JoinSet<(CaduceusResult<TickOutcome>, Option<u16>)>,
+    drain_all: bool,
+    spawn_disk_sampler: bool,
 ) -> CaduceusResult<TickOutcome> {
     let state_dir = cfg.state_dir.clone();
 
@@ -301,7 +431,7 @@ pub async fn tick(
     //      dies with the tick: in-flight runs live only inside the
     //      tick's JoinSet drain, so coverage is exactly the
     //      in-flight window.
-    if services.disk.enabled() {
+    if spawn_disk_sampler && services.disk.enabled() {
         let disk_guard = Arc::clone(&services.disk);
         let sampler_cancellation = cancellation.clone();
         let sampler_cfg = cfg.clone();
@@ -901,8 +1031,6 @@ pub async fn tick(
     let max_issues_per_tick = cfg.max_issues_per_tick;
     let mut processed: u32 = 0;
 
-    let mut set: JoinSet<(CaduceusResult<TickOutcome>, Option<u16>)> = JoinSet::new();
-
     'dispatch: loop {
         // Per-tick claim cap: check before acquiring the next entry
         // so exactly `max_issues_per_tick` claims happen per tick.
@@ -1057,34 +1185,12 @@ pub async fn tick(
         //      maintains invariant).
         if set.len() >= worker_parallelism {
             if let Some(joined) = set.join_next().await {
-                match joined {
-                    Ok((Ok(_outcome), Some(status))) => {
-                        if http_status.is_none() {
-                            http_status = Some(status);
-                        }
-                    }
-                    Ok((Ok(_outcome), None)) => {}
-                    Ok((Err(err), status_opt)) => {
-                        if let Some(s) = status_opt {
-                            if http_status.is_none() {
-                                http_status = Some(s);
-                            }
-                        }
-                        if last_error.is_none() {
-                            last_error = Some(err);
-                        }
-                    }
-                    Err(join_err) => {
-                        // Task panicked or was aborted. Surface
-                        // as last_error but do not abort the
-                        // tick — drain remaining workers.
-                        if last_error.is_none() {
-                            last_error = Some(CaduceusError::Other(format!(
-                                "worker task join error: {join_err}"
-                            )));
-                        }
-                    }
-                }
+                fold_joined(
+                    joined,
+                    &mut http_status,
+                    &mut last_error,
+                    "worker task join error",
+                );
             }
         }
     }
@@ -1270,31 +1376,12 @@ pub async fn tick(
             // 6.5a.5. Same JoinSet cap as the issue arm.
             if set.len() >= worker_parallelism {
                 if let Some(joined) = set.join_next().await {
-                    match joined {
-                        Ok((Ok(_outcome), Some(status))) => {
-                            if http_status.is_none() {
-                                http_status = Some(status);
-                            }
-                        }
-                        Ok((Ok(_outcome), None)) => {}
-                        Ok((Err(err), status_opt)) => {
-                            if let Some(s) = status_opt {
-                                if http_status.is_none() {
-                                    http_status = Some(s);
-                                }
-                            }
-                            if last_error.is_none() {
-                                last_error = Some(err);
-                            }
-                        }
-                        Err(join_err) => {
-                            if last_error.is_none() {
-                                last_error = Some(CaduceusError::Other(format!(
-                                    "review worker task join error: {join_err}"
-                                )));
-                            }
-                        }
-                    }
+                    fold_joined(
+                        joined,
+                        &mut http_status,
+                        &mut last_error,
+                        "review worker task join error",
+                    );
                 }
             }
         }
@@ -1345,35 +1432,29 @@ pub async fn tick(
         }
     }
 
-    // 6.6. Drain any remaining in-flight tasks. We pull from
-    //      the JoinSet until empty; every per-task http_status
-    //      gets folded into the outer slot, every per-task
-    //      error is captured in `last_error`.
-    while let Some(joined) = set.join_next().await {
-        match joined {
-            Ok((Ok(_outcome), Some(status))) => {
-                if http_status.is_none() {
-                    http_status = Some(status);
-                }
-            }
-            Ok((Ok(_outcome), None)) => {}
-            Ok((Err(err), status_opt)) => {
-                if let Some(s) = status_opt {
-                    if http_status.is_none() {
-                        http_status = Some(s);
-                    }
-                }
-                if last_error.is_none() {
-                    last_error = Some(err);
-                }
-            }
-            Err(join_err) => {
-                if last_error.is_none() {
-                    last_error = Some(CaduceusError::Other(format!(
-                        "worker task join error: {join_err}"
-                    )));
-                }
-            }
+    // 6.6. Fold any finished in-flight tasks. In drain-all mode
+    //      (one-shot tick) this awaits the JoinSet to empty; in
+    //      loop mode only already-finished tasks are folded and
+    //      the rest carry over to the next iteration. Every
+    //      per-task http_status gets folded into the outer slot,
+    //      every per-task error is captured in `last_error`.
+    if drain_all {
+        while let Some(joined) = set.join_next().await {
+            fold_joined(
+                joined,
+                &mut http_status,
+                &mut last_error,
+                "worker task join error",
+            );
+        }
+    } else {
+        while let Some(joined) = set.try_join_next() {
+            fold_joined(
+                joined,
+                &mut http_status,
+                &mut last_error,
+                "worker task join error",
+            );
         }
     }
 
