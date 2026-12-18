@@ -186,8 +186,8 @@ pub struct CaptureLaneLoopStats {
     pub final_pass_ran: bool,
     pub final_pass_completion_tokens: Option<u32>,
     /// Countable finder tokens for this lane, filled by
-    /// assembly from the aligned usage row (`from_tap`
-    /// leaves 0: taps carry no usage).
+    /// assembly from the matching lane's usage row
+    /// (`from_tap` leaves 0: taps carry no usage).
     pub finder_tokens: u64,
 }
 
@@ -427,23 +427,30 @@ fn lane_finder_tokens(usage: &CaptureLaneUsage) -> u64 {
         .fold(0u64, u64::saturating_add)
 }
 
-/// L4-S1 pooled finder-spend attribution over the aligned
-/// lane strata (visibility only): fill each stats row's
-/// `finder_tokens` from its usage row (the assemblies'
-/// 1:1 debug_assert is the alignment invariant) and return
-/// `(pooled, dominant)` — pooled is the saturating sum,
-/// dominant the argmax lane (first in lane order wins
-/// ties; `None` when no row spent).
+/// L4-S1 pooled finder-spend attribution over the lane
+/// strata (visibility only): pair usage and stats rows by
+/// lane id — never position, so a stats-less lane (e.g. a
+/// single-pass outcome) cannot misattribute its tokens to
+/// a neighbour in release builds either. Each paired stats
+/// row's `finder_tokens` is filled, and `(pooled,
+/// dominant)` are computed over ALL usage rows (pooled is
+/// the saturating sum; dominant the argmax lane, first in
+/// lane order wins ties, `None` when no row spent).
 fn attribute_finder_pool(
     lane_usage: &[CaptureLaneUsage],
     lane_loop_stats: &mut [CaptureLaneLoopStats],
 ) -> (u64, Option<String>) {
     let mut pooled: u64 = 0;
     let mut dominant: Option<(String, u64)> = None;
-    for (usage, stats) in lane_usage.iter().zip(lane_loop_stats.iter_mut()) {
+    for usage in lane_usage {
         let tokens = lane_finder_tokens(usage);
-        stats.finder_tokens = tokens;
         pooled = pooled.saturating_add(tokens);
+        if let Some(stats) = lane_loop_stats
+            .iter_mut()
+            .find(|row| row.lane == usage.lane)
+        {
+            stats.finder_tokens = tokens;
+        }
         let beats = match &dominant {
             None => true,
             Some((_, best)) => tokens > *best,

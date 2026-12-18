@@ -2450,3 +2450,62 @@ fn dominant_lane_tie_breaks_first_and_zero_is_none() {
         "blind responses count zero per lane"
     );
 }
+
+/// L4-S1 pairing is by lane id, never position: reordered
+/// stats rows fill their own lane's tokens (a positional
+/// zip would swap them), and pooled/dominant still tile
+/// from the usage rows.
+#[test]
+fn pooled_attribution_pairs_by_lane_id_not_position() {
+    let truncated = no_truncation();
+    let lane_usage = vec![
+        CaptureLaneUsage {
+            lane: "correctness".to_string(),
+            model_used: "finder-model".to_string(),
+            usage_responses: vec![usage(10)],
+        },
+        CaptureLaneUsage {
+            lane: "security".to_string(),
+            model_used: "finder-model".to_string(),
+            usage_responses: vec![usage(45)],
+        },
+    ];
+    // Stats rows deliberately reversed relative to usage.
+    let lane_loop_stats = vec![
+        CaptureLaneLoopStats::from_tap(
+            "security",
+            &caduceus::review::engine::finder::FinderLoopStats::default(),
+        ),
+        CaptureLaneLoopStats::from_tap(
+            "correctness",
+            &caduceus::review::engine::finder::FinderLoopStats::default(),
+        ),
+    ];
+    let record = assemble_partial_capture(PartialCaptureAssembly {
+        run_id: ulid::Ulid::generate().to_string(),
+        started_at: None,
+        finished_at: None,
+        lane_usage: &lane_usage,
+        lane_skips: &[],
+        lane_failures: &[],
+        finder_drops: &[],
+        lane_loop_stats: &lane_loop_stats,
+        truncated: &truncated,
+        suspect_decode_failures: 0,
+        secret: None,
+        review_token_ceiling: 0,
+        bucket_token_wall: 0,
+    });
+    assert_eq!(record.pooled_finder_tokens, 65);
+    assert_eq!(record.dominant_finder_lane.as_deref(), Some("security"));
+    let by_lane: Vec<(&str, u64)> = record
+        .finder_lane_loop_stats
+        .iter()
+        .map(|row| (row.lane.as_str(), row.finder_tokens))
+        .collect();
+    assert_eq!(
+        by_lane,
+        vec![("security", 50), ("correctness", 15)],
+        "each stats row carries its own lane's tokens"
+    );
+}
