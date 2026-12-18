@@ -3080,23 +3080,26 @@ fn set_usd_ceiling(h: &mut Harness, token_ceiling: u64, usd_ceiling_micro: u64) 
 
 #[tokio::test]
 async fn pool_disabled_at_zero_ceiling_never_nudges() {
-    // Gen-7 (PR #635): ceiling 0 disables the pool at the
-    // launch site — no lane records the nudge even at spend
-    // that would cross 75% of the wall-bound cap (260k of a
-    // would-be 1.5M cap is below; the lane wall is 500k, so
-    // also assert against the 400k-ceiling geometry by
-    // spend level: pooled parity proves the feed happened).
+    // Gen-7/9 (PR #635): ceiling 0 disables the pool at the
+    // launch site. The spend geometry DISCRIMINATES: pooled
+    // 1.2M crosses 75% of the would-be wall-bound cap
+    // (500k × 3 = 1.5M, threshold 1.125M), so a regression
+    // that built the pool at ceiling 0 would record a nudge
+    // on the last lane to check — this pin would catch it.
     let root = tempdir("loop-pool-disabled");
     let mut h = harness(&root).await;
     set_small_review_ceiling(&mut h, 0);
     let prep = prep_for(&h).await;
-    let client = FakeClient::laned(
+    let lane_script = || {
         vec![
-            tool_response_with_usage("c1", "search", r#"{"pattern":"alpha"}"#, 260_000),
+            tool_response_with_usage("c1", "search", r#"{"pattern":"alpha"}"#, 400_000),
             json_response(FINDING_JSON),
-        ],
-        vec![],
-        vec![],
+        ]
+    };
+    let client = FakeClient::laned(
+        lane_script(),
+        lane_script(),
+        lane_script(),
         vec![verifier_confirmed()],
     );
     let budgets = LoopBudgets {
@@ -3109,13 +3112,13 @@ async fn pool_disabled_at_zero_ceiling_never_nudges() {
         .expect("ceiling-off run completes");
     let review = result.review.expect("review");
     assert_eq!(review.findings.len(), 1);
-    assert_eq!(capture.pooled_finder_tokens, 260_000);
+    assert_eq!(capture.pooled_finder_tokens, 1_200_000);
     assert!(
         capture
             .finder_lane_loop_stats
             .iter()
             .all(|row| !row.pool_nudge_fired),
-        "disabled pool never nudges"
+        "disabled pool never nudges, even past the would-be threshold"
     );
 }
 

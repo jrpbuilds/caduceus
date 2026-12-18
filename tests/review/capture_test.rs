@@ -1522,7 +1522,7 @@ fn v3_record_in_dir_self_heals_under_v4_writer() {
 /// string field, so no args/pattern/pair-key/result text can
 /// ride the stats surface.
 #[test]
-fn v7_loop_stats_serialise_counts_only_keys() {
+fn v9_loop_stats_serialise_counts_only_keys() {
     let row = CaptureLaneLoopStats::from_tap(
         "core/correctness",
         &caduceus::review::engine::finder::FinderLoopStats {

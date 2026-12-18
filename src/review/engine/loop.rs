@@ -344,9 +344,11 @@ pub const VERIFIER_MINIMUM_TOKENS: u64 = 100_000;
 /// can still fire when pooled spend crosses it); for B2/B3
 /// the carve binds below the aggregate walls instead. The
 /// pooled pre-gate cap in `mod.rs` (#640) shares this
-/// formula at nonzero ceilings but defers to `wall × lanes`
-/// at a zero ceiling (gate-off semantics); this live pool
-/// disables there instead (advisory accounting only).
+/// formula's SHAPE at nonzero ceilings but sizes its wall
+/// term from the raw bucket wall (gate-off semantics,
+/// including its zero-ceiling deferral to `wall × lanes`),
+/// while this live pool sizes from the effective wall and
+/// disables at a zero ceiling (advisory accounting only).
 pub fn pool_cap_tokens(ceiling: u64, wall: u64, lanes: usize) -> u64 {
     if ceiling == 0 {
         return 0;
