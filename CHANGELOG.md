@@ -20,7 +20,9 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/).
   Capture schema bumps to v8 (usage legs and cost witnesses, synth
   outcome/attempts echoes, USD ceiling and pooled judged-spend echoes,
   the `review_run_id` claim stamp for GT2 joins, and the
-  `degraded_reason` echo closing the CP4 P2 driver gap); v≤7 payloads
+  `degraded_reason` echo closing the CP4 P2 driver gap; v9 adds the
+  pool-nudge row key below, and is the version this release
+  writes); v≤7 payloads
   read back unchanged via serde defaults. Tier 1 provider
   rows only (Experiential, OpenRouter, LiteLLM standard shape); see
   `docs/auto-review.md`.
@@ -71,11 +73,13 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/).
   SCHED-002 defaults, labelled PROVISIONAL pending telemetry.
 - **Shared finder token pool accounting (L4 S2).** Every finder
   response now also feeds one per-review pool counter sized
-  `min(ceiling − 100k verifier minimum, bucket wall × lanes)`; a
-  lane crossing 75% of the pool gets a one-shot wrap-up nudge,
-  recorded per lane in captures (schema v9), and each running
-  lane's 25%-of-wall C-lite floor is tracked and released on
-  exit. The pool does not stop lanes yet — the floors-aware
+  `min(ceiling − 100k verifier minimum, effective lane wall × lanes)`
+  (effective wall = ceiling- and USD-clamped, as lanes actually
+  run); a lane crossing 75% of the pool gets a one-shot wrap-up
+  nudge, recorded per lane in captures (schema v9), and each
+  running lane's C-lite floor (25% of its effective wall, bounded
+  by its cap share) is tracked and released on exit. The pool
+  does not stop lanes yet — the floors-aware
   drain-stop is the next slice. At the recommended 6M ceiling
   the cap equals the aggregate lane walls for B0/B1 (the
   wall×lanes term binds below the carve, so the pool adds no
