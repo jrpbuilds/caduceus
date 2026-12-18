@@ -1,0 +1,5 @@
+.env
+*.pem
+id_rsa*
+*.key
+credentials.json

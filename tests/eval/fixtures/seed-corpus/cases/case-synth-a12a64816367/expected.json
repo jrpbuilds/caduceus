@@ -1,0 +1,1 @@
+{"expected_no_findings":false,"findings":[{"category":"security","legacy":false,"line":2,"path":"src/query.rs","severity":"blocking","source":"hand","symbol":"find_account"}],"label_version":1}

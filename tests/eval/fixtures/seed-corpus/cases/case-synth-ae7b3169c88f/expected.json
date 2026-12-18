@@ -1,0 +1,1 @@
+{"expected_no_findings":false,"findings":[{"category":"api_compat","legacy":false,"line":17,"path":"src/api.rs","severity":"suggestion","source":"hand","symbol":"endpoint"}],"label_version":1}
