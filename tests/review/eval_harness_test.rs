@@ -1134,6 +1134,382 @@ fn gt1_b2_stage_b_unpaired_labels_route_uncertain() {
     );
 }
 
+// ---------------------------------------------------------------- GT1 B4 adoption decision
+
+/// Locked CP4 D6 margin in percentage points:
+/// M(N) = max(2pt, 10pt * sqrt(100 / N)). At the provisional
+/// N=25 bar M=20pt — stated plainly in every readout. N=0 has
+/// no corpus to protect: the margin is unbounded, so the
+/// standard path can never adopt on no data.
+fn margin_m(n_gold: usize) -> f64 {
+    if n_gold == 0 {
+        return f64::INFINITY;
+    }
+    (10.0 * (100.0 / n_gold as f64).sqrt()).max(2.0)
+}
+
+/// SplitMix64: tiny deterministic PRNG so bootstrap readouts
+/// are reproducible from their seed (no rand dependency).
+struct SplitMix64(u64);
+
+impl SplitMix64 {
+    fn next_u64(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+}
+
+/// One PR cluster of paired per-unit outcomes
+/// `(baseline_hit, candidate_hit)`. The cluster (PR) is the
+/// resampling unit: cases from one PR are not independent.
+type PairedCluster = (String, Vec<(bool, bool)>);
+
+/// Paired-diff PR-cluster bootstrap (primary interval):
+/// resample clusters with replacement, recompute the
+/// candidate-minus-baseline hit-rate diff in percentage
+/// points per replicate, return the percentile 95% interval.
+/// No clusters/units/iterations yields the uninformative
+/// (-inf, +inf), which the decision rule reads as
+/// no-decision. Deterministic for a given seed.
+fn paired_cluster_bootstrap(
+    clusters: &[PairedCluster],
+    iterations: usize,
+    seed: u64,
+) -> (f64, f64) {
+    let total_units: usize = clusters.iter().map(|(_, units)| units.len()).sum();
+    if clusters.is_empty() || total_units == 0 || iterations == 0 {
+        return (f64::NEG_INFINITY, f64::INFINITY);
+    }
+    // Empty clusters carry no units; drop them so a replicate
+    // can never resample its way to zero units (NaN diff).
+    let clusters: Vec<&PairedCluster> = clusters
+        .iter()
+        .filter(|(_, units)| !units.is_empty())
+        .collect();
+    let mut rng = SplitMix64(seed);
+    let mut diffs: Vec<f64> = Vec::with_capacity(iterations);
+    for _ in 0..iterations {
+        let (mut base_hits, mut cand_hits, mut tot) = (0i64, 0i64, 0i64);
+        for _ in 0..clusters.len() {
+            let idx = (rng.next_u64() % clusters.len() as u64) as usize;
+            for &(base, cand) in &clusters[idx].1 {
+                base_hits += i64::from(base);
+                cand_hits += i64::from(cand);
+                tot += 1;
+            }
+        }
+        diffs.push(100.0 * (cand_hits - base_hits) as f64 / tot as f64);
+    }
+    diffs.sort_by(|a, b| a.partial_cmp(b).expect("finite diffs"));
+    let lo_idx = (0.025 * (iterations - 1) as f64).floor() as usize;
+    let hi_idx = (0.975 * (iterations - 1) as f64).ceil() as usize;
+    (diffs[lo_idx], diffs[hi_idx])
+}
+
+/// Wilson score interval at 95% (z = 1.959964). Appendix
+/// only: assumes iid units, so it understates uncertainty
+/// under PR clustering — never the headline interval.
+fn wilson_interval(k: usize, n: usize) -> (f64, f64) {
+    if n == 0 {
+        return (0.0, 1.0);
+    }
+    let z = 1.959_964_f64;
+    let n = n as f64;
+    let p = k as f64 / n;
+    let denom = 1.0 + z * z / n;
+    let centre = (p + z * z / (2.0 * n)) / denom;
+    let half = z * (p * (1.0 - p) / n + z * z / (4.0 * n * n)).sqrt() / denom;
+    (centre - half, centre + half)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AdoptionDecision {
+    Adopt,
+    Reject,
+    NoDecision,
+}
+
+/// Inputs to the three-way adoption decision. CIs are
+/// paired-diff percentage-point intervals (candidate minus
+/// baseline); the recall CI is over gold units, the
+/// precision CI over predicted blocking units.
+#[derive(Clone, Copy, Debug)]
+struct AdoptionInputs {
+    recall_ci: (f64, f64),
+    precision_ci: (f64, f64),
+    n_gold: usize,
+    /// Waste saving measured from captures, not asserted.
+    saving_proven: bool,
+    /// CP4 coverage carve-out claim: pure waste fix that
+    /// cannot affect coverage (burden on the claimant).
+    carve_out: bool,
+    tuning_uses: u64,
+    /// Wilson appendix interval for the recall rate.
+    recall_wilson: (f64, f64),
+}
+
+/// Three-way rule (P5-reframed): adopt iff recall lower
+/// bound > -M(N) AND blocking-precision lower bound > -M(N)
+/// AND the saving is capture-proven; reject iff recall
+/// upper bound < 0; otherwise no-decision (collect the next
+/// batch or a recorded risk acceptance). The coverage
+/// carve-out bypasses the GT delta only with capture-proven
+/// saving — without that proof there is no bypass.
+fn adoption_decision(inputs: &AdoptionInputs) -> AdoptionDecision {
+    if inputs.carve_out && inputs.saving_proven {
+        return AdoptionDecision::Adopt;
+    }
+    if inputs.n_gold == 0 {
+        return AdoptionDecision::NoDecision;
+    }
+    let m = margin_m(inputs.n_gold);
+    if inputs.saving_proven && inputs.recall_ci.0 > -m && inputs.precision_ci.0 > -m {
+        return AdoptionDecision::Adopt;
+    }
+    if inputs.recall_ci.1 < 0.0 {
+        return AdoptionDecision::Reject;
+    }
+    AdoptionDecision::NoDecision
+}
+
+fn render_adoption_readout(inputs: &AdoptionInputs) -> String {
+    let m = margin_m(inputs.n_gold);
+    let verdict = match adoption_decision(inputs) {
+        AdoptionDecision::Adopt => "ADOPT",
+        AdoptionDecision::Reject => "REJECT",
+        AdoptionDecision::NoDecision => "NO-DECISION",
+    };
+    let mut lines = vec![
+        format!(
+            "paired readout (PR-cluster bootstrap): recall delta {:+.1}pt..{:+.1}pt, blocking-precision delta {:+.1}pt..{:+.1}pt",
+            inputs.recall_ci.0, inputs.recall_ci.1, inputs.precision_ci.0, inputs.precision_ci.1,
+        ),
+        format!("margin M(N)={m:.1}pt at N={}", inputs.n_gold),
+        format!("verdict: {verdict}"),
+    ];
+    if inputs.carve_out && inputs.saving_proven {
+        lines.push("path: coverage carve-out — pure waste fix, burden on the claimant".to_string());
+    } else if inputs.carve_out {
+        lines.push(
+            "path: coverage carve-out claim not honoured — waste saving unproven".to_string(),
+        );
+    }
+    if inputs.n_gold < 50 {
+        lines.push("provisional — single-repo corpus".to_string());
+    }
+    if inputs.tuning_uses > 0 {
+        lines.push("selected-on-corpus".to_string());
+    }
+    lines.push(format!(
+        "Wilson appendix (iid-assumed): recall {:.1}%..{:.1}%",
+        inputs.recall_wilson.0 * 100.0,
+        inputs.recall_wilson.1 * 100.0,
+    ));
+    lines.join("\n")
+}
+
+/// Adoption on a corpus case is a tuning use: increment the
+/// provenance counter so later readouts label the batch
+/// selected-on-corpus instead of pretending a fresh holdout.
+fn record_tuning_use(case: &mut Value) -> Result<(), ProvError> {
+    let Some(slot) = case.pointer_mut("/provenance/tuning_uses") else {
+        return Err(ProvError::MissingKey("tuning_uses"));
+    };
+    let Some(cur) = slot.as_u64() else {
+        return Err(ProvError::BadField {
+            field: "tuning_uses",
+        });
+    };
+    *slot = json!(cur + 1);
+    Ok(())
+}
+
+#[test]
+fn gt1_b4_margin_m_known_values() {
+    assert_eq!(margin_m(25), 20.0);
+    assert_eq!(margin_m(100), 10.0);
+    assert_eq!(margin_m(400), 5.0);
+    assert!((margin_m(2500) - 2.0).abs() < 1e-9, "floor reached at 2500");
+    assert_eq!(margin_m(3000), 2.0);
+    assert_eq!(margin_m(10000), 2.0);
+    assert!(margin_m(0).is_infinite());
+    assert!(margin_m(25) > margin_m(50) && margin_m(50) > margin_m(100));
+}
+
+#[test]
+fn gt1_b4_bootstrap_known_answer_and_edges() {
+    let clusters: Vec<PairedCluster> = vec![
+        (
+            "pr-101".to_string(),
+            vec![(true, true), (true, false), (false, false)],
+        ),
+        ("pr-102".to_string(), vec![(true, true), (true, true)]),
+        ("pr-103".to_string(), vec![(false, true)]),
+        (
+            "pr-104".to_string(),
+            vec![(true, false), (false, false), (false, false), (true, true)],
+        ),
+    ];
+    // Known answer: SplitMix64 seed 42, 2000 replicates —
+    // percentile diffs land exactly on -200/7 and +200/6 pt.
+    let (lo, hi) = paired_cluster_bootstrap(&clusters, 2000, 42);
+    assert!((lo - (-200.0 / 7.0)).abs() < 1e-9, "lo={lo}");
+    assert!((hi - (200.0 / 6.0)).abs() < 1e-9, "hi={hi}");
+    // Deterministic per seed.
+    assert_eq!(paired_cluster_bootstrap(&clusters, 2000, 42), (lo, hi));
+
+    // Identical arms: every replicate diff is exactly 0.
+    let same: Vec<PairedCluster> = vec![
+        ("pr-1".to_string(), vec![(true, true), (false, false)]),
+        ("pr-2".to_string(), vec![(true, true)]),
+    ];
+    assert_eq!(paired_cluster_bootstrap(&same, 500, 7), (0.0, 0.0));
+
+    // One cluster: no resampling variation, CI collapses to
+    // the observed diff.
+    let single: Vec<PairedCluster> =
+        vec![("pr-1".to_string(), vec![(true, false), (false, false)])];
+    assert_eq!(paired_cluster_bootstrap(&single, 500, 7), (-50.0, -50.0));
+
+    // No data: uninformative interval.
+    assert_eq!(
+        paired_cluster_bootstrap(&[], 500, 7),
+        (f64::NEG_INFINITY, f64::INFINITY)
+    );
+
+    // Empty clusters mixed with unit-bearing ones: dropped
+    // before resampling, so no replicate lands on zero units.
+    let mixed: Vec<PairedCluster> = vec![
+        ("pr-empty".to_string(), vec![]),
+        ("pr-1".to_string(), vec![(true, false)]),
+    ];
+    assert_eq!(paired_cluster_bootstrap(&mixed, 100, 0), (-100.0, -100.0));
+}
+
+#[test]
+fn gt1_b4_wilson_known_answers() {
+    let (lo, hi) = wilson_interval(8, 10);
+    assert!((lo - 0.4901624691221323).abs() < 1e-12, "lo={lo}");
+    assert!((hi - 0.9433178490622331).abs() < 1e-12, "hi={hi}");
+    let (lo, hi) = wilson_interval(0, 25);
+    assert!(lo.abs() < 1e-12, "lo={lo}");
+    assert!((hi - 0.13319225276039096).abs() < 1e-12, "hi={hi}");
+    assert_eq!(wilson_interval(3, 0), (0.0, 1.0));
+}
+
+fn gt1_b4_inputs(recall_ci: (f64, f64), precision_ci: (f64, f64)) -> AdoptionInputs {
+    AdoptionInputs {
+        recall_ci,
+        precision_ci,
+        n_gold: 100,
+        saving_proven: true,
+        carve_out: false,
+        tuning_uses: 0,
+        recall_wilson: (0.4, 0.6),
+    }
+}
+
+#[test]
+fn gt1_b4_three_way_decision_table() {
+    // Adopt: both lower bounds inside -M(100) = -10pt, saving proven.
+    assert_eq!(
+        adoption_decision(&gt1_b4_inputs((-5.0, 8.0), (-3.0, 4.0))),
+        AdoptionDecision::Adopt
+    );
+    // Precision companion gate blocks adoption (no reject:
+    // recall upper bound is still positive).
+    assert_eq!(
+        adoption_decision(&gt1_b4_inputs((-5.0, 8.0), (-15.0, 0.0))),
+        AdoptionDecision::NoDecision
+    );
+    // Unproven saving blocks adoption even with benign CIs.
+    let mut unproven = gt1_b4_inputs((-5.0, 8.0), (-3.0, 4.0));
+    unproven.saving_proven = false;
+    assert_eq!(adoption_decision(&unproven), AdoptionDecision::NoDecision);
+    // Reject: recall upper bound below zero.
+    assert_eq!(
+        adoption_decision(&gt1_b4_inputs((-20.0, -1.0), (-3.0, 4.0))),
+        AdoptionDecision::Reject
+    );
+    // Middle: lower bound beyond -M but upper bound positive.
+    assert_eq!(
+        adoption_decision(&gt1_b4_inputs((-15.0, 5.0), (-3.0, 4.0))),
+        AdoptionDecision::NoDecision
+    );
+    // Provisional N=25 (M=20pt): the same delta adopts.
+    let mut provisional = gt1_b4_inputs((-15.0, 5.0), (-3.0, 4.0));
+    provisional.n_gold = 25;
+    assert_eq!(adoption_decision(&provisional), AdoptionDecision::Adopt);
+    // Carve-out with proven saving bypasses the GT delta.
+    let mut carve = gt1_b4_inputs((-30.0, -5.0), (-30.0, -5.0));
+    carve.carve_out = true;
+    assert_eq!(adoption_decision(&carve), AdoptionDecision::Adopt);
+    // Carve-out claimed without the waste proof: no bypass,
+    // and the negative paired readout rejects.
+    let mut carve_unproven = carve;
+    carve_unproven.saving_proven = false;
+    assert_eq!(adoption_decision(&carve_unproven), AdoptionDecision::Reject);
+    // No golds: standard path never adopts, whatever the CIs say.
+    let mut empty = gt1_b4_inputs((0.0, 0.0), (0.0, 0.0));
+    empty.n_gold = 0;
+    assert_eq!(adoption_decision(&empty), AdoptionDecision::NoDecision);
+}
+
+#[test]
+fn gt1_b4_readout_labels_and_tuning_use() {
+    let mut inputs = gt1_b4_inputs((-15.0, 5.0), (-3.0, 4.0));
+    inputs.n_gold = 25;
+    inputs.recall_wilson = wilson_interval(20, 25);
+    let out = render_adoption_readout(&inputs);
+    assert!(out.contains("M(N)=20.0pt at N=25"), "{out}");
+    assert!(out.contains("provisional — single-repo corpus"), "{out}");
+    assert!(out.contains("Wilson appendix (iid-assumed)"), "{out}");
+    assert!(!out.contains("selected-on-corpus"), "{out}");
+
+    inputs.tuning_uses = 2;
+    let out = render_adoption_readout(&inputs);
+    assert!(out.contains("selected-on-corpus"), "{out}");
+
+    let mut carve = gt1_b4_inputs((-30.0, -5.0), (-30.0, -5.0));
+    carve.carve_out = true;
+    let out = render_adoption_readout(&carve);
+    assert!(out.contains("coverage carve-out"), "{out}");
+    assert!(out.contains("burden on the claimant"), "{out}");
+    assert!(out.contains("verdict: ADOPT"), "{out}");
+
+    // Carve-out claimed without the waste proof: no bypass
+    // line, an explicit not-honoured line instead.
+    let mut unproven_carve = gt1_b4_inputs((-30.0, -5.0), (-30.0, -5.0));
+    unproven_carve.carve_out = true;
+    unproven_carve.saving_proven = false;
+    let out = render_adoption_readout(&unproven_carve);
+    assert!(out.contains("verdict: REJECT"), "{out}");
+    assert!(out.contains("not honoured"), "{out}");
+    assert!(!out.contains("path: coverage carve-out —"), "{out}");
+
+    // Adoption increments tuning_uses on the provenance and
+    // the incremented case still validates.
+    let (mut meta, _) = gt1_mini_case("case-gt1-b4", "gt2-escape", "blocking", "correctness");
+    assert_eq!(meta["provenance"]["tuning_uses"], json!(0));
+    record_tuning_use(&mut meta).expect("first tuning use");
+    assert_eq!(meta["provenance"]["tuning_uses"], json!(1));
+    validate_provenance(&meta).expect("incremented case validates");
+    record_tuning_use(&mut meta).expect("second tuning use");
+    assert_eq!(meta["provenance"]["tuning_uses"], json!(2));
+
+    let (mut bad, _) = gt1_mini_case("case-gt1-b4-bad", "gt2-escape", "blocking", "correctness");
+    bad["provenance"]["tuning_uses"] = json!("many");
+    assert!(matches!(
+        record_tuning_use(&mut bad),
+        Err(ProvError::BadField {
+            field: "tuning_uses"
+        })
+    ));
+}
+
 // ---------------------------------------------------------------- capture value
 
 #[derive(Clone, Debug)]
