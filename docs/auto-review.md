@@ -539,7 +539,15 @@ on provider price changes and re-verify before editing):
 | `deepseek-v4-pro` (DeepSeek direct, off-peak standard) | `0.66` | `0.022` | — (implicit caching) | `1.98` | DeepSeek published pricing (api-docs.deepseek.com), fetched 2026-12-18; peak = 2×, judged at base card |
 | `glm-5.4` (Z.ai direct) | `1.40` | `0.26` | — (implicit reuse; storage excluded) | `4.40` | Z.ai published pricing (docs.z.ai), fetched 2026-12-18 |
 | `glm-5.3-flash` (Z.ai direct) | `0.15` | `0.03` | — (implicit reuse; storage excluded) | `0.50` | Z.ai published pricing (docs.z.ai), fetched 2026-12-18 |
-| `mistral-large-latest` (Mistral direct, Standard variant) | `0.50` | `0.05` (10%-of-input cached standard) | — (implicit prefix caching) | `1.50` | Mistral docs pricing FAQ worked example ($0.5 in / $1.5 out; cached input up to 90% off), fetched 2026-12-18 — re-verify per-model/variant card on La Plateforme before relying |
+
+Pending verification (not maintainer-verified — do not treat as list
+pricing until confirmed): `mistral-large-latest` (Mistral direct,
+Standard variant) at input `0.50` / cache_read `0.05` (10%-of-input
+cached standard) / cache_write — (implicit prefix caching) / output
+`1.50`, from the Mistral docs pricing FAQ worked example ($0.5 in /
+$1.5 out; cached input up to 90% off), fetched 2026-12-18. Re-verify the
+per-model/variant card on La Plateforme before relying on these numbers;
+the example above carries them only as a starting card.
 
 ### The `autoreview` label
 
