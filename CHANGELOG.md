@@ -15,10 +15,13 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/).
   `CircuitOpen` (origin, retry-after, probe-in-flight) and
   requeueing flat as today. Forced probes at max-degraded age
   are single-flight: the first admission marks the probe
-  pending and later claims block until an outcome lands. The
-  admission/probing binding threads into the claim inertly;
-  recording engine outcomes lands in slice 2, so the gate is
-  behaviour-inert until then. Thresholds are inherited
+  pending and later claims block until an outcome lands.
+  Engine outcomes record at the in-process arms — success
+  before publish, Infrastructure failures counted toward the
+  threshold, every probe outcome audit-emitted including
+  Open→Open reopenings — so the gate learns from real runs
+  (site-based: GitHub/git/publish failures never count).
+  Thresholds are inherited
   SCHED-002 defaults, labelled PROVISIONAL pending telemetry.
 - **L2 sampling priority order, sampled coverage, priority diet
   retention (#632).** Prep now orders the reviewable set by deterministic

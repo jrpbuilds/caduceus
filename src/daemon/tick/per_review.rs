@@ -865,6 +865,94 @@ pub fn loop_budgets_for_prep(
     }
 }
 
+/// Record a successful engine outcome on the LLM circuit
+/// (#615 slice 2). Fail-soft like the capability flush: a
+/// poisoned/sick circuit store warns and never alters the
+/// claim outcome. `binding` is `None` at test seams that do
+/// not exercise the circuit.
+fn record_llm_success(
+    binding: &Option<crate::daemon::tick::llm_circuit::LlmProbeBinding>,
+    clock: &dyn crate::daemon::orchestration::Clock,
+) {
+    let Some(binding) = binding else { return };
+    let store = match binding.store.lock() {
+        Ok(guard) => guard,
+        Err(err) => {
+            tracing::warn!(
+                target: "caduceus",
+                event = "llm_circuit_lock_poisoned",
+                origin = %binding.origin,
+                error = %err,
+                "LLM circuit success not recorded; store mutex poisoned"
+            );
+            return;
+        }
+    };
+    if let Err(err) =
+        crate::daemon::tick::llm_circuit::observe_success(&store, clock, &binding.origin)
+    {
+        tracing::warn!(
+            target: "caduceus",
+            event = "llm_circuit_observe_failed",
+            origin = %binding.origin,
+            error = %err,
+            "LLM circuit success not recorded"
+        );
+    }
+}
+
+/// Record an LLM-originated engine failure (#615 slice 2). The
+/// predicate is the existing classification at this arm:
+/// `Infrastructure` (provider 429/5xx exhaustion, transport) is
+/// recorded; `Terminal` (refusal/config) and `Worker` (decode)
+/// never count against the LLM circuit. Fail-soft like
+/// [`record_llm_success`].
+fn record_llm_failure(
+    binding: &Option<crate::daemon::tick::llm_circuit::LlmProbeBinding>,
+    clock: &dyn crate::daemon::orchestration::Clock,
+    err: &CaduceusError,
+) {
+    let Some(binding) = binding else { return };
+    let class = classify_error(err);
+    if class != crate::daemon::orchestration::FailureClass::Infrastructure {
+        tracing::debug!(
+            target: "caduceus",
+            event = "llm_circuit_not_recorded",
+            origin = %binding.origin,
+            class = ?class,
+            "engine error is not LLM-infrastructure; circuit untouched"
+        );
+        return;
+    }
+    let store = match binding.store.lock() {
+        Ok(guard) => guard,
+        Err(err) => {
+            tracing::warn!(
+                target: "caduceus",
+                event = "llm_circuit_lock_poisoned",
+                origin = %binding.origin,
+                error = %err,
+                "LLM circuit failure not recorded; store mutex poisoned"
+            );
+            return;
+        }
+    };
+    if let Err(err) = crate::daemon::tick::llm_circuit::observe_failure(
+        &store,
+        clock,
+        &binding.origin,
+        binding.probing,
+    ) {
+        tracing::warn!(
+            target: "caduceus",
+            event = "llm_circuit_observe_failed",
+            origin = %binding.origin,
+            error = %err,
+            "LLM circuit failure not recorded"
+        );
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_review_claim_in_process(
     cfg: Config,
@@ -876,9 +964,9 @@ async fn run_review_claim_in_process(
     cancellation: CancellationToken,
     pr: &crate::github::pr::PullRequestDetail,
     resolve_remote: RemoteResolver,
-    // #615 slice 1: threaded inertly from dispatch admission.
-    // Slice 2 records the engine outcome through this binding.
-    _llm_binding: Option<crate::daemon::tick::llm_circuit::LlmProbeBinding>,
+    // #615: dispatch-admitted LLM circuit binding; the engine
+    // outcome is recorded through it after `run_engine`.
+    llm_binding: Option<crate::daemon::tick::llm_circuit::LlmProbeBinding>,
 ) -> CaduceusResult<TickOutcome> {
     use crate::daemon::orchestration::FailureClass;
     use crate::review::engine::prep::{build_prep, prior_findings_from, PrepInputs};
@@ -1194,6 +1282,17 @@ async fn run_review_claim_in_process(
         },
     )
     .await;
+    // #615 slice 2: record the LLM outcome at the engine arm,
+    // BEFORE any merge-kill return — the engine outcome is real
+    // provider signal even when the claim then skips as merged
+    // (pinned by the F4 dispatch test). Success is recorded
+    // here too, so a later GitHub publish failure never counts
+    // against the LLM circuit. Fail-soft: recording never
+    // alters the claim outcome.
+    match &engine_result {
+        Ok(_) => record_llm_success(&llm_binding, services.clock.as_ref()),
+        Err(err) => record_llm_failure(&llm_binding, services.clock.as_ref(), err),
+    }
     if merge_skip_if_killed(&mut merge_watch, guard, &target, &run_id).await {
         return Ok(TickOutcome::Processed);
     }
@@ -1405,7 +1504,7 @@ pub async fn run_review_claim_for_tests(
     admit: crate::scheduler::Admission,
     resolve_remote: RemoteResolver,
 ) -> CaduceusResult<TickOutcome> {
-    run_review_claim(
+    run_review_claim_for_tests_with_llm_binding(
         cfg,
         services,
         client,
@@ -1417,6 +1516,38 @@ pub async fn run_review_claim_for_tests(
         admit,
         resolve_remote,
         None,
+    )
+    .await
+}
+
+/// [`run_review_claim_for_tests`] with an explicit LLM circuit
+/// binding (#615 slice 2 pins).
+#[allow(clippy::too_many_arguments)]
+pub async fn run_review_claim_for_tests_with_llm_binding(
+    cfg: Config,
+    services: &Services,
+    client: Arc<Client>,
+    review_store: &ReviewStore,
+    claimed: ClaimedReview,
+    guard: &mut ReviewRunGuard,
+    cancellation: CancellationToken,
+    http_status: &mut Option<u16>,
+    admit: crate::scheduler::Admission,
+    resolve_remote: RemoteResolver,
+    llm_binding: Option<crate::daemon::tick::llm_circuit::LlmProbeBinding>,
+) -> CaduceusResult<TickOutcome> {
+    run_review_claim(
+        cfg,
+        services,
+        client,
+        review_store,
+        claimed,
+        guard,
+        cancellation,
+        http_status,
+        admit,
+        resolve_remote,
+        llm_binding,
     )
     .await
 }

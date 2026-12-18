@@ -67,16 +67,15 @@
 //!
 //! # Slice status
 //!
-//! Slice 1 (this module's landing): helpers, gate check at
-//! dispatch 6.5a.2, and the probing binding threaded into the
-//! claim. Recording call sites at the in-process engine arms
-//! land in slice 2 (the helpers below are ready and pin-tested;
-//! until then no LLM rows are written and the gate observes
-//! `NoCircuit`). Per-probe audit events (including Open→Open
-//! probe failures) and the K=3 consecutive-failed-probe
-//! NeedsAttention sweep are later slices per the hybrid D4.
-//! The gate also covers OCI-engine claims; recording is
-//! in-process only (accepted asymmetry, D5).
+//! Slice 1: helpers, gate check at dispatch 6.5a.2, probing
+//! binding threaded into the claim. Slice 2 (this landing):
+//! recording wired at the in-process engine arms — success
+//! recorded before publish, Infrastructure failures counted,
+//! every probe outcome audit-emitted including Open→Open. The
+//! K=3 consecutive-failed-probe NeedsAttention sweep is the
+//! next slice per the hybrid D4. The gate also covers
+//! OCI-engine claims; recording is in-process only (accepted
+//! asymmetry, D5).
 
 use std::sync::{Arc, Mutex};
 
@@ -229,11 +228,14 @@ pub fn observe_success(
 }
 
 /// Record an LLM-originated failure at the in-process engine
-/// arms (slice 2 wires the call sites). Probing failures reopen
-/// via `record_probe_result(false)`; ordinary failures count
-/// toward the threshold. Mirrors `pr_surface::observe_unavailable`
-/// minus the reason discriminator. Per-probe audit events for
-/// Open→Open probe failures are a later slice (hybrid D4).
+/// arms. Probing failures reopen via
+/// `record_probe_result(false)`; ordinary failures count toward
+/// the threshold. Mirrors `pr_surface::observe_unavailable`
+/// minus the reason discriminator, plus one deliberate
+/// divergence: EVERY probe outcome emits a transition audit
+/// event, including Open→Open forced-probe failures — a
+/// permanently dead endpoint must not cycle invisibly at
+/// max-degraded age (hybrid D4).
 pub fn observe_failure(
     store: &CircuitStore,
     clock: &dyn Clock,
@@ -261,8 +263,9 @@ pub fn observe_failure(
             ))
         })?;
     let just_opened = from == CircuitState::Closed && record.state == CircuitState::Open;
-    if just_opened || (probing && from != CircuitState::Open && record.state == CircuitState::Open)
-    {
+    // Every probe outcome is auditable (Open→Open included);
+    // ordinary failures emit only on the Closed→Open edge.
+    if just_opened || probing {
         record_circuit_transition(LLM_PROVIDER_SCOPE, origin, &from, &record.state, clock);
     }
 
