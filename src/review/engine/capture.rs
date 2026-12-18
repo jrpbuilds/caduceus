@@ -21,6 +21,7 @@ use super::dedupe::{Cluster, TruncatedClusters};
 use super::finder::{
     CapturedDrop, FinderLoopStats, FinderOutcome, LoopBreakReason, StallNudgeOutcome,
 };
+use super::r#loop::countable_tokens;
 use super::static_analysis::static_tier_for;
 use super::synth::scrub_blob_field_capped;
 use super::verifier::{SpanReadOutcome, VerifiedCluster};
@@ -38,9 +39,13 @@ use crate::review::{
 /// carry no such key, absent by version definition. v3
 /// adds the lane-strata fields (order 6); v4 adds the
 /// per-lane loop stats (#581); v5 adds the truncated-result
-/// count to each stats row (D6). The combined diff lands as
-/// a single assignment at 5.
-pub const CAPTURE_SCHEMA_VERSION: u32 = 5;
+/// count to each stats row (D6); v6 adds pooled
+/// finder-spend attribution (L4-S1: per-lane `finder_tokens`
+/// on stats rows plus pooled/dominant/ceiling/wall on the
+/// record — visibility only, nothing enforces against
+/// these fields). The combined diff lands as a single
+/// assignment at 6.
+pub const CAPTURE_SCHEMA_VERSION: u32 = 6;
 /// Capture directory name under the daemon state dir.
 /// The store and the retention prune leg consume this
 /// const; the snapshot exclusion pins the same literal
@@ -95,6 +100,17 @@ pub struct CaptureRecord {
     pub lane_failures: Vec<LaneFailureRecord>,
     /// Lanes that never launched, in lane order.
     pub lane_skips: Vec<CaptureLaneSkip>,
+    /// L4-S1 pooled finder-spend attribution over the
+    /// completed-lane usage splits above (visibility
+    /// only; nothing enforces against these fields):
+    /// summed countable finder tokens, the dominant
+    /// (argmax) lane, and the resolved review ceiling /
+    /// bucket token wall echoes (`0` = uncapped ceiling /
+    /// unlimited wall).
+    pub pooled_finder_tokens: u64,
+    pub dominant_finder_lane: Option<String>,
+    pub review_token_ceiling: u64,
+    pub bucket_token_wall: u64,
 }
 
 /// One lane's finder usage split.
@@ -169,6 +185,10 @@ pub struct CaptureLaneLoopStats {
     pub token_nudge_80_fired: bool,
     pub final_pass_ran: bool,
     pub final_pass_completion_tokens: Option<u32>,
+    /// Countable finder tokens for this lane, filled by
+    /// assembly from the aligned usage row (`from_tap`
+    /// leaves 0: taps carry no usage).
+    pub finder_tokens: u64,
 }
 
 impl CaptureLaneLoopStats {
@@ -218,6 +238,7 @@ impl CaptureLaneLoopStats {
             token_nudge_80_fired: stats.token_nudge_80_fired,
             final_pass_ran: stats.final_pass_ran,
             final_pass_completion_tokens: stats.final_pass_completion_tokens,
+            finder_tokens: 0,
         }
     }
 }
@@ -368,6 +389,11 @@ pub struct CaptureAssembly<'a> {
     /// Per-lane loop stats aligned 1:1 with `lane_usage`
     /// (same lane order; skipped lanes have no row).
     pub lane_loop_stats: &'a [CaptureLaneLoopStats],
+    /// Resolved review token ceiling echo (`0` = uncapped);
+    /// recorded for pooled-attribution visibility only.
+    pub review_token_ceiling: u64,
+    /// Bucket token wall echo (`0` = unlimited); same.
+    pub bucket_token_wall: u64,
 }
 
 impl std::fmt::Debug for CaptureAssembly<'_> {
@@ -377,6 +403,8 @@ impl std::fmt::Debug for CaptureAssembly<'_> {
             .field("degraded", &self.degraded)
             .field("clusters", &self.clusters.len())
             .field("suspect_decode_failures", &self.suspect_decode_failures)
+            .field("review_token_ceiling", &self.review_token_ceiling)
+            .field("bucket_token_wall", &self.bucket_token_wall)
             .finish_non_exhaustive()
     }
 }
@@ -386,6 +414,45 @@ fn tier_name(tier: super::static_analysis::Tier) -> String {
         super::static_analysis::Tier::A => "A".to_string(),
         super::static_analysis::Tier::B => "B".to_string(),
     }
+}
+
+/// Countable finder tokens in one lane's usage split
+/// (blind `None` responses count zero).
+fn lane_finder_tokens(usage: &CaptureLaneUsage) -> u64 {
+    usage
+        .usage_responses
+        .iter()
+        .filter_map(|entry| entry.as_ref())
+        .map(countable_tokens)
+        .fold(0u64, u64::saturating_add)
+}
+
+/// L4-S1 pooled finder-spend attribution over the aligned
+/// lane strata (visibility only): fill each stats row's
+/// `finder_tokens` from its usage row (the assemblies'
+/// 1:1 debug_assert is the alignment invariant) and return
+/// `(pooled, dominant)` — pooled is the saturating sum,
+/// dominant the argmax lane (first in lane order wins
+/// ties; `None` when no row spent).
+fn attribute_finder_pool(
+    lane_usage: &[CaptureLaneUsage],
+    lane_loop_stats: &mut [CaptureLaneLoopStats],
+) -> (u64, Option<String>) {
+    let mut pooled: u64 = 0;
+    let mut dominant: Option<(String, u64)> = None;
+    for (usage, stats) in lane_usage.iter().zip(lane_loop_stats.iter_mut()) {
+        let tokens = lane_finder_tokens(usage);
+        stats.finder_tokens = tokens;
+        pooled = pooled.saturating_add(tokens);
+        let beats = match &dominant {
+            None => true,
+            Some((_, best)) => tokens > *best,
+        };
+        if tokens > 0 && beats {
+            dominant = Some((usage.lane.clone(), tokens));
+        }
+    }
+    (pooled, dominant.map(|(lane, _)| lane))
 }
 
 /// Pure assembly: one run's outputs → the capture record.
@@ -557,6 +624,9 @@ pub fn assemble_capture(input: CaptureAssembly<'_>) -> CaptureRecord {
             label: scrub_blob_field_capped(&drop.label, secret, 80),
         })
         .collect();
+    let mut lane_loop_stats = input.lane_loop_stats.to_vec();
+    let (pooled_finder_tokens, dominant_finder_lane) =
+        attribute_finder_pool(input.lane_usage, &mut lane_loop_stats);
 
     CaptureRecord {
         capture_schema_version: CAPTURE_SCHEMA_VERSION,
@@ -582,7 +652,7 @@ pub fn assemble_capture(input: CaptureAssembly<'_>) -> CaptureRecord {
         dropped,
         finder_drops,
         finder_lane_usage_responses: input.lane_usage.to_vec(),
-        finder_lane_loop_stats: input.lane_loop_stats.to_vec(),
+        finder_lane_loop_stats: lane_loop_stats,
         lane_failures: input
             .lane_failures
             .iter()
@@ -592,6 +662,10 @@ pub fn assemble_capture(input: CaptureAssembly<'_>) -> CaptureRecord {
             })
             .collect(),
         lane_skips: input.lane_skips.to_vec(),
+        pooled_finder_tokens,
+        dominant_finder_lane,
+        review_token_ceiling: input.review_token_ceiling,
+        bucket_token_wall: input.bucket_token_wall,
     }
 }
 
@@ -616,6 +690,11 @@ pub struct PartialCaptureAssembly<'a> {
     pub suspect_decode_failures: u32,
     /// Egress secret for the finder-drop label re-scrub.
     pub secret: Option<&'a str>,
+    /// Resolved review token ceiling echo (`0` = uncapped);
+    /// recorded for pooled-attribution visibility only.
+    pub review_token_ceiling: u64,
+    /// Bucket token wall echo (`0` = unlimited); same.
+    pub bucket_token_wall: u64,
 }
 
 impl std::fmt::Debug for PartialCaptureAssembly<'_> {
@@ -627,6 +706,8 @@ impl std::fmt::Debug for PartialCaptureAssembly<'_> {
             .field("lane_loop_stats", &self.lane_loop_stats.len())
             .field("finder_drops", &self.finder_drops.len())
             .field("suspect_decode_failures", &self.suspect_decode_failures)
+            .field("review_token_ceiling", &self.review_token_ceiling)
+            .field("bucket_token_wall", &self.bucket_token_wall)
             .finish_non_exhaustive()
     }
 }
@@ -654,6 +735,9 @@ pub fn assemble_partial_capture(input: PartialCaptureAssembly<'_>) -> CaptureRec
             label: scrub_blob_field_capped(&drop.label, input.secret, 80),
         })
         .collect();
+    let mut lane_loop_stats = input.lane_loop_stats.to_vec();
+    let (pooled_finder_tokens, dominant_finder_lane) =
+        attribute_finder_pool(input.lane_usage, &mut lane_loop_stats);
     CaptureRecord {
         capture_schema_version: CAPTURE_SCHEMA_VERSION,
         run_id: input.run_id,
@@ -674,7 +758,7 @@ pub fn assemble_partial_capture(input: PartialCaptureAssembly<'_>) -> CaptureRec
         dropped: Vec::new(),
         finder_drops,
         finder_lane_usage_responses: input.lane_usage.to_vec(),
-        finder_lane_loop_stats: input.lane_loop_stats.to_vec(),
+        finder_lane_loop_stats: lane_loop_stats,
         lane_failures: input
             .lane_failures
             .iter()
@@ -684,6 +768,10 @@ pub fn assemble_partial_capture(input: PartialCaptureAssembly<'_>) -> CaptureRec
             })
             .collect(),
         lane_skips: input.lane_skips.to_vec(),
+        pooled_finder_tokens,
+        dominant_finder_lane,
+        review_token_ceiling: input.review_token_ceiling,
+        bucket_token_wall: input.bucket_token_wall,
     }
 }
 

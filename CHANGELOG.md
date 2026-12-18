@@ -154,6 +154,14 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/).
   `LoopBudgets` gains the public `diet_retain_keys` field and
   `BUCKET_B0..B3` widen from 4- to 5-tuples (retention keys last)
   (crate is `publish = false`; in-tree callers updated).
+- **Capture records gain pooled finder-spend attribution
+  (schema v6).** Each per-lane loop-stats row now carries
+  its countable finder tokens, and the record adds the
+  pooled total, the dominant (argmax) lane, and echoes of
+  the resolved review token ceiling and bucket token wall.
+  Visibility only: admission, lane stopping, and postings
+  are unchanged, and nothing enforces against the new
+  fields.
 
 ### Fixed
 
