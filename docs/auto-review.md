@@ -759,10 +759,18 @@ send no credential and fail as anonymous rate-limit 403s before any
 repo is ever polled. Under a static token, discovery keeps the
 `/user/repos` path.
 
-Failure semantics are deliberate: if the PEM cannot be loaded or the
-exchange fails, the daemon does **not** fall back to a user PAT — it
-logs a warning naming only the source (path or env var name) and
-continues unauthenticated. `caduceus doctor` surfaces the cause on
+Failure semantics are deliberate: if the PEM cannot be loaded
+(missing env var, unreadable key file) or cannot be parsed, client
+construction fails fast with an error naming only the source (path
+or env var name) — the daemon never degrades to unauthenticated
+calls, which would surface as an anonymous rate-limit 403 loop
+indistinguishable from a GitHub outage. (This applies to the
+*daemon's* environment: a key readable in an interactive shell —
+where `doctor` passes — may still be absent or unreadable to the
+service user; the startup error names the exact source to fix.)
+A per-request exchange failure at runtime likewise sends no
+credential for that call rather than falling back to a user PAT.
+`caduceus doctor` surfaces the cause on
 its `diagnostic github_app` line (PASS: token minted; FAILURE:
 credentials unloadable, key rejected, or exchange failed; SKIP: no
 pin and no parseable `watched_repos` entry to probe). The line never

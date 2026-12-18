@@ -35,28 +35,40 @@ pub struct Client {
 /// `github_app` block yields a [`GitHubAppProvider`] (minting
 /// per-installation tokens against `base_url`); otherwise the
 /// static token chain yields a [`StaticTokenProvider`].
-/// Resolution or construction failure logs a warning and
-/// continues unauthenticated, matching the pre-App behaviour —
-/// `caduceus doctor` surfaces the underlying cause.
-fn auth_from_config(cfg: &Config, base_url: &Url) -> Option<Arc<dyn AuthProvider>> {
+///
+/// Failure semantics split by credential kind: with a
+/// `github_app` block configured, resolution or construction
+/// failure is a hard `Err` — degrading to no-auth would send
+/// every request unauthenticated (anonymous rate-limit 403s)
+/// behind a single startup warning, and the tick would loop
+/// forever looking like a GitHub outage (the live activation
+/// failure this guards). The git pipe already fails closed on
+/// the same condition (slice 3); the HTTP client now matches
+/// it. Without a `github_app` block, static-chain resolution
+/// failure keeps the pre-App behaviour: warn and continue
+/// unauthenticated — `caduceus doctor` surfaces the cause.
+fn auth_from_config(cfg: &Config, base_url: &Url) -> CaduceusResult<Option<Arc<dyn AuthProvider>>> {
     match cfg.resolve_auth_plan(&OsEnv) {
         Ok(AuthResolution::App {
             config,
             private_key_pem,
-        }) => match GitHubAppProvider::new(&config, &private_key_pem, base_url.as_str()) {
-            Ok(provider) => Some(Arc::new(provider)),
-            Err(err) => {
-                tracing::warn!(error = %err, "github_app provider construction failed; continuing without auth");
-                None
-            }
-        },
+        }) => {
+            let provider = GitHubAppProvider::new(&config, &private_key_pem, base_url.as_str())?;
+            Ok(Some(Arc::new(provider) as Arc<dyn AuthProvider>))
+        }
         Ok(AuthResolution::Static(resolved)) => {
             crate::infra::error::register_secret_value(&resolved.token);
-            StaticTokenProvider::from_optional_token(Some(resolved.token))
+            Ok(StaticTokenProvider::from_optional_token(Some(
+                resolved.token,
+            )))
         }
         Err(err) => {
-            tracing::warn!(error = %err, "github token resolution failed; continuing without auth");
-            None
+            if cfg.github_app.is_some() {
+                Err(err)
+            } else {
+                tracing::warn!(error = %err, "github token resolution failed; continuing without auth");
+                Ok(None)
+            }
         }
     }
 }
@@ -73,7 +85,10 @@ fn auth_from_config(cfg: &Config, base_url: &Url) -> Option<Arc<dyn AuthProvider
 pub(crate) fn app_provider_from_config(cfg: &Config) -> Option<Arc<dyn AuthProvider>> {
     cfg.github_app.as_ref()?;
     let base_url = Url::parse(&cfg.api_base).ok()?;
-    auth_from_config(cfg, &base_url)
+    // Construction failure collapses to `None`; with
+    // `cfg.github_app` present callers read that as broken-App
+    // (fail closed), per the doc contract above.
+    auth_from_config(cfg, &base_url).ok().flatten()
 }
 
 /// Extract the repository named by a `…/repos/{owner}/{repo}/…`
@@ -120,7 +135,10 @@ impl Client {
     /// the persistent cache; configures the reqwest client with the
     /// 10-second connect timeout and the configured overall request
     /// timeout; disables automatic redirects (the daemon walks them
-    /// itself so it can enforce the same-host policy).
+    /// itself so it can enforce the same-host policy). A configured
+    /// `github_app` block that cannot be built (key env var absent,
+    /// key file unreadable or unparseable) is a hard error — see
+    /// `auth_from_config`.
     pub fn with_config(cfg: &Config) -> CaduceusResult<Self> {
         let base_url = Url::parse(&cfg.api_base).map_err(|err| {
             CaduceusError::Config(format!("invalid api_base {}: {err}", cfg.api_base))
@@ -133,7 +151,7 @@ impl Client {
             .user_agent(format!("{USER_AGENT_PREFIX}/{}", env!("CARGO_PKG_VERSION")))
             .build()?;
         let cache = HttpCache::open(&cfg.state_dir)?;
-        let auth = auth_from_config(cfg, &base_url);
+        let auth = auth_from_config(cfg, &base_url)?;
         Ok(Self {
             base_url,
             auth,
@@ -156,7 +174,7 @@ impl Client {
             .redirect(Policy::none())
             .user_agent(format!("{USER_AGENT_PREFIX}/{}", env!("CARGO_PKG_VERSION")))
             .build()?;
-        let auth = auth_from_config(cfg, &base_url);
+        let auth = auth_from_config(cfg, &base_url)?;
         Ok(Self {
             base_url,
             auth,
