@@ -367,6 +367,40 @@ async fn wait_for_marker(
     }
 }
 
+/// Poll for heartbeat content with a bounded budget. The
+/// stub's started marker fires inside the engine `start`
+/// command, but the lifecycle writes the initial heartbeat
+/// only after `start` returns (state update + dirs +
+/// atomic rename), so marker-then-read races under load
+/// (#586). When `previous` is set, additionally wait until
+/// the content changes (the refresh-cadence write). If the
+/// lifecycle finishes first, panic with its result — a real
+/// failure, not a timing miss.
+async fn wait_for_heartbeat(
+    path: &Path,
+    previous: Option<&str>,
+    budget: Duration,
+    lifecycle_result: &mut tokio::sync::mpsc::Receiver<String>,
+) -> String {
+    let started = std::time::Instant::now();
+    loop {
+        if let Ok(content) = std::fs::read_to_string(path) {
+            if previous != Some(content.as_str()) {
+                return content;
+            }
+        }
+        if let Ok(result) = lifecycle_result.try_recv() {
+            panic!("lifecycle finished before the heartbeat condition was met: {result}");
+        }
+        assert!(
+            started.elapsed() < budget,
+            "heartbeat condition never met at {}",
+            path.display()
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
 fn engine_log_path(cfg: &Config, run_id: &str) -> PathBuf {
     cfg.state_dir
         .join("oci-runs")
@@ -399,9 +433,14 @@ async fn heartbeat_refreshes_during_oci_wait_and_stops_after_resolution() {
 
     wait_for_marker(&stub.started, Duration::from_secs(10), &mut result_rx).await;
     let heartbeat = cfg.state_dir.join("runs/stub-heartbeat-refresh.heartbeat");
-    let first = std::fs::read_to_string(&heartbeat).expect("initial heartbeat");
-    tokio::time::sleep(Duration::from_millis(5_500)).await;
-    let refreshed = std::fs::read_to_string(&heartbeat).expect("refreshed heartbeat");
+    let first = wait_for_heartbeat(&heartbeat, None, Duration::from_secs(10), &mut result_rx).await;
+    let refreshed = wait_for_heartbeat(
+        &heartbeat,
+        Some(&first),
+        Duration::from_secs(10),
+        &mut result_rx,
+    )
+    .await;
     assert_ne!(
         first, refreshed,
         "OCI heartbeat must refresh at the trusted cadence"
