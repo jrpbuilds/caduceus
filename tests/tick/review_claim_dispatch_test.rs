@@ -29,8 +29,9 @@ use std::time::Duration;
 
 use caduceus::config::{AutoReviewConfig, Config, PublicationMode};
 use caduceus::daemon::tick::per_review::{
-    REVIEW_EXECUTION_FAILED_EVENT, REVIEW_FAILED_VERDICT_EVENT, REVIEW_PASSED_EVENT,
-    REVIEW_RETRY_SCHEDULED_EVENT, REVIEW_STARTED_EVENT, REVIEW_WORKER_COMPLETED_EVENT,
+    loop_budgets_for_prep, REVIEW_EXECUTION_FAILED_EVENT, REVIEW_FAILED_VERDICT_EVENT,
+    REVIEW_PASSED_EVENT, REVIEW_RETRY_SCHEDULED_EVENT, REVIEW_STARTED_EVENT,
+    REVIEW_WORKER_COMPLETED_EVENT,
 };
 use caduceus::error::{CaduceusError, CaduceusResult};
 use caduceus::executor::{Executor, ExecutorOutcome, ExecutorSpec};
@@ -41,6 +42,7 @@ use caduceus::orchestration::{
     GitRunnerAdapter, GithubClientAdapter, ReviewRunGuard, Services, SystemClock,
 };
 use caduceus::repo::ForkQuarantine;
+use caduceus::review::engine::prep::{parse_added_lines, ChangedFile, PrepBundle};
 use caduceus::review::{RepositoryId, ReviewTarget};
 use caduceus::scheduler::{DrainConfig, Pool};
 use caduceus::state::review::{
@@ -1815,4 +1817,66 @@ async fn in_process_missing_model_is_terminal() {
         body.contains("review_model_unavailable"),
         "terminal route must log review_model_unavailable"
     );
+}
+
+#[test]
+fn loop_budgets_for_prep_uses_churn_not_only_file_count() {
+    // Gen-1 seam pin: the production call site must feed
+    // (files, churn) in that order — a swap compiles and
+    // would select B3 (churn read as file count) for a
+    // small-file, high-churn PR instead of B1.
+    let mut churn_diff = String::from("@@ -1,200 +1,200 @@\n");
+    for _ in 0..200 {
+        churn_diff.push_str("-old line\n");
+    }
+    for _ in 0..200 {
+        churn_diff.push_str("+new line\n");
+    }
+    let file = |path: &str, diff: String| ChangedFile {
+        path: path.to_string(),
+        orig_path: None,
+        status: 'M',
+        diff: diff.clone(),
+        added_lines: parse_added_lines(&diff),
+    };
+    let bundle = |files: Vec<ChangedFile>| PrepBundle {
+        schema_version: 1,
+        target: ReviewTarget {
+            repository: RepositoryId {
+                owner: "owner".to_string(),
+                repo: "r".to_string(),
+            },
+            pull_request: 7,
+            head_sha: "a".repeat(40),
+            base_sha: "b".repeat(40),
+            base_ref: "main".to_string(),
+            merge_base: "b".repeat(40),
+        },
+        pr_title: String::new(),
+        pr_body: String::new(),
+        discussion: String::new(),
+        changed_files: files,
+        skipped_files: vec![],
+        prior_findings: vec![],
+    };
+    let deadline = std::time::Instant::now() + Duration::from_secs(3600);
+
+    // 2 files, 400 churn: churn alone forces B1 over B0.
+    let high_churn = bundle(vec![
+        file("src/a.rs", churn_diff),
+        file("src/b.rs", String::new()),
+    ]);
+    let budgets = loop_budgets_for_prep(&high_churn, deadline);
+    assert_eq!(budgets.max_rounds, 56, "churn>250 must promote B0->B1");
+    assert_eq!(budgets.max_tokens, 1_800_000);
+    assert_eq!(budgets.deadline, Some(deadline));
+
+    // 2 files, small churn: stays B0.
+    let low_churn = bundle(vec![
+        file("src/a.rs", "@@ -1,1 +1,1 @@\n+x\n".to_string()),
+        file("src/b.rs", String::new()),
+    ]);
+    let budgets = loop_budgets_for_prep(&low_churn, deadline);
+    assert_eq!(budgets.max_rounds, 40);
+    assert_eq!(budgets.max_tokens, 1_300_000);
 }

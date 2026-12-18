@@ -66,10 +66,11 @@ use crate::review::{TokenUsage, MAX_MODEL_NAME_BYTES};
 /// pooled Kaplan–Meier rounds-to-clean t95=30 (SMALL-
 /// revealed S(20)=0.69 — median above the old cap) and p95
 /// 31.1k tokens/round excluding the final pass, giving
-/// rounds 40/56/72/96 and tokens = rounds x 31.1k +
-/// final-pass p95 (~32k) = 1.3M/1.8M/2.6M/3.4M (B2/B3 keep
-/// the 35k planning rate — no large-PR captures support a
-/// measured rate yet). Calls = rounds x4 planning factor
+/// rounds 40/56/72/96 and token walls = rounds x rate +
+/// final-pass p95 (~32k): rate 31.1k (measured) for B0/B1
+/// -> 1.3M/1.8M; rate 35k (planning) for B2/B3 -> 2.6M/3.4M
+/// (no large-PR captures support a measured rate yet).
+/// Calls = rounds x4 planning factor
 /// (the dogfood model is batch-1, so captures do not
 /// calibrate it).
 ///
