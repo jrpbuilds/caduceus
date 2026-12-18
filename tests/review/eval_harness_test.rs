@@ -196,47 +196,56 @@ fn open_corpus(manifest: &CorpusManifest, cases: &[Value]) -> Result<OpenedCorpu
 
 // ---------------------------------------------------------------- brand
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Origin {
-    Real,
-    Synthetic,
-}
+/// Sealed sanitised-text brand. `SanitisedText` fields are
+/// private to this module, so the only construction path
+/// anywhere in this binary is [`brand::sanitise`] — a struct
+/// literal minted from plain strings outside the module is a
+/// compile error, not a runtime check. Cases that arrive as
+/// JSON (corpus files) carry no brand; for those, the origin
+/// check in `open_corpus` / `manifest_counts` is the refusal
+/// point (missing or invalid origin refuses at open/count
+/// time). Full sanitiser passes are Slice A follow-up scope;
+/// the brand contract pinned here is marker carriage
+/// sanitise -> assemble -> manifest.
+mod brand {
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum Origin {
+        Real,
+        Synthetic,
+    }
 
-impl Origin {
-    fn wire(self) -> &'static str {
-        match self {
-            Origin::Real => "real",
-            Origin::Synthetic => "synthetic",
+    impl Origin {
+        pub fn wire(self) -> &'static str {
+            match self {
+                Origin::Real => "real",
+                Origin::Synthetic => "synthetic",
+            }
+        }
+    }
+
+    pub struct SanitisedText {
+        text: String,
+        origin: Origin,
+    }
+
+    impl SanitisedText {
+        pub fn text(&self) -> &str {
+            &self.text
+        }
+        pub fn origin(&self) -> Origin {
+            self.origin
+        }
+    }
+
+    pub fn sanitise(raw: &str, origin: Origin) -> SanitisedText {
+        SanitisedText {
+            text: raw.to_string(),
+            origin,
         }
     }
 }
 
-/// Sanitised-text brand: the only construction path is
-/// `sanitise`, so assembled cases cannot be minted from
-/// plain strings (brand smuggle is a type error, not a
-/// runtime check). Full sanitiser passes are Slice A
-/// follow-up scope; the brand contract pinned here is
-/// marker carriage sanitise -> assemble -> manifest.
-struct SanitisedText {
-    text: String,
-    origin: Origin,
-}
-
-impl SanitisedText {
-    fn text(&self) -> &str {
-        &self.text
-    }
-    fn origin(&self) -> Origin {
-        self.origin
-    }
-}
-
-fn sanitise(raw: &str, origin: Origin) -> SanitisedText {
-    SanitisedText {
-        text: raw.to_string(),
-        origin,
-    }
-}
+use brand::{sanitise, Origin, SanitisedText};
 
 fn assemble_case(case_id: &str, brand: &SanitisedText) -> Value {
     json!({
@@ -742,6 +751,30 @@ fn harness_canonical_encoding_refuses_floats_and_hashmap_order() {
 }
 
 #[test]
+fn harness_canonical_key_order_pinned_bytewise() {
+    // Keys inserted in scrambled (non-sorted) order, including a
+    // nested object: canonical bytes must be bytewise-sorted at
+    // every level regardless of construction order. Exact-bytes
+    // pin (#571 item 1): any ordering regression in the writer
+    // changes these bytes.
+    let mut inner = serde_json::Map::new();
+    inner.insert("b".to_string(), json!(2));
+    inner.insert("a".to_string(), json!(1));
+    let mut outer = serde_json::Map::new();
+    outer.insert("text".to_string(), json!("t"));
+    outer.insert("origin".to_string(), json!("real"));
+    outer.insert("nested".to_string(), Value::Object(inner));
+    outer.insert("case_id".to_string(), json!("case-x"));
+    let bytes = canonical_bytes(&Value::Object(outer)).expect("canonical");
+    assert_eq!(
+        bytes,
+        b"{\"case_id\":\"case-x\",\"nested\":{\"a\":1,\"b\":2},\"origin\":\"real\",\"text\":\"t\"}"
+            .to_vec(),
+        "object keys sorted bytewise at every level"
+    );
+}
+
+#[test]
 fn harness_open_refuses_hash_mismatch_at_open() {
     let cases = golden_cases();
     let mut manifest = golden_manifest(&cases);
@@ -927,6 +960,50 @@ fn harness_blind_sheet_is_byte_identical_without_gold() {
         parse_blind_sheet(&smuggled),
         Err(SheetError::UnknownKey("gold".to_string()))
     );
+}
+
+#[test]
+fn harness_blind_sheet_rows_ordered_by_case_id_not_gold() {
+    // Multi-row pin (#571 item 1): case_id order, gold order, and
+    // input order all differ, so only a case_id sort produces
+    // the pinned row sequence. The one-row pin above stays green
+    // under a sort-by-gold mutation; this one goes red.
+    let labelled = vec![
+        json!({"case_id": "case-c", "path": "src/c.rs", "line": 3, "symbol": null,
+               "category": "correctness", "title": "t3", "gold": "a-gold"}),
+        json!({"case_id": "case-a", "path": "src/a.rs", "line": 1, "symbol": null,
+               "category": "security", "title": "t1", "gold": "z-gold"}),
+        json!({"case_id": "case-b", "path": "src/b.rs", "line": 2, "symbol": null,
+               "category": "performance", "title": "t2", "gold": "m-gold"}),
+    ];
+    let relabelled: Vec<Value> = labelled
+        .iter()
+        .map(|c| {
+            let mut c = c.clone();
+            c["gold"] = json!("relabeled");
+            c["expected_severity"] = json!("warning");
+            c
+        })
+        .collect();
+    let a = blind_sheet(&labelled);
+    let b = blind_sheet(&relabelled);
+    assert_eq!(
+        canonical_bytes(&a).expect("sheet a"),
+        canonical_bytes(&b).expect("sheet b"),
+        "gold-only difference never reaches the sheet"
+    );
+    let order: Vec<&str> = a
+        .as_array()
+        .expect("rows")
+        .iter()
+        .map(|r| r["case_id"].as_str().expect("case_id"))
+        .collect();
+    assert_eq!(
+        order,
+        vec!["case-a", "case-b", "case-c"],
+        "rows sorted by case_id, not gold or input order"
+    );
+    parse_blind_sheet(&a).expect("shape ok");
 }
 
 #[test]
