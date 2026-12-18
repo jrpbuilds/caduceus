@@ -9,7 +9,10 @@
 //! each side matched at most once; severity below expected
 //! is a recall hit plus a `severity_miss` tally; `legacy:true`
 //! excluded from denominators; headline over
-//! `source ∈ {hand, adjudicated}` only.
+//! `source ∈ {hand, adjudicated}` with `origin: real` only
+//! (GT1 B1: synthetic-origin gold is appendix-only, keyed on
+//! provenance `source_kind` agreement enforced in
+//! `score_checked`).
 //!
 //! Slice A C12 (D7-21 named deltas M1–M5): `score` gains the
 //! persist filter, the excluded-match pass (uncertain /
@@ -31,6 +34,12 @@ struct Expected {
     severity: &'static str,
     source: &'static str,
     legacy: bool,
+    /// GT1 B1: `real` | `synthetic-seeded` (expected.json shape).
+    origin: &'static str,
+    /// Row-local projection of meta provenance `source_kind`
+    /// (`gt2-escape` | `postmerge-fix` | `synthetic-seeded`);
+    /// `score_checked` refuses origin/provenance disagreement.
+    source_kind: &'static str,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -63,6 +72,9 @@ enum MatcherError {
     StaleBinding,
     DuplicatePredictedId(String),
     UnknownSeverity(String),
+    UnknownOrigin(String),
+    UnknownSourceKind(String),
+    OriginProvenanceMismatch,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -123,6 +135,8 @@ fn expected(category: &'static str, path: &'static str, line: i64) -> Expected {
         severity: "blocking",
         source: "hand",
         legacy: false,
+        origin: "real",
+        source_kind: "gt2-escape",
     }
 }
 
@@ -187,6 +201,11 @@ struct Score {
     pending_count: usize,
     tp_blocking: usize,
     predicted_blocking: usize,
+    /// GT1 B1: synthetic-origin golds (appendix stratum) and
+    /// predictions matched against them; never headline TP/FN
+    /// and never FP (consumed like excluded matches).
+    synthetic_excluded: usize,
+    synthetic_match: usize,
 }
 
 fn owning_lane(category: &str) -> &'static str {
@@ -209,14 +228,33 @@ fn greedy_order(pairs: &mut [(usize, usize)], preds: &[Predicted]) {
 }
 
 fn score(cases: &[Expected], preds: &[Predicted]) -> Score {
+    // GT1 B1: synthetic-origin gold is appendix-only. The matcher
+    // `source` field cannot carry this exclusion (seed synthetic
+    // golds carry source "hand"), so headline keys on `origin`
+    // plus provenance `source_kind`; agreement between the two is
+    // enforced at the checked boundary (`score_checked`).
     let headline: Vec<&Expected> = cases
         .iter()
-        .filter(|c| !c.legacy && matches!(c.source, "hand" | "adjudicated"))
+        .filter(|c| {
+            !c.legacy
+                && matches!(c.source, "hand" | "adjudicated")
+                && c.origin == "real"
+                && c.source_kind != "synthetic-seeded"
+        })
+        .collect();
+    let synthetic: Vec<&Expected> = cases
+        .iter()
+        .filter(|c| {
+            !c.legacy && (c.origin == "synthetic-seeded" || c.source_kind == "synthetic-seeded")
+        })
         .collect();
     let excluded: Vec<&Expected> = cases
         .iter()
         .filter(|c| {
-            !c.legacy && matches!(c.source, "uncertain" | "weak-github" | "disputed-pending")
+            !c.legacy
+                && matches!(c.source, "uncertain" | "weak-github" | "disputed-pending")
+                && c.origin != "synthetic-seeded"
+                && c.source_kind != "synthetic-seeded"
         })
         .collect();
     // Persist filter (D7-21 M4): dropped rows are invisible.
@@ -249,6 +287,7 @@ fn score(cases: &[Expected], preds: &[Predicted]) -> Score {
             .iter()
             .filter(|c| !c.legacy && c.source == "disputed-pending")
             .count(),
+        synthetic_excluded: synthetic.len(),
         ..Default::default()
     };
     for (pi, ei) in pairs {
@@ -298,6 +337,33 @@ fn score(cases: &[Expected], preds: &[Predicted]) -> Score {
         used_excluded[ei] = true;
         excluded_used_pred[pi] = true;
         *out.excluded_match.entry(excluded[ei].source).or_default() += 1;
+    }
+    // Synthetic-appendix pass (GT1 B1): same greedy consumption
+    // as the excluded pass — a prediction matching synthetic gold
+    // is consumed (appendix hit), never FP, and stays out of the
+    // blocking-precision terms exactly like excluded matches.
+    let mut spairs: Vec<(usize, usize)> = Vec::new(); // (pred idx, synthetic idx)
+    for &pi in &live {
+        if used_pred[pi] {
+            continue;
+        }
+        let p = &preds[pi];
+        for (ei, e) in synthetic.iter().enumerate() {
+            if e.category == p.category && e.path == p.path.as_deref() && location_matches(e, p) {
+                spairs.push((pi, ei));
+            }
+        }
+    }
+    greedy_order(&mut spairs, preds);
+    let mut used_synthetic = vec![false; synthetic.len()];
+    for (pi, ei) in spairs {
+        if used_pred[pi] || used_synthetic[ei] {
+            continue;
+        }
+        used_pred[pi] = true;
+        used_synthetic[ei] = true;
+        excluded_used_pred[pi] = true;
+        out.synthetic_match += 1;
     }
     for &pi in &live {
         let p = &preds[pi];
@@ -362,6 +428,23 @@ fn score_checked(
         }
         if !matches!(e.severity, "blocking" | "warning" | "suggestion") {
             return Err(MatcherError::UnknownSeverity(e.severity.to_string()));
+        }
+        // GT1 B1 freeze-time agreement (expected-side, runs even
+        // with zero predictions): matcher `origin` and provenance
+        // `source_kind` must agree — synthetic on one side means
+        // synthetic on the other — or the checked boundary refuses
+        // rather than scoring a mislabelled gold into headline.
+        if !matches!(e.origin, "real" | "synthetic-seeded") {
+            return Err(MatcherError::UnknownOrigin(e.origin.to_string()));
+        }
+        if !matches!(
+            e.source_kind,
+            "gt2-escape" | "postmerge-fix" | "synthetic-seeded"
+        ) {
+            return Err(MatcherError::UnknownSourceKind(e.source_kind.to_string()));
+        }
+        if (e.origin == "synthetic-seeded") != (e.source_kind == "synthetic-seeded") {
+            return Err(MatcherError::OriginProvenanceMismatch);
         }
     }
     let mut seen_ids = std::collections::BTreeSet::new();
@@ -443,7 +526,10 @@ fn blocking_precision(score: &Score) -> (usize, usize) {
 /// expected; any persist blocking prediction.
 fn verdict_row(expected: &[Expected], predicted: &[Predicted]) -> (bool, bool) {
     let expected_fail = expected.iter().any(|e| {
-        !e.legacy && matches!(e.source, "hand" | "adjudicated") && e.severity == "blocking"
+        !e.legacy
+            && matches!(e.source, "hand" | "adjudicated")
+            && e.origin == "real"
+            && e.severity == "blocking"
     });
     let predicted_fail = predicted
         .iter()
@@ -458,7 +544,7 @@ fn predicted_blocking(preds: &[Predicted]) -> bool {
 fn expected_blocking(cases: &[Expected]) -> bool {
     cases
         .iter()
-        .filter(|c| !c.legacy && matches!(c.source, "hand" | "adjudicated"))
+        .filter(|c| !c.legacy && matches!(c.source, "hand" | "adjudicated") && c.origin == "real")
         .any(|c| c.severity == "blocking")
 }
 
@@ -897,6 +983,107 @@ fn matcher_score_checked_empty_predictions_semantics_are_intended() {
 }
 
 #[test]
+fn matcher_synthetic_origin_is_appendix_only_never_headline() {
+    // GT1 B1: synthetic gold (even source "hand", the seed shape
+    // that leaks past a source-only filter) never enters headline
+    // denominators; a matching prediction is an appendix hit,
+    // never TP and never FP.
+    let mut synth = expected("security", "src/a.rs", 10);
+    synth.origin = "synthetic-seeded";
+    synth.source_kind = "synthetic-seeded";
+    let p = predicted("p1", "security", "src/a.rs", 12);
+    let s = score(std::slice::from_ref(&synth), std::slice::from_ref(&p));
+    assert_eq!(
+        (s.tp, s.fp, s.fn_),
+        (0, 0, 0),
+        "synthetic match never scores headline"
+    );
+    assert_eq!(s.synthetic_excluded, 1);
+    assert_eq!(s.synthetic_match, 1);
+    let s = score(std::slice::from_ref(&synth), &[]);
+    assert_eq!(s.fn_, 0, "unmatched synthetic is appendix, never FN");
+    assert_eq!(s.synthetic_match, 0);
+    assert!(
+        !expected_blocking(&[synth]),
+        "synthetic blocking is not headline"
+    );
+}
+
+#[test]
+fn matcher_mixed_real_and_synthetic_headline_denominator() {
+    let real = expected("correctness", "src/a.rs", 10);
+    let mut synth = expected("security", "src/b.rs", 5);
+    synth.origin = "synthetic-seeded";
+    synth.source_kind = "synthetic-seeded";
+    let p = predicted("p1", "correctness", "src/a.rs", 10);
+    let s = score(&[real, synth], &[p]);
+    assert_eq!((s.tp, s.fp, s.fn_), (1, 0, 0));
+    assert_eq!(s.synthetic_excluded, 1);
+    assert_eq!(s.synthetic_match, 0);
+}
+
+#[test]
+fn matcher_origin_provenance_agreement_refusals() {
+    // GT1 B1 freeze-time agreement at the checked boundary:
+    // origin and provenance source_kind must agree on synthetic.
+    let binding = binding_of(&test_stamps());
+    let mut mis_labelled = expected("correctness", "src/a.rs", 10);
+    mis_labelled.origin = "synthetic-seeded"; // source_kind stays gt2-escape
+    assert_eq!(
+        score_checked(&[mis_labelled], &[], &binding),
+        Err(MatcherError::OriginProvenanceMismatch)
+    );
+    let mut mis_provenanced = expected("correctness", "src/a.rs", 10);
+    mis_provenanced.source_kind = "synthetic-seeded"; // origin stays real
+    assert_eq!(
+        score_checked(&[mis_provenanced], &[], &binding),
+        Err(MatcherError::OriginProvenanceMismatch)
+    );
+    let mut bogus_origin = expected("correctness", "src/a.rs", 10);
+    bogus_origin.origin = "partner";
+    assert_eq!(
+        score_checked(&[bogus_origin], &[], &binding),
+        Err(MatcherError::UnknownOrigin("partner".to_string()))
+    );
+    let mut bogus_kind = expected("correctness", "src/a.rs", 10);
+    bogus_kind.source_kind = "partner";
+    assert_eq!(
+        score_checked(&[bogus_kind], &[], &binding),
+        Err(MatcherError::UnknownSourceKind("partner".to_string()))
+    );
+    for (origin, source_kind) in [
+        ("real", "gt2-escape"),
+        ("real", "postmerge-fix"),
+        ("synthetic-seeded", "synthetic-seeded"),
+    ] {
+        let mut e = expected("correctness", "src/a.rs", 10);
+        e.origin = origin;
+        e.source_kind = source_kind;
+        assert!(
+            score_checked(&[e], &[], &binding).is_ok(),
+            "{origin}/{source_kind} agrees"
+        );
+    }
+}
+
+#[test]
+fn matcher_band_pair_synthetic_never_fn() {
+    let mut synth = expected("correctness", "src/a.rs", 10);
+    synth.origin = "synthetic-seeded";
+    synth.source_kind = "synthetic-seeded";
+    let s = score_band_pair(
+        &[synth],
+        &[],
+        BandPair {
+            persist_at: 70,
+            blocking_at: 70,
+        },
+    );
+    assert_eq!(s.fn_, 0);
+    assert_eq!(s.synthetic_excluded, 1);
+}
+
+#[test]
 fn matcher_band_pair_synthesis_thresholds_and_error_rows() {
     let cases = [
         expected("correctness", "src/a.rs", 10),
@@ -976,6 +1163,10 @@ fn matcher_parity_fixtures() {
                 severity: leak_str(e["severity"].as_str().expect("severity")),
                 source: leak_str(e["source"].as_str().expect("source")),
                 legacy: e["legacy"].as_bool().expect("legacy"),
+                // GT1 B1: pre-origin fixtures are real gold by
+                // construction; new entries may pin origin fields.
+                origin: leak_str(e["origin"].as_str().unwrap_or("real")),
+                source_kind: leak_str(e["source_kind"].as_str().unwrap_or("gt2-escape")),
             })
             .collect();
         let preds: Vec<Predicted> = entry["predicted"]
@@ -1047,6 +1238,9 @@ fn matcher_parity_fixtures() {
                 MatcherError::UnknownSeverity(_) => "UnknownSeverity",
                 MatcherError::UnknownSource(_) => "UnknownSource",
                 MatcherError::DuplicatePredictedId(_) => "DuplicatePredictedId",
+                MatcherError::UnknownOrigin(_) => "UnknownOrigin",
+                MatcherError::UnknownSourceKind(_) => "UnknownSourceKind",
+                MatcherError::OriginProvenanceMismatch => "OriginProvenanceMismatch",
             };
             assert_eq!(got, error_name, "fixture {name}");
             continue;

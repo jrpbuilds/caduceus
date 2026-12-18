@@ -368,6 +368,13 @@ fn seed_expected_labels_shape_clean_explicitness_and_security_density() {
             assert!(no_findings, "clean stratum asserts absence {id}");
         }
         for finding in findings {
+            // GT1 B1: every seed gold is synthetic-origin; the
+            // matcher keys headline exclusion on this field.
+            assert_eq!(
+                finding["origin"].as_str(),
+                Some("synthetic-seeded"),
+                "seed golds are synthetic-origin {id}"
+            );
             assert!(matches!(
                 finding["severity"].as_str(),
                 Some("blocking" | "warning" | "suggestion")

@@ -1,1 +1,1 @@
-{"expected_no_findings":false,"findings":[{"category":"api_compat","legacy":false,"line":6,"path":"src/api.rs","severity":"warning","source":"hand","symbol":"new_client"}],"label_version":1}
+{"expected_no_findings":false,"findings":[{"category":"api_compat","legacy":false,"line":6,"origin":"synthetic-seeded","path":"src/api.rs","severity":"warning","source":"hand","symbol":"new_client"}],"label_version":1}

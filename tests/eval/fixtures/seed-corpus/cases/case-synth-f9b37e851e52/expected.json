@@ -1,1 +1,1 @@
-{"expected_no_findings":false,"findings":[{"category":"performance","legacy":false,"line":18,"path":"src/store.rs","severity":"warning","source":"hand","symbol":"balances"}],"label_version":1}
+{"expected_no_findings":false,"findings":[{"category":"performance","legacy":false,"line":18,"origin":"synthetic-seeded","path":"src/store.rs","severity":"warning","source":"hand","symbol":"balances"}],"label_version":1}

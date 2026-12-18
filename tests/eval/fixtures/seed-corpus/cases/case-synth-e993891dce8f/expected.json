@@ -1,1 +1,1 @@
-{"expected_no_findings":false,"findings":[{"category":"correctness","legacy":false,"line":1,"path":"src/report.rs","severity":"warning","source":"hand","symbol":"weekly_summary"}],"label_version":1}
+{"expected_no_findings":false,"findings":[{"category":"correctness","legacy":false,"line":1,"origin":"synthetic-seeded","path":"src/report.rs","severity":"warning","source":"hand","symbol":"weekly_summary"}],"label_version":1}
