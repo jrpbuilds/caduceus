@@ -235,6 +235,9 @@ fn lane_failure_class(error: &CaduceusError) -> &'static str {
                 "worker"
             }
         }
+        // Deterministic per prompt/model (classify_error:
+        // Terminal) — the persisted wire class must agree.
+        CaduceusError::ModelRefusal { .. } => "terminal",
         _ => "worker",
     }
 }
@@ -284,8 +287,9 @@ pub const MAX_SYNTH_INPUT_BYTES: usize = 32 * 1024;
 pub const MAX_SYNTH_OUTPUT_BYTES: usize = 4096;
 
 /// Closed synth outcome tag set (2.3 slice 6 record, landed
-/// producer-side now): `accepted`, or `fallback:f#` per
-/// trigger. Unit variants only — no marker, snippet, or
+/// producer-side now): `accepted`, `fallback:f#` per numbered
+/// trigger, or `fallback:refused` when the model refuses the
+/// synth request. Unit variants only — no marker, snippet, or
 /// error text can ride the tag. F5/F6 never launch a call.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SynthOutcome {

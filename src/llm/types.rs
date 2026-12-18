@@ -9,7 +9,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-use crate::infra::error::CaduceusError;
+use crate::infra::error::{scrub, CaduceusError};
 use crate::review::TokenUsage;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -320,16 +320,18 @@ impl ChatResponse {
         })
     }
 
-    /// Typed refusal error preserving the reason, with the
-    /// configured secret scrubbed out and the text bounded —
-    /// mirroring the `error_message` hygiene at the HTTP layer.
-    /// `None` when the response carries no refusal.
+    /// Typed refusal error preserving the reason, hygienised
+    /// like the HTTP-layer `error_message`: the configured
+    /// secret value is replaced, the text passes the shared
+    /// `scrub` pass (registered values, PEM/env-file shapes),
+    /// and the result is bounded to 512 chars. `None` when the
+    /// response carries no refusal.
     pub fn refusal_error(&self, secret: Option<&str>) -> Option<CaduceusError> {
         let mut reason = self.refusal_reason()?;
         if let Some(secret) = secret.filter(|value| !value.is_empty()) {
             reason = reason.replace(secret, "[redacted]");
         }
-        let reason: String = reason.chars().take(512).collect();
+        let reason: String = scrub(&reason).chars().take(512).collect();
         Some(CaduceusError::ModelRefusal { reason })
     }
 }

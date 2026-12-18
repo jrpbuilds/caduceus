@@ -718,7 +718,15 @@ pub async fn run_engine<C: ChatClient>(
     // errored in transport — no response exists to count
     // (WA-1's unit is a response). Blind completed responses
     // (usage None, attempts 1, outcome != F1) still count.
-    if synth_stage.attempts > 0 && synth_stage.outcome != synth::SynthOutcome::FallbackF1 {
+    // The Err-shaped refusal shares F1's no-response shape
+    // (usage/model both None) and is excluded the same way;
+    // a completed refusal response carries the response's
+    // usage/model and still counts.
+    let synth_no_response = synth_stage.outcome == synth::SynthOutcome::FallbackF1
+        || (synth_stage.outcome == synth::SynthOutcome::FallbackRefused
+            && synth_stage.usage.is_none()
+            && synth_stage.model.is_none());
+    if synth_stage.attempts > 0 && !synth_no_response {
         all_responses.push(synth_stage.usage.clone());
     }
     let (usage, counts) = synth::aggregate_usage_and_counts(&all_responses);

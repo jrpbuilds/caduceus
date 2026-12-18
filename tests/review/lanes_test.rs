@@ -2446,6 +2446,12 @@ fn p17_lane_failure_records_caps_class_and_scrub() {
         ),
         (CaduceusError::Config("bad config".to_string()), "terminal"),
         (
+            CaduceusError::ModelRefusal {
+                reason: "content blocked by policy".to_string(),
+            },
+            "terminal",
+        ),
+        (
             CaduceusError::LlmApi {
                 status: 429,
                 message: "rate limited".to_string(),

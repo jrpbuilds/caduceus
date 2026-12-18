@@ -308,6 +308,46 @@ async fn verifier_model_refusal_is_terminal_typed_error() {
     );
 }
 
+/// Refusal pin (repair round): round 1 returns marker-free
+/// undecodable prose, entering the repair round; a refusal
+/// there is still terminal typed — never a DecodeFailed row,
+/// and no third send.
+#[tokio::test]
+async fn verifier_repair_round_refusal_is_terminal_typed_error() {
+    let root = tempdir("verifier-repair-refusal");
+    let h = harness(&root).await;
+    let prep = prep_for(&h).await;
+    let client = FakeClient::new(vec![
+        json_response("this is not verifier JSON"),
+        Ok(refusal_response("repair round refusal reason")),
+    ]);
+    let finding = rep();
+    let err = verify_cluster(
+        &client,
+        "fake-model",
+        &finding,
+        &prep,
+        &h.tools,
+        &inputs(&h.cfg, None),
+    )
+    .await
+    .expect_err("repair-round refusal must propagate as terminal");
+    let text = err.to_string();
+    assert!(
+        text.contains("model refusal"),
+        "typed refusal error: {text}"
+    );
+    assert!(
+        text.contains("repair round refusal reason"),
+        "refusal reason preserved: {text}"
+    );
+    assert_eq!(
+        client.captured().len(),
+        2,
+        "repair send spent, no third send after the refusal"
+    );
+}
+
 /// C1 · Section inventory + C5 · code-before-claim order:
 /// exactly the allowlisted sections, claim fence last.
 #[tokio::test]

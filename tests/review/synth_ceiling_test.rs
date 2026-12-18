@@ -13,7 +13,7 @@ use caduceus::llm::types::{ChatRequest, ChatResponse, ToolCall};
 use caduceus::repo::mirror::BareMirror;
 use caduceus::review::engine::prep::{build_prep, PrepBundle, PrepInputs};
 use caduceus::review::engine::r#loop::LoopBudgets;
-use caduceus::review::engine::synth::SYNTH_INSTRUCTION;
+use caduceus::review::engine::synth::{run_synth, SynthOutcome, SYNTH_INSTRUCTION};
 use caduceus::review::engine::tools::RepoTools;
 use caduceus::review::engine::{run_engine, EngineInputs};
 use caduceus::review::{GateStratum, RepositoryId, ReviewTarget, TokenUsage, Verification};
@@ -435,6 +435,31 @@ async fn synth_refusal_falls_back_never_publishes_prose() {
     );
 }
 
+/// Refusal pin (Err arm): a refusal-shaped API error from the
+/// synth call routes to the named FallbackRefused outcome —
+/// distinct from generic F1 — launched once, no response to
+/// count or stamp, nothing accepted.
+#[tokio::test]
+async fn synth_refusal_error_outcome_is_fallback_refused() {
+    let root = tempdir("synth-refusal-err");
+    let cfg = Config::test_defaults(&root);
+    let client = StageClient::new(
+        vec![],
+        vec![SynthStep::Fail(CaduceusError::ModelRefusal {
+            reason: "synth refused".to_string(),
+        })],
+    );
+    let result = run_synth(&client, "fake-model", &[], None, &cfg, None)
+        .await
+        .expect("refusal Err degrades to fallback, never propagates");
+    assert_eq!(result.outcome, SynthOutcome::FallbackRefused);
+    assert_eq!(result.outcome.as_str(), "fallback:refused");
+    assert_eq!(result.attempts, 1, "the call launched");
+    assert!(result.model.is_none(), "no completed response, no stamp");
+    assert!(result.usage.is_none(), "no response to count");
+    assert!(result.accepted_text.is_none(), "nothing publishes");
+}
+
 #[tokio::test]
 async fn synth_fallback_triggers_publish_template() {
     // Y1 (F1/F2/F3/F7/F8 cells): every trigger publishes the
@@ -442,6 +467,13 @@ async fn synth_fallback_triggers_publish_template() {
     // one attempt. F4 lives in its own test (needs voice cfg).
     let cases: Vec<(&str, SynthStep, Option<&str>)> = vec![
         ("f1", SynthStep::Fail(transport_error()), None),
+        (
+            "refused-err",
+            SynthStep::Fail(CaduceusError::ModelRefusal {
+                reason: "synth refused".to_string(),
+            }),
+            None,
+        ),
         (
             "f2",
             SynthStep::Respond(text_response("  \n ", "synth-x")),
@@ -535,10 +567,10 @@ async fn synth_fallback_triggers_publish_template() {
             expected_model,
             "{name}: stamp iff a call completed, never the configured name"
         );
-        if name == "f1" {
+        if name == "f1" || name == "refused-err" {
             assert_eq!(
                 result.meta.usage_calls_total, 4,
-                "f1: transport-error launch has no response to count (3 lanes + verifier)"
+                "{name}: error launch has no response to count (3 lanes + verifier)"
             );
         }
     }
