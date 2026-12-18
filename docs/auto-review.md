@@ -397,6 +397,7 @@ can report):
 | OpenRouter (OpenAI-wire) | input/output totals (no cache detail in the standard shape), `cost`, `cost_details.upstream_inference_*` witnesses, `is_byok` | `input`, `output`, `cache_read` while ceiling set (priced at $0 for unreported cache legs) |
 | LiteLLM proxy (standard OpenAI-wire shape) | same standard shape as the underlying route; `response_cost` is charged telemetry only | key the entry by the proxy **alias** with the underlying model's standard rates |
 | DeepSeek direct (OpenAI-compat base `https://api.deepseek.com`) | input split miss/cache-read via `prompt_tokens_details.cached_tokens` (duplicated top-level as `prompt_cache_hit_tokens`/`prompt_cache_miss_tokens`), output incl. `reasoning_tokens` when present; no cache-write leg (implicit caching), no cost field — judged **Estimated** (exact quantities) at the declared card | `input` (cache-miss), `output`, `cache_read` (cache-hit) while ceiling set; key by the exact configured model id (`deepseek-flash`, `deepseek-v4-pro`) |
+| Z.ai direct (GLM, base `https://api.z.ai/api/paas/v4`) | trio plus optional `prompt_tokens_details.cached_tokens` (implicit context reuse); no reasoning count (thinking rides content), no cache-write leg, no cost field — judged **Estimated**; with cached detail present quantities are exact, without it the prompt prices at the input rate (superset estimate) | `input`, `output`, `cache_read` (cached input) while ceiling set, declared even though reporting is intermittent; key by the exact configured model id (`glm-5.4`, `glm-5.3-flash`) |
 
 LiteLLM routing example — point Caduceus at the proxy and key rates by alias:
 
@@ -469,6 +470,35 @@ judge **Estimated** with exact quantities rather than Computed; declare the
 card above as-is (no `cache_write` entry needed — it would price a leg
 DeepSeek never reports).
 
+Z.ai direct example — same env-only LLM surface (see the DeepSeek example
+above), GLM ids keyed verbatim. Cached-input **storage** fees stay excluded
+from the judged card (currently "Limited-time Free" on Z.ai's published
+pricing):
+
+```bash
+CADUCEUS_LLM_BASE_URL=https://api.z.ai/api/paas/v4
+CADUCEUS_LLM_MODEL=glm-5.3-flash
+CADUCEUS_LLM_MODEL_VERIFIER=glm-5.4
+CADUCEUS_LLM_API_KEY=...  # your Z.ai API key
+```
+
+```yaml
+# config fragment (see the config docs for the mandatory
+# executor_mode/sandbox blocks that accompany auto_review):
+auto_review:
+  enabled: true
+  usd_ceiling: 2.50
+  usd_rates:
+    glm-5.3-flash:
+      input: "0.15"
+      cache_read: "0.03"   # cached input
+      output: "0.50"
+    glm-5.4:
+      input: "1.40"
+      cache_read: "0.26"
+      output: "4.40"
+```
+
 Maintainer-verified standard rate entries (list prices, undiscounted; refresh
 on provider price changes and re-verify before editing):
 
@@ -478,6 +508,8 @@ on provider price changes and re-verify before editing):
 | `deepseek/deepseek-v4.1-flash-1214` (OpenRouter route) | `0.034` | `0.0135` | — | `0.55` | OpenRouter models API, fetched 2026-12-18 |
 | `deepseek-flash` (DeepSeek direct, off-peak standard) | `0.15` | `0.003` | — (implicit caching) | `0.60` | DeepSeek published pricing (api-docs.deepseek.com), fetched 2026-12-18; peak = 2×, judged at base card |
 | `deepseek-v4-pro` (DeepSeek direct, off-peak standard) | `0.66` | `0.022` | — (implicit caching) | `1.98` | DeepSeek published pricing (api-docs.deepseek.com), fetched 2026-12-18; peak = 2×, judged at base card |
+| `glm-5.4` (Z.ai direct) | `1.40` | `0.26` | — (implicit reuse; storage excluded) | `4.40` | Z.ai published pricing (docs.z.ai), fetched 2026-12-18 |
+| `glm-5.3-flash` (Z.ai direct) | `0.15` | `0.03` | — (implicit reuse; storage excluded) | `0.50` | Z.ai published pricing (docs.z.ai), fetched 2026-12-18 |
 
 ### The `autoreview` label
 
