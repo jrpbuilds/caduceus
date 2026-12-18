@@ -911,9 +911,10 @@ async fn duplicate_tool_call_breaks_to_forced_final() {
             m.content.as_deref().is_some_and(|c| {
                 c.contains("Repeated tool calls produced no new evidence")
                     && c.contains("files read: src/main.rs")
+                    && c.contains("Repeated: read_file:src/main.rs")
             })
         })),
-        "stall scaffold with inventory must be delivered after the first strike"
+        "stall scaffold names the repeated action and inventory after the first strike"
     );
 }
 
@@ -1043,13 +1044,14 @@ async fn alternating_with_growth_survives() {
 }
 
 #[tokio::test]
-async fn evidence_farming_without_candidates_still_breaks() {
-    // CAD-66 §4.5 farming cell: interleaving trivial new
-    // searches between repeats of one stuck read resets the
-    // strike count each time, but the per-pair occurrence cap
-    // still breaks the lane — and the forced-final pass
-    // preserves its findings. Growth alone must not confer
-    // perpetual immunity.
+async fn growth_interleaved_rereads_complete_cleanly() {
+    // Live shape (2026-12-18 #581 taps): re-reads of one file
+    // interleaved with new searches are a progressing lane,
+    // not farming — every repeat here follows new evidence,
+    // so no strike is earned and the zero-growth occurrence
+    // counter never advances. The lane emits cleanly; a lane
+    // that truly spins still breaks on strikes (see
+    // loop_stats_second_strike_breaks) or the token ceiling.
     let root = tempdir("loop-farming");
     let h = harness(&root).await;
     let prep = prep_for(&h).await;
@@ -1075,16 +1077,16 @@ async fn evidence_farming_without_candidates_still_breaks() {
         &inputs(&h.cfg, LoopBudgets::default()),
     )
     .await
-    .expect("farming lane completes via the final pass");
+    .expect("growth-interleaved lane completes cleanly");
     let review = result.review.expect("review");
     assert!(
-        review
+        !review
             .summary
             .contains("repeated tool calls with no progress"),
-        "farmed growth must not reset the detector forever: {}",
+        "growth-interleaved re-reads must not trip the detector: {}",
         review.summary
     );
-    assert_eq!(review.findings.len(), 1, "findings survive the break");
+    assert_eq!(review.findings.len(), 1);
     assert_eq!(result.meta.tool_calls, 7);
 }
 
@@ -1295,10 +1297,80 @@ async fn loop_stats_second_strike_breaks() {
     assert_eq!(stats.final_pass_completion_tokens, None);
 }
 
-/// #581 AC2c: growth between repeats of one pair resets
-/// strikes every time, so only the occurrence cap can bind.
+/// Lifetime arm (D3): growth between repeats of one pair
+/// earns no strikes and never advances the zero-growth cap,
+/// but total non-excused occurrences still break at the
+/// lifetime limit — growth-farming cannot confer immunity.
+/// Live shape: a lane re-reading one hot file between reads
+/// of new files must survive occ 4 (see the clean pin below)
+/// yet still break at occ 8.
 #[tokio::test]
-async fn loop_stats_occurrence_cap_breaks() {
+async fn loop_stats_lifetime_occurrence_cap_breaks() {
+    let root = tempdir("loop-stats-lifetime");
+    let h = harness_with_big_files(&root).await;
+    let prep = prep_for(&h).await;
+    let client = FakeClient::laned(
+        vec![
+            tool_response("c1", "read_file", r#"{"path":"src/main.rs"}"#),
+            tool_response("c2", "read_file", r#"{"path":"src/big0.txt"}"#),
+            tool_response("c3", "read_file", r#"{"path":"src/main.rs"}"#),
+            tool_response("c4", "read_file", r#"{"path":"src/big1.txt"}"#),
+            tool_response("c5", "read_file", r#"{"path":"src/main.rs"}"#),
+            tool_response("c6", "read_file", r#"{"path":"src/big2.txt"}"#),
+            tool_response("c7", "read_file", r#"{"path":"src/main.rs"}"#),
+            tool_response("c8", "read_file", r#"{"path":"src/big3.txt"}"#),
+            tool_response("c9", "read_file", r#"{"path":"src/main.rs"}"#),
+            tool_response("c10", "read_file", r#"{"path":"src/big4.txt"}"#),
+            tool_response("c11", "read_file", r#"{"path":"src/main.rs"}"#),
+            tool_response("c12", "read_file", r#"{"path":"src/big5.txt"}"#),
+            tool_response("c13", "read_file", r#"{"path":"src/main.rs"}"#),
+            tool_response("c14", "read_file", r#"{"path":"src/big0.txt"}"#),
+            tool_response("c15", "read_file", r#"{"path":"src/main.rs"}"#),
+            json_response(FINDING_JSON),
+        ],
+        vec![],
+        vec![],
+        vec![verifier_confirmed()],
+    );
+    let (result, capture) = run_engine(
+        &client,
+        &prep,
+        &h.tools,
+        &inputs(&h.cfg, LoopBudgets::default()),
+    )
+    .await
+    .expect("lifetime-capped lane completes via the final pass");
+    assert_eq!(result.review.expect("review").findings.len(), 1);
+    let stats = correctness_stats(&capture);
+    assert_eq!(
+        stats.break_reason,
+        CaptureLoopBreakReason::NoProgressOccurrence
+    );
+    // The breaking 8th read follows a diet-excused big0
+    // re-serve (no new evidence), so it earns the lane's only
+    // strike on its way out — the lifetime arm, not strikes,
+    // is what breaks it.
+    assert_eq!(stats.strikes_earned_total, 1);
+    assert_eq!(stats.first_strike_round, Some(15));
+    assert!(!stats.stall_nudge_fired, "break round never nudges");
+    assert_eq!(stats.repeat_events_total, 7);
+    assert_eq!(stats.repeat_pairs_distinct, 1);
+    assert_eq!(stats.max_pair_occurrences, 8);
+    assert_eq!(stats.rounds_run, 15);
+    assert_eq!(stats.executed_calls, 15);
+    assert_eq!(stats.evidence_keys_distinct, 7);
+    assert_eq!(stats.paths_read_distinct, 7);
+    assert!(stats.final_pass_ran);
+}
+
+/// Growth between repeats of one pair: every repeat follows
+/// new evidence, so no strike is earned and the zero-growth
+/// occurrence counter never advances — the lane completes
+/// clean below the lifetime cap. (Was the occurrence-cap
+/// pin; live #581 taps showed that cap breaking
+/// evidence-growing lanes at occ 4, rounds 6–10.)
+#[tokio::test]
+async fn loop_stats_growth_repeats_skip_occurrence_cap() {
     let root = tempdir("loop-stats-occurrence");
     let h = harness(&root).await;
     let prep = prep_for(&h).await;
@@ -1324,12 +1396,9 @@ async fn loop_stats_occurrence_cap_breaks() {
         &inputs(&h.cfg, LoopBudgets::default()),
     )
     .await
-    .expect("farmed lane completes via the final pass");
+    .expect("growth-interleaved lane completes cleanly");
     let stats = correctness_stats(&capture);
-    assert_eq!(
-        stats.break_reason,
-        CaptureLoopBreakReason::NoProgressOccurrence
-    );
+    assert_eq!(stats.break_reason, CaptureLoopBreakReason::Clean);
     assert_eq!(stats.strikes_earned_total, 0, "growth reset every strike");
     assert_eq!(stats.first_strike_round, None);
     assert!(!stats.stall_nudge_fired, "no strike, no nudge");
@@ -1340,10 +1409,263 @@ async fn loop_stats_occurrence_cap_breaks() {
     assert_eq!(stats.repeat_events_total, 3);
     assert_eq!(stats.repeat_pairs_distinct, 1);
     assert_eq!(stats.max_pair_occurrences, 4);
-    assert_eq!(stats.rounds_run, 7);
+    assert_eq!(stats.rounds_run, 8);
     assert_eq!(stats.executed_calls, 7);
     assert_eq!(stats.evidence_keys_distinct, 4);
     assert_eq!(stats.searches_with_hits_distinct, 3);
+    assert!(!stats.final_pass_ran);
+}
+
+/// D6 deferred (gen-1): unsupported range args must not
+/// register distinct evidence — execution ignores them
+/// (schemas advertise no range parameters), so keying on
+/// them would count identical serves as fresh ground and
+/// reset strikes falsely. Range-aware keys land only when
+/// the tools honour ranges.
+#[tokio::test]
+async fn loop_stats_unsupported_range_args_register_no_evidence() {
+    let root = tempdir("loop-stats-range-evidence");
+    let h = harness(&root).await;
+    let prep = prep_for(&h).await;
+    let client = FakeClient::laned(
+        vec![
+            tool_response(
+                "c1",
+                "read_file",
+                r#"{"path":"src/main.rs","start":1,"end":40}"#,
+            ),
+            tool_response(
+                "c2",
+                "read_file",
+                r#"{"path":"src/main.rs","start":41,"end":80}"#,
+            ),
+            tool_response(
+                "c3",
+                "read_file",
+                r#"{"path":"src/main.rs","start":1,"end":40}"#,
+            ),
+            json_response(FINDING_JSON),
+        ],
+        vec![],
+        vec![],
+        vec![verifier_confirmed()],
+    );
+    let (_result, capture) = run_engine(
+        &client,
+        &prep,
+        &h.tools,
+        &inputs(&h.cfg, LoopBudgets::default()),
+    )
+    .await
+    .expect("range-reading lane completes cleanly");
+    let stats = correctness_stats(&capture);
+    assert_eq!(stats.break_reason, CaptureLoopBreakReason::Clean);
+    assert_eq!(
+        stats.evidence_keys_distinct, 1,
+        "ignored range args register no distinct evidence"
+    );
+    assert_eq!(stats.paths_read_distinct, 1);
+}
+
+/// D7 multi-call cell: observations are canonicalised
+/// before sorting, so the same two calls re-emitted in a
+/// different order with reordered argument keys still match
+/// as one pair and break on strikes.
+#[tokio::test]
+async fn reformatted_multicall_round_still_matches() {
+    fn two_searches(
+        first_id: &str,
+        first_args: &str,
+        second_id: &str,
+        second_args: &str,
+    ) -> ChatResponse {
+        ChatResponse {
+            content: None,
+            raw_message: None,
+            tool_calls: vec![
+                ToolCall {
+                    id: first_id.to_string(),
+                    name: "search".to_string(),
+                    arguments: first_args.to_string(),
+                },
+                ToolCall {
+                    id: second_id.to_string(),
+                    name: "search".to_string(),
+                    arguments: second_args.to_string(),
+                },
+            ],
+            usage: None,
+            model: "fake-model".to_string(),
+            finish_reason: Some("tool_calls".to_string()),
+        }
+    }
+    let root = tempdir("loop-reformatted-multicall");
+    let h = harness(&root).await;
+    let prep = prep_for(&h).await;
+    let client = FakeClient::laned(
+        vec![
+            two_searches(
+                "c1",
+                r#"{"pattern":"println","path":"src"}"#,
+                "c2",
+                r#"{"pattern":"fn main","path":"src"}"#,
+            ),
+            two_searches(
+                "c3",
+                r#"{"path":"src", "pattern":"fn main"}"#,
+                "c4",
+                r#"{"path":"src", "pattern":"println"}"#,
+            ),
+            two_searches(
+                "c5",
+                r#"{ "pattern" : "println" , "path" : "src" }"#,
+                "c6",
+                r#"{ "pattern" : "fn main" , "path" : "src" }"#,
+            ),
+            json_response(FINDING_JSON),
+        ],
+        vec![],
+        vec![],
+        vec![verifier_confirmed()],
+    );
+    let (result, _capture) = run_engine(
+        &client,
+        &prep,
+        &h.tools,
+        &inputs(&h.cfg, LoopBudgets::default()),
+    )
+    .await
+    .expect("reformatted multicall completes via the final pass");
+    let review = result.review.expect("review");
+    assert!(
+        review
+            .summary
+            .contains("repeated tool calls with no progress"),
+        "reordered multicall repeats must still break: {}",
+        review.summary
+    );
+    assert_eq!(review.findings.len(), 1, "findings survive the break");
+}
+
+/// D6 tap: a read truncated by the tool cap (1200-line file
+/// over the 400-line serve cap) counts in
+/// `results_truncated`, separating source-truncated
+/// re-reads from hot-file re-checks.
+#[tokio::test]
+async fn loop_stats_truncated_results_counted() {
+    let root = tempdir("loop-stats-truncated");
+    let h = harness_with_big_files(&root).await;
+    let prep = prep_for(&h).await;
+    let client = FakeClient::laned(
+        vec![
+            tool_response("c1", "read_file", r#"{"path":"src/big0.txt"}"#),
+            tool_response("c2", "read_file", r#"{"path":"src/main.rs"}"#),
+            json_response(FINDING_JSON),
+        ],
+        vec![],
+        vec![],
+        vec![verifier_confirmed()],
+    );
+    let (_result, capture) = run_engine(
+        &client,
+        &prep,
+        &h.tools,
+        &inputs(&h.cfg, LoopBudgets::default()),
+    )
+    .await
+    .expect("truncated-read lane completes cleanly");
+    let stats = correctness_stats(&capture);
+    assert_eq!(stats.break_reason, CaptureLoopBreakReason::Clean);
+    assert_eq!(stats.results_truncated, 1);
+    assert_eq!(stats.results_empty_or_error, 0);
+}
+
+/// D7: pair identity is canonical — the same call with
+/// reordered keys / different spacing is the same pair, so
+/// reformatted repeats still earn strikes and break.
+#[tokio::test]
+async fn reformatted_duplicate_breaks_to_forced_final() {
+    let root = tempdir("loop-reformatted-dup");
+    let h = harness(&root).await;
+    let prep = prep_for(&h).await;
+    let client = FakeClient::laned(
+        vec![
+            tool_response("c1", "search", r#"{"pattern":"println","path":"src"}"#),
+            tool_response("c2", "search", r#"{"path":"src", "pattern":"println"}"#),
+            tool_response(
+                "c3",
+                "search",
+                r#"{ "pattern" : "println" , "path" : "src" }"#,
+            ),
+            json_response(FINDING_JSON),
+        ],
+        vec![],
+        vec![],
+        vec![verifier_confirmed()],
+    );
+    let (result, _capture) = run_engine(
+        &client,
+        &prep,
+        &h.tools,
+        &inputs(&h.cfg, LoopBudgets::default()),
+    )
+    .await
+    .expect("reformatted duplicate completes via the final pass");
+    let review = result.review.expect("review");
+    assert!(
+        review
+            .summary
+            .contains("repeated tool calls with no progress"),
+        "reformatted repeats must still break: {}",
+        review.summary
+    );
+    assert_eq!(review.findings.len(), 1, "findings survive the break");
+}
+
+/// Zero-growth repeats of one pair, separated by evidence-free
+/// new-pair rounds (empty searches) that reset the strike
+/// count: strikes never reach the limit, so the zero-growth
+/// occurrence cap is the backstop that breaks the lane.
+#[tokio::test]
+async fn loop_stats_zero_growth_occurrence_cap_breaks() {
+    let root = tempdir("loop-stats-zero-growth-occurrence");
+    let h = harness(&root).await;
+    let prep = prep_for(&h).await;
+    let client = FakeClient::laned(
+        vec![
+            tool_response("c1", "read_file", r#"{"path":"src/main.rs"}"#),
+            tool_response("c2", "read_file", r#"{"path":"src/main.rs"}"#),
+            tool_response("c3", "search", r#"{"pattern":"zzz_absent_1"}"#),
+            tool_response("c4", "read_file", r#"{"path":"src/main.rs"}"#),
+            tool_response("c5", "search", r#"{"pattern":"zzz_absent_2"}"#),
+            tool_response("c6", "read_file", r#"{"path":"src/main.rs"}"#),
+            tool_response("c7", "search", r#"{"pattern":"zzz_absent_3"}"#),
+            tool_response("c8", "read_file", r#"{"path":"src/main.rs"}"#),
+            json_response(FINDING_JSON),
+        ],
+        vec![],
+        vec![],
+        vec![verifier_confirmed()],
+    );
+    let (result, capture) = run_engine(
+        &client,
+        &prep,
+        &h.tools,
+        &inputs(&h.cfg, LoopBudgets::default()),
+    )
+    .await
+    .expect("zero-growth lane completes via the final pass");
+    assert_eq!(result.review.expect("review").findings.len(), 1);
+    let stats = correctness_stats(&capture);
+    assert_eq!(
+        stats.break_reason,
+        CaptureLoopBreakReason::NoProgressOccurrence
+    );
+    assert_eq!(stats.strikes_earned_total, 4);
+    assert_eq!(stats.repeat_events_total, 4);
+    assert_eq!(stats.max_pair_occurrences, 5);
+    assert_eq!(stats.rounds_run, 8);
+    assert_eq!(stats.executed_calls, 8);
     assert!(stats.final_pass_ran);
 }
 
@@ -1916,8 +2238,11 @@ async fn final_retry_cancellation_between_attempts_propagates() {
 #[test]
 fn tier_budgets_by_changed_file_count() {
     // #555/CAD-66: tier boundaries by honest diff file count.
-    // Rounds raised to generous backstops (20/32/40, small
-    // calls 80); token ceilings unchanged — the binding wall.
+    // Rounds: interim #608 AC1 raise (40/56/72, provisional —
+    // censoring evidence: median rounds_run == cap in soak
+    // data; sunset when bucket derivation + soak land);
+    // token ceilings and call caps unchanged — tokens stay
+    // the binding runaway wall.
     let small = LoopBudgets::tiered(10);
     assert_eq!(
         (
@@ -1926,9 +2251,9 @@ fn tier_budgets_by_changed_file_count() {
             small.max_tool_bytes,
             small.max_tokens
         ),
-        (20, 80, 2 * 1024 * 1024, 500_000)
+        (40, 80, 2 * 1024 * 1024, 500_000)
     );
-    assert_eq!(LoopBudgets::tiered(0).max_rounds, 20);
+    assert_eq!(LoopBudgets::tiered(0).max_rounds, 40);
     let medium = LoopBudgets::tiered(50);
     assert_eq!(
         (
@@ -1937,9 +2262,9 @@ fn tier_budgets_by_changed_file_count() {
             medium.max_tool_bytes,
             medium.max_tokens
         ),
-        (32, 100, 3 * 1024 * 1024, 1_000_000)
+        (56, 100, 3 * 1024 * 1024, 1_000_000)
     );
-    assert_eq!(LoopBudgets::tiered(11).max_rounds, 32);
+    assert_eq!(LoopBudgets::tiered(11).max_rounds, 56);
     let large = LoopBudgets::tiered(51);
     assert_eq!(
         (
@@ -1948,7 +2273,7 @@ fn tier_budgets_by_changed_file_count() {
             large.max_tool_bytes,
             large.max_tokens
         ),
-        (40, 140, 4 * 1024 * 1024, 2_000_000)
+        (72, 140, 4 * 1024 * 1024, 2_000_000)
     );
 }
 
@@ -2552,9 +2877,9 @@ fn default_budget_constants_match_spec() {
     // #555: the pre-tier constants (12/40/1MiB) are superseded
     // by the tier table; the default budgets are the small tier.
     use caduceus::review::engine::r#loop::{TIER_LARGE, TIER_MEDIUM, TIER_SMALL};
-    assert_eq!(TIER_SMALL, (20, 80, 2 * 1024 * 1024, 500_000));
-    assert_eq!(TIER_MEDIUM, (32, 100, 3 * 1024 * 1024, 1_000_000));
-    assert_eq!(TIER_LARGE, (40, 140, 4 * 1024 * 1024, 2_000_000));
+    assert_eq!(TIER_SMALL, (40, 80, 2 * 1024 * 1024, 500_000));
+    assert_eq!(TIER_MEDIUM, (56, 100, 3 * 1024 * 1024, 1_000_000));
+    assert_eq!(TIER_LARGE, (72, 140, 4 * 1024 * 1024, 2_000_000));
     let default = caduceus::review::engine::r#loop::LoopBudgets::default();
     assert_eq!(
         (

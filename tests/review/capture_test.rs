@@ -1313,7 +1313,7 @@ fn span_read_wire_byte_shape_and_schema_version_4() {
         r#"{"failed":"secret_denied"}"#,
         r#"{"failed":"invalid_range"}"#,
         r#"{"failed":"blob_error"}"#,
-        r#""capture_schema_version":4"#,
+        r#""capture_schema_version":5"#,
     ] {
         assert!(bytes.contains(needle), "wire shape carries {needle}");
     }
@@ -1496,7 +1496,7 @@ fn v3_record_in_dir_self_heals_under_v4_writer() {
 /// string field, so no args/pattern/pair-key/result text can
 /// ride the stats surface.
 #[test]
-fn v4_loop_stats_serialise_counts_only_keys() {
+fn v5_loop_stats_serialise_counts_only_keys() {
     let row = CaptureLaneLoopStats::from_tap(
         "core/correctness",
         &caduceus::review::engine::finder::FinderLoopStats::default(),
@@ -1521,6 +1521,7 @@ fn v4_loop_stats_serialise_counts_only_keys() {
             "repeat_events_total",
             "repeat_pairs_distinct",
             "results_empty_or_error",
+            "results_truncated",
             "rounds_run",
             "searches_with_hits_distinct",
             "stall_nudge_fired",
@@ -2011,8 +2012,8 @@ fn o6_ok_capture_carries_lane_strata_and_echo_verbatim() {
     let bytes = serde_json::to_vec(&record).expect("serialise record");
     let text = String::from_utf8(bytes).expect("utf8 record");
     assert!(
-        text.contains("\"capture_schema_version\":4"),
-        "serialised schema integer is the #581 bump"
+        text.contains("\"capture_schema_version\":5"),
+        "serialised schema integer is the current bump"
     );
     assert!(
         text.contains("\"break_reason\":\"no_progress_strikes\""),
@@ -2214,7 +2215,7 @@ fn o6_partial_persists_and_future_dir_refuses() {
     let bytes = std::fs::read(&path).expect("read partial record");
     let text = String::from_utf8(bytes).expect("utf8 partial record");
     assert!(
-        text.contains("\"capture_schema_version\":4"),
+        text.contains("\"capture_schema_version\":5"),
         "persisted partial carries the bumped schema integer"
     );
 

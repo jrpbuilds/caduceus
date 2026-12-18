@@ -37,9 +37,10 @@ use crate::review::{
 /// non-Option `span_read` outcome on every row; v1 rows
 /// carry no such key, absent by version definition. v3
 /// adds the lane-strata fields (order 6); v4 adds the
-/// per-lane loop stats (#581). The combined diff lands as
-/// a single assignment at 4.
-pub const CAPTURE_SCHEMA_VERSION: u32 = 4;
+/// per-lane loop stats (#581); v5 adds the truncated-result
+/// count to each stats row (D6). The combined diff lands as
+/// a single assignment at 5.
+pub const CAPTURE_SCHEMA_VERSION: u32 = 5;
 /// Capture directory name under the daemon state dir.
 /// The store and the retention prune leg consume this
 /// const; the snapshot exclusion pins the same literal
@@ -163,6 +164,7 @@ pub struct CaptureLaneLoopStats {
     pub paths_read_distinct: u32,
     pub searches_with_hits_distinct: u32,
     pub results_empty_or_error: u32,
+    pub results_truncated: u32,
     pub token_nudge_50_fired: bool,
     pub token_nudge_80_fired: bool,
     pub final_pass_ran: bool,
@@ -211,6 +213,7 @@ impl CaptureLaneLoopStats {
             paths_read_distinct: stats.paths_read_distinct,
             searches_with_hits_distinct: stats.searches_with_hits_distinct,
             results_empty_or_error: stats.results_empty_or_error,
+            results_truncated: stats.results_truncated,
             token_nudge_50_fired: stats.token_nudge_50_fired,
             token_nudge_80_fired: stats.token_nudge_80_fired,
             final_pass_ran: stats.final_pass_ran,
