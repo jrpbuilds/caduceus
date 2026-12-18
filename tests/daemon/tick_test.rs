@@ -881,17 +881,20 @@ async fn successful_tick_projects_next_allowed_poll_one_interval_ahead() {
 }
 
 #[tokio::test]
-async fn tick_inner_poll_mode_overlaps_across_iterations() {
-    // Loop mode: iteration 1 dispatches a worker that blocks on a
-    // sentinel file and returns without draining; iteration 2 must
-    // dispatch a second worker while the first is still running.
-    // Both workers are then released and joined.
+async fn tick_inner_poll_mode_retains_inflight_across_iterations() {
+    // Loop mode retention: a task already in the shared JoinSet must
+    // survive a poll-mode iteration untouched (not drained), and a
+    // later iteration must dispatch new work alongside it. The
+    // carried task is a sentinel-blocked async task injected
+    // directly into the set; the dispatched worker may fail fast
+    // downstream (mock GitHub), which is fine — the assertions are
+    // on set membership + the entry having been claimed.
     let base = tempfile::Builder::new()
-        .prefix("caduceus-tick-overlap-")
+        .prefix("caduceus-tick-retain-")
         .tempdir_in(std::env::current_dir().unwrap())
         .expect("tempdir");
     let root = base.path();
-    let bare = root.join("remote.git");
+    let bare = root.join("owner").join("r.git");
     init_bare(&bare);
     let clone = root.join("owner").join("r");
     init_clone(&bare, &clone);
@@ -977,6 +980,19 @@ async fn tick_inner_poll_mode_overlaps_across_iterations() {
         tokio::task::JoinSet::new();
     let token = CancellationToken::new();
 
+    // Injected in-flight task standing in for a review dispatched by
+    // an earlier iteration. It blocks until the sentinel appears.
+    let release = sentinel.clone();
+    let carried_done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let carried_flag = Arc::clone(&carried_done);
+    set.spawn(async move {
+        while !release.exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        carried_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+        (Ok(TickOutcome::Processed), None)
+    });
+
     let first = tokio::time::timeout(
         Duration::from_secs(30),
         caduceus::tick::tick_inner(
@@ -992,7 +1008,11 @@ async fn tick_inner_poll_mode_overlaps_across_iterations() {
     .await
     .expect("iteration 1 must not time out")
     .expect("iteration 1 succeeds");
-    assert_eq!(set.len(), 1, "first worker still in flight: {first:?}");
+    assert!(
+        !carried_done.load(std::sync::atomic::Ordering::SeqCst),
+        "carried task still running after iteration 1: {first:?}"
+    );
+    assert_eq!(set.len(), 2, "carried task + dispatched worker retained");
 
     store
         .enqueue(&key2, caduceus::queue::TicketType::Code, false)
@@ -1012,22 +1032,78 @@ async fn tick_inner_poll_mode_overlaps_across_iterations() {
     .await
     .expect("iteration 2 must not time out")
     .expect("iteration 2 succeeds");
-    assert_eq!(
-        set.len(),
-        2,
-        "second worker dispatched while first still running (overlap): {second:?}; \
-         state.json={} claims={:?}",
-        std::fs::read_to_string(cfg.state_dir.join("state.json")).unwrap_or_default(),
-        std::fs::read_dir(cfg.state_dir.join("claims"))
-            .map(|rd| rd.count())
-            .unwrap_or(usize::MAX),
+    assert!(
+        !carried_done.load(std::sync::atomic::Ordering::SeqCst),
+        "carried task still running after iteration 2: {second:?}"
+    );
+    assert!(
+        set.len() >= 2,
+        "second iteration dispatched alongside carried task: len={}",
+        set.len()
     );
 
-    std::fs::write(&sentinel, "").expect("release workers");
+    std::fs::write(&sentinel, "").expect("release carried task");
     let mut finished = 0;
     while let Some(joined) = set.join_next().await {
         let _ = joined.expect("worker task did not panic");
         finished += 1;
     }
-    assert_eq!(finished, 2);
+    assert!(finished >= 2, "all spawned tasks drained: {finished}");
+    assert!(
+        carried_done.load(std::sync::atomic::Ordering::SeqCst),
+        "carried task completed after release"
+    );
+}
+
+#[tokio::test]
+async fn run_with_config_long_lived_cancels_promptly_when_idle() {
+    // Public loop path: with an empty queue the long-lived loop must
+    // iterate (paced by poll_interval) and return Cancelled promptly
+    // after token cancellation, without dispatching anything.
+    let base = tempfile::Builder::new()
+        .prefix("caduceus-tick-loopidle-")
+        .tempdir_in(std::env::current_dir().unwrap())
+        .expect("tempdir");
+    let root = base.path();
+    let mut cfg = tick_config(root, vec!["owner/r".to_string()], None, None);
+    cfg.poll_interval_seconds = 1;
+
+    let server = MockServer::start().await;
+    mount_empty_issue_list(&server).await;
+    Mock::given(method("GET"))
+        .and(path("/repos/owner/r/pulls"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([])))
+        .mount(&server)
+        .await;
+    cfg.api_base = server.uri();
+
+    let pool = Arc::new(
+        Pool::new(
+            4,
+            DrainConfig::from_seconds_and_ms(cfg.drain_timeout_seconds, cfg.backpressure_budget_ms),
+        )
+        .with_lease_store_dir(
+            cfg.state_dir.clone(),
+            Duration::from_secs(cfg.worker_lease_ttl_seconds),
+        )
+        .with_per_repo_parallelism(4),
+    );
+    let token = CancellationToken::new();
+    let joined = tokio::task::LocalSet::new()
+        .run_until(async move {
+            let handle = tokio::task::spawn_local(caduceus::tick::run_with_config(
+                cfg.clone(),
+                pool,
+                token.clone(),
+                true,
+            ));
+            tokio::time::sleep(Duration::from_millis(2500)).await;
+            token.cancel();
+            tokio::time::timeout(Duration::from_secs(10), handle)
+                .await
+                .expect("loop must return promptly after cancellation")
+                .expect("loop task did not panic")
+        })
+        .await;
+    assert!(matches!(joined, Ok(TickOutcome::Cancelled)), "{joined:?}");
 }

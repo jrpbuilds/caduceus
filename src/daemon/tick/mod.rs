@@ -260,7 +260,6 @@ pub async fn run_with_config(
     let mut set: JoinSet<(CaduceusResult<TickOutcome>, Option<u16>)> = JoinSet::new();
     let mut first = true;
     let result: CaduceusResult<TickOutcome> = loop {
-        let started = tokio::time::Instant::now();
         let outcome = tick_inner(
             cfg.clone(),
             services.clone(),
@@ -278,10 +277,15 @@ pub async fn run_with_config(
             Ok(_) => {}
             Err(err) => break Err(err),
         }
+        // Pace from iteration completion, not start: the cadence
+        // gate keys off `last_tick_finished`, so a start-relative
+        // sleep would land the next precheck inside the window and
+        // skip every other iteration. Cancellation-aware so
+        // shutdown is not delayed by a full poll interval.
         let pace = std::time::Duration::from_secs(cfg.poll_interval_seconds.max(1));
-        let elapsed = started.elapsed();
-        if elapsed < pace {
-            tokio::time::sleep(pace - elapsed).await;
+        tokio::select! {
+            _ = tokio::time::sleep(pace) => {}
+            _ = cancellation.cancelled() => break Ok(TickOutcome::Cancelled),
         }
     };
     // Final drain on shutdown: bounded wait for in-flight tasks.
@@ -302,11 +306,46 @@ pub async fn run_with_config(
         }
     })
     .await;
-    if drained.is_err() {
+    let abandoned = if drained.is_err() { set.len() } else { 0 };
+    if abandoned > 0 {
         tracing::warn!(
-            remaining = set.len(),
+            remaining = abandoned,
             "final drain timed out; abandoning in-flight tasks"
         );
+    }
+    if http_status.is_some() || last_error.is_some() {
+        // Persist shutdown-folded slots like a tick finish would, so
+        // failures folded during the final drain stay visible in
+        // `caduceus status` instead of only in the log.
+        let persisted: CaduceusResult<()> = (|| {
+            let state_dir = cfg.state_dir.clone();
+            let use_sqlite = cfg.state_backend == "sqlite";
+            let meta = LeaderToken::with_lock(&state_dir, || {
+                if use_sqlite {
+                    MetaStore::open_sqlite(&state_dir)
+                } else {
+                    MetaStore::open(&state_dir)
+                }
+            })?;
+            let gate = if use_sqlite {
+                CadenceGate::open_with_store(MetaStore::open_sqlite(&state_dir)?)
+            } else {
+                LeaderToken::with_lock(&state_dir, || CadenceGate::open(&state_dir))?
+            };
+            let outcome = result.as_ref().map(|o| *o).unwrap_or(TickOutcome::Failed);
+            finish_tick_outcome(
+                &gate,
+                &meta,
+                services.clock.now(),
+                outcome,
+                http_status,
+                cfg.poll_interval_seconds,
+                last_error.as_ref(),
+            )
+        })();
+        if let Err(err) = persisted {
+            tracing::warn!(error = %err, "final drain outcome persistence failed");
+        }
     }
     if let Some(err) = &last_error {
         tracing::warn!(error = %err, "final drain folded a task error");
@@ -315,6 +354,11 @@ pub async fn run_with_config(
     // Drop also flushes; an explicit call surfaces I/O errors.
     if let Err(err) = client.cache().flush() {
         tracing::warn!(error = %err, "http cache flush failed");
+    }
+    if abandoned > 0 && result.is_ok() {
+        return Err(CaduceusError::Other(format!(
+            "final drain timed out; {abandoned} task(s) abandoned (claims reaped on a later tick)"
+        )));
     }
     result
 }
