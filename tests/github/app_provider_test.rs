@@ -27,7 +27,7 @@ fn test_private_key_pem() -> &'static str {
     KEY.get_or_init(|| {
         use rsa::pkcs8::{EncodePrivateKey, LineEnding};
         let mut rng = getrandom::SysRng;
-        rsa::RsaPrivateKey::new(&mut rng, 2048)
+        rsa::PrivateKey::new(&mut rng, 2048)
             .expect("test key generates")
             .to_pkcs8_pem(LineEnding::LF)
             .expect("test key encodes as PEM")
