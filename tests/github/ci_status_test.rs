@@ -153,12 +153,44 @@ fn action_required_is_pending() {
 
 #[test]
 fn unrecognized_conclusion_does_not_admit() {
+    // Fail-closed sentinel: ambiguous wire data is Unknown, not
+    // the genuinely-running Pending (which admits).
     assert_eq!(
         rollup(
             &empty_status(),
             &checks(vec![run("completed", Some("weird"))], Some(1))
         ),
-        CiRollup::Pending
+        CiRollup::Unknown
+    );
+}
+
+#[test]
+fn unrecognized_combined_state_is_unknown() {
+    assert_eq!(
+        rollup(&status("weird", 1), &checks(vec![], Some(0))),
+        CiRollup::Unknown
+    );
+}
+
+#[test]
+fn envelope_claiming_unseen_checks_is_unknown() {
+    // total_count > 0 with an empty check_runs array: the payload
+    // cannot be interpreted, so admission defers fail-closed
+    // instead of looking merely pending.
+    assert_eq!(
+        rollup(&empty_status(), &checks(vec![], Some(3))),
+        CiRollup::Unknown
+    );
+}
+
+#[test]
+fn unknown_does_not_mask_known_failure() {
+    assert_eq!(
+        rollup(
+            &status("failure", 1),
+            &checks(vec![run("completed", Some("weird"))], Some(1))
+        ),
+        CiRollup::Failure
     );
 }
 

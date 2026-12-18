@@ -73,9 +73,6 @@ pub const SKIPPED_DRAFT_EVENT: &str = "review_skipped_draft";
 /// Skip event: the exact head SHA is already active in the
 /// review queue or was already reviewed.
 pub const SKIPPED_ALREADY_COMPLETE_EVENT: &str = "review_skipped_already_complete";
-/// Skip event: CI checks for this head SHA are still
-/// pending (or awaiting maintainer approval). Re-evaluated next poll.
-pub const SKIPPED_CI_PENDING_EVENT: &str = "review_skipped_ci_pending";
 /// Skip event: CI for this head SHA failed; the SHA is
 /// recorded durably so later polls take the already-complete path.
 pub const SKIPPED_CI_FAILED_EVENT: &str = "review_skipped_ci_failed";
@@ -131,19 +128,6 @@ fn emit_skipped_already_complete(repo: &str, pr: u64, head_sha: &str) {
         pr = pr,
         head_sha = head_sha,
         "PR skipped: head SHA already queued or reviewed"
-    );
-}
-
-/// Emit `review_skipped_ci_pending`. Per-PR skip noise; the tick's
-/// discovery stats line is the INFO aggregate.
-fn emit_skipped_ci_pending(repo: &str, pr: u64, head_sha: &str) {
-    debug!(
-        target: "caduceus",
-        event = SKIPPED_CI_PENDING_EVENT,
-        repo = repo,
-        pr = pr,
-        head_sha = head_sha,
-        "PR skipped: CI checks pending"
     );
 }
 
@@ -236,7 +220,6 @@ pub struct ReviewDiscoveryStats {
     pub skipped_draft: u32,
     pub skipped_fork: u32,
     pub skipped_already_complete: u32,
-    pub skipped_ci_pending: u32,
     pub skipped_ci_failed: u32,
     pub ci_lookup_failed: u32,
     pub ineligible: u32,
@@ -1012,6 +995,17 @@ enum CiGateOutcome {
 /// Run the CI gate for one eligible head. Shared by
 /// `Admit` and `AdmitFork` so the two arms cannot drift. Returns
 /// `Err` only for step-level failures (rate limit, 401/403).
+///
+/// Semantics with `require_ci_pass`: the gate holds back only
+/// heads whose CI is already known-red (durable rejection).
+/// Genuinely pending CI admits immediately — waiting for a green
+/// observation loses fast-merged PRs entirely (the ready+green
+/// window can be narrower than one poll), and a review of a
+/// head whose CI later fails still publishes useful findings
+/// (`cancel_if_merged` suppression is unaffected). Ambiguous
+/// rollups (`CiRollup::Unknown`: unrecognized states/conclusions,
+/// envelopes claiming unseen checks) stay fail-closed — defer
+/// admission and re-evaluate next poll, like a Retryable lookup.
 #[allow(clippy::too_many_arguments)]
 async fn apply_ci_gate(
     client: &Client,
@@ -1028,10 +1022,16 @@ async fn apply_ci_gate(
         return Ok(CiGateOutcome::Admit);
     }
     match fetch_ci_rollup(client, owner, name, head_sha).await {
-        Ok(CiRollup::Absent | CiRollup::Success) => Ok(CiGateOutcome::Admit),
-        Ok(CiRollup::Pending) => {
-            emit_skipped_ci_pending(repo, pr_number, head_sha);
-            stats.skipped_ci_pending += 1;
+        Ok(CiRollup::Absent | CiRollup::Success | CiRollup::Pending) => Ok(CiGateOutcome::Admit),
+        Ok(CiRollup::Unknown) => {
+            warn!(
+                target: "caduceus",
+                repo = repo,
+                pr = pr_number,
+                head_sha = head_sha,
+                "review discovery: CI rollup unknown; skipping target (next poll retries)"
+            );
+            stats.ci_lookup_failed += 1;
             Ok(CiGateOutcome::Skipped)
         }
         Ok(CiRollup::Failure) => {
@@ -1163,12 +1163,6 @@ pub fn emit_skipped_draft_for_tests(repo: &str, pr: u64, head_sha: &str) {
 /// tests.
 pub fn emit_skipped_already_complete_for_tests(repo: &str, pr: u64, head_sha: &str) {
     emit_skipped_already_complete(repo, pr, head_sha)
-}
-
-/// Public test seam: the structured `review_skipped_ci_pending`
-/// emitter, for event-capture tests.
-pub fn emit_skipped_ci_pending_for_tests(repo: &str, pr: u64, head_sha: &str) {
-    emit_skipped_ci_pending(repo, pr, head_sha)
 }
 
 /// Public test seam: the structured `review_skipped_ci_failed`

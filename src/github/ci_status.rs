@@ -4,7 +4,7 @@
 //! The combined-status endpoint is legacy statuses only; GitHub
 //! Actions reports check runs. The gate therefore reads both against
 //! the watched **base** repo and rolls them up with precedence
-//! failure > pending > success > absent.
+//! failure > unknown > pending > success > absent.
 //!
 //! Pure [`rollup`] takes already-decoded payloads so the truth table
 //! can be unit-tested without HTTP. [`fetch_ci_rollup`] owns the
@@ -27,14 +27,20 @@ pub const CHECK_RUNS_PER_PAGE: u32 = 100;
 pub enum CiRollup {
     /// No statuses and no check runs reported.
     Absent,
-    /// Something is still running, waiting, or needs maintainer
-    /// approval (`action_required`). Re-evaluate next poll.
+    /// Something is genuinely still running, waiting, or needs
+    /// maintainer approval (`action_required`).
     Pending,
     /// All reported contexts finished successfully (or
     /// `neutral`/`skipped`).
     Success,
     /// At least one context failed.
     Failure,
+    /// The payload could not be interpreted (unrecognized
+    /// state/conclusion, or an envelope claiming checks that were
+    /// not seen). Fail-closed: admission defers and the next poll
+    /// re-evaluates. Distinct from `Pending` — genuine running
+    /// checks admit, ambiguous reads do not.
+    Unknown,
 }
 
 /// Combined-status wire payload (`GET …/commits/{ref}/status`).
@@ -71,8 +77,9 @@ pub fn is_safe_commit_sha(sha: &str) -> bool {
 ///
 /// Callers that decode from the wire must reject unrecognized
 /// conclusions before invoking this (see [`fetch_ci_rollup`]).
-/// Unrecognized inputs are treated as Pending so a mis-wired caller
-/// still does not admit.
+/// Unrecognized inputs are treated as [`CiRollup::Unknown`] so a
+/// mis-wired caller still does not admit, while genuinely
+/// running checks stay [`CiRollup::Pending`].
 pub fn rollup(combined: &CombinedStatus, checks: &CheckRunsPage) -> CiRollup {
     let status_count = combined.total_count.unwrap_or(0);
     let status_state = combined.state.as_deref().unwrap_or("");
@@ -80,6 +87,7 @@ pub fn rollup(combined: &CombinedStatus, checks: &CheckRunsPage) -> CiRollup {
 
     let mut failure = false;
     let mut pending = false;
+    let mut unknown = false;
     let mut successish = false;
 
     if status_count > 0 {
@@ -88,7 +96,7 @@ pub fn rollup(combined: &CombinedStatus, checks: &CheckRunsPage) -> CiRollup {
             "pending" => pending = true,
             "success" => successish = true,
             // Unrecognized → do not admit.
-            _ => pending = true,
+            _ => unknown = true,
         }
     }
 
@@ -100,16 +108,19 @@ pub fn rollup(combined: &CombinedStatus, checks: &CheckRunsPage) -> CiRollup {
             // Fail-closed default for the pure function; the fetch
             // layer surfaces unrecognized as Retryable and never
             // reaches rollup with them.
-            CheckVerdict::Unrecognized => pending = true,
+            CheckVerdict::Unrecognized => unknown = true,
         }
     }
     if checks.check_runs.is_empty() && check_count > 0 {
         // Envelope claims checks we did not see — do not admit.
-        pending = true;
+        unknown = true;
     }
 
     if failure {
         return CiRollup::Failure;
+    }
+    if unknown {
+        return CiRollup::Unknown;
     }
     if pending {
         return CiRollup::Pending;
@@ -122,7 +133,7 @@ pub fn rollup(combined: &CombinedStatus, checks: &CheckRunsPage) -> CiRollup {
     }
     // Defensive: every non-empty input path sets a flag above.
     // Never admit from this arm.
-    CiRollup::Pending
+    CiRollup::Unknown
 }
 
 /// Single check-run classifier shared by the pure rollup and the
