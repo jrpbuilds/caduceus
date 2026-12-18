@@ -2,8 +2,8 @@
 //! manifest, and added-line parsing.
 
 use caduceus::review::engine::prep::{
-    classify_path_skip, is_secret_path, parse_added_lines, ChangedFile, PrepBundle, SkipReason,
-    SkippedFile,
+    classify_path_skip, count_deleted_lines, is_secret_path, parse_added_lines, ChangedFile,
+    PrepBundle, SkipReason, SkippedFile,
 };
 use caduceus::review::{RepositoryId, ReviewTarget};
 #[path = "../fixtures/mod.rs"]
@@ -99,6 +99,84 @@ fn added_lines_handle_multiple_hunks_and_empty_additions() {
     assert_eq!(added[0].text, "");
     assert_eq!(added[1].line, 43);
     assert_eq!(added[1].text, "tail");
+}
+
+#[test]
+fn deleted_lines_count_hunk_deletions_only() {
+    let diff = "\
+diff --git a/src/main.rs b/src/main.rs
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -1,3 +1,5 @@ fn main() {
+ context one
+-removed line
++added first
+ context two
++added second
+\\ No newline at end of file
+";
+    assert_eq!(count_deleted_lines(diff), 1);
+    assert_eq!(parse_added_lines(diff).len(), 2);
+}
+
+#[test]
+fn deleted_lines_count_multiple_hunks_and_no_hunk_diffs() {
+    let diff = "\
+@@ -10,2 +10,3 @@
+ keep
++
+-old one
+@@ -40,3 +42,2 @@
+-old two
+-old three
+ keep2
+";
+    assert_eq!(count_deleted_lines(diff), 3);
+    // Headers-only (mode-only) and empty diffs carry no hunks.
+    assert_eq!(count_deleted_lines("--- a/x\n+++ b/x\n"), 0);
+    assert_eq!(count_deleted_lines(""), 0);
+}
+
+#[test]
+fn reviewable_churn_sums_added_and_deleted_included_lines() {
+    let diff = "\
+@@ -1,2 +1,3 @@
+ keep
+-old
++new one
++new two
+";
+    let bundle = PrepBundle {
+        schema_version: 1,
+        target: target(),
+        pr_title: String::new(),
+        pr_body: String::new(),
+        discussion: String::new(),
+        changed_files: vec![
+            ChangedFile {
+                path: "src/main.rs".to_string(),
+                orig_path: None,
+                status: 'M',
+                diff: diff.to_string(),
+                added_lines: parse_added_lines(diff),
+            },
+            ChangedFile {
+                // Deleted file: name-only in prep, contributes no churn.
+                path: "src/gone.rs".to_string(),
+                orig_path: None,
+                status: 'D',
+                diff: String::new(),
+                added_lines: vec![],
+            },
+        ],
+        skipped_files: vec![SkippedFile {
+            path: "Cargo.lock".to_string(),
+            reason: SkipReason::Lockfile,
+            bytes: 10_000,
+        }],
+        prior_findings: vec![],
+    };
+    assert_eq!(bundle.reviewable_churn(), 3);
 }
 
 fn run_command(cmd: &mut std::process::Command) {

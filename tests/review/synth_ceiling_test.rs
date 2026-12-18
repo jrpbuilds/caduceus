@@ -2092,3 +2092,31 @@ fn coverage_report_partial_precedence() {
     assert_eq!(clean.partial_reason, None);
     assert_eq!(clean.not_examined, 0);
 }
+
+#[tokio::test]
+async fn bucket_token_wall_keeps_gate_reachable_above_old_small_cap() {
+    // Bucket derivation: the B0 token wall (1.3M) is read by
+    // the pre-gate launch check via budgets.max_tokens.
+    // Finder spend of 900k sits above the superseded SMALL
+    // tier wall (500k) and below the B0 bucket wall, so the
+    // gate must still enter and the verifier must launch.
+    let root = tempdir("synth-bucket-gate-reachable");
+    let h = harness(&root).await;
+    let prep = prep_for(&h).await;
+    let client = StageClient::with_verifier(
+        vec![usage_response(FINDING_JSON, "fake-model", 900_000)],
+        vec![verifier_confirmed()],
+        vec![],
+    );
+    let budgets = LoopBudgets::tiered(2, 100);
+    assert_eq!(budgets.max_tokens, 1_300_000);
+    let (result, _capture) = run_engine(&client, &prep, &h.tools, &inputs(&h.cfg, budgets))
+        .await
+        .expect("run publishes");
+    assert!(result.meta.gate_ran, "gate entered under the bucket wall");
+    assert_eq!(
+        *client.verifier_calls.lock().expect("lock"),
+        1,
+        "verifier launched under the bucket wall"
+    );
+}

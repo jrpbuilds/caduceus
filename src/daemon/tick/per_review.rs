@@ -841,6 +841,24 @@ impl Drop for CapabilityFlushGuard {
     }
 }
 
+/// Loop budgets for one review run: bucket derivation from
+/// the prep bundle's reviewable file count and churn, with
+/// the worker-timeout deadline. Single construction seam so
+/// the (files, churn) argument order is pinned by test
+/// (`loop_budgets_for_prep_uses_churn_not_only_file_count`).
+pub fn loop_budgets_for_prep(
+    prep: &crate::review::engine::prep::PrepBundle,
+    deadline: std::time::Instant,
+) -> crate::review::engine::r#loop::LoopBudgets {
+    crate::review::engine::r#loop::LoopBudgets {
+        deadline: Some(deadline),
+        ..crate::review::engine::r#loop::LoopBudgets::tiered(
+            prep.changed_files.len(),
+            prep.reviewable_churn(),
+        )
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_review_claim_in_process(
     cfg: Config,
@@ -855,7 +873,6 @@ async fn run_review_claim_in_process(
 ) -> CaduceusResult<TickOutcome> {
     use crate::daemon::orchestration::FailureClass;
     use crate::review::engine::prep::{build_prep, prior_findings_from, PrepInputs};
-    use crate::review::engine::r#loop::LoopBudgets;
     use crate::review::engine::tools::RepoTools;
     use crate::review::engine::{run_engine, EngineInputs};
 
@@ -1154,13 +1171,11 @@ async fn run_review_claim_in_process(
             verifier_model,
             cancel: Some(run_cancel),
             use_tools: true,
-            budgets: LoopBudgets {
-                deadline: Some(
-                    std::time::Instant::now()
-                        + std::time::Duration::from_secs(cfg.worker_timeout_seconds),
-                ),
-                ..LoopBudgets::tiered(prep.changed_files.len())
-            },
+            budgets: loop_budgets_for_prep(
+                &prep,
+                std::time::Instant::now()
+                    + std::time::Duration::from_secs(cfg.worker_timeout_seconds),
+            ),
             started_at: Some(started_at),
             // Stamped by the engine at completion (spec M6);
             // sampling here would pre-date the run itself.

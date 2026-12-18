@@ -143,6 +143,18 @@ impl PrepBundle {
         }
         out.trim_end().to_string()
     }
+
+    /// Reviewable churn for bucket derivation: added plus
+    /// deleted lines across included files' hunks. Skipped
+    /// files contribute nothing (they hold no diff here);
+    /// deleted and mode-only files are name-only in prep and
+    /// contribute 0.
+    pub fn reviewable_churn(&self) -> usize {
+        self.changed_files
+            .iter()
+            .map(|file| file.added_lines.len() + count_deleted_lines(&file.diff))
+            .sum()
+    }
 }
 
 /// Path text safe for the text summary/sticky: control
@@ -320,6 +332,29 @@ pub fn parse_added_lines(diff: &str) -> Vec<AddedLine> {
         }
     }
     added
+}
+
+/// Count deleted lines inside hunks of a unified diff (the
+/// removal counterpart of [`parse_added_lines`]). Only hunk
+/// bodies count: `---` file headers precede the first `@@`
+/// and never count, so headers-only (mode-only) diffs yield 0.
+pub fn count_deleted_lines(diff: &str) -> usize {
+    let mut deleted = 0;
+    let mut in_hunk = false;
+    for line in diff.lines() {
+        if line.starts_with("diff --git ") {
+            in_hunk = false;
+            continue;
+        }
+        if line.starts_with("@@ ") {
+            in_hunk = true;
+            continue;
+        }
+        if in_hunk && line.starts_with('-') {
+            deleted += 1;
+        }
+    }
+    deleted
 }
 
 /// Build the prep bundle for `target` from the mirror. PR text is

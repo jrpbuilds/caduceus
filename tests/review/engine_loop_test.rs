@@ -2236,44 +2236,66 @@ async fn final_retry_cancellation_between_attempts_propagates() {
 }
 
 #[test]
-fn tier_budgets_by_changed_file_count() {
-    // #555/CAD-66: tier boundaries by honest diff file count.
-    // Rounds: interim #608 AC1 raise (40/56/72, provisional —
-    // censoring evidence: median rounds_run == cap in soak
-    // data; sunset when bucket derivation + soak land);
-    // token ceilings and call caps unchanged — tokens stay
-    // the binding runaway wall.
-    let small = LoopBudgets::tiered(10);
+fn bucket_budgets_by_files_and_churn() {
+    // Bucket derivation (supersedes #555 file-count tiers):
+    // edges F<=5/C<=250, F<=15/C<=1500, F<=60/C<=6000, else
+    // B3; a review takes the smallest bucket whose both
+    // bounds hold. Rounds 40/56/72/96 and token walls
+    // 1.3M/1.8M/2.6M/3.4M land together (rounds x rate +
+    // final-pass allowance: measured p95 31.1k tok/round
+    // for B0/B1, 35k planning rate for B2/B3 pending
+    // large-PR captures; v4 captures 27 runs/81 lanes,
+    // KM t95=30 — derivation report 2026-12-18). Edges
+    // are percentile-anchored, NOT calibratable from
+    // dogfood captures (no F/C logged there); admission
+    // F/C logging settles them.
+    let b0 = LoopBudgets::tiered(5, 250);
     assert_eq!(
         (
-            small.max_rounds,
-            small.max_calls,
-            small.max_tool_bytes,
-            small.max_tokens
+            b0.max_rounds,
+            b0.max_calls,
+            b0.max_tool_bytes,
+            b0.max_tokens
         ),
-        (40, 80, 2 * 1024 * 1024, 500_000)
+        (40, 160, 2 * 1024 * 1024, 1_300_000)
     );
-    assert_eq!(LoopBudgets::tiered(0).max_rounds, 40);
-    let medium = LoopBudgets::tiered(50);
+    assert_eq!(LoopBudgets::tiered(0, 0).max_rounds, 40);
+    // Either bound exceeded promotes to the next bucket.
+    assert_eq!(LoopBudgets::tiered(6, 250).max_rounds, 56);
+    assert_eq!(LoopBudgets::tiered(5, 251).max_rounds, 56);
+    let b1 = LoopBudgets::tiered(15, 1500);
     assert_eq!(
         (
-            medium.max_rounds,
-            medium.max_calls,
-            medium.max_tool_bytes,
-            medium.max_tokens
+            b1.max_rounds,
+            b1.max_calls,
+            b1.max_tool_bytes,
+            b1.max_tokens
         ),
-        (56, 100, 3 * 1024 * 1024, 1_000_000)
+        (56, 224, 3 * 1024 * 1024, 1_800_000)
     );
-    assert_eq!(LoopBudgets::tiered(11).max_rounds, 56);
-    let large = LoopBudgets::tiered(51);
+    assert_eq!(LoopBudgets::tiered(16, 1500).max_rounds, 72);
+    assert_eq!(LoopBudgets::tiered(15, 1501).max_rounds, 72);
+    let b2 = LoopBudgets::tiered(60, 6000);
     assert_eq!(
         (
-            large.max_rounds,
-            large.max_calls,
-            large.max_tool_bytes,
-            large.max_tokens
+            b2.max_rounds,
+            b2.max_calls,
+            b2.max_tool_bytes,
+            b2.max_tokens
         ),
-        (72, 140, 4 * 1024 * 1024, 2_000_000)
+        (72, 288, 4 * 1024 * 1024, 2_600_000)
+    );
+    assert_eq!(LoopBudgets::tiered(61, 6000).max_rounds, 96);
+    assert_eq!(LoopBudgets::tiered(60, 6001).max_rounds, 96);
+    let b3 = LoopBudgets::tiered(500, 50_000);
+    assert_eq!(
+        (
+            b3.max_rounds,
+            b3.max_calls,
+            b3.max_tool_bytes,
+            b3.max_tokens
+        ),
+        (96, 384, 4 * 1024 * 1024, 3_400_000)
     );
 }
 
@@ -2874,12 +2896,13 @@ async fn pre_cancelled_token_aborts() {
 
 #[test]
 fn default_budget_constants_match_spec() {
-    // #555: the pre-tier constants (12/40/1MiB) are superseded
-    // by the tier table; the default budgets are the small tier.
-    use caduceus::review::engine::r#loop::{TIER_LARGE, TIER_MEDIUM, TIER_SMALL};
-    assert_eq!(TIER_SMALL, (40, 80, 2 * 1024 * 1024, 500_000));
-    assert_eq!(TIER_MEDIUM, (56, 100, 3 * 1024 * 1024, 1_000_000));
-    assert_eq!(TIER_LARGE, (72, 140, 4 * 1024 * 1024, 2_000_000));
+    // Bucket derivation supersedes the #555 tier table; the
+    // default budgets are the B0 micro bucket.
+    use caduceus::review::engine::r#loop::{BUCKET_B0, BUCKET_B1, BUCKET_B2, BUCKET_B3};
+    assert_eq!(BUCKET_B0, (40, 160, 2 * 1024 * 1024, 1_300_000));
+    assert_eq!(BUCKET_B1, (56, 224, 3 * 1024 * 1024, 1_800_000));
+    assert_eq!(BUCKET_B2, (72, 288, 4 * 1024 * 1024, 2_600_000));
+    assert_eq!(BUCKET_B3, (96, 384, 4 * 1024 * 1024, 3_400_000));
     let default = caduceus::review::engine::r#loop::LoopBudgets::default();
     assert_eq!(
         (
@@ -2888,7 +2911,7 @@ fn default_budget_constants_match_spec() {
             default.max_tool_bytes,
             default.max_tokens
         ),
-        TIER_SMALL
+        BUCKET_B0
     );
 }
 
