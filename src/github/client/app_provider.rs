@@ -33,7 +33,9 @@ use crate::infra::error::{register_secret_value, CaduceusError, CaduceusResult};
 use crate::review::RepositoryId;
 
 use super::auth::{AccessibleReposFuture, AuthProvider};
-use super::http_helpers::{CONNECT_TIMEOUT_SECONDS, GITHUB_API_VERSION_VALUE, USER_AGENT_PREFIX};
+use super::http_helpers::{
+    same_origin, CONNECT_TIMEOUT_SECONDS, GITHUB_API_VERSION_VALUE, USER_AGENT_PREFIX,
+};
 
 /// Re-mint when the cached token expires within this window.
 const EXPIRY_MARGIN_SECONDS: i64 = 300;
@@ -43,11 +45,11 @@ const JWT_IAT_BACKDATE_SECONDS: i64 = 60;
 const JWT_LIFETIME_SECONDS: i64 = 540;
 /// Overall timeout for provider-internal HTTP calls.
 const PROVIDER_HTTP_TIMEOUT_SECONDS: u64 = 30;
-/// Page cap for App-native discovery listings (mirrors the poll
-/// layer's per-endpoint cap: error rather than silently truncate).
-const DISCOVERY_MAX_PAGES: usize = 20;
 /// Rows per page on the discovery listings (GitHub's documented
-/// maximum page size).
+/// maximum page size). The page budget itself is the caller's
+/// configured `discovery_max_pages`, threaded through
+/// [`AuthProvider::accessible_repos`] — the same budget the
+/// legacy `/user/repos` discovery honors.
 const DISCOVERY_PER_PAGE: u32 = 100;
 /// Username git presents for App installation tokens.
 const APP_GIT_USERNAME: &str = "x-access-token";
@@ -322,28 +324,31 @@ impl GitHubAppProvider {
     /// Uses the JWT-scoped listing endpoints; `/user/repos` is a
     /// user-scoped endpoint that rejects App credentials, so it
     /// can never answer discovery under App auth.
-    async fn list_accessible_repos(&self) -> CaduceusResult<Option<Vec<String>>> {
+    async fn list_accessible_repos(&self, max_pages: usize) -> CaduceusResult<Option<Vec<String>>> {
         let installation_ids = match self.pinned_installation {
             Some(id) => vec![id],
-            None => self.list_installation_ids().await?,
+            None => self.list_installation_ids(max_pages).await?,
         };
         let mut full_names = Vec::new();
         for installation_id in installation_ids {
-            full_names.extend(self.list_installation_repositories(installation_id).await?);
+            full_names.extend(
+                self.list_installation_repositories(installation_id, max_pages)
+                    .await?,
+            );
         }
         Ok(Some(full_names))
     }
 
     /// Every installation id this App is installed on, via
     /// `GET /app/installations` under a fresh JWT (paginated).
-    async fn list_installation_ids(&self) -> CaduceusResult<Vec<u64>> {
+    async fn list_installation_ids(&self, max_pages: usize) -> CaduceusResult<Vec<u64>> {
         let mut next = Some(self.discovery_url("/app/installations")?);
         let mut ids = Vec::new();
         let mut pages = 0usize;
         while let Some(url) = next.take() {
-            if pages >= DISCOVERY_MAX_PAGES {
+            if pages >= max_pages {
                 return Err(CaduceusError::Other(format!(
-                    "github app installations listing exceeded {DISCOVERY_MAX_PAGES} pages"
+                    "github app installations listing exceeded {max_pages} pages"
                 )));
             }
             pages += 1;
@@ -377,16 +382,17 @@ impl GitHubAppProvider {
     async fn list_installation_repositories(
         &self,
         installation_id: u64,
+        max_pages: usize,
     ) -> CaduceusResult<Vec<String>> {
         let start = format!("/app/installations/{installation_id}/repositories");
         let mut next = Some(self.discovery_url(&start)?);
         let mut full_names = Vec::new();
         let mut pages = 0usize;
         while let Some(url) = next.take() {
-            if pages >= DISCOVERY_MAX_PAGES {
+            if pages >= max_pages {
                 return Err(CaduceusError::Other(format!(
                     "github app repositories listing for installation {installation_id} \
-                     exceeded {DISCOVERY_MAX_PAGES} pages"
+                     exceeded {max_pages} pages"
                 )));
             }
             pages += 1;
@@ -473,6 +479,23 @@ impl GitHubAppProvider {
                 url.path()
             )));
         }
+        // The next-page URL is server-supplied: never carry the
+        // App JWT off-origin (same credential-scoping rule the
+        // transport enforces on redirects and pagination).
+        if let Some(candidate) = &next {
+            let api_base = Url::parse(&self.api_base).map_err(|err| {
+                CaduceusError::Other(format!(
+                    "github app discovery pagination refused: unparseable api_base: {err}"
+                ))
+            })?;
+            if !same_origin(&api_base, candidate) {
+                return Err(CaduceusError::Other(format!(
+                    "github app discovery pagination refused cross-origin next URL {}://{}",
+                    candidate.scheme(),
+                    candidate.host_str().unwrap_or("?")
+                )));
+            }
+        }
         let body = response.json().await.map_err(|err| {
             CaduceusError::Other(format!(
                 "github app discovery response from {} unreadable: {err}",
@@ -520,8 +543,8 @@ impl AuthProvider for GitHubAppProvider {
         Box::pin(async move { self.token_for_repo(repo).await })
     }
 
-    fn accessible_repos<'a>(&'a self) -> AccessibleReposFuture<'a> {
-        Box::pin(async move { self.list_accessible_repos().await })
+    fn accessible_repos<'a>(&'a self, max_pages: usize) -> AccessibleReposFuture<'a> {
+        Box::pin(async move { self.list_accessible_repos(max_pages).await })
     }
 
     fn git_username(&self) -> Option<&str> {

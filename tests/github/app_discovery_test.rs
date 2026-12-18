@@ -14,7 +14,7 @@
 //! first two tests pin that; the third pins that the per-repo PR
 //! list path sends the resolved installation token.
 
-use wiremock::matchers::{method, path};
+use wiremock::matchers::{method, path, query_param};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 use caduceus::config::{Config, GitHubAppConfig};
@@ -117,11 +117,12 @@ async fn discovery_under_app_lists_installation_repos_never_user_repos() {
         &server,
         BARKWAY_INSTALLATION,
         serde_json::json!({
-            "total_count": 2,
+            "total_count": 3,
             "repository_selection": "all",
             "repositories": [
                 {"full_name": "Barkway/app", "archived": false},
                 {"full_name": "Barkway/old", "archived": true},
+                {"full_name": "Barkway/disabled", "disabled": true},
             ],
         }),
     )
@@ -148,7 +149,7 @@ async fn discovery_under_app_lists_installation_repos_never_user_repos() {
     assert_eq!(
         repos,
         vec!["Barkway/app".to_string(), "jrpbuilds/caduceus".to_string()],
-        "archived repos excluded; both installations listed; stable order"
+        "archived and disabled repos excluded; both installations listed; stable order"
     );
     assert_eq!(
         request_count(&server, "/user/repos").await,
@@ -259,5 +260,143 @@ async fn pr_list_sends_installation_token_under_app_provider() {
         auth,
         format!("Bearer {MOCK_TOKEN}"),
         "PR list sends the resolved installation token"
+    );
+}
+
+#[tokio::test]
+async fn discovery_follows_same_origin_pagination() {
+    let server = MockServer::start().await;
+    mock_installations(&server).await;
+    // Page 1 carries a same-origin rel="next" Link; page 2 is
+    // matched by query and mounted first (wiremock prefers the
+    // earliest-mounted matching mock; page 1's request carries no
+    // `page` param so it falls through to the path-only mock).
+    let page2 = format!(
+        "{}/app/installations/{BARKWAY_INSTALLATION}/repositories?page=2",
+        server.uri()
+    );
+    Mock::given(method("GET"))
+        .and(path(format!(
+            "/app/installations/{BARKWAY_INSTALLATION}/repositories"
+        )))
+        .and(query_param("page", "2"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "total_count": 2,
+            "repositories": [{"full_name": "Barkway/two", "archived": false}],
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(format!(
+            "/app/installations/{BARKWAY_INSTALLATION}/repositories"
+        )))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!({
+                    "total_count": 2,
+                    "repositories": [{"full_name": "Barkway/one", "archived": false}],
+                }))
+                .insert_header("link", format!("<{page2}>; rel=\"next\"")),
+        )
+        .mount(&server)
+        .await;
+    mock_installation_repositories(
+        &server,
+        JRPBUILDS_INSTALLATION,
+        serde_json::json!({"total_count": 0, "repositories": []}),
+    )
+    .await;
+
+    let (client, cfg) = app_client(&server.uri(), None, "app-discovery-paginated");
+
+    let repos = discover_watched_repos(&client, &cfg)
+        .await
+        .expect("paginated App discovery succeeds");
+    assert_eq!(
+        repos,
+        vec!["Barkway/one".to_string(), "Barkway/two".to_string()],
+        "both pages aggregated"
+    );
+    assert_eq!(
+        request_count(
+            &server,
+            &format!("/app/installations/{BARKWAY_INSTALLATION}/repositories")
+        )
+        .await,
+        2,
+        "second page fetched via the Link URL"
+    );
+}
+
+#[tokio::test]
+async fn discovery_rejects_cross_origin_pagination() {
+    let server = MockServer::start().await;
+    // A compromised/misconfigured api_base could point the "next"
+    // page off-origin; the App JWT must never follow it there.
+    Mock::given(method("GET"))
+        .and(path("/app/installations"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!([{"id": BARKWAY_INSTALLATION}]))
+                .insert_header(
+                    "link",
+                    "<https://evil.example/app/installations?page=2>; rel=\"next\"",
+                ),
+        )
+        .mount(&server)
+        .await;
+
+    let (client, cfg) = app_client(&server.uri(), None, "app-discovery-cross-origin");
+
+    let err = discover_watched_repos(&client, &cfg)
+        .await
+        .expect_err("cross-origin pagination must be refused before following");
+    assert!(
+        err.to_string().contains("cross-origin"),
+        "error names the refusal: {err}"
+    );
+    assert_eq!(
+        request_count(&server, "/app/installations").await,
+        1,
+        "only the first (same-origin) page was fetched"
+    );
+}
+
+#[tokio::test]
+async fn discovery_honours_configured_page_budget() {
+    let server = MockServer::start().await;
+    let page2 = format!("{}/app/installations?page=2", server.uri());
+    Mock::given(method("GET"))
+        .and(path("/app/installations"))
+        .and(query_param("page", "2"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+            {"id": JRPBUILDS_INSTALLATION}
+        ])))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/app/installations"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!([{"id": BARKWAY_INSTALLATION}]))
+                .insert_header("link", format!("<{page2}>; rel=\"next\"")),
+        )
+        .mount(&server)
+        .await;
+
+    let (client, mut cfg) = app_client(&server.uri(), None, "app-discovery-page-budget");
+    cfg.discovery_max_pages = 1;
+
+    let err = discover_watched_repos(&client, &cfg)
+        .await
+        .expect_err("a second page exceeds the configured budget of 1");
+    assert!(
+        err.to_string().contains("exceeded 1 pages"),
+        "error names the configured budget: {err}"
+    );
+    assert_eq!(
+        request_count(&server, "/app/installations").await,
+        1,
+        "the over-budget page is never fetched (no silent truncation)"
     );
 }

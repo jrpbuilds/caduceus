@@ -218,9 +218,12 @@ impl Client {
     /// App credentials cannot use); `Ok(Some(repos))` under a
     /// GitHub App provider; `Err` when App discovery was
     /// attempted and failed.
-    pub async fn github_app_accessible_repos(&self) -> CaduceusResult<Option<Vec<String>>> {
+    pub async fn github_app_accessible_repos(
+        &self,
+        max_pages: usize,
+    ) -> CaduceusResult<Option<Vec<String>>> {
         match self.auth.as_ref() {
-            Some(auth) => auth.accessible_repos().await,
+            Some(auth) => auth.accessible_repos(max_pages).await,
             None => Ok(None),
         }
     }

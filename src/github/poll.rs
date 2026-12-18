@@ -115,7 +115,10 @@ pub async fn discover_watched_repos(client: &Client, cfg: &Config) -> CaduceusRe
     if !cfg.watched_repos.is_empty() {
         return Ok(validated_configured_repos(&cfg.watched_repos));
     }
-    if let Some(repos) = client.github_app_accessible_repos().await? {
+    if let Some(repos) = client
+        .github_app_accessible_repos(cfg.discovery_max_pages as usize)
+        .await?
+    {
         tracing::info!(
             count = repos.len(),
             "repository discovery via GitHub App installations"
