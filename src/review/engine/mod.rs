@@ -306,11 +306,14 @@ pub async fn run_engine<C: ChatClient>(
                     }
                     let _permit = permit;
                     // L4 S2 (CAD-118): this lane now holds its
-                    // C-lite floor; released on every exit
-                    // below (the result arms and the panic arm).
-                    if let Some(pool) = &pool_inner {
-                        pool.register_lane(lane_index);
-                    }
+                    // C-lite floor via the RAII guard — drop
+                    // releases it on every exit (return,
+                    // failure, unwind). Created after the
+                    // deadline skip above, so skipped lanes
+                    // never register.
+                    let _floor_guard = pool_inner
+                        .as_deref()
+                        .map(|pool| r#loop::FloorGuard::new(pool, lane_index));
                     let finder_inputs = finder::FinderInputs {
                         voice_cfg: inputs.voice_cfg,
                         secret: inputs.secret.clone(),
@@ -367,9 +370,6 @@ pub async fn run_engine<C: ChatClient>(
                         )
                         .await
                     };
-                    if let Some(pool) = &pool_inner {
-                        pool.release_lane(lane_index);
-                    }
                     match result {
                         Ok(outcome) => LaneOutcome {
                             lane,
@@ -385,15 +385,10 @@ pub async fn run_engine<C: ChatClient>(
                 .await
                 {
                     Ok(outcome) => outcome,
-                    Err(_payload) => {
-                        if let Some(pool) = &pool {
-                            pool.release_lane(lane_index);
-                        }
-                        LaneOutcome {
-                            lane,
-                            result: LaneResult::Failed(LaneFailure::panic()),
-                        }
-                    }
+                    Err(_payload) => LaneOutcome {
+                        lane,
+                        result: LaneResult::Failed(LaneFailure::panic()),
+                    },
                 }
             }
         })

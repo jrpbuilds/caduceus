@@ -13,7 +13,7 @@ use caduceus::review::engine::capture::{
 };
 use caduceus::review::engine::prep::{build_prep, ChangedFile, PrepBundle, PrepInputs};
 use caduceus::review::engine::r#loop::{
-    pool_cap_tokens, FinderPool, LoopBudgets, VERIFIER_MINIMUM_TOKENS,
+    pool_cap_tokens, FinderPool, FloorGuard, LoopBudgets, VERIFIER_MINIMUM_TOKENS,
 };
 use caduceus::review::engine::tools::RepoTools;
 use caduceus::review::engine::{run_engine, EngineInputs};
@@ -2888,6 +2888,32 @@ fn finder_pool_counter_and_c_lite_floors() {
     let unwallled = FinderPool::new(5_900_000, 0, 3);
     assert_eq!(unwallled.borrowable_for(0), 5_900_000);
     assert_eq!(unwallled.floors_held(), 0);
+}
+
+#[test]
+fn floor_guard_registers_on_creation_and_releases_on_drop() {
+    // Gen-1 (PR #635): the RAII guard is the release
+    // mechanism on every lane exit — normal return and
+    // catch-unwind panic both pass through drop, so the
+    // panic-arm release is pinned here by construction
+    // rather than by a manual release site in run_engine.
+    let pool = FinderPool::new(300_000, 400_000, 3);
+    assert_eq!(pool.floors_held(), 0);
+    {
+        let _guard = FloorGuard::new(&pool, 1);
+        assert_eq!(
+            pool.floors_held(),
+            100_000,
+            "guard registers the lane floor on creation"
+        );
+        assert_eq!(
+            pool.borrowable_for(0),
+            200_000,
+            "another lane's borrowable excludes the guarded floor"
+        );
+    }
+    assert_eq!(pool.floors_held(), 0, "guard releases on drop");
+    assert_eq!(pool.borrowable_for(0), 300_000);
 }
 
 #[tokio::test]

@@ -442,6 +442,32 @@ impl FinderPool {
     }
 }
 
+/// RAII floor hold (L4 S2, CAD-118): constructing registers
+/// the lane's floor; dropping releases it. Every lane exit
+/// — clean return, failure return, and catch-unwind panic —
+/// passes through drop, so the release cannot be missed on
+/// any path (gen-1 review, PR #635). The guard is created
+/// after the deadline skip in `run_engine`, so skipped or
+/// cancelled-while-queued lanes never register.
+#[derive(Debug)]
+pub struct FloorGuard<'a> {
+    pool: &'a FinderPool,
+    lane: usize,
+}
+
+impl<'a> FloorGuard<'a> {
+    pub fn new(pool: &'a FinderPool, lane: usize) -> Self {
+        pool.register_lane(lane);
+        Self { pool, lane }
+    }
+}
+
+impl Drop for FloorGuard<'_> {
+    fn drop(&mut self) {
+        self.pool.release_lane(self.lane);
+    }
+}
+
 /// History-diet retention (CAD-66 §2): distinct coverage
 /// keys whose newest tool result stays verbatim in the
 /// resent history; older same-key results are truncated
