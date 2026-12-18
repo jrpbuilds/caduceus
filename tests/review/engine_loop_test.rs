@@ -2887,9 +2887,9 @@ fn finder_pool_counter_and_c_lite_floors() {
         "with every floor released, borrowable is cap − spent"
     );
     // Unlimited wall: no per-lane floor is held back.
-    let unwallled = FinderPool::new(5_900_000, 0, 3);
-    assert_eq!(unwallled.borrowable_for(0), 5_900_000);
-    assert_eq!(unwallled.floors_held(), 0);
+    let unwalled = FinderPool::new(5_900_000, 0, 3);
+    assert_eq!(unwalled.borrowable_for(0), 5_900_000);
+    assert_eq!(unwalled.floors_held(), 0);
 }
 
 #[test]
@@ -2948,11 +2948,11 @@ fn finder_pool_drain_line_at_zero_borrowable() {
     assert_eq!(pool.borrowable_for(0), 100_000);
     // Unlimited wall: no floors are held, so the drain line
     // is the pool cap itself.
-    let unwallled = FinderPool::new(5_900_000, 0, 3);
-    unwallled.add_spent(5_899_999);
-    assert!(!unwallled.drained_for(0));
-    unwallled.add_spent(1);
-    assert!(unwallled.drained_for(0), "spend at the cap drains the lane");
+    let unwalled = FinderPool::new(5_900_000, 0, 3);
+    unwalled.add_spent(5_899_999);
+    assert!(!unwalled.drained_for(0));
+    unwalled.add_spent(1);
+    assert!(unwalled.drained_for(0), "spend at the cap drains the lane");
 }
 
 #[test]

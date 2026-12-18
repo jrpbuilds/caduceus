@@ -340,9 +340,12 @@ pub const VERIFIER_MINIMUM_TOKENS: u64 = 100_000;
 /// leaves only the carve. At recommended geometry (6M
 /// ceiling, B1 wall 1.8M × 3 lanes = 5.4M) the wall term
 /// binds below the carve, so the cap equals the summed lane
-/// walls and adds no constraint beyond them (the 75% nudge
-/// can still fire when pooled spend crosses it); for B2/B3
-/// the carve binds below the aggregate walls instead. The
+/// walls and the cap alone adds no constraint beyond them —
+/// but the S3 drain-stop line sits at cap less the other
+/// lanes' held floors, so a fully-contended hot pool still
+/// stops on the pool (the 75% nudge fires earlier, at
+/// pooled ≥ 75% of cap); for B2/B3 the carve binds below
+/// the aggregate walls instead. The
 /// pooled pre-gate cap in `mod.rs` (#640) shares this
 /// formula's SHAPE at nonzero ceilings but sizes its wall
 /// term from the raw bucket wall (gate-off semantics,
@@ -478,14 +481,19 @@ impl FinderPool {
     /// once nothing borrowable remains to it — pooled spend
     /// has drawn the pool's remaining headroom down to the
     /// other undrained lanes' unreleased floors. Undrained
-    /// siblings' floors are therefore never borrowed (each
-    /// sibling's drain-stop preserves them), while the
-    /// lane's own floor stays spendable to the last token:
-    /// at zero spend `borrowable_for` never drops below the
-    /// lane's own floor (`new`), so a lane always gets its
-    /// minimum-viable rounds. Siblings that exit (clean,
-    /// drain, failure, deadline) release their floors and
-    /// re-open headroom for lanes still running.
+    /// siblings' floors are therefore never borrowed: each
+    /// sibling's own drain-stop fires with those floors
+    /// still inside the remaining headroom, and exits
+    /// (clean, drain, failure, deadline) release floors
+    /// back to lanes still running. The lane's own floor
+    /// stays spendable to the last token — at zero pooled
+    /// spend `borrowable_for` never drops below it (`new`)
+    /// — but that is an accounting invariant, not a rounds
+    /// guarantee: siblings landing in-flight responses
+    /// before this lane's first check can still draw
+    /// borrowable to zero, so a lane can pool-break at
+    /// round 0 (overshoot past the line is bounded by one
+    /// in-flight response per lane).
     pub fn drained_for(&self, lane: usize) -> bool {
         self.borrowable_for(lane) == 0
     }
@@ -1711,6 +1719,16 @@ pub(crate) async fn run_finder_loop<C: ChatClient>(
         model_used = truncate_bytes(&final_response.model, MAX_MODEL_NAME_BYTES);
     }
     usage_responses.push(final_response.usage.clone());
+    // L4 S3 (CAD-118): the forced-final response is a finder
+    // call like any other — feed its countable tokens into
+    // the shared pool so siblings still looping see the
+    // true pooled spend, not the pre-forced-final total
+    // (gen-1 review, PR #680).
+    if let Some(pool) = pool {
+        if let Some(usage) = &final_response.usage {
+            pool.add_spent(countable_tokens(usage));
+        }
+    }
     if let Some(error) = final_response.refusal_error(inputs.secret.as_deref()) {
         // Final-pass refusal degrades like a final-call failure
         // (spec M3): the review publishes incomplete with the

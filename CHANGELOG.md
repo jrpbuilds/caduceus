@@ -20,10 +20,12 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/).
   response per lane; a lane's own floor remains spendable to
   the last token, and a sibling's exit (clean, drain, failure,
   deadline) re-opens headroom for lanes still running. Inert
-  wherever pools never contend (recommended B0/B1 shape: the
-  cap equals the summed lane walls); capture schema bumps to
-  v10 (the `pool` break reason) — the version this release
-  writes.
+  for ordinary converging reviews at every preset; under
+  full contention at the recommended B0/B1 shape (cap equals
+  the summed lane walls) the stop line sits at the cap less
+  the other lanes' floors, so only hot pools bind; capture
+  schema bumps to v10 (the `pool` break reason) — the version
+  this release writes.
 - **USD footer spend line in published reviews (#658).** When a
   `usd_ceiling` is set, the sticky comment footer now shows pooled
   judged spend against the ceiling at standard rates with the
