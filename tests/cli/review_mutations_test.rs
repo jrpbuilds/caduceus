@@ -187,7 +187,9 @@ fn reset_failed_to_queued_preserves_generation_and_publication() {
         );
         assert_success(&output);
         let envelope = parse_json(&output);
-        assert_eq!(envelope["schema"], "review/1.1");
+        assert_eq!(envelope["schema"], "review/1.2");
+        assert_eq!(envelope["payload"]["action"], "reset");
+        assert_eq!(envelope["payload"]["dry_run"], false);
         assert_eq!(envelope["payload"]["previous_phase"], "failed");
         assert_eq!(envelope["payload"]["review_generation"], gen);
 
@@ -238,6 +240,7 @@ fn reset_dry_run_does_not_mutate_or_take_daemon_lock() {
         );
         assert_success(&output);
         let envelope = parse_json(&output);
+        assert_eq!(envelope["payload"]["action"], "reset");
         assert_eq!(envelope["payload"]["dry_run"], true);
         let store = open_store(&dir, backend);
         let phase = store
@@ -285,8 +288,9 @@ fn reprocess_bumps_generation_and_rearms_publication() {
         );
         assert_success(&output);
         let envelope = parse_json(&output);
-        assert_eq!(envelope["schema"], "review/1.1");
+        assert_eq!(envelope["schema"], "review/1.2");
         assert_eq!(envelope["payload"]["action"], "reprocess");
+        assert_eq!(envelope["payload"]["dry_run"], false);
         assert_eq!(envelope["payload"]["previous_generation"], prev);
         assert_eq!(envelope["payload"]["new_generation"], prev + 1);
 
@@ -409,7 +413,9 @@ fn remove_drops_queue_and_state_keeps_history() {
         );
         assert_success(&output);
         let envelope = parse_json(&output);
-        assert_eq!(envelope["schema"], "review/1.1");
+        assert_eq!(envelope["schema"], "review/1.2");
+        assert_eq!(envelope["payload"]["action"], "remove");
+        assert_eq!(envelope["payload"]["dry_run"], false);
         assert_eq!(envelope["payload"]["dropped_state"], true);
         assert_eq!(envelope["payload"]["phase"], "done");
 
@@ -427,6 +433,75 @@ fn remove_drops_queue_and_state_keeps_history() {
             !store.is_active_or_reviewed(&t).unwrap(),
             "PR must be re-admissible after remove"
         );
+    }
+}
+
+/// CAD-88 S4 (#475): every review mutation `--json` payload —
+/// dry-run or live — carries `action` + `dry_run` alongside the
+/// outcome fields under schema `review/1.2`, on both backends.
+/// Dropping the envelope merge (or either key) reddens the
+/// affected combo; outcome fields must survive the merge.
+#[test]
+fn mutation_json_envelopes_uniform_all_commands() {
+    for backend in [Backend::Json, Backend::Sqlite] {
+        for (command, dry_run) in [
+            ("reset", true),
+            ("reset", false),
+            ("reprocess", true),
+            ("reprocess", false),
+            ("remove", true),
+            ("remove", false),
+        ] {
+            let dir = tempdir(&format!("review-uniform-{command}-{dry_run}-{backend:?}"));
+            let store = open_store(&dir, backend);
+            let repository = repo("Owner", "Repo");
+            let pr: u64 = 41;
+            let sha = "u".repeat(40);
+            match command {
+                "remove" => seed_done(&store, &repository, pr, &sha),
+                _ => seed_failed(&store, &repository, pr, &sha),
+            }
+            let prev_gen = store
+                .review_state(&repository, pr)
+                .unwrap()
+                .unwrap()
+                .review_generation;
+            let mut args: Vec<&str> = vec!["review", command, "Owner/Repo", "41", "--json"];
+            if dry_run {
+                args.push("--dry-run");
+            }
+            let output = run_cli(&dir, backend, &args);
+            assert_success(&output);
+            let envelope = parse_json(&output);
+            let payload = &envelope["payload"];
+            assert_eq!(
+                envelope["schema"], "review/1.2",
+                "{command} dry_run={dry_run} schema"
+            );
+            assert_eq!(payload["action"], command, "{command} dry_run={dry_run}");
+            assert_eq!(payload["dry_run"], dry_run, "{command} dry_run={dry_run}");
+            let key = payload["key"].as_str().expect("key field present");
+            assert!(key.contains("owner/repo#41"), "key shape: {key}");
+            match command {
+                "reset" => {
+                    assert_eq!(payload["previous_phase"], "failed");
+                    assert_eq!(payload["review_generation"], prev_gen);
+                }
+                "reprocess" => {
+                    assert_eq!(payload["previous_generation"], prev_gen);
+                    assert_eq!(payload["new_generation"], prev_gen + 1);
+                }
+                _ => {
+                    assert_eq!(payload["phase"], "done");
+                    assert_eq!(payload["dropped_state"], true);
+                    assert_eq!(
+                        payload["removed_queue_keys"].as_array().unwrap().len(),
+                        1,
+                        "the one seeded entry is the removed key"
+                    );
+                }
+            }
+        }
     }
 }
 
@@ -548,6 +623,7 @@ fn seed_needs_attention(store: &ReviewStore, repository: &RepositoryId, pr: u64,
         )
         .unwrap();
     let snap = store.review_queue_snapshot().unwrap();
+    assert_eq!(snap.entries.len(), 1, "exactly one seeded entry");
     let entry = snap.entries.values().next().unwrap();
     assert_eq!(entry.phase, ReviewPhase::NeedsAttention);
 }
@@ -617,14 +693,22 @@ fn ambiguous_entries_refuse_store_reset_and_reprocess() {
         let store = open_store(&dir, backend);
         let repository = repo("Owner", "Repo");
         seed_two_failed(&store, &repository, 32);
+        // #605: full-string equality on the store stderr field —
+        // formatting drift in the shared ambiguity message (incl.
+        // the joined key listing) must fail this pin.
+        let key_a = review_queue_key(&target(&repository, 32, &"a".repeat(40)));
+        let key_b = review_queue_key(&target(&repository, 32, &"b".repeat(40)));
+        let expected_stderr = |context: &str| {
+            format!(
+                "ambiguous {context} for owner/repo#32: 2 queue entries ({key_a}, {key_b}); \
+                 remove extras or wait for a single terminal entry"
+            )
+        };
         match store.reset_review(&repository, 32) {
             Ok(_) => panic!("ambiguous store reset must refuse"),
             Err(caduceus::CaduceusError::Queue { context, stderr }) => {
                 assert_eq!(context, "reset");
-                assert!(
-                    stderr.contains("ambiguous reset for owner/repo#32: 2 queue entries"),
-                    "got {stderr}"
-                );
+                assert_eq!(stderr, expected_stderr("reset"));
             }
             Err(other) => panic!("expected Queue error, got {other:?}"),
         }
@@ -632,10 +716,7 @@ fn ambiguous_entries_refuse_store_reset_and_reprocess() {
             Ok(_) => panic!("ambiguous store reprocess must refuse"),
             Err(caduceus::CaduceusError::Queue { context, stderr }) => {
                 assert_eq!(context, "reprocess");
-                assert!(
-                    stderr.contains("ambiguous reprocess for owner/repo#32: 2 queue entries"),
-                    "got {stderr}"
-                );
+                assert_eq!(stderr, expected_stderr("reprocess"));
             }
             Err(other) => panic!("expected Queue error, got {other:?}"),
         }
@@ -667,14 +748,9 @@ fn reset_needs_attention_to_queued_preserves_generation() {
         assert_eq!(envelope["payload"]["previous_phase"], "needs_attention");
         assert_eq!(envelope["payload"]["review_generation"], 1);
         let store = open_store(&dir, backend);
-        let entry = store
-            .review_queue_snapshot()
-            .unwrap()
-            .entries
-            .values()
-            .next()
-            .unwrap()
-            .clone();
+        let snap = store.review_queue_snapshot().unwrap();
+        assert_eq!(snap.entries.len(), 1, "exactly one seeded entry");
+        let entry = snap.entries.values().next().unwrap().clone();
         assert_eq!(entry.phase, ReviewPhase::Queued);
         assert_eq!(entry.review_generation, 1);
         assert_eq!(entry.attempts, 0);
@@ -700,14 +776,9 @@ fn reprocess_needs_attention_bumps_generation() {
         assert_eq!(envelope["payload"]["previous_generation"], 1);
         assert_eq!(envelope["payload"]["new_generation"], 2);
         let store = open_store(&dir, backend);
-        let entry = store
-            .review_queue_snapshot()
-            .unwrap()
-            .entries
-            .values()
-            .next()
-            .unwrap()
-            .clone();
+        let snap = store.review_queue_snapshot().unwrap();
+        assert_eq!(snap.entries.len(), 1, "exactly one seeded entry");
+        let entry = snap.entries.values().next().unwrap().clone();
         assert_eq!(entry.phase, ReviewPhase::Queued);
         assert_eq!(entry.review_generation, 2);
         assert!(entry.blocked_source.is_none());

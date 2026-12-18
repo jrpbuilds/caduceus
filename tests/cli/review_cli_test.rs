@@ -5,7 +5,7 @@
 //! check:
 //!
 //! * Bare `review` / `review list` — table with aggregate phase counts
-//!   in the header (human) and `counts` + full rows (JSON, `review/1.1`).
+//!   in the header (human) and `counts` + full rows (JSON, `review/1.2`).
 //! * `review show <repo> <pr>` — full detail + run history, with
 //!   defensive `result_json` parsing (old schema versions never
 //!   crash and are surfaced raw with a `parse_error`).
@@ -380,7 +380,7 @@ fn list_json_emits_counts_and_full_rows() {
         let output = run_cli(&dir, backend, &["review", "list", "--json"]);
         assert_success(&output);
         let envelope = parse_json(&output);
-        assert_eq!(envelope["schema"], "review/1.1");
+        assert_eq!(envelope["schema"], "review/1.2");
         assert_eq!(envelope["app_version"], env!("CARGO_PKG_VERSION"));
         assert_eq!(envelope["diagnostic"], serde_json::Value::Null);
         let counts = &envelope["payload"]["counts"];
@@ -454,7 +454,7 @@ fn empty_store_lists_placeholder() {
     let output = run_cli(&dir, Backend::Json, &["review", "list", "--json"]);
     assert_success(&output);
     let envelope = parse_json(&output);
-    assert_eq!(envelope["schema"], "review/1.1");
+    assert_eq!(envelope["schema"], "review/1.2");
     assert_eq!(envelope["payload"]["entries"], serde_json::json!([]));
     assert_eq!(envelope["payload"]["counts"]["queued"], 0);
 }
@@ -494,7 +494,7 @@ fn list_renders_each_entrys_own_verdict() {
         let output = run_cli(&dir, backend, &["review", "list", "--json"]);
         assert_success(&output);
         let envelope = parse_json(&output);
-        assert_eq!(envelope["schema"], "review/1.1");
+        assert_eq!(envelope["schema"], "review/1.2");
         let entries = &envelope["payload"]["entries"];
 
         let old = row_by_head_sha(entries, SHA_OLD);
@@ -601,7 +601,7 @@ fn show_json_includes_history_with_parsed_fields() {
         );
         assert_success(&output);
         let envelope = parse_json(&output);
-        assert_eq!(envelope["schema"], "review/1.1");
+        assert_eq!(envelope["schema"], "review/1.2");
         let entry = &envelope["payload"]["entry"];
         assert_eq!(entry["repo"], "other/repo");
         assert_eq!(entry["pr"], 7);
@@ -683,7 +683,7 @@ fn show_missing_entry_json_emits_no_entry_diagnostic() {
     );
     assert!(!output.status.success(), "expected non-zero exit");
     let envelope = parse_json(&output);
-    assert_eq!(envelope["schema"], "review/1.1");
+    assert_eq!(envelope["schema"], "review/1.2");
     assert_eq!(envelope["diagnostic"], "no_entry");
     assert_eq!(envelope["payload"], serde_json::Value::Null);
 }

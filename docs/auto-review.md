@@ -340,7 +340,7 @@ caduceus review reprocess <owner/repo> <pr> [--dry-run] [--json]
 caduceus review remove <owner/repo> <pr> [--dry-run] [--force] [--json]
 ```
 
-See [docs/cli.md](cli.md) for the full per-row field list and the `review/1.1`
+See [docs/cli.md](cli.md) for the full per-row field list and the `review/1.2`
 JSON envelope.
 
 ## Troubleshooting

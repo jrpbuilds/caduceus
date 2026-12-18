@@ -7,8 +7,9 @@
 //! live mutations take `daemon.lock` (except `reprocess`, which
 //! mirrors queue and uses only the review exclusive lock).
 //!
-//! Envelope: `review/1.1` (list folds former `status` counts into the
-//! payload; mutation outcomes join the family).
+//! Envelope: `review/1.2` (list folds former `status` counts into the
+//! payload; mutation outcomes join the family and carry a uniform
+//! `action` + `dry_run` wrapper in both dry-run and live modes).
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -30,8 +31,10 @@ use caduceus::DaemonLock;
 /// Schema version of the `review` JSON envelope emitted by
 /// `review list|show|reset|reprocess|remove --json`. Bumped to
 /// `review/1.1` when list folded status counts and mutation outcomes
-/// joined the envelope family.
-const REVIEW_CLI_SCHEMA_VERSION: &str = "review/1.1";
+/// joined the envelope family; to `review/1.2` when every mutation
+/// payload gained the uniform `action` + `dry_run` wrapper
+/// (additive fields only).
+const REVIEW_CLI_SCHEMA_VERSION: &str = "review/1.2";
 
 /// Nested subcommand for `caduceus review`. `None` (bare
 /// `caduceus review`) defaults to list.
@@ -301,13 +304,15 @@ fn run_review_reset(
         if json {
             print_review_json(
                 &config.state_dir,
-                serde_json::json!({
-                    "action": "reset",
-                    "dry_run": true,
-                    "key": review_queue_display_key(entry),
-                    "previous_phase": entry.phase.as_str(),
-                    "review_generation": entry.review_generation,
-                }),
+                mutation_envelope(
+                    "reset",
+                    true,
+                    serde_json::json!({
+                        "key": review_queue_display_key(entry),
+                        "previous_phase": entry.phase.as_str(),
+                        "review_generation": entry.review_generation,
+                    }),
+                ),
             )?;
             return Ok(());
         }
@@ -322,7 +327,10 @@ fn run_review_reset(
     let _daemon = acquire_daemon_lock(&config.state_dir, "reset")?;
     let outcome = store.reset_review(&repo, pr)?;
     if json {
-        print_review_json(&config.state_dir, serde_json::to_value(&outcome)?)?;
+        print_review_json(
+            &config.state_dir,
+            mutation_envelope("reset", false, serde_json::to_value(&outcome)?),
+        )?;
         return Ok(());
     }
     println!(
@@ -369,13 +377,15 @@ fn run_review_reprocess(
         if json {
             print_review_json(
                 &config.state_dir,
-                serde_json::json!({
-                    "action": "reprocess",
-                    "dry_run": true,
-                    "key": review_queue_display_key(entry),
-                    "previous_generation": previous_generation,
-                    "new_generation": predicted_new,
-                }),
+                mutation_envelope(
+                    "reprocess",
+                    true,
+                    serde_json::json!({
+                        "key": review_queue_display_key(entry),
+                        "previous_generation": previous_generation,
+                        "new_generation": predicted_new,
+                    }),
+                ),
             )?;
             return Ok(());
         }
@@ -392,13 +402,7 @@ fn run_review_reprocess(
     if json {
         print_review_json(
             &config.state_dir,
-            serde_json::json!({
-                "action": "reprocess",
-                "dry_run": false,
-                "key": outcome.key,
-                "previous_generation": outcome.previous_generation,
-                "new_generation": outcome.new_generation,
-            }),
+            mutation_envelope("reprocess", false, serde_json::to_value(&outcome)?),
         )?;
         return Ok(());
     }
@@ -457,12 +461,16 @@ fn run_review_remove(
         if json {
             print_review_json(
                 &config.state_dir,
-                serde_json::json!({
-                    "key": format!("{repo_label}#{pr}"),
-                    "phase": primary.phase.as_str(),
-                    "dropped_state": state.is_some(),
-                    "removed_queue_keys": removed_keys,
-                }),
+                mutation_envelope(
+                    "remove",
+                    true,
+                    serde_json::json!({
+                        "key": format!("{repo_label}#{pr}"),
+                        "phase": primary.phase.as_str(),
+                        "dropped_state": state.is_some(),
+                        "removed_queue_keys": removed_keys,
+                    }),
+                ),
             )?;
         } else {
             println!(
@@ -477,7 +485,10 @@ fn run_review_remove(
     let _daemon = acquire_daemon_lock(&config.state_dir, "remove")?;
     let outcome = store.remove_review(&repo, pr, force)?;
     if json {
-        print_review_json(&config.state_dir, serde_json::to_value(&outcome)?)?;
+        print_review_json(
+            &config.state_dir,
+            mutation_envelope("remove", false, serde_json::to_value(&outcome)?),
+        )?;
         return Ok(());
     }
     println!(
@@ -1159,12 +1170,31 @@ fn verdict_color_for(status: &str) -> Option<&'static str> {
     }
 }
 
-/// Print a versioned `review/1.1` JSON envelope to stdout.
+/// Uniform mutation envelope (#475, `review/1.2`): merge
+/// `action` + `dry_run` ahead of the outcome fields so every
+/// `reset` / `reprocess` / `remove` `--json` payload — dry-run
+/// or live — shares one keyable shape. `outcome` is always an
+/// object (hand-built planned-change object or a serialised
+/// outcome struct); a non-object degrades to the wrapper alone.
+fn mutation_envelope(action: &str, dry_run: bool, outcome: serde_json::Value) -> serde_json::Value {
+    let mut envelope = serde_json::Map::new();
+    envelope.insert(
+        "action".to_string(),
+        serde_json::Value::String(action.to_string()),
+    );
+    envelope.insert("dry_run".to_string(), serde_json::Value::Bool(dry_run));
+    if let serde_json::Value::Object(fields) = outcome {
+        envelope.extend(fields);
+    }
+    serde_json::Value::Object(envelope)
+}
+
+/// Print a versioned JSON envelope to stdout.
 fn print_review_json(state_dir: &Path, payload: serde_json::Value) -> CaduceusResult<()> {
     print_review_json_with_diagnostic(state_dir, payload, None)
 }
 
-/// Print a versioned `review/1.1` JSON envelope with an optional
+/// Print a versioned JSON envelope with an optional
 /// top-level `diagnostic` string, mirroring the `queue` / `status`
 /// envelope convention.
 fn print_review_json_with_diagnostic(

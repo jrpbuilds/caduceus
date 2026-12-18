@@ -36,7 +36,7 @@ caduceus setup [--dry-run]
   falling back to the canonical resolution chain (`Config::load`).
 - `--json` output is a versioned envelope: the queue commands emit `schema:
   "queue/1.0"` with `app_version`, `state_dir`, `diagnostic`, and `payload`
-  fields; the review commands emit `schema: "review/1.1"`; `status` emits its
+  fields; the review commands emit `schema: "review/1.2"`; `status` emits its
   own `version` field.
 - Bare `caduceus queue` and `caduceus review` default to list (symmetric).
 - Exit codes:
@@ -191,7 +191,7 @@ skipped, needs_attention) in the header — the former `review status` surface.
 An optional `owner/repo` filter scopes both the rows and the counts (same
 case-insensitive match the old `status` filter used). Read-only: the daemon
 lock is never taken and state is never written. `--json` emits the
-`review/1.1` envelope with `counts` and the full per-row field set — repo, PR,
+`review/1.2` envelope with `counts` and the full per-row field set — repo, PR,
 base SHA, head SHA, merge base, review state, run id, review generation,
 execution attempts, execution status, verdict, last error, reviewed-at,
 publication state, publication attempt count, next publication attempt, last
@@ -219,8 +219,8 @@ Return a `Failed`, `Skipped`, or `NeedsAttention` review to `Queued` without
 bumping `review_generation` and without touching publication state. Refuses
 non-terminal phases and an active claim file. The live path takes the daemon
 lock; `--dry-run` is read-only and never takes it. `--json` emits the
-`review/1.1` envelope with the reset outcome (`key`, `previous_phase`,
-`review_generation`).
+`review/1.2` envelope with the reset outcome (`key`, `previous_phase`,
+`review_generation`) under the uniform mutation wrapper described below.
 
 ## review reprocess <owner/repo> <pr> [--dry-run] [--json]
 
@@ -230,7 +230,8 @@ atomically (`Pending`, attempts 0, clear `next_publish_at` /
 `last_publish_error`), and move the entry to `Queued`. Refuses `Queued` /
 `InProgress` and an active claim file. Like `queue reprocess`, the live path
 uses the review exclusive lock but does not take the daemon lock. `--json`
-emits `action: "reprocess"` with `previous_generation` and `new_generation`.
+emits `action: "reprocess"` and `dry_run` with `key`, `previous_generation`,
+and `new_generation` (uniform wrapper below).
 
 ## review remove <owner/repo> <pr> [--dry-run] [--force] [--json]
 
@@ -242,7 +243,17 @@ refused. Never touches worktrees, fork quarantine, remote branches, or PRs
 (those belong to the reaper / `worktree-gc`). The live path takes the daemon
 lock; `--dry-run` mirrors the same guards read-only. `--json` emits a
 `ReviewRemoveOutcome`-shaped payload (`key`, `phase`, `dropped_state`,
-`removed_queue_keys`).
+`removed_queue_keys`) under the uniform mutation wrapper described below.
+
+All three mutation commands share one `--json` payload shape in both modes:
+`action` (`"reset"` / `"reprocess"` / `"remove"`) and boolean `dry_run`
+first, then the outcome fields. A dry-run payload and its live counterpart
+differ only in `dry_run` (and in predicted vs applied values where the
+command reports them), so scripts can key off `action`/`dry_run` without
+tracking how the command was invoked. The `queue` commands still emit their
+older mixed `queue/1.0` shapes (bare outcomes for live `queue reset` and for
+both `queue remove` modes); that divergence is intentional for now —
+unifying the queue envelope is a separate schema revision.
 
 Review CLI field semantics and sticky-comment behaviour are covered in
 [docs/auto-review.md](auto-review.md); module map in
