@@ -436,7 +436,15 @@ async fn capture_engine_logs(
     match tokio::time::timeout(capture_timeout, drain).await {
         Ok(Ok(())) => {}
         Ok(Err(err)) => {
-            tracing::warn!(error = %err, "OCI diagnostic capture failed");
+            if matches!(&err, CaduceusError::Worker { context, .. } if *context == "supervisor:transcript:truncated")
+            {
+                tracing::info!(
+                    error = %err,
+                    "OCI diagnostic capture truncated at cap; keeping bounded log"
+                );
+            } else {
+                tracing::warn!(error = %err, "OCI diagnostic capture failed");
+            }
         }
         Err(_) => {
             // Dropping the drain future drops the child

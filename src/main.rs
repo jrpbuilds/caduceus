@@ -436,11 +436,11 @@ fn run_supervisor_mode() -> CaduceusResult<()> {
 
     // Forward worker stdout and stderr to the bounded transcript
     // writer, byte-interleaved into the one shared file. Two drain
-    // threads share the writer through an `Arc<Mutex<>>`, the same
-    // pattern the daemon-side transcript capture uses in
-    // `dispatch.rs`. Both streams compete for the single
-    // `transcript_max_bytes` budget; a flood drops bytes behind the
-    // truncation marker, identical to the old stderr-only drain.
+    // threads share the writer through an `Arc<Mutex<>>`. Both
+    // streams compete for the single `transcript_max_bytes` budget;
+    // once the cap is hit the writer truncates to head + marker and
+    // drops further bytes, so a flooding worker cannot grow the
+    // transcript past the cap.
     let worker_stdout = child.stdout.take();
     let worker_stderr = child.stderr.take();
     let writer = std::sync::Arc::new(std::sync::Mutex::new(
