@@ -20,7 +20,7 @@ use serde_json::json;
 
 use crate::infra::error::{CaduceusError, CaduceusResult};
 use crate::llm::ToolDef;
-use crate::repo::mirror::{BareMirror, TreeEntry};
+use crate::repo::mirror::{BareMirror, TreeEntry, MAX_GREP_OUTPUT_BYTES};
 use crate::review::engine::prep::is_secret_path;
 use crate::review::engine::static_analysis::redact_all_credential_patterns;
 use crate::review::path_rejection_reason;
@@ -453,6 +453,21 @@ impl RepoTools {
     /// the model, and the slot it consumed is not backfilled —
     /// the cap is a budget, not a quota).
     pub async fn search(&self, pattern: &str) -> CaduceusResult<ToolResult> {
+        self.search_with_grep_output_cap(pattern, MAX_GREP_OUTPUT_BYTES)
+            .await
+    }
+
+    /// Like [`Self::search`], with the mirror grep byte cap as a
+    /// parameter (test seam; production delegates the const).
+    /// Fetches one sentinel hit past the serve cap so the
+    /// hit-count flag is exact at the boundary: an exactly-100
+    /// complete search does not flag, and a secret-complete
+    /// search (every raw hit withheld by policy) reads complete.
+    pub async fn search_with_grep_output_cap(
+        &self,
+        pattern: &str,
+        cap_bytes: usize,
+    ) -> CaduceusResult<ToolResult> {
         if pattern.is_empty() {
             return Err(CaduceusError::Other(
                 "pattern must not be empty".to_string(),
@@ -463,17 +478,31 @@ impl RepoTools {
                 "pattern exceeds the maximum length".to_string(),
             ));
         }
-        let hits = self
+        let (raw, byte_truncated) = self
             .mirror
-            .grep(&self.runner, &self.head_sha, pattern, MAX_SEARCH_HITS)
+            .grep_with_truncation(
+                &self.runner,
+                &self.head_sha,
+                pattern,
+                MAX_SEARCH_HITS + 1,
+                cap_bytes,
+            )
             .await?;
-        let visible: Vec<_> = hits
+        let hits_truncated = raw.len() > MAX_SEARCH_HITS;
+        let visible: Vec<_> = raw
             .into_iter()
+            .take(MAX_SEARCH_HITS)
             .filter(|hit| {
                 !is_secret_path(&hit.path) && !self.renamed_from_secret.contains(&hit.path)
             })
             .collect();
-        let truncated = visible.len() >= MAX_SEARCH_HITS;
+        // S2b (flag-only): a visible hit longer than the serve
+        // cap loses text beyond MAX_HIT_TEXT_CHARS; report that
+        // instead of serving the prefix as complete.
+        let long_hit = visible
+            .iter()
+            .any(|hit| hit.text.chars().count() > MAX_HIT_TEXT_CHARS);
+        let truncated = hits_truncated || byte_truncated || long_hit;
         let mut text = String::new();
         for hit in &visible {
             let capped: String = hit.text.chars().take(MAX_HIT_TEXT_CHARS).collect();

@@ -113,6 +113,32 @@ fn init_remote(root: &Path) -> (std::path::PathBuf, String, String) {
     std::fs::write(work.join("exact-64k.txt"), exact_64k).expect("write exact-64k");
     let exact_400: String = (1..=400).map(|i| format!("cad57-exact-{i:04}\n")).collect();
     std::fs::write(work.join("exact-400.txt"), exact_400).expect("write exact-400");
+    // CAD-57 S2 search-completeness fixtures (root level, unique
+    // needles): exactly-100 hits (complete), 101 hits, exactly-100
+    // hits inside a secret path, one >300-char hit line with the
+    // needle past the serve cap, and three ~40 KiB hit lines for
+    // the byte-cap seam.
+    let century: String = (1..=100)
+        .map(|i| format!("cad57-century-{i:03}\n"))
+        .collect();
+    std::fs::write(work.join("century.txt"), century).expect("write century");
+    let century_plus: String = (1..=101)
+        .map(|i| format!("cad57-centuryplus-{i:03}\n"))
+        .collect();
+    std::fs::write(work.join("century-plus.txt"), century_plus).expect("write century-plus");
+    let secret_century: String = (1..=100)
+        .map(|i| format!("cad57-secretcentury-{i:03}\n"))
+        .collect();
+    std::fs::write(work.join(".env.cad57"), secret_century).expect("write secret century");
+    std::fs::write(
+        work.join("long-hit.txt"),
+        format!("{} cad57longneedle\n", "x".repeat(350)),
+    )
+    .expect("write long-hit");
+    let huge_hits: String = (1..=3)
+        .map(|_| format!("cad57huge {}\n", "y".repeat(40_000)))
+        .collect();
+    std::fs::write(work.join("huge-hits.txt"), huge_hits).expect("write huge-hits");
     let head = commit_all(&work, "head");
 
     let remote = root.join("remote.git");
@@ -347,6 +373,94 @@ async fn search_finds_hits_and_never_returns_secret_files() {
         .search("")
         .await
         .expect_err("empty pattern must error");
+}
+
+#[tokio::test]
+async fn search_exactly_100_hits_is_not_truncated() {
+    let root = tempdir("tools-search-century");
+    let (tools, _base, _head) = setup_tools(&root).await;
+
+    let hits = tools
+        .search("cad57-century-")
+        .await
+        .expect("search century");
+    assert!(!hits.truncated, "exactly-100 complete hits must not flag");
+    assert_eq!(hits.text.lines().count(), 100, "text: {}", hits.text);
+}
+
+#[tokio::test]
+async fn search_101_hits_flags_and_serves_100() {
+    let root = tempdir("tools-search-centuryplus");
+    let (tools, _base, _head) = setup_tools(&root).await;
+
+    let hits = tools
+        .search("cad57-centuryplus-")
+        .await
+        .expect("search centuryplus");
+    assert!(hits.truncated, "101 raw hits must flag");
+    assert_eq!(hits.text.lines().count(), 100, "text: {}", hits.text);
+    assert!(hits.text.contains("cad57-centuryplus-100"));
+    assert!(
+        !hits.text.contains("cad57-centuryplus-101"),
+        "sentinel hit must not be served"
+    );
+}
+
+#[tokio::test]
+async fn search_secret_complete_100_is_not_truncated() {
+    let root = tempdir("tools-search-secret-century");
+    let (tools, _base, _head) = setup_tools(&root).await;
+
+    // All 100 raw hits live in a secret path: the search is
+    // complete; hits are withheld by policy, not truncation.
+    let hits = tools
+        .search("cad57-secretcentury-")
+        .await
+        .expect("search secret century");
+    assert!(hits.text.is_empty(), "text: {}", hits.text);
+    assert!(!hits.truncated, "secret-complete search must not flag");
+}
+
+#[tokio::test]
+async fn search_long_hit_flags_truncated() {
+    let root = tempdir("tools-search-long-hit");
+    let (tools, _base, _head) = setup_tools(&root).await;
+
+    // The needle sits past char 300 of a 368-char hit line: served
+    // text is the 300-char prefix (no needle), but the flag must
+    // report the per-hit cap (S2b, flag-only).
+    let hits = tools
+        .search("cad57longneedle")
+        .await
+        .expect("search long hit");
+    assert!(hits.truncated, "a >300-char hit must flag");
+    assert!(
+        !hits.text.contains("cad57longneedle"),
+        "needle past the serve cap must not appear: {}",
+        hits.text
+    );
+    let served = hits.text.trim_end_matches('\n');
+    let text_part = served
+        .split_once(": ")
+        .map(|(_, text)| text)
+        .expect("hit line shape");
+    assert_eq!(text_part.chars().count(), 300, "served: {text_part:?}");
+}
+
+#[tokio::test]
+async fn search_byte_capped_grep_flags_truncated() {
+    let root = tempdir("tools-search-byte-cap");
+    let (tools, _base, _head) = setup_tools(&root).await;
+
+    // Three ~40 KiB hit lines under a 4 KiB cap: the byte cap
+    // binds mid-record with far fewer than 100 hits — the flag
+    // must report it and no fragment hit may be served.
+    let hits = tools
+        .search_with_grep_output_cap("cad57huge", 4096)
+        .await
+        .expect("search huge capped");
+    assert!(hits.truncated, "byte-capped grep must flag");
+    assert!(hits.text.is_empty(), "text: {}", hits.text);
 }
 
 #[tokio::test]
