@@ -793,12 +793,14 @@ pub async fn tick_inner(
     // 3.6. Open the SQLite state store for circuit breaker access.
     // Wrapped in a Mutex so the PR-surface helpers (Send-bound across
     // `.await`) and the later dispatch probes share one connection
-    // without holding the lock across HTTP (#455).
+    // without holding the lock across HTTP (#455). The `Arc` shares
+    // the store with spawned review claim tasks (LLM circuit
+    // recording binding, #615 slice 1).
     let sqlite_conn = crate::state::store::open_in(&state_dir)?;
-    let circuit_store = Mutex::new(CircuitStore::new(
+    let circuit_store = Arc::new(Mutex::new(CircuitStore::new(
         sqlite_conn,
         CircuitConfig::from_config(&cfg),
-    ));
+    )));
 
     // 3.7. Poll awaiting-review entries for PR merge status.
     let poll_client: Arc<Client> = Arc::clone(services.github.inner());
@@ -936,7 +938,7 @@ pub async fn tick_inner(
                     &runner,
                     &resolve,
                     &resolve_fork_remote,
-                    Some(&circuit_store),
+                    Some(&*circuit_store),
                     services.clock.as_ref(),
                     &mut pr_list_cache,
                 )
@@ -971,7 +973,7 @@ pub async fn tick_inner(
                         &review_store,
                         &runner,
                         &resolve,
-                        Some(&circuit_store),
+                        Some(&*circuit_store),
                         services.clock.as_ref(),
                         &mut pr_list_cache,
                     )
@@ -1277,6 +1279,18 @@ pub async fn tick_inner(
                 crate::worktree::git_https_remote(&api_base, owner, repo)
             })
         };
+        // LLM-provider circuit origin (#615 slice 1): normalised
+        // once per tick with the identical derivation capability
+        // seeding uses in-claim. `None` (unset or unnormalisable
+        // `base_url`) skips the gate — the client build inside
+        // the claim faults Terminal on the same inputs, so
+        // skipping never admits a claim the client would reject
+        // differently (see `llm_circuit` module doc).
+        let llm_origin: Option<String> = cfg
+            .llm
+            .base_url
+            .as_deref()
+            .and_then(crate::llm::capabilities::normalise_origin);
         let mut processed_review: u32 = 0;
 
         'review_dispatch: loop {
@@ -1305,13 +1319,20 @@ pub async fn tick_inner(
             // 6.5a.2. Circuit-breaker probe (same shape as the issue
             //         arm, keyed on the repository full name).
             let repo_key = claimed.entry.target.repository.full_name();
-            let (repo_admit, provider_admit) = {
+            let (repo_admit, provider_admit, llm_admission) = {
                 let store = circuit_store.lock().map_err(|_| {
                     CaduceusError::Other("circuit mutex poisoned during review admit".into())
                 })?;
+                let llm_admission = match &llm_origin {
+                    Some(origin) => {
+                        Some(llm_circuit::admit(&store, services.clock.as_ref(), origin)?)
+                    }
+                    None => None,
+                };
                 (
                     store.try_admit("repository", &repo_key, services.clock.as_ref())?,
                     store.try_admit("provider", "github", services.clock.as_ref())?,
+                    llm_admission,
                 )
             };
 
@@ -1350,6 +1371,48 @@ pub async fn tick_inner(
                 }
                 continue 'review_dispatch;
             }
+
+            // 6.5a.2b. LLM-provider circuit (#615 slice 1): same
+            // requeue contract as the legacy scopes, but the
+            // synthesized error carries the actual admission
+            // detail (origin scope_id, retry_after,
+            // probe_in_flight) instead of hardcoded constants.
+            // Inert until slice-2 recording writes LLM rows: a
+            // never-seen origin admits as Go{probing: false}.
+            let llm_probing = match &llm_admission {
+                None => false,
+                Some(llm_circuit::LlmAdmission::Go { probing }) => *probing,
+                Some(llm_circuit::LlmAdmission::Skip {
+                    retry_after,
+                    probe_in_flight,
+                }) => {
+                    let origin = llm_origin
+                        .as_deref()
+                        .expect("LLM Skip implies an origin was checked");
+                    let log_path = state_dir.join("processor.log");
+                    let mut guard = ReviewRunGuard::new(
+                        claimed.claim.clone(),
+                        Arc::clone(&review_store),
+                        log_path,
+                        claimed.entry.target.clone(),
+                        review_runner.clone(),
+                    );
+                    let err = CaduceusError::CircuitOpen {
+                        scope: llm_circuit::LLM_PROVIDER_SCOPE,
+                        scope_id: origin.to_string(),
+                        retry_after: *retry_after,
+                        probe_in_flight: *probe_in_flight,
+                    };
+                    let class = classify_error(&err);
+                    let outcome =
+                        handle_review_infra_or_retry(cfg.clone(), &mut guard, &err, class).await?;
+                    let _ = outcome;
+                    if last_error.is_none() {
+                        last_error = Some(err);
+                    }
+                    continue 'review_dispatch;
+                }
+            };
 
             // 6.5a.3. Admit the entry to the worker pool. Review
             //         claims MUST NOT bypass `pool.admit` — the
@@ -1408,6 +1471,14 @@ pub async fn tick_inner(
             let cfg_for_task = cfg.clone();
             let cancellation_for_task = cancellation.clone();
             let resolve_remote_for_task = Arc::clone(&resolve_remote);
+            let llm_binding_for_task =
+                llm_origin
+                    .as_ref()
+                    .map(|origin| llm_circuit::LlmProbeBinding {
+                        store: Arc::clone(&circuit_store),
+                        origin: origin.clone(),
+                        probing: llm_probing,
+                    });
 
             set.spawn(async move {
                 let mut guard = guard;
@@ -1426,6 +1497,7 @@ pub async fn tick_inner(
                     // lifetime (per-task admission contract).
                     admit,
                     resolve_remote_for_task,
+                    llm_binding_for_task,
                 )
                 .await;
                 (outcome, task_http_status)
@@ -1540,6 +1612,7 @@ pub async fn tick_inner(
 // `crate::daemon::tick` public surface.
 
 pub mod awaiting_review;
+pub mod llm_circuit;
 pub mod merge_watch;
 pub mod per_claim;
 pub mod per_review;

@@ -305,6 +305,7 @@ pub(crate) async fn run_review_claim(
     _http_status: &mut Option<u16>,
     _admit: crate::scheduler::Admission,
     resolve_remote: RemoteResolver,
+    llm_binding: Option<crate::daemon::tick::llm_circuit::LlmProbeBinding>,
 ) -> CaduceusResult<TickOutcome> {
     let target = claimed.entry.target.clone();
     let run_id = guard.run_id().to_string();
@@ -367,6 +368,7 @@ pub(crate) async fn run_review_claim(
             cancellation,
             &pr,
             resolve_remote,
+            llm_binding,
         )
         .await;
     }
@@ -874,6 +876,9 @@ async fn run_review_claim_in_process(
     cancellation: CancellationToken,
     pr: &crate::github::pr::PullRequestDetail,
     resolve_remote: RemoteResolver,
+    // #615 slice 1: threaded inertly from dispatch admission.
+    // Slice 2 records the engine outcome through this binding.
+    _llm_binding: Option<crate::daemon::tick::llm_circuit::LlmProbeBinding>,
 ) -> CaduceusResult<TickOutcome> {
     use crate::daemon::orchestration::FailureClass;
     use crate::review::engine::prep::{build_prep, prior_findings_from, PrepInputs};
@@ -1411,6 +1416,7 @@ pub async fn run_review_claim_for_tests(
         http_status,
         admit,
         resolve_remote,
+        None,
     )
     .await
 }
