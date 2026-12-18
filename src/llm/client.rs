@@ -740,8 +740,12 @@ fn extract_usage(value: &serde_json::Value) -> Option<TokenUsage> {
     let cache_write = detail("prompt_tokens_details", "cache_write_tokens");
     let reasoning_reported = detail("completion_tokens_details", "reasoning_tokens");
     let dollars_to_micro = |dollars: f64| -> Option<u64> {
-        if dollars.is_finite() && dollars >= 0.0 {
-            Some((dollars * 1_000_000.0).round() as u64)
+        // Bounded conversion: a finite-but-astronomical provider
+        // value must read as absent, never saturate to u64::MAX
+        // (rung-1 judging would fire any ceiling on garbage).
+        let scaled = dollars * 1_000_000.0;
+        if dollars.is_finite() && dollars >= 0.0 && scaled.is_finite() && scaled < u64::MAX as f64 {
+            Some(scaled.round() as u64)
         } else {
             None
         }

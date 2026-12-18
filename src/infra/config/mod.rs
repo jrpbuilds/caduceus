@@ -1616,7 +1616,11 @@ impl Config {
         // entry — silent free-riding on unknown rates is the
         // silent-failure class load validation exists to remove.
         if let Some(ar) = &auto_review {
-            if ar.usd_ceiling_micro.is_some() && !ar.usd_rates.is_empty() {
+            // Ungated on map emptiness: an absent or explicitly
+            // empty rates map reports here as missing entries for
+            // both stage models (the required-rates error in
+            // `resolve_usd_rates` names the map itself).
+            if ar.usd_ceiling_micro.is_some() {
                 let stage_models = [
                     ("llm.model (finder)", llm.model.as_deref()),
                     (
@@ -2264,6 +2268,12 @@ fn resolve_usd_rates(
         }
         return resolved;
     };
+    if ceiling_set && raw_map.is_empty() {
+        // An explicit empty map (`usd_rates: {}`) is absent for
+        // load-contract purposes: no model can be priced, so the
+        // ceiling would silently never bind.
+        errors.push("auto_review.usd_rates is required while usd_ceiling is set".to_string());
+    }
     for (model, entry) in raw_map {
         let base = format!("auto_review.usd_rates.{model}");
         let input_nano =

@@ -373,8 +373,9 @@ review resolves (the LiteLLM proxy alias when routed through a proxy — see
 below) and holds decimal $/Mtok strings. `input` and `output` are always
 required; `cache_read` is required while `usd_ceiling` is set; `cache_write`
 defaults to the `input` rate and `reasoning` to the `output` rate. An optional
-`long_context` block (`input`/`output` required, `threshold_tokens` required
-and `> 0`, the rest defaulting as above) prices requests whose billable input
+`long_context` block (`threshold_tokens` required and `> 0`; any unset
+long-context leg defaults to the base card's rate for that leg) prices
+requests whose billable input
 reaches the threshold at the long-context tier. A rate of `"0"` is legal and
 declares a free model. Setting `usd_ceiling` without `usd_rates`, without a
 `cache_read` rate, or without entries for both the finder model

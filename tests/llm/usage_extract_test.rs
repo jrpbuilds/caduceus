@@ -299,3 +299,23 @@ async fn garbage_details_are_tolerated_as_absent() {
     assert_eq!(usage.reported_charged_micro_usd, None);
     assert!(!usage.legs_complete);
 }
+
+#[tokio::test]
+async fn absurd_cost_reads_absent_not_saturated() {
+    // A finite-but-astronomical provider cost must not saturate
+    // to u64::MAX micro-USD (rung-1 judging would fire any
+    // ceiling on garbage): both witnesses read absent, legs
+    // still extract.
+    let usage = usage_of(json!({
+        "prompt_tokens": 1000,
+        "completion_tokens": 50,
+        "total_tokens": 1050,
+        "cost": 1e308,
+        "cost_details": {"upstream_inference_cost": 1e308}
+    }))
+    .await;
+    assert_eq!(usage.reported_charged_micro_usd, None);
+    assert_eq!(usage.upstream_micro_usd, None);
+    assert_eq!(usage.prompt_tokens, Some(1000));
+    assert_eq!(usage.completion_tokens, Some(50));
+}
