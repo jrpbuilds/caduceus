@@ -73,7 +73,7 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/).
   response now also feeds one per-review pool counter sized
   `min(ceiling − 100k verifier minimum, bucket wall × lanes)`; a
   lane crossing 75% of the pool gets a one-shot wrap-up nudge,
-  recorded per lane in captures (schema v8), and each running
+  recorded per lane in captures (schema v9), and each running
   lane's 25%-of-wall C-lite floor is tracked and released on
   exit. The pool does not stop lanes yet — the floors-aware
   drain-stop is the next slice. At the recommended 6M ceiling

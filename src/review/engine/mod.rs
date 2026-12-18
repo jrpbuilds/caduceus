@@ -178,6 +178,25 @@ async fn wait_cancelled(token: &Option<CancellationToken>) {
     }
 }
 
+/// Lane token wall after the review-ceiling clamp (D6): a
+/// zero ceiling leaves the bucket wall untouched; a zero
+/// wall (unlimited tier) takes the ceiling; otherwise the
+/// tighter of the two. Single definition shared by the
+/// per-lane budget construction and the shared pool's
+/// effective wall, so floor sizing cannot drift from the
+/// walls lanes actually run with (gen-4 review, PR #635).
+fn clamped_lane_wall(ceiling: u64, wall: u64) -> u64 {
+    if ceiling > 0 {
+        if wall == 0 {
+            ceiling
+        } else {
+            wall.min(ceiling)
+        }
+    } else {
+        wall
+    }
+}
+
 /// Run the engine over a prep bundle: LLM finder (single call
 /// or tool loop) + static lane, merged through dedupe, then
 /// the verifier stage at the deadline entry check — blinded
@@ -236,18 +255,15 @@ pub async fn run_engine<C: ChatClient>(
         lanes::LANES.len(),
     );
     // Floors size from the EFFECTIVE lane wall (the same
-    // ceiling clamp the lane budgets get below), never the
-    // raw bucket wall: with the ceiling below the wall a
-    // raw-wall floor can exceed the lane's own borrowable
-    // share of the cap (gen-2 review, PR #635).
-    let effective_wall = if review_token_ceiling > 0 {
-        if inputs.budgets.max_tokens == 0 {
-            review_token_ceiling
-        } else {
-            inputs.budgets.max_tokens.min(review_token_ceiling)
-        }
-    } else {
-        inputs.budgets.max_tokens
+    // ceiling clamp the lane budgets get below, USD lane cap
+    // included), never the raw bucket wall: with the ceiling
+    // below the wall a raw-wall floor can exceed the lane's
+    // own borrowable share of the cap (gen-2 review, PR #635).
+    let effective_wall = clamped_lane_wall(review_token_ceiling, inputs.budgets.max_tokens);
+    let effective_wall = match lane_usd_cap {
+        Some(cap) if effective_wall == 0 => cap,
+        Some(cap) => effective_wall.min(cap),
+        None => effective_wall,
     };
     let pool: Option<std::sync::Arc<r#loop::FinderPool>> = (pool_cap > 0).then(|| {
         std::sync::Arc::new(r#loop::FinderPool::new(
@@ -335,13 +351,8 @@ pub async fn run_engine<C: ChatClient>(
                     // launch points). A zero tier wall (unlimited)
                     // takes the review ceiling as its wall.
                     let mut lane_budgets = inputs.budgets;
-                    if review_token_ceiling > 0 {
-                        lane_budgets.max_tokens = if lane_budgets.max_tokens == 0 {
-                            review_token_ceiling
-                        } else {
-                            lane_budgets.max_tokens.min(review_token_ceiling)
-                        };
-                    }
+                    lane_budgets.max_tokens =
+                        clamped_lane_wall(review_token_ceiling, lane_budgets.max_tokens);
                     // USD lane-launch cap (CAD-119): parallel to
                     // the token cap above, converting the full
                     // ceiling at the finder model's standard
