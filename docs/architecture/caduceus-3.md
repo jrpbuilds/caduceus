@@ -342,7 +342,7 @@ sole-writer log.
 | Total diff bytes loaded in prep (B14) | ≤64 MiB cumulative; beyond → remaining files skipped (`oversized_diff`) without loading |
 | Engine prompt total | ≤2 MiB (`MAX_PROMPT_BYTES` ceiling); per-file diff sections drop from the tail with a daemon-authored note |
 | PR body / discussion in prompt | ≤64 KiB each (discussion tail-sampled, most recent kept) |
-| `read_file` tool result | ≤64 KiB per call |
+| `read_file` tool result | ≤64 KiB and ≤400 served lines per call |
 | `search` tool result | ≤100 hits |
 | Tool loop | ≤12 rounds, ≤40 calls, ≤1 MiB tool-result bytes, wall-clock deadline + cancellation token |
 | LLM response body | ≤2 MiB buffered; oversized → scrubbed error, no partial parse |
