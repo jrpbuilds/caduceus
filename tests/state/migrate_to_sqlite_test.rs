@@ -395,3 +395,45 @@ fn full_vacuum_reclaims_freelist_on_none_mode_store() {
     assert_eq!(history_count, 10, "rows preserved across full VACUUM");
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn full_vacuum_refuses_while_daemon_lock_held() {
+    let dir = seeded_sqlite_store();
+    let _lock = DaemonLock::try_acquire(&dir)
+        .expect("acquire")
+        .expect("no one else holds lock");
+
+    let err =
+        full_vacuum(&dir, false).expect_err("full vacuum must refuse under a held daemon lock");
+    let msg = format!("{err:?}");
+    assert!(msg.contains("daemon.lock"), "got: {msg}");
+
+    let report = store::store_report(&dir).expect("report after refusal");
+    assert!(
+        report.freelist_pages > 0,
+        "store must be untouched by the refused vacuum"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn rebuild_refuses_while_leadership_held() {
+    // A live tick holds the scheduler leadership lock for its
+    // whole run while taking daemon.lock only briefly, so the
+    // rebuild must refuse on the leadership lock too — otherwise
+    // the file swap could strand an in-flight tick on the
+    // renamed inode.
+    let dir = seeded_sqlite_store();
+    let _leader = caduceus::scheduler::LeaderToken::try_acquire(&dir)
+        .expect("acquire leadership")
+        .expect("no one else holds leadership");
+
+    let err = rebuild_incremental_vacuum(&dir, false)
+        .expect_err("rebuild must refuse while leadership is held");
+    let msg = format!("{err:?}");
+    assert!(msg.contains("scheduler.lock"), "got: {msg}");
+
+    let report = store::store_report(&dir).expect("report after refusal");
+    assert_eq!(report.auto_vacuum_mode, "none", "store untouched");
+    let _ = fs::remove_dir_all(&dir);
+}

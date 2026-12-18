@@ -212,13 +212,27 @@ pub async fn run_live(cfg: &Config) -> ReadinessReport {
 }
 
 pub async fn run_live_with_options(cfg: &Config, options: &ProbeOptions) -> ReadinessReport {
+    run_live_inner(cfg, options, true).await
+}
+
+/// Shared live-probe body. The SQLite store snapshot (which runs
+/// a full `quick_check` scan) is doctor presentation only; the
+/// dispatch-time `assert_live` path passes `false` so OCI
+/// dispatch never pays for an informational report field.
+async fn run_live_inner(
+    cfg: &Config,
+    options: &ProbeOptions,
+    include_sqlite_store: bool,
+) -> ReadinessReport {
     let Some(sandbox) = cfg.sandbox.as_ref() else {
         let mut report = assemble_report(vec![CheckResult::fail(
             CheckId::Engine,
             "no sandbox configuration is present",
             "configure executor_mode: oci and a complete sandbox section, or keep trusted_host mode",
         )]);
-        report.sqlite_store = sqlite_store_report(cfg);
+        if include_sqlite_store {
+            report.sqlite_store = sqlite_store_report(cfg);
+        }
         return report;
     };
 
@@ -345,7 +359,9 @@ pub async fn run_live_with_options(cfg: &Config, options: &ProbeOptions) -> Read
     checks.sort_by_key(|check| check.id);
     let mut report = assemble_report(checks);
     report.verified_image = verified_image;
-    report.sqlite_store = sqlite_store_report(cfg);
+    if include_sqlite_store {
+        report.sqlite_store = sqlite_store_report(cfg);
+    }
     report
 }
 
@@ -360,7 +376,7 @@ pub async fn assert_live_with_options(
     cfg: &Config,
     options: &ProbeOptions,
 ) -> CaduceusResult<ImageAcquisition> {
-    let report = run_live_with_options(cfg, options).await;
+    let report = run_live_inner(cfg, options, false).await;
     if report.verdict == ReadinessVerdict::Ready {
         return report.verified_image.ok_or_else(|| {
             CaduceusError::Other("readiness passed without verified image facts".to_string())

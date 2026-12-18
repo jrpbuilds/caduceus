@@ -492,13 +492,35 @@ pub struct FullVacuumReport {
     pub freelist_pages_after: u64,
 }
 
-fn vacuum_lock(
-    state_dir: &Path,
-    action: &'static str,
-) -> CaduceusResult<crate::state::queue::DaemonLock> {
-    crate::state::queue::DaemonLock::try_acquire(state_dir)?.ok_or_else(|| CaduceusError::Queue {
-        context: action,
-        stderr: "another tick holds daemon.lock; refusing to vacuum the SQLite store".to_string(),
+/// Locks held for the duration of a vacuum operation. A tick
+/// holds the scheduler leadership lock (`scheduler.lock`, via
+/// `LeaderToken`) for its whole run and takes `daemon.lock`
+/// only briefly inside individual steps, so the rebuild — which
+/// renames `state.db` — must exclude both to never swap the
+/// file under a live tick. Both are try-acquired: contention
+/// refuses the operation instead of blocking.
+struct VacuumLocks {
+    _leader: crate::scheduler::LeaderToken,
+    _daemon: crate::state::queue::DaemonLock,
+}
+
+fn vacuum_lock(state_dir: &Path, action: &'static str) -> CaduceusResult<VacuumLocks> {
+    let leader = crate::scheduler::LeaderToken::try_acquire(state_dir)?.ok_or_else(|| {
+        CaduceusError::Queue {
+            context: action,
+            stderr: "a tick holds scheduler.lock; refusing to vacuum the SQLite store".to_string(),
+        }
+    })?;
+    let daemon = crate::state::queue::DaemonLock::try_acquire(state_dir)?.ok_or_else(|| {
+        CaduceusError::Queue {
+            context: action,
+            stderr: "another tick holds daemon.lock; refusing to vacuum the SQLite store"
+                .to_string(),
+        }
+    })?;
+    Ok(VacuumLocks {
+        _leader: leader,
+        _daemon: daemon,
     })
 }
 
@@ -594,12 +616,16 @@ fn verify_rebuilt_store(
 /// connection before the copy becomes the destination file
 /// format) and swapping the rebuilt file in.
 ///
-/// The daemon lock must be free — another process holding it
-/// refuses the rebuild, so the vacuum never runs against a live
-/// tick. The prior file is renamed to
+/// Neither the scheduler leadership lock nor the daemon lock
+/// may be held by another process — either one refuses the
+/// rebuild, so the file swap never runs against a live tick
+/// (a tick holds the leadership lock for its whole run and
+/// `daemon.lock` only briefly per step; see [`vacuum_lock`]).
+/// The prior file is renamed to
 /// `state.db.backup-<ts>.pre-vacuum` before the swap (the
 /// operator-backup class the retention sweeps never prune), and
-/// a failed install renames it back. Row counts for every user
+/// any failed install — including the post-install row-count
+/// verification — renames it back. Row counts for every user
 /// table plus a `quick_check` are verified on the rebuilt file
 /// before the swap and again after it.
 pub fn rebuild_incremental_vacuum(
@@ -696,19 +722,41 @@ pub fn rebuild_incremental_vacuum(
         let _ = dir.sync_all();
     }
 
-    let conn = store::open_in(state_dir)?;
-    let counts_after = user_table_counts(&conn, state_dir)?;
-    if counts_after != counts_before {
+    // Post-install verification. Unlike the pre-swap check this
+    // runs against the live path, so any failure must restore
+    // the preserved prior database rather than leaving the
+    // unverified rebuilt file installed.
+    let post_install: CaduceusResult<()> = (|| {
+        let conn = store::open_in(state_dir)?;
+        let counts_after = user_table_counts(&conn, state_dir)?;
+        if counts_after != counts_before {
+            return Err(CaduceusError::StateCorrupt {
+                path: db_path.clone(),
+                message: "installed store row counts differ from source".to_string(),
+            });
+        }
+        Ok(())
+    })();
+    if let Err(cause) = post_install {
+        for suffix in ["-wal", "-shm"] {
+            let _ = std::fs::remove_file(state_dir.join(format!("{}{suffix}", store::DB_FILENAME)));
+        }
+        let restored = std::fs::rename(&backup_path, &db_path).is_ok();
         return Err(CaduceusError::StateCorrupt {
             path: db_path.clone(),
             message: format!(
-                "installed store row counts differ from source; \
-                 prior database preserved at {}",
-                backup_path.display()
+                "post-install verification failed ({cause}); rebuilt store {}",
+                if restored {
+                    "rolled back: prior database restored in place".to_string()
+                } else {
+                    format!(
+                        "left installed; prior database preserved at {}",
+                        backup_path.display()
+                    )
+                }
             ),
         });
     }
-    drop(conn);
 
     let after = store::store_report(state_dir)?;
     Ok(VacuumRebuildReport {
@@ -723,8 +771,9 @@ pub fn rebuild_incremental_vacuum(
 
 /// Run a full in-place `VACUUM` (plus `PRAGMA optimize`) on the
 /// store, reclaiming the entire freelist immediately on any
-/// `auto_vacuum` mode. Operator-opt-in: requires the daemon
-/// lock to be free, like [`rebuild_incremental_vacuum`].
+/// `auto_vacuum` mode. Operator-opt-in: requires both vacuum
+/// locks free (see [`vacuum_lock`]), like
+/// [`rebuild_incremental_vacuum`].
 pub fn full_vacuum(state_dir: &Path, dry_run: bool) -> CaduceusResult<FullVacuumReport> {
     let db_path = require_store(state_dir, "vacuum")?;
     let before = store::store_report(state_dir)?;
