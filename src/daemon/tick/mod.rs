@@ -560,7 +560,7 @@ pub async fn tick(
     //      row per review revision (#580). Best-effort like
     //      its siblings: a failure logs and never aborts the
     //      tick. The grace must cover the worker timeout plus
-    //      supervisor teardown (stop grace + kill/rm/absent
+    //      supervisor teardown (stop grace + capture/kill/rm/absent
     //      bounds + slack), not TTL alone, so no live
     //      `LeaseGuard` from a superseded incarnation can drop
     //      after fencing-token recycling (see
@@ -580,7 +580,7 @@ pub async fn tick(
                 ),
             };
             let teardown_allowance = stop_timeout_seconds
-                .saturating_add(kill_timeout_seconds.saturating_mul(3))
+                .saturating_add(kill_timeout_seconds.saturating_mul(4))
                 .saturating_add(60);
             let grace = std::time::Duration::from_secs(
                 cfg.worker_lease_ttl_seconds

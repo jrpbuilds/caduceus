@@ -605,7 +605,7 @@ async fn lease_retention_sweep_on_tick_uses_max_grace_plus_teardown() {
     // the default stop/kill bounds to the allowance.
     let allowance = i64::try_from(
         caduceus::config::DEFAULT_SANDBOX_STOP_TIMEOUT_SECONDS
-            + 3 * caduceus::config::DEFAULT_SANDBOX_KILL_TIMEOUT_SECONDS
+            + 4 * caduceus::config::DEFAULT_SANDBOX_KILL_TIMEOUT_SECONDS
             + 60,
     )
     .expect("allowance fits i64");

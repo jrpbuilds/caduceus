@@ -371,10 +371,16 @@ async fn run_lifecycle_core(
 
     // Capture diagnostics while the container still exists, before rm.
     // This is best effort and cannot change the supervisor outcome.
+    // Bounded by `kill_timeout` (one engine command, like the
+    // teardown steps) so the post-race path — and therefore the
+    // `LeaseGuard` lifetime the lease GC's teardown allowance
+    // assumes — stays bounded even if the engine `logs` call
+    // hangs (#587).
     capture_engine_logs(
         adapter,
         &container_id,
         &adapter.state_dir.join("oci-runs").join(&input.run_id),
+        cfg.kill_timeout,
     )
     .await;
 
@@ -382,7 +388,12 @@ async fn run_lifecycle_core(
     Ok(outcome)
 }
 
-async fn capture_engine_logs(adapter: &OciAdapter, container_id: &str, run_dir: &std::path::Path) {
+async fn capture_engine_logs(
+    adapter: &OciAdapter,
+    container_id: &str,
+    run_dir: &std::path::Path,
+    capture_timeout: Duration,
+) {
     let path = run_dir.join("engine.log");
     let Some(parent) = path.parent() else { return };
     let _ = std::fs::create_dir_all(parent);
@@ -393,7 +404,7 @@ async fn capture_engine_logs(adapter: &OciAdapter, container_id: &str, run_dir: 
             return;
         }
     };
-    let result = async {
+    let drain = async {
         let mut child = Command::new(&adapter.binary)
             .args(["logs", container_id])
             .stdout(std::process::Stdio::piped())
@@ -421,10 +432,22 @@ async fn capture_engine_logs(adapter: &OciAdapter, container_id: &str, run_dir: 
         let _ = child.wait().await;
         let _ = crate::worker::supervisor::truncate_transcript(&path, OCI_DIAGNOSTIC_MAX_BYTES);
         writer.finalize()
-    }
-    .await;
-    if let Err(err) = result {
-        tracing::warn!(error = %err, "OCI diagnostic capture failed");
+    };
+    match tokio::time::timeout(capture_timeout, drain).await {
+        Ok(Ok(())) => {}
+        Ok(Err(err)) => {
+            tracing::warn!(error = %err, "OCI diagnostic capture failed");
+        }
+        Err(_) => {
+            // Dropping the drain future drops the child
+            // (`kill_on_drop`); bytes already flushed stay as
+            // the partial diagnostic log.
+            let _ = crate::worker::supervisor::truncate_transcript(&path, OCI_DIAGNOSTIC_MAX_BYTES);
+            tracing::warn!(
+                timeout_secs = capture_timeout.as_secs(),
+                "OCI diagnostic capture timed out; keeping partial log"
+            );
+        }
     }
 }
 

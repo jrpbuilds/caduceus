@@ -305,7 +305,7 @@ impl LeaseStore {
     /// The grace must cover the longest possible `LeaseGuard`
     /// lifetime — callers pass `max(worker_lease_ttl_seconds,
     /// worker_timeout_seconds)` plus a supervisor-teardown
-    /// allowance (stop grace, the kill/rm/absent-confirm
+    /// allowance (stop grace; capture/kill/rm/absent-confirm
     /// bounds, and slack), because the guard drops only when
     /// the supervising future returns, after teardown.
     /// Deletion recycles the fencing token (a fresh insert
