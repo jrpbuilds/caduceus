@@ -62,11 +62,21 @@ use crate::review::{TokenUsage, MAX_MODEL_NAME_BYTES};
 /// no-progress detector, the coverage diet, and the
 /// forced-final pass. Recalibrate from clean p95 captures
 /// once per-tier sample sizes suffice (calibration doc §6).
-pub const TIER_SMALL: (usize, usize, usize, u64) = (20, 80, 2 * 1024 * 1024, 500_000);
+///
+/// Interim #608 AC1 decision (2026-12-18, provisional):
+/// rounds raised 20/32/40 → 40/56/72 on censoring evidence
+/// (median rounds_run == cap in every tier of soak captures,
+/// ~75% of lanes at cap still gathering evidence — under an
+/// adequate cap the median converges below it). Tokens,
+/// calls, bytes and detector constants untouched, so
+/// worst-case spend per round and the runaway walls are
+/// unchanged. Sunset: bucket derivation + soak-calibrated
+/// values (#581/#608 follow-ups) replace these.
+pub const TIER_SMALL: (usize, usize, usize, u64) = (40, 80, 2 * 1024 * 1024, 500_000);
 /// Medium-diff tier (≤50 changed files).
-pub const TIER_MEDIUM: (usize, usize, usize, u64) = (32, 100, 3 * 1024 * 1024, 1_000_000);
+pub const TIER_MEDIUM: (usize, usize, usize, u64) = (56, 100, 3 * 1024 * 1024, 1_000_000);
 /// Large-diff tier (>50 changed files).
-pub const TIER_LARGE: (usize, usize, usize, u64) = (40, 140, 4 * 1024 * 1024, 2_000_000);
+pub const TIER_LARGE: (usize, usize, usize, u64) = (72, 140, 4 * 1024 * 1024, 2_000_000);
 
 /// Loop limits plus the wall-clock deadline.
 #[derive(Clone, Copy, Debug)]
