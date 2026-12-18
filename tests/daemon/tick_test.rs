@@ -634,6 +634,76 @@ async fn review_history_retention_sweep_on_tick() {
 }
 
 #[tokio::test]
+async fn incremental_vacuum_sweep_on_tick() {
+    use rusqlite::params;
+
+    let base = tempfile::Builder::new()
+        .prefix("caduceus-tick-incremental-vacuum-")
+        .tempdir_in(std::env::current_dir().unwrap())
+        .expect("base");
+    let mut cfg = tick_config(base.path(), vec!["owner/r".to_string()], None, None);
+    cfg.state_backend = "sqlite".to_string();
+    std::fs::create_dir_all(&cfg.state_dir).expect("mkdir state");
+
+    // Seed an INCREMENTAL store whose tail pages are on the
+    // freelist (insert bulk, delete the tail, checkpoint), the
+    // shape retention deletions leave behind. auto_vacuum is a
+    // file-format pragma set before schema creation, so the raw
+    // connection sets it on the empty file first.
+    let db_path = cfg.state_dir.join(caduceus::store::DB_FILENAME);
+    {
+        let raw = rusqlite::Connection::open(&db_path).expect("open raw db");
+        raw.execute_batch("PRAGMA auto_vacuum=INCREMENTAL; PRAGMA journal_mode=WAL;")
+            .expect("set pragmas on empty file");
+    }
+    {
+        let conn = caduceus::state::store::open_in(&cfg.state_dir).expect("open store");
+        conn.execute_batch("CREATE TABLE vacuum_probe (data TEXT NOT NULL);")
+            .expect("create probe table");
+        let payload = "x".repeat(8192);
+        for _ in 0..300 {
+            conn.execute(
+                "INSERT INTO vacuum_probe (data) VALUES (?1)",
+                params![payload],
+            )
+            .expect("seed probe row");
+        }
+    }
+    caduceus::state::store::checkpoint_wal(&cfg.state_dir).expect("checkpoint inserts");
+    caduceus::state::store::open_in(&cfg.state_dir)
+        .expect("reopen store")
+        .execute_batch("DELETE FROM vacuum_probe WHERE rowid > 10;")
+        .expect("delete tail probe rows");
+    caduceus::state::store::checkpoint_wal(&cfg.state_dir).expect("checkpoint deletes");
+
+    let before = caduceus::state::store::store_report(&cfg.state_dir).expect("report before");
+    assert_eq!(before.auto_vacuum_mode, "incremental");
+    assert!(
+        before.freelist_pages > 0,
+        "fixture must start with freelist pages, got {}",
+        before.freelist_pages
+    );
+    let size_before = std::fs::metadata(&db_path).expect("db metadata").len();
+
+    let server = MockServer::start().await;
+    let outcome = run_tick(cfg.clone(), &server).await.expect("tick");
+    assert_eq!(outcome, TickOutcome::IdleEmpty);
+
+    let after = caduceus::state::store::store_report(&cfg.state_dir).expect("report after");
+    let size_after = std::fs::metadata(&db_path).expect("db metadata").len();
+    assert!(
+        after.freelist_pages < before.freelist_pages,
+        "tick vacuum must shrink the freelist: {} -> {}",
+        before.freelist_pages,
+        after.freelist_pages
+    );
+    assert!(
+        size_after < size_before,
+        "tick vacuum must shrink state.db: {size_before} -> {size_after}"
+    );
+}
+
+#[tokio::test]
 async fn run_artifact_retention_sweep_on_tick() {
     let base = tempfile::Builder::new()
         .prefix("caduceus-tick-runs-retention-")
