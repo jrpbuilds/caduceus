@@ -465,8 +465,16 @@ fn size_rotating_writer_partial_write_never_splits_record_across_rotation() {
     // `write_all`, which loops `write` until the buffer is
     // consumed. A partial `write` mid-record must suppress the
     // rotation check on the next call so the record's tail can
-    // never land in an archive while its head stays live. The
-    // chunked `write` calls below simulate exactly that loop.
+    // never land in an archive while its head stays live.
+    //
+    // A regular-file `write` only returns short when a limit
+    // caps it, so force one with `RLIMIT_FSIZE`: capping the
+    // file 10 bytes past the seeded length makes the kernel
+    // write the record short (10 of 16 bytes), exactly the
+    // partial-write shape `write_all` then retries. The limit
+    // and SIGXFSZ disposition are restored immediately after
+    // the capped write, before any assertion can panic; the
+    // gate also runs each test in its own process (nextest).
     let root = tempdir("rotate-partial-record");
     let path = root.join("processor.log");
     let mut writer = SizeRotatingWriter::open(&path, 32, 2).expect("open");
@@ -474,18 +482,45 @@ fn size_rotating_writer_partial_write_never_splits_record_across_rotation() {
     for _ in 0..3 {
         writer.write_all(rec1).expect("seed record");
     }
-    // len = 24 < 32: no rotation yet. First half of record 2.
-    let rec2_head = b"{\"n\":2222";
-    let rec2_tail = b"22222}\n";
+    // len = 24 < 32: no rotation yet. Record 2 is driven the way
+    // `write_all` drives it: one `write` of the whole buffer,
+    // then (after the short return) a retry with the unwritten
+    // remainder. The capped first write lands 10 of 16 bytes.
+    let rec2 = b"{\"n\":222222222}\n";
+    let mut saved = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
     assert_eq!(
-        writer.write(rec2_head).expect("head chunk"),
-        rec2_head.len()
+        unsafe { libc::getrlimit(libc::RLIMIT_FSIZE, &mut saved) },
+        0
     );
-    // len = 33 >= 32, but a partial write is in flight: this
-    // write must append the tail WITHOUT rotating first.
+    // The default SIGXFSZ action kills the process; ignore it so
+    // the capped write returns a short count instead.
+    let prev_handler = unsafe { libc::signal(libc::SIGXFSZ, libc::SIG_IGN) };
+    let capped = libc::rlimit {
+        rlim_cur: 34,
+        rlim_max: saved.rlim_max,
+    };
+    assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_FSIZE, &capped) }, 0);
+    let head_result = writer.write(rec2);
+    assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_FSIZE, &saved) }, 0);
+    unsafe {
+        libc::signal(libc::SIGXFSZ, prev_handler);
+    }
     assert_eq!(
-        writer.write(rec2_tail).expect("tail chunk"),
-        rec2_tail.len()
+        head_result.expect("head chunk"),
+        10,
+        "the rlimit must force a genuinely short write"
+    );
+    // len = 34 >= 32, but a partial write is in flight: this
+    // retry — `write_all`'s second call with the unwritten
+    // remainder — must append WITHOUT rotating first. That is
+    // the exact moment the unguarded writer split the record
+    // across the live/archive boundary.
+    assert_eq!(
+        writer.write(&rec2[10..]).expect("remainder"),
+        rec2.len() - 10
     );
     assert!(
         !archive_path(&path, 1).exists(),
@@ -500,18 +535,11 @@ fn size_rotating_writer_partial_write_never_splits_record_across_rotation() {
 
     let archived = std::fs::read_to_string(archive_path(&path, 1)).expect("archive");
     let expected_archive = "{\"n\":1}\n{\"n\":1}\n{\"n\":1}\n{\"n\":222222222}\n";
-    assert_eq!(
-        archived, expected_archive,
-        "archive lines must stay intact"
-    );
+    assert_eq!(archived, expected_archive, "archive lines must stay intact");
     for line in archived.lines() {
-        let _: serde_json::Value =
-            serde_json::from_str(line).expect("archive line is intact JSON");
+        let _: serde_json::Value = serde_json::from_str(line).expect("archive line is intact JSON");
     }
-    assert_eq!(
-        std::fs::read_to_string(&path).expect("live"),
-        "{\"n\":3}\n"
-    );
+    assert_eq!(std::fs::read_to_string(&path).expect("live"), "{\"n\":3}\n");
 }
 
 #[test]
@@ -534,7 +562,9 @@ fn size_rotating_writer_failed_rotation_emits_warn_into_log() {
     writer
         .write_all(b"{\"n\":2}\n")
         .expect("triggering record appends");
-    writer.write_all(b"{\"n\":3}\n").expect("later record appends");
+    writer
+        .write_all(b"{\"n\":3}\n")
+        .expect("later record appends");
     writer.flush().expect("flush");
     drop(writer);
 
@@ -547,12 +577,10 @@ fn size_rotating_writer_failed_rotation_emits_warn_into_log() {
         .collect();
     assert_eq!(parsed[2]["level"], "WARN");
     assert_eq!(parsed[2]["fields"]["event"], "log_rotation_failed");
-    assert!(
-        parsed[2]["fields"]["message"]
-            .as_str()
-            .expect("message field")
-            .contains("rotation")
-    );
+    assert!(parsed[2]["fields"]["message"]
+        .as_str()
+        .expect("message field")
+        .contains("rotation"));
     assert_eq!(
         parsed.iter().filter(|v| v["level"] == "WARN").count(),
         1,

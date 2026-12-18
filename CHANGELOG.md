@@ -191,6 +191,22 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/).
 
 ### Fixed
 
+- **Tiny positive `log_max_bytes` values are rejected at config
+  load (#472).** A positive value below the 4096-byte floor would
+  rotate on nearly every record; it is now a config error
+  (`log_max_bytes must be 0 (disable rotation) or >= 4096`).
+  `0` still disables rotation.
+- **`processor.log` rotation never splits a record (#474).**
+  The size-rotating writer only rotates at record boundaries:
+  while a partial write is in flight, the rotation check (and
+  its retry) is suppressed until the record completes, so one
+  JSON line can no longer straddle the live/archive boundary.
+- **Rotation failures now emit an in-log structured `WARN`
+  (#470).** Alongside the stderr note, the writer queues a
+  `log_rotation_failed` WARN line into `processor.log` itself
+  (flushed once the in-flight record completes), so the failure
+  is visible in the log operators actually read — once per
+  failure episode.
 - **A failed `processor.log` rotation now retries instead of
   turning rotation off.** A transient rotation failure latched
   rotation off for the process; the writer now keeps appending and
