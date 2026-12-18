@@ -1187,6 +1187,7 @@ pub(crate) async fn run_finder_loop<C: ChatClient>(
             .collect();
         let mut break_for_no_progress = false;
         let mut round_was_recovery = false;
+        let mut round_was_counted_recovery = false;
         match pair_seen.get_mut(&pair_key) {
             Some(info) => {
                 let recovery = info.call_ids.iter().any(|id| dieted_ids.contains(id));
@@ -1203,6 +1204,7 @@ pub(crate) async fn run_finder_loop<C: ChatClient>(
                     // the outer walls detector-blind.
                     info.recoveries += 1;
                     if info.recoveries > 1 {
+                        round_was_counted_recovery = true;
                         info.occurrences += 1;
                         info.zero_growth_occurrences += 1;
                     }
@@ -1256,10 +1258,12 @@ pub(crate) async fn run_finder_loop<C: ChatClient>(
             };
             break;
         }
-        // Evidence-stagnation bound (#572 F2): recovery rounds
-        // reset the streak (F1 counters own them); any other
-        // round whose snapshot did not move advances it.
-        if round_was_recovery {
+        // Evidence-stagnation bound (#572 F2): a first
+        // (fully excused) recovery resets the streak; a
+        // counted recovery serves no new evidence and
+        // advances it like any zero-growth round, so cycling
+        // recoveries cannot clear the bound forever.
+        if round_was_recovery && !round_was_counted_recovery {
             stagnation_streak = 0;
         } else if evidence_snapshot == prev_snapshot {
             stagnation_streak += 1;

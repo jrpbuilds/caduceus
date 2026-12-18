@@ -1674,6 +1674,71 @@ async fn loop_stats_evidence_stagnation_interleaved_breaks() {
     assert!(stats.final_pass_ran);
 }
 
+/// Gen-1 shape: counted recoveries (after the first per
+/// pair) must not reset the stagnation streak — interleaving
+/// cyclic recoveries with empty searches grows no evidence,
+/// so the stagnation bound breaks the lane at round 18
+/// instead of the recoveries clearing the streak forever.
+#[tokio::test]
+async fn loop_stats_counted_recoveries_advance_stagnation() {
+    let root = tempdir("loop-stats-recovery-stagnation");
+    let h = harness_with_big_files(&root).await;
+    let prep = prep_for(&h).await;
+    let mut script: Vec<ChatResponse> = Vec::new();
+    let mut id = 0;
+    for n in 0..6 {
+        id += 1;
+        script.push(tool_response(
+            &format!("c{id}"),
+            "read_file",
+            &format!(r#"{{"path":"src/big{n}.txt"}}"#),
+        ));
+    }
+    // Cycle 1: first recoveries (free, streak reset), then one
+    // evidence-free search. Cycle 2 reads big0..big4 are counted
+    // recoveries advancing the streak 2..6 — break at round 18.
+    for n in 0..6 {
+        id += 1;
+        script.push(tool_response(
+            &format!("c{id}"),
+            "read_file",
+            &format!(r#"{{"path":"src/big{n}.txt"}}"#),
+        ));
+    }
+    id += 1;
+    script.push(tool_response(
+        &format!("c{id}"),
+        "search",
+        r#"{"pattern":"zzz_absent_0"}"#,
+    ));
+    for n in 0..5 {
+        id += 1;
+        script.push(tool_response(
+            &format!("c{id}"),
+            "read_file",
+            &format!(r#"{{"path":"src/big{n}.txt"}}"#),
+        ));
+    }
+    script.push(json_response(FINDING_JSON));
+    let client = FakeClient::laned(script, vec![], vec![], vec![verifier_confirmed()]);
+    let (result, capture) = run_engine(
+        &client,
+        &prep,
+        &h.tools,
+        &inputs(&h.cfg, LoopBudgets::default()),
+    )
+    .await
+    .expect("recovery-stagnating lane completes via the final pass");
+    assert_eq!(result.review.expect("review").findings.len(), 1);
+    let stats = correctness_stats(&capture);
+    assert_eq!(
+        stats.break_reason,
+        CaptureLoopBreakReason::NoProgressStagnation
+    );
+    assert_eq!(stats.rounds_run, 18);
+    assert!(stats.final_pass_ran);
+}
+
 /// F2 (#572): rotating distinct-argument farming — every
 /// round is a brand-new pair (distinct absent patterns), so
 /// strikes and occurrence caps never see a repeat. The
@@ -1782,7 +1847,7 @@ async fn loop_stats_cyclic_recovery_breaks_via_detector() {
     let h = harness_with_big_files(&root).await;
     let prep = prep_for(&h).await;
     let mut script: Vec<ChatResponse> = Vec::new();
-    for round in 0..31 {
+    for round in 0..18 {
         let n = round % 6;
         script.push(tool_response(
             &format!("c{}", round + 1),
@@ -1802,11 +1867,14 @@ async fn loop_stats_cyclic_recovery_breaks_via_detector() {
     .expect("cyclic lane completes via the final pass");
     assert_eq!(result.review.expect("review").findings.len(), 1);
     let stats = correctness_stats(&capture);
+    // Counted recoveries (from cycle 3) advance the stagnation
+    // streak, which reaches its limit at round 18 — before any
+    // pair's zero-growth counter would (round 31).
     assert_eq!(
         stats.break_reason,
-        CaptureLoopBreakReason::NoProgressOccurrence
+        CaptureLoopBreakReason::NoProgressStagnation
     );
-    assert_eq!(stats.rounds_run, 31);
+    assert_eq!(stats.rounds_run, 18);
     assert!(
         stats.diet_excuses_taken >= 5,
         "cycle ran on diet-recovery excuses: {}",
