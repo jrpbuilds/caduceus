@@ -414,6 +414,20 @@ async fn deepseek_top_level_hit_miss_without_details_stays_unknown() {
     assert!(!usage.legs_complete);
 }
 
+/// glm-5.3-flash standard card (Z.ai published pricing,
+/// fetched 2026-12-18): input $0.15, cached $0.03, output
+/// $0.50 per Mtok.
+fn zai_flash_rates() -> UsdRates {
+    UsdRates {
+        input_nano: 150_000_000,
+        cache_read_nano: 30_000_000,
+        cache_write_nano: None,
+        output_nano: 500_000_000,
+        reasoning_nano: None,
+        long_context: None,
+    }
+}
+
 #[tokio::test]
 async fn zai_cached_present_shape_derives_legs_and_judges_estimated() {
     // Z.ai documented shape: trio plus
@@ -446,14 +460,7 @@ async fn zai_cached_present_shape_derives_legs_and_judges_estimated() {
     // glm-5.3-flash standard card (Z.ai published pricing,
     // fetched 2026-12-18): input $0.15, cached $0.03,
     // output $0.50 per Mtok. Storage fee excluded (free at fetch).
-    let rates = UsdRates {
-        input_nano: 150_000_000,
-        cache_read_nano: 30_000_000,
-        cache_write_nano: None,
-        output_nano: 500_000_000,
-        reasoning_nano: None,
-        long_context: None,
-    };
+    let rates = zai_flash_rates();
     let (micro_usd, source, legs_complete) = judge_response(Some(&usage), Some(&rates));
     assert_eq!(micro_usd, 151, "800 input + 200 cached + 50 output");
     assert_eq!(source, CostSource::Estimated);
@@ -479,14 +486,7 @@ async fn zai_details_absent_prices_prompt_at_input_superset() {
     assert_eq!(usage.reasoning, None);
     assert!(!usage.legs_complete);
 
-    let rates = UsdRates {
-        input_nano: 150_000_000,
-        cache_read_nano: 30_000_000,
-        cache_write_nano: None,
-        output_nano: 500_000_000,
-        reasoning_nano: None,
-        long_context: None,
-    };
+    let rates = zai_flash_rates();
     let (micro_usd, source, legs_complete) = judge_response(Some(&usage), Some(&rates));
     assert_eq!(micro_usd, 175, "1000 at input (cached inside) + 50 output");
     assert_eq!(source, CostSource::Estimated);
