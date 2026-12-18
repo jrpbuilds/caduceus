@@ -20,7 +20,11 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/).
   before publish, Infrastructure failures counted toward the
   threshold, every probe outcome audit-emitted including
   Open→Open reopenings — so the gate learns from real runs
-  (site-based: GitHub/git/publish failures never count).
+  (site-based: GitHub/git/publish failures never count). After
+  K=3 consecutive failed probes, claimed entries sweep to
+  NeedsAttention per-entry instead of requeueing; a single
+  discovery re-probe per pending window still runs while
+  exhausted, so recovery is found automatically.
   Thresholds are inherited
   SCHED-002 defaults, labelled PROVISIONAL pending telemetry.
 - **L2 sampling priority order, sampled coverage, priority diet

@@ -366,3 +366,65 @@ async fn llm_circuit_open_blocks_claim_before_engine() {
         "gate blocks before any LLM call; saw {paths:?}"
     );
 }
+
+/// #615 slice 3 dispatch pin: with threshold+K consecutive
+/// failures on a fresh probe mark, claimed entries sweep to
+/// NeedsAttention per-entry (attempts untouched, zero LLM calls).
+#[tokio::test]
+async fn llm_circuit_exhausted_sweeps_claims_to_needs_attention() {
+    let base = tempdir("review-drain-llm-exhausted");
+    let server = MockServer::start().await;
+    let mut cfg = tick_cfg(&base, &server.uri(), Some(ar_config(true)));
+    cfg.llm.base_url = Some(server.uri());
+    cfg.git_timeout_seconds = 30;
+    seed_review_entries(&cfg.state_dir, 2);
+
+    let origin = caduceus::daemon::tick::llm_circuit::scope_id_for(cfg.llm.base_url.as_deref())
+        .expect("fake LLM origin normalises");
+    {
+        let conn = caduceus::state::store::open_in(&cfg.state_dir).expect("state connection opens");
+        let store = caduceus::scheduler::circuit::CircuitStore::new(
+            conn,
+            caduceus::scheduler::circuit::CircuitConfig::from_config(&cfg),
+        );
+        let clock = caduceus::orchestration::SystemClock;
+        for _ in 0..3 {
+            store
+                .record_failure("provider", &origin, &clock)
+                .expect("seed threshold failure");
+        }
+        for _ in 0..3 {
+            store
+                .record_probe_result("provider", &origin, false, &clock)
+                .expect("seed probe failure");
+        }
+        store
+            .mark_forced_probe("provider", &origin, &clock)
+            .expect("fresh probe mark");
+    }
+
+    run_tick(cfg.clone(), &server, make_pool(&cfg))
+        .await
+        .expect("tick completes");
+
+    let snapshot = ReviewStore::open(&cfg.state_dir)
+        .expect("review store opens")
+        .review_queue_snapshot()
+        .expect("snapshot");
+    assert_eq!(snapshot.entries.len(), 2);
+    for entry in snapshot.entries.values() {
+        assert_eq!(
+            entry.phase,
+            ReviewPhase::NeedsAttention,
+            "exhausted claims sweep per-entry"
+        );
+        assert_eq!(entry.attempts, 0, "sweep is not worker-attributable");
+    }
+
+    let requests = server.received_requests().await.expect("request log");
+    let paths: Vec<&str> = requests.iter().map(|r| r.url.path()).collect();
+    assert!(
+        paths.iter().all(|p| !p.contains("chat")),
+        "sweep spends zero LLM tokens; saw {paths:?}"
+    );
+}
