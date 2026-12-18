@@ -887,7 +887,15 @@ fn review_history_retention_prunes_expired_keeps_latest_per_head() {
         };
         let old_same = aged("run-old-same", SHA_A, 1, 200);
         let mid_same = aged("run-mid-same", SHA_A, 2, 100);
-        let old_other = aged("run-old-other", SHA_B, 1, 200);
+        let mut old_other = aged("run-old-other", SHA_B, 1, 200);
+        // Multi-byte payload: byte accounting must count UTF-8
+        // bytes (SQL LENGTH(CAST(... AS BLOB))), not characters —
+        // pins the SQLite/JSON byte-count parity.
+        old_other.result_json = old_other.result_json.replacen("\"ok\"", "\"oké\"", 1);
+        assert!(
+            old_other.result_json.len() > old_same.result_json.len(),
+            "multibyte pin must change the byte length"
+        );
         let fresh_other = aged("run-fresh-other", SHA_B, 2, 1);
         let expected_bytes = (old_same.result_json.len() + old_other.result_json.len()) as u64;
         for row in [old_same, mid_same, old_other, fresh_other] {

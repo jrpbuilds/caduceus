@@ -2211,7 +2211,7 @@ fn prune_expired_review_history_sqlite_inner(
     cutoff_rfc3339: &str,
 ) -> CaduceusResult<(u64, u64)> {
     let count_sql = format!(
-        "SELECT COUNT(*), COALESCE(SUM(LENGTH(result_json)), 0) \
+        "SELECT COUNT(*), COALESCE(SUM(LENGTH(CAST(result_json AS BLOB))), 0) \
          FROM review_history h WHERE {HISTORY_RETENTION_PREDICATE}"
     );
     let (rows, bytes): (i64, i64) = conn
@@ -2240,6 +2240,32 @@ fn prune_expired_review_history_sqlite_inner(
 }
 
 fn prune_expired_review_history_json(
+    state_dir: &Path,
+    cutoff: DateTime<Utc>,
+) -> CaduceusResult<(u64, u64)> {
+    // Same exclusive flock discipline as every other JSON history
+    // mutation (`with_exclusive`): the load-prune-rewrite must be
+    // atomic against concurrent appends, or the last writer's
+    // rewrite silently drops the other's change.
+    let lock_path = state_dir.join(REVIEW_LOCK_FILENAME);
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&lock_path)?;
+    file.lock_exclusive().map_err(into_lock_error)?;
+    let result = prune_expired_review_history_json_locked(state_dir, cutoff);
+    if let Err(err) = file.unlock() {
+        tracing::debug!(
+            error = %scrub(&format!("{err:?}")),
+            "review history retention unlock"
+        );
+    }
+    result
+}
+
+fn prune_expired_review_history_json_locked(
     state_dir: &Path,
     cutoff: DateTime<Utc>,
 ) -> CaduceusResult<(u64, u64)> {

@@ -97,6 +97,40 @@ fn attic_zero_retention_is_rejected() {
 }
 
 #[test]
+fn review_history_retention_defaults_to_ninety_days() {
+    let defaults = Config::test_defaults(PathBuf::from("/tmp/caduceus-test").as_path());
+    assert_eq!(defaults.review_history_retention_days, 90);
+}
+
+#[test]
+fn review_history_retention_explicit_value_resolves() {
+    let raw = RawConfig {
+        review_history_retention_days: Some(45),
+        worker_command: Some(vec!["/bin/true".to_string()]),
+        reduced_containment_acknowledged: Some(true),
+        ..Default::default()
+    };
+    let cfg = Config::from_raw(raw, &LoadContext::default()).expect("config");
+    assert_eq!(cfg.review_history_retention_days, 45);
+}
+
+#[test]
+fn review_history_zero_retention_is_rejected() {
+    let raw = RawConfig {
+        review_history_retention_days: Some(0),
+        worker_command: Some(vec!["/bin/true".to_string()]),
+        reduced_containment_acknowledged: Some(true),
+        ..Default::default()
+    };
+    let err = Config::from_raw(raw, &LoadContext::default()).expect_err("zero must fail");
+    let msg = format!("{err}");
+    assert!(
+        msg.contains("review_history_retention_days must be > 0"),
+        "unexpected error: {msg}"
+    );
+}
+
+#[test]
 fn git_author_config_trims_values_and_treats_empty_as_absent() {
     let raw = RawConfig {
         git_author_name: Some("  Ops Bot  ".to_string()),
