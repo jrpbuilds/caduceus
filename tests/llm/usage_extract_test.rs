@@ -5,7 +5,7 @@
 //! §3 worked-example token shape: prompt 1000 incl. 200 cached,
 //! completion 50 incl. 10 reasoning, total 1050).
 //!
-//! Tier-2 DeepSeek direct and Z.ai shapes below are synthetic
+//! Tier-2 DeepSeek direct, Z.ai, and Mistral shapes below are synthetic
 //! wiremock fixtures built from each provider's documented
 //! usage schema, not live captures; live-capture replacement
 //! is tracked in the Tier-2 prep (a details-absent live
@@ -505,6 +505,102 @@ async fn zai_cached_zero_is_a_known_leg() {
     }))
     .await;
     assert_eq!(usage.input_uncached, Some(1000));
+    assert_eq!(usage.cache_read, Some(0), "reported zero is a known leg");
+    assert_eq!(usage.cache_write, None);
+    assert_eq!(usage.reasoning, None);
+    assert!(
+        !usage.legs_complete,
+        "write/reasoning legs still unreported"
+    );
+}
+
+/// Mistral Large standard card as documented in the Mistral
+/// docs pricing FAQ (fetched 2026-12-18): $0.50 input /
+/// $1.50 output per Mtok, cached input at the generic
+/// 10%-of-input rule. Test-rate card only; operators declare
+/// the card for their configured endpoint variant.
+fn mistral_large_rates() -> UsdRates {
+    UsdRates {
+        input_nano: 500_000_000,
+        cache_read_nano: 50_000_000,
+        cache_write_nano: None,
+        output_nano: 1_500_000_000,
+        reasoning_nano: None,
+        long_context: None,
+    }
+}
+
+#[tokio::test]
+async fn mistral_cached_present_shape_derives_legs_and_judges_estimated() {
+    // Mistral documented native shape served on the
+    // OpenAI-compat base: prompt incl. cached (64-token
+    // blocks), audio detail ignored, service_tier ignored
+    // for judging; no reasoning count, no cache-write.
+    let usage = usage_of(json!({
+        "prompt_tokens": 1024,
+        "completion_tokens": 50,
+        "total_tokens": 1074,
+        "prompt_tokens_details": {"audio_tokens": 64, "cached_tokens": 256},
+        "prompt_audio_seconds": 0,
+        "service_tier": "standard"
+    }))
+    .await;
+    assert_eq!(
+        usage.input_uncached,
+        Some(768),
+        "prompt minus cached subset"
+    );
+    assert_eq!(usage.cache_read, Some(256));
+    assert_eq!(usage.cache_write, None, "implicit prefix caching");
+    assert_eq!(usage.output_visible, Some(50));
+    assert_eq!(usage.reasoning, None);
+    assert!(!usage.legs_complete, "structurally Estimated on this row");
+    assert_eq!(usage.upstream_micro_usd, None);
+    assert_eq!(usage.reported_charged_micro_usd, None);
+
+    let (micro_usd, source, legs_complete) =
+        judge_response(Some(&usage), Some(&mistral_large_rates()));
+    assert_eq!(micro_usd, 472, "768 input + 256 cached + 50 output");
+    assert_eq!(source, CostSource::Estimated);
+    assert!(!legs_complete);
+}
+
+#[tokio::test]
+async fn mistral_cold_cached_omitted_prices_prompt_at_input_superset() {
+    // Cold request: cached_tokens omitted on miss (compat
+    // bare-trio twin of the cached shape judging identically
+    // to Z.ai details-absent): legs unknown, prompt prices
+    // whole at the input rate, labelled Estimated.
+    let usage = usage_of(json!({
+        "prompt_tokens": 1024,
+        "completion_tokens": 50,
+        "total_tokens": 1074
+    }))
+    .await;
+    assert_eq!(usage.input_uncached, None);
+    assert_eq!(usage.cache_read, None);
+    assert_eq!(usage.cache_write, None);
+    assert_eq!(usage.output_visible, Some(50));
+    assert_eq!(usage.reasoning, None);
+    assert!(!usage.legs_complete);
+
+    let (micro_usd, source, legs_complete) =
+        judge_response(Some(&usage), Some(&mistral_large_rates()));
+    assert_eq!(micro_usd, 587, "1024 at input (cached inside) + 50 output");
+    assert_eq!(source, CostSource::Estimated);
+    assert!(!legs_complete);
+}
+
+#[tokio::test]
+async fn mistral_cached_zero_is_a_known_leg() {
+    let usage = usage_of(json!({
+        "prompt_tokens": 1024,
+        "completion_tokens": 50,
+        "total_tokens": 1074,
+        "prompt_tokens_details": {"cached_tokens": 0}
+    }))
+    .await;
+    assert_eq!(usage.input_uncached, Some(1024));
     assert_eq!(usage.cache_read, Some(0), "reported zero is a known leg");
     assert_eq!(usage.cache_write, None);
     assert_eq!(usage.reasoning, None);
