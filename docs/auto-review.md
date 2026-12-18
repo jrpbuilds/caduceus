@@ -111,6 +111,9 @@ silently ignoring it:
   already be reviewed. A PR merged before the first poll after it leaves
   draft still gets no review (closed/merged rows are never admitted), and
   `cancel_if_merged` (default) suppresses a review whose PR merges mid-run.
+- Ambiguous CI payloads (unrecognized states/conclusions, envelopes
+  claiming unseen checks) defer admission fail-closed and re-evaluate on
+  the next poll; they are never recorded as failures.
 - A green re-run of a previously failed SHA (same commit) is not auto-admitted;
   use `/caduceus review` or push a new head.
 - Optional check failures block (no required-checks-only filter).

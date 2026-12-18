@@ -56,7 +56,7 @@ fn review_store(state_dir: &Path) -> ReviewStore {
     ReviewStore::open(state_dir).expect("review store opens")
 }
 
-fn init_bare_remote(remote: &Path) -> (String, String) {
+fn init_bare_remote(remote: &Path) -> (String, String, String) {
     std::fs::create_dir_all(remote).expect("mkdir");
     let status = Command::new("git")
         .args(["init", "--bare", "-b", "main"])
@@ -95,7 +95,14 @@ fn init_bare_remote(remote: &Path) -> (String, String) {
     run(&["remote", "add", "origin", &remote.display().to_string()]);
     run(&["push", "origin", "main"]);
     run(&["push", "origin", "feature"]);
-    (base, tip)
+    run(&["checkout", "main"]);
+    run(&["checkout", "-b", "feature2"]);
+    std::fs::write(work.join("c.txt"), "c").unwrap();
+    run(&["add", "c.txt"]);
+    run(&["commit", "-m", "C"]);
+    let tip2 = run(&["rev-parse", "HEAD"]);
+    run(&["push", "origin", "feature2"]);
+    (base, tip, tip2)
 }
 
 fn pr_row(pr: u64, head: &str, base: &str) -> serde_json::Value {
@@ -165,6 +172,7 @@ struct GateHarness {
     remote_dir: std::path::PathBuf,
     base_sha: String,
     tip_sha: String,
+    tip2_sha: String,
 }
 
 impl GateHarness {
@@ -175,7 +183,7 @@ impl GateHarness {
         cfg.repo_storage_root = root.join("repos");
         cfg.git_timeout_seconds = 30;
         let remote_dir = root.join("origin.git");
-        let (base_sha, tip_sha) = init_bare_remote(&remote_dir);
+        let (base_sha, tip_sha, tip2_sha) = init_bare_remote(&remote_dir);
         let store = review_store(&root.join("state"));
         Self {
             cfg,
@@ -184,6 +192,7 @@ impl GateHarness {
             remote_dir,
             base_sha,
             tip_sha,
+            tip2_sha,
         }
     }
 
@@ -482,13 +491,13 @@ async fn pending_admission_consumes_budget() {
     // re-discovered next tick.
     h.mount_pulls(vec![
         pr_row(1, &h.tip_sha, &h.base_sha),
-        pr_row(2, &h.base_sha, &h.base_sha),
+        pr_row(2, &h.tip2_sha, &h.base_sha),
     ])
     .await;
     let (st, ck) = pending_ci();
     h.mount_ci(&h.tip_sha, st, ck).await;
     let (st2, ck2) = empty_ci();
-    h.mount_ci(&h.base_sha, st2, ck2).await;
+    h.mount_ci(&h.tip2_sha, st2, ck2).await;
 
     let remote = h.remote_url();
     let stats = poll_review_step_for_tests(
@@ -510,7 +519,40 @@ async fn pending_admission_consumes_budget() {
         stats.budget_exhausted,
         "the pending admission must spend the single budget slot"
     );
-    assert_eq!(h.store.review_queue_snapshot().unwrap().entries.len(), 1);
+    // Identity, not just aggregates: the queued entry must be the
+    // pending-CI head (PR 1), proving its admission spent the slot
+    // rather than the sibling's absent-CI admission.
+    let entries = h.store.review_queue_snapshot().unwrap().entries;
+    assert_eq!(entries.len(), 1);
+    let entry = entries.values().next().expect("one queued entry");
+    assert_eq!(entry.target.pull_request, 1);
+    assert_eq!(entry.target.head_sha, h.tip_sha);
+}
+
+#[tokio::test]
+async fn unknown_rollup_defers_without_durable_record() {
+    // Fail-closed: an envelope claiming unseen checks (total_count
+    // 2, empty runs) rolls up Unknown — admission defers, nothing
+    // queues, and no durable CI rejection is recorded (the next
+    // poll re-evaluates).
+    let h = GateHarness::start("ci-unknown").await;
+    h.mount_pulls(vec![pr_row(7, &h.tip_sha, &h.base_sha)])
+        .await;
+    let st = serde_json::json!({"state": "pending", "total_count": 0, "statuses": []});
+    let ck = serde_json::json!({"total_count": 2, "check_runs": []});
+    h.mount_ci(&h.tip_sha, st, ck).await;
+    let stats = h.poll().await;
+    assert_eq!(stats.admitted, 0);
+    assert_eq!(stats.ci_lookup_failed, 1);
+    assert!(h.store.review_queue_snapshot().unwrap().entries.is_empty());
+    let repo = RepositoryId {
+        owner: "owner".to_string(),
+        repo: "r".to_string(),
+    };
+    assert!(
+        h.store.ci_rejected_head_shas(&repo, 7).unwrap().is_empty(),
+        "unknown must not be recorded as a durable CI failure"
+    );
 }
 
 #[tokio::test]

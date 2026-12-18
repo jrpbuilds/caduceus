@@ -998,11 +998,14 @@ enum CiGateOutcome {
 ///
 /// Semantics with `require_ci_pass`: the gate holds back only
 /// heads whose CI is already known-red (durable rejection).
-/// Pending CI admits immediately — waiting for a green
+/// Genuinely pending CI admits immediately — waiting for a green
 /// observation loses fast-merged PRs entirely (the ready+green
 /// window can be narrower than one poll), and a review of a
 /// head whose CI later fails still publishes useful findings
-/// (`cancel_if_merged` suppression is unaffected).
+/// (`cancel_if_merged` suppression is unaffected). Ambiguous
+/// rollups (`CiRollup::Unknown`: unrecognized states/conclusions,
+/// envelopes claiming unseen checks) stay fail-closed — defer
+/// admission and re-evaluate next poll, like a Retryable lookup.
 #[allow(clippy::too_many_arguments)]
 async fn apply_ci_gate(
     client: &Client,
@@ -1020,6 +1023,17 @@ async fn apply_ci_gate(
     }
     match fetch_ci_rollup(client, owner, name, head_sha).await {
         Ok(CiRollup::Absent | CiRollup::Success | CiRollup::Pending) => Ok(CiGateOutcome::Admit),
+        Ok(CiRollup::Unknown) => {
+            warn!(
+                target: "caduceus",
+                repo = repo,
+                pr = pr_number,
+                head_sha = head_sha,
+                "review discovery: CI rollup unknown; skipping target (next poll retries)"
+            );
+            stats.ci_lookup_failed += 1;
+            Ok(CiGateOutcome::Skipped)
+        }
         Ok(CiRollup::Failure) => {
             let repository = RepositoryId {
                 owner: owner.to_string(),
