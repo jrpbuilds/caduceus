@@ -13,10 +13,15 @@ use std::sync::Arc;
 
 use sha2::{Digest, Sha256};
 
+use crate::infra::error::CaduceusResult;
 use crate::review::RepositoryId;
 
 /// Cache discriminant for unauthenticated clients.
 pub const ANON_CACHE_DISCRIMINANT: &str = "anon";
+
+/// Boxed future for [`AuthProvider::accessible_repos`].
+pub type AccessibleReposFuture<'a> =
+    Pin<Box<dyn Future<Output = CaduceusResult<Option<Vec<String>>>> + Send + 'a>>;
 
 /// Seam-forward GitHub auth. Implementations must never log the
 /// bearer returned here.
@@ -38,6 +43,21 @@ pub trait AuthProvider: Send + Sync + fmt::Debug {
         repo: &'a RepositoryId,
     ) -> Pin<Box<dyn Future<Output = Option<String>> + Send + 'a>> {
         Box::pin(async move { self.bearer(repo).map(str::to_owned) })
+    }
+
+    /// Repositories visible to this credential, for API-based
+    /// repo discovery when no explicit repo list is configured.
+    /// `max_pages` is the caller's configured discovery page
+    /// budget (`discovery_max_pages`), honored the same way the
+    /// legacy `/user/repos` path honors it. `Ok(None)` = this
+    /// provider cannot answer discovery (static-token
+    /// credentials keep the legacy `/user/repos` path;
+    /// installation tokens are rejected there outright).
+    /// `Ok(Some(repos))` = non-archived full names from
+    /// App-native discovery. `Err` = discovery was attempted
+    /// and failed.
+    fn accessible_repos<'a>(&'a self, _max_pages: usize) -> AccessibleReposFuture<'a> {
+        Box::pin(async { Ok(None) })
     }
 
     /// Username presented to git credential prompts.

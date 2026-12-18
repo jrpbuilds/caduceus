@@ -97,7 +97,13 @@ impl Default for IssuePollOutcome {
 /// Discover the watched repositories for the current tick. If
 /// ``cfg.watched_repos`` is non-empty, return its validated
 /// sorted, case-insensitively deduplicated contents without any
-/// HTTP call. Otherwise paginate ``GET /user/repos?per_page=100
+/// HTTP call. Otherwise, under a GitHub App credential, list
+/// the App's installation repositories (the user-scoped
+/// ``GET /user/repos`` endpoint rejects App credentials
+/// outright, and the empty-repo bearer sends no credential at
+/// all — the combination produced anonymous rate-limit 403s
+/// and a discovery loop with zero repos polled). Under a
+/// static token, paginate ``GET /user/repos?per_page=100
 /// &sort=full_name`` until the response no longer carries a
 /// ``rel="next"`` Link header, dropping archived and disabled
 /// repositories, and capped at [`MAX_PAGES_PER_ENDPOINT`] pages.
@@ -108,6 +114,16 @@ impl Default for IssuePollOutcome {
 pub async fn discover_watched_repos(client: &Client, cfg: &Config) -> CaduceusResult<Vec<String>> {
     if !cfg.watched_repos.is_empty() {
         return Ok(validated_configured_repos(&cfg.watched_repos));
+    }
+    if let Some(repos) = client
+        .github_app_accessible_repos(cfg.discovery_max_pages as usize)
+        .await?
+    {
+        tracing::info!(
+            count = repos.len(),
+            "repository discovery via GitHub App installations"
+        );
+        return Ok(validated_configured_repos(&repos));
     }
     discover_via_api(client, cfg.discovery_max_pages as usize).await
 }
