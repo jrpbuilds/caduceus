@@ -216,6 +216,41 @@ fn bounded_writer_over_limit_sets_truncated() {
     );
 }
 
+#[test]
+fn bounded_writer_drops_writes_after_truncation() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("bw_multichunk.log");
+    let mut writer = BoundedTranscriptWriter::new(path.clone(), 100).expect("new");
+    writer.write_bytes(&[b'a'; 60]);
+    writer.write_bytes(&[b'b'; 60]);
+    assert!(
+        writer.truncated,
+        "second chunk should cross the cap and truncate"
+    );
+    writer.write_bytes(&[b'c'; 500]);
+    writer.write_bytes(&[b'd'; 500]);
+    let content = std::fs::read(&path).expect("read transcript");
+    assert!(
+        content.len() <= 100 + 64,
+        "transcript must stay at cap+marker after truncation, got {} bytes",
+        content.len()
+    );
+    assert!(
+        content.starts_with(&[b'a'; 60]),
+        "transcript head must keep the first chunk"
+    );
+    assert!(
+        !content.contains(&0),
+        "transcript must not contain a sparse NUL hole"
+    );
+    let err = writer.finalize().expect_err("finalize should fail");
+    let msg = format!("{err:?}");
+    assert!(
+        msg.contains("1000 further bytes dropped"),
+        "error must report dropped bytes, got {msg}"
+    );
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn bounded_writer_write_failure() {
@@ -250,13 +285,14 @@ fn bounded_writer_truncation_takes_precedence() {
     let data = vec![b'a'; 100];
     writer.write_bytes(&data);
     assert!(writer.truncated, "should be truncated");
-    // Now replace file handle with /dev/full so further writes fail.
+    // Now replace file handle with /dev/full. Post-truncation writes
+    // are dropped without touching the file, so the /dev/full handle
+    // is never written and no write failure is counted.
     writer.file = std::fs::File::open("/dev/full").expect("open /dev/full");
     writer.write_bytes(b"more data");
-    assert!(
-        writer.write_failures > 0,
-        "write_failures should be > 0, got {}",
-        writer.write_failures
+    assert_eq!(
+        writer.write_failures, 0,
+        "dropped writes must not count as write failures"
     );
     let err = writer.finalize().expect_err("finalize should fail");
     let msg = format!("{err:?}");

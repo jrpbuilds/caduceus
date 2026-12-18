@@ -156,16 +156,19 @@ pub fn truncate_transcript(path: &Path, max_bytes: u64) -> CaduceusResult<bool> 
 // BoundedTranscriptWriter — bounded worker output capture
 
 /// Bounded writer that wraps a transcript file with a byte cap.
-/// Writes that would exceed the cap trigger truncation; subsequent
-/// writes are still appended (to keep the drain running) but the
-/// truncated flag is set. On `finalize()`, reports truncation or
-/// write failures as an error so the caller can surface them.
+/// A write that exceeds the cap triggers truncation to the first
+/// `max_bytes` plus a marker; subsequent writes are dropped
+/// (counted in `dropped_bytes`) so the drain keeps running without
+/// growing the file past the cap. On `finalize()`, reports
+/// truncation or write failures as an error so the caller can
+/// surface them.
 #[derive(Debug)]
 pub struct BoundedTranscriptWriter {
     pub file: File,
     path: PathBuf,
     max_bytes: u64,
     pub truncated: bool,
+    pub dropped_bytes: u64,
     pub write_failures: u64,
 }
 
@@ -179,6 +182,7 @@ impl BoundedTranscriptWriter {
             path,
             max_bytes,
             truncated: false,
+            dropped_bytes: 0,
             write_failures: 0,
         })
     }
@@ -187,19 +191,23 @@ impl BoundedTranscriptWriter {
     /// `write_failures` and returns (does NOT propagate — the drain
     /// must keep running). After a successful append, checks the file
     /// size; if it exceeds `max_bytes`, calls [`truncate_transcript`]
-    /// and sets `truncated = true`.
+    /// and sets `truncated = true`. Once truncated, writes are
+    /// dropped (counted in `dropped_bytes`) without touching the
+    /// file, so the transcript never grows past the cap.
     pub fn write_bytes(&mut self, bytes: &[u8]) {
+        if self.truncated {
+            self.dropped_bytes = self.dropped_bytes.saturating_add(bytes.len() as u64);
+            return;
+        }
         if append_transcript(&mut self.file, bytes).is_err() {
             self.write_failures += 1;
             return;
         }
         let _ = self.file.flush();
-        if !self.truncated {
-            if let Ok(meta) = fs::symlink_metadata(&self.path) {
-                if meta.len() > self.max_bytes {
-                    if let Ok(true) = truncate_transcript(&self.path, self.max_bytes) {
-                        self.truncated = true;
-                    }
+        if let Ok(meta) = fs::symlink_metadata(&self.path) {
+            if meta.len() > self.max_bytes {
+                if let Ok(true) = truncate_transcript(&self.path, self.max_bytes) {
+                    self.truncated = true;
                 }
             }
         }
@@ -213,9 +221,17 @@ impl BoundedTranscriptWriter {
     /// - `Ok(())` otherwise.
     pub fn finalize(self) -> CaduceusResult<()> {
         if self.truncated {
+            let stderr = if self.dropped_bytes > 0 {
+                format!(
+                    "transcript truncated at {} bytes; {} further bytes dropped",
+                    self.max_bytes, self.dropped_bytes
+                )
+            } else {
+                format!("transcript truncated at {} bytes", self.max_bytes)
+            };
             return Err(CaduceusError::Worker {
                 context: "supervisor:transcript:truncated",
-                stderr: format!("transcript truncated at {} bytes", self.max_bytes),
+                stderr,
             });
         }
         if self.write_failures > 0 {
