@@ -420,3 +420,41 @@ fn mode_not_preserved_exit_code_is_one() {
     };
     assert_eq!(err.exit_code(), std::process::ExitCode::from(1));
 }
+
+#[test]
+fn config_missing_section_display_keeps_prefix_and_wording() {
+    let err = CaduceusError::ConfigMissingSection {
+        path: "/home/test/.hermes/config.yaml".to_string(),
+    };
+    // Byte-identical to the pre-typed `Config` rendering,
+    // `caduceus configuration error: ` prefix included (CAD-57 S3).
+    assert_eq!(
+        err.to_string(),
+        "caduceus configuration error: Hermes config at \
+         /home/test/.hermes/config.yaml has no 'caduceus:' section"
+    );
+}
+
+#[test]
+fn config_missing_section_debug_scrubs_path() {
+    let err = CaduceusError::ConfigMissingSection {
+        path: "/home/test/GITHUB_TOKEN=hunter2".to_string(),
+    };
+    let rendered = format!("{err:?}");
+    assert!(rendered.contains("ConfigMissingSection"), "got: {rendered}");
+    assert!(
+        !rendered.contains("hunter2"),
+        "credential leaked: {rendered}"
+    );
+}
+
+#[test]
+fn config_missing_section_classifies_as_infrastructure() {
+    let err = CaduceusError::ConfigMissingSection {
+        path: "/x/config.yaml".to_string(),
+    };
+    assert!(matches!(
+        caduceus::daemon::orchestration::failure_class::classify_error(&err),
+        caduceus::daemon::orchestration::failure_class::FailureClass::Infrastructure
+    ));
+}

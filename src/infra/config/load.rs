@@ -91,7 +91,7 @@ pub(crate) fn load_raw_from_candidates(
                 }
                 match load_raw_from(path) {
                     Ok(raw) => return Ok(raw),
-                    Err(other) if is_missing_caduceus_section(&other) => {
+                    Err(CaduceusError::ConfigMissingSection { .. }) => {
                         // Hermes file present but no caduceus section.
                         // Per the task, fall through only if a
                         // standalone source also exists.
@@ -146,20 +146,16 @@ pub(crate) fn load_raw_from(path: &Path) -> CaduceusResult<RawConfig> {
     parse_raw_from_text(&text, path)
 }
 
-/// Needles for the "no `caduceus:` section" errors produced by
-/// [`caduceus_section`]. Both the loader
-/// (`load_raw_from_candidates`) and `doctor --config-check`
-/// (`load_config_section_from_env`) substring-match these to
-/// decide fall-through to the standalone candidate, so the
-/// construction sites below and the match sites must share one
-/// spelling.
-const SECTION_MISSING_NEEDLE: &str = "missing 'caduceus:' section";
-const SECTION_ABSENT_NEEDLE: &str = "has no 'caduceus:' section";
+// The "no `caduceus:` section" signal is the typed
+// `CaduceusError::ConfigMissingSection` variant (CAD-57 S3):
+// both walks match on it directly, so no shared spelling
+// between construction and match sites can drift.
 
 /// Unwrap the caduceus section from a parsed document. Shared by
 /// the load path and `doctor --config-check` so both see the same
-/// shape. Error strings are the existing load-path strings,
-/// unchanged.
+/// shape. The missing-section signal is the typed
+/// `ConfigMissingSection` variant; all other error strings are
+/// the existing load-path strings, unchanged.
 pub(crate) fn caduceus_section(
     outer: &serde_yaml::Value,
     source_path: &Path,
@@ -172,13 +168,15 @@ pub(crate) fn caduceus_section(
     })?;
     if map.contains_key("caduceus") {
         // Hermes-shaped file: extract the ``caduceus:`` mapping.
-        let section = map.get("caduceus").ok_or_else(|| {
-            CaduceusError::Config(format!(
-                "{} in {}",
-                SECTION_MISSING_NEEDLE,
-                source_path.display()
-            ))
-        })?;
+        // `contains_key` above ⇒ `get` is `Some` on this same
+        // immutable map; the `None` arm is unreachable but carries
+        // the same typed signal (its former distinct wording was
+        // never observable — CAD-57 S3 reachability check).
+        let section = map
+            .get("caduceus")
+            .ok_or_else(|| CaduceusError::ConfigMissingSection {
+                path: source_path.display().to_string(),
+            })?;
         return Ok(section.clone());
     }
     // Standalone-shaped file: every top-level key is part of the
@@ -202,26 +200,17 @@ pub(crate) fn caduceus_section(
                     | "mcp"
                     | "tts"
             ) {
-                return Err(CaduceusError::Config(format!(
-                    "Hermes config at {} {}",
-                    source_path.display(),
-                    SECTION_ABSENT_NEEDLE
-                )));
+                return Err(CaduceusError::ConfigMissingSection {
+                    path: source_path.display().to_string(),
+                });
             }
         }
     }
     Ok(outer.clone())
 }
 
-/// Sentinel substrings identifying "Hermes file without a
-/// `caduceus:` section" errors. Defined once here and used at both
-/// the construction sites (`caduceus_section`) and the two walk
-/// sites that fall through to the standalone candidate, so a
-/// rewording cannot silently break the fall-through.
-fn is_missing_caduceus_section(err: &CaduceusError) -> bool {
-    matches!(err, CaduceusError::Config(msg)
-        if msg.contains(SECTION_MISSING_NEEDLE) || msg.contains(SECTION_ABSENT_NEEDLE))
-}
+// Fall-through detection at both walk sites matches on the
+// `ConfigMissingSection` variant directly (no helper needed).
 
 /// Read one file and return its unwrapped caduceus section.
 pub fn read_config_section(path: &Path) -> CaduceusResult<serde_yaml::Value> {
@@ -317,7 +306,7 @@ pub fn load_config_section_from_env(
                 }
                 match read_config_section(path) {
                     Ok(section) => return Ok((path.clone(), section)),
-                    Err(other) if is_missing_caduceus_section(&other) => {
+                    Err(CaduceusError::ConfigMissingSection { .. }) => {
                         hermes_seen_without_section = true;
                     }
                     Err(other) => return Err(other),
