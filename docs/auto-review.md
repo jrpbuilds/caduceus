@@ -52,6 +52,13 @@ auto_review:
   #   calls: 384
   #   tool_bytes: 4194304
   #   tokens: 3400000
+  # usd_ceiling: 2.50  # dollars per review — omit (default) for no USD ceiling; integer micro-USD accounting internally
+  # usd_rates:  # standard undiscounted manufacturer rates, required while usd_ceiling is set (see "USD ceiling and standard rates")
+  #   deepseek-flash-latest:
+  #     input: "0.30"        # $/Mtok decimal strings, non-negative, at most 9 fractional digits
+  #     cache_read: "0.006"
+  #     cache_write: "0.30"
+  #     output: "1.20"
 ```
 
 Before enabling, run `caduceus doctor` to confirm OCI readiness.
@@ -327,12 +334,109 @@ failure, not a silent ignore.
 | `auto_review.budget_preset` | enum | `recommended` | `BudgetPreset` | Per-review budget posture: `recommended` (default) is behaviour-identical to the pre-preset config; `frugal` scales the finder loop's bucket walls geometry-preserving (rounds `max(0.6×bucket, 30)`, tokens/calls by the same effective ratio, tool bytes unchanged) and defaults `token_ceiling` to `3000000`; `expert` keeps the recommended walls and honours `auto_review.limits`. Any other value is a hard config error at load |
 | `auto_review.limits` | block | absent (no overrides) | `ExpertLimits` | Expert per-field loop-budget overrides (`rounds`/`calls`/`tool_bytes`: `usize`, `tokens`: `u64`); each present field replaces that bucket wall, absent fields keep the recommended wall. Present without `budget_preset: expert` is rejected at load; every value must be `> 0` |
 | `auto_review.token_ceiling` | `u64` | `6000000` (`3000000` under `budget_preset: frugal`) | `DEFAULT_TOKEN_CEILING` / `DEFAULT_TOKEN_CEILING_FRUGAL` | Per-review token ceiling, enforced at stage launch points; an explicit value always wins over the preset default. We recommend leaving this at the default for the best experience: the default is set high so reviews complete properly on projects of any size, and the ceiling only binds on a review whose lanes fail to converge. Enforcement: each finder lane's token wall is capped at this value, and once cumulative spend reaches it the verifier and synth stages are skipped rather than started; the published review then reports the ceiling and its partial coverage. A review never hard-fails mid-run because of this limit. Note the finder lanes run concurrently, so finder-stage spend can overshoot the ceiling before the cumulative check fires — lower it to bound worst-case per-review cost (at the extreme, e.g. `100000`, most reviews publish partial coverage); raise it if your reviews legitimately need more room (the per-review wall-clock limit still applies). Must be `> 0`; `0` is rejected at load |
+| `auto_review.usd_ceiling` | decimal dollars | absent (no USD ceiling) | `:329` (`RawAutoReviewConfig`) | Per-review USD ceiling in dollars (e.g. `2.50`); converted to integer micro-USD at load. Must be finite and `> 0`. Setting it requires `auto_review.usd_rates` with entries covering both the finder and verifier models (see "USD ceiling and standard rates") |
+| `auto_review.usd_rates` | map of rate blocks | absent | `:336, :346` (`UsdRates`) | Standard undiscounted per-model rates in nano-USD per million tokens, keyed by the resolved model name (or LiteLLM proxy alias). Required while `usd_ceiling` is set; `input`/`output` always required, `cache_read` required while the ceiling is set, `cache_write` defaults to the `input` rate and `reasoning` to the `output` rate when absent; optional `long_context` tier. Rates are parsed from plain non-negative decimal $/Mtok strings (≤9 fractional digits); zero is legal and declares a free model. See "USD ceiling and standard rates" |
 | `max_reviews_per_tick` | `u32` | `worker_parallelism × 4` | `:378` | Top-level; `0` = unbounded |
 | `worker_parallelism` | `u32` | `1` | `:415` | Top-level global pool permits (all repos, issues + reviews) |
 | `per_repo_parallelism` | `u32` | `1` | `:433` | Top-level per-repo cap **per tick process** (overlapping ticks multiply it host-wide); effective same-repo concurrency per process = `min(global permits available, per_repo_parallelism)`; must be `> 0` |
 | `state_backend` | `String` | `"json"` | `:319` | `"json"` or `"sqlite"`; review supports both |
 | `executor_mode` | `ExecutorKind` | `TrustedHost` | `:425` | Auto Review requires `oci` |
 | `sandbox` | block | absent | `:136, :437` | Required when `executor_mode: oci` |
+
+### USD ceiling and standard rates
+
+`auto_review.usd_ceiling` caps estimated per-review spend at a dollar budget
+alongside the token ceiling. Spend is **judged at standard manufacturer list
+rates** — the undiscounted rates you declare in `auto_review.usd_rates` — so
+the ceiling means the same thing regardless of which provider or gateway
+routed the request: discounts, negotiated pricing, free tiers and BYOK fee
+pass-through never move the judged figure. Upstream-reported charges are kept
+as telemetry only.
+
+Judging precedence, highest first:
+
+1. an upstream-reported undiscounted inference cost, when the provider
+   reports one;
+2. the canonical token legs (uncached input, cache read/write, visible
+   output, reasoning) priced at your declared standard rates;
+3. a partial-legs estimate (observed legs priced at the same rates; the
+   unobserved legs are not invented);
+4. a totals-only fallback (reported prompt/completion totals, or total
+   tokens at the higher of the input/output rates);
+5. no usable usage at all: judged $0 and counted as missing coverage — the
+   published review carries a `USD ceiling: N response(s) reported no usable
+   usage (judged $0, missing coverage)` note whenever a ceiling is set, so
+   blind spend is never silent.
+
+Rate format: each `usd_rates` entry is keyed by the exact model name the
+review resolves (the LiteLLM proxy alias when routed through a proxy — see
+below) and holds decimal $/Mtok strings. `input` and `output` are always
+required; `cache_read` is required while `usd_ceiling` is set; `cache_write`
+defaults to the `input` rate and `reasoning` to the `output` rate. An optional
+`long_context` block (`input`/`output` required, `threshold_tokens` required
+and `> 0`, the rest defaulting as above) prices requests whose billable input
+reaches the threshold at the long-context tier. A rate of `"0"` is legal and
+declares a free model. Setting `usd_ceiling` without `usd_rates`, without a
+`cache_read` rate, or without entries for both the finder model
+(`llm.model`) and the verifier model (`llm.verifier_model`, falling back to
+the finder model) is a load error.
+
+Time-varying pricing (peak/off-peak multipliers): declare the single
+**standard (base/off-peak) list rate** per model. Judging always uses that
+one rate, so a peak-hour review is judged at the base rate even if the wallet
+was charged double — the ceiling bounds standard-rate spend, not wallet spend.
+
+Required-fields summary per Tier 1 provider row (the token-leg fields the
+client extracts; your rate entry must cover every leg the row can report):
+
+| Provider row | Legs reported | Rate entry must declare |
+|---|---|---|
+| Experiential (OpenAI-wire) | input (split uncached/cache-read/cache-write), output (visible + reasoning), `cost` charged witness | `input`, `output`, `cache_read` while ceiling set; `cache_write`/`reasoning` optional (default to `input`/`output`) |
+| OpenRouter (OpenAI-wire) | input/output totals (no cache detail in the standard shape), `cost`, `cost_details.upstream_inference_*` witnesses, `is_byok` | `input`, `output`, `cache_read` while ceiling set (priced at $0 for unreported cache legs) |
+| LiteLLM proxy (standard OpenAI-wire shape) | same standard shape as the underlying route; `response_cost` is charged telemetry only | key the entry by the proxy **alias** with the underlying model's standard rates |
+
+LiteLLM routing example — point Caduceus at the proxy and key rates by alias:
+
+```yaml
+# in the LiteLLM proxy config:
+model_list:
+  - model_name: caduceus-finder
+    litellm_params:
+      model: anthropic/claude-haiku-4-5
+      api_key: ...
+  - model_name: caduceus-verifier
+    litellm_params:
+      model: openai/gpt-5-mini
+      api_key: ...
+```
+
+```yaml
+llm:
+  base_url: http://litellm-proxy:4000/v1
+  model: caduceus-finder
+  verifier_model: caduceus-verifier
+auto_review:
+  enabled: true
+  usd_ceiling: 2.50
+  usd_rates:
+    caduceus-finder:        # replace with the underlying model's verified standard rates (values above are illustrative)
+      input: "1.00"
+      cache_read: "0.10"
+      cache_write: "1.25"
+      output: "5.00"
+    caduceus-verifier:
+      input: "0.25"
+      cache_read: "0.025"
+      output: "2.00"
+```
+
+Maintainer-verified standard rate entries (list prices, undiscounted; refresh
+on provider price changes and re-verify before editing):
+
+| Model | input | cache_read | cache_write | output | Provenance |
+|---|---|---|---|---|---|
+| `deepseek-flash-latest` (Experiential route) | `0.30` | `0.006` | `0.30` | `1.20` | Experiential catalogue, fetched 2026-12-18 |
+| `deepseek/deepseek-v4.1-flash-1214` (OpenRouter route) | `0.034` | `0.0135` | — | `0.55` | OpenRouter models API, fetched 2026-12-18 |
 
 ### The `autoreview` label
 
