@@ -51,6 +51,7 @@ Reply with exactly one JSON object and nothing else:\n\
 
 /// Per-cluster verifier inputs. Deliberately no instruction
 /// field: the verifier has no operator-instruction surface.
+#[derive(Clone)]
 pub struct VerifierInputs<'a> {
     pub voice_cfg: &'a Config,
     /// LLM API key value for egress redaction, if any.
@@ -65,6 +66,12 @@ pub struct VerifierInputs<'a> {
     /// clusters publish `BudgetExhausted` rows unsent once
     /// the accumulation reaches the cap.
     pub token_cap: u64,
+    /// Countable tokens already spent by earlier clusters in
+    /// this stage run (L4): `verify_clusters` sets it on a
+    /// cloned copy per cluster; direct `verify_cluster`
+    /// callers leave it 0. The repair-send guard sums it
+    /// with the current cluster's usage.
+    pub stage_before: u64,
 }
 
 impl std::fmt::Debug for VerifierInputs<'_> {
@@ -74,6 +81,7 @@ impl std::fmt::Debug for VerifierInputs<'_> {
             .field("cancel", &self.cancel.is_some())
             .field("deadline", &self.deadline)
             .field("token_cap", &self.token_cap)
+            .field("stage_before", &self.stage_before)
             .finish_non_exhaustive()
     }
 }
@@ -412,16 +420,18 @@ pub async fn verify_cluster<C: ChatClient>(
         Err(error) => {
             // One repair round: bounded validation feedback
             // only — the failed reply is never echoed back.
-            // L4 edge: a first send that alone reaches the
-            // stage cap must not spend the repair send either
-            // (the stage accumulation itself lives in
-            // `verify_clusters`' loop-top check).
+            // L4 edge: once the stage accumulation (earlier
+            // clusters plus this send) reaches the cap, the
+            // repair send must not fire either; the loop-top
+            // check in `verify_clusters` stops later clusters.
             let cluster_tokens: u64 = usage
                 .iter()
                 .filter_map(|u| u.as_ref())
                 .map(countable_tokens)
                 .fold(0u64, u64::saturating_add);
-            if inputs.token_cap > 0 && cluster_tokens >= inputs.token_cap && cluster_tokens > 0 {
+            if inputs.token_cap > 0
+                && inputs.stage_before.saturating_add(cluster_tokens) >= inputs.token_cap
+            {
                 return Ok(error_row(
                     GateErrorClass::BudgetExhausted,
                     1,
@@ -532,7 +542,9 @@ pub async fn verify_clusters<C: ChatClient>(
             out.push(budget_row());
             continue;
         }
-        let row = verify_cluster(client, model, rep, prep, tools, inputs).await?;
+        let mut per_cluster = inputs.clone();
+        per_cluster.stage_before = verifier_tokens;
+        let row = verify_cluster(client, model, rep, prep, tools, &per_cluster).await?;
         verifier_tokens = row
             .usage
             .iter()
