@@ -89,6 +89,22 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/).
 
 ### Changed
 
+- **`auto_review.budget_preset` scales review budgets
+  (recommended | frugal | expert).** Default
+  `recommended` is behaviour-identical to today (bucket
+  walls as derived, 6M token ceiling). `frugal` applies a
+  geometry-preserving scale (rounds ×0.6 floored at the
+  measured pooled t90 of 30 rounds; tokens/calls by the
+  same effective ratio, so token walls still bind after
+  rounds at measured burn rates) with a 3M
+  token-ceiling default; an explicit `token_ceiling`
+  always wins over the preset default. `expert` keeps
+  recommended walls and honours `auto_review.limits`
+  per-field overrides (`rounds`/`calls`/`tokens`/
+  `tool_bytes`); limits without `expert` are a load
+  error. The verifier gate threshold follows the scaled
+  bucket token wall. USD ceilings are deferred pending
+  provider cost-format research.
 - **Finder loop budgets derive from diff-size buckets
   (B0-B3).** Reviewable files and churn (added+deleted
   lines, now counted in prep) select the bucket at launch
