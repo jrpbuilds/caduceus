@@ -31,8 +31,8 @@ use caduceus::queue::{
 };
 use caduceus::readiness::{assemble_report, CheckId, CheckResult, CheckStatus};
 use caduceus::status::{
-    build_report, build_report_from_state, live_worker_from_heartbeat, render_human, render_json,
-    report, StatusDiagnostic, STATUS_SCHEMA_VERSION,
+    build_report, build_report_from_state, render_human, render_json, report, LiveWorker,
+    StatusDiagnostic, HEARTBEAT_STALE_SECONDS, STATUS_SCHEMA_VERSION,
 };
 use caduceus::worker_supervisor::{write_heartbeat_record, Heartbeat, HEARTBEAT_FILE_VERSION};
 use chrono::{DateTime, Utc};
@@ -54,6 +54,37 @@ fn sample_heartbeat(run_id: &str, target: &str, now: DateTime<Utc>) -> Heartbeat
         updated_at: now,
         target: target.to_string(),
         transcript_path: PathBuf::from(format!("/tmp/runs/{run_id}.log")),
+    }
+}
+
+/// Build a [`LiveWorker`] from a [`Heartbeat`] and the
+/// `now` time, for tests that drive the heartbeat path
+/// without touching the on-disk file. Test-local mirror
+/// of the production construction in
+/// `collect_live_workers` (`src/daemon/status.rs`); the
+/// staleness threshold comes from the published
+/// [`HEARTBEAT_STALE_SECONDS`] const so the threshold
+/// value cannot drift (#623 item 2). The production
+/// comparison itself is pinned through the disk path by
+/// `heartbeat_boundary_pins_production_path_within_margins`.
+/// Moved from `src/daemon/status.rs`, where it carried an
+/// `allow(dead_code)` for its test-only use.
+fn live_worker_from_heartbeat(record: &Heartbeat, now: DateTime<Utc>) -> LiveWorker {
+    let elapsed = now.signed_duration_since(record.updated_at);
+    let age_seconds = elapsed.num_seconds().max(0);
+    let freshness = if age_seconds <= HEARTBEAT_STALE_SECONDS {
+        "fresh".to_string()
+    } else {
+        "stale".to_string()
+    };
+    LiveWorker {
+        run_id: record.run_id.clone(),
+        issue: record.target.clone(),
+        pid: record.pid,
+        started_at: record.started_at,
+        updated_at: record.updated_at,
+        transcript_path: record.transcript_path.clone(),
+        freshness,
     }
 }
 
@@ -426,15 +457,16 @@ fn stale_heartbeat_surfaces_with_stale_marker() {
     std::fs::create_dir_all(&cfg.state_dir).expect("state dir");
     let runs_dir = cfg.state_dir.join("runs");
     std::fs::create_dir_all(&runs_dir).expect("runs dir");
-    // A heartbeat written 120 seconds ago is stale per
-    // the 90s contract window.
+    // A heartbeat older than the published staleness
+    // window is stale.
     let now = Utc::now();
+    let stale_age = chrono::Duration::seconds(HEARTBEAT_STALE_SECONDS + 30);
     let record = Heartbeat {
         version: HEARTBEAT_FILE_VERSION,
         run_id: "RUN-STALE".to_string(),
         pid: std::process::id(),
-        started_at: now - chrono::Duration::seconds(120),
-        updated_at: now - chrono::Duration::seconds(120),
+        started_at: now - stale_age,
+        updated_at: now - stale_age,
         target: "owner/repo#1".to_string(),
         transcript_path: PathBuf::from("/tmp/runs/RUN-STALE.log"),
     };
@@ -461,6 +493,74 @@ fn future_heartbeat_does_not_panic() {
     };
     let worker = live_worker_from_heartbeat(&record, now);
     assert_eq!(worker.freshness, "fresh");
+}
+
+#[test]
+fn heartbeat_freshness_boundary_uses_published_stale_const() {
+    // The fresh/stale boundary is exactly the published
+    // `HEARTBEAT_STALE_SECONDS` const: age == const is
+    // fresh, age == const + 1s is stale. Pins the const
+    // as the single threshold source (#623 item 2) — no
+    // literal threshold duplicated in this test file.
+    let now = Utc::now();
+    let at_boundary = sample_heartbeat(
+        "RUN-BOUNDARY",
+        "owner/repo#1",
+        now - chrono::Duration::seconds(HEARTBEAT_STALE_SECONDS),
+    );
+    assert_eq!(
+        live_worker_from_heartbeat(&at_boundary, now).freshness,
+        "fresh"
+    );
+    let past_boundary = sample_heartbeat(
+        "RUN-PAST-BOUNDARY",
+        "owner/repo#1",
+        now - chrono::Duration::seconds(HEARTBEAT_STALE_SECONDS + 1),
+    );
+    assert_eq!(
+        live_worker_from_heartbeat(&past_boundary, now).freshness,
+        "stale"
+    );
+}
+
+#[test]
+fn heartbeat_boundary_pins_production_path_within_margins() {
+    // Production-path companion to the exact-boundary
+    // mirror pin above: heartbeat files just inside /
+    // outside the published window must surface
+    // fresh / stale via `build_report` (the
+    // `collect_live_workers` comparison that ships).
+    // Offsets sit 2s inside / outside the const because
+    // `build_report` stamps its own `Utc::now()` at scan
+    // time — an exact-boundary disk assertion would be
+    // flaky by construction (sub-second scan delay
+    // crossing the boundary second). The exact `<=`
+    // boundary is pinned against the const by
+    // `heartbeat_freshness_boundary_uses_published_stale_const`.
+    let dir = tempdir().expect("tempdir");
+    let cfg = empty_config(dir.path());
+    std::fs::create_dir_all(&cfg.state_dir).expect("state dir");
+    let runs_dir = cfg.state_dir.join("runs");
+    std::fs::create_dir_all(&runs_dir).expect("runs dir");
+    let now = Utc::now();
+    for (run_id, age) in [
+        ("RUN-IN-WINDOW", HEARTBEAT_STALE_SECONDS - 2),
+        ("RUN-OUT-WINDOW", HEARTBEAT_STALE_SECONDS + 2),
+    ] {
+        let record = sample_heartbeat(run_id, "owner/repo#1", now - chrono::Duration::seconds(age));
+        let hb_path = runs_dir.join(format!("{run_id}.heartbeat"));
+        write_heartbeat_record(&record, &hb_path).expect("write");
+    }
+    let (report, _) = build_report(&cfg.state_dir, "json").expect("report");
+    let freshness = |run_id: &str| {
+        report
+            .live_workers
+            .iter()
+            .find(|w| w.run_id == run_id)
+            .map(|w| w.freshness.as_str())
+    };
+    assert_eq!(freshness("RUN-IN-WINDOW"), Some("fresh"));
+    assert_eq!(freshness("RUN-OUT-WINDOW"), Some("stale"));
 }
 
 #[test]
@@ -569,6 +669,92 @@ fn build_report_from_state_handles_synthetic_snapshot() {
     assert_eq!(report.last_http_status, Some(200));
     assert_eq!(report.next_head.as_deref(), Some("owner/repo#1"));
     assert_eq!(report.phases.get("queued"), Some(&1));
+}
+
+#[test]
+fn disk_and_synthetic_reports_agree_on_shared_fields() {
+    // #623 item 1 pin: the disk path (`build_report`) and
+    // the synthetic seam (`build_report_from_state`) over
+    // the SAME snapshots must agree on every field the
+    // synthetic core derives. Disk-only fields (readiness,
+    // live workers, review phases) are asserted separately
+    // so a future assembly drift on shared fields fails
+    // here instead of silently changing status output.
+    let dir = tempdir().expect("tempdir");
+    let cfg = empty_config(dir.path());
+    std::fs::create_dir_all(&cfg.state_dir).expect("state dir");
+    let now = Utc::now();
+    let mut state = QueueState::empty();
+    state
+        .entries
+        .insert("owner/repo#1".to_string(), entry(now, Phase::Queued, None));
+    let mut blocked = entry(now, Phase::NeedsAttention, None);
+    blocked.key.number = 2;
+    blocked.last_error = Some("main checkout is dirty".to_string());
+    blocked.blocked_source = Some("worktree/dirty_main".to_string());
+    blocked.blocked_recovery_hint =
+        Some("caduceus queue reset --force-finalization-reset owner/repo#2".to_string());
+    state.entries.insert("owner/repo#2".to_string(), blocked);
+    let meta = StateMeta {
+        version: caduceus::meta::META_VERSION,
+        last_tick_started: Some(now),
+        last_tick_finished: Some(now),
+        last_outcome: Some(TickOutcome::Failed),
+        last_http_status: Some(503),
+        next_allowed_poll_at: Some(now + chrono::Duration::seconds(120)),
+        last_reap_at: None,
+        last_reaped_count: 0,
+        rate_limit: Some(RateLimitObservation {
+            limit: Some(5000),
+            remaining: 4999,
+            reset_at: now + chrono::Duration::seconds(3600),
+            observed_at: now,
+        }),
+        last_error: Some("boom".to_string()),
+        recent_diagnostics: vec![caduceus::meta::DaemonDiagnostic {
+            timestamp: now,
+            code: "pin".to_string(),
+            issue_key: None,
+            message: "diag-a".to_string(),
+        }],
+    };
+    let synthetic = build_report_from_state(&cfg.state_dir, &meta, &state);
+    // Seed the same snapshots on disk and take the
+    // production path.
+    caduceus::meta::save(&cfg.state_dir, &meta).expect("save meta");
+    let queue_body = serialize_queue_state(&state).expect("serialise queue");
+    std::fs::write(cfg.state_dir.join("state.json"), queue_body).expect("write queue");
+    std::fs::create_dir_all(cfg.state_dir.join("runs")).expect("runs dir");
+    let (disk, diagnostic) = build_report(&cfg.state_dir, "json").expect("report");
+    assert!(
+        diagnostic.is_none(),
+        "unexpected diagnostic: {diagnostic:?}"
+    );
+    assert_eq!(disk.phases, synthetic.phases);
+    assert_eq!(disk.next_head, synthetic.next_head);
+    assert_eq!(
+        disk.next_head_earliest_eligibility,
+        synthetic.next_head_earliest_eligibility
+    );
+    assert_eq!(disk.recent_errors, synthetic.recent_errors);
+    assert!(!disk.recent_errors.is_empty());
+    assert_eq!(disk.last_tick_started, synthetic.last_tick_started);
+    assert_eq!(disk.last_tick_finished, synthetic.last_tick_finished);
+    assert_eq!(disk.last_outcome, synthetic.last_outcome);
+    assert_eq!(disk.last_http_status, synthetic.last_http_status);
+    assert_eq!(disk.next_allowed_poll_at, synthetic.next_allowed_poll_at);
+    assert_eq!(
+        serde_json::to_value(&disk.blocked_issues).expect("blocked json"),
+        serde_json::to_value(&synthetic.blocked_issues).expect("blocked json")
+    );
+    assert_eq!(
+        serde_json::to_value(&disk.rate_limit).expect("rate limit json"),
+        serde_json::to_value(&synthetic.rate_limit).expect("rate limit json")
+    );
+    // Disk-only field: readiness is populated by the disk
+    // path and intentionally absent from the synthetic core.
+    assert!(disk.readiness.is_some());
+    assert!(synthetic.readiness.is_none());
 }
 
 #[test]

@@ -2447,6 +2447,12 @@ fn p17_lane_failure_records_caps_class_and_scrub() {
         ),
         (CaduceusError::Config("bad config".to_string()), "terminal"),
         (
+            CaduceusError::ConfigMissingSection {
+                path: "/home/test/.hermes/config.yaml".to_string(),
+            },
+            "terminal",
+        ),
+        (
             CaduceusError::ModelRefusal {
                 reason: "content blocked by policy".to_string(),
             },

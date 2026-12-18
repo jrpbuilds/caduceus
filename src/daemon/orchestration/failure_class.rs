@@ -209,6 +209,7 @@ pub fn classify_error(err: &CaduceusError) -> FailureClass {
         CaduceusError::ReconciliationFailed { .. } => FailureClass::Infrastructure,
         CaduceusError::ConflictingMarker { .. } => FailureClass::Worker,
         CaduceusError::Config(_) => FailureClass::Infrastructure,
+        CaduceusError::ConfigMissingSection { .. } => FailureClass::Infrastructure,
         CaduceusError::TokenResolution(_) => FailureClass::Infrastructure,
         CaduceusError::LeadershipContended { .. } => FailureClass::Infrastructure,
         CaduceusError::LeaseStale { .. } => FailureClass::Infrastructure,
