@@ -335,6 +335,19 @@ fn score(cases: &[Expected], preds: &[Predicted]) -> Score {
 /// uniformity/binding before delegating to `score`; never
 /// emits a partial score. An empty prediction set carries
 /// no stamps to contradict the binding.
+///
+/// Procedural corpus barrier (#571 item 2): scoring entry
+/// points take raw rows, not the validated corpus type
+/// (`OpenedCorpus` lives in the eval-harness binary; this
+/// matcher binary cannot consume it). Corpus-level refusal
+/// therefore happens at open time in that binary, and this
+/// seam re-validates everything row-local. The empty-
+/// prediction case is intended behaviour, not an accident:
+/// with no predictions there are no stamps to contradict
+/// the binding, so the binding check is vacuous while
+/// expected-side validation (source/severity) still runs.
+/// Pinned by
+/// `matcher_score_checked_empty_predictions_semantics_are_intended`.
 fn score_checked(
     expected: &[Expected],
     predicted: &[Predicted],
@@ -846,6 +859,40 @@ fn matcher_score_checked_refusals() {
     assert_eq!(
         score_checked(&cases, &[bad_sev], &binding),
         Err(MatcherError::UnknownSeverity("critical".to_string()))
+    );
+}
+
+#[test]
+fn matcher_score_checked_empty_predictions_semantics_are_intended() {
+    // #571 item 2 (procedural branch): empty-prediction
+    // semantics pinned as intended behaviour, not an accident
+    // of the loop shape. The binding check is vacuous with no
+    // predictions; expected-side validation is not.
+    let cases = [expected("correctness", "src/a.rs", 10)];
+    let binding = binding_of(&test_stamps());
+    let wrong_binding = CorpusBinding {
+        corpus_hash8: "deadbeef".to_string(),
+        cases_sha256: "0".repeat(64),
+    };
+    // No predictions -> no stamps -> nothing contradicts even
+    // a wrong binding: the sole expected case scores as FN.
+    let s = score_checked(&cases, &[], &wrong_binding).expect("vacuous binding on empty preds");
+    assert_eq!((s.tp, s.fp, s.fn_), (0, 0, 1));
+    let s = score_checked(&cases, &[], &binding).expect("empty preds, right binding");
+    assert_eq!((s.tp, s.fp, s.fn_), (0, 0, 1));
+    // Expected-side validation still runs with zero preds.
+    let mut bad = expected("correctness", "src/a.rs", 10);
+    bad.severity = "critical";
+    assert_eq!(
+        score_checked(&[bad], &[], &wrong_binding),
+        Err(MatcherError::UnknownSeverity("critical".to_string()))
+    );
+    // Contrast: one stamped prediction against the wrong
+    // binding refuses — vacuity is driven by prediction count.
+    let good = predicted("p1", "correctness", "src/a.rs", 10);
+    assert_eq!(
+        score_checked(&cases, std::slice::from_ref(&good), &wrong_binding),
+        Err(MatcherError::StaleBinding)
     );
 }
 
