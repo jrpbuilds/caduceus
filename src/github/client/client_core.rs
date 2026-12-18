@@ -111,6 +111,15 @@ fn repo_from_url(url: &Url) -> Option<crate::review::RepositoryId> {
     })
 }
 
+/// True when the URL path carries a `repos` segment at all —
+/// i.e. the request was meant for a repository even if
+/// [`repo_from_url`] could not extract owner/repo from it.
+fn path_has_repos_segment(url: &Url) -> bool {
+    url.path_segments()
+        .map(|mut segments| segments.any(|segment| segment == "repos"))
+        .unwrap_or(false)
+}
+
 impl Client {
     /// Build an inert [`Client`] with just a base URL. Intended
     /// for type-only call sites (e.g. tests that wire a client
@@ -291,8 +300,25 @@ impl Client {
     /// segment resolve against an empty identity — under a
     /// GitHub App provider that fails closed (no credential)
     /// unless an installation is pinned.
-    async fn bearer_for_url(&self, url: &Url) -> Option<String> {
-        let auth = self.auth.as_ref()?;
+    ///
+    /// Under a GitHub App provider, any repository request
+    /// that resolves no credential is refused with an error
+    /// instead of going out unauthenticated — whatever the
+    /// reason resolution yielded none: an unparseable
+    /// repository (a `repos` segment with no owner/repo), a
+    /// repository owned by no installation, or a failed
+    /// mint/resolve/exchange inside the provider. The
+    /// anonymous rate-limit 403 loop is indistinguishable
+    /// from a GitHub outage in the logs, so the request never
+    /// leaves the process (#689). A pinned installation
+    /// answers the empty identity, so pinned configs keep
+    /// carriage everywhere; genuinely non-repository URLs
+    /// keep the quiet fail-closed path (no credential, no
+    /// error), and static providers are unaffected.
+    async fn bearer_for_url(&self, url: &Url) -> CaduceusResult<Option<String>> {
+        let Some(auth) = self.auth.as_ref() else {
+            return Ok(None);
+        };
         let repo = repo_from_url(url).unwrap_or_else(|| crate::review::RepositoryId {
             owner: String::new(),
             repo: String::new(),
@@ -313,7 +339,85 @@ impl Client {
                 "no installation credential resolved for repository; request will go unauthenticated"
             );
         }
-        token
+        // Under App auth, a repository request with no
+        // credential never leaves the process — whatever the
+        // reason resolution yielded none: an unparseable
+        // repository (`repos` segment present, no owner/repo
+        // — #689 residual (a)), a repository owned by no
+        // installation, an empty owner/repo part (the
+        // provider fails those closed locally, without HTTP
+        // or a log line), or a failed mint/resolve/exchange
+        // inside the provider. Each refusal names the path
+        // (and repo, when parsed) so the caller's error log
+        // makes the cause diagnosable in one line. Genuinely
+        // non-repository URLs (no identity, no `repos`
+        // segment) keep the quiet fail-closed path below —
+        // pinned slice-2 behavior for credential-free calls.
+        if token.is_none() && auth.is_github_app() {
+            if repo.owner.is_empty() && repo.repo.is_empty() && path_has_repos_segment(url) {
+                return Err(CaduceusError::Other(format!(
+                    "github_app: cannot parse repository from API URL path {}; \
+                     refusing unauthenticated request",
+                    url.path()
+                )));
+            }
+            if !repo.owner.is_empty() || !repo.repo.is_empty() {
+                return Err(CaduceusError::Other(format!(
+                    "github_app: no installation credential resolved for {}/{}; \
+                     refusing unauthenticated request to {}",
+                    repo.owner,
+                    repo.repo,
+                    url.path()
+                )));
+            }
+        }
+        Ok(token)
+    }
+
+    /// Whether this client's credential is a GitHub App
+    /// provider (per-installation minting) — the providers
+    /// whose silent unauthenticated fallback the transport
+    /// must never permit (#689).
+    fn is_github_app_auth(&self) -> bool {
+        self.auth.as_ref().is_some_and(|auth| auth.is_github_app())
+    }
+
+    /// Whether `url` shares scheme/host/port with the
+    /// configured `api_base`.
+    fn same_origin_as_base(&self, url: &Url) -> bool {
+        url.scheme() == self.base_url.scheme()
+            && url.host_str() == self.base_url.host_str()
+            && url.port_or_known_default() == self.base_url.port_or_known_default()
+    }
+
+    /// Attach the resolved bearer credential for `url` to
+    /// `headers`. Same-origin only: credentials are never
+    /// sent off-origin. Under a GitHub App provider a
+    /// cross-origin request is refused with an error rather
+    /// than sent unauthenticated (#689 residual (b)) —
+    /// previously the origin gate skipped credential
+    /// attachment silently, reproducing the anonymous 403
+    /// loop with no provider warning. Other providers keep
+    /// the quiet legacy skip.
+    async fn attach_bearer(&self, headers: &mut HeaderMap, url: &Url) -> CaduceusResult<()> {
+        if self.same_origin_as_base(url) {
+            if let Some(token) = self.bearer_for_url(url).await? {
+                headers.insert(AUTHORIZATION, header_value(&format!("Bearer {token}")));
+            }
+            return Ok(());
+        }
+        if self.is_github_app_auth() {
+            return Err(CaduceusError::Other(format!(
+                "github_app: refusing cross-origin request to {}://{} \
+                 (api_base is {}://{}); credentials are never sent off-origin \
+                 and no unauthenticated fallback is permitted",
+                url.scheme(),
+                url.host_str().unwrap_or("?"),
+                self.base_url.scheme(),
+                self.base_url.host_str().unwrap_or("?")
+            )));
+        }
+        Ok(())
     }
 
     /// Issue a conditional GET against *url_path* (joined onto
@@ -355,14 +459,8 @@ impl Client {
                 HeaderName::from_static("x-github-api-version"),
                 header_value(GITHUB_API_VERSION_VALUE),
             );
-            if hop == 0
-                && current.scheme() == self.base_url.scheme()
-                && current.host_str() == self.base_url.host_str()
-                && current.port_or_known_default() == self.base_url.port_or_known_default()
-            {
-                if let Some(token) = self.bearer_for_url(&current).await {
-                    headers.insert(AUTHORIZATION, header_value(&format!("Bearer {token}")));
-                }
+            if hop == 0 {
+                self.attach_bearer(&mut headers, &current).await?;
             }
             if hop == 0 {
                 if let Some(entry) = &cached {
@@ -570,14 +668,7 @@ impl Client {
             HeaderName::from_static("content-type"),
             header_value("application/json"),
         );
-        if url.scheme() == self.base_url.scheme()
-            && url.host_str() == self.base_url.host_str()
-            && url.port_or_known_default() == self.base_url.port_or_known_default()
-        {
-            if let Some(token) = self.bearer_for_url(url).await {
-                headers.insert(AUTHORIZATION, header_value(&format!("Bearer {token}")));
-            }
-        }
+        self.attach_bearer(&mut headers, url).await?;
         let response = self
             .inner
             .post(url.as_str())
@@ -653,14 +744,7 @@ impl Client {
             HeaderName::from_static("content-type"),
             header_value("application/json"),
         );
-        if url.scheme() == self.base_url.scheme()
-            && url.host_str() == self.base_url.host_str()
-            && url.port_or_known_default() == self.base_url.port_or_known_default()
-        {
-            if let Some(token) = self.bearer_for_url(url).await {
-                headers.insert(AUTHORIZATION, header_value(&format!("Bearer {token}")));
-            }
-        }
+        self.attach_bearer(&mut headers, url).await?;
         let response = self
             .inner
             .patch(url.as_str())
@@ -739,14 +823,7 @@ impl Client {
             HeaderName::from_static("x-github-api-version"),
             header_value(GITHUB_API_VERSION_VALUE),
         );
-        if url.scheme() == self.base_url.scheme()
-            && url.host_str() == self.base_url.host_str()
-            && url.port_or_known_default() == self.base_url.port_or_known_default()
-        {
-            if let Some(token) = self.bearer_for_url(url).await {
-                headers.insert(AUTHORIZATION, header_value(&format!("Bearer {token}")));
-            }
-        }
+        self.attach_bearer(&mut headers, url).await?;
         let response = self
             .inner
             .delete(url.as_str())
