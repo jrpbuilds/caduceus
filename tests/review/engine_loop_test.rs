@@ -3054,6 +3054,116 @@ async fn pool_nudge_silent_below_three_quarters_of_pool() {
     assert_eq!(capture.pooled_finder_tokens, 100_000);
 }
 
+/// Extend the harness config with a USD ceiling at a fixed
+/// standard rate for the fake model (1M nano/token ⇒
+/// 1 µUSD per token, so lane_usd_cap ≈ usd_ceiling_micro
+/// thousands of tokens: 200 µUSD ⇒ 200k tokens).
+fn set_usd_ceiling(h: &mut Harness, token_ceiling: u64, usd_ceiling_micro: u64) {
+    set_small_review_ceiling(h, token_ceiling);
+    let mut rates = std::collections::BTreeMap::new();
+    rates.insert(
+        "fake-model".to_string(),
+        caduceus::infra::config::UsdRates {
+            input_nano: 1_000_000,
+            cache_read_nano: 0,
+            cache_write_nano: None,
+            output_nano: 1_000_000,
+            reasoning_nano: None,
+            long_context: None,
+        },
+    );
+    if let Some(ar) = h.cfg.auto_review.as_mut() {
+        ar.usd_ceiling_micro = Some(usd_ceiling_micro);
+        ar.usd_rates = rates;
+    }
+}
+
+#[tokio::test]
+async fn pool_disabled_at_zero_ceiling_never_nudges() {
+    // Gen-7 (PR #635): ceiling 0 disables the pool at the
+    // launch site — no lane records the nudge even at spend
+    // that would cross 75% of the wall-bound cap (260k of a
+    // would-be 1.5M cap is below; the lane wall is 500k, so
+    // also assert against the 400k-ceiling geometry by
+    // spend level: pooled parity proves the feed happened).
+    let root = tempdir("loop-pool-disabled");
+    let mut h = harness(&root).await;
+    set_small_review_ceiling(&mut h, 0);
+    let prep = prep_for(&h).await;
+    let client = FakeClient::laned(
+        vec![
+            tool_response_with_usage("c1", "search", r#"{"pattern":"alpha"}"#, 260_000),
+            json_response(FINDING_JSON),
+        ],
+        vec![],
+        vec![],
+        vec![verifier_confirmed()],
+    );
+    let budgets = LoopBudgets {
+        max_rounds: 16,
+        max_tokens: 500_000,
+        ..LoopBudgets::default()
+    };
+    let (result, capture) = run_engine(&client, &prep, &h.tools, &inputs(&h.cfg, budgets))
+        .await
+        .expect("ceiling-off run completes");
+    let review = result.review.expect("review");
+    assert_eq!(review.findings.len(), 1);
+    assert_eq!(capture.pooled_finder_tokens, 260_000);
+    assert!(
+        capture
+            .finder_lane_loop_stats
+            .iter()
+            .all(|row| !row.pool_nudge_fired),
+        "disabled pool never nudges"
+    );
+}
+
+#[tokio::test]
+async fn usd_ceiling_clamps_pool_cap_so_nudge_stays_reachable() {
+    // Gen-7 (PR #635): the pool cap term sizes from the
+    // USD-clamped effective wall, like the floors. USD cap
+    // 200k under a 500k token wall and 6M token ceiling ⇒
+    // P = min(5.9M, 200k × 3) = 600k, threshold 450k. Three
+    // lanes at 150k pool exactly 450k, so the last lane to
+    // pass its round-start check nudges; sized from the raw
+    // wall the threshold would be 1.125M — unreachable.
+    let root = tempdir("loop-pool-usd");
+    let mut h = harness(&root).await;
+    set_usd_ceiling(&mut h, 6_000_000, 200);
+    let prep = prep_for(&h).await;
+    let lane_script = || {
+        vec![
+            tool_response_with_usage("c1", "search", r#"{"pattern":"alpha"}"#, 150_000),
+            json_response(FINDING_JSON),
+        ]
+    };
+    let client = FakeClient::laned(
+        lane_script(),
+        lane_script(),
+        lane_script(),
+        vec![verifier_confirmed()],
+    );
+    let budgets = LoopBudgets {
+        max_rounds: 16,
+        max_tokens: 500_000,
+        ..LoopBudgets::default()
+    };
+    let (result, capture) = run_engine(&client, &prep, &h.tools, &inputs(&h.cfg, budgets))
+        .await
+        .expect("USD-clamped pool run completes");
+    let review = result.review.expect("review");
+    assert_eq!(review.findings.len(), 1);
+    assert_eq!(capture.pooled_finder_tokens, 450_000);
+    assert!(
+        capture
+            .finder_lane_loop_stats
+            .iter()
+            .any(|row| row.pool_nudge_fired),
+        "the last lane to check observes the crossed USD-clamped pool"
+    );
+}
+
 #[tokio::test]
 async fn blind_gateway_never_fires_token_ceiling() {
     // #555: responses without usage count zero — even a

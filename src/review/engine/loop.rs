@@ -331,8 +331,9 @@ pub const VERIFIER_MINIMUM_TOKENS: u64 = 100_000;
 
 /// Shared finder token pool cap (L4 S2, CAD-118):
 /// `P = min(ceiling − V, wall × N)` with `V` the verifier
-/// minimum, `wall` one lane's bucket token wall, `N` the
-/// lane count. `0` disables the pool: either the ceiling is
+/// minimum, `wall` one lane's EFFECTIVE token wall
+/// (ceiling- and USD-clamped, as lanes actually run), `N`
+/// the lane count. `0` disables the pool: either the ceiling is
 /// off (`ceiling == 0`, the unbounded configuration) or the
 /// carve leaves nothing (`ceiling <= V` — the verifier stage
 /// keeps the whole ceiling). An unlimited wall (`wall == 0`)

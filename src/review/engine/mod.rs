@@ -245,26 +245,25 @@ pub async fn run_engine<C: ChatClient>(
         _ => None,
     };
     // L4 S2 (CAD-118): shared finder pool, sized once per run
-    // from the same ceiling and bucket wall the lanes launch
-    // against. `None` when the cap is 0 (ceiling off, or not
-    // above the verifier minimum) — the pool then never
-    // nudges and registers nothing.
-    let pool_cap = r#loop::pool_cap_tokens(
-        review_token_ceiling,
-        inputs.budgets.max_tokens,
-        lanes::LANES.len(),
-    );
-    // Floors size from the EFFECTIVE lane wall (the same
-    // ceiling clamp the lane budgets get below, USD lane cap
-    // included), never the raw bucket wall: with the ceiling
-    // below the wall a raw-wall floor can exceed the lane's
-    // own borrowable share of the cap (gen-2 review, PR #635).
+    // from the same ceiling and EFFECTIVE lane wall the lanes
+    // launch against (token clamp and USD lane cap included,
+    // gen-7 review, PR #635: sizing the cap term from the raw
+    // bucket wall while floors used the clamped wall made
+    // the 75% nudge unreachable under a binding USD ceiling).
+    // `None` when the cap is 0 (ceiling off, or not above the
+    // verifier minimum) — the pool then never nudges and
+    // registers nothing. Floors likewise size from the
+    // effective wall, never the raw bucket wall: with the
+    // ceiling below the wall a raw-wall floor can exceed the
+    // lane's own borrowable share of the cap (gen-2 review).
     let effective_wall = clamped_lane_wall(review_token_ceiling, inputs.budgets.max_tokens);
     let effective_wall = match lane_usd_cap {
         Some(cap) if effective_wall == 0 => cap,
         Some(cap) => effective_wall.min(cap),
         None => effective_wall,
     };
+    let pool_cap =
+        r#loop::pool_cap_tokens(review_token_ceiling, effective_wall, lanes::LANES.len());
     let pool: Option<std::sync::Arc<r#loop::FinderPool>> = (pool_cap > 0).then(|| {
         std::sync::Arc::new(r#loop::FinderPool::new(
             pool_cap,
