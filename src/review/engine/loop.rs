@@ -202,7 +202,9 @@ fn past_deadline(budgets: &LoopBudgets) -> bool {
 /// total-preferred): reported `total_tokens` when present,
 /// else the prompt+completion parts sum as a lower bound.
 /// Missing parts count zero (blind gateways never fire).
-fn countable_tokens(usage: &TokenUsage) -> u64 {
+/// The single counting implementation, shared by the 2.3
+/// per-stage launch checks (J1(b)) — called, never copied.
+pub(crate) fn countable_tokens(usage: &TokenUsage) -> u64 {
     if let Some(total) = usage.total_tokens {
         return total;
     }

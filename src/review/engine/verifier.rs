@@ -17,6 +17,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::finder::{heading_safe_path, untrusted_block, MAX_REPAIR_NOTE_BYTES};
 use super::prep::PrepBundle;
+use super::r#loop::countable_tokens;
 use super::synth::{scrub_blob_field_capped, truncate_bytes};
 use super::tools::{RepoTools, SpanReadFailure, MAX_READ_LINES_COLLECTED};
 use crate::github::client::voice::{check_voice_or_error, VoiceChannel};
@@ -58,6 +59,12 @@ pub struct VerifierInputs<'a> {
     /// Wall-clock deadline; checked before assembly and
     /// before every send.
     pub deadline: Option<Instant>,
+    /// Verifier-stage token ceiling (L4, J1(b) per-stage
+    /// counters): the stage's own countable accumulation
+    /// across clusters; 0 disables the check. Remaining
+    /// clusters publish `BudgetExhausted` rows unsent once
+    /// the accumulation reaches the cap.
+    pub token_cap: u64,
 }
 
 impl std::fmt::Debug for VerifierInputs<'_> {
@@ -66,6 +73,7 @@ impl std::fmt::Debug for VerifierInputs<'_> {
             .field("secret", &self.secret.as_ref().map(|_| "<redacted>"))
             .field("cancel", &self.cancel.is_some())
             .field("deadline", &self.deadline)
+            .field("token_cap", &self.token_cap)
             .finish_non_exhaustive()
     }
 }
@@ -404,6 +412,25 @@ pub async fn verify_cluster<C: ChatClient>(
         Err(error) => {
             // One repair round: bounded validation feedback
             // only — the failed reply is never echoed back.
+            // L4 edge: a first send that alone reaches the
+            // stage cap must not spend the repair send either
+            // (the stage accumulation itself lives in
+            // `verify_clusters`' loop-top check).
+            let cluster_tokens: u64 = usage
+                .iter()
+                .filter_map(|u| u.as_ref())
+                .map(countable_tokens)
+                .fold(0u64, u64::saturating_add);
+            if inputs.token_cap > 0 && cluster_tokens >= inputs.token_cap && cluster_tokens > 0 {
+                return Ok(error_row(
+                    GateErrorClass::BudgetExhausted,
+                    1,
+                    sends,
+                    usage,
+                    model_reported,
+                    span_read,
+                ));
+            }
             if deadline_expired(inputs) {
                 return Ok(error_row(
                     GateErrorClass::BudgetExhausted,
@@ -481,7 +508,11 @@ pub async fn verify_cluster<C: ChatClient>(
 
 /// Verify clusters sequentially. The deadline is re-checked
 /// at the loop top before any assembly for the next cluster;
-/// a terminal error discards all partials.
+/// a terminal error discards all partials. L4 (J1(b)): the
+/// verifier stage accumulates its own countable spend (the
+/// one `countable_tokens`) over answered sends; at the cap,
+/// remaining clusters publish `budget_row()` unsent — the
+/// same row shape as the deadline stop.
 pub async fn verify_clusters<C: ChatClient>(
     client: &C,
     model: &str,
@@ -491,12 +522,24 @@ pub async fn verify_clusters<C: ChatClient>(
     inputs: &VerifierInputs<'_>,
 ) -> CaduceusResult<Vec<VerifiedCluster>> {
     let mut out = Vec::with_capacity(reps.len());
+    let mut verifier_tokens: u64 = 0;
     for rep in reps {
+        if inputs.token_cap > 0 && verifier_tokens >= inputs.token_cap && verifier_tokens > 0 {
+            out.push(budget_row());
+            continue;
+        }
         if deadline_expired(inputs) {
             out.push(budget_row());
             continue;
         }
-        out.push(verify_cluster(client, model, rep, prep, tools, inputs).await?);
+        let row = verify_cluster(client, model, rep, prep, tools, inputs).await?;
+        verifier_tokens = row
+            .usage
+            .iter()
+            .filter_map(|u| u.as_ref())
+            .map(countable_tokens)
+            .fold(verifier_tokens, u64::saturating_add);
+        out.push(row);
     }
     Ok(out)
 }

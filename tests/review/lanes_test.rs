@@ -145,8 +145,19 @@ fn verifier_send_count(client: &FakeClient) -> usize {
         .lock()
         .expect("lock")
         .iter()
-        .filter(|r| lane_index_of(r) == 3)
+        .filter(|r| lane_index_of(r) == 3 && !is_synth_request(r))
         .count()
+}
+
+/// The 2.3 synth call carries no lane focus, so it shares
+/// the unrouted bucket with verifier sends; exclude it by
+/// its instruction prefix (same detection as the fixture).
+fn is_synth_request(request: &ChatRequest) -> bool {
+    request
+        .messages
+        .first()
+        .and_then(|m| m.content.as_deref())
+        .is_some_and(|c| c.starts_with(caduceus::review::engine::synth::SYNTH_INSTRUCTION))
 }
 
 /// Panic scripting port: wraps the shared fake and panics
@@ -1284,8 +1295,8 @@ async fn failed_lane_usage_carries_into_meta_totals() {
         "prompt tokens concatenate over the same responses"
     );
     assert_eq!(
-        result.meta.usage_calls_total, 5,
-        "three finder responses received plus two verifier responses"
+        result.meta.usage_calls_total, 6,
+        "three finder responses received plus two verifier responses plus synth"
     );
     assert_eq!(
         result.meta.usage_total_n, 3,
@@ -1999,8 +2010,8 @@ async fn p12_all_failed_static_tier_a_publishes_static_only() {
         "zero verifier sends for finder-shaped rows"
     );
     assert_eq!(
-        result.meta.usage_calls_total, 0,
-        "first-call failures carry no usage element"
+        result.meta.usage_calls_total, 1,
+        "finder first-call failures carry no usage element; synth's blind reply counts once"
     );
     assert_eq!(
         _capture.lane_failures, result.meta.lane_failures,
@@ -2209,8 +2220,8 @@ async fn mixed_run_golden_first_ok_model_and_usage() {
         "completion usage sums Ok lanes"
     );
     assert_eq!(
-        result.meta.usage_calls_total, 3,
-        "two finder responses plus one verifier response"
+        result.meta.usage_calls_total, 4,
+        "two finder responses plus one verifier response plus synth"
     );
     assert_eq!(
         result.meta.usage_prompt_n, 2,
@@ -2701,6 +2712,21 @@ impl ChatClient for GatedFake {
     ) -> std::pin::Pin<
         Box<dyn std::future::Future<Output = CaduceusResult<ChatResponse>> + Send + '_>,
     > {
+        // The 2.3 synth call is unrouted like a verifier send
+        // but must not consume the verifier queue: answer it
+        // empty (F2 template fallback), as the fixture does.
+        if is_synth_request(&request) {
+            return Box::pin(async move {
+                Ok(ChatResponse {
+                    content: Some(String::new()),
+                    tool_calls: Vec::new(),
+                    raw_message: None,
+                    usage: None,
+                    model: String::new(),
+                    finish_reason: Some("stop".to_string()),
+                })
+            });
+        }
         let idx = lane_index_of(&request);
         if idx == 3 && has_lane_focus(&request) {
             panic!("GatedFake: lane request matched no lane gloss");
@@ -2965,4 +2991,15 @@ async fn gate_stamp_absent_when_gate_not_entered() {
         capture.gate_ran,
         "P18 biconditional: stamp absent iff gate did not run"
     );
+}
+
+#[test]
+fn lane_skip_strata_are_pinned_wire_strings() {
+    // T13/O-3: the capture stratum strings are wire
+    // contract. `TokenCeiling` ships producer-less at this
+    // base (L1 deferred; see lanes.rs LaneSkip doc) — the
+    // pin guarantees the eventual producer needs no
+    // capture-shape change.
+    assert_eq!(LaneSkip::Deadline.as_str(), "skipped_deadline");
+    assert_eq!(LaneSkip::TokenCeiling.as_str(), "skipped_token_ceiling");
 }

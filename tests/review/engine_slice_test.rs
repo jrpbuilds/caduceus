@@ -308,7 +308,11 @@ async fn repair_retry_recovers_and_feedback_is_bounded() {
         .expect("repair succeeds");
     assert_eq!(result.review.expect("review").findings.len(), 1);
     let requests = client.requests.lock().expect("lock");
-    assert_eq!(requests.len(), 5, "finder + repair + verifier calls");
+    assert_eq!(
+        requests.len(),
+        6,
+        "finder + repair + verifier + synth calls"
+    );
     let retry_text = requests
         .iter()
         .rev()
@@ -2153,8 +2157,8 @@ async fn malformed_candidates_drop_without_consuming_repair() {
     );
     assert_eq!(
         client.requests.lock().expect("lock").len(),
-        4,
-        "zero repair calls; one verifier call"
+        5,
+        "zero repair calls; one verifier call; one synth call"
     );
 }
 
@@ -2289,8 +2293,8 @@ async fn duplicate_field_item_drops_valid_sibling_publishes() {
     );
     assert_eq!(
         client.requests.lock().expect("lock").len(),
-        4,
-        "finder plus verifier call"
+        5,
+        "finder plus verifier plus synth calls"
     );
 }
 
@@ -2407,8 +2411,8 @@ async fn syntax_broken_item_drops_and_valid_sibling_publishes() {
     );
     assert_eq!(
         client.requests.lock().expect("lock").len(),
-        4,
-        "one send per lane plus verifier; zero repair calls"
+        5,
+        "one send per lane plus verifier plus synth; zero repair calls"
     );
 }
 
@@ -2454,8 +2458,8 @@ async fn recovery_scanner_ignores_delimiters_inside_strings() {
     );
     assert_eq!(
         client.requests.lock().expect("lock").len(),
-        4,
-        "one send per lane plus verifier; zero repair calls"
+        5,
+        "one send per lane plus verifier plus synth; zero repair calls"
     );
 }
 
@@ -2502,8 +2506,8 @@ async fn truncated_final_syntax_item_drops_and_sibling_publishes() {
     );
     assert_eq!(
         client.requests.lock().expect("lock").len(),
-        4,
-        "one send per lane plus verifier; zero repair calls"
+        5,
+        "one send per lane plus verifier plus synth; zero repair calls"
     );
 }
 
@@ -2535,8 +2539,8 @@ async fn repair_reply_recovers_from_all_malformed() {
     );
     assert_eq!(
         client.requests.lock().expect("lock").len(),
-        5,
-        "finder + repair + verifier calls"
+        6,
+        "finder + repair + verifier + synth calls"
     );
 }
 

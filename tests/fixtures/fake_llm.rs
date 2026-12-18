@@ -288,6 +288,27 @@ impl ChatClient for FakeClient {
     ) -> std::pin::Pin<
         Box<dyn std::future::Future<Output = CaduceusResult<ChatResponse>> + Send + '_>,
     > {
+        // 2.3 synth call (detected deployment): answer with an
+        // empty reply (F2 template fallback) without consuming
+        // a lane/verifier queue slot; recorded like every call.
+        let is_synth = request
+            .messages
+            .first()
+            .and_then(|m| m.content.as_deref())
+            .is_some_and(|c| c.starts_with(caduceus::review::engine::synth::SYNTH_INSTRUCTION));
+        if is_synth {
+            self.requests.lock().expect("lock").push(request);
+            return Box::pin(async move {
+                Ok(ChatResponse {
+                    content: Some(String::new()),
+                    tool_calls: Vec::new(),
+                    raw_message: None,
+                    usage: None,
+                    model: String::new(),
+                    finish_reason: Some("stop".to_string()),
+                })
+            });
+        }
         let (queue, is_finder_lane) = self.lane_queue(&request);
         self.requests.lock().expect("lock").push(request);
         let step = match queue.lock().expect("lock").pop_front() {

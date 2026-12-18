@@ -679,8 +679,8 @@ async fn u1_stage_join_sums() {
         .expect("u1 run");
     assert_invariant(&result);
     assert_eq!(
-        result.meta.usage_calls_total, 6,
-        "u1 calls total across stages"
+        result.meta.usage_calls_total, 7,
+        "u1 calls total across stages (synth included)"
     );
     assert_eq!(result.meta.usage_prompt_n, 5, "u1 prompt n");
     assert_eq!(result.meta.usage_completion_n, 5, "u1 completion n");
@@ -725,8 +725,8 @@ async fn u2_blind_verifier_responses() {
         .expect("u2 run");
     assert_invariant(&result);
     assert_eq!(
-        result.meta.usage_calls_total, 5,
-        "u2 blind calls count in total"
+        result.meta.usage_calls_total, 6,
+        "u2 blind calls count in total (synth included)"
     );
     assert_eq!(result.meta.usage_prompt_n, 1, "u2 prompt n finder only");
     assert_eq!(
@@ -760,8 +760,8 @@ async fn u3_all_blind_run() {
     assert_invariant(&result);
     assert_eq!(result.meta.usage, None, "u3 usage absent when all blind");
     assert_eq!(
-        result.meta.usage_calls_total, 4,
-        "u3 total counts blind calls"
+        result.meta.usage_calls_total, 5,
+        "u3 total counts blind calls (synth included)"
     );
     assert_eq!(result.meta.usage_prompt_n, 0, "u3 prompt n zero");
     assert_eq!(result.meta.usage_completion_n, 0, "u3 completion n zero");
@@ -800,8 +800,8 @@ async fn u4_repair_responses_count() {
         .expect("u4 run");
     assert_invariant(&result);
     assert_eq!(
-        result.meta.usage_calls_total, 5,
-        "u4 repair response counts individually"
+        result.meta.usage_calls_total, 6,
+        "u4 repair response counts individually (synth included)"
     );
     let usage = result.meta.usage.expect("u4 usage present");
     assert_eq!(

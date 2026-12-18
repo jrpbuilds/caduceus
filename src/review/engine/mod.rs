@@ -501,11 +501,28 @@ pub async fn run_engine<C: ChatClient>(
     let clusters = &deduped.clusters;
 
     // Stage entry (DV-6), single site immediately after
-    // dedupe: entered iff the run deadline has not expired.
-    let gate_entered = !inputs
-        .budgets
-        .deadline
-        .is_some_and(|d| std::time::Instant::now() >= d);
+    // dedupe: entered iff the run deadline has not expired
+    // and the finder-only countable spend has not already
+    // reached the token ceiling (L3, J1(b) per-stage
+    // counters: L3 reads the finder countable sum via the
+    // one `countable_tokens`). Past the ceiling the gate
+    // stays off — zero verifier sends, findings publish
+    // GateOff/provisional — and the L5 sum below includes
+    // the same finder spend, so synth short-circuits F6.
+    let finder_only_tokens: u64 = outcome
+        .usage_responses
+        .iter()
+        .filter_map(|u| u.as_ref())
+        .map(r#loop::countable_tokens)
+        .fold(0u64, u64::saturating_add);
+    let ceiling_pre_gate = inputs.budgets.max_tokens > 0
+        && finder_only_tokens >= inputs.budgets.max_tokens
+        && finder_only_tokens > 0;
+    let gate_entered = !ceiling_pre_gate
+        && !inputs
+            .budgets
+            .deadline
+            .is_some_and(|d| std::time::Instant::now() >= d);
     let pres: Vec<PreGate> = clusters
         .iter()
         .map(|cluster| {
@@ -544,6 +561,10 @@ pub async fn run_engine<C: ChatClient>(
                 secret: inputs.secret.clone(),
                 cancel: inputs.cancel.clone(),
                 deadline: inputs.budgets.deadline,
+                // L4 (J1(b)): the verifier stage's own
+                // accumulation is checked against the same
+                // run token ceiling.
+                token_cap: inputs.budgets.max_tokens,
             },
         )
         .await?
@@ -628,11 +649,68 @@ pub async fn run_engine<C: ChatClient>(
     // Verdict derives from persisted rows only (after gate).
     let verdict = derive_verdict_v3(&findings);
 
+    // Synth stage (2.3 slices 3–5): the F5/F6 pre-launch
+    // short-circuits live here; the call and acceptance
+    // hygiene live in `synth.rs`. L5 quantity (J1(b)): the
+    // finder+verifier countable sum over the usage vecs
+    // accumulated so far, via the one `countable_tokens`.
+    let pre_synth_tokens: u64 = outcome
+        .usage_responses
+        .iter()
+        .chain(verified_all.iter().flat_map(|v| v.usage.iter()))
+        .filter_map(|u| u.as_ref())
+        .map(r#loop::countable_tokens)
+        .fold(0u64, u64::saturating_add);
+    let ceiling_fired = inputs.budgets.max_tokens > 0
+        && pre_synth_tokens >= inputs.budgets.max_tokens
+        && pre_synth_tokens > 0;
+    let synth_deadline_expired = inputs
+        .budgets
+        .deadline
+        .is_some_and(|d| std::time::Instant::now() >= d);
+    let synth_stage = if findings.is_empty() {
+        synth::SynthStageResult::no_call(synth::SynthOutcome::FallbackF5)
+    } else if synth_deadline_expired || ceiling_fired {
+        synth::SynthStageResult::no_call(synth::SynthOutcome::FallbackF6)
+    } else {
+        match synth::run_synth(
+            client,
+            &inputs.model,
+            &findings,
+            inputs.secret.as_deref(),
+            inputs.voice_cfg,
+            inputs.cancel.clone(),
+        )
+        .await
+        {
+            Ok(result) => result,
+            Err(CaduceusError::Cancelled) => return Err(CaduceusError::Cancelled),
+            // Unreachable by `run_synth`'s contract (only
+            // Cancelled propagates); degrade to the template
+            // rather than aborting a gated run.
+            Err(_) => synth::SynthStageResult::no_call(synth::SynthOutcome::FallbackF1),
+        }
+    };
+    let ceiling_line = ceiling_fired.then(|| {
+        format!(
+            "Token ceiling reached ({pre_synth_tokens} reported tokens; cap {}).",
+            inputs.budgets.max_tokens
+        )
+    });
+
     // Usage stage-join: finder responses plus every verifier
-    // response in cluster order (unit = `complete()` responses).
+    // response in cluster order, plus the synth response in
+    // `all_stages` only (T12; `finder_only` sums never see it).
     let mut all_responses = outcome.usage_responses.clone();
     for verified in &verified_all {
         all_responses.extend(verified.usage.iter().cloned());
+    }
+    // Keyed on outcome, not attempts alone (L2): an F1 launch
+    // errored in transport — no response exists to count
+    // (WA-1's unit is a response). Blind completed responses
+    // (usage None, attempts 1, outcome != F1) still count.
+    if synth_stage.attempts > 0 && synth_stage.outcome != synth::SynthOutcome::FallbackF1 {
+        all_responses.push(synth_stage.usage.clone());
     }
     let (usage, counts) = synth::aggregate_usage_and_counts(&all_responses);
 
@@ -647,7 +725,14 @@ pub async fn run_engine<C: ChatClient>(
     // flow through the same scrub composition; an
     // all-scrubbed-away note degrades to `None`, never `""`.
     let gate_stage_note = if !gate_entered {
-        Some("verifier gate incomplete: pre_entry_deadline")
+        // Cause-split (B1): the note is persisted provenance
+        // (meta/capture/sticky) — an L3 ceiling gate-off must
+        // never read as a deadline expiry that did not happen.
+        Some(if ceiling_pre_gate {
+            "verifier gate incomplete: token_ceiling_pre_gate"
+        } else {
+            "verifier gate incomplete: pre_entry_deadline"
+        })
     } else if verified_all.iter().zip(pres.iter()).any(|(v, pre)| {
         *pre == PreGate::Verifiable
             && v.half == VerifierHalf::Error(GateErrorClass::BudgetExhausted)
@@ -671,6 +756,7 @@ pub async fn run_engine<C: ChatClient>(
     let meta = synth::build_meta(
         finder_model,
         verifier_model,
+        synth_stage.model.clone(),
         gate_entered,
         usage,
         counts,
@@ -697,14 +783,46 @@ pub async fn run_engine<C: ChatClient>(
     }
     drop_histogram.sort_by(|a, b| a.0.cmp(&b.0));
 
-    let summary = synth::build_summary(
-        prep,
-        &findings,
-        &drop_histogram,
-        summary_degraded.as_deref(),
-        is_provisional(&meta, &findings),
-        deduped.truncated.count,
-    );
+    // Summary assembly (2.3 slice 4): accepted synth text
+    // ships with the daemon footer plus the full template
+    // provenance (B2); every fallback publishes the template
+    // byte-identically (plus the ceiling provenance line when
+    // a launch check fired).
+    let summary = match &synth_stage.accepted_text {
+        Some(text) => synth::build_accepted_summary(
+            text,
+            prep,
+            &findings,
+            summary_degraded.as_deref(),
+            is_provisional(&meta, &findings),
+            &drop_histogram,
+            deduped.truncated.count,
+        ),
+        None => {
+            let template = synth::build_summary(
+                prep,
+                &findings,
+                &drop_histogram,
+                summary_degraded.as_deref(),
+                is_provisional(&meta, &findings),
+                deduped.truncated.count,
+            );
+            match &ceiling_line {
+                Some(line) => {
+                    let appended = if template.ends_with('\n') {
+                        format!("{template}{line}")
+                    } else {
+                        format!("{template}\n{line}")
+                    };
+                    // Re-truncate after appending (L3): the
+                    // template alone can sit at the 64 KiB cap,
+                    // and an over-cap summary fails v3 validation.
+                    synth::truncate_bytes(&appended, crate::review::MAX_REVIEW_SUMMARY_BYTES)
+                }
+                _ => template,
+            }
+        }
+    };
     let result = ReviewResultV3 {
         schema_version: REVIEW_SCHEMA_VERSION_V3,
         status: ExecutionStatus::Success,
