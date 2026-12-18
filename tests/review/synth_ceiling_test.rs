@@ -460,13 +460,95 @@ async fn synth_refusal_error_outcome_is_fallback_refused() {
     assert!(result.accepted_text.is_none(), "nothing publishes");
 }
 
+/// Transient resend at the synth seam: a transient failure
+/// (429/5xx/Http — the errors that class Infrastructure and
+/// requeue) resends exactly once before the F1 template forms;
+/// a successful resend is judged by the normal gates. Refusals
+/// and non-transient errors never resend (deterministic), so
+/// classification and attempt accounting are preserved:
+/// `attempts` counts launched sends.
+#[tokio::test]
+async fn synth_transient_resend_once_then_f1_or_accept() {
+    let root = tempdir("synth-resend");
+    let cfg = Config::test_defaults(&root);
+
+    // Transient, then transient again: F1 template, two launches.
+    let client = StageClient::new(
+        vec![],
+        vec![
+            SynthStep::Fail(transport_error()),
+            SynthStep::Fail(transport_error()),
+        ],
+    );
+    let result = run_synth(&client, "fake-model", &[], None, &cfg, None)
+        .await
+        .expect("double transient degrades to F1, never propagates");
+    assert_eq!(result.outcome, SynthOutcome::FallbackF1);
+    assert_eq!(result.attempts, 2, "initial send + one resend launched");
+    assert_eq!(
+        client.synth_requests.lock().expect("lock").len(),
+        2,
+        "exactly two synth requests sent"
+    );
+    assert!(
+        result.accepted_text.is_none(),
+        "template path, nothing accepted"
+    );
+
+    // Transient, then a valid reply: the resend is judged by the
+    // normal gates and accepts.
+    let client = StageClient::new(
+        vec![],
+        vec![
+            SynthStep::Fail(transport_error()),
+            SynthStep::Respond(text_response("A perfectly valid summary.", "synth-x")),
+        ],
+    );
+    let result = run_synth(&client, "fake-model", &[], None, &cfg, None)
+        .await
+        .expect("resend recovery accepts, never propagates");
+    assert_eq!(result.outcome, SynthOutcome::Accepted);
+    assert_eq!(result.attempts, 2, "initial send + resend launched");
+    assert_eq!(
+        result.accepted_text.as_deref(),
+        Some("A perfectly valid summary.")
+    );
+    assert_eq!(result.model.as_deref(), Some("synth-x"));
+
+    // Non-transient error: no resend — F1 at once, one launch,
+    // the scripted reply never consumed.
+    let client = StageClient::new(
+        vec![],
+        vec![
+            SynthStep::Fail(CaduceusError::LlmApi {
+                status: 400,
+                message: "request shape rejected".to_string(),
+            }),
+            SynthStep::Respond(text_response("A perfectly valid summary.", "synth-x")),
+        ],
+    );
+    let result = run_synth(&client, "fake-model", &[], None, &cfg, None)
+        .await
+        .expect("non-transient degrades to F1, never propagates");
+    assert_eq!(result.outcome, SynthOutcome::FallbackF1);
+    assert_eq!(result.attempts, 1, "deterministic errors never resend");
+    assert_eq!(
+        client.synth_requests.lock().expect("lock").len(),
+        1,
+        "exactly one synth request sent"
+    );
+}
+
 #[tokio::test]
 async fn synth_fallback_triggers_publish_template() {
     // Y1 (F1/F2/F3/F7/F8 cells): every trigger publishes the
     // byte-identical template, the model text absent, exactly
     // one attempt. F4 lives in its own test (needs voice cfg).
+    // The f1 case lives in `synth_transient_resend_once_*` below:
+    // a transient send now resends once before the template, so
+    // its attempt accounting differs from this loop's one-shot
+    // response-gate cases.
     let cases: Vec<(&str, SynthStep, Option<&str>)> = vec![
-        ("f1", SynthStep::Fail(transport_error()), None),
         (
             "refused-err",
             SynthStep::Fail(CaduceusError::ModelRefusal {
@@ -567,7 +649,7 @@ async fn synth_fallback_triggers_publish_template() {
             expected_model,
             "{name}: stamp iff a call completed, never the configured name"
         );
-        if name == "f1" || name == "refused-err" {
+        if name == "refused-err" {
             assert_eq!(
                 result.meta.usage_calls_total, 4,
                 "{name}: error launch has no response to count (3 lanes + verifier)"

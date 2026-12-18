@@ -24,7 +24,7 @@ use crate::github::client::voice::{check_voice_or_error, VoiceChannel};
 use crate::infra::config::Config;
 use crate::infra::error::{CaduceusError, CaduceusResult};
 use crate::llm::client::ChatClient;
-use crate::llm::types::{ChatMessage, ChatRequest, ReasoningEffort, ResponseFormat};
+use crate::llm::types::{ChatMessage, ChatRequest, ChatResponse, ReasoningEffort, ResponseFormat};
 use crate::review::gate::{GateErrorClass, VerifierHalf};
 use crate::review::packs::CORE_PACK;
 use crate::review::{
@@ -363,6 +363,29 @@ pub(super) fn is_transient(error: &CaduceusError) -> bool {
     )
 }
 
+/// One `complete()` plus exactly one resend when the first
+/// outcome is a transient provider failure (the class the
+/// client already retried internally and the daemon would
+/// requeue as Infrastructure). Every launched send increments
+/// `sends`; decode-attempt accounting is untouched — the resend
+/// is transport recovery, not a new decode try. Non-transient
+/// errors (terminal, refusal-typed, cancelled) return as-is.
+async fn send_with_transient_resend<C: ChatClient>(
+    client: &C,
+    request: ChatRequest,
+    cancel: Option<CancellationToken>,
+    sends: &mut u32,
+) -> CaduceusResult<ChatResponse> {
+    *sends += 1;
+    match client.complete(request.clone(), cancel.clone()).await {
+        Err(error) if is_transient(&error) => {
+            *sends += 1;
+            client.complete(request, cancel).await
+        }
+        other => other,
+    }
+}
+
 /// Verify one deduped cluster representative. Terminal send
 /// errors propagate as `Err`; deadline, transient, and
 /// decode failures return per-finding rows.
@@ -388,22 +411,20 @@ pub async fn verify_cluster<C: ChatClient>(
     let mut usage: Vec<Option<TokenUsage>> = Vec::new();
     let mut model_reported: Option<String> = None;
     let mut sends: u32 = 0;
-    let response = match client
-        .complete(
-            verifier_request(model, messages.clone()),
-            inputs.cancel.clone(),
-        )
-        .await
+    let response = match send_with_transient_resend(
+        client,
+        verifier_request(model, messages.clone()),
+        inputs.cancel.clone(),
+        &mut sends,
+    )
+    .await
     {
-        Ok(response) => {
-            sends += 1;
-            response
-        }
+        Ok(response) => response,
         Err(error) if is_transient(&error) => {
             return Ok(error_row(
                 GateErrorClass::TransportTransient,
                 0,
-                1,
+                sends,
                 usage,
                 None,
                 span_read,
@@ -465,22 +486,20 @@ pub async fn verify_cluster<C: ChatClient>(
                 "## Repair note (trusted)\n{note}\n\
                  Reply again with exactly one JSON object matching the schema."
             )));
-            let response = match client
-                .complete(
-                    verifier_request(model, repair_messages),
-                    inputs.cancel.clone(),
-                )
-                .await
+            let response = match send_with_transient_resend(
+                client,
+                verifier_request(model, repair_messages),
+                inputs.cancel.clone(),
+                &mut sends,
+            )
+            .await
             {
-                Ok(response) => {
-                    sends += 1;
-                    response
-                }
+                Ok(response) => response,
                 Err(error) if is_transient(&error) => {
                     return Ok(error_row(
                         GateErrorClass::TransportTransient,
                         1,
-                        sends + 1,
+                        sends,
                         usage,
                         model_reported,
                         span_read,

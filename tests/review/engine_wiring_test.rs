@@ -572,11 +572,15 @@ async fn vm2_zero_completed_is_none() {
     let h = harness(&root, false).await;
     let prep = prep_for(&h).await;
     let finder = findings_body(&[item("blocking", "security", 90, "hardcoded secret", 2)]);
+    // Verifier send + its one transient resend both fail.
     let client = FakeClient::laned_steps(
         vec![],
         vec![Step::Ok(resp(&finder, "finder-model"))],
         vec![],
-        vec![Step::Fail(http_error().await)],
+        vec![
+            Step::Fail(http_error().await),
+            Step::Fail(http_error().await),
+        ],
     );
     let (result, capture) = run_engine(&client, &prep, &h.tools, &base_inputs(&h.cfg))
         .await
@@ -606,7 +610,7 @@ async fn vm2_zero_completed_is_none() {
         Some("verifier_error:transport_transient"),
         "vm2 capture transient string"
     );
-    assert_eq!(cap_row.verify_sends, 1, "vm2 one send attempted");
+    assert_eq!(cap_row.verify_sends, 2, "vm2 send + resend attempted");
 }
 
 /// VM3 parity (R-G6): `model_for_verifier` fails only when
@@ -1506,7 +1510,7 @@ async fn f5_no_unverified_persistence() {
         "f5-5 success capture stratum gated"
     );
 
-    // Error arm: verifier transport failure.
+    // Error arm: verifier transport failure (send + resend).
     let root = tempdir("f5-5-err");
     let h = harness_files(&root, AKIA_LINE, &[]).await;
     let prep = prep_for(&h).await;
@@ -1514,7 +1518,10 @@ async fn f5_no_unverified_persistence() {
         vec![],
         vec![Step::Ok(resp(&finder, "finder-model"))],
         vec![],
-        vec![Step::Fail(http_error().await)],
+        vec![
+            Step::Fail(http_error().await),
+            Step::Fail(http_error().await),
+        ],
     );
     let (result, capture) = run_engine(&client, &prep, &h.tools, &base_inputs(&h.cfg))
         .await
