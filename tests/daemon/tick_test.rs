@@ -517,7 +517,10 @@ async fn orphan_temp_artifacts_recovered_on_tick() {
     let outcome = run_tick(cfg, &server).await.expect("tick");
 
     assert_eq!(outcome, TickOutcome::IdleEmpty);
-    assert!(!orphan.exists(), "orphaned temp must be recovered by the tick");
+    assert!(
+        !orphan.exists(),
+        "orphaned temp must be recovered by the tick"
+    );
     assert!(
         non_matching.exists(),
         "non-matching .tmp. name must survive recovery"

@@ -135,15 +135,8 @@ fn delete_for_run_in_removes_only_target_run_rows() {
         None,
     )
     .expect("persist a1");
-    persist_checkpoint(
-        &conn,
-        "run-a",
-        FinalizationStage::Pushed,
-        None,
-        None,
-        None,
-    )
-    .expect("persist a2");
+    persist_checkpoint(&conn, "run-a", FinalizationStage::Pushed, None, None, None)
+        .expect("persist a2");
     persist_checkpoint(
         &conn,
         "run-b",

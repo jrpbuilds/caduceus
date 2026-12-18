@@ -404,10 +404,7 @@ fn seed_checkpoint_rows(state_dir: &std::path::Path, run_id: &str) {
     .expect("persist other run");
 }
 
-fn fin_run_id(
-    store: &Arc<caduceus::queue::StateStore>,
-    key: &IssueKey,
-) -> String {
+fn fin_run_id(store: &Arc<caduceus::queue::StateStore>, key: &IssueKey) -> String {
     store
         .snapshot()
         .expect("snapshot")

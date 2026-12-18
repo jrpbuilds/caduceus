@@ -289,10 +289,10 @@ pub fn open(path: &Path) -> CaduceusResult<Connection> {
     conn.execute_batch(
         "PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;",
     )
-        .map_err(|e| CaduceusError::StateCorrupt {
-            path: db_path.clone(),
-            message: format!("cannot set pragmas: {e}"),
-        })?;
+    .map_err(|e| CaduceusError::StateCorrupt {
+        path: db_path.clone(),
+        message: format!("cannot set pragmas: {e}"),
+    })?;
 
     // Check / initialise schema version.
     let table_count: i64 = conn
