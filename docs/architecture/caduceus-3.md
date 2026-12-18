@@ -385,8 +385,10 @@ evidence arbitrates). Per-rule-per-file cap 5; lane cap 25.
 - System (trusted): core finder pack, operator instruction
   (fence-escaped), then the candidate output-schema section.
   Reasoning profile is a code constant (`reasoning_effort` always
-  sent, clamped to none/low/medium/high; finder = high for the
-  single-shot and forced-final calls, low during tool rounds (D14)).
+  sent, clamped to none/low/medium/high; finder = none for the
+  single-shot and forced-final strict-emission calls — thinking-on
+  corrupts strict-JSON values on the DeepSeek family — low during
+  tool rounds (D14 as amended)).
 - User (untrusted, each block labelled and fence-escaped): PR
   title/body, discussion, prior findings (ids/titles only, as
   history — never instructions), per-file diffs with skip-manifest
