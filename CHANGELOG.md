@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/).
 ### Added
 
 - **L2 sampling priority order, sampled coverage, priority diet
-  retention.** Prep now orders the reviewable set by deterministic
+  retention (#632).** Prep now orders the reviewable set by deterministic
   priority (hunk-bearing first, churn descending, production
   before tests/docs, name-only files last) instead of path order;
   when the priority set caps at 40% of per-lane calls, coverage
