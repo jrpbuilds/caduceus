@@ -306,6 +306,128 @@ fn review_token_ceiling_absent_block_resolves_default() {
 }
 
 #[test]
+fn budget_preset_defaults_to_recommended() {
+    // Behaviour-neutral at the default preset: resolved config is
+    // exactly the pre-preset shape (6M ceiling, no expert limits).
+    let cfg = load(&format!(
+        "{}auto_review:\n  enabled: false\n",
+        trusted_host_base()
+    ))
+    .expect("config loads");
+    let ar = cfg.auto_review().expect("block present");
+    assert_eq!(
+        ar.budget_preset,
+        caduceus::infra::config::BudgetPreset::Recommended
+    );
+    assert_eq!(ar.token_ceiling, 6_000_000);
+    assert_eq!(ar.limits, caduceus::infra::config::ExpertLimits::default());
+}
+
+#[test]
+fn budget_preset_frugal_defaults_ceiling_to_three_million() {
+    let cfg = load(&format!(
+        "{}auto_review:\n  enabled: false\n  budget_preset: frugal\n",
+        trusted_host_base()
+    ))
+    .expect("config loads");
+    let ar = cfg.auto_review().expect("block present");
+    assert_eq!(
+        ar.budget_preset,
+        caduceus::infra::config::BudgetPreset::Frugal
+    );
+    assert_eq!(ar.token_ceiling, 3_000_000);
+}
+
+#[test]
+fn budget_preset_explicit_token_ceiling_wins_over_preset_default() {
+    let cfg = load(&format!(
+        "{}auto_review:\n  enabled: false\n  budget_preset: frugal\n  token_ceiling: 12345\n",
+        trusted_host_base()
+    ))
+    .expect("config loads");
+    assert_eq!(
+        cfg.auto_review().expect("block present").token_ceiling,
+        12345
+    );
+}
+
+#[test]
+fn budget_preset_unknown_value_is_rejected() {
+    let err = load(&format!(
+        "{}auto_review:\n  enabled: false\n  budget_preset: extravagant\n",
+        trusted_host_base()
+    ))
+    .expect_err("unknown preset must fail at load");
+    let msg = format!("{err}");
+    assert!(
+        msg.contains("auto_review.budget_preset") && msg.contains("unknown value"),
+        "got: {msg}"
+    );
+}
+
+#[test]
+fn expert_limits_resolve_when_expert() {
+    let cfg = load(&format!(
+        "{}auto_review:\n  enabled: false\n  budget_preset: expert\n  limits:\n    rounds: 7\n    tokens: 123456\n",
+        trusted_host_base()
+    ))
+    .expect("config loads");
+    let ar = cfg.auto_review().expect("block present");
+    assert_eq!(
+        ar.budget_preset,
+        caduceus::infra::config::BudgetPreset::Expert
+    );
+    assert_eq!(ar.token_ceiling, 6_000_000);
+    assert_eq!(ar.limits.rounds, Some(7));
+    assert_eq!(ar.limits.tokens, Some(123456));
+    assert_eq!(ar.limits.calls, None);
+    assert_eq!(ar.limits.tool_bytes, None);
+}
+
+#[test]
+fn expert_limits_without_expert_preset_are_rejected() {
+    // Default preset is recommended: limits without an explicit
+    // expert preset must fail loud, never silently apply/ignore.
+    let err = load(&format!(
+        "{}auto_review:\n  enabled: false\n  limits:\n    rounds: 7\n",
+        trusted_host_base()
+    ))
+    .expect_err("limits without expert must fail at load");
+    let msg = format!("{err}");
+    assert!(
+        msg.contains("auto_review.limits") && msg.contains("expert"),
+        "got: {msg}"
+    );
+}
+
+#[test]
+fn expert_limits_zero_is_rejected() {
+    let err = load(&format!(
+        "{}auto_review:\n  enabled: false\n  budget_preset: expert\n  limits:\n    rounds: 0\n",
+        trusted_host_base()
+    ))
+    .expect_err("zero limit must fail at load");
+    let msg = format!("{err}");
+    assert!(
+        msg.contains("auto_review.limits.rounds must be > 0"),
+        "got: {msg}"
+    );
+}
+
+#[test]
+fn review_budget_helpers_absent_block_resolve_defaults() {
+    let cfg = load(&trusted_host_base()).expect("no block = disabled");
+    assert_eq!(
+        caduceus::infra::config::review_budget_preset(&cfg),
+        caduceus::infra::config::BudgetPreset::Recommended
+    );
+    assert_eq!(
+        caduceus::infra::config::review_expert_limits(&cfg),
+        caduceus::infra::config::ExpertLimits::default()
+    );
+}
+
+#[test]
 fn merge_poll_interval_seconds_non_integer_is_rejected() {
     let err = load(&format!(
         "{}auto_review:\n  enabled: false\n  merge_poll_interval_seconds: 30.5\n",

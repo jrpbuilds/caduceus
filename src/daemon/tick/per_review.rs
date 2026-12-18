@@ -36,7 +36,7 @@ use tracing::info;
 use crate::daemon::orchestration::{classify_error, ReviewRunGuard, Services};
 use crate::github::pr::fetch_pull_request;
 use crate::github::Client;
-use crate::infra::config::Config;
+use crate::infra::config::{BudgetPreset, Config, ExpertLimits};
 use crate::infra::error::{CaduceusError, CaduceusResult};
 use crate::repo::fork_quarantine::ForkQuarantine;
 use crate::repo::review_worktree::review_worktree_path_from_root;
@@ -849,12 +849,16 @@ impl Drop for CapabilityFlushGuard {
 pub fn loop_budgets_for_prep(
     prep: &crate::review::engine::prep::PrepBundle,
     deadline: std::time::Instant,
+    preset: BudgetPreset,
+    limits: &ExpertLimits,
 ) -> crate::review::engine::r#loop::LoopBudgets {
     crate::review::engine::r#loop::LoopBudgets {
         deadline: Some(deadline),
-        ..crate::review::engine::r#loop::LoopBudgets::tiered(
+        ..crate::review::engine::r#loop::LoopBudgets::bucketed(
             prep.changed_files.len(),
             prep.reviewable_churn(),
+            preset,
+            limits,
         )
     }
 }
@@ -1175,6 +1179,8 @@ async fn run_review_claim_in_process(
                 &prep,
                 std::time::Instant::now()
                     + std::time::Duration::from_secs(cfg.worker_timeout_seconds),
+                crate::infra::config::review_budget_preset(&cfg),
+                &crate::infra::config::review_expert_limits(&cfg),
             ),
             started_at: Some(started_at),
             // Stamped by the engine at completion (spec M6);

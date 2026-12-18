@@ -94,6 +94,8 @@ async fn fork_review_lifecycle_end_to_end() {
         cancel_if_merged: true,
         merge_poll_interval_seconds: 30,
         token_ceiling: 6_000_000,
+        budget_preset: caduceus::infra::config::BudgetPreset::Recommended,
+        limits: caduceus::infra::config::ExpertLimits::default(),
     });
 
     let fork_url = h.fork_url();

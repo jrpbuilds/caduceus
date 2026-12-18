@@ -340,6 +340,8 @@ async fn claim_fixture(
         cancel_if_merged: true,
         merge_poll_interval_seconds: 30,
         token_ceiling: 6_000_000,
+        budget_preset: caduceus::config::BudgetPreset::Recommended,
+        limits: caduceus::config::ExpertLimits::default(),
     });
     cfg.git_timeout_seconds = 30;
 
@@ -1863,7 +1865,12 @@ fn loop_budgets_for_prep_uses_churn_not_only_file_count() {
         file("src/a.rs", churn_diff),
         file("src/b.rs", String::new()),
     ]);
-    let budgets = loop_budgets_for_prep(&high_churn, deadline);
+    let budgets = loop_budgets_for_prep(
+        &high_churn,
+        deadline,
+        caduceus::infra::config::BudgetPreset::Recommended,
+        &caduceus::infra::config::ExpertLimits::default(),
+    );
     assert_eq!(budgets.max_rounds, 56, "churn>250 must promote B0->B1");
     assert_eq!(budgets.max_tokens, 1_800_000);
     assert_eq!(budgets.diet_retain_keys, 8, "B1 diet retention keys");
@@ -1874,7 +1881,12 @@ fn loop_budgets_for_prep_uses_churn_not_only_file_count() {
         file("src/a.rs", "@@ -1,1 +1,1 @@\n+x\n".to_string()),
         file("src/b.rs", String::new()),
     ]);
-    let budgets = loop_budgets_for_prep(&low_churn, deadline);
+    let budgets = loop_budgets_for_prep(
+        &low_churn,
+        deadline,
+        caduceus::infra::config::BudgetPreset::Recommended,
+        &caduceus::infra::config::ExpertLimits::default(),
+    );
     assert_eq!(budgets.max_rounds, 40);
     assert_eq!(budgets.max_tokens, 1_300_000);
     assert_eq!(
@@ -1889,7 +1901,101 @@ fn loop_budgets_for_prep_uses_churn_not_only_file_count() {
             .map(|i| file(&format!("src/f{i}.rs"), "@@ -1,1 +1,1 @@\n+x\n".to_string()))
             .collect(),
     );
-    let budgets = loop_budgets_for_prep(&many_files, deadline);
+    let budgets = loop_budgets_for_prep(
+        &many_files,
+        deadline,
+        caduceus::config::BudgetPreset::Recommended,
+        &caduceus::config::ExpertLimits::default(),
+    );
     assert_eq!(budgets.max_rounds, 72, "16 files must promote B1->B2");
     assert_eq!(budgets.diet_retain_keys, 10, "B2 diet retention keys");
+}
+
+fn prep_file(path: &str, diff: String) -> ChangedFile {
+    ChangedFile {
+        path: path.to_string(),
+        orig_path: None,
+        status: 'M',
+        diff: diff.clone(),
+        added_lines: parse_added_lines(&diff),
+    }
+}
+
+fn prep_bundle(files: Vec<ChangedFile>) -> PrepBundle {
+    PrepBundle {
+        schema_version: 1,
+        target: ReviewTarget {
+            repository: RepositoryId {
+                owner: "owner".to_string(),
+                repo: "r".to_string(),
+            },
+            pull_request: 7,
+            head_sha: "a".repeat(40),
+            base_sha: "b".repeat(40),
+            base_ref: "main".to_string(),
+            merge_base: "b".repeat(40),
+        },
+        pr_title: String::new(),
+        pr_body: String::new(),
+        discussion: String::new(),
+        changed_files: files,
+        skipped_files: vec![],
+        prior_findings: vec![],
+    }
+}
+
+fn load_preset_config(extra_auto_review: &str) -> Config {
+    let dir = tempfile::tempdir().expect("config tempdir");
+    let path = dir.path().join("config.yaml");
+    let body = format!(
+        "worker_command: [\"python3\", \"/tmp/bridge.py\"]\n\
+         state_dir: \"{}/state\"\n\
+         reduced_containment_acknowledged: true\n\
+         auto_review:\n{}",
+        dir.path().display(),
+        extra_auto_review
+    );
+    std::fs::write(&path, body).expect("write config");
+    let cfg = Config::load_from(&path).expect("config loads");
+    std::mem::forget(dir);
+    cfg
+}
+
+#[test]
+fn frugal_config_threading_scales_loop_budgets_at_seam() {
+    let cfg = load_preset_config("  budget_preset: frugal\n");
+    let small = prep_bundle(vec![prep_file(
+        "src/a.rs",
+        "@@ -1,1 +1,1 @@\n+x\n".to_string(),
+    )]);
+    let budgets = loop_budgets_for_prep(
+        &small,
+        std::time::Instant::now(),
+        caduceus::infra::config::review_budget_preset(&cfg),
+        &caduceus::infra::config::review_expert_limits(&cfg),
+    );
+    assert_eq!(budgets.max_rounds, 30, "frugal B0 rounds (design §6.4)");
+    assert_eq!(budgets.max_calls, 120, "frugal B0 calls");
+    assert_eq!(budgets.max_tokens, 975_000, "frugal B0 token wall");
+}
+
+#[test]
+fn expert_config_threading_overrides_loop_budgets_at_seam() {
+    let cfg = load_preset_config("  budget_preset: expert\n  limits:\n    rounds: 7\n");
+    let small = prep_bundle(vec![prep_file(
+        "src/a.rs",
+        "@@ -1,1 +1,1 @@\n+x\n".to_string(),
+    )]);
+    let budgets = loop_budgets_for_prep(
+        &small,
+        std::time::Instant::now(),
+        caduceus::infra::config::review_budget_preset(&cfg),
+        &caduceus::infra::config::review_expert_limits(&cfg),
+    );
+    assert_eq!(budgets.max_rounds, 7, "expert limits.rounds override");
+    assert_eq!(budgets.max_calls, 160, "recommended B0 calls unchanged");
+    assert_eq!(
+        budgets.max_tokens, 1_300_000,
+        "recommended B0 token wall unchanged"
+    );
 }

@@ -47,6 +47,7 @@ use super::lanes::LaneDef;
 use super::prep::PrepBundle;
 use super::synth::truncate_bytes;
 use super::tools::{RepoTools, ToolResult};
+use crate::infra::config::{BudgetPreset, ExpertLimits};
 use crate::infra::error::{scrub, CaduceusError};
 use crate::llm::client::{redact_secret_value, ChatClient};
 use crate::llm::types::{ChatMessage, ChatRequest, ChatResponse, ReasoningEffort, ToolCall};
@@ -129,7 +130,31 @@ impl LoopBudgets {
     /// (both from prep at the loop seam): the smallest
     /// bucket whose both bounds hold, else B3.
     pub fn tiered(changed_files: usize, churn: usize) -> Self {
-        let (max_rounds, max_calls, max_tool_bytes, max_tokens, diet_retain_keys) =
+        Self::bucketed(
+            changed_files,
+            churn,
+            BudgetPreset::Recommended,
+            &ExpertLimits::default(),
+        )
+    }
+
+    /// Budgets for a diff under an explicit budget preset
+    /// (bucket selection as [`Self::tiered`]). `Frugal` scales
+    /// geometry-preserving (budget-preset design §6.4): rounds
+    /// ×0.6 floored at 30 — the measured pooled t90
+    /// rounds-to-clean — with tokens/calls scaled by the same
+    /// effective ratio, so token walls still bind after rounds
+    /// at measured burn rates; tool bytes unchanged. `Expert`
+    /// keeps recommended walls with `limits` replacing single
+    /// fields. `diet_retain_keys` is bucket-scaled and
+    /// preset-independent.
+    pub fn bucketed(
+        changed_files: usize,
+        churn: usize,
+        preset: BudgetPreset,
+        limits: &ExpertLimits,
+    ) -> Self {
+        let (bucket_rounds, bucket_calls, bucket_tool_bytes, bucket_tokens, diet_retain_keys) =
             if changed_files <= 5 && churn <= 250 {
                 BUCKET_B0
             } else if changed_files <= 15 && churn <= 1500 {
@@ -139,14 +164,49 @@ impl LoopBudgets {
             } else {
                 BUCKET_B3
             };
-        Self {
+        let (max_rounds, max_calls, max_tokens) = match preset {
+            BudgetPreset::Recommended | BudgetPreset::Expert => {
+                (bucket_rounds, bucket_calls, bucket_tokens)
+            }
+            BudgetPreset::Frugal => {
+                // (3, 5) nominal; (3, 4) where the 30-round floor
+                // binds (B0), keeping tokens/calls on the same
+                // effective ratio as rounds.
+                let (num, den): (usize, usize) = if (bucket_rounds * 3) / 5 < 30 {
+                    (3, 4)
+                } else {
+                    (3, 5)
+                };
+                (
+                    (bucket_rounds * num) / den,
+                    (bucket_calls * num) / den,
+                    (bucket_tokens * num as u64) / den as u64,
+                )
+            }
+        };
+        let mut budgets = Self {
             max_rounds,
             max_calls,
-            max_tool_bytes,
+            max_tool_bytes: bucket_tool_bytes,
             max_tokens,
             diet_retain_keys,
             deadline: None,
+        };
+        if preset == BudgetPreset::Expert {
+            if let Some(rounds) = limits.rounds {
+                budgets.max_rounds = rounds;
+            }
+            if let Some(calls) = limits.calls {
+                budgets.max_calls = calls;
+            }
+            if let Some(tokens) = limits.tokens {
+                budgets.max_tokens = tokens;
+            }
+            if let Some(tool_bytes) = limits.tool_bytes {
+                budgets.max_tool_bytes = tool_bytes;
+            }
         }
+        budgets
     }
 }
 
