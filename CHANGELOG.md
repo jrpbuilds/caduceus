@@ -17,8 +17,9 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/).
   `tokens` label — so posted coverage provenance and
   calibration censoring attribute the stop to the pool. Pooled
   finder spend stays within the pool cap plus one in-flight
-  response per lane; a lane's own floor remains spendable to
-  the last token, and a sibling's exit (clean, drain, failure,
+  and one forced-final response per lane; a lane's own floor
+  remains spendable to the last token, and a sibling's exit
+  (clean, drain, failure,
   deadline) re-opens headroom for lanes still running. Inert
   for ordinary converging reviews at every preset; under
   full contention at the recommended B0/B1 shape (cap equals

@@ -3085,7 +3085,7 @@ async fn pool_drain_stop_labels_pool_and_preserves_run() {
 }
 
 #[tokio::test]
-async fn pool_drain_stop_bounds_pooled_spend_one_in_flight_per_lane() {
+async fn pool_drain_stop_bounds_pooled_spend_in_flight_and_final() {
     // L4 S3 (CAD-118): ceiling 400k → P = 300_000, floors
     // 100k, effective wall 400k. Every lane scripts a 350k
     // first response: a lane may land that one in-flight
@@ -3094,21 +3094,43 @@ async fn pool_drain_stop_bounds_pooled_spend_one_in_flight_per_lane() {
     // check faces borrowable zero — pooled ≥ 350k already
     // exceeds P − Σ floors for every holder state — and
     // drain-stops into the forced final. Per-lane countable
-    // spend is thus at most one scripted response (in-loop,
-    // or consumed by the forced final itself), keeping
-    // pooled spend within `P + one in-flight response per
-    // lane`. Which lanes land their first response is
-    // interleaving-dependent; the bound, the distinct
-    // `pool` label, and finding survival are not.
+    // spend is thus at most one in-loop scripted response
+    // plus one forced-final response (token-bearing here,
+    // 10k, per gen-3 — PR #680), keeping pooled spend
+    // within `P + one in-flight and one forced-final
+    // response per lane`. Which lanes land their first
+    // response in-loop is interleaving-dependent (a lane
+    // drained at round 0 consumes its 350k scripted
+    // response in the forced final instead: 350k either
+    // way, vs 360k for in-loop-plus-final); the bound, the
+    // distinct `pool` label, and finding survival are not.
     let root = tempdir("loop-pool-drain-bound");
     let mut h = harness(&root).await;
     set_small_review_ceiling(&mut h, 400_000);
     let prep = prep_for(&h).await;
+    let finding_with_usage = |tokens: u64| {
+        let mut response = json_response(FINDING_JSON);
+        response.usage = Some(TokenUsage {
+            prompt_tokens: Some(tokens),
+            completion_tokens: Some(0),
+            total_tokens: Some(tokens),
+            input_uncached: None,
+            cache_read: None,
+            cache_write: None,
+            output_visible: None,
+            reasoning: None,
+            reported_charged_micro_usd: None,
+            upstream_micro_usd: None,
+            is_byok: None,
+            legs_complete: false,
+        });
+        response
+    };
     let lane_script = || {
         vec![
             tool_response_with_usage("c1", "search", r#"{"pattern":"alpha"}"#, 350_000),
-            json_response(FINDING_JSON),
-            json_response(FINDING_JSON),
+            finding_with_usage(10_000),
+            finding_with_usage(10_000),
         ]
     };
     let client = FakeClient::laned(
@@ -3130,14 +3152,23 @@ async fn pool_drain_stop_bounds_pooled_spend_one_in_flight_per_lane() {
         !review.findings.is_empty(),
         "forced-final salvage keeps findings past the drain-stop"
     );
+    // Per-lane countable total is 350k (drained at round 0,
+    // scripted response consumed by the forced final) or
+    // 360k (350k in-loop + 10k token-bearing forced final);
+    // the first lane in poll order always lands its in-loop
+    // response, so the pooled total sits in [1.06M, 1.08M] —
+    // above the in-loop-only ceiling of 3 × 350k exactly
+    // when a token-bearing forced final is counted (gen-3).
     assert!(
-        capture.pooled_finder_tokens >= 350_000,
-        "at least the first finisher's response lands: {}",
+        (1_060_000..=1_080_000).contains(&capture.pooled_finder_tokens),
+        "pooled spend reflects one in-loop plus one forced-final response \
+         per lane at the scripted sizes: {}",
         capture.pooled_finder_tokens
     );
     assert!(
-        capture.pooled_finder_tokens <= 300_000 + 3 * 350_000,
-        "pooled spend within P + one in-flight response per lane: {}",
+        capture.pooled_finder_tokens <= 300_000 + 3 * (350_000 + 10_000),
+        "pooled spend within P + one in-flight and one forced-final \
+         response per lane: {}",
         capture.pooled_finder_tokens
     );
     assert!(
