@@ -54,9 +54,11 @@ use caduceus::queue::{
     parse_queue_state, serialize_queue_state, Phase, QueueEntry, QueueState, TicketType,
     QUEUE_FILE_VERSION,
 };
-use caduceus::{CaduceusError, CircuitStore, FakeClock, IssueKey, Pool, StateStore};
+use caduceus::{CaduceusError, CircuitStore, IssueKey, Pool, StateStore};
 #[path = "../fixtures/mod.rs"]
 mod fixtures;
+
+use fixtures::FakeClock;
 
 use fixtures::tempdir;
 use std::collections::BTreeMap;
@@ -679,8 +681,6 @@ async fn test_migration_recovery_rollback() {
 /// surface AND `CircuitOpen` MUST block new work while open.
 #[tokio::test]
 async fn test_concurrency_fencing_circuit_injected_clock() {
-    use caduceus::FakeClock;
-
     // --- Fencing regression -------------------------------------------
     // A mutation with a fencing token lower than the lease's
     // current token surfaces as `FencingTokenRegression`.

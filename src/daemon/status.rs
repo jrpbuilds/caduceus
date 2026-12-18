@@ -1301,19 +1301,3 @@ pub fn live_worker_from_heartbeat(record: &Heartbeat, now: DateTime<Utc>) -> Liv
         freshness,
     }
 }
-
-/// Build a fresh [`Heartbeat`] for tests. Mirrors the
-/// supervisor's production writer so the
-/// `read_heartbeat_record` round-trip succeeds.
-#[allow(dead_code)]
-pub fn sample_heartbeat(run_id: &str, target: &str, now: DateTime<Utc>) -> Heartbeat {
-    Heartbeat {
-        version: crate::worker::supervisor::HEARTBEAT_FILE_VERSION,
-        run_id: run_id.to_string(),
-        pid: std::process::id(),
-        started_at: now,
-        updated_at: now,
-        target: target.to_string(),
-        transcript_path: PathBuf::from(format!("/tmp/runs/{run_id}.log")),
-    }
-}

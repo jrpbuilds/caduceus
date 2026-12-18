@@ -20,6 +20,8 @@ mod crash_point;
 #[cfg(test)]
 mod doctor_report;
 #[cfg(test)]
+mod fake_clock;
+#[cfg(test)]
 mod fake_llm;
 #[cfg(test)]
 mod git_daemon;
@@ -42,6 +44,9 @@ pub use crash_point::CrashPoint;
 #[cfg(test)]
 #[allow(unused_imports)]
 pub use doctor_report::{classify_doctor, DoctorVerdict};
+#[cfg(test)]
+#[allow(unused_imports)]
+pub use fake_clock::FakeClock;
 #[cfg(test)]
 #[allow(unused_imports)]
 pub use fake_llm::{refusal_response, FakeClient, FakeStep};

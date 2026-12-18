@@ -3,9 +3,7 @@
 //! inline `#[cfg(test)]` module per AGENTS.md.
 
 use caduceus::config::Config;
-use caduceus::orchestration::{
-    classify_error, ActiveRunGuard, Clock, FailureClass, FakeClock, SystemClock,
-};
+use caduceus::orchestration::{classify_error, ActiveRunGuard, Clock, FailureClass, SystemClock};
 use caduceus::queue::{
     ClaimFileBody, ClaimToken, Phase, StateStore, TicketType, CLAIM_FILE_VERSION,
 };
@@ -16,7 +14,7 @@ use tempfile::TempDir;
 #[path = "../fixtures/mod.rs"]
 mod fixtures;
 
-use fixtures::tempdir;
+use fixtures::{tempdir, FakeClock};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;

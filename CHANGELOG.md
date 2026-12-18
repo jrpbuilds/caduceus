@@ -96,6 +96,15 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/).
   for loop drivers, and `Command::Run` became a struct variant
   carrying `loop_mode`. In-tree callers updated; the Python plugin
   drives the binary CLI, not the Rust API.
+- **Test-only helpers relocated out of the library surface.**
+  `FakeClock` moved from `caduceus::FakeClock` /
+  `caduceus::orchestration::FakeClock` to the test fixtures
+  (`fixtures::FakeClock`), and `caduceus::status::sample_heartbeat`
+  moved into `tests/daemon/status_test.rs`. Both were test-only
+  (zero production callers) and carried `allow(dead_code)`
+  suppressions in `src/`; the crate is `publish = false`, so no
+  downstream consumer is affected — recorded because the bounded
+  re-export list in `src/lib.rs` changed.
 
 ### Fixed
 
