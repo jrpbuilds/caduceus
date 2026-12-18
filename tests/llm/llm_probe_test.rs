@@ -682,6 +682,89 @@ async fn s1_partial_loud_break_names_diagnostic_exit1() {
     assert_eq!(row.structured.json_object, TierVerdict::Unprobed);
 }
 
+fn refusal_template() -> ResponseTemplate {
+    // Refusal-shaped 200: null content, refusal field carrying
+    // the reason, content_filter finish.
+    ResponseTemplate::new(200).set_body_json(json!({
+        "model": "test-model",
+        "choices": [{
+            "message": {
+                "role": "assistant",
+                "content": null,
+                "refusal": "probe refusal reason"
+            },
+            "finish_reason": "content_filter"
+        }],
+        "usage": {"prompt_tokens": 3, "completion_tokens": 2, "total_tokens": 5}
+    }))
+}
+
+#[tokio::test]
+async fn refusal_tiers_fail_loud_not_fail_drop_exit1() {
+    // A gateway refusing every structured tier loudly must be
+    // recorded as FAIL-LOUD evidence (not silent FAIL-DROP) and
+    // named by the loud-structured diagnostic — never persisted
+    // as a fail-drop capability row.
+    let server = MockServer::start().await;
+    mount_shape(&server, is_strict_shape, refusal_template()).await;
+    mount_shape(&server, is_nonstrict_shape, refusal_template()).await;
+    mount_shape(&server, is_json_object_shape, refusal_template()).await;
+    mount_shape(&server, is_plain_text, ok_template(PROSE, false, true)).await;
+    mount_shape(&server, is_auto_tools, ok_template("", true, true)).await;
+    mount_shape(&server, has_effort, ok_template("ok", false, true)).await;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let llm = llm_config(format!("{}/v1", server.uri()));
+    let outcome = probe(&llm, dir.path()).await;
+    assert_eq!(outcome.exit_code, 1, "no serving tier exits 1");
+    assert_eq!(
+        outcome.report.diagnostic.as_deref(),
+        Some("all_structured_fail_loud"),
+        "refusal tiers name the loud-structured diagnostic"
+    );
+    let row = load_row(dir.path(), &llm, "test-model");
+    assert_eq!(row.ladder_level, 3);
+    assert_eq!(row.structured.strict, TierVerdict::FailLoud);
+    assert_eq!(row.structured.non_strict, TierVerdict::FailLoud);
+    assert_eq!(row.structured.json_object, TierVerdict::FailLoud);
+    assert_eq!(row.tools.auto, AutoToolsVerdict::Pass);
+    assert_key_absent(&[
+        outcome.report.render_human(),
+        outcome.report.to_json().to_string(),
+    ]);
+}
+
+#[tokio::test]
+async fn refusal_forced_tools_fail_loud() {
+    // Forced-tools refusal is FAIL-LOUD evidence too (the
+    // response arrived and refused), distinct from a silent
+    // FAIL-DROP; tools_unusable keeps precedence over the
+    // loud-structured diagnostic.
+    let server = MockServer::start().await;
+    mount_shape(&server, is_strict_shape, refusal_template()).await;
+    mount_shape(&server, is_nonstrict_shape, refusal_template()).await;
+    mount_shape(&server, is_json_object_shape, refusal_template()).await;
+    mount_shape(&server, is_plain_text, ok_template(PROSE, false, true)).await;
+    mount_shape(&server, is_auto_tools, refusal_template()).await;
+    mount_shape(&server, is_forced_tools, refusal_template()).await;
+    mount_shape(&server, has_effort, ok_template("ok", false, true)).await;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let llm = llm_config(format!("{}/v1", server.uri()));
+    let outcome = probe(&llm, dir.path()).await;
+    assert_eq!(outcome.exit_code, 1);
+    assert_eq!(
+        outcome.report.diagnostic.as_deref(),
+        Some("tools_unusable"),
+        "tools_unusable keeps precedence"
+    );
+    let row = load_row(dir.path(), &llm, "test-model");
+    assert_eq!(row.structured.strict, TierVerdict::FailLoud);
+    assert_eq!(
+        row.tools.forced,
+        TierVerdict::FailLoud,
+        "refused forced-tools call is loud evidence, not a silent drop"
+    );
+}
+
 // ---------------------------------------------------------------------
 // P-05 / P-06 tools
 // ---------------------------------------------------------------------

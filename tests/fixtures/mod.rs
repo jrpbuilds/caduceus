@@ -44,7 +44,7 @@ pub use crash_point::CrashPoint;
 pub use doctor_report::{classify_doctor, DoctorVerdict};
 #[cfg(test)]
 #[allow(unused_imports)]
-pub use fake_llm::{FakeClient, FakeStep};
+pub use fake_llm::{refusal_response, FakeClient, FakeStep};
 #[cfg(test)]
 #[allow(unused_imports)]
 pub use git_daemon::{

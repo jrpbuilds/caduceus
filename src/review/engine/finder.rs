@@ -1320,6 +1320,19 @@ pub(crate) async fn run_finder_single<C: ChatClient>(
         }
         usage_responses.push(response.usage.clone());
 
+        // A model refusal is deterministic for this prompt: fail
+        // as the typed refusal error immediately — no repair
+        // retry (which would refuse again) and no mislabelled
+        // decode failure.
+        if let Some(error) = response.refusal_error(inputs.secret.as_deref()) {
+            return Err(super::LaneFailure::new(
+                error,
+                usage_responses,
+                model_used,
+                0,
+            ));
+        }
+
         let content = response.content.clone().unwrap_or_default();
         match parse_candidates(&content) {
             Ok(parsed) => {

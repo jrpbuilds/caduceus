@@ -166,6 +166,12 @@ pub fn classify_error(err: &CaduceusError) -> FailureClass {
             FailureClass::Terminal
         }
         CaduceusError::LlmApi { .. } => FailureClass::Infrastructure,
+        // Model refusal: deterministic for the same prompt/model —
+        // retry re-sends and refuses again. Terminal surfaces
+        // NeedsAttention with the reason preserved, instead of a
+        // retry-budget burn (Worker) or an infrastructure requeue
+        // loop, and never a silent empty result.
+        CaduceusError::ModelRefusal { .. } => FailureClass::Terminal,
         // Truncated changed-file listing at RepoTools
         // construction: deterministic for a (base, head) pair —
         // retry re-runs prep and fails identically, burning the

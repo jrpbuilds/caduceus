@@ -219,6 +219,20 @@ fn no_publish_classify_recurses_to_source() {
     assert!(!classify_error(&worker).is_terminal());
 }
 
+/// Model refusals are deterministic per prompt/model: the same
+/// request will refuse again, so they classify Terminal
+/// (NeedsAttention with the reason preserved) — never Worker
+/// (retry-budget burn), Infrastructure (requeue loop), or a
+/// silent empty result.
+#[test]
+fn model_refusal_classifies_terminal() {
+    let refusal = CaduceusError::ModelRefusal {
+        reason: "content blocked by policy".to_string(),
+    };
+    assert_eq!(classify_error(&refusal), FailureClass::Terminal);
+    assert!(classify_error(&refusal).is_terminal());
+}
+
 /// O6 · NoPublish exit code follows the preserved source,
 /// so a rate-limited source keeps its zero exit.
 #[test]

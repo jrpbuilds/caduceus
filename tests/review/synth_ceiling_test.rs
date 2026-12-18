@@ -393,6 +393,49 @@ async fn run_case(
 }
 
 #[tokio::test]
+async fn synth_refusal_falls_back_never_publishes_prose() {
+    // A refusal-shaped synth reply — even carrying prose content
+    // the voice gate would pass — must never ship as the review
+    // summary: the publish template ships instead.
+    let root = tempdir("synth-refusal");
+    let refusal = ChatResponse {
+        content: Some("I cannot help with that request.".to_string()),
+        tool_calls: Vec::new(),
+        raw_message: Some(serde_json::json!({ "refusal": "synth refusal reason" })),
+        usage: None,
+        model: "synth-x".to_string(),
+        finish_reason: Some("content_filter".to_string()),
+    };
+    let (result, client) = run_case(
+        &root,
+        vec![text_response(FINDING_JSON, "fake-model")],
+        vec![SynthStep::Respond(refusal)],
+        LoopBudgets::default(),
+    )
+    .await;
+    let review = result.review.as_ref().expect("review");
+    assert_eq!(
+        review.summary, TEMPLATE_COUNTS,
+        "refusal publishes the template byte-identically"
+    );
+    assert!(
+        !review.summary.contains("cannot help"),
+        "refusal prose never ships: {}",
+        review.summary
+    );
+    assert_eq!(
+        review.findings.len(),
+        1,
+        "gated finding survives synth refusal"
+    );
+    assert_eq!(
+        client.synth_requests.lock().expect("lock").len(),
+        1,
+        "exactly one synth attempt, no repair"
+    );
+}
+
+#[tokio::test]
 async fn synth_fallback_triggers_publish_template() {
     // Y1 (F1/F2/F3/F7/F8 cells): every trigger publishes the
     // byte-identical template, the model text absent, exactly

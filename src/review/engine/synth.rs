@@ -298,6 +298,9 @@ pub enum SynthOutcome {
     FallbackF6,
     FallbackF7,
     FallbackF8,
+    /// The model refused the synth request: deterministic
+    /// fallback — refusal prose never ships as the summary.
+    FallbackRefused,
 }
 
 impl SynthOutcome {
@@ -312,6 +315,7 @@ impl SynthOutcome {
             SynthOutcome::FallbackF6 => "fallback:f6",
             SynthOutcome::FallbackF7 => "fallback:f7",
             SynthOutcome::FallbackF8 => "fallback:f8",
+            SynthOutcome::FallbackRefused => "fallback:refused",
         }
     }
 }
@@ -479,6 +483,13 @@ pub async fn run_synth<C: ChatClient>(
     let response = match client.complete(request, cancel).await {
         Ok(response) => response,
         Err(CaduceusError::Cancelled) => return Err(CaduceusError::Cancelled),
+        Err(CaduceusError::ModelRefusal { .. }) => {
+            return Ok(SynthStageResult::fallback(
+                SynthOutcome::FallbackRefused,
+                None,
+                None,
+            ));
+        }
         Err(_) => {
             return Ok(SynthStageResult::fallback(
                 SynthOutcome::FallbackF1,
@@ -493,6 +504,16 @@ pub async fn run_synth<C: ChatClient>(
         Some(truncate_bytes(&response.model, MAX_MODEL_NAME_BYTES))
     };
     let usage = response.usage.clone();
+    // Refusal before every content gate: refusal prose that
+    // would pass the voice gate must never publish as the
+    // summary. Deterministic fallback, named outcome.
+    if response.refusal_reason().is_some() {
+        return Ok(SynthStageResult::fallback(
+            SynthOutcome::FallbackRefused,
+            reported_model,
+            usage,
+        ));
+    }
     // F8 first: stray tool calls reject the whole reply before
     // content, voice, or publish ever see it.
     if !response.tool_calls.is_empty() {

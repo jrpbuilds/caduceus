@@ -376,7 +376,11 @@ fn structured_request(format: ResponseFormat) -> ChatRequest {
 fn judge_tier(outcome: &CallOutcome, ladder_after: u8, seeded_level: u8) -> TierVerdict {
     match &outcome.response {
         Some(response) => {
-            if ladder_after > seeded_level {
+            if response.refusal_reason().is_some() {
+                // A refusal is loud and deterministic — never a
+                // silent fail-drop capability row.
+                TierVerdict::FailLoud
+            } else if ladder_after > seeded_level {
                 TierVerdict::FailLoud
             } else if judge_tiny_content(response.content.as_deref()) {
                 TierVerdict::Pass
@@ -576,6 +580,7 @@ async fn probe_model(
                     saw_401 = true;
                 }
                 report.tools.forced = match &outcome.response {
+                    Some(response) if response.refusal_reason().is_some() => TierVerdict::FailLoud,
                     Some(response) if tool_call_matches(response) => TierVerdict::Pass,
                     Some(_) => TierVerdict::FailDrop,
                     None => TierVerdict::FailLoud,

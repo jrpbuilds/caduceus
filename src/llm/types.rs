@@ -9,6 +9,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
+use crate::infra::error::CaduceusError;
 use crate::review::TokenUsage;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -290,4 +291,45 @@ pub struct ChatResponse {
     /// verbatim echo on the next loop turn (M5). `None` when the
     /// provider sent none.
     pub raw_message: Option<Value>,
+}
+
+impl ChatResponse {
+    /// The refusal reason when this response is model-shaped as a
+    /// refusal: a non-empty `refusal` field on the assistant
+    /// message, or a content-filter finish reason. The returned
+    /// text is unbounded and unscrubbed — callers that surface it
+    /// must go through [`Self::refusal_error`].
+    pub fn refusal_reason(&self) -> Option<String> {
+        if let Some(reason) = self
+            .raw_message
+            .as_ref()
+            .and_then(|message| message.get("refusal"))
+            .and_then(Value::as_str)
+            .filter(|text| !text.trim().is_empty())
+        {
+            return Some(reason.to_string());
+        }
+        self.finish_reason.as_deref().and_then(|finish| {
+            if finish.eq_ignore_ascii_case("content_filter")
+                || finish.eq_ignore_ascii_case("refusal")
+            {
+                Some(finish.to_string())
+            } else {
+                None
+            }
+        })
+    }
+
+    /// Typed refusal error preserving the reason, with the
+    /// configured secret scrubbed out and the text bounded —
+    /// mirroring the `error_message` hygiene at the HTTP layer.
+    /// `None` when the response carries no refusal.
+    pub fn refusal_error(&self, secret: Option<&str>) -> Option<CaduceusError> {
+        let mut reason = self.refusal_reason()?;
+        if let Some(secret) = secret.filter(|value| !value.is_empty()) {
+            reason = reason.replace(secret, "[redacted]");
+        }
+        let reason: String = reason.chars().take(512).collect();
+        Some(CaduceusError::ModelRefusal { reason })
+    }
 }

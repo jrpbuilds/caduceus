@@ -496,6 +496,31 @@ impl ReqwestChatClient {
             .await
             .unwrap_or_default();
         let status_code = status.as_u16();
+        if status_code == 400 {
+            // Refusal-shaped API error (content_filter): deterministic
+            // for this prompt — a terminal typed refusal preserving
+            // the reason, never a ladder downgrade (which would
+            // poison the per-model ladder cache for every later call).
+            let refusal_shaped = serde_json::from_slice::<serde_json::Value>(&error_body)
+                .ok()
+                .and_then(|body| body.get("error").cloned())
+                .is_some_and(|error| {
+                    ["code", "type"].iter().any(|key| {
+                        error
+                            .get(*key)
+                            .and_then(serde_json::Value::as_str)
+                            .is_some_and(|value| {
+                                value.eq_ignore_ascii_case("content_filter")
+                                    || value.eq_ignore_ascii_case("refusal")
+                            })
+                    })
+                });
+            if refusal_shaped {
+                return Err(SendOutcome::Terminal(CaduceusError::ModelRefusal {
+                    reason: self.error_message(&error_body),
+                }));
+            }
+        }
         if status_code == 400 && self.ladder_level(&request.model) < 3 {
             if let Some(
                 ResponseFormat::JsonSchemaStrict { .. } | ResponseFormat::JsonSchema { .. },
