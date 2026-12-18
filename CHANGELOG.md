@@ -135,6 +135,13 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/).
   `reasoning_effort=none` (#614), which the new slug's catalogue
   entry lists as a supported effort. The production verifier
   (`claude-haiku-5.5` where configured) is unchanged.
+- **Diet retention now scales by diff-size bucket.** The number of
+  distinct coverage keys whose newest tool result stays verbatim in
+  the resent history scales with the bucket (5/8/10/12 retained
+  results per finder lane, smallest to largest diff); the 160 KiB
+  retained-byte plateau is unchanged in every bucket. Internal
+  mechanics only — no new config knob. The smallest bucket keeps
+  the former fixed cap, so small-diff behaviour is unchanged.
 
 ### Fixed
 

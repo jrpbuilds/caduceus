@@ -1869,6 +1869,7 @@ fn loop_budgets_for_prep_uses_churn_not_only_file_count() {
     let budgets = loop_budgets_for_prep(&high_churn, deadline);
     assert_eq!(budgets.max_rounds, 56, "churn>250 must promote B0->B1");
     assert_eq!(budgets.max_tokens, 1_800_000);
+    assert_eq!(budgets.diet_retain_keys, 8, "B1 diet retention keys");
     assert_eq!(budgets.deadline, Some(deadline));
 
     // 2 files, small churn: stays B0.
@@ -1879,4 +1880,19 @@ fn loop_budgets_for_prep_uses_churn_not_only_file_count() {
     let budgets = loop_budgets_for_prep(&low_churn, deadline);
     assert_eq!(budgets.max_rounds, 40);
     assert_eq!(budgets.max_tokens, 1_300_000);
+    assert_eq!(
+        budgets.diet_retain_keys, 5,
+        "B0 diet retention keys unchanged"
+    );
+
+    // 16 files, small churn: file count alone promotes to B2,
+    // and the diet key count follows the same bucket.
+    let many_files = bundle(
+        (0..16)
+            .map(|i| file(&format!("src/f{i}.rs"), "@@ -1,1 +1,1 @@\n+x\n".to_string()))
+            .collect(),
+    );
+    let budgets = loop_budgets_for_prep(&many_files, deadline);
+    assert_eq!(budgets.max_rounds, 72, "16 files must promote B1->B2");
+    assert_eq!(budgets.diet_retain_keys, 10, "B2 diet retention keys");
 }

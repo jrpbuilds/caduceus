@@ -1716,6 +1716,53 @@ async fn loop_stats_diet_excuse_counted() {
     assert_eq!(stats.paths_read_distinct, 6);
 }
 
+/// Bucket-scaled diet retention: under B1 budgets (8 retained
+/// keys) the same six-read script keeps the first big0 result
+/// verbatim, so the big0 re-read is a genuine repeat — counted,
+/// never diet-excused. Twin of `loop_stats_diet_excuse_counted`
+/// (B0/default budgets, where the re-read IS excused).
+#[tokio::test]
+async fn loop_stats_retained_reread_is_genuine_repeat_b1() {
+    let root = tempdir("loop-stats-diet-b1-repeat");
+    let h = harness_with_big_files(&root).await;
+    let prep = prep_for(&h).await;
+    let client = FakeClient::laned(
+        vec![
+            tool_response("c1", "read_file", r#"{"path":"src/big0.txt"}"#),
+            tool_response("c2", "read_file", r#"{"path":"src/big1.txt"}"#),
+            tool_response("c3", "read_file", r#"{"path":"src/big2.txt"}"#),
+            tool_response("c4", "read_file", r#"{"path":"src/big3.txt"}"#),
+            tool_response("c5", "read_file", r#"{"path":"src/big4.txt"}"#),
+            tool_response("c6", "read_file", r#"{"path":"src/big5.txt"}"#),
+            tool_response("c7", "read_file", r#"{"path":"src/big0.txt"}"#),
+            json_response(FINDING_JSON),
+        ],
+        vec![],
+        vec![],
+        vec![verifier_confirmed()],
+    );
+    let (_result, capture) = run_engine(
+        &client,
+        &prep,
+        &h.tools,
+        &inputs(&h.cfg, LoopBudgets::tiered(15, 1500)),
+    )
+    .await
+    .expect("retained-repeat lane completes cleanly");
+    let stats = correctness_stats(&capture);
+    assert_eq!(
+        stats.diet_excuses_taken, 0,
+        "nothing was dieted under B1 keys=8, so no excuse may fire"
+    );
+    assert_eq!(
+        stats.repeat_events_total, 1,
+        "the big0 re-read is a genuine repeat and must count"
+    );
+    assert_eq!(stats.break_reason, CaptureLoopBreakReason::Clean);
+    assert_eq!(stats.rounds_run, 8);
+    assert_eq!(stats.executed_calls, 7);
+}
+
 /// #581 AC2e: the token ceiling binds at a launch check
 /// (that iteration sends no prompt, so rounds_run stops at
 /// the last sent round) and the final pass's completion
@@ -2259,10 +2306,18 @@ fn bucket_budgets_by_files_and_churn() {
         ),
         (40, 160, 2 * 1024 * 1024, 1_300_000)
     );
+    // Diet retention keys scale with the bucket (B0 unchanged
+    // at 5, so Default==B0 keeps every pre-existing diet pin
+    // on the old behaviour); byte bound stays 160 KiB in all
+    // buckets, so the token-wall derivation above is intact.
+    assert_eq!(b0.diet_retain_keys, 5);
     assert_eq!(LoopBudgets::tiered(0, 0).max_rounds, 40);
+    assert_eq!(LoopBudgets::default().diet_retain_keys, 5);
     // Either bound exceeded promotes to the next bucket.
     assert_eq!(LoopBudgets::tiered(6, 250).max_rounds, 56);
     assert_eq!(LoopBudgets::tiered(5, 251).max_rounds, 56);
+    assert_eq!(LoopBudgets::tiered(6, 250).diet_retain_keys, 8);
+    assert_eq!(LoopBudgets::tiered(5, 251).diet_retain_keys, 8);
     let b1 = LoopBudgets::tiered(15, 1500);
     assert_eq!(
         (
@@ -2273,8 +2328,11 @@ fn bucket_budgets_by_files_and_churn() {
         ),
         (56, 224, 3 * 1024 * 1024, 1_800_000)
     );
+    assert_eq!(b1.diet_retain_keys, 8);
     assert_eq!(LoopBudgets::tiered(16, 1500).max_rounds, 72);
     assert_eq!(LoopBudgets::tiered(15, 1501).max_rounds, 72);
+    assert_eq!(LoopBudgets::tiered(16, 1500).diet_retain_keys, 10);
+    assert_eq!(LoopBudgets::tiered(15, 1501).diet_retain_keys, 10);
     let b2 = LoopBudgets::tiered(60, 6000);
     assert_eq!(
         (
@@ -2285,8 +2343,11 @@ fn bucket_budgets_by_files_and_churn() {
         ),
         (72, 288, 4 * 1024 * 1024, 2_600_000)
     );
+    assert_eq!(b2.diet_retain_keys, 10);
     assert_eq!(LoopBudgets::tiered(61, 6000).max_rounds, 96);
     assert_eq!(LoopBudgets::tiered(60, 6001).max_rounds, 96);
+    assert_eq!(LoopBudgets::tiered(61, 6000).diet_retain_keys, 12);
+    assert_eq!(LoopBudgets::tiered(60, 6001).diet_retain_keys, 12);
     let b3 = LoopBudgets::tiered(500, 50_000);
     assert_eq!(
         (
@@ -2297,6 +2358,7 @@ fn bucket_budgets_by_files_and_churn() {
         ),
         (96, 384, 4 * 1024 * 1024, 3_400_000)
     );
+    assert_eq!(b3.diet_retain_keys, 12);
 }
 
 fn tool_response_with_usage(
@@ -2771,6 +2833,61 @@ async fn diet_coverage_keeps_newest_per_path_full() {
 }
 
 #[tokio::test]
+async fn diet_retention_keys_scale_with_bucket_b1() {
+    // Bucket-scaled retention: six distinct medium reads under
+    // B1 budgets (8 retained keys, 160 KiB byte bound) all stay
+    // verbatim — under the old flat cap of five the oldest
+    // (big0) would diet. Twin of
+    // `diet_coverage_keeps_newest_per_path_full` (default/B0
+    // budgets).
+    let root = tempdir("loop-diet-coverage-b1");
+    let h = harness_with_medium_files(&root).await;
+    let prep = prep_for(&h).await;
+    let queue: Vec<ChatResponse> = (0..6)
+        .map(|i| {
+            tool_response(
+                &format!("c{i}"),
+                "read_file",
+                &format!("{{\"path\":\"src/big{i}.txt\"}}"),
+            )
+        })
+        .chain(std::iter::once(json_response(FINDING_JSON)))
+        .collect();
+    let client = FakeClient::laned(queue, vec![], vec![], vec![verifier_confirmed()]);
+    let (result, _capture) = run_engine(
+        &client,
+        &prep,
+        &h.tools,
+        &inputs(&h.cfg, LoopBudgets::tiered(15, 1500)),
+    )
+    .await
+    .expect("B1 coverage diet lane completes");
+    let review = result.review.expect("review");
+    assert_eq!(review.findings.len(), 1, "finding survives the diet");
+
+    let lane_requests = correctness_lane_requests(&client);
+    let findings_round = lane_requests.last().expect("findings round");
+    let tool_texts: Vec<&str> = findings_round
+        .messages
+        .iter()
+        .filter(|m| matches!(m.role, caduceus::llm::types::Role::Tool))
+        .filter_map(|m| m.content.as_deref())
+        .collect();
+    assert!(
+        !tool_texts.iter().any(|c| c.contains("bytes omitted")),
+        "no result diets under B1 keys=8 within the byte bound"
+    );
+    let big0 = tool_texts
+        .iter()
+        .find(|c| c.contains("line 0 of big file 0"))
+        .expect("big0 result in history");
+    assert!(
+        big0.len() > 4096 && big0.contains("line 399 of big file 0"),
+        "oldest distinct result must stay verbatim under B1 retention keys"
+    );
+}
+
+#[tokio::test]
 async fn diet_retained_set_respects_byte_bound_worst_case() {
     // CAD-66 §2/lead objection 2: the retained-verbatim set is
     // byte-bounded, not just count-bounded. Six wide reads
@@ -2827,6 +2944,66 @@ async fn diet_retained_set_respects_byte_bound_worst_case() {
             .iter()
             .any(|c| c.contains("truncated for token budget")),
         "overflow results must diet with the marker"
+    );
+    assert!(
+        tool_texts
+            .iter()
+            .any(|c| c.contains("of big file 5") && c.len() > 8192),
+        "newest wide result must stay verbatim"
+    );
+}
+
+#[tokio::test]
+async fn diet_byte_bound_still_binds_at_b3_retention_keys() {
+    // Bucket-scaled keys must not unbind the byte plateau: six
+    // wide reads (~69 KiB served each) under B3 budgets (12
+    // retained keys) still diet down to the 160 KiB retained
+    // bound, newest verbatim. This pins the invariant the
+    // bucket token walls were derived from (plateau tok/round
+    // unchanged by key scaling). Twin of
+    // `diet_retained_set_respects_byte_bound_worst_case`
+    // (default/B0 budgets).
+    let root = tempdir("loop-diet-byte-bound-b3");
+    let h = harness_with_wide_files(&root).await;
+    let prep = prep_for(&h).await;
+    let queue: Vec<ChatResponse> = (0..6)
+        .map(|i| {
+            tool_response(
+                &format!("c{i}"),
+                "read_file",
+                &format!("{{\"path\":\"src/big{i}.txt\"}}"),
+            )
+        })
+        .chain(std::iter::once(json_response(FINDING_JSON)))
+        .collect();
+    let client = FakeClient::laned(queue, vec![], vec![], vec![verifier_confirmed()]);
+    let budgets = LoopBudgets::tiered(500, 50_000);
+    assert_eq!(budgets.diet_retain_keys, 12);
+    let (result, _capture) = run_engine(&client, &prep, &h.tools, &inputs(&h.cfg, budgets))
+        .await
+        .expect("B3 byte-bound diet lane completes");
+    let review = result.review.expect("review");
+    assert_eq!(review.findings.len(), 1, "finding survives the diet");
+
+    let lane_requests = correctness_lane_requests(&client);
+    let findings_round = lane_requests.last().expect("findings round");
+    let tool_texts: Vec<&str> = findings_round
+        .messages
+        .iter()
+        .filter(|m| matches!(m.role, caduceus::llm::types::Role::Tool))
+        .filter_map(|m| m.content.as_deref())
+        .collect();
+    let full: Vec<&&str> = tool_texts.iter().filter(|c| c.len() > 8192).collect();
+    let full_bytes: usize = full.iter().map(|c| c.len()).sum();
+    assert!(
+        full.len() == 1 || full_bytes <= 160 * 1024,
+        "160 KiB byte bound must still bite at B3 keys=12, saw {full_bytes} bytes verbatim"
+    );
+    assert!(
+        tool_texts
+            .iter()
+            .any(|c| c.contains("truncated for token budget")),
+        "overflow results must still diet with the marker at B3"
     );
     assert!(
         tool_texts
@@ -2899,17 +3076,18 @@ fn default_budget_constants_match_spec() {
     // Bucket derivation supersedes the #555 tier table; the
     // default budgets are the B0 micro bucket.
     use caduceus::review::engine::r#loop::{BUCKET_B0, BUCKET_B1, BUCKET_B2, BUCKET_B3};
-    assert_eq!(BUCKET_B0, (40, 160, 2 * 1024 * 1024, 1_300_000));
-    assert_eq!(BUCKET_B1, (56, 224, 3 * 1024 * 1024, 1_800_000));
-    assert_eq!(BUCKET_B2, (72, 288, 4 * 1024 * 1024, 2_600_000));
-    assert_eq!(BUCKET_B3, (96, 384, 4 * 1024 * 1024, 3_400_000));
+    assert_eq!(BUCKET_B0, (40, 160, 2 * 1024 * 1024, 1_300_000, 5));
+    assert_eq!(BUCKET_B1, (56, 224, 3 * 1024 * 1024, 1_800_000, 8));
+    assert_eq!(BUCKET_B2, (72, 288, 4 * 1024 * 1024, 2_600_000, 10));
+    assert_eq!(BUCKET_B3, (96, 384, 4 * 1024 * 1024, 3_400_000, 12));
     let default = caduceus::review::engine::r#loop::LoopBudgets::default();
     assert_eq!(
         (
             default.max_rounds,
             default.max_calls,
             default.max_tool_bytes,
-            default.max_tokens
+            default.max_tokens,
+            default.diet_retain_keys
         ),
         BUCKET_B0
     );

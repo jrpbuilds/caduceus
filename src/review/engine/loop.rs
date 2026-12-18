@@ -53,7 +53,8 @@ use crate::llm::types::{ChatMessage, ChatRequest, ChatResponse, ReasoningEffort,
 use crate::review::{TokenUsage, MAX_MODEL_NAME_BYTES};
 
 /// Bucketed loop budgets by diff size: (rounds, calls, tool
-/// bytes, total tokens) per bucket. Supersedes the #555
+/// bytes, total tokens, diet retention keys) per bucket.
+/// Supersedes the #555
 /// file-count tiers (SMALL/MEDIUM/LARGE ≤10/≤50/>50 files,
 /// tokens 500k/1M/2M; history in git) and the interim
 /// #608 AC1 rounds-only raise (40/56/72): rounds and token
@@ -81,14 +82,22 @@ use crate::review::{TokenUsage, MAX_MODEL_NAME_BYTES};
 /// no F/C) — do not present them as measured. Settling
 /// evidence: admission-time F/C logging plus v5 soak
 /// distributions (#581/#608 follow-ups).
+///
+/// Diet retention keys scale with the bucket (5/8/10/12
+/// distinct coverage keys retained verbatim per lane;
+/// design values pending soak diet-excuse rates — not
+/// measured). The retained-byte plateau (160 KiB in
+/// `diet_history`) is deliberately unchanged in every
+/// bucket: it is the cost bound, and bucket runs already
+/// carry 1.3M-3.4M token walls (#625 derivation above).
 /// Micro bucket (≤5 files, ≤250 churn).
-pub const BUCKET_B0: (usize, usize, usize, u64) = (40, 160, 2 * 1024 * 1024, 1_300_000);
+pub const BUCKET_B0: (usize, usize, usize, u64, usize) = (40, 160, 2 * 1024 * 1024, 1_300_000, 5);
 /// Standard bucket (≤15 files, ≤1500 churn).
-pub const BUCKET_B1: (usize, usize, usize, u64) = (56, 224, 3 * 1024 * 1024, 1_800_000);
+pub const BUCKET_B1: (usize, usize, usize, u64, usize) = (56, 224, 3 * 1024 * 1024, 1_800_000, 8);
 /// Large bucket (≤60 files, ≤6000 churn).
-pub const BUCKET_B2: (usize, usize, usize, u64) = (72, 288, 4 * 1024 * 1024, 2_600_000);
+pub const BUCKET_B2: (usize, usize, usize, u64, usize) = (72, 288, 4 * 1024 * 1024, 2_600_000, 10);
 /// Heavy bucket (above B2 bounds; sampling governs coverage).
-pub const BUCKET_B3: (usize, usize, usize, u64) = (96, 384, 4 * 1024 * 1024, 3_400_000);
+pub const BUCKET_B3: (usize, usize, usize, u64, usize) = (96, 384, 4 * 1024 * 1024, 3_400_000, 12);
 
 /// Loop limits plus the wall-clock deadline.
 #[derive(Clone, Copy, Debug)]
@@ -100,6 +109,11 @@ pub struct LoopBudgets {
     /// response (prompt+completion; see `countable_tokens`).
     /// `0` disables the ceiling (tests/back-compat).
     pub max_tokens: u64,
+    /// Distinct coverage keys whose newest tool result
+    /// stays verbatim in the resent-history diet
+    /// (`diet_history`); bucket-scaled (5/8/10/12), with
+    /// the retained-byte bound unchanged at 160 KiB.
+    pub diet_retain_keys: usize,
     pub deadline: Option<Instant>,
 }
 
@@ -115,7 +129,7 @@ impl LoopBudgets {
     /// (both from prep at the loop seam): the smallest
     /// bucket whose both bounds hold, else B3.
     pub fn tiered(changed_files: usize, churn: usize) -> Self {
-        let (max_rounds, max_calls, max_tool_bytes, max_tokens) =
+        let (max_rounds, max_calls, max_tool_bytes, max_tokens, diet_retain_keys) =
             if changed_files <= 5 && churn <= 250 {
                 BUCKET_B0
             } else if changed_files <= 15 && churn <= 1500 {
@@ -130,6 +144,7 @@ impl LoopBudgets {
             max_calls,
             max_tool_bytes,
             max_tokens,
+            diet_retain_keys,
             deadline: None,
         }
     }
@@ -241,14 +256,17 @@ pub(crate) fn countable_tokens(usage: &TokenUsage) -> u64 {
         .saturating_add(usage.completion_tokens.unwrap_or(0))
 }
 
-/// Distinct coverage keys whose newest tool result stays
-/// verbatim in the resent history (CAD-66 §2); older
-/// same-key results are truncated in place, as are keys
-/// beyond the cap. Coverage-first beats plain recency: a
-/// lane cycling a handful of files keeps the newest read of
-/// each fresh instead of evicting the least recent — the
-/// re-read-after-diet trap the detector then never sees.
-const DIET_RETAIN_MAX_PATHS: usize = 5;
+/// History-diet retention (CAD-66 §2): distinct coverage
+/// keys whose newest tool result stays verbatim in the
+/// resent history; older same-key results are truncated
+/// in place, as are keys beyond the cap. Coverage-first
+/// beats plain recency: a lane cycling a handful of files
+/// keeps the newest read of each fresh instead of evicting
+/// the least recent — the re-read-after-diet trap the
+/// detector then never sees. The key cap is budget-derived
+/// (`LoopBudgets::diet_retain_keys`, 5/8/10/12 by bucket;
+/// B0 keeps the former fixed cap of 5); the byte bound
+/// below is unchanged in every bucket.
 /// Byte bound on the retained-verbatim set, newest result
 /// excepted (the newest result is always kept whole so the
 /// model sees at least its last observation full). Count
@@ -343,7 +361,8 @@ fn coverage_key(call: &ToolCall, args: Option<&Value>) -> String {
 /// truncate retained tool results in place so resent prompt
 /// growth per round plateaus instead of compounding. The
 /// newest result per coverage key stays verbatim up to
-/// `DIET_RETAIN_MAX_PATHS` keys and `DIET_RETAIN_MAX_BYTES`
+/// `retain_keys` keys (`LoopBudgets::diet_retain_keys`,
+/// bucket-scaled 5/8/10/12) and `DIET_RETAIN_MAX_BYTES`
 /// retained bytes (newest result excepted from the byte
 /// bound); everything else diets to the 512B form. Every
 /// message this pass (or an earlier one) truncated is
@@ -355,6 +374,7 @@ fn diet_history(
     messages: &mut [ChatMessage],
     dieted_ids: &mut HashSet<String>,
     coverage_keys: &HashMap<String, String>,
+    retain_keys: usize,
 ) {
     let mut tool_msgs: Vec<(usize, String, usize)> = Vec::new();
     for (i, m) in messages.iter().enumerate() {
@@ -377,7 +397,7 @@ fn diet_history(
         if !seen_keys.insert(key.clone()) {
             continue;
         }
-        if keep.len() >= DIET_RETAIN_MAX_PATHS {
+        if keep.len() >= retain_keys {
             continue;
         }
         if !keep.is_empty() && retained_bytes + *len > DIET_RETAIN_MAX_BYTES {
@@ -799,7 +819,12 @@ pub(crate) async fn run_finder_loop<C: ChatClient>(
                 )));
             }
         }
-        diet_history(&mut messages, &mut dieted_ids, &coverage_keys);
+        diet_history(
+            &mut messages,
+            &mut dieted_ids,
+            &coverage_keys,
+            budgets.diet_retain_keys,
+        );
         taps.rounds_run += 1;
         let mut request = ChatRequest::new(model, messages.clone());
         request.tools = RepoTools::tool_defs();
