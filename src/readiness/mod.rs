@@ -18,9 +18,14 @@ use crate::executor::oci_engine::OciImageAdapter;
 use crate::executor::oci_image::{self, ImageAcquisition};
 use crate::executor::oci_platform::HostPlatform;
 use crate::executor::sandbox_spec::SandboxEngine;
-use crate::infra::config::{Config, OciPullPolicy, SandboxNetwork};
+use crate::github::GitHubAppProvider;
+use crate::infra::config::{
+    resolve_auth_plan, AuthResolution, Config, GhRunner, OciPullPolicy, OsEnv, RealGhRunner,
+    SandboxNetwork, TokenEnv,
+};
 use crate::infra::disk;
 use crate::infra::error::{CaduceusError, CaduceusResult, ReadinessFailure};
+use crate::review::RepositoryId;
 
 const CHECK_TIMEOUT: Duration = Duration::from_secs(15);
 pub const REPORT_SCHEMA_VERSION: &str = "1.0.0";
@@ -141,6 +146,16 @@ pub struct ProcessorLogStatus {
     pub degraded: bool,
 }
 
+/// Optional GitHub App auth diagnostic. Like the canary it never
+/// feeds the mandatory verdict; it is present only when a
+/// `github_app` block is configured, and its detail never carries
+/// token or key material.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct GithubAppDiagnostic {
+    pub status: DiagnosticStatus,
+    pub detail: String,
+}
+
 /// Stable report consumed by people and tooling.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct ReadinessReport {
@@ -163,6 +178,8 @@ pub struct ReadinessReport {
     /// failed (degraded) episode; absent on a healthy log.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub processor_log: Option<ProcessorLogStatus>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diagnostic_github_app: Option<GithubAppDiagnostic>,
     #[serde(skip)]
     pub verified_image: Option<ImageAcquisition>,
 }
@@ -191,6 +208,7 @@ pub fn assemble_report(checks: Vec<CheckResult>) -> ReadinessReport {
         sqlite_store: None,
         disk_classes: Vec::new(),
         processor_log: None,
+        diagnostic_github_app: None,
         verified_image: None,
     }
 }
@@ -236,7 +254,12 @@ impl Default for ProbeOptions {
 /// the report is still returned with an actionable failure rather than a
 /// panic, which makes `doctor` useful on TrustedHost-only installations.
 pub async fn run_live(cfg: &Config) -> ReadinessReport {
-    run_live_with_options(cfg, &ProbeOptions::default()).await
+    let mut report = run_live_with_options(cfg, &ProbeOptions::default()).await;
+    // Doctor-only: the dispatch path (`assert_live` →
+    // `run_live_with_options`) must not pay a token exchange per
+    // launch, so the GitHub App probe attaches here.
+    report.diagnostic_github_app = probe_github_app(cfg, &OsEnv, &RealGhRunner).await;
+    report
 }
 
 pub async fn run_live_with_options(cfg: &Config, options: &ProbeOptions) -> ReadinessReport {
@@ -396,6 +419,122 @@ async fn run_live_inner(
         report.processor_log = processor_log_status(cfg);
     }
     report
+}
+
+/// Probe GitHub App auth health for `doctor`: resolve the auth
+/// plan, build the provider, and mint an installation token
+/// (pinned installation, or the installation resolved for the
+/// first parseable `watched_repos` entry). Returns `None` when
+/// no `github_app` block is configured. Detail strings name
+/// only sources and outcomes — never key or token material.
+pub async fn probe_github_app(
+    cfg: &Config,
+    env: &dyn TokenEnv,
+    runner: &dyn GhRunner,
+) -> Option<GithubAppDiagnostic> {
+    cfg.github_app.as_ref()?;
+    let diagnostic = match resolve_auth_plan(cfg, env, runner) {
+        Err(err) => GithubAppDiagnostic {
+            status: DiagnosticStatus::Failure,
+            detail: format!("github_app credentials could not be loaded: {err}"),
+        },
+        Ok(AuthResolution::Static(_)) => GithubAppDiagnostic {
+            status: DiagnosticStatus::Skip,
+            detail: "github_app block present but the static token chain resolved".to_string(),
+        },
+        Ok(AuthResolution::App {
+            config,
+            private_key_pem,
+        }) => match GitHubAppProvider::new(&config, &private_key_pem, &cfg.api_base) {
+            Err(err) => GithubAppDiagnostic {
+                status: DiagnosticStatus::Failure,
+                detail: format!("github_app private key rejected: {err}"),
+            },
+            Ok(provider) => {
+                let (target, description) = match github_app_probe_target(cfg, &config) {
+                    Ok(pair) => pair,
+                    Err(diagnostic) => return Some(diagnostic),
+                };
+                let probed =
+                    tokio::time::timeout(CHECK_TIMEOUT, provider.token_for_repo(&target)).await;
+                match probed {
+                    Ok(Some(_)) => GithubAppDiagnostic {
+                        status: DiagnosticStatus::Pass,
+                        detail: format!(
+                            "github app installation token minted ({description})"
+                        ),
+                    },
+                    Ok(None) => GithubAppDiagnostic {
+                        status: DiagnosticStatus::Failure,
+                        detail: format!(
+                            "github app installation token exchange failed ({description}); see daemon logs for detail"
+                        ),
+                    },
+                    Err(_) => GithubAppDiagnostic {
+                        status: DiagnosticStatus::Failure,
+                        detail: format!(
+                            "github app probe timed out after {}s ({description})",
+                            CHECK_TIMEOUT.as_secs()
+                        ),
+                    },
+                }
+            }
+        },
+    };
+    Some(diagnostic)
+}
+
+/// Choose the repo identity the doctor probe mints a token for:
+/// the pinned installation (empty identity) or the first
+/// `watched_repos` entry that parses to an owner/repo pair.
+fn github_app_probe_target(
+    cfg: &Config,
+    config: &crate::infra::config::GitHubAppConfig,
+) -> Result<(RepositoryId, String), GithubAppDiagnostic> {
+    if let Some(installation_id) = config.installation_id {
+        return Ok((
+            RepositoryId {
+                owner: String::new(),
+                repo: String::new(),
+            },
+            format!("pinned installation {installation_id}"),
+        ));
+    }
+    for entry in &cfg.watched_repos {
+        if let Some(repository_id) = parse_watched_repo(entry) {
+            return Ok((
+                RepositoryId {
+                    owner: repository_id.0.clone(),
+                    repo: repository_id.1.clone(),
+                },
+                format!("installation for {}/{}", repository_id.0, repository_id.1),
+            ));
+        }
+    }
+    Err(GithubAppDiagnostic {
+        status: DiagnosticStatus::Skip,
+        detail:
+            "no installation pin configured and no watched_repos entry parses to owner/repo; cannot resolve an installation to probe"
+                .to_string(),
+    })
+}
+
+/// Parse a `watched_repos` entry (`owner/repo` or a github.com
+/// URL) into its owner/repo pair for probe targeting.
+fn parse_watched_repo(entry: &str) -> Option<(String, String)> {
+    let trimmed = entry.trim().trim_end_matches('/');
+    let path = match trimmed.split_once("://") {
+        Some((_scheme, rest)) => rest.split_once('/')?.1,
+        None => trimmed,
+    };
+    let path = path.strip_suffix(".git").unwrap_or(path);
+    let mut segments = path.split('/').filter(|s| !s.is_empty());
+    let owner = segments.next()?;
+    let repo = segments.next()?;
+    if owner.contains(char::is_whitespace) || repo.contains(char::is_whitespace) {
+        return None;
+    }
+    Some((owner.to_string(), repo.to_string()))
 }
 
 /// Refuse an OCI dispatch using only current live observations.
@@ -874,6 +1013,17 @@ pub fn render_human(report: &ReadinessReport) -> String {
                  see processor.log)\n",
             );
         }
+    }
+    if let Some(app) = &report.diagnostic_github_app {
+        output.push_str(&format!(
+            "  diagnostic github_app: {}: {}\n",
+            match app.status {
+                DiagnosticStatus::Pass => "PASS",
+                DiagnosticStatus::Skip => "SKIP",
+                DiagnosticStatus::Failure => "FAILURE",
+            },
+            app.detail,
+        ));
     }
     output
 }

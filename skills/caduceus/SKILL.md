@@ -171,6 +171,7 @@ Resolution: `$CADUCEUS_CONFIG` → `$HERMES_HOME/config.yaml` `caduceus:` →
 | Key | Notes |
 | --- | --- |
 | `watched_repos` | `owner/repo` list; empty = discover |
+| `github_app` | GitHub App auth: `app_id` + exactly one of `private_key_path`/`private_key_env`, optional `installation_id` pin; beats the static token chain; PEM load failure is a hard error (no PAT fallback); the key env name is hard-denied from workers |
 | `ticket_label_code` | default `autofix`; legacy emoji remaps at read |
 | `worker_command` | required for standalone |
 | `worker_parallelism` | concurrent workers, global pool across all repos (default `1`) |
@@ -222,8 +223,8 @@ Issue path: `CADUCEUS_ISSUE_*`, `CADUCEUS_BRANCH_NAME`. Result:
 PR path: `CADUCEUS_WORK_TARGET=pr`, `CADUCEUS_PR_*`. Result: review
 schema at `CADUCEUS_RESULT_PATH` (required; no issue-path fallback).
 
-Denied always: `GITHUB_TOKEN`, `CADUCEUS_GITHUB_TOKEN`, `GH_TOKEN`, and
-related credential names.
+Denied always: `GITHUB_TOKEN`, `CADUCEUS_GITHUB_TOKEN`, `GH_TOKEN`,
+`CADUCEUS_GITHUB_APP_PRIVATE_KEY`, and related credential names.
 
 ## Doctor
 
@@ -231,6 +232,9 @@ related credential names.
 `caduceus doctor --json --skip-canary` and `caduceus status --json`.
 
 - OCI `READY` OK; `UNAVAILABLE` is WARN on TrustedHost (expected).
+- With `github_app` configured, a `diagnostic github_app` line reports
+  whether an installation token could be minted (PASS/FAILURE/SKIP);
+  it never carries token or key material and never changes the verdict.
 - Tick age: under 5m OK, 5–30m WARN, 30m+ FAIL (cron ~2 min).
 - Exit: 0 healthy, 1 config/runtime, 2 host capability. WARN does not
   change exit code.

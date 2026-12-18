@@ -61,6 +61,21 @@ fn auth_from_config(cfg: &Config, base_url: &Url) -> Option<Arc<dyn AuthProvider
     }
 }
 
+/// Build only the GitHub App provider for a config (the git
+/// credential pipe's source). `None` when no `github_app` block
+/// is configured OR when the block is present but the provider
+/// cannot be constructed (PEM load / key parse failure,
+/// unparseable `api_base`) — callers must distinguish the two
+/// via `cfg.github_app` rather than treating `None` alone as
+/// "no App auth" (the git pipe fails closed in the broken
+/// case instead of falling back to the seeded PAT). The HTTP
+/// client surfaces an unparseable `api_base` itself.
+pub(crate) fn app_provider_from_config(cfg: &Config) -> Option<Arc<dyn AuthProvider>> {
+    cfg.github_app.as_ref()?;
+    let base_url = Url::parse(&cfg.api_base).ok()?;
+    auth_from_config(cfg, &base_url)
+}
+
 /// Extract the repository named by a `…/repos/{owner}/{repo}/…`
 /// URL path (tolerating an `api_base` path prefix). `None` for
 /// non-repository URLs.
