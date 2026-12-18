@@ -576,12 +576,16 @@ async fn call_budget_exhaustion_degrades_with_incomplete_summary() {
 }
 
 #[tokio::test]
-async fn loop_model_refusal_is_terminal_typed_error() {
+async fn loop_model_refusal_surfaces_in_partial_without_repair() {
     // A refusal-shaped response (content_filter finish +
     // refusal field, no content/tool calls) is deterministic
     // for the prompt: it must surface as a terminal typed
-    // refusal error naming the reason — never a repair round,
-    // never a degraded decode failure with empty findings.
+    // refusal naming the reason — never a repair round,
+    // never a degraded decode failure. All lanes refusing
+    // is the L4 S5 zero-Ok shape: the run publishes the
+    // honest partial (terminal refusal classes named, the
+    // typed reason preserved on the wire records) instead
+    // of refusing publication.
     let root = tempdir("loop-refusal");
     let h = harness(&root).await;
     let prep = prep_for(&h).await;
@@ -591,22 +595,42 @@ async fn loop_model_refusal_is_terminal_typed_error() {
         vec![refusal_response("content blocked: policy refusal")],
         vec![verifier_confirmed()],
     );
-    let err = run_engine(
+    let (result, _capture) = run_engine(
         &client,
         &prep,
         &h.tools,
         &inputs(&h.cfg, LoopBudgets::default()),
     )
     .await
-    .expect_err("all-lanes refusal must fail the run");
-    let text = err.source_error().to_string();
+    .expect("all-lanes refusal publishes the honest partial");
+    let review = result.review.expect("review present");
     assert!(
-        text.contains("model refusal"),
-        "typed refusal error: {text}"
+        review.findings.is_empty(),
+        "every lane refused: nothing published but the partial"
     );
     assert!(
-        text.contains("content blocked: policy refusal"),
-        "refusal reason preserved: {text}"
+        review.summary.starts_with("Incomplete review:"),
+        "the partial never reads clean"
+    );
+    let degraded = result
+        .meta
+        .degraded_reason
+        .as_deref()
+        .expect("degraded note present");
+    for lane in ["core/correctness", "core/security", "core/performance"] {
+        assert!(
+            degraded.contains(&format!("lane {lane} failed (terminal)")),
+            "degraded names the terminal refusal class for {lane}"
+        );
+    }
+    let wire = &result.meta.lane_failures[0].message;
+    assert!(
+        wire.contains("model refusal"),
+        "typed refusal rides the wire record: {wire}"
+    );
+    assert!(
+        wire.contains("content blocked: policy refusal"),
+        "refusal reason preserved on the wire: {wire}"
     );
     assert_eq!(
         correctness_lane_requests(&client).len(),
@@ -616,9 +640,11 @@ async fn loop_model_refusal_is_terminal_typed_error() {
 }
 
 #[tokio::test]
-async fn single_shot_model_refusal_is_terminal_typed_error() {
+async fn single_shot_model_refusal_surfaces_in_partial_without_repair() {
     // Single-shot twins the loop pin: refusal on the first
-    // response is terminal typed, with no repair attempt spent.
+    // response is terminal typed, with no repair attempt
+    // spent; all lanes refusing publishes the L4 S5 partial
+    // with the typed reason on the wire records.
     let root = tempdir("single-refusal");
     let h = harness(&root).await;
     let prep = prep_for(&h).await;
@@ -630,17 +656,26 @@ async fn single_shot_model_refusal_is_terminal_typed_error() {
     );
     let mut inp = inputs(&h.cfg, LoopBudgets::default());
     inp.use_tools = false;
-    let err = run_engine(&client, &prep, &h.tools, &inp)
+    let (result, _capture) = run_engine(&client, &prep, &h.tools, &inp)
         .await
-        .expect_err("single-shot refusal must fail the run");
-    let text = err.source_error().to_string();
+        .expect("single-shot refusal publishes the honest partial");
+    let review = result.review.expect("review present");
     assert!(
-        text.contains("model refusal"),
-        "typed refusal error: {text}"
+        review.findings.is_empty(),
+        "every lane refused: nothing published but the partial"
     );
     assert!(
-        text.contains("single-shot refusal reason"),
-        "refusal reason preserved: {text}"
+        review.summary.starts_with("Incomplete review:"),
+        "the partial never reads clean"
+    );
+    let wire = &result.meta.lane_failures[0].message;
+    assert!(
+        wire.contains("model refusal"),
+        "typed refusal rides the wire record: {wire}"
+    );
+    assert!(
+        wire.contains("single-shot refusal reason"),
+        "refusal reason preserved on the wire: {wire}"
     );
     assert_eq!(
         client.requests.lock().expect("lock").len(),
@@ -4055,12 +4090,12 @@ async fn diet_byte_bound_still_binds_at_b3_retention_keys() {
 }
 
 /// Order-5 flip (twin of the lanes expired-entry pin,
-/// recorded in the PR body): a deadline already past at
-/// entry launches no lane and, with static empty, the run
-/// returns the WA-3 deadline-literal Err instead of the
-/// synthetic degrade — still without hanging or calling.
+/// recorded in the PR body), flipped again by L4 S5: a
+/// deadline already past at entry launches no lane and,
+/// with static empty, the run publishes the honest partial
+/// instead of refusing — still without hanging or calling.
 #[tokio::test]
-async fn past_deadline_no_publish_without_calling() {
+async fn past_deadline_publishes_partial_without_calling() {
     let root = tempdir("loop-deadline");
     let h = harness(&root).await;
     let prep = prep_for(&h).await;
@@ -4070,17 +4105,26 @@ async fn past_deadline_no_publish_without_calling() {
         ..LoopBudgets::default()
     };
 
-    let err = match run_engine(&client, &prep, &h.tools, &inputs(&h.cfg, budgets)).await {
-        Ok(_) => panic!("past-deadline entry must be the WA-3 Err"),
-        Err(err) => err,
-    };
+    let (result, _capture) = run_engine(&client, &prep, &h.tools, &inputs(&h.cfg, budgets))
+        .await
+        .expect("past-deadline entry publishes the honest partial");
+    let review = result.review.expect("review present");
     assert!(
-        matches!(
-            err.source_error(),
-            CaduceusError::Other(msg)
-                if msg == "no finder lane ran: wall-clock deadline reached before any lane launched"
+        review.findings.is_empty(),
+        "no lane ran: nothing published but the partial"
+    );
+    assert!(
+        review.summary.starts_with("Incomplete review:"),
+        "the partial never reads clean"
+    );
+    assert_eq!(
+        result.meta.degraded_reason.as_deref(),
+        Some(
+            "lane core/correctness skipped (skipped_deadline); \
+             lane core/security skipped (skipped_deadline); \
+             lane core/performance skipped (skipped_deadline); findings from 0 of 3 lanes."
         ),
-        "WA-3 deadline literal byte-exact"
+        "degraded aggregate names every lane's skip reason"
     );
     assert_eq!(
         client.requests.lock().expect("lock").len(),

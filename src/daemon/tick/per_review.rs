@@ -33,7 +33,7 @@ use chrono::Utc;
 use tokio_util::sync::CancellationToken;
 use tracing::info;
 
-use crate::daemon::orchestration::{classify_error, ReviewRunGuard, Services};
+use crate::daemon::orchestration::{classify_error, FailureClass, ReviewRunGuard, Services};
 use crate::github::pr::fetch_pull_request;
 use crate::github::Client;
 use crate::infra::config::{BudgetPreset, Config, ExpertLimits};
@@ -902,19 +902,19 @@ fn record_llm_success(
 }
 
 /// Record an LLM-originated engine failure (#615 slice 2). The
-/// predicate is the existing classification at this arm:
+/// predicate is the caller's classification at this arm:
 /// `Infrastructure` (provider 429/5xx exhaustion, transport) is
 /// recorded; `Terminal` (refusal/config) and `Worker` (decode)
 /// never count against the LLM circuit. Fail-soft like
-/// [`record_llm_success`].
+/// [`record_llm_success`]. L4 S5: zero-Ok partials reach here
+/// with their dominant lane class instead of an error.
 fn record_llm_failure(
     binding: &Option<crate::daemon::tick::llm_circuit::LlmProbeBinding>,
     clock: &dyn crate::daemon::orchestration::Clock,
-    err: &CaduceusError,
+    class: FailureClass,
 ) {
     let Some(binding) = binding else { return };
-    let class = classify_error(err);
-    if class != crate::daemon::orchestration::FailureClass::Infrastructure {
+    if class != FailureClass::Infrastructure {
         tracing::debug!(
             target: "caduceus",
             event = "llm_circuit_not_recorded",
@@ -951,6 +951,68 @@ fn record_llm_failure(
             "LLM circuit failure not recorded"
         );
     }
+}
+
+/// L4 S5 (CAD-118) zero-Ok detection over the published
+/// pair: every lane accounted for as failed or skipped
+/// (no Ok lane reported), mirroring the engine reap's
+/// lane-order partition. Returns the dominant scheduler
+/// class — first failure in lane order (the retired
+/// NoPublish source seat), all-skipped runs on the old
+/// deadline-Other → Worker seat — or `None` for ordinary
+/// publishes. The wire class strings are the closed O-5
+/// trio aligned with classify_error for lane-realistic
+/// variants (synth::lane_failure_class).
+fn zero_ok_dominant_class(
+    lane_failures: &[crate::review::LaneFailureRecord],
+    lane_skips: &[crate::review::engine::capture::CaptureLaneSkip],
+) -> Option<FailureClass> {
+    if lane_failures.len() + lane_skips.len() != crate::review::engine::lanes::LANES.len() {
+        return None;
+    }
+    Some(match lane_failures.first() {
+        Some(record) => match record.class.as_str() {
+            "terminal" => FailureClass::Terminal,
+            "infrastructure" => FailureClass::Infrastructure,
+            _ => FailureClass::Worker,
+        },
+        None => FailureClass::Worker,
+    })
+}
+
+/// Finish routing for a published zero-Ok partial (L4 S5):
+/// the posting and history already landed; route the claim
+/// exactly as the retired NoPublish Err arm did
+/// ([`handle_review_infra_or_retry`] minus the quiet-skip
+/// route, which no lane class can produce).
+async fn finish_zero_ok_partial(
+    cfg: &Config,
+    guard: &mut ReviewRunGuard,
+    target: &ReviewTarget,
+    run_id: &str,
+    class: FailureClass,
+    degraded_text: &str,
+) -> CaduceusResult<TickOutcome> {
+    if class.is_terminal() {
+        guard
+            .finish_needs_attention(degraded_text, "terminal/unknown", degraded_text)
+            .await?;
+        return Ok(TickOutcome::Failed);
+    }
+    if class.counts_against_retry_budget() {
+        emit_execution_failed(target, run_id);
+        let new_phase = guard
+            .finish_retry(degraded_text, cfg.max_retries_per_issue)
+            .await?;
+        if new_phase == ReviewPhase::Queued {
+            emit_retry_scheduled(target, run_id);
+        }
+        return Ok(map_review_phase_to_outcome(new_phase));
+    }
+    let now = Utc::now();
+    let not_before = now + chrono::Duration::seconds(cfg.retry_backoff_seconds as i64);
+    let _ = guard.finish_infrastructure(degraded_text, not_before).await;
+    Ok(TickOutcome::Failed)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1289,9 +1351,23 @@ async fn run_review_claim_in_process(
     // here too, so a later GitHub publish failure never counts
     // against the LLM circuit. Fail-soft: recording never
     // alters the claim outcome.
+    // L4 S5 (CAD-118): a zero-Ok engine Ok is the honest
+    // partial — it publishes below, but it is NOT provider
+    // success: record by the dominant lane class (first
+    // failure in lane order, the old NoPublish source seat)
+    // so the circuit keeps the pre-S5 semantics exactly.
+    let zero_ok_class = match &engine_result {
+        Ok((result, capture)) => {
+            zero_ok_dominant_class(&result.meta.lane_failures, &capture.lane_skips)
+        }
+        Err(_) => None,
+    };
     match &engine_result {
-        Ok(_) => record_llm_success(&llm_binding, services.clock.as_ref()),
-        Err(err) => record_llm_failure(&llm_binding, services.clock.as_ref(), err),
+        Ok(_) => match &zero_ok_class {
+            Some(class) => record_llm_failure(&llm_binding, services.clock.as_ref(), class.clone()),
+            None => record_llm_success(&llm_binding, services.clock.as_ref()),
+        },
+        Err(err) => record_llm_failure(&llm_binding, services.clock.as_ref(), classify_error(err)),
     }
     if merge_skip_if_killed(&mut merge_watch, guard, &target, &run_id).await {
         return Ok(TickOutcome::Processed);
@@ -1408,6 +1484,16 @@ async fn run_review_claim_in_process(
                 return handle_review_infra_or_retry(cfg, guard, &err, class).await;
             }
         }
+    }
+    // L4 S5 (CAD-118): the zero-Ok partial published above
+    // routes its claim by dominant lane class instead of
+    // Done — infrastructure requeues with backoff, terminal
+    // surfaces NeedsAttention, worker burns retry budget —
+    // exactly the retired NoPublish Err arm's fan-out.
+    if let Some(class) = zero_ok_class {
+        stop_merge_watch(&mut merge_watch).await;
+        let degraded_text = result.meta.degraded_reason.clone().unwrap_or_default();
+        return finish_zero_ok_partial(&cfg, guard, &target, &run_id, class, &degraded_text).await;
     }
     if let Err(err) = guard.finish_done().await {
         stop_merge_watch(&mut merge_watch).await;

@@ -431,13 +431,21 @@ fn lane_failure_class(error: &CaduceusError) -> &'static str {
         CaduceusError::Config(_) => "terminal",
         CaduceusError::ConfigMissingSection { .. } => "terminal",
         CaduceusError::Http(_) => "infrastructure",
+        // Mirrors the scheduler classification (classify_error)
+        // for provider faults: deterministic request/auth
+        // statuses are terminal, the rest (429, 5xx, odd 4xx)
+        // ride infrastructure. The wire class must agree so
+        // tick classification keyed on these records routes
+        // and records identically (L4 S5 zero-Ok routing).
         CaduceusError::LlmApi { status, .. } => {
-            if *status == 0 || *status == 401 {
+            if *status == 0
+                || *status == 200
+                || (300..400).contains(status)
+                || matches!(*status, 400 | 401 | 402 | 403 | 404 | 413 | 422)
+            {
                 "terminal"
-            } else if *status == 429 || (500..600).contains(status) {
-                "infrastructure"
             } else {
-                "worker"
+                "infrastructure"
             }
         }
         // Deterministic per prompt/model (classify_error:

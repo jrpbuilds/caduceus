@@ -8,6 +8,19 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/).
 
 ### Added
 
+- **Zero-Ok honest partial posting (L4 S5).** A review where no
+  finder lane ran Ok and static analysis found nothing no
+  longer refuses publication (`NoPublish`): it posts an
+  explicit partial instead — findings empty (or only
+  salvaged GateOff rows), the degraded aggregate naming every
+  lane's failure class or skip reason, and the summary
+  leading with the Incomplete prefix, so the run reads as a
+  completed-but-degraded review rather than a hung bot.
+  Scheduler-side, the shape now takes the publish route; the
+  refusal arm is unreachable from the engine. The WA-3
+  deadline/ceiling literals are retained byte-exact as
+  reserved strings, and `assemble_partial_capture` remains
+  as a pinned capture shape with no engine producer.
 - **Failed-lane capture salvage (L4 S4).** Candidates a finder
   lane already emitted no longer die with the lane: tool-loop
   error paths carry the lane's resolved captures and drops
