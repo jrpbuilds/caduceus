@@ -530,6 +530,44 @@ async fn orphan_temp_artifacts_recovered_on_tick() {
 }
 
 #[tokio::test]
+async fn quarantine_marker_retention_sweep_on_tick() {
+    let base = tempfile::Builder::new()
+        .prefix("caduceus-tick-quarantine-retention-")
+        .tempdir_in(std::env::current_dir().unwrap())
+        .expect("base");
+    let state_dir = base.path().join("state");
+    let removed_dir = state_dir.join("fork-quarantine").join(".removed");
+    std::fs::create_dir_all(&removed_dir).expect("mkdir marker dir");
+
+    // Default run_retention_days is 30; backdate past it.
+    let old_marker = removed_dir.join("1750000000-42@abc123.removed");
+    std::fs::write(&old_marker, b"marker").expect("write old marker");
+    backdate_to_older_than(&old_marker, 31);
+
+    let fresh_marker = removed_dir.join("1750000100-42@def456.removed");
+    std::fs::write(&fresh_marker, b"marker").expect("write fresh marker");
+
+    let operator_file = removed_dir.join("notes.txt");
+    std::fs::write(&operator_file, b"keep").expect("write operator file");
+    backdate_to_older_than(&operator_file, 31);
+
+    let cfg = tick_config(base.path(), vec!["owner/r".to_string()], None, None);
+    let server = MockServer::start().await;
+    let outcome = run_tick(cfg, &server).await.expect("tick");
+
+    assert_eq!(outcome, TickOutcome::IdleEmpty);
+    assert!(
+        !old_marker.exists(),
+        "aged quarantine marker must be pruned by the tick"
+    );
+    assert!(fresh_marker.exists(), "fresh marker must survive the sweep");
+    assert!(
+        operator_file.exists(),
+        "non-marker file must survive the sweep"
+    );
+}
+
+#[tokio::test]
 async fn run_artifact_retention_sweep_on_tick() {
     let base = tempfile::Builder::new()
         .prefix("caduceus-tick-runs-retention-")

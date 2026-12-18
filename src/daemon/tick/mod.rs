@@ -828,6 +828,21 @@ pub async fn tick_inner(
         tracing::warn!(error = %err, "wal checkpoint failed; continuing tick");
     }
 
+    // 3.5g. Prune fork-quarantine forensic removal markers
+    //      older than `run_retention_days`. Best-effort like
+    //      its siblings. Markers are write-once breadcrumbs
+    //      left by quarantine teardown; the clones they record
+    //      are already gone, so ageing markers out loses no
+    //      live state.
+    match crate::state::retention::prune_quarantine_markers(&state_dir, cfg.run_retention_days) {
+        Ok(0) => {}
+        Ok(pruned) => info!(pruned, "quarantine marker retention sweep completed"),
+        Err(err) => tracing::warn!(
+            error = %err,
+            "quarantine marker retention sweep failed; continuing tick"
+        ),
+    }
+
     // 3.6. Open the SQLite state store for circuit breaker access.
     // Wrapped in a Mutex so the PR-surface helpers (Send-bound across
     // `.await`) and the later dispatch probes share one connection

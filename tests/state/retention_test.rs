@@ -4,7 +4,9 @@ use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
-use caduceus::retention::{prune_backups, prune_oci_run_dirs, prune_run_artifacts};
+use caduceus::retention::{
+    prune_backups, prune_oci_run_dirs, prune_quarantine_markers, prune_run_artifacts,
+};
 use caduceus::state::oci_run::{ContainerRunRow, OciLifecycleState, OciRunDao};
 
 fn set_mtime(path: &Path, when: SystemTime) {
@@ -530,6 +532,74 @@ fn prune_removes_aged_capture_records() {
     assert!(!aged.exists(), "aged capture removed");
     assert!(fresh.exists(), "fresh capture retained");
     assert!(other.exists(), "non-capture files untouched");
+
+    let _ = fs::remove_dir_all(&d);
+}
+
+#[test]
+fn prune_quarantine_markers_removes_only_old_markers() {
+    let d = dir();
+    let removed_dir = d.join("fork-quarantine").join(".removed");
+    fs::create_dir_all(&removed_dir).unwrap();
+
+    let old_marker = removed_dir.join("1750000000-42@abc123.removed");
+    fs::write(&old_marker, b"marker").unwrap();
+    set_mtime(&old_marker, days_ago(30));
+
+    let fresh_marker = removed_dir.join("1750000100-42@def456.removed");
+    fs::write(&fresh_marker, b"marker").unwrap();
+
+    // Non-marker files and directories never match, however old.
+    let operator_file = removed_dir.join("notes.txt");
+    fs::write(&operator_file, b"keep").unwrap();
+    set_mtime(&operator_file, days_ago(30));
+    let marker_dir = removed_dir.join("dir.removed");
+    fs::create_dir_all(&marker_dir).unwrap();
+    set_mtime(&marker_dir, days_ago(30));
+
+    #[cfg(unix)]
+    let link = {
+        let link = removed_dir.join("link.removed");
+        std::os::unix::fs::symlink(&old_marker, &link).unwrap();
+        link
+    };
+
+    let count = prune_quarantine_markers(&d, 7).expect("prune");
+    assert_eq!(count, 1, "only the aged marker prunes");
+    assert!(!old_marker.exists(), "aged marker removed");
+    assert!(fresh_marker.exists(), "fresh marker retained");
+    assert!(operator_file.exists(), "operator files never match");
+    assert!(marker_dir.exists(), "directories are never removed");
+    #[cfg(unix)]
+    assert!(
+        link.symlink_metadata().is_ok(),
+        "symlink is never followed or removed"
+    );
+
+    let _ = fs::remove_dir_all(&d);
+}
+
+#[test]
+fn prune_quarantine_markers_missing_dir_and_huge_window() {
+    let d = dir();
+    assert_eq!(
+        prune_quarantine_markers(&d, 7).expect("prune missing dir"),
+        0,
+        "missing .removed dir prunes nothing"
+    );
+
+    let removed_dir = d.join("fork-quarantine").join(".removed");
+    fs::create_dir_all(&removed_dir).unwrap();
+    let old_marker = removed_dir.join("1750000000-42@abc123.removed");
+    fs::write(&old_marker, b"marker").unwrap();
+    set_mtime(&old_marker, days_ago(30));
+
+    assert_eq!(
+        prune_quarantine_markers(&d, u64::MAX).expect("prune huge window"),
+        0,
+        "epoch-reaching window prunes nothing"
+    );
+    assert!(old_marker.exists(), "marker retained under huge window");
 
     let _ = fs::remove_dir_all(&d);
 }
