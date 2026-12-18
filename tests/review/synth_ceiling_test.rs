@@ -1775,3 +1775,65 @@ async fn default_review_token_ceiling_leaves_gate_running() {
     );
     assert!(result.meta.gate_ran, "gate ran");
 }
+
+/// Three-cluster run with finder spend 400 and a 1000 review
+/// ceiling: returns the verifier send count.
+async fn review_ceiling_verifier_case(root_label: &str, tier_max_tokens: u64) -> u32 {
+    let root = tempdir(root_label);
+    let deep_path = format!("src/{}/main.rs", "a".repeat(180));
+    let mut h = harness_with_deep(&root, &deep_path).await;
+    set_review_token_ceiling(&mut h, 1000);
+    let prep = prep_for(&h).await;
+    let mut items = String::new();
+    for (i, line) in [2u32, 8, 14].iter().enumerate() {
+        items.push_str(&format!(
+            r#"{{"severity":"warning","category":"correctness","confidence":80,"title":"RC finding {i}","body":"b","path":"{deep_path}","line":{line},"line_end":{line},"symbol":"rcs{i}","evidence":[{{"path":"{deep_path}","line_start":{line},"line_end":{line}}}],"repro":null,"remediation":null}},"#
+        ));
+    }
+    let finding = format!("{{\"findings\":[{}]}}", items.trim_end_matches(','));
+    let verdict_json = r#"{"verdict":"confirmed","confidence":95,"rationale":"Confirmed by reread.","category_agrees":true}"#;
+    let client = StageClient::with_verifier(
+        vec![usage_response(&finding, "fake-model", 400)],
+        vec![
+            usage_response(verdict_json, "fake-verifier", 400),
+            usage_response(verdict_json, "fake-verifier", 400),
+            usage_response(verdict_json, "fake-verifier", 400),
+        ],
+        vec![SynthStep::Respond(text_response("Never sent.", "synth-x"))],
+    );
+    let budgets = LoopBudgets {
+        max_tokens: tier_max_tokens,
+        ..LoopBudgets::default()
+    };
+    let (result, _capture) = run_engine(&client, &prep, &h.tools, &inputs(&h.cfg, budgets))
+        .await
+        .expect("run publishes");
+    assert!(result.meta.gate_ran, "gate entered");
+    let calls = *client.verifier_calls.lock().expect("lock");
+    calls
+}
+
+#[tokio::test]
+async fn review_token_ceiling_bounds_verifier_after_finder_spend() {
+    // D6 between-calls launch check: finder spend (400) seeds
+    // the verifier accumulation against the 1000 review
+    // ceiling, so the verifier sends twice (400 seeded +
+    // 400 + 400 crosses only at the third cluster). A
+    // stage-local cap would send all three. Tier wall
+    // (100_000) never binds.
+    let calls = review_ceiling_verifier_case("synth-review-ceiling-verifier-cap", 100_000).await;
+    assert_eq!(
+        calls, 2,
+        "finder spend must count against the review ceiling"
+    );
+}
+
+#[tokio::test]
+async fn review_token_ceiling_binds_verifier_at_zero_tier_wall() {
+    // Zero tier wall (unlimited) must defer to the review
+    // ceiling at the verifier launch point too: same seeded
+    // accounting sends twice, where an uncapped verifier
+    // (token_cap 0) would send all three.
+    let calls = review_ceiling_verifier_case("synth-review-ceiling-zero-tier", 0).await;
+    assert_eq!(calls, 2, "review ceiling must bind at a zero tier wall");
+}

@@ -586,14 +586,22 @@ pub async fn run_engine<C: ChatClient>(
                 secret: inputs.secret.clone(),
                 cancel: inputs.cancel.clone(),
                 deadline: inputs.budgets.deadline,
-                // L4 (J1(b)): the verifier stage's own
-                // accumulation is checked against the same
-                // run token ceiling. The D6 review ceiling
-                // binds tighter when configured below the tier
-                // wall (default 6M sits above every tier, so
-                // default behaviour is unchanged).
-                token_cap: inputs.budgets.max_tokens.min(review_token_ceiling),
-                stage_before: 0,
+                // L4 (J1(b)) + D6: verifier accumulation is
+                // checked against the run token ceiling with
+                // finder spend seeded as `stage_before`, so
+                // finder+verifier share one cap. The cap is the
+                // tighter of tier+finder (the verifier alone
+                // bounded by the tier wall, exactly as before
+                // this wiring) and the review ceiling; a zero
+                // wall on either side defers to the other, and
+                // both zero stays uncapped (the pre-D6 meaning).
+                token_cap: match (inputs.budgets.max_tokens, review_token_ceiling) {
+                    (0, 0) => 0,
+                    (0, review) => review,
+                    (tier, 0) => tier.saturating_add(finder_only_tokens),
+                    (tier, review) => tier.saturating_add(finder_only_tokens).min(review),
+                },
+                stage_before: finder_only_tokens,
             },
         )
         .await?
