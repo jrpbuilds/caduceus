@@ -338,8 +338,10 @@ pub const VERIFIER_MINIMUM_TOKENS: u64 = 100_000;
 /// keeps the whole ceiling). An unlimited wall (`wall == 0`)
 /// leaves only the carve. At recommended geometry (6M
 /// ceiling, B1 wall 1.8M × 3 lanes = 5.4M) the wall term
-/// binds below the carve, so the pool stays inert-equivalent
-/// until a preset lowers the ceiling below the walls. The
+/// binds below the carve, so the cap equals the summed lane
+/// walls and adds no constraint beyond them (the 75% nudge
+/// can still fire when pooled spend crosses it); for B2/B3
+/// the carve binds below the aggregate walls instead. The
 /// pooled pre-gate cap in `mod.rs` (#640) shares this
 /// formula at nonzero ceilings but defers to `wall × lanes`
 /// at a zero ceiling (gate-off semantics); this live pool

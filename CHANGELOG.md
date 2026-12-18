@@ -77,9 +77,11 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/).
   lane's 25%-of-wall C-lite floor is tracked and released on
   exit. The pool does not stop lanes yet — the floors-aware
   drain-stop is the next slice. At the recommended 6M ceiling
-  with B0/B1 walls the pool stays inert-equivalent (the
-  wall×lanes term binds below the carve); for B2/B3 the
-  carve binds and the 75% nudge is live.
+  the cap equals the aggregate lane walls for B0/B1 (the
+  wall×lanes term binds below the carve, so the pool adds no
+  constraint beyond the per-lane walls); for B2/B3 the carve
+  binds below the aggregate walls. The 75% nudge itself is
+  live in every bucket.
 - **L2 sampling priority order, sampled coverage, priority diet
   retention (#632).** Prep now orders the reviewable set by deterministic
   priority (hunk-bearing first, churn descending, production
