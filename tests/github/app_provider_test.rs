@@ -485,8 +485,9 @@ async fn transport_without_pin_resolves_installation_from_repo_url() {
     assert_eq!(auth, format!("Bearer {MOCK_TOKEN}"));
 }
 
-// Git credential pipe (slice 3): per-invocation askpass delivery
-// of the provider-resolved (username, token) to git transport.
+// Git credential pipe (slice 3): per-invocation credential-
+// helper delivery of the provider-resolved (username, token)
+// to git transport.
 
 async fn mock_git_401(server: &MockServer) {
     Mock::given(method("GET"))
@@ -563,7 +564,7 @@ async fn git_pipe_sends_installation_token_with_app_username() {
     let auths = recorded_auth_headers(&server).await;
     assert!(
         auths.contains(&basic_auth("x-access-token", MOCK_TOKEN)),
-        "git retry carried installation token via askpass pipe; recorded: {auths:?}"
+        "git retry carried installation token via credential helper; recorded: {auths:?}"
     );
 }
 

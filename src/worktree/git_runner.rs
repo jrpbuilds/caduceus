@@ -1,11 +1,11 @@
 use std::ffi::{OsStr, OsString};
+use std::fmt;
 use std::path::Path;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use nix::unistd::pipe;
 use tokio::process::Command as TokioCommand;
 
 use crate::github::client::client_core::app_provider_from_config;
@@ -111,29 +111,47 @@ pub struct GitRunner {
     inner: Arc<GitRunnerInner>,
 }
 
-#[derive(Debug)]
 struct GitRunnerInner {
     timeout: Duration,
     env_allowlist: Vec<String>,
-    /// Anonymous pipe read-fd for the credential helper. When
-    /// set, `build_command` installs a fd-backed helper script
-    /// via `-c credential.helper=…` so the helper reads the PAT
-    /// from this fd. `None` when no PAT is available (e.g. public
-    /// repo or non-Unix fallback).
+    /// Seeded PAT for the credential helper. When set,
+    /// `build_command` installs a helper script via
+    /// `-c credential.helper=…` that reads the PAT from a
+    /// per-invocation token file. `None` when no PAT is
+    /// available (e.g. public repo or non-Unix fallback). The
+    /// token lives in memory only (redacted in `Debug`); the
+    /// on-disk file exists solely for the duration of one git
+    /// invocation.
     #[cfg(unix)]
-    credential_helper_fd: Option<std::os::unix::io::OwnedFd>,
+    seeded_token: Option<String>,
     /// GitHub App provider built from a configured `github_app`
     /// block, when present. Repo-aware invocations
     /// ([`GitRunner::run_args_with_repo_credential`]) resolve a
     /// per-installation `(username, token)` through it and feed
-    /// a fresh per-invocation pipe; `None` keeps the seeded-PAT
-    /// broker behaviour above.
+    /// a fresh per-invocation token file; `None` keeps the
+    /// seeded-PAT broker behaviour above.
     app_provider: Option<Arc<dyn AuthProvider>>,
     /// Atomic flag flipped by [`GitRunner::cancel`]. Every
     /// in-flight `run` checks the flag before returning so the
     /// daemon's SIGINT/SIGTERM handler can tear down pending git
     /// calls without waiting for the timeout to elapse.
     cancelled: Arc<AtomicBool>,
+}
+
+impl fmt::Debug for GitRunnerInner {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut dbg = f.debug_struct("GitRunnerInner");
+        dbg.field("timeout", &self.timeout)
+            .field("env_allowlist", &self.env_allowlist);
+        #[cfg(unix)]
+        dbg.field(
+            "seeded_token",
+            &self.seeded_token.as_ref().map(|_| "[redacted]"),
+        );
+        dbg.field("app_provider", &self.app_provider)
+            .field("cancelled", &self.cancelled)
+            .finish()
+    }
 }
 
 impl GitRunner {
@@ -158,21 +176,17 @@ impl GitRunner {
         } else {
             cfg.git_timeout_seconds
         };
-        // Set up the anonymous-pipe credential broker when a
-        // github_token is available. The PAT is written to the
-        // write end; the read end fd is stored for
-        // `build_command`'s credential-helper script.
+        // Retain the seeded PAT (when configured) for
+        // `build_command`'s per-invocation credential helper.
         #[cfg(unix)]
-        let credential_helper_fd = Self::setup_credential_broker(cfg);
-        #[cfg(not(unix))]
-        let _credential_helper_fd: Option<std::os::unix::io::OwnedFd> = None;
+        let seeded_token = cfg.github_token.clone();
         let app_provider = app_provider_from_config(cfg);
         Self {
             inner: Arc::new(GitRunnerInner {
                 timeout: Duration::from_secs(timeout_seconds),
                 env_allowlist: extras,
                 #[cfg(unix)]
-                credential_helper_fd,
+                seeded_token,
                 app_provider,
                 cancelled: Arc::new(AtomicBool::new(false)),
             }),
@@ -191,25 +205,6 @@ impl GitRunner {
     /// resets.
     pub fn reset_cancel(&self) {
         self.inner.cancelled.store(false, Ordering::SeqCst);
-    }
-
-    /// Set up the anonymous-pipe credential broker (Unix only).
-    /// Creates a pipe, writes the github_token (if present) to the
-    /// write end, closes the write end, and returns the read end fd.
-    /// When no token is configured, returns `None`.
-    #[cfg(unix)]
-    fn setup_credential_broker(cfg: &Config) -> Option<std::os::unix::io::OwnedFd> {
-        seed_pipe(cfg.github_token.as_ref()?)
-    }
-
-    /// Fallback credential broker for non-Unix platforms: write the
-    /// PAT to a temp file, return its path. The caller must unlink
-    /// after exec. (The daemon refuses non-Unix; this exists for
-    /// completeness.)
-    #[cfg(not(unix))]
-    fn setup_credential_broker(cfg: &Config) -> Option<std::path::PathBuf> {
-        let _ = cfg;
-        None
     }
 
     /// True when the runner has been asked to cancel.
@@ -248,12 +243,12 @@ impl GitRunner {
 
     /// Run `git` with a credential resolved for `repo` through
     /// the configured GitHub App provider (per-installation
-    /// token, fresh pipe per invocation, provider username).
-    /// Without an App provider this is exactly [`GitRunner::run`]
-    /// (seeded-PAT broker). With one, a repo whose token cannot
-    /// be resolved runs with no broker credential at all —
-    /// never the seeded pipe's token (fail-closed across auth
-    /// modes).
+    /// token, fresh token file per invocation, provider
+    /// username). Without an App provider this is exactly
+    /// [`GitRunner::run`] (seeded-PAT broker). With one, a repo
+    /// whose token cannot be resolved runs with no broker
+    /// credential at all — never the seeded token (fail-closed
+    /// across auth modes).
     pub async fn run_with_repo_credential(
         &self,
         operation: &'static str,
@@ -275,16 +270,11 @@ impl GitRunner {
             Some(token) => {
                 #[cfg(unix)]
                 {
-                    match seed_pipe(&token) {
-                        Some(fd) => {
-                            let credential = InvocationCredential::Provided { fd: &fd, username };
-                            self.run_in_inner(operation, args, None, credential).await
-                        }
-                        None => {
-                            self.run_in_inner(operation, args, None, InvocationCredential::Denied)
-                                .await
-                        }
-                    }
+                    let credential = InvocationCredential::Provided {
+                        token: &token,
+                        username,
+                    };
+                    self.run_in_inner(operation, args, None, credential).await
                 }
                 #[cfg(not(unix))]
                 {
@@ -305,9 +295,9 @@ impl GitRunner {
     ) -> CaduceusResult<GitOutput> {
         self.reset_cancel();
         #[cfg(unix)]
-        let credential_fd: Option<&std::os::unix::io::OwnedFd> = match &credential {
-            InvocationCredential::Seeded => self.inner.credential_helper_fd.as_ref(),
-            InvocationCredential::Provided { fd, .. } => Some(fd),
+        let credential_token: Option<&str> = match &credential {
+            InvocationCredential::Seeded => self.inner.seeded_token.as_deref(),
+            InvocationCredential::Provided { token, .. } => Some(token),
             InvocationCredential::Denied => None,
         };
         let credential_username = match &credential {
@@ -315,23 +305,29 @@ impl GitRunner {
             InvocationCredential::Provided { username, .. } => *username,
             _ => "token",
         };
-        let mut command = build_command(
+        let (mut command, credential_cleanup) = build_command(
             args,
             cwd,
             &self.inner.env_allowlist,
             #[cfg(unix)]
-            credential_fd,
+            credential_token,
             credential_username,
         );
         let timeout = self.inner.timeout;
         let cancelled = Arc::clone(&self.inner.cancelled);
 
-        let child = command.spawn().map_err(|err| CaduceusError::Git {
-            operation,
-            stderr: scrub(&format!("spawn: {err}")),
-        })?;
+        let child = match command.spawn() {
+            Ok(child) => child,
+            Err(err) => {
+                cleanup_credential_files(&credential_cleanup);
+                return Err(CaduceusError::Git {
+                    operation,
+                    stderr: scrub(&format!("spawn: {err}")),
+                });
+            }
+        };
 
-        match await_git_child(child, timeout, cancelled).await {
+        let result = match await_git_child(child, timeout, cancelled).await {
             Ok(output) => Ok(GitOutput {
                 stdout: cap_text(&output.stdout),
                 stderr: redact_and_cap(&output.stderr),
@@ -357,7 +353,9 @@ impl GitRunner {
                 operation,
                 stderr: scrub(&format!("wait: {err}")),
             }),
-        }
+        };
+        cleanup_credential_files(&credential_cleanup);
+        result
     }
 
     /// Run `git` with the supplied args and return raw stdout bytes
@@ -428,23 +426,29 @@ impl GitRunner {
         stdout_cap: Option<usize>,
     ) -> CaduceusResult<GitOutputRaw> {
         self.reset_cancel();
-        let mut command = build_command(
+        let (mut command, credential_cleanup) = build_command(
             args,
             cwd,
             &self.inner.env_allowlist,
             #[cfg(unix)]
-            self.inner.credential_helper_fd.as_ref(),
+            self.inner.seeded_token.as_deref(),
             "token",
         );
         let timeout = self.inner.timeout;
         let cancelled = Arc::clone(&self.inner.cancelled);
 
-        let child = command.spawn().map_err(|err| CaduceusError::Git {
-            operation,
-            stderr: scrub(&format!("spawn: {err}")),
-        })?;
+        let child = match command.spawn() {
+            Ok(child) => child,
+            Err(err) => {
+                cleanup_credential_files(&credential_cleanup);
+                return Err(CaduceusError::Git {
+                    operation,
+                    stderr: scrub(&format!("spawn: {err}")),
+                });
+            }
+        };
 
-        match await_git_child_capped(child, timeout, cancelled, stdout_cap).await {
+        let result = match await_git_child_capped(child, timeout, cancelled, stdout_cap).await {
             Ok((output, truncated)) => Ok(GitOutputRaw {
                 stdout: output.stdout,
                 stdout_truncated: truncated,
@@ -473,7 +477,9 @@ impl GitRunner {
                 operation,
                 stderr: scrub(&format!("wait: {err}")),
             }),
-        }
+        };
+        cleanup_credential_files(&credential_cleanup);
+        result
     }
 
     /// Convenience: run a git command with [`OsStr`] literals.
@@ -682,51 +688,76 @@ async fn await_git_child_capped(
 }
 
 /// How one git invocation obtains its credential:
-/// the construction-time seeded pipe (static PAT broker), a
-/// fresh per-invocation pipe carrying a provider-resolved token,
-/// or explicitly none (fail-closed under App auth when no token
-/// resolved for the repo).
+/// the construction-time seeded PAT, a fresh per-invocation
+/// provider-resolved token, or explicitly none (fail-closed
+/// under App auth when no token resolved for the repo).
 enum InvocationCredential<'a> {
     Seeded,
     #[cfg(unix)]
     Provided {
-        fd: &'a std::os::unix::io::OwnedFd,
+        token: &'a str,
         username: &'a str,
     },
     Denied,
 }
 
-/// Create an anonymous pipe pre-loaded with `token` (plus a
-/// newline) and return the read end. The write end is closed, so
-/// the credential helper's single `read` sees the token then
-/// EOF. Each invocation needs its own pipe: a shared pipe would
-/// be drained by the first reader.
+/// Write `token` (plus a newline) to a fresh 0600 temp file and
+/// return its path. The credential helper reads the token from
+/// this file; the caller deletes it once the git child exits.
+/// A file rather than an inherited pipe fd: the helper runs
+/// under `/bin/sh`, and dash closes inherited fds >= 10 at
+/// startup, so fd-numbered delivery breaks on Debian/Ubuntu
+/// whenever the parent-side pipe lands at fd >= 10 (the norm
+/// in long-lived processes). A file is also replayable across
+/// repeated credential fills, unlike a one-shot pipe.
 #[cfg(unix)]
-fn seed_pipe(token: &str) -> Option<std::os::unix::io::OwnedFd> {
-    let (read_fd, write_fd) = pipe().ok()?;
-    let mut bytes = token.as_bytes().to_vec();
-    bytes.push(b'\n');
-    let _ = nix::unistd::write(&write_fd, &bytes);
-    drop(write_fd);
-    Some(read_fd)
+fn write_token_file(token: &str) -> Option<std::path::PathBuf> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::sync::atomic::AtomicU64;
+    static TOKEN_COUNTER: AtomicU64 = AtomicU64::new(0);
+    let path = std::env::temp_dir().join(format!(
+        "caduceus-credtoken-{}-{}",
+        std::process::id(),
+        TOKEN_COUNTER.fetch_add(1, Ordering::SeqCst)
+    ));
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&path)
+        .ok()?;
+    file.write_all(token.as_bytes()).ok()?;
+    file.write_all(b"\n").ok()?;
+    Some(path)
+}
+
+/// Delete per-invocation credential files (token file + helper
+/// script) once the git child has exited. Best-effort: a
+/// leftover file in the private temp dir is inert, but the
+/// token file should not linger.
+fn cleanup_credential_files(paths: &[std::path::PathBuf]) {
+    for path in paths {
+        let _ = std::fs::remove_file(path);
+    }
 }
 
 /// Write a credential helper script to a temp directory and return
 /// its path. The helper implements git's credential-helper
 /// protocol (`get` → `username=`/`password=` lines on stdout),
-/// reading the token from the inherited pipe fd. (The askpass
-/// shape — echoing both lines for git to consume per prompt —
-/// feeds each line back as a literal prompt answer; the helper
+/// reading the token from `token_path`. (The askpass shape —
+/// echoing both lines for git to consume per prompt — feeds
+/// each line back as a literal prompt answer; the helper
 /// protocol is the one git parses.) Returns `None` on write
-/// failure or an unusable username (the caller then installs no
-/// broker and git fails loudly under prompt suppression).
+/// failure or an unusable username/path (the caller then
+/// installs no broker and git fails loudly under prompt
+/// suppression).
 #[cfg(unix)]
 fn write_credential_helper(
-    fd: &std::os::unix::io::OwnedFd,
+    token_path: &std::path::Path,
     username: &str,
 ) -> Option<std::path::PathBuf> {
     use std::io::Write;
-    use std::os::unix::io::AsRawFd;
     use std::sync::atomic::AtomicU64;
     if username.is_empty()
         || !username
@@ -735,8 +766,11 @@ fn write_credential_helper(
     {
         return None;
     }
+    let token_path = token_path.to_str()?;
+    if token_path.contains('\'') || token_path.contains('\n') {
+        return None;
+    }
     static HELPER_COUNTER: AtomicU64 = AtomicU64::new(0);
-    let fd_num = fd.as_raw_fd();
     let tmp_dir = std::env::temp_dir();
     let helper_path = tmp_dir.join(format!(
         "caduceus-credhelper-{}-{}",
@@ -744,7 +778,7 @@ fn write_credential_helper(
         HELPER_COUNTER.fetch_add(1, Ordering::SeqCst)
     ));
     let script = format!(
-        "#!/bin/sh\n[ \"$1\" = get ] || exit 0\nread -r token <&{fd_num}\nprintf 'username={username}\\npassword=%s\\n' \"$token\"\n"
+        "#!/bin/sh\n[ \"$1\" = get ] || exit 0\nread -r token < '{token_path}'\nprintf 'username={username}\\npassword=%s\\n' \"$token\"\n"
     );
     let mut file = std::fs::File::create(&helper_path).ok()?;
     #[cfg(unix)]
@@ -771,32 +805,45 @@ fn write_credential_helper(
 ///   (prepended so hooks can never fire), `GIT_CONFIG_NOSYSTEM=1`
 ///   (env, suppressing system gitconfig), `GIT_DIR`/`GIT_WORK_TREE`
 ///   set from `cwd` (discarding ambient repo pointers).
-/// * Credential broker: when *credential_fd* is `Some`, a
-///   fd-backed credential-helper script is installed via
-///   `-c credential.helper=…` (before user args), so the token
-///   is delivered through a private pipe fd and never appears
-///   in environment variables or command-line arguments.
+/// * Credential broker: when *credential_token* is `Some`, a
+///   credential-helper script is installed via
+///   `-c credential.helper=…` (before user args) that reads the
+///   token from a per-invocation 0600 temp file, so the token
+///   never appears in environment variables or command-line
+///   arguments. The returned cleanup list holds the token file
+///   and helper script paths; the caller deletes them once the
+///   git child exits.
 fn build_command(
     args: &[&OsStr],
     cwd: Option<&Path>,
     extras: &[String],
-    #[cfg(unix)] credential_fd: Option<&std::os::unix::io::OwnedFd>,
+    #[cfg(unix)] credential_token: Option<&str>,
     _credential_username: &str,
-) -> TokioCommand {
+) -> (TokioCommand, Vec<std::path::PathBuf>) {
     let mut command = TokioCommand::new("git");
     // Prepend `-c core.hooksPath=/dev/null` BEFORE user args so
     // hooks can never fire.
     command.arg("-c");
     command.arg("core.hooksPath=/dev/null");
-    // Credential broker: install the fd-backed helper via
-    // command-line config (also before user args; git requires
-    // `-c` before the subcommand). The helper script reads the
-    // token from the inherited pipe fd.
+    // Credential broker: install the token-file-backed helper
+    // via command-line config (also before user args; git
+    // requires `-c` before the subcommand).
+    #[allow(unused_mut)]
+    let mut credential_cleanup: Vec<std::path::PathBuf> = Vec::new();
     #[cfg(unix)]
-    if let Some(fd) = credential_fd {
-        if let Some(path) = write_credential_helper(fd, _credential_username) {
-            command.arg("-c");
-            command.arg(format!("credential.helper={}", path.display()));
+    if let Some(token) = credential_token {
+        if let Some(token_path) = write_token_file(token) {
+            match write_credential_helper(&token_path, _credential_username) {
+                Some(helper_path) => {
+                    command.arg("-c");
+                    command.arg(format!("credential.helper={}", helper_path.display()));
+                    credential_cleanup.push(token_path);
+                    credential_cleanup.push(helper_path);
+                }
+                None => {
+                    let _ = std::fs::remove_file(&token_path);
+                }
+            }
         }
     }
     command
@@ -852,7 +899,7 @@ fn build_command(
             command.env(name, value);
         }
     }
-    command
+    (command, credential_cleanup)
 }
 
 #[cfg(unix)]
