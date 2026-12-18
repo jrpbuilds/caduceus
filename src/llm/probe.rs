@@ -133,6 +133,10 @@ pub struct ModelProbeReport {
 #[derive(Clone, Debug)]
 pub struct ProbeReport {
     pub diagnostic: Option<String>,
+    /// Invalid capabilities rows dropped at load this run
+    /// (`LoadedCapabilities::dropped_rows`). Run-level (the load
+    /// is run-level) and always present, zero included (#527).
+    pub capabilities_dropped_rows: u64,
     pub models: Vec<ModelProbeReport>,
     pub warnings: Vec<String>,
 }
@@ -142,6 +146,7 @@ impl ProbeReport {
         json!({
             "schema": "llm-probe/1",
             "diagnostic": self.diagnostic,
+            "capabilities_dropped_rows": self.capabilities_dropped_rows,
             "models": self.models.iter().map(model_to_json).collect::<Vec<_>>(),
             "warnings": self.warnings,
         })
@@ -199,6 +204,10 @@ impl ProbeReport {
                 model.probed_at.as_deref().unwrap_or("-")
             ));
         }
+        out.push_str(&format!(
+            "capabilities dropped rows: {}\n",
+            self.capabilities_dropped_rows
+        ));
         match &self.diagnostic {
             Some(diagnostic) => out.push_str(&format!("diagnostic: {diagnostic}\n")),
             None => out.push_str("diagnostic: none\n"),
@@ -746,6 +755,7 @@ pub async fn run_probe(
         return ProbeOutcome {
             report: ProbeReport {
                 diagnostic: Some("config_fault".to_string()),
+                capabilities_dropped_rows: 0,
                 models: Vec::new(),
                 warnings,
             },
@@ -905,6 +915,7 @@ pub async fn run_probe(
     ProbeOutcome {
         report: ProbeReport {
             diagnostic,
+            capabilities_dropped_rows: loaded.dropped_rows as u64,
             models: runs.into_iter().map(|run| run.report).collect(),
             warnings,
         },

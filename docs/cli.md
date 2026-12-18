@@ -101,7 +101,7 @@ fingerprint); re-run the probe after rotation. Probe exit codes:
 | Exit | Condition | Row written? |
 |---|---|---|
 | `0` | Probe completed; a structured tier passed and tools are usable (a higher-tier FAIL-DROP is recorded with `diagnostic: fail_drop`) | Yes |
-| `1` | Tools unusable, every structured tier failed, serving-tier FAIL-DROP with no passing lower tier, gateway unreachable, any `401`, or the row could not be persisted (`diagnostic: record_write_failed`) | Yes, except unreachable / any-`401` models (no row written for that model; verdicts from the same run are discarded and any incumbent row is left untouched) |
+| `1` | Tools unusable, every structured tier failed loudly (`diagnostic: all_structured_fail_loud`), serving-tier FAIL-DROP with no passing lower tier, gateway unreachable, any `401`, or the row could not be persisted (`diagnostic: record_write_failed`). Diagnostic precedence: `llm_unavailable` > serving-tier `fail_drop` > `tools_unusable` > `all_structured_fail_loud` > higher-tier `fail_drop`; `record_write_failed` overrides all | Yes, except unreachable / any-`401` models (no row written for that model; verdicts from the same run are discarded and any incumbent row is left untouched) |
 | `2` | In-probe config fault: missing model or base URL, blank/invalid base URL (userinfo/query/fragment, bad scheme), or engine not in-process. Zero sends are made | No |
 
 Clap usage errors (unknown flags or values) also exit `2`, without

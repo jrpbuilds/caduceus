@@ -1757,6 +1757,109 @@ async fn s4_unknown_schema_refuses_persist_bytes_unchanged() {
     );
 }
 
+// ---------------------------------------------------------------------
+// CAD-82 S3 (#527): capabilities dropped-rows count surfaced
+// ---------------------------------------------------------------------
+
+#[tokio::test]
+async fn s3_dropped_rows_surfaced_in_both_forms() {
+    // Invalid capabilities rows are counted at load; the
+    // run-level count rides both probe report forms (human line +
+    // JSON key), always present.
+    let server = MockServer::start().await;
+    mount_passing_gateway(&server, true).await;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let llm = llm_config(format!("{}/v1", server.uri()));
+    let origin = normalise_origin(llm.base_url.as_deref().unwrap_or_default()).expect("origin");
+    // One valid row, plus two invalid rows spliced into the file:
+    // a valid key carrying an invalid row body (userinfo origin,
+    // impossible ladder), and a row under a malformed key.
+    let mut file = CapabilitiesFile::empty();
+    file.rows.insert(
+        row_key_for(&llm, "test-model"),
+        fabricate_row(&origin, "test-model"),
+    );
+    save_capabilities(&capabilities_path(dir.path()), &file).expect("seed good row");
+    let path = capabilities_path(dir.path());
+    let mut value: Value =
+        serde_json::from_slice(&std::fs::read(&path).expect("read seed")).expect("seed json");
+    let mut bad_body = fabricate_row("https://user:pass@host.example/v1", "bad-model");
+    bad_body.ladder_level = 9;
+    value["rows"]["cd".repeat(32)] = serde_json::to_value(&bad_body).expect("bad row value");
+    value["rows"]["not-a-row-key"] =
+        serde_json::to_value(fabricate_row(&origin, "other-model")).expect("bad key row");
+    std::fs::write(
+        &path,
+        serde_json::to_vec_pretty(&value).expect("encode fixture"),
+    )
+    .expect("write fixture");
+    // Load-side counting (existing contract, reused not duplicated).
+    assert_eq!(
+        load_capabilities(&path).dropped_rows,
+        2,
+        "two invalid rows counted at load"
+    );
+
+    let outcome = probe(&llm, dir.path()).await;
+    assert_eq!(outcome.exit_code, 0);
+    assert_eq!(
+        outcome.report.to_json()["capabilities_dropped_rows"],
+        json!(2),
+        "JSON form surfaces the dropped-rows count"
+    );
+    let human = outcome.report.render_human();
+    assert!(
+        human.contains("capabilities dropped rows: 2"),
+        "human form surfaces the dropped-rows count: {human}"
+    );
+    assert_key_absent(&[human, outcome.report.to_json().to_string()]);
+}
+
+#[tokio::test]
+async fn s3_zero_dropped_rows_present_in_both_forms() {
+    // Zero case: the key/line is present as explicit 0 in both
+    // forms (the dropped_params_dropped always-emitted precedent).
+    let server = MockServer::start().await;
+    mount_passing_gateway(&server, true).await;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let llm = llm_config(format!("{}/v1", server.uri()));
+    let outcome = probe(&llm, dir.path()).await;
+    assert_eq!(outcome.exit_code, 0);
+    assert_eq!(
+        outcome.report.to_json()["capabilities_dropped_rows"],
+        json!(0),
+        "zero-case JSON key present as 0"
+    );
+    let human = outcome.report.render_human();
+    assert!(
+        human.contains("capabilities dropped rows: 0"),
+        "zero-case human line present as 0: {human}"
+    );
+}
+
+#[tokio::test]
+async fn s3_config_fault_report_carries_zero_dropped_rows() {
+    // Always-present includes the config-fault early return,
+    // which never loads the capabilities file.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut llm = llm_config("http://127.0.0.1:9/v1".to_string());
+    llm.model = None;
+    let outcome = probe(&llm, dir.path()).await;
+    assert_eq!(outcome.exit_code, 2);
+    assert_eq!(
+        outcome.report.to_json()["capabilities_dropped_rows"],
+        json!(0),
+        "config-fault report carries the zero count"
+    );
+    assert!(
+        outcome
+            .report
+            .render_human()
+            .contains("capabilities dropped rows: 0"),
+        "config-fault human form carries the zero count"
+    );
+}
+
 #[test]
 fn s4_hand_edited_invalid_row_dropped_whole() {
     let dir = tempfile::tempdir().expect("tempdir");
