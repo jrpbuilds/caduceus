@@ -1184,16 +1184,18 @@ async fn synth_usage_joins_all_stages_totals() {
 
 #[tokio::test]
 async fn l3_finder_spend_at_cap_keeps_gate_off_and_skips_synth() {
-    // T9/J1(b) L3: finder-only countable sum at the cap
-    // keeps the verifier stage from launching (zero verifier
-    // calls, GateOff rows, no rubric stamp) and L5 (same
-    // finder spend in the pre-synth sum) short-circuits
+    // T9/J1(b) L3, pooled caps (#636): finder-only pooled
+    // spend at the pooled pre-gate cap (wall × lanes = 3000;
+    // here 4000 from one scripted lane) keeps the verifier
+    // stage from launching (zero verifier calls, GateOff
+    // rows, no rubric stamp) and L5 (same spend in the
+    // pre-synth sum vs wall × (lanes+1) = 4000) short-circuits
     // synth as F6. Findings still publish.
     let root = tempdir("synth-l3");
     let h = harness(&root).await;
     let prep = prep_for(&h).await;
     let client = StageClient::new(
-        vec![usage_response(FINDING_JSON, "fake-model", 1000)],
+        vec![usage_response(FINDING_JSON, "fake-model", 4000)],
         vec![SynthStep::Respond(text_response("Never sent.", "synth-x"))],
     );
     let budgets = LoopBudgets {
@@ -1244,7 +1246,7 @@ async fn l3_finder_spend_at_cap_keeps_gate_off_and_skips_synth() {
     assert!(
         review
             .summary
-            .contains("Token ceiling reached (1000 reported tokens; cap 1000)."),
+            .contains("Token ceiling reached (4000 reported tokens; cap 4000)."),
         "ceiling line ships in footer: {}",
         review.summary
     );
@@ -1259,7 +1261,11 @@ async fn l4_verifier_accumulation_stops_later_clusters() {
     // synth short-circuits F6.
     let root = tempdir("synth-l4");
     let deep_path = format!("src/{}/main.rs", "a".repeat(180));
-    let h = harness_with_deep(&root, &deep_path).await;
+    let mut h = harness_with_deep(&root, &deep_path).await;
+    // Toy-scale wall: review ceiling 1000 makes the pooled
+    // pre-synth cap binding (min(wall × 4, 1000)); the L4
+    // accumulation arithmetic is unchanged.
+    set_review_token_ceiling(&mut h, 1000);
     let prep = prep_for(&h).await;
     let mut items = String::new();
     for (i, line) in [2u32, 8, 14].iter().enumerate() {
@@ -1522,7 +1528,11 @@ async fn l4_repair_send_skipped_when_first_send_crosses_cap() {
     // stage cap and its decode fails — the repair send must
     // not be spent; the cluster errors BudgetExhausted.
     let root = tempdir("synth-l4-repair");
-    let h = harness(&root).await;
+    let mut h = harness(&root).await;
+    // Toy-scale wall: the 1000 review ceiling makes the pooled
+    // pre-synth cap binding (min(4000, 1000)); the verifier
+    // stage cap arithmetic itself is unchanged.
+    set_review_token_ceiling(&mut h, 1000);
     let prep = prep_for(&h).await;
     let client = StageClient::with_verifier(
         vec![text_response(FINDING_JSON, "fake-model")],
@@ -1565,16 +1575,19 @@ async fn l4_repair_send_skipped_when_first_send_crosses_cap() {
 #[tokio::test]
 async fn l3_sums_finder_spend_across_lanes() {
     // L3 quantity pin: the finder countable sum aggregates
-    // the merged usage vec across all three lanes (400 each
-    // crosses a 1000 cap that no single lane reaches), so in
-    // production the gate goes off at ~cap/3 average per lane.
+    // the merged usage vec across all three lanes and is
+    // compared against the POOLED cap wall × lanes (3000;
+    // 1400 each = 4200 crosses it, and the same sum crosses
+    // the pre-synth pooled cap wall × (lanes+1) = 4000).
+    // Per-lane spends below the wall no longer gate off
+    // (#636): the pool, not one lane's wall, is the quantity.
     let root = tempdir("synth-l3-lanes");
     let h = harness(&root).await;
     let prep = prep_for(&h).await;
     let client = StageClient::with_all_lanes(
-        vec![usage_response(FINDING_JSON, "fake-model", 400)],
-        vec![usage_response(r#"{"findings":[]}"#, "fake-model", 400)],
-        vec![usage_response(r#"{"findings":[]}"#, "fake-model", 400)],
+        vec![usage_response(FINDING_JSON, "fake-model", 1400)],
+        vec![usage_response(r#"{"findings":[]}"#, "fake-model", 1400)],
+        vec![usage_response(r#"{"findings":[]}"#, "fake-model", 1400)],
         vec![SynthStep::Respond(text_response("Never sent.", "synth-x"))],
     );
     let budgets = LoopBudgets {
@@ -1587,7 +1600,7 @@ async fn l3_sums_finder_spend_across_lanes() {
     assert_eq!(
         *client.verifier_calls.lock().expect("lock"),
         0,
-        "cross-lane finder sum 1200 >= cap 1000 keeps the gate off"
+        "cross-lane finder sum 4200 >= pooled cap 3000 keeps the gate off"
     );
     assert!(!result.meta.gate_ran, "gate never entered");
     assert!(
@@ -1608,17 +1621,18 @@ async fn l3_sums_finder_spend_across_lanes() {
 
 #[tokio::test]
 async fn l5_finder_plus_verifier_crossing_skips_synth() {
-    // L5 quantity pin: finder 600 + verifier 600 each sit
-    // below the 1000 cap, but the pre-synth countable sum
-    // (1200) crosses it — synth short-circuits F6 even though
-    // the gate ran clean.
+    // L5 quantity pin: finder 2400 sits below the pooled
+    // pre-gate cap (wall × lanes = 3000) so the gate enters,
+    // but the pre-synth countable sum (2400 + 1600 = 4000)
+    // reaches the pooled total cap wall × (lanes+1) = 4000 —
+    // synth short-circuits F6 even though the gate ran clean.
     let root = tempdir("synth-l5-cumulative");
     let h = harness(&root).await;
     let prep = prep_for(&h).await;
     let verdict_json = r#"{"verdict":"confirmed","confidence":95,"rationale":"Confirmed by reread.","category_agrees":true}"#;
     let client = StageClient::with_verifier(
-        vec![usage_response(FINDING_JSON, "fake-model", 600)],
-        vec![usage_response(verdict_json, "fake-verifier", 600)],
+        vec![usage_response(FINDING_JSON, "fake-model", 2400)],
+        vec![usage_response(verdict_json, "fake-verifier", 1600)],
         vec![SynthStep::Respond(text_response("Never sent.", "synth-x"))],
     );
     let budgets = LoopBudgets {
@@ -1642,7 +1656,7 @@ async fn l5_finder_plus_verifier_crossing_skips_synth() {
     assert_eq!(result.meta.synth_model, None, "F6 stamps None");
     let summary = &result.review.as_ref().expect("review").summary;
     assert!(
-        summary.contains("Token ceiling reached (1200 reported tokens; cap 1000)."),
+        summary.contains("Token ceiling reached (4000 reported tokens; cap 4000)."),
         "ceiling line names the cumulative quantity: {summary}"
     );
 }
@@ -1792,13 +1806,15 @@ async fn default_review_token_ceiling_leaves_gate_running() {
     assert!(result.meta.gate_ran, "gate ran");
 }
 
-/// Three-cluster run with finder spend 400 and a 1000 review
-/// ceiling: returns the verifier send count.
+/// Three-cluster run with finder spend 400_000 and a
+/// 1_000_000 review ceiling: returns the verifier send count.
+/// Production scale throughout — the 100k verifier reserve
+/// must not eat a toy ceiling.
 async fn review_ceiling_verifier_case(root_label: &str, tier_max_tokens: u64) -> u32 {
     let root = tempdir(root_label);
     let deep_path = format!("src/{}/main.rs", "a".repeat(180));
     let mut h = harness_with_deep(&root, &deep_path).await;
-    set_review_token_ceiling(&mut h, 1000);
+    set_review_token_ceiling(&mut h, 1_000_000);
     let prep = prep_for(&h).await;
     let mut items = String::new();
     for (i, line) in [2u32, 8, 14].iter().enumerate() {
@@ -1809,11 +1825,11 @@ async fn review_ceiling_verifier_case(root_label: &str, tier_max_tokens: u64) ->
     let finding = format!("{{\"findings\":[{}]}}", items.trim_end_matches(','));
     let verdict_json = r#"{"verdict":"confirmed","confidence":95,"rationale":"Confirmed by reread.","category_agrees":true}"#;
     let client = StageClient::with_verifier(
-        vec![usage_response(&finding, "fake-model", 400)],
+        vec![usage_response(&finding, "fake-model", 400_000)],
         vec![
-            usage_response(verdict_json, "fake-verifier", 400),
-            usage_response(verdict_json, "fake-verifier", 400),
-            usage_response(verdict_json, "fake-verifier", 400),
+            usage_response(verdict_json, "fake-verifier", 400_000),
+            usage_response(verdict_json, "fake-verifier", 400_000),
+            usage_response(verdict_json, "fake-verifier", 400_000),
         ],
         vec![SynthStep::Respond(text_response("Never sent.", "synth-x"))],
     );
@@ -1831,13 +1847,14 @@ async fn review_ceiling_verifier_case(root_label: &str, tier_max_tokens: u64) ->
 
 #[tokio::test]
 async fn review_token_ceiling_bounds_verifier_after_finder_spend() {
-    // D6 between-calls launch check: finder spend (400) seeds
-    // the verifier accumulation against the 1000 review
-    // ceiling, so the verifier sends twice (400 seeded +
-    // 400 + 400 crosses only at the third cluster). A
-    // stage-local cap would send all three. Tier wall
-    // (100_000) never binds.
-    let calls = review_ceiling_verifier_case("synth-review-ceiling-verifier-cap", 100_000).await;
+    // D6 between-calls launch check: finder spend (400_000)
+    // seeds the verifier accumulation against the 1_000_000
+    // review ceiling, so the verifier sends twice (400k
+    // seeded + 400k + 400k crosses only at the third
+    // cluster). A stage-local cap would send all three. Tier
+    // wall (100_000_000) never binds.
+    let calls =
+        review_ceiling_verifier_case("synth-review-ceiling-verifier-cap", 100_000_000).await;
     assert_eq!(
         calls, 2,
         "finder spend must count against the review ceiling"
@@ -1852,6 +1869,52 @@ async fn review_token_ceiling_binds_verifier_at_zero_tier_wall() {
     // (token_cap 0) would send all three.
     let calls = review_ceiling_verifier_case("synth-review-ceiling-zero-tier", 0).await;
     assert_eq!(calls, 2, "review ceiling must bind at a zero tier wall");
+}
+
+#[tokio::test]
+async fn pooled_finder_spend_past_single_lane_wall_still_enters_gate() {
+    // #636 regression: B0 lane wall 1.3M; pooled finder spend
+    // 1,421,805 (three lanes converged clean on a 3-file PR)
+    // exceeds ONE lane's wall but is far below the pooled
+    // pre-gate cap min(6M − 100k, 1.3M × 3) = 3.9M. The
+    // verifier must launch — pre-fix the tier arm compared
+    // the pooled sum to a single lane's wall and starved it.
+    let root = tempdir("synth-636-pooled-pregate");
+    let h = harness(&root).await;
+    let prep = prep_for(&h).await;
+    let client = StageClient::with_verifier(
+        vec![usage_response(FINDING_JSON, "fake-model", 1_421_805)],
+        vec![verifier_confirmed()],
+        vec![],
+    );
+    let budgets = LoopBudgets {
+        max_tokens: 1_300_000,
+        ..LoopBudgets::default()
+    };
+    let (result, _capture) = run_engine(&client, &prep, &h.tools, &inputs(&h.cfg, budgets))
+        .await
+        .expect("run publishes");
+    assert_eq!(
+        *client.verifier_calls.lock().expect("lock"),
+        1,
+        "pooled spend past one lane wall must not starve the verifier"
+    );
+    assert!(result.meta.gate_ran, "gate entered");
+    assert!(
+        !result
+            .meta
+            .degraded_reason
+            .as_deref()
+            .unwrap_or_default()
+            .contains("token_ceiling_pre_gate"),
+        "no ceiling gate-off on converging pooled spend: {:?}",
+        result.meta.degraded_reason
+    );
+    let summary = &result.review.as_ref().expect("review").summary;
+    assert!(
+        !summary.contains("Token ceiling reached"),
+        "no false ceiling line on pooled-but-healthy spend: {summary}"
+    );
 }
 
 // CAD-94 coverage provenance pins: the posting must state examined /
@@ -1958,7 +2021,7 @@ async fn coverage_partial_names_token_ceiling_alongside_ceiling_line() {
     let h = harness(&root).await;
     let prep = prep_for(&h).await;
     let client = StageClient::new(
-        vec![usage_response(FINDING_JSON, "fake-model", 1000)],
+        vec![usage_response(FINDING_JSON, "fake-model", 4000)],
         vec![SynthStep::Respond(text_response("Never sent.", "synth-x"))],
     );
     let budgets = LoopBudgets {
@@ -1974,7 +2037,7 @@ async fn coverage_partial_names_token_ceiling_alongside_ceiling_line() {
         "ceiling is the named partial reason: {summary}"
     );
     assert!(
-        summary.contains("Token ceiling reached (1000 reported tokens; cap 1000)."),
+        summary.contains("Token ceiling reached (4000 reported tokens; cap 4000)."),
         "ceiling line unchanged alongside coverage: {summary}"
     );
     assert!(
@@ -2279,11 +2342,11 @@ async fn bucket_token_wall_keeps_gate_reachable_above_old_small_cap() {
 
 #[tokio::test]
 async fn frugal_bucket_wall_scales_gate_threshold() {
-    // The verifier/gate threshold reads budgets.max_tokens, so
-    // frugal scaling moves it with the wall (design §6.4):
-    // frugal B0 = 975k. Finder spend 900k enters the gate;
-    // 1.1M (above the frugal wall, below recommended 1.3M)
-    // does not.
+    // The pooled gate threshold scales with the frugal wall
+    // (design §6.4): frugal B0 wall = 975k, pooled cap =
+    // min(ceiling − V, 975k × 3) = 2.925M. Finder spend 900k
+    // enters the gate; 3M (past the pooled frugal cap) does
+    // not — a single lane's wall never gates the pool (#636).
     let root = tempdir("synth-frugal-gate-threshold");
     let h = harness(&root).await;
     let prep = prep_for(&h).await;
@@ -2311,7 +2374,7 @@ async fn frugal_bucket_wall_scales_gate_threshold() {
     );
 
     let client = StageClient::with_verifier(
-        vec![usage_response(FINDING_JSON, "fake-model", 1_100_000)],
+        vec![usage_response(FINDING_JSON, "fake-model", 3_000_000)],
         vec![verifier_confirmed()],
         vec![],
     );
