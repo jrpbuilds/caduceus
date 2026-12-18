@@ -5,7 +5,8 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 use caduceus::retention::{
-    prune_backups, prune_oci_run_dirs, prune_quarantine_markers, prune_run_artifacts,
+    disk_class_usage, prune_backups, prune_oci_run_dirs, prune_oci_run_dirs_with_ceiling,
+    prune_quarantine_markers, prune_run_artifacts, prune_run_artifacts_with_ceilings,
 };
 use caduceus::state::oci_run::{ContainerRunRow, OciLifecycleState, OciRunDao};
 
@@ -44,7 +45,7 @@ fn prune_removes_old_backups() {
     let recent_backup = d.join("state.json.bak-9999999999");
     fs::write(&recent_backup, b"recent").unwrap();
 
-    let count = prune_backups(&d, 7).expect("prune");
+    let count = prune_backups(&d, 7).expect("prune").pruned_files;
     assert_eq!(count, 1, "only old backup should be pruned");
 
     assert!(!old_backup.exists(), "old backup must be removed");
@@ -62,7 +63,7 @@ fn prune_preserves_active_state() {
     fs::write(d.join("state.db"), b"active").unwrap();
     fs::write(d.join("state_meta.json"), b"active").unwrap();
 
-    let count = prune_backups(&d, 7).expect("prune");
+    let count = prune_backups(&d, 7).expect("prune").pruned_files;
     assert_eq!(count, 0, "no backup files to prune");
 
     let _ = fs::remove_dir_all(&d);
@@ -79,7 +80,7 @@ fn prune_preserves_untimed_corrupt_marker() {
     fs::write(&old, b"old").unwrap();
     set_mtime(&old, days_ago(30));
 
-    let count = prune_backups(&d, 7).expect("prune");
+    let count = prune_backups(&d, 7).expect("prune").pruned_files;
     assert_eq!(count, 1, "only timed corrupt archive should be pruned");
 
     assert!(
@@ -93,7 +94,7 @@ fn prune_preserves_untimed_corrupt_marker() {
 #[test]
 fn prune_empty_dir_returns_zero() {
     let d = dir();
-    let count = prune_backups(&d, 7).expect("prune empty");
+    let count = prune_backups(&d, 7).expect("prune empty").pruned_files;
     assert_eq!(count, 0);
     let _ = fs::remove_dir_all(&d);
 }
@@ -109,7 +110,7 @@ fn prune_removes_meta_corrupt_archive() {
     fs::write(&old, b"old").unwrap();
     set_mtime(&old, days_ago(30));
 
-    let count = prune_backups(&d, 7).expect("prune");
+    let count = prune_backups(&d, 7).expect("prune").pruned_files;
     assert_eq!(count, 1, "meta corrupt archive must be pruned");
     assert!(!old.exists(), "meta corrupt archive must be removed");
 
@@ -127,7 +128,7 @@ fn prune_ignores_state_db_bak_prefix() {
     fs::write(&old, b"old").unwrap();
     set_mtime(&old, days_ago(30));
 
-    let count = prune_backups(&d, 7).expect("prune");
+    let count = prune_backups(&d, 7).expect("prune").pruned_files;
     assert_eq!(count, 0, "state.db.bak- must no longer be matched");
     assert!(old.exists(), "state.db.bak- must survive the sweep");
 
@@ -148,7 +149,7 @@ fn prune_huge_window_does_not_overflow() {
     fs::write(&old, b"old").unwrap();
     set_mtime(&old, days_ago(30));
 
-    let count = prune_backups(&d, u64::MAX).expect("prune");
+    let count = prune_backups(&d, u64::MAX).expect("prune").pruned_files;
     assert_eq!(count, 0, "huge window must prune nothing");
     assert!(
         fresh.exists() && old.exists(),
@@ -188,7 +189,7 @@ fn run_sweep_prunes_old_artifacts_of_all_classes() {
     let fresh_log = runs.join("new-run.log");
     fs::write(&fresh_log, b"fresh").unwrap();
 
-    let count = prune_run_artifacts(&d, 7).expect("sweep");
+    let count = prune_run_artifacts(&d, 7).expect("sweep").pruned_files;
     assert_eq!(count, 4, "one pruned file per artifact class");
     assert!(!log.exists() && !result.exists() && !preview.exists() && !dry.exists());
     assert!(fresh_log.exists(), "fresh transcript must survive");
@@ -214,7 +215,7 @@ fn run_sweep_never_prunes_fresh_heartbeat_of_run_with_old_files() {
     let heartbeat = runs.join("live-run.heartbeat");
     fs::write(&heartbeat, b"{\"version\":2}").unwrap();
 
-    let count = prune_run_artifacts(&d, 7).expect("sweep");
+    let count = prune_run_artifacts(&d, 7).expect("sweep").pruned_files;
     assert_eq!(count, 2, "only the old log and result go");
     assert!(heartbeat.exists(), "fresh heartbeat must NEVER be pruned");
 
@@ -232,7 +233,7 @@ fn run_sweep_prunes_stale_heartbeat() {
     fs::write(&heartbeat, b"{\"version\":2}").unwrap();
     backdate(&heartbeat, 31);
 
-    let count = prune_run_artifacts(&d, 7).expect("sweep");
+    let count = prune_run_artifacts(&d, 7).expect("sweep").pruned_files;
     assert_eq!(count, 1, "stale heartbeat is pruned");
     assert!(!heartbeat.exists());
 
@@ -258,7 +259,7 @@ fn run_sweep_preserves_foreign_files_dirs_symlinks_and_tmps() {
     fs::write(&old_log, b"old").unwrap();
     backdate(&old_log, 31);
 
-    let count = prune_run_artifacts(&d, 7).expect("sweep");
+    let count = prune_run_artifacts(&d, 7).expect("sweep").pruned_files;
     assert_eq!(count, 1, "only the real transcript goes");
     assert!(notes.exists(), "foreign files are never touched");
     assert!(dir_named_log.is_dir(), "directories are never touched");
@@ -281,7 +282,9 @@ fn run_sweep_huge_window_prunes_nothing() {
     fs::write(&old, b"old").unwrap();
     backdate(&old, 31);
 
-    let count = prune_run_artifacts(&d, u64::MAX).expect("sweep");
+    let count = prune_run_artifacts(&d, u64::MAX)
+        .expect("sweep")
+        .pruned_files;
     assert_eq!(count, 0, "window past the epoch prunes nothing");
     assert!(old.exists());
 
@@ -306,7 +309,7 @@ fn run_sweep_zero_window_still_spares_fresh_files() {
     fs::write(&old_log, b"old").unwrap();
     backdate(&old_log, 31);
 
-    let count = prune_run_artifacts(&d, 0).expect("sweep");
+    let count = prune_run_artifacts(&d, 0).expect("sweep").pruned_files;
     assert_eq!(count, 1, "only the old transcript goes");
     assert!(heartbeat.exists(), "fresh heartbeat survives a zero window");
 
@@ -396,7 +399,7 @@ fn oci_sweep_prunes_old_run_dir_past_window() {
     let fresh = seed_oci_run_dir(&oci_runs, "fresh-run");
 
     let dao = empty_oci_dao();
-    let count = prune_oci_run_dirs(&d, 7, &dao).expect("sweep");
+    let count = prune_oci_run_dirs(&d, 7, &dao).expect("sweep").pruned_files;
     assert_eq!(count, 1, "only the old run dir is pruned");
     assert!(!old.exists(), "old run dir must be removed");
     assert!(fresh.exists(), "fresh run dir must survive");
@@ -421,7 +424,7 @@ fn oci_sweep_run_retention_one_prunes_yesterday_but_spares_recent_engine_log() {
     fs::write(live.join("engine.log"), b"fresh append").unwrap();
 
     let dao = empty_oci_dao();
-    let count = prune_oci_run_dirs(&d, 1, &dao).expect("sweep");
+    let count = prune_oci_run_dirs(&d, 1, &dao).expect("sweep").pruned_files;
     assert_eq!(count, 1, "only the fully-stale dir is pruned");
     assert!(!stale.exists(), "yesterday's terminal dir must go");
     assert!(
@@ -443,14 +446,16 @@ fn oci_sweep_skips_dir_with_non_terminal_row() {
     dao.insert(&sample_oci_row("active-run", OciLifecycleState::Created))
         .expect("insert");
 
-    let count = prune_oci_run_dirs(&d, 7, &dao).expect("sweep");
+    let count = prune_oci_run_dirs(&d, 7, &dao).expect("sweep").pruned_files;
     assert_eq!(count, 0, "non-terminal row must protect the dir");
     assert!(active.exists(), "in-flight run dir must never be pruned");
 
     // Flip to terminal and the same dir becomes eligible.
     dao.update_state("active-run", &OciLifecycleState::Removed)
         .expect("update");
-    let count = prune_oci_run_dirs(&d, 7, &dao).expect("sweep after terminal");
+    let count = prune_oci_run_dirs(&d, 7, &dao)
+        .expect("sweep after terminal")
+        .pruned_files;
     assert_eq!(count, 1, "Removed row no longer protects the dir");
     assert!(!active.exists(), "terminal run dir must be pruned");
 
@@ -465,7 +470,9 @@ fn oci_sweep_huge_window_prunes_nothing() {
     backdate_tree(&old, 31);
 
     let dao = empty_oci_dao();
-    let count = prune_oci_run_dirs(&d, u64::MAX, &dao).expect("sweep");
+    let count = prune_oci_run_dirs(&d, u64::MAX, &dao)
+        .expect("sweep")
+        .pruned_files;
     assert_eq!(count, 0, "window past the epoch prunes nothing");
     assert!(old.exists());
 
@@ -476,7 +483,7 @@ fn oci_sweep_huge_window_prunes_nothing() {
 fn oci_sweep_missing_dir_returns_zero() {
     let d = dir();
     let dao = empty_oci_dao();
-    let count = prune_oci_run_dirs(&d, 7, &dao).expect("sweep");
+    let count = prune_oci_run_dirs(&d, 7, &dao).expect("sweep").pruned_files;
     assert_eq!(count, 0);
     let _ = fs::remove_dir_all(&d);
 }
@@ -497,7 +504,7 @@ fn oci_sweep_ignores_files_and_symlinks() {
     backdate_tree(&old, 31);
 
     let dao = empty_oci_dao();
-    let count = prune_oci_run_dirs(&d, 7, &dao).expect("sweep");
+    let count = prune_oci_run_dirs(&d, 7, &dao).expect("sweep").pruned_files;
     assert_eq!(count, 1, "only the real run dir goes");
     assert!(notes.exists(), "foreign files are never touched");
     assert!(
@@ -527,7 +534,7 @@ fn prune_removes_aged_capture_records() {
     fs::write(&other, b"{}").expect("plant non-capture file");
     set_mtime(&other, days_ago(31));
 
-    let count = prune_run_artifacts(&d, 30).expect("prune");
+    let count = prune_run_artifacts(&d, 30).expect("prune").pruned_files;
     assert_eq!(count, 1, "only the aged capture prunes");
     assert!(!aged.exists(), "aged capture removed");
     assert!(fresh.exists(), "fresh capture retained");
@@ -564,7 +571,7 @@ fn prune_quarantine_markers_removes_only_old_markers() {
         link
     };
 
-    let count = prune_quarantine_markers(&d, 7).expect("prune");
+    let count = prune_quarantine_markers(&d, 7).expect("prune").pruned_files;
     assert_eq!(count, 1, "only the aged marker prunes");
     assert!(!old_marker.exists(), "aged marker removed");
     assert!(fresh_marker.exists(), "fresh marker retained");
@@ -582,9 +589,10 @@ fn prune_quarantine_markers_removes_only_old_markers() {
 #[test]
 fn prune_quarantine_markers_missing_dir_and_huge_window() {
     let d = dir();
-    assert_eq!(
-        prune_quarantine_markers(&d, 7).expect("prune missing dir"),
-        0,
+    assert!(
+        prune_quarantine_markers(&d, 7)
+            .expect("prune missing dir")
+            .is_blank(),
         "missing .removed dir prunes nothing"
     );
 
@@ -594,12 +602,231 @@ fn prune_quarantine_markers_missing_dir_and_huge_window() {
     fs::write(&old_marker, b"marker").unwrap();
     set_mtime(&old_marker, days_ago(30));
 
-    assert_eq!(
-        prune_quarantine_markers(&d, u64::MAX).expect("prune huge window"),
-        0,
+    assert!(
+        prune_quarantine_markers(&d, u64::MAX)
+            .expect("prune huge window")
+            .is_blank(),
         "epoch-reaching window prunes nothing"
     );
     assert!(old_marker.exists(), "marker retained under huge window");
+
+    let _ = fs::remove_dir_all(&d);
+}
+
+fn sized_file(path: &Path, bytes: usize, mtime: SystemTime) -> PathBuf {
+    fs::create_dir_all(path.parent().expect("parent")).unwrap();
+    fs::write(path, vec![b'x'; bytes]).unwrap();
+    set_mtime(path, mtime);
+    path.to_path_buf()
+}
+
+fn hours_ago(hours: u64) -> SystemTime {
+    SystemTime::now() - Duration::from_secs(hours.saturating_mul(3600))
+}
+
+#[test]
+fn capture_ceiling_prunes_oldest_first_and_keeps_newest() {
+    let d = dir();
+    let capture_dir = d.join("capture");
+    // Five 100-byte captures aged 2..6 days: inside the 30-day age
+    // window, so only the ceiling leg can prune them.
+    let mut files = Vec::new();
+    for i in 0..5u64 {
+        let p = sized_file(
+            &capture_dir.join(format!("run-capture-{i}.json")),
+            100,
+            days_ago(2 + i),
+        );
+        files.push(p);
+    }
+
+    let outcome = prune_run_artifacts_with_ceilings(&d, 30, 0, 250).expect("sweep");
+    assert_eq!(outcome.pruned_files, 3, "oldest three pruned to meet 250");
+    assert_eq!(outcome.pruned_bytes, 300);
+    assert_eq!(outcome.ceiling_unmet_bytes, 0);
+    assert!(!files[4].exists() && !files[3].exists() && !files[2].exists());
+    assert!(files[0].exists(), "newest capture kept");
+    assert!(files[1].exists(), "second-newest capture kept");
+
+    let _ = fs::remove_dir_all(&d);
+}
+
+#[test]
+fn capture_ceiling_yields_to_freshness_floor_and_reports_unmet() {
+    let d = dir();
+    let capture_dir = d.join("capture");
+    // Three captures past the 1-hour floor (2h old) and two fresh
+    // ones the ceiling may never touch. Ceiling 100 against a
+    // 500-byte class: the three old ones go, the fresh pair stays
+    // and the 100-byte overage is reported as unmet.
+    let mut old = Vec::new();
+    for i in 0..3 {
+        old.push(sized_file(
+            &capture_dir.join(format!("run-old-{i}.json")),
+            100,
+            hours_ago(2),
+        ));
+    }
+    let mut fresh = Vec::new();
+    for i in 0..2 {
+        fresh.push(sized_file(
+            &capture_dir.join(format!("run-fresh-{i}.json")),
+            100,
+            SystemTime::now(),
+        ));
+    }
+
+    let outcome = prune_run_artifacts_with_ceilings(&d, 30, 0, 100).expect("sweep");
+    assert_eq!(outcome.pruned_files, 3, "only past-floor captures pruned");
+    assert_eq!(outcome.pruned_bytes, 300);
+    assert_eq!(
+        outcome.ceiling_unmet_bytes, 100,
+        "fresh pair holds 200 bytes against a 100 ceiling"
+    );
+    assert!(old.iter().all(|p| !p.exists()), "old captures removed");
+    assert!(fresh.iter().all(|p| p.exists()), "fresh captures survive");
+
+    let _ = fs::remove_dir_all(&d);
+}
+
+#[test]
+fn run_artifact_ceiling_ignores_foreign_files() {
+    let d = dir();
+    let runs_dir = d.join("runs");
+    let mut logs = Vec::new();
+    for i in 0..4u64 {
+        logs.push(sized_file(
+            &runs_dir.join(format!("run-{i}.log")),
+            100,
+            days_ago(3 + i),
+        ));
+    }
+    // Foreign file: never counted toward the ceiling, never pruned.
+    let foreign = sized_file(&runs_dir.join("notes.txt"), 100, days_ago(10));
+
+    let outcome = prune_run_artifacts_with_ceilings(&d, 30, 200, 0).expect("sweep");
+    assert_eq!(outcome.pruned_files, 2, "400 governed bytes -> 200 ceiling");
+    assert_eq!(outcome.pruned_bytes, 200);
+    assert_eq!(outcome.ceiling_unmet_bytes, 0);
+    assert!(
+        !logs[3].exists() && !logs[2].exists(),
+        "oldest transcripts pruned"
+    );
+    assert!(
+        logs[0].exists() && logs[1].exists(),
+        "newest transcripts kept"
+    );
+    assert!(foreign.exists(), "foreign file untouched");
+
+    let _ = fs::remove_dir_all(&d);
+}
+
+#[test]
+fn oci_ceiling_prunes_oldest_dirs_and_reports_unmet_over_fresh() {
+    let d = dir();
+    let oci_runs = oci_runs_dir(&d);
+
+    let seed_sized = |run_id: &str, mtime: SystemTime| -> PathBuf {
+        let run_dir = oci_runs.join(run_id);
+        sized_file(&run_dir.join("payload"), 100, mtime);
+        set_mtime(&run_dir, mtime);
+        run_dir
+    };
+
+    // Four dirs aged 2..5 days (past the floor, inside the 30-day
+    // age window) and one fresh dir the ceiling cannot touch.
+    let mut aged = Vec::new();
+    for (i, days) in [2u64, 3, 4, 5].iter().enumerate() {
+        aged.push(seed_sized(&format!("aged-{i}"), days_ago(*days)));
+    }
+    let fresh = seed_sized("fresh-run", SystemTime::now());
+
+    let dao = empty_oci_dao();
+    let outcome = prune_oci_run_dirs_with_ceiling(&d, 30, &dao, 250).expect("sweep");
+    assert_eq!(outcome.pruned_files, 3, "three oldest dirs pruned to 250");
+    assert_eq!(outcome.pruned_bytes, 300);
+    // Fresh dir (100 bytes) plus newest aged dir (100) = 200 <= 250.
+    assert_eq!(outcome.ceiling_unmet_bytes, 0);
+    assert!(!aged[3].exists() && !aged[2].exists() && !aged[1].exists());
+    assert!(aged[0].exists(), "newest aged dir kept");
+    assert!(fresh.exists(), "fresh dir survives the ceiling");
+
+    // Tighten below the fresh dir's own size: the bound cannot be
+    // met and must be reported, deleting nothing deletable left.
+    let outcome = prune_oci_run_dirs_with_ceiling(&d, 30, &dao, 50).expect("sweep");
+    assert_eq!(outcome.pruned_files, 1, "last aged dir pruned");
+    assert_eq!(outcome.ceiling_unmet_bytes, 50);
+    assert!(fresh.exists(), "fresh dir still protected by the floor");
+
+    let _ = fs::remove_dir_all(&d);
+}
+
+#[tokio::test]
+async fn attic_ceiling_prunes_oldest_and_respects_fresh_floor() {
+    let d = dir();
+    let mut cfg = caduceus::config::Config::test_defaults(&d);
+    let attic = cfg.state_dir.join("attic");
+    let mut archives = Vec::new();
+    for i in 0..4u64 {
+        archives.push(sized_file(
+            &attic.join(format!("owner-repo-1-run-{i}-1000.tar")),
+            100,
+            days_ago(2 + i),
+        ));
+    }
+    let fresh = sized_file(
+        &attic.join("owner-repo-1-run-fresh-1000.tar"),
+        100,
+        SystemTime::now(),
+    );
+    cfg.attic_bytes_ceiling = 250;
+
+    let outcome = caduceus::worktree::attic::sweep(&cfg)
+        .await
+        .expect("attic sweep");
+    assert_eq!(outcome.pruned_files, 3, "three oldest archives pruned");
+    assert_eq!(outcome.pruned_bytes, 300);
+    assert_eq!(outcome.ceiling_unmet_bytes, 0);
+    assert!(archives[0].exists(), "newest aged archive kept");
+    assert!(fresh.exists(), "fresh archive survives");
+
+    // Ceiling below the fresh archive alone: honest unmet report.
+    cfg.attic_bytes_ceiling = 50;
+    let outcome = caduceus::worktree::attic::sweep(&cfg)
+        .await
+        .expect("attic sweep again");
+    assert_eq!(outcome.pruned_files, 1, "last aged archive pruned");
+    assert_eq!(outcome.ceiling_unmet_bytes, 50);
+    assert!(fresh.exists(), "fresh archive still protected");
+
+    let _ = fs::remove_dir_all(&d);
+}
+
+#[test]
+fn disk_class_usage_counts_only_governed_files() {
+    let d = dir();
+    sized_file(&d.join("runs").join("run-1.log"), 100, days_ago(1));
+    sized_file(&d.join("runs").join("notes.txt"), 999, days_ago(1));
+    sized_file(&d.join("capture").join("run-x.json"), 50, days_ago(1));
+    sized_file(&d.join("attic").join("a.tar"), 70, days_ago(1));
+    sized_file(&d.join("state.json.bak-123"), 30, days_ago(1));
+    sized_file(
+        &d.join("oci-runs").join("run-1").join("payload"),
+        40,
+        days_ago(1),
+    );
+    // Operator backup class is never governed: excluded.
+    sized_file(&d.join("state.db.backup-1"), 777, days_ago(1));
+
+    let usage = disk_class_usage(&d);
+    let by_class: std::collections::BTreeMap<&str, u64> =
+        usage.iter().map(|u| (u.class.as_str(), u.bytes)).collect();
+    assert_eq!(by_class["run_artifacts"], 100);
+    assert_eq!(by_class["captures"], 50);
+    assert_eq!(by_class["oci_runs"], 40);
+    assert_eq!(by_class["attic"], 70);
+    assert_eq!(by_class["backups"], 30);
+    assert_eq!(usage.len(), 5);
 
     let _ = fs::remove_dir_all(&d);
 }

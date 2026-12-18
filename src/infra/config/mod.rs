@@ -260,6 +260,20 @@ pub const DEFAULT_WORKTREE_GC_OLDER_THAN_DAYS: u64 = 1;
 pub const DEFAULT_WORKTREE_GC_DISABLED: bool = false;
 pub const DEFAULT_ARCHIVE_ON_RETRY: bool = false;
 pub const DEFAULT_ATTIC_RETENTION_DAYS: u64 = 30;
+/// Default byte ceiling for worker transcripts/results/previews/
+/// heartbeats under `<state_dir>/runs/`. Retention deletes
+/// oldest-first past this bound; `0` disables the ceiling (age
+/// window only). The 1-hour freshness floor always wins.
+pub const DEFAULT_RUN_ARTIFACT_BYTES_CEILING: u64 = 512 * 1024 * 1024;
+/// Default byte ceiling for review capture records under
+/// `<state_dir>/capture/`. `0` disables.
+pub const DEFAULT_CAPTURE_BYTES_CEILING: u64 = 512 * 1024 * 1024;
+/// Default byte ceiling for terminal OCI run directories under
+/// `<state_dir>/oci-runs/`. `0` disables.
+pub const DEFAULT_OCI_RUN_BYTES_CEILING: u64 = 2 * 1024 * 1024 * 1024;
+/// Default byte ceiling for archived failed-run worktrees under
+/// `<state_dir>/attic/`. `0` disables.
+pub const DEFAULT_ATTIC_BYTES_CEILING: u64 = 2 * 1024 * 1024 * 1024;
 pub const DEFAULT_MAX_RETRIES_PER_ISSUE: u32 = 3;
 pub const DEFAULT_RETRY_BACKOFF_SECONDS: u64 = 300;
 pub const DEFAULT_TICKET_LABEL_CODE: &str = "autofix";
@@ -754,6 +768,19 @@ pub struct Config {
     /// Age bound (days) for review-history rows; the newest row
     /// per `(repo, pr, head_sha)` is never pruned. Must be > 0.
     pub review_history_retention_days: u64,
+    /// Byte ceiling for `<state_dir>/runs/` artifacts beside the
+    /// `run_retention_days` age window: oldest-first deletion
+    /// until at or under the bound. `0` disables (age only).
+    pub run_artifact_bytes_ceiling: u64,
+    /// Byte ceiling for `<state_dir>/capture/` records. `0`
+    /// disables.
+    pub capture_bytes_ceiling: u64,
+    /// Byte ceiling for `<state_dir>/oci-runs/` directories. `0`
+    /// disables.
+    pub oci_run_bytes_ceiling: u64,
+    /// Byte ceiling for `<state_dir>/attic/` archives. `0`
+    /// disables.
+    pub attic_bytes_ceiling: u64,
     pub stale_run_hours: u64,
     /// Days of inactivity before a worktree is eligible for
     /// automatic GC. Default 1; set to a higher value to keep
@@ -1056,6 +1083,10 @@ pub struct RawConfig {
     pub transcript_max_bytes: Option<u64>,
     pub run_retention_days: Option<u64>,
     pub review_history_retention_days: Option<u64>,
+    pub run_artifact_bytes_ceiling: Option<u64>,
+    pub capture_bytes_ceiling: Option<u64>,
+    pub oci_run_bytes_ceiling: Option<u64>,
+    pub attic_bytes_ceiling: Option<u64>,
     pub stale_run_hours: Option<u64>,
     pub worktree_gc_older_than_days: Option<u64>,
     pub worktree_gc_disabled: Option<bool>,
@@ -1458,6 +1489,20 @@ impl Config {
         if review_history_retention_days == 0 {
             errors.push("review_history_retention_days must be > 0".to_string());
         }
+        // Byte ceilings: 0 is the explicit opt-out (age window
+        // only); every positive value is accepted as-is.
+        let run_artifact_bytes_ceiling = raw
+            .run_artifact_bytes_ceiling
+            .unwrap_or(DEFAULT_RUN_ARTIFACT_BYTES_CEILING);
+        let capture_bytes_ceiling = raw
+            .capture_bytes_ceiling
+            .unwrap_or(DEFAULT_CAPTURE_BYTES_CEILING);
+        let oci_run_bytes_ceiling = raw
+            .oci_run_bytes_ceiling
+            .unwrap_or(DEFAULT_OCI_RUN_BYTES_CEILING);
+        let attic_bytes_ceiling = raw
+            .attic_bytes_ceiling
+            .unwrap_or(DEFAULT_ATTIC_BYTES_CEILING);
         let stale_run_hours = raw.stale_run_hours.unwrap_or(DEFAULT_STALE_RUN_HOURS);
         if stale_run_hours == 0 {
             errors.push("stale_run_hours must be > 0".to_string());
@@ -1905,6 +1950,10 @@ impl Config {
             transcript_max_bytes,
             run_retention_days,
             review_history_retention_days,
+            run_artifact_bytes_ceiling,
+            capture_bytes_ceiling,
+            oci_run_bytes_ceiling,
+            attic_bytes_ceiling,
             stale_run_hours,
             worktree_gc_older_than_days,
             worktree_gc_disabled,
@@ -2020,6 +2069,10 @@ impl Config {
             transcript_max_bytes: DEFAULT_TRANSCRIPT_MAX_BYTES,
             run_retention_days: DEFAULT_RUN_RETENTION_DAYS,
             review_history_retention_days: DEFAULT_REVIEW_HISTORY_RETENTION_DAYS,
+            run_artifact_bytes_ceiling: DEFAULT_RUN_ARTIFACT_BYTES_CEILING,
+            capture_bytes_ceiling: DEFAULT_CAPTURE_BYTES_CEILING,
+            oci_run_bytes_ceiling: DEFAULT_OCI_RUN_BYTES_CEILING,
+            attic_bytes_ceiling: DEFAULT_ATTIC_BYTES_CEILING,
             stale_run_hours: DEFAULT_STALE_RUN_HOURS,
             worktree_gc_older_than_days: DEFAULT_WORKTREE_GC_OLDER_THAN_DAYS,
             worktree_gc_disabled: DEFAULT_WORKTREE_GC_DISABLED,
