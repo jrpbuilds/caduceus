@@ -60,6 +60,15 @@ pub trait AuthProvider: Send + Sync + fmt::Debug {
         Box::pin(async { Ok(None) })
     }
 
+    /// True when this provider mints per-installation
+    /// credentials (GitHub App). The transport refuses to fall
+    /// back to an unauthenticated request under such a
+    /// provider: a request it cannot attribute a credential
+    /// to is an error, never a silent anonymous send (#689).
+    fn is_github_app(&self) -> bool {
+        false
+    }
+
     /// Username presented to git credential prompts.
     /// PAT chain: `Some("token")`; App providers:
     /// `Some("x-access-token")`.

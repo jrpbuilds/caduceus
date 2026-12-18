@@ -799,6 +799,10 @@ name = "app_tick_auth_test"
 path = "tests/github/app_tick_auth_test.rs"
 
 [[test]]
+name = "app_transport_guard_test"
+path = "tests/github/app_transport_guard_test.rs"
+
+[[test]]
 name = "http_cache_bounds_test"
 path = "tests/github/http_cache_bounds_test.rs"
 

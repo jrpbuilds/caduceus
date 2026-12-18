@@ -577,6 +577,10 @@ impl fmt::Debug for GitHubAppProvider {
 }
 
 impl AuthProvider for GitHubAppProvider {
+    fn is_github_app(&self) -> bool {
+        true
+    }
+
     fn bearer(&self, _repo: &RepositoryId) -> Option<&str> {
         // The sync trait method returns a borrowed `&str`, which
         // cannot outlive the token-cache lock guard, and minting

@@ -747,7 +747,15 @@ minutes before expiry), and presents git transport with username
 (git) selects the installation; an `installation_id` pin routes
 everything to one installation. A request that cannot be attributed
 to a repo fails closed (no credential) unless an installation is
-pinned; it never borrows another repo's token.
+pinned; it never borrows another repo's token. Under App auth the
+transport additionally refuses — with an error, before anything is
+sent — any repository request that resolves no installation
+credential (unparseable repository, repository owned by no
+installation, or a failed mint/resolve/exchange), and any
+cross-origin request
+(credentials are never sent off-origin, and no unauthenticated
+fallback is permitted); a silent anonymous send would surface only
+as a rate-limit 403 loop indistinguishable from a GitHub outage.
 
 When `watched_repos` is empty, discovery under App auth lists the
 App's installation repositories (`GET /app/installations`, then
