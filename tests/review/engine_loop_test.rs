@@ -2241,12 +2241,14 @@ fn bucket_budgets_by_files_and_churn() {
     // edges F<=5/C<=250, F<=15/C<=1500, F<=60/C<=6000, else
     // B3; a review takes the smallest bucket whose both
     // bounds hold. Rounds 40/56/72/96 and token walls
-    // 1.3M/1.8M/2.6M/3.4M are derived together (rounds x
-    // p95 31.1k tok/round + final-pass allowance; v4
-    // captures 27 runs/81 lanes, KM t95=30 — derivation
-    // report 2026-12-18). Edges are percentile-anchored,
-    // NOT calibratable from dogfood captures (no F/C
-    // logged there); admission F/C logging settles them.
+    // 1.3M/1.8M/2.6M/3.4M land together (rounds x rate +
+    // final-pass allowance: measured p95 31.1k tok/round
+    // for B0/B1, 35k planning rate for B2/B3 pending
+    // large-PR captures; v4 captures 27 runs/81 lanes,
+    // KM t95=30 — derivation report 2026-12-18). Edges
+    // are percentile-anchored, NOT calibratable from
+    // dogfood captures (no F/C logged there); admission
+    // F/C logging settles them.
     let b0 = LoopBudgets::tiered(5, 250);
     assert_eq!(
         (
