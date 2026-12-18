@@ -13,8 +13,8 @@
 //!   CADUCEUS_LLM_API_KEY=<key> \
 //!   cargo test --test verifier_shadow_test -- --ignored \
 //!     --exact verifier_shadow_replay_live --nocapture
-//! Optional env: CADUCEUS_SHADOW_MODEL_A / _B (defaults:
-//! deepseek-flash-latest / claude-haiku-5.5),
+//! Optional env: CADUCEUS_SHADOW_MODEL_A / _B (verifier-candidate
+//! defaults: deepseek-flash-latest / claude-haiku-5.5),
 //! CADUCEUS_SHADOW_OUT (report path).
 
 use std::collections::HashMap;
