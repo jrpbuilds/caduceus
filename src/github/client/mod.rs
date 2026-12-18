@@ -9,6 +9,7 @@
 
 // Submodule declarations and re-exports.
 
+pub mod app_provider;
 pub mod auth;
 pub mod cache;
 pub mod client_core;
@@ -16,6 +17,7 @@ pub mod http_helpers;
 pub mod response;
 pub mod voice;
 
+pub use app_provider::*;
 pub use auth::*;
 pub use cache::*;
 pub use client_core::*;

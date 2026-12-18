@@ -7,9 +7,10 @@ use reqwest::header::{HeaderMap, HeaderName, HeaderValue, ACCEPT, AUTHORIZATION,
 use reqwest::redirect::Policy;
 use url::Url;
 
-use crate::infra::config::{Config, OsEnv};
+use crate::infra::config::{AuthResolution, Config, OsEnv};
 use crate::infra::error::{CaduceusError, CaduceusResult};
 
+use super::app_provider::GitHubAppProvider;
 use super::auth::{AuthProvider, StaticTokenProvider, ANON_CACHE_DISCRIMINANT};
 use super::cache::{cache_key, inert_cache, is_valid_etag, CacheEntry, HttpCache};
 use super::http_helpers::{
@@ -28,6 +29,48 @@ pub struct Client {
     timeout: Duration,
     cache: Arc<HttpCache>,
     inner: reqwest::Client,
+}
+
+/// Build the auth provider for a config: a configured
+/// `github_app` block yields a [`GitHubAppProvider`] (minting
+/// per-installation tokens against `base_url`); otherwise the
+/// static token chain yields a [`StaticTokenProvider`].
+/// Resolution or construction failure logs a warning and
+/// continues unauthenticated, matching the pre-App behaviour —
+/// `caduceus doctor` surfaces the underlying cause.
+fn auth_from_config(cfg: &Config, base_url: &Url) -> Option<Arc<dyn AuthProvider>> {
+    match cfg.resolve_auth_plan(&OsEnv) {
+        Ok(AuthResolution::App {
+            config,
+            private_key_pem,
+        }) => match GitHubAppProvider::new(&config, &private_key_pem, base_url.as_str()) {
+            Ok(provider) => Some(Arc::new(provider)),
+            Err(err) => {
+                tracing::warn!(error = %err, "github_app provider construction failed; continuing without auth");
+                None
+            }
+        },
+        Ok(AuthResolution::Static(resolved)) => {
+            crate::infra::error::register_secret_value(&resolved.token);
+            StaticTokenProvider::from_optional_token(Some(resolved.token))
+        }
+        Err(err) => {
+            tracing::warn!(error = %err, "github token resolution failed; continuing without auth");
+            None
+        }
+    }
+}
+
+/// Extract the repository named by a `…/repos/{owner}/{repo}/…`
+/// URL path (tolerating an `api_base` path prefix). `None` for
+/// non-repository URLs.
+fn repo_from_url(url: &Url) -> Option<crate::review::RepositoryId> {
+    let segments: Vec<&str> = url.path_segments()?.collect();
+    let start = segments.windows(3).position(|w| w[0] == "repos")?;
+    Some(crate::review::RepositoryId {
+        owner: segments[start + 1].to_string(),
+        repo: segments[start + 2].to_string(),
+    })
 }
 
 impl Client {
@@ -75,19 +118,10 @@ impl Client {
             .user_agent(format!("{USER_AGENT_PREFIX}/{}", env!("CARGO_PKG_VERSION")))
             .build()?;
         let cache = HttpCache::open(&cfg.state_dir)?;
-        let token = match cfg.resolve_github_token(&OsEnv) {
-            Ok(resolved) => Some(resolved.token),
-            Err(err) => {
-                tracing::warn!(error = %err, "github token resolution failed; continuing without auth");
-                None
-            }
-        };
-        if let Some(token) = &token {
-            crate::infra::error::register_secret_value(token);
-        }
+        let auth = auth_from_config(cfg, &base_url);
         Ok(Self {
             base_url,
-            auth: StaticTokenProvider::from_optional_token(token),
+            auth,
             timeout,
             cache: Arc::new(cache),
             inner,
@@ -107,19 +141,10 @@ impl Client {
             .redirect(Policy::none())
             .user_agent(format!("{USER_AGENT_PREFIX}/{}", env!("CARGO_PKG_VERSION")))
             .build()?;
-        let token = match cfg.resolve_github_token(&OsEnv) {
-            Ok(resolved) => Some(resolved.token),
-            Err(err) => {
-                tracing::warn!(error = %err, "github token resolution failed; continuing without auth");
-                None
-            }
-        };
-        if let Some(token) = &token {
-            crate::infra::error::register_secret_value(token);
-        }
+        let auth = auth_from_config(cfg, &base_url);
         Ok(Self {
             base_url,
-            auth: StaticTokenProvider::from_optional_token(token),
+            auth,
             timeout,
             cache: Arc::new(cache),
             inner,
@@ -144,21 +169,36 @@ impl Client {
 
     /// The resolved GitHub token, if any. Legacy test shim:
     /// repo-agnostic callers only (existing tests); new code should
-    /// use [`Client::token_for`]. Phase 3 removes this once an App
-    /// provider makes a repo-less bearer meaningless.
+    /// use [`Client::token_for`] or
+    /// [`Client::token_for_repo_async`]. Under a GitHub App
+    /// provider this always returns `None` — the sync path cannot
+    /// mint or exchange, even when an installation is pinned.
     pub fn token(&self) -> Option<&str> {
         self.bearer_token()
     }
 
     /// Bearer credential for `repo` from the configured auth
-    /// provider, if any.
+    /// provider, if any. Synchronous: for a GitHub App provider
+    /// this cannot mint or exchange, so use
+    /// [`Client::token_for_repo_async`] there.
     pub fn token_for(&self, repo: &crate::review::RepositoryId) -> Option<&str> {
         self.auth.as_ref().and_then(|a| a.bearer(repo))
     }
 
+    /// Bearer credential for `repo`, resolving asynchronously
+    /// (minting/exchanging an installation token under a GitHub
+    /// App provider). `None` when no credential is available for
+    /// that repo — never another repo's credential.
+    pub async fn token_for_repo_async(&self, repo: &crate::review::RepositoryId) -> Option<String> {
+        match self.auth.as_ref() {
+            Some(auth) => auth.bearer_for_repo(repo).await,
+            None => None,
+        }
+    }
+
     /// Git-transport username from the configured auth provider
-    /// (`Some("token")` for PAT; Phase 3.3's credential pipe
-    /// consumes this for App providers).
+    /// (`Some("token")` for PAT, `Some("x-access-token")` for a
+    /// GitHub App provider).
     pub fn git_username(&self) -> Option<&str> {
         self.auth.as_ref().and_then(|a| a.git_username())
     }
@@ -172,11 +212,12 @@ impl Client {
             .unwrap_or(ANON_CACHE_DISCRIMINANT)
     }
 
-    /// Phase-0 shim: client methods are repo-agnostic, so the
-    /// bearer is resolved against an empty repository identity.
-    /// `StaticTokenProvider` ignores the repo; a future
-    /// multi-installation provider must be wired through the
-    /// callers that know the repo instead.
+    /// Synchronous repo-less bearer for the legacy [`Client::token`]
+    /// shim: resolved against an empty repository identity.
+    /// `StaticTokenProvider` ignores the repo; a GitHub App
+    /// provider's sync path is always `None`, so this is `None`
+    /// under App auth even when an installation is pinned.
+    /// Transport code must use [`Client::bearer_for_url`].
     fn bearer_token(&self) -> Option<&str> {
         self.auth.as_ref().and_then(|a| {
             a.bearer(&crate::review::RepositoryId {
@@ -184,6 +225,21 @@ impl Client {
                 repo: String::new(),
             })
         })
+    }
+
+    /// Bearer credential for the repository named by `url`'s
+    /// `/repos/{owner}/{repo}/…` path, resolved asynchronously
+    /// through the configured provider. URLs without a repo
+    /// segment resolve against an empty identity — under a
+    /// GitHub App provider that fails closed (no credential)
+    /// unless an installation is pinned.
+    async fn bearer_for_url(&self, url: &Url) -> Option<String> {
+        let auth = self.auth.as_ref()?;
+        let repo = repo_from_url(url).unwrap_or_else(|| crate::review::RepositoryId {
+            owner: String::new(),
+            repo: String::new(),
+        });
+        auth.bearer_for_repo(&repo).await
     }
 
     /// Issue a conditional GET against *url_path* (joined onto
@@ -230,7 +286,7 @@ impl Client {
                 && current.host_str() == self.base_url.host_str()
                 && current.port_or_known_default() == self.base_url.port_or_known_default()
             {
-                if let Some(token) = self.bearer_token() {
+                if let Some(token) = self.bearer_for_url(&current).await {
                     headers.insert(AUTHORIZATION, header_value(&format!("Bearer {token}")));
                 }
             }
@@ -444,7 +500,7 @@ impl Client {
             && url.host_str() == self.base_url.host_str()
             && url.port_or_known_default() == self.base_url.port_or_known_default()
         {
-            if let Some(token) = self.bearer_token() {
+            if let Some(token) = self.bearer_for_url(url).await {
                 headers.insert(AUTHORIZATION, header_value(&format!("Bearer {token}")));
             }
         }
@@ -527,7 +583,7 @@ impl Client {
             && url.host_str() == self.base_url.host_str()
             && url.port_or_known_default() == self.base_url.port_or_known_default()
         {
-            if let Some(token) = self.bearer_token() {
+            if let Some(token) = self.bearer_for_url(url).await {
                 headers.insert(AUTHORIZATION, header_value(&format!("Bearer {token}")));
             }
         }
@@ -613,7 +669,7 @@ impl Client {
             && url.host_str() == self.base_url.host_str()
             && url.port_or_known_default() == self.base_url.port_or_known_default()
         {
-            if let Some(token) = self.bearer_token() {
+            if let Some(token) = self.bearer_for_url(url).await {
                 headers.insert(AUTHORIZATION, header_value(&format!("Bearer {token}")));
             }
         }
@@ -657,5 +713,53 @@ impl Client {
     /// (see `src/state/checkpoints.rs`).
     pub fn enable_auto_merge(&self) -> CaduceusResult<()> {
         crate::runtime::audit::refuse_auto_merge()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parsed(path: &str) -> Url {
+        Url::parse(&format!("https://api.github.com{path}")).expect("test url parses")
+    }
+
+    #[test]
+    fn repo_from_url_extracts_owner_and_repo() {
+        let repo = repo_from_url(&parsed("/repos/octocat/hello-world/issues/7/comments"))
+            .expect("repo path parses");
+        assert_eq!(repo.owner, "octocat");
+        assert_eq!(repo.repo, "hello-world");
+    }
+
+    #[test]
+    fn repo_from_url_exact_repo_path() {
+        let repo = repo_from_url(&parsed("/repos/octocat/hello-world")).expect("exact path parses");
+        assert_eq!(
+            (repo.owner.as_str(), repo.repo.as_str()),
+            ("octocat", "hello-world")
+        );
+    }
+
+    #[test]
+    fn repo_from_url_tolerates_api_base_prefix() {
+        let repo = repo_from_url(&parsed("/api/v3/repos/octocat/hello-world/pulls"))
+            .expect("prefixed path parses");
+        assert_eq!(
+            (repo.owner.as_str(), repo.repo.as_str()),
+            ("octocat", "hello-world")
+        );
+    }
+
+    #[test]
+    fn repo_from_url_none_for_non_repo_paths() {
+        assert!(repo_from_url(&parsed("/user")).is_none());
+        assert!(repo_from_url(&parsed("/")).is_none());
+    }
+
+    #[test]
+    fn repo_from_url_none_without_repo_segment() {
+        assert!(repo_from_url(&parsed("/repos/octocat")).is_none());
+        assert!(repo_from_url(&parsed("/repos")).is_none());
     }
 }

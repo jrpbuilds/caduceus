@@ -1,0 +1,442 @@
+//! GitHub App auth provider.
+//!
+//! Mints a short-lived RS256 JWT from the configured App private
+//! key, exchanges it for per-installation access tokens
+//! (`POST /app/installations/{id}/access_tokens`), and resolves
+//! which installation owns a repository
+//! (`GET /repos/{owner}/{repo}/installation`, cached per owner).
+//! An operator-pinned `installation_id` in the `github_app` block
+//! short-circuits owner resolution for every repo.
+//!
+//! Fail-closed rules: an empty repo identity yields a credential
+//! only when an installation is pinned; any mint/exchange/resolve
+//! failure yields `None` (no Authorization header) rather than
+//! another repo's or installation's token. Tokens are cached per
+//! installation until five minutes before their GitHub-issued
+//! expiry and registered as secret values on every mint. The PEM
+//! is parsed into an `EncodingKey` at construction and never
+//! retained or logged.
+
+use std::collections::HashMap;
+use std::fmt;
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::Mutex;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use jsonwebtoken::{encode, Algorithm, EncodingKey, Header};
+use serde::Serialize;
+use url::Url;
+
+use crate::infra::config::GitHubAppConfig;
+use crate::infra::error::{register_secret_value, CaduceusError, CaduceusResult};
+use crate::review::RepositoryId;
+
+use super::auth::AuthProvider;
+use super::http_helpers::{CONNECT_TIMEOUT_SECONDS, GITHUB_API_VERSION_VALUE, USER_AGENT_PREFIX};
+
+/// Re-mint when the cached token expires within this window.
+const EXPIRY_MARGIN_SECONDS: i64 = 300;
+/// JWT backdating for clock skew between this host and GitHub.
+const JWT_IAT_BACKDATE_SECONDS: i64 = 60;
+/// JWT lifetime (GitHub caps `exp - iat` at 10 minutes).
+const JWT_LIFETIME_SECONDS: i64 = 540;
+/// Overall timeout for provider-internal HTTP calls.
+const PROVIDER_HTTP_TIMEOUT_SECONDS: u64 = 30;
+/// Username git presents for App installation tokens.
+const APP_GIT_USERNAME: &str = "x-access-token";
+
+#[derive(Serialize)]
+struct AppJwtClaims {
+    iss: u64,
+    iat: i64,
+    exp: i64,
+}
+
+struct CachedToken {
+    token: String,
+    expires_at_unix: i64,
+}
+
+/// GitHub App installation-token provider. See the module docs.
+pub struct GitHubAppProvider {
+    app_id: u64,
+    key: EncodingKey,
+    pinned_installation: Option<u64>,
+    api_base: String,
+    http: reqwest::Client,
+    tokens: Mutex<HashMap<u64, CachedToken>>,
+    installations: Mutex<HashMap<String, u64>>,
+    discriminant: String,
+}
+
+impl GitHubAppProvider {
+    /// Build a provider from the validated `github_app` block and
+    /// its loaded PEM. `api_base` is the GitHub API base URL (the
+    /// client's configured `api_base`); trailing slashes are
+    /// trimmed. The PEM is parsed here and not retained.
+    pub fn new(config: &GitHubAppConfig, pem: &str, api_base: &str) -> CaduceusResult<Self> {
+        let key = EncodingKey::from_rsa_pem(pem.as_bytes()).map_err(|err| {
+            CaduceusError::TokenResolution(format!(
+                "github_app private key is not a valid RSA PEM: {err}"
+            ))
+        })?;
+        let http = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(CONNECT_TIMEOUT_SECONDS))
+            .timeout(Duration::from_secs(PROVIDER_HTTP_TIMEOUT_SECONDS))
+            .redirect(reqwest::redirect::Policy::none())
+            .user_agent(format!("{USER_AGENT_PREFIX}/{}", env!("CARGO_PKG_VERSION")))
+            .build()?;
+        Ok(Self {
+            app_id: config.app_id,
+            key,
+            pinned_installation: config.installation_id,
+            api_base: api_base.trim_end_matches('/').to_string(),
+            http,
+            tokens: Mutex::new(HashMap::new()),
+            installations: Mutex::new(HashMap::new()),
+            discriminant: format!("app:{}", config.app_id),
+        })
+    }
+
+    /// Resolve (minting/exchanging as needed) the installation
+    /// token for `repo`. Used by the transport via
+    /// [`AuthProvider::bearer_for_repo`] and by the git credential
+    /// pipe (slice 3). Never returns another repo's credential.
+    pub async fn token_for_repo(&self, repo: &RepositoryId) -> Option<String> {
+        let installation_id = match self.installation_for(repo).await {
+            Some(id) => id,
+            None => return None,
+        };
+        self.installation_token(installation_id).await
+    }
+
+    /// The pinned installation, or the installation resolved for
+    /// the repo's owner (cached per owner). Empty-owner repos
+    /// resolve only through the pin.
+    async fn installation_for(&self, repo: &RepositoryId) -> Option<u64> {
+        if let Some(pinned) = self.pinned_installation {
+            return Some(pinned);
+        }
+        if repo.owner.is_empty() || repo.repo.is_empty() {
+            return None;
+        }
+        let cache_key = repo.owner.to_lowercase();
+        {
+            let installations = lock(&self.installations);
+            if let Some(id) = installations.get(&cache_key) {
+                return Some(*id);
+            }
+        }
+        let id = self.fetch_installation_id(&repo.owner, &repo.repo).await?;
+        lock(&self.installations).insert(cache_key, id);
+        Some(id)
+    }
+
+    /// Cached token for `installation_id` while comfortably
+    /// valid; otherwise mint a fresh JWT and exchange it.
+    async fn installation_token(&self, installation_id: u64) -> Option<String> {
+        if let Some(token) = self.cached_token(installation_id) {
+            return Some(token);
+        }
+        let jwt = match self.mint_jwt() {
+            Ok(jwt) => jwt,
+            Err(err) => {
+                tracing::warn!(
+                    event = "github_app_jwt_failed",
+                    app_id = self.app_id,
+                    error = %err,
+                    "github app JWT mint failed"
+                );
+                return None;
+            }
+        };
+        let url = format!(
+            "{}/app/installations/{installation_id}/access_tokens",
+            self.api_base
+        );
+        let response = match self
+            .http
+            .post(&url)
+            .bearer_auth(&jwt)
+            .header("Accept", "application/vnd.github+json")
+            .header("X-GitHub-Api-Version", GITHUB_API_VERSION_VALUE)
+            .send()
+            .await
+        {
+            Ok(r) => r,
+            Err(err) => {
+                tracing::warn!(
+                    event = "github_app_exchange_failed",
+                    app_id = self.app_id,
+                    installation_id = installation_id,
+                    error = %err,
+                    "github app installation token exchange failed"
+                );
+                return None;
+            }
+        };
+        let status = response.status().as_u16();
+        if !(200..300).contains(&status) {
+            tracing::warn!(
+                event = "github_app_exchange_rejected",
+                app_id = self.app_id,
+                installation_id = installation_id,
+                status = status,
+                "github app installation token exchange rejected"
+            );
+            return None;
+        }
+        let body: serde_json::Value = match response.json().await {
+            Ok(body) => body,
+            Err(err) => {
+                tracing::warn!(
+                    event = "github_app_exchange_failed",
+                    app_id = self.app_id,
+                    installation_id = installation_id,
+                    error = %err,
+                    "github app installation token exchange response unreadable"
+                );
+                return None;
+            }
+        };
+        let token = body.get("token")?.as_str()?.to_string();
+        let expires_at = body
+            .get("expires_at")
+            .and_then(|v| v.as_str())
+            .and_then(parse_rfc3339_unix)
+            .unwrap_or(0);
+        register_secret_value(&token);
+        lock(&self.tokens).insert(
+            installation_id,
+            CachedToken {
+                token: token.clone(),
+                expires_at_unix: expires_at,
+            },
+        );
+        Some(token)
+    }
+
+    /// `GET /repos/{owner}/{repo}/installation` under a fresh JWT;
+    /// returns the installation id from the response body.
+    async fn fetch_installation_id(&self, owner: &str, repo: &str) -> Option<u64> {
+        if !is_path_segment_safe(owner) || !is_path_segment_safe(repo) {
+            tracing::warn!(
+                event = "github_app_installation_resolve_rejected",
+                app_id = self.app_id,
+                owner = owner,
+                repo = repo,
+                "github app installation resolution rejected: unsafe owner/repo segment"
+            );
+            return None;
+        }
+        let jwt = self.mint_jwt().ok()?;
+        let mut url = match Url::parse(&self.api_base) {
+            Ok(url) => url,
+            Err(err) => {
+                tracing::warn!(
+                    event = "github_app_installation_resolve_failed",
+                    app_id = self.app_id,
+                    error = %err,
+                    "github app installation resolution failed: unparseable api_base"
+                );
+                return None;
+            }
+        };
+        match url.path_segments_mut() {
+            Ok(mut segments) => {
+                segments
+                    .push("repos")
+                    .push(owner)
+                    .push(repo)
+                    .push("installation");
+            }
+            Err(()) => {
+                tracing::warn!(
+                    event = "github_app_installation_resolve_failed",
+                    app_id = self.app_id,
+                    "github app installation resolution failed: api_base has no path"
+                );
+                return None;
+            }
+        }
+        let response = match self
+            .http
+            .get(url)
+            .bearer_auth(&jwt)
+            .header("Accept", "application/vnd.github+json")
+            .header("X-GitHub-Api-Version", GITHUB_API_VERSION_VALUE)
+            .send()
+            .await
+        {
+            Ok(r) => r,
+            Err(err) => {
+                tracing::warn!(
+                    event = "github_app_installation_resolve_failed",
+                    app_id = self.app_id,
+                    owner = owner,
+                    repo = repo,
+                    error = %err,
+                    "github app installation resolution failed"
+                );
+                return None;
+            }
+        };
+        let status = response.status().as_u16();
+        if !(200..300).contains(&status) {
+            tracing::warn!(
+                event = "github_app_installation_resolve_rejected",
+                app_id = self.app_id,
+                owner = owner,
+                repo = repo,
+                status = status,
+                "github app installation resolution rejected"
+            );
+            return None;
+        }
+        let body: serde_json::Value = response.json().await.ok()?;
+        body.get("id")?.as_u64()
+    }
+
+    fn mint_jwt(&self) -> CaduceusResult<String> {
+        let now = unix_now();
+        let claims = AppJwtClaims {
+            iss: self.app_id,
+            iat: now - JWT_IAT_BACKDATE_SECONDS,
+            exp: now + JWT_LIFETIME_SECONDS,
+        };
+        encode(&Header::new(Algorithm::RS256), &claims, &self.key).map_err(|err| {
+            CaduceusError::TokenResolution(format!("github_app JWT signing failed: {err}"))
+        })
+    }
+
+    /// A still-comfortably-valid cached token, if one is held.
+    fn cached_token(&self, installation_id: u64) -> Option<String> {
+        let tokens = lock(&self.tokens);
+        let cached = tokens.get(&installation_id)?;
+        if cached.expires_at_unix - unix_now() > EXPIRY_MARGIN_SECONDS {
+            Some(cached.token.clone())
+        } else {
+            None
+        }
+    }
+}
+
+impl fmt::Debug for GitHubAppProvider {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("GitHubAppProvider")
+            .field("app_id", &self.app_id)
+            .field("pinned_installation", &self.pinned_installation)
+            .field("discriminant", &self.discriminant)
+            .finish()
+    }
+}
+
+impl AuthProvider for GitHubAppProvider {
+    fn bearer(&self, _repo: &RepositoryId) -> Option<&str> {
+        // The sync trait method returns a borrowed `&str`, which
+        // cannot outlive the token-cache lock guard, and minting
+        // requires async HTTP. The transport therefore always
+        // uses `bearer_for_repo`; this stays `None`.
+        None
+    }
+
+    fn bearer_for_repo<'a>(
+        &'a self,
+        repo: &'a RepositoryId,
+    ) -> Pin<Box<dyn Future<Output = Option<String>> + Send + 'a>> {
+        Box::pin(async move { self.token_for_repo(repo).await })
+    }
+
+    fn git_username(&self) -> Option<&str> {
+        Some(APP_GIT_USERNAME)
+    }
+
+    fn cache_discriminant(&self) -> &str {
+        &self.discriminant
+    }
+}
+
+/// Whether `segment` is safe to interpolate as one API path
+/// segment: non-empty, not a dot segment, and free of characters
+/// that would alter the request path or inject a query/fragment.
+/// (Percent-encoding of the remaining characters happens in
+/// `Url::path_segments_mut`.)
+fn is_path_segment_safe(segment: &str) -> bool {
+    !segment.is_empty() && segment != "." && segment != ".." && !segment.contains(['/', '?', '#'])
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn unix_now() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+/// Parse a GitHub RFC 3339 timestamp (`2026-12-18T16:57:00Z`, with
+/// optional fractional seconds and/or a numeric offset) to unix
+/// seconds. Returns `None` on malformed input.
+fn parse_rfc3339_unix(text: &str) -> Option<i64> {
+    let (date, time) = text.split_once('T')?;
+    let mut date_parts = date.split('-');
+    let year: i64 = date_parts.next()?.parse().ok()?;
+    let month: u32 = date_parts.next()?.parse().ok()?;
+    let day: u32 = date_parts.next()?.parse().ok()?;
+    if date_parts.next().is_some() || !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return None;
+    }
+    let (hms, offset_seconds) = match time.strip_suffix('Z') {
+        Some(hms) => (hms, 0i64),
+        None => {
+            let (hms, offset_part) = time.split_once(['+', '-'])?;
+            let sign: i64 = if time.contains('+') { 1 } else { -1 };
+            let (oh, om) = offset_part.split_once(':')?;
+            let offset_hours: i64 = oh.parse().ok()?;
+            let offset_minutes: i64 = om.parse().ok()?;
+            (hms, sign * (offset_hours * 3600 + offset_minutes * 60))
+        }
+    };
+    let hms = hms.split('.').next()?;
+    let mut hms_parts = hms.split(':');
+    let hours: i64 = hms_parts.next()?.parse().ok()?;
+    let minutes: i64 = hms_parts.next()?.parse().ok()?;
+    let seconds: i64 = hms_parts.next()?.parse().ok()?;
+    if hms_parts.next().is_some() || hours > 23 || minutes > 59 || seconds > 60 {
+        return None;
+    }
+    // Days-from-civil (Howard Hinnant's algorithm).
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let mp = if month > 2 { month - 3 } else { month + 9 } as i64;
+    let doy = (153 * mp + 2) / 5 + day as i64 - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146097 + doe - 719468;
+    Some(days * 86400 + hours * 3600 + minutes * 60 + seconds - offset_seconds)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_rfc3339_unix;
+
+    #[test]
+    fn rfc3339_zulu_parses() {
+        assert_eq!(parse_rfc3339_unix("1970-01-01T00:00:00Z"), Some(0));
+        assert_eq!(
+            parse_rfc3339_unix("2026-12-18T16:57:00Z"),
+            parse_rfc3339_unix("2026-12-18T18:57:00+02:00")
+        );
+        assert_eq!(
+            parse_rfc3339_unix("2026-12-18T16:57:00.123Z"),
+            parse_rfc3339_unix("2026-12-18T16:57:00Z")
+        );
+        assert_eq!(parse_rfc3339_unix("not-a-date"), None);
+        assert_eq!(parse_rfc3339_unix("2026-13-01T00:00:00Z"), None);
+    }
+}
