@@ -111,12 +111,18 @@ fn repo_from_url(url: &Url) -> Option<crate::review::RepositoryId> {
     })
 }
 
-/// True when the URL path carries a `repos` segment at all —
-/// i.e. the request was meant for a repository even if
-/// [`repo_from_url`] could not extract owner/repo from it.
+/// True when the URL path carries a `repos` segment followed
+/// by at least one more segment — i.e. the request was meant
+/// for a repository even if [`repo_from_url`] could not
+/// extract owner/repo from it. Terminal-`repos` listing
+/// endpoints (`/user/repos`, `/orgs/{org}/repos`) are not
+/// repository requests and stay out of the refusal lane.
 fn path_has_repos_segment(url: &Url) -> bool {
     url.path_segments()
-        .map(|mut segments| segments.any(|segment| segment == "repos"))
+        .map(|segments| {
+            let segments: Vec<&str> = segments.collect();
+            segments.windows(2).any(|pair| pair[0] == "repos")
+        })
         .unwrap_or(false)
 }
 
@@ -336,7 +342,7 @@ impl Client {
                 event = "github_app_token_resolution_none",
                 owner = repo.owner,
                 repo = repo.repo,
-                "no installation credential resolved for repository; request will go unauthenticated"
+                "no installation credential resolved for repository; refusing unauthenticated request under App auth"
             );
         }
         // Under App auth, a repository request with no
@@ -382,14 +388,6 @@ impl Client {
         self.auth.as_ref().is_some_and(|auth| auth.is_github_app())
     }
 
-    /// Whether `url` shares scheme/host/port with the
-    /// configured `api_base`.
-    fn same_origin_as_base(&self, url: &Url) -> bool {
-        url.scheme() == self.base_url.scheme()
-            && url.host_str() == self.base_url.host_str()
-            && url.port_or_known_default() == self.base_url.port_or_known_default()
-    }
-
     /// Attach the resolved bearer credential for `url` to
     /// `headers`. Same-origin only: credentials are never
     /// sent off-origin. Under a GitHub App provider a
@@ -400,7 +398,7 @@ impl Client {
     /// loop with no provider warning. Other providers keep
     /// the quiet legacy skip.
     async fn attach_bearer(&self, headers: &mut HeaderMap, url: &Url) -> CaduceusResult<()> {
-        if self.same_origin_as_base(url) {
+        if same_origin(&self.base_url, url) {
             if let Some(token) = self.bearer_for_url(url).await? {
                 headers.insert(AUTHORIZATION, header_value(&format!("Bearer {token}")));
             }
@@ -912,5 +910,19 @@ mod tests {
     fn repo_from_url_none_without_repo_segment() {
         assert!(repo_from_url(&parsed("/repos/octocat")).is_none());
         assert!(repo_from_url(&parsed("/repos")).is_none());
+    }
+
+    #[test]
+    fn path_has_repos_segment_requires_a_following_segment() {
+        // Repository-intent shapes (refusal lane under App auth).
+        assert!(path_has_repos_segment(&parsed("/repos/onlyowner")));
+        assert!(path_has_repos_segment(&parsed("/repos/o/r/pulls")));
+        // Terminal-`repos` listing endpoints are not repository
+        // requests (quiet lane preserved).
+        assert!(!path_has_repos_segment(&parsed("/user/repos")));
+        assert!(!path_has_repos_segment(&parsed("/orgs/foo/repos")));
+        assert!(!path_has_repos_segment(&parsed("/users/foo/repos")));
+        assert!(!path_has_repos_segment(&parsed("/repos")));
+        assert!(!path_has_repos_segment(&parsed("/user")));
     }
 }
