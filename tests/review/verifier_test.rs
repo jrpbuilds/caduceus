@@ -1669,6 +1669,35 @@ async fn l4_stage_before_seeds_stage_accumulation() {
     assert_eq!(client.captured().len(), 1, "initial send only");
 }
 
+/// #594 pin · a seeded `stage_before` already at the cap
+/// short-circuits at the loop top: every cluster is
+/// budget-rowed unsent and no send fires.
+#[tokio::test]
+async fn l4_seeded_stage_before_at_cap_short_circuits_first_cluster() {
+    let root = tempdir("verifier");
+    let h = harness(&root).await;
+    let prep = prep_for(&h).await;
+    let mut inputs = inputs(&h.cfg, None);
+    inputs.token_cap = 1000;
+    inputs.stage_before = 1000;
+    let client = FakeClient::new(vec![]);
+    let reps = vec![rep(), rep()];
+    let rows = verify_clusters(&client, "fake-model", &reps, &prep, &h.tools, &inputs)
+        .await
+        .expect("batch rows, not errors");
+    assert_eq!(rows.len(), 2, "every cluster rowed");
+    for (i, row) in rows.iter().enumerate() {
+        assert_eq!(
+            row.half,
+            VerifierHalf::Error(GateErrorClass::BudgetExhausted),
+            "cluster {i} budget-rowed unsent"
+        );
+        assert_eq!(row.attempts, 0, "cluster {i} never attempted");
+        assert_eq!(row.sends, 0, "cluster {i} never sent");
+    }
+    assert!(client.captured().is_empty(), "no send fired");
+}
+
 /// C21 · No-tools + effort regression on every send,
 /// initial and repair alike.
 #[tokio::test]
