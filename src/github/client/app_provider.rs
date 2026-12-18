@@ -208,7 +208,18 @@ impl GitHubAppProvider {
                 return None;
             }
         };
-        let token = body.get("token")?.as_str()?.to_string();
+        let token = match body.get("token").and_then(|v| v.as_str()) {
+            Some(token) => token.to_string(),
+            None => {
+                tracing::warn!(
+                    event = "github_app_exchange_rejected",
+                    app_id = self.app_id,
+                    installation_id = installation_id,
+                    "github app installation token exchange response carried no token"
+                );
+                return None;
+            }
+        };
         let expires_at = body
             .get("expires_at")
             .and_then(|v| v.as_str())
@@ -238,7 +249,20 @@ impl GitHubAppProvider {
             );
             return None;
         }
-        let jwt = self.mint_jwt().ok()?;
+        let jwt = match self.mint_jwt() {
+            Ok(jwt) => jwt,
+            Err(err) => {
+                tracing::warn!(
+                    event = "github_app_installation_resolve_failed",
+                    app_id = self.app_id,
+                    owner = owner,
+                    repo = repo,
+                    error = %err,
+                    "github app installation resolution failed: JWT mint failed"
+                );
+                return None;
+            }
+        };
         let mut url = match Url::parse(&self.api_base) {
             Ok(url) => url,
             Err(err) => {
@@ -302,8 +326,33 @@ impl GitHubAppProvider {
             );
             return None;
         }
-        let body: serde_json::Value = response.json().await.ok()?;
-        body.get("id")?.as_u64()
+        let body: serde_json::Value = match response.json().await {
+            Ok(body) => body,
+            Err(err) => {
+                tracing::warn!(
+                    event = "github_app_installation_resolve_failed",
+                    app_id = self.app_id,
+                    owner = owner,
+                    repo = repo,
+                    error = %err,
+                    "github app installation resolution response unreadable"
+                );
+                return None;
+            }
+        };
+        match body.get("id").and_then(serde_json::Value::as_u64) {
+            Some(id) => Some(id),
+            None => {
+                tracing::warn!(
+                    event = "github_app_installation_resolve_rejected",
+                    app_id = self.app_id,
+                    owner = owner,
+                    repo = repo,
+                    "github app installation resolution response carried no installation id"
+                );
+                None
+            }
+        }
     }
 
     fn mint_jwt(&self) -> CaduceusResult<String> {

@@ -289,7 +289,23 @@ impl Client {
             owner: String::new(),
             repo: String::new(),
         });
-        auth.bearer_for_repo(&repo).await
+        let token = auth.bearer_for_repo(&repo).await;
+        // A repository URL that resolves no credential goes out
+        // unauthenticated — the anonymous rate-limit 403 loop.
+        // Construction guarantees an App provider exists when
+        // github_app is configured, so `None` here means
+        // provider-side resolution failed for this repo; name it
+        // instead of failing silently. (Empty-identity / non-repo
+        // URLs keep the quiet fail-closed path.)
+        if token.is_none() && (!repo.owner.is_empty() || !repo.repo.is_empty()) {
+            tracing::warn!(
+                event = "github_app_token_resolution_none",
+                owner = repo.owner,
+                repo = repo.repo,
+                "no installation credential resolved for repository; request will go unauthenticated"
+            );
+        }
+        token
     }
 
     /// Issue a conditional GET against *url_path* (joined onto
