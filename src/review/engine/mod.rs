@@ -444,6 +444,8 @@ pub async fn run_engine<C: ChatClient>(
             truncated: &zero_truncated,
             suspect_decode_failures: 0,
             secret: inputs.secret.as_deref(),
+            review_token_ceiling,
+            bucket_token_wall: inputs.budgets.max_tokens,
         });
         return Err(CaduceusError::NoPublish {
             capture: Some(Box::new(partial)),
@@ -925,6 +927,8 @@ pub async fn run_engine<C: ChatClient>(
         lane_failures: &result.meta.lane_failures,
         lane_skips: &lane_skips,
         lane_loop_stats: &lane_loop_stats,
+        review_token_ceiling,
+        bucket_token_wall: inputs.budgets.max_tokens,
     });
 
     validate_review_result_v3(&result).map_err(|e| {

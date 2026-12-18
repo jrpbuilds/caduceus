@@ -208,6 +208,8 @@ fn assembly<'a>(
         lane_failures: &[],
         lane_skips: &[],
         lane_loop_stats: &[],
+        review_token_ceiling: 0,
+        bucket_token_wall: 0,
     }
 }
 
@@ -1313,7 +1315,7 @@ fn span_read_wire_byte_shape_and_schema_version_4() {
         r#"{"failed":"secret_denied"}"#,
         r#"{"failed":"invalid_range"}"#,
         r#"{"failed":"blob_error"}"#,
-        r#""capture_schema_version":5"#,
+        r#""capture_schema_version":6"#,
     ] {
         assert!(bytes.contains(needle), "wire shape carries {needle}");
     }
@@ -1513,6 +1515,7 @@ fn v5_loop_stats_serialise_counts_only_keys() {
             "executed_calls",
             "final_pass_completion_tokens",
             "final_pass_ran",
+            "finder_tokens",
             "first_repeat_round",
             "first_strike_round",
             "lane",
@@ -1964,6 +1967,8 @@ fn o6_ok_capture_carries_lane_strata_and_echo_verbatim() {
         lane_failures: &meta.lane_failures,
         lane_skips: &lane_skips,
         lane_loop_stats: &lane_loop_stats,
+        review_token_ceiling: 0,
+        bucket_token_wall: 0,
     });
     let concat: Vec<Option<TokenUsage>> = record
         .finder_lane_usage_responses
@@ -2012,7 +2017,7 @@ fn o6_ok_capture_carries_lane_strata_and_echo_verbatim() {
     let bytes = serde_json::to_vec(&record).expect("serialise record");
     let text = String::from_utf8(bytes).expect("utf8 record");
     assert!(
-        text.contains("\"capture_schema_version\":5"),
+        text.contains("\"capture_schema_version\":6"),
         "serialised schema integer is the current bump"
     );
     assert!(
@@ -2071,6 +2076,8 @@ fn o6_partial_capture_inventory() {
         truncated: &truncated,
         suspect_decode_failures: 0,
         secret: None,
+        review_token_ceiling: 0,
+        bucket_token_wall: 0,
     });
     assert!(record.degraded, "partial record never reads completed");
     assert!(!record.gate_ran, "partial record carries no gate run");
@@ -2134,6 +2141,8 @@ fn o6_no_publish_rendering_never_shows_record_content() {
         truncated: &truncated,
         suspect_decode_failures: 0,
         secret: None,
+        review_token_ceiling: 0,
+        bucket_token_wall: 0,
     });
     let err = caduceus::CaduceusError::NoPublish {
         capture: Some(Box::new(record)),
@@ -2176,6 +2185,8 @@ fn o6_lane_failure_message_scrubs_configured_secret() {
         truncated: &truncated,
         suspect_decode_failures: 0,
         secret: Some(SECRET),
+        review_token_ceiling: 0,
+        bucket_token_wall: 0,
     });
     assert_eq!(record.lane_failures.len(), 1, "echo row survives scrub");
     assert!(
@@ -2206,6 +2217,8 @@ fn o6_partial_persists_and_future_dir_refuses() {
         truncated: &truncated,
         suspect_decode_failures: 0,
         secret: None,
+        review_token_ceiling: 0,
+        bucket_token_wall: 0,
     });
     let outcome = persist_capture(&state, &record);
     let path = match outcome {
@@ -2215,7 +2228,7 @@ fn o6_partial_persists_and_future_dir_refuses() {
     let bytes = std::fs::read(&path).expect("read partial record");
     let text = String::from_utf8(bytes).expect("utf8 partial record");
     assert!(
-        text.contains("\"capture_schema_version\":5"),
+        text.contains("\"capture_schema_version\":6"),
         "persisted partial carries the bumped schema integer"
     );
 
@@ -2231,5 +2244,268 @@ fn o6_partial_persists_and_future_dir_refuses() {
     assert!(
         matches!(outcome, CapturePersist::Skipped("future_capture_schema")),
         "future schema refuses the partial persist"
+    );
+}
+
+/// L4-S1 visibility: per-lane finder tokens tile from the
+/// aligned usage rows, the pooled total sums them, the
+/// dominant lane is the argmax, and the resolved ceiling /
+/// bucket wall echo verbatim. Visibility only — no assembly
+/// input here enforces anything.
+#[test]
+fn pooled_finder_attribution_from_lane_rows() {
+    let meta = meta();
+    let finder = finder_outcome(Vec::new(), Vec::new());
+    let lane_usage = vec![
+        CaptureLaneUsage {
+            lane: "correctness".to_string(),
+            model_used: "finder-model".to_string(),
+            usage_responses: vec![usage(10)],
+        },
+        CaptureLaneUsage {
+            lane: "security".to_string(),
+            model_used: "finder-model".to_string(),
+            usage_responses: vec![
+                Some(TokenUsage {
+                    prompt_tokens: Some(30),
+                    completion_tokens: Some(20),
+                    total_tokens: None,
+                }),
+                None,
+            ],
+        },
+        CaptureLaneUsage {
+            lane: "performance".to_string(),
+            model_used: "finder-model".to_string(),
+            usage_responses: vec![usage(20)],
+        },
+    ];
+    let lane_loop_stats: Vec<CaptureLaneLoopStats> = ["correctness", "security", "performance"]
+        .iter()
+        .map(|lane| {
+            CaptureLaneLoopStats::from_tap(
+                lane,
+                &caduceus::review::engine::finder::FinderLoopStats::default(),
+            )
+        })
+        .collect();
+    let truncated = no_truncation();
+    let record = assemble_capture(CaptureAssembly {
+        run_id: ulid::Ulid::generate().to_string(),
+        meta_stamp: &meta,
+        degraded: false,
+        finder_outcome: &finder,
+        clusters: &[],
+        verified: &[],
+        decisions: &[],
+        truncated: &truncated,
+        suspect_decode_failures: 0,
+        secret: None,
+        lane_usage: &lane_usage,
+        lane_failures: &[],
+        lane_skips: &[],
+        lane_loop_stats: &lane_loop_stats,
+        review_token_ceiling: 6_000_000,
+        bucket_token_wall: 1_800_000,
+    });
+    assert_eq!(
+        record.capture_schema_version, 6,
+        "v6 stamps the pooled-attribution shape"
+    );
+    assert_eq!(
+        record.pooled_finder_tokens, 90,
+        "pooled sums countable lane tokens (15 + 50 + 25)"
+    );
+    assert_eq!(
+        record.dominant_finder_lane.as_deref(),
+        Some("security"),
+        "dominant lane is the argmax"
+    );
+    let per_lane: Vec<u64> = record
+        .finder_lane_loop_stats
+        .iter()
+        .map(|row| row.finder_tokens)
+        .collect();
+    assert_eq!(
+        per_lane,
+        vec![15, 50, 25],
+        "per-lane tokens tile from aligned usage rows"
+    );
+    assert_eq!(record.review_token_ceiling, 6_000_000);
+    assert_eq!(record.bucket_token_wall, 1_800_000);
+}
+
+/// L4-S1 visibility on the partial path: one completed lane
+/// attributes normally; no rows attribute zero/None (and
+/// zero ceiling/wall echo as the uncapped sentinels).
+#[test]
+fn pooled_finder_attribution_partial_rows() {
+    let truncated = no_truncation();
+    let lane_usage = vec![CaptureLaneUsage {
+        lane: "security".to_string(),
+        model_used: "finder-model".to_string(),
+        usage_responses: vec![usage(37)],
+    }];
+    let lane_loop_stats = vec![CaptureLaneLoopStats::from_tap(
+        "security",
+        &caduceus::review::engine::finder::FinderLoopStats::default(),
+    )];
+    let record = assemble_partial_capture(PartialCaptureAssembly {
+        run_id: ulid::Ulid::generate().to_string(),
+        started_at: None,
+        finished_at: None,
+        lane_usage: &lane_usage,
+        lane_skips: &[],
+        lane_failures: &[],
+        finder_drops: &[],
+        lane_loop_stats: &lane_loop_stats,
+        truncated: &truncated,
+        suspect_decode_failures: 0,
+        secret: None,
+        review_token_ceiling: 6_000_000,
+        bucket_token_wall: 3_400_000,
+    });
+    assert_eq!(record.pooled_finder_tokens, 42);
+    assert_eq!(record.dominant_finder_lane.as_deref(), Some("security"));
+    assert_eq!(record.finder_lane_loop_stats[0].finder_tokens, 42);
+    assert_eq!(record.review_token_ceiling, 6_000_000);
+    assert_eq!(record.bucket_token_wall, 3_400_000);
+
+    let empty = assemble_partial_capture(PartialCaptureAssembly {
+        run_id: ulid::Ulid::generate().to_string(),
+        started_at: None,
+        finished_at: None,
+        lane_usage: &[],
+        lane_skips: &[],
+        lane_failures: &[],
+        finder_drops: &[],
+        lane_loop_stats: &[],
+        truncated: &truncated,
+        suspect_decode_failures: 0,
+        secret: None,
+        review_token_ceiling: 0,
+        bucket_token_wall: 0,
+    });
+    assert_eq!(empty.pooled_finder_tokens, 0);
+    assert_eq!(empty.dominant_finder_lane, None);
+}
+
+/// L4-S1 visibility tie/zero rules: first lane in lane
+/// order wins an argmax tie; all-zero spend names no
+/// dominant lane.
+#[test]
+fn dominant_lane_tie_breaks_first_and_zero_is_none() {
+    let truncated = no_truncation();
+    let row = |lane: &str, responses: Vec<Option<TokenUsage>>| CaptureLaneUsage {
+        lane: lane.to_string(),
+        model_used: "finder-model".to_string(),
+        usage_responses: responses,
+    };
+    let stats = |lane: &str| {
+        CaptureLaneLoopStats::from_tap(
+            lane,
+            &caduceus::review::engine::finder::FinderLoopStats::default(),
+        )
+    };
+    let assemble = |lane_usage: &[CaptureLaneUsage], lane_loop_stats: &[CaptureLaneLoopStats]| {
+        assemble_partial_capture(PartialCaptureAssembly {
+            run_id: ulid::Ulid::generate().to_string(),
+            started_at: None,
+            finished_at: None,
+            lane_usage,
+            lane_skips: &[],
+            lane_failures: &[],
+            finder_drops: &[],
+            lane_loop_stats,
+            truncated: &truncated,
+            suspect_decode_failures: 0,
+            secret: None,
+            review_token_ceiling: 0,
+            bucket_token_wall: 0,
+        })
+    };
+
+    let lane_usage = vec![
+        row("correctness", vec![usage(5)]),
+        row("security", vec![usage(5)]),
+    ];
+    let lane_loop_stats = vec![stats("correctness"), stats("security")];
+    let tied = assemble(&lane_usage, &lane_loop_stats);
+    assert_eq!(tied.pooled_finder_tokens, 20);
+    assert_eq!(
+        tied.dominant_finder_lane.as_deref(),
+        Some("correctness"),
+        "first lane wins ties"
+    );
+
+    let lane_usage = vec![row("correctness", vec![None]), row("security", vec![None])];
+    let lane_loop_stats = vec![stats("correctness"), stats("security")];
+    let zero = assemble(&lane_usage, &lane_loop_stats);
+    assert_eq!(zero.pooled_finder_tokens, 0);
+    assert_eq!(zero.dominant_finder_lane, None);
+    assert!(
+        zero.finder_lane_loop_stats
+            .iter()
+            .all(|stats| stats.finder_tokens == 0),
+        "blind responses count zero per lane"
+    );
+}
+
+/// L4-S1 pairing is by lane id, never position: reordered
+/// stats rows fill their own lane's tokens (a positional
+/// zip would swap them), and pooled/dominant still tile
+/// from the usage rows.
+#[test]
+fn pooled_attribution_pairs_by_lane_id_not_position() {
+    let truncated = no_truncation();
+    let lane_usage = vec![
+        CaptureLaneUsage {
+            lane: "correctness".to_string(),
+            model_used: "finder-model".to_string(),
+            usage_responses: vec![usage(10)],
+        },
+        CaptureLaneUsage {
+            lane: "security".to_string(),
+            model_used: "finder-model".to_string(),
+            usage_responses: vec![usage(45)],
+        },
+    ];
+    // Stats rows deliberately reversed relative to usage.
+    let lane_loop_stats = vec![
+        CaptureLaneLoopStats::from_tap(
+            "security",
+            &caduceus::review::engine::finder::FinderLoopStats::default(),
+        ),
+        CaptureLaneLoopStats::from_tap(
+            "correctness",
+            &caduceus::review::engine::finder::FinderLoopStats::default(),
+        ),
+    ];
+    let record = assemble_partial_capture(PartialCaptureAssembly {
+        run_id: ulid::Ulid::generate().to_string(),
+        started_at: None,
+        finished_at: None,
+        lane_usage: &lane_usage,
+        lane_skips: &[],
+        lane_failures: &[],
+        finder_drops: &[],
+        lane_loop_stats: &lane_loop_stats,
+        truncated: &truncated,
+        suspect_decode_failures: 0,
+        secret: None,
+        review_token_ceiling: 0,
+        bucket_token_wall: 0,
+    });
+    assert_eq!(record.pooled_finder_tokens, 65);
+    assert_eq!(record.dominant_finder_lane.as_deref(), Some("security"));
+    let by_lane: Vec<(&str, u64)> = record
+        .finder_lane_loop_stats
+        .iter()
+        .map(|row| (row.lane.as_str(), row.finder_tokens))
+        .collect();
+    assert_eq!(
+        by_lane,
+        vec![("security", 50), ("correctness", 15)],
+        "each stats row carries its own lane's tokens"
     );
 }
