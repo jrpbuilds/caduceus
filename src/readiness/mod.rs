@@ -142,6 +142,11 @@ pub struct ReadinessReport {
     pub verdict: ReadinessVerdict,
     pub checks: Vec<CheckResult>,
     pub diagnostic_canary: Option<DiagnosticCanary>,
+    /// SQLite store size/integrity snapshot for `state_backend:
+    /// sqlite` installs; informational like the canary and never
+    /// part of the mandatory verdict.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sqlite_store: Option<crate::store::SqliteStoreReport>,
     #[serde(skip)]
     pub verified_image: Option<ImageAcquisition>,
 }
@@ -167,8 +172,19 @@ pub fn assemble_report(checks: Vec<CheckResult>) -> ReadinessReport {
         verdict,
         checks,
         diagnostic_canary: None,
+        sqlite_store: None,
         verified_image: None,
     }
+}
+
+/// Snapshot the SQLite store for doctor reporting when the
+/// configured backend is SQLite. Any failure to open the store
+/// omits the section rather than failing the doctor run.
+fn sqlite_store_report(cfg: &Config) -> Option<crate::store::SqliteStoreReport> {
+    if cfg.state_backend != "sqlite" {
+        return None;
+    }
+    crate::store::store_report(&cfg.state_dir).ok()
 }
 
 /// Test and production seams for host-derived paths.
@@ -197,11 +213,13 @@ pub async fn run_live(cfg: &Config) -> ReadinessReport {
 
 pub async fn run_live_with_options(cfg: &Config, options: &ProbeOptions) -> ReadinessReport {
     let Some(sandbox) = cfg.sandbox.as_ref() else {
-        return assemble_report(vec![CheckResult::fail(
+        let mut report = assemble_report(vec![CheckResult::fail(
             CheckId::Engine,
             "no sandbox configuration is present",
             "configure executor_mode: oci and a complete sandbox section, or keep trusted_host mode",
         )]);
+        report.sqlite_store = sqlite_store_report(cfg);
+        return report;
     };
 
     let mut checks = Vec::with_capacity(CheckId::ALL.len());
@@ -327,6 +345,7 @@ pub async fn run_live_with_options(cfg: &Config, options: &ProbeOptions) -> Read
     checks.sort_by_key(|check| check.id);
     let mut report = assemble_report(checks);
     report.verified_image = verified_image;
+    report.sqlite_store = sqlite_store_report(cfg);
     report
 }
 
@@ -774,6 +793,22 @@ pub fn render_human(report: &ReadinessReport) -> String {
             },
             canary.detail,
         ));
+    }
+    if let Some(store) = &report.sqlite_store {
+        if store.present {
+            output.push_str(&format!(
+                "  sqlite store: state.db {} bytes, wal {} bytes, freelist {} of {} pages, \
+                 auto_vacuum={}, quick_check={}\n",
+                store.db_bytes,
+                store.wal_bytes,
+                store.freelist_pages,
+                store.page_count,
+                store.auto_vacuum_mode,
+                if store.quick_check_ok { "ok" } else { "FAILED" },
+            ));
+        } else {
+            output.push_str("  sqlite store: not present\n");
+        }
     }
     output
 }

@@ -270,3 +270,71 @@ async fn live_probe_reports_missing_cgroup_controller() {
     assert_eq!(resources.status, CheckStatus::Fail);
     assert!(resources.detail.contains("pids"));
 }
+
+#[test]
+fn human_render_includes_sqlite_store_line() {
+    let mut report = assemble_report(checks(CheckStatus::Pass));
+    report.sqlite_store = Some(caduceus::store::SqliteStoreReport {
+        present: true,
+        db_bytes: 12345,
+        wal_bytes: 67,
+        freelist_pages: 8,
+        page_count: 42,
+        auto_vacuum_mode: "incremental".to_string(),
+        quick_check_ok: true,
+    });
+    let rendered = render_human(&report);
+    assert!(
+        rendered.contains("sqlite store: state.db 12345 bytes, wal 67 bytes"),
+        "got: {rendered}"
+    );
+    assert!(rendered.contains("freelist 8 of 42 pages"));
+    assert!(rendered.contains("auto_vacuum=incremental"));
+    assert!(rendered.contains("quick_check=ok"));
+
+    let value = serde_json::to_value(&report).expect("serialize report");
+    assert_eq!(value["sqlite_store"]["auto_vacuum_mode"], "incremental");
+    assert_eq!(value["sqlite_store"]["freelist_pages"], 8);
+}
+
+#[test]
+fn sqlite_store_field_absent_without_sqlite_backend() {
+    let report = assemble_report(checks(CheckStatus::Pass));
+    assert!(report.sqlite_store.is_none());
+    let value = serde_json::to_value(&report).expect("serialize report");
+    assert!(value.get("sqlite_store").is_none());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn live_probe_reports_sqlite_store_for_sqlite_backend() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut config = Config::test_defaults(dir.path());
+    std::fs::create_dir_all(&config.state_dir).expect("mkdir state dir");
+
+    // JSON backend: no store section.
+    let json_report = run_live_with_options(&config, &ProbeOptions::default()).await;
+    assert!(json_report.sqlite_store.is_none());
+
+    // Seed an INCREMENTAL store and switch the backend.
+    let db_path = config.state_dir.join(caduceus::store::DB_FILENAME);
+    {
+        let raw = rusqlite::Connection::open(&db_path).expect("open raw db");
+        raw.execute_batch("PRAGMA auto_vacuum=INCREMENTAL; PRAGMA journal_mode=WAL;")
+            .expect("set pragmas on empty file");
+    }
+    caduceus::store::open_in(&config.state_dir)
+        .expect("open store")
+        .execute_batch("CREATE TABLE doctor_probe (data TEXT NOT NULL);")
+        .expect("create probe table");
+    caduceus::store::checkpoint_wal(&config.state_dir).expect("checkpoint probe");
+    config.state_backend = "sqlite".to_string();
+
+    let report = run_live_with_options(&config, &ProbeOptions::default()).await;
+    let store = report.sqlite_store.as_ref().expect("sqlite store reported");
+    assert!(store.present);
+    assert_eq!(store.auto_vacuum_mode, "incremental");
+    assert!(store.db_bytes > 0);
+    assert!(store.quick_check_ok);
+    assert!(render_human(&report).contains("sqlite store:"));
+}
