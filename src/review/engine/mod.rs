@@ -277,7 +277,9 @@ pub async fn run_engine<C: ChatClient>(
     // Slice B (#739): leg weights resolved once per run; the
     // review ceiling and verifier carve convert to weighted
     // units at the effective finder factor (identity at the
-    // reporting stage — factor 1_000_000, face weights).
+    // reporting stage — factor 1_000_000, face weights). The
+    // USD lane cap converts too, so the effective-wall min
+    // never mixes face and weighted units.
     let leg_weights = usd::resolve_leg_weights(
         usd_rates,
         inputs.model.as_str(),
@@ -290,7 +292,13 @@ pub async fn run_engine<C: ChatClient>(
     let verifier_minimum_weighted =
         r#loop::convert_leg_weighted(r#loop::VERIFIER_MINIMUM_TOKENS, leg_factor_eff);
     let lane_usd_cap: Option<u64> = match (usd_ceiling_micro, finder_rates) {
-        (Some(ceiling), Some(rates)) => Some(usd::affordable_tokens(ceiling, rates, 0, 0).max(1)),
+        (Some(ceiling), Some(rates)) => Some(
+            r#loop::convert_leg_weighted(
+                usd::affordable_tokens(ceiling, rates, 0, 0),
+                leg_factor_eff,
+            )
+            .max(1),
+        ),
         _ => None,
     };
     // L4 S2 (CAD-118): shared finder pool, sized once per run

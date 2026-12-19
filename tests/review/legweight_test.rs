@@ -134,6 +134,37 @@ fn legweight_ladder_reconciled_partial_and_blind_rungs() {
     // Haiku-class write premium flows through rung 1:
     // write leg at 1250 milli instead of 1000 -> +250.
     assert_eq!(weighted_countable_tokens(&reconciled(), 100, 1250), 3_750);
+    // Prompt absent but every leg reported (gen-1 #750): the
+    // legs reconcile without a prompt total — 1000 uncached +
+    // 8000 read at 500 milli + 1000 write = 6_000_000 milli.
+    let prompt_absent = usage(
+        None,
+        Some(0),
+        None,
+        Some(1_000),
+        Some(8_000),
+        Some(1_000),
+        Some(0),
+        None,
+    );
+    assert_eq!(weighted_countable_tokens(&prompt_absent, 500, 1000), 6_000);
+    // Prompt absent, write unreported: rung 2 reconstructs the
+    // prompt from the reported legs (1000 + 8000) before
+    // subtracting the read: 1000*1000 + 8000*500 = 5_000_000.
+    let prompt_absent_partial = usage(
+        None,
+        Some(0),
+        None,
+        Some(1_000),
+        Some(8_000),
+        None,
+        Some(0),
+        None,
+    );
+    assert_eq!(
+        weighted_countable_tokens(&prompt_absent_partial, 500, 1000),
+        5_000
+    );
 }
 
 #[test]

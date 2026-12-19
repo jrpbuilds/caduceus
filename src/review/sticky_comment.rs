@@ -1117,7 +1117,8 @@ pub fn render_sticky_comment_v3(input: &RenderInputV3<'_>) -> String {
                     ""
                 };
                 let pool_label = if meta.leg_weight_stage.is_empty()
-                    || meta.leg_weight_stage == "reporting"
+                    || meta.leg_weight_stage
+                        == crate::review::engine::capture::LEG_WEIGHT_STAGE_REPORTING
                 {
                     "face"
                 } else {

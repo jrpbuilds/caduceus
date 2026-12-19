@@ -458,14 +458,15 @@ pub fn weighted_countable_tokens(usage: &TokenUsage, read_milli: u32, write_mill
         return countable_tokens(usage);
     };
     let write = usage.cache_write.unwrap_or(0);
-    let reconciled = usage.prompt_tokens.is_some_and(|prompt| {
-        usage
-            .input_uncached
-            .unwrap_or(0)
-            .saturating_add(read)
-            .saturating_add(write)
-            == prompt
-    });
+    let legs_sum = usage
+        .input_uncached
+        .unwrap_or(0)
+        .saturating_add(read)
+        .saturating_add(write);
+    let reconciled = match usage.prompt_tokens {
+        Some(prompt) => legs_sum == prompt,
+        None => usage.input_uncached.is_some() && usage.cache_write.is_some(),
+    };
     let milli: u128 = if reconciled {
         let uncached = usage.input_uncached.unwrap_or(0);
         uncached as u128 * 1000
@@ -473,10 +474,7 @@ pub fn weighted_countable_tokens(usage: &TokenUsage, read_milli: u32, write_mill
             + write as u128 * write_milli as u128
             + completions
     } else {
-        let unattributed = usage
-            .prompt_tokens
-            .unwrap_or_else(|| usage.input_uncached.unwrap_or(0).saturating_add(write))
-            .saturating_sub(read);
+        let unattributed = usage.prompt_tokens.unwrap_or(legs_sum).saturating_sub(read);
         unattributed as u128 * 1000 + read as u128 * read_milli as u128 + completions
     };
     u64::try_from((milli + 500) / 1000).unwrap_or(u64::MAX)
