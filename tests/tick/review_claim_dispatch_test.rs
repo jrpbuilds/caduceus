@@ -208,6 +208,103 @@ fn add_big_blob_commit(path: &Path, parent: &str, bytes: usize) -> String {
     commit
 }
 
+/// Tier-A static trigger line (private-key rule fires on any
+/// added line), mirroring the lanes_test WA-3 cells.
+const STATIC_TRIGGER_LINE: &str = "const KEY: &str = \"-----BEGIN RSA PRIVATE KEY-----\";\n";
+
+/// Add a child commit of `parent` whose tree carries one text
+/// file `name` with `content`, pointed at by `refs/heads/feature`.
+/// Returns the new OID.
+fn add_text_file_commit(path: &Path, parent: &str, name: &str, content: &str) -> String {
+    let run = |cmd: &mut Command| {
+        let output = cmd.output().expect("spawn command");
+        assert!(
+            output.status.success(),
+            "command failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    };
+    let blob = {
+        use std::io::Write as _;
+        let mut child = Command::new("git")
+            .current_dir(path)
+            .args(["hash-object", "-w", "-t", "blob", "--stdin"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .expect("hash-object spawn");
+        child
+            .stdin
+            .as_mut()
+            .expect("hash-object stdin")
+            .write_all(content.as_bytes())
+            .expect("hash-object write");
+        let output = child.wait_with_output().expect("hash-object output");
+        assert!(
+            output.status.success(),
+            "hash-object failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8_lossy(&output.stdout).trim().to_string()
+    };
+    let tree_input = format!("100644 blob {blob}\t{name}\n");
+    let tree = {
+        use std::io::Write as _;
+        let mut child = Command::new("git")
+            .current_dir(path)
+            .arg("mktree")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .expect("mktree spawn");
+        child
+            .stdin
+            .as_mut()
+            .expect("mktree stdin")
+            .write_all(tree_input.as_bytes())
+            .expect("mktree write");
+        let output = child.wait_with_output().expect("mktree output");
+        assert!(
+            output.status.success(),
+            "mktree failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8_lossy(&output.stdout).trim().to_string()
+    };
+    let commit = {
+        let output = Command::new("git")
+            .current_dir(path)
+            .args(["commit-tree", &tree, "-p", parent, "-m", "text file commit"])
+            .env("GIT_AUTHOR_NAME", "t")
+            .env("GIT_AUTHOR_EMAIL", "t@example.com")
+            .env("GIT_COMMITTER_NAME", "t")
+            .env("GIT_COMMITTER_EMAIL", "t@example.com")
+            .output()
+            .expect("commit-tree text");
+        assert!(
+            output.status.success(),
+            "commit-tree text failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8_lossy(&output.stdout).trim().to_string()
+    };
+    run(Command::new("git")
+        .current_dir(path)
+        .args(["update-ref", "refs/heads/feature", &commit]));
+    commit
+}
+
+/// Remote whose feature diff adds a tier-A trigger line, so a
+/// review mints a static finding even when every finder lane
+/// fails (L4 S5 static-only guard pin).
+fn fresh_remote_static_trigger(label: &str) -> (PathBuf, String, String) {
+    let root = tempdir(label);
+    let remote_dir = root.join("remote.git");
+    let (base_sha, _mid, tip_sha) = init_bare_remote_with_feature(&remote_dir);
+    let head_sha = add_text_file_commit(&remote_dir, &tip_sha, "main.rs", STATIC_TRIGGER_LINE);
+    (remote_dir, base_sha, head_sha)
+}
+
 // ---------------------------------------------------------------------------
 // Mock executor (closure-driven, `Services::for_tests` seam)
 // ---------------------------------------------------------------------------
@@ -2021,6 +2118,47 @@ async fn llm_circuit_infra_failure_counts_and_opens_at_threshold() {
     assert_eq!(row.state, CircuitState::Open, "third failure opens");
     assert_eq!(row.consecutive_failures, 3);
     assert!(row.opened_at.is_some());
+}
+
+/// L4 S5 guard pin: a static-only zero-Ok publish (every lane
+/// fails infra, but the tier-A static finding is present)
+/// keeps the pre-S5 success route — success recorded (streak
+/// reset) and phase Done — instead of zero-Ok failure routing.
+#[tokio::test]
+#[serial_test::serial]
+async fn llm_circuit_static_only_zero_ok_keeps_success_route() {
+    let (remote_dir, base_sha, head_sha) =
+        fresh_remote_static_trigger("claim-llmcircuit-static-git");
+    let mut fixture = claim_fixture(
+        "claim-llmcircuit-static",
+        remote_dir,
+        base_sha,
+        head_sha.clone(),
+        pr_row_open(&head_sha),
+    )
+    .await;
+    in_process_llm(&mut fixture);
+    mount_llm_status(&fixture.server, 503).await;
+    let (store, origin) = llm_circuit_parts(&fixture);
+    seed_llm_failures(&store, &origin, 2);
+
+    let mut guard = fixture.new_guard();
+    let outcome =
+        run_claim_with_llm_binding(&fixture, &mut guard, llm_binding(&store, &origin, false))
+            .await
+            .expect("claim routes, not Err");
+    assert_eq!(
+        outcome,
+        TickOutcome::Processed,
+        "static-only publish succeeds"
+    );
+    let entry = queue_entry(&fixture.store);
+    assert_eq!(entry.phase, ReviewPhase::Done, "static-only keeps Done");
+    assert_eq!(entry.attempts, 0, "no retry burn");
+
+    let row = llm_row(&store, &origin);
+    assert_eq!(row.consecutive_failures, 0, "success resets the streak");
+    assert_eq!(row.state, CircuitState::Closed);
 }
 
 /// Slice 2 non-recording pin (Terminal): a deterministic 400
