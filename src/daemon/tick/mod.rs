@@ -259,7 +259,8 @@ pub const MAX_CONSECUTIVE_TICK_ERRORS: u32 = 30;
 /// long-lived process immediately instead of
 /// warn-and-continue: Terminal class (refuse-to-operate)
 /// and deterministic local failures (`StateCorrupt`,
-/// `StoreVersionUnsupported`, `Config`) — retry cannot
+/// `StoreVersionUnsupported`, `Config`,
+/// `ConfigMissingSection`) — retry cannot
 /// fix these, so surface them. Everything else
 /// (transient Infrastructure — GitHub secondary rate
 /// limits surface here as `GitHubApi` 403 — Worker,
