@@ -229,7 +229,7 @@ impl RepoTools {
         vec![
             ToolDef {
                 name: "read_file".to_string(),
-                description: "Read a text file at the PR head commit. Output is line-numbered (line|content) and capped at 64 KiB and 400 lines."
+                description: "Read a text file at PR head. Line-numbered output (line|content), capped at 64 KiB / 400 lines."
                     .to_string(),
                 parameters: json!({
                     "type": "object",
@@ -242,19 +242,19 @@ impl RepoTools {
             },
             ToolDef {
                 name: "list_files".to_string(),
-                description: "List repo-relative file paths at the PR head commit, optionally under a prefix."
+                description: "List repo-relative file paths at PR head, optionally under a prefix."
                     .to_string(),
                 parameters: json!({
                     "type": "object",
                     "properties": {
-                        "prefix": {"type": "string", "description": "Optional directory prefix, e.g. src/"}
+                        "prefix": {"type": "string", "description": "Optional prefix, e.g. src/"}
                     },
                     "additionalProperties": false
                 }),
             },
             ToolDef {
                 name: "search".to_string(),
-                description: "Fixed-string search over file contents at the PR head commit. Returns path:line:text hits, capped at 100."
+                description: "Fixed-string search over file contents at PR head. Returns path:line:text hits, capped at 100."
                     .to_string(),
                 parameters: json!({
                     "type": "object",
@@ -267,7 +267,7 @@ impl RepoTools {
             },
             ToolDef {
                 name: "file_diff".to_string(),
-                description: "Unified diff for one file between the merge base and the PR head."
+                description: "Unified diff for one file, merge base to PR head."
                     .to_string(),
                 parameters: json!({
                     "type": "object",
