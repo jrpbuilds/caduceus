@@ -36,8 +36,45 @@ fn scrub_git_config_env(cmd: &mut Command) {
         .env_remove("GIT_CONFIG_VALUE_1");
 }
 
+/// Snapshot process env for `names` so a pin can restore
+/// exactly what it found (values and absence alike). The
+/// pins are `#[serial]` (repo convention for
+/// process-global env mutation) and restore on exit, so
+/// they are also correct under plain parallel `cargo
+/// test`, not only under nextest process isolation.
+fn snapshot_env(names: &[&'static str]) -> Vec<(&'static str, Option<std::ffi::OsString>)> {
+    names
+        .iter()
+        .map(|name| (*name, std::env::var_os(name)))
+        .collect()
+}
+
+fn restore_env(saved: &[(&'static str, Option<std::ffi::OsString>)]) {
+    for (name, value) in saved {
+        match value {
+            Some(value) => std::env::set_var(name, value),
+            None => std::env::remove_var(name),
+        }
+    }
+}
+
+const AMBIENT_ENV: &[&str] = &[
+    "HOME",
+    "XDG_CONFIG_HOME",
+    "GIT_CONFIG_GLOBAL",
+    "GIT_CONFIG_SYSTEM",
+    "GIT_CONFIG_NOSYSTEM",
+    "GIT_CONFIG_COUNT",
+    "GIT_CONFIG_KEY_0",
+    "GIT_CONFIG_KEY_1",
+    "GIT_CONFIG_VALUE_0",
+    "GIT_CONFIG_VALUE_1",
+];
+
 #[tokio::test]
+#[serial_test::serial]
 async fn ambient_global_config_does_not_reach_daemon_git() {
+    let saved_env = snapshot_env(AMBIENT_ENV);
     let root = tempdir("runner-global-config");
     let home = root.join("home");
     let xdg = root.join("xdg");
@@ -125,6 +162,7 @@ async fn ambient_global_config_does_not_reach_daemon_git() {
         .await
         .expect("runner config --list completes");
     let list = String::from_utf8_lossy(&list.stdout);
+    restore_env(&saved_env);
     assert!(
         !list.contains("hostile-home"),
         "~/.gitconfig canary visible to daemon git:\n{list}"
@@ -143,7 +181,9 @@ async fn ambient_global_config_does_not_reach_daemon_git() {
 /// implicit default read of `~/.gitconfig` is
 /// neutralised.
 #[tokio::test]
+#[serial_test::serial]
 async fn explicit_global_config_env_is_respected() {
+    let saved_env = snapshot_env(&["GIT_CONFIG_GLOBAL", "GIT_CONFIG_NOSYSTEM"]);
     let root = tempdir("runner-global-explicit");
     let fixture = root.join("fixture-gitconfig");
     let fixture_helper = "!/bin/sh fixture-helper";
@@ -186,6 +226,7 @@ async fn explicit_global_config_env_is_respected() {
         .run_args_raw_capped("test-explicit-global-list", ["config", "--list"], 4096)
         .await
         .expect("runner config --list completes");
+    restore_env(&saved_env);
     assert!(
         String::from_utf8_lossy(&list.stdout).contains("explicit-fixture"),
         "explicit fixture canary must be visible to daemon git"
