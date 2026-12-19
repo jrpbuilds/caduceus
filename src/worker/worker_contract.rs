@@ -774,7 +774,7 @@ fn validate_artifacts(artifacts: &BTreeMap<String, serde_json::Value>) -> Caduce
 /// Open *path* with `O_NOFOLLOW`, verify the resolved descriptor is
 /// a regular file, then read at most *cap* bytes. Returns a clean
 /// `CaduceusError::Config` for the read-side failures.
-fn read_capped_file(path: &Path, cap: u64) -> CaduceusResult<Vec<u8>> {
+pub(crate) fn read_capped_file(path: &Path, cap: u64) -> CaduceusResult<Vec<u8>> {
     let file = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW)

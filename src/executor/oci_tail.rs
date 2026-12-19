@@ -1,0 +1,1044 @@
+//! Host-side OCI binary tail (slice 3/5, #712): the
+//! permanent `engine: oci` host path for the first-class
+//! binary worker. The host serializes the prep input
+//! envelope into the run's `/output` mount before dispatch
+//! and, after the container exits, intakes the result
+//! envelope as **untrusted input**.
+//!
+//! Intake invariants (security review C2, enumerated):
+//! - the result file is size-capped *before* parse
+//!   ([`MAX_ENVELOPE_FILE_BYTES`], read via the shared
+//!   `O_NOFOLLOW` capped reader) — an oversize envelope is
+//!   never a host OOM;
+//! - strict JSON: duplicate object keys reject (never
+//!   last-wins into persist), deep nesting errors at the
+//!   serde recursion limit, trailing garbage rejects;
+//! - run binding: the envelope's `run_id` + `head_sha`
+//!   must equal the dispatched run before anything
+//!   persists — a delayed write from run A is never
+//!   cross-attached to run B;
+//! - the inner result must be schema v3 and pass the
+//!   shipped v3 validator (same-binary tail; v1/v2
+//!   migration would bless a downgrade);
+//! - capture coherence: echo fields, finding accounting,
+//!   usage alignment, pooled-spend recomputation, and
+//!   field/cardinality bounds are enforced on the
+//!   *deserialized* rows — the envelope path bypasses the
+//!   in-process bounded constructors;
+//! - capture text fields are re-scrubbed with the host
+//!   secret before persist (the container runs with
+//!   `secret: None` under the C1 omit-and-disclose ruling,
+//!   so producer-side scrubs must be re-applied host-side
+//!   to restore `in_process` parity);
+//! - a missing/partial/hostile envelope is a typed
+//!   execution failure — never an empty-findings publish.
+//!
+//! Usage/token counts in the capture are container-
+//! reported and therefore forgeable. Provenance is handled
+//! by cross-check rather than labelling: lane splits must
+//! concatenate to the whole-run usage, lane stats must
+//! align 1:1, and the pooled finder spend must recompute
+//! from the lane splits — calibration consumers must
+//! still treat the figures as container-reported, never
+//! as ground truth.
+
+use std::collections::{BTreeMap, HashSet};
+use std::path::{Path, PathBuf};
+
+use serde::Deserialize;
+
+use crate::executor::sandbox_spec::WORKER_LLM_API_KEY_ENV;
+use crate::infra::config::Config;
+use crate::infra::error::{CaduceusError, CaduceusResult};
+use crate::infra::install::atomic_write_0600;
+use crate::review::engine::capture::{
+    CapturePersist, CaptureRecord, CaptureRow, CAPTURE_DIR_NAME, CAPTURE_SCHEMA_VERSION,
+};
+use crate::review::engine::r#loop::{countable_tokens, LoopBudgets};
+use crate::review::engine::synth::scrub_blob_field_capped;
+pub use crate::review::engine::worker_run::{
+    WorkerBudgetsWire, WorkerInputEnvelope, WorkerOutputEnvelope, WorkerVoiceWire,
+};
+use crate::review::{
+    validate_review_result_v3, LaneFailureRecord, ReviewResultV3, TokenUsage,
+    REVIEW_SCHEMA_VERSION_V3,
+};
+
+/// Output-envelope schema version. The producer (`worker-
+/// run`, #711) stamps the inner result's v3 version onto
+/// the outer envelope; the host tail accepts exactly that
+/// version and rejects anything else as unsupported.
+pub const ENVELOPE_SCHEMA_VERSION: u32 = REVIEW_SCHEMA_VERSION_V3;
+
+/// Result-envelope byte cap, enforced before parse
+/// (precedent: the worker-result reader's bounded read).
+/// The envelope carries a full result plus a full capture
+/// record, so the cap sits above the 4 MiB result-only
+/// cap; a legit envelope is far smaller.
+pub const MAX_ENVELOPE_FILE_BYTES: u64 = 10 << 20;
+
+/// Input-envelope file name inside the run output mount.
+pub const PREP_INPUT_FILE_NAME: &str = "prep-input.json";
+
+/// Container-side mirror mount path for the binary mode
+/// (`CADUCEUS_REPO_PATH`).
+pub const CONTAINER_MIRROR_PATH: &str = "/mirror";
+
+// Capture cardinality caps (C2): the byte cap alone does
+// not bound row counts — a tiny-row bomb under the byte
+// cap must still reject. Values sit well above producer
+// maxima (dedupe keeps ≤100 clusters; lanes are a closed
+// small set) so only hostile documents trip them.
+pub const MAX_ENVELOPE_CLUSTERS: usize = 1024;
+pub const MAX_ENVELOPE_DROPPED_ROWS: usize = 8192;
+pub const MAX_ENVELOPE_FINDER_DROPS: usize = 8192;
+pub const MAX_ENVELOPE_LANE_ROWS: usize = 256;
+pub const MAX_ENVELOPE_RESPONSES_PER_LANE: usize = 100_000;
+pub const MAX_ENVELOPE_TRUNCATED_COUNT: u32 = 1_000_000;
+pub const MAX_ENVELOPE_SUSPECT_DECODE_FAILURES: u32 = 1_000_000;
+
+/// The binary-worker stanza signal: the OCI executor is
+/// selected, the operator declared `sandbox.model` (the
+/// slice-1 declarative stanza field, #710 — the primary
+/// signal), and the dedicated worker key is routed via
+/// same-name `sandbox.pass_env` (the key leg: without it
+/// `worker-run` cannot call the gateway). The harness
+/// stanza declares neither a sandbox model nor the worker
+/// key (it passes the LiteLLM hop key under its own name),
+/// so the harness tail stays byte-identical.
+pub fn binary_worker_mode(cfg: &Config) -> bool {
+    cfg.executor_mode == crate::executor::ExecutorKind::Oci
+        && cfg.sandbox().model.is_some()
+        && cfg
+            .sandbox()
+            .pass_env
+            .iter()
+            .any(|name| name == WORKER_LLM_API_KEY_ENV)
+}
+
+/// Daemon-owned per-run output directory
+/// (`<state_dir>/oci-runs/<run_id>/output`): the host tail
+/// writes the prep input envelope here before dispatch;
+/// the pre-flight probe preserves pre-existing contents
+/// (`create_dir_all`), and the executor returns this same
+/// directory's `worker-result.json` as the result path.
+pub fn oci_run_output_dir(state_dir: &Path, run_id: &str) -> PathBuf {
+    state_dir.join("oci-runs").join(run_id).join("output")
+}
+
+impl WorkerBudgetsWire {
+    /// Wire form of the host-resolved engine budgets. The
+    /// deadline span is measured from now so the worker's
+    /// relaunch-anchored `Instant` approximates the host
+    /// deadline (container-start offset is the disclosed
+    /// F-d parity delta).
+    pub fn from_loop_budgets(budgets: &LoopBudgets) -> Self {
+        let deadline_secs = budgets.deadline.map(|deadline| {
+            deadline
+                .saturating_duration_since(std::time::Instant::now())
+                .as_secs()
+        });
+        Self {
+            max_rounds: budgets.max_rounds as u64,
+            max_calls: budgets.max_calls as u64,
+            max_tool_bytes: budgets.max_tool_bytes as u64,
+            max_tokens: budgets.max_tokens,
+            diet_retain_keys: budgets.diet_retain_keys as u64,
+            deadline_secs,
+        }
+    }
+}
+
+/// Serialize and persist the prep input envelope into the
+/// run output mount, symlink-safely: the directory itself
+/// must not be a symlink, and the file is written via the
+/// shared `atomic_write_0600` primitive (`create_new`
+/// temp + rename at 0600), so a planted symlink at the
+/// target name is replaced rather than followed — never a
+/// host file-write primitive from container-writable
+/// space. The directory is daemon-owned 0700 until the
+/// container starts; the write happens before dispatch.
+pub fn write_prep_input_envelope(
+    output_dir: &Path,
+    envelope: &WorkerInputEnvelope,
+) -> CaduceusResult<PathBuf> {
+    let metadata = std::fs::symlink_metadata(output_dir).map_err(|err| CaduceusError::Worker {
+        context: "prep-input",
+        stderr: format!(
+            "cannot stat output dir {} for prep-input envelope: {err}",
+            output_dir.display()
+        ),
+    })?;
+    if metadata.file_type().is_symlink() || !metadata.is_dir() {
+        return Err(CaduceusError::Worker {
+            context: "prep-input",
+            stderr: format!(
+                "output dir {} is not a real directory; refusing prep-input write",
+                output_dir.display()
+            ),
+        });
+    }
+    let canonical_dir = std::fs::canonicalize(output_dir).map_err(|err| CaduceusError::Worker {
+        context: "prep-input",
+        stderr: format!(
+            "cannot resolve output dir {} for prep-input envelope: {err}",
+            output_dir.display()
+        ),
+    })?;
+    let body = serde_json::to_vec(envelope).map_err(|err| CaduceusError::Worker {
+        context: "prep-input",
+        stderr: format!("serialize prep-input envelope: {err}"),
+    })?;
+    let target = canonical_dir.join(PREP_INPUT_FILE_NAME);
+    atomic_write_0600(&target, &body).map_err(|err| CaduceusError::Worker {
+        context: "prep-input",
+        stderr: format!("write {}: {err}", target.display()),
+    })?;
+    Ok(target)
+}
+
+/// The dispatched-run expectation every envelope is bound
+/// to, plus the host egress secret re-applied to capture
+/// text fields at intake.
+#[derive(Clone, Copy, Debug)]
+pub struct EnvelopeExpectation<'a> {
+    pub run_id: &'a str,
+    pub head_sha: &'a str,
+    pub secret: Option<&'a str>,
+}
+
+/// A validated envelope, safe to persist/publish: the
+/// capture has passed coherence checks and host re-scrub.
+#[derive(Clone, Debug)]
+pub struct ValidatedEnvelope {
+    pub result: ReviewResultV3,
+    pub capture: CaptureRecord,
+}
+
+fn envelope_worker_error(context: &'static str, stderr: String) -> CaduceusError {
+    CaduceusError::Worker { context, stderr }
+}
+
+/// Strict JSON value: like `serde_json::Value` but the map
+/// visitor rejects duplicate keys instead of last-wins, so
+/// a hostile second `"result"` can never replace the value
+/// that was validated.
+enum StrictValue {
+    Null,
+    Bool(bool),
+    Number(serde_json::Number),
+    Text(String),
+    Array(Vec<StrictValue>),
+    Object(Vec<(String, StrictValue)>),
+}
+
+impl StrictValue {
+    fn into_json_value(self) -> serde_json::Value {
+        match self {
+            StrictValue::Null => serde_json::Value::Null,
+            StrictValue::Bool(value) => serde_json::Value::Bool(value),
+            StrictValue::Number(value) => serde_json::Value::Number(value),
+            StrictValue::Text(value) => serde_json::Value::String(value),
+            StrictValue::Array(values) => {
+                serde_json::Value::Array(values.into_iter().map(Self::into_json_value).collect())
+            }
+            StrictValue::Object(entries) => serde_json::Value::Object(
+                entries
+                    .into_iter()
+                    .map(|(key, value)| (key, value.into_json_value()))
+                    .collect(),
+            ),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for StrictValue {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct Visitor;
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = StrictValue;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("any JSON value with unique object keys")
+            }
+
+            fn visit_bool<E: serde::de::Error>(self, value: bool) -> Result<Self::Value, E> {
+                Ok(StrictValue::Bool(value))
+            }
+
+            fn visit_i64<E: serde::de::Error>(self, value: i64) -> Result<Self::Value, E> {
+                Ok(StrictValue::Number(value.into()))
+            }
+
+            fn visit_u64<E: serde::de::Error>(self, value: u64) -> Result<Self::Value, E> {
+                Ok(StrictValue::Number(value.into()))
+            }
+
+            fn visit_f64<E: serde::de::Error>(self, value: f64) -> Result<Self::Value, E> {
+                let number = serde_json::Number::from_f64(value)
+                    .ok_or_else(|| E::custom("non-finite JSON number"))?;
+                Ok(StrictValue::Number(number))
+            }
+
+            fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<Self::Value, E> {
+                Ok(StrictValue::Text(value.to_string()))
+            }
+
+            fn visit_string<E: serde::de::Error>(self, value: String) -> Result<Self::Value, E> {
+                Ok(StrictValue::Text(value))
+            }
+
+            fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                Ok(StrictValue::Null)
+            }
+
+            fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                Ok(StrictValue::Null)
+            }
+
+            fn visit_some<D2>(self, deserializer: D2) -> Result<Self::Value, D2::Error>
+            where
+                D2: serde::Deserializer<'de>,
+            {
+                Deserialize::deserialize(deserializer)
+            }
+
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut values = Vec::new();
+                while let Some(value) = seq.next_element()? {
+                    values.push(value);
+                }
+                Ok(StrictValue::Array(values))
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut entries: Vec<(String, StrictValue)> = Vec::new();
+                let mut seen: HashSet<String> = HashSet::new();
+                while let Some((key, value)) = map.next_entry::<String, StrictValue>()? {
+                    if !seen.insert(key.clone()) {
+                        return Err(serde::de::Error::custom(format!(
+                            "duplicate JSON object key {key:?}"
+                        )));
+                    }
+                    entries.push((key, value));
+                }
+                Ok(StrictValue::Object(entries))
+            }
+        }
+        deserializer.deserialize_any(Visitor)
+    }
+}
+
+/// Intake the worker result envelope at *path* as
+/// untrusted input and validate it against the dispatched
+/// run. Every rejection is a typed execution failure
+/// (`Worker` context, or `ReviewSchemaVersion` for a
+/// version mismatch) — callers route it through the
+/// retry budget exactly like a harness result failure,
+/// and nothing persists on any rejection path.
+pub fn parse_worker_output_envelope_file(
+    path: &Path,
+    expectation: &EnvelopeExpectation<'_>,
+) -> CaduceusResult<ValidatedEnvelope> {
+    // Size cap before parse, `O_NOFOLLOW` regular-file
+    // read: a symlink, directory, FIFO, or oversize file
+    // in the container-writable `/output` rejects here,
+    // before allocation or parse.
+    let bytes = crate::worker::worker_contract::read_capped_file(path, MAX_ENVELOPE_FILE_BYTES)
+        .map_err(|err| envelope_worker_error("read", format!("{}: {err}", path.display())))?;
+    let text = std::str::from_utf8(&bytes).map_err(|_| {
+        envelope_worker_error(
+            "parse",
+            format!("{}: envelope is not valid UTF-8", path.display()),
+        )
+    })?;
+    let strict: StrictValue = serde_json::from_slice(text.as_bytes()).map_err(|err| {
+        envelope_worker_error(
+            "parse",
+            format!("{}: malformed envelope JSON: {err}", path.display()),
+        )
+    })?;
+    let value = strict.into_json_value();
+
+    // Envelope version gate precedes all other work: a
+    // future version is unsupported, never best-effort
+    // parsed (typed, mirroring the result-schema path).
+    match value
+        .get("schema_version")
+        .and_then(serde_json::Value::as_u64)
+    {
+        Some(version) if version == u64::from(ENVELOPE_SCHEMA_VERSION) => {}
+        Some(version) => {
+            return Err(CaduceusError::ReviewSchemaVersion {
+                found: version.min(u64::from(u32::MAX)) as u32,
+                supported: ENVELOPE_SCHEMA_VERSION,
+            });
+        }
+        None => {
+            return Err(envelope_worker_error(
+                "validate",
+                format!(
+                    "{}: envelope schema_version missing or not an integer",
+                    path.display()
+                ),
+            ));
+        }
+    }
+
+    let envelope: WorkerOutputEnvelope = serde_json::from_value(value).map_err(|err| {
+        envelope_worker_error(
+            "validate",
+            format!("{}: envelope shape: {err}", path.display()),
+        )
+    })?;
+
+    // Slice-3 F5 intake decision: the producer's capture
+    // rides as a `Value` passthrough; the host tail parses
+    // it into the typed record here so every row is
+    // coherence-checked before persist. A capture that
+    // does not deserialize is a shape rejection, exactly
+    // like a malformed envelope field.
+    let mut capture: CaptureRecord = serde_json::from_value(envelope.capture).map_err(|err| {
+        envelope_worker_error(
+            "validate",
+            format!("{}: envelope capture shape: {err}", path.display()),
+        )
+    })?;
+
+    // Run binding: both identities must equal the
+    // dispatched run before persist/finalize.
+    if envelope.run_id != expectation.run_id {
+        return Err(envelope_worker_error(
+            "validate",
+            format!(
+                "{}: envelope run_id {:?} does not match dispatched run {:?}; refusing cross-run attach",
+                path.display(),
+                envelope.run_id,
+                expectation.run_id
+            ),
+        ));
+    }
+    if envelope.head_sha != expectation.head_sha {
+        return Err(envelope_worker_error(
+            "validate",
+            format!(
+                "{}: envelope head_sha {:?} does not match dispatched head {:?}; refusing cross-run attach",
+                path.display(),
+                envelope.head_sha,
+                expectation.head_sha
+            ),
+        ));
+    }
+
+    // Inner result: v3 only on the binary tail (the
+    // producer is this same binary), then the shipped v3
+    // validator — presence, verdict consistency, caps,
+    // path/line semantics, usage arithmetic.
+    if envelope.result.schema_version != REVIEW_SCHEMA_VERSION_V3 {
+        return Err(CaduceusError::ReviewSchemaVersion {
+            found: envelope.result.schema_version,
+            supported: REVIEW_SCHEMA_VERSION_V3,
+        });
+    }
+    validate_review_result_v3(&envelope.result).map_err(|err| {
+        envelope_worker_error(
+            "validate",
+            format!("{}: inner result: {err}", path.display()),
+        )
+    })?;
+
+    validate_capture_coherence(&envelope.result, &capture, expectation.secret)
+        .map_err(|err| envelope_worker_error("validate", format!("{}: {err}", path.display())))?;
+
+    scrub_capture_host_side(&mut capture, expectation.secret);
+    Ok(ValidatedEnvelope {
+        result: envelope.result,
+        capture,
+    })
+}
+
+/// Re-apply the producer-side scrubs host-side (the
+/// container ran with `secret: None`): evidence snippets,
+/// verifier rationales, finder-drop labels, and lane-
+/// failure messages. Idempotent for already-clean values
+/// (the lane-failure copy was coherence-checked against
+/// the same transform).
+fn scrub_capture_host_side(capture: &mut CaptureRecord, secret: Option<&str>) {
+    for cluster in capture.clusters.iter_mut() {
+        scrub_row_host_side(&mut cluster.representative, secret);
+    }
+    for row in capture.dropped.iter_mut() {
+        scrub_row_host_side(row, secret);
+    }
+    for drop in capture.finder_drops.iter_mut() {
+        drop.label = scrub_blob_field_capped(&drop.label, secret, 80);
+    }
+    for failure in capture.lane_failures.iter_mut() {
+        failure.message = scrub_blob_field_capped(&failure.message, secret, 80);
+    }
+}
+
+fn scrub_row_host_side(row: &mut CaptureRow, secret: Option<&str>) {
+    for evidence in row.evidence.iter_mut() {
+        evidence.snippet = scrub_blob_field_capped(
+            &evidence.snippet,
+            secret,
+            crate::review::MAX_EVIDENCE_SNIPPET_BYTES,
+        );
+    }
+    if let Some(verifier) = row.verifier.as_mut() {
+        verifier.rationale = scrub_blob_field_capped(
+            &verifier.rationale,
+            secret,
+            crate::review::MAX_RATIONALE_BYTES,
+        );
+    }
+}
+
+/// Persist a validated capture through the fail-soft
+/// store, with one guard the in-process path does not
+/// need: a pre-existing capture file for the same
+/// capture `run_id` with *different* bytes is never
+/// silently overwritten (a replay of the identical
+/// envelope is byte-identical and passes through the
+/// store's atomic rewrite harmlessly).
+pub fn persist_envelope_capture(
+    state_dir: &Path,
+    capture: &CaptureRecord,
+    review_run_id: &str,
+) -> CapturePersist {
+    let dir = state_dir.join(CAPTURE_DIR_NAME);
+    let target = dir.join(format!("run-{}.json", capture.run_id));
+    if let Ok(existing) = std::fs::read(&target) {
+        let mut stamped = capture.clone();
+        stamped.review_run_id = review_run_id.to_string();
+        if let Ok(candidate) = serde_json::to_vec(&stamped) {
+            if existing != candidate {
+                return CapturePersist::Skipped("capture_run_id_collision");
+            }
+        }
+    }
+    crate::review::engine::capture::persist_capture(state_dir, capture, review_run_id)
+}
+
+fn coherence_err(message: String) -> CaduceusError {
+    CaduceusError::Config(format!("capture coherence: {message}"))
+}
+
+fn bound_len(field: &str, value: &str, max: usize) -> CaduceusResult<()> {
+    if value.len() > max {
+        return Err(coherence_err(format!(
+            "{field} exceeds limit of {max} bytes (got {})",
+            value.len()
+        )));
+    }
+    Ok(())
+}
+
+fn required_bound_len(field: &str, value: &str, max: usize) -> CaduceusResult<()> {
+    if value.is_empty() {
+        return Err(coherence_err(format!("{field} must not be empty")));
+    }
+    bound_len(field, value, max)
+}
+
+fn confidence_bound(field: &str, value: u8) -> CaduceusResult<()> {
+    if value > 100 {
+        return Err(coherence_err(format!(
+            "{field} confidence {value} exceeds 100"
+        )));
+    }
+    Ok(())
+}
+
+fn path_bound(field: &str, path: &str) -> CaduceusResult<()> {
+    bound_len(field, path, crate::review::MAX_FINDING_PATH_BYTES)?;
+    if let Some(reason) = crate::review::path_rejection_reason(path) {
+        return Err(coherence_err(format!("{field} path rejected: {reason}")));
+    }
+    Ok(())
+}
+
+fn row_bounds(row: &CaptureRow, scope: &str) -> CaduceusResult<()> {
+    required_bound_len(
+        &format!("{scope}.finding_id"),
+        &row.finding_id,
+        crate::review::MAX_FINDING_ID_BYTES,
+    )?;
+    required_bound_len(
+        &format!("{scope}.source_finder"),
+        &row.source_finder,
+        crate::review::MAX_SOURCE_FINDER_BYTES,
+    )?;
+    required_bound_len(&format!("{scope}.category"), &row.category, 64)?;
+    required_bound_len(
+        &format!("{scope}.title"),
+        &row.title,
+        crate::review::MAX_FINDING_TITLE_BYTES,
+    )?;
+    if let Some(path) = &row.path {
+        path_bound(&format!("{scope}.path"), path)?;
+    }
+    if let Some(symbol) = &row.symbol {
+        bound_len(
+            &format!("{scope}.symbol"),
+            symbol,
+            crate::review::MAX_SYMBOL_BYTES,
+        )?;
+    }
+    match (row.line, row.line_end) {
+        (Some(0), _) | (_, Some(0)) => {
+            return Err(coherence_err(format!("{scope}.line must be 1-based")));
+        }
+        (Some(line), Some(line_end)) if line_end < line => {
+            return Err(coherence_err(format!(
+                "{scope}.line_end {line_end} precedes line {line}"
+            )));
+        }
+        (None, Some(_)) => {
+            return Err(coherence_err(format!("{scope}.line_end requires line")));
+        }
+        _ => {}
+    }
+    confidence_bound(&format!("{scope}.finder_confidence"), row.finder_confidence)?;
+    if let Some(value) = row.persisted_confidence {
+        confidence_bound(&format!("{scope}.persisted_confidence"), value)?;
+    }
+    if let Some(value) = row.final_confidence {
+        confidence_bound(&format!("{scope}.final_confidence"), value)?;
+    }
+    if row.evidence.len() > crate::review::MAX_EVIDENCE_ITEMS {
+        return Err(coherence_err(format!(
+            "{scope}.evidence exceeds limit of {} items (got {})",
+            crate::review::MAX_EVIDENCE_ITEMS,
+            row.evidence.len()
+        )));
+    }
+    for (index, evidence) in row.evidence.iter().enumerate() {
+        let scope = format!("{scope}.evidence[{index}]");
+        path_bound(&scope, &evidence.path)?;
+        if evidence.line_start == 0 || evidence.line_end < evidence.line_start {
+            return Err(coherence_err(format!(
+                "{scope} span is invalid ({}..={})",
+                evidence.line_start, evidence.line_end
+            )));
+        }
+        bound_len(
+            &format!("{scope}.snippet"),
+            &evidence.snippet,
+            crate::review::MAX_EVIDENCE_SNIPPET_BYTES,
+        )?;
+    }
+    if row.union_n > crate::review::MAX_EVIDENCE_ITEMS {
+        return Err(coherence_err(format!(
+            "{scope}.union_n {} exceeds the evidence cap",
+            row.union_n
+        )));
+    }
+    if row.gate_action != "persist" && row.gate_action != "drop" {
+        return Err(coherence_err(format!(
+            "{scope}.gate_action {:?} is not persist|drop",
+            row.gate_action
+        )));
+    }
+    required_bound_len(&format!("{scope}.gate_reason"), &row.gate_reason, 64)?;
+    if let Some(reason) = &row.gate_secondary_reason {
+        bound_len(&format!("{scope}.gate_secondary_reason"), reason, 64)?;
+    }
+    if let Some(error) = &row.verifier_error {
+        bound_len(&format!("{scope}.verifier_error"), error, 64)?;
+    }
+    if let Some(effort) = &row.verifier_effort {
+        if !matches!(effort.as_str(), "none" | "low" | "medium" | "high") {
+            return Err(coherence_err(format!(
+                "{scope}.verifier_effort {effort:?} is not a known effort wire name"
+            )));
+        }
+    }
+    if let Some(model) = &row.verifier_model_reported {
+        bound_len(
+            &format!("{scope}.verifier_model_reported"),
+            model,
+            crate::review::MAX_MODEL_NAME_BYTES,
+        )?;
+    }
+    if let Some(verifier) = &row.verifier {
+        confidence_bound(&format!("{scope}.verifier.confidence"), verifier.confidence)?;
+        bound_len(
+            &format!("{scope}.verifier.rationale"),
+            &verifier.rationale,
+            crate::review::MAX_RATIONALE_BYTES,
+        )?;
+    }
+    Ok(())
+}
+
+fn tier_bound(field: &str, tier: &Option<String>) -> CaduceusResult<()> {
+    if let Some(tier) = tier {
+        if tier != "A" && tier != "B" {
+            return Err(coherence_err(format!(
+                "{field} static tier {tier:?} is not A|B"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// ULID shape check for the capture file stem: exactly
+/// the 26-char Crockford alphabet the engine mints
+/// (`Ulid::generate`), so a hostile `run_id` can never
+/// become a path component (`../`, separators, NUL).
+fn capture_run_id_shape_ok(run_id: &str) -> bool {
+    const ULID_ALPHABET: &[u8] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+    run_id.len() == 26 && run_id.bytes().all(|byte| ULID_ALPHABET.contains(&byte))
+}
+
+/// Full capture-coherence validation of a *deserialized*
+/// container capture against its result. Re-derives every
+/// producer invariant the envelope path would otherwise
+/// bypass: schema stamp, meta echoes (including the
+/// lane-failure copy under the producer's scrub transform),
+/// finding accounting, usage alignment, pooled-spend
+/// attribution, and per-row bounds.
+pub fn validate_capture_coherence(
+    result: &ReviewResultV3,
+    capture: &CaptureRecord,
+    secret: Option<&str>,
+) -> CaduceusResult<()> {
+    let meta = &result.meta;
+
+    if capture.capture_schema_version != CAPTURE_SCHEMA_VERSION {
+        return Err(coherence_err(format!(
+            "capture_schema_version {} is not the current {CAPTURE_SCHEMA_VERSION}",
+            capture.capture_schema_version
+        )));
+    }
+    if !capture_run_id_shape_ok(&capture.run_id) {
+        return Err(coherence_err(format!(
+            "capture run_id {:?} is not a single-component ULID",
+            capture.run_id
+        )));
+    }
+    if !capture.review_run_id.is_empty() {
+        return Err(coherence_err(
+            "capture review_run_id must be empty pre-persist (the host stamps it at the store seam)"
+                .to_string(),
+        ));
+    }
+    if capture.engine_version != meta.engine_version {
+        return Err(coherence_err(format!(
+            "engine_version echo {:?} != result meta {:?}",
+            capture.engine_version, meta.engine_version
+        )));
+    }
+    if capture.rubric_version != meta.rubric_version {
+        return Err(coherence_err(format!(
+            "rubric_version echo {:?} != result meta {:?}",
+            capture.rubric_version, meta.rubric_version
+        )));
+    }
+    if capture.gate_ran != meta.gate_ran {
+        return Err(coherence_err(format!(
+            "gate_ran echo {} != result meta {}",
+            capture.gate_ran, meta.gate_ran
+        )));
+    }
+    if capture.degraded_reason != meta.degraded_reason {
+        return Err(coherence_err(
+            "degraded_reason echo != result meta degraded_reason".to_string(),
+        ));
+    }
+    if capture.started_at != meta.started_at || capture.finished_at != meta.finished_at {
+        return Err(coherence_err(
+            "started_at/finished_at echo != result meta timestamps".to_string(),
+        ));
+    }
+    if let (Some(started), Some(finished)) = (capture.started_at, capture.finished_at) {
+        if finished < started {
+            return Err(coherence_err(
+                "capture finished_at precedes started_at".to_string(),
+            ));
+        }
+    }
+
+    // Lane-failure echo under the producer transform:
+    // assembly copies the wire records verbatim except
+    // the message, which it re-scrubs capped at 80 B.
+    let expected_failures: Vec<LaneFailureRecord> = meta
+        .lane_failures
+        .iter()
+        .map(|record| LaneFailureRecord {
+            message: scrub_blob_field_capped(&record.message, secret, 80),
+            ..record.clone()
+        })
+        .collect();
+    if capture.lane_failures != expected_failures {
+        return Err(coherence_err(
+            "lane_failures echo differs from result meta lane_failures under the producer scrub transform"
+                .to_string(),
+        ));
+    }
+    for (index, failure) in capture.lane_failures.iter().enumerate() {
+        required_bound_len(
+            &format!("lane_failures[{index}].lane"),
+            &failure.lane,
+            crate::review::MAX_LANE_FAILURE_LANE_BYTES,
+        )?;
+        required_bound_len(
+            &format!("lane_failures[{index}].class"),
+            &failure.class,
+            crate::review::MAX_LANE_FAILURE_CLASS_BYTES,
+        )?;
+        bound_len(
+            &format!("lane_failures[{index}].message"),
+            &failure.message,
+            crate::review::MAX_LANE_FAILURE_MESSAGE_BYTES,
+        )?;
+    }
+
+    // Cardinality caps.
+    if capture.clusters.len() > MAX_ENVELOPE_CLUSTERS {
+        return Err(coherence_err(format!(
+            "clusters exceed limit of {MAX_ENVELOPE_CLUSTERS} (got {})",
+            capture.clusters.len()
+        )));
+    }
+    if capture.dropped.len() > MAX_ENVELOPE_DROPPED_ROWS {
+        return Err(coherence_err(format!(
+            "dropped rows exceed limit of {MAX_ENVELOPE_DROPPED_ROWS} (got {})",
+            capture.dropped.len()
+        )));
+    }
+    if capture.finder_drops.len() > MAX_ENVELOPE_FINDER_DROPS {
+        return Err(coherence_err(format!(
+            "finder drops exceed limit of {MAX_ENVELOPE_FINDER_DROPS} (got {})",
+            capture.finder_drops.len()
+        )));
+    }
+    if capture.finder_lane_usage_responses.len() > MAX_ENVELOPE_LANE_ROWS
+        || capture.finder_lane_loop_stats.len() > MAX_ENVELOPE_LANE_ROWS
+        || capture.lane_skips.len() > MAX_ENVELOPE_LANE_ROWS
+    {
+        return Err(coherence_err(
+            "lane rows exceed the lane cardinality cap".to_string(),
+        ));
+    }
+    if capture.truncated_clusters.count > MAX_ENVELOPE_TRUNCATED_COUNT {
+        return Err(coherence_err(format!(
+            "truncated_clusters.count {} exceeds the cardinality cap",
+            capture.truncated_clusters.count
+        )));
+    }
+    required_bound_len(
+        "truncated_clusters.reason",
+        &capture.truncated_clusters.reason,
+        64,
+    )?;
+    if capture.suspect_decode_failures > MAX_ENVELOPE_SUSPECT_DECODE_FAILURES {
+        return Err(coherence_err(format!(
+            "suspect_decode_failures {} exceeds the cardinality cap",
+            capture.suspect_decode_failures
+        )));
+    }
+    if let Some(outcome) = &capture.synth_outcome {
+        bound_len("synth_outcome", outcome, 128)?;
+    }
+    if let Some(lane) = &capture.dominant_finder_lane {
+        bound_len(
+            "dominant_finder_lane",
+            lane,
+            crate::review::MAX_LANE_FAILURE_LANE_BYTES,
+        )?;
+    }
+
+    // Per-row bounds + finding accounting: the union of
+    // representatives, members, and dropped rows must be
+    // duplicate-free, every published finding must be
+    // accounted for, and no dropped finding may also be
+    // published.
+    let mut accounted: HashSet<String> = HashSet::new();
+    let mut account = |finding_id: &str, scope: &str| -> CaduceusResult<()> {
+        if !accounted.insert(finding_id.to_string()) {
+            return Err(coherence_err(format!(
+                "{scope} finding_id {finding_id:?} is accounted for more than once"
+            )));
+        }
+        Ok(())
+    };
+    for (index, cluster) in capture.clusters.iter().enumerate() {
+        let scope = format!("clusters[{index}]");
+        row_bounds(&cluster.representative, &format!("{scope}.representative"))?;
+        account(&cluster.representative.finding_id, &scope)?;
+        tier_bound(&format!("{scope}.static_tier"), &cluster.static_tier)?;
+        if cluster.evidence_union_n > crate::review::MAX_EVIDENCE_ITEMS {
+            return Err(coherence_err(format!(
+                "{scope}.evidence_union_n {} exceeds the evidence cap",
+                cluster.evidence_union_n
+            )));
+        }
+        if cluster.members.len() > MAX_ENVELOPE_CLUSTERS {
+            return Err(coherence_err(format!(
+                "{scope}.members exceed the cardinality cap"
+            )));
+        }
+        for (member_index, member) in cluster.members.iter().enumerate() {
+            let scope = format!("{scope}.members[{member_index}]");
+            required_bound_len(
+                &format!("{scope}.finding_id"),
+                &member.finding_id,
+                crate::review::MAX_FINDING_ID_BYTES,
+            )?;
+            required_bound_len(
+                &format!("{scope}.source_finder"),
+                &member.source_finder,
+                crate::review::MAX_SOURCE_FINDER_BYTES,
+            )?;
+            required_bound_len(&format!("{scope}.category"), &member.category, 64)?;
+            confidence_bound(&format!("{scope}.confidence"), member.confidence)?;
+            tier_bound(&format!("{scope}.static_tier"), &member.static_tier)?;
+            account(&member.finding_id, &scope)?;
+        }
+    }
+    let mut dropped_ids: HashSet<String> = HashSet::new();
+    for (index, row) in capture.dropped.iter().enumerate() {
+        row_bounds(row, &format!("dropped[{index}]"))?;
+        account(&row.finding_id, &format!("dropped[{index}]"))?;
+        dropped_ids.insert(row.finding_id.clone());
+    }
+    let result_finding_ids: Vec<&str> = result
+        .review
+        .as_ref()
+        .map(|review| {
+            review
+                .findings
+                .iter()
+                .map(|finding| finding.id.as_str())
+                .collect()
+        })
+        .unwrap_or_default();
+    for finding_id in &result_finding_ids {
+        if dropped_ids.contains(*finding_id) {
+            return Err(coherence_err(format!(
+                "published finding {finding_id:?} also appears in dropped rows"
+            )));
+        }
+        if !accounted.contains(*finding_id) {
+            return Err(coherence_err(format!(
+                "published finding {finding_id:?} is absent from capture accounting"
+            )));
+        }
+    }
+
+    for (index, drop) in capture.finder_drops.iter().enumerate() {
+        required_bound_len(&format!("finder_drops[{index}].reason"), &drop.reason, 64)?;
+        bound_len(&format!("finder_drops[{index}].label"), &drop.label, 80)?;
+    }
+    for (index, skip) in capture.lane_skips.iter().enumerate() {
+        required_bound_len(
+            &format!("lane_skips[{index}].lane"),
+            &skip.lane,
+            crate::review::MAX_LANE_FAILURE_LANE_BYTES,
+        )?;
+        required_bound_len(&format!("lane_skips[{index}].reason"), &skip.reason, 64)?;
+    }
+
+    // Usage alignment + pooled-spend cross-check (the
+    // provenance substitute): lane splits concatenate to
+    // the whole-run finder usage, stats align 1:1 in lane
+    // order, and pooled/dominant/per-lane finder tokens
+    // recompute from the splits exactly as the producer's
+    // attribution derives them.
+    let concatenated: Vec<Option<TokenUsage>> = capture
+        .finder_lane_usage_responses
+        .iter()
+        .flat_map(|lane| lane.usage_responses.iter().cloned())
+        .collect();
+    if concatenated != capture.finder_usage_responses {
+        return Err(coherence_err(
+            "finder_lane_usage_responses concatenation != finder_usage_responses".to_string(),
+        ));
+    }
+    if capture.finder_lane_loop_stats.len() != capture.finder_lane_usage_responses.len() {
+        return Err(coherence_err(format!(
+            "finder_lane_loop_stats {} rows != finder_lane_usage_responses {} rows",
+            capture.finder_lane_loop_stats.len(),
+            capture.finder_lane_usage_responses.len()
+        )));
+    }
+    let mut lane_tokens: BTreeMap<&str, u64> = BTreeMap::new();
+    let mut pooled: u64 = 0;
+    let mut dominant: Option<(String, u64)> = None;
+    for (index, lane_usage) in capture.finder_lane_usage_responses.iter().enumerate() {
+        let scope = format!("finder_lane_usage_responses[{index}]");
+        required_bound_len(
+            &format!("{scope}.lane"),
+            &lane_usage.lane,
+            crate::review::MAX_LANE_FAILURE_LANE_BYTES,
+        )?;
+        bound_len(
+            &format!("{scope}.model_used"),
+            &lane_usage.model_used,
+            crate::review::MAX_MODEL_NAME_BYTES,
+        )?;
+        if lane_usage.usage_responses.len() > MAX_ENVELOPE_RESPONSES_PER_LANE {
+            return Err(coherence_err(format!(
+                "{scope}.usage_responses exceed the per-lane cap"
+            )));
+        }
+        let stats = &capture.finder_lane_loop_stats[index];
+        if stats.lane != lane_usage.lane {
+            return Err(coherence_err(format!(
+                "finder_lane_loop_stats[{index}].lane {:?} != lane usage lane {:?}",
+                stats.lane, lane_usage.lane
+            )));
+        }
+        let tokens: u64 = lane_usage
+            .usage_responses
+            .iter()
+            .filter_map(|usage| usage.as_ref())
+            .map(countable_tokens)
+            .fold(0u64, u64::saturating_add);
+        lane_tokens
+            .entry(lane_usage.lane.as_str())
+            .or_insert(tokens);
+        pooled = pooled.saturating_add(tokens);
+        let beats = match &dominant {
+            None => true,
+            Some((_, best)) => tokens > *best,
+        };
+        if tokens > 0 && beats {
+            dominant = Some((lane_usage.lane.clone(), tokens));
+        }
+    }
+    for (index, stats) in capture.finder_lane_loop_stats.iter().enumerate() {
+        let expected = lane_tokens.get(stats.lane.as_str()).copied().unwrap_or(0);
+        if stats.finder_tokens != expected {
+            return Err(coherence_err(format!(
+                "finder_lane_loop_stats[{index}].finder_tokens {} != recomputed {expected} from lane splits",
+                stats.finder_tokens
+            )));
+        }
+    }
+    if capture.pooled_finder_tokens != pooled {
+        return Err(coherence_err(format!(
+            "pooled_finder_tokens {} != recomputed {pooled} from lane splits",
+            capture.pooled_finder_tokens
+        )));
+    }
+    if capture.dominant_finder_lane != dominant.map(|(lane, _)| lane) {
+        return Err(coherence_err(
+            "dominant_finder_lane != recomputed argmax lane from lane splits".to_string(),
+        ));
+    }
+
+    Ok(())
+}

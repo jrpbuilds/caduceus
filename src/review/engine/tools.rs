@@ -56,7 +56,7 @@ pub struct ToolResult {
 /// `span_read`): the leg that rejected the read, never message
 /// text. Unit variants only, so nothing but the tag can reach
 /// capture or a request.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SpanReadFailure {
     InvalidPath,

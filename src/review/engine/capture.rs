@@ -1,9 +1,13 @@
-//! Per-run capture record (2.1 Step F): the versioned,
-//! write-only record the sweep (2.4) measures from. Pure
-//! assembly from one run's outputs (`assemble_capture`)
-//! plus the fail-soft store (`persist_capture`); the
-//! `run_engine` tap and caller persistence wiring land with
-//! slice 6, which calls these seams and changes neither.
+//! Per-run capture record (2.1 Step F): the versioned
+//! record the sweep (2.4) measures from. Pure assembly
+//! from one run's outputs (`assemble_capture`) plus the
+//! fail-soft store (`persist_capture`); the `run_engine`
+//! tap and caller persistence wiring land with slice 6,
+//! which calls these seams and changes neither. The
+//! `Deserialize` read side (#712) serves the OCI binary
+//! host tail, which re-validates container-supplied
+//! captures against these types before persisting; the
+//! in-process path never reads a capture back.
 //!
 //! Hygiene invariants: no finding body text is ever carried
 //! (rows are built field-by-field; `FindingV3.body` is never
@@ -13,7 +17,7 @@
 //! returns `Skipped`, never `Err`).
 
 use chrono::{DateTime, Utc};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -74,7 +78,8 @@ pub const CAPTURE_DIR_NAME: &str = "capture";
 /// no whitespace, never a `run-*.json` name) before use.
 pub const CAPTURE_SCHEMA_FILE_NAME: &str = "SCHEMA";
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CaptureRecord {
     pub capture_schema_version: u32,
     /// ULID; also the persisted file's name stem.
@@ -153,7 +158,8 @@ pub struct CaptureRecord {
 }
 
 /// One lane's finder usage split.
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CaptureLaneUsage {
     pub lane: String,
     pub model_used: String,
@@ -162,15 +168,16 @@ pub struct CaptureLaneUsage {
 
 /// One lane that never launched, with the pinned skip
 /// reason string.
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CaptureLaneSkip {
     pub lane: String,
-    pub reason: &'static str,
+    pub reason: String,
 }
 
 /// Wire form of [`LoopBreakReason`] (snake_case); mirrored
 /// exhaustively in `from_tap` so the two enums cannot drift.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CaptureLoopBreakReason {
     Clean,
@@ -187,7 +194,7 @@ pub enum CaptureLoopBreakReason {
 }
 
 /// Wire form of [`StallNudgeOutcome`]; see above.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CaptureStallNudgeOutcome {
     NotFired,
@@ -201,7 +208,8 @@ pub enum CaptureStallNudgeOutcome {
 /// closed enums, and round indices only — no model-supplied
 /// text (no arguments, patterns, pair keys, or results), so
 /// the stats need no scrubbing at write.
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CaptureLaneLoopStats {
     pub lane: String,
     pub rounds_run: u32,
@@ -290,20 +298,23 @@ impl CaptureLaneLoopStats {
     }
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CaptureTruncated {
     pub count: u32,
-    pub reason: &'static str,
+    pub reason: String,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CaptureFinderDrop {
     pub reason: String,
     /// Scrubbed and capped at 80 B at capture write.
     pub label: String,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CaptureCluster {
     pub representative: CaptureRow,
     pub members: Vec<CaptureMember>,
@@ -317,7 +328,8 @@ pub struct CaptureCluster {
 }
 
 /// Provenance-only member record (no gate fields).
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CaptureMember {
     pub finding_id: String,
     pub source_finder: String,
@@ -327,7 +339,8 @@ pub struct CaptureMember {
     pub static_tier: Option<String>,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CaptureRow {
     pub finding_id: String,
     pub source_finder: String,
@@ -380,7 +393,7 @@ pub struct CaptureRow {
     /// Lowercase wire name of the effort the producing
     /// constructor recorded; `None` before the first send
     /// and on static rows.
-    pub verifier_effort: Option<&'static str>,
+    pub verifier_effort: Option<String>,
     /// "persist" | "drop".
     pub gate_action: String,
     /// `GateReason::as_str()` verbatim. Guarded
@@ -397,7 +410,8 @@ pub struct CaptureRow {
     pub final_confidence: Option<u8>,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CaptureVerifier {
     pub verdict: Verification,
     pub confidence: u8,
@@ -613,11 +627,14 @@ pub fn assemble_capture(input: CaptureAssembly<'_>) -> CaptureRecord {
         // exhaustive match spells the lowercase wire names
         // so a future effort variant can never silently
         // misrecord (and never `Debug`'s CamelCase).
-        let verifier_effort = verified.effort.map(|effort| match effort {
-            ReasoningEffort::None => "none",
-            ReasoningEffort::Low => "low",
-            ReasoningEffort::Medium => "medium",
-            ReasoningEffort::High => "high",
+        let verifier_effort = verified.effort.map(|effort| {
+            match effort {
+                ReasoningEffort::None => "none",
+                ReasoningEffort::Low => "low",
+                ReasoningEffort::Medium => "medium",
+                ReasoningEffort::High => "high",
+            }
+            .to_string()
         });
 
         let gate_reason = decision.reason.as_str().to_string();
@@ -716,7 +733,7 @@ pub fn assemble_capture(input: CaptureAssembly<'_>) -> CaptureRecord {
         suspect_decode_failures: input.suspect_decode_failures,
         truncated_clusters: CaptureTruncated {
             count: input.truncated.count,
-            reason: input.truncated.reason,
+            reason: input.truncated.reason.to_string(),
         },
         clusters: clusters_out,
         dropped,
@@ -834,7 +851,7 @@ pub fn assemble_partial_capture(input: PartialCaptureAssembly<'_>) -> CaptureRec
         suspect_decode_failures: input.suspect_decode_failures,
         truncated_clusters: CaptureTruncated {
             count: input.truncated.count,
-            reason: input.truncated.reason,
+            reason: input.truncated.reason.to_string(),
         },
         clusters: Vec::new(),
         dropped: Vec::new(),

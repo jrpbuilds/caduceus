@@ -509,7 +509,7 @@ pub async fn run_engine<C: ChatClient>(
             LaneResult::Skipped(skip) => {
                 lane_skips.push(capture::CaptureLaneSkip {
                     lane: lane.id.to_string(),
-                    reason: skip.as_str(),
+                    reason: skip.as_str().to_string(),
                 });
                 skips.push((lane, skip));
             }

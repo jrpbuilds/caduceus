@@ -1,0 +1,880 @@
+//! #712 host-tail intake pins (BH-E / BH-CAP / BH-F /
+//! BH-P / BH-PREP from the slice-3/4 test matrix): the
+//! container-written result envelope is untrusted input.
+//! Every hostile mutation rejects before anything
+//! persists; the valid base envelope intakes, re-scrubs,
+//! and persists exactly one capture.
+//!
+//! Universal rejection assertion: typed `Err` (no panic),
+//! and the state capture dir gains no `run-*.json`.
+
+use std::path::{Path, PathBuf};
+
+use caduceus::executor::oci_tail::{
+    parse_worker_output_envelope_file, persist_envelope_capture, write_prep_input_envelope,
+    EnvelopeExpectation, ValidatedEnvelope, WorkerBudgetsWire, WorkerInputEnvelope,
+    WorkerOutputEnvelope, WorkerVoiceWire, MAX_ENVELOPE_FILE_BYTES, PREP_INPUT_FILE_NAME,
+};
+use caduceus::infra::error::CaduceusError;
+use caduceus::review::engine::capture::{
+    CaptureCluster, CaptureLaneLoopStats, CaptureLaneUsage, CapturePersist, CaptureRecord,
+    CaptureRow, CaptureTruncated, CAPTURE_DIR_NAME, CAPTURE_SCHEMA_VERSION,
+};
+use caduceus::review::engine::capture::{CaptureLoopBreakReason, CaptureStallNudgeOutcome};
+use caduceus::review::engine::prep::PrepBundle;
+use caduceus::review::engine::verifier::SpanReadOutcome;
+use caduceus::review::{
+    Category, Evidence, ExecutionStatus, FindingV3, GateStratum, LaneFailureRecord, RepositoryId,
+    ReviewResultV3, ReviewTarget, ReviewV3, RunMetaV3, Severity, TokenUsage, Verdict,
+};
+
+#[path = "../fixtures/mod.rs"]
+mod fixtures;
+
+use fixtures::tempdir;
+
+const HOST_RUN_ID: &str = "run-host-1";
+const HEAD_SHA: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+const FINDING_ID: &str = "f_0123456789abcdef0123456789abcdef";
+const CAPTURE_RUN_ID: &str = "01ARZ3NDEKTSV4RRFFQ69G5FAV";
+const HOST_SECRET: &str = "HOSTSECRET-SENTINEL";
+
+fn ts(seconds: i64) -> chrono::DateTime<chrono::Utc> {
+    chrono::DateTime::from_timestamp(seconds, 0).expect("timestamp")
+}
+
+fn usage() -> TokenUsage {
+    TokenUsage {
+        prompt_tokens: Some(10),
+        completion_tokens: Some(5),
+        total_tokens: Some(15),
+        ..Default::default()
+    }
+}
+
+fn lane_failure() -> LaneFailureRecord {
+    LaneFailureRecord {
+        lane: "core/correctness".to_string(),
+        class: "worker".to_string(),
+        message: "lane blew up".to_string(),
+    }
+}
+
+fn meta() -> RunMetaV3 {
+    RunMetaV3 {
+        engine_version: "test-engine-1".to_string(),
+        finder_model: Some("finder-model".to_string()),
+        verifier_model: Some("verifier-model".to_string()),
+        synth_model: None,
+        usage: None,
+        tool_calls: 1,
+        started_at: Some(ts(1_700_000_000)),
+        finished_at: Some(ts(1_700_000_060)),
+        migrated_from_schema_version: None,
+        rubric_version: Some(2),
+        gate_ran: true,
+        lane_failures: vec![lane_failure()],
+        degraded_reason: None,
+        usage_calls_total: 0,
+        usage_prompt_n: 0,
+        usage_completion_n: 0,
+        usage_total_n: 0,
+        usd_ceiling_micro: 0,
+        usd_pooled_micro: 0,
+        usd_upstream_micro: 0,
+        usd_computed_micro: 0,
+        usd_estimated_micro: 0,
+    }
+}
+
+fn evidence() -> Evidence {
+    Evidence {
+        path: "src/main.rs".to_string(),
+        line_start: 3,
+        line_end: 3,
+        snippet: "let x = 1;".to_string(),
+    }
+}
+
+fn finding() -> FindingV3 {
+    FindingV3 {
+        id: FINDING_ID.to_string(),
+        severity: Severity::Warning,
+        category: Category::Correctness,
+        confidence: 80,
+        title: "A warning".to_string(),
+        body: "body".to_string(),
+        path: Some("src/main.rs".to_string()),
+        line: Some(3),
+        line_end: Some(3),
+        symbol: None,
+        evidence: vec![evidence()],
+        repro: None,
+        remediation: None,
+        source_finder: "core/correctness".to_string(),
+        verifier: None,
+        legacy: false,
+        finder_confidence: None,
+        proposed_severity: None,
+        gate: None,
+    }
+}
+
+fn result() -> ReviewResultV3 {
+    ReviewResultV3 {
+        schema_version: 3,
+        status: ExecutionStatus::Success,
+        review: Some(ReviewV3 {
+            verdict: Verdict::Pass,
+            summary: "looks fine".to_string(),
+            findings: vec![finding()],
+        }),
+        meta: meta(),
+    }
+}
+
+fn capture_row() -> CaptureRow {
+    CaptureRow {
+        finding_id: FINDING_ID.to_string(),
+        source_finder: "core/correctness".to_string(),
+        category: "correctness".to_string(),
+        title: "A warning".to_string(),
+        path: Some("src/main.rs".to_string()),
+        line: Some(3),
+        line_end: Some(3),
+        symbol: None,
+        evidence: vec![evidence()],
+        proposed_severity: Severity::Warning,
+        effective_severity: Severity::Warning,
+        finder_confidence: 80,
+        evidence_resolved: false,
+        union_n: 1,
+        verifier: None,
+        verifier_error: None,
+        span_read: SpanReadOutcome::NotAttempted,
+        verify_attempts: 0,
+        verify_sends: 0,
+        verifier_model_reported: None,
+        verifier_effort: None,
+        gate_action: "persist".to_string(),
+        gate_reason: "persist".to_string(),
+        gate_secondary_reason: None,
+        gate_stratum: Some(GateStratum::Gated),
+        persisted_severity: Some(Severity::Warning),
+        persisted_confidence: Some(80),
+        final_confidence: Some(80),
+    }
+}
+
+fn loop_stats() -> CaptureLaneLoopStats {
+    CaptureLaneLoopStats {
+        lane: "core/correctness".to_string(),
+        rounds_run: 1,
+        executed_calls: 1,
+        stubbed_calls: 0,
+        break_reason: CaptureLoopBreakReason::Clean,
+        first_repeat_round: None,
+        first_strike_round: None,
+        repeat_pairs_distinct: 0,
+        repeat_events_total: 0,
+        max_pair_occurrences: 0,
+        strikes_earned_total: 0,
+        stall_nudge_fired: false,
+        stall_nudge_outcome: CaptureStallNudgeOutcome::NotFired,
+        diet_excuses_taken: 0,
+        evidence_keys_distinct: 0,
+        paths_read_distinct: 0,
+        searches_with_hits_distinct: 0,
+        results_empty_or_error: 0,
+        results_truncated: 0,
+        token_nudge_50_fired: false,
+        token_nudge_80_fired: false,
+        pool_nudge_fired: false,
+        final_pass_ran: false,
+        final_pass_completion_tokens: None,
+        // countable(usage()) == total_tokens == 15.
+        finder_tokens: 15,
+    }
+}
+
+fn capture() -> CaptureRecord {
+    let meta = meta();
+    CaptureRecord {
+        capture_schema_version: CAPTURE_SCHEMA_VERSION,
+        run_id: CAPTURE_RUN_ID.to_string(),
+        review_run_id: String::new(),
+        engine_version: meta.engine_version.clone(),
+        rubric_version: meta.rubric_version,
+        gate_ran: meta.gate_ran,
+        degraded: false,
+        degraded_reason: meta.degraded_reason.clone(),
+        started_at: meta.started_at,
+        finished_at: meta.finished_at,
+        finder_usage_responses: vec![Some(usage())],
+        verifier_usage_responses: Vec::new(),
+        suspect_decode_failures: 0,
+        truncated_clusters: CaptureTruncated {
+            count: 0,
+            reason: "dedupe_cap_100".to_string(),
+        },
+        clusters: vec![CaptureCluster {
+            representative: capture_row(),
+            members: Vec::new(),
+            static_tier: None,
+            representative_evidence_resolved: false,
+            evidence_union_n: 1,
+        }],
+        dropped: Vec::new(),
+        finder_drops: Vec::new(),
+        finder_lane_usage_responses: vec![CaptureLaneUsage {
+            lane: "core/correctness".to_string(),
+            model_used: "finder-model".to_string(),
+            usage_responses: vec![Some(usage())],
+        }],
+        finder_lane_loop_stats: vec![loop_stats()],
+        lane_failures: meta.lane_failures.clone(),
+        lane_skips: Vec::new(),
+        pooled_finder_tokens: 15,
+        dominant_finder_lane: Some("core/correctness".to_string()),
+        review_token_ceiling: 0,
+        bucket_token_wall: 0,
+        synth_outcome: Some("accepted".to_string()),
+        synth_attempts: 1,
+        ceiling_pre_gate: false,
+        review_usd_ceiling_micro: 0,
+        pooled_judged_micro_usd: 0,
+    }
+}
+
+fn envelope_value() -> serde_json::Value {
+    serde_json::to_value(WorkerOutputEnvelope {
+        schema_version: 3,
+        run_id: HOST_RUN_ID.to_string(),
+        head_sha: HEAD_SHA.to_string(),
+        result: result(),
+        capture: serde_json::to_value(capture()).expect("serialize capture"),
+    })
+    .expect("serialize base envelope")
+}
+
+fn expectation(secret: Option<&str>) -> EnvelopeExpectation<'_> {
+    EnvelopeExpectation {
+        run_id: HOST_RUN_ID,
+        head_sha: HEAD_SHA,
+        secret,
+    }
+}
+
+fn write_envelope(dir: &Path, value: &serde_json::Value) -> PathBuf {
+    std::fs::create_dir_all(dir).expect("mkdir envelope dir");
+    let path = dir.join("worker-result.json");
+    std::fs::write(&path, serde_json::to_string(value).expect("serialize"))
+        .expect("write envelope");
+    path
+}
+
+fn write_bytes(dir: &Path, bytes: &[u8]) -> PathBuf {
+    std::fs::create_dir_all(dir).expect("mkdir envelope dir");
+    let path = dir.join("worker-result.json");
+    std::fs::write(&path, bytes).expect("write envelope bytes");
+    path
+}
+
+/// The production seam per_review uses: intake, then persist.
+fn intake_and_persist(
+    state_dir: &Path,
+    envelope_path: &Path,
+    secret: Option<&str>,
+) -> Result<PathBuf, CaduceusError> {
+    let validated: ValidatedEnvelope =
+        parse_worker_output_envelope_file(envelope_path, &expectation(secret))?;
+    match persist_envelope_capture(state_dir, &validated.capture, HOST_RUN_ID) {
+        CapturePersist::Written(path) => Ok(path),
+        CapturePersist::Skipped(reason) => Err(CaduceusError::Config(format!(
+            "capture persist skipped: {reason}"
+        ))),
+    }
+}
+
+fn capture_files(state_dir: &Path) -> Vec<PathBuf> {
+    let dir = state_dir.join(CAPTURE_DIR_NAME);
+    match std::fs::read_dir(&dir) {
+        Ok(entries) => entries
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with("run-") && n.ends_with(".json"))
+            })
+            .collect(),
+        Err(_) => Vec::new(),
+    }
+}
+
+fn assert_rejected(dir: &Path, value: &serde_json::Value) {
+    std::fs::create_dir_all(dir).expect("mkdir");
+    let path = write_envelope(dir, value);
+    let state = dir.join("state");
+    std::fs::create_dir_all(&state).expect("mkdir state");
+    let outcome = intake_and_persist(&state, &path, None);
+    assert!(
+        outcome.is_err(),
+        "hostile envelope must reject, got {outcome:?}"
+    );
+    assert!(
+        capture_files(&state).is_empty(),
+        "rejection must persist no capture"
+    );
+}
+
+#[test]
+fn valid_base_envelope_intakes_and_persists_one_capture() {
+    let dir = tempdir("oci-tail-valid");
+    let path = write_envelope(&dir, &envelope_value());
+    let state = dir.join("state");
+    std::fs::create_dir_all(&state).expect("mkdir state");
+    let persisted = intake_and_persist(&state, &path, None).expect("valid base intakes");
+    let expected_name = format!("run-{CAPTURE_RUN_ID}.json");
+    assert_eq!(
+        persisted.file_name().and_then(|n| n.to_str()),
+        Some(expected_name.as_str())
+    );
+    assert_eq!(capture_files(&state), vec![persisted.clone()]);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&persisted)
+            .expect("stat capture")
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600, "capture persists 0600");
+    }
+    // Persisted bytes re-parse to the stamped capture.
+    let mut expected = capture();
+    expected.review_run_id = HOST_RUN_ID.to_string();
+    let stored: CaptureRecord =
+        serde_json::from_slice(&std::fs::read(&persisted).expect("read capture"))
+            .expect("capture re-parses");
+    assert_eq!(
+        serde_json::to_value(&stored).expect("stored value"),
+        serde_json::to_value(&expected).expect("expected value")
+    );
+}
+
+#[test]
+fn replay_of_same_envelope_is_idempotent() {
+    let dir = tempdir("oci-tail-replay");
+    let path = write_envelope(&dir, &envelope_value());
+    let state = dir.join("state");
+    std::fs::create_dir_all(&state).expect("mkdir state");
+    let first = intake_and_persist(&state, &path, None).expect("first intake");
+    let first_bytes = std::fs::read(&first).expect("read first");
+    let second = intake_and_persist(&state, &path, None).expect("replay intake");
+    assert_eq!(first, second);
+    assert_eq!(std::fs::read(&second).expect("read second"), first_bytes);
+    assert_eq!(capture_files(&state).len(), 1);
+}
+
+#[test]
+fn colliding_capture_run_id_never_overwrites_prior_record() {
+    let dir = tempdir("oci-tail-collision");
+    let state = dir.join("state");
+    std::fs::create_dir_all(&state).expect("mkdir state");
+    let path = write_envelope(&dir, &envelope_value());
+    let persisted = intake_and_persist(&state, &path, None).expect("first intake");
+    let prior_bytes = std::fs::read(&persisted).expect("read prior");
+
+    let mut impostor = capture();
+    impostor.synth_attempts = 99;
+    match persist_envelope_capture(&state, &impostor, HOST_RUN_ID) {
+        CapturePersist::Skipped("capture_run_id_collision") => {}
+        other => panic!("expected collision skip, got {other:?}"),
+    }
+    assert_eq!(
+        std::fs::read(&persisted).expect("read after collision"),
+        prior_bytes,
+        "prior capture bytes unchanged"
+    );
+}
+
+#[test]
+fn envelope_version_layer_rejections() {
+    let dir = tempdir("oci-tail-version");
+    // BH-E1: outer schema_version missing.
+    let mut value = envelope_value();
+    value
+        .as_object_mut()
+        .expect("object")
+        .remove("schema_version");
+    assert_rejected(&dir.join("e1"), &value);
+    // BH-E2: future version rejects as unsupported (typed).
+    let mut future = envelope_value();
+    future["schema_version"] = serde_json::json!(99);
+    let path = write_envelope(&dir.join("e2"), &future);
+    match parse_worker_output_envelope_file(&path, &expectation(None)) {
+        Err(CaduceusError::ReviewSchemaVersion {
+            found: 99,
+            supported: 3,
+        }) => {}
+        other => panic!("future version must be typed unsupported, got {other:?}"),
+    }
+    // BH-E2: string and float versions reject.
+    let mut stringy = envelope_value();
+    stringy["schema_version"] = serde_json::json!("3");
+    assert_rejected(&dir.join("e2s"), &stringy);
+    let mut floaty = envelope_value();
+    floaty["schema_version"] = serde_json::json!(3.0);
+    assert_rejected(&dir.join("e2f"), &floaty);
+    // BH-E4: inner v2 substituted for v3 rejects.
+    let mut inner2 = envelope_value();
+    inner2["result"]["schema_version"] = serde_json::json!(2);
+    assert_rejected(&dir.join("e4"), &inner2);
+    // BH-E5: inner result missing rejects.
+    let mut no_inner = envelope_value();
+    no_inner.as_object_mut().expect("object").remove("result");
+    assert_rejected(&dir.join("e5"), &no_inner);
+}
+
+#[test]
+fn unknown_fields_and_nulls_reject() {
+    let dir = tempdir("oci-tail-shape");
+    // BH-E6: unknown fields at every layer.
+    let mut top = envelope_value();
+    top["admin"] = serde_json::json!(true);
+    assert_rejected(&dir.join("top"), &top);
+    let mut in_result = envelope_value();
+    in_result["result"]["admin"] = serde_json::json!(true);
+    assert_rejected(&dir.join("result"), &in_result);
+    let mut in_capture = envelope_value();
+    in_capture["capture"]["admin"] = serde_json::json!(true);
+    assert_rejected(&dir.join("capture"), &in_capture);
+    // BH-CAP9 (shape half): a body-text field smuggled into a row.
+    let mut smuggled = envelope_value();
+    smuggled["capture"]["clusters"][0]["representative"]["body"] =
+        serde_json::json!("smuggled body");
+    assert_rejected(&dir.join("body"), &smuggled);
+    // BH-E7: missing/null capture rejects.
+    let mut no_capture = envelope_value();
+    no_capture
+        .as_object_mut()
+        .expect("object")
+        .remove("capture");
+    assert_rejected(&dir.join("nocap"), &no_capture);
+    let mut null_capture = envelope_value();
+    null_capture["capture"] = serde_json::Value::Null;
+    assert_rejected(&dir.join("nullcap"), &null_capture);
+}
+
+#[test]
+fn malformed_documents_reject() {
+    let dir = tempdir("oci-tail-malformed");
+    std::fs::create_dir_all(&dir).expect("mkdir");
+    // BH-E9: empty file.
+    let empty = write_bytes(&dir.join("empty"), b"");
+    assert!(parse_worker_output_envelope_file(&empty, &expectation(None)).is_err());
+    // BH-E10: trailing garbage after valid JSON.
+    let mut bytes = serde_json::to_string(&envelope_value())
+        .expect("serialize")
+        .into_bytes();
+    bytes.extend_from_slice(b" garbage");
+    let trailing = write_bytes(&dir.join("trailing"), &bytes);
+    assert!(parse_worker_output_envelope_file(&trailing, &expectation(None)).is_err());
+    // BH-E10: top-level array.
+    let array = write_bytes(&dir.join("array"), b"[]");
+    assert!(parse_worker_output_envelope_file(&array, &expectation(None)).is_err());
+    // BH-E11: non-UTF8 bytes.
+    let non_utf8 = write_bytes(&dir.join("nonutf8"), &[0xff, 0xfe, 0x00, 0x41]);
+    assert!(parse_worker_output_envelope_file(&non_utf8, &expectation(None)).is_err());
+    // BH-E12: deeply nested JSON errors as parse failure, no abort.
+    let depth = 10_000;
+    let mut nested = vec![b'['; depth];
+    nested.resize(depth * 2, b']');
+    let deep = write_bytes(&dir.join("deep"), &nested);
+    assert!(parse_worker_output_envelope_file(&deep, &expectation(None)).is_err());
+    // BH-E13: duplicate keys reject (never last-wins into persist).
+    let valid = serde_json::to_string(&envelope_value()).expect("serialize");
+    let duplicated = valid.replacen(
+        "\"run_id\":\"run-host-1\"",
+        "\"run_id\":\"run-host-1\",\"run_id\":\"evil-second\"",
+        1,
+    );
+    assert_ne!(duplicated, valid, "duplicate injection applied");
+    let dup_path = write_bytes(&dir.join("dup"), duplicated.as_bytes());
+    assert!(parse_worker_output_envelope_file(&dup_path, &expectation(None)).is_err());
+}
+
+#[test]
+fn oversize_envelope_rejects_pre_parse_and_at_cap_accepts() {
+    let dir = tempdir("oci-tail-size");
+    std::fs::create_dir_all(&dir).expect("mkdir");
+    let valid = serde_json::to_string(&envelope_value()).expect("serialize");
+    // BH-E14 over cap: trailing padding pushes past the cap; the
+    // read layer rejects on length before any parse.
+    let over_len = (MAX_ENVELOPE_FILE_BYTES as usize) + 1;
+    let over = format!("{}{}", valid, " ".repeat(over_len - valid.len()));
+    let over_path = write_bytes(&dir.join("over"), over.as_bytes());
+    let err = parse_worker_output_envelope_file(&over_path, &expectation(None))
+        .expect_err("over-cap must reject");
+    assert!(
+        err.to_string().contains("exceeds cap"),
+        "read-layer cap error, got: {err}"
+    );
+    // BH-E14 at cap: exactly-at-cap valid envelope accepts
+    // (boundary inclusive, matching the 4 MiB precedent).
+    let at_len = MAX_ENVELOPE_FILE_BYTES as usize;
+    let at = format!("{}{}", valid, " ".repeat(at_len - valid.len()));
+    assert_eq!(at.len(), at_len);
+    let at_path = write_bytes(&dir.join("at"), at.as_bytes());
+    assert!(
+        parse_worker_output_envelope_file(&at_path, &expectation(None)).is_ok(),
+        "exactly-at-cap valid envelope accepts"
+    );
+}
+
+#[test]
+fn run_binding_mismatch_rejects() {
+    let dir = tempdir("oci-tail-binding");
+    let mut wrong_run = envelope_value();
+    wrong_run["run_id"] = serde_json::json!("some-other-run");
+    let path = write_envelope(&dir.join("run"), &wrong_run);
+    let err = parse_worker_output_envelope_file(&path, &expectation(None))
+        .expect_err("run mismatch must reject");
+    assert!(
+        err.to_string().contains("run_id"),
+        "names run binding: {err}"
+    );
+
+    let mut wrong_head = envelope_value();
+    wrong_head["head_sha"] = serde_json::json!("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb");
+    let path = write_envelope(&dir.join("head"), &wrong_head);
+    let err = parse_worker_output_envelope_file(&path, &expectation(None))
+        .expect_err("head mismatch must reject");
+    assert!(
+        err.to_string().contains("head_sha"),
+        "names head binding: {err}"
+    );
+}
+
+#[test]
+fn inner_v3_validator_rules_repin_at_envelope_ingress() {
+    let dir = tempdir("oci-tail-inner");
+    // BH-E15: bad path shapes reject via the shipped validator.
+    for (label, mutate) in [("dotdot", "../etc/passwd"), ("absolute", "/etc/passwd")] {
+        let mut value = envelope_value();
+        value["result"]["review"]["findings"][0]["path"] = serde_json::json!(mutate);
+        assert_rejected(&dir.join(label), &value);
+    }
+    let mut line0 = envelope_value();
+    line0["result"]["review"]["findings"][0]["line"] = serde_json::json!(0);
+    assert_rejected(&dir.join("line0"), &line0);
+    let mut conf = envelope_value();
+    conf["result"]["review"]["findings"][0]["confidence"] = serde_json::json!(101);
+    assert_rejected(&dir.join("conf"), &conf);
+}
+
+#[cfg(unix)]
+#[test]
+fn hostile_filesystem_layer_rejects_and_ignores() {
+    let dir = tempdir("oci-tail-fs");
+    std::fs::create_dir_all(&dir).expect("mkdir");
+    // BH-F1: result path is a symlink to a valid envelope elsewhere.
+    let elsewhere = dir.join("elsewhere.json");
+    std::fs::write(
+        &elsewhere,
+        serde_json::to_string(&envelope_value()).expect("s"),
+    )
+    .expect("write elsewhere");
+    let link_dir = dir.join("link");
+    std::fs::create_dir_all(&link_dir).expect("mkdir link");
+    let link_path = link_dir.join("worker-result.json");
+    std::os::unix::fs::symlink(&elsewhere, &link_path).expect("symlink");
+    assert!(
+        parse_worker_output_envelope_file(&link_path, &expectation(None)).is_err(),
+        "symlinked result path rejects at read layer"
+    );
+    // BH-F2: result path is a directory.
+    let dir_path = dir.join("adir");
+    std::fs::create_dir_all(&dir_path).expect("mkdir adir as result");
+    assert!(parse_worker_output_envelope_file(&dir_path, &expectation(None)).is_err());
+    // BH-F3: extra files in /output are ignored; only the
+    // configured result path is consumed.
+    let busy = dir.join("busy");
+    std::fs::create_dir_all(busy.join("subdir")).expect("mkdir subdir");
+    let path = write_envelope(&busy, &envelope_value());
+    let hostile = envelope_value();
+    std::fs::write(
+        busy.join("second.json"),
+        serde_json::to_string(&hostile).expect("s"),
+    )
+    .expect("write second");
+    std::fs::write(busy.join("evil.sh"), b"#!/bin/sh\n").expect("write evil");
+    let validated = parse_worker_output_envelope_file(&path, &expectation(None))
+        .expect("configured result path intakes despite neighbours");
+    assert_eq!(validated.result.meta.engine_version, "test-engine-1");
+}
+
+#[test]
+fn capture_coherence_echo_rejections() {
+    let dir = tempdir("oci-tail-coherence");
+    // BH-CAP1: stale and future capture schema stamps reject.
+    let mut stale = envelope_value();
+    stale["capture"]["capture_schema_version"] = serde_json::json!(3);
+    assert_rejected(&dir.join("stale"), &stale);
+    let mut future = envelope_value();
+    future["capture"]["capture_schema_version"] = serde_json::json!(CAPTURE_SCHEMA_VERSION + 1);
+    assert_rejected(&dir.join("future"), &future);
+    // BH-CAP2/3/4: echo mismatches reject.
+    let mut engine = envelope_value();
+    engine["capture"]["engine_version"] = serde_json::json!("other-engine");
+    assert_rejected(&dir.join("engine"), &engine);
+    let mut rubric = envelope_value();
+    rubric["capture"]["rubric_version"] = serde_json::Value::Null;
+    assert_rejected(&dir.join("rubric"), &rubric);
+    let mut gate = envelope_value();
+    gate["capture"]["gate_ran"] = serde_json::json!(false);
+    assert_rejected(&dir.join("gate"), &gate);
+    // BH-CAP5: lane-failure echo mutations reject (message, removal).
+    let mut msg = envelope_value();
+    msg["capture"]["lane_failures"][0]["message"] = serde_json::json!("different");
+    assert_rejected(&dir.join("msg"), &msg);
+    let mut removed = envelope_value();
+    removed["capture"]["lane_failures"] = serde_json::json!([]);
+    assert_rejected(&dir.join("removed"), &removed);
+    // BH-CAP12 (capture twin): timestamp echo mismatch rejects.
+    let mut ts_mut = envelope_value();
+    ts_mut["capture"]["finished_at"] = serde_json::json!("2020-01-01T00:00:00Z");
+    assert_rejected(&dir.join("ts"), &ts_mut);
+}
+
+#[test]
+fn capture_run_id_hostile_shapes_reject_before_path_join() {
+    let dir = tempdir("oci-tail-runid");
+    for (label, hostile) in [
+        ("escape", "../escape"),
+        ("slash", "a/b"),
+        ("dotdot", ".."),
+        ("empty", ""),
+        ("absolute", "/etc/x"),
+        (
+            "long",
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        ),
+    ] {
+        let mut value = envelope_value();
+        value["capture"]["run_id"] = serde_json::json!(hostile);
+        assert_rejected(&dir.join(label), &value);
+    }
+}
+
+#[test]
+fn capture_accounting_and_row_bounds_reject() {
+    let dir = tempdir("oci-tail-accounting");
+    // BH-CAP7: published finding also in dropped rows.
+    let mut both = envelope_value();
+    let row = both["capture"]["clusters"][0]["representative"].clone();
+    both["capture"]["dropped"] = serde_json::json!([row]);
+    assert_rejected(&dir.join("both"), &both);
+    // BH-CAP7: published finding absent from capture accounting.
+    let mut absent = envelope_value();
+    absent["capture"]["clusters"] = serde_json::json!([]);
+    assert_rejected(&dir.join("absent"), &absent);
+    // BH-CAP8: deserialized row bounds (confidence, line span).
+    let mut conf = envelope_value();
+    conf["capture"]["clusters"][0]["representative"]["finder_confidence"] = serde_json::json!(101);
+    assert_rejected(&dir.join("conf"), &conf);
+    let mut lines = envelope_value();
+    lines["capture"]["clusters"][0]["representative"]["line_end"] = serde_json::json!(2);
+    assert_rejected(&dir.join("lines"), &lines);
+    let mut badpath = envelope_value();
+    badpath["capture"]["clusters"][0]["representative"]["path"] = serde_json::json!("../../x");
+    assert_rejected(&dir.join("badpath"), &badpath);
+}
+
+#[test]
+fn capture_usage_alignment_rejections() {
+    let dir = tempdir("oci-tail-usage");
+    // BH-CAP10: whole-run usage no longer equals lane concat.
+    let mut concat = envelope_value();
+    concat["capture"]["finder_usage_responses"] = serde_json::json!([]);
+    assert_rejected(&dir.join("concat"), &concat);
+    // BH-CAP10: stats lane permuted away from lane-usage lane.
+    let mut permuted = envelope_value();
+    permuted["capture"]["finder_lane_loop_stats"][0]["lane"] = serde_json::json!("security/other");
+    assert_rejected(&dir.join("permuted"), &permuted);
+    // Pooled cross-check: forged pooled total rejects.
+    let mut pooled = envelope_value();
+    pooled["capture"]["pooled_finder_tokens"] = serde_json::json!(16);
+    assert_rejected(&dir.join("pooled"), &pooled);
+    // Pooled cross-check: forged dominant lane rejects.
+    let mut dominant = envelope_value();
+    dominant["capture"]["dominant_finder_lane"] = serde_json::json!("security/other");
+    assert_rejected(&dir.join("dominant"), &dominant);
+}
+
+#[test]
+fn capture_cardinality_bomb_rejects() {
+    let dir = tempdir("oci-tail-bomb");
+    let mut value = envelope_value();
+    let cluster = value["capture"]["clusters"][0].clone();
+    let clusters: Vec<serde_json::Value> = (0..1025).map(|_| cluster.clone()).collect();
+    value["capture"]["clusters"] = serde_json::json!(clusters);
+    assert_rejected(&dir.join("bomb"), &value);
+}
+
+#[test]
+fn host_rescrubs_capture_text_fields_with_host_secret() {
+    let dir = tempdir("oci-tail-scrub");
+    std::fs::create_dir_all(&dir).expect("mkdir");
+    // BH-CAP9 (sentinel half): evidence snippet carrying the host
+    // secret is re-scrubbed host-side before persist; the secret
+    // bytes never land in the persisted capture.
+    let mut value = envelope_value();
+    value["capture"]["clusters"][0]["representative"]["evidence"][0]["snippet"] =
+        serde_json::json!(format!("leaked {HOST_SECRET} here"));
+    // The finding-side evidence stays clean (inner doc), only the
+    // container capture carries the secret.
+    let path = write_envelope(&dir, &value);
+    let validated = parse_worker_output_envelope_file(&path, &expectation(Some(HOST_SECRET)))
+        .expect("intake succeeds under host re-scrub");
+    let snippet = &validated.capture.clusters[0].representative.evidence[0].snippet;
+    assert!(
+        !snippet.contains(HOST_SECRET),
+        "persisted snippet must not carry the host secret: {snippet}"
+    );
+    let state = dir.join("state");
+    std::fs::create_dir_all(&state).expect("mkdir state");
+    let persisted = {
+        let v: ValidatedEnvelope = validated;
+        match persist_envelope_capture(&state, &v.capture, HOST_RUN_ID) {
+            CapturePersist::Written(p) => p,
+            other => panic!("persist: {other:?}"),
+        }
+    };
+    let bytes = std::fs::read_to_string(&persisted).expect("read persisted");
+    assert!(
+        !bytes.contains(HOST_SECRET),
+        "persisted capture is secret-free"
+    );
+}
+
+fn prep_envelope() -> WorkerInputEnvelope {
+    WorkerInputEnvelope {
+        prep: PrepBundle {
+            schema_version: 3,
+            target: ReviewTarget {
+                repository: RepositoryId {
+                    owner: "owner".to_string(),
+                    repo: "repo".to_string(),
+                },
+                pull_request: 7,
+                head_sha: HEAD_SHA.to_string(),
+                base_sha: "b".repeat(40),
+                base_ref: "main".to_string(),
+                merge_base: "c".repeat(40),
+            },
+            pr_title: "title".to_string(),
+            pr_body: "body".to_string(),
+            discussion: String::new(),
+            changed_files: Vec::new(),
+            skipped_files: Vec::new(),
+            prior_findings: Vec::new(),
+        },
+        voice: WorkerVoiceWire {
+            forbidden_strings: vec!["nope".to_string()],
+        },
+        instruction: None,
+        budgets: WorkerBudgetsWire {
+            max_rounds: 3,
+            max_calls: 9,
+            max_tool_bytes: 1024,
+            max_tokens: 1000,
+            diet_retain_keys: 5,
+            deadline_secs: Some(60),
+        },
+        merge_base_sha: "c".repeat(40),
+        head_sha: HEAD_SHA.to_string(),
+        model: "finder-model".to_string(),
+        verifier_model: "verifier-model".to_string(),
+        run_id: HOST_RUN_ID.to_string(),
+    }
+}
+
+#[test]
+fn prep_input_writer_pins_roundtrip_mode_and_symlink_safety() {
+    let dir = tempdir("oci-tail-prep");
+    let output_dir = dir.join("output");
+    std::fs::create_dir_all(&output_dir).expect("mkdir output");
+    let envelope = prep_envelope();
+    let written = write_prep_input_envelope(&output_dir, &envelope).expect("write prep input");
+    assert_eq!(written.file_name().expect("name"), PREP_INPUT_FILE_NAME);
+    let bytes = std::fs::read(&written).expect("read prep input");
+    // BH-PREP1: exactly the wire field set, no credential text.
+    let text = String::from_utf8(bytes.clone()).expect("utf8");
+    assert!(!text.contains("ghp_FIXTURESENTINEL"));
+    assert!(!text.contains("api_key"));
+    assert!(!text.contains("HOSTSECRET"));
+    let round_trip: WorkerInputEnvelope =
+        serde_json::from_slice(&bytes).expect("prep input round-trips");
+    assert_eq!(round_trip, envelope);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&written)
+            .expect("stat prep input")
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600, "prep input persists 0600");
+    }
+
+    // A planted symlink at the target name is replaced by the
+    // rename, never followed into the victim file.
+    #[cfg(unix)]
+    {
+        let victim = dir.join("victim.txt");
+        std::fs::write(&victim, b"victim-bytes").expect("write victim");
+        std::fs::remove_file(&written).expect("remove prep input");
+        std::os::unix::fs::symlink(&victim, &written).expect("plant symlink");
+        let rewritten =
+            write_prep_input_envelope(&output_dir, &envelope).expect("rewrite over symlink");
+        assert_eq!(
+            std::fs::read(&victim).expect("read victim"),
+            b"victim-bytes",
+            "symlink target untouched"
+        );
+        let meta = std::fs::symlink_metadata(&rewritten).expect("lstat rewritten");
+        assert!(!meta.file_type().is_symlink(), "target is a real file now");
+    }
+
+    // A symlinked output directory itself refuses the write.
+    #[cfg(unix)]
+    {
+        let real = dir.join("real-output");
+        std::fs::create_dir_all(&real).expect("mkdir real");
+        let link = dir.join("link-output");
+        std::os::unix::fs::symlink(&real, &link).expect("symlink output dir");
+        assert!(
+            write_prep_input_envelope(&link, &envelope).is_err(),
+            "symlinked output dir refuses prep-input write"
+        );
+    }
+}
+
+#[test]
+fn missing_envelope_is_typed_read_failure() {
+    let dir = tempdir("oci-tail-missing");
+    std::fs::create_dir_all(&dir).expect("mkdir");
+    let path = dir.join("worker-result.json");
+    let err = parse_worker_output_envelope_file(&path, &expectation(None))
+        .expect_err("missing envelope must fail typed, never publish empty");
+    assert!(
+        matches!(
+            err,
+            CaduceusError::Worker {
+                context: "read",
+                ..
+            }
+        ),
+        "missing envelope is a read-layer execution failure: {err:?}"
+    );
+}

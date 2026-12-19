@@ -174,6 +174,17 @@ pub async fn probe_runtime_facts_with_daemon_id(
     } else {
         None
     };
+    // Binary-worker facts (#712): same PR-target gating as the
+    // review root, plus the stanza signal; the mirror root
+    // mirrors the bare-mirror layout (`<repo_storage_root>/mirrors`,
+    // `repo::mirror::BareMirror::ensure`).
+    let is_pr_target = matches!(spec.target, crate::executor::WorkTarget::PullRequest(_));
+    let binary_worker = is_pr_target && crate::executor::oci_tail::binary_worker_mode(cfg);
+    let mirror_root = if is_pr_target {
+        Some(cfg.repo_storage_root.join("mirrors"))
+    } else {
+        None
+    };
     Ok(RuntimeFacts {
         run_id: spec.run_id.clone(),
         target,
@@ -189,6 +200,8 @@ pub async fn probe_runtime_facts_with_daemon_id(
         git_shadow_kind,
         git_shadow_host,
         review_worktree_root,
+        binary_worker,
+        mirror_root,
     })
 }
 

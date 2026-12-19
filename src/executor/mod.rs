@@ -49,6 +49,7 @@ pub mod oci_env_file;
 pub mod oci_image;
 pub mod oci_lifecycle;
 pub mod oci_platform;
+pub mod oci_tail;
 pub mod sandbox_renderer;
 pub mod sandbox_spec;
 pub mod trusted_host;

@@ -382,6 +382,27 @@ pub(crate) async fn run_review_claim(
         .await;
     }
 
+    // First-class binary OCI arm (#712): `engine: oci` with the
+    // binary-worker stanza runs the `caduceus worker-run` image
+    // over the read-only bare mirror — no worktree, no harness
+    // prompt file. The host tail (prep serialization, envelope
+    // intake, capture persist) lives in `executor::oci_tail`.
+    if crate::executor::oci_tail::binary_worker_mode(&cfg) {
+        return run_review_claim_oci_binary(
+            cfg,
+            services,
+            client,
+            review_store,
+            claimed,
+            guard,
+            cancellation,
+            &pr,
+            resolve_remote,
+            llm_binding,
+        )
+        .await;
+    }
+
     // 2. Resolve the mirror that materialises the review worktree.
     //    A fork run routes through the per-PR
     //    quarantine clone: `ForkQuarantine::find_for_target` locates
@@ -1527,6 +1548,413 @@ async fn run_review_claim_in_process(
         return Err(err);
     }
     stop_merge_watch(&mut merge_watch).await;
+    emit_worker_completed(&target, &run_id);
+    match result.review.as_ref().map(|review| review.verdict) {
+        Some(Verdict::Pass) => emit_passed(&target, &run_id),
+        Some(Verdict::Fail) => emit_failed_verdict(&target, &run_id),
+        None => {}
+    }
+    Ok(TickOutcome::Processed)
+}
+
+/// Binary OCI dispatch (#712, slice 3/5): the permanent
+/// `engine: oci` host tail for the first-class binary
+/// worker. Host-side prep mirrors the in-process arm
+/// (mirror, discussion, prior findings, `build_prep`), the
+/// input envelope is serialized into the run output mount
+/// before dispatch, the container runs `worker-run` over
+/// the read-only mirror, and the result envelope is
+/// intake-validated as untrusted input — capture
+/// coherence, run binding, and host re-scrub all complete
+/// before the capture persists or history publishes. A
+/// missing/hostile envelope is a typed execution failure
+/// through the retry budget, never an empty publish.
+#[allow(clippy::too_many_arguments)]
+async fn run_review_claim_oci_binary(
+    cfg: Config,
+    services: &Services,
+    client: Arc<Client>,
+    review_store: &ReviewStore,
+    claimed: ClaimedReview,
+    guard: &mut ReviewRunGuard,
+    cancellation: CancellationToken,
+    pr: &crate::github::pr::PullRequestDetail,
+    resolve_remote: RemoteResolver,
+    llm_binding: Option<crate::daemon::tick::llm_circuit::LlmProbeBinding>,
+) -> CaduceusResult<TickOutcome> {
+    use crate::daemon::orchestration::FailureClass;
+    use crate::review::engine::prep::{build_prep, prior_findings_from, PrepInputs};
+
+    let target = claimed.entry.target.clone();
+    let run_id = guard.run_id().to_string();
+    let runner = services.git.runner().clone();
+    let run_cancel = cancellation.child_token();
+
+    // Resolved model strings dispatched host-side (the worker
+    // cross-checks them against the stanza emission, #710/#711);
+    // a missing model is an operator fault — Terminal, exactly
+    // like the in-process arm.
+    let model = match cfg.llm.require_model() {
+        Ok(model) => model.to_string(),
+        Err(err) => {
+            tracing::error!(
+                event = "review_model_unavailable",
+                run_id = guard.run_id(),
+                "LLM model is required for the binary OCI engine (set CADUCEUS_LLM_MODEL); review terminally failed until configured"
+            );
+            return handle_review_infra_or_retry(cfg, guard, &err, FailureClass::Terminal).await;
+        }
+    };
+    let verifier_model = match cfg.llm.require_verifier_model() {
+        Ok(verifier_model) => verifier_model.to_string(),
+        Err(err) => {
+            return handle_review_infra_or_retry(cfg, guard, &err, FailureClass::Terminal).await;
+        }
+    };
+
+    // Merge watch parity with the other arms: a PR merged
+    // mid-run cancels the container promptly.
+    let mut merge_watch = if crate::infra::config::cancel_on_merge(&cfg) {
+        let interval_secs = cfg
+            .auto_review()
+            .map(|ar| ar.merge_poll_interval_seconds)
+            .unwrap_or(crate::infra::config::DEFAULT_MERGE_POLL_INTERVAL_SECONDS);
+        Some(super::merge_watch::spawn(
+            Arc::clone(&client),
+            target.repository.owner.clone(),
+            target.repository.repo.clone(),
+            target.pull_request,
+            run_cancel.clone(),
+            std::time::Duration::from_secs(interval_secs),
+        ))
+    } else {
+        None
+    };
+
+    // Mirror: quarantine clone for forks, else ensure + fetch
+    // the head SHA (the container mounts this mirror read-only).
+    let quarantine = ForkQuarantine::find_for_target(guard.state_dir(), &target);
+    let mirror = if let Some(quarantine) = &quarantine {
+        guard.attach_quarantine(quarantine.clone()).await;
+        quarantine.as_bare_mirror()
+    } else {
+        let remote = match resolve_remote(&target.repository.owner, &target.repository.repo) {
+            Ok(remote) => remote,
+            Err(err) => {
+                if merge_skip_if_killed(&mut merge_watch, guard, &target, &run_id).await {
+                    return Ok(TickOutcome::Processed);
+                }
+                stop_merge_watch(&mut merge_watch).await;
+                let class = classify_error(&err);
+                return handle_review_infra_or_retry(cfg, guard, &err, class).await;
+            }
+        };
+        let mirror = match BareMirror::ensure(
+            &runner,
+            &cfg,
+            &target.repository.owner,
+            &target.repository.repo,
+            &remote,
+            &target.base_ref,
+        )
+        .await
+        {
+            Ok(mirror) => mirror,
+            Err(err) => {
+                if merge_skip_if_killed(&mut merge_watch, guard, &target, &run_id).await {
+                    return Ok(TickOutcome::Processed);
+                }
+                stop_merge_watch(&mut merge_watch).await;
+                let class = classify_error(&err);
+                return handle_review_infra_or_retry(cfg, guard, &err, class).await;
+            }
+        };
+        if let Err(err) = mirror.fetch_sha(&runner, &target.head_sha).await {
+            if merge_skip_if_killed(&mut merge_watch, guard, &target, &run_id).await {
+                return Ok(TickOutcome::Processed);
+            }
+            stop_merge_watch(&mut merge_watch).await;
+            let class = classify_error(&err);
+            return handle_review_infra_or_retry(cfg, guard, &err, class).await;
+        }
+        mirror
+    };
+
+    let discussion = match fetch_review_discussion(
+        client.as_ref(),
+        &target.repository.owner,
+        &target.repository.repo,
+        target.pull_request,
+    )
+    .await
+    {
+        Ok(d) => d,
+        Err(err) => {
+            if merge_skip_if_killed(&mut merge_watch, guard, &target, &run_id).await {
+                return Ok(TickOutcome::Processed);
+            }
+            stop_merge_watch(&mut merge_watch).await;
+            let class = classify_error(&err);
+            return handle_review_infra_or_retry(cfg, guard, &err, class).await;
+        }
+    };
+
+    // Prior findings from the most recent other-head history
+    // row; a corrupt blob degrades to empty + trace (M14).
+    let prior_findings = {
+        let rows = review_store
+            .history_for_pull_request(&target.repository, target.pull_request)
+            .unwrap_or_default();
+        match rows
+            .iter()
+            .rev()
+            .find(|row| row.head_sha != target.head_sha)
+        {
+            Some(row) => match crate::review::parse_review_result_any(&row.result_json) {
+                Ok(previous) => prior_findings_from(&previous),
+                Err(err) => {
+                    tracing::warn!(
+                        target: "caduceus",
+                        event = "review_prior_history_unparsable",
+                        repo = target.repository.full_name(),
+                        pr = target.pull_request,
+                        error = %err,
+                        "prior history row unparsable; continuing with no prior findings"
+                    );
+                    Vec::new()
+                }
+            },
+            None => Vec::new(),
+        }
+    };
+
+    let prep = match build_prep(
+        &mirror,
+        &runner,
+        &target,
+        PrepInputs {
+            pr_title: pr.title.as_deref().unwrap_or(""),
+            pr_body: pr.body.as_deref().unwrap_or(""),
+            discussion: &discussion,
+            prior_findings,
+            cancel: Some(&run_cancel),
+        },
+    )
+    .await
+    {
+        Ok(prep) => prep,
+        Err(err) => {
+            if merge_skip_if_killed(&mut merge_watch, guard, &target, &run_id).await {
+                return Ok(TickOutcome::Processed);
+            }
+            stop_merge_watch(&mut merge_watch).await;
+            let class = classify_error(&err);
+            return handle_review_infra_or_retry(cfg, guard, &err, class).await;
+        }
+    };
+
+    // Serialize the input envelope host-side and write it into
+    // the run output mount before dispatch (the probe preserves
+    // pre-existing output-dir contents). The redaction secret
+    // is never serialized (C1 omit-and-disclose).
+    let budgets = loop_budgets_for_prep(
+        &prep,
+        std::time::Instant::now() + std::time::Duration::from_secs(cfg.worker_timeout_seconds),
+        crate::infra::config::review_budget_preset(&cfg),
+        &crate::infra::config::review_expert_limits(&cfg),
+    );
+    let input_envelope = crate::executor::oci_tail::WorkerInputEnvelope {
+        prep,
+        voice: crate::executor::oci_tail::WorkerVoiceWire {
+            forbidden_strings: cfg.comment_forbidden_strings.clone(),
+        },
+        instruction: (!cfg.worker_instruction.trim().is_empty())
+            .then(|| cfg.worker_instruction.clone()),
+        budgets: crate::executor::oci_tail::WorkerBudgetsWire::from_loop_budgets(&budgets),
+        merge_base_sha: target.merge_base.clone(),
+        head_sha: target.head_sha.clone(),
+        model,
+        verifier_model,
+        run_id: run_id.clone(),
+    };
+    let output_dir = crate::executor::oci_tail::oci_run_output_dir(guard.state_dir(), &run_id);
+    let prep_written = (|| -> CaduceusResult<()> {
+        std::fs::create_dir_all(&output_dir).map_err(CaduceusError::Io)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&output_dir, std::fs::Permissions::from_mode(0o700));
+        }
+        crate::executor::oci_tail::write_prep_input_envelope(&output_dir, &input_envelope)
+            .map(|_| ())
+    })();
+    if let Err(err) = prep_written {
+        stop_merge_watch(&mut merge_watch).await;
+        let class = classify_error(&err);
+        return handle_review_infra_or_retry(cfg, guard, &err, class).await;
+    }
+
+    let self_exe = match std::env::current_exe() {
+        Ok(p) => p,
+        Err(err) => {
+            let err = CaduceusError::Worktree {
+                context: "tick",
+                stderr: format!("current_exe: {err}"),
+            };
+            stop_merge_watch(&mut merge_watch).await;
+            let class = classify_error(&err);
+            return handle_review_infra_or_retry(cfg, guard, &err, class).await;
+        }
+    };
+    let spec = crate::executor::ExecutorSpec {
+        self_exe,
+        target: crate::executor::WorkTarget::PullRequest(target.clone()),
+        // Binary mode mounts `worktree` as the read-only mirror
+        // host path (see `sandbox_spec::resolve_with_env`).
+        worktree: mirror.path.clone(),
+        run_id: run_id.clone(),
+        context_json: "{}".to_string(),
+        worker_command: cfg.worker_command.clone(),
+        cancellation: run_cancel.clone(),
+    };
+    emit_started(&target, &run_id);
+    let exec_result = services.executor.run(&spec).await;
+    let (merge_killed, merge_sha) = if let Some(watch) = merge_watch.take() {
+        watch.join.abort();
+        let _ = watch.join.await;
+        let killed = watch.killed.load(std::sync::atomic::Ordering::Acquire);
+        let sha = watch.merge_commit_sha.lock().ok().and_then(|g| g.clone());
+        (killed, sha)
+    } else {
+        (false, None)
+    };
+    let exec_outcome = match exec_result {
+        Ok(o) => o,
+        Err(err) => {
+            let class = classify_error(&err);
+            return handle_review_infra_or_retry(cfg, guard, &err, class).await;
+        }
+    };
+    if exec_outcome.outcome.cancelled && merge_killed {
+        emit_cancelled_pr_merged(&target, &run_id, merge_sha.as_deref());
+        let _ = guard.finish_skip("review target gone: merged").await;
+        return Ok(TickOutcome::Processed);
+    }
+    if exec_outcome.outcome.timed_out
+        || exec_outcome.outcome.cancelled
+        || exec_outcome.outcome.disk_pressure
+    {
+        let _ = guard.finish_cancelled().await;
+        return Ok(TickOutcome::Cancelled);
+    }
+
+    // Intake the result envelope as untrusted input: size cap,
+    // strict parse, run binding, inner v3 validation, capture
+    // coherence, host re-scrub — all before anything persists.
+    let expectation = crate::executor::oci_tail::EnvelopeExpectation {
+        run_id: &run_id,
+        head_sha: &target.head_sha,
+        secret: cfg.llm.api_key.as_deref(),
+    };
+    let validated = match crate::executor::oci_tail::parse_worker_output_envelope_file(
+        &exec_outcome.result_path,
+        &expectation,
+    ) {
+        Ok(validated) => validated,
+        Err(err) => {
+            record_llm_failure(&llm_binding, services.clock.as_ref(), classify_error(&err));
+            tracing::error!(
+                target: "caduceus",
+                event = "oci_binary_envelope_rejected",
+                run_id = guard.run_id(),
+                error = %err,
+                "binary OCI result envelope rejected at intake; nothing persisted"
+            );
+            let class = classify_error(&err);
+            return handle_review_infra_or_retry(cfg, guard, &err, class).await;
+        }
+    };
+    let (result, capture) = (validated.result, validated.capture);
+
+    // LLM circuit recording parity with the in-process arm:
+    // a validated envelope is real provider signal (a zero-Ok
+    // partial records by its dominant lane class, not success).
+    let findings_empty = result
+        .review
+        .as_ref()
+        .is_none_or(|review| review.findings.is_empty());
+    let zero_ok_class = zero_ok_dominant_class(
+        &result.meta.lane_failures,
+        &capture.lane_skips,
+        findings_empty,
+    );
+    match &zero_ok_class {
+        Some(class) => record_llm_failure(&llm_binding, services.clock.as_ref(), class.clone()),
+        None => record_llm_success(&llm_binding, services.clock.as_ref()),
+    }
+
+    // Capture persistence is fail-soft and precedes the
+    // history publish (in-process parity).
+    match crate::executor::oci_tail::persist_envelope_capture(guard.state_dir(), &capture, &run_id)
+    {
+        crate::review::engine::capture::CapturePersist::Written(_) => {}
+        crate::review::engine::capture::CapturePersist::Skipped(reason) => {
+            tracing::warn!(
+                target: "caduceus",
+                event = "capture_persist_skipped",
+                reason,
+                "binary OCI capture record not persisted; blob publishes alone"
+            );
+        }
+    }
+
+    // Persist exactly like the in-process arm: history row
+    // first, completion observation, then Done / zero-Ok route.
+    let result_json = match serde_json::to_string(&result) {
+        Ok(json) => json,
+        Err(err) => {
+            let err = CaduceusError::Other(format!("serialize ReviewResultV3: {err}"));
+            let class = classify_error(&err);
+            return handle_review_infra_or_retry(cfg, guard, &err, class).await;
+        }
+    };
+    let row = ReviewHistoryRow {
+        review_run_id: run_id.clone(),
+        repository: target.repository.clone(),
+        pull_request: target.pull_request,
+        head_sha: target.head_sha.clone(),
+        review_generation: claimed.entry.review_generation,
+        completed_at: services.clock.now(),
+        result_json,
+    };
+    if let Err(err) = review_store.append_history(row) {
+        let class = classify_error(&err);
+        return handle_review_infra_or_retry(cfg, guard, &err, class).await;
+    }
+    let review_state = match review_store.review_state(&target.repository, target.pull_request) {
+        Ok(state) => state,
+        Err(err) => {
+            let class = classify_error(&err);
+            return handle_review_infra_or_retry(cfg, guard, &err, class).await;
+        }
+    };
+    if let Some(mut current) = review_state {
+        if current.review_generation == claimed.entry.review_generation {
+            current.last_reviewed_head_sha = Some(target.head_sha.clone());
+            current.last_reviewed_at = Some(services.clock.now());
+            current.last_run_id = Some(run_id.clone());
+            current.last_verdict = result.review.as_ref().map(|r| r.verdict);
+            if let Err(err) = review_store.save_review_state(&current) {
+                let class = classify_error(&err);
+                return handle_review_infra_or_retry(cfg, guard, &err, class).await;
+            }
+        }
+    }
+    if let Some(class) = zero_ok_class {
+        let degraded_text = result.meta.degraded_reason.clone().unwrap_or_default();
+        return finish_zero_ok_partial(&cfg, guard, &target, &run_id, class, &degraded_text).await;
+    }
+    guard.finish_done().await?;
     emit_worker_completed(&target, &run_id);
     match result.review.as_ref().map(|review| review.verdict) {
         Some(Verdict::Pass) => emit_passed(&target, &run_id),

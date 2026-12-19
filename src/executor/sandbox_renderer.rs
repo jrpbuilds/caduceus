@@ -173,8 +173,9 @@ pub fn render_with_env_files(
     //     formats them from the spec without inventing any path.
     argv.push("-v".to_string());
     argv.push(format!(
-        "{}:/workspace:{}",
+        "{}:{}:{}",
         spec.workspace_mount().host_path.display(),
+        spec.workspace_mount().container_path.display(),
         mode(spec.workspace_mount().read_only)
     ));
     argv.push("-v".to_string());
