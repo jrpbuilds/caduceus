@@ -51,6 +51,14 @@ pub const CANONICAL_ENV_KEYS: &[&str] = &[
     "CADUCEUS_RESULT_PATH",
 ];
 
+/// Env keys emitted only for binary-worker (#712) resolutions:
+/// the host-written prep input path and the container-side
+/// mirror path the `worker-run` entrypoint reads. Reserved in
+/// `sandbox.pass_env` at config load (the resolver's canonical
+/// writes are authoritative), but not part of
+/// [`CANONICAL_ENV_KEYS`] — harness resolutions never emit them.
+pub const BINARY_WORKER_ENV_KEYS: &[&str] = &["CADUCEUS_INPUT_PATH", "CADUCEUS_REPO_PATH"];
+
 /// Compat values always present in the OCI worker environment. The
 /// container root filesystem is read-only with a bounded tmpfs at
 /// `/tmp`, so both point there; they are never inherited from the
@@ -475,6 +483,26 @@ pub struct RuntimeFacts {
     /// target-aware: PR worktrees are admitted ONLY under this root
     /// (issue worktrees keep the `workdir_base` rule).
     pub review_worktree_root: Option<PathBuf>,
+    /// Binary-worker mode (#712): the container runs the
+    /// `caduceus worker-run` image entrypoint over a read-only
+    /// bare-mirror mount instead of the harness worker over a
+    /// read-write worktree. Probed from the stanza signal
+    /// ([`crate::executor::oci_tail::binary_worker_mode`]) plus a
+    /// PR-review target.
+    pub binary_worker: bool,
+    /// Bare-mirror root (`<repo_storage_root>/mirrors`) for
+    /// binary-worker PR runs; `None` otherwise. The binary-mode
+    /// allow-list admits the mount host path ONLY under this
+    /// root — read-only-ness does not excuse an unadmitted
+    /// source.
+    pub mirror_root: Option<PathBuf>,
+    /// Fork-quarantine root (`<state_dir>/fork-quarantine`) for
+    /// binary-worker PR runs; `None` otherwise. Fork PRs mount
+    /// the quarantine clone as the bare mirror, outside the
+    /// mirror layout, so the binary-mode allow-list ALSO admits
+    /// the mount host path under this root (gen-1 finding: the
+    /// quarantine path never matched the mirror root alone).
+    pub quarantine_root: Option<PathBuf>,
 }
 
 // ---------------------------------------------------------------------------
@@ -598,15 +626,36 @@ pub fn resolve_with_env(
     //      else). PR runs may NOT use the issue root.
     //    The daemon-owned output dir and `.git` shadow always live
     //    under the daemon state directory.
-    let worktree_admitted = match (&spec.target, &runtime.review_worktree_root) {
-        (crate::executor::WorkTarget::Issue(_), _) => worktree_norm.starts_with(&workdir_base_norm),
-        (crate::executor::WorkTarget::PullRequest(_), Some(root)) => {
-            match lexical_normalize(root) {
-                Some(root_norm) => worktree_norm.starts_with(&root_norm),
-                None => false,
+    let worktree_admitted = if runtime.binary_worker {
+        // Binary-worker PR runs mount the bare mirror read-only:
+        // the host path is admitted ONLY under the mirror root
+        // or the fork-quarantine root (fork PRs mount the
+        // quarantine clone), and the mode is meaningless for
+        // issue targets.
+        matches!(spec.target, crate::executor::WorkTarget::PullRequest(_))
+            && [
+                runtime.mirror_root.as_ref(),
+                runtime.quarantine_root.as_ref(),
+            ]
+            .into_iter()
+            .flatten()
+            .any(|root| {
+                lexical_normalize(root)
+                    .is_some_and(|root_norm| worktree_norm.starts_with(&root_norm))
+            })
+    } else {
+        match (&spec.target, &runtime.review_worktree_root) {
+            (crate::executor::WorkTarget::Issue(_), _) => {
+                worktree_norm.starts_with(&workdir_base_norm)
             }
+            (crate::executor::WorkTarget::PullRequest(_), Some(root)) => {
+                match lexical_normalize(root) {
+                    Some(root_norm) => worktree_norm.starts_with(&root_norm),
+                    None => false,
+                }
+            }
+            (crate::executor::WorkTarget::PullRequest(_), None) => false,
         }
-        (crate::executor::WorkTarget::PullRequest(_), None) => false,
     };
     if !worktree_admitted {
         return Err(undeclared(&runtime.worktree));
@@ -621,17 +670,35 @@ pub fn resolve_with_env(
     // 4. Mounts — exactly one workspace mount and one output mount,
     //    with fixed canonical container paths, plus the optional
     //    read-only `.git` shadow at `/workspace/.git`.
-    let workspace_mount = MountSpec {
-        host_path: worktree_norm,
-        container_path: PathBuf::from(CONTAINER_WORKSPACE_PATH),
-        read_only: false,
+    // Binary-worker mode swaps the read-write worktree surface
+    // for the read-only bare mirror at the mirror container
+    // path (identical `RepoTools` behaviour in-container); the
+    // `.git` shadow is a harness-worktree concept and never
+    // mounts alongside the mirror.
+    let (workspace_mount, git_shadow) = if runtime.binary_worker {
+        (
+            MountSpec {
+                host_path: worktree_norm,
+                container_path: PathBuf::from(crate::executor::oci_tail::CONTAINER_MIRROR_PATH),
+                read_only: true,
+            },
+            None,
+        )
+    } else {
+        (
+            MountSpec {
+                host_path: worktree_norm,
+                container_path: PathBuf::from(CONTAINER_WORKSPACE_PATH),
+                read_only: false,
+            },
+            select_git_shadow(runtime.git_shadow_kind, &shadow_norm),
+        )
     };
     let output_mount = MountSpec {
         host_path: output_norm,
         container_path: PathBuf::from(CONTAINER_OUTPUT_PATH),
         read_only: false,
     };
-    let git_shadow = select_git_shadow(runtime.git_shadow_kind, &shadow_norm);
 
     // 5. Identity — the closed 4-case matrix over
     //    (engine, engine_mode). `uid`/`gid` are always the probed
@@ -822,7 +889,11 @@ pub fn resolve_with_env(
                 ),
                 (
                     "CADUCEUS_WORKTREE_PATH".to_string(),
-                    CONTAINER_WORKSPACE_PATH.to_string(),
+                    if runtime.binary_worker {
+                        crate::executor::oci_tail::CONTAINER_MIRROR_PATH.to_string()
+                    } else {
+                        CONTAINER_WORKSPACE_PATH.to_string()
+                    },
                 ),
                 (
                     "CADUCEUS_RESULT_PATH".to_string(),
@@ -834,6 +905,24 @@ pub fn resolve_with_env(
     };
     for (key, value) in canonical {
         environment.insert(key, normalize_canonical_value(&value));
+    }
+    // Binary-worker conditional keys (authoritative over any
+    // colliding `pass_env` entry, D3 step 3): where the host
+    // tail wrote the prep input envelope and where the
+    // read-only mirror is mounted. Harness resolutions never
+    // emit either key.
+    if runtime.binary_worker {
+        environment.insert(
+            "CADUCEUS_INPUT_PATH".to_string(),
+            format!(
+                "{CONTAINER_OUTPUT_PATH}/{}",
+                crate::executor::oci_tail::PREP_INPUT_FILE_NAME
+            ),
+        );
+        environment.insert(
+            "CADUCEUS_REPO_PATH".to_string(),
+            crate::executor::oci_tail::CONTAINER_MIRROR_PATH.to_string(),
+        );
     }
     // Two compat values, always present (frozen contract): the
     // container rootfs is read-only with a bounded tmpfs at `/tmp`.
@@ -886,8 +975,16 @@ pub fn resolve_with_env(
         &runtime.target,
     );
 
-    // 13. Command — worker argv.
-    let command = runtime.worker_command.clone();
+    // 13. Command — worker argv. Binary-worker mode runs the
+    // image's own exec-form entrypoint (`caduceus worker-run`,
+    // slice 4), so the resolved command is empty and the
+    // renderer emits no `--entrypoint`/args — the stanza's
+    // `worker_command` (the harness argv) is never consulted.
+    let command = if runtime.binary_worker {
+        Vec::new()
+    } else {
+        runtime.worker_command.clone()
+    };
 
     // 14. Name — container name == run_id.
     let name = runtime.run_id.clone();
@@ -948,37 +1045,64 @@ fn check_disjoint(
 
 /// Enforce the writable-surface invariant on a resolved spec:
 ///
-/// - exactly two RW host-backed mounts: `/workspace` and `/output`;
+/// - harness shape: exactly two RW host-backed mounts:
+///   `/workspace` and `/output`; binary shape (#712): the
+///   read-only mirror at the mirror path plus RW `/output`;
 /// - the only extra host-backed mount is the `.git` shadow, and it
-///   is read-only at `/workspace/.git`;
+///   is read-only at `/workspace/.git` (harness shape only);
 /// - the tmpfs set is exactly `[/tmp (tmpfs_mb), /dev/shm (shm_mb)]`.
 ///
 /// A violation returns `OciUndeclaredMount`/`OciMountConflict` —
 /// structurally this can only fire on a future regression inside
 /// `resolve` itself, which is exactly the point.
 fn validate_mount_policy(spec: &SandboxSpec) -> CaduceusResult<()> {
-    // The two writable host-backed surfaces.
-    let writable = [
-        ("workspace", &spec.workspace_mount, "/workspace"),
-        ("output", &spec.output_mount, "/output"),
-    ];
-    for (label, mount, container_path) in writable {
-        if mount.read_only {
-            return Err(CaduceusError::OciMountConflict {
-                detail: format!("the {label} surface must be writable, but {mount:?} is read-only"),
-            });
-        }
-        if mount.container_path != Path::new(container_path) {
-            return Err(CaduceusError::OciMountConflict {
-                detail: format!(
-                    "the {label} surface must target {container_path}, but {:?} was declared",
-                    mount.container_path
-                ),
-            });
-        }
+    // The workspace surface has exactly two legal shapes: the
+    // harness read-write worktree at `/workspace`, or the
+    // binary-worker read-only bare mirror at the mirror path
+    // (#712). `/output` is always the single read-write
+    // host-backed surface in binary mode, and one of two in
+    // harness mode.
+    let workspace_shape_ok = matches!(
+        (
+            spec.workspace_mount.read_only,
+            spec.workspace_mount.container_path.as_path()
+        ),
+        (false, path) if path == Path::new("/workspace")
+    ) || matches!(
+        (
+            spec.workspace_mount.read_only,
+            spec.workspace_mount.container_path.as_path()
+        ),
+        (true, path) if path == Path::new(crate::executor::oci_tail::CONTAINER_MIRROR_PATH)
+    );
+    if !workspace_shape_ok {
+        return Err(CaduceusError::OciMountConflict {
+            detail: format!(
+                "the workspace surface must be the read-write worktree at /workspace or \
+                 the read-only mirror at {}, but {:?} was declared",
+                crate::executor::oci_tail::CONTAINER_MIRROR_PATH,
+                spec.workspace_mount
+            ),
+        });
+    }
+    let binary_shape = spec.workspace_mount.read_only;
+    if spec.output_mount.read_only || spec.output_mount.container_path != Path::new("/output") {
+        return Err(CaduceusError::OciMountConflict {
+            detail: format!(
+                "the output surface must be writable at /output, but {:?} was declared",
+                spec.output_mount
+            ),
+        });
     }
 
-    // The only extra host-backed mount is the read-only `.git` shadow.
+    // The only extra host-backed mount is the read-only `.git` shadow,
+    // and only alongside the harness worktree shape — the binary
+    // shape mounts the bare mirror itself, shadow meaningless.
+    if binary_shape && spec.git_shadow.is_some() {
+        return Err(CaduceusError::OciMountConflict {
+            detail: "the binary mirror shape must not carry a .git shadow mount".to_string(),
+        });
+    }
     if let Some(shadow) = &spec.git_shadow {
         if !shadow.read_only {
             return Err(CaduceusError::OciUndeclaredMount {

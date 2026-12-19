@@ -22,6 +22,21 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/).
   inside the container (see `docs/auto-review.md`). The RepoTools
   git argv surface was audited for the in-container exposure (C5)
   and pinned by tests.
+- **Host OCI binary tail (slice 3/5, #712).** `engine: oci`
+  with the binary-worker stanza (declared `sandbox.model` +
+  dedicated worker key in `sandbox.pass_env`) now dispatches
+  the `worker-run`
+  image entrypoint over a read-only bare-mirror mount: the
+  host serializes `prep-input.json` into the run output
+  mount, and intakes the result envelope as untrusted
+  input — 10 MiB pre-parse cap, strict duplicate-key
+  rejection, `run_id`/`head_sha` run binding, inner-v3-only
+  validation, capture-coherence bounds with pooled-spend
+  recomputation, and host re-scrub before persist.
+  Missing/hostile envelopes are typed execution failures,
+  never empty publishes. The harness shape is unchanged
+  when the stanza signal is absent. Builds on the #710
+  stanza fields and #711 `worker-run` envelope.
 - **Zero-Ok honest partial posting (L4 S5).** A review where no
   finder lane ran Ok and static analysis found nothing no
   longer refuses publication (`NoPublish`): it posts an

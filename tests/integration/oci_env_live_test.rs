@@ -191,6 +191,9 @@ fn live_fixture(
             .join(run_id)
             .join("git-shadow"),
         review_worktree_root: None,
+        binary_worker: false,
+        mirror_root: None,
+        quarantine_root: None,
     };
     // Emulate the daemon-owned shadow artifact the pre-flight would
     // create (the test drives the engine directly, not the executor).

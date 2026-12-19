@@ -82,6 +82,9 @@ fn fixture_with(
             .join(run_id)
             .join("git-shadow"),
         review_worktree_root: None,
+        binary_worker: false,
+        mirror_root: None,
+        quarantine_root: None,
     };
     let spec = caduceus::executor::sandbox_spec::resolve(
         cfg.sandbox(),
@@ -1095,6 +1098,9 @@ fn pr_target_e_fallback_renders_pr_vars_and_no_issue_vars() {
         review_worktree_root: Some(caduceus::repo::review_worktree::review_worktrees_root(
             &cfg.repo_storage_root,
         )),
+        binary_worker: false,
+        mirror_root: None,
+        quarantine_root: None,
     };
     let spec_input = caduceus::executor::ExecutorSpec {
         self_exe: PathBuf::from("/proc/self/exe"),

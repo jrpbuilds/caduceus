@@ -55,6 +55,9 @@ pub fn runtime_facts(cfg: &Config, run_id: &str, worktree: &Path) -> RuntimeFact
         // Issue-shaped fixture default: no review root (PR-review
         // tests set `Some(...)` explicitly).
         review_worktree_root: None,
+        binary_worker: false,
+        mirror_root: None,
+        quarantine_root: None,
     }
 }
 

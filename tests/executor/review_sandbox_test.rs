@@ -63,6 +63,9 @@ fn facts(
             .join(run_id)
             .join("git-shadow"),
         review_worktree_root: review_root,
+        binary_worker: false,
+        mirror_root: None,
+        quarantine_root: None,
     }
 }
 

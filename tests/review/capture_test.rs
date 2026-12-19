@@ -1822,14 +1822,14 @@ fn verifier_effort_matrix_threads_per_row() {
         .iter()
         .map(|(id, _source, expected, _is_static, outcome)| (*id, *expected, *outcome))
         .collect();
-    let mut by_id: std::collections::BTreeMap<&str, Option<&'static str>> =
+    let mut by_id: std::collections::BTreeMap<&str, Option<String>> =
         std::collections::BTreeMap::new();
     let mut by_span: std::collections::BTreeMap<&str, SpanReadOutcome> =
         std::collections::BTreeMap::new();
     for cluster in &record.clusters {
         by_id.insert(
             cluster.representative.finding_id.as_str(),
-            cluster.representative.verifier_effort,
+            cluster.representative.verifier_effort.clone(),
         );
         by_span.insert(
             cluster.representative.finding_id.as_str(),
@@ -1837,7 +1837,7 @@ fn verifier_effort_matrix_threads_per_row() {
         );
     }
     for cluster in &record.dropped {
-        by_id.insert(cluster.finding_id.as_str(), cluster.verifier_effort);
+        by_id.insert(cluster.finding_id.as_str(), cluster.verifier_effort.clone());
         by_span.insert(cluster.finding_id.as_str(), cluster.span_read);
     }
     assert_eq!(by_id.len(), cases.len(), "every matrix row recorded once");
@@ -1848,8 +1848,8 @@ fn verifier_effort_matrix_threads_per_row() {
     );
     for (id, expected_effort, expected_span) in expected {
         assert_eq!(
-            by_id.get(id),
-            Some(&expected_effort),
+            by_id.get(id).map(|value| value.as_deref()),
+            Some(expected_effort),
             "row {id} carries its own constructor's effort"
         );
         assert_eq!(
@@ -1984,7 +1984,7 @@ fn o6_ok_capture_carries_lane_strata_and_echo_verbatim() {
     ];
     let lane_skips = vec![CaptureLaneSkip {
         lane: "security".to_string(),
-        reason: "skipped_deadline",
+        reason: "skipped_deadline".to_string(),
     }];
     // #581: one stats row per usage split, same lane order
     // (the skipped lane has neither split nor stats row).
@@ -2108,7 +2108,7 @@ fn o6_partial_capture_inventory() {
     }];
     let lane_skips = vec![CaptureLaneSkip {
         lane: "security".to_string(),
-        reason: "skipped_deadline",
+        reason: "skipped_deadline".to_string(),
     }];
     let lane_failures = vec![caduceus::review::LaneFailureRecord {
         lane: "performance".to_string(),

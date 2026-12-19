@@ -95,7 +95,7 @@ impl std::fmt::Debug for VerifierInputs<'_> {
 /// so capture writes `"read" | "empty" | "partial" |
 /// "not_attempted" | {"failed": <leg>}` with no custom
 /// serialization.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SpanReadOutcome {
     Read,

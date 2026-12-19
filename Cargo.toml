@@ -751,6 +751,14 @@ name = "review_sandbox_test"
 path = "tests/executor/review_sandbox_test.rs"
 
 [[test]]
+name = "oci_envelope_tail_test"
+path = "tests/worker/oci_envelope_tail_test.rs"
+
+[[test]]
+name = "sandbox_binary_worker_test"
+path = "tests/executor/sandbox_binary_worker_test.rs"
+
+[[test]]
 name = "context_inline_test"
 path = "tests/worker/context_inline_test.rs"
 
