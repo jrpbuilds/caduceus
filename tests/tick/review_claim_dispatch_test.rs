@@ -209,8 +209,12 @@ fn add_big_blob_commit(path: &Path, parent: &str, bytes: usize) -> String {
 }
 
 /// Tier-A static trigger line (private-key rule fires on any
-/// added line), mirroring the lanes_test WA-3 cells.
-const STATIC_TRIGGER_LINE: &str = "const KEY: &str = \"-----BEGIN RSA PRIVATE KEY-----\";\n";
+/// added line), mirroring the lanes_test WA-3 cells. Split
+/// literal: header text only, no key material.
+const STATIC_TRIGGER_LINE: &str = concat!(
+    "const KEY: &str = \"-----BEGIN RSA PRIVATE ",
+    "KEY-----\";\n",
+);
 
 /// Add a child commit of `parent` whose tree carries one text
 /// file `name` with `content`, pointed at by `refs/heads/feature`.

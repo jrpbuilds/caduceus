@@ -22,10 +22,11 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/).
   unreachable from the engine, and static-only and salvaged
   publishes keep their success route. Persisted-wire note:
   the `lane_failure` class taxonomy for `LlmApi` statuses is
-  aligned with the scheduler (400/401/402/403/404/413/422,
-  200 and 3xx now `terminal`; remaining 4xx now
-  `infrastructure`, previously `worker`) — capture schema
-  stays 10 and historical captures are immutable. The WA-3
+  aligned with the scheduler (200, 3xx and
+  400/402/403/404/413/422 move `worker` → `terminal`; 1xx
+  and the remaining 4xx except 429 move `worker` →
+  `infrastructure`; 401, 429 and 5xx unchanged) — capture
+  schema stays 10 and historical captures are immutable. The WA-3
   deadline/ceiling literals are retained byte-exact as
   reserved strings, and `assemble_partial_capture` remains
   as a pinned capture shape with no engine producer.
