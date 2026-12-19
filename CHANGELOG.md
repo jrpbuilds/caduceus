@@ -326,6 +326,12 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/).
 
 ### Changed
 
+- **Large-diff finder prime trim (#747 candidate).** For
+  B2/B3-sized preps the finder prime keeps full diff sections
+  only to a 256 KiB cumulative budget (first file excepted);
+  later files are named as stubs with read tools as the depth
+  path. B0/B1 primes are unchanged. Candidate pending the
+  #740 paired-replay adoption gate.
 - **Finder bucket token walls re-rated to the measured
   burn rate (#608).** Token walls rise from
   1.3M/1.8M/2.6M/3.4M to 2.2M/3.1M/4.0M/5.3M

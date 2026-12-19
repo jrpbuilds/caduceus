@@ -36,6 +36,14 @@ use crate::review::{
 
 /// Hard prompt budget; tail file sections drop first.
 pub const MAX_PROMPT_BYTES: usize = 2 * 1024 * 1024;
+/// Large-diff prime trim budget (#747 candidate): for B2/B3-sized
+/// preps only (see `build_messages`), file diff sections ride
+/// verbatim only up to this cumulative byte budget (first file
+/// excepted, mirroring the diet newest-exemption); later files
+/// are named as stubs so tools remain the depth path. Pending
+/// the #740 paired-replay adoption gate; revert = restore the
+/// pre-candidate loop (budget effectively the 2 MiB ceiling).
+pub const PRIME_TRIM_BUDGET_BYTES: usize = 256 * 1024;
 /// Candidates examined by evidence resolution per response
 /// (security B3): presorted by severity/confidence, the rest
 /// count as over-cap drops before any mirror reads happen.
@@ -824,7 +832,10 @@ fn tail_sample_bytes(text: &str, cap: usize) -> String {
 
 /// Build the two finder messages. File sections for deletions
 /// sort after additions/modifications and drop from the tail
-/// first when the prompt budget binds (M14).
+/// first when the prompt budget binds (M14). Large-diff
+/// preps (past the B1 bucket edges) additionally trim prime
+/// diff sections past `PRIME_TRIM_BUDGET_BYTES` to named
+/// stubs (#747 candidate; B0/B1 primes are unchanged).
 pub fn build_messages(
     prep: &PrepBundle,
     secret: Option<&str>,
@@ -901,27 +912,55 @@ pub fn build_messages(
     // The 2 MiB ceiling covers the WHOLE prompt (system rides
     // first, N6): file sections budget against what remains.
     let user_budget = MAX_PROMPT_BYTES.saturating_sub(system.len());
+    // Large-diff prime trim (#747 candidate): active only past
+    // the B1 bucket edges (the same files/churn bounds
+    // `LoopBudgets::tiered` selects B2/B3 on); B0/B1 primes
+    // keep the pre-candidate assembly unchanged. Applied
+    // uniformly — the untrusted zone is lane-identical, so no
+    // lane is skipped or singled out — and overflow files stay
+    // named (stub) rather than omitted, with read tools as
+    // the depth path.
+    let prime_trim = prep.changed_files.len() > 15 || prep.reviewable_churn() > 1500;
     let mut omitted = 0usize;
+    let mut stubbed = 0usize;
+    let mut diff_bytes = 0usize;
     for file in files {
-        let block = untrusted_block(
-            &format!(
-                "diff for {} ({})",
-                heading_safe_path(&file.path),
-                file.status
-            ),
-            &file.diff,
-            secret,
+        let heading = format!(
+            "diff for {} ({})",
+            heading_safe_path(&file.path),
+            file.status
         );
+        let block = untrusted_block(&heading, &file.diff, secret);
+        if prime_trim && diff_bytes > 0 && diff_bytes + block.len() > PRIME_TRIM_BUDGET_BYTES {
+            let stub_body = format!(
+                "[prime trimmed (#747 candidate): {} added line(s), {} diff bytes; \
+                 use read_file/file_diff tools for the full diff]",
+                file.added_lines.len(),
+                file.diff.len()
+            );
+            let stub = untrusted_block(&heading, &stub_body, secret);
+            user.push_str("\n\n");
+            user.push_str(&stub);
+            stubbed += 1;
+            continue;
+        }
         if user.len() + block.len() + 64 > user_budget {
             omitted += 1;
             continue;
         }
         user.push_str("\n\n");
         user.push_str(&block);
+        diff_bytes += block.len();
     }
     if omitted > 0 {
         user.push_str(&format!(
             "\n\n[{omitted} file section(s) omitted to fit the prompt budget.]"
+        ));
+    }
+    if stubbed > 0 {
+        user.push_str(&format!(
+            "\n\n[{stubbed} file section(s) trimmed in prime under the large-diff \
+             candidate (#747); full diffs remain available via read tools.]"
         ));
     }
     // Global ceiling (spec M4 + N6): meta sections are
