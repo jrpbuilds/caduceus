@@ -503,6 +503,7 @@ fn canonical_load_populates_llm_env() {
     temp_env::with_vars(
         [
             ("CADUCEUS_CONFIG", Some(path_str.as_str())),
+            ("CADUCEUS_GITHUB_TOKEN", Some("test-token")),
             ("CADUCEUS_LLM_MODEL", Some("test-model")),
             ("CADUCEUS_LLM_BASE_URL", Some("https://example.invalid/v1")),
             ("CADUCEUS_LLM_API_KEY", Some("sk-p3")),
