@@ -74,7 +74,7 @@ async fn mock_exchange_sequence(server: &MockServer, tokens: &[&str]) {
                 "token": token,
                 "expires_at": "2030-01-01T00:00:00Z",
             })))
-            .with_priority(index + 1);
+            .with_priority(u8::try_from(index + 1).expect("mock sequence fits u8"));
         if index + 1 < tokens.len() {
             mock = mock.up_to_n_times(1);
         }
