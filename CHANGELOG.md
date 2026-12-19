@@ -432,6 +432,17 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/).
   later files are named as stubs with read tools as the depth
   path. B0/B1 primes are unchanged. Candidate pending the
   #740 paired-replay adoption gate.
+- **Shared multi-entry blob cache for tool reads (#748
+  candidate).** `RepoTools` blob fetches now retain every
+  distinct path per run up to a 64 MiB bound (flush-all on
+  overflow) instead of a single-entry cache, and `read_file`
+  shares the same fetch path as `read_lines`: interleaved
+  verifier evidence windows and cross-lane reads on one path
+  cost one git subprocess pair per path per run. Served bytes
+  are unchanged (errors never cached; validation/deny still
+  first). Saves subprocesses only — sent/counted/billed token
+  metering is unaffected. Pointer-substitution repeats stay
+  gated on #740 paired-replay evidence.
 - **Finder bucket token walls re-rated to the measured
   burn rate (#608).** Token walls rise from
   1.3M/1.8M/2.6M/3.4M to 2.2M/3.1M/4.0M/5.3M
