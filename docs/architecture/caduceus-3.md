@@ -60,9 +60,9 @@ superseded text quoted.
 | R26 | Check lifecycle | Deferred (Phase 4) | State×event table in Phase 4 section |
 | R27 | PAT posture | Accepted | Delete YAML `github_token` rung **in Phase 3** (step S3.2b; Jake, 2026-12-19 Europe/London — supersedes "at cutover" and Phase 6 ownership); env→`gh` deprecated with load-time warnings (S3.2a); App-configured ⇒ App-exclusive hard-fail |
 | R28 | App key naming | Accepted | Exactly one of PEM env var or key path (both/neither = load error; Jake, 2026-12-19 — supersedes "env wins" precedence); key path refused at load when wider than 0600 (S3.3); never inline; PEM never retained or logged |
-| R29 | 401 refresh | Accepted | Refresh-retry-once (Jake, 2026-12-19): GET/PATCH retry once after token refresh (S3.1a); POST only on 401 (S3.1b); mint-endpoint failures take the failure-semantics mint row, not R29 retry; no conditional-GET replay against pre-refresh cache entries |
+| R29 | 401 refresh | Accepted | Refresh-retry-once (Jake, 2026-12-19): GET/PATCH/DELETE (DELETE idempotent) retry once after token refresh (S3.1a); POST only on 401 (S3.1b); mint-endpoint failures take the failure-semantics mint row, not R29 retry; no conditional-GET replay against pre-refresh cache entries |
 | R30 | JWT crate | Accepted | `jsonwebtoken` 12 + `rust_crypto` ratified as shipped (Jake, 2026-12-19); RS256 only (iat backdate 60s, exp 540s); **S5 spike struck** — no spike gate remains |
-| R31 | Empty `watched_repos` | Accepted | Empty = all repositories of the resolved installation(s) via per-owner resolution, paginated with budget guard; non-empty configured list wins — **ratified as shipped (Jake, 2026-12-19)** |
+| R31 | Empty `watched_repos` | Accepted | Empty = all repositories enumerated via the App-credentialed installations listing (JWT-authenticated `/app/installations` pagination, budget-guarded — enumeration, distinct from per-owner resolution on the token-mint path); non-empty configured list wins — **ratified as shipped (Jake, 2026-12-19)** |
 | R32 | Lab commands | Accepted | Daemon config only v1; never PR-head |
 | R33 | Fork lab | Accepted default with note | Preflight recommends separate deny-by-default `lab_fork_policy`; breakdown default follows `allow_fork_prs` — decide at Phase 5.2 |
 | R34 | Lab network | Accepted | Two-phase only (drop single-phase shortcut) |
@@ -598,7 +598,9 @@ shipped enforcement and says so by this dating.
 
 D-list governance (R53C, Jake 2026-12-18 12:23 Europe/London —
 governs over issue #564's original G6 wording, refreshed
-2026-12-19): D5 landed early (`fd48cac`); D7's harness-engine
+2026-12-19): D5 landed early (`fd48cac`); D1/D3/D6 rescoped
+per R53C (generalised tail, PR-arm repurposing,
+mount-enforced RO for C); D7's harness-engine
 removal is a separate post-bake item, not this cutover's
 deletion; Option C (`oci_in_process`) lands opt-in on trunk
 ahead of the cutover branch; the flip remains first on the
@@ -745,20 +747,30 @@ Items marked *(pending slice)* are decided here, not yet code.
   /app/installations/{id}/access_tokens`; PEM converted to
   `EncodingKey` at construction, never retained or logged;
   minted tokens registered as secret values; resolution
-  ambiguity fails closed (no header rather than a
-  wrong-installation token).
+  ambiguity fails closed — no wrong-installation token is
+  ever sent, and under App auth the transport refuses the
+  unauthenticated send instead (#690), so the failure
+  surfaces rather than silently degrading.
 - Discovery shipped (`src/github/poll.rs`): non-empty
-  configured `watched_repos` wins; else all repositories of
-  the resolved installation(s) via per-owner resolution,
-  paginated with budget guard; else `/user/repos` (PAT path).
-  (R31 ratified; R07 amended.)
+  configured `watched_repos` wins; else all repositories
+  enumerated through the App-credentialed installations
+  listing (JWT-authenticated `/app/installations`
+  pagination with budget guard — enumeration, distinct
+  from the per-owner `GET /repos/{owner}/{repo}/installation`
+  resolution used on the token-mint path); else
+  `/user/repos` (PAT path). (R31 ratified; R07 amended.)
 - Git credential pipe shipped: App git username
   `x-access-token`; per-repo credentials delivered via token
   file, not inherited fds. Credential attach is hop-0-only
   (Failure semantics).
-- R27 hard-fail shipped: provider construction failure under
-  a `github_app` block ⇒ credential-less tick, transport
-  refuses unauthenticated fallback (`client_core.rs`).
+- R27 hard-fail shipped: provider resolution/construction
+  failure under a `github_app` block is a hard `Err` at
+  client construction (`auth_from_config(...)?`,
+  `client_core.rs`) — the daemon does not start rather than
+  tick unauthenticated; the git pipe fails closed on the
+  same condition (`54d4216`, `a6a7733`; #685). (Without an
+  App block, static-chain failure keeps the pre-App
+  warn-and-continue behaviour; doctor surfaces the cause.)
   *(env→`gh` warnings: pending S3.2a; YAML rung deletion:
   pending S3.2b.)*
 - Ψ rule (from #693): pagination/credential identity is
@@ -775,10 +787,10 @@ Items marked *(pending slice)* are decided here, not yet code.
 | Failure class | Semantics |
 |---|---|
 | App config invalid at load | Load error; daemon does not start (shipped) |
-| Provider construction fails under `github_app` | Hard-fail closed: tick proceeds credential-less, transport refuses anonymous fallback, warning surfaced (shipped, #685/#690) |
+| Provider construction fails under `github_app` | **Hard `Err` at client construction — daemon does not start** (never credential-less ticking under App auth; shipped #685 via `auth_from_config(...)?`; git pipe fails closed on the same condition). Transport refusal (#690) covers empty identity at send time (Ψ rule) — a distinct layer |
 | Installation resolution ambiguous/failed for a repo | **Per-repo skip, fail-closed**: no header sent for that repo; tick continues for other repos (shipped fail-closed; tick disposition adopted here) |
 | Token exchange (mint) fails (incl. 401 at mint, 5xx) | **Warn-and-continue per repo, in budget**: never blocks other repos, never R29-retried at the mint endpoint itself |
-| 401 on an authenticated call | Refresh-retry-once: GET/PATCH (S3.1a), POST only on 401 (S3.1b); a second 401 surfaces as an error — no loop |
+| 401 on an authenticated call | Refresh-retry-once: GET/PATCH/DELETE (S3.1a, DELETE idempotent), POST only on 401 (S3.1b); a second 401 surfaces as an error — no loop |
 | Empty identity reaches transport (Ψ class) | Refuse the unauthenticated send under App auth; never fall through to a legacy/anonymous path (shipped; #689 residual hardening) |
 | Origin gate rejects URL | Refuse (credential-scoping; shipped) |
 | Redirect hop ≥1 | **Hop-0-only attach (pinned)**: a same-origin 301 (repo rename) is followed without credentials and surfaces visibly (refusal/failure), never by leaking the token to a new hop target (S3.1a pins hop behaviour) |
@@ -803,6 +815,7 @@ must not request Issues-write. Required set:
 | Pull requests | Read + write | Discovery; sticky publish/patch |
 | Issues | Read only — **never write** (R43) | Conversation reads |
 | Checks | Read + write | Granted at install now (Phase 4 presentation; avoids re-consent) |
+| Commit statuses | Read-only | Shipped `ci_status` reads it on every head — removal breaks the CI gate; retained (Jake, 2026-12-19, on Otto's flag) |
 | Members/organisation | None | — |
 
 An under-scoped install must surface through the Failure
@@ -850,7 +863,7 @@ coordinator ruling.
 
 | Step | What | Acceptance |
 |---|---|---|
-| S3.1a 401 refresh core (GET/PATCH) | On 401 from an App-authenticated GET/PATCH: invalidate the cached installation token, re-mint, retry **once**. The retry never replays a conditional GET against a pre-refresh cache entry (entry invalidated on 401). Redirect hops receive no credentials (hop-0-only pin). Mechanism and interception are one slice — invalidate-without-retry churns, retry-without-invalidate loops on a stale token; neither half lands alone | Transport-level wiremock pins: 401→refresh→200 for GET and PATCH; second 401 surfaces error (no loop); conditional-request replay pin; hop-1 carries no credential pin; PAT path unchanged |
+| S3.1a 401 refresh core (GET/PATCH/DELETE) | On 401 from an App-authenticated GET/PATCH/DELETE: invalidate the cached installation token, re-mint, retry **once** (DELETE is idempotent — included in the matrix per Maya fixtures A18a/A18b). The retry never replays a conditional GET against a pre-refresh cache entry (entry invalidated on 401). Redirect hops receive no credentials (hop-0-only pin). Mechanism and interception are one slice — invalidate-without-retry churns, retry-without-invalidate loops on a stale token; neither half lands alone | Transport-level wiremock pins: 401→refresh→200 for GET, PATCH and DELETE; second 401 surfaces error (no loop); conditional-request replay pin; hop-1 carries no credential pin; PAT path unchanged |
 | S3.1b POST-on-401 | Extend retry-once to POST **only** when the failure was 401 (publish/create calls). Non-401 POST failures are never retried (no double-send exposure) | Pins: POST 401→refresh→retry succeeds exactly once; 5xx/timeout POST never retried; recorded requests show no duplicate create. Depends on S3.1a; freeze rule applies |
 | S3.2a env→`gh` deprecation warnings | Load-time warning when the `gh` rung resolves a token (surface = config load / token resolution; no doctor surface). Behaviour otherwise unchanged | Pins: `gh`-rung resolution warns; App-configured and env paths unaffected; existing App hard-fail pins stay green |
 | S3.2b YAML `github_token` rung deletion | Delete the YAML rung (config field + resolution chain) **in Phase 3** (gate ruling superseding R27's "at cutover" and Phase 6 ownership). A config still carrying the rung fails load with an error pointing at App config / env migration; operator docs updated in the same PR | Pins: YAML rung rejected at load with the migration message; env-PAT (no App block) still loads; App paths unaffected. After S3.2a; breaking config change, called out in the PR |
@@ -886,7 +899,8 @@ this section.
 - Sequencing: formalise-now — S3.1a/S3.2a/S3.3 pre-flip
   (file-disjoint), S3.4a–S3.4c after the §2.5 flip, freeze
   rule as in Steps.
-- Discovery: shipped per-owner semantics ratified (R31);
+- Discovery: shipped semantics ratified (R31 — App-credentialed
+  enumeration; per-owner resolution is the token-mint path);
   R07 amended to match (single App, per-owner resolution).
 - PAT posture: YAML rung deletion lands **in Phase 3**
   (S3.2b), not Phase 6; `gh` rung deprecated by load-time
@@ -895,12 +909,14 @@ this section.
   supersession land together (S3.4a), rerun trust separate
   (S3.4b), duplicate convergence conditional (S3.4c).
 - JWT: shipped RS256/`jsonwebtoken` ratified; S5 spike
-  struck (R30 amended). 401 matrix adopted (S3.1a/S3.1b;
-  R29 amended).
+  struck (R30 amended). 401 matrix adopted (S3.1a/S3.1b,
+  DELETE included as idempotent; R29 amended).
 - Key custody: exactly-one source stands (R28 amended);
   wider-than-0600 key files refused at load (S3.3).
-- Permissions: manifest above adopted; Checks granted at
-  install. No keygen command — R47 manual interim stands.
+- Permissions: manifest above adopted (incl. Commit
+  statuses read-only — shipped `ci_status` reads it on
+  every head; Otto's flag, Jake 2026-12-19); Checks granted
+  at install. No keygen command — R47 manual interim stands.
 - Failure semantics: table above adopted (resolution =
   per-repo skip fail-closed; mint = warn-and-continue per
   repo, in budget; hop-0-only credential attach pinned).
