@@ -8,6 +8,15 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/).
 
 ### Added
 
+- **Capture schema v12: leg-weight stamp + L2-S5 prep facts.**
+  Capture schema bumps to 12, the version this release writes:
+  each record now echoes the leg-weight reporting stamp
+  (`leg_weight_stage` + `leg_weight_stamp`, for paired-replay
+  arm reconstruction) and the L2-S5 prep facts (raw changed
+  and reviewable file counts, total churn, priority-set
+  size, sampled flag, plus per-lane `examined_priority_count`;
+  CAD-111). All fields are serde-defaulted and visibility
+  only; historical captures are immutable.
 - **`gh` credential rung deprecation warning (S3.2a).** Resolving
   a GitHub token through `gh auth token` now logs a load-time
   deprecation warning naming the migration (GitHub App config or
@@ -71,7 +80,7 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/).
   400/402/403/404/413/422 move `worker` → `terminal`; 1xx
   and the remaining 4xx except 429 move `worker` →
   `infrastructure`; 401, 429 and 5xx unchanged) — capture
-  schema stays 10 and historical captures are immutable. The WA-3
+  schema stays 12 and historical captures are immutable. The WA-3
   deadline/ceiling literals are retained byte-exact as
   reserved strings, and `assemble_partial_capture` remains
   as a pinned capture shape with no engine producer.
@@ -105,8 +114,8 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/).
   full contention at the recommended B0/B1 shape (cap equals
   the summed lane walls) the stop line sits at the cap less
   the other lanes' floors, so only hot pools bind; capture
-  schema bumps to v10 (the `pool` break reason) — the version
-  this release writes.
+  schema bumps to v10 (the `pool` break reason), superseded
+  within this release by v12 (see the v12 entry above).
 - **USD footer spend line in published reviews (#658).** When a
   `usd_ceiling` is set, the sticky comment footer now shows pooled
   judged spend against the ceiling at standard rates with the

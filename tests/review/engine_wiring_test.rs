@@ -26,7 +26,7 @@ use caduceus::worktree::GitRunner;
 mod fixtures;
 
 use fixtures::tempdir;
-use fixtures::{FakeClient, FakeStep as Step};
+use fixtures::{tool_response, FakeClient, FakeStep as Step};
 use std::path::Path;
 use std::process::Command;
 use std::time::{Duration, Instant};
@@ -1733,5 +1733,84 @@ async fn f7_exempt_row_fields_conjoin() {
         cluster.static_tier.as_deref(),
         Some("A"),
         "f7 capture tier set for the same row"
+    );
+}
+
+/// L2-S5 wiring (CAD-111): `run_engine` threads prep facts
+/// onto the capture record and fills each lane row's
+/// `examined_priority_count` from the tap read set ∩ the
+/// priority set. Priority cap 4 of 6 reviewable files
+/// (`max_calls` 10 → ceil(0.4 × 10)); the correctness lane
+/// reads main + extra_a (priority) and extra_e (outside
+/// the cap), so its count is 2.
+#[tokio::test]
+async fn v12_prep_facts_and_examined_priority_wired() {
+    let root = tempdir("l2s5-wiring");
+    let h = harness_files(
+        &root,
+        "",
+        &[
+            ("src/extra_a.rs", "pub fn a() {}\n"),
+            ("src/extra_b.rs", "pub fn b() {}\n"),
+            ("src/extra_c.rs", "pub fn c() {}\n"),
+            ("src/extra_d.rs", "pub fn d() {}\n"),
+            ("src/extra_e.rs", "pub fn e() {}\n"),
+            ("Cargo.lock", "version = 3\n"),
+        ],
+    )
+    .await;
+    let prep = prep_for(&h).await;
+    let client = FakeClient::laned_steps(
+        vec![
+            Step::Ok(tool_response(
+                "c1",
+                "read_file",
+                r#"{"path":"src/main.rs"}"#,
+            )),
+            Step::Ok(tool_response(
+                "c2",
+                "read_file",
+                r#"{"path":"src/extra_a.rs"}"#,
+            )),
+            Step::Ok(tool_response(
+                "c3",
+                "read_file",
+                r#"{"path":"src/extra_e.rs"}"#,
+            )),
+            Step::Ok(resp(&findings_body(&[]), "finder-model")),
+        ],
+        vec![],
+        vec![],
+        vec![Step::Ok(resp(
+            &verifier_body("confirmed", 95, "Confirmed by reread.", true),
+            "verifier-model",
+        ))],
+    );
+    let mut inputs = base_inputs(&h.cfg);
+    inputs.use_tools = true;
+    inputs.budgets.max_calls = 10;
+    let (_result, capture) = run_engine(&client, &prep, &h.tools, &inputs)
+        .await
+        .expect("s5 wiring run");
+    assert_eq!(capture.reviewable_files, 6, "six reviewable prep files");
+    assert_eq!(
+        capture.changed_files, 7,
+        "raw count includes the skipped Cargo.lock"
+    );
+    assert_eq!(
+        capture.total_churn,
+        prep.reviewable_churn() as u32,
+        "churn echoes the bucket-derivation input"
+    );
+    assert_eq!(capture.priority_set_size, 4, "cap is ceil(0.4 x calls)");
+    assert!(capture.sampled, "priority set smaller than reviewable set");
+    let row = capture
+        .finder_lane_loop_stats
+        .iter()
+        .find(|row| row.lane == "core/correctness")
+        .expect("correctness lane stats row present");
+    assert_eq!(
+        row.examined_priority_count, 2,
+        "lane read main + extra_a inside the cap, extra_e outside"
     );
 }

@@ -479,6 +479,18 @@ pub async fn run_engine<C: ChatClient>(
     // lanes plus each launched lane's dominant stop label.
     let mut examined_paths: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut lane_stops: Vec<(String, &'static str)> = Vec::new();
+    // L2-S5: the priority set (same cap the coverage report
+    // judges against below) for per-lane examined-priority
+    // counts on the capture rows.
+    let priority_paths: std::collections::HashSet<&str> = prep
+        .changed_files
+        .iter()
+        .take(synth::priority_set_size(
+            prep.changed_files.len(),
+            inputs.budgets.max_calls,
+        ))
+        .map(|file| file.path.as_str())
+        .collect();
     for outcome in lane_outcomes {
         let lane = outcome.lane;
         match outcome.result {
@@ -490,7 +502,10 @@ pub async fn run_engine<C: ChatClient>(
                     usage_responses: outcome.usage_responses.clone(),
                 });
                 if let Some(stats) = &outcome.loop_stats {
-                    lane_loop_stats.push(capture::CaptureLaneLoopStats::from_tap(lane.id, stats));
+                    let mut row = capture::CaptureLaneLoopStats::from_tap(lane.id, stats);
+                    row.examined_priority_count =
+                        capture::examined_priority_count(&stats.paths_read, &priority_paths);
+                    lane_loop_stats.push(row);
                     examined_paths.extend(stats.paths_read.iter().cloned());
                     lane_stops.push((lane.id.to_string(), stats.break_reason.as_str()));
                 }
@@ -1171,6 +1186,13 @@ pub async fn run_engine<C: ChatClient>(
             .micro_usd
             .saturating_add(verifier_usd.micro_usd)
             .saturating_add(synth_usd.micro_usd),
+        prep_facts: capture::CapturePrepFacts {
+            changed_files: (prep.changed_files.len() + prep.skipped_files.len()) as u32,
+            reviewable_files: prep.changed_files.len() as u32,
+            total_churn: prep.reviewable_churn() as u32,
+            priority_set_size: coverage.priority_set as u32,
+            sampled: coverage.sampled,
+        },
         leg_weight_stage: capture::LEG_WEIGHT_STAGE_REPORTING.to_string(),
         leg_weight_stamp: capture::leg_weight_stamp(finder_rates, verifier_rates),
     });
