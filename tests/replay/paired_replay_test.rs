@@ -1832,7 +1832,8 @@ fn aa_control_and_sent_trim_basis() {
     );
     let exec = FakeReplayExecutor::new(outcomes);
     let run = run_pair_aa(&exec, &pair);
-    let arms: Vec<&str> = exec.calls().iter().map(|c| c.1.as_str()).collect();
+    let calls = exec.calls();
+    let arms: Vec<&str> = calls.iter().map(|c| c.1.as_str()).collect();
     assert_eq!(arms, vec!["A", "A2"]);
     assert!(run.a.is_complete() && run.b.is_complete());
 
