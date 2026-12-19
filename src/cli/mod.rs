@@ -87,7 +87,8 @@ pub enum Command {
     /// (retaining in-flight reviews across iterations).
     Run {
         /// Loop ticks in-process until SIGINT/SIGTERM instead of
-        /// exiting after a single tick.
+        /// exiting after a single tick. Transient tick failures
+        /// warn and continue; terminal errors exit non-zero.
         #[arg(long = "loop")]
         loop_mode: bool,
     },

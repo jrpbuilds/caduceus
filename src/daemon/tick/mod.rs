@@ -67,7 +67,7 @@ use tracing::info;
 use ulid::Ulid;
 
 use crate::daemon::orchestration::{
-    classify_error, ActiveRunGuard, ReviewRunGuard, Services, SystemClock,
+    classify_error, ActiveRunGuard, FailureClass, ReviewRunGuard, Services, SystemClock,
 };
 use crate::daemon::tick::pr_surface::PrListCache;
 use crate::github::poll::discover_watched_repos;
@@ -242,6 +242,18 @@ pub fn run_blocking(cfg: Config, long_lived: bool) -> CaduceusResult<TickOutcome
     outcome
 }
 
+/// Whether a tick error escaping `tick_inner` is fatal
+/// enough to exit the long-lived process (Terminal class:
+/// refuse-to-operate — retry cannot fix it, so surface it)
+/// instead of warn-and-continue. Transient classes
+/// (Infrastructure — GitHub secondary rate limits surface
+/// here as `GitHubApi` 403 — Worker, RateLimit,
+/// Cancellation) keep the loop alive; `tick_inner` already
+/// persisted the failure and the cadence gate paces retries.
+pub fn tick_error_exits(err: &CaduceusError) -> bool {
+    matches!(classify_error(err), FailureClass::Terminal)
+}
+
 /// Like [`run`] but accepts a pre-loaded [`Config`] and a
 /// [`CancellationToken`]. Tests use this signature so they
 /// can drive a tick with a custom config and cancel the
@@ -303,14 +315,16 @@ pub async fn run_with_config(
                 if cancellation.is_cancelled() {
                     break Ok(TickOutcome::Cancelled);
                 }
-                // A failed tick must not exit the long-lived
-                // daemon: tick_inner already persisted the
-                // failure (finish_tick_failure), the cadence
-                // gate paces retries, and transient classes
-                // (GitHub secondary rate limits surface as
-                // GitHubApi 403 / Infrastructure) clear on
-                // their own. Warn and iterate instead of
-                // crash-looping the process.
+                // Terminal (refuse-to-operate) tick errors
+                // still exit so the operator/supervisor sees
+                // them; transient classes warn and iterate:
+                // tick_inner already persisted the failure
+                // (finish_tick_failure), the cadence gate
+                // paces retries, and conditions like GitHub
+                // secondary rate limits clear on their own.
+                if tick_error_exits(&err) {
+                    break Err(err);
+                }
                 tracing::warn!(error = %err, "tick failed; continuing long-lived loop");
             }
         }

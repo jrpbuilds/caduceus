@@ -64,6 +64,12 @@ permits and per-repo cap), and shutdown drains in-flight work under
 `drain_timeout_seconds`. Use it under a supervisor instead of a
 fresh-process-per-tick cron loop when same-repo reviews should overlap.
 
+A tick that fails transiently (for example a GitHub secondary rate limit)
+is logged and the loop continues to the next paced iteration; only
+terminal (refuse-to-operate) tick errors exit the process non-zero for
+the supervisor to surface. Cancellation (SIGINT/SIGTERM) drains
+in-flight work and exits `0`.
+
 ## status [--json]
 
 Report daemon state: issue-queue phase counts, **review-queue phase counts**

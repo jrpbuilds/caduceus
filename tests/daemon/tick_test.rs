@@ -1318,6 +1318,35 @@ async fn run_with_config_long_lived_cancels_promptly_when_idle() {
     assert!(matches!(joined, Ok(TickOutcome::Cancelled)), "{joined:?}");
 }
 
+#[test]
+fn tick_error_exits_only_for_terminal_class() {
+    // Gen-1 warning pin: transient tick errors warn-and-
+    // continue in the long-lived loop; only Terminal
+    // (refuse-to-operate) errors exit the process.
+    assert!(
+        !caduceus::tick::tick_error_exits(&CaduceusError::GitHubApi {
+            status: 403,
+            message: "secondary rate limit exceeded".to_string(),
+        }),
+        "secondary-rate-limit 403 (Infrastructure) must not exit the loop"
+    );
+    assert!(
+        caduceus::tick::tick_error_exits(&CaduceusError::LlmApi {
+            status: 401,
+            message: "bad credentials".to_string(),
+        }),
+        "deterministic LLM auth fault (Terminal) must exit the loop"
+    );
+    assert!(
+        !caduceus::tick::tick_error_exits(&CaduceusError::RateLimited {
+            reset_at: 60,
+            remaining: 0,
+            limit: None,
+        }),
+        "typed primary rate limit is not terminal"
+    );
+}
+
 #[tokio::test]
 async fn run_with_config_long_lived_continues_after_tick_errors() {
     // Regression (#750 crash-loop): a tick whose GitHub poll
