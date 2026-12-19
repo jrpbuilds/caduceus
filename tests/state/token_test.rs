@@ -193,11 +193,11 @@ fn gh_cli_used_when_no_config_or_env_set() {
 
 #[test]
 #[serial]
-fn fallback_chain_skips_blank_env_levels() {
-    // Blank env vars, then a working gh: we
+fn fallback_chain_skips_blank_levels() {
+    // Empty preset field, blank env vars, then a working gh. We
     // confirm that empty env vars do not block the chain.
     let cfg = Config {
-        github_token: None,
+        github_token: Some(String::new()),
         ..Config::test_defaults(&tempdir("token"))
     };
     let env = MapEnv::with(&[("CADUCEUS_GITHUB_TOKEN", "   "), ("GITHUB_TOKEN", "")]);
@@ -211,6 +211,23 @@ fn fallback_chain_skips_blank_env_levels() {
     let resolved = resolve(cfg, &env, &runner);
     assert_eq!(resolved.token, "real-token");
     assert_eq!(resolved.source, TokenSource::GhCli);
+}
+
+#[test]
+#[serial]
+fn whitespace_only_preset_field_is_treated_as_unset() {
+    let cfg = Config {
+        github_token: Some("   ".to_string()),
+        ..Config::test_defaults(&tempdir("token"))
+    };
+    let env = MapEnv::default();
+    let runner = StubGh { output: Err(()) };
+    let err = resolve_or_err(cfg, &env, &runner);
+    let msg = format!("{err:?}");
+    assert!(
+        msg.contains("`gh` executable not found") || msg.contains("`gh auth token`"),
+        "got: {msg}"
+    );
 }
 
 // gh CLI failure modes
