@@ -257,6 +257,12 @@ async fn unparseable_pem_file_fails_with_config_without_http() {
     let state_dir = tempdir("app-guard-bad-pem");
     let key_path = state_dir.join("not-a-key.pem");
     std::fs::write(&key_path, "this is not a PEM\n").expect("junk key file writes");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600))
+            .expect("chmod key fixture to 0600");
+    }
     let mut cfg = Config::test_defaults(&state_dir);
     cfg.api_base = server.uri();
     cfg.github_app = Some(GitHubAppConfig {

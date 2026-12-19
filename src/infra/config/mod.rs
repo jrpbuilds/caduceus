@@ -143,15 +143,12 @@ impl GitHubAppConfig {
     /// Load the PEM private key from the configured source. The
     /// returned value is secret: callers register it with
     /// `register_secret_value` and never log it. Errors name only
-    /// the source (path or env var name), never key material.
+    /// the source (path or env var name), never key material. A
+    /// key file wider than 0600 is refused before reading (S3.3);
+    /// env-sourced keys are unaffected.
     pub fn load_private_key_pem(&self, env: &dyn token::TokenEnv) -> CaduceusResult<String> {
         if let Some(path) = &self.private_key_path {
-            let pem = std::fs::read_to_string(path).map_err(|err| {
-                CaduceusError::TokenResolution(format!(
-                    "github_app private key read failed for {}: {err}",
-                    path.display()
-                ))
-            })?;
+            let pem = read_private_key_file(path)?;
             return non_empty_pem(pem).ok_or_else(|| {
                 CaduceusError::TokenResolution(format!(
                     "github_app private key at {} is empty",
@@ -201,6 +198,63 @@ fn env_name_worker_visible(name: &str, allowlist: &[String]) -> bool {
             entry == name
         }
     })
+}
+
+/// Read the PEM at *path*, refusing a file wider than 0600
+/// before any key material is read (R28 as amended, S3.3):
+/// group/other permission bits are an operator
+/// misconfiguration that fails at load rather than loading
+/// silently. The mode is taken from the opened handle so the
+/// check and the read cover the same file. Errors name only
+/// the path (and, for a refusal, the mode) — never key
+/// material.
+fn read_private_key_file(path: &Path) -> CaduceusResult<String> {
+    use std::io::Read;
+
+    let mut file = std::fs::File::open(path).map_err(|err| {
+        CaduceusError::TokenResolution(format!(
+            "github_app private key read failed for {}: {err}",
+            path.display()
+        ))
+    })?;
+    #[cfg(unix)]
+    {
+        let metadata = file.metadata().map_err(|err| {
+            CaduceusError::TokenResolution(format!(
+                "github_app private key read failed for {}: {err}",
+                path.display()
+            ))
+        })?;
+        refuse_wide_key_file(&metadata, path)?;
+    }
+    let mut pem = String::new();
+    file.read_to_string(&mut pem).map_err(|err| {
+        CaduceusError::TokenResolution(format!(
+            "github_app private key read failed for {}: {err}",
+            path.display()
+        ))
+    })?;
+    Ok(pem)
+}
+
+/// Refuse a key file carrying any group/other permission bits
+/// — wider than 0600 (R28 as amended, S3.3). 0600 and tighter
+/// (e.g. 0400) load; anything readable by group or other is
+/// refused by name and mode only.
+#[cfg(unix)]
+fn refuse_wide_key_file(metadata: &std::fs::Metadata, path: &Path) -> CaduceusResult<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let mode = metadata.permissions().mode() & 0o777;
+    if mode & 0o077 != 0 {
+        return Err(CaduceusError::TokenResolution(format!(
+            "github_app private key file {} has mode {mode:04o}; \
+             wider than 0600 refused — chmod 600 {}",
+            path.display(),
+            path.display()
+        )));
+    }
+    Ok(())
 }
 
 fn non_empty_pem(pem: String) -> Option<String> {
