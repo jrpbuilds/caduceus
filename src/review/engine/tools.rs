@@ -94,6 +94,12 @@ impl ReadLinesError {
 /// Single-entry path -> blob-bytes cache shared across clones.
 type BlobCache = std::sync::Arc<std::sync::Mutex<Option<(String, std::sync::Arc<Vec<u8>>)>>>;
 
+/// Memoised `read_lines` slices by exact call inputs, shared
+/// across clones (alias keeps the field type under clippy's
+/// complexity threshold).
+type LinesCache =
+    std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, (Vec<String>, u32)>>>;
+
 /// Mirror-backed tools pinned to one `(merge_base, head_sha)`.
 #[derive(Clone)]
 pub struct RepoTools {
@@ -129,8 +135,7 @@ pub struct RepoTools {
     result_cache: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, ToolResult>>>,
     /// Memoised Ok `read_lines` slices by `(path, start, end)`;
     /// same pinned-mirror argument as `result_cache`.
-    lines_cache:
-        std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, (Vec<String>, u32)>>>,
+    lines_cache: LinesCache,
 }
 
 impl std::fmt::Debug for RepoTools {
