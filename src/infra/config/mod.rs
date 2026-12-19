@@ -245,7 +245,7 @@ fn read_private_key_file(path: &Path) -> CaduceusResult<String> {
 fn refuse_wide_key_file(metadata: &std::fs::Metadata, path: &Path) -> CaduceusResult<()> {
     use std::os::unix::fs::PermissionsExt;
 
-    let mode = metadata.permissions().mode();
+    let mode = metadata.permissions().mode() & 0o777;
     if mode & 0o077 != 0 {
         return Err(CaduceusError::TokenResolution(format!(
             "github_app private key file {} has mode {mode:04o}; \
