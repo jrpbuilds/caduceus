@@ -41,9 +41,9 @@ use std::time::Instant;
 use serde_json::Value;
 
 use super::finder::{
-    build_messages, drop_label, parse_candidates, resolve_candidates, CandidateCapture,
-    CapturedDrop, FinderInputs, FinderLoopStats, FinderOutcome, LoopBreakReason, StallNudgeOutcome,
-    DROP_OVER_CAP,
+    build_messages, drop_label, heading_safe_path, parse_candidates, resolve_candidates,
+    CandidateCapture, CapturedDrop, FinderInputs, FinderLoopStats, FinderOutcome, LoopBreakReason,
+    StallNudgeOutcome, DROP_OVER_CAP,
 };
 use super::lanes::{LaneDef, MAX_FINDINGS_PER_LANE};
 use super::prep::PrepBundle;
@@ -141,8 +141,9 @@ pub struct LoopBudgets {
     pub diet_retain_keys: usize,
     /// L2 coverage-nudge prototype switch (B3 lab soak,
     /// CAD-111): when true, the finder loop fires a one-shot
-    /// priority-coverage inventory nudge at >=75% rounds with
-    /// <50% of priority files examined (L2 design section
+    /// priority-coverage inventory nudge once at least 75% of
+    /// the round budget has run, with under half of priority
+    /// files examined (L2 design section
     /// 2.1(2)). Lab prototype only: production paths never
     /// set it, and firing is not capture-recorded until the
     /// S2 landing rides its schema bump (soak plan
@@ -999,8 +1000,9 @@ fn canonical_arguments(raw: &str) -> String {
 
 /// L2 coverage-nudge prototype fire condition (B3 lab
 /// soak, CAD-111; L2 design section 2.1(2)): enabled, not
-/// yet fired, at least 75% through the round budget, and
-/// under half the priority set examined. Pure predicate so
+/// yet fired, at least 75% through the round budget (keyed
+/// on rounds elapsed, not rounds remaining), and under half
+/// the priority set examined. Pure predicate so
 /// the soak runner can pin the boundary matrix without a
 /// live model; the production S2 landing reuses it verbatim.
 pub fn coverage_nudge_should_fire(
@@ -1251,10 +1253,13 @@ pub(crate) async fn run_finder_loop<C: ChatClient>(
                 changed_paths.len(),
             ) {
                 coverage_nudged = true;
-                let unexamined: Vec<&str> = prep
+                // Prep paths are attacker-controlled: render
+                // only the heading-safe form (control chars and
+                // backticks neutralised), as in diff headings.
+                let unexamined: Vec<String> = prep
                     .changed_files
                     .iter()
-                    .map(|file| file.path.as_str())
+                    .map(|file| heading_safe_path(&file.path))
                     .filter(|path| !paths_read.iter().any(|read| read == path))
                     .take(10)
                     .collect();

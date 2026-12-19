@@ -53,7 +53,7 @@ use std::time::{Duration, Instant};
 use caduceus::infra::config::{Config, LlmConfig};
 use caduceus::infra::error::CaduceusResult;
 use caduceus::llm::client::ChatClient;
-use caduceus::llm::types::{ChatMessage, ChatRequest, ChatResponse};
+use caduceus::llm::types::{ChatMessage, ChatRequest, ChatResponse, Role};
 use caduceus::llm::ReqwestChatClient;
 use caduceus::repo::mirror::BareMirror;
 use caduceus::review::engine::capture::CaptureRecord;
@@ -731,7 +731,9 @@ const COVERAGE_NUDGE_PREFIX: &str = "Coverage inventory:";
 
 /// Runner-side firing observation (B3.1): wraps the lab
 /// client and records the first outgoing request carrying
-/// the coverage-nudge inventory text. `nudge_round` in
+/// a user message that starts with the coverage-nudge
+/// inventory prefix (tool-result/prose mentions do not
+/// count). `nudge_round` in
 /// the emitted row is that request's 0-based ordinal
 /// among ALL sends in the run (finder lanes interleave,
 /// verifier/synth sends share the client), so it bounds
@@ -786,9 +788,10 @@ impl<C: ChatClient> ChatClient for NudgeSpyClient<C> {
             state.sends += 1;
             if state.first_nudge_send.is_none()
                 && request.messages.iter().any(|m| {
-                    m.content
-                        .as_deref()
-                        .is_some_and(|c| c.contains(COVERAGE_NUDGE_PREFIX))
+                    m.role == Role::User
+                        && m.content
+                            .as_deref()
+                            .is_some_and(|c| c.starts_with(COVERAGE_NUDGE_PREFIX))
                 })
             {
                 state.first_nudge_send = Some(ordinal);
@@ -1224,7 +1227,12 @@ fn git_show(work: &Path, sha: &str, path: &str) -> Option<String> {
 #[tokio::test]
 async fn frozen_case_round_trips_through_builder_and_prep() {
     let cases = load_cases();
-    let case = &cases[0];
+    for case in &cases {
+        round_trip_one_case(case).await;
+    }
+}
+
+async fn round_trip_one_case(case: &LabCase) {
     let built = build_case_repo(case);
     let work = built.root.join("work");
     let (_cfg, _runner, _tools, prep) = build_case_prep(case, &built).await;
@@ -1299,7 +1307,7 @@ async fn frozen_case_round_trips_through_builder_and_prep() {
 
 #[tokio::test]
 async fn nudge_spy_records_first_carrying_send() {
-    let responses: Vec<CaduceusResult<ChatResponse>> = (0..4)
+    let responses: Vec<CaduceusResult<ChatResponse>> = (0..8)
         .map(|i| {
             Ok(fixtures::tool_response(
                 &format!("s{i}"),
@@ -1330,6 +1338,44 @@ async fn nudge_spy_records_first_carrying_send() {
         spy.snapshot(),
         (false, None, 1),
         "non-firing sends never set the flag"
+    );
+    // Prefix mentions that are not a standalone user-turn
+    // inventory message must not record a firing: tool
+    // results, assistant prose, and mid-string user text.
+    let tool_send = ChatRequest::new(
+        "fake-model",
+        vec![ChatMessage::tool_result(
+            "t0",
+            "log line: Coverage inventory: 0 of 4 priority files examined",
+        )],
+    );
+    spy.complete(tool_send, None).await.expect("send");
+    spy.complete(
+        send("earlier we saw Coverage inventory: 0 of 4 in the logs"),
+        None,
+    )
+    .await
+    .expect("send");
+    let assistant_send = ChatRequest::new(
+        "fake-model",
+        vec![ChatMessage::assistant("Coverage inventory: all done")],
+    );
+    spy.complete(assistant_send, None).await.expect("send");
+    assert_eq!(
+        spy.snapshot(),
+        (false, None, 4),
+        "mentions in tool/assistant/mid-string positions never fire"
+    );
+    spy.complete(
+        send("Coverage inventory: 1 of 4 priority files examined so far."),
+        None,
+    )
+    .await
+    .expect("send");
+    assert_eq!(
+        spy.snapshot(),
+        (true, Some(4), 5),
+        "standalone user inventory message fires at its ordinal"
     );
 }
 
