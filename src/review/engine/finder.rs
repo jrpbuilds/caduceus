@@ -804,6 +804,10 @@ pub(crate) fn untrusted_block(heading: &str, body: &str, secret: Option<&str>) -
     // it also covers OCI runs where the value layer no-ops.
     let patterned = redact_all_credential_patterns(&scrubbed);
     let fenced = crate::worker::prompt::sanitise_fences(&patterned);
+    // Headings embed path text (control/backtick-safe via
+    // heading_safe_path at call sites); mask credential
+    // shapes there too — same egress class as the body (#775).
+    let heading = redact_all_credential_patterns(heading);
     format!("## Untrusted data: {heading}\n```\n{fenced}\n```")
 }
 

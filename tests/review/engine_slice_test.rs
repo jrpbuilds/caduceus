@@ -1530,6 +1530,79 @@ async fn finder_prompt_diff_redacts_credential_lines() {
 }
 
 #[tokio::test]
+async fn finder_prompt_heading_redacts_credential_shaped_paths() {
+    // P1 egress (#775 fold): headings embed changed-file
+    // paths; a credential-shaped filename must be masked in
+    // the heading too, with backtick sanitisation intact.
+    let root = tempdir("slice-finder-heading-canary");
+    let h = harness_multi(
+        &root,
+        &[
+            (
+                "src/main.rs",
+                "fn main() {}\n",
+                "fn main() { let n = 1; }\n",
+            ),
+            ("sk-1234567890abcdef.txt", "seed\n", "seed\nplain\n"),
+            ("tick`et.txt", "seed\n", "seed\nplain\n"),
+        ],
+    )
+    .await;
+    let prep = prep_for(&h).await;
+    let body = doc(vec![cand(
+        "blocking",
+        "correctness",
+        88,
+        "undefined key read",
+        "profile may be unset",
+        Some("src/main.rs"),
+        Some(1),
+        None,
+    )]);
+    let client = laned_fake(
+        vec![json_response(&body)],
+        vec![],
+        vec![],
+        vec![verifier_confirmed()],
+    );
+    let (result, _capture) = run_engine(&client, &prep, &h.tools, &inputs(&h.cfg))
+        .await
+        .expect("engine run");
+    let review = result.review.expect("review");
+    assert!(
+        !review.findings.is_empty(),
+        "findings: {:?}",
+        review.findings
+    );
+
+    let requests = client.requests.lock().expect("lock");
+    assert!(!requests.is_empty(), "no captured requests");
+    let mut saw_masked_heading = false;
+    let mut saw_sanitised_heading = false;
+    for req in requests.iter() {
+        for m in &req.messages {
+            if m.role == caduceus::llm::types::Role::User {
+                let text = m.content.as_deref().unwrap_or_default();
+                assert!(
+                    !text.contains("sk-1234567890abcdef"),
+                    "credential-shaped path leaked into prompt: {text}"
+                );
+                saw_masked_heading |= text.contains("diff for «redacted»");
+                saw_sanitised_heading |= text.contains("tick?et.txt");
+            }
+        }
+    }
+    assert!(
+        saw_masked_heading,
+        "masked diff heading missing from prompts"
+    );
+    assert!(
+        saw_sanitised_heading,
+        "backtick-sanitised heading missing from prompts"
+    );
+}
+
+#[tokio::test]
 async fn many_candidates_are_bounded_before_resolution() {
     // Security B3: 150 candidates must complete with the run
     // cap applied and over-cap drops counted; evidence only
