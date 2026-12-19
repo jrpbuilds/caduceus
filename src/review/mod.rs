@@ -644,10 +644,73 @@ pub struct TokenUsage {
     pub upstream_micro_usd: Option<u64>,
     #[serde(default)]
     pub is_byok: Option<bool>,
-    /// True when every canonical leg was reported and the
-    /// derivation reconciles against `total_tokens`.
+    /// True when the reported legs account for the reported
+    /// total: every leg reported and the derivation
+    /// reconciles, or the reported legs alone sum to
+    /// `total_tokens` (unreported legs pinned at zero by the
+    /// identity; conditional completeness, #738). See
+    /// [`legs_incomplete_reason`] for the incomplete causes.
     #[serde(default)]
     pub legs_complete: bool,
+}
+
+impl TokenUsage {
+    /// Sum of the reported canonical legs (unreported legs
+    /// count 0) — the left side of the completeness identity
+    /// shared by the extract flag, [`legs_incomplete_reason`],
+    /// and the billed-equivalent disclosure (#738).
+    pub fn reported_legs_sum(&self) -> u64 {
+        self.input_uncached
+            .unwrap_or(0)
+            .saturating_add(self.cache_read.unwrap_or(0))
+            .saturating_add(self.cache_write.unwrap_or(0))
+            .saturating_add(self.output_visible.unwrap_or(0))
+            .saturating_add(self.reasoning.unwrap_or(0))
+    }
+
+    /// True when every canonical leg was reported (`Some`,
+    /// including a reported zero).
+    pub fn all_legs_reported(&self) -> bool {
+        self.input_uncached.is_some()
+            && self.cache_read.is_some()
+            && self.cache_write.is_some()
+            && self.output_visible.is_some()
+            && self.reasoning.is_some()
+    }
+}
+
+/// Why a usage's legs read incomplete (#738): reporting-only
+/// classification of the extract outcome, cheaper to carry
+/// into captures later (telemetry-gaps T5) than re-deriving
+/// from the leg values. `None` from
+/// [`legs_incomplete_reason`] means the legs account for the
+/// total — the same condition `legs_complete` records at
+/// extract time.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LegsIncompleteReason {
+    /// A canonical leg was not reported and the reported
+    /// legs do not account for the reported total.
+    MissingLegs,
+    /// Every leg was reported but they do not sum to the
+    /// reported total.
+    TotalMismatch,
+    /// No `total_tokens` witness and not every leg reported:
+    /// reconciliation cannot be verified.
+    MissingTotal,
+}
+
+/// Classify a usage's leg completeness post-extract. Pure
+/// function of the reported legs and total; on extract-produced
+/// values it agrees with `legs_complete` (pinned in tests).
+pub fn legs_incomplete_reason(usage: &TokenUsage) -> Option<LegsIncompleteReason> {
+    let any_missing = !usage.all_legs_reported();
+    match usage.total_tokens {
+        Some(total) if usage.reported_legs_sum() == total => None,
+        Some(_) if any_missing => Some(LegsIncompleteReason::MissingLegs),
+        Some(_) => Some(LegsIncompleteReason::TotalMismatch),
+        None if !any_missing => None,
+        None => Some(LegsIncompleteReason::MissingTotal),
+    }
 }
 
 /// Run provenance: engine/models that ran, provider-reported

@@ -723,7 +723,13 @@ struct WireMessage {
 /// when the subset reading fails to reconcile and the disjoint
 /// reading matches. Unresolved mismatches keep the subset legs
 /// with `legs_complete = false`; token counting stays
-/// total-preferred regardless. Cost witnesses convert once to
+/// total-preferred regardless. Completeness is conditional
+/// (#738): `legs_complete` also holds when the reported legs
+/// alone sum to the reported total — the identity pins each
+/// unreported leg at zero, so gateways that never report
+/// cache-write or reasoning no longer read incomplete by
+/// default. This mirrors the disclosure identity in
+/// `billed_equivalent_tokens` exactly. Cost witnesses convert once to
 /// integer micro-USD here: `cost` is charged telemetry (discounts
 /// and fees never judge); `cost_details.upstream_*` is the
 /// undiscounted upstream basis where a gateway exposes it.
@@ -839,22 +845,7 @@ fn extract_usage(value: &serde_json::Value) -> Option<TokenUsage> {
             (None, Some(reasoning)) => (None, Some(reasoning), false),
             (None, None) => (None, None, total_tokens.is_none()),
         };
-    let legs_complete = output_reconciled
-        && input_uncached.is_some()
-        && cache_read.is_some()
-        && cache_write.is_some()
-        && output_visible.is_some()
-        && reasoning.is_some()
-        && total_tokens.is_none_or(|total| {
-            input_uncached
-                .unwrap_or(0)
-                .saturating_add(cache_read.unwrap_or(0))
-                .saturating_add(cache_write.unwrap_or(0))
-                .saturating_add(output_visible.unwrap_or(0))
-                .saturating_add(reasoning.unwrap_or(0))
-                == total
-        });
-    Some(TokenUsage {
+    let mut usage = TokenUsage {
         prompt_tokens,
         completion_tokens,
         total_tokens,
@@ -866,8 +857,15 @@ fn extract_usage(value: &serde_json::Value) -> Option<TokenUsage> {
         reported_charged_micro_usd,
         upstream_micro_usd,
         is_byok,
-        legs_complete,
-    })
+        legs_complete: false,
+    };
+    // Conditional completeness (#738): see the `legs_complete`
+    // field doc and `TokenUsage::reported_legs_sum`.
+    usage.legs_complete = usage
+        .total_tokens
+        .is_some_and(|total| usage.reported_legs_sum() == total)
+        || (usage.all_legs_reported() && output_reconciled && usage.total_tokens.is_none());
+    Some(usage)
 }
 
 fn parse_wire_response(bytes: &[u8], secret: Option<&str>) -> Result<ChatResponse, String> {
