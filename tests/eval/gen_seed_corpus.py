@@ -680,6 +680,9 @@ def _defect_low_rank_prod_b(i):
 
 
 def _defect_guard_removal(i):
+    # M-status by design ("deleted-guard", tick sheet Option B):
+    # gold binds the added replacement line per the added-line
+    # pin; a D-status file has no added lines to bind.
     path = f"src/document_access_{i}.rs"
     diff = diff_text(path, [
         "@@ -30,7 +30,4 @@",
