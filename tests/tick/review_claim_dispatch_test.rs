@@ -137,8 +137,7 @@ fn add_big_blob_commit(path: &Path, parent: &str, bytes: usize) -> String {
             String::from_utf8_lossy(&output.stderr)
         );
     };
-    let blob_file =
-        std::env::temp_dir().join(format!("caduceus-bigblob-{}-{}", std::process::id(), bytes));
+    let blob_file = tempdir("bigblob").join("blob");
     let content = "a".repeat(bytes);
     std::fs::write(&blob_file, &content).expect("write big blob file");
     let blob = {
@@ -743,8 +742,7 @@ async fn happy_fail_verdict_completes_done_with_history() {
 #[serial_test::serial]
 async fn oci_result_path_variant_reads_mode_correct_path() {
     let (remote_dir, base_sha, _mid, head_sha) = fresh_remote("claim-oci-git");
-    let state_dir =
-        std::env::temp_dir().join(format!("caduceus-oci-result-{}", std::process::id()));
+    let state_dir = tempdir("oci-result");
     let mock: Arc<dyn Executor> = Arc::new(MockExecutor {
         f: move |spec: &ExecutorSpec| {
             // OCI result path: `<state_dir>/oci-runs/<run_id>/output/...`.
