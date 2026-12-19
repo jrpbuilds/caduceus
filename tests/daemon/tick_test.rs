@@ -1345,6 +1345,122 @@ fn tick_error_exits_only_for_terminal_class() {
         }),
         "typed primary rate limit is not terminal"
     );
+    assert!(
+        !caduceus::tick::tick_error_exits(&CaduceusError::StateCorrupt {
+            path: std::path::PathBuf::from("state_meta.json"),
+            message: "parse state_meta: expected value".to_string(),
+        }),
+        "corrupt state is Infrastructure: surfaces via the consecutive-error bound, not the terminal gate"
+    );
+}
+
+#[tokio::test]
+async fn run_with_config_long_lived_exits_after_consecutive_tick_errors() {
+    // Gen-2 warning pin: persistent transient failures must
+    // not loop forever — after MAX_CONSECUTIVE_TICK_ERRORS
+    // consecutive failed ticks the loop exits Err so the
+    // supervisor/operator sees the failure. The 403 poll
+    // fails every tick; with a 1s pace the bound trips in
+    // roughly five seconds.
+    let base = tempfile::Builder::new()
+        .prefix("caduceus-tick-loopbound-")
+        .tempdir_in(std::env::current_dir().unwrap())
+        .expect("tempdir");
+    let root = base.path();
+    let mut cfg = tick_config(root, vec!["owner/r".to_string()], None, None);
+    cfg.poll_interval_seconds = 1;
+
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/repos/owner/r/issues"))
+        .respond_with(
+            ResponseTemplate::new(403)
+                .set_body_json(serde_json::json!({"message": "secondary rate limit exceeded"})),
+        )
+        .mount(&server)
+        .await;
+    cfg.api_base = server.uri();
+
+    let pool = Arc::new(
+        Pool::new(
+            4,
+            DrainConfig::from_seconds_and_ms(cfg.drain_timeout_seconds, cfg.backpressure_budget_ms),
+        )
+        .with_lease_store_dir(
+            cfg.state_dir.clone(),
+            Duration::from_secs(cfg.worker_lease_ttl_seconds),
+        )
+        .with_per_repo_parallelism(4),
+    );
+    let token = CancellationToken::new();
+    let joined = tokio::task::LocalSet::new()
+        .run_until(async move {
+            let handle = tokio::task::spawn_local(caduceus::tick::run_with_config(
+                cfg.clone(),
+                pool,
+                token,
+                true,
+            ));
+            tokio::time::timeout(Duration::from_secs(20), handle)
+                .await
+                .expect("loop must exit after consecutive tick errors")
+                .expect("loop task did not panic")
+        })
+        .await;
+    let err = joined.expect_err("consecutive failures must surface as Err");
+    assert!(
+        err.to_string().contains("403"),
+        "surfaced error is the persistent poll failure: {err}"
+    );
+}
+
+#[tokio::test]
+async fn run_with_config_long_lived_exits_on_corrupt_state() {
+    // Gen-2 warning pin (corrupt-state example): a permanent
+    // non-Terminal tick failure (StateCorrupt on every tick)
+    // surfaces via the consecutive-error bound instead of
+    // warn-looping forever.
+    let base = tempfile::Builder::new()
+        .prefix("caduceus-tick-loopcorrupt-")
+        .tempdir_in(std::env::current_dir().unwrap())
+        .expect("tempdir");
+    let root = base.path();
+    let cfg = tick_config(root, vec!["owner/r".to_string()], None, None);
+    std::fs::create_dir_all(&cfg.state_dir).expect("state dir");
+    std::fs::write(cfg.state_dir.join("state_meta.json"), "not json{{{")
+        .expect("corrupt meta fixture");
+
+    let pool = Arc::new(
+        Pool::new(
+            4,
+            DrainConfig::from_seconds_and_ms(cfg.drain_timeout_seconds, cfg.backpressure_budget_ms),
+        )
+        .with_lease_store_dir(
+            cfg.state_dir.clone(),
+            Duration::from_secs(cfg.worker_lease_ttl_seconds),
+        )
+        .with_per_repo_parallelism(4),
+    );
+    let token = CancellationToken::new();
+    let joined = tokio::task::LocalSet::new()
+        .run_until(async move {
+            let handle = tokio::task::spawn_local(caduceus::tick::run_with_config(
+                cfg.clone(),
+                pool,
+                token,
+                true,
+            ));
+            tokio::time::timeout(Duration::from_secs(20), handle)
+                .await
+                .expect("loop must exit on persistent corrupt state")
+                .expect("loop task did not panic")
+        })
+        .await;
+    let err = joined.expect_err("corrupt state must surface as Err");
+    assert!(
+        err.to_string().contains("corrupt state file"),
+        "surfaced error names the corrupt state: {err}"
+    );
 }
 
 #[tokio::test]

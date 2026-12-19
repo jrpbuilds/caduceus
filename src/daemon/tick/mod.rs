@@ -242,14 +242,23 @@ pub fn run_blocking(cfg: Config, long_lived: bool) -> CaduceusResult<TickOutcome
     outcome
 }
 
+/// Consecutive transient tick errors the long-lived loop
+/// tolerates before exiting non-zero: permanent
+/// non-Terminal failures (corrupt state, persistent
+/// transport outage) surface as a process exit instead of
+/// looping forever. Any successful tick resets the count.
+pub const MAX_CONSECUTIVE_TICK_ERRORS: u32 = 5;
+
 /// Whether a tick error escaping `tick_inner` is fatal
-/// enough to exit the long-lived process (Terminal class:
-/// refuse-to-operate — retry cannot fix it, so surface it)
-/// instead of warn-and-continue. Transient classes
-/// (Infrastructure — GitHub secondary rate limits surface
-/// here as `GitHubApi` 403 — Worker, RateLimit,
-/// Cancellation) keep the loop alive; `tick_inner` already
-/// persisted the failure and the cadence gate paces retries.
+/// enough to exit the long-lived process immediately
+/// (Terminal class: refuse-to-operate — retry cannot fix
+/// it, so surface it) instead of warn-and-continue.
+/// Transient classes (Infrastructure — GitHub secondary
+/// rate limits surface here as `GitHubApi` 403 — Worker,
+/// RateLimit, Cancellation) keep the loop alive up to
+/// `MAX_CONSECUTIVE_TICK_ERRORS` in a row; `tick_inner`
+/// already persisted the failure and the cadence gate
+/// paces retries.
 pub fn tick_error_exits(err: &CaduceusError) -> bool {
     matches!(classify_error(err), FailureClass::Terminal)
 }
@@ -295,6 +304,7 @@ pub async fn run_with_config(
     // One-shot callers/tests use `tick`, which drains fully.
     let mut set: JoinSet<(CaduceusResult<TickOutcome>, Option<u16>)> = JoinSet::new();
     let mut first = true;
+    let mut consecutive_tick_errors: u32 = 0;
     let result: CaduceusResult<TickOutcome> = loop {
         let outcome = tick_inner(
             cfg.clone(),
@@ -310,22 +320,37 @@ pub async fn run_with_config(
         match outcome {
             Ok(TickOutcome::Cancelled) => break Ok(TickOutcome::Cancelled),
             Ok(_) if cancellation.is_cancelled() => break Ok(TickOutcome::Cancelled),
-            Ok(_) => {}
+            Ok(_) => {
+                consecutive_tick_errors = 0;
+            }
             Err(err) => {
                 if cancellation.is_cancelled() {
                     break Ok(TickOutcome::Cancelled);
                 }
                 // Terminal (refuse-to-operate) tick errors
-                // still exit so the operator/supervisor sees
-                // them; transient classes warn and iterate:
-                // tick_inner already persisted the failure
-                // (finish_tick_failure), the cadence gate
-                // paces retries, and conditions like GitHub
-                // secondary rate limits clear on their own.
+                // exit immediately so the operator/supervisor
+                // sees them. Transient classes warn and
+                // iterate — tick_inner already persisted the
+                // failure (finish_tick_failure), the cadence
+                // gate paces retries, and conditions like
+                // GitHub secondary rate limits clear on their
+                // own — but only up to
+                // MAX_CONSECUTIVE_TICK_ERRORS in a row, so a
+                // permanent non-Terminal failure (corrupt
+                // state, persistent outage) surfaces as a
+                // process exit instead of looping forever.
                 if tick_error_exits(&err) {
                     break Err(err);
                 }
-                tracing::warn!(error = %err, "tick failed; continuing long-lived loop");
+                consecutive_tick_errors += 1;
+                if consecutive_tick_errors >= MAX_CONSECUTIVE_TICK_ERRORS {
+                    break Err(err);
+                }
+                tracing::warn!(
+                    error = %err,
+                    consecutive = consecutive_tick_errors,
+                    "tick failed; continuing long-lived loop"
+                );
             }
         }
         // Pace from iteration completion, not start: the cadence
