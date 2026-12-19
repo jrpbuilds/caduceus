@@ -189,7 +189,9 @@ pub fn resolve_auth_plan(
             private_key_pem: pem,
         });
     }
-    Ok(AuthResolution::Static(resolve_token_chain(cfg, env, runner)?))
+    Ok(AuthResolution::Static(resolve_token_chain(
+        cfg, env, runner,
+    )?))
 }
 
 /// Load error for a config still carrying the deleted YAML
