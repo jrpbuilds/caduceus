@@ -221,6 +221,36 @@ fn cancel_if_merged_explicit_false_wins() {
 }
 
 #[test]
+fn show_spend_defaults_to_false_when_omitted() {
+    let cfg = load(&format!(
+        "{}auto_review:\n  enabled: false\n",
+        trusted_host_base()
+    ))
+    .expect("config loads");
+    let ar = cfg.auto_review().expect("block present");
+    assert!(!ar.show_spend);
+    assert!(!caduceus::infra::config::show_spend(&cfg));
+}
+
+#[test]
+fn show_spend_explicit_true_wins() {
+    let cfg = load(&format!(
+        "{}auto_review:\n  enabled: false\n  show_spend: true\n",
+        trusted_host_base()
+    ))
+    .expect("config loads");
+    assert!(cfg.auto_review().expect("block").show_spend);
+    assert!(caduceus::infra::config::show_spend(&cfg));
+}
+
+#[test]
+fn show_spend_absent_block_resolves_false() {
+    let cfg = load(&trusted_host_base()).expect("no block = disabled");
+    assert!(cfg.auto_review.is_none());
+    assert!(!caduceus::infra::config::show_spend(&cfg));
+}
+
+#[test]
 fn merge_poll_interval_seconds_explicit_value_wins() {
     let cfg = load(&format!(
         "{}auto_review:\n  enabled: false\n  merge_poll_interval_seconds: 15\n",

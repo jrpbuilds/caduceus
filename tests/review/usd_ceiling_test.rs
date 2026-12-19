@@ -401,6 +401,8 @@ fn format_micro_usd_trims_trailing_zeros() {
     assert_eq!(format_micro_usd(1_500_000), "1.5");
     assert_eq!(format_micro_usd(400_000), "0.4");
     assert_eq!(format_micro_usd(1_000_001), "1.000001");
+    assert_eq!(format_micro_usd(1_234_567_890_000), "1,234,567.89");
+    assert_eq!(format_micro_usd(2_000_000_000_000), "2,000,000");
 }
 
 // ---------------------------------------------------------------------------
@@ -628,6 +630,7 @@ async fn prep_for(h: &Harness) -> PrepBundle {
 
 fn set_usd(h: &mut Harness, ceiling_micro: Option<u64>, rates: BTreeMap<String, UsdRates>) {
     h.cfg.auto_review = Some(caduceus::infra::config::AutoReviewConfig {
+        show_spend: false,
         enabled: true,
         draft_pull_requests: false,
         rerun_command: "/caduceus review".to_string(),

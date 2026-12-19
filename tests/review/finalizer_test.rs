@@ -161,6 +161,7 @@ fn rendered_body() -> String {
         review_generation: 1,
         publication_mode: PublicationMode::Update,
         repo_full_name: Some(&repo_full),
+        show_spend: false,
     })
 }
 
@@ -306,6 +307,7 @@ async fn merged_pr_publishes_when_cancel_disabled() {
     let cfg = {
         let mut cfg = cfg;
         cfg.auto_review = Some(caduceus::config::AutoReviewConfig {
+            show_spend: false,
             enabled: true,
             draft_pull_requests: false,
             rerun_command: "/caduceus review".to_string(),
@@ -905,8 +907,8 @@ async fn v1_row_publishes_via_canonical_v3_and_unknown_version_refused() {
         "exactly the renderer head+tail markers; spoofs folded"
     );
     assert!(
-        body.contains("| **Total** | | — |"),
-        "synthesised token summary"
+        !body.contains("Spend & tokens"),
+        "spend footer off by default (show_spend unset)"
     );
     assert!(
         !body.contains("| **Total** | | 0 |"),
@@ -1481,7 +1483,7 @@ async fn generation_two_finalize_publishes_banner_body() {
     // const so the assertion tracks it.
     let body = posted_comment_body(&gh);
     let expected = format!(
-        "> [!IMPORTANT] Updated for commit `{}` (review generation 2)",
+        "> [!IMPORTANT]\n> Updated for commit `{}` (review generation 2)",
         &SHA[..12]
     );
     assert!(
@@ -1517,6 +1519,7 @@ async fn generation_one_finalize_publishes_without_banner() {
 /// Clone `cfg` with `auto_review.publication_mode = NewComment`.
 fn new_comment_cfg(mut cfg: Config) -> Config {
     cfg.auto_review = Some(caduceus::config::AutoReviewConfig {
+        show_spend: false,
         enabled: true,
         draft_pull_requests: false,
         rerun_command: "/caduceus review".to_string(),

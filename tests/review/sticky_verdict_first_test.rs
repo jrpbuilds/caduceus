@@ -117,6 +117,7 @@ fn input<'a>(review: &'a ReviewV3, meta: Option<&'a RunMetaV3>) -> RenderInputV3
         review_generation: 1,
         publication_mode: PublicationMode::Update,
         repo_full_name: None,
+        show_spend: true,
     }
 }
 
@@ -131,7 +132,7 @@ fn verdict_line_pass_carries_counts() {
     let m = gated_meta();
     let a = render_sticky_comment_v3(&input(&review, Some(&m)));
     assert!(
-        a.contains("## ✅ Auto review: PASS — 3 warnings, 1 suggestion"),
+        a.contains("## ✅ Auto review: PASS — **3 warnings, 1 suggestion**"),
         "verdict line:\n{a}"
     );
 }
@@ -142,7 +143,7 @@ fn verdict_line_fail_blocking_singular_and_provisional() {
     let m = meta(); // gate_ran=false → provisional
     let a = render_sticky_comment_v3(&input(&review, Some(&m)));
     assert!(
-        a.contains("## ❌ Auto review: FAIL — 1 blocking · provisional: no verifier yet"),
+        a.contains("## ❌ Auto review: FAIL — **1 blocking** · provisional: no verifier yet"),
         "verdict line:\n{a}"
     );
 
@@ -155,7 +156,7 @@ fn verdict_line_fail_blocking_singular_and_provisional() {
     let m = gated_meta();
     let a = render_sticky_comment_v3(&input(&review_all, Some(&m)));
     assert!(
-        a.contains("## ❌ Auto review: FAIL — 1 blocking, 1 warning, 1 suggestion"),
+        a.contains("## ❌ Auto review: FAIL — **1 blocking, 1 warning, 1 suggestion**"),
         "singular counts:\n{a}"
     );
 }
@@ -246,7 +247,7 @@ fn degraded_alert_sits_under_header_not_in_footer() {
     m.degraded_reason = Some("loop exhausted".to_string());
     let a = render_sticky_comment_v3(&input(&review, Some(&m)));
     assert!(
-        a.contains("> [!WARNING] Degraded: loop exhausted"),
+        a.contains("> [!WARNING]\n> **Incomplete review:** loop exhausted"),
         "degraded alert:\n{a}"
     );
     let alert = a.find("> [!WARNING]").expect("alert present");
@@ -274,12 +275,12 @@ fn findings_table_is_three_columns_and_contiguous() {
         "three-column header:\n{a}"
     );
     assert!(
-        a.contains("| 🔴 Blocking | src/main.rs:12 | first bug |"),
+        a.contains("| 🔴 **Blocking** | src/main.rs:12 | first bug |"),
         "blocking row:\n{a}"
     );
     // M11: every table row precedes the first details block.
     let row2 = a
-        .find("| 🟠 Warning | src/main.rs:12 | second bug |")
+        .find("| 🟠 **Warning** | src/main.rs:12 | second bug |")
         .expect("warning row present");
     let details = a.find("<details>").expect("details present");
     assert!(row2 < details, "rows contiguous before details:\n{a}");
@@ -331,7 +332,7 @@ fn footer_tokens_only_table_and_provenance_line() {
         "absent verifier leg is a dash, never zero:\n{a}"
     );
     assert!(a.contains("| Synth | — | — |"), "synth row:\n{a}");
-    assert!(a.contains("| **Total** | | 150 |"), "pooled total:\n{a}");
+    assert!(a.contains("| **Total** | | **150** |"), "pooled total:\n{a}");
     assert!(
         a.contains("Engine `caduceus-engine-1` · 3 tool calls"),
         "provenance line:\n{a}"
@@ -357,7 +358,7 @@ fn footer_usd_column_and_provenance_line() {
         "per-stage usd absent until split:\n{a}"
     );
     assert!(
-        a.contains("| **Total** | | 150 | $1.5 |"),
+        a.contains("| **Total** | | **150** | **$1.5** |"),
         "pooled usd total:\n{a}"
     );
     assert!(
@@ -376,7 +377,7 @@ fn footer_partial_total_keeps_partial_qualifier() {
     m.usage_total_n = 10;
     let a = render_sticky_comment_v3(&input(&review, Some(&m)));
     assert!(
-        a.contains("| 150 (partial sum over reporting calls) |"),
+        a.contains("| **150 (partial sum over reporting calls)** |"),
         "partial qualifier rides the total cell:\n{a}"
     );
 }
@@ -443,7 +444,7 @@ fn markers_head_and_tail_with_update_banner() {
     assert!(a.starts_with(&marker), "head marker:\n{a}");
     assert!(a.trim_end().ends_with(&marker), "tail marker:\n{a}");
     assert!(
-        a.contains("> [!IMPORTANT] Updated for commit `aaaaaaaaaaaa` (review generation 2)"),
+        a.contains("> [!IMPORTANT]\n> Updated for commit `aaaaaaaaaaaa` (review generation 2)"),
         "update banner unchanged:\n{a}"
     );
 }
@@ -465,7 +466,7 @@ fn byte_budget_truncation_still_holds() {
         a.contains("_Additional findings truncated to fit the comment size limit._"),
         "truncation notice present"
     );
-    let rows = a.matches("🟠 Warning |").count();
+    let rows = a.matches("🟠 **Warning** |").count();
     let details = a.matches("<details>").count();
     assert_eq!(rows, details, "rows {rows} vs details {details}");
 }
@@ -496,4 +497,96 @@ fn v1_renderer_keeps_legacy_shape() {
     assert!(a.contains("Reviewed SHA: "), "v1 SHA line:\n{a}");
     assert!(!a.contains("✅"), "v1 carries no verdict emoji:\n{a}");
     assert!(a.contains("legacy warning"), "v1 finding renders:\n{a}");
+}
+
+#[test]
+fn update_banner_marker_alone_on_its_line() {
+    let review = pass_review(vec![]);
+    let m = gated_meta();
+    let mut inp = input(&review, Some(&m));
+    inp.review_generation = 2;
+    let a = render_sticky_comment_v3(&inp);
+    let lines: Vec<&str> = a.lines().collect();
+    assert_eq!(lines[2], "> [!IMPORTANT]");
+    assert_eq!(
+        lines[3],
+        "> Updated for commit `aaaaaaaaaaaa` (review generation 2)"
+    );
+}
+
+#[test]
+fn degraded_bold_lead_marker_alone_and_prefix_stripped() {
+    let review = fail_review(vec![finding("x", Severity::Blocking)]);
+    // Legacy-prefixed, bare, and case-variant notes all render
+    // one bold lead under a marker-alone alert (renderer strips
+    // the engine's embedded prefix today; bare notes pass
+    // through unchanged once the follow-up strips at source).
+    for (note, rendered) in [
+        (
+            "incomplete review: shared review token pool drained; \
+             findings emitted in a final pass",
+            "shared review token pool drained; findings emitted in a final pass",
+        ),
+        (
+            "shared review token pool drained; findings emitted in a final pass",
+            "shared review token pool drained; findings emitted in a final pass",
+        ),
+        (
+            "Incomplete review: token budget exhausted",
+            "token budget exhausted",
+        ),
+    ] {
+        let mut m = gated_meta();
+        m.degraded_reason = Some(note.to_string());
+        let a = render_sticky_comment_v3(&input(&review, Some(&m)));
+        let expected = format!("> [!WARNING]\n> **Incomplete review:** {rendered}");
+        assert!(a.contains(&expected), "bold lead for {note:?}:\n{a}");
+        assert!(
+            !a.contains("> [!WARNING] Degraded"),
+            "no same-line alert:\n{a}"
+        );
+        assert!(
+            !a.contains(&format!("incomplete review: {rendered}")),
+            "no doubled lead:\n{a}"
+        );
+    }
+}
+
+#[test]
+fn spend_footer_off_by_default_keeps_provenance_line() {
+    let review = pass_review(vec![finding("w", Severity::Warning)]);
+    let m = meta();
+    let mut inp = input(&review, Some(&m));
+    inp.show_spend = false;
+    let a = render_sticky_comment_v3(&inp);
+    assert!(!a.contains("Spend & tokens"), "no spend section:\n{a}");
+    assert!(!a.contains("**Total**"), "no spend total row:\n{a}");
+    assert!(
+        a.contains("Engine `caduceus-engine-1` · 3 tool calls"),
+        "provenance line stays:\n{a}"
+    );
+}
+
+#[test]
+fn spend_enabled_groups_token_and_usd_figures() {
+    let review = pass_review(vec![finding("w", Severity::Warning)]);
+    let mut m = meta();
+    m.usage
+        .as_mut()
+        .expect("usage present")
+        .total_tokens = Some(5_357_451);
+    m.usd_ceiling_micro = 2_000_000_000_000;
+    m.usd_pooled_micro = 1_234_567_890_000;
+    let a = render_sticky_comment_v3(&input(&review, Some(&m)));
+    assert!(
+        a.contains("| **Total** | | **5,357,451** | **$1,234,567.89** |"),
+        "grouped totals:\n{a}"
+    );
+    assert!(
+        a.contains(
+            "Judged USD at standard rates — $1,234,567.89 of $2,000,000 \
+             (no judged spend)"
+        ),
+        "grouped judged line:\n{a}"
+    );
 }

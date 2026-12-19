@@ -37,6 +37,7 @@ fn discovery_config(root: &Path, api_base: &str) -> Config {
     cfg.api_base = api_base.to_string();
     cfg.watched_repos = vec!["owner/r".to_string()];
     cfg.auto_review = Some(caduceus::config::AutoReviewConfig {
+        show_spend: false,
         enabled: true,
         draft_pull_requests: false,
         rerun_command: "/caduceus review".to_string(),

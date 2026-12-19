@@ -229,6 +229,7 @@ async fn dry_run_leaves_review_queue_untouched() {
 
 fn ar_config(enabled: bool) -> AutoReviewConfig {
     AutoReviewConfig {
+        show_spend: false,
         enabled,
         draft_pull_requests: false,
         rerun_command: "/caduceus review".to_string(),

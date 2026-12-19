@@ -102,6 +102,7 @@ fn input<'a>(review: &'a ReviewV3, meta: Option<&'a RunMetaV3>) -> RenderInputV3
         review_generation: 1,
         publication_mode: PublicationMode::Update,
         repo_full_name: None,
+        show_spend: true,
     }
 }
 
@@ -118,7 +119,7 @@ fn render_is_byte_identical_and_keeps_header_invariants() {
     assert!(a.starts_with(&marker), "head marker missing: {a}");
     assert!(a.trim_end().ends_with(&marker), "tail marker missing: {a}");
     assert!(
-        a.contains("## ❌ Auto review: FAIL — 1 blocking · provisional: no verifier yet"),
+        a.contains("## ❌ Auto review: FAIL — **1 blocking** · provisional: no verifier yet"),
         "heading: {a}"
     );
     assert!(a.contains("Reviewed `aaaaaaaaaaaa`"), "meta line: {a}");
@@ -131,7 +132,7 @@ fn table_row_and_details_block_render_together() {
     let m = meta();
     let a = render_sticky_comment_v3(&input(&review, Some(&m)));
     assert!(
-        a.contains("| 🔴 Blocking | src/main.rs:12 | hardcoded secret |"),
+        a.contains("| 🔴 **Blocking** | src/main.rs:12 | hardcoded secret |"),
         "table row: {a}"
     );
     assert!(
@@ -154,7 +155,7 @@ fn banner_and_stale_notice_follow_v1_rules() {
     inp.review_generation = 2;
     inp.current_head_sha = Some(OTHER_SHA);
     let a = render_sticky_comment_v3(&inp);
-    assert!(a.contains("[!IMPORTANT] Updated for commit"), "banner: {a}");
+    assert!(a.contains("> [!IMPORTANT]\n> Updated for commit"), "banner: {a}");
     assert!(a.contains("Stale revision"), "stale: {a}");
 
     let mut no_banner = input(&review, Some(&m));
@@ -177,7 +178,7 @@ fn footer_shows_spend_table_and_provenance_line() {
         a.contains("| Finder | `test-model` | — |"),
         "finder row: {a}"
     );
-    assert!(a.contains("| **Total** | | 150 |"), "pooled total: {a}");
+    assert!(a.contains("| **Total** | | **150** |"), "pooled total: {a}");
     assert!(
         a.contains("Engine `caduceus-engine-1` · 3 tool calls"),
         "provenance line: {a}"
@@ -230,7 +231,7 @@ fn overflow_drops_whole_units_and_stays_under_cap() {
     );
     let marker = marker_for_generation(1);
     // Every surviving table row has its details block.
-    let rows = a.matches("🟠 Warning |").count();
+    let rows = a.matches("🟠 **Warning** |").count();
     let details = a.matches("<details>").count();
     assert_eq!(rows, details, "rows {rows} vs details {details}");
     assert!(a.trim_end().ends_with(&marker));
@@ -285,7 +286,7 @@ fn all_rows_render_contiguously_before_any_details() {
     // The second title occurrence is inside details; the TABLE
     // row for finding 2 must sit before the first <details>.
     let row2_table = a
-        .find("| 🟠 Warning | src/main.rs:12 | second bug |")
+        .find("| 🟠 **Warning** | src/main.rs:12 | second bug |")
         .expect("table row 2");
     assert!(row1 < row2_table, "rows in order");
     assert!(
@@ -477,14 +478,14 @@ fn t15_footer_token_forms_follow_wa1_display_rule() {
     m.usage_completion_n = 10;
     m.usage_total_n = 10;
     let a = render_sticky_comment_v3(&input(&rev, Some(&m)));
-    assert!(a.contains("| **Total** | | 150 |"), "complete total:\n{a}");
+    assert!(a.contains("| **Total** | | **150** |"), "complete total:\n{a}");
     assert!(!a.contains("partial sum"), "complete has no caption:\n{a}");
 
     // Partial + total → caption names the partial sum.
     m.usage_completion_n = 3;
     let a = render_sticky_comment_v3(&input(&rev, Some(&m)));
     assert!(
-        a.contains("| 150 (partial sum over reporting calls) |"),
+        a.contains("| **150 (partial sum over reporting calls)** |"),
         "partial total:\n{a}"
     );
 
@@ -539,7 +540,7 @@ fn t15_footer_token_forms_follow_wa1_display_rule() {
         "verifier stamp:\n{a}"
     );
     assert!(
-        a.contains("> [!WARNING] Degraded: loop exhausted"),
+        a.contains("> [!WARNING]\n> **Incomplete review:** loop exhausted"),
         "degraded alert:\n{a}"
     );
 }
@@ -557,7 +558,7 @@ fn t16_footer_usd_column_follows_ceiling_and_source_split() {
     let a = render_sticky_comment_v3(&input(&rev, Some(&m)));
     assert!(a.contains("| Judged USD |"), "usd column:\n{a}");
     assert!(
-        a.contains("| **Total** | | 150 | $1.5 |"),
+        a.contains("| **Total** | | **150** | **$1.5** |"),
         "pooled usd total:\n{a}"
     );
     assert!(
@@ -691,7 +692,7 @@ fn t15_migrated_counts_zero_footer_is_bare_not_partial() {
     assert_eq!(m.usage_calls_total, 0);
     let a = render_sticky_comment_v3(&input(&rev, Some(&m)));
     assert!(
-        a.contains("| **Total** | | 150 |"),
+        a.contains("| **Total** | | **150** |"),
         "bare migrated figure:\n{a}"
     );
     assert!(!a.contains("partial sum"), "no partial caption:\n{a}");
@@ -763,7 +764,7 @@ fn token_summary_groups_partial_and_split_forms() {
     });
     let a = render_sticky_comment_v3(&input(&rev, Some(&m)));
     assert!(
-        a.contains("| 1,234,567 (partial sum over reporting calls) |"),
+        a.contains("| **1,234,567 (partial sum over reporting calls)** |"),
         "grouped partial total"
     );
 
@@ -904,7 +905,7 @@ fn path_without_line_links_without_anchor() {
     );
     let row = a
         .lines()
-        .find(|line| line.starts_with("| 🟠 Warning | [src/main.rs]("))
+        .find(|line| line.starts_with("| 🟠 **Warning** | [src/main.rs]("))
         .expect("linked path-only row present");
     assert!(
         !row.contains('#'),
@@ -923,7 +924,7 @@ fn no_path_stays_em_dash() {
     let mut inp = input(&rev, Some(&m));
     inp.repo_full_name = Some("jrpbuilds/caduceus");
     let a = render_sticky_comment_v3(&inp);
-    assert!(a.contains("| 🟠 Warning | — |"), "em-dash location cell");
+    assert!(a.contains("| 🟠 **Warning** | — |"), "em-dash location cell");
     assert!(!a.contains("href"), "no anchor without a path");
 
     // Slug absent: plain-text fallback, no blob links anywhere.
@@ -934,7 +935,7 @@ fn no_path_stays_em_dash() {
         "no blob links without a slug"
     );
     assert!(
-        a.contains("| 🟠 Warning | src/main.rs:12 |"),
+        a.contains("| 🟠 **Warning** | src/main.rs:12 |"),
         "plain location cell without a slug"
     );
 }

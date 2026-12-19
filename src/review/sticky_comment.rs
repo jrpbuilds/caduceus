@@ -321,6 +321,11 @@ pub struct RenderInputV3<'a> {
     /// `"owner/repo"` slug enabling code-browser links at the
     /// reviewed SHA; `None` keeps plain-text locations.
     pub repo_full_name: Option<&'a str>,
+    /// Whether the Spend & tokens footer renders (config
+    /// `auto_review.show_spend`, default off). The
+    /// engine/tool-call provenance line renders either way
+    /// when `meta` is present.
+    pub show_spend: bool,
 }
 
 fn severity_label(severity: Severity) -> &'static str {
@@ -438,19 +443,19 @@ fn neutralised(text: &str) -> String {
     crate::worker::prompt::sanitise_fences(&neutralise_model_text(&redacted))
 }
 
-/// Thousands-grouped decimal for footer figures
-/// (315737 -> "315,737").
-fn grouped(n: u64) -> String {
-    let digits = n.to_string();
-    let bytes = digits.as_bytes();
-    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
-    for (i, b) in bytes.iter().enumerate() {
-        if i > 0 && (bytes.len() - i).is_multiple_of(3) {
-            out.push(',');
-        }
-        out.push(*b as char);
+/// Bare degraded note for the alert body: strip a leading
+/// `incomplete review:` prefix (case-insensitive) the engine
+/// embeds in loop-exhaustion notes today, so the renderer's
+/// bold `Incomplete review:` lead never doubles up — correct
+/// with legacy-prefixed notes and with bare notes alike (the
+/// engine follow-up drops the prefix at source).
+fn bare_degraded_note(note: &str) -> &str {
+    const PREFIX: &str = "incomplete review:";
+    let trimmed = note.trim_start();
+    match trimmed.get(..PREFIX.len()) {
+        Some(head) if head.eq_ignore_ascii_case(PREFIX) => trimmed[PREFIX.len()..].trim_start(),
+        _ => trimmed,
     }
-    out
 }
 
 /// Percent-encode one path segment for a blob URL: unreserved
@@ -554,7 +559,7 @@ fn render_finding_row_v3(finding: &FindingV3, link: Option<(&str, &str)>) -> Str
         None => location,
     };
     format!(
-        "| {} {} | {} | {} |\n",
+        "| {} **{}** | {} | {} |\n",
         severity_emoji(finding.severity),
         severity_label(finding.severity),
         location_cell,
@@ -667,9 +672,12 @@ fn token_summary(meta: &RunMetaV3) -> String {
             || meta.usage_total_n < total_calls);
     if let Some(total) = usage.total_tokens {
         return if partial {
-            format!("{} (partial sum over reporting calls)", grouped(total))
+            format!(
+                "{} (partial sum over reporting calls)",
+                crate::review::engine::usd::group_thousands(total)
+            )
         } else {
-            grouped(total)
+            crate::review::engine::usd::group_thousands(total)
         };
     }
     let mut parts: Vec<String> = Vec::new();
@@ -677,24 +685,27 @@ fn token_summary(meta: &RunMetaV3) -> String {
         if partial && total_calls > 0 {
             parts.push(format!(
                 "prompt {} ({} of {})",
-                grouped(prompt),
-                grouped(u64::from(meta.usage_prompt_n)),
-                grouped(u64::from(total_calls))
+                crate::review::engine::usd::group_thousands(prompt),
+                crate::review::engine::usd::group_thousands(u64::from(meta.usage_prompt_n)),
+                crate::review::engine::usd::group_thousands(u64::from(total_calls))
             ));
         } else {
-            parts.push(format!("prompt {}", grouped(prompt)));
+            parts.push(format!("prompt {}", crate::review::engine::usd::group_thousands(prompt)));
         }
     }
     if let Some(completion) = usage.completion_tokens {
         if partial && total_calls > 0 {
             parts.push(format!(
                 "completion {} ({} of {})",
-                grouped(completion),
-                grouped(u64::from(meta.usage_completion_n)),
-                grouped(u64::from(total_calls))
+                crate::review::engine::usd::group_thousands(completion),
+                crate::review::engine::usd::group_thousands(u64::from(meta.usage_completion_n)),
+                crate::review::engine::usd::group_thousands(u64::from(total_calls))
             ));
         } else {
-            parts.push(format!("completion {}", grouped(completion)));
+            parts.push(format!(
+                "completion {}",
+                crate::review::engine::usd::group_thousands(completion)
+            ));
         }
     }
     if parts.is_empty() {
@@ -768,8 +779,9 @@ pub fn render_sticky_comment_v3(input: &RenderInputV3<'_>) -> String {
         });
     }
     if !count_parts.is_empty() {
-        heading.push_str(" — ");
+        heading.push_str(" — **");
         heading.push_str(&count_parts.join(", "));
+        heading.push_str("**");
     }
     if provisional {
         heading.push_str(" · provisional: no verifier yet");
@@ -780,8 +792,11 @@ pub fn render_sticky_comment_v3(input: &RenderInputV3<'_>) -> String {
     head.push_str(&marker);
     head.push_str("\n\n");
     if input.review_generation > 1 && input.publication_mode == PublicationMode::Update {
+        // Marker alone on its line: GitHub only renders the
+        // alert panel when the marker stands alone (text after
+        // `]` degrades to a plain blockquote).
         head.push_str(&format!(
-            "> [!IMPORTANT] Updated for commit `{}` (review generation {})\n\n",
+            "> [!IMPORTANT]\n> Updated for commit `{}` (review generation {})\n\n",
             short_sha(input.reviewed_head_sha),
             input.review_generation
         ));
@@ -837,12 +852,17 @@ pub fn render_sticky_comment_v3(input: &RenderInputV3<'_>) -> String {
     }
     // Degraded state (Mockup A): one alert under the header —
     // its own blockquote block so GitHub renders the alert —
-    // instead of a footer suffix nobody scans to.
+    // instead of a footer suffix nobody scans to. Marker alone
+    // on its line, then a bold event lead over the bare note:
+    // the native "Warning" title names the class, the lead
+    // names what happened. No budget figures ride here — the
+    // engine note is concise by construction (follow-up) and
+    // any legacy prefix is stripped above.
     if let Some(meta) = input.meta {
         if let Some(degraded) = &meta.degraded_reason {
             head.push_str(&format!(
-                "\n> [!WARNING] Degraded: {}\n\n",
-                escape_table_cell(degraded)
+                "\n> [!WARNING]\n> **Incomplete review:** {}\n\n",
+                escape_table_cell(bare_degraded_note(degraded))
             ));
         }
     }
@@ -852,7 +872,10 @@ pub fn render_sticky_comment_v3(input: &RenderInputV3<'_>) -> String {
     // never zero) until the #682 split threads them here, with
     // the pooled figures in the Total row. The Judged USD column
     // appears only when judged spend or a ceiling was recorded.
-    // Engine/tool-calls/duration ride one provenance line below.
+    // Rendered only when `input.show_spend` (config, default
+    // off — figures stay in logs/capture); the
+    // Engine/tool-calls/duration provenance line below renders
+    // either way.
     let footer = input.meta.map(|meta| {
         let fmt_usd = crate::review::engine::usd::format_micro_usd;
         let show_usd = meta.usd_ceiling_micro > 0 || meta.usd_pooled_micro > 0;
@@ -860,69 +883,75 @@ pub fn render_sticky_comment_v3(input: &RenderInputV3<'_>) -> String {
             Some(model) => format!("`{}`", escape_table_cell(model)),
             None => "—".to_string(),
         };
-        let mut footer = String::from("\n### 💰 Spend & tokens\n\n");
-        if show_usd {
-            footer.push_str("| Stage | Model | Tokens | Judged USD |\n");
-            footer.push_str("| --- | --- | --- | --- |\n");
-        } else {
-            footer.push_str("| Stage | Model | Tokens |\n");
-            footer.push_str("| --- | --- | --- |\n");
-        }
-        let stage_row = |stage: &str, model: &Option<String>| {
+        let mut footer = String::new();
+        if input.show_spend {
+            footer.push_str("\n### 💰 Spend & tokens\n\n");
             if show_usd {
-                format!("| {stage} | {} | — | — |\n", model_cell(model))
+                footer.push_str("| Stage | Model | Tokens | Judged USD |\n");
+                footer.push_str("| --- | --- | --- | --- |\n");
             } else {
-                format!("| {stage} | {} | — |\n", model_cell(model))
+                footer.push_str("| Stage | Model | Tokens |\n");
+                footer.push_str("| --- | --- | --- |\n");
             }
-        };
-        footer.push_str(&stage_row("Finder", &meta.finder_model));
-        footer.push_str(&stage_row("Verifier", &meta.verifier_model));
-        footer.push_str(&stage_row("Synth", &meta.synth_model));
-        if show_usd {
-            footer.push_str(&format!(
-                "| **Total** | | {} | ${} |\n",
-                token_summary(meta),
-                fmt_usd(meta.usd_pooled_micro)
-            ));
-        } else {
-            footer.push_str(&format!("| **Total** | | {} |\n", token_summary(meta)));
-        }
-        footer.push('\n');
-        if show_usd {
-            let mut rungs: Vec<String> = Vec::new();
-            if meta.usd_upstream_micro > 0 {
-                rungs.push(format!("upstream ${}", fmt_usd(meta.usd_upstream_micro)));
-            }
-            if meta.usd_computed_micro > 0 {
-                rungs.push(format!("computed ${}", fmt_usd(meta.usd_computed_micro)));
-            }
-            if meta.usd_estimated_micro > 0 {
-                rungs.push(format!("estimated ${}", fmt_usd(meta.usd_estimated_micro)));
-            }
-            let rung_suffix = if rungs.is_empty() {
-                " (no judged spend)".to_string()
-            } else {
-                format!(" ({})", rungs.join(" · "))
+            let stage_row = |stage: &str, model: &Option<String>| {
+                if show_usd {
+                    format!("| {stage} | {} | — | — |\n", model_cell(model))
+                } else {
+                    format!("| {stage} | {} | — |\n", model_cell(model))
+                }
             };
-            if meta.usd_ceiling_micro > 0 {
+            footer.push_str(&stage_row("Finder", &meta.finder_model));
+            footer.push_str(&stage_row("Verifier", &meta.verifier_model));
+            footer.push_str(&stage_row("Synth", &meta.synth_model));
+            if show_usd {
                 footer.push_str(&format!(
-                    "Judged USD at standard rates — ${} of ${}{}\n",
-                    fmt_usd(meta.usd_pooled_micro),
-                    fmt_usd(meta.usd_ceiling_micro),
-                    rung_suffix
+                    "| **Total** | | **{}** | **${}** |\n",
+                    token_summary(meta),
+                    fmt_usd(meta.usd_pooled_micro)
                 ));
-            } else if !rungs.is_empty() {
-                footer.push_str(&format!(
-                    "Judged USD at standard rates — ${}{}\n",
-                    fmt_usd(meta.usd_pooled_micro),
-                    rung_suffix
-                ));
+            } else {
+                footer.push_str(&format!("| **Total** | | **{}** |\n", token_summary(meta)));
             }
+            footer.push('\n');
+            if show_usd {
+                let mut rungs: Vec<String> = Vec::new();
+                if meta.usd_upstream_micro > 0 {
+                    rungs.push(format!("upstream ${}", fmt_usd(meta.usd_upstream_micro)));
+                }
+                if meta.usd_computed_micro > 0 {
+                    rungs.push(format!("computed ${}", fmt_usd(meta.usd_computed_micro)));
+                }
+                if meta.usd_estimated_micro > 0 {
+                    rungs.push(format!("estimated ${}", fmt_usd(meta.usd_estimated_micro)));
+                }
+                let rung_suffix = if rungs.is_empty() {
+                    " (no judged spend)".to_string()
+                } else {
+                    format!(" ({})", rungs.join(" · "))
+                };
+                if meta.usd_ceiling_micro > 0 {
+                    footer.push_str(&format!(
+                        "Judged USD at standard rates — ${} of ${}{}\n",
+                        fmt_usd(meta.usd_pooled_micro),
+                        fmt_usd(meta.usd_ceiling_micro),
+                        rung_suffix
+                    ));
+                } else if !rungs.is_empty() {
+                    footer.push_str(&format!(
+                        "Judged USD at standard rates — ${}{}\n",
+                        fmt_usd(meta.usd_pooled_micro),
+                        rung_suffix
+                    ));
+                }
+            }
+        }
+        if !input.show_spend {
+            footer.push('\n');
         }
         footer.push_str(&format!(
             "Engine `{}` · {} tool calls",
             escape_table_cell(&meta.engine_version),
-            grouped(u64::from(meta.tool_calls))
+            crate::review::engine::usd::group_thousands(u64::from(meta.tool_calls))
         ));
         if let Some(duration) = format_duration(meta) {
             footer.push_str(&format!(" · ⏱ {duration}"));

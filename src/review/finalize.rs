@@ -437,6 +437,7 @@ pub async fn finalize_review(
             review_generation: due.run_generation,
             publication_mode,
             repo_full_name: Some(&repo_full),
+            show_spend: crate::infra::config::show_spend(cfg),
         };
         let sticky = publish_v3(
             client,
