@@ -348,21 +348,33 @@ unacceptable during calibration). This is operator-set env, not a code
 default (R04). The verifier value (`claude-haiku-5.5` where configured)
 is unchanged.
 
-`auto_review.publication_mode` (`update` (default) | `new_comment`) selects the
-re-review publication policy:
+`auto_review.publication_mode` (`update` (default) | `new_comment` |
+`update_notify_on_change`) selects the re-review publication policy:
 
 | Mode | Re-review behaviour | Banner | History |
 |---|---|---|---|
 | `update` (default) | PATCHes the single sticky comment in place | shown | one comment ever |
 | `new_comment` | publishes a fresh comment per review generation | suppressed | every generation preserved |
+| `update_notify_on_change` | PATCHes the sticky like `update`, plus one fresh notify comment on first publication and whenever the verdict changes | shown | sticky current; verdict-flip moments preserved as notify comments |
 
 `update` keeps one sticky comment per PR, PATCHed on each re-review.
 `new_comment` publishes a fresh comment per review generation and never edits
-history — the full comment trail per re-review is kept. Markers are
+history — the full comment trail per re-review is kept.
+`update_notify_on_change` uses the `update` sticky machinery (banner
+included) and additionally posts one fresh comment — the full review body
+under a notify marker (`<!-- caduceus-auto-review-notify gen=N -->`) — only
+when the verdict differs from the previous generation's (first publication
+always notifies), so subscribers are woken exactly when the answer changes
+and same-verdict re-reviews stay silent edits. Markers are
 generation-tagged (`<!-- caduceus-auto-review gen=N -->`); untagged legacy
 comments parse as generation 0. Crash-heal and gone-state marker adoption stay
-exactly-once per generation in both modes; an unknown value fails the config
-load.
+exactly-once per generation in both lanes (byte-identical re-publication
+neither PATCHes nor re-notifies); marker search follows the comment list to
+its end without a page cap (exact-generation lookups search from the last
+page), so long-lived PRs cannot wedge publication. Switching modes is a
+config-only change in either direction: previously published comments are
+left untouched and the hybrid adopts the latest-generation comment as its
+sticky. An unknown value fails the config load.
 
 ### Cancel on merge (default on)
 

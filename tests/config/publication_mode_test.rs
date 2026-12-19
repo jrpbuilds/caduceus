@@ -1,6 +1,7 @@
 //! Matrix for `auto_review.publication_mode`:
-//! absent => `update` (zero behavior change); both values accepted;
-//! unknown value => hard error naming the field (the lesson).
+//! absent => `update` (zero behavior change); all three values
+//! accepted; unknown value => hard error naming the field
+//! (the lesson).
 
 use caduceus::config::{Config, PublicationMode};
 use caduceus::infra::error::CaduceusError;
@@ -53,6 +54,19 @@ fn explicit_update_value_resolves() {
     let cfg = load(&config_body("  publication_mode: update\n")).expect("config loads");
     let ar = cfg.auto_review().expect("auto_review block present");
     assert_eq!(ar.publication_mode, PublicationMode::Update);
+}
+
+#[test]
+fn update_notify_on_change_value_resolves() {
+    let cfg = load(&config_body(
+        "  publication_mode: update_notify_on_change\n",
+    ))
+    .expect("config loads");
+    let ar = cfg.auto_review().expect("auto_review block present");
+    assert_eq!(
+        ar.publication_mode,
+        PublicationMode::UpdateNotifyOnChange
+    );
 }
 
 #[test]
