@@ -908,6 +908,22 @@ pub struct RunMetaV3 {
     /// figure against `usage_calls_total` in the spend footer.
     #[serde(default)]
     pub billed_equiv_incomplete_n: u32,
+    /// Slice B presentation figures (serde-defaulted; `None` =
+    /// migrated row, footer omits the line): exact face counted
+    /// total across all stage responses.
+    #[serde(default)]
+    pub counted_face_tokens: Option<u64>,
+    /// Leg-weighted total actually charged to pool/walls
+    /// (equals `counted_face_tokens` at the reporting stage).
+    #[serde(default)]
+    pub weighted_charged_tokens: Option<u64>,
+    /// Summed cache-read legs over all stage responses.
+    #[serde(default)]
+    pub cached_read_tokens: u64,
+    /// Leg-weight stage stamp in force for the run
+    /// (`reporting` until the paired-replay-gated flip).
+    #[serde(default)]
+    pub leg_weight_stage: String,
 }
 
 /// v2 review payload. `verdict` is the wire copy of
@@ -1224,6 +1240,10 @@ pub fn migrate_v2_to_v3(v2: ReviewResultV2) -> ReviewResultV3 {
             usd_estimated_micro: 0,
             billed_equiv_tokens: None,
             billed_equiv_incomplete_n: 0,
+            counted_face_tokens: None,
+            weighted_charged_tokens: None,
+            cached_read_tokens: 0,
+            leg_weight_stage: String::new(),
         },
     }
 }

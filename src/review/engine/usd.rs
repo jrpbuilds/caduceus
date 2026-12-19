@@ -7,6 +7,7 @@
 
 use crate::infra::config::UsdRates;
 use crate::review::TokenUsage;
+use std::collections::BTreeMap;
 
 /// Which rung of the fairness ladder judged a response.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -32,17 +33,47 @@ pub enum CostSource {
 /// per-source splits (upstream/computed/estimated); Unavailable
 /// responses judge $0 and feed no split — their provenance is
 /// the missing count.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug)]
 pub struct UsdAccumulator {
     pub micro_usd: u64,
     pub tokens: u64,
+    /// Leg-weighted countable sum (Slice B enforcement units)
+    /// at this accumulator's stage read/write milli weights.
+    /// `tokens` stays the raw face sum — USD mix conversion
+    /// reads it and must not drift units mid-flight.
+    pub weighted_tokens: u64,
     pub missing: usize,
     pub upstream_micro: u64,
     pub computed_micro: u64,
     pub estimated_micro: u64,
+    leg_read_write_milli: (u32, u32),
+}
+
+impl Default for UsdAccumulator {
+    fn default() -> Self {
+        Self {
+            micro_usd: 0,
+            tokens: 0,
+            weighted_tokens: 0,
+            missing: 0,
+            upstream_micro: 0,
+            computed_micro: 0,
+            estimated_micro: 0,
+            leg_read_write_milli: (1000, 1000),
+        }
+    }
 }
 
 impl UsdAccumulator {
+    /// Accumulator weighting counted tokens at one stage's
+    /// leg read/write milli weights (Slice B).
+    pub fn with_leg_weights(read_milli: u32, write_milli: u32) -> Self {
+        Self {
+            leg_read_write_milli: (read_milli, write_milli),
+            ..Self::default()
+        }
+    }
+
     /// Fold one response's judged figure in. `Unavailable`
     /// responses judge $0 and increment the missing count
     /// (operator-declared $0 rates judge `Computed` $0 and do
@@ -66,6 +97,13 @@ impl UsdAccumulator {
             self.tokens = self
                 .tokens
                 .saturating_add(super::r#loop::countable_tokens(usage));
+            self.weighted_tokens =
+                self.weighted_tokens
+                    .saturating_add(super::r#loop::weighted_countable_tokens(
+                        usage,
+                        self.leg_read_write_milli.0,
+                        self.leg_read_write_milli.1,
+                    ));
         }
         if source == CostSource::Unavailable {
             self.missing += 1;
@@ -267,6 +305,48 @@ pub fn billed_equivalent_tokens(
     .sum();
     let equiv = weighted / input_rate as u128;
     (Some(u64::try_from(equiv).unwrap_or(u64::MAX)), incomplete)
+}
+
+/// Resolve leg weights for one run (Slice B): per stage model,
+/// read weight = card cache-read ratio milli + stage cushion
+/// (capped at face 1000); write weight = card cache-write
+/// ratio milli. Missing card/model/zero input rate falls back
+/// to catalogue ratios (finder read 20‰ / write 1000‰,
+/// verifier read 100‰ / write 1250‰). Reporting stage is
+/// face identity. Base card only — weights are budget units,
+/// not billing, so the long-context tier is ignored here.
+pub fn resolve_leg_weights(
+    rates: Option<&BTreeMap<String, UsdRates>>,
+    finder_model: &str,
+    verifier_model: &str,
+    stage: super::r#loop::LegWeightStage,
+) -> super::r#loop::LegWeights {
+    use super::r#loop::{LegWeightStage, LegWeights};
+    if stage == LegWeightStage::Reporting {
+        return LegWeights::FACE;
+    }
+    let cushion = stage.cushion_milli();
+    let pick = |model: &str, catalogue_read: u32, catalogue_write: u32| -> (u32, u32) {
+        let card = rates.and_then(|m| m.get(model));
+        let read = card
+            .and_then(|r| super::capture::leg_milli(r.cache_read_nano, r.input_nano))
+            .unwrap_or(catalogue_read);
+        let write = card
+            .and_then(|r| {
+                r.cache_write_nano
+                    .and_then(|w| super::capture::leg_milli(w, r.input_nano))
+            })
+            .unwrap_or(catalogue_write);
+        (read.saturating_add(cushion).min(1000), write)
+    };
+    let (finder_read_milli, finder_write_milli) = pick(finder_model, 20, 1000);
+    let (verifier_read_milli, verifier_write_milli) = pick(verifier_model, 100, 1250);
+    LegWeights {
+        finder_read_milli,
+        finder_write_milli,
+        verifier_read_milli,
+        verifier_write_milli,
+    }
 }
 
 /// Per-leg standard rates with documented defaults applied
