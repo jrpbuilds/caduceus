@@ -81,9 +81,7 @@ fn weighted_tokens(u: &Value, w_read: f64, w_write: f64) -> (f64, bool) {
     // Rung 2: cache_read present, legs incomplete — unattributed
     // prompt at full weight.
     if let Some(rd) = read {
-        let base = prompt.unwrap_or_else(|| {
-            uncached.unwrap_or(0.0) + rd + write.unwrap_or(0.0)
-        });
+        let base = prompt.unwrap_or_else(|| uncached.unwrap_or(0.0) + rd + write.unwrap_or(0.0));
         return ((base - rd).max(0.0) + rd * w_read + completion, false);
     }
     // Rung 3: face-value total.
@@ -107,9 +105,11 @@ fn counted_face(u: &Value) -> f64 {
 fn hit_rate(usages: &[Value]) -> (Option<f64>, usize, usize) {
     let (mut read_sum, mut denom, mut covered) = (0.0f64, 0.0f64, 0usize);
     for u in usages {
-        if let (Some(rd), Some(unc), Some(wr)) =
-            (leg(u, "cache_read"), leg(u, "input_uncached"), leg(u, "cache_write"))
-        {
+        if let (Some(rd), Some(unc), Some(wr)) = (
+            leg(u, "cache_read"),
+            leg(u, "input_uncached"),
+            leg(u, "cache_write"),
+        ) {
             read_sum += rd;
             denom += unc + rd + wr;
             covered += 1;
@@ -214,8 +214,9 @@ fn capture(spec: &CapSpec) -> Value {
         .iter()
         .enumerate()
         .map(|(i, calls)| {
+            let lane = ["correctness", "security", "performance"][i % 3];
             json!({
-                "lane": ["correctness", "security", "performance"][i % 3],
+                "lane": lane,
                 "rounds_run": 20,
                 "executed_calls": calls,
             })
@@ -305,8 +306,7 @@ fn select_pairs(
 ) -> SelectionReport {
     let mut excluded: Vec<Exclusion> = Vec::new();
     // Admissible candidates keyed by (pr, head) for dedupe.
-    let mut by_head: BTreeMap<(u64, String), Vec<(String, String, bool, u64)>> =
-        BTreeMap::new();
+    let mut by_head: BTreeMap<(u64, String), Vec<(String, String, bool, u64)>> = BTreeMap::new();
     for cap in captures {
         let run_id = cap
             .get("run_id")
@@ -438,9 +438,7 @@ fn select_pairs(
             let next = by_bucket[name]
                 .iter()
                 .enumerate()
-                .position(|(rp, _)| {
-                    rp >= cursor && !selected_idx.contains(&(bp, rp))
-                });
+                .position(|(rp, _)| rp >= cursor && !selected_idx.contains(&(bp, rp)));
             if let Some(rp) = next {
                 selected_idx.push((bp, rp));
                 progressed = true;
@@ -478,7 +476,9 @@ fn select_pairs(
         let (h, _finished, run_id, degraded, wall) = &by_bucket[&bucket_names[bp]][rp];
         let prep = prep_for(&h.head_sha);
         let prep_bytes = canonical_bytes(&prep).expect("fixture prep canonical");
-        *strata_counts.entry(bucket_label(*wall).to_string()).or_default() += 1;
+        *strata_counts
+            .entry(bucket_label(*wall).to_string())
+            .or_default() += 1;
         pairs.push(SelectedPair {
             pair_id: format!("pair-{i:02}-pr{}", h.pr),
             pr: h.pr,
@@ -503,13 +503,8 @@ fn select_pairs(
 #[derive(Clone, Debug)]
 enum ArmOutcome {
     Complete(Value),
-    Degraded {
-        reason: String,
-        capture: Value,
-    },
-    Error {
-        message: String,
-    },
+    Degraded { reason: String, capture: Value },
+    Error { message: String },
 }
 
 impl ArmOutcome {
@@ -553,9 +548,11 @@ impl FakeReplayExecutor {
 
 impl ReplayExecutor for FakeReplayExecutor {
     fn run(&self, pair: &SelectedPair, arm: &str, prep_hash: &str) -> ArmOutcome {
-        self.calls
-            .borrow_mut()
-            .push((pair.pair_id.clone(), arm.to_string(), prep_hash.to_string()));
+        self.calls.borrow_mut().push((
+            pair.pair_id.clone(),
+            arm.to_string(),
+            prep_hash.to_string(),
+        ));
         self.outcomes
             .get(&(pair.pair_id.clone(), arm.to_string()))
             .cloned()
@@ -712,10 +709,7 @@ fn arm_metrics(outcome: &ArmOutcome, card: &PriceCard) -> Option<ArmMetrics> {
     {
         for s in stats {
             rounds += s.get("rounds_run").and_then(Value::as_u64).unwrap_or(0);
-            tool_calls += s
-                .get("executed_calls")
-                .and_then(Value::as_u64)
-                .unwrap_or(0);
+            tool_calls += s.get("executed_calls").and_then(Value::as_u64).unwrap_or(0);
         }
     }
     Some(ArmMetrics {
@@ -727,7 +721,10 @@ fn arm_metrics(outcome: &ArmOutcome, card: &PriceCard) -> Option<ArmMetrics> {
         rounds,
         tool_calls,
         degraded: outcome.is_degraded()
-            || capture.get("degraded").and_then(Value::as_bool).unwrap_or(false),
+            || capture
+                .get("degraded")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
         findings: findings_of(capture),
     })
 }
@@ -783,10 +780,7 @@ fn pair_metrics(pair: &SelectedPair, run: &PairRun, card: &PriceCard) -> PairMet
             }
         }
     }
-    let lost_blocking = only_a
-        .iter()
-        .filter(|f| f.severity == "blocking")
-        .count();
+    let lost_blocking = only_a.iter().filter(|f| f.severity == "blocking").count();
     PairMetrics {
         pair_id: pair.pair_id.clone(),
         bucket: pair.bucket.clone(),
@@ -805,11 +799,7 @@ fn median(values: &[f64]) -> Option<f64> {
     if values.is_empty() {
         return None;
     }
-    let mut v: Vec<f64> = values
-        .iter()
-        .filter(|x| x.is_finite())
-        .cloned()
-        .collect();
+    let mut v: Vec<f64> = values.iter().filter(|x| x.is_finite()).cloned().collect();
     if v.is_empty() {
         return None;
     }
@@ -848,13 +838,18 @@ fn aggregates(pairs: &[PairMetrics], seed: u64) -> Aggregates {
     let complete: Vec<&PairMetrics> = pairs
         .iter()
         .filter(|p| {
-            p.a.as_ref().is_some_and(|a| !a.degraded)
-                && p.b.as_ref().is_some_and(|b| !b.degraded)
+            p.a.as_ref().is_some_and(|a| !a.degraded) && p.b.as_ref().is_some_and(|b| !b.degraded)
         })
         .collect();
     let saving = |get: &dyn Fn(&ArmMetrics) -> f64| -> Option<f64> {
-        let ma: Vec<f64> = complete.iter().filter_map(|p| p.a.as_ref().map(|a| get(a))).collect();
-        let mb: Vec<f64> = complete.iter().filter_map(|p| p.b.as_ref().map(|a| get(a))).collect();
+        let ma: Vec<f64> = complete
+            .iter()
+            .filter_map(|p| p.a.as_ref().map(|a| get(a)))
+            .collect();
+        let mb: Vec<f64> = complete
+            .iter()
+            .filter_map(|p| p.b.as_ref().map(|a| get(a)))
+            .collect();
         match (median(&ma), median(&mb)) {
             (Some(a), Some(b)) if a > 0.0 => Some((a - b) / a * 100.0),
             _ => None,
@@ -864,7 +859,12 @@ fn aggregates(pairs: &[PairMetrics], seed: u64) -> Aggregates {
     let baseline_blocking: usize = pairs
         .iter()
         .filter_map(|p| p.a.as_ref())
-        .map(|a| a.findings.iter().filter(|f| f.severity == "blocking").count())
+        .map(|a| {
+            a.findings
+                .iter()
+                .filter(|f| f.severity == "blocking")
+                .count()
+        })
         .sum();
     let (mut agree, mut disagree, mut rows_b) = (0usize, 0usize, 0usize);
     for p in pairs {
@@ -883,7 +883,11 @@ fn aggregates(pairs: &[PairMetrics], seed: u64) -> Aggregates {
                 d += usize::from(m.degraded);
             }
         }
-        if n == 0 { 0.0 } else { d as f64 / n as f64 }
+        if n == 0 {
+            0.0
+        } else {
+            d as f64 / n as f64
+        }
     };
     let h_of = |which: u8| -> Option<f64> {
         let vals: Vec<f64> = pairs
@@ -906,7 +910,9 @@ fn aggregates(pairs: &[PairMetrics], seed: u64) -> Aggregates {
             per_cat.entry(f.category.as_str()).or_default().1 += 1;
         }
     }
-    let lane_collapse = per_cat.values().any(|&(lost_c, gained_c)| lost_c >= 3 && gained_c == 0);
+    let lane_collapse = per_cat
+        .values()
+        .any(|&(lost_c, gained_c)| lost_c >= 3 && gained_c == 0);
     // PR-cluster bootstrap over per-pair billed deltas
     // (mirror of B4 paired_cluster_bootstrap, f64 deltas).
     let clusters: Vec<(String, Vec<f64>)> = pairs
@@ -951,7 +957,11 @@ impl SplitMix64 {
     }
 }
 
-fn paired_delta_bootstrap(clusters: &[(String, Vec<f64>)], iterations: usize, seed: u64) -> (f64, f64) {
+fn paired_delta_bootstrap(
+    clusters: &[(String, Vec<f64>)],
+    iterations: usize,
+    seed: u64,
+) -> (f64, f64) {
     if clusters.is_empty() || iterations == 0 {
         return (f64::NEG_INFINITY, f64::INFINITY);
     }
@@ -1029,16 +1039,44 @@ struct StageSpec {
 
 impl StageSpec {
     fn s1() -> Self {
-        Self { stage: "S1", cushion_milli: 480, read_weight: 0.5, claim_saving_pct: 42.0, claim_on_counted: true, is_legweight: true }
+        Self {
+            stage: "S1",
+            cushion_milli: 480,
+            read_weight: 0.5,
+            claim_saving_pct: 42.0,
+            claim_on_counted: true,
+            is_legweight: true,
+        }
     }
     fn s2() -> Self {
-        Self { stage: "S2", cushion_milli: 230, read_weight: 0.25, claim_saving_pct: 63.0, claim_on_counted: true, is_legweight: true }
+        Self {
+            stage: "S2",
+            cushion_milli: 230,
+            read_weight: 0.25,
+            claim_saving_pct: 63.0,
+            claim_on_counted: true,
+            is_legweight: true,
+        }
     }
     fn s3() -> Self {
-        Self { stage: "S3", cushion_milli: 0, read_weight: 0.02, claim_saving_pct: 82.0, claim_on_counted: true, is_legweight: true }
+        Self {
+            stage: "S3",
+            cushion_milli: 0,
+            read_weight: 0.02,
+            claim_saving_pct: 82.0,
+            claim_on_counted: true,
+            is_legweight: true,
+        }
     }
     fn sent_trim(claim_billed_pct: f64) -> Self {
-        Self { stage: "sent-trim", cushion_milli: 0, read_weight: 0.02, claim_saving_pct: claim_billed_pct, claim_on_counted: false, is_legweight: false }
+        Self {
+            stage: "sent-trim",
+            cushion_milli: 0,
+            read_weight: 0.02,
+            claim_saving_pct: claim_billed_pct,
+            claim_on_counted: false,
+            is_legweight: false,
+        }
     }
 }
 
@@ -1089,10 +1127,18 @@ fn evaluate_tier_r(
         pass: saving_ok,
         detail: format!(
             "measured {} {:.1}% vs claim {:.0}% on {}",
-            if stage.claim_on_counted { "counted" } else { "billed" },
+            if stage.claim_on_counted {
+                "counted"
+            } else {
+                "billed"
+            },
             measured.unwrap_or(f64::NAN),
             stage.claim_saving_pct,
-            if stage.claim_on_counted { "counted" } else { "billed" }
+            if stage.claim_on_counted {
+                "counted"
+            } else {
+                "billed"
+            }
         ),
     });
     let lost_frac = if agg.baseline_blocking == 0 {
@@ -1121,7 +1167,11 @@ fn evaluate_tier_r(
         name: "verifier-agreement",
         pass: rows_ok && agree_rate >= 0.90,
         detail: if rows_ok {
-            format!("concordance {:.1}% over {} rows", agree_rate * 100.0, agg.verifier_rows_b)
+            format!(
+                "concordance {:.1}% over {} rows",
+                agree_rate * 100.0,
+                agg.verifier_rows_b
+            )
         } else {
             format!("insufficient verifier rows: {} < 100", agg.verifier_rows_b)
         },
@@ -1163,10 +1213,7 @@ fn evaluate_tier_r(
         detail: format!("payback_ok={payback_ok} (ledger-owned)"),
     });
     if stage.is_legweight {
-        let h_ok = agg
-            .h_b
-            .is_some_and(|h| (h - H_REF).abs() <= 0.05)
-            && agg.arm_b_runs >= 30;
+        let h_ok = agg.h_b.is_some_and(|h| (h - H_REF).abs() <= 0.05) && agg.arm_b_runs >= 30;
         criteria.push(Criterion {
             name: "h-stability",
             pass: h_ok,
@@ -1241,7 +1288,9 @@ fn render_readout(report: &GateReport, card: &PriceCard, recount_at: &str) -> St
         ),
         format!(
             "price card per-mille: finder read {} write {}, haiku read {} write {}",
-            card.finder_read_milli, card.finder_write_milli, card.haiku_read_milli,
+            card.finder_read_milli,
+            card.finder_write_milli,
+            card.haiku_read_milli,
             card.haiku_write_milli
         ),
     ];
@@ -1307,11 +1356,7 @@ fn selector_filters_dedupe_and_mirror() {
         10,
         "2026-12-19T10:00:00Z",
     );
-    let reasons: Vec<&str> = report
-        .excluded
-        .iter()
-        .map(|e| e.reason.as_str())
-        .collect();
+    let reasons: Vec<&str> = report.excluded.iter().map(|e| e.reason.as_str()).collect();
     assert!(reasons.contains(&"schema<8"), "{reasons:?}");
     assert!(reasons.contains(&"no-review-run-id"), "{reasons:?}");
     assert!(reasons.contains(&"no-history"), "{reasons:?}");
@@ -1392,7 +1437,14 @@ fn executor_pair_integrity_and_states() {
         prep_hash: "hash-x".to_string(),
     };
     let mut spec = CapSpec::base("r-x");
-    spec.clusters = vec![cluster("security", "src/b.rs", 5, None, "blocking", Some(("confirmed", true)))];
+    spec.clusters = vec![cluster(
+        "security",
+        "src/b.rs",
+        5,
+        None,
+        "blocking",
+        Some(("confirmed", true)),
+    )];
     let mut outcomes = BTreeMap::new();
     outcomes.insert(
         ("pair-x".to_string(), "A".to_string()),
@@ -1470,13 +1522,22 @@ fn findings_matching_rules() {
         severity: "blocking".to_string(),
         verdict: None,
     };
-    assert!(findings_match(&f(10, None, "correctness"), &f(15, None, "correctness")));
-    assert!(!findings_match(&f(10, None, "correctness"), &f(16, None, "correctness")));
+    assert!(findings_match(
+        &f(10, None, "correctness"),
+        &f(15, None, "correctness")
+    ));
+    assert!(!findings_match(
+        &f(10, None, "correctness"),
+        &f(16, None, "correctness")
+    ));
     assert!(findings_match(
         &f(10, Some("run"), "correctness"),
         &f(99, Some("run"), "correctness")
     ));
-    assert!(!findings_match(&f(10, None, "correctness"), &f(10, None, "security")));
+    assert!(!findings_match(
+        &f(10, None, "correctness"),
+        &f(10, None, "security")
+    ));
 }
 
 // ------------------------------------------------------------ tests: T4
@@ -1531,7 +1592,9 @@ fn tier_r_decision_table() {
     a.verifier_rows_b = 99;
     let r = evaluate_tier_r(&a, &s1, true, None);
     assert!(!crit(&r, "verifier-agreement").pass);
-    assert!(crit(&r, "verifier-agreement").detail.contains("insufficient"));
+    assert!(crit(&r, "verifier-agreement")
+        .detail
+        .contains("insufficient"));
 
     let mut a = agg_base();
     a.degraded_rate_b = 0.10;
@@ -1640,10 +1703,38 @@ fn scenario_capture(pair_idx: usize, arm_b: bool) -> Value {
         usage(500, 4000, 100, 100, 0)
     }];
     spec.clusters = vec![
-        cluster("correctness", "src/a.rs", 10, None, "blocking", Some(("confirmed", true))),
-        cluster("security", "src/b.rs", 5, None, "blocking", Some(("uncertain", true))),
-        cluster("performance", "src/c.rs", 7, None, "warning", Some(("refuted", true))),
-        cluster("correctness", "src/d.rs", 3, None, "warning", Some(("confirmed", true))),
+        cluster(
+            "correctness",
+            "src/a.rs",
+            10,
+            None,
+            "blocking",
+            Some(("confirmed", true)),
+        ),
+        cluster(
+            "security",
+            "src/b.rs",
+            5,
+            None,
+            "blocking",
+            Some(("uncertain", true)),
+        ),
+        cluster(
+            "performance",
+            "src/c.rs",
+            7,
+            None,
+            "warning",
+            Some(("refuted", true)),
+        ),
+        cluster(
+            "correctness",
+            "src/d.rs",
+            3,
+            None,
+            "warning",
+            Some(("confirmed", true)),
+        ),
     ];
     capture(&spec)
 }
@@ -1708,7 +1799,13 @@ fn end_to_end_fixture_scenario() {
     let (exit_ok, unmet) = stage_exit("S1", &gate, 0, false);
     assert!(exit_ok && unmet.is_empty(), "{unmet:?}");
     let out = render_readout(&gate, &card, &report.recount_at);
-    assert!(out.lines().next().expect("headline").starts_with("h finder:"), "{out}");
+    assert!(
+        out.lines()
+            .next()
+            .expect("headline")
+            .starts_with("h finder:"),
+        "{out}"
+    );
     assert!(out.contains("verdict: PASS"), "{out}");
 }
 
