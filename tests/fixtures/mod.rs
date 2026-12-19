@@ -69,7 +69,7 @@ pub use doctor_report::{classify_doctor, DoctorVerdict};
 pub use fake_clock::FakeClock;
 #[cfg(test)]
 #[allow(unused_imports)]
-pub use fake_llm::{refusal_response, FakeClient, FakeStep};
+pub use fake_llm::{refusal_response, tool_response, FakeClient, FakeStep};
 #[cfg(test)]
 #[allow(unused_imports)]
 pub use git_daemon::{
