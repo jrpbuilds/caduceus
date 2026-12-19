@@ -129,9 +129,8 @@ pub struct RepoTools {
     result_cache: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, ToolResult>>>,
     /// Memoised Ok `read_lines` slices by `(path, start, end)`;
     /// same pinned-mirror argument as `result_cache`.
-    lines_cache: std::sync::Arc<
-        std::sync::Mutex<std::collections::HashMap<String, (Vec<String>, u32)>>,
-    >,
+    lines_cache:
+        std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, (Vec<String>, u32)>>>,
 }
 
 impl std::fmt::Debug for RepoTools {

@@ -1094,5 +1094,8 @@ fn spend_footer_carries_billed_equivalent_with_legs_caveat() {
     );
     // Rows without a figure (migrated/default) omit the line.
     let plain = render_sticky_comment_v3(&input(&rev, Some(&meta())));
-    assert!(!plain.contains("Billed-equivalent"), "no billed line without a figure");
+    assert!(
+        !plain.contains("Billed-equivalent"),
+        "no billed line without a figure"
+    );
 }

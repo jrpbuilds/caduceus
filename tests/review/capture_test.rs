@@ -2728,8 +2728,7 @@ fn leg_weight_stamp_echoes_into_record() {
     let meta = meta();
     let finder = finder_outcome(Vec::new(), Vec::new());
     let mut a = assembly(&meta, &finder, &[], &[], &[], &no_truncation());
-    a.leg_weight_stage =
-        caduceus::review::engine::capture::LEG_WEIGHT_STAGE_REPORTING.to_string();
+    a.leg_weight_stage = caduceus::review::engine::capture::LEG_WEIGHT_STAGE_REPORTING.to_string();
     a.leg_weight_stamp = caduceus::review::engine::capture::LegWeightStamp {
         finder_cache_read_milli: Some(20),
         finder_cache_write_milli: Some(1000),
@@ -2741,7 +2740,10 @@ fn leg_weight_stamp_echoes_into_record() {
     assert_eq!(record.leg_weight_stamp.finder_cache_read_milli, Some(20));
     assert_eq!(record.leg_weight_stamp.finder_cache_write_milli, Some(1000));
     assert_eq!(record.leg_weight_stamp.verifier_cache_read_milli, Some(100));
-    assert_eq!(record.leg_weight_stamp.verifier_cache_write_milli, Some(1250));
+    assert_eq!(
+        record.leg_weight_stamp.verifier_cache_write_milli,
+        Some(1250)
+    );
     assert_eq!(record.capture_schema_version, 11);
 }
 
@@ -2757,7 +2759,11 @@ fn leg_weight_stamp_derives_milli_from_rate_cards() {
     };
     let stamp = caduceus::review::engine::capture::leg_weight_stamp(Some(&finder), None);
     assert_eq!(stamp.finder_cache_read_milli, Some(20));
-    assert_eq!(stamp.finder_cache_write_milli, Some(1000), "absent write leg prices at par");
+    assert_eq!(
+        stamp.finder_cache_write_milli,
+        Some(1000),
+        "absent write leg prices at par"
+    );
     assert_eq!(stamp.verifier_cache_read_milli, None);
     assert_eq!(stamp.verifier_cache_write_milli, None);
 
@@ -2766,5 +2772,8 @@ fn leg_weight_stamp_derives_milli_from_rate_cards() {
         ..finder
     };
     let stamp = caduceus::review::engine::capture::leg_weight_stamp(Some(&free), None);
-    assert_eq!(stamp.finder_cache_read_milli, None, "declared-free card stamps no ratio");
+    assert_eq!(
+        stamp.finder_cache_read_milli, None,
+        "declared-free card stamps no ratio"
+    );
 }

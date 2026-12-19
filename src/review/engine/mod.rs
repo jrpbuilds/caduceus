@@ -37,7 +37,7 @@ use crate::review::gate::{
 };
 use crate::review::{
     derive_verdict_v3, is_provisional, validate_review_result_v3, ExecutionStatus, FindingV3,
-    ReviewResultV3, ReviewV3, Verification, REVIEW_SCHEMA_VERSION_V3,
+    ReviewResultV3, ReviewV3, TokenUsage, Verification, REVIEW_SCHEMA_VERSION_V3,
 };
 use futures_util::FutureExt;
 use tokio_util::sync::CancellationToken;
@@ -1021,17 +1021,17 @@ pub async fn run_engine<C: ChatClient>(
     let mut billed_equiv_incomplete_n: u32 = 0;
     let mut fold_billed =
         |responses: &[Option<TokenUsage>], rates: Option<&crate::infra::config::UsdRates>| {
-        for response in responses {
-            let (equiv, incomplete) = usd::billed_equivalent_tokens(response.as_ref(), rates);
-            if let Some(equiv) = equiv {
-                billed_equiv_tokens =
-                    Some(billed_equiv_tokens.unwrap_or(0).saturating_add(equiv));
+            for response in responses {
+                let (equiv, incomplete) = usd::billed_equivalent_tokens(response.as_ref(), rates);
+                if let Some(equiv) = equiv {
+                    billed_equiv_tokens =
+                        Some(billed_equiv_tokens.unwrap_or(0).saturating_add(equiv));
+                }
+                if incomplete {
+                    billed_equiv_incomplete_n = billed_equiv_incomplete_n.saturating_add(1);
+                }
             }
-            if incomplete {
-                billed_equiv_incomplete_n = billed_equiv_incomplete_n.saturating_add(1);
-            }
-        }
-    };
+        };
     fold_billed(&outcome.usage_responses, finder_rates);
     for verified in &verified_all {
         fold_billed(&verified.usage, verifier_rates);

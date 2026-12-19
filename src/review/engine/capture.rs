@@ -206,10 +206,7 @@ fn leg_milli(leg_nano: u64, input_nano: u64) -> Option<u32> {
 /// Stamp the leg-weight arm in force from the stage rate
 /// cards (cache-write defaults to the input rate, mirroring
 /// the pricing engine's `effective_rates` base tier).
-pub fn leg_weight_stamp(
-    finder: Option<&UsdRates>,
-    verifier: Option<&UsdRates>,
-) -> LegWeightStamp {
+pub fn leg_weight_stamp(finder: Option<&UsdRates>, verifier: Option<&UsdRates>) -> LegWeightStamp {
     let pick = |rates: Option<&UsdRates>| match rates {
         Some(r) => (
             leg_milli(r.cache_read_nano, r.input_nano),

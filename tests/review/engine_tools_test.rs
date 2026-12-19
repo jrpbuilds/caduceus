@@ -909,7 +909,10 @@ async fn repeated_reads_serve_byte_identical_results() {
     assert_eq!(first, second);
     let first = tools.list_files(Some("src")).await.expect("list src 1");
     let second = tools.list_files(Some("src/")).await.expect("list src 2");
-    assert_eq!(first, second, "slash-normalised prefixes share the memo entry");
+    assert_eq!(
+        first, second,
+        "slash-normalised prefixes share the memo entry"
+    );
 
     let first = tools.search("world").await.expect("search 1");
     let second = tools.search("world").await.expect("search 2");

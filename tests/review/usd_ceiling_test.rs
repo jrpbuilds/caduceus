@@ -91,10 +91,12 @@ fn billed_equivalent_reconciled_legs_are_exact_despite_flag() {
     let mut usage = worked_example_usage();
     usage.cache_write = None;
     usage.legs_complete = false;
-    let (equiv, incomplete) =
-        billed_equivalent_tokens(Some(&usage), Some(&standard_card()));
+    let (equiv, incomplete) = billed_equivalent_tokens(Some(&usage), Some(&standard_card()));
     assert_eq!(equiv, Some(1_004_000));
-    assert!(!incomplete, "legs reconcile to the total: write pinned at 0");
+    assert!(
+        !incomplete,
+        "legs reconcile to the total: write pinned at 0"
+    );
 }
 
 #[test]
@@ -102,8 +104,7 @@ fn billed_equivalent_incomplete_when_legs_do_not_reconcile() {
     let mut usage = worked_example_usage();
     usage.cache_read = None;
     usage.legs_complete = false;
-    let (equiv, incomplete) =
-        billed_equivalent_tokens(Some(&usage), Some(&standard_card()));
+    let (equiv, incomplete) = billed_equivalent_tokens(Some(&usage), Some(&standard_card()));
     assert_eq!(equiv, Some(1_000_000), "unreported cache leg prices at 0");
     assert!(incomplete);
 }
@@ -129,9 +130,12 @@ fn billed_equivalent_unavailable_shapes() {
 fn billed_equivalent_upstream_converts_at_input_rate() {
     let mut usage = worked_example_usage();
     usage.upstream_micro_usd = Some(300);
-    let (equiv, incomplete) =
-        billed_equivalent_tokens(Some(&usage), Some(&standard_card()));
-    assert_eq!(equiv, Some(1_000), "300 µUSD at the 300 nano/token input rate");
+    let (equiv, incomplete) = billed_equivalent_tokens(Some(&usage), Some(&standard_card()));
+    assert_eq!(
+        equiv,
+        Some(1_000),
+        "300 µUSD at the 300 nano/token input rate"
+    );
     assert!(!incomplete, "reported figure needs no leg reconstruction");
 }
 
@@ -141,9 +145,12 @@ fn billed_equivalent_total_only_and_free_model() {
         total_tokens: Some(1_000),
         ..TokenUsage::default()
     };
-    let (equiv, incomplete) =
-        billed_equivalent_tokens(Some(&total_only), Some(&standard_card()));
-    assert_eq!(equiv, Some(4_000), "total at the max standard rate (rung-4 mirror)");
+    let (equiv, incomplete) = billed_equivalent_tokens(Some(&total_only), Some(&standard_card()));
+    assert_eq!(
+        equiv,
+        Some(4_000),
+        "total at the max standard rate (rung-4 mirror)"
+    );
     assert!(incomplete);
 
     let free = UsdRates {
@@ -154,8 +161,7 @@ fn billed_equivalent_total_only_and_free_model() {
         reasoning_nano: None,
         long_context: None,
     };
-    let (equiv, incomplete) =
-        billed_equivalent_tokens(Some(&worked_example_usage()), Some(&free));
+    let (equiv, incomplete) = billed_equivalent_tokens(Some(&worked_example_usage()), Some(&free));
     assert_eq!(equiv, Some(1_050_000), "declared-free model counts at par");
     assert!(!incomplete);
 }
