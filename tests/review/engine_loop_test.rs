@@ -13,7 +13,7 @@ use caduceus::review::engine::capture::{
 };
 use caduceus::review::engine::prep::{build_prep, ChangedFile, PrepBundle, PrepInputs};
 use caduceus::review::engine::r#loop::{
-    pool_cap_tokens, FinderPool, FloorGuard, LoopBudgets, VERIFIER_MINIMUM_TOKENS,
+    countable_tokens, pool_cap_tokens, FinderPool, FloorGuard, LoopBudgets, VERIFIER_MINIMUM_TOKENS,
 };
 use caduceus::review::engine::tools::RepoTools;
 use caduceus::review::engine::{run_engine, EngineInputs};
@@ -4911,4 +4911,61 @@ async fn t5_send_telemetry_stamps_and_capture_echoes() {
         stats.input_leg_tokens, 2200,
         "(800+200) + (900+300) reported input legs"
     );
+}
+
+/// Slice B §1g presentation (#739): `run_engine` folds the
+/// stage responses into the meta presentation figures —
+/// exact face counted total, weighted charged (identity at
+/// the reporting stage), summed cache-read legs — stamped
+/// with the reporting stage. Verifier/synth fakes carry no
+/// usage, so the fold is exactly the two finder responses.
+#[tokio::test]
+async fn legweight_presentation_fields_fold_from_run_engine() {
+    let root = tempdir("loop-legweight-presentation");
+    let h = harness(&root).await;
+    let prep = prep_for(&h).await;
+    let mut tool_resp = tool_response("c1", "read_file", r#"{"path":"src/main.rs"}"#);
+    tool_resp.usage = Some(TokenUsage {
+        prompt_tokens: Some(1000),
+        completion_tokens: Some(10),
+        total_tokens: Some(1010),
+        input_uncached: Some(800),
+        cache_read: Some(200),
+        ..Default::default()
+    });
+    let mut final_resp = json_response(FINDING_JSON);
+    final_resp.usage = Some(TokenUsage {
+        prompt_tokens: Some(1200),
+        completion_tokens: Some(20),
+        total_tokens: Some(1220),
+        input_uncached: Some(900),
+        cache_read: Some(300),
+        ..Default::default()
+    });
+    let expected_face = countable_tokens(tool_resp.usage.as_ref().expect("tool usage"))
+        + countable_tokens(final_resp.usage.as_ref().expect("final usage"));
+    let client = FakeClient::laned(
+        vec![tool_resp, final_resp],
+        vec![],
+        vec![],
+        vec![verifier_confirmed()],
+    );
+    let (result, _capture) = run_engine(
+        &client,
+        &prep,
+        &h.tools,
+        &inputs(&h.cfg, LoopBudgets::default()),
+    )
+    .await
+    .expect("engine run");
+
+    let meta = &result.meta;
+    assert_eq!(meta.leg_weight_stage, "reporting");
+    assert_eq!(meta.counted_face_tokens, Some(expected_face));
+    assert_eq!(
+        meta.weighted_charged_tokens,
+        Some(expected_face),
+        "reporting identity: weighted charged equals face counted"
+    );
+    assert_eq!(meta.cached_read_tokens, 500, "200 + 300 reported read");
 }
