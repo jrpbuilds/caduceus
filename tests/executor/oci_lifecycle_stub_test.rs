@@ -29,11 +29,11 @@ use tokio_util::sync::CancellationToken;
 
 use caduceus::executor::oci_lifecycle;
 use caduceus::executor::sandbox_spec::{resolve, SandboxEngine};
-use caduceus::infra::logging::build_test_subscriber;
 use caduceus::executor::ExecutorSpec;
 use caduceus::github::issue::IssueKey;
 use caduceus::infra::config::Config;
 use caduceus::infra::error::CaduceusResult;
+use caduceus::infra::logging::build_test_subscriber;
 use caduceus::state::oci_run::{ContainerRunRow, OciLifecycleState, OciRunState};
 
 #[path = "../fixtures/mod.rs"]

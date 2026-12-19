@@ -436,9 +436,7 @@ async fn capture_engine_logs(
     capture_timeout: Duration,
 ) -> Option<String> {
     let path = run_dir.join("engine.log");
-    let Some(parent) = path.parent() else {
-        return None;
-    };
+    let parent = path.parent()?;
     let _ = std::fs::create_dir_all(parent);
     let mut writer = match BoundedTranscriptWriter::new(path.clone(), OCI_DIAGNOSTIC_MAX_BYTES) {
         Ok(writer) => writer,
