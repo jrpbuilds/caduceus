@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 use regex::Regex;
 
-use crate::executor::sandbox_spec::{CANONICAL_ENV_KEYS, COMPAT_ENV_KEYS};
+use crate::executor::sandbox_spec::{CANONICAL_ENV_KEYS, COMPAT_ENV_KEYS, CONDITIONAL_ENV_KEYS};
 use crate::infra::error::{CaduceusError, CaduceusResult};
 use crate::worker::worker_contract::denied_name;
 
@@ -347,7 +347,10 @@ pub(crate) fn validate_sandbox_pass_env(values: &[String], errors: &mut Vec<Stri
             ));
             continue;
         }
-        if CANONICAL_ENV_KEYS.contains(&name.as_str()) || COMPAT_ENV_KEYS.contains(&name.as_str()) {
+        if CANONICAL_ENV_KEYS.contains(&name.as_str())
+            || COMPAT_ENV_KEYS.contains(&name.as_str())
+            || CONDITIONAL_ENV_KEYS.contains(&name.as_str())
+        {
             errors.push(format!(
                 "sandbox.pass_env entry {name:?} collides with a reserved \
                  canonical/compat key"

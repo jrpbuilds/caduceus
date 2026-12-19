@@ -391,10 +391,35 @@ pub struct SandboxConfig {
     pub resources: SandboxResources,
     pub network: SandboxNetwork,
     pub pass_env: Vec<String>,
+    /// Declarative worker model (`sandbox.model`): emitted to the
+    /// worker as `CADUCEUS_SANDBOX_MODEL` only when declared
+    /// (OCI model parity slice 1, #710). Undeclared ⇒ the key is
+    /// absent from the worker env; never serialised as null.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// Declarative worker gateway base URL (`sandbox.base_url`):
+    /// emitted as `CADUCEUS_SANDBOX_BASE_URL` only when declared.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_url: Option<String>,
+    /// Declarative verifier model (`sandbox.verifier_model`):
+    /// requires `model` at load; resolution falls back to
+    /// `model` (mirrors the host verifier→model fallback).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verifier_model: Option<String>,
     pub stop_timeout_seconds: u64,
     pub kill_timeout_seconds: u64,
     pub reconcile_timeout_seconds: u64,
     pub reserved_host_disk_mb: u64,
+}
+
+impl SandboxConfig {
+    /// Resolved verifier model for the worker: the declared
+    /// `verifier_model`, else `model`, else `None` (slice 1
+    /// fallback, #710). Resolution-side only — an undeclared
+    /// verifier emits no `CADUCEUS_SANDBOX_VERIFIER_MODEL` key.
+    pub fn resolved_verifier_model(&self) -> Option<&str> {
+        self.verifier_model.as_deref().or(self.model.as_deref())
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -440,6 +465,9 @@ pub struct RawSandboxConfig {
     pub resources: Option<RawSandboxResources>,
     pub network: Option<SandboxNetwork>,
     pub pass_env: Option<Vec<String>>,
+    pub model: Option<String>,
+    pub base_url: Option<String>,
+    pub verifier_model: Option<String>,
     pub stop_timeout_seconds: Option<u64>,
     pub kill_timeout_seconds: Option<u64>,
     pub reconcile_timeout_seconds: Option<u64>,
@@ -2137,6 +2165,9 @@ impl Config {
                 },
                 network: SandboxNetwork::None,
                 pass_env: Vec::new(),
+                model: None,
+                base_url: None,
+                verifier_model: None,
                 stop_timeout_seconds: DEFAULT_SANDBOX_STOP_TIMEOUT_SECONDS,
                 kill_timeout_seconds: DEFAULT_SANDBOX_KILL_TIMEOUT_SECONDS,
                 reconcile_timeout_seconds: DEFAULT_SANDBOX_RECONCILE_TIMEOUT_SECONDS,
@@ -2790,6 +2821,65 @@ fn resolve_sandbox(raw: RawSandboxConfig, errors: &mut Vec<String>) -> SandboxCo
     // variable exists in the daemon environment.
     validate_sandbox_pass_env(&pass_env, errors);
 
+    // Declarative model fields (OCI model parity slice 1, #710):
+    // explicit-but-empty is a load error, never silently
+    // undeclared; declared values are stored trimmed (padding
+    // never reaches the worker env) and otherwise verbatim.
+    let declared_field = |value: Option<String>,
+                          field: &'static str,
+                          errors: &mut Vec<String>|
+     -> Option<String> {
+        let value = value?;
+        let trimmed = value.trim().to_string();
+        if trimmed.is_empty() {
+            errors.push(format!("{field} must not be empty when declared"));
+            None
+        } else {
+            Some(trimmed)
+        }
+    };
+    let model = declared_field(raw.model, "sandbox.model", errors);
+    let verifier_model = declared_field(raw.verifier_model, "sandbox.verifier_model", errors);
+    if verifier_model.is_some() && model.is_none() {
+        errors.push("sandbox.verifier_model requires sandbox.model to be declared".to_string());
+    }
+    let base_url = match raw.base_url {
+        Some(raw_url) => {
+            let trimmed = raw_url.trim().to_string();
+            match crate::llm::client::validate_gateway_base_url(&trimmed) {
+                // Stored trimmed-verbatim (a trailing slash is
+                // kept): emission must not normalize (slice 1 B16).
+                Ok(_) => Some(trimmed),
+                Err(reason) => {
+                    errors.push(format!("sandbox.base_url {reason}"));
+                    None
+                }
+            }
+        }
+        None => None,
+    };
+    // C3 hard refusal (security review C3, #710): when the worker
+    // key is in play via the same-name `pass_env` leg, its
+    // daemon-env value must differ from the host LLM key. Both
+    // values are already registered secrets, so the equality
+    // compare leaks nothing and neither value is ever printed.
+    // Distinct, host-unset, and pass_env-absent cases load normally.
+    if pass_env
+        .iter()
+        .any(|name| name == crate::executor::sandbox_spec::WORKER_LLM_API_KEY_ENV)
+    {
+        let worker_key = std::env::var(crate::executor::sandbox_spec::WORKER_LLM_API_KEY_ENV)
+            .unwrap_or_default();
+        let host_key = std::env::var("CADUCEUS_LLM_API_KEY").unwrap_or_default();
+        if !worker_key.is_empty() && worker_key == host_key {
+            errors.push(
+                "sandbox.pass_env CADUCEUS_WORKER_LLM_API_KEY equals the host \
+                 CADUCEUS_LLM_API_KEY; configure a distinct dedicated worker key"
+                    .to_string(),
+            );
+        }
+    }
+
     let stop_timeout_seconds = raw
         .stop_timeout_seconds
         .unwrap_or(DEFAULT_SANDBOX_STOP_TIMEOUT_SECONDS);
@@ -2822,6 +2912,9 @@ fn resolve_sandbox(raw: RawSandboxConfig, errors: &mut Vec<String>) -> SandboxCo
         resources,
         network,
         pass_env,
+        model,
+        base_url,
+        verifier_model,
         stop_timeout_seconds,
         kill_timeout_seconds,
         reconcile_timeout_seconds,

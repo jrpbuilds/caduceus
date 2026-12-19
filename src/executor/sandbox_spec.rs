@@ -57,6 +57,25 @@ pub const CANONICAL_ENV_KEYS: &[&str] = &[
 /// host environment.
 pub const COMPAT_ENV_KEYS: &[&str] = &["HOME", "TMPDIR"];
 
+/// Conditional canonical keys (OCI model parity slice 1, #710):
+/// emitted beside the always-present canonical set **only** when
+/// the matching `sandbox:` stanza field is declared, and always
+/// from config — never inherited daemon env. Undeclared ⇒ the
+/// key is absent and the worker env stays byte-identical to the
+/// canonical contract above. Reserved in `sandbox.pass_env` at
+/// load (name-based, any stanza state) so operator config cannot
+/// spoof them.
+pub const CONDITIONAL_ENV_KEYS: &[&str] = &[
+    "CADUCEUS_SANDBOX_MODEL",
+    "CADUCEUS_SANDBOX_BASE_URL",
+    "CADUCEUS_SANDBOX_VERIFIER_MODEL",
+];
+
+/// The dedicated worker LLM key name (slice 1, #710). Routed by
+/// the same-name `pass_env` leg; equality with the host key
+/// `CADUCEUS_LLM_API_KEY` is refused at load (C3 hard refusal).
+pub const WORKER_LLM_API_KEY_ENV: &str = "CADUCEUS_WORKER_LLM_API_KEY";
+
 // ---------------------------------------------------------------------------
 // Public types
 // ---------------------------------------------------------------------------
@@ -817,6 +836,27 @@ pub fn resolve_with_env(
     // container rootfs is read-only with a bounded tmpfs at `/tmp`.
     for (key, value) in [("HOME", "/tmp"), ("TMPDIR", "/tmp")] {
         environment.insert(key.to_string(), value.to_string());
+    }
+    // Conditional declarative keys (slice 1, #710): emitted from
+    // `sandbox:` config only, never inherited env. Declared ⇒ the
+    // config value (already trimmed/validated at load; otherwise
+    // verbatim — no normalization). Undeclared ⇒ remove the name
+    // so neither a `pass_env` residue nor daemon-env inheritance
+    // can shadow the declaration state.
+    let conditional: [(&str, &Option<String>); 3] = [
+        ("CADUCEUS_SANDBOX_MODEL", &sandbox.model),
+        ("CADUCEUS_SANDBOX_BASE_URL", &sandbox.base_url),
+        ("CADUCEUS_SANDBOX_VERIFIER_MODEL", &sandbox.verifier_model),
+    ];
+    for (key, declared) in conditional {
+        match declared {
+            Some(value) => {
+                environment.insert(key.to_string(), value.clone());
+            }
+            None => {
+                environment.remove(key);
+            }
+        }
     }
     let environment: Vec<(String, String)> = environment.into_iter().collect();
 

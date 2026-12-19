@@ -163,3 +163,132 @@ fn empty_pass_env_loads() {
     let cfg = load(&with_pass_env("")).expect("empty pass_env must load");
     assert!(cfg.sandbox().pass_env.is_empty());
 }
+
+// ---------------------------------------------------------------------------
+// Conditional reserved keys + worker-key route (slice 1, #710)
+// ---------------------------------------------------------------------------
+
+/// The three conditional canonical names are reserved in
+/// `pass_env` (collision guard, name-based).
+#[test]
+fn conditional_reserved_keys_rejected() {
+    for name in [
+        "CADUCEUS_SANDBOX_MODEL",
+        "CADUCEUS_SANDBOX_BASE_URL",
+        "CADUCEUS_SANDBOX_VERIFIER_MODEL",
+    ] {
+        assert_rejected_with(&with_pass_env(&format!("\"{name}\"")), name);
+    }
+}
+
+/// Reserved by name regardless of stanza declaration state: even
+/// with `sandbox.model` declared, the conditional name in
+/// `pass_env` is refused.
+#[test]
+fn conditional_keys_rejected_even_when_declared() {
+    let body = format!(
+        "worker_command: [\"python3\", \"/tmp/bridge.py\"]\n\
+         state_dir: \"__TMP__/state\"\n\
+         reduced_containment_acknowledged: true\n\
+         sandbox:\n\
+         \x20 image: \"{VALID_IMAGE}\"\n\
+         \x20 model: \"declared-model\"\n\
+         \x20 pass_env: [\"CADUCEUS_SANDBOX_MODEL\"]\n"
+    );
+    assert_rejected_with(&body, "CADUCEUS_SANDBOX_MODEL");
+}
+
+/// Host LLM names stay denied — no carve-out for the worker leg.
+#[test]
+fn host_llm_keys_still_denied_in_pass_env() {
+    for name in [
+        "CADUCEUS_LLM_MODEL",
+        "CADUCEUS_LLM_API_KEY",
+        "CADUCEUS_LLM_BASE_URL",
+    ] {
+        assert_rejected_with(&with_pass_env(&format!("\"{name}\"")), name);
+    }
+}
+
+/// The worker key name passes the deny union and loads when its
+/// value differs from the host key (C3 distinct leg).
+#[test]
+fn worker_llm_key_name_allowed_when_distinct() {
+    temp_env::with_var("CADUCEUS_LLM_API_KEY", Some("host-key-value"), || {
+        temp_env::with_var(
+            "CADUCEUS_WORKER_LLM_API_KEY",
+            Some("worker-key-value"),
+            || {
+                let cfg = load(&with_pass_env("\"CADUCEUS_WORKER_LLM_API_KEY\""))
+                    .expect("distinct worker key must load");
+                assert_eq!(
+                    cfg.sandbox().pass_env,
+                    vec!["CADUCEUS_WORKER_LLM_API_KEY".to_string()]
+                );
+            },
+        )
+    });
+}
+
+/// C3 hard refusal: worker key equal to the host key refuses at
+/// load, naming the equality — never either value.
+#[test]
+fn worker_key_equal_to_host_key_is_refused_without_leaking_values() {
+    temp_env::with_var("CADUCEUS_LLM_API_KEY", Some("shared-secret-value"), || {
+        temp_env::with_var(
+            "CADUCEUS_WORKER_LLM_API_KEY",
+            Some("shared-secret-value"),
+            || {
+                let err = load(&with_pass_env("\"CADUCEUS_WORKER_LLM_API_KEY\""))
+                    .expect_err("equal worker/host keys must be refused at load");
+                match &err {
+                    CaduceusError::Config(msg) => {
+                        assert!(
+                            msg.contains("CADUCEUS_WORKER_LLM_API_KEY"),
+                            "error must name the worker key: {msg}"
+                        );
+                        assert!(
+                            msg.contains("distinct"),
+                            "error must state the distinct-key requirement: {msg}"
+                        );
+                        assert!(
+                            !msg.contains("shared-secret-value"),
+                            "error must never contain key values: {msg}"
+                        );
+                    }
+                    other => panic!("expected CaduceusError::Config; got: {other:?}"),
+                }
+            },
+        )
+    });
+}
+
+/// C3: host key unset ⇒ loads (nothing to conflict with).
+#[test]
+fn worker_key_loads_when_host_key_unset() {
+    temp_env::with_var("CADUCEUS_LLM_API_KEY", None::<&str>, || {
+        temp_env::with_var(
+            "CADUCEUS_WORKER_LLM_API_KEY",
+            Some("worker-only-value"),
+            || {
+                load(&with_pass_env("\"CADUCEUS_WORKER_LLM_API_KEY\""))
+                    .expect("host key unset must load");
+            },
+        )
+    });
+}
+
+/// C3 fires only when the worker key is in play: equal env values
+/// with an empty `pass_env` load normally.
+#[test]
+fn equal_values_load_when_worker_key_not_passed_env() {
+    temp_env::with_var("CADUCEUS_LLM_API_KEY", Some("shared-secret-value"), || {
+        temp_env::with_var(
+            "CADUCEUS_WORKER_LLM_API_KEY",
+            Some("shared-secret-value"),
+            || {
+                load(&with_pass_env("")).expect("C3 must not fire without pass_env entry");
+            },
+        )
+    });
+}

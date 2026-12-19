@@ -110,6 +110,32 @@ until cutover flips the default. No permanent legacy OCI mode.
 Autofix leaves the product; Hermes leaves the repo at Phase 6 (adapter
 optional later). Review-only.
 
+**OCI declarative model fields (slice 1, #710).** `sandbox.model`,
+`sandbox.base_url`, and `sandbox.verifier_model` are optional
+stanza fields. When declared, the daemon emits them from config
+(never inherited env) as conditional keys `CADUCEUS_SANDBOX_MODEL`,
+`CADUCEUS_SANDBOX_BASE_URL`, and `CADUCEUS_SANDBOX_VERIFIER_MODEL`
+beside the always-emitted canonical set; undeclared ⇒ the worker
+env is byte-identical to the canonical contract. Resolved
+verifier = declared `verifier_model`, else `model`
+(resolution-side only; an undeclared verifier emits no key). The
+three conditional names are reserved in `sandbox.pass_env`. The
+worker LLM key rides the same-name `pass_env` leg as
+`CADUCEUS_WORKER_LLM_API_KEY`; the host key
+`CADUCEUS_LLM_API_KEY` stays exact+prefix denied with no
+carve-out, and a worker key equal to the host key is refused at
+load (hard refusal; neither value is printed). `sandbox.image`
+stays digest-only (`name@sha256:<64hex>`); a tag form is a load
+error. **Redaction-secret placement (C1 ruling):
+omit-and-disclose.** The engine redaction secret never enters
+the container (env or envelope); tool-result redaction stays
+host-side in OCI mode — a disclosed parity delta from
+`in_process`, pinned by a parity test in slice 2 (#711).
+Rationale: the secret is the string whose occurrences are
+scrubbed; placing it under egress would defeat redaction
+everywhere, while omission bounds the delta to tool results in
+OCI runs reaching the operator's own endpoint.
+
 ---
 
 ## Phase 0 — Foundations

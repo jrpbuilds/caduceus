@@ -317,3 +317,159 @@ fn worker_env_allowlist_does_not_change_oci_env() {
     }
     assert!(keys.contains(&"HOME") && keys.contains(&"TMPDIR"));
 }
+
+// ---------------------------------------------------------------------------
+// Conditional declarative keys (slice 1, #710)
+// ---------------------------------------------------------------------------
+
+fn resolve_declared(
+    cfg: &Config,
+    worktree: &std::path::Path,
+    pass_env: &[&str],
+    model: Option<&str>,
+    base_url: Option<&str>,
+    verifier_model: Option<&str>,
+    parent_env: &BTreeMap<String, String>,
+) -> CaduceusResult<caduceus::executor::SandboxSpec> {
+    let mut cfg = cfg.clone();
+    let sb = cfg.sandbox.as_mut().expect("sandbox");
+    sb.pass_env = pass_env.iter().map(|s| s.to_string()).collect();
+    sb.model = model.map(str::to_string);
+    sb.base_url = base_url.map(str::to_string);
+    sb.verifier_model = verifier_model.map(str::to_string);
+    let runtime = support::runtime_facts(&cfg, "run-001", worktree);
+    let os_env: BTreeMap<OsString, OsString> = parent_env
+        .iter()
+        .map(|(k, v)| (OsString::from(k), OsString::from(v)))
+        .collect();
+    resolve_with_env(
+        cfg.sandbox(),
+        &runtime,
+        &support::executor_spec(&runtime),
+        &os_env,
+    )
+}
+
+fn env_value<'a>(env: &'a [(String, String)], key: &str) -> Option<&'a str> {
+    env.iter().find(|(k, _)| k == key).map(|(_, v)| v.as_str())
+}
+
+/// Undeclared conditional fields emit nothing — even when the
+/// daemon env carries poisoned values — and the assembled key set
+/// stays exactly canonical + compat.
+#[test]
+fn undeclared_conditional_keys_absent_and_env_unchanged() {
+    let (cfg, worktree) = base_cfg();
+    let parent = env_map(&[
+        ("CADUCEUS_SANDBOX_MODEL", "evil-model"),
+        ("CADUCEUS_SANDBOX_BASE_URL", "https://evil.example/v1"),
+        ("CADUCEUS_SANDBOX_VERIFIER_MODEL", "evil-verifier"),
+    ]);
+    let spec = resolve_declared(&cfg, &worktree, &[], None, None, None, &parent)
+        .expect("must resolve");
+    let env = spec.environment();
+    for key in [
+        "CADUCEUS_SANDBOX_MODEL",
+        "CADUCEUS_SANDBOX_BASE_URL",
+        "CADUCEUS_SANDBOX_VERIFIER_MODEL",
+    ] {
+        assert_eq!(
+            env_value(env, key),
+            None,
+            "{key} must be absent when undeclared"
+        );
+    }
+    let keys: Vec<&str> = env.iter().map(|(k, _)| k.as_str()).collect();
+    let mut expected: Vec<&str> = CANONICAL_ENV_KEYS
+        .iter()
+        .copied()
+        .chain(COMPAT_ENV_KEYS.iter().copied())
+        .collect();
+    expected.sort_unstable();
+    assert_eq!(keys, expected, "undeclared env key set must be unchanged");
+}
+
+/// Declared model emits the config value (daemon-env poison
+/// ignored); undeclared siblings stay absent.
+#[test]
+fn declared_model_emits_config_value_not_env() {
+    let (cfg, worktree) = base_cfg();
+    let parent = env_map(&[("CADUCEUS_SANDBOX_MODEL", "evil-model")]);
+    let spec = resolve_declared(
+        &cfg,
+        &worktree,
+        &[],
+        Some("deepseek-chat"),
+        None,
+        None,
+        &parent,
+    )
+    .expect("must resolve");
+    let env = spec.environment();
+    assert_eq!(
+        env_value(env, "CADUCEUS_SANDBOX_MODEL"),
+        Some("deepseek-chat")
+    );
+    assert_eq!(env_value(env, "CADUCEUS_SANDBOX_BASE_URL"), None);
+    assert_eq!(env_value(env, "CADUCEUS_SANDBOX_VERIFIER_MODEL"), None);
+}
+
+/// All three declared ⇒ all three emitted; values verbatim
+/// (trailing slash preserved — emission never normalizes).
+#[test]
+fn declared_fields_emit_verbatim() {
+    let (cfg, worktree) = base_cfg();
+    let parent = BTreeMap::new();
+    let spec = resolve_declared(
+        &cfg,
+        &worktree,
+        &[],
+        Some("m1"),
+        Some("https://api.example.ai/v1/"),
+        Some("v1"),
+        &parent,
+    )
+    .expect("must resolve");
+    let env = spec.environment();
+    assert_eq!(env_value(env, "CADUCEUS_SANDBOX_MODEL"), Some("m1"));
+    assert_eq!(
+        env_value(env, "CADUCEUS_SANDBOX_BASE_URL"),
+        Some("https://api.example.ai/v1/")
+    );
+    assert_eq!(env_value(env, "CADUCEUS_SANDBOX_VERIFIER_MODEL"), Some("v1"));
+}
+
+/// Assembly-level shadow-proofing: a `pass_env` residue (as if
+/// load validation were bypassed) cannot inject a conditional
+/// key when undeclared, and cannot override the config value
+/// when declared.
+#[test]
+fn pass_env_residue_cannot_shadow_conditional_keys() {
+    let (cfg, worktree) = base_cfg();
+    let parent = env_map(&[("CADUCEUS_SANDBOX_MODEL", "evil-model")]);
+    let spec = resolve_declared(
+        &cfg,
+        &worktree,
+        &["CADUCEUS_SANDBOX_MODEL"],
+        None,
+        None,
+        None,
+        &parent,
+    )
+    .expect("must resolve");
+    assert_eq!(env_value(spec.environment(), "CADUCEUS_SANDBOX_MODEL"), None);
+    let spec = resolve_declared(
+        &cfg,
+        &worktree,
+        &["CADUCEUS_SANDBOX_MODEL"],
+        Some("good-model"),
+        None,
+        None,
+        &parent,
+    )
+    .expect("must resolve");
+    assert_eq!(
+        env_value(spec.environment(), "CADUCEUS_SANDBOX_MODEL"),
+        Some("good-model")
+    );
+}
