@@ -660,8 +660,11 @@ pub struct TokenUsage {
     /// (distinct ids after accumulation; T5a). The finder loop
     /// re-stamps it from the consumed response so non-wire
     /// clients (worker/fake) record the same figure. `0` on
-    /// manually constructed rows and pre-v13 payloads.
-    #[serde(default)]
+    /// manually constructed rows and pre-v13 payloads. The six
+    /// T5 fields below all skip serialisation at their default
+    /// so the v3 review-result wire shape is unchanged for
+    /// older readers (defaults restore them on read).
+    #[serde(default, skip_serializing_if = "u32_is_zero")]
     pub tool_calls: u32,
     /// Absent-leg codes stamped at the wire extract seam
     /// (T5d); empty when every leg was reported (and on
@@ -675,7 +678,7 @@ pub struct TokenUsage {
     /// cause mirroring the flag is [`legs_incomplete_reason`],
     /// these codes are the per-leg detail. Visibility only —
     /// nothing keys behaviour off this list.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub legs_incomplete_reasons: Vec<String>,
     /// Finder-loop prompt-part byte sizes at send time (T5e
     /// prefix-cache measurement hooks, #745 prerequisite):
@@ -686,17 +689,27 @@ pub struct TokenUsage {
     /// preserved extra fields), not token counts. `None`
     /// outside the tool loop (verifier/synth/single-pass) and
     /// on pre-v13 payloads.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt_prime_bytes: Option<u32>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt_history_bytes: Option<u32>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt_schema_bytes: Option<u32>,
     /// Whether the diet pass rewrote at least one newly-dieted
     /// tool result immediately before this send (T5e hook for
     /// the diet-rewrite miss share; loop rounds only).
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "bool_is_false")]
     pub diet_rewrote_before_send: bool,
+}
+
+/// `skip_serializing_if` predicates for the T5 `TokenUsage`
+/// fields: rows at the default keep the pre-T5 wire shape.
+fn u32_is_zero(value: &u32) -> bool {
+    *value == 0
+}
+
+fn bool_is_false(value: &bool) -> bool {
+    !*value
 }
 
 impl TokenUsage {

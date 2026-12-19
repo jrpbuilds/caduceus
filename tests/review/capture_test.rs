@@ -2987,11 +2987,12 @@ fn leg_weight_stamp_derives_milli_from_rate_cards() {
     );
 }
 
-/// T5 echoes (#737, schema v12): the synth usage list, budget
-/// preset, denormalised PR/head/merge-base trio, and prep diff
-/// size record verbatim, and the per-lane cache-leg aggregates
-/// tile from the lane usage rows (the lane hit-rate inputs).
-/// Visibility only — assembly enforces nothing here.
+/// T5 echoes (#737, schema v13): the synth usage list, budget
+/// preset, and denormalised PR/head/merge-base trio record
+/// verbatim (the prep diff size rides the v12 prep-facts
+/// fields), and the per-lane cache-leg aggregates tile from
+/// the lane usage rows (the lane hit-rate inputs). Visibility
+/// only — assembly enforces nothing here.
 #[test]
 fn t5_echoes_and_lane_cache_aggregates() {
     let meta = meta();

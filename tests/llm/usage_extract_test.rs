@@ -16,6 +16,7 @@ use std::time::Duration;
 
 use caduceus::config::{LlmConfig, UsdRates};
 use caduceus::llm::{ChatClient, ChatRequest, ReqwestChatClient};
+use caduceus::review::TokenUsage;
 use caduceus::review::engine::usd::{billed_equivalent_tokens, judge_response, CostSource};
 use caduceus::review::{legs_incomplete_reason, LegsIncompleteReason};
 use serde_json::{json, Value};
@@ -203,6 +204,39 @@ async fn wire_tool_calls_stamp_distinct_ids_on_usage() {
     assert_eq!(response.tool_calls.len(), 2);
     let usage = response.usage.expect("usage present");
     assert_eq!(usage.tool_calls, 2, "distinct parsed tool calls");
+}
+
+/// Gen-1 api-compat pin (#737): the six T5 fields skip
+/// serialisation at their defaults, so a default usage row
+/// keeps the pre-T5 wire shape an older v3 reader accepts
+/// under `deny_unknown_fields`; stamped rows round-trip.
+#[test]
+fn t5_defaults_stay_out_of_serialised_usage() {
+    let default_row = TokenUsage::default();
+    let value = serde_json::to_value(&default_row).expect("serialise default usage");
+    for key in [
+        "tool_calls",
+        "legs_incomplete_reasons",
+        "prompt_prime_bytes",
+        "prompt_history_bytes",
+        "prompt_schema_bytes",
+        "diet_rewrote_before_send",
+    ] {
+        assert!(value.get(key).is_none(), "default {key} omitted from wire");
+    }
+    let stamped = TokenUsage {
+        tool_calls: 2,
+        legs_incomplete_reasons: vec!["cache_write_absent".to_string()],
+        prompt_prime_bytes: Some(10),
+        prompt_history_bytes: Some(20),
+        prompt_schema_bytes: Some(30),
+        diet_rewrote_before_send: true,
+        ..TokenUsage::default()
+    };
+    let back: TokenUsage =
+        serde_json::from_value(serde_json::to_value(&stamped).expect("serialise stamped"))
+            .expect("stamped usage round-trips");
+    assert_eq!(back, stamped);
 }
 
 #[tokio::test]
