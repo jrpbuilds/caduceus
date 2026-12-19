@@ -829,3 +829,23 @@ fn base_url_errors_never_echo_credentials() {
         );
     }
 }
+
+/// Declared-but-invalid `model` reports only its own field error;
+/// the verifier dependency error fires solely when `model` is
+/// absent (auto-review gen=5 disposition).
+#[test]
+fn invalid_model_does_not_trigger_dependency_error() {
+    let err = load(&with_model_fields(
+        "  model: \"\"\n  verifier_model: \"v1\"\n",
+    ))
+    .expect_err("empty model must be refused");
+    let msg = format!("{err:?}");
+    assert!(
+        msg.contains("sandbox.model must not be empty"),
+        "error must name the empty-model field fault: {msg}"
+    );
+    assert!(
+        !msg.contains("requires sandbox.model"),
+        "dependency error must not fire for a declared model: {msg}"
+    );
+}

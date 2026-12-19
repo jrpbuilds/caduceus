@@ -89,7 +89,7 @@ sandbox:
   pull_policy: if_missing   # never | if_missing | always
   resources: { cpus: 2.0, memory_mb: 2048, pids: 256, tmpfs_mb: 256, shm_mb: 64 }
   network: none             # none | unrestricted (never host)
-  pass_env: []              # exact names only; credentials refused at load
+  pass_env: []              # exact names only; credential names refused at load (dedicated worker key excepted)
 ```
 
 Baseline (not negotiable): read-only rootfs, `--cap-drop ALL`,

@@ -689,9 +689,10 @@ pub fn resolve_with_env(
     //     networking is structurally unrepresentable either way.
     let network = NetworkMode::from(sandbox.network);
 
-    // 10. Environment — exactly three sources (frozen contract):
-    // the resolved `sandbox.pass_env` entries, the
-    //     canonical `CADUCEUS_*` set, and the two compat values.
+    // 10. Environment — frozen sources: the resolved
+    //     `sandbox.pass_env` entries, the canonical `CADUCEUS_*`
+    //     set, the two compat values, and (only when declared)
+    //     the conditional declarative model keys (slice 1, #710).
     //     Stored as a sorted map so the env-file byte layout is
     //     deterministic.
     //

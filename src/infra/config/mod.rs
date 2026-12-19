@@ -2841,9 +2841,12 @@ fn resolve_sandbox(raw: RawSandboxConfig, errors: &mut Vec<String>) -> SandboxCo
                 Some(trimmed)
             }
         };
+    let model_declared = raw.model.is_some();
     let model = declared_field(raw.model, "sandbox.model", errors);
     let verifier_model = declared_field(raw.verifier_model, "sandbox.verifier_model", errors);
-    if verifier_model.is_some() && model.is_none() {
+    // Dependency error only when `model` is absent: a declared-but-
+    // invalid model already produced its own field error above.
+    if verifier_model.is_some() && !model_declared {
         errors.push("sandbox.verifier_model requires sandbox.model to be declared".to_string());
     }
     let base_url = match raw.base_url {
