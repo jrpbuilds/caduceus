@@ -616,9 +616,18 @@ async fn post_timeout_is_never_retried() {
         matches!(err, CaduceusError::Http(_)),
         "timeout is a transport error, not an HTTP status: {err:?}"
     );
+    // reqwest's top-level Display omits the inner cause; walk
+    // the source chain so the timeout wording is visible.
+    let mut surface = err.to_string();
+    let mut cause = std::error::Error::source(&err);
+    while let Some(source) = cause {
+        surface.push_str(": ");
+        surface.push_str(&source.to_string());
+        cause = std::error::Error::source(source);
+    }
     assert!(
-        err.to_string().contains("timed out"),
-        "error surface names the timeout: {err}"
+        surface.contains("timed out"),
+        "error surface names the timeout: {surface}"
     );
     assert_eq!(
         requests_to(&server, &comments_path).await.len(),
