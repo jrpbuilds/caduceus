@@ -386,8 +386,11 @@ sole-writer log.
 Skip reasons (prep-owned, one classification shared by the LLM
 and static lanes): `oversized_diff`, `lockfile`, `generated`,
 `vendor`, `secret_file`, `binary`, `too_many_files`. Generated =
-`// Code generated … DO NOT EDIT` marker in the diff head, or
-minified/map suffixes (`.min.js`, `.min.css`, `.map`); vendor =
+`// Code generated … DO NOT EDIT` marker in the diff head,
+minified/map suffixes (`.min.js`, `.min.css`, `.map`), or the
+byte-pinned seed-corpus fixture tree
+(`tests/eval/fixtures/seed-corpus/**`, #754 — generator output;
+the generator and its pins stay examinable); vendor =
 path components `vendor/`, `node_modules/`, `target/`; lockfile =
 the known lockfile basenames/suffixes. Mode-only and deleted
 files carry no diff text and no added lines.

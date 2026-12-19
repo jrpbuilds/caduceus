@@ -55,6 +55,37 @@ fn path_classification_covers_lockfile_vendor_generated() {
 }
 
 #[test]
+fn seed_corpus_payloads_classify_generated_boundary_exact() {
+    // #754: byte-pinned generator output under the seed-corpus
+    // fixture tree is prep-skipped as Generated so lane budget
+    // lands on the generator + pins, not payload bytes. The
+    // prefix is a directory boundary: near-miss siblings and
+    // the generator itself stay examinable, and secret paths
+    // still win first.
+    assert_eq!(
+        classify_path_skip("tests/eval/fixtures/seed-corpus/prep.json"),
+        Some(SkipReason::Generated)
+    );
+    assert_eq!(
+        classify_path_skip("tests/eval/fixtures/seed-corpus/nested/deep.json"),
+        Some(SkipReason::Generated)
+    );
+    assert_eq!(
+        classify_path_skip("tests/eval/fixtures/seed-corpus/.env"),
+        Some(SkipReason::SecretFile)
+    );
+    assert_eq!(
+        classify_path_skip("tests/eval/fixtures/seed-corpus2/prep.json"),
+        None
+    );
+    assert_eq!(classify_path_skip("tests/eval/gen_seed_corpus.py"), None);
+    assert_eq!(
+        classify_path_skip("tests/eval/fixtures/other/prep.json"),
+        None
+    );
+}
+
+#[test]
 fn skip_reason_wire_names_are_stable() {
     assert_eq!(SkipReason::SecretFile.as_str(), "secret_file");
     assert_eq!(SkipReason::TooManyFiles.as_str(), "too_many_files");
@@ -491,6 +522,124 @@ async fn build_prep_skips_oversized_diff_and_completes() {
         "manifest: {:?}",
         bundle.skipped_files
     );
+}
+
+/// #754 AC2: a fixture-heavy PR shape (generator source + pins
+/// plus churn-heavy seed-corpus payloads) keeps the generator
+/// and pins examinable: payloads are prep-skipped as Generated
+/// and contribute no churn to the reviewable set, so bucket
+/// selection (changed_files.len() + reviewable_churn) sizes
+/// the run from the source surface, not fixture bytes.
+#[tokio::test]
+async fn build_prep_skips_seed_corpus_payloads_examines_generator() {
+    use caduceus::config::Config;
+    use caduceus::repo::mirror::BareMirror;
+    use caduceus::review::engine::prep::build_prep;
+    use caduceus::worktree::GitRunner;
+
+    let root = tempdir("prep-seed-corpus");
+    let work = root.join("work");
+    let corpus_dir = work.join("tests/eval/fixtures/seed-corpus");
+    let eval_dir = work.join("tests/eval");
+    std::fs::create_dir_all(&corpus_dir).expect("mkdir corpus");
+    run_command(
+        std::process::Command::new("git")
+            .current_dir(&work)
+            .args(["init", "-q", "-b", "main"]),
+    );
+    std::fs::write(
+        eval_dir.join("gen_seed_corpus.py"),
+        "# generator v1\nprint('seed')\n",
+    )
+    .expect("write generator");
+    std::fs::write(corpus_dir.join("prep.json"), "{\"seed\":1}\n").expect("write payload");
+    let base = commit_all(&work, "base");
+
+    std::fs::write(
+        eval_dir.join("gen_seed_corpus.py"),
+        "# generator v2\nprint('seed')\nprint('respin')\n",
+    )
+    .expect("rewrite generator");
+    std::fs::write(eval_dir.join("pin.txt"), "frozen pin\n").expect("write pin");
+    let mut payload = String::from("{\"seed\":2}\n");
+    for i in 0..500 {
+        payload.push_str(&format!("\"line\": {i},\n"));
+    }
+    std::fs::write(corpus_dir.join("prep.json"), &payload).expect("rewrite payload");
+    let head = commit_all(&work, "head");
+
+    let remote = root.join("remote.git");
+    run_command(std::process::Command::new("git").args([
+        "clone",
+        "--bare",
+        "-q",
+        &work.to_string_lossy(),
+        &remote.to_string_lossy(),
+    ]));
+
+    let mut cfg = Config::test_defaults(&root);
+    cfg.repo_storage_root = root.join("repos");
+    cfg.git_timeout_seconds = 30;
+    let runner = GitRunner::new(&cfg);
+    let remote_url = format!("file://{}", remote.display());
+    let mirror = BareMirror::ensure(
+        &runner,
+        &cfg,
+        "test-owner",
+        "test-repo",
+        &remote_url,
+        "main",
+    )
+    .await
+    .expect("ensure mirror");
+    mirror.fetch_sha(&runner, &head).await.expect("fetch head");
+    let target = ReviewTarget {
+        repository: RepositoryId {
+            owner: "test-owner".to_string(),
+            repo: "test-repo".to_string(),
+        },
+        pull_request: 7,
+        head_sha: head,
+        base_sha: base.clone(),
+        base_ref: "main".to_string(),
+        merge_base: base,
+    };
+    let bundle = build_prep(
+        &mirror,
+        &runner,
+        &target,
+        caduceus::review::engine::prep::PrepInputs {
+            pr_title: "Fixture-heavy",
+            pr_body: "",
+            discussion: "",
+            prior_findings: vec![],
+            cancel: None,
+        },
+    )
+    .await
+    .expect("build prep");
+    let mut changed: Vec<&str> = bundle
+        .changed_files
+        .iter()
+        .map(|f| f.path.as_str())
+        .collect();
+    changed.sort();
+    assert_eq!(
+        changed,
+        vec!["tests/eval/gen_seed_corpus.py", "tests/eval/pin.txt"],
+        "generator + pin examinable, payload excluded"
+    );
+    assert!(
+        bundle.skipped_files.iter().any(|s| {
+            s.path == "tests/eval/fixtures/seed-corpus/prep.json"
+                && s.reason == SkipReason::Generated
+        }),
+        "payload skipped as Generated: {:?}",
+        bundle.skipped_files
+    );
+    // Churn: generator (1 del + 2 add) + pin (1 add) = 4; the
+    // 500-line payload rewrite contributes nothing.
+    assert_eq!(bundle.reviewable_churn(), 4);
 }
 
 /// B2 degraded-completion: more changed files than the prep cap
