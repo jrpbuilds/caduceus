@@ -46,7 +46,7 @@ caduceus setup [--dry-run]
 
 | Command | Exit codes |
 |---|---|
-| `run` | `0` Processed / Idle / Cancelled; `1` Failed. Under `--loop`: transient tick failures retry in-process; only terminal tick errors, or 5 consecutive failed ticks, exit `1` |
+| `run` | `0` Processed / Idle / Cancelled; `1` Failed. Under `--loop`: transient tick failures retry in-process; only terminal or deterministic local tick errors, or 30 consecutive failed ticks, exit `1` |
 | `status` | `0` valid state; `1` corrupt state or queue; `2` no state |
 | `doctor` | `0`; `1` when the readiness verdict is `Unavailable`, or (`--config-check`) when 3.0 migration findings exist. With `--llm-probe`: `0` probe passed, `1` probe failed (see the probe exit table in the doctor section), `2` probe config fault |
 | all others | `0` on success; non-zero on error |
@@ -66,10 +66,11 @@ fresh-process-per-tick cron loop when same-repo reviews should overlap.
 
 A tick that fails transiently (for example a GitHub secondary rate limit)
 is logged and the loop continues to the next paced iteration; only
-terminal (refuse-to-operate) tick errors — or 5 consecutive failed
-ticks, so permanent failures surface instead of looping forever — exit
-the process non-zero for the supervisor to surface. Cancellation
-(SIGINT/SIGTERM) drains in-flight work and exits `0`.
+terminal (refuse-to-operate) or deterministic local tick errors
+(corrupt state, bad config) exit immediately, and 30 consecutive failed
+ticks also exit non-zero — so persistent failures surface instead of
+looping forever. Any non-error tick outcome resets that count.
+Cancellation (SIGINT/SIGTERM) drains in-flight work and exits `0`.
 
 ## status [--json]
 

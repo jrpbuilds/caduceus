@@ -1346,11 +1346,25 @@ fn tick_error_exits_only_for_terminal_class() {
         "typed primary rate limit is not terminal"
     );
     assert!(
-        !caduceus::tick::tick_error_exits(&CaduceusError::StateCorrupt {
+        caduceus::tick::tick_error_exits(&CaduceusError::StateCorrupt {
             path: std::path::PathBuf::from("state_meta.json"),
             message: "parse state_meta: expected value".to_string(),
         }),
-        "corrupt state is Infrastructure: surfaces via the consecutive-error bound, not the terminal gate"
+        "corrupt state is deterministic local: exits immediately"
+    );
+    assert!(
+        caduceus::tick::tick_error_exits(&CaduceusError::StoreVersionUnsupported {
+            backend: "json",
+            path: std::path::PathBuf::from("state_meta.json"),
+            found: 99,
+            supported: 3,
+            guidance: "upgrade or reinitialise".to_string(),
+        }),
+        "unsupported store version is deterministic local: exits immediately"
+    );
+    assert!(
+        caduceus::tick::tick_error_exits(&CaduceusError::Config("bad key".to_string())),
+        "config errors are deterministic local: exit immediately"
     );
 }
 
@@ -1360,8 +1374,8 @@ async fn run_with_config_long_lived_exits_after_consecutive_tick_errors() {
     // not loop forever — after MAX_CONSECUTIVE_TICK_ERRORS
     // consecutive failed ticks the loop exits Err so the
     // supervisor/operator sees the failure. The 403 poll
-    // fails every tick; with a 1s pace the bound trips in
-    // roughly five seconds.
+    // fails every tick; with a 1s pace the 30-tick bound
+    // trips in roughly thirty-five seconds.
     let base = tempfile::Builder::new()
         .prefix("caduceus-tick-loopbound-")
         .tempdir_in(std::env::current_dir().unwrap())
@@ -1401,7 +1415,7 @@ async fn run_with_config_long_lived_exits_after_consecutive_tick_errors() {
                 token,
                 true,
             ));
-            tokio::time::timeout(Duration::from_secs(20), handle)
+            tokio::time::timeout(Duration::from_secs(100), handle)
                 .await
                 .expect("loop must exit after consecutive tick errors")
                 .expect("loop task did not panic")
@@ -1417,8 +1431,8 @@ async fn run_with_config_long_lived_exits_after_consecutive_tick_errors() {
 #[tokio::test]
 async fn run_with_config_long_lived_exits_on_corrupt_state() {
     // Gen-2 warning pin (corrupt-state example): a permanent
-    // non-Terminal tick failure (StateCorrupt on every tick)
-    // surfaces via the consecutive-error bound instead of
+    // deterministic local tick failure (StateCorrupt on
+    // every tick) exits the loop immediately instead of
     // warn-looping forever.
     let base = tempfile::Builder::new()
         .prefix("caduceus-tick-loopcorrupt-")
