@@ -536,9 +536,15 @@ fn run_config_check(json: bool, config: Option<std::path::PathBuf>) -> CaduceusR
     // Verifier-model advisory (#779, R04 extension): resolved
     // verifier equals resolved finder — explicitly set equal, or
     // reached via the R04 fallback when the override is unset.
-    // Advisory only; exit semantics and resolution unchanged.
-    if let Some(advisory) = verifier_model_advisory() {
-        warnings.push(advisory);
+    // Gated to the in_process engine: these env vars resolve the
+    // verifier only there (the OCI path uses the sandbox stanza),
+    // so under any other engine the advisory would warn about
+    // config nothing resolves. Advisory only; exit semantics and
+    // resolution unchanged.
+    if engine_in_process {
+        if let Some(advisory) = verifier_model_advisory() {
+            warnings.push(advisory);
+        }
     }
 
     if json {
@@ -612,7 +618,9 @@ fn cleartext_http_advisory() -> Option<String> {
 /// trim-and-drop-empty normalisation as `LlmConfig::from_raw_env`.
 /// No model-strength ordering exists in the codebase, so this
 /// covers equality only — a "weaker" verifier cannot be judged.
-/// Advisory only: resolution and exit semantics unchanged.
+/// The caller gates this to the `in_process` engine (the only path
+/// where these env vars resolve a verifier). Advisory only:
+/// resolution and exit semantics unchanged.
 fn verifier_model_advisory() -> Option<String> {
     let finder = std::env::var("CADUCEUS_LLM_MODEL")
         .ok()

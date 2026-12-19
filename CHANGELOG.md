@@ -9,8 +9,9 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/).
 ### Added
 
 - **Doctor warning when verifier resolves to the finder model
-  (#779).** `doctor --config-check` now warns when the resolved
-  verifier model equals the resolved finder model — set
+  (#779).** `doctor --config-check` now warns (in-process engine
+  only) when the resolved verifier model equals the resolved
+  finder model — set
   explicitly equal via `CADUCEUS_LLM_MODEL_VERIFIER`, or reached
   via the R04 fallback when the override is unset. Advisory
   only: resolution, fallback behaviour, and exit codes are
