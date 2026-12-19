@@ -16,8 +16,16 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/).
   lane's failure class or skip reason, and the summary
   leading with the Incomplete prefix, so the run reads as a
   completed-but-degraded review rather than a hung bot.
-  Scheduler-side, the shape now takes the publish route; the
-  refusal arm is unreachable from the engine. The WA-3
+  Scheduler-side, the nothing-reviewed shape now takes the
+  publish route and then routes by its dominant lane class
+  (circuit/requeue semantics preserved); the refusal arm is
+  unreachable from the engine, and static-only and salvaged
+  publishes keep their success route. Persisted-wire note:
+  the `lane_failure` class taxonomy for `LlmApi` statuses is
+  aligned with the scheduler (400/401/402/403/404/413/422,
+  200 and 3xx now `terminal`; remaining 4xx now
+  `infrastructure`, previously `worker`) — capture schema
+  stays 10 and historical captures are immutable. The WA-3
   deadline/ceiling literals are retained byte-exact as
   reserved strings, and `assemble_partial_capture` remains
   as a pinned capture shape with no engine producer.

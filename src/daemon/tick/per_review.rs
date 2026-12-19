@@ -956,7 +956,12 @@ fn record_llm_failure(
 /// L4 S5 (CAD-118) zero-Ok detection over the published
 /// pair: every lane accounted for as failed or skipped
 /// (no Ok lane reported), mirroring the engine reap's
-/// lane-order partition. Returns the dominant scheduler
+/// lane-order partition, AND the publish reviewed nothing
+/// (findings empty). The findings gate keeps the
+/// static-only and S4-salvage posting shapes on their
+/// pre-S5 success+Done routes — only the nothing-reviewed
+/// shape that the retired WA-3 refusal owned inherits
+/// failure routing. Returns the dominant scheduler
 /// class — first failure in lane order (the retired
 /// NoPublish source seat), all-skipped runs on the old
 /// deadline-Other → Worker seat — or `None` for ordinary
@@ -966,8 +971,11 @@ fn record_llm_failure(
 fn zero_ok_dominant_class(
     lane_failures: &[crate::review::LaneFailureRecord],
     lane_skips: &[crate::review::engine::capture::CaptureLaneSkip],
+    findings_empty: bool,
 ) -> Option<FailureClass> {
-    if lane_failures.len() + lane_skips.len() != crate::review::engine::lanes::LANES.len() {
+    if !findings_empty
+        || lane_failures.len() + lane_skips.len() != crate::review::engine::lanes::LANES.len()
+    {
         return None;
     }
     Some(match lane_failures.first() {
@@ -1351,14 +1359,23 @@ async fn run_review_claim_in_process(
     // here too, so a later GitHub publish failure never counts
     // against the LLM circuit. Fail-soft: recording never
     // alters the claim outcome.
-    // L4 S5 (CAD-118): a zero-Ok engine Ok is the honest
-    // partial — it publishes below, but it is NOT provider
-    // success: record by the dominant lane class (first
-    // failure in lane order, the old NoPublish source seat)
-    // so the circuit keeps the pre-S5 semantics exactly.
+    // L4 S5 (CAD-118): a nothing-reviewed zero-Ok engine Ok
+    // (see zero_ok_dominant_class) is the honest partial —
+    // it publishes below, but it is NOT provider success:
+    // record by the dominant lane class (first failure in
+    // lane order, the old NoPublish source seat) so the
+    // circuit keeps the pre-S5 semantics exactly.
     let zero_ok_class = match &engine_result {
         Ok((result, capture)) => {
-            zero_ok_dominant_class(&result.meta.lane_failures, &capture.lane_skips)
+            let findings_empty = result
+                .review
+                .as_ref()
+                .is_none_or(|review| review.findings.is_empty());
+            zero_ok_dominant_class(
+                &result.meta.lane_failures,
+                &capture.lane_skips,
+                findings_empty,
+            )
         }
         Err(_) => None,
     };
