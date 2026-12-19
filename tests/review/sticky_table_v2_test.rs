@@ -534,7 +534,7 @@ fn t15_footer_token_forms_follow_wa1_display_rule() {
     m.usage = None;
     m.usage_calls_total = 4;
     let a = render_sticky_comment_v3(&input(&rev, Some(&m)));
-    assert!(a.contains("| **Total** | | — |"), "blind:\n{a}");
+    assert!(a.contains("| **Total** | | **—** |"), "blind:\n{a}");
 
     // Verifier model + degraded reason surface when present.
     let mut m = meta();
