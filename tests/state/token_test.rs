@@ -1,6 +1,6 @@
 //! These tests exercise the documented hierarchy:
 //!
-//! 1. Explicit `Config::github_token`
+//! 1. Explicit `Config::github_token` (already-resolved store)
 //! 2. `$CADUCEUS_GITHUB_TOKEN`
 //! 3. `$GITHUB_TOKEN`
 //! 4. `gh auth token` subprocess output
@@ -194,7 +194,7 @@ fn gh_cli_used_when_no_config_or_env_set() {
 #[test]
 #[serial]
 fn fallback_chain_skips_blank_levels() {
-    // Empty config field, blank env vars, then a working gh. We
+    // Empty preset field, blank env vars, then a working gh. We
     // confirm that empty env vars do not block the chain.
     let cfg = Config {
         github_token: Some(String::new()),
@@ -215,7 +215,7 @@ fn fallback_chain_skips_blank_levels() {
 
 #[test]
 #[serial]
-fn whitespace_only_explicit_field_is_treated_as_unset() {
+fn whitespace_only_preset_field_is_treated_as_unset() {
     let cfg = Config {
         github_token: Some("   ".to_string()),
         ..Config::test_defaults(&tempdir("token"))
@@ -297,7 +297,7 @@ fn error_text_never_includes_token_value() {
     // runner's stdout and stderr carry token-shaped strings; the
     // error message must surface only the exit code, not the value.
     let cfg = Config {
-        github_token: Some(String::new()),
+        github_token: None,
         ..Config::test_defaults(&tempdir("token"))
     };
     let env = MapEnv::with(&[("CADUCEUS_GITHUB_TOKEN", ""), ("GITHUB_TOKEN", "")]);
@@ -455,7 +455,6 @@ fn auth_plan_prefers_github_app_over_static_chain() {
     let root = tempdir("auth-plan-app");
     let mut cfg = Config::test_defaults(&root);
     // Static credentials are also present; the App block must win.
-    cfg.github_token = Some("static-token-value".to_string());
     cfg.github_app = Some(GitHubAppConfig {
         app_id: 1234567,
         private_key_path: None,
@@ -465,10 +464,13 @@ fn auth_plan_prefers_github_app_over_static_chain() {
     // PEM loading does not parse the key (that is the provider's
     // job in slice 2), so a sentinel body suffices — and keeps
     // PEM-shaped strings out of the tree.
-    let env = MapEnv::with(&[(
-        "CADUCEUS_GITHUB_APP_PRIVATE_KEY",
-        "fake-pem-body-not-a-real-key",
-    )]);
+    let env = MapEnv::with(&[
+        ("CADUCEUS_GITHUB_TOKEN", "static-token-value"),
+        (
+            "CADUCEUS_GITHUB_APP_PRIVATE_KEY",
+            "fake-pem-body-not-a-real-key",
+        ),
+    ]);
     let gh = StubGh { output: Err(()) };
     let plan = resolve_auth_plan(&cfg, &env, &gh).expect("app plan resolves");
     let rendered = format!("{plan:?}");
@@ -492,9 +494,8 @@ fn auth_plan_prefers_github_app_over_static_chain() {
 #[test]
 fn auth_plan_without_block_uses_static_chain() {
     let root = tempdir("auth-plan-static");
-    let mut cfg = Config::test_defaults(&root);
-    cfg.github_token = Some("static-token-value".to_string());
-    let env = MapEnv::with(&[]);
+    let cfg = Config::test_defaults(&root);
+    let env = MapEnv::with(&[("CADUCEUS_GITHUB_TOKEN", "static-token-value")]);
     let gh = StubGh { output: Err(()) };
     let plan = resolve_auth_plan(&cfg, &env, &gh).expect("static plan resolves");
     let rendered = format!("{plan:?}");
@@ -504,7 +505,7 @@ fn auth_plan_without_block_uses_static_chain() {
     );
     match plan {
         AuthResolution::Static(resolved) => {
-            assert_eq!(resolved.source, TokenSource::ExplicitConfig);
+            assert_eq!(resolved.source, TokenSource::CaduceusEnv);
             assert_eq!(resolved.token, "static-token-value");
         }
         AuthResolution::App { .. } => panic!("expected Static plan"),

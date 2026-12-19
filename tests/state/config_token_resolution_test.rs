@@ -3,7 +3,9 @@
 //! a stub `TokenEnv` (so tests do not mutate the process environment)
 //! and a stub `GhRunner` where needed.
 
-use caduceus::config::{Config, GhRunner, GhRunnerOutput, TokenEnv};
+use caduceus::config::{
+    Config, GhRunner, GhRunnerOutput, TokenEnv, GITHUB_TOKEN_RUNG_REMOVED_MESSAGE,
+};
 use serial_test::serial;
 #[path = "../fixtures/mod.rs"]
 mod fixtures;
@@ -82,8 +84,11 @@ fn config_load_resolves_env_token() {
 
 #[test]
 #[serial]
-fn config_load_yaml_wins_over_env() {
-    let root = tempdir("yaml-wins");
+fn config_load_rejects_yaml_github_token() {
+    // S3.2b: the YAML rung is deleted — a config still carrying
+    // a `github_token` value fails load with the migration
+    // message (never the value), even when env/gh could resolve.
+    let root = tempdir("yaml-rejected");
     let path = root.join("config.yaml");
     write(
         &path,
@@ -102,8 +107,46 @@ github_token: yaml-token-value
             stderr: String::new(),
         }),
     };
-    let cfg = Config::load_from_with_env(&path, &env, &runner).expect("config loads from yaml");
-    assert_eq!(cfg.github_token.as_deref(), Some("yaml-token-value"));
+    let err = Config::load_from_with_env(&path, &env, &runner)
+        .expect_err("config carrying the deleted YAML rung must fail load");
+    // The operator-facing Display surface carries the message
+    // verbatim; Debug additionally scrubs credential-name
+    // needles, so pin the const there and the no-leak property
+    // on the scrubbed rendering.
+    let display = format!("{err}");
+    assert!(
+        display.contains(GITHUB_TOKEN_RUNG_REMOVED_MESSAGE),
+        "expected the migration message, got: {display}"
+    );
+    let msg = format!("{err:?}");
+    assert!(
+        !msg.contains("yaml-token-value"),
+        "error must never carry the configured value: {msg}"
+    );
+}
+
+#[test]
+#[serial]
+fn config_load_ignores_empty_yaml_github_token() {
+    // Parity with the deleted rung: an empty YAML value
+    // carried no credential and fell through pre-deletion,
+    // so it still loads (resolving from the environment).
+    let root = tempdir("yaml-empty");
+    let path = root.join("config.yaml");
+    write(
+        &path,
+        r#"
+worker_command: ["python3", "/test/worker.py"]
+reduced_containment_acknowledged: true
+github_token: ""
+"#,
+    );
+
+    let env = MapEnv::with(&[("CADUCEUS_GITHUB_TOKEN", "env-token-value")]);
+    let runner = StubGh { output: Err(()) };
+    let cfg = Config::load_from_with_env(&path, &env, &runner)
+        .expect("empty YAML token value must not fail load");
+    assert_eq!(cfg.github_token.as_deref(), Some("env-token-value"));
 }
 
 #[test]

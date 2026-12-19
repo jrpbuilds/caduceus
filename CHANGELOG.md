@@ -13,9 +13,8 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/).
   deprecation warning naming the migration (GitHub App config or
   `CADUCEUS_GITHUB_TOKEN`); the warning never carries credential
   material and fires only when resolution actually lands on the
-  `gh` rung — App-configured, env, and YAML paths are unaffected.
-  The rung itself is deleted in S3.2b (#701). No doctor surface
-  (Phase 3 Steps ruling).
+  `gh` rung — App-configured and env paths are unaffected.
+  No doctor surface (Phase 3 Steps ruling).
 - **OCI worker-run entrypoint (slice 2/5).** `caduceus worker-run`
   runs the review engine in-process inside the sandbox container
   from a host-written input envelope (`CADUCEUS_INPUT_PATH`) and
@@ -305,6 +304,16 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/).
   `1` preserves the one-worker-per-repo bound; contended
   admissions now defer via the existing requeue path (default
   backoff 300s) instead of waiting in-tick.
+
+### Removed
+
+- **YAML `github_token` config rung (S3.2b) — breaking.** A
+  config file still carrying a `github_token` value now fails
+  to load with a migration error; tokens come from the
+  `github_app` block or the `CADUCEUS_GITHUB_TOKEN`
+  environment variable instead (Phase 3, spec R27 as
+  amended). The env → `gh` chain is unchanged and still
+  warns on the `gh` rung (S3.2a).
 
 ### Changed
 

@@ -372,7 +372,6 @@ fn env_chain_hermes_section_preferred_and_matches_loader() {
         "caduceus:\n\
          \x20 worker_command: [\"python3\", \"/tmp/bridge.py\"]\n\
          \x20 state_dir: \"{}\"\n\
-         \x20 github_token: \"test-token\"\n\
          \x20 reduced_containment_acknowledged: true\n\
          \x20 watched_repos: [\"owner/repo\"]\n\
          \x20 executor_mode: oci\n\
@@ -382,7 +381,10 @@ fn env_chain_hermes_section_preferred_and_matches_loader() {
     );
     let hermes_path = write_hermes(hermes.path(), &body);
     temp_env::with_vars(
-        [("HOME", Some(home.path().to_string_lossy().to_string()))],
+        [
+            ("HOME", Some(home.path().to_string_lossy().to_string())),
+            ("CADUCEUS_GITHUB_TOKEN", Some("test-token".to_string())),
+        ],
         || {
             let env = RawEnv {
                 hermes_home: Some(hermes.path().to_string_lossy().to_string()),

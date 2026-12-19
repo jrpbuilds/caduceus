@@ -13,6 +13,9 @@ pub const GITHUB_APP_PRIVATE_KEY_ENV: &str = "CADUCEUS_GITHUB_APP_PRIVATE_KEY";
 /// and in the daemon's structured logs (without the secret itself).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum TokenSource {
+    /// Token already present on the `Config` (resolved at load
+    /// or preset by the caller); the YAML rung that used to
+    /// populate it was deleted in S3.2b.
     ExplicitConfig,
     CaduceusEnv,
     GithubEnv,
@@ -191,13 +194,19 @@ pub fn resolve_auth_plan(
     )?))
 }
 
+/// Load error for a config still carrying the deleted YAML
+/// `github_token` rung (Phase 3 slice S3.2b, spec R27 as
+/// amended): points at the App config / env migration paths
+/// only — never the configured value.
+pub const GITHUB_TOKEN_RUNG_REMOVED_MESSAGE: &str = "`github_token` was removed from the config in Phase 3 (S3.2b): never store tokens in YAML — configure the GitHub App (`github_app` block) or set `CADUCEUS_GITHUB_TOKEN` in the environment instead";
+
 /// Deprecation warning emitted when the `gh auth token` rung
 /// resolves a token (Phase 3 slice S3.2a, spec R27 as
 /// amended): the rung is deprecated with load-time warnings
-/// and deleted in S3.2b. Names the deprecation and the
+/// and slated for removal. Names the deprecation and the
 /// migration paths only — never credential material (no
 /// token, no runner stderr).
-pub const GH_RUNG_DEPRECATION_WARNING: &str = "GitHub token resolved via `gh auth token`: the `gh` credential rung is deprecated and will be removed (Phase 3, S3.2b) — configure the GitHub App (`github_app`) or set `CADUCEUS_GITHUB_TOKEN` instead";
+pub const GH_RUNG_DEPRECATION_WARNING: &str = "GitHub token resolved via `gh auth token`: the `gh` credential rung is deprecated and will be removed — configure the GitHub App (`github_app`) or set `CADUCEUS_GITHUB_TOKEN` instead";
 
 /// Implementation of the documented hierarchy. Public so tests can
 /// drive it with their own env / gh fixtures.
@@ -227,9 +236,9 @@ pub fn resolve_token_chain(
                 // client construction, and readiness all
                 // funnel through this chain) so the signal
                 // persists until the operator migrates.
-                // Behaviour is otherwise unchanged; the App,
-                // YAML, and env paths return above and never
-                // reach this branch. Config-load resolutions
+                // Behaviour is otherwise unchanged; the preset and
+                // env paths return above and never reach this
+                // branch. Config-load resolutions
                 // on the CLI run path still land before
                 // logging init (their emission drops); load
                 // records the source on Config and the run

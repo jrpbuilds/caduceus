@@ -19,7 +19,6 @@ fn minimal_config(dir: &std::path::Path) -> std::path::PathBuf {
     let body = format!(
         "worker_command: [\"python3\", \"/tmp/bridge.py\"]\n\
          state_dir: \"{}/state\"\n\
-         github_token: \"test-token\"\n\
          reduced_containment_acknowledged: true\n\
          watched_repos: [\"owner/repo\"]\n\
          executor_mode: oci\n\
@@ -129,7 +128,9 @@ fn load_with_context_populates_llm_load_from_does_not() {
         caduceus_llm_api_key: Some("sk-ctx".to_string()),
         ..RawEnv::default()
     };
-    let cfg = Config::load_with_context(&env).expect("load_with_context");
+    let cfg = temp_env::with_vars([("CADUCEUS_GITHUB_TOKEN", Some("test-token"))], || {
+        Config::load_with_context(&env).expect("load_with_context")
+    });
     assert_eq!(cfg.llm.model.as_deref(), Some("ctx-model"));
     assert_eq!(cfg.llm.api_key.as_deref(), Some("sk-ctx"));
 
@@ -169,7 +170,9 @@ fn llm_is_never_serialised_and_key_never_debug_printed() {
         caduceus_llm_api_key: Some("sk-super-secret-value".to_string()),
         ..RawEnv::default()
     };
-    let cfg = Config::load_with_context(&env).expect("load_with_context");
+    let cfg = temp_env::with_vars([("CADUCEUS_GITHUB_TOKEN", Some("test-token"))], || {
+        Config::load_with_context(&env).expect("load_with_context")
+    });
 
     let serialized = serde_json::to_string(&cfg).expect("serialize");
     assert!(!serialized.contains("\"llm\""), "{serialized}");
@@ -255,7 +258,9 @@ fn load_with_llm_env(
         caduceus_llm_model_verifier: verifier_model,
         ..RawEnv::default()
     };
-    Config::load_with_context(&env).map_err(|err| format!("{err}"))
+    temp_env::with_vars([("CADUCEUS_GITHUB_TOKEN", Some("test-token"))], || {
+        Config::load_with_context(&env).map_err(|err| format!("{err}"))
+    })
 }
 
 #[test]
@@ -498,6 +503,7 @@ fn canonical_load_populates_llm_env() {
     temp_env::with_vars(
         [
             ("CADUCEUS_CONFIG", Some(path_str.as_str())),
+            ("CADUCEUS_GITHUB_TOKEN", Some("test-token")),
             ("CADUCEUS_LLM_MODEL", Some("test-model")),
             ("CADUCEUS_LLM_BASE_URL", Some("https://example.invalid/v1")),
             ("CADUCEUS_LLM_API_KEY", Some("sk-p3")),

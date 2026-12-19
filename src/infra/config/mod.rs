@@ -1203,6 +1203,11 @@ pub struct RawConfig {
     pub comment_ignore_patterns: Option<Vec<String>>,
     pub comment_forbidden_strings: Option<Vec<String>>,
     pub worker_env_allowlist: Option<Vec<String>>,
+    /// Deleted YAML token rung (S3.2b): retained only so a
+    /// config still carrying a token value fails load in `from_raw`
+    /// with the migration message — `deny_unknown_fields`
+    /// would otherwise surface a generic serde error. The
+    /// value is never read as a credential.
     pub github_token: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub github_app: Option<RawGitHubAppConfig>,
@@ -1478,6 +1483,14 @@ impl Config {
     /// The supplied context determines where defaults live.
     pub fn from_raw(raw: RawConfig, ctx: &LoadContext) -> CaduceusResult<Self> {
         let mut errors: Vec<String> = Vec::new();
+
+        if raw
+            .github_token
+            .as_deref()
+            .is_some_and(|token| !token.trim().is_empty())
+        {
+            errors.push(GITHUB_TOKEN_RUNG_REMOVED_MESSAGE.to_string());
+        }
 
         let github_app = match raw.github_app.as_ref() {
             None => None,
@@ -2077,14 +2090,7 @@ impl Config {
             worker_env_allowlist,
             github_app,
             github_token_from_gh_rung: false,
-            github_token: raw.github_token.and_then(|s| {
-                let trimmed = s.trim();
-                if trimmed.is_empty() {
-                    None
-                } else {
-                    Some(trimmed.to_string())
-                }
-            }),
+            github_token: None,
             git_author_name: raw.git_author_name.and_then(|s| {
                 if s.trim().is_empty() {
                     None
@@ -2522,7 +2528,7 @@ impl Config {
     ///
     /// Hierarchy:
     ///
-    /// 1. Explicit `github_token` field, when non-empty.
+    /// 1. A token already resolved onto the config (`github_token` field), when non-empty.
     /// 2. `$CADUCEUS_GITHUB_TOKEN` environment variable, when non-empty.
     /// 3. `$GITHUB_TOKEN` environment variable, when non-empty.
     /// 4. `gh auth token` subprocess output, when non-empty.
@@ -3078,7 +3084,7 @@ fn resolve_sandbox_resources(
     }
 }
 
-/// Resolve a token when the YAML did not provide one.
+/// Resolve a token when load did not already resolve one.
 ///
 /// This is the production helper: it uses the real OS environment
 /// and the real ``gh auth token`` runner. The public
@@ -3094,7 +3100,7 @@ fn resolve_if_missing_with_runner(
     runner: &dyn GhRunner,
 ) -> CaduceusResult<()> {
     if cfg.github_token.is_some() {
-        // YAML wins; do not consult the chain.
+        // Already resolved; do not consult the chain.
         return Ok(());
     }
     let resolved = resolve_token_chain(cfg, env, runner)?;

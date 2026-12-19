@@ -146,7 +146,7 @@ Unknown keys fail config load (`deny_unknown_fields`).
 ## Auth: two credentials
 
 The **GitHub API token (PAT)** is for polling, labels, comments, and PRs
-(`github_token` → `CADUCEUS_GITHUB_TOKEN` → `GITHUB_TOKEN` → `gh auth token`).
+(`CADUCEUS_GITHUB_TOKEN` → `GITHUB_TOKEN` → `gh auth token`).
 **Git push** uses your SSH agent or credential helper. Configure both; do not
 reuse one for the other.
 

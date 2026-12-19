@@ -122,7 +122,6 @@ fn write_config(
         state_dir.display()
     ));
     yaml.push_str(&format!("  api_base: \"{}\"\n", api_base));
-    yaml.push_str("  github_token: \"ghp_loop_token_value\"\n");
     yaml.push_str("  poll_interval_seconds: 1\n");
     yaml.push_str(&format!("  workdir_base: \"{}\"\n", workdir_base.display()));
     yaml.push_str(&format!("  watched_repos:\n    - \"{}/{}\"\n", OWNER, REPO));
@@ -295,6 +294,7 @@ fn run_one_tick(h: &LoopHarness, label: &str) -> (i32, String, String) {
     run_with_timeout(
         Command::new(&bin)
             .env("CADUCEUS_CONFIG", &h.config_path)
+            .env("CADUCEUS_GITHUB_TOKEN", "ghp_loop_token_value")
             .arg("run")
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -678,6 +678,7 @@ async fn loop05_status_json_after_exit1_success_shows_awaiting_review() {
     let bin = PathBuf::from(env!("CARGO_BIN_EXE_caduceus"));
     let output = Command::new(&bin)
         .env("CADUCEUS_CONFIG", &h.config_path)
+        .env("CADUCEUS_GITHUB_TOKEN", "ghp_loop_token_value")
         .args(["status", "--json"])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())

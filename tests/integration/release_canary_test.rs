@@ -296,7 +296,6 @@ fn write_config(
         state_dir.display()
     ));
     yaml.push_str(&format!("  api_base: \"{}\"\n", api_base));
-    yaml.push_str("  github_token: \"ghp_canary_token_value\"\n");
     yaml.push_str("  poll_interval_seconds: 1\n");
     yaml.push_str(&format!("  workdir_base: \"{}\"\n", workdir_base.display()));
     yaml.push_str(&format!("  watched_repos:\n    - \"{}/{}\"\n", OWNER, REPO));
@@ -632,6 +631,7 @@ async fn release_binary_canary() {
     let (dry_code, dry_stdout, dry_stderr) = run_with_timeout(
         Command::new(&bin_path)
             .env("CADUCEUS_CONFIG", &dry_config)
+            .env("CADUCEUS_GITHUB_TOKEN", "ghp_canary_token_value")
             .arg("run")
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -698,6 +698,7 @@ async fn release_binary_canary() {
     let (sched_code, sched_stdout, sched_stderr) = run_with_timeout(
         Command::new(&bin_path)
             .env("CADUCEUS_CONFIG", &sched_config)
+            .env("CADUCEUS_GITHUB_TOKEN", "ghp_canary_token_value")
             .arg("run")
             .stdin(Stdio::null())
             .stdout(Stdio::piped())

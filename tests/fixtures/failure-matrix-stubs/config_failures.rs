@@ -23,7 +23,6 @@ pub const UNACKNOWLEDGED_CONTAINMENT_YAML: &str = r##"
 caduceus:
   state_dir: "/tmp/test"
   api_base: "http://localhost:0"
-  github_token: "ghp_test"
   worker_command:
     - "/bin/true"
   dry_run: true
