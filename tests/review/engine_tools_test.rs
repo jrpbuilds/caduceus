@@ -579,7 +579,7 @@ async fn read_file_redacts_credential_patterns() {
     // sweep (sk-…, ghp_…, AKIA…, Bearer token, single-line PEM):
     // read_file must mask them identically before serving (#775).
     let served = tools.read_file("notes.txt").await.expect("read notes");
-    for secret in [
+    for canary in [
         "sk-1234567890abcdef",
         "ghp_1234567890abcdef",
         "AKIA1234567890ABCDEF",
@@ -588,8 +588,8 @@ async fn read_file_redacts_credential_patterns() {
         "trailing",
     ] {
         assert!(
-            !served.text.contains(secret),
-            "canary leaked via read_file: {secret}"
+            !served.text.contains(canary),
+            "canary leaked via read_file: {canary}"
         );
     }
     assert!(

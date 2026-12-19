@@ -41,7 +41,7 @@ const SECRET: &str = "sk-test-SECRET-DO-NOT-LEAK-12345";
 /// Unshaped exact value: no credential pattern matches it, so
 /// only the value layer can redact it — and only when it is
 /// the engine secret. Pins the residual C1 delta (#775).
-const PLAIN_SECRET: &str = "plain-host-value-canary-9876";
+const PLAIN_MARKER: &str = "plain-host-value-canary-9876";
 const DIFF: &str = "--- a/code.txt\n+++ b/code.txt\n@@ -1,2 +1,3 @@\n line one\n+sk-test-SECRET-DO-NOT-LEAK-12345\n line three\n";
 
 fn budgets_wire() -> WorkerBudgetsWire {
@@ -405,7 +405,7 @@ fn init_v2_remote(root: &Path) -> (PathBuf, String, String) {
     let base = commit_all(&work, "base");
     std::fs::write(
         work.join("code.txt"),
-        format!("line one\n{SECRET}\n{PLAIN_SECRET}\nline three\n"),
+        format!("line one\n{SECRET}\n{PLAIN_MARKER}\nline three\n"),
     )
     .expect("write head");
     let head = commit_all(&work, "head");
@@ -526,7 +526,7 @@ async fn c1_secret_omit_parity_delta() {
         ("host-shaped-secret", Some(SECRET.to_string()), false, true),
         (
             "host-plain-secret",
-            Some(PLAIN_SECRET.to_string()),
+            Some(PLAIN_MARKER.to_string()),
             false,
             false,
         ),
@@ -562,7 +562,7 @@ async fn c1_secret_omit_parity_delta() {
             "{label}: shaped-secret visibility regressed"
         );
         assert_eq!(
-            tool_messages_contain_secret(&calls, PLAIN_SECRET),
+            tool_messages_contain_secret(&calls, PLAIN_MARKER),
             expect_plain,
             "{label}: plain-secret (C1 value-layer delta) visibility regressed"
         );
