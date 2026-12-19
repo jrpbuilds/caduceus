@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
 
-use caduceus::config::{Config, GH_RUNG_DEPRECATION_WARNING, RawEnv, ReviewEngine, SetupAction};
+use caduceus::config::{Config, RawEnv, ReviewEngine, SetupAction, GH_RUNG_DEPRECATION_WARNING};
 use caduceus::daemon::display;
 use caduceus::error::{CaduceusError, CaduceusResult};
 use caduceus::executor::oci::OciExecutor;
