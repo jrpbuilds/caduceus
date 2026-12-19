@@ -214,9 +214,11 @@ pub struct CaptureRecord {
     pub leg_weight_stamp: LegWeightStamp,
     /// Synth-stage usage rows (T5c remainder, #737): the
     /// completed call's row when a launched send produced a
-    /// response, a `None` placeholder when every launched send
-    /// failed before one. Empty when synth never launched and
-    /// on pre-v13 rows. Visibility only: the meta billed figure
+    /// response, a `None` placeholder when no launched send
+    /// produced a usable usage row (every send failed before
+    /// a response, or the response carried no usage). Empty
+    /// when synth never launched and on pre-v13 rows.
+    /// Visibility only: the meta billed figure
     /// keeps pooling the single retained synth row exactly as
     /// before.
     #[serde(default)]

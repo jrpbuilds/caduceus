@@ -667,11 +667,14 @@ pub struct TokenUsage {
     #[serde(default, skip_serializing_if = "u32_is_zero")]
     pub tool_calls: u32,
     /// Absent-leg codes stamped at the wire extract seam
-    /// (T5d); empty when every leg was reported (and on
-    /// manually constructed rows). Codes, in emission order:
-    /// `input_uncached_absent`, `cache_read_absent`,
-    /// `cache_write_absent`, `output_visible_absent`,
-    /// `reasoning_absent`, `legs_sum_mismatch`. Non-empty does
+    /// (T5d); empty only when every leg was reported and the
+    /// reported total reconciles (or no total was reported;
+    /// also empty on manually constructed rows). Codes, in
+    /// emission order: `input_uncached_absent`,
+    /// `cache_read_absent`, `cache_write_absent`,
+    /// `output_visible_absent`, `reasoning_absent`,
+    /// `legs_sum_mismatch` (which can appear with every leg
+    /// present). Non-empty does
     /// NOT imply `legs_complete == false`: under conditional
     /// completeness (#753) a reconciled row names its absent
     /// legs here while the flag reads true — the coarse

@@ -160,6 +160,52 @@ async fn total_mismatch_stamps_legs_sum_mismatch_only() {
 }
 
 #[tokio::test]
+async fn output_absent_stamps_output_visible_absent_in_order() {
+    // Gen-2 pin (#737 T5d): completion absent while prompt/total
+    // are reported — the output leg cannot be derived, so its
+    // code lands between cache_write_absent and reasoning_absent
+    // in the documented emission order (reasoning itself is
+    // reported here, so no reasoning code).
+    let usage = usage_of(json!({
+        "prompt_tokens": 1000,
+        "total_tokens": 1050,
+        "prompt_tokens_details": {"cached_tokens": 200},
+        "completion_tokens_details": {"reasoning_tokens": 10}
+    }))
+    .await;
+    assert_eq!(usage.output_visible, None);
+    assert_eq!(
+        usage.legs_incomplete_reasons,
+        vec![
+            "cache_write_absent".to_string(),
+            "output_visible_absent".to_string(),
+            "legs_sum_mismatch".to_string(),
+        ],
+        "output leg absent; reported sum misses the total"
+    );
+}
+
+#[tokio::test]
+async fn no_total_skips_sum_mismatch_code() {
+    // Gen-2 pin (#737 T5d): without a total witness there is
+    // nothing to mismatch against — absent legs are named, but
+    // no legs_sum_mismatch is emitted.
+    let usage = usage_of(json!({
+        "prompt_tokens": 1000,
+        "completion_tokens": 50,
+        "prompt_tokens_details": {"cached_tokens": 200},
+        "completion_tokens_details": {"reasoning_tokens": 10}
+    }))
+    .await;
+    assert_eq!(usage.total_tokens, None);
+    assert_eq!(
+        usage.legs_incomplete_reasons,
+        vec!["cache_write_absent".to_string()],
+        "only the write leg missing; no total to mismatch"
+    );
+}
+
+#[tokio::test]
 async fn complete_legs_stamp_no_reasons_and_reported_write_round_trips() {
     let mut value: Value = serde_json::from_str(FULL_DETAILS).expect("fixture parses");
     value["prompt_tokens_details"]["cache_write_tokens"] = json!(7);
