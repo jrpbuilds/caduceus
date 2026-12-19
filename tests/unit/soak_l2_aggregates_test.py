@@ -72,12 +72,13 @@ def _row(
     changed_files: int = 50,
     total_churn: int = 500,
     run_id: str | None = None,
+    zone: str = "A",
 ) -> dict:
     defects = defects if defects is not None else []
     row = {
         "schema": "l2-lab-soak-run/1",
         "case_id": case_id,
-        "zone": "A",
+        "zone": zone,
         "shape_id": "SYN-L2-A0",
         "arm": arm,
         "repeat": repeat,
@@ -368,3 +369,51 @@ def test_main_smoke_markdown(tmp_path, capsys):
     assert "# L2 lab soak aggregates (B4)" in out
     assert ARM_NUDGE in out
     assert "provisional" in out
+
+
+def test_maya_zone_divergence_not_pooled():
+    # B5 Leg-3 divergence case: Zone A compliant (1/1), Zone B
+    # examined=0 (0/1). Pooled rate is 0.500 — pooling must not
+    # let Zone B hide inside it (B6 plan §6 freeze).
+    rows = [
+        _row(
+            arm=ARM_NUDGE,
+            zone="A",
+            nudge_fired=True,
+            nudge_round=90,
+            lanes=[_lane(rounds=35, examined=3)],
+            defects=[_defect("src/a.rs")],
+        ),
+        _row(
+            arm=ARM_NUDGE,
+            zone="B",
+            nudge_fired=True,
+            nudge_round=95,
+            lanes=[_lane(rounds=35, examined=0)],
+            defects=[_defect("src/b.rs", found=False)],
+        ),
+    ]
+    comp = nudge_compliance(rows)
+    assert comp["fired_runs"] == 2
+    assert comp["eligible_lanes"] == 2
+    assert comp["compliant_proxy_lanes"] == 1
+    assert comp["compliance_proxy_rate"] == pytest.approx(0.5)
+    assert comp["by_zone"]["A"]["compliance_proxy_rate"] == pytest.approx(1.0)
+    assert comp["by_zone"]["B"]["compliance_proxy_rate"] == pytest.approx(0.0)
+    crit = evaluate_criteria(
+        rows,
+        defect_aggregates(rows),
+        paired_delta(rows),
+        comp,
+        spend_aggregates(rows),
+    )["criterion_2_nudge_compliance_proxy"]
+    assert crit["by_zone_rates"] == {"A": pytest.approx(1.0), "B": pytest.approx(0.0)}
+    assert crit["stratified_pass"] is False
+    assert crit["pass"] is False
+
+    from tests.unit.soak_l2_aggregates import render_markdown
+
+    rendered = render_markdown(aggregate(rows))
+    assert "zone A:" in rendered
+    assert "zone B:" in rendered
+    assert "Low-tercile miss by arm × zone" in rendered

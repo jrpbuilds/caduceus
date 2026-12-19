@@ -297,12 +297,24 @@ def defect_aggregates(
                 for d in (r.get("defects") or [])
             ]
             by_zone[zone] = tally(zone_defects)
+        low_by_zone: dict[str, Any] = {}
+        for zone in sorted({str(r.get("zone")) for r in arm_rows}):
+            low_by_zone[zone] = tally(
+                [
+                    d
+                    for r in arm_rows
+                    if r.get("zone") == zone
+                    for d in (r.get("defects") or [])
+                    if d.get("tercile") == "low"
+                ]
+            )
         arms[arm] = {
             "runs": len(arm_rows),
             "pooled": tally(all_defects),
             "by_tercile": by_tercile,
             "by_kind": by_kind,
             "by_zone": by_zone,
+            "low_by_zone": low_by_zone,
         }
     return arms
 
@@ -369,10 +381,15 @@ def nudge_compliance(rows: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
     fired_runs = 0
     eligible = 0
     compliant = 0
+    by_zone: dict[str, dict[str, int]] = {}
     for r in rows:
         if r.get("arm") != ARM_NUDGE or not r.get("nudge_fired"):
             continue
         fired_runs += 1
+        zone_stats = by_zone.setdefault(
+            str(r.get("zone")), {"fired_runs": 0, "eligible_lanes": 0, "compliant_proxy_lanes": 0}
+        )
+        zone_stats["fired_runs"] += 1
         budgets = r.get("budgets") or {}
         max_rounds = budgets.get("max_rounds") or 0
         if not max_rounds:
@@ -381,8 +398,10 @@ def nudge_compliance(rows: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
         for lane in r.get("lanes") or []:
             if (lane.get("rounds_run") or 0) >= threshold:
                 eligible += 1
+                zone_stats["eligible_lanes"] += 1
                 if (lane.get("examined_priority_count") or 0) > 0:
                     compliant += 1
+                    zone_stats["compliant_proxy_lanes"] += 1
     return {
         "method": (
             "reconstructed proxy: eligible = fired Arm-C lane with "
@@ -394,6 +413,17 @@ def nudge_compliance(rows: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
         "eligible_lanes": eligible,
         "compliant_proxy_lanes": compliant,
         "compliance_proxy_rate": (compliant / eligible) if eligible else None,
+        "by_zone": {
+            zone: {
+                **stats,
+                "compliance_proxy_rate": (
+                    stats["compliant_proxy_lanes"] / stats["eligible_lanes"]
+                    if stats["eligible_lanes"]
+                    else None
+                ),
+            }
+            for zone, stats in sorted(by_zone.items())
+        },
     }
 
 
@@ -473,12 +503,24 @@ def evaluate_criteria(
             and (delta_pp is None or delta_pp <= 5.0)
         ),
     }
-    # Criterion 2: nudge compliance (proxy).
+    # Criterion 2: nudge compliance (proxy), stratified by
+    # zone (B6 plan §6 freeze: never pool zones silently —
+    # a pooled pass hiding a zero-examined Zone B fails).
     rate = compliance.get("compliance_proxy_rate")
+    zone_rates = {
+        zone: stats.get("compliance_proxy_rate")
+        for zone, stats in (compliance.get("by_zone") or {}).items()
+        if stats.get("eligible_lanes")
+    }
+    stratified_pass = bool(zone_rates) and all(
+        r is not None and r >= 0.50 for r in zone_rates.values()
+    )
     out["criterion_2_nudge_compliance_proxy"] = {
         "rate": rate,
         "eligible_lanes": compliance.get("eligible_lanes"),
-        "pass": bool(rate is not None and rate >= 0.50),
+        "by_zone_rates": zone_rates,
+        "stratified_pass": stratified_pass,
+        "pass": bool(rate is not None and rate >= 0.50 and stratified_pass),
     }
     # Criterion 3: thrash guardrails vs Arm A.
     spend_c = spend.get(ARM_NUDGE) or {}
@@ -576,6 +618,15 @@ def render_markdown(
         lines.append(
             f"| {arm} | {low['total']} | {low['missed']} | {_fmt_rate(low['miss_rate'])} | [{lo:.3f}, {hi:.3f}] |"
         )
+    lines.append("\n## Low-tercile miss by arm × zone")
+    lines.append("| arm | zone | low defects | missed | miss rate | miss 95% CI |")
+    lines.append("|---|---|---|---|---|---|")
+    for arm, data in (summary.get("arms") or {}).items():
+        for zone, low in (data.get("low_by_zone") or {}).items():
+            lo, hi = low["miss_ci95"]
+            lines.append(
+                f"| {arm} | {zone} | {low['total']} | {low['missed']} | {_fmt_rate(low['miss_rate'])} | [{lo:.3f}, {hi:.3f}] |"
+            )
     lines.append("\n## Paired delta (C vs A)")
     paired = summary.get("paired_c_vs_a") or {}
     lines.append(f"- all defects: {paired.get('all')}")
@@ -591,6 +642,13 @@ def render_markdown(
         f"compliant (proxy): {comp.get('compliant_proxy_lanes')}; "
         f"rate: {_fmt_rate(comp.get('compliance_proxy_rate'))}"
     )
+    for zone, stats in (comp.get("by_zone") or {}).items():
+        lines.append(
+            f"- zone {zone}: fired runs {stats.get('fired_runs')}; "
+            f"eligible lanes {stats.get('eligible_lanes')}; "
+            f"compliant (proxy) {stats.get('compliant_proxy_lanes')}; "
+            f"rate: {_fmt_rate(stats.get('compliance_proxy_rate'))}"
+        )
     lines.append("\n## Spend per arm (counted JSONL totals; billed-equivalent when capture-joined)")
     lines.append("| arm | runs | counted median | counted sum | clean-lane share | billed-equiv median | billed-equiv sum |")
     lines.append("|---|---|---|---|---|---|---|")
