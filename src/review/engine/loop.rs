@@ -382,9 +382,10 @@ impl LegWeightStage {
         }
     }
 
-    /// Nominal finder read weight for wall conversion when no
-    /// rate card is consulted at conversion time (S3: the
-    /// catalogue ratio 20‰; reporting: face 1000‰).
+    /// Nominal finder read weight for the stage in force
+    /// (S3: the catalogue ratio 20‰; reporting: face 1000‰).
+    /// Reference/fixture only — production walls convert at
+    /// the resolved effective factor in run_engine.
     fn nominal_finder_read_milli(self) -> u64 {
         match self {
             Self::Reporting => 1000,
@@ -425,7 +426,9 @@ pub fn leg_weight_factor_milli(finder_read_milli: u64) -> u64 {
     159_000 + LEG_H_REF_MILLI * finder_read_milli
 }
 
-/// Nominal factor for the stage in force (bucket walls).
+/// Nominal factor for the stage in force. Reference only:
+/// production walls convert at the resolved effective
+/// factor in run_engine, never this nominal factor.
 pub fn leg_stage_factor_milli() -> u64 {
     leg_weight_factor_milli(LEG_WEIGHT_STAGE.nominal_finder_read_milli())
 }

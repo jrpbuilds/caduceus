@@ -920,6 +920,12 @@ pub struct RunMetaV3 {
     /// Summed cache-read legs over all stage responses.
     #[serde(default)]
     pub cached_read_tokens: u64,
+    /// Folded stage responses whose cache-read leg was not
+    /// reported (Slice B): the `~` marker on the cached-reads
+    /// figure derives from this count, never from the
+    /// billed-equivalent incompleteness signal.
+    #[serde(default)]
+    pub cached_read_incomplete_n: u32,
     /// Leg-weight stage stamp in force for the run
     /// (`reporting` until the paired-replay-gated flip).
     #[serde(default)]
@@ -1243,6 +1249,7 @@ pub fn migrate_v2_to_v3(v2: ReviewResultV2) -> ReviewResultV3 {
             counted_face_tokens: None,
             weighted_charged_tokens: None,
             cached_read_tokens: 0,
+            cached_read_incomplete_n: 0,
             leg_weight_stage: String::new(),
         },
     }

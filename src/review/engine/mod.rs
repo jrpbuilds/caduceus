@@ -1121,6 +1121,7 @@ pub async fn run_engine<C: ChatClient>(
     let mut counted_face_tokens: u64 = 0;
     let mut weighted_charged_tokens: u64 = 0;
     let mut cached_read_tokens: u64 = 0;
+    let mut cached_read_incomplete_n: u32 = 0;
     let mut fold_presentation =
         |responses: &[Option<TokenUsage>], read_milli: u32, write_milli: u32| {
             for response in responses.iter().flatten() {
@@ -1131,6 +1132,9 @@ pub async fn run_engine<C: ChatClient>(
                 );
                 cached_read_tokens =
                     cached_read_tokens.saturating_add(response.cache_read.unwrap_or(0));
+                if response.cache_read.is_none() {
+                    cached_read_incomplete_n = cached_read_incomplete_n.saturating_add(1);
+                }
             }
         };
     fold_presentation(
@@ -1198,6 +1202,7 @@ pub async fn run_engine<C: ChatClient>(
         counted_face_arg,
         weighted_charged_arg,
         cached_read_tokens,
+        cached_read_incomplete_n,
     );
 
     // Drop histogram: finder drops merged with gate drops
@@ -1306,7 +1311,7 @@ pub async fn run_engine<C: ChatClient>(
         lane_skips: &lane_skips,
         lane_loop_stats: &lane_loop_stats,
         review_token_ceiling,
-        bucket_token_wall: lane_wall_weighted,
+        bucket_token_wall: inputs.budgets.max_tokens,
         synth_outcome: Some(synth_stage.outcome.as_str().to_string()),
         synth_attempts: synth_stage.attempts,
         ceiling_pre_gate,

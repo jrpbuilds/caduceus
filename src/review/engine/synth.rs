@@ -981,6 +981,7 @@ pub fn build_meta(
     counted_face_tokens: Option<u64>,
     weighted_charged_tokens: Option<u64>,
     cached_read_tokens: u64,
+    cached_read_incomplete_n: u32,
 ) -> RunMetaV3 {
     RunMetaV3 {
         engine_version: ENGINE_VERSION.to_string(),
@@ -1010,6 +1011,7 @@ pub fn build_meta(
         counted_face_tokens,
         weighted_charged_tokens,
         cached_read_tokens,
+        cached_read_incomplete_n,
         leg_weight_stage: super::r#loop::LEG_WEIGHT_STAGE.stamp().to_string(),
     }
 }

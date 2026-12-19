@@ -1111,7 +1111,7 @@ pub fn render_sticky_comment_v3(input: &RenderInputV3<'_>) -> String {
             if let (Some(face), Some(weighted)) =
                 (meta.counted_face_tokens, meta.weighted_charged_tokens)
             {
-                let cached_marker = if meta.billed_equiv_incomplete_n > 0 {
+                let cached_marker = if meta.cached_read_incomplete_n > 0 {
                     "~"
                 } else {
                     ""
