@@ -144,7 +144,11 @@ impl GitHubAppProvider {
                 _ => {}
             }
         }
-        self.installation_token(installation_id).await
+        let fresh = self.installation_token(installation_id).await?;
+        if fresh == rejected {
+            return None;
+        }
+        Some(fresh)
     }
 
     /// The pinned installation, or the installation resolved for
