@@ -41,6 +41,7 @@ fn meta(degraded_reason: Option<String>) -> RunMetaV3 {
             upstream_micro_usd: None,
             is_byok: None,
             legs_complete: false,
+            ..Default::default()
         }),
         tool_calls: 3,
         started_at: None,
