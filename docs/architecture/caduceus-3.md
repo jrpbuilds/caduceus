@@ -95,15 +95,18 @@ host daemon (one-shot tick, cron-invoked — unchanged model)
   ├─ discovery (poll, head-SHA identity, CI gate)          [kept]
   ├─ prep: mirror-backed changed files, per-file diffs,
   │        discussion, prior findings, repo rules          [new]
-  ├─ engine (in-process, no container):
+  ├─ engine (in-process or binary OCI worker — same engine):
   │    finder lanes → dedupe → verifier + gate → synthesis [new]
   ├─ lab (OCI, when profiled): setup (network) →
   │    test (offline) → optional repro@base                [extended]
   └─ publish: sticky table + Check Run (bot identity)      [extended]
 ```
 
-Sequencing: **decouple → narrow → delete-last.** Legacy OCI review path
-stays behind `engine: oci|in_process` (default `oci`) until cutover.
+Sequencing: **decouple → narrow → delete-last.** The harness OCI
+executor is succeeded by the first-class binary OCI worker (same
+engine in-container; container = containment, not a feature tier);
+`engine: oci|in_process` selects containment, not capability,
+until cutover flips the default. No permanent legacy OCI mode.
 Autofix leaves the product; Hermes leaves the repo at Phase 6 (adapter
 optional later). Review-only.
 
@@ -177,14 +180,17 @@ published as a sticky table. Auth is still the existing PAT (the 0.2
 seam means App auth later is a provider swap). The legacy
 OCI/OpenCode path stays available behind `engine: oci|in_process`
 (default `oci`, R14); this phase adds the `in_process` branch beside
-it and deletes nothing.
+it and deletes nothing. (Gloss: "legacy OCI/OpenCode path" names
+the harness executor, since succeeded by the first-class binary
+OCI worker — Target architecture.)
 
 ### Non-goals (Phase 1)
 
 - Verifier lane, banded confidence gate, parallel finder lanes, LLM
   synthesis (all Phase 2; `verifier: null`, template summary here)
 - GitHub App auth (Phase 3), Check Runs (Phase 4), OCI lab (Phase 5)
-- Default flip to `in_process` and legacy-path deletion (Phase 2.5)
+- Default flip to `in_process` and legacy-path deletion (Phase 2.5;
+  legacy-path = harness executor — gloss per Target architecture)
 - Config block rename `auto_review:` → `review:` and load-time
   enforcement of the 3.0 migration tables (Phase 6; the doctor
   prescan stays preview-only). The engine key therefore lands under
@@ -466,7 +472,9 @@ only gated findings, and becomes the default review engine — with
 quality measurable on a pinned local corpus before the final band
 numbers are signed. Sequencing: decouple → narrow → delete-last,
 trunk-based into `main` (R01); legacy OCI review path stays behind
-`auto_review.engine` (default `oci`, R14) until §2.5.
+`auto_review.engine` (default `oci`, R14) until §2.5 (legacy =
+harness executor; binary OCI worker succeeds it — Target
+architecture).
 
 ### Non-goals (Phase 2)
 
@@ -594,7 +602,7 @@ shipped enforcement and says so by this dating.
 | 2.2 Parallel lanes (default 3) | Exclusive category partition (`core/correctness`, `core/security`, `core/performance` LaneDefs; trusted focus sections, schema last; off-lane candidates dropped daemon-side counted `off_lane_category`). `join_all` fan-out; **fresh per-run semaphore, permits = lane count (3)** — settled pre-2.2 product constant, non-binding at 3/3, verifier calls do not join it in v1; **scheduler `Pool` reuse forbidden** (self-deadlock at parallelism 1); host bound `worker_parallelism × 3` via outer pool. Per-lane keep-cap 25; merged dedupe cap 100 (tuple (3,100,100) single-sourced in the v3 validator; truncated clusters counted in capture, never silent); one shared absolute deadline. Isolation: Cancelled aborts all; other lane errors isolated carrying usage; degraded≠failed≠skipped; **every lane failed or skipped + static empty ⇒ no publish** (first failure in lane order, else pinned ceiling/deadline error); lane failures in capture (per-lane strata for all lanes) + `RunMetaV3.lane_failures` + summary footer | Lane-isolation/deadlock/cap/deadline/all-skipped pins; byte-stable merged order; truncated-cluster pin (101⇒100+count 1) |
 | 2.3 Synthesis | LLM summary over **gated findings only** (titles + verifier tags, ≤32 KiB input; daemon owns every count in the appended footer incl. lane-failure/ceiling lines), after verdict derivation. One tool-less `Low` attempt, primary model; acceptance: non-empty, ≤4096 B, voice-clean, no provisional-marker/fence shapes; triggers F1–F9 → template. Never fails a review (`Cancelled` propagates; all else falls back). `synth_model` = actually-called semantics (stamped iff a call completed, incl. fallback cases; outcome+trigger in capture) | Fake-client trigger matrix; gated-run summary/heading provisional-free per predicate above; AGENTS gate |
 | 2.4 Eval harness + calibration | Test-side only, after the capture seam: shared fake-LLM fixture + wiremock shape pins (CI); ignored `live_corpus` over XDG corpus with **matcher fixes** (excluded-match bucket never FP; FN by expected category; lane recall attributed to the W5 partition owner; `disputed-pending` source value; only `gate_decision=persist` rows scored), strict `prep.json` loader, normative metric formulas (blocking precision within-stratum; suppression per-table pinned). S6: no API export, no private-org access — enumeration is over caduceus local history plus synthetics only (private smoke test, Jake 16 Dec 2026), staging 0700 with recorded raw deletion at freeze, enumerated sanitiser composition (gitleaks + credential-pattern/PEM-body redactor + name-scrub + PII/host; allowlist audited, path allowlists for credential rules forbidden, survival = exact demo values), expanded canary gate blocks freeze; private-smoke seed (30–50 PR target; any shortfall vs 30 recorded), mechanical freeze (hash8+label_versions before any scored run), blind batch adjudication (Jake settles disputed security only; coordinator resolves spot-check; 15% uncertain freeze gate), changelog/`label_version`. Sweep over capture (never persisted rows), stamped `(verifier_model, rubric_version, band pair)` — stale across stamps; pre-registered band-pair grid, all pairs reported. Intervals: **PR-cluster bootstrap** (seed from corpus hash8) is the sign-off interval; finding-level Wilson (pinned formula) printed only labelled iid-assumed. Mirror: changed-files replay is **degraded-mode calibration** (labelled everywhere; `mirror-unavailable` counted in every denominator) with a **≥3-case prod-mirror confirmation subset** before sign-off. §1.9: Jake signs band/lane numbers (global v1 unless evidence justifies per-category) in an R20/R21 amendment, numbers labelled selected-on-corpus unless the confirmation subset covers them; constants+packs+tests move in the same PR | `live_corpus` run-ignored only, never CI; rescore reproduces tables with zero LLM calls; PR ordering (sign→flip default) stated in the amendment |
-| 2.5 Cutover | Flip `auto_review.engine` default `oci → in_process` on one short cutover branch (flip commit first: enum default + `None` arm + doctor advisory inversion incl. base_url-set egress naming + docs; explicit `oci` stays selectable until D7), then deletions D1–D7 each own commit, tree green between, `rg` callers=0 proof in the PR (patterns incl. env-prefix couplings): D1 OCI tail of `run_review_claim`; D2 bridge review mode (+`fixtures.rs` PR-env lists shrink, both set-equality pins); D3 contract PR arm + `WorkTarget::PullRequest` variant + supervisor flag (+`engine_probe`/`RuntimeFacts.review_worktree_root` die here); D4 `review_prompt.rs` (+audit re-export, posture-catalogue strings); D5 `resolve_review_sandbox*` (R45 superseded here — zero prod callers; **landed early pre-cutover as `fd48cac`** — see R53C); D6 integrity route + `ReviewSourceMutation` (+`audit.rs:158`, `error_classify_test.rs:48`); D7 worktree create path + `ReviewEngine::Oci` (+`lib.rs:93` re-export; GC sweep retained one release behind an enumerated proof allowlist). Phase 6 boundary stays (issue path, TrustedHost, Hermes, renames, v1 reading + v1 renderer/arm, mirror/quarantine, generic OCI machinery) | Flip record completed below; post-flip AGENTS gate green |
+| 2.5 Cutover | Flip `auto_review.engine` default `oci → in_process` on one short cutover branch (flip commit first: enum default + `None` arm + doctor advisory inversion incl. base_url-set egress naming + docs; explicit `oci` stays selectable (harness until its post-bake removal; binary worker thereafter)), then deletions D1–D7 each own commit, tree green between, `rg` callers=0 proof in the PR (patterns incl. env-prefix couplings): D1 harness OCI tail of `run_review_claim` (succeeded by the binary-worker tail; the `oci` engine token survives); D2 bridge review mode (harness executor only — the `oci` token survives via the binary worker; +`fixtures.rs` PR-env lists shrink, both set-equality pins); D3 contract PR arm + `WorkTarget::PullRequest` variant + supervisor flag (+`engine_probe`/`RuntimeFacts.review_worktree_root` die here); D4 `review_prompt.rs` (+audit re-export, posture-catalogue strings); D5 `resolve_review_sandbox*` (R45 superseded here — zero prod callers; **landed early pre-cutover as `fd48cac`** — see R53C); D6 integrity route + `ReviewSourceMutation` (+`audit.rs:158`, `error_classify_test.rs:48`); D7 worktree create path (+`lib.rs:93` re-export; GC sweep retained one release behind an enumerated proof allowlist; `ReviewEngine::Oci` harness-arm removal is the separate post-bake item per R53C — variant survives via binary worker). Phase 6 boundary stays (issue path, TrustedHost, Hermes, renames, v1 reading + v1 renderer/arm, mirror/quarantine, generic OCI machinery) | Flip record completed below; post-flip AGENTS gate green |
 
 D-list governance (R53C, Jake 2026-12-18 12:23 Europe/London —
 governs over issue #564's original G6 wording, refreshed
@@ -605,7 +613,12 @@ removal is a separate post-bake item, not this cutover's
 deletion; Option C (`oci_in_process`) lands opt-in on trunk
 ahead of the cutover branch; the flip remains first on the
 short cutover branch and its target (`in_process`) is
-unchanged. Phase 6 boundary stays.
+unchanged. Flagged interaction (scheduling revisit): the binary
+worker is the first-class `oci` engine (Target architecture);
+whether the separate `oci_in_process` token (R53C pin J2,
+pending) is then duplicative is not decided here — revisit J2
+when the binary-worker slices are scheduled. Phase 6 boundary
+stays.
 
 Token ceiling (wave-1 decision D6; with 2.2/2.3): `auto_review.token_ceiling:
 Option<u64>` in the raw layer, resolved to `u64` (absent = 6,000,000
@@ -670,10 +683,12 @@ alone (`live_corpus`, run-ignored only — never in the CI gate).
 
 At this flip the publishing identity is unchanged (PAT): the first
 in-process sticky adopts/PATCHes the existing marker comment in
-place. Rollback: config flip to `oci` works until the variant is
-deleted by the harness-removal item under R53C (D7 is rescoped:
-`ReviewEngine::Oci` survives while the legacy harness engine is
-selectable — there is no §2.5 D7 cliff); after that removal, binary
+place. Rollback: config flip to `oci` works permanently — `oci`
+is a containment choice (binary worker), not a legacy tier, and
+is never deleted; the harness-removal item under R53C (D7 is
+rescoped: `ReviewEngine::Oci` survives while the legacy harness
+engine is selectable — there is no §2.5 D7 cliff) removes the
+harness executor only. After that removal, binary
 revert — first drain or quarantine due v3 finalizations (old
 finalizer misroutes v3 rows) or accept the wedge with its error
 surface named. A config naming `oci_in_process` hard-errors on a
