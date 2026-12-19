@@ -42,6 +42,7 @@ fn usage(
         upstream_micro_usd: None,
         is_byok: None,
         legs_complete: false,
+        ..Default::default()
     }
 }
 
