@@ -739,7 +739,7 @@ fn grouped_figures_render_in_footer() {
         m.tool_calls = 1234;
         let a = render_sticky_comment_v3(&input(&rev, Some(&m)));
         assert!(
-            a.contains(&format!("| **Total** | | {grouped_total} |")),
+            a.contains(&format!("| **Total** | | **{grouped_total}** |")),
             "grouped total figure"
         );
         assert!(a.contains("1,234 tool calls"), "grouped tool-call figure");
