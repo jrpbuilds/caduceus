@@ -609,7 +609,7 @@ async fn loop_model_refusal_surfaces_in_partial_without_repair() {
         "every lane refused: nothing published but the partial"
     );
     assert!(
-        review.summary.starts_with("Incomplete review:"),
+        review.summary.starts_with("**Incomplete review:**"),
         "the partial never reads clean"
     );
     let degraded = result
@@ -665,7 +665,7 @@ async fn single_shot_model_refusal_surfaces_in_partial_without_repair() {
         "every lane refused: nothing published but the partial"
     );
     assert!(
-        review.summary.starts_with("Incomplete review:"),
+        review.summary.starts_with("**Incomplete review:**"),
         "the partial never reads clean"
     );
     let wire = &result.meta.lane_failures[0].message;
@@ -1309,7 +1309,7 @@ async fn loop_stats_second_strike_breaks() {
     assert_eq!(
         result.meta.degraded_reason.as_deref(),
         Some(
-            "incomplete review: repeated tool calls with no progress; \
+            "repeated tool calls with no progress; \
              findings emitted in a final pass"
         ),
         "degraded note byte-identical under the tap"
@@ -1810,8 +1810,8 @@ async fn loop_stats_rotating_absent_searches_stagnate() {
     assert!(
         review
             .summary
-            .contains("no new evidence in 6 consecutive rounds"),
-        "degraded reason names the stagnation bound"
+            .contains("no new evidence across consecutive rounds"),
+        "degraded reason names the stagnation stop"
     );
     let stats = correctness_stats(&capture);
     assert_eq!(
@@ -4126,7 +4126,7 @@ async fn past_deadline_publishes_partial_without_calling() {
         "no lane ran: nothing published but the partial"
     );
     assert!(
-        review.summary.starts_with("Incomplete review:"),
+        review.summary.starts_with("**Incomplete review:**"),
         "the partial never reads clean"
     );
     assert_eq!(
@@ -4518,7 +4518,7 @@ async fn forced_final_decode_failure_degrades_empty_pass() {
         review.summary
     );
     assert!(
-        !review.summary.contains("Provisional: no verifier yet"),
+        !review.summary.contains("**Provisional:** no verifier yet"),
         "entered degraded loop summary carries no provisional line: {}",
         review.summary
     );
@@ -4674,7 +4674,9 @@ async fn loop_malformed_candidate_drops_without_repair() {
     let review = result.review.expect("review");
     assert_eq!(review.findings.len(), 1);
     assert!(
-        review.summary.contains("- invalid_candidate: 1"),
+        review
+            .summary
+            .contains("**Dropped candidates:** invalid_candidate 1"),
         "decode drop counted"
     );
     assert_eq!(
@@ -4722,7 +4724,9 @@ async fn loop_forced_final_all_malformed_degrades_with_drops() {
         "incomplete summary"
     );
     assert!(
-        review.summary.contains("- invalid_candidate: 2"),
+        review
+            .summary
+            .contains("**Dropped candidates:** invalid_candidate 2"),
         "final-pass decode drops counted"
     );
     assert_eq!(result.meta.tool_calls, 1);
@@ -4764,7 +4768,9 @@ async fn loop_many_malformed_items_bounded_drops_and_repair_prompt() {
     let review = result.review.expect("review");
     assert!(review.findings.is_empty());
     assert!(
-        review.summary.contains("- invalid_candidate: 500"),
+        review
+            .summary
+            .contains("**Dropped candidates:** invalid_candidate 500"),
         "aggregate excess counting preserves exact total"
     );
     let requests = client.requests.lock().expect("lock");

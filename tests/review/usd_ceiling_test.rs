@@ -909,7 +909,7 @@ async fn usd_pre_synth_line_names_usd_when_finder_plus_verifier_cross() {
     );
     let summary = &result.review.as_ref().expect("review").summary;
     assert!(
-        summary.contains("USD ceiling reached ($0.6024 of $0.4 at standard rates)."),
-        "pre-synth line names the USD binder and judged basis: {summary}"
+        summary.contains("USD ceiling reached at standard rates."),
+        "pre-synth line names the USD binder (concise, no figures): {summary}"
     );
 }

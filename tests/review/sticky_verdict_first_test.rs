@@ -275,12 +275,12 @@ fn findings_table_is_three_columns_and_contiguous() {
         "three-column header:\n{a}"
     );
     assert!(
-        a.contains("| 🔴 **Blocking** | src/main.rs:12 | first bug |"),
+        a.contains("| 🔴 **Blocking** | main.rs:12 | first bug |"),
         "blocking row:\n{a}"
     );
     // M11: every table row precedes the first details block.
     let row2 = a
-        .find("| 🟠 **Warning** | src/main.rs:12 | second bug |")
+        .find("| 🟠 **Warning** | main.rs:12 | second bug |")
         .expect("warning row present");
     let details = a.find("<details>").expect("details present");
     assert!(row2 < details, "rows contiguous before details:\n{a}");
@@ -293,10 +293,10 @@ fn details_summary_carries_category_and_confidence() {
     let a = render_sticky_comment_v3(&input(&review, Some(&m)));
     assert!(
         a.contains(
-            "<summary>🟠 <strong>Warning</strong> · leased conn · \
+            "<summary><strong>leased conn</strong><br><strong>Warning</strong> · \
              src/main.rs:12 · security · confidence 90</summary>"
         ),
-        "details summary:\n{a}"
+        "details summary (title-first, meta line 2):\n{a}"
     );
 }
 
@@ -588,5 +588,131 @@ fn spend_enabled_groups_token_and_usd_figures() {
              (no judged spend)"
         ),
         "grouped judged line:\n{a}"
+    );
+}
+
+#[test]
+fn long_titles_truncate_in_table_and_summary_but_not_body() {
+    // #733 reconciliation (Ruth §4.3 budgets): table title cells
+    // truncate ~80 chars, expander summaries ~90, both at word
+    // boundaries with `…`; the full title survives verbatim at
+    // the expander body top. Emoji lives in the table only.
+    let title = "Lane-failure coherence check compares host-scrubbed \
+                 expectation against unscrubbed container copy, rejecting \
+                 exactly the secret-bearing messages host re-scrub is \
+                 meant to redact";
+    let review = fail_review(vec![finding(title, Severity::Warning)]);
+    let m = gated_meta();
+    let a = render_sticky_comment_v3(&input(&review, Some(&m)));
+
+    // Summary: title-first, truncated, no severity emoji, bold
+    // severity word opens the `<br>` meta line.
+    let summary = a
+        .split("<summary>")
+        .nth(1)
+        .and_then(|s| s.split("</summary>").next())
+        .expect("summary present");
+    assert!(
+        summary.starts_with("<strong>Lane-failure coherence check"),
+        "title-first summary:\n{summary}"
+    );
+    assert!(
+        summary.contains("<br><strong>Warning</strong>"),
+        "{summary}"
+    );
+    assert!(
+        !summary.contains('🟠'),
+        "no severity emoji in expander header:\n{summary}"
+    );
+    let shown_title = summary
+        .trim_start_matches("<strong>")
+        .split("<br>")
+        .next()
+        .expect("title segment")
+        .trim_end_matches("</strong>");
+    assert!(
+        shown_title.chars().count() <= 90,
+        "summary title within budget: {} chars",
+        shown_title.chars().count()
+    );
+    assert!(
+        shown_title.ends_with('…'),
+        "word-boundary ellipsis: {shown_title}"
+    );
+    assert!(
+        title.starts_with(shown_title.trim_end_matches('…').trim_end()),
+        "truncation is a clean prefix cut: {shown_title}"
+    );
+
+    // Body repeats the full title verbatim.
+    assert!(
+        a.contains(&format!("**Finding — {title}**")),
+        "full title at body top:\n{a}"
+    );
+
+    // Table row keeps emoji+word; its title cell truncates at 80.
+    let row = a
+        .lines()
+        .find(|l| l.starts_with("| 🟠 **Warning** |"))
+        .expect("warning row");
+    assert!(row.contains('…'), "table cell truncated:\n{row}");
+    assert!(
+        !row.contains(title),
+        "table cell must not carry the full title"
+    );
+}
+
+#[test]
+fn bolded_synth_summary_survives_renderer_verbatim() {
+    // #731 renderer pin: synth-emitted `**bold**` passes the
+    // summary path (redact + neutralise) byte-for-byte.
+    let mut review = pass_review(vec![finding("leased conn", Severity::Warning)]);
+    review.summary = "**0 blocking · 1 warning** across 1 changed file; 0 skipped.\n\n\
+                      **Coverage:** 1 of 1 file examined (1 path read) · \
+                      **Lane stops:** none · **Verdict scope:** clean over the examined set\n\n\
+                      **Dropped candidates:** none"
+        .to_string();
+    let expected = review.summary.clone();
+    let m = gated_meta();
+    let a = render_sticky_comment_v3(&input(&review, Some(&m)));
+    assert!(
+        a.contains(&expected),
+        "bolded summary survives byte-for-byte:\n{a}"
+    );
+}
+
+#[test]
+fn table_cells_break_long_tokens_and_show_basename() {
+    // Ruth S-spec (email fixed-layout squeeze): >20-char tokens
+    // get ZWSP after `_`/`/` in table cells; the location cell
+    // displays the basename only (href + expander keep the
+    // full path).
+    let mut f = finding(
+        "migration leaves last_published_verdict column null",
+        Severity::Warning,
+    );
+    f.path = Some("src/state/store.rs".to_string());
+    f.line = Some(768);
+    f.line_end = Some(801);
+    let review = fail_review(vec![f]);
+    let m = gated_meta();
+    let mut inp = input(&review, Some(&m));
+    inp.repo_full_name = Some("jrpbuilds/caduceus");
+    let a = render_sticky_comment_v3(&inp);
+    assert!(
+        a.contains("last_\u{200b}published_\u{200b}verdict"),
+        "ZWSP break opportunities in the Issue cell:\n{a}"
+    );
+    assert!(
+        a.contains("[store.rs:768-801]("),
+        "basename location display:\n{a}"
+    );
+    assert!(
+        a.contains("/src/state/store.rs#L768-L801"),
+        "href keeps the full path:\n{a}"
+    );
+    assert!(
+        a.contains("src/state/store.rs:768-801"),
+        "expander keeps the full path:\n{a}"
     );
 }

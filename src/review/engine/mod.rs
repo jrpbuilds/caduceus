@@ -904,15 +904,9 @@ pub async fn run_engine<C: ChatClient>(
         if usd_ceiling_fired && !token_ceiling_fired {
             // USD is the sole binder: name it (and the judged
             // basis) instead of the token figures.
-            return format!(
-                "USD ceiling reached (${} of ${} at standard rates).",
-                usd::format_micro_usd(pre_synth_usd_micro),
-                usd::format_micro_usd(usd_ceiling_micro.unwrap_or(0))
-            );
+            return "USD ceiling reached at standard rates.".to_string();
         }
-        format!(
-            "Token ceiling reached ({pre_synth_tokens} reported tokens; cap {pooled_total_cap})."
-        )
+        "Token ceiling reached.".to_string()
     });
 
     // Usage stage-join: finder responses plus every verifier
@@ -981,9 +975,8 @@ pub async fn run_engine<C: ChatClient>(
         .saturating_add(verifier_usd.missing)
         .saturating_add(synth_usd.missing);
     let usd_coverage_note = (usd_ceiling_micro.is_some() && usd_missing_responses > 0).then(|| {
-        format!(
-            "USD ceiling: {usd_missing_responses} response(s) reported no usable usage (judged $0, missing coverage)"
-        )
+        "USD ceiling: some responses reported no usable usage (judged $0, missing coverage)"
+            .to_string()
     });
     let degraded_reason = outcome
         .degraded

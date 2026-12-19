@@ -132,11 +132,13 @@ fn table_row_and_details_block_render_together() {
     let m = meta();
     let a = render_sticky_comment_v3(&input(&review, Some(&m)));
     assert!(
-        a.contains("| 🔴 **Blocking** | src/main.rs:12 | hardcoded secret |"),
+        a.contains("| 🔴 **Blocking** | main.rs:12 | hardcoded secret |"),
         "table row: {a}"
     );
     assert!(
-        a.contains("<details><summary>🔴 <strong>Blocking</strong> · hardcoded secret"),
+        a.contains(
+            "<details><summary><strong>hardcoded secret</strong><br><strong>Blocking</strong>"
+        ),
         "details: {a}"
     );
     assert!(a.contains("```\nlet password"), "evidence fence: {a}");
@@ -289,7 +291,7 @@ fn all_rows_render_contiguously_before_any_details() {
     // The second title occurrence is inside details; the TABLE
     // row for finding 2 must sit before the first <details>.
     let row2_table = a
-        .find("| 🟠 **Warning** | src/main.rs:12 | second bug |")
+        .find("| 🟠 **Warning** | main.rs:12 | second bug |")
         .expect("table row 2");
     assert!(row1 < row2_table, "rows in order");
     assert!(
@@ -808,7 +810,7 @@ fn location_cells_link_to_reviewed_sha() {
     let a = render_sticky_comment_v3(&inp);
     assert!(
         a.contains(&format!(
-            "[src/main.rs:12](https://github.com/jrpbuilds/caduceus/blob/{SHA}/src/main.rs#L12)"
+            "[main.rs:12](https://github.com/jrpbuilds/caduceus/blob/{SHA}/src/main.rs#L12)"
         )),
         "table location links to the reviewed SHA"
     );
@@ -829,9 +831,9 @@ fn redacted_path_display_matches_link_target() {
     );
     assert!(
         a.contains(&format!(
-            "[fixtures/«redacted»/key.rs:12](https://github.com/jrpbuilds/caduceus/blob/{SHA}/fixtures/%C2%ABredacted%C2%BB/key.rs#L12)"
+            "[key.rs:12](https://github.com/jrpbuilds/caduceus/blob/{SHA}/fixtures/%C2%ABredacted%C2%BB/key.rs#L12)"
         )),
-        "display and href share the redacted path"
+        "display is the redacted basename; href keeps the full redacted path"
     );
 }
 
@@ -845,8 +847,8 @@ fn location_link_escapes_backslash_before_brackets() {
     inp.repo_full_name = Some("jrpbuilds/caduceus");
     let a = render_sticky_comment_v3(&inp);
     assert!(
-        a.contains("\\\\\\]"),
-        "backslash escaped before bracket so link text cannot terminate early"
+        a.contains("[x).rs:12]("),
+        "basename display carries no path text that could terminate the link early"
     );
     assert!(
         a.contains(&format!(
@@ -868,7 +870,7 @@ fn range_location_links_and_displays_span() {
     let a = render_sticky_comment_v3(&inp);
     assert!(
         a.contains(&format!(
-            "[src/main.rs:12-20](https://github.com/jrpbuilds/caduceus/blob/{SHA}/src/main.rs#L12-L20)"
+            "[main.rs:12-20](https://github.com/jrpbuilds/caduceus/blob/{SHA}/src/main.rs#L12-L20)"
         )),
         "range display and anchor in table cell"
     );
@@ -905,13 +907,13 @@ fn path_without_line_links_without_anchor() {
     let a = render_sticky_comment_v3(&inp);
     assert!(
         a.contains(&format!(
-            "[src/main.rs](https://github.com/jrpbuilds/caduceus/blob/{SHA}/src/main.rs)"
+            "[main.rs](https://github.com/jrpbuilds/caduceus/blob/{SHA}/src/main.rs)"
         )),
         "path-only location links to the blob root"
     );
     let row = a
         .lines()
-        .find(|line| line.starts_with("| 🟠 **Warning** | [src/main.rs]("))
+        .find(|line| line.starts_with("| 🟠 **Warning** | [main.rs]("))
         .expect("linked path-only row present");
     assert!(
         !row.contains('#'),
@@ -944,7 +946,7 @@ fn no_path_stays_em_dash() {
         "no blob links without a slug"
     );
     assert!(
-        a.contains("| 🟠 **Warning** | src/main.rs:12 |"),
+        a.contains("| 🟠 **Warning** | main.rs:12 |"),
         "plain location cell without a slug"
     );
 }
@@ -987,8 +989,8 @@ fn summary_anchor_and_finding_label_structure() {
     inp.repo_full_name = Some("jrpbuilds/caduceus");
     let a = render_sticky_comment_v3(&inp);
     assert!(
-        a.contains("<strong>Blocking</strong> · hardcoded secret"),
-        "bold severity in summary"
+        a.contains("<strong>hardcoded secret</strong><br><strong>Blocking</strong>"),
+        "title-first summary with bold severity word on the meta line"
     );
     assert!(
         a.contains(&format!(
@@ -997,8 +999,8 @@ fn summary_anchor_and_finding_label_structure() {
         "HTML anchor location in summary"
     );
     assert!(
-        a.contains("</summary>\n\n**Finding**\n\nbody text"),
-        "finding label after summary"
+        a.contains("</summary>\n\n**Finding — hardcoded secret**\n\nbody text"),
+        "finding label (full title) after summary"
     );
     assert!(
         a.contains("**Evidence**\n\n**[`src/main.rs:12-12`]"),

@@ -287,17 +287,23 @@ impl CoverageReport {
     }
 }
 
-/// Coverage block lines (CAD-94): leading newline follows the
-/// provenance block convention (blank line after the template
-/// counts line; single newline after the accepted footer).
+/// Coverage paragraph (CAD-94): bold labels, plain values,
+/// one blank-line-separated paragraph in both compositions.
+/// Clean lane stops collapse to `none`; non-clean stops list
+/// only themselves. Leads with a blank line (paragraph
+/// separation after the counts line/footer).
 fn summary_coverage(report: &CoverageReport) -> String {
     let mut out = format!(
-        "\nCoverage: examined {} of {} reviewable file(s) read ({} distinct path(s) read); {} not examined.\n",
+        "\n\n**Coverage:** {} of {} {} examined ({} {} read)",
         report.examined_reviewable,
         report.reviewable,
+        count_word(report.reviewable, "file", "files"),
         report.examined_paths,
-        report.not_examined,
+        count_word(report.examined_paths, "path", "paths"),
     );
+    if report.not_examined > 0 {
+        out.push_str(&format!(", {} not examined", report.not_examined));
+    }
     if report.skipped_total > 0 {
         let parts: Vec<String> = report
             .skipped_by_reason
@@ -305,30 +311,64 @@ fn summary_coverage(report: &CoverageReport) -> String {
             .map(|(reason, n)| format!("{reason} {n}"))
             .collect();
         out.push_str(&format!(
-            "Prep-skipped: {} ({}).\n",
+            " · **Prep-skipped:** {} ({})",
             report.skipped_total,
             parts.join(", ")
         ));
     }
     if report.sampled {
         out.push_str(&format!(
-            "Sampled (priority order): {} of {} priority file(s) unexamined.\n",
-            report.priority_unexamined, report.priority_set
+            " · **Sampled (priority order):** {} of {} priority {} unexamined",
+            report.priority_unexamined,
+            report.priority_set,
+            count_word(report.priority_set, "file", "files")
         ));
     }
-    if !report.lane_stops.is_empty() {
-        let parts: Vec<String> = report
-            .lane_stops
-            .iter()
-            .map(|(lane, label)| format!("{lane} {label}"))
-            .collect();
-        out.push_str(&format!("Lane stops: {}.\n", parts.join(", ")));
-    }
+    let stops: Vec<String> = report
+        .lane_stops
+        .iter()
+        .filter(|(_, label)| *label != "clean")
+        .map(|(lane, label)| format!("{lane} {label}"))
+        .collect();
+    out.push_str(&format!(
+        " · **Lane stops:** {}",
+        if stops.is_empty() {
+            "none".to_string()
+        } else {
+            stops.join(", ")
+        }
+    ));
     match report.partial_reason {
-        Some(reason) => out.push_str(&format!("Verdict scope: partial ({reason}).\n")),
-        None => out.push_str("Verdict scope: clean over the examined set.\n"),
+        Some(reason) => out.push_str(&format!(" · **Verdict scope:** partial ({reason})")),
+        None => out.push_str(" · **Verdict scope:** clean over the examined set"),
     }
     out
+}
+
+/// Singular/plural selector for template counts (real plurals —
+/// no `(s)` reaches the published comment).
+fn count_word(n: usize, singular: &'static str, plural: &'static str) -> &'static str {
+    if n == 1 {
+        singular
+    } else {
+        plural
+    }
+}
+
+/// Shared counts clause for the template and accepted summaries:
+/// the counts run is the bold lead, the remaining scope figures
+/// stay plain. One builder for both modes so the surfaces can
+/// never contradict each other.
+fn counts_clause(prep: &PrepBundle, findings: &[FindingV3]) -> String {
+    let (blocking, warning, suggestion) = severity_counts(findings);
+    format!(
+        "**{blocking} blocking · {warning} {} · {suggestion} {}** across {} changed {}; {} skipped.",
+        count_word(warning, "warning", "warnings"),
+        count_word(suggestion, "suggestion", "suggestions"),
+        prep.changed_files.len(),
+        count_word(prep.changed_files.len(), "file", "files"),
+        prep.skipped_files.len(),
+    )
 }
 
 /// Template summary for one engine run. `degraded` carries the
@@ -344,16 +384,8 @@ pub fn build_summary(
     truncated_clusters: u32,
     coverage: &CoverageReport,
 ) -> String {
-    let (blocking, warning, suggestion) = severity_counts(findings);
     let mut out = summary_prefixes(degraded, provisional);
-    out.push_str(&format!(
-        "{} blocking, {} warning(s), {} suggestion(s) across {} changed file(s); {} skipped.\n",
-        blocking,
-        warning,
-        suggestion,
-        prep.changed_files.len(),
-        prep.skipped_files.len(),
-    ));
+    out.push_str(&counts_clause(prep, findings));
     out.push_str(&summary_provenance(
         prep,
         drops,
@@ -369,22 +401,24 @@ pub fn build_summary(
 fn summary_prefixes(degraded: Option<&str>, provisional: bool) -> String {
     let mut out = String::new();
     if let Some(note) = degraded {
-        out.push_str(&format!("Incomplete review: {note}\n\n"));
+        out.push_str(&format!(
+            "**Incomplete review:** {}\n\n",
+            crate::review::sticky_comment::bare_degraded_note(note)
+        ));
     }
     if provisional {
         out.push_str(
-            "Provisional: no verifier yet — findings are unverified (verifier gate off).\n\n",
+            "**Provisional:** no verifier yet — findings are unverified (verifier gate off).\n\n",
         );
     }
     out
 }
 
-/// Skipped-files / drop-histogram / truncated-clusters lines
+/// Skipped-files / drop-histogram / truncated-clusters blocks
 /// shared by the template and accepted summaries (B2). Each
-/// block leads with a newline: in the template composition it
-/// forms a blank line after the counts line (which carries a
-/// trailing newline); in the accepted composition it merely
-/// terminates the footer line (which has none).
+/// block leads with a blank line, so paragraphs separate
+/// uniformly in both compositions (counts line, coverage,
+/// skipped list, dropped candidates, truncated clusters).
 fn summary_provenance(
     prep: &PrepBundle,
     drops: &[(String, u64)],
@@ -393,24 +427,28 @@ fn summary_provenance(
 ) -> String {
     let mut out = summary_coverage(coverage);
     if !prep.skipped_files.is_empty() {
-        out.push_str("\nSkipped files:\n");
+        out.push_str("\n\n**Skipped files:**\n");
         let manifest = prep.skip_manifest();
         let shown = truncate_bytes(&manifest, 2048);
         out.push_str(&shown);
         if shown.len() < manifest.len() {
             out.push_str("\n… (skip list truncated)");
         }
-        out.push('\n');
     }
-    if !drops.is_empty() {
-        out.push_str("\nDropped candidates:\n");
-        for (reason, count) in drops {
-            out.push_str(&format!("- {reason}: {count}\n"));
-        }
-    }
+    let dropped = if drops.is_empty() {
+        "none".to_string()
+    } else {
+        drops
+            .iter()
+            .map(|(reason, count)| format!("{reason} {count}"))
+            .collect::<Vec<String>>()
+            .join(" · ")
+    };
+    out.push_str(&format!("\n\n**Dropped candidates:** {dropped}"));
     if truncated_clusters > 0 {
         out.push_str(&format!(
-            "\n{truncated_clusters} deduped cluster(s) truncated at the dedupe cap.\n"
+            "\n\n{truncated_clusters} deduped {} truncated at the dedupe cap.",
+            count_word(truncated_clusters as usize, "cluster", "clusters")
         ));
     }
     out
@@ -877,12 +915,7 @@ pub async fn run_synth<C: ChatClient>(
 /// aggregate at this base (order-5 wire records are not
 /// landed here).
 pub fn build_footer(prep: &PrepBundle, findings: &[FindingV3]) -> String {
-    let (blocking, warning, suggestion) = severity_counts(findings);
-    format!(
-        "{blocking} blocking, {warning} warning(s), {suggestion} suggestion(s) across {} changed file(s); {} skipped.",
-        prep.changed_files.len(),
-        prep.skipped_files.len(),
-    )
+    counts_clause(prep, findings)
 }
 
 /// Accepted-mode summary (B2): model text, then the same

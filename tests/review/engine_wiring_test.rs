@@ -874,7 +874,7 @@ async fn l2_exhaustion_degraded_scrubbed() {
     assert!(degraded.len() <= 512, "l2 note bounded");
     let summary = &result.review.as_ref().expect("review present").summary;
     assert!(
-        summary.contains("Incomplete review: verifier gate incomplete:"),
+        summary.contains("**Incomplete review:** verifier gate incomplete:"),
         "l2 summary carries scrubbed note"
     );
 }
@@ -1178,11 +1178,15 @@ async fn t2_dropped_disjoint_and_histogram_accounts() {
     );
     let summary = &result.review.as_ref().expect("review present").summary;
     assert!(
-        summary.contains("- refuted: 1"),
+        summary.contains("**Dropped candidates:**"),
+        "t2 summary carries the inline dropped-candidates label"
+    );
+    assert!(
+        summary.contains("refuted 1"),
         "t2 summary counts refuted drop"
     );
     assert!(
-        summary.contains("- below_drop_band: 1"),
+        summary.contains("below_drop_band 1"),
         "t2 summary counts below-band drop"
     );
     assert_eq!(
@@ -1296,7 +1300,7 @@ async fn truncated_summary_line_golden() {
     );
     let summary = build_summary(&prep, &[], &[], None, false, 3, &coverage);
     assert!(
-        summary.contains("3 deduped cluster(s) truncated at the dedupe cap."),
+        summary.contains("3 deduped clusters truncated at the dedupe cap."),
         "truncated line rendered when count positive"
     );
     let summary_zero = build_summary(&prep, &[], &[], None, false, 0, &coverage);

@@ -380,11 +380,11 @@ fn inputs<'a>(cfg: &'a Config, budgets: LoopBudgets) -> EngineInputs<'a> {
 
 const FINDING_JSON: &str = r#"{"findings":[{"severity":"warning","category":"correctness","confidence":80,"title":"loud print","body":"println in library code","path":"src/main.rs","line":2,"line_end":2,"symbol":null,"evidence":[{"path":"src/main.rs","line_start":2,"line_end":2}],"repro":null,"remediation":null}]}"#;
 
-const TEMPLATE_COUNTS: &str = "0 blocking, 1 warning(s), 0 suggestion(s) across 1 changed file(s); 0 skipped.\n\nCoverage: examined 0 of 1 reviewable file(s) read (0 distinct path(s) read); 1 not examined.\nLane stops: core/correctness clean, core/security clean, core/performance clean.\nVerdict scope: partial (unexamined files remain).\n";
+const TEMPLATE_COUNTS: &str = "**0 blocking · 1 warning · 0 suggestions** across 1 changed file; 0 skipped.\n\n**Coverage:** 0 of 1 file examined (0 paths read), 1 not examined · **Lane stops:** none · **Verdict scope:** partial (unexamined files remain)\n\n**Dropped candidates:** none";
 /// Accepted-path footer line (no trailing newline; coverage
 /// provenance follows it in the accepted composition).
 const FOOTER_COUNTS: &str =
-    "0 blocking, 1 warning(s), 0 suggestion(s) across 1 changed file(s); 0 skipped.";
+    "**0 blocking · 1 warning · 0 suggestions** across 1 changed file; 0 skipped.";
 
 fn transport_error() -> CaduceusError {
     CaduceusError::LlmApi {
@@ -887,16 +887,14 @@ async fn synth_accepted_forged_provenance_ships_verbatim_above_daemon_footer() {
         footer_at > forged_at,
         "daemon footer follows the forged text: {summary}"
     );
-    let coverage_at = summary.find("Coverage: examined").expect("coverage");
+    let coverage_at = summary.find("**Coverage:**").expect("coverage");
     assert!(
         coverage_at > footer_at,
         "coverage provenance follows the footer: {summary}"
     );
     assert!(
-        summary
-            .trim_end()
-            .ends_with("Verdict scope: partial (unexamined files remain)."),
-        "coverage scope line is last: {summary}"
+        summary.trim_end().ends_with("**Dropped candidates:** none"),
+        "dropped-candidates line is last: {summary}"
     );
 }
 
@@ -922,7 +920,7 @@ async fn synth_zero_gated_f5_never_launches() {
             .as_ref()
             .expect("review")
             .summary
-            .contains("0 blocking, 0 warning(s), 0 suggestion(s)"),
+            .contains("**0 blocking · 0 warnings · 0 suggestions**"),
         "template publishes: {}",
         result.review.as_ref().expect("review").summary
     );
@@ -1262,10 +1260,8 @@ async fn l3_finder_spend_at_cap_keeps_gate_off_and_skips_synth() {
         "row publishes GateOff"
     );
     assert!(
-        review
-            .summary
-            .contains("Token ceiling reached (4000 reported tokens; cap 4000)."),
-        "ceiling line ships in footer: {}",
+        review.summary.contains("Token ceiling reached."),
+        "ceiling line ships concise in footer: {}",
         review.summary
     );
 }
@@ -1426,7 +1422,7 @@ async fn synth_accepted_carries_provisional_provenance_on_verifier_error() {
         "accepted text ships first: {summary}"
     );
     assert!(
-        summary.contains("Provisional: no verifier yet"),
+        summary.contains("**Provisional:** no verifier yet"),
         "provisional provenance rides the accepted summary: {summary}"
     );
     assert!(
@@ -1497,7 +1493,7 @@ async fn synth_accepted_carries_degraded_provenance_on_forced_final() {
     assert!(
         review
             .summary
-            .contains("Incomplete review: incomplete review: round budget exhausted"),
+            .contains("**Incomplete review:** round budget exhausted"),
         "degraded provenance rides the accepted summary: {}",
         review.summary
     );
@@ -1674,8 +1670,8 @@ async fn l5_finder_plus_verifier_crossing_skips_synth() {
     assert_eq!(result.meta.synth_model, None, "F6 stamps None");
     let summary = &result.review.as_ref().expect("review").summary;
     assert!(
-        summary.contains("Token ceiling reached (4000 reported tokens; cap 4000)."),
-        "ceiling line names the cumulative quantity: {summary}"
+        summary.contains("Token ceiling reached."),
+        "ceiling line ships concise: {summary}"
     );
 }
 
@@ -1751,10 +1747,8 @@ async fn review_token_ceiling_pre_gate_skips_verifier_below_tier_cap() {
         "row publishes GateOff"
     );
     assert!(
-        review
-            .summary
-            .contains("Token ceiling reached (1000 reported tokens; cap 1000)."),
-        "ceiling line names the review cap: {}",
+        review.summary.contains("Token ceiling reached."),
+        "ceiling line ships concise: {}",
         review.summary
     );
 }
@@ -1790,10 +1784,8 @@ async fn review_token_ceiling_crossed_mid_call_still_publishes() {
     assert_eq!(review.findings.len(), 1, "findings still publish");
     assert_eq!(review.findings[0].gate, Some(GateStratum::GateOff));
     assert!(
-        review
-            .summary
-            .contains("Token ceiling reached (5000 reported tokens; cap 1000)."),
-        "ceiling line names spend and review cap: {}",
+        review.summary.contains("Token ceiling reached."),
+        "ceiling line ships concise: {}",
         review.summary
     );
 }
@@ -1971,19 +1963,19 @@ async fn coverage_clean_when_tool_loop_reads_every_reviewable_file() {
         .expect("run publishes");
     let summary = &result.review.as_ref().expect("review").summary;
     assert!(
-        summary.contains("Coverage: examined 1 of 1 reviewable file(s)"),
+        summary.contains("**Coverage:** 1 of 1 file examined"),
         "examined count from tap-read paths: {summary}"
     );
     assert!(
-        summary.contains("0 not examined"),
-        "nothing unexamined remains: {summary}"
+        !summary.contains("not examined"),
+        "nothing unexamined remains (clause omitted at zero): {summary}"
     );
     assert!(
-        summary.contains("Verdict scope: clean over the examined set"),
+        summary.contains("**Verdict scope:** clean over the examined set"),
         "clean scope verdict: {summary}"
     );
     assert!(
-        !summary.contains("Verdict scope: partial"),
+        !summary.contains("**Verdict scope:** partial"),
         "clean run must not claim partial scope: {summary}"
     );
 }
@@ -2018,7 +2010,7 @@ async fn coverage_partial_when_lane_stops_on_rounds_with_forced_final() {
         .expect("run publishes");
     let summary = &result.review.as_ref().expect("review").summary;
     assert!(
-        summary.contains("Coverage: examined 1 of 1 reviewable file(s)"),
+        summary.contains("**Coverage:** 1 of 1 file examined"),
         "read path counts as examined: {summary}"
     );
     assert!(
@@ -2026,7 +2018,7 @@ async fn coverage_partial_when_lane_stops_on_rounds_with_forced_final() {
         "dominant stop reason named per lane: {summary}"
     );
     assert!(
-        summary.contains("Verdict scope: partial (lane budget stop)"),
+        summary.contains("**Verdict scope:** partial (lane budget stop)"),
         "budget-stopped lane cannot claim clean scope: {summary}"
     );
 }
@@ -2054,15 +2046,15 @@ async fn coverage_partial_names_token_ceiling_alongside_ceiling_line() {
         .expect("run publishes");
     let summary = &result.review.as_ref().expect("review").summary;
     assert!(
-        summary.contains("Verdict scope: partial (token ceiling)"),
+        summary.contains("**Verdict scope:** partial (token ceiling)"),
         "ceiling is the named partial reason: {summary}"
     );
     assert!(
-        summary.contains("Token ceiling reached (4000 reported tokens; cap 4000)."),
-        "ceiling line unchanged alongside coverage: {summary}"
+        summary.contains("Token ceiling reached."),
+        "ceiling line ships concise alongside coverage: {summary}"
     );
     assert!(
-        !summary.contains("Verdict scope: clean"),
+        !summary.contains("**Verdict scope:** clean"),
         "ceiling-bound run must not claim clean scope: {summary}"
     );
 }
@@ -2305,11 +2297,11 @@ fn coverage_report_sampled_priority_unexamined_is_named_partial() {
     assert_eq!(report.partial_reason, Some("sampled files unexamined"));
     let summary = build_summary(&prep, &[], &[], None, false, 0, &report);
     assert!(
-        summary.contains("Sampled (priority order): 1 of 3 priority file(s) unexamined."),
+        summary.contains("**Sampled (priority order):** 1 of 3 priority files unexamined"),
         "{summary}"
     );
     assert!(
-        summary.contains("Verdict scope: partial (sampled files unexamined)."),
+        summary.contains("**Verdict scope:** partial (sampled files unexamined)"),
         "{summary}"
     );
     assert!(

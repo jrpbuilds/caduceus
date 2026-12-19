@@ -576,7 +576,9 @@ async fn off_lane_drop_counted_and_sibling_publishes() {
         "off-lane drop counted once in capture"
     );
     assert!(
-        review.summary.contains("- off_lane_category: 1"),
+        review
+            .summary
+            .contains("**Dropped candidates:** off_lane_category 1"),
         "off-lane drop counted in summary histogram"
     );
 }
@@ -1021,7 +1023,7 @@ async fn expired_deadline_at_entry_publishes_honest_partial() {
         "no lane ran: nothing published but the partial"
     );
     assert!(
-        review.summary.starts_with("Incomplete review:"),
+        review.summary.starts_with("**Incomplete review:**"),
         "the partial never reads clean"
     );
     assert_eq!(
@@ -2061,7 +2063,7 @@ async fn zero_ok_lanes_publish_honest_partial() {
         "every lane failed: nothing published but the partial"
     );
     assert!(
-        review.summary.starts_with("Incomplete review:"),
+        review.summary.starts_with("**Incomplete review:**"),
         "the partial never reads clean"
     );
     let degraded = result
@@ -2389,7 +2391,7 @@ async fn p11_all_failed_static_empty_publishes_partial() {
         "all lanes failed, static empty: nothing published but the partial"
     );
     assert!(
-        review.summary.starts_with("Incomplete review:"),
+        review.summary.starts_with("**Incomplete review:**"),
         "the partial never reads clean"
     );
     let degraded = result
@@ -2747,13 +2749,13 @@ async fn mixed_run_golden_first_ok_model_and_usage() {
     assert!(
         review
             .summary
-            .starts_with("Incomplete review: lane core/security failed (infrastructure)"),
+            .starts_with("**Incomplete review:** lane core/security failed (infrastructure)"),
         "summary prefix is single (build_summary owns it)"
     );
     assert!(
         !review
             .summary
-            .contains("Incomplete review: Incomplete review:"),
+            .contains("**Incomplete review:** **Incomplete review:**"),
         "no doubled prefix in the rendered summary"
     );
     assert!(
@@ -2813,11 +2815,8 @@ async fn all_ceiling_lanes_publish_legacy_join() {
         result.meta.lane_failures.is_empty(),
         "ceiling lanes are Ok, never wire failures"
     );
-    let note = "incomplete review: token budget exhausted (120 tokens); \
-                findings emitted in a final pass";
-    let pool_note = "incomplete review: shared review token pool drained \
-                     (300 of 300 pool tokens spent); \
-                     findings emitted in a final pass";
+    let note = "token budget exhausted; findings emitted in a final pass";
+    let pool_note = "shared review token pool drained; findings emitted in a final pass";
     let expected = format!("{note}; {note}; {pool_note}");
     assert_eq!(
         result.meta.degraded_reason.as_deref(),
@@ -2869,7 +2868,7 @@ async fn mixed_ceiling_note_rides_aggregate_tail() {
         Some(
             "lane core/correctness failed (infrastructure); \
              findings from 2 of 3 lanes.; \
-             incomplete review: token budget exhausted (120 tokens); \
+             token budget exhausted; \
              findings emitted in a final pass"
         ),
         "ceiling note rides the aggregate tail byte-exact"

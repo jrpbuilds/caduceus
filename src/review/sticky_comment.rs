@@ -385,6 +385,30 @@ fn severity_emoji(severity: Severity) -> &'static str {
     }
 }
 
+/// Title truncation budgets (chars): the table cell crushes
+/// first, the expander summary wraps first. Truncation is at a
+/// word boundary with `…` appended; the full title always
+/// survives in the expander body, so nothing is lost.
+const TABLE_TITLE_MAX_CHARS: usize = 80;
+const SUMMARY_TITLE_MAX_CHARS: usize = 90;
+
+/// Truncate `title` to at most `max_chars` chars at a word
+/// boundary, appending `…` when cut. Operates on the raw title
+/// (callers escape/neutralise after) and is char-boundary safe;
+/// a single word longer than the budget is hard-cut.
+fn truncate_title(title: &str, max_chars: usize) -> String {
+    if title.chars().count() <= max_chars {
+        return title.to_string();
+    }
+    let limit = max_chars.saturating_sub(1);
+    let kept: String = title.chars().take(limit).collect();
+    let cut = match kept.rfind(|c: char| c.is_whitespace()) {
+        Some(idx) if idx > 0 => kept[..idx].trim_end(),
+        _ => kept.trim_end(),
+    };
+    format!("{cut}…")
+}
+
 /// Wall-clock span for the footer provenance line (`4m 12s`);
 /// `None` when either stamp is absent or the span is negative.
 fn format_duration(meta: &RunMetaV3) -> Option<String> {
@@ -486,7 +510,7 @@ fn neutralised(text: &str) -> String {
 /// bold `Incomplete review:` lead never doubles up — correct
 /// with legacy-prefixed notes and with bare notes alike (the
 /// engine follow-up drops the prefix at source).
-fn bare_degraded_note(note: &str) -> &str {
+pub(crate) fn bare_degraded_note(note: &str) -> &str {
     const PREFIX: &str = "incomplete review:";
     let trimmed = note.trim_start();
     match trimmed.get(..PREFIX.len()) {
@@ -550,6 +574,16 @@ fn finding_blob_url(finding: &FindingV3, repo: &str, sha: &str) -> Option<String
     ))
 }
 
+/// Line-range suffix shared by the location displays
+/// (`:12`, `:12-15`, or empty).
+fn location_line_suffix(finding: &FindingV3) -> String {
+    match (finding.line, finding.line_end) {
+        (Some(line), Some(end)) if end > line => format!(":{line}-{end}"),
+        (Some(line), _) => format!(":{line}"),
+        (None, _) => String::new(),
+    }
+}
+
 fn finding_location(finding: &FindingV3) -> String {
     // Display shares the redacted path with the blob URL
     // (`finding_blob_url`), so link text and target cannot diverge
@@ -558,14 +592,66 @@ fn finding_location(finding: &FindingV3) -> String {
         .path
         .as_deref()
         .map(crate::review::engine::static_analysis::redact_all_credential_patterns);
-    match (&path, finding.line) {
-        (Some(path), Some(line)) => match finding.line_end {
-            Some(end) if end > line => format!("{path}:{line}-{end}"),
-            _ => format!("{path}:{line}"),
-        },
-        (Some(path), None) => path.clone(),
-        (None, _) => "—".to_string(),
+    match &path {
+        Some(path) => format!("{path}{}", location_line_suffix(finding)),
+        None => "—".to_string(),
     }
+}
+
+/// Table-cell location display: basename + line range only. The
+/// full path sets the cell's min-content width and crushes the
+/// Issue column under email fixed layout; it stays in the
+/// expander (and the href) where width is plentiful.
+fn finding_location_table(finding: &FindingV3) -> String {
+    let path = finding
+        .path
+        .as_deref()
+        .map(crate::review::engine::static_analysis::redact_all_credential_patterns);
+    match &path {
+        Some(path) => {
+            let base = path
+                .rsplit('/')
+                .next()
+                .filter(|b| !b.is_empty())
+                .unwrap_or(path.as_str());
+            format!("{base}{}", location_line_suffix(finding))
+        }
+        None => "—".to_string(),
+    }
+}
+
+/// Soft-break opportunities for over-long tokens in table cells:
+/// insert U+200B after `_`/`/` inside whitespace-delimited
+/// tokens longer than 20 chars, so squeezed columns can break
+/// snake_case identifiers and paths instead of overflowing.
+/// ZWSP is invisible plain text (sanitizer-safe, unlike `<wbr>`);
+/// short tokens render byte-identical.
+fn break_long_tokens(cell: &str) -> String {
+    fn push_token(out: &mut String, token: &str) {
+        if token.chars().count() > 20 {
+            for ch in token.chars() {
+                out.push(ch);
+                if ch == '_' || ch == '/' {
+                    out.push('\u{200b}');
+                }
+            }
+        } else {
+            out.push_str(token);
+        }
+    }
+    let mut out = String::with_capacity(cell.len());
+    let mut token = String::new();
+    for ch in cell.chars() {
+        if ch.is_whitespace() {
+            push_token(&mut out, &token);
+            token.clear();
+            out.push(ch);
+        } else {
+            token.push(ch);
+        }
+    }
+    push_token(&mut out, &token);
+    out
 }
 
 fn repro_kind_label(kind: crate::review::ReproKind) -> &'static str {
@@ -581,7 +667,7 @@ fn repro_kind_label(kind: crate::review::ReproKind) -> &'static str {
 /// other rows — an interleaved `<details>` block would
 /// terminate the GFM table after row 1, spec M11).
 fn render_finding_row_v3(finding: &FindingV3, link: Option<(&str, &str)>) -> String {
-    let location = escape_table_cell(&finding_location(finding));
+    let location = break_long_tokens(&escape_table_cell(&finding_location_table(finding)));
     let location_cell = match link.and_then(|(repo, sha)| finding_blob_url(finding, repo, sha)) {
         Some(url) => format!(
             "[{}]({url})",
@@ -600,7 +686,10 @@ fn render_finding_row_v3(finding: &FindingV3, link: Option<(&str, &str)>) -> Str
         severity_emoji(finding.severity),
         severity_label(finding.severity),
         location_cell,
-        escape_table_cell(&finding.title),
+        break_long_tokens(&escape_table_cell(&truncate_title(
+            &finding.title,
+            TABLE_TITLE_MAX_CHARS,
+        ))),
     )
 }
 
@@ -613,16 +702,26 @@ fn render_finding_details_v3(finding: &FindingV3, link: Option<(&str, &str)>) ->
         Some(url) => format!("<a href=\"{url}\">{location}</a>"),
         None => location,
     };
+    // Title-first summary (emoji lives in the table only): the
+    // truncated title leads bold, meta demotes to a `<br>` second
+    // line that fits one visual line even at worst-case paths.
+    // The full title repeats at the body top, so truncation in
+    // the header (and the table cell) loses nothing.
     let mut block = format!(
-        "<details><summary>{} <strong>{}</strong> · {} · {} · {} · confidence {}</summary>\n\n",
-        severity_emoji(finding.severity),
+        "<details><summary><strong>{}</strong><br><strong>{}</strong> · {} · {} · confidence {}</summary>\n\n",
+        escape_table_cell(&neutralise_model_text(&truncate_title(
+            &finding.title,
+            SUMMARY_TITLE_MAX_CHARS
+        ))),
         severity_label(finding.severity),
-        escape_table_cell(&neutralise_model_text(&finding.title)),
         location_html,
         category_wire_name(finding.category),
         finding.confidence,
     );
-    block.push_str("**Finding**\n\n");
+    block.push_str(&format!(
+        "**Finding — {}**\n\n",
+        escape_table_cell(&neutralise_model_text(&finding.title))
+    ));
     block.push_str(&neutralised(&finding.body));
     block.push_str("\n\n");
     if !finding.evidence.is_empty() {
