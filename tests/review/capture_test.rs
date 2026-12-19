@@ -9,9 +9,10 @@
 use caduceus::llm::capabilities::is_snapshot_excluded_name;
 use caduceus::llm::types::ReasoningEffort;
 use caduceus::review::engine::capture::{
-    assemble_capture, assemble_partial_capture, persist_capture, CaptureAssembly,
-    CaptureLaneLoopStats, CaptureLaneSkip, CaptureLaneUsage, CapturePersist,
-    PartialCaptureAssembly, CAPTURE_DIR_NAME, CAPTURE_SCHEMA_FILE_NAME, CAPTURE_SCHEMA_VERSION,
+    assemble_capture, assemble_partial_capture, examined_priority_count, persist_capture,
+    CaptureAssembly, CaptureLaneLoopStats, CaptureLaneSkip, CaptureLaneUsage, CapturePersist,
+    CapturePrepFacts, PartialCaptureAssembly, CAPTURE_DIR_NAME, CAPTURE_SCHEMA_FILE_NAME,
+    CAPTURE_SCHEMA_VERSION,
 };
 use caduceus::review::engine::dedupe::{dedupe_findings, Cluster, TruncatedClusters};
 use caduceus::review::engine::finder::{CandidateCapture, CapturedDrop, FinderOutcome};
@@ -230,6 +231,7 @@ fn assembly<'a>(
         ceiling_pre_gate: false,
         review_usd_ceiling_micro: 0,
         pooled_judged_micro_usd: 0,
+        prep_facts: CapturePrepFacts::default(),
     }
 }
 
@@ -1344,7 +1346,7 @@ fn span_read_wire_byte_shape_and_schema_version_4() {
         r#"{"failed":"secret_denied"}"#,
         r#"{"failed":"invalid_range"}"#,
         r#"{"failed":"blob_error"}"#,
-        r#""capture_schema_version":10"#,
+        r#""capture_schema_version":11"#,
     ] {
         assert!(bytes.contains(needle), "wire shape carries {needle}");
     }
@@ -1527,7 +1529,7 @@ fn v3_record_in_dir_self_heals_under_v4_writer() {
 /// string field, so no args/pattern/pair-key/result text can
 /// ride the stats surface.
 #[test]
-fn v10_loop_stats_serialise_counts_only_keys() {
+fn v11_loop_stats_serialise_counts_only_keys() {
     let row = CaptureLaneLoopStats::from_tap(
         "core/correctness",
         &caduceus::review::engine::finder::FinderLoopStats {
@@ -1545,6 +1547,7 @@ fn v10_loop_stats_serialise_counts_only_keys() {
             "break_reason",
             "diet_excuses_taken",
             "evidence_keys_distinct",
+            "examined_priority_count",
             "executed_calls",
             "final_pass_completion_tokens",
             "final_pass_ran",
@@ -2035,6 +2038,7 @@ fn o6_ok_capture_carries_lane_strata_and_echo_verbatim() {
         ceiling_pre_gate: false,
         review_usd_ceiling_micro: 0,
         pooled_judged_micro_usd: 0,
+        prep_facts: CapturePrepFacts::default(),
     });
     let concat: Vec<Option<TokenUsage>> = record
         .finder_lane_usage_responses
@@ -2083,7 +2087,7 @@ fn o6_ok_capture_carries_lane_strata_and_echo_verbatim() {
     let bytes = serde_json::to_vec(&record).expect("serialise record");
     let text = String::from_utf8(bytes).expect("utf8 record");
     assert!(
-        text.contains("\"capture_schema_version\":10"),
+        text.contains("\"capture_schema_version\":11"),
         "serialised schema integer is the current bump"
     );
     assert!(
@@ -2146,6 +2150,7 @@ fn o6_partial_capture_inventory() {
         bucket_token_wall: 0,
         review_usd_ceiling_micro: 0,
         pooled_judged_micro_usd: 0,
+        prep_facts: CapturePrepFacts::default(),
     });
     assert!(record.degraded, "partial record never reads completed");
     assert!(!record.gate_ran, "partial record carries no gate run");
@@ -2213,6 +2218,7 @@ fn o6_no_publish_rendering_never_shows_record_content() {
         bucket_token_wall: 0,
         review_usd_ceiling_micro: 0,
         pooled_judged_micro_usd: 0,
+        prep_facts: CapturePrepFacts::default(),
     });
     let err = caduceus::CaduceusError::NoPublish {
         capture: Some(Box::new(record)),
@@ -2259,6 +2265,7 @@ fn o6_lane_failure_message_scrubs_configured_secret() {
         bucket_token_wall: 0,
         review_usd_ceiling_micro: 0,
         pooled_judged_micro_usd: 0,
+        prep_facts: CapturePrepFacts::default(),
     });
     assert_eq!(record.lane_failures.len(), 1, "echo row survives scrub");
     assert!(
@@ -2293,6 +2300,7 @@ fn o6_partial_persists_and_future_dir_refuses() {
         bucket_token_wall: 0,
         review_usd_ceiling_micro: 0,
         pooled_judged_micro_usd: 0,
+        prep_facts: CapturePrepFacts::default(),
     });
     let outcome = persist_capture(&state, &record, "claim-h1");
     let path = match outcome {
@@ -2302,7 +2310,7 @@ fn o6_partial_persists_and_future_dir_refuses() {
     let bytes = std::fs::read(&path).expect("read partial record");
     let text = String::from_utf8(bytes).expect("utf8 partial record");
     assert!(
-        text.contains("\"capture_schema_version\":10"),
+        text.contains("\"capture_schema_version\":11"),
         "persisted partial carries the bumped schema integer"
     );
 
@@ -2396,10 +2404,11 @@ fn pooled_finder_attribution_from_lane_rows() {
         ceiling_pre_gate: true,
         review_usd_ceiling_micro: 750_000,
         pooled_judged_micro_usd: 301_200,
+        prep_facts: CapturePrepFacts::default(),
     });
     assert_eq!(
-        record.capture_schema_version, 10,
-        "v10 stamps the pooled-attribution, synth-outcome, USD echo, pool-nudge and pool-break shape"
+        record.capture_schema_version, 11,
+        "v11 stamps the pooled-attribution, synth-outcome, USD echo, pool-nudge, pool-break and prep-facts shape"
     );
     assert_eq!(
         record.pooled_finder_tokens, 90,
@@ -2497,6 +2506,7 @@ fn pooled_finder_attribution_partial_rows() {
         bucket_token_wall: 5_300_000,
         review_usd_ceiling_micro: 0,
         pooled_judged_micro_usd: 0,
+        prep_facts: CapturePrepFacts::default(),
     });
     assert_eq!(record.pooled_finder_tokens, 42);
     assert_eq!(record.dominant_finder_lane.as_deref(), Some("security"));
@@ -2540,6 +2550,7 @@ fn pooled_finder_attribution_partial_rows() {
         bucket_token_wall: 0,
         review_usd_ceiling_micro: 0,
         pooled_judged_micro_usd: 0,
+        prep_facts: CapturePrepFacts::default(),
     });
     assert_eq!(empty.pooled_finder_tokens, 0);
     assert_eq!(empty.dominant_finder_lane, None);
@@ -2579,6 +2590,7 @@ fn dominant_lane_tie_breaks_first_and_zero_is_none() {
             bucket_token_wall: 0,
             review_usd_ceiling_micro: 0,
             pooled_judged_micro_usd: 0,
+            prep_facts: CapturePrepFacts::default(),
         })
     };
 
@@ -2654,6 +2666,7 @@ fn pooled_attribution_pairs_by_lane_id_not_position() {
         bucket_token_wall: 0,
         review_usd_ceiling_micro: 0,
         pooled_judged_micro_usd: 0,
+        prep_facts: CapturePrepFacts::default(),
     });
     assert_eq!(record.pooled_finder_tokens, 65);
     assert_eq!(record.dominant_finder_lane.as_deref(), Some("security"));
@@ -2697,4 +2710,125 @@ fn token_usage_old_shape_deserialises_with_absent_legs() {
     assert_eq!(empty.prompt_tokens, None);
     assert_eq!(empty.input_uncached, None);
     assert!(!empty.legs_complete);
+}
+
+#[test]
+fn prep_facts_map_onto_record_fields() {
+    // L2-S5 (CAD-111): assembly threads prep facts onto the
+    // v11 record fields verbatim.
+    let rep = finding(
+        "f_s5",
+        Severity::Warning,
+        Category::Correctness,
+        50,
+        "s5 row",
+        Some("src/a.rs"),
+        Some(1),
+        "core",
+    );
+    let cluster = Cluster {
+        representative: rep,
+        members: Vec::new(),
+        static_tier: None,
+    };
+    let verified = error_verified(GateErrorClass::DecodeFailed, 1, 1);
+    let decision = decision_for(
+        PreGate::Verifiable,
+        Severity::Warning,
+        50,
+        Some(VerifierHalf::Error(GateErrorClass::DecodeFailed)),
+        true,
+        1,
+        Category::Correctness,
+    );
+    let meta = meta();
+    let finder = finder_outcome(Vec::new(), Vec::new());
+    let truncated = no_truncation();
+    let mut input = assembly(
+        &meta,
+        &finder,
+        std::slice::from_ref(&cluster),
+        std::slice::from_ref(&verified),
+        std::slice::from_ref(&decision),
+        &truncated,
+    );
+    input.prep_facts = CapturePrepFacts {
+        changed_files: 187,
+        reviewable_files: 172,
+        total_churn: 4811,
+        priority_set_size: 154,
+        sampled: true,
+    };
+    let record = assemble_capture(input);
+    assert_eq!(record.changed_files, 187, "raw changed count echoes");
+    assert_eq!(record.reviewable_files, 172, "reviewable count echoes");
+    assert_eq!(record.total_churn, 4811, "churn echoes");
+    assert_eq!(record.priority_set_size, 154, "priority-set size echoes");
+    assert!(record.sampled, "sampled flag echoes");
+    assert_eq!(
+        record.capture_schema_version, 11,
+        "v11 is the prep-facts schema"
+    );
+}
+
+#[test]
+fn partial_capture_prep_facts_default_to_zero() {
+    // L2-S5: the partial path carries no prep facts by
+    // construction; the record fields read as zero/false.
+    let truncated = no_truncation();
+    let record = assemble_partial_capture(PartialCaptureAssembly {
+        run_id: ulid::Ulid::generate().to_string(),
+        started_at: None,
+        finished_at: None,
+        lane_usage: &[],
+        lane_skips: &[],
+        lane_failures: &[],
+        finder_drops: &[],
+        lane_loop_stats: &[],
+        truncated: &truncated,
+        suspect_decode_failures: 0,
+        secret: None,
+        review_token_ceiling: 0,
+        bucket_token_wall: 0,
+        review_usd_ceiling_micro: 0,
+        pooled_judged_micro_usd: 0,
+        prep_facts: CapturePrepFacts::default(),
+    });
+    assert_eq!(record.changed_files, 0);
+    assert_eq!(record.reviewable_files, 0);
+    assert_eq!(record.total_churn, 0);
+    assert_eq!(record.priority_set_size, 0);
+    assert!(!record.sampled);
+}
+
+#[test]
+fn examined_priority_count_counts_priority_intersection() {
+    // L2-S5: per-lane examined-priority counting over the
+    // tap's distinct read set.
+    let priority: std::collections::HashSet<&str> =
+        ["src/a.rs", "src/b.rs", "src/c.rs"].into_iter().collect();
+    let read = vec![
+        "src/b.rs".to_string(),
+        "src/z.rs".to_string(),
+        "src/a.rs".to_string(),
+    ];
+    assert_eq!(examined_priority_count(&read, &priority), 2);
+    assert_eq!(examined_priority_count(&[], &priority), 0);
+    assert_eq!(
+        examined_priority_count(&read, &std::collections::HashSet::new()),
+        0
+    );
+}
+
+#[test]
+fn from_tap_leaves_examined_priority_count_zero() {
+    // L2-S5: taps carry no priority order, so the mapped
+    // row starts at zero and the engine reap fills it.
+    let stats = caduceus::review::engine::finder::FinderLoopStats {
+        paths_read: vec!["src/a.rs".to_string()],
+        paths_read_distinct: 1,
+        ..Default::default()
+    };
+    let row = CaptureLaneLoopStats::from_tap("core", &stats);
+    assert_eq!(row.examined_priority_count, 0);
 }

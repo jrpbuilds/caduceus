@@ -194,6 +194,7 @@ fn loop_stats() -> CaptureLaneLoopStats {
         final_pass_completion_tokens: None,
         // countable(usage()) == total_tokens == 15.
         finder_tokens: 15,
+        examined_priority_count: 0,
     }
 }
 
@@ -243,6 +244,11 @@ fn capture() -> CaptureRecord {
         ceiling_pre_gate: false,
         review_usd_ceiling_micro: 0,
         pooled_judged_micro_usd: 0,
+        changed_files: 0,
+        reviewable_files: 0,
+        total_churn: 0,
+        priority_set_size: 0,
+        sampled: false,
     }
 }
 

@@ -479,6 +479,18 @@ pub async fn run_engine<C: ChatClient>(
     // lanes plus each launched lane's dominant stop label.
     let mut examined_paths: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut lane_stops: Vec<(String, &'static str)> = Vec::new();
+    // L2-S5: the priority set (same cap the coverage report
+    // judges against below) for per-lane examined-priority
+    // counts on the capture rows.
+    let priority_paths: std::collections::HashSet<&str> = prep
+        .changed_files
+        .iter()
+        .take(synth::priority_set_size(
+            prep.changed_files.len(),
+            inputs.budgets.max_calls,
+        ))
+        .map(|file| file.path.as_str())
+        .collect();
     for outcome in lane_outcomes {
         let lane = outcome.lane;
         match outcome.result {
@@ -491,6 +503,10 @@ pub async fn run_engine<C: ChatClient>(
                 });
                 if let Some(stats) = &outcome.loop_stats {
                     lane_loop_stats.push(capture::CaptureLaneLoopStats::from_tap(lane.id, stats));
+                    if let Some(row) = lane_loop_stats.last_mut() {
+                        row.examined_priority_count =
+                            capture::examined_priority_count(&stats.paths_read, &priority_paths);
+                    }
                     examined_paths.extend(stats.paths_read.iter().cloned());
                     lane_stops.push((lane.id.to_string(), stats.break_reason.as_str()));
                 }
@@ -1143,6 +1159,13 @@ pub async fn run_engine<C: ChatClient>(
             .micro_usd
             .saturating_add(verifier_usd.micro_usd)
             .saturating_add(synth_usd.micro_usd),
+        prep_facts: capture::CapturePrepFacts {
+            changed_files: (prep.changed_files.len() + prep.skipped_files.len()) as u32,
+            reviewable_files: prep.changed_files.len() as u32,
+            total_churn: prep.reviewable_churn() as u32,
+            priority_set_size: coverage.priority_set as u32,
+            sampled: coverage.sampled,
+        },
     });
 
     validate_review_result_v3(&result).map_err(|e| {
