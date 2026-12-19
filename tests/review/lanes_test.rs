@@ -250,6 +250,7 @@ fn usage_response(body: &str, total: u64) -> ChatResponse {
             upstream_micro_usd: None,
             is_byok: None,
             legs_complete: false,
+            ..Default::default()
         }),
         model: "fake-model".to_string(),
         finish_reason: Some("stop".to_string()),
@@ -289,6 +290,7 @@ fn tool_call_response(
             upstream_micro_usd: None,
             is_byok: None,
             legs_complete: false,
+            ..Default::default()
         }),
         model: "fake-model".to_string(),
         finish_reason: Some("tool_calls".to_string()),
@@ -313,6 +315,7 @@ fn usage_response_modelled(body: &str, model: &str, prompt: u64, completion: u64
             upstream_micro_usd: None,
             is_byok: None,
             legs_complete: false,
+            ..Default::default()
         }),
         model: model.to_string(),
         finish_reason: Some("stop".to_string()),
@@ -347,6 +350,7 @@ fn tool_response_with_usage(
             upstream_micro_usd: None,
             is_byok: None,
             legs_complete: false,
+            ..Default::default()
         }),
         model: "ceiling-model".to_string(),
         finish_reason: Some("tool_calls".to_string()),
@@ -3402,6 +3406,7 @@ fn p18_usage_response(body: &str, model: &str, prompt_tokens: u64) -> ChatRespon
             upstream_micro_usd: None,
             is_byok: None,
             legs_complete: false,
+            ..Default::default()
         }),
         model: model.to_string(),
         finish_reason: Some("stop".to_string()),

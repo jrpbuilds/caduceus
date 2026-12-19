@@ -92,6 +92,7 @@ fn usage(prompt: u64) -> Option<TokenUsage> {
         upstream_micro_usd: None,
         is_byok: None,
         legs_complete: false,
+        ..Default::default()
     })
 }
 
@@ -236,6 +237,11 @@ fn assembly<'a>(
         prep_facts: CapturePrepFacts::default(),
         leg_weight_stage: String::new(),
         leg_weight_stamp: caduceus::review::engine::capture::LegWeightStamp::default(),
+        synth_usage_responses: Vec::new(),
+        budget_preset: String::new(),
+        pull_request: 0,
+        head_sha: String::new(),
+        merge_base_sha: String::new(),
     }
 }
 
@@ -1350,7 +1356,7 @@ fn span_read_wire_byte_shape_and_schema_version_4() {
         r#"{"failed":"secret_denied"}"#,
         r#"{"failed":"invalid_range"}"#,
         r#"{"failed":"blob_error"}"#,
-        r#""capture_schema_version":12"#,
+        r#""capture_schema_version":13"#,
     ] {
         assert!(bytes.contains(needle), "wire shape carries {needle}");
     }
@@ -1549,6 +1555,7 @@ fn v12_loop_stats_serialise_counts_only_keys() {
         keys,
         vec![
             "break_reason",
+            "cache_read_tokens",
             "diet_excuses_taken",
             "evidence_keys_distinct",
             "examined_priority_count",
@@ -1558,6 +1565,7 @@ fn v12_loop_stats_serialise_counts_only_keys() {
             "finder_tokens",
             "first_repeat_round",
             "first_strike_round",
+            "input_leg_tokens",
             "lane",
             "max_pair_occurrences",
             "paths_read_distinct",
@@ -2045,6 +2053,11 @@ fn o6_ok_capture_carries_lane_strata_and_echo_verbatim() {
         prep_facts: CapturePrepFacts::default(),
         leg_weight_stage: String::new(),
         leg_weight_stamp: caduceus::review::engine::capture::LegWeightStamp::default(),
+        synth_usage_responses: Vec::new(),
+        budget_preset: String::new(),
+        pull_request: 0,
+        head_sha: String::new(),
+        merge_base_sha: String::new(),
     });
     let concat: Vec<Option<TokenUsage>> = record
         .finder_lane_usage_responses
@@ -2093,7 +2106,7 @@ fn o6_ok_capture_carries_lane_strata_and_echo_verbatim() {
     let bytes = serde_json::to_vec(&record).expect("serialise record");
     let text = String::from_utf8(bytes).expect("utf8 record");
     assert!(
-        text.contains("\"capture_schema_version\":12"),
+        text.contains("\"capture_schema_version\":13"),
         "serialised schema integer is the current bump"
     );
     assert!(
@@ -2320,7 +2333,7 @@ fn o6_partial_persists_and_future_dir_refuses() {
     let bytes = std::fs::read(&path).expect("read partial record");
     let text = String::from_utf8(bytes).expect("utf8 partial record");
     assert!(
-        text.contains("\"capture_schema_version\":12"),
+        text.contains("\"capture_schema_version\":13"),
         "persisted partial carries the bumped schema integer"
     );
 
@@ -2371,6 +2384,7 @@ fn pooled_finder_attribution_from_lane_rows() {
                     upstream_micro_usd: None,
                     is_byok: None,
                     legs_complete: false,
+                    ..Default::default()
                 }),
                 None,
             ],
@@ -2417,10 +2431,15 @@ fn pooled_finder_attribution_from_lane_rows() {
         prep_facts: CapturePrepFacts::default(),
         leg_weight_stage: String::new(),
         leg_weight_stamp: caduceus::review::engine::capture::LegWeightStamp::default(),
+        synth_usage_responses: Vec::new(),
+        budget_preset: String::new(),
+        pull_request: 0,
+        head_sha: String::new(),
+        merge_base_sha: String::new(),
     });
     assert_eq!(
-        record.capture_schema_version, 12,
-        "v12 stamps the pooled-attribution, synth-outcome, USD echo, pool-nudge, pool-break, leg-weight-stamp and prep-facts shape"
+        record.capture_schema_version, 13,
+        "v13 stamps the pooled-attribution, synth-outcome, USD echo, pool-nudge, pool-break, leg-weight-stamp, prep-facts and T5 telemetry shape"
     );
     assert_eq!(
         record.pooled_finder_tokens, 90,
@@ -2782,8 +2801,8 @@ fn prep_facts_map_onto_record_fields() {
     assert_eq!(record.priority_set_size, 154, "priority-set size echoes");
     assert!(record.sampled, "sampled flag echoes");
     assert_eq!(
-        record.capture_schema_version, 12,
-        "v12 carries the prep facts alongside the leg-weight stamp"
+        record.capture_schema_version, 13,
+        "v13 carries the prep facts alongside the leg-weight stamp and T5 echoes"
     );
 }
 
@@ -2934,7 +2953,7 @@ fn leg_weight_stamp_echoes_into_record() {
         record.leg_weight_stamp.verifier_cache_write_milli,
         Some(1250)
     );
-    assert_eq!(record.capture_schema_version, 12);
+    assert_eq!(record.capture_schema_version, 13);
 }
 
 #[test]
@@ -2966,4 +2985,143 @@ fn leg_weight_stamp_derives_milli_from_rate_cards() {
         stamp.finder_cache_read_milli, None,
         "declared-free card stamps no ratio"
     );
+}
+
+/// T5 echoes (#737, schema v12): the synth usage list, budget
+/// preset, denormalised PR/head/merge-base trio, and prep diff
+/// size record verbatim, and the per-lane cache-leg aggregates
+/// tile from the lane usage rows (the lane hit-rate inputs).
+/// Visibility only — assembly enforces nothing here.
+#[test]
+fn t5_echoes_and_lane_cache_aggregates() {
+    let meta = meta();
+    let finder = finder_outcome(Vec::new(), Vec::new());
+    let lane_usage = vec![CaptureLaneUsage {
+        lane: "correctness".to_string(),
+        model_used: "finder-model".to_string(),
+        usage_responses: vec![Some(TokenUsage {
+            prompt_tokens: Some(1000),
+            completion_tokens: Some(50),
+            total_tokens: Some(1050),
+            input_uncached: Some(800),
+            cache_read: Some(200),
+            cache_write: Some(0),
+            output_visible: Some(40),
+            reasoning: Some(10),
+            tool_calls: 3,
+            legs_complete: true,
+            ..Default::default()
+        })],
+    }];
+    let lane_loop_stats: Vec<CaptureLaneLoopStats> = vec![CaptureLaneLoopStats::from_tap(
+        "correctness",
+        &caduceus::review::engine::finder::FinderLoopStats::default(),
+    )];
+    let truncated = no_truncation();
+    let mut a = assembly(&meta, &finder, &[], &[], &[], &truncated);
+    a.lane_usage = &lane_usage;
+    a.lane_loop_stats = &lane_loop_stats;
+    a.synth_attempts = 1;
+    a.synth_usage_responses = vec![usage(5)];
+    a.budget_preset = "frugal".to_string();
+    a.pull_request = 42;
+    a.head_sha = "headsha".to_string();
+    a.merge_base_sha = "base".to_string();
+    let record = assemble_capture(a);
+    assert_eq!(
+        record.capture_schema_version, CAPTURE_SCHEMA_VERSION,
+        "v13 stamps the T5 telemetry shape"
+    );
+    assert_eq!(record.synth_usage_responses, vec![usage(5)]);
+    assert_eq!(record.budget_preset, "frugal");
+    assert_eq!(record.pull_request, 42);
+    assert_eq!(record.head_sha, "headsha");
+    assert_eq!(record.merge_base_sha, "base");
+    let row = &record.finder_lane_loop_stats[0];
+    assert_eq!(row.cache_read_tokens, 200, "lane cache-read sum");
+    assert_eq!(
+        row.input_leg_tokens, 1000,
+        "lane input-leg sum (800 uncached + 200 read + 0 write)"
+    );
+}
+
+/// Back-compat pin (#737): a v12-shaped payload — current
+/// serialisation minus every v13 key — still deserialises,
+/// with the T5 fields at their defaults. This is the exact
+/// pre-v13 wire shape (deny_unknown_fields tolerates the
+/// missing keys only because each new field is defaulted);
+/// the v12 prep-facts keys stay in the payload untouched.
+#[test]
+fn v12_payload_reads_with_t5_defaults() {
+    let meta = meta();
+    let finder = finder_outcome(Vec::new(), Vec::new());
+    let truncated = no_truncation();
+    let mut a = assembly(&meta, &finder, &[], &[], &[], &truncated);
+    a.synth_usage_responses = vec![usage(5)];
+    a.budget_preset = "expert".to_string();
+    a.pull_request = 9;
+    a.head_sha = "h".to_string();
+    a.merge_base_sha = "b".to_string();
+    let record = assemble_capture(a);
+    let mut value = serde_json::to_value(&record).expect("serialise record");
+    let obj = value.as_object_mut().expect("record object");
+    obj.insert("capture_schema_version".to_string(), serde_json::json!(12));
+    for key in [
+        "synth_usage_responses",
+        "budget_preset",
+        "pull_request",
+        "head_sha",
+        "merge_base_sha",
+    ] {
+        obj.remove(key);
+    }
+    let finder0 = obj
+        .get_mut("finder_usage_responses")
+        .and_then(serde_json::Value::as_array_mut)
+        .expect("finder rows")
+        .first_mut()
+        .expect("one finder row")
+        .as_object_mut()
+        .expect("usage object");
+    for key in [
+        "tool_calls",
+        "legs_incomplete_reasons",
+        "prompt_prime_bytes",
+        "prompt_history_bytes",
+        "prompt_schema_bytes",
+        "diet_rewrote_before_send",
+    ] {
+        finder0.remove(key);
+    }
+    let read_back: caduceus::review::engine::capture::CaptureRecord =
+        serde_json::from_value(value).expect("v12 payload reads");
+    assert_eq!(read_back.capture_schema_version, 12);
+    assert!(read_back.synth_usage_responses.is_empty());
+    assert_eq!(read_back.budget_preset, "");
+    assert_eq!(read_back.pull_request, 0);
+    assert_eq!(read_back.head_sha, "");
+    assert_eq!(read_back.merge_base_sha, "");
+    let usage0 = read_back.finder_usage_responses[0]
+        .as_ref()
+        .expect("finder usage present");
+    assert_eq!(usage0.tool_calls, 0);
+    assert!(usage0.legs_incomplete_reasons.is_empty());
+    assert_eq!(usage0.prompt_prime_bytes, None);
+    assert_eq!(usage0.prompt_history_bytes, None);
+    assert_eq!(usage0.prompt_schema_bytes, None);
+    assert!(!usage0.diet_rewrote_before_send);
+
+    // Lane stats rows predating the cache aggregates likewise.
+    let stats = CaptureLaneLoopStats::from_tap(
+        "correctness",
+        &caduceus::review::engine::finder::FinderLoopStats::default(),
+    );
+    let mut stats_value = serde_json::to_value(&stats).expect("serialise stats");
+    let stats_obj = stats_value.as_object_mut().expect("stats object");
+    stats_obj.remove("cache_read_tokens");
+    stats_obj.remove("input_leg_tokens");
+    let stats_back: CaptureLaneLoopStats =
+        serde_json::from_value(stats_value).expect("pre-v13 stats row reads");
+    assert_eq!(stats_back.cache_read_tokens, 0);
+    assert_eq!(stats_back.input_leg_tokens, 0);
 }

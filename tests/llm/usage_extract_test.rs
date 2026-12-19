@@ -96,6 +96,116 @@ async fn experiential_full_details_derive_complete_legs() {
 }
 
 #[tokio::test]
+async fn missing_write_leg_stamps_cache_write_absent_reason() {
+    // T5d (#737): the finder-shaped gap — cache read reported,
+    // cache write never reported — names its missing leg.
+    // Under conditional completeness (#753) the reported legs
+    // sum to the total (identity pins the write leg at zero),
+    // so the flag reads complete; the T5d codes still name the
+    // absence (non-empty reasons do not imply incompleteness).
+    let usage = usage_of(json!({
+        "prompt_tokens": 1000,
+        "completion_tokens": 50,
+        "total_tokens": 1050,
+        "prompt_tokens_details": {"cached_tokens": 200},
+        "completion_tokens_details": {"reasoning_tokens": 10}
+    }))
+    .await;
+    assert_eq!(usage.cache_write, None);
+    assert!(usage.legs_complete, "reconciled identity reads complete (#753)");
+    assert_eq!(
+        usage.legs_incomplete_reasons,
+        vec!["cache_write_absent".to_string()],
+        "only the write leg is missing"
+    );
+}
+
+#[tokio::test]
+async fn absent_details_stamp_every_absent_leg_reason() {
+    let usage = usage_of(json!({
+        "prompt_tokens": 1000,
+        "completion_tokens": 50,
+        "total_tokens": 1050
+    }))
+    .await;
+    assert!(!usage.legs_complete);
+    assert_eq!(
+        usage.legs_incomplete_reasons,
+        vec![
+            "input_uncached_absent".to_string(),
+            "cache_read_absent".to_string(),
+            "cache_write_absent".to_string(),
+            "reasoning_absent".to_string(),
+            "legs_sum_mismatch".to_string(),
+        ],
+        "totals-only row: every unreported leg named, output leg present"
+    );
+}
+
+#[tokio::test]
+async fn total_mismatch_stamps_legs_sum_mismatch_only() {
+    let mut value: Value = serde_json::from_str(FULL_DETAILS).expect("fixture parses");
+    value["total_tokens"] = json!(9999);
+    let usage = usage_of(value).await;
+    assert!(!usage.legs_complete);
+    assert_eq!(
+        usage.legs_incomplete_reasons,
+        vec!["legs_sum_mismatch".to_string()],
+        "all legs present but the sum misses the reported total"
+    );
+}
+
+#[tokio::test]
+async fn complete_legs_stamp_no_reasons_and_reported_write_round_trips() {
+    let mut value: Value = serde_json::from_str(FULL_DETAILS).expect("fixture parses");
+    value["prompt_tokens_details"]["cache_write_tokens"] = json!(7);
+    value["prompt_tokens"] = json!(1007);
+    value["total_tokens"] = json!(1057);
+    let usage = usage_of(value).await;
+    assert_eq!(usage.cache_write, Some(7), "finder cache_write captured");
+    assert!(usage.legs_complete, "all legs + total reconciles");
+    assert!(
+        usage.legs_incomplete_reasons.is_empty(),
+        "complete legs carry no reason codes"
+    );
+    assert_eq!(usage.tool_calls, 0, "no tool calls on the wire message");
+}
+
+#[tokio::test]
+async fn wire_tool_calls_stamp_distinct_ids_on_usage() {
+    // T5a (#737): the per-response count rides the usage row —
+    // distinct ids after accumulation (a chunked repeat of
+    // call_1 does not double-count).
+    let server = MockServer::start().await;
+    let usage_value: Value = serde_json::from_str(FULL_DETAILS).expect("fixture parses");
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "model": "test-model",
+            "choices": [{
+                "message": {"role": "assistant", "content": null, "tool_calls": [
+                    {"id": "call_1", "type": "function", "function": {"name": "read_file", "arguments": "{\"path\":"}},
+                    {"id": "call_2", "type": "function", "function": {"name": "search", "arguments": "{}"}},
+                    {"id": "call_1", "type": "function", "function": {"name": "read_file", "arguments": "\"x.rs\"}"}}
+                ]},
+                "finish_reason": "tool_calls"
+            }],
+            "usage": usage_value
+        })))
+        .mount(&server)
+        .await;
+    let client = client_for(&server);
+    let request = ChatRequest::new("test-model", vec![caduceus::llm::ChatMessage::user("hi")]);
+    let response = client
+        .complete(request, None)
+        .await
+        .expect("request succeeds");
+    assert_eq!(response.tool_calls.len(), 2);
+    let usage = response.usage.expect("usage present");
+    assert_eq!(usage.tool_calls, 2, "distinct parsed tool calls");
+}
+
+#[tokio::test]
 async fn experiential_byok_carries_upstream_basis() {
     let usage = usage_of(full_details_with(json!({
         "cost": 0,

@@ -722,6 +722,17 @@ pub enum BudgetPreset {
 }
 
 impl BudgetPreset {
+    /// Lowercase config/wire name (`recommended` / `frugal` /
+    /// `expert`), exhaustive so a future variant cannot ride
+    /// an unrecorded echo (capture `budget_preset`, #737).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            BudgetPreset::Recommended => "recommended",
+            BudgetPreset::Frugal => "frugal",
+            BudgetPreset::Expert => "expert",
+        }
+    }
+
     /// Default per-review token ceiling when `token_ceiling` is
     /// unset in config.
     pub fn default_token_ceiling(self) -> u64 {

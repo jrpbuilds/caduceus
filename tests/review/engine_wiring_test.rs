@@ -93,6 +93,7 @@ fn resp_usage(body: &str, model: &str, usage: Option<(u64, u64, u64)>) -> ChatRe
             upstream_micro_usd: None,
             is_byok: None,
             legs_complete: false,
+            ..Default::default()
         }),
         model: model.to_string(),
         finish_reason: Some("stop".to_string()),

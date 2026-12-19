@@ -111,6 +111,7 @@ fn json_response(body: &str) -> ChatResponse {
             upstream_micro_usd: None,
             is_byok: None,
             legs_complete: false,
+            ..Default::default()
         }),
         model: "fake-model".to_string(),
         finish_reason: Some("stop".to_string()),
@@ -1616,6 +1617,7 @@ async fn partial_none_usage_aggregates_present_fields_only() {
             upstream_micro_usd: None,
             is_byok: None,
             legs_complete: false,
+            ..Default::default()
         });
         resp
     };

@@ -1048,6 +1048,65 @@ fn answer_remaining(messages: &mut Vec<ChatMessage>, calls: &[ToolCall], from: u
     calls.len().saturating_sub(from) as u32
 }
 
+/// Served-size proxy for one message (T5e hooks, #737):
+/// content bytes plus tool-call id/name/arguments bytes, plus
+/// any preserved extra fields serialised. Excludes JSON
+/// framing — a decomposition share proxy, never a token count.
+fn message_bytes(message: &ChatMessage) -> usize {
+    let mut bytes = message.content.as_deref().map_or(0, str::len);
+    if let Some(calls) = &message.tool_calls {
+        for call in calls {
+            bytes = bytes
+                .saturating_add(call.id.len())
+                .saturating_add(call.name.len())
+                .saturating_add(call.arguments.len());
+        }
+    }
+    if !message.extra.is_empty() {
+        bytes = bytes.saturating_add(
+            serde_json::to_string(&message.extra).map_or(0, |serialised| serialised.len()),
+        );
+    }
+    bytes
+}
+
+/// (prime, history) byte sizes of the messages as sent: the
+/// first `prime_len` messages are the once-built prime; every
+/// later message (rounds, nudges, tool results as resent after
+/// any diet pass) is history (T5e).
+fn prompt_part_bytes(messages: &[ChatMessage], prime_len: usize) -> (u32, u32) {
+    let split = prime_len.min(messages.len());
+    let sum = |slice: &[ChatMessage]| -> u32 {
+        slice.iter().fold(0u32, |acc, message| {
+            acc.saturating_add(u32::try_from(message_bytes(message)).unwrap_or(u32::MAX))
+        })
+    };
+    (sum(&messages[..split]), sum(&messages[split..]))
+}
+
+/// Stamp one send's T5 telemetry onto its usage row (T5a
+/// per-response tool-call count from the consumed response —
+/// covering non-wire clients the parse seam cannot see — and
+/// the T5e prompt-part/diet hooks). Blind responses stay
+/// `None`: there is no row to stamp.
+fn stamp_send_telemetry(
+    usage: &Option<TokenUsage>,
+    response_tool_calls: usize,
+    messages: &[ChatMessage],
+    prime_len: usize,
+    schema_bytes: u32,
+    diet_rewrote: bool,
+) -> Option<TokenUsage> {
+    let mut stamped = usage.clone()?;
+    let (prime_bytes, history_bytes) = prompt_part_bytes(messages, prime_len);
+    stamped.tool_calls = u32::try_from(response_tool_calls).unwrap_or(u32::MAX);
+    stamped.prompt_prime_bytes = Some(prime_bytes);
+    stamped.prompt_history_bytes = Some(history_bytes);
+    stamped.prompt_schema_bytes = Some(schema_bytes);
+    stamped.diet_rewrote_before_send = diet_rewrote;
+    Some(stamped)
+}
+
 /// Run the finder with tools. See module docs for the
 /// exhaustion contract.
 #[allow(clippy::result_large_err)]
@@ -1069,6 +1128,14 @@ pub(crate) async fn run_finder_loop<C: ChatClient>(
         inputs.instruction.as_deref(),
         lane,
     );
+    // T5e hooks (#737): the prime is the once-built prefix
+    // above; the tool-schema payload is identical every round,
+    // serialised once here for measurement only (never sent
+    // from this copy — requests keep calling `tool_defs()`).
+    let prime_len = messages.len();
+    let schema_bytes =
+        u32::try_from(serde_json::to_vec(&RepoTools::tool_defs()).map_or(0, |bytes| bytes.len()))
+            .unwrap_or(u32::MAX);
     let changed_paths: HashSet<String> =
         prep.changed_files.iter().map(|f| f.path.clone()).collect();
     // Prep order is the L2 priority order (S1): diet retention
@@ -1218,6 +1285,9 @@ pub(crate) async fn run_finder_loop<C: ChatClient>(
                 }
             }
         }
+        // T5e hook: a growing `dieted_ids` set means this
+        // pass rewrote at least one newly-dieted result.
+        let dieted_before = dieted_ids.len();
         diet_history(
             &mut messages,
             &mut dieted_ids,
@@ -1225,6 +1295,7 @@ pub(crate) async fn run_finder_loop<C: ChatClient>(
             budgets.diet_retain_keys,
             &priority_rank,
         );
+        let diet_rewrote = dieted_ids.len() > dieted_before;
         taps.rounds_run += 1;
         let mut request = ChatRequest::new(model, messages.clone());
         request.tools = RepoTools::tool_defs();
@@ -1248,7 +1319,14 @@ pub(crate) async fn run_finder_loop<C: ChatClient>(
         if !response.model.is_empty() {
             model_used = truncate_bytes(&response.model, MAX_MODEL_NAME_BYTES);
         }
-        usage_responses.push(response.usage.clone());
+        usage_responses.push(stamp_send_telemetry(
+            &response.usage,
+            response.tool_calls.len(),
+            &messages,
+            prime_len,
+            schema_bytes,
+            diet_rewrote,
+        ));
         if let Some(usage) = &response.usage {
             let counted = countable_tokens(usage);
             finder_tokens = finder_tokens.saturating_add(counted);
@@ -1814,7 +1892,16 @@ pub(crate) async fn run_finder_loop<C: ChatClient>(
     if !final_response.model.is_empty() {
         model_used = truncate_bytes(&final_response.model, MAX_MODEL_NAME_BYTES);
     }
-    usage_responses.push(final_response.usage.clone());
+    // T5e final-pass hooks: no tools are sent on this call
+    // (schema bytes 0) and no diet pass precedes it.
+    usage_responses.push(stamp_send_telemetry(
+        &final_response.usage,
+        final_response.tool_calls.len(),
+        &messages,
+        prime_len,
+        0,
+        false,
+    ));
     // L4 S3 (CAD-118): the forced-final response is a finder
     // call like any other — feed its countable tokens into
     // the shared pool so siblings still looping see the
