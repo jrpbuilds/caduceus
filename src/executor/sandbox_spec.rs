@@ -496,6 +496,13 @@ pub struct RuntimeFacts {
     /// root — read-only-ness does not excuse an unadmitted
     /// source.
     pub mirror_root: Option<PathBuf>,
+    /// Fork-quarantine root (`<state_dir>/fork-quarantine`) for
+    /// binary-worker PR runs; `None` otherwise. Fork PRs mount
+    /// the quarantine clone as the bare mirror, outside the
+    /// mirror layout, so the binary-mode allow-list ALSO admits
+    /// the mount host path under this root (gen-1 finding: the
+    /// quarantine path never matched the mirror root alone).
+    pub quarantine_root: Option<PathBuf>,
 }
 
 // ---------------------------------------------------------------------------
@@ -621,16 +628,21 @@ pub fn resolve_with_env(
     //    under the daemon state directory.
     let worktree_admitted = if runtime.binary_worker {
         // Binary-worker PR runs mount the bare mirror read-only:
-        // the host path is admitted ONLY under the mirror root,
-        // and the mode is meaningless for issue targets.
+        // the host path is admitted ONLY under the mirror root
+        // or the fork-quarantine root (fork PRs mount the
+        // quarantine clone), and the mode is meaningless for
+        // issue targets.
         matches!(spec.target, crate::executor::WorkTarget::PullRequest(_))
-            && match &runtime.mirror_root {
-                Some(root) => match lexical_normalize(root) {
-                    Some(root_norm) => worktree_norm.starts_with(&root_norm),
-                    None => false,
-                },
-                None => false,
-            }
+            && [
+                runtime.mirror_root.as_ref(),
+                runtime.quarantine_root.as_ref(),
+            ]
+            .into_iter()
+            .flatten()
+            .any(|root| {
+                lexical_normalize(root)
+                    .is_some_and(|root_norm| worktree_norm.starts_with(&root_norm))
+            })
     } else {
         match (&spec.target, &runtime.review_worktree_root) {
             (crate::executor::WorkTarget::Issue(_), _) => {

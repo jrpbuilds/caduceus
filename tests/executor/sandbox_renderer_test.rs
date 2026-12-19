@@ -84,6 +84,7 @@ fn fixture_with(
         review_worktree_root: None,
         binary_worker: false,
         mirror_root: None,
+        quarantine_root: None,
     };
     let spec = caduceus::executor::sandbox_spec::resolve(
         cfg.sandbox(),
@@ -1099,6 +1100,7 @@ fn pr_target_e_fallback_renders_pr_vars_and_no_issue_vars() {
         )),
         binary_worker: false,
         mirror_root: None,
+        quarantine_root: None,
     };
     let spec_input = caduceus::executor::ExecutorSpec {
         self_exe: PathBuf::from("/proc/self/exe"),

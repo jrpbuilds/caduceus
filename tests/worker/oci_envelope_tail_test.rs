@@ -758,6 +758,108 @@ fn host_rescrubs_capture_text_fields_with_host_secret() {
     );
 }
 
+#[test]
+fn secret_bearing_lane_failure_intakes_scrubbed_not_rejected() {
+    // Gen-1 finding: coherence compared the capture copy
+    // against a host-secret-scrubbed expectation, rejecting
+    // exactly the secret-bearing envelopes host re-scrub
+    // exists to handle. The container producer ran with
+    // `secret: None`, so both copies carry the secret
+    // verbatim; intake accepts and scrubs both.
+    let dir = tempdir("oci-tail-lane-scrub");
+    std::fs::create_dir_all(&dir).expect("mkdir");
+    let mut value = envelope_value();
+    let message = format!("lane died holding {HOST_SECRET}");
+    value["result"]["meta"]["lane_failures"][0]["message"] = serde_json::json!(message);
+    value["capture"]["lane_failures"][0]["message"] = serde_json::json!(message);
+    let path = write_envelope(&dir, &value);
+    let validated = parse_worker_output_envelope_file(&path, &expectation(Some(HOST_SECRET)))
+        .expect("secret-bearing lane failure intakes under host re-scrub");
+    assert!(
+        !validated.result.meta.lane_failures[0]
+            .message
+            .contains(HOST_SECRET),
+        "result lane-failure message scrubbed host-side"
+    );
+    assert!(
+        !validated.capture.lane_failures[0]
+            .message
+            .contains(HOST_SECRET),
+        "capture lane-failure message scrubbed host-side"
+    );
+}
+
+#[test]
+fn host_rescrubs_result_text_fields_with_host_secret() {
+    // Gen-1 finding: the tail scrubbed only the capture, but
+    // the result is the published artifact. Producer-parity
+    // fields (summary, evidence snippets, degraded reason)
+    // are re-scrubbed host-side before return.
+    let dir = tempdir("oci-tail-result-scrub");
+    std::fs::create_dir_all(&dir).expect("mkdir");
+    let mut value = envelope_value();
+    let leaked = format!("leaked {HOST_SECRET} here");
+    value["result"]["review"]["summary"] = serde_json::json!(leaked);
+    value["result"]["review"]["findings"][0]["evidence"][0]["snippet"] = serde_json::json!(leaked);
+    value["result"]["meta"]["degraded_reason"] = serde_json::json!(leaked);
+    value["capture"]["degraded_reason"] = serde_json::json!(leaked);
+    let path = write_envelope(&dir, &value);
+    let validated = parse_worker_output_envelope_file(&path, &expectation(Some(HOST_SECRET)))
+        .expect("intake succeeds under host re-scrub");
+    let review = validated.result.review.clone().expect("review present");
+    assert!(
+        !review.summary.contains(HOST_SECRET),
+        "published summary must not carry the host secret"
+    );
+    assert!(
+        !review.findings[0].evidence[0].snippet.contains(HOST_SECRET),
+        "published evidence snippet must not carry the host secret"
+    );
+    assert!(
+        !validated
+            .result
+            .meta
+            .degraded_reason
+            .as_deref()
+            .expect("degraded reason present")
+            .contains(HOST_SECRET),
+        "published degraded reason must not carry the host secret"
+    );
+    assert!(
+        !validated
+            .capture
+            .degraded_reason
+            .as_deref()
+            .expect("capture degraded reason present")
+            .contains(HOST_SECRET),
+        "persisted degraded reason must not carry the host secret"
+    );
+}
+
+#[test]
+fn future_capture_schema_with_unknown_fields_gets_typed_version_error() {
+    // Gen-1 finding: the version gate ran after
+    // `deny_unknown_fields` deserialization, so a
+    // future-schema capture surfaced an arbitrary shape
+    // error. The raw-value pre-gate now produces the typed
+    // schema-version rejection first.
+    let dir = tempdir("oci-tail-capture-version");
+    std::fs::create_dir_all(&dir).expect("mkdir");
+    let mut value = envelope_value();
+    value["capture"]["capture_schema_version"] = serde_json::json!(CAPTURE_SCHEMA_VERSION + 1);
+    value["capture"]["some_future_field"] = serde_json::json!(1);
+    let path = write_envelope(&dir, &value);
+    let err = parse_worker_output_envelope_file(&path, &expectation(None))
+        .expect_err("future capture schema rejects");
+    match err {
+        CaduceusError::ReviewSchemaVersion { found, supported } => {
+            assert_eq!(found, CAPTURE_SCHEMA_VERSION + 1);
+            assert_eq!(supported, CAPTURE_SCHEMA_VERSION);
+        }
+        other => panic!("expected typed schema-version error, got: {other:?}"),
+    }
+}
+
 fn prep_envelope() -> WorkerInputEnvelope {
     WorkerInputEnvelope {
         prep: PrepBundle {

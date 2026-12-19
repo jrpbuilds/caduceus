@@ -401,6 +401,35 @@ pub fn parse_worker_output_envelope_file(
         )
     })?;
 
+    // Capture schema-version gate BEFORE the typed parse
+    // (gen-1 finding): a future-schema capture must surface
+    // the typed schema-version rejection, never an
+    // arbitrary `deny_unknown_fields` shape error from
+    // deserializing fields this binary does not know.
+    // Mirrors the outer envelope gate above.
+    match envelope
+        .capture
+        .get("capture_schema_version")
+        .and_then(serde_json::Value::as_u64)
+    {
+        Some(version) if version == u64::from(CAPTURE_SCHEMA_VERSION) => {}
+        Some(version) => {
+            return Err(CaduceusError::ReviewSchemaVersion {
+                found: version.min(u64::from(u32::MAX)) as u32,
+                supported: CAPTURE_SCHEMA_VERSION,
+            });
+        }
+        None => {
+            return Err(envelope_worker_error(
+                "validate",
+                format!(
+                    "{}: envelope capture_schema_version missing or not an integer",
+                    path.display()
+                ),
+            ));
+        }
+    }
+
     // Slice-3 F5 intake decision: the producer's capture
     // rides as a `Value` passthrough; the host tail parses
     // it into the typed record here so every row is
@@ -456,14 +485,13 @@ pub fn parse_worker_output_envelope_file(
         )
     })?;
 
-    validate_capture_coherence(&envelope.result, &capture, expectation.secret)
+    validate_capture_coherence(&envelope.result, &capture)
         .map_err(|err| envelope_worker_error("validate", format!("{}: {err}", path.display())))?;
 
     scrub_capture_host_side(&mut capture, expectation.secret);
-    Ok(ValidatedEnvelope {
-        result: envelope.result,
-        capture,
-    })
+    let mut result = envelope.result;
+    scrub_result_host_side(&mut result, expectation.secret);
+    Ok(ValidatedEnvelope { result, capture })
 }
 
 /// Re-apply the producer-side scrubs host-side (the
@@ -483,6 +511,51 @@ fn scrub_capture_host_side(capture: &mut CaptureRecord, secret: Option<&str>) {
         drop.label = scrub_blob_field_capped(&drop.label, secret, 80);
     }
     for failure in capture.lane_failures.iter_mut() {
+        failure.message = scrub_blob_field_capped(&failure.message, secret, 80);
+    }
+    if let Some(reason) = &capture.degraded_reason {
+        let scrubbed =
+            scrub_blob_field_capped(reason, secret, crate::review::MAX_DEGRADED_REASON_BYTES);
+        capture.degraded_reason = Some(scrubbed);
+    }
+}
+
+/// Re-apply the producer-side scrubs to the published
+/// result host-side (gen-1 finding: the tail scrubbed only
+/// the capture, but the result is the artifact that
+/// publishes). Field set mirrors the in-process producer
+/// scrubs: synth summary (uncapped), finding evidence
+/// snippets and verifier rationales, the degraded reason,
+/// and lane-failure messages. Finding title/body/
+/// remediation carry no producer value-scrub in-process
+/// either (LLM prose behind the publish-path pattern
+/// redactor), so they are not value-scrubbed here either.
+fn scrub_result_host_side(result: &mut ReviewResultV3, secret: Option<&str>) {
+    if let Some(review) = result.review.as_mut() {
+        review.summary = scrub_blob_field_capped(&review.summary, secret, usize::MAX);
+        for finding in review.findings.iter_mut() {
+            for evidence in finding.evidence.iter_mut() {
+                evidence.snippet = scrub_blob_field_capped(
+                    &evidence.snippet,
+                    secret,
+                    crate::review::MAX_EVIDENCE_SNIPPET_BYTES,
+                );
+            }
+            if let Some(verifier) = finding.verifier.as_mut() {
+                verifier.rationale = scrub_blob_field_capped(
+                    &verifier.rationale,
+                    secret,
+                    crate::review::MAX_RATIONALE_BYTES,
+                );
+            }
+        }
+    }
+    if let Some(reason) = &result.meta.degraded_reason {
+        let scrubbed =
+            scrub_blob_field_capped(reason, secret, crate::review::MAX_DEGRADED_REASON_BYTES);
+        result.meta.degraded_reason = Some(scrubbed);
+    }
+    for failure in result.meta.lane_failures.iter_mut() {
         failure.message = scrub_blob_field_capped(&failure.message, secret, 80);
     }
 }
@@ -712,7 +785,6 @@ fn capture_run_id_shape_ok(run_id: &str) -> bool {
 pub fn validate_capture_coherence(
     result: &ReviewResultV3,
     capture: &CaptureRecord,
-    secret: Option<&str>,
 ) -> CaduceusResult<()> {
     let meta = &result.meta;
 
@@ -772,12 +844,20 @@ pub fn validate_capture_coherence(
 
     // Lane-failure echo under the producer transform:
     // assembly copies the wire records verbatim except
-    // the message, which it re-scrubs capped at 80 B.
+    // the message, which it re-scrubs capped at 80 B. The
+    // container producer ran with `secret: None` (C1), so
+    // the expected transform is the cap-only scrub; the
+    // host secret is re-applied to BOTH copies after
+    // coherence (`scrub_capture_host_side` /
+    // `scrub_result_host_side`), never as an equality with
+    // a secret-bearing expectation (gen-1 finding: a
+    // secret in the message must intake scrubbed, not
+    // reject as incoherent).
     let expected_failures: Vec<LaneFailureRecord> = meta
         .lane_failures
         .iter()
         .map(|record| LaneFailureRecord {
-            message: scrub_blob_field_capped(&record.message, secret, 80),
+            message: scrub_blob_field_capped(&record.message, None, 80),
             ..record.clone()
         })
         .collect();

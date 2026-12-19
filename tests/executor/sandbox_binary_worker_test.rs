@@ -80,6 +80,7 @@ fn facts(cfg: &Config, worktree: PathBuf, binary: bool) -> RuntimeFacts {
         review_worktree_root: Some(review_worktrees_root(&cfg.repo_storage_root)),
         binary_worker: binary,
         mirror_root: if binary { Some(mirror_root(cfg)) } else { None },
+        quarantine_root: None,
     }
 }
 
@@ -165,6 +166,36 @@ fn binary_resolve_mounts_ro_mirror_output_only_and_empty_command() {
         "no entrypoint override in binary mode"
     );
     assert!(argv.iter().any(|t| t == spec.image_ref()), "image present");
+}
+
+#[test]
+fn binary_resolve_admits_fork_quarantine_mirror_path() {
+    // Gen-1 finding: fork PRs mount the quarantine clone
+    // (`<state_dir>/fork-quarantine/...`), outside the mirror
+    // layout; the allow-list admits it only via
+    // `quarantine_root`.
+    let cfg = cfg_binary_stanza();
+    let quarantine_root = caduceus::repo::fork_quarantine::fork_quarantine_root(&cfg.state_dir);
+    let mirror = quarantine_root
+        .join("owner")
+        .join("repo")
+        .join("9@deadbeef");
+    let mut admitted = facts(&cfg, mirror.clone(), true);
+    admitted.mirror_root = None;
+    admitted.quarantine_root = Some(quarantine_root);
+    let spec = resolve_with_env(cfg.sandbox(), &admitted, &pr_spec(&mirror), &parent_env())
+        .expect("quarantine mirror admitted");
+    assert_eq!(spec.workspace_mount().host_path, mirror);
+    assert!(spec.workspace_mount().read_only);
+
+    // Without the quarantine root admitted, the same path
+    // rejects (the pre-fix behaviour for every fork PR).
+    let mut unadmitted = facts(&cfg, mirror.clone(), true);
+    unadmitted.mirror_root = None;
+    assert!(
+        resolve_with_env(cfg.sandbox(), &unadmitted, &pr_spec(&mirror), &parent_env()).is_err(),
+        "unadmitted quarantine path rejects"
+    );
 }
 
 #[test]

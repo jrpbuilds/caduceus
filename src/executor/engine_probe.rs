@@ -185,6 +185,16 @@ pub async fn probe_runtime_facts_with_daemon_id(
     } else {
         None
     };
+    // Fork PRs mount the quarantine clone as the mirror
+    // (`<state_dir>/fork-quarantine/...`, outside the mirror
+    // layout): admit that root alongside, same PR gating.
+    let quarantine_root = if is_pr_target {
+        Some(crate::repo::fork_quarantine::fork_quarantine_root(
+            &state_dir,
+        ))
+    } else {
+        None
+    };
     Ok(RuntimeFacts {
         run_id: spec.run_id.clone(),
         target,
@@ -202,6 +212,7 @@ pub async fn probe_runtime_facts_with_daemon_id(
         review_worktree_root,
         binary_worker,
         mirror_root,
+        quarantine_root,
     })
 }
 

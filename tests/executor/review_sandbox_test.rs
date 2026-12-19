@@ -65,6 +65,7 @@ fn facts(
         review_worktree_root: review_root,
         binary_worker: false,
         mirror_root: None,
+        quarantine_root: None,
     }
 }
 

@@ -57,6 +57,7 @@ pub fn runtime_facts(cfg: &Config, run_id: &str, worktree: &Path) -> RuntimeFact
         review_worktree_root: None,
         binary_worker: false,
         mirror_root: None,
+        quarantine_root: None,
     }
 }
 
