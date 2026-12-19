@@ -279,7 +279,9 @@ pub async fn run_engine<C: ChatClient>(
     // units at the effective finder factor (identity at the
     // reporting stage — factor 1_000_000, face weights). The
     // USD lane cap converts too, so the effective-wall min
-    // never mixes face and weighted units.
+    // never mixes face and weighted units. The lane wall
+    // (face-value from bucketed()) converts here at the same
+    // resolved factor — never the nominal stage factor.
     let leg_weights = usd::resolve_leg_weights(
         usd_rates,
         inputs.model.as_str(),
@@ -291,6 +293,8 @@ pub async fn run_engine<C: ChatClient>(
         r#loop::convert_leg_weighted(review_token_ceiling, leg_factor_eff);
     let verifier_minimum_weighted =
         r#loop::convert_leg_weighted(r#loop::VERIFIER_MINIMUM_TOKENS, leg_factor_eff);
+    let lane_wall_weighted =
+        r#loop::convert_leg_weighted(inputs.budgets.max_tokens, leg_factor_eff);
     let lane_usd_cap: Option<u64> = match (usd_ceiling_micro, finder_rates) {
         (Some(ceiling), Some(rates)) => Some(
             r#loop::convert_leg_weighted(
@@ -313,8 +317,7 @@ pub async fn run_engine<C: ChatClient>(
     // effective wall, never the raw bucket wall: with the
     // ceiling below the wall a raw-wall floor can exceed the
     // lane's own borrowable share of the cap (gen-2 review).
-    let effective_wall =
-        clamped_lane_wall(review_token_ceiling_weighted, inputs.budgets.max_tokens);
+    let effective_wall = clamped_lane_wall(review_token_ceiling_weighted, lane_wall_weighted);
     let effective_wall = match lane_usd_cap {
         Some(cap) if effective_wall == 0 => cap,
         Some(cap) => effective_wall.min(cap),
@@ -421,7 +424,7 @@ pub async fn run_engine<C: ChatClient>(
                     // takes the review ceiling as its wall.
                     let mut lane_budgets = inputs.budgets;
                     lane_budgets.max_tokens =
-                        clamped_lane_wall(review_token_ceiling_weighted, lane_budgets.max_tokens);
+                        clamped_lane_wall(review_token_ceiling_weighted, lane_wall_weighted);
                     // USD lane-launch cap (CAD-119): parallel to
                     // the token cap above, converting the full
                     // ceiling at the finder model's standard
@@ -713,7 +716,7 @@ pub async fn run_engine<C: ChatClient>(
     // ceiling remains the hard outer bound at the verifier
     // and synth caps. A zero ceiling defers to the pooled
     // wall; both zero disables the gate-off (uncapped).
-    let pooled_finder_cap = match (review_token_ceiling_weighted, inputs.budgets.max_tokens) {
+    let pooled_finder_cap = match (review_token_ceiling_weighted, lane_wall_weighted) {
         (0, 0) => None,
         (0, wall) => Some(wall.saturating_mul(lanes::LANES.len() as u64)),
         (ceiling, 0) => Some(ceiling.saturating_sub(verifier_minimum_weighted)),
@@ -798,7 +801,7 @@ pub async fn run_engine<C: ChatClient>(
                 // this wiring) and the review ceiling; a zero
                 // wall on either side defers to the other, and
                 // both zero stays uncapped (the pre-D6 meaning).
-                token_cap: match (inputs.budgets.max_tokens, review_token_ceiling_weighted) {
+                token_cap: match (lane_wall_weighted, review_token_ceiling_weighted) {
                     (0, 0) => 0,
                     (0, review) => review,
                     (tier, 0) => tier.saturating_add(finder_only_tokens),
@@ -925,7 +928,7 @@ pub async fn run_engine<C: ChatClient>(
     // (≤ wall) legitimately reach wall × (N+1) pooled; the
     // review ceiling bounds the total when tighter. A zero
     // wall defers to the ceiling; both zero never fires.
-    let pooled_total_cap = match (inputs.budgets.max_tokens, review_token_ceiling_weighted) {
+    let pooled_total_cap = match (lane_wall_weighted, review_token_ceiling_weighted) {
         (0, 0) => 0,
         (0, ceiling) => ceiling,
         (wall, 0) => wall.saturating_mul(lanes::LANES.len() as u64 + 1),
@@ -1303,7 +1306,7 @@ pub async fn run_engine<C: ChatClient>(
         lane_skips: &lane_skips,
         lane_loop_stats: &lane_loop_stats,
         review_token_ceiling,
-        bucket_token_wall: inputs.budgets.max_tokens,
+        bucket_token_wall: lane_wall_weighted,
         synth_outcome: Some(synth_stage.outcome.as_str().to_string()),
         synth_attempts: synth_stage.attempts,
         ceiling_pre_gate,

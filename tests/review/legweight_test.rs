@@ -189,13 +189,39 @@ fn legweight_factors_and_conversions() {
 
 #[test]
 fn legweight_bucketed_walls_identity_at_reporting() {
-    // Stage conversion inside bucketed() is identity while
-    // reporting: recommended and frugal walls unchanged.
+    // bucketed() walls are face-value (run_engine converts
+    // once at the resolved factor; identity while reporting):
+    // recommended and frugal walls unchanged.
     let recommended =
         LoopBudgets::bucketed(5, 160, BudgetPreset::Recommended, &ExpertLimits::default());
     assert_eq!(recommended.max_tokens, 2_200_000);
     let frugal = LoopBudgets::bucketed(5, 160, BudgetPreset::Frugal, &ExpertLimits::default());
     assert_eq!(frugal.max_tokens, 1_650_000);
+}
+
+#[test]
+fn legweight_bucket_wall_converts_at_resolved_not_nominal_factor() {
+    // Gen-2 #750: bucketed() walls stay face-value; the engine
+    // converts once at the RESOLVED finder factor. A finder
+    // card at 100‰ read ratio resolves S1 read to 580 milli
+    // (646_780 per-million), not the nominal 500 (579_500) —
+    // wall, ceiling, carve and counter must share that scale.
+    let mut rates = BTreeMap::new();
+    rates.insert("finder-model".to_string(), card(1000, 100, Some(1000)));
+    rates.insert("verifier-model".to_string(), card(1000, 100, Some(1000)));
+    let s1 = resolve_leg_weights(
+        Some(&rates),
+        "finder-model",
+        "verifier-model",
+        LegWeightStage::S1K500,
+    );
+    assert_eq!(s1.finder_read_milli, 580);
+    let resolved = leg_weight_factor_milli(u64::from(s1.finder_read_milli));
+    assert_eq!(resolved, 646_780);
+    assert_eq!(leg_stage_factor_milli(), 579_500);
+    let wall = LoopBudgets::bucketed(5, 160, BudgetPreset::Recommended, &ExpertLimits::default());
+    assert_eq!(wall.max_tokens, 2_200_000, "bucketed stays face-value");
+    assert_eq!(convert_leg_weighted(wall.max_tokens, resolved), 1_422_916);
 }
 
 fn card(input: u64, read: u64, write: Option<u64>) -> UsdRates {

@@ -230,10 +230,10 @@ impl LoopBudgets {
                 budgets.max_tool_bytes = tool_bytes;
             }
         }
-        // Slice B: walls are leg-weighted units (identity at
-        // the reporting stage — factor 1_000_000). Rounds,
-        // calls, tool bytes and diet keys are untouched.
-        budgets.max_tokens = convert_leg_weighted(budgets.max_tokens, leg_stage_factor_milli());
+        // Buckets stay face-value: run_engine converts the
+        // wall once at the resolved effective factor (the
+        // nominal stage factor would skew scales whenever a
+        // rate card resolves off-nominal; gen-2 #750).
         budgets
     }
 }
