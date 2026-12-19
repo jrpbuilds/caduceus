@@ -15,7 +15,10 @@ use caduceus::review::engine::usd::{
     billed_equivalent_tokens, resolve_leg_weights, UsdAccumulator,
 };
 use caduceus::review::sticky_comment::{render_sticky_comment_v3, RenderInputV3};
-use caduceus::review::{ReviewV3, RunMetaV3, TokenUsage, Verdict};
+use caduceus::review::{
+    validate_review_result_v3, ExecutionStatus, ReviewResultV3, ReviewV3, RunMetaV3, TokenUsage,
+    Verdict, REVIEW_SCHEMA_VERSION_V3,
+};
 use std::collections::BTreeMap;
 
 #[allow(clippy::too_many_arguments)]
@@ -222,6 +225,60 @@ fn legweight_bucket_wall_converts_at_resolved_not_nominal_factor() {
     let wall = LoopBudgets::bucketed(5, 160, BudgetPreset::Recommended, &ExpertLimits::default());
     assert_eq!(wall.max_tokens, 2_200_000, "bucketed stays face-value");
     assert_eq!(convert_leg_weighted(wall.max_tokens, resolved), 1_422_916);
+}
+
+#[test]
+fn legweight_resolve_write_absent_card_uses_input_rate() {
+    // Gen-3 #750: a present card with cache_write_nano absent
+    // prices writes at the input rate (1000 milli), matching
+    // effective_rates and leg_weight_stamp — not the 1250
+    // catalogue fallback (that is for absent cards only).
+    let mut rates = BTreeMap::new();
+    rates.insert("finder-model".to_string(), card(1000, 100, None));
+    rates.insert("verifier-model".to_string(), card(1000, 100, None));
+    for stage in [LegWeightStage::S1K500, LegWeightStage::S3Price] {
+        let w = resolve_leg_weights(Some(&rates), "finder-model", "verifier-model", stage);
+        assert_eq!(w.finder_write_milli, 1000, "{}", stage.stamp());
+        assert_eq!(w.verifier_write_milli, 1000, "{}", stage.stamp());
+    }
+}
+
+#[test]
+fn legweight_stage_stamp_validator_closed_set() {
+    // Gen-3 #750: leg_weight_stage is container-supplied on
+    // the OCI path, so the v3 validator accepts only the
+    // closed stamp set (empty on pre-Slice-B rows), tying
+    // the validator literals to LegWeightStage::stamp().
+    let result_for = |stage: &str| ReviewResultV3 {
+        schema_version: REVIEW_SCHEMA_VERSION_V3,
+        status: ExecutionStatus::Success,
+        review: Some(ReviewV3 {
+            verdict: Verdict::Pass,
+            summary: "clean".to_string(),
+            findings: Vec::new(),
+        }),
+        meta: meta_with(None, 0, None, stage, 0),
+    };
+    for stage in ["", "reporting", "s1-k500", "s2-k250", "s3-price"] {
+        assert!(
+            validate_review_result_v3(&result_for(stage)).is_ok(),
+            "stamp {stage:?} must validate"
+        );
+    }
+    for stage in [
+        LegWeightStage::Reporting,
+        LegWeightStage::S1K500,
+        LegWeightStage::S2K250,
+        LegWeightStage::S3Price,
+    ] {
+        assert!(
+            validate_review_result_v3(&result_for(stage.stamp())).is_ok(),
+            "LegWeightStage stamp {} must validate",
+            stage.stamp()
+        );
+    }
+    assert!(validate_review_result_v3(&result_for("bogus")).is_err());
+    assert!(validate_review_result_v3(&result_for(&"x".repeat(4096))).is_err());
 }
 
 fn card(input: u64, read: u64, write: Option<u64>) -> UsdRates {
