@@ -415,8 +415,7 @@ fn select_pairs(
         }
     }
     // Stratified fill: floor pass (<=6/bucket), then round-robin.
-    let mut by_bucket: BTreeMap<String, Vec<CandHeadRow>> =
-        BTreeMap::new();
+    let mut by_bucket: BTreeMap<String, Vec<CandHeadRow>> = BTreeMap::new();
     for cand in available {
         by_bucket
             .entry(bucket_label(cand.4).to_string())
@@ -1500,6 +1499,10 @@ fn executor_pair_integrity_and_states() {
     );
     let exec2 = FakeReplayExecutor::new(outcomes2);
     let run2 = run_pair(&exec2, &pair_y);
+    match &run2.b {
+        ArmOutcome::Degraded { reason, .. } => assert_eq!(reason, "fixture-degraded"),
+        other => panic!("degraded arm retained, got {other:?}"),
+    }
     assert!(run2.b.is_degraded());
     assert!(run2.b.capture().is_some());
     let pm2 = pair_metrics(&pair_y, &run2, &card);
@@ -1689,7 +1692,10 @@ fn stage_exit_rules() {
     let report_s3 = evaluate_tier_r(&agg_base(), &s3, true, None);
     let (pass, unmet) = stage_exit("S3", &report_s3, 99, true);
     assert!(!pass);
-    assert!(unmet.iter().any(|u| u.contains("unknown stage")), "{unmet:?}");
+    assert!(
+        unmet.iter().any(|u| u.contains("unknown stage")),
+        "{unmet:?}"
+    );
 }
 
 #[test]
