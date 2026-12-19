@@ -4976,4 +4976,8 @@ async fn legweight_presentation_fields_fold_from_run_engine() {
         "reporting identity: weighted charged equals face counted"
     );
     assert_eq!(meta.cached_read_tokens, 500, "200 + 300 reported read");
+    assert_eq!(
+        meta.cached_read_incomplete_n, 0,
+        "both finder rows reported their cache-read leg"
+    );
 }

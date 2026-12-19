@@ -298,6 +298,7 @@ fn multibyte_snippet_respects_byte_budget_and_validates() {
             counted_face_tokens: None,
             weighted_charged_tokens: None,
             cached_read_tokens: 0,
+            cached_read_incomplete_n: 0,
             leg_weight_stage: String::new(),
         },
     };

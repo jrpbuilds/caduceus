@@ -257,7 +257,7 @@ fn legweight_stage_stamp_validator_closed_set() {
             summary: "clean".to_string(),
             findings: Vec::new(),
         }),
-        meta: meta_with(None, 0, None, stage, 0),
+        meta: meta_with(None, 0, None, stage, 0, 0),
     };
     for stage in ["", "reporting", "s1-k500", "s2-k250", "s3-price"] {
         assert!(
@@ -388,6 +388,7 @@ fn meta_with(
     weighted: Option<u64>,
     stage: &str,
     incomplete_n: u32,
+    cached_incomplete: u32,
 ) -> RunMetaV3 {
     RunMetaV3 {
         engine_version: "caduceus-engine-test".to_string(),
@@ -426,6 +427,7 @@ fn meta_with(
         counted_face_tokens: counted,
         weighted_charged_tokens: weighted,
         cached_read_tokens: cached,
+        cached_read_incomplete_n: cached_incomplete,
         leg_weight_stage: stage.to_string(),
     }
 }
@@ -454,7 +456,7 @@ fn render(meta: &RunMetaV3) -> String {
 fn legweight_presentation_line_s1_reporting_and_migrated() {
     // §1g: counted face exact + cached portion + weighted
     // charged side-by-side; counted never hidden by weighting.
-    let s1 = meta_with(Some(2_970_000), 2_470_000, Some(540_000), "s1-k500", 0);
+    let s1 = meta_with(Some(2_970_000), 2_470_000, Some(540_000), "s1-k500", 0, 0);
     let out = render(&s1);
     assert!(
         out.contains(
@@ -463,8 +465,17 @@ fn legweight_presentation_line_s1_reporting_and_migrated() {
         "S1 presentation line present:\n{out}"
     );
     // Reporting stage: weighted == face, label says so honestly;
-    // incomplete legs mark the cached portion approximate.
-    let reporting = meta_with(Some(2_970_000), 2_470_000, Some(2_970_000), "reporting", 3);
+    // unreported cache-read legs mark the cached portion
+    // approximate (gen-4 #750: from the dedicated count, never
+    // the billed-equivalent signal).
+    let reporting = meta_with(
+        Some(2_970_000),
+        2_470_000,
+        Some(2_970_000),
+        "reporting",
+        3,
+        2,
+    );
     let out = render(&reporting);
     assert!(
         out.contains(
@@ -472,8 +483,25 @@ fn legweight_presentation_line_s1_reporting_and_migrated() {
         ),
         "reporting presentation line present:\n{out}"
     );
+    // Billed-equivalent incompleteness alone (e.g. no rate
+    // card configured) must NOT mark exact cached reads.
+    let billed_only = meta_with(
+        Some(2_970_000),
+        2_470_000,
+        Some(2_970_000),
+        "reporting",
+        3,
+        0,
+    );
+    let out = render(&billed_only);
+    assert!(
+        out.contains(
+            "Counted 2,970,000 (cached reads 2,470,000) · Weighted 2,970,000 · Pool charged: face"
+        ),
+        "billed incomplete alone leaves cached reads exact:\n{out}"
+    );
     // Migrated rows (no stamped figures) omit the line entirely.
-    let migrated = meta_with(None, 0, None, "", 0);
+    let migrated = meta_with(None, 0, None, "", 0, 0);
     let out = render(&migrated);
     assert!(
         !out.contains("Pool charged:"),

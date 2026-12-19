@@ -207,6 +207,7 @@ fn native_v3() -> ReviewResultV3 {
             counted_face_tokens: None,
             weighted_charged_tokens: None,
             cached_read_tokens: 0,
+            cached_read_incomplete_n: 0,
             leg_weight_stage: String::new(),
         },
     }
