@@ -2,12 +2,15 @@
 //!
 //! The committed corpus under `tests/eval/fixtures/seed-corpus/`
 //! is generator-owned (`tests/eval/gen_seed_corpus.py`;
-//! regenerate, never hand-edit outputs). All 29 cases are
-//! `origin: synthetic` golden fixtures shaped by the
-//! synthetic-fixtures spec (16 SYN templates) plus fix/feat
-//! fillers to the smoke-stratum minimums; the real-history
-//! operator seed (enumeration, labelling, freeze acts) stays
-//! out of the repo. Canonical rules mirror freeze spec §3
+//! regenerate, never hand-edit outputs). All 49 cases are
+//! `origin: synthetic` golden fixtures: the 29-case seed
+//! (synthetic-fixtures spec, 16 SYN templates, plus fix/feat
+//! fillers to the smoke-stratum minimums) and 20 L2 composite
+//! large-F cases (SYN-L2, gate B2: Zone A F40-150 x14 + Zone B
+//! F155-200 x6, 5 seeded defects each at rank-checked
+//! placements, 100 defect-trials/arm for the #665 soak); the
+//! real-history operator seed (enumeration, labelling, freeze
+//! acts) stays out of the repo. Canonical rules mirror freeze spec §3
 //! (sorted keys, compact, UTF-8, floats refused, cases sorted
 //! by `case_id`, one trailing newline); the canonical writer
 //! is shared via `tests/fixtures/canonical.rs` (GT1 B3).
@@ -49,9 +52,9 @@ fn seed_cases_bytes_match_file_and_golden_hash() {
     );
     assert_eq!(
         sha256_hex(&on_disk),
-        "c42e06dd400acdd2b826c40a142d419c1865d66f1df0cecb3c5e70582c0aec23"
+        "ae0a227c221cf426906f38e47495ab062bf9c213037be25ea22b0aa4ad58660c"
     );
-    assert_eq!(&sha256_hex(&on_disk)[..8], "c42e06dd");
+    assert_eq!(&sha256_hex(&on_disk)[..8], "ae0a227c");
 }
 
 #[test]
@@ -69,13 +72,13 @@ fn seed_manifest_verifies_against_cases_and_rubric() {
         manifest["corpus_hash8"].as_str(),
         Some(&sha256_hex(&bytes)[..8])
     );
-    assert_eq!(manifest["cases_count"], 29);
-    assert_eq!(manifest["enumeration"]["rev_list_count"], 29);
+    assert_eq!(manifest["cases_count"], 49);
+    assert_eq!(manifest["enumeration"]["rev_list_count"], 49);
     assert_eq!(manifest["corpus_label_version"], 1);
     let versions = manifest["label_versions"]
         .as_object()
         .expect("label_versions");
-    assert_eq!(versions.len(), 29);
+    assert_eq!(versions.len(), 49);
     for case in cases_index() {
         let id = case["case_id"].as_str().expect("case_id");
         assert_eq!(
@@ -85,7 +88,7 @@ fn seed_manifest_verifies_against_cases_and_rubric() {
         );
     }
     assert_eq!(manifest["uncertain"]["numerator"], 0);
-    assert_eq!(manifest["uncertain"]["denominator"], 29);
+    assert_eq!(manifest["uncertain"]["denominator"], 49);
 }
 
 #[test]
@@ -100,6 +103,7 @@ fn seed_composition_matches_smoke_minimums() {
         ("deps", 3),
         ("feat", 8),
         ("fix", 8),
+        ("l2-composite", 20),
         ("labelled-clean", 3),
         ("security", 6),
         ("synthetic-fork", 1),
@@ -114,9 +118,9 @@ fn seed_composition_matches_smoke_minimums() {
         serde_json::to_value(&expected).expect("meta strata")
     );
     assert_eq!(meta["origin_counts"]["real"], 0);
-    assert_eq!(meta["origin_counts"]["synthetic"], 29);
-    assert_eq!(meta["unit_count"], 29);
-    assert_eq!(meta["rev_list_count"], 29);
+    assert_eq!(meta["origin_counts"]["synthetic"], 49);
+    assert_eq!(meta["unit_count"], 49);
+    assert_eq!(meta["rev_list_count"], 49);
     let shortfall = meta["shortfall_line"].as_str().expect("shortfall line");
     assert!(shortfall.contains("real=0"), "shortfall recorded honestly");
     assert_eq!(meta["github_fields"], "unavailable-local");
@@ -339,9 +343,12 @@ fn seed_expected_labels_shape_clean_explicitness_and_security_density() {
             }
         }
     }
+    // 6 seed security-stratum golds + composite security
+    // placements: low_churn_prod (14 Zone A + 6 Zone B) and
+    // guard_removal (6 Zone B) = 26. Total 32.
     assert_eq!(
-        security_findings, 6,
-        "security stratum reaches >=6 expected findings"
+        security_findings, 32,
+        "security density: 6 seed + 26 composite placements"
     );
     assert_eq!(
         (uncertain, disputed),
@@ -379,8 +386,8 @@ fn seed_dedupe_and_case_id_scheme() {
         let expect_id = format!("case-synth-{}", &sha256_hex(&bytes)[..12]);
         assert_eq!(id, expect_id, "synthetic case-id scheme");
     }
-    assert_eq!(ids.len(), 29);
-    assert_eq!(diffs.len(), 29, "E5 dedupe: distinct diff content");
+    assert_eq!(ids.len(), 49);
+    assert_eq!(diffs.len(), 49, "E5 dedupe: distinct diff content");
 }
 
 #[test]
@@ -404,7 +411,13 @@ fn seed_synthetic_no_hint_leak_size_bounds_and_fork_honesty() {
             assert_eq!(case["stratum"], "synthetic-fork");
         }
         let files = prep["changed_files"].as_array().expect("changed_files");
-        assert!(files.len() <= 3, "SYN-P7 file bound {id}");
+        // SYN-P7 size bounds scope to the seed shapes; L2
+        // composite cases are large-F by design (their bounds
+        // are pinned in seed_l2_composite_* below).
+        let composite = case["stratum"] == "l2-composite";
+        if !composite {
+            assert!(files.len() <= 3, "SYN-P7 file bound {id}");
+        }
         let mut added = 0usize;
         let mut blob = format!(
             "{} {}",
@@ -424,7 +437,9 @@ fn seed_synthetic_no_hint_leak_size_bounds_and_fork_honesty() {
         );
         blob.push_str(&prep["skipped_files"].to_string().to_lowercase());
         blob.push_str(&prep["prior_findings"].to_string().to_lowercase());
-        assert!(added <= 150, "SYN-P7 added-lines bound {id}");
+        if !composite {
+            assert!(added <= 150, "SYN-P7 added-lines bound {id}");
+        }
         for hint in hints {
             assert!(!blob.contains(hint), "SYN-P2 hint {hint} leaked in {id}");
         }
@@ -459,9 +474,9 @@ fn seed_denylist_and_synthetic_specs_recorded() {
         Some(sha256_hex(&denylist).as_str())
     );
     let specs = meta["synthetic_specs"].as_array().expect("synthetic_specs");
-    assert_eq!(specs.len(), 29);
+    assert_eq!(specs.len(), 49);
     let rows = std::fs::read_dir(corpus_root().join("cases")).expect("cases dir");
-    assert_eq!(rows.count(), 29, "one directory per case");
+    assert_eq!(rows.count(), 49, "one directory per case");
     for spec in specs {
         let rel = spec["path"].as_str().expect("spec path");
         assert!(corpus_root().join(rel).is_dir(), "spec path exists {rel}");
@@ -582,5 +597,144 @@ fn seed_prep_bundles_load_and_payload_bytes_bind_labels() {
                 );
             }
         }
+    }
+}
+
+#[test]
+fn seed_l2_composite_zones_placements_and_live_ranks() {
+    use caduceus::review::engine::prep::{sort_changed_files_by_priority, PrepBundle};
+
+    let mut zone_a = 0usize;
+    let mut zone_b = 0usize;
+    let mut composite_findings = 0usize;
+    let mut kinds_seen: BTreeSet<String> = BTreeSet::new();
+    for case in cases_index() {
+        if case["stratum"] != "l2-composite" {
+            continue;
+        }
+        let id = case["case_id"].as_str().expect("case_id");
+        let meta = read_json(&format!("cases/{id}/meta.json"));
+        let prep = read_json(&format!("cases/{id}/prep.json"));
+        let expected = read_json(&format!("cases/{id}/expected.json"));
+        let zone = meta["zone"].as_str().expect("zone");
+        let f = meta["reviewable_f"].as_u64().expect("reviewable_f");
+        let changed = prep["changed_files"].as_array().expect("changed_files");
+        assert_eq!(
+            f,
+            changed.len() as u64,
+            "meta reviewable_f agrees with prep payload {id}"
+        );
+        match zone {
+            "A" => {
+                zone_a += 1;
+                assert!((40..=150).contains(&f), "Zone A F range {id}: {f}");
+            }
+            "B" => {
+                zone_b += 1;
+                assert!((155..=200).contains(&f), "Zone B F range {id}: {f}");
+            }
+            other => panic!("unknown composite zone {other} in {id}"),
+        }
+        let findings = expected["findings"].as_array().expect("findings");
+        assert_eq!(findings.len(), 5, "five seeded defects per composite {id}");
+        composite_findings += findings.len();
+        assert_eq!(
+            expected["expected_no_findings"],
+            Value::Bool(false),
+            "composite cases carry findings {id}"
+        );
+        // F/C agreement (the S5 v11 expectation): meta
+        // total_churn recomputes from payload bytes (added lines
+        // + deleted diff lines) — the same sum capture v11's
+        // total_churn / reviewable_files must report for these
+        // cases in the B3 soak runner.
+        let recomputed_churn: u64 = changed
+            .iter()
+            .map(|file| {
+                let added = file["added_lines"].as_array().expect("added_lines").len() as u64;
+                let deleted = file["diff"]
+                    .as_str()
+                    .expect("diff")
+                    .lines()
+                    .filter(|l| l.starts_with('-') && !l.starts_with("---"))
+                    .count() as u64;
+                added + deleted
+            })
+            .sum();
+        assert_eq!(
+            meta["total_churn"].as_u64(),
+            Some(recomputed_churn),
+            "meta total_churn agrees with payload {id}"
+        );
+        // Live-rank pin: sort the bundle with the production
+        // sorter and require every placement's tercile, rank and
+        // churn to match the frozen generator record. This is
+        // the ordering the B3 soak arms actually exercise.
+        let bundle: PrepBundle =
+            serde_json::from_value(prep.clone()).expect("live loader accepts prep");
+        let mut sorted = bundle.changed_files.clone();
+        sort_changed_files_by_priority(&mut sorted);
+        let total = sorted.len();
+        let placements = meta["placements"].as_array().expect("placements");
+        assert_eq!(placements.len(), 5, "five placements recorded {id}");
+        for placement in placements {
+            let kind = placement["kind"].as_str().expect("kind");
+            kinds_seen.insert(kind.to_string());
+            let path = placement["path"].as_str().expect("placement path");
+            let rank = sorted
+                .iter()
+                .position(|file| file.path == path)
+                .unwrap_or_else(|| panic!("placement path {path} not in {id}"));
+            let tercile = if rank * 3 < total {
+                "high"
+            } else if rank * 3 < 2 * total {
+                "mid"
+            } else {
+                "low"
+            };
+            assert_eq!(
+                placement["tercile"].as_str(),
+                Some(tercile),
+                "live tercile for {kind} in {id}"
+            );
+            assert_eq!(
+                placement["rank"].as_u64(),
+                Some(rank as u64),
+                "live rank for {kind} in {id}"
+            );
+            let live_file = sorted.iter().find(|f| f.path == path).expect("file");
+            let live_deleted = live_file
+                .diff
+                .lines()
+                .filter(|l| l.starts_with('-') && !l.starts_with("---"))
+                .count() as u64;
+            let live_churn = live_file.added_lines.len() as u64 + live_deleted;
+            assert_eq!(
+                placement["churn"].as_u64(),
+                Some(live_churn),
+                "live churn for {kind} in {id}"
+            );
+            let gold_here = findings
+                .iter()
+                .filter(|g| g["path"].as_str() == Some(path))
+                .count();
+            assert_eq!(gold_here, 1, "one gold per placement {kind} in {id}");
+        }
+    }
+    assert_eq!(zone_a, 14, "Zone A case count (tick T1=B)");
+    assert_eq!(zone_b, 6, "Zone B case count (tick T1=B)");
+    assert_eq!(
+        composite_findings, 100,
+        "100 defect-trials per arm (20 cases x 5 defects)"
+    );
+    for kind in [
+        "low_churn_prod",
+        "test_file",
+        "mid_rank_prod",
+        "high_churn_prod",
+        "low_rank_prod_b",
+        "guard_removal",
+    ] {
+        assert!(kinds_seen.contains(kind), "placement kind {kind} covered");
     }
 }
