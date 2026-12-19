@@ -21,18 +21,24 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use caduceus::config::Config;
+use base64::engine::general_purpose::STANDARD;
+use base64::Engine;
+use wiremock::matchers::{method, path};
+use wiremock::{Mock, MockServer, ResponseTemplate};
+
+use caduceus::config::{Config, GitHubAppConfig};
 use caduceus::repo::fork_quarantine::{
     fork_quarantine_root, quarantine_leaf, quarantine_queue_key, QUARANTINE_MARKER_FILENAME,
     REMOVED_DIRNAME,
 };
 use caduceus::repo::ForkQuarantine;
+use caduceus::review::RepositoryId;
 use caduceus::worktree::GitRunner;
 
 #[path = "../fixtures/mod.rs"]
 mod fixtures;
 
-use fixtures::tempdir;
+use fixtures::{tempdir, test_private_key_pem};
 
 /// Create a bare repo with a root commit on `main`; returns the root
 /// commit SHA.
@@ -255,9 +261,17 @@ async fn fetch_fork_sha_and_merge_base_compute_inside_quarantine() {
     .await
     .expect("create");
 
-    q.fetch_fork_sha(&runner, &f.fork_url, &f.fork_head)
-        .await
-        .expect("fork head fetch");
+    q.fetch_fork_sha(
+        &runner,
+        &f.fork_url,
+        &f.fork_head,
+        &RepositoryId {
+            owner: "attacker".to_string(),
+            repo: "fork".to_string(),
+        },
+    )
+    .await
+    .expect("fork head fetch");
 
     // The fork HEAD is now present in the quarantine object store.
     let present = Command::new("git")
@@ -311,7 +325,15 @@ async fn unavailable_fork_sha_surfaces_head_sha_unavailable() {
 
     let ghost = "1111111111111111111111111111111111111111";
     let err = q
-        .fetch_fork_sha(&runner, &f.fork_url, ghost)
+        .fetch_fork_sha(
+            &runner,
+            &f.fork_url,
+            ghost,
+            &RepositoryId {
+                owner: "attacker".to_string(),
+                repo: "fork".to_string(),
+            },
+        )
         .await
         .expect_err("ghost SHA must not fetch");
     assert!(
@@ -493,4 +515,376 @@ async fn sweep_on_absent_root_is_noop() {
         .await
         .expect("sweep");
     assert_eq!(removed, 0, "no quarantine root yet");
+}
+
+// ---------------------------------------------------------------------------
+// CAD-152 credential pins: quarantine clone/fetch resolve per-repo
+// App credentials through the git-transport pipe (same fail-closed
+// semantics as `BareMirror` fetch, #674); without an App block the
+// seeded broker is unchanged. Wire shape mirrors the #674 git-pipe
+// pins in tests/github/app_provider_test.rs: real git against a
+// 401 git-http mock; recorded Basic headers prove carriage/denial.
+// ---------------------------------------------------------------------------
+
+const CRED_APP_ID: u64 = 1234567;
+const BASE_INSTALLATION: u64 = 111;
+const FORK_INSTALLATION: u64 = 222;
+const BASE_TOKEN: &str = "ghs_base_installation_token";
+const FORK_TOKEN: &str = "ghs_fork_installation_token";
+const SEEDED_TOKEN: &str = "static-seeded-token-value";
+const GHOST_SHA: &str = "1111111111111111111111111111111111111111";
+
+async fn mock_installation_id(server: &MockServer, owner: &str, repo: &str, id: u64) {
+    Mock::given(method("GET"))
+        .and(path(format!("/repos/{owner}/{repo}/installation")))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "id": id,
+        })))
+        .mount(server)
+        .await;
+}
+
+async fn mock_exchange_ok(server: &MockServer, installation_id: u64, token: &str) {
+    Mock::given(method("POST"))
+        .and(path(format!(
+            "/app/installations/{installation_id}/access_tokens"
+        )))
+        .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({
+            "token": token,
+            "expires_at": "2030-01-01T00:00:00Z",
+        })))
+        .mount(server)
+        .await;
+}
+
+async fn mock_exchange_500(server: &MockServer, installation_id: u64) {
+    Mock::given(method("POST"))
+        .and(path(format!(
+            "/app/installations/{installation_id}/access_tokens"
+        )))
+        .respond_with(ResponseTemplate::new(500).set_body_string("boom"))
+        .mount(server)
+        .await;
+}
+
+async fn mock_git_401(server: &MockServer, info_refs_path: &str) {
+    Mock::given(method("GET"))
+        .and(path(info_refs_path))
+        .respond_with(
+            ResponseTemplate::new(401)
+                .insert_header("WWW-Authenticate", "Basic realm=\"git\"")
+                .set_body_string("authentication required"),
+        )
+        .mount(server)
+        .await;
+}
+
+async fn recorded_basic_auth(server: &MockServer) -> Vec<String> {
+    server
+        .received_requests()
+        .await
+        .expect("recorded requests")
+        .iter()
+        .filter_map(|r| r.headers.get("authorization"))
+        .map(|v| v.to_str().expect("authorization is text").to_string())
+        .filter(|v| v.starts_with("Basic "))
+        .collect()
+}
+
+fn basic_auth(username: &str, token: &str) -> String {
+    format!("Basic {}", STANDARD.encode(format!("{username}:{token}")))
+}
+
+fn cred_runner_cfg(root: &Path, api_base: &str, seeded: bool, app: bool) -> Config {
+    let mut cfg = runner_cfg(root);
+    cfg.api_base = api_base.to_string();
+    if seeded {
+        cfg.github_token = Some(SEEDED_TOKEN.to_string());
+    }
+    if app {
+        cfg.github_app = Some(GitHubAppConfig {
+            app_id: CRED_APP_ID,
+            private_key_path: None,
+            private_key_env: Some("CADUCEUS_GITHUB_APP_PRIVATE_KEY".to_string()),
+            installation_id: None,
+        });
+    }
+    cfg
+}
+
+fn app_runner(cfg: &Config) -> GitRunner {
+    temp_env::with_var(
+        "CADUCEUS_GITHUB_APP_PRIVATE_KEY",
+        Some(test_private_key_pem()),
+        || GitRunner::new(cfg),
+    )
+}
+
+#[tokio::test]
+async fn clone_carries_base_installation_token_unpinned() {
+    let server = MockServer::start().await;
+    mock_installation_id(&server, "Barkway", "app", BASE_INSTALLATION).await;
+    mock_exchange_ok(&server, BASE_INSTALLATION, BASE_TOKEN).await;
+    mock_git_401(&server, "/repo.git/info/refs").await;
+
+    let root = tempdir("q-cred-clone-app");
+    let cfg = cred_runner_cfg(&root, &server.uri(), false, true);
+    let runner = app_runner(&cfg);
+    let err = ForkQuarantine::create(
+        &runner,
+        &cfg.state_dir,
+        "Barkway",
+        "app",
+        7,
+        GHOST_SHA,
+        GHOST_SHA,
+        &format!("{}/repo.git", server.uri()),
+        "forkowner/fork-repo",
+    )
+    .await
+    .expect_err("401 clone must fail against the mock");
+    assert!(
+        err.to_string().contains("fork-quarantine-clone"),
+        "clone failure surfaces as the clone operation: {err}"
+    );
+    let auths = recorded_basic_auth(&server).await;
+    assert!(
+        auths.contains(&basic_auth("x-access-token", BASE_TOKEN)),
+        "clone carried the resolved base installation token: {auths:?}"
+    );
+    let requests = server.received_requests().await.expect("recorded requests");
+    assert_eq!(
+        requests
+            .iter()
+            .filter(|r| r.url.path() == "/repos/Barkway/app/installation")
+            .count(),
+        1,
+        "base installation resolved per-repo (unpinned)"
+    );
+}
+
+#[tokio::test]
+async fn fetch_carries_fork_installation_token_unpinned() {
+    let f = fork_remote_fixture("q-cred-fetch");
+    let server = MockServer::start().await;
+    mock_installation_id(&server, "Barkway", "app", BASE_INSTALLATION).await;
+    mock_exchange_ok(&server, BASE_INSTALLATION, BASE_TOKEN).await;
+    mock_installation_id(&server, "forkowner", "fork-repo", FORK_INSTALLATION).await;
+    mock_exchange_ok(&server, FORK_INSTALLATION, FORK_TOKEN).await;
+    mock_git_401(&server, "/fork.git/info/refs").await;
+
+    let cfg = cred_runner_cfg(&f.root, &server.uri(), false, true);
+    let runner = app_runner(&cfg);
+    let q = ForkQuarantine::create(
+        &runner,
+        &cfg.state_dir,
+        "Barkway",
+        "app",
+        7,
+        GHOST_SHA,
+        &f.base_sha,
+        &f.base_url,
+        "forkowner/fork-repo",
+    )
+    .await
+    .expect("local base clone succeeds");
+    let err = q
+        .fetch_fork_sha(
+            &runner,
+            &format!("{}/fork.git", server.uri()),
+            GHOST_SHA,
+            &RepositoryId {
+                owner: "forkowner".to_string(),
+                repo: "fork-repo".to_string(),
+            },
+        )
+        .await
+        .expect_err("401 fork fetch must fail");
+    assert!(
+        matches!(
+            err,
+            caduceus::error::CaduceusError::HeadShaUnavailable { .. }
+        ),
+        "expected HeadShaUnavailable, got: {err:?}"
+    );
+    let auths = recorded_basic_auth(&server).await;
+    assert!(
+        !auths.is_empty()
+            && auths
+                .iter()
+                .all(|a| a == &basic_auth("x-access-token", FORK_TOKEN)),
+        "fetch carried the FORK installation token (never the base one): {auths:?}"
+    );
+}
+
+#[tokio::test]
+async fn clone_denied_never_seeded_on_exchange_failure() {
+    let server = MockServer::start().await;
+    mock_installation_id(&server, "Barkway", "app", BASE_INSTALLATION).await;
+    mock_exchange_500(&server, BASE_INSTALLATION).await;
+    mock_git_401(&server, "/repo.git/info/refs").await;
+
+    let root = tempdir("q-cred-clone-denied");
+    let cfg = cred_runner_cfg(&root, &server.uri(), true, true);
+    let runner = app_runner(&cfg);
+    ForkQuarantine::create(
+        &runner,
+        &cfg.state_dir,
+        "Barkway",
+        "app",
+        7,
+        GHOST_SHA,
+        GHOST_SHA,
+        &format!("{}/repo.git", server.uri()),
+        "forkowner/fork-repo",
+    )
+    .await
+    .expect_err("401 clone must fail against the mock");
+    let auths = recorded_basic_auth(&server).await;
+    assert!(
+        auths.is_empty(),
+        "failed exchange under App auth sends NO credential (never the seeded token): {auths:?}"
+    );
+}
+
+#[tokio::test]
+async fn fetch_denied_never_seeded_on_exchange_failure() {
+    let f = fork_remote_fixture("q-cred-fetch-denied");
+    let server = MockServer::start().await;
+    mock_installation_id(&server, "Barkway", "app", BASE_INSTALLATION).await;
+    mock_exchange_ok(&server, BASE_INSTALLATION, BASE_TOKEN).await;
+    mock_installation_id(&server, "forkowner", "fork-repo", FORK_INSTALLATION).await;
+    mock_exchange_500(&server, FORK_INSTALLATION).await;
+    mock_git_401(&server, "/fork.git/info/refs").await;
+
+    let cfg = cred_runner_cfg(&f.root, &server.uri(), true, true);
+    let runner = app_runner(&cfg);
+    let q = ForkQuarantine::create(
+        &runner,
+        &cfg.state_dir,
+        "Barkway",
+        "app",
+        7,
+        GHOST_SHA,
+        &f.base_sha,
+        &f.base_url,
+        "forkowner/fork-repo",
+    )
+    .await
+    .expect("local base clone succeeds");
+    q.fetch_fork_sha(
+        &runner,
+        &format!("{}/fork.git", server.uri()),
+        GHOST_SHA,
+        &RepositoryId {
+            owner: "forkowner".to_string(),
+            repo: "fork-repo".to_string(),
+        },
+    )
+    .await
+    .expect_err("denied fork fetch must fail");
+    let auths = recorded_basic_auth(&server).await;
+    assert!(
+        auths.is_empty(),
+        "failed fork exchange sends NO credential (never the seeded token): {auths:?}"
+    );
+}
+
+#[tokio::test]
+async fn no_app_clone_uses_seeded_token() {
+    let server = MockServer::start().await;
+    mock_git_401(&server, "/repo.git/info/refs").await;
+
+    let root = tempdir("q-cred-clone-seeded");
+    let cfg = cred_runner_cfg(&root, &server.uri(), true, false);
+    let runner = GitRunner::new(&cfg);
+    ForkQuarantine::create(
+        &runner,
+        &cfg.state_dir,
+        "Barkway",
+        "app",
+        7,
+        GHOST_SHA,
+        GHOST_SHA,
+        &format!("{}/repo.git", server.uri()),
+        "forkowner/fork-repo",
+    )
+    .await
+    .expect_err("401 clone must fail against the mock");
+    let auths = recorded_basic_auth(&server).await;
+    assert!(
+        auths.contains(&basic_auth("token", SEEDED_TOKEN)),
+        "without an App block the seeded broker is unchanged: {auths:?}"
+    );
+}
+
+#[tokio::test]
+async fn no_app_fetch_uses_seeded_token() {
+    let f = fork_remote_fixture("q-cred-fetch-seeded");
+    let server = MockServer::start().await;
+    mock_git_401(&server, "/fork.git/info/refs").await;
+
+    let cfg = cred_runner_cfg(&f.root, &server.uri(), true, false);
+    let runner = GitRunner::new(&cfg);
+    let q = ForkQuarantine::create(
+        &runner,
+        &cfg.state_dir,
+        "Barkway",
+        "app",
+        7,
+        GHOST_SHA,
+        &f.base_sha,
+        &f.base_url,
+        "forkowner/fork-repo",
+    )
+    .await
+    .expect("local base clone succeeds");
+    q.fetch_fork_sha(
+        &runner,
+        &format!("{}/fork.git", server.uri()),
+        GHOST_SHA,
+        &RepositoryId {
+            owner: "forkowner".to_string(),
+            repo: "fork-repo".to_string(),
+        },
+    )
+    .await
+    .expect_err("401 fork fetch must fail");
+    let auths = recorded_basic_auth(&server).await;
+    assert!(
+        auths.contains(&basic_auth("token", SEEDED_TOKEN)),
+        "without an App block the seeded broker is unchanged: {auths:?}"
+    );
+}
+
+#[tokio::test]
+async fn broken_app_config_clone_denied_never_seeded() {
+    let server = MockServer::start().await;
+    mock_git_401(&server, "/repo.git/info/refs").await;
+
+    let root = tempdir("q-cred-clone-broken");
+    let cfg = cred_runner_cfg(&root, &server.uri(), true, true);
+    // PEM env deliberately unset at construction: provider cannot
+    // be built → deny outright (#674 broken-config contract).
+    let runner = temp_env::with_var("CADUCEUS_GITHUB_APP_PRIVATE_KEY", None::<&str>, || {
+        GitRunner::new(&cfg)
+    });
+    ForkQuarantine::create(
+        &runner,
+        &cfg.state_dir,
+        "Barkway",
+        "app",
+        7,
+        GHOST_SHA,
+        GHOST_SHA,
+        &format!("{}/repo.git", server.uri()),
+        "forkowner/fork-repo",
+    )
+    .await
+    .expect_err("401 clone must fail against the mock");
+    let auths = recorded_basic_auth(&server).await;
+    assert!(
+        auths.is_empty(),
+        "broken App config denies the credential, never falls back to seeded: {auths:?}"
+    );
 }

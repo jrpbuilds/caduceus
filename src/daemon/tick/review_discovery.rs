@@ -506,7 +506,25 @@ pub(crate) async fn admit_fork_target(
     )
     .await?;
 
-    if let Err(err) = quarantine.fetch_fork_sha(runner, fork_url, head_sha).await {
+    // Credential scope for the fork fetch (CAD-152): the fork's
+    // own owner/repo, derived from the same `head_repo` identity
+    // `resolve_fork_remote` built `fork_url` from. A malformed
+    // identity stays empty — fail-closed under App auth (denied),
+    // seeded broker without (unchanged legacy behaviour).
+    let fork_identity = head_repo.split_once('/').map_or_else(
+        || RepositoryId {
+            owner: String::new(),
+            repo: String::new(),
+        },
+        |(owner, repo)| RepositoryId {
+            owner: owner.to_string(),
+            repo: repo.to_string(),
+        },
+    );
+    if let Err(err) = quarantine
+        .fetch_fork_sha(runner, fork_url, head_sha, &fork_identity)
+        .await
+    {
         let _ = ForkQuarantine::remove(&quarantine, runner).await;
         return Err(err);
     }

@@ -1661,7 +1661,15 @@ async fn fork_retry_reuses_quarantine_production_mirror_never_consulted() {
     .await
     .expect("quarantine clone created");
     quarantine
-        .fetch_fork_sha(&fixture.runner, &fork_url, &head_sha)
+        .fetch_fork_sha(
+            &fixture.runner,
+            &fork_url,
+            &head_sha,
+            &caduceus::review::RepositoryId {
+                owner: "forkuser".to_string(),
+                repo: "r".to_string(),
+            },
+        )
         .await
         .expect("fork head sha fetched into the quarantine");
     let _merge_base = quarantine
