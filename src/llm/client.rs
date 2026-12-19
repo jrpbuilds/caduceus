@@ -243,8 +243,9 @@ impl std::fmt::Debug for ReqwestChatClient {
 
 /// Gateway-base validation shared by [`ReqwestChatClient::new`]
 /// and `sandbox.base_url` load validation (OCI model parity
-/// slice 1, #710): http/https scheme, http only for
-/// loopback/private/single-label hosts, no userinfo, no
+/// slice 1, #710): http/https scheme, http only for loopback,
+/// private, or link-local IPs, localhost, single-label hosts,
+/// and `.local`/`.lan`/`.internal`/`.home` suffixes; no userinfo, no
 /// query/fragment, and the path must not end with the
 /// `/chat/completions` endpoint itself (trim-then-suffix, so a
 /// trailing slash does not disguise the endpoint). Returns the

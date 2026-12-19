@@ -846,12 +846,13 @@ pub fn resolve_with_env(
     // verbatim — no normalization). Undeclared ⇒ remove the name
     // so neither a `pass_env` residue nor daemon-env inheritance
     // can shadow the declaration state.
-    let conditional: [(&str, &Option<String>); 3] = [
-        ("CADUCEUS_SANDBOX_MODEL", &sandbox.model),
-        ("CADUCEUS_SANDBOX_BASE_URL", &sandbox.base_url),
-        ("CADUCEUS_SANDBOX_VERIFIER_MODEL", &sandbox.verifier_model),
-    ];
-    for (key, declared) in conditional {
+    let declared_values: [&Option<String>; CONDITIONAL_ENV_KEYS.len()] =
+        [&sandbox.model, &sandbox.base_url, &sandbox.verifier_model];
+    for (key, declared) in CONDITIONAL_ENV_KEYS
+        .iter()
+        .copied()
+        .zip(declared_values.iter())
+    {
         match declared {
             Some(value) => {
                 environment.insert(key.to_string(), value.clone());
