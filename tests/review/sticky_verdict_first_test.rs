@@ -147,13 +147,13 @@ fn verdict_line_fail_blocking_singular_and_provisional() {
     );
 
     // Singular warning/suggestion counts stay singular.
-    let review = review(vec![
+    let review_all = review(vec![
         finding("b", Severity::Blocking),
         finding("w", Severity::Warning),
         finding("s", Severity::Suggestion),
     ]);
     let m = gated_meta();
-    let a = render_sticky_comment_v3(&input(&review, Some(&m)));
+    let a = render_sticky_comment_v3(&input(&review_all, Some(&m)));
     assert!(
         a.contains("## ❌ Auto review: FAIL — 1 blocking, 1 warning, 1 suggestion"),
         "singular counts:\n{a}"
@@ -308,11 +308,7 @@ fn no_thematic_breaks_between_details_blocks() {
     ]);
     let m = gated_meta();
     let a = render_sticky_comment_v3(&input(&review, Some(&m)));
-    assert_eq!(
-        a.matches("\n---\n\n").count(),
-        0,
-        "no separators:\n{a}"
-    );
+    assert_eq!(a.matches("\n---\n\n").count(), 0, "no separators:\n{a}");
     assert_eq!(a.matches("<details>").count(), 3, "all blocks render");
 }
 
@@ -335,10 +331,7 @@ fn footer_tokens_only_table_and_provenance_line() {
         "absent verifier leg is a dash, never zero:\n{a}"
     );
     assert!(a.contains("| Synth | — | — |"), "synth row:\n{a}");
-    assert!(
-        a.contains("| **Total** | | 150 |"),
-        "pooled total:\n{a}"
-    );
+    assert!(a.contains("| **Total** | | 150 |"), "pooled total:\n{a}");
     assert!(
         a.contains("Engine `caduceus-engine-1` · 3 tool calls"),
         "provenance line:\n{a}"

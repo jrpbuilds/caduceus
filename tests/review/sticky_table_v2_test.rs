@@ -122,10 +122,7 @@ fn render_is_byte_identical_and_keeps_header_invariants() {
         "heading: {a}"
     );
     assert!(a.contains("Reviewed `aaaaaaaaaaaa`"), "meta line: {a}");
-    assert!(
-        a.contains("provisional: no verifier yet"),
-        "B7 label: {a}"
-    );
+    assert!(a.contains("provisional: no verifier yet"), "B7 label: {a}");
 }
 
 #[test]
@@ -738,10 +735,7 @@ fn grouped_figures_render_in_footer() {
             a.contains(&format!("| **Total** | | {grouped_total} |")),
             "grouped total figure"
         );
-        assert!(
-            a.contains("1,234 tool calls"),
-            "grouped tool-call figure"
-        );
+        assert!(a.contains("1,234 tool calls"), "grouped tool-call figure");
     }
 }
 
