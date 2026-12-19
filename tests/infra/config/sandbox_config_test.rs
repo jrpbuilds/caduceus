@@ -680,6 +680,11 @@ fn base_url_acceptance_matrix() {
         "http://[::1]:8080",
         "http://localhost:11434/v1",
         "http://192.168.1.20/v1",
+        "http://169.254.1.20/v1",
+        "http://printer.local/v1",
+        "http://gw.lan:8080/v1",
+        "http://svc.internal/v1",
+        "http://nas.home/v1",
     ] {
         let cfg = load(&with_model_fields(&format!("  base_url: {value:?}\n")))
             .unwrap_or_else(|e| panic!("base_url {value:?} must load; got: {e:?}"));
