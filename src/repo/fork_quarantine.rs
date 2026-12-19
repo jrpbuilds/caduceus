@@ -168,9 +168,18 @@ impl ForkQuarantine {
         // Clone once (idempotent). `--bare --no-tags` matches the
         // mirror primitive; no refspec beyond the base branch is
         // fetched, so the quarantine starts from trusted objects only.
+        // The clone resolves a per-repo credential for the BASE
+        // repository through the git-transport pipe (CAD-152, the
+        // same fail-closed semantics as `BareMirror` fetch): under
+        // a GitHub App provider a resolution failure denies the
+        // credential entirely — never the seeded operator token.
+        let base_identity = RepositoryId {
+            owner: owner.to_string(),
+            repo: repo.to_string(),
+        };
         if !path.join("HEAD").exists() {
             let output = runner
-                .run_args(
+                .run_args_with_repo_credential(
                     "fork-quarantine-clone",
                     [
                         "clone",
@@ -179,6 +188,7 @@ impl ForkQuarantine {
                         base_url,
                         &path.to_string_lossy(),
                     ],
+                    &base_identity,
                 )
                 .await?;
             if output.cancelled {
@@ -226,6 +236,16 @@ impl ForkQuarantine {
     /// ref, no wildcard refspec. The fork URL is the ONLY thing that
     /// ever touches the quarantine clone.
     ///
+    /// `fork_identity` is the credential scope for `fork_url` (the
+    /// fork's owner/repo): the fetch resolves a per-repo credential
+    /// for it through the git-transport pipe (CAD-152, same
+    /// fail-closed semantics as `BareMirror` fetch) — under a
+    /// GitHub App provider a resolution failure denies the
+    /// credential entirely, never falling back to the seeded token.
+    /// Public forks need no credential, so a denied (credential-less)
+    /// fetch still succeeds against them; private forks resolve
+    /// only when the App is installed on the fork's owner.
+    ///
     /// Reject-on-unavailable mirrors `BareMirror::fetch_sha`: a
     /// fetch failure for a SHA that is not already present locally
     /// surfaces as [`CaduceusError::HeadShaUnavailable`].
@@ -234,9 +254,10 @@ impl ForkQuarantine {
         runner: &GitRunner,
         fork_url: &str,
         head_sha: &str,
+        fork_identity: &RepositoryId,
     ) -> CaduceusResult<()> {
         let output = runner
-            .run_args(
+            .run_args_with_repo_credential(
                 "fork-quarantine-fetch",
                 [
                     "-C",
@@ -245,6 +266,7 @@ impl ForkQuarantine {
                     fork_url,
                     head_sha,
                 ],
+                fork_identity,
             )
             .await?;
         if output.cancelled {
