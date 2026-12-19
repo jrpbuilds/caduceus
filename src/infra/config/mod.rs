@@ -2825,19 +2825,17 @@ fn resolve_sandbox(raw: RawSandboxConfig, errors: &mut Vec<String>) -> SandboxCo
     // explicit-but-empty is a load error, never silently
     // undeclared; declared values are stored trimmed (padding
     // never reaches the worker env) and otherwise verbatim.
-    let declared_field = |value: Option<String>,
-                          field: &'static str,
-                          errors: &mut Vec<String>|
-     -> Option<String> {
-        let value = value?;
-        let trimmed = value.trim().to_string();
-        if trimmed.is_empty() {
-            errors.push(format!("{field} must not be empty when declared"));
-            None
-        } else {
-            Some(trimmed)
-        }
-    };
+    let declared_field =
+        |value: Option<String>, field: &'static str, errors: &mut Vec<String>| -> Option<String> {
+            let value = value?;
+            let trimmed = value.trim().to_string();
+            if trimmed.is_empty() {
+                errors.push(format!("{field} must not be empty when declared"));
+                None
+            } else {
+                Some(trimmed)
+            }
+        };
     let model = declared_field(raw.model, "sandbox.model", errors);
     let verifier_model = declared_field(raw.verifier_model, "sandbox.verifier_model", errors);
     if verifier_model.is_some() && model.is_none() {

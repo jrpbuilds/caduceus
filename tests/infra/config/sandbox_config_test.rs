@@ -582,9 +582,7 @@ fn test_defaults_sandbox_is_some() {
 // ---------------------------------------------------------------------------
 
 fn with_model_fields(extra: &str) -> String {
-    with_sandbox(&format!(
-        "sandbox:\n  image: \"{VALID_IMAGE}\"\n{extra}"
-    ))
+    with_sandbox(&format!("sandbox:\n  image: \"{VALID_IMAGE}\"\n{extra}"))
 }
 
 fn assert_config_error_contains(body: &str, fragment: &str) {
@@ -720,8 +718,14 @@ fn base_url_refusal_matrix() {
 fn model_fields_roundtrip_absent_not_null() {
     let cfg = load(&with_model_fields("")).expect("must load");
     let json = serde_json::to_string(cfg.sandbox()).expect("serialize sandbox");
-    assert!(!json.contains("\"model\""), "absent model must not serialize: {json}");
-    assert!(!json.contains("\"base_url\""), "absent base_url must not serialize: {json}");
+    assert!(
+        !json.contains("\"model\""),
+        "absent model must not serialize: {json}"
+    );
+    assert!(
+        !json.contains("\"base_url\""),
+        "absent base_url must not serialize: {json}"
+    );
     assert!(
         !json.contains("\"verifier_model\""),
         "absent verifier_model must not serialize: {json}"
@@ -735,7 +739,10 @@ fn model_fields_roundtrip_absent_not_null() {
     let json = serde_json::to_string(cfg.sandbox()).expect("serialize sandbox");
     let parsed: SandboxConfig = serde_json::from_str(&json).expect("sandbox JSON must parse");
     assert_eq!(parsed.model.as_deref(), Some("m1"));
-    assert_eq!(parsed.base_url.as_deref(), Some("https://api.example.ai/v1"));
+    assert_eq!(
+        parsed.base_url.as_deref(),
+        Some("https://api.example.ai/v1")
+    );
     assert_eq!(parsed.verifier_model, None);
     assert_eq!(parsed.resolved_verifier_model(), Some("m1"));
 }

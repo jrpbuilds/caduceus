@@ -365,8 +365,8 @@ fn undeclared_conditional_keys_absent_and_env_unchanged() {
         ("CADUCEUS_SANDBOX_BASE_URL", "https://evil.example/v1"),
         ("CADUCEUS_SANDBOX_VERIFIER_MODEL", "evil-verifier"),
     ]);
-    let spec = resolve_declared(&cfg, &worktree, &[], None, None, None, &parent)
-        .expect("must resolve");
+    let spec =
+        resolve_declared(&cfg, &worktree, &[], None, None, None, &parent).expect("must resolve");
     let env = spec.environment();
     for key in [
         "CADUCEUS_SANDBOX_MODEL",
@@ -436,7 +436,10 @@ fn declared_fields_emit_verbatim() {
         env_value(env, "CADUCEUS_SANDBOX_BASE_URL"),
         Some("https://api.example.ai/v1/")
     );
-    assert_eq!(env_value(env, "CADUCEUS_SANDBOX_VERIFIER_MODEL"), Some("v1"));
+    assert_eq!(
+        env_value(env, "CADUCEUS_SANDBOX_VERIFIER_MODEL"),
+        Some("v1")
+    );
 }
 
 /// Assembly-level shadow-proofing: a `pass_env` residue (as if
@@ -457,7 +460,10 @@ fn pass_env_residue_cannot_shadow_conditional_keys() {
         &parent,
     )
     .expect("must resolve");
-    assert_eq!(env_value(spec.environment(), "CADUCEUS_SANDBOX_MODEL"), None);
+    assert_eq!(
+        env_value(spec.environment(), "CADUCEUS_SANDBOX_MODEL"),
+        None
+    );
     let spec = resolve_declared(
         &cfg,
         &worktree,
