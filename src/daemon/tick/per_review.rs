@@ -2027,6 +2027,19 @@ struct ReviewCommentUserWire {
     login: Option<String>,
 }
 
+/// Test seam: the zero-Ok partial finish, mirroring
+/// [`finish_zero_ok_partial`] exactly.
+pub async fn finish_zero_ok_partial_for_tests(
+    cfg: Config,
+    guard: &mut ReviewRunGuard,
+    target: &ReviewTarget,
+    run_id: &str,
+    class: crate::daemon::orchestration::FailureClass,
+    degraded_text: &str,
+) -> CaduceusResult<TickOutcome> {
+    finish_zero_ok_partial(&cfg, guard, target, run_id, class, degraded_text).await
+}
+
 /// Test seam: the review-side router with an explicit config,
 /// mirroring `handle_infra_or_retry_for_tests` for the issue guard.
 /// Public so integration tests can prove the routing
