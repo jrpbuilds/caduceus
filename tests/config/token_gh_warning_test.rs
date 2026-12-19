@@ -4,8 +4,9 @@
 //! (Phase 3 Steps S3.2a): the warning names the deprecation,
 //! never carries credential material, fires only when
 //! resolution actually lands on the `gh` rung, and adds NO
-//! doctor surface. App-configured, YAML, and env paths are
-//! unaffected.
+//! doctor surface. App-configured and env paths are
+//! unaffected. (The YAML rung was deleted in S3.2b and now
+//! fails load; pinned in config_token_resolution_test.)
 //!
 //! Capture discipline mirrors tests/tick/merge_watch_test.rs:
 //! every test is #[serial] (callsite interest is process-wide
@@ -136,24 +137,6 @@ fn env_rungs_do_not_warn() {
             "{var} path must not warn:\n{body}"
         );
     }
-}
-
-#[test]
-#[serial]
-fn explicit_config_rung_does_not_warn() {
-    let mut cfg = Config::test_defaults(&tempdir("gh-warn-yaml"));
-    cfg.github_token = Some("yaml-token".to_string());
-    let env = MapEnv::with(&[]);
-    let runner = succeeding_gh("gh-token");
-    let body = with_warn_capture("gh-warn-yaml-capture", || {
-        let resolved = resolve_token_chain(&cfg, &env, &runner).expect("yaml resolves");
-        assert_eq!(resolved.source, TokenSource::ExplicitConfig);
-        assert_eq!(resolved.token, "yaml-token");
-    });
-    assert!(
-        !body.contains("deprecat"),
-        "explicit-config path must not warn:\n{body}"
-    );
 }
 
 #[test]

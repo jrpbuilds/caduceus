@@ -57,7 +57,6 @@ fn load_with_context_explicit_env_authoritative() {
         r#"
         worker_command: ["python3", "/from/explicit.py"]
         reduced_containment_acknowledged: true
-        github_token: "test-token-stub"
         "#,
     );
     let hermes_dir = root.join("hermes");
@@ -76,7 +75,10 @@ fn load_with_context_explicit_env_authoritative() {
         caduceus_dry_run: None,
         ..RawEnv::default()
     };
-    let cfg = Config::load_with_context(&env).expect("explicit path wins");
+    let cfg = with_env(
+        &[("CADUCEUS_GITHUB_TOKEN", Some("test-token-stub"))],
+        || Config::load_with_context(&env).expect("explicit path wins"),
+    );
     assert_eq!(
         cfg.worker_command.get(1).map(String::as_str),
         Some("/from/explicit.py")
@@ -157,7 +159,6 @@ fn load_with_context_hermes_then_standalone_fallback() {
         caduceus:
           worker_command: ["python3", "/from/hermes.py"]
           reduced_containment_acknowledged: true
-          github_token: "test-token-stub"
         "#,
     );
 
@@ -167,7 +168,10 @@ fn load_with_context_hermes_then_standalone_fallback() {
         caduceus_dry_run: None,
         ..RawEnv::default()
     };
-    let cfg = Config::load_with_context(&env).expect("hermes config loads");
+    let cfg = with_env(
+        &[("CADUCEUS_GITHUB_TOKEN", Some("test-token-stub"))],
+        || Config::load_with_context(&env).expect("hermes config loads"),
+    );
     assert_eq!(
         cfg.worker_command.get(1).map(String::as_str),
         Some("/from/hermes.py")
@@ -209,7 +213,6 @@ fn load_resolves_default_worker_to_hermes_home_bridge() {
         caduceus:
           poll_interval_seconds: 60
           reduced_containment_acknowledged: true
-          github_token: "test-token-stub"
         "#,
     );
 
@@ -219,7 +222,10 @@ fn load_resolves_default_worker_to_hermes_home_bridge() {
         caduceus_dry_run: None,
         ..RawEnv::default()
     };
-    let cfg = Config::load_with_context(&env).expect("config loads with default bridge");
+    let cfg = with_env(
+        &[("CADUCEUS_GITHUB_TOKEN", Some("test-token-stub"))],
+        || Config::load_with_context(&env).expect("config loads with default bridge"),
+    );
     assert_eq!(
         cfg.worker_command.first().map(String::as_str),
         Some("python3"),

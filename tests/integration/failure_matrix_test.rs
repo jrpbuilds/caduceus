@@ -146,7 +146,7 @@ impl IsolatedState {
 
     fn write_config(&self, worker: &WorkerScript, poll_interval_seconds: u64, dry_run: bool) {
         let yaml = format!(
-            "caduceus:\n  state_dir: \"{}\"\n  api_base: \"{}\"\n  github_token: \"ghp_test_token_xyz\"\n  poll_interval_seconds: {}\n  worker_command:\n    - \"{}\"\n  dry_run: {}\n  reduced_containment_acknowledged: true\n",
+            "caduceus:\n  state_dir: \"{}\"\n  api_base: \"{}\"\n  poll_interval_seconds: {}\n  worker_command:\n    - \"{}\"\n  dry_run: {}\n  reduced_containment_acknowledged: true\n",
             self.state_dir.display(),
             self.api_base,
             poll_interval_seconds,
@@ -189,6 +189,7 @@ impl IsolatedState {
 fn spawn_daemon(state: &IsolatedState, args: &[&str]) -> std::process::Child {
     Command::new(require_daemon_binary())
         .env("CADUCEUS_CONFIG", &state.config_path)
+        .env("CADUCEUS_GITHUB_TOKEN", "ghp_test_token_xyz")
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())

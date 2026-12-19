@@ -813,7 +813,7 @@ Items marked *(pending slice)* are decided here, not yet code.
   App block, static-chain failure keeps the pre-App
   warn-and-continue behaviour; doctor surfaces the cause.)
   *(env→`gh` load-time deprecation warning shipped in S3.2a; YAML rung deletion:
-  pending S3.2b.)*
+  shipped in S3.2b.)*
 - Ψ rule (from #693): pagination/credential identity is
   derived from the original request, never from response
   `Link` URL shape; empty identity under App auth is refused
