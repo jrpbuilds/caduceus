@@ -104,6 +104,7 @@ fn usage_response(body: &str, model: &str, total: u64) -> ChatResponse {
         upstream_micro_usd: None,
         is_byok: None,
         legs_complete: false,
+        ..Default::default()
     });
     response
 }
@@ -1169,6 +1170,7 @@ async fn synth_usage_joins_all_stages_totals() {
         upstream_micro_usd: None,
         is_byok: None,
         legs_complete: false,
+        ..Default::default()
     });
     let client = StageClient::with_verifier(
         vec![usage_response(FINDING_JSON, "fake-model", 100)],

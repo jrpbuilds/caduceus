@@ -1160,6 +1160,17 @@ pub async fn run_engine<C: ChatClient>(
         meta,
     };
 
+    // T5c remainder (#737): the synth usage list mirrors the
+    // retained completed-call row (a `None` placeholder when
+    // no launched send produced a usable usage row — all
+    // failed before a response, or the response carried no
+    // usage); empty when synth never launched. The meta
+    // pooling above is unchanged.
+    let synth_usage_responses = if synth_stage.attempts == 0 {
+        Vec::new()
+    } else {
+        vec![synth_stage.usage.clone()]
+    };
     let capture = capture::assemble_capture(capture::CaptureAssembly {
         run_id: ulid::Ulid::generate().to_string(),
         meta_stamp: &result.meta,
@@ -1195,6 +1206,17 @@ pub async fn run_engine<C: ChatClient>(
         },
         leg_weight_stage: capture::LEG_WEIGHT_STAGE_REPORTING.to_string(),
         leg_weight_stamp: capture::leg_weight_stamp(finder_rates, verifier_rates),
+        synth_usage_responses,
+        // T5 echoes (#737): resolved preset + prep target trio,
+        // recorded verbatim (visibility only). The T5b diff-size
+        // echoes ride the v12 prep facts above (same prep values
+        // under their shorter names — deduped on rebase to v13).
+        budget_preset: crate::infra::config::review_budget_preset(inputs.voice_cfg)
+            .as_str()
+            .to_string(),
+        pull_request: prep.target.pull_request,
+        head_sha: prep.target.head_sha.clone(),
+        merge_base_sha: prep.target.merge_base.clone(),
     });
 
     validate_review_result_v3(&result).map_err(|e| {

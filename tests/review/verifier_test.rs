@@ -89,6 +89,7 @@ fn json_response(body: &str) -> CaduceusResult<ChatResponse> {
             upstream_micro_usd: None,
             is_byok: None,
             legs_complete: false,
+            ..Default::default()
         }),
         model: "fake-model".to_string(),
         finish_reason: Some("stop".to_string()),
@@ -1849,6 +1850,7 @@ async fn l4_repair_guard_uses_stage_accumulation() {
             upstream_micro_usd: None,
             is_byok: None,
             legs_complete: false,
+            ..Default::default()
         });
         Ok(r)
     }
@@ -1909,6 +1911,7 @@ async fn l4_stage_before_seeds_stage_accumulation() {
             upstream_micro_usd: None,
             is_byok: None,
             legs_complete: false,
+            ..Default::default()
         });
         Ok(r)
     }

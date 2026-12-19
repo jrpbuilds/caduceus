@@ -634,7 +634,11 @@ pub struct TokenUsage {
     /// Charged cost as reported by the gateway (post-discount /
     /// credit semantics vary by provider) in integer micro-USD:
     /// telemetry and divergence signal only — never the judging
-    /// basis under the fairness rule.
+    /// basis under the fairness rule. T5f decision (#737): the
+    /// field is KEPT for that divergence signal and pinned
+    /// unread by every judging/pricing path; removal was
+    /// rejected because pre-v13 captures carrying the key must
+    /// keep deserialising under `deny_unknown_fields`.
     #[serde(default)]
     pub reported_charged_micro_usd: Option<u64>,
     /// Upstream-undiscounted inference cost where the gateway
@@ -652,6 +656,95 @@ pub struct TokenUsage {
     /// [`legs_incomplete_reason`] for the incomplete causes.
     #[serde(default)]
     pub legs_complete: bool,
+    /// Per-response tool-call count as parsed from the wire
+    /// (distinct ids after accumulation; T5a). The finder loop
+    /// re-stamps it from the consumed response so non-wire
+    /// clients (worker/fake) record the same figure. `0` on
+    /// manually constructed rows and pre-v13 payloads. The six
+    /// T5 fields below all skip serialisation at their default
+    /// so the v3 review-result wire shape is unchanged for
+    /// older readers (defaults restore them on read).
+    #[serde(default, skip_serializing_if = "u32_is_zero")]
+    pub tool_calls: u32,
+    /// Absent-leg codes stamped at the wire extract seam
+    /// (T5d); empty only when every leg was reported and the
+    /// reported total reconciles (or no total was reported;
+    /// also empty on manually constructed rows). Codes, in
+    /// emission order: `input_uncached_absent`,
+    /// `cache_read_absent`, `cache_write_absent`,
+    /// `output_visible_absent`, `reasoning_absent`,
+    /// `legs_sum_mismatch` (which can appear with every leg
+    /// present). Non-empty does
+    /// NOT imply `legs_complete == false`: under conditional
+    /// completeness (#753) a reconciled row names its absent
+    /// legs here while the flag reads true — the coarse
+    /// cause mirroring the flag is [`legs_incomplete_reason`],
+    /// these codes are the per-leg detail. Visibility only —
+    /// nothing keys behaviour off this list.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub legs_incomplete_reasons: Vec<String>,
+    /// Finder-loop prompt-part byte sizes at send time (T5e
+    /// prefix-cache measurement hooks, #745 prerequisite):
+    /// prime messages (built once per lane), the history side
+    /// (rounds, nudges, tool results as resent after any diet
+    /// pass), and the tool-schema payload. Byte counts are a
+    /// served-size proxy (content/tool-call bytes, plus any
+    /// preserved extra fields), not token counts. `None`
+    /// outside the tool loop (verifier/synth/single-pass) and
+    /// on pre-v13 payloads.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_prime_bytes: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_history_bytes: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_schema_bytes: Option<u32>,
+    /// Whether the diet pass rewrote at least one newly-dieted
+    /// tool result immediately before this send (T5e hook for
+    /// the diet-rewrite miss share; loop rounds only).
+    #[serde(default, skip_serializing_if = "bool_is_false")]
+    pub diet_rewrote_before_send: bool,
+}
+
+/// `skip_serializing_if` predicates for the T5 `TokenUsage`
+/// fields: rows at the default keep the pre-T5 wire shape.
+fn u32_is_zero(value: &u32) -> bool {
+    *value == 0
+}
+
+fn bool_is_false(value: &bool) -> bool {
+    !*value
+}
+
+impl TokenUsage {
+    /// Derive the T5d absent-leg codes for this row from its
+    /// own leg presence and the total reconciliation, in the
+    /// documented emission order. Unconditional (see the
+    /// field doc on conditional completeness): pure field
+    /// inspection, stamped at extract; tests pin per shape.
+    pub fn derive_legs_incomplete_reasons(&self) -> Vec<String> {
+        let mut reasons = Vec::new();
+        if self.input_uncached.is_none() {
+            reasons.push("input_uncached_absent".to_string());
+        }
+        if self.cache_read.is_none() {
+            reasons.push("cache_read_absent".to_string());
+        }
+        if self.cache_write.is_none() {
+            reasons.push("cache_write_absent".to_string());
+        }
+        if self.output_visible.is_none() {
+            reasons.push("output_visible_absent".to_string());
+        }
+        if self.reasoning.is_none() {
+            reasons.push("reasoning_absent".to_string());
+        }
+        if let Some(total) = self.total_tokens {
+            if self.reported_legs_sum() != total {
+                reasons.push("legs_sum_mismatch".to_string());
+            }
+        }
+        reasons
+    }
 }
 
 impl TokenUsage {

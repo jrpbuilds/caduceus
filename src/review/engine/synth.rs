@@ -93,6 +93,7 @@ pub fn aggregate_usage_and_counts(
             upstream_micro_usd: None,
             is_byok: None,
             legs_complete: false,
+            ..TokenUsage::default()
         })
     };
     (usage, counts)
