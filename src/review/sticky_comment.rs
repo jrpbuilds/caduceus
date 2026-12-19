@@ -1145,9 +1145,9 @@ pub fn render_sticky_comment_v3(input: &RenderInputV3<'_>) -> String {
         .filter(|bare| !bare.is_empty())
     {
         let needle = neutralise_model_text(
-            &crate::review::engine::static_analysis::redact_all_credential_patterns(&format!(
-                "**Incomplete review:** {bare}\n\n"
-            )),
+            &crate::review::engine::static_analysis::redact_all_credential_patterns(
+                &crate::review::engine::synth::degraded_paragraph(bare),
+            ),
         );
         summary = summary.replace(&needle, "");
     }
