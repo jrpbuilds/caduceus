@@ -375,6 +375,17 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/).
   the stage's captured responses, and its USD figures
   (stage rows and Total) render at the same cents level.
   Accounting is untouched.
+- **Append-only history shaping (#745 2a candidate).** The
+  finder loop's history diet now shapes tool results in
+  final form at first append (winner selection unchanged:
+  newest-per-key, priority fill, 160 KiB byte bound) and
+  never rewrites already-sent messages, so each round's
+  request extends the previous prefix instead of mutating
+  its middle. Results kept verbatim at append stay verbatim
+  even if later rounds would evict them; the token ceiling
+  remains the hard bound. Candidate pending the #740
+  paired-replay adoption gate; diet frequency/scope
+  reduction (2b) is not included.
 - **Finder bucket token walls re-rated to the measured
   burn rate (#608).** Token walls rise from
   1.3M/1.8M/2.6M/3.4M to 2.2M/3.1M/4.0M/5.3M

@@ -219,22 +219,42 @@ async fn harness_inner(root: &Path, extra_files: &[(&str, &str)]) -> Harness {
 /// (unchanged between base and head, so they never appear in
 /// `changed_files`) for the history-diet growth pin (#555).
 async fn harness_with_big_files(root: &Path) -> Harness {
-    harness_with_big_files_inner(root, false, 1200, 0).await
+    harness_with_big_files_inner(root, false, 1200, 0, false).await
 }
 
 /// Medium variant (CAD-66): 400 short lines per file, so a
 /// served read is ~19 KiB numbered — several fit under the
 /// diet byte bound while the count cap still binds.
 async fn harness_with_medium_files(root: &Path) -> Harness {
-    harness_with_big_files_inner(root, false, 400, 0).await
+    harness_with_big_files_inner(root, false, 400, 0, false).await
 }
 
-/// Wide variant (CAD-66 worst case): 400 lines padded to
-/// ~185 chars, so each served read hits the 64 KiB tool cap
-/// (~69 KiB numbered) — five retained would blow the diet
-/// byte bound, which must bite instead.
-async fn harness_with_wide_files(root: &Path) -> Harness {
-    harness_with_big_files_inner(root, false, 400, 160).await
+/// Changed-wide variant (#745 2a shaping pin): the wide files
+/// are rewritten at head, so prep ranks them (equal churn ->
+/// path ascending). Append-time winner selection then fills
+/// the byte bound by priority, so a low-priority late append
+/// diets at append deterministically.
+async fn harness_with_changed_wide_files(root: &Path) -> Harness {
+    harness_with_big_files_inner(root, false, 400, 160, true).await
+}
+
+fn big_file_body(
+    n: usize,
+    marker_first_file: bool,
+    lines_per_file: usize,
+    pad_chars: usize,
+) -> String {
+    let mut body = String::new();
+    if n == 0 && marker_first_file {
+        body.push_str("[... earlier tool result truncated for token budget\n");
+    }
+    for i in 0..lines_per_file {
+        body.push_str(&format!(
+            "line {i} of big file {n} with padding text{}\n",
+            "x".repeat(pad_chars)
+        ));
+    }
+    body
 }
 
 /// `marker_first_file`: `src/big0.txt` opens with the diet
@@ -244,6 +264,7 @@ async fn harness_with_big_files_inner(
     marker_first_file: bool,
     lines_per_file: usize,
     pad_chars: usize,
+    changed_at_head: bool,
 ) -> Harness {
     let work = root.join("work");
     std::fs::create_dir_all(work.join("src")).expect("mkdir src");
@@ -254,16 +275,7 @@ async fn harness_with_big_files_inner(
     );
     std::fs::write(work.join("src/main.rs"), "fn main() {}\n").expect("write base");
     for n in 0..6 {
-        let mut body = String::new();
-        if n == 0 && marker_first_file {
-            body.push_str("[... earlier tool result truncated for token budget\n");
-        }
-        for i in 0..lines_per_file {
-            body.push_str(&format!(
-                "line {i} of big file {n} with padding text{}\n",
-                "x".repeat(pad_chars)
-            ));
-        }
+        let body = big_file_body(n, marker_first_file, lines_per_file, pad_chars);
         std::fs::write(work.join(format!("src/big{n}.txt")), body).expect("write big file");
     }
     let base = commit_all(&work, "base");
@@ -272,6 +284,13 @@ async fn harness_with_big_files_inner(
         "fn main() {\n    println!(\"world\");\n}\n",
     )
     .expect("write head");
+    if changed_at_head {
+        for n in 0..6 {
+            let mut body = big_file_body(n, marker_first_file, lines_per_file, pad_chars);
+            body.push_str("head change line\n");
+            std::fs::write(work.join(format!("src/big{n}.txt")), body).expect("rewrite big file");
+        }
+    }
     let head = commit_all(&work, "head");
 
     let remote = root.join("remote.git");
@@ -1130,12 +1149,13 @@ async fn growth_interleaved_rereads_complete_cleanly() {
 
 #[tokio::test]
 async fn reread_after_diet_truncation_is_excused() {
-    // CAD-66 A1: six distinct reads push the first result out
-    // of the retained window (five coverage keys, dieted to a
-    // stub in the resent history); re-issuing that identical
-    // read recovers the truncated evidence — a different
-    // observation (full vs stub), excused by the detector.
-    // The lane then emits cleanly instead of breaking.
+    // CAD-66 A1 under #745 2a shaping: six distinct reads
+    // fill the retained window, but append-only shaping
+    // never rewrites the first big0 serve (kept verbatim at
+    // its append) — re-issuing that identical read is a
+    // zero-growth repeat earning one strike (below the
+    // limit), so the lane still emits cleanly instead of
+    // breaking. (Baseline excused it as a diet recovery.)
     let root = tempdir("loop-diet-recovery");
     let h = harness_with_big_files(&root).await;
     let prep = prep_for(&h).await;
@@ -1384,15 +1404,17 @@ async fn loop_stats_lifetime_occurrence_cap_breaks() {
         stats.break_reason,
         CaptureLoopBreakReason::NoProgressOccurrence
     );
-    // The breaking 8th read follows a diet-excused big0
-    // re-serve (no new evidence), so it earns the lane's only
-    // strike on its way out — the lifetime arm, not strikes,
-    // is what breaks it.
+    // The breaking 8th main.rs read follows a big0 re-serve
+    // (no new evidence since round 13 either way — diet-
+    // excused under baseline eviction, a with-growth repeat
+    // under #745 append-only shaping), so it earns the
+    // lane's only strike on its way out — the lifetime arm,
+    // not strikes, is what breaks it.
     assert_eq!(stats.strikes_earned_total, 1);
     assert_eq!(stats.first_strike_round, Some(15));
     assert!(!stats.stall_nudge_fired, "break round never nudges");
-    assert_eq!(stats.repeat_events_total, 7);
-    assert_eq!(stats.repeat_pairs_distinct, 1);
+    assert_eq!(stats.repeat_events_total, 8);
+    assert_eq!(stats.repeat_pairs_distinct, 2);
     assert_eq!(stats.max_pair_occurrences, 8);
     assert_eq!(stats.rounds_run, 15);
     assert_eq!(stats.executed_calls, 15);
@@ -1712,13 +1734,16 @@ async fn loop_stats_evidence_stagnation_interleaved_breaks() {
     assert!(stats.final_pass_ran);
 }
 
-/// Gen-1 shape: counted recoveries (after the first per
-/// pair) must not reset the stagnation streak — interleaving
-/// cyclic recoveries with empty searches grows no evidence,
-/// so the stagnation bound breaks the lane at round 18
-/// instead of the recoveries clearing the streak forever.
+/// Gen-1 shape under #745 2a: cyclic re-reads are repeats-
+/// with-growth (no strikes — and no diet excuse either:
+/// append-only keeps their serves verbatim), but the
+/// evidence snapshot stagnates, so the stagnation arm
+/// breaks the lane at round 12 long before any interleaved
+/// empty search matters. (Under eviction dieting the
+/// counted recoveries advanced stagnation to a round-18
+/// break.)
 #[tokio::test]
-async fn loop_stats_counted_recoveries_advance_stagnation() {
+async fn loop_stats_recovery_cycle_breaks_via_stagnation() {
     let root = tempdir("loop-stats-recovery-stagnation");
     let h = harness_with_big_files(&root).await;
     let prep = prep_for(&h).await;
@@ -1732,24 +1757,13 @@ async fn loop_stats_counted_recoveries_advance_stagnation() {
             &format!(r#"{{"path":"src/big{n}.txt"}}"#),
         ));
     }
-    // Cycle 1: first recoveries (free, streak reset), then one
-    // evidence-free search. Cycle 2 reads big0..big4 are counted
-    // recoveries advancing the streak 2..6 — break at round 18.
+    // Cycle-1 re-reads (rounds 7-12) add no new evidence:
+    // six stagnant rounds break the lane at round 12,
+    // landing forced-final on the findings response queued
+    // right after (the empty search and further cycles of
+    // the baseline script are never reached — that
+    // precedence is the pin).
     for n in 0..6 {
-        id += 1;
-        script.push(tool_response(
-            &format!("c{id}"),
-            "read_file",
-            &format!(r#"{{"path":"src/big{n}.txt"}}"#),
-        ));
-    }
-    id += 1;
-    script.push(tool_response(
-        &format!("c{id}"),
-        "search",
-        r#"{"pattern":"zzz_absent_0"}"#,
-    ));
-    for n in 0..5 {
         id += 1;
         script.push(tool_response(
             &format!("c{id}"),
@@ -1773,7 +1787,7 @@ async fn loop_stats_counted_recoveries_advance_stagnation() {
         stats.break_reason,
         CaptureLoopBreakReason::NoProgressStagnation
     );
-    assert_eq!(stats.rounds_run, 18);
+    assert_eq!(stats.rounds_run, 12);
     assert!(stats.final_pass_ran);
 }
 
@@ -1825,11 +1839,14 @@ async fn loop_stats_rotating_absent_searches_stagnate() {
     assert!(stats.final_pass_ran);
 }
 
-/// #581 AC2d: a re-read recovering diet-truncated evidence
-/// is excused — counted in diet excuses, never as a repeat
-/// event, and the pair's occurrence count does not advance.
+/// #745 2a candidate: append-only shaping keeps the first
+/// big0 serve verbatim (kept at append, never rewritten), so
+/// its re-read is a genuine repeat — counted as a repeat
+/// event, never diet-excused. (The #581 AC2d excuse now only
+/// fires for results dieted at append; was
+/// `loop_stats_diet_excuse_counted` under eviction dieting.)
 #[tokio::test]
-async fn loop_stats_diet_excuse_counted() {
+async fn loop_stats_append_retained_reread_counts_as_repeat() {
     let root = tempdir("loop-stats-diet");
     let h = harness_with_big_files(&root).await;
     let prep = prep_for(&h).await;
@@ -1857,36 +1874,44 @@ async fn loop_stats_diet_excuse_counted() {
     .await
     .expect("diet-recovery lane completes cleanly");
     let stats = correctness_stats(&capture);
-    assert_eq!(stats.diet_excuses_taken, 1);
-    assert_eq!(stats.break_reason, CaptureLoopBreakReason::Clean);
-    assert_eq!(stats.repeat_events_total, 0, "excused repeats never count");
-    assert_eq!(stats.first_repeat_round, None);
     assert_eq!(
-        stats.max_pair_occurrences, 1,
-        "the excuse leaves the occurrence count unadvanced"
+        stats.diet_excuses_taken, 0,
+        "big0 was never dieted under append-only shaping"
     );
-    assert_eq!(stats.repeat_pairs_distinct, 0);
+    assert_eq!(stats.break_reason, CaptureLoopBreakReason::Clean);
+    assert_eq!(
+        stats.repeat_events_total, 1,
+        "the big0 re-read is a genuine repeat and must count"
+    );
+    assert_eq!(stats.first_repeat_round, Some(7));
+    assert_eq!(stats.max_pair_occurrences, 2);
+    assert_eq!(stats.repeat_pairs_distinct, 1);
     assert_eq!(stats.rounds_run, 8);
     assert_eq!(stats.executed_calls, 7);
     assert_eq!(stats.evidence_keys_distinct, 6);
     assert_eq!(stats.paths_read_distinct, 6);
 }
 
-/// F1 (#572): cyclic diet-recovery re-reads across 6 paths.
-/// Each re-read's previous result was diet-truncated, so the
-/// diet excuse applies — but recoveries after the first per
-/// pair count toward the occurrence counters and advance the
-/// stagnation streak, so the cycle breaks via the detector
-/// at round 18 (stagnation; the occurrence arm would bind at
-/// round 31) instead of running to the round wall. Findings
-/// survive the break.
+/// F1 (#572), reshaped by #745 2a: cyclic re-reads across 6
+/// paths. Append-only shaping keeps every serve verbatim,
+/// so cycle-2 re-reads are repeats-with-growth (evidence
+/// grew since each pair last occurred — no strikes, no diet
+/// excuse to count). But the evidence snapshot stagnates:
+/// six consecutive no-growth rounds (rounds 7-12) break the
+/// lane via the stagnation arm instead of the round wall.
+/// Findings survive the break. (Under eviction dieting this
+/// ran on diet-recovery excuses to the same arm at round
+/// 18, via counted recoveries advancing the streak.)
 #[tokio::test]
-async fn loop_stats_cyclic_recovery_breaks_via_detector() {
+async fn loop_stats_cyclic_repeats_break_via_stagnation() {
     let root = tempdir("loop-stats-cyclic-recovery");
     let h = harness_with_big_files(&root).await;
     let prep = prep_for(&h).await;
     let mut script: Vec<ChatResponse> = Vec::new();
-    for round in 0..18 {
+    // Twelve rounds script two full cycles; the stagnation
+    // break at round 12 then lands forced-final on the
+    // findings response queued right after.
+    for round in 0..12 {
         let n = round % 6;
         script.push(tool_response(
             &format!("c{}", round + 1),
@@ -1906,33 +1931,36 @@ async fn loop_stats_cyclic_recovery_breaks_via_detector() {
     .expect("cyclic lane completes via the final pass");
     assert_eq!(result.review.expect("review").findings.len(), 1);
     let stats = correctness_stats(&capture);
-    // Counted recoveries (from cycle 3) advance the stagnation
-    // streak, which reaches its limit at round 18 — before any
-    // pair's zero-growth counter would (round 31).
+    // No-growth rounds 7-12 advance the stagnation streak
+    // to its limit at round 12 (repeats-with-growth earn no
+    // strikes; every serve stayed verbatim, so no excuse
+    // either).
     assert_eq!(
         stats.break_reason,
         CaptureLoopBreakReason::NoProgressStagnation
     );
-    assert_eq!(stats.rounds_run, 18);
-    assert!(
-        stats.diet_excuses_taken >= 5,
-        "cycle ran on diet-recovery excuses: {}",
-        stats.diet_excuses_taken
+    assert_eq!(stats.rounds_run, 12);
+    assert_eq!(
+        stats.diet_excuses_taken, 0,
+        "append-only keeps cycle serves verbatim, so no excuse can fire"
     );
     assert!(stats.final_pass_ran);
 }
 
-/// Counted-recovery occurrence arm (#572 F1 regression pin):
-/// big0 is re-read after each block of 5 hit-searches (new
-/// evidence every block, so the stagnation streak resets and
-/// strikes never accumulate). Each big0 re-read is a diet
-/// recovery (5 newer keys evict it); recoveries after the
-/// first advance its counters, so the zero-growth occurrence
-/// cap breaks the lane at round 31 (5th recovery) via
-/// `NoProgressOccurrence` — the arm the pure cyclic fixture
-/// no longer reaches because stagnation binds first there.
+/// Growth-accompanied re-reads never break (#572 F1 pin,
+/// reshaped by #745 2a): big0 is re-read after each block of
+/// 5 hit-searches (new evidence every block, so strikes
+/// reset and the zero-growth occurrence counter never
+/// advances). Append-only shaping keeps big0 verbatim — its
+/// re-reads are genuine repeats, but each follows growth,
+/// so the lane completes clean. (Under eviction dieting
+/// the re-reads were diet recoveries whose counted-recov-
+/// ery arm broke the lane at round 31; that pathology —
+/// cycling to recover truncated evidence — cannot occur
+/// when sent bytes never mutate. Outer walls still bound
+/// the loop.)
 #[tokio::test]
-async fn loop_stats_counted_recoveries_break_via_occurrence_arm() {
+async fn loop_stats_growth_rereads_complete_clean() {
     let root = tempdir("loop-stats-counted-recovery-occurrence");
     let h = harness_with_big_files(&root).await;
     let prep = prep_for(&h).await;
@@ -1974,17 +2002,15 @@ async fn loop_stats_counted_recoveries_break_via_occurrence_arm() {
     .expect("counted-recovery lane completes via the final pass");
     assert_eq!(result.review.expect("review").findings.len(), 1);
     let stats = correctness_stats(&capture);
+    assert_eq!(stats.break_reason, CaptureLoopBreakReason::Clean);
+    assert_eq!(stats.rounds_run, 32);
+    assert_eq!(stats.executed_calls, 31);
+    assert_eq!(stats.diet_excuses_taken, 0);
     assert_eq!(
-        stats.break_reason,
-        CaptureLoopBreakReason::NoProgressOccurrence
+        stats.max_pair_occurrences, 6,
+        "first serve plus 5 growth-accompanied re-reads"
     );
-    assert_eq!(stats.rounds_run, 31);
-    assert_eq!(stats.diet_excuses_taken, 5);
-    assert_eq!(
-        stats.max_pair_occurrences, 5,
-        "first serve plus 4 counted recoveries"
-    );
-    assert!(stats.final_pass_ran);
+    assert!(!stats.final_pass_ran, "clean findings round, no final pass");
 }
 
 /// Bucket-scaled diet retention: under B1 budgets (8 retained
@@ -3525,13 +3551,14 @@ async fn blind_gateway_never_fires_token_ceiling() {
 }
 
 #[tokio::test]
-async fn history_diet_plateaus_prompt_growth() {
-    // #555/CAD-66: older retained tool results are truncated
-    // in the resent history once the five-key coverage window
-    // fills — per-round prompt growth bends to a plateau with
-    // an explicit marker, not quadratic resend. Eight reads
-    // (six distinct files, then two repeats) run past the
-    // window so the plateau is measured on dieted history.
+async fn history_shaping_is_append_only() {
+    // #745 2a candidate (supersedes the #555 plateau pin):
+    // prompt construction never mutates earlier bytes — tool
+    // results are shaped in final form at first append and
+    // every round's request extends the previous request's
+    // prefix. Eight reads (six distinct files, then two
+    // repeats) assert the append-only property directly on
+    // the wire requests.
     let root = tempdir("loop-diet");
     let h = harness_with_big_files(&root).await;
     let prep = prep_for(&h).await;
@@ -3605,17 +3632,38 @@ async fn history_diet_plateaus_prompt_growth() {
         sizes[1] - sizes[0] > 8192,
         "early growth is undieted (measurement sanity)"
     );
+    // Append-only (#745 2a): each round's request extends the
+    // previous round's prefix byte-for-byte — earlier
+    // messages never mutate, only appends grow the prompt.
+    for (prev, next) in lane_requests.windows(2).map(|w| (w[0], w[1])) {
+        assert!(
+            next.messages.len() >= prev.messages.len(),
+            "requests only append messages"
+        );
+        for (before, after) in prev.messages.iter().zip(next.messages.iter()) {
+            assert_eq!(
+                before.content, after.content,
+                "already-sent message bytes must never change between rounds"
+            );
+            assert_eq!(before.role, after.role);
+            assert_eq!(before.tool_call_id, after.tool_call_id);
+        }
+    }
+    // Growth is exactly the appended serves: sizes strictly
+    // increase while all eight verbatim serves ride along.
     assert!(
-        sizes[8] - sizes[7] < 8192,
-        "late growth plateaus under the diet"
+        sizes.windows(2).all(|w| w[1] > w[0]),
+        "append-only growth: {sizes:?}"
     );
-    assert!(
-        lane_requests[8].messages.iter().any(|m| {
-            m.content
-                .as_deref()
-                .is_some_and(|c| c.contains("truncated for token budget"))
-        }),
-        "truncation marker must reach the model"
+    let verbatim_serves = lane_requests[8]
+        .messages
+        .iter()
+        .filter_map(|m| m.content.as_deref())
+        .filter(|c| c.contains("line 399 of big file"))
+        .count();
+    assert_eq!(
+        verbatim_serves, 8,
+        "all eight read serves stay verbatim in history"
     );
 }
 
@@ -3637,8 +3685,10 @@ async fn diet_restores_closing_fence_before_forced_final() {
             )
         })
         .collect();
-    // Seventh read repeats big0 after the five-key coverage
-    // window has evicted (dieted) its first serve.
+    // Seventh read repeats big0. Zero retention (#745 2a
+    // shaping seam): every result diets at append, so a
+    // dieted serve is guaranteed on the wire without relying
+    // on eviction timing.
     queue.push(tool_response(
         "c6",
         "read_file",
@@ -3650,6 +3700,7 @@ async fn diet_restores_closing_fence_before_forced_final() {
     // come from the B9 forced-final call (tool_choice none).
     let budgets = LoopBudgets {
         max_rounds: 7,
+        diet_retain_keys: 0,
         ..LoopBudgets::default()
     };
     let (result, _capture) = run_engine(&client, &prep, &h.tools, &inputs(&h.cfg, budgets))
@@ -3706,13 +3757,12 @@ async fn diet_restores_closing_fence_before_forced_final() {
 #[tokio::test]
 async fn diet_truncates_body_containing_marker_text() {
     // #556 A1 marker bypass: a tool body that itself contains
-    // the diet-marker prefix must still be truncated once it
-    // falls out of the retain window — the marker is an output
-    // annotation only, never an input signal. Six distinct
-    // reads overflow the five-key coverage window, evicting
-    // big0 (CAD-66 §2).
+    // the diet-marker prefix must still be truncated when
+    // shaped — the marker is an output annotation only, never
+    // an input signal. Zero-retention budgets (#745 2a
+    // shaping seam) diet every result at append, big0 first.
     let root = tempdir("loop-diet-marker");
-    let h = harness_with_big_files_inner(&root, true, 1200, 0).await;
+    let h = harness_with_big_files_inner(&root, true, 1200, 0, false).await;
     let prep = prep_for(&h).await;
     let queue: Vec<ChatResponse> = (0..6)
         .map(|i| {
@@ -3727,6 +3777,7 @@ async fn diet_truncates_body_containing_marker_text() {
     let client = FakeClient::laned(queue, vec![], vec![], vec![verifier_confirmed()]);
     let budgets = LoopBudgets {
         max_rounds: 16,
+        diet_retain_keys: 0,
         ..LoopBudgets::default()
     };
     let (result, _capture) = run_engine(&client, &prep, &h.tools, &inputs(&h.cfg, budgets))
@@ -3796,10 +3847,12 @@ async fn diet_truncates_body_containing_marker_text() {
 #[tokio::test]
 async fn diet_coverage_keeps_newest_per_path_full() {
     // CAD-66 §2: retention is per distinct path, not plain
-    // recency. Reads f0,f1,f0,f2,f3: the older f0 result diets
-    // while newest-per-path f0, f1, f2, f3 all stay verbatim —
-    // under the old newest-3 recency window f1 would have
-    // been truncated and invited a re-read.
+    // recency. Reads f0,f1,f0,f2,f3: newest-per-path f0, f1,
+    // f2, f3 all stay verbatim — under the old newest-3
+    // recency window f1 would have been truncated and invited
+    // a re-read. #745 2a candidate (append-only shaping): the
+    // older f0 serve also stays verbatim — it was kept at its
+    // append and already-sent bytes are never rewritten.
     let root = tempdir("loop-diet-coverage");
     let h = harness_with_medium_files(&root).await;
     let prep = prep_for(&h).await;
@@ -3847,8 +3900,9 @@ async fn diet_coverage_keeps_newest_per_path_full() {
     );
     assert!(
         big0.iter()
-            .any(|c| c.len() < 1024 && c.contains("bytes omitted")),
-        "older same-path big0 result must diet"
+            .all(|c| c.len() > 4096 && c.contains("line 399 of big file 0")),
+        "append-only shaping: both big0 serves stay verbatim, \
+         already-sent results are never rewritten"
     );
     let big1 = tool_texts
         .iter()
@@ -3987,19 +4041,27 @@ async fn diet_keeps_priority_paths_verbatim_over_newer_low_priority() {
 }
 
 #[tokio::test]
-async fn diet_retained_set_respects_byte_bound_worst_case() {
-    // CAD-66 §2/lead objection 2: the retained-verbatim set is
-    // byte-bounded, not just count-bounded. Six wide reads
-    // (~69 KiB served each) would retain ~345 KiB under a
-    // count-only cap of five; the 160 KiB bound must bite,
-    // keeping the newest two full and dieting the rest.
+async fn diet_byte_bound_bites_at_append_under_shaping() {
+    // #745 2a candidate shaping (supersedes the CAD-66 §2
+    // retained-set byte-bound pin): winner selection still
+    // fills the 160 KiB bound by prep priority, but the
+    // truncation applies at append — a low-priority result
+    // appended after the bound fills diets immediately,
+    // while earlier appends that later lose their slot stay
+    // verbatim (already-sent bytes never rewrite). Reads
+    // run big5,big0,big1,big2 (~69 KiB served each, prep
+    // ranks big0 first): big0+big1 fill the bound, so big2
+    // diets at append; big5 loses its slot at big1's append
+    // yet must ride verbatim to the final round.
     let root = tempdir("loop-diet-byte-bound");
-    let h = harness_with_wide_files(&root).await;
+    let h = harness_with_changed_wide_files(&root).await;
     let prep = prep_for(&h).await;
-    let queue: Vec<ChatResponse> = (0..6)
-        .map(|i| {
+    let queue: Vec<ChatResponse> = [5usize, 0, 1, 2]
+        .iter()
+        .enumerate()
+        .map(|(round, &i)| {
             tool_response(
-                &format!("c{i}"),
+                &format!("c{}", round + 1),
                 "read_file",
                 &format!("{{\"path\":\"src/big{i}.txt\"}}"),
             )
@@ -4026,49 +4088,46 @@ async fn diet_retained_set_respects_byte_bound_worst_case() {
         .filter(|m| matches!(m.role, caduceus::llm::types::Role::Tool))
         .filter_map(|m| m.content.as_deref())
         .collect();
-    let full: Vec<&&str> = tool_texts.iter().filter(|c| c.len() > 8192).collect();
-    let full_bytes: usize = full.iter().map(|c| c.len()).sum();
-    assert!(
-        full.len() <= 5,
-        "count cap: at most five full results retained, saw {}",
-        full.len()
-    );
-    assert!(
-        full.len() == 1 || full_bytes <= 160 * 1024,
-        "byte bound: retained full set {full_bytes} bytes exceeds 160 KiB \
-         (newest-result exemption is the only escape)"
-    );
-    assert!(
+    let serve = |n: usize| -> &str {
         tool_texts
             .iter()
-            .any(|c| c.contains("truncated for token budget")),
-        "overflow results must diet with the marker"
-    );
+            .find(|c| c.contains(&format!("line 0 of big file {n}")))
+            .unwrap_or_else(|| panic!("big{n} serve must be in history"))
+    };
+    let big2 = serve(2);
     assert!(
-        tool_texts
-            .iter()
-            .any(|c| c.contains("of big file 5") && c.len() > 8192),
-        "newest wide result must stay verbatim"
+        big2.len() < 1024 && big2.contains("bytes omitted"),
+        "byte bound bites at append: low-priority big2 diets immediately ({} bytes)",
+        big2.len()
     );
+    for n in [0usize, 1, 5] {
+        let kept = serve(n);
+        assert!(
+            kept.len() > 8192 && kept.contains(&format!("of big file {n}")),
+            "big{n} appended within/at the bound stays verbatim \
+             (big5 keeps its append form despite later slot loss)"
+        );
+    }
 }
 
 #[tokio::test]
-async fn diet_byte_bound_still_binds_at_b3_retention_keys() {
-    // Bucket-scaled keys must not unbind the byte plateau: six
-    // wide reads (~69 KiB served each) under B3 budgets (12
-    // retained keys) still diet down to the 160 KiB retained
-    // bound, newest verbatim. This pins the invariant the
-    // bucket token walls were derived from (plateau tok/round
-    // unchanged by key scaling). Twin of
-    // `diet_retained_set_respects_byte_bound_worst_case`
-    // (default/B0 budgets).
+async fn diet_byte_bound_bites_at_append_at_b3_keys() {
+    // Bucket-scaled keys must not unbind the byte bound at
+    // append: reads big5,big0,big1,big2 (~69 KiB each) under
+    // B3 budgets (12 retained keys) still diet big2 at
+    // append once big0+big1 fill the 160 KiB bound by prep
+    // priority. Twin of
+    // `diet_byte_bound_bites_at_append_under_shaping`
+    // (default budgets).
     let root = tempdir("loop-diet-byte-bound-b3");
-    let h = harness_with_wide_files(&root).await;
+    let h = harness_with_changed_wide_files(&root).await;
     let prep = prep_for(&h).await;
-    let queue: Vec<ChatResponse> = (0..6)
-        .map(|i| {
+    let queue: Vec<ChatResponse> = [5usize, 0, 1, 2]
+        .iter()
+        .enumerate()
+        .map(|(round, &i)| {
             tool_response(
-                &format!("c{i}"),
+                &format!("c{}", round + 1),
                 "read_file",
                 &format!("{{\"path\":\"src/big{i}.txt\"}}"),
             )
@@ -4092,24 +4151,25 @@ async fn diet_byte_bound_still_binds_at_b3_retention_keys() {
         .filter(|m| matches!(m.role, caduceus::llm::types::Role::Tool))
         .filter_map(|m| m.content.as_deref())
         .collect();
-    let full: Vec<&&str> = tool_texts.iter().filter(|c| c.len() > 8192).collect();
-    let full_bytes: usize = full.iter().map(|c| c.len()).sum();
-    assert!(
-        full.len() == 1 || full_bytes <= 160 * 1024,
-        "160 KiB byte bound must still bite at B3 keys=12, saw {full_bytes} bytes verbatim"
-    );
-    assert!(
+    let serve = |n: usize| -> &str {
         tool_texts
             .iter()
-            .any(|c| c.contains("truncated for token budget")),
-        "overflow results must still diet with the marker at B3"
-    );
+            .find(|c| c.contains(&format!("line 0 of big file {n}")))
+            .unwrap_or_else(|| panic!("big{n} serve must be in history"))
+    };
+    let big2 = serve(2);
     assert!(
-        tool_texts
-            .iter()
-            .any(|c| c.contains("of big file 5") && c.len() > 8192),
-        "newest wide result must stay verbatim"
+        big2.len() < 1024 && big2.contains("bytes omitted"),
+        "160 KiB byte bound must still bite at append under B3 keys=12 ({} bytes)",
+        big2.len()
     );
+    for n in [0usize, 1, 5] {
+        let kept = serve(n);
+        assert!(
+            kept.len() > 8192 && kept.contains(&format!("of big file {n}")),
+            "big{n} stays verbatim under append-only shaping at B3"
+        );
+    }
 }
 
 /// Order-5 flip (twin of the lanes expired-entry pin,
