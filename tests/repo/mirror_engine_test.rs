@@ -297,3 +297,82 @@ async fn diff_names_and_diff_file_report_changed_paths_and_diffs() {
     let text = String::from_utf8_lossy(&main_diff);
     assert!(text.contains("+third world line"), "diff: {text}");
 }
+
+/// C5 argv-audit pin (#711): a pattern with a leading dash is
+/// searched as fixed-string literal text — the `-e` guard in
+/// `BareMirror::grep` keeps git from parsing it as a flag.
+#[tokio::test]
+async fn grep_dash_leading_pattern_is_fixed_literal() {
+    let root = tempdir("mirror-engine-grep-dash");
+    let (mirror, runner, _cfg, _base, head) = setup_c5_mirror(&root).await;
+    let hits = mirror
+        .grep(&runner, &head, "-n", 10)
+        .await
+        .expect("grep -n literal");
+    assert!(
+        format!("{hits:?}").contains("-n"),
+        "expected a literal -n hit: {hits:?}"
+    );
+}
+
+/// C5 argv-audit pin (#711): a path containing revision-syntax
+/// characters (`:` and a glob `*`) diffs correctly — the
+/// `:(literal)` pathspec in `BareMirror::diff_file` keeps git
+/// from parsing it as `<rev>:<path>` or glob syntax.
+#[tokio::test]
+async fn diff_file_colon_glob_path_is_literal() {
+    let root = tempdir("mirror-engine-diff-literal");
+    let (mirror, runner, _cfg, base, head) = setup_c5_mirror(&root).await;
+    let diff = mirror
+        .diff_file(&runner, &base, &head, "a:b*.txt")
+        .await
+        .expect("literal diff");
+    let text = String::from_utf8_lossy(&diff);
+    assert!(text.contains("+second"), "diff: {text}");
+}
+
+fn init_c5_remote(root: &Path) -> (std::path::PathBuf, String, String) {
+    let work = root.join("work-c5");
+    std::fs::create_dir_all(&work).expect("mkdir work");
+    run_command(
+        Command::new("git")
+            .current_dir(&work)
+            .args(["init", "-q", "-b", "main"]),
+    );
+    std::fs::write(work.join("notes.txt"), "plain\n").expect("write notes base");
+    std::fs::write(work.join("a:b*.txt"), "first\n").expect("write colon base");
+    let base = commit_all(&work, "base");
+    std::fs::write(work.join("notes.txt"), "use the -n flag here\n").expect("write notes head");
+    std::fs::write(work.join("a:b*.txt"), "first\nsecond\n").expect("write colon head");
+    let head = commit_all(&work, "head");
+    let remote = root.join("remote-c5.git");
+    run_command(Command::new("git").args([
+        "clone",
+        "--bare",
+        "-q",
+        &work.to_string_lossy(),
+        &remote.to_string_lossy(),
+    ]));
+    (remote, base, head)
+}
+
+async fn setup_c5_mirror(root: &Path) -> (BareMirror, GitRunner, Config, String, String) {
+    let (remote, base, head) = init_c5_remote(root);
+    let remote_url = format!("file://{}", remote.display());
+    let mut cfg = Config::test_defaults(root);
+    cfg.repo_storage_root = root.join("repos-c5");
+    cfg.git_timeout_seconds = 30;
+    let runner = GitRunner::new(&cfg);
+    let mirror = BareMirror::ensure(
+        &runner,
+        &cfg,
+        "test-owner",
+        "test-repo",
+        &remote_url,
+        "main",
+    )
+    .await
+    .expect("ensure mirror");
+    mirror.fetch_sha(&runner, &head).await.expect("fetch head");
+    (mirror, runner, cfg, base, head)
+}

@@ -23,6 +23,7 @@ pub mod synth;
 pub mod tools;
 pub mod usd;
 pub mod verifier;
+pub mod worker_run;
 
 use prep::PrepBundle;
 use tools::RepoTools;

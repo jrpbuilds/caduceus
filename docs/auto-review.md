@@ -93,6 +93,46 @@ provisional — derived from the pooled rate, with no
 bucket-stratified captures yet — and are revisited at
 ≥20-lane refreshes.
 
+### OCI worker mode (`worker-run`)
+
+Under `executor_mode: oci`, the review engine runs inside the
+sandbox container as `caduceus worker-run` (OCI slice 2/5).
+The binary reads a host-written input envelope
+(`CADUCEUS_INPUT_PATH`: prep bundle, voice forbidden-strings,
+instruction, budgets as seconds/`max_tokens`, merge-base/head
+SHAs, resolved model strings, dispatch `run_id`), builds its
+LLM config from the stanza env vars (`CADUCEUS_SANDBOX_MODEL`,
+`CADUCEUS_SANDBOX_BASE_URL`, optional
+`CADUCEUS_SANDBOX_VERIFIER_MODEL`) plus the dedicated worker
+key `CADUCEUS_WORKER_LLM_API_KEY`, runs the same engine over
+the read-only mirror checkout at `CADUCEUS_REPO_PATH`, and
+writes the output envelope (`schema_version`, `run_id` +
+`head_sha` echo, result, capture) to `CADUCEUS_RESULT_PATH`.
+
+Every missing required env var (paths, model, base URL,
+worker key), every missing envelope field, and every
+env/envelope model disagreement fails the run loudly
+(non-zero exit, stderr naming the variable or field). The
+only silent fallback is the optional verifier-model var,
+which resolves to the model when unset or blank. The host
+LLM key never satisfies the worker slot. The
+GitHub credential, state database, and daemon config never
+enter the container.
+
+Redaction parity delta (C1, omit-and-disclose): in-process,
+tool results are scrubbed of the configured LLM key before
+they reach the model. In OCI mode the secret deliberately
+never enters the container (a secret under egress defeats
+redaction everywhere), so tool-result redaction does not
+apply inside the worker; findings-side scrubbing still runs
+host-side at result intake/persist. Treat anything the
+finder reads in OCI mode as model-visible.
+
+Env vars are visible to same-uid processes via
+`/proc/<pid>/environ`; give the container its own user/profile
+rather than sharing the host account (see
+`docs/architecture/caduceus-3.md`).
+
 ### TrustedHost is rejected
 
 If `auto_review.enabled` is `true` and `executor_mode` is `trusted_host`, config

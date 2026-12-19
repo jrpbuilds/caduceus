@@ -25,7 +25,8 @@ plugin compatibility contract:
    ``hermes caduceus <subcommand>`` family, with subcommands
    ``setup``, ``doctor``, ``status``, ``logs``, ``cron-install``,
    ``cron-remove``, and the pass-through ``run``, ``review``,
-   ``queue``, ``worktree-gc``, and ``migrate-state`` (trailing args
+   ``queue``, ``worktree-gc``, ``worker-run``, and ``migrate-state``
+   (trailing args
    are forwarded verbatim to the ``caduceus`` binary).
 """
 
@@ -825,7 +826,7 @@ def _format_status_for_chat(payload: Dict[str, Any]) -> str:
 # ---------------------------------------------------------------------------
 # CLI command: hermes caduceus
 #   <setup|doctor|status|logs|cron-install|cron-remove|run|review|queue|
-#    worktree-gc|migrate-state>
+#    worktree-gc|worker-run|migrate-state>
 # ---------------------------------------------------------------------------
 
 
@@ -986,6 +987,16 @@ def _register_caduceus_cli(subparser: Any) -> None:
     )
 
     subs.add_parser(
+        "worker-run",
+        help="Run one engine pass in-process (OCI worker mode; env-contract only).",
+        passthrough_attr="worker_run_args",
+    ).add_argument(
+        "worker_run_args",
+        nargs=argparse.REMAINDER,
+        help="Flags forwarded to the caduceus binary.",
+    )
+
+    subs.add_parser(
         "migrate-state",
         help="Migrate legacy queue state into the current schema.",
         passthrough_attr="migrate_state_args",
@@ -1094,6 +1105,8 @@ def _caduceus_cli_command(args: Any) -> int:
         return _cli_passthrough("review", getattr(args, "review_args", []))
     if sub == "worktree-gc":
         return _cli_passthrough("worktree-gc", getattr(args, "worktree_gc_args", []))
+    if sub == "worker-run":
+        return _cli_passthrough("worker-run", getattr(args, "worker_run_args", []))
     if sub == "migrate-state":
         return _cli_passthrough("migrate-state", getattr(args, "migrate_state_args", []))
     if sub == "logs":
