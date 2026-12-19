@@ -690,6 +690,7 @@ async fn verifier_shadow_replay_live() {
         deadline: None,
         token_cap: 0,
         stage_before: 0,
+        leg_weights: caduceus::review::engine::r#loop::LegWeights::FACE,
     };
 
     let cases = build_cases(&spans);

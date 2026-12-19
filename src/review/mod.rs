@@ -908,6 +908,28 @@ pub struct RunMetaV3 {
     /// figure against `usage_calls_total` in the spend footer.
     #[serde(default)]
     pub billed_equiv_incomplete_n: u32,
+    /// Slice B presentation figures (serde-defaulted; `None` =
+    /// migrated row, footer omits the line): exact face counted
+    /// total across all stage responses.
+    #[serde(default)]
+    pub counted_face_tokens: Option<u64>,
+    /// Leg-weighted total actually charged to pool/walls
+    /// (equals `counted_face_tokens` at the reporting stage).
+    #[serde(default)]
+    pub weighted_charged_tokens: Option<u64>,
+    /// Summed cache-read legs over all stage responses.
+    #[serde(default)]
+    pub cached_read_tokens: u64,
+    /// Folded stage responses whose cache-read leg was not
+    /// reported (Slice B): the `~` marker on the cached-reads
+    /// figure derives from this count, never from the
+    /// billed-equivalent incompleteness signal.
+    #[serde(default)]
+    pub cached_read_incomplete_n: u32,
+    /// Leg-weight stage stamp in force for the run
+    /// (`reporting` until the paired-replay-gated flip).
+    #[serde(default)]
+    pub leg_weight_stage: String,
 }
 
 /// v2 review payload. `verdict` is the wire copy of
@@ -1224,6 +1246,11 @@ pub fn migrate_v2_to_v3(v2: ReviewResultV2) -> ReviewResultV3 {
             usd_estimated_micro: 0,
             billed_equiv_tokens: None,
             billed_equiv_incomplete_n: 0,
+            counted_face_tokens: None,
+            weighted_charged_tokens: None,
+            cached_read_tokens: 0,
+            cached_read_incomplete_n: 0,
+            leg_weight_stage: String::new(),
         },
     }
 }
@@ -1520,6 +1547,21 @@ pub fn validate_review_result_v3(result: &ReviewResultV3) -> CaduceusResult<()> 
         &result.meta.degraded_reason,
         MAX_DEGRADED_REASON_BYTES,
     )?;
+    // Slice B (#739): the leg-weight stage stamp is a closed
+    // set (empty on pre-Slice-B rows, else a
+    // LegWeightStage::stamp() value) — anything else is
+    // unbounded producer text on an untrusted envelope.
+    // Mirrored as literals to keep this validator free of
+    // engine imports; legweight pins tie the sets together.
+    match result.meta.leg_weight_stage.as_str() {
+        "" | "reporting" | "s1-k500" | "s2-k250" | "s3-price" => {}
+        stage => {
+            return Err(CaduceusError::Config(format!(
+                "review result v3: meta.leg_weight_stage must be empty or a known stage stamp (got {} bytes)",
+                stage.len()
+            )));
+        }
+    }
     // Blind runs (usage None) report no per-field counts
     // (barkley gen-1 S1, first direction, corrected against
     // the aggregation invariant: usage_calls_total may still
