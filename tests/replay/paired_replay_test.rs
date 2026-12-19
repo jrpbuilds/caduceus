@@ -296,8 +296,17 @@ fn bucket_label(wall: u64) -> &'static str {
     }
 }
 
-type CandRow = (String, String, bool, u64);
-type CandHeadRow = (HistRow, String, String, bool, u64);
+/// One admissible capture plus the history row its claim
+/// joined to. Carrying the row (instead of re-looking it up
+/// by head at dedupe time) keeps multi-claim heads honest.
+#[derive(Clone)]
+struct CandRow {
+    finished_at: String,
+    run_id: String,
+    degraded: bool,
+    bucket_wall: u64,
+    history_row: HistRow,
+}
 
 fn select_pairs(
     captures: &[Value],
@@ -361,71 +370,73 @@ fn select_pairs(
         by_head
             .entry((h.pr, h.head_sha.clone()))
             .or_default()
-            .push((finished, run_id, degraded, wall));
+            .push(CandRow {
+                finished_at: finished,
+                run_id,
+                degraded,
+                bucket_wall: wall,
+                history_row: h.clone(),
+            });
     }
     // Dedupe: latest finished_at <= completed_at per head
     // (GT1 capture-group rule); all-after rows exclude.
-    let mut candidates: Vec<CandHeadRow> = Vec::new();
-    for ((_, head), mut rows) in by_head {
-        // rows: (finished, run_id, degraded, wall); completed_at
-        // and HistRow come from history by claim — rows were
-        // pushed only for claims present in history, and the
-        // history map is keyed by claim, so recover the row by
-        // matching head (fixtures keep one claim per head;
-        // production join already resolved per-capture above).
-        let h_template = history
-            .values()
-            .find(|r| r.head_sha == head)
-            .expect("history row for head")
-            .clone();
-        rows.sort();
+    let mut candidates: Vec<CandRow> = Vec::new();
+    for ((_, _head), mut rows) in by_head {
+        rows.sort_by(|a, b| {
+            a.finished_at
+                .cmp(&b.finished_at)
+                .then_with(|| a.run_id.cmp(&b.run_id))
+        });
+        // Latest revision finished at/under its own claim's
+        // completion time wins the group (GT1 rule).
         let chosen = rows
             .iter()
             .rev()
-            .find(|(finished, _, _, _)| finished <= &h_template.completed_at);
+            .find(|r| r.finished_at <= r.history_row.completed_at);
         match chosen {
-            Some((finished, run_id, degraded, wall)) => candidates.push((
-                h_template,
-                finished.clone(),
-                run_id.clone(),
-                *degraded,
-                *wall,
-            )),
+            Some(row) => candidates.push(row.clone()),
             None => {
-                for (_, run_id, _, _) in &rows {
+                for row in &rows {
                     excluded.push(Exclusion {
-                        run_id: run_id.clone(),
+                        run_id: row.run_id.clone(),
                         reason: "no-capture-before-completion".to_string(),
                     });
                 }
             }
         }
     }
-    candidates.sort_by(|a, b| a.1.cmp(&b.1).then(a.2.cmp(&b.2)));
+    candidates.sort_by(|a, b| {
+        a.finished_at
+            .cmp(&b.finished_at)
+            .then_with(|| a.run_id.cmp(&b.run_id))
+    });
     // Mirror availability is a counted exclusion lane.
-    let mut available: Vec<(HistRow, String, String, bool, u64)> = Vec::new();
+    let mut available: Vec<CandRow> = Vec::new();
     for cand in candidates {
-        if mirror_ok(&cand.0.head_sha) {
+        if mirror_ok(&cand.history_row.head_sha) {
             available.push(cand);
         } else {
             excluded.push(Exclusion {
-                run_id: cand.2.clone(),
+                run_id: cand.run_id.clone(),
                 reason: "mirror-unavailable".to_string(),
             });
         }
     }
     // Stratified fill: floor pass (<=6/bucket), then round-robin.
-    let mut by_bucket: BTreeMap<String, Vec<CandHeadRow>> = BTreeMap::new();
+    let mut by_bucket: BTreeMap<String, Vec<CandRow>> = BTreeMap::new();
     for cand in available {
         by_bucket
-            .entry(bucket_label(cand.4).to_string())
+            .entry(bucket_label(cand.bucket_wall).to_string())
             .or_default()
             .push(cand);
     }
     let mut selected_idx: Vec<(usize, usize)> = Vec::new(); // (bucket_pos, row_pos)
     let bucket_names: Vec<String> = by_bucket.keys().cloned().collect();
     for (bp, name) in bucket_names.iter().enumerate() {
-        let take = by_bucket[name].len().min(6).min(target);
+        // Target is a hard cap across the whole selection:
+        // floors alone must never overshoot it.
+        let remaining = target.saturating_sub(selected_idx.len());
+        let take = by_bucket[name].len().min(6).min(remaining);
         for rp in 0..take {
             selected_idx.push((bp, rp));
         }
@@ -455,11 +466,11 @@ fn select_pairs(
     // in the earliest degraded unselected.
     let any_degraded = selected_idx
         .iter()
-        .any(|&(bp, rp)| by_bucket[&bucket_names[bp]][rp].3);
+        .any(|&(bp, rp)| by_bucket[&bucket_names[bp]][rp].degraded);
     if !any_degraded {
         'outer: for (bp, name) in bucket_names.iter().enumerate() {
             for (rp, cand) in by_bucket[name].iter().enumerate() {
-                if cand.3 && !selected_idx.contains(&(bp, rp)) {
+                if cand.degraded && !selected_idx.contains(&(bp, rp)) {
                     if let Some(last) = selected_idx.last_mut() {
                         *last = (bp, rp);
                     }
@@ -470,25 +481,26 @@ fn select_pairs(
     }
     selected_idx.sort_by_key(|&(bp, rp)| {
         let cand = &by_bucket[&bucket_names[bp]][rp];
-        (cand.1.clone(), cand.2.clone())
+        (cand.finished_at.clone(), cand.run_id.clone())
     });
     let mut pairs: Vec<SelectedPair> = Vec::new();
     let mut strata_counts: BTreeMap<String, usize> = BTreeMap::new();
     for (i, &(bp, rp)) in selected_idx.iter().enumerate() {
-        let (h, _finished, run_id, degraded, wall) = &by_bucket[&bucket_names[bp]][rp];
+        let cand = &by_bucket[&bucket_names[bp]][rp];
+        let h = &cand.history_row;
         let prep = prep_for(&h.head_sha);
         let prep_bytes = canonical_bytes(&prep).expect("fixture prep canonical");
         *strata_counts
-            .entry(bucket_label(*wall).to_string())
+            .entry(bucket_label(cand.bucket_wall).to_string())
             .or_default() += 1;
         pairs.push(SelectedPair {
             pair_id: format!("pair-{i:02}-pr{}", h.pr),
             pr: h.pr,
             head_sha: h.head_sha.clone(),
             merge_base_sha: h.merge_base_sha.clone(),
-            bucket: bucket_label(*wall).to_string(),
-            degraded_source: *degraded,
-            capture_run_id: run_id.clone(),
+            bucket: bucket_label(cand.bucket_wall).to_string(),
+            degraded_source: cand.degraded,
+            capture_run_id: cand.run_id.clone(),
             prep_hash: sha256_hex(&prep_bytes),
         });
     }
@@ -857,8 +869,12 @@ fn aggregates(pairs: &[PairMetrics], seed: u64) -> Aggregates {
             _ => None,
         }
     };
-    let lost: usize = pairs.iter().map(|p| p.lost_blocking).sum();
-    let baseline_blocking: usize = pairs
+    // Lost-blocking ratio pair set = complete pairs only, so
+    // numerator and denominator cover the same pairs: an
+    // Error (or degraded) B arm must not inflate the baseline
+    // it can never lose against.
+    let lost: usize = complete.iter().map(|p| p.lost_blocking).sum();
+    let baseline_blocking: usize = complete
         .iter()
         .filter_map(|p| p.a.as_ref())
         .map(|a| {
@@ -904,7 +920,7 @@ fn aggregates(pairs: &[PairMetrics], seed: u64) -> Aggregates {
     // Lane collapse: a category with >=3 lost blockings and
     // zero gained blockings.
     let mut per_cat: BTreeMap<&str, (usize, usize)> = BTreeMap::new();
-    for p in pairs {
+    for p in complete.iter() {
         for f in p.only_a.iter().filter(|f| f.severity == "blocking") {
             per_cat.entry(f.category.as_str()).or_default().0 += 1;
         }
@@ -1271,6 +1287,7 @@ fn stage_exit(
                 unmet.push("price card not re-verified".to_string());
             }
         }
+        "S3" => unmet.push("terminal stage S3: no further stage exit".to_string()),
         other => unmet.push(format!("unknown stage {other}")),
     }
     (unmet.is_empty(), unmet)
@@ -1430,6 +1447,108 @@ fn selector_stratified_deterministic() {
     assert_eq!(p.prep_hash, expect);
 }
 
+#[test]
+fn selector_target_cap_degraded_swap_and_late_exclusion() {
+    fn add(
+        history: &mut BTreeMap<String, HistRow>,
+        captures: &mut Vec<Value>,
+        run: &str,
+        finished: &str,
+        degraded: bool,
+        wall: u64,
+    ) {
+        history.insert(format!("c-{run}"), hist(200, &format!("head-{run}")));
+        let mut spec = CapSpec::base(run);
+        spec.review_run_id = format!("c-{run}");
+        spec.finished_at = finished.to_string();
+        spec.degraded = degraded;
+        spec.bucket_wall = wall;
+        captures.push(capture(&spec));
+    }
+    let sel = |captures: &Vec<Value>, history: &BTreeMap<String, HistRow>, target: usize| {
+        select_pairs(
+            captures,
+            history,
+            &|_| true,
+            &|h: &str| prep_fixture(h),
+            target,
+            "2026-12-19T10:00:00Z",
+        )
+    };
+
+    // (a) Target is a hard cap: floors alone would take
+    // 6 x 3 buckets = 18, target 12 must win exactly.
+    let mut history = BTreeMap::new();
+    let mut captures = Vec::new();
+    for (b, wall) in [2_200_000u64, 3_100_000, 4_000_000].iter().enumerate() {
+        for i in 0..6 {
+            add(
+                &mut history,
+                &mut captures,
+                &format!("r-cap{b}-{i}"),
+                "2026-12-19T08:00:00Z",
+                false,
+                *wall,
+            );
+        }
+    }
+    let report = sel(&captures, &history, 12);
+    assert_eq!(report.pairs.len(), 12, "target caps floor pass");
+
+    // (b) Degraded swap: the only degraded capture sorts
+    // beyond the 6-row floor (finished last), target 6, so
+    // the swap branch must bring it in.
+    let mut history = BTreeMap::new();
+    let mut captures = Vec::new();
+    for i in 0..8 {
+        add(
+            &mut history,
+            &mut captures,
+            &format!("r-swap{i}"),
+            &format!("2026-12-19T08:0{i}:00Z"),
+            i == 7,
+            3_100_000,
+        );
+    }
+    let report = sel(&captures, &history, 6);
+    assert_eq!(report.pairs.len(), 6);
+    assert!(
+        report
+            .pairs
+            .iter()
+            .any(|p| p.capture_run_id == "r-swap7" && p.degraded_source),
+        "degraded swapped in: {:?}",
+        report
+            .pairs
+            .iter()
+            .map(|p| &p.capture_run_id)
+            .collect::<Vec<_>>()
+    );
+
+    // (c) All captures for a head finish after completion:
+    // excluded as no-capture-before-completion, never selected.
+    let mut history = BTreeMap::new();
+    let mut captures = Vec::new();
+    add(
+        &mut history,
+        &mut captures,
+        "r-late",
+        "2026-12-19T10:30:00Z",
+        false,
+        3_100_000,
+    );
+    let report = sel(&captures, &history, 30);
+    assert!(report.pairs.is_empty());
+    assert!(
+        report
+            .excluded
+            .iter()
+            .any(|e| e.run_id == "r-late" && e.reason == "no-capture-before-completion"),
+        "{:?}",
+        report.excluded
+    );
+}
+
 // ------------------------------------------------------------ tests: T2/T3
 
 #[test]
@@ -1513,6 +1632,79 @@ fn executor_pair_integrity_and_states() {
     assert!(run2.b.capture().is_some());
     let pm2 = pair_metrics(&pair_y, &run2, &card);
     assert!(pm2.b.expect("degraded arm metrics").degraded);
+}
+
+#[test]
+fn error_arm_excluded_from_lost_ratio() {
+    let pair = SelectedPair {
+        pair_id: "pair-lost".to_string(),
+        pr: 11,
+        head_sha: "head-lost".to_string(),
+        merge_base_sha: "base-lost".to_string(),
+        bucket: "B1".to_string(),
+        degraded_source: false,
+        capture_run_id: "r-lost".to_string(),
+        prep_hash: "hash-lost".to_string(),
+    };
+    let mut spec = CapSpec::base("r-lost");
+    spec.clusters = vec![
+        cluster(
+            "security",
+            "src/c.rs",
+            3,
+            None,
+            "blocking",
+            Some(("confirmed", true)),
+        ),
+        cluster(
+            "correctness",
+            "src/d.rs",
+            9,
+            None,
+            "blocking",
+            Some(("confirmed", true)),
+        ),
+    ];
+    let card = PriceCard::catalogue();
+    let cap = capture(&spec);
+
+    // Complete pair: baseline counts both blockings, none lost.
+    let ok_run = PairRun {
+        pair_id: pair.pair_id.clone(),
+        prep_hash: pair.prep_hash.clone(),
+        a: ArmOutcome::Complete(cap.clone()),
+        b: ArmOutcome::Complete(cap.clone()),
+    };
+    let agg = aggregates(&[pair_metrics(&pair, &ok_run, &card)], 42);
+    assert_eq!(agg.baseline_blocking, 2);
+    assert_eq!(agg.lost_blocking, 0);
+
+    // Error B arm: neither baseline nor lost may count it.
+    let err_run = PairRun {
+        pair_id: pair.pair_id.clone(),
+        prep_hash: pair.prep_hash.clone(),
+        a: ArmOutcome::Complete(cap.clone()),
+        b: ArmOutcome::Error {
+            message: "boom".to_string(),
+        },
+    };
+    let agg = aggregates(&[pair_metrics(&pair, &err_run, &card)], 42);
+    assert_eq!(agg.baseline_blocking, 0);
+    assert_eq!(agg.lost_blocking, 0);
+
+    // Degraded B arm: same exclusion from the ratio pair set.
+    let deg_run = PairRun {
+        pair_id: pair.pair_id.clone(),
+        prep_hash: pair.prep_hash.clone(),
+        a: ArmOutcome::Complete(cap.clone()),
+        b: ArmOutcome::Degraded {
+            reason: "fixture-degraded".to_string(),
+            capture: cap,
+        },
+    };
+    let agg = aggregates(&[pair_metrics(&pair, &deg_run, &card)], 42);
+    assert_eq!(agg.baseline_blocking, 0);
+    assert_eq!(agg.lost_blocking, 0);
 }
 
 #[test]
@@ -1699,7 +1891,7 @@ fn stage_exit_rules() {
     let (pass, unmet) = stage_exit("S3", &report_s3, 99, true);
     assert!(!pass);
     assert!(
-        unmet.iter().any(|u| u.contains("unknown stage")),
+        unmet.iter().any(|u| u.contains("terminal stage S3")),
         "{unmet:?}"
     );
 }
