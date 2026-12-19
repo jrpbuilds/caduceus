@@ -665,6 +665,10 @@ fn wide_key_file_modes_refused_at_load() {
             "refusal names the mode rule for {mode:04o}: {text}"
         );
         assert!(
+            text.contains(&format!("has mode {mode:04o}")),
+            "refusal renders the permission bits for {mode:04o}: {text}"
+        );
+        assert!(
             !text.contains("SECRET-KEY-MATERIAL-SENTINEL"),
             "refusal never carries key material: {text}"
         );
