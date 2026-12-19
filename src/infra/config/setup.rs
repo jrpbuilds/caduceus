@@ -326,8 +326,9 @@ pub(crate) fn validate_worker_env_allowlist(values: &[String], errors: &mut Vec<
 /// 3. `denied_name(OsStr::new(name))` — the four exact credential
 ///    names, the `GITHUB`∧`TOKEN` substring rule, and
 ///    `CADUCEUS_*`∧(`SECRET`|`TOKEN`).
-/// 4. Reserved-key collision with a canonical `CADUCEUS_*` variable
-///    or the compat keys `HOME`/`TMPDIR` — a `pass_env` override
+/// 4. Reserved-key collision with a canonical `CADUCEUS_*` variable,
+///    the compat keys `HOME`/`TMPDIR`, or a conditional declarative
+///    model key (`CADUCEUS_SANDBOX_*`) — a `pass_env` override
 ///    would let config spoof worker identity or result routing.
 pub(crate) fn validate_sandbox_pass_env(values: &[String], errors: &mut Vec<String>) {
     for name in values {
