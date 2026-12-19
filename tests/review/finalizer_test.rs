@@ -146,11 +146,13 @@ fn now() -> DateTime<Utc> {
 /// [`sample_review`] (marker adoption tests replay it): the v1
 /// document migrates in memory through `parse_review_result_any`
 /// and renders through the canonical v3 renderer, exactly as the
-/// widened finalizer arm does.
+/// widened finalizer arm does — including the repo slug, which
+/// links the Mockup A meta-line SHA.
 fn rendered_body() -> String {
     let migrated =
         parse_review_result_any(&result_json(Some(sample_review()))).expect("sample migrates");
     let review = migrated.review.expect("sample review present");
+    let repo_full = format!("{OWNER}/{REPO}");
     render_sticky_comment_v3(&RenderInputV3 {
         review: &review,
         meta: Some(&migrated.meta),
@@ -158,7 +160,7 @@ fn rendered_body() -> String {
         current_head_sha: None,
         review_generation: 1,
         publication_mode: PublicationMode::Update,
-        repo_full_name: None,
+        repo_full_name: Some(&repo_full),
     })
 }
 
