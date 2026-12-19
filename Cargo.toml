@@ -131,6 +131,10 @@ name = "eval_seed_corpus_test"
 path = "tests/review/eval_seed_corpus_test.rs"
 
 [[test]]
+name = "legweight_test"
+path = "tests/review/legweight_test.rs"
+
+[[test]]
 name = "engine_prep_test"
 path = "tests/review/engine_prep_test.rs"
 

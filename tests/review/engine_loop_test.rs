@@ -2859,42 +2859,48 @@ fn pool_cap_formula_pins() {
     // disabled (ceiling off, or nothing left after the carve).
     assert_eq!(VERIFIER_MINIMUM_TOKENS, 100_000);
     assert_eq!(
-        pool_cap_tokens(0, 1_800_000, 3),
+        pool_cap_tokens(0, 1_800_000, 3, VERIFIER_MINIMUM_TOKENS),
         0,
         "ceiling 0 disables the pool"
     );
     assert_eq!(
-        pool_cap_tokens(6_000_000, 3_100_000, 3),
+        pool_cap_tokens(6_000_000, 3_100_000, 3, VERIFIER_MINIMUM_TOKENS),
         5_900_000,
         "ceiling-bound at B1 geometry: the derived wall exceeds its 6M share"
     );
     assert_eq!(
-        pool_cap_tokens(6_000_000, 2_200_000, 3),
+        pool_cap_tokens(6_000_000, 2_200_000, 3, VERIFIER_MINIMUM_TOKENS),
         5_900_000,
         "ceiling-bound at B0 geometry too: 3 x 2.2M exceeds the 6M share"
     );
     assert_eq!(
-        pool_cap_tokens(6_000_000, 1_800_000, 3),
+        pool_cap_tokens(6_000_000, 1_800_000, 3, VERIFIER_MINIMUM_TOKENS),
         5_400_000,
         "wall-bound raw arithmetic (pre-#608 B1 wall)"
     );
     assert_eq!(
-        pool_cap_tokens(6_000_000, 0, 3),
+        pool_cap_tokens(6_000_000, 0, 3, VERIFIER_MINIMUM_TOKENS),
         5_900_000,
         "unlimited wall leaves only the verifier carve"
     );
     assert_eq!(
-        pool_cap_tokens(3_000_000, 1_800_000, 3),
+        pool_cap_tokens(3_000_000, 1_800_000, 3, VERIFIER_MINIMUM_TOKENS),
         2_900_000,
         "ceiling-bound at frugal-sized geometry (raw arithmetic)"
     );
     assert_eq!(
-        pool_cap_tokens(100_000, 1_800_000, 3),
+        pool_cap_tokens(100_000, 1_800_000, 3, VERIFIER_MINIMUM_TOKENS),
         0,
         "ceiling at the verifier minimum leaves no pool"
     );
-    assert_eq!(pool_cap_tokens(50_000, 1_800_000, 3), 0);
-    assert_eq!(pool_cap_tokens(150_000, 0, 3), 50_000);
+    assert_eq!(
+        pool_cap_tokens(50_000, 1_800_000, 3, VERIFIER_MINIMUM_TOKENS),
+        0
+    );
+    assert_eq!(
+        pool_cap_tokens(150_000, 0, 3, VERIFIER_MINIMUM_TOKENS),
+        50_000
+    );
 }
 
 #[test]

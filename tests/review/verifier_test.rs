@@ -198,6 +198,7 @@ fn inputs<'a>(cfg: &'a Config, secret: Option<&str>) -> VerifierInputs<'a> {
         deadline: None,
         token_cap: 0,
         stage_before: 0,
+        leg_weights: caduceus::review::engine::r#loop::LegWeights::FACE,
     }
 }
 

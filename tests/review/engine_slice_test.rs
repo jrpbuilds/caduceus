@@ -1851,6 +1851,7 @@ async fn finder_inputs_debug_never_renders_secret() {
         cancel: None,
         instruction: Some("operator words".to_string()),
         deadline: None,
+        leg_weights: caduceus::review::engine::r#loop::LegWeights::FACE,
     };
     let dbg = format!("{inp:?}");
     assert!(!dbg.contains("CANARY-FINDER-SECRET-13579"), "debug: {dbg}");
