@@ -429,9 +429,23 @@ pub async fn finalize_review(
             MergeStatus::Merged { merge_commit_sha } => Some(merge_commit_sha.clone()),
             _ => None,
         };
+        // Provenance suffix (info only): a run that executed via
+        // the OCI binary layer stamps `-oci` onto the engine
+        // identifier in the published comment. Render-only — the
+        // stored row and the capture keep the bare engine version,
+        // so history and echo checks stay byte-identical. Scoped
+        // to native v3 rows: migrated v1/v2 labels keep their
+        // honest historical provenance.
+        let mut meta = result_v3.meta.clone();
+        if meta.engine_version == crate::review::engine::synth::ENGINE_VERSION
+            && crate::executor::oci_tail::review_executed_via_oci(cfg)
+            && meta.engine_version.len() + "-oci".len() <= crate::review::MAX_ENGINE_VERSION_BYTES
+        {
+            meta.engine_version.push_str("-oci");
+        }
         let input_v3 = RenderInputV3 {
             review: review_v3,
-            meta: Some(&result_v3.meta),
+            meta: Some(&meta),
             reviewed_head_sha: &due.head_sha,
             current_head_sha: None,
             review_generation: due.run_generation,
