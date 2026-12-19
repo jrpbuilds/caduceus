@@ -119,6 +119,34 @@ impl GitHubAppProvider {
         self.installation_token(installation_id).await
     }
 
+    /// Resolve a fresh installation token after the server
+    /// refused `rejected` with 401 (R29/S3.1a): evict the cached
+    /// token only when it is still the rejected one — a
+    /// different, still-valid cached value means a concurrent
+    /// caller already rotated it, and that value is returned
+    /// as-is without a second exchange. Never returns
+    /// `rejected`.
+    pub async fn token_for_repo_after_rejection(
+        &self,
+        repo: &RepositoryId,
+        rejected: &str,
+    ) -> Option<String> {
+        let installation_id = self.installation_for(repo).await?;
+        {
+            let mut tokens = lock(&self.tokens);
+            match tokens.get(&installation_id) {
+                Some(cached) if cached.token == rejected => {
+                    let _evicted = tokens.remove(&installation_id);
+                }
+                Some(cached) if cached.expires_at_unix - unix_now() > EXPIRY_MARGIN_SECONDS => {
+                    return Some(cached.token.clone());
+                }
+                _ => {}
+            }
+        }
+        self.installation_token(installation_id).await
+    }
+
     /// The pinned installation, or the installation resolved for
     /// the repo's owner (cached per owner). Empty-owner repos
     /// resolve only through the pin.
@@ -594,6 +622,14 @@ impl AuthProvider for GitHubAppProvider {
         repo: &'a RepositoryId,
     ) -> Pin<Box<dyn Future<Output = Option<String>> + Send + 'a>> {
         Box::pin(async move { self.token_for_repo(repo).await })
+    }
+
+    fn bearer_after_rejection<'a>(
+        &'a self,
+        repo: &'a RepositoryId,
+        rejected: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Option<String>> + Send + 'a>> {
+        Box::pin(async move { self.token_for_repo_after_rejection(repo, rejected).await })
     }
 
     fn accessible_repos<'a>(&'a self, max_pages: usize) -> AccessibleReposFuture<'a> {
