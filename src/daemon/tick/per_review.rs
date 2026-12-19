@@ -387,7 +387,7 @@ pub(crate) async fn run_review_claim(
     // over the read-only bare mirror — no worktree, no harness
     // prompt file. The host tail (prep serialization, envelope
     // intake, capture persist) lives in `executor::oci_tail`.
-    if crate::executor::oci_tail::binary_worker_mode(&cfg) {
+    if crate::executor::oci_tail::review_executed_via_oci(&cfg) {
         return run_review_claim_oci_binary(
             cfg,
             services,

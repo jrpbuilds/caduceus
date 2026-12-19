@@ -1795,3 +1795,199 @@ async fn native_v3_row_publishes_through_canonical_renderer() {
         "summary in POST body:\n{body}"
     );
 }
+
+// ---------------------------------------------------------------------------
+// Provenance `-oci` suffix: runs that executed via the OCI binary
+// layer stamp `-oci` onto the published engine identifier
+// (render-only; the stored row keeps the bare version).
+// Trusted-host and in-process executions render unchanged.
+// ---------------------------------------------------------------------------
+
+/// Clone `cfg` into the binary-worker shape: OCI executor, sandbox
+/// stanza with model + worker-key pass-env, and `auto_review.engine`
+/// set to `engine`.
+fn provenance_cfg(mut cfg: Config, engine: caduceus::config::ReviewEngine) -> Config {
+    cfg.executor_mode = caduceus::executor::ExecutorKind::Oci;
+    cfg.sandbox = Some(caduceus::config::SandboxConfig {
+        engine: caduceus::executor::SandboxEngine::Docker,
+        image: "caduceus-worker@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            .to_string(),
+        pull_policy: Default::default(),
+        resources: caduceus::config::SandboxResources {
+            cpus: 1.0,
+            memory_mb: 512,
+            pids: 64,
+            tmpfs_mb: 64,
+            shm_mb: 64,
+        },
+        network: Default::default(),
+        pass_env: vec![
+            caduceus::executor::sandbox_spec::WORKER_LLM_API_KEY_ENV.to_string(),
+        ],
+        model: Some("test-model".to_string()),
+        base_url: None,
+        verifier_model: None,
+        stop_timeout_seconds: 10,
+        kill_timeout_seconds: 5,
+        reconcile_timeout_seconds: 60,
+        reserved_host_disk_mb: 2048,
+    });
+    cfg.auto_review = Some(caduceus::config::AutoReviewConfig {
+        show_spend: false,
+        enabled: true,
+        draft_pull_requests: false,
+        rerun_command: "/caduceus review".to_string(),
+        fork_policy: None,
+        publication_mode: PublicationMode::Update,
+        engine,
+        require_ci_pass: false,
+        cancel_if_merged: true,
+        merge_poll_interval_seconds: 30,
+        token_ceiling: 6_000_000,
+        budget_preset: caduceus::infra::config::BudgetPreset::Recommended,
+        limits: caduceus::infra::config::ExpertLimits::default(),
+        usd_ceiling_micro: None,
+        usd_rates: Default::default(),
+    });
+    cfg
+}
+
+/// A native v3 history row carrying `engine_version`.
+fn v3_history_row(engine_version: &str) -> ReviewHistoryRow {
+    let v3 = caduceus::review::ReviewResultV3 {
+        schema_version: caduceus::review::REVIEW_SCHEMA_VERSION_V3,
+        status: ExecutionStatus::Success,
+        review: Some(caduceus::review::ReviewV3 {
+            verdict: Verdict::Pass,
+            summary: "provenance check".to_string(),
+            findings: vec![],
+        }),
+        meta: caduceus::review::RunMetaV3 {
+            engine_version: engine_version.to_string(),
+            finder_model: Some("test-model".to_string()),
+            verifier_model: None,
+            synth_model: None,
+            usage: None,
+            tool_calls: 0,
+            started_at: None,
+            finished_at: None,
+            migrated_from_schema_version: None,
+            rubric_version: None,
+            gate_ran: true,
+            lane_failures: vec![],
+            degraded_reason: None,
+            usage_calls_total: 0,
+            usage_prompt_n: 0,
+            usage_completion_n: 0,
+            usage_total_n: 0,
+            usd_ceiling_micro: 0,
+            usd_pooled_micro: 0,
+            usd_upstream_micro: 0,
+            usd_computed_micro: 0,
+            usd_estimated_micro: 0,
+        },
+    };
+    ReviewHistoryRow {
+        review_run_id: "run-v3".to_string(),
+        repository: repository(),
+        pull_request: PR,
+        head_sha: SHA.to_string(),
+        review_generation: 1,
+        completed_at: Utc.with_ymd_and_hms(2026, 9, 7, 12, 0, 0).unwrap(),
+        result_json: serde_json::to_string(&v3).expect("v3 serializes"),
+    }
+}
+
+#[tokio::test]
+async fn oci_binary_run_publishes_suffixed_engine_provenance() {
+    let gh = MockGitHub::start().await;
+    mount_publish_open(&gh, 890).await;
+    let (client, cfg) = mock_client(&gh);
+    let cfg = provenance_cfg(cfg, caduceus::config::ReviewEngine::Oci);
+    let (store, _dir) = seeded_store("fin-prov-oci", 1, PublicationState::Pending);
+    store
+        .append_history(v3_history_row("caduceus-engine-3"))
+        .expect("seed v3 history");
+
+    let outcome = finalize_review(&client, &cfg, &store, &due(1), now())
+        .await
+        .expect("finalize succeeds");
+    assert_eq!(outcome, FinalizeOutcome::Published);
+
+    let body = posted_comment_body(&gh);
+    assert!(
+        body.contains("Engine `caduceus-engine-3-oci`"),
+        "OCI execution stamps the -oci provenance suffix:\n{body}"
+    );
+
+    // Render-only: the durable history row still carries the bare
+    // engine version — no stored-string rewrite.
+    let rows = store
+        .history_for_head_sha(&repository(), PR, SHA)
+        .expect("history reads");
+    let stored = &rows.last().expect("seeded row").result_json;
+    assert!(
+        stored.contains("\"engine_version\":\"caduceus-engine-3\""),
+        "stored row keeps the bare engine version:\n{stored}"
+    );
+    assert!(
+        !stored.contains("caduceus-engine-3-oci"),
+        "suffix never reaches storage:\n{stored}"
+    );
+}
+
+#[tokio::test]
+async fn in_process_run_keeps_bare_engine_provenance() {
+    let gh = MockGitHub::start().await;
+    mount_publish_open(&gh, 891).await;
+    let (client, cfg) = mock_client(&gh);
+    // Binary stanza present, but the in-process engine arm wins at
+    // dispatch — the publication derivation mirrors that order.
+    let cfg = provenance_cfg(cfg, caduceus::config::ReviewEngine::InProcess);
+    let (store, _dir) = seeded_store("fin-prov-inproc", 1, PublicationState::Pending);
+    store
+        .append_history(v3_history_row("caduceus-engine-3"))
+        .expect("seed v3 history");
+
+    let outcome = finalize_review(&client, &cfg, &store, &due(1), now())
+        .await
+        .expect("finalize succeeds");
+    assert_eq!(outcome, FinalizeOutcome::Published);
+
+    let body = posted_comment_body(&gh);
+    assert!(
+        body.contains("Engine `caduceus-engine-3`"),
+        "in-process execution keeps the bare engine identifier:\n{body}"
+    );
+    assert!(
+        !body.contains("caduceus-engine-3-oci"),
+        "no -oci suffix for in-process runs:\n{body}"
+    );
+}
+
+#[tokio::test]
+async fn trusted_host_run_keeps_bare_engine_provenance() {
+    let gh = MockGitHub::start().await;
+    mount_publish_open(&gh, 892).await;
+    let (client, mut cfg) = mock_client(&gh);
+    cfg.executor_mode = caduceus::executor::ExecutorKind::TrustedHost;
+    let (store, _dir) = seeded_store("fin-prov-trusted", 1, PublicationState::Pending);
+    store
+        .append_history(v3_history_row("caduceus-engine-3"))
+        .expect("seed v3 history");
+
+    let outcome = finalize_review(&client, &cfg, &store, &due(1), now())
+        .await
+        .expect("finalize succeeds");
+    assert_eq!(outcome, FinalizeOutcome::Published);
+
+    let body = posted_comment_body(&gh);
+    assert!(
+        body.contains("Engine `caduceus-engine-3`"),
+        "trusted-host execution keeps the bare engine identifier:\n{body}"
+    );
+    assert!(
+        !body.contains("caduceus-engine-3-oci"),
+        "no -oci suffix for trusted-host runs:\n{body}"
+    );
+}

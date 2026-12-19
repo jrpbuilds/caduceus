@@ -116,6 +116,19 @@ pub fn binary_worker_mode(cfg: &Config) -> bool {
             .any(|name| name == WORKER_LLM_API_KEY_ENV)
 }
 
+/// Whether a review run under `cfg` executes via the OCI binary
+/// layer — the dispatch derivation in `daemon::tick::per_review`
+/// factored to the one seam: the in-process engine arm wins
+/// first, then the binary-worker stanza selects the first-class
+/// OCI arm. Trusted-host (legacy worktree worker) and in-process
+/// executions are not OCI executions. Publication-time
+/// provenance consumes this same derivation rather than a second
+/// mode flag.
+pub fn review_executed_via_oci(cfg: &Config) -> bool {
+    cfg.auto_review().map(|ar| ar.engine) != Some(crate::infra::config::ReviewEngine::InProcess)
+        && binary_worker_mode(cfg)
+}
+
 /// Daemon-owned per-run output directory
 /// (`<state_dir>/oci-runs/<run_id>/output`): the host tail
 /// writes the prep input envelope here before dispatch;
