@@ -44,6 +44,7 @@ use serde::{Deserialize, Serialize};
 
 use super::prep::PrepBundle;
 use super::r#loop::LoopBudgets;
+use super::tools::RepoTools;
 use super::{run_engine, EngineInputs};
 use crate::infra::config::{Config, LlmConfig};
 use crate::infra::error::{CaduceusError, CaduceusResult};
@@ -192,9 +193,7 @@ pub struct WorkerOutputEnvelope {
 /// never consulted: the host key must not satisfy the
 /// worker slot (slice-1 C3 refuses key equality at host
 /// load; this side refuses substitution at launch).
-pub fn llm_config_from_env(
-    get: &dyn Fn(&str) -> Option<String>,
-) -> CaduceusResult<LlmConfig> {
+pub fn llm_config_from_env(get: &dyn Fn(&str) -> Option<String>) -> CaduceusResult<LlmConfig> {
     let present = |name: &str| -> Option<String> {
         get(name)
             .map(|value| value.trim().to_string())
@@ -218,10 +217,7 @@ pub fn llm_config_from_env(
 /// `RepoTools` argument positions. Full or SHA-256-length
 /// lowercase/uppercase hex only.
 fn sha_shape_ok(sha: &str) -> bool {
-    (sha.len() == 40 || sha.len() == 64)
-        && sha
-            .bytes()
-            .all(|byte| byte.is_ascii_hexdigit())
+    (sha.len() == 40 || sha.len() == 64) && sha.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
 fn check_sha_shape(field: &str, sha: &str) -> CaduceusResult<()> {
@@ -263,7 +259,10 @@ fn check_model_coherence(envelope: &WorkerInputEnvelope, cfg: &LlmConfig) -> Cad
 }
 
 fn required_path_env(get: &dyn Fn(&str) -> Option<String>, name: &str) -> CaduceusResult<PathBuf> {
-    match get(name).map(|value| value.trim().to_string()).filter(|value| !value.is_empty()) {
+    match get(name)
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+    {
         Some(value) => Ok(PathBuf::from(value)),
         None => Err(missing_var(name)),
     }
@@ -280,19 +279,19 @@ pub async fn run_worker_run() -> CaduceusResult<()> {
     run_worker_run_with(&get).await
 }
 
-async fn run_worker_run_with(
-    get: &dyn Fn(&str) -> Option<String>,
-) -> CaduceusResult<()> {
+async fn run_worker_run_with(get: &dyn Fn(&str) -> Option<String>) -> CaduceusResult<()> {
     let input_path = required_path_env(get, ENV_INPUT_PATH)?;
     let result_path = required_path_env(get, ENV_RESULT_PATH)?;
     let repo_path = required_path_env(get, ENV_REPO_PATH)?;
 
-    let text = tokio::fs::read_to_string(&input_path).await.map_err(|err| {
-        CaduceusError::Other(format!(
-            "worker-run: cannot read input envelope at {ENV_INPUT_PATH}={}: {err}",
-            input_path.display()
-        ))
-    })?;
+    let text = tokio::fs::read_to_string(&input_path)
+        .await
+        .map_err(|err| {
+            CaduceusError::Other(format!(
+                "worker-run: cannot read input envelope at {ENV_INPUT_PATH}={}: {err}",
+                input_path.display()
+            ))
+        })?;
     let envelope: WorkerInputEnvelope = serde_json::from_str(&text).map_err(|err| {
         CaduceusError::Other(format!(
             "worker-run: invalid input envelope at {}: {err}",
