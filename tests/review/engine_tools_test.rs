@@ -845,6 +845,96 @@ async fn read_lines_classifies_failures_by_leg() {
     assert_eq!(blob_err.span_read_failure(), SpanReadFailure::BlobError);
 }
 
+/// #748 byte-identical serve: the blob cache retains
+/// interleaved paths (verifier evidence windows across
+/// files), so a later span on an earlier path serves from
+/// cache with no fresh subprocess. Proven by removing the
+/// mirror: cached reads still succeed, byte-identically —
+/// the follow-up ranges were never read before the break,
+/// so no lines-cache entry can serve them.
+#[tokio::test]
+async fn blob_cache_retains_interleaved_paths() {
+    let root = tempdir("tools-blob-interleave");
+    let (tools, mirror, _runner, _base, _head) = setup_tools_full(&root).await;
+    let (first, total) = tools.read_lines("bulk.txt", 1, 2).await.expect("bulk head");
+    assert_eq!(first.join("\n"), "bulkline 1\nbulkline 2");
+    assert_eq!(total, 101);
+    tools
+        .read_lines("many-lines.txt", 1, 2)
+        .await
+        .expect("many head");
+
+    std::fs::remove_dir_all(&mirror.path).expect("break mirror");
+
+    let (slice, total) = tools
+        .read_lines("bulk.txt", 60, 61)
+        .await
+        .expect("bulk blob retained across interleave");
+    assert_eq!(slice.join("\n"), "bulkline 60\nbulkline 61");
+    assert_eq!(total, 101);
+    let (slice, total) = tools
+        .read_lines("many-lines.txt", 60, 61)
+        .await
+        .expect("many blob retained");
+    assert_eq!(slice.join("\n"), "cad57-many-0060\ncad57-many-0061");
+    assert_eq!(total, 2000);
+}
+
+/// #748: `read_file` and `read_lines` share the blob cache —
+/// a path fetched by one tool serves the other with no fresh
+/// subprocess (same pinned bytes either way).
+#[tokio::test]
+async fn blob_cache_shared_between_read_file_and_read_lines() {
+    let root = tempdir("tools-blob-cross-method");
+    let (tools, mirror, _runner, _base, _head) = setup_tools_full(&root).await;
+    let shown = tools.read_file("src/main.rs").await.expect("read_file");
+    assert!(
+        shown.text.contains("println!(\"world\")"),
+        "text: {}",
+        shown.text
+    );
+
+    std::fs::remove_dir_all(&mirror.path).expect("break mirror");
+
+    let (slice, total) = tools
+        .read_lines("src/main.rs", 2, 2)
+        .await
+        .expect("blob shared from read_file fetch");
+    assert_eq!(slice.join("\n"), "    println!(\"world\");");
+    assert_eq!(total, 3);
+}
+
+/// #748: cache retention never bypasses validation or the
+/// secret deny — both reject before any cache leg, even
+/// with the mirror gone and blobs retained.
+#[tokio::test]
+async fn blob_cache_never_bypasses_deny_or_validation() {
+    let root = tempdir("tools-blob-deny-first");
+    let (tools, mirror, _runner, _base, _head) = setup_tools_full(&root).await;
+    tools
+        .read_lines("bulk.txt", 1, 1)
+        .await
+        .expect("prime cache");
+    std::fs::remove_dir_all(&mirror.path).expect("break mirror");
+
+    let denied = tools
+        .read_lines(".env", 1, 1)
+        .await
+        .expect_err("secret denied before cache");
+    assert!(
+        matches!(denied, ReadLinesError::InvalidPath),
+        "direct-secret leg: {denied:?}"
+    );
+    let invalid = tools
+        .read_lines("bulk.txt", 0, 1)
+        .await
+        .expect_err("range validated before cache");
+    assert!(
+        matches!(invalid, ReadLinesError::InvalidRange),
+        "range leg: {invalid:?}"
+    );
+}
+
 /// Security B2: a file renamed FROM a secret path is denied by
 /// every content tool, not only `file_diff` — its bytes are
 /// secret bytes under a clean name.
