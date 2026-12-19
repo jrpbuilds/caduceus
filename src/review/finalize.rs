@@ -654,6 +654,7 @@ fn finalize_published(
     state.last_publish_error = None;
     state.last_reviewed_head_sha = Some(head_sha.to_string());
     state.last_verdict = Some(verdict);
+    state.last_published_verdict = Some(verdict);
     state.last_reviewed_at = Some(now);
     state.last_run_id = Some(run_id.to_string());
     match store.save_review_state(state) {

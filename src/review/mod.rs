@@ -236,6 +236,14 @@ pub struct ReviewState {
     /// Head SHA of the last completed (published or suppressed) review.
     pub last_reviewed_head_sha: Option<String>,
     pub last_verdict: Option<Verdict>,
+    /// Verdict of the last generation whose sticky was actually
+    /// published (set only at publish-terminal save). Unlike
+    /// `last_verdict` — the completion observation, already
+    /// overwritten with the current verdict before publication —
+    /// this still holds the *previous* generation's verdict at
+    /// publish time; the hybrid notify gate reads it.
+    #[serde(default)]
+    pub last_published_verdict: Option<Verdict>,
     pub last_reviewed_at: Option<DateTime<Utc>>,
     /// Authoritative id of the sticky PR comment; marker search is the
     /// fallback.
@@ -265,6 +273,7 @@ impl ReviewState {
             pull_request,
             last_reviewed_head_sha: None,
             last_verdict: None,
+            last_published_verdict: None,
             last_reviewed_at: None,
             sticky_comment_id: None,
             last_run_id: None,

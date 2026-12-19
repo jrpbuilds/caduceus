@@ -143,6 +143,17 @@ pub struct RenderInput<'a> {
     pub publication_mode: PublicationMode,
 }
 
+/// Whether the mode renders the update banner on re-publication:
+/// the in-place-edit modes (`update`, and the hybrid's sticky
+/// lane). `new_comment` never renders it — the fresh comment is
+/// the visibility there.
+fn renders_update_banner(mode: PublicationMode) -> bool {
+    matches!(
+        mode,
+        PublicationMode::Update | PublicationMode::UpdateNotifyOnChange
+    )
+}
+
 /// Render the sticky comment body. Pure and deterministic: the same
 /// [`RenderInput`] always produces byte-identical output (
 /// "re-publishing the same result is byte-identical").
@@ -152,8 +163,9 @@ pub struct RenderInput<'a> {
 /// 1. Generation-tagged head marker ([`marker_for_generation`] —
 ///    `<!-- caduceus-auto-review gen=N -->`).
 /// 2. Blank line.
-/// 3. Update banner (only when `review_generation > 1` AND
-///    `publication_mode == Update`, /#394): a
+/// 3. Update banner (only when `review_generation > 1` AND the
+///    mode renders it ([`renders_update_banner`]: `update` and
+///    the hybrid's sticky lane), /#394): a
 ///    `> [!IMPORTANT]` alert panel naming the reviewed short SHA and
 ///    the generation, so an in-place edit is visible at a glance. In
 ///    `new_comment` mode the banner never renders — the fresh comment
@@ -173,17 +185,6 @@ pub struct RenderInput<'a> {
 /// The total is bounded by [`STICKY_COMMENT_MAX_BYTES`]. Only findings
 /// (and, in the pathological over-cap-summary case, the summary tail)
 /// are dropped — never the header.
-/// Whether the mode renders the update banner on re-publication:
-/// the in-place-edit modes (`update`, and the hybrid's sticky
-/// lane). `new_comment` never renders it — the fresh comment is
-/// the visibility there.
-fn renders_update_banner(mode: PublicationMode) -> bool {
-    matches!(
-        mode,
-        PublicationMode::Update | PublicationMode::UpdateNotifyOnChange
-    )
-}
-
 pub fn render_sticky_comment(input: &RenderInput<'_>) -> String {
     let review = input.review;
     let heading = match review.verdict {
@@ -1268,7 +1269,7 @@ async fn fetch_comment_body(
 ///   generations are never touched.
 /// * `update_notify_on_change`: the `update` sticky lane above, plus a
 ///   notify lane — when the verdict differs from
-///   `state.last_verdict` (incl. first publication, `None`), one fresh
+///   `state.last_published_verdict` (incl. first publication, `None`), one fresh
 ///   comment carrying the full rendered body under the notify marker
 ///   is published with gen-exact exactly-once adoption. Sticky-lane
 ///   outcome is returned; a notify failure propagates so the finalizer
@@ -1495,15 +1496,19 @@ async fn publish_body(
     let sticky_outcome = sticky_outcome?;
 
     // Hybrid notify lane: runs only when the verdict changed vs
-    // the previous generation (`last_verdict` still holds the
-    // previous generation's verdict here — the finalizer updates
-    // it at terminal save, after `publish` returns) or on first
-    // publication (`None`). Runs after the sticky lane so a retry
-    // finds the sticky byte-identical (`Unchanged`) and only the
-    // notify create repeats; the notify lane's own gen-exact
-    // adoption makes that create exactly-once across crashes.
+    // the previous *published* generation, read from
+    // `last_published_verdict` (set only at publish-terminal
+    // save). `last_verdict` cannot serve: the completion step
+    // overwrites it with the current verdict before publication
+    // (per_review persist-before-terminal), so by publish time it
+    // always equals `verdict` and the lane would never fire.
+    // First publication (`None`) always notifies. Runs after the
+    // sticky lane so a retry finds the sticky byte-identical
+    // (`Unchanged`) and only the notify create repeats; the
+    // notify lane's own gen-exact adoption makes that create
+    // exactly-once across crashes.
     if publication_mode == PublicationMode::UpdateNotifyOnChange
-        && state.last_verdict != Some(verdict)
+        && state.last_published_verdict != Some(verdict)
     {
         publish_notify_comment(client, cfg, owner, repo, pr_number, body, generation).await?;
     }

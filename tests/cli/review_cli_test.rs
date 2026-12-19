@@ -149,6 +149,7 @@ fn seed_completed_run(
             pull_request: pr,
             last_reviewed_head_sha: Some(sha.to_string()),
             last_verdict: Some(verdict),
+            last_published_verdict: Some(verdict),
             last_reviewed_at: Some(Utc::now()),
             sticky_comment_id: Some(pr),
             last_run_id: Some(run_id.to_string()),

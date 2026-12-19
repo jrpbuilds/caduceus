@@ -233,10 +233,10 @@ fn registry_last_step_reaches_current_and_review_activation_exists() {
             .any(|&(from, to, label)| from == 7 && to == 8 && label == "review-era structures"),
         "the v7→v8 review-era step (#295) must exist in the registry"
     );
-    // The chain's last step reaches SCHEMA_VERSION (9→10).
+    // The chain's last step reaches SCHEMA_VERSION (10→11).
     let (last_from, last_to, last_label) = *chain.last().unwrap();
-    assert_eq!(last_from, 9);
-    assert_eq!(last_to, 10);
-    assert_eq!(last_label, "review_ci_rejections table (apply_schema)");
+    assert_eq!(last_from, 10);
+    assert_eq!(last_to, 11);
+    assert_eq!(last_label, "review_state last_published_verdict column");
     assert_eq!(last_to, SCHEMA_VERSION);
 }

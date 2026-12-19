@@ -51,7 +51,10 @@ fn review_with(verdict: Verdict) -> Review {
     }
 }
 
-fn state_with(sticky_comment_id: Option<u64>, last_verdict: Option<Verdict>) -> ReviewState {
+fn state_with(
+    sticky_comment_id: Option<u64>,
+    last_published_verdict: Option<Verdict>,
+) -> ReviewState {
     let mut state = ReviewState::new(
         RepositoryId {
             owner: "octocat".to_string(),
@@ -61,7 +64,7 @@ fn state_with(sticky_comment_id: Option<u64>, last_verdict: Option<Verdict>) -> 
         7,
     );
     state.sticky_comment_id = sticky_comment_id;
-    state.last_verdict = last_verdict;
+    state.last_published_verdict = last_published_verdict;
     state
 }
 
@@ -442,6 +445,141 @@ async fn update_mode_after_hybrid_never_notifies() {
     assert_eq!(counts.patch, 1);
     assert_eq!(counts.post, 0, "update mode has no notify lane");
     assert_eq!(counts.get, 1, "only the authoritative-id body fetch");
+}
+
+#[tokio::test]
+async fn hybrid_notify_reads_last_published_not_completion_verdict() {
+    // Gen-1 regression pin: production completion writes
+    // `last_verdict = current verdict` BEFORE finalize reloads
+    // state and publishes, so the notify gate must compare
+    // against `last_published_verdict` (previous published
+    // generation), never `last_verdict`.
+    let gh = MockGitHub::start().await;
+    gh.mount_paged(LIST_PATH, vec![serde_json::json!([])]).await;
+    gh.mount_status("GET", &single_path(901), 200, comment_json(901, "stale"))
+        .await;
+    gh.mount_status("PATCH", &single_path(901), 200, comment_json(901, ""))
+        .await;
+    gh.mount_status("POST", LIST_PATH, 201, comment_json(902, ""))
+        .await;
+    let (client, cfg) = mock_client(&gh);
+    let review = review_with(Verdict::Fail);
+    let mut state = state_with(Some(901), Some(Verdict::Pass));
+    state.last_verdict = Some(Verdict::Fail); // completion-step write
+    publish(
+        &client,
+        &cfg,
+        "octocat",
+        "hello-world",
+        42,
+        &state,
+        &hybrid_input(&review, 2),
+        MergeStatus::StillOpen,
+    )
+    .await
+    .expect("publish succeeds");
+    let counts = gh.counts();
+    assert_eq!(counts.patch, 1, "sticky PATCHed");
+    assert_eq!(
+        counts.post, 1,
+        "verdict flipped vs last published: notify fires despite \
+         last_verdict already holding the current verdict"
+    );
+}
+
+#[tokio::test]
+async fn hybrid_notify_lane_patches_differing_existing_notify() {
+    let gh = MockGitHub::start().await;
+    let (client, cfg) = mock_client(&gh);
+    let review = review_with(Verdict::Fail);
+    let state = state_with(Some(901), Some(Verdict::Pass));
+    let input = hybrid_input(&review, 2);
+    let sticky_body = render_sticky_comment(&input);
+    let notify_body =
+        sticky_body.replace(&marker_for_generation(2), &notify_marker_for_generation(2));
+    gh.mount_paged(
+        LIST_PATH,
+        vec![serde_json::json!([comment_json(902, &notify_body)])],
+    )
+    .await;
+    gh.mount_status(
+        "GET",
+        &single_path(901),
+        200,
+        comment_json(901, &sticky_body),
+    )
+    .await;
+    gh.mount_status(
+        "GET",
+        &single_path(902),
+        200,
+        comment_json(902, "stale notify"),
+    )
+    .await;
+    gh.mount_status("PATCH", &single_path(902), 200, comment_json(902, ""))
+        .await;
+    let outcome = publish(
+        &client,
+        &cfg,
+        "octocat",
+        "hello-world",
+        42,
+        &state,
+        &input,
+        MergeStatus::StillOpen,
+    )
+    .await
+    .expect("publish succeeds");
+    assert_eq!(outcome, StickyOutcome::Unchanged { comment_id: 901 });
+    let counts = gh.counts();
+    assert_eq!(counts.patch, 1, "differing notify body PATCHed in place");
+    assert_eq!(counts.post, 0, "no duplicate notify created");
+    let patches = bodies_of(&gh, "PATCH");
+    assert!(patches[0].contains(&notify_marker_for_generation(2)));
+}
+
+#[tokio::test]
+async fn hybrid_notify_lane_recreates_deleted_notify() {
+    let gh = MockGitHub::start().await;
+    let (client, cfg) = mock_client(&gh);
+    let review = review_with(Verdict::Fail);
+    let state = state_with(Some(901), Some(Verdict::Pass));
+    let input = hybrid_input(&review, 2);
+    let sticky_body = render_sticky_comment(&input);
+    let notify_body =
+        sticky_body.replace(&marker_for_generation(2), &notify_marker_for_generation(2));
+    gh.mount_paged(
+        LIST_PATH,
+        vec![serde_json::json!([comment_json(902, &notify_body)])],
+    )
+    .await;
+    gh.mount_status(
+        "GET",
+        &single_path(901),
+        200,
+        comment_json(901, &sticky_body),
+    )
+    .await;
+    gh.mount_status("GET", &single_path(902), 404, comment_json(902, ""))
+        .await;
+    gh.mount_status("POST", LIST_PATH, 201, comment_json(903, ""))
+        .await;
+    let outcome = publish(
+        &client,
+        &cfg,
+        "octocat",
+        "hello-world",
+        42,
+        &state,
+        &input,
+        MergeStatus::StillOpen,
+    )
+    .await
+    .expect("publish succeeds");
+    assert_eq!(outcome, StickyOutcome::Unchanged { comment_id: 901 });
+    let counts = gh.counts();
+    assert_eq!(counts.patch, 0, "sticky untouched, notify not PATCHed");
+    assert_eq!(counts.post, 1, "deleted notify recreated fresh");
 }
 
 // -----------------------------------------------------------------------
