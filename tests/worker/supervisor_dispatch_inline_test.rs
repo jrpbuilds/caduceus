@@ -8,7 +8,7 @@ use caduceus::worker_supervisor::{
     clear_heartbeat, decide_deadline_kill, decode_frame, encode_frame, is_transcript_truncation,
     open_transcript, read_heartbeat, truncate_transcript, write_heartbeat, BoundedTranscriptWriter,
     ControlFrame, DeadlineKillDecision, ProcessIdentity, WorkerRunPaths, MAX_FRAME_BYTES,
-    TRANSCRIPT_TRUNCATED_CONTEXT,
+    TRANSCRIPT_TRUNCATED_CONTEXT, TRANSCRIPT_WRITE_FAILURES_CONTEXT,
 };
 #[cfg_attr(not(target_os = "linux"), allow(unused_imports))]
 use caduceus::worker_supervisor::{read_proc_starttime, verify_identity};
@@ -259,7 +259,10 @@ fn bounded_writer_truncation_message_includes_write_failures() {
     let path = dir.path().join("bw_both.log");
     let mut writer = BoundedTranscriptWriter::new(path.clone(), 50).expect("new");
     // Fail one write before any truncation.
-    writer.file = std::fs::File::open("/dev/full").expect("open /dev/full");
+    writer.file = std::fs::OpenOptions::new()
+        .write(true)
+        .open("/dev/full")
+        .expect("open /dev/full for write");
     writer.write_bytes(&[b'a'; 10]);
     assert_eq!(writer.write_failures, 1, "pre-truncation failure counted");
     // Restore a writable append handle and cross the cap.
@@ -291,6 +294,14 @@ fn transcript_truncation_context_is_shared() {
         TRANSCRIPT_TRUNCATED_CONTEXT,
         "supervisor:transcript:truncated"
     );
+    assert_eq!(
+        TRANSCRIPT_WRITE_FAILURES_CONTEXT,
+        "supervisor:transcript:write_failures"
+    );
+    assert_ne!(
+        TRANSCRIPT_WRITE_FAILURES_CONTEXT, TRANSCRIPT_TRUNCATED_CONTEXT,
+        "write-failure and truncation contexts must stay distinct"
+    );
     let dir = tempfile::tempdir().expect("tempdir");
     let path = dir.path().join("bw_ctx.log");
     let mut writer = BoundedTranscriptWriter::new(path.clone(), 10).expect("new");
@@ -298,7 +309,7 @@ fn transcript_truncation_context_is_shared() {
     let err = writer.finalize().expect_err("finalize should fail");
     assert!(is_transcript_truncation(&err));
     let other_error = caduceus::CaduceusError::Worker {
-        context: "supervisor:transcript:write_failures",
+        context: TRANSCRIPT_WRITE_FAILURES_CONTEXT,
         stderr: "1 write failure(s)".to_string(),
     };
     assert!(
@@ -316,7 +327,10 @@ fn bounded_writer_write_failure() {
     // Write some bytes first.
     writer.write_bytes(b"first write");
     // Replace the file handle with /dev/full so writes fail.
-    writer.file = std::fs::File::open("/dev/full").expect("open /dev/full");
+    writer.file = std::fs::OpenOptions::new()
+        .write(true)
+        .open("/dev/full")
+        .expect("open /dev/full for write");
     writer.write_bytes(b"this should fail");
     assert!(
         writer.write_failures > 0,
@@ -344,7 +358,10 @@ fn bounded_writer_truncation_takes_precedence() {
     // Now replace file handle with /dev/full. Post-truncation writes
     // are dropped without touching the file, so the /dev/full handle
     // is never written and no write failure is counted.
-    writer.file = std::fs::File::open("/dev/full").expect("open /dev/full");
+    writer.file = std::fs::OpenOptions::new()
+        .write(true)
+        .open("/dev/full")
+        .expect("open /dev/full for write");
     writer.write_bytes(b"more data");
     assert_eq!(
         writer.write_failures, 0,

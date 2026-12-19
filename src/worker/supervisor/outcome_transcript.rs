@@ -1,3 +1,4 @@
+use std::fmt::Write as _;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
@@ -160,6 +161,11 @@ pub fn truncate_transcript(path: &Path, max_bytes: u64) -> CaduceusResult<bool> 
 /// the outcome (engine diagnostic capture), so the two cannot drift.
 pub const TRANSCRIPT_TRUNCATED_CONTEXT: &str = "supervisor:transcript:truncated";
 
+/// `CaduceusError::Worker` context for write failures reported
+/// without truncation by [`BoundedTranscriptWriter::finalize`].
+/// Shared by the producer and tests so the two cannot drift.
+pub const TRANSCRIPT_WRITE_FAILURES_CONTEXT: &str = "supervisor:transcript:write_failures";
+
 /// True when *err* is the truncation outcome reported by
 /// [`BoundedTranscriptWriter::finalize`].
 pub fn is_transcript_truncation(err: &CaduceusError) -> bool {
@@ -225,19 +231,22 @@ impl BoundedTranscriptWriter {
     }
 
     /// Finalize the transcript. Returns:
-    /// - `Err(CaduceusError::Worker { context: "supervisor:transcript:truncated", .. })`
-    ///   if the transcript was truncated (takes precedence).
-    /// - `Err(CaduceusError::Worker { context: "supervisor:transcript:write_failures", .. })`
-    ///   if there were write failures.
+    /// - `Err` with context [`TRANSCRIPT_TRUNCATED_CONTEXT`] if the
+    ///   transcript was truncated. The message folds in the
+    ///   dropped-byte and write-failure counts alongside the
+    ///   truncation point, so a truncated outcome still discloses
+    ///   write failures that occurred before truncation.
+    /// - `Err` with context [`TRANSCRIPT_WRITE_FAILURES_CONTEXT`]
+    ///   if there were write failures and no truncation.
     /// - `Ok(())` otherwise.
     pub fn finalize(self) -> CaduceusResult<()> {
         if self.truncated {
             let mut stderr = format!("transcript truncated at {} bytes", self.max_bytes);
             if self.dropped_bytes > 0 {
-                stderr.push_str(&format!("; {} further bytes dropped", self.dropped_bytes));
+                let _ = write!(stderr, "; {} further bytes dropped", self.dropped_bytes);
             }
             if self.write_failures > 0 {
-                stderr.push_str(&format!("; {} write failure(s)", self.write_failures));
+                let _ = write!(stderr, "; {} write failure(s)", self.write_failures);
             }
             return Err(CaduceusError::Worker {
                 context: TRANSCRIPT_TRUNCATED_CONTEXT,
@@ -246,7 +255,7 @@ impl BoundedTranscriptWriter {
         }
         if self.write_failures > 0 {
             return Err(CaduceusError::Worker {
-                context: "supervisor:transcript:write_failures",
+                context: TRANSCRIPT_WRITE_FAILURES_CONTEXT,
                 stderr: format!("{} write failure(s)", self.write_failures),
             });
         }
