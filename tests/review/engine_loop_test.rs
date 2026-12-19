@@ -229,6 +229,14 @@ async fn harness_with_medium_files(root: &Path) -> Harness {
     harness_with_big_files_inner(root, false, 400, 0, false).await
 }
 
+/// Small variant (#746 B1 retention pin): 200 short lines per
+/// file (~9 KiB served each), so six distinct reads fit under
+/// the 80 KiB diet byte bound while still exceeding the old
+/// five-key retention cap.
+async fn harness_with_small_files(root: &Path) -> Harness {
+    harness_with_big_files_inner(root, false, 200, 0, false).await
+}
+
 /// Changed-wide variant (#745 2a shaping pin): the wide files
 /// are rewritten at head, so prep ranks them (equal churn ->
 /// path ascending). Append-time winner selection then fills
@@ -2016,12 +2024,15 @@ async fn loop_stats_growth_rereads_complete_clean() {
 /// Bucket-scaled diet retention: under B1 budgets (8 retained
 /// keys) the same six-read script keeps the first big0 result
 /// verbatim, so the big0 re-read is a genuine repeat — counted,
-/// never diet-excused. Twin of `loop_stats_diet_excuse_counted`
-/// (B0/default budgets, where the re-read IS excused).
+/// never diet-excused. Twin of
+/// `reread_after_diet_truncation_is_excused` (B0/default
+/// budgets). Small reads (#746): six distinct results fit
+/// the 80 KiB append-time byte bound, so only the key cap
+/// distinguishes B1 from B0 here.
 #[tokio::test]
 async fn loop_stats_retained_reread_is_genuine_repeat_b1() {
     let root = tempdir("loop-stats-diet-b1-repeat");
-    let h = harness_with_big_files(&root).await;
+    let h = harness_with_small_files(&root).await;
     let prep = prep_for(&h).await;
     let client = FakeClient::laned(
         vec![
@@ -2615,8 +2626,9 @@ fn bucket_budgets_by_files_and_churn() {
     );
     // Diet retention keys scale with the bucket (B0 unchanged
     // at 5, so Default==B0 keeps every pre-existing diet pin
-    // on the old behaviour); byte bound stays 160 KiB in all
-    // buckets, so the token-wall derivation above is intact.
+    // on the old behaviour); the byte bound is 80 KiB in all
+    // buckets (#746 candidate — walls unchanged; the #625
+    // derivation assumed 160 KiB, so walls stay conservative).
     assert_eq!(b0.diet_retain_keys, 5);
     assert_eq!(LoopBudgets::tiered(0, 0).max_rounds, 40);
     assert_eq!(LoopBudgets::default().diet_retain_keys, 5);
@@ -3916,14 +3928,16 @@ async fn diet_coverage_keeps_newest_per_path_full() {
 
 #[tokio::test]
 async fn diet_retention_keys_scale_with_bucket_b1() {
-    // Bucket-scaled retention: six distinct medium reads under
-    // B1 budgets (8 retained keys, 160 KiB byte bound) all stay
-    // verbatim — under the old flat cap of five the oldest
-    // (big0) would diet. Twin of
+    // Bucket-scaled retention: six distinct small reads under
+    // B1 budgets (8 retained keys, 80 KiB byte bound) all stay
+    // verbatim at append — under the old flat cap of five the
+    // oldest (big0) would diet under eviction shaping, but
+    // append-only shaping (#745 2a) never rewrites a serve
+    // kept at its append. Twin of
     // `diet_coverage_keeps_newest_per_path_full` (default/B0
     // budgets).
     let root = tempdir("loop-diet-coverage-b1");
-    let h = harness_with_medium_files(&root).await;
+    let h = harness_with_small_files(&root).await;
     let prep = prep_for(&h).await;
     let queue: Vec<ChatResponse> = (0..6)
         .map(|i| {
@@ -3964,7 +3978,7 @@ async fn diet_retention_keys_scale_with_bucket_b1() {
         .find(|c| c.contains("line 0 of big file 0"))
         .expect("big0 result in history");
     assert!(
-        big0.len() > 4096 && big0.contains("line 399 of big file 0"),
+        big0.len() > 4096 && big0.contains("line 199 of big file 0"),
         "oldest distinct result must stay verbatim under B1 retention keys"
     );
 }
@@ -4044,15 +4058,16 @@ async fn diet_keeps_priority_paths_verbatim_over_newer_low_priority() {
 async fn diet_byte_bound_bites_at_append_under_shaping() {
     // #745 2a candidate shaping (supersedes the CAD-66 §2
     // retained-set byte-bound pin): winner selection still
-    // fills the 160 KiB bound by prep priority, but the
-    // truncation applies at append — a low-priority result
-    // appended after the bound fills diets immediately,
-    // while earlier appends that later lose their slot stay
-    // verbatim (already-sent bytes never rewrite). Reads
-    // run big5,big0,big1,big2 (~69 KiB served each, prep
-    // ranks big0 first): big0+big1 fill the bound, so big2
-    // diets at append; big5 loses its slot at big1's append
-    // yet must ride verbatim to the final round.
+    // fills the 80 KiB bound (#746 trim) by prep priority,
+    // but the truncation applies at append — a low-priority
+    // result appended after the bound fills diets
+    // immediately, while earlier appends that later lose
+    // their slot stay verbatim (already-sent bytes never
+    // rewrite). Reads run big5,big0,big1,big2 (~69 KiB
+    // served each, prep ranks big0 first): big0 alone fills
+    // the bound, so big1+big2 diet at append; big5 loses
+    // its slot at big0's append yet must ride verbatim to
+    // the final round.
     let root = tempdir("loop-diet-byte-bound");
     let h = harness_with_changed_wide_files(&root).await;
     let prep = prep_for(&h).await;
@@ -4100,7 +4115,20 @@ async fn diet_byte_bound_bites_at_append_under_shaping() {
         "byte bound bites at append: low-priority big2 diets immediately ({} bytes)",
         big2.len()
     );
-    for n in [0usize, 1, 5] {
+    let big1 = serve(1);
+    assert!(
+        big1.len() < 1024 && big1.contains("bytes omitted"),
+        "80 KiB bound: big1 also diets at append (big0 alone fills it) ({} bytes)",
+        big1.len()
+    );
+    // Diet-form cap (#746 candidate 256B): every dieted result
+    // fits the 256B body cap plus wrapper (28B prefix + 4B
+    // closing + 32B truncation note).
+    assert!(
+        big1.len() <= 320 && big2.len() <= 320,
+        "dieted form exceeds the 256B cap plus wrapper"
+    );
+    for n in [0usize, 5] {
         let kept = serve(n);
         assert!(
             kept.len() > 8192 && kept.contains(&format!("of big file {n}")),
@@ -4114,8 +4142,8 @@ async fn diet_byte_bound_bites_at_append_under_shaping() {
 async fn diet_byte_bound_bites_at_append_at_b3_keys() {
     // Bucket-scaled keys must not unbind the byte bound at
     // append: reads big5,big0,big1,big2 (~69 KiB each) under
-    // B3 budgets (12 retained keys) still diet big2 at
-    // append once big0+big1 fill the 160 KiB bound by prep
+    // B3 budgets (12 retained keys) still diet big1+big2 at
+    // append once big0 alone fills the 80 KiB bound by prep
     // priority. Twin of
     // `diet_byte_bound_bites_at_append_under_shaping`
     // (default budgets).
@@ -4160,10 +4188,16 @@ async fn diet_byte_bound_bites_at_append_at_b3_keys() {
     let big2 = serve(2);
     assert!(
         big2.len() < 1024 && big2.contains("bytes omitted"),
-        "160 KiB byte bound must still bite at append under B3 keys=12 ({} bytes)",
+        "80 KiB byte bound must still bite at append under B3 keys=12 ({} bytes)",
         big2.len()
     );
-    for n in [0usize, 1, 5] {
+    let big1 = serve(1);
+    assert!(
+        big1.len() < 1024 && big1.contains("bytes omitted"),
+        "80 KiB bound: big1 also diets at append at B3 keys=12 ({} bytes)",
+        big1.len()
+    );
+    for n in [0usize, 5] {
         let kept = serve(n);
         assert!(
             kept.len() > 8192 && kept.contains(&format!("of big file {n}")),

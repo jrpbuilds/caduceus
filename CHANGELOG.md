@@ -386,6 +386,15 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/).
   remains the hard bound. Candidate pending the #740
   paired-replay adoption gate; diet frequency/scope
   reduction (2b) is not included.
+- **Diet plateau candidate trim 160 KiB → 80 KiB, diet form
+  512 B → 256 B (#746).** The retained-verbatim byte bound
+  per finder lane halves (worst-case resent plateau
+  ~40k → ~20k tokens/round) and dieted bodies cap at
+  256 B; bucket walls and retention keys are unchanged
+  (single-lever candidate). Adoption remains gated on
+  #740 paired-replay evidence (sent/counted/billed quoted
+  separately, diet-recovery re-read rate first-class);
+  revert = restore the two consts in `engine/loop.rs`.
 - **Finder bucket token walls re-rated to the measured
   burn rate (#608).** Token walls rise from
   1.3M/1.8M/2.6M/3.4M to 2.2M/3.1M/4.0M/5.3M

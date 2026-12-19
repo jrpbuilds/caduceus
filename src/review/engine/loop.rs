@@ -113,10 +113,13 @@ use crate::review::{TokenUsage, MAX_MODEL_NAME_BYTES};
 /// Diet retention keys scale with the bucket (5/8/10/12
 /// distinct coverage keys retained verbatim per lane;
 /// design values pending soak diet-excuse rates — not
-/// measured). The retained-byte plateau (160 KiB in
-/// `diet_history`) is deliberately unchanged in every
-/// bucket: it is the cost bound, and bucket runs already
-/// carry 2.2M-5.3M token walls (#625 derivation above).
+/// measured). The retained-byte plateau (80 KiB in
+/// `diet_history`; #746 candidate pending the #740
+/// paired-replay adoption gate) is unchanged across
+/// buckets: it is the per-round append-time cost bound,
+/// and bucket token walls are not retuned in the candidate
+/// change (the #625 derivation assumed 160 KiB, so walls
+/// stay conservative under the candidate).
 /// Micro bucket (≤5 files, ≤250 churn).
 pub const BUCKET_B0: (usize, usize, usize, u64, usize) = (40, 160, 2 * 1024 * 1024, 2_200_000, 5);
 /// Standard bucket (≤15 files, ≤1500 churn).
@@ -139,7 +142,8 @@ pub struct LoopBudgets {
     /// Distinct coverage keys whose newest tool result
     /// stays verbatim in the resent-history diet
     /// (`diet_history`); bucket-scaled (5/8/10/12), with
-    /// the retained-byte bound unchanged at 160 KiB.
+    /// the retained-byte bound at 80 KiB in every bucket
+    /// (#746 candidate, pending the #740 adoption gate).
     pub diet_retain_keys: usize,
     /// L2 coverage-nudge prototype switch (B3 lab soak,
     /// CAD-111): when true, the finder loop fires a one-shot
@@ -716,19 +720,27 @@ impl Drop for FloorGuard<'_> {
 /// (`LoopBudgets::diet_retain_keys`, 5/8/10/12 by bucket;
 /// B0 keeps the former fixed cap of 5); the byte bound
 /// below is unchanged in every bucket.
-/// Byte bound on the retained-verbatim set, newest result
-/// excepted (the newest result is always kept whole so the
-/// model sees at least its last observation full). Count
-/// alone is not a cost bound: five line-capped 64 KiB reads
-/// would retain ~320 KiB ≈ 80k tokens per round. With the
-/// bound, retained full text is at most ~160 KiB (≈40k
-/// tokens at 4 bytes/token) unless the single newest result
-/// alone exceeds it — worst case one 256 KiB file_diff
-/// (~265 KiB wrapped, ≈66k tokens), and then nothing else is
-/// retained. The token ceiling remains the hard outer wall.
-const DIET_RETAIN_MAX_BYTES: usize = 160 * 1024;
+/// Append-time byte bound on newly shaped verbatim results,
+/// newest result excepted (the newest result is always kept
+/// whole so the model sees at least its last observation
+/// full). Count alone is not a cost bound: five line-capped
+/// 64 KiB reads would shape ~320 KiB ≈ 80k tokens in a round.
+/// With append-only shaping (#745 2a) the bound budgets what
+/// one pass retains verbatim at first append — at most
+/// ~80 KiB (≈20k tokens at 4 bytes/token) of new full text
+/// per round unless the single newest result alone exceeds
+/// it (worst case one 256 KiB file_diff, ~265 KiB wrapped,
+/// ≈66k tokens, and then nothing else new is retained).
+/// Bytes already sent verbatim are never rewritten, so total
+/// resent verbatim bytes can exceed the plateau across
+/// rounds; the token ceiling is the only hard bound on the
+/// total. (#745+#746 candidates: 160 KiB halved pending the
+/// #740 paired-replay adoption gate; revert = restore the
+/// consts.)
+const DIET_RETAIN_MAX_BYTES: usize = 80 * 1024;
 /// Byte cap for a dieted tool-result body, marker included.
-const DIET_TRUNCATE_TO: usize = 512;
+/// (#746 candidate: halved from 512 pending the #740 gate.)
+const DIET_TRUNCATE_TO: usize = 256;
 /// Upper bound on the rendered marker (`… {DIET_MARKER} {n}
 /// bytes omitted …]`, `n` up to 20 digits). The kept prefix
 /// budget is the cap minus this overhead, so a dieted body
@@ -820,8 +832,11 @@ fn coverage_key(call: &ToolCall, args: Option<&Value>) -> String {
 /// per coverage key stays verbatim up to `retain_keys`
 /// keys (`LoopBudgets::diet_retain_keys`, bucket-scaled
 /// 5/8/10/12) and `DIET_RETAIN_MAX_BYTES` retained bytes
-/// (first kept result excepted from the byte bound);
-/// everything else diets to the 512B form at append. Per-key
+/// (first kept result excepted from the byte bound) — an
+/// append-time shaping budget, not a cap on total retained
+/// bytes across rounds: already-sent verbatim results ride
+/// along even after later rounds' winners fill past it;
+/// everything else diets to the 256B form at append. Per-key
 /// winners fill the budget in prep priority order (L2 S4:
 /// `priority_rank` of the key's principal path, recency as
 /// tie-break) so top-priority examined paths keep their
