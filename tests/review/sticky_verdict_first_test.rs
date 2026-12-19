@@ -92,7 +92,7 @@ fn finding(title: &str, severity: Severity) -> FindingV3 {
     }
 }
 
-fn review(findings: Vec<FindingV3>) -> ReviewV3 {
+fn fail_review(findings: Vec<FindingV3>) -> ReviewV3 {
     ReviewV3 {
         verdict: Verdict::Fail,
         summary: "one blocking issue".to_string(),
@@ -138,7 +138,7 @@ fn verdict_line_pass_carries_counts() {
 
 #[test]
 fn verdict_line_fail_blocking_singular_and_provisional() {
-    let review = review(vec![finding("hardcoded secret", Severity::Blocking)]);
+    let review = fail_review(vec![finding("hardcoded secret", Severity::Blocking)]);
     let m = meta(); // gate_ran=false → provisional
     let a = render_sticky_comment_v3(&input(&review, Some(&m)));
     assert!(
@@ -147,7 +147,7 @@ fn verdict_line_fail_blocking_singular_and_provisional() {
     );
 
     // Singular warning/suggestion counts stay singular.
-    let review_all = review(vec![
+    let review_all = fail_review(vec![
         finding("b", Severity::Blocking),
         finding("w", Severity::Warning),
         finding("s", Severity::Suggestion),
@@ -241,7 +241,7 @@ fn meta_line_names_stopped_lanes_only_when_present() {
 
 #[test]
 fn degraded_alert_sits_under_header_not_in_footer() {
-    let review = review(vec![finding("hardcoded secret", Severity::Blocking)]);
+    let review = fail_review(vec![finding("hardcoded secret", Severity::Blocking)]);
     let mut m = gated_meta();
     m.degraded_reason = Some("loop exhausted".to_string());
     let a = render_sticky_comment_v3(&input(&review, Some(&m)));
@@ -263,7 +263,7 @@ fn degraded_alert_sits_under_header_not_in_footer() {
 
 #[test]
 fn findings_table_is_three_columns_and_contiguous() {
-    let review = review(vec![
+    let review = fail_review(vec![
         finding("first bug", Severity::Blocking),
         finding("second bug", Severity::Warning),
     ]);
@@ -287,7 +287,7 @@ fn findings_table_is_three_columns_and_contiguous() {
 
 #[test]
 fn details_summary_carries_category_and_confidence() {
-    let review = review(vec![finding("leased conn", Severity::Warning)]);
+    let review = fail_review(vec![finding("leased conn", Severity::Warning)]);
     let m = gated_meta();
     let a = render_sticky_comment_v3(&input(&review, Some(&m)));
     assert!(
@@ -410,7 +410,7 @@ fn provenance_line_shows_duration_when_stamped() {
 
 #[test]
 fn words_first_survives_emoji_stripping() {
-    let review = review(vec![
+    let review = fail_review(vec![
         finding("b", Severity::Blocking),
         finding("w", Severity::Warning),
         finding("s", Severity::Suggestion),
