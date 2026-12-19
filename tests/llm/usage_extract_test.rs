@@ -16,8 +16,8 @@ use std::time::Duration;
 
 use caduceus::config::{LlmConfig, UsdRates};
 use caduceus::llm::{ChatClient, ChatRequest, ReqwestChatClient};
-use caduceus::review::TokenUsage;
 use caduceus::review::engine::usd::{billed_equivalent_tokens, judge_response, CostSource};
+use caduceus::review::TokenUsage;
 use caduceus::review::{legs_incomplete_reason, LegsIncompleteReason};
 use serde_json::{json, Value};
 use wiremock::matchers::{method, path};
@@ -113,7 +113,10 @@ async fn missing_write_leg_stamps_cache_write_absent_reason() {
     }))
     .await;
     assert_eq!(usage.cache_write, None);
-    assert!(usage.legs_complete, "reconciled identity reads complete (#753)");
+    assert!(
+        usage.legs_complete,
+        "reconciled identity reads complete (#753)"
+    );
     assert_eq!(
         usage.legs_incomplete_reasons,
         vec!["cache_write_absent".to_string()],

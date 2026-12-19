@@ -3046,18 +3046,29 @@ fn t5_echoes_and_lane_cache_aggregates() {
     );
 }
 
-/// Back-compat pin (#737): a v12-shaped payload — current
-/// serialisation minus every v13 key — still deserialises,
-/// with the T5 fields at their defaults. This is the exact
-/// pre-v13 wire shape (deny_unknown_fields tolerates the
-/// missing keys only because each new field is defaulted);
-/// the v12 prep-facts keys stay in the payload untouched.
+/// Back-compat pins (#737): v12- and v11-shaped payloads —
+/// current serialisation minus the newer keys — still
+/// deserialise, with the newer fields at their defaults.
+/// These are the exact pre-v13/pre-v12 wire shapes
+/// (deny_unknown_fields tolerates the missing keys only
+/// because each newer field is defaulted).
 #[test]
 fn v12_payload_reads_with_t5_defaults() {
     let meta = meta();
     let finder = finder_outcome(Vec::new(), Vec::new());
     let truncated = no_truncation();
+    let lane_loop_stats: Vec<CaptureLaneLoopStats> = vec![CaptureLaneLoopStats::from_tap(
+        "correctness",
+        &caduceus::review::engine::finder::FinderLoopStats::default(),
+    )];
+    let lane_usage = vec![CaptureLaneUsage {
+        lane: "correctness".to_string(),
+        model_used: "finder-model".to_string(),
+        usage_responses: vec![usage(5)],
+    }];
     let mut a = assembly(&meta, &finder, &[], &[], &[], &truncated);
+    a.lane_usage = &lane_usage;
+    a.lane_loop_stats = &lane_loop_stats;
     a.synth_usage_responses = vec![usage(5)];
     a.budget_preset = "expert".to_string();
     a.pull_request = 9;
@@ -3125,4 +3136,72 @@ fn v12_payload_reads_with_t5_defaults() {
         serde_json::from_value(stats_value).expect("pre-v13 stats row reads");
     assert_eq!(stats_back.cache_read_tokens, 0);
     assert_eq!(stats_back.input_leg_tokens, 0);
+
+    // Genuine v11 shape alongside: also strip the v12 prep-facts
+    // keys (record + embedded stats row) and stamp version 11 —
+    // prep facts, T5 echoes, and cache aggregates all default.
+    let mut value11 = serde_json::to_value(&record).expect("serialise record");
+    let obj11 = value11.as_object_mut().expect("record object");
+    obj11.insert("capture_schema_version".to_string(), serde_json::json!(11));
+    for key in [
+        "synth_usage_responses",
+        "budget_preset",
+        "pull_request",
+        "head_sha",
+        "merge_base_sha",
+        "changed_files",
+        "reviewable_files",
+        "total_churn",
+        "priority_set_size",
+        "sampled",
+    ] {
+        obj11.remove(key);
+    }
+    let finder0 = obj11
+        .get_mut("finder_usage_responses")
+        .and_then(serde_json::Value::as_array_mut)
+        .expect("finder rows")
+        .first_mut()
+        .expect("one finder row")
+        .as_object_mut()
+        .expect("usage object");
+    for key in [
+        "tool_calls",
+        "legs_incomplete_reasons",
+        "prompt_prime_bytes",
+        "prompt_history_bytes",
+        "prompt_schema_bytes",
+        "diet_rewrote_before_send",
+    ] {
+        finder0.remove(key);
+    }
+    let stats0 = obj11
+        .get_mut("finder_lane_loop_stats")
+        .and_then(serde_json::Value::as_array_mut)
+        .expect("stats rows")
+        .first_mut()
+        .expect("one stats row")
+        .as_object_mut()
+        .expect("stats object");
+    for key in [
+        "cache_read_tokens",
+        "input_leg_tokens",
+        "examined_priority_count",
+    ] {
+        stats0.remove(key);
+    }
+    let read11: caduceus::review::engine::capture::CaptureRecord =
+        serde_json::from_value(value11).expect("v11 payload reads");
+    assert_eq!(read11.capture_schema_version, 11);
+    assert_eq!(read11.changed_files, 0);
+    assert_eq!(read11.reviewable_files, 0);
+    assert_eq!(read11.total_churn, 0);
+    assert_eq!(read11.priority_set_size, 0);
+    assert!(!read11.sampled);
+    assert!(read11.synth_usage_responses.is_empty());
+    assert_eq!(read11.budget_preset, "");
+    let stats_row = &read11.finder_lane_loop_stats[0];
+    assert_eq!(stats_row.cache_read_tokens, 0);
+    assert_eq!(stats_row.input_leg_tokens, 0);
+    assert_eq!(stats_row.examined_priority_count, 0);
 }
