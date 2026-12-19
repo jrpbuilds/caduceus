@@ -22,7 +22,7 @@ install.
 
 ---
 
-## Decision log (R01–R52, R53C)
+## Decision log (R01–R52, R53C, R54)
 
 Nygard-lite. Status: Accepted unless noted. Supersede; do not rewrite —
 exception: rows amended under Jake's 15–16 Dec 2026 rulings (R50/R52; see
@@ -80,7 +80,7 @@ superseded text quoted.
 | R46 | Packs | Accepted | Core + PHP/Laravel in 3.0.0; rest evidence-driven |
 | R47 | Manifest `setup` | Accepted | Post-3.0.0; interim = manual App registration |
 | R48 | Reference image | Deferred | Keep cert probes decoupled from bridge; delete result-writing scripts |
-| R49 | Non-goals lock | Accepted | Out of 3.0.0: webhooks, hosted/SaaS, GraphQL, central multi-install, L3 packs, egress allowlist, shared cache, $ enforcement — **amended 2026-12-19**: "$ enforcement" removed from this lock (shipped under R17 as amended, `62f9a37` + `1fa79e9`); the rest of the lock stands. "Shared cache" here denotes the R35 lab cache; the engine's per-run blob cache is outside this row's scope |
+| R49 | Non-goals lock | Accepted | Out of 3.0.0: webhooks, hosted/SaaS, GraphQL, central multi-install, L3 packs, egress allowlist, shared cache, $ enforcement — **amended 2026-12-19**: "$ enforcement" removed from this lock (shipped under R17 as amended, `62f9a37` + `1fa79e9`); the rest of the lock stands |
 | R50 | Eval corpus | Deferred (Phase 2.4) | Corpus + eval harness required for calibration (2.4) and the R20/R21 sign-off; no longer gates the 2.5 flip (superseded in part by Jake's 15 Dec 2026 ruling — see Phase 2 §Decision-log amendments). Jake settles disputed *security* labels; the writer labels the rest; corpus sourced from caduceus local history + synthetics only, no private-org data (Jake, 16 Dec 2026). Earlier R50 text ("Before 2.5 flip") is history. |
 | R51 | Cost display | Accepted in part (sticky footer shipped; check-run half Phase 4; reconciled 2026-12-19) | Tokens + tool calls + wall time + models in check/sticky footer — **reconciled 2026-12-19**: the sticky Spend & tokens footer shipped (#723, `6fa55c3`) behind `auto_review.show_spend` (default off), as the Phase 2.4 footer text already describes; no Check Run path renders cost figures yet — that half remains Phase 4 work. Earlier "Deferred (Phase 4)" status is history |
 | R52 | Parity/rollback | Superseded (Jake, 15 Dec 2026 22:20 + 22:54 Europe/London) | Flip-when-ready: the written P/R bars **and** the trial-repo e2e + snapshot/rollback-rehearsal mechanics are waived as gates. Retained as flip-record contents (Phase 2 §2.5): build state, Jake's dated flip decision, rollback-trigger signal, sticky-supersession wording. Earlier R52 text ("Written criteria before default flip") is history. |
@@ -624,13 +624,15 @@ boundary. Shipped-vs-Accepted window: `tests`/`other` caps bind
 only once the 2.1 PR lands; until then Accepted text overstates
 shipped enforcement and says so by this dating.
 
-Live shadow datapoint (2026-12-18, store-recorded): 104 verdicts,
-inter-model agreement 84.6% (44/52) vs the ≥95% pre-registered bar —
-FAIL; retained as a failing live datapoint, not evidence for band
-calibration. The R50/R52 flip-gate waiver (Jake, 15 Dec 2026) stands
-as recorded; a waived gate is not a calibrated band — 70/40 remain
-uncalibrated priors until the §2.4 real-corpus sweep and §1.9
-sign-off. (Full record: #563 comment 7875287737.)
+Live shadow datapoints (2026-12-18, store-recorded): run 1 — 104
+verdicts, inter-model agreement 84.6% (44/52) vs the ≥95%
+pre-registered bar — FAIL; run 2 (same artefact, later the same day)
+— 49/52 = 94.2%, also FAIL vs the bar. Both retained as failing live
+datapoints, not evidence for band calibration. The R50/R52 flip-gate
+waiver (Jake, 15 Dec 2026) stands as recorded; a waived gate is not a
+calibrated band — 70/40 remain uncalibrated priors until the §2.4
+real-corpus sweep and §1.9 sign-off. (Full record: #563 comment
+7875287737, as corrected there 2026-12-19.)
 
 ### Steps
 
@@ -874,9 +876,11 @@ must not request Issues-write. Required set:
 `performed_via_github_app` payloads on comments 7874964719 and 7875217173,
 includes `issues:write` — the sole divergence from the manifest above (R43:
 Issues read-only, never write; `statuses:read` matches the ratified row).
-Removing `issues:write` is owner-actioned by Jake in App settings himself;
-no code change is required or tracked — explicitly, there is no code issue
-for this P3 record.
+Removal of `issues:write` (and the corresponding R43/manifest amendment)
+is **pending Jake's owner action in App settings himself**; until he acts,
+the granted set diverges from the manifest above as recorded here. No code
+change is required or tracked — explicitly, there is no code issue for
+this P3 record.
 
 An under-scoped install must surface through the Failure
 semantics table (refusal/warning at tick level) — never as
