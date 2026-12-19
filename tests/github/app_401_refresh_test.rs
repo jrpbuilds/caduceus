@@ -1,11 +1,12 @@
-//! S3.1a (R29): 401 refresh-retry-once for App-authenticated
-//! GET/PATCH/DELETE at the transport level. On 401 the cached
-//! installation token is invalidated, re-minted, and the request
-//! retried exactly once; a second 401 surfaces as an error.
-//! Pins: GET/PATCH/DELETE 401→refresh→success, second-401 error,
-//! conditional-GET replay never reuses the pre-refresh entry,
-//! redirect hops carry no credential, PAT path unchanged, POST
-//! excluded (S3.1b).
+//! S3.1a/S3.1b (R29): 401 refresh-retry-once for App-authenticated
+//! GET/PATCH/DELETE (S3.1a) and POST (S3.1b) at the transport
+//! level. On 401 the cached installation token is invalidated,
+//! re-minted, and the request retried exactly once; a second 401
+//! surfaces as an error. POST replays only on 401 (refused
+//! before processing, so no duplicate create); 5xx is never
+//! retried. Pins: 401→refresh→success per method, second-401
+//! error, conditional-GET replay never reuses the pre-refresh
+//! entry, redirect hops carry no credential, PAT path unchanged.
 
 use std::path::Path;
 
@@ -489,7 +490,93 @@ async fn redirect_hop_carries_no_credential() {
 }
 
 #[tokio::test]
-async fn post_401_is_not_retried() {
+async fn post_401_refreshes_token_and_retries_once() {
+    // S3.1b: a 401 on POST refused the credential before the
+    // create was processed, so the identical body replays
+    // exactly once under the refreshed token — no duplicate
+    // create is possible from the refused first attempt.
+    let server = MockServer::start().await;
+    mock_exchange_sequence(&server, &[TOKEN_1, TOKEN_2]).await;
+    let comments_path = format!("{REPO_PATH}/issues/7/comments");
+    Mock::given(method("POST"))
+        .and(path(comments_path.as_str()))
+        .and(header("authorization", format!("Bearer {TOKEN_1}")))
+        .respond_with(ResponseTemplate::new(401).set_body_string("Bad credentials"))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path(comments_path.as_str()))
+        .and(header("authorization", format!("Bearer {TOKEN_2}")))
+        .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({"id": 99})))
+        .mount(&server)
+        .await;
+
+    let state_dir = tempdir("app-401-refresh-post");
+    let client = app_client(&state_dir, &server.uri());
+    let response = client
+        .post(&comments_path, ACCEPT, b"{\"body\":\"hi\"}")
+        .await
+        .expect("401 refresh retry succeeds");
+    assert_eq!(response.status, 201);
+
+    let hits = requests_to(&server, &comments_path).await;
+    assert_eq!(hits.len(), 2, "exactly one retry");
+    assert_eq!(
+        authorization_of(&hits[0]).as_deref(),
+        Some(format!("Bearer {TOKEN_1}").as_str())
+    );
+    assert_eq!(
+        authorization_of(&hits[1]).as_deref(),
+        Some(format!("Bearer {TOKEN_2}").as_str())
+    );
+    assert_eq!(
+        hits[0].body, hits[1].body,
+        "replay carries the identical body bytes"
+    );
+    assert!(
+        String::from_utf8_lossy(&hits[1].body).contains("\"hi\""),
+        "replayed body is the original create payload"
+    );
+    assert_eq!(
+        exchange_count(&server).await,
+        2,
+        "initial mint + refresh mint (cache invalidated before replay)"
+    );
+}
+
+#[tokio::test]
+async fn post_5xx_is_never_retried() {
+    // S3.1b boundary: only 401 replays. A 5xx may mean the
+    // create was processed, so the POST is never resent.
+    let server = MockServer::start().await;
+    mock_exchange_sequence(&server, &[TOKEN_1, TOKEN_2]).await;
+    let comments_path = format!("{REPO_PATH}/issues/7/comments");
+    Mock::given(method("POST"))
+        .and(path(comments_path.as_str()))
+        .respond_with(ResponseTemplate::new(500).set_body_string("boom"))
+        .mount(&server)
+        .await;
+
+    let state_dir = tempdir("app-401-refresh-post-5xx");
+    let client = app_client(&state_dir, &server.uri());
+    let err = client
+        .post(&comments_path, ACCEPT, b"{\"body\":\"hi\"}")
+        .await
+        .expect_err("POST 5xx surfaces without retry");
+    match err {
+        CaduceusError::GitHubApi { status: 500, .. } => {}
+        other => panic!("expected GitHubApi 500, got {other:?}"),
+    }
+    assert_eq!(
+        requests_to(&server, &comments_path).await.len(),
+        1,
+        "non-401 POST failures are never replayed (no double-send)"
+    );
+    assert_eq!(exchange_count(&server).await, 1, "no refresh mint on 5xx");
+}
+
+#[tokio::test]
+async fn post_second_401_surfaces_error_without_looping() {
     let server = MockServer::start().await;
     mock_exchange_sequence(&server, &[TOKEN_1, TOKEN_2]).await;
     let comments_path = format!("{REPO_PATH}/issues/7/comments");
@@ -499,12 +586,48 @@ async fn post_401_is_not_retried() {
         .mount(&server)
         .await;
 
-    let state_dir = tempdir("app-401-refresh-post-excluded");
+    let state_dir = tempdir("app-401-refresh-post-twice");
     let client = app_client(&state_dir, &server.uri());
     let err = client
         .post(&comments_path, ACCEPT, b"{\"body\":\"hi\"}")
         .await
-        .expect_err("POST 401 surfaces (retry is S3.1b)");
+        .expect_err("second POST 401 must surface");
+    match err {
+        CaduceusError::GitHubApi { status: 401, .. } => {}
+        other => panic!("expected GitHubApi 401, got {other:?}"),
+    }
+    assert_eq!(
+        requests_to(&server, &comments_path).await.len(),
+        2,
+        "one initial attempt + one retry, never a loop"
+    );
+    assert_eq!(
+        exchange_count(&server).await,
+        2,
+        "initial mint + one refresh mint"
+    );
+}
+
+#[tokio::test]
+async fn post_refresh_mint_echoing_rejected_token_does_not_retry() {
+    // Echo-token pin (S3.1b): a refresh mint re-issuing the
+    // identical token value must not replay the POST under
+    // the rejected credential.
+    let server = MockServer::start().await;
+    mock_exchange_sequence(&server, &[TOKEN_1, TOKEN_1]).await;
+    let comments_path = format!("{REPO_PATH}/issues/7/comments");
+    Mock::given(method("POST"))
+        .and(path(comments_path.as_str()))
+        .respond_with(ResponseTemplate::new(401).set_body_string("Bad credentials"))
+        .mount(&server)
+        .await;
+
+    let state_dir = tempdir("app-401-refresh-post-echo");
+    let client = app_client(&state_dir, &server.uri());
+    let err = client
+        .post(&comments_path, ACCEPT, b"{\"body\":\"hi\"}")
+        .await
+        .expect_err("echoed rejected token must not be replayed");
     match err {
         CaduceusError::GitHubApi { status: 401, .. } => {}
         other => panic!("expected GitHubApi 401, got {other:?}"),
@@ -512,9 +635,13 @@ async fn post_401_is_not_retried() {
     assert_eq!(
         requests_to(&server, &comments_path).await.len(),
         1,
-        "POST is never replayed by S3.1a"
+        "no replay carrying the rejected token"
     );
-    assert_eq!(exchange_count(&server).await, 1, "no refresh mint for POST");
+    assert_eq!(
+        exchange_count(&server).await,
+        2,
+        "initial mint + echoing refresh mint"
+    );
 }
 
 #[tokio::test]
@@ -528,6 +655,12 @@ async fn pat_401_is_not_retried() {
     let issue_path = format!("{REPO_PATH}/issues/7");
     Mock::given(method("PATCH"))
         .and(path(issue_path.as_str()))
+        .respond_with(ResponseTemplate::new(401).set_body_string("Bad credentials"))
+        .mount(&server)
+        .await;
+    let comments_path = format!("{REPO_PATH}/issues/7/comments");
+    Mock::given(method("POST"))
+        .and(path(comments_path.as_str()))
         .respond_with(ResponseTemplate::new(401).set_body_string("Bad credentials"))
         .mount(&server)
         .await;
@@ -567,6 +700,22 @@ async fn pat_401_is_not_retried() {
         requests_to(&server, &issue_path).await.len(),
         1,
         "no PAT retry on PATCH"
+    );
+
+    // S3.1b: the PAT path is equally unchanged for POST — a
+    // static credential has nothing to rotate.
+    let err = client
+        .post(&comments_path, ACCEPT, b"{\"body\":\"hi\"}")
+        .await
+        .expect_err("PAT POST 401 surfaces unchanged");
+    match err {
+        CaduceusError::GitHubApi { status: 401, .. } => {}
+        other => panic!("expected GitHubApi 401, got {other:?}"),
+    }
+    assert_eq!(
+        requests_to(&server, &comments_path).await.len(),
+        1,
+        "no PAT retry on POST"
     );
 }
 

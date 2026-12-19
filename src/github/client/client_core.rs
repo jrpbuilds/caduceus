@@ -837,39 +837,59 @@ impl Client {
             HeaderName::from_static("content-type"),
             header_value("application/json"),
         );
-        // POST is excluded from the 401 refresh lane here
-        // (R29/S3.1a scope); only GET/PATCH/DELETE retry.
-        let _sent_bearer = self.attach_bearer(&mut headers, url, None).await?;
-        let response = self
-            .inner
-            .post(url.as_str())
-            .headers(headers)
-            .body(body.to_vec())
-            .send()
-            .await?;
-        let status = response.status().as_u16();
-        let headers_snapshot = response.headers().clone();
-        let body_bytes = match read_bounded_body(response).await {
-            Ok(b) => b,
-            Err(CaduceusError::Other(msg)) if msg == BODY_TOO_LARGE_SENTINEL => {
-                return Err(CaduceusError::Other(format!(
-                    "response body exceeds {} bytes",
-                    MAX_BODY_BYTES
-                )));
+        let mut sent_bearer = self.attach_bearer(&mut headers, url, None).await?;
+        // Refresh-retry-once (R29/S3.1b): a 401 means the
+        // server refused the credential before processing
+        // the request, so replaying this POST body exactly
+        // once with a refreshed token cannot duplicate the
+        // create. Every other outcome — success, 5xx,
+        // transport error — is never retried (no double-send
+        // exposure); a second 401 surfaces below as an
+        // error, never a loop.
+        let mut refresh_attempted = false;
+        loop {
+            let response = self
+                .inner
+                .post(url.as_str())
+                .headers(headers.clone())
+                .body(body.to_vec())
+                .send()
+                .await?;
+            let status = response.status().as_u16();
+            if status == 401 && !refresh_attempted {
+                if let Some(rejected) = sent_bearer.clone() {
+                    if let Some(fresh) = self.refreshed_bearer_after_401(url, None, &rejected).await
+                    {
+                        headers.insert(AUTHORIZATION, header_value(&format!("Bearer {fresh}")));
+                        sent_bearer = Some(fresh);
+                        refresh_attempted = true;
+                        continue;
+                    }
+                }
             }
-            Err(err) => return Err(err),
-        };
-        if (200..300).contains(&status) || status == 304 {
-            return Ok(Response {
-                status,
-                final_url: url.to_string(),
-                body: body_bytes,
-                headers: headers_snapshot,
-                from_cache: false,
-            });
+            let headers_snapshot = response.headers().clone();
+            let body_bytes = match read_bounded_body(response).await {
+                Ok(b) => b,
+                Err(CaduceusError::Other(msg)) if msg == BODY_TOO_LARGE_SENTINEL => {
+                    return Err(CaduceusError::Other(format!(
+                        "response body exceeds {} bytes",
+                        MAX_BODY_BYTES
+                    )));
+                }
+                Err(err) => return Err(err),
+            };
+            if (200..300).contains(&status) || status == 304 {
+                return Ok(Response {
+                    status,
+                    final_url: url.to_string(),
+                    body: body_bytes,
+                    headers: headers_snapshot,
+                    from_cache: false,
+                });
+            }
+            let text = String::from_utf8_lossy(&body_bytes).into_owned();
+            return Err(map_status(status, text));
         }
-        let text = String::from_utf8_lossy(&body_bytes).into_owned();
-        Err(map_status(status, text))
     }
 
     /// PATCH a JSON body to *url_path* under the configured

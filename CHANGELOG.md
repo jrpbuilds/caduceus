@@ -37,6 +37,15 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/).
   never empty publishes. The harness shape is unchanged
   when the stanza signal is absent. Builds on the #710
   stanza fields and #711 `worker-run` envelope.
+- **POST 401 refresh-retry (S3.1b, #706).** App-authenticated
+  POSTs now join the S3.1a retry-once lane: on 401 the cached
+  installation token is invalidated and re-minted via the
+  `bearer_after_rejection` seam and the identical body replays
+  exactly once (a 401 refused the credential before the create
+  was processed, so no duplicate create is possible). Non-401
+  outcomes — 5xx, transport errors, timeouts — are never
+  retried, a second 401 surfaces as an error, and the mint
+  endpoint itself is never retried. PAT clients are unchanged.
 - **Zero-Ok honest partial posting (L4 S5).** A review where no
   finder lane ran Ok and static analysis found nothing no
   longer refuses publication (`NoPublish`): it posts an
