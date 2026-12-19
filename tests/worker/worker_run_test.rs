@@ -266,8 +266,15 @@ fn budgets_negative_and_missing_fields_refuse_deserialize() {
     assert!(serde_json::from_str::<WorkerBudgetsWire>(negative).is_err());
     let missing = r#"{"max_rounds":1,"max_tool_bytes":1,"max_tokens":0,"diet_retain_keys":1,"deadline_secs":null}"#;
     assert!(serde_json::from_str::<WorkerBudgetsWire>(missing).is_err());
-    let missing_deadline = r#"{"max_rounds":1,"max_calls":1,"max_tool_bytes":1,"max_tokens":0,"diet_retain_keys":1}"#;
-    assert!(serde_json::from_str::<WorkerBudgetsWire>(missing_deadline).is_err());
+    // deadline_secs is optional on the wire: a missing key
+    // deserializes as None, exactly like an explicit null
+    // (serde Option semantics). The required scalars above
+    // are the ones that refuse when absent.
+    let missing_deadline =
+        r#"{"max_rounds":1,"max_calls":1,"max_tool_bytes":1,"max_tokens":0,"diet_retain_keys":1}"#;
+    let parsed: WorkerBudgetsWire =
+        serde_json::from_str(missing_deadline).expect("missing deadline_secs parses as None");
+    assert_eq!(parsed.deadline_secs, None);
 }
 
 // ---------- input envelope (I cases) ----------
@@ -332,8 +339,7 @@ fn envelope_voice_and_instruction_round_trip() {
     fixture.instruction = Some(String::new());
     let text_empty = serde_json::to_string(&fixture).expect("serialize");
     assert_ne!(text_empty, text);
-    let back_empty: WorkerInputEnvelope =
-        serde_json::from_str(&text_empty).expect("deserialize");
+    let back_empty: WorkerInputEnvelope = serde_json::from_str(&text_empty).expect("deserialize");
     assert_eq!(back_empty.instruction, Some(String::new()));
 }
 
@@ -420,12 +426,7 @@ fn real_envelope(base: &str, head: &str) -> WorkerInputEnvelope {
     envelope
 }
 
-async fn real_tools(
-    root: &Path,
-    bare: &Path,
-    base: &str,
-    head: &str,
-) -> (RepoTools, Config) {
+async fn real_tools(root: &Path, bare: &Path, base: &str, head: &str) -> (RepoTools, Config) {
     let mut cfg = Config::test_defaults(root);
     cfg.git_timeout_seconds = 30;
     let mirror = BareMirror::new(
@@ -530,7 +531,7 @@ async fn c1_secret_omit_parity_delta() {
             verifier_model: "fixture-verifier".to_string(),
             cancel: None,
             use_tools: true,
-            budgets: budgets.clone(),
+            budgets,
             started_at: Some(chrono::Utc::now()),
             finished_at: None,
         };
@@ -602,14 +603,23 @@ fn base_env(
     )
     .expect("write envelope");
     vec![
-        ("CADUCEUS_INPUT_PATH".to_string(), input_path.display().to_string()),
-        ("CADUCEUS_RESULT_PATH".to_string(), result_path.display().to_string()),
+        (
+            "CADUCEUS_INPUT_PATH".to_string(),
+            input_path.display().to_string(),
+        ),
+        (
+            "CADUCEUS_RESULT_PATH".to_string(),
+            result_path.display().to_string(),
+        ),
         ("CADUCEUS_REPO_PATH".to_string(), bare.display().to_string()),
         (ENV_MODEL.to_string(), envelope.model.clone()),
         (ENV_BASE_URL.to_string(), "PLACEHOLDER".to_string()),
         (ENV_WORKER_KEY.to_string(), "worker-secret-xyz".to_string()),
         // Poison: the host key must never be consulted.
-        ("CADUCEUS_LLM_API_KEY".to_string(), "host-secret-poison".to_string()),
+        (
+            "CADUCEUS_LLM_API_KEY".to_string(),
+            "host-secret-poison".to_string(),
+        ),
     ]
 }
 
@@ -639,7 +649,11 @@ async fn binary_worker_run_happy_path() {
 
     let server = MockServer::start().await;
     mount_empty_findings(&server).await;
-    set_env(&mut envs, ENV_BASE_URL, &server.uri());
+    // The client posts to `{base_url}/chat/completions`, so
+    // the base must carry the `/v1` prefix the mock expects
+    // (gen-1 disposition: bare uri 404'd into a vacuous
+    // degraded pass).
+    set_env(&mut envs, ENV_BASE_URL, &format!("{}/v1", server.uri()));
 
     let output = spawn_worker_run(envs).await;
     assert!(
@@ -654,7 +668,16 @@ async fn binary_worker_run_happy_path() {
     assert_eq!(parsed.schema_version, REVIEW_SCHEMA_VERSION_V3);
     assert_eq!(parsed.run_id, envelope.run_id);
     assert_eq!(parsed.head_sha, envelope.head_sha);
-    assert_eq!(parsed.result.meta.finder_model.as_deref(), Some("fixture-model"));
+    assert_eq!(
+        parsed.result.meta.finder_model.as_deref(),
+        Some("fixture-model")
+    );
+    // A real completion round-tripped (mocked 200s), not a
+    // degraded run: provider usage landed in the run meta.
+    assert!(
+        parsed.result.meta.usage.is_some(),
+        "no LLM usage recorded — completion never parsed"
+    );
     // Capture passthrough: engine-minted run_id is a distinct
     // identifier from the dispatch binding echoed above.
     assert_eq!(
@@ -701,10 +724,7 @@ async fn binary_worker_run_happy_path() {
     .is_err());
 
     // Wire-level: only the worker key ever left the container.
-    let received = server
-        .received_requests()
-        .await
-        .expect("requests recorded");
+    let received = server.received_requests().await.expect("requests recorded");
     assert!(!received.is_empty(), "wiremock saw no LLM requests");
     for request in &received {
         let auth = request
@@ -735,12 +755,15 @@ async fn binary_worker_run_missing_worker_key_fails_loud() {
     assert!(!output.status.success(), "must fail without the worker key");
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.contains(ENV_WORKER_KEY), "stderr: {stderr}");
-    assert!(!stderr.contains("host-secret-poison"), "stderr leaked poison");
+    assert!(
+        !stderr.contains("host-secret-poison"),
+        "stderr leaked poison"
+    );
     assert!(!stderr.contains("worker-secret-xyz"), "stderr leaked key");
     assert!(!result_path.exists(), "no result file may be written");
     let received = server.received_requests().await;
     assert!(
-        received.map_or(true, |reqs| reqs.is_empty()),
+        received.is_none_or(|reqs| reqs.is_empty()),
         "zero LLM requests expected without a key"
     );
 }

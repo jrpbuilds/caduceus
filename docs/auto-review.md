@@ -109,10 +109,13 @@ the read-only mirror checkout at `CADUCEUS_REPO_PATH`, and
 writes the output envelope (`schema_version`, `run_id` +
 `head_sha` echo, result, capture) to `CADUCEUS_RESULT_PATH`.
 
-Every missing env var, envelope field, or env/envelope model
-disagreement fails the run loudly (non-zero exit, stderr
-naming the variable or field) — there are no silent defaults,
-and the host LLM key never satisfies the worker slot. The
+Every missing required env var (paths, model, base URL,
+worker key), every missing envelope field, and every
+env/envelope model disagreement fails the run loudly
+(non-zero exit, stderr naming the variable or field). The
+only silent fallback is the optional verifier-model var,
+which resolves to the model when unset or blank. The host
+LLM key never satisfies the worker slot. The
 GitHub credential, state database, and daemon config never
 enter the container.
 

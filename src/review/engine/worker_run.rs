@@ -168,8 +168,8 @@ pub struct WorkerInputEnvelope {
 /// against the dispatched run); `capture` is the engine's
 /// `CaptureRecord` serialized as a JSON value — a typed
 /// capture parse is slice 3's F5 intake decision, and the
-/// record's own `schema_version` field pins its version
-/// inside the passthrough.
+/// record's own `capture_schema_version` field pins its
+/// version inside the passthrough.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct WorkerOutputEnvelope {

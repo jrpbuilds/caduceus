@@ -707,6 +707,10 @@ name = "worker_result_test"
 path = "tests/worker/worker_result_test.rs"
 
 [[test]]
+name = "worker_run_test"
+path = "tests/worker/worker_run_test.rs"
+
+[[test]]
 name = "worker_timeout_test"
 path = "tests/worker/worker_timeout_test.rs"
 
