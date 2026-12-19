@@ -644,10 +644,59 @@ pub struct TokenUsage {
     pub upstream_micro_usd: Option<u64>,
     #[serde(default)]
     pub is_byok: Option<bool>,
-    /// True when every canonical leg was reported and the
-    /// derivation reconciles against `total_tokens`.
+    /// True when the reported legs account for the reported
+    /// total: every leg reported and the derivation
+    /// reconciles, or the reported legs alone sum to
+    /// `total_tokens` (unreported legs pinned at zero by the
+    /// identity; conditional completeness, #738). See
+    /// [`legs_incomplete_reason`] for the incomplete causes.
     #[serde(default)]
     pub legs_complete: bool,
+}
+
+/// Why a usage's legs read incomplete (#738): reporting-only
+/// classification of the extract outcome, cheaper to carry
+/// into captures later (telemetry-gaps T5) than re-deriving
+/// from the leg values. `None` from
+/// [`legs_incomplete_reason`] means the legs account for the
+/// total — the same condition `legs_complete` records at
+/// extract time.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LegsIncompleteReason {
+    /// A canonical leg was not reported and the reported
+    /// legs do not account for the reported total.
+    MissingLegs,
+    /// Every leg was reported but they do not sum to the
+    /// reported total.
+    TotalMismatch,
+    /// No `total_tokens` witness and not every leg reported:
+    /// reconciliation cannot be verified.
+    MissingTotal,
+}
+
+/// Classify a usage's leg completeness post-extract. Pure
+/// function of the reported legs and total; on extract-produced
+/// values it agrees with `legs_complete` (pinned in tests).
+pub fn legs_incomplete_reason(usage: &TokenUsage) -> Option<LegsIncompleteReason> {
+    let reported_sum = usage
+        .input_uncached
+        .unwrap_or(0)
+        .saturating_add(usage.cache_read.unwrap_or(0))
+        .saturating_add(usage.cache_write.unwrap_or(0))
+        .saturating_add(usage.output_visible.unwrap_or(0))
+        .saturating_add(usage.reasoning.unwrap_or(0));
+    let any_missing = usage.input_uncached.is_none()
+        || usage.cache_read.is_none()
+        || usage.cache_write.is_none()
+        || usage.output_visible.is_none()
+        || usage.reasoning.is_none();
+    match usage.total_tokens {
+        Some(total) if reported_sum == total => None,
+        Some(_) if any_missing => Some(LegsIncompleteReason::MissingLegs),
+        Some(_) => Some(LegsIncompleteReason::TotalMismatch),
+        None if !any_missing => None,
+        None => Some(LegsIncompleteReason::MissingTotal),
+    }
 }
 
 /// Run provenance: engine/models that ran, provider-reported

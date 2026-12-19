@@ -723,7 +723,13 @@ struct WireMessage {
 /// when the subset reading fails to reconcile and the disjoint
 /// reading matches. Unresolved mismatches keep the subset legs
 /// with `legs_complete = false`; token counting stays
-/// total-preferred regardless. Cost witnesses convert once to
+/// total-preferred regardless. Completeness is conditional
+/// (#738): `legs_complete` also holds when the reported legs
+/// alone sum to the reported total — the identity pins each
+/// unreported leg at zero, so gateways that never report
+/// cache-write or reasoning no longer read incomplete by
+/// default. This mirrors the disclosure identity in
+/// `billed_equivalent_tokens` exactly. Cost witnesses convert once to
 /// integer micro-USD here: `cost` is charged telemetry (discounts
 /// and fees never judge); `cost_details.upstream_*` is the
 /// undiscounted upstream basis where a gateway exposes it.
@@ -839,21 +845,19 @@ fn extract_usage(value: &serde_json::Value) -> Option<TokenUsage> {
             (None, Some(reasoning)) => (None, Some(reasoning), false),
             (None, None) => (None, None, total_tokens.is_none()),
         };
-    let legs_complete = output_reconciled
-        && input_uncached.is_some()
+    let reported_leg_sum = input_uncached
+        .unwrap_or(0)
+        .saturating_add(cache_read.unwrap_or(0))
+        .saturating_add(cache_write.unwrap_or(0))
+        .saturating_add(output_visible.unwrap_or(0))
+        .saturating_add(reasoning.unwrap_or(0));
+    let all_legs_reported = input_uncached.is_some()
         && cache_read.is_some()
         && cache_write.is_some()
         && output_visible.is_some()
-        && reasoning.is_some()
-        && total_tokens.is_none_or(|total| {
-            input_uncached
-                .unwrap_or(0)
-                .saturating_add(cache_read.unwrap_or(0))
-                .saturating_add(cache_write.unwrap_or(0))
-                .saturating_add(output_visible.unwrap_or(0))
-                .saturating_add(reasoning.unwrap_or(0))
-                == total
-        });
+        && reasoning.is_some();
+    let legs_complete = total_tokens.is_some_and(|total| reported_leg_sum == total)
+        || (all_legs_reported && output_reconciled && total_tokens.is_none());
     Some(TokenUsage {
         prompt_tokens,
         completion_tokens,

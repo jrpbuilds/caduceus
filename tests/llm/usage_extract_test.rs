@@ -16,7 +16,8 @@ use std::time::Duration;
 
 use caduceus::config::{LlmConfig, UsdRates};
 use caduceus::llm::{ChatClient, ChatRequest, ReqwestChatClient};
-use caduceus::review::engine::usd::{judge_response, CostSource};
+use caduceus::review::engine::usd::{billed_equivalent_tokens, judge_response, CostSource};
+use caduceus::review::{legs_incomplete_reason, LegsIncompleteReason};
 use serde_json::{json, Value};
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -117,7 +118,7 @@ async fn experiential_byok_carries_upstream_basis() {
 }
 
 #[tokio::test]
-async fn experiential_reasoning_absent_route_degrades_loudly() {
+async fn experiential_reasoning_absent_route_reconciles_against_total() {
     // Haiku-route shape (catalogue capability: no reasoning
     // reporting, no observed cache write): unknown legs stay
     // None, never 0.
@@ -137,7 +138,10 @@ async fn experiential_reasoning_absent_route_degrades_loudly() {
     );
     assert_eq!(usage.output_visible, Some(50), "all completion visible");
     assert_eq!(usage.reasoning, None);
-    assert!(!usage.legs_complete);
+    assert!(
+        usage.legs_complete,
+        "reported legs sum to the total: unreported legs pin at zero (#738)"
+    );
 }
 
 #[tokio::test]
@@ -220,7 +224,10 @@ async fn litellm_none_deleted_subfields_stay_unknown() {
     assert_eq!(usage.cache_write, None);
     assert_eq!(usage.input_uncached, Some(800));
     assert_eq!(usage.output_visible, Some(40));
-    assert!(!usage.legs_complete, "missing subfield => partial legs");
+    assert!(
+        usage.legs_complete,
+        "identity pins the deleted write leg at zero (#738)"
+    );
 }
 
 #[tokio::test]
@@ -329,7 +336,7 @@ async fn absurd_cost_reads_absent_not_saturated() {
 }
 
 #[tokio::test]
-async fn deepseek_reasoner_cache_hit_shape_derives_legs_and_judges_estimated() {
+async fn deepseek_reasoner_cache_hit_shape_derives_legs_and_judges_computed() {
     // DeepSeek direct documented shape: prompt = hit + miss,
     // hit duplicated as prompt_tokens_details.cached_tokens and
     // top-level prompt_cache_hit_tokens; reasoning inside
@@ -349,7 +356,7 @@ async fn deepseek_reasoner_cache_hit_shape_derives_legs_and_judges_estimated() {
     assert_eq!(usage.cache_write, None, "implicit caching: write unmetered");
     assert_eq!(usage.output_visible, Some(40));
     assert_eq!(usage.reasoning, Some(10));
-    assert!(!usage.legs_complete, "unreported write leg keeps Estimated");
+    assert!(usage.legs_complete, "identity pins write at zero (#738)");
     assert_eq!(usage.upstream_micro_usd, None);
     assert_eq!(usage.reported_charged_micro_usd, None);
 
@@ -366,8 +373,8 @@ async fn deepseek_reasoner_cache_hit_shape_derives_legs_and_judges_estimated() {
     };
     let (micro_usd, source, legs_complete) = judge_response(Some(&usage), Some(&rates));
     assert_eq!(micro_usd, 151, "800 miss + 200 hit + 50 output-priced");
-    assert_eq!(source, CostSource::Estimated);
-    assert!(!legs_complete);
+    assert_eq!(source, CostSource::Computed);
+    assert!(legs_complete);
 }
 
 #[tokio::test]
@@ -388,7 +395,10 @@ async fn deepseek_chat_cold_request_reports_zero_hit() {
     assert_eq!(usage.cache_write, None);
     assert_eq!(usage.output_visible, Some(50));
     assert_eq!(usage.reasoning, None);
-    assert!(!usage.legs_complete);
+    assert!(
+        usage.legs_complete,
+        "reported legs account for the total (#738)"
+    );
 }
 
 #[tokio::test]
@@ -429,7 +439,7 @@ fn zai_flash_rates() -> UsdRates {
 }
 
 #[tokio::test]
-async fn zai_cached_present_shape_derives_legs_and_judges_estimated() {
+async fn zai_cached_present_shape_derives_legs_and_judges_computed() {
     // Z.ai documented shape: trio plus
     // prompt_tokens_details.cached_tokens; no reasoning count
     // (thinking rides content), no cache-write, no cost.
@@ -453,7 +463,10 @@ async fn zai_cached_present_shape_derives_legs_and_judges_estimated() {
         "thinking tokens price as output"
     );
     assert_eq!(usage.reasoning, None);
-    assert!(!usage.legs_complete, "structurally Estimated on this row");
+    assert!(
+        usage.legs_complete,
+        "identity pins write/reasoning at zero (#738)"
+    );
     assert_eq!(usage.upstream_micro_usd, None);
     assert_eq!(usage.reported_charged_micro_usd, None);
 
@@ -463,8 +476,8 @@ async fn zai_cached_present_shape_derives_legs_and_judges_estimated() {
     let rates = zai_flash_rates();
     let (micro_usd, source, legs_complete) = judge_response(Some(&usage), Some(&rates));
     assert_eq!(micro_usd, 151, "800 input + 200 cached + 50 output");
-    assert_eq!(source, CostSource::Estimated);
-    assert!(!legs_complete);
+    assert_eq!(source, CostSource::Computed);
+    assert!(legs_complete);
 }
 
 #[tokio::test]
@@ -509,8 +522,8 @@ async fn zai_cached_zero_is_a_known_leg() {
     assert_eq!(usage.cache_write, None);
     assert_eq!(usage.reasoning, None);
     assert!(
-        !usage.legs_complete,
-        "write/reasoning legs still unreported"
+        usage.legs_complete,
+        "identity pins write/reasoning at zero (#738)"
     );
 }
 
@@ -531,7 +544,7 @@ fn mistral_large_rates() -> UsdRates {
 }
 
 #[tokio::test]
-async fn mistral_cached_present_shape_derives_legs_and_judges_estimated() {
+async fn mistral_cached_present_shape_derives_legs_and_judges_computed() {
     // Mistral documented native shape served on the
     // OpenAI-compat base: prompt incl. cached (64-token
     // blocks), audio detail ignored, service_tier ignored
@@ -554,15 +567,18 @@ async fn mistral_cached_present_shape_derives_legs_and_judges_estimated() {
     assert_eq!(usage.cache_write, None, "implicit prefix caching");
     assert_eq!(usage.output_visible, Some(50));
     assert_eq!(usage.reasoning, None);
-    assert!(!usage.legs_complete, "structurally Estimated on this row");
+    assert!(
+        usage.legs_complete,
+        "identity pins write/reasoning at zero (#738)"
+    );
     assert_eq!(usage.upstream_micro_usd, None);
     assert_eq!(usage.reported_charged_micro_usd, None);
 
     let (micro_usd, source, legs_complete) =
         judge_response(Some(&usage), Some(&mistral_large_rates()));
     assert_eq!(micro_usd, 472, "768 input + 256 cached + 50 output");
-    assert_eq!(source, CostSource::Estimated);
-    assert!(!legs_complete);
+    assert_eq!(source, CostSource::Computed);
+    assert!(legs_complete);
 }
 
 #[tokio::test]
@@ -605,8 +621,8 @@ async fn mistral_cached_zero_is_a_known_leg() {
     assert_eq!(usage.cache_write, None);
     assert_eq!(usage.reasoning, None);
     assert!(
-        !usage.legs_complete,
-        "write/reasoning legs still unreported"
+        usage.legs_complete,
+        "identity pins write/reasoning at zero (#738)"
     );
 }
 
@@ -626,7 +642,7 @@ fn xai_grok_rates() -> UsdRates {
 }
 
 #[tokio::test]
-async fn xai_disjoint_reasoning_shape_derives_legs_and_judges_estimated() {
+async fn xai_disjoint_reasoning_shape_derives_legs_and_judges_computed() {
     // xAI official worked-example arithmetic (32+9+94=135):
     // reasoning sits OUTSIDE completion (disjoint reading);
     // core reconciliation picks it against total_tokens.
@@ -647,19 +663,19 @@ async fn xai_disjoint_reasoning_shape_derives_legs_and_judges_estimated() {
     );
     assert_eq!(usage.reasoning, Some(94));
     assert_eq!(usage.cache_write, None);
-    assert!(!usage.legs_complete, "unreported write leg keeps Estimated");
+    assert!(usage.legs_complete, "identity pins write at zero (#738)");
 
     let (micro_usd, source, legs_complete) = judge_response(Some(&usage), Some(&xai_grok_rates()));
     assert_eq!(
         micro_usd, 298,
         "32 input + 9 visible + 94 reasoning at output"
     );
-    assert_eq!(source, CostSource::Estimated);
-    assert!(!legs_complete);
+    assert_eq!(source, CostSource::Computed);
+    assert!(legs_complete);
 }
 
 #[tokio::test]
-async fn xai_cache_hit_subset_shape_derives_legs_and_judges_estimated() {
+async fn xai_cache_hit_subset_shape_derives_legs_and_judges_computed() {
     // Subset reading reconciles (1000 + 50 = 1050): cached
     // inside prompt, reasoning inside completion.
     let usage = usage_of(json!({
@@ -681,12 +697,15 @@ async fn xai_cache_hit_subset_shape_derives_legs_and_judges_estimated() {
     assert_eq!(usage.cache_write, None);
     assert_eq!(usage.output_visible, Some(40));
     assert_eq!(usage.reasoning, Some(10));
-    assert!(!usage.legs_complete);
+    assert!(
+        usage.legs_complete,
+        "reported legs account for the total (#738)"
+    );
 
     let (micro_usd, source, legs_complete) = judge_response(Some(&usage), Some(&xai_grok_rates()));
     assert_eq!(micro_usd, 1165, "800 input + 200 cached + 50 output-priced");
-    assert_eq!(source, CostSource::Estimated);
-    assert!(!legs_complete);
+    assert_eq!(source, CostSource::Computed);
+    assert!(legs_complete);
 }
 
 #[tokio::test]
@@ -703,11 +722,14 @@ async fn xai_cold_cached_zero_without_reasoning_detail() {
     assert_eq!(usage.cache_write, None);
     assert_eq!(usage.output_visible, Some(50));
     assert_eq!(usage.reasoning, None);
-    assert!(!usage.legs_complete);
+    assert!(
+        usage.legs_complete,
+        "reported legs account for the total (#738)"
+    );
 
     let (micro_usd, source, _) = judge_response(Some(&usage), Some(&xai_grok_rates()));
     assert_eq!(micro_usd, 1375, "1000 input + 50 output");
-    assert_eq!(source, CostSource::Estimated);
+    assert_eq!(source, CostSource::Computed);
 }
 
 /// gpt-6.2-sol standard card (OpenAI published pricing,
@@ -846,4 +868,135 @@ async fn openai_long_context_shape_judges_at_long_tier() {
     let (micro_usd, source, _) = judge_response(Some(&usage), Some(&openai_sol_rates()));
     assert_eq!(micro_usd, 835_000, "all legs at long-tier rates");
     assert_eq!(source, CostSource::Computed);
+}
+
+#[tokio::test]
+async fn legs_incomplete_reason_classifies_shapes() {
+    // Complete by identity (Haiku route: write + reasoning
+    // unreported, reported sum == total) → None.
+    let haiku_route = usage_of(json!({
+        "prompt_tokens": 1000,
+        "completion_tokens": 50,
+        "total_tokens": 1050,
+        "prompt_tokens_details": {"cached_tokens": 200}
+    }))
+    .await;
+    assert!(haiku_route.legs_complete);
+    assert_eq!(legs_incomplete_reason(&haiku_route), None);
+
+    // Details absent (trio only): legs missing and the
+    // reported sum cannot account for the total.
+    let details_absent = usage_of(json!({
+        "prompt_tokens": 1000,
+        "completion_tokens": 50,
+        "total_tokens": 1050
+    }))
+    .await;
+    assert!(!details_absent.legs_complete);
+    assert_eq!(
+        legs_incomplete_reason(&details_absent),
+        Some(LegsIncompleteReason::MissingLegs)
+    );
+
+    // Every leg reported, total disagrees → TotalMismatch.
+    let mismatched = usage_of(json!({
+        "prompt_tokens": 1000,
+        "completion_tokens": 50,
+        "total_tokens": 9999,
+        "prompt_tokens_details": {"cached_tokens": 200, "cache_write_tokens": 0},
+        "completion_tokens_details": {"reasoning_tokens": 10}
+    }))
+    .await;
+    assert!(!mismatched.legs_complete);
+    assert_eq!(
+        legs_incomplete_reason(&mismatched),
+        Some(LegsIncompleteReason::TotalMismatch)
+    );
+
+    // Missing leg plus wrong total: MissingLegs wins — the
+    // gap is plausibly the unreported leg's quantity.
+    let missing_and_mismatch = usage_of(json!({
+        "prompt_tokens": 1000,
+        "completion_tokens": 50,
+        "total_tokens": 9999,
+        "prompt_tokens_details": {"cached_tokens": 200},
+        "completion_tokens_details": {"reasoning_tokens": 10}
+    }))
+    .await;
+    assert_eq!(
+        legs_incomplete_reason(&missing_and_mismatch),
+        Some(LegsIncompleteReason::MissingLegs)
+    );
+
+    // Total-only witness: every leg missing → MissingLegs.
+    let total_only = usage_of(json!({"total_tokens": 1050})).await;
+    assert_eq!(
+        legs_incomplete_reason(&total_only),
+        Some(LegsIncompleteReason::MissingLegs)
+    );
+
+    // No total witness and legs missing → MissingTotal.
+    let cost_only = usage_of(json!({"cost": 0.5})).await;
+    assert!(!cost_only.legs_complete);
+    assert_eq!(
+        legs_incomplete_reason(&cost_only),
+        Some(LegsIncompleteReason::MissingTotal)
+    );
+}
+
+#[tokio::test]
+async fn disclosure_identity_agrees_with_repaired_flag() {
+    // AC3 (#738): Slice A disclosure in
+    // `billed_equivalent_tokens` is retained unchanged. On
+    // every shape where its identity speaks to derivation
+    // completeness, it now agrees with the repaired extract
+    // flag — the disclosure output cannot regress either way.
+    let rates = zai_flash_rates();
+    let shapes = vec![
+        usage_of(full_details_with(json!({}))).await,
+        usage_of(json!({
+            "prompt_tokens": 1000,
+            "completion_tokens": 50,
+            "total_tokens": 1050,
+            "prompt_tokens_details": {"cached_tokens": 200}
+        }))
+        .await,
+        usage_of(json!({
+            "prompt_tokens": 1000,
+            "completion_tokens": 50,
+            "total_tokens": 1050
+        }))
+        .await,
+        usage_of(json!({"total_tokens": 1050})).await,
+    ];
+    for usage in &shapes {
+        let (_figure, incomplete) = billed_equivalent_tokens(Some(usage), Some(&rates));
+        assert_eq!(
+            incomplete, !usage.legs_complete,
+            "disclosure parity: prompt={:?} total={:?}",
+            usage.prompt_tokens, usage.total_tokens
+        );
+        assert_eq!(
+            legs_incomplete_reason(usage).is_none(),
+            usage.legs_complete,
+            "reason/flag parity: prompt={:?} total={:?}",
+            usage.prompt_tokens,
+            usage.total_tokens
+        );
+    }
+
+    // Deliberate divergence, pinned: all legs reported but
+    // the total disagrees. Disclosure prices the reported
+    // legs as exact (incomplete = false); the extract flag
+    // records that the derivation did not reconcile
+    // (TotalMismatch). Both behaviours are pre-existing and
+    // retained deliberately.
+    let mismatched = usage_of(full_details_with(json!({"total_tokens": 9999}))).await;
+    let (_figure, incomplete) = billed_equivalent_tokens(Some(&mismatched), Some(&rates));
+    assert!(!incomplete, "disclosure: reported legs price exact");
+    assert!(!mismatched.legs_complete, "flag: derivation unreconciled");
+    assert_eq!(
+        legs_incomplete_reason(&mismatched),
+        Some(LegsIncompleteReason::TotalMismatch)
+    );
 }
