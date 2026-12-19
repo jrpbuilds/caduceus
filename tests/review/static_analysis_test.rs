@@ -293,6 +293,8 @@ fn multibyte_snippet_respects_byte_budget_and_validates() {
             usd_upstream_micro: 0,
             usd_computed_micro: 0,
             usd_estimated_micro: 0,
+            billed_equiv_tokens: None,
+            billed_equiv_incomplete_n: 0,
         },
     };
     caduceus::review::validate_review_result_v3(&doc).expect("assembled doc validates");

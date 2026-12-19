@@ -1758,6 +1758,8 @@ async fn native_v3_row_publishes_through_canonical_renderer() {
             usd_upstream_micro: 0,
             usd_computed_micro: 0,
             usd_estimated_micro: 0,
+            billed_equiv_tokens: None,
+            billed_equiv_incomplete_n: 0,
         },
     };
     let row = ReviewHistoryRow {
@@ -1885,6 +1887,8 @@ fn v3_history_row(engine_version: &str) -> ReviewHistoryRow {
             usd_upstream_micro: 0,
             usd_computed_micro: 0,
             usd_estimated_micro: 0,
+            billed_equiv_tokens: None,
+            billed_equiv_incomplete_n: 0,
         },
     };
     ReviewHistoryRow {

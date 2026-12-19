@@ -29,6 +29,7 @@ use super::r#loop::countable_tokens;
 use super::static_analysis::static_tier_for;
 use super::synth::scrub_blob_field_capped;
 use super::verifier::{SpanReadOutcome, VerifiedCluster};
+use crate::infra::config::UsdRates;
 use crate::infra::install::atomic_write_0600;
 use crate::llm::types::ReasoningEffort;
 use crate::review::gate::{GateAction, GateDecision, GateErrorClass, VerifierHalf};
@@ -59,12 +60,16 @@ use crate::review::{
 /// pool still does not stop lanes); v10 adds the `pool`
 /// break reason (L4-S3: the pool drain-stop is the first
 /// pool-applied stop — a new break-reason value on the wire
-/// mirrors the v7 precedent); v11 adds the L2-S5 prep facts
-/// (changed/reviewable file counts, total churn, priority-set
-/// size, sampled flag) to the record and
-/// `examined_priority_count` to each stats row (CAD-111;
-/// visibility only); the current assignment is 11.
-pub const CAPTURE_SCHEMA_VERSION: u32 = 11;
+/// mirrors the v7 precedent); v11 added the leg-weight
+/// stamp echo (`leg_weight_stage` + `leg_weight_stamp`;
+/// serde-defaulted, visibility only — paired-replay arm
+/// reconstruction) and the L2-S5 prep facts
+/// (changed/reviewable file counts, total churn,
+/// priority-set size, sampled flag, plus
+/// `examined_priority_count` per stats row; CAD-111) on
+/// parallel branches; the merge ships both field sets as
+/// v12; the current assignment is 12.
+pub const CAPTURE_SCHEMA_VERSION: u32 = 12;
 /// Capture directory name under the daemon state dir.
 /// The store and the retention prune leg consume this
 /// const; the snapshot exclusion pins the same literal
@@ -184,6 +189,70 @@ pub struct CaptureRecord {
     /// partial by the CAD-94 precedence, never clean.
     #[serde(default)]
     pub sampled: bool,
+    /// Leg-weight stage in force for the run's reporting
+    /// (`reporting` until the enforcement slice lands; empty
+    /// on captures predating the stamp). Paired replay joins
+    /// on this plus `leg_weight_stamp` to reconstruct the arm
+    /// (base-card ratios; limits on the stamp type);
+    /// visibility only.
+    #[serde(default)]
+    pub leg_weight_stage: String,
+    /// Exact leg-weight arm parameters in force (milli =
+    /// per-mille of the stage model's input rate), echoed at
+    /// assembly. Visibility only — nothing enforces against
+    /// these fields.
+    #[serde(default)]
+    pub leg_weight_stamp: LegWeightStamp,
+}
+
+/// Leg-weight reporting stage in force until the enforcement
+/// slice lands (its stages bump this stamp; replay treats an
+/// unknown stage as non-reconstructable rather than guessing).
+pub const LEG_WEIGHT_STAGE_REPORTING: &str = "reporting";
+
+/// Exact leg-weight arm parameters in force, echoed into
+/// every capture so paired replay reconstructs each arm
+/// byte-exactly. Milli = per-mille of the stage model's
+/// catalogue input rate, from the base rate card only (the
+/// long-context tier is config, not stamped — a known
+/// reconstruction limit). `None` = no rate card in force for
+/// that stage (or a declared-free model).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "snake_case", default)]
+pub struct LegWeightStamp {
+    pub finder_cache_read_milli: Option<u32>,
+    pub finder_cache_write_milli: Option<u32>,
+    pub verifier_cache_read_milli: Option<u32>,
+    pub verifier_cache_write_milli: Option<u32>,
+}
+
+fn leg_milli(leg_nano: u64, input_nano: u64) -> Option<u32> {
+    if input_nano == 0 {
+        return None;
+    }
+    let milli = (leg_nano as u128 * 1000) / input_nano as u128;
+    Some(u32::try_from(milli).unwrap_or(u32::MAX))
+}
+
+/// Stamp the leg-weight arm in force from the stage rate
+/// cards (cache-write defaults to the input rate, mirroring
+/// the pricing engine's `effective_rates` base tier).
+pub fn leg_weight_stamp(finder: Option<&UsdRates>, verifier: Option<&UsdRates>) -> LegWeightStamp {
+    let pick = |rates: Option<&UsdRates>| match rates {
+        Some(r) => (
+            leg_milli(r.cache_read_nano, r.input_nano),
+            leg_milli(r.cache_write_nano.unwrap_or(r.input_nano), r.input_nano),
+        ),
+        None => (None, None),
+    };
+    let (finder_cache_read_milli, finder_cache_write_milli) = pick(finder);
+    let (verifier_cache_read_milli, verifier_cache_write_milli) = pick(verifier);
+    LegWeightStamp {
+        finder_cache_read_milli,
+        finder_cache_write_milli,
+        verifier_cache_read_milli,
+        verifier_cache_write_milli,
+    }
 }
 
 /// One lane's finder usage split.
@@ -540,6 +609,10 @@ pub struct CaptureAssembly<'a> {
     pub pooled_judged_micro_usd: u64,
     /// L2-S5 prep facts echo (v11).
     pub prep_facts: CapturePrepFacts,
+    /// Leg-weight stamp echo inputs (reporting slice);
+    /// recorded verbatim onto the record.
+    pub leg_weight_stage: String,
+    pub leg_weight_stamp: LegWeightStamp,
 }
 
 impl std::fmt::Debug for CaptureAssembly<'_> {
@@ -834,6 +907,8 @@ pub fn assemble_capture(input: CaptureAssembly<'_>) -> CaptureRecord {
         total_churn: input.prep_facts.total_churn,
         priority_set_size: input.prep_facts.priority_set_size,
         sampled: input.prep_facts.sampled,
+        leg_weight_stage: input.leg_weight_stage,
+        leg_weight_stamp: input.leg_weight_stamp,
     }
 }
 
@@ -871,6 +946,10 @@ pub struct PartialCaptureAssembly<'a> {
     /// L2-S5 prep facts echo (v11); the partial path
     /// carries the default facts by construction.
     pub prep_facts: CapturePrepFacts,
+    /// Leg-weight stamp echo inputs (reporting slice);
+    /// recorded verbatim onto the record.
+    pub leg_weight_stage: String,
+    pub leg_weight_stamp: LegWeightStamp,
 }
 
 impl std::fmt::Debug for PartialCaptureAssembly<'_> {
@@ -962,6 +1041,8 @@ pub fn assemble_partial_capture(input: PartialCaptureAssembly<'_>) -> CaptureRec
         total_churn: input.prep_facts.total_churn,
         priority_set_size: input.prep_facts.priority_set_size,
         sampled: input.prep_facts.sampled,
+        leg_weight_stage: input.leg_weight_stage,
+        leg_weight_stamp: input.leg_weight_stamp,
     }
 }
 
