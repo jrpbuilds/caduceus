@@ -516,6 +516,12 @@ fn github_app_pem_loads_from_path() {
     let root = tempdir("app-pem-path");
     let key_path = root.join("key.pem");
     std::fs::write(&key_path, "from-path-key-text\n").expect("write key fixture");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600))
+            .expect("chmod key fixture to 0600");
+    }
     let cfg = GitHubAppConfig {
         app_id: 7,
         private_key_path: Some(key_path),
@@ -591,6 +597,12 @@ fn github_app_pem_unreadable_and_empty_path_error() {
 
     let empty_path = root.join("empty.pem");
     std::fs::write(&empty_path, "  \n").expect("write empty fixture");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&empty_path, std::fs::Permissions::from_mode(0o600))
+            .expect("chmod key fixture to 0600");
+    }
     let empty = GitHubAppConfig {
         app_id: 7,
         private_key_path: Some(empty_path),
@@ -601,4 +613,75 @@ fn github_app_pem_unreadable_and_empty_path_error() {
         .load_private_key_pem(&MapEnv::with(&[]))
         .expect_err("empty key file must fail");
     assert!(err.to_string().contains("empty"), "got: {err}");
+}
+
+#[cfg(unix)]
+fn app_config_for_key_path(path: &std::path::Path) -> GitHubAppConfig {
+    GitHubAppConfig {
+        app_id: 7,
+        private_key_path: Some(path.to_path_buf()),
+        private_key_env: None,
+        installation_id: None,
+    }
+}
+
+#[cfg(unix)]
+fn write_key_with_mode(path: &std::path::Path, contents: &str, mode: u32) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::write(path, contents).expect("write key fixture");
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
+        .expect("chmod key fixture");
+}
+
+#[test]
+#[cfg(unix)]
+fn tight_key_file_modes_load() {
+    let root = tempdir("app-pem-tight-modes");
+    for mode in [0o600, 0o400] {
+        let key_path = root.join(format!("key-{mode:o}.pem"));
+        write_key_with_mode(&key_path, "from-path-key-text\n", mode);
+        let cfg = app_config_for_key_path(&key_path);
+        let pem = cfg
+            .load_private_key_pem(&MapEnv::with(&[]))
+            .unwrap_or_else(|err| panic!("mode {mode:04o} must load: {err}"));
+        assert!(pem.contains("from-path"), "mode {mode:04o}");
+    }
+}
+
+#[test]
+#[cfg(unix)]
+fn wide_key_file_modes_refused_at_load() {
+    let root = tempdir("app-pem-wide-modes");
+    for mode in [0o644, 0o660] {
+        let key_path = root.join(format!("key-{mode:o}.pem"));
+        write_key_with_mode(&key_path, "SECRET-KEY-MATERIAL-SENTINEL\n", mode);
+        let cfg = app_config_for_key_path(&key_path);
+        let err = cfg
+            .load_private_key_pem(&MapEnv::with(&[]))
+            .expect_err("wide key file must be refused at load");
+        let text = err.to_string();
+        assert!(
+            text.contains("wider than 0600"),
+            "refusal names the mode rule for {mode:04o}: {text}"
+        );
+        assert!(
+            !text.contains("SECRET-KEY-MATERIAL-SENTINEL"),
+            "refusal never carries key material: {text}"
+        );
+    }
+}
+
+#[test]
+fn env_sourced_key_load_ignores_file_modes() {
+    // Env-sourced keys are unaffected by the S3.3 file-mode
+    // refusal: no file is consulted on that path at all.
+    let cfg = GitHubAppConfig {
+        app_id: 7,
+        private_key_path: None,
+        private_key_env: Some("CADUCEUS_GITHUB_APP_PRIVATE_KEY".to_string()),
+        installation_id: None,
+    };
+    let env = MapEnv::with(&[("CADUCEUS_GITHUB_APP_PRIVATE_KEY", "from-env-key-text")]);
+    let pem = cfg.load_private_key_pem(&env).expect("env key loads");
+    assert!(pem.contains("from-env"));
 }
