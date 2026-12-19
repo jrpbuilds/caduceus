@@ -940,3 +940,18 @@ async fn repeated_reads_serve_byte_identical_results() {
 fn tool_defs_are_identical_across_constructions() {
     assert_eq!(RepoTools::tool_defs(), RepoTools::tool_defs());
 }
+
+/// Waste-ledger byte pin (#756 AC1, token-cost synthesis lever 6):
+/// serialized tool schemas are byte-stable; a deliberate slimming
+/// updates these constants in the same commit and records the
+/// byte diff in the PR body.
+const TOOL_DEFS_GOLDEN_SHA256: &str =
+    "3c8661096436ab77cda58532d74a7f141fde154823ea4839799c9612a021a242";
+const TOOL_DEFS_GOLDEN_BYTES: usize = 1249;
+
+#[test]
+fn tool_defs_serialized_bytes_are_stable() {
+    let bytes = serde_json::to_vec(&RepoTools::tool_defs()).expect("serialize tool defs");
+    assert_eq!(fixtures::sha256_hex(&bytes), TOOL_DEFS_GOLDEN_SHA256);
+    assert_eq!(bytes.len(), TOOL_DEFS_GOLDEN_BYTES);
+}
