@@ -13,7 +13,8 @@ use caduceus::review::engine::capture::{
 };
 use caduceus::review::engine::prep::{build_prep, ChangedFile, PrepBundle, PrepInputs};
 use caduceus::review::engine::r#loop::{
-    countable_tokens, pool_cap_tokens, FinderPool, FloorGuard, LoopBudgets, VERIFIER_MINIMUM_TOKENS,
+    pool_cap_tokens, weighted_countable_tokens, FinderPool, FloorGuard, LoopBudgets,
+    VERIFIER_MINIMUM_TOKENS,
 };
 use caduceus::review::engine::tools::RepoTools;
 use caduceus::review::engine::{run_engine, EngineInputs};
@@ -4942,8 +4943,15 @@ async fn legweight_presentation_fields_fold_from_run_engine() {
         cache_read: Some(300),
         ..Default::default()
     });
-    let expected_face = countable_tokens(tool_resp.usage.as_ref().expect("tool usage"))
-        + countable_tokens(final_resp.usage.as_ref().expect("final usage"));
+    // Face weights short-circuit weighted_countable_tokens to
+    // the exact countable_tokens counter (reporting identity).
+    let expected_face =
+        weighted_countable_tokens(tool_resp.usage.as_ref().expect("tool usage"), 1000, 1000)
+            + weighted_countable_tokens(
+                final_resp.usage.as_ref().expect("final usage"),
+                1000,
+                1000,
+            );
     let client = FakeClient::laned(
         vec![tool_resp, final_resp],
         vec![],
