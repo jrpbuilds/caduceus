@@ -2346,6 +2346,7 @@ fn ceiling_budgets() -> caduceus::review::engine::r#loop::LoopBudgets {
         max_tool_bytes: 1_000_000,
         max_tokens: 100,
         diet_retain_keys: 5,
+        coverage_nudge_prototype: false,
         deadline: None,
     }
 }

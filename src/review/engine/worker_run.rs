@@ -129,6 +129,9 @@ impl WorkerBudgetsWire {
             max_tool_bytes: conv(self.max_tool_bytes, "max_tool_bytes")?,
             max_tokens: self.max_tokens,
             diet_retain_keys: conv(self.diet_retain_keys, "diet_retain_keys")?,
+            // Lab-only prototype switch (B3): the worker
+            // envelope carries no such field, so it stays off.
+            coverage_nudge_prototype: false,
             deadline,
         })
     }
