@@ -2509,15 +2509,16 @@ impl Config {
     ///
     /// Hierarchy:
     ///
-    /// 1. `$CADUCEUS_GITHUB_TOKEN` environment variable, when non-empty.
-    /// 2. `$GITHUB_TOKEN` environment variable, when non-empty.
-    /// 3. `gh auth token` subprocess output, when non-empty.
+    /// 1. A token already resolved onto the config (`github_token` field), when non-empty.
+    /// 2. `$CADUCEUS_GITHUB_TOKEN` environment variable, when non-empty.
+    /// 3. `$GITHUB_TOKEN` environment variable, when non-empty.
+    /// 4. `gh auth token` subprocess output, when non-empty.
     ///
     /// Empty / whitespace-only values are skipped at every level.
     /// Errors at any level preserve the secret (only the failure
     /// reason and a hint are surfaced).
     pub fn resolve_github_token(&self, env: &dyn TokenEnv) -> CaduceusResult<ResolvedToken> {
-        let resolved = resolve_token_chain(env, &RealGhRunner)?;
+        let resolved = resolve_token_chain(self, env, &RealGhRunner)?;
         // #547: log the resolution path (source name only, never
         // the value) at this single choke point so both client
         // builds surface which rung produced the token.
@@ -3076,7 +3077,7 @@ fn resolve_if_missing_with_runner(
         // Already resolved; do not consult the chain.
         return Ok(());
     }
-    let resolved = resolve_token_chain(env, runner)?;
+    let resolved = resolve_token_chain(cfg, env, runner)?;
     cfg.github_token_from_gh_rung = resolved.source == TokenSource::GhCli;
     cfg.github_token = Some(resolved.token);
     tracing::info!(source = ?resolved.source, "GitHub token resolved");

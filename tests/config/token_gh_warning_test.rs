@@ -99,10 +99,11 @@ fn with_warn_capture(label: &str, f: impl FnOnce()) -> String {
 #[test]
 #[serial]
 fn gh_rung_resolution_warns_naming_deprecation_without_credential() {
+    let cfg = Config::test_defaults(&tempdir("gh-warn"));
     let env = MapEnv::with(&[]);
     let runner = succeeding_gh("gh-token-SECRETVALUE\n");
     let body = with_warn_capture("gh-warn-capture", || {
-        let resolved = resolve_token_chain(&env, &runner).expect("gh resolves");
+        let resolved = resolve_token_chain(&cfg, &env, &runner).expect("gh resolves");
         assert_eq!(resolved.source, TokenSource::GhCli);
         assert_eq!(resolved.token, "gh-token-SECRETVALUE");
     });
@@ -123,10 +124,11 @@ fn env_rungs_do_not_warn() {
         ("CADUCEUS_GITHUB_TOKEN", TokenSource::CaduceusEnv),
         ("GITHUB_TOKEN", TokenSource::GithubEnv),
     ] {
+        let cfg = Config::test_defaults(&tempdir("gh-warn-env"));
         let env = MapEnv::with(&[(var, "env-token-value")]);
         let runner = succeeding_gh("gh-token");
         let body = with_warn_capture("gh-warn-env-capture", || {
-            let resolved = resolve_token_chain(&env, &runner).expect("env resolves");
+            let resolved = resolve_token_chain(&cfg, &env, &runner).expect("env resolves");
             assert_eq!(resolved.source, source);
             assert_eq!(resolved.token, "env-token-value");
         });
@@ -135,6 +137,24 @@ fn env_rungs_do_not_warn() {
             "{var} path must not warn:\n{body}"
         );
     }
+}
+
+#[test]
+#[serial]
+fn explicit_config_rung_does_not_warn() {
+    let mut cfg = Config::test_defaults(&tempdir("gh-warn-yaml"));
+    cfg.github_token = Some("yaml-token".to_string());
+    let env = MapEnv::with(&[]);
+    let runner = succeeding_gh("gh-token");
+    let body = with_warn_capture("gh-warn-yaml-capture", || {
+        let resolved = resolve_token_chain(&cfg, &env, &runner).expect("preset resolves");
+        assert_eq!(resolved.source, TokenSource::ExplicitConfig);
+        assert_eq!(resolved.token, "yaml-token");
+    });
+    assert!(
+        !body.contains("deprecat"),
+        "explicit-config path must not warn:\n{body}"
+    );
 }
 
 #[test]

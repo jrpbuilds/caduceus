@@ -1,8 +1,9 @@
 //! These tests exercise the documented hierarchy:
 //!
-//! 1. `$CADUCEUS_GITHUB_TOKEN`
-//! 2. `$GITHUB_TOKEN`
-//! 3. `gh auth token` subprocess output
+//! 1. Explicit `Config::github_token` (already-resolved store)
+//! 2. `$CADUCEUS_GITHUB_TOKEN`
+//! 3. `$GITHUB_TOKEN`
+//! 4. `gh auth token` subprocess output
 //!
 //! All env-mutating tests are wrapped in [`serial_test::serial`] so
 //! parallel test threads never observe each other's env vars. The
@@ -103,6 +104,29 @@ where
 }
 
 // Hierarchy precedence
+
+#[test]
+#[serial]
+fn explicit_config_field_wins_over_env_vars_and_gh() {
+    let cfg = Config {
+        github_token: Some("explicit-token".to_string()),
+        ..Config::test_defaults(&tempdir("token"))
+    };
+    let env = MapEnv::with(&[
+        ("CADUCEUS_GITHUB_TOKEN", "env-cad"),
+        ("GITHUB_TOKEN", "env-gh"),
+    ]);
+    let runner = StubGh {
+        output: Ok(GhRunnerOutput {
+            exit_status: 0,
+            stdout: "gh-token".to_string(),
+            stderr: String::new(),
+        }),
+    };
+    let resolved = resolve(cfg, &env, &runner);
+    assert_eq!(resolved.token, "explicit-token");
+    assert_eq!(resolved.source, TokenSource::ExplicitConfig);
+}
 
 #[test]
 #[serial]
@@ -349,12 +373,12 @@ fn real_runner_surfaces_spawn_errors_without_leaking_command_args() {
 
 // Helpers
 
-fn resolve(_cfg: Config, env: &dyn TokenEnv, runner: &dyn GhRunner) -> ResolvedToken {
-    caduceus::config::resolve_token_chain(env, runner).expect("token resolves")
+fn resolve(cfg: Config, env: &dyn TokenEnv, runner: &dyn GhRunner) -> ResolvedToken {
+    caduceus::config::resolve_token_chain(&cfg, env, runner).expect("token resolves")
 }
 
-fn resolve_or_err(_cfg: Config, env: &dyn TokenEnv, runner: &dyn GhRunner) -> CaduceusError {
-    match caduceus::config::resolve_token_chain(env, runner) {
+fn resolve_or_err(cfg: Config, env: &dyn TokenEnv, runner: &dyn GhRunner) -> CaduceusError {
+    match caduceus::config::resolve_token_chain(&cfg, env, runner) {
         Ok(token) => panic!("expected error, got token {token:?}"),
         Err(err) => err,
     }
@@ -364,6 +388,7 @@ fn resolve_or_err(_cfg: Config, env: &dyn TokenEnv, runner: &dyn GhRunner) -> Ca
 fn token_source_names_are_stable_snake_case() {
     // #547: the log-facing source names are a stable contract
     // (github_token_resolved events carry exactly these).
+    assert_eq!(TokenSource::ExplicitConfig.as_str(), "explicit_config");
     assert_eq!(TokenSource::CaduceusEnv.as_str(), "caduceus_env");
     assert_eq!(TokenSource::GithubEnv.as_str(), "github_env");
     assert_eq!(TokenSource::GhCli.as_str(), "gh_cli");

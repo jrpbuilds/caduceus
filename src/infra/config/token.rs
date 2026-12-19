@@ -13,6 +13,10 @@ pub const GITHUB_APP_PRIVATE_KEY_ENV: &str = "CADUCEUS_GITHUB_APP_PRIVATE_KEY";
 /// and in the daemon's structured logs (without the secret itself).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum TokenSource {
+    /// Token already present on the `Config` (resolved at load
+    /// or preset by the caller); the YAML rung that used to
+    /// populate it was deleted in S3.2b.
+    ExplicitConfig,
     CaduceusEnv,
     GithubEnv,
     GhCli,
@@ -23,6 +27,7 @@ impl TokenSource {
     /// only — never the secret itself).
     pub fn as_str(&self) -> &'static str {
         match self {
+            TokenSource::ExplicitConfig => "explicit_config",
             TokenSource::CaduceusEnv => "caduceus_env",
             TokenSource::GithubEnv => "github_env",
             TokenSource::GhCli => "gh_cli",
@@ -184,7 +189,7 @@ pub fn resolve_auth_plan(
             private_key_pem: pem,
         });
     }
-    Ok(AuthResolution::Static(resolve_token_chain(env, runner)?))
+    Ok(AuthResolution::Static(resolve_token_chain(cfg, env, runner)?))
 }
 
 /// Load error for a config still carrying the deleted YAML
@@ -204,9 +209,13 @@ pub const GH_RUNG_DEPRECATION_WARNING: &str = "GitHub token resolved via `gh aut
 /// Implementation of the documented hierarchy. Public so tests can
 /// drive it with their own env / gh fixtures.
 pub fn resolve_token_chain(
+    cfg: &Config,
     env: &dyn TokenEnv,
     runner: &dyn GhRunner,
 ) -> CaduceusResult<ResolvedToken> {
+    if let Some(token) = non_empty(cfg.github_token.as_deref()) {
+        return Ok(ResolvedToken::new(token, TokenSource::ExplicitConfig));
+    }
     if let Some(token) = env.get("CADUCEUS_GITHUB_TOKEN") {
         return Ok(ResolvedToken::new(token, TokenSource::CaduceusEnv));
     }
@@ -225,9 +234,9 @@ pub fn resolve_token_chain(
                 // client construction, and readiness all
                 // funnel through this chain) so the signal
                 // persists until the operator migrates.
-                // Behaviour is otherwise unchanged; the App
-                // and env paths return above and never reach
-                // this branch. Config-load resolutions
+                // Behaviour is otherwise unchanged; the preset and
+                // env paths return above and never reach this
+                // branch. Config-load resolutions
                 // on the CLI run path still land before
                 // logging init (their emission drops); load
                 // records the source on Config and the run
@@ -251,4 +260,10 @@ pub fn resolve_token_chain(
 /// contains at least one non-whitespace character.
 fn is_token_usable(token: &str) -> bool {
     !token.trim().is_empty()
+}
+
+fn non_empty(s: Option<&str>) -> Option<String> {
+    s.map(str::trim)
+        .filter(|t| !t.is_empty())
+        .map(str::to_string)
 }
