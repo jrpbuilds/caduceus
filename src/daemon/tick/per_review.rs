@@ -253,7 +253,11 @@ pub(crate) async fn handle_review_infra_or_retry(
             guard.finish_mutation_violation(err).await?;
         } else {
             guard
-                .finish_needs_attention(&error_text, "terminal/unknown", &error_text)
+                .finish_needs_attention(
+                    &error_text,
+                    "terminal/unknown",
+                    "fix the cause (see the run log/capture), then requeue the entry",
+                )
                 .await?;
         }
         return Ok(TickOutcome::Failed);
@@ -1034,7 +1038,11 @@ async fn finish_zero_ok_partial(
 ) -> CaduceusResult<TickOutcome> {
     if class.is_terminal() {
         guard
-            .finish_needs_attention(degraded_text, "terminal/unknown", degraded_text)
+            .finish_needs_attention(
+                degraded_text,
+                "terminal/unknown",
+                "fix the cause (see the run log/capture), then requeue the entry",
+            )
             .await?;
         return Ok(TickOutcome::Failed);
     }
