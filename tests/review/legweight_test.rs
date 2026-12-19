@@ -218,7 +218,7 @@ fn legweight_bucket_wall_converts_at_resolved_not_nominal_factor() {
     assert_eq!(s1.finder_read_milli, 580);
     let resolved = leg_weight_factor_milli(u64::from(s1.finder_read_milli));
     assert_eq!(resolved, 646_780);
-    assert_eq!(leg_stage_factor_milli(), 579_500);
+    assert_eq!(leg_weight_factor_milli(500), 579_500, "nominal S1 factor");
     let wall = LoopBudgets::bucketed(5, 160, BudgetPreset::Recommended, &ExpertLimits::default());
     assert_eq!(wall.max_tokens, 2_200_000, "bucketed stays face-value");
     assert_eq!(convert_leg_weighted(wall.max_tokens, resolved), 1_422_916);
