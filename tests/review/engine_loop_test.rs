@@ -4192,7 +4192,10 @@ async fn bucket_wall_admits_full_rounds_at_measured_p95_burn() {
     // at the pre-re-rate 1.3M wall this lane token-binds at
     // ~24 rounds (sunset packet §4.2).
     let root = tempdir("loop-608-wall-burn");
-    let h = harness(&root).await;
+    // Big-file harness: each distinct search pattern matches a
+    // new line, so evidence grows every round and neither the
+    // strike nor the stagnation detector fires mid-script.
+    let h = harness_with_big_files(&root).await;
     let prep = prep_for(&h).await;
     let mut script: Vec<ChatResponse> = Vec::new();
     for i in 0..35 {
