@@ -1104,6 +1104,34 @@ pub fn render_sticky_comment_v3(input: &RenderInputV3<'_>) -> String {
                     meta.usage_calls_total
                 ));
             }
+            // Slice B presentation (§1g): counted face total
+            // (exact, never hidden by weighting), cached
+            // portion, and weighted charged — side-by-side.
+            // Migrated rows (no stamped figures) omit the line.
+            if let (Some(face), Some(weighted)) =
+                (meta.counted_face_tokens, meta.weighted_charged_tokens)
+            {
+                let cached_marker = if meta.billed_equiv_incomplete_n > 0 {
+                    "~"
+                } else {
+                    ""
+                };
+                let pool_label = if meta.leg_weight_stage.is_empty()
+                    || meta.leg_weight_stage == "reporting"
+                {
+                    "face"
+                } else {
+                    "weighted"
+                };
+                footer.push_str(&format!(
+                    "Counted {} (cached reads {}{}) · Weighted {} · Pool charged: {}\n",
+                    crate::review::engine::usd::group_thousands(face),
+                    cached_marker,
+                    crate::review::engine::usd::group_thousands(meta.cached_read_tokens),
+                    crate::review::engine::usd::group_thousands(weighted),
+                    pool_label
+                ));
+            }
         }
         if !input.show_spend {
             footer.push('\n');
