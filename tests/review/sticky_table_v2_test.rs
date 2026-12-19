@@ -155,7 +155,10 @@ fn banner_and_stale_notice_follow_v1_rules() {
     inp.review_generation = 2;
     inp.current_head_sha = Some(OTHER_SHA);
     let a = render_sticky_comment_v3(&inp);
-    assert!(a.contains("> [!IMPORTANT]\n> Updated for commit"), "banner: {a}");
+    assert!(
+        a.contains("> [!IMPORTANT]\n> Updated for commit"),
+        "banner: {a}"
+    );
     assert!(a.contains("Stale revision"), "stale: {a}");
 
     let mut no_banner = input(&review, Some(&m));
@@ -478,7 +481,10 @@ fn t15_footer_token_forms_follow_wa1_display_rule() {
     m.usage_completion_n = 10;
     m.usage_total_n = 10;
     let a = render_sticky_comment_v3(&input(&rev, Some(&m)));
-    assert!(a.contains("| **Total** | | **150** |"), "complete total:\n{a}");
+    assert!(
+        a.contains("| **Total** | | **150** |"),
+        "complete total:\n{a}"
+    );
     assert!(!a.contains("partial sum"), "complete has no caption:\n{a}");
 
     // Partial + total → caption names the partial sum.
@@ -924,7 +930,10 @@ fn no_path_stays_em_dash() {
     let mut inp = input(&rev, Some(&m));
     inp.repo_full_name = Some("jrpbuilds/caduceus");
     let a = render_sticky_comment_v3(&inp);
-    assert!(a.contains("| 🟠 **Warning** | — |"), "em-dash location cell");
+    assert!(
+        a.contains("| 🟠 **Warning** | — |"),
+        "em-dash location cell"
+    );
     assert!(!a.contains("href"), "no anchor without a path");
 
     // Slug absent: plain-text fallback, no blob links anywhere.

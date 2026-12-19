@@ -332,7 +332,10 @@ fn footer_tokens_only_table_and_provenance_line() {
         "absent verifier leg is a dash, never zero:\n{a}"
     );
     assert!(a.contains("| Synth | — | — |"), "synth row:\n{a}");
-    assert!(a.contains("| **Total** | | **150** |"), "pooled total:\n{a}");
+    assert!(
+        a.contains("| **Total** | | **150** |"),
+        "pooled total:\n{a}"
+    );
     assert!(
         a.contains("Engine `caduceus-engine-1` · 3 tool calls"),
         "provenance line:\n{a}"
@@ -571,10 +574,7 @@ fn spend_footer_off_by_default_keeps_provenance_line() {
 fn spend_enabled_groups_token_and_usd_figures() {
     let review = pass_review(vec![finding("w", Severity::Warning)]);
     let mut m = meta();
-    m.usage
-        .as_mut()
-        .expect("usage present")
-        .total_tokens = Some(5_357_451);
+    m.usage.as_mut().expect("usage present").total_tokens = Some(5_357_451);
     m.usd_ceiling_micro = 2_000_000_000_000;
     m.usd_pooled_micro = 1_234_567_890_000;
     let a = render_sticky_comment_v3(&input(&review, Some(&m)));

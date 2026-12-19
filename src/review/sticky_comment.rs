@@ -690,7 +690,10 @@ fn token_summary(meta: &RunMetaV3) -> String {
                 crate::review::engine::usd::group_thousands(u64::from(total_calls))
             ));
         } else {
-            parts.push(format!("prompt {}", crate::review::engine::usd::group_thousands(prompt)));
+            parts.push(format!(
+                "prompt {}",
+                crate::review::engine::usd::group_thousands(prompt)
+            ));
         }
     }
     if let Some(completion) = usage.completion_tokens {
