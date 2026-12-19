@@ -2731,7 +2731,7 @@ fn token_usage_old_shape_deserialises_with_absent_legs() {
 #[test]
 fn prep_facts_map_onto_record_fields() {
     // L2-S5 (CAD-111): assembly threads prep facts onto the
-    // v11 record fields verbatim.
+    // v12 record fields verbatim.
     let rep = finding(
         "f_s5",
         Severity::Warning,
