@@ -441,6 +441,15 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/).
 
 ### Fixed
 
+- **`caduceus run --loop` no longer crash-loops on transient tick
+  failures.** A tick error in long-lived mode previously exited
+  the process, so a GitHub secondary rate limit (plain 403)
+  killed every incarnation within seconds and the supervisor
+  restarted it into the still-cooling limit. Transient failures
+  now warn and retry in-process; terminal or deterministic
+  local errors (corrupt state, bad config) still exit
+  immediately, and 30 consecutive failed ticks exit non-zero so
+  persistent failures surface instead of looping forever.
 - **Fast-merged PRs no longer lose their auto-review to the CI
   gate.** With `require_ci_pass` (default), discovery previously
   waited for a poll that observed the head's CI green; a PR
