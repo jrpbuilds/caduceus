@@ -488,8 +488,13 @@ jobs:
             echo "worker-run with no contract env must fail, got success: $out" >&2
             exit 1
           fi
-          printf '%s\n' "$out" | grep -q . || {
-            echo "expected a named failure cause on stderr" >&2
+          # The refusal must NAME the missing cause (the old
+          # unknown-subcommand failure satisfied a bare
+          # non-empty-output check vacuously; with the landed
+          # worker-run the first contract read is
+          # CADUCEUS_INPUT_PATH and its error names it).
+          printf '%s\n' "$out" | grep -q 'CADUCEUS_INPUT_PATH' || {
+            echo "expected the failure to name missing CADUCEUS_INPUT_PATH, got: $out" >&2
             exit 1
           }
           echo "loud failure: $out" | head -c 400
