@@ -60,11 +60,16 @@ use crate::review::{
 /// pool still does not stop lanes); v10 adds the `pool`
 /// break reason (L4-S3: the pool drain-stop is the first
 /// pool-applied stop — a new break-reason value on the wire
-/// mirrors the v7 precedent); v11 adds the leg-weight
+/// mirrors the v7 precedent); v11 added the leg-weight
 /// stamp echo (`leg_weight_stage` + `leg_weight_stamp`;
 /// serde-defaulted, visibility only — paired-replay arm
-/// reconstruction); the current assignment is 11.
-pub const CAPTURE_SCHEMA_VERSION: u32 = 11;
+/// reconstruction) and the L2-S5 prep facts
+/// (changed/reviewable file counts, total churn,
+/// priority-set size, sampled flag, plus
+/// `examined_priority_count` per stats row; CAD-111) on
+/// parallel branches; the merge ships both field sets as
+/// v12; the current assignment is 12.
+pub const CAPTURE_SCHEMA_VERSION: u32 = 12;
 /// Capture directory name under the daemon state dir.
 /// The store and the retention prune leg consume this
 /// const; the snapshot exclusion pins the same literal
@@ -158,6 +163,32 @@ pub struct CaptureRecord {
     /// Pooled judged USD spend across stages at capture time
     /// (visibility only; nothing enforces against it).
     pub pooled_judged_micro_usd: u64,
+    /// L2-S5 prep facts (v12, visibility only): raw changed
+    /// file count (reviewable + prep-skipped), so admission
+    /// volume is measurable from captures alone.
+    #[serde(default)]
+    pub changed_files: u32,
+    /// Reviewable file count (v12): the bucket-derivation
+    /// input (`prep.changed_files.len()`), kept distinct
+    /// from `changed_files` above so skip volume stays
+    /// visible as the difference.
+    #[serde(default)]
+    pub reviewable_files: u32,
+    /// Total reviewable churn (v12): added plus deleted
+    /// lines across included files (the bucket-derivation
+    /// `C` companion to `reviewable_files`).
+    #[serde(default)]
+    pub total_churn: u32,
+    /// Priority-set size (v12): the L2 sampled-set cap the
+    /// coverage report judged against
+    /// (`min(reviewable, ceil(0.4 x calls))`).
+    #[serde(default)]
+    pub priority_set_size: u32,
+    /// Sampling engaged (v12): the priority set was smaller
+    /// than the reviewable set; a sampled posting is
+    /// partial by the CAD-94 precedence, never clean.
+    #[serde(default)]
+    pub sampled: bool,
     /// Leg-weight stage in force for the run's reporting
     /// (`reporting` until the enforcement slice lands; empty
     /// on captures predating the stamp). Paired replay joins
@@ -306,6 +337,12 @@ pub struct CaptureLaneLoopStats {
     /// assembly from the matching lane's usage row
     /// (`from_tap` leaves 0: taps carry no usage).
     pub finder_tokens: u64,
+    /// Distinct priority-set paths this lane examined
+    /// (v12, L2-S5), filled by the engine reap from the
+    /// tap's read set (`from_tap` leaves 0: taps carry no
+    /// priority order).
+    #[serde(default)]
+    pub examined_priority_count: u32,
 }
 
 impl CaptureLaneLoopStats {
@@ -361,6 +398,7 @@ impl CaptureLaneLoopStats {
             final_pass_ran: stats.final_pass_ran,
             final_pass_completion_tokens: stats.final_pass_completion_tokens,
             finder_tokens: 0,
+            examined_priority_count: 0,
         }
     }
 }
@@ -487,6 +525,39 @@ pub struct CaptureVerifier {
     pub category_agrees: bool,
 }
 
+/// L2-S5 prep facts threaded into assembly (v12): the
+/// admission-volume and sampling-engagement echoes recorded
+/// on every capture record. Computed by the engine from the
+/// prep bundle and coverage report; the partial assembly
+/// writes all-zero facts by construction (it takes none).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CapturePrepFacts {
+    /// Raw changed files (reviewable + prep-skipped).
+    pub changed_files: u32,
+    /// Reviewable files (bucket-derivation input).
+    pub reviewable_files: u32,
+    /// Total reviewable churn (added + deleted lines).
+    pub total_churn: u32,
+    /// Priority-set cap the coverage report judged against.
+    pub priority_set_size: u32,
+    /// Sampling engaged (priority set < reviewable set).
+    pub sampled: bool,
+}
+
+/// Count of a lane's distinct read paths that fall inside
+/// the priority set (L2-S5 per-lane examined-priority echo).
+/// `paths_read` is distinct-sorted by tap construction, so
+/// a plain filter count is exact.
+pub fn examined_priority_count(
+    paths_read: &[String],
+    priority_paths: &std::collections::HashSet<&str>,
+) -> u32 {
+    paths_read
+        .iter()
+        .filter(|path| priority_paths.contains(path.as_str()))
+        .count() as u32
+}
+
 /// Assembly inputs. `clusters`, `verified`, and `decisions`
 /// are aligned per cluster in run order (caller-owned
 /// precondition, mirroring `GateInput`'s); assembly zips
@@ -536,6 +607,8 @@ pub struct CaptureAssembly<'a> {
     pub review_usd_ceiling_micro: u64,
     /// Pooled judged USD spend echo, micro-USD.
     pub pooled_judged_micro_usd: u64,
+    /// L2-S5 prep facts echo (v12).
+    pub prep_facts: CapturePrepFacts,
     /// Leg-weight stamp echo inputs (reporting slice);
     /// recorded verbatim onto the record.
     pub leg_weight_stage: String,
@@ -829,6 +902,11 @@ pub fn assemble_capture(input: CaptureAssembly<'_>) -> CaptureRecord {
         ceiling_pre_gate: input.ceiling_pre_gate,
         review_usd_ceiling_micro: input.review_usd_ceiling_micro,
         pooled_judged_micro_usd: input.pooled_judged_micro_usd,
+        changed_files: input.prep_facts.changed_files,
+        reviewable_files: input.prep_facts.reviewable_files,
+        total_churn: input.prep_facts.total_churn,
+        priority_set_size: input.prep_facts.priority_set_size,
+        sampled: input.prep_facts.sampled,
         leg_weight_stage: input.leg_weight_stage,
         leg_weight_stamp: input.leg_weight_stamp,
     }
@@ -955,6 +1033,13 @@ pub fn assemble_partial_capture(input: PartialCaptureAssembly<'_>) -> CaptureRec
         ceiling_pre_gate: false,
         review_usd_ceiling_micro: input.review_usd_ceiling_micro,
         pooled_judged_micro_usd: input.pooled_judged_micro_usd,
+        // Partial path: no prep facts exist pre-publication;
+        // the v12 fields read as their zero defaults.
+        changed_files: 0,
+        reviewable_files: 0,
+        total_churn: 0,
+        priority_set_size: 0,
+        sampled: false,
         leg_weight_stage: input.leg_weight_stage,
         leg_weight_stamp: input.leg_weight_stamp,
     }
