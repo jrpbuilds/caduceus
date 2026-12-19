@@ -1037,6 +1037,17 @@ pub fn validate_capture_coherence(
     // order, and pooled/dominant/per-lane finder tokens
     // recompute from the splits exactly as the producer's
     // attribution derives them.
+    // Per-lane caps BEFORE the concatenation clone: a
+    // tiny-row envelope under the 10 MiB byte cap must
+    // reject on cardinality without first cloning every
+    // response (gen-2 finding).
+    for (index, lane_usage) in capture.finder_lane_usage_responses.iter().enumerate() {
+        if lane_usage.usage_responses.len() > MAX_ENVELOPE_RESPONSES_PER_LANE {
+            return Err(coherence_err(format!(
+                "finder_lane_usage_responses[{index}].usage_responses exceed the per-lane cap"
+            )));
+        }
+    }
     let concatenated: Vec<Option<TokenUsage>> = capture
         .finder_lane_usage_responses
         .iter()

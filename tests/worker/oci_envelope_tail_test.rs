@@ -723,6 +723,20 @@ fn capture_cardinality_bomb_rejects() {
 }
 
 #[test]
+fn per_lane_usage_response_cap_rejects() {
+    // BH-CAP cardinality: an over-cap per-lane response list
+    // rejects (gen-2 fix: the cap now fires before the
+    // concatenation clone, not after it).
+    let dir = tempdir("oci-tail-responses-cap");
+    std::fs::create_dir_all(&dir).expect("mkdir");
+    let mut value = envelope_value();
+    let responses: Vec<serde_json::Value> = (0..=100_000).map(|_| serde_json::json!({})).collect();
+    value["capture"]["finder_lane_usage_responses"][0]["usage_responses"] =
+        serde_json::json!(responses);
+    assert_rejected(&dir.join("responses-cap"), &value);
+}
+
+#[test]
 fn host_rescrubs_capture_text_fields_with_host_secret() {
     let dir = tempdir("oci-tail-scrub");
     std::fs::create_dir_all(&dir).expect("mkdir");
