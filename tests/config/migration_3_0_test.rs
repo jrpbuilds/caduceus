@@ -383,7 +383,7 @@ fn env_chain_hermes_section_preferred_and_matches_loader() {
     temp_env::with_vars(
         [
             ("HOME", Some(home.path().to_string_lossy().to_string())),
-            ("CADUCEUS_GITHUB_TOKEN", Some("test-token")),
+            ("CADUCEUS_GITHUB_TOKEN", Some("test-token".to_string())),
         ],
         || {
             let env = RawEnv {
