@@ -183,6 +183,10 @@ name = "engine_slice_test"
 path = "tests/review/engine_slice_test.rs"
 
 [[test]]
+name = "prime_trim_test"
+path = "tests/review/prime_trim_test.rs"
+
+[[test]]
 name = "engine_loop_test"
 path = "tests/review/engine_loop_test.rs"
 
