@@ -576,3 +576,282 @@ fn test_defaults_sandbox_is_some() {
     assert_eq!(sb.reconcile_timeout_seconds, 60);
     assert_eq!(sb.reserved_host_disk_mb, 2048);
 }
+
+// ---------------------------------------------------------------------------
+// Declarative model fields (slice 1, #710)
+// ---------------------------------------------------------------------------
+
+fn with_model_fields(extra: &str) -> String {
+    with_sandbox(&format!("sandbox:\n  image: \"{VALID_IMAGE}\"\n{extra}"))
+}
+
+fn assert_config_error_contains(body: &str, fragment: &str) {
+    let err = load(body).expect_err("config must be rejected");
+    match &err {
+        CaduceusError::Config(msg) => assert!(
+            msg.contains(fragment),
+            "error {msg:?} must mention {fragment:?}"
+        ),
+        other => panic!("expected CaduceusError::Config; got: {other:?}"),
+    }
+}
+
+/// All three fields absent ⇒ unset (serde Optionals), resolved
+/// verifier unset.
+#[test]
+fn model_fields_absent_by_default() {
+    let cfg = load(&with_model_fields("")).expect("fields absent must load");
+    let sb = cfg.sandbox();
+    assert_eq!(sb.model, None);
+    assert_eq!(sb.base_url, None);
+    assert_eq!(sb.verifier_model, None);
+    assert_eq!(sb.resolved_verifier_model(), None);
+}
+
+/// Declared values store trimmed; `base_url` otherwise verbatim
+/// (trailing slash kept — validation parses, storage/emission do
+/// not normalize).
+#[test]
+fn declared_model_fields_store_trimmed_verbatim() {
+    let cfg = load(&with_model_fields(
+        "  model: \"  deepseek-chat  \"\n\
+         \x20 verifier_model: \"verifier-x\"\n\
+         \x20 base_url: \"https://api.example.ai/v1/\"\n",
+    ))
+    .expect("declared model fields must load");
+    let sb = cfg.sandbox();
+    assert_eq!(sb.model.as_deref(), Some("deepseek-chat"));
+    assert_eq!(sb.verifier_model.as_deref(), Some("verifier-x"));
+    assert_eq!(sb.resolved_verifier_model(), Some("verifier-x"));
+    assert_eq!(sb.base_url.as_deref(), Some("https://api.example.ai/v1/"));
+}
+
+/// Verifier fallback: declared verifier wins, else `model`
+/// (mirrors the host verifier→model fallback).
+#[test]
+fn verifier_model_falls_back_to_model() {
+    let cfg = load(&with_model_fields("  model: \"m1\"\n")).expect("model must load");
+    assert_eq!(cfg.sandbox().resolved_verifier_model(), Some("m1"));
+}
+
+/// Explicit-but-empty `model` is a load error naming the field
+/// (never silently undeclared).
+#[test]
+fn empty_model_rejected() {
+    for value in ["\"\"", "\"   \""] {
+        assert_config_error_contains(
+            &with_model_fields(&format!("  model: {value}\n")),
+            "sandbox.model",
+        );
+    }
+}
+
+/// `verifier_model` without `model` errors, naming the
+/// dependency.
+#[test]
+fn verifier_without_model_rejected() {
+    let body = with_model_fields("  verifier_model: \"v1\"\n");
+    let err = load(&body).expect_err("verifier-only must be rejected");
+    let msg = format!("{err:?}");
+    assert!(
+        msg.contains("verifier_model") && msg.contains("sandbox.model"),
+        "error must name verifier_model and its sandbox.model dependency; got: {msg}"
+    );
+}
+
+/// Explicit-but-empty `verifier_model` is a load error.
+#[test]
+fn empty_verifier_model_rejected() {
+    assert_config_error_contains(
+        &with_model_fields("  model: \"m1\"\n  verifier_model: \"\"\n"),
+        "sandbox.verifier_model",
+    );
+}
+
+/// Base-URL acceptance matrix (slice 1): https anywhere, http
+/// only loopback/private hosts; stored verbatim.
+#[test]
+fn base_url_acceptance_matrix() {
+    for value in [
+        "https://api.experientiallabs.ai/v1",
+        "https://api.example.ai",
+        "https://api.example.ai/v1/",
+        "http://127.0.0.1:8080/v1",
+        "http://[::1]:8080",
+        "http://localhost:11434/v1",
+        "http://192.168.1.20/v1",
+        "http://169.254.1.20/v1",
+        "http://printer.local/v1",
+        "http://gw.lan:8080/v1",
+        "http://svc.internal/v1",
+        "http://nas.home/v1",
+    ] {
+        let cfg = load(&with_model_fields(&format!("  base_url: {value:?}\n")))
+            .unwrap_or_else(|e| panic!("base_url {value:?} must load; got: {e:?}"));
+        assert_eq!(cfg.sandbox().base_url.as_deref(), Some(value));
+    }
+}
+
+/// Base-URL refusal matrix (slice 1): public http, non-http(s),
+/// userinfo, query, fragment, endpoint-path suffix (incl.
+/// trailing-slash variant), empty, whitespace, unparseable —
+/// every refusal names `sandbox.base_url`.
+#[test]
+fn base_url_refusal_matrix() {
+    for value in [
+        "http://api.example.com/v1",
+        "ftp://api.example.ai/v1",
+        "https://user:pass@api.example.ai/v1",
+        "https://api.example.ai/v1?x=1",
+        "https://api.example.ai/v1#frag",
+        "https://api.example.ai/v1/chat/completions",
+        "https://api.example.ai/v1/chat/completions/",
+        "",
+        "   ",
+        "not a url",
+    ] {
+        assert_config_error_contains(
+            &with_model_fields(&format!("  base_url: {value:?}\n")),
+            "sandbox.base_url",
+        );
+    }
+}
+
+/// Round-trip: absent Optionals serialize absent (never null);
+/// declared values survive a JSON round-trip.
+#[test]
+fn model_fields_roundtrip_absent_not_null() {
+    let cfg = load(&with_model_fields("")).expect("must load");
+    let json = serde_json::to_string(cfg.sandbox()).expect("serialize sandbox");
+    assert!(
+        !json.contains("\"model\""),
+        "absent model must not serialize: {json}"
+    );
+    assert!(
+        !json.contains("\"base_url\""),
+        "absent base_url must not serialize: {json}"
+    );
+    assert!(
+        !json.contains("\"verifier_model\""),
+        "absent verifier_model must not serialize: {json}"
+    );
+    assert!(!json.contains("null"), "no nulls in sandbox JSON: {json}");
+
+    let cfg = load(&with_model_fields(
+        "  model: \"m1\"\n  base_url: \"https://api.example.ai/v1\"\n",
+    ))
+    .expect("must load");
+    let json = serde_json::to_string(cfg.sandbox()).expect("serialize sandbox");
+    let parsed: SandboxConfig = serde_json::from_str(&json).expect("sandbox JSON must parse");
+    assert_eq!(parsed.model.as_deref(), Some("m1"));
+    assert_eq!(
+        parsed.base_url.as_deref(),
+        Some("https://api.example.ai/v1")
+    );
+    assert_eq!(parsed.verifier_model, None);
+    assert_eq!(parsed.resolved_verifier_model(), Some("m1"));
+}
+
+/// Image-pin form is digest-only, pinned deliberately (slice 1):
+/// `name@sha256:<64hex>` loads; tag forms are load errors.
+#[test]
+fn image_pin_is_digest_only() {
+    let hex64 = "a".repeat(64);
+    let ok_image = format!("worker@sha256:{hex64}");
+    load(&with_sandbox(&format!(
+        "sandbox:\n  image: \"{ok_image}\"\n"
+    )))
+    .expect("digest-only pin must load");
+    for image in [
+        format!("worker:v1@sha256:{hex64}"),
+        "worker:v1".to_string(),
+        "worker:latest".to_string(),
+    ] {
+        assert_config_error_contains(
+            &with_sandbox(&format!("sandbox:\n  image: \"{image}\"\n")),
+            "sandbox.image",
+        );
+    }
+}
+
+/// Model shape reuses the host `validate_model_shape` gate
+/// (auto-review disposition): embedded whitespace/control and
+/// over-length ids refuse at load, naming the field — never a
+/// mid-run env-file failure.
+#[test]
+fn model_fields_shape_validated() {
+    let bad_values = [
+        "deep seek".to_string(),
+        "m1\nX=1".to_string(),
+        "m1\tX".to_string(),
+        "a".repeat(257),
+    ];
+    for value in &bad_values {
+        assert_config_error_contains(
+            &with_model_fields(&format!("  model: {value:?}\n")),
+            "sandbox.model",
+        );
+        assert_config_error_contains(
+            &with_model_fields(&format!("  model: \"m1\"\n  verifier_model: {value:?}\n")),
+            "sandbox.verifier_model",
+        );
+    }
+    // `base_url`: the URL parser strips tabs/newlines, so the
+    // stored-verbatim shape is guarded at load instead.
+    assert_config_error_contains(
+        &with_model_fields(&format!(
+            "  base_url: {:?}\n",
+            "https://api.example.ai/v1\nX=1"
+        )),
+        "sandbox.base_url",
+    );
+}
+
+/// Credential/query material in a refused `base_url` never echoes
+/// into the load error (userinfo-check, query-check, and
+/// parse-failure branches alike).
+#[test]
+fn base_url_errors_never_echo_credentials() {
+    for (value, forbidden) in [
+        ("https://user:pass@api.example.ai/v1", "user:pass"),
+        ("https://user:pass@api.example.ai:99999/v1", "user:pass"),
+        ("https://api.example.ai/v1?token=supersecret", "supersecret"),
+        ("mysecret:pass@api.example.ai/v1", "mysecret"),
+    ] {
+        let err = load(&with_model_fields(&format!("  base_url: {value:?}\n")))
+            .expect_err("credential/query-bearing base_url must be refused");
+        let msg = format!("{err:?}");
+        assert!(
+            msg.contains("sandbox.base_url"),
+            "error must name the field: {msg}"
+        );
+        assert!(
+            !msg.contains(forbidden),
+            "error must never echo {forbidden:?}: {msg}"
+        );
+        assert!(
+            !msg.contains(value),
+            "error must never echo the raw URL: {msg}"
+        );
+    }
+}
+
+/// Declared-but-invalid `model` reports only its own field error;
+/// the verifier dependency error fires solely when `model` is
+/// absent (auto-review gen=5 disposition).
+#[test]
+fn invalid_model_does_not_trigger_dependency_error() {
+    let err = load(&with_model_fields(
+        "  model: \"\"\n  verifier_model: \"v1\"\n",
+    ))
+    .expect_err("empty model must be refused");
+    let msg = format!("{err:?}");
+    assert!(
+        msg.contains("sandbox.model must not be empty"),
+        "error must name the empty-model field fault: {msg}"
+    );
+    assert!(
+        !msg.contains("requires sandbox.model"),
+        "dependency error must not fire for a declared model: {msg}"
+    );
+}

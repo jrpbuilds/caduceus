@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 use regex::Regex;
 
-use crate::executor::sandbox_spec::{CANONICAL_ENV_KEYS, COMPAT_ENV_KEYS};
+use crate::executor::sandbox_spec::{CANONICAL_ENV_KEYS, COMPAT_ENV_KEYS, CONDITIONAL_ENV_KEYS};
 use crate::infra::error::{CaduceusError, CaduceusResult};
 use crate::worker::worker_contract::denied_name;
 
@@ -326,8 +326,9 @@ pub(crate) fn validate_worker_env_allowlist(values: &[String], errors: &mut Vec<
 /// 3. `denied_name(OsStr::new(name))` — the four exact credential
 ///    names, the `GITHUB`∧`TOKEN` substring rule, and
 ///    `CADUCEUS_*`∧(`SECRET`|`TOKEN`).
-/// 4. Reserved-key collision with a canonical `CADUCEUS_*` variable
-///    or the compat keys `HOME`/`TMPDIR` — a `pass_env` override
+/// 4. Reserved-key collision with a canonical `CADUCEUS_*` variable,
+///    the compat keys `HOME`/`TMPDIR`, or a conditional declarative
+///    model key (`CADUCEUS_SANDBOX_*`) — a `pass_env` override
 ///    would let config spoof worker identity or result routing.
 pub(crate) fn validate_sandbox_pass_env(values: &[String], errors: &mut Vec<String>) {
     for name in values {
@@ -347,10 +348,13 @@ pub(crate) fn validate_sandbox_pass_env(values: &[String], errors: &mut Vec<Stri
             ));
             continue;
         }
-        if CANONICAL_ENV_KEYS.contains(&name.as_str()) || COMPAT_ENV_KEYS.contains(&name.as_str()) {
+        if CANONICAL_ENV_KEYS.contains(&name.as_str())
+            || COMPAT_ENV_KEYS.contains(&name.as_str())
+            || CONDITIONAL_ENV_KEYS.contains(&name.as_str())
+        {
             errors.push(format!(
                 "sandbox.pass_env entry {name:?} collides with a reserved \
-                 canonical/compat key"
+                 canonical/compat/conditional key"
             ));
         }
     }

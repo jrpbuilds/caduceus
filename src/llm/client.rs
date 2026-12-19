@@ -241,6 +241,54 @@ impl std::fmt::Debug for ReqwestChatClient {
     }
 }
 
+/// Gateway-base validation shared by [`ReqwestChatClient::new`]
+/// and `sandbox.base_url` load validation (OCI model parity
+/// slice 1, #710): http/https scheme, http only for loopback,
+/// private, or link-local IPs, localhost, single-label hosts,
+/// and `.local`/`.lan`/`.internal`/`.home` suffixes; no userinfo, no
+/// query/fragment, and the path must not end with the
+/// `/chat/completions` endpoint itself (trim-then-suffix, so a
+/// trailing slash does not disguise the endpoint). Returns the
+/// parsed URL; the reason strings are key-name-free here — the
+/// caller prefixes its own field name, and no reason echoes
+/// userinfo or query material.
+pub(crate) fn validate_gateway_base_url(raw: &str) -> Result<Url, String> {
+    let base_url = Url::parse(raw).map_err(|err| format!("invalid base URL: {err}"))?;
+    match base_url.scheme() {
+        "https" => {}
+        "http" if http_host_allowed(&base_url) => {}
+        "http" => {
+            return Err(
+                "http:// is only allowed for loopback, private, or single-label/LAN hosts; \
+                 use https:// otherwise"
+                    .to_string(),
+            );
+        }
+        _ => {
+            // No interpolation: a colon-prefixed credential-shaped
+            // input parses its prefix as the scheme, and reasons
+            // never echo raw input (gen=6 disposition).
+            return Err("scheme must be http or https".to_string());
+        }
+    }
+    if base_url
+        .path()
+        .trim_end_matches('/')
+        .ends_with("/chat/completions")
+    {
+        return Err(
+            "must be the gateway base, not the /chat/completions endpoint itself".to_string(),
+        );
+    }
+    if !base_url.username().is_empty() || base_url.password().is_some() {
+        return Err("must not contain userinfo".to_string());
+    }
+    if base_url.query().is_some() || base_url.fragment().is_some() {
+        return Err("must not contain a query or fragment".to_string());
+    }
+    Ok(base_url)
+}
+
 impl ReqwestChatClient {
     /// Build from the Phase 0 seam config. `base_url` is validated
     /// here (the consumer the Phase 0 config deferred to): http or
@@ -263,56 +311,12 @@ impl ReqwestChatClient {
                     .to_string(),
             });
         };
-        let base_url = Url::parse(raw).map_err(|err| CaduceusError::LlmApi {
+        let base_url = validate_gateway_base_url(raw).map_err(|reason| CaduceusError::LlmApi {
             status: 0,
-            message: format!("invalid CADUCEUS_LLM_BASE_URL {raw:?}: {err}"),
+            message: format!("CADUCEUS_LLM_BASE_URL {reason}"),
         })?;
-        match base_url.scheme() {
-            "https" => {}
-            "http" if http_host_allowed(&base_url) => {}
-            "http" => {
-                return Err(CaduceusError::LlmApi {
-                    status: 0,
-                    message: "CADUCEUS_LLM_BASE_URL http:// is only allowed for loopback, \
-                     private, or single-label/LAN hosts; use https:// otherwise"
-                        .to_string(),
-                });
-            }
-            scheme => {
-                return Err(CaduceusError::LlmApi {
-                    status: 0,
-                    message: format!(
-                        "CADUCEUS_LLM_BASE_URL scheme must be http or https, got {scheme:?}"
-                    ),
-                });
-            }
-        }
-        if base_url
-            .path()
-            .trim_end_matches('/')
-            .ends_with("/chat/completions")
-        {
-            return Err(CaduceusError::LlmApi {
-                status: 0,
-                message: "CADUCEUS_LLM_BASE_URL must be the gateway base, not the \
-                 /chat/completions endpoint itself"
-                    .to_string(),
-            });
-        }
         if let Some(api_key) = &llm.api_key {
             crate::infra::error::register_secret_value(api_key);
-        }
-        if !base_url.username().is_empty() || base_url.password().is_some() {
-            return Err(CaduceusError::LlmApi {
-                status: 0,
-                message: "CADUCEUS_LLM_BASE_URL must not contain userinfo".to_string(),
-            });
-        }
-        if base_url.query().is_some() || base_url.fragment().is_some() {
-            return Err(CaduceusError::LlmApi {
-                status: 0,
-                message: "CADUCEUS_LLM_BASE_URL must not contain a query or fragment".to_string(),
-            });
         }
         let http = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(CONNECT_TIMEOUT_SECONDS))
