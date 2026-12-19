@@ -201,6 +201,13 @@ def test_primary_tier_span_needs_b0_and_b1_walls() -> None:
 
 
 def test_bucket_label_off_grid_and_uncapped() -> None:
+    assert bucket_label(2_200_000) == "B0 micro (old Small)"
+    assert bucket_label(3_100_000) == "B1 standard (old Medium)"
+    assert bucket_label(4_000_000) == "B2 large"
+    assert bucket_label(5_300_000) == "B3 heavy"
+    # Pre-#608 re-rate walls classify to the same buckets.
+    assert bucket_label(1_300_000) == "B0 micro (old Small)"
+    assert bucket_label(1_800_000) == "B1 standard (old Medium)"
     assert bucket_label(2_600_000) == "B2 large"
     assert bucket_label(3_400_000) == "B3 heavy"
     assert bucket_label(0) == "uncapped (0)"

@@ -18,11 +18,15 @@ Cohorts (never silently pooled):
 
 Tier span: bucket_token_wall echoes budgets.max_tokens
 (mod.rs), so under the Recommended preset the wall value IS
-the bucket: B0 1_300_000 (micro, the old "Small"), B1
-1_800_000 (standard, old "Medium"), B2 2_600_000, B3
-3_400_000 (loop.rs BUCKET_* on main). Off-grid walls
-(Frugal-scaled) or 0 (uncapped) are labelled as such; the
-host-side preset stamp (refresh packet P3) confirms presets.
+the bucket: B0 2_200_000 (micro, the old "Small"), B1
+3_100_000 (standard, old "Medium"), B2 4_000_000, B3
+5_300_000 (loop.rs BUCKET_* since the #608 re-rate,
+2026-12-19). Pre-re-rate captures carry the old walls
+(1_300_000 / 1_800_000 / 2_600_000 / 3_400_000) and classify
+to the same buckets via the legacy map entries. Off-grid
+walls (Frugal-scaled) or 0 (uncapped) are labelled as such;
+the host-side preset stamp (refresh packet P3) confirms
+presets.
 
 Usage: soak_581_aggregates.py [CAPTURE_DIR]
 Default dir: $CADUCEUS_CAPTURE_DIR or
@@ -42,14 +46,21 @@ from typing import Any
 DEFAULT_CAPTURE_DIR = "~/.local/state/caduceus-dogfood/capture"
 
 BUCKET_BY_WALL = {
+    2_200_000: "B0 micro (old Small)",
+    3_100_000: "B1 standard (old Medium)",
+    4_000_000: "B2 large",
+    5_300_000: "B3 heavy",
+    # Pre-#608 re-rate walls (retained captures; same buckets).
     1_300_000: "B0 micro (old Small)",
     1_800_000: "B1 standard (old Medium)",
     2_600_000: "B2 large",
     3_400_000: "B3 heavy",
 }
 
-B0_WALL = 1_300_000
-B1_WALL = 1_800_000
+B0_WALL = 2_200_000
+B1_WALL = 3_100_000
+LEGACY_B0_WALL = 1_300_000
+LEGACY_B1_WALL = 1_800_000
 
 
 def bucket_label(wall: Any) -> str:
@@ -180,11 +191,13 @@ def main(argv: Sequence[str] | None = None, env: Mapping[str, str] | None = None
     print("- PRIMARY bucket (wall) span:")
     for wall, n in sorted(wall_counts.items(), key=lambda kv: str(kv[0])):
         print(f"  - {bucket_label(wall)}: {n}")
-    has_b0 = wall_counts.get(B0_WALL, 0) > 0
-    has_b1 = wall_counts.get(B1_WALL, 0) > 0
+    b0_n = wall_counts.get(B0_WALL, 0) + wall_counts.get(LEGACY_B0_WALL, 0)
+    b1_n = wall_counts.get(B1_WALL, 0) + wall_counts.get(LEGACY_B1_WALL, 0)
+    has_b0 = b0_n > 0
+    has_b1 = b1_n > 0
     print(
         f"- tier span (B0+B1 present): {has_b0 and has_b1} "
-        f"(B0={wall_counts.get(B0_WALL, 0)}, B1={wall_counts.get(B1_WALL, 0)})"
+        f"(B0={b0_n}, B1={b1_n})"
     )
 
     agg = aggregate_primary(primary)

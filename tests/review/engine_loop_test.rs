@@ -2583,7 +2583,7 @@ fn bucket_budgets_by_files_and_churn() {
             b0.max_tool_bytes,
             b0.max_tokens
         ),
-        (40, 160, 2 * 1024 * 1024, 1_300_000)
+        (40, 160, 2 * 1024 * 1024, 2_200_000)
     );
     // Diet retention keys scale with the bucket (B0 unchanged
     // at 5, so Default==B0 keeps every pre-existing diet pin
@@ -2605,7 +2605,7 @@ fn bucket_budgets_by_files_and_churn() {
             b1.max_tool_bytes,
             b1.max_tokens
         ),
-        (56, 224, 3 * 1024 * 1024, 1_800_000)
+        (56, 224, 3 * 1024 * 1024, 3_100_000)
     );
     assert_eq!(b1.diet_retain_keys, 8);
     assert_eq!(LoopBudgets::tiered(16, 1500).max_rounds, 72);
@@ -2620,7 +2620,7 @@ fn bucket_budgets_by_files_and_churn() {
             b2.max_tool_bytes,
             b2.max_tokens
         ),
-        (72, 288, 4 * 1024 * 1024, 2_600_000)
+        (72, 288, 4 * 1024 * 1024, 4_000_000)
     );
     assert_eq!(b2.diet_retain_keys, 10);
     assert_eq!(LoopBudgets::tiered(61, 6000).max_rounds, 96);
@@ -2635,7 +2635,7 @@ fn bucket_budgets_by_files_and_churn() {
             b3.max_tool_bytes,
             b3.max_tokens
         ),
-        (96, 384, 4 * 1024 * 1024, 3_400_000)
+        (96, 384, 4 * 1024 * 1024, 5_300_000)
     );
     assert_eq!(b3.diet_retain_keys, 12);
 }
@@ -2666,10 +2666,10 @@ fn bucketed_frugal_scales_geometry_preserving() {
     // (30); tokens/calls scale by the same effective ratio;
     // tool bytes unchanged.
     let cases = [
-        ((5, 250), (30, 120, 2 * 1024 * 1024, 975_000)),
-        ((15, 1500), (33, 134, 3 * 1024 * 1024, 1_080_000)),
-        ((60, 6000), (43, 172, 4 * 1024 * 1024, 1_560_000)),
-        ((500, 50_000), (57, 230, 4 * 1024 * 1024, 2_040_000)),
+        ((5, 250), (30, 120, 2 * 1024 * 1024, 1_650_000)),
+        ((15, 1500), (33, 134, 3 * 1024 * 1024, 1_860_000)),
+        ((60, 6000), (43, 172, 4 * 1024 * 1024, 2_400_000)),
+        ((500, 50_000), (57, 230, 4 * 1024 * 1024, 3_180_000)),
     ];
     for ((files, churn), want) in cases {
         let b = LoopBudgets::bucketed(files, churn, BudgetPreset::Frugal, &ExpertLimits::default());
@@ -2684,14 +2684,15 @@ fn bucketed_frugal_scales_geometry_preserving() {
 #[test]
 fn bucketed_frugal_token_wall_binds_after_rounds_at_p95_rate() {
     // Geometry invariant behind the §6.4 revision: at the
-    // measured p95 burn rate (31.1k tok/round) the frugal token
-    // wall must not bind before the rounds wall in any bucket
+    // measured p95 burn rate (54,472 tok/round, v8 refresh
+    // behind the #608 re-rate) the frugal token wall must
+    // not bind before the rounds wall in any bucket
     // (the rejected ×0.5-tokens shape violated this at B0).
     for (files, churn) in [(5, 250), (15, 1500), (60, 6000), (500, 50_000)] {
         let b = LoopBudgets::bucketed(files, churn, BudgetPreset::Frugal, &ExpertLimits::default());
         assert!(
-            b.max_tokens >= b.max_rounds as u64 * 31_100,
-            "{files}/{churn}: {} tokens < {} rounds x 31100",
+            b.max_tokens >= b.max_rounds as u64 * 54_472,
+            "{files}/{churn}: {} tokens < {} rounds x 54472",
             b.max_tokens,
             b.max_rounds
         );
@@ -2714,7 +2715,7 @@ fn bucketed_expert_limits_replace_single_fields() {
     // Overrides apply under Expert only (config load rejects the
     // combination elsewhere; bucketed stays total regardless).
     let f = LoopBudgets::bucketed(5, 250, BudgetPreset::Frugal, &limits);
-    assert_eq!((f.max_rounds, f.max_tokens), (30, 975_000));
+    assert_eq!((f.max_rounds, f.max_tokens), (30, 1_650_000));
 }
 
 fn tool_response_with_usage(
@@ -2860,9 +2861,19 @@ fn pool_cap_formula_pins() {
         "ceiling 0 disables the pool"
     );
     assert_eq!(
+        pool_cap_tokens(6_000_000, 3_100_000, 3),
+        5_900_000,
+        "ceiling-bound at B1 geometry: the derived wall exceeds its 6M share"
+    );
+    assert_eq!(
+        pool_cap_tokens(6_000_000, 2_200_000, 3),
+        5_900_000,
+        "ceiling-bound at B0 geometry too: 3 x 2.2M exceeds the 6M share"
+    );
+    assert_eq!(
         pool_cap_tokens(6_000_000, 1_800_000, 3),
         5_400_000,
-        "wall-bound at B1 geometry: inert against the 6M ceiling"
+        "wall-bound raw arithmetic (pre-#608 B1 wall)"
     );
     assert_eq!(
         pool_cap_tokens(6_000_000, 0, 3),
@@ -4161,10 +4172,10 @@ fn default_budget_constants_match_spec() {
     // Bucket derivation supersedes the #555 tier table; the
     // default budgets are the B0 micro bucket.
     use caduceus::review::engine::r#loop::{BUCKET_B0, BUCKET_B1, BUCKET_B2, BUCKET_B3};
-    assert_eq!(BUCKET_B0, (40, 160, 2 * 1024 * 1024, 1_300_000, 5));
-    assert_eq!(BUCKET_B1, (56, 224, 3 * 1024 * 1024, 1_800_000, 8));
-    assert_eq!(BUCKET_B2, (72, 288, 4 * 1024 * 1024, 2_600_000, 10));
-    assert_eq!(BUCKET_B3, (96, 384, 4 * 1024 * 1024, 3_400_000, 12));
+    assert_eq!(BUCKET_B0, (40, 160, 2 * 1024 * 1024, 2_200_000, 5));
+    assert_eq!(BUCKET_B1, (56, 224, 3 * 1024 * 1024, 3_100_000, 8));
+    assert_eq!(BUCKET_B2, (72, 288, 4 * 1024 * 1024, 4_000_000, 10));
+    assert_eq!(BUCKET_B3, (96, 384, 4 * 1024 * 1024, 5_300_000, 12));
     let default = caduceus::review::engine::r#loop::LoopBudgets::default();
     assert_eq!(
         (
@@ -4176,6 +4187,56 @@ fn default_budget_constants_match_spec() {
         ),
         BUCKET_B0
     );
+}
+
+#[tokio::test]
+async fn bucket_wall_admits_full_rounds_at_measured_p95_burn() {
+    // #608 re-rate pin: at the measured v8 p95 burn rate
+    // (54,472 tok/round) a B0 lane spends its rounds budget
+    // without the token wall forcing the final pass first;
+    // at the pre-re-rate 1.3M wall this lane token-binds at
+    // ~24 rounds (sunset packet §4.2). Single-lane geometry
+    // (no pool contention): multi-lane reviews share the 6M
+    // ceiling, which is ceiling-bound in aggregate at the
+    // re-rated walls (loop.rs derivation comment).
+    let root = tempdir("loop-608-wall-burn");
+    // Big-file harness: each distinct search pattern matches a
+    // new line, so evidence grows every round and neither the
+    // strike nor the stagnation detector fires mid-script.
+    let h = harness_with_big_files(&root).await;
+    let prep = prep_for(&h).await;
+    let mut script: Vec<ChatResponse> = Vec::new();
+    for i in 0..35 {
+        script.push(tool_response_with_usage(
+            &format!("c{}", i + 1),
+            "search",
+            &format!(r#"{{"pattern":"line {i} of"}}"#),
+            54_472,
+        ));
+    }
+    script.push(json_response(FINDING_JSON));
+    let client = FakeClient::laned(script, vec![], vec![], vec![verifier_confirmed()]);
+    // B0 budgets: 40 rounds under the 2.2M wall; 35 rounds at
+    // 54,472 tok/round (~1.91M) stays inside it.
+    let budgets = LoopBudgets::tiered(2, 100);
+    assert_eq!(budgets.max_tokens, 2_200_000);
+    let (result, capture) = run_engine(&client, &prep, &h.tools, &inputs(&h.cfg, budgets))
+        .await
+        .expect("p95-burn lane completes clean");
+    let review = result.review.expect("review");
+    assert_eq!(review.findings.len(), 1, "findings survive the burn");
+    assert!(
+        !review.summary.contains("token budget exhausted"),
+        "token wall must not force the final pass: {}",
+        review.summary
+    );
+    let stats = correctness_stats(&capture);
+    assert_eq!(stats.break_reason, CaptureLoopBreakReason::Clean);
+    assert!(
+        !stats.final_pass_ran,
+        "clean exit never enters the final pass"
+    );
+    assert_eq!(stats.rounds_run, 36);
 }
 
 #[tokio::test]
