@@ -124,6 +124,57 @@ jobs:
           cp target/release/caduceus plugin-assets/worker-image/caduceus
           chmod 0755 plugin-assets/worker-image/caduceus
 
+      # Verify BEFORE publishing (gen-2 finding): the tag that
+      # produces the digest of record never passes ci.yml (PR /
+      # main-push triggers only), so the publish job itself
+      # must assert the contract — entrypoint, non-root USER,
+      # contents, and the named loud-fail — mirroring the
+      # oci-worker-image CI job. A failure here stops the push.
+      - name: Build worker image locally for verification
+        run: |
+          set -euo pipefail
+          docker build --pull \
+            -f plugin-assets/worker-image/Containerfile \
+            -t caduceus-worker:publish-check \
+            plugin-assets/worker-image
+
+      - name: Verify image contract before publishing
+        run: |
+          set -euo pipefail
+          entrypoint="$(docker inspect --format '{{json .Config.Entrypoint}}' caduceus-worker:publish-check)"
+          echo "entrypoint: $entrypoint"
+          [ "$entrypoint" = '["/usr/local/bin/caduceus","worker-run"]' ] || {
+            echo "expected exec-form [caduceus worker-run] entrypoint" >&2
+            exit 1
+          }
+          user="$(docker inspect --format '{{.Config.User}}' caduceus-worker:publish-check)"
+          echo "user: $user"
+          case "$user" in
+            ""|root|0|0:0)
+              echo "expected a non-root image USER" >&2
+              exit 1
+              ;;
+          esac
+          docker run --rm --entrypoint /bin/sh caduceus-worker:publish-check -c '
+            set -eu
+            test -x /usr/local/bin/caduceus
+            git --version >/dev/null
+            test -s /etc/ssl/certs/ca-certificates.crt
+            test ! -e /etc/opencode
+            test ! -e /usr/local/bin/caduceus-reviews.sh
+            uid="$(id -u)"
+            echo "container uid: $uid"
+            [ "$uid" != "0" ]
+          '
+          if out="$(docker run --rm caduceus-worker:publish-check 2>&1)"; then
+            echo "worker-run with no contract env must fail, got success: $out" >&2
+            exit 1
+          fi
+          printf '%s\n' "$out" | grep -q 'CADUCEUS_INPUT_PATH' || {
+            echo "expected the failure to name missing CADUCEUS_INPUT_PATH, got: $out" >&2
+            exit 1
+          }
+
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v4
 

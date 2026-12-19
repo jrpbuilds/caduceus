@@ -398,9 +398,10 @@ jobs:
     # `caduceus-worker` locally (never pushed — publication is
     # the release workflow / manual operator push), and
     # inspect-assert the C4 pins. Path-filtered like
-    # oci-live-certification so unrelated PRs are not taxed
-    # with a release build; self-skips to SUCCESS when the
-    # image/workflow surface is untouched. Not a required
+    # oci-live-certification so PRs touching neither the image
+    # nor the binary it packages are not taxed with a release
+    # build; self-skips to SUCCESS when that surface is
+    # untouched. Not a required
     # branch-protection check; existing required names are
     # unchanged.
     name: oci-worker-image
@@ -418,6 +419,14 @@ jobs:
               - 'plugin-assets/worker-image/**'
               - '.github/workflows/release-worker-image.yml'
               - '.github/workflows/ci.yml'
+              # Binary inputs the assertions depend on (the
+              # worker-run subcommand, the CADUCEUS_INPUT_PATH
+              # contract naming, the pinned-base glibc exec):
+              # a binary-side rename must run this job, not
+              # self-skip past it (gen-2 finding).
+              - 'src/**'
+              - 'Cargo.toml'
+              - 'Cargo.lock'
       - name: skip when image surface unchanged
         if: steps.filter.outputs.image == 'false'
         run: |
