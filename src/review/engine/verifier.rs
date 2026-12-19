@@ -17,7 +17,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::finder::{heading_safe_path, untrusted_block, MAX_REPAIR_NOTE_BYTES};
 use super::prep::PrepBundle;
-use super::r#loop::countable_tokens;
+use super::r#loop::weighted_countable_tokens;
 use super::synth::{scrub_blob_field_capped, truncate_bytes};
 use super::tools::{RepoTools, SpanReadFailure, MAX_READ_LINES_COLLECTED};
 use crate::github::client::voice::{check_voice_or_error, VoiceChannel};
@@ -73,6 +73,9 @@ pub struct VerifierInputs<'a> {
     /// callers leave it 0. The repair-send guard sums it
     /// with the current cluster's usage.
     pub stage_before: u64,
+    /// Leg weights in force (Slice B): verifier-stage counting
+    /// weights stage-cap accumulation at these ratios.
+    pub leg_weights: super::r#loop::LegWeights,
 }
 
 impl std::fmt::Debug for VerifierInputs<'_> {
@@ -463,7 +466,13 @@ pub async fn verify_cluster<C: ChatClient>(
             let cluster_tokens: u64 = usage
                 .iter()
                 .filter_map(|u| u.as_ref())
-                .map(countable_tokens)
+                .map(|u| {
+                    weighted_countable_tokens(
+                        u,
+                        inputs.leg_weights.verifier_read_milli,
+                        inputs.leg_weights.verifier_write_milli,
+                    )
+                })
                 .fold(0u64, u64::saturating_add);
             if inputs.token_cap > 0
                 && inputs.stage_before.saturating_add(cluster_tokens) >= inputs.token_cap
@@ -587,7 +596,13 @@ pub async fn verify_clusters<C: ChatClient>(
             .usage
             .iter()
             .filter_map(|u| u.as_ref())
-            .map(countable_tokens)
+            .map(|u| {
+                weighted_countable_tokens(
+                    u,
+                    inputs.leg_weights.verifier_read_milli,
+                    inputs.leg_weights.verifier_write_milli,
+                )
+            })
             .fold(verifier_tokens, u64::saturating_add);
         out.push(row);
     }

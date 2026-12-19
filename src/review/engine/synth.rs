@@ -978,6 +978,9 @@ pub fn build_meta(
     usd_estimated_micro: u64,
     billed_equiv_tokens: Option<u64>,
     billed_equiv_incomplete_n: u32,
+    counted_face_tokens: Option<u64>,
+    weighted_charged_tokens: Option<u64>,
+    cached_read_tokens: u64,
 ) -> RunMetaV3 {
     RunMetaV3 {
         engine_version: ENGINE_VERSION.to_string(),
@@ -1004,5 +1007,9 @@ pub fn build_meta(
         usd_estimated_micro,
         billed_equiv_tokens,
         billed_equiv_incomplete_n,
+        counted_face_tokens,
+        weighted_charged_tokens,
+        cached_read_tokens,
+        leg_weight_stage: super::r#loop::LEG_WEIGHT_STAGE.stamp().to_string(),
     }
 }

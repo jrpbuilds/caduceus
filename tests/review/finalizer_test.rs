@@ -1760,6 +1760,10 @@ async fn native_v3_row_publishes_through_canonical_renderer() {
             usd_estimated_micro: 0,
             billed_equiv_tokens: None,
             billed_equiv_incomplete_n: 0,
+            counted_face_tokens: None,
+            weighted_charged_tokens: None,
+            cached_read_tokens: 0,
+            leg_weight_stage: String::new(),
         },
     };
     let row = ReviewHistoryRow {
@@ -1889,6 +1893,10 @@ fn v3_history_row(engine_version: &str) -> ReviewHistoryRow {
             usd_estimated_micro: 0,
             billed_equiv_tokens: None,
             billed_equiv_incomplete_n: 0,
+            counted_face_tokens: None,
+            weighted_charged_tokens: None,
+            cached_read_tokens: 0,
+            leg_weight_stage: String::new(),
         },
     };
     ReviewHistoryRow {

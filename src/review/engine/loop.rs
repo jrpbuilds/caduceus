@@ -230,6 +230,10 @@ impl LoopBudgets {
                 budgets.max_tool_bytes = tool_bytes;
             }
         }
+        // Buckets stay face-value: run_engine converts the
+        // wall once at the resolved effective factor (the
+        // nominal stage factor would skew scales whenever a
+        // rate card resolves off-nominal; gen-2 #750).
         budgets
     }
 }
@@ -340,6 +344,142 @@ pub(crate) fn countable_tokens(usage: &TokenUsage) -> u64 {
         .saturating_add(usage.completion_tokens.unwrap_or(0))
 }
 
+/// Leg-weight enforcement stage in force (Slice B, #739).
+/// Default `Reporting`: pool and walls charge face-value
+/// totals exactly as before Slice B (all weights 1000, wall
+/// factor 1_000_000 — identity). Flipping to S1/S2/S3 is
+/// Tier-R/paired-replay gated; the flip is a one-const change
+/// here plus pin updates, never a config knob.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum LegWeightStage {
+    #[default]
+    Reporting,
+    S1K500,
+    S2K250,
+    S3Price,
+}
+
+pub const LEG_WEIGHT_STAGE: LegWeightStage = LegWeightStage::Reporting;
+
+impl LegWeightStage {
+    /// Capture stamp string (`leg_weight_stage`).
+    pub fn stamp(self) -> &'static str {
+        match self {
+            Self::Reporting => "reporting",
+            Self::S1K500 => "s1-k500",
+            Self::S2K250 => "s2-k250",
+            Self::S3Price => "s3-price",
+        }
+    }
+
+    /// Conservative cushion over the billed cache-read price
+    /// ratio, in milli (per-mille of input rate).
+    pub fn cushion_milli(self) -> u32 {
+        match self {
+            Self::Reporting | Self::S3Price => 0,
+            Self::S1K500 => 480,
+            Self::S2K250 => 230,
+        }
+    }
+
+    /// Nominal finder read weight for wall conversion when no
+    /// rate card is consulted at conversion time (S3: the
+    /// catalogue ratio 20‰; reporting: face 1000‰).
+    fn nominal_finder_read_milli(self) -> u64 {
+        match self {
+            Self::Reporting => 1000,
+            Self::S1K500 => 500,
+            Self::S2K250 => 250,
+            Self::S3Price => 20,
+        }
+    }
+}
+
+/// Per-leg milli weights (per-mille of the stage model's
+/// catalogue input rate) resolved once per run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LegWeights {
+    pub finder_read_milli: u32,
+    pub finder_write_milli: u32,
+    pub verifier_read_milli: u32,
+    pub verifier_write_milli: u32,
+}
+
+impl LegWeights {
+    /// Face-value weights (reporting stage identity).
+    pub const FACE: Self = Self {
+        finder_read_milli: 1000,
+        finder_write_milli: 1000,
+        verifier_read_milli: 1000,
+        verifier_write_milli: 1000,
+    };
+}
+
+/// Finder hit-rate reference for wall conversion: measured
+/// median cached share h=0.841 over dogfood captures.
+pub const LEG_H_REF_MILLI: u64 = 841;
+
+/// Per-million wall-conversion factor for a finder read
+/// weight: `f = (1 - h_ref) + h_ref * k` at h_ref=0.841.
+pub fn leg_weight_factor_milli(finder_read_milli: u64) -> u64 {
+    159_000 + LEG_H_REF_MILLI * finder_read_milli
+}
+
+/// Nominal factor for the stage in force (bucket walls).
+pub fn leg_stage_factor_milli() -> u64 {
+    leg_weight_factor_milli(LEG_WEIGHT_STAGE.nominal_finder_read_milli())
+}
+
+/// Convert a raw face-value quantity into leg-weighted units
+/// at a per-million factor (truncating).
+pub fn convert_leg_weighted(raw: u64, factor_milli: u64) -> u64 {
+    u64::try_from((raw as u128 * factor_milli as u128) / 1_000_000).unwrap_or(u64::MAX)
+}
+
+/// Leg-weighted countable tokens for one response: the
+/// enforcement counting behind walls, pool and stage caps.
+/// Face weights return [`countable_tokens`] exactly
+/// (reporting-stage identity — zero behaviour change).
+/// Otherwise the fallback ladder: reconciled legs weight
+/// per leg; a present read leg with incomplete legs leaves
+/// the unattributed prompt at full weight and discounts
+/// only the read; no read leg counts at face value.
+pub fn weighted_countable_tokens(usage: &TokenUsage, read_milli: u32, write_milli: u32) -> u64 {
+    if read_milli == 1000 && write_milli == 1000 {
+        return countable_tokens(usage);
+    }
+    let output = usage
+        .output_visible
+        .or(usage.completion_tokens)
+        .unwrap_or(0);
+    let reasoning = usage.reasoning.unwrap_or(0);
+    let completions = (output.saturating_add(reasoning) as u128) * 1000;
+    let Some(read) = usage.cache_read else {
+        return countable_tokens(usage);
+    };
+    let write = usage.cache_write.unwrap_or(0);
+    let legs_sum = usage
+        .input_uncached
+        .unwrap_or(0)
+        .saturating_add(read)
+        .saturating_add(write);
+    let reconciled = match usage.prompt_tokens {
+        Some(prompt) => legs_sum == prompt,
+        None => usage.input_uncached.is_some() && usage.cache_write.is_some(),
+    };
+    let milli: u128 = if reconciled {
+        let uncached = usage.input_uncached.unwrap_or(0);
+        uncached as u128 * 1000
+            + read as u128 * read_milli as u128
+            + write as u128 * write_milli as u128
+            + completions
+    } else {
+        let unattributed = usage.prompt_tokens.unwrap_or(legs_sum).saturating_sub(read);
+        unattributed as u128 * 1000 + read as u128 * read_milli as u128 + completions
+    };
+    u64::try_from((milli + 500) / 1000).unwrap_or(u64::MAX)
+}
+
 /// Verifier minimum carve-out (L4 S2, CAD-118): the finder
 /// pool never claims the last this-many tokens of the review
 /// ceiling, so the verifier stage always launches with
@@ -375,11 +515,11 @@ pub const VERIFIER_MINIMUM_TOKENS: u64 = 100_000;
 /// including its zero-ceiling deferral to `wall × lanes`),
 /// while this live pool sizes from the effective wall and
 /// disables at a zero ceiling (advisory accounting only).
-pub fn pool_cap_tokens(ceiling: u64, wall: u64, lanes: usize) -> u64 {
+pub fn pool_cap_tokens(ceiling: u64, wall: u64, lanes: usize, verifier_minimum: u64) -> u64 {
     if ceiling == 0 {
         return 0;
     }
-    let carve = ceiling.saturating_sub(VERIFIER_MINIMUM_TOKENS);
+    let carve = ceiling.saturating_sub(verifier_minimum);
     if wall == 0 {
         return carve;
     }
@@ -1328,7 +1468,11 @@ pub(crate) async fn run_finder_loop<C: ChatClient>(
             diet_rewrote,
         ));
         if let Some(usage) = &response.usage {
-            let counted = countable_tokens(usage);
+            let counted = weighted_countable_tokens(
+                usage,
+                inputs.leg_weights.finder_read_milli,
+                inputs.leg_weights.finder_write_milli,
+            );
             finder_tokens = finder_tokens.saturating_add(counted);
             if let Some(pool) = pool {
                 pool.add_spent(counted);
@@ -1909,7 +2053,11 @@ pub(crate) async fn run_finder_loop<C: ChatClient>(
     // (gen-1 review, PR #680).
     if let Some(pool) = pool {
         if let Some(usage) = &final_response.usage {
-            pool.add_spent(countable_tokens(usage));
+            pool.add_spent(weighted_countable_tokens(
+                usage,
+                inputs.leg_weights.finder_read_milli,
+                inputs.leg_weights.finder_write_milli,
+            ));
         }
     }
     if let Some(error) = final_response.refusal_error(inputs.secret.as_deref()) {

@@ -261,7 +261,7 @@ pub struct LegWeightStamp {
     pub verifier_cache_write_milli: Option<u32>,
 }
 
-fn leg_milli(leg_nano: u64, input_nano: u64) -> Option<u32> {
+pub(crate) fn leg_milli(leg_nano: u64, input_nano: u64) -> Option<u32> {
     if input_nano == 0 {
         return None;
     }
