@@ -1470,7 +1470,11 @@ impl Config {
     pub fn from_raw(raw: RawConfig, ctx: &LoadContext) -> CaduceusResult<Self> {
         let mut errors: Vec<String> = Vec::new();
 
-        if raw.github_token.as_deref().is_some_and(|token| !token.trim().is_empty()) {
+        if raw
+            .github_token
+            .as_deref()
+            .is_some_and(|token| !token.trim().is_empty())
+        {
             errors.push(GITHUB_TOKEN_RUNG_REMOVED_MESSAGE.to_string());
         }
 
