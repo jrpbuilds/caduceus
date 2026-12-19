@@ -264,10 +264,7 @@ pub(crate) async fn list_pr_comments(
 ) -> CaduceusResult<Vec<PrComment>> {
     // Fallback identity for pagination (CAD-152): numeric
     // `/repositories/{id}/…` Link URLs name no owner/repo.
-    let hint = (!owner.is_empty() && !repo.is_empty()).then(|| crate::review::RepositoryId {
-        owner: owner.to_string(),
-        repo: repo.to_string(),
-    });
+    let hint = crate::review::RepositoryId::pagination_hint(owner, repo);
     let path =
         format!("/repos/{owner}/{repo}/issues/{pr_number}/comments?per_page={COMMENTS_PER_PAGE}");
     let mut page = 0usize;

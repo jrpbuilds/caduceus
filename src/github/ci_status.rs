@@ -253,10 +253,7 @@ async fn fetch_check_runs(
     )?);
     // Fallback identity for pagination (CAD-152): numeric
     // `/repositories/{id}/…` Link URLs name no owner/repo.
-    let hint = (!owner.is_empty() && !repo.is_empty()).then(|| crate::review::RepositoryId {
-        owner: owner.to_string(),
-        repo: repo.to_string(),
-    });
+    let hint = crate::review::RepositoryId::pagination_hint(owner, repo);
     let mut collected = CheckRunsPage::default();
     let mut pages = 0usize;
     while let Some(url) = next.take() {

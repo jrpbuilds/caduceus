@@ -154,6 +154,21 @@ impl RepositoryId {
     pub fn full_name(&self) -> String {
         format!("{}/{}", self.owner, self.repo)
     }
+
+    /// Fallback identity hint for paginated GitHub list calls
+    /// (CAD-152): `Link: rel="next"` URLs use the numeric
+    /// `/repositories/{id}/…` form, which names no owner/repo, so
+    /// paginators thread this hint into the transport for
+    /// credential resolution. Returns `None` when either part is
+    /// empty — a partial identity is never a usable credential
+    /// scope and must fall through to the transport's fail-closed
+    /// refusal lanes instead.
+    pub fn pagination_hint(owner: &str, repo: &str) -> Option<Self> {
+        (!owner.is_empty() && !repo.is_empty()).then(|| Self {
+            owner: owner.to_string(),
+            repo: repo.to_string(),
+        })
+    }
 }
 
 /// Immutable review revision identity, frozen at discovery.

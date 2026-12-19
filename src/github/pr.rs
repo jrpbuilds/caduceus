@@ -105,10 +105,7 @@ pub async fn list_pull_requests(
     // URLs use the numeric `/repositories/{id}/…` form, which names
     // no owner/repo (CAD-152). The hint only fills in where the URL
     // itself parses to no identity; page 1 always uses its own.
-    let hint = (!owner.is_empty() && !repo.is_empty()).then(|| crate::review::RepositoryId {
-        owner: owner.to_string(),
-        repo: repo.to_string(),
-    });
+    let hint = crate::review::RepositoryId::pagination_hint(owner, repo);
     let initial_path =
         format!("/repos/{owner}/{repo}/pulls?state=all&per_page={PRS_PER_PAGE}&sort=updated");
     let mut next: Option<Url> = Some(client.base_url().clone().join(&initial_path).map_err(

@@ -297,10 +297,7 @@ async fn poll_label(
         // The validated slug splits into owner/repo exactly once.
         let hint = repo
             .split_once('/')
-            .map(|(owner, name)| crate::review::RepositoryId {
-                owner: owner.to_string(),
-                repo: name.to_string(),
-            });
+            .and_then(|(owner, name)| crate::review::RepositoryId::pagination_hint(owner, name));
         let query_label = url_encode_label(label);
         let initial_path = format!(
             "/repos/{repo}/issues?state=open&labels={query_label}&per_page={}&sort=updated&direction=desc",
