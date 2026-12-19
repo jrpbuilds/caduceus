@@ -74,7 +74,7 @@ async fn mock_exchange_sequence(server: &MockServer, tokens: &[&str]) {
                 "token": token,
                 "expires_at": "2030-01-01T00:00:00Z",
             })))
-            .priority(index + 1);
+            .with_priority(index + 1);
         if index + 1 < tokens.len() {
             mock = mock.up_to_n_times(1);
         }
@@ -278,7 +278,7 @@ async fn refresh_mint_failure_surfaces_original_401() {
             "expires_at": "2030-01-01T00:00:00Z",
         })))
         .up_to_n_times(1)
-        .priority(1)
+        .with_priority(1)
         .mount(&server)
         .await;
     Mock::given(method("POST"))
@@ -286,7 +286,7 @@ async fn refresh_mint_failure_surfaces_original_401() {
             "/app/installations/{INSTALLATION_ID}/access_tokens"
         )))
         .respond_with(ResponseTemplate::new(401).set_body_string("Bad credentials"))
-        .priority(2)
+        .with_priority(2)
         .mount(&server)
         .await;
     Mock::given(method("GET"))
