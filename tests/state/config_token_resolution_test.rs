@@ -109,11 +109,16 @@ github_token: yaml-token-value
     };
     let err = Config::load_from_with_env(&path, &env, &runner)
         .expect_err("config carrying the deleted YAML rung must fail load");
-    let msg = format!("{err:?}");
+    // The operator-facing Display surface carries the message
+    // verbatim; Debug additionally scrubs credential-name
+    // needles, so pin the const there and the no-leak property
+    // on the scrubbed rendering.
+    let display = format!("{err}");
     assert!(
-        msg.contains(GITHUB_TOKEN_RUNG_REMOVED_MESSAGE),
-        "expected the migration message, got: {msg}"
+        display.contains(GITHUB_TOKEN_RUNG_REMOVED_MESSAGE),
+        "expected the migration message, got: {display}"
     );
+    let msg = format!("{err:?}");
     assert!(
         !msg.contains("yaml-token-value"),
         "error must never carry the configured value: {msg}"
