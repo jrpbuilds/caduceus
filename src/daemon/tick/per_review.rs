@@ -256,7 +256,7 @@ pub(crate) async fn handle_review_infra_or_retry(
                 .finish_needs_attention(
                     &error_text,
                     "terminal/unknown",
-                    "fix the cause (see the run log/capture), then requeue the entry",
+                    crate::daemon::tick::TERMINAL_UNKNOWN_RECOVERY_HINT,
                 )
                 .await?;
         }
@@ -1041,7 +1041,7 @@ async fn finish_zero_ok_partial(
             .finish_needs_attention(
                 degraded_text,
                 "terminal/unknown",
-                "fix the cause (see the run log/capture), then requeue the entry",
+                crate::daemon::tick::TERMINAL_UNKNOWN_RECOVERY_HINT,
             )
             .await?;
         return Ok(TickOutcome::Failed);

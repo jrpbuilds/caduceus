@@ -1818,6 +1818,14 @@ pub async fn tick_inner(
     Ok(outcome)
 }
 
+/// Recovery hint persisted for the terminal/unknown
+/// NeedsAttention fallbacks (issue router, review router,
+/// and the zero-Ok partial finish): single source so the
+/// three operator surfaces cannot diverge, and distinct
+/// from the error text by design — status renders both.
+pub const TERMINAL_UNKNOWN_RECOVERY_HINT: &str =
+    "fix the cause (see the run log/capture), then requeue the entry";
+
 // Submodule declarations and re-exports. These preserve the historical
 // `crate::daemon::tick` public surface.
 

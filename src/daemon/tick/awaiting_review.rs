@@ -276,7 +276,7 @@ pub(crate) async fn handle_infra_or_retry(
                     .finish_needs_attention(
                         &error_text,
                         "terminal/unknown",
-                        "fix the cause (see the run log/capture), then requeue the entry",
+                        crate::daemon::tick::TERMINAL_UNKNOWN_RECOVERY_HINT,
                     )
                     .await?;
             }

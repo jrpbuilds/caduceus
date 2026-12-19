@@ -230,10 +230,7 @@ async fn terminal_unknown_hint_differs_from_error() {
         .blocked_recovery_hint
         .as_deref()
         .expect("recovery hint present");
-    assert_eq!(
-        hint,
-        "fix the cause (see the run log/capture), then requeue the entry"
-    );
+    assert_eq!(hint, caduceus::daemon::tick::TERMINAL_UNKNOWN_RECOVERY_HINT);
     assert_ne!(
         Some(hint),
         entry.last_error.as_deref(),
