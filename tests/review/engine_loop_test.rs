@@ -228,6 +228,14 @@ async fn harness_with_medium_files(root: &Path) -> Harness {
     harness_with_big_files_inner(root, false, 400, 0).await
 }
 
+/// Small variant (#746 B1 retention pin): 200 short lines per
+/// file (~9 KiB served each), so six distinct reads fit under
+/// the 80 KiB diet byte bound while still exceeding the old
+/// five-key retention cap.
+async fn harness_with_small_files(root: &Path) -> Harness {
+    harness_with_big_files_inner(root, false, 200, 0).await
+}
+
 /// Wide variant (CAD-66 worst case): 400 lines padded to
 /// ~185 chars, so each served read hits the 64 KiB tool cap
 /// (~69 KiB numbered) — five retained would blow the diet
@@ -1990,11 +1998,13 @@ async fn loop_stats_counted_recoveries_break_via_occurrence_arm() {
 /// keys) the same six-read script keeps the first big0 result
 /// verbatim, so the big0 re-read is a genuine repeat — counted,
 /// never diet-excused. Twin of `loop_stats_diet_excuse_counted`
-/// (B0/default budgets, where the re-read IS excused).
+/// (B0/default budgets, where the re-read IS excused). Small
+/// reads (#746): six distinct results fit the 80 KiB byte
+/// bound, so only the key cap distinguishes B1 from B0 here.
 #[tokio::test]
 async fn loop_stats_retained_reread_is_genuine_repeat_b1() {
     let root = tempdir("loop-stats-diet-b1-repeat");
-    let h = harness_with_big_files(&root).await;
+    let h = harness_with_small_files(&root).await;
     let prep = prep_for(&h).await;
     let client = FakeClient::laned(
         vec![
@@ -2588,8 +2598,9 @@ fn bucket_budgets_by_files_and_churn() {
     );
     // Diet retention keys scale with the bucket (B0 unchanged
     // at 5, so Default==B0 keeps every pre-existing diet pin
-    // on the old behaviour); byte bound stays 160 KiB in all
-    // buckets, so the token-wall derivation above is intact.
+    // on the old behaviour); the byte bound is 80 KiB in all
+    // buckets (#746 candidate — walls unchanged; the #625
+    // derivation assumed 160 KiB, so walls stay conservative).
     assert_eq!(b0.diet_retain_keys, 5);
     assert_eq!(LoopBudgets::tiered(0, 0).max_rounds, 40);
     assert_eq!(LoopBudgets::default().diet_retain_keys, 5);
@@ -3854,14 +3865,14 @@ async fn diet_coverage_keeps_newest_per_path_full() {
 
 #[tokio::test]
 async fn diet_retention_keys_scale_with_bucket_b1() {
-    // Bucket-scaled retention: six distinct medium reads under
-    // B1 budgets (8 retained keys, 160 KiB byte bound) all stay
+    // Bucket-scaled retention: six distinct small reads under
+    // B1 budgets (8 retained keys, 80 KiB byte bound) all stay
     // verbatim — under the old flat cap of five the oldest
     // (big0) would diet. Twin of
     // `diet_coverage_keeps_newest_per_path_full` (default/B0
     // budgets).
     let root = tempdir("loop-diet-coverage-b1");
-    let h = harness_with_medium_files(&root).await;
+    let h = harness_with_small_files(&root).await;
     let prep = prep_for(&h).await;
     let queue: Vec<ChatResponse> = (0..6)
         .map(|i| {
@@ -3902,7 +3913,7 @@ async fn diet_retention_keys_scale_with_bucket_b1() {
         .find(|c| c.contains("line 0 of big file 0"))
         .expect("big0 result in history");
     assert!(
-        big0.len() > 4096 && big0.contains("line 399 of big file 0"),
+        big0.len() > 4096 && big0.contains("line 199 of big file 0"),
         "oldest distinct result must stay verbatim under B1 retention keys"
     );
 }
@@ -3983,8 +3994,8 @@ async fn diet_retained_set_respects_byte_bound_worst_case() {
     // CAD-66 §2/lead objection 2: the retained-verbatim set is
     // byte-bounded, not just count-bounded. Six wide reads
     // (~69 KiB served each) would retain ~345 KiB under a
-    // count-only cap of five; the 160 KiB bound must bite,
-    // keeping the newest two full and dieting the rest.
+    // count-only cap of five; the 80 KiB bound must bite,
+    // keeping only the newest full and dieting the rest.
     let root = tempdir("loop-diet-byte-bound");
     let h = harness_with_wide_files(&root).await;
     let prep = prep_for(&h).await;
@@ -4026,8 +4037,8 @@ async fn diet_retained_set_respects_byte_bound_worst_case() {
         full.len()
     );
     assert!(
-        full.len() == 1 || full_bytes <= 160 * 1024,
-        "byte bound: retained full set {full_bytes} bytes exceeds 160 KiB \
+        full.len() == 1 || full_bytes <= 80 * 1024,
+        "byte bound: retained full set {full_bytes} bytes exceeds 80 KiB \
          (newest-result exemption is the only escape)"
     );
     assert!(
@@ -4035,6 +4046,16 @@ async fn diet_retained_set_respects_byte_bound_worst_case() {
             .iter()
             .any(|c| c.contains("truncated for token budget")),
         "overflow results must diet with the marker"
+    );
+    // Diet-form cap (#746 candidate 256B): every dieted result
+    // fits the 256B body cap plus wrapper (28B prefix + 4B
+    // closing + 32B truncation note).
+    assert!(
+        tool_texts
+            .iter()
+            .filter(|c| c.contains("truncated for token budget"))
+            .all(|c| c.len() <= 320),
+        "dieted form exceeds the 256B cap plus wrapper"
     );
     assert!(
         tool_texts
@@ -4048,7 +4069,7 @@ async fn diet_retained_set_respects_byte_bound_worst_case() {
 async fn diet_byte_bound_still_binds_at_b3_retention_keys() {
     // Bucket-scaled keys must not unbind the byte plateau: six
     // wide reads (~69 KiB served each) under B3 budgets (12
-    // retained keys) still diet down to the 160 KiB retained
+    // retained keys) still diet down to the 80 KiB retained
     // bound, newest verbatim. This pins the invariant the
     // bucket token walls were derived from (plateau tok/round
     // unchanged by key scaling). Twin of
@@ -4087,8 +4108,8 @@ async fn diet_byte_bound_still_binds_at_b3_retention_keys() {
     let full: Vec<&&str> = tool_texts.iter().filter(|c| c.len() > 8192).collect();
     let full_bytes: usize = full.iter().map(|c| c.len()).sum();
     assert!(
-        full.len() == 1 || full_bytes <= 160 * 1024,
-        "160 KiB byte bound must still bite at B3 keys=12, saw {full_bytes} bytes verbatim"
+        full.len() == 1 || full_bytes <= 80 * 1024,
+        "80 KiB byte bound must still bite at B3 keys=12, saw {full_bytes} bytes verbatim"
     );
     assert!(
         tool_texts
