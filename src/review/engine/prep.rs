@@ -292,6 +292,16 @@ pub fn classify_path_skip(path: &str) -> Option<SkipReason> {
     if is_secret_path(path) {
         return Some(SkipReason::SecretFile);
     }
+    // Byte-pinned generator output (#754): seed-corpus fixture
+    // payloads are excluded so lane budget lands on the
+    // generator + pins. Directory-boundary prefix only — the
+    // generator itself and sibling fixture dirs stay
+    // examinable. Payloads remain readable via mirror tools;
+    // this removes their inlined diffs from the prompt and
+    // their churn from bucket sizing.
+    if path.starts_with("tests/eval/fixtures/seed-corpus/") {
+        return Some(SkipReason::Generated);
+    }
     let base = basename(path);
     if LOCKFILE_BASENAMES.contains(&base) || base.ends_with(".lock") {
         return Some(SkipReason::Lockfile);
