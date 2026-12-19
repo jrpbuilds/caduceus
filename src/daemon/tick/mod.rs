@@ -299,7 +299,20 @@ pub async fn run_with_config(
             Ok(TickOutcome::Cancelled) => break Ok(TickOutcome::Cancelled),
             Ok(_) if cancellation.is_cancelled() => break Ok(TickOutcome::Cancelled),
             Ok(_) => {}
-            Err(err) => break Err(err),
+            Err(err) => {
+                if cancellation.is_cancelled() {
+                    break Ok(TickOutcome::Cancelled);
+                }
+                // A failed tick must not exit the long-lived
+                // daemon: tick_inner already persisted the
+                // failure (finish_tick_failure), the cadence
+                // gate paces retries, and transient classes
+                // (GitHub secondary rate limits surface as
+                // GitHubApi 403 / Infrastructure) clear on
+                // their own. Warn and iterate instead of
+                // crash-looping the process.
+                tracing::warn!(error = %err, "tick failed; continuing long-lived loop");
+            }
         }
         // Pace from iteration completion, not start: the cadence
         // gate keys off `last_tick_finished`, so a start-relative

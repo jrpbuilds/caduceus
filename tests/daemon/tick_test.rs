@@ -1317,3 +1317,67 @@ async fn run_with_config_long_lived_cancels_promptly_when_idle() {
         .await;
     assert!(matches!(joined, Ok(TickOutcome::Cancelled)), "{joined:?}");
 }
+
+#[tokio::test]
+async fn run_with_config_long_lived_continues_after_tick_errors() {
+    // Regression (#750 crash-loop): a tick whose GitHub poll
+    // fails with an untyped 403 (secondary rate limit ->
+    // GitHubApi -> Infrastructure) must warn-and-continue in
+    // the long-lived loop, not exit run_with_config. Before
+    // the fix the loop broke Err on the first tick; the
+    // handle resolved Err(GitHubApi 403) long before the
+    // cancellation below.
+    let base = tempfile::Builder::new()
+        .prefix("caduceus-tick-loop403-")
+        .tempdir_in(std::env::current_dir().unwrap())
+        .expect("tempdir");
+    let root = base.path();
+    let mut cfg = tick_config(root, vec!["owner/r".to_string()], None, None);
+    cfg.poll_interval_seconds = 1;
+
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/repos/owner/r/issues"))
+        .respond_with(
+            ResponseTemplate::new(403)
+                .set_body_json(serde_json::json!({"message": "secondary rate limit exceeded"})),
+        )
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/repos/owner/r/pulls"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([])))
+        .mount(&server)
+        .await;
+    cfg.api_base = server.uri();
+
+    let pool = Arc::new(
+        Pool::new(
+            4,
+            DrainConfig::from_seconds_and_ms(cfg.drain_timeout_seconds, cfg.backpressure_budget_ms),
+        )
+        .with_lease_store_dir(
+            cfg.state_dir.clone(),
+            Duration::from_secs(cfg.worker_lease_ttl_seconds),
+        )
+        .with_per_repo_parallelism(4),
+    );
+    let token = CancellationToken::new();
+    let joined = tokio::task::LocalSet::new()
+        .run_until(async move {
+            let handle = tokio::task::spawn_local(caduceus::tick::run_with_config(
+                cfg.clone(),
+                pool,
+                token.clone(),
+                true,
+            ));
+            tokio::time::sleep(Duration::from_millis(2500)).await;
+            token.cancel();
+            tokio::time::timeout(Duration::from_secs(10), handle)
+                .await
+                .expect("loop must return promptly after cancellation")
+                .expect("loop task did not panic")
+        })
+        .await;
+    assert!(matches!(joined, Ok(TickOutcome::Cancelled)), "{joined:?}");
+}
