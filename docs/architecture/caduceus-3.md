@@ -658,11 +658,10 @@ launch / between rounds / pre-gate / between verifier calls /
 pre-synth), one forced-final per lane past the ceiling, never
 hard-abort, never interrupt `complete()`. Usage display from the
 four wire counts (partial ⟺ any field n < total): complete+total →
-`**Tokens:** {total}`; partial+total → `**Tokens:** {total} (partial sum
+`{total}`; partial+total → `{total} (partial sum
 over reporting calls)`; parts forms carry `(reporting calls only)`
 (complete) or per-figure `(n of m)` + partial caption; `usage: None`
-→ `**Tokens:** —`. Migrated rows (usage present, all counts 0) render the legacy bare forms with no caption and no `(n of m)`, never partial. Footer labels render bold on one line (`**Engine:**`, `**Model:**`, `**Tool calls:**`, optional `**Verifier:**`/`**USD spend:**` (only when a USD ceiling
-was set)/`**Degraded:**`) with thousands-grouped figures; details blocks are separated by a `---` thematic break and finding locations link to the reviewed SHA when the repository slug is known. Q4 tokens/PR: headline median/p95 over
+→ `—`. Migrated rows (usage present, all counts 0) render the legacy bare forms with no caption and no `(n of m)`, never partial. The footer (#723, Mockup A verdict-first) is a `💰 Spend & tokens` table (Stage · Model · Tokens, plus a Judged USD column when pooled judged spend or a USD ceiling is present) whose Total row carries the pooled token figure and pooled judged USD, followed by one muted provenance line (`Engine … · N tool calls`, plus duration when both stamps exist); per-stage legs populate the stage rows when the #682 split lands. A degraded run renders a `[!WARNING]` alert under the header instead of a footer note, and figures stay thousands-grouped. Details blocks carry no thematic-break separators and finding locations link to the reviewed SHA when the repository slug is known. Q4 tokens/PR: headline median/p95 over
 complete-reporting runs only; partial = labelled lower-bound
 stratum; blind = own row; stage-join aggregate (finder-only vs
 all-stage) is a named stratum break.

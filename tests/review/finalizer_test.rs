@@ -902,18 +902,24 @@ async fn v1_row_publishes_via_canonical_v3_and_unknown_version_refused() {
         2,
         "exactly the renderer head+tail markers; spoofs folded"
     );
-    assert!(body.contains("**Tokens:** —"), "synthesised token summary");
-    assert!(!body.contains("**Tokens:** 0"), "no fabricated zero usage");
+    assert!(
+        body.contains("| **Total** | | — |"),
+        "synthesised token summary"
+    );
+    assert!(
+        !body.contains("| **Total** | | 0 |"),
+        "no fabricated zero usage"
+    );
     assert!(
         !body.contains("Provisional"),
         "migrated rows are not provisional"
     );
     assert!(
-        body.contains("**Engine:** `legacy-v1-migration`"),
+        body.contains("Engine `legacy-v1-migration`"),
         "synthesised engine label"
     );
     assert!(
-        body.contains("**Tool calls:** 0"),
+        body.contains("0 tool calls"),
         "disclosed synthesised tool-call count"
     );
 
@@ -1693,7 +1699,7 @@ async fn native_v2_row_publishes_through_canonical_renderer() {
         serde_json::from_slice(&posts[0].body).expect("POST body is JSON");
     let body = payload["body"].as_str().expect("comment body text");
     assert!(
-        body.contains("Provisional: no verifier yet"),
+        body.contains("provisional: no verifier yet"),
         "provisional marker in POST body:\n{body}"
     );
     assert!(
@@ -1701,7 +1707,7 @@ async fn native_v2_row_publishes_through_canonical_renderer() {
         "finding title:\n{body}"
     );
     assert!(
-        body.contains("| Severity | Location | Issue | Category | Confidence |"),
+        body.contains("| Severity | Location | Issue |"),
         "v2 table header:\n{body}"
     );
 }
@@ -1776,7 +1782,7 @@ async fn native_v3_row_publishes_through_canonical_renderer() {
         serde_json::from_slice(&posts[0].body).expect("POST body is JSON");
     let body = payload["body"].as_str().expect("comment body text");
     assert!(
-        !body.contains("Provisional: no verifier yet"),
+        !body.contains("provisional: no verifier yet"),
         "gate_ran v3 row is not provisional:\n{body}"
     );
     assert!(

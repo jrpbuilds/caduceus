@@ -117,9 +117,15 @@ fn render_is_byte_identical_and_keeps_header_invariants() {
     let marker = marker_for_generation(1);
     assert!(a.starts_with(&marker), "head marker missing: {a}");
     assert!(a.trim_end().ends_with(&marker), "tail marker missing: {a}");
-    assert!(a.contains("## Auto review: FAIL"), "heading: {a}");
-    assert!(a.contains(&format!("Reviewed SHA: {SHA}")), "sha line: {a}");
-    assert!(a.contains("Provisional: no verifier yet"), "B7 label: {a}");
+    assert!(
+        a.contains("## ❌ Auto review: FAIL — 1 blocking · provisional: no verifier yet"),
+        "heading: {a}"
+    );
+    assert!(a.contains("Reviewed `aaaaaaaaaaaa`"), "meta line: {a}");
+    assert!(
+        a.contains("provisional: no verifier yet"),
+        "B7 label: {a}"
+    );
 }
 
 #[test]
@@ -128,11 +134,11 @@ fn table_row_and_details_block_render_together() {
     let m = meta();
     let a = render_sticky_comment_v3(&input(&review, Some(&m)));
     assert!(
-        a.contains("| Blocking | src/main.rs:12 | hardcoded secret | security | 90 |"),
+        a.contains("| 🔴 Blocking | src/main.rs:12 | hardcoded secret |"),
         "table row: {a}"
     );
     assert!(
-        a.contains("<details><summary><strong>Blocking</strong> · hardcoded secret"),
+        a.contains("<details><summary>🔴 <strong>Blocking</strong> · hardcoded secret"),
         "details: {a}"
     );
     assert!(a.contains("```\nlet password"), "evidence fence: {a}");
@@ -165,21 +171,28 @@ fn banner_and_stale_notice_follow_v1_rules() {
 }
 
 #[test]
-fn footer_shows_engine_model_tokens_and_tool_calls() {
+fn footer_shows_spend_table_and_provenance_line() {
     let review = review(vec![finding("x", Severity::Warning)]);
     let m = meta();
     let a = render_sticky_comment_v3(&input(&review, Some(&m)));
-    assert!(a.contains("**Engine:** `caduceus-engine-1`"), "footer: {a}");
-    assert!(a.contains("**Model:** `test-model`"), "footer: {a}");
-    assert!(a.contains("**Tokens:** 150"), "footer: {a}");
-    assert!(a.contains("**Tool calls:** 3"), "footer: {a}");
+    assert!(a.contains("### 💰 Spend & tokens"), "spend heading: {a}");
+    assert!(
+        a.contains("| Finder | `test-model` | — |"),
+        "finder row: {a}"
+    );
+    assert!(a.contains("| **Total** | | 150 |"), "pooled total: {a}");
+    assert!(
+        a.contains("Engine `caduceus-engine-1` · 3 tool calls"),
+        "provenance line: {a}"
+    );
 
     let b = render_sticky_comment_v3(&input(&review, None));
-    assert!(!b.contains("Tool calls:"), "no meta, no footer: {b}");
+    assert!(!b.contains("Spend & tokens"), "no meta, no footer: {b}");
+    assert!(!b.contains("tool calls"), "no meta, no provenance: {b}");
     // T-m1: meta == None still carries the provisional marker
     // (native rows are gate-off by construction).
     assert!(
-        b.contains("Provisional: no verifier yet"),
+        b.contains("provisional: no verifier yet"),
         "meta-less render is provisional: {b}"
     );
 }
@@ -220,7 +233,7 @@ fn overflow_drops_whole_units_and_stays_under_cap() {
     );
     let marker = marker_for_generation(1);
     // Every surviving table row has its details block.
-    let rows = a.matches("| Warning |").count();
+    let rows = a.matches("🟠 Warning |").count();
     let details = a.matches("<details>").count();
     assert_eq!(rows, details, "rows {rows} vs details {details}");
     assert!(a.trim_end().ends_with(&marker));
@@ -253,7 +266,7 @@ fn empty_findings_render_no_table() {
     let a = render_sticky_comment_v3(&input(&review, None));
     assert!(!a.contains("| Severity |"), "no table: {a}");
     assert!(
-        a.contains("## Auto review: FAIL"),
+        a.contains("## ❌ Auto review: FAIL"),
         "heading still renders: {a}"
     );
 }
@@ -275,7 +288,7 @@ fn all_rows_render_contiguously_before_any_details() {
     // The second title occurrence is inside details; the TABLE
     // row for finding 2 must sit before the first <details>.
     let row2_table = a
-        .find("| Warning | src/main.rs:12 | second bug | security | 90 |")
+        .find("| 🟠 Warning | src/main.rs:12 | second bug |")
         .expect("table row 2");
     assert!(row1 < row2_table, "rows in order");
     assert!(
@@ -364,8 +377,8 @@ fn hostile_title_and_footer_cells_neutralise_backticks() {
     // The footer's own code-span delimiters are format literals, not cell
     // content — they must still wrap the (now backtick-free) value.
     assert!(
-        a.contains("**Engine:** `eng"),
-        "footer delimiters intact:\n{a}"
+        a.contains("Engine `eng"),
+        "provenance delimiters intact:\n{a}"
     );
 }
 
@@ -406,14 +419,14 @@ fn t22_provisional_matrix_follows_wa2_predicate() {
     let rev = review(vec![finding("x", Severity::Warning)]);
     let a = render_sticky_comment_v3(&input(&rev, Some(&m)));
     assert!(
-        a.contains("(Provisional: no verifier yet)"),
+        a.contains("provisional: no verifier yet"),
         "gate_ran false:\n{a}"
     );
 
     // Gate ran, no offending strata → not provisional.
     m.gate_ran = true;
     let a = render_sticky_comment_v3(&input(&rev, Some(&m)));
-    assert!(!a.contains("Provisional"), "gated run:\n{a}");
+    assert!(!a.contains("provisional"), "gated run:\n{a}");
 
     // Gate ran with a GateOff finding → provisional (mixed blob).
     let mut f = finding("x", Severity::Warning);
@@ -421,7 +434,7 @@ fn t22_provisional_matrix_follows_wa2_predicate() {
     let rev = review(vec![f]);
     let a = render_sticky_comment_v3(&input(&rev, Some(&m)));
     assert!(
-        a.contains("(Provisional: no verifier yet)"),
+        a.contains("provisional: no verifier yet"),
         "gate_off row:\n{a}"
     );
 
@@ -431,7 +444,7 @@ fn t22_provisional_matrix_follows_wa2_predicate() {
     let rev = review(vec![f]);
     let a = render_sticky_comment_v3(&input(&rev, Some(&m)));
     assert!(
-        a.contains("(Provisional: no verifier yet)"),
+        a.contains("provisional: no verifier yet"),
         "verifier_error row:\n{a}"
     );
 
@@ -440,20 +453,20 @@ fn t22_provisional_matrix_follows_wa2_predicate() {
     gated(&mut f, GateStratum::StaticExempt);
     let rev = review(vec![f]);
     let a = render_sticky_comment_v3(&input(&rev, Some(&m)));
-    assert!(!a.contains("Provisional"), "static exempt:\n{a}");
+    assert!(!a.contains("provisional"), "static exempt:\n{a}");
 
     // Empty gated run (R-8b stage-entry): gate_ran=true, no
     // findings → not provisional.
     let rev = review(vec![]);
     let a = render_sticky_comment_v3(&input(&rev, Some(&m)));
-    assert!(!a.contains("Provisional"), "empty gated run:\n{a}");
+    assert!(!a.contains("provisional"), "empty gated run:\n{a}");
 
     // Migrated-v1 exemption wins over gate_ran=false.
     let mut m = meta();
     m.migrated_from_schema_version = Some(1);
     let rev = review(vec![finding("x", Severity::Warning)]);
     let a = render_sticky_comment_v3(&input(&rev, Some(&m)));
-    assert!(!a.contains("Provisional"), "migrated v1:\n{a}");
+    assert!(!a.contains("provisional"), "migrated v1:\n{a}");
 }
 
 #[test]
@@ -467,14 +480,14 @@ fn t15_footer_token_forms_follow_wa1_display_rule() {
     m.usage_completion_n = 10;
     m.usage_total_n = 10;
     let a = render_sticky_comment_v3(&input(&rev, Some(&m)));
-    assert!(a.contains("**Tokens:** 150 ·"), "complete total:\n{a}");
+    assert!(a.contains("| **Total** | | 150 |"), "complete total:\n{a}");
     assert!(!a.contains("partial sum"), "complete has no caption:\n{a}");
 
     // Partial + total → caption names the partial sum.
     m.usage_completion_n = 3;
     let a = render_sticky_comment_v3(&input(&rev, Some(&m)));
     assert!(
-        a.contains("**Tokens:** 150 (partial sum over reporting calls)"),
+        a.contains("| 150 (partial sum over reporting calls) |"),
         "partial total:\n{a}"
     );
 
@@ -517,7 +530,7 @@ fn t15_footer_token_forms_follow_wa1_display_rule() {
     m.usage = None;
     m.usage_calls_total = 4;
     let a = render_sticky_comment_v3(&input(&rev, Some(&m)));
-    assert!(a.contains("**Tokens:** —"), "blind:\n{a}");
+    assert!(a.contains("| **Total** | | — |"), "blind:\n{a}");
 
     // Verifier model + degraded reason surface when present.
     let mut m = meta();
@@ -525,33 +538,42 @@ fn t15_footer_token_forms_follow_wa1_display_rule() {
     m.degraded_reason = Some("loop exhausted".to_string());
     let a = render_sticky_comment_v3(&input(&rev, Some(&m)));
     assert!(
-        a.contains("**Verifier:** `verifier-x`"),
+        a.contains("| Verifier | `verifier-x` |"),
         "verifier stamp:\n{a}"
     );
     assert!(
-        a.contains("**Degraded:** loop exhausted"),
-        "degraded note:\n{a}"
+        a.contains("> [!WARNING] Degraded: loop exhausted"),
+        "degraded alert:\n{a}"
     );
 }
 
 #[test]
-fn t16_footer_usd_spend_line_follows_ceiling_and_source_split() {
+fn t16_footer_usd_column_follows_ceiling_and_source_split() {
     let rev = review(vec![finding("x", Severity::Warning)]);
 
-    // No ceiling → no spend line, even with judged spend
-    // persisted (byte-identical to the pre-#658 footer).
+    // No ceiling but judged spend persisted → the Judged USD
+    // column shows the pooled figure with its rung provenance,
+    // without a ceiling clause.
     let mut m = meta();
     m.usd_pooled_micro = 1_500_000;
     m.usd_computed_micro = 1_500_000;
     let a = render_sticky_comment_v3(&input(&rev, Some(&m)));
-    assert!(!a.contains("USD spend"), "no ceiling, no line:\n{a}");
+    assert!(a.contains("| Judged USD |"), "usd column:\n{a}");
+    assert!(
+        a.contains("| **Total** | | 150 | $1.5 |"),
+        "pooled usd total:\n{a}"
+    );
+    assert!(
+        a.contains("Judged USD at standard rates — $1.5 (computed $1.5)"),
+        "computed-only usd line:\n{a}"
+    );
 
     // Ceiling set, computed only → judged vs ceiling with the
     // computed provenance named.
     m.usd_ceiling_micro = 2_500_000;
     let a = render_sticky_comment_v3(&input(&rev, Some(&m)));
     assert!(
-        a.contains("**USD spend:** $1.5 of $2.5 at standard rates (computed $1.5)"),
+        a.contains("Judged USD at standard rates — $1.5 of $2.5 (computed $1.5)"),
         "computed-only spend line:\n{a}"
     );
 
@@ -564,7 +586,7 @@ fn t16_footer_usd_spend_line_follows_ceiling_and_source_split() {
     let a = render_sticky_comment_v3(&input(&rev, Some(&m)));
     assert!(
         a.contains(
-            "**USD spend:** $0.75 of $2.5 at standard rates \
+            "Judged USD at standard rates — $0.75 of $2.5 \
              (upstream $0.5 · estimated $0.25)"
         ),
         "mixed-source spend line:\n{a}"
@@ -576,9 +598,15 @@ fn t16_footer_usd_spend_line_follows_ceiling_and_source_split() {
     m.usd_ceiling_micro = 2_500_000;
     let a = render_sticky_comment_v3(&input(&rev, Some(&m)));
     assert!(
-        a.contains("**USD spend:** $0 of $2.5 at standard rates (no judged spend)"),
+        a.contains("Judged USD at standard rates — $0 of $2.5 (no judged spend)"),
         "no judged spend:\n{a}"
     );
+
+    // Neither ceiling nor judged spend → tokens-only table, no
+    // USD column at all (Mockup A Example 2 shape).
+    let m = meta();
+    let a = render_sticky_comment_v3(&input(&rev, Some(&m)));
+    assert!(!a.contains("Judged USD"), "tokens-only table:\n{a}");
 }
 
 // ---------------------------------------------------------------------------
@@ -666,7 +694,7 @@ fn t15_migrated_counts_zero_footer_is_bare_not_partial() {
     assert_eq!(m.usage_calls_total, 0);
     let a = render_sticky_comment_v3(&input(&rev, Some(&m)));
     assert!(
-        a.contains("**Tokens:** 150 ·"),
+        a.contains("| **Total** | | 150 |"),
         "bare migrated figure:\n{a}"
     );
     assert!(!a.contains("partial sum"), "no partial caption:\n{a}");
@@ -707,11 +735,11 @@ fn grouped_figures_render_in_footer() {
         m.tool_calls = 1234;
         let a = render_sticky_comment_v3(&input(&rev, Some(&m)));
         assert!(
-            a.contains(&format!("**Tokens:** {grouped_total} ·")),
+            a.contains(&format!("| **Total** | | {grouped_total} |")),
             "grouped total figure"
         );
         assert!(
-            a.contains("**Tool calls:** 1,234"),
+            a.contains("1,234 tool calls"),
             "grouped tool-call figure"
         );
     }
@@ -741,7 +769,7 @@ fn token_summary_groups_partial_and_split_forms() {
     });
     let a = render_sticky_comment_v3(&input(&rev, Some(&m)));
     assert!(
-        a.contains("**Tokens:** 1,234,567 (partial sum over reporting calls)"),
+        a.contains("| 1,234,567 (partial sum over reporting calls) |"),
         "grouped partial total"
     );
 
@@ -882,7 +910,7 @@ fn path_without_line_links_without_anchor() {
     );
     let row = a
         .lines()
-        .find(|line| line.starts_with("| Warning | [src/main.rs]("))
+        .find(|line| line.starts_with("| 🟠 Warning | [src/main.rs]("))
         .expect("linked path-only row present");
     assert!(
         !row.contains('#'),
@@ -901,7 +929,7 @@ fn no_path_stays_em_dash() {
     let mut inp = input(&rev, Some(&m));
     inp.repo_full_name = Some("jrpbuilds/caduceus");
     let a = render_sticky_comment_v3(&inp);
-    assert!(a.contains("| Warning | — |"), "em-dash location cell");
+    assert!(a.contains("| 🟠 Warning | — |"), "em-dash location cell");
     assert!(!a.contains("href"), "no anchor without a path");
 
     // Slug absent: plain-text fallback, no blob links anywhere.
@@ -912,7 +940,7 @@ fn no_path_stays_em_dash() {
         "no blob links without a slug"
     );
     assert!(
-        a.contains("| Warning | src/main.rs:12 |"),
+        a.contains("| 🟠 Warning | src/main.rs:12 |"),
         "plain location cell without a slug"
     );
 }
@@ -983,7 +1011,7 @@ fn summary_anchor_and_finding_label_structure() {
 }
 
 #[test]
-fn details_blocks_separated_by_thematic_break() {
+fn details_blocks_have_no_thematic_break_separators() {
     let rev = review(vec![
         finding("one", Severity::Warning),
         finding("two", Severity::Warning),
@@ -993,32 +1021,33 @@ fn details_blocks_separated_by_thematic_break() {
     let a = render_sticky_comment_v3(&input(&rev, Some(&m)));
     assert_eq!(
         a.matches("\n---\n\n").count(),
-        2,
-        "one separator per additional block"
+        0,
+        "Mockup A removes separators between details blocks:\n{a}"
     );
-    let first = a.find("<details>").expect("details block present");
-    assert!(
-        !a[..first].contains("\n---\n\n"),
-        "no separator before the first block"
-    );
+    assert_eq!(a.matches("<details>").count(), 3, "all blocks render");
 }
 
 #[test]
-fn footer_is_single_line_with_bold_labels() {
+fn footer_is_spend_table_with_provenance_line() {
     let rev = review(vec![finding("x", Severity::Warning)]);
     let m = meta();
     let a = render_sticky_comment_v3(&input(&rev, Some(&m)));
-    let footer_line = a
-        .lines()
-        .find(|line| line.contains("**Engine:**"))
-        .expect("footer line present");
+    assert!(a.contains("### 💰 Spend & tokens"), "spend heading:\n{a}");
     assert!(
-        footer_line.contains("**Tokens:** 150"),
-        "bold tokens label on the footer line"
+        a.contains("| Stage | Model | Tokens |"),
+        "spend table header:\n{a}"
+    );
+    let provenance = a
+        .lines()
+        .find(|line| line.contains("Engine `caduceus-engine-1`"))
+        .expect("provenance line present");
+    assert!(
+        provenance.contains("3 tool calls"),
+        "tool calls on the provenance line:\n{a}"
     );
     assert!(
-        footer_line.contains("**Tool calls:** 3"),
-        "bold tool-calls label on the same line"
+        !provenance.contains("**Tokens:**"),
+        "no mega-line footer:\n{a}"
     );
 }
 

@@ -331,6 +331,33 @@ fn severity_label(severity: Severity) -> &'static str {
     }
 }
 
+/// Severity emoji (Mockup A): decoration only — the word from
+/// [`severity_label`] always rides beside it, so an
+/// emoji-stripped render (email/plain-text) still names every
+/// severity unambiguously.
+fn severity_emoji(severity: Severity) -> &'static str {
+    match severity {
+        Severity::Blocking => "🔴",
+        Severity::Warning => "🟠",
+        Severity::Suggestion => "🟡",
+    }
+}
+
+/// Wall-clock span for the footer provenance line (`4m 12s`);
+/// `None` when either stamp is absent or the span is negative.
+fn format_duration(meta: &RunMetaV3) -> Option<String> {
+    let started = meta.started_at?;
+    let finished = meta.finished_at?;
+    let secs = u64::try_from((finished - started).num_seconds()).ok()?;
+    Some(if secs < 60 {
+        format!("{secs}s")
+    } else if secs < 3600 {
+        format!("{}m {}s", secs / 60, secs % 60)
+    } else {
+        format!("{}h {}m", secs / 3600, (secs % 3600) / 60)
+    })
+}
+
 /// Escape a table cell: pipes would break the grid, newlines would
 /// break the row. Model-supplied text never reaches the grid raw.
 fn escape_table_cell(text: &str) -> String {
@@ -527,12 +554,11 @@ fn render_finding_row_v3(finding: &FindingV3, link: Option<(&str, &str)>) -> Str
         None => location,
     };
     format!(
-        "| {} | {} | {} | {} | {} |\n",
+        "| {} {} | {} | {} |\n",
+        severity_emoji(finding.severity),
         severity_label(finding.severity),
         location_cell,
         escape_table_cell(&finding.title),
-        category_wire_name(finding.category),
-        finding.confidence,
     )
 }
 
@@ -546,10 +572,13 @@ fn render_finding_details_v3(finding: &FindingV3, link: Option<(&str, &str)>) ->
         None => location,
     };
     let mut block = format!(
-        "<details><summary><strong>{}</strong> · {} · {}</summary>\n\n",
+        "<details><summary>{} <strong>{}</strong> · {} · {} · {} · confidence {}</summary>\n\n",
+        severity_emoji(finding.severity),
         severity_label(finding.severity),
         escape_table_cell(&neutralise_model_text(&finding.title)),
         location_html,
+        category_wire_name(finding.category),
+        finding.confidence,
     );
     block.push_str("**Finding**\n\n");
     block.push_str(&neutralised(&finding.body));
@@ -681,22 +710,70 @@ fn token_summary(meta: &RunMetaV3) -> String {
 
 /// Render the canonical v3 sticky body beside the retained v1
 /// renderer (the v2 renderer retired here: v1/v2 blobs migrate
-/// to canonical v3 before rendering). Same header/banner/SHA/
-/// stale rules and byte budget as [`render_sticky_comment`];
-/// findings render as a summary table plus one collapsible
-/// details block each. Provisional labelling follows the single
-/// WA-2 derivation ([`crate::review::is_provisional`]); a
-/// meta-less render stays provisional.
+/// to canonical v3 before rendering). Mockup A (verdict-first,
+/// #723) shape: an emoji verdict heading carrying finding
+/// counts, one muted meta line (short linked SHA, plus stopped
+/// lanes only when a lane actually stopped), the unchanged
+/// update banner and stale-revision notice, a degraded
+/// `[!WARNING]` alert under the header when the run degraded,
+/// then the summary, a three-column findings table with one
+/// collapsible details block each (category + confidence ride
+/// in the details summary), and a Spend & tokens footer table
+/// whose Total row carries the pooled figures until the #682
+/// per-stage split lands. Same byte budget as
+/// [`render_sticky_comment`]. Provisional labelling follows the
+/// single WA-2 derivation ([`crate::review::is_provisional`]);
+/// a meta-less render stays provisional.
 pub fn render_sticky_comment_v3(input: &RenderInputV3<'_>) -> String {
     let review = input.review;
-    let heading = match review.verdict {
-        Verdict::Pass => "## Auto review: PASS",
-        Verdict::Fail => "## Auto review: FAIL",
-    };
     let provisional = input
         .meta
         .map(|meta| crate::review::is_provisional(meta, &review.findings))
         .unwrap_or(true);
+    // Verdict-first heading (Mockup A): emoji decoration with the
+    // verdict word always present, finding counts riding the same
+    // line, provisional suffix last. Counts describe the whole
+    // review; budget-dropped findings still surface via the
+    // truncation notice.
+    let mut heading = match review.verdict {
+        Verdict::Pass => "## ✅ Auto review: PASS".to_string(),
+        Verdict::Fail => "## ❌ Auto review: FAIL".to_string(),
+    };
+    let mut blocking = 0u32;
+    let mut warnings = 0u32;
+    let mut suggestions = 0u32;
+    for finding in &review.findings {
+        match finding.severity {
+            Severity::Blocking => blocking += 1,
+            Severity::Warning => warnings += 1,
+            Severity::Suggestion => suggestions += 1,
+        }
+    }
+    let mut count_parts: Vec<String> = Vec::new();
+    if blocking > 0 {
+        count_parts.push(format!("{blocking} blocking"));
+    }
+    if warnings > 0 {
+        count_parts.push(if warnings == 1 {
+            "1 warning".to_string()
+        } else {
+            format!("{warnings} warnings")
+        });
+    }
+    if suggestions > 0 {
+        count_parts.push(if suggestions == 1 {
+            "1 suggestion".to_string()
+        } else {
+            format!("{suggestions} suggestions")
+        });
+    }
+    if !count_parts.is_empty() {
+        heading.push_str(" — ");
+        heading.push_str(&count_parts.join(", "));
+    }
+    if provisional {
+        heading.push_str(" · provisional: no verifier yet");
+    }
     let marker = marker_for_generation(input.review_generation);
 
     let mut head = String::new();
@@ -709,13 +786,45 @@ pub fn render_sticky_comment_v3(input: &RenderInputV3<'_>) -> String {
             input.review_generation
         ));
     }
-    head.push_str(heading);
-    if provisional {
-        head.push_str(" (Provisional: no verifier yet)");
-    }
+    head.push_str(&heading);
     head.push('\n');
-    head.push_str("Reviewed SHA: ");
-    head.push_str(input.reviewed_head_sha);
+    // Muted meta line (Mockup A): short linked SHA replaces the
+    // 40-char wall; stopped lanes appear only when a lane
+    // actually stopped (a routine all-clean run says nothing).
+    let short = short_sha(input.reviewed_head_sha);
+    let mut meta_line = match input.repo_full_name {
+        Some(repo) => format!(
+            "Reviewed [`{short}`](https://github.com/{repo}/commit/{})",
+            input.reviewed_head_sha
+        ),
+        None => format!("Reviewed `{short}`"),
+    };
+    if let Some(meta) = input.meta {
+        if !meta.lane_failures.is_empty() {
+            let stopped: Vec<String> = meta
+                .lane_failures
+                .iter()
+                .map(|failure| {
+                    format!(
+                        "{} ({})",
+                        escape_table_cell(&failure.lane),
+                        escape_table_cell(&failure.class)
+                    )
+                })
+                .collect();
+            meta_line.push_str(&format!(
+                " · {} lane{} stopped: {}",
+                meta.lane_failures.len(),
+                if meta.lane_failures.len() == 1 {
+                    ""
+                } else {
+                    "s"
+                },
+                stopped.join(", ")
+            ));
+        }
+    }
+    head.push_str(&meta_line);
     head.push('\n');
     if let Some(current) = input.current_head_sha {
         if current != input.reviewed_head_sha {
@@ -726,47 +835,97 @@ pub fn render_sticky_comment_v3(input: &RenderInputV3<'_>) -> String {
             head.push_str(".\n");
         }
     }
-
-    let footer = input.meta.map(|meta| {
-        let mut footer = format!(
-            "\n**Engine:** `{}` · **Model:** `{}` · **Tokens:** {} · **Tool calls:** {}",
-            escape_table_cell(&meta.engine_version),
-            escape_table_cell(meta.finder_model.as_deref().unwrap_or("—")),
-            token_summary(meta),
-            grouped(u64::from(meta.tool_calls)),
-        );
-        if let Some(verifier_model) = &meta.verifier_model {
-            footer.push_str(&format!(
-                " · **Verifier:** `{}`",
-                escape_table_cell(verifier_model)
+    // Degraded state (Mockup A): one alert under the header —
+    // its own blockquote block so GitHub renders the alert —
+    // instead of a footer suffix nobody scans to.
+    if let Some(meta) = input.meta {
+        if let Some(degraded) = &meta.degraded_reason {
+            head.push_str(&format!(
+                "\n> [!WARNING] Degraded: {}\n\n",
+                escape_table_cell(degraded)
             ));
         }
-        if meta.usd_ceiling_micro > 0 {
-            let fmt = crate::review::engine::usd::format_micro_usd;
-            let mut parts: Vec<String> = Vec::new();
+    }
+
+    // Spend & tokens footer (Mockup A, #723): stage rows carry
+    // the models; per-stage token/USD legs render `—` (absent,
+    // never zero) until the #682 split threads them here, with
+    // the pooled figures in the Total row. The Judged USD column
+    // appears only when judged spend or a ceiling was recorded.
+    // Engine/tool-calls/duration ride one provenance line below.
+    let footer = input.meta.map(|meta| {
+        let fmt_usd = crate::review::engine::usd::format_micro_usd;
+        let show_usd = meta.usd_ceiling_micro > 0 || meta.usd_pooled_micro > 0;
+        let model_cell = |model: &Option<String>| match model {
+            Some(model) => format!("`{}`", escape_table_cell(model)),
+            None => "—".to_string(),
+        };
+        let mut footer = String::from("\n### 💰 Spend & tokens\n\n");
+        if show_usd {
+            footer.push_str("| Stage | Model | Tokens | Judged USD |\n");
+            footer.push_str("| --- | --- | --- | --- |\n");
+        } else {
+            footer.push_str("| Stage | Model | Tokens |\n");
+            footer.push_str("| --- | --- | --- |\n");
+        }
+        let stage_row = |stage: &str, model: &Option<String>| {
+            if show_usd {
+                format!("| {stage} | {} | — | — |\n", model_cell(model))
+            } else {
+                format!("| {stage} | {} | — |\n", model_cell(model))
+            }
+        };
+        footer.push_str(&stage_row("Finder", &meta.finder_model));
+        footer.push_str(&stage_row("Verifier", &meta.verifier_model));
+        footer.push_str(&stage_row("Synth", &meta.synth_model));
+        if show_usd {
+            footer.push_str(&format!(
+                "| **Total** | | {} | ${} |\n",
+                token_summary(meta),
+                fmt_usd(meta.usd_pooled_micro)
+            ));
+        } else {
+            footer.push_str(&format!("| **Total** | | {} |\n", token_summary(meta)));
+        }
+        footer.push('\n');
+        if show_usd {
+            let mut rungs: Vec<String> = Vec::new();
             if meta.usd_upstream_micro > 0 {
-                parts.push(format!("upstream ${}", fmt(meta.usd_upstream_micro)));
+                rungs.push(format!("upstream ${}", fmt_usd(meta.usd_upstream_micro)));
             }
             if meta.usd_computed_micro > 0 {
-                parts.push(format!("computed ${}", fmt(meta.usd_computed_micro)));
+                rungs.push(format!("computed ${}", fmt_usd(meta.usd_computed_micro)));
             }
             if meta.usd_estimated_micro > 0 {
-                parts.push(format!("estimated ${}", fmt(meta.usd_estimated_micro)));
+                rungs.push(format!("estimated ${}", fmt_usd(meta.usd_estimated_micro)));
             }
-            let provenance = if parts.is_empty() {
+            let rung_suffix = if rungs.is_empty() {
                 " (no judged spend)".to_string()
             } else {
-                format!(" ({})", parts.join(" · "))
+                format!(" ({})", rungs.join(" · "))
             };
-            footer.push_str(&format!(
-                " · **USD spend:** ${} of ${} at standard rates{}",
-                fmt(meta.usd_pooled_micro),
-                fmt(meta.usd_ceiling_micro),
-                provenance
-            ));
+            if meta.usd_ceiling_micro > 0 {
+                footer.push_str(&format!(
+                    "Judged USD at standard rates — ${} of ${}{}\n",
+                    fmt_usd(meta.usd_pooled_micro),
+                    fmt_usd(meta.usd_ceiling_micro),
+                    rung_suffix
+                ));
+            } else if !rungs.is_empty() {
+                footer.push_str(&format!(
+                    "Judged USD at standard rates — ${}{}\n",
+                    fmt_usd(meta.usd_pooled_micro),
+                    rung_suffix
+                ));
+            }
         }
-        if let Some(degraded) = &meta.degraded_reason {
-            footer.push_str(&format!(" · **Degraded:** {}", escape_table_cell(degraded)));
+        footer.push_str(&format!(
+            "Engine `{}` · {} tool calls",
+            escape_table_cell(&meta.engine_version),
+            grouped(u64::from(meta.tool_calls))
+        ));
+        if let Some(duration) = format_duration(meta) {
+            footer.push_str(&format!(" · ⏱ {duration}"));
         }
         footer.push('\n');
         footer
@@ -800,8 +959,8 @@ pub fn render_sticky_comment_v3(input: &RenderInputV3<'_>) -> String {
         remaining -= summary_len;
     }
 
-    const TABLE_HEADER: &str = "| Severity | Location | Issue | Category | Confidence |\n\
-        | --- | --- | --- | --- | --- |\n";
+    const TABLE_HEADER: &str = "| Severity | Location | Issue |\n\
+        | --- | --- | --- |\n";
     // Budget whole units (row + details), but render every
     // row first and every details block after the table: in
     // GFM an intervening HTML block terminates the table
@@ -811,26 +970,19 @@ pub fn render_sticky_comment_v3(input: &RenderInputV3<'_>) -> String {
     let link = input
         .repo_full_name
         .map(|repo| (repo, input.reviewed_head_sha));
-    // Thematic-break separator between details blocks.
-    const DETAILS_SEPARATOR: &str = "---\n\n";
     let mut units: Vec<(String, String)> = Vec::new();
-    // +1 charges the separator newline emitted between the
-    // table and the details blocks when any unit is admitted
-    // (spec M11 residual: exact-boundary renders must not
-    // overflow the 64KiB voice cap by one byte). Each unit
-    // after the first additionally charges its
-    // DETAILS_SEPARATOR, which is emitted before its block.
+    // +1 charges the blank newline emitted between the table
+    // and the details blocks when any unit is admitted (spec
+    // M11 residual: exact-boundary renders must not overflow
+    // the 64KiB voice cap by one byte). No thematic-break
+    // separators between details blocks (Mockup A): the
+    // bordered collapsed blocks separate themselves.
     let mut units_cost = TABLE_HEADER.len() + 1;
     let mut dropped = false;
     for finding in findings_in_severity_order_v3(review) {
         let row = render_finding_row_v3(finding, link);
         let details = render_finding_details_v3(finding, link);
-        let separator_cost = if units.is_empty() {
-            0
-        } else {
-            DETAILS_SEPARATOR.len()
-        };
-        let cost = row.len() + details.len() + separator_cost;
+        let cost = row.len() + details.len();
         if cost + units_cost > remaining {
             dropped = true;
             break;
@@ -844,10 +996,7 @@ pub fn render_sticky_comment_v3(input: &RenderInputV3<'_>) -> String {
             out.push_str(row);
         }
         out.push('\n');
-        for (index, (_, details)) in units.iter().enumerate() {
-            if index > 0 {
-                out.push_str(DETAILS_SEPARATOR);
-            }
+        for (_, details) in &units {
             out.push_str(details);
         }
     }
