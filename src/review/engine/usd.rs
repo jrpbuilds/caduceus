@@ -336,8 +336,8 @@ pub fn resolve_leg_weights(
             .unwrap_or(catalogue_read);
         let write = card
             .and_then(|r| {
-                r.cache_write_nano
-                    .and_then(|w| super::capture::leg_milli(w, r.input_nano))
+                let w = r.cache_write_nano.unwrap_or(r.input_nano);
+                super::capture::leg_milli(w, r.input_nano)
             })
             .unwrap_or(catalogue_write);
         (read.saturating_add(cushion).min(1000), write)

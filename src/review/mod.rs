@@ -1540,6 +1540,21 @@ pub fn validate_review_result_v3(result: &ReviewResultV3) -> CaduceusResult<()> 
         &result.meta.degraded_reason,
         MAX_DEGRADED_REASON_BYTES,
     )?;
+    // Slice B (#739): the leg-weight stage stamp is a closed
+    // set (empty on pre-Slice-B rows, else a
+    // LegWeightStage::stamp() value) — anything else is
+    // unbounded producer text on an untrusted envelope.
+    // Mirrored as literals to keep this validator free of
+    // engine imports; legweight pins tie the sets together.
+    match result.meta.leg_weight_stage.as_str() {
+        "" | "reporting" | "s1-k500" | "s2-k250" | "s3-price" => {}
+        stage => {
+            return Err(CaduceusError::Config(format!(
+                "review result v3: meta.leg_weight_stage must be empty or a known stage stamp (got {} bytes)",
+                stage.len()
+            )));
+        }
+    }
     // Blind runs (usage None) report no per-field counts
     // (barkley gen-1 S1, first direction, corrected against
     // the aggregation invariant: usage_calls_total may still
