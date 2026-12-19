@@ -396,15 +396,22 @@ pub fn build_summary(
     truncate_bytes(&out, MAX_REVIEW_SUMMARY_BYTES)
 }
 
+/// The degraded paragraph leading a summary: single source
+/// for the producer here and the v3 sticky strip that
+/// removes it beside the header alert, so the two stay in
+/// lockstep (pinned end-to-end in `degraded_notes_test`).
+pub(crate) fn degraded_paragraph(bare_note: &str) -> String {
+    format!("**Incomplete review:** {bare_note}\n\n")
+}
+
 /// Incomplete/provisional prefix lines shared by the template
 /// and accepted summaries (B2): provenance wording must not
 /// depend on which synthesis path produced the summary.
 fn summary_prefixes(degraded: Option<&str>, provisional: bool) -> String {
     let mut out = String::new();
     if let Some(note) = degraded {
-        out.push_str(&format!(
-            "**Incomplete review:** {}\n\n",
-            crate::review::sticky_comment::bare_degraded_note(note)
+        out.push_str(&degraded_paragraph(
+            crate::review::sticky_comment::bare_degraded_note(note),
         ));
     }
     if provisional {
