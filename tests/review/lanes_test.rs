@@ -8,6 +8,7 @@
 //! lane-focus prompt order. Every assert message is static
 //! text by repo rule.
 
+use caduceus::daemon::orchestration::{classify_error, FailureClass};
 use caduceus::infra::config::Config;
 use caduceus::infra::error::{CaduceusError, CaduceusResult};
 use caduceus::llm::client::ChatClient;
@@ -3126,6 +3127,53 @@ fn p17_lane_failure_records_caps_class_and_scrub() {
         512,
         "message truncated to 512 bytes"
     );
+}
+
+/// L4 S5 · wire/scheduler class agreement for lane-realistic
+/// variants: the tick routes a nothing-reviewed zero-Ok
+/// publish by translating the first lane record's wire class
+/// back to a scheduler FailureClass, so for every error a
+/// finder lane can carry (provider LlmApi/Http, ModelRefusal,
+/// decode Other — Cancelled never reaches the records) the
+/// round trip must equal classify_error. Non-lane variants
+/// (Config/Git/…) are pre-lane engine errors the tick Err
+/// arm classifies directly; their wire classes predate S5
+/// and stay pinned by the P17 trio table above.
+#[tokio::test]
+async fn lane_realistic_wire_class_agrees_with_scheduler_classify() {
+    let mut cases: Vec<CaduceusError> = [
+        0, 200, 301, 400, 401, 402, 403, 404, 408, 413, 418, 422, 429, 500, 503,
+    ]
+    .into_iter()
+    .map(|status| CaduceusError::LlmApi {
+        status,
+        message: "probe".to_string(),
+    })
+    .collect();
+    let transport = reqwest::Client::new()
+        .get("http://127.0.0.1:1/")
+        .send()
+        .await
+        .expect_err("loopback port refuses");
+    cases.push(CaduceusError::Http(transport));
+    cases.push(CaduceusError::ModelRefusal {
+        reason: "refused".to_string(),
+    });
+    cases.push(CaduceusError::Other("decode broke".to_string()));
+    for error in &cases {
+        let records = lane_failure_records(&[("core/security", error)], None);
+        assert_eq!(records.len(), 1, "one record per failure");
+        let via_wire = match records[0].class.as_str() {
+            "terminal" => FailureClass::Terminal,
+            "infrastructure" => FailureClass::Infrastructure,
+            _ => FailureClass::Worker,
+        };
+        assert_eq!(
+            via_wire,
+            classify_error(error),
+            "wire/scheduler class agreement"
+        );
+    }
 }
 
 /// O6 · Lane-merged boundary: the shipped caps (25 kept

@@ -437,6 +437,11 @@ fn lane_failure_class(error: &CaduceusError) -> &'static str {
         // ride infrastructure. The wire class must agree so
         // tick classification keyed on these records routes
         // and records identically (L4 S5 zero-Ok routing).
+        // Agreement is scoped to lane-realistic variants
+        // (LlmApi/Http/ModelRefusal/Other — the only errors a
+        // lane failure can carry); pre-lane variants keep
+        // their historical wire classes and are classified
+        // by the tick Err arm directly.
         CaduceusError::LlmApi { status, .. } => {
             if *status == 0
                 || *status == 200
