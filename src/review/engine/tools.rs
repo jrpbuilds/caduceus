@@ -42,6 +42,11 @@ pub const MAX_LIST_FILES: usize = 500;
 pub const MAX_FILE_DIFF_BYTES: usize = 256 * 1024;
 const MAX_SEARCH_PATTERN_BYTES: usize = 512;
 const MAX_HIT_TEXT_CHARS: usize = 300;
+/// Total byte bound for the shared blob cache (#748): on
+/// overflow the cache flushes whole (waste-only — correctness
+/// never depends on retention). Sized at 4x the largest blob
+/// the mirror serves (16 MiB).
+const MAX_BLOB_CACHE_BYTES: usize = 64 * 1024 * 1024;
 
 /// One tool call's result: plain text the loop labels and
 /// fence-escapes before returning it to the model, plus whether
@@ -91,8 +96,16 @@ impl ReadLinesError {
     }
 }
 
-/// Single-entry path -> blob-bytes cache shared across clones.
-type BlobCache = std::sync::Arc<std::sync::Mutex<Option<(String, std::sync::Arc<Vec<u8>>)>>>;
+/// Multi-entry path -> blob-bytes cache shared across clones,
+/// paired with its total cached bytes for the
+/// `MAX_BLOB_CACHE_BYTES` bound (alias keeps the field type
+/// under clippy's complexity threshold).
+type BlobCache = std::sync::Arc<
+    std::sync::Mutex<(
+        std::collections::HashMap<String, std::sync::Arc<Vec<u8>>>,
+        usize,
+    )>,
+>;
 
 /// Memoised `read_lines` slices by exact call inputs, shared
 /// across clones (alias keeps the field type under clippy's
@@ -123,8 +136,10 @@ pub struct RepoTools {
     /// Tree listing hit its byte cap (M9 residual): listings
     /// served by `list_files` are a prefix of the real tree.
     tree_listing_truncated: bool,
-    /// Single-entry blob-bytes cache for evidence resolution:
-    /// repeated spans on one path cost one subprocess pair.
+    /// Multi-entry blob-bytes cache (#748): every lane and
+    /// the verifier share this per-run instance, so repeated
+    /// spans/reads on one path — interleaved with others —
+    /// cost one subprocess pair per distinct path per run.
     blob_cache: BlobCache,
     /// Memoised Ok tool results by exact call inputs. The
     /// mirror is pinned to one `(merge_base, head_sha)` and
@@ -203,7 +218,10 @@ impl RepoTools {
             deleted_paths,
             tree_index,
             tree_listing_truncated,
-            blob_cache: std::sync::Arc::new(std::sync::Mutex::new(None)),
+            blob_cache: std::sync::Arc::new(std::sync::Mutex::new((
+                std::collections::HashMap::new(),
+                0,
+            ))),
             result_cache: std::sync::Arc::new(std::sync::Mutex::new(
                 std::collections::HashMap::new(),
             )),
@@ -323,22 +341,37 @@ impl RepoTools {
         }
     }
 
-    /// Blob bytes for `path` through the single-entry cache
-    /// (evidence resolution re-reads one file per span otherwise).
+    /// Blob bytes for `path` through the multi-entry cache:
+    /// interleaved spans/reads across paths (verifier evidence
+    /// windows, cross-lane reads) cost one subprocess pair per
+    /// distinct path per run instead of per call. Bounded by
+    /// `MAX_BLOB_CACHE_BYTES` (flush-all on overflow; a blob
+    /// larger than the bound serves uncached). Errors are
+    /// never cached. Callers validate/deny before this leg.
     async fn blob_bytes(&self, path: &str) -> CaduceusResult<std::sync::Arc<Vec<u8>>> {
         if let Ok(cache) = self.blob_cache.lock() {
-            if let Some((cached_path, bytes)) = cache.as_ref() {
-                if cached_path == path {
-                    return Ok(std::sync::Arc::clone(bytes));
-                }
+            if let Some(bytes) = cache.0.get(path) {
+                return Ok(std::sync::Arc::clone(bytes));
             }
         }
         let entry = self
             .lookup(path)
             .ok_or_else(|| CaduceusError::Other(format!("no such file at head: {path}")))?;
         let bytes = std::sync::Arc::new(self.mirror.read_blob(&self.runner, &entry.oid).await?);
-        if let Ok(mut cache) = self.blob_cache.lock() {
-            *cache = Some((path.to_string(), std::sync::Arc::clone(&bytes)));
+        if bytes.len() <= MAX_BLOB_CACHE_BYTES {
+            if let Ok(mut cache) = self.blob_cache.lock() {
+                if cache.1 + bytes.len() > MAX_BLOB_CACHE_BYTES {
+                    cache.0.clear();
+                    cache.1 = 0;
+                }
+                // Concurrent duplicate fetches of one path can
+                // over-count the total (last insert wins);
+                // the bound only flushes earlier — waste-only.
+                cache.1 += bytes.len();
+                cache
+                    .0
+                    .insert(path.to_string(), std::sync::Arc::clone(&bytes));
+            }
         }
         Ok(bytes)
     }
@@ -349,14 +382,15 @@ impl RepoTools {
     pub async fn read_file(&self, path: &str) -> CaduceusResult<ToolResult> {
         Self::validate_path(path)?;
         self.deny_renamed_secret(path)?;
-        let entry = self
-            .lookup(path)
-            .ok_or_else(|| CaduceusError::Other(format!("no such file at head: {path}")))?;
         let key = format!("read_file\0{path}");
         if let Some(cached) = self.cache_get(&key) {
             return Ok(cached);
         }
-        let bytes = self.mirror.read_blob(&self.runner, &entry.oid).await?;
+        // Through the shared blob cache (#748): a path already
+        // fetched for evidence or another lane's reads serves
+        // here without a fresh subprocess. Served bytes are
+        // identical either way (same pinned blob).
+        let bytes = self.blob_bytes(path).await?;
         let result = if bytes.contains(&0) {
             ToolResult {
                 text: format!("[binary file: {} bytes, content omitted]", bytes.len()),
