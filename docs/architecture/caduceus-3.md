@@ -1,6 +1,7 @@
 # Caduceus 3.0 — living architecture
 
-Status: **Draft** (Phase 0–2 sections Accepted; Phases 3–7 are outlines
+Status: **Draft** (Phase 0–3 sections Accepted — Phase 3 at its gate,
+Jake rulings 2026-12-19 Europe/London; Phases 4–7 are outlines
 until their gates). Trunk-based: phases 0–5 merge to `main`
 incrementally; `main` is 3.0-dev from Phase 0. No 2.4.0. Short cutover
 branch only for the breaking tail (Phase 2.5 flip + Phase 6 deletions).
@@ -37,7 +38,7 @@ superseded text quoted.
 | R04 | LLM env surface | Accepted | Env-only: `CADUCEUS_LLM_MODEL` required (no silent default), fixed `CADUCEUS_LLM_API_KEY`, optional `BASE_URL`, optional verifier override; no synth override v1; never YAML |
 | R05 | Reasoning knob | Accepted | No user effort env; per-stage profiles in code; operator budget ceiling only |
 | R06 | Config renames/fates | Accepted | `auto_review`→`review` (drop `enabled`), `worker_timeout`→`run_timeout`, `max_retries_per_issue`→`max_attempts_per_review`, `worker_instruction`→`review.instruction`, keep `publication_mode` |
-| R07 | Auth seam | Accepted | Seam-forward trait; v1 single App + single installation (multi-install discovery later) |
+| R07 | Auth seam | Accepted | Seam-forward trait; v1 single App with per-owner installation resolution (multi-installation capable; optional pinned `installation_id`) — **amended at Phase 3 gate (Jake, 2026-12-19 Europe/London)** to match shipped behaviour and K1 (two orgs, separate installations); central/hosted multi-install stays out (R49) |
 | R08 | State backend | Deferred (Phase 4) | Prefer SQLite-only writes + one-time JSON import; confirm live backend before change |
 | R09 | Additive state fields | Deferred (Phase 4) | Nullable `check_run_id` + reserved `review_id` via `#[serde(default)]` |
 | R10 | Mirror-backed tools | Accepted | Engine tools read mirror@head; no review worktree on engine path |
@@ -57,11 +58,11 @@ superseded text quoted.
 | R24 | Presentation | Accepted | Sticky table + Check Run canonical |
 | R25 | Check conclusions | Accepted | `failure` iff Fail, `success` iff Pass, `neutral` skipped/superseded; never `REQUEST_CHANGES` |
 | R26 | Check lifecycle | Deferred (Phase 4) | State×event table in Phase 4 section |
-| R27 | PAT posture | Accepted | Delete YAML `github_token` rung at cutover; env→`gh` deprecated; App-configured ⇒ App-exclusive hard-fail |
-| R28 | App key naming | Deferred (Phase 3) | PEM env wins else 0600 path; never inline |
-| R29 | 401 refresh | Deferred (Phase 3) | Refresh-retry-once (GET/PATCH; POST only on 401) |
-| R30 | JWT crate | Deferred (Phase 3) | Default `jsonwebtoken` 12 + `rust_crypto`; S5 settles |
-| R31 | Empty `watched_repos` | Needs Jake (Phase 3) | Proposed: all installation repos — surprise risk |
+| R27 | PAT posture | Accepted | Delete YAML `github_token` rung **in Phase 3** (step S3.2b; Jake, 2026-12-19 Europe/London — supersedes "at cutover" and Phase 6 ownership); env→`gh` deprecated with load-time warnings (S3.2a); App-configured ⇒ App-exclusive hard-fail |
+| R28 | App key naming | Accepted | Exactly one of PEM env var or key path (both/neither = load error; Jake, 2026-12-19 — supersedes "env wins" precedence); key path refused at load when wider than 0600 (S3.3); never inline; PEM never retained or logged |
+| R29 | 401 refresh | Accepted | Refresh-retry-once (Jake, 2026-12-19): GET/PATCH/DELETE (DELETE idempotent) retry once after token refresh (S3.1a); POST only on 401 (S3.1b); mint-endpoint failures take the failure-semantics mint row, not R29 retry; no conditional-GET replay against pre-refresh cache entries |
+| R30 | JWT crate | Accepted | `jsonwebtoken` 12 + `rust_crypto` ratified as shipped (Jake, 2026-12-19); RS256 only (iat backdate 60s, exp 540s); **S5 spike struck** — no spike gate remains |
+| R31 | Empty `watched_repos` | Accepted | Empty = all repositories enumerated via the App-credentialed installations listing (JWT-authenticated `/app/installations` pagination, budget-guarded — enumeration, distinct from per-owner resolution on the token-mint path); non-empty configured list wins — **ratified as shipped (Jake, 2026-12-19)** |
 | R32 | Lab commands | Accepted | Daemon config only v1; never PR-head |
 | R33 | Fork lab | Accepted default with note | Preflight recommends separate deny-by-default `lab_fork_policy`; breakdown default follows `allow_fork_prs` — decide at Phase 5.2 |
 | R34 | Lab network | Accepted | Two-phase only (drop single-phase shortcut) |
@@ -595,6 +596,17 @@ shipped enforcement and says so by this dating.
 | 2.4 Eval harness + calibration | Test-side only, after the capture seam: shared fake-LLM fixture + wiremock shape pins (CI); ignored `live_corpus` over XDG corpus with **matcher fixes** (excluded-match bucket never FP; FN by expected category; lane recall attributed to the W5 partition owner; `disputed-pending` source value; only `gate_decision=persist` rows scored), strict `prep.json` loader, normative metric formulas (blocking precision within-stratum; suppression per-table pinned). S6: no API export, no private-org access — enumeration is over caduceus local history plus synthetics only (private smoke test, Jake 16 Dec 2026), staging 0700 with recorded raw deletion at freeze, enumerated sanitiser composition (gitleaks + credential-pattern/PEM-body redactor + name-scrub + PII/host; allowlist audited, path allowlists for credential rules forbidden, survival = exact demo values), expanded canary gate blocks freeze; private-smoke seed (30–50 PR target; any shortfall vs 30 recorded), mechanical freeze (hash8+label_versions before any scored run), blind batch adjudication (Jake settles disputed security only; coordinator resolves spot-check; 15% uncertain freeze gate), changelog/`label_version`. Sweep over capture (never persisted rows), stamped `(verifier_model, rubric_version, band pair)` — stale across stamps; pre-registered band-pair grid, all pairs reported. Intervals: **PR-cluster bootstrap** (seed from corpus hash8) is the sign-off interval; finding-level Wilson (pinned formula) printed only labelled iid-assumed. Mirror: changed-files replay is **degraded-mode calibration** (labelled everywhere; `mirror-unavailable` counted in every denominator) with a **≥3-case prod-mirror confirmation subset** before sign-off. §1.9: Jake signs band/lane numbers (global v1 unless evidence justifies per-category) in an R20/R21 amendment, numbers labelled selected-on-corpus unless the confirmation subset covers them; constants+packs+tests move in the same PR | `live_corpus` run-ignored only, never CI; rescore reproduces tables with zero LLM calls; PR ordering (sign→flip default) stated in the amendment |
 | 2.5 Cutover | Flip `auto_review.engine` default `oci → in_process` on one short cutover branch (flip commit first: enum default + `None` arm + doctor advisory inversion incl. base_url-set egress naming + docs; explicit `oci` stays selectable until D7), then deletions D1–D7 each own commit, tree green between, `rg` callers=0 proof in the PR (patterns incl. env-prefix couplings): D1 OCI tail of `run_review_claim`; D2 bridge review mode (+`fixtures.rs` PR-env lists shrink, both set-equality pins); D3 contract PR arm + `WorkTarget::PullRequest` variant + supervisor flag (+`engine_probe`/`RuntimeFacts.review_worktree_root` die here); D4 `review_prompt.rs` (+audit re-export, posture-catalogue strings); D5 `resolve_review_sandbox*` (R45 superseded here — zero prod callers; **landed early pre-cutover as `fd48cac`** — see R53C); D6 integrity route + `ReviewSourceMutation` (+`audit.rs:158`, `error_classify_test.rs:48`); D7 worktree create path + `ReviewEngine::Oci` (+`lib.rs:93` re-export; GC sweep retained one release behind an enumerated proof allowlist). Phase 6 boundary stays (issue path, TrustedHost, Hermes, renames, v1 reading + v1 renderer/arm, mirror/quarantine, generic OCI machinery) | Flip record completed below; post-flip AGENTS gate green |
 
+D-list governance (R53C, Jake 2026-12-18 12:23 Europe/London —
+governs over issue #564's original G6 wording, refreshed
+2026-12-19): D5 landed early (`fd48cac`); D1/D3/D6 rescoped
+per R53C (generalised tail, PR-arm repurposing,
+mount-enforced RO for C); D7's harness-engine
+removal is a separate post-bake item, not this cutover's
+deletion; Option C (`oci_in_process`) lands opt-in on trunk
+ahead of the cutover branch; the flip remains first on the
+short cutover branch and its target (`in_process`) is
+unchanged. Phase 6 boundary stays.
+
 Token ceiling (wave-1 decision D6; with 2.2/2.3): `auto_review.token_ceiling:
 Option<u64>` in the raw layer, resolved to `u64` (absent = 6,000,000
 recommended-preset default per the limit-defaults design 2026-12-18,
@@ -673,10 +685,249 @@ destination, deletion date recorded — `skipped` valid.
 
 ---
 
-## Phase 3 — GitHub App identity (outline)
+## Phase 3 — GitHub App identity
 
-App config · installation provider (JWT/S5) · discovery + git credential
-pipe · bot hygiene · PAT deprecation. Keygen/install here (not Phase 0).
+Status: **Accepted** (Phase 3 gate — Jake rulings 2026-12-19
+Europe/London; elaborated from the former outline per L165).
+Formalise-now (Jake): implementation that landed ahead of this
+gate under incident pressure is ratified as the shipped
+baseline in Frozen facts; remaining work is cut into the
+smallest independently landable slices in Steps, each
+single-purpose with its own acceptance pins.
+
+Goal: the daemon fetches and publishes as the `caduceus-review`
+GitHub App (K1, L17–19), not as an operator PAT: App config,
+installation-scoped credential minting, discovery over the
+installation's repositories, per-repo git credentials, PAT
+deprecation completed in-phase, and bot hygiene at the
+publishing-identity switch. The switch is this phase's last
+steps: at the §2.5 engine flip the publishing identity is
+still PAT (flip record below); App identity takes over only
+in S3.4a/S3.4b, after the flip lands.
+
+### Non-goals (Phase 3)
+
+- Check Runs presentation (Phase 4). The Checks permission is
+  granted at install now (Permissions manifest).
+- Central/hosted multi-install operation, webhooks (R49, L82).
+  Per-owner resolution inside one daemon is in scope (R07 as
+  amended).
+- The §2.5 engine flip and D1–D7 deletions (Phase 2.5) —
+  sequenced before S3.4a–S3.4c, never by this phase.
+- A keygen/`setup` command: R47's interim (manual App
+  registration) stands through Phase 3.
+- Doctor App-state surfaces: out. Transport-level pins are
+  the evidence standard (gate below); a doctor pass alone is
+  never sufficient evidence for an identity slice.
+- Publishing-identity provenance in schema or captures:
+  recorded **nowhere** (gate ruling, below).
+- Any in-place incompatible edit of review schema v3 (schema
+  discipline, §518).
+
+### Frozen facts (verified at the merged head at this gate)
+
+Shipped-vs-Accepted window: the provider/config/discovery/
+transport-guard items below shipped ahead of this elaboration
+(#684/#685/#690/#693); Accepted text here ratifies them.
+Items marked *(pending slice)* are decided here, not yet code.
+
+- App config shipped (`src/infra/config/mod.rs`): `github_app`
+  block ⇒ App auth precedence; `app_id` required >0;
+  `private_key_path` XOR `private_key_env` — exactly one
+  (both/neither = load error; R28 as amended); optional
+  `installation_id` pin, absent ⇒ per-owner resolution
+  (`GET /repos/{owner}/{repo}/installation`, cached per
+  owner). Key never in YAML. *(0600 refusal: pending S3.3.)*
+- Installation provider shipped
+  (`src/github/client/app_provider.rs`): RS256 JWT via
+  `jsonwebtoken` 12 + `rust_crypto` (R30 ratified; S5 struck);
+  pinned parameters: RS256 only, `iat` backdate 60s, `exp`
+  540s (within the 10-minute platform cap), per-installation
+  token cache to exp−5min; `POST
+  /app/installations/{id}/access_tokens`; PEM converted to
+  `EncodingKey` at construction, never retained or logged;
+  minted tokens registered as secret values; resolution
+  ambiguity fails closed — no wrong-installation token is
+  ever sent, and under App auth the transport refuses the
+  unauthenticated send instead (#690), so the failure
+  surfaces rather than silently degrading.
+- Discovery shipped (`src/github/poll.rs`): non-empty
+  configured `watched_repos` wins; else all repositories
+  enumerated through the App-credentialed installations
+  listing (JWT-authenticated `/app/installations`
+  pagination with budget guard — enumeration, distinct
+  from the per-owner `GET /repos/{owner}/{repo}/installation`
+  resolution used on the token-mint path); else
+  `/user/repos` (PAT path). (R31 ratified; R07 amended.)
+- Git credential pipe shipped: App git username
+  `x-access-token`; per-repo credentials delivered via token
+  file, not inherited fds. Credential attach is hop-0-only
+  (Failure semantics).
+- R27 hard-fail shipped: provider resolution/construction
+  failure under a `github_app` block is a hard `Err` at
+  client construction (`auth_from_config(...)?`,
+  `client_core.rs`) — the daemon does not start rather than
+  tick unauthenticated; the git pipe fails closed on the
+  same condition (`54d4216`, `a6a7733`; #685). (Without an
+  App block, static-chain failure keeps the pre-App
+  warn-and-continue behaviour; doctor surfaces the cause.)
+  *(env→`gh` warnings: pending S3.2a; YAML rung deletion:
+  pending S3.2b.)*
+- Ψ rule (from #693): pagination/credential identity is
+  derived from the original request, never from response
+  `Link` URL shape; empty identity under App auth is refused
+  at transport, never silently anonymous. Residual
+  empty-identity hardening remains ticketed (#689).
+- Engine default is still `oci` at this gate: the §2.5 flip
+  has not landed and `oci_in_process` (R53C Option C) is not
+  yet in code. Step sequencing below assumes exactly that.
+
+### Failure semantics (adopted at this gate)
+
+| Failure class | Semantics |
+|---|---|
+| App config invalid at load | Load error; daemon does not start (shipped) |
+| Provider construction fails under `github_app` | **Hard `Err` at client construction — daemon does not start** (never credential-less ticking under App auth; shipped #685 via `auth_from_config(...)?`; git pipe fails closed on the same condition). Transport refusal (#690) covers empty identity at send time (Ψ rule) — a distinct layer |
+| Installation resolution ambiguous/failed for a repo | **Per-repo skip, fail-closed**: no header sent for that repo; tick continues for other repos (shipped fail-closed; tick disposition adopted here) |
+| Token exchange (mint) fails (incl. 401 at mint, 5xx) | **Warn-and-continue per repo, in budget**: never blocks other repos, never R29-retried at the mint endpoint itself |
+| 401 on an authenticated call | Refresh-retry-once: GET/PATCH/DELETE (S3.1a, DELETE idempotent), POST only on 401 (S3.1b); a second 401 surfaces as an error — no loop |
+| Empty identity reaches transport (Ψ class) | Refuse the unauthenticated send under App auth; never fall through to a legacy/anonymous path (shipped; #689 residual hardening) |
+| Origin gate rejects URL | Refuse (credential-scoping; shipped) |
+| Redirect hop ≥1 | **Hop-0-only attach (pinned)**: a same-origin 301 (repo rename) is followed without credentials and surfaces visibly (refusal/failure), never by leaking the token to a new hop target (S3.1a pins hop behaviour) |
+| Key file wider than 0600 | Refuse at load (pending S3.3) |
+
+Rule: under App auth, `None` identity never falls through at
+any call site — including future `Link`-followers and
+credential consumers. Each such site inherits the refusal
+and proves it with a transport-level pin (gate below).
+
+### Permissions manifest (adopted at this gate)
+
+Installation is an operator act (K1: public App 6214891,
+`@jrpbuilds`-owned; installable on `@jrpbuilds` and
+`Barkway-app` as separate installations). R43 (L76): the App
+must not request Issues-write. Required set:
+
+| Permission | Level | Needed by |
+|---|---|---|
+| Metadata | Read | Installation/repository enumeration |
+| Contents | Read | Clone/fetch of watched repos (git pipe) |
+| Pull requests | Read + write | Discovery; sticky publish/patch |
+| Issues | Read only — **never write** (R43) | Conversation reads |
+| Checks | Read + write | Granted at install now (Phase 4 presentation; avoids re-consent) |
+| Commit statuses | Read-only | Shipped `ci_status` reads it on every head — removal breaks the CI gate; retained (Jake, 2026-12-19, on Otto's flag) |
+| Members/organisation | None | — |
+
+An under-scoped install must surface through the Failure
+semantics table (refusal/warning at tick level) — never as
+silent anonymous operation (the #684/#685/#689 incident
+class).
+
+### Bot hygiene (adopted definition)
+
+The invariants governing comment authorship across the
+PAT→App publishing-identity switch (flip record: "bot posts
+new stickies; operator PAT stickies orphan visibly; daemon
+never deletes operator comments"):
+
+- **Adoption:** sticky adoption/PATCH targets only comments
+  authored by the current publishing identity. Under App
+  identity, operator PAT comments are never adopted, edited,
+  or deleted.
+- **Supersession:** the first bot sticky on a PR is a new
+  comment; PAT stickies remain visible as orphans — no
+  cleanup pass deletes them.
+- **Duplicates:** at most one adoptable sticky per PR per
+  identity (convergence of bot-authored duplicates is
+  S3.4c, conditional).
+- **Rerun trust:** bot-authored comments never count as
+  operator rerun triggers (S3.4b).
+- **Identity source:** the filter compares against the
+  authenticated App's own bot identity, derived from the
+  active App credentials — never from comment text. S3.4a
+  pins the derivation in its acceptance.
+- **No provenance field:** publishing identity is recorded
+  nowhere in schema or captures (gate ruling).
+
+### Steps
+
+Smallest independently landable slices, each single-purpose
+with its own acceptance pins. Sequencing: S3.1a, S3.2a and
+S3.3 are file-disjoint and parallel-safe, and may land
+pre-flip; S3.1b follows S3.1a; S3.2b follows S3.2a
+(warn-then-delete; same files, sequential); S3.4a–S3.4c land
+only after the §2.5 flip. Freeze rule: during the cutover
+branch window, no Phase 3 slice touches publish paths
+(`pr.rs`, sticky publish — i.e. S3.1b, S3.4a–S3.4c) without
+coordinator ruling.
+
+| Step | What | Acceptance |
+|---|---|---|
+| S3.1a 401 refresh core (GET/PATCH/DELETE) | On 401 from an App-authenticated GET/PATCH/DELETE: invalidate the cached installation token, re-mint, retry **once** (DELETE is idempotent — included in the matrix per Maya fixtures A18a/A18b). The retry never replays a conditional GET against a pre-refresh cache entry (entry invalidated on 401). Redirect hops receive no credentials (hop-0-only pin). Mechanism and interception are one slice — invalidate-without-retry churns, retry-without-invalidate loops on a stale token; neither half lands alone | Transport-level wiremock pins: 401→refresh→200 for GET, PATCH and DELETE; second 401 surfaces error (no loop); conditional-request replay pin; hop-1 carries no credential pin; PAT path unchanged |
+| S3.1b POST-on-401 | Extend retry-once to POST **only** when the failure was 401 (publish/create calls). Non-401 POST failures are never retried (no double-send exposure) | Pins: POST 401→refresh→retry succeeds exactly once; 5xx/timeout POST never retried; recorded requests show no duplicate create. Depends on S3.1a; freeze rule applies |
+| S3.2a env→`gh` deprecation warnings | Load-time warning when the `gh` rung resolves a token (surface = config load / token resolution; no doctor surface). Behaviour otherwise unchanged | Pins: `gh`-rung resolution warns; App-configured and env paths unaffected; existing App hard-fail pins stay green |
+| S3.2b YAML `github_token` rung deletion | Delete the YAML rung (config field + resolution chain) **in Phase 3** (gate ruling superseding R27's "at cutover" and Phase 6 ownership). A config still carrying the rung fails load with an error pointing at App config / env migration; operator docs updated in the same PR | Pins: YAML rung rejected at load with the migration message; env-PAT (no App block) still loads; App paths unaffected. After S3.2a; breaking config change, called out in the PR |
+| S3.3 Key-file mode refusal | Refuse a `private_key_path` file wider than 0600 at load (exactly-one key source already shipped). No reporting/doctor surface — the load refusal is the whole slice | Mode-matrix pins: 0600/0400 load; 0644/0660 refused; env-sourced key unaffected; PEM-never-logged pins stay green |
+| S3.4a Adoption filter + supersession (**post-flip**) | Author-filtered sticky adoption (current identity only) **with** the create-new fallback in the same publish path: filter and fallback must land together (filter alone → publish errors or duplicate stickies every tick; fallback alone → PAT comments still adopted). PAT stickies orphan visibly; operator comments never edited/deleted. Bot-identity derivation per Bot hygiene, pinned here | Transport-level pins: PAT-authored marker never PATCHed under App identity; first bot sticky is a new comment; exactly one adoptable bot sticky per PR; **cold-cache run + per-identity cache discriminant clean** (no 304-masked auth breakage). Only after the §2.5 flip lands |
+| S3.4b Rerun-trust exclusion (**post-flip**) | Bot-authored comments never count as operator rerun triggers | Pins: bot-authored trigger ignored; operator triggers unchanged. File-disjoint from S3.4a (parallel-safe with it); after the flip |
+| S3.4c Duplicate bot-sticky convergence (conditional, **post-flip**) | Converge duplicate **bot-authored** stickies to one adoptable sticky — only if duplicates are observed in post-switch bake. Operator comments are never touched (S3.4a invariant carries into this slice) | Conditional slice: omit if bake shows no duplicates. If taken: convergence pin + operator comments byte-untouched pin. Depends on S3.4a |
+
+### Acceptance gate
+
+Phase 3 completes when: (1) this gate's rulings are recorded
+(below); (2) S3.1a, S3.1b, S3.2a, S3.2b, S3.3, S3.4a and S3.4b
+are landed with their acceptance pins green (S3.4c only if
+triggered); (3) every identity-touching slice carries
+**transport-level** pins — production-shaped construction
+with recorded requests all authenticated; a doctor pass is
+explicitly insufficient evidence; (4) S3.4a additionally
+passes its cold-cache, per-identity-discriminant run;
+(5) the §2.5 flip record's supersession sentence is
+discharged by shipped S3.4a behaviour; (6) no
+publishing-identity field exists in schema or captures.
+Gate timing (formalise-now): S3.1a/S3.2a/S3.3 may complete
+pre-flip and S3.1b/S3.2b per their dependencies, but the
+gate closes only when the post-flip slices (S3.4a, S3.4b)
+land — the phase is not "done" at the flip.
+
+### Gate rulings (Jake, 2026-12-19 Europe/London)
+
+Recorded at the Phase 3 gate; decision-log rows R07/R27–R31
+amended in place to match. No open decision flags remain in
+this section.
+
+- Sequencing: formalise-now — S3.1a/S3.2a/S3.3 pre-flip
+  (file-disjoint), S3.4a–S3.4c after the §2.5 flip, freeze
+  rule as in Steps.
+- Discovery: shipped semantics ratified (R31 — App-credentialed
+  enumeration; per-owner resolution is the token-mint path);
+  R07 amended to match (single App, per-owner resolution).
+- PAT posture: YAML rung deletion lands **in Phase 3**
+  (S3.2b), not Phase 6; `gh` rung deprecated by load-time
+  warnings (S3.2a).
+- Bot hygiene: definition above adopted; adoption filter +
+  supersession land together (S3.4a), rerun trust separate
+  (S3.4b), duplicate convergence conditional (S3.4c).
+- JWT: shipped RS256/`jsonwebtoken` ratified; S5 spike
+  struck (R30 amended). 401 matrix adopted (S3.1a/S3.1b,
+  DELETE included as idempotent; R29 amended).
+- Key custody: exactly-one source stands (R28 amended);
+  wider-than-0600 key files refused at load (S3.3).
+- Permissions: manifest above adopted (incl. Commit
+  statuses read-only — shipped `ci_status` reads it on
+  every head; Otto's flag, Jake 2026-12-19); Checks granted
+  at install. No keygen command — R47 manual interim stands.
+- Failure semantics: table above adopted (resolution =
+  per-repo skip fail-closed; mint = warn-and-continue per
+  repo, in budget; hop-0-only credential attach pinned).
+- Evidence standard: transport-level pins mandatory;
+  doctor surfaces out of Phase 3.
+- Identity switch: cold-cache + per-identity discriminant
+  gate inside S3.4a; publishing identity recorded nowhere
+  in schema/captures.
+- Factual verifications outstanding: none blocking (capture
+  schema version deliberately unstated — no text in this
+  section depends on it).
 
 ---
 
