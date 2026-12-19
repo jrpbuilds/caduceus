@@ -590,7 +590,7 @@ async fn post_timeout_is_never_retried() {
         .respond_with(
             ResponseTemplate::new(201)
                 .set_body_json(serde_json::json!({"id": 99}))
-                .delay(Duration::from_secs(5)),
+                .set_delay(Duration::from_secs(5)),
         )
         .mount(&server)
         .await;
