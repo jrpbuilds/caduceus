@@ -1463,6 +1463,73 @@ async fn finder_cited_credential_line_is_redacted_in_snippet_and_fields() {
 }
 
 #[tokio::test]
+async fn finder_prompt_diff_redacts_credential_lines() {
+    // P1 egress (#775): a credential shape committed in a
+    // changed file's diff must be masked in the finder prompt
+    // itself (untrusted_block pattern pass), not only in
+    // daemon-minted snippets after the model cites the line.
+    let root = tempdir("slice-finder-prompt-canary");
+    let canary = "AKIAIOSFODNN7EXAMPLE";
+    let h = harness_multi(
+        &root,
+        &[(
+            "src/main.rs",
+            "fn main() {}\n",
+            &format!("fn main() {{\n    let k = \"{canary}\";\n}}\n"),
+        )],
+    )
+    .await;
+    let prep = prep_for(&h).await;
+    let body = doc(vec![cand(
+        "blocking",
+        "correctness",
+        88,
+        "hardcoded key",
+        "credential in diff",
+        Some("src/main.rs"),
+        Some(2),
+        None,
+    )]);
+    let client = laned_fake(
+        vec![json_response(&body)],
+        vec![],
+        vec![],
+        vec![verifier_confirmed()],
+    );
+    let (result, _capture) = run_engine(&client, &prep, &h.tools, &inputs(&h.cfg))
+        .await
+        .expect("engine run");
+    let review = result.review.expect("review");
+    // The static lane fires on the same canary line too; either
+    // way the run must produce findings for the prompt capture
+    // below to be meaningful.
+    assert!(
+        !review.findings.is_empty(),
+        "findings: {:?}",
+        review.findings
+    );
+
+    // Every captured request (all lanes): no user prompt may
+    // carry the canary raw; the masked marker must appear.
+    let requests = client.requests.lock().expect("lock");
+    assert!(!requests.is_empty(), "no captured requests");
+    let mut saw_marker = false;
+    for req in requests.iter() {
+        for m in &req.messages {
+            if m.role == caduceus::llm::types::Role::User {
+                let text = m.content.as_deref().unwrap_or_default();
+                assert!(
+                    !text.contains(canary),
+                    "canary leaked into a model prompt: {text}"
+                );
+                saw_marker |= text.contains("«redacted»");
+            }
+        }
+    }
+    assert!(saw_marker, "redaction marker missing from prompts");
+}
+
+#[tokio::test]
 async fn many_candidates_are_bounded_before_resolution() {
     // Security B3: 150 candidates must complete with the run
     // cap applied and over-cap drops counted; evidence only

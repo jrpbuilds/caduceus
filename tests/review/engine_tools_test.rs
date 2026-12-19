@@ -87,6 +87,14 @@ fn init_remote(root: &Path) -> (std::path::PathBuf, String, String) {
          -----BEGIN PRIVATE KEY-----MIISECRETLINE-----END PRIVATE KEY-----trailing\n",
     )
     .expect("write notes");
+    // Credential-shaped filename: the list_files path-masking
+    // canary (#775). Content stays innocent so content-keyed
+    // pins (search sweeps, read caps) are unaffected.
+    std::fs::write(
+        work.join("sk-1234567890abcdef.txt"),
+        "plain listing canary\n",
+    )
+    .expect("write token-named file");
     let bulk: String = (1..=101)
         .map(|i| {
             if i == 51 {
@@ -341,6 +349,29 @@ async fn list_files_filters_secrets_and_prefix() {
 }
 
 #[tokio::test]
+async fn list_files_redacts_credential_shaped_paths() {
+    let root = tempdir("tools-list-redact");
+    let (tools, _base, _head) = setup_tools(&root).await;
+
+    // The fixture tree carries a credential-shaped filename
+    // (sk-….txt): listing must mask the shape, mirroring the
+    // publication-side path redactor (#775).
+    let all = tools.list_files(None).expect("list all");
+    assert!(
+        !all.text.contains("sk-1234567890abcdef"),
+        "credential-shaped path leaked: {}",
+        all.text
+    );
+    assert!(
+        all.text.contains("«redacted»"),
+        "redaction marker missing: {}",
+        all.text
+    );
+    // Ordinary paths survive untouched.
+    assert!(all.text.contains("src/main.rs"), "text: {}", all.text);
+}
+
+#[tokio::test]
 async fn search_finds_hits_and_never_returns_secret_files() {
     let root = tempdir("tools-search");
     let (tools, _base, _head) = setup_tools(&root).await;
@@ -536,6 +567,57 @@ async fn search_redacts_single_line_pem_hits() {
     assert!(
         !hits.text.contains("trailing"),
         "pem trailing leaked in served hits"
+    );
+}
+
+#[tokio::test]
+async fn read_file_redacts_credential_patterns() {
+    let root = tempdir("tools-read-redact");
+    let (tools, _base, _head) = setup_tools(&root).await;
+
+    // notes.txt carries the same canary shapes the search pins
+    // sweep (sk-…, ghp_…, AKIA…, Bearer token, single-line PEM):
+    // read_file must mask them identically before serving (#775).
+    let served = tools.read_file("notes.txt").await.expect("read notes");
+    for secret in [
+        "sk-1234567890abcdef",
+        "ghp_1234567890abcdef",
+        "AKIA1234567890ABCDEF",
+        "abcdefgh12345678",
+        "MIISECRETLINE",
+        "trailing",
+    ] {
+        assert!(
+            !served.text.contains(secret),
+            "canary leaked via read_file: {secret}"
+        );
+    }
+    assert!(
+        served.text.contains("«redacted»"),
+        "redaction marker missing: {}",
+        served.text
+    );
+    // Ordinary prose and line numbering survive masking.
+    assert!(
+        served.text.contains("plain prose line stays visible"),
+        "prose missing: {}",
+        served.text
+    );
+    assert!(
+        served.text.contains("1| example config notes"),
+        "numbering missing: {}",
+        served.text
+    );
+
+    // The bulk window (101 lines, canary mid-file) is masked too.
+    let bulk = tools.read_file("bulk.txt").await.expect("read bulk");
+    assert!(
+        !bulk.text.contains("sk-1234567890abcdef"),
+        "canary leaked from bulk window"
+    );
+    assert!(
+        bulk.text.contains("«redacted»"),
+        "redaction marker missing in bulk window"
     );
 }
 

@@ -365,6 +365,18 @@ sole-writer log.
   suffix) never load a diff subprocess. Cancellation is checked
   between files; an in-flight git call is bounded by the
   per-call runner timeout (documented limitation).
+- **B1 amendment — all-pattern egress is universal (19 Dec
+  2026, #775).** The B1 extended credential-pattern set applies
+  at every model-facing serving site, not only snippet minting,
+  search, and file_diff: `read_file` output, finder-prompt
+  sections (`untrusted_block`, incl. prep diffs), and
+  `list_files` paths are pattern-redacted before egress. The
+  §7.4 Phase-1 scrub+exact-value composition remains as the
+  first layers only; because pattern redaction is
+  secret-independent it also covers OCI runs under C1
+  (redaction secret absent in-container, so the value layer
+  no-ops there). Canary-pinned per path in
+  tests/review/engine_tools_test.rs and engine_slice_test.rs.
 
 ### Budgets (product constants in code, R15/R16)
 

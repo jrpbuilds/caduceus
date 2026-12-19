@@ -123,10 +123,13 @@ Redaction parity delta (C1, omit-and-disclose): in-process,
 tool results are scrubbed of the configured LLM key before
 they reach the model. In OCI mode the secret deliberately
 never enters the container (a secret under egress defeats
-redaction everywhere), so tool-result redaction does not
-apply inside the worker; findings-side scrubbing still runs
-host-side at result intake/persist. Treat anything the
-finder reads in OCI mode as model-visible.
+redaction everywhere), so exact-value redaction does not
+apply inside the worker; the secret-independent
+credential-pattern layer does run in-container and masks
+credential-shaped values in both modes (#775). Findings-side
+scrubbing still runs host-side at result intake/persist.
+Treat anything the finder reads in OCI mode as model-visible
+unless it matches a known credential shape.
 
 Env vars are visible to same-uid processes via
 `/proc/<pid>/environ`; give the container its own user/profile

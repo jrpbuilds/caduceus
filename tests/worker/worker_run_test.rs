@@ -38,6 +38,10 @@ use fixtures::tempdir;
 const SHA_A: &str = "0123456789abcdef0123456789abcdef01234567";
 const SHA_B: &str = "fedcba9876543210fedcba9876543210fedcba98";
 const SECRET: &str = "sk-test-SECRET-DO-NOT-LEAK-12345";
+/// Unshaped exact value: no credential pattern matches it, so
+/// only the value layer can redact it — and only when it is
+/// the engine secret. Pins the residual C1 delta (#775).
+const PLAIN_SECRET: &str = "plain-host-value-canary-9876";
 const DIFF: &str = "--- a/code.txt\n+++ b/code.txt\n@@ -1,2 +1,3 @@\n line one\n+sk-test-SECRET-DO-NOT-LEAK-12345\n line three\n";
 
 fn budgets_wire() -> WorkerBudgetsWire {
@@ -401,7 +405,7 @@ fn init_v2_remote(root: &Path) -> (PathBuf, String, String) {
     let base = commit_all(&work, "base");
     std::fs::write(
         work.join("code.txt"),
-        format!("line one\n{SECRET}\nline three\n"),
+        format!("line one\n{SECRET}\n{PLAIN_SECRET}\nline three\n"),
     )
     .expect("write head");
     let head = commit_all(&work, "head");
@@ -500,12 +504,14 @@ fn tool_messages_contain_secret(calls: &[ChatRequest], secret: &str) -> bool {
     })
 }
 
-/// C1 omit-and-disclose parity pin (#710 ruling): with the
-/// host-shaped secret the tool result reaching the LLM is
-/// redacted; with the worker-shaped `secret: None` the same
-/// tool result passes through verbatim. The delta is the
-/// disclosed behaviour — this test fails if either side
-/// silently changes.
+/// C1 omit-and-disclose parity pin (#710 ruling, as amended
+/// by #775): the exact-value layer redacts the engine secret
+/// only when one is present (host-shaped), never worker-side
+/// (`secret: None`); the secret-independent pattern layer
+/// masks credential-shaped values in BOTH modes. The plain
+/// (unshaped) marker pins the residual delta: visible
+/// worker-side, redacted host-side when it is the secret.
+/// This test fails if any layer silently changes.
 #[tokio::test]
 async fn c1_secret_omit_parity_delta() {
     let root = tempdir("worker-run-c1");
@@ -516,9 +522,15 @@ async fn c1_secret_omit_parity_delta() {
         .rebuild(Instant::now() + Duration::from_secs(5))
         .expect("budgets");
 
-    for (label, secret, expect_secret) in [
-        ("host-shaped", Some(SECRET.to_string()), false),
-        ("worker-shaped", None, true),
+    for (label, secret, expect_shaped, expect_plain) in [
+        ("host-shaped-secret", Some(SECRET.to_string()), false, true),
+        (
+            "host-plain-secret",
+            Some(PLAIN_SECRET.to_string()),
+            false,
+            false,
+        ),
+        ("worker-shaped", None, false, true),
     ] {
         let client = ScriptedClient {
             calls: Arc::new(Mutex::new(Vec::new())),
@@ -546,8 +558,13 @@ async fn c1_secret_omit_parity_delta() {
         );
         assert_eq!(
             tool_messages_contain_secret(&calls, SECRET),
-            expect_secret,
-            "{label}: tool-result secret visibility regressed"
+            expect_shaped,
+            "{label}: shaped-secret visibility regressed"
+        );
+        assert_eq!(
+            tool_messages_contain_secret(&calls, PLAIN_SECRET),
+            expect_plain,
+            "{label}: plain-secret (C1 value-layer delta) visibility regressed"
         );
     }
 }
