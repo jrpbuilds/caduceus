@@ -2028,7 +2028,7 @@ struct ReviewCommentUserWire {
 }
 
 /// Test seam: the zero-Ok partial finish, mirroring
-/// [`finish_zero_ok_partial`] exactly.
+/// `finish_zero_ok_partial` exactly.
 pub async fn finish_zero_ok_partial_for_tests(
     cfg: Config,
     guard: &mut ReviewRunGuard,
