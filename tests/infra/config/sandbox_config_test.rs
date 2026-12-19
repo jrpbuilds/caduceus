@@ -811,6 +811,7 @@ fn base_url_errors_never_echo_credentials() {
         ("https://user:pass@api.example.ai/v1", "user:pass"),
         ("https://user:pass@api.example.ai:99999/v1", "user:pass"),
         ("https://api.example.ai/v1?token=supersecret", "supersecret"),
+        ("mysecret:pass@api.example.ai/v1", "mysecret"),
     ] {
         let err = load(&with_model_fields(&format!("  base_url: {value:?}\n")))
             .expect_err("credential/query-bearing base_url must be refused");

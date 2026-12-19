@@ -263,8 +263,11 @@ pub(crate) fn validate_gateway_base_url(raw: &str) -> Result<Url, String> {
                     .to_string(),
             );
         }
-        scheme => {
-            return Err(format!("scheme must be http or https, got {scheme:?}"));
+        _ => {
+            // No interpolation: a colon-prefixed credential-shaped
+            // input parses its prefix as the scheme, and reasons
+            // never echo raw input (gen=6 disposition).
+            return Err("scheme must be http or https".to_string());
         }
     }
     if base_url
