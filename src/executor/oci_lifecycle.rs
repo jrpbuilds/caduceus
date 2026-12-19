@@ -323,7 +323,18 @@ async fn run_lifecycle_core(
 
     let (outcome, exited) = match race {
         Race::Exit(code) => {
-            state.update_state(&input.run_id, &OciLifecycleState::Exited(code))?;
+            // CAD-161: a state-write failure must not skip both
+            // diagnostic capture and teardown below (the container
+            // would be left for reconciliation with no diagnosis).
+            // Best-effort: warn and fall through; the row stays
+            // Running for startup reconciliation to resolve.
+            if let Err(err) = state.update_state(&input.run_id, &OciLifecycleState::Exited(code)) {
+                tracing::warn!(
+                    run_id = %input.run_id,
+                    error = %err,
+                    "oci_runs Exited update failed; continuing to diagnostic capture and teardown (CAD-161)"
+                );
+            }
             (
                 SupervisorOutcome {
                     status: code,
@@ -370,13 +381,20 @@ async fn run_lifecycle_core(
             // container — the wait error plus the bounded engine-log
             // tail, with the retained log path for full detail.
             let run_dir = adapter.state_dir.join("oci-runs").join(&input.run_id);
-            let diagnostic_tail =
-                capture_engine_logs(adapter, &container_id, &run_dir, cfg.kill_timeout).await;
+            let diagnostic_tail = capture_engine_logs(
+                adapter,
+                &container_id,
+                &input.run_id,
+                &run_dir,
+                cfg.kill_timeout,
+            )
+            .await;
+            let tail_for_log = diagnostic_tail.as_deref().map(diagnostic_tail_for_log);
             tracing::warn!(
                 run_id = %input.run_id,
                 error = %err,
                 engine_log = %run_dir.join("engine.log").display(),
-                diagnostic_tail = diagnostic_tail.as_deref().unwrap_or(""),
+                diagnostic_tail = tail_for_log.as_deref().unwrap_or(""),
                 "OCI wait failed; retaining engine log for diagnosis (CAD-161)"
             );
             let removed =
@@ -396,8 +414,15 @@ async fn run_lifecycle_core(
     // assumes — stays bounded even if the engine `logs` call
     // hangs (#587).
     let run_dir = adapter.state_dir.join("oci-runs").join(&input.run_id);
-    let diagnostic_tail =
-        capture_engine_logs(adapter, &container_id, &run_dir, cfg.kill_timeout).await;
+    let diagnostic_tail = capture_engine_logs(
+        adapter,
+        &container_id,
+        &input.run_id,
+        &run_dir,
+        cfg.kill_timeout,
+    )
+    .await;
+    let tail_for_log = diagnostic_tail.as_deref().map(diagnostic_tail_for_log);
 
     // CAD-161: an abnormal container exit previously vanished — the
     // exit status was dropped here and the failure surfaced later
@@ -416,7 +441,7 @@ async fn run_lifecycle_core(
             cancelled = outcome.cancelled,
             disk_pressure = outcome.disk_pressure,
             engine_log = %run_dir.join("engine.log").display(),
-            diagnostic_tail = diagnostic_tail.as_deref().unwrap_or(""),
+            diagnostic_tail = tail_for_log.as_deref().unwrap_or(""),
             "OCI run ended abnormally; retaining engine log for diagnosis (CAD-161)"
         );
     }
@@ -428,10 +453,15 @@ async fn run_lifecycle_core(
 /// Drain `<engine> logs <container>` into the bounded per-run
 /// `engine.log` and return the bounded tail of what was drained
 /// (CAD-161) so an abnormal exit can name its cause in the log
-/// line. Returns `None` when nothing was drained.
+/// line. The tail is returned even when the disk capture
+/// truncates at the cap or the drain times out (partial tail):
+/// those are exactly the verbose-crash cases where the last
+/// bytes matter most, while `engine.log` keeps the first cap
+/// worth of output. Returns `None` only when nothing was drained.
 async fn capture_engine_logs(
     adapter: &OciAdapter,
     container_id: &str,
+    run_id: &str,
     run_dir: &std::path::Path,
     capture_timeout: Duration,
 ) -> Option<String> {
@@ -441,87 +471,124 @@ async fn capture_engine_logs(
     let mut writer = match BoundedTranscriptWriter::new(path.clone(), OCI_DIAGNOSTIC_MAX_BYTES) {
         Ok(writer) => writer,
         Err(err) => {
-            tracing::warn!(error = %err, "OCI diagnostic capture setup failed");
+            tracing::warn!(
+                run_id = run_id,
+                engine_log = %path.display(),
+                error = %err,
+                "OCI diagnostic capture setup failed"
+            );
             return None;
         }
     };
-    let drain = async {
-        let mut child = Command::new(&adapter.binary)
-            .args(["logs", container_id])
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .kill_on_drop(true)
-            .spawn()
-            .map_err(|err| CaduceusError::Other(format!("engine logs spawn: {err}")))?;
-        let mut stdout = child.stdout.take().expect("stdout is piped");
-        let mut stderr = child.stderr.take().expect("stderr is piped");
-        let mut out = vec![0_u8; 8 * 1024];
-        let mut err = vec![0_u8; 8 * 1024];
-        let mut tail: Vec<u8> = Vec::new();
-        let (mut stdout_open, mut stderr_open) = (true, true);
-        while stdout_open || stderr_open {
-            tokio::select! {
-                read = stdout.read(&mut out), if stdout_open => match read {
-                    Ok(0) | Err(_) => stdout_open = false,
-                    Ok(n) => {
-                        writer.write_bytes(&out[..n]);
-                        tail.extend_from_slice(&out[..n]);
-                        let excess = tail.len().saturating_sub(OCI_DIAGNOSTIC_TAIL_BYTES);
-                        if excess > 0 {
-                            tail.drain(..excess);
-                        }
-                    }
-                },
-                read = stderr.read(&mut err), if stderr_open => match read {
-                    Ok(0) | Err(_) => stderr_open = false,
-                    Ok(n) => {
-                        writer.write_bytes(&err[..n]);
-                        tail.extend_from_slice(&err[..n]);
-                        let excess = tail.len().saturating_sub(OCI_DIAGNOSTIC_TAIL_BYTES);
-                        if excess > 0 {
-                            tail.drain(..excess);
-                        }
-                    }
-                },
-            }
+    let mut child = match Command::new(&adapter.binary)
+        .args(["logs", container_id])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+    {
+        Ok(child) => child,
+        Err(err) => {
+            tracing::warn!(
+                run_id = run_id,
+                engine_log = %path.display(),
+                error = %err,
+                "OCI diagnostic capture spawn failed"
+            );
+            return None;
         }
+    };
+    let mut stdout = child.stdout.take().expect("stdout is piped");
+    let mut stderr = child.stderr.take().expect("stderr is piped");
+    let mut out = vec![0_u8; 8 * 1024];
+    let mut err_buf = vec![0_u8; 8 * 1024];
+    let mut tail: Vec<u8> = Vec::new();
+    let deadline = tokio::time::sleep(capture_timeout);
+    tokio::pin!(deadline);
+    let mut timed_out = false;
+    let (mut stdout_open, mut stderr_open) = (true, true);
+    while stdout_open || stderr_open {
+        tokio::select! {
+            biased;
+            _ = &mut deadline => {
+                timed_out = true;
+                break;
+            }
+            read = stdout.read(&mut out), if stdout_open => match read {
+                Ok(0) | Err(_) => stdout_open = false,
+                Ok(n) => {
+                    writer.write_bytes(&out[..n]);
+                    tail.extend_from_slice(&out[..n]);
+                    let excess = tail.len().saturating_sub(OCI_DIAGNOSTIC_TAIL_BYTES);
+                    if excess > 0 {
+                        tail.drain(..excess);
+                    }
+                }
+            },
+            read = stderr.read(&mut err_buf), if stderr_open => match read {
+                Ok(0) | Err(_) => stderr_open = false,
+                Ok(n) => {
+                    writer.write_bytes(&err_buf[..n]);
+                    tail.extend_from_slice(&err_buf[..n]);
+                    let excess = tail.len().saturating_sub(OCI_DIAGNOSTIC_TAIL_BYTES);
+                    if excess > 0 {
+                        tail.drain(..excess);
+                    }
+                }
+            },
+        }
+    }
+    if timed_out {
+        // Dropping `child` (`kill_on_drop`) stops the drain; bytes
+        // already flushed stay as the partial diagnostic log, and
+        // the in-memory tail still names what was read (CAD-161).
+        drop(child);
+        let _ = crate::worker::supervisor::truncate_transcript(&path, OCI_DIAGNOSTIC_MAX_BYTES);
+        let _ = writer.finalize();
+        tracing::warn!(
+            run_id = run_id,
+            engine_log = %path.display(),
+            timeout_secs = capture_timeout.as_secs(),
+            "OCI diagnostic capture timed out; keeping partial log"
+        );
+    } else {
         let _ = child.wait().await;
         let _ = crate::worker::supervisor::truncate_transcript(&path, OCI_DIAGNOSTIC_MAX_BYTES);
-        writer
-            .finalize()
-            .map(|()| String::from_utf8_lossy(&tail).trim().to_string())
-    };
-    match tokio::time::timeout(capture_timeout, drain).await {
-        Ok(Ok(tail)) => {
-            if tail.is_empty() {
-                None
-            } else {
-                Some(tail)
-            }
-        }
-        Ok(Err(err)) => {
-            if is_transcript_truncation(&err) {
+        match writer.finalize() {
+            Ok(()) => {}
+            Err(err) if is_transcript_truncation(&err) => {
                 tracing::info!(
+                    run_id = run_id,
+                    engine_log = %path.display(),
                     error = %err,
                     "OCI diagnostic capture truncated at cap; keeping bounded log"
                 );
-            } else {
-                tracing::warn!(error = %err, "OCI diagnostic capture failed");
             }
-            None
-        }
-        Err(_) => {
-            // Dropping the drain future drops the child
-            // (`kill_on_drop`); bytes already flushed stay as
-            // the partial diagnostic log.
-            let _ = crate::worker::supervisor::truncate_transcript(&path, OCI_DIAGNOSTIC_MAX_BYTES);
-            tracing::warn!(
-                timeout_secs = capture_timeout.as_secs(),
-                "OCI diagnostic capture timed out; keeping partial log"
-            );
-            None
+            Err(err) => {
+                tracing::warn!(
+                    run_id = run_id,
+                    engine_log = %path.display(),
+                    error = %err,
+                    "OCI diagnostic capture finalize failed; keeping drained tail"
+                );
+            }
         }
     }
+    let tail_text = String::from_utf8_lossy(&tail).trim().to_string();
+    if tail_text.is_empty() {
+        None
+    } else {
+        Some(tail_text)
+    }
+}
+
+/// Scrub a diagnostic tail before it crosses from the 0o600
+/// per-run `engine.log` into wider-retention daemon logs
+/// (CAD-161): the same boundary provider error excerpts pass
+/// (`scrub` + registered secret values). The on-disk capture is
+/// unchanged.
+fn diagnostic_tail_for_log(tail: &str) -> String {
+    crate::infra::error::redact_registered_values(&crate::infra::error::scrub(tail))
 }
 
 fn spawn_heartbeat(
