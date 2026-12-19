@@ -296,6 +296,9 @@ fn bucket_label(wall: u64) -> &'static str {
     }
 }
 
+type CandRow = (String, String, bool, u64);
+type CandHeadRow = (HistRow, String, String, bool, u64);
+
 fn select_pairs(
     captures: &[Value],
     history: &BTreeMap<String, HistRow>,
@@ -306,7 +309,7 @@ fn select_pairs(
 ) -> SelectionReport {
     let mut excluded: Vec<Exclusion> = Vec::new();
     // Admissible candidates keyed by (pr, head) for dedupe.
-    let mut by_head: BTreeMap<(u64, String), Vec<(String, String, bool, u64)>> = BTreeMap::new();
+    let mut by_head: BTreeMap<(u64, String), Vec<CandRow>> = BTreeMap::new();
     for cap in captures {
         let run_id = cap
             .get("run_id")
@@ -362,7 +365,7 @@ fn select_pairs(
     }
     // Dedupe: latest finished_at <= completed_at per head
     // (GT1 capture-group rule); all-after rows exclude.
-    let mut candidates: Vec<(HistRow, String, String, bool, u64)> = Vec::new();
+    let mut candidates: Vec<CandHeadRow> = Vec::new();
     for ((_, head), mut rows) in by_head {
         // rows: (finished, run_id, degraded, wall); completed_at
         // and HistRow come from history by claim — rows were
@@ -412,7 +415,7 @@ fn select_pairs(
         }
     }
     // Stratified fill: floor pass (<=6/bucket), then round-robin.
-    let mut by_bucket: BTreeMap<String, Vec<(HistRow, String, String, bool, u64)>> =
+    let mut by_bucket: BTreeMap<String, Vec<CandHeadRow>> =
         BTreeMap::new();
     for cand in available {
         by_bucket
@@ -844,11 +847,11 @@ fn aggregates(pairs: &[PairMetrics], seed: u64) -> Aggregates {
     let saving = |get: &dyn Fn(&ArmMetrics) -> f64| -> Option<f64> {
         let ma: Vec<f64> = complete
             .iter()
-            .filter_map(|p| p.a.as_ref().map(|a| get(a)))
+            .filter_map(|p| p.a.as_ref().map(get))
             .collect();
         let mb: Vec<f64> = complete
             .iter()
-            .filter_map(|p| p.b.as_ref().map(|a| get(a)))
+            .filter_map(|p| p.b.as_ref().map(get))
             .collect();
         match (median(&ma), median(&mb)) {
             (Some(a), Some(b)) if a > 0.0 => Some((a - b) / a * 100.0),
@@ -1468,6 +1471,39 @@ fn executor_pair_integrity_and_states() {
     let pm = pair_metrics(&pair, &run, &card);
     assert!(pm.a.is_some());
     assert!(pm.b.is_none(), "error arm recorded, not dropped");
+    match &run.b {
+        ArmOutcome::Error { message } => assert_eq!(message, "boom"),
+        other => panic!("error arm retained, got {other:?}"),
+    }
+    assert_eq!(run.pair_id, "pair-x");
+    assert_eq!(run.prep_hash, "hash-x");
+    let am = pm.a.expect("arm A metrics");
+    assert_eq!(am.blind_responses, 0);
+    assert_eq!(am.h_coverage, (1, 1));
+    assert_eq!(am.rounds, 60);
+    assert_eq!(am.tool_calls, 105);
+
+    // Degraded arm: capture retained and flagged, not dropped.
+    let mut pair_y = pair.clone();
+    pair_y.pair_id = "pair-y".to_string();
+    let mut outcomes2 = BTreeMap::new();
+    outcomes2.insert(
+        ("pair-y".to_string(), "A".to_string()),
+        ArmOutcome::Complete(capture(&spec)),
+    );
+    outcomes2.insert(
+        ("pair-y".to_string(), "B".to_string()),
+        ArmOutcome::Degraded {
+            reason: "fixture-degraded".to_string(),
+            capture: capture(&spec),
+        },
+    );
+    let exec2 = FakeReplayExecutor::new(outcomes2);
+    let run2 = run_pair(&exec2, &pair_y);
+    assert!(run2.b.is_degraded());
+    assert!(run2.b.capture().is_some());
+    let pm2 = pair_metrics(&pair_y, &run2, &card);
+    assert!(pm2.b.expect("degraded arm metrics").degraded);
 }
 
 #[test]
@@ -1631,15 +1667,29 @@ fn stage_exit_rules() {
     let (pass, unmet) = stage_exit("S1", &report, 0, false);
     assert!(pass && unmet.is_empty(), "{unmet:?}");
 
-    // S2->S3 blocked by golds, then by price card.
-    let (pass, unmet) = stage_exit("S2", &report, 24, true);
+    // S2->S3 blocked by golds, then by price card. Report is
+    // evaluated under the S2 spec (60% counted clears the
+    // S2 63%-claim bar at 80% = 50.4%).
+    let mut agg_s2 = agg_base();
+    agg_s2.counted_saving_pct = Some(60.0);
+    let report_s2 = evaluate_tier_r(&agg_s2, &StageSpec::s2(), true, None);
+    assert!(report_s2.tier_r_pass);
+    let (pass, unmet) = stage_exit("S2", &report_s2, 24, true);
     assert!(!pass);
     assert!(unmet.iter().any(|u| u.contains("N=24")), "{unmet:?}");
-    let (pass, unmet) = stage_exit("S2", &report, 25, false);
+    let (pass, unmet) = stage_exit("S2", &report_s2, 25, false);
     assert!(!pass);
     assert!(unmet.iter().any(|u| u.contains("price card")), "{unmet:?}");
-    let (pass, unmet) = stage_exit("S2", &report, 25, true);
+    let (pass, unmet) = stage_exit("S2", &report_s2, 25, true);
     assert!(pass && unmet.is_empty(), "{unmet:?}");
+
+    // S3 is terminal: cushion zero, no stage exit beyond it.
+    let s3 = StageSpec::s3();
+    assert_eq!(s3.cushion_milli, 0);
+    let report_s3 = evaluate_tier_r(&agg_base(), &s3, true, None);
+    let (pass, unmet) = stage_exit("S3", &report_s3, 99, true);
+    assert!(!pass);
+    assert!(unmet.iter().any(|u| u.contains("unknown stage")), "{unmet:?}");
 }
 
 #[test]
@@ -1781,12 +1831,23 @@ fn end_to_end_fixture_scenario() {
     let card = PriceCard::catalogue();
     let mut metrics = Vec::new();
     for pair in &report.pairs {
-        let run = run_pair(&exec, &pair);
+        let run = run_pair(&exec, pair);
         metrics.push(pair_metrics(pair, &run, &card));
     }
+    assert!(metrics.iter().all(|m| m.both == 4));
+    assert!(metrics
+        .iter()
+        .zip(&report.pairs)
+        .all(|(m, p)| m.bucket == p.bucket));
     let agg = aggregates(&metrics, 42);
+    assert_eq!(agg.pairs_total, 30);
     assert_eq!(agg.pairs_complete, 30);
     assert_eq!(agg.verifier_rows_b, 120);
+    assert!(
+        agg.billed_delta_ci.0 > 0.0,
+        "B billed lower (a-b delta CI): {:?}",
+        agg.billed_delta_ci
+    );
     assert_eq!(agg.lost_blocking, 0);
     assert!(
         (agg.counted_saving_pct.expect("saving") - 40.0).abs() < 0.01,
