@@ -88,7 +88,22 @@ fn each_removed_key_yields_one_removed_finding() {
 fn executor_mode_trusted_host_gets_special_message() {
     let findings = scan_yaml("executor_mode: trusted_host\n");
     assert_eq!(findings.len(), 1);
-    assert!(findings[0].message.contains("trusted_host"), "{findings:?}");
+    assert_eq!(
+        findings[0].message,
+        "removed in 3.0 — trusted_host is removed in the 3.0 target state; it is still the default today and sandbox: has no effect under it today (configure sandbox: with executor_mode: oci)"
+    );
+    // The sandbox: inertness under trusted_host is stated also when a
+    // sandbox: block is present (#789).
+    let findings = scan_yaml(
+        "executor_mode: trusted_host\nsandbox:\n  image: registry.example.com/worker@sha256:0000000000000000000000000000000000000000000000000000000000000000\n",
+    );
+    assert_eq!(findings.len(), 1);
+    assert!(
+        findings[0]
+            .message
+            .contains("sandbox: has no effect under it today"),
+        "{findings:?}"
+    );
     let findings = scan_yaml("executor_mode: oci\n");
     assert_eq!(
         findings[0].message,
