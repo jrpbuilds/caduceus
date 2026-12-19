@@ -891,3 +891,49 @@ async fn dash_leading_paths_are_rejected() {
     assert!(tools.read_file("-").await.is_err());
     assert!(tools.read_file("src/-main.rs").await.is_err());
 }
+
+/// Memoisation pin: repeated reads over the pinned mirror
+/// serve byte-identical results (the memo changes no served
+/// byte — it only skips the git subprocess).
+#[tokio::test]
+async fn repeated_reads_serve_byte_identical_results() {
+    let root = tempdir("tools-memo");
+    let (tools, _base, _head) = setup_tools(&root).await;
+
+    let first = tools.read_file("src/main.rs").await.expect("read 1");
+    let second = tools.read_file("src/main.rs").await.expect("read 2");
+    assert_eq!(first, second);
+
+    let first = tools.list_files(None).await.expect("list 1");
+    let second = tools.list_files(None).await.expect("list 2");
+    assert_eq!(first, second);
+    let first = tools.list_files(Some("src")).await.expect("list src 1");
+    let second = tools.list_files(Some("src/")).await.expect("list src 2");
+    assert_eq!(first, second, "slash-normalised prefixes share the memo entry");
+
+    let first = tools.search("world").await.expect("search 1");
+    let second = tools.search("world").await.expect("search 2");
+    assert_eq!(first, second);
+
+    let first = tools.file_diff("src/main.rs").await.expect("diff 1");
+    let second = tools.file_diff("src/main.rs").await.expect("diff 2");
+    assert_eq!(first, second);
+
+    let first = tools
+        .read_lines("src/main.rs", 1, 2)
+        .await
+        .expect("lines 1");
+    let second = tools
+        .read_lines("src/main.rs", 1, 2)
+        .await
+        .expect("lines 2");
+    assert_eq!(first, second);
+}
+
+/// Stable-prefix pin: tool schemas are constructed literals,
+/// identical on every construction (the request prefix never
+/// drifts between rounds).
+#[test]
+fn tool_defs_are_identical_across_constructions() {
+    assert_eq!(RepoTools::tool_defs(), RepoTools::tool_defs());
+}
