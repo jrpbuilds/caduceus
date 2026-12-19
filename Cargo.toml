@@ -163,6 +163,10 @@ name = "sticky_table_v2_test"
 path = "tests/review/sticky_table_v2_test.rs"
 
 [[test]]
+name = "sticky_verdict_first_test"
+path = "tests/review/sticky_verdict_first_test.rs"
+
+[[test]]
 name = "sticky_hybrid_test"
 path = "tests/review/sticky_hybrid_test.rs"
 

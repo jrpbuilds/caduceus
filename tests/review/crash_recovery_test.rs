@@ -221,6 +221,10 @@ async fn restart_mid_publish_emits_no_duplicate_comment_and_reaches_published() 
     let migrated =
         parse_review_result_any(&result_json(Some(sample_review()))).expect("sample migrates");
     let migrated_review = migrated.review.expect("sample review present");
+    // Mirror the finalizer's render inputs exactly (it passes the
+    // repo slug, which links the meta-line SHA since Mockup A):
+    // the adoption byte-compare depends on identical renders.
+    let repo_full = format!("{OWNER}/{REPO}");
     let rendered = render_sticky_comment_v3(&RenderInputV3 {
         review: &migrated_review,
         meta: Some(&migrated.meta),
@@ -228,7 +232,8 @@ async fn restart_mid_publish_emits_no_duplicate_comment_and_reaches_published() 
         current_head_sha: None,
         review_generation: 1,
         publication_mode: PublicationMode::Update,
-        repo_full_name: None,
+        repo_full_name: Some(&repo_full),
+        show_spend: false,
     });
     assert!(
         rendered.contains(&marker_for_generation(1)),

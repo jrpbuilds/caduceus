@@ -29,6 +29,7 @@ use fixtures::tempdir;
 
 fn ar_gated(enabled: bool) -> AutoReviewConfig {
     AutoReviewConfig {
+        show_spend: false,
         enabled,
         draft_pull_requests: false,
         rerun_command: "/caduceus review".to_string(),
@@ -367,6 +368,7 @@ async fn require_ci_pass_false_skips_commits_api() {
     let h = GateHarness::start("ci-off").await;
     let mut cfg = h.cfg.clone();
     cfg.auto_review = Some(AutoReviewConfig {
+        show_spend: false,
         enabled: true,
         draft_pull_requests: false,
         rerun_command: "/caduceus review".to_string(),
@@ -437,6 +439,7 @@ async fn allowed_fork_failed_ci_skips_before_quarantine() {
     let h = GateHarness::start("ci-fork-fail").await;
     let mut cfg = h.cfg.clone();
     cfg.auto_review = Some(AutoReviewConfig {
+        show_spend: false,
         enabled: true,
         draft_pull_requests: false,
         rerun_command: "/caduceus review".to_string(),

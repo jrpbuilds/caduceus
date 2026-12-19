@@ -1,0 +1,592 @@
+//! Mockup A (verdict-first, #723) pins for the canonical v3
+//! sticky renderer: emoji verdict heading with counts, muted
+//! meta line, degraded alert placement, three-column findings
+//! table with category/confidence in the details summaries, no
+//! thematic-break separators, and the Spend & tokens footer.
+//! The retained v1 renderer must keep its legacy shape.
+
+use caduceus::config::PublicationMode;
+use caduceus::review::sticky_comment::{
+    marker_for_generation, render_sticky_comment, render_sticky_comment_v3, RenderInput,
+    RenderInputV3, STICKY_COMMENT_MAX_BYTES,
+};
+use caduceus::review::{
+    Category, Evidence, Finding, FindingV3, LaneFailureRecord, Review, ReviewV3, RunMetaV3,
+    Severity, TokenUsage, Verdict,
+};
+
+const SHA: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+
+fn meta() -> RunMetaV3 {
+    RunMetaV3 {
+        engine_version: "caduceus-engine-1".to_string(),
+        finder_model: Some("test-model".to_string()),
+        verifier_model: None,
+        synth_model: None,
+        usage: Some(TokenUsage {
+            prompt_tokens: Some(100),
+            completion_tokens: Some(50),
+            total_tokens: Some(150),
+            input_uncached: None,
+            cache_read: None,
+            cache_write: None,
+            output_visible: None,
+            reasoning: None,
+            reported_charged_micro_usd: None,
+            upstream_micro_usd: None,
+            is_byok: None,
+            legs_complete: false,
+        }),
+        tool_calls: 3,
+        started_at: None,
+        finished_at: None,
+        migrated_from_schema_version: None,
+        rubric_version: None,
+        gate_ran: false,
+        lane_failures: Vec::new(),
+        degraded_reason: None,
+        usage_calls_total: 0,
+        usage_prompt_n: 0,
+        usage_completion_n: 0,
+        usage_total_n: 0,
+        usd_ceiling_micro: 0,
+        usd_pooled_micro: 0,
+        usd_upstream_micro: 0,
+        usd_computed_micro: 0,
+        usd_estimated_micro: 0,
+    }
+}
+
+fn gated_meta() -> RunMetaV3 {
+    let mut m = meta();
+    m.gate_ran = true;
+    m
+}
+
+fn finding(title: &str, severity: Severity) -> FindingV3 {
+    FindingV3 {
+        id: "f_0123456789abcdef0123456789abcdef".to_string(),
+        severity,
+        category: Category::Security,
+        confidence: 90,
+        title: title.to_string(),
+        body: "body text".to_string(),
+        path: Some("src/main.rs".to_string()),
+        line: Some(12),
+        line_end: Some(12),
+        symbol: None,
+        evidence: vec![Evidence {
+            path: "src/main.rs".to_string(),
+            line_start: 12,
+            line_end: 12,
+            snippet: "let x = 1;".to_string(),
+        }],
+        repro: None,
+        remediation: Some("use env".to_string()),
+        source_finder: "core".to_string(),
+        verifier: None,
+        legacy: false,
+        finder_confidence: Some(90),
+        proposed_severity: None,
+        gate: None,
+    }
+}
+
+fn fail_review(findings: Vec<FindingV3>) -> ReviewV3 {
+    ReviewV3 {
+        verdict: Verdict::Fail,
+        summary: "one blocking issue".to_string(),
+        findings,
+    }
+}
+
+fn pass_review(findings: Vec<FindingV3>) -> ReviewV3 {
+    ReviewV3 {
+        verdict: Verdict::Pass,
+        summary: "gated findings confirmed".to_string(),
+        findings,
+    }
+}
+
+fn input<'a>(review: &'a ReviewV3, meta: Option<&'a RunMetaV3>) -> RenderInputV3<'a> {
+    RenderInputV3 {
+        review,
+        meta,
+        reviewed_head_sha: SHA,
+        current_head_sha: None,
+        review_generation: 1,
+        publication_mode: PublicationMode::Update,
+        repo_full_name: None,
+        show_spend: true,
+    }
+}
+
+#[test]
+fn verdict_line_pass_carries_counts() {
+    let review = pass_review(vec![
+        finding("w1", Severity::Warning),
+        finding("w2", Severity::Warning),
+        finding("w3", Severity::Warning),
+        finding("s1", Severity::Suggestion),
+    ]);
+    let m = gated_meta();
+    let a = render_sticky_comment_v3(&input(&review, Some(&m)));
+    assert!(
+        a.contains("## ✅ Auto review: PASS — **3 warnings, 1 suggestion**"),
+        "verdict line:\n{a}"
+    );
+}
+
+#[test]
+fn verdict_line_fail_blocking_singular_and_provisional() {
+    let review = fail_review(vec![finding("hardcoded secret", Severity::Blocking)]);
+    let m = meta(); // gate_ran=false → provisional
+    let a = render_sticky_comment_v3(&input(&review, Some(&m)));
+    assert!(
+        a.contains("## ❌ Auto review: FAIL — **1 blocking** · provisional: no verifier yet"),
+        "verdict line:\n{a}"
+    );
+
+    // Singular warning/suggestion counts stay singular.
+    let review_all = fail_review(vec![
+        finding("b", Severity::Blocking),
+        finding("w", Severity::Warning),
+        finding("s", Severity::Suggestion),
+    ]);
+    let m = gated_meta();
+    let a = render_sticky_comment_v3(&input(&review_all, Some(&m)));
+    assert!(
+        a.contains("## ❌ Auto review: FAIL — **1 blocking, 1 warning, 1 suggestion**"),
+        "singular counts:\n{a}"
+    );
+}
+
+#[test]
+fn verdict_line_clean_pass_has_no_counts_suffix() {
+    let review = pass_review(vec![]);
+    let m = gated_meta();
+    let a = render_sticky_comment_v3(&input(&review, Some(&m)));
+    let heading = a
+        .lines()
+        .find(|line| line.starts_with("## "))
+        .expect("verdict heading present");
+    assert_eq!(heading, "## ✅ Auto review: PASS");
+}
+
+#[test]
+fn meta_line_links_short_sha_with_repo() {
+    let review = pass_review(vec![finding("w", Severity::Warning)]);
+    let m = gated_meta();
+    let mut inp = input(&review, Some(&m));
+    inp.repo_full_name = Some("jrpbuilds/caduceus");
+    let a = render_sticky_comment_v3(&inp);
+    assert!(
+        a.contains(&format!(
+            "Reviewed [`aaaaaaaaaaaa`](https://github.com/jrpbuilds/caduceus/commit/{SHA})"
+        )),
+        "linked short SHA meta line:\n{a}"
+    );
+}
+
+#[test]
+fn meta_line_plain_short_sha_without_repo() {
+    let review = pass_review(vec![finding("w", Severity::Warning)]);
+    let m = gated_meta();
+    let a = render_sticky_comment_v3(&input(&review, Some(&m)));
+    assert!(a.contains("Reviewed `aaaaaaaaaaaa`"), "meta line:\n{a}");
+    assert!(
+        !a.contains("Reviewed SHA:"),
+        "40-char SHA wall retired:\n{a}"
+    );
+}
+
+#[test]
+fn meta_line_names_stopped_lanes_only_when_present() {
+    let review = pass_review(vec![finding("w", Severity::Warning)]);
+    let mut m = gated_meta();
+    m.lane_failures = vec![LaneFailureRecord {
+        lane: "core".to_string(),
+        class: "terminal".to_string(),
+        message: "boom".to_string(),
+    }];
+    let a = render_sticky_comment_v3(&input(&review, Some(&m)));
+    assert!(
+        a.contains("1 lane stopped: core (terminal)"),
+        "singular lane stop:\n{a}"
+    );
+
+    let mut m = gated_meta();
+    m.lane_failures = vec![
+        LaneFailureRecord {
+            lane: "core".to_string(),
+            class: "terminal".to_string(),
+            message: "boom".to_string(),
+        },
+        LaneFailureRecord {
+            lane: "docs".to_string(),
+            class: "infrastructure".to_string(),
+            message: "down".to_string(),
+        },
+    ];
+    let a = render_sticky_comment_v3(&input(&review, Some(&m)));
+    assert!(
+        a.contains("2 lanes stopped: core (terminal), docs (infrastructure)"),
+        "plural lane stops:\n{a}"
+    );
+
+    // Routine all-clean run: the meta line stays silent.
+    let m = gated_meta();
+    let a = render_sticky_comment_v3(&input(&review, Some(&m)));
+    assert!(!a.contains("lane stopped"), "clean lanes:\n{a}");
+}
+
+#[test]
+fn degraded_alert_sits_under_header_not_in_footer() {
+    let review = fail_review(vec![finding("hardcoded secret", Severity::Blocking)]);
+    let mut m = gated_meta();
+    m.degraded_reason = Some("loop exhausted".to_string());
+    let a = render_sticky_comment_v3(&input(&review, Some(&m)));
+    assert!(
+        a.contains("> [!WARNING]\n> **Incomplete review:** loop exhausted"),
+        "degraded alert:\n{a}"
+    );
+    let alert = a.find("> [!WARNING]").expect("alert present");
+    let summary = a.find("one blocking issue").expect("summary present");
+    let table = a.find("| Severity |").expect("table present");
+    assert!(alert < summary, "alert before summary:\n{a}");
+    assert!(summary < table, "summary before table:\n{a}");
+    let footer = &a[a.find("### 💰 Spend & tokens").expect("footer present")..];
+    assert!(
+        !footer.contains("Degraded"),
+        "degraded reason left the footer:\n{a}"
+    );
+}
+
+#[test]
+fn findings_table_is_three_columns_and_contiguous() {
+    let review = fail_review(vec![
+        finding("first bug", Severity::Blocking),
+        finding("second bug", Severity::Warning),
+    ]);
+    let m = gated_meta();
+    let a = render_sticky_comment_v3(&input(&review, Some(&m)));
+    assert!(
+        a.contains("| Severity | Location | Issue |\n| --- | --- | --- |"),
+        "three-column header:\n{a}"
+    );
+    assert!(
+        a.contains("| 🔴 **Blocking** | src/main.rs:12 | first bug |"),
+        "blocking row:\n{a}"
+    );
+    // M11: every table row precedes the first details block.
+    let row2 = a
+        .find("| 🟠 **Warning** | src/main.rs:12 | second bug |")
+        .expect("warning row present");
+    let details = a.find("<details>").expect("details present");
+    assert!(row2 < details, "rows contiguous before details:\n{a}");
+}
+
+#[test]
+fn details_summary_carries_category_and_confidence() {
+    let review = fail_review(vec![finding("leased conn", Severity::Warning)]);
+    let m = gated_meta();
+    let a = render_sticky_comment_v3(&input(&review, Some(&m)));
+    assert!(
+        a.contains(
+            "<summary>🟠 <strong>Warning</strong> · leased conn · \
+             src/main.rs:12 · security · confidence 90</summary>"
+        ),
+        "details summary:\n{a}"
+    );
+}
+
+#[test]
+fn no_thematic_breaks_between_details_blocks() {
+    let review = pass_review(vec![
+        finding("one", Severity::Warning),
+        finding("two", Severity::Warning),
+        finding("three", Severity::Warning),
+    ]);
+    let m = gated_meta();
+    let a = render_sticky_comment_v3(&input(&review, Some(&m)));
+    assert_eq!(a.matches("\n---\n\n").count(), 0, "no separators:\n{a}");
+    assert_eq!(a.matches("<details>").count(), 3, "all blocks render");
+}
+
+#[test]
+fn footer_tokens_only_table_and_provenance_line() {
+    let review = pass_review(vec![finding("w", Severity::Warning)]);
+    let m = meta();
+    let a = render_sticky_comment_v3(&input(&review, Some(&m)));
+    assert!(a.contains("### 💰 Spend & tokens"), "spend heading:\n{a}");
+    assert!(
+        a.contains("| Stage | Model | Tokens |\n| --- | --- | --- |"),
+        "tokens-only header:\n{a}"
+    );
+    assert!(
+        a.contains("| Finder | `test-model` | — |"),
+        "finder row:\n{a}"
+    );
+    assert!(
+        a.contains("| Verifier | — | — |"),
+        "absent verifier leg is a dash, never zero:\n{a}"
+    );
+    assert!(a.contains("| Synth | — | — |"), "synth row:\n{a}");
+    assert!(
+        a.contains("| **Total** | | **150** |"),
+        "pooled total:\n{a}"
+    );
+    assert!(
+        a.contains("Engine `caduceus-engine-1` · 3 tool calls"),
+        "provenance line:\n{a}"
+    );
+    assert!(!a.contains("Judged USD"), "no USD column:\n{a}");
+    assert!(!a.contains("⏱"), "no duration without stamps:\n{a}");
+}
+
+#[test]
+fn footer_usd_column_and_provenance_line() {
+    let review = pass_review(vec![finding("w", Severity::Warning)]);
+    let mut m = meta();
+    m.usd_ceiling_micro = 2_500_000;
+    m.usd_pooled_micro = 1_500_000;
+    m.usd_computed_micro = 1_500_000;
+    let a = render_sticky_comment_v3(&input(&review, Some(&m)));
+    assert!(
+        a.contains("| Stage | Model | Tokens | Judged USD |"),
+        "usd header:\n{a}"
+    );
+    assert!(
+        a.contains("| Finder | `test-model` | — | — |"),
+        "per-stage usd absent until split:\n{a}"
+    );
+    assert!(
+        a.contains("| **Total** | | **150** | **$1.5** |"),
+        "pooled usd total:\n{a}"
+    );
+    assert!(
+        a.contains("Judged USD at standard rates — $1.5 of $2.5 (computed $1.5)"),
+        "usd provenance line:\n{a}"
+    );
+}
+
+#[test]
+fn footer_partial_total_keeps_partial_qualifier() {
+    let review = pass_review(vec![finding("w", Severity::Warning)]);
+    let mut m = meta();
+    m.usage_calls_total = 10;
+    m.usage_prompt_n = 10;
+    m.usage_completion_n = 3;
+    m.usage_total_n = 10;
+    let a = render_sticky_comment_v3(&input(&review, Some(&m)));
+    assert!(
+        a.contains("| **150 (partial sum over reporting calls)** |"),
+        "partial qualifier rides the total cell:\n{a}"
+    );
+}
+
+#[test]
+fn provenance_line_shows_duration_when_stamped() {
+    let review = pass_review(vec![finding("w", Severity::Warning)]);
+    let stamped: RunMetaV3 = serde_json::from_str(
+        r#"{
+            "engine_version": "caduceus-engine-1",
+            "finder_model": "test-model",
+            "verifier_model": null,
+            "synth_model": null,
+            "usage": {"prompt_tokens": 100, "completion_tokens": 50, "total_tokens": 150},
+            "tool_calls": 3,
+            "started_at": "2026-01-01T00:00:00Z",
+            "finished_at": "2026-01-01T00:04:12Z",
+            "migrated_from_schema_version": null,
+            "gate_ran": true,
+            "lane_failures": [],
+            "degraded_reason": null
+        }"#,
+    )
+    .expect("stamped meta parses");
+    let a = render_sticky_comment_v3(&input(&review, Some(&stamped)));
+    assert!(
+        a.contains("Engine `caduceus-engine-1` · 3 tool calls · ⏱ 4m 12s"),
+        "duration on provenance line:\n{a}"
+    );
+}
+
+#[test]
+fn words_first_survives_emoji_stripping() {
+    let review = fail_review(vec![
+        finding("b", Severity::Blocking),
+        finding("w", Severity::Warning),
+        finding("s", Severity::Suggestion),
+    ]);
+    let m = gated_meta();
+    let a = render_sticky_comment_v3(&input(&review, Some(&m)));
+    let stripped: String = a
+        .chars()
+        .filter(|c| !"✅❌🔴🟠🟡💰⏱".contains(*c))
+        .collect();
+    for word in [
+        "Auto review: FAIL",
+        "Blocking",
+        "Warning",
+        "Suggestion",
+        "Spend & tokens",
+    ] {
+        assert!(stripped.contains(word), "words-first keeps {word}");
+    }
+}
+
+#[test]
+fn markers_head_and_tail_with_update_banner() {
+    let review = pass_review(vec![]);
+    let m = gated_meta();
+    let mut inp = input(&review, Some(&m));
+    inp.review_generation = 2;
+    let a = render_sticky_comment_v3(&inp);
+    let marker = marker_for_generation(2);
+    assert!(a.starts_with(&marker), "head marker:\n{a}");
+    assert!(a.trim_end().ends_with(&marker), "tail marker:\n{a}");
+    assert!(
+        a.contains("> [!IMPORTANT]\n> Updated for commit `aaaaaaaaaaaa` (review generation 2)"),
+        "update banner unchanged:\n{a}"
+    );
+}
+
+#[test]
+fn byte_budget_truncation_still_holds() {
+    let mut findings = Vec::new();
+    for i in 0..40 {
+        let mut f = finding(&format!("finding {i}"), Severity::Warning);
+        f.id = format!("f_{i:032}");
+        f.body = "x".repeat(4096);
+        findings.push(f);
+    }
+    let review = pass_review(findings);
+    let m = meta();
+    let a = render_sticky_comment_v3(&input(&review, Some(&m)));
+    assert!(a.len() <= STICKY_COMMENT_MAX_BYTES, "len {}", a.len());
+    assert!(
+        a.contains("_Additional findings truncated to fit the comment size limit._"),
+        "truncation notice present"
+    );
+    let rows = a.matches("🟠 **Warning** |").count();
+    let details = a.matches("<details>").count();
+    assert_eq!(rows, details, "rows {rows} vs details {details}");
+}
+
+#[test]
+fn v1_renderer_keeps_legacy_shape() {
+    let review = Review {
+        verdict: Verdict::Pass,
+        summary: "all good".to_string(),
+        findings: vec![Finding {
+            severity: Severity::Warning,
+            title: "legacy warning".to_string(),
+            body: "legacy body".to_string(),
+            path: None,
+            line: None,
+            remediation: None,
+        }],
+    };
+    let input = RenderInput {
+        review: &review,
+        reviewed_head_sha: SHA,
+        current_head_sha: None,
+        review_generation: 1,
+        publication_mode: PublicationMode::Update,
+    };
+    let a = render_sticky_comment(&input);
+    assert!(a.contains("## Auto review: PASS"), "v1 heading:\n{a}");
+    assert!(a.contains("Reviewed SHA: "), "v1 SHA line:\n{a}");
+    assert!(!a.contains("✅"), "v1 carries no verdict emoji:\n{a}");
+    assert!(a.contains("legacy warning"), "v1 finding renders:\n{a}");
+}
+
+#[test]
+fn update_banner_marker_alone_on_its_line() {
+    let review = pass_review(vec![]);
+    let m = gated_meta();
+    let mut inp = input(&review, Some(&m));
+    inp.review_generation = 2;
+    let a = render_sticky_comment_v3(&inp);
+    let lines: Vec<&str> = a.lines().collect();
+    assert_eq!(lines[2], "> [!IMPORTANT]");
+    assert_eq!(
+        lines[3],
+        "> Updated for commit `aaaaaaaaaaaa` (review generation 2)"
+    );
+}
+
+#[test]
+fn degraded_bold_lead_marker_alone_and_prefix_stripped() {
+    let review = fail_review(vec![finding("x", Severity::Blocking)]);
+    // Legacy-prefixed, bare, and case-variant notes all render
+    // one bold lead under a marker-alone alert (renderer strips
+    // the engine's embedded prefix today; bare notes pass
+    // through unchanged once the follow-up strips at source).
+    for (note, rendered) in [
+        (
+            "incomplete review: shared review token pool drained; \
+             findings emitted in a final pass",
+            "shared review token pool drained; findings emitted in a final pass",
+        ),
+        (
+            "shared review token pool drained; findings emitted in a final pass",
+            "shared review token pool drained; findings emitted in a final pass",
+        ),
+        (
+            "Incomplete review: token budget exhausted",
+            "token budget exhausted",
+        ),
+    ] {
+        let mut m = gated_meta();
+        m.degraded_reason = Some(note.to_string());
+        let a = render_sticky_comment_v3(&input(&review, Some(&m)));
+        let expected = format!("> [!WARNING]\n> **Incomplete review:** {rendered}");
+        assert!(a.contains(&expected), "bold lead for {note:?}:\n{a}");
+        assert!(
+            !a.contains("> [!WARNING] Degraded"),
+            "no same-line alert:\n{a}"
+        );
+        assert!(
+            !a.contains(&format!("incomplete review: {rendered}")),
+            "no doubled lead:\n{a}"
+        );
+    }
+}
+
+#[test]
+fn spend_footer_off_by_default_keeps_provenance_line() {
+    let review = pass_review(vec![finding("w", Severity::Warning)]);
+    let m = meta();
+    let mut inp = input(&review, Some(&m));
+    inp.show_spend = false;
+    let a = render_sticky_comment_v3(&inp);
+    assert!(!a.contains("Spend & tokens"), "no spend section:\n{a}");
+    assert!(!a.contains("**Total**"), "no spend total row:\n{a}");
+    assert!(
+        a.contains("Engine `caduceus-engine-1` · 3 tool calls"),
+        "provenance line stays:\n{a}"
+    );
+}
+
+#[test]
+fn spend_enabled_groups_token_and_usd_figures() {
+    let review = pass_review(vec![finding("w", Severity::Warning)]);
+    let mut m = meta();
+    m.usage.as_mut().expect("usage present").total_tokens = Some(5_357_451);
+    m.usd_ceiling_micro = 2_000_000_000_000;
+    m.usd_pooled_micro = 1_234_567_890_000;
+    let a = render_sticky_comment_v3(&input(&review, Some(&m)));
+    assert!(
+        a.contains("| **Total** | | **5,357,451** | **$1,234,567.89** |"),
+        "grouped totals:\n{a}"
+    );
+    assert!(
+        a.contains(
+            "Judged USD at standard rates — $1,234,567.89 of $2,000,000 \
+             (no judged spend)"
+        ),
+        "grouped judged line:\n{a}"
+    );
+}

@@ -232,18 +232,35 @@ pub fn affordable_tokens(
     u64::try_from(affordable).unwrap_or(u64::MAX)
 }
 
+/// Thousands-grouped decimal (`1234567` -> "1,234,567").
+/// Shared display helper for token/USD figures in review
+/// comments (the sticky renderer and [`format_micro_usd`]).
+pub(crate) fn group_thousands(n: u64) -> String {
+    let digits = n.to_string();
+    let bytes = digits.as_bytes();
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
+    for (i, b) in bytes.iter().enumerate() {
+        if i > 0 && (bytes.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(*b as char);
+    }
+    out
+}
+
 /// Render integer micro-USD as a dollar string with trailing
-/// zeros trimmed (`301_200` -> `0.3012`, `1_500_000` -> `1.5`,
-/// `0` -> `0`).
+/// zeros trimmed and the dollar part thousands-grouped
+/// (`301_200` -> `0.3012`, `1_500_000` -> `1.5`,
+/// `1_234_567_890_000` -> `1,234,567.89`, `0` -> `0`).
 pub fn format_micro_usd(micro: u64) -> String {
     let dollars = micro / 1_000_000;
     let fraction = micro % 1_000_000;
     if fraction == 0 {
-        return dollars.to_string();
+        return group_thousands(dollars);
     }
     let mut frac = format!("{fraction:06}");
     while frac.ends_with('0') {
         frac.pop();
     }
-    format!("{dollars}.{frac}")
+    format!("{}.{}", group_thousands(dollars), frac)
 }

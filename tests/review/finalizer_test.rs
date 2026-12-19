@@ -146,11 +146,13 @@ fn now() -> DateTime<Utc> {
 /// [`sample_review`] (marker adoption tests replay it): the v1
 /// document migrates in memory through `parse_review_result_any`
 /// and renders through the canonical v3 renderer, exactly as the
-/// widened finalizer arm does.
+/// widened finalizer arm does — including the repo slug, which
+/// links the Mockup A meta-line SHA.
 fn rendered_body() -> String {
     let migrated =
         parse_review_result_any(&result_json(Some(sample_review()))).expect("sample migrates");
     let review = migrated.review.expect("sample review present");
+    let repo_full = format!("{OWNER}/{REPO}");
     render_sticky_comment_v3(&RenderInputV3 {
         review: &review,
         meta: Some(&migrated.meta),
@@ -158,7 +160,8 @@ fn rendered_body() -> String {
         current_head_sha: None,
         review_generation: 1,
         publication_mode: PublicationMode::Update,
-        repo_full_name: None,
+        repo_full_name: Some(&repo_full),
+        show_spend: false,
     })
 }
 
@@ -304,6 +307,7 @@ async fn merged_pr_publishes_when_cancel_disabled() {
     let cfg = {
         let mut cfg = cfg;
         cfg.auto_review = Some(caduceus::config::AutoReviewConfig {
+            show_spend: false,
             enabled: true,
             draft_pull_requests: false,
             rerun_command: "/caduceus review".to_string(),
@@ -902,18 +906,24 @@ async fn v1_row_publishes_via_canonical_v3_and_unknown_version_refused() {
         2,
         "exactly the renderer head+tail markers; spoofs folded"
     );
-    assert!(body.contains("**Tokens:** —"), "synthesised token summary");
-    assert!(!body.contains("**Tokens:** 0"), "no fabricated zero usage");
+    assert!(
+        !body.contains("Spend & tokens"),
+        "spend footer off by default (show_spend unset)"
+    );
+    assert!(
+        !body.contains("| **Total** | | 0 |"),
+        "no fabricated zero usage"
+    );
     assert!(
         !body.contains("Provisional"),
         "migrated rows are not provisional"
     );
     assert!(
-        body.contains("**Engine:** `legacy-v1-migration`"),
+        body.contains("Engine `legacy-v1-migration`"),
         "synthesised engine label"
     );
     assert!(
-        body.contains("**Tool calls:** 0"),
+        body.contains("0 tool calls"),
         "disclosed synthesised tool-call count"
     );
 
@@ -1473,7 +1483,7 @@ async fn generation_two_finalize_publishes_banner_body() {
     // const so the assertion tracks it.
     let body = posted_comment_body(&gh);
     let expected = format!(
-        "> [!IMPORTANT] Updated for commit `{}` (review generation 2)",
+        "> [!IMPORTANT]\n> Updated for commit `{}` (review generation 2)",
         &SHA[..12]
     );
     assert!(
@@ -1509,6 +1519,7 @@ async fn generation_one_finalize_publishes_without_banner() {
 /// Clone `cfg` with `auto_review.publication_mode = NewComment`.
 fn new_comment_cfg(mut cfg: Config) -> Config {
     cfg.auto_review = Some(caduceus::config::AutoReviewConfig {
+        show_spend: false,
         enabled: true,
         draft_pull_requests: false,
         rerun_command: "/caduceus review".to_string(),
@@ -1693,7 +1704,7 @@ async fn native_v2_row_publishes_through_canonical_renderer() {
         serde_json::from_slice(&posts[0].body).expect("POST body is JSON");
     let body = payload["body"].as_str().expect("comment body text");
     assert!(
-        body.contains("Provisional: no verifier yet"),
+        body.contains("provisional: no verifier yet"),
         "provisional marker in POST body:\n{body}"
     );
     assert!(
@@ -1701,7 +1712,7 @@ async fn native_v2_row_publishes_through_canonical_renderer() {
         "finding title:\n{body}"
     );
     assert!(
-        body.contains("| Severity | Location | Issue | Category | Confidence |"),
+        body.contains("| Severity | Location | Issue |"),
         "v2 table header:\n{body}"
     );
 }
@@ -1776,7 +1787,7 @@ async fn native_v3_row_publishes_through_canonical_renderer() {
         serde_json::from_slice(&posts[0].body).expect("POST body is JSON");
     let body = payload["body"].as_str().expect("comment body text");
     assert!(
-        !body.contains("Provisional: no verifier yet"),
+        !body.contains("provisional: no verifier yet"),
         "gate_ran v3 row is not provisional:\n{body}"
     );
     assert!(

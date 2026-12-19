@@ -33,6 +33,7 @@ use fixtures::tempdir;
 
 fn ar_config() -> AutoReviewConfig {
     AutoReviewConfig {
+        show_spend: false,
         enabled: true,
         draft_pull_requests: false,
         rerun_command: "/caduceus review".to_string(),

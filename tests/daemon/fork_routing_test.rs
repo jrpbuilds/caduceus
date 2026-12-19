@@ -59,6 +59,7 @@ fn pr_row(head_repo: Option<&str>, base_repo: Option<&str>) -> serde_json::Value
 /// An `auto_review` config with a `fork_policy` allow-list.
 fn ar_config(allow_fork_prs: &[&str]) -> AutoReviewConfig {
     AutoReviewConfig {
+        show_spend: false,
         enabled: true,
         draft_pull_requests: false,
         rerun_command: "/caduceus review".to_string(),
@@ -85,6 +86,7 @@ fn discovery_config(root: &Path, api_base: &str) -> Config {
     cfg.api_base = api_base.to_string();
     cfg.watched_repos = vec!["owner/r".to_string()];
     cfg.auto_review = Some(AutoReviewConfig {
+        show_spend: false,
         enabled: true,
         draft_pull_requests: false,
         rerun_command: "/caduceus review".to_string(),

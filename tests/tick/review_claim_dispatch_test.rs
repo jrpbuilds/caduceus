@@ -432,6 +432,7 @@ async fn claim_fixture(
     cfg.watched_repos = vec!["owner/r".to_string()];
     cfg.worker_command = vec!["/bin/true".to_string()];
     cfg.auto_review = Some(AutoReviewConfig {
+        show_spend: false,
         enabled: true,
         draft_pull_requests: false,
         rerun_command: "/caduceus review".to_string(),

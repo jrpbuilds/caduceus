@@ -587,6 +587,12 @@ pub struct AutoReviewConfig {
     /// in-flight kill, finalize quiet skip). Default `true`.
     /// `false` restores the previous publish-on-merge behaviour.
     pub cancel_if_merged: bool,
+    /// Publish the Spend & tokens footer on review comments.
+    /// Default `false`: token/USD figures stay in logs and
+    /// capture, off public comment text. The engine/tool-call
+    /// provenance line renders either way.
+    #[serde(default)]
+    pub show_spend: bool,
     /// How often the in-flight merge watcher polls GitHub while a
     /// worker runs. Default `30`. Must be `> 0`.
     pub merge_poll_interval_seconds: u64,
@@ -773,6 +779,7 @@ pub struct RawAutoReviewConfig {
     pub engine: Option<String>,
     pub require_ci_pass: Option<bool>,
     pub cancel_if_merged: Option<bool>,
+    pub show_spend: Option<bool>,
     pub merge_poll_interval_seconds: Option<u64>,
     pub token_ceiling: Option<u64>,
     pub budget_preset: Option<String>,
@@ -1894,6 +1901,9 @@ impl Config {
                 require_ci_pass: raw_ar.require_ci_pass.unwrap_or(true),
                 // Default ON — cancel reviews whose PR merged.
                 cancel_if_merged: raw_ar.cancel_if_merged.unwrap_or(DEFAULT_CANCEL_IF_MERGED),
+                // Default OFF — keep spend figures out of public
+                // comment text (logs/capture retain them).
+                show_spend: raw_ar.show_spend.unwrap_or(false),
                 merge_poll_interval_seconds,
                 token_ceiling,
                 budget_preset,
@@ -2565,6 +2575,13 @@ pub fn cancel_on_merge(cfg: &Config) -> bool {
     cfg.auto_review()
         .map(|ar| ar.cancel_if_merged)
         .unwrap_or(DEFAULT_CANCEL_IF_MERGED)
+}
+
+/// Whether review comments publish the Spend & tokens footer
+/// (`auto_review.show_spend`). Default `false` (also when the
+/// block is absent): spend figures stay in logs/capture.
+pub fn show_spend(cfg: &Config) -> bool {
+    cfg.auto_review().map(|ar| ar.show_spend).unwrap_or(false)
 }
 
 /// Per-review token ceiling across all stages (spec D6). The
