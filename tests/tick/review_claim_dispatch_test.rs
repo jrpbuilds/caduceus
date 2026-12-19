@@ -2375,7 +2375,7 @@ fn loop_budgets_for_prep_uses_churn_not_only_file_count() {
         &caduceus::infra::config::ExpertLimits::default(),
     );
     assert_eq!(budgets.max_rounds, 56, "churn>250 must promote B0->B1");
-    assert_eq!(budgets.max_tokens, 1_800_000);
+    assert_eq!(budgets.max_tokens, 3_100_000);
     assert_eq!(budgets.diet_retain_keys, 8, "B1 diet retention keys");
     assert_eq!(budgets.deadline, Some(deadline));
 
@@ -2391,7 +2391,7 @@ fn loop_budgets_for_prep_uses_churn_not_only_file_count() {
         &caduceus::infra::config::ExpertLimits::default(),
     );
     assert_eq!(budgets.max_rounds, 40);
-    assert_eq!(budgets.max_tokens, 1_300_000);
+    assert_eq!(budgets.max_tokens, 2_200_000);
     assert_eq!(
         budgets.diet_retain_keys, 5,
         "B0 diet retention keys unchanged"
@@ -2479,7 +2479,7 @@ fn frugal_config_threading_scales_loop_budgets_at_seam() {
     );
     assert_eq!(budgets.max_rounds, 30, "frugal B0 rounds (design §6.4)");
     assert_eq!(budgets.max_calls, 120, "frugal B0 calls");
-    assert_eq!(budgets.max_tokens, 975_000, "frugal B0 token wall");
+    assert_eq!(budgets.max_tokens, 1_650_000, "frugal B0 token wall");
 }
 
 #[test]
@@ -2498,7 +2498,7 @@ fn expert_config_threading_overrides_loop_budgets_at_seam() {
     assert_eq!(budgets.max_rounds, 7, "expert limits.rounds override");
     assert_eq!(budgets.max_calls, 160, "recommended B0 calls unchanged");
     assert_eq!(
-        budgets.max_tokens, 1_300_000,
+        budgets.max_tokens, 2_200_000,
         "recommended B0 token wall unchanged"
     );
 }

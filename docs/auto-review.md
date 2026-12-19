@@ -51,7 +51,7 @@ auto_review:
   #   rounds: 96        # each present field replaces that bucket wall; absent fields keep the recommended wall; every value must be > 0
   #   calls: 384
   #   tool_bytes: 4194304
-  #   tokens: 3400000
+  #   tokens: 5300000
   # usd_ceiling: 2.50  # dollars per review — omit (default) for no USD ceiling; integer micro-USD accounting internally
   # usd_rates:  # standard undiscounted manufacturer rates, required while usd_ceiling is set (see "USD ceiling and standard rates")
   #   deepseek-flash-latest:
@@ -62,6 +62,34 @@ auto_review:
 ```
 
 Before enabling, run `caduceus doctor` to confirm OCI readiness.
+
+### Finder loop budgets by bucket
+
+Each finder lane runs under the bucket its diff size selects
+(reviewable files / churn, both bounds must hold):
+
+| Bucket | Files | Churn | Rounds | Calls | Tool bytes | Token wall | Diet keys |
+|---|---|---|---|---|---|---|---|
+| B0 micro | ≤5 | ≤250 | 40 | 160 | 2 MiB | 2,200,000 | 5 |
+| B1 standard | ≤15 | ≤1,500 | 56 | 224 | 3 MiB | 3,100,000 | 8 |
+| B2 large | ≤60 | ≤6,000 | 72 | 288 | 4 MiB | 4,000,000 | 10 |
+| B3 heavy | above B2 | above B2 | 96 | 384 | 4 MiB | 5,300,000 | 12 |
+
+Token walls are sized as `rounds × measured tok/round p95 +
+final-pass p95 (~32k)`, rounded to the nearest 100k (rate:
+54,472 tok/round from the Dec 2026 v8 capture refresh), so
+the rounds budget stays reachable at the measured burn
+rate; lanes burning faster than p95 meet the token wall
+first. A lane that exhausts any budget finishes through a
+single forced-final pass over what it has already found;
+candidates emitted before a lane dies are salvaged into
+the published outcome flagged lane-unavailable (provisional,
+gate-off). The `frugal` preset scales rounds/calls/tokens
+by the same effective ratio (rounds ×0.6, floored at 30);
+`expert` limits replace individual fields. B2/B3 walls are
+provisional — derived from the pooled rate, with no
+bucket-stratified captures yet — and are revisited at
+≥20-lane refreshes.
 
 ### TrustedHost is rejected
 

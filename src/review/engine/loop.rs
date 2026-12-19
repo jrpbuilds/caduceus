@@ -66,14 +66,25 @@ use crate::review::{TokenUsage, MAX_MODEL_NAME_BYTES};
 /// rounds budgets (the verifier/gate threshold reads the
 /// same bucket token wall via `budgets.max_tokens`).
 ///
-/// Derivation (2026-12-18; v4 captures, 27 runs/81 lanes):
-/// pooled Kaplan–Meier rounds-to-clean t95=30 (SMALL-
-/// revealed S(20)=0.69 — median above the old cap) and p95
-/// 31.1k tokens/round excluding the final pass, giving
-/// rounds 40/56/72/96 and token walls = rounds x rate +
-/// final-pass p95 (~32k): rate 31.1k (measured) for B0/B1
-/// -> 1.3M/1.8M; rate 35k (planning) for B2/B3 -> 2.6M/3.4M
-/// (no large-PR captures support a measured rate yet).
+/// Derivation (2026-12-18 v4 captures, 27 runs/81 lanes;
+/// re-rated 2026-12-19 on the v8 refresh, 31 captures/93
+/// lanes): pooled Kaplan–Meier rounds-to-clean t95=30 at
+/// v4 and S(40)=0 at v8 (t50=21, t95=34), giving rounds
+/// 40/56/72/96; token walls = rounds x tok/round p95 +
+/// final-pass p95 (~32k). The measured rate drifted with
+/// the model (v4 p95 31.1k -> v8 p95 54,472 tok/round
+/// excluding the final pass; p50 34.1k; 17:21-19:41 GMT
+/// 18 Dec 2026, current model and caps), giving walls
+/// 1.3M/1.8M/2.6M/3.4M (rate 31.1k for B0/B1, 35k planning
+/// for B2/B3) -> 2.2M/3.1M/4.0M/5.3M at the v8 pooled p95
+/// for every bucket (derived-exact 2,211,033 / 3,082,585 /
+/// 3,954,137 / 5,261,465, rounded to the nearest 100k).
+/// B2/B3 remain provisional: v8 B2 lanes n=14, B3 n=0
+/// (censored by design), so no bucket-stratified rate
+/// exists yet — revisit at >=20-lane refreshes (#608
+/// sunset packet). Sensitivity: at a 35k rate the derived
+/// walls would be 1.43M/1.99M/2.55M/3.39M, binding first
+/// on B0/B1 only.
 /// Calls = rounds x4 planning factor
 /// (the dogfood model is batch-1, so captures do not
 /// calibrate it).
@@ -92,15 +103,15 @@ use crate::review::{TokenUsage, MAX_MODEL_NAME_BYTES};
 /// measured). The retained-byte plateau (160 KiB in
 /// `diet_history`) is deliberately unchanged in every
 /// bucket: it is the cost bound, and bucket runs already
-/// carry 1.3M-3.4M token walls (#625 derivation above).
+/// carry 2.2M-5.3M token walls (#625 derivation above).
 /// Micro bucket (≤5 files, ≤250 churn).
-pub const BUCKET_B0: (usize, usize, usize, u64, usize) = (40, 160, 2 * 1024 * 1024, 1_300_000, 5);
+pub const BUCKET_B0: (usize, usize, usize, u64, usize) = (40, 160, 2 * 1024 * 1024, 2_200_000, 5);
 /// Standard bucket (≤15 files, ≤1500 churn).
-pub const BUCKET_B1: (usize, usize, usize, u64, usize) = (56, 224, 3 * 1024 * 1024, 1_800_000, 8);
+pub const BUCKET_B1: (usize, usize, usize, u64, usize) = (56, 224, 3 * 1024 * 1024, 3_100_000, 8);
 /// Large bucket (≤60 files, ≤6000 churn).
-pub const BUCKET_B2: (usize, usize, usize, u64, usize) = (72, 288, 4 * 1024 * 1024, 2_600_000, 10);
+pub const BUCKET_B2: (usize, usize, usize, u64, usize) = (72, 288, 4 * 1024 * 1024, 4_000_000, 10);
 /// Heavy bucket (above B2 bounds; sampling governs coverage).
-pub const BUCKET_B3: (usize, usize, usize, u64, usize) = (96, 384, 4 * 1024 * 1024, 3_400_000, 12);
+pub const BUCKET_B3: (usize, usize, usize, u64, usize) = (96, 384, 4 * 1024 * 1024, 5_300_000, 12);
 
 /// Loop limits plus the wall-clock deadline.
 #[derive(Clone, Copy, Debug)]

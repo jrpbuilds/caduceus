@@ -262,6 +262,19 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/).
 
 ### Changed
 
+- **Finder bucket token walls re-rated to the measured
+  burn rate (#608).** Token walls rise from
+  1.3M/1.8M/2.6M/3.4M to 2.2M/3.1M/4.0M/5.3M
+  (B0/B1/B2/B3): the v8 refresh measured tok/round p95
+  at 54,472 (model drift from the v4-era 31.1k basis), so
+  the old walls token-bound lanes before their rounds
+  budgets at measured burn. Walls are now
+  rounds × measured p95 + final-pass p95 (~32k), rounded
+  to the nearest 100k; rounds (40/56/72/96), calls, tool
+  bytes, diet keys, the 6M review token ceiling and
+  preset scaling are unchanged (frugal walls derive from
+  the new bucket values). B2/B3 walls are provisional
+  pending bucket-stratified refreshes.
 - **`auto_review.budget_preset` scales review budgets
   (recommended | frugal | expert).** Default
   `recommended` is behaviour-identical to today (bucket

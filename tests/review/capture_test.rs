@@ -2390,7 +2390,7 @@ fn pooled_finder_attribution_from_lane_rows() {
         lane_skips: &[],
         lane_loop_stats: &lane_loop_stats,
         review_token_ceiling: 6_000_000,
-        bucket_token_wall: 1_800_000,
+        bucket_token_wall: 3_100_000,
         synth_outcome: Some("synth_final".to_string()),
         synth_attempts: 2,
         ceiling_pre_gate: true,
@@ -2421,7 +2421,7 @@ fn pooled_finder_attribution_from_lane_rows() {
         "per-lane tokens tile from aligned usage rows"
     );
     assert_eq!(record.review_token_ceiling, 6_000_000);
-    assert_eq!(record.bucket_token_wall, 1_800_000);
+    assert_eq!(record.bucket_token_wall, 3_100_000);
     assert!(record.degraded, "v8 test run reads degraded");
     assert_eq!(
         record.degraded_reason.as_deref(),
@@ -2494,7 +2494,7 @@ fn pooled_finder_attribution_partial_rows() {
         suspect_decode_failures: 0,
         secret: None,
         review_token_ceiling: 6_000_000,
-        bucket_token_wall: 3_400_000,
+        bucket_token_wall: 5_300_000,
         review_usd_ceiling_micro: 0,
         pooled_judged_micro_usd: 0,
     });
@@ -2502,7 +2502,7 @@ fn pooled_finder_attribution_partial_rows() {
     assert_eq!(record.dominant_finder_lane.as_deref(), Some("security"));
     assert_eq!(record.finder_lane_loop_stats[0].finder_tokens, 42);
     assert_eq!(record.review_token_ceiling, 6_000_000);
-    assert_eq!(record.bucket_token_wall, 3_400_000);
+    assert_eq!(record.bucket_token_wall, 5_300_000);
     assert_eq!(
         record.synth_outcome, None,
         "partial rows carry no synth outcome (synth never ran)"

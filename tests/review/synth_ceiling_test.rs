@@ -2367,7 +2367,7 @@ async fn bucket_token_wall_keeps_gate_reachable_above_old_small_cap() {
         vec![],
     );
     let budgets = LoopBudgets::tiered(2, 100);
-    assert_eq!(budgets.max_tokens, 1_300_000);
+    assert_eq!(budgets.max_tokens, 2_200_000);
     let (result, _capture) = run_engine(&client, &prep, &h.tools, &inputs(&h.cfg, budgets))
         .await
         .expect("run publishes");
@@ -2395,7 +2395,7 @@ async fn frugal_bucket_wall_scales_gate_threshold() {
         caduceus::infra::config::BudgetPreset::Frugal,
         &caduceus::infra::config::ExpertLimits::default(),
     );
-    assert_eq!(frugal.max_tokens, 975_000);
+    assert_eq!(frugal.max_tokens, 1_650_000);
 
     let client = StageClient::with_verifier(
         vec![usage_response(FINDING_JSON, "fake-model", 900_000)],
