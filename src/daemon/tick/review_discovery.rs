@@ -479,6 +479,27 @@ pub(crate) async fn admit_target(
 /// Cleanup: on ANY failure here (fetch, merge-base, enqueue), the
 /// quarantine clone is removed immediately — no attacker-triggerable
 /// accumulation. The per-tick orphan sweep is the crash backstop.
+/// Credential scope for a fork fetch: the fork's own owner/repo,
+/// parsed from `head_repo` ("owner/repo" — the same identity
+/// `resolve_fork_remote` built the fork URL from). Anything that
+/// is not exactly two non-empty path segments yields the empty
+/// identity — fail-closed under App auth (the credential is
+/// denied), seeded broker without (unchanged legacy behaviour).
+fn fork_credential_identity(head_repo: &str) -> RepositoryId {
+    match head_repo.split_once('/') {
+        Some((owner, repo)) if !owner.is_empty() && !repo.is_empty() && !repo.contains('/') => {
+            RepositoryId {
+                owner: owner.to_string(),
+                repo: repo.to_string(),
+            }
+        }
+        _ => RepositoryId {
+            owner: String::new(),
+            repo: String::new(),
+        },
+    }
+}
+
 #[allow(clippy::too_many_arguments)] // fixed fork admission contract
 pub(crate) async fn admit_fork_target(
     runner: &GitRunner,
@@ -507,20 +528,8 @@ pub(crate) async fn admit_fork_target(
     .await?;
 
     // Credential scope for the fork fetch (CAD-152): the fork's
-    // own owner/repo, derived from the same `head_repo` identity
-    // `resolve_fork_remote` built `fork_url` from. A malformed
-    // identity stays empty — fail-closed under App auth (denied),
-    // seeded broker without (unchanged legacy behaviour).
-    let fork_identity = head_repo.split_once('/').map_or_else(
-        || RepositoryId {
-            owner: String::new(),
-            repo: String::new(),
-        },
-        |(owner, repo)| RepositoryId {
-            owner: owner.to_string(),
-            repo: repo.to_string(),
-        },
-    );
+    // own owner/repo, never the base repository's identity.
+    let fork_identity = fork_credential_identity(head_repo);
     if let Err(err) = quarantine
         .fetch_fork_sha(runner, fork_url, head_sha, &fork_identity)
         .await
@@ -1219,4 +1228,31 @@ pub async fn admit_target_for_tests(
         base_ref,
     )
     .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fork_credential_identity_parses_owner_repo() {
+        let identity = fork_credential_identity("forkowner/fork-repo");
+        assert_eq!(identity.owner, "forkowner");
+        assert_eq!(identity.repo, "fork-repo");
+    }
+
+    #[test]
+    fn fork_credential_identity_rejects_malformed() {
+        for bad in ["", "noslash", "owner/", "/repo", "a/b/c", "/"] {
+            let identity = fork_credential_identity(bad);
+            assert_eq!(
+                identity,
+                RepositoryId {
+                    owner: String::new(),
+                    repo: String::new(),
+                },
+                "malformed head_repo {bad:?} must yield the empty identity"
+            );
+        }
+    }
 }

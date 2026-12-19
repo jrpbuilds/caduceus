@@ -57,11 +57,19 @@ invariant by construction:
 
 What the quarantine fetch exposes:
 
-- **PAT scope**: `git fetch <fork_url> <sha>` authenticates with the
-  daemon's PAT. Listing a slug in `allow_fork_prs` is an operator
+- **Credential scope**: both the base clone and the fork fetch
+  resolve a per-repo credential through the git-transport pipe,
+  scoped to the repository that owns the URL being fetched (base
+  identity for the clone, the fork's own `owner/repo` for the
+  fetch). Without a `github_app` block this is the daemon's seeded
+  PAT, and listing a slug in `allow_fork_prs` is an operator
   statement that the PAT's read scope is acceptable for that fork's
-  visibility (see the private-fork case below). The fetch does not
-  upload anything: the fork learns only that a fetch occurred.
+  visibility (see the private-fork case below). With a GitHub App
+  configured, the fetch instead carries an installation token
+  scoped to the fork's owner — resolved only when the App is
+  installed there — and a resolution failure denies the credential
+  entirely (no seeded-PAT fallback). The fetch does not upload
+  anything: the fork learns only that a fetch occurred.
 - **askpass helper**: the fetch reuses the hardened GitRunner
   (`--askpass` helper path, no credential persistence).
 - **No hooks / git-config persistence**: the quarantine clone is
@@ -89,9 +97,12 @@ auto_review:
   quarantine-path review. The fork's own identity is never consulted
   for the policy decision (it is attacker-controlled).
 - **Private forks**: a private fork of an opted-in repo is fetched
-  with the daemon's PAT. Only opt a repo in when the PAT's read scope
-  is acceptable for the fork's visibility — for a private fork that
-  means the PAT can already read it.
+  with the resolved credential for the fork's identity — the
+  seeded PAT without an App block (opt in only when the PAT's read
+  scope is acceptable for the fork's visibility), or the App's
+  installation token for the fork's owner with one. A private fork
+  the credential cannot read fails the admission fail-closed; the
+  fetch never falls back across credential types.
 - Denied forks keep the Phase-1 behaviour byte-for-byte:
   `review_skipped_fork_unsupported` with the same payload.
 
