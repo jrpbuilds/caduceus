@@ -29,6 +29,7 @@ use tokio_util::sync::CancellationToken;
 
 use caduceus::executor::oci_lifecycle;
 use caduceus::executor::sandbox_spec::{resolve, SandboxEngine};
+use caduceus::infra::logging::build_test_subscriber;
 use caduceus::executor::ExecutorSpec;
 use caduceus::github::issue::IssueKey;
 use caduceus::infra::config::Config;
@@ -37,7 +38,7 @@ use caduceus::state::oci_run::{ContainerRunRow, OciLifecycleState, OciRunState};
 
 #[path = "../fixtures/mod.rs"]
 mod fixtures;
-use fixtures::write_executable_script;
+use fixtures::{tempdir, write_executable_script};
 
 // Per #623 item-3 decision (2026-12-18): shared support
 // module; items unused in this binary are normal.
@@ -266,6 +267,9 @@ async fn container_id_is_persisted_before_start_failure() {
 /// Stub engine script. Behavior is env-tunable:
 /// - `STUB_WAIT_SLEEP`: seconds `wait` sleeps before printing `0`
 ///   (lets the test cancel mid-wait);
+/// - `STUB_WAIT_EXIT`: exit code `wait` prints (default `0`);
+/// - `STUB_LOG_TEXT`: line `logs` emits to stderr (default
+///   "stub engine log line");
 /// - `STUB_LOG_BYTES`: byte count `logs` emits (over-feeds the
 ///   diagnostic capture when large);
 /// - `STUB_LOGS_HANG`: seconds `logs` sleeps (emitting nothing)
@@ -278,7 +282,7 @@ case "$1" in
   start) touch "$DIR/started"; if [ -n "$STUB_START_FAIL" ]; then exit 1; fi ;;
   wait)
     if [ -n "$STUB_WAIT_SLEEP" ]; then sleep "$STUB_WAIT_SLEEP"; fi
-    echo 0 ;;
+    echo "${STUB_WAIT_EXIT:-0}" ;;
   ps) if [ -n "$STUB_PS_OUTPUT" ]; then printf "%s\n" "$STUB_PS_OUTPUT"; fi ;;
   stop) touch "$DIR/stopped"; if [ -n "$STUB_STOP_FAIL" ]; then exit 1; fi ;;
   kill) touch "$DIR/killed"; if [ -n "$STUB_KILL_FAIL" ]; then exit 1; fi ;;
@@ -287,7 +291,9 @@ case "$1" in
     if [ -n "$STUB_INSPECT_PRESENT" ]; then echo "container still present"; else echo "container not found" >&2; exit 1; fi ;;
   logs)
     if [ -n "$STUB_LOGS_HANG" ]; then sleep "$STUB_LOGS_HANG"; fi
-    if [ -n "$STUB_LOG_BYTES" ]; then
+    if [ -n "$STUB_LOG_TEXT" ]; then
+      echo "$STUB_LOG_TEXT" >&2
+    elif [ -n "$STUB_LOG_BYTES" ]; then
       head -c "$STUB_LOG_BYTES" /dev/zero | tr '\0' 'x'
     else
       echo "stub engine log line"
@@ -333,6 +339,8 @@ impl Drop for StubEngine {
             std::env::set_var("PATH", filtered.join(":"));
         }
         std::env::remove_var("STUB_WAIT_SLEEP");
+        std::env::remove_var("STUB_WAIT_EXIT");
+        std::env::remove_var("STUB_LOG_TEXT");
         std::env::remove_var("STUB_LOG_BYTES");
         std::env::remove_var("STUB_LOGS_HANG");
         std::env::remove_var("STUB_STOP_FAIL");
@@ -980,4 +988,68 @@ async fn reconcile_without_sandbox_section_skips_instead_of_panicking() {
     )
     .await
     .expect("no-sandbox reconcile must skip cleanly, never panic");
+}
+
+// ---------------------------------------------------------------------------
+// Abnormal-exit cause capture (CAD-161 / #704)
+// ---------------------------------------------------------------------------
+
+/// A container that exits non-zero (the silent LLM-stage failure
+/// shape) must produce a warning naming the cause — exit status,
+/// run_id, and the bounded engine-log tail — instead of vanishing
+/// into a bare missing-result error downstream. The full capture
+/// remains in the per-run `engine.log`.
+#[tokio::test]
+#[serial]
+async fn abnormal_exit_logs_cause_with_engine_tail() {
+    let cfg = Config::test_defaults(Path::new("/tmp"));
+    let _stub = StubEngine::new();
+    std::env::set_var("STUB_WAIT_EXIT", "3");
+    std::env::set_var("STUB_LOG_TEXT", "llm-stage-boom-marker");
+    let state = Arc::new(FakeOciRunState::new());
+    let spec = test_spec("stub-abnormal-exit-cause");
+
+    let capture_root = tempdir("oci161-abnormal-exit");
+    let capture_path = capture_root.join("events.log");
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&capture_path)
+        .expect("open capture file");
+    let subscriber = build_test_subscriber(std::sync::Mutex::new(file));
+
+    let outcome = {
+        let _guard = tracing::subscriber::set_default(subscriber);
+        run_lifecycle(
+            &cfg,
+            &spec,
+            state,
+            CancellationToken::new(),
+            CancellationToken::new(),
+        )
+        .await
+    }
+    .expect("stub lifecycle completes");
+
+    assert_eq!(outcome.status, 3, "stub wait prints 3");
+    assert!(!outcome.signaled);
+    let body = std::fs::read_to_string(&capture_path).expect("read capture");
+    assert!(
+        body.contains("OCI run ended abnormally"),
+        "abnormal-exit warning missing: {body}"
+    );
+    assert!(
+        body.contains("llm-stage-boom-marker"),
+        "diagnostic tail missing from warning: {body}"
+    );
+    assert!(
+        body.contains("stub-abnormal-exit-cause"),
+        "run_id missing from warning: {body}"
+    );
+    let log_body = std::fs::read_to_string(engine_log_path(&cfg, "stub-abnormal-exit-cause"))
+        .expect("read engine.log");
+    assert!(
+        log_body.contains("llm-stage-boom-marker"),
+        "engine.log must retain the harness stderr line"
+    );
 }
