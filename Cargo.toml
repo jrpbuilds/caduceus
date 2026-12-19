@@ -667,6 +667,10 @@ name = "config_token_resolution_test"
 path = "tests/state/config_token_resolution_test.rs"
 
 [[test]]
+name = "token_gh_warning_test"
+path = "tests/config/token_gh_warning_test.rs"
+
+[[test]]
 name = "validate_test"
 path = "tests/state/validate_test.rs"
 
