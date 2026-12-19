@@ -46,7 +46,8 @@ pub struct UsdAccumulator {
     pub upstream_micro: u64,
     pub computed_micro: u64,
     pub estimated_micro: u64,
-    leg_read_write_milli: (u32, u32),
+    leg_read_milli: u32,
+    leg_write_milli: u32,
 }
 
 impl Default for UsdAccumulator {
@@ -59,7 +60,8 @@ impl Default for UsdAccumulator {
             upstream_micro: 0,
             computed_micro: 0,
             estimated_micro: 0,
-            leg_read_write_milli: (1000, 1000),
+            leg_read_milli: 1000,
+            leg_write_milli: 1000,
         }
     }
 }
@@ -69,7 +71,8 @@ impl UsdAccumulator {
     /// leg read/write milli weights (Slice B).
     pub fn with_leg_weights(read_milli: u32, write_milli: u32) -> Self {
         Self {
-            leg_read_write_milli: (read_milli, write_milli),
+            leg_read_milli: read_milli,
+            leg_write_milli: write_milli,
             ..Self::default()
         }
     }
@@ -101,8 +104,8 @@ impl UsdAccumulator {
                 self.weighted_tokens
                     .saturating_add(super::r#loop::weighted_countable_tokens(
                         usage,
-                        self.leg_read_write_milli.0,
-                        self.leg_read_write_milli.1,
+                        self.leg_read_milli,
+                        self.leg_write_milli,
                     ));
         }
         if source == CostSource::Unavailable {
