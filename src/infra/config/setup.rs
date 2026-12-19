@@ -353,7 +353,7 @@ pub(crate) fn validate_sandbox_pass_env(values: &[String], errors: &mut Vec<Stri
         {
             errors.push(format!(
                 "sandbox.pass_env entry {name:?} collides with a reserved \
-                 canonical/compat key"
+                 canonical/compat/conditional key"
             ));
         }
     }

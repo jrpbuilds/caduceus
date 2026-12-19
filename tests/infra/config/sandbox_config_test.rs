@@ -768,3 +768,64 @@ fn image_pin_is_digest_only() {
         );
     }
 }
+
+/// Model shape reuses the host `validate_model_shape` gate
+/// (auto-review disposition): embedded whitespace/control and
+/// over-length ids refuse at load, naming the field — never a
+/// mid-run env-file failure.
+#[test]
+fn model_fields_shape_validated() {
+    let bad_values = [
+        "deep seek".to_string(),
+        "m1\nX=1".to_string(),
+        "m1\tX".to_string(),
+        "a".repeat(257),
+    ];
+    for value in &bad_values {
+        assert_config_error_contains(
+            &with_model_fields(&format!("  model: {value:?}\n")),
+            "sandbox.model",
+        );
+        assert_config_error_contains(
+            &with_model_fields(&format!("  model: \"m1\"\n  verifier_model: {value:?}\n")),
+            "sandbox.verifier_model",
+        );
+    }
+    // `base_url`: the URL parser strips tabs/newlines, so the
+    // stored-verbatim shape is guarded at load instead.
+    assert_config_error_contains(
+        &with_model_fields(&format!(
+            "  base_url: {:?}\n",
+            "https://api.example.ai/v1\nX=1"
+        )),
+        "sandbox.base_url",
+    );
+}
+
+/// Credential/query material in a refused `base_url` never echoes
+/// into the load error (userinfo-check, query-check, and
+/// parse-failure branches alike).
+#[test]
+fn base_url_errors_never_echo_credentials() {
+    for (value, forbidden) in [
+        ("https://user:pass@api.example.ai/v1", "user:pass"),
+        ("https://user:pass@api.example.ai:99999/v1", "user:pass"),
+        ("https://api.example.ai/v1?token=supersecret", "supersecret"),
+    ] {
+        let err = load(&with_model_fields(&format!("  base_url: {value:?}\n")))
+            .expect_err("credential/query-bearing base_url must be refused");
+        let msg = format!("{err:?}");
+        assert!(
+            msg.contains("sandbox.base_url"),
+            "error must name the field: {msg}"
+        );
+        assert!(
+            !msg.contains(forbidden),
+            "error must never echo {forbidden:?}: {msg}"
+        );
+        assert!(
+            !msg.contains(value),
+            "error must never echo the raw URL: {msg}"
+        );
+    }
+}

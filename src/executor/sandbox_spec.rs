@@ -355,8 +355,10 @@ impl SandboxSpec {
     /// Environment entries, sorted by key. `resolve_with_env`
     /// guarantees the full canonical `CADUCEUS_*` set (run, issue,
     /// context, branch, and the container-side worktree/result
-    /// paths), the two compat values (`HOME`/`TMPDIR`), and the
-    /// resolved `sandbox.pass_env` entries — and nothing else.
+    /// paths), the two compat values (`HOME`/`TMPDIR`), the
+    /// resolved `sandbox.pass_env` entries, and — only when the
+    /// matching `sandbox:` field is declared — the conditional
+    /// declarative model keys (slice 1, #710); nothing else.
     pub fn environment(&self) -> &[(String, String)] {
         &self.environment
     }

@@ -2832,6 +2832,11 @@ fn resolve_sandbox(raw: RawSandboxConfig, errors: &mut Vec<String>) -> SandboxCo
             if trimmed.is_empty() {
                 errors.push(format!("{field} must not be empty when declared"));
                 None
+            } else if let Err(message) = validate_model_shape(field, &trimmed) {
+                // Same shape gate as the host `llm.model`: refusal
+                // at load, never a mid-run env-file failure.
+                errors.push(message);
+                None
             } else {
                 Some(trimmed)
             }
@@ -2844,13 +2849,25 @@ fn resolve_sandbox(raw: RawSandboxConfig, errors: &mut Vec<String>) -> SandboxCo
     let base_url = match raw.base_url {
         Some(raw_url) => {
             let trimmed = raw_url.trim().to_string();
-            match crate::llm::client::validate_gateway_base_url(&trimmed) {
-                // Stored trimmed-verbatim (a trailing slash is
-                // kept): emission must not normalize (slice 1 B16).
-                Ok(_) => Some(trimmed),
-                Err(reason) => {
-                    errors.push(format!("sandbox.base_url {reason}"));
-                    None
+            // The URL parser strips tabs/newlines, so guard the
+            // stored-verbatim value's shape here: embedded
+            // whitespace/control must refuse at load, not mid-run
+            // at env-file creation.
+            if trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
+                errors.push(
+                    "sandbox.base_url must not contain whitespace or control characters"
+                        .to_string(),
+                );
+                None
+            } else {
+                match crate::llm::client::validate_gateway_base_url(&trimmed) {
+                    // Stored trimmed-verbatim (a trailing slash is
+                    // kept): emission must not normalize (slice 1 B16).
+                    Ok(_) => Some(trimmed),
+                    Err(reason) => {
+                        errors.push(format!("sandbox.base_url {reason}"));
+                        None
+                    }
                 }
             }
         }

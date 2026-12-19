@@ -252,7 +252,7 @@ impl std::fmt::Debug for ReqwestChatClient {
 /// caller prefixes its own field name, and no reason echoes
 /// userinfo or query material.
 pub(crate) fn validate_gateway_base_url(raw: &str) -> Result<Url, String> {
-    let base_url = Url::parse(raw).map_err(|err| format!("invalid base URL {raw:?}: {err}"))?;
+    let base_url = Url::parse(raw).map_err(|err| format!("invalid base URL: {err}"))?;
     match base_url.scheme() {
         "https" => {}
         "http" if http_host_allowed(&base_url) => {}
