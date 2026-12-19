@@ -4221,7 +4221,10 @@ async fn bucket_wall_admits_full_rounds_at_measured_p95_burn() {
     );
     let stats = correctness_stats(&capture);
     assert_eq!(stats.break_reason, CaptureLoopBreakReason::Clean);
-    assert!(!stats.final_pass_ran, "clean exit never enters the final pass");
+    assert!(
+        !stats.final_pass_ran,
+        "clean exit never enters the final pass"
+    );
     assert_eq!(stats.rounds_run, 36);
 }
 
