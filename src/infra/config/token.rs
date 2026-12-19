@@ -184,9 +184,7 @@ pub fn resolve_auth_plan(
             private_key_pem: pem,
         });
     }
-    Ok(AuthResolution::Static(resolve_token_chain(
-        cfg, env, runner,
-    )?))
+    Ok(AuthResolution::Static(resolve_token_chain(env, runner)?))
 }
 
 /// Load error for a config still carrying the deleted YAML
@@ -198,15 +196,14 @@ pub const GITHUB_TOKEN_RUNG_REMOVED_MESSAGE: &str = "`github_token` was removed 
 /// Deprecation warning emitted when the `gh auth token` rung
 /// resolves a token (Phase 3 slice S3.2a, spec R27 as
 /// amended): the rung is deprecated with load-time warnings
-/// and removed in a later Phase 3 slice. Names the
-/// deprecation and the migration paths only — never
-/// credential material (no token, no runner stderr).
-pub const GH_RUNG_DEPRECATION_WARNING: &str = "GitHub token resolved via `gh auth token`: the `gh` credential rung is deprecated and will be removed in a later Phase 3 slice — configure the GitHub App (`github_app`) or set `CADUCEUS_GITHUB_TOKEN` instead";
+/// and slated for removal. Names the deprecation and the
+/// migration paths only — never credential material (no
+/// token, no runner stderr).
+pub const GH_RUNG_DEPRECATION_WARNING: &str = "GitHub token resolved via `gh auth token`: the `gh` credential rung is deprecated and will be removed — configure the GitHub App (`github_app`) or set `CADUCEUS_GITHUB_TOKEN` instead";
 
 /// Implementation of the documented hierarchy. Public so tests can
 /// drive it with their own env / gh fixtures.
 pub fn resolve_token_chain(
-    cfg: &Config,
     env: &dyn TokenEnv,
     runner: &dyn GhRunner,
 ) -> CaduceusResult<ResolvedToken> {

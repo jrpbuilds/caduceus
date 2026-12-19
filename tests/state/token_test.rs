@@ -349,12 +349,12 @@ fn real_runner_surfaces_spawn_errors_without_leaking_command_args() {
 
 // Helpers
 
-fn resolve(cfg: Config, env: &dyn TokenEnv, runner: &dyn GhRunner) -> ResolvedToken {
-    caduceus::config::resolve_token_chain(&cfg, env, runner).expect("token resolves")
+fn resolve(_cfg: Config, env: &dyn TokenEnv, runner: &dyn GhRunner) -> ResolvedToken {
+    caduceus::config::resolve_token_chain(env, runner).expect("token resolves")
 }
 
-fn resolve_or_err(cfg: Config, env: &dyn TokenEnv, runner: &dyn GhRunner) -> CaduceusError {
-    match caduceus::config::resolve_token_chain(&cfg, env, runner) {
+fn resolve_or_err(_cfg: Config, env: &dyn TokenEnv, runner: &dyn GhRunner) -> CaduceusError {
+    match caduceus::config::resolve_token_chain(env, runner) {
         Ok(token) => panic!("expected error, got token {token:?}"),
         Err(err) => err,
     }

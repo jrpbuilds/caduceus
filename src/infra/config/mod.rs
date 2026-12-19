@@ -1190,7 +1190,7 @@ pub struct RawConfig {
     pub comment_forbidden_strings: Option<Vec<String>>,
     pub worker_env_allowlist: Option<Vec<String>>,
     /// Deleted YAML token rung (S3.2b): retained only so a
-    /// config still carrying a value fails load in `from_raw`
+    /// config still carrying a token value fails load in `from_raw`
     /// with the migration message — `deny_unknown_fields`
     /// would otherwise surface a generic serde error. The
     /// value is never read as a credential.
@@ -1470,7 +1470,7 @@ impl Config {
     pub fn from_raw(raw: RawConfig, ctx: &LoadContext) -> CaduceusResult<Self> {
         let mut errors: Vec<String> = Vec::new();
 
-        if raw.github_token.is_some() {
+        if raw.github_token.as_deref().is_some_and(|token| !token.trim().is_empty()) {
             errors.push(GITHUB_TOKEN_RUNG_REMOVED_MESSAGE.to_string());
         }
 
@@ -2513,7 +2513,7 @@ impl Config {
     /// Errors at any level preserve the secret (only the failure
     /// reason and a hint are surfaced).
     pub fn resolve_github_token(&self, env: &dyn TokenEnv) -> CaduceusResult<ResolvedToken> {
-        let resolved = resolve_token_chain(self, env, &RealGhRunner)?;
+        let resolved = resolve_token_chain(env, &RealGhRunner)?;
         // #547: log the resolution path (source name only, never
         // the value) at this single choke point so both client
         // builds surface which rung produced the token.
@@ -3072,7 +3072,7 @@ fn resolve_if_missing_with_runner(
         // Already resolved; do not consult the chain.
         return Ok(());
     }
-    let resolved = resolve_token_chain(cfg, env, runner)?;
+    let resolved = resolve_token_chain(env, runner)?;
     cfg.github_token_from_gh_rung = resolved.source == TokenSource::GhCli;
     cfg.github_token = Some(resolved.token);
     tracing::info!(source = ?resolved.source, "GitHub token resolved");

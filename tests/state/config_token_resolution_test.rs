@@ -122,6 +122,30 @@ github_token: yaml-token-value
 
 #[test]
 #[serial]
+fn config_load_ignores_empty_yaml_github_token() {
+    // Parity with the deleted rung: an empty YAML value
+    // carried no credential and fell through pre-deletion,
+    // so it still loads (resolving from the environment).
+    let root = tempdir("yaml-empty");
+    let path = root.join("config.yaml");
+    write(
+        &path,
+        r#"
+worker_command: ["python3", "/test/worker.py"]
+reduced_containment_acknowledged: true
+github_token: ""
+"#,
+    );
+
+    let env = MapEnv::with(&[("CADUCEUS_GITHUB_TOKEN", "env-token-value")]);
+    let runner = StubGh { output: Err(()) };
+    let cfg = Config::load_from_with_env(&path, &env, &runner)
+        .expect("empty YAML token value must not fail load");
+    assert_eq!(cfg.github_token.as_deref(), Some("env-token-value"));
+}
+
+#[test]
+#[serial]
 fn config_load_resolves_gh_cli_fallback() {
     let root = tempdir("gh-fallback");
     let path = root.join("config.yaml");
