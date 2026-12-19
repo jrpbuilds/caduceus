@@ -1150,7 +1150,7 @@ pub(crate) async fn run_finder_loop<C: ChatClient>(
         // rounds-left, which at backstop distance would fire
         // effectively never (lead objection 3).
         if budgets.max_tokens > 0 && finder_tokens >= budgets.max_tokens {
-            exhausted_reason = Some(format!("token budget exhausted ({finder_tokens} tokens)"));
+            exhausted_reason = Some("token budget exhausted".to_string());
             break_reason = LoopBreakReason::Tokens;
             break;
         }
@@ -1168,11 +1168,7 @@ pub(crate) async fn run_finder_loop<C: ChatClient>(
         // → inert.
         if let Some(pool) = pool {
             if pool.drained_for(lane_index) {
-                exhausted_reason = Some(format!(
-                    "shared review token pool drained ({} of {} pool tokens spent)",
-                    pool.spent(),
-                    pool.cap()
-                ));
+                exhausted_reason = Some("shared review token pool drained".to_string());
                 break_reason = LoopBreakReason::Pool;
                 break;
             }
@@ -1446,10 +1442,7 @@ pub(crate) async fn run_finder_loop<C: ChatClient>(
                 ));
             }
             if executed_calls as usize >= budgets.max_calls {
-                exhausted_reason = Some(format!(
-                    "tool-call budget exhausted ({} calls)",
-                    budgets.max_calls
-                ));
+                exhausted_reason = Some("tool-call budget exhausted".to_string());
                 break_reason = LoopBreakReason::Calls;
                 taps.stubbed_calls += answer_remaining(&mut messages, &response.tool_calls, idx);
                 break 'rounds;
@@ -1501,10 +1494,7 @@ pub(crate) async fn run_finder_loop<C: ChatClient>(
             ));
             messages.push(ChatMessage::tool_result(call.id.clone(), text));
             if tool_bytes >= budgets.max_tool_bytes {
-                exhausted_reason = Some(format!(
-                    "tool-byte budget exhausted ({} bytes)",
-                    budgets.max_tool_bytes
-                ));
+                exhausted_reason = Some("tool-byte budget exhausted".to_string());
                 break_reason = LoopBreakReason::ToolBytes;
                 taps.stubbed_calls +=
                     answer_remaining(&mut messages, &response.tool_calls, idx + 1);
@@ -1638,9 +1628,7 @@ pub(crate) async fn run_finder_loop<C: ChatClient>(
         }
         prev_snapshot = evidence_snapshot;
         if stagnation_streak >= EVIDENCE_STAGNATION_LIMIT {
-            exhausted_reason = Some(format!(
-                "no new evidence in {EVIDENCE_STAGNATION_LIMIT} consecutive rounds"
-            ));
+            exhausted_reason = Some("no new evidence across consecutive rounds".to_string());
             break_reason = LoopBreakReason::NoProgressStagnation;
             break;
         }
@@ -1689,7 +1677,7 @@ pub(crate) async fn run_finder_loop<C: ChatClient>(
         Some(existing) => existing.clone(),
         None => {
             break_reason = LoopBreakReason::Rounds;
-            format!("round budget exhausted ({} rounds)", budgets.max_rounds)
+            "round budget exhausted".to_string()
         }
     };
 
@@ -1713,7 +1701,7 @@ pub(crate) async fn run_finder_loop<C: ChatClient>(
             usage_responses,
             model_used,
             tool_calls: executed_calls,
-            degraded: Some(format!("incomplete review: {reason}")),
+            degraded: Some(reason.clone()),
             suspect_decode_failures: 0,
             loop_stats: Some(taps.finish(
                 &evidence,
@@ -1805,7 +1793,7 @@ pub(crate) async fn run_finder_loop<C: ChatClient>(
             model_used,
             tool_calls: executed_calls,
             degraded: Some(format!(
-                "incomplete review: {reason}; final synthesis call failed{cause_suffix}"
+                "{reason}; final synthesis call failed{cause_suffix}"
             )),
             suspect_decode_failures: 0,
             loop_stats: Some(taps.finish(
@@ -1847,9 +1835,7 @@ pub(crate) async fn run_finder_loop<C: ChatClient>(
             usage_responses,
             model_used,
             tool_calls: executed_calls,
-            degraded: Some(format!(
-                "incomplete review: {reason}; final synthesis refused: {error}"
-            )),
+            degraded: Some(format!("{reason}; final synthesis refused: {error}")),
             suspect_decode_failures: 0,
             loop_stats: Some(taps.finish(
                 &evidence,
@@ -1903,9 +1889,7 @@ pub(crate) async fn run_finder_loop<C: ChatClient>(
                 usage_responses,
                 model_used,
                 tool_calls: executed_calls,
-                degraded: Some(format!(
-                    "incomplete review: {reason}; findings emitted in a final pass"
-                )),
+                degraded: Some(format!("{reason}; findings emitted in a final pass")),
                 suspect_decode_failures: parsed.suspect_decode_failures,
                 loop_stats: Some(taps.finish(
                     &evidence,
@@ -1928,9 +1912,7 @@ pub(crate) async fn run_finder_loop<C: ChatClient>(
             usage_responses,
             model_used,
             tool_calls: executed_calls,
-            degraded: Some(format!(
-                "incomplete review: {reason}; final synthesis could not be decoded"
-            )),
+            degraded: Some(format!("{reason}; final synthesis could not be decoded")),
             suspect_decode_failures: 0,
             loop_stats: Some(taps.finish(
                 &evidence,

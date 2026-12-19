@@ -269,7 +269,7 @@ async fn finding_case_resolves_evidence_and_validates() {
     assert_eq!(f.evidence.len(), 1);
     assert_eq!(f.evidence[0].snippet, "    println!(\"world\");");
     assert!(
-        !review.summary.contains("Provisional: no verifier yet"),
+        !review.summary.contains("**Provisional:** no verifier yet"),
         "summary: {}",
         review.summary
     );
@@ -865,7 +865,7 @@ async fn tier_a01_undefined_key_finding_shape() {
         "id shape: {}",
         f.id
     );
-    assert!(!review.summary.contains("Provisional: no verifier yet"));
+    assert!(!review.summary.contains("**Provisional:** no verifier yet"));
 }
 
 #[tokio::test]
@@ -2218,7 +2218,9 @@ async fn malformed_candidates_drop_without_consuming_repair() {
     let review = result.review.expect("review present");
     assert_eq!(review.findings.len(), 1);
     assert!(
-        review.summary.contains("- invalid_candidate: 2"),
+        review
+            .summary
+            .contains("**Dropped candidates:** invalid_candidate 2"),
         "decode drops counted"
     );
     assert_eq!(
@@ -2252,7 +2254,9 @@ async fn all_malformed_candidates_degrade_not_execution_error() {
     let review = result.review.expect("review present");
     assert!(review.findings.is_empty());
     assert!(
-        review.summary.contains("- invalid_candidate: 2"),
+        review
+            .summary
+            .contains("**Dropped candidates:** invalid_candidate 2"),
         "all items counted"
     );
     assert_eq!(
@@ -2354,7 +2358,9 @@ async fn duplicate_field_item_drops_valid_sibling_publishes() {
     let review = result.review.expect("review present");
     assert_eq!(review.findings.len(), 1);
     assert!(
-        review.summary.contains("- invalid_candidate: 1"),
+        review
+            .summary
+            .contains("**Dropped candidates:** invalid_candidate 1"),
         "duplicate counted as decode drop"
     );
     assert_eq!(
@@ -2459,7 +2465,9 @@ async fn syntax_broken_item_drops_and_valid_sibling_publishes() {
     );
     assert_eq!(review.findings[0].title, "hardcoded secret");
     assert!(
-        review.summary.contains("- invalid_candidate: 1"),
+        review
+            .summary
+            .contains("**Dropped candidates:** invalid_candidate 1"),
         "syntax-fault item counted as decode drop"
     );
     assert!(
@@ -2515,7 +2523,9 @@ async fn recovery_scanner_ignores_delimiters_inside_strings() {
     );
     assert_eq!(review.findings[0].title, r#"a, b ] c } [ "q ] , [" end"#);
     assert!(
-        review.summary.contains("- invalid_candidate: 1"),
+        review
+            .summary
+            .contains("**Dropped candidates:** invalid_candidate 1"),
         "only the syntax-broken sibling counts as a decode drop"
     );
     assert!(
@@ -2558,7 +2568,9 @@ async fn truncated_final_syntax_item_drops_and_sibling_publishes() {
     );
     assert_eq!(review.findings[0].title, "hardcoded secret");
     assert!(
-        review.summary.contains("- invalid_candidate: 1"),
+        review
+            .summary
+            .contains("**Dropped candidates:** invalid_candidate 1"),
         "truncated tail counted as decode drop"
     );
     assert!(
