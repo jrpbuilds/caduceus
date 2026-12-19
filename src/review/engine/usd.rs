@@ -167,6 +167,120 @@ fn judge_from_work(usage: &TokenUsage, rates: &UsdRates) -> (u64, CostSource, bo
     (micro_usd, source, usage.legs_complete)
 }
 
+/// Billed-equivalent tokens for one response (reporting only):
+/// the quantities [`judge_from_work`] prices, re-expressed in
+/// input-rate tokens so cache legs weight by their catalogue
+/// rate ratios (`cache_read_nano / input_nano`,
+/// `cache_write_nano / input_nano`) instead of counting at par.
+/// Upstream-reported responses convert the reported micro-USD
+/// at the standard input rate; a declared-free model
+/// (input rate 0) counts at par via `countable_tokens`.
+/// Returns `(figure, incomplete)`: `figure` is `None` when no
+/// usable usage or no rate card exists; `incomplete` is true
+/// when a usage was present but its legs neither fully
+/// reported nor reconciled to the reported total, or no
+/// figure could be formed from it — the caller discloses the
+/// count beside the pooled figure. Pure telemetry: never
+/// consulted by any wall, pool, or ceiling.
+pub fn billed_equivalent_tokens(
+    usage: Option<&TokenUsage>,
+    rates: Option<&UsdRates>,
+) -> (Option<u64>, bool) {
+    let Some(usage) = usage else {
+        return (None, false);
+    };
+    // Reconciliation identity, not the `legs_complete` flag
+    // (which demands every leg be reported and is false on the
+    // vast majority of live responses): the leg-priced figure
+    // is exact when all five legs were reported, or when the
+    // reported legs reconcile to the reported total — an
+    // unreported cache-write leg is then pinned at zero by
+    // the identity itself.
+    let all_legs = usage.input_uncached.is_some()
+        && usage.cache_read.is_some()
+        && usage.cache_write.is_some()
+        && usage.output_visible.is_some()
+        && usage.reasoning.is_some();
+    let reconciled = usage.total_tokens.is_some_and(|total| {
+        usage
+            .input_uncached
+            .unwrap_or(0)
+            .saturating_add(usage.cache_read.unwrap_or(0))
+            .saturating_add(usage.cache_write.unwrap_or(0))
+            .saturating_add(usage.output_visible.unwrap_or(0))
+            .saturating_add(usage.reasoning.unwrap_or(0))
+            == total
+    });
+    let incomplete = !(all_legs || reconciled);
+    let Some(rates) = rates else {
+        return (None, true);
+    };
+    let has_token_basis = usage.prompt_tokens.is_some()
+        || usage.completion_tokens.is_some()
+        || usage.total_tokens.is_some();
+    if !has_token_basis && usage.upstream_micro_usd.is_none() {
+        return (None, true);
+    }
+    let billable_input = usage.prompt_tokens.unwrap_or_else(|| {
+        usage
+            .input_uncached
+            .unwrap_or(0)
+            .saturating_add(usage.cache_read.unwrap_or(0))
+            .saturating_add(usage.cache_write.unwrap_or(0))
+    });
+    let use_long = rates
+        .long_context
+        .as_ref()
+        .is_some_and(|lc| lc.threshold_tokens > 0 && billable_input >= lc.threshold_tokens);
+    let (input_rate, cache_read_rate, cache_write_rate, output_rate, reasoning_rate) =
+        effective_rates(rates, use_long);
+    // Upstream rung: convert the reported figure at the
+    // standard input rate (micro-USD × 10⁹ recovers the
+    // Σ qty × rate_nano scale `price_micro` divides back out).
+    // The reported figure needs no leg reconstruction, so the
+    // conversion is exact (incomplete = false); only the
+    // declared-free fallback below reconstructs at par.
+    if let Some(upstream) = usage.upstream_micro_usd {
+        if input_rate == 0 {
+            return (Some(super::r#loop::countable_tokens(usage)), incomplete);
+        }
+        let equiv = (upstream as u128 * 1_000_000_000) / input_rate as u128;
+        return (Some(u64::try_from(equiv).unwrap_or(u64::MAX)), false);
+    }
+    if input_rate == 0 {
+        return (Some(super::r#loop::countable_tokens(usage)), incomplete);
+    }
+    // Rung 4 mirror: total-only quantities convert at the max
+    // standard rate, exactly as the judge prices them.
+    if usage.prompt_tokens.is_none()
+        && usage.completion_tokens.is_none()
+        && usage.output_visible.is_none()
+        && usage.input_uncached.is_none()
+    {
+        let total = usage.total_tokens.unwrap_or(0) as u128;
+        let equiv = total * input_rate.max(output_rate) as u128 / input_rate as u128;
+        return (Some(u64::try_from(equiv).unwrap_or(u64::MAX)), incomplete);
+    }
+    let input_qty = usage
+        .input_uncached
+        .unwrap_or_else(|| usage.prompt_tokens.unwrap_or(0));
+    let output_qty = usage
+        .output_visible
+        .unwrap_or_else(|| usage.completion_tokens.unwrap_or(0));
+    let weighted: u128 = [
+        (input_qty, input_rate),
+        (usage.cache_read.unwrap_or(0), cache_read_rate),
+        (usage.cache_write.unwrap_or(0), cache_write_rate),
+        (output_qty, output_rate),
+        (usage.reasoning.unwrap_or(0), reasoning_rate),
+    ]
+    .iter()
+    .map(|(tokens, rate_nano)| *tokens as u128 * *rate_nano as u128)
+    .sum();
+    let equiv = weighted / input_rate as u128;
+    (Some(u64::try_from(equiv).unwrap_or(u64::MAX)), incomplete)
+}
+
 /// Per-leg standard rates with documented defaults applied
 /// (cache_write ← input, reasoning ← output) and the
 /// long-context tier substituted per-leg when selected.

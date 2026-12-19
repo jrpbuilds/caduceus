@@ -1013,6 +1013,32 @@ pub async fn run_engine<C: ChatClient>(
     // field under the D7-27 composition, never the raw note.
     let summary_degraded = degraded_reason.clone();
 
+    // Billed-equivalent reporting figure (telemetry only):
+    // each stage's responses converted at its own model's
+    // catalogue ratios. Nothing here feeds a wall, pool, or
+    // ceiling — the figure surfaces in the spend footer only.
+    let mut billed_equiv_tokens: Option<u64> = None;
+    let mut billed_equiv_incomplete_n: u32 = 0;
+    let mut fold_billed =
+        |responses: &[Option<TokenUsage>], rates: Option<&crate::infra::config::UsdRates>| {
+        for response in responses {
+            let (equiv, incomplete) = usd::billed_equivalent_tokens(response.as_ref(), rates);
+            if let Some(equiv) = equiv {
+                billed_equiv_tokens =
+                    Some(billed_equiv_tokens.unwrap_or(0).saturating_add(equiv));
+            }
+            if incomplete {
+                billed_equiv_incomplete_n = billed_equiv_incomplete_n.saturating_add(1);
+            }
+        }
+    };
+    fold_billed(&outcome.usage_responses, finder_rates);
+    for verified in &verified_all {
+        fold_billed(&verified.usage, verifier_rates);
+    }
+    if synth_stage.attempts > 0 && !synth_no_response {
+        fold_billed(std::slice::from_ref(&synth_stage.usage), finder_rates);
+    }
     let meta = synth::build_meta(
         finder_model,
         verifier_model,
@@ -1044,6 +1070,8 @@ pub async fn run_engine<C: ChatClient>(
             .estimated_micro
             .saturating_add(verifier_usd.estimated_micro)
             .saturating_add(synth_usd.estimated_micro),
+        billed_equiv_tokens,
+        billed_equiv_incomplete_n,
     );
 
     // Drop histogram: finder drops merged with gate drops
@@ -1150,6 +1178,8 @@ pub async fn run_engine<C: ChatClient>(
             .micro_usd
             .saturating_add(verifier_usd.micro_usd)
             .saturating_add(synth_usd.micro_usd),
+        leg_weight_stage: capture::LEG_WEIGHT_STAGE_REPORTING.to_string(),
+        leg_weight_stamp: capture::leg_weight_stamp(finder_rates, verifier_rates),
     });
 
     validate_review_result_v3(&result).map_err(|e| {

@@ -84,6 +84,8 @@ fn meta() -> RunMetaV3 {
         usd_upstream_micro: 0,
         usd_computed_micro: 0,
         usd_estimated_micro: 0,
+        billed_equiv_tokens: None,
+        billed_equiv_incomplete_n: 0,
     }
 }
 
@@ -243,6 +245,8 @@ fn capture() -> CaptureRecord {
         ceiling_pre_gate: false,
         review_usd_ceiling_micro: 0,
         pooled_judged_micro_usd: 0,
+        leg_weight_stage: String::new(),
+        leg_weight_stamp: caduceus::review::engine::capture::LegWeightStamp::default(),
     }
 }
 

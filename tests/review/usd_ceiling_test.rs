@@ -17,7 +17,8 @@ use caduceus::review::engine::prep::{build_prep, PrepBundle, PrepInputs};
 use caduceus::review::engine::synth::SYNTH_INSTRUCTION;
 use caduceus::review::engine::tools::RepoTools;
 use caduceus::review::engine::usd::{
-    affordable_tokens, format_micro_usd, judge_response, CostSource, UsdAccumulator,
+    affordable_tokens, billed_equivalent_tokens, format_micro_usd, judge_response, CostSource,
+    UsdAccumulator,
 };
 use caduceus::review::engine::{run_engine, EngineInputs};
 use caduceus::review::{RepositoryId, ReviewTarget, TokenUsage};
@@ -71,6 +72,92 @@ fn worked_example_judges_identically_at_standard_rates() {
     );
     assert_eq!(source, CostSource::Computed);
     assert!(complete);
+}
+
+// ---------------------------------------------------------------------------
+// Billed-equivalent reporting pins (telemetry only)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn billed_equivalent_weights_cache_legs_at_card_ratios() {
+    let (equiv, incomplete) =
+        billed_equivalent_tokens(Some(&worked_example_usage()), Some(&standard_card()));
+    assert_eq!(equiv, Some(1_004_000), "800k + 200k×0.02 + 40k×4 + 10k×4");
+    assert!(!incomplete);
+}
+
+#[test]
+fn billed_equivalent_reconciled_legs_are_exact_despite_flag() {
+    let mut usage = worked_example_usage();
+    usage.cache_write = None;
+    usage.legs_complete = false;
+    let (equiv, incomplete) =
+        billed_equivalent_tokens(Some(&usage), Some(&standard_card()));
+    assert_eq!(equiv, Some(1_004_000));
+    assert!(!incomplete, "legs reconcile to the total: write pinned at 0");
+}
+
+#[test]
+fn billed_equivalent_incomplete_when_legs_do_not_reconcile() {
+    let mut usage = worked_example_usage();
+    usage.cache_read = None;
+    usage.legs_complete = false;
+    let (equiv, incomplete) =
+        billed_equivalent_tokens(Some(&usage), Some(&standard_card()));
+    assert_eq!(equiv, Some(1_000_000), "unreported cache leg prices at 0");
+    assert!(incomplete);
+}
+
+#[test]
+fn billed_equivalent_unavailable_shapes() {
+    let card = standard_card();
+    assert_eq!(billed_equivalent_tokens(None, Some(&card)), (None, false));
+    assert_eq!(
+        billed_equivalent_tokens(Some(&worked_example_usage()), None),
+        (None, true),
+        "usage without a rate card forms no figure"
+    );
+    let blind = TokenUsage::default();
+    assert_eq!(
+        billed_equivalent_tokens(Some(&blind), Some(&card)),
+        (None, true),
+        "usage without any token basis forms no figure"
+    );
+}
+
+#[test]
+fn billed_equivalent_upstream_converts_at_input_rate() {
+    let mut usage = worked_example_usage();
+    usage.upstream_micro_usd = Some(300);
+    let (equiv, incomplete) =
+        billed_equivalent_tokens(Some(&usage), Some(&standard_card()));
+    assert_eq!(equiv, Some(1_000), "300 µUSD at the 300 nano/token input rate");
+    assert!(!incomplete, "reported figure needs no leg reconstruction");
+}
+
+#[test]
+fn billed_equivalent_total_only_and_free_model() {
+    let total_only = TokenUsage {
+        total_tokens: Some(1_000),
+        ..TokenUsage::default()
+    };
+    let (equiv, incomplete) =
+        billed_equivalent_tokens(Some(&total_only), Some(&standard_card()));
+    assert_eq!(equiv, Some(4_000), "total at the max standard rate (rung-4 mirror)");
+    assert!(incomplete);
+
+    let free = UsdRates {
+        input_nano: 0,
+        cache_read_nano: 0,
+        cache_write_nano: None,
+        output_nano: 0,
+        reasoning_nano: None,
+        long_context: None,
+    };
+    let (equiv, incomplete) =
+        billed_equivalent_tokens(Some(&worked_example_usage()), Some(&free));
+    assert_eq!(equiv, Some(1_050_000), "declared-free model counts at par");
+    assert!(!incomplete);
 }
 
 #[test]

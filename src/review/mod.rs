@@ -740,6 +740,18 @@ pub struct RunMetaV3 {
     pub usd_computed_micro: u64,
     #[serde(default)]
     pub usd_estimated_micro: u64,
+    /// Reporting-only billed-equivalent pooled tokens: legs
+    /// weighted at catalogue rate ratios, expressed in
+    /// input-rate tokens. `None` when no response could be
+    /// converted (no usage or no rate card). Never judged —
+    /// no wall, pool, or ceiling reads this figure.
+    #[serde(default)]
+    pub billed_equiv_tokens: Option<u64>,
+    /// Responses whose usage legs were incomplete (or yielded
+    /// no billed-equivalent figure), disclosed beside the
+    /// figure against `usage_calls_total` in the spend footer.
+    #[serde(default)]
+    pub billed_equiv_incomplete_n: u32,
 }
 
 /// v2 review payload. `verdict` is the wire copy of
@@ -1054,6 +1066,8 @@ pub fn migrate_v2_to_v3(v2: ReviewResultV2) -> ReviewResultV3 {
             usd_upstream_micro: 0,
             usd_computed_micro: 0,
             usd_estimated_micro: 0,
+            billed_equiv_tokens: None,
+            billed_equiv_incomplete_n: 0,
         },
     }
 }

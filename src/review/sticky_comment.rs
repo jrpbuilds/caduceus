@@ -984,6 +984,18 @@ pub fn render_sticky_comment_v3(input: &RenderInputV3<'_>) -> String {
                     ));
                 }
             }
+            // Reporting-only billed-equivalent figure (legs at
+            // catalogue ratios, input-rate tokens). Native rows
+            // always stamp the counts; migrated rows carry
+            // `None` and omit the line.
+            if let Some(equiv) = meta.billed_equiv_tokens {
+                footer.push_str(&format!(
+                    "Billed-equivalent ≈ {} tokens at catalogue input rate (cache legs at catalogue ratios; legs incomplete in {} of {} responses)\n",
+                    crate::review::engine::usd::group_thousands(equiv),
+                    meta.billed_equiv_incomplete_n,
+                    meta.usage_calls_total
+                ));
+            }
         }
         if !input.show_spend {
             footer.push('\n');

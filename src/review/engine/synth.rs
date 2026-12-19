@@ -942,6 +942,8 @@ pub fn build_meta(
     usd_upstream_micro: u64,
     usd_computed_micro: u64,
     usd_estimated_micro: u64,
+    billed_equiv_tokens: Option<u64>,
+    billed_equiv_incomplete_n: u32,
 ) -> RunMetaV3 {
     RunMetaV3 {
         engine_version: ENGINE_VERSION.to_string(),
@@ -966,5 +968,7 @@ pub fn build_meta(
         usd_upstream_micro,
         usd_computed_micro,
         usd_estimated_micro,
+        billed_equiv_tokens,
+        billed_equiv_incomplete_n,
     }
 }
