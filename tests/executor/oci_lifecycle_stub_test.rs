@@ -295,6 +295,7 @@ case "$1" in
   inspect)
     if [ -n "$STUB_INSPECT_PRESENT" ]; then echo "container still present"; else echo "container not found" >&2; exit 1; fi ;;
   logs)
+    if [ -n "$STUB_LOGS_HANG_AFTER_EOF" ]; then exec 1>&- 2>&-; sleep 60; fi
     if [ -n "$STUB_LOG_TEXT" ]; then echo "$STUB_LOG_TEXT" >&2; fi
     if [ -n "$STUB_LOGS_HANG" ]; then sleep "$STUB_LOGS_HANG"; fi
     if [ -n "$STUB_LOG_BYTES" ]; then
@@ -350,6 +351,7 @@ impl Drop for StubEngine {
         std::env::remove_var("STUB_LOG_TAIL_TEXT");
         std::env::remove_var("STUB_LOG_BYTES");
         std::env::remove_var("STUB_LOGS_HANG");
+        std::env::remove_var("STUB_LOGS_HANG_AFTER_EOF");
         std::env::remove_var("STUB_STOP_FAIL");
         std::env::remove_var("STUB_START_FAIL");
         std::env::remove_var("STUB_KILL_FAIL");
@@ -1271,5 +1273,40 @@ async fn capture_timeout_returns_partial_tail() {
     assert!(
         body.contains("stub-partial-tail"),
         "run_id missing from warnings: {body}"
+    );
+}
+
+/// Gen-1 blocking regression: a `logs` child that closes its
+/// stdout/stderr and then hangs must not block capture (and thus
+/// teardown) forever — the deadline bounds the child wait too.
+#[tokio::test]
+#[serial]
+async fn logs_child_hang_after_eof_stays_bounded() {
+    let mut cfg = Config::test_defaults(Path::new("/tmp"));
+    if let Some(sandbox) = cfg.sandbox.as_mut() {
+        sandbox.kill_timeout_seconds = 1;
+        sandbox.stop_timeout_seconds = 1;
+    }
+    let _stub = StubEngine::new();
+    std::env::set_var("STUB_LOGS_HANG_AFTER_EOF", "1");
+    let state = Arc::new(FakeOciRunState::new());
+    let spec = test_spec("stub-logs-eof-hang");
+
+    let started = std::time::Instant::now();
+    let outcome = run_lifecycle(
+        &cfg,
+        &spec,
+        state,
+        CancellationToken::new(),
+        CancellationToken::new(),
+    )
+    .await
+    .expect("bounded capture completes despite hung logs child");
+    let elapsed = started.elapsed();
+
+    assert_eq!(outcome.status, 0, "stub wait prints 0");
+    assert!(
+        elapsed < Duration::from_secs(20),
+        "eof-then-hang logs child must stay bounded by capture_timeout, elapsed={elapsed:?}"
     );
 }

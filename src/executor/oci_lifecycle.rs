@@ -538,6 +538,17 @@ async fn capture_engine_logs(
             },
         }
     }
+    if !timed_out
+        && tokio::time::timeout_at(deadline.deadline(), child.wait())
+            .await
+            .is_err()
+    {
+        // EOF reached but the `logs` child itself has not exited
+        // (it closed its stdio and hangs): the capture deadline
+        // still bounds the wait so teardown is never blocked —
+        // fall into the same timeout finalize path below.
+        timed_out = true;
+    }
     if timed_out {
         // Dropping `child` (`kill_on_drop`) stops the drain; bytes
         // already flushed stay as the partial diagnostic log, and
@@ -552,7 +563,6 @@ async fn capture_engine_logs(
             "OCI diagnostic capture timed out; keeping partial log"
         );
     } else {
-        let _ = child.wait().await;
         let _ = crate::worker::supervisor::truncate_transcript(&path, OCI_DIAGNOSTIC_MAX_BYTES);
         match writer.finalize() {
             Ok(()) => {}
@@ -585,10 +595,15 @@ async fn capture_engine_logs(
 /// Scrub a diagnostic tail before it crosses from the 0o600
 /// per-run `engine.log` into wider-retention daemon logs
 /// (CAD-161): the same boundary provider error excerpts pass
-/// (`scrub` + registered secret values). The on-disk capture is
-/// unchanged.
+/// (`scrub` + registered secret values), plus control-character
+/// neutralization so the field stays single-line even under a
+/// non-JSON formatter. The on-disk capture is unchanged.
 fn diagnostic_tail_for_log(tail: &str) -> String {
-    crate::infra::error::redact_registered_values(&crate::infra::error::scrub(tail))
+    let scrubbed = crate::infra::error::redact_registered_values(&crate::infra::error::scrub(tail));
+    scrubbed
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect()
 }
 
 fn spawn_heartbeat(
