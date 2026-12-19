@@ -248,10 +248,8 @@ async fn hybrid_identical_republish_neither_patches_nor_renotifies() {
     let state = state_with(Some(901), Some(Verdict::Pass));
     let input = hybrid_input(&review, 2);
     let sticky_body = render_sticky_comment(&input);
-    let notify_body = sticky_body.replace(
-        &marker_for_generation(2),
-        &notify_marker_for_generation(2),
-    );
+    let notify_body =
+        sticky_body.replace(&marker_for_generation(2), &notify_marker_for_generation(2));
     gh.mount_paged(
         LIST_PATH,
         vec![serde_json::json!([comment_json(902, &notify_body)])],
@@ -296,8 +294,7 @@ async fn hybrid_crash_heal_creates_only_the_missing_notify() {
     let state = state_with(Some(901), Some(Verdict::Pass));
     let input = hybrid_input(&review, 2);
     let sticky_body = render_sticky_comment(&input);
-    gh.mount_paged(LIST_PATH, vec![serde_json::json!([])])
-        .await;
+    gh.mount_paged(LIST_PATH, vec![serde_json::json!([])]).await;
     gh.mount_status(
         "GET",
         &single_path(901),
@@ -376,8 +373,7 @@ async fn hybrid_adopts_latest_gen_from_new_comment_history() {
 #[tokio::test]
 async fn hybrid_gone_sticky_recreates_and_still_notifies() {
     let gh = MockGitHub::start().await;
-    gh.mount_paged(LIST_PATH, vec![serde_json::json!([])])
-        .await;
+    gh.mount_paged(LIST_PATH, vec![serde_json::json!([])]).await;
     gh.mount_status("GET", &single_path(901), 404, comment_json(901, ""))
         .await;
     gh.mount_status("POST", LIST_PATH, 201, comment_json(910, ""))
@@ -399,7 +395,9 @@ async fn hybrid_gone_sticky_recreates_and_still_notifies() {
     .expect("publish succeeds");
     assert_eq!(
         outcome,
-        StickyOutcome::CommentGoneRecreated { new_comment_id: 910 }
+        StickyOutcome::CommentGoneRecreated {
+            new_comment_id: 910
+        }
     );
     let counts = gh.counts();
     assert_eq!(counts.post, 2, "recreated sticky + notify on flip");
@@ -533,10 +531,9 @@ async fn generation_search_jumps_to_last_page_beyond_cap() {
         .count();
     assert_eq!(gets, 2, "page 1 (learns rel=last) + last page only");
     assert!(
-        received.iter().any(|req| req
-            .url
-            .query_pairs()
-            .any(|(k, v)| k == "page" && v == "25")),
+        received
+            .iter()
+            .any(|req| req.url.query_pairs().any(|(k, v)| k == "page" && v == "25")),
         "the last page was actually requested"
     );
 }
@@ -571,9 +568,10 @@ async fn notify_generation_search_skips_sticky_marker() {
     let gh = MockGitHub::start().await;
     gh.mount_paged(
         LIST_PATH,
-        vec![serde_json::json!([
-            comment_json(901, &format!("sticky\n{}\nbody", marker_for_generation(2)))
-        ])],
+        vec![serde_json::json!([comment_json(
+            901,
+            &format!("sticky\n{}\nbody", marker_for_generation(2))
+        )])],
     )
     .await;
     let (client, _cfg) = mock_client(&gh);
@@ -587,14 +585,9 @@ async fn notify_generation_search_skips_sticky_marker() {
     .await
     .expect("search succeeds");
     assert_eq!(found, None, "sticky gen marker is not a notify comment");
-    let latest = find_sticky_comment_by_marker(
-        &client,
-        "octocat",
-        "hello-world",
-        42,
-        MarkerTarget::Latest,
-    )
-    .await
-    .expect("search succeeds");
+    let latest =
+        find_sticky_comment_by_marker(&client, "octocat", "hello-world", 42, MarkerTarget::Latest)
+            .await
+            .expect("search succeeds");
     assert_eq!(latest, Some(901), "sticky lane still adopts the sticky");
 }
