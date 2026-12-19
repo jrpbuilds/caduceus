@@ -142,6 +142,15 @@ pub enum Command {
         #[arg(long, default_value_t = false)]
         dry_run: bool,
     },
+    /// Run one review engine pass in-process from the
+    /// container contract env (OCI worker mode, slice 2/5):
+    /// reads the input envelope at `CADUCEUS_INPUT_PATH`,
+    /// runs the engine over the mirror at `CADUCEUS_REPO_PATH`,
+    /// and writes the output envelope to
+    /// `CADUCEUS_RESULT_PATH`. No flags — the env vars and
+    /// envelopes are the whole configuration; see
+    /// `review::engine::worker_run`.
+    WorkerRun,
     /// Inspect or mutate the issue queue (`show` is the default).
     Queue {
         #[command(subcommand)]
@@ -310,6 +319,24 @@ pub fn run() -> CaduceusResult<()> {
             older_than_days,
             dry_run,
         }) => run_worktree_gc(older_than_days, dry_run),
+        Some(Command::WorkerRun) => {
+            // Container-side engine entry (OCI slice 2/5):
+            // deliberately no Config load — the stanza env
+            // vars and envelopes ARE the configuration, and
+            // a config/env-file read here would pull daemon
+            // state into the container. Multi-threaded
+            // runtime mirrors the tick so engine subprocess
+            // helpers keep their executor assumptions.
+            let runtime = tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+                .map_err(|err| {
+                    caduceus::infra::error::CaduceusError::Other(format!(
+                        "worker-run: build tokio runtime: {err}"
+                    ))
+                })?;
+            runtime.block_on(caduceus::review::engine::worker_run::run_worker_run())
+        }
         Some(Command::Run { loop_mode }) => {
             // Resolve the config through the same env-aware
             // chain the other subcommands use. Cron never sets

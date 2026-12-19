@@ -8,6 +8,20 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/).
 
 ### Added
 
+- **OCI worker-run entrypoint (slice 2/5).** `caduceus worker-run`
+  runs the review engine in-process inside the sandbox container
+  from a host-written input envelope (`CADUCEUS_INPUT_PATH`) and
+  the slice-1 stanza env (`CADUCEUS_SANDBOX_MODEL` / `_BASE_URL` /
+  `_VERIFIER_MODEL`, dedicated `CADUCEUS_WORKER_LLM_API_KEY`),
+  writing the bound output envelope (`run_id` + `head_sha` echo)
+  to `CADUCEUS_RESULT_PATH`. Fail-loud on any missing env var,
+  envelope field, or model mismatch — never a silent default, and
+  the host key never satisfies the worker slot. Per the slice-1
+  C1 ruling (omit-and-disclose), the redaction secret stays
+  host-side in OCI mode: tool-result redaction does not apply
+  inside the container (see `docs/auto-review.md`). The RepoTools
+  git argv surface was audited for the in-container exposure (C5)
+  and pinned by tests.
 - **Zero-Ok honest partial posting (L4 S5).** A review where no
   finder lane ran Ok and static analysis found nothing no
   longer refuses publication (`NoPublish`): it posts an

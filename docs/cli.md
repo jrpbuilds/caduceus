@@ -11,6 +11,7 @@ caduceus doctor [--json] [--skip-canary] [--canary-image IMG]
               [--config-check] [--config PATH]
               [--llm-probe] [--record-thinking CLASS]
 caduceus worktree-gc [--older-than-days N] [--dry-run]
+caduceus worker-run                         # OCI worker mode (env-contract only)
 caduceus queue                              # list (default)
 caduceus queue show [<owner/repo#n>] [--json]
 caduceus queue reset <owner/repo#n> [--dry-run] [--json]
@@ -142,6 +143,20 @@ Sweep stale worktrees across every watched repository, defaulting to an age
 threshold of 30 days. `--dry-run` reports eligible worktrees without removing
 them. The sweep takes the daemon lock and refuses to run while another tick
 holds it.
+
+## worker-run
+
+Run one review engine pass in-process from the container
+contract env (OCI worker mode, slice 2/5). Reads the input
+envelope at `CADUCEUS_INPUT_PATH`, runs the engine over the
+mirror at `CADUCEUS_REPO_PATH` using `CADUCEUS_SANDBOX_MODEL` /
+`CADUCEUS_SANDBOX_BASE_URL` / `CADUCEUS_SANDBOX_VERIFIER_MODEL`
+and `CADUCEUS_WORKER_LLM_API_KEY`, and writes the output
+envelope to `CADUCEUS_RESULT_PATH`. Takes no flags; missing
+env vars or envelope fields fail loudly with the variable or
+field named on stderr. See `docs/auto-review.md`
+("OCI worker mode") for the contract and the C1 redaction
+parity delta.
 
 ## queue / queue show [<owner/repo#n>] [--json]
 

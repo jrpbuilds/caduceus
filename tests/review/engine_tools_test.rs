@@ -878,3 +878,16 @@ async fn file_diff_withholds_deleted_content_and_redacts_credentials() {
         leak.text
     );
 }
+
+/// C5 argv-audit pin (#711): model-supplied paths with a
+/// leading-dash component are refused at the RepoTools gate
+/// (`path_rejection_reason`) before any git argv is built, so
+/// option injection through a path argument cannot occur.
+#[tokio::test]
+async fn dash_leading_paths_are_rejected() {
+    let root = tempdir("tools-dash-path");
+    let (tools, _base, _head) = setup_tools(&root).await;
+    assert!(tools.read_file("-rf").await.is_err());
+    assert!(tools.read_file("-").await.is_err());
+    assert!(tools.read_file("src/-main.rs").await.is_err());
+}
