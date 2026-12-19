@@ -123,6 +123,10 @@ name = "eval_harness_test"
 path = "tests/review/eval_harness_test.rs"
 
 [[test]]
+name = "paired_replay_test"
+path = "tests/replay/paired_replay_test.rs"
+
+[[test]]
 name = "eval_seed_corpus_test"
 path = "tests/review/eval_seed_corpus_test.rs"
 
