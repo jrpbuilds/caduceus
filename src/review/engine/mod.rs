@@ -1161,9 +1161,11 @@ pub async fn run_engine<C: ChatClient>(
     };
 
     // T5c remainder (#737): the synth usage list mirrors the
-    // retained completed-call row (a `None` placeholder when a
-    // launched send failed before any response); empty when
-    // synth never launched. The meta pooling above is unchanged.
+    // retained completed-call row (a `None` placeholder when
+    // no launched send produced a usable usage row — all
+    // failed before a response, or the response carried no
+    // usage); empty when synth never launched. The meta
+    // pooling above is unchanged.
     let synth_usage_responses = if synth_stage.attempts == 0 {
         Vec::new()
     } else {
