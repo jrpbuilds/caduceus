@@ -45,6 +45,22 @@ pub trait AuthProvider: Send + Sync + fmt::Debug {
         Box::pin(async move { self.bearer(repo).map(str::to_owned) })
     }
 
+    /// Credential for `repo` after the server refused
+    /// `rejected` with 401: invalidate the cached credential
+    /// that produced `rejected` and resolve a fresh one
+    /// (refresh-retry-once, R29/S3.1a). The default returns
+    /// `None` — a static credential has nothing to rotate, so
+    /// PAT requests surface the 401 unchanged. Implementations
+    /// must never return `rejected` itself; the transport
+    /// treats an equal return as "no refresh".
+    fn bearer_after_rejection<'a>(
+        &'a self,
+        _repo: &'a RepositoryId,
+        _rejected: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Option<String>> + Send + 'a>> {
+        Box::pin(async move { None })
+    }
+
     /// Repositories visible to this credential, for API-based
     /// repo discovery when no explicit repo list is configured.
     /// `max_pages` is the caller's configured discovery page

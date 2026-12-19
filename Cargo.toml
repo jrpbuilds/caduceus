@@ -167,6 +167,10 @@ name = "sticky_verdict_first_test"
 path = "tests/review/sticky_verdict_first_test.rs"
 
 [[test]]
+name = "sticky_hybrid_test"
+path = "tests/review/sticky_hybrid_test.rs"
+
+[[test]]
 name = "engine_slice_test"
 path = "tests/review/engine_slice_test.rs"
 
@@ -671,6 +675,10 @@ name = "config_token_resolution_test"
 path = "tests/state/config_token_resolution_test.rs"
 
 [[test]]
+name = "token_gh_warning_test"
+path = "tests/config/token_gh_warning_test.rs"
+
+[[test]]
 name = "validate_test"
 path = "tests/state/validate_test.rs"
 
@@ -817,6 +825,10 @@ path = "tests/github/app_tick_auth_test.rs"
 [[test]]
 name = "app_transport_guard_test"
 path = "tests/github/app_transport_guard_test.rs"
+
+[[test]]
+name = "app_401_refresh_test"
+path = "tests/github/app_401_refresh_test.rs"
 
 [[test]]
 name = "http_cache_bounds_test"

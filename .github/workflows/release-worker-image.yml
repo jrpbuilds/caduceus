@@ -91,3 +91,141 @@ jobs:
             # release yet; the digest is always in the workflow summary.
             echo "note: GitHub release for $GITHUB_REF_NAME not found yet; digest is recorded in the workflow summary" >> "$GITHUB_STEP_SUMMARY"
           fi
+
+  publish-worker:
+    # V3 production worker image (#713, aligns #705): the
+    # release binary is staged into
+    # `plugin-assets/worker-image/` (git-ignored there) and
+    # the image is built + pushed to GHCR. The echoed pin is
+    # DIGEST-ONLY (`ghcr.io/jrpbuilds/caduceus-worker@sha256:<digest>`)
+    # — the only ref form the shipped `sandbox.image`
+    # validator accepts; never emit a `:tag@` form here.
+    if: github.repository == 'jrpbuilds/caduceus'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Install stable Rust
+        run: |
+          set -euo pipefail
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+            | sh -s -- -y --default-toolchain stable --profile minimal
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+
+      - name: Cache cargo registry and target
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build release binary and stage it
+        run: |
+          set -euo pipefail
+          cargo build --release --locked --bin caduceus
+          cp target/release/caduceus plugin-assets/worker-image/caduceus
+          chmod 0755 plugin-assets/worker-image/caduceus
+
+      # Verify BEFORE publishing (gen-2 finding): the tag that
+      # produces the digest of record never passes ci.yml (PR /
+      # main-push triggers only), so the publish job itself
+      # must assert the contract — entrypoint, non-root USER,
+      # contents, and the named loud-fail — mirroring the
+      # oci-worker-image CI job. A failure here stops the push.
+      - name: Build worker image locally for verification
+        run: |
+          set -euo pipefail
+          docker build --pull \
+            -f plugin-assets/worker-image/Containerfile \
+            -t caduceus-worker:publish-check \
+            plugin-assets/worker-image
+
+      - name: Verify image contract before publishing
+        run: |
+          set -euo pipefail
+          entrypoint="$(docker inspect --format '{{json .Config.Entrypoint}}' caduceus-worker:publish-check)"
+          echo "entrypoint: $entrypoint"
+          [ "$entrypoint" = '["/usr/local/bin/caduceus","worker-run"]' ] || {
+            echo "expected exec-form [caduceus worker-run] entrypoint" >&2
+            exit 1
+          }
+          user="$(docker inspect --format '{{.Config.User}}' caduceus-worker:publish-check)"
+          echo "user: $user"
+          case "$user" in
+            ""|root|0|0:0)
+              echo "expected a non-root image USER" >&2
+              exit 1
+              ;;
+          esac
+          docker run --rm --entrypoint /bin/sh caduceus-worker:publish-check -c '
+            set -eu
+            test -x /usr/local/bin/caduceus
+            git --version >/dev/null
+            test -s /etc/ssl/certs/ca-certificates.crt
+            test ! -e /etc/opencode
+            test ! -e /usr/local/bin/caduceus-reviews.sh
+            uid="$(id -u)"
+            echo "container uid: $uid"
+            [ "$uid" != "0" ]
+          '
+          if out="$(docker run --rm caduceus-worker:publish-check 2>&1)"; then
+            echo "worker-run with no contract env must fail, got success: $out" >&2
+            exit 1
+          fi
+          printf '%s\n' "$out" | grep -q 'CADUCEUS_INPUT_PATH' || {
+            echo "expected the failure to name missing CADUCEUS_INPUT_PATH, got: $out" >&2
+            exit 1
+          }
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract version
+        id: version
+        run: echo "version=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
+
+      - name: Build and push worker image v3
+        id: build-worker
+        uses: docker/build-push-action@v7
+        with:
+          context: plugin-assets/worker-image
+          file: plugin-assets/worker-image/Containerfile
+          platforms: linux/amd64
+          push: true
+          tags: |
+            ghcr.io/${{ github.repository_owner }}/caduceus-worker:${{ steps.version.outputs.version }}
+            ghcr.io/${{ github.repository_owner }}/caduceus-worker:latest
+          provenance: mode=max
+          sbom: false
+
+      - name: Echo digest-only pin into workflow summary
+        run: |
+          {
+            echo "## Published caduceus-worker (v3)"
+            echo ""
+            echo "- Version: \`${{ steps.version.outputs.version }}\`"
+            echo "- Digest: \`${{ steps.build-worker.outputs.digest }}\`"
+            echo "- sandbox.image pin (digest-only): \`ghcr.io/${{ github.repository_owner }}/caduceus-worker@${{ steps.build-worker.outputs.digest }}\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Append digest-only pin to release notes (idempotent)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          digest="${{ steps.build-worker.outputs.digest }}"
+          pin="ghcr.io/${{ github.repository_owner }}/caduceus-worker@${digest}"
+          marker="Worker image (v3) digest: \`$digest\` (pin: \`$pin\`)"
+          body="$(gh release view "$GITHUB_REF_NAME" --json body -q .body 2>/dev/null || true)"
+          if [ -n "$body" ]; then
+            if ! grep -qF "$digest" <<<"$body"; then
+              gh release edit "$GITHUB_REF_NAME" --notes "$body"$'\n\n'"$marker"
+            fi
+          else
+            echo "note: GitHub release for $GITHUB_REF_NAME not found yet; digest-only pin is recorded in the workflow summary" >> "$GITHUB_STEP_SUMMARY"
+          fi

@@ -1,0 +1,62 @@
+# Caduceus OCI worker image v3 — the canonical production
+# worker image (slice 4/5, #713; aligns #705).
+#
+# Contents: the `caduceus` binary (gnu release build, staged
+# into this context as `./caduceus` by the builder — see
+# README.md), `git` for in-container `RepoTools` (V2a parity),
+# and CA roots. No opencode, no jq, no baked config, no
+# harness scripts: the binary IS the engine, entered via
+# exec-form ENTRYPOINT `caduceus worker-run` (#711).
+#
+# This is NOT the reference fixture
+# (`../worker-reference-image`, busybox contract tests) — do
+# not conflate the two images.
+#
+# Base: debian trixie-slim pinned by manifest digest
+# (verified 2026-12-19 via `podman pull` + inspect). Trixie
+# rather than bookworm: the gnu release binary (built on
+# ubuntu-24.04 runners) requires GLIBC_2.39; bookworm ships
+# glibc 2.36 and would not exec it. Trixie ships glibc 2.41.
+FROM docker.io/library/debian:trixie-slim@sha256:110eb7328fd5fe79e6ffe98b9049db1d444f645f6978f5b3575aefdf998d4dea
+
+# git: `RepoTools` shells out to git over the read-only
+# mirror. ca-certificates: HTTPS roots for any git-remote
+# operation (the binary's own LLM client carries webpki
+# roots via reqwest rustls-tls — verified in Cargo.lock —
+# so this is the git leg, not the LLM leg).
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends git ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+
+# The engine binary, staged by the build driver (release
+# workflow / CI smoke / manual build — README.md). The path
+# is fixed: the ENTRYPOINT below and the inspect pins in CI
+# both assert it.
+COPY caduceus /usr/local/bin/caduceus
+
+# Non-root runtime user (C4 pin). The shipped renderer may
+# still override with `--user <worktree-owner>` on rootful
+# modes (identity matrix in sandbox_spec); rootless modes
+# and manual runs get this user. HOME/TMPDIR point at the
+# bounded tmpfs the renderer mounts (the rootfs is
+# read-only under the executor).
+RUN chmod 0755 /usr/local/bin/caduceus \
+    && groupadd --gid 10001 caduceus \
+    && useradd --uid 10001 --gid caduceus --no-create-home \
+       --home-dir /nonexistent caduceus
+
+LABEL org.opencontainers.image.title="caduceus-worker" \
+      org.opencontainers.image.description="Caduceus first-class OCI worker: caduceus binary (worker-run) + git on debian-slim" \
+      org.opencontainers.image.source="https://github.com/jrpbuilds/caduceus"
+
+USER caduceus
+WORKDIR /tmp
+ENV HOME=/tmp TMPDIR=/tmp
+
+# Exec-form entrypoint: no shell, no harness script. The
+# daemon's binary-mode resolution emits no command override,
+# so this entrypoint is what runs; contract env
+# (CADUCEUS_INPUT_PATH / CADUCEUS_RESULT_PATH /
+# CADUCEUS_REPO_PATH + stanza CADUCEUS_SANDBOX_* + the
+# worker key) arrives via the daemon-private env file.
+ENTRYPOINT ["/usr/local/bin/caduceus", "worker-run"]

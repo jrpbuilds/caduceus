@@ -143,15 +143,12 @@ impl GitHubAppConfig {
     /// Load the PEM private key from the configured source. The
     /// returned value is secret: callers register it with
     /// `register_secret_value` and never log it. Errors name only
-    /// the source (path or env var name), never key material.
+    /// the source (path or env var name), never key material. A
+    /// key file wider than 0600 is refused before reading (S3.3);
+    /// env-sourced keys are unaffected.
     pub fn load_private_key_pem(&self, env: &dyn token::TokenEnv) -> CaduceusResult<String> {
         if let Some(path) = &self.private_key_path {
-            let pem = std::fs::read_to_string(path).map_err(|err| {
-                CaduceusError::TokenResolution(format!(
-                    "github_app private key read failed for {}: {err}",
-                    path.display()
-                ))
-            })?;
+            let pem = read_private_key_file(path)?;
             return non_empty_pem(pem).ok_or_else(|| {
                 CaduceusError::TokenResolution(format!(
                     "github_app private key at {} is empty",
@@ -201,6 +198,63 @@ fn env_name_worker_visible(name: &str, allowlist: &[String]) -> bool {
             entry == name
         }
     })
+}
+
+/// Read the PEM at *path*, refusing a file wider than 0600
+/// before any key material is read (R28 as amended, S3.3):
+/// group/other permission bits are an operator
+/// misconfiguration that fails at load rather than loading
+/// silently. The mode is taken from the opened handle so the
+/// check and the read cover the same file. Errors name only
+/// the path (and, for a refusal, the mode) — never key
+/// material.
+fn read_private_key_file(path: &Path) -> CaduceusResult<String> {
+    use std::io::Read;
+
+    let mut file = std::fs::File::open(path).map_err(|err| {
+        CaduceusError::TokenResolution(format!(
+            "github_app private key read failed for {}: {err}",
+            path.display()
+        ))
+    })?;
+    #[cfg(unix)]
+    {
+        let metadata = file.metadata().map_err(|err| {
+            CaduceusError::TokenResolution(format!(
+                "github_app private key read failed for {}: {err}",
+                path.display()
+            ))
+        })?;
+        refuse_wide_key_file(&metadata, path)?;
+    }
+    let mut pem = String::new();
+    file.read_to_string(&mut pem).map_err(|err| {
+        CaduceusError::TokenResolution(format!(
+            "github_app private key read failed for {}: {err}",
+            path.display()
+        ))
+    })?;
+    Ok(pem)
+}
+
+/// Refuse a key file carrying any group/other permission bits
+/// — wider than 0600 (R28 as amended, S3.3). 0600 and tighter
+/// (e.g. 0400) load; anything readable by group or other is
+/// refused by name and mode only.
+#[cfg(unix)]
+fn refuse_wide_key_file(metadata: &std::fs::Metadata, path: &Path) -> CaduceusResult<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let mode = metadata.permissions().mode() & 0o777;
+    if mode & 0o077 != 0 {
+        return Err(CaduceusError::TokenResolution(format!(
+            "github_app private key file {} has mode {mode:04o}; \
+             wider than 0600 refused — chmod 600 {}",
+            path.display(),
+            path.display()
+        )));
+    }
+    Ok(())
 }
 
 fn non_empty_pem(pem: String) -> Option<String> {
@@ -515,8 +569,11 @@ pub struct AutoReviewConfig {
     /// How each review generation reaches the PR.
     /// `Update` (default) PATCHes the single sticky comment in place;
     /// `NewComment` publishes a fresh comment per generation, leaving
-    /// history untouched. Absent key = `Update`; unknown value =
-    /// hard config error (the lesson).
+    /// history untouched; `UpdateNotifyOnChange` PATCHes the sticky
+    /// like `Update` and additionally publishes one fresh notify
+    /// comment on first publication and whenever the verdict differs
+    /// from the previous generation's. Absent key = `Update`;
+    /// unknown value = hard config error (the lesson).
     pub publication_mode: PublicationMode,
     /// Engine selector: `oci` (default) or `in_process`.
     pub engine: ReviewEngine,
@@ -630,15 +687,19 @@ pub enum ReviewEngine {
 }
 
 /// How each review generation reaches the PR: PATCH the single sticky
-/// comment in place (`update`, default) or publish a fresh comment per
+/// comment in place (`update`, default), publish a fresh comment per
 /// generation (`new_comment` — history stays as-is; the banner is
-/// suppressed because the fresh comment is the visibility).
+/// suppressed because the fresh comment is the visibility), or PATCH
+/// the sticky plus publish one fresh notify comment when the verdict
+/// changes (`update_notify_on_change` — the banner renders, because
+/// the sticky lane is the `update` machinery).
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PublicationMode {
     #[default]
     Update,
     NewComment,
+    UpdateNotifyOnChange,
 }
 
 /// Per-review budget posture (`auto_review.budget_preset`):
@@ -842,6 +903,13 @@ pub struct Config {
     pub comment_forbidden_strings: Vec<String>,
     pub worker_env_allowlist: Vec<String>,
     pub github_token: Option<String>,
+    /// True when `github_token` was filled by the `gh auth
+    /// token` rung during load (S3.2a deprecation tracking:
+    /// the load-time warning can precede logging setup, so
+    /// the CLI re-emits it after init from this flag).
+    /// Recomputed every load; never persisted.
+    #[serde(skip)]
+    pub github_token_from_gh_rung: bool,
     /// GitHub App installation-token auth, when a `github_app`
     /// block is configured. Takes precedence over the static token
     /// chain (see `resolve_auth_plan`).
@@ -1730,10 +1798,12 @@ impl Config {
             let publication_mode = match raw_ar.publication_mode.as_deref() {
                 None | Some("update") => PublicationMode::Update,
                 Some("new_comment") => PublicationMode::NewComment,
+                Some("update_notify_on_change") => PublicationMode::UpdateNotifyOnChange,
                 Some(other) => {
                     errors.push(format!(
                         "auto_review.publication_mode: unknown value '{other}' \
-                         (expected 'update' or 'new_comment')"
+                         (expected 'update', 'new_comment', or \
+                         'update_notify_on_change')"
                     ));
                     PublicationMode::Update
                 }
@@ -2006,6 +2076,7 @@ impl Config {
             comment_forbidden_strings,
             worker_env_allowlist,
             github_app,
+            github_token_from_gh_rung: false,
             github_token: raw.github_token.and_then(|s| {
                 let trimmed = s.trim();
                 if trimmed.is_empty() {
@@ -2125,6 +2196,7 @@ impl Config {
             comment_forbidden_strings: Vec::new(),
             worker_env_allowlist: Vec::new(),
             github_token: None,
+            github_token_from_gh_rung: false,
             github_app: None,
             git_author_name: None,
             git_author_email: None,
@@ -3026,6 +3098,7 @@ fn resolve_if_missing_with_runner(
         return Ok(());
     }
     let resolved = resolve_token_chain(cfg, env, runner)?;
+    cfg.github_token_from_gh_rung = resolved.source == TokenSource::GhCli;
     cfg.github_token = Some(resolved.token);
     tracing::info!(source = ?resolved.source, "GitHub token resolved");
     Ok(())

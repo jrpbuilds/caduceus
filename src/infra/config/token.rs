@@ -191,6 +191,14 @@ pub fn resolve_auth_plan(
     )?))
 }
 
+/// Deprecation warning emitted when the `gh auth token` rung
+/// resolves a token (Phase 3 slice S3.2a, spec R27 as
+/// amended): the rung is deprecated with load-time warnings
+/// and deleted in S3.2b. Names the deprecation and the
+/// migration paths only — never credential material (no
+/// token, no runner stderr).
+pub const GH_RUNG_DEPRECATION_WARNING: &str = "GitHub token resolved via `gh auth token`: the `gh` credential rung is deprecated and will be removed (Phase 3, S3.2b) — configure the GitHub App (`github_app`) or set `CADUCEUS_GITHUB_TOKEN` instead";
+
 /// Implementation of the documented hierarchy. Public so tests can
 /// drive it with their own env / gh fixtures.
 pub fn resolve_token_chain(
@@ -213,6 +221,20 @@ pub fn resolve_token_chain(
         Ok(out) if out.exit_status == 0 => {
             let trimmed = out.stdout.trim().to_string();
             if is_token_usable(&trimmed) {
+                // S3.2a load-time deprecation warning (spec
+                // R27 as amended): fires on every resolution
+                // that lands on the `gh` rung (config load,
+                // client construction, and readiness all
+                // funnel through this chain) so the signal
+                // persists until the operator migrates.
+                // Behaviour is otherwise unchanged; the App,
+                // YAML, and env paths return above and never
+                // reach this branch. Config-load resolutions
+                // on the CLI run path still land before
+                // logging init (their emission drops); load
+                // records the source on Config and the run
+                // arm re-emits post-init (gen-1 disposition).
+                tracing::warn!("{GH_RUNG_DEPRECATION_WARNING}");
                 return Ok(ResolvedToken::new(trimmed, TokenSource::GhCli));
             }
             Err(CaduceusError::TokenResolution(

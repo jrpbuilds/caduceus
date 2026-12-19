@@ -265,6 +265,17 @@ impl HttpCache {
         Ok(())
     }
 
+    /// Remove the entry for *key*, if any, marking the cache
+    /// dirty only when an entry was actually dropped. The
+    /// 401-refresh lane invalidates the pre-refresh conditional
+    /// entry so the retry never replays against it (R29/S3.1a).
+    pub fn invalidate(&self, key: &str) {
+        let mut guard = self.state.lock().expect("http cache lock poisoned");
+        if guard.by_key.remove(key).is_some() {
+            guard.dirty = true;
+        }
+    }
+
     /// Write the in-memory map to disk when dirty. No-op when clean.
     /// Safe to call repeatedly; the tick path flushes once at the end.
     pub fn flush(&self) -> CaduceusResult<()> {

@@ -111,6 +111,28 @@ fn repo_from_url(url: &Url) -> Option<crate::review::RepositoryId> {
     })
 }
 
+/// Repository identity for `url`: the parsed
+/// `/repos/{owner}/{repo}` identity wins; `hint` fills in only
+/// when the path names its repository without an owner/repo
+/// pair (numeric pagination URLs). Shared by credential
+/// resolution and the 401-refresh lane so both resolve the
+/// identical repository. A partially-empty parsed identity is
+/// NOT masked by the hint.
+fn repo_identity_for_url(
+    url: &Url,
+    hint: Option<&crate::review::RepositoryId>,
+) -> crate::review::RepositoryId {
+    match repo_from_url(url) {
+        Some(repo) if !repo.owner.is_empty() || !repo.repo.is_empty() => repo,
+        _ => hint
+            .cloned()
+            .unwrap_or_else(|| crate::review::RepositoryId {
+                owner: String::new(),
+                repo: String::new(),
+            }),
+    }
+}
+
 /// True when the URL path carries a `repos` segment followed
 /// by at least one more segment — i.e. the request was meant
 /// for a repository even if [`repo_from_url`] could not
@@ -357,15 +379,7 @@ impl Client {
         // `repo_from_url` cannot parse (CAD-152). A partially
         // empty parsed identity is NOT masked by the hint: it
         // stays on the refusal lane below.
-        let repo = match repo_from_url(url) {
-            Some(repo) if !repo.owner.is_empty() || !repo.repo.is_empty() => repo,
-            _ => hint
-                .cloned()
-                .unwrap_or_else(|| crate::review::RepositoryId {
-                    owner: String::new(),
-                    repo: String::new(),
-                }),
-        };
+        let repo = repo_identity_for_url(url, hint);
         let token = auth.bearer_for_repo(&repo).await;
         // A repository URL that resolves no credential goes out
         // unauthenticated — the anonymous rate-limit 403 loop.
@@ -447,25 +461,27 @@ impl Client {
     }
 
     /// Attach the resolved bearer credential for `url` to
-    /// `headers`. Same-origin only: credentials are never
-    /// sent off-origin. Under a GitHub App provider a
-    /// cross-origin request is refused with an error rather
-    /// than sent unauthenticated (#689 residual (b)) —
-    /// previously the origin gate skipped credential
-    /// attachment silently, reproducing the anonymous 403
-    /// loop with no provider warning. Other providers keep
-    /// the quiet legacy skip.
+    /// `headers`, returning the token attached (if any) so
+    /// callers can drive the 401 refresh lane (R29/S3.1a).
+    /// Same-origin only: credentials are never sent
+    /// off-origin. Under a GitHub App provider a cross-origin
+    /// request is refused with an error rather than sent
+    /// unauthenticated (#689 residual (b)) — previously the
+    /// origin gate skipped credential attachment silently,
+    /// reproducing the anonymous 403 loop with no provider
+    /// warning. Other providers keep the quiet legacy skip.
     async fn attach_bearer(
         &self,
         headers: &mut HeaderMap,
         url: &Url,
         hint: Option<&crate::review::RepositoryId>,
-    ) -> CaduceusResult<()> {
+    ) -> CaduceusResult<Option<String>> {
         if same_origin(&self.base_url, url) {
-            if let Some(token) = self.bearer_for_url(url, hint).await? {
+            let token = self.bearer_for_url(url, hint).await?;
+            if let Some(token) = &token {
                 headers.insert(AUTHORIZATION, header_value(&format!("Bearer {token}")));
             }
-            return Ok(());
+            return Ok(token);
         }
         if self.is_github_app_auth() {
             return Err(CaduceusError::Other(format!(
@@ -478,7 +494,39 @@ impl Client {
                 self.base_url.host_str().unwrap_or("?")
             )));
         }
-        Ok(())
+        Ok(None)
+    }
+
+    /// Refresh-once lane for a 401 (R29/S3.1a): under App auth,
+    /// invalidate the installation token that produced
+    /// `rejected` and resolve a fresh credential for `url`'s
+    /// repository. Returns `None` — the caller surfaces the
+    /// original 401 — for non-App providers (the PAT path is
+    /// unchanged), when the provider cannot mint a replacement
+    /// (the mint endpoint itself is never retried), or when
+    /// the replacement equals `rejected`. Never logs
+    /// credential material.
+    async fn refreshed_bearer_after_401(
+        &self,
+        url: &Url,
+        hint: Option<&crate::review::RepositoryId>,
+        rejected: &str,
+    ) -> Option<String> {
+        if !self.is_github_app_auth() {
+            return None;
+        }
+        let auth = self.auth.as_ref()?;
+        let repo = repo_identity_for_url(url, hint);
+        let fresh = auth.bearer_after_rejection(&repo, rejected).await?;
+        if fresh == rejected {
+            return None;
+        }
+        tracing::warn!(
+            event = "github_app_401_refresh",
+            path = url.path(),
+            "401 on App-authenticated request; refreshed installation credential for one retry"
+        );
+        Some(fresh)
     }
 
     /// Issue a conditional GET against *url_path* (joined onto
@@ -520,13 +568,21 @@ impl Client {
         hint: Option<&crate::review::RepositoryId>,
     ) -> CaduceusResult<Response> {
         let key = cache_key(url.as_str(), accept, self.cache_auth_discriminant());
-        let cached = self.cache.get(&key);
+        let mut cached = self.cache.get(&key);
         let mut current = url.clone();
         let mut last_status: Option<u16> = None;
         let mut last_final_url: Option<String> = None;
         let mut last_body: Option<Vec<u8>> = None;
+        // Refresh-retry-once state (R29/S3.1a): `override_bearer`
+        // carries the re-minted credential replayed at hop 0;
+        // `sent_bearer` is the token the current hop-0 attempt
+        // actually sent, so the provider evicts exactly it.
+        let mut hop = 0usize;
+        let mut refresh_attempted = false;
+        let mut override_bearer: Option<String> = None;
+        let mut sent_bearer: Option<String> = None;
 
-        for hop in 0..=MAX_REDIRECTS {
+        while hop <= MAX_REDIRECTS {
             let mut headers = HeaderMap::new();
             headers.insert(
                 USER_AGENT,
@@ -541,7 +597,14 @@ impl Client {
                 header_value(GITHUB_API_VERSION_VALUE),
             );
             if hop == 0 {
-                self.attach_bearer(&mut headers, &current, hint).await?;
+                // Hop-0-only attach: redirect hops never re-enter
+                // this block, so they carry no credential.
+                if let Some(token) = &override_bearer {
+                    headers.insert(AUTHORIZATION, header_value(&format!("Bearer {token}")));
+                    sent_bearer = Some(token.clone());
+                } else {
+                    sent_bearer = self.attach_bearer(&mut headers, &current, hint).await?;
+                }
             }
             if hop == 0 {
                 if let Some(entry) = &cached {
@@ -566,6 +629,30 @@ impl Client {
             let status = response.status().as_u16();
             last_status = Some(status);
             last_final_url = Some(current.to_string());
+
+            // Refresh-retry-once (R29/S3.1a): a 401 on the
+            // credentialed hop-0 request invalidates the cached
+            // installation token, re-mints, and replays hop 0
+            // exactly once with the fresh credential. The
+            // pre-refresh conditional entry is invalidated first,
+            // so the replay never sends its ETag. Hop ≥1 requests
+            // carry no credential, so a 401 there is never
+            // refreshed — it surfaces below like any other error.
+            if status == 401 && hop == 0 && !refresh_attempted {
+                if let Some(rejected) = sent_bearer.clone() {
+                    if let Some(fresh) = self
+                        .refreshed_bearer_after_401(&current, hint, &rejected)
+                        .await
+                    {
+                        self.cache.invalidate(&key);
+                        cached = None;
+                        override_bearer = Some(fresh);
+                        sent_bearer = None;
+                        refresh_attempted = true;
+                        continue;
+                    }
+                }
+            }
 
             // Capture headers and stream body in parallel; the
             // body reader takes ownership of the response, so the
@@ -665,6 +752,7 @@ impl Client {
                         )));
                     }
                     current = next;
+                    hop += 1;
                     continue;
                 }
                 _ => {
@@ -749,7 +837,9 @@ impl Client {
             HeaderName::from_static("content-type"),
             header_value("application/json"),
         );
-        self.attach_bearer(&mut headers, url, None).await?;
+        // POST is excluded from the 401 refresh lane here
+        // (R29/S3.1a scope); only GET/PATCH/DELETE retry.
+        let _sent_bearer = self.attach_bearer(&mut headers, url, None).await?;
         let response = self
             .inner
             .post(url.as_str())
@@ -825,37 +915,55 @@ impl Client {
             HeaderName::from_static("content-type"),
             header_value("application/json"),
         );
-        self.attach_bearer(&mut headers, url, None).await?;
-        let response = self
-            .inner
-            .patch(url.as_str())
-            .headers(headers)
-            .body(body.to_vec())
-            .send()
-            .await?;
-        let status = response.status().as_u16();
-        let headers_snapshot = response.headers().clone();
-        let body_bytes = match read_bounded_body(response).await {
-            Ok(b) => b,
-            Err(CaduceusError::Other(msg)) if msg == BODY_TOO_LARGE_SENTINEL => {
-                return Err(CaduceusError::Other(format!(
-                    "response body exceeds {} bytes",
-                    MAX_BODY_BYTES
-                )));
+        let mut sent_bearer = self.attach_bearer(&mut headers, url, None).await?;
+        // Refresh-retry-once (R29/S3.1a): a 401 invalidates the
+        // cached installation token, re-mints, and replays this
+        // PATCH exactly once; a second 401 surfaces below as an
+        // error — never a loop.
+        let mut refresh_attempted = false;
+        loop {
+            let response = self
+                .inner
+                .patch(url.as_str())
+                .headers(headers.clone())
+                .body(body.to_vec())
+                .send()
+                .await?;
+            let status = response.status().as_u16();
+            if status == 401 && !refresh_attempted {
+                if let Some(rejected) = sent_bearer.clone() {
+                    if let Some(fresh) = self.refreshed_bearer_after_401(url, None, &rejected).await
+                    {
+                        headers.insert(AUTHORIZATION, header_value(&format!("Bearer {fresh}")));
+                        sent_bearer = Some(fresh);
+                        refresh_attempted = true;
+                        continue;
+                    }
+                }
             }
-            Err(err) => return Err(err),
-        };
-        if (200..300).contains(&status) || status == 304 {
-            return Ok(Response {
-                status,
-                final_url: url.to_string(),
-                body: body_bytes,
-                headers: headers_snapshot,
-                from_cache: false,
-            });
+            let headers_snapshot = response.headers().clone();
+            let body_bytes = match read_bounded_body(response).await {
+                Ok(b) => b,
+                Err(CaduceusError::Other(msg)) if msg == BODY_TOO_LARGE_SENTINEL => {
+                    return Err(CaduceusError::Other(format!(
+                        "response body exceeds {} bytes",
+                        MAX_BODY_BYTES
+                    )));
+                }
+                Err(err) => return Err(err),
+            };
+            if (200..300).contains(&status) || status == 304 {
+                return Ok(Response {
+                    status,
+                    final_url: url.to_string(),
+                    body: body_bytes,
+                    headers: headers_snapshot,
+                    from_cache: false,
+                });
+            }
+            let text = String::from_utf8_lossy(&body_bytes).into_owned();
+            return Err(map_status(status, text));
         }
-        let text = String::from_utf8_lossy(&body_bytes).into_owned();
-        Err(map_status(status, text))
     }
 
     /// DELETE the resource at *url_path* under the configured
@@ -904,36 +1012,54 @@ impl Client {
             HeaderName::from_static("x-github-api-version"),
             header_value(GITHUB_API_VERSION_VALUE),
         );
-        self.attach_bearer(&mut headers, url, None).await?;
-        let response = self
-            .inner
-            .delete(url.as_str())
-            .headers(headers)
-            .send()
-            .await?;
-        let status = response.status().as_u16();
-        let headers_snapshot = response.headers().clone();
-        let body_bytes = match read_bounded_body(response).await {
-            Ok(b) => b,
-            Err(CaduceusError::Other(msg)) if msg == BODY_TOO_LARGE_SENTINEL => {
-                return Err(CaduceusError::Other(format!(
-                    "response body exceeds {} bytes",
-                    MAX_BODY_BYTES
-                )));
+        let mut sent_bearer = self.attach_bearer(&mut headers, url, None).await?;
+        // Refresh-retry-once (R29/S3.1a): DELETE is idempotent,
+        // so a 401 invalidates the cached installation token,
+        // re-mints, and replays this DELETE exactly once; a
+        // second 401 surfaces below as an error — never a loop.
+        let mut refresh_attempted = false;
+        loop {
+            let response = self
+                .inner
+                .delete(url.as_str())
+                .headers(headers.clone())
+                .send()
+                .await?;
+            let status = response.status().as_u16();
+            if status == 401 && !refresh_attempted {
+                if let Some(rejected) = sent_bearer.clone() {
+                    if let Some(fresh) = self.refreshed_bearer_after_401(url, None, &rejected).await
+                    {
+                        headers.insert(AUTHORIZATION, header_value(&format!("Bearer {fresh}")));
+                        sent_bearer = Some(fresh);
+                        refresh_attempted = true;
+                        continue;
+                    }
+                }
             }
-            Err(err) => return Err(err),
-        };
-        if (200..300).contains(&status) || status == 304 {
-            return Ok(Response {
-                status,
-                final_url: url.to_string(),
-                body: body_bytes,
-                headers: headers_snapshot,
-                from_cache: false,
-            });
+            let headers_snapshot = response.headers().clone();
+            let body_bytes = match read_bounded_body(response).await {
+                Ok(b) => b,
+                Err(CaduceusError::Other(msg)) if msg == BODY_TOO_LARGE_SENTINEL => {
+                    return Err(CaduceusError::Other(format!(
+                        "response body exceeds {} bytes",
+                        MAX_BODY_BYTES
+                    )));
+                }
+                Err(err) => return Err(err),
+            };
+            if (200..300).contains(&status) || status == 304 {
+                return Ok(Response {
+                    status,
+                    final_url: url.to_string(),
+                    body: body_bytes,
+                    headers: headers_snapshot,
+                    from_cache: false,
+                });
+            }
+            let text = String::from_utf8_lossy(&body_bytes).into_owned();
+            return Err(map_status(status, text));
         }
-        let text = String::from_utf8_lossy(&body_bytes).into_owned();
-        Err(map_status(status, text))
     }
 
     /// Refuse to enable auto-merge on a pull request. This is the

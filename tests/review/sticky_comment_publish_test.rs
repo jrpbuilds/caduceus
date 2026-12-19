@@ -11,7 +11,8 @@
 //!   (closed-unmerged → `PrClosedUnmerged`, zero HTTP), D (merged →
 //!   `PrMerged` under cancel-on-merge; publishes when disabled).
 //! - Voice gate: forbidden term → error before any HTTP.
-//! - Marker search: paged scan finds the marker id; page-cap error.
+//! - Marker search: paged scan finds the marker id; scans past
+//!   the former 20-page cap without wedging (#724).
 
 use caduceus::config::{Config, PublicationMode};
 use caduceus::github::merge_detect::MergeStatus;
@@ -149,24 +150,23 @@ async fn marker_search_returns_none_when_absent() {
 }
 
 #[tokio::test]
-async fn marker_search_errors_past_page_cap() {
+async fn marker_search_scans_past_former_page_cap() {
     let gh = MockGitHub::start().await;
-    // One more page than the cap; no page carries the marker, so the
-    // scan must run off the end and trip the cap error.
+    // One more page than the former cap; no page carries the marker.
+    // The scan must run off the end of the Link chain and return
+    // `None` — the old hard error past the cap wedged publication
+    // on long-lived PRs (#724).
     let pages: Vec<serde_json::Value> = (0..STICKY_MARKER_SEARCH_MAX_PAGES + 1)
         .map(|p| serde_json::json!([comment_json(p as u64, &format!("page {p} without marker"))]))
         .collect();
     gh.mount_paged("/repos/octocat/hello-world/issues/42/comments", pages)
         .await;
     let (client, _cfg) = mock_client(&gh);
-    let err =
+    let found =
         find_sticky_comment_by_marker(&client, "octocat", "hello-world", 42, MarkerTarget::Latest)
             .await
-            .expect_err("page cap trips");
-    assert!(
-        err.to_string().contains("pages"),
-        "cap error mentions pages: {err}"
-    );
+            .expect("scan completes past the former cap");
+    assert_eq!(found, None);
 }
 
 #[tokio::test]

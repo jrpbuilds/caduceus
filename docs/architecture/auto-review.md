@@ -53,7 +53,8 @@ From [`src/daemon/tick/mod.rs`](../../src/daemon/tick/mod.rs):
 - **Execution status vs verdict:** infrastructure Success/Failure vs Pass/Fail
   code outcome — never conflate (CLI separates them).
 - **Sticky comment marker:** `<!-- caduceus-auto-review -->` (generation tagged
-  when needed). `publication_mode`: `update` | `new_comment`.
+  when needed). `publication_mode`: `update` | `new_comment` |
+  `update_notify_on_change`.
 - **Forks:** fail-closed unless base repo is in
   `auto_review.fork_policy.allow_fork_prs`; allowed forks use a throwaway
   quarantine clone.

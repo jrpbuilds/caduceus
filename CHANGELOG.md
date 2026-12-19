@@ -8,6 +8,14 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/).
 
 ### Added
 
+- **`gh` credential rung deprecation warning (S3.2a).** Resolving
+  a GitHub token through `gh auth token` now logs a load-time
+  deprecation warning naming the migration (GitHub App config or
+  `CADUCEUS_GITHUB_TOKEN`); the warning never carries credential
+  material and fires only when resolution actually lands on the
+  `gh` rung — App-configured, env, and YAML paths are unaffected.
+  The rung itself is deleted in S3.2b (#701). No doctor surface
+  (Phase 3 Steps ruling).
 - **OCI worker-run entrypoint (slice 2/5).** `caduceus worker-run`
   runs the review engine in-process inside the sandbox container
   from a host-written input envelope (`CADUCEUS_INPUT_PATH`) and

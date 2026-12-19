@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
 
-use caduceus::config::{Config, RawEnv, ReviewEngine, SetupAction};
+use caduceus::config::{Config, RawEnv, ReviewEngine, SetupAction, GH_RUNG_DEPRECATION_WARNING};
 use caduceus::daemon::display;
 use caduceus::error::{CaduceusError, CaduceusResult};
 use caduceus::executor::oci::OciExecutor;
@@ -355,6 +355,13 @@ pub fn run() -> CaduceusResult<()> {
                 cfg.log_max_bytes,
                 cfg.log_keep_files,
             )?;
+            // S3.2a: the load-time gh-rung warning fired
+            // before the subscriber existed (config loads
+            // above), so re-emit it now from the flag load
+            // recorded on the Config.
+            if cfg.github_token_from_gh_rung {
+                tracing::warn!("{GH_RUNG_DEPRECATION_WARNING}");
+            }
             let (host_name, host_email) = caduceus::finalize::commit::host_git_identity();
             let name_from_tier3 = cfg.git_author_name.is_none() && host_name.is_none();
             let email_from_tier3 = cfg.git_author_email.is_none() && host_email.is_none();

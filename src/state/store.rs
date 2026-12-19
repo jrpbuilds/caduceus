@@ -101,7 +101,22 @@ use crate::infra::error::{store_version_guidance, CaduceusError, CaduceusResult}
 ///   (`m_v4_v5` precedent); the table is created by `apply_schema`
 ///   via `SCHEMA_SQL`. JSON counterpart is the new v1-born
 ///   `review_ci_rejections.json` sidecar.
-pub const SCHEMA_VERSION: i64 = 10;
+///
+/// ## v11
+///
+/// - `review_state` gains `last_published_verdict`: the verdict of
+///   the last generation whose sticky was actually published,
+///   set only at publish-terminal save (the hybrid
+///   `update_notify_on_change` notify gate reads it; the
+///   completion-step `last_verdict` write cannot serve, since it
+///   already holds the current verdict at publish time). The
+///   v10→v11 step is CONDITIONAL like v8→v9: a pre-v8 store
+///   reaches the step before `apply_schema` has created
+///   `review_state`, so the step ALTERs only when the table
+///   exists without the column. JSON counterpart needs no
+///   envelope bump: the field is additive `#[serde(default)]`
+///   on the v1-born `review_state.json` entries.
+pub const SCHEMA_VERSION: i64 = 11;
 
 /// The last schema version that is deliberately rejected instead of
 /// migrated. Keeping this explicit prevents a future schema bump from
@@ -224,6 +239,7 @@ CREATE TABLE IF NOT EXISTS review_state (
     pull_request INTEGER NOT NULL,
     last_reviewed_head_sha TEXT,
     last_verdict TEXT,
+    last_published_verdict TEXT,
     last_reviewed_at TEXT,
     sticky_comment_id INTEGER,
     last_run_id  TEXT,
@@ -509,6 +525,12 @@ const SQLITE_MIGRATIONS: &[Migration] = &[
         label: "review_ci_rejections table (apply_schema)",
         apply: m_v9_v10,
     },
+    Migration {
+        from: 10,
+        to: 11,
+        label: "review_state last_published_verdict column",
+        apply: m_v10_v11,
+    },
 ];
 
 /// Validate the registry's chain invariants (D1/D4): steps are strictly
@@ -743,6 +765,39 @@ fn m_v8_v9(tx: &Transaction) -> CaduceusResult<()> {
 /// no-op (`m_v4_v5` / `m_v7_v8` precedent).
 fn m_v9_v10(tx: &Transaction) -> CaduceusResult<()> {
     let _ = tx;
+    Ok(())
+}
+
+/// Migrate from schema v10 to v11: add `review_state.
+/// last_published_verdict`. CONDITIONAL like `m_v8_v9`: a pre-v8
+/// store reaches this step before `apply_schema` has created
+/// `review_state`, so the step is a no-op when the table is
+/// absent (the v11 `SCHEMA_SQL` shape creates it afterwards) and
+/// ALTERs only when the table exists without the column.
+fn m_v10_v11(tx: &Transaction) -> CaduceusResult<()> {
+    let table_exists: bool = tx
+        .query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type='table'
+             AND name='review_state'",
+            [],
+            |r| r.get::<_, i64>(0),
+        )
+        .map(|n| n > 0)
+        .map_err(|e| CaduceusError::Other(format!("v10→v11 probe: {e}")))?;
+    if !table_exists {
+        return Ok(());
+    }
+    let has_column: bool = tx
+        .prepare("PRAGMA table_info(review_state)")
+        .map_err(|e| CaduceusError::Other(format!("v10→v11 pragma: {e}")))?
+        .query_map([], |r| r.get::<_, String>(1))
+        .map_err(|e| CaduceusError::Other(format!("v10→v11 pragma query: {e}")))?
+        .filter_map(|c| c.ok())
+        .any(|col| col == "last_published_verdict");
+    if !has_column {
+        tx.execute_batch("ALTER TABLE review_state ADD COLUMN last_published_verdict TEXT;")
+            .map_err(|e| CaduceusError::Other(format!("v10→v11 ALTER review_state: {e}")))?;
+    }
     Ok(())
 }
 
