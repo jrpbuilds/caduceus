@@ -126,6 +126,27 @@ fn path_has_repos_segment(url: &Url) -> bool {
         .unwrap_or(false)
 }
 
+/// True when the URL path carries a `repositories` segment
+/// followed by a numeric repository id — the shape GitHub uses
+/// for `Link: rel="next"` pagination URLs of `/repos/{owner}/
+/// {repo}/…` lists (`/repositories/{id}/…`). Such paths name a
+/// repository by number only, so [`repo_from_url`] cannot
+/// extract an identity from them; terminal-`repositories`
+/// endpoints (`/search/repositories`) carry no following
+/// segment and stay out of the refusal lane.
+fn path_has_repositories_segment(url: &Url) -> bool {
+    url.path_segments()
+        .map(|segments| {
+            let segments: Vec<&str> = segments.collect();
+            segments.windows(2).any(|pair| {
+                pair[0] == "repositories"
+                    && !pair[1].is_empty()
+                    && pair[1].chars().all(|c| c.is_ascii_digit())
+            })
+        })
+        .unwrap_or(false)
+}
+
 impl Client {
     /// Build an inert [`Client`] with just a base URL. Intended
     /// for type-only call sites (e.g. tests that wire a client
@@ -321,14 +342,30 @@ impl Client {
     /// carriage everywhere; genuinely non-repository URLs
     /// keep the quiet fail-closed path (no credential, no
     /// error), and static providers are unaffected.
-    async fn bearer_for_url(&self, url: &Url) -> CaduceusResult<Option<String>> {
+    async fn bearer_for_url(
+        &self,
+        url: &Url,
+        hint: Option<&crate::review::RepositoryId>,
+    ) -> CaduceusResult<Option<String>> {
         let Some(auth) = self.auth.as_ref() else {
             return Ok(None);
         };
-        let repo = repo_from_url(url).unwrap_or_else(|| crate::review::RepositoryId {
-            owner: String::new(),
-            repo: String::new(),
-        });
+        // Parsed-URL identity always wins. The caller-supplied
+        // hint is a fallback for URLs that name their repository
+        // without an owner/repo pair — `Link: rel="next"`
+        // pagination serializes as `/repositories/{id}/…`, which
+        // `repo_from_url` cannot parse (CAD-152). A partially
+        // empty parsed identity is NOT masked by the hint: it
+        // stays on the refusal lane below.
+        let repo = match repo_from_url(url) {
+            Some(repo) if !repo.owner.is_empty() || !repo.repo.is_empty() => repo,
+            _ => hint
+                .cloned()
+                .unwrap_or_else(|| crate::review::RepositoryId {
+                    owner: String::new(),
+                    repo: String::new(),
+                }),
+        };
         let token = auth.bearer_for_repo(&repo).await;
         // A repository URL that resolves no credential goes out
         // unauthenticated — the anonymous rate-limit 403 loop.
@@ -367,6 +404,27 @@ impl Client {
                     url.path()
                 )));
             }
+            // Numeric-repository paths (`/repositories/{id}/…`)
+            // name a repository by id only: no identity parses,
+            // and without a caller hint no credential can
+            // resolve. Refuse loudly instead of sending the
+            // request unauthenticated — this is the CAD-152
+            // pagination shape, and the refusal is the safety
+            // net for any paginator that forgets its hint.
+            // Hop-0 only by construction: this fn runs solely
+            // from `attach_bearer`, which `get_url` calls at
+            // hop 0 — redirect hops (e.g. repository-transfer
+            // 301s to `/repositories/{id}`) never reach here, so
+            // transfer detection is unaffected.
+            if repo.owner.is_empty() && repo.repo.is_empty() && path_has_repositories_segment(url) {
+                return Err(CaduceusError::Other(format!(
+                    "github_app: refusing unauthenticated request to \
+                     numeric-repository path {}; no credential can be \
+                     resolved without a caller-supplied repository \
+                     identity",
+                    url.path()
+                )));
+            }
             if !repo.owner.is_empty() || !repo.repo.is_empty() {
                 return Err(CaduceusError::Other(format!(
                     "github_app: no installation credential resolved for {}/{}; \
@@ -397,9 +455,14 @@ impl Client {
     /// attachment silently, reproducing the anonymous 403
     /// loop with no provider warning. Other providers keep
     /// the quiet legacy skip.
-    async fn attach_bearer(&self, headers: &mut HeaderMap, url: &Url) -> CaduceusResult<()> {
+    async fn attach_bearer(
+        &self,
+        headers: &mut HeaderMap,
+        url: &Url,
+        hint: Option<&crate::review::RepositoryId>,
+    ) -> CaduceusResult<()> {
         if same_origin(&self.base_url, url) {
-            if let Some(token) = self.bearer_for_url(url).await? {
+            if let Some(token) = self.bearer_for_url(url, hint).await? {
                 headers.insert(AUTHORIZATION, header_value(&format!("Bearer {token}")));
             }
             return Ok(());
@@ -436,6 +499,26 @@ impl Client {
     /// by callers that need to follow a Link header without
     /// rebuilding the base URL.
     pub async fn get_url(&self, url: &Url, accept: &str) -> CaduceusResult<Response> {
+        self.get_url_with_identity(url, accept, None).await
+    }
+
+    /// [`Client::get_url`] with a caller-supplied repository
+    /// identity hint for credential resolution. The hint is a
+    /// FALLBACK ONLY: when `url`'s path parses to a repository
+    /// identity, that identity always wins; the hint fills in
+    /// only for paths that name their repository without an
+    /// owner/repo pair — GitHub's `Link: rel="next"` pagination
+    /// URLs (`/repositories/{id}/…`, CAD-152). Paginators thread
+    /// the identity they already hold so page ≥2 requests carry
+    /// the same credential as page 1. The hint is consumed
+    /// inside the transport (after the same-origin gate) and
+    /// never enters the cache key.
+    pub async fn get_url_with_identity(
+        &self,
+        url: &Url,
+        accept: &str,
+        hint: Option<&crate::review::RepositoryId>,
+    ) -> CaduceusResult<Response> {
         let key = cache_key(url.as_str(), accept, self.cache_auth_discriminant());
         let cached = self.cache.get(&key);
         let mut current = url.clone();
@@ -458,7 +541,7 @@ impl Client {
                 header_value(GITHUB_API_VERSION_VALUE),
             );
             if hop == 0 {
-                self.attach_bearer(&mut headers, &current).await?;
+                self.attach_bearer(&mut headers, &current, hint).await?;
             }
             if hop == 0 {
                 if let Some(entry) = &cached {
@@ -666,7 +749,7 @@ impl Client {
             HeaderName::from_static("content-type"),
             header_value("application/json"),
         );
-        self.attach_bearer(&mut headers, url).await?;
+        self.attach_bearer(&mut headers, url, None).await?;
         let response = self
             .inner
             .post(url.as_str())
@@ -742,7 +825,7 @@ impl Client {
             HeaderName::from_static("content-type"),
             header_value("application/json"),
         );
-        self.attach_bearer(&mut headers, url).await?;
+        self.attach_bearer(&mut headers, url, None).await?;
         let response = self
             .inner
             .patch(url.as_str())
@@ -821,7 +904,7 @@ impl Client {
             HeaderName::from_static("x-github-api-version"),
             header_value(GITHUB_API_VERSION_VALUE),
         );
-        self.attach_bearer(&mut headers, url).await?;
+        self.attach_bearer(&mut headers, url, None).await?;
         let response = self
             .inner
             .delete(url.as_str())
@@ -924,5 +1007,32 @@ mod tests {
         assert!(!path_has_repos_segment(&parsed("/users/foo/repos")));
         assert!(!path_has_repos_segment(&parsed("/repos")));
         assert!(!path_has_repos_segment(&parsed("/user")));
+    }
+
+    #[test]
+    fn path_has_repositories_segment_requires_numeric_id() {
+        // CAD-152 numeric pagination shape (refusal lane under
+        // App auth when no hint supplies an identity).
+        assert!(path_has_repositories_segment(&parsed(
+            "/repositories/1298625952/pulls"
+        )));
+        assert!(path_has_repositories_segment(&parsed(
+            "/api/v3/repositories/42/issues/7/comments"
+        )));
+        assert!(path_has_repositories_segment(&parsed(
+            "/repositories/1298625952"
+        )));
+        // Terminal-`repositories` endpoints are not repository
+        // requests (quiet lane preserved).
+        assert!(!path_has_repositories_segment(&parsed(
+            "/search/repositories"
+        )));
+        assert!(!path_has_repositories_segment(&parsed("/repositories")));
+        // Non-numeric following segments are not repository ids.
+        assert!(!path_has_repositories_segment(&parsed(
+            "/repositories/abc/pulls"
+        )));
+        assert!(!path_has_repositories_segment(&parsed("/repos/o/r/pulls")));
+        assert!(!path_has_repositories_segment(&parsed("/user/repos")));
     }
 }

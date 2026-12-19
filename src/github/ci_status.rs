@@ -251,11 +251,17 @@ async fn fetch_check_runs(
             ))
         },
     )?);
+    // Fallback identity for pagination (CAD-152): numeric
+    // `/repositories/{id}/…` Link URLs name no owner/repo.
+    let hint = (!owner.is_empty() && !repo.is_empty()).then(|| crate::review::RepositoryId {
+        owner: owner.to_string(),
+        repo: repo.to_string(),
+    });
     let mut collected = CheckRunsPage::default();
     let mut pages = 0usize;
     while let Some(url) = next.take() {
         pages += 1;
-        let response = get_ci_url(client, &url).await?;
+        let response = get_ci_url(client, &url, hint.as_ref()).await?;
         let page: CheckRunsPage = serde_json::from_slice(&response.body).map_err(|err| {
             CiLookupError::Retryable(format!(
                 "CI gate: check-runs JSON parse for {owner}/{repo}@{head_sha} page {pages}: {err}"
@@ -286,8 +292,12 @@ async fn get_ci(client: &Client, path: &str) -> Result<Response, CiLookupError> 
     }
 }
 
-async fn get_ci_url(client: &Client, url: &Url) -> Result<Response, CiLookupError> {
-    match client.get_url(url, ACCEPT_VALUE).await {
+async fn get_ci_url(
+    client: &Client,
+    url: &Url,
+    hint: Option<&crate::review::RepositoryId>,
+) -> Result<Response, CiLookupError> {
+    match client.get_url_with_identity(url, ACCEPT_VALUE, hint).await {
         Ok(response) => observe_rate_limit(&response).map(|()| response),
         Err(err) => map_transport_err(err),
     }

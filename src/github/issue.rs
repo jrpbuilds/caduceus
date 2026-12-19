@@ -187,9 +187,15 @@ pub async fn fetch_issue_detail(
         key.owner, key.repo, key.number
     );
 
+    // Fallback identity for comment/event pagination (CAD-152):
+    // numeric `/repositories/{id}/…` Link URLs name no owner/repo.
+    let identity = crate::review::RepositoryId {
+        owner: key.owner.clone(),
+        repo: key.repo.clone(),
+    };
     let issue_fut = fetch_issue_object(client, &issue_path);
-    let comments_fut = fetch_comments(client, &comments_path);
-    let events_fut = fetch_events(client, &events_path);
+    let comments_fut = fetch_comments(client, &comments_path, &identity);
+    let events_fut = fetch_events(client, &events_path, &identity);
     let (issue, comments, events) = try_join3(issue_fut, comments_fut, events_fut).await?;
 
     let body = issue.body.unwrap_or_default();
@@ -252,7 +258,11 @@ async fn fetch_issue_object(client: &Client, path: &str) -> CaduceusResult<Issue
     decode_issue_body(&response)
 }
 
-async fn fetch_comments(client: &Client, path: &str) -> CaduceusResult<Vec<IssueComment>> {
+async fn fetch_comments(
+    client: &Client,
+    path: &str,
+    identity: &crate::review::RepositoryId,
+) -> CaduceusResult<Vec<IssueComment>> {
     let mut page = 0usize;
     let mut url: Option<Url> = Some(join_issues_path(client, path));
     let mut all: Vec<IssueComment> = Vec::new();
@@ -263,7 +273,9 @@ async fn fetch_comments(client: &Client, path: &str) -> CaduceusResult<Vec<Issue
             )));
         }
         page += 1;
-        let response = client.get_url(&current, ACCEPT_VALUE).await?;
+        let response = client
+            .get_url_with_identity(&current, ACCEPT_VALUE, Some(identity))
+            .await?;
         let wire: Vec<CommentWire> = serde_json::from_slice(&response.body).map_err(|err| {
             CaduceusError::Other(format!("comments JSON parse page {page}: {err}"))
         })?;
@@ -286,7 +298,11 @@ async fn fetch_comments(client: &Client, path: &str) -> CaduceusResult<Vec<Issue
     Ok(all)
 }
 
-async fn fetch_events(client: &Client, path: &str) -> CaduceusResult<Vec<IssueEvent>> {
+async fn fetch_events(
+    client: &Client,
+    path: &str,
+    identity: &crate::review::RepositoryId,
+) -> CaduceusResult<Vec<IssueEvent>> {
     let mut page = 0usize;
     let mut url: Option<Url> = Some(join_issues_path(client, path));
     let mut all: Vec<IssueEvent> = Vec::new();
@@ -297,7 +313,9 @@ async fn fetch_events(client: &Client, path: &str) -> CaduceusResult<Vec<IssueEv
             )));
         }
         page += 1;
-        let response = client.get_url(&current, ACCEPT_VALUE).await?;
+        let response = client
+            .get_url_with_identity(&current, ACCEPT_VALUE, Some(identity))
+            .await?;
         let wire: Vec<EventWire> = serde_json::from_slice(&response.body)
             .map_err(|err| CaduceusError::Other(format!("events JSON parse page {page}: {err}")))?;
         for e in wire {
