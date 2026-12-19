@@ -2727,7 +2727,8 @@ fn token_usage_old_shape_deserialises_with_absent_legs() {
 fn leg_weight_stamp_echoes_into_record() {
     let meta = meta();
     let finder = finder_outcome(Vec::new(), Vec::new());
-    let mut a = assembly(&meta, &finder, &[], &[], &[], &no_truncation());
+    let truncated = no_truncation();
+    let mut a = assembly(&meta, &finder, &[], &[], &[], &truncated);
     a.leg_weight_stage = caduceus::review::engine::capture::LEG_WEIGHT_STAGE_REPORTING.to_string();
     a.leg_weight_stamp = caduceus::review::engine::capture::LegWeightStamp {
         finder_cache_read_milli: Some(20),
