@@ -392,6 +392,108 @@ jobs:
             exit 1
           fi
 
+  oci-worker-image:
+    # V3 production worker image (issue #713): build the
+    # release binary, stage it into the image context, build
+    # `caduceus-worker` locally (never pushed — publication is
+    # the release workflow / manual operator push), and
+    # inspect-assert the C4 pins. Path-filtered like
+    # oci-live-certification so unrelated PRs are not taxed
+    # with a release build; self-skips to SUCCESS when the
+    # image/workflow surface is untouched. Not a required
+    # branch-protection check; existing required names are
+    # unchanged.
+    name: oci-worker-image
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - name: checkout
+        uses: actions/checkout@v7
+      - name: filter image-relevant paths
+        id: filter
+        uses: dorny/paths-filter@v4
+        with:
+          filters: |
+            image:
+              - 'plugin-assets/worker-image/**'
+              - '.github/workflows/release-worker-image.yml'
+              - '.github/workflows/ci.yml'
+      - name: skip when image surface unchanged
+        if: steps.filter.outputs.image == 'false'
+        run: |
+          echo "no worker-image changes in this PR; reporting success (not skipped)"
+      - name: install stable Rust
+        if: steps.filter.outputs.image == 'true'
+        run: |
+          set -euo pipefail
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+            | sh -s -- -y --default-toolchain stable --profile minimal
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+      - name: cache cargo registry and target
+        if: steps.filter.outputs.image == 'true'
+        uses: Swatinem/rust-cache@v2
+      - name: build release binary and stage it
+        if: steps.filter.outputs.image == 'true'
+        run: |
+          set -euo pipefail
+          cargo build --release --locked --bin caduceus
+          cp target/release/caduceus plugin-assets/worker-image/caduceus
+          chmod 0755 plugin-assets/worker-image/caduceus
+      - name: build worker image locally (never pushed)
+        if: steps.filter.outputs.image == 'true'
+        run: |
+          set -euo pipefail
+          docker build --pull \
+            -f plugin-assets/worker-image/Containerfile \
+            -t caduceus-worker:ci \
+            plugin-assets/worker-image
+      - name: inspect pins — entrypoint, user, contents (C4)
+        if: steps.filter.outputs.image == 'true'
+        run: |
+          set -euo pipefail
+          entrypoint="$(docker inspect --format '{{json .Config.Entrypoint}}' caduceus-worker:ci)"
+          echo "entrypoint: $entrypoint"
+          [ "$entrypoint" = '["/usr/local/bin/caduceus","worker-run"]' ] || {
+            echo "expected exec-form [caduceus worker-run] entrypoint" >&2
+            exit 1
+          }
+          user="$(docker inspect --format '{{.Config.User}}' caduceus-worker:ci)"
+          echo "user: $user"
+          case "$user" in
+            ""|root|0|0:0)
+              echo "expected a non-root image USER" >&2
+              exit 1
+              ;;
+          esac
+          # Binary + git + CA roots present; no harness artifacts.
+          docker run --rm --entrypoint /bin/sh caduceus-worker:ci -c '
+            set -eu
+            test -x /usr/local/bin/caduceus
+            git --version >/dev/null
+            test -s /etc/ssl/certs/ca-certificates.crt
+            test ! -e /etc/opencode
+            test ! -e /usr/local/bin/caduceus-reviews.sh
+            uid="$(id -u)"
+            echo "container uid: $uid"
+            [ "$uid" != "0" ]
+          '
+      - name: smoke — missing contract env fails loud
+        if: steps.filter.outputs.image == 'true'
+        run: |
+          set -euo pipefail
+          # No CADUCEUS_INPUT_PATH / stanza env: worker-run must
+          # refuse loudly (non-zero, named cause), never exit 0
+          # or publish-worthy output.
+          if out="$(docker run --rm caduceus-worker:ci 2>&1)"; then
+            echo "worker-run with no contract env must fail, got success: $out" >&2
+            exit 1
+          fi
+          printf '%s\n' "$out" | grep -q . || {
+            echo "expected a named failure cause on stderr" >&2
+            exit 1
+          }
+          echo "loud failure: $out" | head -c 400
+
   oci-live-certification:
     # Live adversarial Docker certification (issue #252): the
     # merge-blocking security gate for executor/config/state/
