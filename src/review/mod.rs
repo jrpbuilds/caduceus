@@ -654,6 +654,31 @@ pub struct TokenUsage {
     pub legs_complete: bool,
 }
 
+impl TokenUsage {
+    /// Sum of the reported canonical legs (unreported legs
+    /// count 0) — the left side of the completeness identity
+    /// shared by the extract flag, [`legs_incomplete_reason`],
+    /// and the billed-equivalent disclosure (#738).
+    pub fn reported_legs_sum(&self) -> u64 {
+        self.input_uncached
+            .unwrap_or(0)
+            .saturating_add(self.cache_read.unwrap_or(0))
+            .saturating_add(self.cache_write.unwrap_or(0))
+            .saturating_add(self.output_visible.unwrap_or(0))
+            .saturating_add(self.reasoning.unwrap_or(0))
+    }
+
+    /// True when every canonical leg was reported (`Some`,
+    /// including a reported zero).
+    pub fn all_legs_reported(&self) -> bool {
+        self.input_uncached.is_some()
+            && self.cache_read.is_some()
+            && self.cache_write.is_some()
+            && self.output_visible.is_some()
+            && self.reasoning.is_some()
+    }
+}
+
 /// Why a usage's legs read incomplete (#738): reporting-only
 /// classification of the extract outcome, cheaper to carry
 /// into captures later (telemetry-gaps T5) than re-deriving
@@ -678,20 +703,9 @@ pub enum LegsIncompleteReason {
 /// function of the reported legs and total; on extract-produced
 /// values it agrees with `legs_complete` (pinned in tests).
 pub fn legs_incomplete_reason(usage: &TokenUsage) -> Option<LegsIncompleteReason> {
-    let reported_sum = usage
-        .input_uncached
-        .unwrap_or(0)
-        .saturating_add(usage.cache_read.unwrap_or(0))
-        .saturating_add(usage.cache_write.unwrap_or(0))
-        .saturating_add(usage.output_visible.unwrap_or(0))
-        .saturating_add(usage.reasoning.unwrap_or(0));
-    let any_missing = usage.input_uncached.is_none()
-        || usage.cache_read.is_none()
-        || usage.cache_write.is_none()
-        || usage.output_visible.is_none()
-        || usage.reasoning.is_none();
+    let any_missing = !usage.all_legs_reported();
     match usage.total_tokens {
-        Some(total) if reported_sum == total => None,
+        Some(total) if usage.reported_legs_sum() == total => None,
         Some(_) if any_missing => Some(LegsIncompleteReason::MissingLegs),
         Some(_) => Some(LegsIncompleteReason::TotalMismatch),
         None if !any_missing => None,

@@ -942,6 +942,18 @@ async fn legs_incomplete_reason_classifies_shapes() {
         legs_incomplete_reason(&cost_only),
         Some(LegsIncompleteReason::MissingTotal)
     );
+
+    // Total-less complete: every leg reported, no total
+    // witness at all → complete on both readings.
+    let total_less = usage_of(json!({
+        "prompt_tokens": 1000,
+        "completion_tokens": 50,
+        "prompt_tokens_details": {"cached_tokens": 200, "cache_write_tokens": 0},
+        "completion_tokens_details": {"reasoning_tokens": 10}
+    }))
+    .await;
+    assert!(total_less.legs_complete, "all legs, no total: complete");
+    assert_eq!(legs_incomplete_reason(&total_less), None);
 }
 
 #[tokio::test]
@@ -968,6 +980,13 @@ async fn disclosure_identity_agrees_with_repaired_flag() {
         }))
         .await,
         usage_of(json!({"total_tokens": 1050})).await,
+        usage_of(json!({
+            "prompt_tokens": 1000,
+            "completion_tokens": 50,
+            "prompt_tokens_details": {"cached_tokens": 200, "cache_write_tokens": 0},
+            "completion_tokens_details": {"reasoning_tokens": 10}
+        }))
+        .await,
     ];
     for usage in &shapes {
         let (_figure, incomplete) = billed_equivalent_tokens(Some(usage), Some(&rates));

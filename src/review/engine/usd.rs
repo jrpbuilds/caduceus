@@ -196,22 +196,10 @@ pub fn billed_equivalent_tokens(
     // reported legs reconcile to the reported total — an
     // unreported cache-write leg is then pinned at zero by
     // the identity itself.
-    let all_legs = usage.input_uncached.is_some()
-        && usage.cache_read.is_some()
-        && usage.cache_write.is_some()
-        && usage.output_visible.is_some()
-        && usage.reasoning.is_some();
-    let reconciled = usage.total_tokens.is_some_and(|total| {
-        usage
-            .input_uncached
-            .unwrap_or(0)
-            .saturating_add(usage.cache_read.unwrap_or(0))
-            .saturating_add(usage.cache_write.unwrap_or(0))
-            .saturating_add(usage.output_visible.unwrap_or(0))
-            .saturating_add(usage.reasoning.unwrap_or(0))
-            == total
-    });
-    let incomplete = !(all_legs || reconciled);
+    let incomplete = !(usage.all_legs_reported()
+        || usage
+            .total_tokens
+            .is_some_and(|total| usage.reported_legs_sum() == total));
     let Some(rates) = rates else {
         return (None, true);
     };
