@@ -79,8 +79,10 @@ Token walls are sized as `rounds × measured tok/round p95 +
 final-pass p95 (~32k)`, rounded to the nearest 100k (rate:
 54,472 tok/round from the Dec 2026 v8 capture refresh), so
 the rounds budget stays reachable at the measured burn
-rate; lanes burning faster than p95 meet the token wall
-first. A lane that exhausts any budget finishes through a
+rate within a lane; multi-lane reviews share the 6M token
+ceiling, which can bind in aggregate before the summed
+lane walls when several lanes burn hot at once. Lanes
+burning faster than p95 meet the token wall first. A lane that exhausts any budget finishes through a
 single forced-final pass over what it has already found;
 candidates emitted before a lane dies are salvaged into
 the published outcome flagged lane-unavailable (provisional,

@@ -2866,6 +2866,11 @@ fn pool_cap_formula_pins() {
         "ceiling-bound at B1 geometry: the derived wall exceeds its 6M share"
     );
     assert_eq!(
+        pool_cap_tokens(6_000_000, 2_200_000, 3),
+        5_900_000,
+        "ceiling-bound at B0 geometry too: 3 x 2.2M exceeds the 6M share"
+    );
+    assert_eq!(
         pool_cap_tokens(6_000_000, 1_800_000, 3),
         5_400_000,
         "wall-bound raw arithmetic (pre-#608 B1 wall)"
@@ -4190,7 +4195,10 @@ async fn bucket_wall_admits_full_rounds_at_measured_p95_burn() {
     // (54,472 tok/round) a B0 lane spends its rounds budget
     // without the token wall forcing the final pass first;
     // at the pre-re-rate 1.3M wall this lane token-binds at
-    // ~24 rounds (sunset packet §4.2).
+    // ~24 rounds (sunset packet §4.2). Single-lane geometry
+    // (no pool contention): multi-lane reviews share the 6M
+    // ceiling, which is ceiling-bound in aggregate at the
+    // re-rated walls (loop.rs derivation comment).
     let root = tempdir("loop-608-wall-burn");
     // Big-file harness: each distinct search pattern matches a
     // new line, so evidence grows every round and neither the

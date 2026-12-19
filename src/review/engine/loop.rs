@@ -85,6 +85,17 @@ use crate::review::{TokenUsage, MAX_MODEL_NAME_BYTES};
 /// sunset packet). Sensitivity: at a 35k rate the derived
 /// walls would be 1.43M/1.99M/2.55M/3.39M, binding first
 /// on B0/B1 only.
+/// The walls are per-lane. The pooled review ceiling
+/// (default 6M; pool cap = min(ceiling - verifier carve,
+/// wall x lanes)) is unchanged, so at the re-rated walls
+/// the pool is ceiling-bound in aggregate (even B0:
+/// 3 x 2.2M > 5.9M): under multi-lane contention the pool
+/// (drain-stop included) can bind before the summed lane
+/// walls. Rounds-reachability at p95 burn is therefore a
+/// per-lane guarantee — the engine_loop_test pin exercises
+/// a single lane with no pool contention. Typical pooled
+/// spend (v8 p50 1.82M, p95 3.81M) stays under the cap, so
+/// ordinary converging reviews never bind there.
 /// Calls = rounds x4 planning factor
 /// (the dogfood model is batch-1, so captures do not
 /// calibrate it).
