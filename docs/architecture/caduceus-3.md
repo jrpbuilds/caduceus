@@ -624,6 +624,14 @@ boundary. Shipped-vs-Accepted window: `tests`/`other` caps bind
 only once the 2.1 PR lands; until then Accepted text overstates
 shipped enforcement and says so by this dating.
 
+Live shadow datapoint (2026-12-18, store-recorded): 104 verdicts,
+inter-model agreement 84.6% (44/52) vs the ≥95% pre-registered bar —
+FAIL; retained as a failing live datapoint, not evidence for band
+calibration. The R50/R52 flip-gate waiver (Jake, 15 Dec 2026) stands
+as recorded; a waived gate is not a calibrated band — 70/40 remain
+uncalibrated priors until the §2.4 real-corpus sweep and §1.9
+sign-off. (Full record: #563 comment 7875287737.)
+
 ### Steps
 
 | Step | What | Acceptance |
