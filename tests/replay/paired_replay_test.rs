@@ -1179,7 +1179,13 @@ fn evaluate_tier_r(
         },
     });
     if let Some(d_aa) = aa_discordance {
-        let cand_disc = 1.0 - agree_rate;
+        // Direct division, not 1.0 - agree_rate: cancellation
+        // puts 1.0 - 0.95 a hair above the 0.05 literal.
+        let cand_disc = if agree_total == 0 {
+            0.0
+        } else {
+            agg.disagree as f64 / agree_total as f64
+        };
         criteria.push(Criterion {
             name: "aa-floor",
             pass: cand_disc > d_aa,
