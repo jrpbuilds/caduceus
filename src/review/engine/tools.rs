@@ -94,6 +94,12 @@ impl ReadLinesError {
 /// Single-entry path -> blob-bytes cache shared across clones.
 type BlobCache = std::sync::Arc<std::sync::Mutex<Option<(String, std::sync::Arc<Vec<u8>>)>>>;
 
+/// Memoised `read_lines` slices by exact call inputs, shared
+/// across clones (alias keeps the field type under clippy's
+/// complexity threshold).
+type LinesCache =
+    std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, (Vec<String>, u32)>>>;
+
 /// Mirror-backed tools pinned to one `(merge_base, head_sha)`.
 #[derive(Clone)]
 pub struct RepoTools {
@@ -120,6 +126,16 @@ pub struct RepoTools {
     /// Single-entry blob-bytes cache for evidence resolution:
     /// repeated spans on one path cost one subprocess pair.
     blob_cache: BlobCache,
+    /// Memoised Ok tool results by exact call inputs. The
+    /// mirror is pinned to one `(merge_base, head_sha)` and
+    /// blobs are content-addressed, so a repeated call computes
+    /// byte-identical output; serving the memo changes no
+    /// served byte, only skips the git subprocess. Errors are
+    /// never memoised (a fault may clear on retry).
+    result_cache: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, ToolResult>>>,
+    /// Memoised Ok `read_lines` slices by `(path, start, end)`;
+    /// same pinned-mirror argument as `result_cache`.
+    lines_cache: LinesCache,
 }
 
 impl std::fmt::Debug for RepoTools {
@@ -188,6 +204,12 @@ impl RepoTools {
             tree_index,
             tree_listing_truncated,
             blob_cache: std::sync::Arc::new(std::sync::Mutex::new(None)),
+            result_cache: std::sync::Arc::new(std::sync::Mutex::new(
+                std::collections::HashMap::new(),
+            )),
+            lines_cache: std::sync::Arc::new(std::sync::Mutex::new(
+                std::collections::HashMap::new(),
+            )),
         })
     }
 
@@ -291,6 +313,16 @@ impl RepoTools {
         Ok(())
     }
 
+    fn cache_get(&self, key: &str) -> Option<ToolResult> {
+        self.result_cache.lock().ok()?.get(key).cloned()
+    }
+
+    fn cache_put(&self, key: String, value: &ToolResult) {
+        if let Ok(mut cache) = self.result_cache.lock() {
+            cache.insert(key, value.clone());
+        }
+    }
+
     /// Blob bytes for `path` through the single-entry cache
     /// (evidence resolution re-reads one file per span otherwise).
     async fn blob_bytes(&self, path: &str) -> CaduceusResult<std::sync::Arc<Vec<u8>>> {
@@ -320,42 +352,49 @@ impl RepoTools {
         let entry = self
             .lookup(path)
             .ok_or_else(|| CaduceusError::Other(format!("no such file at head: {path}")))?;
+        let key = format!("read_file\0{path}");
+        if let Some(cached) = self.cache_get(&key) {
+            return Ok(cached);
+        }
         let bytes = self.mirror.read_blob(&self.runner, &entry.oid).await?;
-        if bytes.contains(&0) {
-            return Ok(ToolResult {
+        let result = if bytes.contains(&0) {
+            ToolResult {
                 text: format!("[binary file: {} bytes, content omitted]", bytes.len()),
                 truncated: false,
-            });
-        }
-        let total = bytes.len();
-        let window = &bytes[..total.min(MAX_READ_FILE_BYTES)];
-        let text = String::from_utf8_lossy(window);
-        // m1: cap served lines as well as bytes, so many tiny
-        // lines cannot inflate the numbered output unboundedly.
-        let line_count = text.lines().count();
-        let byte_capped = total > MAX_READ_FILE_BYTES;
-        let line_capped = line_count > MAX_READ_FILE_LINES;
-        let truncated = byte_capped || line_capped;
-        let mut numbered = String::with_capacity(text.len());
-        for (index, line) in text.lines().take(MAX_READ_FILE_LINES).enumerate() {
-            numbered.push_str(&format!("{:>6}| {}\n", index + 1, line));
-        }
-        // The marker names the cap that actually binds. line_count
-        // is window-based, so a file can exceed 400 lines in total
-        // yet byte-cap alone.
-        let marker = match (byte_capped, line_capped) {
-            (true, true) => Some("[truncated at 64 KiB and 400 lines]\n"),
-            (true, false) => Some("[truncated at 64 KiB]\n"),
-            (false, true) => Some("[truncated at 400 lines]\n"),
-            (false, false) => None,
+            }
+        } else {
+            let total = bytes.len();
+            let window = &bytes[..total.min(MAX_READ_FILE_BYTES)];
+            let text = String::from_utf8_lossy(window);
+            // m1: cap served lines as well as bytes, so many tiny
+            // lines cannot inflate the numbered output unboundedly.
+            let line_count = text.lines().count();
+            let byte_capped = total > MAX_READ_FILE_BYTES;
+            let line_capped = line_count > MAX_READ_FILE_LINES;
+            let truncated = byte_capped || line_capped;
+            let mut numbered = String::with_capacity(text.len());
+            for (index, line) in text.lines().take(MAX_READ_FILE_LINES).enumerate() {
+                numbered.push_str(&format!("{:>6}| {}\n", index + 1, line));
+            }
+            // The marker names the cap that actually binds. line_count
+            // is window-based, so a file can exceed 400 lines in total
+            // yet byte-cap alone.
+            let marker = match (byte_capped, line_capped) {
+                (true, true) => Some("[truncated at 64 KiB and 400 lines]\n"),
+                (true, false) => Some("[truncated at 64 KiB]\n"),
+                (false, true) => Some("[truncated at 400 lines]\n"),
+                (false, false) => None,
+            };
+            if let Some(marker) = marker {
+                numbered.push_str(marker);
+            }
+            ToolResult {
+                text: numbered,
+                truncated,
+            }
         };
-        if let Some(marker) = marker {
-            numbered.push_str(marker);
-        }
-        Ok(ToolResult {
-            text: numbered,
-            truncated,
-        })
+        self.cache_put(key, &result);
+        Ok(result)
     }
 
     /// Daemon-side line slice for evidence resolution: lines
@@ -375,6 +414,12 @@ impl RepoTools {
             .map_err(|_| ReadLinesError::SecretDenied)?;
         if start == 0 || end < start {
             return Err(ReadLinesError::InvalidRange);
+        }
+        let key = format!("read_lines\0{path}\0{start}\0{end}");
+        if let Ok(cache) = self.lines_cache.lock() {
+            if let Some(hit) = cache.get(&key) {
+                return Ok(hit.clone());
+            }
         }
         let bytes = self
             .blob_bytes(path)
@@ -400,6 +445,9 @@ impl RepoTools {
                 slice.push(line.to_string());
             }
         }
+        if let Ok(mut cache) = self.lines_cache.lock() {
+            cache.insert(key, (slice.clone(), total));
+        }
         Ok((slice, total))
     }
 
@@ -415,6 +463,10 @@ impl RepoTools {
             if !prefix.is_empty() {
                 Self::validate_path(prefix)?;
             }
+        }
+        let key = format!("list_files\0{}", prefix.unwrap_or(""));
+        if let Some(cached) = self.cache_get(&key) {
+            return Ok(cached);
         }
         let mut matches: Vec<&TreeEntry> = self
             .tree
@@ -442,10 +494,12 @@ impl RepoTools {
             }
             text.push_str("[tree listing truncated at byte cap; some paths unavailable]");
         }
-        Ok(ToolResult {
+        let result = ToolResult {
             text,
             truncated: truncated || self.tree_listing_truncated,
-        })
+        };
+        self.cache_put(key, &result);
+        Ok(result)
     }
 
     /// Fixed-string search. Hits in secret files are filtered
@@ -478,6 +532,10 @@ impl RepoTools {
                 "pattern exceeds the maximum length".to_string(),
             ));
         }
+        let key = format!("search\0{cap_bytes}\0{pattern}");
+        if let Some(cached) = self.cache_get(&key) {
+            return Ok(cached);
+        }
         let (raw, byte_truncated) = self
             .mirror
             .grep_with_truncation(
@@ -509,7 +567,9 @@ impl RepoTools {
             let line = redact_all_credential_patterns(&capped);
             text.push_str(&format!("{}:{}: {}\n", hit.path, hit.line, line));
         }
-        Ok(ToolResult { text, truncated })
+        let result = ToolResult { text, truncated };
+        self.cache_put(key, &result);
+        Ok(result)
     }
 
     /// Unified diff for one path between the pinned endpoints.
@@ -520,40 +580,48 @@ impl RepoTools {
                 "rejected path {path:?}: renamed from a secret file"
             )));
         }
-        if self.deleted_paths.contains(path) {
-            // Prep carries no diff text for deletions; serving
-            // the removal diff here would re-expose every removed
-            // line (credentials included) through the tool.
-            return Ok(ToolResult {
+        let key = format!("file_diff\0{path}");
+        if let Some(cached) = self.cache_get(&key) {
+            return Ok(cached);
+        }
+        // Prep carries no diff text for deletions; serving
+        // the removal diff here would re-expose every removed
+        // line (credentials included) through the tool.
+        let result = if self.deleted_paths.contains(path) {
+            ToolResult {
                 text: format!(
                     "[file {path} deleted between merge base and head; content withheld]"
                 ),
                 truncated: false,
-            });
-        }
-        let bytes = self
-            .mirror
-            .diff_file(&self.runner, &self.merge_base, &self.head_sha, path)
-            .await?;
-        if bytes.is_empty() {
-            return Ok(ToolResult {
-                text: format!("[no diff for {path} between merge base and head]"),
-                truncated: false,
-            });
-        }
-        let total = bytes.len();
-        let truncated = total > MAX_FILE_DIFF_BYTES;
-        let window = &bytes[..total.min(MAX_FILE_DIFF_BYTES)];
-        // Lossy conversion tolerates a multi-byte sequence split
-        // by the byte cap; the replacement char is acceptable in
-        // display text at the truncation edge.
-        // Removed-side lines of modified files are served too;
-        // mask credential shapes before they reach the model,
-        // matching the all-pattern publication redactor.
-        let mut text = redact_all_credential_patterns(&String::from_utf8_lossy(window));
-        if truncated {
-            text.push_str("\n[diff truncated at 256 KiB]");
-        }
-        Ok(ToolResult { text, truncated })
+            }
+        } else {
+            let bytes = self
+                .mirror
+                .diff_file(&self.runner, &self.merge_base, &self.head_sha, path)
+                .await?;
+            if bytes.is_empty() {
+                ToolResult {
+                    text: format!("[no diff for {path} between merge base and head]"),
+                    truncated: false,
+                }
+            } else {
+                let total = bytes.len();
+                let truncated = total > MAX_FILE_DIFF_BYTES;
+                let window = &bytes[..total.min(MAX_FILE_DIFF_BYTES)];
+                // Lossy conversion tolerates a multi-byte sequence split
+                // by the byte cap; the replacement char is acceptable in
+                // display text at the truncation edge.
+                // Removed-side lines of modified files are served too;
+                // mask credential shapes before they reach the model,
+                // matching the all-pattern publication redactor.
+                let mut text = redact_all_credential_patterns(&String::from_utf8_lossy(window));
+                if truncated {
+                    text.push_str("\n[diff truncated at 256 KiB]");
+                }
+                ToolResult { text, truncated }
+            }
+        };
+        self.cache_put(key, &result);
+        Ok(result)
     }
 }

@@ -118,6 +118,8 @@ fn meta() -> RunMetaV3 {
         usd_upstream_micro: 0,
         usd_computed_micro: 0,
         usd_estimated_micro: 0,
+        billed_equiv_tokens: None,
+        billed_equiv_incomplete_n: 0,
     }
 }
 
@@ -230,6 +232,8 @@ fn assembly<'a>(
         ceiling_pre_gate: false,
         review_usd_ceiling_micro: 0,
         pooled_judged_micro_usd: 0,
+        leg_weight_stage: String::new(),
+        leg_weight_stamp: caduceus::review::engine::capture::LegWeightStamp::default(),
     }
 }
 
@@ -1344,7 +1348,7 @@ fn span_read_wire_byte_shape_and_schema_version_4() {
         r#"{"failed":"secret_denied"}"#,
         r#"{"failed":"invalid_range"}"#,
         r#"{"failed":"blob_error"}"#,
-        r#""capture_schema_version":10"#,
+        r#""capture_schema_version":11"#,
     ] {
         assert!(bytes.contains(needle), "wire shape carries {needle}");
     }
@@ -2035,6 +2039,8 @@ fn o6_ok_capture_carries_lane_strata_and_echo_verbatim() {
         ceiling_pre_gate: false,
         review_usd_ceiling_micro: 0,
         pooled_judged_micro_usd: 0,
+        leg_weight_stage: String::new(),
+        leg_weight_stamp: caduceus::review::engine::capture::LegWeightStamp::default(),
     });
     let concat: Vec<Option<TokenUsage>> = record
         .finder_lane_usage_responses
@@ -2083,7 +2089,7 @@ fn o6_ok_capture_carries_lane_strata_and_echo_verbatim() {
     let bytes = serde_json::to_vec(&record).expect("serialise record");
     let text = String::from_utf8(bytes).expect("utf8 record");
     assert!(
-        text.contains("\"capture_schema_version\":10"),
+        text.contains("\"capture_schema_version\":11"),
         "serialised schema integer is the current bump"
     );
     assert!(
@@ -2146,6 +2152,8 @@ fn o6_partial_capture_inventory() {
         bucket_token_wall: 0,
         review_usd_ceiling_micro: 0,
         pooled_judged_micro_usd: 0,
+        leg_weight_stage: String::new(),
+        leg_weight_stamp: caduceus::review::engine::capture::LegWeightStamp::default(),
     });
     assert!(record.degraded, "partial record never reads completed");
     assert!(!record.gate_ran, "partial record carries no gate run");
@@ -2213,6 +2221,8 @@ fn o6_no_publish_rendering_never_shows_record_content() {
         bucket_token_wall: 0,
         review_usd_ceiling_micro: 0,
         pooled_judged_micro_usd: 0,
+        leg_weight_stage: String::new(),
+        leg_weight_stamp: caduceus::review::engine::capture::LegWeightStamp::default(),
     });
     let err = caduceus::CaduceusError::NoPublish {
         capture: Some(Box::new(record)),
@@ -2259,6 +2269,8 @@ fn o6_lane_failure_message_scrubs_configured_secret() {
         bucket_token_wall: 0,
         review_usd_ceiling_micro: 0,
         pooled_judged_micro_usd: 0,
+        leg_weight_stage: String::new(),
+        leg_weight_stamp: caduceus::review::engine::capture::LegWeightStamp::default(),
     });
     assert_eq!(record.lane_failures.len(), 1, "echo row survives scrub");
     assert!(
@@ -2293,6 +2305,8 @@ fn o6_partial_persists_and_future_dir_refuses() {
         bucket_token_wall: 0,
         review_usd_ceiling_micro: 0,
         pooled_judged_micro_usd: 0,
+        leg_weight_stage: String::new(),
+        leg_weight_stamp: caduceus::review::engine::capture::LegWeightStamp::default(),
     });
     let outcome = persist_capture(&state, &record, "claim-h1");
     let path = match outcome {
@@ -2302,7 +2316,7 @@ fn o6_partial_persists_and_future_dir_refuses() {
     let bytes = std::fs::read(&path).expect("read partial record");
     let text = String::from_utf8(bytes).expect("utf8 partial record");
     assert!(
-        text.contains("\"capture_schema_version\":10"),
+        text.contains("\"capture_schema_version\":11"),
         "persisted partial carries the bumped schema integer"
     );
 
@@ -2396,10 +2410,12 @@ fn pooled_finder_attribution_from_lane_rows() {
         ceiling_pre_gate: true,
         review_usd_ceiling_micro: 750_000,
         pooled_judged_micro_usd: 301_200,
+        leg_weight_stage: String::new(),
+        leg_weight_stamp: caduceus::review::engine::capture::LegWeightStamp::default(),
     });
     assert_eq!(
-        record.capture_schema_version, 10,
-        "v10 stamps the pooled-attribution, synth-outcome, USD echo, pool-nudge and pool-break shape"
+        record.capture_schema_version, 11,
+        "v11 stamps the pooled-attribution, synth-outcome, USD echo, pool-nudge, pool-break and leg-weight-stamp shape"
     );
     assert_eq!(
         record.pooled_finder_tokens, 90,
@@ -2497,6 +2513,8 @@ fn pooled_finder_attribution_partial_rows() {
         bucket_token_wall: 5_300_000,
         review_usd_ceiling_micro: 0,
         pooled_judged_micro_usd: 0,
+        leg_weight_stage: String::new(),
+        leg_weight_stamp: caduceus::review::engine::capture::LegWeightStamp::default(),
     });
     assert_eq!(record.pooled_finder_tokens, 42);
     assert_eq!(record.dominant_finder_lane.as_deref(), Some("security"));
@@ -2540,6 +2558,8 @@ fn pooled_finder_attribution_partial_rows() {
         bucket_token_wall: 0,
         review_usd_ceiling_micro: 0,
         pooled_judged_micro_usd: 0,
+        leg_weight_stage: String::new(),
+        leg_weight_stamp: caduceus::review::engine::capture::LegWeightStamp::default(),
     });
     assert_eq!(empty.pooled_finder_tokens, 0);
     assert_eq!(empty.dominant_finder_lane, None);
@@ -2579,6 +2599,8 @@ fn dominant_lane_tie_breaks_first_and_zero_is_none() {
             bucket_token_wall: 0,
             review_usd_ceiling_micro: 0,
             pooled_judged_micro_usd: 0,
+            leg_weight_stage: String::new(),
+            leg_weight_stamp: caduceus::review::engine::capture::LegWeightStamp::default(),
         })
     };
 
@@ -2654,6 +2676,8 @@ fn pooled_attribution_pairs_by_lane_id_not_position() {
         bucket_token_wall: 0,
         review_usd_ceiling_micro: 0,
         pooled_judged_micro_usd: 0,
+        leg_weight_stage: String::new(),
+        leg_weight_stamp: caduceus::review::engine::capture::LegWeightStamp::default(),
     });
     assert_eq!(record.pooled_finder_tokens, 65);
     assert_eq!(record.dominant_finder_lane.as_deref(), Some("security"));
@@ -2697,4 +2721,60 @@ fn token_usage_old_shape_deserialises_with_absent_legs() {
     assert_eq!(empty.prompt_tokens, None);
     assert_eq!(empty.input_uncached, None);
     assert!(!empty.legs_complete);
+}
+
+#[test]
+fn leg_weight_stamp_echoes_into_record() {
+    let meta = meta();
+    let finder = finder_outcome(Vec::new(), Vec::new());
+    let truncated = no_truncation();
+    let mut a = assembly(&meta, &finder, &[], &[], &[], &truncated);
+    a.leg_weight_stage = caduceus::review::engine::capture::LEG_WEIGHT_STAGE_REPORTING.to_string();
+    a.leg_weight_stamp = caduceus::review::engine::capture::LegWeightStamp {
+        finder_cache_read_milli: Some(20),
+        finder_cache_write_milli: Some(1000),
+        verifier_cache_read_milli: Some(100),
+        verifier_cache_write_milli: Some(1250),
+    };
+    let record = assemble_capture(a);
+    assert_eq!(record.leg_weight_stage, "reporting");
+    assert_eq!(record.leg_weight_stamp.finder_cache_read_milli, Some(20));
+    assert_eq!(record.leg_weight_stamp.finder_cache_write_milli, Some(1000));
+    assert_eq!(record.leg_weight_stamp.verifier_cache_read_milli, Some(100));
+    assert_eq!(
+        record.leg_weight_stamp.verifier_cache_write_milli,
+        Some(1250)
+    );
+    assert_eq!(record.capture_schema_version, 11);
+}
+
+#[test]
+fn leg_weight_stamp_derives_milli_from_rate_cards() {
+    let finder = caduceus::infra::config::UsdRates {
+        input_nano: 300_000_000,
+        cache_read_nano: 6_000_000,
+        cache_write_nano: None,
+        output_nano: 1_200_000_000,
+        reasoning_nano: None,
+        long_context: None,
+    };
+    let stamp = caduceus::review::engine::capture::leg_weight_stamp(Some(&finder), None);
+    assert_eq!(stamp.finder_cache_read_milli, Some(20));
+    assert_eq!(
+        stamp.finder_cache_write_milli,
+        Some(1000),
+        "absent write leg prices at par"
+    );
+    assert_eq!(stamp.verifier_cache_read_milli, None);
+    assert_eq!(stamp.verifier_cache_write_milli, None);
+
+    let free = caduceus::infra::config::UsdRates {
+        input_nano: 0,
+        ..finder
+    };
+    let stamp = caduceus::review::engine::capture::leg_weight_stamp(Some(&free), None);
+    assert_eq!(
+        stamp.finder_cache_read_milli, None,
+        "declared-free card stamps no ratio"
+    );
 }

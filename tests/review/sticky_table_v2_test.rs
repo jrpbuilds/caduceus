@@ -53,6 +53,8 @@ fn meta() -> RunMetaV3 {
         usd_upstream_micro: 0,
         usd_computed_micro: 0,
         usd_estimated_micro: 0,
+        billed_equiv_tokens: None,
+        billed_equiv_incomplete_n: 0,
     }
 }
 
@@ -1074,5 +1076,39 @@ fn overflow_with_links_stays_under_cap() {
     assert!(
         a.contains("_Additional findings truncated to fit the comment size limit._"),
         "whole units dropped with links enabled"
+    );
+}
+
+#[test]
+fn spend_footer_carries_billed_equivalent_with_legs_caveat() {
+    let rev = review(Vec::new());
+    let mut m = meta();
+    m.billed_equiv_tokens = Some(1_234_567);
+    m.billed_equiv_incomplete_n = 7;
+    m.usage_calls_total = 9;
+    let out = render_sticky_comment_v3(&input(&rev, Some(&m)));
+    assert!(
+        out.contains(
+            "Billed-equivalent ≈ 1,234,567 tokens at catalogue input rate \
+             (cache legs at catalogue ratios; legs incomplete in 7 of 9 responses)"
+        ),
+        "billed line with caveat: {out}"
+    );
+    // No figure at all (e.g. no rate card): the incomplete
+    // count still discloses instead of vanishing.
+    let mut m2 = meta();
+    m2.billed_equiv_tokens = None;
+    m2.billed_equiv_incomplete_n = 9;
+    m2.usage_calls_total = 9;
+    let out2 = render_sticky_comment_v3(&input(&rev, Some(&m2)));
+    assert!(
+        out2.contains("Billed-equivalent unavailable; legs incomplete in 9 of 9 responses"),
+        "unavailable disclosure: {out2}"
+    );
+    // Rows without a figure (migrated/default) omit the line.
+    let plain = render_sticky_comment_v3(&input(&rev, Some(&meta())));
+    assert!(
+        !plain.contains("Billed-equivalent"),
+        "no billed line without a figure"
     );
 }
