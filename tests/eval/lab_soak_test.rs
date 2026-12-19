@@ -38,7 +38,10 @@
 //! spend, per-defect outcomes (placement kind/tercile/
 //! rank from corpus meta, found + severity-miss from the
 //! matcher: category+path, |delta line| <= 5), and
-//! per-lane rounds/examined-priority counts. The B4
+//! per-lane rounds/examined-priority counts, plus
+//! `nudge_fired` / `nudge_round` (B3.1: observed
+//! runner-side by wrapping the lab client — see
+//! `NudgeSpyClient`). The B4
 //! aggregator consumes these rows; this runner does not
 //! aggregate them into a ruling.
 
@@ -48,6 +51,9 @@ use std::process::Command;
 use std::time::{Duration, Instant};
 
 use caduceus::infra::config::{Config, LlmConfig};
+use caduceus::infra::error::CaduceusResult;
+use caduceus::llm::client::ChatClient;
+use caduceus::llm::types::{ChatMessage, ChatRequest, ChatResponse};
 use caduceus::llm::ReqwestChatClient;
 use caduceus::repo::mirror::BareMirror;
 use caduceus::review::engine::capture::CaptureRecord;
@@ -57,6 +63,9 @@ use caduceus::review::engine::tools::RepoTools;
 use caduceus::review::engine::{run_engine, EngineInputs};
 use caduceus::review::{Category, FindingV3, RepositoryId, ReviewTarget, Severity, TokenUsage};
 use caduceus::worktree::GitRunner;
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::Mutex;
 
 #[path = "../fixtures/mod.rs"]
 mod fixtures;
@@ -626,6 +635,8 @@ fn build_run_row(
     defects: &[DefectRow],
     findings_count: usize,
     ms: u64,
+    nudge_fired: bool,
+    nudge_round: Option<u32>,
 ) -> serde_json::Value {
     let (finder_p, finder_c) = token_totals(&capture.finder_usage_responses);
     let (verifier_p, verifier_c) = token_totals(&capture.verifier_usage_responses);
@@ -663,6 +674,8 @@ fn build_run_row(
         "severity_misses": defects.iter().filter(|d| d.severity_miss).count(),
         "defects": defect_rows_json(defects),
         "lanes": lane_rows_json(capture),
+        "nudge_fired": nudge_fired,
+        "nudge_round": nudge_round,
         "error": null,
     })
 }
@@ -677,6 +690,8 @@ fn build_error_row(
     budgets: &LoopBudgets,
     error: &str,
     ms: u64,
+    nudge_fired: bool,
+    nudge_round: Option<u32>,
 ) -> serde_json::Value {
     serde_json::json!({
         "schema": "l2-lab-soak-run/1",
@@ -700,8 +715,87 @@ fn build_error_row(
         "severity_misses": 0,
         "defects": [],
         "lanes": [],
+        "nudge_fired": nudge_fired,
+        "nudge_round": nudge_round,
         "error": error,
     })
+}
+
+/// Nudge-fire observation prefix emitted by the finder
+/// loop's coverage-nudge prototype (`loop.rs`:
+/// `Coverage inventory: {examined} of ...`). Duplicated
+/// here deliberately: the runner is test-only, and the
+/// integration pin below fails if production wording
+/// drifts from this literal.
+const COVERAGE_NUDGE_PREFIX: &str = "Coverage inventory:";
+
+/// Runner-side firing observation (B3.1): wraps the lab
+/// client and records the first outgoing request carrying
+/// the coverage-nudge inventory text. `nudge_round` in
+/// the emitted row is that request's 0-based ordinal
+/// among ALL sends in the run (finder lanes interleave,
+/// verifier/synth sends share the client), so it bounds
+/// the firing round rather than naming a per-lane round;
+/// B4 joins it with capture lane stats (`rounds_run`,
+/// `examined_priority_count`) to reconstruct eligibility
+/// and compliance. Zero production change: recording in
+/// capture stats rides the S2 schema bump at B7.
+struct NudgeSpyClient<C> {
+    inner: C,
+    state: Mutex<NudgeSpyState>,
+}
+
+#[derive(Default)]
+struct NudgeSpyState {
+    sends: u32,
+    first_nudge_send: Option<u32>,
+}
+
+impl<C> NudgeSpyClient<C> {
+    fn new(inner: C) -> Self {
+        Self {
+            inner,
+            state: Mutex::new(NudgeSpyState::default()),
+        }
+    }
+
+    fn reset(&self) {
+        *self.state.lock().expect("nudge spy lock") = NudgeSpyState::default();
+    }
+
+    /// (fired, first carrying send ordinal, total sends).
+    fn snapshot(&self) -> (bool, Option<u32>, u32) {
+        let state = self.state.lock().expect("nudge spy lock");
+        (
+            state.first_nudge_send.is_some(),
+            state.first_nudge_send,
+            state.sends,
+        )
+    }
+}
+
+impl<C: ChatClient> ChatClient for NudgeSpyClient<C> {
+    fn complete(
+        &self,
+        request: ChatRequest,
+        cancel: Option<tokio_util::sync::CancellationToken>,
+    ) -> Pin<Box<dyn Future<Output = CaduceusResult<ChatResponse>> + Send + '_>> {
+        {
+            let mut state = self.state.lock().expect("nudge spy lock");
+            let ordinal = state.sends;
+            state.sends += 1;
+            if state.first_nudge_send.is_none()
+                && request.messages.iter().any(|m| {
+                    m.content
+                        .as_deref()
+                        .is_some_and(|c| c.contains(COVERAGE_NUDGE_PREFIX))
+                })
+            {
+                state.first_nudge_send = Some(ordinal);
+            }
+        }
+        self.inner.complete(request, cancel)
+    }
 }
 
 #[tokio::test]
@@ -730,6 +824,7 @@ async fn lab_soak_live() {
         api_key: Some(api_key.clone()),
     };
     let client = ReqwestChatClient::new(&llm, Duration::from_secs(180)).expect("live client");
+    let spy = NudgeSpyClient::new(client);
 
     let all_cases = load_cases();
     let wanted = parse_case_filter(&env_or("CADUCEUS_LAB_SOAK_CASES", "all"), &all_cases);
@@ -769,8 +864,10 @@ async fn lab_soak_live() {
                     finished_at: None,
                 };
                 let started = Instant::now();
-                let row = match run_engine(&client, &arm_prep, &tools, &inputs).await {
+                spy.reset();
+                let row = match run_engine(&spy, &arm_prep, &tools, &inputs).await {
                     Ok((result, capture)) => {
+                        let (nudge_fired, nudge_round, _sends) = spy.snapshot();
                         let findings = result.review.map(|r| r.findings).unwrap_or_default();
                         let defects = score_case(case, &findings);
                         let found = defects.iter().filter(|d| d.found).count();
@@ -785,9 +882,11 @@ async fn lab_soak_live() {
                             &defects,
                             findings.len(),
                             started.elapsed().as_millis() as u64,
+                            nudge_fired,
+                            nudge_round,
                         );
                         println!(
-                            "LAB_SOAK case={} zone={} arm={} repeat={} found={}/{} sampled={} out={}",
+                            "LAB_SOAK case={} zone={} arm={} repeat={} found={}/{} sampled={} nudge_fired={} nudge_round={:?} out={}",
                             case.case_id,
                             case.meta.zone,
                             arm.label(),
@@ -795,6 +894,8 @@ async fn lab_soak_live() {
                             found,
                             defects.len(),
                             capture.sampled,
+                            nudge_fired,
+                            nudge_round,
                             out_path
                         );
                         row
@@ -806,6 +907,7 @@ async fn lab_soak_live() {
                             arm.label(),
                             repeat
                         );
+                        let (nudge_fired, nudge_round, _sends) = spy.snapshot();
                         build_error_row(
                             case,
                             *arm,
@@ -815,6 +917,8 @@ async fn lab_soak_live() {
                             &budgets,
                             &e.to_string(),
                             started.elapsed().as_millis() as u64,
+                            nudge_fired,
+                            nudge_round,
                         )
                     }
                 };
@@ -1190,5 +1294,187 @@ async fn frozen_case_round_trips_through_builder_and_prep() {
             .map(|f| f.path.as_str())
             .collect::<Vec<_>>(),
         "rebuilt prep order is not S1 priority order"
+    );
+}
+
+#[tokio::test]
+async fn nudge_spy_records_first_carrying_send() {
+    let responses: Vec<CaduceusResult<ChatResponse>> = (0..4)
+        .map(|i| {
+            Ok(fixtures::tool_response(
+                &format!("s{i}"),
+                "search",
+                r#"{"pattern":"x"}"#,
+            ))
+        })
+        .collect();
+    let spy = NudgeSpyClient::new(fixtures::FakeClient::new(responses));
+    let send =
+        |text: &str| ChatRequest::new("fake-model", vec![ChatMessage::user(text.to_string())]);
+    for text in [
+        "plain one",
+        "plain two",
+        "Coverage inventory: 0 of 4 priority files examined so far.          Highest-priority unexamined files: src/a.rs.",
+    ] {
+        spy.complete(send(text), None).await.expect("send");
+    }
+    assert_eq!(
+        spy.snapshot(),
+        (true, Some(2), 3),
+        "first carrying send is ordinal 2"
+    );
+    spy.reset();
+    assert_eq!(spy.snapshot(), (false, None, 0));
+    spy.complete(send("plain again"), None).await.expect("send");
+    assert_eq!(
+        spy.snapshot(),
+        (false, None, 1),
+        "non-firing sends never set the flag"
+    );
+}
+
+/// Four-file mini repo for the nudge probe: priority set
+/// is all four changed files; the fake stimulus only
+/// searches, so examined-priority stays 0 throughout.
+async fn mini_harness(root: &Path) -> (Config, RepoTools, PrepBundle) {
+    let work = root.join("work");
+    std::fs::create_dir_all(work.join("src")).expect("mkdir src");
+    run_command(
+        Command::new("git")
+            .current_dir(&work)
+            .args(["init", "-q", "-b", "main"]),
+    );
+    for name in ["a", "b", "c", "d"] {
+        write_file(&work, &format!("src/{name}.rs"), "fn f() {}\n");
+    }
+    let base = commit_all(&work, "base");
+    for name in ["a", "b", "c", "d"] {
+        write_file(
+            &work,
+            &format!("src/{name}.rs"),
+            &format!("fn f() {{ println!(\"{name}\"); }}\n"),
+        );
+    }
+    let head = commit_all(&work, "head");
+    let remote = root.join("remote.git");
+    run_command(Command::new("git").args([
+        "clone",
+        "--bare",
+        "-q",
+        &work.to_string_lossy(),
+        &remote.to_string_lossy(),
+    ]));
+    let mut cfg = Config::test_defaults(root);
+    cfg.repo_storage_root = root.join("repos");
+    cfg.git_timeout_seconds = 30;
+    let runner = GitRunner::new(&cfg);
+    let remote_url = format!("file://{}", remote.display());
+    let mirror = BareMirror::ensure(&runner, &cfg, "o", "r", &remote_url, "main")
+        .await
+        .expect("ensure mirror");
+    mirror.fetch_sha(&runner, &head).await.expect("fetch head");
+    let tools = RepoTools::new(mirror.clone(), runner.clone(), &base, &head)
+        .await
+        .expect("tools");
+    let target = ReviewTarget {
+        repository: RepositoryId {
+            owner: "o".to_string(),
+            repo: "r".to_string(),
+        },
+        pull_request: 7,
+        head_sha: head,
+        base_sha: base.clone(),
+        base_ref: "main".to_string(),
+        merge_base: base,
+    };
+    let prep = build_prep(
+        &mirror,
+        &runner,
+        &target,
+        PrepInputs {
+            pr_title: "pin",
+            pr_body: "",
+            discussion: "",
+            prior_findings: Vec::new(),
+            cancel: None,
+        },
+    )
+    .await
+    .expect("prep");
+    (cfg, tools, prep)
+}
+
+async fn run_nudge_probe(
+    cfg: &Config,
+    tools: &RepoTools,
+    prep: &PrepBundle,
+    prototype: bool,
+) -> (bool, Option<u32>, u32) {
+    // Distinct present-in-every-file patterns: evidence
+    // grows each round (no stall), nothing is ever read,
+    // so the <50% examined condition holds at the 75%
+    // round (round 6 of 8) when the prototype is on.
+    let queue: Vec<ChatResponse> = ["fn", "println", "(", ")", "{", "}", ";", "f"]
+        .iter()
+        .enumerate()
+        .map(|(i, p)| {
+            fixtures::tool_response(
+                &format!("c{i}"),
+                "search",
+                &format!(r#"{{"pattern":"{p}"}}"#),
+            )
+        })
+        .collect();
+    let fake = fixtures::FakeClient::laned(queue.clone(), queue.clone(), queue, Vec::new());
+    let spy = NudgeSpyClient::new(fake);
+    let inputs = EngineInputs {
+        voice_cfg: cfg,
+        secret: None,
+        instruction: None,
+        model: "fake-model".to_string(),
+        verifier_model: "fake-model".to_string(),
+        cancel: None,
+        use_tools: true,
+        budgets: LoopBudgets {
+            max_rounds: 8,
+            max_calls: 64,
+            max_tool_bytes: 1_000_000,
+            max_tokens: 0,
+            diet_retain_keys: 5,
+            coverage_nudge_prototype: prototype,
+            deadline: None,
+        },
+        started_at: None,
+        finished_at: None,
+    };
+    let _ = run_engine(&spy, prep, tools, &inputs)
+        .await
+        .expect("probe run");
+    spy.snapshot()
+}
+
+/// End-to-end B3.1 pin: with the prototype on, the spy
+/// observes the inventory text on a send no earlier than
+/// the firing round (ordinal >= 6: the firing lane alone
+/// made 7 sends before its round-6 request); with it
+/// off, no send ever carries the text.
+#[tokio::test]
+async fn coverage_nudge_firing_records_only_when_prototype_on() {
+    let root = tempdir("lab-soak-nudge-pin");
+    let (cfg, tools, prep) = mini_harness(&root).await;
+    assert_eq!(prep.changed_files.len(), 4);
+
+    let (fired, first, sends) = run_nudge_probe(&cfg, &tools, &prep, true).await;
+    assert!(fired, "prototype-on run must fire the coverage nudge");
+    let first = first.expect("firing send ordinal recorded");
+    assert!(
+        first >= 6 && first < sends,
+        "first carrying send {first} outside firing window (sends={sends})"
+    );
+
+    let (fired, first, sends) = run_nudge_probe(&cfg, &tools, &prep, false).await;
+    assert!(
+        !fired && first.is_none() && sends > 0,
+        "prototype-off run must never carry nudge text (sends={sends})"
     );
 }
