@@ -231,6 +231,35 @@ fn clamped_lane_wall(ceiling: u64, wall: u64) -> u64 {
     }
 }
 
+/// Collapse identical per-lane degraded notes to their
+/// first occurrence, counting repeats inline: a note seen
+/// on `n > 1` lanes renders its head with a `(n lanes)`
+/// suffix ahead of the `; `-joined consequence tail, e.g.
+/// `token budget exhausted (2 lanes); findings emitted in
+/// a final pass`. First-seen order is preserved, so
+/// distinct reasons keep lane order.
+pub fn dedupe_lane_notes(notes: Vec<String>) -> Vec<String> {
+    let mut seen: Vec<(String, usize)> = Vec::new();
+    for note in notes {
+        if let Some((_, count)) = seen.iter_mut().find(|(held, _)| *held == note) {
+            *count += 1;
+        } else {
+            seen.push((note, 1));
+        }
+    }
+    seen.into_iter()
+        .map(|(note, count)| {
+            if count == 1 {
+                note
+            } else if let Some((head, tail)) = note.split_once("; ") {
+                format!("{head} ({count} lanes); {tail}")
+            } else {
+                format!("{note} ({count} lanes)")
+            }
+        })
+        .collect()
+}
+
 /// Run the engine over a prep bundle: LLM finder (single call
 /// or tool loop) + static lane, merged through dedupe, then
 /// the verifier stage at the deadline entry check — blinded
@@ -615,7 +644,8 @@ pub async fn run_engine<C: ChatClient>(
         merged.tool_calls = merged.tool_calls.saturating_add(failure.tool_calls);
     }
     // O-6 aggregate: lane-ordered failure/skip clauses with
-    // each failure's wire `<class>`, the Ok-notes tail, and
+    // each failure's wire `<class>`, the deduped Ok-notes
+    // tail (identical per-lane notes collapse with counts), and
     // the `findings from N of M lanes` trailer; composed
     // before the single scrub downstream (scrub site
     // unchanged). No failed/skipped lanes \u21d2 the legacy
@@ -633,17 +663,20 @@ pub async fn run_engine<C: ChatClient>(
             clauses.push(format!("lane {} skipped ({})", lane.id, skip.as_str()));
         }
     }
+    let ok_notes = dedupe_lane_notes(ok_notes);
     merged.degraded = if clauses.is_empty() {
         (!ok_notes.is_empty()).then(|| ok_notes.join("; "))
     } else {
         let mut text = format!(
-            "{}; findings from {} of {} lanes.",
+            "{}; findings from {} of {} lanes",
             clauses.join("; "),
             ok_count,
             lanes::LANES.len()
         );
-        if !ok_notes.is_empty() {
-            text.push_str("; ");
+        if ok_notes.is_empty() {
+            text.push('.');
+        } else {
+            text.push_str(": ");
             text.push_str(&ok_notes.join("; "));
         }
         Some(text)

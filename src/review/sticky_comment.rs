@@ -1129,9 +1129,28 @@ pub fn render_sticky_comment_v3(input: &RenderInputV3<'_>) -> String {
 
     // Extended-redact before neutralising (B1): migrated
     // summaries were minted under the pre-extension narrow set.
-    let summary = neutralise_model_text(
+    let mut summary = neutralise_model_text(
         &crate::review::engine::static_analysis::redact_all_credential_patterns(&review.summary),
     );
+    // The header alert above already renders the wire
+    // degraded note; the persisted summary carries the same
+    // paragraph (the synth prefix) — drop every exact copy
+    // so the sentence never renders twice on this surface.
+    // Without a wire note there is no alert, and the summary
+    // keeps its paragraph untouched.
+    if let Some(bare) = input
+        .meta
+        .and_then(|meta| meta.degraded_reason.as_deref())
+        .map(bare_degraded_note)
+        .filter(|bare| !bare.is_empty())
+    {
+        let needle = neutralise_model_text(
+            &crate::review::engine::static_analysis::redact_all_credential_patterns(
+                &crate::review::engine::synth::degraded_paragraph(bare),
+            ),
+        );
+        summary = summary.replace(&needle, "");
+    }
     let summary_len = summary.len() + 2;
     let mut summary_clipped = false;
     if summary_len > remaining {

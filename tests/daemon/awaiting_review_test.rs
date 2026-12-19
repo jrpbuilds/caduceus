@@ -199,6 +199,46 @@ async fn terminal_dispatches_to_needs_attention() {
 }
 
 #[tokio::test]
+async fn terminal_unknown_hint_differs_from_error() {
+    let state_dir = tempdir("terminal-unknown-hint");
+    let cfg = cfg(&state_dir);
+    let (store, key, mut guard) = seed_guard(&state_dir);
+
+    // Terminal class with no typed details mapping: the
+    // terminal/unknown fallback must persist a recovery hint
+    // distinct from the error text (status renders both).
+    let err = CaduceusError::ModelRefusal {
+        reason: "refused".to_string(),
+    };
+    let class = classify_error(&err);
+    assert_eq!(class, FailureClass::Terminal);
+
+    let outcome = handle_infra_or_retry_for_tests(cfg, &mut guard, &err, class)
+        .await
+        .expect("dispatch");
+    assert_eq!(outcome, TickOutcome::Failed);
+
+    let entry = store
+        .snapshot()
+        .expect("snapshot")
+        .entry(&key)
+        .expect("entry")
+        .clone();
+    assert_eq!(entry.phase, Phase::NeedsAttention);
+    assert_eq!(entry.blocked_source.as_deref(), Some("terminal/unknown"));
+    let hint = entry
+        .blocked_recovery_hint
+        .as_deref()
+        .expect("recovery hint present");
+    assert_eq!(hint, caduceus::daemon::tick::TERMINAL_UNKNOWN_RECOVERY_HINT);
+    assert_ne!(
+        Some(hint),
+        entry.last_error.as_deref(),
+        "recovery hint must differ from the error text"
+    );
+}
+
+#[tokio::test]
 async fn infrastructure_still_requeues_with_backoff() {
     let state_dir = tempdir("infra-requeue");
     let cfg = cfg(&state_dir);
