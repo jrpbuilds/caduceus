@@ -806,14 +806,22 @@ fn coverage_key(call: &ToolCall, args: Option<&Value>) -> String {
     format!("{}:{principal}", call.name)
 }
 
-/// History diet (#555, coverage retention CAD-66 §2):
-/// truncate retained tool results in place so resent prompt
-/// growth per round plateaus instead of compounding. The
-/// newest result per coverage key stays verbatim up to
-/// `retain_keys` keys (`LoopBudgets::diet_retain_keys`,
-/// bucket-scaled 5/8/10/12) and `DIET_RETAIN_MAX_BYTES`
-/// retained bytes (first kept result excepted from the byte
-/// bound); everything else diets to the 512B form. Per-key
+/// History diet (#555, coverage retention CAD-66 §2),
+/// shaped append-only (#745 2a candidate): winner selection
+/// runs over the full history exactly as before, but the
+/// truncation pass applies only to messages appended since
+/// the last send (`index >= shape_from`) — bytes already
+/// sent never mutate, so each round's request extends the
+/// previous request's prefix instead of rewriting its
+/// middle (the structural prefix-cache break). A result
+/// kept verbatim at its append stays verbatim even if a
+/// later round's selection would evict it; the token
+/// ceiling remains the hard outer bound. The newest result
+/// per coverage key stays verbatim up to `retain_keys`
+/// keys (`LoopBudgets::diet_retain_keys`, bucket-scaled
+/// 5/8/10/12) and `DIET_RETAIN_MAX_BYTES` retained bytes
+/// (first kept result excepted from the byte bound);
+/// everything else diets to the 512B form at append. Per-key
 /// winners fill the budget in prep priority order (L2 S4:
 /// `priority_rank` of the key's principal path, recency as
 /// tie-break) so top-priority examined paths keep their
@@ -829,6 +837,7 @@ fn diet_history(
     coverage_keys: &HashMap<String, String>,
     retain_keys: usize,
     priority_rank: &HashMap<String, usize>,
+    shape_from: usize,
 ) {
     let mut tool_msgs: Vec<(usize, String, usize)> = Vec::new();
     for (i, m) in messages.iter().enumerate() {
@@ -879,7 +888,9 @@ fn diet_history(
         retained_bytes += *len;
     }
     for (i, _, _) in &tool_msgs {
-        if keep.contains(i) {
+        // Append-only (#745 2a): messages sent in earlier
+        // rounds are final form already — never rewrite.
+        if *i < shape_from || keep.contains(i) {
             continue;
         }
         if let Some(content) = messages[*i].content.as_deref() {
@@ -1347,6 +1358,11 @@ pub(crate) async fn run_finder_loop<C: ChatClient>(
     let mut evidence: HashSet<String> = HashSet::new();
     let mut candidates_emitted: usize = 0;
     let mut dieted_ids: HashSet<String> = HashSet::new();
+    // Append-only shaping frontier (#745 2a): messages
+    // before this index are in final form and never resent
+    // differently; advances to `messages.len()` each round
+    // after the shaping pass.
+    let mut shape_from: usize = 0;
     // Tool-call id -> diet coverage key, recorded per
     // executed call so the diet can retain the newest result
     // per distinct path/pattern (CAD-66 §2).
@@ -1520,7 +1536,9 @@ pub(crate) async fn run_finder_loop<C: ChatClient>(
             }
         }
         // T5e hook: a growing `dieted_ids` set means this
-        // pass rewrote at least one newly-dieted result.
+        // pass shaped at least one newly appended result
+        // into diet form before its first send (append-only
+        // since #745 2a: already-sent messages never rewrite).
         let dieted_before = dieted_ids.len();
         diet_history(
             &mut messages,
@@ -1528,7 +1546,9 @@ pub(crate) async fn run_finder_loop<C: ChatClient>(
             &coverage_keys,
             budgets.diet_retain_keys,
             &priority_rank,
+            shape_from,
         );
+        shape_from = messages.len();
         let diet_rewrote = dieted_ids.len() > dieted_before;
         taps.rounds_run += 1;
         let mut request = ChatRequest::new(model, messages.clone());
