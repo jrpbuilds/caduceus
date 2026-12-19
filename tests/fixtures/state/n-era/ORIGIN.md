@@ -1,8 +1,9 @@
 # N-era fixture provenance
 
 These files are **compatibility artefacts produced by the current
-release-N code** (caduceus at the v10 SQLite / v2 JSON / review-sidecar
-v1 era, including `review_ci_rejections` from issue #435), not
+release-N code** (caduceus at the v11 SQLite / v2 JSON / review-sidecar
+v1 era, including `review_ci_rejections` from issue #435 and
+`review_state.last_published_verdict` (#726)), not
 synthetic hand-written JSON.
 
 - Generator: `tests/fixtures/state/generate_n_era.rs` (temporary,

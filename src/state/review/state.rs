@@ -1840,7 +1840,7 @@ fn load_state_map_sqlite(
             "SELECT owner, repo, pull_request, last_reviewed_head_sha, last_verdict,
                     last_reviewed_at, sticky_comment_id, last_run_id, review_generation,
                     publication_state, publication_attempt_count, next_publish_at,
-                    last_publish_error
+                    last_publish_error, last_published_verdict
              FROM review_state",
         )
         .map_err(|e| corrupt(&db_path, format!("cannot prepare review_state select: {e}")))?;
@@ -1860,6 +1860,7 @@ fn load_state_map_sqlite(
                 row.get::<_, i64>(10)?,
                 row.get::<_, Option<String>>(11)?,
                 row.get::<_, Option<String>>(12)?,
+                row.get::<_, Option<String>>(13)?,
             ))
         })
         .map_err(|e| corrupt(&db_path, format!("cannot read review_state: {e}")))?;
@@ -1880,6 +1881,7 @@ fn load_state_map_sqlite(
             publication_attempt_count,
             next_publish_at,
             last_publish_error,
+            last_published_verdict,
         ) = row.map_err(|e| corrupt(&db_path, format!("cannot decode review state row: {e}")))?;
         let pr = parse_pr_u64(pull_request).map_err(|e| corrupt(&db_path, e.to_string()))?;
         let last_verdict = match last_verdict.as_deref() {
@@ -1887,6 +1889,14 @@ fn load_state_map_sqlite(
             Some(label) => Some(enum_label::<crate::review::Verdict>(
                 label,
                 "last_verdict",
+                &db_path,
+            )?),
+        };
+        let last_published_verdict = match last_published_verdict.as_deref() {
+            None => None,
+            Some(label) => Some(enum_label::<crate::review::Verdict>(
+                label,
+                "last_published_verdict",
                 &db_path,
             )?),
         };
@@ -1907,6 +1917,7 @@ fn load_state_map_sqlite(
             pull_request: pr,
             last_reviewed_head_sha,
             last_verdict,
+            last_published_verdict,
             last_reviewed_at: parse_optional_timestamp(
                 last_reviewed_at,
                 "last_reviewed_at",
@@ -1953,8 +1964,8 @@ pub(crate) fn persist_state_map_sqlite(
              (owner, repo, pull_request, last_reviewed_head_sha, last_verdict,
               last_reviewed_at, sticky_comment_id, last_run_id, review_generation,
               publication_state, publication_attempt_count, next_publish_at,
-              last_publish_error)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+              last_publish_error, last_published_verdict)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
              ON CONFLICT(owner, repo, pull_request) DO UPDATE SET
                 last_reviewed_head_sha = excluded.last_reviewed_head_sha,
                 last_verdict = excluded.last_verdict,
@@ -1965,7 +1976,8 @@ pub(crate) fn persist_state_map_sqlite(
                 publication_state = excluded.publication_state,
                 publication_attempt_count = excluded.publication_attempt_count,
                 next_publish_at = excluded.next_publish_at,
-                last_publish_error = excluded.last_publish_error",
+                last_publish_error = excluded.last_publish_error,
+                last_published_verdict = excluded.last_published_verdict",
             params![
                 state.repository.owner.to_lowercase(),
                 state.repository.repo.to_lowercase(),
@@ -1986,6 +1998,13 @@ pub(crate) fn persist_state_map_sqlite(
                 state.publication_attempt_count as i64,
                 state.next_publish_at.map(|dt| dt.to_rfc3339()),
                 state.last_publish_error,
+                state
+                    .last_published_verdict
+                    .as_ref()
+                    .map(|v| serde_json::to_string(v)
+                        .unwrap_or_default()
+                        .trim_matches('"')
+                        .to_string()),
             ],
         )
         .map_err(|e| corrupt_store(format!("cannot persist review state {key}: {e}")))?;

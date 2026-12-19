@@ -569,8 +569,11 @@ pub struct AutoReviewConfig {
     /// How each review generation reaches the PR.
     /// `Update` (default) PATCHes the single sticky comment in place;
     /// `NewComment` publishes a fresh comment per generation, leaving
-    /// history untouched. Absent key = `Update`; unknown value =
-    /// hard config error (the lesson).
+    /// history untouched; `UpdateNotifyOnChange` PATCHes the sticky
+    /// like `Update` and additionally publishes one fresh notify
+    /// comment on first publication and whenever the verdict differs
+    /// from the previous generation's. Absent key = `Update`;
+    /// unknown value = hard config error (the lesson).
     pub publication_mode: PublicationMode,
     /// Engine selector: `oci` (default) or `in_process`.
     pub engine: ReviewEngine,
@@ -678,15 +681,19 @@ pub enum ReviewEngine {
 }
 
 /// How each review generation reaches the PR: PATCH the single sticky
-/// comment in place (`update`, default) or publish a fresh comment per
+/// comment in place (`update`, default), publish a fresh comment per
 /// generation (`new_comment` — history stays as-is; the banner is
-/// suppressed because the fresh comment is the visibility).
+/// suppressed because the fresh comment is the visibility), or PATCH
+/// the sticky plus publish one fresh notify comment when the verdict
+/// changes (`update_notify_on_change` — the banner renders, because
+/// the sticky lane is the `update` machinery).
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PublicationMode {
     #[default]
     Update,
     NewComment,
+    UpdateNotifyOnChange,
 }
 
 /// Per-review budget posture (`auto_review.budget_preset`):
@@ -1784,10 +1791,12 @@ impl Config {
             let publication_mode = match raw_ar.publication_mode.as_deref() {
                 None | Some("update") => PublicationMode::Update,
                 Some("new_comment") => PublicationMode::NewComment,
+                Some("update_notify_on_change") => PublicationMode::UpdateNotifyOnChange,
                 Some(other) => {
                     errors.push(format!(
                         "auto_review.publication_mode: unknown value '{other}' \
-                         (expected 'update' or 'new_comment')"
+                         (expected 'update', 'new_comment', or \
+                         'update_notify_on_change')"
                     ));
                     PublicationMode::Update
                 }

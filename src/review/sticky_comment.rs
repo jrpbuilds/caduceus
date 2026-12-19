@@ -27,7 +27,7 @@ use serde::Deserialize;
 use url::Url;
 
 use crate::github::issue::COMMENTS_PER_PAGE;
-use crate::github::link_header::next_url_from_link_header;
+use crate::github::link_header::{last_url_from_link_header, next_url_from_link_header};
 use crate::github::merge_detect::MergeStatus;
 use crate::github::pr::{create_pr_comment, update_pr_comment};
 use crate::github::{check_voice_or_error, Client, Response, VoiceChannel, ACCEPT_VALUE};
@@ -58,14 +58,30 @@ pub fn marker_for_generation(generation: u64) -> String {
     format!("<!-- caduceus-auto-review gen={generation} -->")
 }
 
+/// Generation-tagged marker for the hybrid mode's notify lane
+/// (`update_notify_on_change`): `<!-- caduceus-auto-review-notify
+/// gen=N -->`. Distinct from the sticky marker so the notify
+/// lane's gen-exact adoption can tell its own comments apart
+/// from the sticky carrying the same generation's body — with
+/// one shared marker, the sticky (older comment) would always
+/// win the gen-exact search and a crashed notify create would
+/// look done. The sticky `Latest` scan skips bodies carrying
+/// this marker (see [`REVIEW_MARKER_PREFIX`] note below).
+pub fn notify_marker_for_generation(generation: u64) -> String {
+    format!("<!-- caduceus-auto-review-notify gen={generation} -->")
+}
+
 /// Hard cap on the rendered sticky body. Matches the validator's
 /// `DEFAULT_COMMENT_MAX_BYTES` (`src/finalize/voice.rs`) and GitHub's
 /// documented 65,536-byte comment limit.
 pub const STICKY_COMMENT_MAX_BYTES: usize = 65_536;
 
-/// Marker-search pagination cap. Mirrors the comments cap at
-/// `src/github/issue.rs` (`MAX_PAGES = 20`) so a PR with a very long
-/// comment thread cannot exhaust the discovery budget.
+/// Pagination cap for the rerun listener's comment scan (its
+/// own budget guard). The sticky marker search no longer caps:
+/// exact-generation targets search last-page-first and `Latest`
+/// scans the full Link chain, so a long-lived PR's comment
+/// count can no longer wedge publication (previously a hard
+/// error past 20 pages).
 pub const STICKY_MARKER_SEARCH_MAX_PAGES: usize = 20;
 
 /// The marker prefix shared by the untagged legacy marker
@@ -73,6 +89,13 @@ pub const STICKY_MARKER_SEARCH_MAX_PAGES: usize = 20;
 /// ([`marker_for_generation`]). The scan matches on this prefix so a
 /// tagged comment remains discoverable.
 const REVIEW_MARKER_PREFIX: &str = "<!-- caduceus-auto-review";
+
+/// Prefix of the hybrid notify-lane marker
+/// ([`notify_marker_for_generation`]). The sticky `Latest` scan
+/// skips bodies carrying it: a notify comment is history, never
+/// the adoptable sticky, even though the text contains
+/// [`REVIEW_MARKER_PREFIX`] as a substring.
+const NOTIFY_MARKER_PREFIX: &str = "<!-- caduceus-auto-review-notify";
 
 /// Truncation notice appended when at least one finding was dropped.
 /// Reserved in every render's budget so it can always be appended.
@@ -111,11 +134,24 @@ pub struct RenderInput<'a> {
     /// `Update` PATCHes the single sticky comment in place (and
     /// renders the banner on re-publication); `NewComment`
     /// publishes a fresh comment per generation and suppresses the
-    /// banner. Set once by the finalizer from `cfg.auto_review()`;
+    /// banner; `UpdateNotifyOnChange` PATCHes like `Update`
+    /// (banner included) plus a notify comment on verdict change.
+    /// Set once by the finalizer from `cfg.auto_review()`;
     /// `publish` never re-derives the mode from config — the rendered
     /// body's banner presence and the publish branch must agree
     /// byte-for-byte.
     pub publication_mode: PublicationMode,
+}
+
+/// Whether the mode renders the update banner on re-publication:
+/// the in-place-edit modes (`update`, and the hybrid's sticky
+/// lane). `new_comment` never renders it — the fresh comment is
+/// the visibility there.
+fn renders_update_banner(mode: PublicationMode) -> bool {
+    matches!(
+        mode,
+        PublicationMode::Update | PublicationMode::UpdateNotifyOnChange
+    )
 }
 
 /// Render the sticky comment body. Pure and deterministic: the same
@@ -127,8 +163,9 @@ pub struct RenderInput<'a> {
 /// 1. Generation-tagged head marker ([`marker_for_generation`] —
 ///    `<!-- caduceus-auto-review gen=N -->`).
 /// 2. Blank line.
-/// 3. Update banner (only when `review_generation > 1` AND
-///    `publication_mode == Update`, /#394): a
+/// 3. Update banner (only when `review_generation > 1` AND the
+///    mode renders it ([`renders_update_banner`]: `update` and
+///    the hybrid's sticky lane), /#394): a
 ///    `> [!IMPORTANT]` alert panel naming the reviewed short SHA and
 ///    the generation, so an in-place edit is visible at a glance. In
 ///    `new_comment` mode the banner never renders — the fresh comment
@@ -165,7 +202,7 @@ pub fn render_sticky_comment(input: &RenderInput<'_>) -> String {
     // part of the never-front-truncated header with zero budget-math
     // changes. In `new_comment` mode the banner NEVER
     // renders — the fresh comment per generation is the visibility.
-    if input.review_generation > 1 && input.publication_mode == PublicationMode::Update {
+    if input.review_generation > 1 && renders_update_banner(input.publication_mode) {
         head.push_str(&format!(
             "> [!IMPORTANT] Updated for commit `{}` (review generation {})\n\n",
             short_sha(input.reviewed_head_sha),
@@ -702,7 +739,7 @@ pub fn render_sticky_comment_v3(input: &RenderInputV3<'_>) -> String {
     let mut head = String::new();
     head.push_str(&marker);
     head.push_str("\n\n");
-    if input.review_generation > 1 && input.publication_mode == PublicationMode::Update {
+    if input.review_generation > 1 && renders_update_banner(input.publication_mode) {
         head.push_str(&format!(
             "> [!IMPORTANT] Updated for commit `{}` (review generation {})\n\n",
             short_sha(input.reviewed_head_sha),
@@ -882,10 +919,18 @@ pub enum MarkerTarget {
     /// tag (untagged = 0). First-seen wins on ties. Used by update
     /// mode (crash-heal / gone-state A): with N marker comments on a
     /// PR, "the sticky comment" is the latest generation.
+    /// Notify-lane comments ([`notify_marker_for_generation`]) are
+    /// never adopted here.
     Latest,
-    /// The comment carrying exactly `gen=N`. Early-exits on match.
-    /// Used by new_comment mode: exactly-once per generation.
+    /// The comment carrying exactly `gen=N`. Searched
+    /// last-page-first (the newest generation sits at the end of
+    /// the chronological list). Used by new_comment mode:
+    /// exactly-once per generation.
     Generation(u64),
+    /// The hybrid notify-lane comment carrying exactly
+    /// `gen=N` under the notify marker. Same search shape as
+    /// [`MarkerTarget::Generation`].
+    NotifyGeneration(u64),
 }
 
 /// Parse the generation tag out of a marker-bearing body: the digits
@@ -908,18 +953,25 @@ fn marker_generation(body: &str) -> u64 {
 }
 
 /// Find the existing sticky comment's id by scanning the PR's comment
-/// list for the caduceus marker. Capped at
-/// [`STICKY_MARKER_SEARCH_MAX_PAGES`] pages (Link-header pagination,
-/// mirroring `fetch_comments`).
+/// list for the caduceus marker. No page cap: the scan always
+/// terminates at the end of the Link chain, so a long-lived PR
+/// (tens of thousands of comments) cannot wedge publication the
+/// way the former 20-page hard error did.
 ///
-/// * [`MarkerTarget::Generation`]`(n)`: returns the first comment
-///   carrying exactly `gen=n` (`None` if absent) — the new_comment
-///   mode's exactly-once-per-generation adoption.
-/// * [`MarkerTarget::Latest`]: returns the marker-bearing comment
-///   with the HIGHEST generation tag (untagged = 0; first-seen wins
-///   ties) — update mode's "the sticky comment is the latest
-///   generation" rule. Scans every page (the max may be on any page),
-///   still bounded by the page cap.
+/// * [`MarkerTarget::Generation`]`(n)` /
+///   [`MarkerTarget::NotifyGeneration`]`(n)`: returns the comment
+///   carrying exactly `gen=n` under the target's marker (`None` if
+///   absent). Searched last-page-first when the first response
+///   advertises `rel="last"` — the newest generation is
+///   chronologically last, so the common case costs two requests
+///   at any thread length; an absent target still scans every
+///   page before returning `None` (the create path's proof).
+/// * [`MarkerTarget::Latest`]: returns the sticky-marker comment
+///   with the HIGHEST generation tag (untagged = 0; first-seen
+///   wins ties) — update mode's "the sticky comment is the latest
+///   generation" rule. Scans every page (the max may be on any
+///   page; a PATCHed-in-place sticky keeps its creation-time
+///   position). Notify-lane comments are skipped.
 ///
 /// This is the ownership fallback: `sticky_comment_id` is
 /// authoritative; this is the recovery path when the id is stale
@@ -937,36 +989,18 @@ pub async fn find_sticky_comment_by_marker(
     let hint = crate::review::RepositoryId::pagination_hint(owner, repo);
     let path =
         format!("/repos/{owner}/{repo}/issues/{pr_number}/comments?per_page={COMMENTS_PER_PAGE}");
-    let mut page = 0usize;
-    let mut url: Option<Url> = Some(join_api_path(client, &path));
-    let mut best: Option<(u64, u64)> = None; // (generation, id)
-    while let Some(current) = url.take() {
-        if page >= STICKY_MARKER_SEARCH_MAX_PAGES {
-            return Err(CaduceusError::Other(format!(
-                "sticky marker search exceeded {STICKY_MARKER_SEARCH_MAX_PAGES} pages \
-                 for {owner}/{repo}#{pr_number}"
-            )));
-        }
-        page += 1;
-        let response = client
-            .get_url_with_identity(&current, ACCEPT_VALUE, hint.as_ref())
-            .await?;
-        let wire: Vec<MarkerCommentWire> =
-            serde_json::from_slice(&response.body).map_err(|err| {
-                CaduceusError::Other(format!(
-                    "sticky marker search page {page} JSON parse: {err}"
-                ))
-            })?;
-        for comment in wire {
-            let body = comment.body.as_deref().unwrap_or_default();
-            match target {
-                MarkerTarget::Generation(n) => {
-                    if body.contains(&marker_for_generation(n)) {
-                        return Ok(Some(comment.id));
-                    }
-                }
-                MarkerTarget::Latest => {
-                    if !body.contains(REVIEW_MARKER_PREFIX) {
+    let first_url = join_api_path(client, &path);
+    let first = fetch_marker_page(client, &first_url, hint.as_ref(), 1).await?;
+    match target {
+        MarkerTarget::Latest => {
+            let mut best: Option<(u64, u64)> = None; // (generation, id)
+            let mut page = 0u32;
+            let mut current = Some((first_url, first));
+            while let Some((_, (wire, response))) = current.take() {
+                page += 1;
+                for comment in &wire {
+                    let body = comment.body.as_deref().unwrap_or_default();
+                    if !body.contains(REVIEW_MARKER_PREFIX) || body.contains(NOTIFY_MARKER_PREFIX) {
                         continue;
                     }
                     let generation = marker_generation(body);
@@ -977,14 +1011,136 @@ pub async fn find_sticky_comment_by_marker(
                         best = Some((generation, comment.id));
                     }
                 }
+                let next = next_page_url(&response, page + 1);
+                current = match next {
+                    Some(url) => {
+                        let fetched =
+                            fetch_marker_page(client, &url, hint.as_ref(), page + 1).await?;
+                        Some((url, fetched))
+                    }
+                    None => None,
+                };
+            }
+            Ok(best.map(|(_, id)| id))
+        }
+        MarkerTarget::Generation(n) => {
+            find_exact_marker_from_last_page(
+                client,
+                owner,
+                repo,
+                pr_number,
+                hint.as_ref(),
+                &marker_for_generation(n),
+                first,
+            )
+            .await
+        }
+        MarkerTarget::NotifyGeneration(n) => {
+            find_exact_marker_from_last_page(
+                client,
+                owner,
+                repo,
+                pr_number,
+                hint.as_ref(),
+                &notify_marker_for_generation(n),
+                first,
+            )
+            .await
+        }
+    }
+}
+
+/// Fetch and decode one comments page for the marker scan.
+async fn fetch_marker_page(
+    client: &Client,
+    url: &Url,
+    hint: Option<&crate::review::RepositoryId>,
+    page: u32,
+) -> CaduceusResult<(Vec<MarkerCommentWire>, Response)> {
+    let response = client
+        .get_url_with_identity(url, ACCEPT_VALUE, hint)
+        .await?;
+    let wire: Vec<MarkerCommentWire> = serde_json::from_slice(&response.body).map_err(|err| {
+        CaduceusError::Other(format!(
+            "sticky marker search page {page} JSON parse: {err}"
+        ))
+    })?;
+    Ok((wire, response))
+}
+
+/// Exact-marker search, last-page-first. `first` is the already
+/// fetched page 1 (its `rel="last"` Link, when present, names the
+/// final page). Walks pages last→2, then falls back to following
+/// `rel="next"` from page 1 when no `rel="last"` was advertised.
+/// Returns the first matching comment id in scan order, or `None`
+/// after every page was scanned (the create path's absence proof).
+#[allow(clippy::too_many_arguments)] // fixed scan surface
+async fn find_exact_marker_from_last_page(
+    client: &Client,
+    owner: &str,
+    repo: &str,
+    pr_number: u64,
+    hint: Option<&crate::review::RepositoryId>,
+    exact_marker: &str,
+    first: (Vec<MarkerCommentWire>, Response),
+) -> CaduceusResult<Option<u64>> {
+    let (wire, response) = &first;
+    if let Some(id) = find_exact_in_page(wire, exact_marker) {
+        return Ok(Some(id));
+    }
+    if let Some(last) = last_page_number(response) {
+        for page in (2..=last).rev() {
+            let url = join_api_path(
+                client,
+                &format!(
+                    "/repos/{owner}/{repo}/issues/{pr_number}/comments\
+                     ?per_page={COMMENTS_PER_PAGE}&page={page}"
+                ),
+            );
+            let (page_wire, _) = fetch_marker_page(client, &url, hint, page).await?;
+            if let Some(id) = find_exact_in_page(&page_wire, exact_marker) {
+                return Ok(Some(id));
             }
         }
-        url = next_page_url(&response, page as u32 + 1);
+        return Ok(None);
     }
-    Ok(match target {
-        MarkerTarget::Generation(_) => None,
-        MarkerTarget::Latest => best.map(|(_, id)| id),
-    })
+    // No rel="last" (single-page thread, or a fixture that omits
+    // it): follow the next chain from page 1 to its end.
+    let mut page = 1u32;
+    let mut url = next_page_url(response, page + 1);
+    while let Some(current) = url.take() {
+        page += 1;
+        let (page_wire, page_response) = fetch_marker_page(client, &current, hint, page).await?;
+        if let Some(id) = find_exact_in_page(&page_wire, exact_marker) {
+            return Ok(Some(id));
+        }
+        url = next_page_url(&page_response, page + 1);
+    }
+    Ok(None)
+}
+
+fn find_exact_in_page(wire: &[MarkerCommentWire], exact_marker: &str) -> Option<u64> {
+    wire.iter()
+        .find(|comment| {
+            comment
+                .body
+                .as_deref()
+                .is_some_and(|body| body.contains(exact_marker))
+        })
+        .map(|comment| comment.id)
+}
+
+/// The final page number from a response's `rel="last"` Link (or
+/// `None` when absent/unparseable).
+fn last_page_number(response: &Response) -> Option<u32> {
+    use reqwest::header::LINK;
+    let header = response.headers.get(LINK)?.to_str().ok()?;
+    let last_url = last_url_from_link_header(header)?;
+    let parsed = Url::parse(&last_url).ok()?;
+    parsed
+        .query_pairs()
+        .find(|(key, _)| key == "page")
+        .and_then(|(_, value)| value.parse::<u32>().ok())
 }
 
 /// Join an API path (with optional query) onto the client's base URL.
@@ -1111,6 +1267,13 @@ async fn fetch_comment_body(
 ///   `gen=N` marker search is the only adoption path — found → compare/
 ///   PATCH/recreate the gen-N comment; absent → create. Historical
 ///   generations are never touched.
+/// * `update_notify_on_change`: the `update` sticky lane above, plus a
+///   notify lane — when the verdict differs from
+///   `state.last_published_verdict` (incl. first publication, `None`), one fresh
+///   comment carrying the full rendered body under the notify marker
+///   is published with gen-exact exactly-once adoption. Sticky-lane
+///   outcome is returned; a notify failure propagates so the finalizer
+///   retry re-runs both lanes idempotently.
 #[allow(clippy::too_many_arguments)] // plan surface: fixed 8-arg contract
 pub async fn publish(
     client: &Client,
@@ -1133,6 +1296,7 @@ pub async fn publish(
         &body,
         input.publication_mode,
         input.review_generation,
+        input.review.verdict,
         pr_state,
     )
     .await
@@ -1162,6 +1326,7 @@ pub async fn publish_v3(
         &body,
         input.publication_mode,
         input.review_generation,
+        input.review.verdict,
         pr_state,
     )
     .await
@@ -1178,6 +1343,7 @@ async fn publish_body(
     body: &str,
     publication_mode: PublicationMode,
     generation: u64,
+    verdict: Verdict,
     pr_state: MergeStatus,
 ) -> CaduceusResult<StickyOutcome> {
     // Gone-states B/C/D classification (as in the pre-refactor
@@ -1196,7 +1362,7 @@ async fn publish_body(
     // are GETs, so the explicit gate here guarantees zero network
     // traffic for a rejected body).
     check_voice_or_error(body, cfg, VoiceChannel::Comment)?;
-    match publication_mode {
+    let sticky_outcome = match publication_mode {
         // New-comment mode: a FRESH comment per review
         // generation; historical comments are never edited. The
         // gen-scoped marker search is the only adoption path —
@@ -1238,7 +1404,9 @@ async fn publish_body(
                 }
             }
         }
-        PublicationMode::Update => match state.sticky_comment_id {
+        PublicationMode::Update | PublicationMode::UpdateNotifyOnChange => match state
+            .sticky_comment_id
+        {
             Some(id) => match fetch_comment_body(client, owner, repo, id).await {
                 Ok(existing) if existing == body => Ok(StickyOutcome::Unchanged { comment_id: id }),
                 Ok(_) => {
@@ -1324,6 +1492,68 @@ async fn publish_body(
                 }
             }
         },
+    };
+    let sticky_outcome = sticky_outcome?;
+
+    // Hybrid notify lane: runs only when the verdict changed vs
+    // the previous *published* generation, read from
+    // `last_published_verdict` (set only at publish-terminal
+    // save). `last_verdict` cannot serve: the completion step
+    // overwrites it with the current verdict before publication
+    // (per_review persist-before-terminal), so by publish time it
+    // always equals `verdict` and the lane would never fire.
+    // First publication (`None`) always notifies. Runs after the
+    // sticky lane so a retry finds the sticky byte-identical
+    // (`Unchanged`) and only the notify create repeats; the
+    // notify lane's own gen-exact adoption makes that create
+    // exactly-once across crashes.
+    if publication_mode == PublicationMode::UpdateNotifyOnChange
+        && state.last_published_verdict != Some(verdict)
+    {
+        publish_notify_comment(client, cfg, owner, repo, pr_number, body, generation).await?;
+    }
+    Ok(sticky_outcome)
+}
+
+/// Hybrid notify lane: publish the full rendered body as a fresh
+/// comment under the notify marker for `generation`, exactly
+/// once. Gen-exact adoption mirrors `new_comment`: an existing
+/// notify comment with a byte-identical body is left alone, a
+/// differing one is PATCHed, a deleted one (404) is recreated,
+/// and absence creates fresh. Historical notify comments are
+/// never touched.
+#[allow(clippy::too_many_arguments)] // fixed helper surface
+async fn publish_notify_comment(
+    client: &Client,
+    cfg: &Config,
+    owner: &str,
+    repo: &str,
+    pr_number: u64,
+    body: &str,
+    generation: u64,
+) -> CaduceusResult<()> {
+    let notify_body = body.replace(
+        &marker_for_generation(generation),
+        &notify_marker_for_generation(generation),
+    );
+    let target = MarkerTarget::NotifyGeneration(generation);
+    match find_sticky_comment_by_marker(client, owner, repo, pr_number, target).await? {
+        Some(id) => match fetch_comment_body(client, owner, repo, id).await {
+            Ok(existing) if existing == notify_body => Ok(()),
+            Ok(_) => {
+                update_pr_comment(client, cfg, owner, repo, id, &notify_body).await?;
+                Ok(())
+            }
+            Err(CaduceusError::GitHubApi { status: 404, .. }) => {
+                create_pr_comment(client, cfg, owner, repo, pr_number, &notify_body).await?;
+                Ok(())
+            }
+            Err(err) => Err(err),
+        },
+        None => {
+            create_pr_comment(client, cfg, owner, repo, pr_number, &notify_body).await?;
+            Ok(())
+        }
     }
 }
 
