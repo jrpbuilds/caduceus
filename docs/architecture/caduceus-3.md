@@ -35,7 +35,7 @@ superseded text quoted.
 | R01/K2 | Branch/release | Accepted | Trunk phases → `main`; no 2.4.0; cutover branch only for breaking tail |
 | R02/K3 | GitHub structure | Accepted | Dateless `3.0.0` milestone; phase epics JIT; `size/S\|M\|L`; no board |
 | R03/K4 | Architecture baseline | Accepted | Breakdown target via this spec PR |
-| R04 | LLM env surface | Accepted | Env-only: `CADUCEUS_LLM_MODEL` required (no silent default), fixed `CADUCEUS_LLM_API_KEY`, optional `BASE_URL`, optional verifier override; no synth override v1; never YAML |
+| R04 | LLM env surface | Accepted | Env-only: `CADUCEUS_LLM_MODEL` required (no silent default), fixed `CADUCEUS_LLM_API_KEY`, optional `BASE_URL`, optional verifier override; no synth override v1; never YAML; extended 2026-12-19 (#779): `doctor --config-check` warns when the resolved verifier model equals the finder model (incl. via this fallback), advisory only |
 | R05 | Reasoning knob | Accepted | No user effort env; per-stage profiles in code; operator budget ceiling only |
 | R06 | Config renames/fates | Accepted | `auto_review`→`review` (drop `enabled`), `worker_timeout`→`run_timeout`, `max_retries_per_issue`→`max_attempts_per_review`, `worker_instruction`→`review.instruction`, keep `publication_mode` |
 | R07 | Auth seam | Accepted | Seam-forward trait; v1 single App with per-owner installation resolution (multi-installation capable; optional pinned `installation_id`) — **amended at Phase 3 gate (Jake, 2026-12-19 Europe/London)** to match shipped behaviour and K1 (two orgs, separate installations); central/hosted multi-install stays out (R49) |

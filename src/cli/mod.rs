@@ -533,6 +533,14 @@ fn run_config_check(json: bool, config: Option<std::path::PathBuf>) -> CaduceusR
         warnings.push(advisory);
     }
 
+    // Verifier-model advisory (#779, R04 extension): resolved
+    // verifier equals resolved finder — explicitly set equal, or
+    // reached via the R04 fallback when the override is unset.
+    // Advisory only; exit semantics and resolution unchanged.
+    if let Some(advisory) = verifier_model_advisory() {
+        warnings.push(advisory);
+    }
+
     if json {
         let doc = serde_json::json!({
             "config": path.display().to_string(),
@@ -592,6 +600,40 @@ fn cleartext_http_advisory() -> Option<String> {
             "CADUCEUS_LLM_BASE_URL is cleartext http:// ({shown}) with an API key \
                  configured; the in-process engine will refuse this base URL \
                  (https required for public hosts)"
+        ),
+    })
+}
+
+/// Verifier-model advisory for `doctor --config-check` (#779,
+/// R04 extension): fires when the resolved verifier model equals
+/// the resolved finder model — set explicitly equal, or reached
+/// via the R04 fallback (`CADUCEUS_LLM_MODEL_VERIFIER` unset
+/// falls back to `CADUCEUS_LLM_MODEL`). Comparison uses the same
+/// trim-and-drop-empty normalisation as `LlmConfig::from_raw_env`.
+/// No model-strength ordering exists in the codebase, so this
+/// covers equality only — a "weaker" verifier cannot be judged.
+/// Advisory only: resolution and exit semantics unchanged.
+fn verifier_model_advisory() -> Option<String> {
+    let finder = std::env::var("CADUCEUS_LLM_MODEL")
+        .ok()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())?;
+    let verifier = std::env::var("CADUCEUS_LLM_MODEL_VERIFIER")
+        .ok()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty());
+    Some(match verifier {
+        Some(verifier) if verifier == finder => format!(
+            "CADUCEUS_LLM_MODEL_VERIFIER equals CADUCEUS_LLM_MODEL ({finder}); \
+             the verifier resolves to the same model as the finder, so verification \
+             is not independent — set CADUCEUS_LLM_MODEL_VERIFIER to a distinct model"
+        ),
+        Some(_) => return None,
+        None => format!(
+            "CADUCEUS_LLM_MODEL_VERIFIER is not set; the verifier falls back to \
+             CADUCEUS_LLM_MODEL ({finder}) (R04), so verification runs on the finder \
+             model — set CADUCEUS_LLM_MODEL_VERIFIER to a distinct model for an \
+             independent verification pass"
         ),
     })
 }
