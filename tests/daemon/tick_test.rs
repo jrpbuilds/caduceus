@@ -1425,7 +1425,8 @@ async fn run_with_config_long_lived_exits_on_corrupt_state() {
         .tempdir_in(std::env::current_dir().unwrap())
         .expect("tempdir");
     let root = base.path();
-    let cfg = tick_config(root, vec!["owner/r".to_string()], None, None);
+    let mut cfg = tick_config(root, vec!["owner/r".to_string()], None, None);
+    cfg.poll_interval_seconds = 1;
     std::fs::create_dir_all(&cfg.state_dir).expect("state dir");
     std::fs::write(cfg.state_dir.join("state_meta.json"), "not json{{{")
         .expect("corrupt meta fixture");
