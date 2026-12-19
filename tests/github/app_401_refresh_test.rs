@@ -613,8 +613,12 @@ async fn post_timeout_is_never_retried() {
         .await
         .expect_err("POST timeout surfaces without retry");
     assert!(
-        !matches!(err, CaduceusError::GitHubApi { .. }),
+        matches!(err, CaduceusError::Http(_)),
         "timeout is a transport error, not an HTTP status: {err:?}"
+    );
+    assert!(
+        err.to_string().contains("timed out"),
+        "error surface names the timeout: {err}"
     );
     assert_eq!(
         requests_to(&server, &comments_path).await.len(),
