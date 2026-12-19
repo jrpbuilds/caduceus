@@ -835,6 +835,13 @@ pub struct Config {
     pub comment_forbidden_strings: Vec<String>,
     pub worker_env_allowlist: Vec<String>,
     pub github_token: Option<String>,
+    /// True when `github_token` was filled by the `gh auth
+    /// token` rung during load (S3.2a deprecation tracking:
+    /// the load-time warning can precede logging setup, so
+    /// the CLI re-emits it after init from this flag).
+    /// Recomputed every load; never persisted.
+    #[serde(skip)]
+    pub github_token_from_gh_rung: bool,
     /// GitHub App installation-token auth, when a `github_app`
     /// block is configured. Takes precedence over the static token
     /// chain (see `resolve_auth_plan`).
@@ -1996,6 +2003,7 @@ impl Config {
             comment_forbidden_strings,
             worker_env_allowlist,
             github_app,
+            github_token_from_gh_rung: false,
             github_token: raw.github_token.and_then(|s| {
                 let trimmed = s.trim();
                 if trimmed.is_empty() {
@@ -2115,6 +2123,7 @@ impl Config {
             comment_forbidden_strings: Vec::new(),
             worker_env_allowlist: Vec::new(),
             github_token: None,
+            github_token_from_gh_rung: false,
             github_app: None,
             git_author_name: None,
             git_author_email: None,
@@ -3009,6 +3018,7 @@ fn resolve_if_missing_with_runner(
         return Ok(());
     }
     let resolved = resolve_token_chain(cfg, env, runner)?;
+    cfg.github_token_from_gh_rung = resolved.source == TokenSource::GhCli;
     cfg.github_token = Some(resolved.token);
     tracing::info!(source = ?resolved.source, "GitHub token resolved");
     Ok(())

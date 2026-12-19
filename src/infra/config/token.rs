@@ -229,7 +229,11 @@ pub fn resolve_token_chain(
                 // persists until the operator migrates.
                 // Behaviour is otherwise unchanged; the App,
                 // YAML, and env paths return above and never
-                // reach this branch.
+                // reach this branch. Config-load resolutions
+                // on the CLI run path still land before
+                // logging init (their emission drops); load
+                // records the source on Config and the run
+                // arm re-emits post-init (gen-1 disposition).
                 tracing::warn!("{GH_RUNG_DEPRECATION_WARNING}");
                 return Ok(ResolvedToken::new(trimmed, TokenSource::GhCli));
             }

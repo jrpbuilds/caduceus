@@ -184,3 +184,45 @@ fn app_configured_plan_does_not_warn() {
         "capture leaked PEM sentinel:\n{body}"
     );
 }
+
+#[test]
+#[serial]
+fn load_records_gh_rung_source_on_config() {
+    // Plumbing pin (gen-1 disposition): a load that resolves
+    // through the `gh` rung records the source on the Config
+    // so the CLI run arm can re-emit the deprecation warning
+    // after logging init (the load-time chain emission itself
+    // precedes subscriber installation on that path). Env-
+    // sourced loads must not set the flag.
+    let root = tempdir("gh-warn-load");
+    let path = root.join("config.yaml");
+    write_yaml(&path);
+
+    let runner = succeeding_gh("gh-token");
+    let cfg = Config::load_from_with_env(&path, &MapEnv::with(&[]), &runner)
+        .expect("config loads from gh");
+    assert_eq!(cfg.github_token.as_deref(), Some("gh-token"));
+    assert!(
+        cfg.github_token_from_gh_rung,
+        "gh-sourced load must set the tracking flag"
+    );
+
+    let env = MapEnv::with(&[("CADUCEUS_GITHUB_TOKEN", "env-token-value")]);
+    let cfg = Config::load_from_with_env(&path, &env, &runner).expect("config loads from env");
+    assert_eq!(cfg.github_token.as_deref(), Some("env-token-value"));
+    assert!(
+        !cfg.github_token_from_gh_rung,
+        "env-sourced load must not set the tracking flag"
+    );
+}
+
+fn write_yaml(path: &std::path::Path) {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).expect("mkdir parent");
+    }
+    std::fs::write(
+        path,
+        "\nworker_command: [\"python3\", \"/test/worker.py\"]\nreduced_containment_acknowledged: true\ngithub_token: null\n",
+    )
+    .expect("write config");
+}
