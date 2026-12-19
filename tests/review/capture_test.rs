@@ -2156,7 +2156,6 @@ fn o6_partial_capture_inventory() {
         bucket_token_wall: 0,
         review_usd_ceiling_micro: 0,
         pooled_judged_micro_usd: 0,
-        prep_facts: CapturePrepFacts::default(),
         leg_weight_stage: String::new(),
         leg_weight_stamp: caduceus::review::engine::capture::LegWeightStamp::default(),
     });
@@ -2226,7 +2225,6 @@ fn o6_no_publish_rendering_never_shows_record_content() {
         bucket_token_wall: 0,
         review_usd_ceiling_micro: 0,
         pooled_judged_micro_usd: 0,
-        prep_facts: CapturePrepFacts::default(),
         leg_weight_stage: String::new(),
         leg_weight_stamp: caduceus::review::engine::capture::LegWeightStamp::default(),
     });
@@ -2275,7 +2273,6 @@ fn o6_lane_failure_message_scrubs_configured_secret() {
         bucket_token_wall: 0,
         review_usd_ceiling_micro: 0,
         pooled_judged_micro_usd: 0,
-        prep_facts: CapturePrepFacts::default(),
         leg_weight_stage: String::new(),
         leg_weight_stamp: caduceus::review::engine::capture::LegWeightStamp::default(),
     });
@@ -2312,7 +2309,6 @@ fn o6_partial_persists_and_future_dir_refuses() {
         bucket_token_wall: 0,
         review_usd_ceiling_micro: 0,
         pooled_judged_micro_usd: 0,
-        prep_facts: CapturePrepFacts::default(),
         leg_weight_stage: String::new(),
         leg_weight_stamp: caduceus::review::engine::capture::LegWeightStamp::default(),
     });
@@ -2522,7 +2518,6 @@ fn pooled_finder_attribution_partial_rows() {
         bucket_token_wall: 5_300_000,
         review_usd_ceiling_micro: 0,
         pooled_judged_micro_usd: 0,
-        prep_facts: CapturePrepFacts::default(),
         leg_weight_stage: String::new(),
         leg_weight_stamp: caduceus::review::engine::capture::LegWeightStamp::default(),
     });
@@ -2568,7 +2563,6 @@ fn pooled_finder_attribution_partial_rows() {
         bucket_token_wall: 0,
         review_usd_ceiling_micro: 0,
         pooled_judged_micro_usd: 0,
-        prep_facts: CapturePrepFacts::default(),
         leg_weight_stage: String::new(),
         leg_weight_stamp: caduceus::review::engine::capture::LegWeightStamp::default(),
     });
@@ -2610,7 +2604,6 @@ fn dominant_lane_tie_breaks_first_and_zero_is_none() {
             bucket_token_wall: 0,
             review_usd_ceiling_micro: 0,
             pooled_judged_micro_usd: 0,
-            prep_facts: CapturePrepFacts::default(),
             leg_weight_stage: String::new(),
             leg_weight_stamp: caduceus::review::engine::capture::LegWeightStamp::default(),
         })
@@ -2688,7 +2681,6 @@ fn pooled_attribution_pairs_by_lane_id_not_position() {
         bucket_token_wall: 0,
         review_usd_ceiling_micro: 0,
         pooled_judged_micro_usd: 0,
-        prep_facts: CapturePrepFacts::default(),
         leg_weight_stage: String::new(),
         leg_weight_stamp: caduceus::review::engine::capture::LegWeightStamp::default(),
     });
@@ -2816,7 +2808,6 @@ fn partial_capture_prep_facts_default_to_zero() {
         bucket_token_wall: 0,
         review_usd_ceiling_micro: 0,
         pooled_judged_micro_usd: 0,
-        prep_facts: CapturePrepFacts::default(),
         leg_weight_stage: String::new(),
         leg_weight_stamp: caduceus::review::engine::capture::LegWeightStamp::default(),
     });
@@ -2857,6 +2848,68 @@ fn from_tap_leaves_examined_priority_count_zero() {
     };
     let row = CaptureLaneLoopStats::from_tap("core", &stats);
     assert_eq!(row.examined_priority_count, 0);
+}
+
+#[test]
+fn v12_prep_fields_deserialise_when_absent() {
+    // L2-S5 wire compat (CAD-111): pre-v12 captures lack the
+    // prep-fact keys; serde defaults read them as zero/false
+    // on both saved types, while current serialisation
+    // carries every key.
+    let truncated = no_truncation();
+    let record = assemble_partial_capture(PartialCaptureAssembly {
+        run_id: ulid::Ulid::generate().to_string(),
+        started_at: None,
+        finished_at: None,
+        lane_usage: &[],
+        lane_skips: &[],
+        lane_failures: &[],
+        finder_drops: &[],
+        lane_loop_stats: &[],
+        truncated: &truncated,
+        suspect_decode_failures: 0,
+        secret: None,
+        review_token_ceiling: 0,
+        bucket_token_wall: 0,
+        review_usd_ceiling_micro: 0,
+        pooled_judged_micro_usd: 0,
+        leg_weight_stage: String::new(),
+        leg_weight_stamp: caduceus::review::engine::capture::LegWeightStamp::default(),
+    });
+    let mut value = serde_json::to_value(&record).expect("serialise record");
+    let object = value.as_object_mut().expect("record object");
+    for key in [
+        "changed_files",
+        "reviewable_files",
+        "total_churn",
+        "priority_set_size",
+        "sampled",
+    ] {
+        assert!(object.contains_key(key), "current wire carries {key}");
+        object.remove(key);
+    }
+    let stripped: caduceus::review::engine::capture::CaptureRecord =
+        serde_json::from_value(value).expect("pre-v12 record deserialises");
+    assert_eq!(stripped.changed_files, 0);
+    assert_eq!(stripped.reviewable_files, 0);
+    assert_eq!(stripped.total_churn, 0);
+    assert_eq!(stripped.priority_set_size, 0);
+    assert!(!stripped.sampled);
+
+    let row = CaptureLaneLoopStats::from_tap(
+        "core",
+        &caduceus::review::engine::finder::FinderLoopStats::default(),
+    );
+    let mut row_value = serde_json::to_value(&row).expect("serialise row");
+    let row_object = row_value.as_object_mut().expect("row object");
+    assert!(
+        row_object.contains_key("examined_priority_count"),
+        "current stats wire carries examined_priority_count"
+    );
+    row_object.remove("examined_priority_count");
+    let stripped_row: CaptureLaneLoopStats =
+        serde_json::from_value(row_value).expect("pre-v12 stats row deserialises");
+    assert_eq!(stripped_row.examined_priority_count, 0);
 }
 
 #[test]
