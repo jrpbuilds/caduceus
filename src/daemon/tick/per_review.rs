@@ -34,6 +34,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::info;
 
 use crate::daemon::orchestration::{classify_error, FailureClass, ReviewRunGuard, Services};
+use crate::executor::ExecutorKind;
 use crate::github::pr::fetch_pull_request;
 use crate::github::Client;
 use crate::infra::config::{BudgetPreset, Config, ExpertLimits};
@@ -109,7 +110,12 @@ fn emit_worker_completed(target: &ReviewTarget, run_id: &str) {
     );
 }
 
-fn emit_execution_failed(target: &ReviewTarget, run_id: &str) {
+fn emit_execution_failed(
+    target: &ReviewTarget,
+    run_id: &str,
+    cause: &str,
+    executor_mode: ExecutorKind,
+) {
     info!(
         target: "caduceus",
         event = REVIEW_EXECUTION_FAILED_EVENT,
@@ -117,6 +123,8 @@ fn emit_execution_failed(target: &ReviewTarget, run_id: &str) {
         pr = target.pull_request,
         head_sha = target.head_sha,
         run_id = run_id,
+        executor_mode = ?executor_mode,
+        error = %cause,
         "review execution failed; routing through the retry budget"
     );
 }
@@ -251,9 +259,10 @@ pub(crate) async fn handle_review_infra_or_retry(
         return Ok(TickOutcome::Failed);
     }
     if class.counts_against_retry_budget() {
-        emit_execution_failed(guard.target(), &run_id);
+        let error_text = err.to_string();
+        emit_execution_failed(guard.target(), &run_id, &error_text, cfg.executor_mode);
         let new_phase = guard
-            .finish_retry(&err.to_string(), cfg.max_retries_per_issue)
+            .finish_retry(&error_text, cfg.max_retries_per_issue)
             .await?;
         if new_phase == ReviewPhase::Queued {
             emit_retry_scheduled(guard.target(), &run_id);
@@ -661,8 +670,9 @@ pub(crate) async fn run_review_claim(
         let err = CaduceusError::Worker {
             context: "result",
             stderr: format!(
-                "worker reported execution failure in {}",
-                host_result_path.display()
+                "worker reported execution failure in {} (executor exit status {})",
+                host_result_path.display(),
+                supervisor_outcome.status
             ),
         };
         let class = classify_error(&err);
@@ -1008,7 +1018,7 @@ async fn finish_zero_ok_partial(
         return Ok(TickOutcome::Failed);
     }
     if class.counts_against_retry_budget() {
-        emit_execution_failed(target, run_id);
+        emit_execution_failed(target, run_id, degraded_text, cfg.executor_mode);
         let new_phase = guard
             .finish_retry(degraded_text, cfg.max_retries_per_issue)
             .await?;

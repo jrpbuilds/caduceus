@@ -33,11 +33,12 @@ use caduceus::executor::ExecutorSpec;
 use caduceus::github::issue::IssueKey;
 use caduceus::infra::config::Config;
 use caduceus::infra::error::CaduceusResult;
+use caduceus::infra::logging::build_test_subscriber;
 use caduceus::state::oci_run::{ContainerRunRow, OciLifecycleState, OciRunState};
 
 #[path = "../fixtures/mod.rs"]
 mod fixtures;
-use fixtures::write_executable_script;
+use fixtures::{tempdir, write_executable_script};
 
 // Per #623 item-3 decision (2026-12-18): shared support
 // module; items unused in this binary are normal.
@@ -266,6 +267,13 @@ async fn container_id_is_persisted_before_start_failure() {
 /// Stub engine script. Behavior is env-tunable:
 /// - `STUB_WAIT_SLEEP`: seconds `wait` sleeps before printing `0`
 ///   (lets the test cancel mid-wait);
+/// - `STUB_WAIT_EXIT`: exit code `wait` prints (default `0`);
+/// - `STUB_WAIT_FAIL`: when set, `wait` prints a marker to stderr
+///   and exits 1 (engine CLI failure arm);
+/// - `STUB_LOG_TEXT`: line `logs` emits to stderr before any hang
+///   (default "stub engine log line");
+/// - `STUB_LOG_TAIL_TEXT`: extra line `logs` emits after the bulk
+///   output (end-of-log marker for the >cap tail);
 /// - `STUB_LOG_BYTES`: byte count `logs` emits (over-feeds the
 ///   diagnostic capture when large);
 /// - `STUB_LOGS_HANG`: seconds `logs` sleeps (emitting nothing)
@@ -277,8 +285,9 @@ case "$1" in
   create) echo "stub-container-000" ;;
   start) touch "$DIR/started"; if [ -n "$STUB_START_FAIL" ]; then exit 1; fi ;;
   wait)
+    if [ -n "$STUB_WAIT_FAIL" ]; then echo "wait-boom-marker" >&2; exit 1; fi
     if [ -n "$STUB_WAIT_SLEEP" ]; then sleep "$STUB_WAIT_SLEEP"; fi
-    echo 0 ;;
+    echo "${STUB_WAIT_EXIT:-0}" ;;
   ps) if [ -n "$STUB_PS_OUTPUT" ]; then printf "%s\n" "$STUB_PS_OUTPUT"; fi ;;
   stop) touch "$DIR/stopped"; if [ -n "$STUB_STOP_FAIL" ]; then exit 1; fi ;;
   kill) touch "$DIR/killed"; if [ -n "$STUB_KILL_FAIL" ]; then exit 1; fi ;;
@@ -286,12 +295,15 @@ case "$1" in
   inspect)
     if [ -n "$STUB_INSPECT_PRESENT" ]; then echo "container still present"; else echo "container not found" >&2; exit 1; fi ;;
   logs)
+    if [ -n "$STUB_LOGS_HANG_AFTER_EOF" ]; then exec 1>&- 2>&-; sleep 60; fi
+    if [ -n "$STUB_LOG_TEXT" ]; then echo "$STUB_LOG_TEXT" >&2; fi
     if [ -n "$STUB_LOGS_HANG" ]; then sleep "$STUB_LOGS_HANG"; fi
     if [ -n "$STUB_LOG_BYTES" ]; then
       head -c "$STUB_LOG_BYTES" /dev/zero | tr '\0' 'x'
-    else
+    elif [ -z "$STUB_LOG_TEXT" ]; then
       echo "stub engine log line"
-    fi ;;
+    fi
+    if [ -n "$STUB_LOG_TAIL_TEXT" ]; then echo "$STUB_LOG_TAIL_TEXT" >&2; fi ;;
   *) exit 0 ;;
 esac
 "#;
@@ -333,8 +345,13 @@ impl Drop for StubEngine {
             std::env::set_var("PATH", filtered.join(":"));
         }
         std::env::remove_var("STUB_WAIT_SLEEP");
+        std::env::remove_var("STUB_WAIT_EXIT");
+        std::env::remove_var("STUB_WAIT_FAIL");
+        std::env::remove_var("STUB_LOG_TEXT");
+        std::env::remove_var("STUB_LOG_TAIL_TEXT");
         std::env::remove_var("STUB_LOG_BYTES");
         std::env::remove_var("STUB_LOGS_HANG");
+        std::env::remove_var("STUB_LOGS_HANG_AFTER_EOF");
         std::env::remove_var("STUB_STOP_FAIL");
         std::env::remove_var("STUB_START_FAIL");
         std::env::remove_var("STUB_KILL_FAIL");
@@ -980,4 +997,316 @@ async fn reconcile_without_sandbox_section_skips_instead_of_panicking() {
     )
     .await
     .expect("no-sandbox reconcile must skip cleanly, never panic");
+}
+
+// ---------------------------------------------------------------------------
+// Abnormal-exit cause capture (CAD-161 / #704)
+// ---------------------------------------------------------------------------
+
+/// A container that exits non-zero (the silent LLM-stage failure
+/// shape) must produce a warning naming the cause — exit status,
+/// run_id, and the bounded engine-log tail — instead of vanishing
+/// into a bare missing-result error downstream. The full capture
+/// remains in the per-run `engine.log`.
+#[tokio::test]
+#[serial]
+async fn abnormal_exit_logs_cause_with_engine_tail() {
+    let cfg = Config::test_defaults(Path::new("/tmp"));
+    let _stub = StubEngine::new();
+    std::env::set_var("STUB_WAIT_EXIT", "3");
+    std::env::set_var("STUB_LOG_TEXT", "llm-stage-boom-marker");
+    let state = Arc::new(FakeOciRunState::new());
+    let spec = test_spec("stub-abnormal-exit-cause");
+
+    let capture_root = tempdir("oci161-abnormal-exit");
+    let capture_path = capture_root.join("events.log");
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&capture_path)
+        .expect("open capture file");
+    let subscriber = build_test_subscriber(std::sync::Mutex::new(file));
+
+    let outcome = {
+        let _guard = tracing::subscriber::set_default(subscriber);
+        run_lifecycle(
+            &cfg,
+            &spec,
+            state,
+            CancellationToken::new(),
+            CancellationToken::new(),
+        )
+        .await
+    }
+    .expect("stub lifecycle completes");
+
+    assert_eq!(outcome.status, 3, "stub wait prints 3");
+    assert!(!outcome.signaled);
+    let body = std::fs::read_to_string(&capture_path).expect("read capture");
+    assert!(
+        body.contains("OCI run ended abnormally"),
+        "abnormal-exit warning missing: {body}"
+    );
+    assert!(
+        body.contains("llm-stage-boom-marker"),
+        "diagnostic tail missing from warning: {body}"
+    );
+    assert!(
+        body.contains("stub-abnormal-exit-cause"),
+        "run_id missing from warning: {body}"
+    );
+    let log_body = std::fs::read_to_string(engine_log_path(&cfg, "stub-abnormal-exit-cause"))
+        .expect("read engine.log");
+    assert!(
+        log_body.contains("llm-stage-boom-marker"),
+        "engine.log must retain the harness stderr line"
+    );
+}
+
+/// F1: when engine logs exceed the 1 MiB disk cap, `engine.log`
+/// keeps the FIRST cap-worth of bytes — the abnormal-exit warning
+/// must still carry the in-memory END-of-log tail, not an empty
+/// string.
+#[tokio::test]
+#[serial]
+async fn truncation_still_logs_end_of_log_tail() {
+    let cfg = Config::test_defaults(Path::new("/tmp"));
+    let _stub = StubEngine::new();
+    std::env::set_var("STUB_WAIT_EXIT", "3");
+    std::env::set_var("STUB_LOG_BYTES", "2097152");
+    std::env::set_var("STUB_LOG_TAIL_TEXT", "end-marker-oci161");
+    let state = Arc::new(FakeOciRunState::new());
+    let spec = test_spec("stub-truncated-tail");
+
+    let capture_root = tempdir("oci161-truncated-tail");
+    let capture_path = capture_root.join("events.log");
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&capture_path)
+        .expect("open capture file");
+    let subscriber = build_test_subscriber(std::sync::Mutex::new(file));
+
+    let outcome = {
+        let _guard = tracing::subscriber::set_default(subscriber);
+        run_lifecycle(
+            &cfg,
+            &spec,
+            state,
+            CancellationToken::new(),
+            CancellationToken::new(),
+        )
+        .await
+    }
+    .expect("stub lifecycle completes");
+
+    assert_eq!(outcome.status, 3, "stub wait prints 3");
+    let body = std::fs::read_to_string(&capture_path).expect("read capture");
+    assert!(
+        body.contains("end-marker-oci161"),
+        "end-of-log tail must survive disk truncation: {body}"
+    );
+}
+
+/// F2: the logged tail passes the scrub boundary — a registered
+/// secret value in engine output appears as `<redacted>` in the
+/// daemon log, while the on-disk `engine.log` keeps the raw line.
+#[tokio::test]
+#[serial]
+async fn logged_tail_redacts_registered_secret() {
+    let cfg = Config::test_defaults(Path::new("/tmp"));
+    let _stub = StubEngine::new();
+    caduceus::infra::error::register_secret_value("oci161-secret-marker-value");
+    std::env::set_var("STUB_WAIT_EXIT", "3");
+    std::env::set_var(
+        "STUB_LOG_TEXT",
+        "failure oci161-secret-marker-value exploded",
+    );
+    let state = Arc::new(FakeOciRunState::new());
+    let spec = test_spec("stub-tail-redaction");
+
+    let capture_root = tempdir("oci161-tail-redaction");
+    let capture_path = capture_root.join("events.log");
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&capture_path)
+        .expect("open capture file");
+    let subscriber = build_test_subscriber(std::sync::Mutex::new(file));
+
+    let outcome = {
+        let _guard = tracing::subscriber::set_default(subscriber);
+        run_lifecycle(
+            &cfg,
+            &spec,
+            state,
+            CancellationToken::new(),
+            CancellationToken::new(),
+        )
+        .await
+    }
+    .expect("stub lifecycle completes");
+
+    assert_eq!(outcome.status, 3, "stub wait prints 3");
+    let body = std::fs::read_to_string(&capture_path).expect("read capture");
+    assert!(
+        body.contains("<redacted>"),
+        "registered secret must be redacted in the daemon log: {body}"
+    );
+    assert!(
+        !body.contains("oci161-secret-marker-value"),
+        "raw secret must not reach the daemon log: {body}"
+    );
+    let log_body = std::fs::read_to_string(engine_log_path(&cfg, "stub-tail-redaction"))
+        .expect("read engine.log");
+    assert!(
+        log_body.contains("oci161-secret-marker-value"),
+        "disk engine.log keeps the raw capture"
+    );
+}
+
+/// F4/F5: the wait-command failure arm captures logs before
+/// teardown and warns with the wait error, the engine-log tail,
+/// and the run correlation.
+#[tokio::test]
+#[serial]
+async fn wait_failure_logs_cause_with_tail() {
+    let cfg = Config::test_defaults(Path::new("/tmp"));
+    let _stub = StubEngine::new();
+    std::env::set_var("STUB_WAIT_FAIL", "1");
+    std::env::set_var("STUB_LOG_TEXT", "wait-tail-marker");
+    let state = Arc::new(FakeOciRunState::new());
+    let spec = test_spec("stub-wait-failure-cause");
+
+    let capture_root = tempdir("oci161-wait-failure");
+    let capture_path = capture_root.join("events.log");
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&capture_path)
+        .expect("open capture file");
+    let subscriber = build_test_subscriber(std::sync::Mutex::new(file));
+
+    let result = {
+        let _guard = tracing::subscriber::set_default(subscriber);
+        run_lifecycle(
+            &cfg,
+            &spec,
+            state,
+            CancellationToken::new(),
+            CancellationToken::new(),
+        )
+        .await
+    };
+
+    let err = result.expect_err("wait failure must surface");
+    assert!(
+        format!("{err:?}").contains("OciWaitFailed"),
+        "expected OciWaitFailed; got: {err:?}"
+    );
+    let body = std::fs::read_to_string(&capture_path).expect("read capture");
+    assert!(
+        body.contains("OCI wait failed"),
+        "wait-failure warning missing: {body}"
+    );
+    assert!(
+        body.contains("wait-boom-marker"),
+        "wait stderr cause missing from warning: {body}"
+    );
+    assert!(
+        body.contains("wait-tail-marker"),
+        "engine-log tail missing from warning: {body}"
+    );
+    assert!(
+        body.contains("stub-wait-failure-cause"),
+        "run_id missing from warning: {body}"
+    );
+}
+
+/// F3: a hung `logs` drain still returns the partial tail read so
+/// far, so the abnormal-exit (worker-timeout) warning names what
+/// the harness emitted before hanging.
+#[tokio::test]
+#[serial]
+async fn capture_timeout_returns_partial_tail() {
+    let mut cfg = Config::test_defaults(Path::new("/tmp"));
+    cfg.worker_timeout_seconds = 1;
+    if let Some(sandbox) = cfg.sandbox.as_mut() {
+        sandbox.kill_timeout_seconds = 1;
+        sandbox.stop_timeout_seconds = 1;
+    }
+    let _stub = StubEngine::new();
+    std::env::set_var("STUB_WAIT_SLEEP", "30");
+    std::env::set_var("STUB_LOGS_HANG", "30");
+    std::env::set_var("STUB_LOG_TEXT", "partial-tail-marker");
+    let state = Arc::new(FakeOciRunState::new());
+    let spec = test_spec("stub-partial-tail");
+
+    let capture_root = tempdir("oci161-partial-tail");
+    let capture_path = capture_root.join("events.log");
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&capture_path)
+        .expect("open capture file");
+    let subscriber = build_test_subscriber(std::sync::Mutex::new(file));
+
+    let outcome = {
+        let _guard = tracing::subscriber::set_default(subscriber);
+        run_lifecycle(
+            &cfg,
+            &spec,
+            state,
+            CancellationToken::new(),
+            CancellationToken::new(),
+        )
+        .await
+    }
+    .expect("stub lifecycle completes despite hung logs capture");
+
+    assert!(outcome.timed_out, "worker timeout must fire: {outcome:?}");
+    let body = std::fs::read_to_string(&capture_path).expect("read capture");
+    assert!(
+        body.contains("partial-tail-marker"),
+        "partial tail must survive the capture timeout: {body}"
+    );
+    assert!(
+        body.contains("stub-partial-tail"),
+        "run_id missing from warnings: {body}"
+    );
+}
+
+/// Gen-1 blocking regression: a `logs` child that closes its
+/// stdout/stderr and then hangs must not block capture (and thus
+/// teardown) forever — the deadline bounds the child wait too.
+#[tokio::test]
+#[serial]
+async fn logs_child_hang_after_eof_stays_bounded() {
+    let mut cfg = Config::test_defaults(Path::new("/tmp"));
+    if let Some(sandbox) = cfg.sandbox.as_mut() {
+        sandbox.kill_timeout_seconds = 1;
+        sandbox.stop_timeout_seconds = 1;
+    }
+    let _stub = StubEngine::new();
+    std::env::set_var("STUB_LOGS_HANG_AFTER_EOF", "1");
+    let state = Arc::new(FakeOciRunState::new());
+    let spec = test_spec("stub-logs-eof-hang");
+
+    let started = std::time::Instant::now();
+    let outcome = run_lifecycle(
+        &cfg,
+        &spec,
+        state,
+        CancellationToken::new(),
+        CancellationToken::new(),
+    )
+    .await
+    .expect("bounded capture completes despite hung logs child");
+    let elapsed = started.elapsed();
+
+    assert_eq!(outcome.status, 0, "stub wait prints 0");
+    assert!(
+        elapsed < Duration::from_secs(20),
+        "eof-then-hang logs child must stay bounded by capture_timeout, elapsed={elapsed:?}"
+    );
 }

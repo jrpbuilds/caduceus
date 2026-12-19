@@ -1463,6 +1463,17 @@ async fn execution_failed_and_retry_scheduled_capture_on_retry() {
         !body.contains(REVIEW_PASSED_EVENT),
         "pass leaked into the execution-failed path: {body}"
     );
+    // CAD-161: the execution_failed line carries the failure cause
+    // (the unreadable result path from the parse error) and the
+    // executor mode — diagnosable from the retained log alone.
+    assert!(
+        body.contains("does-not-exist.result.json"),
+        "failure cause missing from execution_failed line: {body}"
+    );
+    assert!(
+        body.contains("executor_mode"),
+        "executor_mode missing from execution_failed line: {body}"
+    );
 }
 
 // Fork-quarantine lifecycle (must-fix 1)
