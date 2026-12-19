@@ -115,6 +115,10 @@ name = "git_runner_capped_test"
 path = "tests/worktree/git_runner_capped_test.rs"
 
 [[test]]
+name = "git_runner_test"
+path = "tests/worktree/git_runner_test.rs"
+
+[[test]]
 name = "engine_eval_test"
 path = "tests/review/engine_eval_test.rs"
 

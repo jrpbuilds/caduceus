@@ -839,8 +839,14 @@ fn write_credential_helper(
 /// The following hardening is applied:
 /// * Ambient config neutralisation: `-c core.hooksPath=/dev/null`
 ///   (prepended so hooks can never fire), `GIT_CONFIG_NOSYSTEM=1`
-///   (env, suppressing system gitconfig), `GIT_DIR`/`GIT_WORK_TREE`
-///   set from `cwd` (discarding ambient repo pointers).
+///   (env, suppressing system gitconfig),
+///   `GIT_CONFIG_GLOBAL=/dev/null` (env, suppressing user/XDG
+///   gitconfig — NOSYSTEM alone leaves `~/.gitconfig` readable,
+///   and a URL-scoped helper there shadows the broker below;
+///   an explicitly inherited `GIT_CONFIG_GLOBAL` is operator
+///   intent and is respected),
+///   `GIT_DIR`/`GIT_WORK_TREE` set from `cwd` (discarding
+///   ambient repo pointers).
 /// * Credential broker: when *credential_token* is `Some`, a
 ///   credential-helper script is installed via
 ///   `-c credential.helper=…` (before user args) that reads the
@@ -899,7 +905,23 @@ fn build_command(
     }
     // Suppress system/user level config so no ambient
     // credential helper or hook can influence the operation.
+    // NOSYSTEM covers only the system file; the global file
+    // (~/.gitconfig and the XDG file) is still read unless
+    // GIT_CONFIG_GLOBAL points at /dev/null — a URL-scoped
+    // helper there shadows the `-c credential.helper` broker
+    // above and private fetches present the wrong
+    // credential (#763). An explicitly inherited
+    // GIT_CONFIG_GLOBAL is operator/harness intent (the
+    // daemon environment is operator-controlled, like PATH
+    // or HOME) and is respected; only the implicit default
+    // read is neutralised.
     command.env("GIT_CONFIG_NOSYSTEM", "1");
+    if std::env::var_os("GIT_CONFIG_GLOBAL")
+        .map(|value| value.is_empty())
+        .unwrap_or(true)
+    {
+        command.env("GIT_CONFIG_GLOBAL", "/dev/null");
+    }
     // Process-group isolation: every git subprocess runs as
     // its own process-group leader so the runner can broadcast
     // SIGKILL/SIGTERM to the whole group on timeout /
