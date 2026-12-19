@@ -9,6 +9,7 @@
 //! entry, redirect hops carry no credential, PAT path unchanged.
 
 use std::path::Path;
+use std::time::Duration;
 
 use wiremock::matchers::{header, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -573,6 +574,58 @@ async fn post_5xx_is_never_retried() {
         "non-401 POST failures are never replayed (no double-send)"
     );
     assert_eq!(exchange_count(&server).await, 1, "no refresh mint on 5xx");
+}
+
+#[tokio::test]
+async fn post_timeout_is_never_retried() {
+    // S3.1b boundary (timeout leg): a request that times out
+    // may already have been processed server-side, so the
+    // POST is never resent — the transport error surfaces
+    // after exactly one attempt.
+    let server = MockServer::start().await;
+    mock_exchange_sequence(&server, &[TOKEN_1, TOKEN_2]).await;
+    let comments_path = format!("{REPO_PATH}/issues/7/comments");
+    Mock::given(method("POST"))
+        .and(path(comments_path.as_str()))
+        .respond_with(
+            ResponseTemplate::new(201)
+                .set_body_json(serde_json::json!({"id": 99}))
+                .delay(Duration::from_secs(5)),
+        )
+        .mount(&server)
+        .await;
+
+    let state_dir = tempdir("app-401-refresh-post-timeout");
+    let mut cfg = Config::test_defaults(&state_dir);
+    cfg.api_base = server.uri();
+    cfg.http_timeout_seconds = 1;
+    cfg.github_app = Some(app_config(Some(INSTALLATION_ID)));
+    let client = temp_env::with_var(
+        "CADUCEUS_GITHUB_APP_PRIVATE_KEY",
+        Some(test_private_key_pem()),
+        || {
+            let cache = HttpCache::open(&state_dir).expect("cache opens");
+            Client::with_cache(&cfg, cache).expect("client builds")
+        },
+    );
+    let err = client
+        .post(&comments_path, ACCEPT, b"{\"body\":\"hi\"}")
+        .await
+        .expect_err("POST timeout surfaces without retry");
+    assert!(
+        !matches!(err, CaduceusError::GitHubApi { .. }),
+        "timeout is a transport error, not an HTTP status: {err:?}"
+    );
+    assert_eq!(
+        requests_to(&server, &comments_path).await.len(),
+        1,
+        "timed-out POST is never replayed (no double-send)"
+    );
+    assert_eq!(
+        exchange_count(&server).await,
+        1,
+        "no refresh mint on timeout"
+    );
 }
 
 #[tokio::test]
