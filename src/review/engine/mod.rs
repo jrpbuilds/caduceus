@@ -180,8 +180,11 @@ impl LaneFailure {
 }
 
 /// WA-3 all-skipped literal (O-1 shape, mirrored from the
-/// loop deadline reasons): every lane skipped pre-launch and
-/// static empty publishes nothing.
+/// loop deadline reasons). Reserved since L4 S5 retired the
+/// zero-Ok refusal: every lane skipped pre-launch now
+/// publishes the honest partial (skip reasons in the
+/// degraded aggregate) instead of refusing with this string.
+/// Retained byte-exact beside its token-ceiling twin.
 pub const NO_FINDER_LANE_RAN_DEADLINE_LITERAL: &str =
     "no finder lane ran: wall-clock deadline reached before any lane launched";
 
@@ -459,8 +462,8 @@ pub async fn run_engine<C: ChatClient>(
     // lanes contribute their carried usage/tool calls at
     // the single merge site below; Rule 3 \u2014 degraded-Ok is
     // in the Ok set; Rule 4 \u2014 skips collect, never failures.
-    // Zero-Ok publish shapes are WA-3's (below, once static
-    // is known), not the reap's.
+    // Zero-Ok publish shapes are L4 S5's fall-through (below,
+    // once static is known), not the reap's.
     let mut ok_outcomes: Vec<finder::FinderOutcome> = Vec::new();
     let mut failures: Vec<(&'static lanes::LaneDef, LaneFailure)> = Vec::new();
     let mut skips: Vec<(&'static lanes::LaneDef, lanes::LaneSkip)> = Vec::new();
@@ -530,59 +533,19 @@ pub async fn run_engine<C: ChatClient>(
     let finder_model = ok_outcomes.first().map(|o| o.model_used.clone());
 
     let static_report = static_analysis::run_static(prep);
-    // WA-3 publish precondition — the single seat between
-    // static-known and dedupe, reading `static_report`
-    // directly: zero Ok lanes publish only when static
-    // produced findings (static-only publish). Capture
-    // carriage on `Err` is order 6's: the refused
-    // publication persists its lane strata as a partial
-    // record beside the preserved source error (bare
-    // `CaduceusError` classifies exactly as before).
-    if ok_count == 0 && static_report.findings.is_empty() {
-        let source = match failures.into_iter().next() {
-            Some((_, first)) => first.error,
-            None => CaduceusError::Other(NO_FINDER_LANE_RAN_DEADLINE_LITERAL.to_string()),
-        };
-        // Zero Ok lanes by construction: no completed-lane
-        // drops or suspect totals exist to join; the strata
-        // are the skip records and the order-5 wire failure
-        // echo (already secret-scrubbed by the mapping fn).
-        let zero_truncated = dedupe::TruncatedClusters {
-            count: 0,
-            reason: "dedupe_cap_100",
-        };
-        let partial = capture::assemble_partial_capture(capture::PartialCaptureAssembly {
-            run_id: ulid::Ulid::generate().to_string(),
-            started_at: inputs.started_at,
-            finished_at: inputs.finished_at.or_else(|| Some(chrono::Utc::now())),
-            lane_usage: &lane_usage,
-            lane_skips: &lane_skips,
-            lane_failures: &lane_failure_records,
-            finder_drops: &[],
-            lane_loop_stats: &lane_loop_stats,
-            truncated: &zero_truncated,
-            suspect_decode_failures: 0,
-            secret: inputs.secret.as_deref(),
-            review_token_ceiling,
-            bucket_token_wall: inputs.budgets.max_tokens,
-            review_usd_ceiling_micro: usd_ceiling_micro.unwrap_or(0),
-            pooled_judged_micro_usd: {
-                // Partial path (no stage accumulators yet):
-                // price each lane's split at its own model's
-                // standard rates for the visibility echo.
-                let mut acc = usd::UsdAccumulator::default();
-                for entry in &lane_usage {
-                    let rates = usd_rates.and_then(|rates| rates.get(entry.model_used.as_str()));
-                    acc.accumulate(&entry.usage_responses, rates);
-                }
-                acc.micro_usd
-            },
-        });
-        return Err(CaduceusError::NoPublish {
-            capture: Some(Box::new(partial)),
-            source: Box::new(source),
-        });
-    }
+    // L4 S5 (CAD-118, G2 decided 2026-12-18): the WA-3
+    // zero-Ok publish precondition is retired. Zero Ok
+    // lanes no longer refuse publication when static is
+    // empty; the run falls through to the merge below and
+    // publishes an honest partial — the degraded aggregate
+    // names every lane's failure class / skip reason,
+    // salvaged captures (if any) ride GateOff, and with
+    // nothing salvaged the finding set is empty under the
+    // Incomplete prefix. Silence here read as a hung bot;
+    // the scheduler publish route now owns this shape (the
+    // old Err arm's partial-capture refusal is unreachable
+    // from the engine). Static-only publish (zero Ok +
+    // static findings) is the same fall-through, unchanged.
 
     // Merge Ok lanes in lane-definition order into the single
     // outcome the downstream stages consume. Failed lanes

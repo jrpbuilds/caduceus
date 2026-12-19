@@ -8,11 +8,11 @@
 //! lane-focus prompt order. Every assert message is static
 //! text by repo rule.
 
+use caduceus::daemon::orchestration::{classify_error, FailureClass};
 use caduceus::infra::config::Config;
 use caduceus::infra::error::{CaduceusError, CaduceusResult};
 use caduceus::llm::client::ChatClient;
 use caduceus::llm::types::{ChatRequest, ChatResponse, Role, ToolCall};
-use caduceus::orchestration::classify_error;
 use caduceus::repo::mirror::BareMirror;
 use caduceus::review::engine::capture::CAPTURE_SCHEMA_VERSION;
 use caduceus::review::engine::lanes::{lane_for, LaneSkip, MAX_FINDINGS_PER_LANE};
@@ -980,17 +980,17 @@ async fn lane_pool_reuse_deadlock_absent() {
     assert_eq!(peak, 3, "all three lanes concurrently in flight");
 }
 
-/// Order-5 flip of the step-1 expired-deadline pin
-/// (deliberate behaviour change, recorded in the PR body):
-/// a deadline already expired at entry launches no lane —
-/// zero finder sends — and with static empty the run now
-/// returns the WA-3 `Other` Err with the exact deadline
-/// literal (P13) instead of publishing the synthetic
-/// degrade. The ceiling-twin asserts pin the reserved
-/// token-ceiling literal present-but-unreachable and the
-/// `skipped_token_ceiling` stratum string.
+/// Order-5 flip of the step-1 expired-deadline pin, flipped
+/// again by L4 S5 (deliberate behaviour change, recorded in
+/// the PR body): a deadline already expired at entry
+/// launches no lane — zero finder sends — and with static
+/// empty the run now publishes the honest partial instead of
+/// refusing: findings empty, the degraded aggregate names
+/// every lane's deadline skip, and the summary leads
+/// Incomplete. The reserved-literal asserts below pin the
+/// WA-3 strings retained byte-exact.
 #[tokio::test]
-async fn expired_deadline_at_entry_no_publish_without_sends() {
+async fn expired_deadline_at_entry_publishes_honest_partial() {
     let root = tempdir("lanes-expired-deadline");
     let h = harness(&root, 10).await;
     let prep = prep_for(&h).await;
@@ -1011,33 +1011,44 @@ async fn expired_deadline_at_entry_no_publish_without_sends() {
             .checked_sub(Duration::from_secs(1))
             .unwrap_or_else(Instant::now),
     );
-    let err = match run_engine(&client, &prep, &h.tools, &inp).await {
-        Ok(_) => panic!("expired entry must be the WA-3 Err"),
-        Err(err) => err,
-    };
+    let (result, capture) = run_engine(&client, &prep, &h.tools, &inp)
+        .await
+        .expect("expired entry publishes the honest partial");
+    validate_review_result_v3(&result).expect("valid v3");
+    let review = result.review.expect("review present");
     assert!(
-        matches!(
-            err.source_error(),
-            CaduceusError::Other(msg) if msg == NO_FINDER_LANE_RAN_DEADLINE_LITERAL
-        ),
-        "P13 carries the exact WA-3 deadline literal"
+        review.findings.is_empty(),
+        "no lane ran: nothing published but the partial"
     );
-    // Order 6: the refusal carries the skip strata partial.
-    match &err {
-        CaduceusError::NoPublish { capture, .. } => {
-            let capture = capture.as_ref().expect("partial capture carried");
-            assert_eq!(
-                capture.lane_skips.len(),
-                3,
-                "every skipped lane joins the partial"
-            );
-            assert!(
-                capture.lane_failures.is_empty(),
-                "skips never echo as failures"
-            );
-        }
-        _other => panic!("expected NoPublish wrap"),
-    }
+    assert!(
+        review.summary.starts_with("Incomplete review:"),
+        "the partial never reads clean"
+    );
+    assert_eq!(
+        result.meta.degraded_reason.as_deref(),
+        Some(
+            "lane core/correctness skipped (skipped_deadline); \
+             lane core/security skipped (skipped_deadline); \
+             lane core/performance skipped (skipped_deadline); findings from 0 of 3 lanes."
+        ),
+        "degraded aggregate names every lane's skip reason"
+    );
+    assert_eq!(
+        capture.lane_skips.len(),
+        3,
+        "every skipped lane joins the capture"
+    );
+    assert!(
+        capture
+            .lane_skips
+            .iter()
+            .all(|skip| skip.reason == "skipped_deadline"),
+        "skip reasons ride the capture"
+    );
+    assert!(
+        capture.lane_failures.is_empty(),
+        "skips never echo as failures"
+    );
     assert_eq!(
         NO_FINDER_LANE_RAN_DEADLINE_LITERAL,
         "no finder lane ran: wall-clock deadline reached before any lane launched",
@@ -1050,7 +1061,7 @@ async fn expired_deadline_at_entry_no_publish_without_sends() {
     assert_eq!(
         verifier_send_count(&client),
         0,
-        "zero verifier sends on the WA-3 Err path"
+        "zero verifier sends on the honest-partial path"
     );
     assert_eq!(
         NO_FINDER_LANE_RAN_TOKEN_CEILING_LITERAL,
@@ -2003,11 +2014,13 @@ async fn scrambled_completion_keeps_lane_pairing() {
     );
 }
 
-/// Order-4 second-pair zero-Ok boundary: every lane fails,
-/// later lanes finishing first; the run errors with the
-/// first lane's error verbatim and publishes nothing.
+/// Order-4 second-pair zero-Ok boundary, flipped by L4 S5:
+/// every lane fails, later lanes finishing first; the run
+/// publishes the honest partial — findings empty, the
+/// degraded aggregate names every lane's failure class in
+/// lane order (never completion order), summary Incomplete.
 #[tokio::test]
-async fn zero_ok_lanes_return_first_lane_error() {
+async fn zero_ok_lanes_publish_honest_partial() {
     let root = tempdir("lanes-zero-ok");
     let h = harness(&root, 30).await;
     let prep = prep_for(&h).await;
@@ -2038,36 +2051,49 @@ async fn zero_ok_lanes_return_first_lane_error() {
             Duration::ZERO,
         ],
     };
-    let err = run_engine(&client, &prep, &h.tools, &inputs(&h.cfg))
+    let (result, capture) = run_engine(&client, &prep, &h.tools, &inputs(&h.cfg))
         .await
-        .expect_err("zero Ok lanes refuse publication");
-    // Order 6: the first lane error rides as the NoPublish
-    // source verbatim; Display stays the static refusal.
-    assert_eq!(
-        err.source_error().to_string(),
-        "zero-ok correctness down",
-        "first lane error propagates verbatim as the source"
+        .expect("zero Ok lanes publish the honest partial");
+    validate_review_result_v3(&result).expect("valid v3");
+    let review = result.review.expect("review present");
+    assert!(
+        review.findings.is_empty(),
+        "every lane failed: nothing published but the partial"
     );
-    assert_eq!(
-        err.to_string(),
-        "review did not publish",
-        "Display is the static refusal string"
+    assert!(
+        review.summary.starts_with("Incomplete review:"),
+        "the partial never reads clean"
     );
-    match &err {
-        CaduceusError::NoPublish { capture, .. } => {
-            let capture = capture.as_ref().expect("partial capture carried");
-            assert_eq!(
-                capture.lane_failures.len(),
-                3,
-                "all three failures echo into the partial"
-            );
-            assert_eq!(
-                capture.lane_failures[0].lane, "core/correctness",
-                "echo preserves lane order"
-            );
-        }
-        _other => panic!("expected NoPublish wrap"),
+    let degraded = result
+        .meta
+        .degraded_reason
+        .as_deref()
+        .expect("degraded note present");
+    let mut at = 0usize;
+    for lane in ["core/correctness", "core/security", "core/performance"] {
+        let clause = format!("lane {lane} failed (worker)");
+        let found = degraded[at..]
+            .find(&clause)
+            .unwrap_or_else(|| panic!("degraded names {clause} in lane order"));
+        at += found + clause.len();
     }
+    assert!(
+        degraded.contains("findings from 0 of 3 lanes"),
+        "trailer counts zero reporting lanes"
+    );
+    assert_eq!(
+        capture.lane_failures, result.meta.lane_failures,
+        "capture echo equals the published wire records"
+    );
+    assert_eq!(
+        capture.lane_failures.len(),
+        3,
+        "all three failures echo into the capture"
+    );
+    assert_eq!(
+        capture.lane_failures[0].lane, "core/correctness",
+        "echo preserves lane order"
+    );
 }
 
 /// Order-4 P15: a Cancelled lane aborts the run after every
@@ -2322,11 +2348,12 @@ fn ceiling_budgets() -> caduceus::review::engine::r#loop::LoopBudgets {
     }
 }
 
-/// P11: all lanes failed + static empty ⇒ Err wraps the
-/// first failure in lane order (NoPublish source verbatim)
-/// with the partial capture; zero verifier sends.
+/// P11, flipped by L4 S5: all lanes failed + static empty
+/// publishes the honest partial — findings empty, every
+/// lane's failure class named in the degraded aggregate and
+/// the wire echo, summary Incomplete; zero verifier sends.
 #[tokio::test]
-async fn p11_all_failed_static_empty_no_publish() {
+async fn p11_all_failed_static_empty_publishes_partial() {
     let root = tempdir("lanes-p11");
     let h = harness(&root, 10).await;
     let prep = prep_for(&h).await;
@@ -2352,36 +2379,45 @@ async fn p11_all_failed_static_empty_no_publish() {
         "core/performance",
         CaduceusError::Other("worker boom".to_string()),
     );
-    let err = match run_engine(&client, &prep, &h.tools, &inputs(&h.cfg)).await {
-        Ok(_) => panic!("all-failed static-empty must not publish"),
-        Err(err) => err,
-    };
-    // Order 6: the refusal wraps the first failure in lane
-    // order with its partial capture; classification follows
-    // the preserved source exactly.
-    let (capture, source) = match &err {
-        CaduceusError::NoPublish { capture, source } => {
-            (capture.as_ref().expect("partial capture carried"), source)
-        }
-        _other => panic!("expected NoPublish wrap"),
-    };
+    let (result, capture) = run_engine(&client, &prep, &h.tools, &inputs(&h.cfg))
+        .await
+        .expect("all-failed static-empty publishes the honest partial");
+    validate_review_result_v3(&result).expect("valid v3");
+    let review = result.review.expect("review present");
     assert!(
-        matches!(&**source, CaduceusError::LlmApi { status: 401, .. }),
-        "P11 source is the first failure in lane order"
+        review.findings.is_empty(),
+        "all lanes failed, static empty: nothing published but the partial"
     );
+    assert!(
+        review.summary.starts_with("Incomplete review:"),
+        "the partial never reads clean"
+    );
+    let degraded = result
+        .meta
+        .degraded_reason
+        .as_deref()
+        .expect("degraded note present");
+    for clause in [
+        "lane core/correctness failed (terminal)",
+        "lane core/security failed (infrastructure)",
+        "lane core/performance failed (worker)",
+    ] {
+        assert!(degraded.contains(clause), "degraded names {clause}");
+    }
+    assert!(capture.degraded, "published record is degraded");
     assert_eq!(
-        classify_error(&err),
-        classify_error(source),
-        "classification follows the preserved source"
+        capture.gate_ran, result.meta.gate_ran,
+        "capture gate echo matches the published meta"
     );
-    assert!(capture.degraded, "partial record is degraded");
-    assert!(!capture.gate_ran, "partial record ran no gate");
-    assert_eq!(capture.rubric_version, None, "partial carries no rubric");
     assert!(
         capture.finder_lane_usage_responses.is_empty(),
         "zero Ok lanes: no completed splits to join"
     );
     assert!(capture.lane_skips.is_empty(), "no lane skipped");
+    assert_eq!(
+        capture.lane_failures, result.meta.lane_failures,
+        "capture echo equals the published wire records"
+    );
     let echo_classes: Vec<&str> = capture
         .lane_failures
         .iter()
@@ -2390,7 +2426,7 @@ async fn p11_all_failed_static_empty_no_publish() {
     assert_eq!(
         echo_classes,
         vec!["terminal", "infrastructure", "worker"],
-        "partial echo carries the wire trio in lane order"
+        "echo carries the wire trio in lane order"
     );
     assert_eq!(verifier_send_count(&client), 0, "P11 zero verifier sends");
     assert_eq!(
@@ -2994,12 +3030,16 @@ fn p17_lane_failure_records_caps_class_and_scrub() {
             "infrastructure",
         ),
         (CaduceusError::Other("decode broke".to_string()), "worker"),
+        // L4 S5: the wire trio is aligned with the scheduler taxonomy
+        // (classify_error maps 400 to Terminal) because the tick now
+        // routes zero-Ok partials by the wire class; this cell was
+        // "worker" before the alignment.
         (
             CaduceusError::LlmApi {
                 status: 400,
                 message: "bad request".to_string(),
             },
-            "worker",
+            "terminal",
         ),
         (
             CaduceusError::Git {
@@ -3087,6 +3127,53 @@ fn p17_lane_failure_records_caps_class_and_scrub() {
         512,
         "message truncated to 512 bytes"
     );
+}
+
+/// L4 S5 · wire/scheduler class agreement for lane-realistic
+/// variants: the tick routes a nothing-reviewed zero-Ok
+/// publish by translating the first lane record's wire class
+/// back to a scheduler FailureClass, so for every error a
+/// finder lane can carry (provider LlmApi/Http, ModelRefusal,
+/// decode Other — Cancelled never reaches the records) the
+/// round trip must equal classify_error. Non-lane variants
+/// (Config/Git/…) are pre-lane engine errors the tick Err
+/// arm classifies directly; their wire classes predate S5
+/// and stay pinned by the P17 trio table above.
+#[tokio::test]
+async fn lane_realistic_wire_class_agrees_with_scheduler_classify() {
+    let mut cases: Vec<CaduceusError> = [
+        0, 200, 301, 400, 401, 402, 403, 404, 408, 413, 418, 422, 429, 500, 503,
+    ]
+    .into_iter()
+    .map(|status| CaduceusError::LlmApi {
+        status,
+        message: "probe".to_string(),
+    })
+    .collect();
+    let transport = reqwest::Client::new()
+        .get("http://127.0.0.1:1/")
+        .send()
+        .await
+        .expect_err("loopback port refuses");
+    cases.push(CaduceusError::Http(transport));
+    cases.push(CaduceusError::ModelRefusal {
+        reason: "refused".to_string(),
+    });
+    cases.push(CaduceusError::Other("decode broke".to_string()));
+    for error in &cases {
+        let records = lane_failure_records(&[("core/security", error)], None);
+        assert_eq!(records.len(), 1, "one record per failure");
+        let via_wire = match records[0].class.as_str() {
+            "terminal" => FailureClass::Terminal,
+            "infrastructure" => FailureClass::Infrastructure,
+            _ => FailureClass::Worker,
+        };
+        assert_eq!(
+            via_wire,
+            classify_error(error),
+            "wire/scheduler class agreement"
+        );
+    }
 }
 
 /// O6 · Lane-merged boundary: the shipped caps (25 kept
@@ -3483,8 +3570,8 @@ async fn gate_stamp_passthrough_not_reset_by_lanes() {
 }
 
 /// P18 other direction: when the gate is not entered (expired
-/// deadline at entry; landed shape refuses via NoPublish
-/// carrying the partial capture), the stamp pair
+/// deadline at entry; L4 S5 shape publishes the honest
+/// partial carrying the full capture), the stamp pair
 /// is `rubric_version=None` with `gate_ran=false` — the ⟸ half
 /// of the biconditional. The verifier queue is empty and panics
 /// on any call, so zero verifier calls cannot pass silently.
@@ -3510,15 +3597,14 @@ async fn gate_stamp_absent_when_gate_not_entered() {
             .checked_sub(Duration::from_secs(1))
             .unwrap_or_else(Instant::now),
     );
-    let err = run_engine(&client, &prep, &h.tools, &inp)
+    let (result, capture) = run_engine(&client, &prep, &h.tools, &inp)
         .await
-        .expect_err("expired deadline at entry refuses publication");
-    let capture = match &err {
-        CaduceusError::NoPublish { capture, .. } => {
-            capture.as_ref().expect("partial capture carried")
-        }
-        _other => panic!("expected NoPublish wrap"),
-    };
+        .expect("expired deadline at entry publishes the honest partial");
+    let review = result.review.expect("review present");
+    assert!(
+        review.findings.is_empty(),
+        "no lane ran: nothing published but the partial"
+    );
     assert!(
         client.requests.lock().expect("lock").is_empty(),
         "no lane launched past the shared deadline (base shape)"
