@@ -350,14 +350,13 @@ async fn conditional_get_retry_drops_pre_refresh_cache_entry() {
         .respond_with(ResponseTemplate::new(401).set_body_string("Bad credentials"))
         .mount(&server)
         .await;
+    // The replay deliberately carries no ETag: with no valid
+    // ETag nothing overwrites the cache entry, so a stale v1
+    // entry would survive unless the refresh invalidated it.
     Mock::given(method("GET"))
         .and(path(list_path.as_str()))
         .and(header("authorization", format!("Bearer {TOKEN_2}")))
-        .respond_with(
-            ResponseTemplate::new(200)
-                .set_body_json(serde_json::json!([{"id": 2}]))
-                .insert_header("ETag", "\"v2\""),
-        )
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([{"id": 2}])))
         .mount(&server)
         .await;
 
@@ -388,6 +387,63 @@ async fn conditional_get_retry_drops_pre_refresh_cache_entry() {
     assert_eq!(
         authorization_of(&hits[1]).as_deref(),
         Some(format!("Bearer {TOKEN_2}").as_str())
+    );
+
+    // Phase 3: the pre-refresh entry must be gone for good. The
+    // phase-2 replay carried no ETag, so nothing overwrote the
+    // cache — without invalidation the stale v1 entry would
+    // resurface here as a conditional request.
+    server.reset().await;
+    Mock::given(method("GET"))
+        .and(path(list_path.as_str()))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([{"id": 3}])))
+        .mount(&server)
+        .await;
+    let third = client
+        .get(&list_path, ACCEPT)
+        .await
+        .expect("third GET refetches unconditionally");
+    assert!(!third.from_cache);
+    assert!(String::from_utf8_lossy(&third.body).contains("\"id\":3"));
+    let third_hits = requests_to(&server, &list_path).await;
+    assert_eq!(third_hits.len(), 1);
+    assert!(
+        !third_hits[0].headers.contains_key("if-none-match"),
+        "stale pre-refresh entry must not resurface as a conditional request"
+    );
+}
+
+#[tokio::test]
+async fn refresh_mint_echoing_rejected_token_does_not_retry() {
+    let server = MockServer::start().await;
+    // The exchange re-issues the identical token value on the
+    // refresh mint: the lane must refuse to replay with it.
+    mock_exchange_sequence(&server, &[TOKEN_1, TOKEN_1]).await;
+    Mock::given(method("GET"))
+        .and(path(REPO_PATH))
+        .respond_with(ResponseTemplate::new(401).set_body_string("Bad credentials"))
+        .mount(&server)
+        .await;
+
+    let state_dir = tempdir("app-401-refresh-echo");
+    let client = app_client(&state_dir, &server.uri());
+    let err = client
+        .get(REPO_PATH, ACCEPT)
+        .await
+        .expect_err("echoed rejected token must not be replayed");
+    match err {
+        CaduceusError::GitHubApi { status: 401, .. } => {}
+        other => panic!("expected GitHubApi 401, got {other:?}"),
+    }
+    assert_eq!(
+        requests_to(&server, REPO_PATH).await.len(),
+        1,
+        "no replay carrying the rejected token"
+    );
+    assert_eq!(
+        exchange_count(&server).await,
+        2,
+        "initial mint + echoing refresh mint"
     );
 }
 
