@@ -1,0 +1,79 @@
+# caduceus-worker (image v3)
+
+The canonical production OCI worker image: the `caduceus`
+binary as entrypoint (`caduceus worker-run`, exec-form, no
+shell, no harness) + `git` + CA roots on debian-slim. This
+is the image `sandbox.image` pins for `executor_mode: oci`
+after the first-class binary slices (#710–#712) land — not
+to be confused with `worker-reference-image/` (busybox
+contract fixture, no LLM tooling).
+
+Build context is this directory. The binary is staged into
+the context at build time as `./caduceus` (git-ignored,
+never committed); the Containerfile copies it to
+`/usr/local/bin/caduceus`.
+
+## Build from the repo alone
+
+```bash
+cargo build --release --locked --bin caduceus
+cp target/release/caduceus plugin-assets/worker-image/caduceus
+docker build -t caduceus-worker:dev plugin-assets/worker-image
+```
+
+(Podman works identically: `podman build`.)
+
+Smoke: `docker run --rm caduceus-worker:dev` with no
+contract env must fail loud (missing `CADUCEUS_INPUT_PATH`
+etc. named) — never a silent success. CI's
+`oci-worker-image` job builds exactly this way and asserts
+the entrypoint/`USER`/contents pins below.
+
+## Publish + pin (#705/#713)
+
+Publication paths, either way the result is the canonical
+pin:
+
+- **Release workflow** (`.github/workflows/release-worker-image.yml`,
+  job `publish-worker`): on each `vX.Y.Z` tag it builds the
+  release binary, builds this image, pushes
+  `ghcr.io/jrpbuilds/caduceus-worker:<version>` + `:latest`,
+  and echoes the digest into the workflow summary + release
+  notes.
+- **Manual push**: an operator with GHCR credentials runs
+  the build above, tags
+  `ghcr.io/jrpbuilds/caduceus-worker:<version>`, and
+  `docker push`es it, recording the digest from
+  `docker buildx imagetools inspect` / push output.
+
+The stanza pin is **digest-only** — `ghcr.io/jrpbuilds/caduceus-worker@sha256:<64hex>`
+— because the shipped `sandbox.image` validator accepts
+exactly that form; `:<tag>@sha256:` and tag-only refs are
+load errors. The digest documented for operators lives in
+`docs/auto-review.md` (#705); this slice feeds it.
+
+## Runtime defaults (C4: pin or defer, per item)
+
+| Item | Posture | Where it lives |
+|---|---|---|
+| Non-root `USER` | **Pinned** | `USER caduceus` (uid 10001) in the Containerfile; CI inspect-asserts a non-root user. Rootful renderer modes may override via `--user <worktree-owner>` (shipped identity matrix) — that is the daemon's pin, this is the floor. |
+| `cap_drop: ALL` | **Pinned** | Shipped renderer emits `--cap-drop ALL` unconditionally (`sandbox_renderer.rs`); non-root USER is defence-in-depth beneath it. |
+| `no_new_privileges` | **Pinned** | Shipped renderer emits `--security-opt no-new-privileges` unconditionally. |
+| tmpfs `noexec` | **Deferred on record** | The shipped renderer mounts `/tmp` tmpfs by size only. Adding `noexec` needs an exec-need audit of `/tmp` consumers (worker-run scratch, git temp files) plus renderer pin updates — that change belongs with the renderer, not this image. What would change it: the audit shows no exec from `/tmp`, then the renderer gains `noexec` and the sandbox pins follow. Until then the tmpfs is size-bounded and the rootfs is read-only. |
+| Digest pin required | **Pinned** | Shipped `resolve_sandbox` validator: digest-only `name@sha256:<64hex>` form mandatory, tag-only is a load error (config tests pin it). |
+| Pull policy | **Pinned** | Shipped `sandbox.pull_policy` enum (default `if_missing`) + live readiness gate; `never`/`always` are operator choices. |
+| Seccomp (R53C J4) | **Deferred on record** | No seccomp profile is emitted today; profile selection is R53C brokering-track work (J4/J5 pins stand there). An OCI image cannot carry a portable default seccomp profile — this item lands renderer-side when J4 rules, not in the Containerfile. |
+| CA roots | **Pinned (dual)** | The binary's reqwest `rustls-tls` bundles webpki roots (verified: `webpki-roots` in `Cargo.lock`); `ca-certificates` is also installed for git's HTTPS leg. |
+
+## Contract env the entrypoint reads
+
+Set by the daemon's binary-mode spec (slices 1–3): the
+canonical run keys plus `CADUCEUS_INPUT_PATH`
+(host-written prep envelope in `/output`),
+`CADUCEUS_RESULT_PATH`, `CADUCEUS_REPO_PATH` (read-only
+mirror mount), stanza `CADUCEUS_SANDBOX_MODEL` /
+`CADUCEUS_SANDBOX_BASE_URL` / `CADUCEUS_SANDBOX_VERIFIER_MODEL`,
+and the dedicated worker key via same-name `pass_env`
+(`CADUCEUS_WORKER_LLM_API_KEY`). The host LLM key, GitHub
+credentials, daemon config, and state DB never enter the
+container.

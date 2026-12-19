@@ -1,0 +1,5 @@
+# The release binary is staged into this context at build
+# time (CI / release workflow / manual build). Never commit
+# it: the published artifact is the GHCR image, pinned by
+# digest (#705/#713).
+/caduceus
