@@ -292,6 +292,12 @@ async fn poll_label(
                 "watched_repos contains invalid slug: {repo}"
             )));
         }
+        // Fallback identity for pagination (CAD-152): `Link`
+        // next URLs use the numeric `/repositories/{id}/…` form.
+        // The validated slug splits into owner/repo exactly once.
+        let hint = repo
+            .split_once('/')
+            .and_then(|(owner, name)| crate::review::RepositoryId::pagination_hint(owner, name));
         let query_label = url_encode_label(label);
         let initial_path = format!(
             "/repos/{repo}/issues?state=open&labels={query_label}&per_page={}&sort=updated&direction=desc",
@@ -308,7 +314,9 @@ async fn poll_label(
                 )));
             }
             pages += 1;
-            let response = client.get_url(&url, ACCEPT_VALUE).await?;
+            let response = client
+                .get_url_with_identity(&url, ACCEPT_VALUE, hint.as_ref())
+                .await?;
             from_cache &= response.from_cache;
             if let Some(observation) = rate_limit_from_headers(&response.headers, response.status) {
                 if observation.remaining == 0 {

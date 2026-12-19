@@ -932,6 +932,9 @@ pub async fn find_sticky_comment_by_marker(
     pr_number: u64,
     target: MarkerTarget,
 ) -> CaduceusResult<Option<u64>> {
+    // Fallback identity for pagination (CAD-152): numeric
+    // `/repositories/{id}/…` Link URLs name no owner/repo.
+    let hint = crate::review::RepositoryId::pagination_hint(owner, repo);
     let path =
         format!("/repos/{owner}/{repo}/issues/{pr_number}/comments?per_page={COMMENTS_PER_PAGE}");
     let mut page = 0usize;
@@ -945,7 +948,9 @@ pub async fn find_sticky_comment_by_marker(
             )));
         }
         page += 1;
-        let response = client.get_url(&current, ACCEPT_VALUE).await?;
+        let response = client
+            .get_url_with_identity(&current, ACCEPT_VALUE, hint.as_ref())
+            .await?;
         let wire: Vec<MarkerCommentWire> =
             serde_json::from_slice(&response.body).map_err(|err| {
                 CaduceusError::Other(format!(
