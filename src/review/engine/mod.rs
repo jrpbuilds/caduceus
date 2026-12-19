@@ -238,7 +238,7 @@ fn clamped_lane_wall(ceiling: u64, wall: u64) -> u64 {
 /// `token budget exhausted (2 lanes); findings emitted in
 /// a final pass`. First-seen order is preserved, so
 /// distinct reasons keep lane order.
-fn dedupe_lane_notes(notes: Vec<String>) -> Vec<String> {
+pub fn dedupe_lane_notes(notes: Vec<String>) -> Vec<String> {
     let mut seen: Vec<(String, usize)> = Vec::new();
     for note in notes {
         if let Some((_, count)) = seen.iter_mut().find(|(held, _)| *held == note) {

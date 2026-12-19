@@ -8,6 +8,7 @@
 //! on surfaces without the alert.
 
 use caduceus::config::PublicationMode;
+use caduceus::review::engine::dedupe_lane_notes;
 use caduceus::review::sticky_comment::{
     render_sticky_comment, render_sticky_comment_v3, RenderInput, RenderInputV3,
 };
@@ -133,6 +134,67 @@ fn v3_sticky_keeps_summary_prefix_when_no_wire_note() {
     assert!(
         !body.contains("[!WARNING]"),
         "no alert without a wire note:\n{body}"
+    );
+}
+
+#[test]
+fn v3_sticky_drops_degraded_paragraph_everywhere_in_summary() {
+    let summary = format!(
+        "**Incomplete review:** {NOTE}\n\n\
+         middle text\n\n\
+         **Incomplete review:** {NOTE}\n\n\
+         tail text"
+    );
+    let review = review_v3(&summary);
+    let m = meta(Some(NOTE.to_string()));
+    let body = render_sticky_comment_v3(&input_v3(&review, Some(&m)));
+    assert_eq!(
+        body.matches(NOTE).count(),
+        1,
+        "every summary copy drops; only the alert renders:\n{body}"
+    );
+    assert_eq!(
+        body.matches("**Incomplete review:**").count(),
+        1,
+        "no summary paragraph survives beside the alert:\n{body}"
+    );
+    assert!(body.contains("middle text"), "body text survives:\n{body}");
+    assert!(body.contains("tail text"), "tail text survives:\n{body}");
+}
+
+#[test]
+fn dedupe_counts_bare_notes_without_consequence_tail() {
+    let notes = vec![
+        "wall-clock deadline reached".to_string(),
+        "wall-clock deadline reached".to_string(),
+    ];
+    assert_eq!(
+        dedupe_lane_notes(notes),
+        vec!["wall-clock deadline reached (2 lanes)".to_string()],
+        "no-'; ' repeat renders the count suffix at the end"
+    );
+    let single = vec!["wall-clock deadline reached".to_string()];
+    assert_eq!(
+        dedupe_lane_notes(single),
+        vec!["wall-clock deadline reached".to_string()],
+        "a lone bare note is byte-identical"
+    );
+}
+
+#[test]
+fn dedupe_interleaved_repeats_keep_first_seen_order() {
+    let notes = vec![
+        "token budget exhausted; findings emitted in a final pass".to_string(),
+        "shared review token pool drained; findings emitted in a final pass".to_string(),
+        "token budget exhausted; findings emitted in a final pass".to_string(),
+    ];
+    assert_eq!(
+        dedupe_lane_notes(notes),
+        vec![
+            "token budget exhausted (2 lanes); findings emitted in a final pass".to_string(),
+            "shared review token pool drained; findings emitted in a final pass".to_string(),
+        ],
+        "A-B-A collapses to A(2), B in first-seen order"
     );
 }
 
