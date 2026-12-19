@@ -2333,7 +2333,7 @@ fn ceiling_queue() -> Vec<ChatResponse> {
     // body: in-loop it is ignored (tool calls take
     // precedence), but a lane the S3 pool drain-stop ends
     // at its round-1 check consumes it in the forced-final
-    // pass, which must still parse (legacy-join pin below).
+    // pass, which must still parse (dedupe pin below).
     let mut second =
         tool_response_with_usage("c2", "read_file", r#"{"path":"src/main.rs"}"#, 30, 30);
     second.content = Some(r#"{"findings":[]}"#.to_string());
@@ -2796,14 +2796,16 @@ async fn mixed_run_golden_first_ok_model_and_usage() {
 
 /// All-ceiling twin: every lane exhausts a budget
 /// (degraded-Ok, Rule 3) ⇒ publishes with empty wire
-/// failures and the verbatim legacy `"; "` note join — never
-/// the WA-3 Err, never skipped clauses. Under S3 the pool
+/// failures and the deduped note join: identical per-lane
+/// notes collapse to one clause with their lane count,
+/// distinct notes keep first-seen order — never the WA-3
+/// Err, never skipped clauses. Under S3 the pool
 /// cap (300) binds below the summed walls (360), so the
 /// slowest lane in poll order pool-drains below its own
 /// wall while the lanes that reached theirs keep the
 /// `tokens` note (wall-first labelling).
 #[tokio::test]
-async fn all_ceiling_lanes_publish_legacy_join() {
+async fn all_ceiling_lanes_dedupe_identical_notes() {
     let root = tempdir("lanes-all-ceiling");
     let h = harness(&root, 10).await;
     let prep = prep_for(&h).await;
@@ -2819,13 +2821,14 @@ async fn all_ceiling_lanes_publish_legacy_join() {
         result.meta.lane_failures.is_empty(),
         "ceiling lanes are Ok, never wire failures"
     );
-    let note = "token budget exhausted; findings emitted in a final pass";
-    let pool_note = "shared review token pool drained; findings emitted in a final pass";
-    let expected = format!("{note}; {note}; {pool_note}");
+    let expected = "token budget exhausted (2 lanes); \
+                    findings emitted in a final pass; \
+                    shared review token pool drained; \
+                    findings emitted in a final pass";
     assert_eq!(
         result.meta.degraded_reason.as_deref(),
-        Some(expected.as_str()),
-        "legacy join of the three ceiling notes byte-exact"
+        Some(expected),
+        "identical ceiling notes dedupe with count, distinct note keeps its place"
     );
     assert!(
         !result
@@ -2871,7 +2874,7 @@ async fn mixed_ceiling_note_rides_aggregate_tail() {
         result.meta.degraded_reason.as_deref(),
         Some(
             "lane core/correctness failed (infrastructure); \
-             findings from 2 of 3 lanes.; \
+             findings from 2 of 3 lanes: \
              token budget exhausted; \
              findings emitted in a final pass"
         ),
