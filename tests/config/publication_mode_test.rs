@@ -63,10 +63,7 @@ fn update_notify_on_change_value_resolves() {
     ))
     .expect("config loads");
     let ar = cfg.auto_review().expect("auto_review block present");
-    assert_eq!(
-        ar.publication_mode,
-        PublicationMode::UpdateNotifyOnChange
-    );
+    assert_eq!(ar.publication_mode, PublicationMode::UpdateNotifyOnChange);
 }
 
 #[test]

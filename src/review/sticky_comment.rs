@@ -999,9 +999,7 @@ pub async fn find_sticky_comment_by_marker(
                 page += 1;
                 for comment in &wire {
                     let body = comment.body.as_deref().unwrap_or_default();
-                    if !body.contains(REVIEW_MARKER_PREFIX)
-                        || body.contains(NOTIFY_MARKER_PREFIX)
-                    {
+                    if !body.contains(REVIEW_MARKER_PREFIX) || body.contains(NOTIFY_MARKER_PREFIX) {
                         continue;
                     }
                     let generation = marker_generation(body);
