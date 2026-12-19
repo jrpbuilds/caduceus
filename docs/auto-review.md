@@ -133,6 +133,28 @@ Env vars are visible to same-uid processes via
 rather than sharing the host account (see
 `docs/architecture/caduceus-3.md`).
 
+**Image trust model: the digest pin is the trust anchor.** The
+`sandbox.image` reference must be pinned by digest
+(`name@sha256:<64-hex>`); a reference without `@sha256:` is refused
+at config load, so a mutable tag alone can never select the worker
+image. When the image is acquired, the daemon verifies that the
+image carries a repository digest matching your pin (and that its
+architecture matches the host) and fails readiness on a mismatch —
+the acquired image is never run unverified. That digest equality
+check is the *entire* trust model: **no signature verification
+exists** (no cosign/Sigstore or equivalent), so a pin guarantees
+you run exactly the content that digest names, and nothing about
+who produced it. The trust decision therefore happens when you
+choose the digest: source it out-of-band from a channel you trust
+independently of the pull itself (for example the publisher's
+release notes or a signed checksum listing), and update the pin
+deliberately in config when you intend to move — never pin a
+digest you only saw in the registry listing you are about to pull
+from. Rollback is re-pinning the previous digest. The pull policy
+(`sandbox.pull_policy`, default `if_missing`) only controls when
+the registry is contacted; every path still verifies against the
+pin.
+
 ### TrustedHost is rejected
 
 If `auto_review.enabled` is `true` and `executor_mode` is `trusted_host`, config
@@ -335,7 +357,9 @@ runs the static engine inside the daemon tick over the bare mirror — no
 worktree, no worker — and publishes native v2 rows labelled "Provisional: no
 verifier yet" until the Phase 2 gate lands. It requires `CADUCEUS_LLM_MODEL`
 and an explicit `CADUCEUS_LLM_BASE_URL` (no silent provider default) and
-needs no sandbox section. An unknown value fails the config load. A present
+needs no sandbox section. Which `http://` hosts are permitted for
+that base URL is the B10 host matrix in `docs/cli.md` (doctor
+section). An unknown value fails the config load. A present
 `CADUCEUS_LLM_MODEL` / `CADUCEUS_LLM_MODEL_VERIFIER` value is shape-checked
 at load: interior whitespace or control characters (values are trimmed
 first), or a length over 256 characters, fail the load (unset/blank
