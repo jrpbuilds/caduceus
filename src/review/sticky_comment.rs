@@ -793,11 +793,16 @@ fn findings_in_severity_order_v3(review: &ReviewV3) -> Vec<&FindingV3> {
 
 /// Per-stage token figure for a spend-footer stage row
 /// (#682): the stage aggregate's reported total, else its
-/// prompt/completion parts; `—` when the stage leg is absent
-/// or reported nothing (never a fabricated zero). Totals are
+/// prompt/completion parts prefixed with a partial
+/// qualifier (`≥`); `—` when the stage leg is absent or
+/// reported nothing (never a fabricated zero). Totals are
 /// normalized at meta build (`synth::stage_legs` drops a
-/// subset/disjoint-sum total), so a rendered total is never known to
-/// undercount the parts beside it.
+/// subset/disjoint-sum total), so a rendered total is
+/// complete. A leg with no total is known-incomplete —
+/// some reporting response lacked a total, so the parts
+/// may undercount the stage (a blind total-only call
+/// contributes nothing to the parts) — hence the qualifier
+/// rather than a bare figure (gen-3 #802, option C).
 fn stage_token_cell(usage: Option<&crate::review::TokenUsage>) -> String {
     let Some(usage) = usage else {
         return "—".to_string();
@@ -821,7 +826,7 @@ fn stage_token_cell(usage: Option<&crate::review::TokenUsage>) -> String {
     if parts.is_empty() {
         "—".to_string()
     } else {
-        parts.join(", ")
+        format!("≥ {}", parts.join(", "))
     }
 }
 

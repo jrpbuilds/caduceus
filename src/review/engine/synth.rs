@@ -977,9 +977,12 @@ pub struct StageLegs {
 /// totals, or total-only and parts-only calls are disjoint)
 /// the total undercounts tokens the parts already include.
 /// Dropping it lets the footer render the fuller per-field
-/// parts instead of a confident partial total. Blind-gateway
-/// total-only responses survive: every reporting call
-/// reported a total.
+/// parts instead of a confident partial total; because a
+/// dropped total also drops blind total-only calls from
+/// the parts figure, the renderer marks such legs with a
+/// partial qualifier (`≥`, gen-3 #802 option C).
+/// Blind-gateway total-only responses survive: every
+/// reporting call reported a total.
 fn stage_usage(responses: &[Option<TokenUsage>]) -> Option<TokenUsage> {
     let (mut usage, counts) = aggregate_usage_and_counts(responses);
     if let Some(usage) = usage.as_mut() {

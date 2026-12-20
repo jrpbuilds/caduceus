@@ -487,10 +487,12 @@ fn footer_totals_identical_with_and_without_stage_legs() {
 }
 
 #[test]
-fn footer_stage_leg_without_total_renders_parts() {
-    // Gen-1 #802 warning pin: a stage leg whose aggregate
-    // total was dropped at build (subset sum) renders its
-    // prompt/completion parts instead of a partial total.
+fn footer_stage_leg_without_total_renders_qualified_parts() {
+    // Gen-1 #802 warning pin, qualified per gen-3 (option
+    // C): a stage leg whose aggregate total was dropped at
+    // build (subset sum) renders its prompt/completion
+    // parts with the partial qualifier, never a bare
+    // figure that looks complete.
     let review = pass_review(vec![finding("w", Severity::Warning)]);
     let mut m = meta();
     m.finder_usage = Some(TokenUsage {
@@ -500,8 +502,44 @@ fn footer_stage_leg_without_total_renders_parts() {
     });
     let a = render_sticky_comment_v3(&input(&review, Some(&m)));
     assert!(
-        a.contains("| Finder | `test-model` | prompt 70, completion 45 |"),
-        "parts render:\n{a}"
+        a.contains("| Finder | `test-model` | ≥ prompt 70, completion 45 |"),
+        "qualified parts render:\n{a}"
+    );
+}
+
+#[test]
+fn footer_disjoint_stage_leg_renders_qualified_parts() {
+    // Gen-3 #802 warning pin (option C): the disjoint
+    // shape — a blind total-only response (total 10) mixed
+    // with a parts-only response (prompt 10, completion
+    // 5) — aggregates at build to a parts-only leg whose
+    // figure undercounts the stage (≥25 consumed). The
+    // footer cell must carry the partial qualifier; a
+    // complete leg (total present) in the same render
+    // stays unqualified.
+    use caduceus::review::engine::synth::stage_legs;
+    let usage = |prompt: Option<u64>, completion: Option<u64>, total: Option<u64>| {
+        Some(TokenUsage {
+            prompt_tokens: prompt,
+            completion_tokens: completion,
+            total_tokens: total,
+            ..Default::default()
+        })
+    };
+    let finder = vec![usage(None, None, Some(10)), usage(Some(10), Some(5), None)];
+    let legs = stage_legs(&finder, &[], None, 0, 0, 0);
+    let review = pass_review(vec![finding("w", Severity::Warning)]);
+    let mut m = meta();
+    m.finder_usage = legs.finder_usage;
+    m.verifier_usage = usage(Some(6), Some(4), Some(10));
+    let a = render_sticky_comment_v3(&input(&review, Some(&m)));
+    assert!(
+        a.contains("| Finder | `test-model` | ≥ prompt 10, completion 5 |"),
+        "disjoint leg renders qualified parts:\n{a}"
+    );
+    assert!(
+        a.contains("| Verifier | — | 10 |"),
+        "complete leg renders its bare total:\n{a}"
     );
 }
 
