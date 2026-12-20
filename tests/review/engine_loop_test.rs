@@ -4063,7 +4063,7 @@ async fn diet_byte_bound_bites_at_append_under_shaping() {
     // result appended after the bound fills diets
     // immediately, while earlier appends that later lose
     // their slot stay verbatim (already-sent bytes never
-    // rewrite). Reads run big5,big0,big1,big2 (~69 KiB
+    // rewrite). Reads run big5,big0,big1,big2 (~64 KiB
     // served each, prep ranks big0 first): big0 alone fills
     // the bound, so big1+big2 diet at append; big5 loses
     // its slot at big0's append yet must ride verbatim to
@@ -4141,7 +4141,7 @@ async fn diet_byte_bound_bites_at_append_under_shaping() {
 #[tokio::test]
 async fn diet_byte_bound_bites_at_append_at_b3_keys() {
     // Bucket-scaled keys must not unbind the byte bound at
-    // append: reads big5,big0,big1,big2 (~69 KiB each) under
+    // append: reads big5,big0,big1,big2 (~64 KiB each) under
     // B3 budgets (12 retained keys) still diet big1+big2 at
     // append once big0 alone fills the 80 KiB bound by prep
     // priority. Twin of
@@ -5122,7 +5122,7 @@ async fn t5e_forced_final_stamp_schema_zero_diet_false() {
 /// first retain slot at its append, so nothing diets and
 /// the stamp stays false at any byte bound. This version
 /// uses the ranked changed-wide fixture (prep ranks big0
-/// first): reads run big5,big0,big1 (~69 KiB served each),
+/// first): reads run big5,big0,big1 (~64 KiB served each),
 /// so big0 alone fills the 80 KiB append-time bound (#746)
 /// and big1 diets at append — the findings round stamps
 /// true.
@@ -5186,8 +5186,8 @@ async fn t5e_diet_rewrite_stamps_true_on_shaping_round() {
     let history3 = rows[3].prompt_history_bytes.expect("history stamped");
     assert!(
         history3 < history2 + 70_000,
-        "diet round history grows by at most one tool-capped result \
-         (dieted stub replaces a full result): {history2} -> {history3}"
+        "diet round history grows by less than one tool-capped serve \
+         (the appended result rides as a dieted stub): {history2} -> {history3}"
     );
 }
 

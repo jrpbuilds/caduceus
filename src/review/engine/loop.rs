@@ -1,10 +1,12 @@
 //! Budgeted finder tool loop (Phase 1 §1.5).
 //!
 //! Rounds, calls, tool bytes, total tokens, and wall-clock
-//! all bound the loop (bucketed by diff size; see below); older
-//! retained tool results are truncated in the resent history
-//! so per-round prompt growth plateaus instead of compounding
-//! quadratically. Cancellation is checked between rounds
+//! all bound the loop (bucketed by diff size; see below).
+//! Appended tool results are shaped at first append (the
+//! history diet) so already-sent bytes never mutate and each
+//! round extends the previous prefix instead of rewriting
+//! its middle; the token ceiling remains the hard bound on
+//! total prompt size. Cancellation is checked between rounds
 //! and calls.
 //! Enforcement is cooperative: an in-flight LLM request is not
 //! selected against the cancel token, so one request can
@@ -140,7 +142,7 @@ pub struct LoopBudgets {
     /// `0` disables the ceiling (tests/back-compat).
     pub max_tokens: u64,
     /// Distinct coverage keys whose newest tool result
-    /// stays verbatim in the resent-history diet
+    /// stays verbatim under append-time shaping
     /// (`diet_history`); bucket-scaled (5/8/10/12), with
     /// the retained-byte bound at 80 KiB in every bucket
     /// (#746 candidate, pending the #740 adoption gate).

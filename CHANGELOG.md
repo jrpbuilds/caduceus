@@ -378,14 +378,15 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/).
 - **Append-only history shaping (#745 2a candidate).** The
   finder loop's history diet now shapes tool results in
   final form at first append (winner selection unchanged:
-  newest-per-key, priority fill, 160 KiB byte bound) and
-  never rewrites already-sent messages, so each round's
-  request extends the previous prefix instead of mutating
-  its middle. Results kept verbatim at append stay verbatim
-  even if later rounds would evict them; the token ceiling
-  remains the hard bound. Candidate pending the #740
-  paired-replay adoption gate; diet frequency/scope
-  reduction (2b) is not included.
+  newest-per-key, priority fill; byte bound 80 KiB after
+  the #746 trim below) and never rewrites already-sent
+  messages, so each round's request extends the previous
+  prefix instead of mutating its middle. Results kept
+  verbatim at append stay verbatim even if later rounds
+  would evict them; the token ceiling remains the hard
+  bound. Candidate pending the #740 paired-replay
+  adoption gate; diet frequency/scope reduction (2b) is
+  not included.
 - **Diet plateau candidate trim 160 KiB → 80 KiB, diet form
   512 B → 256 B (#746).** The retained-verbatim byte bound
   per finder lane halves (worst-case resent plateau
