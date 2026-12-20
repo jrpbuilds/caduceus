@@ -357,6 +357,27 @@ def test_criteria_evaluation_perfect_and_failing_cohorts():
     assert crit2["criterion_4_honesty"]["pass"] is False
 
 
+def test_render_has_no_python_none_literals():
+    # Footer-quality standard: rendered markdown must never
+    # leak Python None/dict reprs into operator-facing tables.
+    rows = [
+        _row(arm=ARM_CONTROL, defects=[_defect("src/a.rs")]),
+        _row(
+            arm=ARM_NUDGE,
+            defects=[_defect("src/a.rs", found=False)],
+            nudge_fired=True,
+            nudge_round=30,
+            lanes=[_lane(rounds=35, examined=1)],
+        ),
+    ]
+    from tests.unit.soak_l2_aggregates import render_markdown
+
+    rendered = render_markdown(aggregate(rows))
+    assert "None" not in rendered
+    assert "{'" not in rendered
+    assert "| - | - |" in rendered  # unjoined billed columns render "-"
+
+
 def test_main_smoke_markdown(tmp_path, capsys):
     path = tmp_path / "runs.jsonl"
     rows = [

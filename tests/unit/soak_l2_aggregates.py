@@ -580,6 +580,14 @@ def _fmt_rate(x: Any) -> str:
     return "-" if x is None else f"{x:.3f}"
 
 
+def _fmt_num(x: Any) -> str:
+    return "-" if x is None else f"{x:,.0f}"
+
+
+def _fmt_counts(d: Mapping[str, Any]) -> str:
+    return " ".join(f"{k}={v}" for k, v in d.items())
+
+
 def render_markdown(
     summary: Mapping[str, Any],
     join_counts: Mapping[str, int] | None = None,
@@ -629,8 +637,8 @@ def render_markdown(
             )
     lines.append("\n## Paired delta (C vs A)")
     paired = summary.get("paired_c_vs_a") or {}
-    lines.append(f"- all defects: {paired.get('all')}")
-    lines.append(f"- low tercile: {paired.get('low_tercile')}")
+    lines.append(f"- all defects: {_fmt_counts(paired.get('all') or {})}")
+    lines.append(f"- low tercile: {_fmt_counts(paired.get('low_tercile') or {})}")
     lines.append(
         f"- unpaired: A={paired.get('unpaired_a')} C={paired.get('unpaired_b')}"
     )
@@ -656,18 +664,38 @@ def render_markdown(
         lines.append(
             f"| {arm} | {data['runs']} | {data.get('counted_total_median')} | "
             f"{data.get('counted_total_sum')} | {_fmt_rate(data.get('clean_lane_share'))} | "
-            f"{data.get('billed_equiv_median')} | {data.get('billed_equiv_sum')} |"
+            f"{_fmt_num(data.get('billed_equiv_median'))} | {_fmt_num(data.get('billed_equiv_sum'))} |"
         )
     lines.append("\n## J-B criteria (provisional synthetic readouts)")
     criteria = summary.get("criteria") or {}
     lines.append(f"- label: {criteria.get('label')}")
-    for key in (
-        "criterion_1_low_tercile_miss",
-        "criterion_2_nudge_compliance_proxy",
-        "criterion_3_thrash",
-        "criterion_4_honesty",
-    ):
-        lines.append(f"- {key}: {criteria.get(key)}")
+    c1 = criteria.get("criterion_1_low_tercile_miss") or {}
+    lines.append(
+        f"- criterion 1 low-tercile miss: C miss rate {_fmt_rate(c1.get('arm_c_miss_rate'))}, "
+        f"95% upper {_fmt_rate(c1.get('arm_c_miss_ci95_upper'))}, "
+        f"paired delta {_fmt_rate(c1.get('paired_delta_pp_c_minus_a'))}pt — "
+        f"{'PASS' if c1.get('pass') else 'FAIL'}"
+    )
+    c2 = criteria.get("criterion_2_nudge_compliance_proxy") or {}
+    zone_rates = ", ".join(
+        f"{zone}={_fmt_rate(rate)}" for zone, rate in (c2.get("by_zone_rates") or {}).items()
+    ) or "-"
+    lines.append(
+        f"- criterion 2 nudge compliance (proxy): rate {_fmt_rate(c2.get('rate'))} "
+        f"by zone [{zone_rates}], eligible lanes {c2.get('eligible_lanes')} — "
+        f"{'PASS' if c2.get('pass') else 'FAIL'}"
+    )
+    c3 = criteria.get("criterion_3_thrash") or {}
+    lines.append(
+        f"- criterion 3 thrash: clean-share delta {_fmt_rate(c3.get('clean_share_delta_pp_vs_a'))}pt, "
+        f"median spend ratio C/A {_fmt_rate(c3.get('median_spend_ratio_c_over_a'))} — "
+        f"{'PASS' if c3.get('pass') else 'FAIL'}"
+    )
+    c4 = criteria.get("criterion_4_honesty") or {}
+    lines.append(
+        f"- criterion 4 honesty: sampled-clean postings (proxy) "
+        f"{c4.get('sampled_clean_postings_proxy')} — {'PASS' if c4.get('pass') else 'FAIL'}"
+    )
     return "\n".join(lines) + "\n"
 
 
