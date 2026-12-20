@@ -633,9 +633,10 @@ pub struct AutoReviewConfig {
     #[serde(default)]
     pub usd_rates: std::collections::BTreeMap<String, UsdRates>,
     /// Provenance of each entry in `usd_rates`: config override,
-    /// fresh gateway fetch, or stale gateway cache (stale still
-    /// binds). Recorded at load so doctor can render the
-    /// pricing-source row; absent key = unresolved. Models
+    /// fresh gateway fetch, models.dev registry card, or stale
+    /// gateway cache (stale still binds). Recorded at load so
+    /// doctor can render the pricing-source row; absent key =
+    /// unresolved. Models
     /// resolved only through the worker wire transpose
     /// (`apply_usd_posture` callers) carry no entry here —
     /// doctor reports the host load-time resolution.
@@ -645,11 +646,14 @@ pub struct AutoReviewConfig {
 
 /// Where a model's USD rate card resolved from at config load,
 /// in precedence order: hand-written `usd_rates` override,
-/// fresh gateway fetch (cache age ≤ 24h), stale gateway cache.
+/// fresh gateway fetch (cache age ≤ 24h), models.dev
+/// registry card (registry fetch age ≤ 7d), stale gateway
+/// cache.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum UsdRateSource {
     Override,
     Fetched { fetched_at_unix: i64 },
+    Registry { fetched_at_unix: i64 },
     Stale { fetched_at_unix: i64 },
 }
 
@@ -1992,29 +1996,80 @@ impl Config {
                 usd_rate_sources: std::collections::BTreeMap::new(),
             }
         });
-        // Gateway pricing merge (automatic rates sourcing):
-        // cache cards fill models the config override map does
-        // not price. Precedence per model: override > fresh
-        // fetch > stale cache > unresolved (stale still binds).
-        // The startup-fetch leg below touches the network only
-        // when resolution would otherwise fail closed; the
-        // daemon also refreshes the cache file at loop start
-        // and lazily per tick.
+        // Gateway + registry pricing merge (automatic rates
+        // sourcing): cache cards fill models the config
+        // override map does not price. Precedence per model:
+        // override > fresh gateway fetch > models.dev
+        // registry (fetch age ≤7d; older treated absent) >
+        // stale gateway cache > unresolved (stale still
+        // binds). The startup-fetch leg below touches the
+        // network only when resolution would otherwise fail
+        // closed; the daemon also refreshes both cache files
+        // at loop start and lazily per tick.
         if let Some(ar) = auto_review.as_mut() {
             let mut sources: std::collections::BTreeMap<String, UsdRateSource> = ar
                 .usd_rates
                 .keys()
                 .map(|model| (model.clone(), UsdRateSource::Override))
                 .collect();
+            let now_unix = chrono::Utc::now().timestamp();
+            let mut stale_gateway: Option<(std::collections::BTreeMap<String, UsdRates>, i64)> =
+                None;
             if let Some(cache) = crate::llm::pricing::load_pricing_cache(&state_dir) {
-                let fresh = cache.is_fresh(chrono::Utc::now().timestamp());
                 let fetched_at_unix = cache.fetched_at_unix;
-                let source = if fresh {
-                    UsdRateSource::Fetched { fetched_at_unix }
+                if cache.is_fresh(now_unix) {
+                    let source = UsdRateSource::Fetched { fetched_at_unix };
+                    for (model, card) in cache.models {
+                        ar.usd_rates.entry(model.clone()).or_insert_with(|| {
+                            sources.insert(model, source);
+                            card
+                        });
+                    }
                 } else {
-                    UsdRateSource::Stale { fetched_at_unix }
-                };
-                for (model, card) in cache.models {
+                    stale_gateway = Some((cache.models, fetched_at_unix));
+                }
+            }
+            if let Some(registry_cache) = crate::llm::registry::load_registry_cache(&state_dir) {
+                if registry_cache.is_fresh(now_unix) {
+                    let llm_now = LlmConfig::from_raw_env(&ctx.env);
+                    let wanted: Vec<String> = usd_stage_models(&llm_now)
+                        .into_iter()
+                        .filter_map(|(_, model)| model.map(str::to_string))
+                        .collect();
+                    let source = UsdRateSource::Registry {
+                        fetched_at_unix: registry_cache.fetched_at_unix,
+                    };
+                    let index = registry_cache.index();
+                    let mut ambiguous: Vec<String> = Vec::new();
+                    for model in &wanted {
+                        if ar.usd_rates.contains_key(model) {
+                            continue;
+                        }
+                        match index.lookup(model) {
+                            crate::llm::registry::RegistryLookup::Hit(card) => {
+                                sources.insert(model.clone(), source);
+                                ar.usd_rates.insert(model.clone(), card);
+                            }
+                            crate::llm::registry::RegistryLookup::Ambiguous => {
+                                ambiguous.push(model.clone());
+                            }
+                            crate::llm::registry::RegistryLookup::Miss => {}
+                        }
+                    }
+                    if !ambiguous.is_empty() {
+                        tracing::warn!(
+                            event = "usd_registry_ambiguous",
+                            models = %ambiguous.join(", "),
+                            "stage models match multiple registry entries at different \
+                             prices; treated as unresolved (unknown is never priced \
+                             by guessing)"
+                        );
+                    }
+                }
+            }
+            if let Some((models, fetched_at_unix)) = stale_gateway {
+                let source = UsdRateSource::Stale { fetched_at_unix };
+                for (model, card) in models {
                     ar.usd_rates.entry(model.clone()).or_insert_with(|| {
                         sources.insert(model, source);
                         card
@@ -2130,6 +2185,12 @@ impl Config {
                     .any(|(_, model)| model.is_some_and(|m| !ar.usd_rates.contains_key(m)))
                 && !crate::llm::pricing::refresh_throttled()
             {
+                // Shared ≤30s startup budget across both
+                // fetches (#823): gateway first (route-exact),
+                // registry second only if a stage model still
+                // does not resolve and budget remains.
+                let leg_started = std::time::Instant::now();
+                let budget = std::time::Duration::from_secs(30);
                 if let Some(base_url) = llm
                     .base_url
                     .as_deref()
@@ -2137,9 +2198,11 @@ impl Config {
                     .filter(|v| !v.is_empty())
                 {
                     let now_unix = chrono::Utc::now().timestamp();
-                    match crate::llm::pricing::fetch_pricing_cards_sync(
+                    let remaining = budget.saturating_sub(leg_started.elapsed());
+                    match crate::llm::pricing::fetch_pricing_cards_sync_with_timeout(
                         base_url,
                         llm.api_key.as_deref(),
+                        remaining,
                     ) {
                         Ok(models) if !models.is_empty() => {
                             let cache = crate::llm::pricing::CachedPricing {
@@ -2174,6 +2237,68 @@ impl Config {
                         }
                     }
                 }
+                if usd_stage_models(&llm)
+                    .iter()
+                    .any(|(_, model)| model.is_some_and(|m| !ar.usd_rates.contains_key(m)))
+                {
+                    let remaining = budget.saturating_sub(leg_started.elapsed());
+                    if !remaining.is_zero() && !crate::llm::registry::registry_refresh_throttled() {
+                        let now_unix = chrono::Utc::now().timestamp();
+                        match crate::llm::registry::fetch_registry_index_sync(
+                            &crate::llm::registry::registry_url(),
+                            remaining,
+                        ) {
+                            Ok(index) if !index.is_empty() => {
+                                let cache = crate::llm::registry::RegistryCacheFile::new(
+                                    now_unix,
+                                    index.entries().to_vec(),
+                                );
+                                if let Err(err) =
+                                    crate::llm::registry::store_registry_cache(&state_dir, &cache)
+                                {
+                                    tracing::warn!(
+                                        event = "usd_registry_cache_store_failed",
+                                        error = %err,
+                                        "fetched registry cards could not be persisted; resolving from them for this load only"
+                                    );
+                                }
+                                let wanted: Vec<String> = usd_stage_models(&llm)
+                                    .into_iter()
+                                    .filter_map(|(_, model)| model.map(str::to_string))
+                                    .collect();
+                                let ambiguous = crate::llm::registry::apply_registry_index(
+                                    ar,
+                                    &cache.index(),
+                                    cache.fetched_at_unix,
+                                    &wanted,
+                                );
+                                if !ambiguous.is_empty() {
+                                    tracing::warn!(
+                                        event = "usd_registry_ambiguous",
+                                        models = %ambiguous.join(", "),
+                                        "stage models match multiple registry entries at \
+                                         different prices; treated as unresolved"
+                                    );
+                                }
+                            }
+                            Ok(_) => {
+                                tracing::warn!(
+                                    event = "usd_registry_fetch_empty",
+                                    "registry catalog priced no models; keeping previous registry cache"
+                                );
+                                crate::llm::registry::note_registry_failed_attempt();
+                            }
+                            Err(err) => {
+                                tracing::warn!(
+                                    event = "usd_registry_fetch_failed",
+                                    error = %err,
+                                    "registry pricing fetch failed; registry cache (if any) still applies"
+                                );
+                                crate::llm::registry::note_registry_failed_attempt();
+                            }
+                        }
+                    }
+                }
             }
         }
 
@@ -2188,8 +2313,9 @@ impl Config {
             // `resolve_usd_rates` names the map itself).
             if ar.usd_ceiling_micro.is_some() {
                 // `ar.usd_rates` here is the MERGED map (config
-                // overrides over gateway cache cards): presence
-                // means the model resolves from some source.
+                // overrides over gateway + registry cards):
+                // presence means the model resolves from some
+                // source.
                 for (label, model) in usd_stage_models(&llm) {
                     match model {
                         None => errors.push(format!(
@@ -2200,7 +2326,8 @@ impl Config {
                             errors.push(format!(
                                 "auto_review.usd_rates has no entry for {label} \
                                  '{model}': no USD rate resolves from the config \
-                                 override or the gateway pricing cache \
+                                 override, the gateway pricing cache, or the \
+                                 models.dev registry \
                                  (required while usd_ceiling is set)"
                             ));
                         }
@@ -2233,7 +2360,8 @@ impl Config {
                         event = "usd_rates_unresolved",
                         models = %unresolved.join(", "),
                         "stage models have no resolvable USD rate (auto_review.usd_rates \
-                         override or gateway pricing cache); usd_ceiling is unset so the \
+                         override, gateway pricing cache, or models.dev registry); \
+                         usd_ceiling is unset so the \
                          USD governor stays off and footers omit USD"
                     );
                 }

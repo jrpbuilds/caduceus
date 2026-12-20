@@ -523,8 +523,8 @@ reaches the threshold at the long-context tier. A rate of `"0"` is legal and
 declares a free model. Setting `usd_ceiling` without a resolvable rate for
 both the finder model (`llm.model`) and the verifier model
 (`llm.verifier_model`, falling back to the finder model) — from
-`usd_rates` below or the gateway pricing cache — is a load error naming
-the unpriced model.
+`usd_rates` below, the gateway pricing cache, or the models.dev
+registry — is a load error naming the unpriced model.
 
 #### Automatic rates sourcing (gateway fetch)
 
@@ -545,9 +545,12 @@ config load:
 
 1. your `usd_rates` entry (always wins, untouched);
 2. a fresh gateway fetch (cache age ≤ 24h);
-3. a stale gateway cache (still binds — yesterday's list price beats
+3. the models.dev registry (fetch age ≤ 7d; older is treated as
+   absent) — the fallback for routes whose `/models` carries no
+   pricing (LiteLLM proxy, direct OpenAI-compatible providers);
+4. a stale gateway cache (still binds — yesterday's list price beats
    no price);
-4. unresolved.
+5. unresolved.
 
 Gateway prices are the lead-route **list** prices: plan discounts bill
 less than judged, which is conservative for ceiling enforcement.
@@ -565,8 +568,28 @@ override entry replaces the whole card when you need to pin a
 unresolvable from every source, load refuses naming the model; with
 the ceiling unset the daemon loads with a loud warning and the footer
 simply omits USD. `caduceus doctor` shows the per-model outcome
-(`override` / `fetched (<age> ago)` / `stale (<age> ago)` /
-`unresolved` / `not configured`) in its USD pricing rows.
+(`override` / `fetched (<age> ago)` / `registry (<age> ago)` /
+`stale (<age> ago)` / `unresolved` / `not configured`) in its USD
+pricing rows.
+
+When the gateway itself prices nothing (LiteLLM proxy, direct
+providers), Caduceus falls back to the public
+[models.dev](https://models.dev) catalog: a keyless GET of
+`https://models.dev/api.json`, persisted to
+`<state_dir>/registry-pricing-cache.json` (0600, schema-versioned),
+refreshed at load/tick when older than 7d. Registry ids resolve by
+exact key or `canonical_model_id`, then vendor-scoped
+(`vendor/model`), then bare id only when every provider carrying
+that id lists the same price — conflicting prices are ambiguous and
+count as unresolved, never guessed. A trailing `:free` tag resolves
+the base entry at its list price. A LiteLLM deployment **alias**
+that is not itself a registry model id does not resolve: with a
+ceiling set, load refuses naming the alias (declare it in
+`usd_rates` — the explicit door — or name the underlying model);
+doctor shows the row as `unresolved`. Registry prices are vendor
+list prices in USD per million tokens, converted to the same
+nano-USD cards; an all-zero registry entry is the only priced-free
+registry card.
 
 Time-varying pricing (peak/off-peak multipliers): declare the single
 **standard (base/off-peak) list rate** per model. Judging always uses that
@@ -581,7 +604,7 @@ can report):
 |---|---|---|
 | Experiential (OpenAI-wire) | input (split uncached/cache-read/cache-write), output (visible + reasoning), `cost` charged witness | `input`, `output`, `cache_read` while ceiling set; `cache_write`/`reasoning` optional (default to `input`/`output`) |
 | OpenRouter (OpenAI-wire) | input/output totals (no cache detail in the standard shape), `cost`, `cost_details.upstream_inference_*` witnesses, `is_byok` | `input`, `output`, `cache_read` while ceiling set (priced at $0 for unreported cache legs) |
-| LiteLLM proxy (standard OpenAI-wire shape) | same standard shape as the underlying route; `response_cost` is charged telemetry only | key the entry by the proxy **alias** with the underlying model's standard rates |
+| LiteLLM proxy (standard OpenAI-wire shape) | same standard shape as the underlying route; `response_cost` is charged telemetry only | automatic: models.dev registry fallback (underlying model id or `vendor/model`); key the entry by the proxy **alias** with the underlying model's standard rates when you declare `usd_rates` override |
 | DeepSeek direct (OpenAI-compat base `https://api.deepseek.com`) | input split miss/cache-read via `prompt_tokens_details.cached_tokens` (duplicated top-level as `prompt_cache_hit_tokens`/`prompt_cache_miss_tokens`), output incl. `reasoning_tokens` when present; no cache-write leg (implicit caching), no cost field — judged **Computed** when the reported legs reconcile against the total (cached detail present; the unreported write leg pins at zero by the identity), **Estimated** when they do not, at the declared card either way | `input` (cache-miss), `output`, `cache_read` (cache-hit) while ceiling set; key by the exact configured model id (`deepseek-flash`, `deepseek-v4-pro`) |
 | Z.ai direct (GLM, base `https://api.z.ai/api/paas/v4`) | trio plus optional `prompt_tokens_details.cached_tokens` (implicit context reuse); no reasoning count (thinking rides content), no cache-write leg, no cost field — judged **Computed** with cached detail present (reported legs reconcile; omitted legs pin at zero), **Estimated** without it (the prompt prices at the input rate, superset estimate) | `input`, `output`, `cache_read` (cached input) while ceiling set, declared even though reporting is intermittent; key by the exact configured model id (`glm-5.4`, `glm-5.3-flash`) |
 | Mistral direct (La Plateforme OpenAI-compat base `https://api.mistral.ai/openai/v1`, public preview) | trio plus `prompt_tokens_details.cached_tokens` when the compat base returns native detail (prompt incl. cached, 64-token blocks); `audio_tokens`/`service_tier` ignored; no reasoning count, no cache-write leg — judged **Computed** when detail is present and the reported legs reconcile, **Estimated** on the compat bare-trio shape (input-rate superset) | `input`, `output`, `cache_read` while ceiling set (10%-of-input standard where the model row shows no cached price); key by the exact configured model id (`mistral-large-latest`, …) and declare the card for your configured endpoint variant (Standard/Batch/Priority, regional) |
