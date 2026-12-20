@@ -292,14 +292,33 @@ struct RegistryTierCondition {
 
 #[derive(Clone, Default, Deserialize)]
 struct RegistryLegs {
+    // Raw values, decoded three-way by `leg_value` (Owen's
+    // override_leg shape): absent/null inherits, a valid
+    // number prices, anything else present is malformed.
+    // Typed f64 here would fail the WHOLE payload on one
+    // wrong-typed leg instead of skipping one entry/tier.
     #[serde(default)]
-    input: Option<f64>,
+    input: Option<serde_json::Value>,
     #[serde(default)]
-    output: Option<f64>,
+    output: Option<serde_json::Value>,
     #[serde(default)]
-    cache_read: Option<f64>,
+    cache_read: Option<serde_json::Value>,
     #[serde(default)]
-    cache_write: Option<f64>,
+    cache_write: Option<serde_json::Value>,
+}
+
+/// One registry price leg, three-way (mirrors the gateway
+/// overrides parser): outer `None` = malformed (present but
+/// not a usable number — the owning tier/entry is skipped,
+/// fail-closed); `Some(None)` = absent or explicit `null`
+/// (inherit the base leg downstream); `Some(Some(v))` =
+/// priced (explicit `0` included — the only free).
+fn leg_value(raw: &Option<serde_json::Value>) -> Option<Option<u64>> {
+    match raw {
+        None | Some(serde_json::Value::Null) => Some(None),
+        Some(serde_json::Value::Number(number)) => number.as_f64().and_then(usd_to_nano).map(Some),
+        Some(_) => None,
+    }
 }
 
 /// USD-per-million float → nano-USD-per-million by rounding.
@@ -320,19 +339,26 @@ fn usd_to_nano(value: f64) -> Option<u64> {
 /// All-absent legs yield no tier (it would price nothing
 /// differently).
 fn tier_of(legs: &RegistryLegs, threshold_tokens: u64) -> Option<UsdContextTier> {
-    if legs.input.is_none()
-        && legs.output.is_none()
-        && legs.cache_read.is_none()
-        && legs.cache_write.is_none()
+    // Fail-closed per tier (Owen alignment): any present-but
+    // -malformed leg skips the whole tier (base card intact);
+    // absent legs stay unset and inherit the base leg.
+    let input_nano = leg_value(&legs.input)?;
+    let cache_read_nano = leg_value(&legs.cache_read)?;
+    let cache_write_nano = leg_value(&legs.cache_write)?;
+    let output_nano = leg_value(&legs.output)?;
+    if input_nano.is_none()
+        && cache_read_nano.is_none()
+        && cache_write_nano.is_none()
+        && output_nano.is_none()
     {
         return None;
     }
     Some(UsdContextTier {
         threshold_tokens,
-        input_nano: legs.input.and_then(usd_to_nano),
-        cache_read_nano: legs.cache_read.and_then(usd_to_nano),
-        cache_write_nano: legs.cache_write.and_then(usd_to_nano),
-        output_nano: legs.output.and_then(usd_to_nano),
+        input_nano,
+        cache_read_nano,
+        cache_write_nano,
+        output_nano,
         reasoning_nano: None,
     })
 }
@@ -353,7 +379,10 @@ fn tier_of(legs: &RegistryLegs, threshold_tokens: u64) -> Option<UsdContextTier>
 /// `{type: "context", size}` map at their declared size;
 /// entries with an unrecognized or missing condition are
 /// skipped PER TIER (base card unaffected), mirroring the
-/// gateway overrides parser's publisher-guidance rule.
+/// gateway overrides parser's publisher-guidance rule. A
+/// present-but-malformed tier leg likewise skips that tier
+/// fail-closed; absent legs stay unset and inherit the base
+/// leg at pricing time.
 /// Only when `tiers` is absent does the flat
 /// `context_over_200k` leg set map, as one tier at
 /// 200_000. Tiers return sorted ascending by threshold;
@@ -407,10 +436,14 @@ fn parse_registry_entry(key: &str, model: &RegistryModel) -> Option<RegistryEntr
         return None;
     }
     let cost = model.cost.as_ref()?;
-    let input_nano = usd_to_nano(cost.legs.input?)?;
-    let output_nano = usd_to_nano(cost.legs.output?)?;
-    let cache_read_nano = usd_to_nano(cost.legs.cache_read?)?;
-    let cache_write_nano = cost.legs.cache_write.and_then(usd_to_nano);
+    // Required legs: absent OR malformed both skip the entry
+    // (unknown is never free). `cache_write` is the optional
+    // exception: absent/malformed reads unset (priced as
+    // `input` downstream), gateway parity.
+    let input_nano = leg_value(&cost.legs.input)??;
+    let output_nano = leg_value(&cost.legs.output)??;
+    let cache_read_nano = leg_value(&cost.legs.cache_read)??;
+    let cache_write_nano = leg_value(&cost.legs.cache_write).flatten();
     Some(RegistryEntry {
         key: key.to_string(),
         canonical_model_id: model
