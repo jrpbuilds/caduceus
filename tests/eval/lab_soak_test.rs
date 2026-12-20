@@ -1732,9 +1732,9 @@ async fn run_nudge_probe(
 
 /// End-to-end B3.1 pin: with the prototype on, the spy
 /// observes the inventory text on a send no earlier than
-/// the firing round (ordinal >= 6: the firing lane alone
-/// made 7 sends before its round-6 request); with it
-/// off, no send ever carries the text.
+/// the firing round (ordinal >= 6: the round-6 request
+/// is the firing lane's seventh send, after six prior
+/// sends); with it off, no send ever carries the text.
 #[tokio::test]
 async fn coverage_nudge_firing_records_only_when_prototype_on() {
     let root = tempdir("lab-soak-nudge-pin");
