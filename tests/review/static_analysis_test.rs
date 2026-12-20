@@ -840,3 +840,90 @@ fn hit_past_snippet_window_still_names_its_line() {
         finding.evidence[0].snippet.len()
     );
 }
+
+// ---- #809 PGP private-key detection ----
+
+/// Static surface (#809): the OpenPGP header variant mints the
+/// same Blocking finding as a PEM header, and the snippet
+/// redacts the header instead of republishing it.
+#[test]
+fn pgp_private_key_block_is_blocking_and_header_redacted() {
+    let bundle = bundle_with(
+        "src/config.rs",
+        vec![(
+            3,
+            "const KEY: &str = \"-----BEGIN PGP PRIVATE KEY BLOCK-----\";",
+        )],
+    );
+    let report = run_static(&bundle);
+    assert_eq!(report.findings.len(), 1, "findings: {:?}", report.findings);
+    let finding = &report.findings[0];
+    assert_eq!(finding.source_finder, "static:core/private-key-block");
+    assert_eq!(finding.severity, Severity::Blocking);
+    let snippet = &finding.evidence[0].snippet;
+    assert!(snippet.contains("«redacted»"), "snippet: {snippet}");
+    assert!(
+        !snippet.contains("PGP PRIVATE KEY"),
+        "snippet leaked key header: {snippet}"
+    );
+}
+
+/// Redactor surface (#809): OpenPGP block bodies strip exactly
+/// like PEM bodies — multi-line, same-line completion,
+/// unterminated fail-closed, and the escaped-single-line shape.
+#[test]
+fn extended_redactor_strips_pgp_block_shapes() {
+    use caduceus::review::engine::static_analysis::redact_all_credential_patterns;
+    let text = "before\n-----BEGIN PGP PRIVATE KEY BLOCK-----\nPGPSECRETLINE1\nPGPSECRETLINE2\n-----END PGP PRIVATE KEY BLOCK-----\nafter";
+    let out = redact_all_credential_patterns(text);
+    assert!(
+        !out.contains("PGPSECRETLINE1"),
+        "body line 1 leaked:\n{out}"
+    );
+    assert!(
+        !out.contains("PGPSECRETLINE2"),
+        "body line 2 leaked:\n{out}"
+    );
+    assert!(
+        out.contains("before") && out.contains("after"),
+        "framing kept:\n{out}"
+    );
+    assert!(
+        !out.contains("BEGIN PGP PRIVATE KEY BLOCK"),
+        "header leaked:\n{out}"
+    );
+
+    // Unterminated block redacts to end of text (fail-closed).
+    let open = redact_all_credential_patterns("-----BEGIN PGP PRIVATE KEY BLOCK-----\nTAILSECRET");
+    assert!(
+        !open.contains("TAILSECRET"),
+        "unterminated body leaked:\n{open}"
+    );
+
+    // Single-line: body and post-END trailing content on the
+    // BEGIN line are replaced whole.
+    let text =
+        "before\n-----BEGIN PGP PRIVATE KEY BLOCK-----PGPSECRETLINE-----END PGP PRIVATE KEY BLOCK-----trailing\nafter";
+    let out = redact_all_credential_patterns(text);
+    assert!(!out.contains("PGPSECRETLINE"), "single-line body leaked");
+    assert!(!out.contains("trailing"), "post-END trailing leaked");
+    assert!(
+        out.contains("before") && out.contains("after"),
+        "framing kept"
+    );
+
+    // Escaped single-line (literal `\n` sequences, one real
+    // line): same whole-remainder collapse as the PEM pin.
+    let text = "before\n-----BEGIN PGP PRIVATE KEY BLOCK-----\\nPGPSECRETLINE\\n-----END PGP PRIVATE KEY BLOCK-----trailing\nafter";
+    let out = redact_all_credential_patterns(text);
+    assert!(!out.contains("PGPSECRETLINE"), "escaped body leaked");
+    assert!(
+        !out.contains("END PGP PRIVATE KEY BLOCK"),
+        "escaped END marker leaked"
+    );
+    assert!(!out.contains("trailing"), "escaped trailing leaked");
+    assert!(
+        out.contains("before") && out.contains("after"),
+        "framing kept"
+    );
+}

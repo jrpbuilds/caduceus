@@ -70,9 +70,9 @@ const RULES: &[RuleDef] = &[
         severity: Severity::Blocking,
         category: Category::Security,
         confidence: 95,
-        pattern: r"-----BEGIN [A-Z ]*PRIVATE KEY-----",
+        pattern: r"-----BEGIN [A-Z ]*PRIVATE KEY(?: BLOCK)?-----",
         title: "Private key material committed",
-        body: "A PEM private-key header was added. Key material must never live in the repository — anyone with clone access has the credential.",
+        body: "A private-key header (PEM or OpenPGP) was added. Key material must never live in the repository — anyone with clone access has the credential.",
         remediation: "Remove the key from the tree, rotate/revoke it (treat it as compromised), and load keys from the environment or a secret manager instead.",
         redact_match: true,
     },
@@ -204,9 +204,10 @@ fn replace_regex_matches(text: &str, regex: &Regex) -> String {
     next
 }
 
-/// Redact PEM body lines: everything between a
-/// `-----BEGIN ... PRIVATE KEY-----` marker and its END marker
-/// is key material (the header line itself is left for the
+/// Redact private-key body lines: everything between a
+/// `-----BEGIN ... PRIVATE KEY-----` marker (PEM, or the
+/// OpenPGP `... PRIVATE KEY BLOCK-----` variant, #809) and its
+/// END marker is key material (the header line itself is left for the
 /// credential-pattern pass below). Same-line remainders are
 /// key material too: after a BEGIN marker, and before/after
 /// an END marker, any non-blank remainder is replaced with
@@ -226,14 +227,26 @@ fn redact_pem_bodies(text: &str) -> String {
     if !text.contains("PRIVATE KEY") {
         return text.to_string();
     }
-    let is_begin = |line: &str| line.contains("-----BEGIN") && line.contains("PRIVATE KEY-----");
-    let is_end = |line: &str| line.contains("-----END") && line.contains("PRIVATE KEY-----");
-    // End offset of the `... PRIVATE KEY-----` marker on a line
-    // already known to carry one (BEGIN/END branches only).
+    let is_begin = |line: &str| {
+        line.contains("-----BEGIN")
+            && (line.contains("PRIVATE KEY-----") || line.contains("PRIVATE KEY BLOCK-----"))
+    };
+    let is_end = |line: &str| {
+        line.contains("-----END")
+            && (line.contains("PRIVATE KEY-----") || line.contains("PRIVATE KEY BLOCK-----"))
+    };
+    // End offset of the `... PRIVATE KEY-----` marker (or its
+    // OpenPGP `... PRIVATE KEY BLOCK-----` variant, listed first
+    // so the longer marker wins) on a line already known to carry
+    // one (BEGIN/END branches only).
     let marker_end = |line: &str| -> usize {
-        line.find("PRIVATE KEY-----")
-            .map(|i| i + "PRIVATE KEY-----".len())
-            .unwrap_or(line.len())
+        if let Some(i) = line.find("PRIVATE KEY BLOCK-----") {
+            i + "PRIVATE KEY BLOCK-----".len()
+        } else {
+            line.find("PRIVATE KEY-----")
+                .map(|i| i + "PRIVATE KEY-----".len())
+                .unwrap_or(line.len())
+        }
     };
     let mut in_body = false;
     let mut out: Vec<String> = Vec::new();
