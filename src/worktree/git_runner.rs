@@ -831,7 +831,11 @@ impl Drop for CredentialFiles {
     fn drop(&mut self) {
         cleanup_credential_files(&self.files);
         if let Some(dir) = &self.dir {
-            let _ = std::fs::remove_dir(dir);
+            // Unconditional: the per-invocation dir only ever
+            // contains this invocation's broker files, and a
+            // partial file from a failed write must not leak
+            // the directory via ENOTEMPTY (LOW-1).
+            let _ = std::fs::remove_dir_all(dir);
         }
     }
 }
@@ -938,26 +942,23 @@ fn build_command(
     #[cfg(unix)]
     if let Some(token) = credential_token {
         if let Some(dir) = cred_tmp_root.and_then(create_cred_tmp_dir) {
-            match write_token_file(token, &dir) {
-                Some(token_path) => {
-                    match write_credential_helper(&token_path, credential_username, &dir) {
-                        Some(helper_path) => {
-                            command.arg("-c");
-                            command.arg(format!("credential.helper={}", helper_path.display()));
-                            credential_files.files.push(token_path);
-                            credential_files.files.push(helper_path);
-                            credential_files.dir = Some(dir);
-                        }
-                        None => {
-                            let _ = std::fs::remove_file(&token_path);
-                            let _ = std::fs::remove_dir(&dir);
-                        }
-                    }
+            // Arm the guard with the directory before any
+            // writes, so Drop owns cleanup on every path —
+            // including partial files a failed write leaves
+            // behind (LOW-1).
+            credential_files.dir = Some(dir.clone());
+            if let Some(token_path) = write_token_file(token, &dir) {
+                if let Some(helper_path) =
+                    write_credential_helper(&token_path, credential_username, &dir)
+                {
+                    command.arg("-c");
+                    command.arg(format!("credential.helper={}", helper_path.display()));
+                    credential_files.files.push(token_path);
+                    credential_files.files.push(helper_path);
                 }
-                None => {
-                    let _ = std::fs::remove_dir(&dir);
-                }
+                // None: guard owns dir + partials; Drop cleans up.
             }
+            // None: guard owns dir + partial token file.
         }
     }
     command

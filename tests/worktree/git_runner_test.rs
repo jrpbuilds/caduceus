@@ -320,6 +320,14 @@ async fn credential_files_live_in_daemon_private_cred_tmp() {
         "cred dir sits under <state_dir>/cred-tmp, not the shared temp dir: {dir:?}"
     );
 
+    // LOW-1 regression: plant an untracked stray file (a
+    // partial-write stand-in) in the per-invocation dir.
+    // Cleanup must still remove the whole subdir — a bare
+    // remove_dir would fail ENOTEMPTY and leak it.
+    let stray = dir.join("partial-write-leftover");
+    std::fs::write(&stray, b"partial").expect("plant stray file");
+    assert!(stray.exists(), "stray file planted in cred dir");
+
     // The delaying server drops the connection; the
     // invocation ends (error is expected and irrelevant).
     let _ = tokio::time::timeout(Duration::from_secs(15), handle)
@@ -327,7 +335,11 @@ async fn credential_files_live_in_daemon_private_cred_tmp() {
         .expect("invocation task finishes after server drop");
 
     // Cleanup: parent remains (0700) but the per-invocation
-    // dir and both files are gone.
+    // dir and both files are gone, stray partial included.
+    assert!(
+        !dir.exists(),
+        "per-invocation cred dir removed despite stray partial file: {dir:?}"
+    );
     assert_eq!(
         std::fs::metadata(&cred_tmp).expect("cred-tmp stat").mode() & 0o777,
         0o700,
