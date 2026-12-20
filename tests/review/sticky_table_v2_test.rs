@@ -1215,7 +1215,7 @@ fn all_below_threshold_keeps_collapsed_heading_visible() {
     input40.min_display_confidence = Some(40);
     let out = render_sticky_comment_v3(&input40);
     assert!(
-        out.contains("## Auto review: FAIL"),
+        out.contains("## ❌ Auto review: FAIL"),
         "verdict header still renders: {out}"
     );
     assert!(
