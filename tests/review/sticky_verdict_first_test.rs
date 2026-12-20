@@ -1089,6 +1089,7 @@ fn footer824_card(input_nano: u64, cache_read_nano: u64, output_nano: u64) -> Us
         output_nano,
         reasoning_nano: None,
         long_context: None,
+        context_tiers: Vec::new(),
     }
 }
 

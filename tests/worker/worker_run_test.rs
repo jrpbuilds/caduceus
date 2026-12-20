@@ -1031,6 +1031,7 @@ async fn worker_run_stamps_usd_from_fetched_posture_wire() {
         output_nano: 2_000_000_000,
         reasoning_nano: None,
         long_context: None,
+        context_tiers: Vec::new(),
     };
     let override_card = UsdRates {
         input_nano: 2_000_000_000,
@@ -1039,6 +1040,7 @@ async fn worker_run_stamps_usd_from_fetched_posture_wire() {
         output_nano: 4_000_000_000,
         reasoning_nano: None,
         long_context: None,
+        context_tiers: Vec::new(),
     };
     let cache = CachedPricing {
         fetched_at_unix: chrono::Utc::now().timestamp(),
