@@ -404,9 +404,13 @@ async fn discovery_honours_configured_page_budget() {
 #[tokio::test]
 async fn oversize_discovery_response_fails_closed_without_body_content() {
     let server = MockServer::start().await;
-    // Past the shared transport cap, with a canary tail that must
-    // never surface in the error.
-    let oversize = format!("{}oversize-tail-canary", "x".repeat(MAX_BODY_BYTES + 1));
+    // Past the shared transport cap but valid JSON (pre-fix this
+    // parses and discovery proceeds, so the pin fails), with a
+    // canary tail that must never surface in the error.
+    let oversize = format!(
+        "[{{\"id\":{BARKWAY_INSTALLATION},\"pad\":\"{}oversize-tail-canary\"}}]",
+        "x".repeat(MAX_BODY_BYTES)
+    );
     Mock::given(method("GET"))
         .and(path("/app/installations"))
         .respond_with(ResponseTemplate::new(200).set_body_string(oversize))

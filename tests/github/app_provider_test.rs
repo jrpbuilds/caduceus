@@ -676,10 +676,24 @@ async fn git_pipe_broken_app_config_never_falls_back_to_seeded_token() {
     );
 }
 
-/// An oversize response body (past the shared transport cap),
-/// with a canary tail that must never surface anywhere.
-fn oversize_body() -> String {
-    format!("{}oversize-tail-canary", "x".repeat(MAX_BODY_BYTES + 1))
+/// An oversize but *valid* exchange-shaped response: pre-fix
+/// (unbounded `.json()`) this parses and mints a token, so the
+/// pin fails; only the bounded reader rejects it.
+fn oversize_exchange_body() -> String {
+    format!(
+        "{{\"token\":\"{MOCK_TOKEN}\",\"expires_at\":\"2030-01-01T00:00:00Z\",\"pad\":\"{}\"}}",
+        "x".repeat(MAX_BODY_BYTES)
+    )
+}
+
+/// An oversize but *valid* installation-shaped response: pre-fix
+/// this resolves the installation (and the exchange mock then
+/// mints), so the pin fails; only the bounded reader rejects it.
+fn oversize_installation_body() -> String {
+    format!(
+        "{{\"id\":{INSTALLATION_ID},\"pad\":\"{}\"}}",
+        "x".repeat(MAX_BODY_BYTES)
+    )
 }
 
 #[tokio::test]
@@ -689,7 +703,7 @@ async fn oversize_exchange_response_fails_closed() {
         .and(path(format!(
             "/app/installations/{INSTALLATION_ID}/access_tokens"
         )))
-        .respond_with(ResponseTemplate::new(201).set_body_string(oversize_body()))
+        .respond_with(ResponseTemplate::new(201).set_body_string(oversize_exchange_body()))
         .mount(&server)
         .await;
     let provider = provider(&server.uri(), Some(INSTALLATION_ID));
@@ -717,9 +731,12 @@ async fn oversize_installation_resolve_response_fails_closed() {
     let server = MockServer::start().await;
     Mock::given(method("GET"))
         .and(path("/repos/octocat/hello-world/installation"))
-        .respond_with(ResponseTemplate::new(200).set_body_string(oversize_body()))
+        .respond_with(ResponseTemplate::new(200).set_body_string(oversize_installation_body()))
         .mount(&server)
         .await;
+    // Mounted so that pre-fix (resolution succeeds) the exchange
+    // also succeeds and the pin fails on both assertions below.
+    mock_exchange(&server, INSTALLATION_ID, MOCK_TOKEN, "2030-01-01T00:00:00Z").await;
     let provider = provider(&server.uri(), None);
 
     assert!(
