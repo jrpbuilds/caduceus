@@ -1,7 +1,7 @@
 //! models.dev registry fallback pins (#823): alias rule set
-//! (exact / vendor-scoped / bare-with-distinct-price
-//! uniqueness, `:free` strip at list price, dated suffixes
-//! never stripped), registry cache TTL (≤7d usable, older
+//! (exact / vendor-scoped / explicit-alias-table /
+//! bare-with-distinct-price uniqueness, `:free` strip at list
+//! price, dated suffixes never stripped), registry cache TTL (≤7d usable, older
 //! absent) + schema-versioned salvage round-trip, bounded
 //! keyless fetch (cap / malformed / HTTP failure), load-time
 //! precedence across all five sources incl. registry-vs-
@@ -19,7 +19,7 @@ use caduceus::config::{Config, RawEnv};
 use caduceus::infra::config::{review_usd_rates, UsdContextTier, UsdRateSource, UsdRates};
 use caduceus::llm::pricing::{
     maybe_refresh_pricing_cache, reset_refresh_throttle_for_tests, store_pricing_cache,
-    CachedPricing,
+    CachedPricing, PRICING_CACHE_SCHEMA_VERSION,
 };
 use caduceus::llm::registry::{
     fetch_registry_index, load_registry_cache, parse_registry_payload, registry_cache_path,
@@ -161,6 +161,54 @@ fn alias_bare_uniqueness_free_strip_and_misses() {
     );
     // Dated suffixes are never stripped.
     assert_eq!(index.lookup("gpt-4o-mini-2024-05-13"), RegistryLookup::Miss);
+}
+
+#[test]
+fn alias_table_resolves_deepseek_deployment_alias() {
+    // Explicit-table step (#823 sub-rule): the gateway
+    // deployment alias `deepseek-flash-latest` resolves via
+    // its canonical registry id, still under distinct-price
+    // uniqueness; an absent target misses by design.
+    let payload = serde_json::json!({
+        "deepseek": { "models": {
+            "deepseek-v4-flash": { "cost": { "input": 0.3, "output": 1.2, "cache_read": 0.03 } }
+        } }
+    });
+    let entries = parse_registry_payload(&serde_json::to_vec(&payload).expect("payload bytes"))
+        .expect("payload parses");
+    let index = caduceus::llm::registry::RegistryIndex::from_entries(entries);
+    assert_eq!(
+        index.lookup("deepseek-flash-latest"),
+        RegistryLookup::Hit(card(300_000_000, 30_000_000, 1_200_000_000))
+    );
+    // Canonical id itself still hits exactly.
+    assert_eq!(
+        index.lookup("deepseek-v4-flash"),
+        RegistryLookup::Hit(card(300_000_000, 30_000_000, 1_200_000_000))
+    );
+
+    // Same alias target carried at two prices upstream →
+    // ambiguous designed miss, never a guessed price.
+    let conflicted = serde_json::json!({
+        "deepseek": { "models": {
+            "deepseek-v4-flash": { "cost": { "input": 0.3, "output": 1.2, "cache_read": 0.03 } }
+        } },
+        "reseller": { "models": {
+            "deepseek-v4-flash": { "cost": { "input": 0.9, "output": 9, "cache_read": 0.09 } }
+        } }
+    });
+    let entries = parse_registry_payload(&serde_json::to_vec(&conflicted).expect("payload bytes"))
+        .expect("payload parses");
+    let index = caduceus::llm::registry::RegistryIndex::from_entries(entries);
+    assert_eq!(
+        index.lookup("deepseek-flash-latest"),
+        RegistryLookup::Ambiguous
+    );
+
+    // Target absent from the registry → miss (falls through
+    // the bare step, which also misses).
+    let empty = caduceus::llm::registry::RegistryIndex::from_entries(Vec::new());
+    assert_eq!(empty.lookup("deepseek-flash-latest"), RegistryLookup::Miss);
 }
 
 #[test]
@@ -429,6 +477,7 @@ fn load_with_caches(
 
 fn fresh_gateway(models: BTreeMap<String, UsdRates>) -> CachedPricing {
     CachedPricing {
+        schema_version: PRICING_CACHE_SCHEMA_VERSION,
         fetched_at_unix: chrono::Utc::now().timestamp(),
         models,
     }
@@ -436,6 +485,7 @@ fn fresh_gateway(models: BTreeMap<String, UsdRates>) -> CachedPricing {
 
 fn stale_gateway(models: BTreeMap<String, UsdRates>) -> CachedPricing {
     CachedPricing {
+        schema_version: PRICING_CACHE_SCHEMA_VERSION,
         fetched_at_unix: chrono::Utc::now().timestamp() - 10 * 86_400,
         models,
     }
