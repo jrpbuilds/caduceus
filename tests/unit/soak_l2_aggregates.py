@@ -111,9 +111,17 @@ def load_captures(capture_dir: str) -> tuple[dict[str, dict[str, Any]], int]:
         except Exception:
             unparseable += 1
             continue
+        # Valid JSON is not necessarily a capture object: a list or
+        # scalar payload (or an object without a usable run_id) is
+        # unparseable here, never a crash or a silent drop.
+        if not isinstance(rec, dict):
+            unparseable += 1
+            continue
         run_id = rec.get("run_id")
         if isinstance(run_id, str) and run_id:
             by_id[run_id] = rec
+        else:
+            unparseable += 1
     return by_id, unparseable
 
 
@@ -122,15 +130,17 @@ def _lane_signature_from_row(row: Mapping[str, Any]) -> tuple | None:
     lanes = row.get("lanes")
     if not isinstance(cap, dict) or not isinstance(lanes, list):
         return None
-    return (
-        cap.get("changed_files"),
-        cap.get("total_churn"),
-        cap.get("sampled"),
-        tuple(
-            (l.get("lane"), l.get("rounds_run"), l.get("examined_priority_count"))
-            for l in lanes
-            if isinstance(l, dict)
-        ),
+    return _hashable_sig(
+        (
+            cap.get("changed_files"),
+            cap.get("total_churn"),
+            cap.get("sampled"),
+            tuple(
+                (l.get("lane"), l.get("rounds_run"), l.get("examined_priority_count"))
+                for l in lanes
+                if isinstance(l, dict)
+            ),
+        )
     )
 
 
@@ -138,16 +148,29 @@ def _lane_signature_from_capture(rec: Mapping[str, Any]) -> tuple | None:
     stats = rec.get("finder_lane_loop_stats")
     if not isinstance(stats, list):
         return None
-    return (
-        rec.get("changed_files"),
-        rec.get("total_churn"),
-        rec.get("sampled"),
-        tuple(
-            (s.get("lane"), s.get("rounds_run"), s.get("examined_priority_count"))
-            for s in stats
-            if isinstance(s, dict)
-        ),
+    return _hashable_sig(
+        (
+            rec.get("changed_files"),
+            rec.get("total_churn"),
+            rec.get("sampled"),
+            tuple(
+                (s.get("lane"), s.get("rounds_run"), s.get("examined_priority_count"))
+                for s in stats
+                if isinstance(s, dict)
+            ),
+        )
     )
+
+
+def _hashable_sig(sig: tuple) -> tuple | None:
+    """A signature is a dict key; hostile JSON can smuggle a list or
+    object into a component, which must read as 'no signature',
+    never as an unhashable-type crash during the join."""
+    try:
+        hash(sig)
+    except TypeError:
+        return None
+    return sig
 
 
 def join_captures(
@@ -156,16 +179,31 @@ def join_captures(
     """Attach `capture_rec` + `join_method` to rows where a unique join exists.
 
     Priority: explicit row `run_id` > unique lane-signature match.
-    Ambiguous signature matches (same signature on >1 capture)
-    never join. Returns join counts.
+    Ambiguous signature matches never join: same signature on
+    >1 capture, or >1 row competing for one capture (joining
+    both would double-count that capture's spend). Returns
+    join counts.
     """
     by_sig: dict[tuple, list[str]] = collections.defaultdict(list)
     for run_id, rec in captures.items():
         sig = _lane_signature_from_capture(rec)
         if sig is not None:
             by_sig[sig].append(run_id)
-    counts = {"run_id": 0, "signature": 0, "unmatched": 0, "ambiguous": 0}
+    # Pre-count competing rows per signature (run_id-joined rows
+    # do not compete for a signature capture).
+    row_sigs: list[tuple | None] = []
+    sig_row_count: collections.Counter = collections.Counter()
     for row in rows:
+        rid = row.get("run_id")
+        if isinstance(rid, str) and rid in captures:
+            row_sigs.append(None)
+            continue
+        sig = _lane_signature_from_row(row)
+        row_sigs.append(sig)
+        if sig is not None:
+            sig_row_count[sig] += 1
+    counts = {"run_id": 0, "signature": 0, "unmatched": 0, "ambiguous": 0}
+    for row, sig in zip(rows, row_sigs):
         rec = None
         method = None
         run_id = row.get("run_id")
@@ -173,13 +211,12 @@ def join_captures(
             rec = captures[run_id]
             method = "run_id"
         else:
-            sig = _lane_signature_from_row(row)
             hits = by_sig.get(sig, []) if sig is not None else []
-            if len(hits) == 1:
+            if hits and (len(hits) > 1 or sig_row_count[sig] > 1):
+                counts["ambiguous"] += 1
+            elif len(hits) == 1:
                 rec = captures[hits[0]]
                 method = "signature"
-            elif len(hits) > 1:
-                counts["ambiguous"] += 1
         if rec is not None:
             row["capture_rec"] = rec
             row["join_method"] = method
@@ -215,7 +252,10 @@ def _billed_equiv_one(
     if not reported or prompt is None:
         return (float(counted), False)
     leg_sum = sum(x for x in reported)
-    complete = all(x is not None for x in (uncached, read, out_vis)) or (
+    # All-legs means all five disjoint legs; three reported legs
+    # with the rest silently zeroed would undercount billed
+    # tokens while claiming completeness.
+    complete = all(x is not None for x in legs) or (
         total is not None and leg_sum == total
     )
     if not complete:
@@ -271,7 +311,7 @@ def defect_aggregates(
             "found": found,
             "missed": total - found,
             "miss_rate": (total - found) / total if total else None,
-            "miss_ci95": [lo * 0 + (1 - hi), 1 - lo] if total else [0.0, 1.0],
+            "miss_ci95": [1 - hi, 1 - lo] if total else [0.0, 1.0],
             "severity_misses": sum(1 for d in defects if d.get("severity_miss")),
         }
 
@@ -483,7 +523,6 @@ def evaluate_criteria(
     out: dict[str, Any] = {"label": "provisional (synthetic lab cohort; GT1 N_real=0)"}
     # Criterion 1: low-tercile miss in Arm C.
     c_def = (defects.get(ARM_NUDGE) or {}).get("by_tercile", {}).get("low") or {}
-    a_def = (defects.get(ARM_CONTROL) or {}).get("by_tercile", {}).get("low") or {}
     miss_rate = c_def.get("miss_rate")
     miss_ci = c_def.get("miss_ci95") or [0.0, 1.0]
     paired_low = paired.get("low_tercile") or {}
@@ -534,9 +573,14 @@ def evaluate_criteria(
     out["criterion_3_thrash"] = {
         "clean_share_delta_pp_vs_a": clean_delta_pp,
         "median_spend_ratio_c_over_a": spend_ratio,
+        # Missing spend data is not a pass: criteria 1 and 2
+        # already require their inputs, and a guardrail that
+        # passes vacuously on an empty cohort certifies nothing.
         "pass": bool(
-            (clean_delta_pp is None or clean_delta_pp <= 10.0)
-            and (spend_ratio is None or spend_ratio <= 1.15)
+            clean_delta_pp is not None
+            and clean_delta_pp <= 10.0
+            and spend_ratio is not None
+            and spend_ratio <= 1.15
         ),
     }
     # Criterion 4: honesty — zero sampled-but-clean postings (JSONL proxy:

@@ -23,6 +23,7 @@ from tests.unit.soak_l2_aggregates import (
     defect_aggregates,
     evaluate_criteria,
     join_captures,
+    load_captures,
     load_jsonl,
     main,
     nudge_compliance,
@@ -251,6 +252,64 @@ def test_capture_join_unique_signature():
     counts = join_captures([row], captures)
     assert counts["signature"] == 1
     assert row.get("join_method") == "signature"
+
+
+def test_capture_join_two_rows_one_capture_is_ambiguous():
+    # Two rows competing for one signature capture: neither
+    # joins (attaching both would double-count its spend).
+    rows = [_row(), _row()]
+    counts = join_captures(rows, {"only": _capture("only")})
+    assert counts["signature"] == 0
+    assert counts["ambiguous"] == 2
+    assert all("capture_rec" not in r for r in rows)
+
+
+def test_capture_join_unhashable_signature_components_never_crash():
+    # Hostile/hand-made JSON can put a list where the producer
+    # emits a count; the signature reads as absent, not a crash.
+    hostile = _capture("only")
+    hostile["changed_files"] = []
+    row = _row()
+    counts = join_captures([row], {"only": hostile})
+    assert counts["signature"] == 0
+    assert counts["unmatched"] == 1
+    assert "capture_rec" not in row
+
+
+def test_load_captures_counts_non_object_and_missing_run_id(tmp_path):
+    (tmp_path / "run-list.json").write_text("[]")
+    (tmp_path / "run-scalar.json").write_text('"text"')
+    (tmp_path / "run-noid.json").write_text(json.dumps({"capture_schema_version": 12}))
+    (tmp_path / "run-good.json").write_text(json.dumps(_capture("run-good")))
+    by_id, unparseable = load_captures(str(tmp_path))
+    assert set(by_id) == {"run-good"}
+    assert unparseable == 3
+
+
+def test_billed_equivalent_missing_write_and_reasoning_is_incomplete():
+    # Three reported legs that do not reconcile with the total
+    # are not "complete": missing legs must not zero-fill into a
+    # weighted total claimed complete.
+    usage = {
+        "prompt_tokens": 1000,
+        "completion_tokens": 100,
+        "total_tokens": 1100,
+        "input_uncached": 200,
+        "cache_read": 800,
+        "output_visible": 80,
+    }
+    cap = _capture("r", finder_usage=[usage])
+    billed, incomplete_n, n = billed_equivalent(cap)
+    assert billed == pytest.approx(1100.0)
+    assert incomplete_n == 1
+    assert n == 1
+
+
+def test_criterion_3_empty_cohort_does_not_pass():
+    crit = aggregate([])["criteria"]["criterion_3_thrash"]
+    assert crit["clean_share_delta_pp_vs_a"] is None
+    assert crit["median_spend_ratio_c_over_a"] is None
+    assert crit["pass"] is False
 
 
 def test_billed_equivalent_legs_and_incomplete_fallback():
