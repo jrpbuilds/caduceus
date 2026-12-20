@@ -9,7 +9,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::static_analysis::is_test_path;
 use crate::infra::error::{CaduceusError, CaduceusResult};
-use crate::repo::mirror::BareMirror;
+use crate::repo::mirror::{BareMirror, MAX_DIFF_NAMES_BYTES};
 use crate::review::{Category, ReviewResultV3, ReviewTarget, Severity};
 use crate::worktree::GitRunner;
 
@@ -406,6 +406,32 @@ pub async fn build_prep_timed(
     target: &ReviewTarget,
     inputs: PrepInputs<'_>,
 ) -> CaduceusResult<(PrepBundle, PrepTimings)> {
+    build_prep_inner(mirror, runner, target, inputs, MAX_DIFF_NAMES_BYTES).await
+}
+
+/// [`build_prep`] against an explicit diff-names byte cap:
+/// the seam that lets tests drive the truncated-listing
+/// degraded path (C7) without generating a >16 MiB listing.
+/// Production callers use [`build_prep`] (const cap).
+pub async fn build_prep_with_diff_names_cap(
+    mirror: &BareMirror,
+    runner: &GitRunner,
+    target: &ReviewTarget,
+    inputs: PrepInputs<'_>,
+    diff_names_cap_bytes: usize,
+) -> CaduceusResult<PrepBundle> {
+    let (bundle, _timings) =
+        build_prep_inner(mirror, runner, target, inputs, diff_names_cap_bytes).await?;
+    Ok(bundle)
+}
+
+async fn build_prep_inner(
+    mirror: &BareMirror,
+    runner: &GitRunner,
+    target: &ReviewTarget,
+    inputs: PrepInputs<'_>,
+    diff_names_cap_bytes: usize,
+) -> CaduceusResult<(PrepBundle, PrepTimings)> {
     let prep_start = std::time::Instant::now();
     let PrepInputs {
         pr_title,
@@ -416,7 +442,12 @@ pub async fn build_prep_timed(
     } = inputs;
     let listing_start = std::time::Instant::now();
     let (names, listing_truncated) = mirror
-        .diff_names_with_truncation(runner, &target.merge_base, &target.head_sha)
+        .diff_names_with_truncation_capped(
+            runner,
+            &target.merge_base,
+            &target.head_sha,
+            diff_names_cap_bytes,
+        )
         .await?;
     let prep_listing_ms = elapsed_ms(listing_start);
     let fetch_start = std::time::Instant::now();
