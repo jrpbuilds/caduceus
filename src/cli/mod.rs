@@ -508,17 +508,20 @@ fn run_config_check(json: bool, config: Option<std::path::PathBuf>) -> CaduceusR
                 .to_string(),
         );
     }
-    // Engine-specific advisory (Phase 1 wiring): with
-    // `auto_review.engine: in_process` the model is REQUIRED at
-    // engine entry (no silent default, B10) — say so explicitly
-    // instead of leaving the operator to discover a terminal
-    // first review. Advisory only; exit semantics unchanged.
-    let engine_in_process = section
-        .get("auto_review")
-        .and_then(|ar| ar.get("engine"))
-        .and_then(|e| e.as_str())
-        .map(|e| e.trim() == "in_process")
-        .unwrap_or(false);
+    // Engine-specific advisory (Phase 1 wiring; inverted at
+    // the §2.5 flip): with `auto_review.engine: in_process` —
+    // the default since the flip, so an absent engine key
+    // counts — the model is REQUIRED at engine entry (no
+    // silent default, B10) — say so explicitly instead of
+    // leaving the operator to discover a terminal first
+    // review. Advisory only; exit semantics unchanged.
+    let engine_in_process = match section.get("auto_review") {
+        Some(ar) => !matches!(
+            ar.get("engine").and_then(|e| e.as_str()).map(|e| e.trim()),
+            Some("oci")
+        ),
+        None => false,
+    };
     if engine_in_process && !model_configured {
         warnings.push(
             "auto_review.engine is in_process but CADUCEUS_LLM_MODEL is not set: in-process reviews will fail terminally until it is configured"
@@ -532,6 +535,17 @@ fn run_config_check(json: bool, config: Option<std::path::PathBuf>) -> CaduceusR
     // its value is never read beyond that nor printed.
     if let Some(advisory) = cleartext_http_advisory() {
         warnings.push(advisory);
+    }
+
+    // Egress naming (§2.5 flip): under the in-process engine
+    // the daemon sends review content to
+    // `CADUCEUS_LLM_BASE_URL` directly — name that destination
+    // whenever it is set (https here; http origins are named
+    // by the cleartext advisory above).
+    if engine_in_process {
+        if let Some(advisory) = base_url_egress_advisory() {
+            warnings.push(advisory);
+        }
     }
 
     // Verifier-model advisory (#779, R04 extension): resolved
@@ -609,6 +623,28 @@ fn cleartext_http_advisory() -> Option<String> {
                  (https required for public hosts)"
         ),
     })
+}
+
+/// Egress naming for `doctor --config-check` (§2.5 flip):
+/// fires when `CADUCEUS_LLM_BASE_URL` is set and parses with a
+/// non-http scheme (http origins are named by
+/// [`cleartext_http_advisory`]) so the in-process gateway
+/// destination is always explicit. Origin only
+/// (scheme+host+port); no key material is ever read.
+fn base_url_egress_advisory() -> Option<String> {
+    let raw = std::env::var("CADUCEUS_LLM_BASE_URL").ok()?;
+    if raw.trim().is_empty() {
+        return None;
+    }
+    let url = url::Url::parse(raw.trim()).ok()?;
+    if url.scheme() == "http" {
+        return None;
+    }
+    let shown = caduceus::llm::capabilities::display_origin(url.as_str());
+    Some(format!(
+        "CADUCEUS_LLM_BASE_URL is set ({shown}); in-process reviews send \
+         content to this gateway directly from the daemon"
+    ))
 }
 
 /// Verifier-model advisory for `doctor --config-check` (#779,

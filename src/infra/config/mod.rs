@@ -693,15 +693,17 @@ pub struct UsdLongContextRates {
 }
 
 /// Which review engine executes admitted reviews (Phase 1 §1.4
-/// wiring): `oci` (default) keeps the shipped sandbox worker
-/// path byte-for-byte; `in_process` runs the static engine
-/// inside the daemon tick. Absent key = `Oci`; unknown value =
-/// hard config error. Renamed to `review.engine` in Phase 6.
+/// wiring): `in_process` (default since the §2.5 flip) runs
+/// the static engine inside the daemon tick; `oci` keeps the
+/// shipped sandbox worker path byte-for-byte and stays
+/// permanently selectable as the rollback. Absent key =
+/// `InProcess`; unknown value = hard config error. Renamed to
+/// `review.engine` in Phase 6.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ReviewEngine {
-    #[default]
     Oci,
+    #[default]
     InProcess,
 }
 
@@ -1852,14 +1854,14 @@ impl Config {
                 }
             };
             let engine = match raw_ar.engine.as_deref() {
-                None | Some("oci") => ReviewEngine::Oci,
-                Some("in_process") => ReviewEngine::InProcess,
+                None | Some("in_process") => ReviewEngine::InProcess,
+                Some("oci") => ReviewEngine::Oci,
                 Some(other) => {
                     errors.push(format!(
                         "auto_review.engine: unknown value '{other}' \
                          (expected 'oci' or 'in_process')"
                     ));
-                    ReviewEngine::Oci
+                    ReviewEngine::InProcess
                 }
             };
             let merge_poll_interval_seconds = raw_ar

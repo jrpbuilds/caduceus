@@ -420,7 +420,7 @@ files carry no diff text and no added lines.
 | 1.5 | Tool loop + budgets (split: 1.5a loop mechanics, 1.5b evidence resolution + budget degradation). Rounds/calls/bytes/deadline constants above; `parallel_tool_calls: false`; tool calls accumulated by `id`; evidence citations resolve to daemon-served snippets only (model-typed quotes never published); exhaustion ⇒ one final tool-less "emit findings now" call over gathered evidence, then degraded template result — never a hang or hard abort of the review | `src/review/engine/loop.rs` | M+M | Scripted fake drives multi-round tool use; budget-exhaustion tests complete degraded |
 | 1.6 | Dedupe: fingerprint reuses Phase 0.3 `finding_fingerprint`; within-run clustering (same category, same path, line overlap ±5 or same fingerprint), representative = highest confidence (static-lane evidence preferred on ties), evidence union capped at 4 (non-exempt representatives only — exempt rows keep only their own evidence and take no member remediation/repro fallback, per D7-7(ii)); deterministic sort (severity, path, line, category, title, id) | `src/review/engine/dedupe.rs` | M | Duplicate-defect cases collapse to one finding; sort is byte-stable |
 | 1.7 | Sticky v2 renderer beside the retained v1 renderer: verdict header (marker/banner/SHA/stale rules unchanged), summary table (severity/location/issue/category/confidence), collapsible `<details>` per finding with daemon evidence, engine/model/token footer when meta present. Invariants preserved: byte-identical re-render, 65,536 B cap with whole-unit tail-drop, marker/injection neutralisation in model text, voice gate before HTTP in the shared publish path | `src/review/sticky_comment.rs` | M | Goldens pin table+details shape; v1 renderer behaviour unchanged |
-| flag | `auto_review.engine: oci\|in_process` (default `oci`, unknown = hard config error mirroring `publication_mode`); the OCI-requirement check branches on it (`in_process` needs no sandbox for the review path); `per_review` dispatch branches at the claim seam only; missing model at engine entry fails the claim loudly, never `Config::load`/doctor | `src/infra/config/mod.rs`; `per_review.rs`; doctor warning | S | Config matrix tests; default path byte-identical |
+| flag | `auto_review.engine: oci\|in_process` (default `in_process` since the §2.5 flip, unknown = hard config error mirroring `publication_mode`; explicit `oci` stays permanently selectable as rollback); the OCI-requirement check branches on it (`in_process` needs no sandbox for the review path); `per_review` dispatch branches at the claim seam only; missing model at engine entry fails the claim loudly, never `Config::load`/doctor | `src/infra/config/mod.rs`; `per_review.rs`; doctor warning | S | Config matrix tests; default path byte-identical pre-flip |
 
 Static lane v1 catalogue (core only, added lines only, prep-skip
 files excluded, comment-line guard): `core/merge-conflict-marker`
@@ -515,7 +515,8 @@ only gated findings, and becomes the default review engine — with
 quality measurable on a pinned local corpus before the final band
 numbers are signed. Sequencing: decouple → narrow → delete-last,
 trunk-based into `main` (R01); legacy OCI review path stays behind
-`auto_review.engine` (default `oci`, R14) until §2.5 (legacy =
+`auto_review.engine` (default `in_process` since the §2.5 flip,
+R14; explicit `oci` remains the permanent rollback) (legacy =
 harness executor; binary OCI worker succeeds it — Target
 architecture).
 
