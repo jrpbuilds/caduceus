@@ -139,6 +139,10 @@ name = "legweight_test"
 path = "tests/review/legweight_test.rs"
 
 [[test]]
+name = "stage_legs_test"
+path = "tests/review/stage_legs_test.rs"
+
+[[test]]
 name = "engine_prep_test"
 path = "tests/review/engine_prep_test.rs"
 
