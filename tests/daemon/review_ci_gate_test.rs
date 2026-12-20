@@ -44,6 +44,7 @@ fn ar_gated(enabled: bool) -> AutoReviewConfig {
         limits: caduceus::config::ExpertLimits::default(),
         usd_ceiling_micro: None,
         usd_rates: Default::default(),
+        usd_rate_sources: Default::default(),
     }
 }
 
@@ -383,6 +384,7 @@ async fn require_ci_pass_false_skips_commits_api() {
         limits: caduceus::config::ExpertLimits::default(),
         usd_ceiling_micro: None,
         usd_rates: Default::default(),
+        usd_rate_sources: Default::default(),
     });
     // Even with a prior rejection, flag-off must admit without CI GETs.
     let repo = RepositoryId {
@@ -456,6 +458,7 @@ async fn allowed_fork_failed_ci_skips_before_quarantine() {
         limits: caduceus::config::ExpertLimits::default(),
         usd_ceiling_micro: None,
         usd_rates: Default::default(),
+        usd_rate_sources: Default::default(),
     });
     h.mount_pulls(vec![fork_pr_row(7, &h.tip_sha, &h.base_sha)])
         .await;

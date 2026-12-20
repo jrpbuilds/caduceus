@@ -632,6 +632,25 @@ pub struct AutoReviewConfig {
     /// an entry (load error otherwise).
     #[serde(default)]
     pub usd_rates: std::collections::BTreeMap<String, UsdRates>,
+    /// Provenance of each entry in `usd_rates`: config override,
+    /// fresh gateway fetch, or stale gateway cache (stale still
+    /// binds). Recorded at load so doctor can render the
+    /// pricing-source row; absent key = unresolved. Models
+    /// resolved only through the worker wire transpose
+    /// (`apply_usd_posture` callers) carry no entry here —
+    /// doctor reports the host load-time resolution.
+    #[serde(default)]
+    pub usd_rate_sources: std::collections::BTreeMap<String, UsdRateSource>,
+}
+
+/// Where a model's USD rate card resolved from at config load,
+/// in precedence order: hand-written `usd_rates` override,
+/// fresh gateway fetch (cache age ≤ 24h), stale gateway cache.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum UsdRateSource {
+    Override,
+    Fetched { fetched_at_unix: i64 },
+    Stale { fetched_at_unix: i64 },
 }
 
 /// Standard-rate card for one configured model id (CAD-119,
@@ -1765,7 +1784,7 @@ impl Config {
         // Resolution order: block first, then the OCI-required check, so
         // a TrustedHost+enabled config fails with BOTH required changes
         // named before any other surface reads it.
-        let auto_review = raw.auto_review.map(|raw_ar| {
+        let mut auto_review = raw.auto_review.map(|raw_ar| {
             let rerun_command = raw_ar
                 .rerun_command
                 .unwrap_or_else(|| DEFAULT_RERUN_COMMAND.to_string());
@@ -1934,8 +1953,40 @@ impl Config {
                 limits,
                 usd_ceiling_micro,
                 usd_rates,
+                usd_rate_sources: std::collections::BTreeMap::new(),
             }
         });
+        // Gateway pricing merge (automatic rates sourcing):
+        // cache cards fill models the config override map does
+        // not price. Precedence per model: override > fresh
+        // fetch > stale cache > unresolved (stale still binds).
+        // The startup-fetch leg below touches the network only
+        // when resolution would otherwise fail closed; the
+        // daemon also refreshes the cache file at loop start
+        // and lazily per tick.
+        if let Some(ar) = auto_review.as_mut() {
+            let mut sources: std::collections::BTreeMap<String, UsdRateSource> = ar
+                .usd_rates
+                .keys()
+                .map(|model| (model.clone(), UsdRateSource::Override))
+                .collect();
+            if let Some(cache) = crate::llm::pricing::load_pricing_cache(&state_dir) {
+                let fresh = cache.is_fresh(chrono::Utc::now().timestamp());
+                let fetched_at_unix = cache.fetched_at_unix;
+                let source = if fresh {
+                    UsdRateSource::Fetched { fetched_at_unix }
+                } else {
+                    UsdRateSource::Stale { fetched_at_unix }
+                };
+                for (model, card) in cache.models {
+                    ar.usd_rates.entry(model.clone()).or_insert_with(|| {
+                        sources.insert(model, source);
+                        card
+                    });
+                }
+            }
+            ar.usd_rate_sources = sources;
+        }
         if let Some(ar) = &auto_review {
             if ar.enabled
                 && ar.engine == ReviewEngine::Oci
@@ -2026,6 +2077,70 @@ impl Config {
             }
         }
 
+        // USD pricing startup fetch (automatic rates sourcing):
+        // a stage model that still does not resolve (no
+        // override, no cache card) would fail closed in the
+        // coverage validation below before any tick refresh
+        // could run — a model swap with no hand-written rates
+        // would dead-end the daemon at startup. Fetch the
+        // catalog once here (sync, on a scoped thread — load
+        // runs pre-runtime on daemon paths) and merge before
+        // validation. Only on this would-fail leg: a resolving
+        // load never touches the network.
+        if let Some(ar) = auto_review.as_mut() {
+            if ar.usd_ceiling_micro.is_some()
+                && usd_stage_models(&llm)
+                    .iter()
+                    .any(|(_, model)| model.is_some_and(|m| !ar.usd_rates.contains_key(m)))
+                && !crate::llm::pricing::refresh_throttled()
+            {
+                if let Some(base_url) = llm
+                    .base_url
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|v| !v.is_empty())
+                {
+                    let now_unix = chrono::Utc::now().timestamp();
+                    match crate::llm::pricing::fetch_pricing_cards_sync(
+                        base_url,
+                        llm.api_key.as_deref(),
+                    ) {
+                        Ok(models) if !models.is_empty() => {
+                            let cache = crate::llm::pricing::CachedPricing {
+                                fetched_at_unix: now_unix,
+                                models,
+                            };
+                            if let Err(err) =
+                                crate::llm::pricing::store_pricing_cache(&state_dir, &cache)
+                            {
+                                tracing::warn!(
+                                    event = "usd_pricing_cache_store_failed",
+                                    error = %err,
+                                    "fetched pricing cards could not be persisted; resolving from them for this load only"
+                                );
+                            }
+                            crate::llm::pricing::apply_pricing_cache(ar, &cache);
+                        }
+                        Ok(_) => {
+                            tracing::warn!(
+                                event = "usd_pricing_fetch_empty",
+                                "gateway catalog priced no models; keeping previous pricing cache"
+                            );
+                            crate::llm::pricing::note_failed_attempt();
+                        }
+                        Err(err) => {
+                            tracing::warn!(
+                                event = "usd_pricing_fetch_failed",
+                                error = %err,
+                                "gateway pricing fetch failed; stale pricing cache (if any) still binds"
+                            );
+                            crate::llm::pricing::note_failed_attempt();
+                        }
+                    }
+                }
+            }
+        }
+
         // USD stage-model coverage (CAD-119): while a ceiling is
         // set, every configured stage model needs a standard-rate
         // entry — silent free-riding on unknown rates is the
@@ -2036,14 +2151,10 @@ impl Config {
             // both stage models (the required-rates error in
             // `resolve_usd_rates` names the map itself).
             if ar.usd_ceiling_micro.is_some() {
-                let stage_models = [
-                    ("llm.model (finder)", llm.model.as_deref()),
-                    (
-                        "llm.verifier_model (verifier, resolved)",
-                        llm.verifier_model.as_deref().or(llm.model.as_deref()),
-                    ),
-                ];
-                for (label, model) in stage_models {
+                // `ar.usd_rates` here is the MERGED map (config
+                // overrides over gateway cache cards): presence
+                // means the model resolves from some source.
+                for (label, model) in usd_stage_models(&llm) {
                     match model {
                         None => errors.push(format!(
                             "auto_review.usd_ceiling requires {label} to be set \
@@ -2052,7 +2163,9 @@ impl Config {
                         Some(model) if !ar.usd_rates.contains_key(model) => {
                             errors.push(format!(
                                 "auto_review.usd_rates has no entry for {label} \
-                                 '{model}' (required while usd_ceiling is set)"
+                                 '{model}': no USD rate resolves from the config \
+                                 override or the gateway pricing cache \
+                                 (required while usd_ceiling is set)"
                             ));
                         }
                         _ => {}
@@ -2063,6 +2176,32 @@ impl Config {
 
         if !errors.is_empty() {
             return Err(CaduceusError::Config(errors.join("; ")));
+        }
+
+        // Fail-open loud warn: with no ceiling the governor is
+        // off, but an unpriced stage model must say so at load
+        // (the footer will omit USD) rather than failing silent
+        // at first render. Ceiling-set + unresolved refused
+        // above, naming the model.
+        if let Some(ar) = &auto_review {
+            if ar.usd_ceiling_micro.is_none() {
+                let unresolved: Vec<String> = usd_stage_models(&llm)
+                    .into_iter()
+                    .filter_map(|(label, model)| {
+                        let model = model?;
+                        (!ar.usd_rates.contains_key(model)).then(|| format!("{label} '{model}'"))
+                    })
+                    .collect();
+                if !unresolved.is_empty() {
+                    tracing::warn!(
+                        event = "usd_rates_unresolved",
+                        models = %unresolved.join(", "),
+                        "stage models have no resolvable USD rate (auto_review.usd_rates \
+                         override or gateway pricing cache); usd_ceiling is unset so the \
+                         USD governor stays off and footers omit USD"
+                    );
+                }
+            }
         }
 
         Ok(Config {
@@ -2169,6 +2308,12 @@ impl Config {
     /// (The PR discovery step consumes this.)
     pub fn auto_review(&self) -> Option<&AutoReviewConfig> {
         self.auto_review.as_ref()
+    }
+
+    /// Mutable auto-review view (the pricing refresh applies
+    /// freshly fetched rate cards through it).
+    pub fn auto_review_mut(&mut self) -> Option<&mut AutoReviewConfig> {
+        self.auto_review.as_mut()
     }
 
     /// Deterministic root-anchored defaults for tests. Avoids any
@@ -2673,10 +2818,25 @@ impl Config {
             limits: ExpertLimits::default(),
             usd_ceiling_micro: None,
             usd_rates: std::collections::BTreeMap::new(),
+            usd_rate_sources: std::collections::BTreeMap::new(),
         });
         ar.usd_ceiling_micro = ceiling;
         ar.usd_rates = rates;
     }
+}
+
+/// The USD stage models whose rates the ceiling governs:
+/// finder (`llm.model`) and verifier (resolved, falling back
+/// to the finder model — R04). Shared by load validation and
+/// the doctor pricing-source row so both name the same set.
+pub fn usd_stage_models(llm: &LlmConfig) -> [(&'static str, Option<&str>); 2] {
+    [
+        ("llm.model (finder)", llm.model.as_deref()),
+        (
+            "llm.verifier_model (verifier, resolved)",
+            llm.verifier_model.as_deref().or(llm.model.as_deref()),
+        ),
+    ]
 }
 
 /// Parse one decimal $/Mtok rate string exactly into integer
@@ -2758,17 +2918,14 @@ fn resolve_usd_rates(
 ) -> std::collections::BTreeMap<String, UsdRates> {
     let mut resolved = std::collections::BTreeMap::new();
     let Some(raw_map) = raw else {
-        if ceiling_set {
-            errors.push("auto_review.usd_rates is required while usd_ceiling is set".to_string());
-        }
+        // No override map at all: resolution falls through to
+        // the gateway pricing cache merged after this resolver.
+        // The stage-coverage check on the merged map is the
+        // single fail-closed gate (it names the model).
         return resolved;
     };
-    if ceiling_set && raw_map.is_empty() {
-        // An explicit empty map (`usd_rates: {}`) is absent for
-        // load-contract purposes: no model can be priced, so the
-        // ceiling would silently never bind.
-        errors.push("auto_review.usd_rates is required while usd_ceiling is set".to_string());
-    }
+    // An explicit empty map (`usd_rates: {}`) is likewise absent
+    // for resolution purposes and falls through to the cache.
     for (model, entry) in raw_map {
         let base = format!("auto_review.usd_rates.{model}");
         let input_nano =

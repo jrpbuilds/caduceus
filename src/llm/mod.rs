@@ -6,6 +6,7 @@
 
 pub mod capabilities;
 pub mod client;
+pub mod pricing;
 pub mod probe;
 pub mod types;
 

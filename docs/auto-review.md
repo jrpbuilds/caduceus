@@ -473,8 +473,8 @@ failure, not a silent ignore.
 | `auto_review.budget_preset` | enum | `recommended` | `BudgetPreset` | Per-review budget posture: `recommended` (default) is behaviour-identical to the pre-preset config; `frugal` scales the finder loop's bucket walls geometry-preserving (rounds `max(0.6×bucket, 30)`, tokens/calls by the same effective ratio, tool bytes unchanged) and defaults `token_ceiling` to `3000000`; `expert` keeps the recommended walls and honours `auto_review.limits`. Any other value is a hard config error at load |
 | `auto_review.limits` | block | absent (no overrides) | `ExpertLimits` | Expert per-field loop-budget overrides (`rounds`/`calls`/`tool_bytes`: `usize`, `tokens`: `u64`); each present field replaces that bucket wall, absent fields keep the recommended wall. Present without `budget_preset: expert` is rejected at load; every value must be `> 0` |
 | `auto_review.token_ceiling` | `u64` | `6000000` (`3000000` under `budget_preset: frugal`) | `DEFAULT_TOKEN_CEILING` / `DEFAULT_TOKEN_CEILING_FRUGAL` | Per-review token ceiling, enforced at stage launch points; an explicit value always wins over the preset default. We recommend leaving this at the default for the best experience: the default is set high so reviews complete properly on projects of any size, and the ceiling only binds on a review whose lanes fail to converge. Enforcement: each finder lane's token wall is capped at this value, and once cumulative spend reaches it the verifier and synth stages are skipped rather than started; the published review then reports the ceiling and its partial coverage. A review never hard-fails mid-run because of this limit. Note the finder lanes run concurrently, so finder-stage spend can overshoot the ceiling before the cumulative check fires — lower it to bound worst-case per-review cost (at the extreme, e.g. `100000`, most reviews publish partial coverage); raise it if your reviews legitimately need more room (the per-review wall-clock limit still applies). Must be `> 0`; `0` is rejected at load |
-| `auto_review.usd_ceiling` | decimal dollars | absent (no USD ceiling) | `:329` (`RawAutoReviewConfig`) | Per-review USD ceiling in dollars (e.g. `2.50`); converted to integer micro-USD at load. Must be finite and `> 0`. Setting it requires `auto_review.usd_rates` with entries covering both the finder and verifier models (see "USD ceiling and standard rates") |
-| `auto_review.usd_rates` | map of rate blocks | absent | `:336, :346` (`UsdRates`) | Standard undiscounted per-model rates in nano-USD per million tokens, keyed by the resolved model name (or LiteLLM proxy alias). Required while `usd_ceiling` is set; `input`/`output` always required, `cache_read` required while the ceiling is set, `cache_write` defaults to the `input` rate and `reasoning` to the `output` rate when absent; optional `long_context` tier. Rates are parsed from plain non-negative decimal $/Mtok strings (≤9 fractional digits); zero is legal and declares a free model. See "USD ceiling and standard rates" |
+| `auto_review.usd_ceiling` | decimal dollars | absent (no USD ceiling) | `:329` (`RawAutoReviewConfig`) | Per-review USD ceiling in dollars (e.g. `2.50`); converted to integer micro-USD at load. Must be finite and `> 0`. Setting it requires a resolvable rate for both the finder and verifier models — a config `usd_rates` entry or a gateway-fetched card (see "USD ceiling and standard rates" / "Automatic rates sourcing") |
+| `auto_review.usd_rates` | map of rate blocks | absent | `:336, :346` (`UsdRates`) | Standard undiscounted per-model rates in nano-USD per million tokens, keyed by the resolved model name (or LiteLLM proxy alias). Required for every leg declared here while `usd_ceiling` is set (undeclared models may resolve from the gateway pricing cache instead); `input`/`output` always required, `cache_read` required while the ceiling is set, `cache_write` defaults to the `input` rate and `reasoning` to the `output` rate when absent; optional `long_context` tier. Rates are parsed from plain non-negative decimal $/Mtok strings (≤9 fractional digits); zero is legal and declares a free model. See "USD ceiling and standard rates" |
 | `max_reviews_per_tick` | `u32` | `worker_parallelism × 4` | `:378` | Top-level; `0` = unbounded |
 | `worker_parallelism` | `u32` | `1` | `:415` | Top-level global pool permits (all repos, issues + reviews) |
 | `per_repo_parallelism` | `u32` | `1` | `:433` | Top-level per-repo cap **per tick process** (overlapping ticks multiply it host-wide); effective same-repo concurrency per process = `min(global permits available, per_repo_parallelism)`; must be `> 0` |
@@ -520,10 +520,53 @@ defaults to the `input` rate and `reasoning` to the `output` rate. An optional
 long-context leg defaults to the base card's rate for that leg) prices
 requests whose billable input
 reaches the threshold at the long-context tier. A rate of `"0"` is legal and
-declares a free model. Setting `usd_ceiling` without `usd_rates`, without a
-`cache_read` rate, or without entries for both the finder model
-(`llm.model`) and the verifier model (`llm.verifier_model`, falling back to
-the finder model) is a load error.
+declares a free model. Setting `usd_ceiling` without a resolvable rate for
+both the finder model (`llm.model`) and the verifier model
+(`llm.verifier_model`, falling back to the finder model) — from
+`usd_rates` below or the gateway pricing cache — is a load error naming
+the unpriced model.
+
+#### Automatic rates sourcing (gateway fetch)
+
+When a USD ceiling is set, the daemon also sources standard rates from
+the gateway itself: at loop start it GETs the OpenAI-compatible
+models catalog (`{base}/v1/models`, or `{base}/models` when the base
+already ends in `/v1`) when the cache is missing or older than 24h
+(lazily, on the first tick that finds it stale; throttled after
+failures), with the same Bearer key as chat completions, and
+persists the returned per-model nano-USD cards to
+`<state_dir>/pricing-cache.json` (0600). If a stage model still
+does not resolve at load (no override, no cache card), load
+makes one startup fetch attempt before refusing, so a model
+swap needs no hand-written rates; per-tick refreshes are also
+applied to the running daemon's in-memory rates, not just
+persisted for the next restart. Resolution per model, at
+config load:
+
+1. your `usd_rates` entry (always wins, untouched);
+2. a fresh gateway fetch (cache age ≤ 24h);
+3. a stale gateway cache (still binds — yesterday's list price beats
+   no price);
+4. unresolved.
+
+Gateway prices are the lead-route **list** prices: plan discounts bill
+less than judged, which is conservative for ceiling enforcement.
+Caduceus uses published list prices as-is; subscription billing
+differences are not modelled. A `null` or missing required
+pricing leg (`input`, `cached_input`, `output`) means *unknown* —
+that entry is skipped, never treated as free; the only free is an
+explicit gateway `0` (the `:free` promo spelling). `cache_write`
+is the one exception: `null`/missing retains the entry with the
+leg unset, priced as `input`. The catalog carries no
+reasoning/long-context legs; the defaults above absorb that
+(`reasoning` := `output`, `cache_write` := `input`), and a config
+override entry replaces the whole card when you need to pin a
+`long_context` tier. With `usd_ceiling` set and a stage model
+unresolvable from every source, load refuses naming the model; with
+the ceiling unset the daemon loads with a loud warning and the footer
+simply omits USD. `caduceus doctor` shows the per-model outcome
+(`override` / `fetched (<age> ago)` / `stale (<age> ago)` /
+`unresolved` / `not configured`) in its USD pricing rows.
 
 Time-varying pricing (peak/off-peak multipliers): declare the single
 **standard (base/off-peak) list rate** per model. Judging always uses that

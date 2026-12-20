@@ -99,6 +99,7 @@ async fn fork_review_lifecycle_end_to_end() {
         limits: caduceus::infra::config::ExpertLimits::default(),
         usd_ceiling_micro: None,
         usd_rates: Default::default(),
+        usd_rate_sources: Default::default(),
     });
 
     let fork_url = h.fork_url();

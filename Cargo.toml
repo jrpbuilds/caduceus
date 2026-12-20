@@ -339,6 +339,10 @@ name = "disk_test"
 path = "tests/infra/disk_test.rs"
 
 [[test]]
+name = "pricing_test"
+path = "tests/infra/pricing_test.rs"
+
+[[test]]
 name = "oci_lifecycle_stub_test"
 path = "tests/executor/oci_lifecycle_stub_test.rs"
 

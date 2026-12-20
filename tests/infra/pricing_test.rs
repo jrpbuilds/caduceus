@@ -1,0 +1,780 @@
+//! Automatic USD rates sourcing pins (option (a)): gateway
+//! catalog fetch/parse semantics (full / null / zero / malformed
+//! entries), the 24h cache (round-trip, TTL boundary, corruption
+//! tolerance), load-time resolution precedence (override >
+//! fresh fetch > stale cache > unresolved), the fail-closed /
+//! fail-open validation contract, lazy tick refresh against a
+//! wiremock gateway, and the doctor pricing-source rows.
+
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::time::Duration;
+
+use caduceus::config::{Config, RawEnv};
+use caduceus::infra::config::{review_usd_rates, UsdRateSource, UsdRates};
+use caduceus::llm::pricing::{
+    fetch_pricing_cards, load_pricing_cache, maybe_refresh_pricing_cache, models_url,
+    parse_pricing_cards, pricing_cache_path, reset_refresh_throttle_for_tests, store_pricing_cache,
+    CachedPricing, PRICING_CACHE_TTL_SECS,
+};
+use wiremock::matchers::{header, method, path};
+use wiremock::{Mock, MockServer, ResponseTemplate};
+
+fn card(input_nano: u64, cache_read_nano: u64, output_nano: u64) -> UsdRates {
+    UsdRates {
+        input_nano,
+        cache_read_nano,
+        cache_write_nano: None,
+        output_nano,
+        reasoning_nano: None,
+        long_context: None,
+    }
+}
+
+fn entry(id: &str, input: &str, cached: &str, output: &str) -> serde_json::Value {
+    serde_json::json!({
+        "id": id,
+        "pricing": {
+            "input_nano_usd_per_million_tokens": serde_json::from_str::<serde_json::Value>(input).unwrap(),
+            "cached_input_nano_usd_per_million_tokens": serde_json::from_str::<serde_json::Value>(cached).unwrap(),
+            "output_nano_usd_per_million_tokens": serde_json::from_str::<serde_json::Value>(output).unwrap(),
+            "cache_write_nano_usd_per_million_tokens": null,
+        }
+    })
+}
+
+// ---------- parse semantics ----------
+
+#[test]
+fn parse_full_null_zero_and_malformed_entries() {
+    let payload = serde_json::json!({
+        "data": [
+            entry("full-model", "300000000", "6000000", "1200000000"),
+            entry("free-model", "0", "0", "0"),
+            entry("null-input", "null", "6000000", "1200000000"),
+            entry("null-output", "300000000", "6000000", "null"),
+            entry("null-cache-read", "300000000", "null", "1200000000"),
+            {"id": "no-pricing"},
+            {"id": 42, "pricing": {"input_nano_usd_per_million_tokens": 1}},
+            {"pricing": {"input_nano_usd_per_million_tokens": 1,
+                          "cached_input_nano_usd_per_million_tokens": 1,
+                          "output_nano_usd_per_million_tokens": 1}},
+            entry("float-leg", "1.5", "1", "1"),
+        ]
+    });
+    let cards = parse_pricing_cards(&payload);
+    assert_eq!(
+        cards.get("full-model"),
+        Some(&card(300_000_000, 6_000_000, 1_200_000_000))
+    );
+    // Explicit zero is priced-free — the only free.
+    assert_eq!(cards.get("free-model"), Some(&card(0, 0, 0)));
+    // Unknown (null/missing/malformed) legs skip the whole entry.
+    for absent in [
+        "null-input",
+        "null-output",
+        "null-cache-read",
+        "no-pricing",
+        "float-leg",
+    ] {
+        assert!(!cards.contains_key(absent), "{absent} must be skipped");
+    }
+    assert_eq!(cards.len(), 2, "only full + free survive: {cards:?}");
+}
+
+#[test]
+fn parse_cache_write_leg_and_missing_data_array() {
+    let payload = serde_json::json!({
+        "data": [{
+            "id": "m",
+            "pricing": {
+                "input_nano_usd_per_million_tokens": 10,
+                "cached_input_nano_usd_per_million_tokens": 1,
+                "output_nano_usd_per_million_tokens": 20,
+                "cache_write_nano_usd_per_million_tokens": 12,
+            }
+        }]
+    });
+    let cards = parse_pricing_cards(&payload);
+    assert_eq!(cards["m"].cache_write_nano, Some(12));
+    assert!(parse_pricing_cards(&serde_json::json!({"nope": []})).is_empty());
+    assert!(parse_pricing_cards(&serde_json::json!([])).is_empty());
+}
+
+#[test]
+fn models_url_derivation_both_base_shapes() {
+    assert_eq!(
+        models_url("https://gateway.example/v1"),
+        "https://gateway.example/v1/models"
+    );
+    assert_eq!(
+        models_url("https://gateway.example/v1/"),
+        "https://gateway.example/v1/models"
+    );
+    assert_eq!(
+        models_url("https://gateway.example"),
+        "https://gateway.example/v1/models"
+    );
+}
+
+// ---------- fetch against wiremock ----------
+
+#[tokio::test]
+async fn fetch_cards_with_bearer_and_derived_path() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/v1/models"))
+        .and(header("authorization", "Bearer test-key"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "data": [
+                entry("finder-model", "300000000", "6000000", "1200000000"),
+                entry("broken", "null", "1", "1"),
+            ]
+        })))
+        .mount(&server)
+        .await;
+    // Bare-host base derives /v1/models; /v1-suffixed base derives
+    // the same wire path — both pins ride the one mount.
+    for base in [server.uri(), format!("{}/v1", server.uri())] {
+        let cards = fetch_pricing_cards(&base, Some("test-key"), Duration::from_secs(5))
+            .await
+            .expect("fetch");
+        assert_eq!(
+            cards.get("finder-model"),
+            Some(&card(300_000_000, 6_000_000, 1_200_000_000)),
+            "base {base}"
+        );
+        assert!(!cards.contains_key("broken"));
+    }
+}
+
+#[tokio::test]
+async fn fetch_errors_on_5xx_and_timeout() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/v1/models"))
+        .respond_with(ResponseTemplate::new(503))
+        .mount(&server)
+        .await;
+    let err = fetch_pricing_cards(&server.uri(), None, Duration::from_secs(5))
+        .await
+        .expect_err("5xx must error");
+    assert!(err.to_string().contains("503"), "got: {err}");
+
+    let slow = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/v1/models"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_delay(Duration::from_secs(3))
+                .set_body_json(serde_json::json!({"data": []})),
+        )
+        .mount(&slow)
+        .await;
+    let err = fetch_pricing_cards(&slow.uri(), None, Duration::from_millis(200))
+        .await
+        .expect_err("timeout must error");
+    assert!(err.to_string().contains("pricing fetch"), "got: {err}");
+}
+
+// ---------- cache file ----------
+
+#[test]
+fn cache_round_trip_and_ttl_boundary() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let now = chrono::Utc::now().timestamp();
+    let cache = CachedPricing {
+        fetched_at_unix: now - PRICING_CACHE_TTL_SECS + 60,
+        models: BTreeMap::from([("m".to_string(), card(1, 2, 3))]),
+    };
+    store_pricing_cache(dir.path(), &cache).expect("store");
+    assert_eq!(load_pricing_cache(dir.path()), Some(cache.clone()));
+    assert!(cache.is_fresh(now), "inside TTL reads fresh");
+    let stale = CachedPricing {
+        fetched_at_unix: now - PRICING_CACHE_TTL_SECS - 60,
+        ..cache
+    };
+    assert!(!stale.is_fresh(now), "past TTL reads stale");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(pricing_cache_path(dir.path()))
+            .expect("meta")
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600, "cache file must be 0600");
+    }
+}
+
+#[test]
+fn corrupt_cache_reads_as_absent() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    std::fs::write(pricing_cache_path(dir.path()), "{not json").expect("write corrupt");
+    assert_eq!(load_pricing_cache(dir.path()), None);
+    assert_eq!(
+        load_pricing_cache(Path::new("/nonexistent-pricing-dir")),
+        None
+    );
+}
+
+// ---------- load-time resolution ----------
+
+fn load_with_cache(
+    auto_review_yaml: &str,
+    finder: Option<&str>,
+    verifier: Option<&str>,
+    cache: Option<&CachedPricing>,
+) -> Result<Config, caduceus::infra::error::CaduceusError> {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let state_dir = dir.path().join("state");
+    std::fs::create_dir_all(&state_dir).expect("state dir");
+    if let Some(cache) = cache {
+        store_pricing_cache(&state_dir, cache).expect("seed cache");
+    }
+    // Leak the tempdir: Config owns paths into it and the load
+    // reads the cache synchronously; tests are short-lived.
+    let dir = Box::leak(Box::new(dir));
+    let path = dir.path().join("config.yaml");
+    let body = format!(
+        "worker_command: [\"python3\", \"/tmp/bridge.py\"]\n\
+         state_dir: \"{}\"\n\
+         reduced_containment_acknowledged: true\n\
+         auto_review:\n{}",
+        state_dir.display(),
+        auto_review_yaml
+    );
+    std::fs::write(&path, body).expect("write config");
+    let env = RawEnv {
+        caduceus_llm_model: finder.map(str::to_string),
+        caduceus_llm_model_verifier: verifier.map(str::to_string),
+        ..Default::default()
+    };
+    Config::load_from_captured(&path, &env)
+}
+
+fn fresh_cache(models: BTreeMap<String, UsdRates>) -> CachedPricing {
+    CachedPricing {
+        fetched_at_unix: chrono::Utc::now().timestamp(),
+        models,
+    }
+}
+
+#[test]
+fn override_beats_fetched_and_fetched_fills_gap() {
+    let cache = fresh_cache(BTreeMap::from([
+        // Override must win for the finder (config $0.30 = 300_000_000 nano).
+        ("finder-model".to_string(), card(999, 1, 1)),
+        ("verifier-model".to_string(), card(111, 2, 222)),
+    ]));
+    let cfg = load_with_cache(
+        "  usd_ceiling: 1.50\n  usd_rates:\n    \
+         finder-model: { input: \"0.30\", cache_read: \"0.006\", output: \"1.20\" }\n",
+        Some("finder-model"),
+        Some("verifier-model"),
+        Some(&cache),
+    )
+    .expect("ceiling resolves from mixed sources");
+    let rates = review_usd_rates(&cfg).expect("rates");
+    assert_eq!(
+        rates["finder-model"].input_nano, 300_000_000,
+        "override wins"
+    );
+    assert_eq!(
+        rates["verifier-model"],
+        card(111, 2, 222),
+        "fetch fills gap"
+    );
+    let ar = cfg.auto_review().expect("block");
+    assert_eq!(
+        ar.usd_rate_sources.get("finder-model"),
+        Some(&UsdRateSource::Override)
+    );
+    assert_eq!(
+        ar.usd_rate_sources.get("verifier-model"),
+        Some(&UsdRateSource::Fetched {
+            fetched_at_unix: cache.fetched_at_unix
+        })
+    );
+}
+
+#[test]
+fn stale_cache_still_resolves_with_ceiling() {
+    let stale_at = chrono::Utc::now().timestamp() - 10 * 86_400;
+    let cache = CachedPricing {
+        fetched_at_unix: stale_at,
+        models: BTreeMap::from([
+            ("finder-model".to_string(), card(1, 2, 3)),
+            ("verifier-model".to_string(), card(4, 5, 6)),
+        ]),
+    };
+    let cfg = load_with_cache(
+        "  usd_ceiling: 1.50\n",
+        Some("finder-model"),
+        Some("verifier-model"),
+        Some(&cache),
+    )
+    .expect("stale cache binds under a ceiling");
+    let ar = cfg.auto_review().expect("block");
+    assert_eq!(
+        ar.usd_rate_sources.get("finder-model"),
+        Some(&UsdRateSource::Stale {
+            fetched_at_unix: stale_at
+        })
+    );
+}
+
+#[test]
+fn ceiling_unresolvable_refuses_naming_the_model() {
+    let err = load_with_cache(
+        "  usd_ceiling: 1.50\n",
+        Some("unpriced-finder"),
+        Some("unpriced-verifier"),
+        None,
+    )
+    .expect_err("ceiling with no resolvable rate must refuse at load");
+    let msg = format!("{err}");
+    assert!(
+        msg.contains("no entry for llm.model (finder) 'unpriced-finder'"),
+        "refusal names the model, got: {msg}"
+    );
+    assert!(
+        msg.contains("gateway pricing cache"),
+        "names the sources, got: {msg}"
+    );
+}
+
+#[test]
+fn ceiling_unset_unresolvable_fails_open() {
+    // enabled: false — enabled+OCI defaults would trip the
+    // unrelated TrustedHost containment validation; the
+    // fail-open assertions below are about ceiling-gated
+    // rate coverage, not the enabled flag.
+    let cfg = load_with_cache("  enabled: false\n", Some("unpriced-finder"), None, None)
+        .expect("ceiling unset fails open");
+    let ar = cfg.auto_review().expect("block");
+    assert!(!ar.usd_rates.contains_key("unpriced-finder"));
+    assert!(!ar.usd_rate_sources.contains_key("unpriced-finder"));
+}
+
+// ---------- doctor rows ----------
+
+#[test]
+fn doctor_pricing_rows_render_sources() {
+    let cache = fresh_cache(BTreeMap::from([(
+        "verifier-model".to_string(),
+        card(111, 2, 222),
+    )]));
+    let cfg = load_with_cache(
+        "  usd_ceiling: 1.50\n  usd_rates:\n    \
+         finder-model: { input: \"0.30\", cache_read: \"0.006\", output: \"1.20\" }\n",
+        Some("finder-model"),
+        Some("verifier-model"),
+        Some(&cache),
+    )
+    .expect("loads");
+    let report = caduceus::readiness::usd_pricing_report(&cfg).expect("row present");
+    assert_eq!(report.models.len(), 2);
+    assert_eq!(report.models[0].source, "override");
+    assert_eq!(report.models[0].model.as_deref(), Some("finder-model"));
+    assert!(
+        report.models[1].source.starts_with("fetched ("),
+        "verifier row: {}",
+        report.models[1].source
+    );
+    // No auto_review block → no pricing section at all.
+    let bare = Config::test_defaults(Path::new("/nonexistent-pricing-root"));
+    assert!(caduceus::readiness::usd_pricing_report(&bare).is_none());
+}
+
+// ---------- lazy tick refresh ----------
+
+#[tokio::test]
+#[serial_test::serial]
+async fn tick_refresh_fetches_stale_cache_and_keeps_it_on_failure() {
+    reset_refresh_throttle_for_tests();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let state_dir = dir.path().join("state");
+    std::fs::create_dir_all(&state_dir).expect("state dir");
+    // Stale cache from 10 days ago binds until refreshed.
+    let stale = CachedPricing {
+        fetched_at_unix: chrono::Utc::now().timestamp() - 10 * 86_400,
+        models: BTreeMap::from([("finder-model".to_string(), card(1, 1, 1))]),
+    };
+    store_pricing_cache(&state_dir, &stale).expect("seed stale");
+
+    let mut cfg = {
+        let path = dir.path().join("config.yaml");
+        let body = format!(
+            "worker_command: [\"python3\", \"/tmp/bridge.py\"]\n\
+             state_dir: \"{}\"\n\
+             reduced_containment_acknowledged: true\n\
+             auto_review:\n  usd_ceiling: 1.50\n  usd_rates:\n    \
+             finder-model: {{ input: \"0.30\", cache_read: \"0.006\", output: \"1.20\" }}\n",
+            state_dir.display()
+        );
+        std::fs::write(&path, body).expect("write config");
+        let env = RawEnv {
+            caduceus_llm_model: Some("finder-model".to_string()),
+            ..Default::default()
+        };
+        Config::load_from_captured(&path, &env).expect("load")
+    };
+
+    // Failure leg: gateway 500 → stale cache untouched.
+    let failing = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/v1/models"))
+        .respond_with(ResponseTemplate::new(503))
+        .mount(&failing)
+        .await;
+    cfg.llm.base_url = Some(failing.uri());
+    cfg.llm.api_key = Some("test-key".to_string());
+    maybe_refresh_pricing_cache(&mut cfg).await;
+    assert_eq!(
+        load_pricing_cache(&state_dir),
+        Some(stale.clone()),
+        "failed refresh keeps the stale cache"
+    );
+
+    // Success leg (throttle cleared): stale cache is refetched.
+    reset_refresh_throttle_for_tests();
+    let ok_server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/v1/models"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "data": [entry("finder-model", "400000000", "7000000", "1300000000")]
+        })))
+        .mount(&ok_server)
+        .await;
+    cfg.llm.base_url = Some(ok_server.uri());
+    maybe_refresh_pricing_cache(&mut cfg).await;
+    let refreshed = load_pricing_cache(&state_dir).expect("cache after refresh");
+    assert!(refreshed.is_fresh(chrono::Utc::now().timestamp()));
+    assert_eq!(
+        refreshed.models.get("finder-model"),
+        Some(&card(400_000_000, 7_000_000, 1_300_000_000))
+    );
+    // Apply leg: the in-memory map keeps the finder OVERRIDE
+    // (pinned by source) even though the cache now holds a
+    // fetched card for the same model.
+    assert_eq!(
+        review_usd_rates(&cfg).and_then(|rates| rates.get("finder-model")),
+        Some(&card(300_000_000, 6_000_000, 1_200_000_000))
+    );
+
+    // Fresh cache → second call performs no fetch.
+    let before = ok_server.received_requests().await.expect("requests").len();
+    maybe_refresh_pricing_cache(&mut cfg).await;
+    let after = ok_server.received_requests().await.expect("requests").len();
+    assert_eq!(before, after, "fresh cache must not refetch");
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn tick_refresh_applies_fetched_cards_to_in_memory_map() {
+    reset_refresh_throttle_for_tests();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let state_dir = dir.path().join("state");
+    std::fs::create_dir_all(&state_dir).expect("state dir");
+    // Stale cache binds at load (both stage models, junk rates).
+    let stale = CachedPricing {
+        fetched_at_unix: chrono::Utc::now().timestamp() - 10 * 86_400,
+        models: BTreeMap::from([
+            ("finder-model".to_string(), card(1, 1, 1)),
+            ("verifier-model".to_string(), card(2, 2, 2)),
+        ]),
+    };
+    store_pricing_cache(&state_dir, &stale).expect("seed stale");
+    let config_path = dir.path().join("config.yaml");
+    let body = format!(
+        "worker_command: [\"python3\", \"/tmp/bridge.py\"]\n\
+         state_dir: \"{}\"\n\
+         reduced_containment_acknowledged: true\n\
+         auto_review:\n  usd_ceiling: 1.50\n",
+        state_dir.display()
+    );
+    std::fs::write(&config_path, body).expect("write config");
+    let env = RawEnv {
+        caduceus_llm_model: Some("finder-model".to_string()),
+        caduceus_llm_model_verifier: Some("verifier-model".to_string()),
+        ..Default::default()
+    };
+    let mut cfg = Config::load_from_captured(&config_path, &env).expect("load");
+    assert_eq!(
+        review_usd_rates(&cfg).and_then(|rates| rates.get("finder-model")),
+        Some(&card(1, 1, 1))
+    );
+    assert_eq!(
+        cfg.auto_review()
+            .expect("ar")
+            .usd_rate_sources
+            .get("finder-model"),
+        Some(&UsdRateSource::Stale {
+            fetched_at_unix: stale.fetched_at_unix
+        })
+    );
+
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/v1/models"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "data": [
+                entry("finder-model", "400000000", "7000000", "1300000000"),
+                entry("verifier-model", "500000000", "8000000", "1400000000")
+            ]
+        })))
+        .mount(&server)
+        .await;
+    cfg.llm.base_url = Some(server.uri());
+    maybe_refresh_pricing_cache(&mut cfg).await;
+
+    // The in-memory merged map — the exact map the host engine
+    // governor reads and the OCI dispatch stamps onto the wire
+    // (both via review_usd_rates) — now carries fetched cards.
+    let rates = review_usd_rates(&cfg).expect("rates");
+    assert_eq!(
+        rates.get("finder-model"),
+        Some(&card(400_000_000, 7_000_000, 1_300_000_000))
+    );
+    assert_eq!(
+        rates.get("verifier-model"),
+        Some(&card(500_000_000, 8_000_000, 1_400_000_000))
+    );
+    assert!(matches!(
+        cfg.auto_review()
+            .expect("ar")
+            .usd_rate_sources
+            .get("finder-model"),
+        Some(UsdRateSource::Fetched { .. })
+    ));
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn load_fetches_catalog_when_stage_model_unresolvable() {
+    reset_refresh_throttle_for_tests();
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/v1/models"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "data": [
+                entry("finder-model", "400000000", "7000000", "1300000000"),
+                entry("verifier-model", "500000000", "8000000", "1400000000")
+            ]
+        })))
+        .mount(&server)
+        .await;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let state_dir = dir.path().join("state");
+    std::fs::create_dir_all(&state_dir).expect("state dir");
+    let path = dir.path().join("config.yaml");
+    let body = format!(
+        "worker_command: [\"python3\", \"/tmp/bridge.py\"]\n\
+         state_dir: \"{}\"\n\
+         reduced_containment_acknowledged: true\n\
+         auto_review:\n  usd_ceiling: 1.50\n",
+        state_dir.display()
+    );
+    std::fs::write(&path, body).expect("write config");
+    // No usd_rates override and no cache file: without the
+    // startup fetch this load fails closed naming the finder.
+    // This is the cold-start leg (e.g. a model swap landing
+    // before any tick could refresh).
+    let env = RawEnv {
+        caduceus_llm_base_url: Some(server.uri()),
+        caduceus_llm_model: Some("finder-model".to_string()),
+        caduceus_llm_model_verifier: Some("verifier-model".to_string()),
+        ..Default::default()
+    };
+    let cfg = Config::load_from_captured(&path, &env).expect("load fetches at startup");
+    let rates = review_usd_rates(&cfg).expect("rates");
+    assert_eq!(
+        rates.get("finder-model"),
+        Some(&card(400_000_000, 7_000_000, 1_300_000_000))
+    );
+    assert_eq!(
+        rates.get("verifier-model"),
+        Some(&card(500_000_000, 8_000_000, 1_400_000_000))
+    );
+    assert!(matches!(
+        cfg.auto_review()
+            .expect("ar")
+            .usd_rate_sources
+            .get("finder-model"),
+        Some(UsdRateSource::Fetched { .. })
+    ));
+    let cache = load_pricing_cache(&state_dir).expect("startup fetch persisted cache");
+    assert!(cache.is_fresh(chrono::Utc::now().timestamp()));
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn tick_refresh_persist_failure_applies_fetched_and_throttles() {
+    use std::os::unix::fs::PermissionsExt;
+
+    reset_refresh_throttle_for_tests();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let state_dir = dir.path().join("state");
+    std::fs::create_dir_all(&state_dir).expect("state dir");
+    let stale = CachedPricing {
+        fetched_at_unix: chrono::Utc::now().timestamp() - 10 * 86_400,
+        models: BTreeMap::from([("finder-model".to_string(), card(1, 1, 1))]),
+    };
+    store_pricing_cache(&state_dir, &stale).expect("seed stale");
+    let config_path = dir.path().join("config.yaml");
+    let body = format!(
+        "worker_command: [\"python3\", \"/tmp/bridge.py\"]\n\
+         state_dir: \"{}\"\n\
+         reduced_containment_acknowledged: true\n\
+         auto_review:\n  usd_ceiling: 1.50\n",
+        state_dir.display()
+    );
+    std::fs::write(&config_path, body).expect("write config");
+    let env = RawEnv {
+        caduceus_llm_model: Some("finder-model".to_string()),
+        ..Default::default()
+    };
+    let mut cfg = Config::load_from_captured(&config_path, &env).expect("load");
+
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/v1/models"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "data": [entry("finder-model", "400000000", "7000000", "1300000000")]
+        })))
+        .mount(&server)
+        .await;
+    cfg.llm.base_url = Some(server.uri());
+
+    // Unwritable state dir: the cache persist (temp + rename)
+    // fails, but the fetched cards must still apply to this
+    // tick's in-memory map (mirroring the startup-fetch leg),
+    // and the failure must engage the throttle.
+    std::fs::set_permissions(&state_dir, std::fs::Permissions::from_mode(0o500))
+        .expect("chmod read-only");
+    maybe_refresh_pricing_cache(&mut cfg).await;
+    std::fs::set_permissions(&state_dir, std::fs::Permissions::from_mode(0o700))
+        .expect("chmod restore");
+
+    assert_eq!(
+        review_usd_rates(&cfg).and_then(|rates| rates.get("finder-model")),
+        Some(&card(400_000_000, 7_000_000, 1_300_000_000)),
+        "fetched cards apply even when persist fails"
+    );
+    assert_eq!(
+        load_pricing_cache(&state_dir)
+            .expect("cache file")
+            .models
+            .get("finder-model"),
+        Some(&card(1, 1, 1)),
+        "persist failure leaves the previous cache file intact"
+    );
+
+    // Throttled: an immediate second call issues no new request.
+    let before = server.received_requests().await.expect("requests").len();
+    maybe_refresh_pricing_cache(&mut cfg).await;
+    let after = server.received_requests().await.expect("requests").len();
+    assert_eq!(before, after, "store failure must engage the throttle");
+}
+
+#[tokio::test]
+async fn fetch_refuses_unvalidated_base_urls_before_sending() {
+    // B10 gateway policy parity with the chat client: the
+    // pricing fetch must refuse before attaching the Bearer key.
+    for bad in [
+        "http://gateway.example",
+        "https://user:pass@gateway.example",
+        "https://gateway.example/chat/completions",
+        "ftp://gateway.example",
+    ] {
+        let err = fetch_pricing_cards(bad, Some("test-key"), Duration::from_secs(2))
+            .await
+            .expect_err("unvalidated base URL must refuse");
+        assert!(
+            format!("{err}").contains("refusing unvalidated gateway base URL"),
+            "refusal names the policy gate, got: {err}"
+        );
+    }
+}
+
+fn load_ceiling_only(
+    base_url: Option<String>,
+) -> Result<Config, caduceus::infra::error::CaduceusError> {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let state_dir = dir.path().join("state");
+    std::fs::create_dir_all(&state_dir).expect("state dir");
+    // Leak the tempdir: the returned Config owns paths into it.
+    let dir = Box::leak(Box::new(dir));
+    let config_path = dir.path().join("config.yaml");
+    let body = format!(
+        "worker_command: [\"python3\", \"/tmp/bridge.py\"]\n\
+         state_dir: \"{}\"\n\
+         reduced_containment_acknowledged: true\n\
+         auto_review:\n  usd_ceiling: 1.50\n",
+        state_dir.display()
+    );
+    std::fs::write(&config_path, body).expect("write config");
+    let env = RawEnv {
+        caduceus_llm_base_url: base_url,
+        caduceus_llm_model: Some("finder-model".to_string()),
+        caduceus_llm_model_verifier: Some("verifier-model".to_string()),
+        ..Default::default()
+    };
+    Config::load_from_captured(&config_path, &env)
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn load_startup_fetch_failure_still_refuses_naming_the_model() {
+    // 503 leg: fetch fails, load still refuses closed naming
+    // the finder (never silently treats the error as resolved).
+    reset_refresh_throttle_for_tests();
+    let failing = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/v1/models"))
+        .respond_with(ResponseTemplate::new(503))
+        .mount(&failing)
+        .await;
+    let err = load_ceiling_only(Some(failing.uri()))
+        .expect_err("failed startup fetch must refuse at load");
+    assert!(
+        format!("{err}").contains("no entry for llm.model (finder) 'finder-model'"),
+        "refusal names the model, got: {err}"
+    );
+
+    // Empty-catalog leg: a 200 pricing no models likewise refuses.
+    reset_refresh_throttle_for_tests();
+    let empty = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/v1/models"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"data": []})))
+        .mount(&empty)
+        .await;
+    let err = load_ceiling_only(Some(empty.uri())).expect_err("empty catalog must refuse at load");
+    assert!(
+        format!("{err}").contains("no entry for llm.model (finder) 'finder-model'"),
+        "refusal names the model, got: {err}"
+    );
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn tick_refresh_without_ceiling_never_fetches() {
+    reset_refresh_throttle_for_tests();
+    let mut cfg = load_with_cache("  enabled: false\n", Some("finder-model"), None, None)
+        .expect("ceiling-unset load");
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/v1/models"))
+        .respond_with(ResponseTemplate::new(200))
+        .mount(&server)
+        .await;
+    cfg.llm.base_url = Some(server.uri());
+    maybe_refresh_pricing_cache(&mut cfg).await;
+    assert_eq!(
+        server.received_requests().await.expect("requests").len(),
+        0,
+        "no USD ceiling → tick refresh must not fetch"
+    );
+}

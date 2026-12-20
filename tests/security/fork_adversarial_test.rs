@@ -52,6 +52,7 @@ fn discovery_config(root: &Path, api_base: &str) -> Config {
         limits: caduceus::infra::config::ExpertLimits::default(),
         usd_ceiling_micro: None,
         usd_rates: Default::default(),
+        usd_rate_sources: Default::default(),
     });
     cfg
 }

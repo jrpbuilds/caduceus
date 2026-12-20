@@ -446,6 +446,7 @@ async fn claim_fixture(
         limits: caduceus::config::ExpertLimits::default(),
         usd_ceiling_micro: None,
         usd_rates: Default::default(),
+        usd_rate_sources: Default::default(),
     });
     cfg.git_timeout_seconds = 30;
 

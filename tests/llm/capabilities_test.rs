@@ -673,6 +673,7 @@ async fn tick_fixture(label: &str) -> TickFixture {
         limits: caduceus::infra::config::ExpertLimits::default(),
         usd_ceiling_micro: None,
         usd_rates: Default::default(),
+        usd_rate_sources: Default::default(),
     });
     cfg.llm.base_url = Some(format!("{}/v1", server.uri()));
     cfg.llm.model = Some(MODEL.to_string());

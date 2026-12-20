@@ -139,6 +139,23 @@ pub struct DiagnosticCanary {
     pub detail: String,
 }
 
+/// Per-stage-model USD rate provenance row for doctor.
+/// `source` is rendered at report-build time (`override`,
+/// `fetched (<age> ago)`, `stale (<age> ago)`, `unresolved`,
+/// `not configured`) from the load-time resolution recorded
+/// on the config — no file or network access here.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct UsdPricingReport {
+    pub models: Vec<UsdPricingModelRow>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct UsdPricingModelRow {
+    pub label: String,
+    pub model: Option<String>,
+    pub source: String,
+}
+
 /// Rotation state of the configured processor log. Reported
 /// only while degraded; see `crate::logging::rotation_degraded`.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -178,6 +195,12 @@ pub struct ReadinessReport {
     /// failed (degraded) episode; absent on a healthy log.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub processor_log: Option<ProcessorLogStatus>,
+    /// Per-stage-model USD rate provenance (config override /
+    /// gateway fetch / stale cache / unresolved); present only
+    /// when an `auto_review` block is configured. Informational
+    /// like the canary and never part of the verdict.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usd_pricing: Option<UsdPricingReport>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub diagnostic_github_app: Option<GithubAppDiagnostic>,
     /// Derived engine kind for operator display (`doctor`
@@ -215,6 +238,7 @@ pub fn assemble_report(checks: Vec<CheckResult>) -> ReadinessReport {
         sqlite_store: None,
         disk_classes: Vec::new(),
         processor_log: None,
+        usd_pricing: None,
         diagnostic_github_app: None,
         resolved_engine: None,
         verified_image: None,
@@ -238,6 +262,52 @@ fn processor_log_status(cfg: &Config) -> Option<ProcessorLogStatus> {
         Some(ProcessorLogStatus { degraded: true })
     } else {
         None
+    }
+}
+
+/// USD pricing-source rows for doctor: per stage model, where
+/// its rate card resolved at load (override / fetched / stale /
+/// unresolved). Present only with an `auto_review` block.
+/// Doctor seam (pub for the report builder pin): pure function
+/// of the resolved config + clock, no file or network access.
+pub fn usd_pricing_report(cfg: &Config) -> Option<UsdPricingReport> {
+    use crate::infra::config::UsdRateSource;
+    let ar = cfg.auto_review()?;
+    let now = Utc::now().timestamp();
+    let models = crate::infra::config::usd_stage_models(&cfg.llm)
+        .into_iter()
+        .map(|(label, model)| {
+            let source = match model {
+                None => "not configured".to_string(),
+                Some(model) => match ar.usd_rate_sources.get(model) {
+                    Some(UsdRateSource::Override) => "override".to_string(),
+                    Some(UsdRateSource::Fetched { fetched_at_unix }) => {
+                        format!("fetched ({} ago)", age_label(now, *fetched_at_unix))
+                    }
+                    Some(UsdRateSource::Stale { fetched_at_unix }) => {
+                        format!("stale ({} ago)", age_label(now, *fetched_at_unix))
+                    }
+                    None => "unresolved".to_string(),
+                },
+            };
+            UsdPricingModelRow {
+                label: label.to_string(),
+                model: model.map(str::to_string),
+                source,
+            }
+        })
+        .collect();
+    Some(UsdPricingReport { models })
+}
+
+fn age_label(now_unix: i64, at_unix: i64) -> String {
+    let age = now_unix.saturating_sub(at_unix).max(0);
+    if age < 3600 {
+        format!("{}m", age / 60)
+    } else if age < 86_400 {
+        format!("{}h", age / 3600)
+    } else {
+        format!("{}d", age / 86_400)
     }
 }
 
@@ -294,6 +364,7 @@ async fn run_live_inner(
             report.sqlite_store = sqlite_store_report(cfg);
             report.disk_classes = crate::state::retention::disk_class_usage(&cfg.state_dir);
             report.processor_log = processor_log_status(cfg);
+            report.usd_pricing = usd_pricing_report(cfg);
             report.resolved_engine =
                 Some(crate::executor::oci_tail::resolved_engine_kind(cfg).to_string());
         }
@@ -427,6 +498,7 @@ async fn run_live_inner(
         report.sqlite_store = sqlite_store_report(cfg);
         report.disk_classes = crate::state::retention::disk_class_usage(&cfg.state_dir);
         report.processor_log = processor_log_status(cfg);
+        report.usd_pricing = usd_pricing_report(cfg);
         report.resolved_engine =
             Some(crate::executor::oci_tail::resolved_engine_kind(cfg).to_string());
     }
@@ -1027,6 +1099,17 @@ pub fn render_human(report: &ReadinessReport) -> String {
                 "  processor log: rotation DEGRADED (log writes bounded/dropped; \
                  see processor.log)\n",
             );
+        }
+    }
+    if let Some(pricing) = &report.usd_pricing {
+        for row in &pricing.models {
+            match &row.model {
+                Some(model) => output.push_str(&format!(
+                    "  usd pricing {} '{model}': {}\n",
+                    row.label, row.source
+                )),
+                None => output.push_str(&format!("  usd pricing {}: {}\n", row.label, row.source)),
+            }
         }
     }
     if let Some(app) = &report.diagnostic_github_app {
