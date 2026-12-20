@@ -378,7 +378,9 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/).
 - **Long-lived loop error bound is wall-clock; secondary
   rate limits type as RateLimited (#801).** GitHub
   secondary limits (403 + `Retry-After`, or a
-  secondary/abuse-detection message) now surface as typed
+  secondary/abuse-detection message) and primary
+  exhaustion (403 + `x-ratelimit-remaining: 0`) now
+  surface as typed
   `RateLimited` instead of `GitHubApi` 403, so sustained
   cooldowns pace through the cadence gate without burning
   the loop's error budget. The loop's continuous-failure

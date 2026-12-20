@@ -79,12 +79,13 @@ pub(crate) fn map_status(status: u16, message: String) -> CaduceusError {
 
 /// Map an error status using the response headers, typing
 /// rate limits the API client can prove: primary exhaustion
-/// (429) and secondary limits GitHub reports as 403 with a
+/// (429, or a 403 carrying `x-ratelimit-remaining: 0`) and
+/// secondary limits GitHub reports as 403 with a
 /// `Retry-After` header or a secondary/abuse-detection
 /// message. Typed [`CaduceusError::RateLimited`] values carry
 /// numbers only — the response body is matched on (after the
 /// same scrub `map_status` applies) but never stored — so the
-/// daemon's tick treats secondary limits as the non-fatal,
+/// daemon's tick treats rate limits as the non-fatal,
 /// cadence-paced outcome they are instead of a `GitHubApi`
 /// 403 that burns the loop's error budget.
 pub(crate) fn map_status_with_headers(
@@ -92,7 +93,10 @@ pub(crate) fn map_status_with_headers(
     message: String,
     headers: &HeaderMap,
 ) -> CaduceusError {
-    if status == 429 || is_secondary_rate_limit(status, &message, headers) {
+    if status == 429
+        || is_secondary_rate_limit(status, &message, headers)
+        || is_primary_rate_limit_exhausted(status, headers)
+    {
         return CaduceusError::RateLimited {
             reset_at: rate_limit_reset_at(headers),
             remaining: 0,
@@ -116,6 +120,21 @@ fn is_secondary_rate_limit(status: u16, message: &str, headers: &HeaderMap) -> b
     }
     let lowered = crate::infra::error::scrub(message).to_ascii_lowercase();
     lowered.contains("secondary rate limit") || lowered.contains("abuse detection")
+}
+
+/// Whether a 403 is GitHub primary rate-limit exhaustion:
+/// `x-ratelimit-remaining: 0` (the REST shape when the
+/// primary budget runs out; no `Retry-After`, and the body
+/// names neither secondary needle). `reset_at` still
+/// resolves through [`rate_limit_reset_at`] — `Retry-After`
+/// when present, else the `x-ratelimit-reset` epoch delta,
+/// else the 60s floor.
+fn is_primary_rate_limit_exhausted(status: u16, headers: &HeaderMap) -> bool {
+    status == 403
+        && headers
+            .get("x-ratelimit-remaining")
+            .and_then(|h| h.to_str().ok())
+            .is_some_and(|v| v.trim() == "0")
 }
 
 /// Seconds until the rate limit resets: `Retry-After`

@@ -428,11 +428,13 @@ async fn non_success_statuses_map_to_typed_github_api_errors() {
     }
 }
 
-// Secondary rate-limit typing (#801): GitHub reports
-// secondary limits as 403s; with a Retry-After header or a
+// Rate-limit typing (#801): GitHub reports secondary
+// limits as 403s; with a Retry-After header or a
 // secondary/abuse-detection message they must type as
-// RateLimited (numbers only, never the body), while a
-// plain 403 stays GitHubApi and 429 stays RateLimited.
+// RateLimited (numbers only, never the body), as must a
+// primary-exhaustion 403 (`x-ratelimit-remaining: 0`),
+// while a plain 403 stays GitHubApi and 429 stays
+// RateLimited.
 
 #[tokio::test]
 async fn secondary_403_with_retry_after_types_rate_limited() {
@@ -492,6 +494,55 @@ async fn secondary_403_message_needle_types_rate_limited() {
             other => panic!("expected RateLimited for {body}, got {other:?}"),
         }
     }
+}
+
+#[tokio::test]
+async fn primary_exhaustion_403_types_rate_limited() {
+    let gh = MockGitHub::start().await;
+    let reset_at = (chrono::Utc::now().timestamp() + 300).to_string();
+    Mock::given(method("GET"))
+        .and(path("/primary403"))
+        .respond_with(
+            ResponseTemplate::new(403)
+                .insert_header("x-ratelimit-remaining", "0")
+                .insert_header("x-ratelimit-reset", reset_at.as_str())
+                .set_body_string("{\"message\":\"API rate limit exceeded for user ID 1\"}"),
+        )
+        .expect(1)
+        .mount(gh.server())
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/partial403"))
+        .respond_with(
+            ResponseTemplate::new(403)
+                .insert_header("x-ratelimit-remaining", "5")
+                .set_body_string("Forbidden"),
+        )
+        .expect(1)
+        .mount(gh.server())
+        .await;
+    let (client, _dir) = client_for(&gh, Some(TEST_TOKEN));
+    let err = client
+        .get("/primary403", ACCEPT_VALUE)
+        .await
+        .expect_err("primary-exhaustion 403 must error");
+    match err {
+        CaduceusError::RateLimited { reset_at, .. } => {
+            assert!(
+                (290..=300).contains(&reset_at),
+                "x-ratelimit-reset delta within tolerance: {reset_at}"
+            );
+        }
+        other => panic!("expected RateLimited for primary-exhaustion 403, got {other:?}"),
+    }
+    let err = client
+        .get("/partial403", ACCEPT_VALUE)
+        .await
+        .expect_err("non-exhausted 403 must error");
+    assert!(
+        matches!(err, CaduceusError::GitHubApi { status: 403, .. }),
+        "403 with remaining budget stays GitHubApi, got {err:?}"
+    );
 }
 
 #[tokio::test]
