@@ -449,3 +449,17 @@ pub fn format_micro_usd(micro: u64) -> String {
     }
     format!("{}.{}", group_thousands(dollars), frac)
 }
+
+/// Render integer micro-USD as a cents-level dollar string
+/// (#811 compact judged line): always two fraction digits,
+/// thousands-grouped (`171_537` -> `0.17`, `500_000` ->
+/// `0.50`, `0` -> `0.00`). Rounds half-up at the
+/// half-cent; display only — accounting stays in micro.
+pub fn format_micro_usd_cents(micro: u64) -> String {
+    let cents_total = micro.saturating_add(5_000) / 10_000;
+    format!(
+        "{}.{:02}",
+        group_thousands(cents_total / 100),
+        cents_total % 100
+    )
+}

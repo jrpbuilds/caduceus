@@ -194,10 +194,13 @@ fn footer_shows_spend_table_and_provenance_line() {
     let a = render_sticky_comment_v3(&input(&review, Some(&m)));
     assert!(a.contains("### 💰 Spend & tokens"), "spend heading: {a}");
     assert!(
-        a.contains("| Finder | `test-model` | — |"),
+        a.contains("| Finder | `test-model` | — | — |"),
         "finder row: {a}"
     );
-    assert!(a.contains("| **Total** | | **150** |"), "pooled total: {a}");
+    assert!(
+        a.contains("| **Total** | | **150** | **—** |"),
+        "pooled total: {a}"
+    );
     assert!(
         a.contains("Engine `caduceus-engine-1` · 3 tool calls"),
         "provenance line: {a}"
@@ -569,36 +572,34 @@ fn t15_footer_token_forms_follow_wa1_display_rule() {
 }
 
 #[test]
-fn t16_footer_usd_column_follows_ceiling_and_source_split() {
+fn t16_footer_usd_column_follows_ceiling_and_spend() {
     let rev = review(vec![finding("x", Severity::Warning)]);
 
     // No ceiling but judged spend persisted → the Judged USD
-    // column shows the pooled figure with its rung provenance,
-    // without a ceiling clause.
+    // column shows the pooled figure; the compact judged
+    // line (#811) renders pooled spend at cents level with
+    // no ceiling clause (rung split stays in capture).
     let mut m = meta();
     m.usd_pooled_micro = 1_500_000;
     m.usd_computed_micro = 1_500_000;
     let a = render_sticky_comment_v3(&input(&rev, Some(&m)));
     assert!(a.contains("| Judged USD |"), "usd column:\n{a}");
     assert!(
-        a.contains("| **Total** | | **150** | **$1.5** |"),
+        a.contains("| **Total** | | **150** | **—** | **$1.5** |"),
         "pooled usd total:\n{a}"
     );
-    assert!(
-        a.contains("Judged USD at standard rates — $1.5 (computed $1.5)"),
-        "computed-only usd line:\n{a}"
-    );
+    assert!(a.contains("Judged $1.50\n"), "computed-only usd line:\n{a}");
 
-    // Ceiling set, computed only → judged vs ceiling with the
-    // computed provenance named.
+    // Ceiling set → judged vs ceiling in compact cents form.
     m.usd_ceiling_micro = 2_500_000;
     let a = render_sticky_comment_v3(&input(&rev, Some(&m)));
     assert!(
-        a.contains("Judged USD at standard rates — $1.5 of $2.5 (computed $1.5)"),
+        a.contains("Judged $1.50 / $2.50"),
         "computed-only spend line:\n{a}"
     );
 
-    // Mixed sources → every nonzero split named, in rung order.
+    // Mixed sources → same compact pooled line (the per-rung
+    // split is no longer rendered in the footer).
     let mut m = meta();
     m.usd_ceiling_micro = 2_500_000;
     m.usd_pooled_micro = 750_000;
@@ -606,22 +607,20 @@ fn t16_footer_usd_column_follows_ceiling_and_source_split() {
     m.usd_estimated_micro = 250_000;
     let a = render_sticky_comment_v3(&input(&rev, Some(&m)));
     assert!(
-        a.contains(
-            "Judged USD at standard rates — $0.75 of $2.5 \
-             (upstream $0.5 · estimated $0.25)"
-        ),
+        a.contains("Judged $0.75 / $2.50"),
         "mixed-source spend line:\n{a}"
+    );
+    assert!(
+        !a.contains("upstream $") && !a.contains("estimated $"),
+        "rung split not rendered:\n{a}"
     );
 
     // Ceiling set but nothing judged (all responses missing
-    // coverage) → the line says so rather than going silent.
+    // coverage) → the compact line shows the honest zero.
     let mut m = meta();
     m.usd_ceiling_micro = 2_500_000;
     let a = render_sticky_comment_v3(&input(&rev, Some(&m)));
-    assert!(
-        a.contains("Judged USD at standard rates — $0 of $2.5 (no judged spend)"),
-        "no judged spend:\n{a}"
-    );
+    assert!(a.contains("Judged $0.00 / $2.50"), "no judged spend:\n{a}");
 
     // Neither ceiling nor judged spend → tokens-only table, no
     // USD column at all (Mockup A Example 2 shape).
@@ -1058,7 +1057,7 @@ fn footer_is_spend_table_with_provenance_line() {
     let a = render_sticky_comment_v3(&input(&rev, Some(&m)));
     assert!(a.contains("### 💰 Spend & tokens"), "spend heading:\n{a}");
     assert!(
-        a.contains("| Stage | Model | Tokens |"),
+        a.contains("| Stage | Model | Tokens | Cached |"),
         "spend table header:\n{a}"
     );
     let provenance = a
@@ -1096,7 +1095,12 @@ fn overflow_with_links_stays_under_cap() {
 }
 
 #[test]
-fn spend_footer_carries_billed_equivalent_with_legs_caveat() {
+fn spend_footer_omits_billed_equivalent_line() {
+    // #811: the billed-equivalent essay line is removed from
+    // the footer in every shape (figure stamped, unavailable
+    // with incomplete count, migrated/plain rows). The
+    // figure itself stays in capture/logs — accounting and
+    // stamps are unchanged, only the rendering goes.
     let rev = review(Vec::new());
     let mut m = meta();
     m.billed_equiv_tokens = Some(1_234_567);
@@ -1104,24 +1108,18 @@ fn spend_footer_carries_billed_equivalent_with_legs_caveat() {
     m.usage_calls_total = 9;
     let out = render_sticky_comment_v3(&input(&rev, Some(&m)));
     assert!(
-        out.contains(
-            "Billed-equivalent ≈ 1,234,567 tokens at catalogue input rate \
-             (cache legs at catalogue ratios; legs incomplete in 7 of 9 responses)"
-        ),
-        "billed line with caveat: {out}"
+        !out.contains("Billed-equivalent"),
+        "no billed line with a figure:\n{out}"
     );
-    // No figure at all (e.g. no rate card): the incomplete
-    // count still discloses instead of vanishing.
     let mut m2 = meta();
     m2.billed_equiv_tokens = None;
     m2.billed_equiv_incomplete_n = 9;
     m2.usage_calls_total = 9;
     let out2 = render_sticky_comment_v3(&input(&rev, Some(&m2)));
     assert!(
-        out2.contains("Billed-equivalent unavailable; legs incomplete in 9 of 9 responses"),
-        "unavailable disclosure: {out2}"
+        !out2.contains("Billed-equivalent"),
+        "no billed line when unavailable:\n{out2}"
     );
-    // Rows without a figure (migrated/default) omit the line.
     let plain = render_sticky_comment_v3(&input(&rev, Some(&meta())));
     assert!(
         !plain.contains("Billed-equivalent"),

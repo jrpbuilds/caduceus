@@ -17,8 +17,8 @@ use caduceus::review::engine::prep::{build_prep, PrepBundle, PrepInputs};
 use caduceus::review::engine::synth::SYNTH_INSTRUCTION;
 use caduceus::review::engine::tools::RepoTools;
 use caduceus::review::engine::usd::{
-    affordable_tokens, billed_equivalent_tokens, format_micro_usd, judge_response, CostSource,
-    UsdAccumulator,
+    affordable_tokens, billed_equivalent_tokens, format_micro_usd, format_micro_usd_cents,
+    judge_response, CostSource, UsdAccumulator,
 };
 use caduceus::review::engine::{run_engine, EngineInputs};
 use caduceus::review::{RepositoryId, ReviewTarget, TokenUsage};
@@ -525,6 +525,22 @@ fn format_micro_usd_trims_trailing_zeros() {
     assert_eq!(format_micro_usd(1_000_001), "1.000001");
     assert_eq!(format_micro_usd(1_234_567_890_000), "1,234,567.89");
     assert_eq!(format_micro_usd(2_000_000_000_000), "2,000,000");
+}
+
+#[test]
+fn format_micro_usd_cents_rounds_half_up_at_boundaries() {
+    // #811 compact judged line: always 2dp, thousands-grouped,
+    // half-up at the half-cent with carry into dollars.
+    assert_eq!(format_micro_usd_cents(0), "0.00");
+    assert_eq!(format_micro_usd_cents(4_999), "0.00");
+    assert_eq!(format_micro_usd_cents(5_000), "0.01");
+    assert_eq!(format_micro_usd_cents(171_537), "0.17");
+    assert_eq!(format_micro_usd_cents(500_000), "0.50");
+    assert_eq!(format_micro_usd_cents(999_999), "1.00");
+    assert_eq!(format_micro_usd_cents(1_500_000), "1.50");
+    assert_eq!(format_micro_usd_cents(999_995_000), "1,000.00");
+    assert_eq!(format_micro_usd_cents(1_234_567_890_000), "1,234,567.89");
+    assert_eq!(format_micro_usd_cents(2_000_000_000_000), "2,000,000.00");
 }
 
 // ---------------------------------------------------------------------------

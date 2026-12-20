@@ -1,8 +1,8 @@
 //! Slice B leg-weight enforcement pins (#739): counting
 //! ladder, stage factors and conversions, weights resolution,
 //! reporting-stage identity (zero behaviour change pre-flip),
-//! S1 pool geometry, and the §1g presentation line (Counted
-//! face exact + cached portion + Weighted charged).
+//! S1 pool geometry, and the #811 compact tokens line (face
+//! Input/Output sums + stamped cached reads).
 
 use caduceus::config::PublicationMode;
 use caduceus::infra::config::{BudgetPreset, ExpertLimits, UsdRates};
@@ -459,21 +459,21 @@ fn render(meta: &RunMetaV3) -> String {
 }
 
 #[test]
-fn legweight_presentation_line_s1_reporting_and_migrated() {
-    // §1g: counted face exact + cached portion + weighted
-    // charged side-by-side; counted never hidden by weighting.
+fn legweight_tokens_line_s1_reporting_and_migrated() {
+    // #811 compact tokens line: face Input/Output per-field
+    // sums from the pooled usage plus the stamped cached
+    // reads. The old §1g counted/weighted/pool line is gone
+    // (weighting is accounting-internal now; the face sums
+    // shown directly cannot be hidden by it).
     let s1 = meta_with(Some(2_970_000), 2_470_000, Some(540_000), "s1-k500", 0, 0);
     let out = render(&s1);
     assert!(
-        out.contains(
-            "Counted 2,970,000 (cached reads 2,470,000) · Weighted 540,000 · Pool charged: weighted"
-        ),
-        "S1 presentation line present:\n{out}"
+        out.contains("Input 100 · Output 50 · Cached 2,470,000"),
+        "S1 tokens line present:\n{out}"
     );
-    // Reporting stage: weighted == face, label says so honestly;
-    // unreported cache-read legs mark the cached portion
-    // approximate (gen-4 #750: from the dedicated count, never
-    // the billed-equivalent signal).
+    // Reporting stage: unreported cache-read legs mark the
+    // cached figure approximate (gen-4 #750: from the
+    // dedicated count, never the billed-equivalent signal).
     let reporting = meta_with(
         Some(2_970_000),
         2_470_000,
@@ -484,10 +484,8 @@ fn legweight_presentation_line_s1_reporting_and_migrated() {
     );
     let out = render(&reporting);
     assert!(
-        out.contains(
-            "Counted 2,970,000 (cached reads ~2,470,000) · Weighted 2,970,000 · Pool charged: face"
-        ),
-        "reporting presentation line present:\n{out}"
+        out.contains("Input 100 · Output 50 · Cached ~2,470,000"),
+        "reporting tokens line present:\n{out}"
     );
     // Billed-equivalent incompleteness alone (e.g. no rate
     // card configured) must NOT mark exact cached reads.
@@ -501,16 +499,73 @@ fn legweight_presentation_line_s1_reporting_and_migrated() {
     );
     let out = render(&billed_only);
     assert!(
-        out.contains(
-            "Counted 2,970,000 (cached reads 2,470,000) · Weighted 2,970,000 · Pool charged: face"
-        ),
+        out.contains("Input 100 · Output 50 · Cached 2,470,000"),
         "billed incomplete alone leaves cached reads exact:\n{out}"
     );
-    // Migrated rows (no stamped figures) omit the line entirely.
+    assert!(
+        !out.contains("Cached ~"),
+        "no approximate marker from billed signal alone:\n{out}"
+    );
+    // Migrated rows (no stamped figures) omit the Cached
+    // segment; Input/Output still render from pooled usage.
     let migrated = meta_with(None, 0, None, "", 0, 0);
     let out = render(&migrated);
     assert!(
-        !out.contains("Pool charged:"),
-        "migrated rows omit §1g line:\n{out}"
+        out.contains("Input 100 · Output 50\n"),
+        "migrated tokens line present:\n{out}"
+    );
+    assert!(
+        !out.contains("· Cached") && !out.contains("Cached 0"),
+        "migrated rows omit the Cached segment:\n{out}"
+    );
+}
+
+#[test]
+fn legweight_tokens_line_untracked_fields_render_dash() {
+    // Gen-2 #815 warning: pooled usage present but a field
+    // untracked renders `—` for that segment — never a
+    // synthesized zero — while tracked segments and the
+    // stamped Cached segment still render.
+    let mut no_prompt = meta_with(
+        Some(2_970_000),
+        2_470_000,
+        Some(2_970_000),
+        "reporting",
+        0,
+        0,
+    );
+    no_prompt
+        .usage
+        .as_mut()
+        .expect("usage present")
+        .prompt_tokens = None;
+    let out = render(&no_prompt);
+    assert!(
+        out.contains("Input — · Output 50 · Cached 2,470,000"),
+        "untracked prompt renders dash:\n{out}"
+    );
+    assert!(!out.contains("Input 0"), "never a synthesized zero:\n{out}");
+
+    let mut no_completion = meta_with(
+        Some(2_970_000),
+        2_470_000,
+        Some(2_970_000),
+        "reporting",
+        0,
+        0,
+    );
+    no_completion
+        .usage
+        .as_mut()
+        .expect("usage present")
+        .completion_tokens = None;
+    let out = render(&no_completion);
+    assert!(
+        out.contains("Input 100 · Output — · Cached 2,470,000"),
+        "untracked completion renders dash:\n{out}"
+    );
+    assert!(
+        !out.contains("Output 0"),
+        "never a synthesized zero:\n{out}"
     );
 }
