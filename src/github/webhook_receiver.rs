@@ -169,9 +169,14 @@ pub fn verify_signature(secrets: &[String], payload: &[u8], header: &str) -> boo
     let Some(provided) = decode_hex(provided_hex) else {
         return false;
     };
-    secrets
-        .iter()
-        .any(|secret| ct_eq(&hmac_sha256(secret.as_bytes(), payload), &provided))
+    // Compute every comparison (no short-circuit): an early
+    // exit would leak which secret matched — rotation state —
+    // through timing. Empty list ⇒ false (fail closed).
+    let mut matched = false;
+    for secret in secrets {
+        matched |= ct_eq(&hmac_sha256(secret.as_bytes(), payload), &provided);
+    }
+    matched
 }
 
 fn header_value<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {

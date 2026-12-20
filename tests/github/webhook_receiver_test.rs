@@ -193,3 +193,38 @@ fn self_events_classify_as_self_not_hint() {
     );
     assert_eq!(hint.kind, HintKind::SelfEvent);
 }
+
+#[test]
+fn signed_malformed_json_is_rejected_malformed() {
+    // Signature computed out-of-tree (Python hmac) over the exact
+    // bytes "not json" with SECRET: verification passes, JSON
+    // parsing then fails → RejectedMalformed (never a panic).
+    let mut dedup = DeliveryDedup::new();
+    let outcome = handle_delivery(
+        &cfg(),
+        &mut dedup,
+        &headers(
+            "de45c96cb35abf640df84451f338fe2e48bf8e8f9dcf1409a3a457e197493153",
+            "guid-malformed",
+            "pull_request",
+        ),
+        b"not json",
+    );
+    assert_eq!(outcome, DeliveryOutcome::RejectedMalformed);
+}
+
+#[test]
+fn empty_secret_list_rejects_everything() {
+    // Fail closed: with no configured secrets nothing verifies,
+    // however valid the presented signature looks.
+    let mut cfg = cfg();
+    cfg.secrets = vec![];
+    let mut dedup = DeliveryDedup::new();
+    let outcome = handle_delivery(
+        &cfg,
+        &mut dedup,
+        &headers(P1_SIG, "guid-1", "pull_request"),
+        P1.as_bytes(),
+    );
+    assert_eq!(outcome, DeliveryOutcome::RejectedBadSignature);
+}
