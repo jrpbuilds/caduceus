@@ -1778,7 +1778,19 @@ async fn run_review_claim_oci_binary(
         },
         instruction: (!cfg.worker_instruction.trim().is_empty())
             .then(|| cfg.worker_instruction.clone()),
-        budgets: crate::executor::oci_tail::WorkerBudgetsWire::from_loop_budgets(&budgets),
+        budgets: {
+            let mut wire =
+                crate::executor::oci_tail::WorkerBudgetsWire::from_loop_budgets(&budgets);
+            // USD parity: stamp the host-resolved posture so the
+            // worker engine enforces the same governor and stamps
+            // the same meta as the trusted-host path (previously
+            // OCI runs carried no USD ceiling and zero meta).
+            wire.usd_ceiling_micro = crate::infra::config::review_usd_ceiling_micro(&cfg);
+            wire.usd_rates = crate::infra::config::review_usd_rates(&cfg)
+                .cloned()
+                .unwrap_or_default();
+            wire
+        },
         merge_base_sha: target.merge_base.clone(),
         head_sha: target.head_sha.clone(),
         model,
