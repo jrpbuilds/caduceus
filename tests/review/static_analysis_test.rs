@@ -746,8 +746,13 @@ fn cat_static_catalogue_outside_capped_categories() {
 /// path then line): files f0..f4 complete, f5..f7 dropped whole.
 #[test]
 fn lane_cap_25_truncates_after_sort_and_counts_drops() {
+    // Input order is deliberately reversed (files f7→f0, lines
+    // descending) so the survivors below can only be explained
+    // by sort-then-truncate: truncate-in-input-order would keep
+    // f7..f3 instead and fail every survivor assertion.
     let marker_lines = || {
         (1..=5)
+            .rev()
             .map(|n| AddedLine {
                 line: n * 10,
                 text: "<<<<<<< HEAD".to_string(),
@@ -755,10 +760,10 @@ fn lane_cap_25_truncates_after_sort_and_counts_drops() {
             .collect::<Vec<_>>()
     };
     let mut bundle = bundle_with(
-        "src/f0.rs",
-        (1..=5).map(|n| (n * 10, "<<<<<<< HEAD")).collect(),
+        "src/f7.rs",
+        (1..=5).rev().map(|n| (n * 10, "<<<<<<< HEAD")).collect(),
     );
-    for i in 1..8 {
+    for i in (0..7).rev() {
         bundle.changed_files.push(ChangedFile {
             path: format!("src/f{i}.rs"),
             orig_path: None,
@@ -932,4 +937,36 @@ fn extended_redactor_strips_pgp_block_shapes() {
         out.contains("before") && out.contains("after"),
         "framing kept"
     );
+}
+
+/// Exact scan-window edges (#505 retro, from #808 review): the
+/// 8 KiB window pin previously bracketed the bound only loosely
+/// (hit at ~4000 fires, hit at ~9000 does not). A credential
+/// assignment whose match ends exactly at byte 8192 fires; the
+/// same match ending one byte later does not — its closing
+/// quote falls outside the scan text the regex sees.
+#[test]
+fn scan_window_exact_8192_edges() {
+    let suffix = r#" password = "value12345""#;
+    assert_eq!(suffix.len(), 24, "edge arithmetic below assumes 24");
+    let ends_at_edge = format!("{}{suffix}", "x".repeat(8192 - suffix.len()));
+    let endspast_edge = format!("{}{suffix}", "x".repeat(8192 - suffix.len() + 1));
+    assert_eq!(ends_at_edge.len(), 8192);
+    assert_eq!(endspast_edge.len(), 8193);
+    let owned: Vec<(u32, String)> = vec![(1, ends_at_edge), (2, endspast_edge)];
+    let lines: Vec<(u32, &str)> = owned.iter().map(|(n, text)| (*n, text.as_str())).collect();
+    let bundle = bundle_with("src/edge.rs", lines);
+    let report = run_static(&bundle);
+    assert_eq!(
+        report.findings.len(),
+        1,
+        "only the match ending exactly at 8192 fires: {:?}",
+        report
+            .findings
+            .iter()
+            .map(|f| (f.path.clone(), f.line))
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(report.findings[0].line, Some(1));
+    assert_eq!(report.findings[0].evidence[0].line_start, 1);
 }

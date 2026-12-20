@@ -7,7 +7,7 @@
 //! static-lane merge.
 
 use caduceus::infra::config::Config;
-use caduceus::llm::types::ChatResponse;
+use caduceus::llm::types::{ChatResponse, Role};
 use caduceus::repo::mirror::BareMirror;
 use caduceus::review::engine::dedupe::MAX_FINDINGS_PER_RUN;
 use caduceus::review::engine::prep::{build_prep, PrepInputs};
@@ -2915,4 +2915,157 @@ async fn semantic_drop_label_redacts_and_flattens() {
         "semantic label redacted and flattened"
     );
     assert!(!text.contains("ghp_1234567890abcdef"), "raw token absent");
+}
+
+#[tokio::test]
+async fn single_shot_repair_note_wording_bound_and_position() {
+    // #505 finder-echo residual, single-shot side.
+    //
+    // FLAGGED DISCREPANCY (deliberately not pinned here): the
+    // single-shot repair (`run_finder_single` in finder.rs)
+    // appends only the user repair note — it does NOT echo the
+    // failed assistant reply before the note, unlike both loop
+    // repair sites in loop.rs, which push
+    // `ChatMessage::assistant(content)` first (loop echo pinned
+    // in engine_loop_test.rs). Spec m2 remainder, tracked on
+    // #505. The assertions below pin only properties of the
+    // note itself that must survive the echo fix: role,
+    // last-position, wording, embedded error/reasons, and the
+    // 2048-byte bound. When the echo lands, extend this test
+    // to assert the failed reply verbatim immediately before
+    // the note, mirroring the loop pins.
+    let root = tempdir("slice-repair-note");
+    let h = harness(&root, false).await;
+    let prep = prep_for(&h).await;
+
+    // All-dropped branch: 500 malformed items. Distinct titles
+    // per item: the labelled tail (t099) is observable only if
+    // the 2048-byte truncation did NOT engage — its absence
+    // proves the bound cut the reasons join, while the
+    // aggregate excess label (inserted first) survives.
+    let items = (0..500)
+        .map(|i| format!("{{\"title\":\"t{i:03}\"}}"))
+        .collect::<Vec<_>>()
+        .join(",");
+    let doc = format!("{{\"findings\":[{items}]}}");
+    let client = laned_fake(
+        vec![],
+        vec![json_response(&doc), json_response(&doc)],
+        vec![],
+        vec![],
+    );
+    let (result, _capture) = run_engine(&client, &prep, &h.tools, &inputs(&h.cfg))
+        .await
+        .expect("all-malformed single-shot degrades after repair, never aborts");
+    let review = result.review.expect("review present");
+    assert!(
+        review
+            .summary
+            .contains("**Dropped candidates:** invalid_candidate 500"),
+        "aggregate excess counting preserves exact total: {}",
+        review.summary
+    );
+    let (is_user, note) = {
+        let requests = client.requests.lock().expect("lock");
+        let repair = requests
+            .iter()
+            .find(|r| {
+                r.messages.iter().any(|m| {
+                    m.content
+                        .as_deref()
+                        .is_some_and(|c| c.contains("Your previous reply could not be used:"))
+                })
+            })
+            .expect("repair request");
+        let note_msg = repair.messages.last().expect("repair messages");
+        (
+            note_msg.role == Role::User,
+            note_msg.content.clone().expect("note content"),
+        )
+    };
+    assert!(is_user, "repair note is a user message");
+    assert!(
+        note.starts_with("Your previous reply could not be used: all candidates dropped ("),
+        "single-shot all-dropped wording: {note}"
+    );
+    assert!(
+        note.contains("invalid_candidate: (+400 more undecodable candidates)"),
+        "aggregate excess label present after the 100-label cap: {note}"
+    );
+    assert!(
+        note.contains("invalid_candidate: t000"),
+        "head label survives truncation: {note}"
+    );
+    assert!(
+        !note.contains("t099"),
+        "tail label beyond the truncation point is cut: {note}"
+    );
+    assert!(
+        note.len() <= 2048 + 256,
+        "note within the 2048-byte reasons cap plus the fixed \
+         template (prefix + instruction suffix, budgeted at \
+         256 with slack): {} bytes",
+        note.len()
+    );
+    assert!(
+        note.ends_with(
+            "Reply again with exactly one JSON object matching the \
+             schema; cite evidence pointers only inside the diff."
+        ),
+        "repair instruction suffix intact: {note}"
+    );
+
+    // Decode-error branch: garbage embeds the (bounded) parse
+    // error in the note, and the lane failure after the repair
+    // retry carries the same error text on the wire.
+    let client = laned_fake(
+        vec![
+            json_response("this is not json at all"),
+            json_response("still not json"),
+        ],
+        vec![],
+        vec![],
+        vec![],
+    );
+    let (result, _capture) = run_engine(&client, &prep, &h.tools, &inputs(&h.cfg))
+        .await
+        .expect("garbage lane isolates after its repair retry");
+    assert_eq!(result.meta.lane_failures.len(), 1, "one wire failure");
+    assert!(
+        result.meta.lane_failures[0]
+            .message
+            .contains("finder decode failed after repair retry: invalid findings JSON:"),
+        "wire message embeds the parse error: {}",
+        result.meta.lane_failures[0].message
+    );
+    let (is_user, note) = {
+        let requests = client.requests.lock().expect("lock");
+        let repair = requests
+            .iter()
+            .find(|r| {
+                r.messages.iter().any(|m| {
+                    m.content
+                        .as_deref()
+                        .is_some_and(|c| c.contains("Your previous reply could not be used:"))
+                })
+            })
+            .expect("repair request");
+        let note_msg = repair.messages.last().expect("repair messages");
+        (
+            note_msg.role == Role::User,
+            note_msg.content.clone().expect("note content"),
+        )
+    };
+    assert!(is_user, "repair note is a user message");
+    assert!(
+        note.starts_with("Your previous reply could not be used: invalid findings JSON:"),
+        "decode-error wording embeds the parse error: {note}"
+    );
+    assert!(
+        note.ends_with(
+            "Reply again with exactly one JSON object matching the \
+             schema; cite evidence pointers only inside the diff."
+        ),
+        "repair instruction suffix intact: {note}"
+    );
 }
