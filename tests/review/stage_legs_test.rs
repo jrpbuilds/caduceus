@@ -64,6 +64,21 @@ fn stage_legs_drops_subset_total_keeps_parts() {
 }
 
 #[test]
+fn stage_legs_drops_disjoint_total_keeps_parts() {
+    // Gen-2 warning: a total-only response disjoint from a
+    // parts-only response. Every per-field count is 1, but
+    // only one of the two reporting calls reported a total,
+    // so the aggregate total (10) undercounts the parts
+    // (10/5 = 15) and must drop in favour of the parts.
+    let finder = vec![usage(None, None, Some(10)), usage(Some(10), Some(5), None)];
+    let legs = stage_legs(&finder, &[], None, 0, 0, 0);
+    let finder_usage = legs.finder_usage.expect("finder leg present");
+    assert_eq!(finder_usage.total_tokens, None);
+    assert_eq!(finder_usage.prompt_tokens, Some(10));
+    assert_eq!(finder_usage.completion_tokens, Some(5));
+}
+
+#[test]
 fn stage_legs_keeps_blind_gateway_total() {
     // Total-only responses (no prompt/completion anywhere):
     // the total is the only figure and is kept.

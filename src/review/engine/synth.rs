@@ -971,17 +971,28 @@ pub struct StageLegs {
 /// Aggregate one stage's responses for [`StageLegs`]: the
 /// per-field sums from [`aggregate_usage_and_counts`], with a
 /// subset-sum total dropped. Each field is summed over only
-/// the calls reporting it, so when fewer calls reported
-/// `total_tokens` than reported prompt/completion, the total
-/// undercounts tokens the parts already include; dropping it
-/// lets the footer render the fuller per-field parts instead
-/// of a confident partial total. Totals reported by at least
-/// as many calls as either part (including blind-gateway
-/// total-only responses) are kept.
+/// the calls reporting it, so the total is a complete sum
+/// only when every call that reported any token field also
+/// reported `total_tokens`; otherwise (a subset reported
+/// totals, or total-only and parts-only calls are disjoint)
+/// the total undercounts tokens the parts already include.
+/// Dropping it lets the footer render the fuller per-field
+/// parts instead of a confident partial total. Blind-gateway
+/// total-only responses survive: every reporting call
+/// reported a total.
 fn stage_usage(responses: &[Option<TokenUsage>]) -> Option<TokenUsage> {
     let (mut usage, counts) = aggregate_usage_and_counts(responses);
     if let Some(usage) = usage.as_mut() {
-        if counts.total_n < counts.prompt_n.max(counts.completion_n) {
+        let reporting_n = responses
+            .iter()
+            .flatten()
+            .filter(|u| {
+                u.prompt_tokens.is_some()
+                    || u.completion_tokens.is_some()
+                    || u.total_tokens.is_some()
+            })
+            .count() as u32;
+        if counts.total_n < reporting_n {
             usage.total_tokens = None;
         }
     }

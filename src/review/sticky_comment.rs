@@ -796,7 +796,7 @@ fn findings_in_severity_order_v3(review: &ReviewV3) -> Vec<&FindingV3> {
 /// prompt/completion parts; `—` when the stage leg is absent
 /// or reported nothing (never a fabricated zero). Totals are
 /// normalized at meta build (`synth::stage_legs` drops a
-/// subset-sum total), so a rendered total is never known to
+/// subset/disjoint-sum total), so a rendered total is never known to
 /// undercount the parts beside it.
 fn stage_token_cell(usage: Option<&crate::review::TokenUsage>) -> String {
     let Some(usage) = usage else {
