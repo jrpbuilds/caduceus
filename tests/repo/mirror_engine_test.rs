@@ -134,7 +134,7 @@ async fn setup_mirror(root: &Path) -> (BareMirror, GitRunner, Config, String, St
 #[tokio::test]
 async fn list_tree_and_blob_reads_resolve_by_oid() {
     let root = tempdir("mirror-engine-tree");
-    let (mirror, runner, _cfg, _base, head) = setup_mirror(&root).await;
+    let (mirror, runner, _cfg, base, head) = setup_mirror(&root).await;
 
     let tree = mirror.list_tree(&runner, &head).await.expect("list tree");
     let paths: Vec<&str> = tree.iter().map(|e| e.path.as_str()).collect();
@@ -185,14 +185,29 @@ async fn list_tree_and_blob_reads_resolve_by_oid() {
         .await
         .expect("read via oid");
     assert_eq!(String::from_utf8_lossy(&via_path), "world again\n");
+    // Missing-path behaviour (R-m7, de-tautologised): the
+    // listing is bound to the requested revision — main.txt's
+    // oid differs base→head — and an absent blob OID errors
+    // instead of fabricating content.
+    let base_tree = mirror
+        .list_tree(&runner, &base)
+        .await
+        .expect("list base tree");
+    let base_main = base_tree
+        .iter()
+        .find(|e| e.path == "main.txt")
+        .expect("base main entry");
+    let head_main = tree
+        .iter()
+        .find(|e| e.path == "main.txt")
+        .expect("head main entry");
+    assert_ne!(
+        base_main.oid, head_main.oid,
+        "listing must be revision-bound"
+    );
     assert!(
-        mirror
-            .list_tree(&runner, &head)
-            .await
-            .expect("list tree")
-            .iter()
-            .all(|e| e.path != "nope.txt"),
-        "missing path must be absent from the listing"
+        mirror.read_blob(&runner, &"0".repeat(40)).await.is_err(),
+        "absent blob OID must error, never fabricate content"
     );
 }
 

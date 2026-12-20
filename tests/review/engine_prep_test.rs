@@ -1554,6 +1554,175 @@ async fn e12_build_prep_timed_bundle_matches_build_prep() {
 }
 
 #[test]
+fn prior_findings_projection_caps_at_max_prior_findings() {
+    use caduceus::review::engine::prep::{prior_findings_from, MAX_PRIOR_FINDINGS};
+
+    // C4 (prep seam): the projection takes at most
+    // MAX_PRIOR_FINDINGS, in order.
+    let findings: Vec<serde_json::Value> = (0..MAX_PRIOR_FINDINGS + 50)
+        .map(|i| {
+            serde_json::json!({
+                "id": format!("prior-{i:03}"),
+                "severity": "warning",
+                "category": "correctness",
+                "confidence": 80,
+                "title": format!("prior-title-{i:03}"),
+                "body": "body",
+                "path": "src/a.rs",
+                "line": 1,
+                "line_end": 1,
+                "symbol": null,
+                "evidence": [],
+                "repro": null,
+                "remediation": null,
+                "source_finder": "core",
+                "verifier": null,
+                "legacy": false,
+                "finder_confidence": 80,
+                "proposed_severity": null,
+                "gate": null
+            })
+        })
+        .collect();
+    let doc: caduceus::review::ReviewResultV3 = serde_json::from_value(serde_json::json!({
+        "schema_version": 3,
+        "status": "success",
+        "review": { "verdict": "pass", "summary": "s", "findings": findings },
+        "meta": {
+            "engine_version": "test-1",
+            "finder_model": null,
+            "verifier_model": null,
+            "synth_model": null,
+            "usage": null,
+            "tool_calls": 0,
+            "started_at": null,
+            "finished_at": null,
+            "migrated_from_schema_version": null
+        }
+    }))
+    .expect("v3 doc deserialises");
+
+    let projected = prior_findings_from(&doc);
+    assert_eq!(projected.len(), MAX_PRIOR_FINDINGS);
+    assert_eq!(projected[0].id, "prior-000");
+    assert_eq!(
+        projected[MAX_PRIOR_FINDINGS - 1].id,
+        format!("prior-{:03}", MAX_PRIOR_FINDINGS - 1)
+    );
+}
+
+#[tokio::test]
+async fn truncated_diff_names_listing_records_degraded_placeholder() {
+    use caduceus::config::Config;
+    use caduceus::repo::mirror::BareMirror;
+    use caduceus::review::engine::prep::{build_prep, build_prep_with_diff_names_cap};
+    use caduceus::worktree::GitRunner;
+
+    // C7: a diff-names listing truncated at the byte cap
+    // (driven through the capped seam at 8 bytes) records the
+    // degraded placeholder in the skip manifest and the run
+    // continues; the default cap on the same repo records no
+    // placeholder and lands every change.
+    let root = tempdir("prep-truncated-listing");
+    let work = root.join("work");
+    std::fs::create_dir_all(work.join("src")).expect("mkdir src");
+    run_command(
+        std::process::Command::new("git")
+            .current_dir(&work)
+            .args(["init", "-q", "-b", "main"]),
+    );
+    for name in ["a", "b", "c"] {
+        std::fs::write(
+            work.join(format!("src/{name}.rs")),
+            format!("fn {name}() {{}}\n"),
+        )
+        .expect("write base file");
+    }
+    let base = commit_all(&work, "base");
+    for name in ["a", "b", "c"] {
+        std::fs::write(
+            work.join(format!("src/{name}.rs")),
+            format!("fn {name}() {{ println!(\"x\"); }}\n"),
+        )
+        .expect("write head file");
+    }
+    let head = commit_all(&work, "head");
+
+    let remote = root.join("remote.git");
+    run_command(std::process::Command::new("git").args([
+        "clone",
+        "--bare",
+        "-q",
+        &work.to_string_lossy(),
+        &remote.to_string_lossy(),
+    ]));
+    let mut cfg = Config::test_defaults(&root);
+    cfg.repo_storage_root = root.join("repos");
+    cfg.git_timeout_seconds = 30;
+    let runner = GitRunner::new(&cfg);
+    let remote_url = format!("file://{}", remote.display());
+    let mirror = BareMirror::ensure(
+        &runner,
+        &cfg,
+        "test-owner",
+        "test-repo",
+        &remote_url,
+        "main",
+    )
+    .await
+    .expect("ensure mirror");
+    mirror.fetch_sha(&runner, &head).await.expect("fetch head");
+    let review_target = ReviewTarget {
+        repository: RepositoryId {
+            owner: "test-owner".to_string(),
+            repo: "test-repo".to_string(),
+        },
+        pull_request: 7,
+        head_sha: head.clone(),
+        base_sha: base.clone(),
+        base_ref: "main".to_string(),
+        merge_base: base.clone(),
+    };
+    let inputs = || caduceus::review::engine::prep::PrepInputs {
+        pr_title: "Title",
+        pr_body: "",
+        discussion: "",
+        prior_findings: vec![],
+        cancel: None,
+    };
+
+    let degraded = build_prep_with_diff_names_cap(&mirror, &runner, &review_target, inputs(), 8)
+        .await
+        .expect("degraded prep continues");
+    assert!(
+        degraded.skipped_files.iter().any(|s| {
+            s.path == "(changed-file listing truncated at byte cap)"
+                && s.reason == SkipReason::TooManyFiles
+                && s.bytes.is_none()
+        }),
+        "degraded placeholder recorded: {:?}",
+        degraded.skipped_files
+    );
+
+    let clean = build_prep(&mirror, &runner, &review_target, inputs())
+        .await
+        .expect("clean prep");
+    assert!(
+        !clean
+            .skipped_files
+            .iter()
+            .any(|s| s.path == "(changed-file listing truncated at byte cap)"),
+        "no placeholder at the const cap: {:?}",
+        clean.skipped_files
+    );
+    assert_eq!(
+        clean.changed_files.len(),
+        3,
+        "control repo changes all land"
+    );
+}
+
+#[test]
 fn skip_bytes_unknown_marker_wire_shape() {
     // C10: path-only skips carry explicit unknown (null);
     // content skips carry the real size; legacy numeric wire
