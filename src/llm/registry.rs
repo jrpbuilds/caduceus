@@ -42,9 +42,17 @@
 //! skipped, never poisoning the fetch. Float USD legs
 //! convert to nano-USD/Mtok by rounding (sub-nano error vs
 //! the gateway path's integer-exactness — immaterial for
-//! judged USD). `context_over_200k` / first context tier
-//! maps to the card's single long-context tier (threshold =
-//! the tier's declared size when present, else 200_000).
+//! judged USD). Prompt-size tiers map onto the fetched-card
+//! `context_tiers` mechanism: `tiers[]` context entries at
+//! their declared sizes, else `context_over_200k` as one tier
+//! at 200_000. Boundary (integration ruling with #822): ONE
+//! tier mechanism, ONE rule — fetched tiers apply strictly
+//! greater (`billable_input > threshold_tokens`, highest
+//! applicable wins); the inclusive hand-written
+//! `long_context` (`>=`) remains config-cards-only, as
+//! today. Tier entries with unrecognized/missing conditions
+//! are skipped per-tier (base card unaffected), mirroring
+//! the gateway overrides parser.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -53,7 +61,7 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
-use crate::infra::config::{AutoReviewConfig, UsdLongContextRates, UsdRateSource, UsdRates};
+use crate::infra::config::{AutoReviewConfig, UsdContextTier, UsdRateSource, UsdRates};
 use crate::infra::error::{CaduceusError, CaduceusResult};
 
 /// Registry catalog endpoint (keyless public GET).
@@ -308,37 +316,10 @@ fn usd_to_nano(value: f64) -> Option<u64> {
     Some(nano as u64)
 }
 
-/// The card's single long-context tier from
-/// `context_over_200k` (preferred) or the first context
-/// tier; non-context tiers are ignored. All-absent legs
-/// yields no tier (it would price nothing differently).
-fn long_context_of(cost: &RegistryCost) -> Option<UsdLongContextRates> {
-    let context_tier = cost.tiers.as_ref().and_then(|tiers| {
-        tiers.iter().find(|tier| {
-            tier.tier
-                .as_ref()
-                .and_then(|cond| cond.kind.as_deref())
-                .is_none_or(|kind| kind == "context")
-        })
-    });
-    let (legs, threshold) = match (cost.context_over_200k.as_deref(), context_tier) {
-        (Some(over), Some(tier)) => (
-            &over.legs,
-            tier.tier
-                .as_ref()
-                .and_then(|cond| cond.size)
-                .unwrap_or(200_000),
-        ),
-        (Some(over), None) => (&over.legs, 200_000),
-        (None, Some(tier)) => (
-            &tier.legs,
-            tier.tier
-                .as_ref()
-                .and_then(|cond| cond.size)
-                .unwrap_or(200_000),
-        ),
-        (None, None) => return None,
-    };
+/// One fetched prompt-size tier from registry legs.
+/// All-absent legs yield no tier (it would price nothing
+/// differently).
+fn tier_of(legs: &RegistryLegs, threshold_tokens: u64) -> Option<UsdContextTier> {
     if legs.input.is_none()
         && legs.output.is_none()
         && legs.cache_read.is_none()
@@ -346,14 +327,72 @@ fn long_context_of(cost: &RegistryCost) -> Option<UsdLongContextRates> {
     {
         return None;
     }
-    Some(UsdLongContextRates {
-        threshold_tokens: threshold,
+    Some(UsdContextTier {
+        threshold_tokens,
         input_nano: legs.input.and_then(usd_to_nano),
         cache_read_nano: legs.cache_read.and_then(usd_to_nano),
         cache_write_nano: legs.cache_write.and_then(usd_to_nano),
         output_nano: legs.output.and_then(usd_to_nano),
         reasoning_nano: None,
     })
+}
+
+/// Fetched prompt-size tiers for a registry entry.
+///
+/// Boundary (integration ruling with #822): registry cards
+/// are fetched cards, so they use the fetched mechanism —
+/// `context_tiers` apply STRICTLY greater
+/// (`billable_input > threshold_tokens`, highest applicable
+/// wins). The hand-written inclusive `long_context` (`>=`)
+/// stays config-cards-only; registry cards always carry
+/// `long_context: None`, so exactly one rule prices any
+/// given card.
+///
+/// Source precedence: `tiers[]` is authoritative when the
+/// key is present — entries whose sole condition is
+/// `{type: "context", size}` map at their declared size;
+/// entries with an unrecognized or missing condition are
+/// skipped PER TIER (base card unaffected), mirroring the
+/// gateway overrides parser's publisher-guidance rule.
+/// Only when `tiers` is absent does the flat
+/// `context_over_200k` leg set map, as one tier at
+/// 200_000. Tiers return sorted ascending by threshold;
+/// duplicate thresholds keep the last entry.
+fn context_tiers_of(cost: &RegistryCost) -> Vec<UsdContextTier> {
+    let mut tiers: Vec<UsdContextTier> = Vec::new();
+    if let Some(raw_tiers) = &cost.tiers {
+        for raw in raw_tiers {
+            let Some(cond) = raw.tier.as_ref() else {
+                continue;
+            };
+            if cond.kind.as_deref() != Some("context") {
+                continue;
+            }
+            let Some(threshold) = cond.size else {
+                continue;
+            };
+            if let Some(tier) = tier_of(&raw.legs, threshold) {
+                tiers.push(tier);
+            }
+        }
+    } else if let Some(over) = cost.context_over_200k.as_deref() {
+        if let Some(tier) = tier_of(&over.legs, 200_000) {
+            tiers.push(tier);
+        }
+    }
+    tiers.sort_by_key(|tier| tier.threshold_tokens);
+    let mut deduped: Vec<UsdContextTier> = Vec::new();
+    for tier in tiers {
+        if let Some(existing) = deduped
+            .iter_mut()
+            .find(|t| t.threshold_tokens == tier.threshold_tokens)
+        {
+            *existing = tier;
+        } else {
+            deduped.push(tier);
+        }
+    }
+    deduped
 }
 
 /// Parse one registry model into a persisted entry. `None`
@@ -386,7 +425,8 @@ fn parse_registry_entry(key: &str, model: &RegistryModel) -> Option<RegistryEntr
             cache_write_nano,
             output_nano,
             reasoning_nano: None,
-            long_context: long_context_of(cost),
+            long_context: None,
+            context_tiers: context_tiers_of(cost),
         },
     })
 }
