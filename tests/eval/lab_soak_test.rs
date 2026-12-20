@@ -457,20 +457,34 @@ fn budgets_for(prep: &PrepBundle, arm: Arm) -> LoopBudgets {
 
 /// CADUCEUS_LAB_SOAK_CASES filter: `all`, zone letters
 /// (`A`/`B`), or comma-separated case ids. Order follows
-/// the sorted corpus load.
+/// the sorted corpus load. Unknown tokens panic (see the
+/// validation loop below).
 fn parse_case_filter(spec: &str, cases: &[LabCase]) -> Vec<String> {
     let spec = spec.trim();
     if spec.is_empty() || spec == "all" {
         return cases.iter().map(|c| c.case_id.clone()).collect();
     }
+    // Spend-gated lane: every token must name a zone (A/B)
+    // or a loaded case id; an unknown token fails loud
+    // instead of silently widening the run (mirrors
+    // parse_arms).
+    let known: HashSet<&str> = cases.iter().map(|c| c.case_id.as_str()).collect();
     let mut wanted: HashSet<String> = HashSet::new();
     let mut zones: HashSet<String> = HashSet::new();
     for token in spec.split(',') {
         let token = token.trim();
+        if token.is_empty() {
+            continue;
+        }
         if token == "A" || token == "B" {
             zones.insert(token.to_string());
-        } else if !token.is_empty() {
+        } else if known.contains(token) {
             wanted.insert(token.to_string());
+        } else {
+            panic!(
+                "CADUCEUS_LAB_SOAK_CASES: unrecognized case token {token:?} in \
+                 {spec:?} (valid: A, B, or a loaded case id)"
+            );
         }
     }
     cases
@@ -1075,6 +1089,20 @@ fn parse_arms_rejects_unknown_tokens() {
 #[should_panic(expected = "unrecognized arm token")]
 fn parse_arms_rejects_mixed_unknown_tokens() {
     parse_arms("a,bogus");
+}
+
+#[test]
+#[should_panic(expected = "unrecognized case token")]
+fn parse_case_filter_rejects_unknown_tokens() {
+    let cases = load_cases();
+    parse_case_filter("typocase", &cases);
+}
+
+#[test]
+#[should_panic(expected = "unrecognized case token")]
+fn parse_case_filter_rejects_unknown_mixed_tokens() {
+    let cases = load_cases();
+    parse_case_filter("A,typocase", &cases);
 }
 
 fn changed_file_literal(path: &str) -> ChangedFile {
