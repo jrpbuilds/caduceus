@@ -105,6 +105,26 @@ fn caduceus_internal_marker_names_rejected() {
     assert_rejected_with(&with_pass_env("\"CADUCEUS_MY_TOKEN\""), "CADUCEUS_MY_TOKEN");
 }
 
+/// Case-insensitive deny (#829 G4): lowercase/mixed-case variants
+/// of denied names are refused exactly like the canonical forms —
+/// the deny still wins because validation runs on the pass_env
+/// entry itself, before any allowlist matching.
+#[test]
+fn denied_names_rejected_case_insensitively() {
+    for name in [
+        "github_token",
+        "gh_token",
+        "Gh_Token",
+        "caduceus_github_token",
+        "my_github_token",
+        "caduceus_llm_api_key",
+        "caduceus_my_secret",
+        "my_private_key",
+    ] {
+        assert_rejected_with(&with_pass_env(&format!("\"{name}\"")), name);
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Reserved-key collisions (design D2 item 3)
 // ---------------------------------------------------------------------------
