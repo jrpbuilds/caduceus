@@ -594,6 +594,7 @@ async fn doctor_pricing_rows_stale_and_unresolved() {
     // Stale: 25h-old cache still binds → stale rows, exact models.
     let stale_at = chrono::Utc::now().timestamp() - 25 * 3600;
     let stale = CachedPricing {
+        schema_version: PRICING_CACHE_SCHEMA_VERSION,
         fetched_at_unix: stale_at,
         models: BTreeMap::from([
             ("finder-model".to_string(), card(1, 2, 3)),
@@ -699,6 +700,7 @@ async fn doctor_rendered_pricing_lines() {
     // Stale rendered line names the exact model + stale age.
     let stale_at = chrono::Utc::now().timestamp() - 25 * 3600;
     let stale = CachedPricing {
+        schema_version: PRICING_CACHE_SCHEMA_VERSION,
         fetched_at_unix: stale_at,
         models: BTreeMap::from([("finder-model".to_string(), card(1, 2, 3))]),
     };
@@ -1406,6 +1408,7 @@ fn tiers_follow_override_fresh_stale_precedence() {
     // Stale still binds — tiers included.
     let stale_at = chrono::Utc::now().timestamp() - 10 * 86_400;
     let stale = CachedPricing {
+        schema_version: PRICING_CACHE_SCHEMA_VERSION,
         fetched_at_unix: stale_at,
         models: BTreeMap::from([("verifier-model".to_string(), tiered_verifier.clone())]),
     };

@@ -13,7 +13,7 @@ use caduceus::config::PublicationMode;
 use caduceus::infra::config::{review_usd_rates, Config, RawEnv, UsdRateSource, UsdRates};
 use caduceus::infra::error::CaduceusResult;
 use caduceus::llm::client::ChatClient;
-use caduceus::llm::pricing::{store_pricing_cache, CachedPricing};
+use caduceus::llm::pricing::{store_pricing_cache, CachedPricing, PRICING_CACHE_SCHEMA_VERSION};
 use caduceus::llm::types::{ChatRequest, ChatResponse, ToolCall};
 use caduceus::repo::mirror::BareMirror;
 use caduceus::review::engine::prep::{build_prep, PrepBundle, PrepInputs};
@@ -1090,6 +1090,7 @@ fn footer824_card(input_nano: u64, cache_read_nano: u64, output_nano: u64) -> Us
         output_nano,
         reasoning_nano: None,
         long_context: None,
+        context_tiers: Vec::new(),
     }
 }
 
@@ -1225,6 +1226,7 @@ async fn footer_judged_usd_renders_from_fetched_only_meta() {
         .mount(&gateway)
         .await;
     let cache = CachedPricing {
+        schema_version: PRICING_CACHE_SCHEMA_VERSION,
         fetched_at_unix: chrono::Utc::now().timestamp(),
         models: BTreeMap::from([
             (
