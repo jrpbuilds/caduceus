@@ -305,7 +305,7 @@ fn worker_key_refused_when_both_keys_unset() {
     }
 }
 
-/// C3: host key unset ⇒ loads (nothing to conflict with).
+/// Host key unset ⇒ loads (the dedicated worker value stands alone).
 #[test]
 fn worker_key_loads_when_host_key_unset() {
     temp_env::with_var("CADUCEUS_LLM_API_KEY", None::<&str>, || {

@@ -803,10 +803,10 @@ pub fn resolve_with_env(
         // here only — an empty value for any other entry keeps
         // the frozen PRESENT semantics below. Both-absent fails
         // loud naming both source names, never a value.
-        let value = match parent_env.get(name_os) {
-            Some(value) if !(name == WORKER_LLM_API_KEY_ENV && value.is_empty()) => value,
-            _ if name == WORKER_LLM_API_KEY_ENV => {
-                match parent_env
+        let value = if name == WORKER_LLM_API_KEY_ENV {
+            match parent_env.get(name_os).filter(|value| !value.is_empty()) {
+                Some(value) => value,
+                None => match parent_env
                     .get(OsStr::new(HOST_LLM_API_KEY_ENV))
                     .filter(|value| !value.is_empty())
                 {
@@ -818,13 +818,16 @@ pub fn resolve_with_env(
                              CADUCEUS_LLM_API_KEY to reuse the host key)"
                         )));
                     }
-                }
+                },
             }
-            Some(value) => value,
-            None => {
-                return Err(CaduceusError::Config(format!(
-                    "sandbox.pass_env name {name} not present in daemon environment"
-                )));
+        } else {
+            match parent_env.get(name_os) {
+                Some(value) => value,
+                None => {
+                    return Err(CaduceusError::Config(format!(
+                        "sandbox.pass_env name {name} not present in daemon environment"
+                    )));
+                }
             }
         };
         let value = value.to_str().ok_or_else(|| {
