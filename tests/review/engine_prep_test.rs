@@ -1265,3 +1265,202 @@ fn priority_order_hunk_first_churn_desc_prod_before_tests_deleted_last() {
         ]
     );
 }
+
+// ---- #505 prep/mirror residual e2e pins ----
+
+fn init_work_repo(root: &std::path::Path) -> std::path::PathBuf {
+    let work = root.join("work");
+    std::fs::create_dir_all(&work).expect("mkdir work");
+    run_command(
+        std::process::Command::new("git")
+            .current_dir(&work)
+            .args(["init", "-q", "-b", "main"]),
+    );
+    work
+}
+
+async fn prep_mirror_and_target(
+    root: &std::path::Path,
+    work: &std::path::Path,
+    base: &str,
+    head: &str,
+) -> (
+    caduceus::repo::mirror::BareMirror,
+    caduceus::worktree::GitRunner,
+    ReviewTarget,
+) {
+    use caduceus::config::Config;
+    use caduceus::repo::mirror::BareMirror;
+    use caduceus::worktree::GitRunner;
+
+    let remote = root.join("remote.git");
+    run_command(std::process::Command::new("git").args([
+        "clone",
+        "--bare",
+        "-q",
+        &work.to_string_lossy(),
+        &remote.to_string_lossy(),
+    ]));
+    let mut cfg = Config::test_defaults(root);
+    cfg.repo_storage_root = root.join("repos");
+    cfg.git_timeout_seconds = 30;
+    let runner = GitRunner::new(&cfg);
+    let remote_url = format!("file://{}", remote.display());
+    let mirror = BareMirror::ensure(
+        &runner,
+        &cfg,
+        "test-owner",
+        "test-repo",
+        &remote_url,
+        "main",
+    )
+    .await
+    .expect("ensure mirror");
+    mirror.fetch_sha(&runner, head).await.expect("fetch head");
+    let review_target = ReviewTarget {
+        repository: RepositoryId {
+            owner: "test-owner".to_string(),
+            repo: "test-repo".to_string(),
+        },
+        pull_request: 7,
+        head_sha: head.to_string(),
+        base_sha: base.to_string(),
+        base_ref: "main".to_string(),
+        merge_base: base.to_string(),
+    };
+    (mirror, runner, review_target)
+}
+
+async fn bundle_range(
+    root: &std::path::Path,
+    work: &std::path::Path,
+    base: &str,
+    head: &str,
+) -> PrepBundle {
+    use caduceus::review::engine::prep::{build_prep, PrepInputs};
+
+    let (mirror, runner, review_target) = prep_mirror_and_target(root, work, base, head).await;
+    build_prep(
+        &mirror,
+        &runner,
+        &review_target,
+        PrepInputs {
+            pr_title: "Title",
+            pr_body: "body",
+            discussion: "",
+            prior_findings: vec![],
+            cancel: None,
+        },
+    )
+    .await
+    .expect("build prep")
+}
+
+#[tokio::test]
+async fn build_prep_typechange_file_to_symlink_is_included() {
+    let root = tempdir("prep-typechange");
+    let work = init_work_repo(&root);
+    std::fs::write(work.join("main.txt"), "target body\n").expect("write main");
+    std::fs::write(work.join("linkme.txt"), "regular\n").expect("write linkme");
+    let base = commit_all(&work, "base");
+
+    std::fs::remove_file(work.join("linkme.txt")).expect("remove linkme");
+    std::os::unix::fs::symlink("main.txt", work.join("linkme.txt")).expect("symlink linkme");
+    let head = commit_all(&work, "head");
+
+    let bundle = bundle_range(&root, &work, &base, &head).await;
+    assert_eq!(bundle.changed_files.len(), 1, "bundle: {bundle:?}");
+    let changed = &bundle.changed_files[0];
+    assert_eq!(changed.path, "linkme.txt");
+    assert_eq!(changed.status, 'T');
+    assert_eq!(changed.orig_path, None);
+    // Git renders a typechange as a delete+create pair of diff
+    // sections WITH hunks, so the mode-only collapse does not
+    // apply: the diff is carried verbatim and the symlink
+    // target lands as the single added line.
+    assert!(
+        changed.diff.contains("deleted file mode 100644")
+            && changed.diff.contains("new file mode 120000"),
+        "typechange diff keeps both sections: {}",
+        changed.diff
+    );
+    assert_eq!(changed.added_lines.len(), 1, "changed: {changed:?}");
+    assert_eq!(changed.added_lines[0].line, 1);
+    assert_eq!(changed.added_lines[0].text, "main.txt");
+    assert!(
+        !bundle.skipped_files.iter().any(|s| s.path == "linkme.txt"),
+        "typechange must not be skipped: {:?}",
+        bundle.skipped_files
+    );
+}
+
+#[tokio::test]
+async fn build_prep_plain_rename_carries_orig_path() {
+    let root = tempdir("prep-plain-rename");
+    let work = init_work_repo(&root);
+    let body: String = (0..20).map(|i| format!("line {i}\n")).collect();
+    std::fs::write(work.join("orig.txt"), &body).expect("write orig");
+    let base = commit_all(&work, "base");
+
+    run_command(std::process::Command::new("git").current_dir(&work).args([
+        "mv",
+        "orig.txt",
+        "renamed.txt",
+    ]));
+    let head = commit_all(&work, "head");
+
+    let bundle = bundle_range(&root, &work, &base, &head).await;
+    assert_eq!(bundle.changed_files.len(), 1, "bundle: {bundle:?}");
+    let changed = &bundle.changed_files[0];
+    assert_eq!(changed.path, "renamed.txt");
+    assert_eq!(changed.status, 'R');
+    assert_eq!(changed.orig_path.as_deref(), Some("orig.txt"));
+}
+
+#[tokio::test]
+async fn build_prep_copy_surfaces_as_add() {
+    // Mirror diff-names forces --find-renames only (no copy
+    // detection): a copied file surfaces as a plain add under
+    // the new path, never a 'C' record.
+    let root = tempdir("prep-copy");
+    let work = init_work_repo(&root);
+    let body: String = (0..20).map(|i| format!("line {i}\n")).collect();
+    std::fs::write(work.join("orig.txt"), &body).expect("write orig");
+    let base = commit_all(&work, "base");
+
+    std::fs::write(work.join("copy.txt"), &body).expect("write copy");
+    let head = commit_all(&work, "head");
+
+    let bundle = bundle_range(&root, &work, &base, &head).await;
+    assert_eq!(bundle.changed_files.len(), 1, "bundle: {bundle:?}");
+    let changed = &bundle.changed_files[0];
+    assert_eq!(changed.path, "copy.txt");
+    assert_eq!(changed.status, 'A');
+    assert_eq!(changed.orig_path, None);
+}
+
+#[tokio::test]
+async fn build_prep_newline_in_filename_round_trips() {
+    let root = tempdir("prep-newline-name");
+    let work = init_work_repo(&root);
+    std::fs::write(work.join("seed.txt"), "seed\n").expect("write seed");
+    let base = commit_all(&work, "base");
+
+    std::fs::write(work.join("weird\nname.txt"), "one\ntwo\n").expect("write weird");
+    let head = commit_all(&work, "head");
+
+    let bundle = bundle_range(&root, &work, &base, &head).await;
+    let hits: Vec<_> = bundle
+        .changed_files
+        .iter()
+        .filter(|f| f.path == "weird\nname.txt")
+        .collect();
+    assert_eq!(hits.len(), 1, "bundle: {bundle:?}");
+    assert_eq!(hits[0].status, 'A');
+    let texts: Vec<&str> = hits[0]
+        .added_lines
+        .iter()
+        .map(|l| l.text.as_str())
+        .collect();
+    assert_eq!(texts, vec!["one", "two"]);
+}

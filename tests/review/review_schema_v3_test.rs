@@ -1048,6 +1048,54 @@ fn prior_findings_projection_redacts_token_shapes() {
     assert!(projected[0].title.contains("«redacted»"));
 }
 
+/// #505 residual: the projection caps at MAX_PRIOR_FINDINGS (100),
+/// keeping the first 100 findings in review order.
+#[test]
+fn prior_findings_projection_caps_at_100_in_order() {
+    let template = native_v3()
+        .review
+        .expect("native doc has review")
+        .findings
+        .into_iter()
+        .next()
+        .expect("native doc has one finding");
+    let make = |count: usize| {
+        let mut doc = native_v3();
+        doc.review.as_mut().expect("review").findings = (0..count)
+            .map(|i| {
+                let mut finding = template.clone();
+                finding.id = format!("finding-{i}");
+                finding.title = format!("title {i}");
+                finding.line = Some(i as u32 + 1);
+                finding
+            })
+            .collect();
+        doc
+    };
+
+    let capped = prior_findings_from(&make(101));
+    assert_eq!(capped.len(), 100, "101 findings must cap to 100");
+    assert_eq!(capped[0].id, "finding-0");
+    assert_eq!(capped[99].id, "finding-99");
+    assert!(
+        !capped.iter().any(|f| f.id == "finding-100"),
+        "the 101st finding must be capped out"
+    );
+
+    assert_eq!(
+        prior_findings_from(&make(100)).len(),
+        100,
+        "exactly at the cap, everything survives"
+    );
+
+    let mut bare = make(3);
+    bare.review = None;
+    assert!(
+        prior_findings_from(&bare).is_empty(),
+        "no review block projects to no prior findings"
+    );
+}
+
 // ---------------------------------------------------------------------------
 // Barkley gen-1 pins: gate_ran cross-check (S2), blind usage counts (S1)
 // ---------------------------------------------------------------------------
