@@ -165,13 +165,30 @@ fn oversized_and_missing_headers_rejected() {
 
 #[test]
 fn self_events_classify_as_self_not_hint() {
+    // Real GitHub shape: App-authored events carry the login
+    // "<slug>[bot]" (reviewer finding F1 — the bare slug alone
+    // must not be the only accepted form).
     let payload: serde_json::Value = serde_json::from_str(
-        r#"{"action":"submitted","sender":{"login":"caduceus-review","type":"Bot"}}"#,
+        r#"{"action":"submitted","sender":{"login":"caduceus-review[bot]","type":"Bot"}}"#,
     )
     .expect("fixture parses");
     let hint = caduceus::github::webhook_receiver::classify_hint(
         "pull_request_review",
         &payload,
+        "caduceus-review",
+    );
+    assert_eq!(hint.kind, HintKind::SelfEvent);
+
+    // The bare-slug form is accepted too (exclusion guard
+    // over-matching is safe: worst case a hint is lost to the
+    // reconciler backstop).
+    let bare: serde_json::Value = serde_json::from_str(
+        r#"{"action":"submitted","sender":{"login":"caduceus-review","type":"Bot"}}"#,
+    )
+    .expect("fixture parses");
+    let hint = caduceus::github::webhook_receiver::classify_hint(
+        "pull_request_review",
+        &bare,
         "caduceus-review",
     );
     assert_eq!(hint.kind, HintKind::SelfEvent);

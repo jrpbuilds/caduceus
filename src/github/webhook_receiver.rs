@@ -210,7 +210,13 @@ pub fn classify_hint(event_type: &str, payload: &serde_json::Value, app_slug: &s
         .pointer("/sender/type")
         .and_then(|v| v.as_str())
         .unwrap_or("");
-    let kind = if sender_type == "Bot" && sender_login == app_slug {
+    // GitHub attributes App-authored events to the login
+    // "<slug>[bot]"; the bare slug is accepted too — this is an
+    // exclusion guard, so over-matching only loses a hint the
+    // hourly reconciler backstops, while missing a self-event
+    // would admit the bot's own output downstream.
+    let bot_login = format!("{app_slug}[bot]");
+    let kind = if sender_type == "Bot" && (sender_login == app_slug || sender_login == bot_login) {
         HintKind::SelfEvent
     } else {
         match event_type {
