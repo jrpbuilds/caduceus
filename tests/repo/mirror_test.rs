@@ -342,3 +342,41 @@ async fn mirror_fetch_sha_is_idempotent() {
         .expect("rev_parse should resolve the fetched SHA");
     assert_eq!(oid, commit_b, "PR head SHA should still be present");
 }
+
+#[test]
+fn parse_diff_names_output_known_statuses_not_degraded() {
+    use caduceus::repo::mirror::parse_diff_names_output;
+    let (names, degraded) = parse_diff_names_output(
+        b"M\0src/a.rs\0A\0src/b.rs\0R100\0src/old.rs\0src/new.rs\0",
+        false,
+    );
+    assert!(!degraded);
+    assert_eq!(names.len(), 3);
+    assert_eq!(names[0].status, 'M');
+    assert_eq!(names[0].path, "src/a.rs");
+    assert_eq!(names[2].status, 'R');
+    assert_eq!(names[2].path, "src/new.rs");
+    assert_eq!(names[2].orig_path.as_deref(), Some("src/old.rs"));
+}
+
+#[test]
+fn parse_diff_names_output_unknown_status_degrades_at_prefix() {
+    // C11: an unknown status letter stops the parse degraded —
+    // prefix names survive, the unknown entry and everything
+    // after it are dropped (prep records its placeholder).
+    use caduceus::repo::mirror::parse_diff_names_output;
+    let (names, degraded) =
+        parse_diff_names_output(b"M\0src/a.rs\0X\0src/x.rs\0A\0src/b.rs\0", false);
+    assert!(degraded, "unknown status letter must degrade the listing");
+    assert_eq!(names.len(), 1, "only the pre-unknown prefix survives");
+    assert_eq!(names[0].path, "src/a.rs");
+}
+
+#[test]
+fn parse_diff_names_output_truncation_drops_partial_tail() {
+    use caduceus::repo::mirror::parse_diff_names_output;
+    let (names, degraded) = parse_diff_names_output(b"M\0src/a.rs\0A\0src/par", true);
+    assert!(degraded);
+    assert_eq!(names.len(), 1, "partial tail record dropped, not minted");
+    assert_eq!(names[0].path, "src/a.rs");
+}
