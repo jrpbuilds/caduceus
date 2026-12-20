@@ -167,11 +167,26 @@ fn merge_into(representative: &mut FindingV3, member: &FindingV3, exempt: bool) 
     }
 }
 
-fn sort_key(finding: &FindingV3) -> (u8, String, u32, &'static str, String, String) {
+fn sort_key(
+    finding: &FindingV3,
+) -> (
+    u8,
+    (bool, String),
+    (bool, u32),
+    &'static str,
+    String,
+    String,
+) {
+    // None path/line sort LAST within their key (step spec
+    // None-last, #829 G1): the bool probe sorts present values
+    // (false) before absent ones (true).
     (
         severity_rank(finding.severity),
-        finding.path.clone().unwrap_or_default(),
-        finding.line.unwrap_or(0),
+        (
+            finding.path.is_none(),
+            finding.path.clone().unwrap_or_default(),
+        ),
+        (finding.line.is_none(), finding.line.unwrap_or(0)),
         category_wire_name(finding.category),
         finding.title.clone(),
         finding.id.clone(),
