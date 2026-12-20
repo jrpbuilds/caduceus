@@ -1064,10 +1064,159 @@ this section.
 
 ---
 
-## Phase 4 — Check Runs (outline)
+## Phase 4 — Check Runs + harness efficiency
 
-Checks client · finalize wiring with additive state fields · cost
-footer. Inline deferred (R23).
+Status: **Accepted** (Phase 4 gate — Jake rulings 2026-12-20
+Europe/London; elaborated from the former outline). Both tracks
+below are in-phase; M3 is closed declined-by-default. Implementation
+runs as factory PR trains (Steps): drafting lanes run wide ahead of
+the serialized gate lane, which merges one stacked head at a time.
+
+Goal: publish review outcomes as GitHub Check Runs under the App
+identity, and run the locked harness-efficiency programme —
+measurement first, execution-only batching, scoped tools — without
+prompt-text, verdict, or gate-band changes outside ablation arms.
+
+### Non-goals (Phase 4)
+
+- Inline PR comments and Check Runs annotations (R23, extended by
+  ruling below: summary-only v1; annotations revive only on explicit
+  rescind of that ruling).
+- Webhooks (R49 stands unamended; X1 is a held-note with Phase 6
+  revisit — spike evidence held draft, no wiring slice in-phase).
+- Prompt-text, verdict, or gate-band changes outside ablation arms;
+  verifier/synth parallelism; deadline-policy changes (except the
+  bounded warm wait if H2 opens).
+- Exec sandbox / two-phase dispatch (Phase 5): H5 lands seam fields
+  only.
+- Any `CaptureRecord` schema change beyond the two additive
+  provenance fields in H5.
+
+### Frozen facts (verified at the merged head at this gate)
+
+- App identity landed (Phase 3); the Checks permission was granted
+  at install — no new permission request gates Track A.
+- Sticky cost footer shipped (#723, R51) behind
+  `auto_review.show_spend`; no Check Run path renders cost yet.
+  A3 is that half.
+- Tool execution is serial per reply (`loop.rs` awaits each
+  `execute_tool` in call order); lanes fan out via `join_all`
+  (`mod.rs`) under one shared absolute deadline. Usage is persisted
+  per response (`cache_read` per response in captures), so the H0
+  cache baseline needs no new plumbing.
+- Lab discipline exists: `lab_soak_test.rs` arms
+  (`Arm::Control/OrderOnly/OrderNudge`), B4 aggregator criteria,
+  paired-replay Tier-G statistics (`tests/replay/stats.rs`).
+- Prime ordering and the 256 KiB trim shipped (#841/#839): trim
+  stubs concentrate fetch demand where C2 pays (H1b premise holds).
+- The §2.5 flip landed: captures now span two engine regimes
+  (`oci` containment vs in-process). H0 baselines are therefore
+  regime-segmented (below); pooled cross-regime numbers are not
+  quoted.
+- R08 live backend is undecided (X0): recorded before A2 design
+  finalises (Phase 0 open question).
+
+### Decision-log amendments (apply in the spec PR)
+
+- R23 extended: annotations deferred with inline comments
+  (summary-only v1, ruling 2026-12-20).
+- R26: the lifecycle table below is normative from this elaboration.
+- R49 stands unamended for webhooks (X1 held-note).
+- Rulings recorded: both tracks in-phase; M3 closed
+  declined-by-default (revisit only per H4).
+
+### Steps — PR trains
+
+Trains are stacked PRs with named rebase points. Track A and Track H
+touch disjoint surfaces (publishing vs engine loop) and alternate in
+the gate queue without textual conflict; within a train, each PR
+rebases onto its parent's merged head at its gate slot. Tomorrow's
+prerequisites (#748 multi-entry blob cache, the diet stack, S4
+verifier/synth send deadlines) take the first gate slots ahead of
+H1; H0 drafting overlaps them and rebases.
+
+#### Train A — Check Runs publishing
+
+| Step | What | Where | Size | Acceptance |
+|---|---|---|---|---|
+| PR-A1 (A1+A2) | Checks client (create in-progress → update completed, App-installation scoped, bounded retry) + finalize wiring publishing/updating the check run; additive `check_run_id` state field (`#[serde(default)]`, nullable; `review_id` reserved unused, R09); R26 lifecycle table below implemented as written. One PR deliberately: the client alone is dead code, and its pins only bite against the lifecycle | `src/github/` (checks client); finalize path; state schema additive field; `tests/github/` + finalize pins | M | Wiremock pins create/update/conclusion-mapping; finalize-twice updates (never duplicate-creates); crash between create and finalize recovers next tick (completes or supersedes, never orphans silently); pre-field state files decode (`None`); sticky behaviour unchanged |
+| PR-A2 (A3) | Cost footer in the check-run summary (R51 second half): tokens + tool calls + wall time + models behind the existing `show_spend` posture | check-run render path; shared footer text with sticky where identical | S | Rendered-output pins label source consistently with the sticky footer; maximal-fixture render fits the Checks output cap alongside the collapsed section (cap pin — the interaction is designed-for, not discovered live) |
+
+Annotations are **not** a step: A4 is a deferred record under the
+R23 extension (summary-only v1). It revives only on explicit
+rescind of that ruling, as a new conditional slice after PR-A2.
+
+#### Train H — harness efficiency (locked plan, as amended)
+
+| Step | What | Where | Size | Acceptance |
+|---|---|---|---|---|
+| H0 (Slice 0 + 0b) | Measurement, no production change: per-route (provider × route × model) first-send `cache_read` matrix split by lane ordinal (core-pack-prefix nuance stated); tool-wall share; retry/429 counts; peak tool concurrency; verifier serial wall. Lab-only per-call duration taps (0b). Re-verifies the #748 blob-cache shape on current main (plan text asserted it landed; at `787762e` it was single-entry) | `tests/unit/` aggregator over exported captures/lab rows; lab taps test-side only; no `src/` behaviour change | S | Report published with every baseline stamped (engine regime × route × model id × prompt hash — regime-segmentation rule below); numbers gate H1/H2/H4 verdicts |
+| PR-H1 (Slice 1 + Slice 3 bootstrap) | M4 execution-only batching: one reply's independent tool calls execute concurrently (global subprocess semaphore ≤ 8 across lanes, in-batch single-flight dedupe), results appended strictly in call order (message sequence byte-identical given same results); per-tool delay seam (the model-latency delay fake does not instrument tool execution); kill-switch default-off; Slice 3 arm + reporting bootstrap (batching flag via `LoopBudgets`, order-digest determinism gate) | `src/review/engine/loop.rs` (execution block only); `tests/review/engine_loop_test.rs`; `tests/eval/lab_soak_test.rs` arm | M | Batch wall < sum of per-tool delays; per-call error isolation; order preserved under staggered completion; `paths_read` equality vs serial baseline. Default-on only on H0 tool-wall evidence + dogfood readout |
+| PR-H1b (C1–C3) | Scoped tools, custom in-process only (no stock binaries — verdict on architecture: checkout/exec/licensing): C1 multi-pattern search bundle (one shared cumulative byte cap PLUS per-pattern sub-caps and withheld breakdowns — aggregated secret counts are an existence oracle), C2 hunk-anchored fetch on existing validated read paths, C3 test-pairing lookup; at most one new model-visible tool name | `src/review/engine/tools.rs`; tests | M | Secret-heavy fixture pin; C1 measured against sequential search in a live paired arm (~3-pattern prior — emission accuracy degrades with fan-out); replay A/B on #246-shape cases under Slice 3 discipline. Ships after prime ordering (landed) and behind PR-H1 |
+| PR-H5 (Slice 5) | LabResult seam fields (lab envelope only: `exec_outcome`, `exec_exit_code`, `exec_duration_ms`, stdout/stderr sha256 over scrubbed text + byte length, `image_digest`, named `phase_timings_ms` fields — no free-form map; additive+defaulted = no bump, rename/retype = bump) + capture provenance (B4: additive `worker_binary_sha256` + `image_digest` on `CaptureRecord`, stamped at the persist seam) + User-Agent enumeration pin (`caduceus/<version>` already ships on LLM/pricing/GitHub clients; pin over client construction sites) | lab envelope (soak rows); capture persist seam; client construction sites; tests | S | Old rows decode (serde-default pins); dogfood capture proves stamped pin == digest (daemon/image skew currently silent — only `engine_version` recorded); digests only, never raw output |
+| H2 (Slice 2) | Decision gate, redesign-or-decline: the original spawn-sequencing premise is false by geometry (B1) — lane focus sits second in the system message, before schema and prime, so sequencing warms only the ~4.2KB core pack, never the 65–235k-token prime. Shapes that remain: (i) prompt-restructure arm (lane focus after schema, or explicit `cache_control` markers — none exist in `src/llm/` today) behind ablation, live stratified gate only (fakes cannot measure provider prefix cache), wait bounded by min(derived bound, remaining/4) charged to lane 1, lane-skip/partial-verdict abort readout; or (ii) recorded decline-by-geometry on H0 numbers. Warm-wait bound derives from H0 data, never a guessed constant | arm: `finder.rs` prompt assembly + `mod.rs` fan-out; decline: spec record only | — | Decision recorded with H0 split first-send numbers attached; no build without the arm verdict |
+| H4 (Slice 4 / M3) | **Closed declined-by-default.** The term has no agreed definition (candidates ranked in the locked plan; budget-discount reading rejected as double-counting). No PR, no criteria, no gate slot. Reopens only if 0b lab taps ever measure a shape worth defining AND the term is pinned; the decline then carries the H0 numbers as its record | spec record only | — | Decline stands unless both reopening conditions are met and recorded |
+
+Slice 3 discipline applies to every H claim (PR-H1 carries its
+bootstrap; later slices extend the aggregator, not the format):
+mechanics claims from lab fakes, behaviour claims from live paired
+replay only; ≥3 repeats per case, median + pooled with spread,
+counted-vs-billed split, retry/429 in every denominator, Tier-G
+decision before any "win" is claimed; control re-runs on model
+change (model drift expires baselines).
+
+#### Track X — records, not builds
+
+- **X0 R08 backend decision (blocks PR-A1 design finalisation
+  only).** Record the live backend (`caduceus status`): if SQLite,
+  the one-time JSON import precedes A2's state-field landing on the
+  new backend; if JSON stays, PR-A1 lands additive fields directly.
+  A1/H0 are unaffected and may draft ahead of the ruling.
+- **X1 Webhook held-note.** Webhooks stay out of 3.0.0 under R49
+  (ruling 2026-12-20). The log-only receiver spike (#836) is held
+  draft as feasibility evidence; revisit at Phase 6 scoping with
+  poll-only (120s) as the standing mechanism until then. No Phase 4
+  wiring slice exists for X1.
+
+### Check lifecycle (R26)
+
+States: `queued` → `running` → `completed` (conclusion:
+`success` | `failure` | `cancelled` | `timed_out`), plus
+`superseded` (terminal, from any non-completed state).
+
+| State \ Event | finalize begins | publish succeeds | publish fails | new review claims the PR | daemon restart |
+|---|---|---|---|---|---|
+| `queued` | → `running` (create in-progress) | — | stay `queued`, retry next tick | → `superseded` (update output to name supersession) | → `queued` (republish attempt) |
+| `running` | — | → `completed` (conclusion from verdict) | stay `running`, retry next tick | → `superseded` | → `running` (resume publish; never duplicate-create — `check_run_id` is the handle) |
+| `completed` | — | — | — | stays `completed` (historical; new run gets a new check) | — |
+| `superseded` | — | — | — | — | — |
+
+Invariants: at most one non-completed check per PR at a time;
+`check_run_id` absent (pre-A1 state files) decodes to `queued`-equivalent
+on first finalize; publish failure never fails the review itself —
+the sticky path remains the fallback surface.
+
+### Acceptance (phase)
+
+Phase 4 closes when: check runs publish on the dogfood route with
+lifecycle captures proving the R26 table (PR-A1) and the cost footer
+renders within cap (PR-A2); the H0 report is published with H1/H2/H4
+verdicts recorded (build, arm, redesign, or decline — each on its
+measurement); H5 provenance fields are proven on dogfood captures
+(pin == digest); X0 is recorded; and the Q1/Q2 rulings (webhook
+stay-out, summary-only annotations) stand in the decision log. No
+claim in the phase record exceeds its lab/Tier-G evidence.
+
+### Open questions → later gates
+
+- Annotations: revives only on explicit rescind of the summary-only
+  ruling (R23 extension); minimal-set ergonomics measured then.
+- Webhooks: Phase 6 home decision; spike #836 held as evidence.
+- M3: reopens only on Slice 0b measurement + pinned term definition.
+- Phase 5 fills the H5 LabResult seam (`exec_*` fields) — no schema
+  surgery owed there if this phase lands as specified.
+- R08 migration (if X0 lands SQLite): one-time JSON import precedes
+  PR-A1's field landing; sequencing recorded at X0.
 
 ---
 
