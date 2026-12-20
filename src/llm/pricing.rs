@@ -50,7 +50,7 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
-use crate::infra::config::{AutoReviewConfig, UsdRateSource, UsdRates};
+use crate::infra::config::{AutoReviewConfig, UsdLongContextRates, UsdRateSource, UsdRates};
 use crate::infra::error::{CaduceusError, CaduceusResult};
 
 /// Cache file name inside the state dir.
@@ -74,14 +74,32 @@ const RETRY_NOT_BEFORE_SECS: u64 = 3600;
 
 static LAST_FAILED_ATTEMPT: Mutex<Option<Instant>> = Mutex::new(None);
 
+/// On-disk cache schema version (#832): bumped only on a
+/// breaking decode change. Files written before versioning
+/// carry no field and read as version 0. Unknown-future
+/// versions are salvaged entry-by-entry (see
+/// [`load_pricing_cache`]) rather than poisoning resolution.
+pub const PRICING_CACHE_SCHEMA_VERSION: u32 = 1;
+
 /// On-disk pricing cache: raw cards plus when they were fetched.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CachedPricing {
+    #[serde(default)]
+    pub schema_version: u32,
     pub fetched_at_unix: i64,
     pub models: BTreeMap<String, UsdRates>,
 }
 
 impl CachedPricing {
+    /// A cache stamped at the current schema version.
+    pub fn new(fetched_at_unix: i64, models: BTreeMap<String, UsdRates>) -> Self {
+        Self {
+            schema_version: PRICING_CACHE_SCHEMA_VERSION,
+            fetched_at_unix,
+            models,
+        }
+    }
+
     /// Fresh iff fetched within [`PRICING_CACHE_TTL_SECS`] of
     /// `now_unix` (a future stamp — clock skew — also reads
     /// fresh rather than forcing a refetch loop).
@@ -95,15 +113,68 @@ pub fn pricing_cache_path(state_dir: &Path) -> PathBuf {
     state_dir.join(PRICING_CACHE_FILE)
 }
 
-/// Load the cache file if present and well-formed. Missing or
-/// corrupt reads as `None` (resolution falls through to
-/// unresolved) with a warning on corruption — the cache is an
-/// optimization, never a load fault.
+/// Tolerant per-entry card decode for the cache path (#832):
+/// unknown fields are ignored (the config path keeps
+/// `deny_unknown_fields` — only persisted caches drift), and
+/// an entry with a missing/malformed required leg decodes to
+/// `None` (skipped, unknown ≠ free) instead of poisoning the
+/// whole file. A malformed `long_context` drops only that
+/// tier; the base legs still salvage.
+fn decode_cache_card(value: &serde_json::Value) -> Option<UsdRates> {
+    let obj = value.as_object()?;
+    let input_nano = obj.get("input_nano")?.as_u64()?;
+    let cache_read_nano = obj.get("cache_read_nano")?.as_u64()?;
+    let output_nano = obj.get("output_nano")?.as_u64()?;
+    let long_context = obj
+        .get("long_context")
+        .and_then(|tier| serde_json::from_value::<UsdLongContextRates>(tier.clone()).ok());
+    Some(UsdRates {
+        input_nano,
+        cache_read_nano,
+        cache_write_nano: obj.get("cache_write_nano").and_then(|v| v.as_u64()),
+        output_nano,
+        reasoning_nano: obj.get("reasoning_nano").and_then(|v| v.as_u64()),
+        long_context,
+    })
+}
+
+/// Load the cache file if present. Decoding is tolerant
+/// (#832): schema version is read when present (absent = the
+/// pre-versioning 0; a future version warns and salvages
+/// known entries rather than discarding the file), and each
+/// model entry decodes independently — one bad entry never
+/// discards the rest. Missing/unreadable/corrupt reads as
+/// `None` (resolution falls through to unresolved) with a
+/// warning naming the file; the missing-file warning is
+/// suppressed while a failed refresh is throttled so the
+/// per-tick read cannot spam logs at poll cadence. The cache
+/// is an optimization, never a load fault.
 pub fn load_pricing_cache(state_dir: &Path) -> Option<CachedPricing> {
     let path = pricing_cache_path(state_dir);
-    let text = std::fs::read_to_string(&path).ok()?;
-    match serde_json::from_str::<CachedPricing>(&text) {
-        Ok(cache) => Some(cache),
+    let text = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            if !refresh_throttled() {
+                tracing::warn!(
+                    event = "usd_pricing_cache_missing",
+                    path = %path.display(),
+                    "pricing cache missing; treating as absent"
+                );
+            }
+            return None;
+        }
+        Err(err) => {
+            tracing::warn!(
+                event = "usd_pricing_cache_unreadable",
+                path = %path.display(),
+                error = %err,
+                "pricing cache unreadable; treating as absent"
+            );
+            return None;
+        }
+    };
+    let root: serde_json::Value = match serde_json::from_str(&text) {
+        Ok(value) => value,
         Err(err) => {
             tracing::warn!(
                 event = "usd_pricing_cache_corrupt",
@@ -111,9 +182,66 @@ pub fn load_pricing_cache(state_dir: &Path) -> Option<CachedPricing> {
                 error = %err,
                 "pricing cache unreadable; treating as absent"
             );
-            None
+            return None;
+        }
+    };
+    let Some(obj) = root.as_object() else {
+        tracing::warn!(
+            event = "usd_pricing_cache_corrupt",
+            path = %path.display(),
+            "pricing cache root is not an object; treating as absent"
+        );
+        return None;
+    };
+    let schema_version = obj
+        .get("schema_version")
+        .and_then(|v| v.as_u64())
+        .map(|v| u32::try_from(v).unwrap_or(u32::MAX))
+        .unwrap_or(0);
+    if schema_version > PRICING_CACHE_SCHEMA_VERSION {
+        tracing::warn!(
+            event = "usd_pricing_cache_future_version",
+            path = %path.display(),
+            version = schema_version,
+            supported = PRICING_CACHE_SCHEMA_VERSION,
+            "pricing cache schema is newer than this binary; salvaging known entries"
+        );
+    }
+    let Some(models_obj) = obj.get("models").and_then(|v| v.as_object()) else {
+        tracing::warn!(
+            event = "usd_pricing_cache_corrupt",
+            path = %path.display(),
+            "pricing cache has no models object; treating as absent"
+        );
+        return None;
+    };
+    let fetched_at_unix = obj
+        .get("fetched_at_unix")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(0);
+    let mut models = BTreeMap::new();
+    let mut skipped = 0usize;
+    for (model, entry) in models_obj {
+        match decode_cache_card(entry) {
+            Some(card) => {
+                models.insert(model.clone(), card);
+            }
+            None => skipped += 1,
         }
     }
+    if skipped > 0 {
+        tracing::warn!(
+            event = "usd_pricing_cache_entries_skipped",
+            path = %path.display(),
+            skipped = skipped,
+            "pricing cache entries skipped (malformed or unknown legs)"
+        );
+    }
+    Some(CachedPricing {
+        schema_version,
+        fetched_at_unix,
+        models,
+    })
 }
 
 /// Persist cards atomically at 0600 (shared state-write
@@ -377,10 +505,7 @@ pub async fn maybe_refresh_pricing_cache(cfg: &mut crate::infra::config::Config)
         if needs && !refresh_throttled() {
             match fetch_pricing_cards(base_url, cfg.llm.api_key.as_deref(), FETCH_TIMEOUT).await {
                 Ok(models) if !models.is_empty() => {
-                    let fresh = CachedPricing {
-                        fetched_at_unix: now_unix,
-                        models,
-                    };
+                    let fresh = CachedPricing::new(now_unix, models);
                     if let Err(err) = store_pricing_cache(&cfg.state_dir, &fresh) {
                         tracing::warn!(
                             event = "usd_pricing_cache_store_failed",

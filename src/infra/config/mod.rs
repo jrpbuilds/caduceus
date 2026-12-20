@@ -2151,10 +2151,7 @@ impl Config {
                         llm.api_key.as_deref(),
                     ) {
                         Ok(models) if !models.is_empty() => {
-                            let cache = crate::llm::pricing::CachedPricing {
-                                fetched_at_unix: now_unix,
-                                models,
-                            };
+                            let cache = crate::llm::pricing::CachedPricing::new(now_unix, models);
                             if let Err(err) =
                                 crate::llm::pricing::store_pricing_cache(&state_dir, &cache)
                             {
