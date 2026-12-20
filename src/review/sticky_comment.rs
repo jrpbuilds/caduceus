@@ -101,6 +101,14 @@ const NOTIFY_MARKER_PREFIX: &str = "<!-- caduceus-auto-review-notify";
 /// Reserved in every render's budget so it can always be appended.
 const TRUNCATION_NOTICE: &str = "_Additional findings truncated to fit the comment size limit._\n";
 
+/// Byte reserve for the collapsed-section omission note
+/// (`[N more below-threshold finding(s) omitted: sticky size
+/// cap]`): the note's worst-case length at the 100-finding
+/// merge cap, reserved alongside the collapsed heading so
+/// the note always fits when some collapsed findings are
+/// omitted (#829 F1).
+const COLLAPSED_NOTE_RESERVE: usize = 96;
+
 // ---------------------------------------------------------------------------
 // Renderer (pure)
 // ---------------------------------------------------------------------------
@@ -1229,51 +1237,50 @@ pub fn render_sticky_comment_v3(input: &RenderInputV3<'_>) -> String {
     });
     let footer_len = footer.as_ref().map_or(0, String::len);
 
-    // Confidence collapse (#829): below-threshold findings are
-    // pre-rendered into one collapsed section whose bytes are
-    // reserved up front, so its heading/count always survives
-    // the byte cap (never a false "clean"); above-threshold
-    // units budget against what remains, exactly as before.
+    // Confidence collapse (#829): below-threshold findings
+    // render inside one collapsed section after the
+    // above-threshold details. Only the heading (+ omission-
+    // note reserve) is reserved up front, so heading/count
+    // always survives the byte cap (never a false "clean");
+    // below-threshold details are admitted against the same
+    // remaining budget at emit time (#829 F1 — a pre-rendered
+    // full block could overflow the cap outright).
     // Code-browser link context (repo slug + reviewed SHA);
     // absent slug keeps plain-text locations.
     let link = input
         .repo_full_name
         .map(|repo| (repo, input.reviewed_head_sha));
     let ordered = findings_in_severity_order_v3(review);
-    let (above, collapsed_block): (Vec<&FindingV3>, Option<String>) = match input
-        .min_display_confidence
-    {
-        None => (ordered, None),
-        Some(threshold) => {
-            let (above, below): (Vec<_>, Vec<_>) =
-                ordered.into_iter().partition(|f| f.confidence >= threshold);
-            let block = if below.is_empty() {
-                None
-            } else {
-                let band = match threshold {
-                    40 => " (Medium and above)",
-                    70 => " (High only)",
-                    _ => "",
-                };
-                let mut block = format!(
+    let (above, below, collapsed_heading): (Vec<&FindingV3>, Vec<&FindingV3>, Option<String>) =
+        match input.min_display_confidence {
+            None => (ordered, Vec::new(), None),
+            Some(threshold) => {
+                let (above, below): (Vec<_>, Vec<_>) =
+                    ordered.into_iter().partition(|f| f.confidence >= threshold);
+                let heading = if below.is_empty() {
+                    None
+                } else {
+                    let band = match threshold {
+                        40 => " (Medium and above)",
+                        70 => " (High only)",
+                        _ => "",
+                    };
+                    Some(format!(
                         "<details><summary><strong>{} finding(s) below confidence {}{} — collapsed by min_display_confidence</strong></summary>\n\n",
                         below.len(),
                         threshold,
                         band,
-                    );
-                for finding in &below {
-                    block.push_str(&render_finding_details_v3(finding, link));
-                }
-                block.push_str("</details>\n\n");
-                Some(block)
-            };
-            (above, block)
-        }
-    };
-    let collapsed_len = collapsed_block.as_ref().map_or(0, String::len);
+                    ))
+                };
+                (above, below, heading)
+            }
+        };
+    let collapsed_reserve = collapsed_heading
+        .as_ref()
+        .map_or(0, |h| h.len() + COLLAPSED_NOTE_RESERVE);
 
     let reserved =
-        head.len() + TRUNCATION_NOTICE.len() + marker.len() + 2 + footer_len + collapsed_len;
+        head.len() + TRUNCATION_NOTICE.len() + marker.len() + 2 + footer_len + collapsed_reserve;
     let mut remaining = STICKY_COMMENT_MAX_BYTES.saturating_sub(reserved);
 
     let mut out = String::with_capacity(head.len() + review.summary.len());
@@ -1355,8 +1362,30 @@ pub fn render_sticky_comment_v3(input: &RenderInputV3<'_>) -> String {
             out.push_str(details);
         }
     }
-    if let Some(block) = &collapsed_block {
-        out.push_str(block);
+    if let Some(heading) = &collapsed_heading {
+        out.push_str(heading);
+        let mut admitted = 0usize;
+        for (index, finding) in below.iter().enumerate() {
+            let details = render_finding_details_v3(finding, link);
+            let note_reserve = if index + 1 < below.len() {
+                COLLAPSED_NOTE_RESERVE
+            } else {
+                0
+            };
+            if details.len() + note_reserve > remaining {
+                break;
+            }
+            out.push_str(&details);
+            remaining -= details.len();
+            admitted += 1;
+        }
+        if admitted < below.len() {
+            out.push_str(&format!(
+                "[{} more below-threshold finding(s) omitted: sticky size cap]\n\n",
+                below.len() - admitted
+            ));
+        }
+        out.push_str("</details>\n\n");
     }
     if dropped || summary_clipped {
         out.push_str(TRUNCATION_NOTICE);

@@ -1231,3 +1231,47 @@ fn all_below_threshold_keeps_collapsed_heading_visible() {
         "exact confidences preserved inside: {out}"
     );
 }
+
+#[test]
+fn huge_below_threshold_set_stays_within_sticky_cap() {
+    // F1 (#829): near the merge cap of verbose below-threshold
+    // findings, details admit against the remaining budget
+    // inside the collapsed block — the whole render stays
+    // within STICKY_COMMENT_MAX_BYTES with heading+count
+    // present and an omission note inside the block (a fully
+    // pre-rendered block would overflow the cap outright).
+    let m = meta();
+    let mut verbose = finding_at("low-000", Severity::Warning, 30);
+    verbose.body = "x".repeat(4_000);
+    let mut findings = vec![finding_at("conf-ninety", Severity::Warning, 90)];
+    for i in 0..100 {
+        let mut f = verbose.clone();
+        f.title = format!("low-{i:03}");
+        findings.push(f);
+    }
+    let review = review(findings);
+    let mut input40 = input(&review, Some(&m));
+    input40.min_display_confidence = Some(40);
+    let out = render_sticky_comment_v3(&input40);
+    assert!(
+        out.len() <= STICKY_COMMENT_MAX_BYTES,
+        "render within cap: {} bytes",
+        out.len()
+    );
+    let split = out
+        .find("100 finding(s) below confidence 40 (Medium and above)")
+        .expect("collapsed heading survives at cap");
+    let (above, below) = out.split_at(split);
+    assert!(
+        above.contains("conf-ninety"),
+        "above-threshold finding renders"
+    );
+    assert!(
+        below.contains("more below-threshold finding(s) omitted: sticky size cap"),
+        "omission noted inside the block: {below:.200}"
+    );
+    assert!(
+        below.contains("confidence 30"),
+        "admitted collapsed details carry exact confidence"
+    );
+}
