@@ -1628,9 +1628,10 @@ async fn deleted_and_mode_only_do_not_consume_changed_file_slots() {
     use caduceus::review::engine::prep::build_prep;
     use caduceus::worktree::GitRunner;
 
-    // C12: 200 deleted files (the whole MAX_CHANGED_FILES slot
-    // count) plus a mode-only change must not squeeze out the
-    // included file enumerated after them.
+    // C12: MAX_CHANGED_FILES + 2 deleted files (derived from
+    // the const, never a hardcoded count that could go vacuous
+    // if the const rises) plus a mode-only change must not
+    // squeeze out the included file enumerated after them.
     let root = tempdir("prep-slot-accounting");
     let work = root.join("work");
     std::fs::create_dir_all(&work).expect("mkdir");
@@ -1639,13 +1640,13 @@ async fn deleted_and_mode_only_do_not_consume_changed_file_slots() {
             .current_dir(&work)
             .args(["init", "-q", "-b", "main"]),
     );
-    for i in 0..200 {
+    for i in 0..(caduceus::review::engine::prep::MAX_CHANGED_FILES + 2) {
         std::fs::write(work.join(format!("a{i:03}.rs")), "x\n").expect("write deleted-to-be");
     }
     std::fs::write(work.join("m.sh"), "echo hi\n").expect("write script");
     std::fs::write(work.join("z.rs"), "fn z() {}\n").expect("write z base");
     let base = commit_all(&work, "base");
-    for i in 0..200 {
+    for i in 0..(caduceus::review::engine::prep::MAX_CHANGED_FILES + 2) {
         std::fs::remove_file(work.join(format!("a{i:03}.rs"))).expect("delete file");
     }
     {
@@ -1713,7 +1714,7 @@ async fn deleted_and_mode_only_do_not_consume_changed_file_slots() {
         .changed_files
         .iter()
         .find(|f| f.path == "z.rs")
-        .expect("included file after 200 deleted + mode-only must land");
+        .expect("included file after MAX+2 deleted + mode-only must land");
     assert!(!zed.diff.is_empty(), "included file carries its diff");
     let mode_only = bundle
         .changed_files
