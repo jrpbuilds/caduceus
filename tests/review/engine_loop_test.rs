@@ -5375,3 +5375,80 @@ async fn slow_client_exhausts_by_wall_clock_deadline() {
     let stats = correctness_stats(&capture);
     assert_eq!(stats.break_reason, CaptureLoopBreakReason::Deadline);
 }
+
+#[tokio::test]
+async fn multi_round_usage_sums_into_pooled_denominators() {
+    // H6/R-m6 (#830 P4): usage pools across EVERY loop round —
+    // per-field sums skip absent fields, per-field denominators
+    // count only responses carrying the field, and calls_total
+    // counts every pooled response (finder lanes + verifier +
+    // synth). Middle round carries completion only (partial).
+    let root = tempdir("loop-usage-summation");
+    let h = harness(&root).await;
+    let prep = prep_for(&h).await;
+    let usage = |prompt: Option<u64>, completion: Option<u64>, total: Option<u64>| {
+        Some(TokenUsage {
+            prompt_tokens: prompt,
+            completion_tokens: completion,
+            total_tokens: total,
+            ..TokenUsage::default()
+        })
+    };
+    let mut r1 = tool_response("c1", "read_file", r#"{"path":"src/main.rs"}"#);
+    r1.usage = usage(Some(100), Some(10), Some(110));
+    let mut r2 = tool_response("c2", "search", r#"{"pattern":"println"}"#);
+    r2.usage = usage(None, Some(20), None);
+    let mut r3 = json_response(FINDING_JSON);
+    r3.usage = usage(Some(300), Some(30), Some(330));
+    let client = FakeClient::laned(vec![r1, r2, r3], vec![], vec![], vec![verifier_confirmed()]);
+    let (result, capture) = run_engine(
+        &client,
+        &prep,
+        &h.tools,
+        &inputs(&h.cfg, LoopBudgets::default()),
+    )
+    .await
+    .expect("engine run");
+    let review = result.review.expect("review");
+    assert_eq!(review.findings.len(), 1, "findings: {:?}", review.findings);
+
+    // Lane level: all three loop rounds recorded, partial middle.
+    let lane = capture
+        .finder_lane_usage_responses
+        .iter()
+        .find(|row| row.lane == "core/correctness")
+        .expect("correctness lane usage row");
+    assert_eq!(lane.usage_responses.len(), 3, "two tool rounds + findings");
+    let prompts: Vec<Option<u64>> = lane
+        .usage_responses
+        .iter()
+        .map(|u| u.as_ref().and_then(|u| u.prompt_tokens))
+        .collect();
+    assert_eq!(prompts, vec![Some(100), None, Some(300)]);
+
+    // Pooled denominators: consistency with the capture vecs,
+    // exact per-field counts from the scripted rounds (every
+    // other stage's scripted response carries no usage).
+    let expected_calls = (capture.finder_usage_responses.len()
+        + capture.verifier_usage_responses.len()
+        + capture.synth_usage_responses.len()) as u32;
+    assert_eq!(result.meta.usage_calls_total, expected_calls);
+    assert_eq!(
+        result.meta.usage_prompt_n, 2,
+        "only rounds 1 and 3 carry prompt"
+    );
+    assert_eq!(
+        result.meta.usage_completion_n, 3,
+        "all three loop rounds carry completion"
+    );
+    assert_eq!(
+        result.meta.usage_total_n, 2,
+        "only rounds 1 and 3 carry total"
+    );
+
+    // Per-field sums skip the absent middle-round fields.
+    let usage = result.meta.usage.expect("usage present");
+    assert_eq!(usage.prompt_tokens, Some(400));
+    assert_eq!(usage.completion_tokens, Some(60));
+    assert_eq!(usage.total_tokens, Some(440));
+}
