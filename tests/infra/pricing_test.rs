@@ -11,12 +11,14 @@ use std::path::Path;
 use std::time::Duration;
 
 use caduceus::config::{Config, RawEnv};
-use caduceus::infra::config::{review_usd_rates, UsdRateSource, UsdRates};
+use caduceus::infra::config::{review_usd_rates, UsdContextTier, UsdRateSource, UsdRates};
 use caduceus::llm::pricing::{
     fetch_pricing_cards, load_pricing_cache, maybe_refresh_pricing_cache, models_url,
     parse_pricing_cards, pricing_cache_path, reset_refresh_throttle_for_tests, store_pricing_cache,
     CachedPricing, PRICING_CACHE_SCHEMA_VERSION, PRICING_CACHE_TTL_SECS,
 };
+use caduceus::review::engine::usd::{judge_response, CostSource};
+use caduceus::review::TokenUsage;
 use wiremock::matchers::{header, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -28,6 +30,7 @@ fn card(input_nano: u64, cache_read_nano: u64, output_nano: u64) -> UsdRates {
         output_nano,
         reasoning_nano: None,
         long_context: None,
+        context_tiers: Vec::new(),
     }
 }
 
@@ -933,4 +936,339 @@ async fn tick_refresh_without_ceiling_never_fetches() {
         0,
         "no USD ceiling → tick refresh must not fetch"
     );
+}
+
+// ---------- OpenRouter-shaped entries + override tiers (#822) ----------
+//
+// Publisher contract (docs/guides/overview/models): pricing
+// values are USD-per-token decimal strings; `"0"` is free,
+// `"-1"` prompt/completion means no fixed price (routers);
+// an `overrides[]` entry with `min_prompt_tokens` applies
+// when total prompt tokens are STRICTLY greater than the
+// threshold, only the highest applicable entry applies, and
+// absent price keys inherit the base price. Consumers skip
+// entries carrying condition fields they do not recognize.
+
+fn or_entry(id: &str, pricing: serde_json::Value) -> serde_json::Value {
+    serde_json::json!({"id": id, "pricing": pricing})
+}
+
+fn or_pricing() -> serde_json::Value {
+    serde_json::json!({
+        "prompt": "0.0000025",
+        "completion": "0.00001",
+        "input_cache_read": "0.00000025",
+        "input_cache_write": "0.000003125",
+        "internal_reasoning": "0.000005",
+    })
+}
+
+#[test]
+fn openrouter_full_card_with_overrides_parses() {
+    // Overrides listed out of order on purpose: tiers come
+    // back sorted ascending by threshold.
+    let mut pricing = or_pricing();
+    pricing["overrides"] = serde_json::json!([
+        {
+            "min_prompt_tokens": 1000000,
+            "prompt": "0.00001",
+            "input_cache_read": "0.000001",
+        },
+        {
+            "min_prompt_tokens": 200000,
+            "prompt": "0.000005",
+            "completion": "0.00002",
+        },
+    ]);
+    let payload = serde_json::json!({"data": [or_entry("or-model", pricing)]});
+    let cards = parse_pricing_cards(&payload);
+    let card = cards.get("or-model").expect("OR entry parses");
+    assert_eq!(card.input_nano, 2_500_000_000);
+    assert_eq!(card.output_nano, 10_000_000_000);
+    assert_eq!(card.cache_read_nano, 250_000_000);
+    assert_eq!(card.cache_write_nano, Some(3_125_000_000));
+    assert_eq!(card.reasoning_nano, Some(5_000_000_000));
+    assert_eq!(card.long_context, None);
+    assert_eq!(
+        card.context_tiers,
+        vec![
+            UsdContextTier {
+                threshold_tokens: 200_000,
+                input_nano: Some(5_000_000_000),
+                cache_read_nano: None,
+                cache_write_nano: None,
+                output_nano: Some(20_000_000_000),
+                reasoning_nano: None,
+            },
+            UsdContextTier {
+                threshold_tokens: 1_000_000,
+                input_nano: Some(10_000_000_000),
+                cache_read_nano: Some(1_000_000_000),
+                cache_write_nano: None,
+                output_nano: None,
+                reasoning_nano: None,
+            },
+        ]
+    );
+}
+
+fn prompt_usage(prompt_tokens: u64) -> TokenUsage {
+    TokenUsage {
+        prompt_tokens: Some(prompt_tokens),
+        completion_tokens: Some(10_000),
+        total_tokens: Some(prompt_tokens + 10_000),
+        input_uncached: Some(prompt_tokens),
+        cache_read: Some(0),
+        cache_write: Some(0),
+        output_visible: Some(10_000),
+        reasoning: Some(0),
+        reported_charged_micro_usd: None,
+        upstream_micro_usd: None,
+        is_byok: None,
+        legs_complete: true,
+        ..Default::default()
+    }
+}
+
+#[test]
+fn tier_selection_is_strictly_greater_than_threshold() {
+    let card = UsdRates {
+        input_nano: 1_000_000_000,
+        cache_read_nano: 100_000_000,
+        cache_write_nano: None,
+        output_nano: 2_000_000_000,
+        reasoning_nano: None,
+        long_context: None,
+        context_tiers: vec![
+            UsdContextTier {
+                threshold_tokens: 200_000,
+                input_nano: Some(2_000_000_000),
+                cache_read_nano: None,
+                cache_write_nano: None,
+                output_nano: None,
+                reasoning_nano: None,
+            },
+            UsdContextTier {
+                threshold_tokens: 1_000_000,
+                input_nano: Some(5_000_000_000),
+                cache_read_nano: None,
+                cache_write_nano: None,
+                output_nano: Some(9_000_000_000),
+                reasoning_nano: None,
+            },
+        ],
+    };
+    // Exactly at the threshold: base card (strictly greater).
+    // 200_000×1e9 + 10_000×2e9 = 2.2e14 nano → 220_000 µUSD.
+    let (micro, source, complete) = judge_response(Some(&prompt_usage(200_000)), Some(&card));
+    assert_eq!(micro, 220_000);
+    assert_eq!(source, CostSource::Computed);
+    assert!(complete);
+    // One token past: tier 1 input rate, output inherits base.
+    // 200_001×2e9 + 10_000×2e9 = 4.20002e14 nano → 420_002 µUSD.
+    let (micro, _, _) = judge_response(Some(&prompt_usage(200_001)), Some(&card));
+    assert_eq!(micro, 420_002);
+    // Exactly at the second threshold: tier 1 still applies.
+    // 1_000_000×2e9 + 10_000×2e9 = 2.02e15 nano → 2_020_000 µUSD.
+    let (micro, _, _) = judge_response(Some(&prompt_usage(1_000_000)), Some(&card));
+    assert_eq!(micro, 2_020_000);
+    // Past it: tier 2 wins outright (highest applicable), its
+    // output leg included.
+    // 1_000_001×5e9 + 10_000×9e9 = 5.090005e15 nano → 5_090_005 µUSD.
+    let (micro, _, _) = judge_response(Some(&prompt_usage(1_000_001)), Some(&card));
+    assert_eq!(micro, 5_090_005);
+}
+
+#[test]
+fn openrouter_skip_rules_minus_one_missing_exponent() {
+    let payload = serde_json::json!({"data": [
+        or_entry("router", serde_json::json!({
+            "prompt": "-1", "completion": "0.00001", "input_cache_read": "0.00000025",
+        })),
+        or_entry("exponent", serde_json::json!({
+            "prompt": "1e-6", "completion": "0.00001", "input_cache_read": "0.00000025",
+        })),
+        or_entry("sixteen-dp", serde_json::json!({
+            "prompt": "0.0000000000000001", "completion": "0.00001",
+            "input_cache_read": "0.00000025",
+        })),
+        or_entry("leading-dot", serde_json::json!({
+            "prompt": ".5", "completion": "0.00001", "input_cache_read": "0.00000025",
+        })),
+        or_entry("trailing-dot", serde_json::json!({
+            "prompt": "5.", "completion": "0.00001", "input_cache_read": "0.00000025",
+        })),
+        or_entry("signed", serde_json::json!({
+            "prompt": "+0.000001", "completion": "0.00001",
+            "input_cache_read": "0.00000025",
+        })),
+        or_entry("missing-cache-read", serde_json::json!({
+            "prompt": "0.0000025", "completion": "0.00001",
+        })),
+        or_entry("minimal", serde_json::json!({
+            "prompt": "0.0000025", "completion": "0.00001",
+            "input_cache_read": "0.00000025", "internal_reasoning": "-1",
+        })),
+        or_entry("free", serde_json::json!({
+            "prompt": "0", "completion": "0", "input_cache_read": "0",
+        })),
+    ]});
+    let cards = parse_pricing_cards(&payload);
+    let minimal = cards.get("minimal").expect("optional legs may be absent");
+    assert_eq!(minimal.cache_write_nano, None);
+    assert_eq!(
+        minimal.reasoning_nano, None,
+        "'-1' optional leg reads unset"
+    );
+    assert!(minimal.context_tiers.is_empty());
+    // Explicit zero is priced-free — the only free.
+    assert_eq!(
+        cards.get("free").map(|c| c.input_nano),
+        Some(0),
+        "explicit zero legs are priced-free"
+    );
+    assert_eq!(cards.len(), 2, "only minimal + free survive: {cards:?}");
+}
+
+#[test]
+fn openrouter_override_skip_rules() {
+    let mut pricing = or_pricing();
+    pricing["overrides"] = serde_json::json!([
+        {"min_prompt_tokens": 200000, "utc_start": 1630, "prompt": "0.000005"},
+        {"min_prompt_tokens": 200000, "some_future_condition": true, "prompt": "0.000005"},
+        {"min_prompt_tokens": 300000, "prompt": "garbage"},
+        {"min_prompt_tokens": 400000, "prompt": "-1", "completion": "0.00002"},
+        {"min_prompt_tokens": 500000, "request": "0.001"},
+        {"min_prompt_tokens": 600000, "prompt": "0.000006"},
+        {"min_prompt_tokens": 600000, "prompt": "0.000007"},
+        {"prompt": "0.000009"},
+        {"min_prompt_tokens": 200000.9, "completion": "0.00003"},
+    ]);
+    let payload = serde_json::json!({"data": [or_entry("or-model", pricing)]});
+    let cards = parse_pricing_cards(&payload);
+    let card = cards.get("or-model").expect("base card survives bad tiers");
+    assert_eq!(
+        card.context_tiers,
+        vec![
+            // Fractional threshold floors (strict semantics stay exact).
+            UsdContextTier {
+                threshold_tokens: 200_000,
+                input_nano: None,
+                cache_read_nano: None,
+                cache_write_nano: None,
+                output_nano: Some(30_000_000_000),
+                reasoning_nano: None,
+            },
+            // "-1" leg inherits base; the entry still applies.
+            UsdContextTier {
+                threshold_tokens: 400_000,
+                input_nano: None,
+                cache_read_nano: None,
+                cache_write_nano: None,
+                output_nano: Some(20_000_000_000),
+                reasoning_nano: None,
+            },
+            // Duplicate threshold: last entry wins.
+            UsdContextTier {
+                threshold_tokens: 600_000,
+                input_nano: Some(7_000_000_000),
+                cache_read_nano: None,
+                cache_write_nano: None,
+                output_nano: None,
+                reasoning_nano: None,
+            },
+        ]
+    );
+}
+
+fn tiered_card(input_nano: u64) -> UsdRates {
+    UsdRates {
+        input_nano,
+        cache_read_nano: 2,
+        cache_write_nano: None,
+        output_nano: 3,
+        reasoning_nano: None,
+        long_context: None,
+        context_tiers: vec![UsdContextTier {
+            threshold_tokens: 200_000,
+            input_nano: Some(input_nano * 2),
+            cache_read_nano: None,
+            cache_write_nano: None,
+            output_nano: None,
+            reasoning_nano: None,
+        }],
+    }
+}
+
+#[test]
+fn tiers_follow_override_fresh_stale_precedence() {
+    let tiered_finder = tiered_card(999);
+    let tiered_verifier = tiered_card(111);
+    // Fresh: config override still pins the finder; the
+    // tiered fetched card fills the verifier gap intact.
+    let cache = fresh_cache(BTreeMap::from([
+        ("finder-model".to_string(), tiered_finder.clone()),
+        ("verifier-model".to_string(), tiered_verifier.clone()),
+    ]));
+    let cfg = load_with_cache(
+        "  usd_ceiling: 1.50\n  usd_rates:\n    \
+         finder-model: { input: \"0.30\", cache_read: \"0.006\", output: \"1.20\" }\n",
+        Some("finder-model"),
+        Some("verifier-model"),
+        Some(&cache),
+    )
+    .expect("ceiling resolves from mixed sources");
+    let rates = review_usd_rates(&cfg).expect("rates");
+    assert_eq!(
+        rates["finder-model"],
+        card(300_000_000, 6_000_000, 1_200_000_000)
+    );
+    assert_eq!(rates["verifier-model"], tiered_verifier);
+    // Stale still binds — tiers included.
+    let stale_at = chrono::Utc::now().timestamp() - 10 * 86_400;
+    let stale = CachedPricing {
+        fetched_at_unix: stale_at,
+        models: BTreeMap::from([("verifier-model".to_string(), tiered_verifier.clone())]),
+    };
+    let cfg = load_with_cache(
+        "  usd_ceiling: 1.50\n",
+        Some("verifier-model"),
+        Some("verifier-model"),
+        Some(&stale),
+    )
+    .expect("stale tiered cache binds");
+    let rates = review_usd_rates(&cfg).expect("rates");
+    assert_eq!(rates["verifier-model"], tiered_verifier);
+    let ar = cfg.auto_review().expect("block");
+    assert_eq!(
+        ar.usd_rate_sources.get("verifier-model"),
+        Some(&UsdRateSource::Stale {
+            fetched_at_unix: stale_at
+        })
+    );
+}
+
+#[test]
+fn tiered_cache_roundtrip_and_legacy_decode() {
+    let cache = fresh_cache(BTreeMap::from([
+        ("tiered".to_string(), tiered_card(42)),
+        ("plain".to_string(), card(1, 2, 3)),
+    ]));
+    let serialized = serde_json::to_string(&cache).expect("serialize");
+    let decoded: CachedPricing = serde_json::from_str(&serialized).expect("decode");
+    assert_eq!(decoded, cache);
+    assert!(
+        !serde_json::to_string(&card(1, 2, 3))
+            .expect("serialize")
+            .contains("context_tiers"),
+        "tierless cards serialize without the tiers field"
+    );
+    // A pre-tier cache file (no context_tiers anywhere) still
+    // decodes, with empty tiers.
+    let legacy: CachedPricing = serde_json::from_str(concat!(
+        "{\"fetched_at_unix\":1,\"models\":{\"m\":",
+        "{\"input_nano\":1,\"cache_read_nano\":2,\"output_nano\":3}}}"
+    ))
+    .expect("legacy cache decodes");
+    assert!(legacy.models["m"].context_tiers.is_empty());
 }

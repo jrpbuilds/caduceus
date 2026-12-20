@@ -2976,6 +2976,7 @@ fn leg_weight_stamp_derives_milli_from_rate_cards() {
         output_nano: 1_200_000_000,
         reasoning_nano: None,
         long_context: None,
+        context_tiers: Vec::new(),
     };
     let stamp = caduceus::review::engine::capture::leg_weight_stamp(Some(&finder), None);
     assert_eq!(stamp.finder_cache_read_milli, Some(20));

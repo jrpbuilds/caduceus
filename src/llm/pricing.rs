@@ -24,6 +24,22 @@
 //!   they stay unset and the existing pricing-time defaults
 //!   absorb them (`reasoning := output`, `cache_write := input`).
 //!
+//! A second catalog shape is recognized (#822): OpenRouter's
+//! `pricing{prompt,completion,input_cache_read}` decimal
+//! USD-per-token strings convert exactly (×10^15 into nano-USD
+//! per million tokens, checked — never float; signs,
+//! exponents, and >15 fractional digits are malformed).
+//! `"-1"` prompt/completion is the publisher's no-fixed-price
+//! sentinel (router billing) and skips the entry; explicit
+//! `"0"` is priced-free here too. `pricing.overrides[]`
+//! threshold entries become `context_tiers`: an entry applies
+//! when total prompt tokens are STRICTLY greater than
+//! `min_prompt_tokens`, only the highest applicable entry
+//! applies, and absent price keys inherit the base card.
+//! Time-window (`utc_*`) entries and entries carrying
+//! unrecognized condition fields are skipped, per the
+//! publisher's consumer guidance.
+//!
 //! Cards persist to `<state_dir>/pricing-cache.json` (0600,
 //! atomic rename) with `fetched_at_unix`. Freshness is 24h:
 //! config load resolves override > fresh cache > stale cache >
@@ -50,7 +66,9 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
-use crate::infra::config::{AutoReviewConfig, UsdLongContextRates, UsdRateSource, UsdRates};
+use crate::infra::config::{
+    AutoReviewConfig, UsdContextTier, UsdLongContextRates, UsdRateSource, UsdRates,
+};
 use crate::infra::error::{CaduceusError, CaduceusResult};
 
 /// Cache file name inside the state dir.
@@ -128,6 +146,13 @@ fn decode_cache_card(value: &serde_json::Value) -> Option<UsdRates> {
     let long_context = obj
         .get("long_context")
         .and_then(|tier| serde_json::from_value::<UsdLongContextRates>(tier.clone()).ok());
+    // Fetched prompt-size tiers (#822) round-trip through the
+    // cache like every other leg; a malformed tiers payload
+    // salvages to tierless rather than dropping the card.
+    let context_tiers = obj
+        .get("context_tiers")
+        .and_then(|tiers| serde_json::from_value::<Vec<UsdContextTier>>(tiers.clone()).ok())
+        .unwrap_or_default();
     Some(UsdRates {
         input_nano,
         cache_read_nano,
@@ -135,6 +160,7 @@ fn decode_cache_card(value: &serde_json::Value) -> Option<UsdRates> {
         output_nano,
         reasoning_nano: obj.get("reasoning_nano").and_then(|v| v.as_u64()),
         long_context,
+        context_tiers,
     })
 }
 
@@ -293,12 +319,203 @@ fn parse_catalog_entry(entry: &serde_json::Value) -> Option<(String, UsdRates)> 
             output_nano,
             reasoning_nano: None,
             long_context: None,
+            context_tiers: Vec::new(),
+        },
+    ))
+}
+
+/// Exact decimal USD-per-token string → nano-USD per million
+/// tokens (×10^15), checked `u128` intermediate, never float.
+/// Rejects signs, exponents, empty integer parts, a trailing
+/// dot with no fraction, and >15 fractional digits (precision
+/// beyond nano-per-million exactness); the `"-1"`
+/// no-fixed-price sentinel rejects via its sign. Callers map
+/// `None` to skip-entry (required legs) or unset-leg
+/// (optional legs).
+fn decimal_usd_to_nano_per_million(s: &str) -> Option<u64> {
+    let (int_part, frac_part) = match s.split_once('.') {
+        Some((i, f)) => (i, f),
+        None => (s, ""),
+    };
+    if int_part.is_empty() || !int_part.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    if frac_part.len() > 15 || !frac_part.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    if s.contains('.') && frac_part.is_empty() {
+        return None;
+    }
+    let int_val: u128 = int_part.parse().ok()?;
+    let mut frac_val: u128 = if frac_part.is_empty() {
+        0
+    } else {
+        frac_part.parse().ok()?
+    };
+    for _ in frac_part.len()..15 {
+        frac_val *= 10;
+    }
+    let nano = int_val
+        .checked_mul(1_000_000_000_000_000)?
+        .checked_add(frac_val)?;
+    u64::try_from(nano).ok()
+}
+
+/// One OpenRouter price leg by key: absent, malformed, or
+/// the `"-1"` sentinel all read as `None` (the sentinel
+/// rejects in the decimal parse). Required-leg callers
+/// propagate the `None` (skip the entry); optional-leg
+/// callers keep it unset, defaulting downstream exactly
+/// like an absent experiential leg.
+fn decimal_leg(pricing: &serde_json::Value, key: &str) -> Option<u64> {
+    decimal_usd_to_nano_per_million(pricing.get(key)?.as_str()?)
+}
+
+/// One override-entry price leg, three-way: outer `None` =
+/// malformed (present but non-string or unparsable — the
+/// whole entry is skipped, fail-closed); `Some(None)` =
+/// absent or the `"-1"` sentinel (inherit the base leg);
+/// `Some(Some(v))` = priced (explicit `"0"` included).
+fn override_leg(
+    obj: &serde_json::Map<String, serde_json::Value>,
+    key: &str,
+) -> Option<Option<u64>> {
+    match obj.get(key) {
+        None => Some(None),
+        Some(v) => {
+            let s = v.as_str()?;
+            if s == "-1" {
+                Some(None)
+            } else {
+                decimal_usd_to_nano_per_million(s).map(Some)
+            }
+        }
+    }
+}
+
+/// Parse `pricing.overrides[]` into prompt-size tiers (#822).
+/// Only entries whose sole condition is `min_prompt_tokens`
+/// are mapped; `utc_*` time-window entries and entries with
+/// unrecognized keys are skipped (publisher guidance: skip
+/// entries carrying condition fields we do not recognize).
+/// Documented price keys we do not map (`request`, `image`,
+/// …) are ignored per-key. Tiers come back sorted ascending
+/// by threshold; duplicate thresholds keep the last entry.
+fn parse_override_tiers(pricing: &serde_json::Value) -> Vec<UsdContextTier> {
+    const KNOWN_KEYS: [&str; 15] = [
+        "min_prompt_tokens",
+        "utc_start",
+        "utc_end",
+        "utc_days",
+        "prompt",
+        "completion",
+        "input_cache_read",
+        "input_cache_write",
+        "internal_reasoning",
+        "request",
+        "image",
+        "web_search",
+        "audio",
+        "input_audio_cache",
+        "input_cache_write_1h",
+    ];
+    let Some(entries) = pricing.get("overrides").and_then(|v| v.as_array()) else {
+        return Vec::new();
+    };
+    let mut tiers: Vec<UsdContextTier> = Vec::new();
+    for entry in entries {
+        let Some(obj) = entry.as_object() else {
+            continue;
+        };
+        if obj.contains_key("utc_start")
+            || obj.contains_key("utc_end")
+            || obj.contains_key("utc_days")
+        {
+            continue;
+        }
+        if obj.keys().any(|k| !KNOWN_KEYS.contains(&k.as_str())) {
+            continue;
+        }
+        let Some(threshold) = obj.get("min_prompt_tokens").and_then(|v| v.as_f64()) else {
+            continue;
+        };
+        if !threshold.is_finite() || threshold < 0.0 || threshold > u64::MAX as f64 {
+            continue;
+        }
+        // Strictly-greater semantics on integer token counts:
+        // prompt > N ⟺ prompt > floor(N), so flooring is exact.
+        let threshold_tokens = threshold.floor() as u64;
+        let Some(input_nano) = override_leg(obj, "prompt") else {
+            continue;
+        };
+        let Some(cache_read_nano) = override_leg(obj, "input_cache_read") else {
+            continue;
+        };
+        let Some(cache_write_nano) = override_leg(obj, "input_cache_write") else {
+            continue;
+        };
+        let Some(output_nano) = override_leg(obj, "completion") else {
+            continue;
+        };
+        let Some(reasoning_nano) = override_leg(obj, "internal_reasoning") else {
+            continue;
+        };
+        if input_nano.is_none()
+            && cache_read_nano.is_none()
+            && cache_write_nano.is_none()
+            && output_nano.is_none()
+            && reasoning_nano.is_none()
+        {
+            continue;
+        }
+        tiers.push(UsdContextTier {
+            threshold_tokens,
+            input_nano,
+            cache_read_nano,
+            cache_write_nano,
+            output_nano,
+            reasoning_nano,
+        });
+    }
+    tiers.sort_by_key(|t| t.threshold_tokens);
+    let mut deduped: Vec<UsdContextTier> = Vec::with_capacity(tiers.len());
+    for tier in tiers {
+        match deduped.last_mut() {
+            Some(last) if last.threshold_tokens == tier.threshold_tokens => *last = tier,
+            _ => deduped.push(tier),
+        }
+    }
+    deduped
+}
+
+/// Parse one OpenRouter-shaped catalog entry (`pricing.prompt`
+/// etc. as decimal USD-per-token strings) into a rate card.
+/// Required legs (`prompt`, `completion`, `input_cache_read`)
+/// that are missing, `"-1"`, or malformed skip the entry —
+/// unknown is never free; `0` is priced-free.
+fn parse_openrouter_entry(entry: &serde_json::Value) -> Option<(String, UsdRates)> {
+    let id = entry.get("id")?.as_str()?.to_string();
+    if id.is_empty() {
+        return None;
+    }
+    let pricing = entry.get("pricing")?;
+    Some((
+        id,
+        UsdRates {
+            input_nano: decimal_leg(pricing, "prompt")?,
+            cache_read_nano: decimal_leg(pricing, "input_cache_read")?,
+            cache_write_nano: decimal_leg(pricing, "input_cache_write"),
+            output_nano: decimal_leg(pricing, "completion")?,
+            reasoning_nano: decimal_leg(pricing, "internal_reasoning"),
+            long_context: None,
+            context_tiers: parse_override_tiers(pricing),
         },
     ))
 }
 
 /// Leniently parse a `/v1/models` payload: entries that fail
-/// [`parse_catalog_entry`] are skipped, never fatal. A payload
+/// their shape's parser (`parse_catalog_entry` or
+/// `parse_openrouter_entry`) are skipped, never fatal. A payload
 /// without a `data` array yields an empty map (typed as an
 /// empty success by the caller only when the HTTP status was
 /// 200 — a 200 with no models is a gateway that prices nothing
@@ -309,7 +526,20 @@ pub fn parse_pricing_cards(payload: &serde_json::Value) -> BTreeMap<String, UsdR
         return cards;
     };
     for entry in data {
-        if let Some((id, card)) = parse_catalog_entry(entry) {
+        // Shape-sniff (#822): OpenRouter-shaped entries carry
+        // decimal-string `pricing.prompt`; the experiential
+        // gateway shape carries integer nano fields instead.
+        // A hybrid entry takes the OpenRouter reading.
+        let parsed = if entry
+            .get("pricing")
+            .and_then(|p| p.get("prompt"))
+            .is_some_and(|v| v.is_string())
+        {
+            parse_openrouter_entry(entry)
+        } else {
+            parse_catalog_entry(entry)
+        };
+        if let Some((id, card)) = parsed {
             cards.insert(id, card);
         }
     }

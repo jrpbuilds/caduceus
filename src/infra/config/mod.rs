@@ -686,6 +686,18 @@ pub struct UsdRates {
     pub reasoning_nano: Option<u64>,
     #[serde(default)]
     pub long_context: Option<UsdLongContextRates>,
+    /// Fetched prompt-size tiers (gateway `pricing.overrides`
+    /// `min_prompt_tokens` entries, #822): the tier with the
+    /// highest threshold strictly below a response's total
+    /// prompt tokens prices that response, unset legs
+    /// inheriting the base card. Empty for hand-written cards
+    /// (which use the single inclusive `long_context` tier
+    /// instead) and for tierless fetched cards; serialized
+    /// only when non-empty so tierless cards stay
+    /// byte-identical on the worker wire and in the pricing
+    /// cache, and pre-tier cache files decode as empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub context_tiers: Vec<UsdContextTier>,
 }
 
 /// Long-context tier of a standard-rate card: applies to every
@@ -695,6 +707,30 @@ pub struct UsdRates {
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct UsdLongContextRates {
+    pub threshold_tokens: u64,
+    #[serde(default)]
+    pub input_nano: Option<u64>,
+    #[serde(default)]
+    pub cache_read_nano: Option<u64>,
+    #[serde(default)]
+    pub cache_write_nano: Option<u64>,
+    #[serde(default)]
+    pub output_nano: Option<u64>,
+    #[serde(default)]
+    pub reasoning_nano: Option<u64>,
+}
+
+/// One fetched prompt-size tier of a standard-rate card
+/// (#822): applies when a response's total prompt tokens are
+/// STRICTLY greater than `threshold_tokens` (the publisher's
+/// `min_prompt_tokens` semantics — note the inclusive
+/// threshold of the hand-written `UsdLongContextRates`
+/// above); each unset leg falls back to the base card's rate
+/// for that leg. A card carries these only when fetched, and
+/// `long_context` only when hand-written — never both.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UsdContextTier {
     pub threshold_tokens: u64,
     #[serde(default)]
     pub input_nano: Option<u64>,
@@ -3067,6 +3103,7 @@ fn resolve_usd_rates(
                 output_nano,
                 reasoning_nano,
                 long_context,
+                context_tiers: Vec::new(),
             },
         );
     }

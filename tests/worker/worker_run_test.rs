@@ -892,6 +892,7 @@ async fn binary_worker_run_stamps_usd_meta_from_wire_posture() {
             output_nano: 2_000_000_000,
             reasoning_nano: None,
             long_context: None,
+            context_tiers: Vec::new(),
         },
     )]);
     let parsed = run_once(&root, &bare, &envelope, &server, "posture").await;
@@ -943,6 +944,7 @@ fn apply_usd_posture_preserves_token_ceiling_fallback() {
                 output_nano: 2_000_000_000,
                 reasoning_nano: None,
                 long_context: None,
+                context_tiers: Vec::new(),
             },
         )]),
     );
