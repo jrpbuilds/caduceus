@@ -200,7 +200,9 @@ impl GitRunner {
         // Age-gated (2× git timeout + 60s) so a runner constructed
         // while another invocation is live in this process can
         // never reap its broker dir. Best-effort: never fails
-        // construction.
+        // construction. Assumes this runner's timeout ≥ any live
+        // invocation's — true in the single-config production
+        // process, where every runner derives from the same Config.
         #[cfg(unix)]
         {
             let max_age = Duration::from_secs(timeout_seconds.saturating_mul(2).saturating_add(60));
