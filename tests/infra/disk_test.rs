@@ -319,6 +319,10 @@ fn guard_recovery_requires_margin() {
     // Breach.
     guard.refresh(&[sample(1, 0, "/state")]);
     assert!(guard.try_acquire_oci().is_err());
+    // A watchdog token minted during the breach links to the
+    // soon-to-be-cancelled root generation.
+    let breach_era_token = guard.watchdog_token();
+    assert!(breach_era_token.is_cancelled());
 
     // Recovery at exactly the floor does not re-enable.
     guard.refresh(&[sample(1, reserved_bytes, "/state")]);
@@ -338,9 +342,20 @@ fn guard_recovery_requires_margin() {
         "/state",
     )]);
     guard.try_acquire_oci().expect("recovered guard accepts");
-    // Tokens are never un-cancelled: the terminated in-flight runs
-    // stay terminated; only NEW dispatch is re-enabled.
-    assert!(guard.watchdog_token().is_cancelled());
+    // Recovery swaps in a fresh root token: tokens issued before /
+    // during the breach stay cancelled forever (terminated runs
+    // stay terminated), but tokens minted after recovery are NOT
+    // born-cancelled — otherwise every later run on this
+    // daemon-lifetime guard would start pre-cancelled (latent bug
+    // found with the 137 supervision investigation).
+    assert!(
+        breach_era_token.is_cancelled(),
+        "breach-era token stays cancelled after recovery"
+    );
+    assert!(
+        !guard.watchdog_token().is_cancelled(),
+        "post-recovery watchdog token must be fresh, not born-cancelled"
+    );
 }
 
 #[test]

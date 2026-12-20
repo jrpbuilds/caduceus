@@ -514,8 +514,13 @@ pub async fn tick(
 /// are folded in (`try_join_next`) and still-running tasks carry
 /// over to the next iteration, so admissions and dispatches keep
 /// flowing while earlier reviews run — bounded by the same pool
-/// permits and per-repo cap. `spawn_disk_sampler` is set only on
-/// the first iteration of a long-lived process.
+/// permits and per-repo cap. `first_iteration` is set only on
+/// the first iteration of a long-lived process: the disk sampler
+/// spawns and OCI startup recovery (step 3.1) runs only then.
+/// Reconciling on later iterations would tear down containers
+/// belonging to runs the retained JoinSet is still supervising
+/// (their rows read non-terminal until the cohort settles), so
+/// startup recovery is strictly once per process.
 #[allow(clippy::too_many_arguments)]
 pub async fn tick_inner(
     cfg: Config,
@@ -524,7 +529,7 @@ pub async fn tick_inner(
     cancellation: CancellationToken,
     set: &mut JoinSet<(CaduceusResult<TickOutcome>, Option<u16>)>,
     drain_all: bool,
-    spawn_disk_sampler: bool,
+    first_iteration: bool,
 ) -> CaduceusResult<TickOutcome> {
     let state_dir = cfg.state_dir.clone();
 
@@ -568,7 +573,7 @@ pub async fn tick_inner(
     //      dies with the tick: in-flight runs live only inside the
     //      tick's JoinSet drain, so coverage is exactly the
     //      in-flight window.
-    if spawn_disk_sampler && services.disk.enabled() {
+    if first_iteration && services.disk.enabled() {
         let disk_guard = Arc::clone(&services.disk);
         let sampler_cancellation = cancellation.clone();
         let sampler_cfg = cfg.clone();
@@ -675,7 +680,13 @@ pub async fn tick_inner(
     // handling and before the dispatcher can accept a new claim. The
     // identity is loaded first, then the same adapter teardown path is
     // used to converge labeled containers and durable run rows.
-    if cfg.executor_mode == crate::executor::ExecutorKind::Oci && cfg.sandbox.is_some() {
+    // First iteration only (see `tick_inner` doc): on later iterations
+    // the retained JoinSet may still be supervising runs whose rows
+    // read non-terminal, and reconcile would stop their containers.
+    if first_iteration
+        && cfg.executor_mode == crate::executor::ExecutorKind::Oci
+        && cfg.sandbox.is_some()
+    {
         // (spec NB1) An in-process engine needs no sandbox section
         // under default oci executor (52b4866); reconcile then has
         // no engine config to run with and no containers could
@@ -693,7 +704,7 @@ pub async fn tick_inner(
             cancellation.clone(),
         )
         .await?;
-    } else if cfg.executor_mode == crate::executor::ExecutorKind::Oci {
+    } else if first_iteration && cfg.executor_mode == crate::executor::ExecutorKind::Oci {
         tracing::warn!(
             event = "oci_reconcile_skipped_no_sandbox",
             "executor_mode is oci but no sandbox section is configured (in-process engine); skipping startup OCI reconciliation"

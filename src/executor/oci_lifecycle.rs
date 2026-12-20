@@ -811,6 +811,14 @@ pub async fn reconcile_installation(
         let row = rows.iter().find(|row| row.run_id == run_id).cloned();
         match row {
             Some(row) if !row.state.is_terminal() => {
+                tracing::warn!(
+                    event = "oci_reconcile_teardown",
+                    run_id = %row.run_id,
+                    container_id = %container_id,
+                    row_state = %row.state,
+                    reason = "nonterminal_row",
+                    "startup reconciliation tearing down labeled container"
+                );
                 if row.container_id.as_deref() != Some(container_id.as_str()) {
                     let _ = state.update_container_id(&row.run_id, &container_id);
                 }
@@ -831,6 +839,14 @@ pub async fn reconcile_installation(
                 .await;
             }
             Some(row) => {
+                tracing::warn!(
+                    event = "oci_reconcile_teardown",
+                    run_id = %row.run_id,
+                    container_id = %container_id,
+                    row_state = %row.state,
+                    reason = "terminal_row_container_lingers",
+                    "startup reconciliation tearing down labeled container"
+                );
                 let input = RunInput {
                     run_id: row.run_id.clone(),
                     issue_id: row.issue_id.clone(),
@@ -848,6 +864,13 @@ pub async fn reconcile_installation(
                 .await;
             }
             None => {
+                tracing::warn!(
+                    event = "oci_reconcile_teardown",
+                    run_id = %run_id,
+                    container_id = %container_id,
+                    reason = "orphan_no_row",
+                    "startup reconciliation tearing down labeled container"
+                );
                 let input = RunInput {
                     run_id,
                     issue_id: String::new(),
