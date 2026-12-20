@@ -87,14 +87,19 @@ jobs:
           # action). The Rust jobs are needed unless EVERY changed
           # file is provably docs / Python / plugin surface. Anything
           # else — including paths this list does not know about —
-          # runs the full suite. When in doubt, run it.
+          # runs the full suite. When in doubt, run it. Workflow
+          # files other than ci.yml itself are provably non-Rust
+          # (they cannot affect cargo outcomes), so they join the
+          # allowlist explicitly; ci.yml stays relevant so edits to
+          # these job definitions are exercised pre-merge, and any
+          # future workflow file defaults to relevant.
           base_sha="${{ github.event.pull_request.base.sha }}"
           head_sha="${{ github.event.pull_request.head.sha }}"
           merge_base="$(git merge-base "$base_sha" "$head_sha")"
           rust_needed=false
           while IFS= read -r -d '' file; do
             case "$file" in
-              *.md|docs/*|pyproject.toml|uv.lock|tests/*.py|plugin-assets/worker-bridge.py|plugin.yaml|__init__.py|skills/*)
+              *.md|docs/*|pyproject.toml|uv.lock|tests/*.py|plugin-assets/worker-bridge.py|plugin.yaml|__init__.py|skills/*|.github/workflows/codeql.yml|.github/workflows/macos.yml|.github/workflows/commit-policy.yml|.github/workflows/oci-certify.yml|.github/workflows/oci-live-nightly.yml|.github/workflows/release.yml|.github/workflows/release-worker-image.yml)
                 ;;
               *)
                 rust_needed=true
@@ -182,14 +187,19 @@ jobs:
           # action). The Rust jobs are needed unless EVERY changed
           # file is provably docs / Python / plugin surface. Anything
           # else — including paths this list does not know about —
-          # runs the full suite. When in doubt, run it.
+          # runs the full suite. When in doubt, run it. Workflow
+          # files other than ci.yml itself are provably non-Rust
+          # (they cannot affect cargo outcomes), so they join the
+          # allowlist explicitly; ci.yml stays relevant so edits to
+          # these job definitions are exercised pre-merge, and any
+          # future workflow file defaults to relevant.
           base_sha="${{ github.event.pull_request.base.sha }}"
           head_sha="${{ github.event.pull_request.head.sha }}"
           merge_base="$(git merge-base "$base_sha" "$head_sha")"
           rust_needed=false
           while IFS= read -r -d '' file; do
             case "$file" in
-              *.md|docs/*|pyproject.toml|uv.lock|tests/*.py|plugin-assets/worker-bridge.py|plugin.yaml|__init__.py|skills/*)
+              *.md|docs/*|pyproject.toml|uv.lock|tests/*.py|plugin-assets/worker-bridge.py|plugin.yaml|__init__.py|skills/*|.github/workflows/codeql.yml|.github/workflows/macos.yml|.github/workflows/commit-policy.yml|.github/workflows/oci-certify.yml|.github/workflows/oci-live-nightly.yml|.github/workflows/release.yml|.github/workflows/release-worker-image.yml)
                 ;;
               *)
                 rust_needed=true
