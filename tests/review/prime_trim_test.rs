@@ -167,3 +167,36 @@ fn prime_trim_first_file_always_verbatim() {
         "tail stub heading present"
     );
 }
+
+#[test]
+fn prime_trim_is_prefix_not_first_fit() {
+    // Mixed sizes past the file-count edge: f0 (~100 KiB) rides
+    // verbatim, f1 (~200 KiB) trips the 256 KiB budget and
+    // stubs, and f2 (~100 KiB) must stub too even though it
+    // would fit f0's leftover budget — prefix semantics, so a
+    // lower-priority later file never rides verbatim past a
+    // stubbed higher-priority one.
+    let mut files = vec![
+        changed("src/f0.rs", diff_with_marker("MARKER0", 100 * 1024), 0),
+        changed("src/f1.rs", diff_with_marker("MARKER1", 200 * 1024), 0),
+        changed("src/f2.rs", diff_with_marker("MARKER2", 100 * 1024), 0),
+    ];
+    for i in 3..16 {
+        files.push(changed(
+            &format!("src/f{i}.rs"),
+            diff_with_marker(&format!("MARKER{i}"), 16),
+            0,
+        ));
+    }
+    let user = user_of(&bundle(files));
+    assert!(user.contains("MARKER0"), "first file verbatim");
+    assert!(!user.contains("MARKER1"), "over-budget file stubbed");
+    assert!(
+        !user.contains("MARKER2"),
+        "later smaller file also stubbed (prefix, not first-fit)"
+    );
+    assert!(
+        user.contains("diff for src/f2.rs"),
+        "later file still named as stub"
+    );
+}

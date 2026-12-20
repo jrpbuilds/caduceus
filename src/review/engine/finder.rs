@@ -936,6 +936,13 @@ pub fn build_messages(
     let mut omitted = 0usize;
     let mut stubbed = 0usize;
     let mut diff_bytes = 0usize;
+    // The first verbatim file is exempt even over budget;
+    // once the budget trips, every later file stubs too
+    // (prefix semantics — prep's priority order is never
+    // inverted by a smaller later file fitting leftover
+    // budget).
+    let mut kept_any = false;
+    let mut trim_exhausted = false;
     for file in files {
         let heading = format!(
             "diff for {} ({})",
@@ -943,7 +950,10 @@ pub fn build_messages(
             file.status
         );
         let block = untrusted_block(&heading, &file.diff, secret);
-        if prime_trim && diff_bytes > 0 && diff_bytes + block.len() > PRIME_TRIM_BUDGET_BYTES {
+        if prime_trim
+            && (trim_exhausted || (kept_any && diff_bytes + block.len() > PRIME_TRIM_BUDGET_BYTES))
+        {
+            trim_exhausted = true;
             let stub_body = format!(
                 "[prime trimmed (#747 candidate): {} added line(s), {} diff bytes; \
                  use read_file/file_diff tools for the full diff]",
@@ -963,6 +973,7 @@ pub fn build_messages(
         user.push_str("\n\n");
         user.push_str(&block);
         diff_bytes += block.len();
+        kept_any = true;
     }
     if omitted > 0 {
         user.push_str(&format!(
