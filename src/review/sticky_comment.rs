@@ -363,6 +363,11 @@ pub struct RenderInputV3<'a> {
     /// engine/tool-call provenance line renders either way
     /// when `meta` is present.
     pub show_spend: bool,
+    /// Display-only confidence collapse threshold (config
+    /// `auto_review.min_display_confidence`): persisted
+    /// findings below it render inside one collapsed section
+    /// after the table/details; `None` = show all (#829).
+    pub min_display_confidence: Option<u8>,
 }
 
 fn severity_label(severity: Severity) -> &'static str {
@@ -1224,7 +1229,51 @@ pub fn render_sticky_comment_v3(input: &RenderInputV3<'_>) -> String {
     });
     let footer_len = footer.as_ref().map_or(0, String::len);
 
-    let reserved = head.len() + TRUNCATION_NOTICE.len() + marker.len() + 2 + footer_len;
+    // Confidence collapse (#829): below-threshold findings are
+    // pre-rendered into one collapsed section whose bytes are
+    // reserved up front, so its heading/count always survives
+    // the byte cap (never a false "clean"); above-threshold
+    // units budget against what remains, exactly as before.
+    // Code-browser link context (repo slug + reviewed SHA);
+    // absent slug keeps plain-text locations.
+    let link = input
+        .repo_full_name
+        .map(|repo| (repo, input.reviewed_head_sha));
+    let ordered = findings_in_severity_order_v3(review);
+    let (above, collapsed_block): (Vec<&FindingV3>, Option<String>) = match input
+        .min_display_confidence
+    {
+        None => (ordered, None),
+        Some(threshold) => {
+            let (above, below): (Vec<_>, Vec<_>) =
+                ordered.into_iter().partition(|f| f.confidence >= threshold);
+            let block = if below.is_empty() {
+                None
+            } else {
+                let band = match threshold {
+                    40 => " (Medium and above)",
+                    70 => " (High only)",
+                    _ => "",
+                };
+                let mut block = format!(
+                        "<details><summary><strong>{} finding(s) below confidence {}{} — collapsed by min_display_confidence</strong></summary>\n\n",
+                        below.len(),
+                        threshold,
+                        band,
+                    );
+                for finding in &below {
+                    block.push_str(&render_finding_details_v3(finding, link));
+                }
+                block.push_str("</details>\n\n");
+                Some(block)
+            };
+            (above, block)
+        }
+    };
+    let collapsed_len = collapsed_block.as_ref().map_or(0, String::len);
+
+    let reserved =
+        head.len() + TRUNCATION_NOTICE.len() + marker.len() + 2 + footer_len + collapsed_len;
     let mut remaining = STICKY_COMMENT_MAX_BYTES.saturating_sub(reserved);
 
     let mut out = String::with_capacity(head.len() + review.summary.len());
@@ -1276,11 +1325,6 @@ pub fn render_sticky_comment_v3(input: &RenderInputV3<'_>) -> String {
     // row first and every details block after the table: in
     // GFM an intervening HTML block terminates the table
     // (spec M11). Order within each section is severity order.
-    // Code-browser link context (repo slug + reviewed SHA);
-    // absent slug keeps plain-text locations.
-    let link = input
-        .repo_full_name
-        .map(|repo| (repo, input.reviewed_head_sha));
     let mut units: Vec<(String, String)> = Vec::new();
     // +1 charges the blank newline emitted between the table
     // and the details blocks when any unit is admitted (spec
@@ -1290,7 +1334,7 @@ pub fn render_sticky_comment_v3(input: &RenderInputV3<'_>) -> String {
     // bordered collapsed blocks separate themselves.
     let mut units_cost = TABLE_HEADER.len() + 1;
     let mut dropped = false;
-    for finding in findings_in_severity_order_v3(review) {
+    for finding in above {
         let row = render_finding_row_v3(finding, link);
         let details = render_finding_details_v3(finding, link);
         let cost = row.len() + details.len();
@@ -1310,6 +1354,9 @@ pub fn render_sticky_comment_v3(input: &RenderInputV3<'_>) -> String {
         for (_, details) in &units {
             out.push_str(details);
         }
+    }
+    if let Some(block) = &collapsed_block {
+        out.push_str(block);
     }
     if dropped || summary_clipped {
         out.push_str(TRUNCATION_NOTICE);

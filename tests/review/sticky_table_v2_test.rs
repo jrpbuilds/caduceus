@@ -117,6 +117,7 @@ fn input<'a>(review: &'a ReviewV3, meta: Option<&'a RunMetaV3>) -> RenderInputV3
         publication_mode: PublicationMode::Update,
         repo_full_name: None,
         show_spend: true,
+        min_display_confidence: None,
     }
 }
 
@@ -1124,5 +1125,109 @@ fn spend_footer_omits_billed_equivalent_line() {
     assert!(
         !plain.contains("Billed-equivalent"),
         "no billed line without a figure"
+    );
+}
+
+fn finding_at(title: &str, severity: Severity, confidence: u8) -> FindingV3 {
+    let mut f = finding(title, severity);
+    f.confidence = confidence;
+    f
+}
+
+#[test]
+fn below_threshold_findings_collapse_into_one_end_section() {
+    // Boundaries 39/40 and 69/70 (#829): at threshold 40 the
+    // 39 lands in the collapsed section and 40 stays above;
+    // at 70 the 69 collapses and 70 stays above. Above-
+    // threshold rendering (table + details) is unchanged, and
+    // exact confidence survives in the expanded detail.
+    let m = meta();
+    let review = review(vec![
+        finding_at("conf-seventy", Severity::Warning, 70),
+        finding_at("conf-sixty-nine", Severity::Warning, 69),
+        finding_at("conf-forty", Severity::Warning, 40),
+        finding_at("conf-thirty-nine", Severity::Warning, 39),
+    ]);
+    let mut input40 = input(&review, Some(&m));
+    input40.min_display_confidence = Some(40);
+    let out40 = render_sticky_comment_v3(&input40);
+    let split = out40
+        .find("1 finding(s) below confidence 40 (Medium and above)")
+        .expect("collapsed heading at 40");
+    let (above40, below40) = out40.split_at(split);
+    assert!(
+        above40.contains("| Severity | Location | Issue |"),
+        "table present above threshold"
+    );
+    assert!(above40.contains("conf-forty"), "40 stays above");
+    assert!(!above40.contains("conf-thirty-nine"), "39 not above");
+    assert!(below40.contains("conf-thirty-nine"), "39 inside collapsed");
+    assert!(
+        below40.contains("confidence 39"),
+        "exact confidence preserved in expanded detail"
+    );
+    assert!(
+        split > out40.find("conf-forty").unwrap(),
+        "collapsed section sits after above-threshold details"
+    );
+
+    let mut input70 = input(&review, Some(&m));
+    input70.min_display_confidence = Some(70);
+    let out70 = render_sticky_comment_v3(&input70);
+    let split70 = out70
+        .find("3 finding(s) below confidence 70 (High only)")
+        .expect("collapsed heading at 70");
+    let (above70, below70) = out70.split_at(split70);
+    assert!(above70.contains("conf-seventy"), "70 stays above");
+    for title in ["conf-sixty-nine", "conf-forty", "conf-thirty-nine"] {
+        assert!(below70.contains(title), "{title} collapsed at 70");
+        assert!(!above70.contains(title), "{title} not above at 70");
+    }
+}
+
+#[test]
+fn no_below_threshold_findings_render_identical_to_unset() {
+    let m = meta();
+    let review = review(vec![
+        finding_at("conf-forty", Severity::Warning, 40),
+        finding_at("conf-seventy", Severity::Warning, 70),
+    ]);
+    let mut input40 = input(&review, Some(&m));
+    input40.min_display_confidence = Some(40);
+    assert_eq!(
+        render_sticky_comment_v3(&input40),
+        render_sticky_comment_v3(&input(&review, Some(&m))),
+        "nothing below threshold => byte-identical output"
+    );
+}
+
+#[test]
+fn all_below_threshold_keeps_collapsed_heading_visible() {
+    // Every finding below the threshold: no table renders, but
+    // the collapsed heading/count stays visible so the sticky
+    // never reads as clean.
+    let m = meta();
+    let review = review(vec![
+        finding_at("low-one", Severity::Warning, 30),
+        finding_at("low-two", Severity::Warning, 20),
+    ]);
+    let mut input40 = input(&review, Some(&m));
+    input40.min_display_confidence = Some(40);
+    let out = render_sticky_comment_v3(&input40);
+    assert!(
+        out.contains("## Auto review: FAIL"),
+        "verdict header still renders: {out}"
+    );
+    assert!(
+        !out.contains("| Severity | Location | Issue |"),
+        "no above-threshold table: {out}"
+    );
+    assert!(
+        out.contains("2 finding(s) below confidence 40 (Medium and above)"),
+        "collapsed count heading visible (never reads clean): {out}"
+    );
+    assert!(
+        out.contains("confidence 30") && out.contains("confidence 20"),
+        "exact confidences preserved inside: {out}"
     );
 }

@@ -2837,6 +2837,7 @@ async fn token_nudges_fire_at_half_and_eighty_percent() {
 fn set_small_review_ceiling(h: &mut Harness, token_ceiling: u64) {
     h.cfg.auto_review = Some(caduceus::infra::config::AutoReviewConfig {
         show_spend: false,
+        min_display_confidence: None,
         enabled: true,
         draft_pull_requests: false,
         rerun_command: "/caduceus review".to_string(),

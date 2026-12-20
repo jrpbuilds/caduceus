@@ -575,8 +575,20 @@ pub struct AutoReviewConfig {
     /// from the previous generation's. Absent key = `Update`;
     /// unknown value = hard config error (the lesson).
     pub publication_mode: PublicationMode,
-    /// Engine selector: `oci` (default) or `in_process`.
+    /// Engine selector: `in_process` (default since the §2.5
+    /// flip) or `oci` (permanently selectable rollback).
     pub engine: ReviewEngine,
+    /// Display-only confidence collapse (#829): persisted
+    /// findings with confidence BELOW this threshold render
+    /// inside one collapsed section at the end of the sticky
+    /// (count + threshold in the heading; each finding still
+    /// expandable with its exact confidence). `None` (unset) =
+    /// show all persisted findings. Band presets aligned to
+    /// the gate bands: `40` = Medium and above, `70` = High
+    /// only. Display only — no effect on gating, verdict,
+    /// ranking, or persistence. Range `0..=100`.
+    #[serde(default)]
+    pub min_display_confidence: Option<u8>,
     /// Hold back auto-review admission for heads whose CI is
     /// already known-red. Default `true`: a head with failed CI
     /// is rejected durably (never re-reviewed); pending or absent
@@ -809,6 +821,7 @@ pub struct RawAutoReviewConfig {
     pub fork_policy: Option<RawForkPolicy>,
     pub publication_mode: Option<String>,
     pub engine: Option<String>,
+    pub min_display_confidence: Option<u64>,
     pub require_ci_pass: Option<bool>,
     pub cancel_if_merged: Option<bool>,
     pub show_spend: Option<bool>,
@@ -1872,6 +1885,20 @@ impl Config {
                     ReviewEngine::InProcess
                 }
             };
+            // Display threshold (#829): absent = show all;
+            // present must fit the 0..=100 confidence scale.
+            let min_display_confidence = match raw_ar.min_display_confidence {
+                None => None,
+                Some(v) => match u8::try_from(v) {
+                    Ok(v) if v <= 100 => Some(v),
+                    _ => {
+                        errors.push(format!(
+                            "auto_review.min_display_confidence: {v} out of range (expected 0..=100)"
+                        ));
+                        None
+                    }
+                },
+            };
             let merge_poll_interval_seconds = raw_ar
                 .merge_poll_interval_seconds
                 .unwrap_or(DEFAULT_MERGE_POLL_INTERVAL_SECONDS);
@@ -1949,6 +1976,7 @@ impl Config {
                 fork_policy,
                 publication_mode,
                 engine,
+                min_display_confidence,
                 // Default ON — skip known-red revisions (pending
                 // CI admits; see the field doc).
                 require_ci_pass: raw_ar.require_ci_pass.unwrap_or(true),
@@ -2819,6 +2847,7 @@ impl Config {
             fork_policy: None,
             publication_mode: PublicationMode::Update,
             engine: ReviewEngine::InProcess,
+            min_display_confidence: None,
             require_ci_pass: true,
             cancel_if_merged: DEFAULT_CANCEL_IF_MERGED,
             show_spend: false,

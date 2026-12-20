@@ -114,3 +114,30 @@ fn unknown_engine_value_is_hard_error() {
         other => panic!("expected CaduceusError::Config; got: {other:?}"),
     }
 }
+
+#[test]
+fn min_display_confidence_resolution_and_range() {
+    // Absent = unset (show all persisted findings).
+    let cfg = load(&oci_body("")).expect("config loads");
+    let ar = cfg.auto_review().expect("auto_review block present");
+    assert_eq!(ar.min_display_confidence, None);
+
+    for (line, want) in [
+        ("  min_display_confidence: 0\n", Some(0)),
+        ("  min_display_confidence: 40\n", Some(40)),
+        ("  min_display_confidence: 70\n", Some(70)),
+        ("  min_display_confidence: 100\n", Some(100)),
+    ] {
+        let cfg = load(&oci_body(line)).expect("config loads");
+        let ar = cfg.auto_review().expect("auto_review block present");
+        assert_eq!(ar.min_display_confidence, want, "line: {line:?}");
+    }
+
+    let err = load(&oci_body("  min_display_confidence: 101\n")).expect_err("101 is out of range");
+    match &err {
+        CaduceusError::Config(msg) => {
+            assert!(msg.contains("min_display_confidence"), "error: {msg:?}")
+        }
+        other => panic!("expected CaduceusError::Config; got: {other:?}"),
+    }
+}

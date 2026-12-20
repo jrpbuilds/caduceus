@@ -659,6 +659,7 @@ async fn tick_fixture(label: &str) -> TickFixture {
     cfg.worker_command = vec!["/bin/true".to_string()];
     cfg.auto_review = Some(AutoReviewConfig {
         show_spend: false,
+        min_display_confidence: None,
         enabled: true,
         draft_pull_requests: false,
         rerun_command: "/caduceus review".to_string(),

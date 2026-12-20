@@ -455,6 +455,7 @@ fn render(meta: &RunMetaV3) -> String {
         publication_mode: PublicationMode::Update,
         repo_full_name: None,
         show_spend: true,
+        min_display_confidence: None,
     })
 }
 
