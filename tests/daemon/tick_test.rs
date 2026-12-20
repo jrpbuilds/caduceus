@@ -1317,3 +1317,227 @@ async fn run_with_config_long_lived_cancels_promptly_when_idle() {
         .await;
     assert!(matches!(joined, Ok(TickOutcome::Cancelled)), "{joined:?}");
 }
+
+#[test]
+fn tick_error_exits_only_for_terminal_class() {
+    // Gen-1 warning pin: transient tick errors warn-and-
+    // continue in the long-lived loop; only Terminal
+    // (refuse-to-operate) errors exit the process.
+    assert!(
+        !caduceus::tick::tick_error_exits(&CaduceusError::GitHubApi {
+            status: 403,
+            message: "secondary rate limit exceeded".to_string(),
+        }),
+        "secondary-rate-limit 403 (Infrastructure) must not exit the loop"
+    );
+    assert!(
+        caduceus::tick::tick_error_exits(&CaduceusError::LlmApi {
+            status: 401,
+            message: "bad credentials".to_string(),
+        }),
+        "deterministic LLM auth fault (Terminal) must exit the loop"
+    );
+    assert!(
+        !caduceus::tick::tick_error_exits(&CaduceusError::RateLimited {
+            reset_at: 60,
+            remaining: 0,
+            limit: None,
+        }),
+        "typed primary rate limit is not terminal"
+    );
+    assert!(
+        caduceus::tick::tick_error_exits(&CaduceusError::StateCorrupt {
+            path: std::path::PathBuf::from("state_meta.json"),
+            message: "parse state_meta: expected value".to_string(),
+        }),
+        "corrupt state is deterministic local: exits immediately"
+    );
+    assert!(
+        caduceus::tick::tick_error_exits(&CaduceusError::StoreVersionUnsupported {
+            backend: "json",
+            path: std::path::PathBuf::from("state_meta.json"),
+            found: 99,
+            supported: 3,
+            guidance: "upgrade or reinitialise".to_string(),
+        }),
+        "unsupported store version is deterministic local: exits immediately"
+    );
+    assert!(
+        caduceus::tick::tick_error_exits(&CaduceusError::Config("bad key".to_string())),
+        "config errors are deterministic local: exit immediately"
+    );
+}
+
+#[tokio::test]
+async fn run_with_config_long_lived_exits_after_consecutive_tick_errors() {
+    // Gen-2 warning pin: persistent transient failures must
+    // not loop forever — after MAX_CONSECUTIVE_TICK_ERRORS
+    // consecutive failed ticks the loop exits Err so the
+    // supervisor/operator sees the failure. The 403 poll
+    // fails every tick; with a 1s pace the 30-tick bound
+    // trips in roughly thirty-five seconds.
+    let base = tempfile::Builder::new()
+        .prefix("caduceus-tick-loopbound-")
+        .tempdir_in(std::env::current_dir().unwrap())
+        .expect("tempdir");
+    let root = base.path();
+    let mut cfg = tick_config(root, vec!["owner/r".to_string()], None, None);
+    cfg.poll_interval_seconds = 1;
+
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/repos/owner/r/issues"))
+        .respond_with(
+            ResponseTemplate::new(403)
+                .set_body_json(serde_json::json!({"message": "secondary rate limit exceeded"})),
+        )
+        .mount(&server)
+        .await;
+    cfg.api_base = server.uri();
+
+    let pool = Arc::new(
+        Pool::new(
+            4,
+            DrainConfig::from_seconds_and_ms(cfg.drain_timeout_seconds, cfg.backpressure_budget_ms),
+        )
+        .with_lease_store_dir(
+            cfg.state_dir.clone(),
+            Duration::from_secs(cfg.worker_lease_ttl_seconds),
+        )
+        .with_per_repo_parallelism(4),
+    );
+    let token = CancellationToken::new();
+    let joined = tokio::task::LocalSet::new()
+        .run_until(async move {
+            let handle = tokio::task::spawn_local(caduceus::tick::run_with_config(
+                cfg.clone(),
+                pool,
+                token,
+                true,
+            ));
+            tokio::time::timeout(Duration::from_secs(100), handle)
+                .await
+                .expect("loop must exit after consecutive tick errors")
+                .expect("loop task did not panic")
+        })
+        .await;
+    let err = joined.expect_err("consecutive failures must surface as Err");
+    assert!(
+        err.to_string().contains("403"),
+        "surfaced error is the persistent poll failure: {err}"
+    );
+}
+
+#[tokio::test]
+async fn run_with_config_long_lived_exits_on_corrupt_state() {
+    // Gen-2 warning pin (corrupt-state example): a permanent
+    // deterministic local tick failure (StateCorrupt on
+    // every tick) exits the loop immediately instead of
+    // warn-looping forever.
+    let base = tempfile::Builder::new()
+        .prefix("caduceus-tick-loopcorrupt-")
+        .tempdir_in(std::env::current_dir().unwrap())
+        .expect("tempdir");
+    let root = base.path();
+    let mut cfg = tick_config(root, vec!["owner/r".to_string()], None, None);
+    cfg.poll_interval_seconds = 1;
+    std::fs::create_dir_all(&cfg.state_dir).expect("state dir");
+    std::fs::write(cfg.state_dir.join("state_meta.json"), "not json{{{")
+        .expect("corrupt meta fixture");
+
+    let pool = Arc::new(
+        Pool::new(
+            4,
+            DrainConfig::from_seconds_and_ms(cfg.drain_timeout_seconds, cfg.backpressure_budget_ms),
+        )
+        .with_lease_store_dir(
+            cfg.state_dir.clone(),
+            Duration::from_secs(cfg.worker_lease_ttl_seconds),
+        )
+        .with_per_repo_parallelism(4),
+    );
+    let token = CancellationToken::new();
+    let joined = tokio::task::LocalSet::new()
+        .run_until(async move {
+            let handle = tokio::task::spawn_local(caduceus::tick::run_with_config(
+                cfg.clone(),
+                pool,
+                token,
+                true,
+            ));
+            tokio::time::timeout(Duration::from_secs(20), handle)
+                .await
+                .expect("loop must exit on persistent corrupt state")
+                .expect("loop task did not panic")
+        })
+        .await;
+    let err = joined.expect_err("corrupt state must surface as Err");
+    assert!(
+        err.to_string().contains("corrupt state file"),
+        "surfaced error names the corrupt state: {err}"
+    );
+}
+
+#[tokio::test]
+async fn run_with_config_long_lived_continues_after_tick_errors() {
+    // Regression (#750 crash-loop): a tick whose GitHub poll
+    // fails with an untyped 403 (secondary rate limit ->
+    // GitHubApi -> Infrastructure) must warn-and-continue in
+    // the long-lived loop, not exit run_with_config. Before
+    // the fix the loop broke Err on the first tick; the
+    // handle resolved Err(GitHubApi 403) long before the
+    // cancellation below.
+    let base = tempfile::Builder::new()
+        .prefix("caduceus-tick-loop403-")
+        .tempdir_in(std::env::current_dir().unwrap())
+        .expect("tempdir");
+    let root = base.path();
+    let mut cfg = tick_config(root, vec!["owner/r".to_string()], None, None);
+    cfg.poll_interval_seconds = 1;
+
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/repos/owner/r/issues"))
+        .respond_with(
+            ResponseTemplate::new(403)
+                .set_body_json(serde_json::json!({"message": "secondary rate limit exceeded"})),
+        )
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/repos/owner/r/pulls"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([])))
+        .mount(&server)
+        .await;
+    cfg.api_base = server.uri();
+
+    let pool = Arc::new(
+        Pool::new(
+            4,
+            DrainConfig::from_seconds_and_ms(cfg.drain_timeout_seconds, cfg.backpressure_budget_ms),
+        )
+        .with_lease_store_dir(
+            cfg.state_dir.clone(),
+            Duration::from_secs(cfg.worker_lease_ttl_seconds),
+        )
+        .with_per_repo_parallelism(4),
+    );
+    let token = CancellationToken::new();
+    let joined = tokio::task::LocalSet::new()
+        .run_until(async move {
+            let handle = tokio::task::spawn_local(caduceus::tick::run_with_config(
+                cfg.clone(),
+                pool,
+                token.clone(),
+                true,
+            ));
+            tokio::time::sleep(Duration::from_millis(2500)).await;
+            token.cancel();
+            tokio::time::timeout(Duration::from_secs(10), handle)
+                .await
+                .expect("loop must return promptly after cancellation")
+                .expect("loop task did not panic")
+        })
+        .await;
+    assert!(matches!(joined, Ok(TickOutcome::Cancelled)), "{joined:?}");
+}
