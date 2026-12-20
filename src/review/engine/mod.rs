@@ -1017,6 +1017,7 @@ pub async fn run_engine<C: ChatClient>(
             inputs.secret.as_deref(),
             inputs.voice_cfg,
             inputs.cancel.clone(),
+            inputs.budgets.deadline,
         )
         .await
         {
