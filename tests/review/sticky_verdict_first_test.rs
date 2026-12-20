@@ -448,6 +448,30 @@ fn footer_absent_stage_legs_render_dash_never_zero() {
 }
 
 #[test]
+fn footer_stage_cached_marked_partial_when_coverage_incomplete() {
+    // Gen-1 #815 warning: stage cached sums share the pooled
+    // coverage signal — when any response lacked a cache-read
+    // leg, stage cells are `~`-marked exactly like the Total
+    // cell, never exact-looking partial sums.
+    let review = pass_review(vec![finding("w", Severity::Warning)]);
+    let mut m = meta();
+    m.finder_usage = Some(stage_usage(1_234));
+    m.finder_usage.as_mut().expect("finder leg").cache_read = Some(321);
+    m.counted_face_tokens = Some(1_469_134);
+    m.cached_read_tokens = 321;
+    m.cached_read_incomplete_n = 1;
+    let a = render_sticky_comment_v3(&input(&review, Some(&m)));
+    assert!(
+        a.contains("| Finder | `test-model` | 1,234 | ~321 |"),
+        "stage cached cell marked partial:\n{a}"
+    );
+    assert!(
+        a.contains("**~321**"),
+        "total cached cell marked partial:\n{a}"
+    );
+}
+
+#[test]
 fn footer_totals_identical_with_and_without_stage_legs() {
     // #682 pin 3: stage legs never move the pooled totals —
     // Total row and judged-spend line are identical with and

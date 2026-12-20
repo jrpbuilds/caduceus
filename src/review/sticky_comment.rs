@@ -1076,13 +1076,24 @@ pub fn render_sticky_comment_v3(input: &RenderInputV3<'_>) -> String {
                 footer.push_str("| Stage | Model | Tokens | Cached |\n");
                 footer.push_str("| --- | --- | --- | --- |\n");
             }
+            // Stage cached cells share the pooled coverage
+            // signal (gen-1 #815 warning): legs carry no
+            // per-stage coverage bit, so every stage sum is
+            // `~`-marked whenever any response lacked a
+            // cache-read leg — the same condition that marks
+            // the Total cell, keeping the table consistent.
+            let cached_partial = meta.cached_read_incomplete_n > 0;
             let stage_row = |stage: &str,
                              model: &Option<String>,
                              usage: &Option<crate::review::TokenUsage>,
                              usd_micro: Option<u64>| {
                 let tokens = stage_token_cell(usage.as_ref());
                 let cached = match usage.as_ref().and_then(|u| u.cache_read) {
-                    Some(v) => crate::review::engine::usd::group_thousands(v),
+                    Some(v) => format!(
+                        "{}{}",
+                        if cached_partial { "~" } else { "" },
+                        crate::review::engine::usd::group_thousands(v)
+                    ),
                     None => "—".to_string(),
                 };
                 if show_usd {
@@ -1119,24 +1130,26 @@ pub fn render_sticky_comment_v3(input: &RenderInputV3<'_>) -> String {
                 &meta.synth_usage,
                 meta.synth_usd_micro,
             ));
-            // Pooled cached total (#811): the stamped
-            // cached-reads figure, `~`-marked when read
-            // coverage was incomplete; `—` on rows without
-            // the stamp (migrated), never a fabricated zero.
-            let total_cached = if meta.counted_face_tokens.is_some() {
-                let marker = if meta.cached_read_incomplete_n > 0 {
-                    "~"
-                } else {
-                    ""
-                };
-                format!(
-                    "{}{}",
-                    marker,
-                    crate::review::engine::usd::group_thousands(meta.cached_read_tokens)
-                )
-            } else {
-                "—".to_string()
+            // Stamped pooled cached reads (#811): gated on
+            // the Slice B stamp's presence, `~`-marked when
+            // read coverage was incomplete. Shared by the
+            // Total row and the tokens line below so the two
+            // renderings cannot drift (gen-1 #815 suggestion).
+            let stamped_cached = |meta: &crate::review::RunMetaV3| -> Option<String> {
+                meta.counted_face_tokens.as_ref().map(|_| {
+                    let marker = if meta.cached_read_incomplete_n > 0 {
+                        "~"
+                    } else {
+                        ""
+                    };
+                    format!(
+                        "{}{}",
+                        marker,
+                        crate::review::engine::usd::group_thousands(meta.cached_read_tokens)
+                    )
+                })
             };
+            let total_cached = stamped_cached(meta).unwrap_or_else(|| "—".to_string());
             if show_usd {
                 footer.push_str(&format!(
                     "| **Total** | | **{}** | **{}** | **${}** |\n",
@@ -1188,17 +1201,8 @@ pub fn render_sticky_comment_v3(input: &RenderInputV3<'_>) -> String {
                 segments.push(format!("Input {}", cell(usage.prompt_tokens)));
                 segments.push(format!("Output {}", cell(usage.completion_tokens)));
             }
-            if meta.counted_face_tokens.is_some() {
-                let marker = if meta.cached_read_incomplete_n > 0 {
-                    "~"
-                } else {
-                    ""
-                };
-                segments.push(format!(
-                    "Cached {}{}",
-                    marker,
-                    crate::review::engine::usd::group_thousands(meta.cached_read_tokens)
-                ));
+            if let Some(cached) = stamped_cached(meta) {
+                segments.push(format!("Cached {cached}"));
             }
             if !segments.is_empty() {
                 footer.push_str(&segments.join(" · "));
