@@ -8,12 +8,13 @@
 //! its middle; the token ceiling remains the hard bound on
 //! total prompt size. Cancellation is checked between rounds
 //! and calls.
-//! Enforcement is cooperative: an in-flight LLM request is not
+//! Enforcement is cooperative: finder sends race the
+//! wall-clock deadline (in-flight futures drop at the
+//! deadline, #829 I1), but an in-flight request is not
 //! selected against the cancel token, so one request can
-//! overshoot the deadline/cancel by up to the per-request
+//! still overshoot a cancel by up to the per-request
 //! timeout (300 s, D5). Outcomes stay correct (a merge cancel
-//! routes to skip once the engine returns); transport-level
-//! deadline propagation is Phase 2 work (#505, N7).
+//! routes to skip once the engine returns).
 //! Tool results are untrusted data on every round. Malformed
 //! tool-call arguments become a per-call tool error
 //! (`Rejected(InvalidArgs)`), never a whole-response failure
@@ -1574,9 +1575,26 @@ pub(crate) async fn run_finder_loop<C: ChatClient>(
         // D14: tool rounds send reasoning_effort=low until S2
         // proves high + verbatim thinking_blocks replay.
         request.reasoning_effort = Some(ReasoningEffort::Low);
-        let response: ChatResponse = match client.complete(request, inputs.cancel.clone()).await {
+        let response: ChatResponse = match super::finder::complete_with_deadline(
+            client,
+            request,
+            inputs.cancel.clone(),
+            budgets.deadline,
+        )
+        .await
+        {
             Ok(response) => response,
             Err(error) => {
+                // Deadline race lost (#829 I1): exhaustion by
+                // wall clock, not a lane failure — a genuine
+                // transport error landing after the deadline
+                // reads the same way (the launch check would
+                // have exhausted the lane next round anyway).
+                if past_deadline(&budgets) {
+                    exhausted_reason = Some("wall-clock deadline reached".to_string());
+                    break_reason = LoopBreakReason::Deadline;
+                    break;
+                }
                 return Err(super::LaneFailure::new(
                     error,
                     usage_responses,
@@ -2107,7 +2125,14 @@ pub(crate) async fn run_finder_loop<C: ChatClient>(
         // Forced-final findings emission is single-shot strict
         // JSON: reasoning_effort=none (see finder_request).
         final_request.reasoning_effort = Some(ReasoningEffort::None);
-        match client.complete(final_request, inputs.cancel.clone()).await {
+        match super::finder::complete_with_deadline(
+            client,
+            final_request,
+            inputs.cancel.clone(),
+            budgets.deadline,
+        )
+        .await
+        {
             Ok(response) => {
                 final_response = Some(response);
                 break;
