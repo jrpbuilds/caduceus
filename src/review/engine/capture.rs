@@ -76,9 +76,12 @@ use crate::review::{
 /// prompt-part/diet hooks on the usage rows, the synth usage
 /// list, per-lane cache-leg aggregates, the `budget_preset`
 /// echo, and the denormalised PR/head/merge-base trio (all
-/// serde-defaulted, visibility only); the current
-/// assignment is 13.
-pub const CAPTURE_SCHEMA_VERSION: u32 = 13;
+/// serde-defaulted, visibility only); v14 adds the #682
+/// per-stage usage/USD legs on the run meta (finder pooled /
+/// verifier / synth token aggregates plus per-stage judged
+/// micro, serde-defaulted, visibility only); the current
+/// assignment is 14.
+pub const CAPTURE_SCHEMA_VERSION: u32 = 14;
 /// Capture directory name under the daemon state dir.
 /// The store and the retention prune leg consume this
 /// const; the snapshot exclusion pins the same literal
