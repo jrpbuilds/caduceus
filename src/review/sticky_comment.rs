@@ -1047,16 +1047,20 @@ pub fn render_sticky_comment_v3(input: &RenderInputV3<'_>) -> String {
     }
 
     // Spend & tokens footer (Mockup A, #723): stage rows carry
-    // the models plus their per-stage token/USD legs (#682);
-    // absent legs render `—` (never zero), with the pooled
-    // figures in the Total row. The Judged USD column
-    // appears only when judged spend or a ceiling was recorded.
+    // the models plus their per-stage token/cached/USD legs
+    // (#682, #811); absent legs render `—` (never zero), with
+    // the pooled figures in the Total row. The Judged USD
+    // column appears only when judged spend or a ceiling was
+    // recorded. Below the table sit two compact lines (#811):
+    // the judged budget at cents level and one pooled
+    // Input/Output/Cached tokens line.
     // Rendered only when `input.show_spend` (config, default
     // off — figures stay in logs/capture); the
     // Engine/tool-calls/duration provenance line below renders
     // either way.
     let footer = input.meta.map(|meta| {
         let fmt_usd = crate::review::engine::usd::format_micro_usd;
+        let fmt_cents = crate::review::engine::usd::format_micro_usd_cents;
         let show_usd = meta.usd_ceiling_micro > 0 || meta.usd_pooled_micro > 0;
         let model_cell = |model: &Option<String>| match model {
             Some(model) => format!("`{}`", escape_table_cell(model)),
@@ -1066,28 +1070,46 @@ pub fn render_sticky_comment_v3(input: &RenderInputV3<'_>) -> String {
         if input.show_spend {
             footer.push_str("\n### 💰 Spend & tokens\n\n");
             if show_usd {
-                footer.push_str("| Stage | Model | Tokens | Judged USD |\n");
-                footer.push_str("| --- | --- | --- | --- |\n");
+                footer.push_str("| Stage | Model | Tokens | Cached | Judged USD |\n");
+                footer.push_str("| --- | --- | --- | --- | --- |\n");
             } else {
-                footer.push_str("| Stage | Model | Tokens |\n");
-                footer.push_str("| --- | --- | --- |\n");
+                footer.push_str("| Stage | Model | Tokens | Cached |\n");
+                footer.push_str("| --- | --- | --- | --- |\n");
             }
+            // Stage cached cells share the pooled coverage
+            // signal (gen-1 #815 warning): legs carry no
+            // per-stage coverage bit, so every stage sum is
+            // `~`-marked whenever any response lacked a
+            // cache-read leg — the same condition that marks
+            // the Total cell, keeping the table consistent.
+            let cached_partial = meta.cached_read_incomplete_n > 0;
             let stage_row = |stage: &str,
                              model: &Option<String>,
                              usage: &Option<crate::review::TokenUsage>,
                              usd_micro: Option<u64>| {
                 let tokens = stage_token_cell(usage.as_ref());
+                let cached = match usage.as_ref().and_then(|u| u.cache_read) {
+                    Some(v) => format!(
+                        "{}{}",
+                        if cached_partial { "~" } else { "" },
+                        crate::review::engine::usd::group_thousands(v)
+                    ),
+                    None => "—".to_string(),
+                };
                 if show_usd {
                     let usd = match usd_micro {
                         Some(micro) => format!("${}", fmt_usd(micro)),
                         None => "—".to_string(),
                     };
                     format!(
-                        "| {stage} | {} | {tokens} | {usd} |\n",
+                        "| {stage} | {} | {tokens} | {cached} | {usd} |\n",
                         model_cell(model)
                     )
                 } else {
-                    format!("| {stage} | {} | {tokens} |\n", model_cell(model))
+                    format!(
+                        "| {stage} | {} | {tokens} | {cached} |\n",
+                        model_cell(model)
+                    )
                 }
             };
             footer.push_str(&stage_row(
@@ -1108,96 +1130,83 @@ pub fn render_sticky_comment_v3(input: &RenderInputV3<'_>) -> String {
                 &meta.synth_usage,
                 meta.synth_usd_micro,
             ));
+            // Stamped pooled cached reads (#811): gated on
+            // the Slice B stamp's presence, `~`-marked when
+            // read coverage was incomplete. Shared by the
+            // Total row and the tokens line below so the two
+            // renderings cannot drift (gen-1 #815 suggestion).
+            let stamped_cached = || -> Option<String> {
+                meta.counted_face_tokens.as_ref().map(|_| {
+                    let marker = if meta.cached_read_incomplete_n > 0 {
+                        "~"
+                    } else {
+                        ""
+                    };
+                    format!(
+                        "{}{}",
+                        marker,
+                        crate::review::engine::usd::group_thousands(meta.cached_read_tokens)
+                    )
+                })
+            };
+            let total_cached = stamped_cached().unwrap_or_else(|| "—".to_string());
             if show_usd {
                 footer.push_str(&format!(
-                    "| **Total** | | **{}** | **${}** |\n",
+                    "| **Total** | | **{}** | **{}** | **${}** |\n",
                     token_summary(meta),
+                    total_cached,
                     fmt_usd(meta.usd_pooled_micro)
                 ));
             } else {
-                footer.push_str(&format!("| **Total** | | **{}** |\n", token_summary(meta)));
+                footer.push_str(&format!(
+                    "| **Total** | | **{}** | **{}** |\n",
+                    token_summary(meta),
+                    total_cached
+                ));
             }
             footer.push('\n');
+            // Compact judged budget line (#811): pooled
+            // judged spend at cents level against the
+            // ceiling when configured. The per-rung source
+            // split stays in capture/logs; the table above
+            // carries the stage USD legs.
             if show_usd {
-                let mut rungs: Vec<String> = Vec::new();
-                if meta.usd_upstream_micro > 0 {
-                    rungs.push(format!("upstream ${}", fmt_usd(meta.usd_upstream_micro)));
-                }
-                if meta.usd_computed_micro > 0 {
-                    rungs.push(format!("computed ${}", fmt_usd(meta.usd_computed_micro)));
-                }
-                if meta.usd_estimated_micro > 0 {
-                    rungs.push(format!("estimated ${}", fmt_usd(meta.usd_estimated_micro)));
-                }
-                let rung_suffix = if rungs.is_empty() {
-                    " (no judged spend)".to_string()
-                } else {
-                    format!(" ({})", rungs.join(" · "))
-                };
+                let any_spend = meta.usd_pooled_micro > 0
+                    || meta.usd_upstream_micro > 0
+                    || meta.usd_computed_micro > 0
+                    || meta.usd_estimated_micro > 0;
                 if meta.usd_ceiling_micro > 0 {
                     footer.push_str(&format!(
-                        "Judged USD at standard rates — ${} of ${}{}\n",
-                        fmt_usd(meta.usd_pooled_micro),
-                        fmt_usd(meta.usd_ceiling_micro),
-                        rung_suffix
+                        "Judged ${} / ${}\n",
+                        fmt_cents(meta.usd_pooled_micro),
+                        fmt_cents(meta.usd_ceiling_micro)
                     ));
-                } else if !rungs.is_empty() {
-                    footer.push_str(&format!(
-                        "Judged USD at standard rates — ${}{}\n",
-                        fmt_usd(meta.usd_pooled_micro),
-                        rung_suffix
-                    ));
+                } else if any_spend {
+                    footer.push_str(&format!("Judged ${}\n", fmt_cents(meta.usd_pooled_micro)));
                 }
             }
-            // Reporting-only billed-equivalent figure (legs at
-            // catalogue ratios, input-rate tokens). Native rows
-            // always stamp the counts; migrated rows carry
-            // `None`/0 and omit both lines.
-            if let Some(equiv) = meta.billed_equiv_tokens {
-                footer.push_str(&format!(
-                    "Billed-equivalent ≈ {} tokens at catalogue input rate (cache legs at catalogue ratios; legs incomplete in {} of {} responses)\n",
-                    crate::review::engine::usd::group_thousands(equiv),
-                    meta.billed_equiv_incomplete_n,
-                    meta.usage_calls_total
-                ));
-            } else if meta.billed_equiv_incomplete_n > 0 {
-                // No response yielded a figure (e.g. no rate
-                // card in force): the incomplete count still
-                // discloses instead of vanishing.
-                footer.push_str(&format!(
-                    "Billed-equivalent unavailable; legs incomplete in {} of {} responses\n",
-                    meta.billed_equiv_incomplete_n,
-                    meta.usage_calls_total
-                ));
+            // Compact pooled tokens line (#811): face
+            // input/output per-field sums from the pooled
+            // usage, plus the stamped cached reads (`~` when
+            // read coverage was incomplete). Untracked
+            // fields render `—`; the Cached segment appears
+            // only when the Slice B stamp exists (migrated
+            // rows omit it rather than fabricate a zero).
+            let mut segments: Vec<String> = Vec::new();
+            if let Some(usage) = &meta.usage {
+                let cell = |v: Option<u64>| match v {
+                    Some(v) => crate::review::engine::usd::group_thousands(v),
+                    None => "—".to_string(),
+                };
+                segments.push(format!("Input {}", cell(usage.prompt_tokens)));
+                segments.push(format!("Output {}", cell(usage.completion_tokens)));
             }
-            // Slice B presentation (§1g): counted face total
-            // (exact, never hidden by weighting), cached
-            // portion, and weighted charged — side-by-side.
-            // Migrated rows (no stamped figures) omit the line.
-            if let (Some(face), Some(weighted)) =
-                (meta.counted_face_tokens, meta.weighted_charged_tokens)
-            {
-                let cached_marker = if meta.cached_read_incomplete_n > 0 {
-                    "~"
-                } else {
-                    ""
-                };
-                let pool_label = if meta.leg_weight_stage.is_empty()
-                    || meta.leg_weight_stage
-                        == crate::review::engine::capture::LEG_WEIGHT_STAGE_REPORTING
-                {
-                    "face"
-                } else {
-                    "weighted"
-                };
-                footer.push_str(&format!(
-                    "Counted {} (cached reads {}{}) · Weighted {} · Pool charged: {}\n",
-                    crate::review::engine::usd::group_thousands(face),
-                    cached_marker,
-                    crate::review::engine::usd::group_thousands(meta.cached_read_tokens),
-                    crate::review::engine::usd::group_thousands(weighted),
-                    pool_label
-                ));
+            if let Some(cached) = stamped_cached() {
+                segments.push(format!("Cached {cached}"));
+            }
+            if !segments.is_empty() {
+                footer.push_str(&segments.join(" · "));
+                footer.push('\n');
             }
         }
         if !input.show_spend {
