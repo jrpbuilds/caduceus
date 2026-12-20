@@ -312,6 +312,19 @@ impl Client {
         }
     }
 
+    /// Bot login (`<app-slug>[bot]`) when the credential is a
+    /// GitHub App; `Ok(None)` for static/no-auth credentials.
+    /// Derived from the active App credentials, never from wire
+    /// data (S3.4a bot-hygiene identity source; S3.4b excludes
+    /// by payload account type and does not consume this
+    /// derivation).
+    pub async fn bot_login(&self) -> CaduceusResult<Option<String>> {
+        match self.auth.as_ref() {
+            Some(auth) => auth.bot_login().await,
+            None => Ok(None),
+        }
+    }
+
     /// Git-transport username from the configured auth provider
     /// (`Some("token")` for PAT, `Some("x-access-token")` for a
     /// GitHub App provider).

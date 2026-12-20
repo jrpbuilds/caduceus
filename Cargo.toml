@@ -191,6 +191,10 @@ name = "sticky_hybrid_test"
 path = "tests/review/sticky_hybrid_test.rs"
 
 [[test]]
+name = "sticky_adoption_test"
+path = "tests/github/sticky_adoption_test.rs"
+
+[[test]]
 name = "engine_slice_test"
 path = "tests/review/engine_slice_test.rs"
 

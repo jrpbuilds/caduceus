@@ -1333,6 +1333,64 @@ pub fn render_sticky_comment_v3(input: &RenderInputV3<'_>) -> String {
 struct MarkerCommentWire {
     id: u64,
     body: Option<String>,
+    #[serde(default)]
+    user: Option<MarkerUserWire>,
+}
+
+#[derive(Debug, Deserialize)]
+struct MarkerUserWire {
+    #[serde(default)]
+    login: String,
+}
+
+/// Publishing-identity filter for sticky adoption (S3.4a, bot
+/// hygiene): under App identity only the bot's own comments are
+/// adoptable — operator PAT stickies are orphaned by design
+/// (never adopted, edited, or deleted) and the first bot
+/// publication supersedes via create-new. Under static/PAT
+/// identity the filter is `AnyAuthor` (pre-switch behaviour
+/// unchanged).
+///
+/// Post-flip slice: the derivation is correct only when the
+/// actual publisher is the App bot, which the §2.5 engine flip
+/// establishes. Landing pre-flip would compare App-derived
+/// identity against PAT-authored stickies and orphan every
+/// sticky — land only after the flip per the Phase 3 freeze
+/// rule (publish paths untouched during the cutover window).
+///
+/// S3.4b note: rerun-trust exclusion needs no derivation — it
+/// excludes by payload account type (`sender.type == Bot`, a
+/// superset of this bot), so this derivation stays S3.4a-local
+/// (adoption filtering only).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AdoptionIdentity {
+    /// Static/PAT/no-auth publisher: adopt by marker only.
+    AnyAuthor,
+    /// App publisher: adopt only this login's comments.
+    BotOnly(String),
+}
+
+impl AdoptionIdentity {
+    /// Whether a comment authored by `login` may be adopted.
+    /// A missing author (wire shapes without `user`) is
+    /// adoptable only under `AnyAuthor` — under `BotOnly`,
+    /// unprovable authorship fails closed to create-new.
+    pub fn allows_author(&self, login: Option<&str>) -> bool {
+        match self {
+            AdoptionIdentity::AnyAuthor => true,
+            AdoptionIdentity::BotOnly(bot) => login == Some(bot.as_str()),
+        }
+    }
+}
+
+/// Resolve the adoption identity for `client` (S3.4a identity
+/// source: the active App credentials via
+/// [`Client::bot_login`], never comment text).
+pub async fn resolve_adoption_identity(client: &Client) -> CaduceusResult<AdoptionIdentity> {
+    Ok(match client.bot_login().await? {
+        Some(login) => AdoptionIdentity::BotOnly(login),
+        None => AdoptionIdentity::AnyAuthor,
+    })
 }
 
 /// What the marker scan is looking for.
@@ -1407,6 +1465,32 @@ pub async fn find_sticky_comment_by_marker(
     pr_number: u64,
     target: MarkerTarget,
 ) -> CaduceusResult<Option<u64>> {
+    find_sticky_comment_by_marker_for_identity(
+        client,
+        owner,
+        repo,
+        pr_number,
+        target,
+        &AdoptionIdentity::AnyAuthor,
+    )
+    .await
+}
+
+/// Identity-filtered twin of [`find_sticky_comment_by_marker`]
+/// (S3.4a): comments whose author does not satisfy `identity`
+/// are invisible to adoption (under `BotOnly`, a PAT-authored
+/// marker comment reads as absent — the create path's proof
+/// then supersedes with a fresh bot sticky). The unfiltered
+/// wrapper above preserves the pre-switch contract for
+/// existing callers/tests.
+pub async fn find_sticky_comment_by_marker_for_identity(
+    client: &Client,
+    owner: &str,
+    repo: &str,
+    pr_number: u64,
+    target: MarkerTarget,
+    identity: &AdoptionIdentity,
+) -> CaduceusResult<Option<u64>> {
     // Fallback identity for pagination (CAD-152): numeric
     // `/repositories/{id}/…` Link URLs name no owner/repo.
     let hint = crate::review::RepositoryId::pagination_hint(owner, repo);
@@ -1424,6 +1508,9 @@ pub async fn find_sticky_comment_by_marker(
                 for comment in &wire {
                     let body = comment.body.as_deref().unwrap_or_default();
                     if !body.contains(REVIEW_MARKER_PREFIX) || body.contains(NOTIFY_MARKER_PREFIX) {
+                        continue;
+                    }
+                    if !identity.allows_author(comment.user.as_ref().map(|u| u.login.as_str())) {
                         continue;
                     }
                     let generation = marker_generation(body);
@@ -1455,6 +1542,7 @@ pub async fn find_sticky_comment_by_marker(
                 hint.as_ref(),
                 &marker_for_generation(n),
                 first,
+                identity,
             )
             .await
         }
@@ -1467,6 +1555,7 @@ pub async fn find_sticky_comment_by_marker(
                 hint.as_ref(),
                 &notify_marker_for_generation(n),
                 first,
+                identity,
             )
             .await
         }
@@ -1506,9 +1595,10 @@ async fn find_exact_marker_from_last_page(
     hint: Option<&crate::review::RepositoryId>,
     exact_marker: &str,
     first: (Vec<MarkerCommentWire>, Response),
+    identity: &AdoptionIdentity,
 ) -> CaduceusResult<Option<u64>> {
     let (wire, response) = &first;
-    if let Some(id) = find_exact_in_page(wire, exact_marker) {
+    if let Some(id) = find_exact_in_page(wire, exact_marker, identity) {
         return Ok(Some(id));
     }
     if let Some(last) = last_page_number(response) {
@@ -1521,7 +1611,7 @@ async fn find_exact_marker_from_last_page(
                 ),
             );
             let (page_wire, _) = fetch_marker_page(client, &url, hint, page).await?;
-            if let Some(id) = find_exact_in_page(&page_wire, exact_marker) {
+            if let Some(id) = find_exact_in_page(&page_wire, exact_marker, identity) {
                 return Ok(Some(id));
             }
         }
@@ -1534,7 +1624,7 @@ async fn find_exact_marker_from_last_page(
     while let Some(current) = url.take() {
         page += 1;
         let (page_wire, page_response) = fetch_marker_page(client, &current, hint, page).await?;
-        if let Some(id) = find_exact_in_page(&page_wire, exact_marker) {
+        if let Some(id) = find_exact_in_page(&page_wire, exact_marker, identity) {
             return Ok(Some(id));
         }
         url = next_page_url(&page_response, page + 1);
@@ -1542,13 +1632,18 @@ async fn find_exact_marker_from_last_page(
     Ok(None)
 }
 
-fn find_exact_in_page(wire: &[MarkerCommentWire], exact_marker: &str) -> Option<u64> {
+fn find_exact_in_page(
+    wire: &[MarkerCommentWire],
+    exact_marker: &str,
+    identity: &AdoptionIdentity,
+) -> Option<u64> {
     wire.iter()
         .find(|comment| {
             comment
                 .body
                 .as_deref()
                 .is_some_and(|body| body.contains(exact_marker))
+                && identity.allows_author(comment.user.as_ref().map(|u| u.login.as_str()))
         })
         .map(|comment| comment.id)
 }
@@ -1643,22 +1738,36 @@ pub enum StickyOutcome {
 #[derive(Debug, Deserialize)]
 struct CommentBodyWire {
     body: Option<String>,
+    #[serde(default)]
+    user: Option<MarkerUserWire>,
 }
 
-/// Fetch a comment's current body. A 404 surfaces as
-/// [`CaduceusError::GitHubApi { status: 404, .. }`] (gone-state A).
+/// Fetch a comment's current body and author login. A 404
+/// surfaces as [`CaduceusError::GitHubApi { status: 404, .. }`]
+/// (gone-state A).
+async fn fetch_comment_wire(
+    client: &Client,
+    owner: &str,
+    repo: &str,
+    comment_id: u64,
+) -> CaduceusResult<(String, Option<String>)> {
+    let path = format!("/repos/{owner}/{repo}/issues/comments/{comment_id}");
+    let response = client.get(&path, ACCEPT_VALUE).await?;
+    let wire: CommentBodyWire = serde_json::from_slice(&response.body).map_err(|err| {
+        CaduceusError::Other(format!("comment {comment_id} body JSON parse: {err}"))
+    })?;
+    Ok((wire.body.unwrap_or_default(), wire.user.map(|u| u.login)))
+}
+
+/// Fetch a comment's current body (author-discarding twin of
+/// [`fetch_comment_wire`] for lanes with no identity filter).
 async fn fetch_comment_body(
     client: &Client,
     owner: &str,
     repo: &str,
     comment_id: u64,
 ) -> CaduceusResult<String> {
-    let path = format!("/repos/{owner}/{repo}/issues/comments/{comment_id}");
-    let response = client.get(&path, ACCEPT_VALUE).await?;
-    let wire: CommentBodyWire = serde_json::from_slice(&response.body).map_err(|err| {
-        CaduceusError::Other(format!("comment {comment_id} body JSON parse: {err}"))
-    })?;
-    Ok(wire.body.unwrap_or_default())
+    Ok(fetch_comment_wire(client, owner, repo, comment_id).await?.0)
 }
 
 /// Publish (or re-publish) the sticky comment for one review (AC1–AC4).
@@ -1785,6 +1894,9 @@ async fn publish_body(
     // are GETs, so the explicit gate here guarantees zero network
     // traffic for a rejected body).
     check_voice_or_error(body, cfg, VoiceChannel::Comment)?;
+    // S3.4a: resolve the publishing identity once; every
+    // adoption decision below is filtered by it.
+    let identity = resolve_adoption_identity(client).await?;
     let sticky_outcome = match publication_mode {
         // New-comment mode: a FRESH comment per review
         // generation; historical comments are never edited. The
@@ -1797,13 +1909,20 @@ async fn publish_body(
         // recreated (gone-state A) while older generations stay as-is.
         PublicationMode::NewComment => {
             let target = MarkerTarget::Generation(generation);
-            match find_sticky_comment_by_marker(client, owner, repo, pr_number, target).await? {
+            match find_sticky_comment_by_marker_for_identity(
+                client, owner, repo, pr_number, target, &identity,
+            )
+            .await?
+            {
                 Some(id) => match fetch_comment_body(client, owner, repo, id).await {
                     Ok(existing) if existing == body => {
                         Ok(StickyOutcome::Unchanged { comment_id: id })
                     }
                     Ok(_) => {
-                        apply_update(client, cfg, owner, repo, pr_number, id, body, target).await
+                        apply_update(
+                            client, cfg, owner, repo, pr_number, id, body, target, &identity,
+                        )
+                        .await
                     }
                     Err(CaduceusError::GitHubApi { status: 404, .. }) => {
                         recreate_after_comment_gone(
@@ -1815,6 +1934,7 @@ async fn publish_body(
                             body,
                             Some(id),
                             target,
+                            &identity,
                         )
                         .await
                     }
@@ -1827,94 +1947,126 @@ async fn publish_body(
                 }
             }
         }
-        PublicationMode::Update | PublicationMode::UpdateNotifyOnChange => match state
-            .sticky_comment_id
-        {
-            Some(id) => match fetch_comment_body(client, owner, repo, id).await {
-                Ok(existing) if existing == body => Ok(StickyOutcome::Unchanged { comment_id: id }),
-                Ok(_) => {
-                    apply_update(
-                        client,
-                        cfg,
-                        owner,
-                        repo,
-                        pr_number,
-                        id,
-                        body,
-                        MarkerTarget::Latest,
-                    )
-                    .await
-                }
-                Err(CaduceusError::GitHubApi { status: 404, .. }) => {
-                    recreate_after_comment_gone(
-                        client,
-                        cfg,
-                        owner,
-                        repo,
-                        pr_number,
-                        body,
-                        Some(id),
-                        MarkerTarget::Latest,
-                    )
-                    .await
-                }
-                Err(err) => Err(err),
-            },
-            None => {
-                match find_sticky_comment_by_marker(
-                    client,
-                    owner,
-                    repo,
-                    pr_number,
-                    MarkerTarget::Latest,
-                )
-                .await?
-                {
-                    Some(id) => {
-                        // Crash-heal adoption (AC3): a prior create succeeded
-                        // but the id was never persisted. PATCH the adopted
-                        // id — no duplicate is created.
-                        match fetch_comment_body(client, owner, repo, id).await {
-                            Ok(existing) if existing == body => {
-                                Ok(StickyOutcome::Unchanged { comment_id: id })
-                            }
-                            Ok(_) => {
-                                apply_update(
-                                    client,
-                                    cfg,
-                                    owner,
-                                    repo,
-                                    pr_number,
-                                    id,
-                                    body,
-                                    MarkerTarget::Latest,
-                                )
-                                .await
-                            }
-                            Err(CaduceusError::GitHubApi { status: 404, .. }) => {
-                                recreate_after_comment_gone(
-                                    client,
-                                    cfg,
-                                    owner,
-                                    repo,
-                                    pr_number,
-                                    body,
-                                    Some(id),
-                                    MarkerTarget::Latest,
-                                )
-                                .await
-                            }
-                            Err(err) => Err(err),
-                        }
+        PublicationMode::Update | PublicationMode::UpdateNotifyOnChange => {
+            // S3.4a: the authoritative id is usable only when its
+            // author matches the publishing identity. A
+            // PAT-authored sticky under App identity is orphaned
+            // by design (never adopted/edited/deleted) and falls
+            // through to the filtered marker search / create-new
+            // supersession below.
+            let mut recreated: Option<StickyOutcome> = None;
+            let authoritative = match state.sticky_comment_id {
+                Some(id) => match fetch_comment_wire(client, owner, repo, id).await {
+                    Ok((existing, author)) if identity.allows_author(author.as_deref()) => {
+                        Some((id, existing))
+                    }
+                    Ok(_) => None,
+                    Err(CaduceusError::GitHubApi { status: 404, .. }) => {
+                        // Gone-state A: recreate, then fall
+                        // through to the hybrid notify lane
+                        // below — an early return here would
+                        // skip verdict-flip notify.
+                        recreated = Some(
+                            recreate_after_comment_gone(
+                                client,
+                                cfg,
+                                owner,
+                                repo,
+                                pr_number,
+                                body,
+                                Some(id),
+                                MarkerTarget::Latest,
+                                &identity,
+                            )
+                            .await?,
+                        );
+                        None
+                    }
+                    Err(err) => return Err(err),
+                },
+                None => None,
+            };
+            match recreated {
+                Some(outcome) => Ok(outcome),
+                None => match authoritative {
+                    Some((id, existing)) if existing == body => {
+                        Ok(StickyOutcome::Unchanged { comment_id: id })
+                    }
+                    Some((id, _)) => {
+                        apply_update(
+                            client,
+                            cfg,
+                            owner,
+                            repo,
+                            pr_number,
+                            id,
+                            body,
+                            MarkerTarget::Latest,
+                            &identity,
+                        )
+                        .await
                     }
                     None => {
-                        let new_id =
-                            create_pr_comment(client, cfg, owner, repo, pr_number, body).await?;
-                        Ok(StickyOutcome::Published { comment_id: new_id })
+                        match find_sticky_comment_by_marker_for_identity(
+                            client,
+                            owner,
+                            repo,
+                            pr_number,
+                            MarkerTarget::Latest,
+                            &identity,
+                        )
+                        .await?
+                        {
+                            Some(id) => {
+                                // Crash-heal adoption (AC3): a prior create succeeded
+                                // but the id was never persisted. PATCH the adopted
+                                // id — no duplicate is created.
+                                match fetch_comment_body(client, owner, repo, id).await {
+                                    Ok(existing) if existing == body => {
+                                        Ok(StickyOutcome::Unchanged { comment_id: id })
+                                    }
+                                    Ok(_) => {
+                                        apply_update(
+                                            client,
+                                            cfg,
+                                            owner,
+                                            repo,
+                                            pr_number,
+                                            id,
+                                            body,
+                                            MarkerTarget::Latest,
+                                            &identity,
+                                        )
+                                        .await
+                                    }
+                                    Err(CaduceusError::GitHubApi { status: 404, .. }) => {
+                                        recreate_after_comment_gone(
+                                            client,
+                                            cfg,
+                                            owner,
+                                            repo,
+                                            pr_number,
+                                            body,
+                                            Some(id),
+                                            MarkerTarget::Latest,
+                                            &identity,
+                                        )
+                                        .await
+                                    }
+                                    Err(err) => Err(err),
+                                }
+                            }
+                            None => {
+                                let new_id =
+                                    create_pr_comment(client, cfg, owner, repo, pr_number, body)
+                                        .await?;
+                                Ok(StickyOutcome::Published { comment_id: new_id })
+                            }
+                        }
                     }
-                }
+                },
             }
-        },
+        }
     };
     let sticky_outcome = sticky_outcome?;
 
@@ -1933,7 +2085,10 @@ async fn publish_body(
     if publication_mode == PublicationMode::UpdateNotifyOnChange
         && state.last_published_verdict != Some(verdict)
     {
-        publish_notify_comment(client, cfg, owner, repo, pr_number, body, generation).await?;
+        publish_notify_comment(
+            client, cfg, owner, repo, pr_number, body, generation, &identity,
+        )
+        .await?;
     }
     Ok(sticky_outcome)
 }
@@ -1954,13 +2109,18 @@ async fn publish_notify_comment(
     pr_number: u64,
     body: &str,
     generation: u64,
+    identity: &AdoptionIdentity,
 ) -> CaduceusResult<()> {
     let notify_body = body.replace(
         &marker_for_generation(generation),
         &notify_marker_for_generation(generation),
     );
     let target = MarkerTarget::NotifyGeneration(generation);
-    match find_sticky_comment_by_marker(client, owner, repo, pr_number, target).await? {
+    match find_sticky_comment_by_marker_for_identity(
+        client, owner, repo, pr_number, target, identity,
+    )
+    .await?
+    {
         Some(id) => match fetch_comment_body(client, owner, repo, id).await {
             Ok(existing) if existing == notify_body => Ok(()),
             Ok(_) => {
@@ -1993,6 +2153,7 @@ async fn apply_update(
     comment_id: u64,
     body: &str,
     target: MarkerTarget,
+    identity: &AdoptionIdentity,
 ) -> CaduceusResult<StickyOutcome> {
     match update_pr_comment(client, cfg, owner, repo, comment_id, body).await {
         Ok(()) => Ok(StickyOutcome::Published { comment_id }),
@@ -2006,6 +2167,7 @@ async fn apply_update(
                 body,
                 Some(comment_id),
                 target,
+                identity,
             )
             .await
         }
@@ -2032,8 +2194,12 @@ async fn recreate_after_comment_gone(
     body: &str,
     failed_id: Option<u64>,
     target: MarkerTarget,
+    identity: &AdoptionIdentity,
 ) -> CaduceusResult<StickyOutcome> {
-    let found = find_sticky_comment_by_marker(client, owner, repo, pr_number, target).await?;
+    let found = find_sticky_comment_by_marker_for_identity(
+        client, owner, repo, pr_number, target, identity,
+    )
+    .await?;
     match found {
         Some(id) if Some(id) != failed_id => {
             match update_pr_comment(client, cfg, owner, repo, id, body).await {

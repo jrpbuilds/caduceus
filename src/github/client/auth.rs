@@ -23,6 +23,10 @@ pub const ANON_CACHE_DISCRIMINANT: &str = "anon";
 pub type AccessibleReposFuture<'a> =
     Pin<Box<dyn Future<Output = CaduceusResult<Option<Vec<String>>>> + Send + 'a>>;
 
+/// Boxed future for [`AuthProvider::bot_login`].
+pub type BotLoginFuture<'a> =
+    Pin<Box<dyn Future<Output = CaduceusResult<Option<String>>> + Send + 'a>>;
+
 /// Seam-forward GitHub auth. Implementations must never log the
 /// bearer returned here.
 pub trait AuthProvider: Send + Sync + fmt::Debug {
@@ -73,6 +77,17 @@ pub trait AuthProvider: Send + Sync + fmt::Debug {
     /// App-native discovery. `Err` = discovery was attempted
     /// and failed.
     fn accessible_repos<'a>(&'a self, _max_pages: usize) -> AccessibleReposFuture<'a> {
+        Box::pin(async { Ok(None) })
+    }
+
+    /// Bot login (`<app-slug>[bot]`) for this credential when it
+    /// is a GitHub App; `Ok(None)` for static/no-auth credentials
+    /// (S3.4a identity source: derived from the active App
+    /// credentials, never from comment or wire text). `Err` means
+    /// derivation was attempted and failed — callers under App
+    /// identity must fail closed, not fall back to unfiltered
+    /// adoption.
+    fn bot_login<'a>(&'a self) -> BotLoginFuture<'a> {
         Box::pin(async { Ok(None) })
     }
 
