@@ -28,7 +28,7 @@ fn trusted_host_base() -> String {
 #[test]
 fn auto_review_enabled_with_trusted_host_is_rejected() {
     let err = load(&format!(
-        "{}auto_review:\n  enabled: true\n",
+        "{}auto_review:\n  enabled: true\n  engine: oci\n",
         trusted_host_base()
     ))
     .expect_err("enabled + trusted_host must fail");
@@ -99,7 +99,7 @@ fn matrix_trusted_host_error_survives_present_valid_sandbox() {
     // refusal — requires executor_mode to BE oci.
     let err = load(&format!(
         "{}executor_mode: trusted_host\nsandbox:\n  image: \"{VALID_IMAGE}\"\n\
-         auto_review:\n  enabled: true\n",
+         auto_review:\n  enabled: true\n  engine: oci\n",
         trusted_host_base()
     ))
     .expect_err("sandbox presence must not bypass the oci requirement");
@@ -571,7 +571,7 @@ fn rerun_command_invalid_plus_enabled_trusted_host_names_both_errors() {
     // Validation errors join the shared `errors` vec, so a bad command
     // AND a TrustedHost+enabled config fail together with both named.
     let err = load(&format!(
-        "{}auto_review:\n  enabled: true\n  rerun_command: \"review\"\n",
+        "{}auto_review:\n  enabled: true\n  engine: oci\n  rerun_command: \"review\"\n",
         trusted_host_base()
     ))
     .expect_err("both conditions must fail together");

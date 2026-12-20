@@ -200,13 +200,13 @@ fn https_base_url_names_egress_under_in_process_only() {
         Some("gpt-y"),
         Some("https://gw.example.com"),
     );
-    let warnings = warnings(&out);
+    let warnings_default = warnings(&out);
     assert!(
-        warnings.iter().any(|w| {
+        warnings_default.iter().any(|w| {
             w.contains("in-process reviews send content to this gateway directly")
                 && w.contains("https://gw.example.com")
         }),
-        "egress named under the flipped default: {warnings:?}"
+        "egress named under the flipped default: {warnings_default:?}"
     );
 
     let out = run_config_check_raw(
@@ -215,12 +215,12 @@ fn https_base_url_names_egress_under_in_process_only() {
         Some("gpt-y"),
         Some("https://gw.example.com"),
     );
-    let warnings = warnings(&out);
+    let warnings_oci = warnings(&out);
     assert!(
-        !warnings
+        !warnings_oci
             .iter()
             .any(|w| w.contains("send content to this gateway")),
-        "no egress naming under explicit oci: {warnings:?}"
+        "no egress naming under explicit oci: {warnings_oci:?}"
     );
 }
 
