@@ -354,7 +354,7 @@ fn footer_tokens_only_table_and_provenance_line() {
         a.contains("Engine `caduceus-engine-1` · 3 tool calls"),
         "provenance line:\n{a}"
     );
-    assert!(!a.contains("Judged USD"), "no USD column:\n{a}");
+    assert!(!a.contains("Cost USD"), "no USD column:\n{a}");
     assert!(!a.contains("⏱"), "no duration without stamps:\n{a}");
 }
 
@@ -367,7 +367,7 @@ fn footer_usd_column_and_provenance_line() {
     m.usd_computed_micro = 1_500_000;
     let a = render_sticky_comment_v3(&input(&review, Some(&m)));
     assert!(
-        a.contains("| Stage | Model | Tokens | Cached | Judged USD |"),
+        a.contains("| Stage | Model | Tokens | Cached | Cost USD |"),
         "usd header:\n{a}"
     );
     assert!(
@@ -375,11 +375,11 @@ fn footer_usd_column_and_provenance_line() {
         "per-stage usd absent until split:\n{a}"
     );
     assert!(
-        a.contains("| **Total** | | **150** | **—** | **$1.5** |"),
+        a.contains("| **Total** | | **150** | **—** | **$1.50** |"),
         "pooled usd total:\n{a}"
     );
     assert!(
-        a.contains("Judged $1.50 / $2.50"),
+        a.contains("Cost $1.50 / $2.50"),
         "usd provenance line:\n{a}"
     );
 }
@@ -396,7 +396,7 @@ fn stage_usage(total: u64) -> TokenUsage {
 #[test]
 fn footer_stage_legs_render_per_row_tokens_and_usd() {
     // #682 pin 1: populated per-stage legs render numbers in
-    // the stage rows (tokens grouped, USD at trimmed 6dp).
+    // the stage rows (tokens grouped, USD at cents level).
     let review = pass_review(vec![finding("w", Severity::Warning)]);
     let mut m = meta();
     m.finder_usage = Some(stage_usage(1_234));
@@ -414,11 +414,11 @@ fn footer_stage_legs_render_per_row_tokens_and_usd() {
         "finder leg:\n{a}"
     );
     assert!(
-        a.contains("| Verifier | — | 56 | — | $0.0075 |"),
-        "verifier leg:\n{a}"
+        a.contains("| Verifier | — | 56 | — | $0.01 |"),
+        "verifier leg (cents-rounded):\n{a}"
     );
     assert!(
-        a.contains("| Synth | — | 7,890 | — | $1 |"),
+        a.contains("| Synth | — | 7,890 | — | $1.00 |"),
         "synth leg:\n{a}"
     );
 }
@@ -498,7 +498,7 @@ fn footer_totals_identical_with_and_without_stage_legs() {
     };
     let judged_line = |s: &str| {
         s.lines()
-            .find(|l| l.starts_with("Judged $"))
+            .find(|l| l.starts_with("Cost $"))
             .expect("judged line")
             .to_string()
     };
@@ -784,7 +784,7 @@ fn spend_enabled_groups_token_and_usd_figures() {
         "grouped totals:\n{a}"
     );
     assert!(
-        a.contains("Judged $1,234,567.89 / $2,000,000.00"),
+        a.contains("Cost $1,234,567.89 / $2,000,000.00"),
         "grouped judged line:\n{a}"
     );
 }

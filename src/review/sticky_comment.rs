@@ -1049,17 +1049,16 @@ pub fn render_sticky_comment_v3(input: &RenderInputV3<'_>) -> String {
     // Spend & tokens footer (Mockup A, #723): stage rows carry
     // the models plus their per-stage token/cached/USD legs
     // (#682, #811); absent legs render `—` (never zero), with
-    // the pooled figures in the Total row. The Judged USD
+    // the pooled figures in the Total row. The Cost USD
     // column appears only when judged spend or a ceiling was
     // recorded. Below the table sit two compact lines (#811):
-    // the judged budget at cents level and one pooled
+    // the cost budget at cents level and one pooled
     // Input/Output/Cached tokens line.
     // Rendered only when `input.show_spend` (config, default
     // off — figures stay in logs/capture); the
     // Engine/tool-calls/duration provenance line below renders
     // either way.
     let footer = input.meta.map(|meta| {
-        let fmt_usd = crate::review::engine::usd::format_micro_usd;
         let fmt_cents = crate::review::engine::usd::format_micro_usd_cents;
         let show_usd = meta.usd_ceiling_micro > 0 || meta.usd_pooled_micro > 0;
         let model_cell = |model: &Option<String>| match model {
@@ -1070,7 +1069,7 @@ pub fn render_sticky_comment_v3(input: &RenderInputV3<'_>) -> String {
         if input.show_spend {
             footer.push_str("\n### 💰 Spend & tokens\n\n");
             if show_usd {
-                footer.push_str("| Stage | Model | Tokens | Cached | Judged USD |\n");
+                footer.push_str("| Stage | Model | Tokens | Cached | Cost USD |\n");
                 footer.push_str("| --- | --- | --- | --- | --- |\n");
             } else {
                 footer.push_str("| Stage | Model | Tokens | Cached |\n");
@@ -1098,7 +1097,7 @@ pub fn render_sticky_comment_v3(input: &RenderInputV3<'_>) -> String {
                 };
                 if show_usd {
                     let usd = match usd_micro {
-                        Some(micro) => format!("${}", fmt_usd(micro)),
+                        Some(micro) => format!("${}", fmt_cents(micro)),
                         None => "—".to_string(),
                     };
                     format!(
@@ -1155,7 +1154,7 @@ pub fn render_sticky_comment_v3(input: &RenderInputV3<'_>) -> String {
                     "| **Total** | | **{}** | **{}** | **${}** |\n",
                     token_summary(meta),
                     total_cached,
-                    fmt_usd(meta.usd_pooled_micro)
+                    fmt_cents(meta.usd_pooled_micro)
                 ));
             } else {
                 footer.push_str(&format!(
@@ -1165,7 +1164,7 @@ pub fn render_sticky_comment_v3(input: &RenderInputV3<'_>) -> String {
                 ));
             }
             footer.push('\n');
-            // Compact judged budget line (#811): pooled
+            // Compact cost budget line (#811): pooled
             // judged spend at cents level against the
             // ceiling when configured. The per-rung source
             // split stays in capture/logs; the table above
@@ -1177,12 +1176,12 @@ pub fn render_sticky_comment_v3(input: &RenderInputV3<'_>) -> String {
                     || meta.usd_estimated_micro > 0;
                 if meta.usd_ceiling_micro > 0 {
                     footer.push_str(&format!(
-                        "Judged ${} / ${}\n",
+                        "Cost ${} / ${}\n",
                         fmt_cents(meta.usd_pooled_micro),
                         fmt_cents(meta.usd_ceiling_micro)
                     ));
                 } else if any_spend {
-                    footer.push_str(&format!("Judged ${}\n", fmt_cents(meta.usd_pooled_micro)));
+                    footer.push_str(&format!("Cost ${}\n", fmt_cents(meta.usd_pooled_micro)));
                 }
             }
             // Compact pooled tokens line (#811): face
