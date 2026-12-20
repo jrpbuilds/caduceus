@@ -109,10 +109,14 @@ pub struct WorkerBudgetsWire {
     /// budget so the worker engine stamps the same USD meta the
     /// trusted-host path would. `None`/empty = governor off —
     /// the worker then stamps zeros exactly as pre-fix envelopes
-    /// did (visible, never silently invented host-side).
-    #[serde(default)]
+    /// did (visible, never silently invented host-side). The
+    /// `skip_serializing_if`s keep no-posture envelopes
+    /// byte-identical to the pre-USD wire, so an older
+    /// `deny_unknown_fields` worker image still accepts them;
+    /// a posture-bearing envelope requires the matching worker.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usd_ceiling_micro: Option<u64>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub usd_rates: std::collections::BTreeMap<String, crate::infra::config::UsdRates>,
 }
 

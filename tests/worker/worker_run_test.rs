@@ -954,3 +954,48 @@ fn apply_usd_posture_preserves_token_ceiling_fallback() {
     assert_eq!(review_usd_ceiling_micro(&cfg), Some(123_456));
     assert_eq!(review_usd_rates(&cfg).map(|rates| rates.len()), Some(1));
 }
+
+#[test]
+fn budgets_wire_omits_absent_usd_posture_and_reads_legacy_shape() {
+    // Gen-1 warning pins (#821): a no-posture wire must serialize
+    // WITHOUT the USD keys (byte-compatible with older
+    // deny_unknown_fields worker images), and a legacy budgets
+    // object lacking both keys must deserialize to None/empty.
+    let wire = budgets_wire();
+    let value = serde_json::to_value(&wire).expect("serialize budgets");
+    let obj = value.as_object().expect("budgets object");
+    assert!(
+        !obj.contains_key("usd_ceiling_micro"),
+        "absent ceiling must be omitted from the wire"
+    );
+    assert!(
+        !obj.contains_key("usd_rates"),
+        "empty rates must be omitted from the wire"
+    );
+
+    let legacy = r#"{"max_rounds":40,"max_calls":120,"max_tool_bytes":2000000,"max_tokens":5000000,"diet_retain_keys":8,"deadline_secs":3600}"#;
+    let parsed: WorkerBudgetsWire =
+        serde_json::from_str(legacy).expect("legacy budgets without USD keys must parse");
+    assert_eq!(parsed.usd_ceiling_micro, None);
+    assert!(parsed.usd_rates.is_empty());
+}
+
+#[test]
+fn apply_usd_posture_existing_block_branch_only_touches_usd_fields() {
+    // Second apply on a config that already carries a block must
+    // update only the USD fields — token ceiling and preset from
+    // the first transplant (or a real config block) survive.
+    use caduceus::infra::config::{review_token_ceiling, review_usd_ceiling_micro};
+    use std::collections::BTreeMap;
+
+    let mut cfg = Config::test_defaults(Path::new("/nonexistent-worker-root"));
+    cfg.apply_usd_posture(Some(111_111), BTreeMap::new());
+    let ceiling_after_first = review_token_ceiling(&cfg);
+    cfg.apply_usd_posture(Some(222_222), BTreeMap::new());
+    assert_eq!(review_token_ceiling(&cfg), ceiling_after_first);
+    assert_eq!(review_usd_ceiling_micro(&cfg), Some(222_222));
+    assert_eq!(
+        cfg.auto_review().map(|ar| ar.budget_preset),
+        Some(caduceus::infra::config::BudgetPreset::Recommended)
+    );
+}
