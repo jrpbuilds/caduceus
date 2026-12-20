@@ -1371,6 +1371,11 @@ async fn tools_cannot_read_foreign_revision_blobs() {
         .expect("read head main");
     assert!(main.text.contains("head version"), "text: {}", main.text);
     assert!(!main.text.contains("base version"), "text: {}", main.text);
+    let new = tools
+        .read_file("src/new.rs")
+        .await
+        .expect("read head-native file");
+    assert!(new.text.contains("only at head"), "text: {}", new.text);
     let gone = tools.read_file("src/gone.rs").await;
     assert!(gone.is_err(), "base-only path must be invisible at head");
 }
