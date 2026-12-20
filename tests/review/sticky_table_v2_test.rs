@@ -575,7 +575,7 @@ fn t15_footer_token_forms_follow_wa1_display_rule() {
 fn t16_footer_usd_column_follows_ceiling_and_spend() {
     let rev = review(vec![finding("x", Severity::Warning)]);
 
-    // No ceiling but judged spend persisted → the Judged USD
+    // No ceiling but judged spend persisted → the Cost USD
     // column shows the pooled figure; the compact judged
     // line (#811) renders pooled spend at cents level with
     // no ceiling clause (rung split stays in capture).
@@ -583,18 +583,18 @@ fn t16_footer_usd_column_follows_ceiling_and_spend() {
     m.usd_pooled_micro = 1_500_000;
     m.usd_computed_micro = 1_500_000;
     let a = render_sticky_comment_v3(&input(&rev, Some(&m)));
-    assert!(a.contains("| Judged USD |"), "usd column:\n{a}");
+    assert!(a.contains("| Cost USD |"), "usd column:\n{a}");
     assert!(
-        a.contains("| **Total** | | **150** | **—** | **$1.5** |"),
+        a.contains("| **Total** | | **150** | **—** | **$1.50** |"),
         "pooled usd total:\n{a}"
     );
-    assert!(a.contains("Judged $1.50\n"), "computed-only usd line:\n{a}");
+    assert!(a.contains("Cost $1.50\n"), "computed-only usd line:\n{a}");
 
     // Ceiling set → judged vs ceiling in compact cents form.
     m.usd_ceiling_micro = 2_500_000;
     let a = render_sticky_comment_v3(&input(&rev, Some(&m)));
     assert!(
-        a.contains("Judged $1.50 / $2.50"),
+        a.contains("Cost $1.50 / $2.50"),
         "computed-only spend line:\n{a}"
     );
 
@@ -607,7 +607,7 @@ fn t16_footer_usd_column_follows_ceiling_and_spend() {
     m.usd_estimated_micro = 250_000;
     let a = render_sticky_comment_v3(&input(&rev, Some(&m)));
     assert!(
-        a.contains("Judged $0.75 / $2.50"),
+        a.contains("Cost $0.75 / $2.50"),
         "mixed-source spend line:\n{a}"
     );
     assert!(
@@ -620,13 +620,13 @@ fn t16_footer_usd_column_follows_ceiling_and_spend() {
     let mut m = meta();
     m.usd_ceiling_micro = 2_500_000;
     let a = render_sticky_comment_v3(&input(&rev, Some(&m)));
-    assert!(a.contains("Judged $0.00 / $2.50"), "no judged spend:\n{a}");
+    assert!(a.contains("Cost $0.00 / $2.50"), "no judged spend:\n{a}");
 
     // Neither ceiling nor judged spend → tokens-only table, no
     // USD column at all (Mockup A Example 2 shape).
     let m = meta();
     let a = render_sticky_comment_v3(&input(&rev, Some(&m)));
-    assert!(!a.contains("Judged USD"), "tokens-only table:\n{a}");
+    assert!(!a.contains("Cost USD"), "tokens-only table:\n{a}");
 }
 
 // ---------------------------------------------------------------------------
