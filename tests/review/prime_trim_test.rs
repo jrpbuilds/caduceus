@@ -297,3 +297,61 @@ fn prime_ordering_inactive_below_trim_threshold() {
     );
     assert!(!user.contains("prime trimmed"), "no stubs under threshold");
 }
+
+#[test]
+fn prime_trim_orders_source_tests_fixture_tiers() {
+    // All three classes under the trim (churn edge): prep
+    // order is fixture, tests, source; rendered order must
+    // be source (0) < tests (1) < fixture bulk (2, stubbed).
+    // The tests file (`tests/b.rs`, no fixtures component)
+    // pins the class-1 is_test_path arm specifically.
+    let files = vec![
+        changed(
+            "tests/eval/fixtures/c.json",
+            diff_with_marker("FIXTURE-BULK", 300 * 1024),
+            8000,
+        ),
+        changed("tests/b.rs", diff_with_marker("TEST-B", 1024), 10),
+        changed("src/a.rs", diff_with_marker("SRC-A", 1024), 10),
+    ];
+    let user = user_of(&bundle(files));
+    let src = user.find("SRC-A").expect("source verbatim");
+    let tst = user.find("TEST-B").expect("test file verbatim");
+    let fixture = user
+        .find("tests/eval/fixtures/c.json")
+        .expect("fixture stub named");
+    assert!(src < tst, "source before tests");
+    assert!(tst < fixture, "tests before fixture stub");
+    assert!(!user.contains("FIXTURE-BULK"), "fixture bulk stubbed");
+}
+
+#[test]
+fn prime_trim_within_class_prep_order_deletions_last() {
+    // Within one class the secondary invariants hold under
+    // the trim (churn edge): prep order preserved between
+    // additions, and the deletion renders after them even
+    // though prep listed it first.
+    let deletion = ChangedFile {
+        path: "src/del.rs".to_string(),
+        orig_path: None,
+        status: 'D',
+        diff: diff_with_marker("DEL-MARKER", 1024),
+        added_lines: (0..600)
+            .map(|i| AddedLine {
+                line: i as u32 + 1,
+                text: String::new(),
+            })
+            .collect(),
+    };
+    let files = vec![
+        deletion,
+        changed("src/keep1.rs", diff_with_marker("KEEP1", 1024), 600),
+        changed("src/keep2.rs", diff_with_marker("KEEP2", 1024), 600),
+    ];
+    let user = user_of(&bundle(files));
+    let keep1 = user.find("KEEP1").expect("first addition verbatim");
+    let keep2 = user.find("KEEP2").expect("second addition verbatim");
+    let del = user.find("DEL-MARKER").expect("deletion verbatim");
+    assert!(keep1 < keep2, "prep order preserved within class");
+    assert!(keep2 < del, "deletion last within class");
+}

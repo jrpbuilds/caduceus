@@ -849,7 +849,13 @@ fn tail_sample_bytes(text: &str, cap: usize) -> String {
 /// prep diverts them to skipped_files before changed_files
 /// is built — so only the `fixtures` component demotes here.
 fn prime_path_class(path: &str) -> u8 {
-    if path.split('/').any(|component| component == "fixtures") {
+    // Lowercased once, matching is_test_path/path_priority_class
+    // normalisation, so mixed-case fixture dirs demote too.
+    if path
+        .to_lowercase()
+        .split('/')
+        .any(|component| component == "fixtures")
+    {
         return 2;
     }
     if super::static_analysis::is_test_path(path) {
@@ -860,10 +866,14 @@ fn prime_path_class(path: &str) -> u8 {
 
 /// Build the two finder messages. File sections for deletions
 /// sort after additions/modifications and drop from the tail
-/// first when the prompt budget binds (M14). Large-diff
-/// preps (past the B1 bucket edges) additionally trim prime
-/// diff sections past `PRIME_TRIM_BUDGET_BYTES` to named
-/// stubs (#747 candidate; B0/B1 primes are unchanged).
+/// first when the prompt budget binds (M14) — globally, except
+/// that under the large-diff trim the path-class sort takes
+/// precedence across classes (source before tests before
+/// fixture bulk), so deletions-last holds within each class:
+/// the effective order is (path class, status, prep order).
+/// Large-diff preps (past the B1 bucket edges) additionally
+/// trim prime diff sections past `PRIME_TRIM_BUDGET_BYTES` to
+/// named stubs (#747 candidate; B0/B1 primes are unchanged).
 pub fn build_messages(
     prep: &PrepBundle,
     secret: Option<&str>,
