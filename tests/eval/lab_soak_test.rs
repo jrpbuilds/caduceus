@@ -65,7 +65,7 @@ use caduceus::review::{Category, FindingV3, RepositoryId, ReviewTarget, Severity
 use caduceus::worktree::GitRunner;
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 #[path = "../fixtures/mod.rs"]
 mod fixtures;
@@ -640,8 +640,9 @@ fn build_run_row(
 ) -> serde_json::Value {
     let (finder_p, finder_c) = token_totals(&capture.finder_usage_responses);
     let (verifier_p, verifier_c) = token_totals(&capture.verifier_usage_responses);
-    let prompt = finder_p + verifier_p;
-    let completion = finder_c + verifier_c;
+    let (synth_p, synth_c) = token_totals(&capture.synth_usage_responses);
+    let prompt = finder_p + verifier_p + synth_p;
+    let completion = finder_c + verifier_c + synth_c;
     serde_json::json!({
         "schema": "l2-lab-soak-run/1",
         "case_id": case.case_id,
@@ -692,6 +693,8 @@ fn build_error_row(
     ms: u64,
     nudge_fired: bool,
     nudge_round: Option<u32>,
+    prompt_tokens: u64,
+    completion_tokens: u64,
 ) -> serde_json::Value {
     serde_json::json!({
         "schema": "l2-lab-soak-run/1",
@@ -708,7 +711,7 @@ fn build_error_row(
             "max_tokens": budgets.max_tokens,
         },
         "capture": null,
-        "tokens": {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0},
+        "tokens": {"prompt_tokens": prompt_tokens, "completion_tokens": completion_tokens, "total_tokens": prompt_tokens + completion_tokens},
         "ms": ms,
         "findings": 0,
         "defects_found": 0,
@@ -740,24 +743,28 @@ const COVERAGE_NUDGE_PREFIX: &str = "Coverage inventory:";
 /// the firing round rather than naming a per-lane round;
 /// B4 joins it with capture lane stats (`rounds_run`,
 /// `examined_priority_count`) to reconstruct eligibility
-/// and compliance. Zero production change: recording in
+/// and compliance. The spy also sums response usage so
+/// error rows record the spend a failed run consumed
+/// instead of zero. Zero production change: recording in
 /// capture stats rides the S2 schema bump at B7.
 struct NudgeSpyClient<C> {
     inner: C,
-    state: Mutex<NudgeSpyState>,
+    state: Arc<Mutex<NudgeSpyState>>,
 }
 
 #[derive(Default)]
 struct NudgeSpyState {
     sends: u32,
     first_nudge_send: Option<u32>,
+    prompt_tokens: u64,
+    completion_tokens: u64,
 }
 
 impl<C> NudgeSpyClient<C> {
     fn new(inner: C) -> Self {
         Self {
             inner,
-            state: Mutex::new(NudgeSpyState::default()),
+            state: Arc::new(Mutex::new(NudgeSpyState::default())),
         }
     }
 
@@ -773,6 +780,14 @@ impl<C> NudgeSpyClient<C> {
             state.first_nudge_send,
             state.sends,
         )
+    }
+
+    /// Face prompt/completion tokens summed over every
+    /// response this spy forwarded (error-row spend: a run
+    /// that fails after sends still consumed tokens).
+    fn usage_totals(&self) -> (u64, u64) {
+        let state = self.state.lock().expect("nudge spy lock");
+        (state.prompt_tokens, state.completion_tokens)
     }
 }
 
@@ -797,7 +812,19 @@ impl<C: ChatClient> ChatClient for NudgeSpyClient<C> {
                 state.first_nudge_send = Some(ordinal);
             }
         }
-        self.inner.complete(request, cancel)
+        let inner = self.inner.complete(request, cancel);
+        let state = Arc::clone(&self.state);
+        Box::pin(async move {
+            let result = inner.await;
+            if let Ok(response) = &result {
+                if let Some(usage) = &response.usage {
+                    let mut state = state.lock().expect("nudge spy lock");
+                    state.prompt_tokens += usage.prompt_tokens.unwrap_or(0);
+                    state.completion_tokens += usage.completion_tokens.unwrap_or(0);
+                }
+            }
+            result
+        })
     }
 }
 
@@ -911,6 +938,7 @@ async fn lab_soak_live() {
                             repeat
                         );
                         let (nudge_fired, nudge_round, _sends) = spy.snapshot();
+                        let (prompt_tokens, completion_tokens) = spy.usage_totals();
                         build_error_row(
                             case,
                             *arm,
@@ -922,6 +950,8 @@ async fn lab_soak_live() {
                             started.elapsed().as_millis() as u64,
                             nudge_fired,
                             nudge_round,
+                            prompt_tokens,
+                            completion_tokens,
                         )
                     }
                 };
@@ -1377,6 +1407,72 @@ async fn nudge_spy_records_first_carrying_send() {
         (true, Some(4), 5),
         "standalone user inventory message fires at its ordinal"
     );
+}
+
+#[tokio::test]
+async fn nudge_spy_accumulates_response_usage() {
+    let mut with_usage = fixtures::tool_response("u0", "search", r#"{"pattern":"x"}"#);
+    with_usage.usage = Some(TokenUsage {
+        prompt_tokens: Some(10),
+        completion_tokens: Some(4),
+        total_tokens: Some(14),
+        ..Default::default()
+    });
+    let mut partial = fixtures::tool_response("u2", "search", r#"{"pattern":"z"}"#);
+    partial.usage = Some(TokenUsage {
+        prompt_tokens: Some(3),
+        completion_tokens: None,
+        total_tokens: None,
+        ..Default::default()
+    });
+    let responses: Vec<CaduceusResult<ChatResponse>> = vec![
+        Ok(with_usage),
+        Ok(fixtures::tool_response(
+            "u1",
+            "search",
+            r#"{"pattern":"y"}"#,
+        )),
+        Ok(partial),
+    ];
+    let spy = NudgeSpyClient::new(fixtures::FakeClient::new(responses));
+    let send =
+        |text: &str| ChatRequest::new("fake-model", vec![ChatMessage::user(text.to_string())]);
+    assert_eq!(spy.usage_totals(), (0, 0));
+    for _ in 0..3 {
+        spy.complete(send("hi"), None).await.expect("send");
+    }
+    assert_eq!(
+        spy.usage_totals(),
+        (13, 4),
+        "usage sums over forwarded responses; missing fields count 0"
+    );
+    spy.reset();
+    assert_eq!(spy.usage_totals(), (0, 0), "reset clears usage totals");
+}
+
+#[test]
+fn error_row_records_observed_spend() {
+    let cases = load_cases();
+    let case = &cases[0];
+    let budgets = LoopBudgets::tiered(4, 100);
+    let row = build_error_row(
+        case,
+        Arm::OrderNudge,
+        0,
+        "model",
+        "verifier",
+        &budgets,
+        "boom",
+        12,
+        true,
+        Some(3),
+        11,
+        4,
+    );
+    assert_eq!(row["tokens"]["prompt_tokens"], 11);
+    assert_eq!(row["tokens"]["completion_tokens"], 4);
+    assert_eq!(row["tokens"]["total_tokens"], 15);
+    assert_eq!(row["error"], "boom");
 }
 
 /// Four-file mini repo for the nudge probe: priority set
