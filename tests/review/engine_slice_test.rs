@@ -2787,9 +2787,14 @@ async fn undecodable_label_redacts_flattens_and_bounds() {
                 })
             })
             .expect("repair request");
+        // User messages only: the failed reply is echoed
+        // verbatim as an assistant message (#829 F1 parity at
+        // all repair sites), so the raw-token invariant scopes
+        // to what we author — prime + hardened repair note.
         second
             .messages
             .iter()
+            .filter(|m| m.role == Role::User)
             .filter_map(|m| m.content.as_deref())
             .collect::<Vec<_>>()
             .join("\n")
@@ -2904,9 +2909,12 @@ async fn semantic_drop_label_redacts_and_flattens() {
             })
         })
         .expect("repair request");
+    // User messages only — see the echo scoping note in
+    // undecodable_label_redacts_flattens_and_bounds.
     let text = repair_request
         .messages
         .iter()
+        .filter(|m| m.role == Role::User)
         .filter_map(|m| m.content.as_deref())
         .collect::<Vec<_>>()
         .join("\n");
