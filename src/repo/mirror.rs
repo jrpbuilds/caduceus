@@ -644,6 +644,23 @@ impl BareMirror {
         base_sha: &str,
         head_sha: &str,
     ) -> CaduceusResult<(Vec<DiffName>, bool)> {
+        self.diff_names_with_truncation_capped(runner, base_sha, head_sha, MAX_DIFF_NAMES_BYTES)
+            .await
+    }
+
+    /// [`Self::diff_names_with_truncation`] against an explicit
+    /// stdout byte cap instead of [`MAX_DIFF_NAMES_BYTES`]: the
+    /// seam that lets tests drive the truncated-listing paths
+    /// (prep degraded prefix, `RepoTools` fail-closed) without
+    /// generating a >16 MiB listing. Production callers use the
+    /// const-capped wrapper above.
+    pub async fn diff_names_with_truncation_capped(
+        &self,
+        runner: &GitRunner,
+        base_sha: &str,
+        head_sha: &str,
+        cap_bytes: usize,
+    ) -> CaduceusResult<(Vec<DiffName>, bool)> {
         let output = runner
             .run_args_raw_capped(
                 "mirror-diff-names",
@@ -657,7 +674,7 @@ impl BareMirror {
                     base_sha,
                     head_sha,
                 ],
-                MAX_DIFF_NAMES_BYTES,
+                cap_bytes,
             )
             .await?;
         let listing_truncated = output.stdout_truncated;

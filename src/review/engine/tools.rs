@@ -20,7 +20,7 @@ use serde_json::json;
 
 use crate::infra::error::{CaduceusError, CaduceusResult};
 use crate::llm::ToolDef;
-use crate::repo::mirror::{BareMirror, TreeEntry, MAX_GREP_OUTPUT_BYTES};
+use crate::repo::mirror::{BareMirror, TreeEntry, MAX_DIFF_NAMES_BYTES, MAX_GREP_OUTPUT_BYTES};
 use crate::review::engine::prep::is_secret_path;
 use crate::review::engine::static_analysis::redact_all_credential_patterns;
 use crate::review::path_rejection_reason;
@@ -172,6 +172,22 @@ impl RepoTools {
         merge_base: &str,
         head_sha: &str,
     ) -> CaduceusResult<Self> {
+        Self::new_with_diff_names_cap(mirror, runner, merge_base, head_sha, MAX_DIFF_NAMES_BYTES)
+            .await
+    }
+
+    /// [`Self::new`] against an explicit diff-names byte cap:
+    /// the seam that lets tests drive the fail-closed
+    /// truncated-listing construction path (N2) without
+    /// generating a >16 MiB listing. Production callers use
+    /// [`Self::new`] (const cap).
+    pub async fn new_with_diff_names_cap(
+        mirror: BareMirror,
+        runner: GitRunner,
+        merge_base: &str,
+        head_sha: &str,
+        diff_names_cap_bytes: usize,
+    ) -> CaduceusResult<Self> {
         let (tree, tree_listing_truncated) =
             mirror.list_tree_with_truncation(&runner, head_sha).await?;
         // Fail closed (security B2): if the rename deny-set
@@ -180,7 +196,7 @@ impl RepoTools {
         // closed (N2): a prefix-only deny-set would leave
         // renamed secrets beyond the cap readable.
         let (diff_name_list, listing_truncated) = mirror
-            .diff_names_with_truncation(&runner, merge_base, head_sha)
+            .diff_names_with_truncation_capped(&runner, merge_base, head_sha, diff_names_cap_bytes)
             .await?;
         if listing_truncated {
             // Distinct operation tag: classify_error treats this
