@@ -199,9 +199,14 @@ fn load_with_context_hermes_missing_falls_to_standalone() {
     };
     // This should error because HERMES_HOME/config.yaml doesn't exist
     // and neither does the standalone path under the isolated HOME.
-    let err = with_env(&[("HOME", Some(root.to_string_lossy().as_ref()))], || {
-        Config::load_with_context(&env).expect_err("no sources should error")
+    // The closure returns the Result itself (expect_err outside):
+    // a panic inside with_env would skip its env restore and
+    // leak the emptied HOME process-wide — exactly in the
+    // regression case this pin exists to catch.
+    let result = with_env(&[("HOME", Some(root.to_string_lossy().as_ref()))], || {
+        Config::load_with_context(&env)
     });
+    let err = result.expect_err("no sources should error");
     let msg = format!("{err:?}");
     assert!(msg.contains("no configuration source found"), "got: {msg}");
 }
@@ -504,9 +509,10 @@ fn no_stubs_or_dev_notes_in_production_paths() {
     // HOME isolated for the load (see the hermes-missing pin
     // above): the standalone path must not resolve against the
     // real operator HOME.
-    let err = with_env(&[("HOME", Some(root.to_string_lossy().as_ref()))], || {
-        Config::load_with_context(&env).expect_err("should fail with no sources")
+    let result = with_env(&[("HOME", Some(root.to_string_lossy().as_ref()))], || {
+        Config::load_with_context(&env)
     });
+    let err = result.expect_err("should fail with no sources");
     let msg = format!("{err:?}");
     // Must NOT be the old stub message
     assert!(
