@@ -189,6 +189,11 @@ impl WorkerBudgetsWire {
             max_tokens: budgets.max_tokens,
             diet_retain_keys: budgets.diet_retain_keys as u64,
             deadline_secs,
+            // USD posture is host-config, not a loop budget: the
+            // dispatch site stamps it onto the wire (see
+            // `per_review` OCI dispatch).
+            usd_ceiling_micro: None,
+            usd_rates: std::collections::BTreeMap::new(),
         }
     }
 }

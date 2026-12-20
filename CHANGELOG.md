@@ -461,6 +461,15 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/).
 
 ### Fixed
 
+- **OCI reviews now render USD spend like trusted-host runs.**
+  The worker engine built its config from test defaults (no USD
+  ceiling or rates), so OCI result meta stamped zero pooled /
+  ceiling USD and the host footer hid the Cost column and line
+  entirely. The host-resolved ceiling + standard-rate cards now
+  ride the worker budgets wire; the worker transplants them onto
+  its engine config (token-ceiling and preset fallbacks
+  preserved) so the same governor enforces and the same meta
+  stamps on both execution paths.
 - **OCI startup recovery no longer kills still-running loop runs.**
   Step 3.1 reconciliation ran on every long-lived tick iteration,
   so the first iteration after a run's cohort-mates finished

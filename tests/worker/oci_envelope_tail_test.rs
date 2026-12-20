@@ -935,6 +935,8 @@ fn prep_envelope() -> WorkerInputEnvelope {
             max_tokens: 1000,
             diet_retain_keys: 5,
             deadline_secs: Some(60),
+            usd_ceiling_micro: None,
+            usd_rates: Default::default(),
         },
         merge_base_sha: "c".repeat(40),
         head_sha: HEAD_SHA.to_string(),
