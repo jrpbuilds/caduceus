@@ -1,4 +1,4 @@
-//! Log-only webhook receiver core (spike, uncompiled draft).
+//! Log-only webhook receiver core (spike).
 //!
 //! Phase-1 spike for the webhook fast path (design:
 //! `internal/webhook-replacement-design-2026-12-20.md` in the
@@ -132,7 +132,7 @@ fn hmac_sha256(key: &[u8], message: &[u8]) -> [u8; 32] {
 }
 
 fn decode_hex(text: &str) -> Option<Vec<u8>> {
-    if text.len() % 2 != 0 {
+    if !text.len().is_multiple_of(2) {
         return None;
     }
     let mut out = Vec::with_capacity(text.len() / 2);

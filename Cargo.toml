@@ -931,6 +931,10 @@ name = "remove_label_test"
 path = "tests/github/remove_label_test.rs"
 
 [[test]]
+name = "webhook_receiver_test"
+path = "tests/github/webhook_receiver_test.rs"
+
+[[test]]
 name = "integration_scenarios"
 path = "tests/integration/integration_scenarios.rs"
 

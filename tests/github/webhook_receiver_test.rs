@@ -1,11 +1,10 @@
-//! Log-only webhook receiver spike pins (uncompiled draft).
+//! Log-only webhook receiver spike pins.
 //!
 //! Signature vectors below were computed out-of-tree (Python
 //! `hmac`/`hashlib`) so the hand-rolled HMAC in the receiver is
 //! anchored independently of its own implementation; the RFC 4231
-//! case-1 vector pins the primitive itself. Wiring TODO for the
-//! compile slot: declare `webhook_receiver` in
-//! `src/github/mod.rs` (this draft adds new files only).
+//! case-1 vector pins the primitive itself. The module is
+//! declared in `src/github/mod.rs` (compile slot).
 
 use caduceus::github::webhook_receiver::{
     handle_delivery, verify_signature, DeliveryDedup, DeliveryOutcome, HintKind, ReceiverConfig,
@@ -43,18 +42,19 @@ fn headers(signature: &str, guid: &str, event: &str) -> Vec<(String, String)> {
 #[test]
 fn verify_signature_matches_rfc4231_case1() {
     let key = "\u{b}".repeat(20);
+    let secrets = [key];
     assert!(verify_signature(
-        &[key],
+        &secrets,
         b"Hi There",
         "sha256=b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7"
     ));
     assert!(!verify_signature(
-        &[key],
+        &secrets,
         b"Hi There!",
         "sha256=b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7"
     ));
     assert!(!verify_signature(
-        &[key],
+        &secrets,
         b"Hi There",
         "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7"
     ));
@@ -158,7 +158,7 @@ fn oversized_and_missing_headers_rejected() {
         DeliveryOutcome::RejectedOversized
     );
     assert_eq!(
-        handle_delivery(&cfg(), &mut dedup, &[], P1.as_bytes()),
+        handle_delivery(&cfg, &mut dedup, &[], P1.as_bytes()),
         DeliveryOutcome::RejectedMissingHeaders
     );
 }
