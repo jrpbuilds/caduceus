@@ -5,15 +5,39 @@
 //! thematic-break separators, and the Spend & tokens footer.
 //! The retained v1 renderer must keep its legacy shape.
 
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::process::Command;
+
 use caduceus::config::PublicationMode;
+use caduceus::infra::config::{review_usd_rates, Config, RawEnv, UsdRateSource, UsdRates};
+use caduceus::infra::error::CaduceusResult;
+use caduceus::llm::client::ChatClient;
+use caduceus::llm::pricing::{store_pricing_cache, CachedPricing};
+use caduceus::llm::types::{ChatRequest, ChatResponse, ToolCall};
+use caduceus::repo::mirror::BareMirror;
+use caduceus::review::engine::prep::{build_prep, PrepBundle, PrepInputs};
+use caduceus::review::engine::r#loop::LoopBudgets;
+use caduceus::review::engine::synth::SYNTH_INSTRUCTION;
+use caduceus::review::engine::tools::RepoTools;
+use caduceus::review::engine::{run_engine, EngineInputs};
+use caduceus::worktree::GitRunner;
+use tokio_util::sync::CancellationToken;
+use wiremock::matchers::{method, path};
+use wiremock::{Mock, MockServer, ResponseTemplate};
+
+#[path = "../fixtures/mod.rs"]
+mod fixtures;
+
 use caduceus::review::sticky_comment::{
     marker_for_generation, render_sticky_comment, render_sticky_comment_v3, RenderInput,
     RenderInputV3, STICKY_COMMENT_MAX_BYTES,
 };
 use caduceus::review::{
-    Category, Evidence, Finding, FindingV3, LaneFailureRecord, Review, ReviewV3, RunMetaV3,
-    Severity, TokenUsage, Verdict,
+    Category, Evidence, Finding, FindingV3, LaneFailureRecord, RepositoryId, Review, ReviewTarget,
+    ReviewV3, RunMetaV3, Severity, TokenUsage, Verdict,
 };
+use fixtures::{tempdir, FakeClient};
 
 const SHA: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 
@@ -912,5 +936,387 @@ fn table_cells_break_long_tokens_and_show_basename() {
     assert!(
         a.contains("src/state/store.rs:768-801"),
         "expander keeps the full path:\n{a}"
+    );
+}
+
+// ---------- Footer judged USD from fetched-only meta (#824 AC4) ----------
+//
+// The run-shaped leg: meta comes from a real in-process
+// `run_engine` under a cache-seeded config (no `usd_rates`
+// key anywhere in the YAML), not fabricated stamps. The
+// mini-harness below duplicates the engine-loop home's
+// construction (separate test crate; same fixture modules).
+
+fn run824_command(cmd: &mut Command) {
+    cmd.env_remove("GIT_CONFIG_GLOBAL")
+        .env_remove("GIT_CONFIG_SYSTEM")
+        .env_remove("GIT_CONFIG_COUNT")
+        .env_remove("GIT_CONFIG_KEY_0")
+        .env_remove("GIT_CONFIG_VALUE_0");
+    let output = cmd.output().expect("spawn command");
+    if !output.status.success() {
+        panic!(
+            "command {:?} failed: status={:?}\nstdout={}\nstderr={}",
+            cmd,
+            output.status.code(),
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}
+
+fn commit824_all(dir: &Path, message: &str) -> String {
+    run824_command(Command::new("git").current_dir(dir).args(["add", "-A"]));
+    run824_command(Command::new("git").current_dir(dir).args([
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=t@t",
+        "commit",
+        "-q",
+        "-m",
+        message,
+    ]));
+    let output = Command::new("git")
+        .current_dir(dir)
+        .args(["rev-parse", "HEAD"])
+        .output()
+        .expect("rev-parse");
+    String::from_utf8_lossy(&output.stdout).trim().to_string()
+}
+
+struct Harness824 {
+    runner: GitRunner,
+    mirror: BareMirror,
+    tools: RepoTools,
+    target: ReviewTarget,
+}
+
+async fn harness824(root: &Path) -> Harness824 {
+    let work = root.join("work");
+    std::fs::create_dir_all(work.join("src")).expect("mkdir src");
+    run824_command(
+        Command::new("git")
+            .current_dir(&work)
+            .args(["init", "-q", "-b", "main"]),
+    );
+    std::fs::write(work.join("src/main.rs"), "fn main() {}\n").expect("write base");
+    let base = commit824_all(&work, "base");
+    std::fs::write(
+        work.join("src/main.rs"),
+        "fn main() {\n    println!(\"world\");\n}\n",
+    )
+    .expect("write head");
+    let head = commit824_all(&work, "head");
+
+    let remote = root.join("remote.git");
+    run824_command(Command::new("git").args([
+        "clone",
+        "--bare",
+        "-q",
+        &work.to_string_lossy(),
+        &remote.to_string_lossy(),
+    ]));
+
+    let cfg = Config::test_defaults(root);
+    let runner = GitRunner::new(&cfg);
+    let remote_url = format!("file://{}", remote.display());
+    let mirror = BareMirror::ensure(&runner, &cfg, "o", "r", &remote_url, "main")
+        .await
+        .expect("ensure mirror");
+    mirror.fetch_sha(&runner, &head).await.expect("fetch head");
+    let tools = RepoTools::new(mirror.clone(), runner.clone(), &base, &head)
+        .await
+        .expect("tools");
+    let target = ReviewTarget {
+        repository: RepositoryId {
+            owner: "o".to_string(),
+            repo: "r".to_string(),
+        },
+        pull_request: 7,
+        head_sha: head,
+        base_sha: base.clone(),
+        base_ref: "main".to_string(),
+        merge_base: base,
+    };
+    Harness824 {
+        runner,
+        mirror,
+        tools,
+        target,
+    }
+}
+
+async fn prep824(h: &Harness824) -> PrepBundle {
+    build_prep(
+        &h.mirror,
+        &h.runner,
+        &h.target,
+        PrepInputs {
+            pr_title: "Loop test PR",
+            pr_body: "",
+            discussion: "",
+            prior_findings: Vec::new(),
+            cancel: None,
+        },
+    )
+    .await
+    .expect("prep")
+}
+
+fn inputs824<'a>(cfg: &'a Config, budgets: LoopBudgets) -> EngineInputs<'a> {
+    EngineInputs {
+        voice_cfg: cfg,
+        secret: None,
+        instruction: None,
+        model: "fake-model".to_string(),
+        verifier_model: "fake-verifier".to_string(),
+        cancel: None,
+        use_tools: true,
+        budgets,
+        started_at: None,
+        finished_at: None,
+    }
+}
+
+const FINDING824_JSON: &str = r#"{"findings":[{"severity":"warning","category":"correctness","confidence":80,"title":"loud print","body":"println in library code","path":"src/main.rs","line":2,"line_end":2,"symbol":null,"evidence":[{"path":"src/main.rs","line_start":2,"line_end":2}],"repro":null,"remediation":null}]}"#;
+
+fn footer824_card(input_nano: u64, cache_read_nano: u64, output_nano: u64) -> UsdRates {
+    UsdRates {
+        input_nano,
+        cache_read_nano,
+        cache_write_nano: None,
+        output_nano,
+        reasoning_nano: None,
+        long_context: None,
+    }
+}
+
+fn full824_usage(
+    input_uncached: u64,
+    cache_read: u64,
+    cache_write: u64,
+    output_visible: u64,
+    reasoning: u64,
+) -> TokenUsage {
+    TokenUsage {
+        prompt_tokens: Some(input_uncached + cache_read + cache_write),
+        completion_tokens: Some(output_visible + reasoning),
+        total_tokens: Some(input_uncached + cache_read + cache_write + output_visible + reasoning),
+        input_uncached: Some(input_uncached),
+        cache_read: Some(cache_read),
+        cache_write: Some(cache_write),
+        output_visible: Some(output_visible),
+        reasoning: Some(reasoning),
+        reported_charged_micro_usd: None,
+        upstream_micro_usd: None,
+        is_byok: None,
+        legs_complete: true,
+        ..Default::default()
+    }
+}
+
+fn json824_response(body: &str) -> ChatResponse {
+    ChatResponse {
+        content: Some(body.to_string()),
+        tool_calls: Vec::new(),
+        raw_message: None,
+        usage: None,
+        model: "fake-model".to_string(),
+        finish_reason: Some("stop".to_string()),
+    }
+}
+
+/// FakeClient wrapper whose synth replies carry usage (the
+/// fixture's synth template is usage-free by design).
+struct SynthUsageClient824 {
+    inner: FakeClient,
+    synth_usage: TokenUsage,
+}
+
+impl ChatClient for SynthUsageClient824 {
+    fn complete(
+        &self,
+        request: ChatRequest,
+        cancel: Option<CancellationToken>,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = CaduceusResult<ChatResponse>> + Send + '_>,
+    > {
+        let is_synth = request
+            .messages
+            .first()
+            .and_then(|m| m.content.as_deref())
+            .is_some_and(|c| c.starts_with(SYNTH_INSTRUCTION));
+        let usage = self.synth_usage.clone();
+        let fut = self.inner.complete(request, cancel);
+        Box::pin(async move {
+            let mut response = fut.await?;
+            if is_synth {
+                response.usage = Some(usage);
+            }
+            Ok(response)
+        })
+    }
+}
+
+fn scripted824_footer_client() -> SynthUsageClient824 {
+    let mut tool_resp = ChatResponse {
+        content: None,
+        raw_message: None,
+        tool_calls: vec![ToolCall {
+            id: "c1".to_string(),
+            name: "read_file".to_string(),
+            arguments: r#"{"path":"src/main.rs"}"#.to_string(),
+        }],
+        usage: Some(full824_usage(90_000, 0, 0, 10_000, 0)),
+        model: "fake-model".to_string(),
+        finish_reason: Some("tool_calls".to_string()),
+    };
+    let mut final_resp = json824_response(FINDING824_JSON);
+    final_resp.usage = Some(full824_usage(60_000, 1_000, 0, 0, 0));
+    let mut verifier_resp = json824_response(
+        r#"{"verdict":"confirmed","confidence":95,"rationale":"Confirmed by reread.","category_agrees":true}"#,
+    );
+    verifier_resp.usage = Some(full824_usage(10_000, 0, 0, 0, 0));
+    SynthUsageClient824 {
+        inner: FakeClient::laned(
+            vec![tool_resp, final_resp],
+            vec![],
+            vec![],
+            vec![verifier_resp],
+        ),
+        synth_usage: full824_usage(20_000, 0, 0, 0, 0),
+    }
+}
+
+fn load824_footer_cfg(seed: &CachedPricing, base_url: &str) -> Config {
+    let dir = tempdir("sticky824-cfg");
+    let state_dir = dir.join("state");
+    std::fs::create_dir_all(&state_dir).expect("state dir");
+    store_pricing_cache(&state_dir, seed).expect("seed cache");
+    let path = dir.join("config.yaml");
+    let body = format!(
+        "worker_command: [\"python3\", \"/tmp/bridge.py\"]\n\
+         state_dir: \"{}\"\n\
+         reduced_containment_acknowledged: true\n\
+         auto_review:\n  usd_ceiling: 1.50\n",
+        state_dir.display()
+    );
+    std::fs::write(&path, body).expect("write config");
+    let env = RawEnv {
+        caduceus_llm_base_url: Some(base_url.to_string()),
+        caduceus_llm_model: Some("fake-model".to_string()),
+        caduceus_llm_model_verifier: Some("fake-verifier".to_string()),
+        ..Default::default()
+    };
+    Config::load_from_captured(&path, &env).expect("load 824 footer config")
+}
+
+#[tokio::test]
+async fn footer_judged_usd_renders_from_fetched_only_meta() {
+    let root = tempdir("sticky-fetched824");
+    let h = harness824(&root).await;
+    let prep = prep824(&h).await;
+    let gateway = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/v1/models"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"data": []})))
+        .mount(&gateway)
+        .await;
+    let cache = CachedPricing {
+        fetched_at_unix: chrono::Utc::now().timestamp(),
+        models: BTreeMap::from([
+            (
+                "fake-model".to_string(),
+                footer824_card(300_000_000, 6_000_000, 1_200_000_000),
+            ),
+            (
+                "fake-verifier".to_string(),
+                footer824_card(600_000_000, 12_000_000, 2_400_000_000),
+            ),
+        ]),
+    };
+    // No `usd_rates` key anywhere: the cache seed is the only
+    // possible rate source in this fixture.
+    let cfg = load824_footer_cfg(&cache, &gateway.uri());
+    let ar = cfg.auto_review().expect("auto_review block");
+    for model in ["fake-model", "fake-verifier"] {
+        assert!(
+            matches!(
+                ar.usd_rate_sources.get(model),
+                Some(UsdRateSource::Fetched { .. })
+            ),
+            "{model} must resolve from the fetched cache"
+        );
+    }
+    assert!(review_usd_rates(&cfg).is_some());
+
+    let client = scripted824_footer_client();
+    let (result, _capture) = run_engine(
+        &client,
+        &prep,
+        &h.tools,
+        &inputs824(&cfg, LoopBudgets::default()),
+    )
+    .await
+    .expect("engine run");
+    let meta = &result.meta;
+    // Hand-computed: tool 90_000×3e8 + 10_000×1.2e9 = 39_000 µUSD;
+    // final 60_000×3e8 + 1_000×6e6 = 18_006 µUSD; verifier
+    // 10_000×6e8 = 6_000 µUSD; synth 20_000×3e8 = 6_000 µUSD.
+    assert_eq!(meta.finder_usd_micro, Some(57_006));
+    assert_eq!(meta.verifier_usd_micro, Some(6_000));
+    assert_eq!(meta.synth_usd_micro, Some(6_000));
+    assert_eq!(meta.usd_pooled_micro, 69_006);
+    assert_eq!(meta.usd_ceiling_micro, 1_500_000);
+
+    let review = pass_review(vec![]);
+    let rendered = render_sticky_comment_v3(&input(&review, Some(meta)));
+    assert!(
+        rendered.contains("| Stage | Model | Tokens | Cached | Cost USD |"),
+        "usd column header:\n{rendered}"
+    );
+    let stage_row = |stage: &str| {
+        rendered
+            .lines()
+            .find(|l| l.contains(&format!("| {stage} |")))
+            .expect("stage row present")
+            .to_string()
+    };
+    let finder_row = stage_row("Finder");
+    assert!(
+        finder_row.contains("`fake-model`") && finder_row.contains("$0.06"),
+        "finder row carries the fetched-judged figure: {finder_row}"
+    );
+    let verifier_row = stage_row("Verifier");
+    assert!(
+        verifier_row.contains("$0.01"),
+        "verifier row carries the fetched-judged figure: {verifier_row}"
+    );
+    let synth_row = stage_row("Synth");
+    assert!(
+        synth_row.contains("$0.01"),
+        "synth row carries the fetched-judged figure: {synth_row}"
+    );
+    assert!(
+        rendered.contains("Cost $0.07 / $1.50"),
+        "provenance line:\n{rendered}"
+    );
+
+    // Contrast: the same meta with every USD stamp cleared
+    // hides the column entirely (the tokens-only failure mode).
+    let mut bare = meta.clone();
+    bare.finder_usd_micro = None;
+    bare.verifier_usd_micro = None;
+    bare.synth_usd_micro = None;
+    bare.usd_pooled_micro = 0;
+    bare.usd_computed_micro = 0;
+    bare.usd_upstream_micro = 0;
+    bare.usd_estimated_micro = 0;
+    bare.usd_ceiling_micro = 0;
+    let rendered_bare = render_sticky_comment_v3(&input(&review, Some(&bare)));
+    assert!(
+        !rendered_bare.contains("Cost USD") && !rendered_bare.contains("Cost $"),
+        "no USD column without stamps:\n{rendered_bare}"
     );
 }
