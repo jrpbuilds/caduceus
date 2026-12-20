@@ -224,8 +224,11 @@ fn load_cases() -> Vec<LabCase> {
 /// header offset so gold line numbers keep their absolute
 /// positions in the reconstructed head (the matcher
 /// tolerance is +/-5 lines; unpadded offsets would eat it
-/// whole). Content after the hunk is unknown and omitted;
-/// nothing downstream reads past the defect region.
+/// whole). Content after the hunk is unknown and omitted,
+/// so live lanes that read the rebuilt files via tools see
+/// M-case head files truncated at the hunk end; B6 readouts
+/// must treat M-file tool reads as reconstruction-shaped,
+/// not production-identical.
 fn reconstruct_file(file: &FrozenFile) -> Result<(Option<String>, Option<String>), String> {
     let hunks = file.diff.lines().filter(|l| l.starts_with("@@")).count();
     if hunks > 1 {
