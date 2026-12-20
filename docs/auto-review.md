@@ -321,6 +321,9 @@ commenting the trigger command on the PR:
   untrusted author's trigger is ignored and recorded as
   `review_rerun_skipped_untrusted`; with an empty allowlist no trigger is ever
   accepted (fail-closed).
+- Bot-authored comments never trigger a re-review, even if the bot
+  login is on the allowlist: a bot trigger is ignored and recorded
+  as `review_rerun_skipped_bot` (S3.4b rerun-trust exclusion).
 - A trusted trigger enqueues an explicit re-review of the PR's **current** head
   SHA — even if that SHA was already reviewed. Each explicit run appends its own
   history row for the same SHA; no schema change is involved. Each trigger

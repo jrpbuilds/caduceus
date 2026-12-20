@@ -7,6 +7,9 @@
 //!   for the current head SHA (AC1).
 //! - Untrusted author → ignored with the skip event, never enqueued,
 //!   and never even fetches the current PR (AC2 security posture).
+//! - Bot-authored trigger (`user.type == "Bot"`) → ignored with the
+//!   bot-skip event even when the bot login is allowlisted (S3.4b);
+//!   a bot trigger does not shadow an older operator trigger.
 //! - Same-SHA re-review after completion appends a SECOND history row
 //!   without migration (AC3).
 //! - Repeated trigger lines in one tick → one enqueue (per-tick
@@ -255,6 +258,16 @@ impl StepHarness {
         serde_json::json!({"id": 1, "user": {"login": author}, "body": body})
     }
 
+    /// A comment row carrying the GitHub account `type` — required
+    /// to exercise the S3.4b bot-author exclusion.
+    fn comment_typed(author: &str, account_type: &str, body: &str) -> serde_json::Value {
+        serde_json::json!({
+            "id": 1,
+            "user": {"login": author, "type": account_type},
+            "body": body
+        })
+    }
+
     /// A comment row carrying `created_at` (RFC 3339) — required to
     /// exercise the consumed-trigger watermark (review feedback).
     fn comment_at(author: &str, body: &str, created_at: &str) -> serde_json::Value {
@@ -357,6 +370,67 @@ async fn untrusted_author_ignored_with_event() {
         !paths.iter().any(|p| p == "/repos/owner/r/pulls/7"),
         "untrusted path must not fetch the PR: {paths:?}"
     );
+}
+
+#[tokio::test]
+async fn bot_authored_trigger_ignored_even_when_allowlisted() {
+    // S3.4b: bot-authored comments never count as operator rerun
+    // triggers — even with the bot login ON the allowlist (the
+    // publishing bot's own sticky must never self-trigger).
+    let h = StepHarness::start(&["alice", "caduceus-review[bot]"]).await;
+    h.mount_prs(vec![h.pr_row(&h.tip_sha)]).await;
+    h.mount_comments(vec![StepHarness::comment_typed(
+        "caduceus-review[bot]",
+        "Bot",
+        "/caduceus review",
+    )])
+    .await;
+
+    let stats = h.run_rerun().await;
+    assert_eq!(stats.skipped_bot, 1, "bot skip counted");
+    assert_eq!(stats.skipped_untrusted, 0);
+    assert_eq!(stats.trigger_matched, 1);
+    assert_eq!(stats.enqueued, 0, "never enqueued");
+    assert_eq!(
+        h.store
+            .review_queue_snapshot()
+            .expect("snapshot")
+            .entries
+            .len(),
+        0
+    );
+    // Security posture (mirrors the untrusted pin): the bot path
+    // must not even fetch the current PR.
+    let paths = received_paths(&h.server).await;
+    assert!(
+        !paths.iter().any(|p| p == "/repos/owner/r/pulls/7"),
+        "bot-skip path must not fetch the PR: {paths:?}"
+    );
+}
+
+#[tokio::test]
+async fn bot_trigger_does_not_shadow_older_operator_trigger() {
+    // S3.4b: a newer bot trigger is skipped (bot event, not the
+    // untrusted event) and the older explicit-User operator
+    // trigger still fires.
+    let h = StepHarness::start(&["alice"]).await;
+    h.mount_prs(vec![h.pr_row(&h.tip_sha)]).await;
+    h.mount_pr_fetch(h.pr_row(&h.tip_sha)).await;
+    h.mount_comments(vec![
+        StepHarness::comment_typed("alice", "User", "/caduceus review"),
+        StepHarness::comment_typed("caduceus-review[bot]", "Bot", "/caduceus review"),
+    ])
+    .await;
+
+    let stats = h.run_rerun().await;
+    assert_eq!(stats.skipped_bot, 1, "bot skip counted");
+    assert_eq!(stats.skipped_untrusted, 0);
+    assert_eq!(stats.enqueued, 1, "operator trigger enqueued");
+
+    let q = h.store.review_queue_snapshot().expect("snapshot");
+    assert_eq!(q.entries.len(), 1);
+    let entry = q.entries.values().next().expect("entry");
+    assert_eq!(entry.target.head_sha, h.tip_sha);
 }
 
 #[tokio::test]

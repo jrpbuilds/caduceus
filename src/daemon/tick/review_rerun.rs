@@ -14,6 +14,17 @@
 //! NEVER triggers same-SHA re-review: it always enqueues with
 //! `AutoDiscovery` and always hits the dedup (AC2).
 //!
+//! S3.4b rerun-trust exclusion: a bot-authored trigger comment
+//! (GitHub `user.type == "Bot"`) NEVER counts as an operator rerun
+//! trigger — checked before the allowlist, so even an allowlisted
+//! bot login cannot fire (the publishing bot's own sticky text
+//! must never self-trigger a re-review). Ignored WITH a structured
+//! `review_rerun_skipped_bot` event. Bot identity here is the
+//! payload account type — every bot, not only our own App bot
+//! (a superset of the App identity S3.4a derives from credentials
+//! for sticky adoption; this listener needs no credential
+//! derivation and is flip-independent).
+//!
 //! This module is also the integration seam for future GitHub App
 //! re-run controls: an App webhook handler calls
 //! `enqueue_review_with_reason(..., ExplicitUserRequest)` directly,
@@ -73,6 +84,10 @@ pub const RERUN_REQUESTED_EVENT: &str = "review_rerun_requested";
 /// Rerun event: a trigger comment from an author NOT on the
 /// `feedback_author_allowlist` was ignored (AC2).
 pub const RERUN_SKIPPED_UNTRUSTED_EVENT: &str = "review_rerun_skipped_untrusted";
+/// Rerun event: a bot-authored trigger comment was ignored
+/// (S3.4b — bot comments never count as operator rerun triggers,
+/// even when the bot login is on the feedback allowlist).
+pub const RERUN_SKIPPED_BOT_EVENT: &str = "review_rerun_skipped_bot";
 /// Rerun event: a fresh trusted trigger was skipped because
 /// the review for that `(repo, pr, head_sha)` is already `InProgress`
 /// — the explicit path never replaces an in-flight entry (the
@@ -102,6 +117,20 @@ fn emit_rerun_skipped_untrusted(repo: &str, pr: u64, author: &str, head_sha: &st
         author = author,
         head_sha = head_sha,
         "rerun trigger ignored: author not on the feedback allowlist"
+    );
+}
+
+/// Emit `review_rerun_skipped_bot` (trigger ignored, S3.4b:
+/// bot-authored comments never count as operator rerun triggers).
+fn emit_rerun_skipped_bot(repo: &str, pr: u64, author: &str, head_sha: &str) {
+    info!(
+        target: "caduceus",
+        event = RERUN_SKIPPED_BOT_EVENT,
+        repo = repo,
+        pr = pr,
+        author = author,
+        head_sha = head_sha,
+        "rerun trigger ignored: bot-authored comments never count as operator triggers"
     );
 }
 
@@ -174,6 +203,16 @@ pub fn is_trusted_author(author: &str, allowlist: &[String]) -> bool {
     !allowlist.is_empty() && allowlist.iter().any(|a| a == author)
 }
 
+/// True when the comment was authored by a bot account (GitHub
+/// `user.type == "Bot"`, decoded at list time). S3.4b: bot-authored
+/// comments never count as operator rerun triggers. The check is
+/// deliberately account-type-based, never login-shape- or
+/// comment-text-based, and covers every bot — a superset of the
+/// publishing App's own bot identity.
+pub(crate) fn is_bot_authored(comment: &PrComment) -> bool {
+    comment.author_is_bot
+}
+
 // ---------------------------------------------------------------------------
 // Stats + budget (Task 4 fills the step function)
 // ---------------------------------------------------------------------------
@@ -193,6 +232,8 @@ pub struct ReviewRerunStats {
     pub trigger_matched: u32,
     pub enqueued: u32,
     pub skipped_untrusted: u32,
+    /// Bot-authored triggers ignored (S3.4b rerun-trust exclusion).
+    pub skipped_bot: u32,
     pub skipped_in_progress: u32,
     pub skipped_no_trigger: u32,
     pub failed_prs: u32,
@@ -219,6 +260,12 @@ pub fn emit_rerun_skipped_untrusted_for_tests(repo: &str, pr: u64, author: &str,
 }
 
 /// Public test seam: the structured
+/// `review_rerun_skipped_bot` emitter, for event-capture tests.
+pub fn emit_rerun_skipped_bot_for_tests(repo: &str, pr: u64, author: &str, head_sha: &str) {
+    emit_rerun_skipped_bot(repo, pr, author, head_sha)
+}
+
+/// Public test seam: the structured
 /// `review_rerun_skipped_in_progress` emitter, for event-capture tests.
 pub fn emit_rerun_skipped_in_progress_for_tests(repo: &str, pr: u64, author: &str, head_sha: &str) {
     emit_rerun_skipped_in_progress(repo, pr, author, head_sha)
@@ -239,16 +286,24 @@ pub(crate) struct PrCommentWire {
 }
 
 /// The `user` object inside a comment row; `login` is `None` for
-/// bots or deleted accounts where GitHub omits/nullifies `user`.
+/// deleted accounts where GitHub omits/nullifies `user`.
+/// `account_type` is the payload's `type` discriminator ("User" /
+/// "Bot") — the S3.4b bot-authorship signal. Absent on fixtures
+/// and older payloads; absent ⇒ not a bot (the allowlist still
+/// gates authorship).
 #[derive(Debug, Deserialize)]
 pub(crate) struct PrCommentUserWire {
     pub login: Option<String>,
+    #[serde(default, rename = "type")]
+    pub account_type: Option<String>,
 }
 
 /// One decoded PR comment: author login, body, and creation time.
 #[derive(Debug, Clone)]
 pub(crate) struct PrComment {
     pub author: String,
+    /// True when the payload's `user.type` is `"Bot"` (S3.4b).
+    pub author_is_bot: bool,
     pub body: String,
     pub created_at: Option<DateTime<Utc>>,
 }
@@ -285,8 +340,12 @@ pub(crate) async fn list_pr_comments(
             CaduceusError::Other(format!("rerun comment scan page {page} JSON parse: {err}"))
         })?;
         for comment in wire {
+            let user = comment.user;
+            let author_is_bot =
+                user.as_ref().and_then(|u| u.account_type.as_deref()) == Some("Bot");
             all.push(PrComment {
-                author: comment.user.and_then(|u| u.login).unwrap_or_default(),
+                author: user.and_then(|u| u.login).unwrap_or_default(),
+                author_is_bot,
                 body: comment.body.unwrap_or_default(),
                 created_at: comment.created_at,
             });
@@ -518,18 +577,32 @@ pub(crate) async fn poll_rerun_step(
 
             // 3. Pick the trigger: the newest matching comment that is
             //    BOTH fresh (not already consumed by an earlier
-            //    enqueue) AND trusted. Consumed comments are skipped
-            //    silently — they already fired. An untrusted FRESH
-            //    comment is skipped WITH the untrusted event (AC2) and
-            //    does not block an older trusted fresh trigger.
+            //    enqueue) AND trusted AND not bot-authored (S3.4b).
+            //    Consumed comments are skipped silently — they already
+            //    fired. An untrusted FRESH comment is skipped WITH the
+            //    untrusted event (AC2) and a bot-authored FRESH comment
+            //    WITH the bot event (S3.4b); neither blocks an older
+            //    trusted fresh trigger.
             let mut trigger: Option<&PrComment> = None;
-            let mut untrusted_seen = false;
+            let mut skip_seen = false;
             for comment in matching.iter().rev() {
                 if trigger_already_consumed(&queue_snapshot, repo, pr_number, comment.created_at) {
                     // Newest consumed ⇒ every older matching comment is
                     // consumed too (older `created_at` ≤ newest ≤ the
                     // entry's `queued_at`); nothing left to fire.
                     break;
+                }
+                if is_bot_authored(comment) {
+                    // S3.4b: bot-authored comments never count as
+                    // operator rerun triggers — checked BEFORE the
+                    // allowlist so even an allowlisted bot login
+                    // cannot self-trigger. An older trusted fresh
+                    // trigger may still fire (same continue shape
+                    // as the untrusted arm).
+                    emit_rerun_skipped_bot(repo, pr_number, &comment.author, row_head_sha(row));
+                    stats.skipped_bot += 1;
+                    skip_seen = true;
+                    continue;
                 }
                 if !is_trusted_author(&comment.author, &cfg.feedback_author_allowlist) {
                     emit_rerun_skipped_untrusted(
@@ -539,14 +612,14 @@ pub(crate) async fn poll_rerun_step(
                         row_head_sha(row),
                     );
                     stats.skipped_untrusted += 1;
-                    untrusted_seen = true;
+                    skip_seen = true;
                     continue;
                 }
                 trigger = Some(comment);
                 break;
             }
             let Some(trigger) = trigger else {
-                if !untrusted_seen {
+                if !skip_seen {
                     stats.skipped_no_trigger += 1;
                 }
                 continue;

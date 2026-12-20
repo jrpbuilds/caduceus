@@ -4,9 +4,9 @@
 
 use caduceus::daemon::tick::review_rerun::{
     comment_matches_rerun_command, emit_rerun_requested_for_tests,
-    emit_rerun_skipped_in_progress_for_tests, emit_rerun_skipped_untrusted_for_tests,
-    is_trusted_author, RERUN_REQUESTED_EVENT, RERUN_SKIPPED_IN_PROGRESS_EVENT,
-    RERUN_SKIPPED_UNTRUSTED_EVENT,
+    emit_rerun_skipped_bot_for_tests, emit_rerun_skipped_in_progress_for_tests,
+    emit_rerun_skipped_untrusted_for_tests, is_trusted_author, RERUN_REQUESTED_EVENT,
+    RERUN_SKIPPED_BOT_EVENT, RERUN_SKIPPED_IN_PROGRESS_EVENT, RERUN_SKIPPED_UNTRUSTED_EVENT,
 };
 
 const DEFAULT_COMMAND: &str = "/caduceus review";
@@ -153,6 +153,7 @@ fn event_names_match_dar_13_catalog() {
         RERUN_SKIPPED_IN_PROGRESS_EVENT,
         "review_rerun_skipped_in_progress"
     );
+    assert_eq!(RERUN_SKIPPED_BOT_EVENT, "review_rerun_skipped_bot");
 }
 
 // Structured emission (serial: `tracing_core` caches callsite interest
@@ -213,6 +214,38 @@ fn rerun_skipped_untrusted_event_emits_structured_line() {
     assert!(body.contains("\"repo\":\"o/r\""), "got: {body}");
     assert!(body.contains("\"pr\":7"), "got: {body}");
     assert!(body.contains("\"author\":\"mallory\""), "got: {body}");
+    assert!(body.contains("\"head_sha\":\"abc\""), "got: {body}");
+}
+
+#[test]
+#[serial_test::serial]
+fn rerun_skipped_bot_event_emits_structured_line() {
+    let root = tempfile::tempdir().expect("tempdir");
+    let log_path = root.path().join("rerun-skip-bot.log");
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&log_path)
+        .expect("open capture file");
+    let (writer, guard) = tracing_appender::non_blocking(file);
+    let subscriber = caduceus::infra::logging::build_test_subscriber(writer);
+
+    tracing::subscriber::with_default(subscriber, || {
+        emit_rerun_skipped_bot_for_tests("o/r", 7, "caduceus-review[bot]", "abc");
+    });
+    drop(guard);
+
+    let body = std::fs::read_to_string(&log_path).expect("read capture file");
+    assert!(
+        body.contains(&format!("\"event\":\"{RERUN_SKIPPED_BOT_EVENT}\"")),
+        "event name missing: {body}"
+    );
+    assert!(body.contains("\"repo\":\"o/r\""), "got: {body}");
+    assert!(body.contains("\"pr\":7"), "got: {body}");
+    assert!(
+        body.contains("\"author\":\"caduceus-review[bot]\""),
+        "got: {body}"
+    );
     assert!(body.contains("\"head_sha\":\"abc\""), "got: {body}");
 }
 
