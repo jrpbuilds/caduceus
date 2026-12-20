@@ -3179,3 +3179,51 @@ async fn finder_prompt_caps_prior_findings_at_100() {
         "tail prior findings must not be echoed"
     );
 }
+
+#[tokio::test]
+async fn static_report_counters_are_discarded_not_surfaced() {
+    // D7 (#829 S6, pin variant): run_engine merges only the
+    // static lane's findings; the StaticReport counters
+    // (files_scanned / hits_dropped / files_over_budget) are
+    // discarded — they surface in neither the published
+    // result nor the capture. (Test-side reads such as the
+    // A15 files_scanned witness are not engine-summary
+    // surfacing and do not change this disposition.)
+    let root = tempdir("slice-static-discard");
+    let h = harness_multi(
+        &root,
+        &[(
+            "src/config.rs",
+            "fn f() {}\n",
+            "fn f() {}\nconst KEY: &str = \"-----BEGIN PGP PRIVATE KEY BLOCK-----\";\n",
+        )],
+    )
+    .await;
+    let prep = prep_for(&h).await;
+    let client = laned_fake(vec![], vec![], vec![], vec![]);
+    let (result, capture) = run_engine(&client, &prep, &h.tools, &inputs(&h.cfg))
+        .await
+        .expect("engine run");
+    let review = result.review.expect("review");
+    assert!(
+        review
+            .findings
+            .iter()
+            .any(|f| f.source_finder == "static:core/private-key-block"),
+        "static lane ran and its finding merged: {:?}",
+        review.findings
+    );
+
+    let result_json = serde_json::to_string(&result).expect("serialize result");
+    let capture_json = serde_json::to_string(&capture).expect("serialize capture");
+    for needle in ["files_scanned", "hits_dropped", "files_over_budget"] {
+        assert!(
+            !result_json.contains(needle),
+            "counter {needle} must not surface in the result: {result_json}"
+        );
+        assert!(
+            !capture_json.contains(needle),
+            "counter {needle} must not surface in the capture"
+        );
+    }
+}
