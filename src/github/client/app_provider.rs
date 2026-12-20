@@ -32,7 +32,7 @@ use crate::infra::config::GitHubAppConfig;
 use crate::infra::error::{register_secret_value, CaduceusError, CaduceusResult};
 use crate::review::RepositoryId;
 
-use super::auth::{AccessibleReposFuture, AuthProvider};
+use super::auth::{AccessibleReposFuture, AuthProvider, BotLoginFuture};
 use super::http_helpers::{
     read_bounded_body, same_origin, BODY_TOO_LARGE_SENTINEL, CONNECT_TIMEOUT_SECONDS,
     GITHUB_API_VERSION_VALUE, MAX_BODY_BYTES, USER_AGENT_PREFIX,
@@ -77,6 +77,7 @@ pub struct GitHubAppProvider {
     tokens: Mutex<HashMap<u64, CachedToken>>,
     installations: Mutex<HashMap<String, u64>>,
     discriminant: String,
+    bot_login_cache: Mutex<Option<String>>,
 }
 
 impl GitHubAppProvider {
@@ -105,6 +106,7 @@ impl GitHubAppProvider {
             tokens: Mutex::new(HashMap::new()),
             installations: Mutex::new(HashMap::new()),
             discriminant: format!("app:{}", config.app_id),
+            bot_login_cache: Mutex::new(None),
         })
     }
 
@@ -150,6 +152,48 @@ impl GitHubAppProvider {
             return None;
         }
         Some(fresh)
+    }
+
+    /// Bot login (`<slug>[bot]`) derived from the active App
+    /// credentials: JWT-authenticated `GET /app`, whose `slug`
+    /// names the bot account GitHub attributes App-authored
+    /// content to (S3.4a bot-hygiene identity source — never
+    /// derived from comment text). Cached for the provider's
+    /// lifetime. Failures are `Err`, never a guessed login:
+    /// callers under App identity fail closed rather than
+    /// adopting unfiltered.
+    async fn bot_login_inner(&self) -> CaduceusResult<Option<String>> {
+        if let Some(cached) = lock(&self.bot_login_cache).clone() {
+            return Ok(Some(cached));
+        }
+        let jwt = self.mint_jwt()?;
+        let url = format!("{}/app", self.api_base);
+        let response = self
+            .http
+            .get(&url)
+            .bearer_auth(&jwt)
+            .header("Accept", "application/vnd.github+json")
+            .header("X-GitHub-Api-Version", GITHUB_API_VERSION_VALUE)
+            .send()
+            .await
+            .map_err(|err| CaduceusError::Other(format!("github app slug lookup failed: {err}")))?;
+        let status = response.status().as_u16();
+        if !(200..300).contains(&status) {
+            return Err(CaduceusError::Other(format!(
+                "github app slug lookup rejected with status {status}"
+            )));
+        }
+        let value = read_bounded_json_value(response).await?;
+        let slug = value
+            .get("slug")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                CaduceusError::Other("github app slug lookup: response missing slug".to_string())
+            })?;
+        let login = format!("{slug}[bot]");
+        *lock(&self.bot_login_cache) = Some(login.clone());
+        Ok(Some(login))
     }
 
     /// The pinned installation, or the installation resolved for
@@ -641,6 +685,10 @@ impl AuthProvider for GitHubAppProvider {
 
     fn accessible_repos<'a>(&'a self, max_pages: usize) -> AccessibleReposFuture<'a> {
         Box::pin(async move { self.list_accessible_repos(max_pages).await })
+    }
+
+    fn bot_login<'a>(&'a self) -> BotLoginFuture<'a> {
+        Box::pin(async move { self.bot_login_inner().await })
     }
 
     fn git_username(&self) -> Option<&str> {
