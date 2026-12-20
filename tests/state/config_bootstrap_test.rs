@@ -180,10 +180,13 @@ fn load_with_context_hermes_then_standalone_fallback() {
 
 #[test]
 fn load_with_context_hermes_missing_falls_to_standalone() {
-    // This test depends on the existence of ~/.config/caduceus/config.yaml,
-    // which may not exist in CI. The standalone fallback is tested by the
-    // existing resolution tests. Here we verify that hermes pointing at a
-    // missing directory produces a "no source" error rather than a panic.
+    // Here we verify that hermes pointing at a missing directory
+    // produces a "no source" error rather than a panic. The
+    // standalone fallback is tested by the existing resolution
+    // tests. HOME is isolated to the empty temp root for the
+    // load: the standalone path resolves against the real $HOME
+    // (~/.config/caduceus/config.yaml via shellexpand), which on
+    // operator boxes exists and would break the premise.
     let root = tempdir("ac03-hermes-missing");
     let hermes_dir = root.join("hermes");
     // Don't create the config.yaml
@@ -195,8 +198,10 @@ fn load_with_context_hermes_missing_falls_to_standalone() {
         ..RawEnv::default()
     };
     // This should error because HERMES_HOME/config.yaml doesn't exist
-    // and neither does the standalone path (it's a virtual home dir).
-    let err = Config::load_with_context(&env).expect_err("no sources should error");
+    // and neither does the standalone path under the isolated HOME.
+    let err = with_env(&[("HOME", Some(root.to_string_lossy().as_ref()))], || {
+        Config::load_with_context(&env).expect_err("no sources should error")
+    });
     let msg = format!("{err:?}");
     assert!(msg.contains("no configuration source found"), "got: {msg}");
 }
@@ -496,7 +501,12 @@ fn no_stubs_or_dev_notes_in_production_paths() {
         caduceus_dry_run: None,
         ..RawEnv::default()
     };
-    let err = Config::load_with_context(&env).expect_err("should fail with no sources");
+    // HOME isolated for the load (see the hermes-missing pin
+    // above): the standalone path must not resolve against the
+    // real operator HOME.
+    let err = with_env(&[("HOME", Some(root.to_string_lossy().as_ref()))], || {
+        Config::load_with_context(&env).expect_err("should fail with no sources")
+    });
     let msg = format!("{err:?}");
     // Must NOT be the old stub message
     assert!(
