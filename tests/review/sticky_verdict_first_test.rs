@@ -487,6 +487,25 @@ fn footer_totals_identical_with_and_without_stage_legs() {
 }
 
 #[test]
+fn footer_stage_leg_without_total_renders_parts() {
+    // Gen-1 #802 warning pin: a stage leg whose aggregate
+    // total was dropped at build (subset sum) renders its
+    // prompt/completion parts instead of a partial total.
+    let review = pass_review(vec![finding("w", Severity::Warning)]);
+    let mut m = meta();
+    m.finder_usage = Some(TokenUsage {
+        prompt_tokens: Some(70),
+        completion_tokens: Some(45),
+        ..Default::default()
+    });
+    let a = render_sticky_comment_v3(&input(&review, Some(&m)));
+    assert!(
+        a.contains("| Finder | `test-model` | prompt 70, completion 45 |"),
+        "parts render:\n{a}"
+    );
+}
+
+#[test]
 fn footer_partial_total_keeps_partial_qualifier() {
     let review = pass_review(vec![finding("w", Severity::Warning)]);
     let mut m = meta();

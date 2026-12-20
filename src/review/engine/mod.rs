@@ -1201,24 +1201,24 @@ pub async fn run_engine<C: ChatClient>(
     };
     // Per-stage token/USD legs for the spend footer (#682):
     // the same response lists the pooled aggregates fold,
-    // aggregated per stage; a stage's judged micro is `Some`
-    // only when that stage recorded judged spend.
+    // aggregated per stage by `synth::stage_legs`.
     let verifier_responses: Vec<Option<TokenUsage>> = verified_all
         .iter()
         .flat_map(|v| v.usage.iter().cloned())
         .collect();
-    let stage_legs = synth::StageLegs {
-        finder_usage: synth::aggregate_usage(&outcome.usage_responses),
-        verifier_usage: synth::aggregate_usage(&verifier_responses),
-        synth_usage: if synth_stage.attempts > 0 && !synth_no_response {
-            synth::aggregate_usage(std::slice::from_ref(&synth_stage.usage))
-        } else {
-            None
-        },
-        finder_usd_micro: (finder_usd.micro_usd > 0).then_some(finder_usd.micro_usd),
-        verifier_usd_micro: (verifier_usd.micro_usd > 0).then_some(verifier_usd.micro_usd),
-        synth_usd_micro: (synth_usd.micro_usd > 0).then_some(synth_usd.micro_usd),
+    let synth_leg_response = if synth_stage.attempts > 0 && !synth_no_response {
+        synth_stage.usage.as_ref()
+    } else {
+        None
     };
+    let stage_legs = synth::stage_legs(
+        &outcome.usage_responses,
+        &verifier_responses,
+        synth_leg_response,
+        finder_usd.micro_usd,
+        verifier_usd.micro_usd,
+        synth_usd.micro_usd,
+    );
     let meta = synth::build_meta(
         finder_model,
         verifier_model,

@@ -953,20 +953,6 @@ pub fn build_accepted_summary(
     )
 }
 
-/// Assemble native-run meta. `finder_model` is the model actually
-/// called (response-reported when available, else requested);
-/// `verifier_model` is the last completed verifier response's
-/// reported model (DV-6 stage-entry stamps derive here:
-/// `rubric_version` is stamped iff `gate_entered`, so the
-/// stamp-without-flag shape is unrepresentable through this
-/// seam). `synth_model` is the completed synth call's
-/// reported model iff a call completed (WA-5; F5/F6 never
-/// stamp). `lane_failures` is the already-mapped wire vec
-/// from [`lane_failure_records`] (present even when empty).
-/// `stage_legs` carries the per-stage token/USD aggregates
-/// (#682) stamped onto the meta for the spend footer.
-/// `degraded_reason` must already be blob-scrubbed by the
-/// caller (see [`scrub_blob_field`]).
 /// Per-stage usage aggregates for the spend footer (#682):
 /// finder lanes pooled / verifier / synth token legs plus
 /// each stage's judged spend. Token legs are `None` when the
@@ -982,6 +968,65 @@ pub struct StageLegs {
     pub synth_usd_micro: Option<u64>,
 }
 
+/// Aggregate one stage's responses for [`StageLegs`]: the
+/// per-field sums from [`aggregate_usage_and_counts`], with a
+/// subset-sum total dropped. Each field is summed over only
+/// the calls reporting it, so when fewer calls reported
+/// `total_tokens` than reported prompt/completion, the total
+/// undercounts tokens the parts already include; dropping it
+/// lets the footer render the fuller per-field parts instead
+/// of a confident partial total. Totals reported by at least
+/// as many calls as either part (including blind-gateway
+/// total-only responses) are kept.
+fn stage_usage(responses: &[Option<TokenUsage>]) -> Option<TokenUsage> {
+    let (mut usage, counts) = aggregate_usage_and_counts(responses);
+    if let Some(usage) = usage.as_mut() {
+        if counts.total_n < counts.prompt_n.max(counts.completion_n) {
+            usage.total_tokens = None;
+        }
+    }
+    usage
+}
+
+/// Build the per-stage legs stamped onto the meta (#682)
+/// from each stage's response list and judged micro total.
+/// `synth_response` is the guarded single synth usage
+/// (`None` when synth never launched or no response
+/// counted); USD legs are `Some` only on recorded spend.
+pub fn stage_legs(
+    finder_responses: &[Option<TokenUsage>],
+    verifier_responses: &[Option<TokenUsage>],
+    synth_response: Option<&TokenUsage>,
+    finder_usd_micro: u64,
+    verifier_usd_micro: u64,
+    synth_usd_micro: u64,
+) -> StageLegs {
+    StageLegs {
+        finder_usage: stage_usage(finder_responses),
+        verifier_usage: stage_usage(verifier_responses),
+        synth_usage: synth_response
+            .cloned()
+            .and_then(|u| stage_usage(&[Some(u)])),
+        finder_usd_micro: (finder_usd_micro > 0).then_some(finder_usd_micro),
+        verifier_usd_micro: (verifier_usd_micro > 0).then_some(verifier_usd_micro),
+        synth_usd_micro: (synth_usd_micro > 0).then_some(synth_usd_micro),
+    }
+}
+
+/// Assemble native-run meta. `finder_model` is the model actually
+/// called (response-reported when available, else requested);
+/// `verifier_model` is the last completed verifier response's
+/// reported model (DV-6 stage-entry stamps derive here:
+/// `rubric_version` is stamped iff `gate_entered`, so the
+/// stamp-without-flag shape is unrepresentable through this
+/// seam). `synth_model` is the completed synth call's
+/// reported model iff a call completed (WA-5; F5/F6 never
+/// stamp). `lane_failures` is the already-mapped wire vec
+/// from [`lane_failure_records`] (present even when empty).
+/// `stage_legs` carries the per-stage token/USD aggregates
+/// (#682) stamped onto the meta for the spend footer.
+/// `degraded_reason` must already be blob-scrubbed by the
+/// caller (see [`scrub_blob_field`]).
 #[allow(clippy::too_many_arguments)]
 pub fn build_meta(
     finder_model: Option<String>,
