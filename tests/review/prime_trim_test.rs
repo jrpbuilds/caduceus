@@ -240,6 +240,41 @@ fn prime_trim_orders_source_before_fixture_bulk() {
 }
 
 #[test]
+fn prime_trim_orders_source_before_src_fixtures_bulk() {
+    // The fixtures arm uniquely matters here (Tomas delta):
+    // src/fixtures/bulk.rs is NOT a test path, so only the
+    // `fixtures` component demotes it behind source. Without
+    // the fixtures arm both files are class 0 and prep order
+    // rides the bulk verbatim first (first-file exemption).
+    let files = vec![
+        changed(
+            "src/fixtures/bulk.rs",
+            diff_with_marker("FIXTURE-SRC-BULK", 300 * 1024),
+            8000,
+        ),
+        changed("src/s0.rs", diff_with_marker("SOURCE0", 1024), 10),
+    ];
+    let user = user_of(&bundle(files));
+    assert!(
+        user.contains("SOURCE0"),
+        "source verbatim ahead of fixture bulk"
+    );
+    assert!(
+        !user.contains("FIXTURE-SRC-BULK"),
+        "src/fixtures bulk stubbed, not verbatim"
+    );
+    assert!(user.contains("prime trimmed"), "stub marker present");
+    let source_pos = user.find("SOURCE0").expect("source rendered");
+    let fixture_pos = user
+        .find("src/fixtures/bulk.rs")
+        .expect("fixture stub named");
+    assert!(
+        source_pos < fixture_pos,
+        "source section precedes the src/fixtures stub"
+    );
+}
+
+#[test]
 fn prime_ordering_inactive_below_trim_threshold() {
     // Fast-follow identity: below the trim threshold the
     // ordering is not applied — prep order (fixture first)

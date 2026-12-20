@@ -843,21 +843,13 @@ fn tail_sample_bytes(text: &str, cap: usize) -> String {
 }
 
 /// Prime path class for the large-diff ordering (#747
-/// fast-follow): fixture/lockfile/vendor/generated bulk (2)
-/// rides last under the trim budget, tests (1) next, real
-/// source (0) first. Classification reuses prep's path skip
-/// authority plus the `fixtures` path component.
+/// fast-follow): fixture bulk (2) rides last under the trim
+/// budget, tests (1) next, real source (0) first.
+/// Lockfile/vendor/generated paths never reach the prime —
+/// prep diverts them to skipped_files before changed_files
+/// is built — so only the `fixtures` component demotes here.
 fn prime_path_class(path: &str) -> u8 {
-    if path.split('/').any(|component| component == "fixtures")
-        || matches!(
-            super::prep::classify_path_skip(path),
-            Some(
-                super::prep::SkipReason::Lockfile
-                    | super::prep::SkipReason::Vendor
-                    | super::prep::SkipReason::Generated
-            )
-        )
-    {
+    if path.split('/').any(|component| component == "fixtures") {
         return 2;
     }
     if super::static_analysis::is_test_path(path) {
