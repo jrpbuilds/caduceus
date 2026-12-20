@@ -7,13 +7,23 @@
 //! captures), T3 metrics, T4 Tier-R shadow gate + leg-weight
 //! stage exits + Tier-G emission. The B4 bootstrap/margin/
 //! decision fns are copy-small mirrors of
-//! `tests/review/eval_harness_test.rs` (dedupe when the
-//! harness productionizes). Captures are handled as
-//! `serde_json::Value` (schema-version gated) so fixtures
-//! stay small; typed `CaptureRecord` parsing is deferred.
+//! `tests/replay/stats.rs` (sibling module shared with
+//! `eval_harness_test.rs`, #740 box 2). Captures are handled as
+//! `serde_json::Value` at the selector ingestion boundary
+//! (schema-version gated); the metrics path parses typed
+//! `CaptureRecord` (version gate retained, #740 box 2).
 
 #[path = "../fixtures/mod.rs"]
 mod fixtures;
+
+#[allow(dead_code)]
+#[path = "stats.rs"]
+mod stats;
+
+use stats::{median, tier_g_decision, TierGVerdict};
+
+use caduceus::review::engine::capture::{CaptureRecord, CAPTURE_SCHEMA_VERSION};
+use caduceus::review::{Severity, TokenUsage, Verification};
 
 use fixtures::canonical_bytes;
 use fixtures::sha256_hex;
@@ -57,21 +67,17 @@ impl PriceCard {
 
 // ------------------------------------------------------------ usage estimator
 
-fn leg(u: &Value, key: &str) -> Option<f64> {
-    u.get(key).and_then(Value::as_f64)
-}
-
 /// Leg-weighted billed-equivalent for one usage row, Tomas
 /// fallback ladder (keyed on reconciliation identity, never
 /// `legs_complete`). Returns (weighted, blind).
-fn weighted_tokens(u: &Value, w_read: f64, w_write: f64) -> (f64, bool) {
-    let uncached = leg(u, "input_uncached");
-    let read = leg(u, "cache_read");
-    let write = leg(u, "cache_write");
-    let prompt = leg(u, "prompt_tokens");
-    let out = leg(u, "output_visible").unwrap_or(0.0);
-    let reasoning = leg(u, "reasoning").unwrap_or(0.0);
-    let completion = leg(u, "completion_tokens").unwrap_or(0.0);
+fn weighted_tokens(u: &TokenUsage, w_read: f64, w_write: f64) -> (f64, bool) {
+    let uncached = u.input_uncached.map(|v| v as f64);
+    let read = u.cache_read.map(|v| v as f64);
+    let write = u.cache_write.map(|v| v as f64);
+    let prompt = u.prompt_tokens.map(|v| v as f64);
+    let out = u.output_visible.unwrap_or(0) as f64;
+    let reasoning = u.reasoning.unwrap_or(0) as f64;
+    let completion = u.completion_tokens.unwrap_or(0) as f64;
     // Rung 1: all legs present and reconciled.
     if let (Some(unc), Some(rd), Some(wr), Some(pr)) = (uncached, read, write, prompt) {
         if unc + rd + wr == pr {
@@ -85,33 +91,29 @@ fn weighted_tokens(u: &Value, w_read: f64, w_write: f64) -> (f64, bool) {
         return ((base - rd).max(0.0) + rd * w_read + completion, false);
     }
     // Rung 3: face-value total.
-    if let Some(total) = leg(u, "total_tokens") {
-        return (total, false);
+    if let Some(total) = u.total_tokens {
+        return (total as f64, false);
     }
     // Rung 4: blind gateway.
     (0.0, true)
 }
 
 /// Face-value counted tokens for one usage row (headline).
-fn counted_face(u: &Value) -> f64 {
-    if let Some(t) = leg(u, "total_tokens") {
-        return t;
+fn counted_face(u: &TokenUsage) -> f64 {
+    if let Some(t) = u.total_tokens {
+        return t as f64;
     }
-    leg(u, "prompt_tokens").unwrap_or(0.0) + leg(u, "completion_tokens").unwrap_or(0.0)
+    u.prompt_tokens.unwrap_or(0) as f64 + u.completion_tokens.unwrap_or(0) as f64
 }
 
 /// Finder hit rate h = Σread / Σ(uncached+read+write) over
 /// responses reporting all three legs. None when no coverage.
-fn hit_rate(usages: &[Value]) -> (Option<f64>, usize, usize) {
+fn hit_rate(usages: &[Option<TokenUsage>]) -> (Option<f64>, usize, usize) {
     let (mut read_sum, mut denom, mut covered) = (0.0f64, 0.0f64, 0usize);
-    for u in usages {
-        if let (Some(rd), Some(unc), Some(wr)) = (
-            leg(u, "cache_read"),
-            leg(u, "input_uncached"),
-            leg(u, "cache_write"),
-        ) {
-            read_sum += rd;
-            denom += unc + rd + wr;
+    for u in usages.iter().flatten() {
+        if let (Some(rd), Some(unc), Some(wr)) = (u.cache_read, u.input_uncached, u.cache_write) {
+            read_sum += rd as f64;
+            denom += (unc + rd + wr) as f64;
             covered += 1;
         }
     }
@@ -125,18 +127,19 @@ fn hit_rate(usages: &[Value]) -> (Option<f64>, usize, usize) {
 
 // ------------------------------------------------------------ fixtures
 
-fn usage(uncached: u64, read: u64, write: u64, out: u64, reasoning: u64) -> Value {
+fn usage(uncached: u64, read: u64, write: u64, out: u64, reasoning: u64) -> Option<TokenUsage> {
     let prompt = uncached + read + write;
-    json!({
-        "prompt_tokens": prompt,
-        "completion_tokens": out + reasoning,
-        "total_tokens": prompt + out + reasoning,
-        "input_uncached": uncached,
-        "cache_read": read,
-        "cache_write": write,
-        "output_visible": out,
-        "reasoning": reasoning,
-        "legs_complete": true,
+    Some(TokenUsage {
+        prompt_tokens: Some(prompt),
+        completion_tokens: Some(out + reasoning),
+        total_tokens: Some(prompt + out + reasoning),
+        input_uncached: Some(uncached),
+        cache_read: Some(read),
+        cache_write: Some(write),
+        output_visible: Some(out),
+        reasoning: Some(reasoning),
+        legs_complete: true,
+        ..TokenUsage::default()
     })
 }
 
@@ -160,13 +163,34 @@ fn cluster(
             "proposed_severity": severity,
             "effective_severity": severity,
             "finder_confidence": 90,
+            "line_end": null,
+            "evidence": [],
+            "evidence_resolved": false,
+            "union_n": 0,
+            "verifier_error": null,
+            "span_read": "not_attempted",
+            "verify_attempts": 1,
+            "verify_sends": 1,
+            "verifier_model_reported": null,
+            "verifier_effort": null,
+            "gate_action": "persist",
+            "gate_reason": "",
+            "gate_secondary_reason": null,
+            "gate_stratum": null,
+            "persisted_severity": null,
+            "persisted_confidence": null,
+            "final_confidence": null,
             "verifier": verdict.map(|(v, agrees)| json!({
                 "verdict": v,
                 "confidence": 80,
+                "rationale": "",
                 "category_agrees": agrees,
             })),
         },
         "members": [],
+        "static_tier": null,
+        "representative_evidence_resolved": false,
+        "evidence_union_n": 0,
     })
 }
 
@@ -178,8 +202,8 @@ struct CapSpec {
     degraded: bool,
     bucket_wall: u64,
     finished_at: String,
-    finder_usages: Vec<Value>,
-    verifier_usages: Vec<Value>,
+    finder_usages: Vec<Option<TokenUsage>>,
+    verifier_usages: Vec<Option<TokenUsage>>,
     clusters: Vec<Value>,
     lane_calls: Vec<u64>,
 }
@@ -219,6 +243,28 @@ fn capture(spec: &CapSpec) -> Value {
                 "lane": lane,
                 "rounds_run": 20,
                 "executed_calls": calls,
+                "stubbed_calls": 0,
+                "break_reason": "clean",
+                "first_repeat_round": null,
+                "first_strike_round": null,
+                "repeat_pairs_distinct": 0,
+                "repeat_events_total": 0,
+                "max_pair_occurrences": 0,
+                "strikes_earned_total": 0,
+                "stall_nudge_fired": false,
+                "stall_nudge_outcome": "not_fired",
+                "diet_excuses_taken": 0,
+                "evidence_keys_distinct": 0,
+                "paths_read_distinct": 0,
+                "searches_with_hits_distinct": 0,
+                "results_empty_or_error": 0,
+                "results_truncated": 0,
+                "token_nudge_50_fired": false,
+                "token_nudge_80_fired": false,
+                "pool_nudge_fired": false,
+                "final_pass_ran": false,
+                "final_pass_completion_tokens": null,
+                "finder_tokens": 0,
             })
         })
         .collect();
@@ -228,6 +274,7 @@ fn capture(spec: &CapSpec) -> Value {
         "review_run_id": spec.review_run_id,
         "engine_version": "fixture-3",
         "rubric_version": 1,
+        "gate_ran": true,
         "degraded": spec.degraded,
         "degraded_reason": if spec.degraded { json!("fixture-degraded") } else { Value::Null },
         "started_at": "2026-12-19T07:00:00Z",
@@ -238,6 +285,20 @@ fn capture(spec: &CapSpec) -> Value {
         "finder_lane_loop_stats": lane_stats,
         "bucket_token_wall": spec.bucket_wall,
         "review_token_ceiling": 6_000_000u64,
+        "suspect_decode_failures": 0,
+        "truncated_clusters": {"count": 0, "reason": ""},
+        "dropped": [],
+        "finder_drops": [],
+        "finder_lane_usage_responses": [],
+        "lane_failures": [],
+        "lane_skips": [],
+        "pooled_finder_tokens": 0,
+        "dominant_finder_lane": null,
+        "synth_outcome": null,
+        "synth_attempts": 0,
+        "ceiling_pre_gate": false,
+        "review_usd_ceiling_micro": 0,
+        "pooled_judged_micro_usd": 0,
     })
 }
 
@@ -394,7 +455,26 @@ fn select_pairs(
             .rev()
             .find(|r| r.finished_at <= r.history_row.completed_at);
         match chosen {
-            Some(row) => candidates.push(row.clone()),
+            Some(row) => {
+                candidates.push(row.clone());
+                for other in &rows {
+                    if other.run_id != row.run_id {
+                        // Post-claim rows finished after their own
+                        // claim's completion — not superseded by
+                        // the chosen (earlier) capture; label them
+                        // distinctly so audit readouts stay honest.
+                        let reason = if other.finished_at > other.history_row.completed_at {
+                            "capture-after-claim"
+                        } else {
+                            "superseded-by-later-capture"
+                        };
+                        excluded.push(Exclusion {
+                            run_id: other.run_id.clone(),
+                            reason: reason.to_string(),
+                        });
+                    }
+                }
+            }
             None => {
                 for row in &rows {
                     excluded.push(Exclusion {
@@ -618,44 +698,55 @@ struct FindingId {
     symbol: Option<String>,
     severity: String,
     verdict: Option<String>,
+    category_agrees: Option<bool>,
 }
 
-fn findings_of(capture: &Value) -> Vec<FindingId> {
-    let mut out = Vec::new();
-    if let Some(clusters) = capture.get("clusters").and_then(Value::as_array) {
-        for c in clusters {
-            let rep = c.get("representative").unwrap_or(&Value::Null);
-            let verdict = rep
-                .get("verifier")
-                .and_then(|v| v.get("verdict"))
-                .and_then(Value::as_str)
-                .map(str::to_string);
-            out.push(FindingId {
-                category: rep
-                    .get("category")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_string(),
-                path: rep
-                    .get("path")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_string(),
-                line: rep.get("line").and_then(Value::as_i64),
-                symbol: rep
-                    .get("symbol")
-                    .and_then(Value::as_str)
+fn findings_of(capture: &CaptureRecord) -> Vec<FindingId> {
+    capture
+        .clusters
+        .iter()
+        .map(|c| {
+            let rep = &c.representative;
+            FindingId {
+                category: rep.category.clone(),
+                path: rep.path.clone().unwrap_or_default(),
+                line: rep.line.map(i64::from),
+                symbol: rep.symbol.clone(),
+                severity: match rep.effective_severity {
+                    Severity::Blocking => "blocking",
+                    Severity::Warning => "warning",
+                    Severity::Suggestion => "suggestion",
+                }
+                .to_string(),
+                verdict: rep
+                    .verifier
+                    .as_ref()
+                    .map(|v| match v.verdict {
+                        Verification::Confirmed => "confirmed",
+                        Verification::Refuted => "refuted",
+                        Verification::Uncertain => "uncertain",
+                    })
                     .map(str::to_string),
-                severity: rep
-                    .get("effective_severity")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_string(),
-                verdict,
-            });
-        }
+                category_agrees: rep.verifier.as_ref().map(|v| v.category_agrees),
+            }
+        })
+        .collect()
+}
+
+/// Typed capture parse at the metrics boundary (box 2):
+/// schema-version gated (8..=current), then strict typed
+/// parse. The selector path deliberately stays on
+/// schema-gated `Value` (file ingestion); metrics consume
+/// only typed records.
+fn parse_capture_typed(v: &Value) -> Option<CaptureRecord> {
+    let version = v.get("capture_schema_version").and_then(Value::as_u64)?;
+    if !(8..=u64::from(CAPTURE_SCHEMA_VERSION)).contains(&version) {
+        return None;
     }
-    out
+    Some(
+        serde_json::from_value(v.clone())
+            .unwrap_or_else(|e| panic!("typed capture parse failed (schema v{version}): {e}")),
+    )
 }
 
 fn findings_match(a: &FindingId, b: &FindingId) -> bool {
@@ -679,6 +770,8 @@ struct ArmMetrics {
     blind_responses: usize,
     h: Option<f64>,
     h_coverage: (usize, usize),
+    h_read_sum: f64,
+    h_denom_sum: f64,
     rounds: u64,
     tool_calls: u64,
     degraded: bool,
@@ -686,45 +779,38 @@ struct ArmMetrics {
 }
 
 fn arm_metrics(outcome: &ArmOutcome, card: &PriceCard) -> Option<ArmMetrics> {
-    let capture = outcome.capture()?;
-    let finder = capture
-        .get("finder_usage_responses")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-    let verifier = capture
-        .get("verifier_usage_responses")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
+    let capture = parse_capture_typed(outcome.capture()?)?;
     let (fwr, fww) = card.finder_weights();
     let (hwr, hww) = card.haiku_weights();
     let mut counted = 0.0;
     let mut billed = 0.0;
     let mut blind = 0usize;
-    for u in &finder {
+    for u in capture.finder_usage_responses.iter().flatten() {
         counted += counted_face(u);
         let (w, b) = weighted_tokens(u, fwr, fww);
         billed += w;
         blind += usize::from(b);
     }
-    for u in &verifier {
+    for u in capture.verifier_usage_responses.iter().flatten() {
         counted += counted_face(u);
         let (w, b) = weighted_tokens(u, hwr, hww);
         billed += w;
         blind += usize::from(b);
     }
-    let (h, covered, total) = hit_rate(&finder);
+    let finder_typed: Vec<Option<TokenUsage>> = capture.finder_usage_responses.clone();
+    let (h, covered, total) = hit_rate(&finder_typed);
+    let (mut h_read_sum, mut h_denom_sum) = (0.0f64, 0.0f64);
+    for u in capture.finder_usage_responses.iter().flatten() {
+        if let (Some(rd), Some(unc), Some(wr)) = (u.cache_read, u.input_uncached, u.cache_write) {
+            h_read_sum += rd as f64;
+            h_denom_sum += (unc + rd + wr) as f64;
+        }
+    }
     let mut rounds = 0u64;
     let mut tool_calls = 0u64;
-    if let Some(stats) = capture
-        .get("finder_lane_loop_stats")
-        .and_then(Value::as_array)
-    {
-        for s in stats {
-            rounds += s.get("rounds_run").and_then(Value::as_u64).unwrap_or(0);
-            tool_calls += s.get("executed_calls").and_then(Value::as_u64).unwrap_or(0);
-        }
+    for st in &capture.finder_lane_loop_stats {
+        rounds += u64::from(st.rounds_run);
+        tool_calls += u64::from(st.executed_calls);
     }
     Some(ArmMetrics {
         counted,
@@ -732,14 +818,12 @@ fn arm_metrics(outcome: &ArmOutcome, card: &PriceCard) -> Option<ArmMetrics> {
         blind_responses: blind,
         h,
         h_coverage: (covered, total),
+        h_read_sum,
+        h_denom_sum,
         rounds,
         tool_calls,
-        degraded: outcome.is_degraded()
-            || capture
-                .get("degraded")
-                .and_then(Value::as_bool)
-                .unwrap_or(false),
-        findings: findings_of(capture),
+        degraded: outcome.is_degraded() || capture.degraded,
+        findings: findings_of(&capture),
     })
 }
 
@@ -809,23 +893,6 @@ fn pair_metrics(pair: &SelectedPair, run: &PairRun, card: &PriceCard) -> PairMet
     }
 }
 
-fn median(values: &[f64]) -> Option<f64> {
-    if values.is_empty() {
-        return None;
-    }
-    let mut v: Vec<f64> = values.iter().filter(|x| x.is_finite()).cloned().collect();
-    if v.is_empty() {
-        return None;
-    }
-    v.sort_by(|x, y| x.partial_cmp(y).expect("finite"));
-    let n = v.len();
-    Some(if n % 2 == 1 {
-        v[n / 2]
-    } else {
-        (v[n / 2 - 1] + v[n / 2]) / 2.0
-    })
-}
-
 // ------------------------------------------------------------ aggregates
 
 #[derive(Clone, Debug)]
@@ -839,11 +906,15 @@ struct Aggregates {
     baseline_blocking: usize,
     agree: usize,
     disagree: usize,
+    category_disagree_b: usize,
     verifier_rows_b: usize,
     degraded_rate_a: f64,
     degraded_rate_b: f64,
     h_a: Option<f64>,
     h_b: Option<f64>,
+    h_a_pooled: Option<f64>,
+    h_b_pooled: Option<f64>,
+    h_by_bucket: BTreeMap<String, (Option<f64>, Option<f64>)>,
     lane_collapse: bool,
     billed_delta_ci: (f64, f64),
 }
@@ -885,6 +956,12 @@ fn aggregates(pairs: &[PairMetrics], seed: u64) -> Aggregates {
         })
         .sum();
     let (mut agree, mut disagree, mut rows_b) = (0usize, 0usize, 0usize);
+    let category_disagree_b: usize = complete
+        .iter()
+        .filter_map(|p| p.b.as_ref())
+        .flat_map(|b| b.findings.iter())
+        .filter(|f| f.category_agrees == Some(false))
+        .count();
     for p in pairs {
         agree += p.agree;
         disagree += p.disagree;
@@ -917,6 +994,49 @@ fn aggregates(pairs: &[PairMetrics], seed: u64) -> Aggregates {
             .collect();
         median(&vals)
     };
+    // Pooled h (token-weighted over the same pair set as the
+    // median h_of above): Jake-directed gate statistic (#740
+    // box 2) — the stage-factor identity is token-weighted,
+    // so the gate reads pooled; median stays as side-readout.
+    let pooled_of = |which: u8| -> Option<f64> {
+        let (mut read, mut denom) = (0.0f64, 0.0f64);
+        for p in pairs {
+            let m = if which == 0 { &p.a } else { &p.b };
+            if let Some(m) = m {
+                read += m.h_read_sum;
+                denom += m.h_denom_sum;
+            }
+        }
+        if denom > 0.0 {
+            Some(read / denom)
+        } else {
+            None
+        }
+    };
+    let mut bucket_sums: BTreeMap<String, (f64, f64, f64, f64)> = BTreeMap::new();
+    for p in pairs {
+        let e = bucket_sums.entry(p.bucket.clone()).or_default();
+        if let Some(m) = &p.a {
+            e.0 += m.h_read_sum;
+            e.1 += m.h_denom_sum;
+        }
+        if let Some(m) = &p.b {
+            e.2 += m.h_read_sum;
+            e.3 += m.h_denom_sum;
+        }
+    }
+    let h_by_bucket: BTreeMap<String, (Option<f64>, Option<f64>)> = bucket_sums
+        .into_iter()
+        .map(|(bucket, (ar, ad, br, bd))| {
+            (
+                bucket,
+                (
+                    if ad > 0.0 { Some(ar / ad) } else { None },
+                    if bd > 0.0 { Some(br / bd) } else { None },
+                ),
+            )
+        })
+        .collect();
     // Lane collapse: a category with >=3 lost blockings and
     // zero gained blockings.
     let mut per_cat: BTreeMap<&str, (usize, usize)> = BTreeMap::new();
@@ -950,11 +1070,15 @@ fn aggregates(pairs: &[PairMetrics], seed: u64) -> Aggregates {
         baseline_blocking,
         agree,
         disagree,
+        category_disagree_b,
         verifier_rows_b: rows_b,
         degraded_rate_a: degraded(0),
         degraded_rate_b: degraded(1),
         h_a: h_of(0),
         h_b: h_of(1),
+        h_a_pooled: pooled_of(0),
+        h_b_pooled: pooled_of(1),
+        h_by_bucket,
         lane_collapse,
         billed_delta_ci: paired_delta_bootstrap(&clusters, 2000, seed),
     }
@@ -962,19 +1086,7 @@ fn aggregates(pairs: &[PairMetrics], seed: u64) -> Aggregates {
 
 // SplitMix64 + cluster bootstrap: copy-small mirror of the B4
 // machinery in eval_harness_test.rs (f64 deltas here vs bool
-// hit-pairs there); dedupe when productionized.
-struct SplitMix64(u64);
-
-impl SplitMix64 {
-    fn next_u64(&mut self) -> u64 {
-        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
-        let mut z = self.0;
-        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-        z ^ (z >> 31)
-    }
-}
-
+// hit-pairs there); PRNG shared via `stats` (#740 box 2).
 fn paired_delta_bootstrap(
     clusters: &[(String, Vec<f64>)],
     iterations: usize,
@@ -983,7 +1095,7 @@ fn paired_delta_bootstrap(
     if clusters.is_empty() || iterations == 0 {
         return (f64::NEG_INFINITY, f64::INFINITY);
     }
-    let mut rng = SplitMix64(seed);
+    let mut rng = stats::SplitMix64(seed);
     let mut means: Vec<f64> = Vec::with_capacity(iterations);
     for _ in 0..iterations {
         let (mut sum, mut n) = (0.0f64, 0usize);
@@ -1002,49 +1114,14 @@ fn paired_delta_bootstrap(
         return (f64::NEG_INFINITY, f64::INFINITY);
     }
     means.sort_by(|x, y| x.partial_cmp(y).expect("finite"));
-    let lo = means[(0.025 * (means.len() - 1) as f64).floor() as usize];
-    let hi = means[(0.975 * (means.len() - 1) as f64).ceil() as usize];
-    (lo, hi)
+    stats::percentile_bounds(&means)
 }
 
 // ------------------------------------------------------------ T4 gates
 
-fn margin_m(n_gold: usize) -> f64 {
-    if n_gold == 0 {
-        return f64::INFINITY;
-    }
-    (10.0 * (100.0 / n_gold as f64).sqrt()).max(2.0)
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum TierGVerdict {
-    Adopt,
-    Reject,
-    NoDecision,
-}
-
 /// B4 adoption rule (no carve-out arm here): adopt iff both
 /// lower bounds > -M(N) and saving proven; reject iff recall
 /// upper bound < 0; else no-decision. N=0 never adopts.
-fn tier_g_decision(
-    recall_ci: (f64, f64),
-    precision_ci: (f64, f64),
-    n_gold: usize,
-    saving_proven: bool,
-) -> TierGVerdict {
-    if n_gold == 0 {
-        return TierGVerdict::NoDecision;
-    }
-    let m = margin_m(n_gold);
-    if saving_proven && recall_ci.0 > -m && precision_ci.0 > -m {
-        return TierGVerdict::Adopt;
-    }
-    if recall_ci.1 < 0.0 {
-        return TierGVerdict::Reject;
-    }
-    TierGVerdict::NoDecision
-}
-
 #[derive(Clone, Copy, Debug)]
 struct StageSpec {
     stage: &'static str,
@@ -1115,6 +1192,9 @@ struct GateReport {
     tier_r_pass: bool,
     h_a: Option<f64>,
     h_b: Option<f64>,
+    h_a_pooled: Option<f64>,
+    h_b_pooled: Option<f64>,
+    category_disagree_b: usize,
     headroom_multiple: Option<f64>,
     counted_saving_pct: Option<f64>,
     degraded_delta_pt: f64,
@@ -1237,18 +1317,20 @@ fn evaluate_tier_r(
         detail: format!("payback_ok={payback_ok} (ledger-owned)"),
     });
     if stage.is_legweight {
-        let h_ok = agg.h_b.is_some_and(|h| (h - H_REF).abs() <= 0.05) && agg.arm_b_runs >= 30;
+        let h_ok =
+            agg.h_b_pooled.is_some_and(|h| (h - H_REF).abs() <= 0.05) && agg.arm_b_runs >= 30;
         criteria.push(Criterion {
             name: "h-stability",
             pass: h_ok,
             detail: format!(
-                "h_B={} (h_ref={H_REF}, band ±5pt) over {} arm runs",
+                "h_B pooled={} median={} (h_ref={H_REF}, band ±5pt) over {} arm runs",
+                fmt_opt(agg.h_b_pooled, 3),
                 fmt_opt(agg.h_b, 3),
                 agg.arm_b_runs
             ),
         });
     }
-    let headroom = agg.h_b.map(|h| {
+    let headroom = agg.h_b_pooled.map(|h| {
         let k = stage.read_weight;
         ((1.0 - H_REF) + k * H_REF) / ((1.0 - h) + k * h)
     });
@@ -1260,6 +1342,9 @@ fn evaluate_tier_r(
         tier_r_pass,
         h_a: agg.h_a,
         h_b: agg.h_b,
+        h_a_pooled: agg.h_a_pooled,
+        h_b_pooled: agg.h_b_pooled,
+        category_disagree_b: agg.category_disagree_b,
         headroom_multiple: headroom,
         counted_saving_pct: agg.counted_saving_pct,
         degraded_delta_pt: degraded_delta,
@@ -1297,9 +1382,15 @@ fn render_readout(report: &GateReport, card: &PriceCard, recount_at: &str) -> St
     let mut lines = vec![
         format!(
             "h finder: A={} B={} (h_ref={H_REF:.3}, band ±5pt)",
+            fmt_opt(report.h_a_pooled, 3),
+            fmt_opt(report.h_b_pooled, 3)
+        ),
+        format!(
+            "h finder median (side-readout): A={} B={}",
             fmt_opt(report.h_a, 3),
             fmt_opt(report.h_b, 3)
         ),
+        format!("category disagreements (B): {}", report.category_disagree_b),
         format!(
             "implied headroom multiple @h_B: x{}",
             fmt_opt(report.headroom_multiple, 2)
@@ -1370,6 +1461,7 @@ fn selector_filters_dedupe_and_mirror() {
         cap_with("r-nohist", "c-unknown", 3_100_000, "2026-12-19T08:00:00Z"),
         cap_with("r-mirror", "c-mirror", 3_100_000, "2026-12-19T08:00:00Z"),
         cap_with("r-early", "c-early", 3_100_000, "2026-12-19T08:30:00Z"),
+        cap_with("r-after", "c-early", 3_100_000, "2026-12-19T09:30:00Z"),
         cap_with("r-late", "c-late", 3_100_000, "2026-12-19T08:45:00Z"),
         cap_with("r-good", "c-good", 2_200_000, "2026-12-19T08:00:00Z"),
     ];
@@ -1386,6 +1478,20 @@ fn selector_filters_dedupe_and_mirror() {
     assert!(reasons.contains(&"no-review-run-id"), "{reasons:?}");
     assert!(reasons.contains(&"no-history"), "{reasons:?}");
     assert!(reasons.contains(&"mirror-unavailable"), "{reasons:?}");
+    // Dedupe exclusions: the earlier same-head capture is
+    // superseded by the chosen later one; the post-claim
+    // capture (finished after the 09:00 completion) is
+    // labelled distinctly, never as superseded.
+    let excluded_run = |reason: &str| -> Vec<&str> {
+        report
+            .excluded
+            .iter()
+            .filter(|e| e.reason == reason)
+            .map(|e| e.run_id.as_str())
+            .collect()
+    };
+    assert_eq!(excluded_run("superseded-by-later-capture"), vec!["r-early"]);
+    assert_eq!(excluded_run("capture-after-claim"), vec!["r-after"]);
     // Dedupe kept the latest capture at/under completion (08:45
     // is <= 09:00 completed_at) for head-dupe; good selected.
     let runs: Vec<&str> = report
@@ -1711,7 +1817,7 @@ fn error_arm_excluded_from_lost_ratio() {
 fn estimator_fallback_ladder() {
     let (fwr, fww) = PriceCard::catalogue().finder_weights();
     // Rung 1: reconciled legs.
-    let u = usage(1000, 9000, 0, 200, 50);
+    let u = usage(1000, 9000, 0, 200, 50).expect("usage row");
     let (w, blind) = weighted_tokens(&u, fwr, fww);
     assert!(!blind);
     assert!((w - 1430.0).abs() < 1e-9, "rung1={w}");
@@ -1719,19 +1825,30 @@ fn estimator_fallback_ladder() {
     // write leg so identity breaks; write still exists inside
     // (prompt - read) at full weight 1.0, not 1.25.
     let (hwr, hww) = PriceCard::catalogue().haiku_weights();
-    let mut u2 = usage(1000, 9000, 500, 200, 50);
-    u2.as_object_mut().expect("obj").remove("cache_write");
-    let (w1, _) = weighted_tokens(&usage(1000, 9000, 500, 200, 50), hwr, hww);
+    let mut u2 = usage(1000, 9000, 500, 200, 50).expect("usage row");
+    u2.cache_write = None;
+    let (w1, _) = weighted_tokens(
+        &usage(1000, 9000, 500, 200, 50).expect("usage row"),
+        hwr,
+        hww,
+    );
     let (w2, _) = weighted_tokens(&u2, hwr, hww);
     // rung1: 1000 + 900 + 625 + 250; rung2: (10500-9000)+900+250.
     assert!((w1 - 2775.0).abs() < 1e-9, "rung1 haiku={w1}");
     assert!((w2 - 2650.0).abs() < 1e-9, "rung2={w2}");
     // Rung 3: face value.
-    let (w3, b3) = weighted_tokens(&json!({"total_tokens": 777}), fwr, fww);
+    let (w3, b3) = weighted_tokens(
+        &TokenUsage {
+            total_tokens: Some(777),
+            ..TokenUsage::default()
+        },
+        fwr,
+        fww,
+    );
     assert_eq!(w3, 777.0);
     assert!(!b3);
     // Rung 4: blind.
-    let (w4, b4) = weighted_tokens(&json!({}), fwr, fww);
+    let (w4, b4) = weighted_tokens(&TokenUsage::default(), fwr, fww);
     assert_eq!(w4, 0.0);
     assert!(b4);
 }
@@ -1758,6 +1875,7 @@ fn findings_matching_rules() {
         symbol: symbol.map(str::to_string),
         severity: "blocking".to_string(),
         verdict: None,
+        category_agrees: None,
     };
     assert!(findings_match(
         &f(10, None, "correctness"),
@@ -1790,11 +1908,15 @@ fn agg_base() -> Aggregates {
         baseline_blocking: 20,
         agree: 95,
         disagree: 5,
+        category_disagree_b: 0,
         verifier_rows_b: 100,
         degraded_rate_a: 0.0,
         degraded_rate_b: 0.0,
         h_a: Some(0.841),
         h_b: Some(0.841),
+        h_a_pooled: Some(0.841),
+        h_b_pooled: Some(0.841),
+        h_by_bucket: BTreeMap::new(),
         lane_collapse: false,
         billed_delta_ci: (0.0, 0.0),
     }
@@ -1845,10 +1967,13 @@ fn tier_r_decision_table() {
 
     // h band boundaries: 0.791 passes (±5pt), 0.79 fails, runs<30 fails.
     let mut a = agg_base();
+    a.h_b_pooled = Some(0.791);
     a.h_b = Some(0.791);
     assert!(crit(&evaluate_tier_r(&a, &s1, true, None), "h-stability").pass);
+    a.h_b_pooled = Some(0.79);
     a.h_b = Some(0.79);
     assert!(!crit(&evaluate_tier_r(&a, &s1, true, None), "h-stability").pass);
+    a.h_b_pooled = Some(0.841);
     a.h_b = Some(0.841);
     a.arm_b_runs = 29;
     assert!(!crit(&evaluate_tier_r(&a, &s1, true, None), "h-stability").pass);
@@ -1923,6 +2048,92 @@ fn tier_g_mirror_pins() {
         tier_g_decision((-15.0, 5.0), (-25.0, 4.0), 25, true),
         TierGVerdict::NoDecision
     );
+}
+
+#[test]
+fn pooled_vs_median_h_diverge_on_skewed_runs() {
+    fn arm(h: f64, read: f64, denom: f64) -> ArmMetrics {
+        ArmMetrics {
+            counted: denom,
+            billed: denom,
+            blind_responses: 0,
+            h: Some(h),
+            h_coverage: (1, 1),
+            h_read_sum: read,
+            h_denom_sum: denom,
+            rounds: 1,
+            tool_calls: 0,
+            degraded: false,
+            findings: Vec::new(),
+        }
+    }
+    let mk = |id: &str, b: ArmMetrics| PairMetrics {
+        pair_id: id.to_string(),
+        bucket: "B1".to_string(),
+        a: Some(b.clone()),
+        b: Some(b),
+        both: 0,
+        only_a: Vec::new(),
+        only_b: Vec::new(),
+        lost_blocking: 0,
+        agree: 0,
+        disagree: 0,
+    };
+    let pairs = vec![
+        mk("p1", arm(0.9, 90.0, 100.0)),
+        mk("p2", arm(0.01, 10.0, 1000.0)),
+    ];
+    let agg = aggregates(&pairs, 7);
+    // Median of per-run h: (0.9 + 0.01) / 2 = 0.455.
+    assert!((agg.h_b.expect("median h") - 0.455).abs() < 1e-12);
+    // Pooled (gate statistic): 100 / 1100.
+    assert!((agg.h_b_pooled.expect("pooled h") - 100.0 / 1100.0).abs() < 1e-12);
+    let bucket_pooled_b = agg.h_by_bucket["B1"].1.expect("bucket pooled h");
+    assert!((bucket_pooled_b - 100.0 / 1100.0).abs() < 1e-12);
+}
+
+#[test]
+fn category_disagreement_carried_from_captures() {
+    fn finding(agrees: Option<bool>) -> FindingId {
+        FindingId {
+            category: "security".to_string(),
+            path: "src/a.rs".to_string(),
+            line: Some(3),
+            symbol: None,
+            severity: "blocking".to_string(),
+            verdict: Some("confirmed".to_string()),
+            category_agrees: agrees,
+        }
+    }
+    fn arm(findings: Vec<FindingId>) -> ArmMetrics {
+        ArmMetrics {
+            counted: 0.0,
+            billed: 0.0,
+            blind_responses: 0,
+            h: Some(0.841),
+            h_coverage: (1, 1),
+            h_read_sum: 841.0,
+            h_denom_sum: 1000.0,
+            rounds: 1,
+            tool_calls: 0,
+            degraded: false,
+            findings,
+        }
+    }
+    let pair = PairMetrics {
+        pair_id: "p1".to_string(),
+        bucket: "B1".to_string(),
+        a: Some(arm(vec![finding(Some(true))])),
+        b: Some(arm(vec![finding(Some(false)), finding(None)])),
+        both: 0,
+        only_a: Vec::new(),
+        only_b: Vec::new(),
+        lost_blocking: 0,
+        agree: 0,
+        disagree: 0,
+    };
+    let agg = aggregates(&[pair], 7);
+    assert_eq!(agg.category_disagree_b, 1);
 }
 
 #[test]

@@ -20,7 +20,7 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 use caduceus::config::{Config, GitHubAppConfig};
 use caduceus::github::poll::discover_watched_repos;
 use caduceus::github::pr::list_pull_requests;
-use caduceus::github::{Client, HttpCache};
+use caduceus::github::{Client, HttpCache, MAX_BODY_BYTES};
 
 #[path = "../fixtures/mod.rs"]
 mod fixtures;
@@ -398,5 +398,40 @@ async fn discovery_honours_configured_page_budget() {
         request_count(&server, "/app/installations").await,
         1,
         "the over-budget page is never fetched (no silent truncation)"
+    );
+}
+
+#[tokio::test]
+async fn oversize_discovery_response_fails_closed_without_body_content() {
+    let server = MockServer::start().await;
+    // Past the shared transport cap but valid JSON (pre-fix this
+    // parses and discovery proceeds, so the pin fails), with a
+    // canary tail that must never surface in the error.
+    let oversize = format!(
+        "[{{\"id\":{BARKWAY_INSTALLATION},\"pad\":\"{}oversize-tail-canary\"}}]",
+        "x".repeat(MAX_BODY_BYTES)
+    );
+    Mock::given(method("GET"))
+        .and(path("/app/installations"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(oversize))
+        .mount(&server)
+        .await;
+    let (client, cfg) = app_client(&server.uri(), None, "app-discovery-oversize");
+
+    let err = discover_watched_repos(&client, &cfg)
+        .await
+        .expect_err("oversize discovery page must fail closed");
+    let message = err.to_string();
+    assert!(
+        message.contains("/app/installations"),
+        "error names the path: {message}"
+    );
+    assert!(
+        message.contains("exceeds"),
+        "error names the bound, got: {message}"
+    );
+    assert!(
+        !message.contains("oversize-tail-canary"),
+        "error must never carry body content: {message}"
     );
 }

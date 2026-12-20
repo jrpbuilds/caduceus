@@ -64,6 +64,14 @@ fn init_remote(root: &Path) -> (std::path::PathBuf, String, String) {
             .args(["init", "-q", "-b", "main"]),
     );
     std::fs::write(work.join("src/main.rs"), "fn main() {}\n").expect("write main");
+    // Token-named file present unchanged at base and head, so
+    // file_diff exercises its no-diff notice on a
+    // credential-shaped path (#775 scan disposition).
+    std::fs::write(
+        work.join("sk-1234567890abcdef.txt"),
+        "plain listing canary\n",
+    )
+    .expect("write token-named base file");
     let base = commit_all(&work, "base");
 
     std::fs::write(
@@ -87,6 +95,22 @@ fn init_remote(root: &Path) -> (std::path::PathBuf, String, String) {
          -----BEGIN PRIVATE KEY-----MIISECRETLINE-----END PRIVATE KEY-----trailing\n",
     )
     .expect("write notes");
+    // Credential-shaped filename: the list_files path-masking
+    // canary (#775). Content stays innocent so content-keyed
+    // pins (search sweeps, read caps) are unaffected.
+    std::fs::write(
+        work.join("sk-1234567890abcdef.txt"),
+        "plain listing canary\n",
+    )
+    .expect("write token-named file");
+    // Multi-line credential shape (Bearer token split across
+    // lines 1-2): read_file masking must preserve the source
+    // line numbering of following lines (#775 scan disposition).
+    std::fs::write(
+        work.join("split-credential.txt"),
+        "Authorization: Bearer\nabcdefgh12345678\nafter\n",
+    )
+    .expect("write split credential");
     let bulk: String = (1..=101)
         .map(|i| {
             if i == 51 {
@@ -341,6 +365,64 @@ async fn list_files_filters_secrets_and_prefix() {
 }
 
 #[tokio::test]
+async fn list_files_redacts_credential_shaped_paths() {
+    let root = tempdir("tools-list-redact");
+    let (tools, _base, _head) = setup_tools(&root).await;
+
+    // The fixture tree carries a credential-shaped filename
+    // (sk-….txt): listing must mask the shape, mirroring the
+    // publication-side path redactor (#775).
+    let all = tools.list_files(None).expect("list all");
+    assert!(
+        !all.text.contains("sk-1234567890abcdef"),
+        "credential-shaped path leaked: {}",
+        all.text
+    );
+    assert!(
+        all.text.contains("«redacted»"),
+        "redaction marker missing: {}",
+        all.text
+    );
+    // Ordinary paths survive untouched.
+    assert!(all.text.contains("src/main.rs"), "text: {}", all.text);
+}
+
+#[tokio::test]
+async fn search_and_file_diff_mask_credential_shaped_paths() {
+    let root = tempdir("tools-path-redact");
+    let (tools, _base, _head) = setup_tools(&root).await;
+
+    // The token-named fixture file is unchanged between base
+    // and head: search serves its hit prefix and file_diff its
+    // no-diff notice — both must mask the credential-shaped
+    // path, matching list_files (#775 scan disposition).
+    let hits = tools
+        .search("plain listing canary")
+        .await
+        .expect("search token-named file");
+    assert!(
+        hits.text.contains("«redacted».txt:1: plain listing canary"),
+        "search hit prefix unmasked: {}",
+        hits.text
+    );
+    assert!(
+        !hits.text.contains("sk-1234567890abcdef"),
+        "credential-shaped path leaked via search: {}",
+        hits.text
+    );
+
+    let diff = tools
+        .file_diff("sk-1234567890abcdef.txt")
+        .await
+        .expect("file_diff token-named file");
+    assert_eq!(
+        diff.text, "[no diff for «redacted».txt between merge base and head]",
+        "file_diff no-diff path unmasked: {}",
+        diff.text
+    );
+}
+
+#[tokio::test]
 async fn search_finds_hits_and_never_returns_secret_files() {
     let root = tempdir("tools-search");
     let (tools, _base, _head) = setup_tools(&root).await;
@@ -536,6 +618,75 @@ async fn search_redacts_single_line_pem_hits() {
     assert!(
         !hits.text.contains("trailing"),
         "pem trailing leaked in served hits"
+    );
+}
+
+#[tokio::test]
+async fn read_file_redacts_credential_patterns() {
+    let root = tempdir("tools-read-redact");
+    let (tools, _base, _head) = setup_tools(&root).await;
+
+    // notes.txt carries the same canary shapes the search pins
+    // sweep (sk-…, ghp_…, AKIA…, Bearer token, single-line PEM):
+    // read_file must mask them identically before serving (#775).
+    let served = tools.read_file("notes.txt").await.expect("read notes");
+    for canary in [
+        "sk-1234567890abcdef",
+        "ghp_1234567890abcdef",
+        "AKIA1234567890ABCDEF",
+        "abcdefgh12345678",
+        "MIISECRETLINE",
+        "trailing",
+    ] {
+        assert!(
+            !served.text.contains(canary),
+            "canary leaked via read_file: {canary}"
+        );
+    }
+    assert!(
+        served.text.contains("«redacted»"),
+        "redaction marker missing: {}",
+        served.text
+    );
+    // Ordinary prose and line numbering survive masking.
+    assert!(
+        served.text.contains("plain prose line stays visible"),
+        "prose missing: {}",
+        served.text
+    );
+    assert!(
+        served.text.contains("1| example config notes"),
+        "numbering missing: {}",
+        served.text
+    );
+
+    // The bulk window (101 lines, canary mid-file) is masked too.
+    let bulk = tools.read_file("bulk.txt").await.expect("read bulk");
+    assert!(
+        !bulk.text.contains("sk-1234567890abcdef"),
+        "canary leaked from bulk window"
+    );
+    assert!(
+        bulk.text.contains("«redacted»"),
+        "redaction marker missing in bulk window"
+    );
+
+    // Multi-line credential shape: the match spans lines 1-2
+    // (Bearer + token on the next line); masking must preserve
+    // source line numbering for following lines.
+    let split = tools
+        .read_file("split-credential.txt")
+        .await
+        .expect("read split");
+    assert!(
+        !split.text.contains("abcdefgh12345678"),
+        "split credential leaked: {}",
+        split.text
+    );
+    assert!(
+        split.text.contains("3| after"),
+        "line numbers shifted after multi-line match: {}",
+        split.text
     );
 }
 

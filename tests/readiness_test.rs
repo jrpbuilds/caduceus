@@ -77,6 +77,36 @@ fn json_shape_keeps_readiness_and_diagnostic_sections_distinct() {
 }
 
 #[test]
+fn resolved_engine_prints_derived_kind_and_stays_optional_in_json() {
+    // #728 doctor AC: the resolved engine kind is derived at
+    // the executor seam and printed by doctor; reports that
+    // never populate it (dispatch path) omit the field.
+    let mut report = assemble_report(checks(CheckStatus::Pass));
+    let value = serde_json::to_value(&report).expect("serialize report");
+    assert!(
+        value.get("resolved_engine").is_none(),
+        "unpopulated report omits the field"
+    );
+    report.resolved_engine = Some("oci (binary worker)".to_string());
+    let rendered = render_human(&report);
+    assert!(rendered.contains("engine: oci (binary worker) (derived)"));
+    let value = serde_json::to_value(&report).expect("serialize report");
+    assert_eq!(value["resolved_engine"], "oci (binary worker)");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn live_doctor_report_carries_derived_engine_kind() {
+    let (_dir, config, options) = ready_fixture(false, false);
+    let report = run_live_with_options(&config, &options).await;
+    assert_eq!(
+        report.resolved_engine.as_deref(),
+        Some(caduceus::executor::oci_tail::resolved_engine_kind(&config)),
+        "live doctor report populates the derived kind from config"
+    );
+}
+
+#[test]
 fn human_render_keeps_mandatory_and_diagnostic_results_distinct() {
     let mut report = assemble_report(checks(CheckStatus::Pass));
     report.diagnostic_canary = Some(DiagnosticCanary {

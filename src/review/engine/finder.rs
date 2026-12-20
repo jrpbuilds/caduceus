@@ -798,7 +798,16 @@ never invent snippet text.";
 pub(crate) fn untrusted_block(heading: &str, body: &str, secret: Option<&str>) -> String {
     let redacted = redact_secret_value(body, secret);
     let scrubbed = crate::infra::error::scrub(&redacted);
-    let fenced = crate::worker::prompt::sanitise_fences(&scrubbed);
+    // All-pattern pass (B1 extended set): prep diffs and other
+    // repo-derived sections can carry credential shapes the
+    // value/name layers cannot match. Secret-independent, so
+    // it also covers OCI runs where the value layer no-ops.
+    let patterned = redact_all_credential_patterns(&scrubbed);
+    let fenced = crate::worker::prompt::sanitise_fences(&patterned);
+    // Headings embed path text (control/backtick-safe via
+    // heading_safe_path at call sites); mask credential
+    // shapes there too — same egress class as the body (#775).
+    let heading = redact_all_credential_patterns(heading);
     format!("## Untrusted data: {heading}\n```\n{fenced}\n```")
 }
 

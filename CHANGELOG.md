@@ -8,6 +8,14 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/).
 
 ### Added
 
+- **Doctor warning when verifier resolves to the finder model
+  (#779).** `doctor --config-check` now warns (in-process engine
+  only) when the resolved verifier model equals the resolved
+  finder model — set
+  explicitly equal via `CADUCEUS_LLM_MODEL_VERIFIER`, or reached
+  via the R04 fallback when the override is unset. Advisory
+  only: resolution, fallback behaviour, and exit codes are
+  unchanged (R04 extension, recorded in the spec decision log).
 - **Capture schema v12: leg-weight stamp + L2-S5 prep facts.**
   Capture schema bumps to 12, the version this release writes:
   each record now echoes the leg-weight reporting stamp
@@ -450,6 +458,15 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/).
   local errors (corrupt state, bad config) still exit
   immediately, and 30 consecutive failed ticks exit non-zero so
   persistent failures surface instead of looping forever.
+- **TrustedHost migration wording corrected (#789).** The
+  `doctor --config-check` migration finding for
+  `executor_mode: trusted_host` claimed the executor "is gone"
+  and 3.0 review "is OCI-only" while TrustedHost is still the
+  default today. The finding now states the 3.0 target-state
+  removal, that TrustedHost remains the default today, and
+  that `sandbox:` has no effect under it today. Wording only
+  — no behaviour change; executor removal remains Phase 6
+  (#777).
 - **Fast-merged PRs no longer lose their auto-review to the CI
   gate.** With `require_ci_pass` (default), discovery previously
   waited for a poll that observed the head's CI green; a PR

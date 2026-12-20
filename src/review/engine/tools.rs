@@ -365,10 +365,17 @@ impl RepoTools {
         } else {
             let total = bytes.len();
             let window = &bytes[..total.min(MAX_READ_FILE_BYTES)];
-            let text = String::from_utf8_lossy(window);
+            let raw = String::from_utf8_lossy(window);
             // m1: cap served lines as well as bytes, so many tiny
             // lines cannot inflate the numbered output unboundedly.
-            let line_count = text.lines().count();
+            let line_count = raw.lines().count();
+            // Mask credential shapes before the text reaches the
+            // model, matching file_diff/search: the all-pattern
+            // redactor is secret-independent, so it covers OCI
+            // runs (secret absent) as well as in-process ones.
+            // Line-cap accounting above stays on the raw window,
+            // so truncation markers are unchanged by masking.
+            let text = redact_all_credential_patterns(&raw);
             let byte_capped = total > MAX_READ_FILE_BYTES;
             let line_capped = line_count > MAX_READ_FILE_LINES;
             let truncated = byte_capped || line_capped;
@@ -483,9 +490,12 @@ impl RepoTools {
             .collect();
         let truncated = matches.len() > MAX_LIST_FILES;
         matches.truncate(MAX_LIST_FILES);
+        // Filenames can themselves carry credential-shaped text;
+        // mask before serving, mirroring the publication-side
+        // path redactor (sticky rendering).
         let mut text = matches
             .iter()
-            .map(|entry| entry.path.as_str())
+            .map(|entry| redact_all_credential_patterns(&entry.path))
             .collect::<Vec<_>>()
             .join("\n");
         if self.tree_listing_truncated {
@@ -565,7 +575,12 @@ impl RepoTools {
         for hit in &visible {
             let capped: String = hit.text.chars().take(MAX_HIT_TEXT_CHARS).collect();
             let line = redact_all_credential_patterns(&capped);
-            text.push_str(&format!("{}:{}: {}\n", hit.path, hit.line, line));
+            text.push_str(&format!(
+                "{}:{}: {}\n",
+                redact_all_credential_patterns(&hit.path),
+                hit.line,
+                line
+            ));
         }
         let result = ToolResult { text, truncated };
         self.cache_put(key, &result);
@@ -590,7 +605,8 @@ impl RepoTools {
         let result = if self.deleted_paths.contains(path) {
             ToolResult {
                 text: format!(
-                    "[file {path} deleted between merge base and head; content withheld]"
+                    "[file {} deleted between merge base and head; content withheld]",
+                    redact_all_credential_patterns(path)
                 ),
                 truncated: false,
             }
@@ -601,7 +617,10 @@ impl RepoTools {
                 .await?;
             if bytes.is_empty() {
                 ToolResult {
-                    text: format!("[no diff for {path} between merge base and head]"),
+                    text: format!(
+                        "[no diff for {} between merge base and head]",
+                        redact_all_credential_patterns(path)
+                    ),
                     truncated: false,
                 }
             } else {

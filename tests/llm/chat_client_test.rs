@@ -1178,3 +1178,229 @@ fn base_url_must_not_be_the_endpoint_itself() {
         "err: {err:?}"
     );
 }
+
+// ---- #505 residual chat-client status matrix ----
+
+#[tokio::test]
+async fn terminal_403_and_404_are_not_retried() {
+    for status in [403u16, 404] {
+        let server = MockServer::start().await;
+        mount_completion(
+            &server,
+            ResponseTemplate::new(status).set_body_string(format!("nope {SECRET}")),
+        )
+        .await;
+        let client = client_for(&server);
+        let err = client
+            .complete(
+                ChatRequest::new("test-model", vec![ChatMessage::user("hi")]),
+                None,
+            )
+            .await
+            .expect_err("403/404 must fail terminally");
+        match &err {
+            CaduceusError::LlmApi {
+                status: got,
+                message,
+            } => {
+                assert_eq!(*got, status);
+                assert!(
+                    !message.contains(SECRET),
+                    "key leaked in {status} message: {message}"
+                );
+            }
+            other => panic!("expected LlmApi {status}, got {other:?}"),
+        }
+        let received = server.received_requests().await.expect("requests recorded");
+        assert_eq!(received.len(), 1, "{status} must not be retried");
+    }
+}
+
+#[tokio::test]
+async fn retryable_500_502_504_exhaust_with_status_preserved() {
+    for status in [500u16, 502, 504] {
+        let server = MockServer::start().await;
+        mount_completion(
+            &server,
+            ResponseTemplate::new(status).set_body_string("gateway broke"),
+        )
+        .await;
+        let client = client_for(&server).with_max_retries(2);
+        let err = client
+            .complete(
+                ChatRequest::new("test-model", vec![ChatMessage::user("hi")]),
+                None,
+            )
+            .await
+            .expect_err("persistent retryable status must exhaust");
+        match &err {
+            CaduceusError::LlmApi { status: got, .. } => assert_eq!(*got, status),
+            other => panic!("expected LlmApi {status}, got {other:?}"),
+        }
+        let received = server.received_requests().await.expect("requests recorded");
+        assert_eq!(received.len(), 3, "{status}: 1 initial + 2 retries");
+    }
+}
+
+#[tokio::test]
+async fn redirect_302_is_not_followed_and_is_terminal() {
+    let server = MockServer::start().await;
+    mount_completion(
+        &server,
+        ResponseTemplate::new(302)
+            .insert_header("Location", format!("{}/v1/elsewhere", server.uri()))
+            .set_body_string("moved"),
+    )
+    .await;
+    Mock::given(method("POST"))
+        .and(path("/v1/elsewhere"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(success_body("followed!")))
+        .mount(&server)
+        .await;
+    let client = client_for(&server);
+    let err = client
+        .complete(
+            ChatRequest::new("test-model", vec![ChatMessage::user("hi")]),
+            None,
+        )
+        .await
+        .expect_err("302 must surface as an error, never be followed");
+    match &err {
+        CaduceusError::LlmApi { status, .. } => assert_eq!(*status, 302),
+        other => panic!("expected LlmApi 302, got {other:?}"),
+    }
+    let received = server.received_requests().await.expect("requests recorded");
+    assert_eq!(
+        received.len(),
+        1,
+        "redirect location must never be requested"
+    );
+    assert_eq!(received[0].url.path(), "/v1/chat/completions");
+}
+
+#[tokio::test]
+async fn malformed_200_body_is_terminal_no_retry() {
+    let server = MockServer::start().await;
+    mount_completion(
+        &server,
+        ResponseTemplate::new(200).set_body_string("this is not json{{{"),
+    )
+    .await;
+    let client = client_for(&server);
+    let err = client
+        .complete(
+            ChatRequest::new("test-model", vec![ChatMessage::user("hi")]),
+            None,
+        )
+        .await
+        .expect_err("malformed 200 must fail");
+    match &err {
+        CaduceusError::LlmApi { status, .. } => assert_eq!(*status, 200),
+        other => panic!("expected LlmApi 200 (soft-error envelope), got {other:?}"),
+    }
+    let received = server.received_requests().await.expect("requests recorded");
+    assert_eq!(received.len(), 1, "malformed 200 must not be retried");
+}
+
+#[tokio::test]
+async fn missing_usage_field_yields_none() {
+    let server = MockServer::start().await;
+    mount_completion(
+        &server,
+        ResponseTemplate::new(200).set_body_json(json!({
+            "model": "test-model",
+            "choices": [{
+                "message": {"role": "assistant", "content": "no usage here"},
+                "finish_reason": "stop"
+            }]
+        })),
+    )
+    .await;
+    let client = client_for(&server);
+    let response = client
+        .complete(
+            ChatRequest::new("test-model", vec![ChatMessage::user("hi")]),
+            None,
+        )
+        .await
+        .expect("valid content without usage parses");
+    assert_eq!(response.content.as_deref(), Some("no usage here"));
+    assert!(response.usage.is_none(), "absent usage stays None");
+}
+
+#[tokio::test]
+async fn pre_cancelled_token_sends_zero_requests() {
+    let server = MockServer::start().await;
+    mount_completion(
+        &server,
+        ResponseTemplate::new(200).set_body_json(success_body("never read")),
+    )
+    .await;
+    let token = tokio_util::sync::CancellationToken::new();
+    token.cancel();
+    let client = client_for(&server);
+    let err = client
+        .complete(
+            ChatRequest::new("test-model", vec![ChatMessage::user("hi")]),
+            Some(token),
+        )
+        .await
+        .expect_err("pre-cancelled must fail");
+    assert!(
+        matches!(err, CaduceusError::Cancelled),
+        "expected Cancelled, got {err:?}"
+    );
+    assert_eq!(client.send_count(), 0, "no send may leave the client");
+    let received = server.received_requests().await.expect("requests recorded");
+    assert_eq!(received.len(), 0, "server must observe zero requests");
+}
+
+#[tokio::test]
+async fn retry_after_http_date_is_ignored() {
+    // Current behaviour: only delta-seconds Retry-After parses;
+    // an HTTP-date value yields no floor (backoff alone governs).
+    let server = MockServer::start().await;
+    mount_first(
+        &server,
+        ResponseTemplate::new(429)
+            .insert_header("Retry-After", "Wed, 01 Jan 2031 00:00:00 GMT")
+            .set_body_string("slow down"),
+    )
+    .await;
+    mount_completion(
+        &server,
+        ResponseTemplate::new(200).set_body_json(success_body("after retry")),
+    )
+    .await;
+    let client = client_for(&server);
+    let started = std::time::Instant::now();
+    let response = client
+        .complete(
+            ChatRequest::new("test-model", vec![ChatMessage::user("hi")]),
+            None,
+        )
+        .await
+        .expect("complete succeeds after retry");
+    assert_eq!(response.content.as_deref(), Some("after retry"));
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "HTTP-date Retry-After must not floor the wait (elapsed {:?})",
+        started.elapsed()
+    );
+    assert_eq!(client.send_count(), 2);
+}
+
+#[tokio::test]
+async fn client_debug_redacts_api_key() {
+    let server = MockServer::start().await;
+    let client = client_for(&server);
+    let rendered = format!("{client:?}");
+    assert!(
+        !rendered.contains(SECRET),
+        "api key leaked in Debug output: {rendered}"
+    );
+    assert!(
+        rendered.contains("<redacted>"),
+        "Debug marks the key redacted: {rendered}"
+    );
+}

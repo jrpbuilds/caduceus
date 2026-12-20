@@ -24,11 +24,15 @@
 //!   satisfies the worker slot.
 //!
 //! C1 ruling (#710, omit-and-disclose): the redaction secret
-//! NEVER enters the container in OCI mode, so tool-result
-//! redaction stays host-side and the engine runs with
-//! `secret: None`. This is a disclosed parity delta vs the
-//! in-process path, pinned in `tests/worker/worker_run_test.rs`
-//! and documented for operators in `docs/auto-review.md`.
+//! NEVER enters the container in OCI mode, so exact-value
+//! tool-result redaction stays host-side and the engine runs
+//! with `secret: None`. This is a disclosed parity delta vs
+//! the in-process path, pinned in
+//! `tests/worker/worker_run_test.rs` and documented for
+//! operators in `docs/auto-review.md`. Amendment (#775): the
+//! secret-independent credential-pattern layer runs
+//! in-container, so credential-shaped values are masked in
+//! both modes; the residual delta is exact-value only.
 //!
 //! Binding semantics: the output envelope echoes the input
 //! envelope's `run_id` (the host dispatch identity slice 3
