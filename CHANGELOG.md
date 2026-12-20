@@ -28,8 +28,10 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/).
   and tick refreshes apply to the running daemon's in-memory
   rates. Load-time resolution
   per model: config `usd_rates` override > fresh fetch > stale
-  cache (still binds) > unresolved. A `null` leg is unknown
-  (skipped, never free); explicit gateway `0` is priced-free.
+  cache (still binds) > unresolved. A `null` required leg
+  (`input`/`cached_input`/`output`) is unknown (entry skipped,
+  never free; `cache_write` alone retains the entry, priced as
+  input); explicit gateway `0` is priced-free.
   Ceiling set + unresolvable still refuses at load naming the
   model; ceiling unset loads with a loud warning, and
   `caduceus doctor` gains per-model USD pricing-source rows

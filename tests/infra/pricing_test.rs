@@ -261,7 +261,6 @@ fn fresh_cache(models: BTreeMap<String, UsdRates>) -> CachedPricing {
 
 #[test]
 fn override_beats_fetched_and_fetched_fills_gap() {
-    let now = chrono::Utc::now().timestamp();
     let cache = fresh_cache(BTreeMap::from([
         // Override must win for the finder (config $0.30 = 300_000_000 nano).
         ("finder-model".to_string(), card(999, 1, 1)),
@@ -296,7 +295,6 @@ fn override_beats_fetched_and_fetched_fills_gap() {
             fetched_at_unix: cache.fetched_at_unix
         })
     );
-    let _ = now;
 }
 
 #[test]

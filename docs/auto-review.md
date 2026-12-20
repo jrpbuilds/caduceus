@@ -551,10 +551,12 @@ config load:
 Gateway prices are the lead-route **list** prices: plan discounts bill
 less than judged, which is conservative for ceiling enforcement.
 Caduceus uses published list prices as-is; subscription billing
-differences are not modelled. A
-`null` or missing pricing leg means *unknown* — that entry is skipped,
-never treated as free; the only free is an explicit gateway `0`
-(the `:free` promo spelling). The catalog carries no
+differences are not modelled. A `null` or missing required
+pricing leg (`input`, `cached_input`, `output`) means *unknown* —
+that entry is skipped, never treated as free; the only free is an
+explicit gateway `0` (the `:free` promo spelling). `cache_write`
+is the one exception: `null`/missing retains the entry with the
+leg unset, priced as `input`. The catalog carries no
 reasoning/long-context legs; the defaults above absorb that
 (`reasoning` := `output`, `cache_write` := `input`), and a config
 override entry replaces the whole card when you need to pin a

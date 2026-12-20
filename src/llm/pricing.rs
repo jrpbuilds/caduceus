@@ -14,9 +14,12 @@
 //! - a leg present as an integer is priced — explicit `0` is a
 //!   priced-free card (the `:free` promo spelling), the ONLY
 //!   free;
-//! - a leg that is `null`, missing, or malformed makes the whole
-//!   entry unresolvable (unknown ≠ free) — the entry is skipped,
-//!   never poisoning the rest of the fetch;
+//! - a required leg (`input`, `cached_input`, `output`) that
+//!   is `null`, missing, or malformed makes the whole entry
+//!   unresolvable (unknown ≠ free) — the entry is skipped,
+//!   never poisoning the rest of the fetch; `cache_write` is
+//!   the one exception: `null`/missing retains the entry with
+//!   the leg unset (priced as `input` downstream);
 //! - `reasoning` / long-context legs have no gateway payload;
 //!   they stay unset and the existing pricing-time defaults
 //!   absorb them (`reasoning := output`, `cache_write := input`).
@@ -46,7 +49,7 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
-use crate::infra::config::{AutoReviewConfig, LlmConfig, UsdRateSource, UsdRates};
+use crate::infra::config::{AutoReviewConfig, UsdRateSource, UsdRates};
 use crate::infra::error::{CaduceusError, CaduceusResult};
 
 /// Cache file name inside the state dir.
@@ -391,56 +394,6 @@ pub async fn maybe_refresh_pricing_cache(cfg: &mut crate::infra::config::Config)
     if let Some(cache) = load_pricing_cache(&cfg.state_dir) {
         if let Some(ar) = cfg.auto_review_mut() {
             apply_pricing_cache(ar, &cache);
-        }
-    }
-}
-
-/// Convenience for callers holding an [`LlmConfig`] (daemon
-/// startup paths that have not built a full `Config` yet):
-/// identical gating, keyed on the llm stanza alone. Kept thin —
-/// the tick path goes through [`maybe_refresh_pricing_cache`].
-pub async fn maybe_refresh_for_llm(llm: &LlmConfig, state_dir: &Path) {
-    let Some(base_url) = llm
-        .base_url
-        .as_deref()
-        .map(str::trim)
-        .filter(|v| !v.is_empty())
-    else {
-        return;
-    };
-    if refresh_throttled() {
-        return;
-    }
-    let now_unix = chrono::Utc::now().timestamp();
-    let needs = match load_pricing_cache(state_dir) {
-        Some(cache) => !cache.is_fresh(now_unix),
-        None => true,
-    };
-    if !needs {
-        return;
-    }
-    match fetch_pricing_cards(base_url, llm.api_key.as_deref(), FETCH_TIMEOUT).await {
-        Ok(models) if !models.is_empty() => {
-            let cache = CachedPricing {
-                fetched_at_unix: now_unix,
-                models,
-            };
-            if let Err(err) = store_pricing_cache(state_dir, &cache) {
-                tracing::warn!(
-                    event = "usd_pricing_cache_store_failed",
-                    error = %err,
-                    "fetched pricing cards could not be persisted"
-                );
-            }
-        }
-        Ok(_) => note_failed_attempt(),
-        Err(err) => {
-            tracing::warn!(
-                event = "usd_pricing_fetch_failed",
-                error = %err,
-                "gateway pricing fetch failed; stale pricing cache (if any) still binds"
-            );
-            note_failed_attempt();
         }
     }
 }
