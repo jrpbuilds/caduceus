@@ -178,7 +178,7 @@ const DENIED_EXACT_VARS: &[&str] = &[
 /// carries a credential or signing marker. The contract requires
 /// the daemon's resolved GitHub token and any signing material to
 /// never reach the worker; the pattern below mirrors that rule.
-const INTERNAL_SECRET_MARKERS: &[&str] = &["SECRET", "TOKEN"];
+const INTERNAL_SECRET_MARKERS: &[&str] = &["secret", "token"];
 
 /// Result the bridge writes to `<worktree>/worker-result.json`.
 ///
@@ -464,20 +464,24 @@ pub fn spawn(
 /// in `infra::config::setup` and defensive re-checking in
 /// `executor::sandbox_spec::resolve_with_env`) reuses this single
 /// deny authority — the table is shared, NOT copied (spec R4,
-/// design D1). Semantics unchanged.
+/// design D1). Matching is case-insensitive (#829 G4): a
+/// lowercase/mixed-case variant of a denied credential name is
+/// denied exactly like the canonical uppercase form.
 pub(crate) fn denied_name(name: &OsStr) -> bool {
     let bytes = name.as_bytes();
     // Exact-name denials.
     for denied in DENIED_EXACT_VARS {
-        if bytes == denied.as_bytes() {
+        if bytes.eq_ignore_ascii_case(denied.as_bytes()) {
             return true;
         }
     }
+    // Case-folded copy for the substring/prefix rules below.
+    let lowered: Vec<u8> = bytes.iter().map(|b| b.to_ascii_lowercase()).collect();
     // Pattern: variable name contains BOTH "GITHUB" and
-    // "TOKEN" as case-sensitive substrings. Catches
-    // MY_GITHUB_TOKEN, GITHUB_API_TOKEN, …
-    let contains_github = contains_subslice(bytes, b"GITHUB");
-    let contains_token = contains_subslice(bytes, b"TOKEN");
+    // "TOKEN" (case-insensitive substrings). Catches
+    // MY_GITHUB_TOKEN, my_github_token, GITHUB_API_TOKEN, …
+    let contains_github = contains_subslice(&lowered, b"github");
+    let contains_token = contains_subslice(&lowered, b"token");
     if contains_github && contains_token {
         return true;
     }
@@ -487,19 +491,19 @@ pub(crate) fn denied_name(name: &OsStr) -> bool {
     // legitimate need for the provider endpoint, model names, or
     // key. This is a prefix deny, broader than the exact
     // `CADUCEUS_LLM_API_KEY` entry above.
-    if bytes.starts_with(b"CADUCEUS_LLM_") {
+    if lowered.starts_with(b"caduceus_llm_") {
         return true;
     }
     // Any variable whose name advertises private-key material.
-    if contains_subslice(bytes, b"PRIVATE_KEY") {
+    if contains_subslice(&lowered, b"private_key") {
         return true;
     }
     // Daemon-internal: any `CADUCEUS_*` whose name contains a
     // SECRET or TOKEN marker. The GitHub token, signing key,
     // and any future bearer material all sit behind this rule.
-    if bytes.starts_with(b"CADUCEUS_") {
+    if lowered.starts_with(b"caduceus_") {
         for marker in INTERNAL_SECRET_MARKERS {
-            if contains_subslice(bytes, marker.as_bytes()) {
+            if contains_subslice(&lowered, marker.as_bytes()) {
                 return true;
             }
         }
