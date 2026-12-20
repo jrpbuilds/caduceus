@@ -334,20 +334,20 @@ fn footer_tokens_only_table_and_provenance_line() {
     let a = render_sticky_comment_v3(&input(&review, Some(&m)));
     assert!(a.contains("### 💰 Spend & tokens"), "spend heading:\n{a}");
     assert!(
-        a.contains("| Stage | Model | Tokens |\n| --- | --- | --- |"),
+        a.contains("| Stage | Model | Tokens | Cached |\n| --- | --- | --- | --- |"),
         "tokens-only header:\n{a}"
     );
     assert!(
-        a.contains("| Finder | `test-model` | — |"),
+        a.contains("| Finder | `test-model` | — | — |"),
         "finder row:\n{a}"
     );
     assert!(
-        a.contains("| Verifier | — | — |"),
+        a.contains("| Verifier | — | — | — |"),
         "absent verifier leg is a dash, never zero:\n{a}"
     );
-    assert!(a.contains("| Synth | — | — |"), "synth row:\n{a}");
+    assert!(a.contains("| Synth | — | — | — |"), "synth row:\n{a}");
     assert!(
-        a.contains("| **Total** | | **150** |"),
+        a.contains("| **Total** | | **150** | **—** |"),
         "pooled total:\n{a}"
     );
     assert!(
@@ -367,19 +367,19 @@ fn footer_usd_column_and_provenance_line() {
     m.usd_computed_micro = 1_500_000;
     let a = render_sticky_comment_v3(&input(&review, Some(&m)));
     assert!(
-        a.contains("| Stage | Model | Tokens | Judged USD |"),
+        a.contains("| Stage | Model | Tokens | Cached | Judged USD |"),
         "usd header:\n{a}"
     );
     assert!(
-        a.contains("| Finder | `test-model` | — | — |"),
+        a.contains("| Finder | `test-model` | — | — | — |"),
         "per-stage usd absent until split:\n{a}"
     );
     assert!(
-        a.contains("| **Total** | | **150** | **$1.5** |"),
+        a.contains("| **Total** | | **150** | **—** | **$1.5** |"),
         "pooled usd total:\n{a}"
     );
     assert!(
-        a.contains("Judged USD at standard rates — $1.5 of $2.5 (computed $1.5)"),
+        a.contains("Judged $1.50 / $2.50"),
         "usd provenance line:\n{a}"
     );
 }
@@ -400,6 +400,7 @@ fn footer_stage_legs_render_per_row_tokens_and_usd() {
     let review = pass_review(vec![finding("w", Severity::Warning)]);
     let mut m = meta();
     m.finder_usage = Some(stage_usage(1_234));
+    m.finder_usage.as_mut().expect("finder leg").cache_read = Some(321);
     m.finder_usd_micro = Some(250_000);
     m.verifier_usage = Some(stage_usage(56));
     m.verifier_usd_micro = Some(7_500);
@@ -409,14 +410,17 @@ fn footer_stage_legs_render_per_row_tokens_and_usd() {
     m.usd_ceiling_micro = 2_500_000;
     let a = render_sticky_comment_v3(&input(&review, Some(&m)));
     assert!(
-        a.contains("| Finder | `test-model` | 1,234 | $0.25 |"),
+        a.contains("| Finder | `test-model` | 1,234 | 321 | $0.25 |"),
         "finder leg:\n{a}"
     );
     assert!(
-        a.contains("| Verifier | — | 56 | $0.0075 |"),
+        a.contains("| Verifier | — | 56 | — | $0.0075 |"),
         "verifier leg:\n{a}"
     );
-    assert!(a.contains("| Synth | — | 7,890 | $1 |"), "synth leg:\n{a}");
+    assert!(
+        a.contains("| Synth | — | 7,890 | — | $1 |"),
+        "synth leg:\n{a}"
+    );
 }
 
 #[test]
@@ -429,14 +433,14 @@ fn footer_absent_stage_legs_render_dash_never_zero() {
     m.usd_computed_micro = 1_500_000;
     let a = render_sticky_comment_v3(&input(&review, Some(&m)));
     assert!(
-        a.contains("| Finder | `test-model` | — | — |"),
+        a.contains("| Finder | `test-model` | — | — | — |"),
         "finder dash:\n{a}"
     );
     assert!(
-        a.contains("| Verifier | — | — | — |"),
+        a.contains("| Verifier | — | — | — | — |"),
         "verifier dash:\n{a}"
     );
-    assert!(a.contains("| Synth | — | — | — |"), "synth dash:\n{a}");
+    assert!(a.contains("| Synth | — | — | — | — |"), "synth dash:\n{a}");
     assert!(
         !a.contains("| Finder | `test-model` | 0 |"),
         "absent is never zero:\n{a}"
@@ -470,7 +474,7 @@ fn footer_totals_identical_with_and_without_stage_legs() {
     };
     let judged_line = |s: &str| {
         s.lines()
-            .find(|l| l.starts_with("Judged USD"))
+            .find(|l| l.starts_with("Judged $"))
             .expect("judged line")
             .to_string()
     };
@@ -502,7 +506,7 @@ fn footer_stage_leg_without_total_renders_qualified_parts() {
     });
     let a = render_sticky_comment_v3(&input(&review, Some(&m)));
     assert!(
-        a.contains("| Finder | `test-model` | ≥ prompt 70, completion 45 |"),
+        a.contains("| Finder | `test-model` | ≥ prompt 70, completion 45 | — |"),
         "qualified parts render:\n{a}"
     );
 }
@@ -534,11 +538,11 @@ fn footer_disjoint_stage_leg_renders_qualified_parts() {
     m.verifier_usage = usage(Some(6), Some(4), Some(10));
     let a = render_sticky_comment_v3(&input(&review, Some(&m)));
     assert!(
-        a.contains("| Finder | `test-model` | ≥ prompt 10, completion 5 |"),
+        a.contains("| Finder | `test-model` | ≥ prompt 10, completion 5 | — |"),
         "disjoint leg renders qualified parts:\n{a}"
     );
     assert!(
-        a.contains("| Verifier | — | 10 |"),
+        a.contains("| Verifier | — | 10 | — |"),
         "complete leg renders its bare total:\n{a}"
     );
 }
@@ -752,14 +756,11 @@ fn spend_enabled_groups_token_and_usd_figures() {
     m.usd_pooled_micro = 1_234_567_890_000;
     let a = render_sticky_comment_v3(&input(&review, Some(&m)));
     assert!(
-        a.contains("| **Total** | | **5,357,451** | **$1,234,567.89** |"),
+        a.contains("| **Total** | | **5,357,451** | **—** | **$1,234,567.89** |"),
         "grouped totals:\n{a}"
     );
     assert!(
-        a.contains(
-            "Judged USD at standard rates — $1,234,567.89 of $2,000,000 \
-             (no judged spend)"
-        ),
+        a.contains("Judged $1,234,567.89 / $2,000,000.00"),
         "grouped judged line:\n{a}"
     );
 }

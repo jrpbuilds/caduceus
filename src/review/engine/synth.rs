@@ -998,6 +998,18 @@ fn stage_usage(responses: &[Option<TokenUsage>]) -> Option<TokenUsage> {
         if counts.total_n < reporting_n {
             usage.total_tokens = None;
         }
+        // Per-stage cached leg (#811): fold per-response
+        // `cache_read` sums here (the shared aggregate
+        // resets it for pooled callers) so the footer
+        // table can carry cached tokens per stage from
+        // the existing captured responses — no new fields.
+        let mut cached: Option<u64> = None;
+        for response in responses.iter().flatten() {
+            if let Some(v) = response.cache_read {
+                cached = Some(cached.unwrap_or(0).saturating_add(v));
+            }
+        }
+        usage.cache_read = cached;
     }
     usage
 }

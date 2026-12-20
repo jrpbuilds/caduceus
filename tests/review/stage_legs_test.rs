@@ -1,7 +1,7 @@
 //! #682 per-stage leg aggregation pins: pooling per stage,
-//! subset-total normalization, synth absence, and USD
-//! micro gating at the `synth::stage_legs` seam the engine
-//! meta build feeds.
+//! subset-total normalization, synth absence, USD micro
+//! gating, and the #811 cached-read fold at the
+//! `synth::stage_legs` seam the engine meta build feeds.
 
 use caduceus::review::engine::synth::stage_legs;
 use caduceus::review::TokenUsage;
@@ -105,4 +105,39 @@ fn stage_legs_synth_absent_and_micro_gating() {
     let synth_usage = legs.synth_usage.expect("synth leg present");
     assert_eq!(synth_usage.total_tokens, Some(5));
     assert_eq!(legs.synth_usd_micro, None, "zero micro stays absent");
+}
+
+fn usage_cached(
+    prompt: Option<u64>,
+    completion: Option<u64>,
+    total: Option<u64>,
+    cache_read: Option<u64>,
+) -> Option<TokenUsage> {
+    Some(TokenUsage {
+        prompt_tokens: prompt,
+        completion_tokens: completion,
+        total_tokens: total,
+        cache_read,
+        ..Default::default()
+    })
+}
+
+#[test]
+fn stage_legs_folds_cached_reads_per_stage() {
+    // #811: cached reads fold per stage from the captured
+    // responses into the leg (the shared pooled aggregate
+    // resets `cache_read`; stage legs carry it for the
+    // footer Cached column). Per-field sums over reporters:
+    // a stage with no cache-reporting response stays None.
+    let finder = vec![
+        usage_cached(Some(60), Some(40), Some(100), Some(900)),
+        None,
+        usage_cached(Some(10), Some(5), Some(15), Some(100)),
+    ];
+    let verifier = vec![usage_cached(Some(7), Some(3), Some(10), None)];
+    let legs = stage_legs(&finder, &verifier, None, 0, 0, 0);
+    let finder_usage = legs.finder_usage.expect("finder leg present");
+    assert_eq!(finder_usage.cache_read, Some(1_000));
+    let verifier_usage = legs.verifier_usage.expect("verifier leg present");
+    assert_eq!(verifier_usage.cache_read, None, "no reporter stays absent");
 }
