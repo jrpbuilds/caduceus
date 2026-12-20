@@ -375,6 +375,20 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/).
   the stage's captured responses, and its USD figures
   (stage rows and Total) render at the same cents level.
   Accounting is untouched.
+- **Long-lived loop error bound is wall-clock; secondary
+  rate limits type as RateLimited (#801).** GitHub
+  secondary limits (403 + `Retry-After`, or a
+  secondary/abuse-detection message) now surface as typed
+  `RateLimited` instead of `GitHubApi` 403, so sustained
+  cooldowns pace through the cadence gate without burning
+  the loop's error budget. The loop's continuous-failure
+  bound replaces the 30-tick count with a 60-minute
+  wall-clock streak (any non-error tick resets it), and
+  `GitHubApi` 401/404 exit immediately alongside the other
+  deterministic errors. Residual: an unidentified
+  secondary limit, or a block outlasting the window,
+  still exits once per window for the supervisor to
+  restart.
 - **Finder bucket token walls re-rated to the measured
   burn rate (#608).** Token walls rise from
   1.3M/1.8M/2.6M/3.4M to 2.2M/3.1M/4.0M/5.3M

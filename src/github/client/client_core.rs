@@ -14,9 +14,9 @@ use super::app_provider::GitHubAppProvider;
 use super::auth::{AuthProvider, StaticTokenProvider, ANON_CACHE_DISCRIMINANT};
 use super::cache::{cache_key, inert_cache, is_valid_etag, CacheEntry, HttpCache};
 use super::http_helpers::{
-    header_value, join_path, map_status, read_bounded_body, same_origin, split_query, ACCEPT_VALUE,
-    BODY_TOO_LARGE_SENTINEL, CONNECT_TIMEOUT_SECONDS, GITHUB_API_VERSION_VALUE, MAX_BODY_BYTES,
-    MAX_REDIRECTS, USER_AGENT_PREFIX,
+    header_value, join_path, map_status_with_headers, read_bounded_body, same_origin, split_query,
+    ACCEPT_VALUE, BODY_TOO_LARGE_SENTINEL, CONNECT_TIMEOUT_SECONDS, GITHUB_API_VERSION_VALUE,
+    MAX_BODY_BYTES, MAX_REDIRECTS, USER_AGENT_PREFIX,
 };
 use super::response::Response;
 /// Typed HTTP client. Owns the underlying reqwest::Client, the
@@ -573,6 +573,7 @@ impl Client {
         let mut last_status: Option<u16> = None;
         let mut last_final_url: Option<String> = None;
         let mut last_body: Option<Vec<u8>> = None;
+        let mut last_headers = reqwest::header::HeaderMap::new();
         // Refresh-retry-once state (R29/S3.1a): `override_bearer`
         // carries the re-minted credential replayed at hop 0;
         // `sent_bearer` is the token the current hop-0 attempt
@@ -658,6 +659,7 @@ impl Client {
             // body reader takes ownership of the response, so the
             // ETag/Location lookups must finish first.
             let headers_snapshot = response.headers().clone();
+            last_headers = headers_snapshot.clone();
             let body = match read_bounded_body(response).await {
                 Ok(bytes) => bytes,
                 Err(CaduceusError::Other(msg)) if msg == BODY_TOO_LARGE_SENTINEL => {
@@ -758,25 +760,13 @@ impl Client {
                 _ => {
                     // 429 is rate-limit exhaustion even when the
                     // X-RateLimit-Remaining header is missing or
-                    // non-zero. Surface a typed RateLimited error
-                    // so the daemon's tick wrapper can record the
-                    // observation via CadenceGate.
-                    if status == 429 {
-                        let now_unix = chrono::Utc::now().timestamp();
-                        let reset_unix = headers_snapshot
-                            .get("x-ratelimit-reset")
-                            .and_then(|h| h.to_str().ok())
-                            .and_then(|s| s.parse::<i64>().ok())
-                            .unwrap_or(now_unix + 60);
-                        let reset_at = (reset_unix - now_unix).max(0) as u64;
-                        return Err(CaduceusError::RateLimited {
-                            reset_at,
-                            remaining: 0,
-                            limit: None,
-                        });
-                    }
+                    // non-zero, and secondary limits arrive as
+                    // 403s. `map_status_with_headers` types both
+                    // as RateLimited so the daemon's tick wrapper
+                    // can record the observation via CadenceGate
+                    // (#801).
                     let text = String::from_utf8_lossy(&body).into_owned();
-                    return Err(map_status(status, text));
+                    return Err(map_status_with_headers(status, text, &headers_snapshot));
                 }
             }
         }
@@ -789,7 +779,7 @@ impl Client {
         let body = last_body.unwrap_or_default();
         let text = String::from_utf8_lossy(&body).into_owned();
         let _ = final_url;
-        Err(map_status(status, text))
+        Err(map_status_with_headers(status, text, &last_headers))
     }
 
     /// POST a JSON body to *url_path* under the configured
@@ -888,7 +878,7 @@ impl Client {
                 });
             }
             let text = String::from_utf8_lossy(&body_bytes).into_owned();
-            return Err(map_status(status, text));
+            return Err(map_status_with_headers(status, text, &headers_snapshot));
         }
     }
 
@@ -982,7 +972,7 @@ impl Client {
                 });
             }
             let text = String::from_utf8_lossy(&body_bytes).into_owned();
-            return Err(map_status(status, text));
+            return Err(map_status_with_headers(status, text, &headers_snapshot));
         }
     }
 
@@ -1078,7 +1068,7 @@ impl Client {
                 });
             }
             let text = String::from_utf8_lossy(&body_bytes).into_owned();
-            return Err(map_status(status, text));
+            return Err(map_status_with_headers(status, text, &headers_snapshot));
         }
     }
 

@@ -428,6 +428,117 @@ async fn non_success_statuses_map_to_typed_github_api_errors() {
     }
 }
 
+// Secondary rate-limit typing (#801): GitHub reports
+// secondary limits as 403s; with a Retry-After header or a
+// secondary/abuse-detection message they must type as
+// RateLimited (numbers only, never the body), while a
+// plain 403 stays GitHubApi and 429 stays RateLimited.
+
+#[tokio::test]
+async fn secondary_403_with_retry_after_types_rate_limited() {
+    let gh = MockGitHub::start().await;
+    Mock::given(method("GET"))
+        .and(path("/probe"))
+        .respond_with(
+            ResponseTemplate::new(403)
+                .insert_header("Retry-After", "120")
+                .set_body_string("slow down"),
+        )
+        .expect(1)
+        .mount(gh.server())
+        .await;
+    let (client, _dir) = client_for(&gh, Some(TEST_TOKEN));
+    let err = client
+        .get("/probe", ACCEPT_VALUE)
+        .await
+        .expect_err("secondary 403 must error");
+    match err {
+        CaduceusError::RateLimited {
+            reset_at,
+            remaining,
+            limit,
+        } => {
+            assert_eq!(reset_at, 120, "Retry-After delta-seconds carried");
+            assert_eq!(remaining, 0);
+            assert_eq!(limit, None);
+        }
+        other => panic!("expected RateLimited, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn secondary_403_message_needle_types_rate_limited() {
+    for body in [
+        "{\"message\":\"You have exceeded a secondary rate limit\"}",
+        "{\"message\":\"You have triggered an abuse detection mechanism\"}",
+        "{\"message\":\"You have exceeded a SECONDARY RATE LIMIT\"}",
+    ] {
+        let gh = MockGitHub::start().await;
+        Mock::given(method("GET"))
+            .and(path("/probe"))
+            .respond_with(ResponseTemplate::new(403).set_body_string(body))
+            .expect(1)
+            .mount(gh.server())
+            .await;
+        let (client, _dir) = client_for(&gh, Some(TEST_TOKEN));
+        let err = client
+            .get("/probe", ACCEPT_VALUE)
+            .await
+            .expect_err("secondary 403 must error");
+        match err {
+            CaduceusError::RateLimited { reset_at, .. } => {
+                assert_eq!(reset_at, 60, "no reset headers: 60s floor");
+            }
+            other => panic!("expected RateLimited for {body}, got {other:?}"),
+        }
+    }
+}
+
+#[tokio::test]
+async fn plain_403_and_429_typing_unchanged() {
+    let gh = MockGitHub::start().await;
+    Mock::given(method("GET"))
+        .and(path("/plain403"))
+        .respond_with(ResponseTemplate::new(403).set_body_string("Forbidden"))
+        .expect(1)
+        .mount(gh.server())
+        .await;
+    let (client, _dir) = client_for(&gh, Some(TEST_TOKEN));
+    let err = client
+        .get("/plain403", ACCEPT_VALUE)
+        .await
+        .expect_err("plain 403 must error");
+    assert!(
+        matches!(err, CaduceusError::GitHubApi { status: 403, .. }),
+        "plain 403 stays GitHubApi, got {err:?}"
+    );
+
+    let reset_at = (chrono::Utc::now().timestamp() + 300).to_string();
+    Mock::given(method("GET"))
+        .and(path("/primary429"))
+        .respond_with(
+            ResponseTemplate::new(429)
+                .insert_header("x-ratelimit-reset", reset_at.as_str())
+                .set_body_string("too many requests"),
+        )
+        .expect(1)
+        .mount(gh.server())
+        .await;
+    let err = client
+        .get("/primary429", ACCEPT_VALUE)
+        .await
+        .expect_err("429 must error");
+    match err {
+        CaduceusError::RateLimited { reset_at, .. } => {
+            assert!(
+                (290..=300).contains(&reset_at),
+                "x-ratelimit-reset delta within tolerance: {reset_at}"
+            );
+        }
+        other => panic!("expected RateLimited for 429, got {other:?}"),
+    }
+}
+
 // Token redaction in error messages
 
 #[tokio::test]
