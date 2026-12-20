@@ -670,40 +670,7 @@ impl BareMirror {
                 stderr: output.stderr,
             });
         }
-        let mut names: Vec<DiffName> = Vec::new();
-        // Truncation can cut mid-path: drop the final partial
-        // record instead of minting a phantom DiffName from it
-        // (spec M9 residual). When the stream ended exactly on a
-        // NUL boundary the dropped tail is the empty token.
-        let mut raw_tokens: Vec<&[u8]> = output.stdout.split(|byte| *byte == 0).collect();
-        if listing_truncated {
-            raw_tokens.pop();
-        }
-        let mut tokens = raw_tokens.into_iter().filter(|token| !token.is_empty());
-        while let Some(status_token) = tokens.next() {
-            let status_text = String::from_utf8_lossy(status_token).into_owned();
-            let Some(status) = status_text.chars().next() else {
-                continue;
-            };
-            if status == 'R' || status == 'C' {
-                let (Some(orig), Some(new)) = (tokens.next(), tokens.next()) else {
-                    break;
-                };
-                names.push(DiffName {
-                    path: String::from_utf8_lossy(new).into_owned(),
-                    orig_path: Some(String::from_utf8_lossy(orig).into_owned()),
-                    status,
-                });
-            } else {
-                let Some(path) = tokens.next() else { break };
-                names.push(DiffName {
-                    path: String::from_utf8_lossy(path).into_owned(),
-                    orig_path: None,
-                    status,
-                });
-            }
-        }
-        Ok((names, listing_truncated))
+        Ok(parse_diff_names_output(&output.stdout, listing_truncated))
     }
 
     /// Raw diff for one path between two endpoints (empty when the
@@ -749,4 +716,57 @@ impl BareMirror {
     pub fn path(&self) -> &Path {
         &self.path
     }
+}
+
+/// Parse `git diff --name-status -z` output into names plus a
+/// degraded flag (#829 C11): degraded when the byte cap cut
+/// the listing (`listing_truncated`) OR when an unknown
+/// status letter appears — parsing stops at the unknown
+/// entry and the prefix names parsed so far are returned, so
+/// prep records its degraded placeholder instead of silently
+/// accepting a status it does not understand. Known letters
+/// are git's name-status set (`A C D M R T U`); `R`/`C`
+/// tokens carry a score suffix (`R100`) and two path tokens.
+/// Exposed pub so synthetic-output pins can drive the parser
+/// without a hostile git subprocess.
+pub fn parse_diff_names_output(stdout: &[u8], listing_truncated: bool) -> (Vec<DiffName>, bool) {
+    let mut names: Vec<DiffName> = Vec::new();
+    let mut degraded = listing_truncated;
+    // Truncation can cut mid-path: drop the final partial
+    // record instead of minting a phantom DiffName from it
+    // (spec M9 residual). When the stream ended exactly on a
+    // NUL boundary the dropped tail is the empty token.
+    let mut raw_tokens: Vec<&[u8]> = stdout.split(|byte| *byte == 0).collect();
+    if listing_truncated {
+        raw_tokens.pop();
+    }
+    let mut tokens = raw_tokens.into_iter().filter(|token| !token.is_empty());
+    while let Some(status_token) = tokens.next() {
+        let status_text = String::from_utf8_lossy(status_token).into_owned();
+        let Some(status) = status_text.chars().next() else {
+            continue;
+        };
+        if !matches!(status, 'A' | 'C' | 'D' | 'M' | 'R' | 'T' | 'U') {
+            degraded = true;
+            break;
+        }
+        if status == 'R' || status == 'C' {
+            let (Some(orig), Some(new)) = (tokens.next(), tokens.next()) else {
+                break;
+            };
+            names.push(DiffName {
+                path: String::from_utf8_lossy(new).into_owned(),
+                orig_path: Some(String::from_utf8_lossy(orig).into_owned()),
+                status,
+            });
+        } else {
+            let Some(path) = tokens.next() else { break };
+            names.push(DiffName {
+                path: String::from_utf8_lossy(path).into_owned(),
+                orig_path: None,
+                status,
+            });
+        }
+    }
+    (names, degraded)
 }
