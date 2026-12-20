@@ -20,10 +20,10 @@
 //! the cutover window without a coordinator ruling. Do not land
 //! before the flip records supersession.
 //!
-//! Planned follow-on pin for the compile slot: the 304 leg of
-//! the cold-cache run (same-identity conditional revalidation
-//! answering 304 still applies the author filter to the cached
-//! body). The discriminant leg is pinned below.
+//! The cold-cache run pins both legs: the per-identity
+//! discriminant (PAT-era cache cannot mask App adoption) and
+//! the same-identity 304 leg (filter applies to the cached
+//! body on conditional revalidation).
 
 use caduceus::config::{Config, GitHubAppConfig, PublicationMode};
 use caduceus::github::merge_detect::MergeStatus;
@@ -33,7 +33,7 @@ use caduceus::review::sticky_comment::{
     marker_for_generation, publish, AdoptionIdentity, MarkerTarget, RenderInput, StickyOutcome,
 };
 use caduceus::review::{Finding, RepositoryId, Review, ReviewState, Severity, Verdict};
-use wiremock::matchers::{method, path};
+use wiremock::matchers::{header, method, path};
 use wiremock::{Mock, MockServer, Request, ResponseTemplate};
 
 #[path = "../fixtures/mod.rs"]
@@ -451,5 +451,201 @@ async fn publish_supersedes_pat_sticky_without_patch() {
     assert!(
         count_authed_requests(&server, "POST", "/issues/42/comments", MOCK_TOKEN).await >= 1,
         "create-new must carry the App bearer"
+    );
+}
+
+/// Derivation failure (follow-on pin): `GET /app` 500 under App
+/// identity — publish fails closed with the derivation error
+/// propagated, no unfiltered fallback adoption, and zero sticky
+/// HTTP (identity resolves before the publication-mode match).
+#[tokio::test]
+async fn derivation_http_500_fails_publish_closed() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/app"))
+        .respond_with(
+            ResponseTemplate::new(500).set_body_json(serde_json::json!({"message": "boom"})),
+        )
+        .mount(&server)
+        .await;
+    mount_comments_list(
+        &server,
+        vec![comment_row(
+            10,
+            &format!("{} old", marker_for_generation(1)),
+            PAT_LOGIN,
+        )],
+    )
+    .await;
+    let (client, cfg) = app_client(&server.uri(), "s34a-derivation-500");
+    let mut state = ReviewState::new(sample_repo(), 42, 7);
+    state.sticky_comment_id = Some(10);
+    let review = review();
+    let input = RenderInput {
+        review: &review,
+        reviewed_head_sha: "abc123",
+        current_head_sha: None,
+        review_generation: 1,
+        publication_mode: PublicationMode::Update,
+    };
+    let err = publish(
+        &client,
+        &cfg,
+        "octocat",
+        "hello-world",
+        42,
+        &state,
+        &input,
+        MergeStatus::StillOpen,
+    )
+    .await
+    .expect_err("derivation failure must propagate, never fall back to unfiltered adoption");
+    assert!(
+        err.to_string().contains("slug lookup"),
+        "typed derivation error surfaces: {err}"
+    );
+    assert_eq!(
+        count_requests(&server, "GET", "/issues/42/comments").await,
+        0,
+        "no marker search runs when identity derivation failed"
+    );
+    assert_eq!(
+        count_requests(&server, "POST", "/comments").await,
+        0,
+        "no adoption fallback create on derivation failure"
+    );
+    assert_eq!(count_requests(&server, "PATCH", "/comments").await, 0);
+}
+
+/// Derivation failure (follow-on pin): `GET /app` answering 200
+/// without a usable slug (missing or empty) is an `Err`, never a
+/// guessed login.
+#[tokio::test]
+async fn derivation_missing_or_empty_slug_fails_closed() {
+    for (label, body) in [
+        ("missing", serde_json::json!({})),
+        ("empty", serde_json::json!({"slug": ""})),
+    ] {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/app"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(body))
+            .mount(&server)
+            .await;
+        let (client, _cfg) = app_client(&server.uri(), &format!("s34a-derivation-{label}"));
+        let err = client
+            .bot_login()
+            .await
+            .expect_err("missing/empty slug must be a derivation Err");
+        assert!(
+            err.to_string().contains("missing slug"),
+            "{label} slug: typed error surfaces: {err}"
+        );
+    }
+}
+
+/// Missing-author row (follow-on pin): marker comments with an
+/// absent or empty `user.login` are invisible to adoption under
+/// `BotOnly` (unprovable authorship fails closed), while
+/// `AnyAuthor` still admits them.
+#[tokio::test]
+async fn missing_author_invisible_under_bot_only() {
+    let bot = AdoptionIdentity::BotOnly(BOT_LOGIN.to_string());
+    assert!(!bot.allows_author(None));
+    assert!(!bot.allows_author(Some("")));
+    assert!(AdoptionIdentity::AnyAuthor.allows_author(None));
+
+    let server = MockServer::start().await;
+    mount_app_auth(&server).await;
+    let body = format!("{} x", marker_for_generation(3));
+    mount_comments_list(
+        &server,
+        vec![
+            serde_json::json!({"id": 20, "body": body}),
+            serde_json::json!({"id": 21, "body": body, "user": {}}),
+            serde_json::json!({"id": 22, "body": body, "user": {"login": ""}}),
+        ],
+    )
+    .await;
+    let (client, _cfg) = app_client(&server.uri(), "s34a-missing-author");
+    let found = find_sticky_comment_by_marker_for_identity(
+        &client,
+        "octocat",
+        "hello-world",
+        42,
+        MarkerTarget::Latest,
+        &bot,
+    )
+    .await
+    .expect("marker search completes");
+    assert_eq!(
+        found, None,
+        "authorless markers are not adoptable under BotOnly"
+    );
+}
+
+/// Same-identity 304 leg (follow-on pin, discharges the former
+/// planned-follow-on note): conditional revalidation answering
+/// 304 serves the cached PAT-only body — the author filter
+/// still applies to it (no adoption through the cache).
+#[tokio::test]
+async fn same_identity_304_still_applies_author_filter() {
+    let server = MockServer::start().await;
+    mount_app_auth(&server).await;
+    // 200 + ETag first; the conditional 304 mock mounts last
+    // (wiremock checks latest-mounted first).
+    Mock::given(method("GET"))
+        .and(path("/repos/octocat/hello-world/issues/42/comments"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("etag", "\"v1\"")
+                .set_body_json(vec![comment_row(
+                    10,
+                    &format!("{} old", marker_for_generation(3)),
+                    PAT_LOGIN,
+                )]),
+        )
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/repos/octocat/hello-world/issues/42/comments"))
+        .and(header("if-none-match", "\"v1\""))
+        .respond_with(ResponseTemplate::new(304))
+        .mount(&server)
+        .await;
+
+    let (client, _cfg) = app_client(&server.uri(), "s34a-304-leg");
+    let identity = identity_for(&client).await;
+    let first = find_sticky_comment_by_marker_for_identity(
+        &client,
+        "octocat",
+        "hello-world",
+        42,
+        MarkerTarget::Latest,
+        &identity,
+    )
+    .await
+    .expect("first marker search completes");
+    assert_eq!(first, None, "PAT-only list filtered on the 200 leg");
+    let second = find_sticky_comment_by_marker_for_identity(
+        &client,
+        "octocat",
+        "hello-world",
+        42,
+        MarkerTarget::Latest,
+        &identity,
+    )
+    .await
+    .expect("second marker search completes");
+    assert_eq!(
+        second, None,
+        "cached PAT-only body still filtered on the 304 leg"
+    );
+    let recorded = server.received_requests().await.unwrap_or_default();
+    assert!(
+        recorded
+            .iter()
+            .any(|r| r.headers.contains_key("if-none-match")),
+        "the 304 leg was exercised (conditional request recorded)"
     );
 }
