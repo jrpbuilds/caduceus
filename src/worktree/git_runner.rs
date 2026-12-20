@@ -1,6 +1,6 @@
 use std::ffi::{OsStr, OsString};
 use std::fmt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -124,6 +124,12 @@ struct GitRunnerInner {
     /// invocation.
     #[cfg(unix)]
     seeded_token: Option<String>,
+    /// Daemon-private root for per-invocation credential
+    /// temp dirs (`<state_dir>/cred-tmp/<ulid>/`, 0700,
+    /// #786): the token file and helper script live there
+    /// for one invocation instead of the shared temp dir.
+    #[cfg(unix)]
+    state_dir: PathBuf,
     /// GitHub App provider built from a configured `github_app`
     /// block, when present. Repo-aware invocations
     /// ([`GitRunner::run_args_with_repo_credential`]) resolve a
@@ -157,6 +163,8 @@ impl fmt::Debug for GitRunnerInner {
             "seeded_token",
             &self.seeded_token.as_ref().map(|_| "[redacted]"),
         );
+        #[cfg(unix)]
+        dbg.field("state_dir", &self.state_dir);
         dbg.field("app_provider", &self.app_provider)
             .field("app_configured", &self.app_configured)
             .field("cancelled", &self.cancelled)
@@ -198,6 +206,8 @@ impl GitRunner {
                 env_allowlist: extras,
                 #[cfg(unix)]
                 seeded_token,
+                #[cfg(unix)]
+                state_dir: cfg.state_dir.clone(),
                 app_provider,
                 app_configured,
                 cancelled: Arc::new(AtomicBool::new(false)),
@@ -327,15 +337,16 @@ impl GitRunner {
             InvocationCredential::Provided { username, .. } => *username,
             _ => "token",
         };
-        let (mut command, credential_cleanup) = build_command(
+        let (mut command, _credential_files) = build_command(
             args,
             cwd,
             &self.inner.env_allowlist,
             #[cfg(unix)]
             credential_token,
+            #[cfg(unix)]
+            Some(self.inner.state_dir.as_path()),
             credential_username,
         );
-        let _credential_files = CredentialFiles(credential_cleanup);
         let timeout = self.inner.timeout;
         let cancelled = Arc::clone(&self.inner.cancelled);
 
@@ -447,15 +458,16 @@ impl GitRunner {
         stdout_cap: Option<usize>,
     ) -> CaduceusResult<GitOutputRaw> {
         self.reset_cancel();
-        let (mut command, credential_cleanup) = build_command(
+        let (mut command, _credential_files) = build_command(
             args,
             cwd,
             &self.inner.env_allowlist,
             #[cfg(unix)]
             self.inner.seeded_token.as_deref(),
+            #[cfg(unix)]
+            Some(self.inner.state_dir.as_path()),
             "token",
         );
-        let _credential_files = CredentialFiles(credential_cleanup);
         let timeout = self.inner.timeout;
         let cancelled = Arc::clone(&self.inner.cancelled);
 
@@ -730,13 +742,45 @@ enum InvocationCredential<'a> {
 /// whenever the parent-side pipe lands at fd >= 10 (the norm
 /// in long-lived processes). A file is also replayable across
 /// repeated credential fills, unlike a one-shot pipe.
+/// Create the per-invocation daemon-private credential
+/// directory under *root* (`<state_dir>/cred-tmp/<ulid>/`,
+/// mode 0700 at both levels, #786) and return its path.
+/// Mirrors `oci_env_file`'s daemon-private placement: the
+/// token and helper files never land in the shared temp
+/// dir, where other local users could observe or race
+/// them. The ULID name is not derivable from run inputs;
+/// collisions retry with a fresh ULID, bounded. `None` on
+/// any creation failure (the caller then installs no
+/// broker and git fails loudly under prompt suppression,
+/// as before).
 #[cfg(unix)]
-fn write_token_file(token: &str) -> Option<std::path::PathBuf> {
+fn create_cred_tmp_dir(root: &Path) -> Option<PathBuf> {
+    use std::os::unix::fs::DirBuilderExt;
+    const MAX_NAME_ATTEMPTS: usize = 16;
+    let parent = root.join("cred-tmp");
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .recursive(true)
+        .create(&parent)
+        .ok()?;
+    for _ in 0..MAX_NAME_ATTEMPTS {
+        let dir = parent.join(ulid::Ulid::generate().to_string());
+        match std::fs::DirBuilder::new().mode(0o700).create(&dir) {
+            Ok(()) => return Some(dir),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(_) => return None,
+        }
+    }
+    None
+}
+
+#[cfg(unix)]
+fn write_token_file(token: &str, dir: &Path) -> Option<PathBuf> {
     use std::io::Write;
     use std::os::unix::fs::OpenOptionsExt;
     use std::sync::atomic::AtomicU64;
     static TOKEN_COUNTER: AtomicU64 = AtomicU64::new(0);
-    let path = std::env::temp_dir().join(format!(
+    let path = dir.join(format!(
         "caduceus-credtoken-{}-{}",
         std::process::id(),
         TOKEN_COUNTER.fetch_add(1, Ordering::SeqCst)
@@ -754,9 +798,9 @@ fn write_token_file(token: &str) -> Option<std::path::PathBuf> {
 
 /// Delete per-invocation credential files (token file + helper
 /// script) once the git child has exited. Best-effort: a
-/// leftover file in the private temp dir is inert, but the
-/// token file should not linger.
-fn cleanup_credential_files(paths: &[std::path::PathBuf]) {
+/// leftover file in the daemon-private cred dir is inert,
+/// but the token file should not linger.
+fn cleanup_credential_files(paths: &[PathBuf]) {
     for path in paths {
         let _ = std::fs::remove_file(path);
     }
@@ -766,17 +810,33 @@ fn cleanup_credential_files(paths: &[std::path::PathBuf]) {
 /// token file and helper script on drop, including when the
 /// runner future is dropped mid-await (task abort), where an
 /// explicit cleanup after the await would never run and the
-/// token file would leak in the temp dir.
-struct CredentialFiles(Vec<std::path::PathBuf>);
+/// token file would leak in the cred dir. The per-invocation
+/// directory itself is removed after its files (#786).
+struct CredentialFiles {
+    files: Vec<PathBuf>,
+    dir: Option<PathBuf>,
+}
 
-impl Drop for CredentialFiles {
-    fn drop(&mut self) {
-        cleanup_credential_files(&self.0);
+impl CredentialFiles {
+    fn empty() -> Self {
+        Self {
+            files: Vec::new(),
+            dir: None,
+        }
     }
 }
 
-/// Write a credential helper script to a temp directory and return
-/// its path. The helper implements git's credential-helper
+impl Drop for CredentialFiles {
+    fn drop(&mut self) {
+        cleanup_credential_files(&self.files);
+        if let Some(dir) = &self.dir {
+            let _ = std::fs::remove_dir(dir);
+        }
+    }
+}
+
+/// Write a credential helper script into the per-invocation
+/// cred dir and return its path. The helper implements git's credential-helper
 /// protocol (`get` → `username=`/`password=` lines on stdout),
 /// reading the token from `token_path`. (The askpass shape —
 /// echoing both lines for git to consume per prompt — feeds
@@ -787,9 +847,10 @@ impl Drop for CredentialFiles {
 /// suppression).
 #[cfg(unix)]
 fn write_credential_helper(
-    token_path: &std::path::Path,
+    token_path: &Path,
     username: &str,
-) -> Option<std::path::PathBuf> {
+    dir: &Path,
+) -> Option<PathBuf> {
     use std::io::Write;
     use std::sync::atomic::AtomicU64;
     if username.is_empty()
@@ -804,8 +865,7 @@ fn write_credential_helper(
         return None;
     }
     static HELPER_COUNTER: AtomicU64 = AtomicU64::new(0);
-    let tmp_dir = std::env::temp_dir();
-    let helper_path = tmp_dir.join(format!(
+    let helper_path = dir.join(format!(
         "caduceus-credhelper-{}-{}",
         std::process::id(),
         HELPER_COUNTER.fetch_add(1, Ordering::SeqCst)
@@ -850,18 +910,22 @@ fn write_credential_helper(
 /// * Credential broker: when *credential_token* is `Some`, a
 ///   credential-helper script is installed via
 ///   `-c credential.helper=…` (before user args) that reads the
-///   token from a per-invocation 0600 temp file, so the token
+///   token from a per-invocation 0600 file inside a
+///   daemon-private 0700 directory under *cred_tmp_root*
+///   (`<state_dir>/cred-tmp/<ulid>/`, #786), so the token
 ///   never appears in environment variables or command-line
-///   arguments. The returned cleanup list holds the token file
-///   and helper script paths; the caller deletes them once the
-///   git child exits.
+///   arguments and never lands in the shared temp dir. The
+///   returned [`CredentialFiles`] guard deletes the files
+///   and the directory when dropped after the git child
+///   exits.
 fn build_command(
     args: &[&OsStr],
     cwd: Option<&Path>,
     extras: &[String],
     #[cfg(unix)] credential_token: Option<&str>,
+    #[cfg(unix)] cred_tmp_root: Option<&Path>,
     credential_username: &str,
-) -> (TokioCommand, Vec<std::path::PathBuf>) {
+) -> (TokioCommand, CredentialFiles) {
     #[cfg(not(unix))]
     let _ = credential_username;
     let mut command = TokioCommand::new("git");
@@ -873,19 +937,31 @@ fn build_command(
     // via command-line config (also before user args; git
     // requires `-c` before the subcommand).
     #[allow(unused_mut)]
-    let mut credential_cleanup: Vec<std::path::PathBuf> = Vec::new();
+    let mut credential_files = CredentialFiles::empty();
     #[cfg(unix)]
     if let Some(token) = credential_token {
-        if let Some(token_path) = write_token_file(token) {
-            match write_credential_helper(&token_path, credential_username) {
-                Some(helper_path) => {
-                    command.arg("-c");
-                    command.arg(format!("credential.helper={}", helper_path.display()));
-                    credential_cleanup.push(token_path);
-                    credential_cleanup.push(helper_path);
+        if let Some(dir) = cred_tmp_root.and_then(create_cred_tmp_dir) {
+            match write_token_file(token, &dir) {
+                Some(token_path) => {
+                    match write_credential_helper(&token_path, credential_username, &dir) {
+                        Some(helper_path) => {
+                            command.arg("-c");
+                            command.arg(format!(
+                                "credential.helper={}",
+                                helper_path.display()
+                            ));
+                            credential_files.files.push(token_path);
+                            credential_files.files.push(helper_path);
+                            credential_files.dir = Some(dir);
+                        }
+                        None => {
+                            let _ = std::fs::remove_file(&token_path);
+                            let _ = std::fs::remove_dir(&dir);
+                        }
+                    }
                 }
                 None => {
-                    let _ = std::fs::remove_file(&token_path);
+                    let _ = std::fs::remove_dir(&dir);
                 }
             }
         }
@@ -959,7 +1035,7 @@ fn build_command(
             command.env(name, value);
         }
     }
-    (command, credential_cleanup)
+    (command, credential_files)
 }
 
 #[cfg(unix)]

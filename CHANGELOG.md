@@ -473,6 +473,17 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/).
   fresh watchdog root token on Breached→Healthy recovery (tokens
   minted during a breach stay cancelled), so post-recovery runs
   are no longer born-cancelled.
+- **Credential broker files move to a daemon-private
+  directory (#786).** The per-invocation token file and
+  credential-helper script were written to the shared
+  system temp dir (predictable `caduceus-credtoken-<pid>-<n>`
+  names, 0600 files but a world-traversable directory);
+  they now live in `<state_dir>/cred-tmp/<ulid>/` (0700 at
+  both levels, ULID-named, removed with the invocation),
+  mirroring the OCI env-file transport. Broker behaviour
+  is unchanged: same file-based delivery (replayable
+  across credential fills), same no-broker-on-failure
+  semantics.
 - **`caduceus run --loop` no longer crash-loops on transient tick
   failures.** A tick error in long-lived mode previously exited
   the process, so a GitHub secondary rate limit (plain 403)
