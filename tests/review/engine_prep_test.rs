@@ -1097,6 +1097,14 @@ async fn serialized_bundle_never_carries_secret_bytes_and_placeholder_survives()
         load_strict(&nested_skip_json).is_err(),
         "smuggled key nested in skipped_files must be rejected"
     );
+    let mut nested_lines: serde_json::Value =
+        serde_json::from_str(&serialized).expect("parse value");
+    nested_lines["changed_files"][0]["added_lines"][0]["expected"] = serde_json::json!(true);
+    let nested_lines_json = serde_json::to_string(&nested_lines).expect("reserialize");
+    assert!(
+        load_strict(&nested_lines_json).is_err(),
+        "smuggled key nested in added_lines must be rejected"
+    );
 
     let report = run_static(&bundle);
     for f in &report.findings {
