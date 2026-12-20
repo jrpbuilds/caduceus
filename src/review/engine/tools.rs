@@ -575,7 +575,12 @@ impl RepoTools {
         for hit in &visible {
             let capped: String = hit.text.chars().take(MAX_HIT_TEXT_CHARS).collect();
             let line = redact_all_credential_patterns(&capped);
-            text.push_str(&format!("{}:{}: {}\n", hit.path, hit.line, line));
+            text.push_str(&format!(
+                "{}:{}: {}\n",
+                redact_all_credential_patterns(&hit.path),
+                hit.line,
+                line
+            ));
         }
         let result = ToolResult { text, truncated };
         self.cache_put(key, &result);
@@ -600,7 +605,8 @@ impl RepoTools {
         let result = if self.deleted_paths.contains(path) {
             ToolResult {
                 text: format!(
-                    "[file {path} deleted between merge base and head; content withheld]"
+                    "[file {} deleted between merge base and head; content withheld]",
+                    redact_all_credential_patterns(path)
                 ),
                 truncated: false,
             }
@@ -611,7 +617,10 @@ impl RepoTools {
                 .await?;
             if bytes.is_empty() {
                 ToolResult {
-                    text: format!("[no diff for {path} between merge base and head]"),
+                    text: format!(
+                        "[no diff for {} between merge base and head]",
+                        redact_all_credential_patterns(path)
+                    ),
                     truncated: false,
                 }
             } else {

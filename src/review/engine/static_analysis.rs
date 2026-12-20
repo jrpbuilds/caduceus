@@ -191,6 +191,13 @@ fn replace_regex_matches(text: &str, regex: &Regex) -> String {
     for m in regex.find_iter(text) {
         next.push_str(&text[last..m.start()]);
         next.push_str("\u{00ab}redacted\u{00bb}");
+        // Preserve source line structure: a match spanning
+        // lines (e.g. `\s+` inside a bearer shape) must not
+        // renumber the lines that follow it — read_file
+        // citations are line numbers into the source file.
+        for _ in 0..text[m.start()..m.end()].matches('\n').count() {
+            next.push('\n');
+        }
         last = m.end();
     }
     next.push_str(&text[last..]);

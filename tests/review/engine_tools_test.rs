@@ -64,6 +64,14 @@ fn init_remote(root: &Path) -> (std::path::PathBuf, String, String) {
             .args(["init", "-q", "-b", "main"]),
     );
     std::fs::write(work.join("src/main.rs"), "fn main() {}\n").expect("write main");
+    // Token-named file present unchanged at base and head, so
+    // file_diff exercises its no-diff notice on a
+    // credential-shaped path (#775 scan disposition).
+    std::fs::write(
+        work.join("sk-1234567890abcdef.txt"),
+        "plain listing canary\n",
+    )
+    .expect("write token-named base file");
     let base = commit_all(&work, "base");
 
     std::fs::write(
@@ -95,6 +103,14 @@ fn init_remote(root: &Path) -> (std::path::PathBuf, String, String) {
         "plain listing canary\n",
     )
     .expect("write token-named file");
+    // Multi-line credential shape (Bearer token split across
+    // lines 1-2): read_file masking must preserve the source
+    // line numbering of following lines (#775 scan disposition).
+    std::fs::write(
+        work.join("split-credential.txt"),
+        "Authorization: Bearer\nabcdefgh12345678\nafter\n",
+    )
+    .expect("write split credential");
     let bulk: String = (1..=101)
         .map(|i| {
             if i == 51 {
@@ -372,6 +388,41 @@ async fn list_files_redacts_credential_shaped_paths() {
 }
 
 #[tokio::test]
+async fn search_and_file_diff_mask_credential_shaped_paths() {
+    let root = tempdir("tools-path-redact");
+    let (tools, _base, _head) = setup_tools(&root).await;
+
+    // The token-named fixture file is unchanged between base
+    // and head: search serves its hit prefix and file_diff its
+    // no-diff notice — both must mask the credential-shaped
+    // path, matching list_files (#775 scan disposition).
+    let hits = tools
+        .search("plain listing canary")
+        .await
+        .expect("search token-named file");
+    assert!(
+        hits.text.contains("«redacted».txt:1: plain listing canary"),
+        "search hit prefix unmasked: {}",
+        hits.text
+    );
+    assert!(
+        !hits.text.contains("sk-1234567890abcdef"),
+        "credential-shaped path leaked via search: {}",
+        hits.text
+    );
+
+    let diff = tools
+        .file_diff("sk-1234567890abcdef.txt")
+        .await
+        .expect("file_diff token-named file");
+    assert_eq!(
+        diff.text, "[no diff for «redacted».txt between merge base and head]",
+        "file_diff no-diff path unmasked: {}",
+        diff.text
+    );
+}
+
+#[tokio::test]
 async fn search_finds_hits_and_never_returns_secret_files() {
     let root = tempdir("tools-search");
     let (tools, _base, _head) = setup_tools(&root).await;
@@ -618,6 +669,24 @@ async fn read_file_redacts_credential_patterns() {
     assert!(
         bulk.text.contains("«redacted»"),
         "redaction marker missing in bulk window"
+    );
+
+    // Multi-line credential shape: the match spans lines 1-2
+    // (Bearer + token on the next line); masking must preserve
+    // source line numbering for following lines.
+    let split = tools
+        .read_file("split-credential.txt")
+        .await
+        .expect("read split");
+    assert!(
+        !split.text.contains("abcdefgh12345678"),
+        "split credential leaked: {}",
+        split.text
+    );
+    assert!(
+        split.text.contains("3| after"),
+        "line numbers shifted after multi-line match: {}",
+        split.text
     );
 }
 
