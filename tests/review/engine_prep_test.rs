@@ -1110,6 +1110,11 @@ async fn serialized_bundle_never_carries_secret_bytes_and_placeholder_survives()
         assert!(!f.title.contains("EXAMPLE_NOT_A_SECRET"));
         assert!(!f.body.contains("EXAMPLE_NOT_A_SECRET"));
     }
+    assert!(
+        report.files_scanned > 0,
+        "static lane must enter bundle files: {:?}",
+        report.files_scanned
+    );
     // Empty-findings guard (R-m4): the per-finding loop above
     // passes vacuously over zero findings, so the whole report
     // is checked in Debug form — the placeholder must not
