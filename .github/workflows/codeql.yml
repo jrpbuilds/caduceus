@@ -41,20 +41,27 @@ jobs:
         include:
           - language: python
             build-mode: none
+          # Rust has no autobuild build mode (database init fails
+          # fatally under v3/v4 alike); per the official advanced-setup
+          # docs Rust supports analyzing without building, so `none`
+          # is the template-correct mode. The autobuild step below
+          # stays conditioned on build-mode == autobuild, so it is
+          # inert for both current legs and fires automatically if a
+          # future leg opts into autobuild/manual+autobuild.
           - language: rust
-            build-mode: autobuild
+            build-mode: none
     steps:
       - name: checkout
         uses: actions/checkout@v7
       - name: initialize CodeQL
-        uses: github/codeql-action/init@v3
+        uses: github/codeql-action/init@v4
         with:
           languages: ${{ matrix.language }}
           build-mode: ${{ matrix.build-mode }}
       - name: autobuild (Rust only)
         if: matrix.language == 'rust' && matrix.build-mode == 'autobuild'
-        uses: github/codeql-action/autobuild@v3
+        uses: github/codeql-action/autobuild@v4
       - name: perform CodeQL analysis
-        uses: github/codeql-action/analyze@v3
+        uses: github/codeql-action/analyze@v4
         with:
           category: "/language:${{ matrix.language }}"
