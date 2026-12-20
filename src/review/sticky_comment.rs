@@ -1358,10 +1358,10 @@ struct MarkerUserWire {
 /// sticky — land only after the flip per the Phase 3 freeze
 /// rule (publish paths untouched during the cutover window).
 ///
-/// S3.4b seam: rerun-trust exclusion consumes the same
-/// derivation (`Client::bot_login`, re-exported here via
-/// [`resolve_adoption_identity`]) to refuse bot-authored
-/// trigger comments; it must not re-derive identity separately.
+/// S3.4b note: rerun-trust exclusion needs no derivation — it
+/// excludes by payload account type (`sender.type == Bot`, a
+/// superset of this bot), so this derivation stays S3.4a-local
+/// (adoption filtering only).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AdoptionIdentity {
     /// Static/PAT/no-auth publisher: adopt by marker only.
