@@ -677,3 +677,104 @@ async fn tick_refresh_persist_failure_applies_fetched_and_throttles() {
     let after = server.received_requests().await.expect("requests").len();
     assert_eq!(before, after, "store failure must engage the throttle");
 }
+
+#[tokio::test]
+async fn fetch_refuses_unvalidated_base_urls_before_sending() {
+    // B10 gateway policy parity with the chat client: the
+    // pricing fetch must refuse before attaching the Bearer key.
+    for bad in [
+        "http://gateway.example",
+        "https://user:pass@gateway.example",
+        "https://gateway.example/chat/completions",
+        "ftp://gateway.example",
+    ] {
+        let err = fetch_pricing_cards(bad, Some("test-key"), Duration::from_secs(2))
+            .await
+            .expect_err("unvalidated base URL must refuse");
+        assert!(
+            format!("{err}").contains("refusing unvalidated gateway base URL"),
+            "refusal names the policy gate, got: {err}"
+        );
+    }
+}
+
+fn load_ceiling_only(
+    base_url: Option<String>,
+) -> Result<Config, caduceus::infra::error::CaduceusError> {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let state_dir = dir.path().join("state");
+    std::fs::create_dir_all(&state_dir).expect("state dir");
+    // Leak the tempdir: the returned Config owns paths into it.
+    let dir = Box::leak(Box::new(dir));
+    let config_path = dir.path().join("config.yaml");
+    let body = format!(
+        "worker_command: [\"python3\", \"/tmp/bridge.py\"]\n\
+         state_dir: \"{}\"\n\
+         reduced_containment_acknowledged: true\n\
+         auto_review:\n  usd_ceiling: 1.50\n",
+        state_dir.display()
+    );
+    std::fs::write(&config_path, body).expect("write config");
+    let env = RawEnv {
+        caduceus_llm_base_url: base_url,
+        caduceus_llm_model: Some("finder-model".to_string()),
+        caduceus_llm_model_verifier: Some("verifier-model".to_string()),
+        ..Default::default()
+    };
+    Config::load_from_captured(&config_path, &env)
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn load_startup_fetch_failure_still_refuses_naming_the_model() {
+    // 503 leg: fetch fails, load still refuses closed naming
+    // the finder (never silently treats the error as resolved).
+    reset_refresh_throttle_for_tests();
+    let failing = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/v1/models"))
+        .respond_with(ResponseTemplate::new(503))
+        .mount(&failing)
+        .await;
+    let err = load_ceiling_only(Some(failing.uri()))
+        .expect_err("failed startup fetch must refuse at load");
+    assert!(
+        format!("{err}").contains("no entry for llm.model (finder) 'finder-model'"),
+        "refusal names the model, got: {err}"
+    );
+
+    // Empty-catalog leg: a 200 pricing no models likewise refuses.
+    reset_refresh_throttle_for_tests();
+    let empty = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/v1/models"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"data": []})))
+        .mount(&empty)
+        .await;
+    let err = load_ceiling_only(Some(empty.uri())).expect_err("empty catalog must refuse at load");
+    assert!(
+        format!("{err}").contains("no entry for llm.model (finder) 'finder-model'"),
+        "refusal names the model, got: {err}"
+    );
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn tick_refresh_without_ceiling_never_fetches() {
+    reset_refresh_throttle_for_tests();
+    let mut cfg = load_with_cache("  enabled: false\n", Some("finder-model"), None, None)
+        .expect("ceiling-unset load");
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/v1/models"))
+        .respond_with(ResponseTemplate::new(200))
+        .mount(&server)
+        .await;
+    cfg.llm.base_url = Some(server.uri());
+    maybe_refresh_pricing_cache(&mut cfg).await;
+    assert_eq!(
+        server.received_requests().await.expect("requests").len(),
+        0,
+        "no USD ceiling → tick refresh must not fetch"
+    );
+}

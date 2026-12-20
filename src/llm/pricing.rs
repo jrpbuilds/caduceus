@@ -215,6 +215,15 @@ pub async fn fetch_pricing_cards(
     api_key: Option<&str>,
     timeout: Duration,
 ) -> CaduceusResult<BTreeMap<String, UsdRates>> {
+    // B10 parity with the chat client: never attach the Bearer
+    // key to a base URL the gateway policy would refuse
+    // (cleartext public hosts, userinfo, endpoint-as-base).
+    // Reasons are static strings — no raw input echoed.
+    crate::llm::client::validate_gateway_base_url(base_url).map_err(|reason| {
+        CaduceusError::Other(format!(
+            "pricing fetch: refusing unvalidated gateway base URL: {reason}"
+        ))
+    })?;
     if let Some(key) = api_key {
         crate::infra::error::register_secret_value(key);
     }
