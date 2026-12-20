@@ -1514,6 +1514,11 @@ pub(crate) async fn run_finder_single<C: ChatClient>(
             }
         }
         // Repair retry: bounded validation feedback appended.
+        // Echo the failed reply first (loop parity, #829 F1):
+        // the model sees what it actually sent before the note.
+        // Both failure kinds (decode error, all-dropped) reach
+        // this shared tail, so one push covers both sites.
+        messages.push(ChatMessage::assistant(content.clone()));
         let note = truncate_bytes(&last_error, MAX_REPAIR_NOTE_BYTES);
         messages.push(ChatMessage::user(format!(
             "Your previous reply could not be used: {note}\n\
