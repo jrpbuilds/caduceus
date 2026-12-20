@@ -730,3 +730,113 @@ fn cat_static_catalogue_outside_capped_categories() {
         );
     }
 }
+
+// ---- #505 residual static-lane pins ----
+
+/// Lane cap (#505): 40 findings across 8 files (5 per file, so no
+/// per-rule-per-file drops) truncate to the lane-wide 25 after the
+/// deterministic sort; the 15 excess are counted in hits_dropped,
+/// never silent. Survivors are the sort-first 25 (all Blocking, so
+/// path then line): files f0..f4 complete, f5..f7 dropped whole.
+#[test]
+fn lane_cap_25_truncates_after_sort_and_counts_drops() {
+    let marker_lines = || {
+        (1..=5)
+            .map(|n| AddedLine {
+                line: n * 10,
+                text: "<<<<<<< HEAD".to_string(),
+            })
+            .collect::<Vec<_>>()
+    };
+    let mut bundle = bundle_with(
+        "src/f0.rs",
+        (1..=5).map(|n| (n * 10, "<<<<<<< HEAD")).collect(),
+    );
+    for i in 1..8 {
+        bundle.changed_files.push(ChangedFile {
+            path: format!("src/f{i}.rs"),
+            orig_path: None,
+            status: 'M',
+            diff: String::new(),
+            added_lines: marker_lines(),
+        });
+    }
+    let report = run_static(&bundle);
+    assert_eq!(report.files_scanned, 8);
+    assert_eq!(
+        report.findings.len(),
+        25,
+        "lane cap keeps 25 of 40: {:?}",
+        report.findings.iter().map(|f| &f.path).collect::<Vec<_>>()
+    );
+    assert_eq!(report.hits_dropped, 15, "40 minted - 25 kept");
+    assert!(
+        report
+            .findings
+            .iter()
+            .all(|f| f.path.as_deref().is_some_and(|p| p < "src/f5.rs")),
+        "survivors are the sort-first files only: {:?}",
+        report.findings.iter().map(|f| &f.path).collect::<Vec<_>>()
+    );
+    assert_eq!(
+        report.findings.last().and_then(|f| f.path.as_deref()),
+        Some("src/f4.rs"),
+        "25th survivor in path order is f4's last line"
+    );
+}
+
+/// Scan window (#505): rule matching runs on at most the first
+/// 8 KiB of a line. An unanchored credential-assignment hit near
+/// the start of a >8 KiB line still fires; the same hit beginning
+/// past byte 8192 is outside the window and never seen. (The
+/// merge-marker rule is `^`-anchored, so it cannot isolate the
+/// window effect — this pin uses the assignment rule.)
+#[test]
+fn scan_window_8kib_bounds_rule_matching() {
+    let in_window = format!(r#"let api_key = "value12345"; {}"#, "x".repeat(9000));
+    let past_window = format!(r#"{} password = "value12345""#, "x".repeat(9000));
+    let owned: Vec<(u32, String)> = vec![(1, in_window), (2, past_window)];
+    let lines: Vec<(u32, &str)> = owned.iter().map(|(n, text)| (*n, text.as_str())).collect();
+    let bundle = bundle_with("src/long.rs", lines);
+    let report = run_static(&bundle);
+    assert_eq!(
+        report.findings.len(),
+        1,
+        "only the in-window hit fires: {:?}",
+        report
+            .findings
+            .iter()
+            .map(|f| (f.path.clone(), f.line))
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(report.findings[0].line, Some(1));
+    assert_eq!(report.findings[0].evidence[0].line_start, 1);
+}
+
+/// Snippet window (#505): a hit located past the 2048-byte
+/// snippet budget (but inside the 8 KiB scan window) still
+/// produces a finding that names its true line in both the
+/// finding and the evidence span; only the snippet text is
+/// truncated (the snippet is a prefix and need not contain the
+/// match).
+#[test]
+fn hit_past_snippet_window_still_names_its_line() {
+    let line = format!(r#"{} password = "value12345""#, "x".repeat(4000));
+    let bundle = bundle_with("src/padded.rs", vec![(42, line.as_str())]);
+    let report = run_static(&bundle);
+    assert_eq!(
+        report.findings.len(),
+        1,
+        "hit at byte ~4000 is inside the scan window: {:?}",
+        report.findings
+    );
+    let finding = &report.findings[0];
+    assert_eq!(finding.line, Some(42));
+    assert_eq!(finding.evidence[0].line_start, 42);
+    assert_eq!(finding.evidence[0].line_end, 42);
+    assert!(
+        finding.evidence[0].snippet.len() <= caduceus::review::MAX_EVIDENCE_SNIPPET_BYTES,
+        "snippet {} bytes over budget",
+        finding.evidence[0].snippet.len()
+    );
+}
