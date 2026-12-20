@@ -1196,3 +1196,223 @@ fn tool_defs_serialized_bytes_are_stable() {
     assert_eq!(fixtures::sha256_hex(&bytes), TOOL_DEFS_GOLDEN_SHA256);
     assert_eq!(bytes.len(), TOOL_DEFS_GOLDEN_BYTES);
 }
+
+/// Custom-repo setup for the #830 P1 pins: base files, head
+/// rewrites, and paths deleted at head, over a real bare
+/// mirror. Returns the construction pieces so each pin builds
+/// `RepoTools` itself (default or capped seam).
+async fn setup_custom_repo(
+    root: &Path,
+    base_files: Vec<(String, Vec<u8>)>,
+    head_files: Vec<(String, Vec<u8>)>,
+    deleted_at_head: &[&str],
+) -> (BareMirror, GitRunner, String, String) {
+    let work = root.join("work");
+    std::fs::create_dir_all(&work).expect("mkdir work");
+    run_command(
+        Command::new("git")
+            .current_dir(&work)
+            .args(["init", "-q", "-b", "main"]),
+    );
+    let write_files = |files: &[(String, Vec<u8>)]| {
+        for (path, bytes) in files {
+            let full = work.join(path);
+            if let Some(parent) = full.parent() {
+                std::fs::create_dir_all(parent).expect("mkdir parent");
+            }
+            std::fs::write(&full, bytes).expect("write file");
+        }
+    };
+    write_files(&base_files);
+    let base = commit_all(&work, "base");
+    write_files(&head_files);
+    for path in deleted_at_head {
+        std::fs::remove_file(work.join(path)).expect("delete file");
+    }
+    let head = commit_all(&work, "head");
+    let remote = root.join("remote.git");
+    run_command(Command::new("git").args([
+        "clone",
+        "--bare",
+        "-q",
+        &work.to_string_lossy(),
+        &remote.to_string_lossy(),
+    ]));
+    let remote_url = format!("file://{}", remote.display());
+    let mut cfg = Config::test_defaults(root);
+    cfg.repo_storage_root = root.join("repos");
+    cfg.git_timeout_seconds = 30;
+    let runner = GitRunner::new(&cfg);
+    let mirror = BareMirror::ensure(
+        &runner,
+        &cfg,
+        "test-owner",
+        "test-repo",
+        &remote_url,
+        "main",
+    )
+    .await
+    .expect("ensure mirror");
+    mirror.fetch_sha(&runner, &head).await.expect("fetch head");
+    (mirror, runner, base, head)
+}
+
+#[tokio::test]
+async fn read_file_omits_binary_blob_and_mixed_content() {
+    // B1: NUL-bearing blobs are omitted whole — never
+    // lossy-served, never partially served (mixed text/binary).
+    let root = tempdir("tools-binary-omit");
+    let binary: Vec<u8> = vec![0x50, 0x4B, 0x00, 0xFF, 0x10, 0x00, 0x42];
+    let mut mixed: Vec<u8> = b"visible text line\n".to_vec();
+    mixed.extend_from_slice(&[0x00, 0xFF, 0xFE]);
+    mixed.extend_from_slice(b"trailing\n");
+    let (mirror, runner, base, head) = setup_custom_repo(
+        &root,
+        vec![
+            ("blob.bin".to_string(), binary.clone()),
+            ("mixed.txt".to_string(), mixed.clone()),
+            ("src/main.rs".to_string(), b"fn main() {}\n".to_vec()),
+        ],
+        vec![(
+            "src/main.rs".to_string(),
+            b"fn main() { println!(\"x\"); }\n".to_vec(),
+        )],
+        &[],
+    )
+    .await;
+    let tools = RepoTools::new(mirror, runner, &base, &head)
+        .await
+        .expect("repo tools");
+
+    let blob = tools.read_file("blob.bin").await.expect("read binary");
+    assert_eq!(
+        blob.text,
+        format!("[binary file: {} bytes, content omitted]", binary.len())
+    );
+    assert!(!blob.truncated);
+
+    let mixed_result = tools.read_file("mixed.txt").await.expect("read mixed");
+    assert_eq!(
+        mixed_result.text,
+        format!("[binary file: {} bytes, content omitted]", mixed.len()),
+        "mixed text/binary blobs omit whole, never partially serve"
+    );
+    assert!(!mixed_result.text.contains("visible text"));
+}
+
+#[tokio::test]
+async fn list_files_cap_exactly_500_untruncated_501_flagged() {
+    // B4: exactly MAX_LIST_FILES entries serve untruncated; one
+    // past flags truncation and serves exactly the cap.
+    let generated = |count: usize| -> Vec<(String, Vec<u8>)> {
+        (0..count)
+            .map(|i| (format!("src/f{i:03}.txt"), b"x\n".to_vec()))
+            .collect()
+    };
+    let main_v1 = ("src/main.rs".to_string(), b"fn main() {}\n".to_vec());
+    let main_v2 = (
+        "src/main.rs".to_string(),
+        b"fn main() { println!(\"x\"); }\n".to_vec(),
+    );
+
+    let root_exact = tempdir("tools-list-500");
+    let mut exact_files = generated(499);
+    exact_files.push(main_v1.clone());
+    let (mirror, runner, base, head) =
+        setup_custom_repo(&root_exact, exact_files, vec![main_v2.clone()], &[]).await;
+    let tools = RepoTools::new(mirror, runner, &base, &head)
+        .await
+        .expect("repo tools");
+    let exact = tools.list_files(None).expect("list exact");
+    assert!(!exact.truncated, "exactly 500 entries serve untruncated");
+    assert_eq!(exact.text.lines().count(), 500);
+
+    let root_over = tempdir("tools-list-501");
+    let mut over_files = generated(500);
+    over_files.push(main_v1);
+    let (mirror, runner, base, head) =
+        setup_custom_repo(&root_over, over_files, vec![main_v2], &[]).await;
+    let tools = RepoTools::new(mirror, runner, &base, &head)
+        .await
+        .expect("repo tools");
+    let over = tools.list_files(None).expect("list over");
+    assert!(over.truncated, "501 entries flag truncation");
+    assert_eq!(over.text.lines().count(), 500, "serves exactly the cap");
+    assert!(over.text.contains("src/f499.txt"), "500th entry served");
+    assert!(!over.text.contains("src/f500.txt"), "501st entry held back");
+    assert!(!over.text.contains("src/main.rs"), "sorted tail held back");
+}
+
+#[tokio::test]
+async fn tools_cannot_read_foreign_revision_blobs() {
+    // B8: tools resolve against the head tree snapshot only —
+    // head content serves; base-only paths are invisible.
+    let root = tempdir("tools-foreign-sha");
+    let (mirror, runner, base, head) = setup_custom_repo(
+        &root,
+        vec![
+            ("src/main.rs".to_string(), b"base version\n".to_vec()),
+            ("src/gone.rs".to_string(), b"only at base\n".to_vec()),
+        ],
+        vec![
+            ("src/main.rs".to_string(), b"head version\n".to_vec()),
+            ("src/new.rs".to_string(), b"only at head\n".to_vec()),
+        ],
+        &["src/gone.rs"],
+    )
+    .await;
+    let tools = RepoTools::new(mirror, runner, &base, &head)
+        .await
+        .expect("repo tools");
+
+    let main = tools
+        .read_file("src/main.rs")
+        .await
+        .expect("read head main");
+    assert!(main.text.contains("head version"), "text: {}", main.text);
+    assert!(!main.text.contains("base version"), "text: {}", main.text);
+    let gone = tools.read_file("src/gone.rs").await;
+    assert!(gone.is_err(), "base-only path must be invisible at head");
+}
+
+#[tokio::test]
+async fn repo_tools_construction_fails_closed_on_truncated_diff_names() {
+    // I4/N2: a diff-names listing truncated at the byte cap fails
+    // construction closed under its distinct operation tag; driven
+    // through the injectable cap seam at 8 bytes instead of a
+    // generated >16 MiB listing.
+    let root = tempdir("tools-diff-names-cap");
+    let (mirror, runner, base, head) = setup_custom_repo(
+        &root,
+        vec![
+            ("src/a.rs".to_string(), b"a\n".to_vec()),
+            ("src/b.rs".to_string(), b"b\n".to_vec()),
+            ("src/c.rs".to_string(), b"c\n".to_vec()),
+        ],
+        vec![
+            ("src/a.rs".to_string(), b"a2\n".to_vec()),
+            ("src/b.rs".to_string(), b"b2\n".to_vec()),
+            ("src/c.rs".to_string(), b"c2\n".to_vec()),
+        ],
+        &[],
+    )
+    .await;
+    let tools = RepoTools::new(mirror.clone(), runner.clone(), &base, &head)
+        .await
+        .expect("default cap constructs");
+    drop(tools);
+
+    let err = RepoTools::new_with_diff_names_cap(mirror, runner, &base, &head, 8)
+        .await
+        .expect_err("8-byte cap must fail closed");
+    assert!(
+        matches!(
+            err,
+            caduceus::infra::error::CaduceusError::Git {
+                operation: "mirror-diff-names-truncated",
+                ..
+            }
+        ),
+        "truncated listing keeps its distinct operation tag: {err:?}"
+    );
+}
