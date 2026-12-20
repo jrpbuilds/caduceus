@@ -1,0 +1,685 @@
+//! models.dev registry fallback for gateways with no pricing
+//! API (#823): LiteLLM-proxy and direct OpenAI-compatible
+//! installs whose `/models` carries no pricing fields resolve
+//! stage-model rates from the public models.dev catalog
+//! (`GET https://models.dev/api.json`, keyless) instead of
+//! hand-written `usd_rates`.
+//!
+//! Precedence (per model, enforced at config load and tick
+//! apply): config override > fresh gateway card (cache age
+//! ≤24h) > registry card (registry fetch age ≤7d — older is
+//! treated as absent) > stale gateway cache > unresolved.
+//! With `usd_ceiling` set an unresolved stage model still
+//! refuses load (Jake 2026-12-20 STILL REFUSE ruling); a
+//! config override ahead of the registry is the explicit
+//! operator door.
+//!
+//! Registry cards are deliberately kept OUT of
+//! [`super::pricing`]'s fetch map: provenance and precedence
+//! would be lost in a flattened merge. The registry has its
+//! own index (provider-scoped), its own cache file
+//! (`registry-pricing-cache.json`, born schema-versioned
+//! with tolerant per-entry salvage decode), and meets the
+//! gateway side only at per-model resolution.
+//!
+//! Alias rules (exact → normalise → miss): exact key /
+//! `canonical_model_id` match; vendor-scoped match for
+//! `vendor/model` ids; bare-id match only when every registry
+//! entry carrying that bare id shares ONE distinct price
+//! (bare `gpt-5` spans 7 price sets upstream — ambiguous is
+//! a designed miss, never a guessed price). A trailing
+//! `:free` tag is stripped and priced at the base entry's
+//! list price (only an all-zero registry entry is free);
+//! dated suffixes are never stripped. An arbitrary gateway
+//! alias (e.g. a LiteLLM deployment name) misses by design
+//! and surfaces as unresolved / fail-closed naming the model.
+//!
+//! Bounds: 16 MiB body cap (the payload measured 7.16 MB on
+//! 2026-12-20), 30s fetch timeout, no credentials ever sent
+//! to the registry origin, redirects never followed. A
+//! malformed whole payload fails the fetch (previous cache
+//! kept); a malformed entry (missing required leg) is
+//! skipped, never poisoning the fetch. Float USD legs
+//! convert to nano-USD/Mtok by rounding (sub-nano error vs
+//! the gateway path's integer-exactness — immaterial for
+//! judged USD). `context_over_200k` / first context tier
+//! maps to the card's single long-context tier (threshold =
+//! the tier's declared size when present, else 200_000).
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+use serde::{Deserialize, Serialize};
+
+use crate::infra::config::{AutoReviewConfig, UsdLongContextRates, UsdRateSource, UsdRates};
+use crate::infra::error::{CaduceusError, CaduceusResult};
+
+/// Registry catalog endpoint (keyless public GET).
+pub const REGISTRY_URL: &str = "https://models.dev/api.json";
+
+/// Cache file name inside the state dir.
+pub const REGISTRY_CACHE_FILE: &str = "registry-pricing-cache.json";
+
+/// On-disk schema version of the registry cache. Born
+/// versioned (#832 pattern): a future incompatible shape
+/// bumps this and old files read as absent, never as
+/// silently-wrong cards.
+pub const REGISTRY_CACHE_VERSION: u32 = 1;
+
+/// Registry freshness window: a registry cache younger than
+/// this resolves as `Registry`; older is treated as absent
+/// (resolution falls through to the stale gateway cache).
+/// Deliberately NOT the gateway cache's 24h TTL — vendor
+/// list prices move slowly and the registry payload is
+/// ~7 MB.
+pub const REGISTRY_TTL_SECS: i64 = 7 * 24 * 60 * 60;
+
+/// Bounded fetch: timeout (the 7 MB payload cannot meet the
+/// gateway leg's 15s on slow links; refresh cadence is
+/// weekly, so the worst-case tick delay is rare) and body
+/// cap (~2.2× the measured payload for headroom).
+pub const REGISTRY_FETCH_TIMEOUT: Duration = Duration::from_secs(30);
+const MAX_REGISTRY_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Process-wide failed-registry-refresh throttle (own lane,
+/// so a registry outage never delays the gateway refresh):
+/// after a failed attempt the next tick-driven retry waits
+/// this long.
+const REGISTRY_RETRY_NOT_BEFORE_SECS: u64 = 3600;
+
+static REGISTRY_LAST_FAILED_ATTEMPT: Mutex<Option<Instant>> = Mutex::new(None);
+
+/// One registry entry as persisted + indexed: the provider-
+/// qualified model key, its canonical id when the registry
+/// carries one, and the resolved rate card.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RegistryEntry {
+    pub key: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub canonical_model_id: Option<String>,
+    pub card: UsdRates,
+}
+
+/// On-disk registry cache: schema version, fetch stamp, and
+/// the parsed entries (raw payloads are never persisted —
+/// only priced entries survive parsing).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RegistryCacheFile {
+    pub schema_version: u32,
+    pub fetched_at_unix: i64,
+    pub entries: Vec<RegistryEntry>,
+}
+
+impl RegistryCacheFile {
+    pub fn new(fetched_at_unix: i64, entries: Vec<RegistryEntry>) -> Self {
+        Self {
+            schema_version: REGISTRY_CACHE_VERSION,
+            fetched_at_unix,
+            entries,
+        }
+    }
+
+    /// Fresh iff fetched within [`REGISTRY_TTL_SECS`] of
+    /// `now_unix` (a future stamp — clock skew — also reads
+    /// fresh rather than forcing a refetch loop).
+    pub fn is_fresh(&self, now_unix: i64) -> bool {
+        now_unix.saturating_sub(self.fetched_at_unix) <= REGISTRY_TTL_SECS
+    }
+
+    pub fn index(&self) -> RegistryIndex {
+        RegistryIndex::from_entries(self.entries.clone())
+    }
+}
+
+/// `<state_dir>/registry-pricing-cache.json`.
+pub fn registry_cache_path(state_dir: &Path) -> PathBuf {
+    state_dir.join(REGISTRY_CACHE_FILE)
+}
+
+/// Load the registry cache if present. Decoding is tolerant
+/// per-entry salvage (#832 pattern): a wrong/absent schema
+/// version or unparseable envelope reads as absent (warn),
+/// while individual bad entries are skipped and their
+/// siblings survive — one corrupt entry never discards the
+/// file.
+pub fn load_registry_cache(state_dir: &Path) -> Option<RegistryCacheFile> {
+    let path = registry_cache_path(state_dir);
+    let text = std::fs::read_to_string(&path).ok()?;
+    let value: serde_json::Value = match serde_json::from_str(&text) {
+        Ok(value) => value,
+        Err(err) => {
+            tracing::warn!(
+                event = "usd_registry_cache_corrupt",
+                path = %path.display(),
+                error = %err,
+                "registry pricing cache unreadable; treating as absent"
+            );
+            return None;
+        }
+    };
+    let version = value.get("schema_version").and_then(|v| v.as_u64());
+    if version != Some(u64::from(REGISTRY_CACHE_VERSION)) {
+        tracing::warn!(
+            event = "usd_registry_cache_corrupt",
+            path = %path.display(),
+            "registry pricing cache schema version unsupported; treating as absent"
+        );
+        return None;
+    }
+    let fetched_at_unix = value
+        .get("fetched_at_unix")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(0);
+    let mut entries = Vec::new();
+    if let Some(items) = value.get("entries").and_then(|v| v.as_array()) {
+        for item in items {
+            if let Ok(entry) = serde_json::from_value::<RegistryEntry>(item.clone()) {
+                if !entry.key.is_empty() {
+                    entries.push(entry);
+                }
+            }
+        }
+    }
+    Some(RegistryCacheFile {
+        schema_version: REGISTRY_CACHE_VERSION,
+        fetched_at_unix,
+        entries,
+    })
+}
+
+/// Persist the registry cache atomically at 0600 (shared
+/// state-write primitive, same discipline as the gateway
+/// pricing cache).
+pub fn store_registry_cache(state_dir: &Path, cache: &RegistryCacheFile) -> CaduceusResult<()> {
+    let body = serde_json::to_vec_pretty(cache)
+        .map_err(|err| CaduceusError::Other(format!("serialize registry cache: {err}")))?;
+    crate::infra::install::atomic_write_0600(&registry_cache_path(state_dir), &body)
+}
+
+pub(crate) fn registry_refresh_throttled() -> bool {
+    let guard = REGISTRY_LAST_FAILED_ATTEMPT
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    matches!(*guard, Some(at) if at.elapsed() < Duration::from_secs(REGISTRY_RETRY_NOT_BEFORE_SECS))
+}
+
+pub(crate) fn note_registry_failed_attempt() {
+    let mut guard = REGISTRY_LAST_FAILED_ATTEMPT
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    *guard = Some(Instant::now());
+}
+
+/// Test seam (house `*_for_tests` pattern): clear the
+/// registry failed-refresh throttle.
+#[doc(hidden)]
+pub fn reset_registry_refresh_throttle_for_tests() {
+    let mut guard = REGISTRY_LAST_FAILED_ATTEMPT
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    *guard = None;
+}
+
+/// Test seam: registry endpoint override via process env
+/// (`CADUCEUS_MODELS_DEV_URL`), so load/startup-leg tests
+/// can point the registry fetch at a wiremock and never
+/// touch the live catalog. Unset/blank = the public URL.
+pub fn registry_url() -> String {
+    std::env::var("CADUCEUS_MODELS_DEV_URL")
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| REGISTRY_URL.to_string())
+}
+
+// ---------- payload parsing (typed, entry-tolerant) ----------
+
+#[derive(Deserialize)]
+struct RegistryPayload {
+    #[serde(flatten)]
+    providers: BTreeMap<String, RegistryProvider>,
+}
+
+#[derive(Deserialize)]
+struct RegistryProvider {
+    #[serde(default)]
+    models: BTreeMap<String, RegistryModel>,
+}
+
+#[derive(Deserialize)]
+struct RegistryModel {
+    #[serde(default)]
+    cost: Option<RegistryCost>,
+    #[serde(default)]
+    canonical_model_id: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct RegistryCost {
+    #[serde(flatten)]
+    legs: RegistryLegs,
+    #[serde(default)]
+    context_over_200k: Option<Box<RegistryCost>>,
+    #[serde(default)]
+    tiers: Option<Vec<RegistryTier>>,
+}
+
+#[derive(Deserialize)]
+struct RegistryTier {
+    #[serde(flatten)]
+    legs: RegistryLegs,
+    #[serde(default)]
+    tier: Option<RegistryTierCondition>,
+}
+
+#[derive(Deserialize)]
+struct RegistryTierCondition {
+    #[serde(default, rename = "type")]
+    kind: Option<String>,
+    #[serde(default)]
+    size: Option<u64>,
+}
+
+#[derive(Clone, Default, Deserialize)]
+struct RegistryLegs {
+    #[serde(default)]
+    input: Option<f64>,
+    #[serde(default)]
+    output: Option<f64>,
+    #[serde(default)]
+    cache_read: Option<f64>,
+    #[serde(default)]
+    cache_write: Option<f64>,
+}
+
+/// USD-per-million float → nano-USD-per-million by rounding.
+/// `None` for non-finite / negative / overflowing values
+/// (a malformed leg, never a free one).
+fn usd_to_nano(value: f64) -> Option<u64> {
+    if !value.is_finite() || value < 0.0 {
+        return None;
+    }
+    let nano = (value * 1_000_000_000.0).round();
+    if nano > u64::MAX as f64 {
+        return None;
+    }
+    Some(nano as u64)
+}
+
+/// The card's single long-context tier from
+/// `context_over_200k` (preferred) or the first context
+/// tier; non-context tiers are ignored. All-absent legs
+/// yields no tier (it would price nothing differently).
+fn long_context_of(cost: &RegistryCost) -> Option<UsdLongContextRates> {
+    let context_tier = cost.tiers.as_ref().and_then(|tiers| {
+        tiers.iter().find(|tier| {
+            tier.tier
+                .as_ref()
+                .and_then(|cond| cond.kind.as_deref())
+                .is_none_or(|kind| kind == "context")
+        })
+    });
+    let (legs, threshold) = match (cost.context_over_200k.as_deref(), context_tier) {
+        (Some(over), Some(tier)) => (
+            &over.legs,
+            tier.tier
+                .as_ref()
+                .and_then(|cond| cond.size)
+                .unwrap_or(200_000),
+        ),
+        (Some(over), None) => (&over.legs, 200_000),
+        (None, Some(tier)) => (
+            &tier.legs,
+            tier.tier
+                .as_ref()
+                .and_then(|cond| cond.size)
+                .unwrap_or(200_000),
+        ),
+        (None, None) => return None,
+    };
+    if legs.input.is_none()
+        && legs.output.is_none()
+        && legs.cache_read.is_none()
+        && legs.cache_write.is_none()
+    {
+        return None;
+    }
+    Some(UsdLongContextRates {
+        threshold_tokens: threshold,
+        input_nano: legs.input.and_then(usd_to_nano),
+        cache_read_nano: legs.cache_read.and_then(usd_to_nano),
+        cache_write_nano: legs.cache_write.and_then(usd_to_nano),
+        output_nano: legs.output.and_then(usd_to_nano),
+        reasoning_nano: None,
+    })
+}
+
+/// Parse one registry model into a persisted entry. `None`
+/// (skip) when the entry carries no cost or any required leg
+/// (`input`, `output`, `cache_read`) is missing/malformed —
+/// gateway parity: a required unknown leg is never free and
+/// one bad entry never poisons the fetch. `cache_write` is
+/// the optional exception (unset, priced as `input`
+/// downstream).
+fn parse_registry_entry(key: &str, model: &RegistryModel) -> Option<RegistryEntry> {
+    if key.is_empty() {
+        return None;
+    }
+    let cost = model.cost.as_ref()?;
+    let input_nano = usd_to_nano(cost.legs.input?)?;
+    let output_nano = usd_to_nano(cost.legs.output?)?;
+    let cache_read_nano = usd_to_nano(cost.legs.cache_read?)?;
+    let cache_write_nano = cost.legs.cache_write.and_then(usd_to_nano);
+    Some(RegistryEntry {
+        key: key.to_string(),
+        canonical_model_id: model
+            .canonical_model_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .map(str::to_string),
+        card: UsdRates {
+            input_nano,
+            cache_read_nano,
+            cache_write_nano,
+            output_nano,
+            reasoning_nano: None,
+            long_context: long_context_of(cost),
+        },
+    })
+}
+
+/// Parse a models.dev payload into priced entries. A
+/// malformed whole payload is an error (the fetch fails and
+/// the previous cache stands); per-entry faults skip.
+///
+/// ```text
+/// { "<provider>": { "models": { "<model key>": {
+///     "cost": { "input": 0.15, "output": 0.6, ... },
+///     "canonical_model_id": "vendor/model" } } } }
+/// ```
+pub fn parse_registry_payload(body: &[u8]) -> CaduceusResult<Vec<RegistryEntry>> {
+    let payload: RegistryPayload = serde_json::from_slice(body)
+        .map_err(|err| CaduceusError::Other(format!("registry fetch parse: {err}")))?;
+    let mut entries = Vec::new();
+    for provider in payload.providers.values() {
+        for (key, model) in &provider.models {
+            if let Some(entry) = parse_registry_entry(key, model) {
+                entries.push(entry);
+            }
+        }
+    }
+    Ok(entries)
+}
+
+// ---------- index + alias resolution ----------
+
+/// Outcome of one registry lookup for a configured id.
+#[derive(Clone, Debug, PartialEq)]
+pub enum RegistryLookup {
+    /// Exactly one distinct price card matched.
+    Hit(UsdRates),
+    /// ≥2 distinct prices matched — a designed miss
+    /// (unknown is never priced by guessing).
+    Ambiguous,
+    /// Nothing matched.
+    Miss,
+}
+
+/// Provider-scoped in-memory index over parsed registry
+/// entries. Lookup is a linear scan (≤~10k entries × 2 stage
+/// models per load/tick — immaterial).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct RegistryIndex {
+    entries: Vec<RegistryEntry>,
+}
+
+fn bare_segment(id: &str) -> &str {
+    id.rsplit('/').next().unwrap_or(id)
+}
+
+/// Normalisation for matching: case-fold, then strip one
+/// trailing `:free` promo tag. Dated/version suffixes are
+/// deliberately NOT stripped (the registry carries dated
+/// entries separately).
+fn normalize_id(id: &str) -> String {
+    let lowered = id.trim().to_ascii_lowercase();
+    match lowered.strip_suffix(":free") {
+        Some(base) => base.to_string(),
+        None => lowered,
+    }
+}
+
+fn resolve_distinct(cards: Vec<&UsdRates>) -> RegistryLookup {
+    let mut distinct: Vec<&UsdRates> = Vec::new();
+    for card in cards {
+        if !distinct.contains(&card) {
+            distinct.push(card);
+        }
+    }
+    let cards = distinct;
+    match cards.len() {
+        0 => RegistryLookup::Miss,
+        1 => RegistryLookup::Hit(cards[0].clone()),
+        _ => RegistryLookup::Ambiguous,
+    }
+}
+
+impl RegistryIndex {
+    pub fn from_entries(entries: Vec<RegistryEntry>) -> Self {
+        Self { entries }
+    }
+
+    pub fn entries(&self) -> &[RegistryEntry] {
+        &self.entries
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// Resolve a configured model id per the alias rule set:
+    /// exact (raw, then normalised) → vendor-scoped → bare
+    /// with distinct-price uniqueness → miss/ambiguous.
+    pub fn lookup(&self, configured_id: &str) -> RegistryLookup {
+        let id = configured_id.trim();
+        if id.is_empty() {
+            return RegistryLookup::Miss;
+        }
+        // 1. Exact raw match on key or canonical id.
+        let exact: Vec<&UsdRates> = self
+            .entries
+            .iter()
+            .filter(|e| e.key == id || e.canonical_model_id.as_deref().is_some_and(|c| c == id))
+            .map(|e| &e.card)
+            .collect();
+        if !exact.is_empty() {
+            return resolve_distinct(exact);
+        }
+        let normalized = normalize_id(id);
+        // 2. Normalised exact (case-fold + `:free` strip).
+        let folded: Vec<&UsdRates> = self
+            .entries
+            .iter()
+            .filter(|e| {
+                normalize_id(&e.key) == normalized
+                    || e.canonical_model_id
+                        .as_deref()
+                        .is_some_and(|c| normalize_id(c) == normalized)
+            })
+            .map(|e| &e.card)
+            .collect();
+        if !folded.is_empty() {
+            return resolve_distinct(folded);
+        }
+        // 3. Vendor-scoped: `vendor/model` configured ids
+        //    match entries under that vendor prefix whose
+        //    bare segment equals the configured suffix.
+        if let Some((vendor, _rest)) = normalized.split_once('/') {
+            let suffix = bare_segment(&normalized);
+            let scoped: Vec<&UsdRates> = self
+                .entries
+                .iter()
+                .filter(|e| {
+                    let key = normalize_id(&e.key);
+                    let canonical = e.canonical_model_id.as_deref().map(normalize_id);
+                    let under_vendor = key.starts_with(&format!("{vendor}/"))
+                        || canonical
+                            .as_deref()
+                            .is_some_and(|c| c.starts_with(&format!("{vendor}/")));
+                    under_vendor
+                        && (bare_segment(&key) == suffix
+                            || canonical
+                                .as_deref()
+                                .is_some_and(|c| bare_segment(c) == suffix))
+                })
+                .map(|e| &e.card)
+                .collect();
+            if !scoped.is_empty() {
+                return resolve_distinct(scoped);
+            }
+        }
+        // 4. Bare id: single distinct price across every
+        //    provider carrying it, or ambiguous.
+        let bare = bare_segment(&normalized);
+        let bare_hits: Vec<&UsdRates> = self
+            .entries
+            .iter()
+            .filter(|e| {
+                bare_segment(&normalize_id(&e.key)) == bare
+                    || e.canonical_model_id
+                        .as_deref()
+                        .is_some_and(|c| bare_segment(&normalize_id(c)) == bare)
+            })
+            .map(|e| &e.card)
+            .collect();
+        resolve_distinct(bare_hits)
+    }
+}
+
+// ---------- resolution apply ----------
+
+/// Apply registry hits for `wanted` models into the auto-
+/// review resolved map under the precedence rule: Override
+/// and fresh-gateway (`Fetched`) entries are pinned and
+/// never overwritten; a registry hit overwrites a stale
+/// gateway entry; ambiguous/missing models are left as-is.
+/// Returns the wanted ids whose lookup was ambiguous (for
+/// warn/doctor naming — ambiguous is unresolved).
+///
+/// Caller passes a FRESH registry cache (see
+/// [`maybe_apply_registry_cache`]); applying from a
+/// just-fetched index is fresh by construction.
+pub fn apply_registry_index(
+    ar: &mut AutoReviewConfig,
+    index: &RegistryIndex,
+    fetched_at_unix: i64,
+    wanted: &[String],
+) -> Vec<String> {
+    let source = UsdRateSource::Registry { fetched_at_unix };
+    let mut ambiguous = Vec::new();
+    for model in wanted {
+        if matches!(
+            ar.usd_rate_sources.get(model),
+            Some(UsdRateSource::Override) | Some(UsdRateSource::Fetched { .. })
+        ) {
+            continue;
+        }
+        match index.lookup(model) {
+            RegistryLookup::Hit(card) => {
+                ar.usd_rate_sources.insert(model.clone(), source);
+                ar.usd_rates.insert(model.clone(), card);
+            }
+            RegistryLookup::Ambiguous => ambiguous.push(model.clone()),
+            RegistryLookup::Miss => {}
+        }
+    }
+    ambiguous
+}
+
+/// Freshness-gated [`apply_registry_index`]: a registry
+/// cache older than [`REGISTRY_TTL_SECS`] is treated as
+/// absent (applies nothing, returns no ambiguities).
+pub fn maybe_apply_registry_cache(
+    ar: &mut AutoReviewConfig,
+    cache: &RegistryCacheFile,
+    wanted: &[String],
+) -> Vec<String> {
+    if cache.is_fresh(chrono::Utc::now().timestamp()) {
+        apply_registry_index(ar, &cache.index(), cache.fetched_at_unix, wanted)
+    } else {
+        Vec::new()
+    }
+}
+
+// ---------- fetch ----------
+
+async fn read_capped(mut response: reqwest::Response, cap: u64) -> CaduceusResult<Vec<u8>> {
+    let mut body = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|err| CaduceusError::Other(format!("registry fetch body: {err}")))?
+    {
+        if (body.len() as u64).saturating_add(chunk.len() as u64) > cap {
+            return Err(CaduceusError::Other(
+                "registry response exceeds size cap".to_string(),
+            ));
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
+}
+
+/// GET the registry catalog. Keyless by design — no
+/// credential is ever attached to this origin — redirects
+/// never followed, bounded body, no retries (a refresh is
+/// best-effort and the previous cache stands on failure).
+pub async fn fetch_registry_index(url: &str, timeout: Duration) -> CaduceusResult<RegistryIndex> {
+    let http = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(
+            crate::github::client::http_helpers::CONNECT_TIMEOUT_SECONDS,
+        ))
+        .timeout(timeout)
+        .redirect(reqwest::redirect::Policy::none())
+        .user_agent(format!("caduceus/{}", env!("CARGO_PKG_VERSION")))
+        .build()
+        .map_err(|err| CaduceusError::Other(format!("registry fetch client: {err}")))?;
+    let response = http
+        .get(url)
+        .send()
+        .await
+        .map_err(|err| CaduceusError::Other(format!("registry fetch: {err}")))?;
+    let status = response.status();
+    if !status.is_success() {
+        return Err(CaduceusError::Other(format!(
+            "registry fetch: catalog returned HTTP {status}"
+        )));
+    }
+    let body = read_capped(response, MAX_REGISTRY_BYTES).await?;
+    let entries = parse_registry_payload(&body)?;
+    Ok(RegistryIndex::from_entries(entries))
+}
+
+/// Synchronous registry fetch for the config-load startup
+/// leg (scoped thread + current-thread runtime, same
+/// discipline as the gateway startup fetch). `timeout` is
+/// the caller's remaining share of the shared startup
+/// budget.
+pub fn fetch_registry_index_sync(url: &str, timeout: Duration) -> CaduceusResult<RegistryIndex> {
+    let url = url.to_string();
+    std::thread::scope(|scope| {
+        let handle = scope.spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|err| CaduceusError::Other(format!("registry fetch runtime: {err}")))?;
+            runtime.block_on(fetch_registry_index(&url, timeout))
+        });
+        handle
+            .join()
+            .map_err(|_| CaduceusError::Other("registry fetch thread panicked".to_string()))?
+    })
+}
