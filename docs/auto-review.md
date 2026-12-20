@@ -119,6 +119,25 @@ LLM key never satisfies the worker slot. The
 GitHub credential, state database, and daemon config never
 enter the container.
 
+Give the worker key its own budget. Mint a dedicated worker
+key with its own spend/quota limits — never a copy of the host
+`CADUCEUS_LLM_API_KEY` — and set it in the daemon process
+environment (for example a systemd `EnvironmentFile`). That
+daemon-environment value is the required source for the
+same-name `sandbox.pass_env` leg (`pass_env:
+["CADUCEUS_WORKER_LLM_API_KEY"]`); presence there is the
+forwarding mechanism, not a violation. Load refuses only when
+all of these hold: `pass_env` names the worker key, the
+daemon-environment worker value is non-empty, and it equals
+the host key. The refusal reads `sandbox.pass_env
+CADUCEUS_WORKER_LLM_API_KEY equals the host
+CADUCEUS_LLM_API_KEY; configure a distinct dedicated worker
+key`. To fix it, mint a distinct dedicated worker key (its
+own budget) and put that value in the daemon environment —
+never paste the host key. Distinct values, a host key left
+unset, and configs without the worker key in `pass_env` all
+load normally.
+
 Redaction parity delta (C1, omit-and-disclose): in-process,
 tool results are scrubbed of the configured LLM key before
 they reach the model. In OCI mode the secret deliberately
