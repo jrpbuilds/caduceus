@@ -8,6 +8,23 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/).
 
 ### Added
 
+- **models.dev registry pricing fallback (#823).** Gateways whose
+  `/models` carries no pricing (LiteLLM proxy, direct
+  OpenAI-compatible providers) now resolve stage-model rates
+  from the public models.dev catalog: a keyless GET persisted
+  to `<state_dir>/registry-pricing-cache.json` (0600,
+  schema-versioned), refreshed at load/tick when older than
+  7d. Precedence per model: config `usd_rates` override >
+  fresh gateway fetch (≤24h) > registry (fetch age ≤7d;
+  older treated absent) > stale gateway cache > unresolved —
+  with `usd_ceiling` set, a stage model resolving from no
+  source still refuses load naming the model (a hand-written
+  override ahead of the registry is the explicit escape).
+  Ids resolve by exact key/`canonical_model_id`, then
+  vendor-scoped, then bare id only when every provider lists
+  one price (conflicting prices are ambiguous = unresolved,
+  never guessed); doctor's pricing-source rows show
+  `registry (<age> ago)`.
 - **OpenRouter-shaped pricing catalogs (#822).** The gateway
   pricing fetch also recognizes OpenRouter's decimal-string
   `pricing{prompt,completion,input_cache_read,...}` shape

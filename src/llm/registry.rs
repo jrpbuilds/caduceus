@@ -405,6 +405,13 @@ fn context_tiers_of(cost: &RegistryCost) -> Vec<UsdContextTier> {
             }
         }
     } else if let Some(over) = cost.context_over_200k.as_deref() {
+        // Caveat: the flat key carries no threshold; real
+        // long-context thresholds vary (observed tier sizes
+        // 256k–512k), so mapping at 200_000 applies the tier
+        // rate earlier than the provider's boundary —
+        // over-pricing conservatively, the safe direction
+        // for ceiling enforcement. Entries that publish
+        // `tiers[]` sizes take the exact path above instead.
         if let Some(tier) = tier_of(&over.legs, 200_000) {
             tiers.push(tier);
         }
