@@ -791,6 +791,37 @@ fn findings_in_severity_order_v3(review: &ReviewV3) -> Vec<&FindingV3> {
     ordered
 }
 
+/// Per-stage token figure for a spend-footer stage row
+/// (#682): the stage aggregate's reported total, else its
+/// prompt/completion parts; `—` when the stage leg is absent
+/// or reported nothing (never a fabricated zero).
+fn stage_token_cell(usage: Option<&crate::review::TokenUsage>) -> String {
+    let Some(usage) = usage else {
+        return "—".to_string();
+    };
+    if let Some(total) = usage.total_tokens {
+        return crate::review::engine::usd::group_thousands(total);
+    }
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(prompt) = usage.prompt_tokens {
+        parts.push(format!(
+            "prompt {}",
+            crate::review::engine::usd::group_thousands(prompt)
+        ));
+    }
+    if let Some(completion) = usage.completion_tokens {
+        parts.push(format!(
+            "completion {}",
+            crate::review::engine::usd::group_thousands(completion)
+        ));
+    }
+    if parts.is_empty() {
+        "—".to_string()
+    } else {
+        parts.join(", ")
+    }
+}
+
 /// Token figure for the footer (WA-1 display rule): partial
 /// iff any per-field count is below `usage_calls_total`.
 /// Migrated rows carry `0/0` counts (denominator unknown) and
@@ -869,8 +900,9 @@ fn token_summary(meta: &RunMetaV3) -> String {
 /// then the summary, a three-column findings table with one
 /// collapsible details block each (category + confidence ride
 /// in the details summary), and a Spend & tokens footer table
-/// whose Total row carries the pooled figures until the #682
-/// per-stage split lands. Same byte budget as
+/// whose Total row carries the pooled figures and whose
+/// stage rows carry the per-stage legs (#682). Same byte
+/// budget as
 /// [`render_sticky_comment`]. Provisional labelling follows the
 /// single WA-2 derivation ([`crate::review::is_provisional`]);
 /// a meta-less render stays provisional.
@@ -1007,9 +1039,9 @@ pub fn render_sticky_comment_v3(input: &RenderInputV3<'_>) -> String {
     }
 
     // Spend & tokens footer (Mockup A, #723): stage rows carry
-    // the models; per-stage token/USD legs render `—` (absent,
-    // never zero) until the #682 split threads them here, with
-    // the pooled figures in the Total row. The Judged USD column
+    // the models plus their per-stage token/USD legs (#682);
+    // absent legs render `—` (never zero), with the pooled
+    // figures in the Total row. The Judged USD column
     // appears only when judged spend or a ceiling was recorded.
     // Rendered only when `input.show_spend` (config, default
     // off — figures stay in logs/capture); the
@@ -1032,16 +1064,42 @@ pub fn render_sticky_comment_v3(input: &RenderInputV3<'_>) -> String {
                 footer.push_str("| Stage | Model | Tokens |\n");
                 footer.push_str("| --- | --- | --- |\n");
             }
-            let stage_row = |stage: &str, model: &Option<String>| {
+            let stage_row = |stage: &str,
+                             model: &Option<String>,
+                             usage: &Option<crate::review::TokenUsage>,
+                             usd_micro: Option<u64>| {
+                let tokens = stage_token_cell(usage.as_ref());
                 if show_usd {
-                    format!("| {stage} | {} | — | — |\n", model_cell(model))
+                    let usd = match usd_micro {
+                        Some(micro) => format!("${}", fmt_usd(micro)),
+                        None => "—".to_string(),
+                    };
+                    format!(
+                        "| {stage} | {} | {tokens} | {usd} |\n",
+                        model_cell(model)
+                    )
                 } else {
-                    format!("| {stage} | {} | — |\n", model_cell(model))
+                    format!("| {stage} | {} | {tokens} |\n", model_cell(model))
                 }
             };
-            footer.push_str(&stage_row("Finder", &meta.finder_model));
-            footer.push_str(&stage_row("Verifier", &meta.verifier_model));
-            footer.push_str(&stage_row("Synth", &meta.synth_model));
+            footer.push_str(&stage_row(
+                "Finder",
+                &meta.finder_model,
+                &meta.finder_usage,
+                meta.finder_usd_micro,
+            ));
+            footer.push_str(&stage_row(
+                "Verifier",
+                &meta.verifier_model,
+                &meta.verifier_usage,
+                meta.verifier_usd_micro,
+            ));
+            footer.push_str(&stage_row(
+                "Synth",
+                &meta.synth_model,
+                &meta.synth_usage,
+                meta.synth_usd_micro,
+            ));
             if show_usd {
                 footer.push_str(&format!(
                     "| **Total** | | **{}** | **${}** |\n",

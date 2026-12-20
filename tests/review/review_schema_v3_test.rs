@@ -209,6 +209,12 @@ fn native_v3() -> ReviewResultV3 {
             cached_read_tokens: 0,
             cached_read_incomplete_n: 0,
             leg_weight_stage: String::new(),
+            finder_usage: None,
+            verifier_usage: None,
+            synth_usage: None,
+            finder_usd_micro: None,
+            verifier_usd_micro: None,
+            synth_usd_micro: None,
         },
     }
 }

@@ -963,8 +963,25 @@ pub fn build_accepted_summary(
 /// reported model iff a call completed (WA-5; F5/F6 never
 /// stamp). `lane_failures` is the already-mapped wire vec
 /// from [`lane_failure_records`] (present even when empty).
+/// `stage_legs` carries the per-stage token/USD aggregates
+/// (#682) stamped onto the meta for the spend footer.
 /// `degraded_reason` must already be blob-scrubbed by the
 /// caller (see [`scrub_blob_field`]).
+/// Per-stage usage aggregates for the spend footer (#682):
+/// finder lanes pooled / verifier / synth token legs plus
+/// each stage's judged spend. Token legs are `None` when the
+/// stage was absent or no response reported usage; USD legs
+/// are `Some` only when the stage recorded judged spend.
+#[derive(Debug)]
+pub struct StageLegs {
+    pub finder_usage: Option<TokenUsage>,
+    pub verifier_usage: Option<TokenUsage>,
+    pub synth_usage: Option<TokenUsage>,
+    pub finder_usd_micro: Option<u64>,
+    pub verifier_usd_micro: Option<u64>,
+    pub synth_usd_micro: Option<u64>,
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn build_meta(
     finder_model: Option<String>,
@@ -989,6 +1006,7 @@ pub fn build_meta(
     weighted_charged_tokens: Option<u64>,
     cached_read_tokens: u64,
     cached_read_incomplete_n: u32,
+    stage_legs: StageLegs,
 ) -> RunMetaV3 {
     RunMetaV3 {
         engine_version: ENGINE_VERSION.to_string(),
@@ -1020,5 +1038,11 @@ pub fn build_meta(
         cached_read_tokens,
         cached_read_incomplete_n,
         leg_weight_stage: super::r#loop::LEG_WEIGHT_STAGE.stamp().to_string(),
+        finder_usage: stage_legs.finder_usage,
+        verifier_usage: stage_legs.verifier_usage,
+        synth_usage: stage_legs.synth_usage,
+        finder_usd_micro: stage_legs.finder_usd_micro,
+        verifier_usd_micro: stage_legs.verifier_usd_micro,
+        synth_usd_micro: stage_legs.synth_usd_micro,
     }
 }

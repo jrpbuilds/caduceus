@@ -300,6 +300,12 @@ fn multibyte_snippet_respects_byte_budget_and_validates() {
             cached_read_tokens: 0,
             cached_read_incomplete_n: 0,
             leg_weight_stage: String::new(),
+            finder_usage: None,
+            verifier_usage: None,
+            synth_usage: None,
+            finder_usd_micro: None,
+            verifier_usd_micro: None,
+            synth_usd_micro: None,
         },
     };
     caduceus::review::validate_review_result_v3(&doc).expect("assembled doc validates");
