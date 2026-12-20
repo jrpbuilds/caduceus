@@ -1,6 +1,6 @@
 //! HTTP helper functions and constants used by the GitHub API client.
 
-use reqwest::header::HeaderValue;
+use reqwest::header::{HeaderMap, HeaderValue, RETRY_AFTER};
 use url::Url;
 
 use crate::infra::error::{CaduceusError, CaduceusResult};
@@ -75,6 +75,87 @@ pub(crate) fn map_status(status: u16, message: String) -> CaduceusError {
             message: scrubbed,
         },
     }
+}
+
+/// Map an error status using the response headers, typing
+/// rate limits the API client can prove: primary exhaustion
+/// (429, or a 403 carrying `x-ratelimit-remaining: 0`) and
+/// secondary limits GitHub reports as 403 with a
+/// `Retry-After` header or a secondary/abuse-detection
+/// message. Typed [`CaduceusError::RateLimited`] values carry
+/// numbers only — the response body is matched on (after the
+/// same scrub `map_status` applies) but never stored — so the
+/// daemon's tick treats rate limits as the non-fatal,
+/// cadence-paced outcome they are instead of a `GitHubApi`
+/// 403 that burns the loop's error budget.
+pub(crate) fn map_status_with_headers(
+    status: u16,
+    message: String,
+    headers: &HeaderMap,
+) -> CaduceusError {
+    if status == 429
+        || is_secondary_rate_limit(status, &message, headers)
+        || is_primary_rate_limit_exhausted(status, headers)
+    {
+        return CaduceusError::RateLimited {
+            reset_at: rate_limit_reset_at(headers),
+            remaining: 0,
+            limit: None,
+        };
+    }
+    map_status(status, message)
+}
+
+/// Whether a 403 is a GitHub secondary rate limit: a
+/// `Retry-After` header is present, or the (scrubbed) message
+/// names the secondary/abuse-detection mechanism. Matching
+/// runs on a lowercased copy; the body never leaves through
+/// the typed error.
+fn is_secondary_rate_limit(status: u16, message: &str, headers: &HeaderMap) -> bool {
+    if status != 403 {
+        return false;
+    }
+    if headers.contains_key(RETRY_AFTER) {
+        return true;
+    }
+    let lowered = crate::infra::error::scrub(message).to_ascii_lowercase();
+    lowered.contains("secondary rate limit") || lowered.contains("abuse detection")
+}
+
+/// Whether a 403 is GitHub primary rate-limit exhaustion:
+/// `x-ratelimit-remaining: 0` (the REST shape when the
+/// primary budget runs out; no `Retry-After`, and the body
+/// names neither secondary needle). `reset_at` still
+/// resolves through [`rate_limit_reset_at`] — `Retry-After`
+/// when present, else the `x-ratelimit-reset` epoch delta,
+/// else the 60s floor.
+fn is_primary_rate_limit_exhausted(status: u16, headers: &HeaderMap) -> bool {
+    status == 403
+        && headers
+            .get("x-ratelimit-remaining")
+            .and_then(|h| h.to_str().ok())
+            .is_some_and(|v| v.trim() == "0")
+}
+
+/// Seconds until the rate limit resets: `Retry-After`
+/// delta-seconds when present, else the
+/// `x-ratelimit-reset` epoch delta, else a 60s floor
+/// matching the previous 429 handling.
+fn rate_limit_reset_at(headers: &HeaderMap) -> u64 {
+    if let Some(secs) = headers
+        .get(RETRY_AFTER)
+        .and_then(|h| h.to_str().ok())
+        .and_then(|s| s.trim().parse::<u64>().ok())
+    {
+        return secs;
+    }
+    let now_unix = chrono::Utc::now().timestamp();
+    headers
+        .get("x-ratelimit-reset")
+        .and_then(|h| h.to_str().ok())
+        .and_then(|s| s.parse::<i64>().ok())
+        .map(|reset| (reset - now_unix).max(0) as u64)
+        .unwrap_or(60)
 }
 
 pub(crate) fn same_origin(base: &Url, candidate: &Url) -> bool {

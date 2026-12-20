@@ -1366,18 +1366,52 @@ fn tick_error_exits_only_for_terminal_class() {
         caduceus::tick::tick_error_exits(&CaduceusError::Config("bad key".to_string())),
         "config errors are deterministic local: exit immediately"
     );
+    // #801: GitHubApi 401/404 are deterministic remote
+    // failures (dead credential / resource that will not
+    // appear on retry) and exit immediately; other
+    // statuses stay transient.
+    for status in [401u16, 404] {
+        assert!(
+            caduceus::tick::tick_error_exits(&CaduceusError::GitHubApi {
+                status,
+                message: "deterministic".to_string(),
+            }),
+            "GitHubApi {status} must exit the loop immediately"
+        );
+    }
+    assert!(
+        !caduceus::tick::tick_error_exits(&CaduceusError::GitHubApi {
+            status: 500,
+            message: "transient".to_string(),
+        }),
+        "GitHubApi 500 is transient: warn-and-continue"
+    );
+}
+
+/// Settable clock for the wall-clock streak-bound pins
+/// (#801): the test advances it explicitly (plus a slow
+/// background advancer so the cadence gate, which also
+/// reads `services.clock`, stays satisfied at poll=1).
+struct StepClock(std::sync::Arc<std::sync::Mutex<chrono::DateTime<chrono::Utc>>>);
+
+impl caduceus::Clock for StepClock {
+    fn now(&self) -> chrono::DateTime<chrono::Utc> {
+        *self.0.lock().expect("step clock mutex")
+    }
 }
 
 #[tokio::test]
-async fn run_with_config_long_lived_exits_after_consecutive_tick_errors() {
-    // Gen-2 warning pin: persistent transient failures must
-    // not loop forever — after MAX_CONSECUTIVE_TICK_ERRORS
-    // consecutive failed ticks the loop exits Err so the
-    // supervisor/operator sees the failure. The 403 poll
-    // fails every tick; with a 1s pace the 30-tick bound
-    // trips in roughly thirty-five seconds.
+async fn run_with_config_long_lived_exits_after_error_window() {
+    // #801: the long-lived loop's continuous-error bound is
+    // wall-clock (60min on `services.clock`), not a tick
+    // count. Phase 1: a plain transient 500 fails every
+    // tick at poll=1; after >30 consecutive errors (the old
+    // tick-count bound) the loop must STILL be alive inside
+    // the window. Phase 2: the fake clock jumps past 60min
+    // and the next error exits Err so the
+    // supervisor/operator sees the failure.
     let base = tempfile::Builder::new()
-        .prefix("caduceus-tick-loopbound-")
+        .prefix("caduceus-tick-loopwindow-")
         .tempdir_in(std::env::current_dir().unwrap())
         .expect("tempdir");
     let root = base.path();
@@ -1388,8 +1422,8 @@ async fn run_with_config_long_lived_exits_after_consecutive_tick_errors() {
     Mock::given(method("GET"))
         .and(path("/repos/owner/r/issues"))
         .respond_with(
-            ResponseTemplate::new(403)
-                .set_body_json(serde_json::json!({"message": "secondary rate limit exceeded"})),
+            ResponseTemplate::new(500)
+                .set_body_json(serde_json::json!({"message": "internal server error"})),
         )
         .mount(&server)
         .await;
@@ -1406,24 +1440,65 @@ async fn run_with_config_long_lived_exits_after_consecutive_tick_errors() {
         )
         .with_per_repo_parallelism(4),
     );
+    let clock_cell = std::sync::Arc::new(std::sync::Mutex::new(chrono::Utc::now()));
+    let clock: std::sync::Arc<dyn caduceus::Clock> =
+        std::sync::Arc::new(StepClock(clock_cell.clone()));
     let token = CancellationToken::new();
     let joined = tokio::task::LocalSet::new()
         .run_until(async move {
-            let handle = tokio::task::spawn_local(caduceus::tick::run_with_config(
+            // Slow advancer (+1 fake second per 100ms real)
+            // keeps the cadence gate satisfied at poll=1
+            // without approaching the 60min window during
+            // phase 1's real seconds.
+            let advancer_cell = clock_cell.clone();
+            tokio::task::spawn_local(async move {
+                loop {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    *advancer_cell.lock().expect("step clock mutex") +=
+                        chrono::Duration::seconds(1);
+                }
+            });
+            let handle = tokio::task::spawn_local(caduceus::tick::run_with_config_and_clock(
                 cfg.clone(),
                 pool,
                 token,
                 true,
+                clock,
             ));
-            tokio::time::timeout(Duration::from_secs(100), handle)
+            // Phase 1: wait for >30 failing polls, then
+            // assert the loop is still alive.
+            let deadline = std::time::Instant::now() + Duration::from_secs(120);
+            loop {
+                let requests = server.received_requests().await.unwrap_or_default();
+                let polls = requests
+                    .iter()
+                    .filter(|r| r.url.path() == "/repos/owner/r/issues")
+                    .count();
+                if polls > 30 {
+                    break;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "failing polls did not accumulate past the old tick-count bound"
+                );
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
+            assert!(
+                !handle.is_finished(),
+                "loop must survive >30 consecutive errors inside the wall-clock window"
+            );
+            // Phase 2: jump past the window; the next error
+            // must exit.
+            *clock_cell.lock().expect("step clock mutex") += chrono::Duration::seconds(3601);
+            tokio::time::timeout(Duration::from_secs(30), handle)
                 .await
-                .expect("loop must exit after consecutive tick errors")
+                .expect("loop must exit after the error window elapses")
                 .expect("loop task did not panic")
         })
         .await;
-    let err = joined.expect_err("consecutive failures must surface as Err");
+    let err = joined.expect_err("persistent failures must surface as Err");
     assert!(
-        err.to_string().contains("403"),
+        err.to_string().contains("500"),
         "surfaced error is the persistent poll failure: {err}"
     );
 }
@@ -1481,12 +1556,16 @@ async fn run_with_config_long_lived_exits_on_corrupt_state() {
 #[tokio::test]
 async fn run_with_config_long_lived_continues_after_tick_errors() {
     // Regression (#750 crash-loop): a tick whose GitHub poll
-    // fails with an untyped 403 (secondary rate limit ->
-    // GitHubApi -> Infrastructure) must warn-and-continue in
-    // the long-lived loop, not exit run_with_config. Before
+    // fails with an untyped 403 (no Retry-After header, no
+    // secondary-limit message -> GitHubApi ->
+    // Infrastructure) must warn-and-continue in the
+    // long-lived loop, not exit run_with_config. Before
     // the fix the loop broke Err on the first tick; the
     // handle resolved Err(GitHubApi 403) long before the
-    // cancellation below.
+    // cancellation below. (Secondary-shaped 403s now type
+    // as RateLimited in the client — see the survival pin
+    // below — so this pin uses a plain Forbidden body to
+    // keep covering the untyped path.)
     let base = tempfile::Builder::new()
         .prefix("caduceus-tick-loop403-")
         .tempdir_in(std::env::current_dir().unwrap())
@@ -1499,8 +1578,7 @@ async fn run_with_config_long_lived_continues_after_tick_errors() {
     Mock::given(method("GET"))
         .and(path("/repos/owner/r/issues"))
         .respond_with(
-            ResponseTemplate::new(403)
-                .set_body_json(serde_json::json!({"message": "secondary rate limit exceeded"})),
+            ResponseTemplate::new(403).set_body_json(serde_json::json!({"message": "Forbidden"})),
         )
         .mount(&server)
         .await;
@@ -1768,4 +1846,144 @@ async fn oci_reconcile_first_iteration_only_spares_cohort_straggler() {
     while let Some(joined) = set.join_next().await {
         let _ = joined.expect("carried task did not panic");
     }
+}
+
+#[tokio::test]
+async fn run_with_config_long_lived_survives_secondary_rate_limit_403() {
+    // #801 survival pin (discriminating): GitHub secondary
+    // rate limits arrive as 403 + Retry-After. The client
+    // types them RateLimited, which the tick classifies as
+    // a non-fatal Ok outcome, so the loop's error streak
+    // never accrues. The StepClock jump past the 60-minute
+    // window is the discriminator: an untyped GitHubApi
+    // 403 regression would accrue a streak from the first
+    // poll and exit on the next tick after the jump.
+    let base = tempfile::Builder::new()
+        .prefix("caduceus-tick-loopsecondary-")
+        .tempdir_in(std::env::current_dir().unwrap())
+        .expect("tempdir");
+    let root = base.path();
+    let mut cfg = tick_config(root, vec!["owner/r".to_string()], None, None);
+    cfg.poll_interval_seconds = 1;
+
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/repos/owner/r/issues"))
+        .respond_with(
+            ResponseTemplate::new(403)
+                .insert_header("Retry-After", "120")
+                .set_body_json(
+                    serde_json::json!({"message": "You have exceeded a secondary rate limit"}),
+                ),
+        )
+        .mount(&server)
+        .await;
+    cfg.api_base = server.uri();
+
+    let pool = Arc::new(
+        Pool::new(
+            4,
+            DrainConfig::from_seconds_and_ms(cfg.drain_timeout_seconds, cfg.backpressure_budget_ms),
+        )
+        .with_lease_store_dir(
+            cfg.state_dir.clone(),
+            Duration::from_secs(cfg.worker_lease_ttl_seconds),
+        )
+        .with_per_repo_parallelism(4),
+    );
+    let clock_cell = std::sync::Arc::new(std::sync::Mutex::new(chrono::Utc::now()));
+    let clock: std::sync::Arc<dyn caduceus::Clock> =
+        std::sync::Arc::new(StepClock(clock_cell.clone()));
+    let token = CancellationToken::new();
+    let joined = tokio::task::LocalSet::new()
+        .run_until(async move {
+            // Slow advancer (+1 fake second per 100ms real)
+            // keeps the cadence gate satisfied at poll=1.
+            let advancer_cell = clock_cell.clone();
+            tokio::task::spawn_local(async move {
+                loop {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    *advancer_cell.lock().expect("step clock mutex") +=
+                        chrono::Duration::seconds(1);
+                }
+            });
+            let handle = tokio::task::spawn_local(caduceus::tick::run_with_config_and_clock(
+                cfg.clone(),
+                pool,
+                token.clone(),
+                true,
+                clock,
+            ));
+            // Phase 1: two paced polls (the cadence gate
+            // admits the second only once the fake clock
+            // passes the 120s Retry-After gate).
+            let deadline = std::time::Instant::now() + Duration::from_secs(120);
+            loop {
+                let requests = server.received_requests().await.unwrap_or_default();
+                let polls = requests
+                    .iter()
+                    .filter(|r| r.url.path() == "/repos/owner/r/issues")
+                    .count();
+                if polls >= 2 {
+                    break;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "secondary-limited polls did not accumulate"
+                );
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
+            assert!(
+                !handle.is_finished(),
+                "typed rate-limit ticks must not exit the loop"
+            );
+            // Phase 2: jump far past the 60-minute error
+            // window. Typed RateLimited ticks return Ok, so
+            // no streak accrues and the loop survives; an
+            // untyped GitHubApi 403 regression would exit
+            // on the next tick here.
+            *clock_cell.lock().expect("step clock mutex") += chrono::Duration::seconds(7201);
+            let deadline = std::time::Instant::now() + Duration::from_secs(60);
+            loop {
+                let requests = server.received_requests().await.unwrap_or_default();
+                let polls = requests
+                    .iter()
+                    .filter(|r| r.url.path() == "/repos/owner/r/issues")
+                    .count();
+                if polls >= 3 {
+                    break;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "loop stopped polling after the window jump"
+                );
+                assert!(
+                    !handle.is_finished(),
+                    "loop must survive sustained typed rate limits across the window jump"
+                );
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
+            assert!(
+                !handle.is_finished(),
+                "loop must survive sustained typed rate limits across the window jump"
+            );
+            token.cancel();
+            let outcome = tokio::time::timeout(Duration::from_secs(10), handle)
+                .await
+                .expect("loop must return promptly after cancellation")
+                .expect("loop task did not panic");
+            let requests = server.received_requests().await.unwrap_or_default();
+            let polls = requests
+                .iter()
+                .filter(|r| r.url.path() == "/repos/owner/r/issues")
+                .count();
+            (outcome, polls)
+        })
+        .await;
+    let (outcome, polls) = joined;
+    assert!(matches!(outcome, Ok(TickOutcome::Cancelled)), "{outcome:?}");
+    assert!(
+        polls >= 3,
+        "sustained paced polls actually happened: {polls}"
+    );
 }

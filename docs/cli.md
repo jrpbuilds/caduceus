@@ -46,7 +46,7 @@ caduceus setup [--dry-run]
 
 | Command | Exit codes |
 |---|---|
-| `run` | `0` Processed / Idle / Cancelled; `1` Failed. Under `--loop`: transient tick failures retry in-process; only terminal or deterministic local tick errors, or 30 consecutive failed ticks, exit `1` |
+| `run` | `0` Processed / Idle / Cancelled; `1` Failed. Under `--loop`: transient tick failures retry in-process; only terminal or deterministic local/remote tick errors, or a continuous 60-minute streak of failed ticks, exit `1` |
 | `status` | `0` valid state; `1` corrupt state or queue; `2` no state |
 | `doctor` | `0`; `1` when the readiness verdict is `Unavailable`, or (`--config-check`) when 3.0 migration findings exist. With `--llm-probe`: `0` probe passed, `1` probe failed (see the probe exit table in the doctor section), `2` probe config fault |
 | all others | `0` on success; non-zero on error |
@@ -64,13 +64,15 @@ permits and per-repo cap), and shutdown drains in-flight work under
 `drain_timeout_seconds`. Use it under a supervisor instead of a
 fresh-process-per-tick cron loop when same-repo reviews should overlap.
 
-A tick that fails transiently (for example a GitHub secondary rate limit)
-is logged and the loop continues to the next paced iteration; only
-terminal (refuse-to-operate) or deterministic local tick errors
-(corrupt state, bad config) exit immediately, and 30 consecutive failed
-ticks also exit non-zero — so persistent failures surface instead of
-looping forever. Any non-error tick outcome resets that count.
-Cancellation (SIGINT/SIGTERM) drains in-flight work and exits `0`.
+A tick that fails transiently (for example a GitHub secondary rate limit,
+which the client types as a rate-limit outcome) is logged and the loop
+continues to the next paced iteration; only terminal
+(refuse-to-operate) or deterministic tick errors (corrupt state, bad
+config, GitHub 401/404) exit immediately, and a continuous 60-minute
+streak of failed ticks also exits non-zero — so persistent failures
+surface instead of looping forever, at any poll interval. Any
+non-error tick outcome resets the streak. Cancellation (SIGINT/SIGTERM)
+drains in-flight work and exits `0`.
 
 ## status [--json]
 

@@ -242,31 +242,35 @@ pub fn run_blocking(cfg: Config, long_lived: bool) -> CaduceusResult<TickOutcome
     outcome
 }
 
-/// Consecutive non-terminal tick errors the long-lived
-/// loop tolerates before exiting non-zero, so persistent
-/// failures surface as a process exit instead of looping
-/// forever. Sized generously — 30 paced ticks — so a long
-/// transient outage (e.g. a GitHub secondary rate limit
-/// cooling down) does not trip it; deterministic local
+/// Wall-clock window the long-lived loop tolerates a
+/// continuous streak of non-terminal tick errors before
+/// exiting non-zero, so persistent failures surface as a
+/// process exit instead of looping forever (#801). Sized
+/// generously — 60 minutes — so a long transient outage
+/// (e.g. a GitHub secondary rate limit cooling down) does
+/// not trip it at any poll interval; deterministic local
 /// failures bypass the bound via `tick_error_exits`. The
-/// budget is a tick count, not elapsed time: at very
-/// small poll intervals the tolerated window shrinks
-/// proportionally. Any non-error tick outcome resets the
-/// count.
-pub const MAX_CONSECUTIVE_TICK_ERRORS: u32 = 30;
+/// streak starts at the first error's clock reading and
+/// any non-error tick outcome resets it. (A tick-count
+/// budget was replaced here: at poll=1 a 30-tick budget
+/// expired inside a single secondary-limit cooldown.)
+pub const MAX_CONSECUTIVE_ERROR_WINDOW_SECS: u64 = 60 * 60;
 
 /// Whether a tick error escaping `tick_inner` exits the
 /// long-lived process immediately instead of
 /// warn-and-continue: Terminal class (refuse-to-operate)
 /// and deterministic local failures (`StateCorrupt`,
 /// `StoreVersionUnsupported`, `Config`,
-/// `ConfigMissingSection`) — retry cannot
-/// fix these, so surface them. Everything else
-/// (transient Infrastructure — GitHub secondary rate
-/// limits surface here as `GitHubApi` 403 — Worker,
-/// RateLimit, Cancellation, deterministic remote errors)
+/// `ConfigMissingSection`, and `GitHubApi` 401/404 —
+/// an unrecoverable credential or a resource that will
+/// not appear on retry) — retry cannot fix these, so
+/// surface them. Everything else
+/// (transient Infrastructure — Worker,
+/// RateLimit (typed secondary limits included),
+/// Cancellation, other remote errors)
 /// keeps the loop alive up to
-/// `MAX_CONSECUTIVE_TICK_ERRORS` in a row; `tick_inner`
+/// `MAX_CONSECUTIVE_ERROR_WINDOW_SECS` of continuous
+/// erroring; `tick_inner`
 /// already persisted the failure and the cadence gate
 /// paces retries.
 pub fn tick_error_exits(err: &CaduceusError) -> bool {
@@ -277,6 +281,10 @@ pub fn tick_error_exits(err: &CaduceusError) -> bool {
                 | CaduceusError::StoreVersionUnsupported { .. }
                 | CaduceusError::Config(_)
                 | CaduceusError::ConfigMissingSection { .. }
+                | CaduceusError::GitHubApi {
+                    status: 401 | 404,
+                    ..
+                }
         )
 }
 
@@ -293,7 +301,27 @@ pub async fn run_with_config(
     cancellation: CancellationToken,
     long_lived: bool,
 ) -> CaduceusResult<TickOutcome> {
-    let clock: Arc<dyn crate::daemon::orchestration::Clock> = Arc::new(SystemClock);
+    run_with_config_and_clock(cfg, pool, cancellation, long_lived, Arc::new(SystemClock)).await
+}
+
+/// [`run_with_config`] with an injectable clock. The
+/// long-lived loop reads `services.clock` for its
+/// continuous-error streak bound
+/// ([`MAX_CONSECUTIVE_ERROR_WINDOW_SECS`]), so tests can
+/// advance wall-clock time between iterations without
+/// real sleeps; production passes [`SystemClock`] via
+/// [`run_with_config`]. Pace sleeps stay real
+/// (`tokio::time::sleep`), so iteration cadence is
+/// unaffected; the cadence gate also reads
+/// `services.clock`, so gate-aware poll timing follows
+/// the injected clock.
+pub async fn run_with_config_and_clock(
+    cfg: Config,
+    pool: Arc<Pool>,
+    cancellation: CancellationToken,
+    long_lived: bool,
+    clock: Arc<dyn crate::daemon::orchestration::Clock>,
+) -> CaduceusResult<TickOutcome> {
     let client = Arc::new(Client::with_config(&cfg)?);
     let git = GitRunner::new(&cfg);
     let disk = Arc::new(crate::infra::disk::DiskPressureGuard::from_config(&cfg));
@@ -321,7 +349,7 @@ pub async fn run_with_config(
     // One-shot callers/tests use `tick`, which drains fully.
     let mut set: JoinSet<(CaduceusResult<TickOutcome>, Option<u16>)> = JoinSet::new();
     let mut first = true;
-    let mut consecutive_tick_errors: u32 = 0;
+    let mut error_streak_start: Option<chrono::DateTime<chrono::Utc>> = None;
     let result: CaduceusResult<TickOutcome> = loop {
         let outcome = tick_inner(
             cfg.clone(),
@@ -338,7 +366,7 @@ pub async fn run_with_config(
             Ok(TickOutcome::Cancelled) => break Ok(TickOutcome::Cancelled),
             Ok(_) if cancellation.is_cancelled() => break Ok(TickOutcome::Cancelled),
             Ok(_) => {
-                consecutive_tick_errors = 0;
+                error_streak_start = None;
             }
             Err(err) => {
                 if cancellation.is_cancelled() {
@@ -352,20 +380,22 @@ pub async fn run_with_config(
                 // (finish_tick_failure), the cadence gate
                 // paces retries, and conditions like GitHub
                 // secondary rate limits clear on their own —
-                // but only up to MAX_CONSECUTIVE_TICK_ERRORS
-                // in a row, so a persistent remote failure
-                // surfaces as a process exit instead of
-                // looping forever.
+                // but only inside a continuous
+                // MAX_CONSECUTIVE_ERROR_WINDOW_SECS streak,
+                // so a persistent remote failure surfaces as
+                // a process exit instead of looping forever.
                 if tick_error_exits(&err) {
                     break Err(err);
                 }
-                consecutive_tick_errors += 1;
-                if consecutive_tick_errors >= MAX_CONSECUTIVE_TICK_ERRORS {
+                let now = services.clock.now();
+                let streak_start = *error_streak_start.get_or_insert(now);
+                let streak_secs = now.signed_duration_since(streak_start).num_seconds();
+                if streak_secs >= MAX_CONSECUTIVE_ERROR_WINDOW_SECS as i64 {
                     break Err(err);
                 }
                 tracing::warn!(
                     error = %err,
-                    consecutive = consecutive_tick_errors,
+                    streak_secs,
                     "tick failed; continuing long-lived loop"
                 );
             }
