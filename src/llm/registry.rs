@@ -32,6 +32,7 @@
 //! list price (only an all-zero registry entry is free);
 //! dated suffixes are never stripped. An arbitrary gateway
 //! alias (e.g. a LiteLLM deployment name) misses by design
+//! unless listed in the explicit `REGISTRY_ALIASES` table,
 //! and surfaces as unresolved / fail-closed naming the model.
 //!
 //! Bounds: 16 MiB body cap (the payload measured 7.16 MB on
@@ -83,6 +84,16 @@ pub const REGISTRY_CACHE_VERSION: u32 = 1;
 /// list prices move slowly and the registry payload is
 /// ~7 MB.
 pub const REGISTRY_TTL_SECS: i64 = 7 * 24 * 60 * 60;
+
+/// Explicit deployment-alias table (#823 bare-id sub-rule):
+/// configured bare id → registry canonical bare id, consulted
+/// after exact/vendor steps and before the bare step. Only
+/// aliases whose equivalence is evidenced by operator naming
+/// belong here — everything else misses by design (unknown
+/// is never priced by guessing). Alias targets still resolve
+/// through distinct-price uniqueness: an ambiguous target
+/// refuses exactly like an ambiguous bare id.
+const REGISTRY_ALIASES: &[(&str, &str)] = &[("deepseek-flash-latest", "deepseek-v4-flash")];
 
 /// Bounded fetch: timeout (the 7 MB payload cannot meet the
 /// gateway leg's 15s on slow links; refresh cadence is
@@ -619,6 +630,30 @@ impl RegistryIndex {
                 .collect();
             if !scoped.is_empty() {
                 return resolve_distinct(scoped);
+            }
+        }
+        // 3b. Explicit deployment alias: a configured bare id
+        //     listed in REGISTRY_ALIASES rewrites to its
+        //     canonical registry id, resolved with the same
+        //     distinct-price uniqueness as the bare step. An
+        //     alias whose target is absent falls through.
+        let bare_for_alias = bare_segment(&normalized);
+        for (alias, canonical) in REGISTRY_ALIASES {
+            if bare_for_alias == *alias {
+                let targets: Vec<&UsdRates> = self
+                    .entries
+                    .iter()
+                    .filter(|e| {
+                        bare_segment(&normalize_id(&e.key)) == *canonical
+                            || e.canonical_model_id
+                                .as_deref()
+                                .is_some_and(|c| bare_segment(&normalize_id(c)) == *canonical)
+                    })
+                    .map(|e| &e.card)
+                    .collect();
+                if !targets.is_empty() {
+                    return resolve_distinct(targets);
+                }
             }
         }
         // 4. Bare id: single distinct price across every
