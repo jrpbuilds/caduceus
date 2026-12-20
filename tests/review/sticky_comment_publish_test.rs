@@ -684,6 +684,7 @@ async fn pr_merged_publishes_when_cancel_disabled() {
         limits: caduceus::config::ExpertLimits::default(),
         usd_ceiling_micro: None,
         usd_rates: Default::default(),
+        usd_rate_sources: Default::default(),
     });
     let r = review();
     let outcome = publish(

@@ -18,6 +18,23 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/).
   Arm C sets it) — exhaustive `LoopBudgets` literals must add
   the field or spread `..Default`/`..bucketed()` (crate is
   `publish = false`; in-tree callers updated).
+- **Automatic USD rates sourcing from the gateway catalog.**
+  With a USD ceiling set, the daemon fetches per-model
+  standard-rate cards from the gateway's models catalog (same
+  key, integer nano-USD legs) at loop start and lazily when the
+  cache ages past 24h, persisting them to
+  `<state_dir>/pricing-cache.json` (0600); a stage model that
+  resolves from no source triggers one startup fetch at load,
+  and tick refreshes apply to the running daemon's in-memory
+  rates. Load-time resolution
+  per model: config `usd_rates` override > fresh fetch > stale
+  cache (still binds) > unresolved. A `null` leg is unknown
+  (skipped, never free); explicit gateway `0` is priced-free.
+  Ceiling set + unresolvable still refuses at load naming the
+  model; ceiling unset loads with a loud warning, and
+  `caduceus doctor` gains per-model USD pricing-source rows
+  (override / fetched / stale / unresolved). Hand-written
+  rates keep winning untouched.
 - **Doctor warning when verifier resolves to the finder model
   (#779).** `doctor --config-check` now warns (in-process engine
   only) when the resolved verifier model equals the resolved

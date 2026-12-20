@@ -322,6 +322,7 @@ async fn merged_pr_publishes_when_cancel_disabled() {
             limits: caduceus::infra::config::ExpertLimits::default(),
             usd_ceiling_micro: None,
             usd_rates: Default::default(),
+            usd_rate_sources: Default::default(),
         });
         cfg
     };
@@ -1534,6 +1535,7 @@ fn new_comment_cfg(mut cfg: Config) -> Config {
         limits: caduceus::infra::config::ExpertLimits::default(),
         usd_ceiling_micro: None,
         usd_rates: Default::default(),
+        usd_rate_sources: Default::default(),
     });
     cfg
 }
@@ -1861,6 +1863,7 @@ fn provenance_cfg(mut cfg: Config, engine: caduceus::config::ReviewEngine) -> Co
         limits: caduceus::infra::config::ExpertLimits::default(),
         usd_ceiling_micro: None,
         usd_rates: Default::default(),
+        usd_rate_sources: Default::default(),
     });
     cfg
 }

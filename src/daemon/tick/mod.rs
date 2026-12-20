@@ -523,7 +523,7 @@ pub async fn tick(
 /// startup recovery is strictly once per process.
 #[allow(clippy::too_many_arguments)]
 pub async fn tick_inner(
-    cfg: Config,
+    mut cfg: Config,
     services: Services,
     pool: Arc<Pool>,
     cancellation: CancellationToken,
@@ -532,6 +532,16 @@ pub async fn tick_inner(
     first_iteration: bool,
 ) -> CaduceusResult<TickOutcome> {
     let state_dir = cfg.state_dir.clone();
+
+    // Gateway USD pricing refresh (automatic rates sourcing):
+    // at loop start (the first iteration reaches here) and
+    // lazily refetched on the first tick that finds the cache
+    // older than 24h, then applied to this tick's in-memory
+    // cfg (the loop reuses one startup-loaded Config, so the
+    // apply leg is what makes a refetch bind without a
+    // restart). Best-effort and internally gated — a no-op
+    // unless a USD ceiling is set; never fails the tick.
+    crate::llm::pricing::maybe_refresh_pricing_cache(&mut cfg).await;
 
     // 0. Initialize daemon-owned repository storage.
     //     This runs before any lock acquisition so the directories

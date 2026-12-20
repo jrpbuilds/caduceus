@@ -96,6 +96,7 @@ fn ar_config() -> AutoReviewConfig {
         limits: caduceus::infra::config::ExpertLimits::default(),
         usd_ceiling_micro: None,
         usd_rates: Default::default(),
+        usd_rate_sources: Default::default(),
     }
 }
 

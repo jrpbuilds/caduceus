@@ -697,8 +697,11 @@ fn usd_ceiling_without_rates_is_load_error() {
 
 #[test]
 fn usd_ceiling_empty_rates_map_is_load_error() {
-    // An explicit `usd_rates: {}` is absent for load-contract
-    // purposes: required-rates error, never a fail-open ceiling.
+    // An explicit `usd_rates: {}` resolves nothing by itself:
+    // with no gateway pricing cache either (temp state dir),
+    // the ceiling still refuses at load — now solely via the
+    // stage-coverage check naming the model (automatic rates
+    // sourcing replaced the map-required error).
     let err = load_usd(
         "  usd_ceiling: 1.50\n  usd_rates: {}\n",
         Some("deepseek-flash-latest"),
@@ -707,8 +710,8 @@ fn usd_ceiling_empty_rates_map_is_load_error() {
     .expect_err("ceiling with an explicit empty rates map must fail at load");
     let msg = format!("{err}");
     assert!(
-        msg.contains("usd_rates is required while usd_ceiling is set"),
-        "got: {msg}"
+        !msg.contains("usd_rates is required while usd_ceiling is set"),
+        "map-required error retired by automatic sourcing, got: {msg}"
     );
     assert!(
         msg.contains("no entry for llm.model (finder) 'deepseek-flash-latest'"),

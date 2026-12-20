@@ -76,6 +76,7 @@ fn ar_config(allow_fork_prs: &[&str]) -> AutoReviewConfig {
         limits: caduceus::config::ExpertLimits::default(),
         usd_ceiling_micro: None,
         usd_rates: Default::default(),
+        usd_rate_sources: Default::default(),
     }
 }
 
@@ -101,6 +102,7 @@ fn discovery_config(root: &Path, api_base: &str) -> Config {
         limits: caduceus::config::ExpertLimits::default(),
         usd_ceiling_micro: None,
         usd_rates: Default::default(),
+        usd_rate_sources: Default::default(),
     });
     cfg
 }

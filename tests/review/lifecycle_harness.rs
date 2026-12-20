@@ -306,6 +306,7 @@ impl LifecycleHarness {
             limits: caduceus::infra::config::ExpertLimits::default(),
             usd_ceiling_micro: None,
             usd_rates: Default::default(),
+            usd_rate_sources: Default::default(),
         });
         cfg.state_backend = backend.state_backend().to_string();
         cfg.repo_storage_root = root.join("repos");

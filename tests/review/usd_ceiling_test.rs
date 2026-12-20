@@ -783,6 +783,7 @@ fn set_usd(h: &mut Harness, ceiling_micro: Option<u64>, rates: BTreeMap<String, 
         limits: caduceus::infra::config::ExpertLimits::default(),
         usd_ceiling_micro: ceiling_micro,
         usd_rates: rates,
+        usd_rate_sources: Default::default(),
     });
 }
 
