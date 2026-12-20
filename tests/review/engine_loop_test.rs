@@ -885,6 +885,55 @@ async fn token_scaffold_nudge_completes_cleanly_and_keeps_tools_open() {
 }
 
 #[tokio::test]
+async fn tool_round_requests_carry_no_response_format() {
+    // I2 (#829): tool rounds never set response_format — the
+    // recorded probe decision drops the param at providers
+    // (probe dropped-params), so the loop shapes tool rounds
+    // with tool_choice only. Pinned on the wire requests,
+    // with tools present as the positive control that these
+    // are genuine tool rounds.
+    let root = tempdir("loop-request-shape");
+    let h = harness(&root).await;
+    let prep = prep_for(&h).await;
+    let client = FakeClient::laned(
+        vec![
+            tool_response("c1", "read_file", r#"{"path":"src/main.rs"}"#),
+            json_response(FINDING_JSON),
+        ],
+        vec![],
+        vec![],
+        vec![verifier_confirmed()],
+    );
+    let (result, _capture) = run_engine(
+        &client,
+        &prep,
+        &h.tools,
+        &inputs(&h.cfg, LoopBudgets::default()),
+    )
+    .await
+    .expect("engine run");
+    let review = result.review.expect("review");
+    assert_eq!(review.findings.len(), 1, "findings: {:?}", review.findings);
+
+    let lane_requests = correctness_lane_requests(&client);
+    assert!(
+        !lane_requests.is_empty(),
+        "tool rounds must be captured for the shape pin"
+    );
+    for request in &lane_requests {
+        assert!(
+            !request.tools.is_empty(),
+            "captured requests are tool rounds (tools present)"
+        );
+        assert!(
+            request.response_format.is_none(),
+            "tool rounds carry no response_format (probe decision): {:?}",
+            request.response_format
+        );
+    }
+}
+
+#[tokio::test]
 async fn token_bound_evidence_growing_lane_survives_to_token_ceiling() {
     // CAD-66 A6/C1: a long lane that keeps growing evidence
     // (distinct searches with hits) is bounded by tokens, not
