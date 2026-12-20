@@ -225,6 +225,28 @@ fn https_base_url_names_egress_under_in_process_only() {
 }
 
 #[test]
+fn keyless_http_base_url_names_egress_under_in_process() {
+    // Gen-1 W1: the cleartext-http advisory is gated on an
+    // API key, so a keyless http gateway under the flipped
+    // in-process default must still be named by the egress
+    // advisory (run_config_check_raw removes the API key env).
+    let out = run_config_check_raw(
+        "watched_repos: []\nauto_review:\n  enabled: true\n",
+        Some("gpt-x"),
+        Some("gpt-y"),
+        Some("http://192.168.1.10:8000"),
+    );
+    let warnings = warnings(&out);
+    assert!(
+        warnings.iter().any(|w| {
+            w.contains("in-process reviews send content to this gateway directly")
+                && w.contains("http://192.168.1.10:8000")
+        }),
+        "keyless http egress named under the flipped default: {warnings:?}"
+    );
+}
+
+#[test]
 fn whitespace_padded_equal_verifier_model_warns() {
     // The loader trims both values (`LlmConfig::from_raw_env` clean);
     // the advisory compares the same trimmed values.

@@ -1764,10 +1764,14 @@ impl Config {
         let is_oci_mode = matches!(executor_mode, crate::executor::ExecutorKind::Oci);
         // The in-process engine never executes the sandbox
         // worker, so an `in_process` engine needs no sandbox
-        // section under either executor mode (spec M2); the
-        // default `oci` engine keeps the requirement.
-        let engine_in_process =
-            raw.auto_review.as_ref().and_then(|ar| ar.engine.as_deref()) == Some("in_process");
+        // section under either executor mode (spec M2); only an
+        // explicit `oci` engine keeps the requirement. An
+        // absent engine key resolves in-process (the §2.5
+        // flipped default), matching the resolver below.
+        let engine_in_process = matches!(
+            raw.auto_review.as_ref().and_then(|ar| ar.engine.as_deref()),
+            None | Some("in_process")
+        );
         let sandbox = match raw.sandbox {
             None => {
                 if is_oci_mode && !engine_in_process {

@@ -110,11 +110,14 @@ fn matrix_trusted_host_error_survives_present_valid_sandbox() {
 
 #[test]
 fn matrix_enabled_oci_missing_sandbox_errors_from_existing_check() {
+    // Explicit engine: oci (the absent-key default flipped to
+    // in_process in §2.5, which needs no sandbox — see the
+    // next cell): the sandbox requirement binds only here.
     let err = load(
         "worker_command: [\"python3\", \"/tmp/bridge.py\"]\n\
          state_dir: \"__TMP__/state\"\n\
          executor_mode: oci\n\
-         auto_review:\n  enabled: true\n",
+         auto_review:\n  enabled: true\n  engine: oci\n",
     )
     .expect_err("oci without sandbox must fail (existing rule)");
     let msg = format!("{err}");
@@ -122,6 +125,25 @@ fn matrix_enabled_oci_missing_sandbox_errors_from_existing_check() {
         msg.contains("executor_mode 'oci' requires a `sandbox:` section"),
         "got: {msg}"
     );
+}
+
+#[test]
+fn matrix_absent_engine_key_loads_sandbox_free_under_oci_executor() {
+    // §2.5 flip consistency: an absent engine key resolves
+    // in_process, so even under executor_mode: oci no sandbox
+    // section is required (the requirement is engine-scoped,
+    // matching the resolver and the TrustedHost check).
+    use caduceus::infra::config::ReviewEngine;
+    let cfg = load(
+        "worker_command: [\"python3\", \"/tmp/bridge.py\"]\n\
+         state_dir: \"__TMP__/state\"\n\
+         executor_mode: oci\n\
+         auto_review:\n  enabled: true\n",
+    )
+    .expect("absent engine key = in_process default, no sandbox needed");
+    let ar = cfg.auto_review().expect("block resolved");
+    assert!(ar.enabled);
+    assert_eq!(ar.engine, ReviewEngine::InProcess);
 }
 
 #[test]

@@ -626,11 +626,13 @@ fn cleartext_http_advisory() -> Option<String> {
 }
 
 /// Egress naming for `doctor --config-check` (§2.5 flip):
-/// fires when `CADUCEUS_LLM_BASE_URL` is set and parses with a
-/// non-http scheme (http origins are named by
-/// [`cleartext_http_advisory`]) so the in-process gateway
-/// destination is always explicit. Origin only
-/// (scheme+host+port); no key material is ever read.
+/// fires when `CADUCEUS_LLM_BASE_URL` is set and parses, so
+/// the in-process gateway destination is always explicit.
+/// Http origins are named by [`cleartext_http_advisory`]
+/// only when an API key is configured, so the http skip
+/// mirrors that gate: a keyless http gateway is named here
+/// instead of nowhere. Origin only (scheme+host+port); no
+/// key material is ever read.
 fn base_url_egress_advisory() -> Option<String> {
     let raw = std::env::var("CADUCEUS_LLM_BASE_URL").ok()?;
     if raw.trim().is_empty() {
@@ -638,7 +640,12 @@ fn base_url_egress_advisory() -> Option<String> {
     }
     let url = url::Url::parse(raw.trim()).ok()?;
     if url.scheme() == "http" {
-        return None;
+        let key_present = std::env::var("CADUCEUS_LLM_API_KEY")
+            .map(|value| !value.trim().is_empty())
+            .unwrap_or(false);
+        if key_present {
+            return None;
+        }
     }
     let shown = caduceus::llm::capabilities::display_origin(url.as_str());
     Some(format!(
