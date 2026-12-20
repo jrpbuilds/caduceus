@@ -921,6 +921,212 @@ async fn binary_worker_run_stamps_usd_meta_from_wire_posture() {
 }
 
 #[test]
+async fn worker_run_stamps_usd_from_fetched_posture_wire() {
+    // #824 AC2: cache → merged map → wire → worker meta. The
+    // fetched leg proves a card that exists ONLY in the
+    // gateway pricing cache prices the worker's judged USD;
+    // the override leg proves a hand-written card beats the
+    // same cache card end-to-end. Zero spend: wiremock
+    // gateway (empty catalog + canned empty-findings replies
+    // with fixed usage) + spawned binary worker-run.
+    use caduceus::infra::config::{
+        review_usd_ceiling_micro, review_usd_rates, Config as HostConfig, RawEnv, UsdRateSource,
+        UsdRates,
+    };
+    use caduceus::llm::pricing::{store_pricing_cache, CachedPricing};
+    use caduceus::review::TokenUsage;
+    use std::collections::BTreeMap;
+
+    async fn run_once(
+        root: &Path,
+        bare: &Path,
+        envelope: &WorkerInputEnvelope,
+        server: &MockServer,
+        tag: &str,
+    ) -> WorkerOutputEnvelope {
+        let result_path = root.join(format!("result-{tag}.json"));
+        let mut envs = base_env(root, bare, envelope, &result_path);
+        set_env(&mut envs, ENV_BASE_URL, &format!("{}/v1", server.uri()));
+        let output = spawn_worker_run(envs).await;
+        assert!(
+            output.status.success(),
+            "{tag}: exit={:?}\nstderr={}",
+            output.status.code(),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let text = std::fs::read_to_string(&result_path).expect("result envelope written");
+        serde_json::from_str(&text).expect("typed output")
+    }
+
+    async fn post_count(server: &MockServer) -> usize {
+        server
+            .received_requests()
+            .await
+            .expect("requests")
+            .iter()
+            .filter(|r| r.method.as_str() == "POST")
+            .count()
+    }
+
+    fn per_call_micro(card: &UsdRates) -> u64 {
+        // The wiremock's canned usage shape (mount_empty_findings:
+        // prompt 11 / completion 7 / total 18, no leg split),
+        // priced by the production judge at this card.
+        let usage = TokenUsage {
+            prompt_tokens: Some(11),
+            completion_tokens: Some(7),
+            total_tokens: Some(18),
+            ..Default::default()
+        };
+        caduceus::review::engine::usd::judge_response(Some(&usage), Some(card)).0
+    }
+
+    fn load824_host_cfg(
+        label: &str,
+        auto_review_yaml: &str,
+        seed: &CachedPricing,
+        base_url: &str,
+    ) -> HostConfig {
+        let dir = tempdir(label);
+        let state_dir = dir.join("state");
+        std::fs::create_dir_all(&state_dir).expect("state dir");
+        store_pricing_cache(&state_dir, seed).expect("seed cache");
+        let path = dir.join("config.yaml");
+        let body = format!(
+            "worker_command: [\"python3\", \"/tmp/bridge.py\"]\n\
+             state_dir: \"{}\"\n\
+             reduced_containment_acknowledged: true\n\
+             auto_review:\n{}",
+            state_dir.display(),
+            auto_review_yaml
+        );
+        std::fs::write(&path, body).expect("write config");
+        let env = RawEnv {
+            caduceus_llm_base_url: Some(base_url.to_string()),
+            caduceus_llm_model: Some("fixture-model".to_string()),
+            ..Default::default()
+        };
+        HostConfig::load_from_captured(&path, &env).expect("load 824 host config")
+    }
+
+    async fn gateway824() -> MockServer {
+        let server = MockServer::start().await;
+        mount_empty_findings(&server).await;
+        // Empty catalog mount: any load-time startup fetch can
+        // only ever hit this wiremock (zero spend, absolute).
+        Mock::given(method("GET"))
+            .and(path("/v1/models"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"data": []})))
+            .mount(&server)
+            .await;
+        server
+    }
+
+    let root = tempdir("worker-run-usd824");
+    let (bare, base, head) = init_v2_remote(&root);
+    let fetched_card = UsdRates {
+        input_nano: 1_000_000_000,
+        cache_read_nano: 100_000_000,
+        cache_write_nano: None,
+        output_nano: 2_000_000_000,
+        reasoning_nano: None,
+        long_context: None,
+    };
+    let override_card = UsdRates {
+        input_nano: 2_000_000_000,
+        cache_read_nano: 200_000_000,
+        cache_write_nano: None,
+        output_nano: 4_000_000_000,
+        reasoning_nano: None,
+        long_context: None,
+    };
+    let cache = CachedPricing {
+        fetched_at_unix: chrono::Utc::now().timestamp(),
+        models: BTreeMap::from([("fixture-model".to_string(), fetched_card.clone())]),
+    };
+
+    // Leg A: fetched-only — the card exists solely in the cache.
+    let server_a = gateway824().await;
+    let cfg_a = load824_host_cfg(
+        "usd824-worker-fetched",
+        "  usd_ceiling: 1.50\n",
+        &cache,
+        &server_a.uri(),
+    );
+    let ar = cfg_a.auto_review().expect("auto_review block");
+    assert!(
+        matches!(
+            ar.usd_rate_sources.get("fixture-model"),
+            Some(UsdRateSource::Fetched { .. })
+        ),
+        "fixture-model must resolve from the fetched cache"
+    );
+    let mut envelope_a = real_envelope(&base, &head);
+    envelope_a.verifier_model = envelope_a.model.clone();
+    envelope_a.budgets.usd_rates = review_usd_rates(&cfg_a).expect("rates").clone();
+    envelope_a.budgets.usd_ceiling_micro = review_usd_ceiling_micro(&cfg_a);
+    assert_eq!(
+        envelope_a.budgets.usd_rates.get("fixture-model"),
+        Some(&fetched_card),
+        "wire precondition: cache card reaches the wire verbatim"
+    );
+    let out_a = run_once(&root, &bare, &envelope_a, &server_a, "fetched824").await;
+    let calls_a = post_count(&server_a).await as u64;
+    assert!(calls_a > 0, "worker must have called the gateway");
+    let per_call_a = per_call_micro(&fetched_card);
+    assert_eq!(
+        out_a.result.meta.finder_usd_micro,
+        Some(calls_a * per_call_a),
+        "worker judged finder USD from the wire-carried fetched card"
+    );
+    assert_eq!(
+        out_a.result.meta.usd_pooled_micro,
+        calls_a * per_call_a,
+        "empty findings: finder calls are the only judged calls"
+    );
+    assert_eq!(out_a.result.meta.usd_ceiling_micro, 1_500_000);
+
+    // Leg B: hand-written override beats the same cache card.
+    let server_b = gateway824().await;
+    let cfg_b = load824_host_cfg(
+        "usd824-worker-override",
+        "  usd_ceiling: 1.50\n  usd_rates:\n    \
+         fixture-model: { input: \"2.00\", cache_read: \"0.20\", output: \"4.00\" }\n",
+        &cache,
+        &server_b.uri(),
+    );
+    let ar = cfg_b.auto_review().expect("auto_review block");
+    assert_eq!(
+        ar.usd_rate_sources.get("fixture-model"),
+        Some(&UsdRateSource::Override)
+    );
+    let mut envelope_b = real_envelope(&base, &head);
+    envelope_b.verifier_model = envelope_b.model.clone();
+    envelope_b.budgets.usd_rates = review_usd_rates(&cfg_b).expect("rates").clone();
+    envelope_b.budgets.usd_ceiling_micro = review_usd_ceiling_micro(&cfg_b);
+    assert_eq!(
+        envelope_b.budgets.usd_rates.get("fixture-model"),
+        Some(&override_card),
+        "override card, not the cache card, reaches the wire"
+    );
+    let out_b = run_once(&root, &bare, &envelope_b, &server_b, "override824").await;
+    let calls_b = post_count(&server_b).await as u64;
+    assert!(calls_b > 0, "worker must have called the gateway");
+    let per_call_b = per_call_micro(&override_card);
+    assert_ne!(per_call_b, per_call_a, "distinct cards price distinctly");
+    assert_eq!(
+        out_b.result.meta.finder_usd_micro,
+        Some(calls_b * per_call_b),
+        "worker judged finder USD from the wire-carried override card"
+    );
+    assert_ne!(
+        out_b.result.meta.finder_usd_micro,
+        Some(calls_b * per_call_a),
+        "override leg must not be priced at the fetched card"
+    );
+}
+
+#[test]
 fn apply_usd_posture_preserves_token_ceiling_fallback() {
     // The transplant must not disturb the non-USD accessors: a
     // config with no auto_review block reads the DEFAULT token
