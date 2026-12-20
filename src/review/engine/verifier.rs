@@ -15,7 +15,9 @@ use std::time::Instant;
 
 use tokio_util::sync::CancellationToken;
 
-use super::finder::{heading_safe_path, untrusted_block, MAX_REPAIR_NOTE_BYTES};
+use super::finder::{
+    complete_with_deadline, heading_safe_path, untrusted_block, MAX_REPAIR_NOTE_BYTES,
+};
 use super::prep::PrepBundle;
 use super::r#loop::weighted_countable_tokens;
 use super::synth::{scrub_blob_field_capped, truncate_bytes};
@@ -58,7 +60,8 @@ pub struct VerifierInputs<'a> {
     pub secret: Option<String>,
     pub cancel: Option<CancellationToken>,
     /// Wall-clock deadline; checked before assembly and
-    /// before every send.
+    /// before every send, and raced against in-flight
+    /// sends (`complete_with_deadline`, #835).
     pub deadline: Option<Instant>,
     /// Verifier-stage token ceiling (L4, J1(b) per-stage
     /// counters): the stage's own countable accumulation
@@ -373,9 +376,12 @@ pub(super) fn is_transient(error: &CaduceusError) -> bool {
 /// `sends`; decode-attempt accounting is untouched — the resend
 /// is transport recovery, not a new decode try. Non-transient
 /// errors (terminal, refusal-typed, cancelled) return as-is.
-/// The resend honours the caller's deadline like every send:
-/// once it has passed, the transient error stands and no
-/// second launch fires.
+/// Both sends race the wall-clock deadline via the finder's
+/// `complete_with_deadline` (S4 helper): a send still in
+/// flight at the deadline drops rather than running to
+/// completion past it. The resend honours the caller's
+/// deadline like every send: once it has passed, the
+/// transient error stands and no second launch fires.
 async fn send_with_transient_resend<C: ChatClient>(
     client: &C,
     request: ChatRequest,
@@ -384,13 +390,13 @@ async fn send_with_transient_resend<C: ChatClient>(
     sends: &mut u32,
 ) -> CaduceusResult<ChatResponse> {
     *sends += 1;
-    match client.complete(request.clone(), cancel.clone()).await {
+    match complete_with_deadline(client, request.clone(), cancel.clone(), deadline).await {
         Err(error) if is_transient(&error) => {
             if matches!(deadline, Some(d) if Instant::now() >= d) {
                 return Err(error);
             }
             *sends += 1;
-            client.complete(request, cancel).await
+            complete_with_deadline(client, request, cancel, deadline).await
         }
         other => other,
     }
@@ -431,6 +437,22 @@ pub async fn verify_cluster<C: ChatClient>(
     .await
     {
         Ok(response) => response,
+        Err(error) if deadline_expired(inputs) => {
+            // The send raced the wall-clock deadline (or the
+            // deadline passed while it was in flight): same
+            // BudgetExhausted classification as the pre-send
+            // checks above, with the launched send counted —
+            // finder-loop parity (any send error landing past
+            // the deadline reclassifies as deadline).
+            return Ok(error_row(
+                GateErrorClass::BudgetExhausted,
+                0,
+                sends,
+                usage,
+                None,
+                span_read,
+            ));
+        }
         Err(error) if is_transient(&error) => {
             return Ok(error_row(
                 GateErrorClass::TransportTransient,
@@ -513,6 +535,20 @@ pub async fn verify_cluster<C: ChatClient>(
             .await
             {
                 Ok(response) => response,
+                Err(error) if deadline_expired(inputs) => {
+                    // Repair send raced the wall-clock deadline:
+                    // BudgetExhausted, mirroring the first-send
+                    // conversion and the attempts=1 accounting
+                    // of the transient row below.
+                    return Ok(error_row(
+                        GateErrorClass::BudgetExhausted,
+                        1,
+                        sends,
+                        usage,
+                        model_reported,
+                        span_read,
+                    ));
+                }
                 Err(error) if is_transient(&error) => {
                     return Ok(error_row(
                         GateErrorClass::TransportTransient,

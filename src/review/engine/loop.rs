@@ -8,9 +8,9 @@
 //! its middle; the token ceiling remains the hard bound on
 //! total prompt size. Cancellation is checked between rounds
 //! and calls.
-//! Enforcement is cooperative: finder sends race the
-//! wall-clock deadline (in-flight futures drop at the
-//! deadline, #829 I1), but an in-flight request is not
+//! Enforcement is cooperative: finder, verifier, and
+//! synth sends race the wall-clock deadline (in-flight
+//! futures drop at the deadline, #829 I1), but an in-flight request is not
 //! selected against the cancel token, so one request can
 //! still overshoot a cancel by up to the per-request
 //! timeout (300 s, D5). Outcomes stay correct (a merge cancel
