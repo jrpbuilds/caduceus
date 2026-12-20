@@ -1145,8 +1145,6 @@ fn gt1_b2_stage_b_unpaired_labels_route_uncertain() {
 /// N=25 bar M=20pt — stated plainly in every readout. N=0 has
 /// no corpus to protect: the margin is unbounded, so the
 /// standard path can never adopt on no data.
-/// SplitMix64: tiny deterministic PRNG so bootstrap readouts
-/// are reproducible from their seed (no rand dependency).
 /// One PR cluster of paired per-unit outcomes
 /// `(baseline_hit, candidate_hit)`. The cluster (PR) is the
 /// resampling unit: cases from one PR are not independent.

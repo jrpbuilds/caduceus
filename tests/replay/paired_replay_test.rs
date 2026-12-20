@@ -459,9 +459,18 @@ fn select_pairs(
                 candidates.push(row.clone());
                 for other in &rows {
                     if other.run_id != row.run_id {
+                        // Post-claim rows finished after their own
+                        // claim's completion — not superseded by
+                        // the chosen (earlier) capture; label them
+                        // distinctly so audit readouts stay honest.
+                        let reason = if other.finished_at > other.history_row.completed_at {
+                            "capture-after-claim"
+                        } else {
+                            "superseded-by-later-capture"
+                        };
                         excluded.push(Exclusion {
                             run_id: other.run_id.clone(),
-                            reason: "superseded-by-later-capture".to_string(),
+                            reason: reason.to_string(),
                         });
                     }
                 }
@@ -734,7 +743,10 @@ fn parse_capture_typed(v: &Value) -> Option<CaptureRecord> {
     if !(8..=u64::from(CAPTURE_SCHEMA_VERSION)).contains(&version) {
         return None;
     }
-    serde_json::from_value(v.clone()).ok()
+    Some(
+        serde_json::from_value(v.clone())
+            .unwrap_or_else(|e| panic!("typed capture parse failed (schema v{version}): {e}")),
+    )
 }
 
 fn findings_match(a: &FindingId, b: &FindingId) -> bool {
@@ -1074,7 +1086,7 @@ fn aggregates(pairs: &[PairMetrics], seed: u64) -> Aggregates {
 
 // SplitMix64 + cluster bootstrap: copy-small mirror of the B4
 // machinery in eval_harness_test.rs (f64 deltas here vs bool
-// hit-pairs there); dedupe when productionized.
+// hit-pairs there); PRNG shared via `stats` (#740 box 2).
 fn paired_delta_bootstrap(
     clusters: &[(String, Vec<f64>)],
     iterations: usize,
@@ -1449,6 +1461,7 @@ fn selector_filters_dedupe_and_mirror() {
         cap_with("r-nohist", "c-unknown", 3_100_000, "2026-12-19T08:00:00Z"),
         cap_with("r-mirror", "c-mirror", 3_100_000, "2026-12-19T08:00:00Z"),
         cap_with("r-early", "c-early", 3_100_000, "2026-12-19T08:30:00Z"),
+        cap_with("r-after", "c-early", 3_100_000, "2026-12-19T09:30:00Z"),
         cap_with("r-late", "c-late", 3_100_000, "2026-12-19T08:45:00Z"),
         cap_with("r-good", "c-good", 2_200_000, "2026-12-19T08:00:00Z"),
     ];
@@ -1465,6 +1478,20 @@ fn selector_filters_dedupe_and_mirror() {
     assert!(reasons.contains(&"no-review-run-id"), "{reasons:?}");
     assert!(reasons.contains(&"no-history"), "{reasons:?}");
     assert!(reasons.contains(&"mirror-unavailable"), "{reasons:?}");
+    // Dedupe exclusions: the earlier same-head capture is
+    // superseded by the chosen later one; the post-claim
+    // capture (finished after the 09:00 completion) is
+    // labelled distinctly, never as superseded.
+    let excluded_run = |reason: &str| -> Vec<&str> {
+        report
+            .excluded
+            .iter()
+            .filter(|e| e.reason == reason)
+            .map(|e| e.run_id.as_str())
+            .collect()
+    };
+    assert_eq!(excluded_run("superseded-by-later-capture"), vec!["r-early"]);
+    assert_eq!(excluded_run("capture-after-claim"), vec!["r-after"]);
     // Dedupe kept the latest capture at/under completion (08:45
     // is <= 09:00 completed_at) for head-dupe; good selected.
     let runs: Vec<&str> = report
