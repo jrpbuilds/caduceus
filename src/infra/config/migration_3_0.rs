@@ -108,8 +108,7 @@ pub const RENAMED_IN_3_0: &[(&str, &str, &str)] = &[
 ];
 
 /// Special message for `executor_mode: trusted_host`.
-const EXECUTOR_MODE_TRUSTED_HOST_MESSAGE: &str =
-    "removed — trusted_host executor is gone; 3.0 review is OCI-only (configure sandbox:)";
+const EXECUTOR_MODE_TRUSTED_HOST_MESSAGE: &str = "removed in 3.0 — trusted_host is removed in the 3.0 target state; it is still the default today and sandbox: has no effect under it today (configure sandbox: with executor_mode: oci)";
 
 /// Scan an already-unwrapped `caduceus:` section (or standalone
 /// root) for 3.0 removals/renames. Findings are sorted by key.

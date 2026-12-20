@@ -119,6 +119,25 @@ LLM key never satisfies the worker slot. The
 GitHub credential, state database, and daemon config never
 enter the container.
 
+Give the worker key its own budget. Mint a dedicated worker
+key with its own spend/quota limits — never a copy of the host
+`CADUCEUS_LLM_API_KEY` — and set it in the daemon process
+environment (for example a systemd `EnvironmentFile`). That
+daemon-environment value is the required source for the
+same-name `sandbox.pass_env` leg (`pass_env:
+["CADUCEUS_WORKER_LLM_API_KEY"]`); presence there is the
+forwarding mechanism, not a violation. Load refuses only when
+all of these hold: `pass_env` names the worker key, the
+daemon-environment worker value is non-empty, and it equals
+the host key. The refusal reads `sandbox.pass_env
+CADUCEUS_WORKER_LLM_API_KEY equals the host
+CADUCEUS_LLM_API_KEY; configure a distinct dedicated worker
+key`. To fix it, mint a distinct dedicated worker key (its
+own budget) and put that value in the daemon environment —
+never paste the host key. Distinct values, a host key left
+unset, and configs without the worker key in `pass_env` all
+load normally.
+
 Redaction parity delta (C1, omit-and-disclose): in-process,
 tool results are scrubbed of the configured LLM key before
 they reach the model. In OCI mode the secret deliberately
@@ -135,6 +154,28 @@ Env vars are visible to same-uid processes via
 `/proc/<pid>/environ`; give the container its own user/profile
 rather than sharing the host account (see
 `docs/architecture/caduceus-3.md`).
+
+**Image trust model: the digest pin is the trust anchor.** The
+`sandbox.image` reference must be pinned by digest
+(`name@sha256:<64-hex>`); a reference without `@sha256:` is refused
+at config load, so a mutable tag alone can never select the worker
+image. When the image is acquired, the daemon verifies that the
+image carries a repository digest matching your pin (and that its
+architecture matches the host) and fails readiness on a mismatch —
+the acquired image is never run unverified. That digest equality
+check is the *entire* trust model: **no signature verification
+exists** (no cosign/Sigstore or equivalent), so a pin guarantees
+you run exactly the content that digest names, and nothing about
+who produced it. The trust decision therefore happens when you
+choose the digest: source it out-of-band from a channel you trust
+independently of the pull itself (for example the publisher's
+release notes or a signed checksum listing), and update the pin
+deliberately in config when you intend to move — never pin a
+digest you only saw in the registry listing you are about to pull
+from. Rollback is re-pinning the previous digest. The pull policy
+(`sandbox.pull_policy`, default `if_missing`) only controls when
+the registry is contacted; every path still verifies against the
+pin.
 
 ### TrustedHost is rejected
 
@@ -338,7 +379,9 @@ runs the static engine inside the daemon tick over the bare mirror — no
 worktree, no worker — and publishes native v2 rows labelled "Provisional: no
 verifier yet" until the Phase 2 gate lands. It requires `CADUCEUS_LLM_MODEL`
 and an explicit `CADUCEUS_LLM_BASE_URL` (no silent provider default) and
-needs no sandbox section. An unknown value fails the config load. A present
+needs no sandbox section. Which `http://` hosts are permitted for
+that base URL is the B10 host matrix in `docs/cli.md` (doctor
+section). An unknown value fails the config load. A present
 `CADUCEUS_LLM_MODEL` / `CADUCEUS_LLM_MODEL_VERIFIER` value is shape-checked
 at load: interior whitespace or control characters (values are trimmed
 first), or a length over 256 characters, fail the load (unset/blank

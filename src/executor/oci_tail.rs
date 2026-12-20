@@ -129,6 +129,37 @@ pub fn review_executed_via_oci(cfg: &Config) -> bool {
         && binary_worker_mode(cfg)
 }
 
+/// The resolved engine kind for operator display (`doctor`).
+///
+/// Derivation lives here at the executor seam — the one
+/// agreed home for engine selection (#728 derive-and-strike,
+/// Jake 2026-12-20): the single stored `oci` engine token
+/// selects the OCI layer, binary-worker vs harness is
+/// derived from the stanza signal in [`binary_worker_mode`],
+/// and there is no distinct `oci_in_process` token anywhere
+/// in config/doctor/spec surfaces. The in-process engine
+/// wins first, mirroring [`review_executed_via_oci`].
+///
+/// One-agreed-pattern clarification (#728): engine
+/// derivation at the executor seam (this function, consumed
+/// by tick dispatch, finalize provenance, the engine probe,
+/// and doctor) and identity derivation at the auth
+/// trait/provider (#699/#707 bot login) — one pattern
+/// across layers, each layer deriving at its own seam,
+/// never a second derivation path within a layer.
+pub fn resolved_engine_kind(cfg: &Config) -> &'static str {
+    if cfg.auto_review().map(|ar| ar.engine) == Some(crate::infra::config::ReviewEngine::InProcess)
+    {
+        "in_process"
+    } else if binary_worker_mode(cfg) {
+        "oci (binary worker)"
+    } else if cfg.executor_mode == crate::executor::ExecutorKind::Oci {
+        "oci (harness)"
+    } else {
+        "trusted_host"
+    }
+}
+
 /// Daemon-owned per-run output directory
 /// (`<state_dir>/oci-runs/<run_id>/output`): the host tail
 /// writes the prep input envelope here before dispatch;

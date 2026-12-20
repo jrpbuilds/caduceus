@@ -180,6 +180,13 @@ pub struct ReadinessReport {
     pub processor_log: Option<ProcessorLogStatus>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub diagnostic_github_app: Option<GithubAppDiagnostic>,
+    /// Derived engine kind for operator display (`doctor`
+    /// only, #728): computed at the executor seam via
+    /// `resolved_engine_kind`, never a stored token echoed
+    /// back. Absent on dispatch-path reports that skip
+    /// diagnostics.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_engine: Option<String>,
     #[serde(skip)]
     pub verified_image: Option<ImageAcquisition>,
 }
@@ -209,6 +216,7 @@ pub fn assemble_report(checks: Vec<CheckResult>) -> ReadinessReport {
         disk_classes: Vec::new(),
         processor_log: None,
         diagnostic_github_app: None,
+        resolved_engine: None,
         verified_image: None,
     }
 }
@@ -286,6 +294,8 @@ async fn run_live_inner(
             report.sqlite_store = sqlite_store_report(cfg);
             report.disk_classes = crate::state::retention::disk_class_usage(&cfg.state_dir);
             report.processor_log = processor_log_status(cfg);
+            report.resolved_engine =
+                Some(crate::executor::oci_tail::resolved_engine_kind(cfg).to_string());
         }
         return report;
     };
@@ -417,6 +427,8 @@ async fn run_live_inner(
         report.sqlite_store = sqlite_store_report(cfg);
         report.disk_classes = crate::state::retention::disk_class_usage(&cfg.state_dir);
         report.processor_log = processor_log_status(cfg);
+        report.resolved_engine =
+            Some(crate::executor::oci_tail::resolved_engine_kind(cfg).to_string());
     }
     report
 }
@@ -971,6 +983,9 @@ pub fn render_human(report: &ReadinessReport) -> String {
             ReadinessVerdict::Unavailable => "UNAVAILABLE",
         }
     ));
+    if let Some(engine) = &report.resolved_engine {
+        output.push_str(&format!("  engine: {engine} (derived)\n"));
+    }
     if let Some(canary) = &report.diagnostic_canary {
         output.push_str(&format!(
             "  diagnostic canary: {}: {}\n",
