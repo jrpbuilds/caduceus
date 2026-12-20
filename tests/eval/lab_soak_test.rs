@@ -56,7 +56,7 @@ use caduceus::llm::client::ChatClient;
 use caduceus::llm::types::{ChatMessage, ChatRequest, ChatResponse, Role};
 use caduceus::llm::ReqwestChatClient;
 use caduceus::repo::mirror::BareMirror;
-use caduceus::review::engine::capture::CaptureRecord;
+use caduceus::review::engine::capture::{CaptureRecord, CaptureTruncated};
 use caduceus::review::engine::prep::{build_prep, ChangedFile, PrepBundle, PrepInputs};
 use caduceus::review::engine::r#loop::{coverage_nudge_should_fire, LoopBudgets};
 use caduceus::review::engine::tools::RepoTools;
@@ -1473,6 +1473,85 @@ fn error_row_records_observed_spend() {
     assert_eq!(row["tokens"]["completion_tokens"], 4);
     assert_eq!(row["tokens"]["total_tokens"], 15);
     assert_eq!(row["error"], "boom");
+}
+
+#[test]
+fn run_row_folds_all_stage_usage() {
+    let cases = load_cases();
+    let case = &cases[0];
+    let budgets = LoopBudgets::tiered(4, 100);
+    let usage = |prompt: u64, completion: u64| {
+        Some(TokenUsage {
+            prompt_tokens: Some(prompt),
+            completion_tokens: Some(completion),
+            total_tokens: Some(prompt + completion),
+            ..Default::default()
+        })
+    };
+    let capture = CaptureRecord {
+        capture_schema_version: 12,
+        run_id: "pin".to_string(),
+        review_run_id: String::new(),
+        engine_version: "pin".to_string(),
+        rubric_version: None,
+        gate_ran: true,
+        degraded: false,
+        degraded_reason: None,
+        started_at: None,
+        finished_at: None,
+        finder_usage_responses: vec![usage(10, 5)],
+        verifier_usage_responses: vec![usage(20, 7)],
+        suspect_decode_failures: 0,
+        truncated_clusters: CaptureTruncated {
+            count: 0,
+            reason: String::new(),
+        },
+        clusters: Vec::new(),
+        dropped: Vec::new(),
+        finder_drops: Vec::new(),
+        finder_lane_usage_responses: Vec::new(),
+        finder_lane_loop_stats: Vec::new(),
+        lane_failures: Vec::new(),
+        lane_skips: Vec::new(),
+        pooled_finder_tokens: 0,
+        dominant_finder_lane: None,
+        review_token_ceiling: 0,
+        bucket_token_wall: 0,
+        synth_outcome: None,
+        synth_attempts: 1,
+        ceiling_pre_gate: false,
+        review_usd_ceiling_micro: 0,
+        pooled_judged_micro_usd: 0,
+        changed_files: 0,
+        reviewable_files: 0,
+        total_churn: 0,
+        priority_set_size: 0,
+        sampled: false,
+        leg_weight_stage: String::new(),
+        leg_weight_stamp: Default::default(),
+        synth_usage_responses: vec![usage(3, 2)],
+        budget_preset: String::new(),
+        pull_request: 0,
+        head_sha: String::new(),
+        merge_base_sha: String::new(),
+    };
+    let row = build_run_row(
+        case,
+        Arm::OrderNudge,
+        0,
+        "model",
+        "verifier",
+        &budgets,
+        &capture,
+        &[],
+        0,
+        12,
+        false,
+        None,
+    );
+    assert_eq!(row["tokens"]["prompt_tokens"], 33);
+    assert_eq!(row["tokens"]["completion_tokens"], 14);
+    assert_eq!(row["tokens"]["total_tokens"], 47);
 }
 
 /// Four-file mini repo for the nudge probe: priority set
