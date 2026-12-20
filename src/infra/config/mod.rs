@@ -2132,6 +2132,7 @@ impl Config {
         // runs pre-runtime on daemon paths) and merge before
         // validation. Only on this would-fail leg: a resolving
         // load never touches the network.
+        let mut startup_fetch_failure: Option<String> = None;
         if let Some(ar) = auto_review.as_mut() {
             if ar.usd_ceiling_micro.is_some()
                 && usd_stage_models(&llm)
@@ -2168,6 +2169,8 @@ impl Config {
                                 event = "usd_pricing_fetch_empty",
                                 "gateway catalog priced no models; keeping previous pricing cache"
                             );
+                            startup_fetch_failure =
+                                Some("gateway catalog priced no models".to_string());
                             crate::llm::pricing::note_failed_attempt();
                         }
                         Err(err) => {
@@ -2176,6 +2179,7 @@ impl Config {
                                 error = %err,
                                 "gateway pricing fetch failed; stale pricing cache (if any) still binds"
                             );
+                            startup_fetch_failure = Some(err.to_string());
                             crate::llm::pricing::note_failed_attempt();
                         }
                     }
@@ -2203,11 +2207,20 @@ impl Config {
                              (rate coverage cannot be established)"
                         )),
                         Some(model) if !ar.usd_rates.contains_key(model) => {
+                            let fetch_context = match &startup_fetch_failure {
+                                Some(reason) => {
+                                    format!("; startup pricing fetch failed: {reason}")
+                                }
+                                None => String::new(),
+                            };
                             errors.push(format!(
                                 "auto_review.usd_rates has no entry for {label} \
                                  '{model}': no USD rate resolves from the config \
                                  override or the gateway pricing cache \
-                                 (required while usd_ceiling is set)"
+                                 (required while usd_ceiling is set); add an \
+                                 auto_review.usd_rates override entry for \
+                                 '{model}', unset usd_ceiling, or restore \
+                                 gateway pricing fetch{fetch_context}"
                             ));
                         }
                         _ => {}
