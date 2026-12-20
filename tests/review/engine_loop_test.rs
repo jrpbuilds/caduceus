@@ -5153,3 +5153,77 @@ async fn legweight_presentation_fields_fold_from_run_engine() {
         "both finder rows reported their cache-read leg"
     );
 }
+
+#[tokio::test]
+async fn loop_all_dropped_repair_echoes_reply_before_note() {
+    // #505 finder-echo residual, loop side: the all-dropped
+    // repair branch echoes the failed assistant reply verbatim
+    // immediately before the user repair note — the same shape
+    // the decode-error branch pin
+    // (`within_budget_garbage_repairs_once_then_degrades`)
+    // asserts for garbage replies. The single-shot finder has
+    // no echo at either repair site yet; that discrepancy is
+    // flagged in engine_slice_test.rs and tracked on #505.
+    // Do not copy this pin to the single-shot path until the
+    // behaviour lands there.
+    let root = tempdir("loop-all-dropped-echo");
+    let h = harness(&root).await;
+    let prep = prep_for(&h).await;
+    let doc = r#"{"findings":[{"title":"t000"},{"title":"t001"}]}"#;
+    let client = FakeClient::laned(
+        vec![json_response(doc), json_response(r#"{"findings":[]}"#)],
+        vec![],
+        vec![],
+        vec![],
+    );
+    let (result, _capture) = run_engine(
+        &client,
+        &prep,
+        &h.tools,
+        &inputs(&h.cfg, LoopBudgets::default()),
+    )
+    .await
+    .expect("all-dropped repair recovers clean on the next round");
+    let review = result.review.expect("review");
+    assert!(review.findings.is_empty());
+    let requests = client.requests.lock().expect("lock");
+    let repair = requests
+        .iter()
+        .find(|r| {
+            r.messages.iter().any(|m| {
+                m.content.as_deref().is_some_and(|c| {
+                    c.contains("Your reply could not be used: all candidates were dropped")
+                })
+            })
+        })
+        .expect("repair request");
+    let note_idx = repair
+        .messages
+        .iter()
+        .position(|m| {
+            m.content
+                .as_deref()
+                .is_some_and(|c| c.contains("could not be used"))
+        })
+        .expect("repair note index");
+    assert!(note_idx >= 1, "note follows the echoed reply");
+    let echo = &repair.messages[note_idx - 1];
+    assert_eq!(
+        echo.role,
+        caduceus::llm::types::Role::Assistant,
+        "message before the note is the assistant echo"
+    );
+    assert_eq!(
+        echo.content.as_deref(),
+        Some(doc),
+        "failed reply echoed verbatim immediately before the note"
+    );
+    let note = repair.messages[note_idx]
+        .content
+        .clone()
+        .expect("note content");
+    assert!(
+        note.contains("invalid_candidate: t000"),
+        "all-dropped reasons ride in the note after the echo: {note}"
+    );
+}
