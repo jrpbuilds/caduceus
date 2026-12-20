@@ -232,3 +232,125 @@ async fn explicit_global_config_env_is_respected() {
         "explicit fixture canary must be visible to daemon git"
     );
 }
+
+/// #786 pin: the seeded-token credential broker's token
+/// file and helper script live in a daemon-private
+/// per-invocation directory (`<state_dir>/cred-tmp/<ulid>/`,
+/// 0700) — never the shared temp dir — with the token file
+/// at 0600, and both files plus the directory are removed
+/// when the invocation ends. A delaying local TCP server
+/// keeps `git ls-remote` in flight long enough to observe
+/// the files mid-invocation; the invocation then fails
+/// (server drops the connection), which is fine — the
+/// broker files exist for the whole invocation regardless
+/// of outcome.
+#[cfg(unix)]
+#[tokio::test]
+async fn credential_files_live_in_daemon_private_cred_tmp() {
+    use std::os::unix::fs::MetadataExt;
+    use std::time::Duration;
+
+    let root = tempdir("runner-cred-tmp");
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind delay server");
+    let port = listener.local_addr().expect("delay server addr").port();
+    std::thread::spawn(move || {
+        use std::io::Read;
+        if let Ok((mut stream, _)) = listener.accept() {
+            let mut buf = [0u8; 1024];
+            let _ = stream.read(&mut buf);
+            std::thread::sleep(Duration::from_secs(3));
+        }
+    });
+
+    let mut cfg = Config::test_defaults(&root);
+    cfg.github_token = Some("ghp_testtoken_value_xyz".to_string());
+    let cred_tmp = cfg.state_dir.join("cred-tmp");
+    let runner = GitRunner::new(&cfg);
+    let url = format!("http://127.0.0.1:{port}/repo.git");
+    let handle = tokio::spawn(async move {
+        runner
+            .run(
+                "cred-tmp-pin",
+                &[
+                    std::ffi::OsStr::new("ls-remote"),
+                    std::ffi::OsStr::new(url.as_str()),
+                ],
+            )
+            .await
+    });
+
+    // Poll for the per-invocation subdir while git is in
+    // flight against the delaying server.
+    let mut observed: Option<(std::path::PathBuf, u32, u32, u32)> = None;
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while observed.is_none() && std::time::Instant::now() < deadline {
+        if let Ok(entries) = std::fs::read_dir(&cred_tmp) {
+            for entry in entries.flatten() {
+                let dir = entry.path();
+                if !dir.is_dir() {
+                    continue;
+                }
+                let dir_mode = std::fs::metadata(&dir).expect("cred dir stat").mode() & 0o777;
+                let mut token_mode = 0u32;
+                let mut helper_mode = 0u32;
+                for f in std::fs::read_dir(&dir).expect("cred dir read").flatten() {
+                    let name = f.file_name().to_string_lossy().into_owned();
+                    let mode = f.metadata().expect("cred file stat").mode() & 0o777;
+                    if name.starts_with("caduceus-credtoken-") {
+                        token_mode = mode;
+                    } else if name.starts_with("caduceus-credhelper-") {
+                        helper_mode = mode;
+                    }
+                }
+                observed = Some((dir, dir_mode, token_mode, helper_mode));
+                break;
+            }
+        }
+        if observed.is_none() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+    let (dir, dir_mode, token_mode, helper_mode) =
+        observed.expect("per-invocation cred dir appears during the seeded invocation");
+    assert_eq!(dir_mode, 0o700, "per-invocation cred dir is daemon-private");
+    assert_eq!(token_mode, 0o600, "token file is owner-only");
+    assert_eq!(helper_mode, 0o700, "helper script is owner-only");
+    assert!(
+        dir.parent() == Some(cred_tmp.as_path()),
+        "cred dir sits under <state_dir>/cred-tmp, not the shared temp dir: {dir:?}"
+    );
+
+    // LOW-1 regression: plant an untracked stray file (a
+    // partial-write stand-in) in the per-invocation dir.
+    // Cleanup must still remove the whole subdir — a bare
+    // remove_dir would fail ENOTEMPTY and leak it.
+    let stray = dir.join("partial-write-leftover");
+    std::fs::write(&stray, b"partial").expect("plant stray file");
+    assert!(stray.exists(), "stray file planted in cred dir");
+
+    // The delaying server drops the connection; the
+    // invocation ends (error is expected and irrelevant).
+    let _ = tokio::time::timeout(Duration::from_secs(15), handle)
+        .await
+        .expect("invocation task finishes after server drop");
+
+    // Cleanup: parent remains (0700) but the per-invocation
+    // dir and both files are gone, stray partial included.
+    assert!(
+        !dir.exists(),
+        "per-invocation cred dir removed despite stray partial file: {dir:?}"
+    );
+    assert_eq!(
+        std::fs::metadata(&cred_tmp).expect("cred-tmp stat").mode() & 0o777,
+        0o700,
+        "cred-tmp parent is daemon-private"
+    );
+    let leftovers: Vec<_> = std::fs::read_dir(&cred_tmp)
+        .expect("cred-tmp read")
+        .flatten()
+        .collect();
+    assert!(
+        leftovers.is_empty(),
+        "no credential files or dirs leak after the invocation: {leftovers:?}"
+    );
+}
