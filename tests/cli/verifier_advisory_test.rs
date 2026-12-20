@@ -126,6 +126,126 @@ fn equal_models_under_oci_engine_do_not_warn() {
     );
 }
 
+fn run_config_check_raw(
+    config_yaml: &str,
+    finder: Option<&str>,
+    verifier: Option<&str>,
+    base_url: Option<&str>,
+) -> Output {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let config_path = dir.path().join("clean.yaml");
+    std::fs::write(&config_path, config_yaml).expect("write clean config");
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_caduceus"));
+    cmd.args(["doctor", "--config-check", "--config"])
+        .arg(&config_path)
+        .arg("--json")
+        .env_remove("CADUCEUS_CONFIG")
+        .env_remove("HERMES_HOME")
+        .env_remove("CADUCEUS_LLM_API_KEY");
+    match finder {
+        Some(value) => {
+            cmd.env("CADUCEUS_LLM_MODEL", value);
+        }
+        None => {
+            cmd.env_remove("CADUCEUS_LLM_MODEL");
+        }
+    }
+    match verifier {
+        Some(value) => {
+            cmd.env("CADUCEUS_LLM_MODEL_VERIFIER", value);
+        }
+        None => {
+            cmd.env_remove("CADUCEUS_LLM_MODEL_VERIFIER");
+        }
+    }
+    match base_url {
+        Some(value) => {
+            cmd.env("CADUCEUS_LLM_BASE_URL", value);
+        }
+        None => {
+            cmd.env_remove("CADUCEUS_LLM_BASE_URL");
+        }
+    }
+    cmd.output().expect("doctor --config-check runs")
+}
+
+#[test]
+fn absent_engine_key_warns_as_in_process_after_flip() {
+    // §2.5 flip: an auto_review section WITHOUT an engine key
+    // resolves to the in_process default, so the verifier
+    // advisory fires exactly as under explicit in_process.
+    let out = run_config_check_raw(
+        "watched_repos: []\nauto_review:\n  enabled: true\n",
+        Some("gpt-x"),
+        Some("gpt-x"),
+        None,
+    );
+    let warnings = warnings(&out);
+    assert!(
+        warnings
+            .iter()
+            .any(|w| w.contains("CADUCEUS_LLM_MODEL_VERIFIER equals CADUCEUS_LLM_MODEL")),
+        "absent engine key warns post-flip: {warnings:?}"
+    );
+}
+
+#[test]
+fn https_base_url_names_egress_under_in_process_only() {
+    // §2.5 flip egress naming: a set https base URL is named
+    // as the in-process egress destination; explicit oci
+    // stays silent.
+    let out = run_config_check_raw(
+        "watched_repos: []\nauto_review:\n  enabled: true\n",
+        Some("gpt-x"),
+        Some("gpt-y"),
+        Some("https://gw.example.com"),
+    );
+    let warnings_default = warnings(&out);
+    assert!(
+        warnings_default.iter().any(|w| {
+            w.contains("in-process reviews send content to this gateway directly")
+                && w.contains("https://gw.example.com")
+        }),
+        "egress named under the flipped default: {warnings_default:?}"
+    );
+
+    let out = run_config_check_raw(
+        "watched_repos: []\nauto_review:\n  engine: oci\n",
+        Some("gpt-x"),
+        Some("gpt-y"),
+        Some("https://gw.example.com"),
+    );
+    let warnings_oci = warnings(&out);
+    assert!(
+        !warnings_oci
+            .iter()
+            .any(|w| w.contains("send content to this gateway")),
+        "no egress naming under explicit oci: {warnings_oci:?}"
+    );
+}
+
+#[test]
+fn keyless_http_base_url_names_egress_under_in_process() {
+    // Gen-1 W1: the cleartext-http advisory is gated on an
+    // API key, so a keyless http gateway under the flipped
+    // in-process default must still be named by the egress
+    // advisory (run_config_check_raw removes the API key env).
+    let out = run_config_check_raw(
+        "watched_repos: []\nauto_review:\n  enabled: true\n",
+        Some("gpt-x"),
+        Some("gpt-y"),
+        Some("http://192.168.1.10:8000"),
+    );
+    let warnings = warnings(&out);
+    assert!(
+        warnings.iter().any(|w| {
+            w.contains("in-process reviews send content to this gateway directly")
+                && w.contains("http://192.168.1.10:8000")
+        }),
+        "keyless http egress named under the flipped default: {warnings:?}"
+    );
+}
+
 #[test]
 fn whitespace_padded_equal_verifier_model_warns() {
     // The loader trims both values (`LlmConfig::from_raw_env` clean);

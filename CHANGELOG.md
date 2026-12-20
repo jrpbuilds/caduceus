@@ -8,6 +8,12 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/).
 
 ### Added
 
+- **Engine default flipped to `in_process` (§2.5 cutover).**
+  Absent `auto_review.engine` now resolves to the in-process
+  engine (was `oci`); explicit `engine: oci` remains
+  permanently selectable as the rollback. Doctor advisories
+  follow the resolved default, including naming a set
+  `CADUCEUS_LLM_BASE_URL` gateway as the in-process egress.
 - **L2 lab soak runner (B3, CAD-111).** `tests/eval/lab_soak_test.rs`
   runs the full review engine over the frozen SYN-L2 corpus in
   Arms A/B/C behind `CADUCEUS_LAB_SOAK_LIVE=1` (ignored by

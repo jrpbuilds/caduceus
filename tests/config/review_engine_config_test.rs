@@ -1,8 +1,10 @@
-//! Matrix for `auto_review.engine` (Phase 1 wiring):
-//! absent => `oci` (zero behavior change); `in_process`
-//! accepted and lifts the OCI-executor requirement (the
-//! in-process engine needs no sandbox); unknown value => hard
-//! error; `oci` engine under TrustedHost still rejected.
+//! Matrix for `auto_review.engine` (Phase 1 wiring, §2.5
+//! flip): absent => `in_process` (the flipped default);
+//! explicit `oci` stays selectable (permanent rollback) and
+//! still requires the OCI executor; `in_process` accepted and
+//! lifts the OCI-executor requirement (the in-process engine
+//! needs no sandbox); unknown value => hard error; `oci`
+//! engine under TrustedHost still rejected.
 
 use caduceus::config::{Config, ReviewEngine};
 use caduceus::infra::error::CaduceusError;
@@ -57,10 +59,10 @@ fn trusted_host_body(engine_line: &str) -> String {
 }
 
 #[test]
-fn absent_engine_defaults_to_oci() {
+fn absent_engine_defaults_to_in_process() {
     let cfg = load(&oci_body("")).expect("config loads");
     let ar = cfg.auto_review().expect("auto_review block present");
-    assert_eq!(ar.engine, ReviewEngine::Oci);
+    assert_eq!(ar.engine, ReviewEngine::InProcess);
 }
 
 #[test]

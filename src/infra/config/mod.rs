@@ -693,15 +693,17 @@ pub struct UsdLongContextRates {
 }
 
 /// Which review engine executes admitted reviews (Phase 1 §1.4
-/// wiring): `oci` (default) keeps the shipped sandbox worker
-/// path byte-for-byte; `in_process` runs the static engine
-/// inside the daemon tick. Absent key = `Oci`; unknown value =
-/// hard config error. Renamed to `review.engine` in Phase 6.
+/// wiring): `in_process` (default since the §2.5 flip) runs
+/// the static engine inside the daemon tick; `oci` keeps the
+/// shipped sandbox worker path byte-for-byte and stays
+/// permanently selectable as the rollback. Absent key =
+/// `InProcess`; unknown value = hard config error. Renamed to
+/// `review.engine` in Phase 6.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ReviewEngine {
-    #[default]
     Oci,
+    #[default]
     InProcess,
 }
 
@@ -1762,10 +1764,18 @@ impl Config {
         let is_oci_mode = matches!(executor_mode, crate::executor::ExecutorKind::Oci);
         // The in-process engine never executes the sandbox
         // worker, so an `in_process` engine needs no sandbox
-        // section under either executor mode (spec M2); the
-        // default `oci` engine keeps the requirement.
-        let engine_in_process =
-            raw.auto_review.as_ref().and_then(|ar| ar.engine.as_deref()) == Some("in_process");
+        // section under either executor mode (spec M2); only an
+        // explicit `oci` engine keeps the requirement. An
+        // absent engine key inside a present block resolves
+        // in-process (the §2.5 flipped default), matching the
+        // resolver below. With no block at all the requirement
+        // stands: executor oci itself still needs its sandbox
+        // section to execute anything.
+        let engine_in_process = raw.auto_review.is_some()
+            && matches!(
+                raw.auto_review.as_ref().and_then(|ar| ar.engine.as_deref()),
+                None | Some("in_process")
+            );
         let sandbox = match raw.sandbox {
             None => {
                 if is_oci_mode && !engine_in_process {
@@ -1852,14 +1862,14 @@ impl Config {
                 }
             };
             let engine = match raw_ar.engine.as_deref() {
-                None | Some("oci") => ReviewEngine::Oci,
-                Some("in_process") => ReviewEngine::InProcess,
+                None | Some("in_process") => ReviewEngine::InProcess,
+                Some("oci") => ReviewEngine::Oci,
                 Some(other) => {
                     errors.push(format!(
                         "auto_review.engine: unknown value '{other}' \
                          (expected 'oci' or 'in_process')"
                     ));
-                    ReviewEngine::Oci
+                    ReviewEngine::InProcess
                 }
             };
             let merge_poll_interval_seconds = raw_ar
@@ -2808,7 +2818,7 @@ impl Config {
             rerun_command: DEFAULT_RERUN_COMMAND.to_string(),
             fork_policy: None,
             publication_mode: PublicationMode::Update,
-            engine: ReviewEngine::Oci,
+            engine: ReviewEngine::InProcess,
             require_ci_pass: true,
             cancel_if_merged: DEFAULT_CANCEL_IF_MERGED,
             show_spend: false,

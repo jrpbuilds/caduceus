@@ -28,7 +28,7 @@ fn trusted_host_base() -> String {
 #[test]
 fn auto_review_enabled_with_trusted_host_is_rejected() {
     let err = load(&format!(
-        "{}auto_review:\n  enabled: true\n",
+        "{}auto_review:\n  enabled: true\n  engine: oci\n",
         trusted_host_base()
     ))
     .expect_err("enabled + trusted_host must fail");
@@ -99,7 +99,7 @@ fn matrix_trusted_host_error_survives_present_valid_sandbox() {
     // refusal — requires executor_mode to BE oci.
     let err = load(&format!(
         "{}executor_mode: trusted_host\nsandbox:\n  image: \"{VALID_IMAGE}\"\n\
-         auto_review:\n  enabled: true\n",
+         auto_review:\n  enabled: true\n  engine: oci\n",
         trusted_host_base()
     ))
     .expect_err("sandbox presence must not bypass the oci requirement");
@@ -110,11 +110,14 @@ fn matrix_trusted_host_error_survives_present_valid_sandbox() {
 
 #[test]
 fn matrix_enabled_oci_missing_sandbox_errors_from_existing_check() {
+    // Explicit engine: oci (the absent-key default flipped to
+    // in_process in §2.5, which needs no sandbox — see the
+    // next cell): the sandbox requirement binds only here.
     let err = load(
         "worker_command: [\"python3\", \"/tmp/bridge.py\"]\n\
          state_dir: \"__TMP__/state\"\n\
          executor_mode: oci\n\
-         auto_review:\n  enabled: true\n",
+         auto_review:\n  enabled: true\n  engine: oci\n",
     )
     .expect_err("oci without sandbox must fail (existing rule)");
     let msg = format!("{err}");
@@ -122,6 +125,25 @@ fn matrix_enabled_oci_missing_sandbox_errors_from_existing_check() {
         msg.contains("executor_mode 'oci' requires a `sandbox:` section"),
         "got: {msg}"
     );
+}
+
+#[test]
+fn matrix_absent_engine_key_loads_sandbox_free_under_oci_executor() {
+    // §2.5 flip consistency: an absent engine key resolves
+    // in_process, so even under executor_mode: oci no sandbox
+    // section is required (the requirement is engine-scoped,
+    // matching the resolver and the TrustedHost check).
+    use caduceus::infra::config::ReviewEngine;
+    let cfg = load(
+        "worker_command: [\"python3\", \"/tmp/bridge.py\"]\n\
+         state_dir: \"__TMP__/state\"\n\
+         executor_mode: oci\n\
+         auto_review:\n  enabled: true\n",
+    )
+    .expect("absent engine key = in_process default, no sandbox needed");
+    let ar = cfg.auto_review().expect("block resolved");
+    assert!(ar.enabled);
+    assert_eq!(ar.engine, ReviewEngine::InProcess);
 }
 
 #[test]
@@ -571,7 +593,7 @@ fn rerun_command_invalid_plus_enabled_trusted_host_names_both_errors() {
     // Validation errors join the shared `errors` vec, so a bad command
     // AND a TrustedHost+enabled config fail together with both named.
     let err = load(&format!(
-        "{}auto_review:\n  enabled: true\n  rerun_command: \"review\"\n",
+        "{}auto_review:\n  enabled: true\n  engine: oci\n  rerun_command: \"review\"\n",
         trusted_host_base()
     ))
     .expect_err("both conditions must fail together");
