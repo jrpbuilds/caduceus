@@ -95,6 +95,26 @@ warning when `CADUCEUS_LLM_BASE_URL` is `http://` and an API key is
 configured (loopback/LAN/public wording; advisory only — the exit
 code is unchanged).
 
+Which `http://` base-URL hosts are allowed follows the B10 host
+matrix. The doctor advisory above fires only when an API key is
+configured; the engine-entry refusal in the last column applies
+whether or not a key is set, and the same validation runs at config
+load for `sandbox.base_url`:
+
+| Host class | `http://` at engine entry | `doctor --config-check` (key set) |
+|---|---|---|
+| Loopback — `127.0.0.0/8`, `::1`, `localhost` | Allowed | Informational: the key stays on this host |
+| Private/link-local — `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `169.254.0.0/16`, `fe80::/10`, `fc00::/7`; single-label hostnames (no dot, e.g. `litellm-proxy`); `.local`, `.lan`, `.internal`, `.home` suffixes | Allowed | Warns: the key and review content traverse the LAN unencrypted |
+| Any other (public) host | **Refused** — terminal config error; use `https://` | Warns: the in-process engine will refuse this base URL |
+
+`https://` is allowed for any host; any other scheme is refused.
+Base URLs carrying userinfo, a query or fragment, or a path ending
+in `/chat/completions` are refused as malformed (the value must be
+the gateway base, not the endpoint itself). An unset
+`CADUCEUS_LLM_BASE_URL` with `auto_review.engine: in_process` fails
+terminally at engine entry — there is no silent default endpoint
+(B10).
+
 With `--llm-probe`, actively probe the configured LLM gateway and
 model(s) and persist capability rows to
 `<state_dir>/llm-capabilities.json` (mode 0600, atomic replace) for
