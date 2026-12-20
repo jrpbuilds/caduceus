@@ -1450,7 +1450,7 @@ async fn read_lines_rejects_binary_and_mixed_blobs() {
         .await
         .expect("repo tools");
 
-    for path in ["blob.bin", "mixed.txt"] {
+    for (path, len) in [("blob.bin", binary.len()), ("mixed.txt", mixed.len())] {
         let err = tools
             .read_lines(path, 1, 10)
             .await
@@ -1460,6 +1460,11 @@ async fn read_lines_rejects_binary_and_mixed_blobs() {
             "{path}: {err:?}"
         );
         assert_eq!(err.span_read_failure(), SpanReadFailure::BlobError);
+        let marker = format!("[binary file: {len} bytes, content omitted]");
+        assert!(
+            format!("{err:?}").contains(&marker),
+            "{path}: marker text rides the error payload: {err:?}"
+        );
     }
 
     let (lines, _total) = tools
