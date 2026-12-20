@@ -479,3 +479,165 @@ fn pass_env_residue_cannot_shadow_conditional_keys() {
         Some("good-model")
     );
 }
+
+// ---------------------------------------------------------------------------
+// Host-key reuse: unset worker slot copies the host key value
+// (operator direction; the former C3 distinct-key refusal at load
+// is removed — see `sandbox_pass_env_test.rs` for the config leg)
+// ---------------------------------------------------------------------------
+
+const WORKER_KEY: &str = caduceus::executor::sandbox_spec::WORKER_LLM_API_KEY_ENV;
+const HOST_KEY: &str = caduceus::executor::sandbox_spec::HOST_LLM_API_KEY_ENV;
+
+/// Worker key unset in the daemon env ⇒ the host key value is
+/// copied into the worker slot. Asserted at the env-file seam:
+/// the exact bytes `OciEnvFile` would transport carry the value
+/// under the WORKER name only — never the host name, never argv,
+/// never Debug. Values are matched, never printed.
+#[test]
+fn worker_key_unset_copies_host_value_via_env_file() {
+    use caduceus::executor::oci_env_file::OciEnvFile;
+    use caduceus::executor::sandbox_renderer;
+    use caduceus::executor::sandbox_spec::SandboxEngine;
+
+    let (cfg, worktree) = base_cfg();
+    let parent = env_map(&[(HOST_KEY, "host-canary-value")]);
+    let spec = resolve_with(&cfg, &worktree, &[WORKER_KEY], &parent).expect("must resolve");
+    assert_eq!(
+        env_value(spec.environment(), WORKER_KEY),
+        Some("host-canary-value")
+    );
+
+    // Env-file seam: serialize the resolved environment exactly as
+    // the lifecycle does, then inspect the transported bytes.
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let env: BTreeMap<String, String> = spec.environment().iter().cloned().collect();
+    let file = OciEnvFile::create(&tmp.path().join("run"), &env).expect("create env file");
+    let contents = std::fs::read_to_string(file.path()).expect("read env file");
+    assert!(
+        contents.contains(&format!("{WORKER_KEY}=host-canary-value")),
+        "copied value must travel under the worker name in the env file"
+    );
+    assert!(
+        !contents.contains(&format!("{HOST_KEY}=")),
+        "host key name must never be emitted into the worker env"
+    );
+
+    // No values in argv, none in Debug.
+    let argv = sandbox_renderer::render(&spec, SandboxEngine::Docker);
+    assert!(
+        !argv.join(" ").contains("host-canary-value"),
+        "copied value must never appear in argv"
+    );
+    assert!(
+        !format!("{spec:?}").contains("host-canary-value"),
+        "copied value must never appear in spec Debug"
+    );
+}
+
+/// A set (non-empty) worker key always wins over the host value —
+/// existing dedicated-key installs are unaffected.
+#[test]
+fn worker_key_set_wins_over_host_value() {
+    let (cfg, worktree) = base_cfg();
+    let parent = env_map(&[
+        (WORKER_KEY, "worker-canary-value"),
+        (HOST_KEY, "host-canary-value"),
+    ]);
+    let spec = resolve_with(&cfg, &worktree, &[WORKER_KEY], &parent).expect("must resolve");
+    assert_eq!(
+        env_value(spec.environment(), WORKER_KEY),
+        Some("worker-canary-value")
+    );
+    assert_eq!(env_value(spec.environment(), HOST_KEY), None);
+}
+
+/// Equal worker/host values resolve (the inverted C3 leg at the
+/// resolver seam).
+#[test]
+fn worker_key_equal_to_host_key_resolves() {
+    let (cfg, worktree) = base_cfg();
+    let parent = env_map(&[
+        (WORKER_KEY, "shared-canary-value"),
+        (HOST_KEY, "shared-canary-value"),
+    ]);
+    let spec = resolve_with(&cfg, &worktree, &[WORKER_KEY], &parent).expect("must resolve");
+    assert_eq!(
+        env_value(spec.environment(), WORKER_KEY),
+        Some("shared-canary-value")
+    );
+}
+
+/// Empty worker value counts as unset and takes the copy path.
+#[test]
+fn worker_key_empty_copies_host_value() {
+    let (cfg, worktree) = base_cfg();
+    let parent = env_map(&[(WORKER_KEY, ""), (HOST_KEY, "host-canary-value")]);
+    let spec = resolve_with(&cfg, &worktree, &[WORKER_KEY], &parent).expect("must resolve");
+    assert_eq!(
+        env_value(spec.environment(), WORKER_KEY),
+        Some("host-canary-value")
+    );
+}
+
+/// Both sources absent (unset or empty) ⇒ typed error naming
+/// BOTH variables and carrying neither value; nothing is
+/// silently skipped and no slot is fabricated.
+#[test]
+fn worker_and_host_both_unset_fails_naming_both() {
+    let (cfg, worktree) = base_cfg();
+    for parent in [
+        env_map(&[("OTHER_VAR", "other-canary-value")]),
+        env_map(&[(WORKER_KEY, ""), (HOST_KEY, "")]),
+        env_map(&[(WORKER_KEY, "")]),
+    ] {
+        let err = resolve_with(&cfg, &worktree, &[WORKER_KEY], &parent)
+            .expect_err("both sources unset must fail resolution");
+        match &err {
+            CaduceusError::Config(msg) => {
+                assert!(
+                    msg.contains(WORKER_KEY),
+                    "error must name the worker key: {msg}"
+                );
+                assert!(
+                    msg.contains(HOST_KEY),
+                    "error must name the host key: {msg}"
+                );
+                assert!(
+                    !msg.contains("other-canary-value"),
+                    "error must never contain a value: {msg}"
+                );
+            }
+            other => panic!("expected CaduceusError::Config; got: {other:?}"),
+        }
+    }
+}
+
+/// The copied host value passes the same line-based env-file
+/// validation as a directly-set worker value: a newline-bearing
+/// host value fails closed under the WORKER name, leaking
+/// nothing.
+#[test]
+fn copied_host_value_with_newline_fails_closed() {
+    let (cfg, worktree) = base_cfg();
+    let parent = env_map(&[(HOST_KEY, "bad\nvalue")]);
+    let err = resolve_with(&cfg, &worktree, &[WORKER_KEY], &parent)
+        .expect_err("newline-bearing copied value must be refused");
+    match &err {
+        CaduceusError::Config(msg) => {
+            assert!(
+                msg.contains(WORKER_KEY),
+                "error must name the worker slot: {msg}"
+            );
+            assert!(
+                msg.contains("newline"),
+                "error must state the newline refusal: {msg}"
+            );
+            assert!(
+                !msg.contains("bad"),
+                "error must never contain the value: {msg}"
+            );
+        }
+        other => panic!("expected CaduceusError::Config; got: {other:?}"),
+    }
+}

@@ -2982,12 +2982,18 @@ fn resolve_sandbox(raw: RawSandboxConfig, errors: &mut Vec<String>) -> SandboxCo
         }
         None => None,
     };
-    // C3 hard refusal (security review C3, #710): when the worker
-    // key is in play via the same-name `pass_env` leg, its
-    // daemon-env value must differ from the host LLM key. Both
-    // values are already registered secrets, so the equality
-    // compare leaks nothing and neither value is ever printed.
-    // Distinct, host-unset, and pass_env-absent cases load normally.
+    // Worker-key presence (host-key reuse): when the worker key
+    // is in play via the same-name `pass_env` leg, at least one
+    // source value must exist in the daemon environment — the
+    // dedicated `CADUCEUS_WORKER_LLM_API_KEY` when set (it wins),
+    // otherwise the host `CADUCEUS_LLM_API_KEY`, which the sandbox
+    // resolver copies into the worker slot at resolve time. Equal
+    // values load: the former C3 distinct-key hard refusal (#710)
+    // is removed by operator direction (one shared key). The
+    // residual risk is disclosed in docs/auto-review.md. Neither
+    // value is ever printed; empty counts as unset, matching the
+    // resolver. Configs without the worker key in `pass_env`
+    // are unaffected.
     if pass_env
         .iter()
         .any(|name| name == crate::executor::sandbox_spec::WORKER_LLM_API_KEY_ENV)
@@ -2995,10 +3001,11 @@ fn resolve_sandbox(raw: RawSandboxConfig, errors: &mut Vec<String>) -> SandboxCo
         let worker_key = std::env::var(crate::executor::sandbox_spec::WORKER_LLM_API_KEY_ENV)
             .unwrap_or_default();
         let host_key = std::env::var("CADUCEUS_LLM_API_KEY").unwrap_or_default();
-        if !worker_key.is_empty() && worker_key == host_key {
+        if worker_key.is_empty() && host_key.is_empty() {
             errors.push(
-                "sandbox.pass_env CADUCEUS_WORKER_LLM_API_KEY equals the host \
-                 CADUCEUS_LLM_API_KEY; configure a distinct dedicated worker key"
+                "sandbox.pass_env CADUCEUS_WORKER_LLM_API_KEY requires \
+                 CADUCEUS_WORKER_LLM_API_KEY or CADUCEUS_LLM_API_KEY to be \
+                 set in the daemon environment"
                     .to_string(),
             );
         }
