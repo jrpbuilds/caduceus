@@ -15,7 +15,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::static_analysis::is_test_path;
 use crate::infra::error::{CaduceusError, CaduceusResult};
-use crate::repo::mirror::BareMirror;
+use crate::repo::mirror::{BareMirror, MAX_DIFF_NAMES_BYTES};
 use crate::review::{Category, ReviewResultV3, ReviewTarget, Severity};
 use crate::worktree::GitRunner;
 
@@ -440,6 +440,20 @@ pub async fn build_prep(
     target: &ReviewTarget,
     inputs: PrepInputs<'_>,
 ) -> CaduceusResult<PrepBundle> {
+    build_prep_with_diff_names_cap(mirror, runner, target, inputs, MAX_DIFF_NAMES_BYTES).await
+}
+
+/// [`build_prep`] against an explicit diff-names byte cap:
+/// the seam that lets tests drive the truncated-listing
+/// degraded path (C7) without generating a >16 MiB listing.
+/// Production callers use [`build_prep`] (const cap).
+pub async fn build_prep_with_diff_names_cap(
+    mirror: &BareMirror,
+    runner: &GitRunner,
+    target: &ReviewTarget,
+    inputs: PrepInputs<'_>,
+    diff_names_cap_bytes: usize,
+) -> CaduceusResult<PrepBundle> {
     let PrepInputs {
         pr_title,
         pr_body,
@@ -448,7 +462,12 @@ pub async fn build_prep(
         cancel,
     } = inputs;
     let (names, listing_truncated) = mirror
-        .diff_names_with_truncation(runner, &target.merge_base, &target.head_sha)
+        .diff_names_with_truncation_capped(
+            runner,
+            &target.merge_base,
+            &target.head_sha,
+            diff_names_cap_bytes,
+        )
         .await?;
     let mut changed_files: Vec<ChangedFile> = Vec::new();
     let mut skipped_files: Vec<SkippedFile> = Vec::new();
