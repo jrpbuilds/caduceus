@@ -8,6 +8,16 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/).
 
 ### Added
 
+- **L2 lab soak runner (B3, CAD-111).** `tests/eval/lab_soak_test.rs`
+  runs the full review engine over the frozen SYN-L2 corpus in
+  Arms A/B/C behind `CADUCEUS_LAB_SOAK_LIVE=1` (ignored by
+  default, no spend in CI), emitting `l2-lab-soak-run/1` JSONL
+  rows for the B4 aggregator. Embedder note: `LoopBudgets`
+  gains the public `coverage_nudge_prototype` field (default
+  `false` on every production path; only the lab runner's
+  Arm C sets it) — exhaustive `LoopBudgets` literals must add
+  the field or spread `..Default`/`..bucketed()` (crate is
+  `publish = false`; in-tree callers updated).
 - **Doctor warning when verifier resolves to the finder model
   (#779).** `doctor --config-check` now warns (in-process engine
   only) when the resolved verifier model equals the resolved

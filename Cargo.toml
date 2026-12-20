@@ -611,6 +611,10 @@ name = "verifier_shadow_test"
 path = "tests/eval/verifier_shadow_test.rs"
 
 [[test]]
+name = "lab_soak_test"
+path = "tests/eval/lab_soak_test.rs"
+
+[[test]]
 name = "capture_test"
 path = "tests/review/capture_test.rs"
 
