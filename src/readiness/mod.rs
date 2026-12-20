@@ -290,6 +290,20 @@ pub fn usd_pricing_report(cfg: &Config) -> Option<UsdPricingReport> {
                     None => "unresolved".to_string(),
                 },
             };
+            // Fetched prompt-size tiers (#822) surface on the
+            // source label: the resolved card's strictly-greater
+            // thresholds, ascending as stored.
+            let source = match model.and_then(|m| ar.usd_rates.get(m)) {
+                Some(card) if !card.context_tiers.is_empty() => {
+                    let thresholds: Vec<String> = card
+                        .context_tiers
+                        .iter()
+                        .map(|t| format!(">{}", t.threshold_tokens))
+                        .collect();
+                    format!("{source}; tiers {}", thresholds.join(", "))
+                }
+                _ => source,
+            };
             UsdPricingModelRow {
                 label: label.to_string(),
                 model: model.map(str::to_string),

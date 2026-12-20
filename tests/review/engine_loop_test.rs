@@ -3302,6 +3302,7 @@ fn set_usd_ceiling(h: &mut Harness, token_ceiling: u64, usd_ceiling_micro: u64) 
             output_nano: 1_000_000,
             reasoning_nano: None,
             long_context: None,
+            context_tiers: Vec::new(),
         },
     );
     if let Some(ar) = h.cfg.auto_review.as_mut() {

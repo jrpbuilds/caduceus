@@ -40,6 +40,7 @@ fn standard_card() -> UsdRates {
         output_nano: 1_200_000_000,
         reasoning_nano: None,
         long_context: None,
+        context_tiers: Vec::new(),
     }
 }
 
@@ -161,6 +162,7 @@ fn billed_equivalent_total_only_and_free_model() {
         output_nano: 0,
         reasoning_nano: None,
         long_context: None,
+        context_tiers: Vec::new(),
     };
     let (equiv, incomplete) = billed_equivalent_tokens(Some(&worked_example_usage()), Some(&free));
     assert_eq!(equiv, Some(1_050_000), "declared-free model counts at par");
@@ -403,6 +405,7 @@ fn declared_zero_rates_judge_computed_zero() {
         output_nano: 0,
         reasoning_nano: None,
         long_context: None,
+        context_tiers: Vec::new(),
     };
     let (micro, source, _) = judge_response(Some(&worked_example_usage()), Some(&free));
     assert_eq!(micro, 0);
@@ -474,6 +477,7 @@ fn per_response_rounding_is_half_up() {
         output_nano: 0,
         reasoning_nano: None,
         long_context: None,
+        context_tiers: Vec::new(),
     };
     let one = TokenUsage {
         prompt_tokens: Some(1),
@@ -508,6 +512,7 @@ fn affordable_conversion_falls_back_to_max_rate_without_history() {
         output_nano: 0,
         reasoning_nano: None,
         long_context: None,
+        context_tiers: Vec::new(),
     };
     assert_eq!(
         affordable_tokens(1_500_000, &free, 0, 0),
@@ -951,6 +956,7 @@ async fn declared_zero_rates_never_bind_or_note() {
             output_nano: 0,
             reasoning_nano: None,
             long_context: None,
+            context_tiers: Vec::new(),
         }),
     );
     let prep = prep_for(&h).await;

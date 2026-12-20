@@ -5,7 +5,7 @@
 //! and never judge. All accounting is integer micro-USD —
 //! per-response cost = Σ leg_tokens × rate_nano / 10⁹, half-up.
 
-use crate::infra::config::UsdRates;
+use crate::infra::config::{UsdContextTier, UsdRates};
 use crate::review::TokenUsage;
 use std::collections::BTreeMap;
 
@@ -160,12 +160,8 @@ fn judge_from_work(usage: &TokenUsage, rates: &UsdRates) -> (u64, CostSource, bo
             .saturating_add(usage.cache_read.unwrap_or(0))
             .saturating_add(usage.cache_write.unwrap_or(0))
     });
-    let use_long = rates
-        .long_context
-        .as_ref()
-        .is_some_and(|lc| lc.threshold_tokens > 0 && billable_input >= lc.threshold_tokens);
     let (input_rate, cache_read_rate, cache_write_rate, output_rate, reasoning_rate) =
-        effective_rates(rates, use_long);
+        effective_rates_for_prompt(rates, billable_input);
     // Rung 4: total-only (no prompt/completion split) —
     // total × max(input, output) standard rate, the
     // never-blind bound, labelled low-confidence (Estimated).
@@ -257,12 +253,8 @@ pub fn billed_equivalent_tokens(
             .saturating_add(usage.cache_read.unwrap_or(0))
             .saturating_add(usage.cache_write.unwrap_or(0))
     });
-    let use_long = rates
-        .long_context
-        .as_ref()
-        .is_some_and(|lc| lc.threshold_tokens > 0 && billable_input >= lc.threshold_tokens);
     let (input_rate, cache_read_rate, cache_write_rate, output_rate, reasoning_rate) =
-        effective_rates(rates, use_long);
+        effective_rates_for_prompt(rates, billable_input);
     // Upstream rung: convert the reported figure at the
     // standard input rate (micro-USD × 10⁹ recovers the
     // Σ qty × rate_nano scale `price_micro` divides back out).
@@ -354,8 +346,16 @@ pub fn resolve_leg_weights(
 
 /// Per-leg standard rates with documented defaults applied
 /// (cache_write ← input, reasoning ← output) and the
-/// long-context tier substituted per-leg when selected.
-fn effective_rates(rates: &UsdRates, use_long: bool) -> (u64, u64, u64, u64, u64) {
+/// applicable prompt-size tier substituted per-leg.
+///
+/// Tier mechanisms by card source, never both on one card:
+/// fetched `context_tiers` (#822) apply when total prompt
+/// tokens are STRICTLY greater than the tier threshold —
+/// only the highest applicable tier applies and its unset
+/// legs inherit the base card (the publisher's override
+/// semantics); a hand-written `long_context` applies at its
+/// inclusive threshold. Fetched tiers win when present.
+fn effective_rates_for_prompt(rates: &UsdRates, billable_input: u64) -> (u64, u64, u64, u64, u64) {
     let base = (
         rates.input_nano,
         rates.cache_read_nano,
@@ -363,6 +363,30 @@ fn effective_rates(rates: &UsdRates, use_long: bool) -> (u64, u64, u64, u64, u64
         rates.output_nano,
         rates.reasoning_nano.unwrap_or(rates.output_nano),
     );
+    if !rates.context_tiers.is_empty() {
+        let mut best: Option<&UsdContextTier> = None;
+        for tier in &rates.context_tiers {
+            if billable_input > tier.threshold_tokens
+                && best.is_none_or(|b| tier.threshold_tokens > b.threshold_tokens)
+            {
+                best = Some(tier);
+            }
+        }
+        let Some(tier) = best else {
+            return base;
+        };
+        return (
+            tier.input_nano.unwrap_or(base.0),
+            tier.cache_read_nano.unwrap_or(base.1),
+            tier.cache_write_nano.unwrap_or(base.2),
+            tier.output_nano.unwrap_or(base.3),
+            tier.reasoning_nano.unwrap_or(base.4),
+        );
+    }
+    let use_long = rates
+        .long_context
+        .as_ref()
+        .is_some_and(|lc| lc.threshold_tokens > 0 && billable_input >= lc.threshold_tokens);
     if !use_long {
         return base;
     }
