@@ -481,20 +481,34 @@ fn parse_case_filter(spec: &str, cases: &[LabCase]) -> Vec<String> {
 }
 
 fn parse_arms(spec: &str) -> Vec<Arm> {
-    let arms: Vec<Arm> = spec
-        .split(',')
-        .filter_map(Arm::parse)
-        .collect::<HashSet<_>>()
-        .into_iter()
-        .collect();
-    let mut ordered: Vec<Arm> = [Arm::Control, Arm::OrderOnly, Arm::OrderNudge]
+    // Spend-gated lane: an empty spec defaults to all arms,
+    // but any unrecognized token fails loud instead of
+    // silently widening (or narrowing) the run.
+    let mut arms: HashSet<Arm> = HashSet::new();
+    for token in spec.split(',') {
+        let token = token.trim();
+        if token.is_empty() {
+            continue;
+        }
+        match Arm::parse(token) {
+            Some(arm) => {
+                arms.insert(arm);
+            }
+            None => panic!(
+                "CADUCEUS_LAB_SOAK_ARMS: unrecognized arm token {token:?} in \
+                 {spec:?} (valid: a/control, b/order, c/nudge/order-nudge)"
+            ),
+        }
+    }
+    let ordered: Vec<Arm> = [Arm::Control, Arm::OrderOnly, Arm::OrderNudge]
         .into_iter()
         .filter(|a| arms.contains(a))
         .collect();
     if ordered.is_empty() {
-        ordered = vec![Arm::Control, Arm::OrderOnly, Arm::OrderNudge];
+        vec![Arm::Control, Arm::OrderOnly, Arm::OrderNudge]
+    } else {
+        ordered
     }
-    ordered
 }
 
 fn env_or(key: &str, default: &str) -> String {
@@ -731,8 +745,9 @@ fn build_error_row(
 /// loop's coverage-nudge prototype (`loop.rs`:
 /// `Coverage inventory: {examined} of ...`). Duplicated
 /// here deliberately: the runner is test-only, and the
-/// integration pin below fails if production wording
-/// drifts from this literal.
+/// integration pin below fails if the production prefix
+/// drifts from this literal (only the prefix is pinned,
+/// not the message body).
 const COVERAGE_NUDGE_PREFIX: &str = "Coverage inventory:";
 
 /// Runner-side firing observation (B3.1): wraps the lab
@@ -1047,11 +1062,19 @@ fn corpus_selection_matches_plan_strata() {
         vec![Arm::Control, Arm::OrderNudge],
         "arms canonicalise to protocol order"
     );
-    assert_eq!(
-        parse_arms("bogus").len(),
-        3,
-        "empty parse falls back to all arms"
-    );
+    assert_eq!(parse_arms("").len(), 3, "empty spec defaults to all arms");
+}
+
+#[test]
+#[should_panic(expected = "unrecognized arm token")]
+fn parse_arms_rejects_unknown_tokens() {
+    parse_arms("bogus");
+}
+
+#[test]
+#[should_panic(expected = "unrecognized arm token")]
+fn parse_arms_rejects_mixed_unknown_tokens() {
+    parse_arms("a,bogus");
 }
 
 fn changed_file_literal(path: &str) -> ChangedFile {
@@ -1355,7 +1378,7 @@ async fn nudge_spy_records_first_carrying_send() {
     for text in [
         "plain one",
         "plain two",
-        "Coverage inventory: 0 of 4 priority files examined so far.          Highest-priority unexamined files: src/a.rs.",
+        "Coverage inventory: 0 of 4 changed files examined so far.\n## Untrusted data: highest-priority unexamined filenames\n```\nsrc/a.rs\n```",
     ] {
         spy.complete(send(text), None).await.expect("send");
     }
@@ -1379,7 +1402,7 @@ async fn nudge_spy_records_first_carrying_send() {
         "fake-model",
         vec![ChatMessage::tool_result(
             "t0",
-            "log line: Coverage inventory: 0 of 4 priority files examined",
+            "log line: Coverage inventory: 0 of 4 changed files examined",
         )],
     );
     spy.complete(tool_send, None).await.expect("send");
@@ -1400,7 +1423,9 @@ async fn nudge_spy_records_first_carrying_send() {
         "mentions in tool/assistant/mid-string positions never fire"
     );
     spy.complete(
-        send("Coverage inventory: 1 of 4 priority files examined so far."),
+        send(
+            "Coverage inventory: 1 of 4 changed files examined so far.\n## Untrusted data: highest-priority unexamined filenames\n```\nsrc/b.rs\n```",
+        ),
         None,
     )
     .await
