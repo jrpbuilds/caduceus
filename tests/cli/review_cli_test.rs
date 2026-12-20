@@ -102,6 +102,30 @@ fn result_doc(verdict: Verdict) -> String {
     .unwrap()
 }
 
+/// A v2 `result_json` document that deserialises as
+/// `ReviewResultV2` but fails validation (success status with no
+/// review) — `review show` must surface the validation error,
+/// never render verdict/summary from it (#829 G3).
+fn invalid_v2_doc() -> String {
+    serde_json::json!({
+        "schema_version": 2,
+        "status": "success",
+        "review": null,
+        "meta": {
+            "engine_version": "test-1",
+            "finder_model": null,
+            "verifier_model": null,
+            "synth_model": null,
+            "usage": null,
+            "tool_calls": 0,
+            "started_at": null,
+            "finished_at": null,
+            "migrated_from_schema_version": null
+        }
+    })
+    .to_string()
+}
+
 /// An old-schema `result_json` document (v99): accepted by the store
 /// as an opaque read-only blob, surfaced raw by the CLI.
 fn old_schema_doc() -> String {
@@ -654,6 +678,42 @@ fn show_surfaces_old_schema_result_json_defensively() {
         assert_eq!(
             envelope["payload"]["entry"]["verdict"],
             serde_json::Value::Null
+        );
+    }
+}
+
+#[test]
+fn show_surfaces_invalid_v2_doc_as_validation_error() {
+    for backend in [Backend::Json, Backend::Sqlite] {
+        let dir = tempdir(&format!("review-show-invalid-v2-{backend:?}"));
+        let store = open_store(&dir, backend);
+        seed_completed_run(
+            &store,
+            &repo("Legacy", "Repo"),
+            5,
+            &"d".repeat(40),
+            "RUN-V2BAD",
+            Verdict::Pass,
+            invalid_v2_doc(),
+        );
+        let output = run_cli(
+            &dir,
+            backend,
+            &["review", "show", "Legacy/Repo", "5", "--json"],
+        );
+        assert_success(&output);
+        let envelope = parse_json(&output);
+        let history = envelope["payload"]["history"].as_array().unwrap();
+        assert_eq!(history.len(), 1);
+        let row = &history[0];
+        assert_eq!(row["status"], serde_json::Value::Null);
+        assert_eq!(row["verdict"], serde_json::Value::Null);
+        assert!(
+            row["parse_error"]
+                .as_str()
+                .unwrap()
+                .contains("schema v2 validation"),
+            "got {row}"
         );
     }
 }

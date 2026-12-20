@@ -21,9 +21,9 @@ use caduceus::config::Config;
 use caduceus::daemon::display;
 use caduceus::error::{CaduceusError, CaduceusResult};
 use caduceus::review::{
-    ExecutionStatus, PublicationState, RepositoryId, ReviewResult, ReviewResultV2, ReviewResultV3,
-    ReviewState, Verdict, REVIEW_SCHEMA_VERSION, REVIEW_SCHEMA_VERSION_V2,
-    REVIEW_SCHEMA_VERSION_V3,
+    validate_review_result_v2, ExecutionStatus, PublicationState, RepositoryId, ReviewResult,
+    ReviewResultV2, ReviewResultV3, ReviewState, Verdict, REVIEW_SCHEMA_VERSION,
+    REVIEW_SCHEMA_VERSION_V2, REVIEW_SCHEMA_VERSION_V3,
 };
 use caduceus::state::review::{ReviewHistoryRow, ReviewPhase, ReviewQueueEntry, ReviewStore};
 use caduceus::DaemonLock;
@@ -692,6 +692,18 @@ fn parse_result_document(
         Some(version) if version == REVIEW_SCHEMA_VERSION_V2 as u64 => {
             match serde_json::from_str::<ReviewResultV2>(json) {
                 Ok(result) => {
+                    // Validate before rendering (#829 G3): a v2 doc
+                    // that deserialises but fails validation (e.g.
+                    // success status with no review) surfaces as a
+                    // parse error, never as rendered verdict/summary.
+                    if let Err(err) = validate_review_result_v2(&result) {
+                        return (
+                            None,
+                            None,
+                            None,
+                            Some(format!("schema v{version} validation: {err}")),
+                        );
+                    }
                     let status = match result.status {
                         ExecutionStatus::Success => Some("success".to_string()),
                         ExecutionStatus::Failure => Some("failure".to_string()),
