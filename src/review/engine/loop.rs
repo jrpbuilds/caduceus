@@ -44,8 +44,8 @@ use serde_json::Value;
 
 use super::finder::{
     build_messages, drop_label, heading_safe_path, parse_candidates, resolve_candidates,
-    CandidateCapture, CapturedDrop, FinderInputs, FinderLoopStats, FinderOutcome, LoopBreakReason,
-    StallNudgeOutcome, DROP_OVER_CAP,
+    untrusted_block, CandidateCapture, CapturedDrop, FinderInputs, FinderLoopStats, FinderOutcome,
+    LoopBreakReason, StallNudgeOutcome, DROP_OVER_CAP,
 };
 use super::lanes::{LaneDef, MAX_FINDINGS_PER_LANE};
 use super::prep::PrepBundle;
@@ -143,13 +143,14 @@ pub struct LoopBudgets {
     pub diet_retain_keys: usize,
     /// L2 coverage-nudge prototype switch (B3 lab soak,
     /// CAD-111): when true, the finder loop fires a one-shot
-    /// priority-coverage inventory nudge once at least 75% of
-    /// the round budget has run, with under half of priority
-    /// files examined (L2 design section
-    /// 2.1(2)). Lab prototype only: production paths never
-    /// set it, and firing is not capture-recorded until the
-    /// S2 landing rides its schema bump (soak plan
-    /// sections 6/8-B7).
+    /// changed-coverage inventory nudge once at least 75% of
+    /// the round budget has run, with under half of changed
+    /// files examined — the full changed set, not capture's
+    /// sampled `priority_set_size`, whose denominator differs
+    /// by design (L2 design section 2.1(2)). Lab prototype
+    /// only: production paths never set it, and firing is not
+    /// capture-recorded until the S2 landing rides its schema
+    /// bump (soak plan sections 6/8-B7).
     pub coverage_nudge_prototype: bool,
     pub deadline: Option<Instant>,
 }
@@ -1147,9 +1148,12 @@ fn canonical_arguments(raw: &str) -> String {
 /// soak, CAD-111; L2 design section 2.1(2)): enabled, not
 /// yet fired, at least 75% through the round budget (keyed
 /// on rounds elapsed, not rounds remaining), and under half
-/// the priority set examined. Pure predicate so
+/// the changed set examined (full changed count, not
+/// capture's sampled priority set). Pure predicate so
 /// the soak runner can pin the boundary matrix without a
 /// live model; the production S2 landing reuses it verbatim.
+/// `priority_size` here is the full changed-file count and
+/// `examined_priority` counts distinct changed paths read.
 pub fn coverage_nudge_should_fire(
     enabled: bool,
     already_fired: bool,
@@ -1445,9 +1449,11 @@ pub(crate) async fn run_finder_loop<C: ChatClient>(
             }
         }
         // L2 coverage-nudge prototype (B3 lab soak, CAD-111;
-        // design section 2.1(2)): one-shot priority inventory
-        // when past 75% of rounds with under half the
-        // priority set examined. Inventory-only wording (no
+        // design section 2.1(2)): one-shot changed-files
+        // inventory when past 75% of rounds with under half
+        // the changed set examined (full changed count, not
+        // capture's sampled priority set). Inventory-only
+        // wording (no
         // imperative to stop searching: the anti-thrash bound
         // in design section 2.5). Off unless the lab runner
         // opts in via budgets.
@@ -1466,10 +1472,13 @@ pub(crate) async fn run_finder_loop<C: ChatClient>(
             ) {
                 coverage_nudged = true;
                 // Filter on raw prep paths (the key space
-                // `paths_read` uses), then render survivors
-                // heading-safe: prep paths are
-                // attacker-controlled (control chars and
-                // backticks neutralised), as in diff headings.
+                // `paths_read` uses), render survivors
+                // heading-safe, then fence the joined list as
+                // untrusted data: prep paths are
+                // attacker-controlled prose (heading-safe alone
+                // neutralises only control chars/backticks), so
+                // they travel inside the standard untrusted
+                // fence, never as bare user-turn text.
                 let unexamined: Vec<String> = prep
                     .changed_files
                     .iter()
@@ -1477,12 +1486,15 @@ pub(crate) async fn run_finder_loop<C: ChatClient>(
                     .take(10)
                     .map(|file| heading_safe_path(&file.path))
                     .collect();
+                let fenced = untrusted_block(
+                    "highest-priority unexamined filenames",
+                    &unexamined.join(", "),
+                    inputs.secret.as_deref(),
+                );
                 messages.push(ChatMessage::user(format!(
-                    "Coverage inventory: {examined_priority} of {} priority \
-                     files examined so far. Highest-priority unexamined \
-                     files: {}.",
-                    changed_paths.len(),
-                    unexamined.join(", ")
+                    "Coverage inventory: {examined_priority} of {} changed \
+                     files examined so far.\n{fenced}",
+                    changed_paths.len()
                 )));
             }
         }
