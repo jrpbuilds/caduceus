@@ -114,36 +114,46 @@ worker key), every missing envelope field, and every
 env/envelope model disagreement fails the run loudly
 (non-zero exit, stderr naming the variable or field). The
 only silent fallback is the optional verifier-model var,
-which resolves to the model when unset or blank. The host
-LLM key never satisfies the worker slot. The
+which resolves to the model when unset or blank. The
 GitHub credential, state database, and daemon config never
 enter the container.
 
-Give the worker key its own budget. Mint a dedicated worker
-key with its own spend/quota limits — never a copy of the host
-`CADUCEUS_LLM_API_KEY` — and set it in the daemon process
-environment (for example a systemd `EnvironmentFile`). That
-daemon-environment value is the required source for the
-same-name `sandbox.pass_env` leg (`pass_env:
-["CADUCEUS_WORKER_LLM_API_KEY"]`); presence there is the
-forwarding mechanism, not a violation. Load refuses only when
-all of these hold: `pass_env` names the worker key, the
-daemon-environment worker value is non-empty, and it equals
-the host key. The refusal reads `sandbox.pass_env
-CADUCEUS_WORKER_LLM_API_KEY equals the host
-CADUCEUS_LLM_API_KEY; configure a distinct dedicated worker
-key`. To fix it, mint a distinct dedicated worker key (its
-own budget) and put that value in the daemon environment —
-never paste the host key. Distinct values, a host key left
-unset, and configs without the worker key in `pass_env` all
-load normally.
+One key is enough. The worker slot resolves from the daemon
+process environment (for example a systemd
+`EnvironmentFile`) via the same-name `sandbox.pass_env` leg
+(`pass_env: ["CADUCEUS_WORKER_LLM_API_KEY"]`): when
+`CADUCEUS_WORKER_LLM_API_KEY` is set there, that dedicated
+value wins; when it is unset (or empty), the resolver copies
+the daemon's host `CADUCEUS_LLM_API_KEY` value into the
+worker slot instead. The copy travels the unchanged env-file
+delivery — under the worker name only, in the mode-`0600` env
+file (run dir mode `0700`) that is deleted after container
+create; no key value ever appears in argv. Load refuses only
+when `pass_env` names the worker key and BOTH daemon values
+are unset or empty. The refusal reads `sandbox.pass_env
+CADUCEUS_WORKER_LLM_API_KEY requires
+CADUCEUS_WORKER_LLM_API_KEY or CADUCEUS_LLM_API_KEY to be set
+in the daemon environment`. Equal worker/host values load
+normally (the former distinct-key refusal is removed), as do
+a distinct dedicated worker key and configs without the
+worker key in `pass_env`.
+
+Residual risk, stated plainly: with one shared key the
+container holds the host credential, so anything running in
+the worker that exfiltrates the environment can spend the
+host key's budget, and worker spend is attributed to that
+same key (no separate worker budget or quota). Set a
+distinct dedicated `CADUCEUS_WORKER_LLM_API_KEY` with its own
+spend/quota limits when that isolation matters; it is
+honoured whenever present.
 
 Redaction parity delta (C1, omit-and-disclose): in-process,
 tool results are scrubbed of the configured LLM key before
-they reach the model. In OCI mode the secret deliberately
-never enters the container (a secret under egress defeats
-redaction everywhere), so exact-value redaction does not
-apply inside the worker; the secret-independent
+they reach the model. In OCI mode the daemon's redaction
+secret is not registered inside the worker (the worker
+engine runs with `secret: None` under C1), so exact-value
+redaction does not apply inside the worker even when the
+worker slot carries the host key value; the secret-independent
 credential-pattern layer does run in-container and masks
 credential-shaped values in both modes (#775). Findings-side
 scrubbing still runs host-side at result intake/persist.
