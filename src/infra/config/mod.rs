@@ -2639,6 +2639,46 @@ pub fn review_usd_rates(cfg: &Config) -> Option<&std::collections::BTreeMap<Stri
     cfg.auto_review().map(|ar| &ar.usd_rates)
 }
 
+impl Config {
+    /// Transplant a host-resolved USD posture (ceiling + standard
+    /// rates) onto this config. The OCI worker builds its engine
+    /// config from [`Config::test_defaults`] (no `auto_review`
+    /// block), so without this its engine stamps zero USD meta
+    /// and the host-rendered footer hides the USD column entirely.
+    ///
+    /// When no block is present one is created carrying the
+    /// resolver's absent-key defaults — critically
+    /// `token_ceiling` at the Recommended-preset default, the
+    /// same value [`review_token_ceiling`] falls back to — so
+    /// every non-USD accessor reads exactly as before. When a
+    /// block is already present only the two USD fields change.
+    pub fn apply_usd_posture(
+        &mut self,
+        ceiling: Option<u64>,
+        rates: std::collections::BTreeMap<String, UsdRates>,
+    ) {
+        let ar = self.auto_review.get_or_insert_with(|| AutoReviewConfig {
+            enabled: false,
+            draft_pull_requests: false,
+            rerun_command: DEFAULT_RERUN_COMMAND.to_string(),
+            fork_policy: None,
+            publication_mode: PublicationMode::Update,
+            engine: ReviewEngine::Oci,
+            require_ci_pass: true,
+            cancel_if_merged: DEFAULT_CANCEL_IF_MERGED,
+            show_spend: false,
+            merge_poll_interval_seconds: DEFAULT_MERGE_POLL_INTERVAL_SECONDS,
+            token_ceiling: BudgetPreset::Recommended.default_token_ceiling(),
+            budget_preset: BudgetPreset::Recommended,
+            limits: ExpertLimits::default(),
+            usd_ceiling_micro: None,
+            usd_rates: std::collections::BTreeMap::new(),
+        });
+        ar.usd_ceiling_micro = ceiling;
+        ar.usd_rates = rates;
+    }
+}
+
 /// Parse one decimal $/Mtok rate string exactly into integer
 /// nano-USD per million tokens (CAD-119). Accepts plain
 /// non-negative decimals (`"0.30"`, `"1"`, `".5"`); rejects

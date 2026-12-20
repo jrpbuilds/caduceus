@@ -52,6 +52,8 @@ fn budgets_wire() -> WorkerBudgetsWire {
         max_tokens: 5_000_000,
         diet_retain_keys: 8,
         deadline_secs: Some(3600),
+        usd_ceiling_micro: None,
+        usd_rates: Default::default(),
     }
 }
 
@@ -832,4 +834,123 @@ async fn binary_worker_run_bad_head_sha_refused() {
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.contains("head_sha"), "stderr: {stderr}");
     assert!(!result_path.exists());
+}
+
+#[tokio::test]
+async fn binary_worker_run_stamps_usd_meta_from_wire_posture() {
+    // USD parity pin (Marta live finding): a worker-dispatched
+    // envelope carrying the host USD posture must produce the
+    // same USD meta stamps as the trusted-host path, or the
+    // host-rendered footer hides the Cost column entirely.
+    // Control leg (no posture) pins the pre-fix zero stamps.
+    use caduceus::infra::config::UsdRates;
+    use std::collections::BTreeMap;
+
+    async fn run_once(
+        root: &Path,
+        bare: &Path,
+        envelope: &WorkerInputEnvelope,
+        server: &MockServer,
+        tag: &str,
+    ) -> WorkerOutputEnvelope {
+        let result_path = root.join(format!("result-{tag}.json"));
+        let mut envs = base_env(root, bare, envelope, &result_path);
+        set_env(&mut envs, ENV_BASE_URL, &format!("{}/v1", server.uri()));
+        let output = spawn_worker_run(envs).await;
+        assert!(
+            output.status.success(),
+            "{tag}: exit={:?}\nstderr={}",
+            output.status.code(),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let text = std::fs::read_to_string(&result_path).expect("result envelope written");
+        serde_json::from_str(&text).expect("typed output")
+    }
+
+    let root = tempdir("worker-run-usd");
+    let (bare, base, head) = init_v2_remote(&root);
+    let server = MockServer::start().await;
+    mount_empty_findings(&server).await;
+
+    // Control: no USD posture on the wire → zero stamps (the bug).
+    let mut control = real_envelope(&base, &head);
+    control.verifier_model = control.model.clone();
+    let control_out = run_once(&root, &bare, &control, &server, "control").await;
+    assert_eq!(control_out.result.meta.usd_ceiling_micro, 0);
+    assert_eq!(control_out.result.meta.usd_pooled_micro, 0);
+
+    // Posture leg: ceiling + standard rates for the fixture model.
+    let mut envelope = real_envelope(&base, &head);
+    envelope.verifier_model = envelope.model.clone();
+    envelope.budgets.usd_ceiling_micro = Some(500_000);
+    envelope.budgets.usd_rates = BTreeMap::from([(
+        "fixture-model".to_string(),
+        UsdRates {
+            input_nano: 1_000_000_000,
+            cache_read_nano: 100_000_000,
+            cache_write_nano: None,
+            output_nano: 2_000_000_000,
+            reasoning_nano: None,
+            long_context: None,
+        },
+    )]);
+    let parsed = run_once(&root, &bare, &envelope, &server, "posture").await;
+    assert!(
+        parsed.result.meta.usage.is_some(),
+        "no LLM usage recorded — completion never parsed"
+    );
+    assert_eq!(
+        parsed.result.meta.usd_ceiling_micro, 500_000,
+        "wire ceiling must stamp onto result meta"
+    );
+    assert!(
+        parsed.result.meta.usd_pooled_micro > 0,
+        "wire rates must price the captured usage into pooled judged USD"
+    );
+    assert_eq!(
+        parsed.capture.get("review_usd_ceiling_micro"),
+        Some(&serde_json::json!(500_000))
+    );
+    let capture_pooled = parsed
+        .capture
+        .get("pooled_judged_micro_usd")
+        .and_then(|v| v.as_u64())
+        .expect("capture pooled judged USD");
+    assert!(capture_pooled > 0, "capture must carry pooled judged USD");
+}
+
+#[test]
+fn apply_usd_posture_preserves_token_ceiling_fallback() {
+    // The transplant must not disturb the non-USD accessors: a
+    // config with no auto_review block reads the DEFAULT token
+    // ceiling / Recommended preset through the fallbacks, and
+    // creating the block must reproduce exactly those values.
+    use caduceus::infra::config::{
+        review_token_ceiling, review_usd_ceiling_micro, review_usd_rates, BudgetPreset,
+    };
+    use std::collections::BTreeMap;
+
+    let mut cfg = Config::test_defaults(Path::new("/nonexistent-worker-root"));
+    let ceiling_before = review_token_ceiling(&cfg);
+    cfg.apply_usd_posture(
+        Some(123_456),
+        BTreeMap::from([(
+            "fixture-model".to_string(),
+            caduceus::infra::config::UsdRates {
+                input_nano: 1_000_000_000,
+                cache_read_nano: 100_000_000,
+                cache_write_nano: None,
+                output_nano: 2_000_000_000,
+                reasoning_nano: None,
+                long_context: None,
+            },
+        )]),
+    );
+    assert_eq!(review_token_ceiling(&cfg), ceiling_before);
+    assert_eq!(
+        cfg.auto_review().map(|ar| ar.budget_preset),
+        Some(BudgetPreset::Recommended)
+    );
+    assert_eq!(review_usd_ceiling_micro(&cfg), Some(123_456));
+    assert_eq!(review_usd_rates(&cfg).map(|rates| rates.len()), Some(1));
 }

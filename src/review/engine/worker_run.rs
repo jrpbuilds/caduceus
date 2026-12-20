@@ -95,7 +95,7 @@ pub struct WorkerVoiceWire {
 /// seconds-from-launch span and the worker rebuilds the
 /// `Instant` at launch (checked arithmetic; overflow refuses
 /// the envelope instead of panicking — matrix B6).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct WorkerBudgetsWire {
     pub max_rounds: u64,
@@ -104,6 +104,16 @@ pub struct WorkerBudgetsWire {
     pub max_tokens: u64,
     pub diet_retain_keys: u64,
     pub deadline_secs: Option<u64>,
+    /// Host-resolved USD posture (CAD-119 parity): the ceiling
+    /// and standard-rate cards ride the wire like every other
+    /// budget so the worker engine stamps the same USD meta the
+    /// trusted-host path would. `None`/empty = governor off —
+    /// the worker then stamps zeros exactly as pre-fix envelopes
+    /// did (visible, never silently invented host-side).
+    #[serde(default)]
+    pub usd_ceiling_micro: Option<u64>,
+    #[serde(default)]
+    pub usd_rates: std::collections::BTreeMap<String, crate::infra::config::UsdRates>,
 }
 
 impl WorkerBudgetsWire {
@@ -320,6 +330,15 @@ async fn run_worker_run_with(get: &dyn Fn(&str) -> Option<String>) -> CaduceusRe
     // mirror is local; see C5 audit).
     let mut voice_cfg = Config::test_defaults(Path::new(&repo_path));
     voice_cfg.comment_forbidden_strings = envelope.voice.forbidden_strings.clone();
+    // USD posture transplant: only when the host actually
+    // dispatched one, so an absent posture leaves the worker
+    // config byte-identical to the pre-fix shape.
+    if envelope.budgets.usd_ceiling_micro.is_some() || !envelope.budgets.usd_rates.is_empty() {
+        voice_cfg.apply_usd_posture(
+            envelope.budgets.usd_ceiling_micro,
+            envelope.budgets.usd_rates.clone(),
+        );
+    }
 
     let budgets = envelope.budgets.rebuild(Instant::now())?;
 
