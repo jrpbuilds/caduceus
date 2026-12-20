@@ -1465,15 +1465,17 @@ pub(crate) async fn run_finder_loop<C: ChatClient>(
                 changed_paths.len(),
             ) {
                 coverage_nudged = true;
-                // Prep paths are attacker-controlled: render
-                // only the heading-safe form (control chars and
+                // Filter on raw prep paths (the key space
+                // `paths_read` uses), then render survivors
+                // heading-safe: prep paths are
+                // attacker-controlled (control chars and
                 // backticks neutralised), as in diff headings.
                 let unexamined: Vec<String> = prep
                     .changed_files
                     .iter()
-                    .map(|file| heading_safe_path(&file.path))
-                    .filter(|path| !paths_read.iter().any(|read| read == path))
+                    .filter(|file| !paths_read.contains(&file.path))
                     .take(10)
+                    .map(|file| heading_safe_path(&file.path))
                     .collect();
                 messages.push(ChatMessage::user(format!(
                     "Coverage inventory: {examined_priority} of {} priority \
