@@ -3,9 +3,12 @@
 //! exhaustion degrading instead of hanging (B9), and
 //! pre-cancelled tokens.
 
-use caduceus::infra::config::{BudgetPreset, Config, ExpertLimits};
+use caduceus::infra::config::{
+    review_usd_rates, BudgetPreset, Config, ExpertLimits, RawEnv, UsdRateSource, UsdRates,
+};
 use caduceus::infra::error::{CaduceusError, CaduceusResult};
 use caduceus::llm::client::ChatClient;
+use caduceus::llm::pricing::{store_pricing_cache, CachedPricing};
 use caduceus::llm::types::{ChatRequest, ChatResponse, ToolCall};
 use caduceus::repo::mirror::BareMirror;
 use caduceus::review::engine::capture::{
@@ -16,6 +19,7 @@ use caduceus::review::engine::r#loop::{
     pool_cap_tokens, weighted_countable_tokens, FinderPool, FloorGuard, LoopBudgets,
     VERIFIER_MINIMUM_TOKENS,
 };
+use caduceus::review::engine::synth::SYNTH_INSTRUCTION;
 use caduceus::review::engine::tools::RepoTools;
 use caduceus::review::engine::{run_engine, EngineInputs};
 use caduceus::review::{RepositoryId, ReviewTarget, Severity, TokenUsage};
@@ -31,6 +35,8 @@ use std::process::Command;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
+use wiremock::matchers::{method, path};
+use wiremock::{Mock, MockServer, ResponseTemplate};
 
 fn run_command(cmd: &mut Command) {
     // T-m3: ambient gitconfig must not leak into fixture repos.
@@ -5155,6 +5161,238 @@ async fn legweight_presentation_fields_fold_from_run_engine() {
         meta.cached_read_incomplete_n, 0,
         "both finder rows reported their cache-read leg"
     );
+}
+
+// ---------- Fetched-only USD stamps end-to-end (#824 AC1) ----------
+//
+// The in-process leg: a config whose ONLY rate source is the
+// gateway pricing cache (no hand-written `usd_rates`) must
+// stamp judged USD + reporting leg-weight identity from the
+// fetched cards. Zero spend: cache-file seed + scripted
+// FakeClient; base_url points at a wiremock so the load-time
+// startup fetch can never reach a real gateway.
+
+fn usd824_card(input_nano: u64, cache_read_nano: u64, output_nano: u64) -> UsdRates {
+    UsdRates {
+        input_nano,
+        cache_read_nano,
+        cache_write_nano: None,
+        output_nano,
+        reasoning_nano: None,
+        long_context: None,
+    }
+}
+
+fn full824_usage(
+    input_uncached: u64,
+    cache_read: u64,
+    cache_write: u64,
+    output_visible: u64,
+    reasoning: u64,
+) -> TokenUsage {
+    TokenUsage {
+        prompt_tokens: Some(input_uncached + cache_read + cache_write),
+        completion_tokens: Some(output_visible + reasoning),
+        total_tokens: Some(input_uncached + cache_read + cache_write + output_visible + reasoning),
+        input_uncached: Some(input_uncached),
+        cache_read: Some(cache_read),
+        cache_write: Some(cache_write),
+        output_visible: Some(output_visible),
+        reasoning: Some(reasoning),
+        reported_charged_micro_usd: None,
+        upstream_micro_usd: None,
+        is_byok: None,
+        legs_complete: true,
+        ..Default::default()
+    }
+}
+
+/// FakeClient wrapper whose synth replies carry usage (the
+/// fixture's synth template is usage-free by design), so the
+/// synth USD stamp is pinnable end-to-end.
+struct SynthUsageClient {
+    inner: FakeClient,
+    synth_usage: TokenUsage,
+}
+
+impl ChatClient for SynthUsageClient {
+    fn complete(
+        &self,
+        request: ChatRequest,
+        cancel: Option<CancellationToken>,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = CaduceusResult<ChatResponse>> + Send + '_>,
+    > {
+        let is_synth = request
+            .messages
+            .first()
+            .and_then(|m| m.content.as_deref())
+            .is_some_and(|c| c.starts_with(SYNTH_INSTRUCTION));
+        let usage = self.synth_usage.clone();
+        let fut = self.inner.complete(request, cancel);
+        Box::pin(async move {
+            let mut response = fut.await?;
+            if is_synth {
+                response.usage = Some(usage);
+            }
+            Ok(response)
+        })
+    }
+}
+
+fn scripted824_client() -> SynthUsageClient {
+    let mut tool_resp = tool_response("c1", "read_file", r#"{"path":"src/main.rs"}"#);
+    tool_resp.usage = Some(full824_usage(1000, 0, 0, 100, 0));
+    let mut final_resp = json_response(FINDING_JSON);
+    final_resp.usage = Some(full824_usage(2000, 500, 0, 0, 0));
+    let mut verifier_resp = verifier_confirmed();
+    verifier_resp.usage = Some(full824_usage(4000, 1000, 0, 200, 0));
+    SynthUsageClient {
+        inner: FakeClient::laned(
+            vec![tool_resp, final_resp],
+            vec![],
+            vec![],
+            vec![verifier_resp],
+        ),
+        synth_usage: full824_usage(500, 0, 0, 50, 0),
+    }
+}
+
+fn load824_cfg(
+    label: &str,
+    auto_review_yaml: &str,
+    seed: Option<&CachedPricing>,
+    base_url: &str,
+) -> Config {
+    let dir = tempdir(label);
+    let state_dir = dir.join("state");
+    std::fs::create_dir_all(&state_dir).expect("state dir");
+    if let Some(cache) = seed {
+        store_pricing_cache(&state_dir, cache).expect("seed cache");
+    }
+    let path = dir.join("config.yaml");
+    let body = format!(
+        "worker_command: [\"python3\", \"/tmp/bridge.py\"]\n\
+         state_dir: \"{}\"\n\
+         reduced_containment_acknowledged: true\n\
+         auto_review:\n{}",
+        state_dir.display(),
+        auto_review_yaml
+    );
+    std::fs::write(&path, body).expect("write config");
+    let env = RawEnv {
+        caduceus_llm_base_url: Some(base_url.to_string()),
+        caduceus_llm_model: Some("fake-model".to_string()),
+        caduceus_llm_model_verifier: Some("fake-verifier".to_string()),
+        ..Default::default()
+    };
+    Config::load_from_captured(&path, &env).expect("load 824 config")
+}
+
+async fn empty_catalog824() -> MockServer {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/v1/models"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"data": []})))
+        .mount(&server)
+        .await;
+    server
+}
+
+#[tokio::test]
+async fn fetched_only_rates_stamp_judged_usd_in_process() {
+    let root = tempdir("loop-fetched824");
+    let h = harness(&root).await;
+    let prep = prep_for(&h).await;
+    let gateway = empty_catalog824().await;
+    let finder_card = usd824_card(300_000_000, 6_000_000, 1_200_000_000);
+    let verifier_card = usd824_card(600_000_000, 12_000_000, 2_400_000_000);
+    let cache = CachedPricing {
+        fetched_at_unix: chrono::Utc::now().timestamp(),
+        models: std::collections::BTreeMap::from([
+            ("fake-model".to_string(), finder_card.clone()),
+            ("fake-verifier".to_string(), verifier_card.clone()),
+        ]),
+    };
+    let cfg = load824_cfg(
+        "usd824-fetched",
+        "  usd_ceiling: 1.50\n",
+        Some(&cache),
+        &gateway.uri(),
+    );
+    // Precondition: fetched-only resolution, exact cards.
+    let ar = cfg.auto_review().expect("auto_review block");
+    for model in ["fake-model", "fake-verifier"] {
+        assert!(
+            matches!(
+                ar.usd_rate_sources.get(model),
+                Some(UsdRateSource::Fetched { .. })
+            ),
+            "{model} must resolve from the fetched cache"
+        );
+    }
+    let rates = review_usd_rates(&cfg).expect("rates");
+    assert_eq!(rates.get("fake-model"), Some(&finder_card));
+    assert_eq!(rates.get("fake-verifier"), Some(&verifier_card));
+
+    let client = scripted824_client();
+    let (result, _capture) = run_engine(
+        &client,
+        &prep,
+        &h.tools,
+        &inputs(&cfg, LoopBudgets::default()),
+    )
+    .await
+    .expect("engine run");
+
+    let meta = &result.meta;
+    // Hand-computed at face legs: tool 1000×3e8 + 100×1.2e9 =
+    // 4.2e11 nano → 420 µUSD; final 2000×3e8 + 500×6e6 =
+    // 6.03e11 nano → 603 µUSD.
+    assert_eq!(
+        meta.finder_usd_micro,
+        Some(1023),
+        "fetched finder card judged USD stamps end-to-end"
+    );
+    // Verifier card: 4000×6e8 + 1000×1.2e7 + 200×2.4e9 =
+    // 2.892e12 nano → 2892 µUSD.
+    assert_eq!(meta.verifier_usd_micro, Some(2892));
+    // Synth judged at the finder card: 500×3e8 + 50×1.2e9 =
+    // 2.1e11 nano → 210 µUSD.
+    assert_eq!(meta.synth_usd_micro, Some(210));
+    assert_eq!(meta.leg_weight_stage, "reporting");
+    assert_eq!(meta.counted_face_tokens, Some(3600));
+    assert_eq!(
+        meta.weighted_charged_tokens,
+        Some(3600),
+        "reporting identity: weighted charged equals face counted"
+    );
+    assert_eq!(
+        meta.cached_read_tokens, 500,
+        "only the final finder reply read cache"
+    );
+
+    // Negative control: no cache, ceiling unset → fail-open
+    // load with no rates anywhere; the identical script stamps
+    // no USD, proving the stamps above came from fetched cards.
+    let bare_cfg = load824_cfg("usd824-bare", "  enabled: false\n", None, &gateway.uri());
+    assert!(
+        review_usd_rates(&bare_cfg).map_or(true, |m| m.is_empty()),
+        "control config carries no rate cards"
+    );
+    let client = scripted824_client();
+    let (result, _capture) = run_engine(
+        &client,
+        &prep,
+        &h.tools,
+        &inputs(&bare_cfg, LoopBudgets::default()),
+    )
+    .await
+    .expect("engine run without rates");
+    let meta = &result.meta;
+    assert_eq!(meta.finder_usd_micro, None);
+    assert_eq!(meta.verifier_usd_micro, None);
+    assert_eq!(meta.synth_usd_micro, None);
 }
 
 #[tokio::test]
