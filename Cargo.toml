@@ -675,6 +675,10 @@ name = "bare_help_test"
 path = "tests/cli/bare_help_test.rs"
 
 [[test]]
+name = "verifier_advisory_test"
+path = "tests/cli/verifier_advisory_test.rs"
+
+[[test]]
 name = "state_store_test"
 path = "tests/state/state_store_test.rs"
 
