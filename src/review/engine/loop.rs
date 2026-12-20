@@ -23,7 +23,9 @@
 //! Convergence nudges key off token spend and detector
 //! stalls — never rounds-left, since rounds are a backstop
 //! — and carry a daemon-side inventory of the lane's
-//! evidence so far (CAD-66 §3). Termination is otherwise
+//! evidence so far (CAD-66 §3). (The lab-gated L2 coverage
+//! prototype is the sole rounds-keyed exception; see
+//! `coverage_nudge_should_fire`.) Termination is otherwise
 //! purely model-volunteered and exhaustion becomes the
 //! common path at quadratic resend cost. On exhaustion
 //! exactly one forced final no-tools call asks for findings
