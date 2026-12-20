@@ -2810,7 +2810,7 @@ impl Config {
             rerun_command: DEFAULT_RERUN_COMMAND.to_string(),
             fork_policy: None,
             publication_mode: PublicationMode::Update,
-            engine: ReviewEngine::Oci,
+            engine: ReviewEngine::InProcess,
             require_ci_pass: true,
             cancel_if_merged: DEFAULT_CANCEL_IF_MERGED,
             show_spend: false,
