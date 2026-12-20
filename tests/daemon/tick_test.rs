@@ -1850,18 +1850,21 @@ async fn oci_reconcile_first_iteration_only_spares_cohort_straggler() {
 
 #[tokio::test]
 async fn run_with_config_long_lived_survives_secondary_rate_limit_403() {
-    // #801 survival pin (default poll): GitHub secondary
+    // #801 survival pin (discriminating): GitHub secondary
     // rate limits arrive as 403 + Retry-After. The client
-    // types them RateLimited, the tick records the
-    // observation and continues, and the long-lived loop
-    // stays alive across sustained secondary-limit polls —
-    // no error streak accrues — until cancellation.
+    // types them RateLimited, which the tick classifies as
+    // a non-fatal Ok outcome, so the loop's error streak
+    // never accrues. The StepClock jump past the 60-minute
+    // window is the discriminator: an untyped GitHubApi
+    // 403 regression would accrue a streak from the first
+    // poll and exit on the next tick after the jump.
     let base = tempfile::Builder::new()
         .prefix("caduceus-tick-loopsecondary-")
         .tempdir_in(std::env::current_dir().unwrap())
         .expect("tempdir");
     let root = base.path();
-    let cfg = tick_config(root, vec!["owner/r".to_string()], None, None);
+    let mut cfg = tick_config(root, vec!["owner/r".to_string()], None, None);
+    cfg.poll_interval_seconds = 1;
 
     let server = MockServer::start().await;
     Mock::given(method("GET"))
@@ -1875,7 +1878,6 @@ async fn run_with_config_long_lived_survives_secondary_rate_limit_403() {
         )
         .mount(&server)
         .await;
-    let mut cfg = cfg;
     cfg.api_base = server.uri();
 
     let pool = Arc::new(
@@ -1889,33 +1891,99 @@ async fn run_with_config_long_lived_survives_secondary_rate_limit_403() {
         )
         .with_per_repo_parallelism(4),
     );
+    let clock_cell = std::sync::Arc::new(std::sync::Mutex::new(chrono::Utc::now()));
+    let clock: std::sync::Arc<dyn caduceus::Clock> =
+        std::sync::Arc::new(StepClock(clock_cell.clone()));
     let token = CancellationToken::new();
     let joined = tokio::task::LocalSet::new()
         .run_until(async move {
-            let handle = tokio::task::spawn_local(caduceus::tick::run_with_config(
+            // Slow advancer (+1 fake second per 100ms real)
+            // keeps the cadence gate satisfied at poll=1.
+            let advancer_cell = clock_cell.clone();
+            tokio::task::spawn_local(async move {
+                loop {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    *advancer_cell.lock().expect("step clock mutex") +=
+                        chrono::Duration::seconds(1);
+                }
+            });
+            let handle = tokio::task::spawn_local(caduceus::tick::run_with_config_and_clock(
                 cfg.clone(),
                 pool,
                 token.clone(),
                 true,
+                clock,
             ));
-            tokio::time::sleep(Duration::from_millis(2500)).await;
+            // Phase 1: two paced polls (the cadence gate
+            // admits the second only once the fake clock
+            // passes the 120s Retry-After gate).
+            let deadline = std::time::Instant::now() + Duration::from_secs(120);
+            loop {
+                let requests = server.received_requests().await.unwrap_or_default();
+                let polls = requests
+                    .iter()
+                    .filter(|r| r.url.path() == "/repos/owner/r/issues")
+                    .count();
+                if polls >= 2 {
+                    break;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "secondary-limited polls did not accumulate"
+                );
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
             assert!(
                 !handle.is_finished(),
-                "loop must survive sustained secondary-rate-limit polls"
+                "typed rate-limit ticks must not exit the loop"
+            );
+            // Phase 2: jump far past the 60-minute error
+            // window. Typed RateLimited ticks return Ok, so
+            // no streak accrues and the loop survives; an
+            // untyped GitHubApi 403 regression would exit
+            // on the next tick here.
+            *clock_cell.lock().expect("step clock mutex") += chrono::Duration::seconds(7201);
+            let deadline = std::time::Instant::now() + Duration::from_secs(60);
+            loop {
+                let requests = server.received_requests().await.unwrap_or_default();
+                let polls = requests
+                    .iter()
+                    .filter(|r| r.url.path() == "/repos/owner/r/issues")
+                    .count();
+                if polls >= 3 {
+                    break;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "loop stopped polling after the window jump"
+                );
+                assert!(
+                    !handle.is_finished(),
+                    "loop must survive sustained typed rate limits across the window jump"
+                );
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
+            assert!(
+                !handle.is_finished(),
+                "loop must survive sustained typed rate limits across the window jump"
             );
             token.cancel();
-            tokio::time::timeout(Duration::from_secs(10), handle)
+            let outcome = tokio::time::timeout(Duration::from_secs(10), handle)
                 .await
                 .expect("loop must return promptly after cancellation")
-                .expect("loop task did not panic")
+                .expect("loop task did not panic");
+            let requests = server.received_requests().await.unwrap_or_default();
+            let polls = requests
+                .iter()
+                .filter(|r| r.url.path() == "/repos/owner/r/issues")
+                .count();
+            (outcome, polls)
         })
         .await;
-    assert!(matches!(joined, Ok(TickOutcome::Cancelled)), "{joined:?}");
-    let requests = server.received_requests().await.unwrap_or_default();
+    let (outcome, polls) = joined;
+    assert!(matches!(outcome, Ok(TickOutcome::Cancelled)), "{outcome:?}");
     assert!(
-        requests
-            .iter()
-            .any(|r| r.url.path() == "/repos/owner/r/issues"),
-        "the secondary-limited poll actually happened"
+        polls >= 3,
+        "sustained paced polls actually happened: {polls}"
     );
 }
