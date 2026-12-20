@@ -607,3 +607,73 @@ async fn load_fetches_catalog_when_stage_model_unresolvable() {
     let cache = load_pricing_cache(&state_dir).expect("startup fetch persisted cache");
     assert!(cache.is_fresh(chrono::Utc::now().timestamp()));
 }
+
+#[tokio::test]
+#[serial_test::serial]
+async fn tick_refresh_persist_failure_applies_fetched_and_throttles() {
+    use std::os::unix::fs::PermissionsExt;
+
+    reset_refresh_throttle_for_tests();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let state_dir = dir.path().join("state");
+    std::fs::create_dir_all(&state_dir).expect("state dir");
+    let stale = CachedPricing {
+        fetched_at_unix: chrono::Utc::now().timestamp() - 10 * 86_400,
+        models: BTreeMap::from([("finder-model".to_string(), card(1, 1, 1))]),
+    };
+    store_pricing_cache(&state_dir, &stale).expect("seed stale");
+    let config_path = dir.path().join("config.yaml");
+    let body = format!(
+        "worker_command: [\"python3\", \"/tmp/bridge.py\"]\n\
+         state_dir: \"{}\"\n\
+         reduced_containment_acknowledged: true\n\
+         auto_review:\n  usd_ceiling: 1.50\n",
+        state_dir.display()
+    );
+    std::fs::write(&config_path, body).expect("write config");
+    let env = RawEnv {
+        caduceus_llm_model: Some("finder-model".to_string()),
+        ..Default::default()
+    };
+    let mut cfg = Config::load_from_captured(&config_path, &env).expect("load");
+
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/v1/models"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "data": [entry("finder-model", "400000000", "7000000", "1300000000")]
+        })))
+        .mount(&server)
+        .await;
+    cfg.llm.base_url = Some(server.uri());
+
+    // Unwritable state dir: the cache persist (temp + rename)
+    // fails, but the fetched cards must still apply to this
+    // tick's in-memory map (mirroring the startup-fetch leg),
+    // and the failure must engage the throttle.
+    std::fs::set_permissions(&state_dir, std::fs::Permissions::from_mode(0o500))
+        .expect("chmod read-only");
+    maybe_refresh_pricing_cache(&mut cfg).await;
+    std::fs::set_permissions(&state_dir, std::fs::Permissions::from_mode(0o700))
+        .expect("chmod restore");
+
+    assert_eq!(
+        review_usd_rates(&cfg).and_then(|rates| rates.get("finder-model")),
+        Some(&card(400_000_000, 7_000_000, 1_300_000_000)),
+        "fetched cards apply even when persist fails"
+    );
+    assert_eq!(
+        load_pricing_cache(&state_dir)
+            .expect("cache file")
+            .models
+            .get("finder-model"),
+        Some(&card(1, 1, 1)),
+        "persist failure leaves the previous cache file intact"
+    );
+
+    // Throttled: an immediate second call issues no new request.
+    let before = server.received_requests().await.expect("requests").len();
+    maybe_refresh_pricing_cache(&mut cfg).await;
+    let after = server.received_requests().await.expect("requests").len();
+    assert_eq!(before, after, "store failure must engage the throttle");
+}

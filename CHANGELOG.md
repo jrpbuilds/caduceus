@@ -21,8 +21,8 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/).
 - **Automatic USD rates sourcing from the gateway catalog.**
   With a USD ceiling set, the daemon fetches per-model
   standard-rate cards from the gateway's models catalog (same
-  key, integer nano-USD legs) at loop start and lazily when the
-  cache ages past 24h, persisting them to
+  key, integer nano-USD legs) at loop start when the cache is
+  missing or past 24h, persisting them to
   `<state_dir>/pricing-cache.json` (0600); a stage model that
   resolves from no source triggers one startup fetch at load,
   and tick refreshes apply to the running daemon's in-memory

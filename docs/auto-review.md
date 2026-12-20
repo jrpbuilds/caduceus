@@ -529,10 +529,11 @@ the unpriced model.
 #### Automatic rates sourcing (gateway fetch)
 
 When a USD ceiling is set, the daemon also sources standard rates from
-the gateway itself: at loop start (and lazily on the first tick that
-finds the cache older than 24h) it GETs the OpenAI-compatible models
-catalog (`{base}/v1/models`, or `{base}/models` when the base already
-ends in `/v1`) with the same Bearer key as chat completions and
+the gateway itself: at loop start it GETs the OpenAI-compatible
+models catalog (`{base}/v1/models`, or `{base}/models` when the base
+already ends in `/v1`) when the cache is missing or older than 24h
+(lazily, on the first tick that finds it stale; throttled after
+failures), with the same Bearer key as chat completions, and
 persists the returned per-model nano-USD cards to
 `<state_dir>/pricing-cache.json` (0600). If a stage model still
 does not resolve at load (no override, no cache card), load

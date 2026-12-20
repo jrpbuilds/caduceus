@@ -31,9 +31,10 @@
 //! does not resolve at load triggers one startup fetch (so a
 //! model swap with no hand-written rates and no cache entry
 //! does not fail closed before any tick could run); the
-//! daemon also refreshes at loop start and lazily on the
-//! first tick that finds the cache older than 24h (throttled
-//! process-wide) and applies the cache to its in-memory map,
+//! daemon also refreshes at loop start when the cache is
+//! missing or older than 24h (lazily, on the first tick that
+//! finds it stale; throttled process-wide after failures) and
+//! applies the cache to its in-memory map,
 //! reusing the chat client's
 //! auth/timeout/bounded-body/scrub discipline — the API key is
 //! already registered in the scrub set at client construction.
@@ -331,14 +332,16 @@ pub fn apply_pricing_cache(ar: &mut AutoReviewConfig, cache: &CachedPricing) {
 }
 
 /// Refresh the on-disk gateway pricing cache when the daemon's
-/// USD governor needs it, then apply the cache file to this
-/// tick's in-memory resolved map. The refresh leg runs only
-/// when a USD ceiling is set (the one configuration whose
-/// resolution depends on fetched cards), the cache is missing
-/// or older than the TTL, and the failed-attempt throttle has
-/// expired. Best-effort by design — every failure keeps the
-/// previous cache (stale still binds) and logs once per
-/// attempt; never fails the tick. The apply leg matters
+/// USD governor needs it, then apply the resulting cache to
+/// this tick's in-memory resolved map. The refresh leg runs
+/// only when a USD ceiling is set (the one configuration
+/// whose resolution depends on fetched cards), the cache is
+/// missing or older than the TTL, and the failed-attempt
+/// throttle has expired. Best-effort by design — every
+/// failure keeps the previous cache file (stale still binds)
+/// and logs once per attempt; a persist failure still
+/// applies the fetched cards for this tick (and throttles
+/// the retry); never fails the tick. The apply leg matters
 /// because the long-lived loop reuses one startup-loaded
 /// `Config`: without it a successful refetch would only take
 /// effect at the next process restart.
@@ -346,6 +349,10 @@ pub async fn maybe_refresh_pricing_cache(cfg: &mut crate::infra::config::Config)
     if crate::infra::config::review_usd_ceiling_micro(cfg).is_none() {
         return;
     }
+    // One cache read per tick: the apply leg below consumes
+    // this copy (or the freshly fetched replacement) instead
+    // of re-reading the file.
+    let mut cache = load_pricing_cache(&cfg.state_dir);
     if let Some(base_url) = cfg
         .llm
         .base_url
@@ -354,24 +361,30 @@ pub async fn maybe_refresh_pricing_cache(cfg: &mut crate::infra::config::Config)
         .filter(|v| !v.is_empty())
     {
         let now_unix = chrono::Utc::now().timestamp();
-        let needs = match load_pricing_cache(&cfg.state_dir) {
-            Some(cache) => !cache.is_fresh(now_unix),
+        let needs = match &cache {
+            Some(cached) => !cached.is_fresh(now_unix),
             None => true,
         };
         if needs && !refresh_throttled() {
             match fetch_pricing_cards(base_url, cfg.llm.api_key.as_deref(), FETCH_TIMEOUT).await {
                 Ok(models) if !models.is_empty() => {
-                    let cache = CachedPricing {
+                    let fresh = CachedPricing {
                         fetched_at_unix: now_unix,
                         models,
                     };
-                    if let Err(err) = store_pricing_cache(&cfg.state_dir, &cache) {
+                    if let Err(err) = store_pricing_cache(&cfg.state_dir, &fresh) {
                         tracing::warn!(
                             event = "usd_pricing_cache_store_failed",
                             error = %err,
-                            "fetched pricing cards could not be persisted; next load resolves from the previous cache"
+                            "fetched pricing cards could not be persisted; applying them for this tick only"
                         );
+                        note_failed_attempt();
                     }
+                    // Apply from the fetched value below, not
+                    // the file: a persist failure must not
+                    // discard fresh cards for this tick
+                    // (mirrors the load-time startup fetch).
+                    cache = Some(fresh);
                 }
                 Ok(_) => {
                     tracing::warn!(
@@ -391,7 +404,7 @@ pub async fn maybe_refresh_pricing_cache(cfg: &mut crate::infra::config::Config)
             }
         }
     }
-    if let Some(cache) = load_pricing_cache(&cfg.state_dir) {
+    if let Some(cache) = cache {
         if let Some(ar) = cfg.auto_review_mut() {
             apply_pricing_cache(ar, &cache);
         }
