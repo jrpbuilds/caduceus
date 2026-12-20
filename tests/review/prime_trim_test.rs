@@ -200,3 +200,65 @@ fn prime_trim_is_prefix_not_first_fit() {
         "later file still named as stub"
     );
 }
+
+#[test]
+fn prime_trim_orders_source_before_fixture_bulk() {
+    // Fast-follow (#747): prep order is churn-descending, so a
+    // huge fixture diff otherwise rides verbatim first (the
+    // first-file exemption) and crowds source out of the
+    // budget. Under the trim, path-class order puts source
+    // first and the fixture bulk stubs.
+    let mut files = vec![changed(
+        "tests/eval/fixtures/bulk/prep.json",
+        diff_with_marker("FIXTURE-BULK", 300 * 1024),
+        8000,
+    )];
+    for i in 0..3 {
+        files.push(changed(
+            &format!("src/s{i}.rs"),
+            diff_with_marker(&format!("SOURCE{i}"), 1024),
+            10,
+        ));
+    }
+    let user = user_of(&bundle(files));
+    for i in 0..3 {
+        assert!(user.contains(&format!("SOURCE{i}")), "source {i} verbatim");
+    }
+    assert!(
+        !user.contains("FIXTURE-BULK"),
+        "fixture bulk stubbed, not verbatim"
+    );
+    assert!(user.contains("prime trimmed"), "stub marker present");
+    let source_pos = user.find("SOURCE0").expect("source rendered");
+    let fixture_pos = user
+        .find("tests/eval/fixtures/bulk/prep.json")
+        .expect("fixture stub named");
+    assert!(
+        source_pos < fixture_pos,
+        "source sections precede the fixture stub"
+    );
+}
+
+#[test]
+fn prime_ordering_inactive_below_trim_threshold() {
+    // Fast-follow identity: below the trim threshold the
+    // ordering is not applied — prep order (fixture first)
+    // is preserved verbatim, so small reviews render
+    // byte-identical to the pre-ordering assembly.
+    let files = vec![
+        changed(
+            "tests/eval/fixtures/bulk/prep.json",
+            diff_with_marker("FIXTURE-SMALL", 64),
+            5,
+        ),
+        changed("src/a.rs", diff_with_marker("SOURCE-A", 64), 5),
+    ];
+    let user = user_of(&bundle(files));
+    let fixture_pos = user.find("FIXTURE-SMALL").expect("fixture verbatim");
+    let source_pos = user.find("SOURCE-A").expect("source verbatim");
+    assert!(
+        fixture_pos < source_pos,
+        "prep order preserved when trim inactive"
+    );
+    assert!(!user.contains("prime trimmed"), "no stubs under threshold");
+}

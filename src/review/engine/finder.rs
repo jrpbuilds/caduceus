@@ -842,6 +842,30 @@ fn tail_sample_bytes(text: &str, cap: usize) -> String {
     text[start..].to_string()
 }
 
+/// Prime path class for the large-diff ordering (#747
+/// fast-follow): fixture/lockfile/vendor/generated bulk (2)
+/// rides last under the trim budget, tests (1) next, real
+/// source (0) first. Classification reuses prep's path skip
+/// authority plus the `fixtures` path component.
+fn prime_path_class(path: &str) -> u8 {
+    if path.split('/').any(|component| component == "fixtures")
+        || matches!(
+            super::prep::classify_path_skip(path),
+            Some(
+                super::prep::SkipReason::Lockfile
+                    | super::prep::SkipReason::Vendor
+                    | super::prep::SkipReason::Generated
+            )
+        )
+    {
+        return 2;
+    }
+    if super::static_analysis::is_test_path(path) {
+        return 1;
+    }
+    0
+}
+
 /// Build the two finder messages. File sections for deletions
 /// sort after additions/modifications and drop from the tail
 /// first when the prompt budget binds (M14). Large-diff
@@ -919,20 +943,32 @@ pub fn build_messages(
     // Additions/modifications first; deletions last (tail-drop).
     let mut files: Vec<&super::prep::ChangedFile> = prep.changed_files.iter().collect();
     files.sort_by_key(|f| u8::from(f.status == 'D'));
+    // Large-diff prime trim (#747 candidate): active only past
+    // the B1 bucket edges (the same files/churn bounds
+    // `LoopBudgets::tiered` selects B2/B3 on); B0/B1 primes
+    // keep the pre-candidate assembly unchanged.
+    let prime_trim = prep.changed_files.len() > 15 || prep.reviewable_churn() > 1500;
+    if prime_trim {
+        // Path-class order under the trim (#747 fast-follow):
+        // source before tests before fixture/lockfile/vendor
+        // bulk, so bulk bytes cannot crowd source out of the
+        // verbatim budget by prep (churn-descending) luck.
+        // Stable: prep order within each class, deletions last
+        // within class (the sort above ran first). Inactive
+        // primes never reorder — byte-identical assembly.
+        files.sort_by_key(|f| prime_path_class(&f.path));
+    }
 
     let mut user = sections.join("\n\n");
     // The 2 MiB ceiling covers the WHOLE prompt (system rides
     // first, N6): file sections budget against what remains.
     let user_budget = MAX_PROMPT_BYTES.saturating_sub(system.len());
-    // Large-diff prime trim (#747 candidate): active only past
-    // the B1 bucket edges (the same files/churn bounds
-    // `LoopBudgets::tiered` selects B2/B3 on); B0/B1 primes
-    // keep the pre-candidate assembly unchanged. Applied
+    // Large-diff prime trim (#747 candidate), applied
     // uniformly — the untrusted zone is lane-identical, so no
     // lane is skipped or singled out — and overflow files stay
     // named (stub) rather than omitted, with read tools as
-    // the depth path.
-    let prime_trim = prep.changed_files.len() > 15 || prep.reviewable_churn() > 1500;
+    // the depth path. (`prime_trim` computed above, with the
+    // path-class ordering it gates.)
     let mut omitted = 0usize;
     let mut stubbed = 0usize;
     let mut diff_bytes = 0usize;
