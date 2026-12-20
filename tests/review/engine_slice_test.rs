@@ -2919,21 +2919,15 @@ async fn semantic_drop_label_redacts_and_flattens() {
 
 #[tokio::test]
 async fn single_shot_repair_note_wording_bound_and_position() {
-    // #505 finder-echo residual, single-shot side.
+    // #829 F1 finder echo, single-shot side.
     //
-    // FLAGGED DISCREPANCY (deliberately not pinned here): the
-    // single-shot repair (`run_finder_single` in finder.rs)
-    // appends only the user repair note — it does NOT echo the
-    // failed assistant reply before the note, unlike both loop
-    // repair sites in loop.rs, which push
-    // `ChatMessage::assistant(content)` first (loop echo pinned
-    // in engine_loop_test.rs). Spec m2 remainder, tracked on
-    // #505. The assertions below pin only properties of the
-    // note itself that must survive the echo fix: role,
-    // last-position, wording, embedded error/reasons, and the
-    // 2048-byte bound. When the echo lands, extend this test
-    // to assert the failed reply verbatim immediately before
-    // the note, mirroring the loop pins.
+    // The single-shot repair (`run_finder_single` in finder.rs)
+    // now echoes the failed assistant reply verbatim before
+    // the note, at parity with both loop repair sites in
+    // loop.rs (loop echo pinned in engine_loop_test.rs). This
+    // test pins the echo's role/position/content alongside the
+    // note properties: role, last-position, wording, embedded
+    // error/reasons, and the 2048-byte bound.
     let root = tempdir("slice-repair-note");
     let h = harness(&root, false).await;
     let prep = prep_for(&h).await;
@@ -2965,7 +2959,7 @@ async fn single_shot_repair_note_wording_bound_and_position() {
         "aggregate excess counting preserves exact total: {}",
         review.summary
     );
-    let (is_user, note) = {
+    let (is_user, note, echo_is_assistant_verbatim) = {
         let requests = client.requests.lock().expect("lock");
         let repair = requests
             .iter()
@@ -2978,12 +2972,18 @@ async fn single_shot_repair_note_wording_bound_and_position() {
             })
             .expect("repair request");
         let note_msg = repair.messages.last().expect("repair messages");
+        let echo_msg = &repair.messages[repair.messages.len() - 2];
         (
             note_msg.role == Role::User,
             note_msg.content.clone().expect("note content"),
+            echo_msg.role == Role::Assistant && echo_msg.content.as_deref() == Some(doc.as_str()),
         )
     };
     assert!(is_user, "repair note is a user message");
+    assert!(
+        echo_is_assistant_verbatim,
+        "failed reply echoed verbatim immediately before the repair note (loop parity)"
+    );
     assert!(
         note.starts_with("Your previous reply could not be used: all candidates dropped ("),
         "single-shot all-dropped wording: {note}"
@@ -3067,5 +3067,53 @@ async fn single_shot_repair_note_wording_bound_and_position() {
              schema; cite evidence pointers only inside the diff."
         ),
         "repair instruction suffix intact: {note}"
+    );
+}
+
+#[tokio::test]
+async fn single_shot_decode_failure_echoes_failed_reply_before_note() {
+    // F1 decode branch (#829): a malformed single-shot reply is
+    // echoed verbatim immediately before the repair note on
+    // the retry request, mirroring the loop-side decode echo.
+    let root = tempdir("slice-repair-echo-decode");
+    let h = harness(&root, false).await;
+    let prep = prep_for(&h).await;
+    let garbage = "this is not a findings document";
+    let client = laned_fake(
+        vec![],
+        vec![json_response(garbage), json_response("{\"findings\":[]} ")],
+        vec![],
+        vec![],
+    );
+    let (_result, _capture) = run_engine(&client, &prep, &h.tools, &inputs(&h.cfg))
+        .await
+        .expect("decode repair completes");
+    let requests = client.requests.lock().expect("lock");
+    let repair = requests
+        .iter()
+        .find(|r| {
+            r.messages.iter().any(|m| {
+                m.content
+                    .as_deref()
+                    .is_some_and(|c| c.contains("Your previous reply could not be used:"))
+            })
+        })
+        .expect("repair request");
+    let note_msg = repair.messages.last().expect("note last");
+    let echo_msg = &repair.messages[repair.messages.len() - 2];
+    assert_eq!(echo_msg.role, Role::Assistant);
+    assert_eq!(
+        echo_msg.content.as_deref(),
+        Some(garbage),
+        "failed reply echoed verbatim before the note"
+    );
+    assert_eq!(note_msg.role, Role::User);
+    assert!(
+        note_msg
+            .content
+            .as_deref()
+            .is_some_and(|c| c.contains("Your previous reply could not be used:")),
+        "repair note follows the echo: {:?}",
+        note_msg.content
     );
 }
