@@ -8,7 +8,7 @@ use caduceus::infra::config::{
 };
 use caduceus::infra::error::{CaduceusError, CaduceusResult};
 use caduceus::llm::client::ChatClient;
-use caduceus::llm::pricing::{store_pricing_cache, CachedPricing};
+use caduceus::llm::pricing::{store_pricing_cache, CachedPricing, PRICING_CACHE_SCHEMA_VERSION};
 use caduceus::llm::types::{ChatRequest, ChatResponse, ToolCall};
 use caduceus::repo::mirror::BareMirror;
 use caduceus::review::engine::capture::{
@@ -5180,6 +5180,7 @@ fn usd824_card(input_nano: u64, cache_read_nano: u64, output_nano: u64) -> UsdRa
         output_nano,
         reasoning_nano: None,
         long_context: None,
+        context_tiers: Vec::new(),
     }
 }
 
@@ -5308,6 +5309,7 @@ async fn fetched_only_rates_stamp_judged_usd_in_process() {
     let finder_card = usd824_card(300_000_000, 6_000_000, 1_200_000_000);
     let verifier_card = usd824_card(600_000_000, 12_000_000, 2_400_000_000);
     let cache = CachedPricing {
+        schema_version: PRICING_CACHE_SCHEMA_VERSION,
         fetched_at_unix: chrono::Utc::now().timestamp(),
         models: std::collections::BTreeMap::from([
             ("fake-model".to_string(), finder_card.clone()),

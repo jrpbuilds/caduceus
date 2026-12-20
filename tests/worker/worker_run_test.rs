@@ -933,7 +933,9 @@ async fn worker_run_stamps_usd_from_fetched_posture_wire() {
         review_usd_ceiling_micro, review_usd_rates, Config as HostConfig, RawEnv, UsdRateSource,
         UsdRates,
     };
-    use caduceus::llm::pricing::{store_pricing_cache, CachedPricing};
+    use caduceus::llm::pricing::{
+        store_pricing_cache, CachedPricing, PRICING_CACHE_SCHEMA_VERSION,
+    };
     use caduceus::review::TokenUsage;
     use std::collections::BTreeMap;
 
@@ -1031,6 +1033,7 @@ async fn worker_run_stamps_usd_from_fetched_posture_wire() {
         output_nano: 2_000_000_000,
         reasoning_nano: None,
         long_context: None,
+        context_tiers: Vec::new(),
     };
     let override_card = UsdRates {
         input_nano: 2_000_000_000,
@@ -1039,8 +1042,10 @@ async fn worker_run_stamps_usd_from_fetched_posture_wire() {
         output_nano: 4_000_000_000,
         reasoning_nano: None,
         long_context: None,
+        context_tiers: Vec::new(),
     };
     let cache = CachedPricing {
+        schema_version: PRICING_CACHE_SCHEMA_VERSION,
         fetched_at_unix: chrono::Utc::now().timestamp(),
         models: BTreeMap::from([("fixture-model".to_string(), fetched_card.clone())]),
     };
