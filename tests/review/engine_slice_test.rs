@@ -3128,3 +3128,54 @@ async fn single_shot_decode_failure_echoes_failed_reply_before_note() {
         note_msg.content
     );
 }
+
+#[tokio::test]
+async fn finder_prompt_caps_prior_findings_at_100() {
+    // C4 (finder seam): the finder prompt echoes at most the
+    // first 100 prior findings (finder.rs take(100) — a
+    // hardcoded literal, pinned here against drift).
+    let root = tempdir("slice-prior-cap");
+    let h = harness_multi(
+        &root,
+        &[(
+            "src/main.rs",
+            "fn main() {}\n",
+            "fn main() { println!(\"x\"); }\n",
+        )],
+    )
+    .await;
+    let mut prep = prep_for(&h).await;
+    prep.prior_findings = (0..150)
+        .map(|i| caduceus::review::engine::prep::PriorFinding {
+            id: format!("prior-{i:03}"),
+            severity: Severity::Warning,
+            category: caduceus::review::Category::Correctness,
+            title: format!("prior-title-{i:03}"),
+            path: Some("src/a.rs".to_string()),
+            line: Some(1),
+        })
+        .collect();
+    let client = laned_fake(vec![], vec![], vec![], vec![]);
+    let (_result, _capture) = run_engine(&client, &prep, &h.tools, &inputs(&h.cfg))
+        .await
+        .expect("engine run");
+    let requests = client.requests.lock().expect("lock");
+    let joined: String = requests
+        .iter()
+        .flat_map(|r| r.messages.iter())
+        .filter_map(|m| m.content.as_deref())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        joined.contains("prior-title-099"),
+        "100th prior finding echoed"
+    );
+    assert!(
+        !joined.contains("prior-title-100"),
+        "101st prior finding must not be echoed"
+    );
+    assert!(
+        !joined.contains("prior-title-149"),
+        "tail prior findings must not be echoed"
+    );
+}
