@@ -519,3 +519,53 @@ fn legweight_tokens_line_s1_reporting_and_migrated() {
         "migrated rows omit the Cached segment:\n{out}"
     );
 }
+
+#[test]
+fn legweight_tokens_line_untracked_fields_render_dash() {
+    // Gen-2 #815 warning: pooled usage present but a field
+    // untracked renders `—` for that segment — never a
+    // synthesized zero — while tracked segments and the
+    // stamped Cached segment still render.
+    let mut no_prompt = meta_with(
+        Some(2_970_000),
+        2_470_000,
+        Some(2_970_000),
+        "reporting",
+        0,
+        0,
+    );
+    no_prompt
+        .usage
+        .as_mut()
+        .expect("usage present")
+        .prompt_tokens = None;
+    let out = render(&no_prompt);
+    assert!(
+        out.contains("Input — · Output 50 · Cached 2,470,000"),
+        "untracked prompt renders dash:\n{out}"
+    );
+    assert!(!out.contains("Input 0"), "never a synthesized zero:\n{out}");
+
+    let mut no_completion = meta_with(
+        Some(2_970_000),
+        2_470_000,
+        Some(2_970_000),
+        "reporting",
+        0,
+        0,
+    );
+    no_completion
+        .usage
+        .as_mut()
+        .expect("usage present")
+        .completion_tokens = None;
+    let out = render(&no_completion);
+    assert!(
+        out.contains("Input 100 · Output — · Cached 2,470,000"),
+        "untracked completion renders dash:\n{out}"
+    );
+    assert!(
+        !out.contains("Output 0"),
+        "never a synthesized zero:\n{out}"
+    );
+}

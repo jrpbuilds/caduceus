@@ -1135,7 +1135,7 @@ pub fn render_sticky_comment_v3(input: &RenderInputV3<'_>) -> String {
             // read coverage was incomplete. Shared by the
             // Total row and the tokens line below so the two
             // renderings cannot drift (gen-1 #815 suggestion).
-            let stamped_cached = |meta: &crate::review::RunMetaV3| -> Option<String> {
+            let stamped_cached = || -> Option<String> {
                 meta.counted_face_tokens.as_ref().map(|_| {
                     let marker = if meta.cached_read_incomplete_n > 0 {
                         "~"
@@ -1149,7 +1149,7 @@ pub fn render_sticky_comment_v3(input: &RenderInputV3<'_>) -> String {
                     )
                 })
             };
-            let total_cached = stamped_cached(meta).unwrap_or_else(|| "—".to_string());
+            let total_cached = stamped_cached().unwrap_or_else(|| "—".to_string());
             if show_usd {
                 footer.push_str(&format!(
                     "| **Total** | | **{}** | **{}** | **${}** |\n",
@@ -1201,7 +1201,7 @@ pub fn render_sticky_comment_v3(input: &RenderInputV3<'_>) -> String {
                 segments.push(format!("Input {}", cell(usage.prompt_tokens)));
                 segments.push(format!("Output {}", cell(usage.completion_tokens)));
             }
-            if let Some(cached) = stamped_cached(meta) {
+            if let Some(cached) = stamped_cached() {
                 segments.push(format!("Cached {cached}"));
             }
             if !segments.is_empty() {
