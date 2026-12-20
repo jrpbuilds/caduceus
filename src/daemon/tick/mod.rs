@@ -311,7 +311,10 @@ pub async fn run_with_config(
 /// advance wall-clock time between iterations without
 /// real sleeps; production passes [`SystemClock`] via
 /// [`run_with_config`]. Pace sleeps stay real
-/// (`tokio::time::sleep`), so poll cadence is unaffected.
+/// (`tokio::time::sleep`), so iteration cadence is
+/// unaffected; the cadence gate also reads
+/// `services.clock`, so gate-aware poll timing follows
+/// the injected clock.
 pub async fn run_with_config_and_clock(
     cfg: Config,
     pool: Arc<Pool>,
