@@ -461,6 +461,18 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/).
 
 ### Fixed
 
+- **OCI startup recovery no longer kills still-running loop runs.**
+  Step 3.1 reconciliation ran on every long-lived tick iteration,
+  so the first iteration after a run's cohort-mates finished
+  stopped containers the retained join set still supervised
+  (SIGTERM → 10 s grace → SIGKILL, exit 137). Recovery now runs
+  on the first iteration only (one-shot invocations still
+  reconcile), and each teardown now logs an
+  `oci_reconcile_teardown` warning with run id, container id, row
+  state, and reason. Fold-in: `DiskPressureGuard` now swaps in a
+  fresh watchdog root token on Breached→Healthy recovery (tokens
+  minted during a breach stay cancelled), so post-recovery runs
+  are no longer born-cancelled.
 - **`caduceus run --loop` no longer crash-loops on transient tick
   failures.** A tick error in long-lived mode previously exited
   the process, so a GitHub secondary rate limit (plain 403)

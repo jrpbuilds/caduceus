@@ -34,6 +34,7 @@ use std::path::{Path, PathBuf};
 use std::sync::RwLock;
 
 use tokio_util::sync::CancellationToken;
+use tracing::{info, warn};
 
 use crate::infra::config::Config;
 use crate::infra::error::{CaduceusError, CaduceusResult};
@@ -199,16 +200,18 @@ pub fn transition(
     }
 }
 
-/// Arc-shareable watchdog guard. The only shared state is the
+/// Arc-shareable watchdog guard. The shared state is the
 /// `RwLock<PressureState>` verdict and the internal root
-/// [`CancellationToken`]; `refresh` is idempotent and [`transition`]
-/// is pure, so concurrent OCI runs observe a consistent verdict.
+/// [`CancellationToken`] (behind its own `RwLock` so recovery can
+/// swap in a fresh, un-cancelled root); `refresh` is idempotent
+/// and [`transition`] is pure, so concurrent OCI runs observe a
+/// consistent verdict.
 #[derive(Debug)]
 pub struct DiskPressureGuard {
     enabled: bool,
     reserved_bytes: u64,
     state: RwLock<PressureState>,
-    root_token: CancellationToken,
+    root_token: RwLock<CancellationToken>,
 }
 
 impl DiskPressureGuard {
@@ -227,7 +230,7 @@ impl DiskPressureGuard {
             enabled,
             reserved_bytes: reserved_mb.saturating_mul(1024 * 1024),
             state: RwLock::new(PressureState::Healthy),
-            root_token: CancellationToken::new(),
+            root_token: RwLock::new(CancellationToken::new()),
         }
     }
 
@@ -237,7 +240,7 @@ impl DiskPressureGuard {
             enabled: false,
             reserved_bytes: 0,
             state: RwLock::new(PressureState::Healthy),
-            root_token: CancellationToken::new(),
+            root_token: RwLock::new(CancellationToken::new()),
         }
     }
 
@@ -249,20 +252,50 @@ impl DiskPressureGuard {
     /// Fold a fresh sample set into the verdict. On a
     /// Healthy→Breached transition the internal root token is
     /// cancelled, which terminates in-flight OCI work through the
-    /// linked per-run watchdog tokens. Tokens are never un-cancelled:
-    /// recovery only re-enables *new* dispatch; already-terminated
-    /// runs stay terminated.
+    /// linked per-run watchdog tokens. On Breached→Healthy the
+    /// root token is swapped for a fresh one: tokens already
+    /// issued stay cancelled (terminated runs stay terminated),
+    /// but tokens minted after recovery are not born-cancelled.
+    /// Both transitions are logged — a breach that cancels runs
+    /// must never be silent.
     pub fn refresh(&self, samples: &[DiskSample]) {
         if !self.enabled {
             return;
         }
         let mut state = self.state.write().expect("disk watchdog lock");
         let next = transition(&state, samples, self.reserved_bytes, DISK_HYSTERESIS_BYTES);
-        if matches!(
-            (&*state, &next),
-            (PressureState::Healthy, PressureState::Breached { .. })
-        ) {
-            self.root_token.cancel();
+        match (&*state, &next) {
+            (
+                PressureState::Healthy,
+                PressureState::Breached {
+                    device_id,
+                    path,
+                    free_bytes,
+                    reserved_bytes,
+                },
+            ) => {
+                warn!(
+                    event = "disk_pressure_breached",
+                    device_id,
+                    path = %path,
+                    free_bytes,
+                    reserved_bytes,
+                    "host disk below reserve; cancelling watchdog root token (in-flight OCI runs terminate, new dispatch refused)"
+                );
+                self.root_token
+                    .read()
+                    .expect("disk watchdog root lock")
+                    .cancel();
+            }
+            (PressureState::Breached { .. }, PressureState::Healthy) => {
+                info!(
+                    event = "disk_pressure_recovered",
+                    "host disk reserve recovered; fresh watchdog root token installed (previously issued tokens stay cancelled)"
+                );
+                *self.root_token.write().expect("disk watchdog root lock") =
+                    CancellationToken::new();
+            }
+            _ => {}
         }
         *state = next;
     }
@@ -291,10 +324,15 @@ impl DiskPressureGuard {
         }
     }
 
-    /// A child of the internal root token, for linking into an OCI
-    /// run's lifecycle. Cancelling the root (on breach) cancels every
-    /// child; cancelling a child never affects the root or siblings.
+    /// A child of the current internal root token, for linking into
+    /// an OCI run's lifecycle. Cancelling the root (on breach)
+    /// cancels every child issued from it; cancelling a child never
+    /// affects the root or siblings. After a recovery swap, new
+    /// children link to the fresh root and start un-cancelled.
     pub fn watchdog_token(&self) -> CancellationToken {
-        self.root_token.child_token()
+        self.root_token
+            .read()
+            .expect("disk watchdog root lock")
+            .child_token()
     }
 }
