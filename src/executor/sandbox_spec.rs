@@ -79,10 +79,21 @@ pub const CONDITIONAL_ENV_KEYS: &[&str] = &[
     "CADUCEUS_SANDBOX_VERIFIER_MODEL",
 ];
 
-/// The dedicated worker LLM key name (slice 1, #710). Routed by
-/// the same-name `pass_env` leg; equality with the host key
-/// `CADUCEUS_LLM_API_KEY` is refused at load (C3 hard refusal).
+/// The worker LLM key name (slice 1, #710). Routed by the
+/// same-name `pass_env` leg. When the dedicated worker value is
+/// unset (or empty) in the daemon environment, the host key
+/// [`HOST_LLM_API_KEY_ENV`] value is copied into this slot at
+/// resolve time (host-key reuse, operator direction); a set
+/// worker value always wins. Equality with the host key loads
+/// (the former C3 distinct-key refusal is removed — see the
+/// config guard in `infra::config` and `docs/auto-review.md`).
 pub const WORKER_LLM_API_KEY_ENV: &str = "CADUCEUS_WORKER_LLM_API_KEY";
+
+/// The host LLM key name. Consulted by the resolver ONLY as the
+/// copy source for an unset worker slot above; the host name
+/// itself is denied in `sandbox.pass_env` and is never emitted
+/// into the worker environment under its own name.
+pub const HOST_LLM_API_KEY_ENV: &str = "CADUCEUS_LLM_API_KEY";
 
 // ---------------------------------------------------------------------------
 // Public types
@@ -766,7 +777,12 @@ pub fn resolve_with_env(
     //     `pass_env` resolution (spec R4, FROZEN v1): each entry is
     //     an EXACT daemon-environment variable name. PRESENT ⇒ its
     //     value is included; ABSENT ⇒ a typed error FAILS the run
-    //     BEFORE container create — never warn-and-skip. The shared
+    //     BEFORE container create — never warn-and-skip. One
+    //     deliberate exception: an unset (or empty) worker key
+    //     entry copies the host `CADUCEUS_LLM_API_KEY` value into
+    //     the worker slot (host-key reuse, operator direction) —
+    //     the copied value is emitted under the worker name only
+    //     and passes the same validation below. The shared
     //     `denied_name` authority is re-applied defensively here
     //     (a denied name is refused regardless of presence), and
     //     values must be valid UTF-8 free of `\n`/`\r` because the
@@ -781,7 +797,29 @@ pub fn resolve_with_env(
                  daemon-internal name"
             )));
         }
+        // Host-key reuse for the worker slot: a set (non-empty)
+        // worker value always wins; when it is unset or empty,
+        // copy the host key value instead. Empty counts as unset
+        // here only — an empty value for any other entry keeps
+        // the frozen PRESENT semantics below. Both-absent fails
+        // loud naming both source names, never a value.
         let value = match parent_env.get(name_os) {
+            Some(value) if !(name == WORKER_LLM_API_KEY_ENV && value.is_empty()) => value,
+            _ if name == WORKER_LLM_API_KEY_ENV => {
+                match parent_env
+                    .get(OsStr::new(HOST_LLM_API_KEY_ENV))
+                    .filter(|value| !value.is_empty())
+                {
+                    Some(value) => value,
+                    None => {
+                        return Err(CaduceusError::Config(format!(
+                            "sandbox.pass_env name {name} not present in daemon \
+                             environment (set CADUCEUS_WORKER_LLM_API_KEY, or \
+                             CADUCEUS_LLM_API_KEY to reuse the host key)"
+                        )));
+                    }
+                }
+            }
             Some(value) => value,
             None => {
                 return Err(CaduceusError::Config(format!(

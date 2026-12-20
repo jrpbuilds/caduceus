@@ -211,7 +211,7 @@ fn host_llm_keys_still_denied_in_pass_env() {
 }
 
 /// The worker key name passes the deny union and loads when its
-/// value differs from the host key (C3 distinct leg).
+/// value differs from the host key (dedicated-key leg).
 #[test]
 fn worker_llm_key_name_allowed_when_distinct() {
     temp_env::with_var("CADUCEUS_LLM_API_KEY", Some("host-key-value"), || {
@@ -230,17 +230,58 @@ fn worker_llm_key_name_allowed_when_distinct() {
     });
 }
 
-/// C3 hard refusal: worker key equal to the host key refuses at
-/// load, naming the equality — never either value.
+/// Host-key reuse (operator direction; removes the former C3
+/// distinct-key hard refusal): worker key equal to the host key
+/// loads normally — one shared key is the supported setup.
 #[test]
-fn worker_key_equal_to_host_key_is_refused_without_leaking_values() {
+fn worker_key_equal_to_host_key_loads() {
     temp_env::with_var("CADUCEUS_LLM_API_KEY", Some("shared-secret-value"), || {
         temp_env::with_var(
             "CADUCEUS_WORKER_LLM_API_KEY",
             Some("shared-secret-value"),
             || {
+                let cfg = load(&with_pass_env("\"CADUCEUS_WORKER_LLM_API_KEY\""))
+                    .expect("equal worker/host keys must load (host-key reuse)");
+                assert_eq!(
+                    cfg.sandbox().pass_env,
+                    vec!["CADUCEUS_WORKER_LLM_API_KEY".to_string()]
+                );
+            },
+        )
+    });
+}
+
+/// Host-key reuse copy source: worker key unset with the host
+/// key set loads (the resolver copies the host value into the
+/// worker slot at resolve time; pinning that copy lives in
+/// `sandbox_spec_env_test.rs`).
+#[test]
+fn worker_key_unset_with_host_key_set_loads() {
+    temp_env::with_var("CADUCEUS_LLM_API_KEY", Some("host-key-value"), || {
+        temp_env::with_var("CADUCEUS_WORKER_LLM_API_KEY", None::<&str>, || {
+            load(&with_pass_env("\"CADUCEUS_WORKER_LLM_API_KEY\""))
+                .expect("worker unset + host set must load (copy source present)");
+        })
+    });
+}
+
+/// Both sources absent: load fails loud, naming both variables
+/// and carrying-side set requirement — never either value (there
+/// is none to leak). Empty counts as unset, matching the
+/// resolver. Without the worker key in `pass_env` the same
+/// daemon environment loads normally.
+#[test]
+fn worker_key_refused_when_both_keys_unset() {
+    for (host, worker) in [
+        (None::<&str>, None::<&str>),
+        (Some(""), None::<&str>),
+        (None::<&str>, Some("")),
+        (Some(""), Some("")),
+    ] {
+        temp_env::with_var("CADUCEUS_LLM_API_KEY", host, || {
+            temp_env::with_var("CADUCEUS_WORKER_LLM_API_KEY", worker, || {
                 let err = load(&with_pass_env("\"CADUCEUS_WORKER_LLM_API_KEY\""))
-                    .expect_err("equal worker/host keys must be refused at load");
+                    .expect_err("both keys unset must be refused at load");
                 match &err {
                     CaduceusError::Config(msg) => {
                         assert!(
@@ -248,19 +289,20 @@ fn worker_key_equal_to_host_key_is_refused_without_leaking_values() {
                             "error must name the worker key: {msg}"
                         );
                         assert!(
-                            msg.contains("distinct"),
-                            "error must state the distinct-key requirement: {msg}"
+                            msg.contains("CADUCEUS_LLM_API_KEY"),
+                            "error must name the host key: {msg}"
                         );
                         assert!(
-                            !msg.contains("shared-secret-value"),
-                            "error must never contain key values: {msg}"
+                            msg.contains("requires"),
+                            "error must state what load requires: {msg}"
                         );
                     }
                     other => panic!("expected CaduceusError::Config; got: {other:?}"),
                 }
-            },
-        )
-    });
+                load(&with_pass_env("")).expect("no worker-key entry: both-unset must not fire");
+            })
+        });
+    }
 }
 
 /// C3: host key unset ⇒ loads (nothing to conflict with).
@@ -278,8 +320,8 @@ fn worker_key_loads_when_host_key_unset() {
     });
 }
 
-/// C3 fires only when the worker key is in play: equal env values
-/// with an empty `pass_env` load normally.
+/// The presence guard fires only when the worker key is in play:
+/// equal env values with an empty `pass_env` load normally.
 #[test]
 fn equal_values_load_when_worker_key_not_passed_env() {
     temp_env::with_var("CADUCEUS_LLM_API_KEY", Some("shared-secret-value"), || {
@@ -287,7 +329,8 @@ fn equal_values_load_when_worker_key_not_passed_env() {
             "CADUCEUS_WORKER_LLM_API_KEY",
             Some("shared-secret-value"),
             || {
-                load(&with_pass_env("")).expect("C3 must not fire without pass_env entry");
+                load(&with_pass_env(""))
+                    .expect("presence guard must not fire without pass_env entry");
             },
         )
     });
