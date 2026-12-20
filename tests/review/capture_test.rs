@@ -127,6 +127,12 @@ fn meta() -> RunMetaV3 {
         cached_read_tokens: 0,
         cached_read_incomplete_n: 0,
         leg_weight_stage: String::new(),
+        finder_usage: None,
+        verifier_usage: None,
+        synth_usage: None,
+        finder_usd_micro: None,
+        verifier_usd_micro: None,
+        synth_usd_micro: None,
     }
 }
 
@@ -1361,7 +1367,7 @@ fn span_read_wire_byte_shape_and_schema_version_4() {
         r#"{"failed":"secret_denied"}"#,
         r#"{"failed":"invalid_range"}"#,
         r#"{"failed":"blob_error"}"#,
-        r#""capture_schema_version":13"#,
+        r#""capture_schema_version":14"#,
     ] {
         assert!(bytes.contains(needle), "wire shape carries {needle}");
     }
@@ -2111,7 +2117,7 @@ fn o6_ok_capture_carries_lane_strata_and_echo_verbatim() {
     let bytes = serde_json::to_vec(&record).expect("serialise record");
     let text = String::from_utf8(bytes).expect("utf8 record");
     assert!(
-        text.contains("\"capture_schema_version\":13"),
+        text.contains("\"capture_schema_version\":14"),
         "serialised schema integer is the current bump"
     );
     assert!(
@@ -2338,7 +2344,7 @@ fn o6_partial_persists_and_future_dir_refuses() {
     let bytes = std::fs::read(&path).expect("read partial record");
     let text = String::from_utf8(bytes).expect("utf8 partial record");
     assert!(
-        text.contains("\"capture_schema_version\":13"),
+        text.contains("\"capture_schema_version\":14"),
         "persisted partial carries the bumped schema integer"
     );
 
@@ -2443,8 +2449,8 @@ fn pooled_finder_attribution_from_lane_rows() {
         merge_base_sha: String::new(),
     });
     assert_eq!(
-        record.capture_schema_version, 13,
-        "v13 stamps the pooled-attribution, synth-outcome, USD echo, pool-nudge, pool-break, leg-weight-stamp, prep-facts and T5 telemetry shape"
+        record.capture_schema_version, 14,
+        "v14 stamps the pooled-attribution, synth-outcome, USD echo, pool-nudge, pool-break, leg-weight-stamp, prep-facts, T5 telemetry and #682 stage-leg shape"
     );
     assert_eq!(
         record.pooled_finder_tokens, 90,
@@ -2806,8 +2812,8 @@ fn prep_facts_map_onto_record_fields() {
     assert_eq!(record.priority_set_size, 154, "priority-set size echoes");
     assert!(record.sampled, "sampled flag echoes");
     assert_eq!(
-        record.capture_schema_version, 13,
-        "v13 carries the prep facts alongside the leg-weight stamp and T5 echoes"
+        record.capture_schema_version, 14,
+        "v14 carries the prep facts alongside the leg-weight stamp, T5 echoes and #682 stage legs"
     );
 }
 
@@ -2958,7 +2964,7 @@ fn leg_weight_stamp_echoes_into_record() {
         record.leg_weight_stamp.verifier_cache_write_milli,
         Some(1250)
     );
-    assert_eq!(record.capture_schema_version, 13);
+    assert_eq!(record.capture_schema_version, 14);
 }
 
 #[test]

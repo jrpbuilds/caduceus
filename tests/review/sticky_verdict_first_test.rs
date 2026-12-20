@@ -62,6 +62,12 @@ fn meta() -> RunMetaV3 {
         cached_read_tokens: 0,
         cached_read_incomplete_n: 0,
         leg_weight_stage: String::new(),
+        finder_usage: None,
+        verifier_usage: None,
+        synth_usage: None,
+        finder_usd_micro: None,
+        verifier_usd_micro: None,
+        synth_usd_micro: None,
     }
 }
 
@@ -375,6 +381,165 @@ fn footer_usd_column_and_provenance_line() {
     assert!(
         a.contains("Judged USD at standard rates — $1.5 of $2.5 (computed $1.5)"),
         "usd provenance line:\n{a}"
+    );
+}
+
+fn stage_usage(total: u64) -> TokenUsage {
+    TokenUsage {
+        prompt_tokens: Some(total * 2 / 3),
+        completion_tokens: Some(total / 3),
+        total_tokens: Some(total),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn footer_stage_legs_render_per_row_tokens_and_usd() {
+    // #682 pin 1: populated per-stage legs render numbers in
+    // the stage rows (tokens grouped, USD at trimmed 6dp).
+    let review = pass_review(vec![finding("w", Severity::Warning)]);
+    let mut m = meta();
+    m.finder_usage = Some(stage_usage(1_234));
+    m.finder_usd_micro = Some(250_000);
+    m.verifier_usage = Some(stage_usage(56));
+    m.verifier_usd_micro = Some(7_500);
+    m.synth_usage = Some(stage_usage(7_890));
+    m.synth_usd_micro = Some(1_000_000);
+    m.usd_pooled_micro = 1_257_500;
+    m.usd_ceiling_micro = 2_500_000;
+    let a = render_sticky_comment_v3(&input(&review, Some(&m)));
+    assert!(
+        a.contains("| Finder | `test-model` | 1,234 | $0.25 |"),
+        "finder leg:\n{a}"
+    );
+    assert!(
+        a.contains("| Verifier | — | 56 | $0.0075 |"),
+        "verifier leg:\n{a}"
+    );
+    assert!(a.contains("| Synth | — | 7,890 | $1 |"), "synth leg:\n{a}");
+}
+
+#[test]
+fn footer_absent_stage_legs_render_dash_never_zero() {
+    // #682 pin 2: absent stage legs keep the pre-#682 dash
+    // rows byte-identically, even with pooled spend present.
+    let review = pass_review(vec![finding("w", Severity::Warning)]);
+    let mut m = meta();
+    m.usd_pooled_micro = 1_500_000;
+    m.usd_computed_micro = 1_500_000;
+    let a = render_sticky_comment_v3(&input(&review, Some(&m)));
+    assert!(
+        a.contains("| Finder | `test-model` | — | — |"),
+        "finder dash:\n{a}"
+    );
+    assert!(
+        a.contains("| Verifier | — | — | — |"),
+        "verifier dash:\n{a}"
+    );
+    assert!(a.contains("| Synth | — | — | — |"), "synth dash:\n{a}");
+    assert!(
+        !a.contains("| Finder | `test-model` | 0 |"),
+        "absent is never zero:\n{a}"
+    );
+}
+
+#[test]
+fn footer_totals_identical_with_and_without_stage_legs() {
+    // #682 pin 3: stage legs never move the pooled totals —
+    // Total row and judged-spend line are identical with and
+    // without legs stamped.
+    let review = pass_review(vec![finding("w", Severity::Warning)]);
+    let mut pooled_only = meta();
+    pooled_only.usd_ceiling_micro = 2_500_000;
+    pooled_only.usd_pooled_micro = 1_500_000;
+    pooled_only.usd_computed_micro = 1_500_000;
+    let mut with_legs = pooled_only.clone();
+    with_legs.finder_usage = Some(stage_usage(100));
+    with_legs.finder_usd_micro = Some(600_000);
+    with_legs.verifier_usage = Some(stage_usage(40));
+    with_legs.verifier_usd_micro = Some(400_000);
+    with_legs.synth_usage = Some(stage_usage(10));
+    with_legs.synth_usd_micro = Some(500_000);
+    let a = render_sticky_comment_v3(&input(&review, Some(&pooled_only)));
+    let b = render_sticky_comment_v3(&input(&review, Some(&with_legs)));
+    let total_line = |s: &str| {
+        s.lines()
+            .find(|l| l.contains("**Total**"))
+            .expect("total row")
+            .to_string()
+    };
+    let judged_line = |s: &str| {
+        s.lines()
+            .find(|l| l.starts_with("Judged USD"))
+            .expect("judged line")
+            .to_string()
+    };
+    assert_eq!(
+        total_line(&a),
+        total_line(&b),
+        "total row unchanged:\n{a}\n---\n{b}"
+    );
+    assert_eq!(
+        judged_line(&a),
+        judged_line(&b),
+        "judged line unchanged:\n{a}\n---\n{b}"
+    );
+}
+
+#[test]
+fn footer_stage_leg_without_total_renders_qualified_parts() {
+    // Gen-1 #802 warning pin, qualified per gen-3 (option
+    // C): a stage leg whose aggregate total was dropped at
+    // build (subset sum) renders its prompt/completion
+    // parts with the partial qualifier, never a bare
+    // figure that looks complete.
+    let review = pass_review(vec![finding("w", Severity::Warning)]);
+    let mut m = meta();
+    m.finder_usage = Some(TokenUsage {
+        prompt_tokens: Some(70),
+        completion_tokens: Some(45),
+        ..Default::default()
+    });
+    let a = render_sticky_comment_v3(&input(&review, Some(&m)));
+    assert!(
+        a.contains("| Finder | `test-model` | ≥ prompt 70, completion 45 |"),
+        "qualified parts render:\n{a}"
+    );
+}
+
+#[test]
+fn footer_disjoint_stage_leg_renders_qualified_parts() {
+    // Gen-3 #802 warning pin (option C): the disjoint
+    // shape — a blind total-only response (total 10) mixed
+    // with a parts-only response (prompt 10, completion
+    // 5) — aggregates at build to a parts-only leg whose
+    // figure undercounts the stage (≥25 consumed). The
+    // footer cell must carry the partial qualifier; a
+    // complete leg (total present) in the same render
+    // stays unqualified.
+    use caduceus::review::engine::synth::stage_legs;
+    let usage = |prompt: Option<u64>, completion: Option<u64>, total: Option<u64>| {
+        Some(TokenUsage {
+            prompt_tokens: prompt,
+            completion_tokens: completion,
+            total_tokens: total,
+            ..Default::default()
+        })
+    };
+    let finder = vec![usage(None, None, Some(10)), usage(Some(10), Some(5), None)];
+    let legs = stage_legs(&finder, &[], None, 0, 0, 0);
+    let review = pass_review(vec![finding("w", Severity::Warning)]);
+    let mut m = meta();
+    m.finder_usage = legs.finder_usage;
+    m.verifier_usage = usage(Some(6), Some(4), Some(10));
+    let a = render_sticky_comment_v3(&input(&review, Some(&m)));
+    assert!(
+        a.contains("| Finder | `test-model` | ≥ prompt 10, completion 5 |"),
+        "disjoint leg renders qualified parts:\n{a}"
+    );
+    assert!(
+        a.contains("| Verifier | — | 10 |"),
+        "complete leg renders its bare total:\n{a}"
     );
 }
 

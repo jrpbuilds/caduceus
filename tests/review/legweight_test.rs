@@ -429,6 +429,12 @@ fn meta_with(
         cached_read_tokens: cached,
         cached_read_incomplete_n: cached_incomplete,
         leg_weight_stage: stage.to_string(),
+        finder_usage: None,
+        verifier_usage: None,
+        synth_usage: None,
+        finder_usd_micro: None,
+        verifier_usd_micro: None,
+        synth_usd_micro: None,
     }
 }
 

@@ -930,6 +930,27 @@ pub struct RunMetaV3 {
     /// (`reporting` until the paired-replay-gated flip).
     #[serde(default)]
     pub leg_weight_stage: String,
+    /// Per-stage token legs (#682): finder lanes pooled /
+    /// verifier / synth aggregates stamped at meta build.
+    /// Visibility only — `None` = stage absent or no
+    /// response reported usage (the spend footer renders
+    /// `—`, never zero). Migrated/pre-#682 rows carry
+    /// `None`.
+    #[serde(default)]
+    pub finder_usage: Option<TokenUsage>,
+    #[serde(default)]
+    pub verifier_usage: Option<TokenUsage>,
+    #[serde(default)]
+    pub synth_usage: Option<TokenUsage>,
+    /// Per-stage judged spend (micro-USD), stamped iff the
+    /// stage recorded judged spend; `None` renders `—`
+    /// beside a present token leg. Visibility only.
+    #[serde(default)]
+    pub finder_usd_micro: Option<u64>,
+    #[serde(default)]
+    pub verifier_usd_micro: Option<u64>,
+    #[serde(default)]
+    pub synth_usd_micro: Option<u64>,
 }
 
 /// v2 review payload. `verdict` is the wire copy of
@@ -1251,6 +1272,12 @@ pub fn migrate_v2_to_v3(v2: ReviewResultV2) -> ReviewResultV3 {
             cached_read_tokens: 0,
             cached_read_incomplete_n: 0,
             leg_weight_stage: String::new(),
+            finder_usage: None,
+            verifier_usage: None,
+            synth_usage: None,
+            finder_usd_micro: None,
+            verifier_usd_micro: None,
+            synth_usd_micro: None,
         },
     }
 }

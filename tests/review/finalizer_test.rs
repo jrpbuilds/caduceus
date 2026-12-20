@@ -1765,6 +1765,12 @@ async fn native_v3_row_publishes_through_canonical_renderer() {
             cached_read_tokens: 0,
             cached_read_incomplete_n: 0,
             leg_weight_stage: String::new(),
+            finder_usage: None,
+            verifier_usage: None,
+            synth_usage: None,
+            finder_usd_micro: None,
+            verifier_usd_micro: None,
+            synth_usd_micro: None,
         },
     };
     let row = ReviewHistoryRow {
@@ -1899,6 +1905,12 @@ fn v3_history_row(engine_version: &str) -> ReviewHistoryRow {
             cached_read_tokens: 0,
             cached_read_incomplete_n: 0,
             leg_weight_stage: String::new(),
+            finder_usage: None,
+            verifier_usage: None,
+            synth_usage: None,
+            finder_usd_micro: None,
+            verifier_usd_micro: None,
+            synth_usd_micro: None,
         },
     };
     ReviewHistoryRow {
