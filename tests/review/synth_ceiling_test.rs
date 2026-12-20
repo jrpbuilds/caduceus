@@ -471,7 +471,7 @@ async fn synth_refusal_error_outcome_is_fallback_refused() {
             reason: "synth refused".to_string(),
         })],
     );
-    let result = run_synth(&client, "fake-model", &[], None, &cfg, None)
+    let result = run_synth(&client, "fake-model", &[], None, &cfg, None, None)
         .await
         .expect("refusal Err degrades to fallback, never propagates");
     assert_eq!(result.outcome, SynthOutcome::FallbackRefused);
@@ -480,6 +480,43 @@ async fn synth_refusal_error_outcome_is_fallback_refused() {
     assert!(result.model.is_none(), "no completed response, no stamp");
     assert!(result.usage.is_none(), "no response to count");
     assert!(result.accepted_text.is_none(), "nothing publishes");
+}
+
+/// Deadline race pin (#835): a synth send slower than the
+/// wall-clock deadline aborts at the deadline instead of
+/// running to the stub delay — the raced abort degrades to
+/// the F1 template with the one launched attempt counted,
+/// and no resend fires past the deadline. Without racing,
+/// the 5s stub delay outlasts the 2s test timeout.
+#[tokio::test]
+async fn synth_send_races_wall_clock_deadline() {
+    let root = tempdir("synth-deadline-race");
+    let cfg = Config::test_defaults(&root);
+    let client = StageClient::new(
+        vec![],
+        vec![SynthStep::DelayRespond(
+            5000,
+            text_response("too late", "fake-model"),
+        )],
+    );
+    let result = tokio::time::timeout(
+        Duration::from_secs(2),
+        run_synth(
+            &client,
+            "fake-model",
+            &[],
+            None,
+            &cfg,
+            None,
+            Some(Instant::now() + Duration::from_millis(300)),
+        ),
+    )
+    .await
+    .expect("synth send must abort by wall clock, not stub latency")
+    .expect("deadline abort degrades to fallback, never propagates");
+    assert_eq!(result.outcome, SynthOutcome::FallbackF1);
+    assert_eq!(result.attempts, 1, "the raced send launched once");
+    assert!(result.usage.is_none(), "no completed response to count");
 }
 
 /// Transient resend at the synth seam: a transient failure
@@ -502,7 +539,7 @@ async fn synth_transient_resend_once_then_f1_or_accept() {
             SynthStep::Fail(transport_error()),
         ],
     );
-    let result = run_synth(&client, "fake-model", &[], None, &cfg, None)
+    let result = run_synth(&client, "fake-model", &[], None, &cfg, None, None)
         .await
         .expect("double transient degrades to F1, never propagates");
     assert_eq!(result.outcome, SynthOutcome::FallbackF1);
@@ -526,7 +563,7 @@ async fn synth_transient_resend_once_then_f1_or_accept() {
             SynthStep::Respond(text_response("A perfectly valid summary.", "synth-x")),
         ],
     );
-    let result = run_synth(&client, "fake-model", &[], None, &cfg, None)
+    let result = run_synth(&client, "fake-model", &[], None, &cfg, None, None)
         .await
         .expect("resend recovery accepts, never propagates");
     assert_eq!(result.outcome, SynthOutcome::Accepted);
@@ -549,7 +586,7 @@ async fn synth_transient_resend_once_then_f1_or_accept() {
             SynthStep::Respond(text_response("A perfectly valid summary.", "synth-x")),
         ],
     );
-    let result = run_synth(&client, "fake-model", &[], None, &cfg, None)
+    let result = run_synth(&client, "fake-model", &[], None, &cfg, None, None)
         .await
         .expect("non-transient degrades to F1, never propagates");
     assert_eq!(result.outcome, SynthOutcome::FallbackF1);
@@ -1118,11 +1155,12 @@ async fn synth_cancelled_propagates_and_publishes_nothing() {
 }
 
 #[tokio::test]
-async fn synth_midcall_deadline_overrun_completes_and_accepts() {
-    // S8 disposition (writer's pinned choice): F6 is a
-    // pre-launch check only; a call launched in-budget that
-    // returns after the deadline completes and is judged on
-    // its reply (complete-and-accept). Never discarded here.
+async fn synth_midcall_deadline_overrun_aborts_to_fallback() {
+    // #835 supersedes the S8 complete-and-accept disposition:
+    // synth sends race the wall-clock deadline like finder
+    // sends, so a call launched in-budget that overruns the
+    // deadline mid-call aborts at the deadline and degrades
+    // to the F1 template — the late reply is never judged.
     let root = tempdir("synth-overrun");
     let h = harness(&root).await;
     let prep = prep_for(&h).await;
@@ -1139,18 +1177,21 @@ async fn synth_midcall_deadline_overrun_completes_and_accepts() {
     };
     let (result, _capture) = run_engine(&client, &prep, &h.tools, &inputs(&h.cfg, budgets))
         .await
-        .expect("overrun completes and accepts");
+        .expect("deadline abort degrades to the F1 template, never propagates");
     assert!(
-        result
+        !result
             .review
             .as_ref()
             .expect("review")
             .summary
             .starts_with("Late but valid summary."),
-        "launched-in-budget reply is judged on content: {}",
+        "late reply discarded at the deadline, F1 template publishes instead: {}",
         result.review.as_ref().expect("review").summary
     );
-    assert_eq!(result.meta.synth_model.as_deref(), Some("synth-x"));
+    assert_eq!(
+        result.meta.synth_model, None,
+        "no completed synth call to name a model for"
+    );
 }
 
 #[tokio::test]
@@ -1349,11 +1390,13 @@ async fn l4_verifier_accumulation_stops_later_clusters() {
 }
 
 #[tokio::test]
-async fn deadline_gate_off_labels_pre_entry_deadline() {
-    // B1 other arm: lanes complete in-flight calls past a
-    // short run deadline, so the gate never enters on the
-    // deadline cause — the persisted degraded note must say
-    // pre_entry_deadline (and never the ceiling label).
+async fn deadline_gate_off_labels_single_shot_lane_failures() {
+    // B1 other arm, as superseded by #835: single-shot finder
+    // sends race the short run deadline and abort in flight,
+    // surfacing as lane failures (the lanes never complete
+    // past it), so the gate never enters and the persisted
+    // degraded note carries the lane-failure labels (never
+    // the pre_entry_deadline or ceiling labels).
     let root = tempdir("synth-deadline-note");
     let h = harness(&root).await;
     let prep = prep_for(&h).await;
@@ -1375,8 +1418,9 @@ async fn deadline_gate_off_labels_pre_entry_deadline() {
             .meta
             .degraded_reason
             .as_deref()
-            .is_some_and(|note| note.contains("pre_entry_deadline")),
-        "deadline gate-off labels the deadline cause: {:?}",
+            .is_some_and(|note| note.contains("failed (worker)")
+                && note.contains("findings from 0 of 3 lanes")),
+        "deadline-aborted single-shot lanes label the degraded note: {:?}",
         result.meta.degraded_reason
     );
     assert!(

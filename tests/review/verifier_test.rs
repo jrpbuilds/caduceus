@@ -321,6 +321,70 @@ async fn verifier_model_refusal_is_terminal_typed_error() {
     );
 }
 
+/// A client slower than the wall-clock deadline: every send
+/// sleeps 5s before answering. The verifier lane of the
+/// shared `FakeClient` never delays, so the deadline-race
+/// pin below carries this local stub.
+struct SlowClient;
+
+impl caduceus::llm::client::ChatClient for SlowClient {
+    fn complete(
+        &self,
+        _request: ChatRequest,
+        _cancel: Option<tokio_util::sync::CancellationToken>,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = CaduceusResult<ChatResponse>> + Send + '_>,
+    > {
+        Box::pin(async move {
+            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+            Ok(ChatResponse {
+                content: Some("{}".to_string()),
+                tool_calls: Vec::new(),
+                raw_message: None,
+                usage: None,
+                model: "slow-model".to_string(),
+                finish_reason: Some("stop".to_string()),
+                http_attempts: 0,
+                retry_sleep_ms: 0,
+            })
+        })
+    }
+}
+
+/// Deadline race pin (#835): a verifier send slower than the
+/// wall-clock deadline aborts at the deadline and reads as a
+/// `BudgetExhausted` row (finder-loop parity: a send error
+/// landing past the deadline reclassifies as deadline, with
+/// the launched send counted) instead of running to the 5s
+/// stub delay. Without racing, the 2s test timeout fires.
+#[tokio::test]
+async fn verifier_send_races_wall_clock_deadline() {
+    use std::time::{Duration, Instant};
+
+    let root = tempdir("verifier-deadline-race");
+    let h = harness(&root).await;
+    let prep = prep_for(&h).await;
+    let client = SlowClient;
+    let mut inputs = inputs(&h.cfg, None);
+    inputs.deadline = Some(Instant::now() + Duration::from_millis(300));
+    let verified = tokio::time::timeout(
+        Duration::from_secs(2),
+        verify_cluster(&client, "fake-model", &rep(), &prep, &h.tools, &inputs),
+    )
+    .await
+    .expect("verifier send must abort by wall clock, not stub latency")
+    .expect("deadline abort is a budget row, not a propagated Err");
+    assert!(
+        matches!(
+            verified.half,
+            VerifierHalf::Error(GateErrorClass::BudgetExhausted)
+        ),
+        "deadline abort classifies BudgetExhausted: {:?}",
+        verified.half
+    );
+    assert_eq!(verified.sends, 1, "the raced send launched");
+}
+
 /// Refusal pin (repair round): round 1 returns marker-free
 /// undecodable prose, entering the repair round; a refusal
 /// there is still terminal typed — never a DecodeFailed row,
@@ -1579,9 +1643,12 @@ impl caduceus::llm::client::ChatClient for SlowTransientClient {
 
 /// The transient resend honours the verifier deadline: when the
 /// deadline passes during the first (slow, transient) send, no
-/// resend launches — the `TransportTransient` row forms with
-/// the single launched send counted (gen-1 warning on the
-/// retry5 PR).
+/// resend launches. Under #835 the send itself races the
+/// wall-clock deadline, so it aborts at the deadline before
+/// the slow 503 lands and rows `BudgetExhausted` (finder-loop
+/// parity: any send error landing past the deadline reads as
+/// deadline) with the single launched send counted — this
+/// supersedes the pre-#835 `TransportTransient` row shape.
 #[tokio::test]
 async fn transient_resend_honours_deadline() {
     let root = tempdir("verifier");
@@ -1607,8 +1674,8 @@ async fn transient_resend_honours_deadline() {
     .expect("transient rows, not errors");
     assert_eq!(
         result.half,
-        VerifierHalf::Error(GateErrorClass::TransportTransient),
-        "slow transient rows as transient"
+        VerifierHalf::Error(GateErrorClass::BudgetExhausted),
+        "send aborted past the deadline rows as budget exhausted (#835)"
     );
     assert_eq!(
         result.sends, 1,
