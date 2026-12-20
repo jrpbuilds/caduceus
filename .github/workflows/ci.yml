@@ -602,9 +602,16 @@ jobs:
     # Podman legs are nightly (oci-live-nightly.yml) and release
     # certification runs all modes (release.yml).
     #
-    # The job self-skips to SUCCESS (never `skipped`) for out-of-scope
-    # PRs via dorny/paths-filter, so a docs-only PR cannot block merge
-    # on a skipped required check.
+    # The job self-skips to SUCCESS (never `skipped`) when no
+    # cert-relevant path changed, via the native git-diff scope step
+    # below (same pattern as rust-stable/clippy), so an out-of-scope
+    # PR cannot block merge on a skipped required check. The old
+    # blanket `.github/workflows/**` filter entry is deliberately
+    # gone: workflow-only PRs paid ~4m certifying unchanged OCI
+    # behaviour (PR #844). ci.yml itself is not cert-relevant — see
+    # the scope step. Cert-relevant workflow files are the three
+    # certification callers/implementation (oci-certify,
+    # oci-live-nightly, release).
     name: oci-live-certification
     runs-on: ubuntu-24.04
     timeout-minutes: 25
@@ -613,48 +620,81 @@ jobs:
     steps:
       - name: checkout
         uses: actions/checkout@v7
-      - name: filter security-relevant paths
-        id: filter
-        uses: dorny/paths-filter@v4
         with:
-          filters: |
-            security:
-              - 'src/executor/**'
-              - 'src/infra/config/**'
-              - 'src/state/oci_run*'
-              - 'src/daemon/tick/per_claim.rs'
-              - 'plugin-assets/worker-bridge.py'
-              - 'plugin-assets/worker-reference-image/**'
-              - 'tests/executor/**'
-              - 'tests/integration/oci_env_live_test.rs'
-              - '.github/workflows/**'
-      - name: skip when no security-relevant changes
-        if: steps.filter.outputs.security == 'false'
+          fetch-depth: 0
+      - name: detect certification relevance (native git-diff)
+        id: scope
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          PUSH_BEFORE: ${{ github.event.before }}
+          PUSH_AFTER: ${{ github.sha }}
         run: |
-          echo "no security-relevant changes in this PR; live certification reports success (not skipped) so merge is not blocked"
+          set -euo pipefail
+          # Native git-diff scope detection (no third-party filter
+          # action). Certification runs when ANY changed file matches
+          # the cert-relevant list — named from the live suite's actual
+          # dependencies (executor engine pipeline, config env
+          # rendering, OCI run state, per-claim dispatch, worker
+          # bridge + reference image, the suite sources + mapping doc,
+          # and the certification workflows themselves). Schedule and
+          # workflow_dispatch always certify. A path is off this list
+          # only when its change cannot alter in-container facts;
+          # everything else still compiles/tests under
+          # rust-stable/clippy regardless.
+          cert_needed=false
+          diff_range=""
+          case "$EVENT_NAME" in
+            pull_request)
+              merge_base="$(git merge-base "$PR_BASE" "$PR_HEAD")"
+              diff_range="$merge_base $PR_HEAD"
+              ;;
+            push)
+              diff_range="$PUSH_BEFORE $PUSH_AFTER"
+              ;;
+            *)
+              cert_needed=true
+              ;;
+          esac
+          if [ -n "$diff_range" ]; then
+            while IFS= read -r -d '' file; do
+              case "$file" in
+                src/executor/*|src/infra/config/*|src/state/oci_run*|src/daemon/tick/per_claim.rs|plugin-assets/worker-bridge.py|plugin-assets/worker-reference-image/*|tests/executor/*|tests/integration/oci_*_test.rs|docs/certification/*|.github/workflows/oci-certify.yml|.github/workflows/oci-live-nightly.yml|.github/workflows/release.yml)
+                  cert_needed=true
+                  ;;
+              esac
+            done < <(git diff --name-only -z $diff_range)
+          fi
+          echo "cert_needed=$cert_needed" >> "$GITHUB_OUTPUT"
+          echo "cert_needed=$cert_needed"
+      - name: skip when no certification-relevant changes
+        if: steps.scope.outputs.cert_needed == 'false'
+        run: |
+          echo "no certification-relevant changes; live certification reports success (not skipped) so merge is not blocked"
       - name: install stable Rust
-        if: steps.filter.outputs.security == 'true'
+        if: steps.scope.outputs.cert_needed != 'false'
         run: |
           set -euo pipefail
           curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
             | sh -s -- -y --default-toolchain stable --profile minimal
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
       - name: install cargo-nextest
-        if: steps.filter.outputs.security == 'true'
+        if: steps.scope.outputs.cert_needed != 'false'
         uses: taiki-e/install-action@v2
         with:
           tool: cargo-nextest
       - name: cache cargo registry and target
-        if: steps.filter.outputs.security == 'true'
+        if: steps.scope.outputs.cert_needed != 'false'
         uses: Swatinem/rust-cache@v2
       - name: configure git identity for tests
-        if: steps.filter.outputs.security == 'true'
+        if: steps.scope.outputs.cert_needed != 'false'
         run: |
           set -euo pipefail
           git config --global user.email "ci@caduceus.local"
           git config --global user.name "caduceus-ci"
       - name: build reference image locally (never pushed)
-        if: steps.filter.outputs.security == 'true'
+        if: steps.scope.outputs.cert_needed != 'false'
         run: |
           set -euo pipefail
           docker build --pull \
@@ -662,7 +702,7 @@ jobs:
             -t caduceus-worker-reference:ci \
             plugin-assets/worker-reference-image
       - name: resolve digest-pinned references via local registry
-        if: steps.filter.outputs.security == 'true'
+        if: steps.scope.outputs.cert_needed != 'false'
         run: |
           set -euo pipefail
           # A locally built (never pushed) image has no RepoDigest; a
@@ -682,7 +722,7 @@ jobs:
           echo "CADUCEUS_LIVE_NEUTRALITY_IMAGE=$(docker inspect \
             --format '{{index .RepoDigests 0}}' alpine:3.20)" >> "$GITHUB_ENV"
       - name: run live certification suite
-        if: steps.filter.outputs.security == 'true'
+        if: steps.scope.outputs.cert_needed != 'false'
         timeout-minutes: 15
         env:
           CADUCEUS_RUN_ISOLATION_TESTS: "1"
@@ -691,7 +731,7 @@ jobs:
           cargo nextest run --locked --all-targets --run-ignored all --profile ci \
             -E 'binary(oci_isolation_live_test) or binary(oci_env_live_test) or binary(certification_mapping_test)'
       - name: upload diagnostics on failure
-        if: failure() && steps.filter.outputs.security == 'true'
+        if: failure() && steps.scope.outputs.cert_needed != 'false'
         uses: actions/upload-artifact@v7
         with:
           name: oci-live-diagnostics
