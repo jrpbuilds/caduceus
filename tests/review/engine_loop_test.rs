@@ -4914,6 +4914,178 @@ async fn t5_send_telemetry_stamps_and_capture_echoes() {
     );
 }
 
+fn correctness_stamped_rows(
+    capture: &caduceus::review::engine::capture::CaptureRecord,
+) -> Vec<&TokenUsage> {
+    let lane = capture
+        .finder_lane_usage_responses
+        .iter()
+        .find(|row| row.lane.contains("correctness"))
+        .expect("correctness lane usage row");
+    lane.usage_responses
+        .iter()
+        .filter_map(|usage| usage.as_ref())
+        .collect()
+}
+
+fn stamped_usage() -> Option<TokenUsage> {
+    Some(TokenUsage {
+        prompt_tokens: Some(1000),
+        completion_tokens: Some(10),
+        total_tokens: Some(1010),
+        ..Default::default()
+    })
+}
+
+/// #764: the B9 forced-final pass stamps its usage row with
+/// schema bytes 0 (no tools are sent on that call) and
+/// `diet_rewrote_before_send=false` (no diet pass precedes
+/// it), over the same prime prefix as the tool rounds. The
+/// duplicate-break shape routes through the forced-final
+/// pass exactly as in `duplicate_tool_call_breaks_to_forced_final`.
+#[tokio::test]
+async fn t5e_forced_final_stamp_schema_zero_diet_false() {
+    let root = tempdir("loop-t5e-forced-final");
+    let h = harness(&root).await;
+    let prep = prep_for(&h).await;
+    let mut r1 = tool_response("c1", "read_file", r#"{"path":"src/main.rs"}"#);
+    r1.usage = stamped_usage();
+    let mut r2 = tool_response("c2", "read_file", r#"{"path":"src/main.rs"}"#);
+    r2.usage = stamped_usage();
+    let mut r3 = tool_response("c3", "read_file", r#"{"path":"src/main.rs"}"#);
+    r3.usage = stamped_usage();
+    let mut fin = json_response(FINDING_JSON);
+    fin.usage = stamped_usage();
+    let client = FakeClient::laned(
+        vec![r1, r2, r3, fin],
+        vec![],
+        vec![],
+        vec![verifier_confirmed()],
+    );
+    let (_result, capture) = run_engine(
+        &client,
+        &prep,
+        &h.tools,
+        &inputs(&h.cfg, LoopBudgets::default()),
+    )
+    .await
+    .expect("duplicate break completes via the forced-final pass");
+
+    let rows = correctness_stamped_rows(&capture);
+    assert_eq!(rows.len(), 4, "three tool rounds + the forced-final row");
+    for row in &rows[..3] {
+        assert!(
+            row.prompt_schema_bytes.expect("tool round schema stamped") > 0,
+            "tool rounds stamp the tool-schema bytes"
+        );
+        assert!(
+            !row.diet_rewrote_before_send,
+            "small history: no diet rewrite precedes a tool round"
+        );
+    }
+    let fin = rows[3];
+    assert_eq!(
+        fin.prompt_schema_bytes,
+        Some(0),
+        "forced-final call sends no tool schema"
+    );
+    assert!(
+        !fin.diet_rewrote_before_send,
+        "no diet pass precedes the forced-final call"
+    );
+    assert_eq!(
+        fin.tool_calls, 0,
+        "forced-final response carries no tool calls"
+    );
+    assert_eq!(
+        fin.prompt_prime_bytes, rows[0].prompt_prime_bytes,
+        "forced-final row stamps the same prime prefix"
+    );
+    assert!(
+        fin.prompt_history_bytes
+            .expect("forced-final history stamped")
+            > rows[2]
+                .prompt_history_bytes
+                .expect("tool round history stamped"),
+        "the forced-final instruction rides in the history bytes"
+    );
+}
+
+/// #764: when a history-diet pass rewrites a newly-dieted
+/// result before a send, that round's usage row stamps
+/// `diet_rewrote_before_send=true`. Rounds sent before the
+/// retained window overflows stamp false; every main-round
+/// row keeps the same prime prefix and a positive schema
+/// stamp (contrast the forced-final row's schema 0 above).
+/// The six-reads-plus-re-read shape mirrors
+/// `reread_after_diet_truncation_is_excused`.
+#[tokio::test]
+async fn t5e_diet_rewrite_stamps_true_on_rewriting_round() {
+    let root = tempdir("loop-t5e-diet");
+    let h = harness_with_big_files(&root).await;
+    let prep = prep_for(&h).await;
+    let read = |id: &str, path: &str| {
+        let mut resp = tool_response(id, "read_file", &format!(r#"{{"path":"{path}"}}"#));
+        resp.usage = stamped_usage();
+        resp
+    };
+    let mut fin = json_response(FINDING_JSON);
+    fin.usage = stamped_usage();
+    let client = FakeClient::laned(
+        vec![
+            read("c1", "src/big0.txt"),
+            read("c2", "src/big1.txt"),
+            read("c3", "src/big2.txt"),
+            read("c4", "src/big3.txt"),
+            read("c5", "src/big4.txt"),
+            read("c6", "src/big5.txt"),
+            read("c7", "src/big0.txt"),
+            fin,
+        ],
+        vec![],
+        vec![],
+        vec![verifier_confirmed()],
+    );
+    let (_result, capture) = run_engine(
+        &client,
+        &prep,
+        &h.tools,
+        &inputs(&h.cfg, LoopBudgets::default()),
+    )
+    .await
+    .expect("diet-recovery lane completes cleanly");
+
+    let rows = correctness_stamped_rows(&capture);
+    assert_eq!(rows.len(), 8, "seven tool rounds + the findings round");
+    assert!(
+        !rows[0].diet_rewrote_before_send && !rows[1].diet_rewrote_before_send,
+        "no diet rewrite can precede the first sends"
+    );
+    assert!(
+        rows[6].diet_rewrote_before_send,
+        "the seventh send follows a diet rewrite of the oldest retained result"
+    );
+    let prime0 = rows[0].prompt_prime_bytes.expect("prime stamped");
+    for row in &rows {
+        assert_eq!(
+            row.prompt_prime_bytes,
+            Some(prime0),
+            "prime prefix identical on every main-round row"
+        );
+        assert!(
+            row.prompt_schema_bytes.expect("schema stamped") > 0,
+            "main-round sends stamp the tool-schema bytes"
+        );
+    }
+    let history5 = rows[5].prompt_history_bytes.expect("history stamped");
+    let history6 = rows[6].prompt_history_bytes.expect("history stamped");
+    assert!(
+        history6 < history5 + 70_000,
+        "diet round history grows by at most one tool-capped result \
+         (stub replaces a full result): {history5} -> {history6}"
+    );
+}
+
 /// Slice B §1g presentation (#739): `run_engine` folds the
 /// stage responses into the meta presentation figures —
 /// exact face counted total, weighted charged (identity at
