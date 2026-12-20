@@ -309,7 +309,7 @@ fn details_summary_carries_category_and_confidence() {
     assert!(
         a.contains(
             "<summary><strong>leased conn</strong><br><strong>Warning</strong> · \
-             src/main.rs:12 · security · confidence 90</summary>"
+             src/main.rs:12 · security · confidence 90%</summary>"
         ),
         "details summary (title-first, meta line 2):\n{a}"
     );

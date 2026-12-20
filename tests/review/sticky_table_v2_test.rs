@@ -1152,7 +1152,7 @@ fn below_threshold_findings_collapse_into_one_end_section() {
     input40.min_display_confidence = Some(40);
     let out40 = render_sticky_comment_v3(&input40);
     let split = out40
-        .find("1 finding(s) below confidence 40 (Medium and above)")
+        .find("1 finding(s) below confidence 40% (Medium and above)")
         .expect("collapsed heading at 40");
     let (above40, below40) = out40.split_at(split);
     assert!(
@@ -1163,7 +1163,7 @@ fn below_threshold_findings_collapse_into_one_end_section() {
     assert!(!above40.contains("conf-thirty-nine"), "39 not above");
     assert!(below40.contains("conf-thirty-nine"), "39 inside collapsed");
     assert!(
-        below40.contains("confidence 39"),
+        below40.contains("confidence 39%"),
         "exact confidence preserved in expanded detail"
     );
     assert!(
@@ -1175,7 +1175,7 @@ fn below_threshold_findings_collapse_into_one_end_section() {
     input70.min_display_confidence = Some(70);
     let out70 = render_sticky_comment_v3(&input70);
     let split70 = out70
-        .find("3 finding(s) below confidence 70 (High only)")
+        .find("3 finding(s) below confidence 70% (High only)")
         .expect("collapsed heading at 70");
     let (above70, below70) = out70.split_at(split70);
     assert!(above70.contains("conf-seventy"), "70 stays above");
@@ -1223,11 +1223,11 @@ fn all_below_threshold_keeps_collapsed_heading_visible() {
         "no above-threshold table: {out}"
     );
     assert!(
-        out.contains("2 finding(s) below confidence 40 (Medium and above)"),
+        out.contains("2 finding(s) below confidence 40% (Medium and above)"),
         "collapsed count heading visible (never reads clean): {out}"
     );
     assert!(
-        out.contains("confidence 30") && out.contains("confidence 20"),
+        out.contains("confidence 30%") && out.contains("confidence 20%"),
         "exact confidences preserved inside: {out}"
     );
 }
@@ -1259,7 +1259,7 @@ fn huge_below_threshold_set_stays_within_sticky_cap() {
         out.len()
     );
     let split = out
-        .find("100 finding(s) below confidence 40 (Medium and above)")
+        .find("100 finding(s) below confidence 40% (Medium and above)")
         .expect("collapsed heading survives at cap");
     let (above, below) = out.split_at(split);
     assert!(
@@ -1271,7 +1271,7 @@ fn huge_below_threshold_set_stays_within_sticky_cap() {
         "omission noted inside the block: {below:.200}"
     );
     assert!(
-        below.contains("confidence 30"),
+        below.contains("confidence 30%"),
         "admitted collapsed details carry exact confidence"
     );
 }
@@ -1312,7 +1312,7 @@ fn above_heavy_render_stays_within_sticky_cap() {
         out.len()
     );
     let split = out
-        .find("100 finding(s) below confidence 40 (Medium and above)")
+        .find("100 finding(s) below confidence 40% (Medium and above)")
         .expect("collapsed heading survives at cap");
     let (above, below) = out.split_at(split);
     assert!(
@@ -1324,7 +1324,7 @@ fn above_heavy_render_stays_within_sticky_cap() {
         "omission noted inside the block: {below:.200}"
     );
     assert!(
-        below.contains("confidence 30"),
+        below.contains("confidence 30%"),
         "some collapsed details admitted within the charged budget"
     );
 }

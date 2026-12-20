@@ -117,10 +117,12 @@ fn unknown_engine_value_is_hard_error() {
 
 #[test]
 fn min_display_confidence_resolution_and_range() {
-    // Absent = unset (show all persisted findings).
+    // Absent = the low default 40 (Medium and above;
+    // gate-decided findings are all ≥40, so only rare
+    // gate-exempt sub-40 rows collapse).
     let cfg = load(&oci_body("")).expect("config loads");
     let ar = cfg.auto_review().expect("auto_review block present");
-    assert_eq!(ar.min_display_confidence, None);
+    assert_eq!(ar.min_display_confidence, Some(40));
 
     for (line, want) in [
         ("  min_display_confidence: 0\n", Some(0)),

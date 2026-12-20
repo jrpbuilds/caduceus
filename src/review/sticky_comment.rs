@@ -721,7 +721,7 @@ fn render_finding_details_v3(finding: &FindingV3, link: Option<(&str, &str)>) ->
     // The full title repeats at the body top, so truncation in
     // the header (and the table cell) loses nothing.
     let mut block = format!(
-        "<details><summary><strong>{}</strong><br><strong>{}</strong> · {} · {} · confidence {}</summary>\n\n",
+        "<details><summary><strong>{}</strong><br><strong>{}</strong> · {} · {} · confidence {}%</summary>\n\n",
         escape_table_cell(&neutralise_model_text(&truncate_title(
             &finding.title,
             SUMMARY_TITLE_MAX_CHARS
@@ -1266,7 +1266,7 @@ pub fn render_sticky_comment_v3(input: &RenderInputV3<'_>) -> String {
                         _ => "",
                     };
                     Some(format!(
-                        "<details><summary><strong>{} finding(s) below confidence {}{} — collapsed by min_display_confidence</strong></summary>\n\n",
+                        "<details><summary><strong>{} finding(s) below confidence {}%{} — collapsed by min_display_confidence</strong></summary>\n\n",
                         below.len(),
                         threshold,
                         band,
