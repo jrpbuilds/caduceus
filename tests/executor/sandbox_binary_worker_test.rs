@@ -9,7 +9,9 @@ use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
-use caduceus::executor::oci_tail::{binary_worker_mode, PREP_INPUT_FILE_NAME};
+use caduceus::executor::oci_tail::{
+    binary_worker_mode, resolved_engine_kind, PREP_INPUT_FILE_NAME,
+};
 use caduceus::executor::sandbox_renderer::render;
 use caduceus::executor::sandbox_spec::{
     resolve_with_env, EngineMode, GitShadowKind, RuntimeFacts, SandboxEngine,
@@ -347,5 +349,49 @@ fn binary_worker_mode_signal_keys_on_oci_executor_model_and_worker_key() {
     assert!(
         !binary_worker_mode(&cfg),
         "no stanza signal, no binary mode"
+    );
+}
+
+#[test]
+fn resolved_engine_kind_derives_from_single_oci_token() {
+    // #728 derive-and-strike: the single stored `oci` engine
+    // token selects the OCI layer; binary-worker vs harness
+    // is derived from the stanza signal, at the executor
+    // seam. There is no distinct `oci_in_process` token.
+    let mut cfg = cfg_binary_stanza();
+    assert_eq!(resolved_engine_kind(&cfg), "oci (binary worker)");
+    cfg.sandbox.as_mut().expect("sandbox").pass_env =
+        vec!["HERMES_CUSTOM_LITELLM_API_KEY".to_string()];
+    assert_eq!(
+        resolved_engine_kind(&cfg),
+        "oci (harness)",
+        "same `oci` token, harness stanza derives harness"
+    );
+    cfg.executor_mode = ExecutorKind::TrustedHost;
+    assert_eq!(resolved_engine_kind(&cfg), "trusted_host");
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("config.yaml");
+    std::fs::write(
+        &path,
+        format!(
+            "worker_command: [\"python3\", \"/tmp/bridge.py\"]\n\
+             state_dir: \"{}/state\"\n\
+             reduced_containment_acknowledged: true\n\
+             watched_repos: [\"owner/repo\"]\n\
+             executor_mode: trusted_host\n\
+             auto_review:\n\
+             \x20 enabled: true\n\
+             \x20 engine: in_process\n",
+            dir.path().display()
+        ),
+    )
+    .expect("write config");
+    cfg.auto_review = Config::load_from(&path)
+        .expect("in_process config loads")
+        .auto_review;
+    assert_eq!(
+        resolved_engine_kind(&cfg),
+        "in_process",
+        "in-process engine wins first, mirroring review_executed_via_oci"
     );
 }
