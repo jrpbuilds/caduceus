@@ -114,7 +114,10 @@ pub fn pricing_cache_path(state_dir: &Path) -> PathBuf {
 /// Load the cache file if present and well-formed. Missing or
 /// corrupt reads as `None` (resolution falls through to
 /// unresolved) with a warning on corruption — the cache is an
-/// optimization, never a load fault.
+/// optimization, never a load fault. Downgrade note (#822):
+/// a pre-tier binary rejects a tiered cache file wholesale
+/// (`deny_unknown_fields`), which lands here as corrupt →
+/// treated absent, and self-heals on the next fetch.
 pub fn load_pricing_cache(state_dir: &Path) -> Option<CachedPricing> {
     let path = pricing_cache_path(state_dir);
     let text = std::fs::read_to_string(&path).ok()?;
