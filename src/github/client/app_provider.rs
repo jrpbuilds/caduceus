@@ -34,7 +34,8 @@ use crate::review::RepositoryId;
 
 use super::auth::{AccessibleReposFuture, AuthProvider};
 use super::http_helpers::{
-    same_origin, CONNECT_TIMEOUT_SECONDS, GITHUB_API_VERSION_VALUE, USER_AGENT_PREFIX,
+    read_bounded_body, same_origin, BODY_TOO_LARGE_SENTINEL, CONNECT_TIMEOUT_SECONDS,
+    GITHUB_API_VERSION_VALUE, MAX_BODY_BYTES, USER_AGENT_PREFIX,
 };
 
 /// Re-mint when the cached token expires within this window.
@@ -227,13 +228,14 @@ impl GitHubAppProvider {
             );
             return None;
         }
-        let body: serde_json::Value = match response.json().await {
+        let body: serde_json::Value = match read_bounded_json_value(response).await {
             Ok(body) => body,
             Err(err) => {
                 tracing::warn!(
                     event = "github_app_exchange_failed",
                     app_id = self.app_id,
                     installation_id = installation_id,
+                    status = status,
                     error = %err,
                     "github app installation token exchange response unreadable"
                 );
@@ -358,7 +360,7 @@ impl GitHubAppProvider {
             );
             return None;
         }
-        let body: serde_json::Value = match response.json().await {
+        let body: serde_json::Value = match read_bounded_json_value(response).await {
             Ok(body) => body,
             Err(err) => {
                 tracing::warn!(
@@ -366,6 +368,7 @@ impl GitHubAppProvider {
                     app_id = self.app_id,
                     owner = owner,
                     repo = repo,
+                    status = status,
                     error = %err,
                     "github app installation resolution response unreadable"
                 );
@@ -577,7 +580,7 @@ impl GitHubAppProvider {
                 )));
             }
         }
-        let body = response.json().await.map_err(|err| {
+        let body = read_bounded_json_value(response).await.map_err(|err| {
             CaduceusError::Other(format!(
                 "github app discovery response from {} unreadable: {err}",
                 url.path()
@@ -656,6 +659,22 @@ impl AuthProvider for GitHubAppProvider {
 /// `Url::path_segments_mut`.)
 fn is_path_segment_safe(segment: &str) -> bool {
     !segment.is_empty() && segment != "." && segment != ".." && !segment.contains(['/', '?', '#'])
+}
+
+/// Read a JSON response body through the shared bounded reader
+/// (the same streaming cap the transport client uses) and parse
+/// it. Oversize bodies map to a plain "exceeds N bytes" error —
+/// never body content — so callers can log the failure without
+/// leaking response material.
+async fn read_bounded_json_value(response: reqwest::Response) -> CaduceusResult<serde_json::Value> {
+    let bytes = read_bounded_body(response).await.map_err(|err| match err {
+        CaduceusError::Other(message) if message == BODY_TOO_LARGE_SENTINEL => {
+            CaduceusError::Other(format!("response body exceeds {MAX_BODY_BYTES} bytes"))
+        }
+        other => other,
+    })?;
+    serde_json::from_slice(&bytes)
+        .map_err(|err| CaduceusError::Other(format!("response body unreadable: {err}")))
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
