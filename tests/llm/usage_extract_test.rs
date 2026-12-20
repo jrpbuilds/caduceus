@@ -563,6 +563,7 @@ async fn deepseek_reasoner_cache_hit_shape_derives_legs_and_judges_computed() {
         output_nano: 600_000_000,
         reasoning_nano: None,
         long_context: None,
+        context_tiers: Vec::new(),
     };
     let (micro_usd, source, legs_complete) = judge_response(Some(&usage), Some(&rates));
     assert_eq!(micro_usd, 151, "800 miss + 200 hit + 50 output-priced");
@@ -628,6 +629,7 @@ fn zai_flash_rates() -> UsdRates {
         output_nano: 500_000_000,
         reasoning_nano: None,
         long_context: None,
+        context_tiers: Vec::new(),
     }
 }
 
@@ -733,6 +735,7 @@ fn mistral_large_rates() -> UsdRates {
         output_nano: 1_500_000_000,
         reasoning_nano: None,
         long_context: None,
+        context_tiers: Vec::new(),
     }
 }
 
@@ -831,6 +834,7 @@ fn xai_grok_rates() -> UsdRates {
         output_nano: 2_500_000_000,
         reasoning_nano: None,
         long_context: None,
+        context_tiers: Vec::new(),
     }
 }
 
@@ -947,6 +951,7 @@ fn openai_sol_rates() -> UsdRates {
             output_nano: Some(15_000_000_000),
             reasoning_nano: Some(15_000_000_000),
         }),
+        context_tiers: Vec::new(),
     }
 }
 
