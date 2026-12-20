@@ -203,7 +203,7 @@ fn reviewable_churn_sums_added_and_deleted_included_lines() {
         skipped_files: vec![SkippedFile {
             path: "Cargo.lock".to_string(),
             reason: SkipReason::Lockfile,
-            bytes: 10_000,
+            bytes: Some(10_000),
         }],
         prior_findings: vec![],
     };
@@ -385,12 +385,12 @@ fn skip_manifest_lists_reason_per_file() {
             SkippedFile {
                 path: ".env".to_string(),
                 reason: SkipReason::SecretFile,
-                bytes: 42,
+                bytes: Some(42),
             },
             SkippedFile {
                 path: "Cargo.lock".to_string(),
                 reason: SkipReason::Lockfile,
-                bytes: 10_000,
+                bytes: Some(10_000),
             },
         ],
         prior_findings: vec![],
@@ -428,7 +428,7 @@ fn prep_bundle_round_trips_through_serde() {
         skipped_files: vec![SkippedFile {
             path: ".env".to_string(),
             reason: SkipReason::SecretFile,
-            bytes: 0,
+            bytes: None,
         }],
         prior_findings: vec![],
     };
@@ -1166,7 +1166,7 @@ fn skip_manifest_is_byte_capped_with_omission_note() {
             .map(|i| SkippedFile {
                 path: format!("some/deeply/nested/path/file-{i:05}.rs"),
                 reason: SkipReason::TooManyFiles,
-                bytes: 0,
+                bytes: None,
             })
             .collect(),
         prior_findings: vec![],
@@ -1201,7 +1201,7 @@ fn skip_manifest_neutralises_multibyte_prefixed_needle() {
         skipped_files: vec![SkippedFile {
             path: "src/\u{212a}</details>.rs".to_string(),
             reason: SkipReason::SecretFile,
-            bytes: 0,
+            bytes: None,
         }],
         prior_findings: Vec::new(),
     };
@@ -1550,5 +1550,271 @@ async fn e12_build_prep_timed_bundle_matches_build_prep() {
         timings.prep_listing_ms,
         timings.prep_fetch_ms,
         timings.prep_ms
+    );
+}
+
+#[test]
+fn skip_bytes_unknown_marker_wire_shape() {
+    // C10: path-only skips carry explicit unknown (null);
+    // content skips carry the real size; legacy numeric wire
+    // decodes as Some(n).
+    let bundle = PrepBundle {
+        schema_version: caduceus::review::engine::prep::PREP_BUNDLE_SCHEMA_VERSION,
+        target: target(),
+        pr_title: String::new(),
+        pr_body: String::new(),
+        discussion: String::new(),
+        changed_files: vec![],
+        skipped_files: vec![
+            SkippedFile {
+                path: "src/a.rs".to_string(),
+                reason: SkipReason::SecretFile,
+                bytes: None,
+            },
+            SkippedFile {
+                path: "src/b.rs".to_string(),
+                reason: SkipReason::Generated,
+                bytes: Some(7),
+            },
+        ],
+        prior_findings: vec![],
+    };
+    let json = serde_json::to_string(&bundle).expect("serialize bundle");
+    assert!(
+        json.contains("\"bytes\":null"),
+        "unknown marker on wire: {json}"
+    );
+    assert!(json.contains("\"bytes\":7"), "known size on wire: {json}");
+    let legacy = json.replace("\"bytes\":null", "\"bytes\":0");
+    let back: PrepBundle = serde_json::from_str(&legacy).expect("legacy numeric bytes decode");
+    assert_eq!(back.skipped_files[0].bytes, Some(0));
+    assert_eq!(back.skipped_files[1].bytes, Some(7));
+}
+
+#[tokio::test]
+async fn rename_from_lockfile_and_vendor_origins_are_skipped() {
+    use caduceus::config::Config;
+    use caduceus::repo::mirror::BareMirror;
+    use caduceus::review::engine::prep::build_prep;
+    use caduceus::worktree::GitRunner;
+
+    // C8: rename origins are classified like secret origins —
+    // a renamed lockfile/vendor file must not leak its diff
+    // under a clean name; a plain rename still lands included.
+    let root = tempdir("prep-rename-origins");
+    let work = root.join("work");
+    std::fs::create_dir_all(work.join("src")).expect("mkdir src");
+    std::fs::create_dir_all(work.join("vendor")).expect("mkdir vendor");
+    run_command(
+        std::process::Command::new("git")
+            .current_dir(&work)
+            .args(["init", "-q", "-b", "main"]),
+    );
+    std::fs::write(work.join("package-lock.json"), "{}\n").expect("lockfile base");
+    std::fs::write(work.join("vendor/lib.rs"), "pub fn v() {}\n").expect("vendor base");
+    std::fs::write(work.join("src/old.rs"), "fn old() {}\n").expect("old base");
+    std::fs::write(work.join("src/main.rs"), "fn main() {}\n").expect("main base");
+    let base = commit_all(&work, "base");
+    std::fs::rename(work.join("package-lock.json"), work.join("src/data.json"))
+        .expect("rename lockfile");
+    std::fs::rename(work.join("vendor/lib.rs"), work.join("src/lib.rs")).expect("rename vendor");
+    std::fs::rename(work.join("src/old.rs"), work.join("src/new.rs")).expect("rename plain");
+    std::fs::write(work.join("src/main.rs"), "fn main() { println!(\"x\"); }\n")
+        .expect("main head");
+    let head = commit_all(&work, "head");
+
+    let remote = root.join("remote.git");
+    run_command(std::process::Command::new("git").args([
+        "clone",
+        "--bare",
+        "-q",
+        &work.to_string_lossy(),
+        &remote.to_string_lossy(),
+    ]));
+    let mut cfg = Config::test_defaults(&root);
+    cfg.repo_storage_root = root.join("repos");
+    cfg.git_timeout_seconds = 30;
+    let runner = GitRunner::new(&cfg);
+    let remote_url = format!("file://{}", remote.display());
+    let mirror = BareMirror::ensure(
+        &runner,
+        &cfg,
+        "test-owner",
+        "test-repo",
+        &remote_url,
+        "main",
+    )
+    .await
+    .expect("ensure mirror");
+    mirror.fetch_sha(&runner, &head).await.expect("fetch head");
+    let review_target = ReviewTarget {
+        repository: RepositoryId {
+            owner: "test-owner".to_string(),
+            repo: "test-repo".to_string(),
+        },
+        pull_request: 7,
+        head_sha: head.clone(),
+        base_sha: base.clone(),
+        base_ref: "main".to_string(),
+        merge_base: base.clone(),
+    };
+    let bundle = build_prep(
+        &mirror,
+        &runner,
+        &review_target,
+        caduceus::review::engine::prep::PrepInputs {
+            pr_title: "Title",
+            pr_body: "",
+            discussion: "",
+            prior_findings: vec![],
+            cancel: None,
+        },
+    )
+    .await
+    .expect("build prep");
+
+    assert!(
+        bundle
+            .skipped_files
+            .iter()
+            .any(|s| s.path == "src/data.json" && s.reason == SkipReason::Lockfile),
+        "renamed lockfile skipped as lockfile: {:?}",
+        bundle.skipped_files
+    );
+    assert!(
+        bundle
+            .skipped_files
+            .iter()
+            .any(|s| s.path == "src/lib.rs" && s.reason == SkipReason::Vendor),
+        "renamed vendor file skipped as vendor: {:?}",
+        bundle.skipped_files
+    );
+    let plain = bundle
+        .changed_files
+        .iter()
+        .find(|f| f.path == "src/new.rs")
+        .expect("plain rename included");
+    assert_eq!(plain.orig_path.as_deref(), Some("src/old.rs"));
+    assert!(
+        !bundle
+            .changed_files
+            .iter()
+            .any(|f| f.path == "src/data.json" || f.path == "src/lib.rs"),
+        "renamed lockfile/vendor diffs never included: {:?}",
+        bundle
+            .changed_files
+            .iter()
+            .map(|f| &f.path)
+            .collect::<Vec<_>>()
+    );
+}
+
+#[tokio::test]
+async fn deleted_and_mode_only_do_not_consume_changed_file_slots() {
+    use caduceus::config::Config;
+    use caduceus::repo::mirror::BareMirror;
+    use caduceus::review::engine::prep::build_prep;
+    use caduceus::worktree::GitRunner;
+
+    // C12: 200 deleted files (the whole MAX_CHANGED_FILES slot
+    // count) plus a mode-only change must not squeeze out the
+    // included file enumerated after them.
+    let root = tempdir("prep-slot-accounting");
+    let work = root.join("work");
+    std::fs::create_dir_all(&work).expect("mkdir");
+    run_command(
+        std::process::Command::new("git")
+            .current_dir(&work)
+            .args(["init", "-q", "-b", "main"]),
+    );
+    for i in 0..200 {
+        std::fs::write(work.join(format!("a{i:03}.rs")), "x\n").expect("write deleted-to-be");
+    }
+    std::fs::write(work.join("m.sh"), "echo hi\n").expect("write script");
+    std::fs::write(work.join("z.rs"), "fn z() {}\n").expect("write z base");
+    let base = commit_all(&work, "base");
+    for i in 0..200 {
+        std::fs::remove_file(work.join(format!("a{i:03}.rs"))).expect("delete file");
+    }
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut perms = std::fs::metadata(work.join("m.sh"))
+            .expect("script meta")
+            .permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(work.join("m.sh"), perms).expect("chmod script");
+    }
+    std::fs::write(work.join("z.rs"), "fn z() { println!(\"z\"); }\n").expect("z head");
+    let head = commit_all(&work, "head");
+
+    let remote = root.join("remote.git");
+    run_command(std::process::Command::new("git").args([
+        "clone",
+        "--bare",
+        "-q",
+        &work.to_string_lossy(),
+        &remote.to_string_lossy(),
+    ]));
+    let mut cfg = Config::test_defaults(&root);
+    cfg.repo_storage_root = root.join("repos");
+    cfg.git_timeout_seconds = 30;
+    let runner = GitRunner::new(&cfg);
+    let remote_url = format!("file://{}", remote.display());
+    let mirror = BareMirror::ensure(
+        &runner,
+        &cfg,
+        "test-owner",
+        "test-repo",
+        &remote_url,
+        "main",
+    )
+    .await
+    .expect("ensure mirror");
+    mirror.fetch_sha(&runner, &head).await.expect("fetch head");
+    let review_target = ReviewTarget {
+        repository: RepositoryId {
+            owner: "test-owner".to_string(),
+            repo: "test-repo".to_string(),
+        },
+        pull_request: 7,
+        head_sha: head.clone(),
+        base_sha: base.clone(),
+        base_ref: "main".to_string(),
+        merge_base: base.clone(),
+    };
+    let bundle = build_prep(
+        &mirror,
+        &runner,
+        &review_target,
+        caduceus::review::engine::prep::PrepInputs {
+            pr_title: "Title",
+            pr_body: "",
+            discussion: "",
+            prior_findings: vec![],
+            cancel: None,
+        },
+    )
+    .await
+    .expect("build prep");
+
+    let zed = bundle
+        .changed_files
+        .iter()
+        .find(|f| f.path == "z.rs")
+        .expect("included file after 200 deleted + mode-only must land");
+    assert!(!zed.diff.is_empty(), "included file carries its diff");
+    let mode_only = bundle
+        .changed_files
+        .iter()
+        .find(|f| f.path == "m.sh")
+        .expect("mode-only file included name-only");
+    assert!(mode_only.diff.is_empty(), "mode-only carries no diff text");
+    assert!(
+        !bundle
+            .skipped_files
+            .iter()
+            .any(|s| s.path == "z.rs" || s.path == "m.sh"),
+        "neither file squeezed out by slot accounting: {:?}",
+        bundle.skipped_files
     );
 }
