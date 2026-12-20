@@ -347,13 +347,15 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/).
 - **Compact spend footer (#811).** The sticky-comment spend
   footer drops its verbose bottom lines (billed-equivalent
   essay, counted/weighted/pool line, per-rung judged split)
-  for two compact lines: the judged budget at cents level
-  (`Judged $X / $Y`) and one pooled tokens line
+  for two compact lines: the cost budget at cents level
+  (`Cost $X / $Y`) and one pooled tokens line
   (`Input N · Output N · Cached N` from already-tracked
   capture figures; untracked segments render `—` or are
   omitted, never synthesized — capture schema unchanged).
   The per-stage table gains a Cached column folded from
-  the stage's captured responses. Accounting is untouched.
+  the stage's captured responses, and its USD figures
+  (stage rows and Total) render at the same cents level.
+  Accounting is untouched.
 - **Finder bucket token walls re-rated to the measured
   burn rate (#608).** Token walls rise from
   1.3M/1.8M/2.6M/3.4M to 2.2M/3.1M/4.0M/5.3M
@@ -469,6 +471,18 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/).
 
 ### Fixed
 
+- **OCI startup recovery no longer kills still-running loop runs.**
+  Step 3.1 reconciliation ran on every long-lived tick iteration,
+  so the first iteration after a run's cohort-mates finished
+  stopped containers the retained join set still supervised
+  (SIGTERM → 10 s grace → SIGKILL, exit 137). Recovery now runs
+  on the first iteration only (one-shot invocations still
+  reconcile), and each teardown now logs an
+  `oci_reconcile_teardown` warning with run id, container id, row
+  state, and reason. Fold-in: `DiskPressureGuard` now swaps in a
+  fresh watchdog root token on Breached→Healthy recovery (tokens
+  minted during a breach stay cancelled), so post-recovery runs
+  are no longer born-cancelled.
 - **`caduceus run --loop` no longer crash-loops on transient tick
   failures.** A tick error in long-lived mode previously exited
   the process, so a GitHub secondary rate limit (plain 403)
@@ -489,7 +503,7 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/).
   (#777).
 - **Spend footer stage rows render per-stage tokens/USD (#682).**
   The Mockup A Spend & tokens table previously dashed every
-  per-stage Tokens/Judged USD cell pending the split; finder
+  per-stage Tokens/Cost USD cell pending the split; finder
   (lanes pooled), verifier, and synth token legs plus judged
   micro now thread from the meta build into the rows. Absent
   legs still render `—` (never zero), legs whose responses

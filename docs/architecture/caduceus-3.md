@@ -574,6 +574,17 @@ stands; §2.4/§1.9 sign-off still owed; 70/40 remain uncalibrated priors —
 this records execution-spend policy and evidence source, not gate
 satisfaction (full text §2.4; #563 comment 7876165785).
 
+**20 Dec 2026 (Jake): Phase 2 closes now** on dogfood evidence. The
+70/40 bands are recorded as accepted priors (R52-style ruling).
+§1.9 sign-off debt stays **open on #563** — this does not mark §1.9
+satisfied; flip-vs-sign ordering stands as recorded (flip recording
+approved 2026-12-19 ahead of sign-off; sign-off remains owed).
+
+**20 Dec 2026 (Jake): leg-weight counting stays reporting-only** on
+pooled evidence (33 schema-13 captures, pooled h in band). No
+paired-replay spend authorised. #739 (S1→S3 enforcement) stays open
+as future work.
+
 Schema discipline (Jake, 15 Dec 2026 22:54 `bump_or_additive`): a new
 schema version with migration, or additive serde defaults —
 **NOT in-place v2 edits**. No field of schema v2 is renamed, removed, or
@@ -669,6 +680,15 @@ the R50/R52 waiver stands, §2.4/§1.9 sign-off still owed, 70/40
 uncalibrated priors — this records execution-spend policy and
 evidence source, not gate satisfaction.
 
+**20 Dec 2026 (Jake): Phase 2 closed** on dogfood evidence; 70/40
+recorded as accepted priors. §1.9 sign-off debt stays open on #563 —
+closure here does not satisfy §1.9 (see §1.9 bullet and the Phase 2
+decision-log amendments).
+
+**20 Dec 2026 (Jake): #740 box 3 (live executor) defer-recorded**
+under the dogfood ruling (no paid churn); box 4 loses its evidence
+path until a future GO.
+
 ### Steps
 
 | Step | What | Acceptance |
@@ -710,7 +730,7 @@ four wire counts (partial ⟺ any field n < total): complete+total →
 `{total}`; partial+total → `{total} (partial sum
 over reporting calls)`; parts forms carry `(reporting calls only)`
 (complete) or per-figure `(n of m)` + partial caption; `usage: None`
-→ `—`. Migrated rows (usage present, all counts 0) render the legacy bare forms with no caption and no `(n of m)`, never partial. The footer (#723, Mockup A verdict-first) is a `💰 Spend & tokens` table (Stage · Model · Tokens · Cached, plus a Judged USD column when pooled judged spend or a USD ceiling is present) whose Total row carries the pooled token figure, pooled stamped cached reads, and pooled judged USD, rendered only when `auto_review.show_spend` is set (default off — token/USD figures stay in logs and capture), followed by two compact lines — the judged budget at cents level (`Judged $X / $Y` against the ceiling when configured) and one pooled tokens line (`Input N · Output N · Cached N` from the tracked pooled/stamped figures, untracked segments `—` or omitted, never synthesized) — then one muted provenance line (`Engine … · N tool calls`, plus duration when both stamps exist) that renders either way; stage rows carry per-stage token legs (the stage's
+→ `—`. Migrated rows (usage present, all counts 0) render the legacy bare forms with no caption and no `(n of m)`, never partial. The footer (#723, Mockup A verdict-first) is a `💰 Spend & tokens` table (Stage · Model · Tokens · Cached, plus a Cost USD column when pooled judged spend or a USD ceiling is present) whose Total row carries the pooled token figure, pooled stamped cached reads, and pooled judged USD, rendered only when `auto_review.show_spend` is set (default off — token/USD figures stay in logs and capture), followed by two compact lines — the cost budget at cents level (`Cost $X / $Y` against the ceiling when configured) and one pooled tokens line (`Input N · Output N · Cached N` from the tracked pooled/stamped figures, untracked segments `—` or omitted, never synthesized) — then one muted provenance line (`Engine … · N tool calls`, plus duration when both stamps exist) that renders either way; stage rows carry per-stage token legs (the stage's
 reported total, or `≥`-qualified prompt/completion parts when some reporting
 response lacked a total), per-stage cached reads folded from the stage's
 captured responses, and per-stage judged USD where recorded — absent
@@ -740,7 +760,10 @@ alone (`live_corpus`, run-ignored only — never in the CI gate).
   deposit; tool-loop verifier only via its separate security design
 - D-S1b record before 2.1 merge; Tier-B revisit on sweep precision
 - §1.9 sign-off: final bands, lane tuple, ceiling arming — Jake's
-  dated amendment (flip-vs-sign ordering stated)
+  dated amendment (flip-vs-sign ordering stated) — **20 Dec 2026
+  (Jake): Phase 2 closed on dogfood evidence with 70/40 recorded as
+  accepted priors (R52-style); §1.9 sign-off debt remains OPEN on
+  #563 (not marked satisfied)**
 - Error-taxonomy values, conflict-marker guard path classes — writer
   pins at their PRs (capture retention pinned in the Enablers table:
   30 days, `run_retention_days` class)
@@ -759,6 +782,11 @@ alone (`live_corpus`, run-ignored only — never in the CI gate).
 > - Pre-flip snapshot (prudence, non-gating): <taken/skipped, path>
 > - G4-A soak still gates the cutover merge itself; this recording
 >   is not conditional on #743 (OCI dogfood flip, separate track).
+> - G4-A soak admission (2026-12-20, Jake): admitted on an
+>   agent-prepared evidence pack (≥3 real PRs / 48h soak); Jake
+>   countersigns the dated flip decision. Admission of the soak ≠
+>   cutover merge — the cutover merge itself remains gated on
+>   soak-clean + countersign (#564).
 
 At this flip the publishing identity is unchanged (PAT): the first
 in-process sticky adopts/PATCHes the existing marker comment in

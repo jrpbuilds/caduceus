@@ -1541,3 +1541,231 @@ async fn run_with_config_long_lived_continues_after_tick_errors() {
         .await;
     assert!(matches!(joined, Ok(TickOutcome::Cancelled)), "{joined:?}");
 }
+
+/// Minimal `docker` PATH shim for the reconcile pin below: `ps`
+/// echoes `$STUB_PS_OUTPUT`, `stop`/`kill`/`rm` touch marker files
+/// beside the script, `inspect` reports absence (exit 1).
+struct ReconcileStub {
+    _dir: tempfile::TempDir,
+    stopped: std::path::PathBuf,
+}
+
+impl ReconcileStub {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().expect("stub tempdir");
+        let script = "#!/bin/sh\n\
+            DIR=\"$(dirname \"$0\")\"\n\
+            case \"$1\" in\n\
+              ps) if [ -n \"$STUB_PS_OUTPUT\" ]; then printf \"%s\\n\" \"$STUB_PS_OUTPUT\"; fi ;;\n\
+              stop) touch \"$DIR/stopped\" ;;\n\
+              kill) touch \"$DIR/killed\" ;;\n\
+              rm) touch \"$DIR/removed\" ;;\n\
+              inspect) echo \"not found\" >&2; exit 1 ;;\n\
+              *) exit 0 ;;\n\
+            esac\n";
+        let path = dir.path().join("docker");
+        std::fs::write(&path, script).expect("write docker stub");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
+                .expect("chmod docker stub");
+        }
+        let old_path = std::env::var("PATH").unwrap_or_default();
+        std::env::set_var("PATH", format!("{}:{old_path}", dir.path().display()));
+        Self {
+            stopped: dir.path().join("stopped"),
+            _dir: dir,
+        }
+    }
+}
+
+impl Drop for ReconcileStub {
+    fn drop(&mut self) {
+        if let Ok(path) = std::env::var("PATH") {
+            let stub_dir = self._dir.path().to_string_lossy().to_string();
+            let filtered: Vec<&str> = path.split(':').filter(|p| *p != stub_dir).collect();
+            std::env::set_var("PATH", filtered.join(":"));
+        }
+        std::env::remove_var("STUB_PS_OUTPUT");
+    }
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn oci_reconcile_first_iteration_only_spares_cohort_straggler() {
+    // Regression pin for the 137 supervision deaths (Owen/Marta):
+    // a run dispatched in cohort N that is still Running when
+    // iteration N+1 starts must NOT be torn down by step 3.1
+    // startup recovery. Reconcile is startup-only: first
+    // iteration runs it, later iterations must not invoke any
+    // stop argv against the straggler's container.
+    use caduceus::state::meta::MetaStore;
+    use caduceus::state::oci_run::{ContainerRunRow, OciLifecycleState, OciRunDao};
+
+    let root = tempfile::tempdir().expect("tempdir");
+    let bare = root.path().join("bare.git");
+    init_bare(&bare);
+    init_clone(&bare, &root.path().join("owner").join("r"));
+
+    let sentinel = root.path().join("worker-release");
+    let mut cfg = tick_config(root.path(), vec!["owner/r".to_string()], None, None);
+    cfg.executor_mode = caduceus::executor::ExecutorKind::Oci;
+    cfg.sandbox = Config::test_defaults(root.path()).sandbox;
+    assert!(cfg.sandbox.is_some(), "pin needs the sandbox gate open");
+    cfg.poll_interval_seconds = 0;
+    // Match the backend the tick's step 2 uses to load the
+    // installation UUID (JSON meta would mint a different identity
+    // than the SQLite read below).
+    cfg.state_backend = "sqlite".to_string();
+
+    let server = MockServer::start().await;
+    mount_empty_issue_list(&server).await;
+    Mock::given(method("GET"))
+        .and(path("/repos/owner/r/pulls"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([])))
+        .mount(&server)
+        .await;
+    cfg.api_base = server.uri();
+
+    let stub = ReconcileStub::new();
+    let client = Client::with_config(&cfg).expect("client builds");
+    let clock: Arc<dyn caduceus::orchestration::Clock> = Arc::new(SystemClock);
+    let pool = Arc::new(
+        Pool::new(
+            4,
+            DrainConfig::from_seconds_and_ms(cfg.drain_timeout_seconds, cfg.backpressure_budget_ms),
+        )
+        .with_lease_store_dir(
+            cfg.state_dir.clone(),
+            Duration::from_secs(cfg.worker_lease_ttl_seconds),
+        )
+        .with_per_repo_parallelism(4),
+    );
+    let services = caduceus::orchestration::Services::production(
+        &cfg,
+        clock,
+        Arc::new(client),
+        GitRunner::new(&cfg),
+        Arc::clone(&pool),
+        Arc::new(caduceus::infra::disk::DiskPressureGuard::disabled()),
+    );
+    let mut set: tokio::task::JoinSet<(caduceus::error::CaduceusResult<TickOutcome>, Option<u16>)> =
+        tokio::task::JoinSet::new();
+    let token = CancellationToken::new();
+
+    // Carried in-flight task: the previous cohort's straggler,
+    // retained in the JoinSet across iterations (real shape).
+    let release = sentinel.clone();
+    set.spawn(async move {
+        while !release.exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        (Ok(TickOutcome::Processed), None)
+    });
+
+    // Iteration 1 (first=true): startup recovery runs (nothing to
+    // reconcile yet) and the installation UUID is established.
+    tokio::time::timeout(
+        Duration::from_secs(30),
+        caduceus::tick::tick_inner(
+            cfg.clone(),
+            services.clone(),
+            Arc::clone(&pool),
+            token.clone(),
+            &mut set,
+            false,
+            true,
+        ),
+    )
+    .await
+    .expect("iteration 1 must not time out")
+    .expect("iteration 1 succeeds");
+
+    // The straggler's durable row + labeled container now exist,
+    // still Running — exactly the state reconcile used to kill.
+    let daemon_id = MetaStore::open_sqlite(&cfg.state_dir)
+        .expect("meta opens")
+        .get_or_create_installation_uuid()
+        .expect("installation uuid");
+    let dao =
+        OciRunDao::new(caduceus::state::store::open_in(&cfg.state_dir).expect("state db opens"));
+    dao.insert(&ContainerRunRow {
+        run_id: "straggler-run".to_string(),
+        container_id: Some("live-container".to_string()),
+        state: OciLifecycleState::Running,
+        engine: "Docker".to_string(),
+        created_at: "2026-01-01T00:00:00Z".to_string(),
+        updated_at: "2026-01-01T00:00:00Z".to_string(),
+        daemon_id: daemon_id.clone(),
+        issue_id: "owner/repo#1".to_string(),
+        worker_command_sha256: "test-command-sha".to_string(),
+    })
+    .expect("insert straggler row");
+    std::env::set_var(
+        "STUB_PS_OUTPUT",
+        format!("live-container\t{daemon_id}\tstraggler-run"),
+    );
+
+    // Iteration 2 (first=false): reconcile must be gated off — no
+    // stop argv, row untouched, carried task still supervised.
+    tokio::time::timeout(
+        Duration::from_secs(30),
+        caduceus::tick::tick_inner(
+            cfg.clone(),
+            services.clone(),
+            Arc::clone(&pool),
+            token.clone(),
+            &mut set,
+            false,
+            false,
+        ),
+    )
+    .await
+    .expect("iteration 2 must not time out")
+    .expect("iteration 2 succeeds");
+    assert!(
+        !stub.stopped.exists(),
+        "iteration 2 must not stop the still-running straggler's container"
+    );
+    let row = dao
+        .list_by_daemon_id(&daemon_id)
+        .expect("list rows")
+        .into_iter()
+        .find(|row| row.run_id == "straggler-run")
+        .expect("straggler row still present");
+    assert_eq!(
+        row.state,
+        OciLifecycleState::Running,
+        "straggler row must survive iteration 2 untouched"
+    );
+    assert!(!set.is_empty(), "carried task still supervised");
+
+    // Control (first=true again): startup recovery is armed and
+    // does tear the labeled container down — proving the shim and
+    // gate wiring, so the iteration-2 assertions discriminate.
+    tokio::time::timeout(
+        Duration::from_secs(30),
+        caduceus::tick::tick_inner(
+            cfg.clone(),
+            services.clone(),
+            Arc::clone(&pool),
+            token.clone(),
+            &mut set,
+            false,
+            true,
+        ),
+    )
+    .await
+    .expect("control iteration must not time out")
+    .expect("control iteration succeeds");
+    assert!(
+        stub.stopped.exists(),
+        "first-iteration control must run startup reconciliation teardown"
+    );
+
+    std::fs::write(&sentinel, "").expect("release carried task");
+    while let Some(joined) = set.join_next().await {
+        let _ = joined.expect("carried task did not panic");
+    }
+}
