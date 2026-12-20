@@ -5106,18 +5106,30 @@ async fn t5e_forced_final_stamp_schema_zero_diet_false() {
     );
 }
 
-/// #764: when a history-diet pass rewrites a newly-dieted
-/// result before a send, that round's usage row stamps
-/// `diet_rewrote_before_send=true`. Rounds sent before the
-/// retained window overflows stamp false; every main-round
-/// row keeps the same prime prefix and a positive schema
-/// stamp (contrast the forced-final row's schema 0 above).
-/// The six-reads-plus-re-read shape mirrors
-/// `reread_after_diet_truncation_is_excused`.
+/// #764: when a history-diet pass shapes a newly appended
+/// result into diet form before its first send, that
+/// round's usage row stamps `diet_rewrote_before_send=true`.
+/// Rounds sent before any append-time diet stamp false;
+/// every main-round row keeps the same prime prefix and a
+/// positive schema stamp (contrast the forced-final row's
+/// schema 0 above). (`diet_rewrote_before_send` is the
+/// field's pre-#745 name; under append-only shaping it
+/// means shaped-before-first-send, not rewritten-after-send.)
+///
+/// Reshaped for append-only shaping (#745 2a): the original
+/// unranked six-reads-plus-re-read script can no longer
+/// rewrite — each new serve is newest per key and wins the
+/// first retain slot at its append, so nothing diets and
+/// the stamp stays false at any byte bound. This version
+/// uses the ranked changed-wide fixture (prep ranks big0
+/// first): reads run big5,big0,big1 (~69 KiB served each),
+/// so big0 alone fills the 80 KiB append-time bound (#746)
+/// and big1 diets at append — the findings round stamps
+/// true.
 #[tokio::test]
-async fn t5e_diet_rewrite_stamps_true_on_rewriting_round() {
+async fn t5e_diet_rewrite_stamps_true_on_shaping_round() {
     let root = tempdir("loop-t5e-diet");
-    let h = harness_with_big_files(&root).await;
+    let h = harness_with_changed_wide_files(&root).await;
     let prep = prep_for(&h).await;
     let read = |id: &str, path: &str| {
         let mut resp = tool_response(id, "read_file", &format!(r#"{{"path":"{path}"}}"#));
@@ -5128,13 +5140,9 @@ async fn t5e_diet_rewrite_stamps_true_on_rewriting_round() {
     fin.usage = stamped_usage();
     let client = FakeClient::laned(
         vec![
-            read("c1", "src/big0.txt"),
-            read("c2", "src/big1.txt"),
-            read("c3", "src/big2.txt"),
-            read("c4", "src/big3.txt"),
-            read("c5", "src/big4.txt"),
-            read("c6", "src/big5.txt"),
-            read("c7", "src/big0.txt"),
+            read("c1", "src/big5.txt"),
+            read("c2", "src/big0.txt"),
+            read("c3", "src/big1.txt"),
             fin,
         ],
         vec![],
@@ -5148,17 +5156,19 @@ async fn t5e_diet_rewrite_stamps_true_on_rewriting_round() {
         &inputs(&h.cfg, LoopBudgets::default()),
     )
     .await
-    .expect("diet-recovery lane completes cleanly");
+    .expect("diet-rewrite stamp lane completes cleanly");
 
     let rows = correctness_stamped_rows(&capture);
-    assert_eq!(rows.len(), 8, "seven tool rounds + the findings round");
+    assert_eq!(rows.len(), 4, "three tool rounds + the findings round");
     assert!(
-        !rows[0].diet_rewrote_before_send && !rows[1].diet_rewrote_before_send,
-        "no diet rewrite can precede the first sends"
+        !rows[0].diet_rewrote_before_send
+            && !rows[1].diet_rewrote_before_send
+            && !rows[2].diet_rewrote_before_send,
+        "no append-time diet precedes the big1 append"
     );
     assert!(
-        rows[6].diet_rewrote_before_send,
-        "the seventh send follows a diet rewrite of the oldest retained result"
+        rows[3].diet_rewrote_before_send,
+        "the findings send follows big1 dieting at append under the 80 KiB bound"
     );
     let prime0 = rows[0].prompt_prime_bytes.expect("prime stamped");
     for row in &rows {
@@ -5172,12 +5182,12 @@ async fn t5e_diet_rewrite_stamps_true_on_rewriting_round() {
             "main-round sends stamp the tool-schema bytes"
         );
     }
-    let history5 = rows[5].prompt_history_bytes.expect("history stamped");
-    let history6 = rows[6].prompt_history_bytes.expect("history stamped");
+    let history2 = rows[2].prompt_history_bytes.expect("history stamped");
+    let history3 = rows[3].prompt_history_bytes.expect("history stamped");
     assert!(
-        history6 < history5 + 70_000,
+        history3 < history2 + 70_000,
         "diet round history grows by at most one tool-capped result \
-         (stub replaces a full result): {history5} -> {history6}"
+         (dieted stub replaces a full result): {history2} -> {history3}"
     );
 }
 
