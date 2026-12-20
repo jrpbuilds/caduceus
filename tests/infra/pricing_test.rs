@@ -1365,6 +1365,7 @@ fn tiers_follow_override_fresh_stale_precedence() {
     // Stale still binds — tiers included.
     let stale_at = chrono::Utc::now().timestamp() - 10 * 86_400;
     let stale = CachedPricing {
+        schema_version: PRICING_CACHE_SCHEMA_VERSION,
         fetched_at_unix: stale_at,
         models: BTreeMap::from([("verifier-model".to_string(), tiered_verifier.clone())]),
     };
