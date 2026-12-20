@@ -22,7 +22,7 @@ install.
 
 ---
 
-## Decision log (R01–R52, R53C)
+## Decision log (R01–R52, R53C, R53D, R54)
 
 Nygard-lite. Status: Accepted unless noted. Supersede; do not rewrite —
 exception: rows amended under Jake's 15–16 Dec 2026 rulings (R50/R52; see
@@ -47,15 +47,15 @@ superseded text quoted.
 | R13 | LLM retry | Accepted | ×3 on 429/502/503/504 honouring `Retry-After`; request timeout ≠ run deadline |
 | R14 | Engine flag | Accepted | `review.engine` default `oci` until cutover |
 | R15 | Prep chunking | Accepted | Per-file; >256 KiB diff file skipped; skip manifest in Phase 1 spec |
-| R16 | Budgets | Accepted | Product constants (12 rounds / 40 calls / 1 MiB…); degrade on exhaustion |
-| R17 | Operator ceiling | Accepted | Optional token ceiling; no $ enforcement v1 |
+| R16 | Budgets | Accepted | Product constants (12 rounds / 40 calls / 1 MiB…); degrade on exhaustion — **amended 2026-12-19: no-progress detector bounds recorded**. Per action+observation pair (tool,args signature + observation digest): zero-growth occurrence cap 4, lifetime occurrence cap 8; consecutive zero-growth strike limit 2 (stall nudge at strike 1); evidence-stagnation break after 6 consecutive rounds with no evidence growth (`src/review/engine/loop.rs` `PAIR_OCCURRENCE_LIMIT`/`PAIR_LIFETIME_LIMIT`/`NO_PROGRESS_STRIKE_LIMIT`/`EVIDENCE_STAGNATION_LIMIT`; #620, #639). Bucket round/call/token walls remain per-bucket product constants in the same module |
+| R17 | Operator ceiling | Accepted | Optional token ceiling; no $ enforcement v1 — **amended 2026-12-19: dollar enforcement shipped**. Optional `auto_review.usd_ceiling` (decimal dollars in config, converted to micro-USD internally; per-model `usd_rates` required while set) stops the run pre-gate and pre-synth (`src/review/engine/mod.rs` `usd_ceiling_pre_gate`, `usd_ceiling_fired`; landed `62f9a37` + `1fa79e9`, 2026-12-18); unset = no USD enforcement. The *token* ceiling is allocated across finder lanes by the shared token pool: cap = min(token ceiling − verifier minimum, effective wall × lanes), per-lane floor min(wall/4, cap/lanes) borrowable by its owner (`loop.rs` `pool_cap_tokens`/`FinderPool`; #633, #635); a USD ceiling enters that arithmetic only indirectly, by clamping the effective wall the cap and floors size from (`lane_usd_cap`). Earlier no-$ wording is history |
 | R18 | v1→v2 history | Accepted | In-memory migrate; `category: Other`, confidence 70 + `legacy`; never rewrite blobs |
 | R19 | Synthesis | Accepted | Template synth v1; LLM synth later with fallback |
 | R20 | Finder lanes | Accepted | 3 lanes; candidate cap 25/lane |
 | R21 | Confidence gate | Accepted | Banded: confirmed ∧ ≥70 persists; 40–69/uncertain → warning; <40/refuted → dropped; final = `min(finder, verifier)`; blocking requires confirmed |
 | R22 | Verifier context | Accepted | Per-finding fresh context v1 |
 | R23 | Inline PR comments | Accepted | Deferred past 3.0.0 |
-| R24 | Presentation | Accepted | Sticky table + Check Run canonical |
+| R24 | Presentation | Accepted | Sticky table + Check Run canonical — **amended 2026-12-19**: `publication_mode: update_notify_on_change` hybrid shipped (`e4f3f44`): the sticky comment updates in place and one fresh notify comment is posted only on verdict change (first publication included), exactly once after the sticky publish succeeds. Modes: `update` (default), `new_comment`, `update_notify_on_change` |
 | R25 | Check conclusions | Accepted | `failure` iff Fail, `success` iff Pass, `neutral` skipped/superseded; never `REQUEST_CHANGES` |
 | R26 | Check lifecycle | Deferred (Phase 4) | State×event table in Phase 4 section |
 | R27 | PAT posture | Accepted | Delete YAML `github_token` rung **in Phase 3** (step S3.2b; Jake, 2026-12-19 Europe/London — supersedes "at cutover" and Phase 6 ownership); env→`gh` deprecated with load-time warnings (S3.2a); App-configured ⇒ App-exclusive hard-fail |
@@ -80,11 +80,13 @@ superseded text quoted.
 | R46 | Packs | Accepted | Core + PHP/Laravel in 3.0.0; rest evidence-driven |
 | R47 | Manifest `setup` | Accepted | Post-3.0.0; interim = manual App registration |
 | R48 | Reference image | Deferred | Keep cert probes decoupled from bridge; delete result-writing scripts |
-| R49 | Non-goals lock | Accepted | Out of 3.0.0: webhooks, hosted/SaaS, GraphQL, central multi-install, L3 packs, egress allowlist, shared cache, $ enforcement |
+| R49 | Non-goals lock | Accepted | Out of 3.0.0: webhooks, hosted/SaaS, GraphQL, central multi-install, L3 packs, egress allowlist, shared cache, $ enforcement — **amended 2026-12-19**: "$ enforcement" removed from this lock (shipped under R17 as amended, `62f9a37` + `1fa79e9`); the rest of the lock stands |
 | R50 | Eval corpus | Deferred (Phase 2.4) | Corpus + eval harness required for calibration (2.4) and the R20/R21 sign-off; no longer gates the 2.5 flip (superseded in part by Jake's 15 Dec 2026 ruling — see Phase 2 §Decision-log amendments). Jake settles disputed *security* labels; the writer labels the rest; corpus sourced from caduceus local history + synthetics only, no private-org data (Jake, 16 Dec 2026). Earlier R50 text ("Before 2.5 flip") is history. |
-| R51 | Cost display | Deferred (Phase 4) | Tokens + tool calls + wall time + models in check/sticky footer |
+| R51 | Cost display | Accepted in part (sticky footer shipped; check-run half Phase 4; reconciled 2026-12-19) | Tokens + tool calls + wall time + models in check/sticky footer — **reconciled 2026-12-19**: the sticky Spend & tokens footer shipped (#723, `6fa55c3`) behind `auto_review.show_spend` (default off), as the Phase 2.4 footer text already describes; no Check Run path renders cost figures yet — that half remains Phase 4 work. Earlier "Deferred (Phase 4)" status is history |
 | R52 | Parity/rollback | Superseded (Jake, 15 Dec 2026 22:20 + 22:54 Europe/London) | Flip-when-ready: the written P/R bars **and** the trial-repo e2e + snapshot/rollback-rehearsal mechanics are waived as gates. Retained as flip-record contents (Phase 2 §2.5): build state, Jake's dated flip decision, rollback-trigger signal, sticky-supersession wording. Earlier R52 text ("Written criteria before default flip") is history. |
-| R53C | Sandboxed native engine (Option C) | **Accepted direction (Jake, 2026-12-18 12:23 Europe/London — J1/J3 decided); proposed pins J2/J4–J7 pending tick** | Native V3 engine runs **inside** OCI as a third engine (proposed token `oci_in_process`, J2 pending): host keeps discovery/GitHub/mirror/prep/capture/finalize; container runs only the engine entrypoint over RO PrepBundle + RO mirror mount, emits one versioned result+capture envelope via `/output`; GitHub token never enters (assembly unchanged + cert assertion). Drivers: reproducible pinned environment every run; tooling shipped in-image as features grow; full agent containment with network disabled or endpoint-only egress neutralising prompt-injection host impact; no functionality loss. Credentials/egress: LLM key brokered host-side (unix-socket proxy preferred, gateway sidecar fallback; env-file injection interim-only with loud doctor labeling, never sufficient for any future default adoption) so the profile runs network-disabled or model-endpoint-only — allowlist derived solely from the existing LLM origin (`normalise_origin`). Profile requirements: explicit shipped seccomp profile, tmpfs `noexec,nosuid,nodev`, doctor rootless steering, C-mode Terminal classification for engine-unavailable/missing-image/digest-mismatch. Fallback: refuse, never silent degrade (proposed pin, J4 pending); opt-out = explicit `engine: in_process` (doctor-advised); per-repo override deferred (proposed pin, J7 pending). **Placement (J3, decided): NOT a §2.5 flip gate** — C lands opt-in on trunk ahead of the cutover branch (non-breaking; R01); the §2.5 flip alone rides the cutover and its target (`in_process`) is unchanged by this row; R14 stands until/unless a later default-adoption decision under this row. Sequencing (Jake, 2026-12-18 12:24 Europe/London): dogfood the standard path very thoroughly first; OCI-mode dogfood of the live reviewer is a deliberate later stage, begun only when the OCI build is at a good point — after the standard path is proven (consistent with J3). No active users: a breaking 3.0 restart and a rewritten/optimised new OCI engine image are both acceptable; the engine image is greenfield, not compatibility-bound. Dogfood bake on rootful Docker accepted with Podman-rootless follow-up (proposed pin, J5 pending). D-fate rescoped: **D5 landed early (`fd48cac` — resolvers deleted pre-cutover; R45 closed thereby)**; D1/D3/D6 rescoped (generalized tail, PR-arm repurposing, mount-enforced RO for C); D2/D4/D7 survive while legacy `oci` is selectable — harness-engine removal is a separate post-bake item (proposed pin, J6 pending). Host-resolved token ceiling (`auto_review.token_ceiling`, §2.5 paragraph below) travels in the bundle header; broker/probe expectations use post-#616 retry semantics. Evidence: Project-store OCI lock-in doc 2026-12-18. |
+| R53C | Sandboxed native engine (Option C) | **Accepted direction (Jake, 2026-12-18 12:23 Europe/London — J1/J3 decided); J2 ticked 2026-12-20 (Jake): derive-and-strike (below); proposed pins J4–J7 pending tick** | Native V3 engine runs **inside** OCI as a third engine (proposed token `oci_in_process`, J2 ticked 2026-12-20: derive-and-strike — selection derives from `oci` + declared `sandbox.model` + worker key, no distinct token; implementation queued to Silas after #764; tick record #728 comment 7881884599): host keeps discovery/GitHub/mirror/prep/capture/finalize; container runs only the engine entrypoint over RO PrepBundle + RO mirror mount, emits one versioned result+capture envelope via `/output`; GitHub token never enters (assembly unchanged + cert assertion). Drivers: reproducible pinned environment every run; tooling shipped in-image as features grow; full agent containment with network disabled or endpoint-only egress neutralising prompt-injection host impact; no functionality loss. Credentials/egress: LLM key brokered host-side (unix-socket proxy preferred, gateway sidecar fallback; env-file injection interim-only with loud doctor labeling, never sufficient for any future default adoption) so the profile runs network-disabled or model-endpoint-only — allowlist derived solely from the existing LLM origin (`normalise_origin`). Profile requirements: explicit shipped seccomp profile, tmpfs `noexec,nosuid,nodev`, doctor rootless steering, C-mode Terminal classification for engine-unavailable/missing-image/digest-mismatch. Fallback: refuse, never silent degrade (proposed pin, J4 pending); opt-out = explicit `engine: in_process` (doctor-advised); per-repo override deferred (proposed pin, J7 pending). **Placement (J3, decided): NOT a §2.5 flip gate** — C lands opt-in on trunk ahead of the cutover branch (non-breaking; R01); the §2.5 flip alone rides the cutover and its target (`in_process`) is unchanged by this row; R14 stands until/unless a later default-adoption decision under this row. Sequencing (Jake, 2026-12-18 12:24 Europe/London): dogfood the standard path very thoroughly first; OCI-mode dogfood of the live reviewer is a deliberate later stage, begun only when the OCI build is at a good point — after the standard path is proven (consistent with J3). No active users: a breaking 3.0 restart and a rewritten/optimised new OCI engine image are both acceptable; the engine image is greenfield, not compatibility-bound. Dogfood bake on rootful Docker accepted with Podman-rootless follow-up (proposed pin, J5 pending). D-fate rescoped: **D5 landed early (`fd48cac` — resolvers deleted pre-cutover; R45 closed thereby)**; D1/D3/D6 rescoped (generalized tail, PR-arm repurposing, mount-enforced RO for C); D2/D4/D7 survive while legacy `oci` is selectable — harness-engine removal is a separate post-bake item (proposed pin, J6 pending). Host-resolved token ceiling (`auto_review.token_ceiling`, §2.5 paragraph below) travels in the bundle header; broker/probe expectations use post-#616 retry semantics. Evidence: Project-store OCI lock-in doc 2026-12-18. |
+| R53D | Repo rules reading | **Deferred (Phase 7, sunset)** | Base-SHA repo-rule prose (`.caduceus/REVIEW.md` / `REVIEW.md` / `.cursor/BUGBOT.md` / `BUGBOT.md`, first match wins, ≤8 KiB) may enter PrepBundle as fenced untrusted context read at the merge-base, never at head; it may inform findings but never selects packs, tools, budgets, or rules, and never overrides system/pack/operator instruction. **Sunset:** the Phase 7 gate must produce a corpus case where base-SHA rules correctly change a finding (evidence as defined in #784's deciding round); if no such case exists by the Phase 7 gate, this row flips itself to **Dropped** by its own terms — no new issue, no re-litigation. Until then the Phase 1 deferral stands. Head-sourced rules reading is permanently rejected (attacker-controlled instruction). |
+| R54 | Budget preset | Accepted (recorded 2026-12-19) | `auto_review.budget_preset`: `recommended` (default) \| `frugal` \| `expert`, landed `7a23a4f` (2026-12-18). Scales the diff-derived bucket walls and the default token ceiling per preset (frugal halves the ceiling default); `expert` alone honours `auto_review.limits` field-by-field; unknown value is a hard config error. Echoed in capture (`budget_preset`, #737); the exhaustive `as_str` (`src/infra/config/mod.rs:727`) exists so no variant rides "an unrecorded echo". No prior row recorded the preset — this row closes that gap |
 
 ---
 
@@ -551,6 +553,15 @@ architecture).
 > | R50 | Eval corpus | Deferred (Phase 2.4) | Corpus + eval harness required for calibration (2.4) and the R20/R21 sign-off; no longer gates the 2.5 flip (superseded in part by Jake's 15 Dec 2026 ruling below). Jake settles disputed *security* labels; the writer labels the rest; corpus sourced from caduceus local history + synthetics only, no private-org data (Jake, 16 Dec 2026). |
 > | R52 | Parity/rollback | **Superseded (Jake, 15 Dec 2026 22:20 + 22:54 Europe/London)** | Flip-when-ready: the written P/R bars **and** the trial-repo e2e + snapshot/rollback-rehearsal mechanics are waived as gates. Retained as flip-record contents (Phase 2 §2.5): build state, Jake's dated flip decision, rollback-trigger signal, sticky-supersession wording. Earlier R52 text ("Written criteria before default flip") is history. |
 
+**19 Dec 2026 22:51 Europe/London (Jake):** no test-churn gateway spend
+for evidence/calibration runs — Stage 2 Unit A (verifier-on-gold) vetoed
+before any calls ($0 spent); Unit B fresh-engine and #740 live paired
+runs not authorised; zero-spend corpus freeze + zero-spend sensitivity
+rescore over accrued live captures is the analysis path. R50/R52 waiver
+stands; §2.4/§1.9 sign-off still owed; 70/40 remain uncalibrated priors —
+this records execution-spend policy and evidence source, not gate
+satisfaction (full text §2.4; #563 comment 7876165785).
+
 Schema discipline (Jake, 15 Dec 2026 22:54 `bump_or_additive`): a new
 schema version with migration, or additive serde defaults —
 **NOT in-place v2 edits**. No field of schema v2 is renamed, removed, or
@@ -622,6 +633,29 @@ both models fooled, suppressing a true one needs one
 boundary. Shipped-vs-Accepted window: `tests`/`other` caps bind
 only once the 2.1 PR lands; until then Accepted text overstates
 shipped enforcement and says so by this dating.
+
+Live shadow datapoints (2026-12-18, store-recorded, same artefact):
+runs 1–4 inter-model agreement — 84.6% (44/52), 94.2% (49/52), 75.0%
+(corpus n=24), 83.6% (paired n=116, where the artefact notes the 95%
+gate as retired) — all FAIL vs the ≥95% pre-registered bar; retained
+as failing live datapoints, not evidence for band calibration. The
+R50/R52 flip-gate waiver (Jake, 15 Dec 2026) stands as recorded; a
+waived gate is not a calibrated band — 70/40 remain uncalibrated
+priors until the §2.4 real-corpus sweep and §1.9 sign-off. (Full
+record: #563 comments 7875287737 and 7875553798.)
+
+**Execution-spend policy (Jake, 2026-12-19 22:51 Europe/London).**
+Evidence/calibration runs on live dogfooding: no test-churn gateway
+spend — Stage 2 Unit A (verifier-on-gold) vetoed before any calls
+($0 spent); Unit B fresh-engine and #740 live paired runs not
+authorised (recorded on #563 comment 7876165785). Corpus freeze
+prepared zero-spend (38 cases, hash8 `f36bcee2`, private staging
+only, labelling paused at 8/38); zero-spend sensitivity rescore over
+already-accrued live captures (now 32 schema-13 captures with
+clusters) remains the analysis path. Formal gate status unchanged:
+the R50/R52 waiver stands, §2.4/§1.9 sign-off still owed, 70/40
+uncalibrated priors — this records execution-spend policy and
+evidence source, not gate satisfaction.
 
 ### Steps
 
@@ -696,18 +730,19 @@ alone (`live_corpus`, run-ignored only — never in the CI gate).
   30 days, `run_retention_days` class)
 
 ### 2.5 Flip record
-> - Date / flip decision by: <Jake, Europe/London date>
-> - Build state flipped: <head SHA; verifier+gate+lanes+synthesis in;
->   harness smoke result (fake/wiremock smoke — not the waived
->   trial-repo e2e)>
-> - Band/lane sign-off state: <signed on <date> / signing after flip on
->   live traffic>
-> - Rollback trigger: <observable signal that pulls the flip back,
->   e.g. blocking-FP complaints, engine error classification>
+> - Date / flip decision by: 2026-12-19 (Europe/London), Jake —
+>   flip recording approved now (scoped)
+> - Build state flipped: <cutover head SHA including the #774 fix —
+>   recorded at flip>
+> - Band/lane sign-off state: unsigned — risk accepted as recorded
+>   flip contents under R52 (no §1.9 signature claimed)
+> - Rollback trigger: <observable signal per #564 G-list at flip time>
 > - Sticky supersession (Phase 3 identity switch): bot posts new
 >   stickies; operator PAT stickies orphan visibly; daemon never
 >   deletes operator comments.
 > - Pre-flip snapshot (prudence, non-gating): <taken/skipped, path>
+> - G4-A soak still gates the cutover merge itself; this recording
+>   is not conditional on #743 (OCI dogfood flip, separate track).
 
 At this flip the publishing identity is unchanged (PAT): the first
 in-process sticky adopts/PATCHes the existing marker comment in
@@ -780,7 +815,7 @@ Items marked *(pending slice)* are decided here, not yet code.
   (both/neither = load error; R28 as amended); optional
   `installation_id` pin, absent ⇒ per-owner resolution
   (`GET /repos/{owner}/{repo}/installation`, cached per
-  owner). Key never in YAML. *(0600 refusal: pending S3.3.)*
+  owner). Key never in YAML. *(0600 refusal landed `2775756`, 2026-12-19; pins in `tests/state/token_test.rs`.)*
 - Installation provider shipped
   (`src/github/client/app_provider.rs`): RS256 JWT via
   `jsonwebtoken` 12 + `rust_crypto` (R30 ratified; S5 struck);
@@ -837,7 +872,7 @@ Items marked *(pending slice)* are decided here, not yet code.
 | Empty identity reaches transport (Ψ class) | Refuse the unauthenticated send under App auth; never fall through to a legacy/anonymous path (shipped; #689 residual hardening) |
 | Origin gate rejects URL | Refuse (credential-scoping; shipped) |
 | Redirect hop ≥1 | **Hop-0-only attach (pinned)**: a same-origin 301 (repo rename) is followed without credentials and surfaces visibly (refusal/failure), never by leaking the token to a new hop target (S3.1a pins hop behaviour) |
-| Key file wider than 0600 | Refuse at load (pending S3.3) |
+| Key file wider than 0600 | Refuse at load (S3.3 landed `2775756`) |
 
 Rule: under App auth, `None` identity never falls through at
 any call site — including future `Link`-followers and
@@ -860,6 +895,16 @@ must not request Issues-write. Required set:
 | Checks | Read + write | Granted at install now (Phase 4 presentation; avoids re-consent) |
 | Commit statuses | Read-only | Shipped `ci_status` reads it on every head — removal breaks the CI gate; retained (Jake, 2026-12-19, on Otto's flag) |
 | Members/organisation | None | — |
+
+**Live-permission record (2026-12-19).** The App's granted set, observed in
+`performed_via_github_app` payloads on comments 7874964719 and 7875217173,
+includes `issues:write` — the sole divergence from the manifest above (R43:
+Issues read-only, never write; `statuses:read` matches the ratified row).
+Removal of `issues:write` (and the corresponding R43/manifest amendment)
+is **pending Jake's owner action in App settings himself**; until he acts,
+the granted set diverges from the manifest above as recorded here. No code
+change is required or tracked — explicitly, there is no code issue for
+this P3 record.
 
 An under-scoped install must surface through the Failure
 semantics table (refusal/warning at tick level) — never as
