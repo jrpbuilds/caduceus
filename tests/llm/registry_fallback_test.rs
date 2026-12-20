@@ -69,6 +69,17 @@ fn fixture() -> serde_json::Value {
                     { "input": 8, "output": 8, "cache_read": 8 }
                 ]
             } },
+            "badleg-tier-model": { "cost": {
+                "input": 1, "output": 2, "cache_read": 0.1,
+                "tiers": [
+                    { "input": -1, "output": 4, "cache_read": 0.2,
+                      "tier": { "type": "context", "size": 256000 } },
+                    { "input": "oops", "output": 4, "cache_read": 0.2,
+                      "tier": { "type": "context", "size": 192000 } },
+                    { "input": 3, "output": 6, "cache_read": 0.3,
+                      "tier": { "type": "context", "size": 128000 } }
+                ]
+            } },
             "canon-model": { "cost": { "input": 3, "output": 6, "cache_read": 1 },
                              "canonical_model_id": "acme/canon-model" }
         } },
@@ -206,6 +217,29 @@ fn registry_unknown_condition_tiers_skip_per_tier_base_card_intact() {
     }];
     assert_eq!(
         index.lookup("mixed-tier-model"),
+        RegistryLookup::Hit(expected)
+    );
+}
+
+#[test]
+fn registry_malformed_tier_leg_skips_tier_absent_leg_inherits() {
+    // Fail-closed per tier (Owen alignment): a present-but
+    // -malformed leg (negative number, wrong JSON type)
+    // skips that whole tier; the valid sibling tier and the
+    // base card survive. Absent legs inherit — pinned by the
+    // unset cache_write legs in the tier expectations above.
+    let index = fixture_index();
+    let mut expected = card(1_000_000_000, 100_000_000, 2_000_000_000);
+    expected.context_tiers = vec![UsdContextTier {
+        threshold_tokens: 128_000,
+        input_nano: Some(3_000_000_000),
+        cache_read_nano: Some(300_000_000),
+        cache_write_nano: None,
+        output_nano: Some(6_000_000_000),
+        reasoning_nano: None,
+    }];
+    assert_eq!(
+        index.lookup("badleg-tier-model"),
         RegistryLookup::Hit(expected)
     );
 }
