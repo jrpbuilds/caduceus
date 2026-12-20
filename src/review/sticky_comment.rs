@@ -1954,6 +1954,7 @@ async fn publish_body(
             // by design (never adopted/edited/deleted) and falls
             // through to the filtered marker search / create-new
             // supersession below.
+            let mut recreated: Option<StickyOutcome> = None;
             let authoritative = match state.sticky_comment_id {
                 Some(id) => match fetch_comment_wire(client, owner, repo, id).await {
                     Ok((existing, author)) if identity.allows_author(author.as_deref()) => {
@@ -1961,99 +1962,109 @@ async fn publish_body(
                     }
                     Ok(_) => None,
                     Err(CaduceusError::GitHubApi { status: 404, .. }) => {
-                        return recreate_after_comment_gone(
-                            client,
-                            cfg,
-                            owner,
-                            repo,
-                            pr_number,
-                            body,
-                            Some(id),
-                            MarkerTarget::Latest,
-                            &identity,
-                        )
-                        .await;
+                        // Gone-state A: recreate, then fall
+                        // through to the hybrid notify lane
+                        // below — an early return here would
+                        // skip verdict-flip notify.
+                        recreated = Some(
+                            recreate_after_comment_gone(
+                                client,
+                                cfg,
+                                owner,
+                                repo,
+                                pr_number,
+                                body,
+                                Some(id),
+                                MarkerTarget::Latest,
+                                &identity,
+                            )
+                            .await?,
+                        );
+                        None
                     }
                     Err(err) => return Err(err),
                 },
                 None => None,
             };
-            match authoritative {
-                Some((id, existing)) if existing == body => {
-                    Ok(StickyOutcome::Unchanged { comment_id: id })
-                }
-                Some((id, _)) => {
-                    apply_update(
-                        client,
-                        cfg,
-                        owner,
-                        repo,
-                        pr_number,
-                        id,
-                        body,
-                        MarkerTarget::Latest,
-                        &identity,
-                    )
-                    .await
-                }
-                None => {
-                    match find_sticky_comment_by_marker_for_identity(
-                        client,
-                        owner,
-                        repo,
-                        pr_number,
-                        MarkerTarget::Latest,
-                        &identity,
-                    )
-                    .await?
-                    {
-                        Some(id) => {
-                            // Crash-heal adoption (AC3): a prior create succeeded
-                            // but the id was never persisted. PATCH the adopted
-                            // id — no duplicate is created.
-                            match fetch_comment_body(client, owner, repo, id).await {
-                                Ok(existing) if existing == body => {
-                                    Ok(StickyOutcome::Unchanged { comment_id: id })
+            match recreated {
+                Some(outcome) => Ok(outcome),
+                None => match authoritative {
+                    Some((id, existing)) if existing == body => {
+                        Ok(StickyOutcome::Unchanged { comment_id: id })
+                    }
+                    Some((id, _)) => {
+                        apply_update(
+                            client,
+                            cfg,
+                            owner,
+                            repo,
+                            pr_number,
+                            id,
+                            body,
+                            MarkerTarget::Latest,
+                            &identity,
+                        )
+                        .await
+                    }
+                    None => {
+                        match find_sticky_comment_by_marker_for_identity(
+                            client,
+                            owner,
+                            repo,
+                            pr_number,
+                            MarkerTarget::Latest,
+                            &identity,
+                        )
+                        .await?
+                        {
+                            Some(id) => {
+                                // Crash-heal adoption (AC3): a prior create succeeded
+                                // but the id was never persisted. PATCH the adopted
+                                // id — no duplicate is created.
+                                match fetch_comment_body(client, owner, repo, id).await {
+                                    Ok(existing) if existing == body => {
+                                        Ok(StickyOutcome::Unchanged { comment_id: id })
+                                    }
+                                    Ok(_) => {
+                                        apply_update(
+                                            client,
+                                            cfg,
+                                            owner,
+                                            repo,
+                                            pr_number,
+                                            id,
+                                            body,
+                                            MarkerTarget::Latest,
+                                            &identity,
+                                        )
+                                        .await
+                                    }
+                                    Err(CaduceusError::GitHubApi { status: 404, .. }) => {
+                                        recreate_after_comment_gone(
+                                            client,
+                                            cfg,
+                                            owner,
+                                            repo,
+                                            pr_number,
+                                            body,
+                                            Some(id),
+                                            MarkerTarget::Latest,
+                                            &identity,
+                                        )
+                                        .await
+                                    }
+                                    Err(err) => Err(err),
                                 }
-                                Ok(_) => {
-                                    apply_update(
-                                        client,
-                                        cfg,
-                                        owner,
-                                        repo,
-                                        pr_number,
-                                        id,
-                                        body,
-                                        MarkerTarget::Latest,
-                                        &identity,
-                                    )
-                                    .await
-                                }
-                                Err(CaduceusError::GitHubApi { status: 404, .. }) => {
-                                    recreate_after_comment_gone(
-                                        client,
-                                        cfg,
-                                        owner,
-                                        repo,
-                                        pr_number,
-                                        body,
-                                        Some(id),
-                                        MarkerTarget::Latest,
-                                        &identity,
-                                    )
-                                    .await
-                                }
-                                Err(err) => Err(err),
+                            }
+                            None => {
+                                let new_id =
+                                    create_pr_comment(client, cfg, owner, repo, pr_number, body)
+                                        .await?;
+                                Ok(StickyOutcome::Published { comment_id: new_id })
                             }
                         }
-                        None => {
-                            let new_id =
-                                create_pr_comment(client, cfg, owner, repo, pr_number, body)
-                                    .await?;
-                            Ok(StickyOutcome::Published { comment_id: new_id })
-                        }
                     }
-                }
+                },
             }
         }
     };
