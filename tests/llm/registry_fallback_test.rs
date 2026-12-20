@@ -16,7 +16,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use caduceus::config::{Config, RawEnv};
-use caduceus::infra::config::{review_usd_rates, UsdLongContextRates, UsdRateSource, UsdRates};
+use caduceus::infra::config::{review_usd_rates, UsdContextTier, UsdRateSource, UsdRates};
 use caduceus::llm::pricing::{
     maybe_refresh_pricing_cache, reset_refresh_throttle_for_tests, store_pricing_cache,
     CachedPricing,
@@ -37,6 +37,7 @@ fn card(input_nano: u64, cache_read_nano: u64, output_nano: u64) -> UsdRates {
         output_nano,
         reasoning_nano: None,
         long_context: None,
+        context_tiers: Vec::new(),
     }
 }
 
@@ -53,6 +54,20 @@ fn fixture() -> serde_json::Value {
                 "context_over_200k": { "input": 2, "output": 4, "cache_read": 0.2 },
                 "tiers": [ { "input": 2, "output": 4, "cache_read": 0.2,
                              "tier": { "type": "context", "size": 256000 } } ]
+            } },
+            "flat-tier-model": { "cost": {
+                "input": 1, "output": 2, "cache_read": 0.1,
+                "context_over_200k": { "input": 2, "output": 4, "cache_read": 0.2 }
+            } },
+            "mixed-tier-model": { "cost": {
+                "input": 1, "output": 2, "cache_read": 0.1,
+                "tiers": [
+                    { "input": 0.5, "output": 1, "cache_read": 0.05,
+                      "tier": { "type": "context", "size": 128000 } },
+                    { "input": 9, "output": 9, "cache_read": 9,
+                      "tier": { "type": "banana", "size": 999999 } },
+                    { "input": 8, "output": 8, "cache_read": 8 }
+                ]
             } },
             "canon-model": { "cost": { "input": 3, "output": 6, "cache_read": 1 },
                              "canonical_model_id": "acme/canon-model" }
@@ -138,18 +153,61 @@ fn alias_bare_uniqueness_free_strip_and_misses() {
 }
 
 #[test]
-fn context_over_200k_maps_to_long_context_tier_at_declared_size() {
+fn registry_tiers_map_to_context_tiers_at_declared_threshold() {
+    // Boundary (#822/#823): registry tiers land in the
+    // fetched-card context_tiers mechanism (strictly-greater
+    // selection downstream) — never in the inclusive
+    // hand-written long_context field.
     let index = fixture_index();
     let mut expected = card(1_000_000_000, 100_000_000, 2_000_000_000);
-    expected.long_context = Some(UsdLongContextRates {
+    expected.context_tiers = vec![UsdContextTier {
         threshold_tokens: 256_000,
         input_nano: Some(2_000_000_000),
         cache_read_nano: Some(200_000_000),
         cache_write_nano: None,
         output_nano: Some(4_000_000_000),
         reasoning_nano: None,
-    });
+    }];
     assert_eq!(index.lookup("tiered-model"), RegistryLookup::Hit(expected));
+}
+
+#[test]
+fn registry_flat_context_over_200k_maps_to_200k_tier_without_tiers_key() {
+    let index = fixture_index();
+    let mut expected = card(1_000_000_000, 100_000_000, 2_000_000_000);
+    expected.context_tiers = vec![UsdContextTier {
+        threshold_tokens: 200_000,
+        input_nano: Some(2_000_000_000),
+        cache_read_nano: Some(200_000_000),
+        cache_write_nano: None,
+        output_nano: Some(4_000_000_000),
+        reasoning_nano: None,
+    }];
+    assert_eq!(
+        index.lookup("flat-tier-model"),
+        RegistryLookup::Hit(expected)
+    );
+}
+
+#[test]
+fn registry_unknown_condition_tiers_skip_per_tier_base_card_intact() {
+    // Aligned with the gateway overrides rule: a tier entry
+    // with an unrecognized (or missing) condition is skipped;
+    // valid sibling tiers and the base card survive.
+    let index = fixture_index();
+    let mut expected = card(1_000_000_000, 100_000_000, 2_000_000_000);
+    expected.context_tiers = vec![UsdContextTier {
+        threshold_tokens: 128_000,
+        input_nano: Some(500_000_000),
+        cache_read_nano: Some(50_000_000),
+        cache_write_nano: None,
+        output_nano: Some(1_000_000_000),
+        reasoning_nano: None,
+    }];
+    assert_eq!(
+        index.lookup("mixed-tier-model"),
+        RegistryLookup::Hit(expected)
+    );
 }
 
 // ---------- fetch bounds (wiremock, zero spend) ----------
