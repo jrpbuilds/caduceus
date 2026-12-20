@@ -1,0 +1,202 @@
+//! #747 prime trim pins: large-diff (B2/B3-edge) preps stub
+//! prime diff sections past `PRIME_TRIM_BUDGET_BYTES`; B0/B1
+//! primes assemble unchanged. Candidate pending the #740
+//! paired-replay adoption gate.
+
+use caduceus::review::engine::finder::build_messages;
+use caduceus::review::engine::lanes::CORRECTNESS_LANE;
+use caduceus::review::engine::prep::{AddedLine, ChangedFile, PrepBundle};
+use caduceus::review::{RepositoryId, ReviewTarget};
+
+fn bundle(files: Vec<ChangedFile>) -> PrepBundle {
+    PrepBundle {
+        schema_version: 1,
+        target: ReviewTarget {
+            repository: RepositoryId {
+                owner: "o".to_string(),
+                repo: "r".to_string(),
+            },
+            pull_request: 1,
+            head_sha: "h".to_string(),
+            base_sha: "b".to_string(),
+            base_ref: "main".to_string(),
+            merge_base: "b".to_string(),
+        },
+        pr_title: "t".to_string(),
+        pr_body: String::new(),
+        discussion: String::new(),
+        changed_files: files,
+        skipped_files: Vec::new(),
+        prior_findings: Vec::new(),
+    }
+}
+
+fn changed(path: &str, diff: String, added: usize) -> ChangedFile {
+    ChangedFile {
+        path: path.to_string(),
+        orig_path: None,
+        status: 'M',
+        diff,
+        added_lines: (0..added)
+            .map(|i| AddedLine {
+                line: i as u32 + 1,
+                text: String::new(),
+            })
+            .collect(),
+    }
+}
+
+fn diff_with_marker(marker: &str, pad: usize) -> String {
+    format!("@@ -1 +1 @@ {marker}\n+{}", "x".repeat(pad))
+}
+
+fn user_of(bundle: &PrepBundle) -> String {
+    let messages = build_messages(bundle, None, None, &CORRECTNESS_LANE);
+    messages[1]
+        .content
+        .as_deref()
+        .expect("user prime")
+        .to_string()
+}
+
+#[test]
+fn prime_trim_inactive_at_b1_edge() {
+    // 15 files / churn exactly 1500 (100 added per file): the
+    // B1 bucket edge. Prime keeps every full diff even though
+    // the total exceeds the trim budget.
+    let files: Vec<ChangedFile> = (0..15)
+        .map(|i| {
+            changed(
+                &format!("src/f{i}.rs"),
+                diff_with_marker(&format!("MARKER{i}"), 32 * 1024),
+                100,
+            )
+        })
+        .collect();
+    let user = user_of(&bundle(files));
+    for i in 0..15 {
+        assert!(user.contains(&format!("MARKER{i}")), "full diff {i} kept");
+    }
+    assert!(
+        !user.contains("trimmed in prime"),
+        "no prime trim at the B1 edge"
+    );
+}
+
+#[test]
+fn prime_trim_stubs_beyond_budget_on_many_files() {
+    // 20 files (file-count edge) of ~32 KiB diffs: full diffs
+    // ride only to the cumulative budget, later files become
+    // named stubs reachable via tools.
+    let files: Vec<ChangedFile> = (0..20)
+        .map(|i| {
+            changed(
+                &format!("src/f{i}.rs"),
+                diff_with_marker(&format!("MARKER{i}"), 32 * 1024),
+                0,
+            )
+        })
+        .collect();
+    let user = user_of(&bundle(files));
+    let present: Vec<usize> = (0..20)
+        .filter(|&i| user.contains(&format!("MARKER{i}")))
+        .collect();
+    assert!(
+        present.len() >= 2 && present.len() < 20,
+        "some full diffs kept, rest stubbed: {present:?}"
+    );
+    assert_eq!(present[0], 0, "first file always verbatim");
+    assert!(
+        !user.contains("MARKER19"),
+        "last file diff trimmed out of prime"
+    );
+    assert!(
+        user.contains("diff for src/f19.rs"),
+        "trimmed file still named"
+    );
+    assert!(
+        user.contains("trimmed in prime under the large-diff candidate (#747)"),
+        "stub footer present"
+    );
+    assert!(
+        user.len() < 300 * 1024,
+        "prime bounded near budget: {} bytes",
+        user.len()
+    );
+}
+
+#[test]
+fn prime_trim_active_by_churn_alone() {
+    // Two files, but churn 2000 crosses the B2 churn edge:
+    // trim activates, second file stubs.
+    let files = vec![
+        changed("src/f0.rs", diff_with_marker("MARKER0", 200 * 1024), 1000),
+        changed("src/f1.rs", diff_with_marker("MARKER1", 200 * 1024), 1000),
+    ];
+    let user = user_of(&bundle(files));
+    assert!(user.contains("MARKER0"), "first file verbatim");
+    assert!(!user.contains("MARKER1"), "second file stubbed");
+    assert!(user.contains("diff for src/f1.rs"), "stub heading present");
+    assert!(
+        user.contains("1 file section(s) trimmed in prime"),
+        "single-stub footer"
+    );
+}
+
+#[test]
+fn prime_trim_first_file_always_verbatim() {
+    // First file larger than the whole budget still rides
+    // verbatim (diet-style newest exemption); later files stub.
+    let mut files = vec![changed(
+        "src/f0.rs",
+        diff_with_marker("MARKERBIG", 300 * 1024),
+        0,
+    )];
+    for i in 1..20 {
+        files.push(changed(
+            &format!("src/f{i}.rs"),
+            diff_with_marker(&format!("MARKER{i}"), 1024),
+            0,
+        ));
+    }
+    let user = user_of(&bundle(files));
+    assert!(user.contains("MARKERBIG"), "oversized first file kept");
+    assert!(!user.contains("MARKER19"), "tail files stubbed");
+    assert!(
+        user.contains("diff for src/f19.rs"),
+        "tail stub heading present"
+    );
+}
+
+#[test]
+fn prime_trim_is_prefix_not_first_fit() {
+    // Mixed sizes past the file-count edge: f0 (~100 KiB) rides
+    // verbatim, f1 (~200 KiB) trips the 256 KiB budget and
+    // stubs, and f2 (~100 KiB) must stub too even though it
+    // would fit f0's leftover budget — prefix semantics, so a
+    // lower-priority later file never rides verbatim past a
+    // stubbed higher-priority one.
+    let mut files = vec![
+        changed("src/f0.rs", diff_with_marker("MARKER0", 100 * 1024), 0),
+        changed("src/f1.rs", diff_with_marker("MARKER1", 200 * 1024), 0),
+        changed("src/f2.rs", diff_with_marker("MARKER2", 100 * 1024), 0),
+    ];
+    for i in 3..16 {
+        files.push(changed(
+            &format!("src/f{i}.rs"),
+            diff_with_marker(&format!("MARKER{i}"), 16),
+            0,
+        ));
+    }
+    let user = user_of(&bundle(files));
+    assert!(user.contains("MARKER0"), "first file verbatim");
+    assert!(!user.contains("MARKER1"), "over-budget file stubbed");
+    assert!(
+        !user.contains("MARKER2"),
+        "later smaller file also stubbed (prefix, not first-fit)"
+    );
+    assert!(
+        user.contains("diff for src/f2.rs"),
+        "later file still named as stub"
+    );
+}
