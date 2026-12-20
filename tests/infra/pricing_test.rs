@@ -1270,8 +1270,10 @@ fn openrouter_skip_rules_minus_one_missing_exponent() {
 fn openrouter_override_skip_rules() {
     let mut pricing = or_pricing();
     pricing["overrides"] = serde_json::json!([
-        {"min_prompt_tokens": 200000, "utc_start": 1630, "prompt": "0.000005"},
-        {"min_prompt_tokens": 200000, "some_future_condition": true, "prompt": "0.000005"},
+        // Distinct thresholds per skip sub-case, so threshold
+        // dedupe can never mask a wrongly-applied entry.
+        {"min_prompt_tokens": 150000, "utc_start": 1630, "prompt": "0.000005"},
+        {"min_prompt_tokens": 250000, "some_future_condition": true, "prompt": "0.000005"},
         {"min_prompt_tokens": 300000, "prompt": "garbage"},
         {"min_prompt_tokens": 400000, "prompt": "-1", "completion": "0.00002"},
         {"min_prompt_tokens": 500000, "request": "0.001"},
@@ -1407,4 +1409,84 @@ fn tiered_cache_roundtrip_and_legacy_decode() {
     ))
     .expect("legacy cache decodes");
     assert!(legacy.models["m"].context_tiers.is_empty());
+}
+
+#[test]
+fn tiers_win_over_handwritten_long_context_when_both_present() {
+    // A card never carries both from one source (fetched
+    // cards set tiers, hand-written cards set long_context),
+    // but if one ever did, tiers take precedence outright:
+    // the inclusive long_context tier is not consulted.
+    let card = UsdRates {
+        input_nano: 1_000_000_000,
+        cache_read_nano: 100_000_000,
+        cache_write_nano: None,
+        output_nano: 2_000_000_000,
+        reasoning_nano: None,
+        long_context: Some(UsdLongContextRates {
+            threshold_tokens: 100_000,
+            input_nano: Some(3_000_000_000),
+            cache_read_nano: None,
+            cache_write_nano: None,
+            output_nano: None,
+            reasoning_nano: None,
+        }),
+        context_tiers: vec![UsdContextTier {
+            threshold_tokens: 200_000,
+            input_nano: Some(2_000_000_000),
+            cache_read_nano: None,
+            cache_write_nano: None,
+            output_nano: None,
+            reasoning_nano: None,
+        }],
+    };
+    // 150_000 ≥ long_context threshold (100k) but ≤ tier
+    // threshold (200k): the BASE card prices it — at
+    // long_context rates this would be 470_000 µUSD.
+    // 150_000×1e9 + 10_000×2e9 = 1.7e14 nano → 170_000 µUSD.
+    let (micro, _, _) = judge_response(Some(&prompt_usage(150_000)), Some(&card));
+    assert_eq!(micro, 170_000);
+    // Past the tier threshold the tier prices it.
+    // 200_001×2e9 + 10_000×2e9 = 4.20002e14 nano → 420_002 µUSD.
+    let (micro, _, _) = judge_response(Some(&prompt_usage(200_001)), Some(&card));
+    assert_eq!(micro, 420_002);
+}
+
+#[test]
+fn highest_tier_only_no_per_key_stacking_from_lower_tiers() {
+    // Publisher semantics: only the highest applicable tier
+    // applies; its unset legs inherit the BASE card — lower
+    // tiers never fill gaps per-key.
+    let card = UsdRates {
+        input_nano: 1_000_000_000,
+        cache_read_nano: 100_000_000,
+        cache_write_nano: None,
+        output_nano: 2_000_000_000,
+        reasoning_nano: None,
+        long_context: None,
+        context_tiers: vec![
+            UsdContextTier {
+                threshold_tokens: 200_000,
+                input_nano: Some(2_000_000_000),
+                cache_read_nano: None,
+                cache_write_nano: None,
+                output_nano: Some(4_000_000_000),
+                reasoning_nano: None,
+            },
+            UsdContextTier {
+                threshold_tokens: 1_000_000,
+                input_nano: Some(5_000_000_000),
+                cache_read_nano: None,
+                cache_write_nano: None,
+                output_nano: None,
+                reasoning_nano: None,
+            },
+        ],
+    };
+    // Past tier 2: input at tier 2 (5e9), output at BASE
+    // (2e9) — tier 1's 4e9 output must not stack in.
+    // 1_000_001×5e9 + 10_000×2e9 = 5.020005e15 nano
+    // → 5_020_005 µUSD (per-key stacking would give 5_040_005).
+    let (micro, _, _) = judge_response(Some(&prompt_usage(1_000_001)), Some(&card));
+    assert_eq!(micro, 5_020_005);
 }

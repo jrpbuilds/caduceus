@@ -233,6 +233,11 @@ fn decode_cache_tiers(value: &serde_json::Value) -> Option<Vec<UsdContextTier>> 
 /// suppressed while a failed refresh is throttled so the
 /// per-tick read cannot spam logs at poll cadence. The cache
 /// is an optimization, never a load fault.
+/// Downgrade note (#822): a pre-tier binary rejects a tiered
+/// cache file wholesale (`deny_unknown_fields`), which there
+/// lands as corrupt → treated absent, self-healing on the
+/// next fetch. This binary's tolerant decode salvages
+/// tiered entries regardless of schema version.
 pub fn load_pricing_cache(state_dir: &Path) -> Option<CachedPricing> {
     let path = pricing_cache_path(state_dir);
     let text = match std::fs::read_to_string(&path) {
