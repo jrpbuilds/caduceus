@@ -1364,6 +1364,13 @@ pub fn render_sticky_comment_v3(input: &RenderInputV3<'_>) -> String {
     }
     if let Some(heading) = &collapsed_heading {
         out.push_str(heading);
+        // Charge the emitted above-threshold units first: the
+        // units loop stops admission on units_cost but never
+        // decrements `remaining`, so admitting below details
+        // against uncharged remaining double-spends the same
+        // bytes (#829 F1 residual). The header row is charged
+        // only when units were actually emitted.
+        let mut budget = remaining.saturating_sub(if units.is_empty() { 0 } else { units_cost });
         let mut admitted = 0usize;
         for (index, finding) in below.iter().enumerate() {
             let details = render_finding_details_v3(finding, link);
@@ -1372,11 +1379,11 @@ pub fn render_sticky_comment_v3(input: &RenderInputV3<'_>) -> String {
             } else {
                 0
             };
-            if details.len() + note_reserve > remaining {
+            if details.len() + note_reserve > budget {
                 break;
             }
             out.push_str(&details);
-            remaining -= details.len();
+            budget -= details.len();
             admitted += 1;
         }
         if admitted < below.len() {

@@ -1275,3 +1275,56 @@ fn huge_below_threshold_set_stays_within_sticky_cap() {
         "admitted collapsed details carry exact confidence"
     );
 }
+
+#[test]
+fn above_heavy_render_stays_within_sticky_cap() {
+    // F1 residual (#829): above-threshold units sized to fill
+    // a good part of the budget plus a huge verbose below set.
+    // The below loop must charge the emitted units against
+    // its budget — admitting against uncharged remaining
+    // double-spends and overflows the cap (this pin is red
+    // on the pre-charge logic by construction).
+    let m = meta();
+    let mut verbose_above = finding_at("above-000", Severity::Warning, 90);
+    verbose_above.body = "y".repeat(6_000);
+    let mut findings = Vec::new();
+    for i in 0..8 {
+        let mut f = verbose_above.clone();
+        f.id = format!("f-above-{i:03}");
+        f.title = format!("above-{i:03}");
+        findings.push(f);
+    }
+    let mut verbose_below = finding_at("low-000", Severity::Warning, 30);
+    verbose_below.body = "x".repeat(4_000);
+    for i in 0..100 {
+        let mut f = verbose_below.clone();
+        f.id = format!("f-low-{i:03}");
+        f.title = format!("low-{i:03}");
+        findings.push(f);
+    }
+    let review = review(findings);
+    let mut input40 = input(&review, Some(&m));
+    input40.min_display_confidence = Some(40);
+    let out = render_sticky_comment_v3(&input40);
+    assert!(
+        out.len() <= STICKY_COMMENT_MAX_BYTES,
+        "render within cap: {} bytes",
+        out.len()
+    );
+    let split = out
+        .find("100 finding(s) below confidence 40 (Medium and above)")
+        .expect("collapsed heading survives at cap");
+    let (above, below) = out.split_at(split);
+    assert!(
+        above.contains("above-000"),
+        "above-threshold findings render in the table/details"
+    );
+    assert!(
+        below.contains("more below-threshold finding(s) omitted: sticky size cap"),
+        "omission noted inside the block: {below:.200}"
+    );
+    assert!(
+        below.contains("confidence 30"),
+        "some collapsed details admitted within the charged budget"
+    );
+}
