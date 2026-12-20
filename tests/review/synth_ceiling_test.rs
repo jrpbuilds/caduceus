@@ -2168,7 +2168,7 @@ fn coverage_prep() -> PrepBundle {
     let skipped = |path: &str, reason: SkipReason| SkippedFile {
         path: path.to_string(),
         reason,
-        bytes: 0,
+        bytes: None,
     };
     PrepBundle {
         schema_version: 1,

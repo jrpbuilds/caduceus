@@ -59,7 +59,11 @@ impl SkipReason {
 pub struct SkippedFile {
     pub path: String,
     pub reason: SkipReason,
-    pub bytes: usize,
+    /// Diff bytes where the skip reason measured them (content
+    /// skips); `None` when the size was never known (path-only
+    /// skips) — never a misstating 0 (#829 C10). Legacy wire
+    /// numbers decode as `Some(n)`.
+    pub bytes: Option<usize>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -419,19 +423,23 @@ pub async fn build_prep_timed(
     let mut changed_files: Vec<ChangedFile> = Vec::new();
     let mut skipped_files: Vec<SkippedFile> = Vec::new();
     let mut total_diff_bytes: usize = 0;
+    // Slot accounting (#829 C12): only included files consume
+    // MAX_CHANGED_FILES slots; deleted and mode-only entries
+    // are name-only and never squeeze out an included file.
+    let mut included_count: usize = 0;
     for (index, name) in names.into_iter().enumerate() {
         if let Some(token) = cancel {
             if token.is_cancelled() {
                 return Err(CaduceusError::Cancelled);
             }
         }
-        let path_skip = |bytes: usize| SkippedFile {
+        let path_skip = |bytes: Option<usize>| SkippedFile {
             path: name.path.clone(),
             reason: SkipReason::TooManyFiles,
             bytes,
         };
         if index >= MAX_RAW_CHANGED_FILES {
-            skipped_files.push(path_skip(0));
+            skipped_files.push(path_skip(None));
             continue;
         }
         // Path-only reasons first (incl. rename-from, so a renamed
@@ -440,7 +448,19 @@ pub async fn build_prep_timed(
             skipped_files.push(SkippedFile {
                 path: name.path,
                 reason: SkipReason::SecretFile,
-                bytes: 0,
+                bytes: None,
+            });
+            continue;
+        }
+        // Rename-from-lockfile/vendor (#829 C8): the orig path
+        // is classified too, or a renamed lockfile/vendor file
+        // leaks its diff under a clean name (the secret-origin
+        // check above is the M8 special case of the same rule).
+        if let Some(reason) = name.orig_path.as_deref().and_then(classify_path_skip) {
+            skipped_files.push(SkippedFile {
+                path: name.path,
+                reason,
+                bytes: None,
             });
             continue;
         }
@@ -448,12 +468,8 @@ pub async fn build_prep_timed(
             skipped_files.push(SkippedFile {
                 path: name.path,
                 reason,
-                bytes: 0,
+                bytes: None,
             });
-            continue;
-        }
-        if changed_files.len() >= MAX_CHANGED_FILES {
-            skipped_files.push(path_skip(0));
             continue;
         }
         if name.status == 'D' {
@@ -472,7 +488,7 @@ pub async fn build_prep_timed(
             skipped_files.push(SkippedFile {
                 path: name.path,
                 reason: SkipReason::OversizedDiff,
-                bytes: 0,
+                bytes: None,
             });
             continue;
         }
@@ -497,7 +513,7 @@ pub async fn build_prep_timed(
             Some(reason) => skipped_files.push(SkippedFile {
                 path: name.path,
                 reason,
-                bytes,
+                bytes: Some(bytes),
             }),
             None => {
                 // Mode-only changes carry no diff text either.
@@ -509,13 +525,20 @@ pub async fn build_prep_timed(
                     let added_lines = parse_added_lines(&diff);
                     (diff, added_lines)
                 };
-                changed_files.push(ChangedFile {
-                    path: name.path,
-                    orig_path: name.orig_path,
-                    status: name.status,
-                    diff,
-                    added_lines,
-                });
+                if !mode_only && included_count >= MAX_CHANGED_FILES {
+                    skipped_files.push(path_skip(None));
+                } else {
+                    if !mode_only {
+                        included_count += 1;
+                    }
+                    changed_files.push(ChangedFile {
+                        path: name.path,
+                        orig_path: name.orig_path,
+                        status: name.status,
+                        diff,
+                        added_lines,
+                    });
+                }
             }
         }
     }
@@ -526,7 +549,7 @@ pub async fn build_prep_timed(
         skipped_files.push(SkippedFile {
             path: "(changed-file listing truncated at byte cap)".to_string(),
             reason: SkipReason::TooManyFiles,
-            bytes: 0,
+            bytes: None,
         });
     }
     let prep_fetch_ms = elapsed_ms(fetch_start);
