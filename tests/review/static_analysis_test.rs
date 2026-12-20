@@ -300,6 +300,12 @@ fn multibyte_snippet_respects_byte_budget_and_validates() {
             cached_read_tokens: 0,
             cached_read_incomplete_n: 0,
             leg_weight_stage: String::new(),
+            finder_usage: None,
+            verifier_usage: None,
+            synth_usage: None,
+            finder_usd_micro: None,
+            verifier_usd_micro: None,
+            synth_usd_micro: None,
         },
     };
     caduceus::review::validate_review_result_v3(&doc).expect("assembled doc validates");
@@ -740,8 +746,13 @@ fn cat_static_catalogue_outside_capped_categories() {
 /// path then line): files f0..f4 complete, f5..f7 dropped whole.
 #[test]
 fn lane_cap_25_truncates_after_sort_and_counts_drops() {
+    // Input order is deliberately reversed (files f7→f0, lines
+    // descending) so the survivors below can only be explained
+    // by sort-then-truncate: truncate-in-input-order would keep
+    // f7..f3 instead and fail every survivor assertion.
     let marker_lines = || {
         (1..=5)
+            .rev()
             .map(|n| AddedLine {
                 line: n * 10,
                 text: "<<<<<<< HEAD".to_string(),
@@ -749,10 +760,10 @@ fn lane_cap_25_truncates_after_sort_and_counts_drops() {
             .collect::<Vec<_>>()
     };
     let mut bundle = bundle_with(
-        "src/f0.rs",
-        (1..=5).map(|n| (n * 10, "<<<<<<< HEAD")).collect(),
+        "src/f7.rs",
+        (1..=5).rev().map(|n| (n * 10, "<<<<<<< HEAD")).collect(),
     );
-    for i in 1..8 {
+    for i in (0..7).rev() {
         bundle.changed_files.push(ChangedFile {
             path: format!("src/f{i}.rs"),
             orig_path: None,
@@ -839,4 +850,123 @@ fn hit_past_snippet_window_still_names_its_line() {
         "snippet {} bytes over budget",
         finding.evidence[0].snippet.len()
     );
+}
+
+// ---- #809 PGP private-key detection ----
+
+/// Static surface (#809): the OpenPGP header variant mints the
+/// same Blocking finding as a PEM header, and the snippet
+/// redacts the header instead of republishing it.
+#[test]
+fn pgp_private_key_block_is_blocking_and_header_redacted() {
+    let bundle = bundle_with(
+        "src/config.rs",
+        vec![(
+            3,
+            "const KEY: &str = \"-----BEGIN PGP PRIVATE KEY BLOCK-----\";",
+        )],
+    );
+    let report = run_static(&bundle);
+    assert_eq!(report.findings.len(), 1, "findings: {:?}", report.findings);
+    let finding = &report.findings[0];
+    assert_eq!(finding.source_finder, "static:core/private-key-block");
+    assert_eq!(finding.severity, Severity::Blocking);
+    let snippet = &finding.evidence[0].snippet;
+    assert!(snippet.contains("«redacted»"), "snippet: {snippet}");
+    assert!(
+        !snippet.contains("PGP PRIVATE KEY"),
+        "snippet leaked key header: {snippet}"
+    );
+}
+
+/// Redactor surface (#809): OpenPGP block bodies strip exactly
+/// like PEM bodies — multi-line, same-line completion,
+/// unterminated fail-closed, and the escaped-single-line shape.
+#[test]
+fn extended_redactor_strips_pgp_block_shapes() {
+    use caduceus::review::engine::static_analysis::redact_all_credential_patterns;
+    let text = "before\n-----BEGIN PGP PRIVATE KEY BLOCK-----\nPGPSECRETLINE1\nPGPSECRETLINE2\n-----END PGP PRIVATE KEY BLOCK-----\nafter";
+    let out = redact_all_credential_patterns(text);
+    assert!(
+        !out.contains("PGPSECRETLINE1"),
+        "body line 1 leaked:\n{out}"
+    );
+    assert!(
+        !out.contains("PGPSECRETLINE2"),
+        "body line 2 leaked:\n{out}"
+    );
+    assert!(
+        out.contains("before") && out.contains("after"),
+        "framing kept:\n{out}"
+    );
+    assert!(
+        !out.contains("BEGIN PGP PRIVATE KEY BLOCK"),
+        "header leaked:\n{out}"
+    );
+
+    // Unterminated block redacts to end of text (fail-closed).
+    let open = redact_all_credential_patterns("-----BEGIN PGP PRIVATE KEY BLOCK-----\nTAILSECRET");
+    assert!(
+        !open.contains("TAILSECRET"),
+        "unterminated body leaked:\n{open}"
+    );
+
+    // Single-line: body and post-END trailing content on the
+    // BEGIN line are replaced whole.
+    let text =
+        "before\n-----BEGIN PGP PRIVATE KEY BLOCK-----PGPSECRETLINE-----END PGP PRIVATE KEY BLOCK-----trailing\nafter";
+    let out = redact_all_credential_patterns(text);
+    assert!(!out.contains("PGPSECRETLINE"), "single-line body leaked");
+    assert!(!out.contains("trailing"), "post-END trailing leaked");
+    assert!(
+        out.contains("before") && out.contains("after"),
+        "framing kept"
+    );
+
+    // Escaped single-line (literal `\n` sequences, one real
+    // line): same whole-remainder collapse as the PEM pin.
+    let text = "before\n-----BEGIN PGP PRIVATE KEY BLOCK-----\\nPGPSECRETLINE\\n-----END PGP PRIVATE KEY BLOCK-----trailing\nafter";
+    let out = redact_all_credential_patterns(text);
+    assert!(!out.contains("PGPSECRETLINE"), "escaped body leaked");
+    assert!(
+        !out.contains("END PGP PRIVATE KEY BLOCK"),
+        "escaped END marker leaked"
+    );
+    assert!(!out.contains("trailing"), "escaped trailing leaked");
+    assert!(
+        out.contains("before") && out.contains("after"),
+        "framing kept"
+    );
+}
+
+/// Exact scan-window edges (#505 retro, from #808 review): the
+/// 8 KiB window pin previously bracketed the bound only loosely
+/// (hit at ~4000 fires, hit at ~9000 does not). A credential
+/// assignment whose match ends exactly at byte 8192 fires; the
+/// same match ending one byte later does not — its closing
+/// quote falls outside the scan text the regex sees.
+#[test]
+fn scan_window_exact_8192_edges() {
+    let suffix = r#" password = "value12345""#;
+    assert_eq!(suffix.len(), 24, "edge arithmetic below assumes 24");
+    let ends_at_edge = format!("{}{suffix}", "x".repeat(8192 - suffix.len()));
+    let endspast_edge = format!("{}{suffix}", "x".repeat(8192 - suffix.len() + 1));
+    assert_eq!(ends_at_edge.len(), 8192);
+    assert_eq!(endspast_edge.len(), 8193);
+    let owned: Vec<(u32, String)> = vec![(1, ends_at_edge), (2, endspast_edge)];
+    let lines: Vec<(u32, &str)> = owned.iter().map(|(n, text)| (*n, text.as_str())).collect();
+    let bundle = bundle_with("src/edge.rs", lines);
+    let report = run_static(&bundle);
+    assert_eq!(
+        report.findings.len(),
+        1,
+        "only the match ending exactly at 8192 fires: {:?}",
+        report
+            .findings
+            .iter()
+            .map(|f| (f.path.clone(), f.line))
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(report.findings[0].line, Some(1));
+    assert_eq!(report.findings[0].evidence[0].line_start, 1);
 }

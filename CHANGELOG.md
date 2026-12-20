@@ -477,6 +477,16 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/).
   that `sandbox:` has no effect under it today. Wording only
   — no behaviour change; executor removal remains Phase 6
   (#777).
+- **Spend footer stage rows render per-stage tokens/USD (#682).**
+  The Mockup A Spend & tokens table previously dashed every
+  per-stage Tokens/Judged USD cell pending the split; finder
+  (lanes pooled), verifier, and synth token legs plus judged
+  micro now thread from the meta build into the rows. Absent
+  legs still render `—` (never zero), legs whose responses
+  lacked a total render qualified parts (`≥ prompt …,`
+  `completion …`), pooled totals are unchanged, and
+  captures bump to schema v14 (legs serde-defaulted,
+  visibility only).
 - **Fast-merged PRs no longer lose their auto-review to the CI
   gate.** With `require_ci_pass` (default), discovery previously
   waited for a poll that observed the head's CI green; a PR

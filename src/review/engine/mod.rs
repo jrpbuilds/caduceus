@@ -1199,6 +1199,26 @@ pub async fn run_engine<C: ChatClient>(
     } else {
         None
     };
+    // Per-stage token/USD legs for the spend footer (#682):
+    // the same response lists the pooled aggregates fold,
+    // aggregated per stage by `synth::stage_legs`.
+    let verifier_responses: Vec<Option<TokenUsage>> = verified_all
+        .iter()
+        .flat_map(|v| v.usage.iter().cloned())
+        .collect();
+    let synth_leg_response = if synth_stage.attempts > 0 && !synth_no_response {
+        synth_stage.usage.as_ref()
+    } else {
+        None
+    };
+    let stage_legs = synth::stage_legs(
+        &outcome.usage_responses,
+        &verifier_responses,
+        synth_leg_response,
+        finder_usd.micro_usd,
+        verifier_usd.micro_usd,
+        synth_usd.micro_usd,
+    );
     let meta = synth::build_meta(
         finder_model,
         verifier_model,
@@ -1236,6 +1256,7 @@ pub async fn run_engine<C: ChatClient>(
         weighted_charged_arg,
         cached_read_tokens,
         cached_read_incomplete_n,
+        stage_legs,
     );
 
     // Drop histogram: finder drops merged with gate drops

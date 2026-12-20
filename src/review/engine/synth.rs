@@ -953,6 +953,80 @@ pub fn build_accepted_summary(
     )
 }
 
+/// Per-stage usage aggregates for the spend footer (#682):
+/// finder lanes pooled / verifier / synth token legs plus
+/// each stage's judged spend. Token legs are `None` when the
+/// stage was absent or no response reported usage; USD legs
+/// are `Some` only when the stage recorded judged spend.
+#[derive(Debug)]
+pub struct StageLegs {
+    pub finder_usage: Option<TokenUsage>,
+    pub verifier_usage: Option<TokenUsage>,
+    pub synth_usage: Option<TokenUsage>,
+    pub finder_usd_micro: Option<u64>,
+    pub verifier_usd_micro: Option<u64>,
+    pub synth_usd_micro: Option<u64>,
+}
+
+/// Aggregate one stage's responses for [`StageLegs`]: the
+/// per-field sums from [`aggregate_usage_and_counts`], with a
+/// subset-sum total dropped. Each field is summed over only
+/// the calls reporting it, so the total is a complete sum
+/// only when every call that reported any token field also
+/// reported `total_tokens`; otherwise (a subset reported
+/// totals, or total-only and parts-only calls are disjoint)
+/// the total undercounts tokens the parts already include.
+/// Dropping it lets the footer render the fuller per-field
+/// parts instead of a confident partial total; because a
+/// dropped total also drops blind total-only calls from
+/// the parts figure, the renderer marks such legs with a
+/// partial qualifier (`≥`, gen-3 #802 option C).
+/// Blind-gateway total-only responses survive: every
+/// reporting call reported a total.
+fn stage_usage(responses: &[Option<TokenUsage>]) -> Option<TokenUsage> {
+    let (mut usage, counts) = aggregate_usage_and_counts(responses);
+    if let Some(usage) = usage.as_mut() {
+        let reporting_n = responses
+            .iter()
+            .flatten()
+            .filter(|u| {
+                u.prompt_tokens.is_some()
+                    || u.completion_tokens.is_some()
+                    || u.total_tokens.is_some()
+            })
+            .count() as u32;
+        if counts.total_n < reporting_n {
+            usage.total_tokens = None;
+        }
+    }
+    usage
+}
+
+/// Build the per-stage legs stamped onto the meta (#682)
+/// from each stage's response list and judged micro total.
+/// `synth_response` is the guarded single synth usage
+/// (`None` when synth never launched or no response
+/// counted); USD legs are `Some` only on recorded spend.
+pub fn stage_legs(
+    finder_responses: &[Option<TokenUsage>],
+    verifier_responses: &[Option<TokenUsage>],
+    synth_response: Option<&TokenUsage>,
+    finder_usd_micro: u64,
+    verifier_usd_micro: u64,
+    synth_usd_micro: u64,
+) -> StageLegs {
+    StageLegs {
+        finder_usage: stage_usage(finder_responses),
+        verifier_usage: stage_usage(verifier_responses),
+        synth_usage: synth_response
+            .cloned()
+            .and_then(|u| stage_usage(&[Some(u)])),
+        finder_usd_micro: (finder_usd_micro > 0).then_some(finder_usd_micro),
+        verifier_usd_micro: (verifier_usd_micro > 0).then_some(verifier_usd_micro),
+        synth_usd_micro: (synth_usd_micro > 0).then_some(synth_usd_micro),
+    }
+}
+
 /// Assemble native-run meta. `finder_model` is the model actually
 /// called (response-reported when available, else requested);
 /// `verifier_model` is the last completed verifier response's
@@ -963,6 +1037,8 @@ pub fn build_accepted_summary(
 /// reported model iff a call completed (WA-5; F5/F6 never
 /// stamp). `lane_failures` is the already-mapped wire vec
 /// from [`lane_failure_records`] (present even when empty).
+/// `stage_legs` carries the per-stage token/USD aggregates
+/// (#682) stamped onto the meta for the spend footer.
 /// `degraded_reason` must already be blob-scrubbed by the
 /// caller (see [`scrub_blob_field`]).
 #[allow(clippy::too_many_arguments)]
@@ -989,6 +1065,7 @@ pub fn build_meta(
     weighted_charged_tokens: Option<u64>,
     cached_read_tokens: u64,
     cached_read_incomplete_n: u32,
+    stage_legs: StageLegs,
 ) -> RunMetaV3 {
     RunMetaV3 {
         engine_version: ENGINE_VERSION.to_string(),
@@ -1020,5 +1097,11 @@ pub fn build_meta(
         cached_read_tokens,
         cached_read_incomplete_n,
         leg_weight_stage: super::r#loop::LEG_WEIGHT_STAGE.stamp().to_string(),
+        finder_usage: stage_legs.finder_usage,
+        verifier_usage: stage_legs.verifier_usage,
+        synth_usage: stage_legs.synth_usage,
+        finder_usd_micro: stage_legs.finder_usd_micro,
+        verifier_usd_micro: stage_legs.verifier_usd_micro,
+        synth_usd_micro: stage_legs.synth_usd_micro,
     }
 }
