@@ -481,7 +481,7 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/).
   (#777).
 - **Spend footer stage rows render per-stage tokens/USD (#682).**
   The Mockup A Spend & tokens table previously dashed every
-  per-stage Tokens/Judged USD cell pending the split; finder
+  per-stage Tokens/Cost USD cell pending the split; finder
   (lanes pooled), verifier, and synth token legs plus judged
   micro now thread from the meta build into the rows. Absent
   legs still render `—` (never zero), legs whose responses
