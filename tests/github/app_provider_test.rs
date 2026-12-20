@@ -9,7 +9,7 @@ use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 use caduceus::config::{Config, GitHubAppConfig};
-use caduceus::github::{AuthProvider, Client, GitHubAppProvider, HttpCache};
+use caduceus::github::{AuthProvider, Client, GitHubAppProvider, HttpCache, MAX_BODY_BYTES};
 use caduceus::review::RepositoryId;
 use caduceus::worktree::GitRunner;
 
@@ -673,5 +673,69 @@ async fn git_pipe_broken_app_config_never_falls_back_to_seeded_token() {
     assert!(
         auths.is_empty(),
         "broken App config must deny the credential, never fall back to seeded: {auths:?}"
+    );
+}
+
+/// An oversize response body (past the shared transport cap),
+/// with a canary tail that must never surface anywhere.
+fn oversize_body() -> String {
+    format!("{}oversize-tail-canary", "x".repeat(MAX_BODY_BYTES + 1))
+}
+
+#[tokio::test]
+async fn oversize_exchange_response_fails_closed() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path(format!(
+            "/app/installations/{INSTALLATION_ID}/access_tokens"
+        )))
+        .respond_with(ResponseTemplate::new(201).set_body_string(oversize_body()))
+        .mount(&server)
+        .await;
+    let provider = provider(&server.uri(), Some(INSTALLATION_ID));
+
+    assert!(
+        provider
+            .token_for_repo(&repo("octocat", "hello-world"))
+            .await
+            .is_none(),
+        "oversize token-exchange response must fail closed, never mint a token"
+    );
+    assert_eq!(
+        request_count(
+            &server,
+            &format!("/app/installations/{INSTALLATION_ID}/access_tokens")
+        )
+        .await,
+        1,
+        "the exchange was attempted exactly once"
+    );
+}
+
+#[tokio::test]
+async fn oversize_installation_resolve_response_fails_closed() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/repos/octocat/hello-world/installation"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(oversize_body()))
+        .mount(&server)
+        .await;
+    let provider = provider(&server.uri(), None);
+
+    assert!(
+        provider
+            .token_for_repo(&repo("octocat", "hello-world"))
+            .await
+            .is_none(),
+        "oversize installation-resolution response must fail closed"
+    );
+    assert_eq!(
+        request_count(
+            &server,
+            &format!("/app/installations/{INSTALLATION_ID}/access_tokens")
+        )
+        .await,
+        0,
+        "no exchange is attempted without a resolved installation"
     );
 }
