@@ -55,6 +55,9 @@ const MAX_BLOB_CACHE_BYTES: usize = 64 * 1024 * 1024;
 pub struct ToolResult {
     pub text: String,
     pub truncated: bool,
+    /// Search only: raw hits withheld by the secret filter
+    /// among the fetched window (#829 B6). Zero elsewhere.
+    pub secret_filtered_hits: usize,
 }
 
 /// Closed failure class for a classified span read (capture
@@ -411,6 +414,7 @@ impl RepoTools {
             ToolResult {
                 text: format!("[binary file: {} bytes, content omitted]", bytes.len()),
                 truncated: false,
+                secret_filtered_hits: 0,
             }
         } else {
             let total = bytes.len();
@@ -448,6 +452,7 @@ impl RepoTools {
             ToolResult {
                 text: numbered,
                 truncated,
+                secret_filtered_hits: 0,
             }
         };
         self.cache_put(key, &result);
@@ -482,6 +487,16 @@ impl RepoTools {
             .blob_bytes(path)
             .await
             .map_err(ReadLinesError::BlobError)?;
+        // Binary blobs reject whole (#829 B2): lossy conversion
+        // would fabricate line content (and span line numbers)
+        // from bytes that were never text. The B1 read_file
+        // omission marker rides the error text.
+        if bytes.contains(&0) {
+            return Err(ReadLinesError::BlobError(CaduceusError::Other(format!(
+                "[binary file: {} bytes, content omitted]",
+                bytes.len()
+            ))));
+        }
         // Stream lines over the byte slice (`str::lines` semantics:
         // LF, optional CR stripped, no trailing empty line) —
         // counting every line but allocating only the requested
@@ -557,6 +572,7 @@ impl RepoTools {
         let result = ToolResult {
             text,
             truncated: truncated || self.tree_listing_truncated,
+            secret_filtered_hits: 0,
         };
         self.cache_put(key, &result);
         Ok(result)
@@ -607,9 +623,16 @@ impl RepoTools {
             )
             .await?;
         let hits_truncated = raw.len() > MAX_SEARCH_HITS;
-        let visible: Vec<_> = raw
+        let fetched: Vec<_> = raw.into_iter().take(MAX_SEARCH_HITS).collect();
+        // B6: hits the secret filter withholds from the fetched
+        // window are counted and surfaced (field + text line);
+        // the truncated flag semantics are unchanged (B5).
+        let secret_filtered_hits = fetched
+            .iter()
+            .filter(|hit| is_secret_path(&hit.path) || self.renamed_from_secret.contains(&hit.path))
+            .count();
+        let visible: Vec<_> = fetched
             .into_iter()
-            .take(MAX_SEARCH_HITS)
             .filter(|hit| {
                 !is_secret_path(&hit.path) && !self.renamed_from_secret.contains(&hit.path)
             })
@@ -632,7 +655,16 @@ impl RepoTools {
                 line
             ));
         }
-        let result = ToolResult { text, truncated };
+        if secret_filtered_hits > 0 {
+            text.push_str(&format!(
+                "[{secret_filtered_hits} search hit(s) withheld by secret filter]\n"
+            ));
+        }
+        let result = ToolResult {
+            text,
+            truncated,
+            secret_filtered_hits,
+        };
         self.cache_put(key, &result);
         Ok(result)
     }
@@ -659,6 +691,7 @@ impl RepoTools {
                     redact_all_credential_patterns(path)
                 ),
                 truncated: false,
+                secret_filtered_hits: 0,
             }
         } else {
             let bytes = self
@@ -672,6 +705,7 @@ impl RepoTools {
                         redact_all_credential_patterns(path)
                     ),
                     truncated: false,
+                    secret_filtered_hits: 0,
                 }
             } else {
                 let total = bytes.len();
@@ -687,7 +721,11 @@ impl RepoTools {
                 if truncated {
                     text.push_str("\n[diff truncated at 256 KiB]");
                 }
-                ToolResult { text, truncated }
+                ToolResult {
+                    text,
+                    truncated,
+                    secret_filtered_hits: 0,
+                }
             }
         };
         self.cache_put(key, &result);

@@ -1421,3 +1421,91 @@ async fn repo_tools_construction_fails_closed_on_truncated_diff_names() {
         "truncated listing keeps its distinct operation tag: {err:?}"
     );
 }
+
+#[tokio::test]
+async fn read_lines_rejects_binary_and_mixed_blobs() {
+    // B2: NUL-bearing blobs reject whole (pure binary and mixed
+    // text/binary) instead of lossy-converting into lines whose
+    // numbers span reads would then cite as evidence.
+    let root = tempdir("tools-read-lines-binary");
+    let binary: Vec<u8> = vec![0x50, 0x4B, 0x00, 0xFF, 0x10];
+    let mut mixed: Vec<u8> = b"visible text\n".to_vec();
+    mixed.push(0x00);
+    mixed.extend_from_slice(b"trailing\n");
+    let (mirror, runner, base, head) = setup_custom_repo(
+        &root,
+        vec![
+            ("blob.bin".to_string(), binary.clone()),
+            ("mixed.txt".to_string(), mixed.clone()),
+            ("src/main.rs".to_string(), b"fn main() {}\n".to_vec()),
+        ],
+        vec![(
+            "src/main.rs".to_string(),
+            b"fn main() { println!(\"x\"); }\n".to_vec(),
+        )],
+        &[],
+    )
+    .await;
+    let tools = RepoTools::new(mirror, runner, &base, &head)
+        .await
+        .expect("repo tools");
+
+    for path in ["blob.bin", "mixed.txt"] {
+        let err = tools
+            .read_lines(path, 1, 10)
+            .await
+            .expect_err("binary blob must reject");
+        assert!(
+            matches!(err, ReadLinesError::BlobError(_)),
+            "{path}: {err:?}"
+        );
+        assert_eq!(err.span_read_failure(), SpanReadFailure::BlobError);
+    }
+
+    let (lines, _total) = tools
+        .read_lines("src/main.rs", 1, 1)
+        .await
+        .expect("text lines serve");
+    assert_eq!(lines, vec!["fn main() { println!(\"x\"); }".to_string()]);
+}
+
+#[tokio::test]
+async fn search_surfaces_secret_filtered_hit_count() {
+    // B6: hits withheld by the secret filter are counted and
+    // surfaced (field + result line); truncated accounting is
+    // unchanged — a secret-complete search still reads complete
+    // (B5), and withheld hit text never reaches the result.
+    let root = tempdir("tools-search-secret-count");
+    let (tools, _base, _head) = setup_tools(&root).await;
+
+    let result = tools
+        .search("cad57-secretcentury-")
+        .await
+        .expect("search secret century");
+    assert_eq!(result.secret_filtered_hits, 100);
+    assert!(!result.truncated, "secret-complete still reads complete");
+    assert!(
+        result
+            .text
+            .contains("[100 search hit(s) withheld by secret filter]"),
+        "text: {}",
+        result.text
+    );
+    assert!(
+        !result.text.contains("cad57-secretcentury"),
+        "withheld hit text never served: {}",
+        result.text
+    );
+
+    let clean = tools
+        .search("cad57-century-")
+        .await
+        .expect("search century");
+    assert_eq!(clean.secret_filtered_hits, 0);
+    assert!(!clean.text.contains("withheld by secret filter"));
+    assert!(
+        clean.text.contains("cad57-century-001"),
+        "text: {}",
+        clean.text
+    );
+}
