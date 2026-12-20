@@ -67,9 +67,18 @@ use crate::review::{
 /// (changed/reviewable file counts, total churn,
 /// priority-set size, sampled flag, plus
 /// `examined_priority_count` per stats row; CAD-111) on
-/// parallel branches; the merge ships both field sets as
-/// v12; the current assignment is 12.
-pub const CAPTURE_SCHEMA_VERSION: u32 = 12;
+/// parallel branches; the #749 merge ships the prep facts
+/// as v12 (which also carries the T5b diff-size echoes:
+/// `reviewable_files`/`total_churn` are the #737 bucket
+/// inputs under their shorter names); v13 adds the remaining
+/// T5 telemetry echoes (#737): per-response
+/// `tool_calls`/`legs_incomplete_reasons` and finder
+/// prompt-part/diet hooks on the usage rows, the synth usage
+/// list, per-lane cache-leg aggregates, the `budget_preset`
+/// echo, and the denormalised PR/head/merge-base trio (all
+/// serde-defaulted, visibility only); the current
+/// assignment is 13.
+pub const CAPTURE_SCHEMA_VERSION: u32 = 13;
 /// Capture directory name under the daemon state dir.
 /// The store and the retention prune leg consume this
 /// const; the snapshot exclusion pins the same literal
@@ -203,6 +212,32 @@ pub struct CaptureRecord {
     /// these fields.
     #[serde(default)]
     pub leg_weight_stamp: LegWeightStamp,
+    /// Synth-stage usage rows (T5c remainder, #737): the
+    /// completed call's row when a launched send produced a
+    /// response, a `None` placeholder when no launched send
+    /// produced a usable usage row (every send failed before
+    /// a response, or the response carried no usage). Empty
+    /// when synth never launched and on pre-v13 rows.
+    /// Visibility only: the meta billed figure
+    /// keeps pooling the single retained synth row exactly as
+    /// before.
+    #[serde(default)]
+    pub synth_usage_responses: Vec<Option<TokenUsage>>,
+    /// Resolved `budget_preset` echo (snake_case wire name;
+    /// empty on pre-v13/partial rows). Visibility only.
+    #[serde(default)]
+    pub budget_preset: String,
+    /// Denormalised review identity (F8, #737): PR number
+    /// (`0` = unstamped), head SHA and merge-base SHA (empty =
+    /// unstamped), echoed from the prep target so captures
+    /// join to history even after history rows prune.
+    /// Visibility only.
+    #[serde(default)]
+    pub pull_request: u64,
+    #[serde(default)]
+    pub head_sha: String,
+    #[serde(default)]
+    pub merge_base_sha: String,
 }
 
 /// Leg-weight reporting stage in force until the enforcement
@@ -226,7 +261,7 @@ pub struct LegWeightStamp {
     pub verifier_cache_write_milli: Option<u32>,
 }
 
-fn leg_milli(leg_nano: u64, input_nano: u64) -> Option<u32> {
+pub(crate) fn leg_milli(leg_nano: u64, input_nano: u64) -> Option<u32> {
     if input_nano == 0 {
         return None;
     }
@@ -343,6 +378,18 @@ pub struct CaptureLaneLoopStats {
     /// priority order).
     #[serde(default)]
     pub examined_priority_count: u32,
+    /// Per-lane cache-leg aggregates (T5e, #737), filled by
+    /// assembly like `finder_tokens`: summed reported
+    /// `cache_read` over the lane's responses, and the summed
+    /// reported input legs (`input_uncached + cache_read +
+    /// cache_write`, present legs only). The lane hit rate is
+    /// `cache_read_tokens / input_leg_tokens` when the
+    /// denominator is positive. `0` on tap rows and pre-v13
+    /// payloads.
+    #[serde(default)]
+    pub cache_read_tokens: u64,
+    #[serde(default)]
+    pub input_leg_tokens: u64,
 }
 
 impl CaptureLaneLoopStats {
@@ -399,6 +446,8 @@ impl CaptureLaneLoopStats {
             final_pass_completion_tokens: stats.final_pass_completion_tokens,
             finder_tokens: 0,
             examined_priority_count: 0,
+            cache_read_tokens: 0,
+            input_leg_tokens: 0,
         }
     }
 }
@@ -613,6 +662,17 @@ pub struct CaptureAssembly<'a> {
     /// recorded verbatim onto the record.
     pub leg_weight_stage: String,
     pub leg_weight_stamp: LegWeightStamp,
+    /// Synth usage rows echo (T5c remainder, #737); recorded
+    /// verbatim onto the record.
+    pub synth_usage_responses: Vec<Option<TokenUsage>>,
+    /// Resolved `budget_preset` echo (snake_case wire name);
+    /// recorded verbatim onto the record.
+    pub budget_preset: String,
+    /// Denormalised PR/head/merge-base trio echo (F8, #737)
+    /// from the prep target; recorded verbatim onto the record.
+    pub pull_request: u64,
+    pub head_sha: String,
+    pub merge_base_sha: String,
 }
 
 impl std::fmt::Debug for CaptureAssembly<'_> {
@@ -646,6 +706,27 @@ fn lane_finder_tokens(usage: &CaptureLaneUsage) -> u64 {
         .fold(0u64, u64::saturating_add)
 }
 
+/// T5e per-lane cache-leg sums over one lane's usage split
+/// (visibility only): reported `cache_read`, and the reported
+/// input legs present (`input_uncached + cache_read +
+/// cache_write`). Blind `None` responses contribute zero.
+fn lane_cache_legs(usage: &CaptureLaneUsage) -> (u64, u64) {
+    let mut cache_read_tokens: u64 = 0;
+    let mut input_leg_tokens: u64 = 0;
+    for entry in usage
+        .usage_responses
+        .iter()
+        .filter_map(|entry| entry.as_ref())
+    {
+        cache_read_tokens = cache_read_tokens.saturating_add(entry.cache_read.unwrap_or(0));
+        input_leg_tokens = input_leg_tokens
+            .saturating_add(entry.input_uncached.unwrap_or(0))
+            .saturating_add(entry.cache_read.unwrap_or(0))
+            .saturating_add(entry.cache_write.unwrap_or(0));
+    }
+    (cache_read_tokens, input_leg_tokens)
+}
+
 /// L4-S1 pooled finder-spend attribution over the lane
 /// strata (visibility only): pair usage and stats rows by
 /// lane id — never position, so a stats-less lane (e.g. a
@@ -669,6 +750,11 @@ fn attribute_finder_pool(
             .find(|row| row.lane == usage.lane)
         {
             stats.finder_tokens = tokens;
+            // T5e (#737): the lane's cache-leg aggregates ride
+            // the same by-lane pairing.
+            let (cache_read_tokens, input_leg_tokens) = lane_cache_legs(usage);
+            stats.cache_read_tokens = cache_read_tokens;
+            stats.input_leg_tokens = input_leg_tokens;
         }
         let beats = match &dominant {
             None => true,
@@ -909,6 +995,11 @@ pub fn assemble_capture(input: CaptureAssembly<'_>) -> CaptureRecord {
         sampled: input.prep_facts.sampled,
         leg_weight_stage: input.leg_weight_stage,
         leg_weight_stamp: input.leg_weight_stamp,
+        synth_usage_responses: input.synth_usage_responses,
+        budget_preset: input.budget_preset,
+        pull_request: input.pull_request,
+        head_sha: input.head_sha,
+        merge_base_sha: input.merge_base_sha,
     }
 }
 
@@ -1042,6 +1133,13 @@ pub fn assemble_partial_capture(input: PartialCaptureAssembly<'_>) -> CaptureRec
         sampled: false,
         leg_weight_stage: input.leg_weight_stage,
         leg_weight_stamp: input.leg_weight_stamp,
+        // T5 echoes (#737): unstamped on the partial path by
+        // construction (no synth, no prep target in scope).
+        synth_usage_responses: Vec::new(),
+        budget_preset: String::new(),
+        pull_request: 0,
+        head_sha: String::new(),
+        merge_base_sha: String::new(),
     }
 }
 

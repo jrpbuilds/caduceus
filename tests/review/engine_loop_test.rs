@@ -13,7 +13,8 @@ use caduceus::review::engine::capture::{
 };
 use caduceus::review::engine::prep::{build_prep, ChangedFile, PrepBundle, PrepInputs};
 use caduceus::review::engine::r#loop::{
-    pool_cap_tokens, FinderPool, FloorGuard, LoopBudgets, VERIFIER_MINIMUM_TOKENS,
+    pool_cap_tokens, weighted_countable_tokens, FinderPool, FloorGuard, LoopBudgets,
+    VERIFIER_MINIMUM_TOKENS,
 };
 use caduceus::review::engine::tools::RepoTools;
 use caduceus::review::engine::{run_engine, EngineInputs};
@@ -2056,6 +2057,7 @@ async fn loop_stats_token_break_taps_final_completion() {
         upstream_micro_usd: None,
         is_byok: None,
         legs_complete: false,
+        ..Default::default()
     });
     let client = FakeClient::laned(
         vec![
@@ -2738,6 +2740,7 @@ fn tool_response_with_usage(
         upstream_micro_usd: None,
         is_byok: None,
         legs_complete: false,
+        ..Default::default()
     });
     response
 }
@@ -2857,42 +2860,48 @@ fn pool_cap_formula_pins() {
     // disabled (ceiling off, or nothing left after the carve).
     assert_eq!(VERIFIER_MINIMUM_TOKENS, 100_000);
     assert_eq!(
-        pool_cap_tokens(0, 1_800_000, 3),
+        pool_cap_tokens(0, 1_800_000, 3, VERIFIER_MINIMUM_TOKENS),
         0,
         "ceiling 0 disables the pool"
     );
     assert_eq!(
-        pool_cap_tokens(6_000_000, 3_100_000, 3),
+        pool_cap_tokens(6_000_000, 3_100_000, 3, VERIFIER_MINIMUM_TOKENS),
         5_900_000,
         "ceiling-bound at B1 geometry: the derived wall exceeds its 6M share"
     );
     assert_eq!(
-        pool_cap_tokens(6_000_000, 2_200_000, 3),
+        pool_cap_tokens(6_000_000, 2_200_000, 3, VERIFIER_MINIMUM_TOKENS),
         5_900_000,
         "ceiling-bound at B0 geometry too: 3 x 2.2M exceeds the 6M share"
     );
     assert_eq!(
-        pool_cap_tokens(6_000_000, 1_800_000, 3),
+        pool_cap_tokens(6_000_000, 1_800_000, 3, VERIFIER_MINIMUM_TOKENS),
         5_400_000,
         "wall-bound raw arithmetic (pre-#608 B1 wall)"
     );
     assert_eq!(
-        pool_cap_tokens(6_000_000, 0, 3),
+        pool_cap_tokens(6_000_000, 0, 3, VERIFIER_MINIMUM_TOKENS),
         5_900_000,
         "unlimited wall leaves only the verifier carve"
     );
     assert_eq!(
-        pool_cap_tokens(3_000_000, 1_800_000, 3),
+        pool_cap_tokens(3_000_000, 1_800_000, 3, VERIFIER_MINIMUM_TOKENS),
         2_900_000,
         "ceiling-bound at frugal-sized geometry (raw arithmetic)"
     );
     assert_eq!(
-        pool_cap_tokens(100_000, 1_800_000, 3),
+        pool_cap_tokens(100_000, 1_800_000, 3, VERIFIER_MINIMUM_TOKENS),
         0,
         "ceiling at the verifier minimum leaves no pool"
     );
-    assert_eq!(pool_cap_tokens(50_000, 1_800_000, 3), 0);
-    assert_eq!(pool_cap_tokens(150_000, 0, 3), 50_000);
+    assert_eq!(
+        pool_cap_tokens(50_000, 1_800_000, 3, VERIFIER_MINIMUM_TOKENS),
+        0
+    );
+    assert_eq!(
+        pool_cap_tokens(150_000, 0, 3, VERIFIER_MINIMUM_TOKENS),
+        50_000
+    );
 }
 
 #[test]
@@ -3170,6 +3179,7 @@ async fn pool_drain_stop_bounds_pooled_spend_in_flight_and_final() {
             upstream_micro_usd: None,
             is_byok: None,
             legs_complete: false,
+            ..Default::default()
         });
         response
     };
@@ -4800,5 +4810,174 @@ async fn loop_many_malformed_items_bounded_drops_and_repair_prompt() {
     assert!(
         !repair_note.contains("t099"),
         "tail label beyond the truncation point is cut"
+    );
+}
+
+/// T5 telemetry (#737): per-send stamps ride the finder usage
+/// rows (per-response tool-call counts, prime/history/schema
+/// byte hooks), the lane cache aggregates tile at assembly,
+/// and the record echoes the preset, prep diff size, and the
+/// denormalised PR/head/merge-base trio verbatim.
+#[tokio::test]
+async fn t5_send_telemetry_stamps_and_capture_echoes() {
+    let root = tempdir("loop-t5-telemetry");
+    let h = harness(&root).await;
+    let prep = prep_for(&h).await;
+    let mut tool_resp = tool_response("c1", "read_file", r#"{"path":"src/main.rs"}"#);
+    tool_resp.usage = Some(TokenUsage {
+        prompt_tokens: Some(1000),
+        completion_tokens: Some(10),
+        total_tokens: Some(1010),
+        input_uncached: Some(800),
+        cache_read: Some(200),
+        ..Default::default()
+    });
+    let mut final_resp = json_response(FINDING_JSON);
+    final_resp.usage = Some(TokenUsage {
+        prompt_tokens: Some(1200),
+        completion_tokens: Some(20),
+        total_tokens: Some(1220),
+        input_uncached: Some(900),
+        cache_read: Some(300),
+        ..Default::default()
+    });
+    let client = FakeClient::laned(
+        vec![tool_resp, final_resp],
+        vec![],
+        vec![],
+        vec![verifier_confirmed()],
+    );
+    let (_result, capture) = run_engine(
+        &client,
+        &prep,
+        &h.tools,
+        &inputs(&h.cfg, LoopBudgets::default()),
+    )
+    .await
+    .expect("engine run");
+
+    // Record echoes (F8 trio, T5b diff size via the v12 prep
+    // facts, budget preset).
+    assert_eq!(capture.pull_request, 7);
+    assert_eq!(capture.head_sha, prep.target.head_sha);
+    assert_eq!(capture.merge_base_sha, prep.target.merge_base);
+    assert_eq!(capture.reviewable_files as usize, prep.changed_files.len());
+    assert_eq!(capture.total_churn as usize, prep.reviewable_churn());
+    assert_eq!(capture.budget_preset, "recommended");
+    // Synth list (T5c): one launched send, blind response.
+    assert_eq!(capture.synth_usage_responses, vec![None]);
+
+    // Per-send stamps on the correctness lane's rows.
+    let lane = capture
+        .finder_lane_usage_responses
+        .iter()
+        .find(|row| row.lane.contains("correctness"))
+        .expect("correctness lane usage row");
+    let rows: Vec<&TokenUsage> = lane
+        .usage_responses
+        .iter()
+        .filter_map(|usage| usage.as_ref())
+        .collect();
+    assert_eq!(rows.len(), 2, "tool round + findings round");
+    assert_eq!(rows[0].tool_calls, 1, "tool round made one call");
+    assert_eq!(rows[1].tool_calls, 0, "findings round made none");
+    let prime0 = rows[0].prompt_prime_bytes.expect("prime stamped");
+    assert!(prime0 > 0, "prime bytes are positive");
+    assert_eq!(
+        rows[1].prompt_prime_bytes,
+        Some(prime0),
+        "prime is identical every round"
+    );
+    let schema0 = rows[0].prompt_schema_bytes.expect("schema stamped");
+    assert!(schema0 > 0, "tool-schema bytes are positive");
+    let history0 = rows[0].prompt_history_bytes.expect("history stamped");
+    let history1 = rows[1].prompt_history_bytes.expect("history stamped");
+    assert!(
+        history1 > history0,
+        "history grows after the tool round ({history0} -> {history1})"
+    );
+    assert!(
+        !rows[0].diet_rewrote_before_send,
+        "no diet pass can rewrite before the first send"
+    );
+
+    // Per-lane cache aggregates (T5e hit-rate inputs).
+    let stats = capture
+        .finder_lane_loop_stats
+        .iter()
+        .find(|row| row.lane.contains("correctness"))
+        .expect("correctness lane stats row");
+    assert_eq!(stats.cache_read_tokens, 500, "200 + 300 reported read");
+    assert_eq!(
+        stats.input_leg_tokens, 2200,
+        "(800+200) + (900+300) reported input legs"
+    );
+}
+
+/// Slice B §1g presentation (#739): `run_engine` folds the
+/// stage responses into the meta presentation figures —
+/// exact face counted total, weighted charged (identity at
+/// the reporting stage), summed cache-read legs — stamped
+/// with the reporting stage. Verifier/synth fakes carry no
+/// usage, so the fold is exactly the two finder responses.
+#[tokio::test]
+async fn legweight_presentation_fields_fold_from_run_engine() {
+    let root = tempdir("loop-legweight-presentation");
+    let h = harness(&root).await;
+    let prep = prep_for(&h).await;
+    let mut tool_resp = tool_response("c1", "read_file", r#"{"path":"src/main.rs"}"#);
+    tool_resp.usage = Some(TokenUsage {
+        prompt_tokens: Some(1000),
+        completion_tokens: Some(10),
+        total_tokens: Some(1010),
+        input_uncached: Some(800),
+        cache_read: Some(200),
+        ..Default::default()
+    });
+    let mut final_resp = json_response(FINDING_JSON);
+    final_resp.usage = Some(TokenUsage {
+        prompt_tokens: Some(1200),
+        completion_tokens: Some(20),
+        total_tokens: Some(1220),
+        input_uncached: Some(900),
+        cache_read: Some(300),
+        ..Default::default()
+    });
+    // Face weights short-circuit weighted_countable_tokens to
+    // the exact countable_tokens counter (reporting identity).
+    let expected_face =
+        weighted_countable_tokens(tool_resp.usage.as_ref().expect("tool usage"), 1000, 1000)
+            + weighted_countable_tokens(
+                final_resp.usage.as_ref().expect("final usage"),
+                1000,
+                1000,
+            );
+    let client = FakeClient::laned(
+        vec![tool_resp, final_resp],
+        vec![],
+        vec![],
+        vec![verifier_confirmed()],
+    );
+    let (result, _capture) = run_engine(
+        &client,
+        &prep,
+        &h.tools,
+        &inputs(&h.cfg, LoopBudgets::default()),
+    )
+    .await
+    .expect("engine run");
+
+    let meta = &result.meta;
+    assert_eq!(meta.leg_weight_stage, "reporting");
+    assert_eq!(meta.counted_face_tokens, Some(expected_face));
+    assert_eq!(
+        meta.weighted_charged_tokens,
+        Some(expected_face),
+        "reporting identity: weighted charged equals face counted"
+    );
+    assert_eq!(meta.cached_read_tokens, 500, "200 + 300 reported read");
+    assert_eq!(
+        meta.cached_read_incomplete_n, 0,
+        "both finder rows reported their cache-read leg"
     );
 }

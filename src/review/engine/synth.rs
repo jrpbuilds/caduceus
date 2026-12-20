@@ -93,6 +93,7 @@ pub fn aggregate_usage_and_counts(
             upstream_micro_usd: None,
             is_byok: None,
             legs_complete: false,
+            ..TokenUsage::default()
         })
     };
     (usage, counts)
@@ -395,15 +396,22 @@ pub fn build_summary(
     truncate_bytes(&out, MAX_REVIEW_SUMMARY_BYTES)
 }
 
+/// The degraded paragraph leading a summary: single source
+/// for the producer here and the v3 sticky strip that
+/// removes it beside the header alert, so the two stay in
+/// lockstep (pinned end-to-end in `degraded_notes_test`).
+pub(crate) fn degraded_paragraph(bare_note: &str) -> String {
+    format!("**Incomplete review:** {bare_note}\n\n")
+}
+
 /// Incomplete/provisional prefix lines shared by the template
 /// and accepted summaries (B2): provenance wording must not
 /// depend on which synthesis path produced the summary.
 fn summary_prefixes(degraded: Option<&str>, provisional: bool) -> String {
     let mut out = String::new();
     if let Some(note) = degraded {
-        out.push_str(&format!(
-            "**Incomplete review:** {}\n\n",
-            crate::review::sticky_comment::bare_degraded_note(note)
+        out.push_str(&degraded_paragraph(
+            crate::review::sticky_comment::bare_degraded_note(note),
         ));
     }
     if provisional {
@@ -977,6 +985,10 @@ pub fn build_meta(
     usd_estimated_micro: u64,
     billed_equiv_tokens: Option<u64>,
     billed_equiv_incomplete_n: u32,
+    counted_face_tokens: Option<u64>,
+    weighted_charged_tokens: Option<u64>,
+    cached_read_tokens: u64,
+    cached_read_incomplete_n: u32,
 ) -> RunMetaV3 {
     RunMetaV3 {
         engine_version: ENGINE_VERSION.to_string(),
@@ -1003,5 +1015,10 @@ pub fn build_meta(
         usd_estimated_micro,
         billed_equiv_tokens,
         billed_equiv_incomplete_n,
+        counted_face_tokens,
+        weighted_charged_tokens,
+        cached_read_tokens,
+        cached_read_incomplete_n,
+        leg_weight_stage: super::r#loop::LEG_WEIGHT_STAGE.stamp().to_string(),
     }
 }

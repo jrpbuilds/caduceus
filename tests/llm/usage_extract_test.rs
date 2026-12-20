@@ -17,6 +17,7 @@ use std::time::Duration;
 use caduceus::config::{LlmConfig, UsdRates};
 use caduceus::llm::{ChatClient, ChatRequest, ReqwestChatClient};
 use caduceus::review::engine::usd::{billed_equivalent_tokens, judge_response, CostSource};
+use caduceus::review::TokenUsage;
 use caduceus::review::{legs_incomplete_reason, LegsIncompleteReason};
 use serde_json::{json, Value};
 use wiremock::matchers::{method, path};
@@ -93,6 +94,198 @@ async fn experiential_full_details_derive_complete_legs() {
     assert_eq!(usage.reported_charged_micro_usd, Some(250_000));
     assert_eq!(usage.upstream_micro_usd, None);
     assert_eq!(usage.is_byok, Some(false));
+}
+
+#[tokio::test]
+async fn missing_write_leg_stamps_cache_write_absent_reason() {
+    // T5d (#737): the finder-shaped gap — cache read reported,
+    // cache write never reported — names its missing leg.
+    // Under conditional completeness (#753) the reported legs
+    // sum to the total (identity pins the write leg at zero),
+    // so the flag reads complete; the T5d codes still name the
+    // absence (non-empty reasons do not imply incompleteness).
+    let usage = usage_of(json!({
+        "prompt_tokens": 1000,
+        "completion_tokens": 50,
+        "total_tokens": 1050,
+        "prompt_tokens_details": {"cached_tokens": 200},
+        "completion_tokens_details": {"reasoning_tokens": 10}
+    }))
+    .await;
+    assert_eq!(usage.cache_write, None);
+    assert!(
+        usage.legs_complete,
+        "reconciled identity reads complete (#753)"
+    );
+    assert_eq!(
+        usage.legs_incomplete_reasons,
+        vec!["cache_write_absent".to_string()],
+        "only the write leg is missing"
+    );
+}
+
+#[tokio::test]
+async fn absent_details_stamp_every_absent_leg_reason() {
+    let usage = usage_of(json!({
+        "prompt_tokens": 1000,
+        "completion_tokens": 50,
+        "total_tokens": 1050
+    }))
+    .await;
+    assert!(!usage.legs_complete);
+    assert_eq!(
+        usage.legs_incomplete_reasons,
+        vec![
+            "input_uncached_absent".to_string(),
+            "cache_read_absent".to_string(),
+            "cache_write_absent".to_string(),
+            "reasoning_absent".to_string(),
+            "legs_sum_mismatch".to_string(),
+        ],
+        "totals-only row: every unreported leg named, output leg present"
+    );
+}
+
+#[tokio::test]
+async fn total_mismatch_stamps_legs_sum_mismatch_only() {
+    let mut value: Value = serde_json::from_str(FULL_DETAILS).expect("fixture parses");
+    value["total_tokens"] = json!(9999);
+    let usage = usage_of(value).await;
+    assert!(!usage.legs_complete);
+    assert_eq!(
+        usage.legs_incomplete_reasons,
+        vec!["legs_sum_mismatch".to_string()],
+        "all legs present but the sum misses the reported total"
+    );
+}
+
+#[tokio::test]
+async fn output_absent_stamps_output_visible_absent_in_order() {
+    // Gen-2 pin (#737 T5d): completion absent while prompt/total
+    // are reported — the output leg cannot be derived, so its
+    // code lands between cache_write_absent and reasoning_absent
+    // in the documented emission order (reasoning itself is
+    // reported here, so no reasoning code).
+    let usage = usage_of(json!({
+        "prompt_tokens": 1000,
+        "total_tokens": 1050,
+        "prompt_tokens_details": {"cached_tokens": 200},
+        "completion_tokens_details": {"reasoning_tokens": 10}
+    }))
+    .await;
+    assert_eq!(usage.output_visible, None);
+    assert_eq!(
+        usage.legs_incomplete_reasons,
+        vec![
+            "cache_write_absent".to_string(),
+            "output_visible_absent".to_string(),
+            "legs_sum_mismatch".to_string(),
+        ],
+        "output leg absent; reported sum misses the total"
+    );
+}
+
+#[tokio::test]
+async fn no_total_skips_sum_mismatch_code() {
+    // Gen-2 pin (#737 T5d): without a total witness there is
+    // nothing to mismatch against — absent legs are named, but
+    // no legs_sum_mismatch is emitted.
+    let usage = usage_of(json!({
+        "prompt_tokens": 1000,
+        "completion_tokens": 50,
+        "prompt_tokens_details": {"cached_tokens": 200},
+        "completion_tokens_details": {"reasoning_tokens": 10}
+    }))
+    .await;
+    assert_eq!(usage.total_tokens, None);
+    assert_eq!(
+        usage.legs_incomplete_reasons,
+        vec!["cache_write_absent".to_string()],
+        "only the write leg missing; no total to mismatch"
+    );
+}
+
+#[tokio::test]
+async fn complete_legs_stamp_no_reasons_and_reported_write_round_trips() {
+    let mut value: Value = serde_json::from_str(FULL_DETAILS).expect("fixture parses");
+    value["prompt_tokens_details"]["cache_write_tokens"] = json!(7);
+    value["prompt_tokens"] = json!(1007);
+    value["total_tokens"] = json!(1057);
+    let usage = usage_of(value).await;
+    assert_eq!(usage.cache_write, Some(7), "finder cache_write captured");
+    assert!(usage.legs_complete, "all legs + total reconciles");
+    assert!(
+        usage.legs_incomplete_reasons.is_empty(),
+        "complete legs carry no reason codes"
+    );
+    assert_eq!(usage.tool_calls, 0, "no tool calls on the wire message");
+}
+
+#[tokio::test]
+async fn wire_tool_calls_stamp_distinct_ids_on_usage() {
+    // T5a (#737): the per-response count rides the usage row —
+    // distinct ids after accumulation (a chunked repeat of
+    // call_1 does not double-count).
+    let server = MockServer::start().await;
+    let usage_value: Value = serde_json::from_str(FULL_DETAILS).expect("fixture parses");
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "model": "test-model",
+            "choices": [{
+                "message": {"role": "assistant", "content": null, "tool_calls": [
+                    {"id": "call_1", "type": "function", "function": {"name": "read_file", "arguments": "{\"path\":"}},
+                    {"id": "call_2", "type": "function", "function": {"name": "search", "arguments": "{}"}},
+                    {"id": "call_1", "type": "function", "function": {"name": "read_file", "arguments": "\"x.rs\"}"}}
+                ]},
+                "finish_reason": "tool_calls"
+            }],
+            "usage": usage_value
+        })))
+        .mount(&server)
+        .await;
+    let client = client_for(&server);
+    let request = ChatRequest::new("test-model", vec![caduceus::llm::ChatMessage::user("hi")]);
+    let response = client
+        .complete(request, None)
+        .await
+        .expect("request succeeds");
+    assert_eq!(response.tool_calls.len(), 2);
+    let usage = response.usage.expect("usage present");
+    assert_eq!(usage.tool_calls, 2, "distinct parsed tool calls");
+}
+
+/// Gen-1 api-compat pin (#737): the six T5 fields skip
+/// serialisation at their defaults, so a default usage row
+/// keeps the pre-T5 wire shape an older v3 reader accepts
+/// under `deny_unknown_fields`; stamped rows round-trip.
+#[test]
+fn t5_defaults_stay_out_of_serialised_usage() {
+    let default_row = TokenUsage::default();
+    let value = serde_json::to_value(&default_row).expect("serialise default usage");
+    for key in [
+        "tool_calls",
+        "legs_incomplete_reasons",
+        "prompt_prime_bytes",
+        "prompt_history_bytes",
+        "prompt_schema_bytes",
+        "diet_rewrote_before_send",
+    ] {
+        assert!(value.get(key).is_none(), "default {key} omitted from wire");
+    }
+    let stamped = TokenUsage {
+        tool_calls: 2,
+        legs_incomplete_reasons: vec!["cache_write_absent".to_string()],
+        prompt_prime_bytes: Some(10),
+        prompt_history_bytes: Some(20),
+        prompt_schema_bytes: Some(30),
+        diet_rewrote_before_send: true,
+        ..TokenUsage::default()
+    };
+    let back: TokenUsage =
+        serde_json::from_value(serde_json::to_value(&stamped).expect("serialise stamped"))
+            .expect("stamped usage round-trips");
+    assert_eq!(back, stamped);
 }
 
 #[tokio::test]

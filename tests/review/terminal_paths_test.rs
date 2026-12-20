@@ -19,8 +19,10 @@
 use std::sync::Arc;
 
 use caduceus::config::Config;
-use caduceus::daemon::orchestration::{classify_error, ReviewRunGuard};
-use caduceus::daemon::tick::per_review::handle_review_infra_or_retry_for_tests;
+use caduceus::daemon::orchestration::{classify_error, FailureClass, ReviewRunGuard};
+use caduceus::daemon::tick::per_review::{
+    finish_zero_ok_partial_for_tests, handle_review_infra_or_retry_for_tests,
+};
 use caduceus::infra::error::CaduceusError;
 use caduceus::infra::logging::build_test_subscriber;
 use caduceus::review::{RepositoryId, ReviewTarget};
@@ -166,6 +168,84 @@ async fn assert_terminal_route(
     assert_eq!(
         entry.attempts, 0,
         "restart did not re-burn the budget for {label}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Terminal/unknown fallbacks: recovery hint distinct from error text
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn terminal_unknown_router_hint_differs_from_error() {
+    let dir = tempdir("terminal-unknown-router-hint");
+    let cfg = Config::test_defaults(&dir);
+    let (store, claimed) = seed_claimed(&dir);
+    let store = Arc::new(store);
+
+    // Terminal class with no per_review terminal-details
+    // mapping: the fallback persists a distinct recovery hint.
+    let err = CaduceusError::ModelRefusal {
+        reason: "refused".to_string(),
+    };
+    let class = classify_error(&err);
+    assert_eq!(class, FailureClass::Terminal);
+
+    let mut guard = guard_for(&cfg, Arc::clone(&store), &claimed);
+    let outcome = handle_review_infra_or_retry_for_tests(cfg, &mut guard, &err, class)
+        .await
+        .expect("router succeeds");
+    assert_eq!(outcome, TickOutcome::Failed);
+
+    let queue = store.review_queue_snapshot().expect("load queue");
+    let entry = queue.entries.values().next().expect("entry exists").clone();
+    assert_eq!(entry.phase, ReviewPhase::NeedsAttention);
+    assert_eq!(entry.blocked_source.as_deref(), Some("terminal/unknown"));
+    let hint = entry
+        .blocked_recovery_hint
+        .as_deref()
+        .expect("recovery hint present");
+    assert_eq!(hint, caduceus::daemon::tick::TERMINAL_UNKNOWN_RECOVERY_HINT);
+    assert_ne!(
+        Some(hint),
+        entry.last_error.as_deref(),
+        "recovery hint must differ from the error text"
+    );
+}
+
+#[tokio::test]
+async fn zero_ok_terminal_hint_differs_from_error() {
+    let dir = tempdir("zero-ok-terminal-hint");
+    let cfg = Config::test_defaults(&dir);
+    let (store, claimed) = seed_claimed(&dir);
+    let store = Arc::new(store);
+    let target = claimed.entry.target.clone();
+    let mut guard = guard_for(&cfg, Arc::clone(&store), &claimed);
+
+    let outcome = finish_zero_ok_partial_for_tests(
+        cfg,
+        &mut guard,
+        &target,
+        "run-zero-ok",
+        FailureClass::Terminal,
+        "lane core/correctness failed (infrastructure)",
+    )
+    .await
+    .expect("finish succeeds");
+    assert_eq!(outcome, TickOutcome::Failed);
+
+    let queue = store.review_queue_snapshot().expect("load queue");
+    let entry = queue.entries.values().next().expect("entry exists").clone();
+    assert_eq!(entry.phase, ReviewPhase::NeedsAttention);
+    assert_eq!(entry.blocked_source.as_deref(), Some("terminal/unknown"));
+    let hint = entry
+        .blocked_recovery_hint
+        .as_deref()
+        .expect("recovery hint present");
+    assert_eq!(hint, caduceus::daemon::tick::TERMINAL_UNKNOWN_RECOVERY_HINT);
+    assert_ne!(
+        Some(hint),
+        entry.last_error.as_deref(),
+        "recovery hint must differ from the degraded text"
     );
 }
 

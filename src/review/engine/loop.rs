@@ -241,6 +241,10 @@ impl LoopBudgets {
                 budgets.max_tool_bytes = tool_bytes;
             }
         }
+        // Buckets stay face-value: run_engine converts the
+        // wall once at the resolved effective factor (the
+        // nominal stage factor would skew scales whenever a
+        // rate card resolves off-nominal; gen-2 #750).
         budgets
     }
 }
@@ -351,6 +355,145 @@ pub(crate) fn countable_tokens(usage: &TokenUsage) -> u64 {
         .saturating_add(usage.completion_tokens.unwrap_or(0))
 }
 
+/// Leg-weight enforcement stage in force (Slice B, #739).
+/// Default `Reporting`: pool and walls charge face-value
+/// totals exactly as before Slice B (all weights 1000, wall
+/// factor 1_000_000 — identity). Flipping to S1/S2/S3 is
+/// Tier-R/paired-replay gated; the flip is a one-const change
+/// here plus pin updates, never a config knob.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum LegWeightStage {
+    #[default]
+    Reporting,
+    S1K500,
+    S2K250,
+    S3Price,
+}
+
+pub const LEG_WEIGHT_STAGE: LegWeightStage = LegWeightStage::Reporting;
+
+impl LegWeightStage {
+    /// Capture stamp string (`leg_weight_stage`).
+    pub fn stamp(self) -> &'static str {
+        match self {
+            Self::Reporting => "reporting",
+            Self::S1K500 => "s1-k500",
+            Self::S2K250 => "s2-k250",
+            Self::S3Price => "s3-price",
+        }
+    }
+
+    /// Conservative cushion over the billed cache-read price
+    /// ratio, in milli (per-mille of input rate).
+    pub fn cushion_milli(self) -> u32 {
+        match self {
+            Self::Reporting | Self::S3Price => 0,
+            Self::S1K500 => 480,
+            Self::S2K250 => 230,
+        }
+    }
+
+    /// Nominal finder read weight for the stage in force
+    /// (S3: the catalogue ratio 20‰; reporting: face 1000‰).
+    /// Reference/fixture only — production walls convert at
+    /// the resolved effective factor in run_engine.
+    fn nominal_finder_read_milli(self) -> u64 {
+        match self {
+            Self::Reporting => 1000,
+            Self::S1K500 => 500,
+            Self::S2K250 => 250,
+            Self::S3Price => 20,
+        }
+    }
+}
+
+/// Per-leg milli weights (per-mille of the stage model's
+/// catalogue input rate) resolved once per run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LegWeights {
+    pub finder_read_milli: u32,
+    pub finder_write_milli: u32,
+    pub verifier_read_milli: u32,
+    pub verifier_write_milli: u32,
+}
+
+impl LegWeights {
+    /// Face-value weights (reporting stage identity).
+    pub const FACE: Self = Self {
+        finder_read_milli: 1000,
+        finder_write_milli: 1000,
+        verifier_read_milli: 1000,
+        verifier_write_milli: 1000,
+    };
+}
+
+/// Finder hit-rate reference for wall conversion: measured
+/// median cached share h=0.841 over dogfood captures.
+pub const LEG_H_REF_MILLI: u64 = 841;
+
+/// Per-million wall-conversion factor for a finder read
+/// weight: `f = (1 - h_ref) + h_ref * k` at h_ref=0.841.
+pub fn leg_weight_factor_milli(finder_read_milli: u64) -> u64 {
+    159_000 + LEG_H_REF_MILLI * finder_read_milli
+}
+
+/// Nominal factor for the stage in force. Reference only:
+/// production walls convert at the resolved effective
+/// factor in run_engine, never this nominal factor.
+pub fn leg_stage_factor_milli() -> u64 {
+    leg_weight_factor_milli(LEG_WEIGHT_STAGE.nominal_finder_read_milli())
+}
+
+/// Convert a raw face-value quantity into leg-weighted units
+/// at a per-million factor (truncating).
+pub fn convert_leg_weighted(raw: u64, factor_milli: u64) -> u64 {
+    u64::try_from((raw as u128 * factor_milli as u128) / 1_000_000).unwrap_or(u64::MAX)
+}
+
+/// Leg-weighted countable tokens for one response: the
+/// enforcement counting behind walls, pool and stage caps.
+/// Face weights return [`countable_tokens`] exactly
+/// (reporting-stage identity — zero behaviour change).
+/// Otherwise the fallback ladder: reconciled legs weight
+/// per leg; a present read leg with incomplete legs leaves
+/// the unattributed prompt at full weight and discounts
+/// only the read; no read leg counts at face value.
+pub fn weighted_countable_tokens(usage: &TokenUsage, read_milli: u32, write_milli: u32) -> u64 {
+    if read_milli == 1000 && write_milli == 1000 {
+        return countable_tokens(usage);
+    }
+    let output = usage
+        .output_visible
+        .or(usage.completion_tokens)
+        .unwrap_or(0);
+    let reasoning = usage.reasoning.unwrap_or(0);
+    let completions = (output.saturating_add(reasoning) as u128) * 1000;
+    let Some(read) = usage.cache_read else {
+        return countable_tokens(usage);
+    };
+    let write = usage.cache_write.unwrap_or(0);
+    let legs_sum = usage
+        .input_uncached
+        .unwrap_or(0)
+        .saturating_add(read)
+        .saturating_add(write);
+    let reconciled = match usage.prompt_tokens {
+        Some(prompt) => legs_sum == prompt,
+        None => usage.input_uncached.is_some() && usage.cache_write.is_some(),
+    };
+    let milli: u128 = if reconciled {
+        let uncached = usage.input_uncached.unwrap_or(0);
+        uncached as u128 * 1000
+            + read as u128 * read_milli as u128
+            + write as u128 * write_milli as u128
+            + completions
+    } else {
+        let unattributed = usage.prompt_tokens.unwrap_or(legs_sum).saturating_sub(read);
+        unattributed as u128 * 1000 + read as u128 * read_milli as u128 + completions
+    };
+    u64::try_from((milli + 500) / 1000).unwrap_or(u64::MAX)
+}
+
 /// Verifier minimum carve-out (L4 S2, CAD-118): the finder
 /// pool never claims the last this-many tokens of the review
 /// ceiling, so the verifier stage always launches with
@@ -386,11 +529,11 @@ pub const VERIFIER_MINIMUM_TOKENS: u64 = 100_000;
 /// including its zero-ceiling deferral to `wall × lanes`),
 /// while this live pool sizes from the effective wall and
 /// disables at a zero ceiling (advisory accounting only).
-pub fn pool_cap_tokens(ceiling: u64, wall: u64, lanes: usize) -> u64 {
+pub fn pool_cap_tokens(ceiling: u64, wall: u64, lanes: usize, verifier_minimum: u64) -> u64 {
     if ceiling == 0 {
         return 0;
     }
-    let carve = ceiling.saturating_sub(VERIFIER_MINIMUM_TOKENS);
+    let carve = ceiling.saturating_sub(verifier_minimum);
     if wall == 0 {
         return carve;
     }
@@ -1082,6 +1225,65 @@ fn answer_remaining(messages: &mut Vec<ChatMessage>, calls: &[ToolCall], from: u
     calls.len().saturating_sub(from) as u32
 }
 
+/// Served-size proxy for one message (T5e hooks, #737):
+/// content bytes plus tool-call id/name/arguments bytes, plus
+/// any preserved extra fields serialised. Excludes JSON
+/// framing — a decomposition share proxy, never a token count.
+fn message_bytes(message: &ChatMessage) -> usize {
+    let mut bytes = message.content.as_deref().map_or(0, str::len);
+    if let Some(calls) = &message.tool_calls {
+        for call in calls {
+            bytes = bytes
+                .saturating_add(call.id.len())
+                .saturating_add(call.name.len())
+                .saturating_add(call.arguments.len());
+        }
+    }
+    if !message.extra.is_empty() {
+        bytes = bytes.saturating_add(
+            serde_json::to_string(&message.extra).map_or(0, |serialised| serialised.len()),
+        );
+    }
+    bytes
+}
+
+/// (prime, history) byte sizes of the messages as sent: the
+/// first `prime_len` messages are the once-built prime; every
+/// later message (rounds, nudges, tool results as resent after
+/// any diet pass) is history (T5e).
+fn prompt_part_bytes(messages: &[ChatMessage], prime_len: usize) -> (u32, u32) {
+    let split = prime_len.min(messages.len());
+    let sum = |slice: &[ChatMessage]| -> u32 {
+        slice.iter().fold(0u32, |acc, message| {
+            acc.saturating_add(u32::try_from(message_bytes(message)).unwrap_or(u32::MAX))
+        })
+    };
+    (sum(&messages[..split]), sum(&messages[split..]))
+}
+
+/// Stamp one send's T5 telemetry onto its usage row (T5a
+/// per-response tool-call count from the consumed response —
+/// covering non-wire clients the parse seam cannot see — and
+/// the T5e prompt-part/diet hooks). Blind responses stay
+/// `None`: there is no row to stamp.
+fn stamp_send_telemetry(
+    usage: &Option<TokenUsage>,
+    response_tool_calls: usize,
+    messages: &[ChatMessage],
+    prime_len: usize,
+    schema_bytes: u32,
+    diet_rewrote: bool,
+) -> Option<TokenUsage> {
+    let mut stamped = usage.clone()?;
+    let (prime_bytes, history_bytes) = prompt_part_bytes(messages, prime_len);
+    stamped.tool_calls = u32::try_from(response_tool_calls).unwrap_or(u32::MAX);
+    stamped.prompt_prime_bytes = Some(prime_bytes);
+    stamped.prompt_history_bytes = Some(history_bytes);
+    stamped.prompt_schema_bytes = Some(schema_bytes);
+    stamped.diet_rewrote_before_send = diet_rewrote;
+    Some(stamped)
+}
+
 /// Run the finder with tools. See module docs for the
 /// exhaustion contract.
 #[allow(clippy::result_large_err)]
@@ -1103,6 +1305,14 @@ pub(crate) async fn run_finder_loop<C: ChatClient>(
         inputs.instruction.as_deref(),
         lane,
     );
+    // T5e hooks (#737): the prime is the once-built prefix
+    // above; the tool-schema payload is identical every round,
+    // serialised once here for measurement only (never sent
+    // from this copy — requests keep calling `tool_defs()`).
+    let prime_len = messages.len();
+    let schema_bytes =
+        u32::try_from(serde_json::to_vec(&RepoTools::tool_defs()).map_or(0, |bytes| bytes.len()))
+            .unwrap_or(u32::MAX);
     let changed_paths: HashSet<String> =
         prep.changed_files.iter().map(|f| f.path.clone()).collect();
     // Prep order is the L2 priority order (S1): diet retention
@@ -1293,6 +1503,9 @@ pub(crate) async fn run_finder_loop<C: ChatClient>(
                 }
             }
         }
+        // T5e hook: a growing `dieted_ids` set means this
+        // pass rewrote at least one newly-dieted result.
+        let dieted_before = dieted_ids.len();
         diet_history(
             &mut messages,
             &mut dieted_ids,
@@ -1300,6 +1513,7 @@ pub(crate) async fn run_finder_loop<C: ChatClient>(
             budgets.diet_retain_keys,
             &priority_rank,
         );
+        let diet_rewrote = dieted_ids.len() > dieted_before;
         taps.rounds_run += 1;
         let mut request = ChatRequest::new(model, messages.clone());
         request.tools = RepoTools::tool_defs();
@@ -1323,9 +1537,20 @@ pub(crate) async fn run_finder_loop<C: ChatClient>(
         if !response.model.is_empty() {
             model_used = truncate_bytes(&response.model, MAX_MODEL_NAME_BYTES);
         }
-        usage_responses.push(response.usage.clone());
+        usage_responses.push(stamp_send_telemetry(
+            &response.usage,
+            response.tool_calls.len(),
+            &messages,
+            prime_len,
+            schema_bytes,
+            diet_rewrote,
+        ));
         if let Some(usage) = &response.usage {
-            let counted = countable_tokens(usage);
+            let counted = weighted_countable_tokens(
+                usage,
+                inputs.leg_weights.finder_read_milli,
+                inputs.leg_weights.finder_write_milli,
+            );
             finder_tokens = finder_tokens.saturating_add(counted);
             if let Some(pool) = pool {
                 pool.add_spent(counted);
@@ -1889,7 +2114,16 @@ pub(crate) async fn run_finder_loop<C: ChatClient>(
     if !final_response.model.is_empty() {
         model_used = truncate_bytes(&final_response.model, MAX_MODEL_NAME_BYTES);
     }
-    usage_responses.push(final_response.usage.clone());
+    // T5e final-pass hooks: no tools are sent on this call
+    // (schema bytes 0) and no diet pass precedes it.
+    usage_responses.push(stamp_send_telemetry(
+        &final_response.usage,
+        final_response.tool_calls.len(),
+        &messages,
+        prime_len,
+        0,
+        false,
+    ));
     // L4 S3 (CAD-118): the forced-final response is a finder
     // call like any other — feed its countable tokens into
     // the shared pool so siblings still looping see the
@@ -1897,7 +2131,11 @@ pub(crate) async fn run_finder_loop<C: ChatClient>(
     // (gen-1 review, PR #680).
     if let Some(pool) = pool {
         if let Some(usage) = &final_response.usage {
-            pool.add_spent(countable_tokens(usage));
+            pool.add_spent(weighted_countable_tokens(
+                usage,
+                inputs.leg_weights.finder_read_milli,
+                inputs.leg_weights.finder_write_milli,
+            ));
         }
     }
     if let Some(error) = final_response.refusal_error(inputs.secret.as_deref()) {

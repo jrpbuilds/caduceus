@@ -95,6 +95,7 @@ fn native_v2() -> ReviewResultV2 {
                 upstream_micro_usd: None,
                 is_byok: None,
                 legs_complete: false,
+                ..Default::default()
             }),
             tool_calls: 3,
             started_at: Some("2026-12-15T10:00:00Z".parse().expect("ts")),

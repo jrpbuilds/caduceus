@@ -59,6 +59,7 @@ fn worked_example_usage() -> TokenUsage {
         upstream_micro_usd: None,
         is_byok: None,
         legs_complete: true,
+        ..Default::default()
     }
 }
 
@@ -223,6 +224,7 @@ fn accumulator_splits_by_judged_source() {
         upstream_micro_usd: None,
         is_byok: None,
         legs_complete: false,
+        ..Default::default()
     };
     acc.add(Some(&partial), Some(&card));
 
@@ -271,6 +273,7 @@ async fn engine_meta_persists_usd_ceiling_pooled_and_source_splits() {
         upstream_micro_usd: None,
         is_byok: None,
         legs_complete: false,
+        ..Default::default()
     };
     let client = StageClient::new(
         vec![with_usage(
@@ -363,6 +366,32 @@ fn blind_responses_are_unavailable_not_computed_zero() {
         "charged telemetry never fills a token-blind response"
     );
     assert_eq!(source, CostSource::Unavailable);
+}
+
+/// T5f decision pin (#737): `reported_charged_micro_usd` is
+/// KEPT as divergence telemetry and pinned unread — varying
+/// it (absent, zero, huge) moves neither the judged figure
+/// nor the billed-equivalent figure on a complete-legs row.
+#[test]
+fn reported_charged_never_moves_judged_or_billed_figures() {
+    let card = standard_card();
+    let base = worked_example_usage();
+    let judged = judge_response(Some(&base), Some(&card));
+    let billed = billed_equivalent_tokens(Some(&base), Some(&card));
+    for charged in [Some(0), Some(1), Some(999_999_999)] {
+        let mut usage = base.clone();
+        usage.reported_charged_micro_usd = charged;
+        assert_eq!(
+            judge_response(Some(&usage), Some(&card)),
+            judged,
+            "judged figure ignores reported_charged ({charged:?})"
+        );
+        assert_eq!(
+            billed_equivalent_tokens(Some(&usage), Some(&card)),
+            billed,
+            "billed-equivalent figure ignores reported_charged ({charged:?})"
+        );
+    }
 }
 
 #[test]

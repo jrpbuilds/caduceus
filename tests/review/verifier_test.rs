@@ -89,6 +89,7 @@ fn json_response(body: &str) -> CaduceusResult<ChatResponse> {
             upstream_micro_usd: None,
             is_byok: None,
             legs_complete: false,
+            ..Default::default()
         }),
         model: "fake-model".to_string(),
         finish_reason: Some("stop".to_string()),
@@ -197,6 +198,7 @@ fn inputs<'a>(cfg: &'a Config, secret: Option<&str>) -> VerifierInputs<'a> {
         deadline: None,
         token_cap: 0,
         stage_before: 0,
+        leg_weights: caduceus::review::engine::r#loop::LegWeights::FACE,
     }
 }
 
@@ -1849,6 +1851,7 @@ async fn l4_repair_guard_uses_stage_accumulation() {
             upstream_micro_usd: None,
             is_byok: None,
             legs_complete: false,
+            ..Default::default()
         });
         Ok(r)
     }
@@ -1909,6 +1912,7 @@ async fn l4_stage_before_seeds_stage_accumulation() {
             upstream_micro_usd: None,
             is_byok: None,
             legs_complete: false,
+            ..Default::default()
         });
         Ok(r)
     }

@@ -287,6 +287,9 @@ pub struct FinderInputs<'a> {
     /// Wall-clock deadline for evidence resolution (loop path;
     /// `None` on the single-call path).
     pub deadline: Option<Instant>,
+    /// Leg weights in force (Slice B): finder-lane counting
+    /// weights pool/wall spend at these ratios.
+    pub leg_weights: super::r#loop::LegWeights,
 }
 
 impl std::fmt::Debug for FinderInputs<'_> {

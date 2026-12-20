@@ -36,6 +36,7 @@ fn meta() -> RunMetaV3 {
             upstream_micro_usd: None,
             is_byok: None,
             legs_complete: false,
+            ..Default::default()
         }),
         tool_calls: 3,
         started_at: None,
@@ -56,6 +57,11 @@ fn meta() -> RunMetaV3 {
         usd_estimated_micro: 0,
         billed_equiv_tokens: None,
         billed_equiv_incomplete_n: 0,
+        counted_face_tokens: None,
+        weighted_charged_tokens: None,
+        cached_read_tokens: 0,
+        cached_read_incomplete_n: 0,
+        leg_weight_stage: String::new(),
     }
 }
 

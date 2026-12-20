@@ -273,7 +273,11 @@ pub(crate) async fn handle_infra_or_retry(
             }
             None => {
                 guard
-                    .finish_needs_attention(&error_text, "terminal/unknown", &error_text)
+                    .finish_needs_attention(
+                        &error_text,
+                        "terminal/unknown",
+                        crate::daemon::tick::TERMINAL_UNKNOWN_RECOVERY_HINT,
+                    )
                     .await?;
             }
         }

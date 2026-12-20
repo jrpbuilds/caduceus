@@ -86,6 +86,11 @@ fn meta() -> RunMetaV3 {
         usd_estimated_micro: 0,
         billed_equiv_tokens: None,
         billed_equiv_incomplete_n: 0,
+        counted_face_tokens: None,
+        weighted_charged_tokens: None,
+        cached_read_tokens: 0,
+        cached_read_incomplete_n: 0,
+        leg_weight_stage: String::new(),
     }
 }
 
@@ -197,6 +202,8 @@ fn loop_stats() -> CaptureLaneLoopStats {
         // countable(usage()) == total_tokens == 15.
         finder_tokens: 15,
         examined_priority_count: 0,
+        cache_read_tokens: 0,
+        input_leg_tokens: 0,
     }
 }
 
@@ -253,6 +260,11 @@ fn capture() -> CaptureRecord {
         sampled: false,
         leg_weight_stage: String::new(),
         leg_weight_stamp: caduceus::review::engine::capture::LegWeightStamp::default(),
+        synth_usage_responses: Vec::new(),
+        budget_preset: String::new(),
+        pull_request: 0,
+        head_sha: String::new(),
+        merge_base_sha: String::new(),
     }
 }
 

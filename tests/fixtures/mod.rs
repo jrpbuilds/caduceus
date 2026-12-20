@@ -93,4 +93,6 @@ pub use release_binary::{ReleaseBinary, RunSupervisorArgs};
 pub use script::write_executable_script;
 #[cfg(test)]
 #[allow(unused_imports)]
-pub use tempdir::{tempdir, tempdir_owned};
+pub use tempdir::{
+    cleanup_tempdir_path, sweep_stale_tempdirs, sweep_stale_tempdirs_forced, tempdir, tempdir_owned,
+};

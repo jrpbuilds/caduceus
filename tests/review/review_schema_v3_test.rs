@@ -113,6 +113,7 @@ fn native_v2(verifier: Option<VerifierOutcome>) -> ReviewResultV2 {
                 upstream_micro_usd: None,
                 is_byok: None,
                 legs_complete: false,
+                ..Default::default()
             }),
             tool_calls: 3,
             started_at: Some("2026-12-15T10:00:00Z".parse().expect("ts")),
@@ -182,6 +183,7 @@ fn native_v3() -> ReviewResultV3 {
                 upstream_micro_usd: None,
                 is_byok: None,
                 legs_complete: false,
+                ..Default::default()
             }),
             tool_calls: 3,
             started_at: Some("2026-12-15T10:00:00Z".parse().expect("ts")),
@@ -202,6 +204,11 @@ fn native_v3() -> ReviewResultV3 {
             usd_estimated_micro: 0,
             billed_equiv_tokens: None,
             billed_equiv_incomplete_n: 0,
+            counted_face_tokens: None,
+            weighted_charged_tokens: None,
+            cached_read_tokens: 0,
+            cached_read_incomplete_n: 0,
+            leg_weight_stage: String::new(),
         },
     }
 }
@@ -862,6 +869,7 @@ fn t21_usage_aggregation_counts_per_field_responses() {
             upstream_micro_usd: None,
             is_byok: None,
             legs_complete: false,
+            ..Default::default()
         })
     };
     // 10 responses: prompt on all 10, completion on 3, total on 5.

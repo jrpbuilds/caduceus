@@ -1,0 +1,234 @@
+//! Ambient global-config neutralisation pin (#763):
+//! `GIT_CONFIG_NOSYSTEM=1` alone does not stop git
+//! reading `~/.gitconfig` (or the XDG global file), so a
+//! URL-scoped credential helper planted there shadowed
+//! the daemon's `-c credential.helper` broker and
+//! private-repo fetches presented the wrong credential.
+//! `build_command` now also sets `GIT_CONFIG_GLOBAL=
+//! /dev/null` when the daemon environment does not
+//! already define it explicitly. This pin proves, offline and through the
+//! public runner API, that a hostile ambient global
+//! config is invisible to daemon git while a raw git
+//! under the same environment still reads it (fixture
+//! liveness control). An invocation-marker probe is not
+//! possible through the runner (child stdin is null, so
+//! `git credential fill` cannot be driven); config
+//! visibility is the observable that carries the bug.
+
+use caduceus::config::Config;
+use caduceus::worktree::GitRunner;
+#[path = "../fixtures/mod.rs"]
+mod fixtures;
+
+use fixtures::tempdir;
+use std::process::Command;
+
+const HELPER_KEY: &str = "credential.https://github.com.helper";
+
+fn scrub_git_config_env(cmd: &mut Command) {
+    cmd.env_remove("GIT_CONFIG_GLOBAL")
+        .env_remove("GIT_CONFIG_SYSTEM")
+        .env_remove("GIT_CONFIG_NOSYSTEM")
+        .env_remove("GIT_CONFIG_COUNT")
+        .env_remove("GIT_CONFIG_KEY_0")
+        .env_remove("GIT_CONFIG_KEY_1")
+        .env_remove("GIT_CONFIG_VALUE_0")
+        .env_remove("GIT_CONFIG_VALUE_1");
+}
+
+/// Snapshot process env for `names` so a pin can restore
+/// exactly what it found (values and absence alike). The
+/// pins are `#[serial]` (repo convention for
+/// process-global env mutation) and restore on exit, so
+/// they are also correct under plain parallel `cargo
+/// test`, not only under nextest process isolation.
+fn snapshot_env(names: &[&'static str]) -> Vec<(&'static str, Option<std::ffi::OsString>)> {
+    names
+        .iter()
+        .map(|name| (*name, std::env::var_os(name)))
+        .collect()
+}
+
+fn restore_env(saved: &[(&'static str, Option<std::ffi::OsString>)]) {
+    for (name, value) in saved {
+        match value {
+            Some(value) => std::env::set_var(name, value),
+            None => std::env::remove_var(name),
+        }
+    }
+}
+
+const AMBIENT_ENV: &[&str] = &[
+    "HOME",
+    "XDG_CONFIG_HOME",
+    "GIT_CONFIG_GLOBAL",
+    "GIT_CONFIG_SYSTEM",
+    "GIT_CONFIG_NOSYSTEM",
+    "GIT_CONFIG_COUNT",
+    "GIT_CONFIG_KEY_0",
+    "GIT_CONFIG_KEY_1",
+    "GIT_CONFIG_VALUE_0",
+    "GIT_CONFIG_VALUE_1",
+];
+
+#[tokio::test]
+#[serial_test::serial]
+async fn ambient_global_config_does_not_reach_daemon_git() {
+    let saved_env = snapshot_env(AMBIENT_ENV);
+    let root = tempdir("runner-global-config");
+    let home = root.join("home");
+    let xdg = root.join("xdg");
+    std::fs::create_dir_all(&home).expect("mkdir hostile home");
+    std::fs::create_dir_all(xdg.join("git")).expect("mkdir hostile xdg");
+    let hostile_helper = format!("!{}/hostile-helper.sh", home.display());
+    std::fs::write(
+        home.join(".gitconfig"),
+        format!(
+            "[credential \"https://github.com\"]\n\thelper = {hostile_helper}\n\
+             [canary]\n\tvalue = hostile-home\n"
+        ),
+    )
+    .expect("write hostile .gitconfig");
+    std::fs::write(
+        xdg.join("git").join("config"),
+        "[canary]\n\tvalue = xdg-hostile\n",
+    )
+    .expect("write hostile xdg gitconfig");
+
+    // Point this process (nextest isolates each test in
+    // its own process) at the hostile homes with no
+    // GIT_CONFIG_* overrides, mirroring the daemon box.
+    std::env::set_var("HOME", &home);
+    std::env::set_var("XDG_CONFIG_HOME", &xdg);
+    for name in [
+        "GIT_CONFIG_GLOBAL",
+        "GIT_CONFIG_SYSTEM",
+        "GIT_CONFIG_NOSYSTEM",
+        "GIT_CONFIG_COUNT",
+        "GIT_CONFIG_KEY_0",
+        "GIT_CONFIG_KEY_1",
+        "GIT_CONFIG_VALUE_0",
+        "GIT_CONFIG_VALUE_1",
+    ] {
+        std::env::remove_var(name);
+    }
+
+    // Positive control: raw git under the same hostile
+    // environment DOES read both global files.
+    let mut control = Command::new("git");
+    control.args(["config", "--get", HELPER_KEY]);
+    control.env("HOME", &home).env("XDG_CONFIG_HOME", &xdg);
+    scrub_git_config_env(&mut control);
+    let control = control.output().expect("spawn control git");
+    assert!(
+        control.status.success(),
+        "control git must read hostile global config: {}",
+        String::from_utf8_lossy(&control.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&control.stdout).trim(),
+        hostile_helper,
+        "control proves the URL-scoped helper is live ambient state"
+    );
+
+    let mut cfg = Config::test_defaults(&root);
+    cfg.repo_storage_root = root.join("repos");
+    cfg.git_timeout_seconds = 30;
+    let runner = GitRunner::new(&cfg);
+
+    // The incident key: invisible through the runner.
+    let scoped = runner
+        .run_args_raw_capped(
+            "test-ambient-global-scoped",
+            ["config", "--get", HELPER_KEY],
+            4096,
+        )
+        .await
+        .expect("runner config --get completes as a raw invocation");
+    assert_eq!(
+        scoped.status,
+        Some(1),
+        "hostile URL-scoped helper key must be absent (git config exits 1)"
+    );
+    assert!(
+        !String::from_utf8_lossy(&scoped.stdout).contains(&hostile_helper),
+        "hostile helper value leaked into daemon git output"
+    );
+
+    // Canary sweep: neither global file contributes any
+    // key through the runner (covers HOME and XDG paths).
+    let list = runner
+        .run_args_raw_capped("test-ambient-global-list", ["config", "--list"], 4096)
+        .await
+        .expect("runner config --list completes");
+    let list = String::from_utf8_lossy(&list.stdout);
+    restore_env(&saved_env);
+    assert!(
+        !list.contains("hostile-home"),
+        "~/.gitconfig canary visible to daemon git:\n{list}"
+    );
+    assert!(
+        !list.contains("xdg-hostile"),
+        "XDG global canary visible to daemon git:\n{list}"
+    );
+}
+
+/// The other half of the contract: an explicitly
+/// inherited `GIT_CONFIG_GLOBAL` is operator/harness
+/// intent and must be honoured (the completion-dedup
+/// tick harness injects its fixture gitconfig — ident +
+/// url.insteadOf rewrite — exactly this way). Only the
+/// implicit default read of `~/.gitconfig` is
+/// neutralised.
+#[tokio::test]
+#[serial_test::serial]
+async fn explicit_global_config_env_is_respected() {
+    let saved_env = snapshot_env(&["GIT_CONFIG_GLOBAL", "GIT_CONFIG_NOSYSTEM"]);
+    let root = tempdir("runner-global-explicit");
+    let fixture = root.join("fixture-gitconfig");
+    let fixture_helper = "!/bin/sh fixture-helper";
+    std::fs::write(
+        &fixture,
+        format!(
+            "[credential \"https://github.com\"]\n\thelper = {fixture_helper}\n             [canary]\n\tvalue = explicit-fixture\n"
+        ),
+    )
+    .expect("write fixture gitconfig");
+
+    std::env::set_var("GIT_CONFIG_GLOBAL", &fixture);
+    std::env::remove_var("GIT_CONFIG_NOSYSTEM");
+
+    let mut cfg = Config::test_defaults(&root);
+    cfg.repo_storage_root = root.join("repos");
+    cfg.git_timeout_seconds = 30;
+    let runner = GitRunner::new(&cfg);
+
+    let scoped = runner
+        .run_args_raw_capped(
+            "test-explicit-global-scoped",
+            ["config", "--get", HELPER_KEY],
+            4096,
+        )
+        .await
+        .expect("runner config --get completes");
+    assert_eq!(
+        scoped.status,
+        Some(0),
+        "explicit fixture global must be read"
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&scoped.stdout).trim(),
+        fixture_helper,
+        "explicit GIT_CONFIG_GLOBAL value must reach daemon git"
+    );
+
+    let list = runner
+        .run_args_raw_capped("test-explicit-global-list", ["config", "--list"], 4096)
+        .await
+        .expect("runner config --list completes");
+    restore_env(&saved_env);
+    assert!(
+        String::from_utf8_lossy(&list.stdout).contains("explicit-fixture"),
+        "explicit fixture canary must be visible to daemon git"
+    );
+}

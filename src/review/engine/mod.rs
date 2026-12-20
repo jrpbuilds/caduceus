@@ -231,6 +231,35 @@ fn clamped_lane_wall(ceiling: u64, wall: u64) -> u64 {
     }
 }
 
+/// Collapse identical per-lane degraded notes to their
+/// first occurrence, counting repeats inline: a note seen
+/// on `n > 1` lanes renders its head with a `(n lanes)`
+/// suffix ahead of the `; `-joined consequence tail, e.g.
+/// `token budget exhausted (2 lanes); findings emitted in
+/// a final pass`. First-seen order is preserved, so
+/// distinct reasons keep lane order.
+pub fn dedupe_lane_notes(notes: Vec<String>) -> Vec<String> {
+    let mut seen: Vec<(String, usize)> = Vec::new();
+    for note in notes {
+        if let Some((_, count)) = seen.iter_mut().find(|(held, _)| *held == note) {
+            *count += 1;
+        } else {
+            seen.push((note, 1));
+        }
+    }
+    seen.into_iter()
+        .map(|(note, count)| {
+            if count == 1 {
+                note
+            } else if let Some((head, tail)) = note.split_once("; ") {
+                format!("{head} ({count} lanes); {tail}")
+            } else {
+                format!("{note} ({count} lanes)")
+            }
+        })
+        .collect()
+}
+
 /// Run the engine over a prep bundle: LLM finder (single call
 /// or tool loop) + static lane, merged through dedupe, then
 /// the verifier stage at the deadline entry check — blinded
@@ -274,8 +303,35 @@ pub async fn run_engine<C: ChatClient>(
     let usd_rates = crate::infra::config::review_usd_rates(inputs.voice_cfg);
     let finder_rates = usd_rates.and_then(|rates| rates.get(inputs.model.as_str()));
     let verifier_rates = usd_rates.and_then(|rates| rates.get(inputs.verifier_model.as_str()));
+    // Slice B (#739): leg weights resolved once per run; the
+    // review ceiling and verifier carve convert to weighted
+    // units at the effective finder factor (identity at the
+    // reporting stage — factor 1_000_000, face weights). The
+    // USD lane cap converts too, so the effective-wall min
+    // never mixes face and weighted units. The lane wall
+    // (face-value from bucketed()) converts here at the same
+    // resolved factor — never the nominal stage factor.
+    let leg_weights = usd::resolve_leg_weights(
+        usd_rates,
+        inputs.model.as_str(),
+        inputs.verifier_model.as_str(),
+        r#loop::LEG_WEIGHT_STAGE,
+    );
+    let leg_factor_eff = r#loop::leg_weight_factor_milli(u64::from(leg_weights.finder_read_milli));
+    let review_token_ceiling_weighted =
+        r#loop::convert_leg_weighted(review_token_ceiling, leg_factor_eff);
+    let verifier_minimum_weighted =
+        r#loop::convert_leg_weighted(r#loop::VERIFIER_MINIMUM_TOKENS, leg_factor_eff);
+    let lane_wall_weighted =
+        r#loop::convert_leg_weighted(inputs.budgets.max_tokens, leg_factor_eff);
     let lane_usd_cap: Option<u64> = match (usd_ceiling_micro, finder_rates) {
-        (Some(ceiling), Some(rates)) => Some(usd::affordable_tokens(ceiling, rates, 0, 0).max(1)),
+        (Some(ceiling), Some(rates)) => Some(
+            r#loop::convert_leg_weighted(
+                usd::affordable_tokens(ceiling, rates, 0, 0),
+                leg_factor_eff,
+            )
+            .max(1),
+        ),
         _ => None,
     };
     // L4 S2 (CAD-118): shared finder pool, sized once per run
@@ -290,14 +346,18 @@ pub async fn run_engine<C: ChatClient>(
     // effective wall, never the raw bucket wall: with the
     // ceiling below the wall a raw-wall floor can exceed the
     // lane's own borrowable share of the cap (gen-2 review).
-    let effective_wall = clamped_lane_wall(review_token_ceiling, inputs.budgets.max_tokens);
+    let effective_wall = clamped_lane_wall(review_token_ceiling_weighted, lane_wall_weighted);
     let effective_wall = match lane_usd_cap {
         Some(cap) if effective_wall == 0 => cap,
         Some(cap) => effective_wall.min(cap),
         None => effective_wall,
     };
-    let pool_cap =
-        r#loop::pool_cap_tokens(review_token_ceiling, effective_wall, lanes::LANES.len());
+    let pool_cap = r#loop::pool_cap_tokens(
+        review_token_ceiling_weighted,
+        effective_wall,
+        lanes::LANES.len(),
+        verifier_minimum_weighted,
+    );
     let pool: Option<std::sync::Arc<r#loop::FinderPool>> = (pool_cap > 0).then(|| {
         std::sync::Arc::new(r#loop::FinderPool::new(
             pool_cap,
@@ -383,6 +443,7 @@ pub async fn run_engine<C: ChatClient>(
                         cancel: inputs.cancel.clone(),
                         instruction: inputs.instruction.clone(),
                         deadline: inputs.budgets.deadline,
+                        leg_weights,
                     };
                     // Lane-launch ceiling check (D6): the lane's
                     // token wall is capped at the review ceiling
@@ -392,7 +453,7 @@ pub async fn run_engine<C: ChatClient>(
                     // takes the review ceiling as its wall.
                     let mut lane_budgets = inputs.budgets;
                     lane_budgets.max_tokens =
-                        clamped_lane_wall(review_token_ceiling, lane_budgets.max_tokens);
+                        clamped_lane_wall(review_token_ceiling_weighted, lane_wall_weighted);
                     // USD lane-launch cap (CAD-119): parallel to
                     // the token cap above, converting the full
                     // ceiling at the finder model's standard
@@ -615,7 +676,8 @@ pub async fn run_engine<C: ChatClient>(
         merged.tool_calls = merged.tool_calls.saturating_add(failure.tool_calls);
     }
     // O-6 aggregate: lane-ordered failure/skip clauses with
-    // each failure's wire `<class>`, the Ok-notes tail, and
+    // each failure's wire `<class>`, the deduped Ok-notes
+    // tail (identical per-lane notes collapse with counts), and
     // the `findings from N of M lanes` trailer; composed
     // before the single scrub downstream (scrub site
     // unchanged). No failed/skipped lanes \u21d2 the legacy
@@ -633,17 +695,20 @@ pub async fn run_engine<C: ChatClient>(
             clauses.push(format!("lane {} skipped ({})", lane.id, skip.as_str()));
         }
     }
+    let ok_notes = dedupe_lane_notes(ok_notes);
     merged.degraded = if clauses.is_empty() {
         (!ok_notes.is_empty()).then(|| ok_notes.join("; "))
     } else {
         let mut text = format!(
-            "{}; findings from {} of {} lanes.",
+            "{}; findings from {} of {} lanes",
             clauses.join("; "),
             ok_count,
             lanes::LANES.len()
         );
-        if !ok_notes.is_empty() {
-            text.push_str("; ");
+        if ok_notes.is_empty() {
+            text.push('.');
+        } else {
+            text.push_str(": ");
             text.push_str(&ok_notes.join("; "));
         }
         Some(text)
@@ -667,7 +732,13 @@ pub async fn run_engine<C: ChatClient>(
         .usage_responses
         .iter()
         .filter_map(|u| u.as_ref())
-        .map(r#loop::countable_tokens)
+        .map(|u| {
+            r#loop::weighted_countable_tokens(
+                u,
+                leg_weights.finder_read_milli,
+                leg_weights.finder_write_milli,
+            )
+        })
         .fold(0u64, u64::saturating_add);
     // Pooled pre-gate cap (J1/CAD-118 shape): the finder-only
     // sum is POOLED across lanes, so it is compared against
@@ -678,13 +749,13 @@ pub async fn run_engine<C: ChatClient>(
     // ceiling remains the hard outer bound at the verifier
     // and synth caps. A zero ceiling defers to the pooled
     // wall; both zero disables the gate-off (uncapped).
-    let pooled_finder_cap = match (review_token_ceiling, inputs.budgets.max_tokens) {
+    let pooled_finder_cap = match (review_token_ceiling_weighted, lane_wall_weighted) {
         (0, 0) => None,
         (0, wall) => Some(wall.saturating_mul(lanes::LANES.len() as u64)),
-        (ceiling, 0) => Some(ceiling.saturating_sub(r#loop::VERIFIER_MINIMUM_TOKENS)),
+        (ceiling, 0) => Some(ceiling.saturating_sub(verifier_minimum_weighted)),
         (ceiling, wall) => Some(
             ceiling
-                .saturating_sub(r#loop::VERIFIER_MINIMUM_TOKENS)
+                .saturating_sub(verifier_minimum_weighted)
                 .min(wall.saturating_mul(lanes::LANES.len() as u64)),
         ),
     };
@@ -697,7 +768,10 @@ pub async fn run_engine<C: ChatClient>(
     // USD pre-gate (CAD-119): the same finder responses judged
     // at standard rates against the USD ceiling; either
     // ceiling keeps the gate off.
-    let mut finder_usd = usd::UsdAccumulator::default();
+    let mut finder_usd = usd::UsdAccumulator::with_leg_weights(
+        leg_weights.finder_read_milli,
+        leg_weights.finder_write_milli,
+    );
     finder_usd.accumulate(&outcome.usage_responses, finder_rates);
     let usd_ceiling_pre_gate = usd_ceiling_micro
         .is_some_and(|ceiling| finder_usd.micro_usd >= ceiling && finder_usd.micro_usd > 0);
@@ -760,13 +834,14 @@ pub async fn run_engine<C: ChatClient>(
                 // this wiring) and the review ceiling; a zero
                 // wall on either side defers to the other, and
                 // both zero stays uncapped (the pre-D6 meaning).
-                token_cap: match (inputs.budgets.max_tokens, review_token_ceiling) {
+                token_cap: match (lane_wall_weighted, review_token_ceiling_weighted) {
                     (0, 0) => 0,
                     (0, review) => review,
                     (tier, 0) => tier.saturating_add(finder_only_tokens),
                     (tier, review) => tier.saturating_add(finder_only_tokens).min(review),
                 },
                 stage_before: finder_only_tokens,
+                leg_weights,
             },
         )
         .await?
@@ -859,15 +934,34 @@ pub async fn run_engine<C: ChatClient>(
     let pre_synth_tokens: u64 = outcome
         .usage_responses
         .iter()
-        .chain(verified_all.iter().flat_map(|v| v.usage.iter()))
         .filter_map(|u| u.as_ref())
-        .map(r#loop::countable_tokens)
-        .fold(0u64, u64::saturating_add);
+        .map(|u| {
+            r#loop::weighted_countable_tokens(
+                u,
+                leg_weights.finder_read_milli,
+                leg_weights.finder_write_milli,
+            )
+        })
+        .fold(0u64, u64::saturating_add)
+        .saturating_add(
+            verified_all
+                .iter()
+                .flat_map(|v| v.usage.iter())
+                .filter_map(|u| u.as_ref())
+                .map(|u| {
+                    r#loop::weighted_countable_tokens(
+                        u,
+                        leg_weights.verifier_read_milli,
+                        leg_weights.verifier_write_milli,
+                    )
+                })
+                .fold(0u64, u64::saturating_add),
+        );
     // Pooled pre-synth cap: finder (≤ wall × N) plus verifier
     // (≤ wall) legitimately reach wall × (N+1) pooled; the
     // review ceiling bounds the total when tighter. A zero
     // wall defers to the ceiling; both zero never fires.
-    let pooled_total_cap = match (inputs.budgets.max_tokens, review_token_ceiling) {
+    let pooled_total_cap = match (lane_wall_weighted, review_token_ceiling_weighted) {
         (0, 0) => 0,
         (0, ceiling) => ceiling,
         (wall, 0) => wall.saturating_mul(lanes::LANES.len() as u64 + 1),
@@ -880,7 +974,10 @@ pub async fn run_engine<C: ChatClient>(
     // USD pre-synth launch check (CAD-119): finder + verifier
     // judged spend (each stage at its own model's standard
     // rates) against the pooled USD ceiling.
-    let mut verifier_usd = usd::UsdAccumulator::default();
+    let mut verifier_usd = usd::UsdAccumulator::with_leg_weights(
+        leg_weights.verifier_read_milli,
+        leg_weights.verifier_write_milli,
+    );
     for verified in &verified_all {
         verifier_usd.accumulate(&verified.usage, verifier_rates);
     }
@@ -981,7 +1078,10 @@ pub async fn run_engine<C: ChatClient>(
     // responses judge $0 but must never silently defeat a set
     // ceiling — counted across stages and surfaced below.
     // Operator-declared $0 rates judge Computed and never count.
-    let mut synth_usd = usd::UsdAccumulator::default();
+    let mut synth_usd = usd::UsdAccumulator::with_leg_weights(
+        leg_weights.finder_read_milli,
+        leg_weights.finder_write_milli,
+    );
     if synth_stage.attempts > 0 && !synth_no_response {
         synth_usd.add(synth_stage.usage.as_ref(), finder_rates);
     }
@@ -1047,6 +1147,58 @@ pub async fn run_engine<C: ChatClient>(
     if synth_stage.attempts > 0 && !synth_no_response {
         fold_billed(std::slice::from_ref(&synth_stage.usage), finder_rates);
     }
+    // Slice B presentation figures (§1g): exact face counted
+    // total, summed cache-read legs, and the leg-weighted
+    // total actually charged — folded over the same stage
+    // responses. Counted stays exact regardless of stage.
+    let mut counted_face_tokens: u64 = 0;
+    let mut weighted_charged_tokens: u64 = 0;
+    let mut cached_read_tokens: u64 = 0;
+    let mut cached_read_incomplete_n: u32 = 0;
+    let mut fold_presentation =
+        |responses: &[Option<TokenUsage>], read_milli: u32, write_milli: u32| {
+            for response in responses.iter().flatten() {
+                counted_face_tokens =
+                    counted_face_tokens.saturating_add(r#loop::countable_tokens(response));
+                weighted_charged_tokens = weighted_charged_tokens.saturating_add(
+                    r#loop::weighted_countable_tokens(response, read_milli, write_milli),
+                );
+                cached_read_tokens =
+                    cached_read_tokens.saturating_add(response.cache_read.unwrap_or(0));
+                if response.cache_read.is_none() {
+                    cached_read_incomplete_n = cached_read_incomplete_n.saturating_add(1);
+                }
+            }
+        };
+    fold_presentation(
+        &outcome.usage_responses,
+        leg_weights.finder_read_milli,
+        leg_weights.finder_write_milli,
+    );
+    for verified in &verified_all {
+        fold_presentation(
+            &verified.usage,
+            leg_weights.verifier_read_milli,
+            leg_weights.verifier_write_milli,
+        );
+    }
+    if synth_stage.attempts > 0 && !synth_no_response {
+        fold_presentation(
+            std::slice::from_ref(&synth_stage.usage),
+            leg_weights.finder_read_milli,
+            leg_weights.finder_write_milli,
+        );
+    }
+    let counted_face_arg = if counts.calls_total > 0 {
+        Some(counted_face_tokens)
+    } else {
+        None
+    };
+    let weighted_charged_arg = if counts.calls_total > 0 {
+        Some(weighted_charged_tokens)
+    } else {
+        None
+    };
     let meta = synth::build_meta(
         finder_model,
         verifier_model,
@@ -1080,6 +1232,10 @@ pub async fn run_engine<C: ChatClient>(
             .saturating_add(synth_usd.estimated_micro),
         billed_equiv_tokens,
         billed_equiv_incomplete_n,
+        counted_face_arg,
+        weighted_charged_arg,
+        cached_read_tokens,
+        cached_read_incomplete_n,
     );
 
     // Drop histogram: finder drops merged with gate drops
@@ -1160,6 +1316,17 @@ pub async fn run_engine<C: ChatClient>(
         meta,
     };
 
+    // T5c remainder (#737): the synth usage list mirrors the
+    // retained completed-call row (a `None` placeholder when
+    // no launched send produced a usable usage row — all
+    // failed before a response, or the response carried no
+    // usage); empty when synth never launched. The meta
+    // pooling above is unchanged.
+    let synth_usage_responses = if synth_stage.attempts == 0 {
+        Vec::new()
+    } else {
+        vec![synth_stage.usage.clone()]
+    };
     let capture = capture::assemble_capture(capture::CaptureAssembly {
         run_id: ulid::Ulid::generate().to_string(),
         meta_stamp: &result.meta,
@@ -1193,8 +1360,19 @@ pub async fn run_engine<C: ChatClient>(
             priority_set_size: coverage.priority_set as u32,
             sampled: coverage.sampled,
         },
-        leg_weight_stage: capture::LEG_WEIGHT_STAGE_REPORTING.to_string(),
+        leg_weight_stage: r#loop::LEG_WEIGHT_STAGE.stamp().to_string(),
         leg_weight_stamp: capture::leg_weight_stamp(finder_rates, verifier_rates),
+        synth_usage_responses,
+        // T5 echoes (#737): resolved preset + prep target trio,
+        // recorded verbatim (visibility only). The T5b diff-size
+        // echoes ride the v12 prep facts above (same prep values
+        // under their shorter names — deduped on rebase to v13).
+        budget_preset: crate::infra::config::review_budget_preset(inputs.voice_cfg)
+            .as_str()
+            .to_string(),
+        pull_request: prep.target.pull_request,
+        head_sha: prep.target.head_sha.clone(),
+        merge_base_sha: prep.target.merge_base.clone(),
     });
 
     validate_review_result_v3(&result).map_err(|e| {

@@ -35,6 +35,7 @@ fn meta() -> RunMetaV3 {
             upstream_micro_usd: None,
             is_byok: None,
             legs_complete: false,
+            ..Default::default()
         }),
         tool_calls: 3,
         started_at: None,
@@ -55,6 +56,11 @@ fn meta() -> RunMetaV3 {
         usd_estimated_micro: 0,
         billed_equiv_tokens: None,
         billed_equiv_incomplete_n: 0,
+        counted_face_tokens: None,
+        weighted_charged_tokens: None,
+        cached_read_tokens: 0,
+        cached_read_incomplete_n: 0,
+        leg_weight_stage: String::new(),
     }
 }
 
@@ -514,6 +520,7 @@ fn t15_footer_token_forms_follow_wa1_display_rule() {
         upstream_micro_usd: None,
         is_byok: None,
         legs_complete: false,
+        ..Default::default()
     });
     m.usage_calls_total = 10;
     m.usage_prompt_n = 10;
@@ -739,6 +746,7 @@ fn grouped_figures_render_in_footer() {
             upstream_micro_usd: None,
             is_byok: None,
             legs_complete: false,
+            ..Default::default()
         });
         m.tool_calls = 1234;
         let a = render_sticky_comment_v3(&input(&rev, Some(&m)));
@@ -771,6 +779,7 @@ fn token_summary_groups_partial_and_split_forms() {
         upstream_micro_usd: None,
         is_byok: None,
         legs_complete: false,
+        ..Default::default()
     });
     let a = render_sticky_comment_v3(&input(&rev, Some(&m)));
     assert!(
@@ -791,6 +800,7 @@ fn token_summary_groups_partial_and_split_forms() {
         upstream_micro_usd: None,
         is_byok: None,
         legs_complete: false,
+        ..Default::default()
     });
     let a = render_sticky_comment_v3(&input(&rev, Some(&m)));
     assert!(

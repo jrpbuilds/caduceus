@@ -858,13 +858,27 @@ fn extract_usage(value: &serde_json::Value) -> Option<TokenUsage> {
         upstream_micro_usd,
         is_byok,
         legs_complete: false,
+        tool_calls: 0,
+        legs_incomplete_reasons: Vec::new(),
+        prompt_prime_bytes: None,
+        prompt_history_bytes: None,
+        prompt_schema_bytes: None,
+        diet_rewrote_before_send: false,
     };
-    // Conditional completeness (#738): see the `legs_complete`
-    // field doc and `TokenUsage::reported_legs_sum`.
+    // Conditional completeness (#738/#753): see the
+    // `legs_complete` field doc and `TokenUsage::reported_legs_sum`.
     usage.legs_complete = usage
         .total_tokens
         .is_some_and(|total| usage.reported_legs_sum() == total)
         || (usage.all_legs_reported() && output_reconciled && usage.total_tokens.is_none());
+    // T5d (#737): stamp the absent-leg codes at this seam — the
+    // only place the provider-reported shapes are in hand.
+    // Unconditional: under conditional completeness a
+    // reconciled row names its absent legs here while
+    // `legs_complete` reads true, so non-empty reasons do not
+    // imply incompleteness (the coarse flag-mirror cause is
+    // `legs_incomplete_reason`). Visibility only.
+    usage.legs_incomplete_reasons = usage.derive_legs_incomplete_reasons();
     Some(usage)
 }
 
@@ -888,10 +902,20 @@ fn parse_wire_response(bytes: &[u8], secret: Option<&str>) -> Result<ChatRespons
             None => tool_calls.push(call),
         }
     }
+    // T5a (#737): the per-response tool-call count rides the
+    // usage row (distinct ids after accumulation above).
+    let usage = wire
+        .usage
+        .as_ref()
+        .and_then(extract_usage)
+        .map(|mut usage| {
+            usage.tool_calls = u32::try_from(tool_calls.len()).unwrap_or(u32::MAX);
+            usage
+        });
     Ok(ChatResponse {
         content: choice.message.content,
         tool_calls,
-        usage: wire.usage.as_ref().and_then(extract_usage),
+        usage,
         model: wire.model,
         finish_reason: choice.finish_reason,
         raw_message: if choice.message.extra.is_empty() {

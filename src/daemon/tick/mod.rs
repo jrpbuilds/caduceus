@@ -67,7 +67,7 @@ use tracing::info;
 use ulid::Ulid;
 
 use crate::daemon::orchestration::{
-    classify_error, ActiveRunGuard, ReviewRunGuard, Services, SystemClock,
+    classify_error, ActiveRunGuard, FailureClass, ReviewRunGuard, Services, SystemClock,
 };
 use crate::daemon::tick::pr_surface::PrListCache;
 use crate::github::poll::discover_watched_repos;
@@ -242,6 +242,44 @@ pub fn run_blocking(cfg: Config, long_lived: bool) -> CaduceusResult<TickOutcome
     outcome
 }
 
+/// Consecutive non-terminal tick errors the long-lived
+/// loop tolerates before exiting non-zero, so persistent
+/// failures surface as a process exit instead of looping
+/// forever. Sized generously — 30 paced ticks — so a long
+/// transient outage (e.g. a GitHub secondary rate limit
+/// cooling down) does not trip it; deterministic local
+/// failures bypass the bound via `tick_error_exits`. The
+/// budget is a tick count, not elapsed time: at very
+/// small poll intervals the tolerated window shrinks
+/// proportionally. Any non-error tick outcome resets the
+/// count.
+pub const MAX_CONSECUTIVE_TICK_ERRORS: u32 = 30;
+
+/// Whether a tick error escaping `tick_inner` exits the
+/// long-lived process immediately instead of
+/// warn-and-continue: Terminal class (refuse-to-operate)
+/// and deterministic local failures (`StateCorrupt`,
+/// `StoreVersionUnsupported`, `Config`,
+/// `ConfigMissingSection`) — retry cannot
+/// fix these, so surface them. Everything else
+/// (transient Infrastructure — GitHub secondary rate
+/// limits surface here as `GitHubApi` 403 — Worker,
+/// RateLimit, Cancellation, deterministic remote errors)
+/// keeps the loop alive up to
+/// `MAX_CONSECUTIVE_TICK_ERRORS` in a row; `tick_inner`
+/// already persisted the failure and the cadence gate
+/// paces retries.
+pub fn tick_error_exits(err: &CaduceusError) -> bool {
+    matches!(classify_error(err), FailureClass::Terminal)
+        || matches!(
+            err,
+            CaduceusError::StateCorrupt { .. }
+                | CaduceusError::StoreVersionUnsupported { .. }
+                | CaduceusError::Config(_)
+                | CaduceusError::ConfigMissingSection { .. }
+        )
+}
+
 /// Like [`run`] but accepts a pre-loaded [`Config`] and a
 /// [`CancellationToken`]. Tests use this signature so they
 /// can drive a tick with a custom config and cancel the
@@ -283,6 +321,7 @@ pub async fn run_with_config(
     // One-shot callers/tests use `tick`, which drains fully.
     let mut set: JoinSet<(CaduceusResult<TickOutcome>, Option<u16>)> = JoinSet::new();
     let mut first = true;
+    let mut consecutive_tick_errors: u32 = 0;
     let result: CaduceusResult<TickOutcome> = loop {
         let outcome = tick_inner(
             cfg.clone(),
@@ -298,8 +337,38 @@ pub async fn run_with_config(
         match outcome {
             Ok(TickOutcome::Cancelled) => break Ok(TickOutcome::Cancelled),
             Ok(_) if cancellation.is_cancelled() => break Ok(TickOutcome::Cancelled),
-            Ok(_) => {}
-            Err(err) => break Err(err),
+            Ok(_) => {
+                consecutive_tick_errors = 0;
+            }
+            Err(err) => {
+                if cancellation.is_cancelled() {
+                    break Ok(TickOutcome::Cancelled);
+                }
+                // Terminal and deterministic local tick
+                // errors exit immediately so the
+                // operator/supervisor sees them. Transient
+                // classes warn and iterate — tick_inner
+                // already persisted the failure
+                // (finish_tick_failure), the cadence gate
+                // paces retries, and conditions like GitHub
+                // secondary rate limits clear on their own —
+                // but only up to MAX_CONSECUTIVE_TICK_ERRORS
+                // in a row, so a persistent remote failure
+                // surfaces as a process exit instead of
+                // looping forever.
+                if tick_error_exits(&err) {
+                    break Err(err);
+                }
+                consecutive_tick_errors += 1;
+                if consecutive_tick_errors >= MAX_CONSECUTIVE_TICK_ERRORS {
+                    break Err(err);
+                }
+                tracing::warn!(
+                    error = %err,
+                    consecutive = consecutive_tick_errors,
+                    "tick failed; continuing long-lived loop"
+                );
+            }
         }
         // Pace from iteration completion, not start: the cadence
         // gate keys off `last_tick_finished`, so a start-relative
@@ -1817,6 +1886,14 @@ pub async fn tick_inner(
     )?;
     Ok(outcome)
 }
+
+/// Recovery hint persisted for the terminal/unknown
+/// NeedsAttention fallbacks (issue router, review router,
+/// and the zero-Ok partial finish): single source so the
+/// three operator surfaces cannot diverge, and distinct
+/// from the error text by design — status renders both.
+pub const TERMINAL_UNKNOWN_RECOVERY_HINT: &str =
+    "fix the cause (see the run log/capture), then requeue the entry";
 
 // Submodule declarations and re-exports. These preserve the historical
 // `crate::daemon::tick` public surface.
