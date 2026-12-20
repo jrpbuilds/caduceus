@@ -31,6 +31,10 @@ use std::process::Command;
 #[path = "../fixtures/mod.rs"]
 mod fixtures;
 
+#[allow(dead_code)]
+#[path = "../replay/stats.rs"]
+mod stats;
+
 use fixtures::{canonical_bytes, canonical_cases_bytes, sha256_hex, CanonError};
 
 fn hash8(bytes: &[u8]) -> String {
@@ -1141,27 +1145,6 @@ fn gt1_b2_stage_b_unpaired_labels_route_uncertain() {
 /// N=25 bar M=20pt — stated plainly in every readout. N=0 has
 /// no corpus to protect: the margin is unbounded, so the
 /// standard path can never adopt on no data.
-fn margin_m(n_gold: usize) -> f64 {
-    if n_gold == 0 {
-        return f64::INFINITY;
-    }
-    (10.0 * (100.0 / n_gold as f64).sqrt()).max(2.0)
-}
-
-/// SplitMix64: tiny deterministic PRNG so bootstrap readouts
-/// are reproducible from their seed (no rand dependency).
-struct SplitMix64(u64);
-
-impl SplitMix64 {
-    fn next_u64(&mut self) -> u64 {
-        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
-        let mut z = self.0;
-        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-        z ^ (z >> 31)
-    }
-}
-
 /// One PR cluster of paired per-unit outcomes
 /// `(baseline_hit, candidate_hit)`. The cluster (PR) is the
 /// resampling unit: cases from one PR are not independent.
@@ -1189,7 +1172,7 @@ fn paired_cluster_bootstrap(
         .iter()
         .filter(|(_, units)| !units.is_empty())
         .collect();
-    let mut rng = SplitMix64(seed);
+    let mut rng = stats::SplitMix64(seed);
     let mut diffs: Vec<f64> = Vec::with_capacity(iterations);
     for _ in 0..iterations {
         let (mut base_hits, mut cand_hits, mut tot) = (0i64, 0i64, 0i64);
@@ -1204,9 +1187,7 @@ fn paired_cluster_bootstrap(
         diffs.push(100.0 * (cand_hits - base_hits) as f64 / tot as f64);
     }
     diffs.sort_by(|a, b| a.partial_cmp(b).expect("finite diffs"));
-    let lo_idx = (0.025 * (iterations - 1) as f64).floor() as usize;
-    let hi_idx = (0.975 * (iterations - 1) as f64).ceil() as usize;
-    (diffs[lo_idx], diffs[hi_idx])
+    stats::percentile_bounds(&diffs)
 }
 
 /// Wilson score interval at 95% (z = 1.959964). Appendix
@@ -1265,7 +1246,7 @@ fn adoption_decision(inputs: &AdoptionInputs) -> AdoptionDecision {
     if inputs.n_gold == 0 {
         return AdoptionDecision::NoDecision;
     }
-    let m = margin_m(inputs.n_gold);
+    let m = stats::margin_m(inputs.n_gold);
     if inputs.saving_proven && inputs.recall_ci.0 > -m && inputs.precision_ci.0 > -m {
         return AdoptionDecision::Adopt;
     }
@@ -1276,7 +1257,7 @@ fn adoption_decision(inputs: &AdoptionInputs) -> AdoptionDecision {
 }
 
 fn render_adoption_readout(inputs: &AdoptionInputs) -> String {
-    let m = margin_m(inputs.n_gold);
+    let m = stats::margin_m(inputs.n_gold);
     let verdict = match adoption_decision(inputs) {
         AdoptionDecision::Adopt => "ADOPT",
         AdoptionDecision::Reject => "REJECT",
@@ -1329,14 +1310,19 @@ fn record_tuning_use(case: &mut Value) -> Result<(), ProvError> {
 
 #[test]
 fn gt1_b4_margin_m_known_values() {
-    assert_eq!(margin_m(25), 20.0);
-    assert_eq!(margin_m(100), 10.0);
-    assert_eq!(margin_m(400), 5.0);
-    assert!((margin_m(2500) - 2.0).abs() < 1e-9, "floor reached at 2500");
-    assert_eq!(margin_m(3000), 2.0);
-    assert_eq!(margin_m(10000), 2.0);
-    assert!(margin_m(0).is_infinite());
-    assert!(margin_m(25) > margin_m(50) && margin_m(50) > margin_m(100));
+    assert_eq!(stats::margin_m(25), 20.0);
+    assert_eq!(stats::margin_m(100), 10.0);
+    assert_eq!(stats::margin_m(400), 5.0);
+    assert!(
+        (stats::margin_m(2500) - 2.0).abs() < 1e-9,
+        "floor reached at 2500"
+    );
+    assert_eq!(stats::margin_m(3000), 2.0);
+    assert_eq!(stats::margin_m(10000), 2.0);
+    assert!(stats::margin_m(0).is_infinite());
+    assert!(
+        stats::margin_m(25) > stats::margin_m(50) && stats::margin_m(50) > stats::margin_m(100)
+    );
 }
 
 #[test]
