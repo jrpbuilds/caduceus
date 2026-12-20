@@ -1,24 +1,25 @@
 name: codeql
 
-# Scheduled-only CodeQL (advanced setup), per the ci-opt decision:
-# the previous default-setup scanning fired on every PR push
-# (~6m per push, ~25% of all CI run-minutes in the 2026-12-20 audit)
-# for a check the branch ruleset does not require.
+# CodeQL on main pushes only (advanced setup), per Jake's ci-opt
+# decision: the previous default-setup scanning fired on every PR
+# push (~6m per push, ~25% of all CI run-minutes in the 2026-12-20
+# audit) for a check the branch ruleset does not require. Scanning
+# what actually landed on main — once per merge, alongside the
+# post-merge push gate — covers the same surface at a fraction of
+# the churn. workflow_dispatch is the manual escape hatch.
 #
 # APPLY ORDER MATTERS: GitHub does not allow default setup and
 # advanced setup to coexist. Before this file can run cleanly,
 # disable default setup in Settings -> Code security and analysis
 # (see the ci-optimisation build notes for exact steps). If default
 # setup is ever re-enabled, this workflow must be removed first.
-# Conversely, if scheduled scanning is ever unwanted entirely,
-# delete this file and leave default setup disabled.
+# Conversely, if scanning is ever unwanted entirely, delete this
+# file and leave default setup disabled.
 #
 # Not a required check; nothing gates on these results.
 on:
-  schedule:
-    # Mondays 05:17 UTC — weekly, off-peak, clear of ci.yml's Sunday
-    # 06:00 cache-warmer cluster.
-    - cron: '17 5 * * 1'
+  push:
+    branches: [main]
   workflow_dispatch:
 
 permissions:
