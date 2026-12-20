@@ -733,15 +733,6 @@ enum InvocationCredential<'a> {
     Denied,
 }
 
-/// Write `token` (plus a newline) to a fresh 0600 temp file and
-/// return its path. The credential helper reads the token from
-/// this file; the caller deletes it once the git child exits.
-/// A file rather than an inherited pipe fd: the helper runs
-/// under `/bin/sh`, and dash closes inherited fds >= 10 at
-/// startup, so fd-numbered delivery breaks on Debian/Ubuntu
-/// whenever the parent-side pipe lands at fd >= 10 (the norm
-/// in long-lived processes). A file is also replayable across
-/// repeated credential fills, unlike a one-shot pipe.
 /// Create the per-invocation daemon-private credential
 /// directory under *root* (`<state_dir>/cred-tmp/<ulid>/`,
 /// mode 0700 at both levels, #786) and return its path.
@@ -774,6 +765,16 @@ fn create_cred_tmp_dir(root: &Path) -> Option<PathBuf> {
     None
 }
 
+/// Write `token` (plus a newline) to a fresh 0600 file in
+/// the per-invocation cred dir and return its path. The
+/// credential helper reads the token from this file; the
+/// caller deletes it once the git child exits. A file
+/// rather than an inherited pipe fd: the helper runs
+/// under `/bin/sh`, and dash closes inherited fds >= 10 at
+/// startup, so fd-numbered delivery breaks on Debian/Ubuntu
+/// whenever the parent-side pipe lands at fd >= 10 (the norm
+/// in long-lived processes). A file is also replayable across
+/// repeated credential fills, unlike a one-shot pipe.
 #[cfg(unix)]
 fn write_token_file(token: &str, dir: &Path) -> Option<PathBuf> {
     use std::io::Write;
@@ -846,11 +847,7 @@ impl Drop for CredentialFiles {
 /// installs no broker and git fails loudly under prompt
 /// suppression).
 #[cfg(unix)]
-fn write_credential_helper(
-    token_path: &Path,
-    username: &str,
-    dir: &Path,
-) -> Option<PathBuf> {
+fn write_credential_helper(token_path: &Path, username: &str, dir: &Path) -> Option<PathBuf> {
     use std::io::Write;
     use std::sync::atomic::AtomicU64;
     if username.is_empty()
@@ -946,10 +943,7 @@ fn build_command(
                     match write_credential_helper(&token_path, credential_username, &dir) {
                         Some(helper_path) => {
                             command.arg("-c");
-                            command.arg(format!(
-                                "credential.helper={}",
-                                helper_path.display()
-                            ));
+                            command.arg(format!("credential.helper={}", helper_path.display()));
                             credential_files.files.push(token_path);
                             credential_files.files.push(helper_path);
                             credential_files.dir = Some(dir);
