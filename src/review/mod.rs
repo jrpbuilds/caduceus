@@ -25,12 +25,17 @@
 //! Out of scope here (later issues): migrations, executor
 //! targets, CLI.
 
+pub mod check_lifecycle;
 pub mod engine;
 pub mod finalize;
 pub mod gate;
 pub mod packs;
 pub mod sticky_comment;
 
+pub use check_lifecycle::{
+    check_title_for, orphan_disposition, transition, CheckEffect, CheckEvent, CheckFields,
+    CheckOutcome, ConclusionMap, ExternalReason,
+};
 pub use finalize::{
     backoff_delay, claim_for_publication, finalize_review, DueFinalization, FinalizeOutcome,
     EVENT_PUBLISHED, EVENT_PUBLISH_FAILED_RETRYABLE, EVENT_PUBLISH_STARTED,
@@ -219,6 +224,52 @@ pub enum PublicationState {
     FailedRetryable,
 }
 
+/// Local Check Runs lifecycle stage (Phase 4 PR-A1a; R26). The
+/// default (`NeverStarted`) is the pre-field decode: queued-
+/// equivalent, distinguished from `Queued` (intent recorded) only
+/// where the transition table needs it. `Abandoned` is the
+/// terminal-for-lane state (403/422/budget/second-404): the lane
+/// abandons this run while sticky publication stays unaffected.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[serde(deny_unknown_fields)]
+pub enum CheckState {
+    #[default]
+    NeverStarted,
+    Queued,
+    Running,
+    Completed,
+    Superseded,
+    Abandoned,
+}
+
+/// GitHub Check Runs conclusion vocabulary (PR-A1a subset).
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[serde(deny_unknown_fields)]
+pub enum CheckConclusion {
+    Success,
+    Failure,
+    Neutral,
+    Cancelled,
+    TimedOut,
+}
+
+/// Check-lane error taxonomy (PR-A1a FSM input). `Retryable`
+/// (429/5xx) and `Transport` share a disposition but keep distinct
+/// log/test identity.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[serde(deny_unknown_fields)]
+pub enum CheckLaneErrorClass {
+    Retryable,
+    Unauthorized,
+    Forbidden,
+    Validation,
+    NotFound,
+    Transport,
+}
+
 /// Per-`(repo, pr)` durable current-state pointer.
 ///
 /// This is a *current pointer*, not history: per-run history is the
@@ -261,6 +312,35 @@ pub struct ReviewState {
     pub publication_attempt_count: u32,
     pub next_publish_at: Option<DateTime<Utc>>,
     pub last_publish_error: Option<String>,
+    // --- Check Runs lane (PR-A1a, additive) ---
+    // All nine fields are serde-default + skip-at-default: pre-A1a
+    // rows decode to `NeverStarted` (queued-equivalent) and
+    // untouched rows serialise byte-identical to the pre-A1a shape.
+    // The JSON envelope version stays 1 (v9/v11 precedent).
+    #[serde(default, skip_serializing_if = "check_state_is_never_started")]
+    pub check_state: CheckState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub check_head_sha: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub check_run_id: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub check_review_generation: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub check_conclusion: Option<CheckConclusion>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub check_last_error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub check_last_error_class: Option<CheckLaneErrorClass>,
+    #[serde(default, skip_serializing_if = "u32_is_zero")]
+    pub check_attempt_count: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub check_next_attempt_at: Option<DateTime<Utc>>,
+}
+
+/// `skip_serializing_if` predicate for `ReviewState.check_state`:
+/// the default keeps the pre-A1a wire shape.
+fn check_state_is_never_started(state: &CheckState) -> bool {
+    *state == CheckState::NeverStarted
 }
 
 impl ReviewState {
@@ -282,6 +362,15 @@ impl ReviewState {
             publication_attempt_count: 0,
             next_publish_at: None,
             last_publish_error: None,
+            check_state: CheckState::NeverStarted,
+            check_head_sha: None,
+            check_run_id: None,
+            check_review_generation: None,
+            check_conclusion: None,
+            check_last_error: None,
+            check_last_error_class: None,
+            check_attempt_count: 0,
+            check_next_attempt_at: None,
         }
     }
 }
@@ -2128,5 +2217,56 @@ pub fn validate_review_state(state: &ReviewState) -> CaduceusResult<()> {
         &state.last_publish_error,
         MAX_PUBLISH_ERROR_BYTES,
     )?;
+    optional_string(
+        "review state",
+        "check_head_sha",
+        &state.check_head_sha,
+        MAX_SHA_BYTES,
+    )?;
+    optional_string(
+        "review state",
+        "check_last_error",
+        &state.check_last_error,
+        MAX_PUBLISH_ERROR_BYTES,
+    )?;
+    if state.check_run_id == Some(0) {
+        return Err(CaduceusError::Config(
+            "review state: check_run_id must be positive when present".to_string(),
+        ));
+    }
+    // Cross-field check-lane guards (PR-A1a): a running check must
+    // carry its run id; a completed check must carry its
+    // conclusion; a head binding is required wherever a run could
+    // be listed/adopted; a conclusion only persists on terminal
+    // rows (Superseded keeps it for readback).
+    if state.check_state == CheckState::Running && state.check_run_id.is_none() {
+        return Err(CaduceusError::Config(
+            "review state: check_state running requires check_run_id".to_string(),
+        ));
+    }
+    if state.check_state == CheckState::Completed && state.check_conclusion.is_none() {
+        return Err(CaduceusError::Config(
+            "review state: check_state completed requires check_conclusion".to_string(),
+        ));
+    }
+    let head_required = matches!(state.check_state, CheckState::Queued | CheckState::Running)
+        || state.check_run_id.is_some();
+    if head_required && state.check_head_sha.is_none() {
+        return Err(CaduceusError::Config(
+            "review state: check_head_sha required for queued/running checks and bound runs"
+                .to_string(),
+        ));
+    }
+    if state.check_conclusion.is_some()
+        && !matches!(
+            state.check_state,
+            CheckState::Completed | CheckState::Superseded
+        )
+    {
+        return Err(CaduceusError::Config(
+            "review state: check_conclusion requires completed or superseded check_state"
+                .to_string(),
+        ));
+    }
     Ok(())
 }

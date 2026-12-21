@@ -158,6 +158,15 @@ fn seed_completed_run(
             publication_attempt_count: 1,
             next_publish_at: None,
             last_publish_error: None,
+            check_state: Default::default(),
+            check_head_sha: None,
+            check_run_id: None,
+            check_review_generation: None,
+            check_conclusion: None,
+            check_last_error: None,
+            check_last_error_class: None,
+            check_attempt_count: 0,
+            check_next_attempt_at: None,
         })
         .unwrap();
 }
