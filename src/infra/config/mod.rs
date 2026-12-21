@@ -609,6 +609,14 @@ pub struct AutoReviewConfig {
     /// provenance line renders either way.
     #[serde(default)]
     pub show_spend: bool,
+    /// PR-H1 execution-only tool batching (CAD-200): when
+    /// true, independent calls in one finder reply execute
+    /// concurrently (prompts, schemas, and budgets unchanged)
+    /// and serve in call order. Default `false` (serial
+    /// dispatch); rollback is flipping this off — the serial
+    /// path is byte-identical and no state migrates.
+    #[serde(default)]
+    pub tool_batching: bool,
     /// How often the in-flight merge watcher polls GitHub while a
     /// worker runs. Default `30`. Must be `> 0`.
     pub merge_poll_interval_seconds: u64,
@@ -829,6 +837,7 @@ pub struct RawAutoReviewConfig {
     pub require_ci_pass: Option<bool>,
     pub cancel_if_merged: Option<bool>,
     pub show_spend: Option<bool>,
+    pub tool_batching: Option<bool>,
     pub merge_poll_interval_seconds: Option<u64>,
     pub token_ceiling: Option<u64>,
     pub budget_preset: Option<String>,
@@ -1992,6 +2001,7 @@ impl Config {
                 // Default OFF — keep spend figures out of public
                 // comment text (logs/capture retain them).
                 show_spend: raw_ar.show_spend.unwrap_or(false),
+            tool_batching: raw_ar.tool_batching.unwrap_or(false),
                 merge_poll_interval_seconds,
                 token_ceiling,
                 budget_preset,
@@ -2791,6 +2801,15 @@ pub fn show_spend(cfg: &Config) -> bool {
     cfg.auto_review().map(|ar| ar.show_spend).unwrap_or(false)
 }
 
+/// Whether PR-H1 execution-only tool batching is enabled
+/// (`auto_review.tool_batching`). Default `false` (also when
+/// the block is absent): the serial dispatch serves.
+pub fn tool_batching(cfg: &Config) -> bool {
+    cfg.auto_review()
+        .map(|ar| ar.tool_batching)
+        .unwrap_or(false)
+}
+
 /// Per-review token ceiling across all stages (spec D6). The
 /// resolved `auto_review.token_ceiling` when a block is present;
 /// an absent block (e.g. `Config::test_defaults`) resolves the
@@ -2858,6 +2877,7 @@ impl Config {
             require_ci_pass: true,
             cancel_if_merged: DEFAULT_CANCEL_IF_MERGED,
             show_spend: false,
+            tool_batching: false,
             merge_poll_interval_seconds: DEFAULT_MERGE_POLL_INTERVAL_SECONDS,
             token_ceiling: BudgetPreset::Recommended.default_token_ceiling(),
             budget_preset: BudgetPreset::Recommended,

@@ -127,6 +127,7 @@ fn decode(row: serde_json::Value) -> PullRequestDetail {
 fn ar_config(enabled: bool) -> AutoReviewConfig {
     AutoReviewConfig {
         show_spend: false,
+        tool_batching: false,
         min_display_confidence: None,
         enabled,
         draft_pull_requests: false,
@@ -149,6 +150,7 @@ fn ar_config(enabled: bool) -> AutoReviewConfig {
 fn ar_config_drafts(enabled: bool, drafts: bool) -> AutoReviewConfig {
     AutoReviewConfig {
         show_spend: false,
+        tool_batching: false,
         min_display_confidence: None,
         enabled,
         draft_pull_requests: drafts,

@@ -292,6 +292,7 @@ impl LifecycleHarness {
         cfg.watched_repos = vec!["owner/r".to_string()];
         cfg.auto_review = Some(AutoReviewConfig {
             show_spend: false,
+            tool_batching: false,
             min_display_confidence: None,
             enabled: true,
             draft_pull_requests: false,

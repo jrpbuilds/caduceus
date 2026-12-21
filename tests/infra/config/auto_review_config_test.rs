@@ -273,6 +273,47 @@ fn show_spend_absent_block_resolves_false() {
 }
 
 #[test]
+fn tool_batching_defaults_to_false_when_omitted() {
+    let cfg = load(&format!(
+        "{}auto_review:\n  enabled: false\n",
+        trusted_host_base()
+    ))
+    .expect("config loads");
+    let ar = cfg.auto_review().expect("block present");
+    assert!(!ar.tool_batching);
+    assert!(!caduceus::infra::config::tool_batching(&cfg));
+}
+
+#[test]
+fn tool_batching_explicit_true_wins() {
+    let cfg = load(&format!(
+        "{}auto_review:\n  enabled: false\n  tool_batching: true\n",
+        trusted_host_base()
+    ))
+    .expect("config loads");
+    assert!(cfg.auto_review().expect("block").tool_batching);
+    assert!(caduceus::infra::config::tool_batching(&cfg));
+}
+
+#[test]
+fn tool_batching_explicit_false_stays_false() {
+    let cfg = load(&format!(
+        "{}auto_review:\n  enabled: false\n  tool_batching: false\n",
+        trusted_host_base()
+    ))
+    .expect("config loads");
+    assert!(!cfg.auto_review().expect("block").tool_batching);
+    assert!(!caduceus::infra::config::tool_batching(&cfg));
+}
+
+#[test]
+fn tool_batching_absent_block_resolves_false() {
+    let cfg = load(&trusted_host_base()).expect("no block = disabled");
+    assert!(cfg.auto_review.is_none());
+    assert!(!caduceus::infra::config::tool_batching(&cfg));
+}
+
+#[test]
 fn merge_poll_interval_seconds_explicit_value_wins() {
     let cfg = load(&format!(
         "{}auto_review:\n  enabled: false\n  merge_poll_interval_seconds: 15\n",
