@@ -208,9 +208,16 @@ async fn happy_path_publishes_and_persists_terminal_state() {
     let (client, cfg) = mock_client(&gh);
     let (store, _dir) = seeded_store("fin-happy", 1, PublicationState::Pending);
 
-    let outcome = finalize_review(&client, &cfg, &store, &due(1), now())
-        .await
-        .expect("finalize succeeds");
+    let outcome = finalize_review(
+        &client,
+        &cfg,
+        &store,
+        &due(1),
+        now(),
+        &caduceus::review::check_lane::LaneContext::disabled_for_tests(),
+    )
+    .await
+    .expect("finalize succeeds");
     assert_eq!(outcome, FinalizeOutcome::Published);
 
     let state = load_state(&store);
@@ -258,9 +265,16 @@ async fn merged_pr_is_quiet_skip_with_event() {
 
     let outcome = {
         let _guard = tracing::subscriber::set_default(subscriber);
-        finalize_review(&client, &cfg, &store, &due(1), now())
-            .await
-            .expect("finalize succeeds")
+        finalize_review(
+            &client,
+            &cfg,
+            &store,
+            &due(1),
+            now(),
+            &caduceus::review::check_lane::LaneContext::disabled_for_tests(),
+        )
+        .await
+        .expect("finalize succeeds")
     };
     drop(guard);
 
@@ -332,9 +346,16 @@ async fn merged_pr_publishes_when_cancel_disabled() {
     };
     let (store, _dir) = seeded_store("fin-merged-off", 1, PublicationState::Pending);
 
-    let outcome = finalize_review(&client, &cfg, &store, &due(1), now())
-        .await
-        .expect("finalize succeeds");
+    let outcome = finalize_review(
+        &client,
+        &cfg,
+        &store,
+        &due(1),
+        now(),
+        &caduceus::review::check_lane::LaneContext::disabled_for_tests(),
+    )
+    .await
+    .expect("finalize succeeds");
     assert_eq!(outcome, FinalizeOutcome::Published, "flag off publishes");
     assert_eq!(load_state(&store).sticky_comment_id, Some(901));
 }
@@ -359,9 +380,16 @@ async fn merged_finalize_keeps_existing_sticky_comment_id() {
     state.sticky_comment_id = Some(50);
     store.save_review_state(&state).expect("seed sticky id");
 
-    let outcome = finalize_review(&client, &cfg, &store, &due(1), now())
-        .await
-        .expect("finalize succeeds");
+    let outcome = finalize_review(
+        &client,
+        &cfg,
+        &store,
+        &due(1),
+        now(),
+        &caduceus::review::check_lane::LaneContext::disabled_for_tests(),
+    )
+    .await
+    .expect("finalize succeeds");
     assert_eq!(outcome, FinalizeOutcome::SkippedMerged);
     assert_eq!(
         load_state(&store).sticky_comment_id,
@@ -402,9 +430,16 @@ async fn closed_unmerged_is_quiet_skip_with_event() {
 
     let outcome = {
         let _guard = tracing::subscriber::set_default(subscriber);
-        finalize_review(&client, &cfg, &store, &due(1), now())
-            .await
-            .expect("finalize succeeds")
+        finalize_review(
+            &client,
+            &cfg,
+            &store,
+            &due(1),
+            now(),
+            &caduceus::review::check_lane::LaneContext::disabled_for_tests(),
+        )
+        .await
+        .expect("finalize succeeds")
     };
     drop(guard);
 
@@ -441,9 +476,16 @@ async fn pr_not_found_is_quiet_skip() {
     let (client, cfg) = mock_client(&gh);
     let (store, _dir) = seeded_store("fin-404", 1, PublicationState::Pending);
 
-    let outcome = finalize_review(&client, &cfg, &store, &due(1), now())
-        .await
-        .expect("finalize succeeds");
+    let outcome = finalize_review(
+        &client,
+        &cfg,
+        &store,
+        &due(1),
+        now(),
+        &caduceus::review::check_lane::LaneContext::disabled_for_tests(),
+    )
+    .await
+    .expect("finalize succeeds");
     assert_eq!(outcome, FinalizeOutcome::PrGone);
 
     let state = load_state(&store);
@@ -483,9 +525,16 @@ async fn github_failure_lands_in_failed_retryable_with_backoff() {
     let (client, cfg) = mock_client(&gh);
     let (store, dir) = seeded_store("fin-retry", 1, PublicationState::Pending);
 
-    let outcome = finalize_review(&client, &cfg, &store, &due(1), now())
-        .await
-        .expect("finalize reports the retryable outcome");
+    let outcome = finalize_review(
+        &client,
+        &cfg,
+        &store,
+        &due(1),
+        now(),
+        &caduceus::review::check_lane::LaneContext::disabled_for_tests(),
+    )
+    .await
+    .expect("finalize reports the retryable outcome");
     let next_attempt_at = match outcome {
         FinalizeOutcome::FailedRetryable { next_attempt_at } => next_attempt_at,
         other => panic!("expected FailedRetryable, got {other:?}"),
@@ -525,9 +574,16 @@ async fn github_failure_lands_in_failed_retryable_with_backoff() {
     // Before the backoff elapses the step skips without a GitHub call.
     let gh2 = MockGitHub::start().await;
     let (client2, cfg2) = mock_client(&gh2);
-    let outcome = finalize_review(&client2, &cfg2, &reopened, &due(1), now())
-        .await
-        .expect("finalize succeeds");
+    let outcome = finalize_review(
+        &client2,
+        &cfg2,
+        &reopened,
+        &due(1),
+        now(),
+        &caduceus::review::check_lane::LaneContext::disabled_for_tests(),
+    )
+    .await
+    .expect("finalize succeeds");
     assert_eq!(outcome, FinalizeOutcome::SkipRetryNotDue);
     assert_eq!(gh2.counts().total(), 0, "no GitHub call while backoff runs");
 
@@ -537,9 +593,16 @@ async fn github_failure_lands_in_failed_retryable_with_backoff() {
     mount_publish_open(&gh3, 778).await;
     let (client3, cfg3) = mock_client(&gh3);
     let later = now() + backoff_delay(1) + chrono::Duration::seconds(1);
-    let outcome = finalize_review(&client3, &cfg3, &reopened, &due(1), later)
-        .await
-        .expect("finalize succeeds");
+    let outcome = finalize_review(
+        &client3,
+        &cfg3,
+        &reopened,
+        &due(1),
+        later,
+        &caduceus::review::check_lane::LaneContext::disabled_for_tests(),
+    )
+    .await
+    .expect("finalize succeeds");
     assert_eq!(outcome, FinalizeOutcome::Published);
     let state = load_state(&reopened);
     assert_eq!(state.publication_state, PublicationState::Published);
@@ -604,9 +667,16 @@ async fn lifecycle_poll_304_replay_publishes_instead_of_retrying() {
     // The finalizer's first GitHub call now 304s. It must parse the
     // cached body and publish — NOT land in failed_retryable (the
     // Symptom: publication_state stuck, comment never posts).
-    let outcome = finalize_review(&client, &cfg, &store, &due(1), now())
-        .await
-        .expect("finalize step completes");
+    let outcome = finalize_review(
+        &client,
+        &cfg,
+        &store,
+        &due(1),
+        now(),
+        &caduceus::review::check_lane::LaneContext::disabled_for_tests(),
+    )
+    .await
+    .expect("finalize step completes");
     assert_eq!(outcome, FinalizeOutcome::Published);
     let state = load_state(&store);
     assert_eq!(state.publication_state, PublicationState::Published);
@@ -625,9 +695,16 @@ async fn stale_generation_is_suppressed_without_publishing() {
     // completing run finished under generation 1.
     let (store, _dir) = seeded_store("fin-stale", 2, PublicationState::Pending);
 
-    let outcome = finalize_review(&client, &cfg, &store, &due(1), now())
-        .await
-        .expect("finalize succeeds");
+    let outcome = finalize_review(
+        &client,
+        &cfg,
+        &store,
+        &due(1),
+        now(),
+        &caduceus::review::check_lane::LaneContext::disabled_for_tests(),
+    )
+    .await
+    .expect("finalize succeeds");
     assert_eq!(outcome, FinalizeOutcome::SuppressedStaleGeneration);
 
     // No GitHub call at all; no state transition (non-transition).
@@ -670,9 +747,16 @@ async fn concurrent_admission_suppresses_stale_publication() {
     assert_eq!(current.review_generation, 2, "generation bumped");
 
     // The stale run's finalization is suppressed before any publish.
-    let outcome = finalize_review(&client, &cfg, &store, &due(1), now())
-        .await
-        .expect("finalize succeeds");
+    let outcome = finalize_review(
+        &client,
+        &cfg,
+        &store,
+        &due(1),
+        now(),
+        &caduceus::review::check_lane::LaneContext::disabled_for_tests(),
+    )
+    .await
+    .expect("finalize succeeds");
     assert_eq!(outcome, FinalizeOutcome::SuppressedStaleGeneration);
     assert_eq!(gh.counts().total(), 0, "publish never called");
 
@@ -725,9 +809,16 @@ async fn crashed_publishing_claim_resumes_and_publishes() {
     let (client, cfg) = mock_client(&gh);
     let (store, _dir) = seeded_store("fin-crash", 1, PublicationState::Publishing);
 
-    let outcome = finalize_review(&client, &cfg, &store, &due(1), now())
-        .await
-        .expect("finalize succeeds");
+    let outcome = finalize_review(
+        &client,
+        &cfg,
+        &store,
+        &due(1),
+        now(),
+        &caduceus::review::check_lane::LaneContext::disabled_for_tests(),
+    )
+    .await
+    .expect("finalize succeeds");
     assert_eq!(
         outcome,
         FinalizeOutcome::PublishedUnchanged,
@@ -777,9 +868,16 @@ async fn crash_after_publish_before_mark_never_duplicates() {
     let (client, cfg) = mock_client(&gh);
     let (store, _dir) = seeded_store("fin-dup", 1, PublicationState::Publishing);
 
-    let outcome = finalize_review(&client, &cfg, &store, &due(1), now())
-        .await
-        .expect("finalize succeeds");
+    let outcome = finalize_review(
+        &client,
+        &cfg,
+        &store,
+        &due(1),
+        now(),
+        &caduceus::review::check_lane::LaneContext::disabled_for_tests(),
+    )
+    .await
+    .expect("finalize succeeds");
     assert_eq!(
         outcome,
         FinalizeOutcome::Published,
@@ -801,9 +899,16 @@ async fn already_final_skips_without_github_call() {
     let (client, cfg) = mock_client(&gh);
     let (store, _dir) = seeded_store("fin-final", 1, PublicationState::Published);
 
-    let outcome = finalize_review(&client, &cfg, &store, &due(1), now())
-        .await
-        .expect("finalize succeeds");
+    let outcome = finalize_review(
+        &client,
+        &cfg,
+        &store,
+        &due(1),
+        now(),
+        &caduceus::review::check_lane::LaneContext::disabled_for_tests(),
+    )
+    .await
+    .expect("finalize succeeds");
     assert_eq!(outcome, FinalizeOutcome::AlreadyFinal);
     assert_eq!(gh.counts().total(), 0, "zero GitHub calls");
 }
@@ -815,9 +920,16 @@ async fn missing_state_row_is_quiet_no_state() {
     let dir = tempdir("fin-nostate");
     let store = ReviewStore::open(&dir).expect("store opens");
 
-    let outcome = finalize_review(&client, &cfg, &store, &due(1), now())
-        .await
-        .expect("finalize succeeds");
+    let outcome = finalize_review(
+        &client,
+        &cfg,
+        &store,
+        &due(1),
+        now(),
+        &caduceus::review::check_lane::LaneContext::disabled_for_tests(),
+    )
+    .await
+    .expect("finalize succeeds");
     assert_eq!(outcome, FinalizeOutcome::NoState);
     assert_eq!(gh.counts().total(), 0, "zero GitHub calls");
 }
@@ -839,9 +951,16 @@ async fn failed_execution_result_finalizes_without_publication() {
         .append_history(history_row("run-1", 1, None))
         .expect("seed failed-run history");
 
-    let outcome = finalize_review(&client, &cfg, &store, &due(1), now())
-        .await
-        .expect("finalize succeeds");
+    let outcome = finalize_review(
+        &client,
+        &cfg,
+        &store,
+        &due(1),
+        now(),
+        &caduceus::review::check_lane::LaneContext::disabled_for_tests(),
+    )
+    .await
+    .expect("finalize succeeds");
     assert_eq!(outcome, FinalizeOutcome::NoState, "quiet finalize");
     assert_eq!(gh.counts().total(), 0, "nothing published, no HTTP");
     let state = load_state(&store);
@@ -894,9 +1013,16 @@ async fn v1_row_publishes_via_canonical_v3_and_unknown_version_refused() {
         .append_history(history_row("run-1", 1, Some(hostile)))
         .expect("seed v1 history");
 
-    let outcome = finalize_review(&client, &cfg, &store, &due(1), now())
-        .await
-        .expect("finalize succeeds");
+    let outcome = finalize_review(
+        &client,
+        &cfg,
+        &store,
+        &due(1),
+        now(),
+        &caduceus::review::check_lane::LaneContext::disabled_for_tests(),
+    )
+    .await
+    .expect("finalize succeeds");
     assert_eq!(outcome, FinalizeOutcome::Published);
     assert_eq!(gh.counts().post, 1, "one create");
 
@@ -1011,9 +1137,16 @@ async fn assert_unknown_row_recorded_then_backs_off(label: &str, blob: String, e
 
     // First refusal: recorded retryable, attempt 1, 60s backoff.
     let t0 = now();
-    let outcome = finalize_review(&client, &cfg, &store, &due(1), t0)
-        .await
-        .expect("first refusal records a retryable outcome");
+    let outcome = finalize_review(
+        &client,
+        &cfg,
+        &store,
+        &due(1),
+        t0,
+        &caduceus::review::check_lane::LaneContext::disabled_for_tests(),
+    )
+    .await
+    .expect("first refusal records a retryable outcome");
     let next_attempt_at = match outcome {
         FinalizeOutcome::FailedRetryable { next_attempt_at } => next_attempt_at,
         _ => panic!("expected FailedRetryable outcome"),
@@ -1057,6 +1190,7 @@ async fn assert_unknown_row_recorded_then_backs_off(label: &str, blob: String, e
         &store,
         &due(1),
         t0 + chrono::Duration::seconds(30),
+        &caduceus::review::check_lane::LaneContext::disabled_for_tests(),
     )
     .await
     .expect("not-due poll succeeds");
@@ -1084,9 +1218,16 @@ async fn assert_unknown_row_recorded_then_backs_off(label: &str, blob: String, e
     // grown backoff — catching a missing local claim mirror
     // (which would freeze the attempt at 0 with a flat 30s delay).
     let t1 = t0 + backoff_delay(1) + chrono::Duration::seconds(1);
-    let outcome = finalize_review(&client, &cfg, &store, &due(1), t1)
-        .await
-        .expect("due refusal re-records");
+    let outcome = finalize_review(
+        &client,
+        &cfg,
+        &store,
+        &due(1),
+        t1,
+        &caduceus::review::check_lane::LaneContext::disabled_for_tests(),
+    )
+    .await
+    .expect("due refusal re-records");
     let next_attempt_at = match outcome {
         FinalizeOutcome::FailedRetryable { next_attempt_at } => next_attempt_at,
         _ => panic!("expected FailedRetryable outcome on second cycle"),
@@ -1152,9 +1293,16 @@ async fn relabelled_v3_row_records_retryable_and_genuine_v3_publishes() {
             result_json: blob_v3.clone(),
         })
         .expect("seed v3 history");
-    let outcome = finalize_review(&client, &cfg, &store, &due(1), now())
-        .await
-        .expect("genuine v3 finalizes");
+    let outcome = finalize_review(
+        &client,
+        &cfg,
+        &store,
+        &due(1),
+        now(),
+        &caduceus::review::check_lane::LaneContext::disabled_for_tests(),
+    )
+    .await
+    .expect("genuine v3 finalizes");
     assert_eq!(outcome, FinalizeOutcome::Published, "genuine v3 publishes");
     assert_eq!(gh.counts().post, 1, "one create for the genuine v3 row");
 
@@ -1213,9 +1361,16 @@ async fn publishing_strand_heals_into_retryable_on_next_poll() {
         })
         .expect("seed stranded history");
 
-    let outcome = finalize_review(&client, &cfg, &store, &due(1), now())
-        .await
-        .expect("stranded row records a retryable outcome");
+    let outcome = finalize_review(
+        &client,
+        &cfg,
+        &store,
+        &due(1),
+        now(),
+        &caduceus::review::check_lane::LaneContext::disabled_for_tests(),
+    )
+    .await
+    .expect("stranded row records a retryable outcome");
     let next_attempt_at = match outcome {
         FinalizeOutcome::FailedRetryable { next_attempt_at } => next_attempt_at,
         _ => panic!("expected FailedRetryable outcome for stranded row"),
@@ -1382,9 +1537,16 @@ async fn publish_started_and_published_emit_on_happy_path() {
 
     let outcome = {
         let _guard = tracing::subscriber::set_default(subscriber);
-        finalize_review(&client, &cfg, &store, &due(1), now())
-            .await
-            .expect("finalize succeeds")
+        finalize_review(
+            &client,
+            &cfg,
+            &store,
+            &due(1),
+            now(),
+            &caduceus::review::check_lane::LaneContext::disabled_for_tests(),
+        )
+        .await
+        .expect("finalize succeeds")
     };
     drop(appender_guard);
 
@@ -1437,9 +1599,16 @@ async fn publish_failed_retryable_emits_on_github_failure() {
 
     let outcome = {
         let _guard = tracing::subscriber::set_default(subscriber);
-        finalize_review(&client, &cfg, &store, &due(1), now())
-            .await
-            .expect("finalize succeeds")
+        finalize_review(
+            &client,
+            &cfg,
+            &store,
+            &due(1),
+            now(),
+            &caduceus::review::check_lane::LaneContext::disabled_for_tests(),
+        )
+        .await
+        .expect("finalize succeeds")
     };
     drop(appender_guard);
 
@@ -1478,9 +1647,16 @@ async fn generation_two_finalize_publishes_banner_body() {
     let (client, cfg) = mock_client(&gh);
     let (store, _dir) = seeded_store("fin-banner", 2, PublicationState::Pending);
 
-    let outcome = finalize_review(&client, &cfg, &store, &due(2), now())
-        .await
-        .expect("finalize succeeds");
+    let outcome = finalize_review(
+        &client,
+        &cfg,
+        &store,
+        &due(2),
+        now(),
+        &caduceus::review::check_lane::LaneContext::disabled_for_tests(),
+    )
+    .await
+    .expect("finalize succeeds");
     assert_eq!(outcome, FinalizeOutcome::Published);
 
     // `SHA` is forty `a`s (finalizer_test.rs:43), so the 12-char
@@ -1504,9 +1680,16 @@ async fn generation_one_finalize_publishes_without_banner() {
     let (client, cfg) = mock_client(&gh);
     let (store, _dir) = seeded_store("fin-banner-one", 1, PublicationState::Pending);
 
-    let outcome = finalize_review(&client, &cfg, &store, &due(1), now())
-        .await
-        .expect("finalize succeeds");
+    let outcome = finalize_review(
+        &client,
+        &cfg,
+        &store,
+        &due(1),
+        now(),
+        &caduceus::review::check_lane::LaneContext::disabled_for_tests(),
+    )
+    .await
+    .expect("finalize succeeds");
     assert_eq!(outcome, FinalizeOutcome::Published);
 
     let body = posted_comment_body(&gh);
@@ -1581,9 +1764,16 @@ async fn new_comment_finalize_creates_second_comment_and_repoints_id() {
     state.sticky_comment_id = Some(50); // gen-1's comment
     store.save_review_state(&state).expect("seed sticky id");
 
-    let outcome = finalize_review(&client, &cfg, &store, &due(2), now())
-        .await
-        .expect("finalize succeeds");
+    let outcome = finalize_review(
+        &client,
+        &cfg,
+        &store,
+        &due(2),
+        now(),
+        &caduceus::review::check_lane::LaneContext::disabled_for_tests(),
+    )
+    .await
+    .expect("finalize succeeds");
     assert_eq!(outcome, FinalizeOutcome::Published);
 
     let state = load_state(&store);
@@ -1617,9 +1807,16 @@ async fn stale_generation_suppression_holds_in_new_comment_mode() {
     // before any HTTP call regardless of mode.
     let (store, _dir) = seeded_store("fin-nc-stale", 2, PublicationState::Pending);
 
-    let outcome = finalize_review(&client, &cfg, &store, &due(1), now())
-        .await
-        .expect("finalize succeeds");
+    let outcome = finalize_review(
+        &client,
+        &cfg,
+        &store,
+        &due(1),
+        now(),
+        &caduceus::review::check_lane::LaneContext::disabled_for_tests(),
+    )
+    .await
+    .expect("finalize succeeds");
     assert_eq!(outcome, FinalizeOutcome::SuppressedStaleGeneration);
     assert_eq!(gh.counts().total(), 0, "zero GitHub requests mounted");
 }
@@ -1692,9 +1889,16 @@ async fn native_v2_row_publishes_through_canonical_renderer() {
     };
     store.append_history(row).expect("seed v2 history");
 
-    let outcome = finalize_review(&client, &cfg, &store, &due(1), now())
-        .await
-        .expect("finalize succeeds");
+    let outcome = finalize_review(
+        &client,
+        &cfg,
+        &store,
+        &due(1),
+        now(),
+        &caduceus::review::check_lane::LaneContext::disabled_for_tests(),
+    )
+    .await
+    .expect("finalize succeeds");
     assert_eq!(outcome, FinalizeOutcome::Published);
     let state = load_state(&store);
     assert_eq!(state.publication_state, PublicationState::Published);
@@ -1793,9 +1997,16 @@ async fn native_v3_row_publishes_through_canonical_renderer() {
     };
     store.append_history(row).expect("seed v3 history");
 
-    let outcome = finalize_review(&client, &cfg, &store, &due(1), now())
-        .await
-        .expect("finalize succeeds");
+    let outcome = finalize_review(
+        &client,
+        &cfg,
+        &store,
+        &due(1),
+        now(),
+        &caduceus::review::check_lane::LaneContext::disabled_for_tests(),
+    )
+    .await
+    .expect("finalize succeeds");
     assert_eq!(outcome, FinalizeOutcome::Published);
     let state = load_state(&store);
     assert_eq!(state.last_verdict, Some(Verdict::Pass));
@@ -1948,9 +2159,16 @@ async fn oci_binary_run_publishes_suffixed_engine_provenance() {
         .append_history(v3_history_row("caduceus-engine-3"))
         .expect("seed v3 history");
 
-    let outcome = finalize_review(&client, &cfg, &store, &due(1), now())
-        .await
-        .expect("finalize succeeds");
+    let outcome = finalize_review(
+        &client,
+        &cfg,
+        &store,
+        &due(1),
+        now(),
+        &caduceus::review::check_lane::LaneContext::disabled_for_tests(),
+    )
+    .await
+    .expect("finalize succeeds");
     assert_eq!(outcome, FinalizeOutcome::Published);
 
     let body = posted_comment_body(&gh);
@@ -1988,9 +2206,16 @@ async fn in_process_run_keeps_bare_engine_provenance() {
         .append_history(v3_history_row("caduceus-engine-3"))
         .expect("seed v3 history");
 
-    let outcome = finalize_review(&client, &cfg, &store, &due(1), now())
-        .await
-        .expect("finalize succeeds");
+    let outcome = finalize_review(
+        &client,
+        &cfg,
+        &store,
+        &due(1),
+        now(),
+        &caduceus::review::check_lane::LaneContext::disabled_for_tests(),
+    )
+    .await
+    .expect("finalize succeeds");
     assert_eq!(outcome, FinalizeOutcome::Published);
 
     let body = posted_comment_body(&gh);
@@ -2015,9 +2240,16 @@ async fn trusted_host_run_keeps_bare_engine_provenance() {
         .append_history(v3_history_row("caduceus-engine-3"))
         .expect("seed v3 history");
 
-    let outcome = finalize_review(&client, &cfg, &store, &due(1), now())
-        .await
-        .expect("finalize succeeds");
+    let outcome = finalize_review(
+        &client,
+        &cfg,
+        &store,
+        &due(1),
+        now(),
+        &caduceus::review::check_lane::LaneContext::disabled_for_tests(),
+    )
+    .await
+    .expect("finalize succeeds");
     assert_eq!(outcome, FinalizeOutcome::Published);
 
     let body = posted_comment_body(&gh);

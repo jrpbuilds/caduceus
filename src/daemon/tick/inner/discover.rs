@@ -11,6 +11,7 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 
 use chrono::{DateTime, Utc};
+use tokio_util::sync::CancellationToken;
 use tracing::info;
 
 use crate::daemon::orchestration::{classify_error, Services};
@@ -127,6 +128,7 @@ pub(super) async fn review_discovery_and_finalize(
     repos: &[String],
     circuit_store: &Mutex<CircuitStore>,
     use_sqlite: bool,
+    cancellation: CancellationToken,
 ) -> (
     Option<CaduceusError>,
     Option<Arc<crate::state::review::ReviewStore>>,
@@ -279,7 +281,13 @@ pub(super) async fn review_discovery_and_finalize(
     if ar_enabled && !cfg.dry_run {
         match review_store_open {
             Some(Ok(ref review_store)) => {
-                match review_finalize_step::poll_publication_step(&client, cfg, review_store).await
+                match review_finalize_step::poll_publication_step(
+                    &client,
+                    cfg,
+                    review_store,
+                    cancellation.clone(),
+                )
+                .await
                 {
                     Ok(stats) => info!(?stats, "review publication finalize complete"),
                     Err(err) => {

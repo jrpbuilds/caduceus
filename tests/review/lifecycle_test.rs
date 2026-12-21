@@ -301,6 +301,7 @@ async fn lifecycle_out_of_order() {
                     head_sha: h.mid_sha.clone(),
                 },
                 chrono::Utc::now(),
+                &caduceus::review::check_lane::LaneContext::disabled_for_tests(),
             )
             .await
             .expect("A finalizes")
@@ -412,9 +413,16 @@ async fn lifecycle_publish_failure_resume() {
         let now = next_attempt_at + chrono::Duration::seconds(1);
         let due = h.store.due_finalizations().expect("due scan");
         assert_eq!(due.len(), 1, "the FailedRetryable row is due again");
-        let outcome = finalize_review(h.client.as_ref(), &h.cfg, h.store.as_ref(), &due[0], now)
-            .await
-            .expect("resume finalizes");
+        let outcome = finalize_review(
+            h.client.as_ref(),
+            &h.cfg,
+            h.store.as_ref(),
+            &due[0],
+            now,
+            &caduceus::review::check_lane::LaneContext::disabled_for_tests(),
+        )
+        .await
+        .expect("resume finalizes");
         assert_eq!(outcome, FinalizeOutcome::Published);
 
         let s = state(&h);

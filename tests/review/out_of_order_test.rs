@@ -167,9 +167,16 @@ async fn b_before_a_leaves_sticky_b_and_suppresses_a() {
         let due = store.due_finalizations().expect("due scan");
         assert_eq!(due.len(), 1, "only B is due — A is superseded");
         assert_eq!(due[0].head_sha, SHA_B);
-        out_b = finalize_review(&client, &cfg, &store, &due[0], chrono::Utc::now())
-            .await
-            .expect("B finalizes");
+        out_b = finalize_review(
+            &client,
+            &cfg,
+            &store,
+            &due[0],
+            chrono::Utc::now(),
+            &caduceus::review::check_lane::LaneContext::disabled_for_tests(),
+        )
+        .await
+        .expect("B finalizes");
         assert_eq!(out_b, FinalizeOutcome::Published, "B publishes");
         assert_eq!(gh.counts().post, 1, "one comment — for B");
 
@@ -184,6 +191,7 @@ async fn b_before_a_leaves_sticky_b_and_suppresses_a() {
                 head_sha: SHA_A.to_string(),
             },
             chrono::Utc::now(),
+            &caduceus::review::check_lane::LaneContext::disabled_for_tests(),
         )
         .await
         .expect("A finalizes");
@@ -259,9 +267,16 @@ async fn stale_generation_suppression_survives_restart() {
     // B publishes; A is suppressed.
     let due = store.due_finalizations().expect("due scan");
     assert_eq!(due.len(), 1);
-    let out_b = finalize_review(&client, &cfg, &store, &due[0], chrono::Utc::now())
-        .await
-        .expect("B finalizes");
+    let out_b = finalize_review(
+        &client,
+        &cfg,
+        &store,
+        &due[0],
+        chrono::Utc::now(),
+        &caduceus::review::check_lane::LaneContext::disabled_for_tests(),
+    )
+    .await
+    .expect("B finalizes");
     assert_eq!(out_b, FinalizeOutcome::Published);
     let out_a = finalize_review(
         &client,
@@ -274,6 +289,7 @@ async fn stale_generation_suppression_survives_restart() {
             head_sha: SHA_A.to_string(),
         },
         chrono::Utc::now(),
+        &caduceus::review::check_lane::LaneContext::disabled_for_tests(),
     )
     .await
     .expect("A finalizes");

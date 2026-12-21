@@ -140,7 +140,7 @@ pub(super) fn neutralise_model_text(text: &str) -> String {
 /// The redaction is load-bearing for migrated v1/v2 rows,
 /// whose text was minted under the pre-extension narrow set
 /// and reaches this renderer verbatim via migration (B1).
-fn neutralised(text: &str) -> String {
+pub(crate) fn neutralised(text: &str) -> String {
     let redacted = crate::review::engine::static_analysis::redact_all_credential_patterns(text);
     crate::worker::prompt::sanitise_fences(&neutralise_model_text(&redacted))
 }

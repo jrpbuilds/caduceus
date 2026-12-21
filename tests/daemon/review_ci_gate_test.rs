@@ -761,3 +761,64 @@ async fn rate_limit_on_ci_aborts_without_write() {
     .expect_err("rate limit");
     assert!(matches!(err, CaduceusError::RateLimited { .. }));
 }
+
+#[tokio::test]
+async fn w_b11_own_check_failure_only_admits_without_rejection() {
+    // PR-A1c self-exclusion: Caduceus's own failed check run must
+    // never reach the gate — admitted, no durable rejection.
+    let h = GateHarness::start("ci-own-failure").await;
+    h.mount_pulls(vec![pr_row(7, &h.tip_sha, &h.base_sha)])
+        .await;
+    let (st, _ck) = empty_ci();
+    let checks = serde_json::json!({
+        "total_count": 1,
+        "check_runs": [{
+            "status": "completed",
+            "conclusion": "failure",
+            "name": "caduceus-review",
+            "app": {"id": 6214891, "slug": "caduceus-review"}
+        }]
+    });
+    h.mount_ci(&h.tip_sha, st, checks).await;
+    let stats = h.poll().await;
+    assert_eq!(stats.admitted, 1);
+    assert_eq!(stats.skipped_ci_failed, 0);
+    let repo = RepositoryId {
+        owner: "owner".to_string(),
+        repo: "r".to_string(),
+    };
+    let rejected = h.store.ci_rejected_head_shas(&repo, 7).unwrap();
+    assert!(
+        rejected.is_empty(),
+        "own failure records no durable rejection: {rejected:?}"
+    );
+}
+
+#[tokio::test]
+async fn w_b12_other_app_failure_still_rejects_durably() {
+    // Conjunct: another App's run (even named caduceus-review)
+    // counts normally — durable rejection recorded.
+    let h = GateHarness::start("ci-other-failure").await;
+    h.mount_pulls(vec![pr_row(7, &h.tip_sha, &h.base_sha)])
+        .await;
+    let (st, _ck) = empty_ci();
+    let checks = serde_json::json!({
+        "total_count": 1,
+        "check_runs": [{
+            "status": "completed",
+            "conclusion": "failure",
+            "name": "caduceus-review",
+            "app": {"id": 999, "slug": "other-app"}
+        }]
+    });
+    h.mount_ci(&h.tip_sha, st, checks).await;
+    let stats = h.poll().await;
+    assert_eq!(stats.skipped_ci_failed, 1);
+    assert_eq!(stats.admitted, 0);
+    let repo = RepositoryId {
+        owner: "owner".to_string(),
+        repo: "r".to_string(),
+    };
+    let rejected = h.store.ci_rejected_head_shas(&repo, 7).unwrap();
+    assert_eq!(rejected, vec![h.tip_sha.clone()]);
+}

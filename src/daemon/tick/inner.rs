@@ -97,6 +97,7 @@ pub async fn tick_inner(
         &repos,
         &circuit_store,
         use_sqlite,
+        cancellation.clone(),
     )
     .await;
 
