@@ -408,6 +408,29 @@ impl ReviewStore {
         })
     }
 
+    /// Clear a recorded CI rejection for one head SHA (the gate
+    /// re-fetched the head and its rollup is no longer Failure).
+    /// A missing record is a no-op (no persist). Mirrors
+    /// `record_ci_rejection`'s lowercase identity normalization.
+    pub fn clear_ci_rejection(
+        &self,
+        repo: &RepositoryId,
+        pr: u64,
+        head_sha: &str,
+    ) -> CaduceusResult<()> {
+        let repository = RepositoryId {
+            owner: repo.owner.to_ascii_lowercase(),
+            repo: repo.repo.to_ascii_lowercase(),
+        };
+        self.with_exclusive(|store, conn| {
+            let mut file = store.load_ci_rejections(conn)?;
+            if file.remove(&repository, pr, head_sha) {
+                store.persist_ci_rejections(conn, &file)?;
+            }
+            Ok(())
+        })
+    }
+
     // --- review queue ------------------------------------------------------
 
     /// Snapshot the review queue (validated load; never writes).

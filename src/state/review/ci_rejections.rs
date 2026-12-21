@@ -1,8 +1,11 @@
 //! Durable CI-failure rejection set for Auto Review.
 //!
-//! A head SHA that failed the CI gate is recorded once so later polls
-//! hit the existing already-complete dedup without a further CI
-//! request. This is a sibling of the three review-era files — never
+//! A head SHA that failed the CI gate is recorded so later polls
+//! know the head was already seen red. The record is NOT permanent:
+//! a SHA's check runs mutate on rerun (`filter=latest`), so a
+//! rejected head is re-fetched at the CI gate each poll and its
+//! record cleared as soon as the rollup is no longer Failure
+//! (#874). This is a sibling of the three review-era files — never
 //! written onto `ReviewState.last_reviewed_head_sha` (that field means
 //! a review finished and would bump generation on the first real
 //! review).
@@ -90,5 +93,18 @@ impl CiRejectionFile {
             }
         }
         self.rejections.push(rejection);
+    }
+
+    /// Remove the `(repo, pr, head_sha)` record if present.
+    /// Returns true when an entry was dropped. Matching mirrors
+    /// [`Self::insert`]: owner/repo case-insensitively via
+    /// `review_state_key`, head SHA exactly.
+    pub fn remove(&mut self, repository: &RepositoryId, pull_request: u64, head_sha: &str) -> bool {
+        let want = review_state_key(repository, pull_request);
+        let before = self.rejections.len();
+        self.rejections.retain(|r| {
+            !(review_state_key(&r.repository, r.pull_request) == want && r.head_sha == head_sha)
+        });
+        self.rejections.len() != before
     }
 }

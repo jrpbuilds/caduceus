@@ -1697,3 +1697,34 @@ fn finish_tick_outcome_persists_rate_limit_from_last_error() {
         "reset_at_unix = observed_at + reset_at"
     );
 }
+
+// ---------------------------------------------------------------------------
+// #874 — CI-rejected heads route to gate recheck, not dedup
+// ---------------------------------------------------------------------------
+
+#[test]
+fn ci_rejected_head_routes_to_recheck_not_dedup() {
+    let row = decode(pr_row(Some("owner/r"), Some("owner/r")));
+    let mut held = held_none();
+    held.ci_rejected = vec!["bbbb".to_string()];
+    let decision = classify_discovery_row_for_tests(&row, &ar_config(true), &held);
+    assert_eq!(decision.action, RowAction::RecheckCi);
+}
+
+#[test]
+fn active_head_still_dedups_ahead_of_ci_rejection() {
+    let row = decode(pr_row(Some("owner/r"), Some("owner/r")));
+    let mut held = held(&["bbbb"], None);
+    held.ci_rejected = vec!["bbbb".to_string()];
+    let decision = classify_discovery_row_for_tests(&row, &ar_config(true), &held);
+    assert_eq!(decision.action, RowAction::SkipAlreadyComplete);
+}
+
+#[test]
+fn last_reviewed_head_still_dedups_ahead_of_ci_rejection() {
+    let row = decode(pr_row(Some("owner/r"), Some("owner/r")));
+    let mut held = held(&[], Some("bbbb"));
+    held.ci_rejected = vec!["bbbb".to_string()];
+    let decision = classify_discovery_row_for_tests(&row, &ar_config(true), &held);
+    assert_eq!(decision.action, RowAction::SkipAlreadyComplete);
+}
