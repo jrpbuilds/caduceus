@@ -343,15 +343,37 @@ pub fn parse_pricing_cards(payload: &serde_json::Value) -> BTreeMap<String, UsdR
     cards
 }
 
-async fn read_capped(mut response: reqwest::Response, cap: u64) -> CaduceusResult<Vec<u8>> {
+/// One fetch attempt's failure class (#831): transport and
+/// 429/5xx failures are transient-blip candidates for the
+/// bounded retry; everything else (other 4xx, parse, size
+/// cap, client construction) is permanent for this load.
+enum FetchAttemptError {
+    Retryable(String),
+    Fatal(String),
+}
+
+impl FetchAttemptError {
+    fn into_caduceus(self) -> CaduceusError {
+        match self {
+            FetchAttemptError::Retryable(msg) | FetchAttemptError::Fatal(msg) => {
+                CaduceusError::Other(msg)
+            }
+        }
+    }
+}
+
+async fn read_capped(
+    mut response: reqwest::Response,
+    cap: u64,
+) -> Result<Vec<u8>, FetchAttemptError> {
     let mut body = Vec::new();
     while let Some(chunk) = response
         .chunk()
         .await
-        .map_err(|err| CaduceusError::Other(format!("pricing fetch body: {err}")))?
+        .map_err(|err| FetchAttemptError::Retryable(format!("pricing fetch body: {err}")))?
     {
         if (body.len() as u64).saturating_add(chunk.len() as u64) > cap {
-            return Err(CaduceusError::Other(
+            return Err(FetchAttemptError::Fatal(
                 "pricing catalog response exceeds size cap".to_string(),
             ));
         }
@@ -360,11 +382,21 @@ async fn read_capped(mut response: reqwest::Response, cap: u64) -> CaduceusResul
     Ok(body)
 }
 
+/// Bounded startup-fetch retry (#831): at most this many
+/// attempts, with short fixed backoff between them, and the
+/// whole sequence capped by an explicit total budget
+/// (`timeout * attempts + backoff sum`) so retries can never
+/// multiply worst-case daemon/doctor start delay beyond the
+/// stated bound. Only transient failures retry (send/transport
+/// errors, HTTP 429/5xx); permanent ones fail immediately.
+const FETCH_MAX_ATTEMPTS: usize = 3;
+const FETCH_RETRY_BACKOFF_SECS: &[u64] = &[1, 2];
+
 /// GET the models catalog with the chat client's discipline:
 /// same Bearer key (scrub-registered at client construction in
 /// the daemon paths that build one; registration is idempotent
 /// and re-done here), redirects never followed, bounded body,
-/// short timeout, no retries (a refresh is best-effort).
+/// short timeout, bounded transient retry (#831).
 pub async fn fetch_pricing_cards(
     base_url: &str,
     api_key: Option<&str>,
@@ -382,6 +414,50 @@ pub async fn fetch_pricing_cards(
     if let Some(key) = api_key {
         crate::infra::error::register_secret_value(key);
     }
+    let backoff_total: Duration = FETCH_RETRY_BACKOFF_SECS
+        .iter()
+        .copied()
+        .map(Duration::from_secs)
+        .sum();
+    let total_budget = timeout * FETCH_MAX_ATTEMPTS as u32 + backoff_total;
+    let deadline = Instant::now() + total_budget;
+    let mut last_err: Option<FetchAttemptError> = None;
+    for attempt in 0..FETCH_MAX_ATTEMPTS {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        match fetch_pricing_cards_once(base_url, api_key, timeout.min(remaining)).await {
+            Ok(cards) => return Ok(cards),
+            Err(FetchAttemptError::Fatal(msg)) => {
+                return Err(CaduceusError::Other(msg));
+            }
+            Err(err @ FetchAttemptError::Retryable(_)) => {
+                let exhausted = attempt + 1 >= FETCH_MAX_ATTEMPTS;
+                last_err = Some(err);
+                if exhausted {
+                    break;
+                }
+                let backoff = Duration::from_secs(
+                    FETCH_RETRY_BACKOFF_SECS[attempt.min(FETCH_RETRY_BACKOFF_SECS.len() - 1)],
+                );
+                if deadline.saturating_duration_since(Instant::now()) <= backoff {
+                    break;
+                }
+                tokio::time::sleep(backoff).await;
+            }
+        }
+    }
+    Err(last_err
+        .map(FetchAttemptError::into_caduceus)
+        .unwrap_or_else(|| CaduceusError::Other("pricing fetch: attempts exhausted".to_string())))
+}
+
+async fn fetch_pricing_cards_once(
+    base_url: &str,
+    api_key: Option<&str>,
+    timeout: Duration,
+) -> Result<BTreeMap<String, UsdRates>, FetchAttemptError> {
     let http = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(
             crate::github::client::http_helpers::CONNECT_TIMEOUT_SECONDS,
@@ -390,7 +466,7 @@ pub async fn fetch_pricing_cards(
         .redirect(reqwest::redirect::Policy::none())
         .user_agent(format!("caduceus/{}", env!("CARGO_PKG_VERSION")))
         .build()
-        .map_err(|err| CaduceusError::Other(format!("pricing fetch client: {err}")))?;
+        .map_err(|err| FetchAttemptError::Fatal(format!("pricing fetch client: {err}")))?;
     let mut request = http.get(models_url(base_url));
     if let Some(key) = api_key {
         request = request.bearer_auth(key);
@@ -398,16 +474,19 @@ pub async fn fetch_pricing_cards(
     let response = request
         .send()
         .await
-        .map_err(|err| CaduceusError::Other(format!("pricing fetch: {err}")))?;
+        .map_err(|err| FetchAttemptError::Retryable(format!("pricing fetch: {err}")))?;
     let status = response.status();
     if !status.is_success() {
-        return Err(CaduceusError::Other(format!(
-            "pricing fetch: catalog returned HTTP {status}"
-        )));
+        let msg = format!("pricing fetch: catalog returned HTTP {status}");
+        return Err(if status.as_u16() == 429 || status.is_server_error() {
+            FetchAttemptError::Retryable(msg)
+        } else {
+            FetchAttemptError::Fatal(msg)
+        });
     }
     let body = read_capped(response, MAX_CATALOG_BYTES).await?;
     let payload: serde_json::Value = serde_json::from_slice(&body)
-        .map_err(|err| CaduceusError::Other(format!("pricing fetch parse: {err}")))?;
+        .map_err(|err| FetchAttemptError::Fatal(format!("pricing fetch parse: {err}")))?;
     Ok(parse_pricing_cards(&payload))
 }
 
