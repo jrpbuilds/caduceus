@@ -5,9 +5,7 @@ use super::CaduceusError;
 
 impl fmt::Debug for CaduceusError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        // Render via Display, scrubbed through the redaction helper.
-        // This keeps the contract guarantee: Debug never contains
-        // a resolved token.
+        // Every string field goes through `scrub`: Debug must never leak a token.
         let rendered = match self {
             CaduceusError::Config(s) => format!("Config({})", scrub(s)),
             CaduceusError::ConfigMissingSection { path } => {
@@ -331,22 +329,13 @@ impl fmt::Debug for CaduceusError {
 }
 
 impl CaduceusError {
-    /// Wrap a non-token error message in `Other(String)`. This is
-    /// the only public constructor that doesn't already have a
-    /// variant; callers should prefer the typed variants.
+    /// Wrap a non-token message in `Other`; prefer typed variants where one exists.
     pub fn other<S: Into<String>>(message: S) -> Self {
         CaduceusError::Other(message.into())
     }
 
-    /// Map a daemon error to the process exit code announced in
-    /// the CLI contract in `src/cli/mod.rs`.
-    ///
-    /// `run` returns 0 for processed/idle/concurrent/cadence/
-    /// rate-limit/cancelled outcomes and 1 for configuration,
-    /// corruption, invariant, or unrecovered pipeline failures.
-    /// `status` returns 2 for missing state and 1 for corrupt
-    /// state. The CLI host code is responsible for selecting the
-    /// right exit-code policy per command.
+    /// `Cancelled`/`RateLimited` → 0, `NoPublish` delegates to its source,
+    /// everything else → 1. Full CLI code table: `src/cli/mod.rs`.
     pub fn exit_code(&self) -> std::process::ExitCode {
         use std::process::ExitCode;
         match self {
@@ -357,10 +346,8 @@ impl CaduceusError {
         }
     }
 
-    /// Innermost source error: recurses through `NoPublish`
-    /// wrappers so typed variant extractions (e.g. a
-    /// `RateLimited` reset observation) see the failure the
-    /// engine actually hit, not the publication refusal.
+    /// Innermost error: recurses through `NoPublish` so extractions see
+    /// the engine failure, not the publication refusal.
     pub fn source_error(&self) -> &Self {
         match self {
             CaduceusError::NoPublish { source, .. } => source.source_error(),
@@ -369,28 +356,20 @@ impl CaduceusError {
     }
 }
 
-/// Errors produced by the public-voice validator. Kept
-/// separate from [`CaduceusError`] so the validator can run before
-/// a corresponding API mutation has been attempted and report a
-/// precise reason without conflating with daemon-wide errors.
+/// Voice-validator errors, separate from [`CaduceusError`] so the validator
+/// fails before any API mutation with a precise reason.
 #[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
 pub enum VoiceError {
-    /// A configured forbidden term was found in the outbound text.
-    /// The first match is captured — operators see *which* term
-    /// was matched so they can update the allowlist.
+    /// First match only, so the operator sees which term to allowlist.
     #[error("voice: forbidden term matched: {found:?}")]
     Forbidden { found: String },
 
-    /// The outbound text exceeds the documented size limit for the
-    /// channel (PR body, comment, etc.).
     #[error("voice: text exceeds limit of {limit} bytes")]
     TooLong { limit: usize },
 }
 
 impl VoiceError {
-    /// True when the error is purely about the text content; the
-    /// daemon can suppress retry on these and ask the operator to
-    /// adjust the source text.
+    /// Text-content failures: suppress retry; the operator adjusts the source text.
     pub fn is_terminal(&self) -> bool {
         match self {
             VoiceError::Forbidden { .. } => true,
@@ -405,9 +384,7 @@ impl From<std::path::StripPrefixError> for CaduceusError {
     }
 }
 
-// `From<tokio::task::JoinError>` etc. would be added here as the
-// runtime grows. Only conversions that lose no information about the
-// underlying cause land in this impl block.
+// Only conversions that lose no information about the cause land here.
 
 impl From<std::num::ParseIntError> for CaduceusError {
     fn from(err: std::num::ParseIntError) -> Self {
@@ -415,9 +392,8 @@ impl From<std::num::ParseIntError> for CaduceusError {
     }
 }
 
-/// Operator instructions for [`CaduceusError::StoreVersionUnsupported`]
-///. Single source for both backends and both directions so
-/// the wording cannot drift from the tests that assert on it.
+/// Single source for both backends and directions, so the wording cannot
+/// drift from the tests that assert on it.
 pub fn store_version_guidance(newer_file: bool) -> String {
     if newer_file {
         "this state was written by a NEWER caduceus: upgrade the daemon \
