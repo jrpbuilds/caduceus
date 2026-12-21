@@ -14,22 +14,16 @@ use super::auth::{AuthProvider, StaticTokenProvider};
 use super::client_core::Client;
 use super::http_helpers::{header_value, same_origin};
 
-/// Build the auth provider for a config: a configured
-/// `github_app` block yields a [`GitHubAppProvider`] (minting
-/// per-installation tokens against `base_url`); otherwise the
-/// static token chain yields a [`StaticTokenProvider`].
+/// Auth provider for a config: `github_app` yields a
+/// [`GitHubAppProvider`]; otherwise the static token chain
+/// yields a [`StaticTokenProvider`].
 ///
-/// Failure semantics split by credential kind: with a
-/// `github_app` block configured, resolution or construction
-/// failure is a hard `Err` — degrading to no-auth would send
-/// every request unauthenticated (anonymous rate-limit 403s)
-/// behind a single startup warning, and the tick would loop
-/// forever looking like a GitHub outage (the live activation
-/// failure this guards). The git pipe already fails closed on
-/// the same condition (slice 3); the HTTP client now matches
-/// it. Without a `github_app` block, static-chain resolution
-/// failure keeps the pre-App behaviour: warn and continue
-/// unauthenticated — `caduceus doctor` surfaces the cause.
+/// A configured `github_app` block that fails to resolve or
+/// build is a hard `Err` — degrading to no-auth would send
+/// requests unauthenticated, and the anonymous rate-limit 403
+/// loop is indistinguishable from a GitHub outage in the logs.
+/// Without a block, static-chain failure warns and continues
+/// unauthenticated; `caduceus doctor` surfaces the cause.
 pub(super) fn auth_from_config(
     cfg: &Config,
     base_url: &Url,
@@ -59,23 +53,16 @@ pub(super) fn auth_from_config(
     }
 }
 
-/// Build only the GitHub App provider for a config (the git
-/// credential pipe's source). `None` when no `github_app` block
-/// is configured OR when the block is present but the provider
-/// cannot be constructed (PEM load / key parse failure,
-/// unparseable `api_base`) — callers must distinguish the two
-/// via `cfg.github_app` rather than treating `None` alone as
-/// "no App auth" (the git pipe fails closed in the broken
-/// case instead of falling back to the seeded PAT). The HTTP
-/// client surfaces an unparseable `api_base` itself.
+/// GitHub App provider only (git credential pipe). `None` means
+/// no `github_app` block OR a broken one (PEM/key/`api_base`
+/// failure); callers distinguish via `cfg.github_app` — the
+/// pipe fails closed on broken rather than falling back to the
+/// seeded PAT.
 pub(crate) fn app_provider_from_config(cfg: &Config) -> Option<Arc<dyn AuthProvider>> {
     cfg.github_app.as_ref()?;
     let base_url = Url::parse(&cfg.api_base).ok()?;
-    // Construction failure collapses to `None`; with
-    // `cfg.github_app` present callers read that as broken-App
-    // (fail closed), per the doc contract above. Log the cause
-    // here: this is the only place it reaches the logs for
-    // callers that swallow the result.
+    // Log here: callers swallow the result, so this is the only
+    // place the construction cause reaches the logs.
     match auth_from_config(cfg, &base_url) {
         Ok(provider) => provider,
         Err(err) => {
@@ -85,9 +72,6 @@ pub(crate) fn app_provider_from_config(cfg: &Config) -> Option<Arc<dyn AuthProvi
     }
 }
 
-/// Extract the repository named by a `…/repos/{owner}/{repo}/…`
-/// URL path (tolerating an `api_base` path prefix). `None` for
-/// non-repository URLs.
 pub fn repo_from_url(url: &Url) -> Option<crate::review::RepositoryId> {
     let segments: Vec<&str> = url.path_segments()?.collect();
     let start = segments.windows(3).position(|w| w[0] == "repos")?;
@@ -97,13 +81,11 @@ pub fn repo_from_url(url: &Url) -> Option<crate::review::RepositoryId> {
     })
 }
 
-/// Repository identity for `url`: the parsed
-/// `/repos/{owner}/{repo}` identity wins; `hint` fills in only
-/// when the path names its repository without an owner/repo
-/// pair (numeric pagination URLs). Shared by credential
-/// resolution and the 401-refresh lane so both resolve the
-/// identical repository. A partially-empty parsed identity is
-/// NOT masked by the hint.
+/// Parsed `/repos/{owner}/{repo}` identity wins; `hint` fills
+/// in only when the path names a repo without an owner/repo
+/// pair. A partially-empty parsed identity is not masked.
+/// Credential and 401-refresh resolution share this so both
+/// resolve the identical repo.
 fn repo_identity_for_url(
     url: &Url,
     hint: Option<&crate::review::RepositoryId>,
@@ -119,12 +101,10 @@ fn repo_identity_for_url(
     }
 }
 
-/// True when the URL path carries a `repos` segment followed
-/// by at least one more segment — i.e. the request was meant
-/// for a repository even if [`repo_from_url`] could not
-/// extract owner/repo from it. Terminal-`repos` listing
-/// endpoints (`/user/repos`, `/orgs/{org}/repos`) are not
-/// repository requests and stay out of the refusal lane.
+/// True when a `repos` segment has a following segment: the
+/// request targeted a repo even if [`repo_from_url`] could not
+/// parse it. Terminal listings (`/user/repos`) stay out of the
+/// refusal lane.
 pub fn path_has_repos_segment(url: &Url) -> bool {
     url.path_segments()
         .map(|segments| {
@@ -134,14 +114,9 @@ pub fn path_has_repos_segment(url: &Url) -> bool {
         .unwrap_or(false)
 }
 
-/// True when the URL path carries a `repositories` segment
-/// followed by a numeric repository id — the shape GitHub uses
-/// for `Link: rel="next"` pagination URLs of `/repos/{owner}/
-/// {repo}/…` lists (`/repositories/{id}/…`). Such paths name a
-/// repository by number only, so [`repo_from_url`] cannot
-/// extract an identity from them; terminal-`repositories`
-/// endpoints (`/search/repositories`) carry no following
-/// segment and stay out of the refusal lane.
+/// True for numeric-repo pagination paths (`/repositories/{id}/…`),
+/// whose repo [`repo_from_url`] cannot parse. Terminal
+/// `repositories` endpoints stay out of the refusal lane.
 pub fn path_has_repositories_segment(url: &Url) -> bool {
     url.path_segments()
         .map(|segments| {
@@ -156,27 +131,15 @@ pub fn path_has_repositories_segment(url: &Url) -> bool {
 }
 
 impl Client {
-    /// Bearer credential for the repository named by `url`'s
-    /// `/repos/{owner}/{repo}/…` path, resolved asynchronously
-    /// through the configured provider. URLs without a repo
-    /// segment resolve against an empty identity — under a
-    /// GitHub App provider that fails closed (no credential)
-    /// unless an installation is pinned.
+    /// Bearer for `url`'s repo, resolved async. Non-repo URLs
+    /// resolve against an empty identity (fail-closed under App
+    /// auth unless an installation is pinned).
     ///
-    /// Under a GitHub App provider, any repository request
-    /// that resolves no credential is refused with an error
-    /// instead of going out unauthenticated — whatever the
-    /// reason resolution yielded none: an unparseable
-    /// repository (a `repos` segment with no owner/repo), a
-    /// repository owned by no installation, or a failed
-    /// mint/resolve/exchange inside the provider. The
-    /// anonymous rate-limit 403 loop is indistinguishable
-    /// from a GitHub outage in the logs, so the request never
-    /// leaves the process (#689). A pinned installation
-    /// answers the empty identity, so pinned configs keep
-    /// carriage everywhere; genuinely non-repository URLs
-    /// keep the quiet fail-closed path (no credential, no
-    /// error), and static providers are unaffected.
+    /// Under App auth, a repo request resolving no credential is
+    /// refused instead of sent unauthenticated — the anonymous
+    /// 403 loop is indistinguishable from an outage in the logs.
+    /// Pinned installations answer the empty identity; static
+    /// providers are unaffected.
     async fn bearer_for_url(
         &self,
         url: &Url,
@@ -185,22 +148,8 @@ impl Client {
         let Some(auth) = self.auth.as_ref() else {
             return Ok(None);
         };
-        // Parsed-URL identity always wins. The caller-supplied
-        // hint is a fallback for URLs that name their repository
-        // without an owner/repo pair — `Link: rel="next"`
-        // pagination serializes as `/repositories/{id}/…`, which
-        // `repo_from_url` cannot parse (CAD-152). A partially
-        // empty parsed identity is NOT masked by the hint: it
-        // stays on the refusal lane below.
         let repo = repo_identity_for_url(url, hint);
         let token = auth.bearer_for_repo(&repo).await;
-        // A repository URL that resolves no credential goes out
-        // unauthenticated — the anonymous rate-limit 403 loop.
-        // Construction guarantees an App provider exists when
-        // github_app is configured, so `None` here means
-        // provider-side resolution failed for this repo; name it
-        // instead of failing silently. (Empty-identity / non-repo
-        // URLs keep the quiet fail-closed path.)
         if token.is_none() && (!repo.owner.is_empty() || !repo.repo.is_empty()) {
             tracing::warn!(
                 event = "github_app_token_resolution_none",
@@ -209,20 +158,6 @@ impl Client {
                 "no installation credential resolved for repository; refusing unauthenticated request under App auth"
             );
         }
-        // Under App auth, a repository request with no
-        // credential never leaves the process — whatever the
-        // reason resolution yielded none: an unparseable
-        // repository (`repos` segment present, no owner/repo
-        // — #689 residual (a)), a repository owned by no
-        // installation, an empty owner/repo part (the
-        // provider fails those closed locally, without HTTP
-        // or a log line), or a failed mint/resolve/exchange
-        // inside the provider. Each refusal names the path
-        // (and repo, when parsed) so the caller's error log
-        // makes the cause diagnosable in one line. Genuinely
-        // non-repository URLs (no identity, no `repos`
-        // segment) keep the quiet fail-closed path below —
-        // pinned slice-2 behavior for credential-free calls.
         if token.is_none() && auth.is_github_app() {
             if repo.owner.is_empty() && repo.repo.is_empty() && path_has_repos_segment(url) {
                 return Err(CaduceusError::Other(format!(
@@ -231,18 +166,10 @@ impl Client {
                     url.path()
                 )));
             }
-            // Numeric-repository paths (`/repositories/{id}/…`)
-            // name a repository by id only: no identity parses,
-            // and without a caller hint no credential can
-            // resolve. Refuse loudly instead of sending the
-            // request unauthenticated — this is the CAD-152
-            // pagination shape, and the refusal is the safety
-            // net for any paginator that forgets its hint.
-            // Hop-0 only by construction: this fn runs solely
-            // from `attach_bearer`, which `get_url` calls at
-            // hop 0 — redirect hops (e.g. repository-transfer
-            // 301s to `/repositories/{id}`) never reach here, so
-            // transfer detection is unaffected.
+            // Numeric-repo path: no identity parses, so no
+            // credential resolves without a hint. Hop-0 only
+            // (via `attach_bearer` from `get_url`); redirect
+            // hops never reach here.
             if repo.owner.is_empty() && repo.repo.is_empty() && path_has_repositories_segment(url) {
                 return Err(CaduceusError::Other(format!(
                     "github_app: refusing unauthenticated request to \
@@ -265,24 +192,16 @@ impl Client {
         Ok(token)
     }
 
-    /// Whether this client's credential is a GitHub App
-    /// provider (per-installation minting) — the providers
-    /// whose silent unauthenticated fallback the transport
-    /// must never permit (#689).
+    /// App providers must never fall back unauthenticated.
     fn is_github_app_auth(&self) -> bool {
         self.auth.as_ref().is_some_and(|auth| auth.is_github_app())
     }
 
-    /// Attach the resolved bearer credential for `url` to
-    /// `headers`, returning the token attached (if any) so
-    /// callers can drive the 401 refresh lane (R29/S3.1a).
-    /// Same-origin only: credentials are never sent
-    /// off-origin. Under a GitHub App provider a cross-origin
-    /// request is refused with an error rather than sent
-    /// unauthenticated (#689 residual (b)) — previously the
-    /// origin gate skipped credential attachment silently,
-    /// reproducing the anonymous 403 loop with no provider
-    /// warning. Other providers keep the quiet legacy skip.
+    /// Attach `url`'s bearer to `headers`, returning the token
+    /// attached so callers can drive the 401 refresh lane.
+    /// Same-origin only. Under App auth a cross-origin request
+    /// is refused rather than sent unauthenticated; other
+    /// providers keep the quiet skip.
     pub(super) async fn attach_bearer(
         &self,
         headers: &mut HeaderMap,
@@ -310,15 +229,12 @@ impl Client {
         Ok(None)
     }
 
-    /// Refresh-once lane for a 401 (R29/S3.1a): under App auth,
-    /// invalidate the installation token that produced
+    /// Refresh-once after a 401: under App auth, evict
     /// `rejected` and resolve a fresh credential for `url`'s
-    /// repository. Returns `None` — the caller surfaces the
-    /// original 401 — for non-App providers (the PAT path is
-    /// unchanged), when the provider cannot mint a replacement
-    /// (the mint endpoint itself is never retried), or when
-    /// the replacement equals `rejected`. Never logs
-    /// credential material.
+    /// repo. `None` (caller surfaces the original 401) for
+    /// non-App providers, when no replacement can be minted
+    /// (the mint endpoint is never retried), or when it equals
+    /// `rejected`. Never logs credentials.
     pub(super) async fn refreshed_bearer_after_401(
         &self,
         url: &Url,

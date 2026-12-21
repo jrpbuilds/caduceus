@@ -14,15 +14,9 @@ use super::http_helpers::{
 use super::response::Response;
 
 impl Client {
-    /// POST a JSON body to *url_path* under the configured
-    /// `api_base`. The response is returned verbatim — no
-    /// caching (writes are not idempotent from the
-    /// server's perspective) and no automatic redirect
-    /// walk (a 201 must be the *original* response). The
-    /// function applies the canonical `User-Agent`,
-    /// `Accept`, `X-GitHub-Api-Version`, and
-    /// `Authorization: Bearer …` headers; the body is sent
-    /// as `application/json`.
+    /// POST JSON to *url_path* under `api_base`; response
+    /// verbatim. No caching (writes are not idempotent) and
+    /// no redirect walk (a 201 must be the original response).
     pub async fn post(
         &self,
         url_path: &str,
@@ -38,9 +32,6 @@ impl Client {
         self.post_url(&url, accept, body).await
     }
 
-    /// Same as [`Client::post`] but with a fully-qualified URL.
-    /// Used when the orchestrator already has the post URL
-    /// in hand (e.g. from a Link header).
     pub async fn post_url(&self, url: &Url, accept: &str, body: &[u8]) -> CaduceusResult<Response> {
         let mut headers = HeaderMap::new();
         headers.insert(
@@ -60,14 +51,10 @@ impl Client {
             header_value("application/json"),
         );
         let mut sent_bearer = self.attach_bearer(&mut headers, url, None).await?;
-        // Refresh-retry-once (R29/S3.1b): a 401 means the
-        // server refused the credential before processing
-        // the request, so replaying this POST body exactly
-        // once with a refreshed token cannot duplicate the
-        // create. Every other outcome — success, 5xx,
-        // transport error — is never retried (no double-send
-        // exposure); a second 401 surfaces below as an
-        // error, never a loop.
+        // Refresh-once: a 401 means the credential was refused
+        // before processing, so replaying once with a fresh
+        // token cannot duplicate the create. Any other outcome
+        // (incl. a second 401) surfaces below — never retried.
         let mut refresh_attempted = false;
         loop {
             let response = self
@@ -114,10 +101,7 @@ impl Client {
         }
     }
 
-    /// PATCH a JSON body to *url_path* under the configured
-    /// `api_base`. Follows the same pattern as [`Client::post`]
-    /// but uses the HTTP PATCH method. Returns the response
-    /// verbatim on 2xx or 304.
+    /// PATCH JSON to *url_path*; response verbatim on 2xx or 304.
     pub async fn patch(
         &self,
         url_path: &str,
@@ -133,7 +117,6 @@ impl Client {
         self.patch_url(&url, accept, body).await
     }
 
-    /// Same as [`Client::patch`] but with a fully-qualified URL.
     pub async fn patch_url(
         &self,
         url: &Url,
@@ -158,10 +141,8 @@ impl Client {
             header_value("application/json"),
         );
         let mut sent_bearer = self.attach_bearer(&mut headers, url, None).await?;
-        // Refresh-retry-once (R29/S3.1a): a 401 invalidates the
-        // cached installation token, re-mints, and replays this
-        // PATCH exactly once; a second 401 surfaces below as an
-        // error — never a loop.
+        // Refresh-once (see `post`): a 401 replays this PATCH
+        // exactly once; a second 401 surfaces as an error.
         let mut refresh_attempted = false;
         loop {
             let response = self
@@ -208,10 +189,7 @@ impl Client {
         }
     }
 
-    /// DELETE the resource at *url_path* under the configured
-    /// `api_base`. Follows the same pattern as [`Client::post`]
-    /// but uses the HTTP DELETE method. Returns the response
-    /// verbatim on 2xx or 304 (204 No Content is a valid success).
+    /// DELETE *url_path*; response verbatim on 2xx or 304 (204 succeeds).
     pub async fn delete(&self, url_path: &str, accept: &str) -> CaduceusResult<Response> {
         let (path_only, query) = split_query(url_path);
         let mut url = self.base_url.clone();
@@ -222,11 +200,9 @@ impl Client {
         self.delete_url(&url, accept).await
     }
 
-    /// Remove a label from an issue. Builds the encoded
-    /// `DELETE /repos/{owner}/{repo}/issues/{number}/labels/{label}`
-    /// path and delegates to [`Client::delete`]. Callers own the
-    /// best-effort policy (204 succeeds; 404 and other failures are
-    /// returned as `Err`).
+    /// Remove a label via the encoded labels `DELETE`. Callers
+    /// own the best-effort policy: 204 succeeds; 404 and other
+    /// failures return `Err`.
     pub async fn remove_issue_label(
         &self,
         owner: &str,
@@ -239,7 +215,6 @@ impl Client {
         self.delete(&path, ACCEPT_VALUE).await
     }
 
-    /// Same as [`Client::delete`] but with a fully-qualified URL.
     pub async fn delete_url(&self, url: &Url, accept: &str) -> CaduceusResult<Response> {
         let mut headers = HeaderMap::new();
         headers.insert(
@@ -255,10 +230,9 @@ impl Client {
             header_value(GITHUB_API_VERSION_VALUE),
         );
         let mut sent_bearer = self.attach_bearer(&mut headers, url, None).await?;
-        // Refresh-retry-once (R29/S3.1a): DELETE is idempotent,
-        // so a 401 invalidates the cached installation token,
-        // re-mints, and replays this DELETE exactly once; a
-        // second 401 surfaces below as an error — never a loop.
+        // Refresh-once (see `post`): DELETE is idempotent, so
+        // a 401 replays it exactly once; a second 401 surfaces
+        // as an error.
         let mut refresh_attempted = false;
         loop {
             let response = self
@@ -304,13 +278,9 @@ impl Client {
         }
     }
 
-    /// Refuse to enable auto-merge on a pull request. This is the
-    /// runtime defence for ("Never auto-merge"). Every code
-    /// path that would call the GitHub merge API must route through
-    /// this method first — it always returns an error.
-    ///
-    /// The returned error carries the contract message from
-    /// (see `src/state/checkpoints.rs`).
+    /// Always errors: runtime defence against enabling
+    /// auto-merge. Every path that would call the GitHub merge
+    /// API must route through this first.
     pub fn enable_auto_merge(&self) -> CaduceusResult<()> {
         crate::runtime::audit::refuse_auto_merge()
     }
