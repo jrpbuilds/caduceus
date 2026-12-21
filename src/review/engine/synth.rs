@@ -104,6 +104,7 @@ pub fn scrub_blob_field_capped(text: &str, secret: Option<&str>, max: usize) -> 
     truncate_bytes(&patterned, max)
 }
 
+/// Char-boundary-safe truncation to at most `max` bytes.
 pub fn truncate_bytes(text: &str, max: usize) -> String {
     if text.len() <= max {
         return text.to_string();
