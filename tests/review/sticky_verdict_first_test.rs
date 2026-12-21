@@ -1162,7 +1162,7 @@ impl ChatClient for SynthUsageClient824 {
 }
 
 fn scripted824_footer_client() -> SynthUsageClient824 {
-    let mut tool_resp = ChatResponse {
+    let tool_resp = ChatResponse {
         content: None,
         raw_message: None,
         tool_calls: vec![ToolCall {

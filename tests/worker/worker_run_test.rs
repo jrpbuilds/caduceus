@@ -920,7 +920,7 @@ async fn binary_worker_run_stamps_usd_meta_from_wire_posture() {
     assert!(capture_pooled > 0, "capture must carry pooled judged USD");
 }
 
-#[test]
+#[tokio::test]
 async fn worker_run_stamps_usd_from_fetched_posture_wire() {
     // #824 AC2: cache → merged map → wire → worker meta. The
     // fetched leg proves a card that exists ONLY in the

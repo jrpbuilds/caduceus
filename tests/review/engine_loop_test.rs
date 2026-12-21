@@ -5379,7 +5379,7 @@ async fn fetched_only_rates_stamp_judged_usd_in_process() {
     // no USD, proving the stamps above came from fetched cards.
     let bare_cfg = load824_cfg("usd824-bare", "  enabled: false\n", None, &gateway.uri());
     assert!(
-        review_usd_rates(&bare_cfg).map_or(true, |m| m.is_empty()),
+        review_usd_rates(&bare_cfg).is_none_or(|m| m.is_empty()),
         "control config carries no rate cards"
     );
     let client = scripted824_client();
