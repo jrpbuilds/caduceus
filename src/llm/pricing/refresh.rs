@@ -4,15 +4,10 @@ use super::cache::{load_pricing_cache, store_pricing_cache, CachedPricing};
 use super::fetch::{fetch_pricing_cards, note_failed_attempt, refresh_throttled, FETCH_TIMEOUT};
 use crate::infra::config::{AutoReviewConfig, UsdRateSource};
 
-/// Merge cache cards into an auto-review block's resolved
-/// rates map under the precedence rule: entries sourced from
-/// the config override are pinned and never overwritten,
-/// and a stale gateway card never overwrites a registry
-/// entry (#823 precedence: fresh gateway > registry >
-/// stale gateway); every other entry takes the cache card
-/// (fresh or stale — stale still binds) and its source
-/// stamp follows the cache's freshness. Models absent from
-/// the cache keep whatever they had.
+/// Merge cache cards: override-sourced entries are pinned and a
+/// stale gateway card never overwrites a registry entry (a fresh
+/// one does). Every other entry takes the cache card — stale still
+/// binds — stamped with the cache's freshness.
 pub fn apply_pricing_cache(ar: &mut AutoReviewConfig, cache: &CachedPricing) {
     let source = if cache.is_fresh(chrono::Utc::now().timestamp()) {
         UsdRateSource::Fetched {
@@ -38,27 +33,20 @@ pub fn apply_pricing_cache(ar: &mut AutoReviewConfig, cache: &CachedPricing) {
     }
 }
 
-/// Refresh the on-disk gateway pricing cache when the daemon's
-/// USD governor needs it, then apply the resulting cache to
-/// this tick's in-memory resolved map. The refresh leg runs
-/// only when a USD ceiling is set (the one configuration
-/// whose resolution depends on fetched cards), the cache is
-/// missing or older than the TTL, and the failed-attempt
-/// throttle has expired. Best-effort by design — every
-/// failure keeps the previous cache file (stale still binds)
-/// and logs once per attempt; a persist failure still
-/// applies the fetched cards for this tick (and throttles
-/// the retry); never fails the tick. The apply leg matters
-/// because the long-lived loop reuses one startup-loaded
-/// `Config`: without it a successful refetch would only take
-/// effect at the next process restart.
+/// Refresh the gateway cache when needed, then apply it here: the
+/// long-lived loop reuses one startup-loaded `Config`, so a refetch
+/// would otherwise wait for the next restart. Runs only with a USD
+/// ceiling set (whose resolution depends on fetched cards), when
+/// the cache is missing or past TTL, and once the throttle expires.
+/// Best-effort — failures keep the previous cache (stale still
+/// binds), never fail the tick, and a persist failure still applies
+/// this tick's fetched cards.
 pub async fn maybe_refresh_pricing_cache(cfg: &mut crate::infra::config::Config) {
     if crate::infra::config::review_usd_ceiling_micro(cfg).is_none() {
         return;
     }
-    // One cache read per tick: the apply leg below consumes
-    // this copy (or the freshly fetched replacement) instead
-    // of re-reading the file.
+    // One read per tick: the apply leg consumes this copy or its
+    // fetched replacement instead of re-reading the file.
     let mut cache = load_pricing_cache(&cfg.state_dir);
     if let Some(base_url) = cfg
         .llm
@@ -84,10 +72,8 @@ pub async fn maybe_refresh_pricing_cache(cfg: &mut crate::infra::config::Config)
                         );
                         note_failed_attempt();
                     }
-                    // Apply from the fetched value below, not
-                    // the file: a persist failure must not
-                    // discard fresh cards for this tick
-                    // (mirrors the load-time startup fetch).
+                    // Apply the fetched value, not the file: a persist
+                    // failure must not discard this tick's fresh cards.
                     cache = Some(fresh);
                 }
                 Ok(_) => {
@@ -114,13 +100,9 @@ pub async fn maybe_refresh_pricing_cache(cfg: &mut crate::infra::config::Config)
         }
     }
 
-    // Registry leg (#823 models.dev fallback): refresh the
-    // registry cache when missing or older than its 7d TTL
-    // (own failure throttle — a registry outage never delays
-    // the gateway refresh above), then apply fresh registry
-    // cards to stage models still unresolved ahead of the
-    // stale tier. Best-effort like the gateway leg: every
-    // failure keeps the previous registry cache file.
+    // Registry leg: refresh on missing/TTL expiry under its own
+    // throttle (a registry outage never delays the gateway leg),
+    // then apply. Best-effort: failures keep the previous file.
     let mut registry_cache = crate::llm::registry::load_registry_cache(&cfg.state_dir);
     let registry_now = chrono::Utc::now().timestamp();
     let registry_needs = match &registry_cache {

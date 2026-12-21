@@ -8,24 +8,20 @@ use super::catalog::{models_url, parse_pricing_cards};
 use crate::infra::config::UsdRates;
 use crate::infra::error::{CaduceusError, CaduceusResult};
 
-/// Bounded fetch: total timeout and body cap for the catalog
-/// read (the catalog is small; completions' longer timeouts and
-/// retry ladder do not apply to a background refresh).
+/// Bounded fetch: total timeout and body cap for the catalog read
+/// (the catalog is small; completions' retry ladder does not apply).
 pub(super) const FETCH_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_CATALOG_BYTES: u64 = 8 * 1024 * 1024;
 
-/// Process-wide failed-refresh throttle: after a failed attempt
-/// the next tick-driven retry waits this long (a down gateway
-/// must not be hammered once per poll forever). Success clears
-/// it implicitly via the freshened cache age.
+/// Failed-refresh throttle: a down gateway must not be hammered
+/// once per poll forever. A success clears it via the freshened cache age.
 const RETRY_NOT_BEFORE_SECS: u64 = 3600;
 
 static LAST_FAILED_ATTEMPT: Mutex<Option<Instant>> = Mutex::new(None);
 
-/// One fetch attempt's failure class (#831): transport and
-/// 429/5xx failures are transient-blip candidates for the
-/// bounded retry; everything else (other 4xx, parse, size
-/// cap, client construction) is permanent for this load.
+/// Failure class: transport and 429/5xx are transient candidates
+/// for the bounded retry; everything else (other 4xx, parse, size
+/// cap, client construction) fails this load immediately.
 enum FetchAttemptError {
     Retryable(String),
     Fatal(String),
@@ -61,30 +57,24 @@ async fn read_capped(
     Ok(body)
 }
 
-/// Bounded startup-fetch retry (#831): at most this many
-/// attempts, with short fixed backoff between them, and the
-/// whole sequence capped by an explicit total budget
-/// (`timeout * attempts + backoff sum`) so retries can never
-/// multiply worst-case daemon/doctor start delay beyond the
-/// stated bound. Only transient failures retry (send/transport
-/// errors, HTTP 429/5xx); permanent ones fail immediately.
+/// Bounded retry: at most this many attempts with short fixed
+/// backoff, the whole sequence capped by an explicit total budget
+/// (`timeout * attempts + backoff sum`) so retries cannot multiply
+/// worst-case start delay. Only transient failures retry.
 const FETCH_MAX_ATTEMPTS: usize = 3;
 const FETCH_RETRY_BACKOFF_SECS: &[u64] = &[1, 2];
 
-/// GET the models catalog with the chat client's discipline:
-/// same Bearer key (scrub-registered at client construction in
-/// the daemon paths that build one; registration is idempotent
-/// and re-done here), redirects never followed, bounded body,
-/// short timeout, bounded transient retry (#831).
+/// GET the catalog with the chat client's discipline: same Bearer
+/// key (scrub-registered here; idempotent), redirects never
+/// followed, bounded body, short timeout, bounded transient retry.
+/// The keyed `/v1/models` shape only; the keyless catalog is not probed.
 pub async fn fetch_pricing_cards(
     base_url: &str,
     api_key: Option<&str>,
     timeout: Duration,
 ) -> CaduceusResult<BTreeMap<String, UsdRates>> {
-    // B10 parity with the chat client: never attach the Bearer
-    // key to a base URL the gateway policy would refuse
-    // (cleartext public hosts, userinfo, endpoint-as-base).
-    // Reasons are static strings — no raw input echoed.
+    // Never attach the Bearer key to a base URL the gateway policy
+    // would refuse; reasons stay static (no raw input echoed).
     crate::llm::client::validate_gateway_base_url(base_url).map_err(|reason| {
         CaduceusError::Other(format!(
             "pricing fetch: refusing unvalidated gateway base URL: {reason}"
@@ -176,9 +166,6 @@ pub(crate) fn refresh_throttled() -> bool {
     matches!(*guard, Some(at) if at.elapsed() < Duration::from_secs(RETRY_NOT_BEFORE_SECS))
 }
 
-/// Test seam (house `*_for_tests` pattern): clear the
-/// failed-refresh throttle so serial refresh tests are
-/// order-independent.
 #[doc(hidden)]
 pub fn reset_refresh_throttle_for_tests() {
     let mut guard = LAST_FAILED_ATTEMPT
@@ -194,11 +181,9 @@ pub(crate) fn note_failed_attempt() {
     *guard = Some(Instant::now());
 }
 
-/// Synchronous catalog fetch for the config-load startup leg
-/// (see the resolver merge in `infra::config`): config load is
-/// sync and runs pre-runtime on daemon paths, so the async
-/// fetch executes on a scoped thread with its own
-/// current-thread runtime — never nested inside a caller's
+/// Sync shim for the config-load startup leg: config load is sync
+/// and pre-runtime, so the async fetch runs on a scoped thread with
+/// its own current-thread runtime — never nested inside a caller's
 /// runtime. Same discipline as [`fetch_pricing_cards`].
 pub fn fetch_pricing_cards_sync(
     base_url: &str,
@@ -207,9 +192,8 @@ pub fn fetch_pricing_cards_sync(
     fetch_pricing_cards_sync_with_timeout(base_url, api_key, FETCH_TIMEOUT)
 }
 
-/// [`fetch_pricing_cards_sync`] with a caller-supplied
-/// timeout — the startup leg's shared-budget share (#823:
-/// gateway + registry fetches divide one ≤30s budget).
+/// [`fetch_pricing_cards_sync`] with a caller-supplied timeout:
+/// the startup leg's fetches share one budget, divided by the caller.
 pub fn fetch_pricing_cards_sync_with_timeout(
     base_url: &str,
     api_key: Option<&str>,
