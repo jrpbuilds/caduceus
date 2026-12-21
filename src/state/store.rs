@@ -116,7 +116,18 @@ use crate::infra::error::{store_version_guidance, CaduceusError, CaduceusResult}
 ///   exists without the column. JSON counterpart needs no
 ///   envelope bump: the field is additive `#[serde(default)]`
 ///   on the v1-born `review_state.json` entries.
-pub const SCHEMA_VERSION: i64 = 11;
+///
+/// ## v12
+///
+/// - `review_state` gains the nine PR-A1a check-lane columns
+///   (`check_state` … `check_next_attempt_at`): the pure
+///   check-lifecycle FSM state, additive `#[serde(default)]` +
+///   skip-at-default on the JSON side (envelope stays 1, v9/v11
+///   precedent). The v11→v12 step is CONDITIONAL like v10→v11:
+///   a pre-v8 store reaches the step before `apply_schema` has
+///   created `review_state`, so the step ALTERs per missing
+///   column only when the table exists.
+pub const SCHEMA_VERSION: i64 = 12;
 
 /// The last schema version that is deliberately rejected instead of
 /// migrated. Keeping this explicit prevents a future schema bump from
@@ -248,6 +259,15 @@ CREATE TABLE IF NOT EXISTS review_state (
     publication_attempt_count INTEGER NOT NULL DEFAULT 0,
     next_publish_at TEXT,
     last_publish_error TEXT,
+    check_state TEXT NOT NULL DEFAULT 'never_started',
+    check_head_sha TEXT,
+    check_run_id INTEGER,
+    check_review_generation INTEGER,
+    check_conclusion TEXT,
+    check_last_error TEXT,
+    check_last_error_class TEXT,
+    check_attempt_count INTEGER NOT NULL DEFAULT 0,
+    check_next_attempt_at TEXT,
     PRIMARY KEY (owner, repo, pull_request)
 );
 
@@ -531,6 +551,12 @@ const SQLITE_MIGRATIONS: &[Migration] = &[
         label: "review_state last_published_verdict column",
         apply: m_v10_v11,
     },
+    Migration {
+        from: 11,
+        to: 12,
+        label: "review_state check-lane columns",
+        apply: m_v11_v12,
+    },
 ];
 
 /// Validate the registry's chain invariants (D1/D4): steps are strictly
@@ -797,6 +823,59 @@ fn m_v10_v11(tx: &Transaction) -> CaduceusResult<()> {
     if !has_column {
         tx.execute_batch("ALTER TABLE review_state ADD COLUMN last_published_verdict TEXT;")
             .map_err(|e| CaduceusError::Other(format!("v10→v11 ALTER review_state: {e}")))?;
+    }
+    Ok(())
+}
+
+/// Migrate from schema v11 to v12: add the nine PR-A1a check-lane
+/// columns to `review_state`. CONDITIONAL like `m_v10_v11`: a
+/// pre-v8 store reaches this step before `apply_schema` has
+/// created `review_state`, so the step is a no-op when the table
+/// is absent (the v12 `SCHEMA_SQL` shape creates it afterwards).
+/// Per-column probing makes a partially pre-seeded shape
+/// idempotent.
+fn m_v11_v12(tx: &Transaction) -> CaduceusResult<()> {
+    let table_exists: bool = tx
+        .query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type='table'
+             AND name='review_state'",
+            [],
+            |r| r.get::<_, i64>(0),
+        )
+        .map(|n| n > 0)
+        .map_err(|e| CaduceusError::Other(format!("v11→v12 probe: {e}")))?;
+    if !table_exists {
+        return Ok(());
+    }
+    let existing: Vec<String> = tx
+        .prepare("PRAGMA table_info(review_state)")
+        .map_err(|e| CaduceusError::Other(format!("v11→v12 pragma: {e}")))?
+        .query_map([], |r| r.get::<_, String>(1))
+        .map_err(|e| CaduceusError::Other(format!("v11→v12 pragma query: {e}")))?
+        .filter_map(|c| c.ok())
+        .collect();
+    let missing: &[(&str, &str)] = &[
+        ("check_state", "TEXT NOT NULL DEFAULT 'never_started'"),
+        ("check_head_sha", "TEXT"),
+        ("check_run_id", "INTEGER"),
+        ("check_review_generation", "INTEGER"),
+        ("check_conclusion", "TEXT"),
+        ("check_last_error", "TEXT"),
+        ("check_last_error_class", "TEXT"),
+        ("check_attempt_count", "INTEGER NOT NULL DEFAULT 0"),
+        ("check_next_attempt_at", "TEXT"),
+    ];
+    let mut batch = String::new();
+    for (column, ddl) in missing {
+        if !existing.iter().any(|c| c.as_str() == *column) {
+            batch.push_str(&format!(
+                "ALTER TABLE review_state ADD COLUMN {column} {ddl};"
+            ));
+        }
+    }
+    if !batch.is_empty() {
+        tx.execute_batch(&batch)
+            .map_err(|e| CaduceusError::Other(format!("v11→v12 ALTER review_state: {e}")))?;
     }
     Ok(())
 }

@@ -565,6 +565,14 @@ impl ReviewStore {
                     existing_state.publication_attempt_count = 0;
                     existing_state.next_publish_at = None;
                     existing_state.last_publish_error = None;
+                    // Reset the check lane for the successor
+                    // generation in the same atomic section. A1c
+                    // must supersede/sweep the previous check run
+                    // upstream BEFORE this reset lands — the reset
+                    // drops the old run id, and the orphan sweep
+                    // needs the pre-reset binding.
+                    crate::review::CheckFields::reset_for_generation(generation)
+                        .apply_to(existing_state);
                     generation
                 }
                 None => {
@@ -1040,6 +1048,8 @@ impl ReviewStore {
                     existing_state.publication_attempt_count = 0;
                     existing_state.next_publish_at = None;
                     existing_state.last_publish_error = None;
+                    crate::review::CheckFields::reset_for_generation(new_generation)
+                        .apply_to(existing_state);
                 }
                 None => {
                     // No sidecar yet: create a fresh Pending state row
@@ -1863,7 +1873,10 @@ fn load_state_map_sqlite(
             "SELECT owner, repo, pull_request, last_reviewed_head_sha, last_verdict,
                     last_reviewed_at, sticky_comment_id, last_run_id, review_generation,
                     publication_state, publication_attempt_count, next_publish_at,
-                    last_publish_error, last_published_verdict
+                    last_publish_error, last_published_verdict, check_state,
+                    check_head_sha, check_run_id, check_review_generation,
+                    check_conclusion, check_last_error, check_last_error_class,
+                    check_attempt_count, check_next_attempt_at
              FROM review_state",
         )
         .map_err(|e| corrupt(&db_path, format!("cannot prepare review_state select: {e}")))?;
@@ -1884,6 +1897,15 @@ fn load_state_map_sqlite(
                 row.get::<_, Option<String>>(11)?,
                 row.get::<_, Option<String>>(12)?,
                 row.get::<_, Option<String>>(13)?,
+                row.get::<_, String>(14)?,
+                row.get::<_, Option<String>>(15)?,
+                row.get::<_, Option<i64>>(16)?,
+                row.get::<_, Option<i64>>(17)?,
+                row.get::<_, Option<String>>(18)?,
+                row.get::<_, Option<String>>(19)?,
+                row.get::<_, Option<String>>(20)?,
+                row.get::<_, i64>(21)?,
+                row.get::<_, Option<String>>(22)?,
             ))
         })
         .map_err(|e| corrupt(&db_path, format!("cannot read review_state: {e}")))?;
@@ -1905,6 +1927,15 @@ fn load_state_map_sqlite(
             next_publish_at,
             last_publish_error,
             last_published_verdict,
+            check_state,
+            check_head_sha,
+            check_run_id,
+            check_review_generation,
+            check_conclusion,
+            check_last_error,
+            check_last_error_class,
+            check_attempt_count,
+            check_next_attempt_at,
         ) = row.map_err(|e| corrupt(&db_path, format!("cannot decode review state row: {e}")))?;
         let pr = parse_pr_u64(pull_request).map_err(|e| corrupt(&db_path, e.to_string()))?;
         let last_verdict = match last_verdict.as_deref() {
@@ -1935,6 +1966,38 @@ fn load_state_map_sqlite(
             ),
             None => None,
         };
+        let check_state =
+            enum_label::<crate::review::CheckState>(&check_state, "check_state", &db_path)?;
+        let check_conclusion = match check_conclusion.as_deref() {
+            None => None,
+            Some(label) => Some(enum_label::<crate::review::CheckConclusion>(
+                label,
+                "check_conclusion",
+                &db_path,
+            )?),
+        };
+        let check_last_error_class = match check_last_error_class.as_deref() {
+            None => None,
+            Some(label) => Some(enum_label::<crate::review::CheckLaneErrorClass>(
+                label,
+                "check_last_error_class",
+                &db_path,
+            )?),
+        };
+        let check_run_id = match check_run_id {
+            Some(v) => Some(
+                u64::try_from(v)
+                    .map_err(|_| corrupt(&db_path, format!("negative check_run_id {v}")))?,
+            ),
+            None => None,
+        };
+        let check_review_generation =
+            match check_review_generation {
+                Some(v) => Some(u64::try_from(v).map_err(|_| {
+                    corrupt(&db_path, format!("negative check_review_generation {v}"))
+                })?),
+                None => None,
+            };
         let state = ReviewState {
             repository: repository_from_columns(&owner, &repo),
             pull_request: pr,
@@ -1957,6 +2020,19 @@ fn load_state_map_sqlite(
                 &db_path,
             )?,
             last_publish_error,
+            check_state,
+            check_head_sha,
+            check_run_id,
+            check_review_generation,
+            check_conclusion,
+            check_last_error,
+            check_last_error_class,
+            check_attempt_count: check_attempt_count.max(0) as u32,
+            check_next_attempt_at: parse_optional_timestamp(
+                check_next_attempt_at,
+                "check_next_attempt_at",
+                &db_path,
+            )?,
         };
         validated_review_state(&state).map_err(|e| corrupt(&db_path, e.to_string()))?;
         let key = review_state_key(&state.repository, state.pull_request);
@@ -1987,8 +2063,12 @@ pub(crate) fn persist_state_map_sqlite(
              (owner, repo, pull_request, last_reviewed_head_sha, last_verdict,
               last_reviewed_at, sticky_comment_id, last_run_id, review_generation,
               publication_state, publication_attempt_count, next_publish_at,
-              last_publish_error, last_published_verdict)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
+              last_publish_error, last_published_verdict, check_state,
+              check_head_sha, check_run_id, check_review_generation,
+              check_conclusion, check_last_error, check_last_error_class,
+              check_attempt_count, check_next_attempt_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14,
+                     ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23)
              ON CONFLICT(owner, repo, pull_request) DO UPDATE SET
                 last_reviewed_head_sha = excluded.last_reviewed_head_sha,
                 last_verdict = excluded.last_verdict,
@@ -2000,7 +2080,16 @@ pub(crate) fn persist_state_map_sqlite(
                 publication_attempt_count = excluded.publication_attempt_count,
                 next_publish_at = excluded.next_publish_at,
                 last_publish_error = excluded.last_publish_error,
-                last_published_verdict = excluded.last_published_verdict",
+                last_published_verdict = excluded.last_published_verdict,
+                check_state = excluded.check_state,
+                check_head_sha = excluded.check_head_sha,
+                check_run_id = excluded.check_run_id,
+                check_review_generation = excluded.check_review_generation,
+                check_conclusion = excluded.check_conclusion,
+                check_last_error = excluded.check_last_error,
+                check_last_error_class = excluded.check_last_error_class,
+                check_attempt_count = excluded.check_attempt_count,
+                check_next_attempt_at = excluded.check_next_attempt_at",
             params![
                 state.repository.owner.to_lowercase(),
                 state.repository.repo.to_lowercase(),
@@ -2028,6 +2117,28 @@ pub(crate) fn persist_state_map_sqlite(
                         .unwrap_or_default()
                         .trim_matches('"')
                         .to_string()),
+                serde_json::to_string(&state.check_state)
+                    .unwrap_or_default()
+                    .trim_matches('"')
+                    .to_string(),
+                state.check_head_sha,
+                state.check_run_id.map(|v| v as i64),
+                state.check_review_generation.map(|v| v as i64),
+                state.check_conclusion.as_ref().map(|v| {
+                    serde_json::to_string(v)
+                        .unwrap_or_default()
+                        .trim_matches('"')
+                        .to_string()
+                }),
+                state.check_last_error,
+                state.check_last_error_class.as_ref().map(|v| {
+                    serde_json::to_string(v)
+                        .unwrap_or_default()
+                        .trim_matches('"')
+                        .to_string()
+                }),
+                state.check_attempt_count as i64,
+                state.check_next_attempt_at.map(|dt| dt.to_rfc3339()),
             ],
         )
         .map_err(|e| corrupt_store(format!("cannot persist review state {key}: {e}")))?;

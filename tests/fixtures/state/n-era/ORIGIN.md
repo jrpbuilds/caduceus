@@ -1,9 +1,10 @@
 # N-era fixture provenance
 
 These files are **compatibility artefacts produced by the current
-release-N code** (caduceus at the v11 SQLite / v2 JSON / review-sidecar
-v1 era, including `review_ci_rejections` from issue #435 and
-`review_state.last_published_verdict` (#726)), not
+release-N code** (caduceus at the v12 SQLite / v2 JSON / review-sidecar
+v1 era, including `review_ci_rejections` from issue #435,
+`review_state.last_published_verdict` (#726), and the PR-A1a
+check-lane columns), not
 synthetic hand-written JSON.
 
 - Generator: `tests/fixtures/state/generate_n_era.rs` (temporary,
@@ -32,8 +33,9 @@ Contents:
   `QUEUE_FILE_VERSION`), written through `StateStore::open`'s own
   persist path (empty queue: the issue queue is the pre-review
   sibling and carries no rows in this fixture).
-- `state.db` — SQLite at `schema_version = 10` (current
-  `SCHEMA_VERSION`), containing the three review tables plus
+- `state.db` — SQLite at `schema_version = 12` (current
+  `SCHEMA_VERSION`; migrated in place from the v11 artefact by the
+  current store-open path for the PR-A1a bump), containing the three review tables plus
   `review_ci_rejections`, with one `review_state` row, one
   `review_history` row, and one `review_queue_entries` row
   (InProgress), WAL-checkpointed so no `-wal`/`-shm` sidecars ship.
