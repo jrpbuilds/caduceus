@@ -40,7 +40,7 @@
 use std::collections::{HashMap, HashSet};
 use std::hash::{DefaultHasher, Hasher};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use serde_json::Value;
@@ -1356,15 +1356,78 @@ fn stamp_send_telemetry(
     Some(stamped)
 }
 
-/// Run the finder with tools over an explicit
-/// [`ToolExecutor`], with
-/// an optional shared [`BatchContext`]. The serial dispatch
-/// (batch context absent, or `budgets.tool_batching` false)
-/// is byte-identical to the pre-batching loop; the batched
-/// dispatch serves through the same post-processing in call
-/// order. `tools` stays for evidence resolution and tool
-/// schemas, which are not executor work. Public so
-/// integration tests can inject a fake executor.
+/// One ordered lab tap row (H0-TAP, #871): a single executed
+/// tool call in call (serve) order — never completion order.
+/// `round` is the loop's 0-based round index (the aggregator's
+/// `LabTapRow` grouping convention). `path_arg` is the call's
+/// principal argument (`path` for `read_file`/`file_diff`,
+/// `pattern` for `search`, `prefix` for `list_files`; `None`
+/// when absent or non-string). Lab mechanics evidence only:
+/// tap rows are never folded into [`FinderLoopStats`], never
+/// persisted on the production capture record, and never feed
+/// a production gate — only executed calls produce a row
+/// (single-flight duplicates share their leader's execution,
+/// inline errors and stubbed calls never execute), mirroring
+/// the H0-ECHO timing aggregates' executed-only set.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LabCallTap {
+    pub lane: String,
+    pub round: u32,
+    pub tool: String,
+    pub path_arg: Option<String>,
+    pub duration_ms: u64,
+}
+
+/// Shared ordered lab tap sink (H0-TAP, #871): append-only,
+/// appended at each executed call's serve point, so rows land
+/// in call order within a lane even when batched completions
+/// reorder. Lab harnesses share one sink across lanes; the
+/// cross-lane interleave is execution interleave, per-lane
+/// order is preserved.
+pub type LabTapSink = Arc<Mutex<Vec<LabCallTap>>>;
+
+/// A fresh empty [`LabTapSink`] for one lab run.
+pub fn new_lab_tap_sink() -> LabTapSink {
+    Arc::new(Mutex::new(Vec::new()))
+}
+
+fn lab_path_arg(tool: &str, args: &Value) -> Option<String> {
+    let key = match tool {
+        "read_file" | "file_diff" => "path",
+        "search" => "pattern",
+        "list_files" => "prefix",
+        _ => return None,
+    };
+    string_arg(args, key)
+}
+
+fn record_lab_tap(
+    sink: Option<&LabTapSink>,
+    lane: &str,
+    round: u32,
+    tool: &str,
+    path_arg: Option<String>,
+    duration_ms: u64,
+) {
+    let Some(sink) = sink else {
+        return;
+    };
+    let tap = LabCallTap {
+        lane: lane.to_string(),
+        round,
+        tool: tool.to_string(),
+        path_arg,
+        duration_ms,
+    };
+    // Observation only: a poisoned sink must never fail the
+    // lane; recover the vec and keep recording.
+    let mut guard = sink.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    guard.push(tap);
+}
+
+/// Production entry point: the finder loop with no lab tap
+/// sink (taps are lab-only, H0-TAP #871; see
+/// [`run_finder_loop_with_taps`] for the tap-recording form).
 #[allow(clippy::result_large_err)]
 #[allow(clippy::too_many_arguments)]
 pub async fn run_finder_loop_with<C: ChatClient, E: ToolExecutor + 'static>(
@@ -1379,6 +1442,40 @@ pub async fn run_finder_loop_with<C: ChatClient, E: ToolExecutor + 'static>(
     pool: Option<&FinderPool>,
     executor: &E,
     batch: Option<&BatchContext<E>>,
+) -> Result<FinderOutcome, super::LaneFailure> {
+    run_finder_loop_with_taps(
+        client, model, prep, tools, inputs, budgets, lane, lane_index, pool, executor, batch, None,
+    )
+    .await
+}
+
+/// Run the finder with tools over an explicit
+/// [`ToolExecutor`], with
+/// an optional shared [`BatchContext`] and an optional lab
+/// tap sink (H0-TAP, #871; production passes `None` — taps
+/// are lab-only and never enter the stats/capture record).
+/// The serial dispatch
+/// (batch context absent, or `budgets.tool_batching` false)
+/// is byte-identical to the pre-batching loop; the batched
+/// dispatch serves through the same post-processing in call
+/// order. `tools` stays for evidence resolution and tool
+/// schemas, which are not executor work. Public so
+/// integration tests can inject a fake executor.
+#[allow(clippy::result_large_err)]
+#[allow(clippy::too_many_arguments)]
+pub async fn run_finder_loop_with_taps<C: ChatClient, E: ToolExecutor + 'static>(
+    client: &C,
+    model: &str,
+    prep: &PrepBundle,
+    tools: &RepoTools,
+    inputs: &FinderInputs<'_>,
+    budgets: LoopBudgets,
+    lane: &LaneDef,
+    lane_index: usize,
+    pool: Option<&FinderPool>,
+    executor: &E,
+    batch: Option<&BatchContext<E>>,
+    lab_taps: Option<&LabTapSink>,
 ) -> Result<FinderOutcome, super::LaneFailure> {
     let mut messages = build_messages(
         prep,
@@ -2018,6 +2115,21 @@ pub async fn run_finder_loop_with<C: ChatClient, E: ToolExecutor + 'static>(
                 if let Some(ms) = exec_ms {
                     taps.tool_exec_ms = taps.tool_exec_ms.saturating_add(ms);
                     round_durations.push(ms);
+                    // H0-TAP (#871): record at the serve point
+                    // in reply order, so tap order is call
+                    // order even when completions reordered.
+                    // Only launched leaders carry `exec_ms`;
+                    // duplicates share the leader's row.
+                    if let Some(args) = parsed_args[idx].as_ref() {
+                        record_lab_tap(
+                            lab_taps,
+                            lane.id,
+                            u32::try_from(round).unwrap_or(u32::MAX),
+                            &call.name,
+                            lab_path_arg(&call.name, args),
+                            ms,
+                        );
+                    }
                 }
                 let tool_bytes_hit = {
                     let mut state = ServeState {
@@ -2092,6 +2204,16 @@ pub async fn run_finder_loop_with<C: ChatClient, E: ToolExecutor + 'static>(
                         let tool_ms = elapsed_ms(tool_start);
                         taps.tool_exec_ms = taps.tool_exec_ms.saturating_add(tool_ms);
                         round_durations.push(tool_ms);
+                        // H0-TAP (#871): serial executions
+                        // serve in call order by construction.
+                        record_lab_tap(
+                            lab_taps,
+                            lane.id,
+                            u32::try_from(round).unwrap_or(u32::MAX),
+                            &call.name,
+                            lab_path_arg(&call.name, args),
+                            tool_ms,
+                        );
                         result
                     }
                     None => Err(invalid_args(call, "arguments are not a JSON object")),
