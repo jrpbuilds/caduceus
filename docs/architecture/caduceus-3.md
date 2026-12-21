@@ -1,8 +1,8 @@
 # Caduceus 3.0 — living architecture
 
-Status: **Draft** (Phase 0–3 sections Accepted — Phase 3 at its gate,
-Jake rulings 2026-12-19 Europe/London; Phases 4–7 are outlines
-until their gates). Trunk-based: phases 0–5 merge to `main`
+Status: **Draft** (Phase 0–3 sections Accepted — Phase 3 closed
+2026-12-21 (Jake); rulings 2026-12-19 Europe/London; Phases 4–7
+are outlines until their gates). Trunk-based: phases 0–5 merge to `main`
 incrementally; `main` is 3.0-dev from Phase 0. No 2.4.0. Short cutover
 branch only for the breaking tail (Phase 2.5 flip + Phase 6 deletions).
 
@@ -810,8 +810,9 @@ destination, deletion date recorded — `skipped` valid.
 
 ## Phase 3 — GitHub App identity
 
-Status: **Accepted** (Phase 3 gate — Jake rulings 2026-12-19
-Europe/London; elaborated from the former outline per L165).
+Status: **Accepted — closed 2026-12-21 (Jake)** (Phase 3 gate —
+Jake rulings 2026-12-19 Europe/London; elaborated from the former
+outline per L165; closure record at the end of this section).
 Formalise-now (Jake): implementation that landed ahead of this
 gate under incident pressure is ratified as the shipped
 baseline in Frozen facts; remaining work is cut into the
@@ -1061,6 +1062,29 @@ this section.
 - Factual verifications outstanding: none blocking (capture
   schema version deliberately unstated — no text in this
   section depends on it).
+
+**21 Dec 2026 (Jake): Phase 3 closes now.** All gate slices
+landed: S3.1a (#696, `740bb1d`), S3.1b (#706, `a931a84`), S3.2a
+(#697, `17a530e`), S3.2b (#701, `236f603`) and S3.3 (#698,
+`2775756`) on 2026-12-19; the §2.5 flip (`489a657`) on
+2026-12-20; post-flip S3.4b (#707, merged #842) and S3.4a (#699,
+merged #843) on 2026-12-20 Europe/London. Acceptance items
+(1)–(6) above are satisfied — transport-level pins green
+(incl. S3.4a's cold-cache / per-identity discriminant run), the
+flip record's supersession sentence discharged by shipped
+S3.4a, no publishing-identity field in schema or captures.
+Epic #667 closed.
+
+**S3.4c disposition: not triggered — slice omitted.**
+Post-switch bake through 2026-12-21 shows no duplicate
+bot-authored stickies: sampled post-switch PRs (#887, #888,
+#891) each carry exactly one adoptable `caduceus-review[bot]`
+sticky, and no duplicate observation is recorded on #708.
+#708 stays open (phase-4, Backlog) as the standing contingent:
+if duplicates are ever observed, convergence lands under that
+ticket with its pins intact. The live-permission record above
+is unchanged — `issues:write` removal remains the owner's
+action in App settings.
 
 ---
 
