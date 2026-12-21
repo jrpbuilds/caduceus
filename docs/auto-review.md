@@ -471,6 +471,24 @@ failure, not a silent ignore.
 | `auto_review.draft_pull_requests` | `bool` | `false` | `:222` | When `false`, drafts skip with `review_skipped_draft` |
 | `auto_review.rerun_command` | `string` | `/caduceus review` | `:229` | Trusted-comment re-review trigger; must be non-empty and start with `/` |
 | `auto_review.fork_policy.allow_fork_prs` | `list[string]` | `[]` | `:236, :279` | Per-repo opt-in for fork PRs; empty = fail-closed, no fork review |
+| `lab` | block | absent | `LabConfig` | Verification-lab profiles; absent = no repo is lab-eligible. Independent of `sandbox` and `auto_review.fork_policy` |
+| `lab.fork_policy.allow_fork_prs` | `list[string]` | `[]` | `LabForkPolicy` | Watched **base** repo slugs opted into lab runs for fork PRs; empty/absent = fail-closed. Enabling fork *review* does not enable lab |
+| `lab.profiles` | map of blocks | absent | `LabProfile` | Keyed by watched repo slug (`owner/repo`); a key not in `watched_repos` is a load error |
+| `lab.profiles.<repo>.image` | string | required | `LabProfile` | Digest-only reference `name@sha256:<64 hex>`; tag-only forms are load errors |
+| `lab.profiles.<repo>.pull_policy` | enum | `if_missing` | `OciPullPolicy` | `never` / `if_missing` / `always` |
+| `lab.profiles.<repo>.setup_commands` | `list[list[string]]` | `[]` | `LabProfile` | Literal argv arrays from daemon YAML only; may be empty |
+| `lab.profiles.<repo>.test_command` | `list[string]` | required | `LabProfile` | Literal argv array; must be non-empty |
+| `lab.profiles.<repo>.network.setup` | enum | `none` | `SandboxNetwork` | The only phase that may have network egress (`unrestricted`) |
+| `lab.profiles.<repo>.network.test` | enum | `none` | `SandboxNetwork` | Must be `none`; anything else is a load error |
+| `lab.profiles.<repo>.ceilings.setup_wall_seconds` | `u64` | required | `LabCeilings` | Per-phase wall; absent or `0` refuses load (no default) |
+| `lab.profiles.<repo>.ceilings.test_wall_seconds` | `u64` | required | `LabCeilings` | Per-phase wall; absent or `0` refuses load (no default) |
+| `lab.profiles.<repo>.ceilings.repro_wall_seconds` | `u64` | required | `LabCeilings` | Per-phase wall; absent or `0` refuses load (no default) |
+| `lab.profiles.<repo>.resources.cpus` | `f64` | `2.0` | `LabResources` | Lab-only resources; never read from `sandbox.resources`; must be finite and `>= 0.25` |
+| `lab.profiles.<repo>.resources.memory_mb` | `u64` | `2048` | `LabResources` | Must be `>= 64` |
+| `lab.profiles.<repo>.resources.pids` | `u64` | `256` | `LabResources` | Must be `>= 16` |
+| `lab.profiles.<repo>.resources.tmpfs_mb` | `u64` | `256` | `LabResources` | Must be `>= 1` |
+| `lab.profiles.<repo>.resources.shm_mb` | `u64` | `64` | `LabResources` | Must be `>= 1` |
+| `lab.profiles.<repo>.effort` | enum | required | `LabEffort` | `none` / `low` / `medium` / `high`; absent or unknown is a load error (no default) |
 | `auto_review.require_ci_pass` | `bool` | `true` | `:247` | Hold back heads with known-red CI; `false` admits red heads too |
 | `auto_review.cancel_if_merged` | `bool` | `true` | `:251` | Cancel reviews whose PR merges; `false` restores publish-on-merge |
 | `auto_review.show_spend` | `bool` | `false` | `AutoReviewConfig` | Publish the Spend & tokens footer on review comments and in the advisory Check Run summary (byte-identical from one shared renderer); default off keeps token/USD figures in logs and capture (the engine/tool-call provenance line always renders on the sticky) |
@@ -493,6 +511,23 @@ failure, not a silent ignore.
 | `github_app.app_id` | `u64` | required | | GitHub App ID; must be `> 0` |
 | `github_app.private_key_path` / `github_app.private_key_env` | string | exactly one required | | PEM source: a `.pem` path on disk, or the name of the env var holding the PEM. Both set (or neither) is a load error. The env name must not be worker-visible: a name matched by `worker_env_allowlist` or a default worker allowlist entry is rejected at load (the conventional `CADUCEUS_GITHUB_APP_PRIVATE_KEY` is hard-denied from workers like every credential name) |
 | `github_app.installation_id` | `u64` | absent | | Installation pin (`> 0` when set): every repo uses this installation. Absent = resolve the installation per repo owner via the API (cached per owner) |
+
+### Lab profiles
+
+The top-level `lab:` block declares per-repo verification-lab profiles.
+Commands (`setup_commands` / `test_command`) exist only as literal argv
+arrays in daemon YAML: no key can name a repo file or script path, unknown
+keys are load errors, and an argv[0] with a `./` or `../` prefix is refused
+at load — the operator-written daemon config is the only command source.
+Each phase ceiling under `ceilings:` is required and must be `> 0`; there
+are no defaults, so a profile cannot load until the operator supplies the
+walls. Lab fork eligibility is its own deny-by-default policy
+(`lab.fork_policy.allow_fork_prs`, naming watched base repos) and is
+independent of `auto_review.fork_policy.allow_fork_prs`: opting a repo into
+fork review does not opt it into lab. Resources are a separate per-profile
+`resources:` block, never read from `sandbox.resources` or review budgets,
+and the test phase never gets network egress (`network.test` must be
+`none`). A watched repo with no profile is not lab-eligible.
 
 ### USD ceiling and standard rates
 
