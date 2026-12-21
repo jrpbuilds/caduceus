@@ -12,8 +12,8 @@
 
 use caduceus::config::Config;
 use caduceus::github::{
-    poll_pr_merge_status, poll_pr_merge_status_with_accept, Client, HttpCache, MergeStatus,
-    MERGE_WATCH_ACCEPT,
+    poll_pr_head_fork_status, poll_pr_merge_status, poll_pr_merge_status_with_accept, Client,
+    HttpCache, MergeStatus, PrHeadForkStatus, MERGE_WATCH_ACCEPT,
 };
 use wiremock::matchers::{header, method, path};
 use wiremock::{Match, Mock, Request, ResponseTemplate};
@@ -195,5 +195,83 @@ async fn watcher_accept_does_not_poison_finalizer_etag_cache() {
             merge_commit_sha: "deadbeef".to_string()
         },
         "finalizer must see the merged body, not a 304 replay of the watcher open body"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Head fork status (Phase 4 PR-A1c lane gate): total, fail-closed.
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn fork_status_same_repo_is_same_repo() {
+    let gh = MockGitHub::start().await;
+    gh.mount(
+        "GET",
+        PR_PATH,
+        serde_json::json!({
+            "state": "open", "merged": false,
+            "head": {"sha": "abc", "repo": {"full_name": "OctoCat/Hello-World"}},
+            "base": {"sha": "def", "repo": {"full_name": "octocat/hello-world"}}
+        }),
+    )
+    .await;
+    let client = mock_client(&gh);
+    assert_eq!(
+        poll_pr_head_fork_status(&client, OWNER, REPO, PR_NUMBER).await,
+        PrHeadForkStatus::SameRepo,
+        "case-insensitive full_name equality is same-repo"
+    );
+}
+
+#[tokio::test]
+async fn fork_status_different_repo_is_fork() {
+    let gh = MockGitHub::start().await;
+    gh.mount(
+        "GET",
+        PR_PATH,
+        serde_json::json!({
+            "state": "open", "merged": false,
+            "head": {"sha": "abc", "repo": {"full_name": "someone/fork"}},
+            "base": {"sha": "def", "repo": {"full_name": "octocat/hello-world"}}
+        }),
+    )
+    .await;
+    let client = mock_client(&gh);
+    assert_eq!(
+        poll_pr_head_fork_status(&client, OWNER, REPO, PR_NUMBER).await,
+        PrHeadForkStatus::Fork
+    );
+}
+
+#[tokio::test]
+async fn fork_status_null_head_repo_is_head_repo_missing() {
+    let gh = MockGitHub::start().await;
+    gh.mount(
+        "GET",
+        PR_PATH,
+        serde_json::json!({
+            "state": "open", "merged": false,
+            "head": {"sha": "abc", "repo": null},
+            "base": {"sha": "def", "repo": {"full_name": "octocat/hello-world"}}
+        }),
+    )
+    .await;
+    let client = mock_client(&gh);
+    assert_eq!(
+        poll_pr_head_fork_status(&client, OWNER, REPO, PR_NUMBER).await,
+        PrHeadForkStatus::HeadRepoMissing
+    );
+}
+
+#[tokio::test]
+async fn fork_status_poll_error_fails_closed_to_fork() {
+    let gh = MockGitHub::start().await;
+    gh.mount_status("GET", PR_PATH, 500, serde_json::json!({"message": "boom"}))
+        .await;
+    let client = mock_client(&gh);
+    assert_eq!(
+        poll_pr_head_fork_status(&client, OWNER, REPO, PR_NUMBER).await,
+        PrHeadForkStatus::Fork,
+        "any poll error reads Fork (lane-only fail-closed)"
     );
 }

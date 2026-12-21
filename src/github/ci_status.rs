@@ -56,11 +56,44 @@ pub struct CombinedStatus {
     pub total_count: Option<u64>,
 }
 
+/// App identity of a check-run row (the wire `app` object; only
+/// `id`/`slug` are decoded — GitHub adds fields benignly).
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
+pub struct CheckRunApp {
+    pub id: Option<u64>,
+    pub slug: Option<String>,
+}
+
 /// One check-run row from `GET …/commits/{ref}/check-runs`.
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
 pub struct CheckRun {
     pub status: Option<String>,
     pub conclusion: Option<String>,
+    pub name: Option<String>,
+    pub app: Option<CheckRunApp>,
+}
+
+/// Slug of Caduceus's own GitHub App. One App serves every
+/// installation, so slug-filtering excludes own runs from all
+/// installations by construction; no installation id is ever
+/// persisted for this.
+pub const OWN_CHECK_APP_SLUG: &str = "caduceus-review";
+
+/// `name` of the check run the lane creates (spec create
+/// contract; the same string required-check rulesets key on).
+pub const OWN_CHECK_NAME: &str = "caduceus-review";
+
+/// True when *run* is one of Caduceus's own check runs. The
+/// conjunct is load-bearing: own-App/other-name and
+/// other-App/own-name runs count normally. Missing `name`/`app`
+/// fails closed (not own).
+fn is_own_check_run(run: &CheckRun) -> bool {
+    run.name.as_deref() == Some(OWN_CHECK_NAME)
+        && run
+            .app
+            .as_ref()
+            .and_then(|a| a.slug.as_deref())
+            .is_some_and(|s| s.eq_ignore_ascii_case(OWN_CHECK_APP_SLUG))
 }
 
 /// Check-runs list envelope.
@@ -79,6 +112,12 @@ pub fn is_safe_commit_sha(sha: &str) -> bool {
 }
 
 /// Pure rollup of already-fetched, well-formed payloads.
+///
+/// Own check runs (see [`is_own_check_run`]) are excluded before
+/// classification: the lane's own advisory run must never gate
+/// admission of the head it reviews. The envelope guard still
+/// keys on the raw collected set, while the `Absent` tail keys
+/// on the effective (non-own) set.
 ///
 /// Callers that decode from the wire must reject unrecognized
 /// conclusions before invoking this (see [`fetch_ci_rollup`]).
@@ -106,7 +145,12 @@ pub fn rollup(combined: &CombinedStatus, checks: &CheckRunsPage) -> CiRollup {
         }
     }
 
+    let mut non_own_runs = 0usize;
     for run in &checks.check_runs {
+        if is_own_check_run(run) {
+            continue;
+        }
+        non_own_runs += 1;
         match classify_check_run(run) {
             CheckVerdict::HardFailure => failure = true,
             CheckVerdict::TransientFailure => transient = true,
@@ -142,7 +186,7 @@ pub fn rollup(combined: &CombinedStatus, checks: &CheckRunsPage) -> CiRollup {
     if successish {
         return CiRollup::Success;
     }
-    if status_count == 0 && check_count == 0 {
+    if status_count == 0 && non_own_runs == 0 {
         return CiRollup::Absent;
     }
     // Defensive: every non-empty input path sets a flag above.
@@ -225,6 +269,9 @@ pub async fn fetch_ci_rollup(
     // become Retryable and never reach rollup (so they are not
     // durable-skipped as pending/failure).
     for run in &checks.check_runs {
+        if is_own_check_run(run) {
+            continue;
+        }
         if classify_check_run(run) == CheckVerdict::Unrecognized {
             let detail = match run.conclusion.as_deref() {
                 Some(other) => format!("unrecognized check-run conclusion '{other}'"),

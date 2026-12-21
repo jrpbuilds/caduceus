@@ -310,6 +310,7 @@ async fn merged_pr_publishes_when_cancel_disabled() {
         cfg.auto_review = Some(caduceus::config::AutoReviewConfig {
             show_spend: false,
             tool_batching: false,
+            checks_enabled: true,
             min_display_confidence: None,
             enabled: true,
             draft_pull_requests: false,
@@ -1525,6 +1526,7 @@ fn new_comment_cfg(mut cfg: Config) -> Config {
     cfg.auto_review = Some(caduceus::config::AutoReviewConfig {
         show_spend: false,
         tool_batching: false,
+        checks_enabled: true,
         min_display_confidence: None,
         enabled: true,
         draft_pull_requests: false,
@@ -1855,6 +1857,7 @@ fn provenance_cfg(mut cfg: Config, engine: caduceus::config::ReviewEngine) -> Co
     cfg.auto_review = Some(caduceus::config::AutoReviewConfig {
         show_spend: false,
         tool_batching: false,
+        checks_enabled: true,
         min_display_confidence: None,
         enabled: true,
         draft_pull_requests: false,

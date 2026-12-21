@@ -231,6 +231,7 @@ fn ar_config(enabled: bool) -> AutoReviewConfig {
     AutoReviewConfig {
         show_spend: false,
         tool_batching: false,
+        checks_enabled: true,
         min_display_confidence: None,
         enabled,
         draft_pull_requests: false,

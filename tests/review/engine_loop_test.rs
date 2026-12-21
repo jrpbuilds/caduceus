@@ -2905,6 +2905,7 @@ fn set_small_review_ceiling(h: &mut Harness, token_ceiling: u64) {
     h.cfg.auto_review = Some(caduceus::infra::config::AutoReviewConfig {
         show_spend: false,
         tool_batching: false,
+        checks_enabled: true,
         min_display_confidence: None,
         enabled: true,
         draft_pull_requests: false,
