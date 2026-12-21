@@ -15,23 +15,16 @@ use super::command::build_command;
 use super::credentials::InvocationCredential;
 use super::drain::{await_git_child, cap_text, redact_and_cap, Outcome};
 
-/// Cap on captured stdout/stderr per invocation. The runner truncates
-/// anything longer than this and appends a `...<truncated N bytes>`
-/// marker so the caller still sees the tail of the failure.
+/// Captured output truncates at this cap, with a
+/// `...<truncated N bytes>` marker appended.
 pub const GIT_OUTPUT_BYTE_CAP: usize = 32 * 1024;
 
-/// Default per-invocation timeout fallback when the configuration
-/// carries a zero. The contract requires `git_timeout_seconds > 0`,
-/// but the runner is robust to operator misconfiguration.
+/// Timeout fallback for a zero config (contract requires `> 0`).
 const DEFAULT_GIT_TIMEOUT_SECONDS: u64 = 300;
 
-/// Variables the runner scrubs from the inherited environment
-/// before launching any git subprocess. These are the canonical
-/// GitHub-credential names from the worker-result contract in
-/// `src/worker/worker_contract.rs`. The daemon never injects
-/// these into the child; the daemon also actively removes them
-/// from the inherited environment so a misconfigured credential
-/// helper can't surface them via `git credential fill`.
+/// Canonical GitHub credential names (`src/worker/worker_contract.rs`):
+/// injected, and scrubbed from the inherited environment so a
+/// credential helper cannot surface them via `git credential fill`.
 pub const DENIED_INHERITED_VARS: &[&str] = &[
     "GITHUB_TOKEN",
     "CADUCEUS_GITHUB_TOKEN",
@@ -39,72 +32,44 @@ pub const DENIED_INHERITED_VARS: &[&str] = &[
     "CADUCEUS_GITHUB_APP_PRIVATE_KEY",
 ];
 
-/// Default variables preserved across `env_clear()` when the
-/// daemon spawns a git subprocess. The runner intentionally keeps
-/// this list narrow: git needs `PATH` (and on Linux `HOME` for
-/// SSH agent and credential helpers); everything else is
-/// opt-in via the explicit allowlist.
+/// Variables preserved across `env_clear()`. Kept narrow (git needs
+/// `PATH`/`HOME`); everything else is opt-in via *extras*.
 pub const DEFAULT_INHERITED_ALLOWLIST: &[&str] =
     &["PATH", "HOME", "USER", "LANG", "LC_ALL", "TERM", "TMPDIR"];
 
-/// Outcome of one git subprocess invocation that preserves raw
-/// stdout bytes (for NUL-delimited `-z` output). Structurally
-/// identical to [`GitOutput`] but keeps the raw `Vec<u8>` instead
-/// of converting via `String::from_utf8_lossy`. Callers that need
-/// NUL-byte splitting use this variant.
+/// Raw-byte outcome for NUL-delimited `-z` output (no lossy UTF-8
+/// conversion, unlike [`GitOutput`]).
 #[derive(Clone, Debug)]
 pub struct GitOutputRaw {
-    /// Raw stdout bytes (bounded only when the caller used a
-    /// capped variant) — the caller splits on NUL
-    /// before text-processing.
     pub stdout: Vec<u8>,
-    /// True when stdout exceeded the caller's byte cap: only the
-    /// first `stdout.len()` bytes are stored; the rest was
-    /// drained and discarded so the child never blocks (B2).
+    /// Stdout past the cap was drained and discarded (not stored),
+    /// so the child never blocks on a full pipe.
     pub stdout_truncated: bool,
-    /// Captured stderr (redacted of any credential substrings,
-    /// bounded by [`GIT_OUTPUT_BYTE_CAP`] with a truncation
-    /// marker).
+    /// Redacted, byte-capped stderr.
     pub stderr: String,
-    /// Process exit status. `None` when the process was killed by
-    /// a signal (e.g. our SIGKILL on timeout).
+    /// `None` when killed by signal (e.g. SIGKILL on timeout).
     pub status: Option<i32>,
-    /// True when the invocation hit the configured
-    /// `git_timeout_seconds` ceiling and the runner had to
-    /// broadcast SIGKILL to the process group.
+    /// Timeout ceiling hit; process group was SIGKILLed.
     pub timed_out: bool,
-    /// True when the runner was cancelled via the shared
-    /// [`GitRunner::cancel`] mechanism.
     pub cancelled: bool,
 }
 
-/// Outcome of one git subprocess invocation. The runner always
-/// returns this struct (never panics) so the caller can branch on
-/// `timed_out` / `cancelled` rather than guessing from exit codes.
+/// Git outcome; always returned (never panicked) so callers branch
+/// on `timed_out`/`cancelled` instead of guessing from exit codes.
 #[derive(Clone, Debug)]
 pub struct GitOutput {
-    /// Captured stdout (UTF-8 lossy converted), bounded by
-    /// [`GIT_OUTPUT_BYTE_CAP`] with a truncation marker.
+    /// Lossy UTF-8 stdout, byte-capped with truncation marker.
     pub stdout: String,
-    /// Captured stderr (redacted of any credential substrings,
-    /// bounded by [`GIT_OUTPUT_BYTE_CAP`] with a truncation
-    /// marker).
+    /// Redacted, byte-capped stderr.
     pub stderr: String,
-    /// Process exit status. `None` when the process was killed by
-    /// a signal (e.g. our SIGKILL on timeout).
+    /// `None` when killed by signal (e.g. SIGKILL on timeout).
     pub status: Option<i32>,
-    /// True when the invocation hit the configured
-    /// `git_timeout_seconds` ceiling and the runner had to
-    /// broadcast SIGKILL to the process group.
+    /// Timeout ceiling hit; process group was SIGKILLed.
     pub timed_out: bool,
-    /// True when the runner was cancelled via the shared
-    /// [`GitRunner::cancel`] mechanism.
     pub cancelled: bool,
 }
 
-/// Shared git runner. Built from a [`Config`] once per process and
-/// cloned cheaply (an `Arc` inside). Every git subprocess the
-/// daemon launches goes through [`GitRunner::run`].
+/// Shared runner built once per process; cheap to clone (`Arc`).
 #[derive(Clone, Debug)]
 pub struct GitRunner {
     pub(crate) inner: Arc<GitRunnerInner>,
@@ -113,42 +78,25 @@ pub struct GitRunner {
 pub(crate) struct GitRunnerInner {
     pub(crate) timeout: Duration,
     pub(crate) env_allowlist: Vec<String>,
-    /// Seeded PAT for the credential helper. When set,
-    /// `build_command` installs a helper script via
-    /// `-c credential.helper=…` that reads the PAT from a
-    /// per-invocation token file. `None` when no PAT is
-    /// available (e.g. public repo or non-Unix fallback). The
-    /// token lives in memory only (redacted in `Debug`); the
-    /// on-disk file exists solely for the duration of one git
-    /// invocation.
+    /// Seeded PAT for the credential helper: in memory only
+    /// (redacted in `Debug`); its token file exists only for one
+    /// invocation. `None` when no PAT is available.
     #[cfg(unix)]
     pub(crate) seeded_token: Option<String>,
-    /// Daemon-private root for per-invocation credential
-    /// temp dirs (`<state_dir>/cred-tmp/<ulid>/`, 0700,
-    /// #786): the token file and helper script live there
-    /// for one invocation instead of the shared temp dir.
+    /// Daemon-private root for per-invocation credential temp
+    /// dirs (0700, under `<state_dir>/cred-tmp/<ulid>/`), not shared tmp.
     #[cfg(unix)]
     pub(crate) state_dir: PathBuf,
-    /// GitHub App provider built from a configured `github_app`
-    /// block, when present. Repo-aware invocations
-    /// ([`GitRunner::run_args_with_repo_credential`]) resolve a
-    /// per-installation `(username, token)` through it and feed
-    /// a fresh per-invocation token file; `None` keeps the
-    /// seeded-PAT broker behaviour above — unless
-    /// `app_configured` is set (block present but provider
-    /// construction failed), in which case repo-credential
-    /// invocations fail closed with no credential at all.
+    /// App provider for per-repo credentials (fresh token file per
+    /// invocation). `None` keeps the seeded-PAT broker, unless
+    /// `app_configured` (below) — then invocations fail closed
+    /// with no credential rather than falling back to the PAT.
     app_provider: Option<Arc<dyn AuthProvider>>,
-    /// Whether a `github_app` block is configured, independent
-    /// of whether the provider could be constructed. Lets
-    /// repo-credential invocations distinguish "no App auth"
-    /// (seeded broker) from "App auth configured but broken"
-    /// (deny — never fall back to the seeded PAT).
+    /// A `github_app` block exists even if provider construction
+    /// failed: repo-credential calls must deny, never use the PAT.
     app_configured: bool,
-    /// Atomic flag flipped by [`GitRunner::cancel`]. Every
-    /// in-flight `run` checks the flag before returning so the
-    /// daemon's SIGINT/SIGTERM handler can tear down pending git
-    /// calls without waiting for the timeout to elapse.
+    /// Set by [`GitRunner::cancel`] so in-flight runs tear down on
+    /// SIGINT/SIGTERM instead of waiting out the timeout.
     pub(crate) cancelled: Arc<AtomicBool>,
 }
 
@@ -172,7 +120,6 @@ impl fmt::Debug for GitRunnerInner {
 }
 
 impl GitRunner {
-    /// Build a runner from the daemon [`Config`].
     pub fn new(cfg: &Config) -> Self {
         Self::with_allowlist(
             cfg,
@@ -183,18 +130,14 @@ impl GitRunner {
         )
     }
 
-    /// Build a runner that, on top of the default inherited-env
-    /// allowlist, also preserves every name in *extras*. Tests
-    /// use this to thread through names the production runner
-    /// would otherwise strip.
+    /// Runner preserving defaults plus *extras* (test seam for
+    /// otherwise-stripped names).
     pub fn with_allowlist(cfg: &Config, extras: Vec<String>) -> Self {
         let timeout_seconds = if cfg.git_timeout_seconds == 0 {
             DEFAULT_GIT_TIMEOUT_SECONDS
         } else {
             cfg.git_timeout_seconds
         };
-        // Retain the seeded PAT (when configured) for
-        // `build_command`'s per-invocation credential helper.
         #[cfg(unix)]
         let seeded_token = cfg.github_token.clone();
         let app_provider = app_provider_from_config(cfg);
@@ -214,28 +157,23 @@ impl GitRunner {
         }
     }
 
-    /// Cancel every git invocation currently in flight. Idempotent
-    /// and thread-safe.
+    /// Idempotent and thread-safe.
     pub fn cancel(&self) {
         self.inner.cancelled.store(true, Ordering::SeqCst);
     }
 
-    /// Reset the cancel flag so the runner can be reused after a
-    /// previous cancellation. Tests use this; production code
-    /// typically builds one runner per daemon process and never
-    /// resets.
+    /// Clear the cancel flag for reuse (tests; production builds
+    /// one runner per process and never resets).
     pub fn reset_cancel(&self) {
         self.inner.cancelled.store(false, Ordering::SeqCst);
     }
 
-    /// True when the runner has been asked to cancel.
     pub fn is_cancelled(&self) -> bool {
         self.inner.cancelled.load(Ordering::SeqCst)
     }
 
-    /// Run `git` with the supplied args. The `operation` label is
-    /// embedded in any timeout/error variant so the structured log
-    /// stream can attribute failures.
+    /// Run `git`; *operation* labels timeout/error variants so
+    /// failures are attributable in the structured log.
     pub async fn run(&self, operation: &'static str, args: &[&OsStr]) -> CaduceusResult<GitOutput> {
         self.run_in(
             &Config::test_defaults(Path::new("/tmp")),
@@ -246,11 +184,8 @@ impl GitRunner {
         .await
     }
 
-    /// Run `git` with the supplied args inside *cwd*. Tests use this
-    /// overload so they can pin the working directory; the
-    /// single-argument form runs in the daemon's default cwd
-    /// (irrelevant for repo-relative git commands but useful as
-    /// a default).
+    /// Run `git` in *cwd* when set (tests pin the working
+    /// directory here).
     pub async fn run_in(
         &self,
         _cfg: &Config,
@@ -262,14 +197,10 @@ impl GitRunner {
             .await
     }
 
-    /// Run `git` with a credential resolved for `repo` through
-    /// the configured GitHub App provider (per-installation
-    /// token, fresh token file per invocation, provider
-    /// username). Without an App provider this is exactly
-    /// [`GitRunner::run`] (seeded-PAT broker). With one, a repo
-    /// whose token cannot be resolved runs with no broker
-    /// credential at all — never the seeded token (fail-closed
-    /// across auth modes).
+    /// Run with the App credential for `repo`. With no provider
+    /// this is [`GitRunner::run`]; with one, an unresolved repo
+    /// token runs credential-less — never the seeded PAT
+    /// (fail-closed across auth modes).
     pub async fn run_with_repo_credential(
         &self,
         operation: &'static str,
@@ -277,13 +208,9 @@ impl GitRunner {
         repo: &RepositoryId,
     ) -> CaduceusResult<GitOutput> {
         let Some(provider) = &self.inner.app_provider else {
-            // No provider: either no `github_app` block is
-            // configured (seeded broker — the pre-App behaviour)
-            // or the block is configured but the provider could
-            // not be constructed (PEM load / key parse failure).
-            // The latter fails closed with no credential at all:
-            // the documented contract is no PAT fallback when
-            // App auth is configured but broken.
+            // No provider: seeded broker, unless App auth is
+            // configured-but-broken, which fails closed (no PAT
+            // fallback).
             let credential = if self.inner.app_configured {
                 InvocationCredential::Denied
             } else {
