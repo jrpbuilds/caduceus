@@ -37,9 +37,10 @@ impl Default for ProbeOptions {
     }
 }
 
-/// Execute the mandatory checks live.  If the configuration has no sandbox,
-/// the report is still returned with an actionable failure rather than a
-/// panic, which makes `doctor` useful on TrustedHost-only installations.
+/// Execute the mandatory checks live.  A TrustedHost configuration
+/// with reduced containment acknowledged passes the engine check
+/// without a sandbox section; any other sandbox-less configuration
+/// still returns an actionable failure rather than a panic.
 pub async fn run_live(cfg: &Config) -> ReadinessReport {
     let mut report = run_live_with_options(cfg, &ProbeOptions::default()).await;
     // Doctor-only: the dispatch path (`assert_live` →
@@ -64,11 +65,30 @@ async fn run_live_inner(
     include_diagnostics: bool,
 ) -> ReadinessReport {
     let Some(sandbox) = cfg.sandbox.as_ref() else {
-        let mut report = assemble_report(vec![CheckResult::fail(
-            CheckId::Engine,
-            "no sandbox configuration is present",
-            "configure executor_mode: oci and a complete sandbox section, or keep trusted_host mode",
-        )]);
+        // TrustedHost installs legitimately carry no sandbox section
+        // (the loader enforces the acknowledgement), so their engine
+        // check is the mode acknowledgement plus the
+        // engine-independent filesystem sanity check.
+        let checks = if matches!(
+            cfg.executor_mode,
+            crate::executor::ExecutorKind::TrustedHost
+        ) && cfg.reduced_containment_acknowledged
+        {
+            vec![
+                CheckResult::pass(
+                    CheckId::Engine,
+                    "trusted_host mode with reduced containment acknowledged",
+                ),
+                check_filesystem(cfg),
+            ]
+        } else {
+            vec![CheckResult::fail(
+                CheckId::Engine,
+                "no sandbox configuration is present",
+                "configure executor_mode: oci and a complete sandbox section, or keep trusted_host mode",
+            )]
+        };
+        let mut report = assemble_report(checks);
         if include_diagnostics {
             report.sqlite_store = sqlite_store_report(cfg);
             report.disk_classes = crate::state::retention::disk_class_usage(&cfg.state_dir);

@@ -604,3 +604,47 @@ fn github_app_diagnostic_renders_in_human_report() {
     // And it stays out of the mandatory verdict.
     assert_eq!(report.verdict, ReadinessVerdict::Ready);
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn live_probe_accepts_trusted_host_without_sandbox() {
+    let (_dir, mut config, options) = ready_fixture(false, false);
+    config.sandbox = None;
+    config.executor_mode = caduceus::ExecutorKind::TrustedHost;
+    config.reduced_containment_acknowledged = true;
+    let report = run_live_with_options(&config, &options).await;
+    assert_eq!(report.verdict, ReadinessVerdict::Ready);
+    let engine = report
+        .checks
+        .iter()
+        .find(|check| check.id == CheckId::Engine)
+        .expect("engine check present");
+    assert_eq!(engine.status, CheckStatus::Pass);
+    assert!(
+        engine.detail.contains("trusted_host"),
+        "unexpected engine detail: {}",
+        engine.detail
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn live_probe_rejects_trusted_host_without_acknowledgement() {
+    let (_dir, mut config, options) = ready_fixture(false, false);
+    config.sandbox = None;
+    config.executor_mode = caduceus::ExecutorKind::TrustedHost;
+    config.reduced_containment_acknowledged = false;
+    let report = run_live_with_options(&config, &options).await;
+    assert_eq!(report.verdict, ReadinessVerdict::Unavailable);
+    let engine = report
+        .checks
+        .iter()
+        .find(|check| check.id == CheckId::Engine)
+        .expect("engine check present");
+    assert_eq!(engine.status, CheckStatus::Fail);
+    assert!(
+        engine.detail.contains("no sandbox configuration"),
+        "unexpected engine detail: {}",
+        engine.detail
+    );
+}

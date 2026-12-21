@@ -177,8 +177,10 @@ pub(super) fn check_filesystem(cfg: &Config) -> CheckResult {
         }
     };
     let reserve = cfg
-        .sandbox()
-        .reserved_host_disk_mb
+        .sandbox
+        .as_ref()
+        .map(|sandbox| sandbox.reserved_host_disk_mb)
+        .unwrap_or(0)
         .saturating_mul(1024 * 1024);
     if let Some(sample) = samples.iter().find(|sample| sample.free_bytes < reserve) {
         return CheckResult::fail(
