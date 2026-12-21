@@ -82,7 +82,10 @@ pub enum LoopBreakReason {
     Deadline,
     Decode,
     NoProgressStrikes,
+    /// One pair's total occurrences reached the cap.
     NoProgressOccurrence,
+    /// Consecutive rounds with no new evidence reached the
+    /// stagnation limit.
     NoProgressStagnation,
     /// The pool, not this lane's wall, bound the run.
     Pool,
@@ -160,8 +163,9 @@ pub struct FinderLoopStats {
     pub model_send_ms: Option<u64>,
     pub batch_saving_ms: Option<u64>,
     pub tool_rounds: u32,
-    /// Sha256 hex over the assembled system message; empty on
-    /// synthetic rows that never built a prime.
+    /// Sha256 hex over core pack + lane-focus segment + schema
+    /// section exactly as assembled; operator instruction
+    /// excluded. Empty on synthetic rows that never built a prime.
     pub system_message_sha256: String,
 }
 
