@@ -180,6 +180,60 @@ pub fn is_valid_repo_slug(repo: &str) -> bool {
         && crate::github::issue::validate_repo(repo_name).is_ok()
 }
 
+/// Validate a required digest-only image reference
+/// (`name@sha256:<64 hex>`) for *field*, pushing a named error per
+/// failure shape so the operator fixes the exact problem. Returns
+/// the value verbatim; on failure the load fails regardless.
+pub(crate) fn validate_digest_image_ref(
+    field: &str,
+    value: Option<String>,
+    errors: &mut Vec<String>,
+) -> String {
+    match value {
+        Some(s) if !s.is_empty() => {
+            let image_regex = Regex::new(
+                r"^[A-Za-z0-9][A-Za-z0-9.-]*(?::[0-9]+)?(?:/[A-Za-z0-9._-]+)*@sha256:[a-f0-9]{64}$",
+            )
+            .expect("digest image regex is valid");
+            if !image_regex.is_match(&s) {
+                match s.split_once('@') {
+                    None => {
+                        errors.push(format!(
+                            "{field} must be a full reference of the form \
+                             name@sha256:<64 hex>, got: {s:?}"
+                        ));
+                    }
+                    Some((_, digest)) if !digest.starts_with("sha256:") => {
+                        errors.push(format!("{field} digest must use the sha256 algorithm"));
+                    }
+                    Some((_, digest)) => {
+                        if digest.len() != "sha256:".len() + 64 {
+                            errors.push(format!("{field} digest must be exactly 64 hex chars"));
+                        } else {
+                            errors.push(format!(
+                                "{field} must be a full reference of the form \
+                                 name@sha256:<64 hex>, got: {s:?}"
+                            ));
+                        }
+                    }
+                }
+            }
+            s
+        }
+        Some(_) => {
+            errors.push(format!("{field} must not be empty"));
+            String::new()
+        }
+        None => {
+            errors.push(format!(
+                "{field} is required and must be a full reference of the form \
+                 name@sha256:<64 hex>"
+            ));
+            String::new()
+        }
+    }
+}
+
 /// Positive allowlist validator for the `api_base` configuration value.
 ///
 /// Per the GH-001 contract (api_base rules below), `api_base` MUST be either the literal

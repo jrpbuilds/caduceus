@@ -1111,6 +1111,10 @@ name = "fork_policy_test"
 path = "tests/config/fork_policy_test.rs"
 
 [[test]]
+name = "lab_profile_test"
+path = "tests/config/lab_profile_test.rs"
+
+[[test]]
 name = "publication_mode_test"
 path = "tests/config/publication_mode_test.rs"
 

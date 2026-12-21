@@ -1127,6 +1127,10 @@ pub struct Config {
     /// GitHub label is reserved but inert — no daemon code
     /// polls it and PR eligibility never requires it.
     pub auto_review: Option<AutoReviewConfig>,
+    /// Lab profiles. `None` = block absent = no repo is
+    /// lab-eligible. Independent of `sandbox` and of the review
+    /// fork policy.
+    pub lab: Option<LabConfig>,
     /// LLM engine settings resolved from `CADUCEUS_LLM_*` env vars
     /// (Phase 0.4). Never part of the YAML schema.
     #[serde(skip)]
@@ -1344,6 +1348,9 @@ pub struct RawConfig {
     /// Optional in the raw layer — absent means `Config.auto_review`
     /// is `None` (Auto Review disabled).
     pub auto_review: Option<RawAutoReviewConfig>,
+    /// Optional in the raw layer — absent means `Config.lab`
+    /// is `None` (no repo is lab-eligible).
+    pub lab: Option<RawLabConfig>,
 }
 
 /// Load context — used to resolve paths and the default worker command
@@ -1862,6 +1869,9 @@ impl Config {
             }
             Some(raw_sb) => Some(resolve_sandbox(raw_sb, &mut errors)),
         };
+        let lab = raw
+            .lab
+            .map(|raw_lab| self::lab::resolve_lab(raw_lab, &watched_repos, &mut errors));
 
         // Auto Review config. Absent block ⇒ disabled.
         // Resolution order: block first, then the OCI-required check, so
@@ -2529,6 +2539,7 @@ impl Config {
             reduced_containment_acknowledged,
             sandbox,
             auto_review,
+            lab,
             llm,
         })
     }
@@ -2555,6 +2566,12 @@ impl Config {
     /// freshly fetched rate cards through it).
     pub fn auto_review_mut(&mut self) -> Option<&mut AutoReviewConfig> {
         self.auto_review.as_mut()
+    }
+
+    /// Lab configuration. `None` = block absent = no repo is
+    /// lab-eligible.
+    pub fn lab(&self) -> Option<&LabConfig> {
+        self.lab.as_ref()
     }
 
     /// Deterministic root-anchored defaults for tests. Avoids any
@@ -2661,6 +2678,7 @@ impl Config {
             // Auto Review disabled by default in tests; tests that
             // exercise the block set it explicitly.
             auto_review: None,
+            lab: None,
             llm: LlmConfig::default(),
         }
     }
@@ -3318,62 +3336,7 @@ fn expert_limit_positive(value: Option<u64>, errors: &mut Vec<String>) -> Option
 /// pushes an error naming its field into the shared `errors` vec; the
 /// caller aggregates them into `CaduceusError::Config`.
 fn resolve_sandbox(raw: RawSandboxConfig, errors: &mut Vec<String>) -> SandboxConfig {
-    // image — required, no default; validated by the full-reference
-    // regex `^[A-Za-z0-9][A-Za-z0-9.-]*(?::[0-9]+)?(?:/[A-Za-z0-9._-]+)*@sha256:[a-f0-9]{64}$`.
-    // Failures are decomposed
-    // so the operator can locate and fix the exact problem.
-    let image = match raw.image {
-        Some(s) if !s.is_empty() => {
-            let image_regex = Regex::new(
-                r"^[A-Za-z0-9][A-Za-z0-9.-]*(?::[0-9]+)?(?:/[A-Za-z0-9._-]+)*@sha256:[a-f0-9]{64}$",
-            )
-            .expect("sandbox image regex is valid");
-            if !image_regex.is_match(&s) {
-                match s.split_once('@') {
-                    None => {
-                        // No digest part at all (tag-only ref, bare name).
-                        errors.push(format!(
-                            "sandbox.image must be a full reference of the form \
-                             name@sha256:<64 hex>, got: {s:?}"
-                        ));
-                    }
-                    Some((_, digest)) if !digest.starts_with("sha256:") => {
-                        errors
-                            .push("sandbox.image digest must use the sha256 algorithm".to_string());
-                    }
-                    Some((_, digest)) => {
-                        if digest.len() != "sha256:".len() + 64 {
-                            errors.push(
-                                "sandbox.image digest must be exactly 64 hex chars".to_string(),
-                            );
-                        } else {
-                            // Right shape but still not matching
-                            // (empty name, whitespace, slash in name,
-                            // non-hex characters...).
-                            errors.push(format!(
-                                "sandbox.image must be a full reference of the form \
-                                 name@sha256:<64 hex>, got: {s:?}"
-                            ));
-                        }
-                    }
-                }
-            }
-            s
-        }
-        Some(_) => {
-            // Explicitly set to empty string.
-            errors.push("sandbox.image must not be empty".to_string());
-            String::new()
-        }
-        None => {
-            errors.push(
-                "sandbox.image is required and must be a full reference of the form \
-                 name@sha256:<64 hex>"
-                    .to_string(),
-            );
-            String::new()
-        }
-    };
+    let image = validate_digest_image_ref("sandbox.image", raw.image, errors);
 
     // engine — serde rejects unknown variants at YAML-parse time;
     // the default is applied here.
@@ -3592,6 +3555,7 @@ fn resolve_if_missing_with_runner(
 // Submodule declarations and re-exports. The public surface keeps
 // `Config`, `RawConfig`, `OciPullPolicy`, etc. at `crate::infra::config::*`.
 
+pub mod lab;
 pub mod load;
 pub mod migration_3_0;
 pub mod setup;
@@ -3604,5 +3568,9 @@ use self::token::*;
 // `load` exposes only `pub(crate)` items, so its names are brought in
 // with a private glob; `setup` and `token` also export `pub` items and
 // are re-exported to keep `crate::infra::config::*` reachable.
+pub use lab::{
+    LabCeilings, LabConfig, LabEffort, LabForkPolicy, LabNetwork, LabProfile, LabResources,
+    RawLabCeilings, RawLabConfig, RawLabForkPolicy, RawLabNetwork, RawLabProfile, RawLabResources,
+};
 pub use setup::*;
 pub use token::*;
