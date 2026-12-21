@@ -12,14 +12,15 @@ use caduceus::config::{AutoReviewConfig, BudgetPreset, Config, ExpertLimits, Pub
 use caduceus::github::check_run::CHECK_RUN_NAME;
 use caduceus::github::{Client, HttpCache};
 use caduceus::review::check_lane::{
-    resolve_lane_context, run_due_check_lane_pass, run_startup_check_sweep, LaneContext,
+    render_finding_lines_v3, resolve_lane_context, run_due_check_lane_pass,
+    run_lane_pass_after_sticky, run_startup_check_sweep, LaneContext, LaneSeed,
 };
 use caduceus::review::sticky_comment::{render_sticky_comment_v3, RenderInputV3};
 use caduceus::review::{
     Category, CheckConclusion, CheckFields, CheckOutcome, CheckState, ConclusionMap,
     DueFinalization, Evidence, ExecutionStatus, FinalizeOutcome, FindingV3, PublicationState,
-    RepositoryId, ReviewResultV3, ReviewState, ReviewV3, RunMetaV3, Severity, TokenUsage, Verdict,
-    REVIEW_SCHEMA_VERSION_V3,
+    RepositoryId, Review, ReviewResult, ReviewResultV3, ReviewState, ReviewV3, RunMetaV3, Severity,
+    TokenUsage, Verdict, REVIEW_SCHEMA_VERSION, REVIEW_SCHEMA_VERSION_V3,
 };
 use caduceus::state::review::{ReviewHistoryRow, ReviewStore};
 use chrono::{DateTime, Duration, TimeZone, Utc};
@@ -363,6 +364,56 @@ async fn mount_seq(
     })
     .await;
     seq
+}
+
+/// Sequential responder that also captures request bodies
+/// (`mount_with` mocks bypass MockGitHub's received tally).
+#[derive(Clone)]
+struct CaptureSeqResponder {
+    queue: Arc<Mutex<VecDeque<ResponseTemplate>>>,
+    last: Arc<Mutex<Option<ResponseTemplate>>>,
+    bodies: Arc<Mutex<Vec<Vec<u8>>>>,
+}
+
+impl CaptureSeqResponder {
+    fn new(templates: Vec<ResponseTemplate>) -> Self {
+        Self {
+            queue: Arc::new(Mutex::new(templates.into_iter().collect())),
+            last: Arc::new(Mutex::new(None)),
+            bodies: Arc::new(Mutex::new(Vec::new())),
+        }
+    }
+
+    fn captured_bodies(&self) -> Vec<serde_json::Value> {
+        self.bodies
+            .lock()
+            .expect("bodies lock")
+            .iter()
+            .map(|b| serde_json::from_slice(b).expect("body is JSON"))
+            .collect()
+    }
+}
+
+impl Respond for CaptureSeqResponder {
+    fn respond(&self, request: &Request) -> ResponseTemplate {
+        self.bodies
+            .lock()
+            .expect("bodies lock")
+            .push(request.body.clone());
+        let next = self.queue.lock().expect("queue lock").pop_front();
+        match next {
+            Some(template) => {
+                *self.last.lock().expect("last lock") = Some(template.clone());
+                template
+            }
+            None => self
+                .last
+                .lock()
+                .expect("last lock")
+                .clone()
+                .expect("sequence non-empty"),
+        }
+    }
 }
 
 fn requests_to(gh: &MockGitHub, needle: &str) -> Vec<Request> {
@@ -1981,4 +2032,939 @@ async fn w_e44_patch_shape_has_no_annotations_and_title_matches_fsm() {
     assert_eq!(output["title"], expected_title);
     let summary = output["summary"].as_str().expect("summary");
     assert_eq!(summary.lines().next(), Some(expected_title.as_str()));
+}
+
+// ---------------------------------------------------------------------------
+// W-F-B/C/D pins (PR-A2): shared spend footer in the check summary.
+// ---------------------------------------------------------------------------
+
+const TRUNC_MARKER: &str = "\n\n… (findings truncated to fit the check output cap)";
+const SUMMARY_CAP: usize = 65_535;
+const ONE_WARNING_TITLE: &str = "Pass with warnings — 1 finding(s)";
+const SIZED_TITLE: &str = "Pass with warnings — 5 finding(s)";
+
+fn enable_spend(cfg: &mut Config) {
+    cfg.auto_review = Some(AutoReviewConfig {
+        show_spend: true,
+        checks_enabled: true,
+        min_display_confidence: None,
+        enabled: true,
+        draft_pull_requests: false,
+        rerun_command: "/caduceus review".to_string(),
+        fork_policy: None,
+        publication_mode: PublicationMode::Update,
+        engine: caduceus::config::ReviewEngine::InProcess,
+        require_ci_pass: true,
+        cancel_if_merged: true,
+        merge_poll_interval_seconds: 30,
+        token_ceiling: 6_000_000,
+        budget_preset: BudgetPreset::Recommended,
+        limits: ExpertLimits::default(),
+        usd_ceiling_micro: None,
+        usd_rates: Default::default(),
+        usd_rate_sources: Default::default(),
+    });
+}
+
+fn lane_stage_usage(prompt: u64, completion: u64, total: u64, cache_read: u64) -> TokenUsage {
+    TokenUsage {
+        prompt_tokens: Some(prompt),
+        completion_tokens: Some(completion),
+        total_tokens: Some(total),
+        cache_read: Some(cache_read),
+        legs_complete: false,
+        ..Default::default()
+    }
+}
+
+fn full_meta() -> RunMetaV3 {
+    let mut m = meta();
+    m.verifier_model = Some("verifier-model/2".to_string());
+    m.synth_model = Some("synth-model:3".to_string());
+    m.finder_usage = Some(lane_stage_usage(1_000, 500, 1_500, 200));
+    m.verifier_usage = Some(lane_stage_usage(2_000, 700, 2_700, 300));
+    m.synth_usage = Some(lane_stage_usage(3_000, 900, 3_900, 400));
+    m.finder_usd_micro = Some(120_000);
+    m.verifier_usd_micro = Some(240_000);
+    m.synth_usd_micro = Some(360_000);
+    m.usd_ceiling_micro = 1_000_000;
+    m.usd_pooled_micro = 720_000;
+    m.usd_upstream_micro = 10_000;
+    m.usd_computed_micro = 20_000;
+    m.usd_estimated_micro = 30_000;
+    m.counted_face_tokens = Some(8_100);
+    m.cached_read_tokens = 900;
+    m.tool_calls = 17;
+    m
+}
+
+fn spend_block(meta: &RunMetaV3) -> String {
+    caduceus::review::render_spend_block(meta)
+}
+
+fn one_warning_review(body: &str) -> ReviewV3 {
+    review_v3(vec![finding(Severity::Warning, "sized finding", body)])
+}
+
+async fn finalize_happy(
+    label: &str,
+    blob: String,
+    spend: bool,
+    patch_conclusion: Option<&str>,
+) -> (MockGitHub, ReviewStore, std::path::PathBuf, FinalizeOutcome) {
+    let gh = MockGitHub::start().await;
+    mount_pulls_open(&gh).await;
+    mount_sticky_create(&gh, 99).await;
+    mount_check_list(&gh, SHA, vec![]).await;
+    mount_create(&gh, 201, check_run_json(7, SHA, "in_progress", None)).await;
+    mount_get_run(&gh, 7, 200, check_run_json(7, SHA, "in_progress", None)).await;
+    mount_patch_run(
+        &gh,
+        7,
+        200,
+        check_run_json(7, SHA, "completed", patch_conclusion),
+    )
+    .await;
+    let (client, mut cfg) = mock_client(&gh);
+    if spend {
+        enable_spend(&mut cfg);
+    }
+    let state = base_state(1, PublicationState::Pending);
+    let (store, dir) = seed_store(label, &state, vec![history_row("run-1", 1, SHA, &blob)]);
+    let ctx = LaneContext::enabled_for_tests();
+    let outcome =
+        caduceus::review::finalize_review(&client, &cfg, &store, &due(1, SHA), now(), &ctx)
+            .await
+            .expect("finalize ok");
+    (gh, store, dir, outcome)
+}
+
+fn sticky_body(gh: &MockGitHub) -> String {
+    let req = gh
+        .received_requests()
+        .into_iter()
+        .find(|r| r.method.as_str() == "POST" && r.url.path().contains("/issues/42/comments"))
+        .expect("sticky request");
+    request_body(&req)["body"]
+        .as_str()
+        .expect("sticky body")
+        .to_string()
+}
+
+fn patch_summary(gh: &MockGitHub, run_id: u64) -> (String, String) {
+    let bodies = patch_bodies(gh, run_id);
+    assert_eq!(bodies.len(), 1, "exactly one complete PATCH");
+    (
+        bodies[0]["output"]["title"]
+            .as_str()
+            .expect("title")
+            .to_string(),
+        bodies[0]["output"]["summary"]
+            .as_str()
+            .expect("summary")
+            .to_string(),
+    )
+}
+
+/// Five-finding review whose bodies split `body` across
+/// findings under the 16,384-byte per-finding blob limit the v3
+/// validator enforces (a single finding cannot reach the cap).
+fn sized_review(body: &str) -> ReviewV3 {
+    let mut chunks: Vec<String> = vec![String::new(); 5];
+    let mut slot = 0;
+    for ch in body.chars() {
+        if chunks[slot].len() + ch.len_utf8() > 16_000 {
+            slot += 1;
+        }
+        chunks[slot].push(ch);
+    }
+    review_v3(
+        chunks
+            .into_iter()
+            .enumerate()
+            .map(|(i, chunk)| finding(Severity::Warning, &format!("sized finding {i}"), &chunk))
+            .collect(),
+    )
+}
+
+/// Total finding-body byte count that makes the five-finding
+/// summary exactly `SUMMARY_CAP` bytes (blocks are linear in
+/// body length for plain padding text).
+fn sized_body_len_needed(meta: &RunMetaV3, title: &str) -> usize {
+    let base = render_finding_lines_v3(&sized_review(""))
+        .join("\n\n")
+        .len();
+    SUMMARY_CAP - title.len() - 2 - 2 - spend_block(meta).len() - base
+}
+
+#[tokio::test]
+async fn w_f_b1_happy_path_summary_carries_spend_footer() {
+    let meta = full_meta();
+    let review = one_warning_review("broken thing");
+    let joined = render_finding_lines_v3(&review).join("\n\n");
+    let blob = blob_v3(Some(review), meta.clone());
+    let blob_keep = blob.clone();
+    let (gh, store, _dir, outcome) = finalize_happy("fb1", blob, true, Some("neutral")).await;
+    assert_eq!(outcome, FinalizeOutcome::Published);
+    let (title, summary) = patch_summary(&gh, 7);
+    assert_eq!(title, ONE_WARNING_TITLE);
+    let footer = spend_block(&meta);
+    assert_eq!(summary, format!("{title}\n\n{joined}\n\n{footer}"));
+    let parsed = caduceus::review::parse_review_result_any(&blob_keep).expect("blob parses");
+    let parsed_review = parsed.review.as_ref().expect("review present");
+    let repo_full = format!("{OWNER}/{REPO}");
+    let expected_sticky = render_sticky_comment_v3(&RenderInputV3 {
+        review: parsed_review,
+        meta: Some(&parsed.meta),
+        reviewed_head_sha: SHA,
+        current_head_sha: None,
+        review_generation: 1,
+        publication_mode: PublicationMode::Update,
+        repo_full_name: Some(&repo_full),
+        show_spend: true,
+        min_display_confidence: None,
+    });
+    assert_eq!(sticky_body(&gh), expected_sticky);
+    let log = gh.received_requests();
+    let sticky_pos = log
+        .iter()
+        .position(|r| r.method.as_str() == "POST" && r.url.path().contains("/issues/42/comments"))
+        .expect("sticky request");
+    let patch_pos = log
+        .iter()
+        .position(|r| r.method.as_str() == "PATCH" && r.url.path().contains("/check-runs/7"))
+        .expect("patch request");
+    assert!(
+        sticky_pos < patch_pos,
+        "sticky publishes before check PATCH"
+    );
+    assert_eq!(
+        check_fields_of(&load_state(&store)).check_state,
+        CheckState::Completed
+    );
+}
+
+#[tokio::test]
+async fn w_f_b2_spend_off_summary_matches_day_one() {
+    let meta = full_meta();
+    let review = one_warning_review("broken thing");
+    let joined = render_finding_lines_v3(&review).join("\n\n");
+    let blob = blob_v3(Some(review), meta);
+    let (gh, _store, _dir, outcome) = finalize_happy("fb2", blob, false, Some("neutral")).await;
+    assert_eq!(outcome, FinalizeOutcome::Published);
+    let (title, summary) = patch_summary(&gh, 7);
+    assert_eq!(title, ONE_WARNING_TITLE);
+    assert_eq!(summary, format!("{title}\n\n{joined}"));
+    assert!(
+        !summary.contains("Spend & tokens"),
+        "day-one shape: {summary}"
+    );
+    let sticky = sticky_body(&gh);
+    assert!(
+        !sticky.contains("Spend & tokens"),
+        "spend off sticky: {sticky}"
+    );
+    assert!(
+        sticky.contains("Engine `caduceus-engine-1`"),
+        "provenance: {sticky}"
+    );
+}
+
+#[tokio::test]
+async fn w_f_b3_execution_error_and_v1_blob_footers() {
+    // Execution-error seed (D-A2-4): meta in the blob, footer None.
+    let blob = blob_v3(None, full_meta());
+    let (gh, _store, _dir, outcome) = finalize_happy("fb3a", blob, true, Some("failure")).await;
+    assert_eq!(outcome, FinalizeOutcome::NoState);
+    let (title, summary) = patch_summary(&gh, 7);
+    assert_eq!(title, "Error — review did not complete");
+    assert_eq!(summary, title, "title-only summary, zero footer bytes");
+
+    // Canonical v1 blobs migrate in memory at finalize (peek routes
+    // schema 1 to the v3 arm), so the migrated meta seeds the same
+    // footer the sticky renders — parity, with every leg absent.
+    let v1_blob = serde_json::to_string(&ReviewResult {
+        schema_version: REVIEW_SCHEMA_VERSION,
+        status: ExecutionStatus::Success,
+        review: Some(Review {
+            verdict: Verdict::Pass,
+            summary: "looks good".to_string(),
+            findings: vec![],
+        }),
+    })
+    .expect("v1 blob serializes");
+    let migrated_meta = caduceus::review::parse_review_result_any(&v1_blob)
+        .expect("v1 parses")
+        .meta;
+    let (gh, _store, _dir, outcome) = finalize_happy("fb3b", v1_blob, true, Some("success")).await;
+    assert_eq!(outcome, FinalizeOutcome::Published);
+    let (title, summary) = patch_summary(&gh, 7);
+    assert_eq!(title, "Pass — 0 findings");
+    assert_eq!(
+        summary,
+        format!("{title}\n\n{}", spend_block(&migrated_meta)),
+        "migrated footer matches sticky spend block"
+    );
+}
+
+#[tokio::test]
+async fn w_f_b4_voice_gate_safe_footer_model_ids() {
+    let mut meta = full_meta();
+    meta.finder_model = Some("org/finder-v1.2:fast".to_string());
+    meta.verifier_model = Some("verifier.model-2:x".to_string());
+    meta.synth_model = Some("synth-model_3".to_string());
+    let blob = blob_v3(Some(one_warning_review("broken thing")), meta.clone());
+    let (gh, store, _dir, _outcome) = finalize_happy("fb4", blob, true, Some("neutral")).await;
+    let (_title, summary) = patch_summary(&gh, 7);
+    assert!(
+        summary.ends_with(&spend_block(&meta)),
+        "footer verbatim past pre-HTTP validation: {summary}"
+    );
+    assert_eq!(
+        check_fields_of(&load_state(&store)).check_state,
+        CheckState::Completed
+    );
+}
+
+#[tokio::test]
+async fn w_f_b5_meta_fuzz_shapes_no_panic() {
+    let mut meta = full_meta();
+    // Absent models, not empty strings: the v3 blob validator
+    // rejects empty model stamps at seed time.
+    meta.finder_model = None;
+    meta.verifier_model = None;
+    meta.synth_model = None;
+    meta.finder_usage = None;
+    meta.verifier_usage = None;
+    meta.synth_usage = None;
+    meta.usage = None;
+    meta.finder_usd_micro = None;
+    meta.verifier_usd_micro = None;
+    meta.synth_usd_micro = None;
+    meta.usd_ceiling_micro = 0;
+    meta.usd_pooled_micro = 0;
+    meta.usd_upstream_micro = 0;
+    meta.usd_computed_micro = 0;
+    meta.usd_estimated_micro = 0;
+    meta.counted_face_tokens = None;
+    meta.cached_read_tokens = 0;
+    meta.tool_calls = u32::MAX;
+    let blob = blob_v3(Some(review_v3(vec![])), meta.clone());
+    let (gh, store, _dir, _outcome) = finalize_happy("fb5", blob, true, Some("success")).await;
+    let (title, summary) = patch_summary(&gh, 7);
+    assert_eq!(summary, format!("{title}\n\n{}", spend_block(&meta)));
+    assert!(
+        summary.contains("| Finder | — | — | — |"),
+        "absent legs: {summary}"
+    );
+    assert!(summary.len() <= SUMMARY_CAP);
+    assert_eq!(
+        check_fields_of(&load_state(&store)).check_state,
+        CheckState::Completed
+    );
+}
+
+#[tokio::test]
+async fn w_f_b6_deadline_and_cancel_carry_footer() {
+    // Deadline from queued (finalize path, D-A2-3 uniform footer).
+    let mut stale = full_meta();
+    stale.started_at = Some(now() - Duration::seconds(7_200));
+    let footer = spend_block(&stale);
+    let blob = blob_v3(Some(review_v3(vec![])), stale);
+    let (gh, _store, _dir, _outcome) = finalize_happy("fb6a", blob, true, Some("timed_out")).await;
+    let (title, summary) = patch_summary(&gh, 7);
+    assert_eq!(title, "Timed out");
+    assert_eq!(summary, format!("Timed out\n\n{footer}"));
+
+    // Operator-cancel from running (scan path, D-A2-3 uniform).
+    let gh = MockGitHub::start().await;
+    mount_pulls_open(&gh).await;
+    mount_patch_run(
+        &gh,
+        7,
+        200,
+        check_run_json(7, SHA, "completed", Some("cancelled")),
+    )
+    .await;
+    let (client, mut cfg) = mock_client(&gh);
+    enable_spend(&mut cfg);
+    let meta = full_meta();
+    let footer = spend_block(&meta);
+    let blob = blob_v3(Some(review_v3(vec![])), meta);
+    let (store, _dir) = published_seed(
+        "fb6b",
+        &intent_fields(CheckState::Running, Some(7)),
+        &blob,
+        SHA,
+    );
+    let token = tokio_util::sync::CancellationToken::new();
+    token.cancel();
+    let ctx = LaneContext::enabled_for_tests_with_token(token);
+    run_due_check_lane_pass(&client, &cfg, &store, now(), &ctx).await;
+    let (title, summary) = patch_summary(&gh, 7);
+    assert_eq!(title, "Cancelled");
+    assert_eq!(summary, format!("Cancelled\n\n{footer}"));
+}
+
+#[tokio::test]
+async fn w_f_c1_exact_fit_boundary() {
+    let meta = full_meta();
+    let footer = spend_block(&meta);
+    let pad = sized_body_len_needed(&meta, SIZED_TITLE);
+    let review = sized_review(&"x".repeat(pad));
+    let joined = render_finding_lines_v3(&review).join("\n\n");
+    let blob = blob_v3(Some(review), meta);
+    let (gh, _store, _dir, _outcome) = finalize_happy("fc1", blob, true, Some("neutral")).await;
+    let (title, summary) = patch_summary(&gh, 7);
+    assert_eq!(title, SIZED_TITLE);
+    assert_eq!(summary.len(), SUMMARY_CAP, "exact fit accepted as-is");
+    assert_eq!(summary, format!("{title}\n\n{joined}\n\n{footer}"));
+    assert!(
+        !summary.contains("findings truncated"),
+        "no marker at exact fit"
+    );
+}
+
+#[tokio::test]
+async fn w_f_c2_one_byte_over_truncates_findings_only() {
+    let meta = full_meta();
+    let footer = spend_block(&meta);
+    let pad = sized_body_len_needed(&meta, SIZED_TITLE);
+    let body = "x".repeat(pad + 1);
+    let review = sized_review(&body);
+    let joined = render_finding_lines_v3(&review).join("\n\n");
+    let blob = blob_v3(Some(review), meta);
+    let (gh, _store, _dir, _outcome) = finalize_happy("fc2", blob, true, Some("neutral")).await;
+    let (title, summary) = patch_summary(&gh, 7);
+    assert_eq!(title, SIZED_TITLE);
+    let keep = SUMMARY_CAP - title.len() - 2 - (2 + footer.len()) - TRUNC_MARKER.len();
+    assert_eq!(
+        summary,
+        format!("{title}\n\n{}{TRUNC_MARKER}\n\n{footer}", &joined[..keep]),
+        "overage taken from findings tail only, footer byte-identical"
+    );
+    assert_eq!(summary.len(), SUMMARY_CAP);
+}
+
+#[tokio::test]
+async fn w_f_c3_multibyte_units_at_boundary() {
+    let meta = full_meta();
+    let footer = spend_block(&meta);
+    let needed = sized_body_len_needed(&meta, SIZED_TITLE);
+
+    // Exact fit in 2-byte units.
+    let body_e = format!("{}{}", "x".repeat(needed % 2), "é".repeat(needed / 2));
+    assert_eq!(body_e.len(), needed);
+    let blob = blob_v3(Some(sized_review(&body_e)), meta.clone());
+    let (gh, _store, _dir, _outcome) = finalize_happy("fc3a", blob, true, Some("neutral")).await;
+    let (_title, summary) = patch_summary(&gh, 7);
+    assert_eq!(summary.len(), SUMMARY_CAP, "é exact fit");
+    assert!(!summary.contains("findings truncated"));
+    assert!(summary.ends_with(&footer));
+
+    // Exact fit in 4-byte units, then one byte over.
+    let body_r = format!("{}{}", "x".repeat(needed % 4), "🔴".repeat(needed / 4));
+    assert_eq!(body_r.len(), needed);
+    let body_over = format!("{body_r}x");
+    let review = sized_review(&body_over);
+    let joined = render_finding_lines_v3(&review).join("\n\n");
+    let blob = blob_v3(Some(review), meta);
+    let (gh, _store, _dir, _outcome) = finalize_happy("fc3b", blob, true, Some("neutral")).await;
+    let (title, summary) = patch_summary(&gh, 7);
+    assert!(summary.len() <= SUMMARY_CAP, "🔴 over case within cap");
+    let mut keep = SUMMARY_CAP - title.len() - 2 - (2 + footer.len()) - TRUNC_MARKER.len();
+    while keep > 0 && !joined.is_char_boundary(keep) {
+        keep -= 1;
+    }
+    assert_eq!(
+        summary,
+        format!(
+            "{title}\n\n{kept}{TRUNC_MARKER}\n\n{footer}",
+            kept = &joined[..keep]
+        ),
+        "no char-boundary split, footer intact"
+    );
+}
+
+#[tokio::test]
+async fn w_f_c4_findings_wholly_displaced_by_footer() {
+    // Footer sized to leave a zero findings budget beside title +
+    // marker (the only case where the summary is exactly
+    // title + marker + footer); every model byte counts once.
+    // Synthetic seed: the blob validator caps model stamps at
+    // 128 bytes, so a cap-sized footer cannot arrive via a
+    // persisted row today — the hand-built seed drives the lane
+    // pass directly.
+    let mut synthetic = full_meta();
+    let mut base_meta = synthetic.clone();
+    base_meta.finder_model = Some(String::new());
+    base_meta.verifier_model = Some(String::new());
+    base_meta.synth_model = Some(String::new());
+    let base_len = spend_block(&base_meta).len();
+    let target_len = SUMMARY_CAP - ONE_WARNING_TITLE.len() - TRUNC_MARKER.len() - 2;
+    let model_bytes = target_len - base_len;
+    let finder_len = model_bytes / 3;
+    let synth_len = model_bytes - 2 * finder_len;
+    synthetic.finder_model = Some("x".repeat(finder_len));
+    synthetic.verifier_model = Some("y".repeat(finder_len));
+    synthetic.synth_model = Some("z".repeat(synth_len));
+    let footer = spend_block(&synthetic);
+    assert_eq!(footer.len(), target_len, "tuned footer length");
+    let gh = MockGitHub::start().await;
+    mount_pulls_open(&gh).await;
+    mount_get_run(&gh, 7, 200, check_run_json(7, SHA, "in_progress", None)).await;
+    mount_patch_run(
+        &gh,
+        7,
+        200,
+        check_run_json(7, SHA, "completed", Some("neutral")),
+    )
+    .await;
+    let (client, cfg) = mock_client(&gh);
+    let blob = blob_v3(Some(review_v3(vec![])), meta());
+    let (store, _dir) = published_seed(
+        "fc4",
+        &intent_fields(CheckState::Running, Some(7)),
+        &blob,
+        SHA,
+    );
+    let seed = LaneSeed {
+        derived: Some((CheckOutcome::PassWarnings { findings: 1 }, false)),
+        started_at: None,
+        finding_lines: render_finding_lines_v3(&one_warning_review("small body")),
+        spend_footer: Some(footer.clone()),
+    };
+    let ctx = LaneContext::enabled_for_tests();
+    run_lane_pass_after_sticky(
+        &client,
+        &cfg,
+        &store,
+        &repository(),
+        PR,
+        SHA,
+        1,
+        &seed,
+        &ctx,
+        now(),
+        false,
+    )
+    .await;
+    let (title, summary) = patch_summary(&gh, 7);
+    assert_eq!(title, ONE_WARNING_TITLE);
+    assert_eq!(summary, format!("{title}{TRUNC_MARKER}\n\n{footer}"));
+    assert_eq!(summary.len(), SUMMARY_CAP);
+    assert!(
+        !summary.contains("small body"),
+        "zero finding bytes survive"
+    );
+    assert!(
+        !summary.contains("sized finding"),
+        "zero finding bytes survive"
+    );
+}
+
+#[tokio::test]
+async fn w_f_c5_zero_findings_with_footer() {
+    let meta = full_meta();
+    let blob = blob_v3(Some(review_v3(vec![])), meta.clone());
+    let (gh, _store, _dir, _outcome) = finalize_happy("fc5", blob, true, Some("success")).await;
+    let (title, summary) = patch_summary(&gh, 7);
+    assert_eq!(title, "Pass — 0 findings");
+    assert_eq!(summary, format!("{title}\n\n{}", spend_block(&meta)));
+    assert!(!summary.contains("findings truncated"));
+}
+
+#[tokio::test]
+async fn w_f_c6_pathological_footer_dropped_whole() {
+    // Synthetic seed (see W-F-C4): an oversized model stamp makes
+    // the rendered footer alone exceed the summary budget.
+    let mut synthetic = full_meta();
+    synthetic.finder_model = Some("x".repeat(70_000));
+    let footer = spend_block(&synthetic);
+    let huge_body = format!("{} {}", "é".repeat(4_000), "🔴".repeat(2_000));
+    let findings: Vec<FindingV3> = (0..10)
+        .map(|i| finding(Severity::Warning, &format!("huge {i}"), &huge_body))
+        .collect();
+    let gh = MockGitHub::start().await;
+    mount_pulls_open(&gh).await;
+    mount_get_run(&gh, 7, 200, check_run_json(7, SHA, "in_progress", None)).await;
+    mount_patch_run(
+        &gh,
+        7,
+        200,
+        check_run_json(7, SHA, "completed", Some("neutral")),
+    )
+    .await;
+    let (client, cfg) = mock_client(&gh);
+    let blob = blob_v3(Some(review_v3(vec![])), meta());
+    let (store, _dir) = published_seed(
+        "fc6",
+        &intent_fields(CheckState::Running, Some(7)),
+        &blob,
+        SHA,
+    );
+    let seed = LaneSeed {
+        derived: Some((CheckOutcome::PassWarnings { findings: 10 }, false)),
+        started_at: None,
+        finding_lines: render_finding_lines_v3(&review_v3(findings)),
+        spend_footer: Some(footer),
+    };
+    let ctx = LaneContext::enabled_for_tests();
+    run_lane_pass_after_sticky(
+        &client,
+        &cfg,
+        &store,
+        &repository(),
+        PR,
+        SHA,
+        1,
+        &seed,
+        &ctx,
+        now(),
+        false,
+    )
+    .await;
+    let (title, summary) = patch_summary(&gh, 7);
+    assert_eq!(title, "Pass with warnings — 10 finding(s)");
+    assert!(!summary.contains("Spend & tokens"), "footer dropped whole");
+    assert!(!summary.contains("| Stage |"), "no partial footer table");
+    assert!(summary.contains(TRUNC_MARKER), "marker preserved");
+    assert!(summary.ends_with("check output cap)"), "ends at marker");
+    assert!(summary.len() <= SUMMARY_CAP);
+    assert_eq!(
+        check_fields_of(&load_state(&store)).check_state,
+        CheckState::Completed
+    );
+}
+
+#[tokio::test]
+async fn w_f_d1_checks_off_sticky_keeps_spend() {
+    let gh = MockGitHub::start().await;
+    mount_pulls_open(&gh).await;
+    mount_sticky_create(&gh, 99).await;
+    let (client, mut cfg) = mock_client(&gh);
+    enable_spend(&mut cfg);
+    cfg.auto_review.as_mut().expect("spend cfg").checks_enabled = false;
+    let meta = full_meta();
+    let blob = blob_v3(Some(review_v3(vec![])), meta.clone());
+    let state = base_state(1, PublicationState::Pending);
+    let (store, _dir) = seed_store("fd1", &state, vec![history_row("run-1", 1, SHA, &blob)]);
+    let ctx = resolve_lane_context(&cfg, tokio_util::sync::CancellationToken::new());
+    assert!(!ctx.gates_enabled(), "checks_enabled=false disables lane");
+    let outcome =
+        caduceus::review::finalize_review(&client, &cfg, &store, &due(1, SHA), now(), &ctx)
+            .await
+            .expect("finalize ok");
+    assert_eq!(outcome, FinalizeOutcome::Published);
+    assert!(requests_to(&gh, "check-runs").is_empty(), "zero check HTTP");
+    assert!(
+        sticky_body(&gh).contains(&spend_block(&meta)),
+        "sticky surface independent: spend block present"
+    );
+}
+
+#[tokio::test]
+async fn w_f_d2_fork_and_static_auth_never_reach_footer() {
+    // Fork subcase: sticky publishes, lane never reached.
+    let gh = MockGitHub::start().await;
+    mount_pulls(
+        &gh,
+        serde_json::json!({
+            "state": "open", "merged": false,
+            "head": {"sha": SHA, "repo": {"full_name": "someone/fork"}},
+            "base": {"sha": "cccc", "repo": {"full_name": "octocat/hello-world"}}
+        }),
+    )
+    .await;
+    mount_sticky_create(&gh, 99).await;
+    let (client, mut cfg) = mock_client(&gh);
+    enable_spend(&mut cfg);
+    let meta = full_meta();
+    let blob = blob_v3(Some(review_v3(vec![])), meta.clone());
+    let state = base_state(1, PublicationState::Pending);
+    let (store, _dir) = seed_store("fd2a", &state, vec![history_row("run-1", 1, SHA, &blob)]);
+    let ctx = LaneContext::enabled_for_tests();
+    let outcome =
+        caduceus::review::finalize_review(&client, &cfg, &store, &due(1, SHA), now(), &ctx)
+            .await
+            .expect("finalize ok");
+    assert_eq!(outcome, FinalizeOutcome::Published);
+    assert!(
+        requests_to(&gh, "check-runs").is_empty(),
+        "zero fork check HTTP"
+    );
+    assert!(
+        sticky_body(&gh).contains("Spend & tokens"),
+        "sticky unaffected"
+    );
+
+    // Static-auth subcase: resolved context disables the lane.
+    let gh = MockGitHub::start().await;
+    mount_pulls_open(&gh).await;
+    mount_sticky_create(&gh, 99).await;
+    let (client, mut cfg) = mock_client(&gh);
+    enable_spend(&mut cfg);
+    let blob = blob_v3(Some(review_v3(vec![])), meta);
+    let (store, _dir) = seed_store("fd2b", &state, vec![history_row("run-1", 1, SHA, &blob)]);
+    let ctx = resolve_lane_context(&cfg, tokio_util::sync::CancellationToken::new());
+    assert!(!ctx.gates_enabled(), "static auth disables lane");
+    let outcome =
+        caduceus::review::finalize_review(&client, &cfg, &store, &due(1, SHA), now(), &ctx)
+            .await
+            .expect("finalize ok");
+    assert_eq!(outcome, FinalizeOutcome::Published);
+    assert!(
+        requests_to(&gh, "check-runs").is_empty(),
+        "zero static check HTTP"
+    );
+}
+
+#[tokio::test]
+async fn w_f_d3_supersede_template_stays_footerless() {
+    let meta = full_meta();
+    let footer = spend_block(&meta);
+    let gh = MockGitHub::start().await;
+    mount_pulls_open(&gh).await;
+    mount_sticky_create(&gh, 99).await;
+    mount_check_list(
+        &gh,
+        PRED_SHA,
+        vec![check_run_json(5, PRED_SHA, "in_progress", None)],
+    )
+    .await;
+    mount_patch_run(
+        &gh,
+        5,
+        200,
+        check_run_json(5, PRED_SHA, "completed", Some("neutral")),
+    )
+    .await;
+    mount_check_list(&gh, SHA2, vec![]).await;
+    mount_create(&gh, 201, check_run_json(7, SHA2, "in_progress", None)).await;
+    mount_get_run(&gh, 7, 200, check_run_json(7, SHA2, "in_progress", None)).await;
+    mount_patch_run(
+        &gh,
+        7,
+        200,
+        check_run_json(7, SHA2, "completed", Some("success")),
+    )
+    .await;
+    let (client, mut cfg) = mock_client(&gh);
+    enable_spend(&mut cfg);
+    let blob1 = blob_v3(Some(review_v3(vec![])), full_meta());
+    let blob2 = blob_v3(Some(review_v3(vec![])), full_meta());
+    let mut state = base_state(2, PublicationState::Pending);
+    CheckFields {
+        check_review_generation: Some(2),
+        ..Default::default()
+    }
+    .apply_to(&mut state);
+    let (store, _dir) = seed_store(
+        "fd3",
+        &state,
+        vec![
+            history_row("run-1", 1, PRED_SHA, &blob1),
+            history_row("run-2", 2, SHA2, &blob2),
+        ],
+    );
+    let ctx = LaneContext::enabled_for_tests();
+    let outcome =
+        caduceus::review::finalize_review(&client, &cfg, &store, &due(2, SHA2), now(), &ctx)
+            .await
+            .expect("finalize ok");
+    assert_eq!(outcome, FinalizeOutcome::Published);
+    let pred_bodies = patch_bodies(&gh, 5);
+    assert_eq!(pred_bodies.len(), 1);
+    assert_eq!(pred_bodies[0]["output"]["title"], "Superseded");
+    let pred_summary = pred_bodies[0]["output"]["summary"]
+        .as_str()
+        .expect("pred summary");
+    assert!(
+        !pred_summary.contains("Spend & tokens"),
+        "predecessor template footerless: {pred_summary}"
+    );
+    let (_title, summary) = patch_summary(&gh, 7);
+    assert!(summary.ends_with(&footer), "successor carries footer");
+    let log = gh.received_requests();
+    let pred_patch = log
+        .iter()
+        .position(|r| r.method.as_str() == "PATCH" && r.url.path().ends_with("/check-runs/5"))
+        .expect("predecessor patch");
+    let create_pos = log
+        .iter()
+        .position(|r| {
+            r.method.as_str() == "POST"
+                && r.url.path() == format!("/repos/{OWNER}/{REPO}/check-runs")
+        })
+        .expect("successor create");
+    assert!(
+        pred_patch < create_pos,
+        "predecessor superseded before create"
+    );
+}
+
+#[tokio::test]
+async fn w_f_d4_validation_fallback_unchanged_with_footer() {
+    let meta = full_meta();
+    let footer = spend_block(&meta);
+    let gh = MockGitHub::start().await;
+    mount_pulls_open(&gh).await;
+    mount_sticky_create(&gh, 99).await;
+    mount_check_list(&gh, SHA, vec![]).await;
+    mount_create(&gh, 201, check_run_json(7, SHA, "in_progress", None)).await;
+    mount_get_run(&gh, 7, 200, check_run_json(7, SHA, "in_progress", None)).await;
+    let capture = CaptureSeqResponder::new(vec![
+        ResponseTemplate::new(422)
+            .set_body_json(serde_json::json!({ "message": "Validation Failed" })),
+        ResponseTemplate::new(200).set_body_json(check_run_json(
+            7,
+            SHA,
+            "completed",
+            Some("neutral"),
+        )),
+    ]);
+    let cap_for_mock = capture.clone();
+    gh.mount_with(move |_server| {
+        Mock::given(method("PATCH"))
+            .and(path(format!("/repos/{OWNER}/{REPO}/check-runs/7")))
+            .respond_with(cap_for_mock)
+    })
+    .await;
+    let (client, mut cfg) = mock_client(&gh);
+    enable_spend(&mut cfg);
+    let blob = blob_v3(Some(one_warning_review("broken thing")), meta);
+    let state = base_state(1, PublicationState::Pending);
+    let (store, _dir) = seed_store("fd4", &state, vec![history_row("run-1", 1, SHA, &blob)]);
+    let ctx = LaneContext::enabled_for_tests();
+    let outcome =
+        caduceus::review::finalize_review(&client, &cfg, &store, &due(1, SHA), now(), &ctx)
+            .await
+            .expect("finalize ok");
+    assert_eq!(outcome, FinalizeOutcome::Published);
+    let bodies = capture.captured_bodies();
+    assert_eq!(bodies.len(), 2, "derived PATCH then zombie fallback");
+    let first_summary = bodies[0]["output"]["summary"]
+        .as_str()
+        .expect("first summary");
+    assert!(
+        first_summary.ends_with(&footer),
+        "derived attempt carried footer"
+    );
+    assert_eq!(bodies[1]["output"]["title"], "Superseded");
+    let fallback_summary = bodies[1]["output"]["summary"]
+        .as_str()
+        .expect("fallback summary");
+    assert!(
+        !fallback_summary.contains("Spend & tokens"),
+        "fallback template footerless: {fallback_summary}"
+    );
+    let fields = check_fields_of(&load_state(&store));
+    assert_eq!(fields.check_state, CheckState::Superseded);
+    assert_eq!(fields.check_conclusion, Some(CheckConclusion::Neutral));
+}
+
+#[tokio::test]
+async fn w_f_d5_quota_403_retryable_bare_403_abandons() {
+    // Quota-shaped 403 on the complete PATCH: Retryable + backoff.
+    let gh = MockGitHub::start().await;
+    mount_pulls_open(&gh).await;
+    mount_sticky_create(&gh, 99).await;
+    mount_check_list(&gh, SHA, vec![]).await;
+    mount_create(&gh, 201, check_run_json(7, SHA, "in_progress", None)).await;
+    mount_get_run(&gh, 7, 200, check_run_json(7, SHA, "in_progress", None)).await;
+    gh.mount_with(|_server| {
+        Mock::given(method("PATCH"))
+            .and(path(format!("/repos/{OWNER}/{REPO}/check-runs/7")))
+            .respond_with(
+                ResponseTemplate::new(403)
+                    .insert_header("x-ratelimit-remaining", "0")
+                    .insert_header("x-ratelimit-limit", "5000")
+                    .insert_header("retry-after", "30")
+                    .set_body_json(serde_json::json!({
+                        "message": "API rate limit exceeded"
+                    })),
+            )
+    })
+    .await;
+    let (client, mut cfg) = mock_client(&gh);
+    enable_spend(&mut cfg);
+    let blob = blob_v3(Some(review_v3(vec![])), full_meta());
+    let state = base_state(1, PublicationState::Pending);
+    let (store, _dir) = seed_store("fd5a", &state, vec![history_row("run-1", 1, SHA, &blob)]);
+    let ctx = LaneContext::enabled_for_tests();
+    let outcome =
+        caduceus::review::finalize_review(&client, &cfg, &store, &due(1, SHA), now(), &ctx)
+            .await
+            .expect("finalize ok");
+    assert_eq!(outcome, FinalizeOutcome::Published);
+    let fields = check_fields_of(&load_state(&store));
+    assert_eq!(fields.check_state, CheckState::Running, "quota 403 retries");
+    assert_eq!(
+        fields.check_last_error_class,
+        Some(caduceus::review::CheckLaneErrorClass::Retryable)
+    );
+    assert_eq!(
+        fields.check_next_attempt_at,
+        Some(now() + Duration::seconds(30))
+    );
+
+    // Bare 403 twin: immediate Abandoned (W-A3 shape).
+    let gh = MockGitHub::start().await;
+    mount_pulls_open(&gh).await;
+    mount_sticky_create(&gh, 99).await;
+    mount_check_list(&gh, SHA, vec![]).await;
+    mount_create(&gh, 201, check_run_json(7, SHA, "in_progress", None)).await;
+    mount_get_run(&gh, 7, 200, check_run_json(7, SHA, "in_progress", None)).await;
+    mount_patch_run(
+        &gh,
+        7,
+        403,
+        serde_json::json!({ "message": "Resource not accessible by integration" }),
+    )
+    .await;
+    let (client, mut cfg) = mock_client(&gh);
+    enable_spend(&mut cfg);
+    let blob = blob_v3(Some(review_v3(vec![])), full_meta());
+    let (store, _dir) = seed_store("fd5b", &state, vec![history_row("run-1", 1, SHA, &blob)]);
+    let ctx = LaneContext::enabled_for_tests();
+    let outcome =
+        caduceus::review::finalize_review(&client, &cfg, &store, &due(1, SHA), now(), &ctx)
+            .await
+            .expect("finalize ok");
+    assert_eq!(outcome, FinalizeOutcome::Published);
+    let fields = check_fields_of(&load_state(&store));
+    assert_eq!(fields.check_state, CheckState::Abandoned);
+    assert_eq!(
+        fields.check_last_error_class,
+        Some(caduceus::review::CheckLaneErrorClass::Forbidden)
+    );
+}
+
+#[tokio::test]
+async fn w_f_d6_patch_shape_with_footer() {
+    let meta = full_meta();
+    let blob = blob_v3(Some(review_v3(vec![])), meta.clone());
+    let (gh, _store, _dir, _outcome) = finalize_happy("fd6", blob, true, Some("success")).await;
+    let bodies = patch_bodies(&gh, 7);
+    assert_eq!(bodies.len(), 1);
+    let output = &bodies[0]["output"];
+    assert!(
+        output.get("annotations").is_none(),
+        "no annotations: {output}"
+    );
+    assert!(
+        output.get("text").is_none(),
+        "no text key (D-A2-2): {output}"
+    );
+    let expected_title = caduceus::review::check_title_for(
+        &CheckOutcome::PassClean { findings: 0 },
+        &ConclusionMap::default(),
+    );
+    assert_eq!(output["title"], expected_title);
+    let summary = output["summary"].as_str().expect("summary");
+    assert_eq!(summary.lines().next(), Some(expected_title.as_str()));
+    assert!(
+        summary.ends_with(&spend_block(&meta)),
+        "footer suffix: {summary}"
+    );
 }
