@@ -42,7 +42,7 @@ use caduceus::review::engine::finder::{FinderInputs, FinderOutcome};
 use caduceus::review::engine::lanes::{LaneDef, LANES};
 use caduceus::review::engine::prep::{build_prep, PrepBundle, PrepInputs};
 use caduceus::review::engine::r#loop::{
-    new_lab_tap_sink, run_finder_loop_with, LabCallTap, LabTapSink, LegWeights, LoopBudgets,
+    new_lab_tap_sink, run_finder_loop_with_taps, LabCallTap, LabTapSink, LegWeights, LoopBudgets,
 };
 use caduceus::review::engine::tool_exec::{BatchContext, ToolExecutor};
 use caduceus::review::engine::tools::{RepoTools, ToolResult};
@@ -396,7 +396,7 @@ async fn run_lane(
         executor: Arc::clone(&executor),
         sema: Arc::new(Semaphore::new(batch_width.max(1))),
     });
-    run_finder_loop_with(
+    run_finder_loop_with_taps(
         client,
         "fake-model",
         prep,
@@ -690,7 +690,7 @@ async fn lab_taps_call_order_not_completion_order_batched() {
             executor: Arc::clone(&task_fake),
             sema: Arc::new(Semaphore::new(3)),
         };
-        run_finder_loop_with(
+        run_finder_loop_with_taps(
             &*task_client,
             "fake-model",
             &prep,
@@ -903,24 +903,34 @@ async fn lab_taps_leakage_prefix_only_prediction() {
         .position(|tap| tap.path_arg.as_deref() == Some("future.txt"))
         .expect("future read tapped");
     assert_eq!(taps[future_idx].round, 1, "future read lands in round 1");
-    // The no-future stream: every tap strictly before the
-    // future read. Predictions at t < future_idx must be
-    // identical whether computed over the full tap vec's
-    // prefix or over this truncated stream — and must not
-    // contain the future path.
-    let truncated: Vec<LabCallTap> = taps[..future_idx].to_vec();
+    // Prefix-only predictions at t < future_idx must equal
+    // an independent fold over taps[..=t] (the helper is
+    // checked against the fold, never against itself on an
+    // identical slice) and must not contain the future path.
     for t in 0..future_idx {
-        let from_full = predict_seen_paths(&taps[..=t]);
-        let from_truncated = predict_seen_paths(&truncated[..=t]);
+        let prefix_pred = predict_seen_paths(&taps[..=t]);
+        let mut expected: BTreeSet<String> = BTreeSet::new();
+        for tap in &taps[..=t] {
+            if let Some(path) = &tap.path_arg {
+                expected.insert(path.clone());
+            }
+        }
         assert_eq!(
-            from_full, from_truncated,
-            "prediction at tap {t} must not depend on taps after {t}"
+            prefix_pred, expected,
+            "prediction at tap {t} must fold exactly the taps at or before {t}"
         );
         assert!(
-            !from_full.contains("future.txt"),
+            !prefix_pred.contains("future.txt"),
             "prediction at tap {t} leaked the future read"
         );
     }
+    // The fixture bites: predicting from the FULL stream
+    // (the leak shape) does see the future read, so the
+    // prefix assertions above can actually fail.
+    assert!(
+        predict_seen_paths(&taps).contains("future.txt"),
+        "full-stream prediction sees the future read (fixture sensitivity)"
+    );
     let at_one = predict_seen_paths(&taps[..=1]);
     assert_eq!(
         at_one,
@@ -1039,4 +1049,80 @@ async fn lab_taps_multi_lane_shared_sink_preserves_per_lane_order() {
             lane.id
         );
     }
+}
+
+// ---------------------------------------------------------------------------
+// T6: executed-only set — a single-flight duplicate and an
+// inline (malformed-arguments) error contribute no tap rows,
+// and the sums still reconcile exactly with the echoes.
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn lab_taps_duplicate_and_inline_error_emit_no_row() {
+    let root = tempdir("labtaps-executed-only");
+    let h = harness(&root).await;
+    let prep = prep_for(&h).await;
+
+    let mut fake = DelayedExecutor::new();
+    fake.script("read_file", "a.txt", "alpha", 30);
+    fake.script("read_file", "b.txt", "bravo", 50);
+
+    let client = FakeClient::laned(
+        vec![
+            tool_reply(&[
+                ("c1", "read_file", r#"{"path":"a.txt"}"#),
+                // Single-flight duplicate of c1: shares the
+                // leader's execution, never executes itself.
+                ("c2", "read_file", r#"{"path":"a.txt"}"#),
+                ("c3", "read_file", r#"{"path":"b.txt"}"#),
+                // Malformed arguments (non-object): inline
+                // error, the executor is never invoked.
+                ("c4", "read_file", "[1,2,3]"),
+            ]),
+            empty_finder(),
+        ],
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+    );
+    let sink = new_lab_tap_sink();
+    let outcome = run_lane(
+        &h,
+        &prep,
+        &client,
+        &LANES[0],
+        0,
+        Arc::new(fake),
+        lab_budgets(true),
+        3,
+        Some(Arc::clone(&sink)),
+    )
+    .await
+    .expect("executed-only lane");
+    let stats = loop_stats(&outcome);
+    // `executed_calls` counts leaders + inline resolutions
+    // (the duplicate is the only non-counting disposition);
+    // taps exist only for launched leaders (exec_ms-bearing),
+    // so the tap set is strictly the executed-with-duration set.
+    assert_eq!(
+        stats.executed_calls, 3,
+        "leaders + inline error count; the duplicate does not"
+    );
+
+    let taps = snapshot(&sink);
+    let tapped_paths: Vec<Option<String>> = taps.iter().map(|tap| tap.path_arg.clone()).collect();
+    assert_eq!(
+        tapped_paths,
+        vec![Some("a.txt".to_string()), Some("b.txt".to_string())],
+        "duplicate and inline-error calls emit no tap row"
+    );
+    assert_eq!(
+        serial_wall_ms(&taps),
+        stats.tool_exec_ms.expect("echoed tool exec ms"),
+        "tap sum reconciles with the echo on the executed-only set"
+    );
+    assert_eq!(
+        reconstructed_batch_saving_ms(&taps),
+        stats.batch_saving_ms.expect("echoed batch saving")
+    );
 }
