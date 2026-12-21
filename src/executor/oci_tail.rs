@@ -637,6 +637,7 @@ fn scrub_row_host_side(row: &mut CaptureRow, secret: Option<&str>) {
 /// silently overwritten (a replay of the identical
 /// envelope is byte-identical and passes through the
 /// store's atomic rewrite harmlessly).
+#[allow(clippy::too_many_arguments)]
 pub fn persist_envelope_capture(
     state_dir: &Path,
     capture: &CaptureRecord,

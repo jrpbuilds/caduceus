@@ -3964,7 +3964,7 @@ fn e27_v15_rows_decode_new_fields_absent_v16_round_trips() {
 }
 
 /// E28c (PR-H5a matrix rows 5/6): a v15-era dir (v15 record
-/// + stamp 15) under the v16 binary scans clean and the
+/// with stamp 15) under the v16 binary scans clean and the
 /// stamp upserts to current, the v15 record retained
 /// byte-identical. The rollback leg (v16 stamp confronting
 /// a v15 binary) is the same guard with roles reversed —
