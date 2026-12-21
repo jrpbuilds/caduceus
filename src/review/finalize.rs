@@ -298,6 +298,12 @@ pub struct PendingPublication {
     pub head_sha: String,
     /// When that result completed; pending age is measured from here.
     pub completed_at: DateTime<Utc>,
+    /// Verdict parsed from the durable history result (`None` when
+    /// the result carries no review or does not parse). The stale
+    /// signal keys on this, not on the state projection, so a crash
+    /// between the history append and the state save cannot hide
+    /// (or fabricate) an aged passed verdict.
+    pub verdict: Option<Verdict>,
 }
 
 /// What one reconciliation pass decided.
@@ -423,7 +429,7 @@ pub fn reconcile_interrupted_publications(
         let repo = pending.state.repository.full_name();
         let pr = pending.state.pull_request;
         let pending_age_seconds = (now - pending.completed_at).num_seconds();
-        if pending.state.last_verdict == Some(Verdict::Pass)
+        if pending.verdict == Some(Verdict::Pass)
             && pending_age_seconds > STALE_PENDING_THRESHOLD_SECS
         {
             emit_publish_stale_pending(&repo, pr, &pending.head_sha, pending_age_seconds);

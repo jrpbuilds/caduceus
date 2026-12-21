@@ -1057,6 +1057,10 @@ impl ReviewStore {
                     state: state.clone(),
                     head_sha: row.head_sha.clone(),
                     completed_at: row.completed_at,
+                    verdict: crate::review::parse_review_result(&row.result_json)
+                        .ok()
+                        .and_then(|result| result.review)
+                        .map(|review| review.verdict),
                 });
             }
             Ok(pending)

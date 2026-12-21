@@ -596,6 +596,25 @@ async fn stale_signal_keys_on_passed_verdict_and_age() {
     store
         .append_history(history_row_for(45, Verdict::Pass, aged))
         .expect("seed aged stranded pass");
+    // Divergence: state projection lost the verdict (crash between
+    // history append and state save) — the durable history verdict
+    // still drives the stale signal.
+    seeded_pending(&store, 46, PublicationState::Pending, 0, None);
+    store
+        .append_history(history_row_for(46, Verdict::Pass, aged))
+        .expect("seed aged pass with lost state verdict");
+    // Inverse divergence: state projection says Pass but the
+    // durable result is Fail — no stale signal.
+    seeded_pending(
+        &store,
+        47,
+        PublicationState::Pending,
+        0,
+        Some(Verdict::Pass),
+    );
+    store
+        .append_history(history_row_for(47, Verdict::Fail, aged))
+        .expect("seed aged fail with stale pass projection");
 
     let capture = dir.join("events.log");
     let file = std::fs::OpenOptions::new()
@@ -614,8 +633,9 @@ async fn stale_signal_keys_on_passed_verdict_and_age() {
 
     assert_eq!(stats.interrupted, 1, "only the stranded row reconciles");
     assert_eq!(
-        stats.stale_pending_warned, 2,
-        "aged passed rows warn; aged fail and fresh rows do not"
+        stats.stale_pending_warned, 3,
+        "aged passed rows warn (incl. lost state verdict); aged fail, \
+         fresh, and inverse-divergence rows do not"
     );
     assert!(
         body.contains(EVENT_PUBLISH_STALE_PENDING),
