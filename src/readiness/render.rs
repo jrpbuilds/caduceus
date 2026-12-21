@@ -2,7 +2,7 @@ use std::path::Path;
 
 use crate::infra::error::CaduceusResult;
 
-use super::types::{CheckStatus, ReadinessReport, ReadinessVerdict};
+use super::types::{CheckStatus, DiagnosticStatus, ReadinessReport, ReadinessVerdict};
 
 /// Persist a report for display only.  The executor never calls this helper.
 pub fn write_informational_report(
