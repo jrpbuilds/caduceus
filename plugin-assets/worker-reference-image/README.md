@@ -80,6 +80,44 @@ pushes `ghcr.io/jrpbuilds/caduceus-worker-reference:X.Y.Z`
 and `latest` with provenance and echoes the published digest into the
 workflow summary and release notes.
 
+### Manual publish (operator fallback)
+
+If an operator must publish manually, use the buildx OCI path
+(not `docker build` + tag + push), mirroring the release
+workflow's manifest annotations (#857; `created` derives from
+`SOURCE_DATE_EPOCH`, else the latest commit time), and record
+the digest
+from `docker buildx imagetools inspect`:
+
+```sh
+epoch="${SOURCE_DATE_EPOCH:-$(git log -1 --format=%ct)}"
+created="$(date -u -d "@$epoch" +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || date -u -r "$epoch" +%Y-%m-%dT%H:%M:%SZ)"
+docker buildx build --platform linux/amd64 --provenance mode=max \
+  -f plugin-assets/worker-reference-image/Containerfile \
+  --annotation org.opencontainers.image.created="$created" \
+  --annotation org.opencontainers.image.version=<version> \
+  --annotation org.opencontainers.image.revision=<full-source-sha> \
+  --annotation org.opencontainers.image.source=https://github.com/jrpbuilds/caduceus \
+  --annotation org.opencontainers.image.title=caduceus-worker-reference \
+  --annotation org.opencontainers.image.description="Minimal contract-correct reference worker image for Caduceus OCI" \
+  --annotation org.opencontainers.image.base.name=docker.io/library/busybox:1.36.1 \
+  --annotation org.opencontainers.image.base.digest=sha256:b7f3d86d6e84fc17718c48bcde1450807faa2d56704205c697b4bd5df7b9e29f \
+  --annotation org.opencontainers.image.licenses=MIT \
+  -t ghcr.io/jrpbuilds/caduceus-worker-reference:<version> \
+  -t ghcr.io/jrpbuilds/caduceus-worker-reference:latest \
+  --push plugin-assets/worker-reference-image
+```
+
+Use `unknown` for the revision annotation on a purely local
+build with no source SHA. SBOM attestation is deferred (#857
+decision; SLSA provenance attaches via `mode=max` — revisit
+during OCI lab scoping, #780).
+
+Warning: a plain `docker push` of a `docker build` result
+publishes Docker-format (`application/vnd.docker.*`) media
+types, not OCI media types. That path is interoperable but
+non-canonical — never use it for the published pin.
+
 ## Operator example
 
 Run the image like the executor does: read-only rootfs, `/workspace`

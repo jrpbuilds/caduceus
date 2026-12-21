@@ -47,6 +47,15 @@ jobs:
         id: version
         run: echo "version=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
 
+      - name: Compute annotation timestamp
+        id: created
+        # `created` derives from SOURCE_DATE_EPOCH when set,
+        # else the source commit time — never build wall-clock
+        # (Q-P5-11, #857).
+        run: |
+          epoch="${SOURCE_DATE_EPOCH:-$(git log -1 --format=%ct)}"
+          echo "created=$(date -u -d "@$epoch" +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_OUTPUT"
+
       - name: Build and push (same Containerfile, digest-pinned base)
         id: build
         uses: docker/build-push-action@v7
@@ -58,10 +67,99 @@ jobs:
           tags: |
             ghcr.io/${{ github.repository_owner }}/caduceus-worker-reference:${{ steps.version.outputs.version }}
             ghcr.io/${{ github.repository_owner }}/caduceus-worker-reference:latest
+          # Manifest annotations (#857): bare key=value annotates the
+          # image manifest (buildx --annotation default level), so
+          # registry consumers can identify version, revision, and
+          # base image from the manifest alone. Containerfile LABELs
+          # land in config.Labels instead and cannot do this.
+          annotations: |
+            org.opencontainers.image.created=${{ steps.created.outputs.created }}
+            org.opencontainers.image.version=${{ steps.version.outputs.version }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.source=https://github.com/jrpbuilds/caduceus
+            org.opencontainers.image.title=caduceus-worker-reference
+            org.opencontainers.image.description=Minimal contract-correct reference worker image for Caduceus OCI
+            org.opencontainers.image.base.name=docker.io/library/busybox:1.36.1
+            org.opencontainers.image.base.digest=sha256:b7f3d86d6e84fc17718c48bcde1450807faa2d56704205c697b4bd5df7b9e29f
+            org.opencontainers.image.licenses=MIT
           # Provenance attestation makes the publication auditable; the
           # base image itself is already pinned by its manifest digest.
           provenance: mode=max
+          # SBOM attestation deferred (#857 decision): an SBOM is not
+          # an OCI Image Spec requirement and SLSA provenance already
+          # attaches above; revisit during OCI lab scoping (#780).
           sbom: false
+
+      - name: Assert manifest annotations on published digest
+        env:
+          IMAGE_PIN: ghcr.io/${{ github.repository_owner }}/caduceus-worker-reference@${{ steps.build.outputs.digest }}
+          EXPECTED_VERSION: ${{ steps.version.outputs.version }}
+          EXPECTED_REVISION: ${{ github.sha }}
+          EXPECTED_CREATED: ${{ steps.created.outputs.created }}
+          EXPECTED_BASE_NAME: docker.io/library/busybox:1.36.1
+          EXPECTED_BASE_DIGEST: sha256:b7f3d86d6e84fc17718c48bcde1450807faa2d56704205c697b4bd5df7b9e29f
+        run: |
+          set -euo pipefail
+          python3 - <<'PYEOF'
+          import json
+          import os
+          import re
+          import subprocess
+          import sys
+
+          def imagetools_raw(ref):
+              out = subprocess.run(
+                  ["docker", "buildx", "imagetools", "inspect", "--raw", ref],
+                  capture_output=True, text=True,
+              )
+              if out.returncode != 0:
+                  print(f"::error::imagetools inspect failed for {ref}: {out.stderr.strip()}", file=sys.stderr)
+                  sys.exit(1)
+              return json.loads(out.stdout)
+
+          pin = os.environ["IMAGE_PIN"]
+          index = imagetools_raw(pin)
+          manifest_digest = None
+          for descriptor in index.get("manifests", []):
+              ann = descriptor.get("annotations") or {}
+              if ann.get("vnd.docker.reference.type") == "attestation-manifest":
+                  continue
+              if (descriptor.get("platform") or {}).get("architecture") == "amd64":
+                  manifest_digest = descriptor["digest"]
+                  break
+          if manifest_digest is None:
+              print("::error::no linux/amd64 image manifest descriptor in published index", file=sys.stderr)
+              sys.exit(1)
+          repo = pin.split("@", 1)[0]
+          manifest = imagetools_raw(f"{repo}@{manifest_digest}")
+          annotations = manifest.get("annotations") or {}
+          prefix = "org.opencontainers.image."
+          required = ["created", "version", "revision", "source", "title", "description", "base.name", "base.digest", "licenses"]
+          expected = {
+              "created": os.environ["EXPECTED_CREATED"],
+              "version": os.environ["EXPECTED_VERSION"],
+              "revision": os.environ["EXPECTED_REVISION"],
+              "base.name": os.environ["EXPECTED_BASE_NAME"],
+              "base.digest": os.environ["EXPECTED_BASE_DIGEST"],
+              "licenses": "MIT",
+          }
+          errors = []
+          for key in required:
+              value = annotations.get(prefix + key)
+              if not value:
+                  errors.append(f"missing or empty annotation {prefix}{key}")
+                  continue
+              if key in expected and value != expected[key]:
+                  errors.append(f"annotation {prefix}{key}={value!r}, expected {expected[key]!r}")
+          created = annotations.get(prefix + "created", "")
+          if not re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z", created):
+              errors.append(f"created annotation {created!r} is not RFC 3339 (YYYY-MM-DDTHH:MM:SSZ)")
+          if errors:
+              for error in errors:
+                  print(f"::error::{error}", file=sys.stderr)
+              sys.exit(1)
+          print(f"manifest annotations verified on {repo}@{manifest_digest}")
+          PYEOF
 
       - name: Echo digest into workflow summary
         run: |
@@ -189,6 +287,15 @@ jobs:
         id: version
         run: echo "version=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
 
+      - name: Compute annotation timestamp
+        id: created
+        # `created` derives from SOURCE_DATE_EPOCH when set,
+        # else the source commit time — never build wall-clock
+        # (Q-P5-11, #857).
+        run: |
+          epoch="${SOURCE_DATE_EPOCH:-$(git log -1 --format=%ct)}"
+          echo "created=$(date -u -d "@$epoch" +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_OUTPUT"
+
       - name: Build and push worker image v3
         id: build-worker
         uses: docker/build-push-action@v7
@@ -200,8 +307,97 @@ jobs:
           tags: |
             ghcr.io/${{ github.repository_owner }}/caduceus-worker:${{ steps.version.outputs.version }}
             ghcr.io/${{ github.repository_owner }}/caduceus-worker:latest
+          # Manifest annotations (#857): bare key=value annotates the
+          # image manifest (buildx --annotation default level), so
+          # registry consumers can identify version, revision, and
+          # base image from the manifest alone. Containerfile LABELs
+          # land in config.Labels instead and cannot do this.
+          annotations: |
+            org.opencontainers.image.created=${{ steps.created.outputs.created }}
+            org.opencontainers.image.version=${{ steps.version.outputs.version }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.source=https://github.com/jrpbuilds/caduceus
+            org.opencontainers.image.title=caduceus-worker
+            org.opencontainers.image.description=Caduceus first-class OCI worker: caduceus binary (worker-run) + git on debian-slim
+            org.opencontainers.image.base.name=docker.io/library/debian:trixie-slim
+            org.opencontainers.image.base.digest=sha256:110eb7328fd5fe79e6ffe98b9049db1d444f645f6978f5b3575aefdf998d4dea
+            org.opencontainers.image.licenses=MIT
           provenance: mode=max
+          # SBOM attestation deferred (#857 decision): an SBOM is not
+          # an OCI Image Spec requirement and SLSA provenance already
+          # attaches above; revisit during OCI lab scoping (#780).
           sbom: false
+
+      - name: Assert manifest annotations on published digest
+        env:
+          IMAGE_PIN: ghcr.io/${{ github.repository_owner }}/caduceus-worker@${{ steps.build-worker.outputs.digest }}
+          EXPECTED_VERSION: ${{ steps.version.outputs.version }}
+          EXPECTED_REVISION: ${{ github.sha }}
+          EXPECTED_CREATED: ${{ steps.created.outputs.created }}
+          EXPECTED_BASE_NAME: docker.io/library/debian:trixie-slim
+          EXPECTED_BASE_DIGEST: sha256:110eb7328fd5fe79e6ffe98b9049db1d444f645f6978f5b3575aefdf998d4dea
+        run: |
+          set -euo pipefail
+          python3 - <<'PYEOF'
+          import json
+          import os
+          import re
+          import subprocess
+          import sys
+
+          def imagetools_raw(ref):
+              out = subprocess.run(
+                  ["docker", "buildx", "imagetools", "inspect", "--raw", ref],
+                  capture_output=True, text=True,
+              )
+              if out.returncode != 0:
+                  print(f"::error::imagetools inspect failed for {ref}: {out.stderr.strip()}", file=sys.stderr)
+                  sys.exit(1)
+              return json.loads(out.stdout)
+
+          pin = os.environ["IMAGE_PIN"]
+          index = imagetools_raw(pin)
+          manifest_digest = None
+          for descriptor in index.get("manifests", []):
+              ann = descriptor.get("annotations") or {}
+              if ann.get("vnd.docker.reference.type") == "attestation-manifest":
+                  continue
+              if (descriptor.get("platform") or {}).get("architecture") == "amd64":
+                  manifest_digest = descriptor["digest"]
+                  break
+          if manifest_digest is None:
+              print("::error::no linux/amd64 image manifest descriptor in published index", file=sys.stderr)
+              sys.exit(1)
+          repo = pin.split("@", 1)[0]
+          manifest = imagetools_raw(f"{repo}@{manifest_digest}")
+          annotations = manifest.get("annotations") or {}
+          prefix = "org.opencontainers.image."
+          required = ["created", "version", "revision", "source", "title", "description", "base.name", "base.digest", "licenses"]
+          expected = {
+              "created": os.environ["EXPECTED_CREATED"],
+              "version": os.environ["EXPECTED_VERSION"],
+              "revision": os.environ["EXPECTED_REVISION"],
+              "base.name": os.environ["EXPECTED_BASE_NAME"],
+              "base.digest": os.environ["EXPECTED_BASE_DIGEST"],
+              "licenses": "MIT",
+          }
+          errors = []
+          for key in required:
+              value = annotations.get(prefix + key)
+              if not value:
+                  errors.append(f"missing or empty annotation {prefix}{key}")
+                  continue
+              if key in expected and value != expected[key]:
+                  errors.append(f"annotation {prefix}{key}={value!r}, expected {expected[key]!r}")
+          created = annotations.get(prefix + "created", "")
+          if not re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z", created):
+              errors.append(f"created annotation {created!r} is not RFC 3339 (YYYY-MM-DDTHH:MM:SSZ)")
+          if errors:
+              for error in errors:
+                  print(f"::error::{error}", file=sys.stderr)
+              sys.exit(1)
+          print(f"manifest annotations verified on {repo}@{manifest_digest}")
+          PYEOF
 
       - name: Echo digest-only pin into workflow summary
         run: |
