@@ -1119,7 +1119,7 @@ a slice's **gate slot** is its turn there, and **gate judgement**
 is the decision taken at that slot. **B1** is the lane-focus
 geometry fact (focus sits second in the system message). **B3**
 is the batching gate (H1 default-on needs expected-saving
-evidence, §H0/PR-H1). **B4** is provenance skew detection
+evidence, Train H H0 rows/PR-H1). **B4** is provenance skew detection
 (daemon/image/binary digest mismatch, PR-H5/H5a). **S4** is the
 finder-path wall-clock deadline racing landed under #829
 (#835 carries the verifier/synth remainder; PR-HV depends on
@@ -1127,7 +1127,7 @@ finder-path wall-clock deadline racing landed under #829
 the #746 plateau-candidate lineage. **Seed shapes** are the
 seeded-defect corpus shapes used by the L2 soak/lab programme
 (SYN-L2 composite cases). `review_id` stays reserved-unused
-and lands with its first consumer (recorded choice, §H).
+and lands with its first consumer (recorded choice, R09).
 
 ### Non-goals (Phase 4)
 
@@ -1207,8 +1207,10 @@ and lands with its first consumer (recorded choice, §H).
   Operator probe (2026-12-21): live state today is hybrid —
   JSON-primary operative queue/state, SQLite partial
   (`oci_runs`/`leases` live) — so the import, when it fires,
-  migrates the JSON-primary stores; the formal X0 record is
-  still owed at probe-P8 close.
+  migrates the JSON-primary stores. Branch today is
+  JSON-primary: PR-A1a lands directly and PR-A0-IMPORT does
+  not fire unless the formal P8 record lands SQLite-primary;
+  the formal X0 record is still owed at probe-P8 close.
 
 ### Decision-log amendments (applied by this elaboration)
 
@@ -1240,12 +1242,15 @@ registration is a shared conflict point; PR-A2 footer
 counting semantics are touched by H1/HV/HP rows; PR-H5b's
 User-Agent enumeration includes PR-A1b's new client site.
 **Gate order (serialized):** spec → probes/record →
-PR-A1a state → PR-A0-IMPORT (if SQLite) → PR-A1b client →
+PR-A0-IMPORT (if SQLite-primary) → PR-A1a state → PR-A1b
+client →
 PR-A1c wiring → H0-ECHO → H0-AGG → PR-A2 footer → conditionals
 (PR-HPREP, PR-HV, PR-H1 core+arm) → PR-H1b-C2C3 → PR-H1b-C1 →
 PR-HP-SHADOW → PR-HP (if gated in) → PR-H5a/H5b → PR-H1-ON
 (if gated in) → H2 (+arm if redesign) → runbook rehearsal →
-close records. "Alongside" means parallel drafting, serialized
+close records. H0-ECHO/H0-AGG ride PR #912 ahead of Train A
+(2026-12-21), ahead of this chain; the chain governs the
+remaining steps. "Alongside" means parallel drafting, serialized
 merge. WIP discipline: ≤2 open PRs, stack depth ≤2, undraft
 only at gate slot, one rescan per rebase budgeted; conditional
 slices open no PR until their verdict is recorded.
@@ -1301,7 +1306,7 @@ wait on P1–P5/P7, self-exclusion wording on P6.
 
 | Step | What | Where | Size | Acceptance |
 |---|---|---|---|---|
-| H0-ECHO (instrumentation) | Visibility-only production echoes sanctioned in Non-goals: per-lane tool-exec ms + model-send ms aggregates, per-run `prep_ms`/`verifier_ms`/`synth_ms`, per-response HTTP attempt count, route/config echo as closed-set `route_class`, plus the Addendum-A exact-path aggregates `batch_saving_ms` (Option) and `tool_rounds` on `CaptureLaneLoopStats` (per-round values stay lab-only in H0-TAP, never on the production record). Test-side forwarders only where a field is lab-consumed. No behaviour change. Presence baseline: every launched Ok lane stamps `Some(_)` on the tool-exec/model-send/batch-saving aggregates — `Some(0)` is an echoed measured zero (single-shot lanes stamp `Some(0)` aggregates with `tool_rounds = 0`), `None` is not-echoed/pre-bump and never reads as 0; all four lane aggregates share this one presence rule. | capture/record types; persist + response seams; decode pins | M | Old rows decode (serde-default pins, capture side); dogfood capture populates every echoed field; per-lane aggregates reconcile ≤ run wall (sum-of-parts pin); aggregates only — no prompt contents, no per-call rows on the production record |
+| H0-ECHO (instrumentation) | Visibility-only production echoes sanctioned in Non-goals: per-lane tool-exec ms + model-send ms aggregates, per-run `prep_ms`/`verifier_ms`/`synth_ms`, per-response HTTP attempt count, route/config echo as closed-set `route_class`, plus the Addendum-A exact-path aggregates `batch_saving_ms` (Option) and `tool_rounds` on `CaptureLaneLoopStats` (per-round values stay lab-only in H0-TAP, never on the production record). Test-side forwarders only where a field is lab-consumed. No behaviour change. Presence baseline: every launched Ok lane stamps `Some(_)` on the tool-exec/model-send/batch-saving aggregates — `Some(0)` is an echoed measured zero (single-shot lanes stamp `Some(0)` aggregates with `tool_rounds = 0`), `None` is not-echoed/pre-bump and never reads as 0; all four lane aggregates share this one presence rule. | capture/record types; persist + response seams; decode pins | M | Old rows decode (serde-default pins, capture side); dogfood capture populates every echoed field; per-lane aggregates reconcile under the concurrency-corrected bound — each part ≤ run window, serial sum ≤ run window single-lane only (sum-of-parts pin; prep precedes the window and stays out; run-window timestamps are epoch millis); aggregates only — no prompt contents, no per-call rows on the production record |
 | H0-AGG (measurement + report) | Aggregator over exported captures/lab rows. Estimators pinned here: tool-wall = Σ per-call tool durations ÷ Σ round wall over dogfood captures in the stated retention-bounded window, median per run, bucket-stratified by reviewable_files/total_churn, bootstrap CI over runs; expected batch saving = E[Σ−max] ÷ round wall from joint batch×duration samples (H0-TAP + echoes). Batch distribution: mean from production totals (`executed_calls/rounds_run`); median/max from per-response `tool_calls` on tool-bearing replies (final/repair rounds separate; blind-`None` coverage stated); lab-row distribution labelled mechanics only. Cache matrix: ratio = `cache_read` ÷ `prompt_tokens` over the measurable subset (responses carrying `cache_read`), coverage = measurable ÷ all sends incl. blind rows, cells under 50% coverage read unmeasurable; route = endpoint class (no double-count vs model id); lane ordinal = definition order (stated; first-send ceiling ≈ core-pack/prime, reported with absolute first-send `cache_read` tokens + core-pack reference); first-send = first response overall per lane-run, blind-first its own cell state. Verifier tail output stratified by cluster-count bucket; `prep_ms` split listing-vs-fetch; attempts/response + retry_sleep per cell. Serial peak concurrency reframed: lane count for reference, decision quantity = modelled post-batching contention. Stamp: engine regime × route × model id × system-prompt hash × diet regime — pooling across any axis value is banned (no-pooling enforced in aggregator code); prompt hash stamps (two-hash design): `system_template_sha256` over CORE_PACK‖SCHEMA template bytes exactly as assembled (lane-invariant — the pooling cell axis) plus `system_message_sha256` over core‖focus‖schema per lane (descriptive, alongside lane id); operator instruction excluded from both hashes by stated rule; stamped at prime-build/first response going forward, pre-stamp cohorts labelled hash-unavailable (`hash_unavailable`) and never pooled with stamped ones; diet regime carries a plateau sub-axis (`append_only` split by `DIET_RETAIN_MAX_BYTES` regime), lab rows derive `diet_regime` from the running binary digest via the recorded digest→regime table (unmapped digest = unsegmented), production captures segment by the dogfood upgrade instant (SHA + timestamp recorded in the report), never by merge instant; a cohort that cannot be regime-assigned is labelled unsegmented, never pooled. Gates (Jake ruling 2026-12-21): min-N = 20 runs per primary cell (descriptive floor 5; first-send floor 20 lane-runs; cache floor ≥100 measurable responses + coverage ≥0.50); CI-bound rule — pass requires the CI95 lower bound ≥ threshold, decline requires the CI95 upper < threshold, straddle ⇒ `unmeasurable:ci_straddle` (point-pass still printed); thresholds confirmed as **labelled priors** (batching expected-saving ≥10%; prefetch post-H1 tool-wall ≥15%; HPREP build iff prep fetch share ≥1% of round wall; HV material = verifier tail ≥20% of post-lane tail; H4 reopen ≥25%) with a {5,10,15,25}% sensitivity sweep printed per gate so a later derive-amendment reverses cleanly; under-min-N ⇒ unmeasurable, which blocks the dependent verdict and never passes it. | `tests/unit/` aggregator; report doc | M | Per-cell N table published **before** any verdict; coverage per cell; verdicts recorded once for PR-HPREP, PR-HV, PR-H1 (B3 on expected saving, not share), PR-HP (post-H1 re-gate), H2 — each build/arm/decline/unmeasurable; expiry rule applied (baselines straddling a prerequisite merge are delta-re-measured before default-on) |
 | H0-TAP (ordered lab taps) | Test-side ordered per-call taps: (lane, round, tool, path arg, duration ms) recorded in call order so lab executions reconstruct serial Σ wall, batch-size distribution, and joint batch×duration samples. Mechanics evidence only — taps never feed production gates directly. | `tests/eval/` tap harness over the delay seam | S | Ordered rows reconstruct serial wall vs untapped control (pin); leakage pin (tap order is call order, not completion order); labelled mechanics in every consumer |
 | PR-HPREP (prep fetch windows) | Chunked, index-ordered prep diff fetch: files fetch in index-ordered windows concurrently; cap decisions (skip/oversize/secret) replay serially by index per completed window before the next window launches; per-chunk cancel on deadline. Identical manifests/prime; subprocess-count delta (same total fetches, higher concurrency ≤ window) is an accepted, pinned behaviour change. | `src/review/engine/prep.rs`; tests | S | Manifest/prime byte-equality vs serial baseline; per-chunk cap replay pins (decision order = index order under staggered completion); max-concurrent-fetch pin ≤ window; monster-PR guard (500-file fixture wall no worse than serial ×1.1, pin); numeric gate from H0-AGG (confirmed labelled prior: <1% (CI upper) ⇒ decline — build cost small, bar correspondingly low) |
@@ -1400,9 +1405,10 @@ published); `superseded` is terminal from `queued` or
 the lane abandons this run, publication fields freeze
 byte-equal thereafter, sticky unaffected; distinct from
 both `completed` and `superseded`). A run never stays `in_progress` upstream forever:
-every non-completed local state a successor orphans is
-completed upstream as superseded before the successor
-creates. `check_run_id` absent (pre-A1a rows) decodes to
+every `running` state a successor orphans is completed
+upstream as superseded before the successor creates; a
+`queued` orphan is superseded locally only (no GitHub
+object exists pre-create, no PATCH). `check_run_id` absent (pre-A1a rows) decodes to
 queued-equivalent (never-started); `queued` (intent recorded,
 not yet created) is distinguished from never-started only
 where the table needs it.
@@ -1439,6 +1445,15 @@ Conclusion mapping (normative; values ruled by Jake
 | Superseded (running) | `completed` via PATCH | `neutral` (ruled 2026-12-21; `cancelled` rejected — admission-poisoning under today's classifier, probe P6), output names supersession + successor head SHA | `Superseded` |
 | Operator-cancelled running run | `completed` via PATCH | `cancelled` (minted only here) | `Cancelled` |
 | Publish begins past absolute deadline | `completed` via PATCH/create-fail path | `timed_out` (minted only here; from `queued` this is create-first then complete — a created-then-timed-out run is the honest record, not a silent local drop) | `Timed out` |
+
+Reachability (create-at-finalize-begin): every row above fires
+at or after finalize-begin except the two queued rows (Superseded
+pre-create, Operator-cancelled pre-create), which are local-only
+terminals by construction; the deadline row creates from
+`queued` then completes `timed_out`. The Execution-error row
+fires only when the error outcome is constructed at
+finalize-begin or later — pre-finalize execution failures mint
+no run (create contract) and stay on the sticky error surface.
 
 No conclusion-only aggregation: no gate, denominator, or
 count ever aggregates on conclusion alone — Warn vs
@@ -1632,7 +1647,7 @@ detection, forks sticky-only until P3 proves 201, checks
 disabled under static auth, PR-A1c dogfood enablement gated
 on P1/P2 readout). Genuinely still open: only the probe
 readouts themselves (P1–P8/H-P1…H-P4), the PR-A1c outcome-
-derivation definitions (G-4 above), the formal X0 record at
+derivation definitions (Check lifecycle above), the formal X0 record at
 P8 close, and the M3 term definition if the H4 trigger ever
 fires.
 
