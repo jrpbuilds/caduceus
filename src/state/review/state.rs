@@ -566,11 +566,16 @@ impl ReviewStore {
                     existing_state.next_publish_at = None;
                     existing_state.last_publish_error = None;
                     // Reset the check lane for the successor
-                    // generation in the same atomic section. A1c
-                    // must supersede/sweep the previous check run
-                    // upstream BEFORE this reset lands — the reset
-                    // drops the old run id, and the orphan sweep
-                    // needs the pre-reset binding.
+                    // generation in the same atomic section. The
+                    // dropped predecessor binding is superseded
+                    // upstream by the check-lane scan before the
+                    // successor POST: `supersede_predecessor`
+                    // reads the predecessor head from history
+                    // (retained across this reset) and
+                    // supersede-completes its live run via
+                    // list-adopt. Stale-generation bindings that
+                    // were never reset are covered by the startup
+                    // orphan sweep's stale-generation branch.
                     crate::review::CheckFields::reset_for_generation(generation)
                         .apply_to(existing_state);
                     generation
@@ -1126,6 +1131,10 @@ impl ReviewStore {
                     existing_state.publication_attempt_count = 0;
                     existing_state.next_publish_at = None;
                     existing_state.last_publish_error = None;
+                    // Check lane resets with the bump (see the
+                    // enqueue site): the scan supersedes the
+                    // predecessor live run from history before
+                    // the successor POST.
                     crate::review::CheckFields::reset_for_generation(new_generation)
                         .apply_to(existing_state);
                 }

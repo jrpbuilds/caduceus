@@ -68,9 +68,12 @@ impl CheckFields {
     }
 
     /// Defaults for a successor generation: `NeverStarted` with the
-    /// generation bound, every other check field cleared. The caller
-    /// must supersede/sweep the *previous* binding upstream before
-    /// this reset lands — the reset drops the old run id.
+    /// generation bound, every other check field cleared. The reset
+    /// drops the old run id locally; supersession of the previous
+    /// binding upstream is the check-lane scan's job — it reads the
+    /// predecessor head from history and supersede-completes its
+    /// live run before the successor POST — with the startup sweep
+    /// covering stale-generation bindings that were never reset.
     pub fn reset_for_generation(generation: u64) -> Self {
         Self {
             check_review_generation: Some(generation),
