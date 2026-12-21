@@ -1,22 +1,9 @@
-//! Buffered chat-completions client (Phase 1 §1.2) over the
-//! Phase 0 `LlmConfig` seam.
-//!
-//! Policy (spec §1.2 + preflight spike S1 defaults):
-//! - POST `{base_url}/chat/completions`, redirects never followed,
-//!   `Authorization: Bearer` only when a key is configured (the
-//!   request URL is built from the configured origin, so the key
-//!   cannot leak cross-origin through this client).
-//! - Response bodies capped at 2 MiB while streaming.
-//! - Retry ×5 with jittered exponential backoff only on
-//!   429/500/502/503/504 and transport failures (send-stage and
-//!   mid-body drops); `Retry-After` is a floor on the wait, every
-//!   delay capped at 60 s; never on 400/401/404. 401 is a
-//!   terminal operator fault (classified in `failure_class`).
-//! - Structured-output downgrade ladder cached per model:
-//!   strict json_schema → json_schema → json_object → text. A
-//!   downgrade triggers only on a schema-shaped 400; the ladder
-//!   weakens the *request*, never the daemon's typed decode gate.
-//! - Error text scrubbed by name and by the resolved key value.
+//! Buffered chat-completions client over the `LlmConfig` seam.
+//! POST `{base_url}/chat/completions`, redirects never followed,
+//! `Authorization: Bearer` only when a key is configured.
+//! Bodies are capped at 2 MiB; retries use jittered exponential
+//! backoff on retryable statuses, with `Retry-After` as a floor.
+//! Error text is scrubbed by name and by the resolved key value.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -36,11 +23,9 @@ use crate::review::TokenUsage;
 
 use super::types::{ChatRequest, ChatResponse, ResponseFormat, ToolCall};
 
-/// Whether a plain-HTTP base URL is acceptable (B10 policy):
-/// loopback, private/link-local addresses, single-label hostnames
-/// (container DNS), and `.local`/`.lan`/`.internal`/`.home`
-/// suffixes. Public HTTP hosts are rejected so a key and diffs
-/// never travel in cleartext to the internet.
+/// Whether a plain-HTTP base URL is acceptable: loopback,
+/// private/link-local, single-label, and `.local`/`.lan`/
+/// `.internal`/`.home` hosts. Public HTTP hosts are rejected.
 fn http_host_allowed(url: &Url) -> bool {
     let Some(host) = url.host() else {
         return false;
@@ -64,9 +49,8 @@ fn http_host_allowed(url: &Url) -> bool {
     }
 }
 
-/// Host class of a plain-HTTP base URL for operator advisories:
-/// the loopback informational case, the allowed private/LAN
-/// warning case, and public hosts the engine will refuse.
+/// Host class for operator advisories: loopback, allowed
+/// private/LAN, and public hosts the engine will refuse.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum HttpHostClass {
     Loopback,
@@ -74,9 +58,8 @@ pub enum HttpHostClass {
     Public,
 }
 
-/// Classify `url`'s host per [`HttpHostClass`], mirroring the B10
-/// [`http_host_allowed`] partition (loopback first, then the
-/// allowed private/LAN set, then public).
+/// Classify per [`HttpHostClass`], mirroring [`http_host_allowed`]
+/// (loopback first, then the allowed private/LAN set, then public).
 pub fn classify_http_host(url: &Url) -> HttpHostClass {
     let Some(host) = url.host() else {
         return HttpHostClass::Public;
@@ -118,15 +101,9 @@ pub fn classify_http_host(url: &Url) -> HttpHostClass {
     }
 }
 
-/// Endpoint-class route echo for captures (H0-ECHO, design
-/// §2.6): a closed classifier over the configured gateway base
-/// URL returning `"local"` (loopback / localhost / single-label /
-/// `.local|.lan|.internal|.home` hosts — the host classes
-/// [`http_host_allowed`] already admits), `"private"` (private or
-/// link-local IP literals), `"public"` (anything else admitted),
-/// or `""` (unstamped: no base URL, empty, or unparseable). The
-/// raw scheme/host/path never survives — gateway URLs can identify
-/// deployments, so only the class is persisted.
+/// Endpoint-class route echo for captures: `"local"`, `"private"`,
+/// or `"public"`; `""` when unstamped. Never the raw URL/host —
+/// gateway URLs can identify deployments, so only the class persists.
 pub fn route_class(base_url: Option<&str>) -> String {
     let Some(raw) = base_url.map(str::trim).filter(|raw| !raw.is_empty()) else {
         return String::new();
@@ -173,38 +150,29 @@ pub fn route_class(base_url: Option<&str>) -> String {
     };
     class.to_string()
 }
-/// Buffered response cap (spec §1.2 budgets).
-/// Per-request HTTP timeout (step-specs D5): a code constant,
-/// not YAML. The engine run deadline is a separate bound
-/// (`cfg.worker_timeout_seconds` at the dispatch seam).
+/// Per-request HTTP timeout: a code constant, not YAML. The
+/// engine run deadline is a separate bound at the dispatch seam.
 pub const LLM_REQUEST_TIMEOUT: Duration = Duration::from_secs(300);
 
 pub const MAX_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
-/// Retries after the first attempt for retryable statuses and
-/// transport failures: five retries (six sends) with sleeps
-/// between attempts before the failure surfaces — the
-/// run-survival contract the daemon's Infrastructure requeue
-/// builds on (provider-retry audit, 2026-12-18).
+/// Retries after the first attempt (five retries, six sends)
+/// for retryable statuses and transport failures, before the
+/// failure surfaces to the daemon's requeue classification.
 pub const DEFAULT_MAX_RETRIES: usize = 5;
-/// First backoff delay; doubles per retry under equal jitter
-/// (actual wait in `[nominal/2, nominal]`), `Retry-After` acting
-/// as a floor, every delay capped at [`MAX_RETRY_DELAY`].
+/// First backoff delay; doubles per retry under equal jitter,
+/// `Retry-After` as floor, every delay capped at [`MAX_RETRY_DELAY`].
 pub const DEFAULT_BASE_DELAY: Duration = Duration::from_secs(1);
 const MAX_RETRY_DELAY: Duration = Duration::from_secs(60);
 /// Cumulative ceiling on backoff sleep across one `complete()`
-/// call. The per-delay cap alone would let five server-directed
-/// 60s `Retry-After` floors sum to 300s of sleeps on top of
-/// attempt time; once the next delay would exceed this budget
-/// the retry loop stops and surfaces exhaustion exactly like a
-/// spent retry count. Attempt durations remain bounded by the
-/// per-request timeout, and the engine deadline bounds the run.
+/// call: per-delay caps alone would let server-directed floors
+/// sum far beyond this; exceeding it surfaces exhaustion like a
+/// spent retry count. Attempt time stays bounded by the timeout.
 const MAX_RETRY_SLEEP_BUDGET: Duration = Duration::from_secs(120);
 const RETRYABLE_STATUSES: [u16; 5] = [429, 500, 502, 503, 504];
 
-/// Replace every occurrence of the resolved secret value (when at
-/// least 8 chars, so short/common strings cannot deface unrelated
-/// text) with a redaction marker. Applied after name-based
-/// `scrub` at every egress point that handled the key.
+/// Replace every occurrence of the resolved secret value (only
+/// when at least 8 chars, so short strings cannot deface text)
+/// with a redaction marker, after name-based `scrub`.
 pub fn redact_secret_value(text: &str, secret: Option<&str>) -> String {
     match secret {
         Some(value) if value.len() >= 8 => text.replace(value, "«redacted»"),
@@ -216,13 +184,10 @@ fn clean_error_text(text: &str, secret: Option<&str>) -> String {
     redact_secret_value(&scrub(text), secret)
 }
 
-/// Buffered chat client. The engine is generic over this trait;
-/// tests substitute scripted fakes implementing the same shape.
+/// Buffered chat client; tests substitute scripted fakes.
 pub trait ChatClient {
-    /// One buffered completion. `cancel` is an explicit
-    /// caller-owned token (M6): `Some` makes backoff sleeps and
-    /// between-attempt checks cancellable; the trait is
-    /// dyn-compatible so the daemon can hold `Arc<dyn ChatClient>`.
+    /// One buffered completion. `cancel` is caller-owned: `Some`
+    /// makes backoff sleeps and between-attempt checks cancellable.
     fn complete(
         &self,
         request: ChatRequest,
@@ -232,9 +197,8 @@ pub trait ChatClient {
     >;
 }
 
-/// Always-unavailable client for wiring seams (no base URL
-/// configured): every call fails as the terminal not-configured
-/// shape (`LlmApi` status 0) so classification routes Terminal.
+/// Always-unavailable client for wiring seams (no base URL):
+/// every call fails as the terminal not-configured shape.
 #[derive(Clone, Debug, Default)]
 pub struct UnavailableChatClient;
 
@@ -255,7 +219,6 @@ impl ChatClient for UnavailableChatClient {
     }
 }
 
-/// Reqwest-backed [`ChatClient`] for OpenAI-compatible gateways.
 pub struct ReqwestChatClient {
     base_url: Url,
     api_key: Option<String>,
@@ -263,26 +226,19 @@ pub struct ReqwestChatClient {
     max_retries: usize,
     base_delay: Duration,
     retry_sleep_budget: Duration,
-    /// Per-model ladder level: 0 strict, 1 non-strict, 2
-    /// json_object, 3 text.
+    /// Per-model ladder level (0 strict, 1 non-strict, 2 json_object, 3 text).
     ladder: Mutex<HashMap<String, u8>>,
-    /// HTTP sends performed by this client (every
-    /// `builder.send()` attempt, including retries and ladder
-    /// downgrade resends). The probe budgets attempts from this
-    /// counter's delta; it is never derived from usage counts.
+    /// HTTP sends by this client (retries and downgrade resends
+    /// included); probe budgets from this counter's delta.
     sends: AtomicU64,
-    /// SplitMix64 state for backoff jitter. Seeded per client;
-    /// `with_jitter_seed` pins it for deterministic tests. The
-    /// jitter only spreads retry waits — it carries no entropy
-    /// requirement.
+    /// SplitMix64 jitter state, seeded per client; `with_jitter_seed`
+    /// pins it for deterministic tests. No entropy requirement.
     jitter_state: AtomicU64,
 }
 
-/// Ladder format-order version, part of the capability-row key
-/// (see `capabilities`): bumped whenever the ladder's tier order
-/// or meaning changes, invalidating persisted rows wholesale.
-/// Provenance only — never confused with `ENGINE_VERSION`, which
-/// likewise never keys capability rows.
+/// Ladder format-order version, part of the capability-row key:
+/// bumped when ladder tier order/meaning changes, invalidating
+/// persisted rows. Never confused with `ENGINE_VERSION`.
 pub const LADDER_VERSION: u32 = 1;
 
 impl std::fmt::Debug for ReqwestChatClient {
@@ -297,17 +253,11 @@ impl std::fmt::Debug for ReqwestChatClient {
     }
 }
 
-/// Gateway-base validation shared by [`ReqwestChatClient::new`]
-/// and `sandbox.base_url` load validation (OCI model parity
-/// slice 1, #710): http/https scheme, http only for loopback,
-/// private, or link-local IPs, localhost, single-label hosts,
-/// and `.local`/`.lan`/`.internal`/`.home` suffixes; no userinfo, no
-/// query/fragment, and the path must not end with the
-/// `/chat/completions` endpoint itself (trim-then-suffix, so a
-/// trailing slash does not disguise the endpoint). Returns the
-/// parsed URL; the reason strings are key-name-free here — the
-/// caller prefixes its own field name, and no reason echoes
-/// userinfo or query material.
+/// Gateway-base validation shared by client construction and
+/// sandbox config load: http/https (http only for loopback, private,
+/// link-local, single-label, or suffix hosts), no userinfo, no
+/// query/fragment, and the path must not end with
+/// `/chat/completions` (trim-then-suffix). Reasons never echo user material.
 pub(crate) fn validate_gateway_base_url(raw: &str) -> Result<Url, String> {
     let base_url = Url::parse(raw).map_err(|err| format!("invalid base URL: {err}"))?;
     match base_url.scheme() {
@@ -321,9 +271,7 @@ pub(crate) fn validate_gateway_base_url(raw: &str) -> Result<Url, String> {
             );
         }
         _ => {
-            // No interpolation: a colon-prefixed credential-shaped
-            // input parses its prefix as the scheme, and reasons
-            // never echo raw input (gen=6 disposition).
+            // Never interpolate raw input into the reason.
             return Err("scheme must be http or https".to_string());
         }
     }
@@ -346,14 +294,11 @@ pub(crate) fn validate_gateway_base_url(raw: &str) -> Result<Url, String> {
 }
 
 impl ReqwestChatClient {
-    /// Build from the Phase 0 seam config. `base_url` is validated
-    /// here (the consumer the Phase 0 config deferred to): http or
-    /// https, no userinfo, no query/fragment.
+    /// Build from the config seam; `base_url` is validated here:
+    /// http or https, no userinfo, no query/fragment.
     pub fn new(llm: &LlmConfig, request_timeout: Duration) -> CaduceusResult<Self> {
-        // B10: no silent public-provider default. An unset
-        // base_url is a terminal NotConfigured fault (status 0,
-        // classified Terminal) — never implicit egress to a
-        // third-party origin with the operator's key and diffs.
+        // An unset base_url is a terminal not-configured fault,
+        // never implicit egress to a third-party origin.
         let Some(raw) = llm
             .base_url
             .as_deref()
@@ -399,35 +344,29 @@ impl ReqwestChatClient {
         })
     }
 
-    /// Test seam: override the retry count (0 = no retries).
     pub fn with_max_retries(mut self, max_retries: usize) -> Self {
         self.max_retries = max_retries;
         self
     }
 
-    /// Test seam: override the first backoff delay.
     pub fn with_base_delay(mut self, base_delay: Duration) -> Self {
         self.base_delay = base_delay;
         self
     }
 
-    /// Test seam: override the cumulative retry-sleep budget.
     pub fn with_retry_sleep_budget(mut self, budget: Duration) -> Self {
         self.retry_sleep_budget = budget;
         self
     }
 
-    /// Test seam: pin the jitter source so backoff sequences are
-    /// deterministic under test (bounds assertions on
-    /// `retry_delay_for_tests`).
+    /// Test seam: pin jitter for deterministic backoff sequences.
     pub fn with_jitter_seed(self, seed: u64) -> Self {
         self.jitter_state.store(seed, Ordering::SeqCst);
         self
     }
 
-    /// Test seam (mirrors the `*_for_tests` predicates elsewhere):
-    /// the backoff delay this client would sleep after retry
-    /// index `retry_index` given an optional server `Retry-After`.
+    /// Test seam: the backoff delay this client would sleep after
+    /// retry `retry_index`, given an optional `Retry-After`.
     pub fn retry_delay_for_tests(
         &self,
         retry_index: usize,
@@ -436,30 +375,21 @@ impl ReqwestChatClient {
         self.backoff(retry_index, retry_after)
     }
 
-    /// HTTP sends performed by this client so far (first
-    /// attempts, retries, and downgrade resends alike). The
-    /// capability probe budgets in this unit — actual sends,
-    /// never usage aggregates (whose unit is completed
-    /// `complete()` responses).
+    /// HTTP sends so far (first attempts, retries, downgrades).
+    /// The probe budgets in this unit, never usage aggregates.
     pub fn send_count(&self) -> u64 {
         self.sends.load(Ordering::SeqCst)
     }
 
-    /// Seed the ladder level for `model` (clamped to the text
-    /// rung). Used by the capability probe per-tier fresh clients
-    /// and, from the persistence follow-on, by tick entry from
-    /// the persisted row's effective level.
+    /// Seed `model`'s ladder level, clamped to the text rung.
     pub fn seed_model_level(&self, model: &str, level: u8) {
         if let Ok(mut map) = self.ladder.lock() {
             map.insert(model.to_string(), level.min(3));
         }
     }
 
-    /// Current ladder level for `model` (0 when unseeded). The
-    /// probe reads this back after a tier call on a fresh client:
-    /// a bump during the call means the gateway rejected that
-    /// tier's shape loudly (400), distinct from a silent
-    /// FAIL-DROP 200.
+    /// Current ladder level for `model` (0 when unseeded). A bump
+    /// during a tier call means the gateway rejected that shape.
     pub fn model_ladder_level(&self, model: &str) -> u8 {
         self.ladder_level(model)
     }
@@ -487,8 +417,7 @@ impl ReqwestChatClient {
         }
     }
 
-    /// Apply the cached ladder level for `model` to a requested
-    /// format. Non-schema requests pass through untouched.
+    /// Apply the cached ladder level; non-schema requests pass through.
     fn effective_format(&self, model: &str, requested: &ResponseFormat) -> ResponseFormat {
         let level = self.ladder_level(model);
         match (requested, level) {
@@ -526,9 +455,7 @@ impl ReqwestChatClient {
         clean_error_text(&excerpt, self.api_key.as_deref())
     }
 
-    /// Next SplitMix64 output: the jitter source. Advances the
-    /// counter by the golden-gamma increment and mixes, so
-    /// consecutive calls are uncorrelated enough to spread waits.
+    // SplitMix64 jitter source; consecutive outputs are uncorrelated.
     fn next_jitter(&self) -> u64 {
         let mut z = self
             .jitter_state
@@ -539,13 +466,9 @@ impl ReqwestChatClient {
         z ^ (z >> 31)
     }
 
-    /// Equal-jitter exponential backoff: the nominal delay
-    /// doubles per retry (`base_delay * 2^retry_index`, capped);
-    /// the actual wait is uniform in `[nominal/2, nominal]` so
-    /// concurrent clients do not retry in lockstep against a
-    /// recovering gateway. A server `Retry-After` is a FLOOR on
-    /// the wait (itself capped), never an override below the
-    /// jittered exponential; the total wait stays capped.
+    /// Equal-jitter exponential backoff: nominal delay doubles per
+    /// retry (capped); actual wait uniform in `[nominal/2, nominal]`.
+    /// A server `Retry-After` is a floor on the wait, never below it.
     fn backoff(&self, retry_index: usize, retry_after: Option<Duration>) -> Duration {
         let factor = 1u32.checked_shl(retry_index as u32).unwrap_or(u32::MAX);
         let nominal = (self.base_delay * factor).min(MAX_RETRY_DELAY);
@@ -581,10 +504,8 @@ impl ReqwestChatClient {
         }
     }
 
-    /// One HTTP attempt. `Ok` = parsed response; `Err(Retryable)`
-    /// = transient status/transport worth a backoff retry;
-    /// `Err(Downgrade)` = schema-shaped 400, ladder bumped;
-    /// `Err(Terminal)` = final error to return.
+    // One HTTP attempt: `Ok` parsed response, `Err(Retryable)`
+    // transient, `Err(Downgrade)` schema-shaped 400, `Err(Terminal)` final.
     async fn send_once(
         &self,
         request: &ChatRequest,
@@ -601,9 +522,8 @@ impl ReqwestChatClient {
         if let Some(key) = &self.api_key {
             builder = builder.bearer_auth(key);
         }
-        // Count immediately before the send: a request that
-        // failed serialisation above never reached the wire and
-        // must not count as an attempt.
+        // Count immediately before the send: serialisation failures
+        // above never reached the wire and must not count.
         self.sends.fetch_add(1, Ordering::SeqCst);
         let response = match builder.send().await {
             Ok(response) => response,
@@ -623,15 +543,12 @@ impl ReqwestChatClient {
                     .await
                     .map_err(|err| match err {
                         CaduceusError::Other(_) => SendOutcome::Terminal(CaduceusError::LlmApi {
-                            // 413: deterministic oversized body — terminal
-                            // (M1), never an infrastructure requeue loop.
+                            // 413: deterministic oversized body — terminal, never requeued.
                             status: 413,
                             message: "response body exceeded the 2 MiB cap".to_string(),
                         }),
-                        // Transport failure surfaced while streaming
-                        // the body (mid-response drop): retryable
-                        // exactly like a send-stage timeout/connect
-                        // failure — never a terminal Http.
+                        // Mid-body transport drop: retryable like a
+                        // send-stage failure, never terminal.
                         CaduceusError::Http(_) => SendOutcome::Retryable {
                             status: 0,
                             retry_after: None,
@@ -650,10 +567,8 @@ impl ReqwestChatClient {
             .unwrap_or_default();
         let status_code = status.as_u16();
         if status_code == 400 {
-            // Refusal-shaped API error (content_filter): deterministic
-            // for this prompt — a terminal typed refusal preserving
-            // the reason, never a ladder downgrade (which would
-            // poison the per-model ladder cache for every later call).
+            // Refusal-shaped error: terminal typed refusal, never a
+            // ladder downgrade (which would poison the per-model cache).
             let refusal_shaped = serde_json::from_slice::<serde_json::Value>(&error_body)
                 .ok()
                 .and_then(|body| body.get("error").cloned())
@@ -679,14 +594,9 @@ impl ReqwestChatClient {
                 ResponseFormat::JsonSchemaStrict { .. } | ResponseFormat::JsonSchema { .. },
             ) = requested_format
             {
-                // Keyword-independent fallback (M3): any 400 to a
-                // schema-asking request walks the ladder once per
-                // rung (cached per model, so bounded); gateways
-                // whose 400 body never mentions response_format
-                // still get the downgrade. Raise only past the
-                // rung this send used: a concurrent send still
-                // in flight at a stale rung must not skip past
-                // a rung another send just proved works.
+                // Any 400 to a schema-asking request walks the ladder,
+                // even when the body never mentions response_format.
+                // Raise only past the rung this send used.
                 self.bump_ladder_to(&request.model, rung_used + 1);
                 return Err(SendOutcome::Downgrade);
             }
@@ -707,7 +617,6 @@ impl ReqwestChatClient {
 
 enum SendOutcome {
     Retryable {
-        /// HTTP status, or 0 for a transport failure.
         status: u16,
         retry_after: Option<Duration>,
     },
@@ -763,32 +672,12 @@ struct WireMessage {
     extra: serde_json::Map<String, serde_json::Value>,
 }
 
-/// Tolerant usage extraction (usage is advisory only): some
-/// gateways emit string-typed or otherwise garbage usage
-/// alongside valid content. Only JSON-number fields count; a
-/// usage value with no numeric field yields `None` (reported as
-/// absent downstream), never a parse failure of the whole
-/// response.
-///
-/// Canonical legs (CAD-119) derive under the OpenAI-wire subset
-/// convention shared by every Tier 1 endpoint (prompt inclusive
-/// of cache subsets; reasoning inside completion): Experiential
-/// Chat, OpenRouter Chat, and LiteLLM's single normalised shape
-/// all present it. `provider_total` is the reconciliation
-/// witness: the disjoint reasoning derivation is chosen only
-/// when the subset reading fails to reconcile and the disjoint
-/// reading matches. Unresolved mismatches keep the subset legs
-/// with `legs_complete = false`; token counting stays
-/// total-preferred regardless. Completeness is conditional
-/// (#738): `legs_complete` also holds when the reported legs
-/// alone sum to the reported total — the identity pins each
-/// unreported leg at zero, so gateways that never report
-/// cache-write or reasoning no longer read incomplete by
-/// default. This mirrors the disclosure identity in
-/// `billed_equivalent_tokens` exactly. Cost witnesses convert once to
-/// integer micro-USD here: `cost` is charged telemetry (discounts
-/// and fees never judge); `cost_details.upstream_*` is the
-/// undiscounted upstream basis where a gateway exposes it.
+/// Tolerant usage extraction (usage is advisory): only JSON-number
+/// fields count; no numeric field yields `None`, never a response
+/// parse failure. Legs derive under the subset convention (prompt
+/// inclusive of cache subsets; reasoning inside completion), with
+/// `provider_total` as reconciliation witness; cost witnesses
+/// convert once to integer micro-USD here.
 fn extract_usage(value: &serde_json::Value) -> Option<TokenUsage> {
     let object = value.as_object()?;
     let numeric = |field: &str| object.get(field).and_then(serde_json::Value::as_u64);
@@ -806,9 +695,8 @@ fn extract_usage(value: &serde_json::Value) -> Option<TokenUsage> {
     let cache_write = detail("prompt_tokens_details", "cache_write_tokens");
     let reasoning_reported = detail("completion_tokens_details", "reasoning_tokens");
     let dollars_to_micro = |dollars: f64| -> Option<u64> {
-        // Bounded conversion: a finite-but-astronomical provider
-        // value must read as absent, never saturate to u64::MAX
-        // (rung-1 judging would fire any ceiling on garbage).
+        // Bounded conversion: a finite-but-astronomical value reads
+        // as absent, never saturates to `u64::MAX`.
         let scaled = dollars * 1_000_000.0;
         if dollars.is_finite() && dollars >= 0.0 && scaled.is_finite() && scaled < u64::MAX as f64 {
             Some(scaled.round() as u64)
@@ -923,19 +811,14 @@ fn extract_usage(value: &serde_json::Value) -> Option<TokenUsage> {
         http_attempts: 0,
         retry_sleep_ms: 0,
     };
-    // Conditional completeness (#738/#753): see the
-    // `legs_complete` field doc and `TokenUsage::reported_legs_sum`.
+    // Conditional completeness: see `legs_complete` / `reported_legs_sum`.
     usage.legs_complete = usage
         .total_tokens
         .is_some_and(|total| usage.reported_legs_sum() == total)
         || (usage.all_legs_reported() && output_reconciled && usage.total_tokens.is_none());
-    // T5d (#737): stamp the absent-leg codes at this seam — the
-    // only place the provider-reported shapes are in hand.
-    // Unconditional: under conditional completeness a
-    // reconciled row names its absent legs here while
-    // `legs_complete` reads true, so non-empty reasons do not
-    // imply incompleteness (the coarse flag-mirror cause is
-    // `legs_incomplete_reason`). Visibility only.
+    // Stamp absent-leg codes at this seam, where provider shapes
+    // are in hand. Non-empty reasons do not imply incompleteness
+    // under conditional completeness. Visibility only.
     usage.legs_incomplete_reasons = usage.derive_legs_incomplete_reasons();
     Some(usage)
 }
@@ -948,8 +831,7 @@ fn parse_wire_response(bytes: &[u8], secret: Option<&str>) -> Result<ChatRespons
         .into_iter()
         .next()
         .ok_or_else(|| "response had no choices".to_string())?;
-    // Accumulate tool calls by id (S1 default): first-seen order
-    // wins; a repeated id concatenates its argument chunks.
+    // Accumulate by id: first-seen order wins, repeats concatenate args.
     let mut tool_calls: Vec<ToolCall> = Vec::new();
     for call in choice.message.tool_calls.unwrap_or_default() {
         match tool_calls
@@ -960,8 +842,6 @@ fn parse_wire_response(bytes: &[u8], secret: Option<&str>) -> Result<ChatRespons
             None => tool_calls.push(call),
         }
     }
-    // T5a (#737): the per-response tool-call count rides the
-    // usage row (distinct ids after accumulation above).
     let usage = wire
         .usage
         .as_ref()
@@ -1004,18 +884,14 @@ impl ReqwestChatClient {
         mut request: ChatRequest,
         cancel: Option<CancellationToken>,
     ) -> CaduceusResult<ChatResponse> {
-        // The ladder always maps the *caller's* requested format;
-        // the effective format is recomputed per attempt so a
-        // downgrade mid-loop is picked up immediately.
+        // The ladder maps the caller's requested format; recompute
+        // per attempt so a mid-loop downgrade is picked up at once.
         let requested_format = request.response_format.clone();
         let mut retries_left = self.max_retries;
         let mut retry_index = 0usize;
         let mut slept = Duration::ZERO;
-        // H0-ECHO transport echo: HTTP sends attributable to this
-        // one `complete()` call (retries + ladder downgrade
-        // resends), counted per loop iteration before `send_once`
-        // so the figure is exact and race-free (the client-wide
-        // `sends` atomic stays probe-only).
+        // Attempts for this `complete()` call (retries + downgrade
+        // resends), counted per iteration before `send_once`.
         let mut attempts: u32 = 0;
         loop {
             if let Some(token) = &cancel {
@@ -1026,10 +902,8 @@ impl ReqwestChatClient {
             let mut rung_used = 0;
             if let Some(format) = &requested_format {
                 let effective = self.effective_format(&request.model, format);
-                // The rung actually sent, read off the effective
-                // format: a non-strict request at ladder 0 already
-                // occupies rung 1, so its 400 must raise past
-                // rung 1 in one step, not resend identically.
+                // A non-strict request at ladder 0 already occupies
+                // rung 1, so its 400 must raise past rung 1 at once.
                 rung_used = match &effective {
                     ResponseFormat::JsonSchema { .. } => 1,
                     ResponseFormat::JsonObject => 2,
@@ -1041,10 +915,8 @@ impl ReqwestChatClient {
             attempts = attempts.saturating_add(1);
             match self.send_once(&request, &requested_format, rung_used).await {
                 Ok(mut response) => {
-                    // Single stamp home for the H0-ECHO transport
-                    // echo (design §2.4): attempts incl. retries and
-                    // downgrade resends; `slept` is the existing
-                    // backoff accumulator, no new accounting.
+                    // Attempts and slept backoff stamp onto the response
+                    // here, from the existing accumulators.
                     response.http_attempts = attempts;
                     response.retry_sleep_ms = u64::try_from(slept.as_millis()).unwrap_or(u64::MAX);
                     return Ok(response);
@@ -1055,16 +927,9 @@ impl ReqwestChatClient {
                     retry_after,
                 }) => {
                     let delay = self.backoff(retry_index, retry_after);
-                    // Exhausted when the retry count is spent OR
-                    // the next sleep would exceed the cumulative
-                    // sleep budget (per-delay caps alone would let
-                    // server-directed 60s floors sum unboundedly).
-                    // Status 0 here means transport exhaustion
-                    // (timeout/connect), which is infrastructure,
-                    // not the terminal not-configured shape the
-                    // same sentinel means at construction (M1):
-                    // surface it as 503 so classification keeps
-                    // gateway outages retryable.
+                    // Exhausted when retries are spent or the next sleep
+                    // would exceed the cumulative budget. Status 0 here
+                    // is transport exhaustion, surfaced as 503 (infrastructure).
                     if retries_left == 0 || slept + delay > self.retry_sleep_budget {
                         let status = if status == 0 { 503 } else { status };
                         return Err(CaduceusError::LlmApi {
