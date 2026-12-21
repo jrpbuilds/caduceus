@@ -1,10 +1,7 @@
-//! Wire types for the buffered chat-completions client (Phase 1
-//! §1.2). These types are the daemon's own vocabulary: the client
-//! translates to and from the provider's JSON shape, and callers
-//! (the engine) never see provider-specific envelopes.
-//!
-//! Buffered by design (preflight spike S1 default): no streaming.
-//! Tool calls accumulate by `id`, never by array `index`.
+//! Wire types for the buffered chat-completions client.
+//! The client translates to/from provider JSON; callers never
+//! see provider envelopes. Buffered only: no streaming, and
+//! tool calls accumulate by `id`, never array `index`.
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -21,9 +18,8 @@ pub enum Role {
     Tool,
 }
 
-/// One message in a chat request. `content` is `None` only for
-/// assistant messages carrying tool calls; tool results carry the
-/// `tool_call_id` they answer.
+/// `content` is `None` only for assistant tool-call messages;
+/// tool results carry the `tool_call_id` they answer.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ChatMessage {
     pub role: Role,
@@ -34,8 +30,7 @@ pub struct ChatMessage {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_calls: Option<Vec<ToolCall>>,
     /// Provider-specific fields preserved verbatim across the
-    /// round trip (e.g. Anthropic `thinking_blocks`echoed by
-    /// LiteLLM) so mid-loop replay never drops them (M5).
+    /// round trip so mid-loop replay never drops them.
     #[serde(flatten, default, skip_serializing_if = "Map::is_empty")]
     pub extra: Map<String, Value>,
 }
@@ -91,8 +86,7 @@ impl ChatMessage {
         }
     }
 
-    /// Assistant tool-call turn carrying provider `extra` fields
-    /// captured from the response that issued the calls (M5).
+    /// Tool-call turn carrying provider `extra` from the issuing response.
     pub fn assistant_tool_calls_with_extra(
         calls: Vec<ToolCall>,
         extra: Map<String, Value>,
@@ -107,9 +101,8 @@ impl ChatMessage {
     }
 }
 
-/// One function tool call, in wire shape
-/// (`{id, type: "function", function: {name, arguments}}`).
-/// `arguments` stays the raw JSON string; callers parse it.
+/// One function tool call, in wire shape. `arguments` stays
+/// the raw JSON string; callers parse it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ToolCall {
     pub id: String,
@@ -162,8 +155,7 @@ impl<'de> Deserialize<'de> for ToolCall {
     }
 }
 
-/// A function tool offered to the model. `parameters` is a JSON
-/// Schema object supplied by the caller (the engine's RepoTools).
+/// Function tool offered to the model, with caller-supplied JSON Schema `parameters`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ToolDef {
     pub name: String,
@@ -191,10 +183,9 @@ impl Serialize for ToolDef {
     }
 }
 
-/// Reasoning effort hint. Phase 1 always sends an explicit value
-/// (the engine uses `Medium`); providers that reject the field
-/// answer 400 and the caller's request shape is the operator's to
-/// fix — the client never silently drops it.
+/// Reasoning effort hint. An explicit value is always sent;
+/// providers that reject the field answer 400 — the client
+/// never silently drops it.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ReasoningEffort {
@@ -206,8 +197,7 @@ pub enum ReasoningEffort {
 }
 
 /// Structured-output request. The client owns the downgrade
-/// ladder (strict json_schema → json_schema → json_object) cached
-/// per model; callers always ask for the strongest form.
+/// ladder, cached per model; callers ask for the strongest form.
 #[derive(Clone, Debug, PartialEq)]
 pub enum ResponseFormat {
     JsonSchemaStrict { name: String, schema: Value },
@@ -237,15 +227,13 @@ impl Serialize for ResponseFormat {
     }
 }
 
-/// One buffered completion request.
 #[derive(Clone, Debug, Serialize)]
 pub struct ChatRequest {
     pub model: String,
     pub messages: Vec<ChatMessage>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tools: Vec<ToolDef>,
-    /// Always serialised. Phase 1 runs tools sequentially
-    /// (`false`); parallel calls are a later tuning decision.
+    /// Always serialised; one call at a time (`false`).
     #[serde(default)]
     pub parallel_tool_calls: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -276,40 +264,31 @@ impl ChatRequest {
     }
 }
 
-/// One buffered completion response (first choice only — the
-/// engine never asks for `n > 1`).
+/// One buffered completion response (first choice only).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ChatResponse {
     pub content: Option<String>,
     pub tool_calls: Vec<ToolCall>,
-    /// Provider-reported usage; fields stay `None` when the
-    /// provider omitted them.
+    /// Provider-reported usage; `None` fields were omitted upstream.
     pub usage: Option<TokenUsage>,
     pub model: String,
     pub finish_reason: Option<String>,
-    /// Provider-unknown fields of the assistant message, for
-    /// verbatim echo on the next loop turn (M5). `None` when the
-    /// provider sent none.
+    /// Provider-unknown assistant-message fields, echoed verbatim
+    /// next turn; `None` when the provider sent none.
     pub raw_message: Option<Value>,
-    /// HTTP sends attributable to this one `complete()` call
-    /// (1 = first-try success; in-client retries and ladder
-    /// downgrade resends included; H0-ECHO transport echo).
-    /// `0` = unstamped (non-wire clients that never set it).
-    /// Consumption sites copy it onto the response's
-    /// `TokenUsage` row, mirroring the `tool_calls` precedent.
+    /// HTTP sends for this one `complete()` call, retries and
+    /// ladder resends included. `0` = unstamped (non-wire clients);
+    /// consumption sites copy it onto the response's usage row.
     pub http_attempts: u32,
-    /// Cumulative backoff sleep actually slept inside this
-    /// `complete()` call (ms; H0-ECHO transport echo). `0` =
-    /// no retry slept (the overwhelmingly common case).
+    /// Cumulative backoff slept in this `complete()` call (ms).
+    /// `0` = no retry slept.
     pub retry_sleep_ms: u64,
 }
 
 impl ChatResponse {
-    /// The refusal reason when this response is model-shaped as a
-    /// refusal: a non-empty `refusal` field on the assistant
-    /// message, or a content-filter finish reason. The returned
-    /// text is unbounded and unscrubbed — callers that surface it
-    /// must go through [`Self::refusal_error`].
+    /// Refusal reason from a non-empty `refusal` field or a
+    /// content-filter finish reason. Unbounded and unscrubbed:
+    /// surface only via [`Self::refusal_error`].
     pub fn refusal_reason(&self) -> Option<String> {
         if let Some(reason) = self
             .raw_message
@@ -331,12 +310,9 @@ impl ChatResponse {
         })
     }
 
-    /// Typed refusal error preserving the reason, hygienised
-    /// like the HTTP-layer `error_message`: the configured
-    /// secret value is replaced, the text passes the shared
-    /// `scrub` pass (registered values, PEM/env-file shapes),
-    /// and the result is bounded to 512 chars. `None` when the
-    /// response carries no refusal.
+    /// Typed refusal error, hygienised like HTTP-layer error text:
+    /// secret replaced, shared scrub applied, bounded to 512 chars.
+    /// `None` when there is no refusal.
     pub fn refusal_error(&self, secret: Option<&str>) -> Option<CaduceusError> {
         let mut reason = self.refusal_reason()?;
         if let Some(secret) = secret.filter(|value| !value.is_empty()) {
