@@ -1,14 +1,8 @@
-//! Phase 1 prep bundle (spec §1.1): the daemon-side, bounded view
-//! of a PR that both the LLM finder and the deterministic static
-//! lane consume.
-//!
-//! `build_prep` reads the mirror at the pinned target
-//! (`merge_base`..`head_sha` as two endpoints), drops files that
-//! must never reach a prompt (secret files, lockfiles, generated
-//! code, vendored trees, binaries, oversized diffs) into a skip
-//! manifest with a reason, and parses added lines with new-side
-//! numbers for the static lane. Text stays raw here; the prompt
-//! builder applies fence-escaping and secret scrubbing at egress.
+//! Prep bundle: the daemon-side, bounded view of a PR shared by
+//! the LLM finder and the static lane. `build_prep` reads the
+//! mirror at the pinned target, drops files that must never reach
+//! a prompt into a skip manifest with a reason, and parses added
+//! lines for the static lane. Text stays raw; scrubbing is at egress.
 
 use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
@@ -19,30 +13,22 @@ use crate::repo::mirror::BareMirror;
 use crate::review::{Category, ReviewResultV3, ReviewTarget, Severity};
 use crate::worktree::GitRunner;
 
-/// Per-file diff ceiling; a larger diff is skipped whole, never
-/// partially included.
+/// Per-file diff ceiling; a larger diff is skipped whole.
 pub const MAX_DIFF_BYTES_PER_FILE: usize = 256 * 1024;
-/// Cap on files included in the prompt / static lane per run.
 pub const MAX_CHANGED_FILES: usize = 200;
-/// Cap on prior-generation findings carried as prompt context.
 pub const MAX_PRIOR_FINDINGS: usize = 100;
-/// Raw changed-file names enumerated per prep (B14). Names beyond
-/// this become `too_many_files` manifest entries without loading
-/// any diff subprocess.
+/// Raw changed-file names enumerated per prep. Names beyond
+/// this become `too_many_files` entries without loading diffs.
 pub const MAX_RAW_CHANGED_FILES: usize = 1000;
-/// Cumulative diff bytes loaded per prep (B14). Files beyond the
-/// budget are skipped (`oversized_diff`) without loading.
+/// Cumulative diff bytes per prep; files beyond are skipped unloaded.
 pub const MAX_TOTAL_DIFF_BYTES: usize = 64 * 1024 * 1024;
-/// Serializable snapshot version of `PrepBundle` (B5): a bundle
-/// written by this daemon must replay identically in the Phase 2.4
-/// eval harness without live GitHub or a live mirror.
+/// Snapshot version of `PrepBundle`: a bundle must replay
+/// identically without a live mirror or GitHub.
 pub const PREP_BUNDLE_SCHEMA_VERSION: u32 = 1;
-/// Byte cap for the rendered skip manifest (security M3): the
-/// manifest rides in every prompt round, so a many-thousand-file
-/// PR must not be able to blow the prompt budget by itself.
+/// Byte cap for the rendered skip manifest, which rides in
+/// every prompt round and must not blow the prompt budget.
 pub const MAX_SKIP_MANIFEST_BYTES: usize = 8 * 1024;
 
-/// Why a changed file was excluded from the bundle.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SkipReason {
@@ -76,27 +62,23 @@ pub struct SkippedFile {
     pub bytes: usize,
 }
 
-/// One added line with its new-side (head) line number.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct AddedLine {
     pub line: u32,
     pub text: String,
 }
 
-/// One included changed file: raw unified diff plus parsed added
-/// lines for the static lane.
+/// One included changed file: raw diff plus parsed added lines.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct ChangedFile {
     pub path: String,
     pub orig_path: Option<String>,
-    /// Single-letter git status (`A`/`M`/`D`/`R`/…).
     pub status: char,
     pub diff: String,
     pub added_lines: Vec<AddedLine>,
 }
 
-/// One prior-generation finding echoed as prompt context so the
-/// finder can avoid re-reporting settled items.
+/// Prior finding echoed as prompt context to avoid re-reporting.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct PriorFinding {
     pub id: String,
@@ -107,7 +89,6 @@ pub struct PriorFinding {
     pub line: Option<u32>,
 }
 
-/// The complete daemon-built input for one engine run.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct PrepBundle {
     pub schema_version: u32,
@@ -121,9 +102,8 @@ pub struct PrepBundle {
 }
 
 impl PrepBundle {
-    /// One-line-per-file skip manifest for the prompt note and the
-    /// template summary. Deterministic: prep order is git's diff
-    /// order, which is path-sorted.
+    /// One-line-per-file skip manifest. Deterministic: prep order
+    /// is git's path-sorted diff order.
     pub fn skip_manifest(&self) -> String {
         let mut out = String::new();
         let mut omitted = 0usize;
@@ -145,24 +125,19 @@ impl PrepBundle {
         out.trim_end().to_string()
     }
 
-    /// Reviewable churn for bucket derivation: added plus
-    /// deleted lines across included files' hunks. Skipped
-    /// files contribute nothing (they hold no diff here);
-    /// deleted and mode-only files are name-only in prep and
-    /// contribute 0.
+    /// Reviewable churn: added plus deleted lines across included
+    /// files. Skipped, deleted, and mode-only files contribute 0.
     pub fn reviewable_churn(&self) -> usize {
         self.changed_files.iter().map(file_churn).sum()
     }
 }
 
-/// Added plus deleted lines in one included file's hunks
-/// (deleted and mode-only files carry no diff text: 0).
+/// Added plus deleted lines in one included file's hunks (0 if no diff).
 fn file_churn(file: &ChangedFile) -> usize {
     file.added_lines.len() + count_deleted_lines(&file.diff)
 }
 
-/// Sampling path class for [`sort_changed_files_by_priority`]:
-/// production source (0) before tests (1) before docs (2).
+// Sampling class: production (0) before tests (1) before docs (2).
 fn path_priority_class(path: &str) -> u8 {
     if is_test_path(path) {
         return 1;
@@ -181,12 +156,9 @@ fn path_priority_class(path: &str) -> u8 {
     0
 }
 
-/// L2 sampling order (limit-defaults §1.3): deterministic priority
-/// order for the reviewable set — hunk-bearing files first, churn
-/// descending, production source before tests before docs at equal
-/// churn, name-only files (deleted / mode-only, empty diff in the
-/// bundle) last, path ascending as the final tie-break. Ordering
-/// only: nothing is dropped here (prep caps already applied).
+/// Deterministic priority order: hunk-bearing files first, churn
+/// descending, production before tests before docs at equal churn,
+/// name-only files last, path ascending as tie-break. Drops nothing.
 pub fn sort_changed_files_by_priority(files: &mut [ChangedFile]) {
     files.sort_by(|a, b| {
         let tier = |f: &ChangedFile| if f.diff.is_empty() { 1 } else { 0 };
@@ -198,18 +170,8 @@ pub fn sort_changed_files_by_priority(files: &mut [ChangedFile]) {
     });
 }
 
-/// Path text safe for the text summary/sticky: control
-/// characters, backticks, and the HTML/marker sequences that
-/// would let a crafted filename inject markdown lines are
-/// neutralised (security M2).
-/// ASCII-case-insensitive search returning a byte offset into
-/// `haystack` itself. Needles here are pure ASCII, and ASCII
-/// bytes never occur inside a multibyte UTF-8 sequence, so the
-/// returned offset (and offset + needle len) always land on
-/// char boundaries. Searching a `to_lowercase()` copy instead
-/// would be unsound: lowercasing can change byte lengths
-/// (e.g. U+212A → 'k'), shifting offsets into mid-char
-/// positions of the original (security round 3 audit).
+// ASCII-case-insensitive search on the original bytes, so offsets
+// stay on char boundaries (a lowercased copy can change byte lengths).
 fn find_ascii_case_insensitive(haystack: &str, needle: &str) -> Option<usize> {
     let (h, n) = (haystack.as_bytes(), needle.as_bytes());
     if n.is_empty() || h.len() < n.len() {
@@ -219,13 +181,14 @@ fn find_ascii_case_insensitive(haystack: &str, needle: &str) -> Option<usize> {
         .position(|window| window.eq_ignore_ascii_case(n))
 }
 
+// Path text safe for summary/sticky: neutralise control chars,
+// backticks, and HTML/marker sequences a crafted filename could inject.
 fn manifest_display_path(path: &str) -> String {
     let mut cleaned: String = path
         .chars()
         .map(|c| if c.is_control() || c == '`' { '?' } else { c })
         .collect();
-    // Break marker/HTML needles incl. whitespace/slash variants,
-    // case-insensitively (N4).
+    // Break marker/HTML needles, incl. whitespace/slash variants.
     for needle in [
         "<!-- caduceus-auto-review",
         "</details>",
@@ -249,8 +212,7 @@ fn manifest_display_path(path: &str) -> String {
         rebuilt.push_str(rest);
         cleaned = rebuilt;
     }
-    // Filenames can themselves carry credential-shaped text;
-    // the manifest is a publication surface too (N3).
+    // Filenames can carry credential-shaped text; the manifest is a publication surface.
     super::static_analysis::redact_all_credential_patterns(&cleaned)
 }
 
@@ -259,15 +221,11 @@ fn basename(path: &str) -> &str {
 }
 
 /// `.env*` files (except exactly `.env.example`) may hold live
-/// credentials: never diffed into a prompt, never readable via
-/// tools. Shared with `tools` so the deny set cannot drift.
+/// credentials: never diffed or tool-readable; shared deny set.
 pub fn is_secret_path(path: &str) -> bool {
-    // Case-insensitive `.env*` prefix (living spec): `.ENV`,
-    // `.env.local`, `.envrc`, and fail-closed variants like
-    // `.env_old`/`.env-backup` all deny; exactly `.env.example`
-    // (any case) is the placeholder exception. The earlier
-    // narrowed shape silently re-exposed `.env_old`-style names
-    // (re-review N5).
+    // Case-insensitive `.env*` prefix, fail-closed: `.ENV`,
+    // `.env.local`, `.env_old` all deny; exactly `.env.example`
+    // (any case) is the placeholder exception.
     let lower = basename(path).to_lowercase();
     lower.starts_with(".env") && lower != ".env.example"
 }
@@ -285,20 +243,15 @@ const LOCKFILE_BASENAMES: &[&str] = &[
     "go.sum",
 ];
 
-/// Path-only classification (no diff content needed). Secret files
-/// win first so a `.env` inside `vendor/` still reports as a
-/// secret, the more alarming reason.
+/// Path-only classification. Secret files win first so a `.env`
+/// inside `vendor/` still reports as a secret.
 pub fn classify_path_skip(path: &str) -> Option<SkipReason> {
     if is_secret_path(path) {
         return Some(SkipReason::SecretFile);
     }
-    // Byte-pinned generator output (#754): seed-corpus fixture
-    // payloads are excluded so lane budget lands on the
-    // generator + pins. Directory-boundary prefix only — the
-    // generator itself and sibling fixture dirs stay
-    // examinable. Payloads remain readable via mirror tools;
-    // this removes their inlined diffs from the prompt and
-    // their churn from bucket sizing.
+    // Seed-corpus fixture payloads are excluded so lane budget
+    // lands on the generator + pins; payloads stay tool-readable
+    // and their churn stays out of bucket sizing.
     if path.starts_with("tests/eval/fixtures/seed-corpus/") {
         return Some(SkipReason::Generated);
     }
@@ -318,17 +271,14 @@ pub fn classify_path_skip(path: &str) -> Option<SkipReason> {
     None
 }
 
-/// Added lines scanned for the generated marker (spec: the
-/// marker in the diff head — generated files carry it at the
-/// top; a marker deep in a hand-written file is just a comment
-/// about codegen and must not skip the file from review).
+/// Added lines scanned for the generated marker: generated files
+/// carry it at the top; a marker deep in a hand-written file is
+/// just a comment about codegen and must not skip the file.
 const MAX_GENERATED_MARKER_ADDED_LINES: usize = 5;
 
-/// Content-based generated check: the standard code-generated
-/// marker inside the diff's first lines.
+// Content-based generated check: standard marker in the diff head.
 fn has_generated_marker(diff: &str) -> bool {
-    // Added lines only (M8): a PR *removing* a marker must not
-    // get its file skipped.
+    // Added lines only: removing a marker must not skip the file.
     diff.lines()
         .filter(|line| line.starts_with('+') && !line.starts_with("+++"))
         .take(MAX_GENERATED_MARKER_ADDED_LINES)
@@ -342,9 +292,7 @@ fn is_binary_diff(diff: &str) -> bool {
 }
 
 /// Parse added lines (new-side numbers) from a unified diff.
-/// Header lines (`---`/`+++`), deletions, context, and
-/// `\ No newline at end of file` markers are handled; a blank
-/// line inside a hunk is a context line.
+/// A blank line inside a hunk is a context line.
 pub fn parse_added_lines(diff: &str) -> Vec<AddedLine> {
     let mut added = Vec::new();
     let mut new_line: Option<u32> = None;
@@ -361,9 +309,8 @@ pub fn parse_added_lines(diff: &str) -> Vec<AddedLine> {
                 .and_then(|start| start.parse::<u32>().ok());
             continue;
         }
-        // Inside a hunk every line is addition/deletion/context:
-        // `---`/`+++` file headers only occur before the first
-        // `@@`, where `new_line` is still `None`.
+        // Inside a hunk every line is addition/deletion/context;
+        // `---`/`+++` headers only occur before the first `@@`.
         let Some(current) = new_line else {
             continue;
         };
@@ -385,10 +332,8 @@ pub fn parse_added_lines(diff: &str) -> Vec<AddedLine> {
     added
 }
 
-/// Count deleted lines inside hunks of a unified diff (the
-/// removal counterpart of [`parse_added_lines`]). Only hunk
-/// bodies count: `---` file headers precede the first `@@`
-/// and never count, so headers-only (mode-only) diffs yield 0.
+/// Count deleted lines inside hunks (counterpart of
+/// [`parse_added_lines`]). Headers before the first `@@` never count.
 pub fn count_deleted_lines(diff: &str) -> usize {
     let mut deleted = 0;
     let mut in_hunk = false;
@@ -408,19 +353,10 @@ pub fn count_deleted_lines(diff: &str) -> usize {
     deleted
 }
 
-/// Build the prep bundle for `target` from the mirror. PR text is
-/// passed in (already fetched by the caller through the GitHub
-/// client); this function owns only git reads and classification.
-///
-/// B14 load discipline: names enumerate first (one subprocess);
-/// path-classified files (secret/lockfile/vendor/generated suffix)
-/// never load a diff; diffs load only while the raw-file, included-
-/// file, and cumulative-bytes budgets admit them. `cancel` is
-/// checked between files — an in-flight git call is bounded by the
-/// runner timeout (documented GitRunner limitation).
 /// Caller-supplied prep inputs beyond the pinned target: PR text
-/// (fetched via the GitHub client by the caller) and the run's
-/// cancellation token.
+/// (fetched by the caller) and the cancellation token. Load
+/// discipline: enumerate names first, never load a diff for
+/// path-classified files, and check `cancel` between files.
 #[derive(Debug)]
 pub struct PrepInputs<'a> {
     pub pr_title: &'a str,
@@ -430,23 +366,17 @@ pub struct PrepInputs<'a> {
     pub cancel: Option<&'a CancellationToken>,
 }
 
-/// H0-ECHO prep timing sidecar (CAD-191): monotonic stage
-/// walls from one `build_prep_timed` call. Deliberately NOT a
-/// `PrepBundle` field — the bundle is a deterministic replay
-/// snapshot that must replay identically, and monotonic
-/// timings on it would poison bundle equality. The sidecar
-/// rides engine inputs to capture assembly instead.
+/// Prep timing sidecar from one `build_prep_timed` call.
+/// Deliberately not a `PrepBundle` field: monotonic timings
+/// would poison deterministic bundle replay/equality.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct PrepTimings {
-    /// `build_prep` entry → `Ok` return (incl. the final
-    /// priority sort/clone remainder, unattributed below).
+    /// Whole `build_prep` call, entry to `Ok` return.
     pub prep_ms: u64,
     /// Around the changed-name listing call only.
     pub prep_listing_ms: u64,
-    /// Per-file fetch loop head → loop end: per-file
-    /// `diff_file` awaits plus in-loop cap classification and
-    /// parsing. Invariant: `prep_listing_ms + prep_fetch_ms
-    /// <= prep_ms`.
+    /// Per-file fetch loop: `diff_file` awaits plus in-loop
+    /// classification/parsing. Invariant: listing + fetch <= prep_ms.
     pub prep_fetch_ms: u64,
 }
 
@@ -464,9 +394,8 @@ pub async fn build_prep(
     Ok(bundle)
 }
 
-/// [`build_prep`] plus its [`PrepTimings`] sidecar. Early `?`
-/// returns (cancel/diff errors) produce no bundle and no
-/// capture — timings are discarded with the error.
+/// [`build_prep`] plus its [`PrepTimings`] sidecar. Early errors
+/// produce no bundle — timings are discarded with the error.
 pub async fn build_prep_timed(
     mirror: &BareMirror,
     runner: &GitRunner,
@@ -505,10 +434,8 @@ pub async fn build_prep_timed(
             skipped_files.push(path_skip(0));
             continue;
         }
-        // Path-only reasons first: no diff subprocess for files
-        // that can never be included.
-        // Rename-from-secret (M8): the orig path is checked too,
-        // or a renamed `.env` leaks its diff under a clean name.
+        // Path-only reasons first (incl. rename-from, so a renamed
+        // `.env` cannot leak its diff under a clean name).
         if name.orig_path.as_deref().is_some_and(is_secret_path) {
             skipped_files.push(SkippedFile {
                 path: name.path,
@@ -530,9 +457,8 @@ pub async fn build_prep_timed(
             continue;
         }
         if name.status == 'D' {
-            // Deleted files carry no diff text and no added
-            // lines (spec §1.1): the finder needs the name,
-            // never the removed body.
+            // Deleted files carry no diff text; the finder needs
+            // the name, never the removed body.
             changed_files.push(ChangedFile {
                 path: name.path,
                 orig_path: name.orig_path,
@@ -556,9 +482,8 @@ pub async fn build_prep_timed(
         let bytes = diff_bytes.len();
         total_diff_bytes = total_diff_bytes.saturating_add(bytes);
         let diff = String::from_utf8_lossy(&diff_bytes).into_owned();
-        // Order (M8): path classes already applied above; then
-        // binary, generated-marker, and only then size — so an
-        // oversized lockfile/marker file reports its real reason.
+        // Path classes already applied; then binary, generated
+        // marker, then size — so each skip reports its real reason.
         let content_skip = if is_binary_diff(&diff) {
             Some(SkipReason::Binary)
         } else if has_generated_marker(&diff) {
@@ -575,8 +500,7 @@ pub async fn build_prep_timed(
                 bytes,
             }),
             None => {
-                // Mode-only changes carry no diff text either
-                // (spec M8): header lines only, no hunks.
+                // Mode-only changes carry no diff text either.
                 let mode_only = !diff.contains("\n@@ ")
                     && (diff.contains("old mode") || diff.contains("new mode"));
                 let (diff, added_lines) = if mode_only {
@@ -596,10 +520,9 @@ pub async fn build_prep_timed(
         }
     }
     if listing_truncated {
-        // B14 degraded prep (spec M9): the changed-file listing
-        // exceeded its byte cap, so the tail of the PR is
-        // unknown — record that honestly in the manifest
-        // instead of failing the whole run.
+        // Changed-file listing exceeded its byte cap: the tail of
+        // the PR is unknown, so record that in the manifest instead
+        // of failing the whole run.
         skipped_files.push(SkippedFile {
             path: "(changed-file listing truncated at byte cap)".to_string(),
             reason: SkipReason::TooManyFiles,
@@ -627,11 +550,8 @@ pub async fn build_prep_timed(
 }
 
 /// Project a prior `ReviewResultV3` into prompt-context findings,
-/// capped and with titles truncated for the prompt budget.
-/// Titles and paths are extended-redacted at projection (B1):
-/// native titles are already clean at minting, but migrated
-/// v1/v2 titles were minted under the pre-extension narrow
-/// set, and this projection egresses to the model gateway.
+/// capped, with titles truncated and extended-redacted at
+/// projection (migrated titles may predate the current redaction set).
 pub fn prior_findings_from(result: &ReviewResultV3) -> Vec<PriorFinding> {
     let Some(review) = &result.review else {
         return Vec::new();
