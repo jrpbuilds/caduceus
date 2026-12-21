@@ -10,9 +10,9 @@ Status at a glance (2026-12-21, Europe/London):
 
 | Surface | State |
 |---|---|
-| Ordered lab call taps (#871) | Built on branch `cursor/labtaps871-bf3b` @ `d114aba1`; **not yet on `main`** (rebase owed, see §6) |
+| Ordered lab call taps (#871) | Landed on `main` via #937 (`a804fa9f`; gen-1 fix `32e6476c`) |
 | L2 soak runner + aggregator | On `main`; runner is env-gated and spends nothing by default |
-| Track L image (L1, #927) | **Gated / not yet live** — publish waits on the release tag (§4.1) |
+| Track L image (L1, #927) | Built on branch `cursor/labphp927-bf3b` (docker build + smoke PASS); Rust gate + PR slot owed; publish waits on the release tag (§4.1) |
 | Track L profiles (L2, #928) | **Gated / not yet live** — config schema only; no live profile may run yet (§4.2) |
 | Lab dispatch/execution (L3+) | **Not built** — no lab code on `main` today |
 
@@ -40,8 +40,8 @@ gate evidence still comes from the capture timing echoes (§2.3).
 
 ### 2.1 Ordered lab call taps (#871, H0-TAP)
 
-The seam lives in `src/review/engine/loop.rs` (branch
-`cursor/labtaps871-bf3b` @ `d114aba1`, base `ae70fd2c`):
+The seam lives in `src/review/engine/loop.rs` (landed via #937
+@ `a804fa9f`):
 
 | Item | Shape |
 |---|---|
@@ -50,7 +50,7 @@ The seam lives in `src/review/engine/loop.rs` (branch
 | `new_lab_tap_sink()` | Fresh empty sink for one lab run |
 | `lab_path_arg(tool, args)` | Principal argument: `path` for `read_file`/`file_diff`, `pattern` for `search`, `prefix` for `list_files`; `None` when absent or non-string |
 | `record_lab_tap(...)` | Poison-tolerant push: a poisoned sink recovers the vec and keeps recording; observation must never fail a lane |
-| `run_finder_loop_with(..., lab_taps: Option<&LabTapSink>)` | Trailing parameter on the loop entry point; production passes `None` (`src/review/engine/mod.rs`) |
+| `run_finder_loop_with_taps(..., lab_taps: Option<&LabTapSink>)` | Tap-recording loop entry point (lab harnesses). `run_finder_loop_with` keeps its pre-tap signature as a `None`-sink wrapper — production (`src/review/engine/mod.rs`) calls the wrapper, so no production caller threads a lab argument |
 
 `round` is the loop's 0-based round index, matching the aggregator
 `LabTapRow` grouping convention (§2.5). There are two record sites,
@@ -75,7 +75,7 @@ never enter `FinderLoopStats` or the capture record, and production
 always passes `None` — the `None` path is two early returns in
 `record_lab_tap`.
 
-### 2.2 The five #871 pins (`tests/eval/lab_taps_test.rs`)
+### 2.2 The six #871 pins (`tests/eval/lab_taps_test.rs`)
 
 The harness is self-contained in the test file: a slim git fixture
 (bare mirror + production prep/tool schemas) behind a scripted
@@ -92,9 +92,10 @@ prefix-only predictor `predict_seen_paths(prefix)`.
 |---|---|
 | `lab_taps_record_every_execution_in_call_order_serial` | Every execution records a row, in call order: 5 calls across 2 rounds (3 + 2), all fields exact, including per-tool principal-argument extraction (`path`/`pattern`/`prefix`). Also pins serial-wall reconstruction against an untapped control run of the same script (band pin over the 200 ms scripted-delay sum). |
 | `lab_taps_batch_distribution_labelled_and_reconstructs_serial_wall` | Rounds of 3 + 2 under batching: tap Σ and per-round `Σ − max` reconstruct the echoed aggregates exactly (batched wall beats the serial sum), and `batch_distribution()` carries the exact mechanics label `lab mechanics only: tap rows measure lab executions, never production gate evidence`. |
-| `lab_taps_leakage_prefix_only_prediction` | Leakage pin: with a round-1 fixture read of `future.txt`, predictions at `t < future_idx` are identical from the full tap vector and from a future-truncated stream, never contain `future.txt`, and show it only at/after its tap index. A predictor at time *t* uses only taps ≤ *t*. |
+| `lab_taps_leakage_prefix_only_prediction` | Leakage pin: with a round-1 fixture read of `future.txt`, each prefix prediction (`t < future_idx`) equals an independent fold over `taps[..=t]` computed in the test (never the helper against itself) and never contains `future.txt`; the full-stream prediction does contain it, proving the fixture bites. A predictor at time *t* uses only taps ≤ *t*. |
 | `lab_taps_call_order_not_completion_order_batched` | Spec H0-TAP pin: the gated executor releases completions `c → b → a`, the fixture asserts that reversed completion order really happened, and the taps still read `[a, b, c]` — tap order is call order, not completion order. |
 | `lab_taps_multi_lane_shared_sink_preserves_per_lane_order` | One shared `Arc<Mutex<Vec<_>>>` sink across concurrent lanes: per-lane order is preserved in the shared vector and each lane's Σ reconciles exactly with its own echo. Cross-lane interleave in the sink is execution interleave, by design. |
+| `lab_taps_duplicate_and_inline_error_emit_no_row` | Executed-only set under batching: a single-flight duplicate and a malformed-arguments inline error emit no tap row; taps are exactly the two leaders and still reconcile Σ/saving with the echoes. (The loop's `executed_calls` counter counts leaders + inline resolutions — 3 here — while tap rows exist only for exec-ms-bearing leaders; the pin asserts both sides.) |
 
 Two traps worth recording:
 
@@ -144,12 +145,13 @@ loudly — that is the point of the pin.
 tap seam threads through: scripted `FakeClient` tool replies, a fake
 `ToolExecutor`, optional `BatchContext` for the batched dispatch, and
 an in-test order digest pinning serial-vs-batched served-order
-equivalence. On the #871 branch its three `run_finder_loop_with` call
-sites pass `None` for the new trailing `lab_taps` parameter — the
-harness proves loop behaviour without taps, and the lab harness
-(§2.2) proves tap behaviour through the identical signature. Any
-in-flight branch calling `run_finder_loop_with` needs the extra
-`None` argument (see §6).
+equivalence. Its `run_finder_loop_with` call sites use the
+production wrapper (no tap sink) — the harness proves loop
+behaviour without taps, and the lab harness (§2.2) proves tap
+behaviour through `run_finder_loop_with_taps` over the identical
+loop body. Branches built against the brief trailing-parameter
+shape (`cursor/labtaps871-bf3b` @ `d114aba1`) need the rename on
+rebase (see §7).
 
 ### 2.5 L2 soak runner, aggregators, and the aggregator tap shape
 
@@ -330,14 +332,14 @@ python3 tests/unit/soak_l2_aggregates.py lab-soak-runs.jsonl [--capture-dir DIR]
 > **Status: gated / not-yet-live.** Everything in this section is the
 > ruled design from the Phase 5 elaboration (spec
 > `docs/architecture/caduceus-3.md`, Track L) and the L1/L2 build
-> packets. No `LabResult`, `lab_fork_policy`, `lab-php` image, or lab
+> packets. No `LabResult`, `lab_fork_policy`, `caduceus-lab` image, or lab
 > dispatch code exists on `main` today. Do not perform these steps as
 > live procedures until the gating rows below clear.
 
 | Slice | Issue | State |
 |---|---|---|
 | L0 elaboration | #935 | Landed (`origin/main` @ `d5216b23`) |
-| L1 lab-php image | #927 | Ready to build; **publish gated** on the release tag (J1) |
+| L1 lab image | #927 | Built on branch `cursor/labphp927-bf3b` (docker build + smoke PASS, throwaway-registry digest-pull PASS); Rust gate + PR slot owed; **publish gated** on the release tag (J1) |
 | L2 lab profiles + fork policy | #928 | Ready to build (config-only); **execution gated** on spend values (E3) |
 | L3 dispatch, L4 capture, L5 golden path, L6 effort/repro | #929–#932 | Not built |
 
@@ -350,11 +352,12 @@ may open before E2 (soak ≥3 + rollback rehearsal) clears, while
 execution slices (#929+) may not — confirm the waiver reading before
 opening either PR.
 
-### 4.1 L1 (#927): `caduceus-lab-php` image contract tests
+### 4.1 L1 (#927): `caduceus-lab` image contract tests
 
-**Artefact.** A new amd64-only test-execution image (`lab-php`):
+**Artefact.** A new amd64-only test-execution image (`caduceus-lab`)
+on branch `cursor/labphp927-bf3b`:
 PHP runtime + Composer + git + CA roots on a digest-pinned base, in
-`plugin-assets/lab-php-image/` (`Containerfile` + `README.md`),
+`plugin-assets/lab-image/` (`Containerfile` + `README.md`),
 distinct from `caduceus-worker` (review engine) and
 `caduceus-worker-reference` (busybox fixture). Non-root `USER`, no
 worker `ENTRYPOINT`, `ENV HOME=/tmp TMPDIR=/tmp` parity with the
@@ -366,13 +369,13 @@ reuse goes through the existing `ensure_image_with_adapter` /
 The base digest is obtained live at build time
 (`imagetools inspect`, pinned `FROM …@sha256:<64hex>` with a
 verification-date comment) — never copied from docs. GHCR repo name
-recommended `ghcr.io/jrpbuilds/caduceus-lab-php` (J5, to confirm);
+recommended `ghcr.io/jrpbuilds/caduceus-lab` (J5, to confirm);
 PHP version/extension set and Composer install method are Felix
 rulings (F3); user/entrypoint contract is F4.
 
 **How it will be tested.**
 
-1. **CI job `oci-lab-php-image`** (cloned from `oci-worker-image` in
+1. **CI job `oci-lab-image`** (cloned from `oci-worker-image` in
    `.github/workflows/ci.yml`, added to the `gate` job): local build
    only — never pushed, no registry credentials in PR CI — asserting
    non-root `USER`, entrypoint/CMD contract, in-container
@@ -389,12 +392,12 @@ rulings (F3); user/entrypoint contract is F4.
    `:tag@`), annotations iff L1 owns them (F2 vs #857).
 3. **Clean-store pull (post-tag only).** Reuses the generic live path
    — `CADUCEUS_OCI_LIVE=docker|podman
-   CADUCEUS_LIVE_TEST_IMAGE=ghcr.io/jrpbuilds/caduceus-lab-php@sha256:<64hex>`
+   CADUCEUS_LIVE_TEST_IMAGE=ghcr.io/jrpbuilds/caduceus-lab@sha256:<64hex>`
    against `tests/oci_image_live_test.rs` (`ensure_image` +
    `verify_digest`, empty local store). This cannot pass before the
    first publish; record the run on #927 at the tag moment. Tag-only
    refs fail `verify_digest` — pins must be digest-only.
-4. **Publish path** (`publish-lab-php` job in
+4. **Publish path** (`publish-lab` job in
    `release-worker-image.yml`, cloned machinery): `v*` tags on the
    canonical repo only, digest echo + digest-only pin echo +
    idempotent release-notes append. The README documents plain
@@ -414,7 +417,7 @@ lab:
     allow_fork_prs: ["owner/repo"]   # BASE (watched) slugs; empty/absent = deny
   profiles:
     owner/repo:                # key = watched repo slug
-      image: "ghcr.io/jrpbuilds/caduceus-lab-php@sha256:<64hex>"  # digest-only (R41)
+      image: "ghcr.io/jrpbuilds/caduceus-lab@sha256:<64hex>"  # digest-only (R41)
       pull_policy: if_missing  # optional; default if_missing
       setup_commands:          # literal argv arrays only (R32); may be empty
         - ["composer", "install", "--no-interaction"]
@@ -517,7 +520,7 @@ planned; YAML-through-`Config::load_from` matrix in the style of
 
 Sequence note: L1 before L2 for the gate slot, but they are not
 hard-dependent — L2 tests use a format-valid fixture digest and must
-not wait for a real lab-php publish. L3 (#929) consumes L2's field
+not wait for a real caduceus-lab publish. L3 (#929) consumes L2's field
 names, ceilings, and `lab_eligible` composition verbatim; it must not
 re-derive fork eligibility or invent single-phase shortcuts.
 
@@ -525,8 +528,8 @@ re-derive fork eligibility or invent single-phase shortcuts.
 
 | Test file | What it proves | How run |
 |---|---|---|
-| `tests/eval/lab_taps_test.rs` | The five #871 pins: ordered executed-only tap rows (serial + batched), exact Σ/`batch_saving` reconciliation vs echoes, untapped-control band, prefix-only leakage pin, call-order-not-completion-order pin, labelled batch distribution, shared-sink multi-lane order (§2.2) | `cargo nextest run --locked --all-targets --target-dir <dir> -j <6\|2> -E 'binary(lab_taps_test)'` — **#871 branch only until rebase + merge** |
-| `tests/review/engine_loop_test.rs` | Finder-loop harness behaviour over the same `run_finder_loop_with` signature (scripted client, fake executor, optional batching; serial-vs-batched serve order); passes `None` for taps | Same, `-E 'binary(engine_loop_test)'` |
+| `tests/eval/lab_taps_test.rs` | The six #871 pins: ordered executed-only tap rows (serial + batched), exact Σ/`batch_saving` reconciliation vs echoes, untapped-control band, prefix-only leakage pin, call-order-not-completion-order pin, labelled batch distribution, shared-sink multi-lane order, duplicate/inline-error no-row pin (§2.2) | `cargo nextest run --locked --all-targets --target-dir <dir> -j <6\|2> -E 'binary(lab_taps_test)'` (on `main` since #937) |
+| `tests/review/engine_loop_test.rs` | Finder-loop harness behaviour over the same `run_finder_loop_with` signature (scripted client, fake executor, optional batching; serial-vs-batched serve order); production wrapper, no tap sink | Same, `-E 'binary(engine_loop_test)'` |
 | `tests/eval/lab_soak_test.rs` | Full-engine live soak over SYN-L2 composites: arms A/B/C paired scoring vs seeded-defect gold, `l2-lab-soak-run/1` rows | Ignored by default. Live only with Jake's per-gate GO: §3.4 env + `cargo test --test lab_soak_test -- --ignored --exact lab_soak_live --nocapture` |
 | `tests/unit/soak_l2_aggregates_test.py` (+ `soak_l2_aggregates.py`) | Offline aggregation: Wilson CIs, paired deltas, reconstructed nudge compliance (labelled proxy), spend sums and capture joins (§2.5) | `uv run pytest -q tests/unit/soak_l2_aggregates_test.py`; aggregator: `python3 tests/unit/soak_l2_aggregates.py <rows.jsonl> [--capture-dir DIR]` |
 | `tests/unit/h0_aggregator_test.rs` | H0 aggregator mechanics over `LabTapRow { lane, round, duration_ms, binary_sha256 }`: duration shape, batch histogram; lab rows barred from gate verdicts | `-E 'binary(h0_aggregator_test)'` |
@@ -535,7 +538,7 @@ re-derive fork eligibility or invent single-phase shortcuts.
 | `tests/finalize/commit_test.rs` | Commit config merge (`config_name_and_host_email_merge`) — the `GIT_CONFIG_GLOBAL` leak detector (§3.3) | As-is **and** `env -u GIT_CONFIG_GLOBAL … -E 'binary(finalize_commit_test)'`; report the pair |
 | `tests/executor/lab_image_contract_test.rs` | **Planned (L1, gated)** static lab-image contract: digest pin, labels, non-root USER, no credential COPY, publish-job pins (§4.1) | `-E 'binary(lab_image_contract_test)'` once landed; no docker needed |
 | `tests/config/lab_profile_test.rs` | **Planned (L2, gated)** profile/fork matrix: load refusals, ceiling default-deny, R33 independence pin, profile-less no-dispatch (§4.2) | `-E 'binary(lab_profile_test)'` once landed |
-| `tests/oci_image_live_test.rs` | Generic clean-store pull + `verify_digest` live path L1 reuses for the first lab-php publish | `CADUCEUS_OCI_LIVE=docker\|podman CADUCEUS_LIVE_TEST_IMAGE=ghcr.io/jrpbuilds/caduceus-lab-php@sha256:<64hex> …` — post-tag only |
+| `tests/oci_image_live_test.rs` | Generic clean-store pull + `verify_digest` live path L1 reuses for the first caduceus-lab publish | `CADUCEUS_OCI_LIVE=docker\|podman CADUCEUS_LIVE_TEST_IMAGE=ghcr.io/jrpbuilds/caduceus-lab@sha256:<64hex> …` — post-tag only |
 
 ## 6. Operator walkthrough
 
@@ -573,28 +576,34 @@ Local gate for a lab-touching change, end to end:
 
 ## 7. Open gaps and rebase notes
 
-- **#871 rebase owed.** `cursor/labtaps871-bf3b` @ `d114aba1` is based
-  on `ae70fd2c`; `origin/main` has since advanced to `d5216b23`
-  (#935 + trim merges touching `loop.rs` neighbours). Expect small
-  conflicts in `loop.rs`/`mod.rs`; the trailing-parameter shape
-  should survive. Re-run the full §3.2 gate on the rebased head.
-  Signature widening touches 4 call sites (1 production `None`,
-  3 test); in-flight branches calling `run_finder_loop_with` need the
-  extra `None`.
+- **#871 landed.** Rebases cleanly onto `f4995076`; merged via #937
+  (`a804fa9f`) after a gen-1 fix head (`32e6476c`) that restored
+  `run_finder_loop_with` as the production wrapper, added the
+  duplicate/inline-error no-row pin, and rewrote the leakage pin
+  against an independent fold. The builder branch
+  (`cursor/labtaps871-bf3b` @ `d114aba1`) is consumed.
 - **Tap consumption follow-on.** Harness taps are not yet wired into
   `lab_soak_test` rows or the H0 aggregator `LabTapRow` input (§2.5).
 - **Spend-ceiling provenance.** The 600/1800/1800 s values in §4.2
-  are the lab programme's ruled per-profile ceilings as dispatched
-  2026-12-21. The L1/L2 packets still carry E3 spend values as
-  TODO(JAKE) with require-at-load and no invented defaults; keep the
-  E3 TODO visibly open on #928 until the values are recorded there,
-  and do not ship code defaults beyond the ruled record.
+  are the lab programme's ruled per-profile ceilings, recorded on
+  #928 (comment 7924499782) for entry gate E3. They remain configured
+  values with require-at-load semantics — absent/0 refuses load and
+  no production defaults are invented in code — until L2 lands.
 - **#769 numbering.** The soak aggregator is cited as B4 (dispatch
   #769); its runner landed as PR #762. Verify the issue link at PR
   time.
-- **L1 rulings open.** Tag string (J1, blocks publish), GHCR name
-  (J5), PHP/base/Composer choices (F3), user/entrypoint contract
-  (F4), #857 annotation ownership (F2).
+- **L1 branch built; gate + rulings open.** `cursor/labphp927-bf3b`
+  carries the `caduceus-lab` naming (`plugin-assets/lab-image`,
+  `oci-lab-image` / `publish-lab` jobs) with docker build + smoke
+  PASS (PHP 8.4.29, Composer 2.11.4, uid 10001, amd64, no
+  entrypoint), throwaway-registry digest-pull PASS, and Python gate
+  310 PASS; the Rust gate is still owed before its PR slot. Open
+  rulings: tag string (J1, blocks publish), GHCR name (J5),
+  PHP/base/Composer choices (F3), user/entrypoint contract (F4),
+  #857 annotation ownership (F2). Flagged for the gate: the
+  `debian:trixie-slim` amd64 digest equals the worker image pin
+  (`110eb732…`); Composer pin `87eb088f…`; extensions
+  `php8.4-{cli,mbstring,xml,curl,zip}`.
 - **L2 rulings open.** Schema placement/naming (F5, pre-coding gate),
   ceilings posture (F6), effort type/default (F7/J4), network and
   resources modelling (F8/F9), `pull_policy` inheritance (F10),
@@ -602,6 +611,8 @@ Local gate for a lab-touching change, end to end:
   `./`/`../` argv[0] rejection (F13), empty setup commands (F14).
 
 Sources: #871 build report (branch `cursor/labtaps871-bf3b` @
-`d114aba1`), Phase 5 Track L build packets (#927/#928), the Phase 5
+`d114aba1`; landed via #937 @ `a804fa9f`, gen-1 fix `32e6476c`),
+#927 L1 branch build (`cursor/labphp927-bf3b`, docker stage),
+Phase 5 Track L build packets (#927/#928), the Phase 5
 elaboration in `docs/architecture/caduceus-3.md` (#935), and
 `AGENTS.md` lane rules.
