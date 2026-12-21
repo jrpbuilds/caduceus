@@ -6,9 +6,10 @@
 //! 1), then the global semaphore (`worker_parallelism`). Lease and
 //! exclusion key on admission identity, so one target revision never
 //! runs twice concurrently — host-wide with a lease store, else
-//! process-local. Caps are per process (host-wide same-repo
-//! concurrency can reach cap × overlapping processes), so the lease
-//! is what bounds it. [`Admission`] guards release every gate on drop.
+//! process-local. Caps are per process, so host-wide same-repo
+//! concurrency can reach cap × overlapping processes; the lease
+//! bounds duplicate execution of the identical target, not
+//! same-repo fan-out. [`Admission`] guards release every gate on drop.
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -38,8 +39,11 @@ impl DrainConfig {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PoolState {
+    /// No workers are currently active.
     Idle,
+    /// This many workers are active; capacity remains.
     Active(u32),
+    /// All permits are held; no further slots available.
     Saturated,
     /// Drain triggered; new admissions are rejected.
     Draining,
@@ -56,20 +60,21 @@ impl std::fmt::Display for PoolState {
     }
 }
 
+/// Outcome of an admission attempt. Held permits and guards
+/// release when the `Admitted` value is dropped.
 pub enum Admission {
+    /// Admission succeeded.
     Admitted {
         _permit: OwnedSemaphorePermit,
         _repo_permit: OwnedSemaphorePermit,
         _exclusion: OwnedMutexGuard<()>,
         _lease: Option<LeaseGuard>,
     },
-    PoolSaturated {
-        current_depth: u32,
-        max_depth: u32,
-    },
-    DrainTimeout {
-        timed_out_run_ids: Vec<String>,
-    },
+    /// Saturated or timed out. `current_depth` is the global
+    /// depth, or the per-repo held count on the per-repo-cap path.
+    PoolSaturated { current_depth: u32, max_depth: u32 },
+    /// Drain in progress; admission rejected.
+    DrainTimeout { timed_out_run_ids: Vec<String> },
 }
 
 impl std::fmt::Debug for Admission {
@@ -174,6 +179,7 @@ impl Pool {
         self
     }
 
+    /// The configured per-repository concurrency cap (per process).
     pub fn per_repo_parallelism(&self) -> u32 {
         self.per_repo_cap
     }
