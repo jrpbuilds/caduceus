@@ -598,6 +598,41 @@ fn adopted_queued_to_running() {
 }
 
 #[test]
+fn adopted_running_same_run_is_idempotent() {
+    // Lost create response: the row is already Running with
+    // the discovered run bound; re-adopting it is a no-op,
+    // never a permanent rejection that strands the run.
+    let running = running(SHA_A, 1, 42);
+    let (fields, effect) = transition(
+        &running,
+        &CheckEvent::Adopted {
+            run_id: 42,
+            head_sha: SHA_A.to_string(),
+            generation: 1,
+        },
+        &map(),
+    );
+    assert_eq!(fields, running, "idempotent adopt returns input unchanged");
+    assert_eq!(effect, CheckEffect::None);
+}
+
+#[test]
+fn adopted_running_different_run_rejected() {
+    let running = running(SHA_A, 1, 42);
+    let (fields, effect) = transition(
+        &running,
+        &CheckEvent::Adopted {
+            run_id: 43,
+            head_sha: SHA_A.to_string(),
+            generation: 1,
+        },
+        &map(),
+    );
+    assert_eq!(fields, running);
+    assert_eq!(effect, CheckEffect::RejectStale);
+}
+
+#[test]
 fn created_head_mismatch_rejected() {
     let input = queued(SHA_A, 1);
     let (fields, effect) = transition(

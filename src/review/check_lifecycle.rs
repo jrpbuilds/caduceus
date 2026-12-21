@@ -440,12 +440,12 @@ pub fn transition(
             run_id,
             head_sha,
             generation,
-        }
-        | CheckEvent::Adopted {
+        } => created(fields, *run_id, head_sha, *generation),
+        CheckEvent::Adopted {
             run_id,
             head_sha,
             generation,
-        } => created(fields, *run_id, head_sha, *generation),
+        } => adopted(fields, *run_id, head_sha, *generation),
         CheckEvent::Complete {
             outcome, has_fail, ..
         } => complete(fields, outcome, *has_fail, map),
@@ -527,6 +527,30 @@ fn created(
     next.check_attempt_count = 0;
     next.check_next_attempt_at = None;
     (next, CheckEffect::PersistThenPublish)
+}
+
+/// Adoption of a discovered live run. From `Queued` (intent
+/// recorded) this binds exactly like `Created`. From
+/// `Running` with the same run id and head it is an
+/// idempotent no-op: the binding is already correct (the
+/// create response was lost after the run was created), and
+/// rejecting it would strand the upstream run with no path
+/// to bind, complete, or supersede it.
+fn adopted(
+    fields: &CheckFields,
+    run_id: u64,
+    head_sha: &str,
+    generation: u64,
+) -> (CheckFields, CheckEffect) {
+    match fields.check_state {
+        CheckState::Running
+            if fields.check_run_id == Some(run_id)
+                && fields.check_head_sha.as_deref() == Some(head_sha) =>
+        {
+            (fields.clone(), CheckEffect::None)
+        }
+        _ => created(fields, run_id, head_sha, generation),
+    }
 }
 
 fn complete(

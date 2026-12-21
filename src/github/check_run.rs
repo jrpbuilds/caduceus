@@ -6,20 +6,15 @@
 //! review outcome maps to, when to create/adopt/complete) is the
 //! caller's job: [`CheckConclusion`] values arrive as parameters.
 //!
-//! PROVISIONAL (A1a pending): [`CheckConclusion`] and
-//! [`CheckLaneErrorClass`] below are exact mirrors of the A1a
-//! enums defined in `src/review/mod.rs` (train order A1a → A1b).
-//! A1a had not landed on `main` when this branch was drafted, so
-//! the definitions live here temporarily; when A1a lands, replace
-//! both definitions with
-//! `pub use crate::review::{CheckConclusion, CheckLaneErrorClass};`
-//! — callers and tests import through this module either way.
+//! The conclusion/error vocabulary is the canonical A1a enums
+//! from `crate::review`, re-exported here so wire callers and
+//! tests import through this module.
 
 use std::fmt;
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use url::Url;
 
 use crate::github::ci_status::is_safe_commit_sha;
@@ -51,35 +46,7 @@ const LIST_PER_PAGE: u32 = 100;
 /// errors, before the A1a persistence cap (4,096 bytes) applies.
 const MAX_WRAPPED_MESSAGE_CHARS: usize = 512;
 
-/// GitHub Check Runs conclusion vocabulary (PR-A1a subset).
-/// PROVISIONAL mirror of `crate::review::CheckConclusion` — see
-/// the module docs.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-#[serde(deny_unknown_fields)]
-pub enum CheckConclusion {
-    Success,
-    Failure,
-    Neutral,
-    Cancelled,
-    TimedOut,
-}
-
-/// Check-lane error taxonomy (PR-A1a FSM input). `Retryable`
-/// (429/5xx) and `Transport` share a disposition but keep distinct
-/// log/test identity. PROVISIONAL mirror of
-/// `crate::review::CheckLaneErrorClass` — see the module docs.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-#[serde(deny_unknown_fields)]
-pub enum CheckLaneErrorClass {
-    Retryable,
-    Unauthorized,
-    Forbidden,
-    Validation,
-    NotFound,
-    Transport,
-}
+pub use crate::review::{CheckConclusion, CheckLaneErrorClass};
 
 /// Exhaustive conclusion → wire-string translation. `skipped` is
 /// never emitted: skipped outcomes map to `neutral` in the A1a FSM.
