@@ -1863,13 +1863,16 @@ pub async fn run_finder_loop_with<C: ChatClient, E: ToolExecutor + 'static>(
                 })
                 .collect();
             let executed_at_reply = executed_calls as usize;
-            let mut launched_unique: usize = 0;
+            // Counts every gate Proceed this reply: launched
+            // leaders and inline resolutions alike (duplicates
+            // share their leader's counted launch).
+            let mut counted_calls: usize = 0;
             let mut freeze_reason: Option<FreezeKind> = None;
             let mut gate = |_idx: usize| -> LaunchGate {
                 if cancelled(inputs) {
                     return LaunchGate::Abort;
                 }
-                if executed_at_reply + launched_unique >= budgets.max_calls {
+                if executed_at_reply + counted_calls >= budgets.max_calls {
                     freeze_reason = Some(FreezeKind::Calls);
                     return LaunchGate::Freeze(FreezeKind::Calls);
                 }
@@ -1877,7 +1880,20 @@ pub async fn run_finder_loop_with<C: ChatClient, E: ToolExecutor + 'static>(
                     freeze_reason = Some(FreezeKind::Deadline);
                     return LaunchGate::Freeze(FreezeKind::Deadline);
                 }
-                launched_unique += 1;
+                counted_calls += 1;
+                LaunchGate::Proceed
+            };
+            // Non-counting launch-moment recheck (cancel +
+            // deadline only): the permit wait inside the
+            // scheduler may cross the deadline after `gate`
+            // already proceeded.
+            let mut launch_ok = || -> LaunchGate {
+                if cancelled(inputs) {
+                    return LaunchGate::Abort;
+                }
+                if past_deadline(&budgets) {
+                    return LaunchGate::Freeze(FreezeKind::Deadline);
+                }
                 LaunchGate::Proceed
             };
             let slots = match execute_reply_batch(
@@ -1886,6 +1902,7 @@ pub async fn run_finder_loop_with<C: ChatClient, E: ToolExecutor + 'static>(
                 &parsed_args,
                 Arc::clone(&batch_ctx.sema),
                 &mut gate,
+                &mut launch_ok,
             )
             .await
             {

@@ -2041,7 +2041,7 @@ impl Config {
                 // Default OFF — keep spend figures out of public
                 // comment text (logs/capture retain them).
                 show_spend: raw_ar.show_spend.unwrap_or(false),
-            tool_batching: raw_ar.tool_batching.unwrap_or(false),
+                tool_batching: raw_ar.tool_batching.unwrap_or(false),
                 merge_poll_interval_seconds,
                 token_ceiling,
                 budget_preset,

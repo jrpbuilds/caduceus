@@ -6310,6 +6310,7 @@ async fn run_direct_batch(
         &parsed,
         Arc::new(Semaphore::new(width)),
         &mut |_| LaunchGate::Proceed,
+        &mut || LaunchGate::Proceed,
     )
     .await
     .expect("batch run")
@@ -6453,6 +6454,7 @@ async fn batch_deadline_freeze_marks_unfinished_and_unlaunched() {
                 LaunchGate::Freeze(FreezeKind::Deadline)
             }
         },
+        &mut || LaunchGate::Proceed,
     )
     .await
     .expect("batch run");
@@ -6562,20 +6564,24 @@ async fn batch_shared_semaphore_bounds_concurrent_batches() {
     let (calls_one, parsed_one) = direct_calls(&specs_one);
     let (calls_two, parsed_two) = direct_calls(&specs_two);
     let mut gate_one = |_| LaunchGate::Proceed;
+    let mut launch_one = || LaunchGate::Proceed;
     let run_one = execute_reply_batch(
         Arc::clone(&fake),
         &calls_one,
         &parsed_one,
         Arc::clone(&sema),
         &mut gate_one,
+        &mut launch_one,
     );
     let mut gate_two = |_| LaunchGate::Proceed;
+    let mut launch_two = || LaunchGate::Proceed;
     let run_two = execute_reply_batch(
         Arc::clone(&fake),
         &calls_two,
         &parsed_two,
         Arc::clone(&sema),
         &mut gate_two,
+        &mut launch_two,
     );
     let (out_one, out_two) = tokio::join!(run_one, run_two);
     assert!(out_one

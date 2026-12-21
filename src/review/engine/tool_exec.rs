@@ -252,38 +252,44 @@ type BatchHandle = JoinHandle<(Result<ToolResult, String>, u64)>;
 ///
 /// Launches are a prefix of the reply's launchable calls in
 /// reply order: the launcher (running in the caller's task)
-/// consults `gate` before each unique launchable call,
-/// acquires the semaphore permit itself, then spawns the
-/// execution task owning the permit — so launch starts are in
-/// reply order by construction and completion order is
-/// unconstrained. Malformed-argument calls and calls whose
-/// tool is not in the read-only allowlist resolve inline at
-/// their position (exact serial error strings; v1 has no
-/// known non-read-only tools, so inline means the
-/// unknown-tool error) and never acquire permits. Duplicate
-/// `(name, canonical arguments)` calls within the reply are
-/// single-flighted to their first launchable occurrence.
+/// consults `gate` before each unique launchable call and
+/// inline resolution, acquires the semaphore permit itself,
+/// re-verifies `launch_ok` at the launch moment (the permit
+/// wait may have crossed the deadline), then spawns the
+/// execution task owning the permit — so launch starts are
+/// in reply order by construction and completion order is
+/// unconstrained.
+/// Malformed-argument calls and calls whose tool is not in
+/// the read-only allowlist resolve inline at their position
+/// (exact serial error strings; v1 has no known non-read-only
+/// tools, so inline means the unknown-tool error) and never
+/// acquire permits, but they do consult `gate` like every
+/// other served call. Duplicate `(name, canonical arguments)`
+/// calls within the reply are single-flighted to their first
+/// launchable occurrence.
 ///
 /// On a deadline freeze the collect phase polls finished
 /// handles instead of awaiting: finished leaders serve real
 /// results, unfinished ones become
 /// [`CallOutcome::DeadlineUnfinished`] and their handles are
-/// dropped (detached tasks run to natural completion holding
-/// their permits). On any other freeze (or no freeze) leaders
+/// aborted so the tasks release their permits promptly. On
+/// any other freeze (or no freeze) leaders
 /// are awaited in call order. `Abort` drops every handle and
 /// returns [`BatchCancelled`]. The scheduler knows nothing
 /// about budgets, evidence, or messages — the caller owns all
 /// post-processing and stub text.
-pub async fn execute_reply_batch<E, F>(
+pub async fn execute_reply_batch<E, F, G>(
     executor: Arc<E>,
     calls: &[ToolCall],
     parsed: &[Option<Value>],
     sema: Arc<Semaphore>,
     gate: &mut F,
+    launch_ok: &mut G,
 ) -> Result<Vec<CallOutcome>, BatchCancelled>
 where
     E: ToolExecutor + 'static,
     F: FnMut(usize) -> LaunchGate,
+    G: FnMut() -> LaunchGate,
 {
     let mut slots: Vec<Option<CallOutcome>> = (0..calls.len()).map(|_| None).collect();
     let mut handles: HashMap<usize, BatchHandle> = HashMap::new();
@@ -295,20 +301,35 @@ where
             slots[idx] = Some(CallOutcome::NotLaunched);
             continue;
         }
-        let Some(args) = &parsed[idx] else {
-            slots[idx] = Some(CallOutcome::InlineError(invalid_args(
-                call,
-                "arguments are not a JSON object",
-            )));
-            continue;
+        // Inline resolutions still consult the gate (and count
+        // against the caller's budget on Proceed): serial
+        // checks cancel/budget/deadline before serving every
+        // call, inline errors included, so an all-malformed
+        // reply freezes at the budget exactly like serial.
+        let inline_error = if parsed[idx].is_none() {
+            Some(invalid_args(call, "arguments are not a JSON object"))
+        } else if !is_read_only_tool(&call.name) {
+            Some(invalid_args(call, &format!("unknown tool {}", call.name)))
+        } else {
+            None
         };
-        if !is_read_only_tool(&call.name) {
-            slots[idx] = Some(CallOutcome::InlineError(invalid_args(
-                call,
-                &format!("unknown tool {}", call.name),
-            )));
+        if let Some(error) = inline_error {
+            match gate(idx) {
+                LaunchGate::Abort => return Err(BatchCancelled),
+                LaunchGate::Freeze(kind) => {
+                    frozen = Some(kind);
+                    slots[idx] = Some(CallOutcome::NotLaunched);
+                }
+                LaunchGate::Proceed => {
+                    slots[idx] = Some(CallOutcome::InlineError(error));
+                }
+            }
             continue;
         }
+        let Some(args) = &parsed[idx] else {
+            // Malformed calls resolved inline above.
+            continue;
+        };
         let key = (call.name.clone(), canonical_arguments(&call.arguments));
         if let Some(&leader) = leaders.get(&key) {
             slots[idx] = Some(CallOutcome::DuplicateOf(leader));
@@ -323,7 +344,6 @@ where
             }
             LaunchGate::Proceed => {}
         }
-        leaders.insert(key, idx);
         // The launcher acquires in reply order before
         // spawning, so launch order needs no semaphore
         // fairness. A closed semaphore is unreachable under
@@ -338,6 +358,26 @@ where
                 continue;
             }
         };
+        // Re-verify at the launch moment: the permit wait may
+        // have carried this launch past the deadline (or into
+        // cancellation), which the pre-acquire gate could not
+        // observe. `launch_ok` is the caller's non-counting
+        // deadline/cancel predicate; the budget was already
+        // counted by `gate` above.
+        match launch_ok() {
+            LaunchGate::Abort => {
+                drop(permit);
+                return Err(BatchCancelled);
+            }
+            LaunchGate::Freeze(kind) => {
+                drop(permit);
+                frozen = Some(kind);
+                slots[idx] = Some(CallOutcome::NotLaunched);
+                continue;
+            }
+            LaunchGate::Proceed => {}
+        }
+        leaders.insert(key, idx);
         let task_executor = Arc::clone(&executor);
         let task_call = call.clone();
         let task_args = args.clone();
@@ -362,6 +402,11 @@ where
             continue;
         };
         let outcome = if deadline_freeze && !handle.is_finished() {
+            // Abort so the detached task releases its
+            // run-owned permit promptly instead of holding it
+            // to natural completion while other lanes block
+            // on acquire.
+            handle.abort();
             CallOutcome::DeadlineUnfinished
         } else {
             match handle.await {
