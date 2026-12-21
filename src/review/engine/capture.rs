@@ -89,8 +89,12 @@ use crate::review::{
 /// stage never entered or unmeasured) and the closed-set
 /// `route_class` echo on the record, and per-response
 /// `http_attempts`/`retry_sleep_ms` on the usage rows
-/// (serde-defaulted, skip-at-default); the current
-/// assignment is 15.
+/// (serde-defaulted, skip-at-default); v15 also carries
+/// the J-7d two-hash template stamps (`system_template_sha256`
+/// on the record, `system_message_sha256` on each stats row;
+/// serde-defaulted, skip-at-empty — empty = pre-stamp
+/// cohort, read as `hash_unavailable` by the aggregator);
+/// the current assignment is 15.
 pub const CAPTURE_SCHEMA_VERSION: u32 = 15;
 /// Capture directory name under the daemon state dir.
 /// The store and the retention prune leg consume this
@@ -278,6 +282,18 @@ pub struct CaptureRecord {
     /// Never the raw URL/host.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub route_class: String,
+    /// Run-level template stamp (J-7d, v15): sha256 hex over
+    /// the lane-invariant template bytes (core pack ‖ schema
+    /// section, exactly as assembled in `build_messages`) —
+    /// the H0-AGG no-pooling cell axis. Empty = unstamped
+    /// (pre-stamp cohort; the aggregator reads it as
+    /// `hash_unavailable`, never pooled with stamped rows).
+    /// Lane focus and the operator instruction are excluded
+    /// by construction. Stamped by both assemblies (the
+    /// bytes are compile-time constants of this binary, so
+    /// assembly-time stamping equals prime-build stamping).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub system_template_sha256: String,
 }
 
 /// Leg-weight reporting stage in force until the enforcement
@@ -462,6 +478,14 @@ pub struct CaptureLaneLoopStats {
     /// none executed (single-shot lanes, pre-bump rows).
     #[serde(default, skip_serializing_if = "u32_is_zero")]
     pub tool_rounds: u32,
+    /// Per-lane system-message stamp (J-7d, v15): sha256 hex
+    /// over core pack + lane-focus segment + schema section
+    /// for this lane, stamped at prime-build (operator
+    /// instruction excluded by construction). Empty =
+    /// unstamped (pre-stamp cohort / tap default; the
+    /// aggregator reads it as `hash_unavailable`).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub system_message_sha256: String,
 }
 
 /// `skip_serializing_if` predicate for the v15 `tool_rounds`
@@ -530,6 +554,7 @@ impl CaptureLaneLoopStats {
             model_send_ms: stats.model_send_ms,
             batch_saving_ms: stats.batch_saving_ms,
             tool_rounds: stats.tool_rounds,
+            system_message_sha256: stats.system_message_sha256.clone(),
         }
     }
 }
@@ -1101,6 +1126,9 @@ pub fn assemble_capture(input: CaptureAssembly<'_>) -> CaptureRecord {
         verifier_ms: input.verifier_ms,
         synth_ms: input.synth_ms,
         route_class: input.route_class,
+        // J-7d template stamp: pure function of this
+        // binary's template constants (see the field doc).
+        system_template_sha256: super::finder::system_template_sha256(),
     }
 }
 
@@ -1253,6 +1281,11 @@ pub fn assemble_partial_capture(input: PartialCaptureAssembly<'_>) -> CaptureRec
         verifier_ms: None,
         synth_ms: None,
         route_class: input.route_class,
+        // J-7d template stamp: same binary-constant stamp
+        // as the completed path (completed lanes built
+        // their prime from these bytes); per-lane message
+        // stamps ride the tapped stats rows.
+        system_template_sha256: super::finder::system_template_sha256(),
     }
 }
 

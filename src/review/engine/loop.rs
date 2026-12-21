@@ -45,8 +45,8 @@ use serde_json::Value;
 
 use super::finder::{
     build_messages, drop_label, heading_safe_path, parse_candidates, resolve_candidates,
-    untrusted_block, CandidateCapture, CapturedDrop, FinderInputs, FinderLoopStats, FinderOutcome,
-    LoopBreakReason, StallNudgeOutcome, DROP_OVER_CAP,
+    system_message_sha256, untrusted_block, CandidateCapture, CapturedDrop, FinderInputs,
+    FinderLoopStats, FinderOutcome, LoopBreakReason, StallNudgeOutcome, DROP_OVER_CAP,
 };
 use super::lanes::{LaneDef, MAX_FINDINGS_PER_LANE};
 use super::prep::PrepBundle;
@@ -1001,6 +1001,10 @@ struct LoopTaps {
     model_send_ms: u64,
     batch_saving_ms: u64,
     tool_rounds: u32,
+    // J-7d per-lane system-message stamp, seeded once at
+    // prime-build (right after `build_messages`) and folded
+    // verbatim into every stats row this lane emits.
+    system_message_sha256: String,
 }
 
 /// Monotonic elapsed in ms, saturated at `u64::MAX`.
@@ -1110,6 +1114,7 @@ impl LoopTaps {
             model_send_ms: Some(self.model_send_ms),
             batch_saving_ms: Some(self.batch_saving_ms),
             tool_rounds: self.tool_rounds,
+            system_message_sha256: self.system_message_sha256.clone(),
         }
     }
 }
@@ -1441,7 +1446,13 @@ pub(crate) async fn run_finder_loop<C: ChatClient>(
     let mut coverage_nudged = false;
     // #581 calibration taps (observation only) and the
     // explicit break-reason mirror of `exhausted_reason`.
-    let mut taps = LoopTaps::default();
+    // J-7d: stamp this lane's system-message hash at
+    // prime-build (the `build_messages` call above); the
+    // operator instruction is excluded by construction.
+    let mut taps = LoopTaps {
+        system_message_sha256: system_message_sha256(lane),
+        ..LoopTaps::default()
+    };
     let mut break_reason = LoopBreakReason::Clean;
 
     'rounds: for round in 0..budgets.max_rounds {

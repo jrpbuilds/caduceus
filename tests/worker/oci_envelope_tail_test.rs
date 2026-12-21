@@ -214,6 +214,7 @@ fn loop_stats() -> CaptureLaneLoopStats {
         model_send_ms: None,
         batch_saving_ms: None,
         tool_rounds: 0,
+        system_message_sha256: String::new(),
     }
 }
 
@@ -281,6 +282,7 @@ fn capture() -> CaptureRecord {
         verifier_ms: None,
         synth_ms: None,
         route_class: String::new(),
+        system_template_sha256: String::new(),
     }
 }
 

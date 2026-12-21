@@ -3272,6 +3272,7 @@ fn strip_v15_echoes(value: &mut serde_json::Value, version: u64) {
         "verifier_ms",
         "synth_ms",
         "route_class",
+        "system_template_sha256",
     ] {
         obj.remove(key);
     }
@@ -3300,6 +3301,7 @@ fn strip_v15_echoes(value: &mut serde_json::Value, version: u64) {
                     "model_send_ms",
                     "batch_saving_ms",
                     "tool_rounds",
+                    "system_message_sha256",
                 ] {
                     sobj.remove(key);
                 }
@@ -3407,11 +3409,19 @@ fn e1_old_rows_decode_with_echo_defaults() {
         assert_eq!(decoded.verifier_ms, None, "{label}");
         assert_eq!(decoded.synth_ms, None, "{label}");
         assert_eq!(decoded.route_class, "", "{label}");
+        assert_eq!(
+            decoded.system_template_sha256, "",
+            "{label} template hash unstamped (hash_unavailable cohort)"
+        );
         for row in &decoded.finder_lane_loop_stats {
             assert_eq!(row.tool_exec_ms, None, "{label} lane ms unstamped");
             assert_eq!(row.model_send_ms, None, "{label}");
             assert_eq!(row.batch_saving_ms, None, "{label}");
             assert_eq!(row.tool_rounds, 0, "{label}");
+            assert_eq!(
+                row.system_message_sha256, "",
+                "{label} message hash unstamped (hash_unavailable cohort)"
+            );
         }
         for row in decoded.finder_usage_responses.iter().flatten() {
             assert_eq!(row.http_attempts, 0, "{label} attempts unstamped");
@@ -3505,6 +3515,7 @@ fn e2_e3_skip_at_default_and_stamped_keys() {
         "model_send_ms",
         "batch_saving_ms",
         "tool_rounds",
+        "system_message_sha256",
     ] {
         assert!(!row_text.contains(key), "zero row omits {key}: {row_text}");
     }
@@ -3683,4 +3694,133 @@ fn e17_e19_lane_presence_wire_semantics() {
     assert!(echoed.batch_saving_ms <= echoed.tool_exec_ms);
     assert!(echoed.tool_rounds <= echoed.rounds_run);
     assert!(echoed.tool_rounds <= echoed.executed_calls);
+}
+
+/// E20 (J-7d): both hash stamps populate on stamped captures —
+/// the run-level template stamp from assembly (completed and
+/// partial paths alike), the per-lane message stamp via the
+/// tapped twin — as 64-char lowercase hex, lane-distinct for
+/// the message hash and lane-invariant for the template hash.
+#[test]
+fn e20_hash_stamps_populated_on_assembled_captures() {
+    use caduceus::review::engine::finder::{system_message_sha256, system_template_sha256};
+    use caduceus::review::engine::lanes::{CORRECTNESS_LANE, LANES, SECURITY_LANE};
+
+    fn assert_sha256_hex(value: &str, label: &str) {
+        assert_eq!(value.len(), 64, "{label} is sha256 hex: {value:?}");
+        assert!(
+            value
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()),
+            "{label} is lowercase hex: {value:?}"
+        );
+    }
+
+    let template = system_template_sha256();
+    assert_sha256_hex(&template, "template stamp");
+
+    // Completed assembly stamps the template hash.
+    let record = empty_record();
+    assert_eq!(record.system_template_sha256, template);
+    let text = serde_json::to_string(&record).expect("serialise record");
+    assert!(
+        text.contains(&format!("\"system_template_sha256\":\"{template}\"")),
+        "template stamp rides the wire: {text}"
+    );
+
+    // Partial assembly stamps the same run-level template hash.
+    let truncated = no_truncation();
+    let partial = assemble_partial_capture(PartialCaptureAssembly {
+        run_id: ulid::Ulid::generate().to_string(),
+        started_at: None,
+        finished_at: None,
+        lane_usage: &[],
+        lane_skips: &[],
+        lane_failures: &[],
+        finder_drops: &[],
+        lane_loop_stats: &[],
+        truncated: &truncated,
+        suspect_decode_failures: 0,
+        secret: None,
+        review_token_ceiling: 0,
+        bucket_token_wall: 0,
+        review_usd_ceiling_micro: 0,
+        pooled_judged_micro_usd: 0,
+        leg_weight_stage: String::new(),
+        leg_weight_stamp: caduceus::review::engine::capture::LegWeightStamp::default(),
+        prep_timings: None,
+        route_class: String::new(),
+    });
+    assert_eq!(partial.system_template_sha256, template);
+
+    // Per-lane message stamps: tapped twin -> stats row, one
+    // distinct hash per lane, never equal to the template hash.
+    let mut seen: Vec<String> = Vec::new();
+    for lane in LANES {
+        let expected = system_message_sha256(lane);
+        assert_sha256_hex(&expected, "message stamp");
+        assert_ne!(expected, template, "message hash differs from template");
+        assert!(
+            !seen.contains(&expected),
+            "message hashes are lane-distinct"
+        );
+        seen.push(expected.clone());
+        let row = CaptureLaneLoopStats::from_tap(
+            lane.id,
+            &caduceus::review::engine::finder::FinderLoopStats {
+                system_message_sha256: expected.clone(),
+                ..caduceus::review::engine::finder::FinderLoopStats::default()
+            },
+        );
+        assert_eq!(row.system_message_sha256, expected);
+        let row_text = serde_json::to_string(&row).expect("serialise stats row");
+        assert!(
+            row_text.contains(&format!("\"system_message_sha256\":\"{expected}\"")),
+            "message stamp rides the stats wire: {row_text}"
+        );
+    }
+    assert_eq!(
+        system_message_sha256(&CORRECTNESS_LANE),
+        seen[0],
+        "correctness lane hash is the first lane stamp"
+    );
+    assert_eq!(system_message_sha256(&SECURITY_LANE), seen[1]);
+}
+
+/// E21 (J-7d pre-stamp cohorts): rows without hash keys decode
+/// to empty stamps (the value the aggregator segments as
+/// `hash_unavailable`, never pooled with stamped rows) and
+/// re-encode key-absent at default (skip-at-empty).
+#[test]
+fn e21_pre_stamp_cohorts_decode_empty_and_stay_absent() {
+    use caduceus::review::engine::finder::system_template_sha256;
+
+    // A stamped record with both hash keys stripped is the
+    // pre-stamp cohort shape: empty on decode, absent on wire.
+    let mut value = serde_json::to_value(empty_record()).expect("serialise record");
+    strip_v15_echoes(&mut value, 15);
+    let decoded: caduceus::review::engine::capture::CaptureRecord =
+        serde_json::from_value(value).expect("pre-stamp payload reads");
+    assert_eq!(decoded.system_template_sha256, "");
+    let text = serde_json::to_string(&decoded).expect("serialise decoded");
+    assert!(
+        !text.contains("system_template_sha256"),
+        "unstamped template stays absent: {text}"
+    );
+    assert!(
+        !system_template_sha256().is_empty(),
+        "stamped cohort hash is non-empty (distinct from pre-stamp)"
+    );
+
+    // Unstamped tap twin -> empty stats stamp, key absent.
+    let row = CaptureLaneLoopStats::from_tap(
+        "core/correctness",
+        &caduceus::review::engine::finder::FinderLoopStats::default(),
+    );
+    assert_eq!(row.system_message_sha256, "");
+    let row_text = serde_json::to_string(&row).expect("serialise stats row");
+    assert!(
+        !row_text.contains("system_message_sha256"),
+        "unstamped message hash stays absent: {row_text}"
+    );
 }
