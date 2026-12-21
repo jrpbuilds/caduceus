@@ -361,6 +361,13 @@ fn resolve_lab_resources(
     }
 }
 
+// Scope note: the repo-relative guard covers argv[0] program paths
+// only (F13). Slashed program names are intended (`vendor/bin/phpunit`
+// is the canonical test command), and later elements are
+// operator-authored literal arguments the daemon config already
+// fully specifies; how they resolve in-container is L3 dispatch
+// behaviour, not a load-time sourcing question. Refusing every
+// path-shaped element would reject legitimate operator commands.
 fn validate_lab_argv(argv: &[String], field: &str, errors: &mut Vec<String>) {
     for (index, arg) in argv.iter().enumerate() {
         if arg.is_empty() {

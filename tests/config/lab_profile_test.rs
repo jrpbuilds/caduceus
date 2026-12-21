@@ -94,6 +94,26 @@ fn assert_rejected_with(body: &str, fragments: &[&str]) {
     }
 }
 
+fn profile_block_without_resources(slug: &str) -> String {
+    let block = profile_block(slug);
+    let mut removing = false;
+    let mut kept: Vec<&str> = Vec::new();
+    for line in block.lines() {
+        let trimmed = line.trim();
+        if trimmed == "resources:" {
+            removing = true;
+            continue;
+        }
+        if removing && trimmed.starts_with("effort:") {
+            removing = false;
+        }
+        if !removing {
+            kept.push(line);
+        }
+    }
+    kept.join("\n") + "\n"
+}
+
 fn lab_eligible(cfg: &Config, repo: &str, status: &ForkStatus) -> bool {
     cfg.lab().is_some_and(|lab| lab.lab_eligible(repo, status))
 }
@@ -436,4 +456,39 @@ fn lab_resources_do_not_follow_sandbox_resources() {
     };
     assert_eq!(resources_of(&plain), resources_of(&sandboxed));
     assert_eq!(resources_of(&sandboxed), (1.5, 1024, 128, 128, 32));
+}
+
+#[test]
+fn lab_resource_defaults_apply_when_block_omitted() {
+    let cfg = load(&config_with_lab(&lab_block(
+        Some("\"owner/repo\""),
+        &profile_block_without_resources("owner/repo"),
+    )))
+    .expect("profile without resources block loads");
+    let profile = cfg
+        .lab()
+        .expect("lab block present")
+        .profile_for("owner/repo")
+        .expect("profile for watched repo");
+    assert_eq!(profile.resources.cpus, 2.0);
+    assert_eq!(profile.resources.memory_mb, 2048);
+    assert_eq!(profile.resources.pids, 256);
+    assert_eq!(profile.resources.tmpfs_mb, 256);
+    assert_eq!(profile.resources.shm_mb, 64);
+}
+
+#[test]
+fn lab_resource_floors_and_nonfinite_cpus_refuse_load() {
+    for (from, to, fragment) in [
+        ("cpus: 1.5", "cpus: 0.1", "resources.cpus"),
+        ("cpus: 1.5", "cpus: .nan", "resources.cpus"),
+        ("memory_mb: 1024", "memory_mb: 32", "resources.memory_mb"),
+        ("pids: 128", "pids: 8", "resources.pids"),
+        ("tmpfs_mb: 128", "tmpfs_mb: 0", "resources.tmpfs_mb"),
+        ("shm_mb: 32", "shm_mb: 0", "resources.shm_mb"),
+    ] {
+        let body = valid_body().replace(from, to);
+        assert_ne!(body, valid_body(), "mutation {from:?} must apply");
+        assert_rejected_with(&body, &[fragment]);
+    }
 }
