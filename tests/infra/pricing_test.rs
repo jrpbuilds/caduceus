@@ -182,17 +182,19 @@ async fn fetch_retries_transient_5xx_then_succeeds() {
     // #831 bounded retry: two transient 503s, then success —
     // exactly three requests reach the gateway.
     let server = MockServer::start().await;
+    // WireMock matches the earliest-mounted matching mock first, so
+    // the bounded-failure 503 must mount before the success catch-all.
+    Mock::given(method("GET"))
+        .and(path("/v1/models"))
+        .respond_with(ResponseTemplate::new(503))
+        .up_to_n_times(2)
+        .mount(&server)
+        .await;
     Mock::given(method("GET"))
         .and(path("/v1/models"))
         .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
             "data": [entry("finder-model", "300000000", "6000000", "1200000000")]
         })))
-        .mount(&server)
-        .await;
-    Mock::given(method("GET"))
-        .and(path("/v1/models"))
-        .respond_with(ResponseTemplate::new(503))
-        .up_to_n_times(2)
         .mount(&server)
         .await;
     let cards = fetch_pricing_cards(&server.uri(), None, Duration::from_secs(5))
@@ -532,7 +534,7 @@ fn ceiling_unresolvable_refuses_naming_the_model() {
     );
     // #831: both stage labels named, with explicit remedies.
     assert!(
-        msg.contains("no entry for llm.verifier_model (verifier) 'unpriced-verifier'"),
+        msg.contains("no entry for llm.verifier_model (verifier, resolved) 'unpriced-verifier'"),
         "verifier refusal also named, got: {msg}"
     );
     assert!(
