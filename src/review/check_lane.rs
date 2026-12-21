@@ -25,19 +25,19 @@ use crate::github::check_run::{
 };
 use crate::github::{poll_pr_head_fork_status, Client, PrHeadForkStatus};
 use crate::infra::config::token::AuthResolution;
-use crate::infra::config::{checks_enabled, Config, PublicationMode};
+use crate::infra::config::{checks_enabled, Config};
 use crate::infra::error::CaduceusError;
 use crate::review::check_outcome::{
     derive_check_outcome, derive_check_outcome_v1, findings_in_severity_order_v3,
 };
 use crate::review::finalize::DueCheckPublication;
 use crate::review::finalize::{peek_schema_version, truncate_error};
-use crate::review::sticky_comment::{neutralised, render_sticky_comment_v3, RenderInputV3};
+use crate::review::sticky_comment::{neutralised, render_spend_block};
 use crate::review::{
     parse_review_result, parse_review_result_any, transition, CheckConclusion, CheckEffect,
     CheckEvent, CheckFields, CheckLaneErrorClass, CheckOutcome, ConclusionMap, Finding, FindingV3,
-    RepositoryId, Review, ReviewState, ReviewV3, REVIEW_SCHEMA_VERSION, REVIEW_SCHEMA_VERSION_V2,
-    REVIEW_SCHEMA_VERSION_V3,
+    RepositoryId, Review, ReviewState, ReviewV3, RunMetaV3, REVIEW_SCHEMA_VERSION,
+    REVIEW_SCHEMA_VERSION_V2, REVIEW_SCHEMA_VERSION_V3,
 };
 use crate::state::review::ReviewStore;
 
@@ -249,8 +249,9 @@ pub struct LaneSeed {
     pub started_at: Option<DateTime<Utc>>,
     /// Pre-rendered finding blocks in sticky severity order.
     pub finding_lines: Vec<String>,
-    /// Bytes reserved for the (A2) spend footer in the summary cap.
-    pub footer_reserve_bytes: usize,
+    /// Pre-rendered spend block for the summary footer
+    /// (`show_spend` + v3 meta only; `None` renders no footer).
+    pub spend_footer: Option<String>,
 }
 
 impl LaneSeed {
@@ -260,7 +261,7 @@ impl LaneSeed {
             derived: None,
             started_at,
             finding_lines: Vec::new(),
-            footer_reserve_bytes: 0,
+            spend_footer: None,
         }
     }
 
@@ -277,7 +278,7 @@ impl LaneSeed {
 }
 
 // ---------------------------------------------------------------------------
-// Rendering (day-one minimum; footer content is A2)
+// Rendering (findings + spend footer, exact-byte capped)
 // ---------------------------------------------------------------------------
 
 fn finding_location(path: &Option<String>, line: Option<u32>, line_end: Option<u32>) -> String {
@@ -343,62 +344,66 @@ pub fn render_finding_lines_v1(review: &Review) -> Vec<String> {
         .collect()
 }
 
-/// Bytes to reserve for the spend footer when it renders
-/// (`show_spend` on + meta present), else 0. Computed as the
-/// rendered-sticky delta between spend-on and spend-off (plus
-/// the separator newline the spend block carries), so the sticky
-/// renderer stays byte-untouched; A2 replaces this seam with the
-/// shared footer extractor.
-pub fn spend_footer_reserve_bytes(input: &RenderInputV3<'_>) -> usize {
-    if !input.show_spend || input.meta.is_none() {
-        return 0;
-    }
-    let with_spend = render_sticky_comment_v3(input).len();
-    let without_input = RenderInputV3 {
-        review: input.review,
-        meta: input.meta,
-        reviewed_head_sha: input.reviewed_head_sha,
-        current_head_sha: input.current_head_sha,
-        review_generation: input.review_generation,
-        publication_mode: input.publication_mode,
-        repo_full_name: input.repo_full_name,
-        show_spend: false,
-        min_display_confidence: input.min_display_confidence,
-    };
-    let without_spend = render_sticky_comment_v3(&without_input).len();
-    with_spend.saturating_sub(without_spend).saturating_add(1)
+/// Seed spend footer: rendered once per seed build when
+/// `show_spend` is on, via the shared sticky extractor, so the
+/// check summary appends it verbatim (exact-byte cap maths in
+/// `build_summary` price the rendered string itself).
+pub fn seed_spend_footer(meta: &RunMetaV3, show_spend: bool) -> Option<String> {
+    show_spend.then(|| render_spend_block(meta))
 }
 
 const TRUNCATION_MARKER: &str = "\n\n… (findings truncated to fit the check output cap)";
 
-/// Assemble the complete-PATCH summary: verdict line first, then
-/// finding blocks, truncated findings-first against the byte cap
-/// minus the footer reserve. Title alone always fits (≤255 chars
-/// vs the 65,535-byte cap), so the verdict line survives intact.
-fn build_summary(title: &str, finding_lines: &[String], reserve_bytes: usize) -> String {
-    let cap = CHECK_OUTPUT_MAX_BYTES.saturating_sub(reserve_bytes);
+/// Assemble the complete-PATCH summary in exact bytes: verdict
+/// line, finding blocks, truncation marker when truncated, then
+/// the spend footer when present. Findings truncate first
+/// (char-boundary walk-back); a footer that cannot fit beside
+/// title + marker is dropped whole, never truncated itself, so
+/// the verdict line, marker, and footer each survive intact
+/// whenever the cap admits them.
+fn build_summary(title: &str, finding_lines: &[String], footer: Option<&str>) -> String {
+    let footer = footer.filter(|block| {
+        title.len() + 2 + block.len() + TRUNCATION_MARKER.len() <= CHECK_OUTPUT_MAX_BYTES
+    });
+    let footer_cost = footer.map_or(0, |block| 2 + block.len());
     let joined = finding_lines.join("\n\n");
-    let full_len = title.len()
-        + if joined.is_empty() {
-            0
-        } else {
-            2 + joined.len()
-        };
-    if full_len <= cap {
-        return if joined.is_empty() {
-            title.to_string()
-        } else {
-            format!("{title}\n\n{joined}")
-        };
+    let findings_len = if joined.is_empty() {
+        0
+    } else {
+        2 + joined.len()
+    };
+    if title.len() + findings_len + footer_cost <= CHECK_OUTPUT_MAX_BYTES {
+        let mut out = title.to_string();
+        if !joined.is_empty() {
+            out.push_str("\n\n");
+            out.push_str(&joined);
+        }
+        if let Some(block) = footer {
+            out.push_str("\n\n");
+            out.push_str(block);
+        }
+        return out;
     }
-    let budget = cap
+    let keep_budget = CHECK_OUTPUT_MAX_BYTES
         .saturating_sub(title.len())
+        .saturating_sub(2)
+        .saturating_sub(footer_cost)
         .saturating_sub(TRUNCATION_MARKER.len());
-    let mut keep = budget.min(joined.len());
+    let mut keep = keep_budget.min(joined.len());
     while keep > 0 && !joined.is_char_boundary(keep) {
         keep -= 1;
     }
-    format!("{title}\n\n{}{TRUNCATION_MARKER}", &joined[..keep])
+    let mut out = title.to_string();
+    if keep > 0 {
+        out.push_str("\n\n");
+        out.push_str(&joined[..keep]);
+    }
+    out.push_str(TRUNCATION_MARKER);
+    if let Some(block) = footer {
+        out.push_str("\n\n");
+        out.push_str(block);
+    }
+    out
 }
 
 // ---------------------------------------------------------------------------
@@ -1403,7 +1408,7 @@ async fn patch_complete(
 ) -> Result<(), CheckClientError> {
     let output = CheckRunOutput {
         title: title.to_string(),
-        summary: build_summary(title, &seed.finding_lines, seed.footer_reserve_bytes),
+        summary: build_summary(title, &seed.finding_lines, seed.spend_footer.as_deref()),
         text: None,
     };
     complete_check_run(
@@ -2094,7 +2099,7 @@ fn build_seed_from_history(
     repository: &RepositoryId,
     pr: u64,
     head_sha: &str,
-    generation: u64,
+    _generation: u64,
 ) -> Result<Option<LaneSeed>, CaduceusError> {
     let rows = store.history_for_head_sha(repository, pr, head_sha)?;
     let Some(row) = rows.last() else {
@@ -2108,35 +2113,19 @@ fn build_seed_from_history(
     ) {
         let parsed = parse_review_result_any(&row.result_json)?;
         return Ok(Some(match &parsed.review {
-            Some(review) => {
-                let repo_full = repository.full_name();
-                let input = RenderInputV3 {
-                    review,
-                    meta: Some(&parsed.meta),
-                    reviewed_head_sha: head_sha,
-                    current_head_sha: None,
-                    review_generation: generation,
-                    publication_mode: cfg
-                        .auto_review()
-                        .map(|ar| ar.publication_mode)
-                        .unwrap_or(PublicationMode::Update),
-                    repo_full_name: Some(&repo_full),
-                    show_spend: crate::infra::config::show_spend(cfg),
-                    min_display_confidence: cfg
-                        .auto_review()
-                        .and_then(|ar| ar.min_display_confidence),
-                };
-                LaneSeed {
-                    derived: Some(derive_check_outcome(
-                        parsed.status,
-                        Some(review),
-                        &parsed.meta,
-                    )),
-                    started_at: parsed.meta.started_at,
-                    finding_lines: render_finding_lines_v3(review),
-                    footer_reserve_bytes: spend_footer_reserve_bytes(&input),
-                }
-            }
+            Some(review) => LaneSeed {
+                derived: Some(derive_check_outcome(
+                    parsed.status,
+                    Some(review),
+                    &parsed.meta,
+                )),
+                started_at: parsed.meta.started_at,
+                finding_lines: render_finding_lines_v3(review),
+                spend_footer: seed_spend_footer(
+                    &parsed.meta,
+                    crate::infra::config::show_spend(cfg),
+                ),
+            },
             None => LaneSeed::execution_error(parsed.meta.started_at),
         }));
     }
@@ -2146,7 +2135,7 @@ fn build_seed_from_history(
             derived: Some(derive_check_outcome_v1(review)),
             started_at: None,
             finding_lines: render_finding_lines_v1(review),
-            footer_reserve_bytes: 0,
+            spend_footer: None,
         },
         None => LaneSeed::execution_error(None),
     }))
