@@ -416,6 +416,7 @@ pub async fn fetch_pricing_cards(
     }
     let backoff_total: Duration = FETCH_RETRY_BACKOFF_SECS
         .iter()
+        .copied()
         .map(Duration::from_secs)
         .sum();
     let total_budget = timeout * FETCH_MAX_ATTEMPTS as u32 + backoff_total;
