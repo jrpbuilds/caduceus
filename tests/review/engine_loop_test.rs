@@ -261,6 +261,8 @@ fn big_file_body(
         ));
     }
     body
+}
+
 /// Small variant (#746 B1 retention pin): 200 short lines per
 /// file (~9 KiB served each), so six distinct reads fit under
 /// the 80 KiB diet byte bound while still exceeding the old
