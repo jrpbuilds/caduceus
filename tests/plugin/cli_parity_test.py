@@ -2,7 +2,7 @@
 
 the wrapper registered only a subset of the binary's clap
 subcommands, so operators hit argparse ``invalid choice`` errors. This
-guard parses the clap ``Command`` enum straight from ``src/cli/mod.rs``
+guard parses the clap ``Command`` enum straight from ``src/cli/parser.rs``
 (hermetic: the CI python job has no Rust toolchain, so shelling out to
 a built binary would silently never run) and asserts the wrapper's
 argparse subcommand tree covers it exactly. A future binary subcommand
@@ -37,11 +37,11 @@ def _binary_commands(repo_root: Path) -> set:
     part of the parity set: the wrapper's argparse provides its own
     ``--help`` surface.
     """
-    src = (repo_root / "src" / "cli" / "mod.rs").read_text(encoding="utf-8")
+    src = (repo_root / "src" / "cli" / "parser.rs").read_text(encoding="utf-8")
     match = re.search(r"pub enum Command \{(.*?)\n\}", src, re.DOTALL)
-    assert match is not None, "pub enum Command block not found in src/cli/mod.rs"
+    assert match is not None, "pub enum Command block not found in src/cli/parser.rs"
     variants = re.findall(r"^    ([A-Z][A-Za-z0-9]*)\b", match.group(1), re.MULTILINE)
-    assert variants, "no Command variants parsed from src/cli/mod.rs"
+    assert variants, "no Command variants parsed from src/cli/parser.rs"
     return {re.sub(r"(?<!^)(?=[A-Z])", "-", v).lower() for v in variants}
 
 
