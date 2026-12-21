@@ -310,8 +310,8 @@ pub struct FinderInputs<'a> {
     /// rendered fence-escaped in the trusted system zone
     /// after the packs (spec M5).
     pub instruction: Option<String>,
-    /// Wall-clock deadline for evidence resolution (loop path;
-    /// `None` on the single-call path).
+    /// Wall-clock deadline for evidence resolution and send
+    /// racing (#829 I1); `None` = unbounded.
     pub deadline: Option<Instant>,
     /// Leg weights in force (Slice B): finder-lane counting
     /// weights pool/wall spend at these ratios.
@@ -1483,6 +1483,36 @@ pub(crate) async fn resolve_candidates(
     Ok((captures, drops))
 }
 
+/// Race one buffered completion against the wall-clock
+/// deadline (#829 I1): the in-flight future is dropped at
+/// the deadline instead of running to the per-request
+/// timeout, so exhaustion is governed by wall clock
+/// independent of request count and per-request latency.
+/// The timeout error is a plain `Other` — callers that own
+/// a deadline break reason reclassify via their own
+/// past-deadline check.
+pub(crate) async fn complete_with_deadline<C: ChatClient>(
+    client: &C,
+    request: ChatRequest,
+    cancel: Option<CancellationToken>,
+    deadline: Option<Instant>,
+) -> CaduceusResult<ChatResponse> {
+    match deadline {
+        None => client.complete(request, cancel).await,
+        Some(deadline) => {
+            tokio::select! {
+                biased;
+                result = client.complete(request, cancel) => result,
+                _ = tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)) => {
+                    Err(CaduceusError::Other(
+                        "wall-clock deadline reached during request".to_string(),
+                    ))
+                }
+            }
+        }
+    }
+}
+
 /// One no-tools finder pass with a single repair retry (M4).
 /// Every failure — transport, resolve, or decode after the
 /// repair retry — returns as a `LaneFailure` carrying the
@@ -1515,19 +1545,22 @@ pub(crate) async fn run_finder_single<C: ChatClient>(
     for attempt in 0..2 {
         let request = finder_request(model, messages.clone());
         let send_start = Instant::now();
-        let response: ChatResponse = match client.complete(request, inputs.cancel.clone()).await {
-            Ok(response) => response,
-            Err(error) => {
-                return Err(super::LaneFailure::new(
-                    error,
-                    usage_responses,
-                    0,
-                    Vec::new(),
-                    Vec::new(),
-                    0,
-                ));
-            }
-        };
+        let response: ChatResponse =
+            match complete_with_deadline(client, request, inputs.cancel.clone(), inputs.deadline)
+                .await
+            {
+                Ok(response) => response,
+                Err(error) => {
+                    return Err(super::LaneFailure::new(
+                        error,
+                        usage_responses,
+                        0,
+                        Vec::new(),
+                        Vec::new(),
+                        0,
+                    ));
+                }
+            };
         model_send_ms = model_send_ms
             .saturating_add(u64::try_from(send_start.elapsed().as_millis()).unwrap_or(u64::MAX));
         if !response.model.is_empty() {

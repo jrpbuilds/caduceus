@@ -7321,3 +7321,46 @@ async fn serial_real_tools_round_serves_file_content() {
         texts[0]
     );
 }
+
+#[tokio::test]
+async fn slow_client_exhausts_by_wall_clock_deadline() {
+    // I1 (#829): a client slower than the wall-clock deadline
+    // exhausts the lane by Deadline at the deadline — in-flight
+    // sends race the deadline (dropped at 300ms) instead of
+    // each running to the 5s stub delay per round. Without
+    // propagation the first round alone blocks 5s and the 2s
+    // test timeout fires.
+    let root = tempdir("loop-deadline-propagation");
+    let h = harness(&root).await;
+    let prep = prep_for(&h).await;
+    let client = FakeClient::laned_with_delay(
+        vec![tool_response(
+            "c1",
+            "read_file",
+            r#"{"path":"src/main.rs"}"#,
+        )],
+        vec![],
+        vec![],
+        vec![verifier_confirmed()],
+        Duration::from_secs(5),
+    );
+    let budgets = LoopBudgets {
+        deadline: Some(Instant::now() + Duration::from_millis(300)),
+        ..LoopBudgets::default()
+    };
+    let (result, capture) = tokio::time::timeout(
+        Duration::from_secs(2),
+        run_engine(&client, &prep, &h.tools, &inputs(&h.cfg, budgets)),
+    )
+    .await
+    .expect("lane must exhaust by wall clock, not per-request latency")
+    .expect("engine run");
+    let review = result.review.expect("review");
+    assert!(
+        review.findings.is_empty(),
+        "deadline exhaustion publishes no findings: {:?}",
+        review.findings
+    );
+    let stats = correctness_stats(&capture);
+    assert_eq!(stats.break_reason, CaptureLoopBreakReason::Deadline);
+}

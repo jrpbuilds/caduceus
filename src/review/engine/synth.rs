@@ -10,6 +10,8 @@
 //! line only on the fallback path) is assembled from counted
 //! facts — never parsed from model text.
 
+use std::time::Instant;
+
 use super::finder;
 use super::prep::PrepBundle;
 use crate::infra::config::Config;
@@ -740,6 +742,13 @@ fn fence_shaped(line: &str) -> bool {
 /// propagates as `Err`; every other failure is a fallback
 /// outcome with the template left to the caller. Stray
 /// `tool_calls` are shape-rejected whole — never executed.
+/// Sends race the wall-clock `deadline` via the finder's
+/// `complete_with_deadline` (S4 helper): a deadline abort
+/// mid-send is a launch failure like any other — F1
+/// template, no resend past the deadline.
+/// Back-compat entry point (pre-#835 signature): synth with
+/// no wall-clock deadline. Prefer `run_synth_with_deadline`
+/// when a deadline is in force.
 pub async fn run_synth<C: ChatClient>(
     client: &C,
     model: &str,
@@ -747,6 +756,18 @@ pub async fn run_synth<C: ChatClient>(
     secret: Option<&str>,
     voice_cfg: &Config,
     cancel: Option<CancellationToken>,
+) -> CaduceusResult<SynthStageResult> {
+    run_synth_with_deadline(client, model, findings, secret, voice_cfg, cancel, None).await
+}
+
+pub async fn run_synth_with_deadline<C: ChatClient>(
+    client: &C,
+    model: &str,
+    findings: &[FindingV3],
+    secret: Option<&str>,
+    voice_cfg: &Config,
+    cancel: Option<CancellationToken>,
+    deadline: Option<Instant>,
 ) -> CaduceusResult<SynthStageResult> {
     let input = build_synth_input(findings, secret);
     let mut request = ChatRequest::new(
@@ -765,7 +786,8 @@ pub async fn run_synth<C: ChatClient>(
     // `launched` counts launched sends for the result's
     // `attempts`.
     let mut launched: u32 = 1;
-    let first = client.complete(request.clone(), cancel.clone()).await;
+    let first =
+        finder::complete_with_deadline(client, request.clone(), cancel.clone(), deadline).await;
     let response = match first {
         Ok(response) => response,
         Err(CaduceusError::Cancelled) => return Err(CaduceusError::Cancelled),
@@ -778,8 +800,19 @@ pub async fn run_synth<C: ChatClient>(
             ));
         }
         Err(error) if super::verifier::is_transient(&error) => {
+            // The resend honours the wall-clock deadline like
+            // every send: once it has passed, the transient
+            // error stands at F1 and no second launch fires.
+            if matches!(deadline, Some(d) if Instant::now() >= d) {
+                return Ok(SynthStageResult::fallback(
+                    SynthOutcome::FallbackF1,
+                    None,
+                    None,
+                    launched,
+                ));
+            }
             launched += 1;
-            match client.complete(request, cancel).await {
+            match finder::complete_with_deadline(client, request, cancel, deadline).await {
                 Ok(response) => response,
                 Err(CaduceusError::Cancelled) => return Err(CaduceusError::Cancelled),
                 Err(CaduceusError::ModelRefusal { .. }) => {

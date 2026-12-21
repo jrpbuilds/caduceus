@@ -7,12 +7,13 @@
 //! before their first send, but already-sent history is
 //! never rewritten. Cancellation is checked between rounds
 //! and calls.
-//! Enforcement is cooperative: an in-flight LLM request is not
+//! Enforcement is cooperative: finder, verifier, and
+//! synth sends race the wall-clock deadline (in-flight
+//! futures drop at the deadline, #829 I1), but an in-flight request is not
 //! selected against the cancel token, so one request can
-//! overshoot the deadline/cancel by up to the per-request
+//! still overshoot a cancel by up to the per-request
 //! timeout (300 s, D5). Outcomes stay correct (a merge cancel
-//! routes to skip once the engine returns); transport-level
-//! deadline propagation is Phase 2 work (#505, N7).
+//! routes to skip once the engine returns).
 //! Tool results are untrusted data on every round. Malformed
 //! tool-call arguments become a per-call tool error
 //! (`Rejected(InvalidArgs)`), never a whole-response failure
@@ -1630,9 +1631,44 @@ pub async fn run_finder_loop_with<C: ChatClient, E: ToolExecutor + 'static>(
         // request build above and accounting below); includes
         // in-client retries/backoff sleeps and ladder resends.
         let send_start = Instant::now();
-        let response: ChatResponse = match client.complete(request, inputs.cancel.clone()).await {
+        let send_outcome = super::finder::complete_with_deadline(
+            client,
+            request,
+            inputs.cancel.clone(),
+            budgets.deadline,
+        )
+        .await;
+        // Accumulate before the match (mirrors forced-final):
+        // an aborted or failed send is still a real send whose
+        // elapsed time belongs in the aggregate.
+        taps.model_send_ms = taps.model_send_ms.saturating_add(elapsed_ms(send_start));
+        let response: ChatResponse = match send_outcome {
             Ok(response) => response,
             Err(error) => {
+                // Cancellation propagates before any deadline
+                // reclassification (mirrors the pre-send
+                // cancelled→deadline ordering above): the reap
+                // relies on the Cancelled LaneFailure to abort.
+                if matches!(error, CaduceusError::Cancelled) {
+                    return Err(super::LaneFailure::new(
+                        error,
+                        usage_responses,
+                        executed_calls,
+                        salvage_captures,
+                        salvage_drops,
+                        salvage_suspects,
+                    ));
+                }
+                // Deadline race lost (#829 I1): exhaustion by
+                // wall clock, not a lane failure — a genuine
+                // transport error landing after the deadline
+                // reads the same way (the launch check would
+                // have exhausted the lane next round anyway).
+                if past_deadline(&budgets) {
+                    exhausted_reason = Some("wall-clock deadline reached".to_string());
+                    break_reason = LoopBreakReason::Deadline;
+                    break;
+                }
                 return Err(super::LaneFailure::new(
                     error,
                     usage_responses,
@@ -1643,7 +1679,6 @@ pub async fn run_finder_loop_with<C: ChatClient, E: ToolExecutor + 'static>(
                 ));
             }
         };
-        taps.model_send_ms = taps.model_send_ms.saturating_add(elapsed_ms(send_start));
         if !response.model.is_empty() {
             model_used = truncate_bytes(&response.model, MAX_MODEL_NAME_BYTES);
         }
@@ -2346,7 +2381,13 @@ pub async fn run_finder_loop_with<C: ChatClient, E: ToolExecutor + 'static>(
         // H0-ECHO: each forced-final send times into
         // `model_send_ms`, transient retries included (real sends).
         let final_send_start = Instant::now();
-        let final_outcome = client.complete(final_request, inputs.cancel.clone()).await;
+        let final_outcome = super::finder::complete_with_deadline(
+            client,
+            final_request,
+            inputs.cancel.clone(),
+            budgets.deadline,
+        )
+        .await;
         taps.model_send_ms = taps
             .model_send_ms
             .saturating_add(elapsed_ms(final_send_start));
