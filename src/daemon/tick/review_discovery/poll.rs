@@ -1,0 +1,429 @@
+//! The discovery loop: per-repo PR polling and admission.
+
+use std::sync::Mutex;
+
+use tracing::{info, warn};
+
+use crate::daemon::orchestration::Clock;
+use crate::daemon::tick::pr_surface::{self, PrListCache, RepoList};
+use crate::github::Client;
+use crate::infra::config::Config;
+use crate::infra::error::{CaduceusError, CaduceusResult};
+use crate::repo::mirror::BareMirror;
+use crate::review::RepositoryId;
+use crate::scheduler::circuit::CircuitStore;
+use crate::state::review::ReviewStore;
+use crate::worktree::git_runner::GitRunner;
+
+use super::ci_gate::{apply_ci_gate, CiGateOutcome};
+use super::events::{
+    emit_admitted, emit_discovered, emit_skipped_already_complete, emit_skipped_draft,
+    emit_stale_sha,
+};
+use super::held::read_held_shas;
+use super::types::{ReviewDiscoveryStats, RowAction};
+use super::ForkRemoteResolver;
+use super::{admit_fork_target, admit_target, classify_discovery_row};
+
+// The discovery loop (Task 6)
+
+/// Step 5.5 of the tick: per-repo PR discovery + admission.
+///
+/// Returns `Err` ONLY for step-level failures (rate limit while
+/// listing; review-store write errors). Everything per-repo /
+/// per-row is logged + counted.
+///
+/// `circuit` is the shared PR-surface breaker (`None` disables the
+/// circuit — the legacy test seam). `cache` shares list outcomes with
+/// the rerun listener so each slug is listed at most once per tick.
+#[allow(clippy::too_many_arguments)] // discovery + PR-surface circuit (#455)
+pub(crate) async fn poll_review_step(
+    repos: &[String],
+    client: &Client,
+    cfg: &Config,
+    review_store: &ReviewStore,
+    runner: &GitRunner,
+    resolve_remote: &dyn Fn(&str, &str) -> CaduceusResult<String>,
+    resolve_fork_remote: &ForkRemoteResolver,
+    circuit: Option<&Mutex<CircuitStore>>,
+    clock: &dyn Clock,
+    cache: &mut PrListCache,
+) -> CaduceusResult<ReviewDiscoveryStats> {
+    let ar = match cfg.auto_review() {
+        Some(ar) => ar,
+        // Whole step gated on `auto_review.enabled` (step 1).
+        None => return Ok(ReviewDiscoveryStats::default()),
+    };
+    if !ar.enabled {
+        return Ok(ReviewDiscoveryStats::default());
+    }
+
+    let budget = cfg.max_reviews_per_tick;
+    let mut stats = ReviewDiscoveryStats::default();
+    // Held SHAs read once per repo via one snapshot (a read
+    // path over the store, no direct file access).
+    let mut mirrors: std::collections::BTreeMap<String, BareMirror> =
+        std::collections::BTreeMap::new();
+
+    for repo in repos {
+        // Parse the `owner/repo` slug. Malformed slugs cannot happen
+        // for validated config / API discovery, but a safety net
+        // keeps the row classifier total.
+        let Some((owner, name)) = repo.split_once('/') else {
+            warn!(
+                target: "caduceus",
+                repo = repo,
+                "review discovery: malformed repo slug; skipping"
+            );
+            stats.failed_repos += 1;
+            continue;
+        };
+
+        let pulls = match pr_surface::list_or_skip(
+            repo,
+            owner,
+            name,
+            client,
+            circuit,
+            clock,
+            cache,
+            "review discovery",
+        )
+        .await?
+        {
+            RepoList::Pulls(pulls) => {
+                stats.repos_polled += 1;
+                pulls
+            }
+            RepoList::SkippedOpen => {
+                stats.repos_circuit_open += 1;
+                continue;
+            }
+            RepoList::FailedTransient => {
+                stats.failed_repos += 1;
+                continue;
+            }
+        };
+
+        for row in &pulls {
+            // Budget check BEFORE any per-row work so an exhausted
+            // budget does no git work. Deferred candidates are
+            // re-discovered next tick - no `review_discovered` event
+            // for them.
+            if budget != 0 && stats.admitted >= budget {
+                stats.budget_exhausted = true;
+                break;
+            }
+
+            let Some(pr_number) = row.number else {
+                stats.malformed += 1;
+                continue;
+            };
+
+            // Held SHAs for this (repo, pr): active queue entries +
+            // the completed-review pointer + (when gated) CI
+            // rejections. Read per row through the
+            // store's public read API.
+            let held = read_held_shas(review_store, owner, name, pr_number, ar.require_ci_pass)?;
+
+            let decision = classify_discovery_row(row, ar, &held);
+
+            // Emit the stale observation BEFORE the action event so
+            // the log reads chronologically.
+            if let Some((previous, observed)) = &decision.stale {
+                emit_stale_sha(repo, pr_number, previous, observed);
+                stats.stale_observed += 1;
+            }
+
+            let ci_recheck_head = decision.action == RowAction::RecheckCi;
+            match decision.action {
+                RowAction::Admit | RowAction::RecheckCi => {
+                    // CI gate: before any git work and before
+                    // `review_discovered`. Pending / failure do not
+                    // consume the admission budget and must not look
+                    // like a discovery (mirrors draft/fork skips).
+                    match apply_ci_gate(
+                        client,
+                        review_store,
+                        ar,
+                        owner,
+                        name,
+                        repo,
+                        pr_number,
+                        &decision.head_sha,
+                        ci_recheck_head,
+                        &mut stats,
+                    )
+                    .await?
+                    {
+                        CiGateOutcome::Admit => {}
+                        CiGateOutcome::Skipped => continue,
+                    }
+
+                    emit_discovered(repo, pr_number, &decision.head_sha);
+                    stats.discovered += 1;
+
+                    // Lazy mirror bootstrap: only when this repo
+                    // has at least one candidate that passed
+                    // eligibility + budget (AC7).
+                    let mirror = match mirrors.get(repo) {
+                        Some(m) => m,
+                        None => {
+                            let remote = match resolve_remote(owner, name) {
+                                Ok(remote) => remote,
+                                Err(err) => {
+                                    warn!(
+                                        target: "caduceus",
+                                        error = %err,
+                                        repo = repo,
+                                        "review discovery: remote resolve failed; skipping repo"
+                                    );
+                                    stats.failed_repos += 1;
+                                    break;
+                                }
+                            };
+                            match BareMirror::ensure(
+                                runner,
+                                cfg,
+                                owner,
+                                name,
+                                &remote,
+                                &decision.base_ref,
+                            )
+                            .await
+                            {
+                                Ok(m) => {
+                                    mirrors.insert(repo.to_string(), m);
+                                    mirrors.get(repo).expect("just inserted")
+                                }
+                                Err(err) => {
+                                    warn!(
+                                        target: "caduceus",
+                                        error = %err,
+                                        repo = repo,
+                                        "review discovery: mirror ensure failed; skipping repo"
+                                    );
+                                    stats.failed_repos += 1;
+                                    break;
+                                }
+                            }
+                        }
+                    };
+
+                    let repository_id = RepositoryId {
+                        owner: owner.to_string(),
+                        repo: name.to_string(),
+                    };
+                    match admit_target(
+                        runner,
+                        mirror,
+                        review_store,
+                        &repository_id,
+                        pr_number,
+                        &decision.head_sha,
+                        &decision.base_sha,
+                        &decision.base_ref,
+                    )
+                    .await
+                    {
+                        Ok(true) => {
+                            emit_admitted(repo, pr_number, &decision.head_sha);
+                            stats.admitted += 1;
+                        }
+                        Ok(false) => {
+                            // A concurrent admission won the race or
+                            // the SHAs were unavailable. Debug
+                            // log, no event.
+                            info!(
+                                target: "caduceus",
+                                repo = repo,
+                                pr = pr_number,
+                                "review discovery: target already present; skipping"
+                            );
+                        }
+                        Err(err) => {
+                            // per-row isolation: git errors from the
+                            // admission itself (mirror fetch, merge
+                            // base - including `HeadShaUnavailable`)
+                            // log + count + continue. Only
+                            // store/state write errors (from
+                            // `enqueue_review`) and cancellation
+                            // propagate as step-level so the call
+                            // site can classify them.
+                            match err {
+                                CaduceusError::HeadShaUnavailable { .. } => {
+                                    stats.skipped_unavailable_sha += 1;
+                                    info!(
+                                        target: "caduceus",
+                                        repo = repo,
+                                        pr = pr_number,
+                                        "review discovery: head SHA unavailable; skipping (next poll retries)"
+                                    );
+                                }
+                                // Git transport / merge-base failure
+                                // for this target only (e.g. unrelated
+                                // histories): the next poll retries.
+                                CaduceusError::Git { .. } => {
+                                    warn!(
+                                        target: "caduceus",
+                                        error = %err,
+                                        repo = repo,
+                                        pr = pr_number,
+                                        "review discovery: admission failed; skipping target"
+                                    );
+                                    stats.failed_admissions += 1;
+                                }
+                                // Store/state write errors and
+                                // cancellation are step-level.
+                                other => return Err(other),
+                            }
+                        }
+                    }
+                }
+                RowAction::SkipDraft => {
+                    emit_skipped_draft(repo, pr_number, &decision.head_sha);
+                    stats.skipped_draft += 1;
+                }
+                RowAction::SkipFork { head_repo } => {
+                    crate::github::fork_gate::emit_fork_gate_skip(
+                        repo,
+                        pr_number,
+                        head_repo.as_deref(),
+                    );
+                    stats.skipped_fork += 1;
+                }
+                RowAction::AdmitFork { head_repo } => {
+                    // CI gate: before any quarantine clone and
+                    // before `review_discovered`.
+                    match apply_ci_gate(
+                        client,
+                        review_store,
+                        ar,
+                        owner,
+                        name,
+                        repo,
+                        pr_number,
+                        &decision.head_sha,
+                        false,
+                        &mut stats,
+                    )
+                    .await?
+                    {
+                        CiGateOutcome::Admit => {}
+                        CiGateOutcome::Skipped => continue,
+                    }
+
+                    emit_discovered(repo, pr_number, &decision.head_sha);
+                    stats.discovered += 1;
+
+                    let repository_id = RepositoryId {
+                        owner: owner.to_string(),
+                        repo: name.to_string(),
+                    };
+
+                    // The fork URL comes from the resolver seam (the
+                    // daemon wires the GitHub REST `repos/{owner}/
+                    // {repo}` lookup; tests wire local fixtures). An
+                    // unresolvable fork is a per-row skip with the
+                    // existing unavailable-SHA event — the next poll
+                    // retries.
+                    let Some(fork_url) = resolve_fork_remote(&repository_id, &head_repo).await
+                    else {
+                        stats.skipped_unavailable_sha += 1;
+                        info!(
+                            target: "caduceus",
+                            repo = repo,
+                            pr = pr_number,
+                            fork_repo = head_repo,
+                            "review discovery: fork remote unresolvable; skipping (next poll retries)"
+                        );
+                        continue;
+                    };
+
+                    // Base URL for the trusted-origin clone. Same
+                    // repo-level failure contract as mirror ensure.
+                    let base_url = match resolve_remote(owner, name) {
+                        Ok(remote) => remote,
+                        Err(err) => {
+                            warn!(
+                                target: "caduceus",
+                                error = %err,
+                                repo = repo,
+                                "review discovery: remote resolve failed; skipping repo"
+                            );
+                            stats.failed_repos += 1;
+                            break;
+                        }
+                    };
+
+                    match admit_fork_target(
+                        runner,
+                        review_store,
+                        &repository_id,
+                        pr_number,
+                        &decision.head_sha,
+                        &decision.base_sha,
+                        &decision.base_ref,
+                        &head_repo,
+                        &fork_url,
+                        &base_url,
+                    )
+                    .await
+                    {
+                        Ok(true) => {
+                            emit_admitted(repo, pr_number, &decision.head_sha);
+                            stats.admitted += 1;
+                        }
+                        Ok(false) => {
+                            info!(
+                                target: "caduceus",
+                                repo = repo,
+                                pr = pr_number,
+                                "review discovery: fork target already present; skipping"
+                            );
+                        }
+                        Err(err) => match err {
+                            CaduceusError::HeadShaUnavailable { .. } => {
+                                stats.skipped_unavailable_sha += 1;
+                                info!(
+                                    target: "caduceus",
+                                    repo = repo,
+                                    pr = pr_number,
+                                    "review discovery: fork head SHA unavailable; skipping (next poll retries)"
+                                );
+                            }
+                            CaduceusError::Git { .. } => {
+                                warn!(
+                                    target: "caduceus",
+                                    error = %err,
+                                    repo = repo,
+                                    pr = pr_number,
+                                    "review discovery: fork admission failed; skipping target"
+                                );
+                                stats.failed_admissions += 1;
+                            }
+                            other => return Err(other),
+                        },
+                    }
+                }
+                RowAction::SkipAlreadyComplete => {
+                    emit_skipped_already_complete(repo, pr_number, &decision.head_sha);
+                    stats.skipped_already_complete += 1;
+                }
+                RowAction::Ineligible => {
+                    stats.ineligible += 1;
+                }
+                RowAction::Malformed { reason } => {
+                    warn!(
+                        target: "caduceus",
+                        repo = repo,
+                        reason = reason,
+                        "review discovery: malformed PR row; skipping"
+                    );
+                    stats.malformed += 1;
+                }
+            }
+        }
+    }
+    Ok(stats)
+}
