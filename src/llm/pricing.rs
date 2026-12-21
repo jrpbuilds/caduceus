@@ -74,11 +74,12 @@ const RETRY_NOT_BEFORE_SECS: u64 = 3600;
 
 static LAST_FAILED_ATTEMPT: Mutex<Option<Instant>> = Mutex::new(None);
 
-/// On-disk cache schema version (#832): bumped only on a
-/// breaking decode change. Files written before versioning
-/// carry no field and read as version 0. Unknown-future
-/// versions are salvaged entry-by-entry (see
-/// [`load_pricing_cache`]) rather than poisoning resolution.
+/// On-disk cache schema version: bumped only on a breaking
+/// decode change. Files written before versioning carry no
+/// field and read as version 0. A future version is treated
+/// as absent rather than salvaged: its leg meanings are
+/// unknown to this binary, and salvaged rates would feed
+/// ceiling enforcement unchecked.
 pub const PRICING_CACHE_SCHEMA_VERSION: u32 = 1;
 
 /// On-disk pricing cache: raw cards plus when they were fetched.
@@ -113,21 +114,24 @@ pub fn pricing_cache_path(state_dir: &Path) -> PathBuf {
     state_dir.join(PRICING_CACHE_FILE)
 }
 
-/// Tolerant per-entry card decode for the cache path (#832):
+/// Tolerant per-entry card decode for the cache path:
 /// unknown fields are ignored (the config path keeps
 /// `deny_unknown_fields` — only persisted caches drift), and
 /// an entry with a missing/malformed required leg decodes to
 /// `None` (skipped, unknown ≠ free) instead of poisoning the
-/// whole file. A malformed `long_context` drops only that
-/// tier; the base legs still salvage.
+/// whole file. A present but malformed `long_context` tier
+/// also skips the entry: falling back to base legs would
+/// price long-context requests under the tier and
+/// under-count spend against the ceiling.
 fn decode_cache_card(value: &serde_json::Value) -> Option<UsdRates> {
     let obj = value.as_object()?;
     let input_nano = obj.get("input_nano")?.as_u64()?;
     let cache_read_nano = obj.get("cache_read_nano")?.as_u64()?;
     let output_nano = obj.get("output_nano")?.as_u64()?;
-    let long_context = obj
-        .get("long_context")
-        .and_then(|tier| serde_json::from_value::<UsdLongContextRates>(tier.clone()).ok());
+    let long_context = match obj.get("long_context") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(tier) => Some(decode_cache_tier(tier)?),
+    };
     Some(UsdRates {
         input_nano,
         cache_read_nano,
@@ -138,11 +142,33 @@ fn decode_cache_card(value: &serde_json::Value) -> Option<UsdRates> {
     })
 }
 
-/// Load the cache file if present. Decoding is tolerant
-/// (#832): schema version is read when present (absent = the
-/// pre-versioning 0; a future version warns and salvages
-/// known entries rather than discarding the file), and each
-/// model entry decodes independently — one bad entry never
+/// Tolerant tier decode for the cache path: unknown fields
+/// are ignored, but a present leg of the wrong type (or a
+/// missing `threshold_tokens`) fails the tier. Explicit
+/// `null` legs read as unset, matching `Option` decoding.
+fn decode_cache_tier(value: &serde_json::Value) -> Option<UsdLongContextRates> {
+    let obj = value.as_object()?;
+    let leg = |name: &str| -> Option<Option<u64>> {
+        match obj.get(name) {
+            None | Some(serde_json::Value::Null) => Some(None),
+            Some(v) => v.as_u64().map(Some),
+        }
+    };
+    Some(UsdLongContextRates {
+        threshold_tokens: obj.get("threshold_tokens")?.as_u64()?,
+        input_nano: leg("input_nano")?,
+        cache_read_nano: leg("cache_read_nano")?,
+        cache_write_nano: leg("cache_write_nano")?,
+        output_nano: leg("output_nano")?,
+        reasoning_nano: leg("reasoning_nano")?,
+    })
+}
+
+/// Load the cache file if present. Decoding is tolerant:
+/// schema version is read when present (absent = the
+/// pre-versioning 0; a future version warns and is treated
+/// as absent), and each model entry decodes independently —
+/// one bad entry never
 /// discards the rest. Missing/unreadable/corrupt reads as
 /// `None` (resolution falls through to unresolved) with a
 /// warning naming the file; the missing-file warning is
@@ -204,8 +230,9 @@ pub fn load_pricing_cache(state_dir: &Path) -> Option<CachedPricing> {
             path = %path.display(),
             version = schema_version,
             supported = PRICING_CACHE_SCHEMA_VERSION,
-            "pricing cache schema is newer than this binary; salvaging known entries"
+            "pricing cache schema is newer than this binary; treating as absent"
         );
+        return None;
     }
     let Some(models_obj) = obj.get("models").and_then(|v| v.as_object()) else {
         tracing::warn!(

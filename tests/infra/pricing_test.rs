@@ -11,7 +11,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use caduceus::config::{Config, RawEnv};
-use caduceus::infra::config::{review_usd_rates, UsdRateSource, UsdRates};
+use caduceus::infra::config::{review_usd_rates, UsdLongContextRates, UsdRateSource, UsdRates};
 use caduceus::llm::pricing::{
     fetch_pricing_cards, load_pricing_cache, maybe_refresh_pricing_cache, models_url,
     parse_pricing_cards, pricing_cache_path, reset_refresh_throttle_for_tests, store_pricing_cache,
@@ -265,10 +265,65 @@ fn cache_decode_salvages_good_entries_past_bad_ones() {
 }
 
 #[test]
-fn future_schema_version_salvages_instead_of_refusing() {
-    // #832 salvage-or-ignore choice: an unknown-future version
-    // warns and salvages known entries; it never poisons
-    // resolution for known models.
+fn cache_decode_long_context_tier_semantics() {
+    // Tier decode tolerates unknown fields, but a present
+    // malformed tier skips the whole entry: base-leg fallback
+    // would under-count long-context spend against the
+    // ceiling. Explicit `null` tiers and legs read as unset,
+    // matching how `store_pricing_cache` writes them.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let body = serde_json::json!({
+        "schema_version": PRICING_CACHE_SCHEMA_VERSION,
+        "fetched_at_unix": 1_700_000_000_i64,
+        "models": {
+            "tier-unknown-field": {
+                "input_nano": 1, "cache_read_nano": 2, "output_nano": 3,
+                "long_context": {"threshold_tokens": 1000, "input_nano": 10,
+                                 "cache_write_nano": null, "future_leg": true}
+            },
+            "tier-missing-threshold": {
+                "input_nano": 1, "cache_read_nano": 2, "output_nano": 3,
+                "long_context": {"input_nano": 10}
+            },
+            "tier-bad-leg-type": {
+                "input_nano": 1, "cache_read_nano": 2, "output_nano": 3,
+                "long_context": {"threshold_tokens": 1000, "input_nano": "x"}
+            },
+            "tier-null": {
+                "input_nano": 4, "cache_read_nano": 5, "output_nano": 6,
+                "long_context": null
+            }
+        }
+    })
+    .to_string();
+    std::fs::write(pricing_cache_path(dir.path()), body).expect("write");
+    let loaded = load_pricing_cache(dir.path()).expect("tier cache loads");
+    assert_eq!(
+        loaded.models.len(),
+        2,
+        "only the valid-tier entries survive"
+    );
+    let tiered = loaded
+        .models
+        .get("tier-unknown-field")
+        .expect("unknown tier field tolerated");
+    assert_eq!(
+        tiered.long_context,
+        Some(UsdLongContextRates {
+            threshold_tokens: 1000,
+            input_nano: Some(10),
+            ..Default::default()
+        })
+    );
+    let plain = loaded.models.get("tier-null").expect("null tier kept");
+    assert_eq!(plain.long_context, None);
+}
+
+#[test]
+fn future_schema_version_is_refused() {
+    // A future version's leg meanings are unknown to this
+    // binary; salvaging them would feed ceiling enforcement
+    // unchecked rates, so the file reads as absent.
     let dir = tempfile::tempdir().expect("tempdir");
     let body = serde_json::json!({
         "schema_version": 999,
@@ -279,9 +334,7 @@ fn future_schema_version_salvages_instead_of_refusing() {
     })
     .to_string();
     std::fs::write(pricing_cache_path(dir.path()), body).expect("write");
-    let loaded = load_pricing_cache(dir.path()).expect("future version salvages");
-    assert_eq!(loaded.schema_version, 999);
-    assert_eq!(loaded.models.get("m"), Some(&card(1, 2, 3)));
+    assert_eq!(load_pricing_cache(dir.path()), None);
 }
 
 #[test]
