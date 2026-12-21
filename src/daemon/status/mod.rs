@@ -9,6 +9,7 @@
 //! JSON output carries a schema-version field. Missing state
 //! is reported as a distinct nonzero diagnostic; corrupt
 //! state is reported as a separate nonzero diagnostic that
+//! preserves the underlying file.
 
 pub mod build;
 pub mod collect;
