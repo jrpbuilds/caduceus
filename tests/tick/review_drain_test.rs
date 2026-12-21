@@ -230,6 +230,7 @@ async fn dry_run_leaves_review_queue_untouched() {
 fn ar_config(enabled: bool) -> AutoReviewConfig {
     AutoReviewConfig {
         show_spend: false,
+        tool_batching: false,
         min_display_confidence: None,
         enabled,
         draft_pull_requests: false,

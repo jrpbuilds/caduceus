@@ -39,6 +39,7 @@
 use std::collections::{HashMap, HashSet};
 use std::hash::{DefaultHasher, Hasher};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::Instant;
 
 use serde_json::Value;
@@ -51,6 +52,10 @@ use super::finder::{
 use super::lanes::{LaneDef, MAX_FINDINGS_PER_LANE};
 use super::prep::PrepBundle;
 use super::synth::truncate_bytes;
+use super::tool_exec::{
+    canonical_arguments, elapsed_ms, execute_reply_batch, invalid_args, string_arg, BatchContext,
+    CallOutcome, FreezeKind, LaunchGate, ToolExecutor,
+};
 use super::tools::{RepoTools, ToolResult};
 use crate::infra::config::{BudgetPreset, ExpertLimits};
 use crate::infra::error::{scrub, CaduceusError};
@@ -157,6 +162,14 @@ pub struct LoopBudgets {
     /// capture-recorded until the S2 landing rides its schema
     /// bump (soak plan sections 6/8-B7).
     pub coverage_nudge_prototype: bool,
+    /// PR-H1 execution-only batching switch: when true, one
+    /// reply's independent calls execute concurrently behind
+    /// the run-owned semaphore and serve in call order
+    /// (byte-identical to serial given same results).
+    /// Default `false`; production sets it only from
+    /// `auto_review.tool_batching` at engine entry, lab tests
+    /// set it directly. Rollback = flip off.
+    pub tool_batching: bool,
     pub deadline: Option<Instant>,
 }
 
@@ -233,6 +246,7 @@ impl LoopBudgets {
             max_tokens,
             diet_retain_keys,
             coverage_nudge_prototype: false,
+            tool_batching: false,
             deadline: None,
         };
         if preset == BudgetPreset::Expert {
@@ -268,55 +282,6 @@ fn assistant_message(response: &ChatResponse) -> ChatMessage {
             ChatMessage::assistant_tool_calls_with_extra(response.tool_calls.clone(), extra)
         }
         _ => ChatMessage::assistant_tool_calls(response.tool_calls.clone()),
-    }
-}
-
-fn invalid_args(call: &ToolCall, detail: &str) -> String {
-    format!(
-        "error: invalid arguments for {} ({}): arguments rejected",
-        call.name, detail
-    )
-}
-
-fn string_arg(args: &Value, key: &str) -> Option<String> {
-    args.get(key).and_then(Value::as_str).map(str::to_string)
-}
-
-async fn execute_tool(
-    tools: &RepoTools,
-    call: &ToolCall,
-    args: &Value,
-) -> Result<ToolResult, String> {
-    match call.name.as_str() {
-        "read_file" => {
-            let path = string_arg(args, "path")
-                .ok_or_else(|| invalid_args(call, "missing string path"))?;
-            tools.read_file(&path).await.map_err(|e| e.to_string())
-        }
-        "list_files" => {
-            // Missing prefix widens to a full listing; a
-            // present-but-non-string prefix is a per-call error,
-            // never a silent widen (security m2).
-            let prefix = match args.get("prefix") {
-                None => None,
-                Some(Value::String(text)) => Some(text.clone()),
-                Some(_) => return Err(invalid_args(call, "prefix must be a string")),
-            };
-            tools
-                .list_files(prefix.as_deref())
-                .map_err(|e| e.to_string())
-        }
-        "search" => {
-            let pattern = string_arg(args, "pattern")
-                .ok_or_else(|| invalid_args(call, "missing string pattern"))?;
-            tools.search(&pattern).await.map_err(|e| e.to_string())
-        }
-        "file_diff" => {
-            let path = string_arg(args, "path")
-                .ok_or_else(|| invalid_args(call, "missing string path"))?;
-            tools.file_diff(&path).await.map_err(|e| e.to_string())
-        }
-        other => Err(invalid_args(call, &format!("unknown tool {other}"))),
     }
 }
 
@@ -1007,11 +972,6 @@ struct LoopTaps {
     system_message_sha256: String,
 }
 
-/// Monotonic elapsed in ms, saturated at `u64::MAX`.
-fn elapsed_ms(start: Instant) -> u64 {
-    u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX)
-}
-
 /// Fold one round's executed tool durations into the H0-ECHO
 /// taps (design Addendum A.3): `tool_rounds += 1` and
 /// `batch_saving_ms += Σ − max` over this round's executed
@@ -1168,45 +1128,81 @@ fn record_evidence(
     false
 }
 
-/// Canonical JSON rendering for pair identity (D7):
-/// object keys sorted recursively, no insignificant
-/// whitespace — the same call re-emitted with reordered
-/// keys or different spacing is the same pair. Unparseable
-/// arguments fall back to the raw string (they already
-/// became per-call errors at execution).
-fn canonical_value(value: &Value) -> String {
-    match value {
-        Value::Null => "null".to_string(),
-        Value::Bool(flag) => flag.to_string(),
-        Value::Number(number) => number.to_string(),
-        Value::String(text) => serde_json::to_string(text).unwrap_or_default(),
-        Value::Array(items) => {
-            let inner: Vec<String> = items.iter().map(canonical_value).collect();
-            format!("[{}]", inner.join(","))
-        }
-        Value::Object(map) => {
-            let mut entries: Vec<(&String, &Value)> = map.iter().collect();
-            entries.sort_by(|a, b| a.0.cmp(b.0));
-            let inner: Vec<String> = entries
-                .iter()
-                .map(|(key, val)| {
-                    format!(
-                        "{}:{}",
-                        serde_json::to_string(key).unwrap_or_default(),
-                        canonical_value(val)
-                    )
-                })
-                .collect();
-            format!("{{{}}}", inner.join(","))
-        }
-    }
+/// Mutable finder-loop state one served call updates. The
+/// serial dispatch and the batched collect both funnel every
+/// served call through [`apply_served`] so served bytes,
+/// evidence, taps, and budget accounting cannot diverge
+/// between the paths.
+struct ServeState<'a> {
+    evidence: &'a mut HashSet<String>,
+    taps: &'a mut LoopTaps,
+    searches_run: &'a mut usize,
+    paths_read: &'a mut Vec<String>,
+    coverage_keys: &'a mut HashMap<String, String>,
+    executed_calls: &'a mut u32,
+    tool_bytes: &'a mut usize,
+    observations: &'a mut Vec<(String, String, String)>,
+    messages: &'a mut Vec<ChatMessage>,
+    secret: Option<&'a str>,
+    max_tool_bytes: usize,
 }
 
-fn canonical_arguments(raw: &str) -> String {
-    match serde_json::from_str::<Value>(raw) {
-        Ok(value) => canonical_value(&value),
-        Err(_) => raw.to_string(),
+/// Apply one served call's post-processing (evidence, taps,
+/// paths, coverage, served message, tool-byte accounting) in
+/// call order. Returns true iff the tool-byte budget is now
+/// exhausted; the caller then stubs the remainder and breaks,
+/// exactly as the serial dispatch always has.
+/// `count_executed` is false only for single-flight
+/// duplicates: they serve every other effect above but did
+/// not execute, so only leaders increment `executed_calls`.
+fn apply_served(
+    state: &mut ServeState<'_>,
+    call: &ToolCall,
+    args_value: Option<&Value>,
+    result: &Result<ToolResult, String>,
+    count_executed: bool,
+) -> bool {
+    let served = match args_value {
+        Some(args) => record_evidence(state.evidence, call, args, result),
+        None => false,
+    };
+    if !served {
+        state.taps.results_empty_or_error += 1;
     }
+    if matches!(result, Ok(out) if out.truncated) {
+        state.taps.results_truncated += 1;
+    }
+    if let Some(args) = args_value {
+        if call.name == "search" {
+            *state.searches_run += 1;
+        }
+        if result.is_ok() && matches!(call.name.as_str(), "read_file" | "file_diff") {
+            if let Some(path) = string_arg(args, "path") {
+                if !state.paths_read.contains(&path) {
+                    state.paths_read.push(path);
+                }
+            }
+        }
+    }
+    state
+        .coverage_keys
+        .insert(call.id.clone(), coverage_key(call, args_value));
+    // Duplicates count every served effect above EXCEPT this
+    // one: they did not execute (single-flight leaders only).
+    if count_executed {
+        *state.executed_calls += 1;
+    }
+    let text = tool_result_message(result, state.secret);
+    *state.tool_bytes = state.tool_bytes.saturating_add(text.len());
+    state.observations.push((
+        call.name.clone(),
+        canonical_arguments(&call.arguments),
+        text.clone(),
+    ));
+    state
+        .messages
+        .push(ChatMessage::tool_result(call.id.clone(), text));
+    *state.tool_bytes >= state.max_tool_bytes
 }
 
 /// L2 coverage-nudge prototype fire condition (B3 lab
@@ -1359,11 +1355,18 @@ fn stamp_send_telemetry(
     Some(stamped)
 }
 
-/// Run the finder with tools. See module docs for the
-/// exhaustion contract.
+/// Run the finder with tools over an explicit
+/// [`ToolExecutor`], with
+/// an optional shared [`BatchContext`]. The serial dispatch
+/// (batch context absent, or `budgets.tool_batching` false)
+/// is byte-identical to the pre-batching loop; the batched
+/// dispatch serves through the same post-processing in call
+/// order. `tools` stays for evidence resolution and tool
+/// schemas, which are not executor work. Public so
+/// integration tests can inject a fake executor.
 #[allow(clippy::result_large_err)]
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn run_finder_loop<C: ChatClient>(
+pub async fn run_finder_loop_with<C: ChatClient, E: ToolExecutor + 'static>(
     client: &C,
     model: &str,
     prep: &PrepBundle,
@@ -1373,6 +1376,8 @@ pub(crate) async fn run_finder_loop<C: ChatClient>(
     lane: &LaneDef,
     lane_index: usize,
     pool: Option<&FinderPool>,
+    executor: &E,
+    batch: Option<&BatchContext<E>>,
 ) -> Result<FinderOutcome, super::LaneFailure> {
     let mut messages = build_messages(
         prep,
@@ -1840,88 +1845,245 @@ pub(crate) async fn run_finder_loop<C: ChatClient>(
         // H0-ECHO: this round's executed tool durations (ms),
         // folded at every round exit (Addendum A.3).
         let mut round_durations: Vec<u64> = Vec::new();
-        for (idx, call) in response.tool_calls.iter().enumerate() {
-            if cancelled(inputs) {
-                return Err(super::LaneFailure::new(
-                    CaduceusError::Cancelled,
-                    usage_responses,
-                    executed_calls,
-                    salvage_captures,
-                    salvage_drops,
-                    salvage_suspects,
-                ));
-            }
-            if executed_calls as usize >= budgets.max_calls {
-                exhausted_reason = Some("tool-call budget exhausted".to_string());
-                break_reason = LoopBreakReason::Calls;
-                taps.stubbed_calls += answer_remaining(&mut messages, &response.tool_calls, idx);
-                fold_tool_round(&mut taps, &mut round_durations);
-                break 'rounds;
-            }
-            if past_deadline(&budgets) {
-                exhausted_reason = Some("wall-clock deadline reached".to_string());
-                break_reason = LoopBreakReason::Deadline;
-                taps.stubbed_calls += answer_remaining(&mut messages, &response.tool_calls, idx);
-                fold_tool_round(&mut taps, &mut round_durations);
-                break 'rounds;
-            }
-            // B3: malformed arguments are a per-call tool error.
-            let args_value: Option<Value> = serde_json::from_str::<Value>(&call.arguments)
-                .ok()
-                .filter(Value::is_object);
-            let result = match &args_value {
-                // H0-ECHO tool-exec seam: time the `execute_tool`
-                // await only. Malformed-args errors and stubbed
-                // calls never enter the timing aggregates.
-                Some(args) => {
-                    let tool_start = Instant::now();
-                    let result = execute_tool(tools, call, args).await;
-                    let tool_ms = elapsed_ms(tool_start);
-                    taps.tool_exec_ms = taps.tool_exec_ms.saturating_add(tool_ms);
-                    round_durations.push(tool_ms);
-                    result
+        // PR-H1 batched dispatch: launches run ahead under the
+        // run-owned semaphore (reply order, single-flight
+        // dedupe); serving below is strictly in call order
+        // through the same apply_served post-processing as
+        // serial, so served bytes are identical given same
+        // results. Gate order mirrors serial per call:
+        // cancel, then call budget, then deadline.
+        if let Some(batch_ctx) = batch.filter(|_| budgets.tool_batching) {
+            let parsed_args: Vec<Option<Value>> = response
+                .tool_calls
+                .iter()
+                .map(|call| {
+                    serde_json::from_str::<Value>(&call.arguments)
+                        .ok()
+                        .filter(Value::is_object)
+                })
+                .collect();
+            let executed_at_reply = executed_calls as usize;
+            // Counts every gate Proceed this reply: launched
+            // leaders and inline resolutions alike (duplicates
+            // share their leader's counted launch).
+            let mut counted_calls: usize = 0;
+            let mut freeze_reason: Option<FreezeKind> = None;
+            let mut gate = |_idx: usize| -> LaunchGate {
+                if cancelled(inputs) {
+                    return LaunchGate::Abort;
                 }
-                None => Err(invalid_args(call, "arguments are not a JSON object")),
-            };
-            let served = match &args_value {
-                Some(args) => record_evidence(&mut evidence, call, args, &result),
-                None => false,
-            };
-            if !served {
-                taps.results_empty_or_error += 1;
-            }
-            if matches!(&result, Ok(out) if out.truncated) {
-                taps.results_truncated += 1;
-            }
-            if let Some(args) = &args_value {
-                if call.name == "search" {
-                    searches_run += 1;
+                if executed_at_reply + counted_calls >= budgets.max_calls {
+                    freeze_reason = Some(FreezeKind::Calls);
+                    return LaunchGate::Freeze(FreezeKind::Calls);
                 }
-                if result.is_ok() && matches!(call.name.as_str(), "read_file" | "file_diff") {
-                    if let Some(path) = string_arg(args, "path") {
-                        if !paths_read.contains(&path) {
-                            paths_read.push(path);
+                if past_deadline(&budgets) {
+                    freeze_reason = Some(FreezeKind::Deadline);
+                    return LaunchGate::Freeze(FreezeKind::Deadline);
+                }
+                counted_calls += 1;
+                LaunchGate::Proceed
+            };
+            // Non-counting launch-moment recheck (cancel +
+            // deadline only): the permit wait inside the
+            // scheduler may cross the deadline after `gate`
+            // already proceeded.
+            let mut launch_ok = || -> LaunchGate {
+                if cancelled(inputs) {
+                    return LaunchGate::Abort;
+                }
+                if past_deadline(&budgets) {
+                    return LaunchGate::Freeze(FreezeKind::Deadline);
+                }
+                LaunchGate::Proceed
+            };
+            let slots = match execute_reply_batch(
+                Arc::clone(&batch_ctx.executor),
+                &response.tool_calls,
+                &parsed_args,
+                Arc::clone(&batch_ctx.sema),
+                &mut gate,
+                &mut launch_ok,
+            )
+            .await
+            {
+                Ok(slots) => slots,
+                Err(_) => {
+                    return Err(super::LaneFailure::new(
+                        CaduceusError::Cancelled,
+                        usage_responses,
+                        executed_calls,
+                        salvage_captures,
+                        salvage_drops,
+                        salvage_suspects,
+                    ));
+                }
+            };
+            drop(gate);
+            for idx in 0..response.tool_calls.len() {
+                if cancelled(inputs) {
+                    return Err(super::LaneFailure::new(
+                        CaduceusError::Cancelled,
+                        usage_responses,
+                        executed_calls,
+                        salvage_captures,
+                        salvage_drops,
+                        salvage_suspects,
+                    ));
+                }
+                let call = &response.tool_calls[idx];
+                // Resolve this slot to a served result (cloned:
+                // duplicates share the leader's result, errors
+                // included) plus its execution span, if any, and
+                // whether it counts as executed (leaders,
+                // inline resolutions, and deadline-unfinished
+                // launches count; duplicates do not).
+                let (result, exec_ms, count_executed): (
+                    Result<ToolResult, String>,
+                    Option<u64>,
+                    bool,
+                ) = match &slots[idx] {
+                    CallOutcome::Launched(result, ms) => (result.clone(), Some(*ms), true),
+                    CallOutcome::DuplicateOf(leader) => match &slots[*leader] {
+                        CallOutcome::Launched(result, _) => (result.clone(), None, false),
+                        CallOutcome::DeadlineUnfinished => (
+                            Err("batched call not completed before batch deadline".to_string()),
+                            None,
+                            false,
+                        ),
+                        _ => (
+                            Err("batched call failed internally".to_string()),
+                            None,
+                            false,
+                        ),
+                    },
+                    CallOutcome::InlineError(error) => (Err(error.clone()), None, true),
+                    CallOutcome::DeadlineUnfinished => (
+                        Err("batched call not completed before batch deadline".to_string()),
+                        None,
+                        true,
+                    ),
+                    CallOutcome::NotLaunched => {
+                        match freeze_reason {
+                            Some(FreezeKind::Calls) => {
+                                exhausted_reason = Some("tool-call budget exhausted".to_string());
+                                break_reason = LoopBreakReason::Calls;
+                            }
+                            _ => {
+                                exhausted_reason = Some("wall-clock deadline reached".to_string());
+                                break_reason = LoopBreakReason::Deadline;
+                            }
                         }
+                        taps.stubbed_calls +=
+                            answer_remaining(&mut messages, &response.tool_calls, idx);
+                        fold_tool_round(&mut taps, &mut round_durations);
+                        break 'rounds;
                     }
+                };
+                if let Some(ms) = exec_ms {
+                    taps.tool_exec_ms = taps.tool_exec_ms.saturating_add(ms);
+                    round_durations.push(ms);
+                }
+                let tool_bytes_hit = {
+                    let mut state = ServeState {
+                        evidence: &mut evidence,
+                        taps: &mut taps,
+                        searches_run: &mut searches_run,
+                        paths_read: &mut paths_read,
+                        coverage_keys: &mut coverage_keys,
+                        executed_calls: &mut executed_calls,
+                        tool_bytes: &mut tool_bytes,
+                        observations: &mut observations,
+                        messages: &mut messages,
+                        secret: inputs.secret.as_deref(),
+                        max_tool_bytes: budgets.max_tool_bytes,
+                    };
+                    apply_served(
+                        &mut state,
+                        call,
+                        parsed_args[idx].as_ref(),
+                        &result,
+                        count_executed,
+                    )
+                };
+                if tool_bytes_hit {
+                    exhausted_reason = Some("tool-byte budget exhausted".to_string());
+                    break_reason = LoopBreakReason::ToolBytes;
+                    taps.stubbed_calls +=
+                        answer_remaining(&mut messages, &response.tool_calls, idx + 1);
+                    fold_tool_round(&mut taps, &mut round_durations);
+                    break 'rounds;
                 }
             }
-            coverage_keys.insert(call.id.clone(), coverage_key(call, args_value.as_ref()));
-            executed_calls += 1;
-            let text = tool_result_message(&result, inputs.secret.as_deref());
-            tool_bytes = tool_bytes.saturating_add(text.len());
-            observations.push((
-                call.name.clone(),
-                canonical_arguments(&call.arguments),
-                text.clone(),
-            ));
-            messages.push(ChatMessage::tool_result(call.id.clone(), text));
-            if tool_bytes >= budgets.max_tool_bytes {
-                exhausted_reason = Some("tool-byte budget exhausted".to_string());
-                break_reason = LoopBreakReason::ToolBytes;
-                taps.stubbed_calls +=
-                    answer_remaining(&mut messages, &response.tool_calls, idx + 1);
-                fold_tool_round(&mut taps, &mut round_durations);
-                break 'rounds;
+        } else {
+            for (idx, call) in response.tool_calls.iter().enumerate() {
+                if cancelled(inputs) {
+                    return Err(super::LaneFailure::new(
+                        CaduceusError::Cancelled,
+                        usage_responses,
+                        executed_calls,
+                        salvage_captures,
+                        salvage_drops,
+                        salvage_suspects,
+                    ));
+                }
+                if executed_calls as usize >= budgets.max_calls {
+                    exhausted_reason = Some("tool-call budget exhausted".to_string());
+                    break_reason = LoopBreakReason::Calls;
+                    taps.stubbed_calls +=
+                        answer_remaining(&mut messages, &response.tool_calls, idx);
+                    fold_tool_round(&mut taps, &mut round_durations);
+                    break 'rounds;
+                }
+                if past_deadline(&budgets) {
+                    exhausted_reason = Some("wall-clock deadline reached".to_string());
+                    break_reason = LoopBreakReason::Deadline;
+                    taps.stubbed_calls +=
+                        answer_remaining(&mut messages, &response.tool_calls, idx);
+                    fold_tool_round(&mut taps, &mut round_durations);
+                    break 'rounds;
+                }
+                // B3: malformed arguments are a per-call tool error.
+                let args_value: Option<Value> = serde_json::from_str::<Value>(&call.arguments)
+                    .ok()
+                    .filter(Value::is_object);
+                let result = match &args_value {
+                    // H0-ECHO tool-exec seam: time the executor
+                    // await only. Malformed-args errors and stubbed
+                    // calls never enter the timing aggregates.
+                    Some(args) => {
+                        let tool_start = Instant::now();
+                        let result = executor.execute(call, args).await;
+                        let tool_ms = elapsed_ms(tool_start);
+                        taps.tool_exec_ms = taps.tool_exec_ms.saturating_add(tool_ms);
+                        round_durations.push(tool_ms);
+                        result
+                    }
+                    None => Err(invalid_args(call, "arguments are not a JSON object")),
+                };
+                let tool_bytes_hit = {
+                    let mut state = ServeState {
+                        evidence: &mut evidence,
+                        taps: &mut taps,
+                        searches_run: &mut searches_run,
+                        paths_read: &mut paths_read,
+                        coverage_keys: &mut coverage_keys,
+                        executed_calls: &mut executed_calls,
+                        tool_bytes: &mut tool_bytes,
+                        observations: &mut observations,
+                        messages: &mut messages,
+                        secret: inputs.secret.as_deref(),
+                        max_tool_bytes: budgets.max_tool_bytes,
+                    };
+                    apply_served(&mut state, call, args_value.as_ref(), &result, true)
+                };
+                if tool_bytes_hit {
+                    exhausted_reason = Some("tool-byte budget exhausted".to_string());
+                    break_reason = LoopBreakReason::ToolBytes;
+                    taps.stubbed_calls +=
+                        answer_remaining(&mut messages, &response.tool_calls, idx + 1);
+                    fold_tool_round(&mut taps, &mut round_durations);
+                    break 'rounds;
+                }
             }
         }
         // H0-ECHO: normal round exit folds this round's executed

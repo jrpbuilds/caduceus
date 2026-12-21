@@ -118,6 +118,19 @@ pub struct WorkerBudgetsWire {
     pub usd_ceiling_micro: Option<u64>,
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub usd_rates: std::collections::BTreeMap<String, crate::infra::config::UsdRates>,
+    /// PR-H1 execution-only batching switch, host-resolved
+    /// like the USD posture: the worker engine must run the
+    /// same dispatch the host flag selects. The
+    /// `skip_serializing_if` keeps flag-off envelopes
+    /// byte-identical to the pre-H1 wire, so an older worker
+    /// image still accepts them; a flag-on envelope requires
+    /// the matching worker.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub tool_batching: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 impl WorkerBudgetsWire {
@@ -150,6 +163,7 @@ impl WorkerBudgetsWire {
             // Lab-only prototype switch (B3): the worker
             // envelope carries no such field, so it stays off.
             coverage_nudge_prototype: false,
+            tool_batching: self.tool_batching,
             deadline,
         })
     }
