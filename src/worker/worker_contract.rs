@@ -1,97 +1,25 @@
 //! Worker invocation and result schema.
 //!
-//! # Normative worker filesystem contract
+//! Only three container paths are writable: `/workspace` (read-write
+//! host worktree mount), `/output` (read-write host run-output mount),
+//! and `/tmp` (bounded tmpfs). Every other path is read-only or
+//! inaccessible; nothing may depend on writing elsewhere.
 //!
-//! The worker runs against a container filesystem with exactly
-//! three writable locations:
+//! [`sanitized_env`] exports exactly the daemon-owned `CADUCEUS_*`
+//! variables pinned by `crate::infra::fixtures::CANONICAL_WORKER_ENV_VARS`
+//! (union), `CANONICAL_WORKER_ENV_VARS_ISSUE_PATH`, and
+//! `CANONICAL_WORKER_ENV_VARS_PR_PATH`, mirrored by the bridge's
+//! `REQUIRED_ENV_VARS`. Issue runs emit the historical issue set
+//! byte-for-byte; PR runs emit `CADUCEUS_WORK_TARGET=pr` plus the four
+//! `CADUCEUS_PR_*` variables and never `CADUCEUS_ISSUE_*` /
+//! `CADUCEUS_BRANCH_NAME`.
 //!
-//! * `/workspace` — read-write; bind-mounts the host worktree
-//!   (`CADUCEUS_WORKTREE_PATH`).
-//! * `/output` — read-write; bind-mounts the host run output
-//!   directory at `<state_dir>/oci-runs/<run_id>/output`.
-//! * `/tmp` — a bounded writable tmpfs; no size guarantee beyond
-//!   the container runtime's configured limit.
-//!
-//! Every other path is read-only or inaccessible; the worker must
-//! not depend on writing anywhere else.
-//!
-//! # Canonical `CADUCEUS_*` environment
-//!
-//! [`sanitized_env`] exports exactly these daemon-owned variables on
-//! every invocation (see also
-//! `crate::infra::fixtures::CANONICAL_WORKER_ENV_VARS`, mirrored by
-//! the bridge's `REQUIRED_ENV_VARS`). The set depends on the run's
-//! [`WorkTarget`]: issue runs keep the historical
-//! issue-shaped contract byte-for-byte; PR review runs carry a
-//! `pr` mode marker plus the four `CADUCEUS_PR_*` variables and
-//! **never** an `CADUCEUS_ISSUE_*` or `CADUCEUS_BRANCH_NAME`.
-//!
-//! Shared by both paths:
-//!
-//! | Variable | Value |
-//! | `CADUCEUS_CONTEXT_JSON` | serialised run context |
-//! | `CADUCEUS_RUN_ID` | run identifier |
-//! | `CADUCEUS_WORKTREE_PATH` | host path of the mounted worktree |
-//! | `CADUCEUS_RESULT_PATH` | host result-file path (`<worktree>/worker-result.json`) |
-//!
-//! Issue path (byte-for-byte early-release contract, unchanged):
-//!
-//! | Variable | Value |
-//! | `CADUCEUS_BRANCH_NAME` | target branch name |
-//! | `CADUCEUS_ISSUE_BODY` | issue body |
-//! | `CADUCEUS_ISSUE_LABELS_JSON` | JSON array of issue labels |
-//! | `CADUCEUS_ISSUE_NUMBER` | issue number |
-//! | `CADUCEUS_ISSUE_REPO` | `owner/repo` |
-//! | `CADUCEUS_ISSUE_TITLE` | issue title |
-//!
-//! PR review path (no synthetic issue key, no branch):
-//!
-//! | Variable | Value |
-//! | `CADUCEUS_WORK_TARGET` | `pr` |
-//! | `CADUCEUS_PR_NUMBER` | pull request number |
-//! | `CADUCEUS_PR_REPO` | `owner/repo` |
-//! | `CADUCEUS_PR_BASE_SHA` | base SHA |
-//! | `CADUCEUS_PR_HEAD_SHA` | head SHA |
-//!
-//! The bridge writes its result to `CADUCEUS_RESULT_PATH` (issue-path
-//! legacy fallback: `<worktree>/worker-result.json`; the PR path has
-//! no fallback — the variable is hard-required). The daemon then
-//! [`parse_result_file`]s that file — opening it with
-//! `O_NOFOLLOW`, verifying the descriptor is a regular file, and
-//! reading with a 1 MiB cap before allocating the full document. The
-//! PR review path reads the same file name through
-//! [`parse_review_result_file`], which enforces the review contract
-//! and classifies every rejection as a
-//! worker-attributable execution failure.
-//!
-//! Every string field is validated:
-//!
-//! * Trimmed, non-empty, NUL-free.
-//! * `summary` ≤ 64 KiB.
-//! * `commit_message` and `pull_request_title` ≤ 256 characters.
-//! * `pull_request_title` is one line with no control characters.
-//! * `commit_message` may contain newlines but no other control
-//!   characters.
-//!
-//! Artifact keys are non-empty, control-free, at most 128 characters,
-//! and the map is limited to 100 entries. The map is a
-//! `BTreeMap<String, serde_json::Value>` so iteration is stable.
-//!
-//! Investigation tickets use the same schema: `commit_message` and
-//! `pull_request_title` must still be present (schema stability),
-//! but the finalization path ignores them. Code tickets require
-//! meaningful repository changes later in finalize.
-//!
-//! The deny-by-default worker environment lives here too.
-//! [`sanitized_env`] is the single allowlist-and-denylist
-//! authority and [`spawn`] is the canonical spawn that calls
-//! [`std::process::Command::env_clear`] before injecting the
-//! sanitized env. The supervisor (`worker_supervisor`) sits on top
-//! of this surface.
-//!
-//! All file- and schema-level failures are wrapped as a contextual
-//! `CaduceusError::Worker` so the structured logger and the
-//! queue retry logic can branch on the operation label.
+//! The bridge writes its result to `CADUCEUS_RESULT_PATH` (hard-required
+//! on the PR path; issue runs fall back to `<worktree>/worker-result.json`).
+//! The daemon reads it via [`parse_result_file`] /
+//! [`parse_review_result_file`] (`O_NOFOLLOW`, regular-file check, size
+//! cap before allocation). Rejections wrap as `CaduceusError::Worker` so
+//! logging and retry can branch on the operation label.
 
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
@@ -109,62 +37,42 @@ use crate::github::issue::IssueKey;
 use crate::infra::error::{CaduceusError, CaduceusResult};
 use crate::review::ReviewTarget;
 
-/// Container-side workspace mount target: read-write scratch and
-/// working directory bound to the host worktree. Normative for every
-/// containerized engine; see the module-level filesystem contract.
 pub const CONTAINER_WORKSPACE_PATH: &str = "/workspace";
 
-/// Container-side result-delivery mount target: read-write directory
-/// bound to the host run output directory. Normative for every
-/// containerized engine; see the module-level filesystem contract.
 pub const CONTAINER_OUTPUT_PATH: &str = "/output";
 
-/// File name of the worker result document, relative to
-/// `CADUCEUS_RESULT_PATH`'s parent on the host and to
-/// `CONTAINER_OUTPUT_PATH` inside the container.
+/// Result file name: under `CADUCEUS_RESULT_PATH`'s parent on the host,
+/// under `CONTAINER_OUTPUT_PATH` in the container.
 pub const WORKER_RESULT_FILE: &str = "worker-result.json";
 
-/// Hard cap on the worker-result file size.
-pub const MAX_RESULT_FILE_BYTES: u64 = 1 << 20; // 1 MiB
+pub const MAX_RESULT_FILE_BYTES: u64 = 1 << 20;
 
-/// Hard cap on the review worker-result file size. Sized above the
-/// ~2.9 MiB sum of the decoded per-field caps (100 findings ×
-/// (title 256 + body 16 KiB + path 4096 + remediation 8 KiB) + 64
-/// KiB summary) so every caps-valid ordinary document fits the read;
-/// pathological escape-heavy serialization beyond this is rejected
-/// at the read as an execution failure.
-pub const MAX_REVIEW_RESULT_FILE_BYTES: u64 = 4 << 20; // 4 MiB
+/// Sized above the ~2.9 MiB sum of the decoded per-field caps (100
+/// findings × (title 256 + body 16 KiB + path 4096 + remediation
+/// 8 KiB) + 64 KiB summary) so every caps-valid document fits the
+/// read; escape-heavy serialisations beyond it fail at the read.
+pub const MAX_REVIEW_RESULT_FILE_BYTES: u64 = 4 << 20;
 
-/// Maximum size of the `summary` field.
 pub const MAX_SUMMARY_BYTES: usize = 64 * 1024;
 
-/// Maximum character count of `pull_request_title`.
 pub const MAX_PULL_REQUEST_TITLE_CHARS: usize = 256;
 
-/// Maximum length of an artifact key.
 pub const MAX_ARTIFACT_KEY_LEN: usize = 128;
 
-/// Maximum number of artifact entries.
 pub const MAX_ARTIFACTS: usize = 100;
 
-/// Default allowlist entries preserved from the parent environment.
-/// Each entry is
-/// an exact portable variable name; the daemon never expands
-/// partial matches here — the matching allowlist below carries
-/// the documented prefix patterns.
+/// Parent-environment names preserved verbatim (exact match only;
+/// prefix patterns live in [`DEFAULT_ALLOWLIST_PREFIXES`]).
 pub const DEFAULT_ALLOWLIST_EXACT: &[&str] = &[
     "PATH", "HOME", "USER", "SHELL", "LANG", "LC_ALL", "TERM", "TMPDIR",
 ];
 
-/// Default allowlist prefix patterns preserved from the parent
-/// environment. The single terminal `*` matches anything in the
-/// suffix, so `OPENAI_API_KEY`, `OPENAI_ORG`, and
-/// `OPENAI_PROJECT_ID` all reach the worker.
+/// Parent-environment prefix patterns; a single terminal `*`
+/// matches any suffix.
 pub const DEFAULT_ALLOWLIST_PREFIXES: &[&str] =
     &["OPENAI_*", "ANTHROPIC_*", "OPENROUTER_*", "OPENCODE_*"];
 
-/// Hard-deny list: exact variable names that never reach the
-/// worker even when an operator adds them to the allowlist.
+/// Exact names denied even when an operator allowlists them.
 const DENIED_EXACT_VARS: &[&str] = &[
     "GITHUB_TOKEN",
     "GH_TOKEN",
@@ -174,15 +82,11 @@ const DENIED_EXACT_VARS: &[&str] = &[
     "CADUCEUS_GITHUB_APP_PRIVATE_KEY",
 ];
 
-/// Daemon-internal secrets are any `CADUCEUS_*` variable that
-/// carries a credential or signing marker. The contract requires
-/// the daemon's resolved GitHub token and any signing material to
-/// never reach the worker; the pattern below mirrors that rule.
+/// A `CADUCEUS_*` name containing either marker is daemon-internal:
+/// the daemon's resolved GitHub token and signing material must
+/// never reach the worker.
 const INTERNAL_SECRET_MARKERS: &[&str] = &["SECRET", "TOKEN"];
 
-/// Result the bridge writes to `<worktree>/worker-result.json`.
-///
-/// Field semantics and size limits are pinned.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct WorkerResult {
@@ -192,16 +96,15 @@ pub struct WorkerResult {
     pub pull_request_title: String,
     #[serde(default)]
     pub artifacts: BTreeMap<String, serde_json::Value>,
-    /// Legacy v1.0.0 field, ignored in v2.0.0; RETAINED so a
-    /// pre-upgrade `worker-result.json` written by a crashed v1.0.0-era run
-    /// still parses under `deny_unknown_fields` (the resume path reads
-    /// `result_path` from the finalization checkpoint). See the
-    /// removal checklist in `src/state/queue/legacy_investigation.rs`.
+    /// Retained so pre-upgrade result files still parse under
+    /// `deny_unknown_fields` (see `src/state/queue/legacy_investigation.rs`).
+    /// On investigation tickets the finalizer ignores
+    /// `commit_message`/`pull_request_title` even though the schema
+    /// still requires them.
     #[serde(default)]
     pub investigation: bool,
 }
 
-/// Status the bridge can return.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum WorkerStatus {
@@ -209,79 +112,42 @@ pub enum WorkerStatus {
     Failure,
 }
 
-/// Inputs for [`sanitized_env`]. The struct carries every value
-/// the worker must see as a `CADUCEUS_*` variable plus the
-/// operator-configured `worker_env_allowlist`. The parent
-/// environment is supplied as a separate argument to keep the
-/// function pure and easy to test.
-///
-/// The run's [`WorkTarget`] selects the emitted set: issue runs
-/// render the historical issue payload, PR review runs render the
-/// `pr` mode marker plus the four `CADUCEUS_PR_*` values.
+/// Inputs for [`sanitized_env`]: every `CADUCEUS_*` value the worker
+/// must see, plus the operator `worker_env_allowlist`. The parent
+/// environment stays a separate argument so the function is pure;
+/// `target` selects the emitted set (see the module header).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SanitizedEnvInputs {
-    /// The work item this run addresses. Issue runs emit
-    /// `CADUCEUS_ISSUE_*` + `CADUCEUS_BRANCH_NAME` byte-for-byte;
+    /// Issue runs emit `CADUCEUS_ISSUE_*` + `CADUCEUS_BRANCH_NAME`;
     /// PR runs emit `CADUCEUS_WORK_TARGET=pr` + `CADUCEUS_PR_*` and
     /// never an issue-shaped variable.
     pub target: WorkTarget,
-    /// Worktree path. Must be an absolute UTF-8 path; the
-    /// `sanitized_env` validator rejects relative or non-UTF-8
-    /// values to keep the bridge's `os.path` calls deterministic.
+    /// Must be absolute UTF-8: `sanitized_env` rejects relative or
+    /// non-UTF-8 values so the bridge's `os.path` calls stay
+    /// deterministic.
     pub worktree_path: PathBuf,
-    /// Run identifier. Used for `CADUCEUS_RUN_ID` and to
-    /// disambiguate concurrent runs in the bridge's logs.
     pub run_id: String,
-    /// Operator-configured `worker_env_allowlist`. Each entry is
-    /// either an exact variable name or a single terminal-`*`
-    /// prefix pattern (the syntax validated in `Config`).
-    /// Credentials in this list are still hard-denied.
+    /// Exact name or single terminal-`*` prefix pattern (syntax
+    /// validated in `Config`); credentials are still hard-denied.
     pub allowlist: Vec<String>,
-    /// The stable context JSON document. Emitted verbatim to
-    /// `CADUCEUS_CONTEXT_JSON`.
     pub context_json: String,
 }
 
-/// Build the deny-by-default environment the worker bridge
-/// inherits. The function is pure: it reads *parent* (the
-/// daemon's inherited environment, captured for testability)
-/// and *inputs*, and returns the exact `BTreeMap` the
-/// production spawner hands to `Command::envs` after a
-/// prior `env_clear()`.
+/// Build the deny-by-default worker environment. Pure in (*parent*,
+/// *inputs*): returns the exact map `spawn` hands to `Command::envs`
+/// after `env_clear()`.
 ///
-/// The deny list is the union of:
-/// * the four exact credential names (`GITHUB_TOKEN`,
-///   `GH_TOKEN`, `CADUCEUS_GITHUB_TOKEN`, `AUTO_ISSUE_GITHUB_TOKEN`);
-/// * any variable whose name contains both `GITHUB` and `TOKEN`
-///   as substrings (catches `MY_GITHUB_TOKEN`, `GITHUB_API_TOKEN`,
-///   `GITHUB_FINEGRAINED_TOKEN`, …);
-/// * any `CADUCEUS_*` variable whose name contains a daemon
-///   internal-secret marker (`SECRET`, `TOKEN`) — this is the
-///   "daemon-internal secret" clause of the contract, mirroring
-///   the resolved GitHub token and any future signing key.
-///
-/// The allowlist is, in order:
-/// 1. The eight documented exact names
-///    ([`DEFAULT_ALLOWLIST_EXACT`]);
-/// 2. The four documented provider prefix patterns
-///    ([`DEFAULT_ALLOWLIST_PREFIXES`]);
-/// 3. The operator's `worker_env_allowlist` entries (each
-///    either an exact name or a single terminal-`*` prefix
-///    pattern; credentials are still denied).
-///
-/// All `CADUCEUS_*` variables set in *inputs* are layered on
-/// top, so a worker-visible variable never inherits from the
-/// parent. `CADUCEUS_ISSUE_LABELS_JSON` is the JSON
-/// serialisation of `inputs.labels`.
+/// Deny always wins over allow (see `denied_name`): the exact names in
+/// `DENIED_EXACT_VARS` and its pattern rules, then the default
+/// exact/prefix allowlists and the operator's entries. The
+/// daemon-owned `CADUCEUS_*` set is layered last and never inherited
+/// from *parent*.
 pub fn sanitized_env(
     parent: &BTreeMap<OsString, OsString>,
     inputs: &SanitizedEnvInputs,
 ) -> CaduceusResult<BTreeMap<OsString, OsString>> {
     let mut out: BTreeMap<OsString, OsString> = BTreeMap::new();
 
-    // Step 1: validate the inputs that the worker's env can
-    // surface. A bad path or empty run id is a configuration
-    // error, not a runtime error.
     let worktree_str = require_absolute_utf8_path(&inputs.worktree_path, "worktree_path")?;
     let result_path_str = format!("{worktree_str}/worker-result.json");
     if inputs.run_id.trim().is_empty() {
@@ -298,10 +164,7 @@ pub fn sanitized_env(
         ));
     }
 
-    // Step 2: copy every parent entry that survives the
-    // allowlist + denylist filters. Order of checks: deny
-    // first (so a credential on the allowlist is still
-    // dropped), then allow.
+    // Deny first: a credentialed name is dropped even when allowlisted.
     for (k, v) in parent.iter() {
         if denied_name(k) {
             continue;
@@ -311,15 +174,8 @@ pub fn sanitized_env(
         }
     }
 
-    // Step 3: layer the canonical `CADUCEUS_*` variables on
-    // top. These override any parent entry with the same name
-    // (a `CADUCEUS_*` value the operator may have set in the
-    // shell is never trusted — the daemon owns them). The
-    // emitted set depends on the run's [`WorkTarget`]:
-    // issue runs keep the historical 10-name issue contract
-    // byte-for-byte; PR review runs emit the `pr` mode marker plus
-    // the four `CADUCEUS_PR_*` values and never an issue-shaped
-    // variable.
+    // Daemon-owned `CADUCEUS_*` layered last: parent values under
+    // these names are never trusted.
     let shared: &[(&str, &str)] = &[
         ("CADUCEUS_WORKTREE_PATH", &worktree_str),
         ("CADUCEUS_RESULT_PATH", &result_path_str),
@@ -392,14 +248,9 @@ pub fn sanitized_env(
     Ok(out)
 }
 
-/// Validate the PR-path env inputs. Mirrors the issue-arm checks:
-/// every `CADUCEUS_PR_*` string must be non-empty and NUL-free and
-/// the pull request number must be positive. `base_ref`/`merge_base`
-/// are context and do not enter the environment.
-///
-/// `pub(crate)` so the OCI env assembly in
-/// `executor::sandbox_spec::resolve_with_env` reuses this single
-/// authority instead of duplicating the checks.
+/// Every env-bound PR string must be non-empty and NUL-free and the
+/// PR number positive; `base_ref`/`merge_base` never enter the env.
+/// `pub(crate)` so the OCI env assembly reuses this single authority.
 pub(crate) fn validate_pr_env(pr: &ReviewTarget) -> CaduceusResult<()> {
     for (field, value) in [
         ("pr.repository.owner", pr.repository.owner.as_str()),
@@ -422,16 +273,11 @@ pub(crate) fn validate_pr_env(pr: &ReviewTarget) -> CaduceusResult<()> {
     Ok(())
 }
 
-/// Spawn *command* with the sanitized environment. The function
-/// is the single producer of the production spawn path: it
-/// always calls `Command::env_clear()` before `envs()`, so a
-/// credential injected via the inherited env cannot reach the
-/// child even if the operator's allowlist is overly broad.
-///
-/// The caller is responsible for the rest of the supervision
-/// contract (process group, timeout, parent-death cleanup) —
-/// this function returns the `Command` ready for the supervisor
-/// to exec.
+/// The single production spawn path: always `env_clear()` before
+/// `envs()`, so an inherited credential cannot reach the child
+/// even under an overly broad allowlist. Supervision (process
+/// group, timeout, parent-death cleanup) stays the caller's; the
+/// returned `Command` is ready to exec.
 pub fn spawn(
     command: &[String],
     cwd: &Path,
@@ -455,48 +301,30 @@ pub fn spawn(
     Ok(cmd)
 }
 
-// Deny / allow helpers
-
-/// Return true when *name* (an `OsStr`) is a credential or
-/// daemon-internal secret the worker must never see.
-///
-/// `pub(crate)` so the OCI path (`sandbox.pass_env` config validation
-/// in `infra::config::setup` and defensive re-checking in
-/// `executor::sandbox_spec::resolve_with_env`) reuses this single
-/// deny authority — the table is shared, NOT copied (spec R4,
-/// design D1). Semantics unchanged.
+/// Credential or daemon-internal name the worker must never see;
+/// deny always wins over the allowlist. `pub(crate)` so the OCI
+/// env paths reuse this single deny authority instead of copying it.
 pub(crate) fn denied_name(name: &OsStr) -> bool {
     let bytes = name.as_bytes();
-    // Exact-name denials.
     for denied in DENIED_EXACT_VARS {
         if bytes == denied.as_bytes() {
             return true;
         }
     }
-    // Pattern: variable name contains BOTH "GITHUB" and
-    // "TOKEN" as case-sensitive substrings. Catches
-    // MY_GITHUB_TOKEN, GITHUB_API_TOKEN, …
+    // Both substrings required, case-sensitive.
     let contains_github = contains_subslice(bytes, b"GITHUB");
     let contains_token = contains_subslice(bytes, b"TOKEN");
     if contains_github && contains_token {
         return true;
     }
-    // Phase 1: the daemon's LLM configuration namespace never
-    // reaches a worker. The daemon reads these values itself; a
-    // worker (or the OCI sandbox inheriting the allowlist) has no
-    // legitimate need for the provider endpoint, model names, or
-    // key. This is a prefix deny, broader than the exact
-    // `CADUCEUS_LLM_API_KEY` entry above.
+    // The daemon's LLM namespace (endpoint, models, key) never
+    // reaches a worker; broader than the exact key entry above.
     if bytes.starts_with(b"CADUCEUS_LLM_") {
         return true;
     }
-    // Any variable whose name advertises private-key material.
     if contains_subslice(bytes, b"PRIVATE_KEY") {
         return true;
     }
-    // Daemon-internal: any `CADUCEUS_*` whose name contains a
-    // SECRET or TOKEN marker. The GitHub token, signing key,
-    // and any future bearer material all sit behind this rule.
     if bytes.starts_with(b"CADUCEUS_") {
         for marker in INTERNAL_SECRET_MARKERS {
             if contains_subslice(bytes, marker.as_bytes()) {
@@ -507,8 +335,6 @@ pub(crate) fn denied_name(name: &OsStr) -> bool {
     false
 }
 
-/// Return true when *name* is one of the default exact allowlist
-/// entries.
 fn allowed_default(name: &OsStr) -> bool {
     let bytes = name.as_bytes();
     for allowed in DEFAULT_ALLOWLIST_EXACT {
@@ -517,13 +343,11 @@ fn allowed_default(name: &OsStr) -> bool {
         }
     }
     for prefix in DEFAULT_ALLOWLIST_PREFIXES {
-        // The contract pins the syntax as a single terminal `*`.
         let prefix_bytes = prefix.as_bytes();
         let star = match prefix_bytes.iter().rposition(|b| *b == b'*') {
             Some(i) => i,
             None => continue,
         };
-        // The star must be the last byte.
         if star + 1 != prefix_bytes.len() {
             continue;
         }
@@ -535,12 +359,9 @@ fn allowed_default(name: &OsStr) -> bool {
     false
 }
 
-/// Return true when *name* matches one of the operator's
-/// explicit allowlist entries. Syntax is either an exact
-/// portable name or a single terminal-`*` prefix pattern. The
-/// caller is expected to have validated the pattern at config
-/// time; this helper is conservative and only honours a
-/// well-formed pattern.
+/// Operator allowlist match: exact name or single terminal-`*`
+/// prefix. Patterns are validated at config time; malformed
+/// entries are skipped, never honoured.
 fn allowed_explicit(name: &OsStr, allowlist: &[String]) -> bool {
     let bytes = name.as_bytes();
     for entry in allowlist {
@@ -548,9 +369,6 @@ fn allowed_explicit(name: &OsStr, allowlist: &[String]) -> bool {
             continue;
         }
         if entry.ends_with('*') {
-            // A single terminal `*`. The contract forbids
-            // multiple `*` or non-terminal placement at config
-            // time; we re-check defensively.
             if entry.matches('*').count() != 1 {
                 continue;
             }
@@ -593,10 +411,6 @@ fn require_absolute_utf8_path(path: &Path, field: &str) -> CaduceusResult<String
     }
 }
 
-/// Parse + validate a `worker-result.json` file at *path* against
-/// the canonical schema. The function performs the read-side
-/// invariants the contract requires: `O_NOFOLLOW` open, regular
-/// file check, 1 MiB read cap, then JSON parse + validation.
 pub fn parse_result_file(path: &Path, issue: &IssueKey) -> CaduceusResult<WorkerResult> {
     let bytes =
         read_capped_file(path, MAX_RESULT_FILE_BYTES).map_err(|err| CaduceusError::Worker {
@@ -616,31 +430,20 @@ pub fn parse_result_file(path: &Path, issue: &IssueKey) -> CaduceusResult<Worker
     Ok(result)
 }
 
-/// Parse + validate a review run's `worker-result.json` at *path*
-/// (the review ingress).
+/// Same read-side invariants as [`parse_result_file`], then strict
+/// validation via [`crate::review::parse_review_result`]
+/// (`schema_version`, presence, verdict consistency, caps, path/line).
 ///
-/// Same read-side invariants as [`parse_result_file`]: `O_NOFOLLOW`
-/// open, regular-file check, size cap (`MAX_REVIEW_RESULT_FILE_BYTES`)
-/// before allocation. The document is then parsed and fully validated
-/// by [`crate::review::parse_review_result`] (strict serde,
-/// `schema_version`, presence, verdict consistency, caps, path/line
-/// semantics).
+/// Every rejection is an execution failure: read, non-UTF-8, JSON,
+/// cap, and verdict/presence/path/line errors wrap as `Worker`
+/// (stage-labelled in `context`), except an unknown `schema_version`,
+/// which propagates as the typed [`CaduceusError::ReviewSchemaVersion`]
+/// for callers to match.
 ///
-/// Error surface — every rejection is an execution failure
-/// (`FailureClass::Worker`):
-/// - read failures (missing, symlink, oversized, not regular) wrap
-///   as `Worker { context: "read" }`;
-/// - a non-UTF-8 document wraps as `Worker { context: "parse" }`;
-/// - malformed JSON, cap violations, and verdict/presence/path/line
-///   rejections wrap as `Worker { context: "validate" }` (the stderr
-///   carries the self-describing domain message);
-/// - an unknown `schema_version` propagates as the typed
-///   [`CaduceusError::ReviewSchemaVersion`] so callers can match it.
-///
-/// A `status: "failure"` document with no `review` is a VALID parse
-/// result — the run did not execute; the retry decision belongs to
-/// the tick. A `verdict: "fail"` review is a SUCCESSFUL
-/// execution and is never encoded as `status: "failure"`.
+/// A `status: "failure"` document with no `review` still parses (the
+/// run did not execute; the tick owns the retry call), and a
+/// `verdict: "fail"` review is a successful execution, never encoded
+/// as `status: "failure"`.
 pub fn parse_review_result_file(path: &Path) -> CaduceusResult<crate::review::ReviewResult> {
     let bytes = read_capped_file(path, MAX_REVIEW_RESULT_FILE_BYTES).map_err(|err| {
         CaduceusError::Worker {
@@ -661,9 +464,6 @@ pub fn parse_review_result_file(path: &Path) -> CaduceusResult<crate::review::Re
     })
 }
 
-/// Pure validator: takes an already-parsed [`WorkerResult`] and
-/// confirms the document satisfies every field-level rule. Exposed
-/// separately so tests can drive the validator without a file.
 pub fn validate_worker_result(result: &WorkerResult, _issue: &IssueKey) -> CaduceusResult<()> {
     validate_required_string("summary", &result.summary, MAX_SUMMARY_BYTES)?;
     validate_commit_message(&result.commit_message)?;
@@ -771,9 +571,9 @@ fn validate_artifacts(artifacts: &BTreeMap<String, serde_json::Value>) -> Caduce
     Ok(())
 }
 
-/// Open *path* with `O_NOFOLLOW`, verify the resolved descriptor is
-/// a regular file, then read at most *cap* bytes. Returns a clean
-/// `CaduceusError::Config` for the read-side failures.
+/// Read at most *cap* bytes: `O_NOFOLLOW` open, regular-file check.
+/// Read-side failures are `CaduceusError::Config` (callers map them
+/// to their own stage-labelled error).
 pub(crate) fn read_capped_file(path: &Path, cap: u64) -> CaduceusResult<Vec<u8>> {
     let file = OpenOptions::new()
         .read(true)
