@@ -1,14 +1,7 @@
-//! Single-finder prompt, candidate decode, and evidence
-//! resolution (Phase 1 §1.4; loop form in §1.5).
-//!
-//! Trust zones: the system message is trusted (core pack finder
-//! markdown, schema section after the packs). Everything from
-//! the prep bundle is untrusted data — fenced, fence-escaped,
-//! scrubbed, and secret-redacted at egress. Candidate evidence
-//! is pointers only; snippets are minted daemon-side from
-//! tool-served lines, so the model can never inject snippet
-//! text. Findings with no resolvable evidence are dropped and
-//! counted (spec: "Prompt & candidate contract").
+//! Single-finder prompt, candidate decode, and evidence resolution.
+//! Trust: system message trusted; prep untrusted (fenced, escaped,
+//! scrubbed, secret-redacted); snippets minted daemon-side from
+//! tool-served lines. See docs/architecture/caduceus-3.md contract.
 
 use std::collections::HashSet;
 use std::time::Instant;
@@ -36,45 +29,28 @@ use crate::review::{
 
 /// Hard prompt budget; tail file sections drop first.
 pub const MAX_PROMPT_BYTES: usize = 2 * 1024 * 1024;
-/// Large-diff prime trim budget (#747 candidate): for B2/B3-sized
-/// preps only (see `build_messages`), file diff sections ride
-/// verbatim only up to this cumulative byte budget (first file
-/// excepted, mirroring the diet newest-exemption); later files
-/// are named as stubs so tools remain the depth path. Pending
-/// the #740 paired-replay adoption gate; revert = restore the
-/// pre-candidate loop (budget effectively the 2 MiB ceiling).
+/// Large-diff prime trim budget: file diffs ride verbatim only up
+/// to this cumulative budget; later files stub. First file exempt.
 pub const PRIME_TRIM_BUDGET_BYTES: usize = 256 * 1024;
-/// Candidates examined by evidence resolution per response
-/// (security B3): presorted by severity/confidence, the rest
-/// count as over-cap drops before any mirror reads happen.
+/// Candidates examined by evidence resolution per response:
+/// presorted prefix; the rest count as over-cap before mirror reads.
 pub const MAX_CANDIDATES_PRE_RESOLUTION: usize = 100;
-/// Widest evidence span resolved per citation (security
-/// S-B3 residual): a model-supplied `line_end` can no longer
-/// widen one resolution into a whole-blob materialisation.
-/// 64 lines comfortably covers the 2048-byte snippet budget
-/// for ordinary lines; longer spans clamp (evidence still
-/// resolves from the span head).
+/// Widest evidence span resolved per citation: a model `line_end`
+/// cannot widen one resolution into whole-blob materialisation.
 pub const MAX_EVIDENCE_SPAN_LINES: u32 = 64;
-/// Title/body/discussion block caps inside the prompt.
 const MAX_META_BLOCK_BYTES: usize = 64 * 1024;
-/// Bounded repair-feedback summary fed back on retry.
 pub(crate) const MAX_REPAIR_NOTE_BYTES: usize = 2048;
 
-/// Drop-reason labels (histogram keys in the summary).
 pub const DROP_INVALID: &str = "invalid_candidate";
 pub const DROP_UNRESOLVED: &str = "unresolved_evidence";
 pub const DROP_VOICE: &str = "voice_rejected";
 pub const DROP_OVER_CAP: &str = "over_cap";
-/// Candidate whose category belongs to a different lane:
-/// dropped daemon-side before stage-2 caps, voice, and
-/// mirror resolution (Phase 2.2 partition enforcement).
+/// Candidate whose category belongs to a different lane: dropped
+/// before caps, voice, and mirror resolution.
 pub const DROP_OFF_LANE: &str = "off_lane_category";
 
-/// One dropped candidate, counted by reason. `count` is 1
-/// for individually labelled drops; the bounded-enumeration
-/// aggregate (#514 review, A1 major 1) carries the excess
-/// malformed count in a single entry so the histogram total
-/// stays exact while the drops vec stays bounded.
+/// One dropped candidate. `count` is 1 per labelled drop; an
+/// aggregate entry carries the excess so the histogram total is exact.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CapturedDrop {
     pub reason: &'static str,
@@ -82,59 +58,37 @@ pub struct CapturedDrop {
     pub count: u64,
 }
 
-/// A validated candidate as captured pre-gate (B8): the finding
-/// plus how it was derived. The Phase 2 gate consumes this
-/// record, not a bare finding list.
+/// A validated candidate as captured pre-gate: finding plus derivation.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CandidateCapture {
     pub finding: FindingV3,
-    /// Severity the finder proposed, before any downgrade.
     pub proposed_severity: Severity,
-    /// Finder-reported confidence (Phase 1 has no gate).
     pub finder_confidence: u8,
     pub evidence_resolved: bool,
-    /// True when a capped-category (`style|docs|tests|other`)
-    /// blocking proposal was downgraded to warning.
+    /// True when a capped-category (`style|docs|tests|other`) proposal was downgraded.
     pub downgraded: bool,
 }
 
-/// Why a finder lane's tool loop ended (#581 calibration
-/// tap): set explicitly at each break site in `run_finder_loop`,
-/// never parsed back from the degraded-reason string. Counts
-/// and closed enums only — no payload text ever rides here.
+/// Why a finder lane's tool loop ended: set explicitly at each
+/// break site, never parsed from the degraded-reason string.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum LoopBreakReason {
-    /// Findings emitted on a free round; no limit bound.
     #[default]
     Clean,
-    /// Round budget ran out (the residual fallback).
     Rounds,
-    /// Tool-call budget exhausted.
     Calls,
-    /// Tool-byte budget exhausted.
     ToolBytes,
-    /// Token ceiling reached.
     Tokens,
-    /// Wall-clock deadline reached.
     Deadline,
-    /// Findings decode failed after the repair allowance.
     Decode,
-    /// Consecutive zero-growth strikes reached the limit.
     NoProgressStrikes,
-    /// One pair's total occurrences reached the cap.
     NoProgressOccurrence,
-    /// Consecutive rounds with no new evidence reached the
-    /// stagnation limit (#572 F2).
     NoProgressStagnation,
-    /// Shared review token pool drained to the other lanes'
-    /// floor line (L4 S3): the pool, not this lane's wall,
-    /// bound the run.
+    /// The pool, not this lane's wall, bound the run.
     Pool,
 }
 
 impl LoopBreakReason {
-    /// Short label for posting provenance (CAD-94): the
-    /// dominant-stop vocabulary the coverage block renders.
     pub fn as_str(self) -> &'static str {
         match self {
             LoopBreakReason::Clean => "clean",
@@ -152,134 +106,80 @@ impl LoopBreakReason {
     }
 }
 
-/// How the lane responded to the stall nudge, judged on the
-/// first free round after it fired (#581).
+/// How the lane responded to the stall nudge (first free round after firing).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum StallNudgeOutcome {
-    /// The nudge never fired.
     #[default]
     NotFired,
-    /// The next round gathered new evidence or changed calls.
     CompliedNewEvidence,
-    /// The next round repeated with zero growth (strike).
     RepeatedAgain,
-    /// Findings emitted cleanly on the round after the nudge.
     FindingsEmitted,
-    /// The lane ended (budgets/final pass) before a free
-    /// judging round.
     LaneEndedOther,
 }
 
-/// Per-lane finder-loop aggregates (#581): counters tapped
-/// from `run_finder_loop` locals so detector calibration can
-/// be measured from captures. Every field is a count, a bool,
-/// a closed enum, or a round index — no model-supplied text —
-/// except `paths_read`, which holds tap-maintained
-/// repo-relative paths for coverage accounting (internal
-/// only; the capture wire row stays counts-only).
+/// Per-lane finder-loop aggregates: counters tapped from
+/// `run_finder_loop` locals. No model text except `paths_read`;
+/// the capture wire row stays counts-only.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct FinderLoopStats {
-    /// Prompt-sending loop iterations (repair-continue rounds
-    /// included; pre-send budget breaks excluded).
+    /// Prompt-sending iterations (repair rounds included; pre-send breaks excluded).
     pub rounds_run: u32,
-    /// Executed tool calls (equals this lane's `tool_calls`).
     pub executed_calls: u32,
-    /// Calls answered with the synthetic budget stub.
     pub stubbed_calls: u32,
-    /// Limit that ended the loop.
     pub break_reason: LoopBreakReason,
-    /// 1-indexed round of the first non-excused repeat.
     pub first_repeat_round: Option<u32>,
-    /// 1-indexed round of the first zero-growth strike.
     pub first_strike_round: Option<u32>,
-    /// Distinct pairs seen at least twice.
     pub repeat_pairs_distinct: u32,
-    /// Non-excused repeat judgments, all pairs summed.
     pub repeat_events_total: u32,
-    /// Largest per-pair occurrence count.
     pub max_pair_occurrences: u32,
-    /// Cumulative strike increments (the live strike count
-    /// resets on growth; this total does not).
+    /// Cumulative strikes (live count resets on growth; total does not).
     pub strikes_earned_total: u32,
-    /// The stall scaffold nudge fired at least once.
     pub stall_nudge_fired: bool,
-    /// First nudge's judged outcome.
     pub stall_nudge_outcome: StallNudgeOutcome,
-    /// Diet-recovery excuses taken.
     pub diet_excuses_taken: u32,
-    /// Distinct evidence keys served.
     pub evidence_keys_distinct: u32,
-    /// Distinct read/diff paths served.
     pub paths_read_distinct: u32,
-    /// The distinct paths themselves, sorted (CAD-94): the
-    /// coverage accounting unions these across lanes. Internal
-    /// only — the capture wire row stays counts-only.
+    /// Distinct paths served, sorted; internal only (wire row counts-only).
     pub paths_read: Vec<String>,
-    /// Distinct hit-bearing search patterns served
-    /// (counted from the evidence set; patterns never stored
-    /// in the stats).
+    /// Distinct hit-bearing search patterns served; patterns never stored.
     pub searches_with_hits_distinct: u32,
-    /// Executed calls whose result errored or recorded no
-    /// evidence (empty/failed serves).
+    /// Executed calls whose result errored or recorded no evidence.
     pub results_empty_or_error: u32,
-    /// Executed calls whose result was truncated by a tool
-    /// cap (D6 tap: splits source-truncated re-reads from
-    /// hot-file re-checks).
+    /// Executed calls whose result was truncated by a tool cap.
     pub results_truncated: u32,
-    /// Token nudges fired at 50% / 80% of the ceiling.
     pub token_nudge_50_fired: bool,
     pub token_nudge_80_fired: bool,
-    /// L4 S2 (CAD-118): the shared-pool 75% nudge fired for
-    /// this lane.
+    /// The shared-pool 75% nudge fired for this lane.
     pub pool_nudge_fired: bool,
-    /// The B9 forced-final pass was entered.
     pub final_pass_ran: bool,
-    /// Final-pass completion tokens, when a final response
-    /// was received.
+    /// Final-pass completion tokens, present only when a final response was received.
     pub final_pass_completion_tokens: Option<u32>,
-    /// H0-ECHO lane timing twins (internal tap side of the
-    /// capture stats fields): summed executed-tool wall,
-    /// summed model-send wall (incl. in-client retries), and
-    /// the exact-path batch-saving numerator — all `Option`
-    /// so single-shot lanes stamp `Some(0)` echoes and only
-    /// pre-bump rows read `None` after capture mapping.
+    /// Summed tool/model wall and batch-saving numerator; `Some(0)`
+    /// on single-shot lanes, `None` only on pre-stamp rows.
     pub tool_exec_ms: Option<u64>,
     pub model_send_ms: Option<u64>,
     pub batch_saving_ms: Option<u64>,
-    /// Rounds that executed ≥1 tool call (E2 companion).
     pub tool_rounds: u32,
-    /// H0-ECHO two-hash stamp (J-7d), per-lane twin of the
-    /// capture stats field: sha256 hex over core pack +
-    /// lane-focus segment + schema section exactly as
-    /// assembled in `build_messages`, operator instruction
-    /// excluded. Stamped at prime-build; empty on synthetic
-    /// rows that never built a prime.
+    /// Sha256 hex over the assembled system message; empty on
+    /// synthetic rows that never built a prime.
     pub system_message_sha256: String,
 }
 
-/// Everything one finder pass produced, before dedupe.
 #[derive(Clone, Debug)]
 pub struct FinderOutcome {
     pub captures: Vec<CandidateCapture>,
     pub drops: Vec<CapturedDrop>,
-    /// Per-call usage, aggregated by the caller (M11).
     pub usage_responses: Vec<Option<crate::review::TokenUsage>>,
-    /// Model that actually answered (response-reported).
     pub model_used: String,
     pub tool_calls: u32,
-    /// Loop degradation note (Phase 1.5); `None` on clean runs.
     pub degraded: Option<String>,
-    /// Per-item decode failures in the parse that produced
-    /// this outcome (R-G4 sink; threaded into capture).
+    /// Per-item decode failures in the parse that produced this outcome.
     pub suspect_decode_failures: u32,
-    /// Loop aggregates for this lane (#581). `Some` for every
-    /// launched lane (tool loop and single-shot alike); `None`
-    /// only on synthetic/test outcomes that never ran a lane.
+    /// `Some` for every launched lane; `None` only on synthetic/test outcomes.
     pub loop_stats: Option<FinderLoopStats>,
 }
 
 impl FinderOutcome {
-    /// Drop-reason histogram, sorted by reason for determinism.
     pub fn drop_histogram(&self) -> Vec<(String, u64)> {
         let mut counts: Vec<(String, u64)> = Vec::new();
         for drop in &self.drops {
@@ -297,24 +197,18 @@ impl FinderOutcome {
     }
 }
 
-/// Inputs beyond the prep bundle and client.
 #[derive(Clone)]
 pub struct FinderInputs<'a> {
-    /// Voice configuration for per-finding checks (M8).
     pub voice_cfg: &'a Config,
-    /// LLM API key value for egress redaction, if any. Never
-    /// rendered by `Debug` (security M4).
+    /// LLM API key for egress redaction; never rendered by `Debug`.
     pub secret: Option<String>,
     pub cancel: Option<CancellationToken>,
-    /// Operator standing instruction (`worker_instruction`),
-    /// rendered fence-escaped in the trusted system zone
-    /// after the packs (spec M5).
+    /// Operator instruction, fence-escaped in the trusted zone after the packs.
     pub instruction: Option<String>,
-    /// Wall-clock deadline for evidence resolution and send
-    /// racing (#829 I1); `None` = unbounded.
+    /// Wall-clock deadline for evidence resolution and send racing;
+    /// `None` = unbounded.
     pub deadline: Option<Instant>,
-    /// Leg weights in force (Slice B): finder-lane counting
-    /// weights pool/wall spend at these ratios.
+    /// Leg weights: finder-lane spend weighted at pool/wall ratios.
     pub leg_weights: super::r#loop::LegWeights,
 }
 
@@ -329,36 +223,23 @@ impl std::fmt::Debug for FinderInputs<'_> {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Wire candidate shape (lenient outer, strict per-candidate)
-// ---------------------------------------------------------------------------
-
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct CandidateDoc {
-    // Raw items (#507): the root decodes strictly (object with
-    // exactly this array), then each item is decoded into
-    // `Candidate` individually so one malformed candidate
-    // cannot reject the whole document. RawValue preserves
-    // the exact item text, so per-item strictness (unknown
-    // fields, duplicate fields, u8 overflow, enum domains)
-    // is identical to decoding the document in one pass.
+    // Raw items: the root decodes strictly, then each item decodes
+    // individually so one malformed candidate cannot reject the whole
+    // document. `RawValue` keeps exact item text for per-item strictness.
     findings: Vec<Box<serde_json::value::RawValue>>,
 }
 
-/// Result of decoding one finder reply (#507): the candidates
-/// that decoded, the per-item decode failures as counted
-/// `invalid_candidate` drops, and the raw item count (the
-/// "had candidates" signal for repair decisions — malformed
-/// items count as attempted findings).
+/// Decoded candidates, counted decode drops, and the raw item
+/// count (the "had candidates" signal; malformed items count as attempted).
 pub(crate) struct ParsedCandidates {
     pub candidates: Vec<Candidate>,
     pub drops: Vec<CapturedDrop>,
     pub item_count: usize,
-    /// Per-item decode failures in this parse (R-G4 sink):
-    /// labelled drops and the excess aggregate both count,
-    /// one per malformed item; root-document faults error
-    /// instead and never reach this counter.
+    /// Per-item decode failures; root faults error instead and
+    /// never reach this counter.
     pub suspect_decode_failures: u32,
 }
 
@@ -414,13 +295,9 @@ fn repro_kind(kind: &str) -> Option<ReproKind> {
     }
 }
 
-/// Shared drop-label construction (A1 major 2): extended
-/// credential redaction, control/newline flattening, then
-/// the historical 80-byte char-boundary bound. Labels reach
-/// repair prompts (and, from 2.1, capture records), so they
-/// are minted to the same standard as every other
-/// republication surface. Never echoes raw item text beyond
-/// the (redacted) title string.
+/// Drop label: credential-redacted, control-flattened, 80-byte bounded.
+/// Labels reach repair prompts, so they are minted like every other
+/// republication surface.
 pub(crate) fn drop_label(title: &str) -> String {
     let redacted = redact_all_credential_patterns(title);
     let flattened: String = redacted
@@ -430,18 +307,9 @@ pub(crate) fn drop_label(title: &str) -> String {
     truncate_bytes(flattened.trim(), 80)
 }
 
-/// Bounded label for a decode-dropped item: the item's own
-/// title when it carries a string one (through
-/// [`drop_label`]), else a fixed placeholder.
-///
-/// Note (barkley gen=2): the title is extracted via a lenient
-/// `Value` reparse, which is last-wins for duplicate `title`
-/// keys — the diagnostic label may therefore show the second
-/// title of a duplicate-title item. Diagnostic-only today
-/// (labels reach repair prompts, never persisted state, and
-/// are redacted/bounded regardless); deterministic first-wins
-/// extraction is deferred to the 2.1 capture seam if drop
-/// labels ever persist there.
+/// Label for a decode-dropped item: its title via `drop_label`,
+/// else a placeholder. Lenient reparse is last-wins for duplicate
+/// `title` keys (diagnostic-only; labels are redacted and bounded).
 fn undecodable_label(raw: &str) -> String {
     let title = serde_json::from_str::<serde_json::Value>(raw)
         .ok()
@@ -463,16 +331,10 @@ fn undecodable_label(raw: &str) -> String {
     }
 }
 
-/// Per-item decode accounting shared by the strict root
-/// parse and syntax-fault recovery (#519): decodable items
-/// collect; failures become counted `invalid_candidate`
-/// drops with bounded labelled enumeration — at most
-/// MAX_CANDIDATES_PRE_RESOLUTION malformed items get
-/// individual labels (label extraction reparses the item);
-/// any excess folds into one aggregate drop carrying the
-/// exact excess count, so a response of many tiny malformed
-/// items cannot mint unbounded drops while the histogram
-/// total stays exact.
+/// Per-item decode accounting: decodable items collect; failures
+/// become counted drops with bounded labelled enumeration. Excess
+/// folds into one aggregate so the histogram total stays exact
+/// while the drops vec stays bounded.
 #[derive(Default)]
 struct ItemAccount {
     candidates: Vec<Candidate>,
@@ -484,12 +346,8 @@ struct ItemAccount {
 
 impl ItemAccount {
     fn reserve(&mut self, item_count: usize) {
-        // Allocation hint only (barkley gen=2): cap
-        // preallocation at the resolution bound — an
-        // adversarial 2 MiB reply can carry ~10^5 tiny items,
-        // and hinting the full count would transiently
-        // allocate ~200 MB of Candidate slots for a reply
-        // that is almost certainly all-malformed.
+        // Cap preallocation: an adversarial reply with ~10^5 tiny items
+        // would otherwise transiently allocate ~200 MB of slots.
         self.candidates = Vec::with_capacity(item_count.min(MAX_CANDIDATES_PRE_RESOLUTION));
     }
 
@@ -514,10 +372,8 @@ impl ItemAccount {
 
     fn finish(mut self) -> (Vec<Candidate>, Vec<CapturedDrop>, u32) {
         if self.excess > 0 {
-            // Aggregate first: repair-note truncation keeps
-            // the head of the join, so the total picture
-            // survives the byte cap even when individual
-            // labels are cut.
+            // Aggregate first: repair-note truncation keeps the head of the
+            // join, so the total survives the byte cap.
             self.drops.insert(
                 0,
                 CapturedDrop {
@@ -532,22 +388,10 @@ impl ItemAccount {
 }
 
 /// Strip an optional markdown fence, then parse the candidate
-/// document (#507): the root must decode strictly (object
-/// with a `findings` array — root faults still error here and
-/// consume the document-level repair retry as before), but
-/// each array item decodes individually; failures become
-/// counted `invalid_candidate` drops instead of rejecting
-/// the document. Errors are short strings safe to feed back.
-///
-/// #519: when the strict root parse fails, bounded item
-/// recovery rescans the array textually and feeds each item
-/// slice through the same per-item accounting, so a
-/// syntax-fault item (trailing comma, truncated tail) drops
-/// while decodable siblings publish first-pass. Recovery
-/// only applies to a root object whose sole key is
-/// `findings` with an array value, and only when at least
-/// one item decodes; every other root fault keeps the
-/// strict error verbatim.
+/// document: the root must decode strictly, but each item decodes
+/// individually; failures become counted drops. On strict-root
+/// failure, recovery admits only a sole-key `findings` object with
+/// at least one decodable item; every other root fault errors.
 pub(crate) fn parse_candidates(content: &str) -> Result<ParsedCandidates, String> {
     let trimmed = content.trim();
     let unfenced = match trimmed.strip_prefix("```") {
@@ -597,8 +441,6 @@ fn recover_skip_ws(bytes: &[u8], mut i: usize) -> usize {
     i
 }
 
-/// Scan a string token at `bytes[i] == '"'`: returns the
-/// content range and the index past the closing quote.
 fn recover_scan_string(bytes: &[u8], mut i: usize) -> Option<(std::ops::Range<usize>, usize)> {
     let start = i + 1;
     i += 1;
@@ -612,8 +454,7 @@ fn recover_scan_string(bytes: &[u8], mut i: usize) -> Option<(std::ops::Range<us
     None
 }
 
-/// Skip one loosely scanned value extent (root-member walk:
-/// only the extent matters, never the content).
+/// Skip one loosely scanned value extent; only the extent matters.
 fn recover_skip_value(bytes: &[u8], start: usize) -> Option<usize> {
     let mut i = recover_skip_ws(bytes, start);
     match *bytes.get(i)? {
@@ -660,11 +501,8 @@ fn recover_skip_value(bytes: &[u8], start: usize) -> Option<usize> {
     }
 }
 
-/// Slice one `findings` array (starting at its `[`) into
-/// item texts by top-level commas; string- and nesting-aware.
-/// An EOF-truncated array still yields its slices (the
-/// partial tail included) with the end index at EOF. Empty
-/// slices (trailing-comma artefacts) are skipped.
+/// Split one `findings` array into item texts by top-level commas.
+/// EOF-truncated arrays still yield items; empty items are skipped.
 fn recover_scan_items(text: &str, start: usize) -> Option<(Vec<&str>, usize)> {
     fn push_slice<'a>(slices: &mut Vec<&'a str>, text: &'a str, range: std::ops::Range<usize>) {
         let slice = text[range].trim();
@@ -735,14 +573,9 @@ fn recover_scan_items(text: &str, start: usize) -> Option<(Vec<&str>, usize)> {
     Some((slices, bytes.len()))
 }
 
-/// Bounded syntax-fault item recovery (#519): _linear_ byte
-/// scans only (structural chars are ASCII; bytes ≥ 0x80
-/// inside strings never match). Succeeds only for a root
-/// object whose sole depth-1 key is `findings` with an
-/// array value — duplicate/unknown keys, non-array values,
-/// and non-object roots stay document faults for the caller.
-/// The caller decodes each slice, so schema and syntax
-/// faults share the one accounting path.
+/// Bounded syntax-fault recovery: linear scans only. Succeeds only
+/// for a sole depth-1 `findings` array key; the caller decodes each
+/// item text through the shared accounting path.
 fn recover_item_slices(text: &str) -> Option<Vec<&str>> {
     let bytes = text.as_bytes();
     let mut i = recover_skip_ws(bytes, 0);
@@ -821,15 +654,12 @@ Reply with exactly one JSON object and nothing else:\n\
 Evidence entries are pointers only (path + line range inside the diff); \
 never invent snippet text.";
 
-/// Lane-focus segment exactly as `build_messages` splices it
-/// into the system message (single-sourced so the hash below
-/// can never drift from the assembled bytes).
+// Lane-focus segment as spliced by `build_messages` (single-sourced for the hash).
 fn lane_focus_segment(lane: &LaneDef) -> String {
     format!("\n\n## Lane focus\n{}", lane.focus_markdown)
 }
 
-/// Lowercase hex sha256 over the concatenation of `parts`
-/// (no separators inserted — callers pass exact wire bytes).
+// Hex sha256 over concatenated parts (no separators inserted).
 fn sha256_hex_parts(parts: &[&str]) -> String {
     use sha2::{Digest, Sha256};
     let mut hasher = Sha256::new();
@@ -839,23 +669,14 @@ fn sha256_hex_parts(parts: &[&str]) -> String {
     hex::encode(hasher.finalize())
 }
 
-/// Run-level template stamp (J-7d): sha256 hex over
-/// `CORE_PACK.finder_markdown ‖ SCHEMA_SECTION` — the
-/// lane-invariant template bytes exactly as assembled in
-/// `build_messages`, with no separator inserted. This is
-/// the H0-AGG no-pooling cell axis; lane focus and the
-/// operator instruction are excluded by construction.
+/// Sha256 hex over core pack + schema section exactly as assembled
+/// in `build_messages`; lane focus and operator instruction excluded.
 pub fn system_template_sha256() -> String {
     sha256_hex_parts(&[CORE_PACK.finder_markdown, SCHEMA_SECTION])
 }
 
-/// Per-lane system-message stamp (J-7d): sha256 hex over
-/// core pack + lane-focus segment + schema section exactly
-/// as assembled in `build_messages` for this lane. The
-/// operator instruction segment is excluded by
-/// construction (per-operator config, not template;
-/// hashing it would fragment pooling cells). Differs per
-/// lane by construction; stamped at prime-build.
+/// Sha256 hex over core pack + lane-focus segment + schema section
+/// exactly as assembled for this lane; operator instruction excluded.
 pub fn system_message_sha256(lane: &LaneDef) -> String {
     sha256_hex_parts(&[
         CORE_PACK.finder_markdown,
@@ -867,31 +688,24 @@ pub fn system_message_sha256(lane: &LaneDef) -> String {
 pub(crate) fn untrusted_block(heading: &str, body: &str, secret: Option<&str>) -> String {
     let redacted = redact_secret_value(body, secret);
     let scrubbed = crate::infra::error::scrub(&redacted);
-    // All-pattern pass (B1 extended set): prep diffs and other
-    // repo-derived sections can carry credential shapes the
-    // value/name layers cannot match. Secret-independent, so
-    // it also covers OCI runs where the value layer no-ops.
+    // Repo-derived sections can carry credential shapes the value/name
+    // layers cannot match; this pass is secret-independent (covers OCI no-op).
     let patterned = redact_all_credential_patterns(&scrubbed);
     let fenced = crate::worker::prompt::sanitise_fences(&patterned);
-    // Headings embed path text (control/backtick-safe via
-    // heading_safe_path at call sites); mask credential
-    // shapes there too — same egress class as the body (#775).
+    // Headings embed path text; mask credential shapes there too.
     let heading = redact_all_credential_patterns(heading);
     format!("## Untrusted data: {heading}\n```\n{fenced}\n```")
 }
 
-/// Path text for a section heading: filenames are untrusted,
-/// so control characters and backticks never reach the heading
-/// (security M1 — a newline filename would otherwise put
-/// attacker text structurally outside the fence).
+/// Path text for a section heading: controls and backticks never
+/// reach the heading (a newline filename would escape the fence).
 pub(crate) fn heading_safe_path(path: &str) -> String {
     path.chars()
         .map(|c| if c.is_control() || c == '`' { '?' } else { c })
         .collect()
 }
 
-/// Keep the LAST `cap` bytes at a char boundary (discussion is
-/// tail-sampled: most recent context wins, spec M4).
+/// Keep the last `cap` bytes at a char boundary; most recent context wins.
 fn tail_sample_bytes(text: &str, cap: usize) -> String {
     if text.len() <= cap {
         return text.to_string();
@@ -903,12 +717,8 @@ fn tail_sample_bytes(text: &str, cap: usize) -> String {
     text[start..].to_string()
 }
 
-/// Prime path class for the large-diff ordering (#747
-/// fast-follow): fixture bulk (2) rides last under the trim
-/// budget, tests (1) next, real source (0) first.
-/// Lockfile/vendor/generated paths never reach the prime —
-/// prep diverts them to skipped_files before changed_files
-/// is built — so only the `fixtures` component demotes here.
+/// Prime path class: source (0) first, tests (1), fixture bulk (2).
+/// Lockfile/vendor paths never reach prime (prep diverts them).
 fn prime_path_class(path: &str) -> u8 {
     // Lowercased once, matching is_test_path/path_priority_class
     // normalisation, so mixed-case fixture dirs demote too.
@@ -925,26 +735,17 @@ fn prime_path_class(path: &str) -> u8 {
     0
 }
 
-/// Build the two finder messages. File sections for deletions
-/// sort after additions/modifications and drop from the tail
-/// first when the prompt budget binds (M14) — globally, except
-/// that under the large-diff trim the path-class sort takes
-/// precedence across classes (source before tests before
-/// fixture bulk), so deletions-last holds within each class:
-/// the effective order is (path class, status, prep order).
-/// Large-diff preps (past the B1 bucket edges) additionally
-/// trim prime diff sections past `PRIME_TRIM_BUDGET_BYTES` to
-/// named stubs (#747 candidate; B0/B1 primes are unchanged).
+/// Build the two finder messages. Effective order: path class,
+/// status (deletions last within class), prep order. Under the
+/// large-diff trim, files past the budget stub instead of riding verbatim.
 pub fn build_messages(
     prep: &PrepBundle,
     secret: Option<&str>,
     instruction: Option<&str>,
     lane: &LaneDef,
 ) -> Vec<ChatMessage> {
-    // Trusted zone order (spec): core pack, lane focus,
-    // operator instruction (fence-escaped), schema section
-    // last. The untrusted zone below is identical for every
-    // lane over the same prep.
+    // Trusted order: core pack, lane focus, operator instruction,
+    // schema last; the untrusted zone is lane-identical.
     let mut system = CORE_PACK.finder_markdown.to_string();
     system.push_str(&lane_focus_segment(lane));
     if let Some(instruction) = instruction.filter(|i| !i.trim().is_empty()) {
@@ -970,7 +771,6 @@ pub fn build_messages(
         ));
     }
     if !prep.discussion.trim().is_empty() {
-        // Tail-sampled here (most recent kept, spec M4).
         let tail = tail_sample_bytes(&prep.discussion, MAX_META_BLOCK_BYTES);
         sections.push(untrusted_block("discussion (tail)", &tail, secret));
     }
@@ -1003,43 +803,28 @@ pub fn build_messages(
         ));
     }
 
-    // Additions/modifications first; deletions last (tail-drop).
     let mut files: Vec<&super::prep::ChangedFile> = prep.changed_files.iter().collect();
     files.sort_by_key(|f| u8::from(f.status == 'D'));
-    // Large-diff prime trim (#747 candidate): active only past
-    // the B1 bucket edges (the same files/churn bounds
-    // `LoopBudgets::tiered` selects B2/B3 on); B0/B1 primes
-    // keep the pre-candidate assembly unchanged.
+    // Active only past the large-diff bucket edges; smaller primes
+    // assemble unchanged.
     let prime_trim = prep.changed_files.len() > 15 || prep.reviewable_churn() > 1500;
     if prime_trim {
-        // Path-class order under the trim (#747 fast-follow):
-        // source before tests before fixture/lockfile/vendor
-        // bulk, so bulk bytes cannot crowd source out of the
-        // verbatim budget by prep (churn-descending) luck.
-        // Stable: prep order within each class, deletions last
-        // within class (the sort above ran first). Inactive
-        // primes never reorder — byte-identical assembly.
+        // Bulk cannot crowd source out of the verbatim budget; stable,
+        // inactive primes stay byte-identical.
         files.sort_by_key(|f| prime_path_class(&f.path));
     }
 
     let mut user = sections.join("\n\n");
     // The 2 MiB ceiling covers the WHOLE prompt (system rides
-    // first, N6): file sections budget against what remains.
+    // first): file sections budget against what remains.
     let user_budget = MAX_PROMPT_BYTES.saturating_sub(system.len());
-    // Large-diff prime trim (#747 candidate), applied
-    // uniformly — the untrusted zone is lane-identical, so no
-    // lane is skipped or singled out — and overflow files stay
-    // named (stub) rather than omitted, with read tools as
-    // the depth path. (`prime_trim` computed above, with the
-    // path-class ordering it gates.)
+    // Uniform across lanes (the untrusted zone is lane-identical);
+    // overflow files stub rather than omit.
     let mut omitted = 0usize;
     let mut stubbed = 0usize;
     let mut diff_bytes = 0usize;
-    // The first verbatim file is exempt even over budget;
-    // once the budget trips, every later file stubs too
-    // (prefix semantics — prep's priority order is never
-    // inverted by a smaller later file fitting leftover
-    // budget).
+    // First file exempt; once tripped, every later file stubs too
+    // (prep priority order is never inverted by a smaller later file).
     let mut kept_any = false;
     let mut trim_exhausted = false;
     for file in files {
@@ -1085,15 +870,11 @@ pub fn build_messages(
              candidate (#747); full diffs remain available via read tools.]"
         ));
     }
-    // Global ceiling (spec M4 + N6): meta sections are
-    // individually capped and the skip manifest is byte-capped
-    // in prep, but enforce the total regardless of section
-    // shape — cutting at a fence boundary where possible so
-    // the tail never ends mid-block.
+    // Enforce the total ceiling regardless of section shape; cut at a
+    // fence boundary where possible.
     if user.len() > user_budget {
-        // Floor to a char boundary first: the budget byte can
-        // land mid-UTF-8 character in multibyte tail content
-        // (security round 3 — raw slicing here panicked).
+        // Floor to a char boundary first: the budget byte can land
+        // mid-UTF-8, and raw slicing there panicked.
         let mut cut = user_budget.min(user.len());
         while cut > 0 && !user.is_char_boundary(cut) {
             cut -= 1;
@@ -1161,20 +942,15 @@ pub(crate) fn strict_response_format() -> ResponseFormat {
 fn finder_request(model: &str, messages: Vec<ChatMessage>) -> ChatRequest {
     let mut request = ChatRequest::new(model, messages);
     request.response_format = Some(strict_response_format());
-    // Strict emission sends reasoning_effort=none: thinking-on
-    // corrupts strict-JSON values on the DeepSeek family; the
-    // endpoint accepts "none" with reasoning off (probe 2026-12-18
-    // on the uncensored slug; deepseek-flash-latest's catalogue
-    // entry lists "none" in supported_reasoning_efforts on its
-    // openrelay/experiential_cloud rungs, re-read 2026-12-18).
+    // Strict emission needs reasoning off: thinking-on corrupts strict
+    // JSON on some providers. See docs/architecture/caduceus-3.md.
     request.reasoning_effort = Some(ReasoningEffort::None);
     request
 }
 
 fn snippet_from_lines(lines: &[String]) -> String {
-    // Redact across ALL credential patterns (security B1):
-    // the model may cite any served line, not just static-rule
-    // matches, and one line can carry several shapes.
+    // The model may cite any served line, so redact every credential
+    // pattern, not just static-rule matches.
     let joined = redact_all_credential_patterns(&lines.join("\n"));
     if joined.len() > crate::review::MAX_EVIDENCE_SNIPPET_BYTES {
         // Ellipsis is 3 bytes in UTF-8; stay inside the
@@ -1201,9 +977,8 @@ async fn resolve_span(
         return None;
     }
     let snippet = snippet_from_lines(&lines);
-    // B2 residual: a blank-only span mints an empty snippet, which
-    // fails whole-document validation downstream. Treat it as
-    // unresolved so the candidate is dropped, never poisons the doc.
+    // A blank-only span mints an empty snippet that fails whole-document
+    // validation; treat it as unresolved.
     if snippet.trim().is_empty() {
         return None;
     }
@@ -1217,16 +992,10 @@ async fn resolve_span(
     Some((evidence, snippet))
 }
 
-/// Resolve decoded candidates into captures. Pure over the
-/// mirror: every snippet is tool-served text.
-///
-/// Isolation (spec B2): every model-controlled field is
-/// truncated to its validator cap or the candidate is dropped
-/// individually — one bad field never fails the run. Bounds
-/// (security B3): at most `MAX_CANDIDATES_PRE_RESOLUTION`
-/// candidates are examined (presorted), spans per candidate
-/// are capped, only prep changed-files are citable (S-m8),
-/// and cancel/deadline are honoured between candidates.
+/// Resolve decoded candidates into captures over the mirror.
+/// Per-field isolation: truncate to validator caps or drop the
+/// candidate individually. Bounds: capped presorted prefix, capped
+/// spans, prep changed-files only, cancel/deadline honoured.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn resolve_candidates(
     candidates: Vec<Candidate>,
@@ -1240,8 +1009,7 @@ pub(crate) async fn resolve_candidates(
     let mut captures: Vec<CandidateCapture> = Vec::new();
     let mut drops: Vec<CapturedDrop> = Vec::new();
 
-    // Pre-resolution bound: presort, examine a capped prefix,
-    // count the rest over-cap before any mirror reads.
+    // Count the over-cap prefix before any mirror reads.
     let mut ordered = candidates;
     ordered.sort_by(|a, b| {
         severity_rank(a.severity)
@@ -1272,16 +1040,12 @@ pub(crate) async fn resolve_candidates(
                 reason: DROP_OVER_CAP,
                 label: drop_label(&cand.title),
             });
-            // Remaining candidates are likewise unexamined; fold
-            // them into the same counted drop by continuing the
-            // loop cheaply (no mirror reads past the deadline).
+            // No mirror reads past the deadline.
             let _ = idx;
             continue;
         }
-        // Partition drop first (Phase 2.2): an off-lane
-        // candidate dies here — before stage-2 caps, voice,
-        // and any mirror reads — never downgraded-persisted.
-        // The presort over-cap drain above still ran first.
+        // Off-lane dies before caps, voice, and mirror reads; the presort
+        // over-cap drain above runs first.
         if !lane.categories.contains(&cand.category) {
             drops.push(CapturedDrop {
                 count: 1,
@@ -1340,9 +1104,8 @@ pub(crate) async fn resolve_candidates(
             _ => None,
         };
 
-        // Spans (D9): explicit evidence refs win; the primary
-        // candidate path+line synthesises fallback evidence.
-        // Capped, and only prep changed-files are citable.
+        // Explicit evidence refs win; the primary path+line synthesises
+        // fallback evidence. Capped; prep changed-files only.
         let mut spans: Vec<(String, u32, u32)> = Vec::new();
         for ev in &cand.evidence {
             spans.push((
@@ -1408,7 +1171,7 @@ pub(crate) async fn resolve_candidates(
             MAX_FINDING_BODY_BYTES,
         );
 
-        // Voice gate per finding (M8): drop, never poison publish.
+        // Voice gate per finding: drop, never poison publish.
         let voice_texts = [
             title.as_str(),
             body.as_str(),
@@ -1464,7 +1227,6 @@ pub(crate) async fn resolve_candidates(
         });
     }
 
-    // Deterministic pre-dedupe cap: severity, then confidence.
     captures.sort_by(|a, b| {
         severity_rank(a.finding.severity)
             .cmp(&severity_rank(b.finding.severity))
@@ -1483,14 +1245,10 @@ pub(crate) async fn resolve_candidates(
     Ok((captures, drops))
 }
 
-/// Race one buffered completion against the wall-clock
-/// deadline (#829 I1): the in-flight future is dropped at
-/// the deadline instead of running to the per-request
-/// timeout, so exhaustion is governed by wall clock
-/// independent of request count and per-request latency.
-/// The timeout error is a plain `Other` — callers that own
-/// a deadline break reason reclassify via their own
-/// past-deadline check.
+/// Race one completion against the wall-clock deadline: the
+/// in-flight future drops at the deadline instead of running
+/// to the per-request timeout. A deadline abort is a plain
+/// `Other`; callers reclassify via their own past-deadline check.
 pub(crate) async fn complete_with_deadline<C: ChatClient>(
     client: &C,
     request: ChatRequest,
@@ -1513,11 +1271,8 @@ pub(crate) async fn complete_with_deadline<C: ChatClient>(
     }
 }
 
-/// One no-tools finder pass with a single repair retry (M4).
-/// Every failure — transport, resolve, or decode after the
-/// repair retry — returns as a `LaneFailure` carrying the
-/// pre-failure usage slice and model name; the caller
-/// decides isolation vs. abort.
+/// One no-tools finder pass with a single repair retry. Every
+/// failure returns usage and model; the caller decides isolation vs abort.
 #[allow(clippy::result_large_err)]
 pub(crate) async fn run_finder_single<C: ChatClient>(
     client: &C,
@@ -1538,8 +1293,6 @@ pub(crate) async fn run_finder_single<C: ChatClient>(
     let mut last_error = String::new();
     let mut usage_responses: Vec<Option<crate::review::TokenUsage>> = Vec::new();
     let mut model_used = model.to_string();
-    // H0-ECHO: summed `complete()` wall over both repair
-    // attempts (includes in-client retries/backoff).
     let mut model_send_ms: u64 = 0;
 
     for attempt in 0..2 {
@@ -1572,10 +1325,8 @@ pub(crate) async fn run_finder_single<C: ChatClient>(
         }
         usage_responses.push(stamped_usage);
 
-        // A model refusal is deterministic for this prompt: fail
-        // as the typed refusal error immediately — no repair
-        // retry (which would refuse again) and no mislabelled
-        // decode failure.
+        // A refusal is deterministic for this prompt: fail immediately,
+        // with no repair retry.
         if let Some(error) = response.refusal_error(inputs.secret.as_deref()) {
             return Err(super::LaneFailure::new(
                 error,
@@ -1590,10 +1341,8 @@ pub(crate) async fn run_finder_single<C: ChatClient>(
         let content = response.content.clone().unwrap_or_default();
         match parse_candidates(&content) {
             Ok(parsed) => {
-                // #507: per-item decode drops join the semantic
-                // drops; a reply holding only malformed items
-                // counts as "candidates existed" for repair
-                // accounting, exactly like all-semantic-dropped.
+                // A reply holding only malformed items counts as "candidates
+                // existed" for repair, exactly like all-semantic-dropped.
                 let kept_empty = parsed.item_count == 0;
                 let (captures, mut drops) = match resolve_candidates(
                     parsed.candidates,
@@ -1630,12 +1379,8 @@ pub(crate) async fn run_finder_single<C: ChatClient>(
                         tool_calls: 0,
                         degraded: None,
                         suspect_decode_failures: parsed.suspect_decode_failures,
-                        // #581 decision (i): single-shot lanes
-                        // carry a zeroed clean row so every
-                        // launched lane has stats. H0-ECHO
-                        // presence baseline: the timed send is
-                        // echoed; tool aggregates stamp `Some(0)`
-                        // with `tool_rounds = 0`.
+                        // Single-shot lanes carry a zeroed stats row so every launched
+                        // lane has stats (timed send echoed; tool aggregates `Some(0)`).
                         loop_stats: Some(FinderLoopStats {
                             break_reason: LoopBreakReason::Clean,
                             model_send_ms: Some(model_send_ms),
@@ -1646,8 +1391,7 @@ pub(crate) async fn run_finder_single<C: ChatClient>(
                         }),
                     });
                 }
-                // Candidates existed but all dropped: one repair
-                // retry naming the drop reasons (M4).
+                // One repair retry naming the drop reasons.
                 let reasons = drops
                     .iter()
                     .map(|d| format!("{}: {}", d.reason, d.label))
@@ -1662,11 +1406,8 @@ pub(crate) async fn run_finder_single<C: ChatClient>(
                 }
             }
         }
-        // Repair retry: bounded validation feedback appended.
-        // Echo the failed reply first (loop parity, #829 F1):
-        // the model sees what it actually sent before the note.
-        // Both failure kinds (decode error, all-dropped) reach
-        // this shared tail, so one push covers both sites.
+        // Echo the failed reply first so the model sees what it sent
+        // before the note; one push covers both failure kinds.
         messages.push(ChatMessage::assistant(content.clone()));
         let note = truncate_bytes(&last_error, MAX_REPAIR_NOTE_BYTES);
         messages.push(ChatMessage::user(format!(
