@@ -1680,6 +1680,7 @@ async fn l5_finder_plus_verifier_crossing_skips_synth() {
 fn set_review_token_ceiling(h: &mut Harness, token_ceiling: u64) {
     h.cfg.auto_review = Some(caduceus::infra::config::AutoReviewConfig {
         show_spend: false,
+        checks_enabled: true,
         min_display_confidence: None,
         enabled: true,
         draft_pull_requests: false,

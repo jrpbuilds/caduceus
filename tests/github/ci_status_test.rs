@@ -3,8 +3,8 @@
 
 use caduceus::config::Config;
 use caduceus::github::{
-    fetch_ci_rollup, is_safe_commit_sha, rollup, CheckRun, CheckRunsPage, CiRollup, Client,
-    CombinedStatus, HttpCache,
+    fetch_ci_rollup, is_safe_commit_sha, rollup, CheckRun, CheckRunApp, CheckRunsPage, CiRollup,
+    Client, CombinedStatus, HttpCache,
 };
 use wiremock::matchers::{method, path, query_param, query_param_is_missing};
 use wiremock::{Match, Mock, MockServer, Request, ResponseTemplate};
@@ -40,7 +40,41 @@ fn run(status: &str, conclusion: Option<&str>) -> CheckRun {
     CheckRun {
         status: Some(status.to_string()),
         conclusion: conclusion.map(str::to_string),
+        name: None,
+        app: None,
     }
+}
+
+fn named_run(
+    status: &str,
+    conclusion: Option<&str>,
+    name: Option<&str>,
+    app_id: Option<u64>,
+    slug: Option<&str>,
+) -> CheckRun {
+    CheckRun {
+        status: Some(status.to_string()),
+        conclusion: conclusion.map(str::to_string),
+        name: name.map(str::to_string),
+        app: match (app_id, slug) {
+            (None, None) => None,
+            _ => Some(CheckRunApp {
+                id: app_id,
+                slug: slug.map(str::to_string),
+            }),
+        },
+    }
+}
+
+/// A run from Caduceus's own App + check name (the lane's run).
+fn own_run(status: &str, conclusion: Option<&str>) -> CheckRun {
+    named_run(
+        status,
+        conclusion,
+        Some("caduceus-review"),
+        Some(6214891),
+        Some("caduceus-review"),
+    )
 }
 
 fn success_run() -> serde_json::Value {
@@ -395,4 +429,245 @@ async fn check_runs_304_preserves_link_for_page_two() {
         .await
         .expect("304 must not drop page 2");
     assert_eq!(second, CiRollup::Failure);
+}
+
+// ---------------------------------------------------------------------------
+// Self-exclusion (Phase 4 PR-A1c): own slug+name runs never gate.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn own_failure_only_is_absent() {
+    assert_eq!(
+        rollup(
+            &empty_status(),
+            &checks(vec![own_run("completed", Some("failure"))], Some(1))
+        ),
+        CiRollup::Absent
+    );
+}
+
+#[test]
+fn own_in_progress_only_is_absent_not_unknown() {
+    // Tail regression: own-only in_progress must not read Unknown
+    // forever (admission defer loop).
+    assert_eq!(
+        rollup(
+            &empty_status(),
+            &checks(vec![own_run("in_progress", None)], Some(1))
+        ),
+        CiRollup::Absent
+    );
+}
+
+#[test]
+fn own_cancelled_only_is_absent() {
+    assert_eq!(
+        rollup(
+            &empty_status(),
+            &checks(vec![own_run("completed", Some("cancelled"))], Some(1))
+        ),
+        CiRollup::Absent
+    );
+}
+
+#[test]
+fn own_plus_other_failure_is_failure() {
+    assert_eq!(
+        rollup(
+            &empty_status(),
+            &checks(
+                vec![
+                    own_run("completed", Some("failure")),
+                    run("completed", Some("failure")),
+                ],
+                Some(2)
+            )
+        ),
+        CiRollup::Failure
+    );
+}
+
+#[test]
+fn own_failure_plus_other_success_is_success() {
+    assert_eq!(
+        rollup(
+            &empty_status(),
+            &checks(
+                vec![
+                    own_run("completed", Some("failure")),
+                    run("completed", Some("success")),
+                ],
+                Some(2)
+            )
+        ),
+        CiRollup::Success
+    );
+}
+
+#[test]
+fn own_failure_plus_other_pending_is_pending() {
+    assert_eq!(
+        rollup(
+            &empty_status(),
+            &checks(
+                vec![
+                    own_run("completed", Some("failure")),
+                    run("in_progress", None)
+                ],
+                Some(2)
+            )
+        ),
+        CiRollup::Pending
+    );
+}
+
+#[test]
+fn other_app_own_name_counts() {
+    // Conjunct: name matches, slug does not — counts normally.
+    assert_eq!(
+        rollup(
+            &empty_status(),
+            &checks(
+                vec![named_run(
+                    "completed",
+                    Some("failure"),
+                    Some("caduceus-review"),
+                    Some(999),
+                    Some("other-app"),
+                )],
+                Some(1)
+            )
+        ),
+        CiRollup::Failure
+    );
+}
+
+#[test]
+fn own_app_other_name_counts() {
+    // Conjunct: slug matches, name does not — counts normally.
+    assert_eq!(
+        rollup(
+            &empty_status(),
+            &checks(
+                vec![named_run(
+                    "completed",
+                    Some("failure"),
+                    Some("other-check"),
+                    Some(6214891),
+                    Some("caduceus-review"),
+                )],
+                Some(1)
+            )
+        ),
+        CiRollup::Failure
+    );
+}
+
+#[test]
+fn missing_app_or_name_counts() {
+    // Fail-closed: absent identity fields are never own.
+    assert_eq!(
+        rollup(
+            &empty_status(),
+            &checks(vec![run("completed", Some("failure"))], Some(1))
+        ),
+        CiRollup::Failure
+    );
+    assert_eq!(
+        rollup(
+            &empty_status(),
+            &checks(
+                vec![named_run(
+                    "completed",
+                    Some("failure"),
+                    Some("caduceus-review"),
+                    None,
+                    None,
+                )],
+                Some(1)
+            )
+        ),
+        CiRollup::Failure
+    );
+}
+
+#[test]
+fn envelope_total_with_own_only_collected_is_absent() {
+    // total_count includes own/superseded runs; the envelope guard
+    // keys on raw-collected (non-empty here), the tail on the
+    // effective set.
+    assert_eq!(
+        rollup(
+            &empty_status(),
+            &checks(vec![own_run("in_progress", None)], Some(3))
+        ),
+        CiRollup::Absent
+    );
+}
+
+#[test]
+fn two_installations_both_excluded() {
+    // One App, two installations: same slug+name, different ids.
+    assert_eq!(
+        rollup(
+            &empty_status(),
+            &checks(
+                vec![
+                    named_run(
+                        "in_progress",
+                        None,
+                        Some("caduceus-review"),
+                        Some(111),
+                        Some("caduceus-review"),
+                    ),
+                    named_run(
+                        "completed",
+                        Some("failure"),
+                        Some("caduceus-review"),
+                        Some(222),
+                        Some("caduceus-review"),
+                    ),
+                ],
+                Some(2)
+            )
+        ),
+        CiRollup::Absent
+    );
+}
+
+#[tokio::test]
+async fn fetch_own_unrecognized_conclusion_is_excluded() {
+    // Own runs skip the fetch-layer unrecognized gate too: a novel
+    // own conclusion can never Retryable-wedge admission.
+    let server = MockServer::start().await;
+    let sha = "dddddddddddddddddddddddddddddddddddddddd";
+    Mock::given(method("GET"))
+        .and(path(format!("/repos/owner/r/commits/{sha}/status")))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "state": "pending",
+            "total_count": 0,
+            "statuses": []
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(format!("/repos/owner/r/commits/{sha}/check-runs")))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "total_count": 1,
+            "check_runs": [{
+                "status": "completed",
+                "conclusion": "some_future_conclusion",
+                "name": "caduceus-review",
+                "app": {"id": 6214891, "slug": "caduceus-review"}
+            }]
+        })))
+        .mount(&server)
+        .await;
+
+    let state_dir = tempdir("ci-own-unrecognized");
+    let client = client_for(&server, &state_dir);
+    let result = fetch_ci_rollup(&client, "owner", "r", sha)
+        .await
+        .expect("own unrecognized conclusion must not wedge the fetch");
+    assert_eq!(result, CiRollup::Absent);
 }

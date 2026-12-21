@@ -82,6 +82,7 @@ fn base_remote(root: &Path) -> (PathBuf, String) {
 fn ar_config() -> AutoReviewConfig {
     AutoReviewConfig {
         show_spend: false,
+        checks_enabled: true,
         min_display_confidence: None,
         enabled: true,
         draft_pull_requests: false,

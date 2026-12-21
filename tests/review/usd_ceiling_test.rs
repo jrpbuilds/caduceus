@@ -769,6 +769,7 @@ async fn prep_for(h: &Harness) -> PrepBundle {
 fn set_usd(h: &mut Harness, ceiling_micro: Option<u64>, rates: BTreeMap<String, UsdRates>) {
     h.cfg.auto_review = Some(caduceus::infra::config::AutoReviewConfig {
         show_spend: false,
+        checks_enabled: true,
         min_display_confidence: None,
         enabled: true,
         draft_pull_requests: false,
