@@ -83,6 +83,15 @@ fn seed_failed(store: &ReviewStore, repository: &RepositoryId, pr: u64, sha: &st
             publication_attempt_count: 2,
             next_publish_at: None,
             last_publish_error: None,
+            check_state: Default::default(),
+            check_head_sha: None,
+            check_run_id: None,
+            check_review_generation: None,
+            check_conclusion: None,
+            check_last_error: None,
+            check_last_error_class: None,
+            check_attempt_count: 0,
+            check_next_attempt_at: None,
         })
         .unwrap();
 }
@@ -119,6 +128,15 @@ fn seed_done(store: &ReviewStore, repository: &RepositoryId, pr: u64, sha: &str)
             publication_attempt_count: 1,
             next_publish_at: None,
             last_publish_error: None,
+            check_state: Default::default(),
+            check_head_sha: None,
+            check_run_id: None,
+            check_review_generation: None,
+            check_conclusion: None,
+            check_last_error: None,
+            check_last_error_class: None,
+            check_attempt_count: 0,
+            check_next_attempt_at: None,
         })
         .unwrap();
 }

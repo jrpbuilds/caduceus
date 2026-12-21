@@ -519,6 +519,10 @@ name = "migration_framework_test"
 path = "tests/state/migration_framework_test.rs"
 
 [[test]]
+name = "check_state_machine_test"
+path = "tests/state/check_state_machine_test.rs"
+
+[[test]]
 name = "migrate_recover_sqlite_test"
 path = "tests/state/migrate_recover_sqlite_test.rs"
 
