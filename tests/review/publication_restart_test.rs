@@ -11,6 +11,7 @@ use std::sync::Arc;
 use caduceus::config::Config;
 use caduceus::github::{Client, HttpCache};
 use caduceus::infra::logging::build_test_subscriber;
+use caduceus::review::check_lane::LaneContext;
 use caduceus::review::finalize::{
     EVENT_PUBLISHED, EVENT_PUBLISH_INTERRUPTED, EVENT_PUBLISH_STALE_PENDING, EVENT_PUBLISH_STARTED,
 };
@@ -159,9 +160,16 @@ async fn interrupted_claim_is_due_after_reopen_and_publishes() {
         let subscriber = build_test_subscriber(writer);
         let outcome = {
             let _guard = tracing::subscriber::set_default(subscriber);
-            finalize_review(&client, &cfg, &store, entry, now())
-                .await
-                .expect("finalize after reopen succeeds")
+            finalize_review(
+                &client,
+                &cfg,
+                &store,
+                entry,
+                now(),
+                &LaneContext::enabled_for_tests(),
+            )
+            .await
+            .expect("finalize after reopen succeeds")
         };
         drop(guard);
         let body = std::fs::read_to_string(&capture).expect("read capture file");
@@ -503,9 +511,16 @@ async fn interrupted_attempt_reconciles_then_publishes() {
                 .iter()
                 .find(|d| d.pull_request == PR)
                 .expect("reconciled row stays due");
-            let outcome = finalize_review(&client, &cfg, &store, entry, now())
-                .await
-                .expect("finalize after reconcile succeeds");
+            let outcome = finalize_review(
+                &client,
+                &cfg,
+                &store,
+                entry,
+                now(),
+                &LaneContext::enabled_for_tests(),
+            )
+            .await
+            .expect("finalize after reconcile succeeds");
             (stats, outcome)
         };
         drop(guard);
