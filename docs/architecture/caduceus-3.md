@@ -1664,6 +1664,13 @@ Language packs evidence-driven · `caduceus setup` manifest post-3.0.0 ·
 docs sweep last. Explicitly not in 3.0.0: webhooks, SaaS, GraphQL,
 central multi-install, L3 packs.
 
+Wiki retirement (Jake ruling 2026-12-21): the `caduceus.wiki` is
+retired and deleted in this final phase, last. First migrate all
+load-bearing wiki content into repo docs (notably State-Recovery,
+linked from `AGENTS.md`), regenerate and clean up the in-repo
+docs/prose accordingly, sweep every in-repo reference to the wiki —
+and only then delete the wiki repo.
+
 ---
 
 ## Operating notes
