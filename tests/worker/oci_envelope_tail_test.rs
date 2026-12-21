@@ -283,6 +283,8 @@ fn capture() -> CaptureRecord {
         synth_ms: None,
         route_class: String::new(),
         system_template_sha256: String::new(),
+        worker_binary_sha256: None,
+        image_digest: None,
     }
 }
 
@@ -328,7 +330,7 @@ fn intake_and_persist(
 ) -> Result<PathBuf, CaduceusError> {
     let validated: ValidatedEnvelope =
         parse_worker_output_envelope_file(envelope_path, &expectation(secret))?;
-    match persist_envelope_capture(state_dir, &validated.capture, HOST_RUN_ID, "", None) {
+    match persist_envelope_capture(state_dir, &validated.capture, HOST_RUN_ID, "", None, None) {
         CapturePersist::Written(path) => Ok(path),
         CapturePersist::Skipped(reason) => Err(CaduceusError::Config(format!(
             "capture persist skipped: {reason}"
@@ -427,7 +429,7 @@ fn colliding_capture_run_id_never_overwrites_prior_record() {
 
     let mut impostor = capture();
     impostor.synth_attempts = 99;
-    match persist_envelope_capture(&state, &impostor, HOST_RUN_ID, "", None) {
+    match persist_envelope_capture(&state, &impostor, HOST_RUN_ID, "", None, None) {
         CapturePersist::Skipped("capture_run_id_collision") => {}
         other => panic!("expected collision skip, got {other:?}"),
     }
@@ -801,7 +803,7 @@ fn host_rescrubs_capture_text_fields_with_host_secret() {
     std::fs::create_dir_all(&state).expect("mkdir state");
     let persisted = {
         let v: ValidatedEnvelope = validated;
-        match persist_envelope_capture(&state, &v.capture, HOST_RUN_ID, "", None) {
+        match persist_envelope_capture(&state, &v.capture, HOST_RUN_ID, "", None, None) {
             CapturePersist::Written(p) => p,
             other => panic!("persist: {other:?}"),
         }
@@ -1036,5 +1038,56 @@ fn missing_envelope_is_typed_read_failure() {
             }
         ),
         "missing envelope is a read-layer execution failure: {err:?}"
+    );
+}
+
+/// E24 (PR-H5a minimal): the host persist seam stamps the
+/// acquired `image_digest` onto the persisted capture and
+/// preserves the worker-stamped `worker_binary_sha256`
+/// verbatim (never overwritten with the daemon's digest);
+/// with no acquired digest threaded, `image_digest` stays
+/// absent (never guessed from config).
+#[test]
+fn e24_host_stamps_image_digest_preserves_worker_binary() {
+    let worker_stamp = "a".repeat(64);
+    let acquired = format!("sha256:{}", "b".repeat(64));
+
+    let dir = tempdir("oci-tail-e24-acquired");
+    let state = dir.join("state");
+    std::fs::create_dir_all(&state).expect("mkdir state");
+    let mut cap = capture();
+    cap.worker_binary_sha256 = Some(worker_stamp.clone());
+    let written =
+        match persist_envelope_capture(&state, &cap, HOST_RUN_ID, "", None, Some(&acquired)) {
+            CapturePersist::Written(path) => path,
+            other => panic!("expected Written, got {other:?}"),
+        };
+    let text = std::fs::read_to_string(&written).expect("read persisted capture");
+    assert!(
+        text.contains(&format!("\"image_digest\":\"{acquired}\"")),
+        "host-stamped acquired digest persists: {text}"
+    );
+    assert!(
+        text.contains(&format!("\"worker_binary_sha256\":\"{worker_stamp}\"")),
+        "worker stamp preserved verbatim by the host: {text}"
+    );
+
+    let dir2 = tempdir("oci-tail-e24-absent");
+    let state2 = dir2.join("state");
+    std::fs::create_dir_all(&state2).expect("mkdir state2");
+    let mut cap2 = capture();
+    cap2.worker_binary_sha256 = Some(worker_stamp.clone());
+    let written2 = match persist_envelope_capture(&state2, &cap2, HOST_RUN_ID, "", None, None) {
+        CapturePersist::Written(path) => path,
+        other => panic!("expected Written, got {other:?}"),
+    };
+    let text2 = std::fs::read_to_string(&written2).expect("read persisted capture");
+    assert!(
+        !text2.contains("image_digest"),
+        "no acquired digest threaded: field stays absent, never guessed: {text2}"
+    );
+    assert!(
+        text2.contains(&format!("\"worker_binary_sha256\":\"{worker_stamp}\"")),
+        "worker stamp still preserved: {text2}"
     );
 }

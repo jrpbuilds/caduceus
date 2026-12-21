@@ -234,6 +234,7 @@ impl Executor for SupervisorExecutor {
                 result_path: spec
                     .worktree
                     .join(caduceus::worker::worker_contract::WORKER_RESULT_FILE),
+                image_digest: None,
             })
         })
     }

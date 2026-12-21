@@ -57,6 +57,7 @@ impl Executor for TrustedHostExecutor {
             Ok(ExecutorOutcome {
                 outcome,
                 result_path: spec.worktree.join(WORKER_RESULT_FILE),
+                image_digest: None,
             })
         })
     }

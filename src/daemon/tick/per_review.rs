@@ -1954,6 +1954,7 @@ async fn run_review_claim_oci_binary(
         &run_id,
         &crate::llm::client::route_class(cfg.llm.base_url.as_deref()),
         Some(prep_timings),
+        exec_outcome.image_digest.as_deref(),
     ) {
         crate::review::engine::capture::CapturePersist::Written(_) => {}
         crate::review::engine::capture::CapturePersist::Skipped(reason) => {

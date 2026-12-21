@@ -171,6 +171,10 @@ impl Executor for OciExecutor {
             Ok(ExecutorOutcome {
                 outcome,
                 result_path: runtime.output_dir.join(WORKER_RESULT_FILE),
+                // PR-H5a minimal: thread the acquired
+                // inspection id to the host capture persist
+                // seam (the run this dispatch acquired).
+                image_digest: Some(image_acquisition.image.id.clone()),
             })
         })
     }
