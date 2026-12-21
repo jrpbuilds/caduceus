@@ -229,6 +229,85 @@ async fn fetch_does_not_retry_permanent_4xx() {
     );
 }
 
+#[tokio::test]
+async fn fetch_retries_429_then_succeeds() {
+    // #831: 429 is Retryable like 5xx — same bounded retry.
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/v1/models"))
+        .respond_with(ResponseTemplate::new(429))
+        .up_to_n_times(2)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/v1/models"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "data": [entry("finder-model", "300000000", "6000000", "1200000000")]
+        })))
+        .mount(&server)
+        .await;
+    let cards = fetch_pricing_cards(&server.uri(), None, Duration::from_secs(5))
+        .await
+        .expect("429s must retry to success");
+    assert!(cards.contains_key("finder-model"), "third attempt prices");
+    assert_eq!(
+        server.received_requests().await.expect("requests").len(),
+        3,
+        "exactly two retries after the first attempt"
+    );
+}
+
+#[tokio::test]
+async fn fetch_does_not_retry_malformed_success_body() {
+    // #831: a 200 whose body fails to parse is Fatal — retrying
+    // the identical request cannot fix the payload.
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/v1/models"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("not json"))
+        .mount(&server)
+        .await;
+    let err = fetch_pricing_cards(&server.uri(), None, Duration::from_secs(5))
+        .await
+        .expect_err("malformed 200 body must error");
+    assert!(err.to_string().contains("parse"), "got: {err}");
+    assert_eq!(
+        server.received_requests().await.expect("requests").len(),
+        1,
+        "parse failure is not retried"
+    );
+}
+
+#[tokio::test]
+async fn fetch_retries_request_timeout() {
+    // #831: a per-attempt timeout is a transport (Retryable)
+    // failure, so the bounded retry fires. The total-budget
+    // deadline may legitimately cut the final attempt under
+    // load, so the pin is "retried at least once", not an exact
+    // count (the 429/5xx tests pin the exact bound).
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/v1/models"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_delay(Duration::from_millis(400))
+                .set_body_json(serde_json::json!({
+                    "data": [entry("finder-model", "300000000", "6000000", "1200000000")]
+                })),
+        )
+        .mount(&server)
+        .await;
+    let err = fetch_pricing_cards(&server.uri(), None, Duration::from_millis(150))
+        .await
+        .expect_err("every attempt times out before the delayed response");
+    assert!(err.to_string().contains("pricing fetch"), "got: {err}");
+    let requests = server.received_requests().await.expect("requests").len();
+    assert!(
+        requests >= 2,
+        "timeout must retry at least once, got {requests} request(s)"
+    );
+}
+
 // ---------- cache file ----------
 
 #[test]
