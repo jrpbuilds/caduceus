@@ -1,0 +1,398 @@
+//! Tick phase: the review-claim dispatch loop and the fork-
+//! quarantine orphan sweep (steps 6.5a-6.5b). Extracted
+//! mechanically from `tick_inner`; the quarantine sweep stays
+//! inside the `review_store` arm exactly as before.
+
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+
+use tokio::task::JoinSet;
+use tokio_util::sync::CancellationToken;
+use tracing::info;
+use ulid::Ulid;
+
+use crate::daemon::orchestration::{classify_error, ReviewRunGuard, Services};
+use crate::daemon::tick::llm_circuit;
+use crate::daemon::tick::per_review::{
+    handle_review_infra_or_retry, run_review_claim, RemoteResolver,
+};
+use crate::daemon::tick::run::fold_joined;
+use crate::github::Client;
+use crate::infra::config::Config;
+use crate::infra::error::{CaduceusError, CaduceusResult};
+use crate::scheduler::circuit::{AdmissionResult, CircuitStore};
+use crate::scheduler::{LeaderToken, Pool};
+use crate::state::meta::TickOutcome;
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn dispatch_reviews(
+    cfg: &Config,
+    services: Arc<Services>,
+    pool: Arc<Pool>,
+    cancellation: CancellationToken,
+    client: Arc<Client>,
+    circuit_store: Arc<Mutex<CircuitStore>>,
+    state_dir: &Path,
+    set: &mut JoinSet<(CaduceusResult<TickOutcome>, Option<u16>)>,
+    review_store: Option<Arc<crate::state::review::ReviewStore>>,
+    mut http_status: Option<u16>,
+    mut last_error: Option<CaduceusError>,
+    worker_parallelism: usize,
+) -> CaduceusResult<(Option<u16>, Option<CaduceusError>)> {
+    // 6.5a. Review-claim drain (D3 Option 1 — strict
+    //      phase order): after the issue drain, claim eligible review
+    //      entries through the SAME worker pool (`pool.admit` — never
+    //      bypassed) and SAME JoinSet, counting against
+    //      `max_reviews_per_tick` (NOT `max_issues_per_tick`). Runs
+    //      only when `auto_review.enabled && !dry_run` (the review
+    //      store exists only then; mirror of the 5.5 gate). Each
+    //      iteration mirrors the issue arm: circuit probe → pool
+    //      admit → spawn `run_review_claim`; the same JoinSet cap
+    //      keeps `in_flight <= worker_parallelism`.
+    if let Some(review_store) = review_store.as_ref() {
+        let review_store: Arc<crate::state::review::ReviewStore> = Arc::clone(review_store);
+        let max_reviews_per_tick = cfg.max_reviews_per_tick;
+        let review_runner = services.git.runner().clone();
+        // The review claim derives the git remote exactly like the
+        // discovery step: from `cfg.api_base` (mirror of
+        // the 5.5 resolver). Tests drive the seam directly with a
+        // file:// resolver.
+        let resolve_remote: RemoteResolver = {
+            let api_base = cfg.api_base.clone();
+            Arc::new(move |owner: &str, repo: &str| {
+                crate::worktree::git_https_remote(&api_base, owner, repo)
+            })
+        };
+        // LLM-provider circuit origin (#615 slice 1): normalised
+        // once per tick with the identical derivation capability
+        // seeding uses in-claim. `None` (unset or unnormalisable
+        // `base_url`) skips the gate — the client build inside
+        // the claim faults Terminal on the same inputs, so
+        // skipping never admits a claim the client would reject
+        // differently (see `llm_circuit` module doc).
+        let llm_origin: Option<String> = cfg
+            .llm
+            .base_url
+            .as_deref()
+            .and_then(crate::llm::capabilities::normalise_origin);
+        let mut processed_review: u32 = 0;
+
+        'review_dispatch: loop {
+            // Per-tick review claim cap: bounds how
+            // many review entries one tick will claim. 0 ==
+            // unbounded, mirroring `max_issues_per_tick`.
+            if max_reviews_per_tick != 0 && processed_review >= max_reviews_per_tick {
+                break 'review_dispatch;
+            }
+            // 6.5a.1. Acquire the next eligible review entry under
+            //         the scheduler lock.
+            let run_id_candidate = Ulid::generate().to_string();
+            let store_clone = Arc::clone(&review_store);
+            let clock_now = services.clock.now();
+            let claimed = match LeaderToken::with_lock(state_dir, || {
+                store_clone.acquire_next_review(&run_id_candidate, std::process::id(), clock_now)
+            })? {
+                Some(c) => c,
+                None => break 'review_dispatch,
+            };
+            // Count the claim immediately (same discipline as the
+            // issue arm): circuit-blocked and pool-saturated entries
+            // still consume quota so a flood cannot starve real work.
+            processed_review += 1;
+
+            // 6.5a.2. Circuit-breaker probe (same shape as the issue
+            //         arm, keyed on the repository full name).
+            let repo_key = claimed.entry.target.repository.full_name();
+            let (repo_admit, provider_admit, llm_admission) = {
+                let store = circuit_store.lock().map_err(|_| {
+                    CaduceusError::Other("circuit mutex poisoned during review admit".into())
+                })?;
+                let llm_admission = match &llm_origin {
+                    Some(origin) => {
+                        Some(llm_circuit::admit(&store, services.clock.as_ref(), origin)?)
+                    }
+                    None => None,
+                };
+                (
+                    store.try_admit("repository", &repo_key, services.clock.as_ref())?,
+                    store.try_admit("provider", "github", services.clock.as_ref())?,
+                    llm_admission,
+                )
+            };
+
+            let circuit_blocked = matches!(
+                (&repo_admit, &provider_admit),
+                (
+                    AdmissionResult::CircuitOpen { .. } | AdmissionResult::MaxDegradedAgeExceeded,
+                    _
+                ) | (
+                    _,
+                    AdmissionResult::CircuitOpen { .. } | AdmissionResult::MaxDegradedAgeExceeded
+                )
+            );
+
+            if circuit_blocked {
+                let log_path = state_dir.join("processor.log");
+                let mut guard = ReviewRunGuard::new(
+                    claimed.claim.clone(),
+                    Arc::clone(&review_store),
+                    log_path,
+                    claimed.entry.target.clone(),
+                    review_runner.clone(),
+                );
+                let err = CaduceusError::CircuitOpen {
+                    scope: "repository",
+                    scope_id: repo_key.clone(),
+                    retry_after: 1800,
+                    probe_in_flight: false,
+                };
+                let class = classify_error(&err);
+                let outcome =
+                    handle_review_infra_or_retry(cfg.clone(), &mut guard, &err, class).await?;
+                let _ = outcome;
+                if last_error.is_none() {
+                    last_error = Some(err);
+                }
+                continue 'review_dispatch;
+            }
+
+            // 6.5a.2b. LLM-provider circuit (#615): same requeue
+            // contract as the legacy scopes, but the synthesized
+            // error carries the actual admission detail (origin
+            // scope_id, retry_after, probe_in_flight) instead of
+            // hardcoded constants. After K consecutive failed
+            // probes the claim sweeps to NeedsAttention instead
+            // of requeueing (slice 3, hybrid D4).
+            let llm_probing = match &llm_admission {
+                None => false,
+                Some(llm_circuit::LlmAdmission::Go { probing }) => *probing,
+                Some(llm_circuit::LlmAdmission::Exhausted {
+                    retry_after,
+                    consecutive_failures,
+                    last_failure_at,
+                    opened_at,
+                }) => {
+                    let origin = llm_origin
+                        .as_deref()
+                        .expect("LLM Exhausted implies an origin was checked");
+                    let log_path = state_dir.join("processor.log");
+                    let mut guard = ReviewRunGuard::new(
+                        claimed.claim.clone(),
+                        Arc::clone(&review_store),
+                        log_path,
+                        claimed.entry.target.clone(),
+                        review_runner.clone(),
+                    );
+                    let err = CaduceusError::CircuitOpen {
+                        scope: llm_circuit::LLM_PROVIDER_SCOPE,
+                        scope_id: origin.to_string(),
+                        retry_after: *retry_after,
+                        probe_in_flight: false,
+                    };
+                    let error_text = err.to_string();
+                    crate::runtime::audit::emit_needs_attention(
+                        llm_circuit::LLM_PROVIDER_SCOPE,
+                        origin,
+                        "llm_circuit_exhausted",
+                        &crate::scheduler::circuit::ExhaustedEntry {
+                            scope: llm_circuit::LLM_PROVIDER_SCOPE.to_string(),
+                            scope_id: origin.to_string(),
+                            consecutive_failures: *consecutive_failures,
+                            last_failure_at: *last_failure_at,
+                            opened_at: *opened_at,
+                        },
+                    );
+                    guard
+                        .finish_needs_attention(
+                            &error_text,
+                            "llm_circuit_exhausted",
+                            "LLM provider unreachable after repeated failed probes; \
+                             fix the endpoint or config, then requeue the entry",
+                        )
+                        .await?;
+                    if last_error.is_none() {
+                        last_error = Some(err);
+                    }
+                    continue 'review_dispatch;
+                }
+                Some(llm_circuit::LlmAdmission::Skip {
+                    retry_after,
+                    probe_in_flight,
+                }) => {
+                    let origin = llm_origin
+                        .as_deref()
+                        .expect("LLM Skip implies an origin was checked");
+                    let log_path = state_dir.join("processor.log");
+                    let mut guard = ReviewRunGuard::new(
+                        claimed.claim.clone(),
+                        Arc::clone(&review_store),
+                        log_path,
+                        claimed.entry.target.clone(),
+                        review_runner.clone(),
+                    );
+                    let err = CaduceusError::CircuitOpen {
+                        scope: llm_circuit::LLM_PROVIDER_SCOPE,
+                        scope_id: origin.to_string(),
+                        retry_after: *retry_after,
+                        probe_in_flight: *probe_in_flight,
+                    };
+                    let class = classify_error(&err);
+                    let outcome =
+                        handle_review_infra_or_retry(cfg.clone(), &mut guard, &err, class).await?;
+                    let _ = outcome;
+                    if last_error.is_none() {
+                        last_error = Some(err);
+                    }
+                    continue 'review_dispatch;
+                }
+            };
+
+            // 6.5a.3. Admit the entry to the worker pool. Review
+            //         claims MUST NOT bypass `pool.admit` — the
+            //         shared pool enforces `in_flight <=
+            //         worker_parallelism`, at most
+            //         `per_repo_parallelism` concurrent targets per
+            //         repo, and host-wide per-revision exclusion
+            //         via the lease keyed by this exact
+            //         `(repo, PR, head_sha)` (#578 / SCHED-001).
+            //         Distinct PRs/revisions of one repo therefore
+            //         overlap up to the per-repo cap; the identical
+            //         revision is refused (requeued), never run
+            //         twice concurrently.
+            let lease_key = format!(
+                "repo:{}",
+                crate::state::review::review_queue_key(&claimed.entry.target)
+            );
+            let admit = match pool.admit(&lease_key, &repo_key).await {
+                Ok(a) => a,
+                Err(err) => {
+                    // PoolSaturated / DrainTimeout is an
+                    // infrastructure failure: requeue with backoff
+                    // and continue the drain (mirror of the issue
+                    // arm).
+                    let log_path = state_dir.join("processor.log");
+                    let mut guard = ReviewRunGuard::new(
+                        claimed.claim.clone(),
+                        Arc::clone(&review_store),
+                        log_path,
+                        claimed.entry.target.clone(),
+                        review_runner.clone(),
+                    );
+                    let class = classify_error(&err);
+                    let outcome =
+                        handle_review_infra_or_retry(cfg.clone(), &mut guard, &err, class).await?;
+                    let _ = outcome;
+                    if last_error.is_none() {
+                        last_error = Some(err);
+                    }
+                    continue 'review_dispatch;
+                }
+            };
+
+            // 6.5a.4. Spawn `run_review_claim` into the SAME JoinSet.
+            let log_path = state_dir.join("processor.log");
+            let guard = ReviewRunGuard::new(
+                claimed.claim.clone(),
+                Arc::clone(&review_store),
+                log_path,
+                claimed.entry.target.clone(),
+                review_runner.clone(),
+            );
+            let services_for_task = Arc::clone(&services);
+            let store_for_task = Arc::clone(&review_store);
+            let client_for_task = Arc::clone(&client);
+            let cfg_for_task = cfg.clone();
+            let cancellation_for_task = cancellation.clone();
+            let resolve_remote_for_task = Arc::clone(&resolve_remote);
+            let llm_binding_for_task =
+                llm_origin
+                    .as_ref()
+                    .map(|origin| llm_circuit::LlmProbeBinding {
+                        store: Arc::clone(&circuit_store),
+                        origin: origin.clone(),
+                        probing: llm_probing,
+                    });
+
+            set.spawn(async move {
+                let mut guard = guard;
+                let mut task_http_status: Option<u16> = None;
+                let outcome = run_review_claim(
+                    cfg_for_task,
+                    &services_for_task,
+                    client_for_task,
+                    store_for_task.as_ref(),
+                    claimed,
+                    &mut guard,
+                    cancellation_for_task,
+                    &mut task_http_status,
+                    // The Admission RAII guard rides into the task so
+                    // the pool permit is held for the worker's full
+                    // lifetime (per-task admission contract).
+                    admit,
+                    resolve_remote_for_task,
+                    llm_binding_for_task,
+                )
+                .await;
+                (outcome, task_http_status)
+            });
+
+            // 6.5a.5. Same JoinSet cap as the issue arm.
+            if set.len() >= worker_parallelism {
+                if let Some(joined) = set.join_next().await {
+                    fold_joined(
+                        joined,
+                        &mut http_status,
+                        &mut last_error,
+                        "review worker task join error",
+                    );
+                }
+            }
+        }
+
+        // 6.5b. Quarantine orphan sweep: the
+        //      crash-recovery backstop for per-PR fork-quarantine
+        //      clones. A clone whose review queue key
+        //      (`owner/repo#pr@head_sha`) is not in any queued or
+        //      in-progress review entry is removed with a forensic
+        //      `.removed` marker — the guard normally removes clones
+        //      at terminal status; this sweep catches clones whose
+        //      daemon crashed before the guard ran. Best-effort:
+        //      log-and-continue, never aborts the tick.
+        let active_keys: Vec<String> = match review_store.review_queue_snapshot() {
+            Ok(snapshot) => snapshot
+                .entries
+                .values()
+                .filter(|entry| entry.phase.is_active())
+                .map(|entry| crate::state::review::review_queue_key(&entry.target))
+                .collect(),
+            Err(err) => {
+                tracing::warn!(
+                    error = %err,
+                    "review quarantine sweep: queue snapshot failed; skipping sweep"
+                );
+                Vec::new()
+            }
+        };
+        let sweep_runner = services.git.runner().clone();
+        match crate::repo::fork_quarantine::ForkQuarantine::sweep(
+            state_dir,
+            &sweep_runner,
+            &active_keys,
+        )
+        .await
+        {
+            Ok(removed) => {
+                if removed > 0 {
+                    info!(removed, "fork quarantine sweep removed orphan clones");
+                }
+            }
+            Err(err) => {
+                tracing::warn!(
+                    error = %err,
+                    "fork quarantine sweep failed; continuing tick"
+                );
+            }
+        }
+    }
+    Ok((http_status, last_error))
+}
