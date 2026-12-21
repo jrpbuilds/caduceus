@@ -1155,3 +1155,328 @@ fn h0_tool_run() {
     )
     .expect("report json written");
 }
+
+// --- PR-H5a full (AGG-1..7): provenance consumption pins ---
+// Provenance is read as stamped, never recomputed; image
+// fields cross-tabulate per cell and never key it; B3
+// verdict math is unchanged by provenance presence.
+
+fn rep64(s: &str) -> String {
+    s.repeat(64)
+}
+
+fn prov(
+    version: u64,
+    binary: Option<&str>,
+    regime: Option<&str>,
+    image: Option<&str>,
+    repo: Option<&str>,
+    pin: Option<&str>,
+) -> Value {
+    let mut extra = json!({ "capture_schema_version": version });
+    if let Some(v) = binary {
+        extra["worker_binary_sha256"] = json!(v);
+    }
+    if let Some(v) = regime {
+        extra["execution_regime"] = json!(v);
+    }
+    if let Some(v) = image {
+        extra["image_digest"] = json!(v);
+    }
+    if let Some(v) = repo {
+        extra["image_repo_digest"] = json!(v);
+    }
+    if let Some(v) = pin {
+        extra["image_pin_digest"] = json!(v);
+    }
+    extra
+}
+
+fn prov_opts(started: &str, extra: Value) -> CapOpts {
+    CapOpts {
+        started: started.to_string(),
+        extra,
+        ..CapOpts::default()
+    }
+}
+
+fn prov_run(run_id: &str, opts: &CapOpts) -> (String, String) {
+    std_run(
+        run_id,
+        opts,
+        100,
+        900,
+        0,
+        &[usage(100, Some(100), None, None, 2)],
+    )
+}
+
+#[test]
+fn agg2_agg7_schema_versions_and_unavailable_cohort() {
+    let tl = timeline(&[
+        (
+            "2026-01-01T00:00:00Z",
+            "in_process",
+            "",
+            "evict_rewrite@160k",
+        ),
+        (
+            "2026-06-01T00:00:00Z",
+            "oci_binary",
+            "",
+            "evict_rewrite@160k",
+        ),
+    ]);
+    let bin = rep64("b");
+    let inputs = vec![
+        prov_run(
+            "prov-jan-v15",
+            &prov_opts(JAN, prov(15, None, None, None, None, None)),
+        ),
+        prov_run(
+            "prov-jul-1",
+            &prov_opts(
+                JUL,
+                prov(16, Some(&bin), Some("oci_binary"), None, None, None),
+            ),
+        ),
+        prov_run(
+            "prov-jul-2",
+            &prov_opts(
+                JUL,
+                prov(16, Some(&bin), Some("oci_binary"), None, None, None),
+            ),
+        ),
+    ];
+    let report = aggregate(&inputs, &tl, &[], &[], &[], &test_params()).expect("aggregate");
+    let inproc = cell(&report, "in_process");
+    assert_eq!(
+        inproc.provenance_unavailable, 1,
+        "AGG-2: unstamped cohort counted"
+    );
+    assert_eq!(
+        inproc.capture_schema_versions,
+        std::collections::BTreeMap::from([(15u64, 1usize)]),
+        "AGG-7: v15 cohort visible in the cell cross-tab"
+    );
+    let oci = cell(&report, "oci_binary");
+    assert_eq!(oci.provenance_unavailable, 0);
+    assert_eq!(
+        oci.capture_schema_versions,
+        std::collections::BTreeMap::from([(16u64, 2usize)]),
+        "AGG-7: v16 cohort visible, not pooled silently"
+    );
+}
+
+#[test]
+fn agg3_regime_mismatch_flagged_cell_not_primary() {
+    let tl = timeline(&[(
+        "2026-01-01T00:00:00Z",
+        "oci_binary",
+        "",
+        "evict_rewrite@160k",
+    )]);
+    let mismatched = vec![prov_run(
+        "prov-mismatch",
+        &prov_opts(
+            JUL,
+            prov(16, Some(&rep64("a")), Some("in_process"), None, None, None),
+        ),
+    )];
+    let report = aggregate(&mismatched, &tl, &[], &[], &[], &test_params()).expect("aggregate");
+    let c = cell(&report, "oci_binary");
+    assert_eq!(c.provenance_timeline_mismatch, 1);
+    assert!(
+        c.flags.iter().any(|f| f == "provenance_timeline_mismatch"),
+        "mismatch flagged on the cell: {:?}",
+        c.flags
+    );
+    let b3 = gate(&report, "B3");
+    assert_eq!(b3.verdict, "unmeasurable");
+    assert!(b3.cell.is_none(), "mismatched cell excluded from primary");
+
+    // Control: the same run stamped with the timeline regime hosts the primary.
+    let clean = vec![prov_run(
+        "prov-mismatch",
+        &prov_opts(
+            JUL,
+            prov(16, Some(&rep64("a")), Some("oci_binary"), None, None, None),
+        ),
+    )];
+    let report = aggregate(&clean, &tl, &[], &[], &[], &test_params()).expect("aggregate");
+    assert_eq!(cell(&report, "oci_binary").provenance_timeline_mismatch, 0);
+    assert!(
+        gate(&report, "B3").cell.is_some(),
+        "clean cell hosts primary"
+    );
+}
+
+#[test]
+fn agg4_straddle_digest_flagged_and_excluded() {
+    let tl = timeline(&[(
+        "2026-01-01T00:00:00Z",
+        "oci_binary",
+        "",
+        "evict_rewrite@160k",
+    )]);
+    let digest = rep64("d");
+    let inputs = vec![
+        prov_run(
+            "prov-straddle-1",
+            &prov_opts(
+                JUL,
+                prov(16, Some(&digest), Some("oci_binary"), None, None, None),
+            ),
+        ),
+        prov_run(
+            "prov-straddle-2",
+            &prov_opts(
+                JUL,
+                prov(16, Some(&digest), Some("in_process"), None, None, None),
+            ),
+        ),
+    ];
+    let report = aggregate(&inputs, &tl, &[], &[], &[], &test_params()).expect("aggregate");
+    assert_eq!(report.provenance_straddle_digests, vec![digest.clone()]);
+    let c = cell(&report, "oci_binary");
+    assert!(
+        c.flags.iter().any(|f| f == "regime:straddle"),
+        "straddling cell flagged: {:?}",
+        c.flags
+    );
+    assert!(
+        gate(&report, "B3").cell.is_none(),
+        "straddling cell not primary"
+    );
+}
+
+#[test]
+fn agg5_image_crosstab_mode_distinct_pin_rate() {
+    let tl = timeline(&[(
+        "2026-01-01T00:00:00Z",
+        "oci_binary",
+        "",
+        "evict_rewrite@160k",
+    )]);
+    let bin = rep64("b");
+    let img_x = format!("sha256:{}", rep64("d"));
+    let img_y = format!("sha256:{}", rep64("e"));
+    let pin = format!("sha256:{}", rep64("c"));
+    let repo_match = format!("registry.example/worker@sha256:{}", rep64("c"));
+    let repo_other = format!("registry.example/worker@sha256:{}", rep64("f"));
+    let inputs = vec![
+        prov_run(
+            "prov-img-1",
+            &prov_opts(
+                JUL,
+                prov(
+                    16,
+                    Some(&bin),
+                    Some("oci_binary"),
+                    Some(&img_x),
+                    Some(&repo_match),
+                    Some(&pin),
+                ),
+            ),
+        ),
+        prov_run(
+            "prov-img-2",
+            &prov_opts(
+                JUL,
+                prov(
+                    16,
+                    Some(&bin),
+                    Some("oci_binary"),
+                    Some(&img_x),
+                    Some(&repo_other),
+                    Some(&pin),
+                ),
+            ),
+        ),
+        prov_run(
+            "prov-img-3",
+            &prov_opts(
+                JUL,
+                prov(16, Some(&bin), Some("oci_binary"), Some(&img_y), None, None),
+            ),
+        ),
+    ];
+    let report = aggregate(&inputs, &tl, &[], &[], &[], &test_params()).expect("aggregate");
+    let c = cell(&report, "oci_binary");
+    assert_eq!(c.image_digest_mode.as_deref(), Some(img_x.as_str()));
+    assert_eq!(c.image_digest_distinct, 2);
+    assert_eq!(c.pin_match_rate, Some(0.5), "1 of 2 stamped pairs match");
+    assert_eq!(
+        c.key.engine_regime, "oci_binary",
+        "image never keys the cell"
+    );
+}
+
+#[test]
+fn agg6_absence_causes_distinguished() {
+    let tl = timeline(&[
+        (
+            "2026-01-01T00:00:00Z",
+            "in_process",
+            "",
+            "evict_rewrite@160k",
+        ),
+        (
+            "2026-06-01T00:00:00Z",
+            "oci_binary",
+            "",
+            "evict_rewrite@160k",
+        ),
+    ]);
+    let image = format!("sha256:{}", rep64("d"));
+    let inputs = vec![
+        // OCI regime: image present, binary stamp absent.
+        prov_run(
+            "prov-agg6-oci",
+            &prov_opts(
+                JUL,
+                prov(16, None, Some("oci_binary"), Some(&image), None, None),
+            ),
+        ),
+        // In-process regime with an image stamp: anomaly.
+        prov_run(
+            "prov-agg6-inproc",
+            &prov_opts(
+                JAN,
+                prov(
+                    16,
+                    Some(&rep64("a")),
+                    Some("in_process"),
+                    Some(&image),
+                    None,
+                    None,
+                ),
+            ),
+        ),
+    ];
+    let report = aggregate(&inputs, &tl, &[], &[], &[], &test_params()).expect("aggregate");
+    let oci = cell(&report, "oci_binary");
+    assert_eq!(oci.worker_stamp_missing, 1);
+    assert_eq!(oci.provenance_unavailable, 1);
+    let inproc = cell(&report, "in_process");
+    assert_eq!(inproc.in_process_with_image_anomaly, 1);
+    assert_eq!(inproc.worker_stamp_missing, 0);
+}
+
+#[test]
+fn agg_b3_math_unchanged_by_provenance_fields() {
+    let tl = base_timeline();
+    let plain = vec![prov_run("b3-plain", &CapOpts::default())];
+    let stamped_opts = prov_opts(
+        JAN,
+        prov(16, Some(&rep64("a")), Some("in_process"), None, None, None),
+    );
+    let stamped = vec![prov_run("b3-plain", &stamped_opts)];
+    let r1 = aggregate(&plain, &tl, &[], &[], &[], &test_params()).expect("aggregate plain");
+    let r2 = aggregate(&stamped, &tl, &[], &[], &[], &test_params()).expect("aggregate stamped");
+    assert_eq!(
+        serde_json::to_value(&r1.gates).expect("gates plain"),
+        serde_json::to_value(&r2.gates).expect("gates stamped"),
+        "B3 verdict math identical with provenance present (PR1-segment shape)"
+    );
+}
