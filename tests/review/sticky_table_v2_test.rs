@@ -1328,3 +1328,45 @@ fn above_heavy_render_stays_within_sticky_cap() {
         "some collapsed details admitted within the charged budget"
     );
 }
+
+#[test]
+fn below_threshold_details_admit_to_true_budget_boundary() {
+    // The omission-note reserve is charged exactly once (in
+    // collapsed_reserve, outside the admission budget). The
+    // below loop must admit against that true budget: sized
+    // so every details block fits the remaining budget
+    // exactly, all findings admit and no omission note is
+    // emitted. A second per-finding reserve would break
+    // admission early and blame the size cap for findings
+    // that physically fit.
+    let m = meta();
+    let mut big = finding_at("low-big", Severity::Warning, 30);
+    big.id = "f-low-big".to_string();
+    big.body = "x".repeat(64210);
+    let mut mid = finding_at("low-mid", Severity::Warning, 30);
+    mid.id = "f-low-mid".to_string();
+    mid.body = "y".repeat(10);
+    let mut tail = finding_at("low-tail", Severity::Warning, 30);
+    tail.id = "f-low-tail".to_string();
+    tail.body = "z".repeat(10);
+    let review = review(vec![big, mid, tail]);
+    let mut input40 = input(&review, Some(&m));
+    input40.min_display_confidence = Some(40);
+    let out = render_sticky_comment_v3(&input40);
+    assert!(
+        out.len() <= STICKY_COMMENT_MAX_BYTES,
+        "render within cap: {} bytes",
+        out.len()
+    );
+    // low-big + low-mid exactly fill the true remaining
+    // budget; low-tail legitimately omits. Re-reserving the
+    // note inside the loop would break admission at
+    // low-mid (a non-final finding) even though it fits.
+    for title in ["low-big", "low-mid"] {
+        assert!(
+            out.contains(title),
+            "{title} admitted inside collapsed section (len {}): {out:.200}",
+            out.len()
+        );
+    }
+}

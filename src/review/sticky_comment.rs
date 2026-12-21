@@ -1372,14 +1372,12 @@ pub fn render_sticky_comment_v3(input: &RenderInputV3<'_>) -> String {
         // only when units were actually emitted.
         let mut budget = remaining.saturating_sub(if units.is_empty() { 0 } else { units_cost });
         let mut admitted = 0usize;
-        for (index, finding) in below.iter().enumerate() {
+        // The omission note is already reserved once, in
+        // collapsed_reserve outside this budget; charging it
+        // again here would drop findings that fit.
+        for finding in below.iter() {
             let details = render_finding_details_v3(finding, link);
-            let note_reserve = if index + 1 < below.len() {
-                COLLAPSED_NOTE_RESERVE
-            } else {
-                0
-            };
-            if details.len() + note_reserve > budget {
+            if details.len() > budget {
                 break;
             }
             out.push_str(&details);
