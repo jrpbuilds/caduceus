@@ -1598,6 +1598,8 @@ fn run_row_folds_all_stage_usage() {
         synth_ms: None,
         route_class: String::new(),
         system_template_sha256: String::new(),
+        worker_binary_sha256: None,
+        image_digest: None,
     };
     let row = build_run_row(
         case,

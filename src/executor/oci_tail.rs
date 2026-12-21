@@ -640,15 +640,26 @@ pub fn persist_envelope_capture(
     review_run_id: &str,
     route_class: &str,
     prep_timings: Option<PrepTimings>,
+    image_digest: Option<&str>,
 ) -> CapturePersist {
     // Host-known echoes (H0-ECHO): `route_class` derives from the
     // host config (the container value, built from forwarded env,
     // may be empty or diverge — host wins when it has a value),
     // and prep timings were measured host-side where prep ran.
     // Container-stamped stage/lane timings stay worker-reported.
+    // PR-H5a minimal: `image_digest` is the acquired
+    // runtime-inspection id threaded from the executor; the
+    // host stamps it when present (worker assembly leaves it
+    // `None`). `worker_binary_sha256` is deliberately NOT
+    // re-stamped here — the worker stamped its own exe at
+    // assembly, and a daemon-side overwrite would misrecord
+    // the binary in exactly the skew case provenance catches.
     let mut host_stamped = capture.clone();
     if !route_class.is_empty() {
         host_stamped.route_class = route_class.to_string();
+    }
+    if let Some(digest) = image_digest.filter(|value| !value.is_empty()) {
+        host_stamped.image_digest = Some(digest.to_string());
     }
     if let Some(timings) = prep_timings {
         host_stamped.prep_ms = Some(timings.prep_ms);

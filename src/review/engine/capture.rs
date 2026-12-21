@@ -94,6 +94,11 @@ use crate::review::{
 /// on the record, `system_message_sha256` on each stats row;
 /// serde-defaulted, skip-at-empty — empty = pre-stamp
 /// cohort, read as `hash_unavailable` by the aggregator);
+/// v15 also carries the minimal PR-H5a provenance stamps
+/// (`worker_binary_sha256` stamped at assembly from the
+/// assembling process's own exe, `image_digest` host-stamped
+/// under OCI at envelope persist; both serde-defaulted
+/// `Option`, absent = unstamped / no image in regime);
 /// the current assignment is 15.
 pub const CAPTURE_SCHEMA_VERSION: u32 = 15;
 /// Capture directory name under the daemon state dir.
@@ -294,6 +299,57 @@ pub struct CaptureRecord {
     /// assembly-time stamping equals prime-build stamping).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub system_template_sha256: String,
+    /// Provenance stamp (PR-H5a minimal, v15): sha256 hex of
+    /// the binary that ran this review, stamped at assembly
+    /// by the assembling process itself — the worker under
+    /// OCI (assembly runs in the container), the daemon
+    /// in-process (one binary serves both roles there). The
+    /// host persist seam never overwrites it: a daemon-side
+    /// re-stamp under OCI would record the wrong binary in
+    /// exactly the skew case provenance exists to catch.
+    /// `None` = unstamped (pre-stamp row, or exe unreadable
+    /// at stamp time — never fabricated).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker_binary_sha256: Option<String>,
+    /// Acquired OCI image identity (PR-H5a minimal, v15):
+    /// the runtime-inspection image id of the image the
+    /// worker ran in, host-stamped at envelope persist from
+    /// the executor's acquisition facts. Distinct from the
+    /// configured image pin (never guessed from config).
+    /// `None` in-process (no image in regime), on
+    /// pre-stamp rows, and whenever no acquired digest was
+    /// threaded to the persist seam.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_digest: Option<String>,
+}
+
+/// Process-lifetime cache for [`worker_binary_sha256`]: the
+/// running binary cannot change identity under a live
+/// process, so the exe is hashed once per process.
+fn worker_binary_sha256_cached() -> Option<String> {
+    use std::sync::OnceLock;
+    static CACHE: OnceLock<Option<String>> = OnceLock::new();
+    CACHE.get_or_init(worker_binary_sha256_uncached).clone()
+}
+
+/// Streaming sha256 hex of the current executable, `None`
+/// on any IO failure (stamp degrades to unstamped, never
+/// fails the capture).
+fn worker_binary_sha256_uncached() -> Option<String> {
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+    let exe = std::env::current_exe().ok()?;
+    let mut file = std::fs::File::open(exe).ok()?;
+    let mut hasher = Sha256::new();
+    let mut buffer = [0u8; 64 * 1024];
+    loop {
+        match file.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(read) => hasher.update(&buffer[..read]),
+            Err(_) => return None,
+        }
+    }
+    Some(hex::encode(hasher.finalize()))
 }
 
 /// Leg-weight reporting stage in force until the enforcement
@@ -1129,6 +1185,13 @@ pub fn assemble_capture(input: CaptureAssembly<'_>) -> CaptureRecord {
         // J-7d template stamp: pure function of this
         // binary's template constants (see the field doc).
         system_template_sha256: super::finder::system_template_sha256(),
+        // PR-H5a minimal provenance: this process ran the
+        // engine (daemon in-process, worker under OCI), so
+        // its own exe is the worker binary. The image
+        // digest is host-known and stamped at envelope
+        // persist; assembly never guesses it.
+        worker_binary_sha256: worker_binary_sha256_cached(),
+        image_digest: None,
     }
 }
 
@@ -1286,6 +1349,12 @@ pub fn assemble_partial_capture(input: PartialCaptureAssembly<'_>) -> CaptureRec
         // their prime from these bytes); per-lane message
         // stamps ride the tapped stats rows.
         system_template_sha256: super::finder::system_template_sha256(),
+        // PR-H5a partial rule: the assembling process ran
+        // the completed lanes, so it stamps its own exe
+        // (worker-side partial = worker hash, never a
+        // surviving host's); unreadable exe = unstamped.
+        worker_binary_sha256: worker_binary_sha256_cached(),
+        image_digest: None,
     }
 }
 

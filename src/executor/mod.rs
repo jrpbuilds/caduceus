@@ -132,6 +132,12 @@ pub struct ExecutorSpec {
 pub struct ExecutorOutcome {
     pub outcome: SupervisorOutcome,
     pub result_path: PathBuf,
+    /// Acquired OCI image identity (runtime-inspection image
+    /// id) threaded from acquisition to the host capture
+    /// persist seam (PR-H5a minimal); `None` in regimes
+    /// with no image (TrustedHost) — never the configured
+    /// pin guessed host-side.
+    pub image_digest: Option<String>,
 }
 
 /// Which execution mode the daemon uses to dispatch workers.

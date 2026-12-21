@@ -3273,6 +3273,8 @@ fn strip_v15_echoes(value: &mut serde_json::Value, version: u64) {
         "synth_ms",
         "route_class",
         "system_template_sha256",
+        "worker_binary_sha256",
+        "image_digest",
     ] {
         obj.remove(key);
     }
@@ -3412,6 +3414,14 @@ fn e1_old_rows_decode_with_echo_defaults() {
         assert_eq!(
             decoded.system_template_sha256, "",
             "{label} template hash unstamped (hash_unavailable cohort)"
+        );
+        assert_eq!(
+            decoded.worker_binary_sha256, None,
+            "{label} worker binary unstamped (pre-stamp cohort)"
+        );
+        assert_eq!(
+            decoded.image_digest, None,
+            "{label} image digest unstamped (pre-stamp cohort)"
         );
         for row in &decoded.finder_lane_loop_stats {
             assert_eq!(row.tool_exec_ms, None, "{label} lane ms unstamped");
@@ -3823,4 +3833,83 @@ fn e21_pre_stamp_cohorts_decode_empty_and_stay_absent() {
         !row_text.contains("system_message_sha256"),
         "unstamped message hash stays absent: {row_text}"
     );
+}
+
+/// E23 (PR-H5a minimal): assembled captures stamp the
+/// assembling process's own binary digest (recomputed
+/// independently here from `current_exe`) on both the
+/// completed and partial paths; `image_digest` stays
+/// `None` at assembly (host-stamped under OCI only, never
+/// guessed). Pre-stamp rows decode `None` (E1 half above).
+#[test]
+fn e23_worker_binary_stamped_at_assembly() {
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+
+    fn current_exe_sha256() -> String {
+        let exe = std::env::current_exe().expect("current exe");
+        let mut file = std::fs::File::open(&exe).expect("open current exe");
+        let mut hasher = Sha256::new();
+        let mut buffer = [0u8; 64 * 1024];
+        loop {
+            let read = file.read(&mut buffer).expect("read current exe");
+            if read == 0 {
+                break;
+            }
+            hasher.update(&buffer[..read]);
+        }
+        hex::encode(hasher.finalize())
+    }
+
+    let expected = current_exe_sha256();
+    let record = empty_record();
+    assert_eq!(
+        record.worker_binary_sha256.as_deref(),
+        Some(expected.as_str()),
+        "completed assembly stamps the assembling binary"
+    );
+    assert_eq!(
+        record.image_digest, None,
+        "image digest is never guessed at assembly"
+    );
+    let text = serde_json::to_string(&record).expect("serialise record");
+    assert!(
+        text.contains(&format!("\"worker_binary_sha256\":\"{expected}\"")),
+        "worker binary stamp rides the wire: {text}"
+    );
+    assert!(
+        !text.contains("image_digest"),
+        "unstamped image digest stays absent: {text}"
+    );
+
+    // Partial rule: the assembling (engine-running) process
+    // stamps its own exe; no surviving-host substitution.
+    let truncated = no_truncation();
+    let partial = assemble_partial_capture(PartialCaptureAssembly {
+        run_id: ulid::Ulid::generate().to_string(),
+        started_at: None,
+        finished_at: None,
+        lane_usage: &[],
+        lane_skips: &[],
+        lane_failures: &[],
+        finder_drops: &[],
+        lane_loop_stats: &[],
+        truncated: &truncated,
+        suspect_decode_failures: 0,
+        secret: None,
+        review_token_ceiling: 0,
+        bucket_token_wall: 0,
+        review_usd_ceiling_micro: 0,
+        pooled_judged_micro_usd: 0,
+        leg_weight_stage: String::new(),
+        leg_weight_stamp: caduceus::review::engine::capture::LegWeightStamp::default(),
+        prep_timings: None,
+        route_class: String::new(),
+    });
+    assert_eq!(
+        partial.worker_binary_sha256.as_deref(),
+        Some(expected.as_str()),
+        "partial assembly stamps the assembling binary"
+    );
+    assert_eq!(partial.image_digest, None);
 }
