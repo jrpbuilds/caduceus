@@ -5,6 +5,10 @@
 # Usage:
 #   bash scripts/check-commits.sh <git-range>
 #
+# Length is measured on the authored subject: a single trailing
+# " (#NNN)" squash suffix GitHub appended is stripped before the
+# 80-char check; the authored subject itself must still be ≤80.
+#
 # Exit codes:
 #   0 — all subjects pass
 #   1 — one or more subjects violate the policy
@@ -22,6 +26,9 @@ readonly MAX_LEN=80
 # the AGENTS.md contract faithfully without false positives.
 readonly RE='^(build|chore|ci|docs|feat|fix|perf|refactor|style|test)\([a-z0-9_-]+\)!?: [a-z].*$'
 readonly TRAILING_PERIOD_RE='\.$'
+# GitHub appends " (#NNN)" to squash-merge subjects on main. The capture
+# group is greedy, so only the single trailing suffix is stripped.
+readonly PR_SUFFIX_RE='^(.*) \(#[0-9]+\)$'
 
 if [ "$#" -ne 1 ] || [ -z "$1" ]; then
   echo "usage: check-commits.sh <git-range>" >&2
@@ -35,8 +42,16 @@ while IFS= read -r line; do
   hash="${line%% *}"
   subject="${line#* }"
 
-  if [ "${#subject}" -gt "${MAX_LEN}" ]; then
-    echo "::error file=${hash},line=1,title=Commit length::Subject exceeds 80 characters (${#subject} chars)"
+  # Measure the authored subject for the length limit: strip a single
+  # trailing " (#NNN)" suffix GitHub added, leaving any other
+  # parenthetical (not at the end, or without digits) untouched.
+  authored_subject="${subject}"
+  if [[ "${authored_subject}" =~ ${PR_SUFFIX_RE} ]]; then
+    authored_subject="${BASH_REMATCH[1]}"
+  fi
+
+  if [ "${#authored_subject}" -gt "${MAX_LEN}" ]; then
+    echo "::error file=${hash},line=1,title=Commit length::Subject exceeds 80 characters (${#authored_subject} chars)"
     failures=$((failures + 1))
   fi
 

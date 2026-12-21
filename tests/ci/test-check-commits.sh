@@ -79,6 +79,16 @@ run_case 0 "feat(api)!: breaking api change" "valid breaking change subject"
 run_case 0 "fix(scheduler): add max_issues_per_tick (closes #108)" "valid subject with closes ref"
 run_case 0 "feat(ci): add check-commits.sh script for commit subject validation" "valid subject with .sh filename"
 
+# GitHub appends " (#NNN)" to squash subjects; the authored subject
+# alone must fit within 80 chars. Lengths below count the full subject.
+run_case 0 "test(review): pin fetched-cache USD stamps across engine, worker, and doctor (#892)" "76-char authored subject + (#892) suffix (83 chars total)"
+run_case 0 "test(review): pin fetched-cache USD stamps across engine, worker, and doctor xyz (#892)" "80-char authored subject + (#892) suffix (87 chars total)"
+run_case 1 "test(review): pin fetched-cache USD stamps across engine, worker, and doctor xyzw" "81-char authored subject without suffix"
+run_case 1 "test(review): pin fetched-cache USD stamps across engine, worker, and doctor xyzw (#892)" "81-char authored subject + (#892) suffix (88 chars total)"
+run_case 1 "test(review): pin fetched-cache USD stamps across engine, worker, and doctor (#892) xyz" "PR-style suffix not at end is counted (87 chars total)"
+run_case 1 "test(review): pin fetched-cache USD stamps across engine, worker, and doctor (#abc)" "non-digit parenthetical at end is counted (83 chars total)"
+run_case 1 "test(review): pin fetched-cache USD stamps across engine, worker, and doctor (#1) (#892)" "only single trailing PR suffix stripped (81 chars remain)"
+
 # Bad cases
 run_case 1 "Refactor: remove planning scaffolding and simplify Rust implementation across src/ (#85)" "historical violation: uppercase type, missing scope, length"
 run_case 1 "fix: simple fix" "missing scope"
