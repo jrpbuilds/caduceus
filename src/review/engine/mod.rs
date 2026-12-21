@@ -520,6 +520,7 @@ pub async fn run_engine<C: ChatClient>(
                             pool_inner.as_deref(),
                             &*tool_executor,
                             tool_batching.then_some(&batch_ctx),
+                            None,
                         )
                         .await
                     } else {

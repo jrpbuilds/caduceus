@@ -639,6 +639,10 @@ name = "lab_soak_test"
 path = "tests/eval/lab_soak_test.rs"
 
 [[test]]
+name = "lab_taps_test"
+path = "tests/eval/lab_taps_test.rs"
+
+[[test]]
 name = "capture_test"
 path = "tests/review/capture_test.rs"
 
