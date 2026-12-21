@@ -1,10 +1,11 @@
 //! Budgeted finder tool loop (Phase 1 §1.5).
 //!
 //! Rounds, calls, tool bytes, total tokens, and wall-clock
-//! all bound the loop (bucketed by diff size; see below); older
-//! retained tool results are truncated in the resent history
-//! so per-round prompt growth plateaus instead of compounding
-//! quadratically. Cancellation is checked between rounds
+//! all bound the loop (bucketed by diff size; see below);
+//! tool results are diet-shaped append-only at ingest
+//! (#745 2a) — newly appended results may be truncated
+//! before their first send, but already-sent history is
+//! never rewritten. Cancellation is checked between rounds
 //! and calls.
 //! Enforcement is cooperative: an in-flight LLM request is not
 //! selected against the cancel token, so one request can

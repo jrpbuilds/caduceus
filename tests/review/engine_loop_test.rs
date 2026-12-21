@@ -1154,7 +1154,7 @@ async fn growth_interleaved_rereads_complete_cleanly() {
 }
 
 #[tokio::test]
-async fn reread_after_diet_truncation_is_excused() {
+async fn reread_after_append_only_shaping_counts_as_repeat() {
     // CAD-66 A1 under #745 2a shaping: six distinct reads
     // fill the retained window, but append-only shaping
     // never rewrites the first big0 serve (kept verbatim at
@@ -5092,7 +5092,7 @@ async fn t5e_forced_final_stamp_schema_zero_diet_false() {
 /// row keeps the same prime prefix and a positive schema
 /// stamp (contrast the forced-final row's schema 0 above).
 /// The six-reads-plus-re-read shape mirrors
-/// `reread_after_diet_truncation_is_excused`.
+/// `reread_after_append_only_shaping_counts_as_repeat`.
 #[tokio::test]
 async fn t5e_diet_stamp_stays_false_under_append_only_shaping() {
     let root = tempdir("loop-t5e-diet");

@@ -698,9 +698,11 @@ pub struct TokenUsage {
     pub prompt_history_bytes: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt_schema_bytes: Option<u32>,
-    /// Whether the diet pass rewrote at least one newly-dieted
-    /// tool result immediately before this send (T5e hook for
-    /// the diet-rewrite miss share; loop rounds only).
+    /// Whether the diet pass shaped at least one newly
+    /// appended tool result on its first pass immediately
+    /// before this send (T5e hook; append-only since #745
+    /// 2a — already-sent history never rewrites; loop
+    /// rounds only).
     #[serde(default, skip_serializing_if = "bool_is_false")]
     pub diet_rewrote_before_send: bool,
 }
