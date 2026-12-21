@@ -1597,6 +1597,7 @@ fn run_row_folds_all_stage_usage() {
         verifier_ms: None,
         synth_ms: None,
         route_class: String::new(),
+        system_template_sha256: String::new(),
     };
     let row = build_run_row(
         case,

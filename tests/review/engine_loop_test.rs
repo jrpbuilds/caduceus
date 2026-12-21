@@ -5959,3 +5959,141 @@ async fn e18_partial_round_folds_executed_subset() {
     );
     assert_eq!(stats.executed_calls, 1);
 }
+
+/// E22 (J-7d): engine captures stamp both hashes at
+/// prime-build — template at run level, message per lane
+/// (tool-loop and single-shot lanes alike) — recomputed
+/// exactly from the assembled system bytes, with the
+/// operator instruction excluded: an instructed prime
+/// hashes to the same stamps as an uninstructed one, and
+/// never to the hash of the instructed system text.
+#[tokio::test]
+async fn e22_hash_stamps_at_prime_build_operator_excluded() {
+    use caduceus::review::engine::finder::{
+        build_messages, system_message_sha256, system_template_sha256,
+    };
+    use caduceus::review::engine::lanes::{CORRECTNESS_LANE, SECURITY_LANE};
+    use sha2::{Digest, Sha256};
+
+    fn sha256_hex(text: &str) -> String {
+        hex::encode(Sha256::digest(text.as_bytes()))
+    }
+    fn system_of(messages: &[caduceus::llm::types::ChatMessage]) -> &str {
+        messages[0]
+            .content
+            .as_deref()
+            .expect("prime system message carries content")
+    }
+
+    let root = tempdir("echo-e22-stamps");
+    let h = harness(&root).await;
+    let prep = prep_for(&h).await;
+
+    // Recomputation baseline: with no operator instruction
+    // the assembled system is exactly core‖focus‖schema, so
+    // its sha256 is the per-lane stamp. With an instruction
+    // the assembled system changes (and hashes differently)
+    // while the stamp helper does not move.
+    let plain = build_messages(&prep, None, None, &CORRECTNESS_LANE);
+    assert_eq!(
+        sha256_hex(system_of(&plain)),
+        system_message_sha256(&CORRECTNESS_LANE),
+        "message stamp is sha256 over the assembled system bytes"
+    );
+    let instructed_prime = build_messages(
+        &prep,
+        None,
+        Some("operator secret instruction"),
+        &CORRECTNESS_LANE,
+    );
+    assert_ne!(
+        system_of(&instructed_prime),
+        system_of(&plain),
+        "the operator instruction really is spliced into the prime"
+    );
+    assert_ne!(
+        sha256_hex(system_of(&instructed_prime)),
+        system_message_sha256(&CORRECTNESS_LANE),
+        "stamp never hashes the instructed system text"
+    );
+
+    // Instructed tool-loop run: both stamps populated.
+    let mut instructed = inputs(&h.cfg, LoopBudgets::default());
+    instructed.instruction = Some("operator secret instruction".to_string());
+    let client = FakeClient::laned(
+        vec![json_response("{\"findings\":[]}")],
+        vec![],
+        vec![],
+        vec![],
+    );
+    let (_result, instructed_capture) = run_engine(&client, &prep, &h.tools, &instructed)
+        .await
+        .expect("instructed engine run");
+    assert_eq!(
+        instructed_capture.system_template_sha256,
+        system_template_sha256()
+    );
+    assert_eq!(
+        lane_stats(&instructed_capture, "correctness").system_message_sha256,
+        system_message_sha256(&CORRECTNESS_LANE)
+    );
+    assert_eq!(
+        lane_stats(&instructed_capture, "security").system_message_sha256,
+        system_message_sha256(&SECURITY_LANE),
+        "each lane stamps its own message hash"
+    );
+    assert_ne!(
+        instructed_capture.system_template_sha256,
+        lane_stats(&instructed_capture, "correctness").system_message_sha256,
+        "template and message stamps are distinct hashes"
+    );
+
+    // Uninstructed run: byte-identical stamps (the operator
+    // instruction is excluded from both hashes by rule).
+    let client = FakeClient::laned(
+        vec![json_response("{\"findings\":[]}")],
+        vec![],
+        vec![],
+        vec![],
+    );
+    let (_result, plain_capture) = run_engine(
+        &client,
+        &prep,
+        &h.tools,
+        &inputs(&h.cfg, LoopBudgets::default()),
+    )
+    .await
+    .expect("plain engine run");
+    assert_eq!(
+        plain_capture.system_template_sha256, instructed_capture.system_template_sha256,
+        "template stamp is instruction-invariant"
+    );
+    assert_eq!(
+        lane_stats(&plain_capture, "correctness").system_message_sha256,
+        lane_stats(&instructed_capture, "correctness").system_message_sha256,
+        "message stamp is instruction-invariant"
+    );
+
+    // Single-shot lanes stamp the message hash too.
+    let mut single = inputs(&h.cfg, LoopBudgets::default());
+    single.use_tools = false;
+    single.instruction = Some("operator secret instruction".to_string());
+    let client = FakeClient::laned(
+        vec![json_response("{\"findings\":[]}")],
+        vec![],
+        vec![],
+        vec![],
+    );
+    let (_result, single_capture) = run_engine(&client, &prep, &h.tools, &single)
+        .await
+        .expect("single-shot engine run");
+    assert_eq!(
+        lane_stats(&single_capture, "correctness").system_message_sha256,
+        system_message_sha256(&CORRECTNESS_LANE),
+        "single-shot lanes stamp at their prime-build too"
+    );
+    assert_eq!(
+        single_capture.system_template_sha256,
+        system_template_sha256()
+    );
+}

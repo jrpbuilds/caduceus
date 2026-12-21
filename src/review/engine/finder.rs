@@ -248,6 +248,13 @@ pub struct FinderLoopStats {
     pub batch_saving_ms: Option<u64>,
     /// Rounds that executed ≥1 tool call (E2 companion).
     pub tool_rounds: u32,
+    /// H0-ECHO two-hash stamp (J-7d), per-lane twin of the
+    /// capture stats field: sha256 hex over core pack +
+    /// lane-focus segment + schema section exactly as
+    /// assembled in `build_messages`, operator instruction
+    /// excluded. Stamped at prime-build; empty on synthetic
+    /// rows that never built a prime.
+    pub system_message_sha256: String,
 }
 
 /// Everything one finder pass produced, before dedupe.
@@ -814,6 +821,49 @@ Reply with exactly one JSON object and nothing else:\n\
 Evidence entries are pointers only (path + line range inside the diff); \
 never invent snippet text.";
 
+/// Lane-focus segment exactly as `build_messages` splices it
+/// into the system message (single-sourced so the hash below
+/// can never drift from the assembled bytes).
+fn lane_focus_segment(lane: &LaneDef) -> String {
+    format!("\n\n## Lane focus\n{}", lane.focus_markdown)
+}
+
+/// Lowercase hex sha256 over the concatenation of `parts`
+/// (no separators inserted — callers pass exact wire bytes).
+fn sha256_hex_parts(parts: &[&str]) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    for part in parts {
+        hasher.update(part.as_bytes());
+    }
+    hex::encode(hasher.finalize())
+}
+
+/// Run-level template stamp (J-7d): sha256 hex over
+/// `CORE_PACK.finder_markdown ‖ SCHEMA_SECTION` — the
+/// lane-invariant template bytes exactly as assembled in
+/// `build_messages`, with no separator inserted. This is
+/// the H0-AGG no-pooling cell axis; lane focus and the
+/// operator instruction are excluded by construction.
+pub fn system_template_sha256() -> String {
+    sha256_hex_parts(&[CORE_PACK.finder_markdown, SCHEMA_SECTION])
+}
+
+/// Per-lane system-message stamp (J-7d): sha256 hex over
+/// core pack + lane-focus segment + schema section exactly
+/// as assembled in `build_messages` for this lane. The
+/// operator instruction segment is excluded by
+/// construction (per-operator config, not template;
+/// hashing it would fragment pooling cells). Differs per
+/// lane by construction; stamped at prime-build.
+pub fn system_message_sha256(lane: &LaneDef) -> String {
+    sha256_hex_parts(&[
+        CORE_PACK.finder_markdown,
+        &lane_focus_segment(lane),
+        SCHEMA_SECTION,
+    ])
+}
+
 pub(crate) fn untrusted_block(heading: &str, body: &str, secret: Option<&str>) -> String {
     let redacted = redact_secret_value(body, secret);
     let scrubbed = crate::infra::error::scrub(&redacted);
@@ -896,7 +946,7 @@ pub fn build_messages(
     // last. The untrusted zone below is identical for every
     // lane over the same prep.
     let mut system = CORE_PACK.finder_markdown.to_string();
-    system.push_str(&format!("\n\n## Lane focus\n{}", lane.focus_markdown));
+    system.push_str(&lane_focus_segment(lane));
     if let Some(instruction) = instruction.filter(|i| !i.trim().is_empty()) {
         let escaped = crate::worker::prompt::sanitise_fences(&truncate_bytes(
             instruction.trim(),
@@ -1558,6 +1608,7 @@ pub(crate) async fn run_finder_single<C: ChatClient>(
                             model_send_ms: Some(model_send_ms),
                             tool_exec_ms: Some(0),
                             batch_saving_ms: Some(0),
+                            system_message_sha256: system_message_sha256(lane),
                             ..FinderLoopStats::default()
                         }),
                     });
