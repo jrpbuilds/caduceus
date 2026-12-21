@@ -35,7 +35,7 @@ pub use self::marker::{
     AdoptionIdentity, MarkerTarget, REVIEW_MARKER, STICKY_MARKER_SEARCH_MAX_PAGES,
 };
 pub use self::publish::{publish, publish_v3, StickyOutcome};
+pub(crate) use self::render_v1::findings_in_severity_order;
 pub use self::render_v1::{render_sticky_comment, RenderInput, STICKY_COMMENT_MAX_BYTES};
 pub use self::render_v3::{render_sticky_comment_v3, RenderInputV3};
-pub(crate) use self::render_v1::findings_in_severity_order;
 pub(crate) use self::text::{bare_degraded_note, neutralised};
