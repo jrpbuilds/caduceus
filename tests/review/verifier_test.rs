@@ -351,6 +351,45 @@ impl caduceus::llm::client::ChatClient for SlowClient {
     }
 }
 
+/// First call answers undecodable prose at once (entering
+/// the repair round); every later call sleeps 5s before
+/// answering, so a repair send slower than the wall-clock
+/// deadline aborts by the race instead of stub latency.
+#[derive(Default)]
+struct ProseThenSlowClient {
+    calls: std::sync::atomic::AtomicUsize,
+}
+
+impl caduceus::llm::client::ChatClient for ProseThenSlowClient {
+    fn complete(
+        &self,
+        _request: ChatRequest,
+        _cancel: Option<tokio_util::sync::CancellationToken>,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = CaduceusResult<ChatResponse>> + Send + '_>,
+    > {
+        let call = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Box::pin(async move {
+            let content = if call == 0 {
+                "this is not verifier JSON".to_string()
+            } else {
+                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                "{}".to_string()
+            };
+            Ok(ChatResponse {
+                content: Some(content),
+                tool_calls: Vec::new(),
+                raw_message: None,
+                usage: None,
+                model: "slow-model".to_string(),
+                finish_reason: Some("stop".to_string()),
+                http_attempts: 0,
+                retry_sleep_ms: 0,
+            })
+        })
+    }
+}
+
 /// Deadline race pin (#835): a verifier send slower than the
 /// wall-clock deadline aborts at the deadline and reads as a
 /// `BudgetExhausted` row (finder-loop parity: a send error
@@ -383,6 +422,44 @@ async fn verifier_send_races_wall_clock_deadline() {
         verified.half
     );
     assert_eq!(verified.sends, 1, "the raced send launched");
+}
+
+/// Deadline race pin (#835, repair arm): round 1 returns
+/// undecodable prose at once (entering the repair round),
+/// but the repair send is slower than the wall-clock
+/// deadline — it aborts at the deadline and reads as a
+/// `BudgetExhausted` row with attempts=1 and both sends
+/// counted, instead of running to the 5s stub delay.
+#[tokio::test]
+async fn verifier_repair_send_races_wall_clock_deadline() {
+    use std::time::{Duration, Instant};
+
+    let root = tempdir("verifier-repair-deadline-race");
+    let h = harness(&root).await;
+    let prep = prep_for(&h).await;
+    let client = ProseThenSlowClient::default();
+    let mut inputs = inputs(&h.cfg, None);
+    inputs.deadline = Some(Instant::now() + Duration::from_millis(300));
+    let verified = tokio::time::timeout(
+        Duration::from_secs(2),
+        verify_cluster(&client, "fake-model", &rep(), &prep, &h.tools, &inputs),
+    )
+    .await
+    .expect("repair send must abort by wall clock, not stub latency")
+    .expect("deadline abort is a budget row, not a propagated Err");
+    assert!(
+        matches!(
+            verified.half,
+            VerifierHalf::Error(GateErrorClass::BudgetExhausted)
+        ),
+        "repair deadline abort classifies BudgetExhausted: {:?}",
+        verified.half
+    );
+    assert_eq!(
+        verified.attempts, 1,
+        "the raced repair row counts one attempt"
+    );
+    assert_eq!(verified.sends, 2, "first send + raced repair send launched");
 }
 
 /// Refusal pin (repair round): round 1 returns marker-free

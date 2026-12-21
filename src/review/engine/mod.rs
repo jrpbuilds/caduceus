@@ -1048,7 +1048,7 @@ pub async fn run_engine<C: ChatClient>(
         synth::SynthStageResult::no_call(synth::SynthOutcome::FallbackF6)
     } else {
         let synth_start = std::time::Instant::now();
-        let stage = match synth::run_synth(
+        let stage = match synth::run_synth_with_deadline(
             client,
             &inputs.model,
             &findings,

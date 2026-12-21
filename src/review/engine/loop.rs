@@ -1645,6 +1645,20 @@ pub async fn run_finder_loop_with<C: ChatClient, E: ToolExecutor + 'static>(
         let response: ChatResponse = match send_outcome {
             Ok(response) => response,
             Err(error) => {
+                // Cancellation propagates before any deadline
+                // reclassification (mirrors the pre-send
+                // cancelled→deadline ordering above): the reap
+                // relies on the Cancelled LaneFailure to abort.
+                if matches!(error, CaduceusError::Cancelled) {
+                    return Err(super::LaneFailure::new(
+                        error,
+                        usage_responses,
+                        executed_calls,
+                        salvage_captures,
+                        salvage_drops,
+                        salvage_suspects,
+                    ));
+                }
                 // Deadline race lost (#829 I1): exhaustion by
                 // wall clock, not a lane failure — a genuine
                 // transport error landing after the deadline

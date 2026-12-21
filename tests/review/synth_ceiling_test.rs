@@ -16,7 +16,8 @@ use caduceus::review::engine::prep::{
 };
 use caduceus::review::engine::r#loop::LoopBudgets;
 use caduceus::review::engine::synth::{
-    build_summary, priority_set_size, run_synth, CoverageReport, SynthOutcome, SYNTH_INSTRUCTION,
+    build_summary, priority_set_size, run_synth, run_synth_with_deadline, CoverageReport,
+    SynthOutcome, SYNTH_INSTRUCTION,
 };
 use caduceus::review::engine::tools::RepoTools;
 use caduceus::review::engine::{run_engine, EngineInputs};
@@ -471,7 +472,7 @@ async fn synth_refusal_error_outcome_is_fallback_refused() {
             reason: "synth refused".to_string(),
         })],
     );
-    let result = run_synth(&client, "fake-model", &[], None, &cfg, None, None)
+    let result = run_synth(&client, "fake-model", &[], None, &cfg, None)
         .await
         .expect("refusal Err degrades to fallback, never propagates");
     assert_eq!(result.outcome, SynthOutcome::FallbackRefused);
@@ -501,7 +502,7 @@ async fn synth_send_races_wall_clock_deadline() {
     );
     let result = tokio::time::timeout(
         Duration::from_secs(2),
-        run_synth(
+        run_synth_with_deadline(
             &client,
             "fake-model",
             &[],
@@ -516,6 +517,46 @@ async fn synth_send_races_wall_clock_deadline() {
     .expect("deadline abort degrades to fallback, never propagates");
     assert_eq!(result.outcome, SynthOutcome::FallbackF1);
     assert_eq!(result.attempts, 1, "the raced send launched once");
+    assert!(result.usage.is_none(), "no completed response to count");
+}
+
+/// Deadline race pin (#835, resend arm): the first send fails
+/// transiently at once, but the resend is slower than the
+/// wall-clock deadline — the resend aborts at the deadline
+/// and degrades to F1 with both launched sends counted.
+/// (The pre-resend no-launch guard needs a transient error
+/// landing at/past the deadline, a window the deadline race
+/// itself pre-empts with its own non-transient abort error,
+/// so the resend-abort arm is the deterministically pinnable
+/// half; 0ms stub vs 300ms deadline vs 5s stub.)
+#[tokio::test]
+async fn synth_resend_races_wall_clock_deadline() {
+    let root = tempdir("synth-resend-deadline-race");
+    let cfg = Config::test_defaults(&root);
+    let client = StageClient::new(
+        vec![],
+        vec![
+            SynthStep::Fail(transport_error()),
+            SynthStep::DelayRespond(5000, text_response("too late", "fake-model")),
+        ],
+    );
+    let result = tokio::time::timeout(
+        Duration::from_secs(2),
+        run_synth_with_deadline(
+            &client,
+            "fake-model",
+            &[],
+            None,
+            &cfg,
+            None,
+            Some(Instant::now() + Duration::from_millis(300)),
+        ),
+    )
+    .await
+    .expect("synth resend must abort by wall clock, not stub latency")
+    .expect("deadline abort degrades to fallback, never propagates");
+    assert_eq!(result.outcome, SynthOutcome::FallbackF1);
+    assert_eq!(result.attempts, 2, "initial send + raced resend launched");
     assert!(result.usage.is_none(), "no completed response to count");
 }
 
@@ -539,7 +580,7 @@ async fn synth_transient_resend_once_then_f1_or_accept() {
             SynthStep::Fail(transport_error()),
         ],
     );
-    let result = run_synth(&client, "fake-model", &[], None, &cfg, None, None)
+    let result = run_synth(&client, "fake-model", &[], None, &cfg, None)
         .await
         .expect("double transient degrades to F1, never propagates");
     assert_eq!(result.outcome, SynthOutcome::FallbackF1);
@@ -563,7 +604,7 @@ async fn synth_transient_resend_once_then_f1_or_accept() {
             SynthStep::Respond(text_response("A perfectly valid summary.", "synth-x")),
         ],
     );
-    let result = run_synth(&client, "fake-model", &[], None, &cfg, None, None)
+    let result = run_synth(&client, "fake-model", &[], None, &cfg, None)
         .await
         .expect("resend recovery accepts, never propagates");
     assert_eq!(result.outcome, SynthOutcome::Accepted);
@@ -586,7 +627,7 @@ async fn synth_transient_resend_once_then_f1_or_accept() {
             SynthStep::Respond(text_response("A perfectly valid summary.", "synth-x")),
         ],
     );
-    let result = run_synth(&client, "fake-model", &[], None, &cfg, None, None)
+    let result = run_synth(&client, "fake-model", &[], None, &cfg, None)
         .await
         .expect("non-transient degrades to F1, never propagates");
     assert_eq!(result.outcome, SynthOutcome::FallbackF1);

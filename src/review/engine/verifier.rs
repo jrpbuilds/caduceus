@@ -437,13 +437,14 @@ pub async fn verify_cluster<C: ChatClient>(
     .await
     {
         Ok(response) => response,
+        Err(CaduceusError::Cancelled) => return Err(CaduceusError::Cancelled),
         Err(_error) if deadline_expired(inputs) => {
             // The send raced the wall-clock deadline (or the
             // deadline passed while it was in flight): same
             // BudgetExhausted classification as the pre-send
             // checks above, with the launched send counted —
-            // finder-loop parity (any send error landing past
-            // the deadline reclassifies as deadline).
+            // finder-loop parity (any non-cancellation send
+            // error landing past the deadline reclassifies).
             return Ok(error_row(
                 GateErrorClass::BudgetExhausted,
                 0,
@@ -539,6 +540,7 @@ pub async fn verify_cluster<C: ChatClient>(
             .await
             {
                 Ok(response) => response,
+                Err(CaduceusError::Cancelled) => return Err(CaduceusError::Cancelled),
                 Err(_error) if deadline_expired(inputs) => {
                     // Repair send raced the wall-clock deadline:
                     // BudgetExhausted, mirroring the first-send
