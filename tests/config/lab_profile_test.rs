@@ -15,7 +15,7 @@ use caduceus::github::fork_gate::ForkStatus;
 use caduceus::infra::error::CaduceusError;
 
 fn valid_image() -> String {
-    format!("caduceus-lab-php@sha256:{}", "a".repeat(64))
+    format!("caduceus-lab@sha256:{}", "a".repeat(64))
 }
 
 fn load(body: &str) -> Result<Config, CaduceusError> {
@@ -189,15 +189,15 @@ fn missing_image_is_rejected_naming_the_profile() {
 
 #[test]
 fn tag_only_and_bad_digest_images_are_rejected() {
-    let tag_only = valid_body().replace(&valid_image(), "caduceus-lab-php:latest");
+    let tag_only = valid_body().replace(&valid_image(), "caduceus-lab:latest");
     assert_rejected_with(
         &tag_only,
         &["lab.profiles.owner/repo.image", "name@sha256:<64 hex>"],
     );
-    let short_digest = format!("caduceus-lab-php@sha256:{}", "a".repeat(32));
+    let short_digest = format!("caduceus-lab@sha256:{}", "a".repeat(32));
     let short = valid_body().replace(&valid_image(), &short_digest);
     assert_rejected_with(&short, &["exactly 64 hex chars"]);
-    let wrong_algo_digest = format!("caduceus-lab-php@sha512:{}", "a".repeat(64));
+    let wrong_algo_digest = format!("caduceus-lab@sha512:{}", "a".repeat(64));
     let wrong_algo = valid_body().replace(&valid_image(), &wrong_algo_digest);
     assert_rejected_with(&wrong_algo, &["must use the sha256 algorithm"]);
 }
