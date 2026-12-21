@@ -29,11 +29,12 @@
 //! `synth_ms` (Option), per-response `http_attempts`/
 //! `retry_sleep_ms`, and the closed-set `route_class` echo
 //! (`"local" | "private" | "public"`, empty = unstamped — never a
-//! raw origin). The design's `system_template_sha256` /
-//! `system_message_sha256` stamps did not ship in H0-ECHO, so
-//! the template axis reads `hash_unavailable` until a later
-//! slice stamps it; the aggregator reads the fields when
-//! present and never recomputes them. There is no per-lane
+//! raw origin). Schema v15 ships the `system_template_sha256`
+//! (record) and per-lane `system_message_sha256` stamps
+//! (J-7d), so the template axis reads `hash_unavailable`
+//! only for pre-stamp (empty-hash) rows; the aggregator
+//! reads the fields when present and never recomputes
+//! them. There is no per-lane
 //! `retry_sleep_ms` aggregate on the stats row, so E8b sums the
 //! per-response stamps over the lane split.
 //!
@@ -313,7 +314,7 @@ pub struct PrereqBoundary {
 fn parse_ts(text: &str) -> Option<i64> {
     DateTime::parse_from_rfc3339(text)
         .ok()
-        .map(|dt| dt.timestamp())
+        .map(|dt| dt.timestamp_millis())
 }
 
 fn validate_timeline(timeline: &[RegimeEntry]) -> Result<Vec<i64>, AggregateError> {
@@ -1425,26 +1426,45 @@ fn accumulate_run(cell: &mut CellAccum, run: &ProjectedRun, bucket: Bucket) -> (
         }
         cell.lane_mut(lane_id, ordinal, "").failed += 1;
     }
-    // Sum-of-parts reconciliation (design §3.4): echoed lane
-    // walls + verifier + synth ≤ finished_at − started_at.
+    // Sum-of-parts reconciliation (design §3.4), concurrency-
+    // corrected: finder lanes run concurrently, so their
+    // walls overlap and a serial sum routinely exceeds the
+    // run wall on healthy captures. The impossible-echo
+    // bound is therefore per part — no single lane wall, and
+    // neither serial tail stage, may exceed the run window —
+    // plus the original serial-sum check in the single-lane
+    // regime where the parts genuinely are sequential.
     // Prep precedes started_at and stays out of the comparison.
     if let (Some(start), Some(finish)) = (run.started_ts, run.finished_ts) {
-        let total_ms = finish.saturating_sub(start).max(0).saturating_mul(1000);
-        let mut parts: i128 = 0;
+        let total_ms = i128::from(finish.saturating_sub(start).max(0));
+        let mut serial_parts: i128 = 0;
+        let mut lanes_with_stats = 0usize;
+        let mut impossible = false;
         for lane in &run.lanes {
             if let Some(stats) = &lane.stats {
                 if let (Some(tool), Some(model)) = (stats.tool_exec_ms, stats.model_send_ms) {
-                    parts += i128::from(tool).saturating_add(i128::from(model));
+                    let lane_wall = i128::from(tool).saturating_add(i128::from(model));
+                    serial_parts += lane_wall;
+                    lanes_with_stats += 1;
+                    if lane_wall > total_ms {
+                        impossible = true;
+                    }
                 }
             }
         }
         if let Some(v) = run.verifier_ms {
-            parts += i128::from(v);
+            serial_parts += i128::from(v);
+            if i128::from(v) > total_ms {
+                impossible = true;
+            }
         }
         if let Some(s) = run.synth_ms {
-            parts += i128::from(s);
+            serial_parts += i128::from(s);
+            if i128::from(s) > total_ms {
+                impossible = true;
+            }
         }
-        if parts > i128::from(total_ms) {
+        if impossible || (lanes_with_stats <= 1 && serial_parts > total_ms) {
             cell.reconcile_violations.push(run.run_id.clone());
         }
     }
@@ -1915,7 +1935,7 @@ fn applies_to_str(applies: AppliesTo) -> &'static str {
 }
 
 fn fmt_ts(ts: i64) -> String {
-    DateTime::<Utc>::from_timestamp(ts, 0)
+    DateTime::<Utc>::from_timestamp_millis(ts)
         .map(|dt| dt.format("%Y-%m-%dT%H:%M:%SZ").to_string())
         .unwrap_or_else(|| ts.to_string())
 }
@@ -2920,7 +2940,7 @@ pub fn aggregate(
         }
         if let Some(ts) = run.started_ts {
             min_started = Some(min_started.map_or(ts, |cur| cur.min(ts)));
-            if let Some(day) = DateTime::<Utc>::from_timestamp(ts, 0) {
+            if let Some(day) = DateTime::<Utc>::from_timestamp_millis(ts) {
                 *runs_per_day
                     .entry(day.format("%Y-%m-%d").to_string())
                     .or_insert(0) += 1;
