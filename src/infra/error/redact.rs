@@ -1,13 +1,9 @@
-/// Process-wide registry of resolved credential *values* (R04 /
-/// Phase 1 B11): name-based needles catch `NAME=value` shapes, but
-/// a gateway echoing a bare `invalid api key sk-…` leaks the value
-/// itself. Resolved secrets (LLM key at config load / client
-/// construction, GitHub token at client construction) register
-/// here once; both `scrub` and logging `redact` consult it.
-/// Values under 8 chars are ignored so short/common strings
-/// cannot deface unrelated text. The LLM key is process-static;
-/// token rotation re-registers (stale values stay harmless —
-/// they still must never print).
+/// Process-wide registry of resolved credential *values*: name-based
+/// needles catch `NAME=value` shapes, but a gateway echoing a bare
+/// key leaks the value itself. Resolved secrets register once at
+/// config/client construction; values under 8 chars are ignored so
+/// short/common strings cannot deface unrelated text. Rotation
+/// re-registers; stale values stay registered and must never print.
 static SECRET_VALUE_REGISTRY: std::sync::OnceLock<std::sync::Mutex<Vec<String>>> =
     std::sync::OnceLock::new();
 
@@ -15,9 +11,7 @@ fn secret_value_registry() -> &'static std::sync::Mutex<Vec<String>> {
     SECRET_VALUE_REGISTRY.get_or_init(|| std::sync::Mutex::new(Vec::new()))
 }
 
-/// Register a resolved credential value for redaction by `scrub`
-/// and logging `redact`. No-op for values shorter than 8 chars or
-/// already registered.
+/// Register a resolved credential value; no-op under 8 chars or if already registered.
 pub fn register_secret_value(value: &str) {
     if value.len() < 8 {
         return;
@@ -29,9 +23,7 @@ pub fn register_secret_value(value: &str) {
     }
 }
 
-/// Replace every registered secret value in `text` with
-/// `<redacted>`, longest first so overlapping values cannot
-/// partially survive.
+/// Replace registered values longest-first, so overlaps cannot partially survive.
 pub fn redact_registered_values(text: &str) -> String {
     let values: Vec<String> = match secret_value_registry().lock() {
         Ok(registry) => registry.clone(),
@@ -51,26 +43,15 @@ pub fn redact_registered_values(text: &str) -> String {
     redacted
 }
 
-/// Replace recognised credential names with `<redacted>` so the
-/// returned string is safe to render through `Debug` (and any
-/// downstream `tracing` panic message or test failure message).
-///
-/// The deny-list mirrors the worker-env-allowlist contract: the
-/// three canonical credential variables and any prefix wildcard
-/// that would expose them. The function is intentionally a
-/// standalone helper so every error path that wants to surface a
-/// string can apply it.
+/// Replace recognised credential values with `<redacted>`; safe for
+/// `Debug`/logs. The deny-list mirrors the worker-env allowlist.
 pub fn scrub(value: &str) -> String {
     if value.is_empty() {
         return value.to_string();
     }
-    // Env-file path pattern (`caduceus_env_*.env`): the
-    // daemon-private env file holds the assembled worker environment
-    // at rest, so its path is never loggable content — replace the
-    // whole token before any other scrubbing.
+    // Env-file path first: the daemon-private env file's path is never loggable.
     let mut scrubbed = redact_env_file_paths(value);
-    // Value pass first (B11): a bare echoed secret must go before
-    // the name-based pass shapes the surrounding text.
+    // Value pass first: a bare echoed secret must go before name-based redaction.
     scrubbed = redact_registered_values(&scrubbed);
     for needle in [
         "GITHUB_TOKEN",
@@ -82,8 +63,7 @@ pub fn scrub(value: &str) -> String {
         let mut search_from = 0usize;
         while let Some(pos) = scrubbed[search_from..].find(needle) {
             let abs = search_from + pos;
-            // Boundary check on the left so ``MY_GITHUB_TOKEN`` is
-            // not matched.
+            // Left boundary check: do not match `MY_GITHUB_TOKEN`.
             if abs > 0 {
                 let prev = scrubbed.as_bytes()[abs - 1];
                 if prev.is_ascii_alphanumeric() || prev == b'_' {
@@ -111,12 +91,9 @@ pub fn scrub(value: &str) -> String {
     scrubbed
 }
 
-/// Replace every `caduceus_env_*.env` path token with `<redacted>`
-///. The env file carries the assembled OCI environment
-/// at rest, so its path must never be mistaken for loggable content;
-/// only the random file name is replaced — the daemon-private run
-/// directory prefix carries no secret. A `caduceus_env_` prefix whose
-/// `.env` suffix never arrives is redacted to the end of the token.
+/// Replace every `caduceus_env_*.env` token: the env file holds the
+/// assembled OCI environment at rest, so its path is never loggable.
+/// An unterminated `caduceus_env_` prefix redacts to the token end.
 fn redact_env_file_paths(value: &str) -> String {
     const NEEDLE: &str = "caduceus_env_";
     const SUFFIX: &str = ".env";
