@@ -147,16 +147,42 @@ fn assert_step_verifies_published_digest_before_echo() {
         workflow.contains("::error::"),
         "assert step must fail loudly with ::error:: on a missing annotation"
     );
-    let assert_at = workflow
-        .find("Assert manifest annotations on published digest")
-        .expect("assert step present");
-    let echo_at = workflow
-        .find("Echo digest into workflow summary")
-        .expect("echo step present");
-    assert!(
-        assert_at < echo_at,
-        "assert step must run before the digest echo / pin propagation"
-    );
+    // Per-job ordering: slice at the publish-worker boundary so
+    // each job's assert is checked against its own echo/append
+    // steps (whole-file first occurrences are both in the
+    // reference job and would leave the worker job unchecked).
+    let split_at = workflow
+        .find("\n  publish-worker:\n")
+        .expect("publish-worker job present");
+    let (reference_job, worker_job) = workflow.split_at(split_at);
+    for (job, text, echo, append) in [
+        (
+            "publish",
+            reference_job,
+            "Echo digest into workflow summary",
+            "Append digest to release notes (idempotent)",
+        ),
+        (
+            "publish-worker",
+            worker_job,
+            "Echo digest-only pin into workflow summary",
+            "Append digest-only pin to release notes (idempotent)",
+        ),
+    ] {
+        let assert_at = text
+            .find("Assert manifest annotations on published digest")
+            .unwrap_or_else(|| panic!("{job}: assert step present"));
+        let echo_at = text
+            .find(echo)
+            .unwrap_or_else(|| panic!("{job}: echo step present"));
+        let append_at = text
+            .find(append)
+            .unwrap_or_else(|| panic!("{job}: release-notes append step present"));
+        assert!(
+            assert_at < echo_at && assert_at < append_at,
+            "{job}: assert step must run before digest echo and release-notes append"
+        );
+    }
 }
 
 #[test]
@@ -200,6 +226,11 @@ fn created_derives_from_source_date_epoch_not_wall_clock() {
         assert!(
             readme.contains("SOURCE_DATE_EPOCH"),
             "{readme_path} manual publish must derive `created` from SOURCE_DATE_EPOCH"
+        );
+        assert!(
+            readme.contains("date -u -r"),
+            "{readme_path} manual publish must fall back to BSD `date -r` \
+             (GNU `date -d` is rejected on macOS/BSD)"
         );
         assert!(
             !readme.contains("$(date -u +"),

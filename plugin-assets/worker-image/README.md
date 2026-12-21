@@ -50,7 +50,8 @@ pin:
   the push output / `docker buildx imagetools inspect`:
 
   ```bash
-  created="$(date -u -d "@${SOURCE_DATE_EPOCH:-$(git log -1 --format=%ct)}" +%Y-%m-%dT%H:%M:%SZ)"
+  epoch="${SOURCE_DATE_EPOCH:-$(git log -1 --format=%ct)}"
+  created="$(date -u -d "@$epoch" +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || date -u -r "$epoch" +%Y-%m-%dT%H:%M:%SZ)"
   docker buildx build --platform linux/amd64 --provenance mode=max \
     -f plugin-assets/worker-image/Containerfile \
     --annotation org.opencontainers.image.created="$created" \
