@@ -175,6 +175,17 @@ impl Executor for OciExecutor {
                 // inspection id to the host capture persist
                 // seam (the run this dispatch acquired).
                 image_digest: Some(image_acquisition.image.id.clone()),
+                // PR-H5a full: thread the verified repo
+                // entry and the pin half from the same
+                // acquisition facts (never re-inspect).
+                image_repo_digest: oci_image::matching_repo_digest(
+                    &image_acquisition.image,
+                    resolved.image_ref(),
+                ),
+                image_pin_digest: resolved
+                    .image_ref()
+                    .rsplit_once("@sha256:")
+                    .map(|(_, digest)| format!("sha256:{digest}")),
             })
         })
     }

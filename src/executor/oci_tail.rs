@@ -644,6 +644,8 @@ pub fn persist_envelope_capture(
     route_class: &str,
     prep_timings: Option<PrepTimings>,
     image_digest: Option<&str>,
+    image_repo_digest: Option<&str>,
+    image_pin_digest: Option<&str>,
 ) -> CapturePersist {
     // Host-known echoes (H0-ECHO): `route_class` derives from the
     // host config (the container value, built from forwarded env,
@@ -664,6 +666,19 @@ pub fn persist_envelope_capture(
     if let Some(digest) = image_digest.filter(|value| !value.is_empty()) {
         host_stamped.image_digest = Some(digest.to_string());
     }
+    // PR-H5a full (v16): repo/pin stamp present-wins like
+    // `image_digest`; `execution_regime` is stamped
+    // unconditionally — this seam only persists envelope
+    // (OCI) captures, so it is the regime authority and
+    // overwrites any envelope value. `worker_binary_sha256`
+    // stays untouched (never-overwrite rule above).
+    if let Some(repo) = image_repo_digest.filter(|value| !value.is_empty()) {
+        host_stamped.image_repo_digest = Some(repo.to_string());
+    }
+    if let Some(pin) = image_pin_digest.filter(|value| !value.is_empty()) {
+        host_stamped.image_pin_digest = Some(pin.to_string());
+    }
+    host_stamped.execution_regime = Some("oci_binary".to_string());
     if let Some(timings) = prep_timings {
         host_stamped.prep_ms = Some(timings.prep_ms);
         host_stamped.prep_listing_ms = Some(timings.prep_listing_ms);
@@ -855,6 +870,16 @@ fn capture_run_id_shape_ok(run_id: &str) -> bool {
     run_id.len() == 26 && run_id.bytes().all(|byte| ULID_ALPHABET.contains(&byte))
 }
 
+/// `sha256:<64 hex>` shape (PR-H5a full): the digest
+/// half compares case-insensitively at selection time,
+/// so the shape admits either hex case.
+fn sha256_digest_shape(value: &str) -> bool {
+    value.len() == 71
+        && value.is_ascii()
+        && value[..7].eq_ignore_ascii_case("sha256:")
+        && value[7..].bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
 /// Full capture-coherence validation of a *deserialized*
 /// container capture against its result. Re-derives every
 /// producer invariant the envelope path would otherwise
@@ -1018,6 +1043,38 @@ pub fn validate_capture_coherence(
             lane,
             crate::review::MAX_LANE_FAILURE_LANE_BYTES,
         )?;
+    }
+
+    // PR-H5a full (v16): provenance shapes are bounded
+    // when present — a malformed repo/pin/regime value
+    // in an envelope is an intake rejection, not a
+    // persisted row. Assembly leaves all three absent;
+    // present values are still shape-checked (the host
+    // seam overwrites regime at persist regardless).
+    if let Some(repo) = &capture.image_repo_digest {
+        let shape_ok = repo
+            .rsplit_once('@')
+            .map(|(repo_part, rest)| !repo_part.is_empty() && sha256_digest_shape(rest))
+            .unwrap_or(false);
+        if !shape_ok {
+            return Err(coherence_err(format!(
+                "image_repo_digest {repo:?} is not <repo>@sha256:<64 hex>"
+            )));
+        }
+    }
+    if let Some(pin) = &capture.image_pin_digest {
+        if !sha256_digest_shape(pin) {
+            return Err(coherence_err(format!(
+                "image_pin_digest {pin:?} is not sha256:<64 hex>"
+            )));
+        }
+    }
+    if let Some(regime) = &capture.execution_regime {
+        if regime != "in_process" && regime != "oci_binary" {
+            return Err(coherence_err(format!(
+                "execution_regime {regime:?} is outside the closed set"
+            )));
+        }
     }
 
     // Per-row bounds + finding accounting: the union of

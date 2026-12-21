@@ -357,6 +357,8 @@ impl Executor for AwaitCancelExecutor {
                 },
                 result_path,
                 image_digest: None,
+                image_repo_digest: None,
+                image_pin_digest: None,
             })
         })
     }
@@ -373,6 +375,8 @@ fn ok_outcome(result_path: PathBuf) -> ExecutorOutcome {
         },
         result_path,
         image_digest: None,
+        image_repo_digest: None,
+        image_pin_digest: None,
     }
 }
 

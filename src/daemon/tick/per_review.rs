@@ -1455,9 +1455,15 @@ async fn run_review_claim_in_process(
                 ..
             } = &err
             {
+                // PR-H5a full (v16): stamp the regime on a
+                // clone — the partial is borrowed out of
+                // the error, and this seam only persists
+                // in-process captures.
+                let mut partial = partial.clone();
+                partial.execution_regime = Some("in_process".to_string());
                 match crate::review::engine::capture::persist_capture(
                     guard.state_dir(),
-                    partial,
+                    &partial,
                     &run_id,
                 ) {
                     crate::review::engine::capture::CapturePersist::Written(_) => {}
@@ -1481,6 +1487,10 @@ async fn run_review_claim_in_process(
     // failure is harmless (retention prunes it), while a blob
     // without its capture would be a sweep gap. A refused
     // write warns and never alters the publish path.
+    // PR-H5a full (v16): this seam stamps the in-process
+    // regime (assembly leaves it absent).
+    let mut capture = capture;
+    capture.execution_regime = Some("in_process".to_string());
     match crate::review::engine::capture::persist_capture(guard.state_dir(), &capture, &run_id) {
         crate::review::engine::capture::CapturePersist::Written(_) => {}
         crate::review::engine::capture::CapturePersist::Skipped(reason) => {
@@ -1959,6 +1969,8 @@ async fn run_review_claim_oci_binary(
         &crate::llm::client::route_class(cfg.llm.base_url.as_deref()),
         Some(prep_timings),
         exec_outcome.image_digest.as_deref(),
+        exec_outcome.image_repo_digest.as_deref(),
+        exec_outcome.image_pin_digest.as_deref(),
     ) {
         crate::review::engine::capture::CapturePersist::Written(_) => {}
         crate::review::engine::capture::CapturePersist::Skipped(reason) => {

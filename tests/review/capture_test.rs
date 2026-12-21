@@ -3913,3 +3913,145 @@ fn e23_worker_binary_stamped_at_assembly() {
     );
     assert_eq!(partial.image_digest, None);
 }
+
+/// E27 (PR-H5a full, v16): v15 wire rows (new keys absent,
+/// version 15) decode with the new fields `None`; a v16
+/// record with provenance fields set round-trips them.
+#[test]
+fn e27_v15_rows_decode_new_fields_absent_v16_round_trips() {
+    let mut record = empty_record();
+    record.image_repo_digest = Some(format!("registry.example/worker@sha256:{}", "c".repeat(64)));
+    record.image_pin_digest = Some(format!("sha256:{}", "c".repeat(64)));
+    record.execution_regime = Some("oci_binary".to_string());
+    let text = serde_json::to_string(&record).expect("serialise record");
+    assert!(
+        text.contains("\"capture_schema_version\":16"),
+        "current stamp is v16: {text}"
+    );
+    assert!(
+        text.contains("\"image_repo_digest\""),
+        "v16 wire carries repo digest: {text}"
+    );
+    assert!(
+        text.contains("\"image_pin_digest\""),
+        "v16 wire carries pin digest: {text}"
+    );
+    assert!(
+        text.contains("\"execution_regime\":\"oci_binary\""),
+        "v16 wire carries regime: {text}"
+    );
+    let round: caduceus::review::engine::capture::CaptureRecord =
+        serde_json::from_str(&text).expect("v16 round trip");
+    assert_eq!(round.image_repo_digest, record.image_repo_digest);
+    assert_eq!(round.image_pin_digest, record.image_pin_digest);
+    assert_eq!(round.execution_regime, record.execution_regime);
+
+    let mut value = serde_json::to_value(&record).expect("serialise record");
+    let object = value.as_object_mut().expect("record object");
+    for key in ["image_repo_digest", "image_pin_digest", "execution_regime"] {
+        assert!(object.remove(key).is_some(), "v16 wire carries {key}");
+    }
+    object.insert(
+        "capture_schema_version".to_string(),
+        serde_json::json!(CAPTURE_SCHEMA_VERSION - 1),
+    );
+    let v15: caduceus::review::engine::capture::CaptureRecord =
+        serde_json::from_value(value).expect("v15 row decodes under the v16 binary");
+    assert_eq!(v15.capture_schema_version, CAPTURE_SCHEMA_VERSION - 1);
+    assert_eq!(v15.image_repo_digest, None);
+    assert_eq!(v15.image_pin_digest, None);
+    assert_eq!(v15.execution_regime, None);
+}
+
+/// E28c (PR-H5a matrix rows 5/6): a v15-era dir (v15 record
+/// + stamp 15) under the v16 binary scans clean and the
+/// stamp upserts to current, the v15 record retained
+/// byte-identical. The rollback leg (v16 stamp confronting
+/// a v15 binary) is the same guard with roles reversed —
+/// pinned version-relatively by `schema_stamp_machine_cells`
+/// (future stamp/scan ⇒ `future_capture_schema`, stamp
+/// intact, nothing deleted).
+#[test]
+fn e28c_v15_dir_upserts_under_v16_binary() {
+    let root = tempdir("capture-e28c-upsert");
+    let state = root.join("state");
+    let dir = state.join(CAPTURE_DIR_NAME);
+    std::fs::create_dir_all(&dir).expect("capture dir");
+    let mut v15 = empty_record();
+    v15.capture_schema_version = CAPTURE_SCHEMA_VERSION - 1;
+    let v15_bytes = serde_json::to_vec(&v15).expect("serialise v15 record");
+    let v15_path = dir.join(format!("run-{}.json", v15.run_id));
+    std::fs::write(&v15_path, &v15_bytes).expect("plant v15 record");
+    std::fs::write(stamp_path(&dir), (CAPTURE_SCHEMA_VERSION - 1).to_string())
+        .expect("seed v15 stamp");
+
+    let outcome = persist_capture(&state, &empty_record(), "claim-e28c");
+    assert!(
+        matches!(outcome, CapturePersist::Written(_)),
+        "v15 dir accepts the v16 persist: {outcome:?}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(stamp_path(&dir)).expect("stamp readable"),
+        CAPTURE_SCHEMA_VERSION.to_string(),
+        "stamp upserts to current on the clean scan"
+    );
+    assert_eq!(
+        std::fs::read(&v15_path).expect("v15 record retained"),
+        v15_bytes,
+        "pre-bump record retained byte-identical (never deleted by code)"
+    );
+}
+
+/// E29 (PR-H5a full, D5 partial rule): both assemblies
+/// leave the host provenance fields (repo/pin/regime)
+/// absent — a capture carries only the assembling
+/// process's stamps, and a future host-assembled partial
+/// never records the daemon exe as the worker binary
+/// (the partial path's own stamp is pinned by E23; this
+/// pins the host-field absence on both assembly paths).
+#[test]
+fn e29_assemblies_leave_host_provenance_absent() {
+    let record = empty_record();
+    assert_eq!(record.image_repo_digest, None);
+    assert_eq!(record.image_pin_digest, None);
+    assert_eq!(record.execution_regime, None);
+    let text = serde_json::to_string(&record).expect("serialise record");
+    assert!(
+        !text.contains("image_repo_digest"),
+        "unstamped repo digest stays absent: {text}"
+    );
+    assert!(
+        !text.contains("image_pin_digest"),
+        "unstamped pin digest stays absent: {text}"
+    );
+    assert!(
+        !text.contains("execution_regime"),
+        "assembly never attests regime: {text}"
+    );
+
+    let truncated = no_truncation();
+    let partial = assemble_partial_capture(PartialCaptureAssembly {
+        run_id: ulid::Ulid::generate().to_string(),
+        started_at: None,
+        finished_at: None,
+        lane_usage: &[],
+        lane_skips: &[],
+        lane_failures: &[],
+        finder_drops: &[],
+        lane_loop_stats: &[],
+        truncated: &truncated,
+        suspect_decode_failures: 0,
+        secret: None,
+        review_token_ceiling: 0,
+        bucket_token_wall: 0,
+        review_usd_ceiling_micro: 0,
+        pooled_judged_micro_usd: 0,
+        leg_weight_stage: String::new(),
+        leg_weight_stamp: caduceus::review::engine::capture::LegWeightStamp::default(),
+        prep_timings: None,
+        route_class: String::new(),
+    });
+    assert_eq!(partial.image_repo_digest, None);
+    assert_eq!(partial.image_pin_digest, None);
+    assert_eq!(partial.execution_regime, None);
+}
