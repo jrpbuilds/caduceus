@@ -5,6 +5,10 @@
 # Usage:
 #   bash scripts/check-commits.sh <git-range>
 #
+# Length is measured on the authored subject: a single trailing
+# " (#NNN)" squash suffix GitHub appended is stripped before the
+# 80-char check; the authored subject itself must still be ≤80.
+#
 # Exit codes:
 #   0 — all subjects pass
 #   1 — one or more subjects violate the policy
