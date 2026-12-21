@@ -5372,8 +5372,8 @@ async fn fetched_only_rates_stamp_judged_usd_in_process() {
         "reporting identity: weighted charged equals face counted"
     );
     assert_eq!(
-        meta.cached_read_tokens, 500,
-        "only the final finder reply read cache"
+        meta.cached_read_tokens, 1500,
+        "cache-read legs summed across stages: final finder 500 + verifier 1000"
     );
 
     // Negative control: no cache, ceiling unset → fail-open
