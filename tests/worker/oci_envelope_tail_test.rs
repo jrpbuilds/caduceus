@@ -407,6 +407,8 @@ fn valid_base_envelope_intakes_and_persists_one_capture() {
     // Persisted bytes re-parse to the stamped capture.
     let mut expected = capture();
     expected.review_run_id = HOST_RUN_ID.to_string();
+    // PR-H5a full (E26): the envelope seam stamps the regime.
+    expected.execution_regime = Some("oci_binary".to_string());
     let stored: CaptureRecord =
         serde_json::from_slice(&std::fs::read(&persisted).expect("read capture"))
             .expect("capture re-parses");
