@@ -40,11 +40,39 @@ pin:
   `ghcr.io/jrpbuilds/caduceus-worker:<version>` + `:latest`,
   and echoes the digest into the workflow summary + release
   notes.
-- **Manual push**: an operator with GHCR credentials runs
-  the build above, tags
-  `ghcr.io/jrpbuilds/caduceus-worker:<version>`, and
-  `docker push`es it, recording the digest from
-  `docker buildx imagetools inspect` / push output.
+- **Manual push (OCI / buildx path)**: an operator with GHCR
+  credentials stages the binary as above, then publishes with
+  buildx directly (never `docker build` + tag + push), so the
+  result carries OCI media types and the manifest annotations
+  the release workflow asserts (#857). Record the digest from
+  the push output / `docker buildx imagetools inspect`:
+
+  ```bash
+  docker buildx build --platform linux/amd64 --provenance mode=max \
+    -f plugin-assets/worker-image/Containerfile \
+    --annotation org.opencontainers.image.created="$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+    --annotation org.opencontainers.image.version=<version> \
+    --annotation org.opencontainers.image.revision=<full-source-sha> \
+    --annotation org.opencontainers.image.source=https://github.com/jrpbuilds/caduceus \
+    --annotation org.opencontainers.image.title=caduceus-worker \
+    --annotation org.opencontainers.image.description="Caduceus first-class OCI worker: caduceus binary (worker-run) + git on debian-slim" \
+    --annotation org.opencontainers.image.base.name=docker.io/library/debian:trixie-slim \
+    --annotation org.opencontainers.image.base.digest=sha256:110eb7328fd5fe79e6ffe98b9049db1d444f645f6978f5b3575aefdf998d4dea \
+    --annotation org.opencontainers.image.licenses=MIT \
+    -t ghcr.io/jrpbuilds/caduceus-worker:<version> \
+    -t ghcr.io/jrpbuilds/caduceus-worker:latest \
+    --push plugin-assets/worker-image
+  ```
+
+  Use `unknown` for the revision annotation on a purely local
+  build with no source SHA. SBOM attestation is deferred (#857
+  decision; SLSA provenance attaches via `mode=max` — revisit
+  during OCI lab scoping, #780).
+
+  Warning: a plain `docker push` of a `docker build` result
+  publishes Docker-format (`application/vnd.docker.*`) media
+  types, not OCI media types. That path is interoperable but
+  non-canonical — never use it for the published pin.
 
 The stanza pin is **digest-only** — `ghcr.io/jrpbuilds/caduceus-worker@sha256:<64hex>`
 — because the shipped `sandbox.image` validator accepts
