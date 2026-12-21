@@ -55,6 +55,8 @@ fn empty_finder(model: &str) -> ChatResponse {
         usage: None,
         model: model.to_string(),
         finish_reason: Some("stop".to_string()),
+        http_attempts: 0,
+        retry_sleep_ms: 0,
     }
 }
 
@@ -310,6 +312,8 @@ impl ChatClient for FakeClient {
                     usage: None,
                     model: String::new(),
                     finish_reason: Some("stop".to_string()),
+                    http_attempts: 0,
+                    retry_sleep_ms: 0,
                 })
             });
         }
@@ -357,6 +361,8 @@ pub fn json_response(body: &str) -> ChatResponse {
         usage: None,
         model: "fake-model".to_string(),
         finish_reason: Some("stop".to_string()),
+        http_attempts: 0,
+        retry_sleep_ms: 0,
     }
 }
 
@@ -372,6 +378,8 @@ pub fn refusal_response(reason: &str) -> ChatResponse {
         usage: None,
         model: "fake-model".to_string(),
         finish_reason: Some("content_filter".to_string()),
+        http_attempts: 0,
+        retry_sleep_ms: 0,
     }
 }
 
@@ -389,5 +397,7 @@ pub fn tool_response(id: &str, name: &str, arguments: &str) -> ChatResponse {
         usage: None,
         model: "fake-model".to_string(),
         finish_reason: Some("stop".to_string()),
+        http_attempts: 0,
+        retry_sleep_ms: 0,
     }
 }

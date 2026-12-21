@@ -452,7 +452,11 @@ pub async fn verify_cluster<C: ChatClient>(
     if !response.model.is_empty() {
         model_reported = Some(truncate_bytes(&response.model, MAX_MODEL_NAME_BYTES));
     }
-    usage.push(response.usage);
+    let mut first_usage = response.usage;
+    if let Some(usage_row) = first_usage.as_mut() {
+        usage_row.stamp_transport(response.http_attempts, response.retry_sleep_ms);
+    }
+    usage.push(first_usage);
     let mut attempts: u8 = 1;
     let outcome = match decode_outcome(response.content.as_deref().unwrap_or_default(), inputs) {
         Ok(outcome) => outcome,
@@ -531,7 +535,11 @@ pub async fn verify_cluster<C: ChatClient>(
             if !response.model.is_empty() {
                 model_reported = Some(truncate_bytes(&response.model, MAX_MODEL_NAME_BYTES));
             }
-            usage.push(response.usage);
+            let mut repair_usage = response.usage;
+            if let Some(usage_row) = repair_usage.as_mut() {
+                usage_row.stamp_transport(response.http_attempts, response.retry_sleep_ms);
+            }
+            usage.push(repair_usage);
             match decode_outcome(response.content.as_deref().unwrap_or_default(), inputs) {
                 Ok(outcome) => outcome,
                 Err(_error) => {

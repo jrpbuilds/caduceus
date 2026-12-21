@@ -1078,7 +1078,7 @@ async fn run_review_claim_in_process(
     llm_binding: Option<crate::daemon::tick::llm_circuit::LlmProbeBinding>,
 ) -> CaduceusResult<TickOutcome> {
     use crate::daemon::orchestration::FailureClass;
-    use crate::review::engine::prep::{build_prep, prior_findings_from, PrepInputs};
+    use crate::review::engine::prep::{build_prep_timed, prior_findings_from, PrepInputs};
     use crate::review::engine::tools::RepoTools;
     use crate::review::engine::{run_engine, EngineInputs};
 
@@ -1318,7 +1318,7 @@ async fn run_review_claim_in_process(
         }
     };
 
-    let prep = match build_prep(
+    let (prep, prep_timings) = match build_prep_timed(
         &mirror,
         &runner,
         &target,
@@ -1332,7 +1332,7 @@ async fn run_review_claim_in_process(
     )
     .await
     {
-        Ok(prep) => prep,
+        Ok(pair) => pair,
         Err(err) => {
             if merge_skip_if_killed(&mut merge_watch, guard, &target, &run_id).await {
                 return Ok(TickOutcome::Processed);
@@ -1388,6 +1388,7 @@ async fn run_review_claim_in_process(
             // Stamped by the engine at completion (spec M6);
             // sampling here would pre-date the run itself.
             finished_at: None,
+            prep_timings: Some(prep_timings),
         },
     )
     .await;
@@ -1568,7 +1569,7 @@ async fn run_review_claim_in_process(
 /// Binary OCI dispatch (#712, slice 3/5): the permanent
 /// `engine: oci` host tail for the first-class binary
 /// worker. Host-side prep mirrors the in-process arm
-/// (mirror, discussion, prior findings, `build_prep`), the
+/// (mirror, discussion, prior findings, `build_prep_timed`), the
 /// input envelope is serialized into the run output mount
 /// before dispatch, the container runs `worker-run` over
 /// the read-only mirror, and the result envelope is
@@ -1591,7 +1592,7 @@ async fn run_review_claim_oci_binary(
     llm_binding: Option<crate::daemon::tick::llm_circuit::LlmProbeBinding>,
 ) -> CaduceusResult<TickOutcome> {
     use crate::daemon::orchestration::FailureClass;
-    use crate::review::engine::prep::{build_prep, prior_findings_from, PrepInputs};
+    use crate::review::engine::prep::{build_prep_timed, prior_findings_from, PrepInputs};
 
     let target = claimed.entry.target.clone();
     let run_id = guard.run_id().to_string();
@@ -1736,7 +1737,7 @@ async fn run_review_claim_oci_binary(
         }
     };
 
-    let prep = match build_prep(
+    let (prep, prep_timings) = match build_prep_timed(
         &mirror,
         &runner,
         &target,
@@ -1750,7 +1751,7 @@ async fn run_review_claim_oci_binary(
     )
     .await
     {
-        Ok(prep) => prep,
+        Ok(pair) => pair,
         Err(err) => {
             if merge_skip_if_killed(&mut merge_watch, guard, &target, &run_id).await {
                 return Ok(TickOutcome::Processed);
@@ -1915,8 +1916,13 @@ async fn run_review_claim_oci_binary(
 
     // Capture persistence is fail-soft and precedes the
     // history publish (in-process parity).
-    match crate::executor::oci_tail::persist_envelope_capture(guard.state_dir(), &capture, &run_id)
-    {
+    match crate::executor::oci_tail::persist_envelope_capture(
+        guard.state_dir(),
+        &capture,
+        &run_id,
+        &crate::llm::client::route_class(cfg.llm.base_url.as_deref()),
+        Some(prep_timings),
+    ) {
         crate::review::engine::capture::CapturePersist::Written(_) => {}
         crate::review::engine::capture::CapturePersist::Skipped(reason) => {
             tracing::warn!(

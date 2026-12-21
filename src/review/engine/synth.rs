@@ -814,7 +814,10 @@ pub async fn run_synth<C: ChatClient>(
     } else {
         Some(truncate_bytes(&response.model, MAX_MODEL_NAME_BYTES))
     };
-    let usage = response.usage.clone();
+    let mut usage = response.usage.clone();
+    if let Some(usage_row) = usage.as_mut() {
+        usage_row.stamp_transport(response.http_attempts, response.retry_sleep_ms);
+    }
     // Refusal before every content gate: refusal prose that
     // would pass the voice gate must never publish as the
     // summary. Deterministic fallback, named outcome.

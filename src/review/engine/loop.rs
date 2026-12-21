@@ -972,6 +972,43 @@ struct LoopTaps {
     stall_nudge_fired: bool,
     stall_nudge_outcome: StallNudgeOutcome,
     nudge_pending: bool,
+    // H0-ECHO timing accumulators (observation only): summed
+    // executed-tool wall, summed model-send wall (rounds +
+    // forced-final; includes in-client retries/backoff), the
+    // exact-path batch-saving numerator, and the tool-bearing
+    // round count. Wrapped to `Some` at `finish` so launched
+    // lanes always echo (presence baseline, design Addendum A).
+    tool_exec_ms: u64,
+    model_send_ms: u64,
+    batch_saving_ms: u64,
+    tool_rounds: u32,
+}
+
+/// Monotonic elapsed in ms, saturated at `u64::MAX`.
+fn elapsed_ms(start: Instant) -> u64 {
+    u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX)
+}
+
+/// Fold one round's executed tool durations into the H0-ECHO
+/// taps (design Addendum A.3): `tool_rounds += 1` and
+/// `batch_saving_ms += Σ − max` over this round's executed
+/// calls only. Empty vec (no executed call this round —
+/// stubbed tail, break before first execute) folds nothing
+/// and does not count as a tool round. Batch-1 rounds count
+/// with exactly 0 saving. The loop awaits calls one at a
+/// time, so the saving is an exact-path counterfactual from
+/// real measured per-call durations, not a model.
+fn fold_tool_round(taps: &mut LoopTaps, round_durations: &mut Vec<u64>) {
+    if round_durations.is_empty() {
+        return;
+    }
+    let sum: u64 = round_durations
+        .iter()
+        .fold(0u64, |acc, value| acc.saturating_add(*value));
+    let max = round_durations.iter().copied().max().unwrap_or(0);
+    taps.tool_rounds = taps.tool_rounds.saturating_add(1);
+    taps.batch_saving_ms = taps.batch_saving_ms.saturating_add(sum.saturating_sub(max));
+    round_durations.clear();
 }
 
 impl LoopTaps {
@@ -1050,6 +1087,10 @@ impl LoopTaps {
             pool_nudge_fired: pool_nudged,
             final_pass_ran,
             final_pass_completion_tokens,
+            tool_exec_ms: Some(self.tool_exec_ms),
+            model_send_ms: Some(self.model_send_ms),
+            batch_saving_ms: Some(self.batch_saving_ms),
+            tool_rounds: self.tool_rounds,
         }
     }
 }
@@ -1272,6 +1313,7 @@ fn prompt_part_bytes(messages: &[ChatMessage], prime_len: usize) -> (u32, u32) {
 /// covering non-wire clients the parse seam cannot see — and
 /// the T5e prompt-part/diet hooks). Blind responses stay
 /// `None`: there is no row to stamp.
+#[allow(clippy::too_many_arguments)]
 fn stamp_send_telemetry(
     usage: &Option<TokenUsage>,
     response_tool_calls: usize,
@@ -1279,6 +1321,8 @@ fn stamp_send_telemetry(
     prime_len: usize,
     schema_bytes: u32,
     diet_rewrote: bool,
+    http_attempts: u32,
+    retry_sleep_ms: u64,
 ) -> Option<TokenUsage> {
     let mut stamped = usage.clone()?;
     let (prime_bytes, history_bytes) = prompt_part_bytes(messages, prime_len);
@@ -1287,6 +1331,7 @@ fn stamp_send_telemetry(
     stamped.prompt_history_bytes = Some(history_bytes);
     stamped.prompt_schema_bytes = Some(schema_bytes);
     stamped.diet_rewrote_before_send = diet_rewrote;
+    stamped.stamp_transport(http_attempts, retry_sleep_ms);
     Some(stamped)
 }
 
@@ -1537,6 +1582,10 @@ pub(crate) async fn run_finder_loop<C: ChatClient>(
         // D14: tool rounds send reasoning_effort=low until S2
         // proves high + verbatim thinking_blocks replay.
         request.reasoning_effort = Some(ReasoningEffort::Low);
+        // H0-ECHO: time the `complete()` await only (excludes
+        // request build above and accounting below); includes
+        // in-client retries/backoff sleeps and ladder resends.
+        let send_start = Instant::now();
         let response: ChatResponse = match client.complete(request, inputs.cancel.clone()).await {
             Ok(response) => response,
             Err(error) => {
@@ -1550,6 +1599,7 @@ pub(crate) async fn run_finder_loop<C: ChatClient>(
                 ));
             }
         };
+        taps.model_send_ms = taps.model_send_ms.saturating_add(elapsed_ms(send_start));
         if !response.model.is_empty() {
             model_used = truncate_bytes(&response.model, MAX_MODEL_NAME_BYTES);
         }
@@ -1560,6 +1610,8 @@ pub(crate) async fn run_finder_loop<C: ChatClient>(
             prime_len,
             schema_bytes,
             diet_rewrote,
+            response.http_attempts,
+            response.retry_sleep_ms,
         ));
         if let Some(usage) = &response.usage {
             let counted = weighted_countable_tokens(
@@ -1746,6 +1798,9 @@ pub(crate) async fn run_finder_loop<C: ChatClient>(
         // The repeat round must execute before it can be
         // judged — action equality alone never trips.
         let mut observations: Vec<(String, String, String)> = Vec::new();
+        // H0-ECHO: this round's executed tool durations (ms),
+        // folded at every round exit (Addendum A.3).
+        let mut round_durations: Vec<u64> = Vec::new();
         for (idx, call) in response.tool_calls.iter().enumerate() {
             if cancelled(inputs) {
                 return Err(super::LaneFailure::new(
@@ -1761,12 +1816,14 @@ pub(crate) async fn run_finder_loop<C: ChatClient>(
                 exhausted_reason = Some("tool-call budget exhausted".to_string());
                 break_reason = LoopBreakReason::Calls;
                 taps.stubbed_calls += answer_remaining(&mut messages, &response.tool_calls, idx);
+                fold_tool_round(&mut taps, &mut round_durations);
                 break 'rounds;
             }
             if past_deadline(&budgets) {
                 exhausted_reason = Some("wall-clock deadline reached".to_string());
                 break_reason = LoopBreakReason::Deadline;
                 taps.stubbed_calls += answer_remaining(&mut messages, &response.tool_calls, idx);
+                fold_tool_round(&mut taps, &mut round_durations);
                 break 'rounds;
             }
             // B3: malformed arguments are a per-call tool error.
@@ -1774,7 +1831,17 @@ pub(crate) async fn run_finder_loop<C: ChatClient>(
                 .ok()
                 .filter(Value::is_object);
             let result = match &args_value {
-                Some(args) => execute_tool(tools, call, args).await,
+                // H0-ECHO tool-exec seam: time the `execute_tool`
+                // await only. Malformed-args errors and stubbed
+                // calls never enter the timing aggregates.
+                Some(args) => {
+                    let tool_start = Instant::now();
+                    let result = execute_tool(tools, call, args).await;
+                    let tool_ms = elapsed_ms(tool_start);
+                    taps.tool_exec_ms = taps.tool_exec_ms.saturating_add(tool_ms);
+                    round_durations.push(tool_ms);
+                    result
+                }
                 None => Err(invalid_args(call, "arguments are not a JSON object")),
             };
             let served = match &args_value {
@@ -1814,9 +1881,13 @@ pub(crate) async fn run_finder_loop<C: ChatClient>(
                 break_reason = LoopBreakReason::ToolBytes;
                 taps.stubbed_calls +=
                     answer_remaining(&mut messages, &response.tool_calls, idx + 1);
+                fold_tool_round(&mut taps, &mut round_durations);
                 break 'rounds;
             }
         }
+        // H0-ECHO: normal round exit folds this round's executed
+        // durations before the detector judges the round.
+        fold_tool_round(&mut taps, &mut round_durations);
         // Semantic no-progress detector (CAD-66, OpenHands
         // stuck-detector semantics): a round is a repeat only
         // when its action signature AND its observation digest
@@ -2070,7 +2141,14 @@ pub(crate) async fn run_finder_loop<C: ChatClient>(
         // Forced-final findings emission is single-shot strict
         // JSON: reasoning_effort=none (see finder_request).
         final_request.reasoning_effort = Some(ReasoningEffort::None);
-        match client.complete(final_request, inputs.cancel.clone()).await {
+        // H0-ECHO: each forced-final send times into
+        // `model_send_ms`, transient retries included (real sends).
+        let final_send_start = Instant::now();
+        let final_outcome = client.complete(final_request, inputs.cancel.clone()).await;
+        taps.model_send_ms = taps
+            .model_send_ms
+            .saturating_add(elapsed_ms(final_send_start));
+        match final_outcome {
             Ok(response) => {
                 final_response = Some(response);
                 break;
@@ -2139,6 +2217,8 @@ pub(crate) async fn run_finder_loop<C: ChatClient>(
         prime_len,
         0,
         false,
+        final_response.http_attempts,
+        final_response.retry_sleep_ms,
     ));
     // L4 S3 (CAD-118): the forced-final response is a finder
     // call like any other — feed its countable tokens into

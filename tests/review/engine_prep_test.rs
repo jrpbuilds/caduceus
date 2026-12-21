@@ -1464,3 +1464,91 @@ async fn build_prep_newline_in_filename_round_trips() {
         .collect();
     assert_eq!(texts, vec!["one", "two"]);
 }
+
+/// E12 (H0-ECHO prep purity): `build_prep_timed` returns a
+/// bundle byte-identical (struct-equal) to `build_prep` on the
+/// same fixture — timings live on the sidecar, never the
+/// bundle — and the listing/fetch split reconciles within
+/// the embedding `prep_ms` wall.
+#[tokio::test]
+async fn e12_build_prep_timed_bundle_matches_build_prep() {
+    use caduceus::config::Config;
+    use caduceus::repo::mirror::BareMirror;
+    use caduceus::review::engine::prep::{build_prep, build_prep_timed, PrepInputs};
+    use caduceus::worktree::GitRunner;
+
+    let root = tempdir("prep-e12-timed");
+    let work = root.join("work");
+    std::fs::create_dir_all(&work).expect("mkdir work");
+    run_command(
+        std::process::Command::new("git")
+            .current_dir(&work)
+            .args(["init", "-q", "-b", "main"]),
+    );
+    std::fs::write(work.join("main.txt"), "alpha\nbeta\n").expect("write main");
+    let base = commit_all(&work, "base");
+    std::fs::write(work.join("main.txt"), "alpha\nbeta\ngamma added\n").expect("rewrite main");
+    let head = commit_all(&work, "head");
+
+    let remote = root.join("remote.git");
+    run_command(std::process::Command::new("git").args([
+        "clone",
+        "--bare",
+        "-q",
+        &work.to_string_lossy(),
+        &remote.to_string_lossy(),
+    ]));
+
+    let mut cfg = Config::test_defaults(&root);
+    cfg.repo_storage_root = root.join("repos");
+    cfg.git_timeout_seconds = 30;
+    let runner = GitRunner::new(&cfg);
+    let remote_url = format!("file://{}", remote.display());
+    let mirror = BareMirror::ensure(
+        &runner,
+        &cfg,
+        "test-owner",
+        "test-repo",
+        &remote_url,
+        "main",
+    )
+    .await
+    .expect("ensure mirror");
+    mirror.fetch_sha(&runner, &head).await.expect("fetch head");
+
+    let review_target = ReviewTarget {
+        repository: RepositoryId {
+            owner: "test-owner".to_string(),
+            repo: "test-repo".to_string(),
+        },
+        pull_request: 7,
+        head_sha: head.clone(),
+        base_sha: base.clone(),
+        base_ref: "main".to_string(),
+        merge_base: base.clone(),
+    };
+    let inputs = || PrepInputs {
+        pr_title: "Title",
+        pr_body: "body",
+        discussion: "",
+        prior_findings: vec![],
+        cancel: None,
+    };
+    let plain = build_prep(&mirror, &runner, &review_target, inputs())
+        .await
+        .expect("build prep");
+    let (timed, timings) = build_prep_timed(&mirror, &runner, &review_target, inputs())
+        .await
+        .expect("build prep timed");
+    assert_eq!(timed, plain, "timed bundle is identical to plain bundle");
+    assert!(
+        timings
+            .prep_listing_ms
+            .saturating_add(timings.prep_fetch_ms)
+            <= timings.prep_ms,
+        "split reconciles within prep wall: {} + {} <= {}",
+        timings.prep_listing_ms,
+        timings.prep_fetch_ms,
+        timings.prep_ms
+    );
+}

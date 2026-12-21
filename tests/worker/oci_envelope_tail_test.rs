@@ -210,6 +210,10 @@ fn loop_stats() -> CaptureLaneLoopStats {
         examined_priority_count: 0,
         cache_read_tokens: 0,
         input_leg_tokens: 0,
+        tool_exec_ms: None,
+        model_send_ms: None,
+        batch_saving_ms: None,
+        tool_rounds: 0,
     }
 }
 
@@ -271,6 +275,12 @@ fn capture() -> CaptureRecord {
         pull_request: 0,
         head_sha: String::new(),
         merge_base_sha: String::new(),
+        prep_ms: None,
+        prep_listing_ms: None,
+        prep_fetch_ms: None,
+        verifier_ms: None,
+        synth_ms: None,
+        route_class: String::new(),
     }
 }
 
@@ -316,7 +326,7 @@ fn intake_and_persist(
 ) -> Result<PathBuf, CaduceusError> {
     let validated: ValidatedEnvelope =
         parse_worker_output_envelope_file(envelope_path, &expectation(secret))?;
-    match persist_envelope_capture(state_dir, &validated.capture, HOST_RUN_ID) {
+    match persist_envelope_capture(state_dir, &validated.capture, HOST_RUN_ID, "", None) {
         CapturePersist::Written(path) => Ok(path),
         CapturePersist::Skipped(reason) => Err(CaduceusError::Config(format!(
             "capture persist skipped: {reason}"
@@ -415,7 +425,7 @@ fn colliding_capture_run_id_never_overwrites_prior_record() {
 
     let mut impostor = capture();
     impostor.synth_attempts = 99;
-    match persist_envelope_capture(&state, &impostor, HOST_RUN_ID) {
+    match persist_envelope_capture(&state, &impostor, HOST_RUN_ID, "", None) {
         CapturePersist::Skipped("capture_run_id_collision") => {}
         other => panic!("expected collision skip, got {other:?}"),
     }
@@ -645,9 +655,10 @@ fn hostile_filesystem_layer_rejects_and_ignores() {
 #[test]
 fn capture_coherence_echo_rejections() {
     let dir = tempdir("oci-tail-coherence");
-    // BH-CAP1: stale and future capture schema stamps reject.
+    // BH-CAP1: stale (one behind current) and future capture
+    // schema stamps reject — E11 retarget at v15.
     let mut stale = envelope_value();
-    stale["capture"]["capture_schema_version"] = serde_json::json!(3);
+    stale["capture"]["capture_schema_version"] = serde_json::json!(CAPTURE_SCHEMA_VERSION - 1);
     assert_rejected(&dir.join("stale"), &stale);
     let mut future = envelope_value();
     future["capture"]["capture_schema_version"] = serde_json::json!(CAPTURE_SCHEMA_VERSION + 1);
@@ -788,7 +799,7 @@ fn host_rescrubs_capture_text_fields_with_host_secret() {
     std::fs::create_dir_all(&state).expect("mkdir state");
     let persisted = {
         let v: ValidatedEnvelope = validated;
-        match persist_envelope_capture(&state, &v.capture, HOST_RUN_ID) {
+        match persist_envelope_capture(&state, &v.capture, HOST_RUN_ID, "", None) {
             CapturePersist::Written(p) => p,
             other => panic!("persist: {other:?}"),
         }
