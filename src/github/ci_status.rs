@@ -4,7 +4,12 @@
 //! The combined-status endpoint is legacy statuses only; GitHub
 //! Actions reports check runs. The gate therefore reads both against
 //! the watched **base** repo and rolls them up with precedence
-//! failure > unknown > pending > success > absent.
+//! failure > unknown > pending > success > absent. Only genuine
+//! failures (`failure`/`timed_out`/`startup_failure`, legacy
+//! `failure`/`error`) count as failure; `cancelled`/`stale`
+//! conclusions are transient — a cancelled attempt is superseded
+//! by a rerun, so a rollup whose only non-success evidence is
+//! cancelled/stale runs reads as pending (#874).
 //!
 //! Pure [`rollup`] takes already-decoded payloads so the truth table
 //! can be unit-tested without HTTP. [`fetch_ci_rollup`] owns the
@@ -86,6 +91,7 @@ pub fn rollup(combined: &CombinedStatus, checks: &CheckRunsPage) -> CiRollup {
     let check_count = checks.total_count.unwrap_or(0);
 
     let mut failure = false;
+    let mut transient = false;
     let mut pending = false;
     let mut unknown = false;
     let mut successish = false;
@@ -102,7 +108,8 @@ pub fn rollup(combined: &CombinedStatus, checks: &CheckRunsPage) -> CiRollup {
 
     for run in &checks.check_runs {
         match classify_check_run(run) {
-            CheckVerdict::Failure => failure = true,
+            CheckVerdict::HardFailure => failure = true,
+            CheckVerdict::TransientFailure => transient = true,
             CheckVerdict::Pending => pending = true,
             CheckVerdict::Successish => successish = true,
             // Fail-closed default for the pure function; the fetch
@@ -125,6 +132,13 @@ pub fn rollup(combined: &CombinedStatus, checks: &CheckRunsPage) -> CiRollup {
     if pending {
         return CiRollup::Pending;
     }
+    if transient {
+        // Only cancelled/stale attempts: transient by definition
+        // (superseded by a rerun), never a durable red verdict.
+        // Reads as pending so the gate admits and the rerun, when
+        // it lands, is observed fresh (#874).
+        return CiRollup::Pending;
+    }
     if successish {
         return CiRollup::Success;
     }
@@ -140,7 +154,11 @@ pub fn rollup(combined: &CombinedStatus, checks: &CheckRunsPage) -> CiRollup {
 /// fetch-layer unrecognized gate (review).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum CheckVerdict {
-    Failure,
+    /// Genuine failure: `failure` / `timed_out` / `startup_failure`.
+    HardFailure,
+    /// `cancelled` / `stale`: the attempt was superseded, not red.
+    /// Transient — must never drive a durable CI rejection (#874).
+    TransientFailure,
     Pending,
     Successish,
     Unrecognized,
@@ -153,9 +171,8 @@ fn classify_check_run(run: &CheckRun) -> CheckVerdict {
         return CheckVerdict::Pending;
     }
     match run.conclusion.as_deref() {
-        Some("failure" | "timed_out" | "cancelled" | "startup_failure" | "stale") => {
-            CheckVerdict::Failure
-        }
+        Some("failure" | "timed_out" | "startup_failure") => CheckVerdict::HardFailure,
+        Some("cancelled" | "stale") => CheckVerdict::TransientFailure,
         Some("action_required") => CheckVerdict::Pending,
         Some("success" | "neutral" | "skipped") => CheckVerdict::Successish,
         Some(_) | None => CheckVerdict::Unrecognized,

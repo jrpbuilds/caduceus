@@ -206,8 +206,8 @@ fn all_success_is_success() {
 }
 
 #[test]
-fn cancelled_timed_out_stale_are_failure() {
-    for conclusion in ["cancelled", "timed_out", "stale", "startup_failure"] {
+fn timed_out_and_startup_failure_are_failure() {
+    for conclusion in ["timed_out", "startup_failure"] {
         assert_eq!(
             rollup(
                 &empty_status(),
@@ -217,6 +217,78 @@ fn cancelled_timed_out_stale_are_failure() {
             "{conclusion}"
         );
     }
+}
+
+#[test]
+fn cancelled_and_stale_alone_are_transient_pending() {
+    // #874: a cancelled/stale attempt was superseded, not red. On
+    // its own it must never roll up Failure (which the discovery
+    // gate durably records against the SHA).
+    for conclusion in ["cancelled", "stale"] {
+        assert_eq!(
+            rollup(
+                &empty_status(),
+                &checks(vec![run("completed", Some(conclusion))], Some(1))
+            ),
+            CiRollup::Pending,
+            "{conclusion}"
+        );
+    }
+}
+
+#[test]
+fn cancelled_first_attempt_shape_is_pending_not_failure() {
+    // The #873 shape: first attempt cancelled within seconds of
+    // the draft->ready transition while a sibling check is still
+    // running. Pending admits; Failure wedged the SHA for good.
+    assert_eq!(
+        rollup(
+            &empty_status(),
+            &checks(
+                vec![
+                    run("completed", Some("cancelled")),
+                    run("completed", Some("cancelled")),
+                    run("in_progress", None),
+                ],
+                Some(3)
+            )
+        ),
+        CiRollup::Pending
+    );
+}
+
+#[test]
+fn cancelled_plus_success_is_pending() {
+    assert_eq!(
+        rollup(
+            &empty_status(),
+            &checks(
+                vec![
+                    run("completed", Some("cancelled")),
+                    run("completed", Some("success")),
+                ],
+                Some(2)
+            )
+        ),
+        CiRollup::Pending
+    );
+}
+
+#[test]
+fn hard_failure_dominates_cancelled_sibling() {
+    assert_eq!(
+        rollup(
+            &empty_status(),
+            &checks(
+                vec![
+                    run("completed", Some("cancelled")),
+                    run("completed", Some("failure")),
+                ],
+                Some(2)
+            )
+        ),
+        CiRollup::Failure
+    );
 }
 
 #[test]

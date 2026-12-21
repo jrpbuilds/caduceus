@@ -192,6 +192,11 @@ pub enum RowAction {
     AdmitFork { head_repo: String },
     /// Dedup hit -> `review_skipped_already_complete`.
     SkipAlreadyComplete,
+    /// Head is durably CI-rejected but not otherwise held. A SHA's
+    /// check runs mutate on rerun, so the rejection is re-checked
+    /// at the CI gate: cleared and admitted once the rollup is no
+    /// longer Failure, retained while it stays red (#874).
+    RecheckCi,
     /// Closed / merged - never admitted, NO event.
     Ineligible,
     /// Unreadable wire row - log-only, NO event (defines no
@@ -342,16 +347,31 @@ pub(crate) fn classify_discovery_row(
     }
 
     // 6. Dedup: the exact `(repo, pr, head_sha)` is already active in
-    //    the queue, already reviewed, or durably CI-rejected ->
+    //    the queue or already reviewed ->
     //    `review_skipped_already_complete` (pointer +
-    //    active-only dedup; history is never consulted). CI-rejected
-    //    SHAs take this path so a later poll makes no CI API call.
+    //    active-only dedup; history is never consulted).
+    //    A CI-rejected head is NOT deduped here: check runs for a
+    //    SHA mutate on rerun, so a durable rejection must not
+    //    short-circuit before the CI gate. It routes to
+    //    `RecheckCi`, which re-fetches the rollup at the gate and
+    //    clears the record once the head is no longer red (#874).
     let already_held = held.active.iter().any(|sha| sha == head_sha)
-        || held.last_reviewed.as_deref() == Some(head_sha)
-        || held.ci_rejected.iter().any(|sha| sha == head_sha);
+        || held.last_reviewed.as_deref() == Some(head_sha);
     if already_held {
         return RowDecision {
             action: RowAction::SkipAlreadyComplete,
+            stale: None,
+            head_sha: head_sha.to_string(),
+            base_sha: base_sha.to_string(),
+            base_ref: base_ref.to_string(),
+        };
+    }
+
+    // 6b. CI-rejected head (and nothing else held): recheck at the
+    //     CI gate instead of admitting blind or skipping forever.
+    if held.ci_rejected.iter().any(|sha| sha == head_sha) {
+        return RowDecision {
+            action: RowAction::RecheckCi,
             stale: None,
             head_sha: head_sha.to_string(),
             base_sha: base_sha.to_string(),
@@ -681,8 +701,9 @@ pub(crate) async fn poll_review_step(
                 stats.stale_observed += 1;
             }
 
+            let ci_recheck_head = decision.action == RowAction::RecheckCi;
             match decision.action {
-                RowAction::Admit => {
+                RowAction::Admit | RowAction::RecheckCi => {
                     // CI gate: before any git work and before
                     // `review_discovered`. Pending / failure do not
                     // consume the admission budget and must not look
@@ -696,6 +717,7 @@ pub(crate) async fn poll_review_step(
                         repo,
                         pr_number,
                         &decision.head_sha,
+                        ci_recheck_head,
                         &mut stats,
                     )
                     .await?
@@ -848,6 +870,7 @@ pub(crate) async fn poll_review_step(
                         repo,
                         pr_number,
                         &decision.head_sha,
+                        false,
                         &mut stats,
                     )
                     .await?
@@ -1033,6 +1056,12 @@ enum CiGateOutcome {
 /// rollups (`CiRollup::Unknown`: unrecognized states/conclusions,
 /// envelopes claiming unseen checks) stay fail-closed — defer
 /// admission and re-evaluate next poll, like a Retryable lookup.
+///
+/// `ci_recheck` marks a head already carrying a durable CI
+/// rejection: a non-Failure rollup clears the record before
+/// admitting (check runs mutate on rerun — a SHA-keyed rejection
+/// must not outlive the red that caused it, #874), while a
+/// still-Failure rollup skips without re-recording.
 #[allow(clippy::too_many_arguments)]
 async fn apply_ci_gate(
     client: &Client,
@@ -1043,13 +1072,23 @@ async fn apply_ci_gate(
     repo: &str,
     pr_number: u64,
     head_sha: &str,
+    ci_recheck: bool,
     stats: &mut ReviewDiscoveryStats,
 ) -> CaduceusResult<CiGateOutcome> {
     if !ar.require_ci_pass {
         return Ok(CiGateOutcome::Admit);
     }
     match fetch_ci_rollup(client, owner, name, head_sha).await {
-        Ok(CiRollup::Absent | CiRollup::Success | CiRollup::Pending) => Ok(CiGateOutcome::Admit),
+        Ok(CiRollup::Absent | CiRollup::Success | CiRollup::Pending) => {
+            if ci_recheck {
+                let repository = RepositoryId {
+                    owner: owner.to_string(),
+                    repo: name.to_string(),
+                };
+                review_store.clear_ci_rejection(&repository, pr_number, head_sha)?;
+            }
+            Ok(CiGateOutcome::Admit)
+        }
         Ok(CiRollup::Unknown) => {
             warn!(
                 target: "caduceus",
@@ -1062,13 +1101,16 @@ async fn apply_ci_gate(
             Ok(CiGateOutcome::Skipped)
         }
         Ok(CiRollup::Failure) => {
-            let repository = RepositoryId {
-                owner: owner.to_string(),
-                repo: name.to_string(),
-            };
-            // Persist first, then emit — a store-write failure is
-            // step-level and must not look like a durable skip.
-            review_store.record_ci_rejection(&repository, pr_number, head_sha)?;
+            if !ci_recheck {
+                let repository = RepositoryId {
+                    owner: owner.to_string(),
+                    repo: name.to_string(),
+                };
+                // Persist first, then emit — a store-write failure
+                // is step-level and must not look like a durable
+                // skip. On recheck the record already exists.
+                review_store.record_ci_rejection(&repository, pr_number, head_sha)?;
+            }
             emit_skipped_ci_failed(repo, pr_number, head_sha);
             stats.skipped_ci_failed += 1;
             Ok(CiGateOutcome::Skipped)

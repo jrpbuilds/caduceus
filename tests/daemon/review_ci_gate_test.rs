@@ -315,7 +315,11 @@ fn ci_failed_event_emits_structured_line() {
 }
 
 #[tokio::test]
-async fn failure_persists_then_already_complete() {
+async fn failure_persists_then_rechecks_and_retains() {
+    // #874: a durable rejection no longer short-circuits later
+    // polls before the CI gate — check runs mutate on rerun, so
+    // each poll re-fetches. Still red: skipped as CI-failed again
+    // (not already-complete) and the record is retained.
     let h = GateHarness::start("ci-fail").await;
     h.mount_pulls(vec![pr_row(7, &h.tip_sha, &h.base_sha)])
         .await;
@@ -332,18 +336,83 @@ async fn failure_persists_then_already_complete() {
     let rejected = h.store.ci_rejected_head_shas(&repo, 7).unwrap();
     assert_eq!(rejected, vec![h.tip_sha.clone()]);
 
-    Mock::given(method("GET"))
-        .and(path(format!("/repos/owner/r/commits/{}/status", h.tip_sha)))
-        .respond_with(ResponseTemplate::new(500).set_body_string("should not be called"))
-        .expect(0)
-        .mount(&h.server)
-        .await;
-
     let stats2 = h.poll().await;
-    assert_eq!(stats2.skipped_already_complete, 1);
+    assert_eq!(
+        stats2.skipped_ci_failed, 1,
+        "recheck still red -> CI-failed skip"
+    );
+    assert_eq!(stats2.skipped_already_complete, 0);
     assert_eq!(stats2.discovered, 0);
     assert_eq!(stats2.admitted, 0);
     assert_eq!(stats2.ci_lookup_failed, 0);
+    let rejected2 = h.store.ci_rejected_head_shas(&repo, 7).unwrap();
+    assert_eq!(
+        rejected2,
+        vec![h.tip_sha.clone()],
+        "rejection retained while red"
+    );
+}
+
+#[tokio::test]
+async fn rejected_head_rerun_green_clears_and_admits() {
+    // #874 acceptance: the head was durably rejected under an
+    // earlier (cancelled/transient) verdict; the same SHA's rerun
+    // is green. The recheck must clear the record and admit.
+    let h = GateHarness::start("ci-recheck-green").await;
+    let repo = RepositoryId {
+        owner: "owner".to_string(),
+        repo: "r".to_string(),
+    };
+    h.store
+        .record_ci_rejection(&repo, 7, &h.tip_sha)
+        .expect("seed rejection");
+    h.mount_pulls(vec![pr_row(7, &h.tip_sha, &h.base_sha)])
+        .await;
+    let (st, ck) = green_ci();
+    h.mount_ci(&h.tip_sha, st, ck).await;
+    let stats = h.poll().await;
+    assert_eq!(stats.admitted, 1, "green rerun of rejected SHA admits");
+    assert_eq!(stats.skipped_ci_failed, 0);
+    assert!(
+        h.store.ci_rejected_head_shas(&repo, 7).unwrap().is_empty(),
+        "rejection cleared on green recheck"
+    );
+    assert_eq!(h.store.review_queue_snapshot().unwrap().entries.len(), 1);
+}
+
+#[tokio::test]
+async fn cancelled_first_attempt_admits_without_rejection() {
+    // #874 (option a), the #873 shape end-to-end: first attempt
+    // cancelled within seconds of ready while a sibling check is
+    // still running. The rollup is Pending (transient), which
+    // admits — and crucially records no durable rejection.
+    let h = GateHarness::start("ci-cancelled-first").await;
+    h.mount_pulls(vec![pr_row(7, &h.tip_sha, &h.base_sha)])
+        .await;
+    let st = serde_json::json!({"state": "pending", "total_count": 0, "statuses": []});
+    let ck = serde_json::json!({
+        "total_count": 3,
+        "check_runs": [
+            {"status": "completed", "conclusion": "cancelled"},
+            {"status": "completed", "conclusion": "cancelled"},
+            {"status": "in_progress", "conclusion": null}
+        ]
+    });
+    h.mount_ci(&h.tip_sha, st, ck).await;
+    let stats = h.poll().await;
+    assert_eq!(
+        stats.admitted, 1,
+        "cancelled-first-attempt shape admits as pending"
+    );
+    assert_eq!(stats.skipped_ci_failed, 0);
+    let repo = RepositoryId {
+        owner: "owner".to_string(),
+        repo: "r".to_string(),
+    };
+    assert!(
+        h.store.ci_rejected_head_shas(&repo, 7).unwrap().is_empty(),
+        "transient cancelled verdict must not be durably recorded"
+    );
 }
 
 #[tokio::test]
