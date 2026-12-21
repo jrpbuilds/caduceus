@@ -999,6 +999,10 @@ name = "git_daemon_reap_test"
 path = "tests/architecture/git_daemon_reap_test.rs"
 
 [[test]]
+name = "oci_annotation_contract_test"
+path = "tests/architecture/oci_annotation_contract_test.rs"
+
+[[test]]
 name = "oci_fixture_parity_test"
 path = "tests/architecture/oci_fixture_parity_test.rs"
 
