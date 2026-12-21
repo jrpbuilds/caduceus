@@ -9,24 +9,18 @@ use super::fetch::refresh_throttled;
 use crate::infra::config::{UsdContextTier, UsdLongContextRates, UsdRates};
 use crate::infra::error::{CaduceusError, CaduceusResult};
 
-/// Cache file name inside the state dir.
 pub const PRICING_CACHE_FILE: &str = "pricing-cache.json";
 
-/// Freshness window: a cache younger than this resolves as
-/// "fetched", older as "stale" (stale still binds).
+/// Freshness window: younger reads fresh, older stale — stale still binds.
 pub const PRICING_CACHE_TTL_SECS: i64 = 24 * 60 * 60;
 
-/// On-disk cache schema version: bumped only on a breaking
-/// decode change. Files written before versioning carry no
-/// field and read as version 0. A future version is treated
-/// as absent rather than salvaged: its leg meanings are
-/// unknown to this binary, and salvaged rates would feed
-/// ceiling enforcement unchecked. Version 2 (#822) added
-/// per-card `context_tiers`; the bump keeps pre-tier binaries
-/// from silently dropping tiers they cannot price.
+/// Schema version: absent (pre-versioning files) reads as 0. A
+/// future version reads as absent, never salvaged: its leg meanings
+/// are unknown here, and salvaged rates would feed ceiling
+/// enforcement unchecked. V2 carries per-card `context_tiers`, so
+/// pre-tier binaries refuse tiered files instead of dropping tiers.
 pub const PRICING_CACHE_SCHEMA_VERSION: u32 = 2;
 
-/// On-disk pricing cache: raw cards plus when they were fetched.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CachedPricing {
     #[serde(default)]
@@ -36,7 +30,6 @@ pub struct CachedPricing {
 }
 
 impl CachedPricing {
-    /// A cache stamped at the current schema version.
     pub fn new(fetched_at_unix: i64, models: BTreeMap<String, UsdRates>) -> Self {
         Self {
             schema_version: PRICING_CACHE_SCHEMA_VERSION,
@@ -45,28 +38,22 @@ impl CachedPricing {
         }
     }
 
-    /// Fresh iff fetched within [`PRICING_CACHE_TTL_SECS`] of
-    /// `now_unix` (a future stamp — clock skew — also reads
-    /// fresh rather than forcing a refetch loop).
+    /// Fresh within [`PRICING_CACHE_TTL_SECS`]; a future stamp (clock
+    /// skew) also reads fresh rather than forcing a refetch loop.
     pub fn is_fresh(&self, now_unix: i64) -> bool {
         now_unix.saturating_sub(self.fetched_at_unix) <= PRICING_CACHE_TTL_SECS
     }
 }
 
-/// `<state_dir>/pricing-cache.json`.
 pub fn pricing_cache_path(state_dir: &Path) -> PathBuf {
     state_dir.join(PRICING_CACHE_FILE)
 }
 
-/// Tolerant per-entry card decode for the cache path:
-/// unknown fields are ignored (the config path keeps
-/// `deny_unknown_fields` — only persisted caches drift), and
-/// an entry with a missing/malformed required leg decodes to
-/// `None` (skipped, unknown ≠ free) instead of poisoning the
-/// whole file. A present but malformed `long_context` tier
-/// or `context_tiers` payload also skips the entry: falling
-/// back to base legs would price tiered requests under the
-/// tier and under-count spend against the ceiling.
+/// Tolerant cache-path decode: unknown fields are ignored (only
+/// persisted caches drift; the config path stays strict). A missing
+/// or malformed required leg — tier payloads included — decodes to
+/// `None`: skip the entry (unknown ≠ free) rather than salvage to
+/// base legs and under-count spend against the ceiling.
 fn decode_cache_card(value: &serde_json::Value) -> Option<UsdRates> {
     let obj = value.as_object()?;
     let input_nano = obj.get("input_nano")?.as_u64()?;
@@ -76,12 +63,6 @@ fn decode_cache_card(value: &serde_json::Value) -> Option<UsdRates> {
         None | Some(serde_json::Value::Null) => None,
         Some(tier) => Some(decode_cache_tier(tier)?),
     };
-    // Fetched prompt-size tiers (#822) round-trip through the
-    // cache like every other leg. A present but malformed
-    // `context_tiers` payload skips the entry for the same
-    // reason as `long_context`: salvaging to tierless would
-    // price tiered requests at base rates and under-count
-    // spend against the ceiling.
     let context_tiers = match obj.get("context_tiers") {
         None | Some(serde_json::Value::Null) => Vec::new(),
         Some(tiers) => decode_cache_tiers(tiers)?,
@@ -97,10 +78,8 @@ fn decode_cache_card(value: &serde_json::Value) -> Option<UsdRates> {
     })
 }
 
-/// Tolerant tier decode for the cache path: unknown fields
-/// are ignored, but a present leg of the wrong type (or a
-/// missing `threshold_tokens`) fails the tier. Explicit
-/// `null` legs read as unset, matching `Option` decoding.
+/// Tolerant tier decode: a present leg of the wrong type (or a
+/// missing `threshold_tokens`) fails the tier; `null` reads unset.
 fn decode_cache_tier(value: &serde_json::Value) -> Option<UsdLongContextRates> {
     let obj = value.as_object()?;
     let leg = |name: &str| -> Option<Option<u64>> {
@@ -119,12 +98,9 @@ fn decode_cache_tier(value: &serde_json::Value) -> Option<UsdLongContextRates> {
     })
 }
 
-/// Tolerant tiers-array decode for the cache path, mirroring
-/// [`decode_cache_tier`]: the value must be an array of tier
-/// objects; unknown fields are ignored, but a non-array
-/// payload, a non-object element, a missing
-/// `threshold_tokens`, or a wrongly-typed leg fails the
-/// whole entry.
+/// Tolerant tiers-array decode, mirroring [`decode_cache_tier`]:
+/// non-array payloads, non-object elements, a missing
+/// `threshold_tokens`, or a wrongly-typed leg fail the whole entry.
 fn decode_cache_tiers(value: &serde_json::Value) -> Option<Vec<UsdContextTier>> {
     let arr = value.as_array()?;
     let mut tiers = Vec::with_capacity(arr.len());
@@ -148,28 +124,14 @@ fn decode_cache_tiers(value: &serde_json::Value) -> Option<Vec<UsdContextTier>> 
     Some(tiers)
 }
 
-/// Load the cache file if present. Decoding is tolerant:
-/// schema version is read when present (absent = the
-/// pre-versioning 0; a future version warns and is treated
-/// as absent), and each model entry decodes independently —
-/// one bad entry never
-/// discards the rest. Missing, unreadable, and corrupt all
-/// read as `None` (resolution falls through to unresolved)
-/// with a warning naming the file. Missing warns only while
-/// no failed refresh is throttled, so the per-tick read
-/// cannot spam logs at poll cadence. Unreadable — the file
-/// exists but the read itself fails (e.g. a permission
-/// fault) — always warns: conflating it with missing would
-/// hide an operator fault an operator can fix. Corrupt
-/// warns as corrupt. The cache is an optimization, never a
-/// load fault.
-/// Downgrade note (#822): tiered files carry schema version
-/// 2, which a pre-tier binary refuses as a future version →
-/// treated absent, self-healing on the next fetch. (Without
-/// the bump, a pre-tier binary's tolerant per-key decode
-/// would accept the file, drop `context_tiers`, and silently
-/// price tiered prompts at base rates.) This binary reads
-/// older versions tierless, matching their contents.
+/// Load the cache if present; `None` when missing, unreadable, or
+/// corrupt (resolution falls through — never a load fault), each
+/// warning naming the file. Missing warns only while no failed
+/// refresh is throttled, so per-tick reads cannot spam logs; unreadable
+/// and corrupt always warn — conflating unreadable with missing
+/// would hide a fixable operator fault. A future schema version
+/// warns and reads as absent; older versions read tierless. Entries
+/// decode independently: one bad entry never discards the rest.
 pub fn load_pricing_cache(state_dir: &Path) -> Option<CachedPricing> {
     let path = pricing_cache_path(state_dir);
     let text = match std::fs::read_to_string(&path) {
@@ -266,9 +228,8 @@ pub fn load_pricing_cache(state_dir: &Path) -> Option<CachedPricing> {
     })
 }
 
-/// Persist cards atomically at 0600 (shared state-write
-/// primitive; the file carries no secrets but sits beside state
-/// that does).
+/// Persist atomically at 0600: the file carries no secrets but sits
+/// beside state that does.
 pub fn store_pricing_cache(state_dir: &Path, cache: &CachedPricing) -> CaduceusResult<()> {
     let body = serde_json::to_vec_pretty(cache)
         .map_err(|err| CaduceusError::Other(format!("serialize pricing cache: {err}")))?;
