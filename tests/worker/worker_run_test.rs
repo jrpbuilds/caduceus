@@ -59,6 +59,7 @@ fn budgets_wire() -> WorkerBudgetsWire {
         deadline_secs: Some(3600),
         usd_ceiling_micro: None,
         usd_rates: Default::default(),
+        tool_batching: false,
     }
 }
 
@@ -1329,6 +1330,36 @@ fn budgets_wire_omits_absent_usd_posture_and_reads_legacy_shape() {
         serde_json::from_str(legacy).expect("legacy budgets without USD keys must parse");
     assert_eq!(parsed.usd_ceiling_micro, None);
     assert!(parsed.usd_rates.is_empty());
+}
+
+#[test]
+fn budgets_wire_tool_batching_omitted_when_false_and_round_trips_true() {
+    // PR-H1 (P16 wire side): flag-off envelopes stay
+    // byte-identical to the pre-H1 wire (no key); flag-on
+    // rides the wire and rebuilds into LoopBudgets; a legacy
+    // object without the key parses as false.
+    let mut wire = budgets_wire();
+    let value = serde_json::to_value(&wire).expect("serialize budgets");
+    assert!(
+        !value
+            .as_object()
+            .expect("budgets object")
+            .contains_key("tool_batching"),
+        "flag-off envelope must omit tool_batching (pre-H1 byte shape)"
+    );
+    wire.tool_batching = true;
+    let budgets = wire.rebuild(Instant::now()).expect("rebuild");
+    assert!(budgets.tool_batching, "rebuild must carry the switch");
+    let text = serde_json::to_string(&wire).expect("serialize budgets");
+    assert!(text.contains("\"tool_batching\":true"), "wire text: {text}");
+    let parsed: WorkerBudgetsWire =
+        serde_json::from_str(&text).expect("flag-on wire must round-trip");
+    assert!(parsed.tool_batching);
+
+    let legacy = r#"{"max_rounds":40,"max_calls":120,"max_tool_bytes":2000000,"max_tokens":5000000,"diet_retain_keys":8,"deadline_secs":3600}"#;
+    let parsed: WorkerBudgetsWire =
+        serde_json::from_str(legacy).expect("legacy budgets without the key must parse");
+    assert!(!parsed.tool_batching);
 }
 
 #[test]
