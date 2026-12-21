@@ -1765,7 +1765,7 @@ outstanding; unbounded execution stays excluded until values land.
 |---|---|---|
 | E1 | Elaboration accepted into this living spec (Jake tick) | **Met by ruling** (2026-12-21 Europe/London; this section lands it) |
 | E2 | #743 flip soaked: ≥3 clean post-fix admissions, rollback rehearsal record, #703 conditions dispositioned | Open — approved 2026-12-21, evidence pending on #743 |
-| E3 | Spend bounds: per-phase walls/ceilings per lab run bounding worst-case cost | Ruled in principle — TODO(JAKE): numeric setup/test/repro ceiling values |
+| E3 | Spend bounds: per-phase walls/ceilings per lab run bounding worst-case cost | **Met** — setup 600 s / test 1800 s / repro 1800 s per lab run, no global cap; required at load with no invented defaults beyond these (recorded on #928 comment 7924499782, 2026-12-21 Europe/London) |
 | E4 | Golden-path client pinned by name | Ruled in principle — TODO(JAKE): client repo name |
 | E5 | R33 fork-lab policy ruled | **Met** — separate deny-by-default `lab_fork_policy` |
 | E6 | H5b lab-envelope seam fields exist to fill | Open — L4 lands fields as its first commit, then fills them |
@@ -1792,9 +1792,9 @@ Train H table); Track P is publish/proof.
 
 | Step | What | Where | Size | Acceptance |
 |---|---|---|---|---|
-| L0 (landed by this section) | This elaboration: objectives, entry gate, slices, register, sequencing, revisits | `docs/architecture/caduceus-3.md` | S | Ruled text matches #780/#857/#705/#858/#925/#743/#851 decision records; TODO(JAKE) values explicit, none invented |
+| L0 (landed by this section) | This elaboration: objectives, entry gate, slices, register, sequencing, revisits | `docs/architecture/caduceus-3.md` | S | Ruled text matches #780/#857/#705/#858/#925/#743/#851 decision records; TODO(JAKE) values explicit at landing, none invented (E3 since filled from #928 comment 7924499782; E4/E7 values remain owed) |
 | L1 — PHP lab image | `lab-php` amd64-only v1: PHP runtime + Composer + git on a pinned base digest, digest-pinned, pull-policy reuse (R38); published via the GHCR path with manifest annotations (coordinate with #857 W1, do not duplicate); no private-repo credentials in image (R40) | lab image assets + release workflow; contract test | M | Clean-store pull of the pinned digest succeeds; entrypoint/user/env contract pins pass; annotation assert passes at first tagged publish; plain `docker push` documented non-canonical |
-| L2 — Daemon lab profiles | Daemon-config lab profile schema: image digest ref, setup/test commands (daemon config only — load-time refusal for PR-head-sourced commands, R32), per-phase resource ceilings (E3), effort default (R36), network phases; `lab_fork_policy` deny-by-default separate knob (R33); OCI image ref required at load — no in-process fallback (R41) | daemon config + lab profile types; tests | M | PR-head command sourcing refused at load (pin); fork PR without `lab_fork_policy` enable gets no lab run (pin); profile-less repo attempts no dispatch; ceilings default-deny when unset |
+| L2 — Daemon lab profiles | Daemon-config lab profile schema: image digest ref, setup/test commands (daemon config only — load-time refusal for PR-head-sourced commands, R32), per-phase wall ceilings (E3: setup 600 s / test 1800 s / repro 1800 s, no global cap), effort default (R36), network phases; `lab_fork_policy` deny-by-default separate knob (R33); OCI image ref required at load — no in-process fallback (R41) | daemon config + lab profile types; tests | M | PR-head command sourcing refused at load (pin); fork PR without `lab_fork_policy` enable gets no lab run (pin); profile-less repo attempts no dispatch; ceilings default-deny when unset |
 | L3 — Two-phase dispatch | Setup container (network: dependency fetch per profile) → test container (offline, no egress route) → optional repro@base (trusted profile test at base vs head, R37); no single-phase path exists in code (R34); setup failure short-circuits with an error row, never partial silent success | lab dispatch alongside executor; tests | M | Test phase has no egress (pin); base-vs-head repro divergence attributable by digest echo or labelled `inconclusive`; setup failure produces error row in call order |
 | L4 — LabResult + H5b seam fill | Versioned lab envelope: `exec_outcome`, `exec_exit_code`, `exec_duration_ms` per phase, stdout/stderr sha256 over scrubbed text + scrubbed byte lengths (raw lengths never persisted), `image_digest` (null only under in-process lab), named `phase_timings_ms` keys {prep, finder, verifier, synth} (never B3 evidence); first commit lands H5b fields + decode pins (unpaid Phase 4 row), later commits fill from L3; old lab rows decode (serde-default) | lab envelope (soak rows); executor tail validation; tests | M | Old rows decode; digests only, never raw output (pin); malformed envelope rejected at intake, never persisted; UA construction-site registry pin incl. checks client (H5b remainder) |
 | L5 — Golden path | Pinned private-client PHP golden path (name TODO(JAKE): see Entry gate E4) end-to-end: profile → two-phase dispatch → LabResult → finding evidence; full suite v1, no subsetting (R39); public-registry deps only, no credentials (R40) | golden-path profile + dogfood record | M | Golden-path run recorded on #780 with validated LabResult per phase; over-ceiling fixture returns error row (kill path, never silent drop); soak of golden path recorded before phase exit |
@@ -1903,9 +1903,12 @@ carried forward); no claim exceeds its lab/verdict evidence.
   pin-field form, regime tagging, aggregator-consumption scope,
   plus template-hash/partial-capture ratifications: owed,
   blocking for the H-H5a builder, recorded on #860 before coding.
-- **TODO(JAKE) values** — numeric spend ceilings (E3), golden-path
-  client repo name (E4), release tag string (E7/P-ANN). No slice
-  invents these; each TODO clears by an issue-recorded value.
+- **TODO(JAKE) values** — spend ceilings (E3) filled: setup 600 s /
+  test 1800 s / repro 1800 s, no global cap, recorded on #928
+  (comment 7924499782, 2026-12-21 Europe/London). Still owed:
+  golden-path client repo name (E4) and release tag string
+  (E7/P-ANN). No slice invents these; each remaining TODO clears
+  by an issue-recorded value.
 - **Seed-`file_diff`/cross-generation memo** — parked; trigger
   unchanged (H0 duplication measurement, #748 link); cut the
   follow-up only if triggered.
