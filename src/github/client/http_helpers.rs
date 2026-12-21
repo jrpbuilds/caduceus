@@ -5,6 +5,8 @@ use url::Url;
 
 use crate::infra::error::{CaduceusError, CaduceusResult};
 
+use super::response::retry_after_from_headers;
+
 /// HTTP header name for the GitHub API version pin.
 pub const GITHUB_API_VERSION_HEADER: &str = "X-GitHub-Api-Version";
 /// Value of the API version pin per the polling contract in `src/github/poll.rs`.
@@ -100,7 +102,10 @@ pub(crate) fn map_status_with_headers(
         return CaduceusError::RateLimited {
             reset_at: rate_limit_reset_at(headers),
             remaining: 0,
-            limit: None,
+            limit: headers
+                .get("x-ratelimit-limit")
+                .and_then(|h| h.to_str().ok())
+                .and_then(|s| s.parse::<u32>().ok()),
         };
     }
     map_status(status, message)
@@ -142,12 +147,8 @@ fn is_primary_rate_limit_exhausted(status: u16, headers: &HeaderMap) -> bool {
 /// `x-ratelimit-reset` epoch delta, else a 60s floor
 /// matching the previous 429 handling.
 fn rate_limit_reset_at(headers: &HeaderMap) -> u64 {
-    if let Some(secs) = headers
-        .get(RETRY_AFTER)
-        .and_then(|h| h.to_str().ok())
-        .and_then(|s| s.trim().parse::<u64>().ok())
-    {
-        return secs;
+    if let Some(delay) = retry_after_from_headers(headers) {
+        return delay.as_secs();
     }
     let now_unix = chrono::Utc::now().timestamp();
     headers

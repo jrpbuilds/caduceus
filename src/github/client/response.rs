@@ -1,6 +1,8 @@
 //! Typed GitHub API response and rate-limit observation.
 
-use reqwest::header::HeaderMap;
+use std::time::Duration;
+
+use reqwest::header::{HeaderMap, RETRY_AFTER};
 
 use crate::infra::error::{CaduceusError, CaduceusResult};
 
@@ -106,4 +108,18 @@ pub fn poll_interval_from_headers(headers: &HeaderMap) -> Option<u64> {
         .and_then(|h| h.to_str().ok())?
         .trim();
     raw.parse::<u64>().ok()
+}
+
+/// Parse `Retry-After` as delta-seconds. The HTTP-date form
+/// returns `None` (callers fall back to the
+/// `x-ratelimit-reset` delta). Mirrors the private precedent in
+/// `src/llm/client.rs` without importing from that module.
+pub fn retry_after_from_headers(headers: &HeaderMap) -> Option<Duration> {
+    let secs = headers
+        .get(RETRY_AFTER)
+        .and_then(|h| h.to_str().ok())?
+        .trim()
+        .parse::<u64>()
+        .ok()?;
+    Some(Duration::from_secs(secs))
 }

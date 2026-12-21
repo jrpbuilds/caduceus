@@ -1137,3 +1137,7 @@ path = "tests/cli/display_render_test.rs"
 [[test]]
 name = "capabilities_test"
 path = "tests/llm/capabilities_test.rs"
+
+[[test]]
+name = "check_run_client_test"
+path = "tests/github/check_run_client_test.rs"
