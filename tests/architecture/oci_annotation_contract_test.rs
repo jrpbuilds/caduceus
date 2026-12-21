@@ -65,11 +65,7 @@ fn count_occurrences(haystack: &str, needle: &str) -> usize {
 fn worker_jobs_text(workflow: &str) -> String {
     let mut bounds: Vec<(usize, &str)> = ["publish", "publish-worker", "publish-lab"]
         .iter()
-        .filter_map(|job| {
-            workflow
-                .find(&format!("\n  {job}:\n"))
-                .map(|at| (at, *job))
-        })
+        .filter_map(|job| workflow.find(&format!("\n  {job}:\n")).map(|at| (at, *job)))
         .collect();
     bounds.sort_by_key(|(at, _)| *at);
     let mut text = String::new();
