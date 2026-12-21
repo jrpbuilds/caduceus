@@ -1155,6 +1155,18 @@ async fn run_review_claim_in_process(
                 "capabilities cache load degraded; seeding empty"
             );
         }
+        // One derivation for both dispatch arms (#905): the
+        // OCI arm stamps these same levels onto the worker
+        // envelope instead of seeding a local client.
+        for (seeded_model, level) in caps::seeded_levels(
+            &loaded.file,
+            cfg.llm.base_url.as_deref(),
+            cfg.llm.api_key.as_deref(),
+            &model,
+            cfg.llm.verifier_model.as_deref(),
+        ) {
+            chat_client.seed_model_level(&seeded_model, level);
+        }
         let mut entries = Vec::new();
         if let Some(origin) = cfg.llm.base_url.as_deref().and_then(caps::normalise_origin) {
             let fingerprint = caps::key_fingerprint(cfg.llm.api_key.as_deref());
@@ -1173,9 +1185,6 @@ async fn run_review_claim_in_process(
             for seeded_model in seeded_models {
                 let key = caps::row_key(&origin, &seeded_model, &fingerprint);
                 let loaded_row = loaded.file.rows.get(&key).cloned();
-                if let Some(row) = &loaded_row {
-                    chat_client.seed_model_level(&seeded_model, row.effective_level());
-                }
                 entries.push(caps::TickCapabilityEntry {
                     key,
                     origin: origin.clone(),
@@ -1771,6 +1780,28 @@ async fn run_review_claim_oci_binary(
         crate::infra::config::review_budget_preset(&cfg),
         &crate::infra::config::review_expert_limits(&cfg),
     );
+    // Ladder seeds for the worker (#905): same derivation the
+    // in-process arm seeds from, loaded from the same caps
+    // file the sandbox cannot read itself.
+    let ladder_levels = {
+        use crate::llm::capabilities as caps;
+        let loaded = caps::load_capabilities(&caps::capabilities_path(guard.state_dir()));
+        if let Some(warning) = &loaded.warning {
+            tracing::warn!(
+                target: "caduceus",
+                event = "llm_capabilities_load",
+                warning = %warning,
+                "capabilities cache load degraded; seeding empty"
+            );
+        }
+        caps::seeded_levels(
+            &loaded.file,
+            cfg.llm.base_url.as_deref(),
+            cfg.llm.api_key.as_deref(),
+            &model,
+            cfg.llm.verifier_model.as_deref(),
+        )
+    };
     let input_envelope = crate::executor::oci_tail::WorkerInputEnvelope {
         prep,
         voice: crate::executor::oci_tail::WorkerVoiceWire {
@@ -1796,6 +1827,7 @@ async fn run_review_claim_oci_binary(
         model,
         verifier_model,
         run_id: run_id.clone(),
+        llm_ladder_levels: ladder_levels,
     };
     let output_dir = crate::executor::oci_tail::oci_run_output_dir(guard.state_dir(), &run_id);
     let prep_written = (|| -> CaduceusResult<()> {

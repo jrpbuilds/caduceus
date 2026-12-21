@@ -13,15 +13,20 @@ use std::time::{Duration, Instant};
 
 use caduceus::config::Config;
 use caduceus::infra::error::CaduceusResult;
-use caduceus::llm::client::ChatClient;
+use caduceus::llm::capabilities::{
+    key_fingerprint, row_key, seeded_levels, CapabilitiesFile, CapabilityRow, RowSource,
+    StructuredVerdicts, ThinkingClass, TierVerdict, ToolsVerdicts, UsageShape,
+};
+use caduceus::llm::client::{ChatClient, ReqwestChatClient};
 use caduceus::llm::types::{ChatRequest, ChatResponse, ToolCall};
 use caduceus::repo::mirror::BareMirror;
 use caduceus::review::engine::capture::CAPTURE_SCHEMA_VERSION;
 use caduceus::review::engine::prep::{ChangedFile, PrepBundle, PREP_BUNDLE_SCHEMA_VERSION};
 use caduceus::review::engine::tools::RepoTools;
 use caduceus::review::engine::worker_run::{
-    llm_config_from_env, WorkerBudgetsWire, WorkerInputEnvelope, WorkerOutputEnvelope,
-    WorkerVoiceWire, ENV_BASE_URL, ENV_MODEL, ENV_VERIFIER_MODEL, ENV_WORKER_KEY,
+    llm_config_from_env, seed_client_from_envelope, WorkerBudgetsWire, WorkerInputEnvelope,
+    WorkerOutputEnvelope, WorkerVoiceWire, ENV_BASE_URL, ENV_MODEL, ENV_VERIFIER_MODEL,
+    ENV_WORKER_KEY,
 };
 use caduceus::review::engine::{run_engine, EngineInputs};
 use caduceus::review::{RepositoryId, ReviewTarget, REVIEW_SCHEMA_VERSION_V3};
@@ -99,6 +104,7 @@ fn envelope_fixture() -> WorkerInputEnvelope {
         model: "fixture-model".to_string(),
         verifier_model: "fixture-verifier".to_string(),
         run_id: "dispatch-run-1".to_string(),
+        llm_ladder_levels: Vec::new(),
     }
 }
 
@@ -347,6 +353,133 @@ fn envelope_voice_and_instruction_round_trip() {
     assert_ne!(text_empty, text);
     let back_empty: WorkerInputEnvelope = serde_json::from_str(&text_empty).expect("deserialize");
     assert_eq!(back_empty.instruction, Some(String::new()));
+}
+
+#[test]
+fn envelope_ladder_levels_empty_omits_field_and_reads_absent_as_empty() {
+    let fixture = envelope_fixture();
+    assert!(fixture.llm_ladder_levels.is_empty());
+    let text = serde_json::to_string(&fixture).expect("serialize");
+    assert!(
+        !text.contains("llm_ladder_levels"),
+        "empty ladder seeds stay off the wire (pre-#905 shape)"
+    );
+    // The serialized empty fixture is exactly the legacy shape an
+    // older producer emits: it must read back as no seeds.
+    let back: WorkerInputEnvelope = serde_json::from_str(&text).expect("deserialize");
+    assert!(back.llm_ladder_levels.is_empty());
+    assert_eq!(back, fixture);
+}
+
+#[test]
+fn envelope_ladder_levels_round_trip() {
+    let mut fixture = envelope_fixture();
+    fixture.llm_ladder_levels = vec![
+        ("fixture-model".to_string(), 1u8),
+        ("fixture-verifier".to_string(), 2u8),
+    ];
+    let text = serde_json::to_string(&fixture).expect("serialize");
+    assert!(text.contains("llm_ladder_levels"), "seed-bearing shape");
+    let back: WorkerInputEnvelope = serde_json::from_str(&text).expect("deserialize");
+    assert_eq!(back.llm_ladder_levels, fixture.llm_ladder_levels);
+    assert_eq!(back, fixture);
+}
+
+fn worker_client() -> ReqwestChatClient {
+    let env = env_snapshot(&[
+        (ENV_MODEL, "fixture-model"),
+        (ENV_BASE_URL, "http://127.0.0.1:9/v1"),
+        (ENV_VERIFIER_MODEL, "fixture-verifier"),
+        (ENV_WORKER_KEY, "wk-1"),
+    ]);
+    let cfg = llm_config_from_env(&|k| env.get(k).cloned()).expect("worker config");
+    ReqwestChatClient::new(&cfg, Duration::from_secs(5)).expect("client builds")
+}
+
+#[test]
+fn worker_seeds_client_ladder_from_envelope() {
+    let client = worker_client();
+    assert_eq!(client.model_ladder_level("fixture-model"), 0);
+    assert_eq!(client.model_ladder_level("fixture-verifier"), 0);
+
+    let mut fixture = envelope_fixture();
+    fixture.llm_ladder_levels = vec![
+        ("fixture-model".to_string(), 9u8),
+        ("fixture-verifier".to_string(), 2u8),
+    ];
+    seed_client_from_envelope(&client, &fixture);
+    assert_eq!(client.model_ladder_level("fixture-verifier"), 2);
+    assert_eq!(
+        client.model_ladder_level("fixture-model"),
+        3,
+        "seed clamps to the text rung"
+    );
+    assert_eq!(client.model_ladder_level("unseeded-model"), 0);
+
+    let fresh = worker_client();
+    seed_client_from_envelope(&fresh, &envelope_fixture());
+    assert_eq!(fresh.model_ladder_level("fixture-verifier"), 0);
+}
+
+#[test]
+fn ladder_seed_parity_derivation_to_client() {
+    // Both dispatch arms derive seeds through `seeded_levels`
+    // (#905 parity): a persisted live bump for the verifier
+    // must arrive at the worker client at the same rung the
+    // in-process arm would seed, and a rotated key seeds nil.
+    const ORIGIN: &str = "http://127.0.0.1:9/v1";
+    let fingerprint = key_fingerprint(Some("wk-1"));
+    let row = CapabilityRow {
+        origin: ORIGIN.to_string(),
+        model: "fixture-verifier".to_string(),
+        structured: StructuredVerdicts {
+            strict: TierVerdict::Pass,
+            ..StructuredVerdicts::default()
+        },
+        dropped_params: Vec::new(),
+        ladder_level: 0,
+        live_level: 2,
+        tools: ToolsVerdicts::default(),
+        effort_ok: Vec::new(),
+        thinking: ThinkingClass::Unprobed,
+        usage_shape: UsageShape::Reported,
+        source: RowSource::Live,
+        probed_at: "2026-01-01T00:00:00Z".to_string(),
+        live_bumped_at: Some("2026-01-02T00:00:00Z".to_string()),
+        attempts: 0,
+        suspect_strikes: 0,
+        suspect_first_at: None,
+        suspect_last_at: None,
+    };
+    let mut file = CapabilitiesFile::empty();
+    file.rows
+        .insert(row_key(ORIGIN, "fixture-verifier", &fingerprint), row);
+
+    let levels = seeded_levels(
+        &file,
+        Some(ORIGIN),
+        Some("wk-1"),
+        "fixture-model",
+        Some("fixture-verifier"),
+    );
+    assert_eq!(levels, vec![("fixture-verifier".to_string(), 2u8)]);
+    assert!(
+        seeded_levels(
+            &file,
+            Some(ORIGIN),
+            Some("rotated-key"),
+            "fixture-model",
+            Some("fixture-verifier"),
+        )
+        .is_empty(),
+        "rotated key orphans the row by design"
+    );
+
+    let mut fixture = envelope_fixture();
+    fixture.llm_ladder_levels = levels;
+    let client = worker_client();
+    seed_client_from_envelope(&client, &fixture);
+    assert_eq!(client.model_ladder_level("fixture-verifier"), 2);
 }
 
 // ---------- git-backed fixtures ----------

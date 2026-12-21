@@ -943,6 +943,7 @@ fn prep_envelope() -> WorkerInputEnvelope {
         model: "finder-model".to_string(),
         verifier_model: "verifier-model".to_string(),
         run_id: HOST_RUN_ID.to_string(),
+        llm_ladder_levels: Vec::new(),
     }
 }
 

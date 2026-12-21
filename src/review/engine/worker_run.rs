@@ -182,6 +182,15 @@ pub struct WorkerInputEnvelope {
     /// Host dispatch identity, echoed onto the output
     /// envelope for slice 3's binding check.
     pub run_id: String,
+    /// Host-resolved ladder seeds (#905): effective rung per
+    /// dispatched model, derived host-side from persisted
+    /// capability rows. `default` + `skip_serializing_if`
+    /// keep a no-seed envelope byte-identical to the pre-#905
+    /// wire, so an older `deny_unknown_fields` worker still
+    /// accepts it; a seed-bearing envelope requires the
+    /// matching worker.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub llm_ladder_levels: Vec<(String, u8)>,
 }
 
 /// Worker-to-host output envelope. `run_id` + `head_sha`
@@ -279,6 +288,16 @@ fn check_model_coherence(envelope: &WorkerInputEnvelope, cfg: &LlmConfig) -> Cad
     }
 }
 
+/// Seed the worker client's ladder from the envelope's
+/// host-resolved levels (#905). Absent/empty seeds nothing:
+/// the client walks the ladder in-call exactly as pre-#905
+/// workers did.
+pub fn seed_client_from_envelope(client: &ReqwestChatClient, envelope: &WorkerInputEnvelope) {
+    for (model, level) in &envelope.llm_ladder_levels {
+        client.seed_model_level(model, *level);
+    }
+}
+
 fn required_path_env(get: &dyn Fn(&str) -> Option<String>, name: &str) -> CaduceusResult<PathBuf> {
     match get(name)
         .map(|value| value.trim().to_string())
@@ -327,6 +346,7 @@ async fn run_worker_run_with(get: &dyn Fn(&str) -> Option<String>) -> CaduceusRe
     check_model_coherence(&envelope, &llm_config)?;
 
     let client = ReqwestChatClient::new(&llm_config, LLM_REQUEST_TIMEOUT)?;
+    seed_client_from_envelope(&client, &envelope);
 
     // Voice config: code defaults plus the carried
     // forbidden-strings vec (matrix I3). `test_defaults` is
