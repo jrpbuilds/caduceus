@@ -6687,6 +6687,7 @@ async fn run_loop_with<E: ToolExecutor + 'static>(
         None,
         executor.as_ref(),
         batch.as_ref(),
+        None,
     )
     .await;
     let requests = client.requests.lock().expect("requests lock").clone();
@@ -6817,6 +6818,7 @@ async fn batch_served_order_matches_serial_under_reverse_completion() {
             None,
             task_fake.as_ref(),
             Some(&batch),
+            None,
         )
         .await
     });
@@ -7045,6 +7047,7 @@ async fn batch_cancelled_token_aborts_before_launch() {
             None,
             task_fake.as_ref(),
             Some(&batch),
+            None,
         )
         .await
     });
