@@ -1,20 +1,11 @@
-//! Per-run capture record (2.1 Step F): the versioned
-//! record the sweep (2.4) measures from. Pure assembly
-//! from one run's outputs (`assemble_capture`) plus the
-//! fail-soft store (`persist_capture`); the `run_engine`
-//! tap and caller persistence wiring land with slice 6,
-//! which calls these seams and changes neither. The
-//! `Deserialize` read side (#712) serves the OCI binary
-//! host tail, which re-validates container-supplied
-//! captures against these types before persisting; the
+//! Per-run capture record: the versioned record assembled purely
+//! from one run's outputs (`assemble_capture`), persisted
+//! fail-soft (`persist_capture`). The OCI host tail re-validates
+//! container-supplied captures against these types; the
 //! in-process path never reads a capture back.
-//!
-//! Hygiene invariants: no finding body text is ever carried
-//! (rows are built field-by-field; `FindingV3.body` is never
-//! read), verifier rationales and finder-drop labels are
-//! re-scrubbed through the shared composition at write,
-//! and capture IO can never fail a review (the store
-//! returns `Skipped`, never `Err`).
+//! Hygiene: no finding body text is ever carried, rationales and
+//! drop labels are re-scrubbed at write, and capture IO can
+//! never fail a review. Echoed fields are visibility only.
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -101,190 +92,124 @@ use crate::review::{
 /// `Option`, absent = unstamped / no image in regime);
 /// the current assignment is 15.
 pub const CAPTURE_SCHEMA_VERSION: u32 = 15;
-/// Capture directory name under the daemon state dir.
-/// The store and the retention prune leg consume this
-/// const; the snapshot exclusion pins the same literal
-/// via the H6 test.
+/// Capture directory name under the daemon state dir. The
+/// retention prune and a snapshot test pin the same literal.
 pub const CAPTURE_DIR_NAME: &str = "capture";
-/// Schema stamp file inside the capture dir: its content is
-/// the decimal [`CAPTURE_SCHEMA_VERSION`] this directory was
-/// last scanned clean at. The name is deliberately not
-/// `run-*.json`, so the retention prune (regular
-/// `run-*.json` files only) never removes it and the
-/// forward-schema scan never parses it as a record. The
-/// single `dir.join` site validates this name as one
-/// relative component (no separator, no `.`/`..`, no NUL,
-/// no whitespace, never a `run-*.json` name) before use.
+/// Schema stamp file in the capture dir holding the decimal
+/// [`CAPTURE_SCHEMA_VERSION`] last scanned clean. Deliberately
+/// not `run-*.json`, so prune/scan never treat it as a record.
 pub const CAPTURE_SCHEMA_FILE_NAME: &str = "SCHEMA";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CaptureRecord {
     pub capture_schema_version: u32,
-    /// ULID; also the persisted file's name stem.
     pub run_id: String,
-    /// Queue-claim ULID (history's `review_run_id`), stamped
-    /// by `persist_capture` at the write seam so captures join
-    /// deterministically to their history row (GT2); empty on
-    /// pre-v8 rows read back and on records never persisted
-    /// through the seam. `run_id` above stays the file stem.
+    /// Queue-claim ULID stamped by `persist_capture` so captures
+    /// join to their history row; empty on pre-existing rows.
+    /// `run_id` stays the file stem.
     #[serde(default)]
     pub review_run_id: String,
-    /// Provenance echo of the run meta (never a stratum input).
     pub engine_version: String,
-    /// Rubric stamp as written to the blob (echo).
     pub rubric_version: Option<u32>,
     pub gate_ran: bool,
     pub degraded: bool,
-    /// Scrubbed degraded-driver reason echo (CP4 P2/F-D1):
-    /// the same note the published summary carries; `None`
-    /// when the run did not degrade and on the partial path.
+    /// Scrubbed degraded-driver reason echo; `None` when the run
+    /// did not degrade or on the partial path.
     #[serde(default)]
     pub degraded_reason: Option<String>,
     pub started_at: Option<DateTime<Utc>>,
     pub finished_at: Option<DateTime<Utc>>,
-    /// Per-stage usage kept separate, never merged (DV-8).
+    /// Per-stage usage kept separate, never merged.
     pub finder_usage_responses: Vec<Option<TokenUsage>>,
-    /// Per-finding concat in cluster order.
     pub verifier_usage_responses: Vec<Option<TokenUsage>>,
-    /// Per-item finder decode failures (R-G4 sink). Presence
-    /// and type land here; the finder seam counter is wired
-    /// by slice 6.
+    /// Per-item finder decode failures.
     pub suspect_decode_failures: u32,
     pub truncated_clusters: CaptureTruncated,
-    /// Persisted clusters, in run order.
     pub clusters: Vec<CaptureCluster>,
-    /// Gate-dropped rows, full minus body text.
     pub dropped: Vec<CaptureRow>,
-    /// Finder conversion drops: reason + scrubbed label.
     pub finder_drops: Vec<CaptureFinderDrop>,
-    /// Per-lane finder usage splits in lane order; the
-    /// concatenation equals `finder_usage_responses`.
+    /// Per-lane usage splits (concat = `finder_usage_responses`).
     pub finder_lane_usage_responses: Vec<CaptureLaneUsage>,
-    /// Per-lane loop aggregates (#581), aligned 1:1 with
-    /// `finder_lane_usage_responses` (same lane order).
+    /// Per-lane loop stats, aligned 1:1 with the lane usage rows.
     pub finder_lane_loop_stats: Vec<CaptureLaneLoopStats>,
-    /// Verbatim echo of the published wire records.
     pub lane_failures: Vec<LaneFailureRecord>,
-    /// Lanes that never launched, in lane order.
     pub lane_skips: Vec<CaptureLaneSkip>,
-    /// L4-S1 pooled finder-spend attribution over the
-    /// completed-lane usage splits above (visibility
-    /// only; nothing enforces against these fields):
-    /// summed countable finder tokens, the dominant
-    /// (argmax) lane, and the resolved review ceiling /
-    /// bucket token wall echoes (`0` = uncapped ceiling /
-    /// unlimited wall).
+    /// Pooled finder-spend attribution over completed lanes:
+    /// summed tokens, dominant (argmax) lane, ceiling/wall echoes.
     pub pooled_finder_tokens: u64,
     pub dominant_finder_lane: Option<String>,
     pub review_token_ceiling: u64,
     pub bucket_token_wall: u64,
-    /// Synth-stage outcome discriminant (`accepted` /
-    /// `fallback:f*`); `None` on partial captures where the
-    /// synth stage never ran (#562 slice 6).
+    /// Synth outcome discriminant; `None` on partial captures
+    /// where synth never ran.
     pub synth_outcome: Option<String>,
-    /// Synth attempts actually sent (0 = stage never launched).
     pub synth_attempts: u32,
-    /// A token/USD ceiling kept the verifier gate off at the
-    /// pre-gate launch check (#562 slice 6).
+    /// A token/USD ceiling kept the verifier gate off at launch.
     pub ceiling_pre_gate: bool,
-    /// Resolved USD ceiling echo in micro-USD (`0` = unset);
-    /// visibility only, mirrors `review_token_ceiling`.
+    /// Resolved USD ceiling echo in micro-USD (`0` = unset).
     pub review_usd_ceiling_micro: u64,
-    /// Pooled judged USD spend across stages at capture time
-    /// (visibility only; nothing enforces against it).
+    /// Pooled judged USD spend at capture time.
     pub pooled_judged_micro_usd: u64,
-    /// L2-S5 prep facts (v12, visibility only): raw changed
-    /// file count (reviewable + prep-skipped), so admission
-    /// volume is measurable from captures alone.
+    /// Raw changed files (reviewable + prep-skipped).
     #[serde(default)]
     pub changed_files: u32,
-    /// Reviewable file count (v12): the bucket-derivation
-    /// input (`prep.changed_files.len()`), kept distinct
-    /// from `changed_files` above so skip volume stays
-    /// visible as the difference.
+    /// Reviewable files (`prep.changed_files.len()`), kept distinct
+    /// from `changed_files` so skip volume is the difference.
     #[serde(default)]
     pub reviewable_files: u32,
-    /// Total reviewable churn (v12): added plus deleted
-    /// lines across included files (the bucket-derivation
-    /// `C` companion to `reviewable_files`).
+    /// Reviewable churn: added plus deleted lines in included files.
     #[serde(default)]
     pub total_churn: u32,
-    /// Priority-set size (v12): the L2 sampled-set cap the
-    /// coverage report judged against
-    /// (`min(reviewable, ceil(0.4 x calls))`).
+    /// Priority-set size (`min(reviewable, ceil(0.4 × calls))`) the
+    /// coverage report judged against.
     #[serde(default)]
     pub priority_set_size: u32,
-    /// Sampling engaged (v12): the priority set was smaller
-    /// than the reviewable set; a sampled posting is
-    /// partial by the CAD-94 precedence, never clean.
+    /// Sampling engaged (priority set < reviewable set); a sampled
+    /// posting is partial, never clean.
     #[serde(default)]
     pub sampled: bool,
-    /// Leg-weight stage in force for the run's reporting
-    /// (`reporting` until the enforcement slice lands; empty
-    /// on captures predating the stamp). Paired replay joins
-    /// on this plus `leg_weight_stamp` to reconstruct the arm
-    /// (base-card ratios; limits on the stamp type);
-    /// visibility only.
+    /// Leg-weight stage in force (empty on pre-stamp captures).
+    /// Paired replay joins on this plus `leg_weight_stamp` to
+    /// reconstruct the arm. Visibility only.
     #[serde(default)]
     pub leg_weight_stage: String,
-    /// Exact leg-weight arm parameters in force (milli =
-    /// per-mille of the stage model's input rate), echoed at
-    /// assembly. Visibility only — nothing enforces against
-    /// these fields.
+    /// Exact leg-weight arm parameters in force (milli = per-mille
+    /// of the stage model's input rate), echoed at assembly.
     #[serde(default)]
     pub leg_weight_stamp: LegWeightStamp,
-    /// Synth-stage usage rows (T5c remainder, #737): the
-    /// completed call's row when a launched send produced a
-    /// response, a `None` placeholder when no launched send
-    /// produced a usable usage row (every send failed before
-    /// a response, or the response carried no usage). Empty
-    /// when synth never launched and on pre-v13 rows.
-    /// Visibility only: the meta billed figure
-    /// keeps pooling the single retained synth row exactly as
-    /// before.
+    /// Synth rows: `Some` = completed call's row, `None` placeholder
+    /// when no launched send produced usable usage; empty when
+    /// synth never launched or on pre-existing rows. The meta billed
+    /// figure keeps pooling the single retained synth row.
     #[serde(default)]
     pub synth_usage_responses: Vec<Option<TokenUsage>>,
-    /// Resolved `budget_preset` echo (snake_case wire name;
-    /// empty on pre-v13/partial rows). Visibility only.
+    /// Resolved `budget_preset` echo; empty on pre-existing rows.
     #[serde(default)]
     pub budget_preset: String,
-    /// Denormalised review identity (F8, #737): PR number
-    /// (`0` = unstamped), head SHA and merge-base SHA (empty =
-    /// unstamped), echoed from the prep target so captures
-    /// join to history even after history rows prune.
-    /// Visibility only.
+    /// Denormalised identity (PR `0`/empty SHA = unstamped) so
+    /// captures join to history even after history rows prune.
     #[serde(default)]
     pub pull_request: u64,
     #[serde(default)]
     pub head_sha: String,
     #[serde(default)]
     pub merge_base_sha: String,
-    /// Prep stage wall (ms) and its listing-vs-fetch split
-    /// (H0-ECHO estimators; fetch = per-file `diff_file` awaits
-    /// plus in-loop cap classification/parsing). `None` =
-    /// unmeasured (pre-bump row, or prep timings never threaded
-    /// — e.g. a container capture the host did not stamp).
+    /// Prep stage wall (ms) with listing-vs-fetch split; `None` =
+    /// unmeasured (pre-existing row or timings never threaded).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prep_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prep_listing_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prep_fetch_ms: Option<u64>,
-    /// Verifier stage wall (ms) around the whole
-    /// `verify_clusters` call. `None` = stage never entered
-    /// (gate off, empty verifiable set, pre-entry deadline).
+    /// Verifier wall around `verify_clusters`; `None` = never entered.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub verifier_ms: Option<u64>,
-    /// Synth stage wall (ms) around `run_synth` (includes its
-    /// post-response scrub/gates). `None` = synth never
-    /// launched (`no_call` F5/F6 fallbacks).
+    /// Synth wall around `run_synth`; `None` = synth never launched.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub synth_ms: Option<u64>,
-    /// Endpoint-class route echo: closed classifier over the
-    /// configured gateway base URL (`"local"` | `"private"` |
-    /// `"public"`); empty = unstamped (no base URL in scope).
-    /// Never the raw URL/host.
+    /// Closed-set route-class echo; empty = unstamped. Never raw URL.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub route_class: String,
     /// Run-level template stamp (J-7d, v15): sha256 hex over
@@ -323,18 +248,15 @@ pub struct CaptureRecord {
     pub image_digest: Option<String>,
 }
 
-/// Process-lifetime cache for [`worker_binary_sha256`]: the
-/// running binary cannot change identity under a live
-/// process, so the exe is hashed once per process.
+/// Process-lifetime cache: the exe is hashed once per process.
 fn worker_binary_sha256_cached() -> Option<String> {
     use std::sync::OnceLock;
     static CACHE: OnceLock<Option<String>> = OnceLock::new();
     CACHE.get_or_init(worker_binary_sha256_uncached).clone()
 }
 
-/// Streaming sha256 hex of the current executable, `None`
-/// on any IO failure (stamp degrades to unstamped, never
-/// fails the capture).
+// Streaming sha256 hex of the current executable; `None` on
+// any IO failure (stamp degrades to unstamped, never fails).
 fn worker_binary_sha256_uncached() -> Option<String> {
     use sha2::{Digest, Sha256};
     use std::io::Read;
@@ -352,18 +274,13 @@ fn worker_binary_sha256_uncached() -> Option<String> {
     Some(hex::encode(hasher.finalize()))
 }
 
-/// Leg-weight reporting stage in force until the enforcement
-/// slice lands (its stages bump this stamp; replay treats an
-/// unknown stage as non-reconstructable rather than guessing).
+/// Leg-weight reporting stage in force. Replay treats an unknown
+/// stage as non-reconstructable rather than guessing.
 pub const LEG_WEIGHT_STAGE_REPORTING: &str = "reporting";
 
-/// Exact leg-weight arm parameters in force, echoed into
-/// every capture so paired replay reconstructs each arm
-/// byte-exactly. Milli = per-mille of the stage model's
-/// catalogue input rate, from the base rate card only (the
-/// long-context tier is config, not stamped — a known
-/// reconstruction limit). `None` = no rate card in force for
-/// that stage (or a declared-free model).
+/// Exact leg-weight arm parameters (milli = per-mille of input
+/// rate), echoed so paired replay reconstructs each arm.
+/// `None` per stage = no rate card in force (or declared-free model).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "snake_case", default)]
 pub struct LegWeightStamp {
@@ -381,9 +298,8 @@ pub(crate) fn leg_milli(leg_nano: u64, input_nano: u64) -> Option<u32> {
     Some(u32::try_from(milli).unwrap_or(u32::MAX))
 }
 
-/// Stamp the leg-weight arm in force from the stage rate
-/// cards (cache-write defaults to the input rate, mirroring
-/// the pricing engine's `effective_rates` base tier).
+/// Stamp the leg-weight arm from the stage rate cards
+/// (cache-write defaults to the input rate).
 pub fn leg_weight_stamp(finder: Option<&UsdRates>, verifier: Option<&UsdRates>) -> LegWeightStamp {
     let pick = |rates: Option<&UsdRates>| match rates {
         Some(r) => (
@@ -402,7 +318,6 @@ pub fn leg_weight_stamp(finder: Option<&UsdRates>, verifier: Option<&UsdRates>) 
     }
 }
 
-/// One lane's finder usage split.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CaptureLaneUsage {
@@ -411,8 +326,7 @@ pub struct CaptureLaneUsage {
     pub usage_responses: Vec<Option<TokenUsage>>,
 }
 
-/// One lane that never launched, with the pinned skip
-/// reason string.
+/// One lane that never launched, with its skip reason.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CaptureLaneSkip {
@@ -420,8 +334,7 @@ pub struct CaptureLaneSkip {
     pub reason: String,
 }
 
-/// Wire form of [`LoopBreakReason`] (snake_case); mirrored
-/// exhaustively in `from_tap` so the two enums cannot drift.
+/// Wire form of [`LoopBreakReason`], mirrored exhaustively in `from_tap`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CaptureLoopBreakReason {
@@ -438,7 +351,6 @@ pub enum CaptureLoopBreakReason {
     Pool,
 }
 
-/// Wire form of [`StallNudgeOutcome`]; see above.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CaptureStallNudgeOutcome {
@@ -449,10 +361,8 @@ pub enum CaptureStallNudgeOutcome {
     LaneEndedOther,
 }
 
-/// One launched lane's loop aggregates (#581): counts, bools,
-/// closed enums, and round indices only — no model-supplied
-/// text (no arguments, patterns, pair keys, or results), so
-/// the stats need no scrubbing at write.
+/// One launched lane's loop aggregates: counts, bools, closed
+/// enums, round indices only — no model-supplied text, so no scrubbing.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CaptureLaneLoopStats {
@@ -477,81 +387,54 @@ pub struct CaptureLaneLoopStats {
     pub results_truncated: u32,
     pub token_nudge_50_fired: bool,
     pub token_nudge_80_fired: bool,
-    /// v9 (L4-S2); serde-defaulted so pre-v9 rows decode (E1).
+    /// Serde-defaulted so pre-existing rows decode.
     #[serde(default)]
     pub pool_nudge_fired: bool,
     pub final_pass_ran: bool,
     pub final_pass_completion_tokens: Option<u32>,
-    /// Countable finder tokens for this lane, filled by
-    /// assembly from the matching lane's usage row
+    /// Countable finder tokens for this lane, filled at assembly
     /// (`from_tap` leaves 0: taps carry no usage).
     pub finder_tokens: u64,
-    /// Distinct priority-set paths this lane examined
-    /// (v12, L2-S5), filled by the engine reap from the
-    /// tap's read set (`from_tap` leaves 0: taps carry no
-    /// priority order).
+    /// Distinct priority-set paths examined, filled at reap
+    /// (`from_tap` leaves 0: taps carry no priority order).
     #[serde(default)]
     pub examined_priority_count: u32,
-    /// Per-lane cache-leg aggregates (T5e, #737), filled by
-    /// assembly like `finder_tokens`: summed reported
-    /// `cache_read` over the lane's responses, and the summed
-    /// reported input legs (`input_uncached + cache_read +
-    /// cache_write`, present legs only). The lane hit rate is
-    /// `cache_read_tokens / input_leg_tokens` when the
-    /// denominator is positive. `0` on tap rows and pre-v13
-    /// payloads.
+    /// Per-lane cache aggregates filled at assembly: summed
+    /// `cache_read` and reported input legs present. Hit rate is
+    /// `cache_read_tokens / input_leg_tokens` when positive.
     #[serde(default)]
     pub cache_read_tokens: u64,
     #[serde(default)]
     pub input_leg_tokens: u64,
-    /// Summed wall time of executed `execute_tool` awaits in
-    /// this lane (ms; malformed-args and stubbed calls
-    /// excluded). `Some(_)` on every launched Ok lane
-    /// (`Some(0)` when nothing was timed — single-shot lanes);
-    /// absent/`None` = pre-bump/not-echoed, never measured 0.
+    /// Summed `execute_tool` wall (ms) in this lane, malformed/
+    /// stubbed calls excluded. `Some(0)` = nothing timed on a
+    /// launched lane; `None` = pre-existing/not echoed, never 0.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_exec_ms: Option<u64>,
-    /// Summed wall time of `client.complete()` awaits in this
-    /// lane (ms), loop rounds + forced-final pass; includes
-    /// in-client HTTP retries/backoff sleeps (the sleep share
-    /// is disclosed per response by `retry_sleep_ms`). Same
-    /// presence rule as `tool_exec_ms`.
+    /// Summed `complete()` wall (ms) incl. in-client retries/
+    /// backoff; presence rule same as `tool_exec_ms`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model_send_ms: Option<u64>,
-    /// Exact-path batch-saving numerator (H0-AGG E2): Σ over
-    /// tool-bearing rounds of (Σ executed durations − max
-    /// executed duration) in this lane (ms), computed from the
-    /// real measured per-call durations of each serially
-    /// executed round — the wall the round would have saved
-    /// under execution-only batching. A one-call round saves
-    /// exactly 0 at any tool share. `Some(0)` = echoed, zero
-    /// saving (all batches size 1, or no call ever executed);
-    /// absent/`None` = not echoed (pre-bump row).
+    /// Batch-saving numerator (ms): per tool-bearing round, summed
+    /// executed durations minus the max (a one-call round saves 0).
+    /// `Some(0)` = echoed zero saving; `None` = not echoed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub batch_saving_ms: Option<u64>,
-    /// Rounds in this lane that executed ≥1 tool call (E2
-    /// denominator companion; batch-1 rounds count). `0` =
-    /// none executed (single-shot lanes, pre-bump rows).
+    /// Rounds executing ≥1 tool call; `0` = none (single-shot lanes).
     #[serde(default, skip_serializing_if = "u32_is_zero")]
     pub tool_rounds: u32,
-    /// Per-lane system-message stamp (J-7d, v15): sha256 hex
-    /// over core pack + lane-focus segment + schema section
-    /// for this lane, stamped at prime-build (operator
-    /// instruction excluded by construction). Empty =
-    /// unstamped (pre-stamp cohort / tap default; the
-    /// aggregator reads it as `hash_unavailable`).
+    /// Per-lane system-message stamp: sha256 over core pack +
+    /// lane-focus segment + schema (operator instruction excluded).
+    /// Empty = unstamped (`hash_unavailable`).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub system_message_sha256: String,
 }
 
-/// `skip_serializing_if` predicate for the v15 `tool_rounds`
-/// field (mirror of the `review/mod.rs` T5 predicates).
 fn u32_is_zero(value: &u32) -> bool {
     *value == 0
 }
 
 impl CaptureLaneLoopStats {
-    /// Map one lane's tapped stats to its capture row.
     pub fn from_tap(lane: &str, stats: &FinderLoopStats) -> Self {
         Self {
             lane: lane.to_string(),
@@ -635,16 +518,14 @@ pub struct CaptureFinderDrop {
 pub struct CaptureCluster {
     pub representative: CaptureRow,
     pub members: Vec<CaptureMember>,
-    /// "A" | "B" | null, from the slice-2 cluster tier.
+    /// `"A"` | `"B"` | null, from the cluster tier.
     pub static_tier: Option<String>,
     pub representative_evidence_resolved: bool,
-    /// Cap-bounded like `CaptureRow::union_n` (dedupe's
-    /// evidence cap, non-exempt representatives only); see
-    /// that field.
+    /// Cap-bounded like `CaptureRow::union_n` (non-exempt
+    /// representatives only); see that field.
     pub evidence_union_n: usize,
 }
 
-/// Provenance-only member record (no gate fields).
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CaptureMember {
@@ -662,7 +543,7 @@ pub struct CaptureRow {
     pub finding_id: String,
     pub source_finder: String,
     pub category: String,
-    /// Title retained; body text is never carried (N1).
+    /// Title retained; body text is never carried.
     pub title: String,
     pub path: Option<String>,
     pub line: Option<u32>,
@@ -670,60 +551,42 @@ pub struct CaptureRow {
     pub symbol: Option<String>,
     /// Daemon-resolved evidence snippets (redacted at minting).
     pub evidence: Vec<Evidence>,
-    /// Finder proposal, always present (resolved at assembly
-    /// from the capture join or the finding's own stamp).
+    /// Finder proposal, always present (capture join or own stamp).
     pub proposed_severity: Severity,
-    /// Post-stage-2 effective severity.
     pub effective_severity: Severity,
     pub finder_confidence: u8,
     pub evidence_resolved: bool,
-    /// Post-dedupe representative evidence count. Non-exempt
-    /// representatives keep their own entries first, then
-    /// each absorbed member in priority order (that member's
-    /// entries in their existing order), skipping an entry
-    /// already present, and stop appending at
-    /// `MAX_EVIDENCE_PER_FINDING`: past that cap the recorded
-    /// count is the cap, not the uncapped count of distinct
-    /// entries. Exempt representatives record only their own
-    /// evidence length; member evidence is not appended.
+    /// Post-dedupe representative evidence count: members append
+    /// in priority order, skipping entries already present, capped
+    /// at `MAX_EVIDENCE_PER_FINDING` (past the cap the count is the
+    /// cap). Exempt representatives record only their own length.
     pub union_n: usize,
-    /// Decoded verifier outcome (outcome rows only).
     pub verifier: Option<CaptureVerifier>,
-    /// `verifier_error:<class>` snake_case, single-sourced
-    /// from `GateErrorClass::as_str()` (§4 ruling); error
-    /// rows only, and never on static-exempt rows.
+    /// `verifier_error:<class>` from `GateErrorClass::as_str()`;
+    /// error rows only, never on static-exempt rows.
     pub verifier_error: Option<String>,
-    /// Verifier cited-span re-read outcome (closed enum,
-    /// externally tagged); threaded from the cluster's
-    /// `VerifiedCluster`, dropped rows included.
-    /// `NotAttempted` when the read never ran.
+    /// Verifier cited-span re-read outcome; `NotAttempted` when
+    /// the read never ran. Dropped rows included.
     pub span_read: SpanReadOutcome,
-    /// Decode tries entered: the initial send counts as
-    /// attempt 1 even when transport fails before any decode
-    /// runs; a repair-send failure leaves attempts at 1 (one
-    /// decode ran) while sends reaches 2. Rows stopped by
-    /// the deadline before any send record 0.
+    /// Decode tries entered (initial send = attempt 1 even if
+    /// transport fails; deadline-stopped rows record 0). A
+    /// repair-send failure leaves attempts at 1 while sends reaches 2.
     pub verify_attempts: u8,
-    /// `complete()` calls at the verifier layer.
     pub verify_sends: u32,
     pub verifier_model_reported: Option<String>,
-    /// Lowercase wire name of the effort the producing
-    /// constructor recorded; `None` before the first send
-    /// and on static rows.
+    /// Lowercase wire name of the recorded effort; `None` before
+    /// the first send and on static rows.
     pub verifier_effort: Option<String>,
-    /// "persist" | "drop".
     pub gate_action: String,
-    /// `GateReason::as_str()` verbatim. Guarded
-    /// merge-conflict-marker rows carry `static_path_guard`
-    /// because wiring marks their decision with
-    /// `GateReason::StaticPathGuard` at the producer (the
-    /// former capture-side heuristic lives there now).
+    /// `GateReason::as_str()` verbatim. Guarded rows carry
+    /// `static_path_guard` from the producer's decision, not a
+    /// capture-side heuristic.
     pub gate_reason: String,
     pub gate_secondary_reason: Option<String>,
     pub gate_stratum: Option<GateStratum>,
     pub persisted_severity: Option<Severity>,
     pub persisted_confidence: Option<u8>,
-    /// None on error and pass-through rows (C1).
+    /// `None` on error and pass-through rows.
     pub final_confidence: Option<u8>,
 }
 
@@ -732,34 +595,24 @@ pub struct CaptureRow {
 pub struct CaptureVerifier {
     pub verdict: Verification,
     pub confidence: u8,
-    /// Re-scrubbed at capture write (N2), capped 2048 B.
+    /// Re-scrubbed at capture write, capped 2048 B.
     pub rationale: String,
     pub category_agrees: bool,
 }
 
-/// L2-S5 prep facts threaded into assembly (v12): the
-/// admission-volume and sampling-engagement echoes recorded
-/// on every capture record. Computed by the engine from the
-/// prep bundle and coverage report; the partial assembly
-/// writes all-zero facts by construction (it takes none).
+/// Prep facts threaded into assembly (admission volume and
+/// sampling echoes). The partial assembly writes all-zero facts.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct CapturePrepFacts {
-    /// Raw changed files (reviewable + prep-skipped).
     pub changed_files: u32,
-    /// Reviewable files (bucket-derivation input).
     pub reviewable_files: u32,
-    /// Total reviewable churn (added + deleted lines).
     pub total_churn: u32,
-    /// Priority-set cap the coverage report judged against.
     pub priority_set_size: u32,
-    /// Sampling engaged (priority set < reviewable set).
     pub sampled: bool,
 }
 
-/// Count of a lane's distinct read paths that fall inside
-/// the priority set (L2-S5 per-lane examined-priority echo).
-/// `paths_read` is distinct-sorted by tap construction, so
-/// a plain filter count is exact.
+/// Count of a lane's distinct read paths inside the priority
+/// set. `paths_read` is distinct-sorted, so a filter count is exact.
 pub fn examined_priority_count(
     paths_read: &[String],
     priority_paths: &std::collections::HashSet<&str>,
@@ -770,20 +623,14 @@ pub fn examined_priority_count(
         .count() as u32
 }
 
-/// Assembly inputs. `clusters`, `verified`, and `decisions`
-/// are aligned per cluster in run order (caller-owned
-/// precondition, mirroring `GateInput`'s); assembly zips
-/// them. Static-exempt clusters carry a zero verifier row
-/// (attempts/sends 0) which assembly records as no verifier
-/// outcome and no error string.
+/// Assembly inputs. `clusters`, `verified`, `decisions` align
+/// per cluster in run order; assembly zips them. Static-exempt
+/// clusters carry a zero verifier row (recorded as no outcome).
 pub struct CaptureAssembly<'a> {
     pub run_id: String,
-    /// Stamp echo source (`engine_version`, `rubric_version`,
-    /// `gate_ran`, run timestamps).
+    /// Stamp echo source (versions, gate flag, timestamps).
     pub meta_stamp: &'a RunMetaV3,
     pub degraded: bool,
-    /// Scrubbed degraded-driver reason (CP4 P2); echoed
-    /// onto the record beside `degraded`.
     pub degraded_reason: Option<String>,
     pub finder_outcome: &'a FinderOutcome,
     pub clusters: &'a [Cluster],
@@ -791,63 +638,39 @@ pub struct CaptureAssembly<'a> {
     pub decisions: &'a [GateDecision],
     pub truncated: &'a TruncatedClusters,
     pub suspect_decode_failures: u32,
-    /// Egress secret for the write-side re-scrubs (rationale,
-    /// finder-drop labels).
+    /// Egress secret for the write-side re-scrubs.
     pub secret: Option<&'a str>,
-    /// Per-lane usage splits in lane order.
     pub lane_usage: &'a [CaptureLaneUsage],
-    /// Lane-failure echo source (the wire records verbatim).
     pub lane_failures: &'a [LaneFailureRecord],
-    /// Lanes that never launched, in lane order.
     pub lane_skips: &'a [CaptureLaneSkip],
-    /// Per-lane loop stats aligned 1:1 with `lane_usage`
-    /// (same lane order; skipped lanes have no row).
+    /// Per-lane loop stats aligned 1:1 with `lane_usage`;
+    /// skipped lanes have no row.
     pub lane_loop_stats: &'a [CaptureLaneLoopStats],
-    /// Resolved review token ceiling echo (`0` = uncapped);
-    /// recorded for pooled-attribution visibility only.
+    /// Resolved review token ceiling echo (`0` = uncapped).
     pub review_token_ceiling: u64,
-    /// Bucket token wall echo (`0` = unlimited); same.
+    /// Bucket token wall echo (`0` = unlimited).
     pub bucket_token_wall: u64,
-    /// Synth outcome discriminant echo (slice 6); see
-    /// [`CaptureRecord::synth_outcome`].
     pub synth_outcome: Option<String>,
-    /// Synth attempts sent (slice 6).
     pub synth_attempts: u32,
-    /// Ceiling pre-gate fact (slice 6).
     pub ceiling_pre_gate: bool,
-    /// Resolved USD ceiling echo, micro-USD (`0` = unset).
     pub review_usd_ceiling_micro: u64,
-    /// Pooled judged USD spend echo, micro-USD.
     pub pooled_judged_micro_usd: u64,
-    /// L2-S5 prep facts echo (v12).
     pub prep_facts: CapturePrepFacts,
-    /// Leg-weight stamp echo inputs (reporting slice);
-    /// recorded verbatim onto the record.
     pub leg_weight_stage: String,
     pub leg_weight_stamp: LegWeightStamp,
-    /// Synth usage rows echo (T5c remainder, #737); recorded
-    /// verbatim onto the record.
     pub synth_usage_responses: Vec<Option<TokenUsage>>,
-    /// Resolved `budget_preset` echo (snake_case wire name);
-    /// recorded verbatim onto the record.
     pub budget_preset: String,
-    /// Denormalised PR/head/merge-base trio echo (F8, #737)
-    /// from the prep target; recorded verbatim onto the record.
     pub pull_request: u64,
     pub head_sha: String,
     pub merge_base_sha: String,
-    /// H0-ECHO prep timings sidecar (threaded from the
-    /// daemon-side `build_prep_timed` call; never on the prep
-    /// bundle itself). `None` = unmeasured.
+    /// Prep timings sidecar (never on the bundle itself);
+    /// `None` = unmeasured.
     pub prep_timings: Option<super::prep::PrepTimings>,
-    /// H0-ECHO verifier stage wall (ms); `None` = the stage
-    /// never entered.
+    /// Verifier stage wall (ms); `None` = never entered.
     pub verifier_ms: Option<u64>,
-    /// H0-ECHO synth stage wall (ms); `None` = synth never
-    /// launched.
+    /// Synth stage wall (ms); `None` = never launched.
     pub synth_ms: Option<u64>,
-    /// H0-ECHO closed-set route echo (host value authoritative
-    /// under OCI; see `llm::client::route_class`).
+    /// Closed-set route echo (host authoritative under OCI).
     pub route_class: String,
 }
 
@@ -871,8 +694,7 @@ fn tier_name(tier: super::static_analysis::Tier) -> String {
     }
 }
 
-/// Countable finder tokens in one lane's usage split
-/// (blind `None` responses count zero).
+// Countable finder tokens in a lane split (`None` responses count zero).
 fn lane_finder_tokens(usage: &CaptureLaneUsage) -> u64 {
     usage
         .usage_responses
@@ -882,10 +704,8 @@ fn lane_finder_tokens(usage: &CaptureLaneUsage) -> u64 {
         .fold(0u64, u64::saturating_add)
 }
 
-/// T5e per-lane cache-leg sums over one lane's usage split
-/// (visibility only): reported `cache_read`, and the reported
-/// input legs present (`input_uncached + cache_read +
-/// cache_write`). Blind `None` responses contribute zero.
+// Per-lane cache-leg sums (visibility only): reported
+// `cache_read` and input legs present. `None` responses count zero.
 fn lane_cache_legs(usage: &CaptureLaneUsage) -> (u64, u64) {
     let mut cache_read_tokens: u64 = 0;
     let mut input_leg_tokens: u64 = 0;
@@ -903,15 +723,11 @@ fn lane_cache_legs(usage: &CaptureLaneUsage) -> (u64, u64) {
     (cache_read_tokens, input_leg_tokens)
 }
 
-/// L4-S1 pooled finder-spend attribution over the lane
-/// strata (visibility only): pair usage and stats rows by
-/// lane id — never position, so a stats-less lane (e.g. a
-/// single-pass outcome) cannot misattribute its tokens to
-/// a neighbour in release builds either. Each paired stats
-/// row's `finder_tokens` is filled, and `(pooled,
-/// dominant)` are computed over ALL usage rows (pooled is
-/// the saturating sum; dominant the argmax lane, first in
-/// lane order wins ties, `None` when no row spent).
+/// Pooled finder-spend attribution (visibility only): pair usage
+/// and stats rows by lane id, never position. Each paired row's
+/// `finder_tokens` is filled; pooled (saturating sum) and dominant
+/// (argmax lane, first in lane order wins ties, `None` when no row
+/// spent) are computed over all usage rows.
 fn attribute_finder_pool(
     lane_usage: &[CaptureLaneUsage],
     lane_loop_stats: &mut [CaptureLaneLoopStats],
@@ -926,8 +742,7 @@ fn attribute_finder_pool(
             .find(|row| row.lane == usage.lane)
         {
             stats.finder_tokens = tokens;
-            // T5e (#737): the lane's cache-leg aggregates ride
-            // the same by-lane pairing.
+            // Cache-leg aggregates ride the same by-lane pairing.
             let (cache_read_tokens, input_leg_tokens) = lane_cache_legs(usage);
             stats.cache_read_tokens = cache_read_tokens;
             stats.input_leg_tokens = input_leg_tokens;
@@ -943,12 +758,9 @@ fn attribute_finder_pool(
     (pooled, dominant.map(|(lane, _)| lane))
 }
 
-/// Pure assembly: one run's outputs → the capture record.
-/// No I/O. Pre-gate fields join the finder's
-/// `CandidateCapture` by finding id when one exists (LLM
-/// rows); static rows have no capture join and resolve
-/// proposed/finder-confidence/evidence-resolved from the
-/// finding's own stamps.
+/// Pure assembly: one run's outputs → the capture record. No I/O.
+/// Pre-gate fields join the finder's `CandidateCapture` by finding
+/// id when present; static rows resolve from their own stamps.
 pub fn assemble_capture(input: CaptureAssembly<'_>) -> CaptureRecord {
     debug_assert_eq!(
         input.clusters.len(),
@@ -1029,10 +841,8 @@ pub fn assemble_capture(input: CaptureAssembly<'_>) -> CaptureRecord {
                 _ => (None, None),
             }
         };
-        // Threaded from the producing constructor; the
-        // exhaustive match spells the lowercase wire names
-        // so a future effort variant can never silently
-        // misrecord (and never `Debug`'s CamelCase).
+        // Exhaustive match spells the lowercase wire names so a
+        // future effort variant can never silently misrecord.
         let verifier_effort = verified.effort.map(|effort| {
             match effort {
                 ReasoningEffort::None => "none",
@@ -1195,46 +1005,33 @@ pub fn assemble_capture(input: CaptureAssembly<'_>) -> CaptureRecord {
     }
 }
 
-/// Partial assembly inputs: the strata gathered before a
-/// fatal lane error refused publication. No completed-run
-/// fields exist here by construction.
+/// Partial assembly inputs: strata gathered before a fatal lane
+/// error. No completed-run fields exist here by construction.
 pub struct PartialCaptureAssembly<'a> {
     pub run_id: String,
     pub started_at: Option<DateTime<Utc>>,
     pub finished_at: Option<DateTime<Utc>>,
-    /// Completed-lane usage splits in lane order.
     pub lane_usage: &'a [CaptureLaneUsage],
-    /// Lanes that never launched, in lane order.
     pub lane_skips: &'a [CaptureLaneSkip],
-    /// Lane-failure echo source (the wire records verbatim).
     pub lane_failures: &'a [LaneFailureRecord],
-    /// Finder drops from completed lanes.
     pub finder_drops: &'a [CapturedDrop],
     /// Per-lane loop stats aligned 1:1 with `lane_usage`.
     pub lane_loop_stats: &'a [CaptureLaneLoopStats],
     pub truncated: &'a TruncatedClusters,
     pub suspect_decode_failures: u32,
-    /// Egress secret for the finder-drop label re-scrub.
     pub secret: Option<&'a str>,
-    /// Resolved review token ceiling echo (`0` = uncapped);
-    /// recorded for pooled-attribution visibility only.
+    /// Resolved review token ceiling echo (`0` = uncapped).
     pub review_token_ceiling: u64,
-    /// Bucket token wall echo (`0` = unlimited); same.
+    /// Bucket token wall echo (`0` = unlimited).
     pub bucket_token_wall: u64,
-    /// Resolved USD ceiling echo, micro-USD (`0` = unset).
     pub review_usd_ceiling_micro: u64,
-    /// Pooled judged USD spend over the lane splits,
-    /// micro-USD (synth never ran on this path).
+    /// Pooled judged USD over lane splits (synth never ran here).
     pub pooled_judged_micro_usd: u64,
-    /// Leg-weight stamp echo inputs (reporting slice);
-    /// recorded verbatim onto the record.
     pub leg_weight_stage: String,
     pub leg_weight_stamp: LegWeightStamp,
-    /// H0-ECHO prep timings sidecar; `None` = unmeasured.
-    /// Verifier/synth walls are `None` by construction on the
-    /// partial path (the stages never ran) and are not threaded.
+    /// Prep timings sidecar; `None` = unmeasured. Verifier/synth
+    /// walls are `None` by construction on the partial path.
     pub prep_timings: Option<super::prep::PrepTimings>,
-    /// H0-ECHO closed-set route echo, when derivable.
     pub route_class: String,
 }
 
@@ -1253,10 +1050,9 @@ impl std::fmt::Debug for PartialCaptureAssembly<'_> {
     }
 }
 
-/// Pure partial assembly: pre-failure strata → a record
-/// that never reads as a completed run (`degraded` true,
-/// no gate, no rubric, no verifier or cluster rows). The
-/// whole-run finder usage is the lane-split concatenation.
+/// Pure partial assembly: pre-failure strata → a record that
+/// never reads as completed (`degraded` true, no gate/rubric/
+/// verifier/cluster rows). Finder usage is the lane-split concat.
 pub fn assemble_partial_capture(input: PartialCaptureAssembly<'_>) -> CaptureRecord {
     debug_assert_eq!(
         input.lane_loop_stats.len(),
@@ -1315,15 +1111,13 @@ pub fn assemble_partial_capture(input: PartialCaptureAssembly<'_>) -> CaptureRec
         dominant_finder_lane,
         review_token_ceiling: input.review_token_ceiling,
         bucket_token_wall: input.bucket_token_wall,
-        // Pre-failure path: synth never ran, gate never
-        // reached; USD echoes price the lane splits only.
+        // Partial path: synth and gate never ran.
         synth_outcome: None,
         synth_attempts: 0,
         ceiling_pre_gate: false,
         review_usd_ceiling_micro: input.review_usd_ceiling_micro,
         pooled_judged_micro_usd: input.pooled_judged_micro_usd,
-        // Partial path: no prep facts exist pre-publication;
-        // the v12 fields read as their zero defaults.
+        // Partial path: prep facts read as zero defaults.
         changed_files: 0,
         reviewable_files: 0,
         total_churn: 0,
@@ -1331,8 +1125,7 @@ pub fn assemble_partial_capture(input: PartialCaptureAssembly<'_>) -> CaptureRec
         sampled: false,
         leg_weight_stage: input.leg_weight_stage,
         leg_weight_stamp: input.leg_weight_stamp,
-        // T5 echoes (#737): unstamped on the partial path by
-        // construction (no synth, no prep target in scope).
+        // Unstamped on the partial path by construction.
         synth_usage_responses: Vec::new(),
         budget_preset: String::new(),
         pull_request: 0,
@@ -1358,25 +1151,22 @@ pub fn assemble_partial_capture(input: PartialCaptureAssembly<'_>) -> CaptureRec
     }
 }
 
-/// The single capture error-string site: snake_case class
-/// via the slice-0 `as_str()` table, one hop (§4 ruling).
+/// The single capture error-string site: `verifier_error:<class>`.
 fn verifier_error_string(class: GateErrorClass) -> String {
     format!("verifier_error:{}", class.as_str())
 }
 
-/// Persist outcome. The store never returns `Err`: callers
-/// warn on `Skipped` and continue on the blob alone (H4).
+/// Persist outcome; the store never returns `Err`.
 #[derive(Clone, Debug)]
 pub enum CapturePersist {
     Written(PathBuf),
     Skipped(&'static str),
 }
 
-/// The one stamp join site: validates
-/// [`CAPTURE_SCHEMA_FILE_NAME`] as a single relative
-/// component (no separator, no `.`/`..`, no NUL, no
-/// whitespace, never a `run-*.json` name) so the stamp can
-/// never escape the capture dir or masquerade as a record.
+/// The one stamp join site: validates the stamp name as a single
+/// relative component (no separator, `.`/`..`, NUL, whitespace, or
+/// `run-*.json` name) so it can never escape the capture dir or
+/// masquerade as a record.
 fn capture_schema_stamp_path(dir: &Path) -> Option<PathBuf> {
     let name = CAPTURE_SCHEMA_FILE_NAME;
     if name.is_empty()
@@ -1393,14 +1183,9 @@ fn capture_schema_stamp_path(dir: &Path) -> Option<PathBuf> {
     Some(dir.join(name))
 }
 
-/// Stamp content: trimmed decimal digits only. Empty,
-/// non-digit, or overflowing content is malformed and
-/// yields `None` (scan fallback — fail toward scanning,
-/// never toward skipping). A symlink at the stamp path is
-/// never followed for the read, and neither is a
-/// non-regular file (FIFO/device/socket): both yield
-/// `None` (scan fallback) instead of following the link
-/// or blocking in `open`.
+/// Stamp content: trimmed decimal digits only; anything else is
+/// malformed (`None`, scan fallback). Symlinks and non-regular
+/// files also yield `None` instead of being followed/opened.
 fn read_capture_schema_stamp(path: &Path) -> Option<u64> {
     match fs::symlink_metadata(path) {
         Ok(metadata) if metadata.is_file() => {}
@@ -1414,10 +1199,8 @@ fn read_capture_schema_stamp(path: &Path) -> Option<u64> {
     trimmed.parse::<u64>().ok()
 }
 
-/// Forward-schema scan (H3): true when any existing
-/// `run-*.json` record carries a version newer than this
-/// binary's const. Unparseable files are ignored, exactly
-/// as before the stamp existed.
+/// True when any `run-*.json` record is newer than this binary's
+/// version. Unparseable files are ignored.
 fn capture_dir_has_future_schema(dir: &Path) -> bool {
     let Ok(entries) = fs::read_dir(dir) else {
         return false;
@@ -1446,31 +1229,18 @@ fn capture_dir_has_future_schema(dir: &Path) -> bool {
     false
 }
 
-/// Fail-soft store write:
-/// `<state_dir>/capture/run-<run_id>.json` via the shared
-/// `atomic_write_0600` primitive (0600 by construction).
-///
-/// Forward-schema guard (H3), stamp-accelerated: the SCHEMA
-/// stamp records the version this dir was last scanned
-/// clean at. A stamp newer than the const refuses the
-/// persist without scanning; a stamp equal to the const
-/// skips the scan; an absent, malformed, or older stamp
-/// falls back to the full scan and, on a clean scan,
-/// upserts the stamp to the current const (best-effort —
-/// a stamp-write error never fails a persist that already
-/// scanned clean; the next persist simply rescans). The
-/// upsert-on-older branch is load-bearing: without it a
-/// future bump would leave an older stamp silently
-/// disabling the scan while newer records accumulate.
+/// Fail-soft store write to `<state_dir>/capture/run-<run_id>.json` (0600).
+/// Forward-schema guard, stamp-accelerated: a newer stamp refuses
+/// without scanning, an equal stamp skips the scan, and an older,
+/// absent, or malformed stamp scans fully and upserts on clean
+/// (best-effort). The upsert is load-bearing after a version bump.
 pub fn persist_capture(
     state_dir: &Path,
     record: &CaptureRecord,
     review_run_id: &str,
 ) -> CapturePersist {
-    // GT2 join stamp: the claim ULID is written onto a clone
-    // at this one seam (both complete and partial paths); the
-    // caller's record is never mutated, and the file stem
-    // keeps the capture's own `run_id`.
+    // Write the claim ULID onto a clone at this seam; the caller's
+    // record is never mutated and the file stem keeps `run_id`.
     let mut stamped = record.clone();
     stamped.review_run_id = review_run_id.to_string();
     let dir = state_dir.join(CAPTURE_DIR_NAME);
