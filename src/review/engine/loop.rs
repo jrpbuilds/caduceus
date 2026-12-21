@@ -1918,7 +1918,8 @@ pub async fn run_finder_loop_with<C: ChatClient, E: ToolExecutor + 'static>(
                     ));
                 }
             };
-            drop(gate);
+            // freeze_reason is read below once gate's last use has
+            // ended its &mut captures; the closure itself is not Drop.
             for idx in 0..response.tool_calls.len() {
                 if cancelled(inputs) {
                     return Err(super::LaneFailure::new(
