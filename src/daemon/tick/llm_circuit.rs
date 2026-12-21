@@ -1,100 +1,13 @@
-//! LLM-provider circuit for the review claim path (#615).
+//! LLM-provider circuit for the review claim path.
 //!
-//! Mirrors the proven pr-surface wiring (`pr_surface::admit` /
-//! `observe_success` / `observe_unavailable`) for the dependency
-//! review runs actually fail on: the configured LLM endpoint.
-//! Rows live in the shared `circuit_state` table under scope
-//! [`LLM_PROVIDER_SCOPE`] keyed by the normalised LLM origin.
-//!
-//! # Scope keying and accepted blast radius (D1)
-//!
-//! `scope_id_for` reuses `capabilities::normalise_origin` — the
-//! identical derivation capability seeding uses in-claim
-//! (`per_review.rs`), pinned by `llm_circuit_test`. Origin
-//! rotation therefore resets circuit and ladder together instead
-//! of surprising either. Accepted consequences, deliberate:
-//!
-//! - There is one configured `base_url` and every in-process
-//!   claim uses two models (finder + verifier) through the same
-//!   origin, so a model-specific 503 overload on that origin
-//!   opens the one row and blocks all claims — the same blast
-//!   radius the claim shape already has (a down verifier model
-//!   fails every claim today). 404-class model retirements
-//!   classify Terminal and are never recorded here.
-//! - Distinct backends behind one origin string (a model-routed
-//!   gateway on one path) share a row; host aliases / path-prefix
-//!   rotation mint fresh rows (fail-open: three fresh failures
-//!   to re-open) — the fragmentation the capability ladder
-//!   already accepts.
-//! - `None` origin (unset or unnormalisable `base_url`) skips
-//!   the gate. That is safe only because client build inside the
-//!   claim faults Terminal on the same inputs (mirrored
-//!   rejections in the LLM client) — keep the two in step.
-//!
-//! # Thresholds are PROVISIONAL (telemetry sunset)
-//!
-//! Threshold 3, open interval 1800s, max-degraded 86400s and
-//! stages [30, 120, 600] are inherited SCHED-002 defaults
-//! mirrored from the pr-surface/GitHub scopes; no LLM circuit
-//! telemetry exists yet to derive them from. They are sane by
-//! arithmetic (the circuit is a cost damper behind retry and
-//! bucket budget bounds, not a safety wall), but they are NOT
-//! measured. Sunset: re-derive from circuit-transition/audit
-//! telemetry once slice-2 recording has produced real LLM
-//! outcomes, per the limit-defaults posture.
-//!
-//! # Forced probes are single-flight (F3)
-//!
-//! At max-degraded age `try_admit` returns
-//! `MaxDegradedAgeExceeded` with no state write, so a naive
-//! forced-probe mapping admits every claim in the boundary tick
-//! as a probe. [`admit`] fixes this: the first max-degraded
-//! admission persists a probe mark (`mark_forced_probe`) and
-//! later admissions block as probe-in-flight until an outcome
-//! is recorded or the mark outlives
-//! [`PROBE_PENDING_SECONDS`] (PROVISIONAL: 2× the 3600s worker
-//! timeout default; a mark older than a maximum-length claim
-//! is treated as abandoned, e.g. daemon restart mid-probe).
-//! Callers must invoke [`admit`] under the store lock (the
-//! dispatch loop does) so mark-then-admit is atomic per claim.
-//!
-//! # Delay policy (D3, deferred wiring)
-//!
-//! Blocked claims keep the flat `retry_backoff_seconds` requeue
-//! for now. When stage-based delays land (slice 3), stages MUST
-//! be indexed from threshold crossing — see
-//! [`stage_delay_seconds`] — never from the first failure.
-//!
-//! # Slice status
-//!
-//! Slice 1: helpers, gate check at dispatch 6.5a.2, probing
-//! binding threaded into the claim. Slice 2: recording wired
-//! at the in-process engine arms — success recorded before
-//! publish, Infrastructure failures counted, every probe
-//! outcome audit-emitted including Open→Open. Slice 3: after
-//! K=3 consecutive failed probes the dispatch arm sweeps
-//! claims to NeedsAttention per-entry (single-flight marking
-//! preserved: one discovery re-probe per pending window), so
-//! recovery is still found automatically after an operator
-//! fixes the endpoint and requeues. The gate also covers
-//! OCI-engine claims; recording is in-process only (accepted
-//! asymmetry, D5).
-//!
-//! # Exhaustion sweep (hybrid D4)
-//!
-//! While Open, every recorded failure is a probe failure
-//! (ordinary admissions are Skip or probing), so
-//! `consecutive_failures - failure_threshold` counts
-//! consecutive failed probes since opening; any success —
-//! ordinary or probe — resets it. At
-//! [`MAX_DEGRADED_PROBE_FAILURES`] [`admit`] returns
-//! [`LlmAdmission::Exhausted`] and the dispatch arm finishes
-//! the claim NeedsAttention instead of requeueing. The sweep
-//! is per-entry at claim time (never bulk): the backlog drains
-//! quota-bounded with zero LLM spend, and a single-flight
-//! discovery probe still runs once per pending window so
-//! healing is discovered without operator action on the
-//! circuit row itself.
+//! Rows in shared `circuit_state` under [`LLM_PROVIDER_SCOPE`], keyed by normalised origin
+//! via `capabilities::normalise_origin` — the same derivation capability seeding uses, so
+//! rotation resets both. One row per origin: a model overload blocks every claim on that
+//! origin, backends behind one origin share a row, aliases mint fresh rows (fail-open).
+//! A `None` origin skips the gate, safe only because client build faults Terminal on the
+//! same inputs — keep in step. Forced probes are single-flight: first max-degraded [`admit`]
+//! persists a mark; later claims block until an outcome or [`PROBE_PENDING_SECONDS`] elapses.
+//! Callers hold the store lock around [`admit`]. Gate covers OCI claims; recording in-process only.
 
 use std::sync::{Arc, Mutex};
 
@@ -104,55 +17,38 @@ use crate::llm::capabilities;
 use crate::runtime::audit::record_circuit_transition;
 use crate::scheduler::circuit::{AdmissionResult, CircuitState, CircuitStore};
 
-/// Circuit scope for LLM-provider rows. Shares the `"provider"`
-/// scope string with the legacy GitHub-dependency check; the
-/// `scope_id` namespaces differ (normalised LLM origin vs the
-/// literal `"github"`), so rows never collide.
+/// Shared `"provider"` string is safe: scope ids differ (normalised
+/// LLM origin vs literal `"github"`), so rows never collide.
 pub const LLM_PROVIDER_SCOPE: &str = "provider";
 
-/// How long a forced-probe mark counts as in-flight. PROVISIONAL
-/// (see module doc): 2× the 3600s worker-timeout default.
+/// Forced-probe mark lifetime; older marks count as abandoned (e.g.
+/// daemon restart mid-probe). PROVISIONAL: 2× the 3600s worker timeout.
 pub const PROBE_PENDING_SECONDS: i64 = 7200;
 
-/// Consecutive failed probes (half-open or forced, no
-/// intervening success) after which claims sweep to
-/// NeedsAttention instead of launching (hybrid D4, slice 3).
-/// PROVISIONAL with the thresholds above. The count is
-/// `consecutive_failures - failure_threshold` while Open: the
-/// threshold failures open the row, every later recorded
-/// failure is a probe failure, and any success resets the
-/// streak to zero.
+/// Consecutive failed probes while Open after which [`admit`]
+/// returns [`LlmAdmission::Exhausted`]. Count is
+/// `consecutive_failures - failure_threshold`; any success resets it.
 pub const MAX_DEGRADED_PROBE_FAILURES: u32 = 3;
 
-/// Normalised LLM origin for circuit keying: the identical
-/// derivation capability seeding uses in-claim. `None` (unset or
-/// unnormalisable) means the gate is skipped for the tick.
+/// Normalised origin for keying; `None` skips the gate.
 pub fn scope_id_for(base_url: Option<&str>) -> Option<String> {
     base_url.and_then(capabilities::normalise_origin)
 }
 
-/// Whether the caller may launch a claim against the LLM origin.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LlmAdmission {
-    /// Proceed. `probing` is true for half-open and max-degraded
-    /// forced probes: the outcome must be recorded via the probe
-    /// path (`observe_failure(..., probing = true)`), not the
-    /// ordinary failure counter.
+    /// Proceed. For probes, record the outcome via the probe
+    /// path, not the ordinary failure counter.
     Go { probing: bool },
     /// Circuit open (or a forced probe already in flight); do
-    /// not launch. `retry_after` mirrors the store's own
-    /// accounting so the synthesized `CircuitOpen` error stays
-    /// truthful.
+    /// not launch.
     Skip {
         retry_after: i64,
         probe_in_flight: bool,
     },
-    /// K consecutive probes have failed (module doc): do not
-    /// launch and do not requeue — the dispatch arm sweeps the
-    /// claim to NeedsAttention. `retry_after` is the remaining
-    /// pending window before a discovery re-probe is admitted;
-    /// the row fields echo the exhausted record for the
-    /// needs-attention audit event.
+    /// Consecutive probes exhausted: do not launch or requeue;
+    /// sweep to NeedsAttention. `retry_after` is the remaining
+    /// window before a discovery re-probe is admitted.
     Exhausted {
         retry_after: i64,
         consecutive_failures: u32,
@@ -161,11 +57,8 @@ pub enum LlmAdmission {
     },
 }
 
-/// Store handle threaded into a spawned review claim beside the
-/// pool admission guard: the origin this claim was admitted
-/// against plus whether admission was a probe. Slice 2 records
-/// the engine outcome through this binding; slice 1 threads it
-/// inertly. `None` at the seam (tests) skips recording.
+/// Admitted origin plus probe flag for recording the claim
+/// outcome; `None` at the seam (tests) skips recording.
 #[derive(Debug)]
 pub struct LlmProbeBinding {
     pub store: Arc<Mutex<CircuitStore>>,
@@ -173,20 +66,15 @@ pub struct LlmProbeBinding {
     pub probing: bool,
 }
 
-/// Outcome of recording an LLM failure.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LlmObserveOutcome {
-    /// True when this was the first consecutive failure.
     pub first_failure: bool,
-    /// True when this failure transitioned Closed → Open.
     pub just_opened: bool,
-    /// Consecutive failures after the write.
     pub consecutive_failures: u32,
 }
 
-/// Map a `try_admit` result into an [`LlmAdmission`], with
-/// single-flight forced probes at max-degraded age (module doc).
-/// Callers hold the store lock around this call.
+/// Admission with single-flight forced probes. Callers hold
+/// the store lock so mark-then-admit is atomic.
 pub fn admit(
     store: &CircuitStore,
     clock: &dyn Clock,
@@ -198,14 +86,9 @@ pub fn admit(
             let now = clock.now_unix();
             let exhausted_floor = store.config().failure_threshold + MAX_DEGRADED_PROBE_FAILURES;
             if record.consecutive_failures >= exhausted_floor {
-                // K consecutive probe failures: sweep instead
-                // of launching, unless the last probe mark has
-                // aged out of the pending window — then fall
-                // through so one discovery probe runs (a success
-                // resets the streak and restores ordinary flow).
-                // The fresh-mark condition preserves slice-1
-                // single-flight: exhausted claims never stampede
-                // a second probe inside the window.
+                // Exhausted: sweep, unless the probe mark aged
+                // out — then fall through so one discovery probe
+                // runs. A fresh mark blocks a second probe.
                 let fresh_mark = record
                     .last_probe_at
                     .is_some_and(|marked| now - marked < PROBE_PENDING_SECONDS);
@@ -222,10 +105,9 @@ pub fn admit(
             }
             if let (Some(opened_at), Some(marked_at)) = (record.opened_at, record.last_probe_at) {
                 let max_degraded = store.config().max_degraded_seconds as i64;
-                // A mark stamped after the row opened, with no
-                // outcome recorded since (an outcome refreshes
-                // `opened_at` past the mark or clears it),
-                // counts as a probe in flight while fresh.
+                // Mark after opening with no outcome since (an
+                // outcome refreshes `opened_at` or clears it): a
+                // probe is in flight while the mark is fresh.
                 if marked_at > opened_at && now >= opened_at + max_degraded {
                     let elapsed = now - marked_at;
                     if elapsed < PROBE_PENDING_SECONDS {
@@ -263,10 +145,8 @@ pub fn admit(
     }
 }
 
-/// Clear a partial failure streak after a successful engine run.
-/// Healthy origins with no row are a no-op so healthy claims do
-/// not write `circuit_state` every run. Mirrors
-/// `pr_surface::observe_success`.
+/// Clear a failure streak after success. No row (or an already
+/// healthy row) is a no-op, so healthy claims skip the write.
 pub fn observe_success(
     store: &CircuitStore,
     clock: &dyn Clock,
@@ -292,15 +172,10 @@ pub fn observe_success(
     Ok(())
 }
 
-/// Record an LLM-originated failure at the in-process engine
-/// arms. Probing failures reopen via
-/// `record_probe_result(false)`; ordinary failures count toward
-/// the threshold. Mirrors `pr_surface::observe_unavailable`
-/// minus the reason discriminator, plus one deliberate
-/// divergence: EVERY probe outcome emits a transition audit
-/// event, including Open→Open forced-probe failures — a
-/// permanently dead endpoint must not cycle invisibly at
-/// max-degraded age (hybrid D4).
+/// Record a failure: probes reopen, ordinary failures count
+/// toward the threshold. Every probe outcome emits an audit
+/// event, including Open→Open, so a dead endpoint cannot
+/// cycle invisibly at max-degraded age.
 pub fn observe_failure(
     store: &CircuitStore,
     clock: &dyn Clock,
@@ -328,8 +203,8 @@ pub fn observe_failure(
             ))
         })?;
     let just_opened = from == CircuitState::Closed && record.state == CircuitState::Open;
-    // Every probe outcome is auditable (Open→Open included);
-    // ordinary failures emit only on the Closed→Open edge.
+    // Auditable on every probe outcome; ordinary failures only
+    // on the Closed→Open edge.
     if just_opened || probing {
         record_circuit_transition(LLM_PROVIDER_SCOPE, origin, &from, &record.state, clock);
     }
@@ -341,12 +216,10 @@ pub fn observe_failure(
     })
 }
 
-/// Backoff stage delay for a failure streak, indexed from
-/// threshold crossing: the first failure at/after the threshold
-/// maps to stage 0, clamped at the last stage. Below threshold
-/// (or with no stages) there is no stage delay. Not yet wired
-/// into the requeue delay (slice 3, D3); pinned now so the
-/// indexing rule cannot drift when it is.
+/// Stage delay indexed from threshold crossing (first failure
+/// at/after threshold is stage 0, clamped at the last), never
+/// from the first failure. `None` below threshold or with no
+/// stages. Not yet wired into the requeue delay.
 pub fn stage_delay_seconds(
     consecutive_failures: u32,
     failure_threshold: u32,
