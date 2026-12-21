@@ -84,13 +84,16 @@ workflow summary and release notes.
 
 If an operator must publish manually, use the buildx OCI path
 (not `docker build` + tag + push), mirroring the release
-workflow's manifest annotations (#857), and record the digest
+workflow's manifest annotations (#857; `created` derives from
+`SOURCE_DATE_EPOCH`, else the latest commit time), and record
+the digest
 from `docker buildx imagetools inspect`:
 
 ```sh
+created="$(date -u -d "@${SOURCE_DATE_EPOCH:-$(git log -1 --format=%ct)}" +%Y-%m-%dT%H:%M:%SZ)"
 docker buildx build --platform linux/amd64 --provenance mode=max \
   -f plugin-assets/worker-reference-image/Containerfile \
-  --annotation org.opencontainers.image.created="$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+  --annotation org.opencontainers.image.created="$created" \
   --annotation org.opencontainers.image.version=<version> \
   --annotation org.opencontainers.image.revision=<full-source-sha> \
   --annotation org.opencontainers.image.source=https://github.com/jrpbuilds/caduceus \

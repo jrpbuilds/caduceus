@@ -18,6 +18,8 @@
 //!    (annotations live on the manifest, not in config labels).
 //! 6. Both image READMEs document the buildx (OCI) manual publish
 //!    path and label plain `docker push` Docker-format/non-canonical.
+//! 7. `created` derives from `SOURCE_DATE_EPOCH` (else the source
+//!    commit time), never the build wall clock (Q-P5-11).
 
 use std::fs;
 use std::path::PathBuf;
@@ -174,6 +176,35 @@ fn containerfile_labels_stay_the_existing_three_keys() {
                 "{label} Containerfile must keep the {key} label"
             );
         }
+    }
+}
+
+#[test]
+fn created_derives_from_source_date_epoch_not_wall_clock() {
+    let workflow = read_repo_file(WORKFLOW);
+    assert_eq!(
+        count_occurrences(&workflow, "git log -1 --format=%ct"),
+        2,
+        "both jobs must fall back to the source commit time for `created`"
+    );
+    assert!(
+        workflow.contains("${SOURCE_DATE_EPOCH:-"),
+        "both jobs must honour SOURCE_DATE_EPOCH for `created` (Q-P5-11)"
+    );
+    assert!(
+        !workflow.contains("$(date -u +"),
+        "no job may derive `created` from the build wall clock"
+    );
+    for readme_path in [WORKER_README, REFERENCE_README] {
+        let readme = read_repo_file(readme_path);
+        assert!(
+            readme.contains("SOURCE_DATE_EPOCH"),
+            "{readme_path} manual publish must derive `created` from SOURCE_DATE_EPOCH"
+        );
+        assert!(
+            !readme.contains("$(date -u +"),
+            "{readme_path} must not derive `created` from the wall clock"
+        );
     }
 }
 

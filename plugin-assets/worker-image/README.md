@@ -44,13 +44,16 @@ pin:
   credentials stages the binary as above, then publishes with
   buildx directly (never `docker build` + tag + push), so the
   result carries OCI media types and the manifest annotations
-  the release workflow asserts (#857). Record the digest from
+  the release workflow asserts (#857); `created` derives from
+  `SOURCE_DATE_EPOCH` (else the latest commit time), as in the
+  workflow. Record the digest from
   the push output / `docker buildx imagetools inspect`:
 
   ```bash
+  created="$(date -u -d "@${SOURCE_DATE_EPOCH:-$(git log -1 --format=%ct)}" +%Y-%m-%dT%H:%M:%SZ)"
   docker buildx build --platform linux/amd64 --provenance mode=max \
     -f plugin-assets/worker-image/Containerfile \
-    --annotation org.opencontainers.image.created="$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+    --annotation org.opencontainers.image.created="$created" \
     --annotation org.opencontainers.image.version=<version> \
     --annotation org.opencontainers.image.revision=<full-source-sha> \
     --annotation org.opencontainers.image.source=https://github.com/jrpbuilds/caduceus \
