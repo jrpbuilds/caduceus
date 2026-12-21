@@ -647,6 +647,8 @@ fn text_response(body: &str, model: &str) -> ChatResponse {
         usage: None,
         model: model.to_string(),
         finish_reason: Some("stop".to_string()),
+        http_attempts: 0,
+        retry_sleep_ms: 0,
     }
 }
 
@@ -822,6 +824,7 @@ fn inputs_with_budgets<'a>(
         budgets,
         started_at: None,
         finished_at: None,
+        prep_timings: None,
     }
 }
 

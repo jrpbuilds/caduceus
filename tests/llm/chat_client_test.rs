@@ -1404,3 +1404,65 @@ async fn client_debug_redacts_api_key() {
         "Debug marks the key redacted: {rendered}"
     );
 }
+
+/// E5 (H0-ECHO transport echo): two retryable 503s then a 200
+/// stamp `http_attempts == 3` with a positive, budget-bounded
+/// `retry_sleep_ms`; a first-try 200 stamps attempts 1, sleep 0.
+#[tokio::test]
+async fn e5_transport_echo_counts_attempts_and_sleep() {
+    let server = MockServer::start().await;
+    mount_first(
+        &server,
+        ResponseTemplate::new(503).set_body_string("unavailable"),
+    )
+    .await;
+    mount_first(
+        &server,
+        ResponseTemplate::new(503).set_body_string("unavailable"),
+    )
+    .await;
+    mount_completion(
+        &server,
+        ResponseTemplate::new(200).set_body_json(success_body("after retries")),
+    )
+    .await;
+
+    let client = client_for(&server).with_base_delay(Duration::from_millis(8));
+    let response = client
+        .complete(
+            ChatRequest::new("test-model", vec![ChatMessage::user("hi")]),
+            None,
+        )
+        .await
+        .expect("complete succeeds after two 503s");
+    assert_eq!(response.http_attempts, 3, "1 initial + 2 retries");
+    assert!(
+        response.retry_sleep_ms > 0,
+        "two backoff sleeps actually slept: {}",
+        response.retry_sleep_ms
+    );
+    assert!(
+        response.retry_sleep_ms <= 120_000,
+        "sleep within the cumulative budget: {}",
+        response.retry_sleep_ms
+    );
+    let received = server.received_requests().await.expect("requests recorded");
+    assert_eq!(received.len(), 3);
+
+    let server = MockServer::start().await;
+    mount_completion(
+        &server,
+        ResponseTemplate::new(200).set_body_json(success_body("first try")),
+    )
+    .await;
+    let client = client_for(&server).with_base_delay(Duration::from_millis(8));
+    let response = client
+        .complete(
+            ChatRequest::new("test-model", vec![ChatMessage::user("hi")]),
+            None,
+        )
+        .await
+        .expect("complete succeeds first try");
+    assert_eq!(response.http_attempts, 1);
+    assert_eq!(response.retry_sleep_ms, 0);
+}

@@ -253,6 +253,10 @@ fn assembly<'a>(
         pull_request: 0,
         head_sha: String::new(),
         merge_base_sha: String::new(),
+        prep_timings: None,
+        verifier_ms: None,
+        synth_ms: None,
+        route_class: String::new(),
     }
 }
 
@@ -1358,6 +1362,7 @@ fn span_read_wire_byte_shape_and_schema_version_4() {
     ));
     assert_eq!(record.clusters.len(), 8, "every shape row persists");
     let bytes = serde_json::to_string(&record).expect("serialize capture");
+    let version_needle = format!("\"capture_schema_version\":{CAPTURE_SCHEMA_VERSION}");
     for needle in [
         r#""span_read":"read""#,
         r#""span_read":"empty""#,
@@ -1367,7 +1372,7 @@ fn span_read_wire_byte_shape_and_schema_version_4() {
         r#"{"failed":"secret_denied"}"#,
         r#"{"failed":"invalid_range"}"#,
         r#"{"failed":"blob_error"}"#,
-        r#""capture_schema_version":14"#,
+        version_needle.as_str(),
     ] {
         assert!(bytes.contains(needle), "wire shape carries {needle}");
     }
@@ -2069,6 +2074,10 @@ fn o6_ok_capture_carries_lane_strata_and_echo_verbatim() {
         pull_request: 0,
         head_sha: String::new(),
         merge_base_sha: String::new(),
+        prep_timings: None,
+        verifier_ms: None,
+        synth_ms: None,
+        route_class: String::new(),
     });
     let concat: Vec<Option<TokenUsage>> = record
         .finder_lane_usage_responses
@@ -2117,7 +2126,9 @@ fn o6_ok_capture_carries_lane_strata_and_echo_verbatim() {
     let bytes = serde_json::to_vec(&record).expect("serialise record");
     let text = String::from_utf8(bytes).expect("utf8 record");
     assert!(
-        text.contains("\"capture_schema_version\":14"),
+        text.contains(&format!(
+            "\"capture_schema_version\":{CAPTURE_SCHEMA_VERSION}"
+        )),
         "serialised schema integer is the current bump"
     );
     assert!(
@@ -2182,6 +2193,8 @@ fn o6_partial_capture_inventory() {
         pooled_judged_micro_usd: 0,
         leg_weight_stage: String::new(),
         leg_weight_stamp: caduceus::review::engine::capture::LegWeightStamp::default(),
+        prep_timings: None,
+        route_class: String::new(),
     });
     assert!(record.degraded, "partial record never reads completed");
     assert!(!record.gate_ran, "partial record carries no gate run");
@@ -2251,6 +2264,8 @@ fn o6_no_publish_rendering_never_shows_record_content() {
         pooled_judged_micro_usd: 0,
         leg_weight_stage: String::new(),
         leg_weight_stamp: caduceus::review::engine::capture::LegWeightStamp::default(),
+        prep_timings: None,
+        route_class: String::new(),
     });
     let err = caduceus::CaduceusError::NoPublish {
         capture: Some(Box::new(record)),
@@ -2299,6 +2314,8 @@ fn o6_lane_failure_message_scrubs_configured_secret() {
         pooled_judged_micro_usd: 0,
         leg_weight_stage: String::new(),
         leg_weight_stamp: caduceus::review::engine::capture::LegWeightStamp::default(),
+        prep_timings: None,
+        route_class: String::new(),
     });
     assert_eq!(record.lane_failures.len(), 1, "echo row survives scrub");
     assert!(
@@ -2335,6 +2352,8 @@ fn o6_partial_persists_and_future_dir_refuses() {
         pooled_judged_micro_usd: 0,
         leg_weight_stage: String::new(),
         leg_weight_stamp: caduceus::review::engine::capture::LegWeightStamp::default(),
+        prep_timings: None,
+        route_class: String::new(),
     });
     let outcome = persist_capture(&state, &record, "claim-h1");
     let path = match outcome {
@@ -2344,7 +2363,9 @@ fn o6_partial_persists_and_future_dir_refuses() {
     let bytes = std::fs::read(&path).expect("read partial record");
     let text = String::from_utf8(bytes).expect("utf8 partial record");
     assert!(
-        text.contains("\"capture_schema_version\":14"),
+        text.contains(&format!(
+            "\"capture_schema_version\":{CAPTURE_SCHEMA_VERSION}"
+        )),
         "persisted partial carries the bumped schema integer"
     );
 
@@ -2447,10 +2468,14 @@ fn pooled_finder_attribution_from_lane_rows() {
         pull_request: 0,
         head_sha: String::new(),
         merge_base_sha: String::new(),
+        prep_timings: None,
+        verifier_ms: None,
+        synth_ms: None,
+        route_class: String::new(),
     });
     assert_eq!(
-        record.capture_schema_version, 14,
-        "v14 stamps the pooled-attribution, synth-outcome, USD echo, pool-nudge, pool-break, leg-weight-stamp, prep-facts, T5 telemetry and #682 stage-leg shape"
+        record.capture_schema_version, CAPTURE_SCHEMA_VERSION,
+        "v15 stamps the pooled-attribution, synth-outcome, USD echo, pool-nudge, pool-break, leg-weight-stamp, prep-facts, T5 telemetry, #682 stage-leg and H0-ECHO timing/retry echo shape"
     );
     assert_eq!(
         record.pooled_finder_tokens, 90,
@@ -2550,6 +2575,8 @@ fn pooled_finder_attribution_partial_rows() {
         pooled_judged_micro_usd: 0,
         leg_weight_stage: String::new(),
         leg_weight_stamp: caduceus::review::engine::capture::LegWeightStamp::default(),
+        prep_timings: None,
+        route_class: String::new(),
     });
     assert_eq!(record.pooled_finder_tokens, 42);
     assert_eq!(record.dominant_finder_lane.as_deref(), Some("security"));
@@ -2595,6 +2622,8 @@ fn pooled_finder_attribution_partial_rows() {
         pooled_judged_micro_usd: 0,
         leg_weight_stage: String::new(),
         leg_weight_stamp: caduceus::review::engine::capture::LegWeightStamp::default(),
+        prep_timings: None,
+        route_class: String::new(),
     });
     assert_eq!(empty.pooled_finder_tokens, 0);
     assert_eq!(empty.dominant_finder_lane, None);
@@ -2636,6 +2665,8 @@ fn dominant_lane_tie_breaks_first_and_zero_is_none() {
             pooled_judged_micro_usd: 0,
             leg_weight_stage: String::new(),
             leg_weight_stamp: caduceus::review::engine::capture::LegWeightStamp::default(),
+            prep_timings: None,
+            route_class: String::new(),
         })
     };
 
@@ -2713,6 +2744,8 @@ fn pooled_attribution_pairs_by_lane_id_not_position() {
         pooled_judged_micro_usd: 0,
         leg_weight_stage: String::new(),
         leg_weight_stamp: caduceus::review::engine::capture::LegWeightStamp::default(),
+        prep_timings: None,
+        route_class: String::new(),
     });
     assert_eq!(record.pooled_finder_tokens, 65);
     assert_eq!(record.dominant_finder_lane.as_deref(), Some("security"));
@@ -2812,8 +2845,8 @@ fn prep_facts_map_onto_record_fields() {
     assert_eq!(record.priority_set_size, 154, "priority-set size echoes");
     assert!(record.sampled, "sampled flag echoes");
     assert_eq!(
-        record.capture_schema_version, 14,
-        "v14 carries the prep facts alongside the leg-weight stamp, T5 echoes and #682 stage legs"
+        record.capture_schema_version, CAPTURE_SCHEMA_VERSION,
+        "v15 carries the prep facts alongside the leg-weight stamp, T5 echoes, #682 stage legs and H0-ECHO echoes"
     );
 }
 
@@ -2840,6 +2873,8 @@ fn partial_capture_prep_facts_default_to_zero() {
         pooled_judged_micro_usd: 0,
         leg_weight_stage: String::new(),
         leg_weight_stamp: caduceus::review::engine::capture::LegWeightStamp::default(),
+        prep_timings: None,
+        route_class: String::new(),
     });
     assert_eq!(record.changed_files, 0);
     assert_eq!(record.reviewable_files, 0);
@@ -2905,6 +2940,8 @@ fn v12_prep_fields_deserialise_when_absent() {
         pooled_judged_micro_usd: 0,
         leg_weight_stage: String::new(),
         leg_weight_stamp: caduceus::review::engine::capture::LegWeightStamp::default(),
+        prep_timings: None,
+        route_class: String::new(),
     });
     let mut value = serde_json::to_value(&record).expect("serialise record");
     let object = value.as_object_mut().expect("record object");
@@ -2964,7 +3001,7 @@ fn leg_weight_stamp_echoes_into_record() {
         record.leg_weight_stamp.verifier_cache_write_milli,
         Some(1250)
     );
-    assert_eq!(record.capture_schema_version, 14);
+    assert_eq!(record.capture_schema_version, CAPTURE_SCHEMA_VERSION);
 }
 
 #[test]
@@ -3216,4 +3253,434 @@ fn v12_payload_reads_with_t5_defaults() {
     assert_eq!(stats_row.cache_read_tokens, 0);
     assert_eq!(stats_row.input_leg_tokens, 0);
     assert_eq!(stats_row.examined_priority_count, 0);
+}
+
+// --- H0-ECHO pins (CAD-191, design §6/§A.7) ---
+
+/// Strip every v15 echo key from a serialised record value and
+/// stamp `version` (E1 fixture builder): models a pre-bump row.
+fn strip_v15_echoes(value: &mut serde_json::Value, version: u64) {
+    let obj = value.as_object_mut().expect("record object");
+    obj.insert(
+        "capture_schema_version".to_string(),
+        serde_json::json!(version),
+    );
+    for key in [
+        "prep_ms",
+        "prep_listing_ms",
+        "prep_fetch_ms",
+        "verifier_ms",
+        "synth_ms",
+        "route_class",
+    ] {
+        obj.remove(key);
+    }
+    let strip_usage = |usage: &mut serde_json::Value| {
+        if let Some(uobj) = usage.as_object_mut() {
+            uobj.remove("http_attempts");
+            uobj.remove("retry_sleep_ms");
+        }
+    };
+    if let Some(rows) = obj
+        .get_mut("finder_usage_responses")
+        .and_then(serde_json::Value::as_array_mut)
+    {
+        for row in rows.iter_mut() {
+            strip_usage(row);
+        }
+    }
+    if let Some(stats) = obj
+        .get_mut("finder_lane_loop_stats")
+        .and_then(serde_json::Value::as_array_mut)
+    {
+        for row in stats.iter_mut() {
+            if let Some(sobj) = row.as_object_mut() {
+                for key in [
+                    "tool_exec_ms",
+                    "model_send_ms",
+                    "batch_saving_ms",
+                    "tool_rounds",
+                ] {
+                    sobj.remove(key);
+                }
+            }
+        }
+    }
+}
+
+/// E1: pre-bump rows (v14, v13, v8 shapes) decode under v15
+/// types with every echo at its unstamped default, and
+/// re-encode (version patched back) identical to the fixture.
+#[test]
+fn e1_old_rows_decode_with_echo_defaults() {
+    let record = empty_record();
+    // Inject one stamped stats row (the empty assembly carries
+    // none) so the strip paths exercise real v15 keys.
+    let stamped_stats = CaptureLaneLoopStats::from_tap(
+        "core/correctness",
+        &caduceus::review::engine::finder::FinderLoopStats {
+            tool_exec_ms: Some(11),
+            model_send_ms: Some(22),
+            batch_saving_ms: Some(3),
+            tool_rounds: 2,
+            ..caduceus::review::engine::finder::FinderLoopStats::default()
+        },
+    );
+    let mut record = record;
+    record.finder_lane_loop_stats = vec![stamped_stats];
+    // v14 shape: strip only the v15 echo keys.
+    let mut value14 = serde_json::to_value(&record).expect("serialise record");
+    strip_v15_echoes(&mut value14, 14);
+    // v13 shape: capture-record shape is unchanged v13->v14
+    // (v14 legs ride the run meta), so the fixture differs only
+    // in the version stamp.
+    let mut value13 = value14.clone();
+    value13
+        .as_object_mut()
+        .expect("record object")
+        .insert("capture_schema_version".to_string(), serde_json::json!(13));
+    // v8 shape: additionally strip the v9-v13 additions (all
+    // serde-defaulted, so the older payload still reads).
+    let mut value8 = value14.clone();
+    {
+        let obj = value8.as_object_mut().expect("record object");
+        obj.insert("capture_schema_version".to_string(), serde_json::json!(8));
+        for key in [
+            "synth_usage_responses",
+            "budget_preset",
+            "pull_request",
+            "head_sha",
+            "merge_base_sha",
+            "changed_files",
+            "reviewable_files",
+            "total_churn",
+            "priority_set_size",
+            "sampled",
+            "leg_weight_stage",
+            "leg_weight_stamp",
+        ] {
+            obj.remove(key);
+        }
+        let stats0 = obj
+            .get_mut("finder_lane_loop_stats")
+            .and_then(serde_json::Value::as_array_mut)
+            .expect("stats rows")
+            .first_mut()
+            .expect("one stats row")
+            .as_object_mut()
+            .expect("stats object");
+        for key in [
+            "examined_priority_count",
+            "cache_read_tokens",
+            "input_leg_tokens",
+            "pool_nudge_fired",
+        ] {
+            stats0.remove(key);
+        }
+        let finder0 = obj
+            .get_mut("finder_usage_responses")
+            .and_then(serde_json::Value::as_array_mut)
+            .expect("finder rows")
+            .first_mut()
+            .expect("one finder row")
+            .as_object_mut()
+            .expect("usage object");
+        for key in [
+            "tool_calls",
+            "legs_incomplete_reasons",
+            "prompt_prime_bytes",
+            "prompt_history_bytes",
+            "prompt_schema_bytes",
+            "diet_rewrote_before_send",
+        ] {
+            finder0.remove(key);
+        }
+    }
+    for (label, fixture) in [("v14", value14), ("v13", value13), ("v8", value8)] {
+        let version = fixture["capture_schema_version"].as_u64().expect("version");
+        let decoded: caduceus::review::engine::capture::CaptureRecord =
+            serde_json::from_value(fixture.clone()).expect("pre-bump payload reads");
+        assert_eq!(decoded.capture_schema_version as u64, version, "{label}");
+        assert_eq!(decoded.prep_ms, None, "{label} prep unstamped");
+        assert_eq!(decoded.prep_listing_ms, None, "{label}");
+        assert_eq!(decoded.prep_fetch_ms, None, "{label}");
+        assert_eq!(decoded.verifier_ms, None, "{label}");
+        assert_eq!(decoded.synth_ms, None, "{label}");
+        assert_eq!(decoded.route_class, "", "{label}");
+        for row in &decoded.finder_lane_loop_stats {
+            assert_eq!(row.tool_exec_ms, None, "{label} lane ms unstamped");
+            assert_eq!(row.model_send_ms, None, "{label}");
+            assert_eq!(row.batch_saving_ms, None, "{label}");
+            assert_eq!(row.tool_rounds, 0, "{label}");
+        }
+        for row in decoded.finder_usage_responses.iter().flatten() {
+            assert_eq!(row.http_attempts, 0, "{label} attempts unstamped");
+            assert_eq!(row.retry_sleep_ms, 0, "{label}");
+        }
+        // Re-encode with the version patched back: identical.
+        let mut reencoded = serde_json::to_value(&decoded).expect("re-serialise");
+        reencoded.as_object_mut().expect("record object").insert(
+            "capture_schema_version".to_string(),
+            fixture["capture_schema_version"].clone(),
+        );
+        if version >= 13 {
+            // v14/v13 fixtures differ from current only in
+            // skip-at-default v15 keys: re-encode is identical.
+            assert_eq!(
+                serde_json::to_string(&reencoded).expect("reserialise fixture"),
+                serde_json::to_string(&fixture).expect("serialise fixture"),
+                "{label} re-encode is byte-identical after version patch"
+            );
+        } else {
+            // v8 fixtures also lack plain-defaulted later keys,
+            // which legitimately reappear at their defaults on
+            // re-encode: every fixture value must survive verbatim
+            // (deep subset, nested rows included).
+            fn assert_deep_subset(
+                label: &str,
+                fixture: &serde_json::Value,
+                reencoded: &serde_json::Value,
+            ) {
+                match (fixture, reencoded) {
+                    (serde_json::Value::Object(fobj), serde_json::Value::Object(robj)) => {
+                        for (key, value) in fobj {
+                            assert_deep_subset(label, value, robj.get(key).expect("key survives"));
+                        }
+                    }
+                    (serde_json::Value::Array(farr), serde_json::Value::Array(rarr)) => {
+                        assert_eq!(farr.len(), rarr.len(), "{label} array len");
+                        for (fval, rval) in farr.iter().zip(rarr.iter()) {
+                            assert_deep_subset(label, fval, rval);
+                        }
+                    }
+                    _ => assert_eq!(fixture, reencoded, "{label} scalar"),
+                }
+            }
+            assert_deep_subset(label, &fixture, &reencoded);
+        }
+    }
+}
+
+/// E2/E3: skip-at-default wire shape — zero-echo rows carry no
+/// new keys; stamped rows carry exactly the stamped keys
+/// (documents the §5.3 backward-decode loss window).
+#[test]
+fn e2_e3_skip_at_default_and_stamped_keys() {
+    let zero_usage = TokenUsage::default();
+    let zero_text = serde_json::to_string(&zero_usage).expect("serialise zero usage");
+    assert!(!zero_text.contains("http_attempts"), "{zero_text}");
+    assert!(!zero_text.contains("retry_sleep_ms"), "{zero_text}");
+
+    let stamped = TokenUsage {
+        http_attempts: 3,
+        retry_sleep_ms: 0,
+        ..Default::default()
+    };
+    let stamped_text = serde_json::to_string(&stamped).expect("serialise stamped usage");
+    assert!(
+        stamped_text.contains("\"http_attempts\":3"),
+        "{stamped_text}"
+    );
+    assert!(
+        !stamped_text.contains("retry_sleep_ms"),
+        "zero sleep stays absent: {stamped_text}"
+    );
+
+    let slept = TokenUsage {
+        http_attempts: 1,
+        retry_sleep_ms: 42,
+        ..Default::default()
+    };
+    let slept_text = serde_json::to_string(&slept).expect("serialise slept usage");
+    assert!(slept_text.contains("\"retry_sleep_ms\":42"), "{slept_text}");
+
+    // Zero-echo stats row (tap defaults): no v15 keys at all.
+    let row = CaptureLaneLoopStats::from_tap(
+        "core/correctness",
+        &caduceus::review::engine::finder::FinderLoopStats::default(),
+    );
+    let row_text = serde_json::to_string(&row).expect("serialise stats row");
+    for key in [
+        "tool_exec_ms",
+        "model_send_ms",
+        "batch_saving_ms",
+        "tool_rounds",
+    ] {
+        assert!(!row_text.contains(key), "zero row omits {key}: {row_text}");
+    }
+    // Untouched record: no stage/route keys.
+    let record_text = serde_json::to_string(&empty_record()).expect("serialise empty record");
+    for key in [
+        "prep_ms",
+        "prep_listing_ms",
+        "prep_fetch_ms",
+        "verifier_ms",
+        "synth_ms",
+        "route_class",
+    ] {
+        assert!(
+            !record_text.contains(&format!("\"{key}\"")),
+            "unstamped record omits {key}: {record_text}"
+        );
+    }
+}
+
+/// E8: partial assembly threads prep echoes + route; verifier
+/// and synth walls stay absent by construction.
+#[test]
+fn e8_partial_assembly_prep_echoes() {
+    let truncated = no_truncation();
+    let record = assemble_partial_capture(PartialCaptureAssembly {
+        run_id: ulid::Ulid::generate().to_string(),
+        started_at: None,
+        finished_at: None,
+        lane_usage: &[],
+        lane_skips: &[],
+        lane_failures: &[],
+        finder_drops: &[],
+        lane_loop_stats: &[],
+        truncated: &truncated,
+        suspect_decode_failures: 0,
+        secret: None,
+        review_token_ceiling: 0,
+        bucket_token_wall: 0,
+        review_usd_ceiling_micro: 0,
+        pooled_judged_micro_usd: 0,
+        leg_weight_stage: String::new(),
+        leg_weight_stamp: caduceus::review::engine::capture::LegWeightStamp::default(),
+        prep_timings: Some(caduceus::review::engine::prep::PrepTimings {
+            prep_ms: 90,
+            prep_listing_ms: 10,
+            prep_fetch_ms: 70,
+        }),
+        route_class: "private".to_string(),
+    });
+    assert_eq!(record.prep_ms, Some(90));
+    assert_eq!(record.prep_listing_ms, Some(10));
+    assert_eq!(record.prep_fetch_ms, Some(70));
+    assert_eq!(record.verifier_ms, None);
+    assert_eq!(record.synth_ms, None);
+    assert_eq!(record.route_class, "private");
+    let text = serde_json::to_string(&record).expect("serialise partial");
+    assert!(text.contains("\"prep_ms\":90"), "{text}");
+    assert!(text.contains("\"route_class\":\"private\""), "{text}");
+    assert!(!text.contains("verifier_ms"), "{text}");
+    assert!(!text.contains("synth_ms"), "{text}");
+}
+
+/// E10: pooled/meta aggregates never carry transport echoes
+/// (the T5-hook precedent: hooks do not aggregate).
+#[test]
+fn e10_aggregates_carry_no_transport_echoes() {
+    let stamped = TokenUsage {
+        prompt_tokens: Some(10),
+        completion_tokens: Some(5),
+        total_tokens: Some(15),
+        http_attempts: 4,
+        retry_sleep_ms: 30,
+        ..Default::default()
+    };
+    let (aggregate, _counts) =
+        caduceus::review::engine::synth::aggregate_usage_and_counts(&[Some(stamped)]);
+    let aggregate = aggregate.expect("one reporting call aggregates");
+    assert_eq!(aggregate.http_attempts, 0);
+    assert_eq!(aggregate.retry_sleep_ms, 0);
+    let text = serde_json::to_string(&aggregate).expect("serialise aggregate");
+    assert!(!text.contains("http_attempts"), "{text}");
+    assert!(!text.contains("retry_sleep_ms"), "{text}");
+}
+
+/// E13: route classifier table — closed set only, raw host
+/// never in the output.
+#[test]
+fn e13_route_class_table() {
+    use caduceus::llm::client::route_class;
+    let cases: &[(Option<&str>, &str)] = &[
+        (None, ""),
+        (Some(""), ""),
+        (Some("   "), ""),
+        (Some("not a url"), ""),
+        (Some("http://127.0.0.1:11434/v1"), "local"),
+        (Some("http://localhost:8080"), "local"),
+        (Some("http://[::1]:8080/v1"), "local"),
+        (Some("http://myhost:1234"), "local"),
+        (Some("https://gw.home:8443"), "local"),
+        (Some("http://printer.lan/"), "local"),
+        (Some("http://svc.internal:9000"), "local"),
+        (Some("http://box.local"), "local"),
+        (Some("http://192.168.1.5:8080"), "private"),
+        (Some("http://10.0.0.3"), "private"),
+        (Some("http://172.16.0.9"), "private"),
+        (Some("http://169.254.1.1"), "private"),
+        (Some("https://api.example.com/v1"), "public"),
+        (Some("http://8.8.8.8:8080"), "public"),
+    ];
+    for (input, expected) in cases {
+        assert_eq!(route_class(*input), *expected, "route_class({input:?})");
+    }
+    let stamped = route_class(Some("https://secret-host.example.com:8443/v1"));
+    assert_eq!(stamped, "public");
+    assert!(
+        !stamped.contains("secret-host"),
+        "host never persists: {stamped}"
+    );
+    assert!(
+        !stamped.contains("example"),
+        "host never persists: {stamped}"
+    );
+}
+
+/// E14: a current-version SCHEMA stamp with zero record files
+/// does not block persists; a future stamp still skips.
+#[test]
+fn e14_current_stamp_zero_records_persists() {
+    let root = tempdir("capture-e14-stamp");
+    let state = root.join("state");
+    let dir = state.join(CAPTURE_DIR_NAME);
+    std::fs::create_dir_all(&dir).expect("capture dir");
+    std::fs::write(stamp_path(&dir), CAPTURE_SCHEMA_VERSION.to_string())
+        .expect("seed current stamp");
+    match persist_capture(&state, &empty_record(), "claim-e14") {
+        CapturePersist::Written(_) => {}
+        other => panic!("current stamp with zero records must persist, got {other:?}"),
+    }
+    // Future stamp (one past current) with zero records skips.
+    let state2 = root.join("state2");
+    let dir2 = state2.join(CAPTURE_DIR_NAME);
+    std::fs::create_dir_all(&dir2).expect("capture dir2");
+    std::fs::write(stamp_path(&dir2), (CAPTURE_SCHEMA_VERSION + 1).to_string())
+        .expect("seed future stamp");
+    match persist_capture(&state2, &empty_record(), "claim-e14-future") {
+        CapturePersist::Skipped("future_capture_schema") => {}
+        other => panic!("future stamp must skip, got {other:?}"),
+    }
+}
+
+/// E17 (wire half) + E19 (wire half): an echoed-zero lane
+/// (`Some(0)` batch saving, zero timer sums) serialises its
+/// keys with value 0 — presence is the measured signal — while
+/// a not-echoed row omits them entirely.
+#[test]
+fn e17_e19_lane_presence_wire_semantics() {
+    let echoed = CaptureLaneLoopStats::from_tap(
+        "core/correctness",
+        &caduceus::review::engine::finder::FinderLoopStats {
+            rounds_run: 3,
+            executed_calls: 3,
+            tool_exec_ms: Some(0),
+            model_send_ms: Some(0),
+            batch_saving_ms: Some(0),
+            tool_rounds: 3,
+            ..caduceus::review::engine::finder::FinderLoopStats::default()
+        },
+    );
+    let text = serde_json::to_string(&echoed).expect("serialise echoed row");
+    assert!(text.contains("\"batch_saving_ms\":0"), "{text}");
+    assert!(text.contains("\"tool_exec_ms\":0"), "{text}");
+    assert!(text.contains("\"model_send_ms\":0"), "{text}");
+    assert!(text.contains("\"tool_rounds\":3"), "{text}");
+    // Reconcile arithmetic on the same row (E19 values half).
+    assert!(echoed.batch_saving_ms <= echoed.tool_exec_ms);
+    assert!(echoed.tool_rounds <= echoed.rounds_run);
+    assert!(echoed.tool_rounds <= echoed.executed_calls);
 }

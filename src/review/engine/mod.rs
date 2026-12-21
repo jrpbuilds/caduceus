@@ -64,6 +64,11 @@ pub struct EngineInputs<'a> {
     pub budgets: r#loop::LoopBudgets,
     pub started_at: Option<chrono::DateTime<chrono::Utc>>,
     pub finished_at: Option<chrono::DateTime<chrono::Utc>>,
+    /// H0-ECHO prep timings sidecar from the caller's
+    /// `build_prep_timed` call (prep ran before the engine in
+    /// both regimes). `None` = unmeasured — the capture then
+    /// carries no prep echoes.
+    pub prep_timings: Option<prep::PrepTimings>,
 }
 
 impl std::fmt::Debug for EngineInputs<'_> {
@@ -811,10 +816,15 @@ pub async fn run_engine<C: ChatClient>(
         .filter(|(_, pre)| **pre == PreGate::Verifiable)
         .map(|(cluster, _)| cluster.representative.clone())
         .collect();
+    // H0-ECHO verifier stage wall: whole `verify_clusters`
+    // call (assembly incl. span reads, sends, decode, repair);
+    // taken only when the stage is entered.
+    let mut verifier_ms: Option<u64> = None;
     let verified_subset = if verifiable_reps.is_empty() {
         Vec::new()
     } else {
-        verifier::verify_clusters(
+        let verifier_start = std::time::Instant::now();
+        let verified = verifier::verify_clusters(
             client,
             &inputs.verifier_model,
             &verifiable_reps,
@@ -844,7 +854,9 @@ pub async fn run_engine<C: ChatClient>(
                 leg_weights,
             },
         )
-        .await?
+        .await?;
+        verifier_ms = Some(u64::try_from(verifier_start.elapsed().as_millis()).unwrap_or(u64::MAX));
+        verified
     };
     debug_assert_eq!(
         verified_subset.len(),
@@ -989,12 +1001,16 @@ pub async fn run_engine<C: ChatClient>(
         .budgets
         .deadline
         .is_some_and(|d| std::time::Instant::now() >= d);
+    // H0-ECHO synth stage wall: around the `run_synth` call
+    // only (both `no_call` short-circuits leave it `None`).
+    let mut synth_ms: Option<u64> = None;
     let synth_stage = if findings.is_empty() {
         synth::SynthStageResult::no_call(synth::SynthOutcome::FallbackF5)
     } else if synth_deadline_expired || ceiling_fired {
         synth::SynthStageResult::no_call(synth::SynthOutcome::FallbackF6)
     } else {
-        match synth::run_synth(
+        let synth_start = std::time::Instant::now();
+        let stage = match synth::run_synth(
             client,
             &inputs.model,
             &findings,
@@ -1010,7 +1026,9 @@ pub async fn run_engine<C: ChatClient>(
             // Cancelled propagates); degrade to the template
             // rather than aborting a gated run.
             Err(_) => synth::SynthStageResult::no_call(synth::SynthOutcome::FallbackF1),
-        }
+        };
+        synth_ms = Some(u64::try_from(synth_start.elapsed().as_millis()).unwrap_or(u64::MAX));
+        stage
     };
     let ceiling_line = ceiling_fired.then(|| {
         if usd_ceiling_fired && !token_ceiling_fired {
@@ -1394,6 +1412,10 @@ pub async fn run_engine<C: ChatClient>(
         pull_request: prep.target.pull_request,
         head_sha: prep.target.head_sha.clone(),
         merge_base_sha: prep.target.merge_base.clone(),
+        prep_timings: inputs.prep_timings,
+        verifier_ms,
+        synth_ms,
+        route_class: crate::llm::client::route_class(inputs.voice_cfg.llm.base_url.as_deref()),
     });
 
     validate_review_result_v3(&result).map_err(|e| {

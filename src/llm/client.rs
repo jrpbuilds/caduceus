@@ -117,6 +117,62 @@ pub fn classify_http_host(url: &Url) -> HttpHostClass {
         }
     }
 }
+
+/// Endpoint-class route echo for captures (H0-ECHO, design
+/// §2.6): a closed classifier over the configured gateway base
+/// URL returning `"local"` (loopback / localhost / single-label /
+/// `.local|.lan|.internal|.home` hosts — the host classes
+/// [`http_host_allowed`] already admits), `"private"` (private or
+/// link-local IP literals), `"public"` (anything else admitted),
+/// or `""` (unstamped: no base URL, empty, or unparseable). The
+/// raw scheme/host/path never survives — gateway URLs can identify
+/// deployments, so only the class is persisted.
+pub fn route_class(base_url: Option<&str>) -> String {
+    let Some(raw) = base_url.map(str::trim).filter(|raw| !raw.is_empty()) else {
+        return String::new();
+    };
+    let Ok(url) = Url::parse(raw) else {
+        return String::new();
+    };
+    let Some(host) = url.host() else {
+        return String::new();
+    };
+    let class = match host {
+        url::Host::Ipv4(ip) => {
+            if ip.is_loopback() {
+                "local"
+            } else if ip.is_private() || ip.is_link_local() {
+                "private"
+            } else {
+                "public"
+            }
+        }
+        url::Host::Ipv6(ip) => {
+            if ip.is_loopback() {
+                "local"
+            } else if ip.segments()[0] & 0xffc0 == 0xfe80 || ip.segments()[0] & 0xfe00 == 0xfc00 {
+                "private"
+            } else {
+                "public"
+            }
+        }
+        url::Host::Domain(domain) => {
+            let domain = domain.to_lowercase();
+            if domain == "localhost"
+                || !domain.contains('.')
+                || domain.ends_with(".local")
+                || domain.ends_with(".lan")
+                || domain.ends_with(".internal")
+                || domain.ends_with(".home")
+            {
+                "local"
+            } else {
+                "public"
+            }
+        }
+    };
+    class.to_string()
+}
 /// Buffered response cap (spec §1.2 budgets).
 /// Per-request HTTP timeout (step-specs D5): a code constant,
 /// not YAML. The engine run deadline is a separate bound
@@ -864,6 +920,8 @@ fn extract_usage(value: &serde_json::Value) -> Option<TokenUsage> {
         prompt_history_bytes: None,
         prompt_schema_bytes: None,
         diet_rewrote_before_send: false,
+        http_attempts: 0,
+        retry_sleep_ms: 0,
     };
     // Conditional completeness (#738/#753): see the
     // `legs_complete` field doc and `TokenUsage::reported_legs_sum`.
@@ -923,6 +981,8 @@ fn parse_wire_response(bytes: &[u8], secret: Option<&str>) -> Result<ChatRespons
         } else {
             Some(serde_json::Value::Object(choice.message.extra))
         },
+        http_attempts: 0,
+        retry_sleep_ms: 0,
     })
 }
 
@@ -951,6 +1011,12 @@ impl ReqwestChatClient {
         let mut retries_left = self.max_retries;
         let mut retry_index = 0usize;
         let mut slept = Duration::ZERO;
+        // H0-ECHO transport echo: HTTP sends attributable to this
+        // one `complete()` call (retries + ladder downgrade
+        // resends), counted per loop iteration before `send_once`
+        // so the figure is exact and race-free (the client-wide
+        // `sends` atomic stays probe-only).
+        let mut attempts: u32 = 0;
         loop {
             if let Some(token) = &cancel {
                 if token.is_cancelled() {
@@ -972,8 +1038,17 @@ impl ReqwestChatClient {
                 };
                 request.response_format = Some(effective);
             }
+            attempts = attempts.saturating_add(1);
             match self.send_once(&request, &requested_format, rung_used).await {
-                Ok(response) => return Ok(response),
+                Ok(mut response) => {
+                    // Single stamp home for the H0-ECHO transport
+                    // echo (design §2.4): attempts incl. retries and
+                    // downgrade resends; `slept` is the existing
+                    // backoff accumulator, no new accounting.
+                    response.http_attempts = attempts;
+                    response.retry_sleep_ms = u64::try_from(slept.as_millis()).unwrap_or(u64::MAX);
+                    return Ok(response);
+                }
                 Err(SendOutcome::Downgrade) => continue,
                 Err(SendOutcome::Retryable {
                     status,

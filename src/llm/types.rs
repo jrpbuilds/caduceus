@@ -291,6 +291,17 @@ pub struct ChatResponse {
     /// verbatim echo on the next loop turn (M5). `None` when the
     /// provider sent none.
     pub raw_message: Option<Value>,
+    /// HTTP sends attributable to this one `complete()` call
+    /// (1 = first-try success; in-client retries and ladder
+    /// downgrade resends included; H0-ECHO transport echo).
+    /// `0` = unstamped (non-wire clients that never set it).
+    /// Consumption sites copy it onto the response's
+    /// `TokenUsage` row, mirroring the `tool_calls` precedent.
+    pub http_attempts: u32,
+    /// Cumulative backoff sleep actually slept inside this
+    /// `complete()` call (ms; H0-ECHO transport echo). `0` =
+    /// no retry slept (the overwhelmingly common case).
+    pub retry_sleep_ms: u64,
 }
 
 impl ChatResponse {
