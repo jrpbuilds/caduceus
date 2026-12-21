@@ -21,6 +21,50 @@ These requirements apply to human and automated contributors.
 - Never commit operator-generated prompt files or directories.
 - Do not add `todo!()`, `unimplemented!()`, or new `unsafe` production code.
 
+## Comments
+
+Comment why, invariants, contracts, and trade-offs — never what the code
+already shows. Names, signatures, and types are documentation too; do not
+restate them in prose.
+
+- No narration (`// Increment counter`), no section banners or separator
+  lines, no commented-out code, no changelog, issue, slice, or plan
+  references in comments. History lives in git, PRs, issues, and `docs/`
+  — a comment that needs a ticket number to make sense does not belong.
+- `///` only where the doc adds a contract the signature does not state
+  (preconditions, errors, panics, ordering, ownership). This crate is
+  `publish = false`: `pub` is for this repo's tests, not an external API,
+  so most items need no `///`. Private items take `//` or nothing.
+- `//!` module headers state purpose and invariants in about 12 lines or
+  fewer, then point elsewhere. Normative tables and schemas live in one
+  canonical place (code constants or `docs/`) and are linked, never
+  duplicated per file. Long rationale goes to `docs/`; the comment keeps
+  the invariant and the pointer.
+- First line of a `///` is one short summary sentence. Keep comment lines
+  at or under 100 characters, and update or delete comments in the same
+  change that touches the lines they describe — stale is worse than absent.
+
+Before:
+
+```rust
+// --- Advance the retry counter -----------------------------------
+/// Increments the retry counter.
+/// Returns the new count for this issue.
+fn bump_retries(...) { ... }
+```
+
+After (nothing — the name says it; keep only the non-obvious part):
+
+```rust
+fn bump_retries(...) { ... } // saturating: overflow must not wrap to a free retry
+```
+
+Exceptions: license headers, `# Safety`/`# Errors`/`# Panics` sections
+where they state real conditions, and a `//!` header that is itself the
+single canonical contract for a module (keep it, and link to it instead of
+copying it). Reviewers: flag added comments that only narrate, restate the
+signature, or carry issue/slice references.
+
 ## Commits
 
 Every commit and merge commit follows
