@@ -541,8 +541,9 @@ fn no_live_version_flip() {
     // SQLite to v10 (`review_ci_rejections`) without a
     // JSON issue-queue envelope bump; to v11
     // (`review_state.last_published_verdict`, additive serde-default
-    // on the JSON side) likewise.
-    assert_eq!(SCHEMA_VERSION, 11);
+    // on the JSON side) likewise; to v12 (PR-A1a check-lane
+    // columns, additive serde-default on the JSON side) likewise.
+    assert_eq!(SCHEMA_VERSION, 12);
     assert_eq!(QUEUE_FILE_VERSION, 2);
 }
 
