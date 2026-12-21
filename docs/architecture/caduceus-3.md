@@ -72,7 +72,7 @@ superseded text quoted.
 | R35 | Lab cache | Accepted | No cache mount v1; no shared cache |
 | R36 | Lab effort | Accepted (Phase 5 ruling 2026-12-21) | Per-profile daemon-config default; allowlisted rerun may raise to `high`; allowlist in daemon config, raise echoed in results |
 | R37 | Repro | Accepted | Deterministic v1 (trusted profile test at base vs head) |
-| R38 | Lab image | Accepted (Phase 5 ruling 2026-12-21) | `lab-php`, amd64-only v1, digest-pinned, pull-policy reuse; multi-arch deferred |
+| R38 | Lab image | Accepted (Phase 5 ruling 2026-12-21) | `caduceus-lab`, amd64-only v1, digest-pinned, pull-policy reuse; multi-arch deferred |
 | R39 | Lab suite | Accepted | Full suite v1; separate lab resources |
 | R40 | Private deps | Accepted | Unsupported v1 (non-goal) |
 | R41 | TrustedHost | Deferred (Phase 6) | Delete with `worker_command`; OCI required iff lab enabled |
@@ -1722,7 +1722,7 @@ ordering; the lab runs target tests/repro).
 
 ### Frozen facts (verified at `ae70fd2c` at this gate)
 
-- No lab code on main: no `LabResult`, `lab_fork_policy`, `lab-php`,
+- No lab code on main: no `LabResult`, `lab_fork_policy`, `caduceus-lab`,
   `phase_timings_ms`, or `exec_*` lab-envelope fields in `src/`
   (grep-verified). The H5b seam is a Phase 4 spec row only; L4
   lands the fields and their fill.
@@ -1748,7 +1748,7 @@ ordering; the lab runs target tests/repro).
 - R36 Accepted: per-profile daemon-config default; allowlisted
   rerun may raise to `high`; allowlist in daemon config (never
   repo content), raise echoed in LabResult + capture.
-- R38 Accepted: `lab-php`, amd64-only v1, digest-pinned,
+- R38 Accepted: `caduceus-lab`, amd64-only v1, digest-pinned,
   pull-policy reuse; multi-arch deferred explicitly.
 - R32/R34/R35/R37/R39/R40 ratified unchanged; elaborated in the
   Decision register below.
@@ -1796,7 +1796,7 @@ Train H table); Track P is publish/proof.
 | Step | What | Where | Size | Acceptance |
 |---|---|---|---|---|
 | L0 (landed by this section) | This elaboration: objectives, entry gate, slices, register, sequencing, revisits | `docs/architecture/caduceus-3.md` | S | Ruled text matches #780/#857/#705/#858/#925/#743/#851 decision records; TODO(JAKE) values explicit at landing, none invented (E3 since filled from #928 comment 7924499782; E4/E7 values remain owed) |
-| L1 — PHP lab image | `lab-php` amd64-only v1: PHP runtime + Composer + git on a pinned base digest, digest-pinned, pull-policy reuse (R38); published via the GHCR path with manifest annotations (coordinate with #857 W1, do not duplicate); no private-repo credentials in image (R40) | lab image assets + release workflow; contract test | M | Clean-store pull of the pinned digest succeeds; entrypoint/user/env contract pins pass; annotation assert passes at first tagged publish; plain `docker push` documented non-canonical |
+| L1 — PHP lab image | `caduceus-lab` amd64-only v1: PHP runtime + Composer + git on a pinned base digest, digest-pinned, pull-policy reuse (R38); published via the GHCR path with manifest annotations (coordinate with #857 W1, do not duplicate); no private-repo credentials in image (R40) | lab image assets + release workflow; contract test | M | Clean-store pull of the pinned digest succeeds; entrypoint/user/env contract pins pass; annotation assert passes at first tagged publish; plain `docker push` documented non-canonical |
 | L2 — Daemon lab profiles | Daemon-config lab profile schema: image digest ref, setup/test commands (daemon config only — load-time refusal for PR-head-sourced commands, R32), per-phase wall ceilings (E3: setup 600 s / test 1800 s / repro 1800 s, no global cap), effort default (R36), network phases; `lab_fork_policy` deny-by-default separate knob (R33); OCI image ref required at load — no in-process fallback (R41) | daemon config + lab profile types; tests | M | PR-head command sourcing refused at load (pin); fork PR without `lab_fork_policy` enable gets no lab run (pin); profile-less repo attempts no dispatch; ceilings default-deny when unset |
 | L3 — Two-phase dispatch | Setup container (network: dependency fetch per profile) → test container (offline, no egress route) → optional repro@base (trusted profile test at base vs head, R37); no single-phase path exists in code (R34); setup failure short-circuits with an error row, never partial silent success | lab dispatch alongside executor; tests | M | Test phase has no egress (pin); base-vs-head repro divergence attributable by digest echo or labelled `inconclusive`; setup failure produces error row in call order |
 | L4 — LabResult + H5b seam fill | Versioned lab envelope: `exec_outcome`, `exec_exit_code`, `exec_duration_ms` per phase, stdout/stderr sha256 over scrubbed text + scrubbed byte lengths (raw lengths never persisted), `image_digest` (null only under in-process lab), named `phase_timings_ms` keys {prep, finder, verifier, synth} (never B3 evidence); first commit lands H5b fields + decode pins (unpaid Phase 4 row), later commits fill from L3; old lab rows decode (serde-default) | lab envelope (soak rows); executor tail validation; tests | M | Old rows decode; digests only, never raw output (pin); malformed envelope rejected at intake, never persisted; UA construction-site registry pin incl. checks client (H5b remainder) |
@@ -1839,7 +1839,7 @@ Train H table); Track P is publish/proof.
 | R35 Lab cache | No cache mount v1; no shared cache (ratified) | Setup fetches fresh per run under E3 ceilings; revisit needs poisoning analysis + recorded amendment |
 | R36 Lab effort | Per-profile daemon-config default; allowlisted rerun may raise to `high` (ruled 2026-12-21) | Allowlist in daemon config only; raise echoed in LabResult + capture (L6 pins) |
 | R37 Repro | Deterministic v1: trusted profile test at base vs head (ratified) | Same pinned image both sides; divergence digest-attributable or `inconclusive` |
-| R38 Lab image | `lab-php`, amd64-only v1, digest-pinned, pull-policy reuse (ruled 2026-12-21) | Test-execution image distinct from review worker image; multi-arch deferred |
+| R38 Lab image | `caduceus-lab`, amd64-only v1, digest-pinned, pull-policy reuse (ruled 2026-12-21) | Test-execution image distinct from review worker image; multi-arch deferred |
 | R39 Lab suite | Full suite v1; separate lab resources (ratified) | Lab ceilings are profile fields, never drawn from review-engine budgets |
 | R40 Private deps | Unsupported v1 (ratified) | Golden path uses public-registry deps only; needing private deps is out of v1 scope by name, never a silent failure |
 
