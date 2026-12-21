@@ -229,12 +229,16 @@ fn decode_cache_tiers(value: &serde_json::Value) -> Option<Vec<UsdContextTier>> 
 /// pre-versioning 0; a future version warns and is treated
 /// as absent), and each model entry decodes independently —
 /// one bad entry never
-/// discards the rest. Missing/unreadable/corrupt reads as
-/// `None` (resolution falls through to unresolved) with a
-/// warning naming the file; the missing-file warning is
-/// suppressed while a failed refresh is throttled so the
-/// per-tick read cannot spam logs at poll cadence. The cache
-/// is an optimization, never a load fault.
+/// discards the rest. Missing, unreadable, and corrupt all
+/// read as `None` (resolution falls through to unresolved)
+/// with a warning naming the file. Missing warns only while
+/// no failed refresh is throttled, so the per-tick read
+/// cannot spam logs at poll cadence. Unreadable — the file
+/// exists but the read itself fails (e.g. a permission
+/// fault) — always warns: conflating it with missing would
+/// hide an operator fault an operator can fix. Corrupt
+/// warns as corrupt. The cache is an optimization, never a
+/// load fault.
 /// Downgrade note (#822): tiered files carry schema version
 /// 2, which a pre-tier binary refuses as a future version →
 /// treated absent, self-healing on the next fetch. (Without
@@ -273,7 +277,7 @@ pub fn load_pricing_cache(state_dir: &Path) -> Option<CachedPricing> {
                 event = "usd_pricing_cache_corrupt",
                 path = %path.display(),
                 error = %err,
-                "pricing cache unreadable; treating as absent"
+                "pricing cache corrupt; treating as absent"
             );
             return None;
         }
