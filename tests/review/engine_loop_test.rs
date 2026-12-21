@@ -5080,16 +5080,21 @@ async fn t5e_forced_final_stamp_schema_zero_diet_false() {
     );
 }
 
-/// #764: when a history-diet pass rewrites a newly-dieted
-/// result before a send, that round's usage row stamps
-/// `diet_rewrote_before_send=true`. Rounds sent before the
-/// retained window overflows stamp false; every main-round
+/// #764, as amended by #745 2a: shaping is append-only —
+/// already-sent results are final form and never rewrite —
+/// so no round stamps `diet_rewrote_before_send=true` for
+/// retained history even after the retained window
+/// overflows. (Pre-2a this pin expected the seventh send to
+/// stamp true when the oldest retained result was rewritten
+/// in place; the stamp now means a newly appended result was
+/// shaped on its first pass, which the newest-kept retain
+/// order does not produce in this shape.) Every main-round
 /// row keeps the same prime prefix and a positive schema
 /// stamp (contrast the forced-final row's schema 0 above).
 /// The six-reads-plus-re-read shape mirrors
 /// `reread_after_diet_truncation_is_excused`.
 #[tokio::test]
-async fn t5e_diet_rewrite_stamps_true_on_rewriting_round() {
+async fn t5e_diet_stamp_stays_false_under_append_only_shaping() {
     let root = tempdir("loop-t5e-diet");
     let h = harness_with_big_files(&root).await;
     let prep = prep_for(&h).await;
@@ -5131,8 +5136,8 @@ async fn t5e_diet_rewrite_stamps_true_on_rewriting_round() {
         "no diet rewrite can precede the first sends"
     );
     assert!(
-        rows[6].diet_rewrote_before_send,
-        "the seventh send follows a diet rewrite of the oldest retained result"
+        rows.iter().all(|row| !row.diet_rewrote_before_send),
+        "append-only shaping: no send rewrites already-sent retained history"
     );
     let prime0 = rows[0].prompt_prime_bytes.expect("prime stamped");
     for row in &rows {
