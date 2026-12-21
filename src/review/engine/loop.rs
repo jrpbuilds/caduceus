@@ -1631,14 +1631,18 @@ pub async fn run_finder_loop_with<C: ChatClient, E: ToolExecutor + 'static>(
         // request build above and accounting below); includes
         // in-client retries/backoff sleeps and ladder resends.
         let send_start = Instant::now();
-        let response: ChatResponse = match super::finder::complete_with_deadline(
+        let send_outcome = super::finder::complete_with_deadline(
             client,
             request,
             inputs.cancel.clone(),
             budgets.deadline,
         )
-        .await
-        {
+        .await;
+        // Accumulate before the match (mirrors forced-final):
+        // an aborted or failed send is still a real send whose
+        // elapsed time belongs in the aggregate.
+        taps.model_send_ms = taps.model_send_ms.saturating_add(elapsed_ms(send_start));
+        let response: ChatResponse = match send_outcome {
             Ok(response) => response,
             Err(error) => {
                 // Deadline race lost (#829 I1): exhaustion by
@@ -1661,7 +1665,6 @@ pub async fn run_finder_loop_with<C: ChatClient, E: ToolExecutor + 'static>(
                 ));
             }
         };
-        taps.model_send_ms = taps.model_send_ms.saturating_add(elapsed_ms(send_start));
         if !response.model.is_empty() {
             model_used = truncate_bytes(&response.model, MAX_MODEL_NAME_BYTES);
         }
