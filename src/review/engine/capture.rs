@@ -79,9 +79,28 @@ use crate::review::{
 /// serde-defaulted, visibility only); v14 adds the #682
 /// per-stage usage/USD legs on the run meta (finder pooled /
 /// verifier / synth token aggregates plus per-stage judged
-/// micro, serde-defaulted, visibility only); the current
-/// assignment is 14.
-pub const CAPTURE_SCHEMA_VERSION: u32 = 14;
+/// micro, serde-defaulted, visibility only); v15 adds the
+/// H0-ECHO timing/retry echoes (CAD-191, visibility only):
+/// per-lane `tool_exec_ms`/`model_send_ms`/`batch_saving_ms`
+/// (`Option`, `Some(0)` = echoed measured zero on launched
+/// lanes, absent = pre-bump) plus `tool_rounds` on the stats
+/// rows, per-run `prep_ms`/`prep_listing_ms`/`prep_fetch_ms`/
+/// `verifier_ms`/`synth_ms` stage walls (`Option`: absent =
+/// stage never entered or unmeasured) and the closed-set
+/// `route_class` echo on the record, and per-response
+/// `http_attempts`/`retry_sleep_ms` on the usage rows
+/// (serde-defaulted, skip-at-default); v15 also carries
+/// the J-7d two-hash template stamps (`system_template_sha256`
+/// on the record, `system_message_sha256` on each stats row;
+/// serde-defaulted, skip-at-empty — empty = pre-stamp
+/// cohort, read as `hash_unavailable` by the aggregator);
+/// v15 also carries the minimal PR-H5a provenance stamps
+/// (`worker_binary_sha256` stamped at assembly from the
+/// assembling process's own exe, `image_digest` host-stamped
+/// under OCI at envelope persist; both serde-defaulted
+/// `Option`, absent = unstamped / no image in regime);
+/// the current assignment is 15.
+pub const CAPTURE_SCHEMA_VERSION: u32 = 15;
 /// Capture directory name under the daemon state dir.
 /// The store and the retention prune leg consume this
 /// const; the snapshot exclusion pins the same literal
@@ -241,6 +260,96 @@ pub struct CaptureRecord {
     pub head_sha: String,
     #[serde(default)]
     pub merge_base_sha: String,
+    /// Prep stage wall (ms) and its listing-vs-fetch split
+    /// (H0-ECHO estimators; fetch = per-file `diff_file` awaits
+    /// plus in-loop cap classification/parsing). `None` =
+    /// unmeasured (pre-bump row, or prep timings never threaded
+    /// — e.g. a container capture the host did not stamp).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prep_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prep_listing_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prep_fetch_ms: Option<u64>,
+    /// Verifier stage wall (ms) around the whole
+    /// `verify_clusters` call. `None` = stage never entered
+    /// (gate off, empty verifiable set, pre-entry deadline).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verifier_ms: Option<u64>,
+    /// Synth stage wall (ms) around `run_synth` (includes its
+    /// post-response scrub/gates). `None` = synth never
+    /// launched (`no_call` F5/F6 fallbacks).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub synth_ms: Option<u64>,
+    /// Endpoint-class route echo: closed classifier over the
+    /// configured gateway base URL (`"local"` | `"private"` |
+    /// `"public"`); empty = unstamped (no base URL in scope).
+    /// Never the raw URL/host.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub route_class: String,
+    /// Run-level template stamp (J-7d, v15): sha256 hex over
+    /// the lane-invariant template bytes (core pack ‖ schema
+    /// section, exactly as assembled in `build_messages`) —
+    /// the H0-AGG no-pooling cell axis. Empty = unstamped
+    /// (pre-stamp cohort; the aggregator reads it as
+    /// `hash_unavailable`, never pooled with stamped rows).
+    /// Lane focus and the operator instruction are excluded
+    /// by construction. Stamped by both assemblies (the
+    /// bytes are compile-time constants of this binary, so
+    /// assembly-time stamping equals prime-build stamping).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub system_template_sha256: String,
+    /// Provenance stamp (PR-H5a minimal, v15): sha256 hex of
+    /// the binary that ran this review, stamped at assembly
+    /// by the assembling process itself — the worker under
+    /// OCI (assembly runs in the container), the daemon
+    /// in-process (one binary serves both roles there). The
+    /// host persist seam never overwrites it: a daemon-side
+    /// re-stamp under OCI would record the wrong binary in
+    /// exactly the skew case provenance exists to catch.
+    /// `None` = unstamped (pre-stamp row, or exe unreadable
+    /// at stamp time — never fabricated).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker_binary_sha256: Option<String>,
+    /// Acquired OCI image identity (PR-H5a minimal, v15):
+    /// the runtime-inspection image id of the image the
+    /// worker ran in, host-stamped at envelope persist from
+    /// the executor's acquisition facts. Distinct from the
+    /// configured image pin (never guessed from config).
+    /// `None` in-process (no image in regime), on
+    /// pre-stamp rows, and whenever no acquired digest was
+    /// threaded to the persist seam.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_digest: Option<String>,
+}
+
+/// Process-lifetime cache for [`worker_binary_sha256`]: the
+/// running binary cannot change identity under a live
+/// process, so the exe is hashed once per process.
+fn worker_binary_sha256_cached() -> Option<String> {
+    use std::sync::OnceLock;
+    static CACHE: OnceLock<Option<String>> = OnceLock::new();
+    CACHE.get_or_init(worker_binary_sha256_uncached).clone()
+}
+
+/// Streaming sha256 hex of the current executable, `None`
+/// on any IO failure (stamp degrades to unstamped, never
+/// fails the capture).
+fn worker_binary_sha256_uncached() -> Option<String> {
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+    let exe = std::env::current_exe().ok()?;
+    let mut file = std::fs::File::open(exe).ok()?;
+    let mut hasher = Sha256::new();
+    let mut buffer = [0u8; 64 * 1024];
+    loop {
+        match file.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(read) => hasher.update(&buffer[..read]),
+            Err(_) => return None,
+        }
+    }
+    Some(hex::encode(hasher.finalize()))
 }
 
 /// Leg-weight reporting stage in force until the enforcement
@@ -368,6 +477,8 @@ pub struct CaptureLaneLoopStats {
     pub results_truncated: u32,
     pub token_nudge_50_fired: bool,
     pub token_nudge_80_fired: bool,
+    /// v9 (L4-S2); serde-defaulted so pre-v9 rows decode (E1).
+    #[serde(default)]
     pub pool_nudge_fired: bool,
     pub final_pass_ran: bool,
     pub final_pass_completion_tokens: Option<u32>,
@@ -393,6 +504,50 @@ pub struct CaptureLaneLoopStats {
     pub cache_read_tokens: u64,
     #[serde(default)]
     pub input_leg_tokens: u64,
+    /// Summed wall time of executed `execute_tool` awaits in
+    /// this lane (ms; malformed-args and stubbed calls
+    /// excluded). `Some(_)` on every launched Ok lane
+    /// (`Some(0)` when nothing was timed — single-shot lanes);
+    /// absent/`None` = pre-bump/not-echoed, never measured 0.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_exec_ms: Option<u64>,
+    /// Summed wall time of `client.complete()` awaits in this
+    /// lane (ms), loop rounds + forced-final pass; includes
+    /// in-client HTTP retries/backoff sleeps (the sleep share
+    /// is disclosed per response by `retry_sleep_ms`). Same
+    /// presence rule as `tool_exec_ms`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_send_ms: Option<u64>,
+    /// Exact-path batch-saving numerator (H0-AGG E2): Σ over
+    /// tool-bearing rounds of (Σ executed durations − max
+    /// executed duration) in this lane (ms), computed from the
+    /// real measured per-call durations of each serially
+    /// executed round — the wall the round would have saved
+    /// under execution-only batching. A one-call round saves
+    /// exactly 0 at any tool share. `Some(0)` = echoed, zero
+    /// saving (all batches size 1, or no call ever executed);
+    /// absent/`None` = not echoed (pre-bump row).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub batch_saving_ms: Option<u64>,
+    /// Rounds in this lane that executed ≥1 tool call (E2
+    /// denominator companion; batch-1 rounds count). `0` =
+    /// none executed (single-shot lanes, pre-bump rows).
+    #[serde(default, skip_serializing_if = "u32_is_zero")]
+    pub tool_rounds: u32,
+    /// Per-lane system-message stamp (J-7d, v15): sha256 hex
+    /// over core pack + lane-focus segment + schema section
+    /// for this lane, stamped at prime-build (operator
+    /// instruction excluded by construction). Empty =
+    /// unstamped (pre-stamp cohort / tap default; the
+    /// aggregator reads it as `hash_unavailable`).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub system_message_sha256: String,
+}
+
+/// `skip_serializing_if` predicate for the v15 `tool_rounds`
+/// field (mirror of the `review/mod.rs` T5 predicates).
+fn u32_is_zero(value: &u32) -> bool {
+    *value == 0
 }
 
 impl CaptureLaneLoopStats {
@@ -451,6 +606,11 @@ impl CaptureLaneLoopStats {
             examined_priority_count: 0,
             cache_read_tokens: 0,
             input_leg_tokens: 0,
+            tool_exec_ms: stats.tool_exec_ms,
+            model_send_ms: stats.model_send_ms,
+            batch_saving_ms: stats.batch_saving_ms,
+            tool_rounds: stats.tool_rounds,
+            system_message_sha256: stats.system_message_sha256.clone(),
         }
     }
 }
@@ -676,6 +836,19 @@ pub struct CaptureAssembly<'a> {
     pub pull_request: u64,
     pub head_sha: String,
     pub merge_base_sha: String,
+    /// H0-ECHO prep timings sidecar (threaded from the
+    /// daemon-side `build_prep_timed` call; never on the prep
+    /// bundle itself). `None` = unmeasured.
+    pub prep_timings: Option<super::prep::PrepTimings>,
+    /// H0-ECHO verifier stage wall (ms); `None` = the stage
+    /// never entered.
+    pub verifier_ms: Option<u64>,
+    /// H0-ECHO synth stage wall (ms); `None` = synth never
+    /// launched.
+    pub synth_ms: Option<u64>,
+    /// H0-ECHO closed-set route echo (host value authoritative
+    /// under OCI; see `llm::client::route_class`).
+    pub route_class: String,
 }
 
 impl std::fmt::Debug for CaptureAssembly<'_> {
@@ -1003,6 +1176,22 @@ pub fn assemble_capture(input: CaptureAssembly<'_>) -> CaptureRecord {
         pull_request: input.pull_request,
         head_sha: input.head_sha,
         merge_base_sha: input.merge_base_sha,
+        prep_ms: input.prep_timings.map(|timings| timings.prep_ms),
+        prep_listing_ms: input.prep_timings.map(|timings| timings.prep_listing_ms),
+        prep_fetch_ms: input.prep_timings.map(|timings| timings.prep_fetch_ms),
+        verifier_ms: input.verifier_ms,
+        synth_ms: input.synth_ms,
+        route_class: input.route_class,
+        // J-7d template stamp: pure function of this
+        // binary's template constants (see the field doc).
+        system_template_sha256: super::finder::system_template_sha256(),
+        // PR-H5a minimal provenance: this process ran the
+        // engine (daemon in-process, worker under OCI), so
+        // its own exe is the worker binary. The image
+        // digest is host-known and stamped at envelope
+        // persist; assembly never guesses it.
+        worker_binary_sha256: worker_binary_sha256_cached(),
+        image_digest: None,
     }
 }
 
@@ -1041,6 +1230,12 @@ pub struct PartialCaptureAssembly<'a> {
     /// recorded verbatim onto the record.
     pub leg_weight_stage: String,
     pub leg_weight_stamp: LegWeightStamp,
+    /// H0-ECHO prep timings sidecar; `None` = unmeasured.
+    /// Verifier/synth walls are `None` by construction on the
+    /// partial path (the stages never ran) and are not threaded.
+    pub prep_timings: Option<super::prep::PrepTimings>,
+    /// H0-ECHO closed-set route echo, when derivable.
+    pub route_class: String,
 }
 
 impl std::fmt::Debug for PartialCaptureAssembly<'_> {
@@ -1143,6 +1338,23 @@ pub fn assemble_partial_capture(input: PartialCaptureAssembly<'_>) -> CaptureRec
         pull_request: 0,
         head_sha: String::new(),
         merge_base_sha: String::new(),
+        prep_ms: input.prep_timings.map(|timings| timings.prep_ms),
+        prep_listing_ms: input.prep_timings.map(|timings| timings.prep_listing_ms),
+        prep_fetch_ms: input.prep_timings.map(|timings| timings.prep_fetch_ms),
+        verifier_ms: None,
+        synth_ms: None,
+        route_class: input.route_class,
+        // J-7d template stamp: same binary-constant stamp
+        // as the completed path (completed lanes built
+        // their prime from these bytes); per-lane message
+        // stamps ride the tapped stats rows.
+        system_template_sha256: super::finder::system_template_sha256(),
+        // PR-H5a partial rule: the assembling process ran
+        // the completed lanes, so it stamps its own exe
+        // (worker-side partial = worker hash, never a
+        // surviving host's); unreadable exe = unstamped.
+        worker_binary_sha256: worker_binary_sha256_cached(),
+        image_digest: None,
     }
 }
 

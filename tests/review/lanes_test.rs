@@ -229,6 +229,8 @@ fn json_response(body: &str) -> ChatResponse {
         usage: None,
         model: "fake-model".to_string(),
         finish_reason: Some("stop".to_string()),
+        http_attempts: 0,
+        retry_sleep_ms: 0,
     }
 }
 
@@ -254,6 +256,8 @@ fn usage_response(body: &str, total: u64) -> ChatResponse {
         }),
         model: "fake-model".to_string(),
         finish_reason: Some("stop".to_string()),
+        http_attempts: 0,
+        retry_sleep_ms: 0,
     }
 }
 
@@ -294,6 +298,8 @@ fn tool_call_response(
         }),
         model: "fake-model".to_string(),
         finish_reason: Some("tool_calls".to_string()),
+        http_attempts: 0,
+        retry_sleep_ms: 0,
     }
 }
 
@@ -319,6 +325,8 @@ fn usage_response_modelled(body: &str, model: &str, prompt: u64, completion: u64
         }),
         model: model.to_string(),
         finish_reason: Some("stop".to_string()),
+        http_attempts: 0,
+        retry_sleep_ms: 0,
     }
 }
 
@@ -354,6 +362,8 @@ fn tool_response_with_usage(
         }),
         model: "ceiling-model".to_string(),
         finish_reason: Some("tool_calls".to_string()),
+        http_attempts: 0,
+        retry_sleep_ms: 0,
     }
 }
 
@@ -481,6 +491,7 @@ fn inputs(cfg: &Config) -> EngineInputs<'_> {
         budgets: caduceus::review::engine::r#loop::LoopBudgets::default(),
         started_at: None,
         finished_at: None,
+        prep_timings: None,
     }
 }
 
@@ -3354,6 +3365,8 @@ impl ChatClient for GatedFake {
                     usage: None,
                     model: String::new(),
                     finish_reason: Some("stop".to_string()),
+                    http_attempts: 0,
+                    retry_sleep_ms: 0,
                 })
             });
         }
@@ -3414,6 +3427,8 @@ fn p18_usage_response(body: &str, model: &str, prompt_tokens: u64) -> ChatRespon
         }),
         model: model.to_string(),
         finish_reason: Some("stop".to_string()),
+        http_attempts: 0,
+        retry_sleep_ms: 0,
     }
 }
 

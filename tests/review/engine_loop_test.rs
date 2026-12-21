@@ -29,7 +29,7 @@ mod fixtures;
 
 use fixtures::refusal_response;
 use fixtures::tempdir;
-use fixtures::FakeClient;
+use fixtures::{FakeClient, FakeStep};
 use std::path::Path;
 use std::process::Command;
 use std::sync::Mutex;
@@ -87,6 +87,8 @@ fn synth_empty_finder() -> ChatResponse {
         usage: None,
         model: "fake-model".to_string(),
         finish_reason: Some("stop".to_string()),
+        http_attempts: 0,
+        retry_sleep_ms: 0,
     }
 }
 
@@ -110,6 +112,8 @@ fn synth_fallback_response() -> ChatResponse {
         usage: None,
         model: String::new(),
         finish_reason: Some("stop".to_string()),
+        http_attempts: 0,
+        retry_sleep_ms: 0,
     }
 }
 
@@ -121,6 +125,8 @@ fn json_response(body: &str) -> ChatResponse {
         usage: None,
         model: "fake-model".to_string(),
         finish_reason: Some("stop".to_string()),
+        http_attempts: 0,
+        retry_sleep_ms: 0,
     }
 }
 
@@ -142,6 +148,8 @@ fn tool_response(id: &str, name: &str, arguments: &str) -> ChatResponse {
         usage: None,
         model: "fake-model".to_string(),
         finish_reason: Some("tool_calls".to_string()),
+        http_attempts: 0,
+        retry_sleep_ms: 0,
     }
 }
 
@@ -377,6 +385,7 @@ fn inputs<'a>(cfg: &'a Config, budgets: LoopBudgets) -> EngineInputs<'a> {
         budgets,
         started_at: None,
         finished_at: None,
+        prep_timings: None,
     }
 }
 
@@ -1571,6 +1580,8 @@ async fn reformatted_multicall_round_still_matches() {
             usage: None,
             model: "fake-model".to_string(),
             finish_reason: Some("tool_calls".to_string()),
+            http_attempts: 0,
+            retry_sleep_ms: 0,
         }
     }
     let root = tempdir("loop-reformatted-multicall");
@@ -4656,6 +4667,8 @@ impl ChatClient for FailAfterClient {
                     usage: None,
                     model: "fake-model".to_string(),
                     finish_reason: Some("stop".to_string()),
+                    http_attempts: 0,
+                    retry_sleep_ms: 0,
                 })
             });
         }
@@ -5555,5 +5568,532 @@ async fn loop_all_dropped_repair_echoes_reply_before_note() {
     assert!(
         note.contains("invalid_candidate: t000"),
         "all-dropped reasons ride in the note after the echo: {note}"
+    );
+}
+
+// --- H0-ECHO pins (CAD-191, design §6/§A.7) ---
+
+fn echo_usage() -> Option<TokenUsage> {
+    Some(TokenUsage {
+        prompt_tokens: Some(20),
+        completion_tokens: Some(5),
+        total_tokens: Some(25),
+        ..Default::default()
+    })
+}
+
+fn echo_tool_response(calls: &[&str], http_attempts: u32, retry_sleep_ms: u64) -> ChatResponse {
+    echo_read_response(
+        &calls
+            .iter()
+            .map(|id| (*id, "src/main.rs"))
+            .collect::<Vec<_>>(),
+        http_attempts,
+        retry_sleep_ms,
+    )
+}
+
+fn echo_read_response(
+    calls: &[(&str, &str)],
+    http_attempts: u32,
+    retry_sleep_ms: u64,
+) -> ChatResponse {
+    ChatResponse {
+        content: None,
+        tool_calls: calls
+            .iter()
+            .map(|(id, path)| ToolCall {
+                id: id.to_string(),
+                name: "read_file".to_string(),
+                arguments: format!("{{\"path\":\"{path}\"}}"),
+            })
+            .collect(),
+        usage: echo_usage(),
+        model: "fake-model".to_string(),
+        finish_reason: Some("tool_calls".to_string()),
+        raw_message: None,
+        http_attempts,
+        retry_sleep_ms,
+    }
+}
+
+fn lane_stats<'a>(
+    capture: &'a caduceus::review::engine::capture::CaptureRecord,
+    needle: &str,
+) -> &'a CaptureLaneLoopStats {
+    capture
+        .finder_lane_loop_stats
+        .iter()
+        .find(|row| row.lane.contains(needle))
+        .unwrap_or_else(|| panic!("lane row containing {needle:?}"))
+}
+
+/// E4: reconcile — per-lane aggregates never exceed the lane
+/// wall (here bounded by the whole engine wall measured
+/// in-test); stage walls are `None` when never entered.
+#[tokio::test]
+async fn e4_lane_aggregates_reconcile_within_engine_wall() {
+    let root = tempdir("echo-e4-reconcile");
+    let h = harness(&root).await;
+    let prep = prep_for(&h).await;
+    let client =
+        FakeClient::laned_with_delay(vec![], vec![], vec![], vec![], Duration::from_millis(25));
+    let wall_start = Instant::now();
+    let (_result, capture) = run_engine(
+        &client,
+        &prep,
+        &h.tools,
+        &inputs(&h.cfg, LoopBudgets::default()),
+    )
+    .await
+    .expect("engine run");
+    let wall_ms = u64::try_from(wall_start.elapsed().as_millis()).unwrap_or(u64::MAX);
+    assert_eq!(
+        capture.finder_lane_loop_stats.len(),
+        3,
+        "all lanes launched"
+    );
+    for row in &capture.finder_lane_loop_stats {
+        let tool = row.tool_exec_ms.expect("launched lane echoes tool ms");
+        let send = row.model_send_ms.expect("launched lane echoes send ms");
+        assert_eq!(tool, 0, "no tool calls scripted: {}", row.lane);
+        assert!(send >= 25, "delayed send timed: {} send={send}", row.lane);
+        assert!(
+            tool.saturating_add(send) <= wall_ms,
+            "lane {} parts {tool}+{send} exceed engine wall {wall_ms}",
+            row.lane
+        );
+        assert!(
+            row.batch_saving_ms.is_some(),
+            "presence baseline: {}",
+            row.lane
+        );
+    }
+    assert_eq!(
+        capture.verifier_ms, None,
+        "empty verifiable set: no stage wall"
+    );
+    assert_eq!(
+        capture.synth_ms, None,
+        "empty findings: synth never launched"
+    );
+    assert_eq!(capture.prep_ms, None, "helper inputs carry no prep timings");
+}
+
+/// E6: fake parity — a fake `ChatClient` setting the carrier
+/// transport fields lands them on the finder `TokenUsage`
+/// rows, in ordinary rounds and in the forced-final pass.
+#[tokio::test]
+async fn e6_fake_carrier_stamps_land_on_usage_rows() {
+    let root = tempdir("echo-e6-parity");
+    let h = harness(&root).await;
+    let prep = prep_for(&h).await;
+    let mut round_two = json_response("{\"findings\":[]}");
+    round_two.usage = echo_usage();
+    round_two.http_attempts = 1;
+    let client = FakeClient::laned(
+        vec![echo_tool_response(&["c1"], 3, 12), round_two],
+        vec![],
+        vec![],
+        vec![],
+    );
+    let (_result, capture) = run_engine(
+        &client,
+        &prep,
+        &h.tools,
+        &inputs(&h.cfg, LoopBudgets::default()),
+    )
+    .await
+    .expect("engine run");
+    let lane = capture
+        .finder_lane_usage_responses
+        .iter()
+        .find(|row| row.lane.contains("correctness"))
+        .expect("correctness lane usage");
+    let first = lane.usage_responses[0].as_ref().expect("round 1 usage");
+    assert_eq!(first.http_attempts, 3);
+    assert_eq!(first.retry_sleep_ms, 12);
+    let second = lane.usage_responses[1].as_ref().expect("round 2 usage");
+    assert_eq!(second.http_attempts, 1);
+    assert_eq!(second.retry_sleep_ms, 0);
+
+    // Forced-final pass: max_calls = 0 breaks before any execute,
+    // then the final send stamps from its own carrier fields.
+    let budgets = LoopBudgets {
+        max_calls: 0,
+        ..Default::default()
+    };
+    let mut final_response = json_response("{\"findings\":[]}");
+    final_response.usage = echo_usage();
+    final_response.http_attempts = 2;
+    final_response.retry_sleep_ms = 5;
+    let client = FakeClient::laned(
+        vec![echo_tool_response(&["c1"], 3, 12), final_response],
+        vec![],
+        vec![],
+        vec![],
+    );
+    let (_result, capture) = run_engine(&client, &prep, &h.tools, &inputs(&h.cfg, budgets))
+        .await
+        .expect("engine run with forced final");
+    let lane = capture
+        .finder_lane_usage_responses
+        .iter()
+        .find(|row| row.lane.contains("correctness"))
+        .expect("correctness lane usage");
+    let final_row = lane.usage_responses.last().expect("final usage row");
+    let final_row = final_row.as_ref().expect("final usage present");
+    assert_eq!(final_row.http_attempts, 2, "forced-final carrier stamped");
+    assert_eq!(final_row.retry_sleep_ms, 5);
+    // E18 (idx-0 half): breaking before the first execute folds
+    // nothing — no tool round counted, echoed-zero aggregates.
+    let stats = lane_stats(&capture, "correctness");
+    assert_eq!(stats.tool_rounds, 0);
+    assert_eq!(stats.batch_saving_ms, Some(0));
+    assert_eq!(stats.tool_exec_ms, Some(0));
+    assert_eq!(stats.stubbed_calls, 1);
+}
+
+/// E7 + E19 (single-shot half): single-shot lanes stamp the
+/// presence baseline — timed `model_send_ms` summed over both
+/// repair attempts, `Some(0)` tool aggregates, `tool_rounds` 0.
+#[tokio::test]
+async fn e7_single_shot_lane_presence_baseline() {
+    let root = tempdir("echo-e7-single");
+    let h = harness(&root).await;
+    let prep = prep_for(&h).await;
+    let dropped = json_response("{\"findings\":[{\"title\":\"x\"}]}");
+    let client = FakeClient::laned_steps(
+        vec![
+            FakeStep::SleepOk(30, dropped),
+            FakeStep::Ok(json_response("{\"findings\":[]}")),
+        ],
+        vec![],
+        vec![],
+        vec![],
+    );
+    let single_inputs = EngineInputs {
+        voice_cfg: &h.cfg,
+        secret: None,
+        instruction: None,
+        model: "fake-model".to_string(),
+        verifier_model: "fake-verifier".to_string(),
+        cancel: None,
+        use_tools: false,
+        budgets: LoopBudgets::default(),
+        started_at: None,
+        finished_at: None,
+        prep_timings: None,
+    };
+    let (_result, capture) = run_engine(&client, &prep, &h.tools, &single_inputs)
+        .await
+        .expect("engine run");
+    let stats = lane_stats(&capture, "correctness");
+    let send_ms = stats.model_send_ms.expect("single-shot send echoed");
+    assert!(
+        send_ms >= 30,
+        "30ms scripted send lands in model_send_ms: {send_ms}"
+    );
+    assert_eq!(stats.tool_exec_ms, Some(0));
+    assert_eq!(stats.batch_saving_ms, Some(0));
+    assert_eq!(stats.tool_rounds, 0);
+    // Wire half: zero aggregates serialise explicitly (`Some(0)`
+    // is present), `tool_rounds: 0` stays absent at default.
+    let text = serde_json::to_string(&capture).expect("serialise capture");
+    assert!(text.contains("\"tool_exec_ms\":0"), "{text}");
+    assert!(!text.contains("\"tool_rounds\""), "{text}");
+}
+
+/// E9: blind `None` responses carry no transport stamp and
+/// leave row counts untouched; entered stages still wall-time.
+#[tokio::test]
+async fn e9_blind_none_responses_carry_no_stamp() {
+    let root = tempdir("echo-e9-blind");
+    let h = harness(&root).await;
+    let prep = prep_for(&h).await;
+    let client = FakeClient::laned(
+        vec![json_response(FINDING_JSON)],
+        vec![],
+        vec![],
+        vec![verifier_confirmed()],
+    );
+    let (_result, capture) = run_engine(
+        &client,
+        &prep,
+        &h.tools,
+        &inputs(&h.cfg, LoopBudgets::default()),
+    )
+    .await
+    .expect("engine run");
+    assert!(
+        !capture.verifier_usage_responses.is_empty(),
+        "verifier rows exist for the confirmed finding"
+    );
+    assert!(
+        capture.verifier_usage_responses.iter().all(Option::is_none),
+        "blind verifier responses stay None"
+    );
+    assert!(capture.verifier_ms.is_some(), "verifier stage entered");
+    assert!(capture.synth_ms.is_some(), "synth stage launched");
+    let text = serde_json::to_string(&capture).expect("serialise capture");
+    assert!(!text.contains("http_attempts"), "no stamp anywhere: {text}");
+    assert!(
+        !text.contains("retry_sleep_ms"),
+        "no stamp anywhere: {text}"
+    );
+}
+
+/// E16 + E19 (loop half): two tool-bearing rounds fold exact
+/// per-round semantics — `tool_rounds` counts both rounds,
+/// batch saving is the Σ−max counterfactual over real
+/// executed durations (multi-call round saves, one-call round
+/// saves exactly 0), and every reconcile inequality holds.
+/// (Exact-ms equality needs a production tool-delay seam that
+/// does not exist; the formula is pinned structurally here
+/// and exactly-zero for batch-1 shapes in E17/E18.)
+#[tokio::test]
+async fn e16_tool_rounds_and_batch_saving_fold() {
+    let root = tempdir("echo-e16-fold");
+    // Big-file reads (1200 lines each) keep every executed call
+    // above the 1ms truncation grain, so the Σ−max saving over
+    // the 3-call round is measurably positive.
+    let h = harness_with_big_files(&root).await;
+    let prep = prep_for(&h).await;
+    let client = FakeClient::laned(
+        vec![
+            echo_read_response(
+                &[
+                    ("a", "src/big0.txt"),
+                    ("b", "src/big1.txt"),
+                    ("c", "src/big2.txt"),
+                ],
+                1,
+                0,
+            ),
+            echo_read_response(&[("d", "src/big3.txt")], 1, 0),
+            json_response("{\"findings\":[]}"),
+        ],
+        vec![],
+        vec![],
+        vec![],
+    );
+    let (_result, capture) = run_engine(
+        &client,
+        &prep,
+        &h.tools,
+        &inputs(&h.cfg, LoopBudgets::default()),
+    )
+    .await
+    .expect("engine run");
+    let stats = lane_stats(&capture, "correctness");
+    assert_eq!(stats.tool_rounds, 2, "both rounds executed tools");
+    assert_eq!(stats.rounds_run, 3, "two tool rounds + final findings send");
+    let saving = stats.batch_saving_ms.expect("saving echoed");
+    let exec = stats.tool_exec_ms.expect("tool exec echoed");
+    assert!(stats.model_send_ms.is_some());
+    assert!(
+        saving > 0,
+        "3-call round saves (Σ−max of real reads): {saving}"
+    );
+    assert!(saving <= exec, "E19: saving {saving} <= tool_exec {exec}");
+    assert!(stats.tool_rounds <= stats.rounds_run, "E19");
+    assert!(stats.tool_rounds <= stats.executed_calls, "E19");
+    assert_eq!(stats.executed_calls, 4);
+}
+
+/// E18 (mid-round halves): a Calls break mid-round folds only
+/// the executed subset; a ToolBytes break after one executed
+/// call folds a batch-1 round (saving exactly `Some(0)`).
+#[tokio::test]
+async fn e18_partial_round_folds_executed_subset() {
+    let root = tempdir("echo-e18-partial");
+    let h = harness(&root).await;
+    let prep = prep_for(&h).await;
+
+    let budgets = LoopBudgets {
+        max_calls: 2,
+        ..Default::default()
+    };
+    let client = FakeClient::laned(
+        vec![
+            echo_tool_response(&["a", "b", "c"], 1, 0),
+            json_response("{\"findings\":[]}"),
+        ],
+        vec![],
+        vec![],
+        vec![],
+    );
+    let (_result, capture) = run_engine(&client, &prep, &h.tools, &inputs(&h.cfg, budgets))
+        .await
+        .expect("engine run (calls break)");
+    let stats = lane_stats(&capture, "correctness");
+    assert_eq!(stats.tool_rounds, 1, "executed subset counts as one round");
+    assert_eq!(stats.executed_calls, 2);
+    assert_eq!(stats.stubbed_calls, 1, "third call stubbed by the break");
+    let saving = stats.batch_saving_ms.expect("saving echoed");
+    let exec = stats.tool_exec_ms.expect("tool exec echoed");
+    assert!(saving <= exec, "subset fold reconciles: {saving} <= {exec}");
+
+    let budgets = LoopBudgets {
+        max_tool_bytes: 10,
+        ..Default::default()
+    };
+    let client = FakeClient::laned(
+        vec![
+            echo_tool_response(&["a", "b", "c"], 1, 0),
+            json_response("{\"findings\":[]}"),
+        ],
+        vec![],
+        vec![],
+        vec![],
+    );
+    let (_result, capture) = run_engine(&client, &prep, &h.tools, &inputs(&h.cfg, budgets))
+        .await
+        .expect("engine run (tool-bytes break)");
+    let stats = lane_stats(&capture, "correctness");
+    assert_eq!(stats.tool_rounds, 1, "one executed call = one tool round");
+    assert_eq!(
+        stats.batch_saving_ms,
+        Some(0),
+        "batch-1 subset saves exactly zero"
+    );
+    assert_eq!(stats.executed_calls, 1);
+}
+
+/// E22 (J-7d): engine captures stamp both hashes at
+/// prime-build — template at run level, message per lane
+/// (tool-loop and single-shot lanes alike) — recomputed
+/// exactly from the assembled system bytes, with the
+/// operator instruction excluded: an instructed prime
+/// hashes to the same stamps as an uninstructed one, and
+/// never to the hash of the instructed system text.
+#[tokio::test]
+async fn e22_hash_stamps_at_prime_build_operator_excluded() {
+    use caduceus::review::engine::finder::{
+        build_messages, system_message_sha256, system_template_sha256,
+    };
+    use caduceus::review::engine::lanes::{CORRECTNESS_LANE, SECURITY_LANE};
+    use sha2::{Digest, Sha256};
+
+    fn sha256_hex(text: &str) -> String {
+        hex::encode(Sha256::digest(text.as_bytes()))
+    }
+    fn system_of(messages: &[caduceus::llm::types::ChatMessage]) -> &str {
+        messages[0]
+            .content
+            .as_deref()
+            .expect("prime system message carries content")
+    }
+
+    let root = tempdir("echo-e22-stamps");
+    let h = harness(&root).await;
+    let prep = prep_for(&h).await;
+
+    // Recomputation baseline: with no operator instruction
+    // the assembled system is exactly core‖focus‖schema, so
+    // its sha256 is the per-lane stamp. With an instruction
+    // the assembled system changes (and hashes differently)
+    // while the stamp helper does not move.
+    let plain = build_messages(&prep, None, None, &CORRECTNESS_LANE);
+    assert_eq!(
+        sha256_hex(system_of(&plain)),
+        system_message_sha256(&CORRECTNESS_LANE),
+        "message stamp is sha256 over the assembled system bytes"
+    );
+    let instructed_prime = build_messages(
+        &prep,
+        None,
+        Some("operator secret instruction"),
+        &CORRECTNESS_LANE,
+    );
+    assert_ne!(
+        system_of(&instructed_prime),
+        system_of(&plain),
+        "the operator instruction really is spliced into the prime"
+    );
+    assert_ne!(
+        sha256_hex(system_of(&instructed_prime)),
+        system_message_sha256(&CORRECTNESS_LANE),
+        "stamp never hashes the instructed system text"
+    );
+
+    // Instructed tool-loop run: both stamps populated.
+    let mut instructed = inputs(&h.cfg, LoopBudgets::default());
+    instructed.instruction = Some("operator secret instruction".to_string());
+    let client = FakeClient::laned(
+        vec![json_response("{\"findings\":[]}")],
+        vec![],
+        vec![],
+        vec![],
+    );
+    let (_result, instructed_capture) = run_engine(&client, &prep, &h.tools, &instructed)
+        .await
+        .expect("instructed engine run");
+    assert_eq!(
+        instructed_capture.system_template_sha256,
+        system_template_sha256()
+    );
+    assert_eq!(
+        lane_stats(&instructed_capture, "correctness").system_message_sha256,
+        system_message_sha256(&CORRECTNESS_LANE)
+    );
+    assert_eq!(
+        lane_stats(&instructed_capture, "security").system_message_sha256,
+        system_message_sha256(&SECURITY_LANE),
+        "each lane stamps its own message hash"
+    );
+    assert_ne!(
+        instructed_capture.system_template_sha256,
+        lane_stats(&instructed_capture, "correctness").system_message_sha256,
+        "template and message stamps are distinct hashes"
+    );
+
+    // Uninstructed run: byte-identical stamps (the operator
+    // instruction is excluded from both hashes by rule).
+    let client = FakeClient::laned(
+        vec![json_response("{\"findings\":[]}")],
+        vec![],
+        vec![],
+        vec![],
+    );
+    let (_result, plain_capture) = run_engine(
+        &client,
+        &prep,
+        &h.tools,
+        &inputs(&h.cfg, LoopBudgets::default()),
+    )
+    .await
+    .expect("plain engine run");
+    assert_eq!(
+        plain_capture.system_template_sha256, instructed_capture.system_template_sha256,
+        "template stamp is instruction-invariant"
+    );
+    assert_eq!(
+        lane_stats(&plain_capture, "correctness").system_message_sha256,
+        lane_stats(&instructed_capture, "correctness").system_message_sha256,
+        "message stamp is instruction-invariant"
+    );
+
+    // Single-shot lanes stamp the message hash too.
+    let mut single = inputs(&h.cfg, LoopBudgets::default());
+    single.use_tools = false;
+    single.instruction = Some("operator secret instruction".to_string());
+    let client = FakeClient::laned(
+        vec![json_response("{\"findings\":[]}")],
+        vec![],
+        vec![],
+        vec![],
+    );
+    let (_result, single_capture) = run_engine(&client, &prep, &h.tools, &single)
+        .await
+        .expect("single-shot engine run");
+    assert_eq!(
+        lane_stats(&single_capture, "correctness").system_message_sha256,
+        system_message_sha256(&CORRECTNESS_LANE),
+        "single-shot lanes stamp at their prime-build too"
+    );
+    assert_eq!(
+        single_capture.system_template_sha256,
+        system_template_sha256()
     );
 }

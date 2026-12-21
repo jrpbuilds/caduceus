@@ -356,6 +356,7 @@ impl Executor for AwaitCancelExecutor {
                     disk_pressure: false,
                 },
                 result_path,
+                image_digest: None,
             })
         })
     }
@@ -371,6 +372,7 @@ fn ok_outcome(result_path: PathBuf) -> ExecutorOutcome {
             disk_pressure: false,
         },
         result_path,
+        image_digest: None,
     }
 }
 

@@ -115,6 +115,8 @@ fn json_response(body: &str) -> ChatResponse {
         }),
         model: "fake-model".to_string(),
         finish_reason: Some("stop".to_string()),
+        http_attempts: 0,
+        retry_sleep_ms: 0,
     }
 }
 
@@ -214,6 +216,7 @@ fn inputs(cfg: &Config) -> EngineInputs<'_> {
         budgets: caduceus::review::engine::r#loop::LoopBudgets::default(),
         started_at: None,
         finished_at: None,
+        prep_timings: None,
     }
 }
 

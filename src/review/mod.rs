@@ -705,6 +705,20 @@ pub struct TokenUsage {
     /// rounds only).
     #[serde(default, skip_serializing_if = "bool_is_false")]
     pub diet_rewrote_before_send: bool,
+    /// HTTP sends attributable to this one `complete()` call
+    /// (1 = first-try success; in-client retries and ladder
+    /// downgrade resends included; H0-ECHO transport echo,
+    /// stamped from the consumed response's carrier fields so
+    /// non-wire clients record the same figure). `0` = unstamped
+    /// (pre-bump row, aggregate row, fake client, blind `None` —
+    /// there is no row to stamp).
+    #[serde(default, skip_serializing_if = "u32_is_zero")]
+    pub http_attempts: u32,
+    /// Cumulative backoff sleep actually slept inside this
+    /// `complete()` call (ms). `0` = no retry slept (the
+    /// overwhelmingly common case; key absent on the wire).
+    #[serde(default, skip_serializing_if = "u64_is_zero")]
+    pub retry_sleep_ms: u64,
 }
 
 /// `skip_serializing_if` predicates for the T5 `TokenUsage`
@@ -717,7 +731,20 @@ fn bool_is_false(value: &bool) -> bool {
     !*value
 }
 
+fn u64_is_zero(value: &u64) -> bool {
+    *value == 0
+}
+
 impl TokenUsage {
+    /// Stamp one response's H0-ECHO transport echo (HTTP
+    /// attempts + retry sleep ms, carried on `ChatResponse`)
+    /// onto this usage row. Zero carrier values leave the row
+    /// at its unstamped default (key absent on the wire).
+    pub fn stamp_transport(&mut self, http_attempts: u32, retry_sleep_ms: u64) {
+        self.http_attempts = http_attempts;
+        self.retry_sleep_ms = retry_sleep_ms;
+    }
+
     /// Derive the T5d absent-leg codes for this row from its
     /// own leg presence and the total reconciliation, in the
     /// documented emission order. Unconditional (see the

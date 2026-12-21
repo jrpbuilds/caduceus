@@ -86,6 +86,8 @@ fn text_response(body: &str, model: &str) -> ChatResponse {
         usage: None,
         model: model.to_string(),
         finish_reason: Some("stop".to_string()),
+        http_attempts: 0,
+        retry_sleep_ms: 0,
     }
 }
 
@@ -376,6 +378,7 @@ fn inputs<'a>(cfg: &'a Config, budgets: LoopBudgets) -> EngineInputs<'a> {
         budgets,
         started_at: None,
         finished_at: None,
+        prep_timings: None,
     }
 }
 
@@ -422,6 +425,8 @@ async fn synth_refusal_falls_back_never_publishes_prose() {
         usage: None,
         model: "synth-x".to_string(),
         finish_reason: Some("content_filter".to_string()),
+        http_attempts: 0,
+        retry_sleep_ms: 0,
     };
     let (result, client) = run_case(
         &root,
@@ -1445,6 +1450,8 @@ fn tool_call_response(id: &str, name: &str, arguments: &str) -> ChatResponse {
         usage: None,
         model: "fake-model".to_string(),
         finish_reason: Some("tool_calls".to_string()),
+        http_attempts: 0,
+        retry_sleep_ms: 0,
     }
 }
 

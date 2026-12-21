@@ -397,6 +397,9 @@ async fn run_worker_run_with(get: &dyn Fn(&str) -> Option<String>) -> CaduceusRe
         budgets,
         started_at: Some(Utc::now()),
         finished_at: None,
+        // Prep ran host-side; its timings are host-stamped at
+        // envelope intake, never container-reported.
+        prep_timings: None,
     };
 
     let (result, capture) = run_engine(&client, &envelope.prep, &tools, &inputs).await?;
