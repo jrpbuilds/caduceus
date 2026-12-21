@@ -1019,6 +1019,50 @@ impl ReviewStore {
         })
     }
 
+    /// Unpublished rows awaiting reconciliation: every state row not
+    /// yet `Published` that has a durable completion in its current
+    /// generation, joined with that generation's newest history row
+    /// (head SHA + completion instant). Rows without a completion
+    /// publish nothing and are omitted, mirroring the history-driven
+    /// due scan. Ordered by `(repo, pr)` key for determinism.
+    pub fn pending_publications(
+        &self,
+    ) -> CaduceusResult<Vec<crate::review::finalize::PendingPublication>> {
+        self.with_shared(|store, conn| {
+            let history = store.load_history(conn)?;
+            let states = store.load_state_map(conn)?;
+            let mut newest: std::collections::BTreeMap<(String, u64), &ReviewHistoryRow> =
+                std::collections::BTreeMap::new();
+            for row in &history.rows {
+                let key = (
+                    review_state_key(&row.repository, row.pull_request),
+                    row.review_generation,
+                );
+                match newest.get(&key) {
+                    Some(current) if current.completed_at > row.completed_at => {}
+                    _ => {
+                        newest.insert(key, row);
+                    }
+                }
+            }
+            let mut pending = Vec::new();
+            for (key, state) in &states.states {
+                if state.publication_state == crate::review::PublicationState::Published {
+                    continue;
+                }
+                let Some(row) = newest.get(&(key.clone(), state.review_generation)) else {
+                    continue;
+                };
+                pending.push(crate::review::finalize::PendingPublication {
+                    state: state.clone(),
+                    head_sha: row.head_sha.clone(),
+                    completed_at: row.completed_at,
+                });
+            }
+            Ok(pending)
+        })
+    }
+
     // --- same-SHA dedup (AC5) ----------------------------------------------
 
     /// True when the exact `(repo, pr, head_sha)` is already

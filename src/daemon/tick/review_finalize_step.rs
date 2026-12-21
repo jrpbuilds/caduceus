@@ -24,7 +24,7 @@ use crate::infra::error::CaduceusResult;
 use crate::review::check_lane::{
     resolve_lane_context, run_due_check_lane_pass, run_startup_check_sweep, LaneContext,
 };
-use crate::review::{finalize_review, FinalizeOutcome};
+use crate::review::{finalize_review, reconcile_interrupted_publications, FinalizeOutcome};
 use crate::state::review::ReviewStore;
 
 /// Tick-wide finalizer counters (logged at step end).
@@ -42,6 +42,10 @@ pub struct PublicationStats {
     pub skipped: u32,
     /// Retryable failures with persisted backoff.
     pub failed_retryable: u32,
+    /// Interrupted attempts reconciled at poll head.
+    pub reconciled_interrupted: u32,
+    /// Passed verdicts unpublished past the stale threshold.
+    pub stale_pending_warned: u32,
     /// Per-entry errors (store/parse failures) — logged + counted.
     pub errors: u32,
     /// Check runs bound (created or adopted) by lane passes.
@@ -91,9 +95,14 @@ async fn poll_publication_with_ctx(
             "check startup sweep complete"
         );
     }
-    let due = review_store.due_finalizations()?;
-    let mut stats = PublicationStats::default();
     let now = chrono::Utc::now();
+    let reconciled = reconcile_interrupted_publications(review_store, now)?;
+    let due = review_store.due_finalizations()?;
+    let mut stats = PublicationStats {
+        reconciled_interrupted: reconciled.interrupted,
+        stale_pending_warned: reconciled.stale_pending_warned,
+        ..PublicationStats::default()
+    };
     for entry in &due {
         if seam {
             stats.attempted += 1;
