@@ -71,8 +71,12 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     # Draft guard (ci-opt): do not burn the full suite on draft PRs.
-    # Push and schedule events always run.
-    if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
+    # Push and schedule events always run. ready_for_review must also
+    # run the suite: that event's payload still reports draft=true
+    # (pre-transition state), so the draft check alone would skip
+    # every heavy job on a pure undraft and the run would go green
+    # on light jobs + gate alone.
+    if: github.event_name != 'pull_request' || github.event.pull_request.draft == false || github.event.action == 'ready_for_review'
     steps:
       - name: checkout
         uses: actions/checkout@v7
@@ -172,7 +176,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     # Draft guard (ci-opt): see rust-stable.
-    if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
+    if: github.event_name != 'pull_request' || github.event.pull_request.draft == false || github.event.action == 'ready_for_review'
     steps:
       - name: checkout
         uses: actions/checkout@v7
@@ -499,7 +503,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     # Draft guard (ci-opt): release build is heavyweight; see rust-stable.
-    if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
+    if: github.event_name != 'pull_request' || github.event.pull_request.draft == false || github.event.action == 'ready_for_review'
     steps:
       - name: checkout
         uses: actions/checkout@v7
@@ -626,7 +630,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     # Draft guard (ci-opt): live certification is heavyweight; see rust-stable.
-    if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
+    if: github.event_name != 'pull_request' || github.event.pull_request.draft == false || github.event.action == 'ready_for_review'
     steps:
       - name: checkout
         uses: actions/checkout@v7
