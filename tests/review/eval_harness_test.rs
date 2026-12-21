@@ -1696,6 +1696,8 @@ fn text_response(body: &str) -> ChatResponse {
         usage: None,
         model: "fake-model".to_string(),
         finish_reason: Some("stop".to_string()),
+        http_attempts: 0,
+        retry_sleep_ms: 0,
     }
 }
 

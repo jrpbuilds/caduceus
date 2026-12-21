@@ -97,6 +97,8 @@ fn resp_usage(body: &str, model: &str, usage: Option<(u64, u64, u64)>) -> ChatRe
         }),
         model: model.to_string(),
         finish_reason: Some("stop".to_string()),
+        http_attempts: 0,
+        retry_sleep_ms: 0,
     }
 }
 
@@ -240,6 +242,7 @@ fn base_inputs(cfg: &Config) -> EngineInputs<'_> {
         budgets: caduceus::review::engine::r#loop::LoopBudgets::default(),
         started_at: None,
         finished_at: None,
+        prep_timings: None,
     }
 }
 

@@ -430,12 +430,50 @@ pub struct PrepInputs<'a> {
     pub cancel: Option<&'a CancellationToken>,
 }
 
+/// H0-ECHO prep timing sidecar (CAD-191): monotonic stage
+/// walls from one `build_prep_timed` call. Deliberately NOT a
+/// `PrepBundle` field — the bundle is a deterministic replay
+/// snapshot that must replay identically, and monotonic
+/// timings on it would poison bundle equality. The sidecar
+/// rides engine inputs to capture assembly instead.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct PrepTimings {
+    /// `build_prep` entry → `Ok` return (incl. the final
+    /// priority sort/clone remainder, unattributed below).
+    pub prep_ms: u64,
+    /// Around the changed-name listing call only.
+    pub prep_listing_ms: u64,
+    /// Per-file fetch loop head → loop end: per-file
+    /// `diff_file` awaits plus in-loop cap classification and
+    /// parsing. Invariant: `prep_listing_ms + prep_fetch_ms
+    /// <= prep_ms`.
+    pub prep_fetch_ms: u64,
+}
+
+fn elapsed_ms(start: std::time::Instant) -> u64 {
+    u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX)
+}
+
 pub async fn build_prep(
     mirror: &BareMirror,
     runner: &GitRunner,
     target: &ReviewTarget,
     inputs: PrepInputs<'_>,
 ) -> CaduceusResult<PrepBundle> {
+    let (bundle, _timings) = build_prep_timed(mirror, runner, target, inputs).await?;
+    Ok(bundle)
+}
+
+/// [`build_prep`] plus its [`PrepTimings`] sidecar. Early `?`
+/// returns (cancel/diff errors) produce no bundle and no
+/// capture — timings are discarded with the error.
+pub async fn build_prep_timed(
+    mirror: &BareMirror,
+    runner: &GitRunner,
+    target: &ReviewTarget,
+    inputs: PrepInputs<'_>,
+) -> CaduceusResult<(PrepBundle, PrepTimings)> {
+    let prep_start = std::time::Instant::now();
     let PrepInputs {
         pr_title,
         pr_body,
@@ -443,9 +481,12 @@ pub async fn build_prep(
         prior_findings,
         cancel,
     } = inputs;
+    let listing_start = std::time::Instant::now();
     let (names, listing_truncated) = mirror
         .diff_names_with_truncation(runner, &target.merge_base, &target.head_sha)
         .await?;
+    let prep_listing_ms = elapsed_ms(listing_start);
+    let fetch_start = std::time::Instant::now();
     let mut changed_files: Vec<ChangedFile> = Vec::new();
     let mut skipped_files: Vec<SkippedFile> = Vec::new();
     let mut total_diff_bytes: usize = 0;
@@ -565,8 +606,9 @@ pub async fn build_prep(
             bytes: 0,
         });
     }
+    let prep_fetch_ms = elapsed_ms(fetch_start);
     sort_changed_files_by_priority(&mut changed_files);
-    Ok(PrepBundle {
+    let bundle = PrepBundle {
         schema_version: PREP_BUNDLE_SCHEMA_VERSION,
         target: target.clone(),
         pr_title: pr_title.to_string(),
@@ -575,7 +617,13 @@ pub async fn build_prep(
         changed_files,
         skipped_files,
         prior_findings,
-    })
+    };
+    let timings = PrepTimings {
+        prep_ms: elapsed_ms(prep_start),
+        prep_listing_ms,
+        prep_fetch_ms,
+    };
+    Ok((bundle, timings))
 }
 
 /// Project a prior `ReviewResultV3` into prompt-context findings,

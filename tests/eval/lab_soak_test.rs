@@ -924,6 +924,7 @@ async fn lab_soak_live() {
                     budgets,
                     started_at: Some(chrono::Utc::now()),
                     finished_at: None,
+                    prep_timings: None,
                 };
                 let started = Instant::now();
                 spy.reset();
@@ -1590,6 +1591,12 @@ fn run_row_folds_all_stage_usage() {
         pull_request: 0,
         head_sha: String::new(),
         merge_base_sha: String::new(),
+        prep_ms: None,
+        prep_listing_ms: None,
+        prep_fetch_ms: None,
+        verifier_ms: None,
+        synth_ms: None,
+        route_class: String::new(),
     };
     let row = build_run_row(
         case,
@@ -1723,6 +1730,7 @@ async fn run_nudge_probe(
         },
         started_at: None,
         finished_at: None,
+        prep_timings: None,
     };
     let _ = run_engine(&spy, prep, tools, &inputs)
         .await

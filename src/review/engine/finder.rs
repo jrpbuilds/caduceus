@@ -237,6 +237,17 @@ pub struct FinderLoopStats {
     /// Final-pass completion tokens, when a final response
     /// was received.
     pub final_pass_completion_tokens: Option<u32>,
+    /// H0-ECHO lane timing twins (internal tap side of the
+    /// capture stats fields): summed executed-tool wall,
+    /// summed model-send wall (incl. in-client retries), and
+    /// the exact-path batch-saving numerator — all `Option`
+    /// so single-shot lanes stamp `Some(0)` echoes and only
+    /// pre-bump rows read `None` after capture mapping.
+    pub tool_exec_ms: Option<u64>,
+    pub model_send_ms: Option<u64>,
+    pub batch_saving_ms: Option<u64>,
+    /// Rounds that executed ≥1 tool call (E2 companion).
+    pub tool_rounds: u32,
 }
 
 /// Everything one finder pass produced, before dedupe.
@@ -1447,9 +1458,13 @@ pub(crate) async fn run_finder_single<C: ChatClient>(
     let mut last_error = String::new();
     let mut usage_responses: Vec<Option<crate::review::TokenUsage>> = Vec::new();
     let mut model_used = model.to_string();
+    // H0-ECHO: summed `complete()` wall over both repair
+    // attempts (includes in-client retries/backoff).
+    let mut model_send_ms: u64 = 0;
 
     for attempt in 0..2 {
         let request = finder_request(model, messages.clone());
+        let send_start = Instant::now();
         let response: ChatResponse = match client.complete(request, inputs.cancel.clone()).await {
             Ok(response) => response,
             Err(error) => {
@@ -1463,10 +1478,16 @@ pub(crate) async fn run_finder_single<C: ChatClient>(
                 ));
             }
         };
+        model_send_ms = model_send_ms
+            .saturating_add(u64::try_from(send_start.elapsed().as_millis()).unwrap_or(u64::MAX));
         if !response.model.is_empty() {
             model_used = truncate_bytes(&response.model, MAX_MODEL_NAME_BYTES);
         }
-        usage_responses.push(response.usage.clone());
+        let mut stamped_usage = response.usage.clone();
+        if let Some(usage) = stamped_usage.as_mut() {
+            usage.stamp_transport(response.http_attempts, response.retry_sleep_ms);
+        }
+        usage_responses.push(stamped_usage);
 
         // A model refusal is deterministic for this prompt: fail
         // as the typed refusal error immediately — no repair
@@ -1528,9 +1549,15 @@ pub(crate) async fn run_finder_single<C: ChatClient>(
                         suspect_decode_failures: parsed.suspect_decode_failures,
                         // #581 decision (i): single-shot lanes
                         // carry a zeroed clean row so every
-                        // launched lane has stats.
+                        // launched lane has stats. H0-ECHO
+                        // presence baseline: the timed send is
+                        // echoed; tool aggregates stamp `Some(0)`
+                        // with `tool_rounds = 0`.
                         loop_stats: Some(FinderLoopStats {
                             break_reason: LoopBreakReason::Clean,
+                            model_send_ms: Some(model_send_ms),
+                            tool_exec_ms: Some(0),
+                            batch_saving_ms: Some(0),
                             ..FinderLoopStats::default()
                         }),
                     });

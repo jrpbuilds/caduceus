@@ -54,6 +54,7 @@ use crate::infra::install::atomic_write_0600;
 use crate::review::engine::capture::{
     CapturePersist, CaptureRecord, CaptureRow, CAPTURE_DIR_NAME, CAPTURE_SCHEMA_VERSION,
 };
+use crate::review::engine::prep::PrepTimings;
 use crate::review::engine::r#loop::{countable_tokens, LoopBudgets};
 use crate::review::engine::synth::scrub_blob_field_capped;
 pub use crate::review::engine::worker_run::{
@@ -637,11 +638,27 @@ pub fn persist_envelope_capture(
     state_dir: &Path,
     capture: &CaptureRecord,
     review_run_id: &str,
+    route_class: &str,
+    prep_timings: Option<PrepTimings>,
 ) -> CapturePersist {
+    // Host-known echoes (H0-ECHO): `route_class` derives from the
+    // host config (the container value, built from forwarded env,
+    // may be empty or diverge — host wins when it has a value),
+    // and prep timings were measured host-side where prep ran.
+    // Container-stamped stage/lane timings stay worker-reported.
+    let mut host_stamped = capture.clone();
+    if !route_class.is_empty() {
+        host_stamped.route_class = route_class.to_string();
+    }
+    if let Some(timings) = prep_timings {
+        host_stamped.prep_ms = Some(timings.prep_ms);
+        host_stamped.prep_listing_ms = Some(timings.prep_listing_ms);
+        host_stamped.prep_fetch_ms = Some(timings.prep_fetch_ms);
+    }
     let dir = state_dir.join(CAPTURE_DIR_NAME);
     let target = dir.join(format!("run-{}.json", capture.run_id));
     if let Ok(existing) = std::fs::read(&target) {
-        let mut stamped = capture.clone();
+        let mut stamped = host_stamped.clone();
         stamped.review_run_id = review_run_id.to_string();
         if let Ok(candidate) = serde_json::to_vec(&stamped) {
             if existing != candidate {
@@ -649,7 +666,7 @@ pub fn persist_envelope_capture(
             }
         }
     }
-    crate::review::engine::capture::persist_capture(state_dir, capture, review_run_id)
+    crate::review::engine::capture::persist_capture(state_dir, &host_stamped, review_run_id)
 }
 
 fn coherence_err(message: String) -> CaduceusError {

@@ -613,6 +613,8 @@ impl ChatClient for ScriptedClient {
                     model: "fixture-model".to_string(),
                     finish_reason: Some("tool_calls".to_string()),
                     raw_message: None,
+                    http_attempts: 0,
+                    retry_sleep_ms: 0,
                 }
             } else {
                 ChatResponse {
@@ -622,6 +624,8 @@ impl ChatClient for ScriptedClient {
                     model: "fixture-model".to_string(),
                     finish_reason: Some("stop".to_string()),
                     raw_message: None,
+                    http_attempts: 0,
+                    retry_sleep_ms: 0,
                 }
             })
         })
@@ -681,6 +685,7 @@ async fn c1_secret_omit_parity_delta() {
             budgets,
             started_at: Some(chrono::Utc::now()),
             finished_at: None,
+            prep_timings: None,
         };
         run_engine(&client, &envelope.prep, &tools, &inputs)
             .await
