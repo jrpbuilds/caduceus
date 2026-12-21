@@ -28,6 +28,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::executor::oci_tail::sha256_digest_shape;
 use crate::infra::install::atomic_write_0600;
 use crate::review::engine::synth::scrub_blob_field_capped;
 
@@ -195,13 +196,6 @@ fn is_bare_sha256_hex(value: &str) -> bool {
             .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
 }
 
-fn is_prefixed_sha256(value: &str) -> bool {
-    value
-        .strip_prefix("sha256:")
-        .map(is_bare_sha256_hex)
-        .unwrap_or(false)
-}
-
 /// Scrub one raw phase output and derive its persisted echo.
 /// The cap is `usize::MAX` (scrub only, never truncate lab
 /// output: truncation would silently change the digest domain);
@@ -299,14 +293,14 @@ pub fn validate_lab_result(result: &LabResult) -> Result<(), String> {
         }
     }
     if let Some(digest) = &result.image_digest {
-        if !is_prefixed_sha256(digest) {
+        if !sha256_digest_shape(digest) {
             return Err(format!("image_digest {digest:?} is not sha256:<64 hex>"));
         }
     }
     if let Some(repo) = &result.image_repo_digest {
         let shape_ok = repo
             .rsplit_once('@')
-            .map(|(repo_part, rest)| !repo_part.is_empty() && is_prefixed_sha256(rest))
+            .map(|(repo_part, rest)| !repo_part.is_empty() && sha256_digest_shape(rest))
             .unwrap_or(false);
         if !shape_ok {
             return Err(format!(
@@ -325,7 +319,7 @@ pub fn validate_lab_result(result: &LabResult) -> Result<(), String> {
         }
     }
     if let Some(pin) = &result.image_pin_digest {
-        if !is_prefixed_sha256(pin) {
+        if !sha256_digest_shape(pin) {
             return Err(format!("image_pin_digest {pin:?} is not sha256:<64 hex>"));
         }
     }

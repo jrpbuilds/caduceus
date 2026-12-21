@@ -874,7 +874,7 @@ fn capture_run_id_shape_ok(run_id: &str) -> bool {
 /// `sha256:<64 hex>` shape (PR-H5a full): the digest
 /// half compares case-insensitively at selection time,
 /// so the shape admits either hex case.
-fn sha256_digest_shape(value: &str) -> bool {
+pub(crate) fn sha256_digest_shape(value: &str) -> bool {
     value.len() == 71
         && value.is_ascii()
         && value[..7].eq_ignore_ascii_case("sha256:")
