@@ -33,21 +33,47 @@ pub fn decide_pull_action(policy: OciPullPolicy, local_present: bool) -> PullAct
     }
 }
 
+/// Select the `repo_digests` entry that satisfies an image ref's
+/// digest pin: an entry whose `@sha256:` suffix equals the pinned
+/// digest (case-insensitive). When several entries match, prefer
+/// the entry whose repository part equals the ref's repository
+/// part, else the lexicographically first. `None` when no entry
+/// matches (unreachable after [`verify_digest`] passes, but never
+/// fabricated). Single source for both verification and
+/// provenance stamping so the two can never diverge.
+pub fn matching_repo_digest(image: &NormalizedImage, image_ref: &str) -> Option<String> {
+    let (repo_part, pin) = image_ref.rsplit_once("@sha256:")?;
+    let expected_suffix = format!("@sha256:{pin}").to_ascii_lowercase();
+    let mut matches: Vec<&String> = image
+        .repo_digests
+        .iter()
+        .filter(|entry| entry.to_ascii_lowercase().ends_with(&expected_suffix))
+        .collect();
+    if matches.is_empty() {
+        return None;
+    }
+    if let Some(entry) = matches.iter().find(|entry| {
+        entry
+            .rsplit_once('@')
+            .map(|(repo, _)| repo.eq_ignore_ascii_case(repo_part))
+            .unwrap_or(false)
+    }) {
+        return Some((*entry).clone());
+    }
+    matches.sort();
+    matches.first().map(|entry| (*entry).clone())
+}
+
 /// Verify that the configured digest is represented by a repository digest.
 pub fn verify_digest(image: &NormalizedImage, expected_ref: &str) -> CaduceusResult<()> {
+    if matching_repo_digest(image, expected_ref).is_some() {
+        return Ok(());
+    }
     let expected = expected_ref
         .rsplit_once("@sha256:")
         .map(|(_, digest)| format!("sha256:{digest}"))
         .unwrap_or_else(|| "sha256:<invalid>".to_string())
         .to_ascii_lowercase();
-    let expected_suffix = format!("@{expected}");
-    if image
-        .repo_digests
-        .iter()
-        .any(|entry| entry.to_ascii_lowercase().ends_with(&expected_suffix))
-    {
-        return Ok(());
-    }
     Err(CaduceusError::OciImageDigestMismatch {
         reference: expected_ref.to_string(),
         expected,
