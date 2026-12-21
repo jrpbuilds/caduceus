@@ -199,7 +199,7 @@ pub fn render_sticky_comment(input: &RenderInput<'_>) -> String {
 /// Suggestion, stable within severity (stable sort preserves the
 /// persisted `findings` order, which is load-bearing for byte-identical
 /// re-publication —).
-fn findings_in_severity_order(review: &Review) -> Vec<&Finding> {
+pub(crate) fn findings_in_severity_order(review: &Review) -> Vec<&Finding> {
     let mut ordered: Vec<&Finding> = review.findings.iter().collect();
     ordered.sort_by_key(|finding| match finding.severity {
         Severity::Blocking => 0u8,

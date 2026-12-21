@@ -1141,3 +1141,11 @@ path = "tests/llm/capabilities_test.rs"
 [[test]]
 name = "check_run_client_test"
 path = "tests/github/check_run_client_test.rs"
+
+[[test]]
+name = "check_outcome_test"
+path = "tests/review/check_outcome_test.rs"
+
+[[test]]
+name = "check_lane_test"
+path = "tests/review/check_lane_test.rs"

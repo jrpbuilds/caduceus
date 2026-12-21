@@ -25,7 +25,9 @@
 //! Out of scope here (later issues): migrations, executor
 //! targets, CLI.
 
+pub mod check_lane;
 pub mod check_lifecycle;
+pub mod check_outcome;
 pub mod engine;
 pub mod finalize;
 pub mod gate;

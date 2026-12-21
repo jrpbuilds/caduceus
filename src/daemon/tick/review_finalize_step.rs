@@ -4,6 +4,10 @@
 //! drain): scan the review store for due finalizations
 //! ([`crate::state::review::ReviewStore::due_finalizations`]) and run
 //! the publication FSM ([`crate::review::finalize_review`]) for each.
+//! After the sticky loop, run the check-lane scan
+//! ([`crate::review::check_lane::run_due_check_lane_pass`]) for rows
+//! whose lane a crash window left mid-flight; lane failures never
+//! fold into `errors` (that counter keeps sticky meaning).
 //!
 //! Isolation mirrors discovery step: per-entry failures are
 //! logged + counted + skipped (one bad entry never aborts the poll);
@@ -11,9 +15,15 @@
 //! never aborts the tick. Dispatch routing / completion-driven wakeups
 //! remain — this module only polls.
 
-use tracing::warn;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use tokio_util::sync::CancellationToken;
+use tracing::{info, warn};
 
 use crate::infra::error::CaduceusResult;
+use crate::review::check_lane::{
+    resolve_lane_context, run_due_check_lane_pass, run_startup_check_sweep, LaneContext,
+};
 use crate::review::{finalize_review, FinalizeOutcome};
 use crate::state::review::ReviewStore;
 
@@ -34,6 +44,16 @@ pub struct PublicationStats {
     pub failed_retryable: u32,
     /// Per-entry errors (store/parse failures) — logged + counted.
     pub errors: u32,
+    /// Check runs bound (created or adopted) by lane passes.
+    pub check_created: u32,
+    /// Check runs completed by lane passes.
+    pub check_completed: u32,
+    /// Lane operations persisted for cross-tick retry.
+    pub check_retried: u32,
+    /// Lane runs abandoned (sticky unaffected).
+    pub check_abandoned: u32,
+    /// Runs supersede-completed or locally superseded.
+    pub check_superseded: u32,
 }
 
 fn fold_outcome(stats: &mut PublicationStats, outcome: FinalizeOutcome) {
@@ -53,20 +73,36 @@ fn fold_outcome(stats: &mut PublicationStats, outcome: FinalizeOutcome) {
     }
 }
 
-/// Step 5.6: finalize due review publications. Per-entry isolation —
-/// one bad entry is logged + counted; the poll continues.
-pub(crate) async fn poll_publication_step(
+/// Startup orphan sweep runs once per process (first poll wins).
+static STARTUP_SWEEP_DONE: AtomicBool = AtomicBool::new(false);
+
+async fn poll_publication_with_ctx(
     client: &crate::github::Client,
     cfg: &crate::infra::config::Config,
     review_store: &ReviewStore,
+    ctx: &LaneContext,
+    seam: bool,
 ) -> CaduceusResult<PublicationStats> {
+    if !STARTUP_SWEEP_DONE.swap(true, Ordering::SeqCst) {
+        let sweep = run_startup_check_sweep(client, cfg, review_store, ctx).await;
+        info!(
+            target: "caduceus",
+            ?sweep,
+            "check startup sweep complete"
+        );
+    }
     let due = review_store.due_finalizations()?;
     let mut stats = PublicationStats::default();
     let now = chrono::Utc::now();
     for entry in &due {
-        match finalize_review(client, cfg, review_store, entry, now).await {
+        if seam {
+            stats.attempted += 1;
+        }
+        match finalize_review(client, cfg, review_store, entry, now, ctx).await {
             Ok(outcome) => {
-                stats.attempted += 1;
+                if !seam {
+                    stats.attempted += 1;
+                }
                 fold_outcome(&mut stats, outcome);
             }
             Err(err) => {
@@ -82,27 +118,40 @@ pub(crate) async fn poll_publication_step(
             }
         }
     }
+    let _lane_attempted = run_due_check_lane_pass(client, cfg, review_store, now, ctx).await;
+    let snapshot = ctx.counters();
+    stats.check_created = snapshot.check_created;
+    stats.check_completed = snapshot.check_completed;
+    stats.check_retried = snapshot.check_retried;
+    stats.check_abandoned = snapshot.check_abandoned;
+    stats.check_superseded = snapshot.check_superseded;
     Ok(stats)
+}
+
+/// Step 5.6: finalize due review publications. Per-entry isolation —
+/// one bad entry is logged + counted; the poll continues. Lane
+/// gates resolve once per pass and thread into every finalizer
+/// and scan call.
+pub(crate) async fn poll_publication_step(
+    client: &crate::github::Client,
+    cfg: &crate::infra::config::Config,
+    review_store: &ReviewStore,
+    cancellation: CancellationToken,
+) -> CaduceusResult<PublicationStats> {
+    let ctx = resolve_lane_context(cfg, cancellation);
+    poll_publication_with_ctx(client, cfg, review_store, &ctx, false).await
 }
 
 /// Test seam: same loop as [`poll_publication_step`] against an
 /// explicit config (mirrors `poll_review_step` seam). Errors are
 /// counted, never propagated, so one bad entry cannot fail a test's
-/// surrounding assertions.
+/// surrounding assertions. Threads a gates-on test lane context
+/// (fork posture still polled per row).
 pub async fn poll_publication_step_for_tests(
     client: &crate::github::Client,
     cfg: &crate::infra::config::Config,
     review_store: &ReviewStore,
 ) -> CaduceusResult<PublicationStats> {
-    let due = review_store.due_finalizations()?;
-    let mut stats = PublicationStats::default();
-    let now = chrono::Utc::now();
-    for entry in &due {
-        stats.attempted += 1;
-        match finalize_review(client, cfg, review_store, entry, now).await {
-            Ok(outcome) => fold_outcome(&mut stats, outcome),
-            Err(_) => stats.errors += 1,
-        }
-    }
-    Ok(stats)
+    let ctx = LaneContext::enabled_for_tests();
+    poll_publication_with_ctx(client, cfg, review_store, &ctx, true).await
 }

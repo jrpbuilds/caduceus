@@ -927,6 +927,85 @@ impl ReviewStore {
         })
     }
 
+    /// Check-lane entries due for a scan pass: published rows
+    /// whose check lane is mid-flight (Queued/Running, intent
+    /// bound to the current generation, retry debt elapsed),
+    /// plus Validation-abandoned rows carrying a run id (zombie
+    /// recovery — a rejected complete leaves the upstream run
+    /// live; PR-A1c readout §4.12). Read-only scan over the
+    /// state map; deterministic `(repo, pr)` order.
+    pub fn due_check_publications(
+        &self,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> CaduceusResult<Vec<crate::review::finalize::DueCheckPublication>> {
+        self.with_shared(|store, conn| {
+            let states = store.load_state_map(conn)?;
+            let mut due = Vec::new();
+            for state in states.states.values() {
+                if state.publication_state != crate::review::PublicationState::Published {
+                    continue;
+                }
+                if state.check_review_generation != Some(state.review_generation) {
+                    continue;
+                }
+                match state.check_state {
+                    crate::review::CheckState::Queued | crate::review::CheckState::Running => {
+                        if state
+                            .check_next_attempt_at
+                            .map(|t| t > now)
+                            .unwrap_or(false)
+                        {
+                            continue;
+                        }
+                        let Some(head_sha) = &state.check_head_sha else {
+                            continue;
+                        };
+                        due.push(crate::review::finalize::DueCheckPublication {
+                            repository: state.repository.clone(),
+                            pull_request: state.pull_request,
+                            head_sha: head_sha.clone(),
+                            generation: state.review_generation,
+                            check_run_id: state.check_run_id,
+                            zombie_recovery: false,
+                        });
+                    }
+                    crate::review::CheckState::Abandoned => {
+                        if state.check_run_id.is_some()
+                            && state.check_last_error_class
+                                == Some(crate::review::CheckLaneErrorClass::Validation)
+                        {
+                            due.push(crate::review::finalize::DueCheckPublication {
+                                repository: state.repository.clone(),
+                                pull_request: state.pull_request,
+                                head_sha: state.check_head_sha.clone().unwrap_or_default(),
+                                generation: state.review_generation,
+                                check_run_id: state.check_run_id,
+                                zombie_recovery: true,
+                            });
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            due.sort_by(|a, b| {
+                a.repository
+                    .full_name()
+                    .cmp(&b.repository.full_name())
+                    .then(a.pull_request.cmp(&b.pull_request))
+            });
+            Ok(due)
+        })
+    }
+
+    /// Every persisted state row, in deterministic key order
+    /// (startup sweep input).
+    pub fn all_review_states(&self) -> CaduceusResult<Vec<crate::review::ReviewState>> {
+        self.with_shared(|store, conn| {
+            let states = store.load_state_map(conn)?;
+            Ok(states.states.into_iter().map(|(_, state)| state).collect())
+        })
+    }
+
     // --- same-SHA dedup (AC5) ----------------------------------------------
 
     /// True when the exact `(repo, pr, head_sha)` is already

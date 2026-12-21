@@ -798,7 +798,13 @@ pub async fn tick_inner(
     if ar_enabled && !cfg.dry_run {
         match review_store_open {
             Some(Ok(ref review_store)) => {
-                match review_finalize_step::poll_publication_step(&client, &cfg, review_store).await
+                match review_finalize_step::poll_publication_step(
+                    &client,
+                    &cfg,
+                    review_store,
+                    cancellation.clone(),
+                )
+                .await
                 {
                     Ok(stats) => info!(?stats, "review publication finalize complete"),
                     Err(err) => {
