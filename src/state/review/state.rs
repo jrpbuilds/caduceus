@@ -946,20 +946,19 @@ impl ReviewStore {
                             zombie_recovery: false,
                         });
                     }
-                    crate::review::CheckState::Abandoned => {
+                    crate::review::CheckState::Abandoned
                         if state.check_run_id.is_some()
                             && state.check_last_error_class
-                                == Some(crate::review::CheckLaneErrorClass::Validation)
-                        {
-                            due.push(crate::review::finalize::DueCheckPublication {
-                                repository: state.repository.clone(),
-                                pull_request: state.pull_request,
-                                head_sha: state.check_head_sha.clone().unwrap_or_default(),
-                                generation: state.review_generation,
-                                check_run_id: state.check_run_id,
-                                zombie_recovery: true,
-                            });
-                        }
+                                == Some(crate::review::CheckLaneErrorClass::Validation) =>
+                    {
+                        due.push(crate::review::finalize::DueCheckPublication {
+                            repository: state.repository.clone(),
+                            pull_request: state.pull_request,
+                            head_sha: state.check_head_sha.clone().unwrap_or_default(),
+                            generation: state.review_generation,
+                            check_run_id: state.check_run_id,
+                            zombie_recovery: true,
+                        });
                     }
                     _ => {}
                 }
@@ -979,7 +978,7 @@ impl ReviewStore {
     pub fn all_review_states(&self) -> CaduceusResult<Vec<crate::review::ReviewState>> {
         self.with_shared(|store, conn| {
             let states = store.load_state_map(conn)?;
-            Ok(states.states.into_iter().map(|(_, state)| state).collect())
+            Ok(states.states.into_values().collect())
         })
     }
 

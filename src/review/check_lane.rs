@@ -823,10 +823,10 @@ async fn lane_pass_inner(
     }
 
     // Predecessor supersede gates any POST for our own head.
-    if fields.check_state == crate::review::CheckState::Queued {
-        if !supersede_predecessor(client, cfg, store, repository, pr, head_sha, generation).await {
-            return;
-        }
+    if fields.check_state == crate::review::CheckState::Queued
+        && !supersede_predecessor(client, cfg, store, repository, pr, head_sha, generation).await
+    {
+        return;
     }
 
     // Ensure-create, then complete.
@@ -1032,32 +1032,27 @@ async fn supersede_predecessor(
         },
         Ok(AdoptOutcome::Ambiguous(rows)) => {
             for detail in &rows {
-                match detail.require_id() {
-                    Ok(run_id) => {
-                        match supersede_complete(
-                            client,
-                            cfg,
-                            owner,
-                            repo_name,
-                            run_id,
-                            Some(own_head_sha),
-                            conclusion,
-                        )
-                        .await
-                        {
-                            Ok(_) => {}
-                            Err(err) => {
-                                let class = err.class();
-                                log_predecessor_ambiguous_failure(
-                                    repository, pr, run_id, class, &err,
-                                );
-                                if !proceed_on(class) {
-                                    return false;
-                                }
+                if let Ok(run_id) = detail.require_id() {
+                    match supersede_complete(
+                        client,
+                        cfg,
+                        owner,
+                        repo_name,
+                        run_id,
+                        Some(own_head_sha),
+                        conclusion,
+                    )
+                    .await
+                    {
+                        Ok(_) => {}
+                        Err(err) => {
+                            let class = err.class();
+                            log_predecessor_ambiguous_failure(repository, pr, run_id, class, &err);
+                            if !proceed_on(class) {
+                                return false;
                             }
                         }
                     }
-                    Err(_) => {}
                 }
             }
             true
@@ -1330,6 +1325,7 @@ async fn ensure_create_and_bind(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn bind_from_detail(
     store: &ReviewStore,
     repository: &RepositoryId,
@@ -1356,6 +1352,7 @@ fn bind_from_detail(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn bind_from_outcome(
     store: &ReviewStore,
     repository: &RepositoryId,
@@ -1933,10 +1930,7 @@ async fn adopt_recovery(
     let owner = repository.owner.as_str();
     let repo_name = repository.repo.as_str();
     let adopted_id = match list_adopt(client, owner, repo_name, head_sha, own_app_id(cfg)).await {
-        Ok(AdoptOutcome::Adopted(detail)) => match detail.require_id() {
-            Ok(run_id) => Some(run_id),
-            Err(_) => None,
-        },
+        Ok(AdoptOutcome::Adopted(detail)) => detail.require_id().ok(),
         Ok(AdoptOutcome::Ambiguous(rows)) => {
             // Bind the newest; supersede the extras first.
             let conclusion = ConclusionMap::default().superseded_running;
@@ -2053,38 +2047,35 @@ async fn adopt_recovery(
         return;
     }
     // Recreate once (absence just proven by the adopt above).
-    match ensure_create_and_bind(
+    if let Some(bound) = ensure_create_and_bind(
         client, cfg, store, repository, pr, &f2, head_sha, generation, now, ctx,
     )
     .await
     {
-        Some(bound) => {
-            let (complete_fields, effect) = complete_transition(&bound, seed, generation, now);
-            let (conclusion, title) = match &effect {
-                CheckEffect::CompletePatch { conclusion, title } => (*conclusion, title.clone()),
-                _ => return,
-            };
-            if let Some(new_run_id) = bound.check_run_id {
-                patch_derived(
-                    client,
-                    cfg,
-                    store,
-                    repository,
-                    pr,
-                    &bound,
-                    &complete_fields,
-                    new_run_id,
-                    conclusion,
-                    &title,
-                    generation,
-                    seed,
-                    now,
-                    ctx,
-                )
-                .await;
-            }
+        let (complete_fields, effect) = complete_transition(&bound, seed, generation, now);
+        let (conclusion, title) = match &effect {
+            CheckEffect::CompletePatch { conclusion, title } => (*conclusion, title.clone()),
+            _ => return,
+        };
+        if let Some(new_run_id) = bound.check_run_id {
+            patch_derived(
+                client,
+                cfg,
+                store,
+                repository,
+                pr,
+                &bound,
+                &complete_fields,
+                new_run_id,
+                conclusion,
+                &title,
+                generation,
+                seed,
+                now,
+                ctx,
+            )
+            .await;
         }
-        None => {}
     }
 }
 
