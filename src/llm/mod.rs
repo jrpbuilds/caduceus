@@ -8,6 +8,7 @@ pub mod capabilities;
 pub mod client;
 pub mod pricing;
 pub mod probe;
+pub mod registry;
 pub mod types;
 
 pub use capabilities::ThinkingClass;

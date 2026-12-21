@@ -266,8 +266,9 @@ fn processor_log_status(cfg: &Config) -> Option<ProcessorLogStatus> {
 }
 
 /// USD pricing-source rows for doctor: per stage model, where
-/// its rate card resolved at load (override / fetched / stale /
-/// unresolved). Present only with an `auto_review` block.
+/// its rate card resolved at load (override / fetched /
+/// registry / stale / unresolved). Present only with an
+/// `auto_review` block.
 /// Doctor seam (pub for the report builder pin): pure function
 /// of the resolved config + clock, no file or network access.
 pub fn usd_pricing_report(cfg: &Config) -> Option<UsdPricingReport> {
@@ -283,6 +284,9 @@ pub fn usd_pricing_report(cfg: &Config) -> Option<UsdPricingReport> {
                     Some(UsdRateSource::Override) => "override".to_string(),
                     Some(UsdRateSource::Fetched { fetched_at_unix }) => {
                         format!("fetched ({} ago)", age_label(now, *fetched_at_unix))
+                    }
+                    Some(UsdRateSource::Registry { fetched_at_unix }) => {
+                        format!("registry ({} ago)", age_label(now, *fetched_at_unix))
                     }
                     Some(UsdRateSource::Stale { fetched_at_unix }) => {
                         format!("stale ({} ago)", age_label(now, *fetched_at_unix))
