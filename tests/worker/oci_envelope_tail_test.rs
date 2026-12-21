@@ -952,6 +952,7 @@ fn prep_envelope() -> WorkerInputEnvelope {
             deadline_secs: Some(60),
             usd_ceiling_micro: None,
             usd_rates: Default::default(),
+            tool_batching: false,
         },
         merge_base_sha: "c".repeat(40),
         head_sha: HEAD_SHA.to_string(),

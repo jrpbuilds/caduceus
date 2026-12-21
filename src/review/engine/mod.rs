@@ -20,6 +20,7 @@ pub mod r#loop;
 pub mod prep;
 pub mod static_analysis;
 pub mod synth;
+pub mod tool_exec;
 pub mod tools;
 pub mod usd;
 pub mod verifier;
@@ -139,13 +140,25 @@ pub(crate) enum LaneResult {
 /// them flagged lane-unavailable: GateOff/provisional,
 /// never verifier-confirmed (see the PreGate arm in
 /// `run_engine`).
-pub(crate) struct LaneFailure {
+pub struct LaneFailure {
     pub error: CaduceusError,
     pub usage_responses: Vec<Option<crate::review::TokenUsage>>,
     pub tool_calls: u32,
     pub captures: Vec<finder::CandidateCapture>,
     pub drops: Vec<finder::CapturedDrop>,
     pub suspect_decode_failures: u32,
+}
+
+/// Counts-only rendering: error text and captures can embed
+/// model-supplied content (paths, spans) that never belongs
+/// in logs via `Debug`.
+impl std::fmt::Debug for LaneFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LaneFailure")
+            .field("tool_calls", &self.tool_calls)
+            .field("suspect_decode_failures", &self.suspect_decode_failures)
+            .finish_non_exhaustive()
+    }
 }
 
 impl LaneFailure {
@@ -371,12 +384,31 @@ pub async fn run_engine<C: ChatClient>(
         ))
     });
     let semaphore = std::sync::Arc::new(tokio::sync::Semaphore::new(lanes::LANES.len()));
+    // PR-H1 batched tool execution: one run-owned executor +
+    // execution semaphore beside the lane semaphore (lanes
+    // draw execution permits per launch; the two semaphores
+    // compose). Created once per run from a single tools
+    // clone, never per call or per lane. The width is the
+    // TOOL_BATCH_WIDTH placeholder until the H0 contention
+    // readout derives the value.
+    let tool_executor = std::sync::Arc::new(tool_exec::RepoToolExecutor {
+        tools: tools.clone(),
+    });
+    let tool_batch_sema =
+        std::sync::Arc::new(tokio::sync::Semaphore::new(tool_exec::TOOL_BATCH_WIDTH));
+    let tool_batching = crate::infra::config::tool_batching(inputs.voice_cfg);
+    let batch_ctx = tool_exec::BatchContext {
+        executor: std::sync::Arc::clone(&tool_executor),
+        sema: std::sync::Arc::clone(&tool_batch_sema),
+    };
     let lane_futures: Vec<_> = lanes::LANES
         .iter()
         .enumerate()
         .map(|(lane_index, lane)| {
             let semaphore = std::sync::Arc::clone(&semaphore);
             let pool = pool.clone();
+            let tool_executor = std::sync::Arc::clone(&tool_executor);
+            let batch_ctx = batch_ctx.clone();
             async move {
                 let pool_inner = pool.clone();
                 // Catch-unwind (order 4): a panicking lane
@@ -457,6 +489,10 @@ pub async fn run_engine<C: ChatClient>(
                     // launch points). A zero tier wall (unlimited)
                     // takes the review ceiling as its wall.
                     let mut lane_budgets = inputs.budgets;
+                    // PR-H1: resolved once per run from config
+                    // (engine entry, like the shared deadline);
+                    // lane copies carry it verbatim.
+                    lane_budgets.tool_batching = tool_batching;
                     lane_budgets.max_tokens =
                         clamped_lane_wall(review_token_ceiling_weighted, lane_wall_weighted);
                     // USD lane-launch cap (CAD-119): parallel to
@@ -472,7 +508,7 @@ pub async fn run_engine<C: ChatClient>(
                         };
                     }
                     let result = if inputs.use_tools {
-                        r#loop::run_finder_loop(
+                        r#loop::run_finder_loop_with(
                             client,
                             &inputs.model,
                             prep,
@@ -482,6 +518,8 @@ pub async fn run_engine<C: ChatClient>(
                             lane,
                             lane_index,
                             pool_inner.as_deref(),
+                            &*tool_executor,
+                            tool_batching.then_some(&batch_ctx),
                         )
                         .await
                     } else {
