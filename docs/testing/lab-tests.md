@@ -440,14 +440,14 @@ lab:
 
 **Spend ceilings.** Per-profile wall ceilings are ruled at
 **setup 600 s / test 1800 s / repro 1800 s** for the lab programme
-(§4.3). Status note, kept visible on purpose: the L2 packet carried
-these values as TODO(JAKE) (entry gate E3) with a require-at-load
-design — ceilings absent or `0` refuse load naming the profile and
-phase, and no production defaults are invented in code. Until #928
-lands with the E3 record, treat the numbers above as the ruled
-values to configure, not as shipped defaults, and do not write a
-live profile against them. No live profile may run until E3 values,
-the L1 image, and L3 dispatch all exist.
+(§4.3). Status note, kept visible on purpose: these values fill
+entry gate E3 (recorded on #928, comment 7924499782, 2026-12-21
+Europe/London) under a require-at-load design — ceilings absent
+or `0` refuse load naming the profile and phase, and no production
+defaults are invented in code beyond these. They remain configured
+values to write into a profile, not shipped code defaults, until
+L2 lands; no live profile may run until the L1 image and L3
+dispatch also exist.
 
 **Fork policy (deny-by-default `lab_fork_policy`, R33/E5 — met).**
 `lab.fork_policy.allow_fork_prs` names watched **base** repos and is
