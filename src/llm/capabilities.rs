@@ -294,6 +294,41 @@ pub fn seeded_level(
     file.rows.get(&key).map(CapabilityRow::effective_level)
 }
 
+/// Seeded ladder levels for a run's finder + verifier models,
+/// in dispatch order, keeping only models with a resolvable
+/// row. Origin normalisation, key fingerprint, verifier
+/// fallback/dedup, and derivation-keyed lookup all happen
+/// here so every seeding arm (in-process tick, OCI envelope)
+/// derives identical seeds from the same loaded file (#905).
+/// An unnormalisable origin seeds nothing.
+pub fn seeded_levels(
+    file: &CapabilitiesFile,
+    base_url: Option<&str>,
+    api_key: Option<&str>,
+    finder_model: &str,
+    verifier_model: Option<&str>,
+) -> Vec<(String, u8)> {
+    let Some(origin) = base_url.and_then(normalise_origin) else {
+        return Vec::new();
+    };
+    let fingerprint = key_fingerprint(api_key);
+    let mut models = vec![finder_model.to_string()];
+    if let Some(verifier) = verifier_model
+        .map(str::trim)
+        .filter(|verifier| !verifier.is_empty())
+    {
+        if verifier != finder_model {
+            models.push(verifier.to_string());
+        }
+    }
+    models
+        .into_iter()
+        .filter_map(|model| {
+            seeded_level(file, &origin, &fingerprint, &model).map(|level| (model, level))
+        })
+        .collect()
+}
+
 /// One configured model's tick-side state: the row loaded at
 /// seed time (`None` on cold start), the client ladder readback
 /// at flush, and the run's strike signal.
