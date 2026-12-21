@@ -1370,3 +1370,373 @@ fn below_threshold_details_admit_to_true_budget_boundary() {
         );
     }
 }
+
+// ---------------------------------------------------------------------------
+// W-F-A golden fixtures (PR-A2). Goldens captured from the base
+// (pre-extraction) renderer; see `a2_capture_goldens` history in
+// the A2 build report. Full-meta fixture exercises every spend
+// leg: stage models/usages/USD, pooled USD split, ceiling,
+// cached stamp, duration provenance.
+// ---------------------------------------------------------------------------
+
+fn stage_usage(prompt: u64, completion: u64, total: u64, cache_read: u64) -> TokenUsage {
+    TokenUsage {
+        prompt_tokens: Some(prompt),
+        completion_tokens: Some(completion),
+        total_tokens: Some(total),
+        cache_read: Some(cache_read),
+        ..Default::default()
+    }
+}
+
+fn full_meta() -> RunMetaV3 {
+    let mut m = meta();
+    m.verifier_model = Some("verifier-model/2".to_string());
+    m.synth_model = Some("synth-model:3".to_string());
+    m.finder_usage = Some(stage_usage(1_000, 500, 1_500, 200));
+    m.verifier_usage = Some(stage_usage(2_000, 700, 2_700, 300));
+    m.synth_usage = Some(stage_usage(3_000, 900, 3_900, 400));
+    m.finder_usd_micro = Some(120_000);
+    m.verifier_usd_micro = Some(240_000);
+    m.synth_usd_micro = Some(360_000);
+    m.usage_calls_total = 3;
+    m.usage_prompt_n = 3;
+    m.usage_completion_n = 3;
+    m.usage_total_n = 3;
+    m.usd_ceiling_micro = 1_000_000;
+    m.usd_pooled_micro = 720_000;
+    m.usd_upstream_micro = 10_000;
+    m.usd_computed_micro = 20_000;
+    m.usd_estimated_micro = 30_000;
+    m.counted_face_tokens = Some(8_100);
+    m.cached_read_tokens = 900;
+    m.tool_calls = 17;
+    let started = chrono::DateTime::<chrono::Utc>::from_timestamp(1_700_000_000, 0)
+        .expect("fixture timestamp");
+    m.started_at = Some(started);
+    m.finished_at = Some(started + chrono::Duration::seconds(125));
+    m
+}
+
+fn footer_region(body: &str) -> &str {
+    let start = body
+        .find("### 💰 Spend & tokens")
+        .expect("spend heading present");
+    let end = body
+        .rfind(&marker_for_generation(1))
+        .expect("tail marker present");
+    &body[start..end]
+}
+
+const GOLDEN_FULL_ON: &str = r##"<!-- caduceus-auto-review gen=1 -->
+
+## ❌ Auto review: FAIL — **1 blocking** · provisional: no verifier yet
+Reviewed `aaaaaaaaaaaa`
+one blocking issue
+
+| Severity | Location | Issue |
+| --- | --- | --- |
+| 🔴 **Blocking** | main.rs:12 | hardcoded secret |
+
+<details><summary><strong>hardcoded secret</strong><br><strong>Blocking</strong> · src/main.rs:12 · security · confidence 90%</summary>
+
+**Finding — hardcoded secret**
+
+body text
+
+**Evidence**
+
+`src/main.rs:12-12`
+
+```
+let password = "hunter2";
+```
+
+**Remediation:**
+
+use env
+
+</details>
+
+
+### 💰 Spend & tokens
+
+| Stage | Model | Tokens | Cached | Cost USD |
+| --- | --- | --- | --- | --- |
+| Finder | `test-model` | 1,500 | 200 | $0.12 |
+| Verifier | `verifier-model/2` | 2,700 | 300 | $0.24 |
+| Synth | `synth-model:3` | 3,900 | 400 | $0.36 |
+| **Total** | | **150** | **900** | **$0.72** |
+
+Cost $0.72 / $1.00
+Input 100 · Output 50 · Cached 900
+Engine `caduceus-engine-1` · 17 tool calls · ⏱ 2m 5s
+
+<!-- caduceus-auto-review gen=1 -->
+"##;
+
+const GOLDEN_FULL_OFF: &str = r##"<!-- caduceus-auto-review gen=1 -->
+
+## ❌ Auto review: FAIL — **1 blocking** · provisional: no verifier yet
+Reviewed `aaaaaaaaaaaa`
+one blocking issue
+
+| Severity | Location | Issue |
+| --- | --- | --- |
+| 🔴 **Blocking** | main.rs:12 | hardcoded secret |
+
+<details><summary><strong>hardcoded secret</strong><br><strong>Blocking</strong> · src/main.rs:12 · security · confidence 90%</summary>
+
+**Finding — hardcoded secret**
+
+body text
+
+**Evidence**
+
+`src/main.rs:12-12`
+
+```
+let password = "hunter2";
+```
+
+**Remediation:**
+
+use env
+
+</details>
+
+
+Engine `caduceus-engine-1` · 17 tool calls · ⏱ 2m 5s
+
+<!-- caduceus-auto-review gen=1 -->
+"##;
+
+const FOOTER_FULL: &str = r##"### 💰 Spend & tokens
+
+| Stage | Model | Tokens | Cached | Cost USD |
+| --- | --- | --- | --- | --- |
+| Finder | `test-model` | 1,500 | 200 | $0.12 |
+| Verifier | `verifier-model/2` | 2,700 | 300 | $0.24 |
+| Synth | `synth-model:3` | 3,900 | 400 | $0.36 |
+| **Total** | | **150** | **900** | **$0.72** |
+
+Cost $0.72 / $1.00
+Input 100 · Output 50 · Cached 900
+Engine `caduceus-engine-1` · 17 tool calls · ⏱ 2m 5s
+
+"##;
+
+const FOOTER_NO_USD: &str = r##"### 💰 Spend & tokens
+
+| Stage | Model | Tokens | Cached |
+| --- | --- | --- | --- |
+| Finder | `test-model` | 1,500 | 200 |
+| Verifier | `verifier-model/2` | 2,700 | 300 |
+| Synth | `synth-model:3` | 3,900 | 400 |
+| **Total** | | **150** | **900** |
+
+Input 100 · Output 50 · Cached 900
+Engine `caduceus-engine-1` · 17 tool calls · ⏱ 2m 5s
+
+"##;
+
+const FOOTER_CEILING_ONLY: &str = r##"### 💰 Spend & tokens
+
+| Stage | Model | Tokens | Cached | Cost USD |
+| --- | --- | --- | --- | --- |
+| Finder | `test-model` | 1,500 | 200 | — |
+| Verifier | `verifier-model/2` | 2,700 | 300 | — |
+| Synth | `synth-model:3` | 3,900 | 400 | — |
+| **Total** | | **150** | **900** | **$0.00** |
+
+Cost $0.00 / $1.00
+Input 100 · Output 50 · Cached 900
+Engine `caduceus-engine-1` · 17 tool calls · ⏱ 2m 5s
+
+"##;
+
+const FOOTER_POOLED_ONLY: &str = r##"### 💰 Spend & tokens
+
+| Stage | Model | Tokens | Cached | Cost USD |
+| --- | --- | --- | --- | --- |
+| Finder | `test-model` | 1,500 | 200 | — |
+| Verifier | `verifier-model/2` | 2,700 | 300 | — |
+| Synth | `synth-model:3` | 3,900 | 400 | — |
+| **Total** | | **150** | **900** | **$0.72** |
+
+Cost $0.72
+Input 100 · Output 50 · Cached 900
+Engine `caduceus-engine-1` · 17 tool calls · ⏱ 2m 5s
+
+"##;
+
+const FOOTER_NO_USAGE: &str = r##"### 💰 Spend & tokens
+
+| Stage | Model | Tokens | Cached | Cost USD |
+| --- | --- | --- | --- | --- |
+| Finder | `test-model` | — | — | $0.12 |
+| Verifier | `verifier-model/2` | — | — | $0.24 |
+| Synth | `synth-model:3` | — | — | $0.36 |
+| **Total** | | **—** | **900** | **$0.72** |
+
+Cost $0.72 / $1.00
+Cached 900
+Engine `caduceus-engine-1` · 17 tool calls · ⏱ 2m 5s
+
+"##;
+
+const FOOTER_MIGRATED: &str = r##"### 💰 Spend & tokens
+
+| Stage | Model | Tokens | Cached | Cost USD |
+| --- | --- | --- | --- | --- |
+| Finder | `test-model` | 1,500 | 200 | $0.12 |
+| Verifier | `verifier-model/2` | 2,700 | 300 | $0.24 |
+| Synth | `synth-model:3` | 3,900 | 400 | $0.36 |
+| **Total** | | **150** | **—** | **$0.72** |
+
+Cost $0.72 / $1.00
+Input 100 · Output 50
+Engine `caduceus-engine-1` · 17 tool calls · ⏱ 2m 5s
+
+"##;
+
+const FOOTER_INCOMPLETE_CACHE: &str = r##"### 💰 Spend & tokens
+
+| Stage | Model | Tokens | Cached | Cost USD |
+| --- | --- | --- | --- | --- |
+| Finder | `test-model` | 1,500 | ~200 | $0.12 |
+| Verifier | `verifier-model/2` | 2,700 | ~300 | $0.24 |
+| Synth | `synth-model:3` | 3,900 | ~400 | $0.36 |
+| **Total** | | **150** | **~900** | **$0.72** |
+
+Cost $0.72 / $1.00
+Input 100 · Output 50 · Cached ~900
+Engine `caduceus-engine-1` · 17 tool calls · ⏱ 2m 5s
+
+"##;
+
+#[test]
+fn w_f_a1_golden_equality_spend_on() {
+    let rev = review(vec![finding("hardcoded secret", Severity::Blocking)]);
+    let full = full_meta();
+    let body = render_sticky_comment_v3(&input(&rev, Some(&full)));
+    assert_eq!(body, GOLDEN_FULL_ON);
+    assert!(
+        body.contains(&caduceus::review::render_spend_block(&full)),
+        "extractor block verbatim in sticky body"
+    );
+}
+
+#[test]
+fn w_f_a2_golden_equality_spend_off() {
+    let rev = review(vec![finding("hardcoded secret", Severity::Blocking)]);
+    let full = full_meta();
+    let mut inp = input(&rev, Some(&full));
+    inp.show_spend = false;
+    let body = render_sticky_comment_v3(&inp);
+    assert_eq!(body, GOLDEN_FULL_OFF);
+    assert!(
+        !body.contains("Spend & tokens"),
+        "spend block absent: {body}"
+    );
+    assert!(
+        body.contains("Engine `caduceus-engine-1` · 17 tool calls · ⏱ 2m 5s"),
+        "provenance line + separator quirk intact: {body}"
+    );
+}
+
+fn variant_metas() -> Vec<(RunMetaV3, &'static str)> {
+    let mut no_usd = full_meta();
+    no_usd.usd_ceiling_micro = 0;
+    no_usd.usd_pooled_micro = 0;
+    no_usd.usd_upstream_micro = 0;
+    no_usd.usd_computed_micro = 0;
+    no_usd.usd_estimated_micro = 0;
+    no_usd.finder_usd_micro = None;
+    no_usd.verifier_usd_micro = None;
+    no_usd.synth_usd_micro = None;
+    let mut ceiling_only = full_meta();
+    ceiling_only.usd_pooled_micro = 0;
+    ceiling_only.usd_upstream_micro = 0;
+    ceiling_only.usd_computed_micro = 0;
+    ceiling_only.usd_estimated_micro = 0;
+    ceiling_only.finder_usd_micro = None;
+    ceiling_only.verifier_usd_micro = None;
+    ceiling_only.synth_usd_micro = None;
+    let mut pooled_only = full_meta();
+    pooled_only.usd_ceiling_micro = 0;
+    pooled_only.usd_upstream_micro = 0;
+    pooled_only.usd_computed_micro = 0;
+    pooled_only.usd_estimated_micro = 0;
+    pooled_only.finder_usd_micro = None;
+    pooled_only.verifier_usd_micro = None;
+    pooled_only.synth_usd_micro = None;
+    let mut no_usage = full_meta();
+    no_usage.usage = None;
+    no_usage.finder_usage = None;
+    no_usage.verifier_usage = None;
+    no_usage.synth_usage = None;
+    let mut migrated = full_meta();
+    migrated.counted_face_tokens = None;
+    migrated.cached_read_tokens = 0;
+    let mut incomplete = full_meta();
+    incomplete.cached_read_incomplete_n = 2;
+    vec![
+        (full_meta(), FOOTER_FULL),
+        (no_usd, FOOTER_NO_USD),
+        (ceiling_only, FOOTER_CEILING_ONLY),
+        (pooled_only, FOOTER_POOLED_ONLY),
+        (no_usage, FOOTER_NO_USAGE),
+        (migrated, FOOTER_MIGRATED),
+        (incomplete, FOOTER_INCOMPLETE_CACHE),
+    ]
+}
+
+#[test]
+fn w_f_a3_legs_matrix_golden_equality() {
+    let rev = review(vec![finding("hardcoded secret", Severity::Blocking)]);
+    for (variant, golden) in variant_metas() {
+        let body = render_sticky_comment_v3(&input(&rev, Some(&variant)));
+        assert_eq!(footer_region(&body), golden);
+    }
+}
+
+#[test]
+fn w_f_a4_truncation_reserve_undisturbed() {
+    let mut huge_a = finding("huge-a", Severity::Warning);
+    huge_a.body = "x".repeat(40_000);
+    let mut huge_b = finding("huge-b", Severity::Warning);
+    huge_b.body = "y".repeat(40_000);
+    let big_review = review(vec![huge_a, huge_b]);
+    let full = full_meta();
+    let body = render_sticky_comment_v3(&input(&big_review, Some(&full)));
+    assert_eq!(body.len(), 41_038, "truncation point unmoved");
+    let tail = format!("{FOOTER_FULL}{}\n", marker_for_generation(1));
+    assert!(
+        body.ends_with(&tail),
+        "footer byte-equal at truncation tail"
+    );
+    assert!(body.contains("huge-a"), "first finding survives whole");
+    assert!(!body.contains("huge-b"), "tail finding dropped whole");
+}
+
+#[test]
+fn w_f_a5_extractor_unit_shape() {
+    for (variant, golden) in variant_metas() {
+        let block = caduceus::review::render_spend_block(&variant);
+        assert!(
+            block.starts_with("### 💰 Spend & tokens\n\n"),
+            "block opens at heading: {block}"
+        );
+        assert!(block.ends_with('\n'), "block ends with newline: {block}");
+        assert!(
+            !block.contains("Engine `"),
+            "no provenance in spend block: {block}"
+        );
+        assert!(!block.contains("tool calls"), "no provenance: {block}");
+        assert!(
+            golden.starts_with(block.as_str()),
+            "extractor block is the golden region head"
+        );
+    }
+}

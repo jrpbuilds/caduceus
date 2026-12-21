@@ -45,6 +45,162 @@ pub struct RenderInputV3<'a> {
     pub min_display_confidence: Option<u8>,
 }
 
+/// Spend & tokens block shared by the sticky footer and the
+/// check-run summary (PR-A2): heading, stage table, cost line,
+/// pooled tokens line. No provenance line, no leading separator —
+/// callers own their separators. Rendered whenever called; the
+/// `show_spend` gate stays with callers (sticky parity).
+pub fn render_spend_block(meta: &RunMetaV3) -> String {
+    let fmt_cents = crate::review::engine::usd::format_micro_usd_cents;
+    let show_usd = meta.usd_ceiling_micro > 0 || meta.usd_pooled_micro > 0;
+    let model_cell = |model: &Option<String>| match model {
+        Some(model) => format!("`{}`", escape_table_cell(model)),
+        None => "—".to_string(),
+    };
+    let mut footer = String::new();
+    footer.push_str("### 💰 Spend & tokens\n\n");
+    if show_usd {
+        footer.push_str("| Stage | Model | Tokens | Cached | Cost USD |\n");
+        footer.push_str("| --- | --- | --- | --- | --- |\n");
+    } else {
+        footer.push_str("| Stage | Model | Tokens | Cached |\n");
+        footer.push_str("| --- | --- | --- | --- |\n");
+    }
+    // Stage cached cells share the pooled coverage
+    // signal (gen-1 #815 warning): legs carry no
+    // per-stage coverage bit, so every stage sum is
+    // `~`-marked whenever any response lacked a
+    // cache-read leg — the same condition that marks
+    // the Total cell, keeping the table consistent.
+    let cached_partial = meta.cached_read_incomplete_n > 0;
+    let stage_row = |stage: &str,
+                     model: &Option<String>,
+                     usage: &Option<crate::review::TokenUsage>,
+                     usd_micro: Option<u64>| {
+        let tokens = stage_token_cell(usage.as_ref());
+        let cached = match usage.as_ref().and_then(|u| u.cache_read) {
+            Some(v) => format!(
+                "{}{}",
+                if cached_partial { "~" } else { "" },
+                crate::review::engine::usd::group_thousands(v)
+            ),
+            None => "—".to_string(),
+        };
+        if show_usd {
+            let usd = match usd_micro {
+                Some(micro) => format!("${}", fmt_cents(micro)),
+                None => "—".to_string(),
+            };
+            format!(
+                "| {stage} | {} | {tokens} | {cached} | {usd} |\n",
+                model_cell(model)
+            )
+        } else {
+            format!(
+                "| {stage} | {} | {tokens} | {cached} |\n",
+                model_cell(model)
+            )
+        }
+    };
+    footer.push_str(&stage_row(
+        "Finder",
+        &meta.finder_model,
+        &meta.finder_usage,
+        meta.finder_usd_micro,
+    ));
+    footer.push_str(&stage_row(
+        "Verifier",
+        &meta.verifier_model,
+        &meta.verifier_usage,
+        meta.verifier_usd_micro,
+    ));
+    footer.push_str(&stage_row(
+        "Synth",
+        &meta.synth_model,
+        &meta.synth_usage,
+        meta.synth_usd_micro,
+    ));
+    // Stamped pooled cached reads (#811): gated on
+    // the Slice B stamp's presence, `~`-marked when
+    // read coverage was incomplete. Shared by the
+    // Total row and the tokens line below so the two
+    // renderings cannot drift (gen-1 #815 suggestion).
+    let stamped_cached = || -> Option<String> {
+        meta.counted_face_tokens.as_ref().map(|_| {
+            let marker = if meta.cached_read_incomplete_n > 0 {
+                "~"
+            } else {
+                ""
+            };
+            format!(
+                "{}{}",
+                marker,
+                crate::review::engine::usd::group_thousands(meta.cached_read_tokens)
+            )
+        })
+    };
+    let total_cached = stamped_cached().unwrap_or_else(|| "—".to_string());
+    if show_usd {
+        footer.push_str(&format!(
+            "| **Total** | | **{}** | **{}** | **${}** |\n",
+            token_summary(meta),
+            total_cached,
+            fmt_cents(meta.usd_pooled_micro)
+        ));
+    } else {
+        footer.push_str(&format!(
+            "| **Total** | | **{}** | **{}** |\n",
+            token_summary(meta),
+            total_cached
+        ));
+    }
+    footer.push('\n');
+    // Compact cost budget line (#811): pooled
+    // judged spend at cents level against the
+    // ceiling when configured. The per-rung source
+    // split stays in capture/logs; the table above
+    // carries the stage USD legs.
+    if show_usd {
+        let any_spend = meta.usd_pooled_micro > 0
+            || meta.usd_upstream_micro > 0
+            || meta.usd_computed_micro > 0
+            || meta.usd_estimated_micro > 0;
+        if meta.usd_ceiling_micro > 0 {
+            footer.push_str(&format!(
+                "Cost ${} / ${}\n",
+                fmt_cents(meta.usd_pooled_micro),
+                fmt_cents(meta.usd_ceiling_micro)
+            ));
+        } else if any_spend {
+            footer.push_str(&format!("Cost ${}\n", fmt_cents(meta.usd_pooled_micro)));
+        }
+    }
+    // Compact pooled tokens line (#811): face
+    // input/output per-field sums from the pooled
+    // usage, plus the stamped cached reads (`~` when
+    // read coverage was incomplete). Untracked
+    // fields render `—`; the Cached segment appears
+    // only when the Slice B stamp exists (migrated
+    // rows omit it rather than fabricate a zero).
+    let mut segments: Vec<String> = Vec::new();
+    if let Some(usage) = &meta.usage {
+        let cell = |v: Option<u64>| match v {
+            Some(v) => crate::review::engine::usd::group_thousands(v),
+            None => "—".to_string(),
+        };
+        segments.push(format!("Input {}", cell(usage.prompt_tokens)));
+        segments.push(format!("Output {}", cell(usage.completion_tokens)));
+    }
+    if let Some(cached) = stamped_cached() {
+        segments.push(format!("Cached {cached}"));
+    }
+    if !segments.is_empty() {
+        footer.push_str(&segments.join(" · "));
+        footer.push('\n');
+    }
+    footer
+}
+
 /// Render the canonical v3 sticky body beside the retained v1
 /// renderer (the v2 renderer retired here: v1/v2 blobs migrate
 /// to canonical v3 before rendering). Mockup A (verdict-first,
@@ -207,154 +363,10 @@ pub fn render_sticky_comment_v3(input: &RenderInputV3<'_>) -> String {
     // Engine/tool-calls/duration provenance line below renders
     // either way.
     let footer = input.meta.map(|meta| {
-        let fmt_cents = crate::review::engine::usd::format_micro_usd_cents;
-        let show_usd = meta.usd_ceiling_micro > 0 || meta.usd_pooled_micro > 0;
-        let model_cell = |model: &Option<String>| match model {
-            Some(model) => format!("`{}`", escape_table_cell(model)),
-            None => "—".to_string(),
-        };
         let mut footer = String::new();
         if input.show_spend {
-            footer.push_str("\n### 💰 Spend & tokens\n\n");
-            if show_usd {
-                footer.push_str("| Stage | Model | Tokens | Cached | Cost USD |\n");
-                footer.push_str("| --- | --- | --- | --- | --- |\n");
-            } else {
-                footer.push_str("| Stage | Model | Tokens | Cached |\n");
-                footer.push_str("| --- | --- | --- | --- |\n");
-            }
-            // Stage cached cells share the pooled coverage
-            // signal (gen-1 #815 warning): legs carry no
-            // per-stage coverage bit, so every stage sum is
-            // `~`-marked whenever any response lacked a
-            // cache-read leg — the same condition that marks
-            // the Total cell, keeping the table consistent.
-            let cached_partial = meta.cached_read_incomplete_n > 0;
-            let stage_row = |stage: &str,
-                             model: &Option<String>,
-                             usage: &Option<crate::review::TokenUsage>,
-                             usd_micro: Option<u64>| {
-                let tokens = stage_token_cell(usage.as_ref());
-                let cached = match usage.as_ref().and_then(|u| u.cache_read) {
-                    Some(v) => format!(
-                        "{}{}",
-                        if cached_partial { "~" } else { "" },
-                        crate::review::engine::usd::group_thousands(v)
-                    ),
-                    None => "—".to_string(),
-                };
-                if show_usd {
-                    let usd = match usd_micro {
-                        Some(micro) => format!("${}", fmt_cents(micro)),
-                        None => "—".to_string(),
-                    };
-                    format!(
-                        "| {stage} | {} | {tokens} | {cached} | {usd} |\n",
-                        model_cell(model)
-                    )
-                } else {
-                    format!(
-                        "| {stage} | {} | {tokens} | {cached} |\n",
-                        model_cell(model)
-                    )
-                }
-            };
-            footer.push_str(&stage_row(
-                "Finder",
-                &meta.finder_model,
-                &meta.finder_usage,
-                meta.finder_usd_micro,
-            ));
-            footer.push_str(&stage_row(
-                "Verifier",
-                &meta.verifier_model,
-                &meta.verifier_usage,
-                meta.verifier_usd_micro,
-            ));
-            footer.push_str(&stage_row(
-                "Synth",
-                &meta.synth_model,
-                &meta.synth_usage,
-                meta.synth_usd_micro,
-            ));
-            // Stamped pooled cached reads (#811): gated on
-            // the Slice B stamp's presence, `~`-marked when
-            // read coverage was incomplete. Shared by the
-            // Total row and the tokens line below so the two
-            // renderings cannot drift (gen-1 #815 suggestion).
-            let stamped_cached = || -> Option<String> {
-                meta.counted_face_tokens.as_ref().map(|_| {
-                    let marker = if meta.cached_read_incomplete_n > 0 {
-                        "~"
-                    } else {
-                        ""
-                    };
-                    format!(
-                        "{}{}",
-                        marker,
-                        crate::review::engine::usd::group_thousands(meta.cached_read_tokens)
-                    )
-                })
-            };
-            let total_cached = stamped_cached().unwrap_or_else(|| "—".to_string());
-            if show_usd {
-                footer.push_str(&format!(
-                    "| **Total** | | **{}** | **{}** | **${}** |\n",
-                    token_summary(meta),
-                    total_cached,
-                    fmt_cents(meta.usd_pooled_micro)
-                ));
-            } else {
-                footer.push_str(&format!(
-                    "| **Total** | | **{}** | **{}** |\n",
-                    token_summary(meta),
-                    total_cached
-                ));
-            }
             footer.push('\n');
-            // Compact cost budget line (#811): pooled
-            // judged spend at cents level against the
-            // ceiling when configured. The per-rung source
-            // split stays in capture/logs; the table above
-            // carries the stage USD legs.
-            if show_usd {
-                let any_spend = meta.usd_pooled_micro > 0
-                    || meta.usd_upstream_micro > 0
-                    || meta.usd_computed_micro > 0
-                    || meta.usd_estimated_micro > 0;
-                if meta.usd_ceiling_micro > 0 {
-                    footer.push_str(&format!(
-                        "Cost ${} / ${}\n",
-                        fmt_cents(meta.usd_pooled_micro),
-                        fmt_cents(meta.usd_ceiling_micro)
-                    ));
-                } else if any_spend {
-                    footer.push_str(&format!("Cost ${}\n", fmt_cents(meta.usd_pooled_micro)));
-                }
-            }
-            // Compact pooled tokens line (#811): face
-            // input/output per-field sums from the pooled
-            // usage, plus the stamped cached reads (`~` when
-            // read coverage was incomplete). Untracked
-            // fields render `—`; the Cached segment appears
-            // only when the Slice B stamp exists (migrated
-            // rows omit it rather than fabricate a zero).
-            let mut segments: Vec<String> = Vec::new();
-            if let Some(usage) = &meta.usage {
-                let cell = |v: Option<u64>| match v {
-                    Some(v) => crate::review::engine::usd::group_thousands(v),
-                    None => "—".to_string(),
-                };
-                segments.push(format!("Input {}", cell(usage.prompt_tokens)));
-                segments.push(format!("Output {}", cell(usage.completion_tokens)));
-            }
-            if let Some(cached) = stamped_cached() {
-                segments.push(format!("Cached {cached}"));
-            }
-            if !segments.is_empty() {
-                footer.push_str(&segments.join(" · "));
-                footer.push('\n');
-            }
+            footer.push_str(&render_spend_block(meta));
         }
         if !input.show_spend {
             footer.push('\n');

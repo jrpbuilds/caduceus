@@ -88,7 +88,7 @@ use crate::infra::config::{Config, PublicationMode};
 use crate::infra::error::{CaduceusError, CaduceusResult};
 use crate::review::check_lane::{
     apply_record_intent, render_finding_lines_v1, render_finding_lines_v3,
-    run_lane_pass_after_sticky, spend_footer_reserve_bytes, LaneContext, LaneSeed,
+    run_lane_pass_after_sticky, seed_spend_footer, LaneContext, LaneSeed,
 };
 use crate::review::check_outcome::{derive_check_outcome, derive_check_outcome_v1};
 use crate::review::sticky_comment::{
@@ -524,7 +524,7 @@ pub async fn finalize_review(
             derived: Some((outcome, has_fail)),
             started_at: result_v3.meta.started_at,
             finding_lines: render_finding_lines_v3(review_v3),
-            footer_reserve_bytes: spend_footer_reserve_bytes(&input_v3),
+            spend_footer: seed_spend_footer(&meta, input_v3.show_spend),
         };
         (verdict, sticky, arm_merge_sha, lane_seed)
     } else {
@@ -626,7 +626,7 @@ pub async fn finalize_review(
             derived: Some((outcome, has_fail)),
             started_at: None,
             finding_lines: render_finding_lines_v1(review),
-            footer_reserve_bytes: 0,
+            spend_footer: None,
         };
         (verdict, sticky, arm_merge_sha, lane_seed)
     };
