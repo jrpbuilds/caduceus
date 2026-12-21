@@ -688,6 +688,185 @@ fn doctor_pricing_rows_render_sources() {
     assert!(caduceus::readiness::usd_pricing_report(&bare).is_none());
 }
 
+// ---------- doctor rows: stale / unresolved / rendered (#824 AC3) ----------
+
+fn load_doctor824_cfg(
+    auto_review_yaml: &str,
+    finder: Option<&str>,
+    verifier: Option<&str>,
+    cache: Option<&CachedPricing>,
+    base_url: &str,
+) -> Result<(tempfile::TempDir, Config), caduceus::infra::error::CaduceusError> {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let state_dir = dir.path().join("state");
+    std::fs::create_dir_all(&state_dir).expect("state dir");
+    if let Some(cache) = cache {
+        store_pricing_cache(&state_dir, cache).expect("seed cache");
+    }
+    let path = dir.path().join("config.yaml");
+    let body = format!(
+        "worker_command: [\"python3\", \"/tmp/bridge.py\"]\n\
+         state_dir: \"{}\"\n\
+         reduced_containment_acknowledged: true\n\
+         auto_review:\n{}",
+        state_dir.display(),
+        auto_review_yaml
+    );
+    std::fs::write(&path, body).expect("write config");
+    let env = RawEnv {
+        caduceus_llm_base_url: Some(base_url.to_string()),
+        caduceus_llm_model: finder.map(str::to_string),
+        caduceus_llm_model_verifier: verifier.map(str::to_string),
+        ..Default::default()
+    };
+    // The caller keeps the TempDir alive for the test's scope:
+    // Config points into it and doctor reads the seeded cache
+    // from it; dropping it at scope end cleans up (no leak).
+    Ok((dir, Config::load_from_captured(&path, &env)?))
+}
+
+#[tokio::test]
+async fn doctor_pricing_rows_stale_and_unresolved() {
+    // Wiremock gateway: even where a load could theoretically
+    // reach the startup-fetch leg, it can only ever hit this
+    // (zero spend, absolute).
+    let gateway = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/v1/models"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"data": []})))
+        .mount(&gateway)
+        .await;
+
+    // Stale: 25h-old cache still binds → stale rows, exact models.
+    let stale_at = chrono::Utc::now().timestamp() - 25 * 3600;
+    let stale = CachedPricing {
+        schema_version: PRICING_CACHE_SCHEMA_VERSION,
+        fetched_at_unix: stale_at,
+        models: BTreeMap::from([
+            ("finder-model".to_string(), card(1, 2, 3)),
+            ("verifier-model".to_string(), card(4, 5, 6)),
+        ]),
+    };
+    let (_dir, cfg) = load_doctor824_cfg(
+        "  usd_ceiling: 1.50\n",
+        Some("finder-model"),
+        Some("verifier-model"),
+        Some(&stale),
+        &gateway.uri(),
+    )
+    .expect("stale load");
+    let report = caduceus::readiness::usd_pricing_report(&cfg).expect("row present");
+    assert_eq!(report.models.len(), 2);
+    for (row, model) in report.models.iter().zip(["finder-model", "verifier-model"]) {
+        assert_eq!(row.model.as_deref(), Some(model));
+        assert!(
+            row.source.starts_with("stale (") && row.source.ends_with(" ago)"),
+            "stale row shape: {}",
+            row.source
+        );
+        assert!(
+            row.source.contains("1d"),
+            "25h cache renders a 1d age: {}",
+            row.source
+        );
+    }
+
+    // Unresolved: ceiling unset (fail-open load), no cache, no
+    // override → unresolved rows naming the exact stage models.
+    // Verifier env unset falls back to the finder model, so
+    // both rows name ghost-finder.
+    let (_dir, cfg) = load_doctor824_cfg(
+        "  enabled: false\n",
+        Some("ghost-finder"),
+        None,
+        None,
+        &gateway.uri(),
+    )
+    .expect("fail-open load");
+    let report = caduceus::readiness::usd_pricing_report(&cfg).expect("row present");
+    assert_eq!(report.models.len(), 2);
+    for row in &report.models {
+        assert_eq!(row.model.as_deref(), Some("ghost-finder"));
+        assert_eq!(row.source, "unresolved");
+    }
+
+    // Not configured: stage models cleared post-load (pure
+    // report function) → not-configured rows, no model ids.
+    let (_dir, mut bare) = load_doctor824_cfg(
+        "  enabled: false\n",
+        Some("ghost-finder"),
+        None,
+        None,
+        &gateway.uri(),
+    )
+    .expect("fail-open load");
+    bare.llm.model = None;
+    bare.llm.verifier_model = None;
+    let report = caduceus::readiness::usd_pricing_report(&bare).expect("row present");
+    assert_eq!(report.models.len(), 2);
+    for row in &report.models {
+        assert_eq!(row.model, None);
+        assert_eq!(row.source, "not configured");
+    }
+}
+
+#[tokio::test]
+async fn doctor_rendered_pricing_lines() {
+    let gateway = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/v1/models"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"data": []})))
+        .mount(&gateway)
+        .await;
+
+    // Unresolved fail-open doctor view: exact rendered line
+    // naming the model.
+    let (_dir, cfg) = load_doctor824_cfg(
+        "  enabled: false\n",
+        Some("ghost-finder"),
+        None,
+        None,
+        &gateway.uri(),
+    )
+    .expect("fail-open load");
+    let mut report = caduceus::readiness::assemble_report(Vec::new());
+    report.usd_pricing = caduceus::readiness::usd_pricing_report(&cfg);
+    let rendered = caduceus::readiness::render_human(&report);
+    assert!(
+        rendered.contains("usd pricing llm.model (finder) 'ghost-finder': unresolved"),
+        "unresolved rendered line:\n{rendered}"
+    );
+    assert!(
+        rendered.contains(
+            "usd pricing llm.verifier_model (verifier, resolved) 'ghost-finder': unresolved"
+        ),
+        "verifier fallback rendered line:\n{rendered}"
+    );
+
+    // Stale rendered line names the exact model + stale age.
+    let stale_at = chrono::Utc::now().timestamp() - 25 * 3600;
+    let stale = CachedPricing {
+        schema_version: PRICING_CACHE_SCHEMA_VERSION,
+        fetched_at_unix: stale_at,
+        models: BTreeMap::from([("finder-model".to_string(), card(1, 2, 3))]),
+    };
+    let (_dir, cfg) = load_doctor824_cfg(
+        "  usd_ceiling: 1.50\n",
+        Some("finder-model"),
+        Some("finder-model"),
+        Some(&stale),
+        &gateway.uri(),
+    )
+    .expect("stale load");
+    let mut report = caduceus::readiness::assemble_report(Vec::new());
+    report.usd_pricing = caduceus::readiness::usd_pricing_report(&cfg);
+    let rendered = caduceus::readiness::render_human(&report);
+    assert!(
+        rendered.contains("usd pricing llm.model (finder) 'finder-model': stale ("),
+        "stale rendered line:\n{rendered}"
+    );
+}
+
 // ---------- lazy tick refresh ----------
 
 #[tokio::test]
