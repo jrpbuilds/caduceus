@@ -77,7 +77,8 @@ pub enum GitShadowKind {
 pub struct ImageRef(String);
 
 impl ImageRef {
-    /// Module-private constructor — only accessible from `sandbox_spec.rs`.
+    /// Module-tree-private constructor — only accessible from within
+    /// the `sandbox_spec` module tree (in practice, by `resolve`).
     /// Rejects any reference without `@sha256:`.
     pub(super) fn new(reference: &str) -> CaduceusResult<Self> {
         if !reference.contains("@sha256:") {
@@ -310,11 +311,12 @@ impl SandboxSpec {
     }
 }
 
-// --- Module-private constructor --------------------------------------------
+// --- Module-tree-private constructor ---------------------------------------
 
 impl SandboxSpec {
-    /// Module-private constructor. Only callable from within
-    /// `sandbox_spec.rs` (i.e., by [`crate::executor::sandbox_spec::resolve`]).
+    /// Module-tree-private constructor. Only callable from within
+    /// the `sandbox_spec` module tree (in practice, by
+    /// [`crate::executor::sandbox_spec::resolve`]).
     #[allow(clippy::too_many_arguments)]
     pub(super) fn new(
         name: String,
