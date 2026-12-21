@@ -583,14 +583,18 @@ providers), Caduceus falls back to the public
 `<state_dir>/registry-pricing-cache.json` (0600, schema-versioned),
 refreshed at load/tick when older than 7d. Registry ids resolve by
 exact key or `canonical_model_id`, then vendor-scoped
-(`vendor/model`), then bare id only when every provider carrying
-that id lists the same price — conflicting prices are ambiguous and
-count as unresolved, never guessed. A trailing `:free` tag resolves
-the base entry at its list price. A LiteLLM deployment **alias**
-that is not itself a registry model id does not resolve: with a
-ceiling set, load refuses naming the alias (declare it in
-`usd_rates` — the explicit door — or name the underlying model);
-doctor shows the row as `unresolved`. Registry prices are vendor
+(`vendor/model`), then the explicit deployment-alias table, then
+bare id only when every provider carrying that id lists the same
+price — conflicting prices are ambiguous and count as unresolved,
+never guessed. A trailing `:free` tag resolves the base entry at
+its list price. A LiteLLM deployment **alias** that is not itself
+a registry model id resolves only when listed in the explicit
+alias table (currently `deepseek-flash-latest` →
+`deepseek-v4-flash`; an alias whose target is absent falls
+through to unresolved): with a ceiling set, load refuses naming
+an unlisted alias (declare it in `usd_rates` — the explicit
+door — or name the underlying model); doctor shows the row as
+`unresolved`. Registry prices are vendor
 list prices in USD per million tokens, converted to the same
 nano-USD cards; an all-zero registry entry is the only priced-free
 registry card.
