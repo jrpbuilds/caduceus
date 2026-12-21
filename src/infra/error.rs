@@ -18,7 +18,7 @@
 use std::path::PathBuf;
 mod format;
 mod redact;
-pub use self::format::VoiceError;
+pub use self::format::{store_version_guidance, VoiceError};
 pub use self::redact::{redact_registered_values, register_secret_value, scrub};
 
 /// One live readiness failure included in an OCI dispatch refusal.
