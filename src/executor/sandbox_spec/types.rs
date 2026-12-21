@@ -3,8 +3,10 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::infra::config::SandboxNetwork;
+use super::facts::RuntimeFacts;
+use crate::infra::config::{SandboxConfig, SandboxNetwork};
 use crate::infra::error::{CaduceusError, CaduceusResult};
+use crate::worker::worker_contract::{CONTAINER_OUTPUT_PATH, CONTAINER_WORKSPACE_PATH};
 
 // ---------------------------------------------------------------------------
 // Public types
@@ -367,5 +369,96 @@ pub fn select_git_shadow(kind: GitShadowKind, shadow_host: &Path) -> Option<Moun
             read_only: true,
         }),
         GitShadowKind::Absent => None,
+    }
+}
+
+// --- Mount/identity assembly for `resolve` ---------------------------
+
+/// Step 4 of `resolve_with_env`: assemble the workspace, output,
+/// and optional `.git` shadow mounts from the admitted normalized
+/// host paths. Returns `(workspace_mount, output_mount, git_shadow)`.
+pub(super) fn assemble_mounts(
+    runtime: &RuntimeFacts,
+    worktree_norm: PathBuf,
+    output_norm: PathBuf,
+    shadow_norm: PathBuf,
+) -> (MountSpec, MountSpec, Option<MountSpec>) {
+    // 4. Mounts — exactly one workspace mount and one output mount,
+    //    with fixed canonical container paths, plus the optional
+    //    read-only `.git` shadow at `/workspace/.git`.
+    // Binary-worker mode swaps the read-write worktree surface
+    // for the read-only bare mirror at the mirror container
+    // path (identical `RepoTools` behaviour in-container); the
+    // `.git` shadow is a harness-worktree concept and never
+    // mounts alongside the mirror.
+    let (workspace_mount, git_shadow) = if runtime.binary_worker {
+        (
+            MountSpec {
+                host_path: worktree_norm,
+                container_path: PathBuf::from(crate::executor::oci_tail::CONTAINER_MIRROR_PATH),
+                read_only: true,
+            },
+            None,
+        )
+    } else {
+        (
+            MountSpec {
+                host_path: worktree_norm,
+                container_path: PathBuf::from(CONTAINER_WORKSPACE_PATH),
+                read_only: false,
+            },
+            select_git_shadow(runtime.git_shadow_kind, &shadow_norm),
+        )
+    };
+    let output_mount = MountSpec {
+        host_path: output_norm,
+        container_path: PathBuf::from(CONTAINER_OUTPUT_PATH),
+        read_only: false,
+    };
+    (workspace_mount, output_mount, git_shadow)
+}
+
+/// Step 5 of `resolve_with_env`: resolve the container identity
+/// from the closed `(engine, engine_mode)` matrix over the probed
+/// worktree-owner uid/gid facts.
+pub(super) fn resolve_identity(
+    sandbox: &SandboxConfig,
+    runtime: &RuntimeFacts,
+) -> ResolvedIdentity {
+    // 5. Identity — the closed 4-case matrix over
+    //    (engine, engine_mode). `uid`/`gid` are always the probed
+    //    worktree-owner facts; there is deliberately no fallback to
+    //    a hard-coded identity.
+    match (sandbox.engine, runtime.engine_mode) {
+        (SandboxEngine::Docker, EngineMode::Rootful) => ResolvedIdentity {
+            uid: runtime.worktree_uid,
+            gid: runtime.worktree_gid,
+            emit_user: true,
+            userns: None,
+        },
+        // Container root maps to the unprivileged engine user via the
+        // rootless user namespace; no `--user` is emitted.
+        (SandboxEngine::Docker, EngineMode::Rootless) => ResolvedIdentity {
+            uid: runtime.worktree_uid,
+            gid: runtime.worktree_gid,
+            emit_user: false,
+            userns: None,
+        },
+        // In-container uid/gid = the user invoking Podman = the
+        // daemon user = the worktree owner (the daemon created the
+        // worktree). Plain `keep-id` — no uid=/gid= mapping, which is
+        // what removed the hard-coded 1000 mapping.
+        (SandboxEngine::Podman, EngineMode::Rootless) => ResolvedIdentity {
+            uid: runtime.worktree_uid,
+            gid: runtime.worktree_gid,
+            emit_user: false,
+            userns: Some("keep-id"),
+        },
+        (SandboxEngine::Podman, EngineMode::Rootful) => ResolvedIdentity {
+            uid: runtime.worktree_uid,
+            gid: runtime.worktree_gid,
+            emit_user: true,
+            userns: None,
+        },
     }
 }
