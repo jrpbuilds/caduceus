@@ -14,6 +14,7 @@ use caduceus::config::{Config, RawEnv};
 use caduceus::infra::config::{
     review_usd_rates, UsdContextTier, UsdLongContextRates, UsdRateSource, UsdRates,
 };
+use caduceus::infra::logging::build_test_subscriber;
 use caduceus::llm::pricing::{
     fetch_pricing_cards, load_pricing_cache, maybe_refresh_pricing_cache, models_url,
     parse_pricing_cards, pricing_cache_path, reset_refresh_throttle_for_tests, store_pricing_cache,
@@ -352,6 +353,84 @@ fn corrupt_cache_reads_as_absent() {
     assert_eq!(
         load_pricing_cache(Path::new("/nonexistent-pricing-dir")),
         None
+    );
+}
+
+#[test]
+#[serial_test::serial]
+fn unreadable_cache_warns_and_reads_as_absent() {
+    // #832 AC3: a cache that exists but cannot be read (IO
+    // error other than NotFound — e.g. an operator permission
+    // fault) warns naming the file instead of being silently
+    // conflated with a missing cache; it still reads as
+    // absent. Capture mirrors
+    // tests/config/token_gh_warning_test.rs (file-backed
+    // subscriber via `set_default`); #[serial] because
+    // callsite interest is process-wide and cached.
+    fn capture_load(state_dir: &Path) -> (Option<CachedPricing>, String) {
+        let dir = tempfile::tempdir().expect("capture tempdir");
+        let capture = dir.path().join("events.log");
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&capture)
+            .expect("open capture file");
+        let subscriber = build_test_subscriber(std::sync::Mutex::new(file));
+        let loaded = {
+            let _guard = tracing::subscriber::set_default(subscriber);
+            tracing::callsite::rebuild_interest_cache();
+            load_pricing_cache(state_dir)
+        };
+        let body = std::fs::read_to_string(&capture).expect("read capture");
+        (loaded, body)
+    }
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = pricing_cache_path(dir.path());
+
+    // Permission fault: chmod 000 errors for non-root users
+    // but root bypasses it, so run this subcase only when the
+    // read actually fails; always restore the mode afterwards.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::write(&path, "{}").expect("seed cache file");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000))
+            .expect("chmod 000 cache file");
+        if std::fs::read_to_string(&path).is_err() {
+            let (loaded, body) = capture_load(dir.path());
+            assert_eq!(loaded, None, "unreadable cache reads as absent");
+            assert!(
+                body.contains("usd_pricing_cache_unreadable"),
+                "capture must carry the unreadable event:\n{body}"
+            );
+            assert!(
+                body.contains(&path.display().to_string()),
+                "capture must name the cache file:\n{body}"
+            );
+        }
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
+            .expect("restore cache file mode");
+        std::fs::remove_file(&path).expect("remove cache file");
+    }
+
+    // Directory in place of the cache file: the read fails
+    // (EISDIR) for every user, root included — the portable
+    // unreadable subcase.
+    std::fs::create_dir(&path).expect("plant cache-path directory");
+    assert!(
+        std::fs::read_to_string(&path).is_err(),
+        "directory cache path must not read as a file"
+    );
+    let (loaded, body) = capture_load(dir.path());
+    assert_eq!(loaded, None, "unreadable cache reads as absent");
+    assert!(
+        body.contains("usd_pricing_cache_unreadable"),
+        "capture must carry the unreadable event:\n{body}"
+    );
+    assert!(
+        body.contains(&path.display().to_string()),
+        "capture must name the cache path:\n{body}"
     );
 }
 
