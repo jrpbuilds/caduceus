@@ -1943,6 +1943,7 @@ async fn w_e43_multibyte_summary_respects_byte_cap_and_reserve() {
     let (client, mut cfg) = mock_client(&gh);
     cfg.auto_review = Some(AutoReviewConfig {
         show_spend: true,
+        tool_batching: false,
         checks_enabled: true,
         min_display_confidence: None,
         enabled: true,
@@ -2046,6 +2047,7 @@ const SIZED_TITLE: &str = "Pass with warnings — 5 finding(s)";
 fn enable_spend(cfg: &mut Config) {
     cfg.auto_review = Some(AutoReviewConfig {
         show_spend: true,
+        tool_batching: false,
         checks_enabled: true,
         min_display_confidence: None,
         enabled: true,
