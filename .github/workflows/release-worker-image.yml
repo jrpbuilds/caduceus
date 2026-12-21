@@ -229,3 +229,240 @@ jobs:
           else
             echo "note: GitHub release for $GITHUB_REF_NAME not found yet; digest-only pin is recorded in the workflow summary" >> "$GITHUB_STEP_SUMMARY"
           fi
+
+  publish-lab:
+    # Lab image (Track L, L1 #927): the amd64-only PHP
+    # test-execution image (`caduceus-lab`, named by Jake
+    # 2026-12-21 — generic "lab", may serve generic/test use
+    # later), cloned from `publish` (no Rust build) with
+    # `publish-worker`'s pre-publish verify pattern adapted
+    # to php/composer/git. Coded now, publishes only on `v*`
+    # tags from the canonical repository; the first publish
+    # waits on the `v3.0.0` tag (cut after the #857/L1
+    # workflow merges). The echoed pin is DIGEST-ONLY
+    # (`ghcr.io/jrpbuilds/caduceus-lab@sha256:<digest>`) —
+    # the only ref form the lab profile validator accepts;
+    # never emit a `:tag@` form here.
+    if: github.repository == 'jrpbuilds/caduceus'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      # Verify BEFORE publishing (publish-worker precedent):
+      # the tag that produces the digest of record never
+      # passes ci.yml (PR / main-push triggers only), so this
+      # job itself must assert the contract — no entrypoint,
+      # non-root USER, contents, amd64 — mirroring the
+      # oci-lab-image CI job. A failure here stops the push.
+      - name: Build lab image locally for verification
+        run: |
+          set -euo pipefail
+          docker build --pull \
+            -f plugin-assets/lab-image/Containerfile \
+            -t caduceus-lab:publish-check \
+            plugin-assets/lab-image
+
+      - name: Verify image contract before publishing
+        run: |
+          set -euo pipefail
+          entrypoint="$(docker inspect --format '{{json .Config.Entrypoint}}' caduceus-lab:publish-check)"
+          echo "entrypoint: $entrypoint"
+          [ "$entrypoint" = 'null' ] || {
+            echo "expected no ENTRYPOINT (lab dispatch passes arbitrary argv)" >&2
+            exit 1
+          }
+          cmd="$(docker inspect --format '{{json .Config.Cmd}}' caduceus-lab:publish-check)"
+          echo "cmd: $cmd"
+          [ "$cmd" = '["php","--version"]' ] || {
+            echo "expected default CMD [php --version]" >&2
+            exit 1
+          }
+          user="$(docker inspect --format '{{.Config.User}}' caduceus-lab:publish-check)"
+          echo "user: $user"
+          case "$user" in
+            ""|root|0|0:0)
+              echo "expected a non-root image USER" >&2
+              exit 1
+              ;;
+          esac
+          [ "$user" = 'caduceus' ] || {
+            echo "expected USER caduceus (uid 10001 parity pin)" >&2
+            exit 1
+          }
+          arch="$(docker inspect --format '{{.Architecture}}' caduceus-lab:publish-check)"
+          echo "arch: $arch"
+          [ "$arch" = 'amd64' ] || {
+            echo "expected amd64-only image" >&2
+            exit 1
+          }
+          docker run --rm --entrypoint /bin/sh caduceus-lab:publish-check -c '
+            set -eu
+            php -v | grep -q "PHP 8.4"
+            composer --version | grep -q "Composer version 2.11.4"
+            git --version >/dev/null
+            php -m | grep -qi "^mbstring$"
+            php -m | grep -qi "^dom$"
+            php -m | grep -qi "^curl$"
+            php -m | grep -qi "^zip$"
+            test -s /etc/ssl/certs/ca-certificates.crt
+            uid="$(id -u)"
+            echo "container uid: $uid"
+            [ "$uid" != "0" ]
+          '
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract version
+        id: version
+        run: echo "version=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
+
+      - name: Compute annotation timestamp
+        id: created
+        # `created` derives from SOURCE_DATE_EPOCH when set,
+        # else the source commit time — never build wall-clock
+        # (Q-P5-11, #857 pattern).
+        run: |
+          epoch="${SOURCE_DATE_EPOCH:-$(git log -1 --format=%ct)}"
+          echo "created=$(date -u -d "@$epoch" +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_OUTPUT"
+
+      - name: Build and push lab image
+        id: build-lab
+        uses: docker/build-push-action@v7
+        with:
+          context: plugin-assets/lab-image
+          file: plugin-assets/lab-image/Containerfile
+          platforms: linux/amd64
+          push: true
+          tags: |
+            ghcr.io/${{ github.repository_owner }}/caduceus-lab:${{ steps.version.outputs.version }}
+            ghcr.io/${{ github.repository_owner }}/caduceus-lab:latest
+          # Manifest annotations (#857 pattern, lab job only
+          # in this slice): bare key=value annotates the image
+          # manifest (buildx --annotation default level), so
+          # registry consumers can identify version, revision,
+          # and base image from the manifest alone.
+          annotations: |
+            org.opencontainers.image.created=${{ steps.created.outputs.created }}
+            org.opencontainers.image.version=${{ steps.version.outputs.version }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.source=https://github.com/jrpbuilds/caduceus
+            org.opencontainers.image.title=caduceus-lab
+            org.opencontainers.image.description=Caduceus lab PHP test-execution image: PHP 8.4 + Composer + git on debian-slim (amd64)
+            org.opencontainers.image.base.name=docker.io/library/debian:trixie-slim
+            org.opencontainers.image.base.digest=sha256:110eb7328fd5fe79e6ffe98b9049db1d444f645f6978f5b3575aefdf998d4dea
+            org.opencontainers.image.licenses=MIT
+          # Provenance attestation makes the publication auditable; the
+          # base image itself is already pinned by its manifest digest.
+          provenance: mode=max
+          # SBOM attestation deferred (ruled deferred, #780):
+          # an SBOM is not an OCI Image Spec requirement and
+          # SLSA provenance already attaches above.
+          sbom: false
+
+      - name: Assert manifest annotations on published digest
+        env:
+          IMAGE_PIN: ghcr.io/${{ github.repository_owner }}/caduceus-lab@${{ steps.build-lab.outputs.digest }}
+          EXPECTED_VERSION: ${{ steps.version.outputs.version }}
+          EXPECTED_REVISION: ${{ github.sha }}
+          EXPECTED_CREATED: ${{ steps.created.outputs.created }}
+          EXPECTED_BASE_NAME: docker.io/library/debian:trixie-slim
+          EXPECTED_BASE_DIGEST: sha256:110eb7328fd5fe79e6ffe98b9049db1d444f645f6978f5b3575aefdf998d4dea
+        run: |
+          set -euo pipefail
+          python3 - <<'PYEOF'
+          import json
+          import os
+          import re
+          import subprocess
+          import sys
+
+          def imagetools_raw(ref):
+              out = subprocess.run(
+                  ["docker", "buildx", "imagetools", "inspect", "--raw", ref],
+                  capture_output=True, text=True,
+              )
+              if out.returncode != 0:
+                  print(f"::error::imagetools inspect failed for {ref}: {out.stderr.strip()}", file=sys.stderr)
+                  sys.exit(1)
+              return json.loads(out.stdout)
+
+          pin = os.environ["IMAGE_PIN"]
+          index = imagetools_raw(pin)
+          manifest_digest = None
+          for descriptor in index.get("manifests", []):
+              ann = descriptor.get("annotations") or {}
+              if ann.get("vnd.docker.reference.type") == "attestation-manifest":
+                  continue
+              if (descriptor.get("platform") or {}).get("architecture") == "amd64":
+                  manifest_digest = descriptor["digest"]
+                  break
+          if manifest_digest is None:
+              print("::error::no linux/amd64 image manifest descriptor in published index", file=sys.stderr)
+              sys.exit(1)
+          repo = pin.split("@", 1)[0]
+          manifest = imagetools_raw(f"{repo}@{manifest_digest}")
+          annotations = manifest.get("annotations") or {}
+          prefix = "org.opencontainers.image."
+          required = ["created", "version", "revision", "source", "title", "description", "base.name", "base.digest", "licenses"]
+          expected = {
+              "created": os.environ["EXPECTED_CREATED"],
+              "version": os.environ["EXPECTED_VERSION"],
+              "revision": os.environ["EXPECTED_REVISION"],
+              "base.name": os.environ["EXPECTED_BASE_NAME"],
+              "base.digest": os.environ["EXPECTED_BASE_DIGEST"],
+              "licenses": "MIT",
+          }
+          errors = []
+          for key in required:
+              value = annotations.get(prefix + key)
+              if not value:
+                  errors.append(f"missing or empty annotation {prefix}{key}")
+                  continue
+              if key in expected and value != expected[key]:
+                  errors.append(f"annotation {prefix}{key}={value!r}, expected {expected[key]!r}")
+          created = annotations.get(prefix + "created", "")
+          if not re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z", created):
+              errors.append(f"created annotation {created!r} is not RFC 3339 (YYYY-MM-DDTHH:MM:SSZ)")
+          if errors:
+              for error in errors:
+                  print(f"::error::{error}", file=sys.stderr)
+              sys.exit(1)
+          print(f"manifest annotations verified on {repo}@{manifest_digest}")
+          PYEOF
+
+      - name: Echo digest-only pin into workflow summary
+        run: |
+          {
+            echo "## Published caduceus-lab"
+            echo ""
+            echo "- Version: \`${{ steps.version.outputs.version }}\`"
+            echo "- Digest: \`${{ steps.build-lab.outputs.digest }}\`"
+            echo "- Lab image pin (digest-only): \`ghcr.io/${{ github.repository_owner }}/caduceus-lab@${{ steps.build-lab.outputs.digest }}\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Append digest-only pin to release notes (idempotent)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          digest="${{ steps.build-lab.outputs.digest }}"
+          pin="ghcr.io/${{ github.repository_owner }}/caduceus-lab@${digest}"
+          marker="Lab image digest: \`$digest\` (pin: \`$pin\`)"
+          body="$(gh release view "$GITHUB_REF_NAME" --json body -q .body 2>/dev/null || true)"
+          if [ -n "$body" ]; then
+            if ! grep -qF "$digest" <<<"$body"; then
+              gh release edit "$GITHUB_REF_NAME" --notes "$body"$'\n\n'"$marker"
+            fi
+          else
+            echo "note: GitHub release for $GITHUB_REF_NAME not found yet; digest-only pin is recorded in the workflow summary" >> "$GITHUB_STEP_SUMMARY"
+          fi
