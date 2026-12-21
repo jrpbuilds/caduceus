@@ -5363,10 +5363,12 @@ async fn fetched_only_rates_stamp_judged_usd_in_process() {
     // 2.1e11 nano → 210 µUSD.
     assert_eq!(meta.synth_usd_micro, Some(210));
     assert_eq!(meta.leg_weight_stage, "reporting");
-    assert_eq!(meta.counted_face_tokens, Some(3600));
+    // Face counted across all stages: finder 3600 + verifier
+    // 5200 + synth 550.
+    assert_eq!(meta.counted_face_tokens, Some(9350));
     assert_eq!(
         meta.weighted_charged_tokens,
-        Some(3600),
+        Some(9350),
         "reporting identity: weighted charged equals face counted"
     );
     assert_eq!(
