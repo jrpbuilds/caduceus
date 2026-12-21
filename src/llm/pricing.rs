@@ -97,8 +97,10 @@ static LAST_FAILED_ATTEMPT: Mutex<Option<Instant>> = Mutex::new(None);
 /// field and read as version 0. A future version is treated
 /// as absent rather than salvaged: its leg meanings are
 /// unknown to this binary, and salvaged rates would feed
-/// ceiling enforcement unchecked.
-pub const PRICING_CACHE_SCHEMA_VERSION: u32 = 1;
+/// ceiling enforcement unchecked. Version 2 (#822) added
+/// per-card `context_tiers`; the bump keeps pre-tier binaries
+/// from silently dropping tiers they cannot price.
+pub const PRICING_CACHE_SCHEMA_VERSION: u32 = 2;
 
 /// On-disk pricing cache: raw cards plus when they were fetched.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -233,11 +235,13 @@ fn decode_cache_tiers(value: &serde_json::Value) -> Option<Vec<UsdContextTier>> 
 /// suppressed while a failed refresh is throttled so the
 /// per-tick read cannot spam logs at poll cadence. The cache
 /// is an optimization, never a load fault.
-/// Downgrade note (#822): a pre-tier binary rejects a tiered
-/// cache file wholesale (`deny_unknown_fields`), which there
-/// lands as corrupt → treated absent, self-healing on the
-/// next fetch. This binary's tolerant decode salvages
-/// tiered entries regardless of schema version.
+/// Downgrade note (#822): tiered files carry schema version
+/// 2, which a pre-tier binary refuses as a future version →
+/// treated absent, self-healing on the next fetch. (Without
+/// the bump, a pre-tier binary's tolerant per-key decode
+/// would accept the file, drop `context_tiers`, and silently
+/// price tiered prompts at base rates.) This binary reads
+/// older versions tierless, matching their contents.
 pub fn load_pricing_cache(state_dir: &Path) -> Option<CachedPricing> {
     let path = pricing_cache_path(state_dir);
     let text = match std::fs::read_to_string(&path) {

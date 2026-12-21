@@ -654,7 +654,7 @@ fn ceiling_unset_unresolvable_fails_open() {
 fn doctor_pricing_rows_render_sources() {
     let cache = fresh_cache(BTreeMap::from([(
         "verifier-model".to_string(),
-        card(111, 2, 222),
+        tiered_card(111),
     )]));
     let cfg = load_with_cache(
         "  usd_ceiling: 1.50\n  usd_rates:\n    \
@@ -672,6 +672,16 @@ fn doctor_pricing_rows_render_sources() {
         report.models[1].source.starts_with("fetched ("),
         "verifier row: {}",
         report.models[1].source
+    );
+    assert!(
+        report.models[1].source.contains("; tiers >200000"),
+        "tier thresholds ride the source label: {}",
+        report.models[1].source
+    );
+    assert!(
+        !report.models[0].source.contains("tiers"),
+        "tierless override row carries no tiers suffix: {}",
+        report.models[0].source
     );
     // No auto_review block → no pricing section at all.
     let bare = Config::test_defaults(Path::new("/nonexistent-pricing-root"));
