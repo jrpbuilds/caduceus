@@ -289,6 +289,7 @@ fn card(input: u64, read: u64, write: Option<u64>) -> UsdRates {
         output_nano: input,
         reasoning_nano: None,
         long_context: None,
+        context_tiers: Vec::new(),
     }
 }
 

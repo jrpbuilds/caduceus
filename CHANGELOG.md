@@ -14,6 +14,18 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/).
   permanently selectable as the rollback. Doctor advisories
   follow the resolved default, including naming a set
   `CADUCEUS_LLM_BASE_URL` gateway as the in-process egress.
+- **OpenRouter-shaped pricing catalogs (#822).** The gateway
+  pricing fetch also recognizes OpenRouter's decimal-string
+  `pricing{prompt,completion,input_cache_read,...}` shape
+  (exact ×10^15 conversion, never float; `"-1"` skips the
+  entry, `"0"` is priced-free) and maps
+  `pricing.overrides[]` `min_prompt_tokens` tiers onto rate
+  cards: a tier applies when total prompt tokens are
+  strictly greater than its threshold, the highest
+  applicable tier wins, and unset legs inherit the base
+  card. Time-window and unrecognized-condition overrides
+  are skipped per the publisher's guidance. Doctor's
+  pricing-source rows show the tiers.
 - **L2 lab soak runner (B3, CAD-111).** `tests/eval/lab_soak_test.rs`
   runs the full review engine over the frozen SYN-L2 corpus in
   Arms A/B/C behind `CADUCEUS_LAB_SOAK_LIVE=1` (ignored by
