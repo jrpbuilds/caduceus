@@ -1,0 +1,198 @@
+//! OCI manifest-annotation contract for the published worker images.
+//!
+//! Issue #857: both images published by `release-worker-image.yml`
+//! (`caduceus-worker-reference` and `caduceus-worker` v3) must carry
+//! manifest annotations so registry consumers can identify version,
+//! revision, and base image from the manifest alone. This file pins
+//! the static contract:
+//!
+//! 1. Both publish jobs pass an `annotations:` block with all nine
+//!    required `org.opencontainers.image.*` keys.
+//! 2. Each `base.digest`/`base.name` annotation equals the digest-
+//!    pinned `FROM` in the matching Containerfile (no drift).
+//! 3. `provenance: mode=max` is retained and the SBOM deferral
+//!    decision is recorded in the workflow.
+//! 4. The imagetools assert step runs on the published digest in
+//!    both jobs, before digest echo / release-notes append.
+//! 5. Containerfile config LABELs stay the existing three keys
+//!    (annotations live on the manifest, not in config labels).
+//! 6. Both image READMEs document the buildx (OCI) manual publish
+//!    path and label plain `docker push` Docker-format/non-canonical.
+
+use std::fs;
+use std::path::PathBuf;
+
+const WORKFLOW: &str = ".github/workflows/release-worker-image.yml";
+const WORKER_CONTAINERFILE: &str = "plugin-assets/worker-image/Containerfile";
+const REFERENCE_CONTAINERFILE: &str = "plugin-assets/worker-reference-image/Containerfile";
+const WORKER_README: &str = "plugin-assets/worker-image/README.md";
+const REFERENCE_README: &str = "plugin-assets/worker-reference-image/README.md";
+
+const ANNOTATION_KEYS: &[&str] = &[
+    "created",
+    "version",
+    "revision",
+    "source",
+    "title",
+    "description",
+    "base.name",
+    "base.digest",
+    "licenses",
+];
+
+fn repo_root() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+}
+
+fn read_repo_file(rel: &str) -> String {
+    let path = repo_root().join(rel);
+    fs::read_to_string(&path).unwrap_or_else(|err| panic!("read {rel}: {err}"))
+}
+
+fn count_occurrences(haystack: &str, needle: &str) -> usize {
+    haystack.matches(needle).count()
+}
+
+/// Extract `(name, digest)` from the single `FROM <name>@<digest>`
+/// line of a Containerfile.
+fn from_pin(containerfile: &str) -> (String, String) {
+    let from_line = containerfile
+        .lines()
+        .find(|line| line.starts_with("FROM "))
+        .expect("Containerfile has a FROM line");
+    let pin = from_line
+        .strip_prefix("FROM ")
+        .expect("FROM line prefix")
+        .trim();
+    let (name, digest) = pin
+        .split_once('@')
+        .unwrap_or_else(|| panic!("FROM line is not digest-pinned: {from_line}"));
+    (name.to_string(), digest.to_string())
+}
+
+#[test]
+fn both_publish_jobs_annotate_all_nine_keys() {
+    let workflow = read_repo_file(WORKFLOW);
+    assert_eq!(
+        count_occurrences(&workflow, "annotations: |"),
+        2,
+        "both publish jobs must pass an annotations block"
+    );
+    for key in ANNOTATION_KEYS {
+        let needle = format!("org.opencontainers.image.{key}=");
+        assert_eq!(
+            count_occurrences(&workflow, &needle),
+            2,
+            "annotation {needle} must appear once per publish job"
+        );
+    }
+    assert!(
+        workflow.contains("org.opencontainers.image.licenses=MIT"),
+        "licenses annotation must record the repository license (MIT)"
+    );
+}
+
+#[test]
+fn base_annotations_match_containerfile_from_pins() {
+    let workflow = read_repo_file(WORKFLOW);
+    for containerfile_path in [WORKER_CONTAINERFILE, REFERENCE_CONTAINERFILE] {
+        let containerfile = read_repo_file(containerfile_path);
+        let (name, digest) = from_pin(&containerfile);
+        assert!(
+            workflow.contains(&format!("org.opencontainers.image.base.name={name}")),
+            "{containerfile_path}: workflow must annotate base.name={name}"
+        );
+        assert!(
+            workflow.contains(&format!("org.opencontainers.image.base.digest={digest}")),
+            "{containerfile_path}: workflow must annotate base.digest={digest}"
+        );
+    }
+}
+
+#[test]
+fn provenance_retained_and_sbom_deferral_recorded() {
+    let workflow = read_repo_file(WORKFLOW);
+    assert_eq!(
+        count_occurrences(&workflow, "provenance: mode=max"),
+        2,
+        "SLSA provenance attestation must stay enabled in both jobs"
+    );
+    assert_eq!(
+        count_occurrences(&workflow, "SBOM attestation deferred (#857 decision)"),
+        2,
+        "the SBOM deferral decision must be recorded in both jobs"
+    );
+    assert_eq!(
+        count_occurrences(&workflow, "sbom: false"),
+        2,
+        "SBOM stays explicitly off until the recorded decision changes"
+    );
+}
+
+#[test]
+fn assert_step_verifies_published_digest_before_echo() {
+    let workflow = read_repo_file(WORKFLOW);
+    assert_eq!(
+        count_occurrences(&workflow, "Assert manifest annotations on published digest"),
+        2,
+        "both publish jobs must assert annotations on the published digest"
+    );
+    assert!(
+        workflow.contains("imagetools"),
+        "assert step must inspect the published digest via imagetools"
+    );
+    assert!(
+        workflow.contains("::error::"),
+        "assert step must fail loudly with ::error:: on a missing annotation"
+    );
+    let assert_at = workflow
+        .find("Assert manifest annotations on published digest")
+        .expect("assert step present");
+    let echo_at = workflow
+        .find("Echo digest into workflow summary")
+        .expect("echo step present");
+    assert!(
+        assert_at < echo_at,
+        "assert step must run before the digest echo / pin propagation"
+    );
+}
+
+#[test]
+fn containerfile_labels_stay_the_existing_three_keys() {
+    let worker = read_repo_file(WORKER_CONTAINERFILE);
+    let reference = read_repo_file(REFERENCE_CONTAINERFILE);
+    for (label, text) in [("worker", &worker), ("reference", &reference)] {
+        assert_eq!(
+            count_occurrences(text, "org.opencontainers.image."),
+            3,
+            "{label} Containerfile config LABELs must stay title/description/source \
+             (manifest annotations are not config labels)"
+        );
+        for key in ["title", "description", "source"] {
+            assert!(
+                text.contains(&format!("org.opencontainers.image.{key}=")),
+                "{label} Containerfile must keep the {key} label"
+            );
+        }
+    }
+}
+
+#[test]
+fn readmes_document_buildx_publish_and_warn_on_docker_push() {
+    for readme_path in [WORKER_README, REFERENCE_README] {
+        let readme = read_repo_file(readme_path);
+        assert!(
+            readme.contains("docker buildx build"),
+            "{readme_path} must document the buildx (OCI) manual publish path"
+        );
+        assert!(
+            readme.contains("Docker-format") && readme.contains("non-canonical"),
+            "{readme_path} must label plain docker push as Docker-format/non-canonical"
+        );
+        let without_warning = readme.replace("`docker push`", "");
+        assert!(
+            !without_warning.contains("docker push"),
+            "{readme_path} must not instruct a plain docker push outside the warning"
+        );
+    }
+}
