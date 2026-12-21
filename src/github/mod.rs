@@ -7,6 +7,7 @@
 //! - [`pr`] — pull-request wire model, list/fetch, comment create/update.
 //! - [`verify`] — second-pass label verification before claiming.
 
+pub mod check_run;
 pub mod ci_status;
 pub mod client;
 pub mod fork_gate;
@@ -22,6 +23,12 @@ pub mod verify;
 // public symbol name (e.g. `IssueSummary` lives in both `client` and
 // `poll`); the per-leaf module re-exports below are the table of
 // contents for the directory.
+pub use crate::github::check_run::{
+    complete_check_run, create_in_progress, create_or_adopt, get_check_run, list_adopt,
+    list_check_runs_for_head, supersede_complete, AdoptOutcome, CheckClientError, CheckConclusion,
+    CheckLaneErrorClass, CheckRunDetail, CheckRunOutput, CheckRunsListPage, CreateOutcome,
+    CHECK_OUTPUT_MAX_BYTES, CHECK_RUN_NAME, CHECK_TITLE_MAX_CHARS,
+};
 pub use crate::github::ci_status::{
     fetch_ci_rollup, is_safe_commit_sha, rollup, CheckRun, CheckRunsPage, CiLookupError, CiRollup,
     CombinedStatus, CHECK_RUNS_PER_PAGE,
