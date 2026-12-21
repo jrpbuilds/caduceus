@@ -1,5 +1,3 @@
-// GitRunner — the single entry point for every git subprocess.
-
 mod command;
 mod credentials;
 mod drain;
