@@ -101,6 +101,14 @@ const NOTIFY_MARKER_PREFIX: &str = "<!-- caduceus-auto-review-notify";
 /// Reserved in every render's budget so it can always be appended.
 const TRUNCATION_NOTICE: &str = "_Additional findings truncated to fit the comment size limit._\n";
 
+/// Byte reserve for the collapsed-section omission note
+/// (`[N more below-threshold finding(s) omitted: sticky size
+/// cap]`): the note's worst-case length at the 100-finding
+/// merge cap, reserved alongside the collapsed heading so
+/// the note always fits when some collapsed findings are
+/// omitted (#829 F1).
+const COLLAPSED_NOTE_RESERVE: usize = 96;
+
 // ---------------------------------------------------------------------------
 // Renderer (pure)
 // ---------------------------------------------------------------------------
@@ -363,6 +371,11 @@ pub struct RenderInputV3<'a> {
     /// engine/tool-call provenance line renders either way
     /// when `meta` is present.
     pub show_spend: bool,
+    /// Display-only confidence collapse threshold (config
+    /// `auto_review.min_display_confidence`): persisted
+    /// findings below it render inside one collapsed section
+    /// after the table/details; `None` = show all (#829).
+    pub min_display_confidence: Option<u8>,
 }
 
 fn severity_label(severity: Severity) -> &'static str {
@@ -708,7 +721,7 @@ fn render_finding_details_v3(finding: &FindingV3, link: Option<(&str, &str)>) ->
     // The full title repeats at the body top, so truncation in
     // the header (and the table cell) loses nothing.
     let mut block = format!(
-        "<details><summary><strong>{}</strong><br><strong>{}</strong> · {} · {} · confidence {}</summary>\n\n",
+        "<details><summary><strong>{}</strong><br><strong>{}</strong> · {} · {} · confidence {}%</summary>\n\n",
         escape_table_cell(&neutralise_model_text(&truncate_title(
             &finding.title,
             SUMMARY_TITLE_MAX_CHARS
@@ -1224,7 +1237,50 @@ pub fn render_sticky_comment_v3(input: &RenderInputV3<'_>) -> String {
     });
     let footer_len = footer.as_ref().map_or(0, String::len);
 
-    let reserved = head.len() + TRUNCATION_NOTICE.len() + marker.len() + 2 + footer_len;
+    // Confidence collapse (#829): below-threshold findings
+    // render inside one collapsed section after the
+    // above-threshold details. Only the heading (+ omission-
+    // note reserve) is reserved up front, so heading/count
+    // always survives the byte cap (never a false "clean");
+    // below-threshold details are admitted against the same
+    // remaining budget at emit time (#829 F1 — a pre-rendered
+    // full block could overflow the cap outright).
+    // Code-browser link context (repo slug + reviewed SHA);
+    // absent slug keeps plain-text locations.
+    let link = input
+        .repo_full_name
+        .map(|repo| (repo, input.reviewed_head_sha));
+    let ordered = findings_in_severity_order_v3(review);
+    let (above, below, collapsed_heading): (Vec<&FindingV3>, Vec<&FindingV3>, Option<String>) =
+        match input.min_display_confidence {
+            None => (ordered, Vec::new(), None),
+            Some(threshold) => {
+                let (above, below): (Vec<_>, Vec<_>) =
+                    ordered.into_iter().partition(|f| f.confidence >= threshold);
+                let heading = if below.is_empty() {
+                    None
+                } else {
+                    let band = match threshold {
+                        40 => " (Medium and above)",
+                        70 => " (High only)",
+                        _ => "",
+                    };
+                    Some(format!(
+                        "<details><summary><strong>{} finding(s) below confidence {}%{} — collapsed by min_display_confidence</strong></summary>\n\n",
+                        below.len(),
+                        threshold,
+                        band,
+                    ))
+                };
+                (above, below, heading)
+            }
+        };
+    let collapsed_reserve = collapsed_heading
+        .as_ref()
+        .map_or(0, |h| h.len() + COLLAPSED_NOTE_RESERVE);
+
+    let reserved =
+        head.len() + TRUNCATION_NOTICE.len() + marker.len() + 2 + footer_len + collapsed_reserve;
     let mut remaining = STICKY_COMMENT_MAX_BYTES.saturating_sub(reserved);
 
     let mut out = String::with_capacity(head.len() + review.summary.len());
@@ -1276,11 +1332,6 @@ pub fn render_sticky_comment_v3(input: &RenderInputV3<'_>) -> String {
     // row first and every details block after the table: in
     // GFM an intervening HTML block terminates the table
     // (spec M11). Order within each section is severity order.
-    // Code-browser link context (repo slug + reviewed SHA);
-    // absent slug keeps plain-text locations.
-    let link = input
-        .repo_full_name
-        .map(|repo| (repo, input.reviewed_head_sha));
     let mut units: Vec<(String, String)> = Vec::new();
     // +1 charges the blank newline emitted between the table
     // and the details blocks when any unit is admitted (spec
@@ -1290,7 +1341,7 @@ pub fn render_sticky_comment_v3(input: &RenderInputV3<'_>) -> String {
     // bordered collapsed blocks separate themselves.
     let mut units_cost = TABLE_HEADER.len() + 1;
     let mut dropped = false;
-    for finding in findings_in_severity_order_v3(review) {
+    for finding in above {
         let row = render_finding_row_v3(finding, link);
         let details = render_finding_details_v3(finding, link);
         let cost = row.len() + details.len();
@@ -1310,6 +1361,36 @@ pub fn render_sticky_comment_v3(input: &RenderInputV3<'_>) -> String {
         for (_, details) in &units {
             out.push_str(details);
         }
+    }
+    if let Some(heading) = &collapsed_heading {
+        out.push_str(heading);
+        // Charge the emitted above-threshold units first: the
+        // units loop stops admission on units_cost but never
+        // decrements `remaining`, so admitting below details
+        // against uncharged remaining double-spends the same
+        // bytes (#829 F1 residual). The header row is charged
+        // only when units were actually emitted.
+        let mut budget = remaining.saturating_sub(if units.is_empty() { 0 } else { units_cost });
+        let mut admitted = 0usize;
+        // The omission note is already reserved once, in
+        // collapsed_reserve outside this budget; charging it
+        // again here would drop findings that fit.
+        for finding in below.iter() {
+            let details = render_finding_details_v3(finding, link);
+            if details.len() > budget {
+                break;
+            }
+            out.push_str(&details);
+            budget -= details.len();
+            admitted += 1;
+        }
+        if admitted < below.len() {
+            out.push_str(&format!(
+                "[{} more below-threshold finding(s) omitted: sticky size cap]\n\n",
+                below.len() - admitted
+            ));
+        }
+        out.push_str("</details>\n\n");
     }
     if dropped || summary_clipped {
         out.push_str(TRUNCATION_NOTICE);

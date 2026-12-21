@@ -132,6 +132,7 @@ fn input<'a>(review: &'a ReviewV3, meta: Option<&'a RunMetaV3>) -> RenderInputV3
         publication_mode: PublicationMode::Update,
         repo_full_name: None,
         show_spend: true,
+        min_display_confidence: None,
     }
 }
 
@@ -308,7 +309,7 @@ fn details_summary_carries_category_and_confidence() {
     assert!(
         a.contains(
             "<summary><strong>leased conn</strong><br><strong>Warning</strong> · \
-             src/main.rs:12 · security · confidence 90</summary>"
+             src/main.rs:12 · security · confidence 90%</summary>"
         ),
         "details summary (title-first, meta line 2):\n{a}"
     );

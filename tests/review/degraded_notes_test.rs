@@ -85,6 +85,7 @@ fn input_v3<'a>(review: &'a ReviewV3, meta: Option<&'a RunMetaV3>) -> RenderInpu
         publication_mode: PublicationMode::Update,
         repo_full_name: None,
         show_spend: false,
+        min_display_confidence: None,
     }
 }
 

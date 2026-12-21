@@ -117,6 +117,7 @@ fn input<'a>(review: &'a ReviewV3, meta: Option<&'a RunMetaV3>) -> RenderInputV3
         publication_mode: PublicationMode::Update,
         repo_full_name: None,
         show_spend: true,
+        min_display_confidence: None,
     }
 }
 
@@ -1125,4 +1126,247 @@ fn spend_footer_omits_billed_equivalent_line() {
         !plain.contains("Billed-equivalent"),
         "no billed line without a figure"
     );
+}
+
+fn finding_at(title: &str, severity: Severity, confidence: u8) -> FindingV3 {
+    let mut f = finding(title, severity);
+    f.confidence = confidence;
+    f
+}
+
+#[test]
+fn below_threshold_findings_collapse_into_one_end_section() {
+    // Boundaries 39/40 and 69/70 (#829): at threshold 40 the
+    // 39 lands in the collapsed section and 40 stays above;
+    // at 70 the 69 collapses and 70 stays above. Above-
+    // threshold rendering (table + details) is unchanged, and
+    // exact confidence survives in the expanded detail.
+    let m = meta();
+    let review = review(vec![
+        finding_at("conf-seventy", Severity::Warning, 70),
+        finding_at("conf-sixty-nine", Severity::Warning, 69),
+        finding_at("conf-forty", Severity::Warning, 40),
+        finding_at("conf-thirty-nine", Severity::Warning, 39),
+    ]);
+    let mut input40 = input(&review, Some(&m));
+    input40.min_display_confidence = Some(40);
+    let out40 = render_sticky_comment_v3(&input40);
+    let split = out40
+        .find("1 finding(s) below confidence 40% (Medium and above)")
+        .expect("collapsed heading at 40");
+    let (above40, below40) = out40.split_at(split);
+    assert!(
+        above40.contains("| Severity | Location | Issue |"),
+        "table present above threshold"
+    );
+    assert!(above40.contains("conf-forty"), "40 stays above");
+    assert!(!above40.contains("conf-thirty-nine"), "39 not above");
+    assert!(below40.contains("conf-thirty-nine"), "39 inside collapsed");
+    assert!(
+        below40.contains("confidence 39%"),
+        "exact confidence preserved in expanded detail"
+    );
+    assert!(
+        split > out40.find("conf-forty").unwrap(),
+        "collapsed section sits after above-threshold details"
+    );
+
+    let mut input70 = input(&review, Some(&m));
+    input70.min_display_confidence = Some(70);
+    let out70 = render_sticky_comment_v3(&input70);
+    let split70 = out70
+        .find("3 finding(s) below confidence 70% (High only)")
+        .expect("collapsed heading at 70");
+    let (above70, below70) = out70.split_at(split70);
+    assert!(above70.contains("conf-seventy"), "70 stays above");
+    for title in ["conf-sixty-nine", "conf-forty", "conf-thirty-nine"] {
+        assert!(below70.contains(title), "{title} collapsed at 70");
+        assert!(!above70.contains(title), "{title} not above at 70");
+    }
+}
+
+#[test]
+fn no_below_threshold_findings_render_identical_to_unset() {
+    let m = meta();
+    let review = review(vec![
+        finding_at("conf-forty", Severity::Warning, 40),
+        finding_at("conf-seventy", Severity::Warning, 70),
+    ]);
+    let mut input40 = input(&review, Some(&m));
+    input40.min_display_confidence = Some(40);
+    assert_eq!(
+        render_sticky_comment_v3(&input40),
+        render_sticky_comment_v3(&input(&review, Some(&m))),
+        "nothing below threshold => byte-identical output"
+    );
+}
+
+#[test]
+fn all_below_threshold_keeps_collapsed_heading_visible() {
+    // Every finding below the threshold: no table renders, but
+    // the collapsed heading/count stays visible so the sticky
+    // never reads as clean.
+    let m = meta();
+    let review = review(vec![
+        finding_at("low-one", Severity::Warning, 30),
+        finding_at("low-two", Severity::Warning, 20),
+    ]);
+    let mut input40 = input(&review, Some(&m));
+    input40.min_display_confidence = Some(40);
+    let out = render_sticky_comment_v3(&input40);
+    assert!(
+        out.contains("## ❌ Auto review: FAIL"),
+        "verdict header still renders: {out}"
+    );
+    assert!(
+        !out.contains("| Severity | Location | Issue |"),
+        "no above-threshold table: {out}"
+    );
+    assert!(
+        out.contains("2 finding(s) below confidence 40% (Medium and above)"),
+        "collapsed count heading visible (never reads clean): {out}"
+    );
+    assert!(
+        out.contains("confidence 30%") && out.contains("confidence 20%"),
+        "exact confidences preserved inside: {out}"
+    );
+}
+
+#[test]
+fn huge_below_threshold_set_stays_within_sticky_cap() {
+    // F1 (#829): near the merge cap of verbose below-threshold
+    // findings, details admit against the remaining budget
+    // inside the collapsed block — the whole render stays
+    // within STICKY_COMMENT_MAX_BYTES with heading+count
+    // present and an omission note inside the block (a fully
+    // pre-rendered block would overflow the cap outright).
+    let m = meta();
+    let mut verbose = finding_at("low-000", Severity::Warning, 30);
+    verbose.body = "x".repeat(4_000);
+    let mut findings = vec![finding_at("conf-ninety", Severity::Warning, 90)];
+    for i in 0..100 {
+        let mut f = verbose.clone();
+        f.title = format!("low-{i:03}");
+        findings.push(f);
+    }
+    let review = review(findings);
+    let mut input40 = input(&review, Some(&m));
+    input40.min_display_confidence = Some(40);
+    let out = render_sticky_comment_v3(&input40);
+    assert!(
+        out.len() <= STICKY_COMMENT_MAX_BYTES,
+        "render within cap: {} bytes",
+        out.len()
+    );
+    let split = out
+        .find("100 finding(s) below confidence 40% (Medium and above)")
+        .expect("collapsed heading survives at cap");
+    let (above, below) = out.split_at(split);
+    assert!(
+        above.contains("conf-ninety"),
+        "above-threshold finding renders"
+    );
+    assert!(
+        below.contains("more below-threshold finding(s) omitted: sticky size cap"),
+        "omission noted inside the block: {below:.200}"
+    );
+    assert!(
+        below.contains("confidence 30%"),
+        "admitted collapsed details carry exact confidence"
+    );
+}
+
+#[test]
+fn above_heavy_render_stays_within_sticky_cap() {
+    // F1 residual (#829): above-threshold units sized to fill
+    // a good part of the budget plus a huge verbose below set.
+    // The below loop must charge the emitted units against
+    // its budget — admitting against uncharged remaining
+    // double-spends and overflows the cap (this pin is red
+    // on the pre-charge logic by construction).
+    let m = meta();
+    let mut verbose_above = finding_at("above-000", Severity::Warning, 90);
+    verbose_above.body = "y".repeat(6_000);
+    let mut findings = Vec::new();
+    for i in 0..8 {
+        let mut f = verbose_above.clone();
+        f.id = format!("f-above-{i:03}");
+        f.title = format!("above-{i:03}");
+        findings.push(f);
+    }
+    let mut verbose_below = finding_at("low-000", Severity::Warning, 30);
+    verbose_below.body = "x".repeat(4_000);
+    for i in 0..100 {
+        let mut f = verbose_below.clone();
+        f.id = format!("f-low-{i:03}");
+        f.title = format!("low-{i:03}");
+        findings.push(f);
+    }
+    let review = review(findings);
+    let mut input40 = input(&review, Some(&m));
+    input40.min_display_confidence = Some(40);
+    let out = render_sticky_comment_v3(&input40);
+    assert!(
+        out.len() <= STICKY_COMMENT_MAX_BYTES,
+        "render within cap: {} bytes",
+        out.len()
+    );
+    let split = out
+        .find("100 finding(s) below confidence 40% (Medium and above)")
+        .expect("collapsed heading survives at cap");
+    let (above, below) = out.split_at(split);
+    assert!(
+        above.contains("above-000"),
+        "above-threshold findings render in the table/details"
+    );
+    assert!(
+        below.contains("more below-threshold finding(s) omitted: sticky size cap"),
+        "omission noted inside the block: {below:.200}"
+    );
+    assert!(
+        below.contains("confidence 30%"),
+        "some collapsed details admitted within the charged budget"
+    );
+}
+
+#[test]
+fn below_threshold_details_admit_to_true_budget_boundary() {
+    // The omission-note reserve is charged exactly once (in
+    // collapsed_reserve, outside the admission budget). The
+    // below loop must admit against that true budget: sized
+    // so every details block fits the remaining budget
+    // exactly, all findings admit and no omission note is
+    // emitted. A second per-finding reserve would break
+    // admission early and blame the size cap for findings
+    // that physically fit.
+    let m = meta();
+    let mut big = finding_at("low-big", Severity::Warning, 30);
+    big.id = "f-low-big".to_string();
+    big.body = "x".repeat(64210);
+    let mut mid = finding_at("low-mid", Severity::Warning, 30);
+    mid.id = "f-low-mid".to_string();
+    mid.body = "y".repeat(10);
+    let mut tail = finding_at("low-tail", Severity::Warning, 30);
+    tail.id = "f-low-tail".to_string();
+    tail.body = "z".repeat(10);
+    let review = review(vec![big, mid, tail]);
+    let mut input40 = input(&review, Some(&m));
+    input40.min_display_confidence = Some(40);
+    let out = render_sticky_comment_v3(&input40);
+    assert!(
+        out.len() <= STICKY_COMMENT_MAX_BYTES,
+        "render within cap: {} bytes",
+        out.len()
+    );
+    // low-big + low-mid exactly fill the true remaining
+    // budget; low-tail legitimately omits. Re-reserving the
+    // note inside the loop would break admission at
+    // low-mid (a non-final finding) even though it fits.
+    for title in ["low-big", "low-mid"] {
+        assert!(
+            out.contains(title),
+            "{title} admitted inside collapsed section (len {}): {out:.200}",
+            out.len()
+        );
+    }
 }

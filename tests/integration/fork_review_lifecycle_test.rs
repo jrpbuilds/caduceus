@@ -83,6 +83,7 @@ async fn fork_review_lifecycle_end_to_end() {
     // Trust policy: the repo opts INTO fork PR review.
     h.cfg.auto_review = Some(AutoReviewConfig {
         show_spend: false,
+        min_display_confidence: None,
         enabled: true,
         draft_pull_requests: false,
         rerun_command: "/caduceus review".to_string(),

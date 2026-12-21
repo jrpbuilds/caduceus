@@ -162,6 +162,7 @@ fn rendered_body() -> String {
         publication_mode: PublicationMode::Update,
         repo_full_name: Some(&repo_full),
         show_spend: false,
+        min_display_confidence: None,
     })
 }
 
@@ -308,6 +309,7 @@ async fn merged_pr_publishes_when_cancel_disabled() {
         let mut cfg = cfg;
         cfg.auto_review = Some(caduceus::config::AutoReviewConfig {
             show_spend: false,
+            min_display_confidence: None,
             enabled: true,
             draft_pull_requests: false,
             rerun_command: "/caduceus review".to_string(),
@@ -1521,6 +1523,7 @@ async fn generation_one_finalize_publishes_without_banner() {
 fn new_comment_cfg(mut cfg: Config) -> Config {
     cfg.auto_review = Some(caduceus::config::AutoReviewConfig {
         show_spend: false,
+        min_display_confidence: None,
         enabled: true,
         draft_pull_requests: false,
         rerun_command: "/caduceus review".to_string(),
@@ -1849,6 +1852,7 @@ fn provenance_cfg(mut cfg: Config, engine: caduceus::config::ReviewEngine) -> Co
     });
     cfg.auto_review = Some(caduceus::config::AutoReviewConfig {
         show_spend: false,
+        min_display_confidence: None,
         enabled: true,
         draft_pull_requests: false,
         rerun_command: "/caduceus review".to_string(),

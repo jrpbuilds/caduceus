@@ -452,6 +452,7 @@ pub async fn finalize_review(
             publication_mode,
             repo_full_name: Some(&repo_full),
             show_spend: crate::infra::config::show_spend(cfg),
+            min_display_confidence: cfg.auto_review().and_then(|ar| ar.min_display_confidence),
         };
         let sticky = publish_v3(
             client,
