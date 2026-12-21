@@ -131,6 +131,10 @@ name = "paired_replay_test"
 path = "tests/replay/paired_replay_test.rs"
 
 [[test]]
+name = "h0_aggregator_test"
+path = "tests/unit/h0_aggregator_test.rs"
+
+[[test]]
 name = "eval_seed_corpus_test"
 path = "tests/review/eval_seed_corpus_test.rs"
 
