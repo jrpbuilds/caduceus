@@ -1,9 +1,8 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 
-/// How one git invocation obtains its credential:
-/// the construction-time seeded PAT, a fresh per-invocation
-/// provider-resolved token, or explicitly none (fail-closed
+/// How an invocation gets its credential: seeded PAT, fresh
+/// provider token, or explicitly none (`Denied`: fail-closed
 /// under App auth when no token resolved for the repo).
 pub(crate) enum InvocationCredential<'a> {
     Seeded,
@@ -15,17 +14,13 @@ pub(crate) enum InvocationCredential<'a> {
     Denied,
 }
 
-/// Create the per-invocation daemon-private credential
-/// directory under *root* (`<state_dir>/cred-tmp/<ulid>/`,
-/// mode 0700 at both levels, #786) and return its path.
-/// Mirrors `oci_env_file`'s daemon-private placement: the
-/// token and helper files never land in the shared temp
-/// dir, where other local users could observe or race
-/// them. The ULID name is not derivable from run inputs;
-/// collisions retry with a fresh ULID, bounded. `None` on
-/// any creation failure (the caller then installs no
-/// broker and git fails loudly under prompt suppression,
-/// as before).
+/// Per-invocation daemon-private cred dir under *root*
+/// (`<state_dir>/cred-tmp/<ulid>/`, 0700 at both levels):
+/// token/helper files never land in the shared temp dir,
+/// where other local users could observe or race them. The
+/// ULID name is not derivable from run inputs; collisions
+/// retry (bounded). `None` on failure (no broker installed;
+/// git then fails loudly under prompt suppression).
 #[cfg(unix)]
 pub(crate) fn create_cred_tmp_dir(root: &Path) -> Option<PathBuf> {
     use std::os::unix::fs::DirBuilderExt;
@@ -47,16 +42,12 @@ pub(crate) fn create_cred_tmp_dir(root: &Path) -> Option<PathBuf> {
     None
 }
 
-/// Write `token` (plus a newline) to a fresh 0600 file in
-/// the per-invocation cred dir and return its path. The
-/// credential helper reads the token from this file; the
-/// caller deletes it once the git child exits. A file
-/// rather than an inherited pipe fd: the helper runs
-/// under `/bin/sh`, and dash closes inherited fds >= 10 at
-/// startup, so fd-numbered delivery breaks on Debian/Ubuntu
-/// whenever the parent-side pipe lands at fd >= 10 (the norm
-/// in long-lived processes). A file is also replayable across
-/// repeated credential fills, unlike a one-shot pipe.
+/// Write `token` to a fresh 0600 file in the cred dir; the
+/// helper reads it and the caller deletes it after child exit.
+/// A file, not an inherited pipe fd: the helper runs under
+/// `/bin/sh`, and dash closes inherited fds >= 10 at startup,
+/// breaking fd delivery in long-lived processes. A file is
+/// also replayable across repeated fills, unlike a pipe.
 #[cfg(unix)]
 pub(crate) fn write_token_file(token: &str, dir: &Path) -> Option<PathBuf> {
     use std::io::Write;
@@ -79,22 +70,17 @@ pub(crate) fn write_token_file(token: &str, dir: &Path) -> Option<PathBuf> {
     Some(path)
 }
 
-/// Delete per-invocation credential files (token file + helper
-/// script) once the git child has exited. Best-effort: a
-/// leftover file in the daemon-private cred dir is inert,
-/// but the token file should not linger.
+/// Best-effort delete of credential files after child exit: a
+/// leftover in the private cred dir is inert; the token must not linger.
 fn cleanup_credential_files(paths: &[PathBuf]) {
     for path in paths {
         let _ = std::fs::remove_file(path);
     }
 }
 
-/// RAII guard for per-invocation credential files: deletes the
-/// token file and helper script on drop, including when the
-/// runner future is dropped mid-await (task abort), where an
-/// explicit cleanup after the await would never run and the
-/// token file would leak in the cred dir. The per-invocation
-/// directory itself is removed after its files (#786).
+/// RAII guard: deletes credential files (then their dir) on
+/// drop, including when the runner future is dropped mid-await
+/// (task abort), where post-await cleanup would never run.
 pub(crate) struct CredentialFiles {
     pub(crate) files: Vec<PathBuf>,
     pub(crate) dir: Option<PathBuf>,
@@ -113,25 +99,19 @@ impl Drop for CredentialFiles {
     fn drop(&mut self) {
         cleanup_credential_files(&self.files);
         if let Some(dir) = &self.dir {
-            // Unconditional: the per-invocation dir only ever
-            // contains this invocation's broker files, and a
-            // partial file from a failed write must not leak
-            // the directory via ENOTEMPTY (LOW-1).
+            // Unconditional: the dir holds only this invocation's
+            // files; a partial write must not leak it via ENOTEMPTY.
             let _ = std::fs::remove_dir_all(dir);
         }
     }
 }
 
-/// Write a credential helper script into the per-invocation
-/// cred dir and return its path. The helper implements git's credential-helper
-/// protocol (`get` → `username=`/`password=` lines on stdout),
-/// reading the token from `token_path`. (The askpass shape —
-/// echoing both lines for git to consume per prompt — feeds
-/// each line back as a literal prompt answer; the helper
-/// protocol is the one git parses.) Returns `None` on write
-/// failure or an unusable username/path (the caller then
-/// installs no broker and git fails loudly under prompt
-/// suppression).
+/// Credential-helper script in the cred dir: implements git's
+/// helper protocol (`get` → `username=`/`password=`), reading
+/// the token from `token_path` (the askpass shape would feed
+/// each line back as a prompt answer; git parses only this
+/// protocol). `None` on write failure or unusable
+/// username/path (no broker; git fails loudly).
 #[cfg(unix)]
 pub(crate) fn write_credential_helper(
     token_path: &Path,
@@ -160,9 +140,8 @@ pub(crate) fn write_credential_helper(
     let script = format!(
         "#!/bin/sh\n[ \"$1\" = get ] || exit 0\nread -r token < '{token_path}'\nprintf 'username={username}\\npassword=%s\\n' \"$token\"\n"
     );
-    // create_new + restrictive mode (mirrors write_token_file):
-    // a predictable temp path must never follow a pre-planted
-    // symlink to an attacker-chosen target.
+    // create_new + restrictive mode: a predictable path must
+    // never follow a pre-planted symlink.
     use std::os::unix::fs::OpenOptionsExt;
     let mut file = std::fs::OpenOptions::new()
         .write(true)

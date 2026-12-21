@@ -12,11 +12,8 @@ use super::command::{build_command, kill_group};
 use super::run::{GitOutput, GitOutputRaw, GitRunner, GIT_OUTPUT_BYTE_CAP};
 
 impl GitRunner {
-    /// Run `git` with the supplied args and return raw stdout bytes
-    /// (uncapped, un-lossy-converted). Callers use this for `-z`
-    /// (NUL-delimited) commands that need byte-level splitting.
-    /// The wait-loop, timeout, cancellation, env-scrubbing, and
-    /// process-group isolation are identical to [`run_in`].
+    /// Raw-byte [`run_in`] for `-z` output (uncapped stdout); same
+    /// timeout, cancel, env-scrubbing, and process-group isolation.
     pub async fn run_in_raw(
         &self,
         _cfg: &Config,
@@ -27,9 +24,8 @@ impl GitRunner {
         self.run_in_raw_inner(operation, args, cwd, None).await
     }
 
-    /// Owner-free variant of [`run_in_raw`] for callers that hold no
-    /// `Config` (the bare-mirror reader helpers). Same wait-loop,
-    /// timeout, cancellation, and env-scrubbing.
+    /// Owner-free [`run_in_raw`] for callers holding no `Config`
+    /// (bare-mirror readers); same handling.
     pub async fn run_args_raw<I, S>(
         &self,
         operation: &'static str,
@@ -48,11 +44,10 @@ impl GitRunner {
             .await
     }
 
-    /// Capped owner-free raw variant (B2): stdout is stored only
-    /// up to `cap` bytes; the runner keeps draining past the cap
-    /// and reports `stdout_truncated`, so adversarial output can
-    /// neither OOM the daemon nor deadlock the child on a full
-    /// pipe.
+    /// Capped owner-free raw variant: stdout stores only up to
+    /// `cap` bytes while draining continues (reported via
+    /// `stdout_truncated`), so output can neither OOM the daemon
+    /// nor deadlock the child on a full pipe.
     pub async fn run_args_raw_capped<I, S>(
         &self,
         operation: &'static str,
@@ -136,9 +131,7 @@ impl GitRunner {
         result
     }
 
-    /// Convenience: run a git command with [`OsStr`] literals.
-    /// Equivalent to `run(operation, args)` for stringly-typed
-    /// callers.
+    /// [`GitRunner::run`] for stringly-typed callers.
     pub async fn run_args<I, S>(
         &self,
         operation: &'static str,
@@ -154,11 +147,9 @@ impl GitRunner {
         self.run(operation, &borrowed).await
     }
 
-    /// Owner-free variant of [`GitRunner::run_args`] that resolves
-    /// the git credential for `repo` (see
-    /// [`GitRunner::run_with_repo_credential`]). Credentialed
-    /// fetch paths (mirrors) use this so App installation tokens
-    /// reach git transport with the correct username.
+    /// Owner-free [`GitRunner::run_args`] resolving the credential
+    /// for `repo`, so App tokens reach transport with the correct
+    /// username (mirrors).
     pub async fn run_args_with_repo_credential<I, S>(
         &self,
         operation: &'static str,
@@ -176,8 +167,7 @@ impl GitRunner {
             .await
     }
 
-    /// Expose the runner's configured timeout. Tests use this to
-    /// drive the timeout-cancellation case deterministically.
+    /// Configured timeout (test seam for deterministic timeout cases).
     pub fn timeout(&self) -> Duration {
         self.inner.timeout
     }
@@ -189,16 +179,11 @@ pub(crate) enum Outcome {
     Error(std::io::Error),
 }
 
-/// Await one git child, draining stdout/stderr CONCURRENTLY with the
-/// wait loop.
-///
-/// The pipes are handed to two spawned reader tasks before the loop
-/// starts. Reading only AFTER the child exits deadlocks once the
-/// child's output exceeds the pipe buffer (~64 KiB on Linux): the
-/// child blocks on write while the parent blocks on `try_wait`
-/// returning `None` — the oversized-review-diff finding surfaced by
-///. Draining concurrently also lets the timeout/cancel
-/// paths reap promptly (kill closes the write ends → readers EOF).
+/// Await one git child, draining stdout/stderr concurrently with
+/// the wait loop. Reading only after exit deadlocks past the pipe
+/// buffer (~64 KiB): the child blocks writing while the parent
+/// blocks on `try_wait`. Concurrent draining also lets
+/// timeout/cancel reap promptly (kill closes write ends → EOF).
 pub(crate) async fn await_git_child(
     child: tokio::process::Child,
     timeout: Duration,
@@ -209,9 +194,8 @@ pub(crate) async fn await_git_child(
         .map(|(output, _)| output)
 }
 
-/// Drain a pipe, storing at most `cap` bytes (unbounded when
-/// `None`) while always consuming to EOF. Returns the stored
-/// bytes plus whether anything was discarded past the cap.
+/// Drain to EOF, storing at most `cap` bytes (`None` = unbounded);
+/// also reports whether anything was discarded past the cap.
 async fn drain_capped(
     mut stream: impl tokio::io::AsyncRead + Unpin,
     cap: Option<usize>,
@@ -262,12 +246,9 @@ pub(crate) async fn await_git_child_capped(
         .map(|s| tokio::spawn(drain_capped(s, Some(1024 * 1024))));
 
     let start = std::time::Instant::now();
-    // Wait loop: poll cancellation + timeout + child exit at
-    // a coarse interval. The poll granularity is small
-    // enough that operator-visible latency stays below a
-    // tick interval (the cron model is 2 min, so even 1s
-    // granularity is fine), and large enough that the wait
-    // syscall doesn't dominate runtime.
+    // Poll at a coarse interval: fine enough that latency stays
+    // well below a tick (cron model is 2 min), coarse enough
+    // that the wait syscall does not dominate.
     let status: Result<std::process::ExitStatus, Outcome> = loop {
         if cancelled.load(Ordering::SeqCst) {
             kill_group(pid);
@@ -292,9 +273,8 @@ pub(crate) async fn await_git_child_capped(
         }
     };
 
-    // Collect whatever the readers captured. On the success path the
-    // child exited (pipes EOF); on the timeout/cancel paths the kill
-    // closed the write ends, so both tasks complete promptly.
+    // Kill closes the pipe write ends, so readers EOF promptly
+    // on timeout/cancel as well as on normal exit.
     let (stdout, truncated) = match stdout_reader {
         Some(task) => task.await.unwrap_or_default(),
         None => (Vec::new(), false),
@@ -317,9 +297,8 @@ pub(crate) async fn await_git_child_capped(
     }
 }
 
-/// Truncate *bytes* to [`GIT_OUTPUT_BYTE_CAP`] and append a marker
-/// so callers can tell the captured text was clipped. UTF-8 is
-/// preserved by trimming at the last byte boundary inside the cap.
+/// Truncate to [`GIT_OUTPUT_BYTE_CAP`] with a marker, trimming at
+/// the last UTF-8 boundary inside the cap.
 pub(crate) fn cap_text(bytes: &[u8]) -> String {
     if bytes.len() <= GIT_OUTPUT_BYTE_CAP {
         return String::from_utf8_lossy(bytes).into_owned();
@@ -334,31 +313,25 @@ pub(crate) fn cap_text(bytes: &[u8]) -> String {
     text
 }
 
-/// Apply credential redaction then byte-cap. The redaction strips
-/// `GITHUB_TOKEN=...`-shaped substrings so a token accidentally
-/// printed by git can never reach a log line or a test failure
-/// message.
+/// Redact credential-shaped substrings, then byte-cap, so a token
+/// git prints can never reach a log line or test failure.
 pub(crate) fn redact_and_cap(bytes: &[u8]) -> String {
     let text = String::from_utf8_lossy(bytes);
     cap_text(scrub(&text).as_bytes())
 }
 
-/// Test seam: expose the byte-cap so integration tests can assert the
-/// truncation contract. Identical to the private [`cap_text`].
+/// Test seam for [`cap_text`].
 #[doc(hidden)]
 pub fn cap_text_for_tests(bytes: &[u8]) -> String {
     cap_text(bytes)
 }
 
-/// Test seam: expose the redact-then-cap pipeline so integration
-/// tests can assert the redaction contract. Identical to the private
-/// [`redact_and_cap`].
+/// Test seam for [`redact_and_cap`].
 #[doc(hidden)]
 pub fn redact_and_cap_for_tests(bytes: &[u8]) -> String {
     redact_and_cap(bytes)
 }
 
-/// True when *bytes[..i]* is a valid UTF-8 prefix boundary.
 fn is_utf8_boundary(bytes: &[u8], i: usize) -> bool {
     if i >= bytes.len() {
         return true;
