@@ -696,14 +696,13 @@ fn load_doctor824_cfg(
     verifier: Option<&str>,
     cache: Option<&CachedPricing>,
     base_url: &str,
-) -> Result<Config, caduceus::infra::error::CaduceusError> {
+) -> Result<(tempfile::TempDir, Config), caduceus::infra::error::CaduceusError> {
     let dir = tempfile::tempdir().expect("tempdir");
     let state_dir = dir.path().join("state");
     std::fs::create_dir_all(&state_dir).expect("state dir");
     if let Some(cache) = cache {
         store_pricing_cache(&state_dir, cache).expect("seed cache");
     }
-    let dir = Box::leak(Box::new(dir));
     let path = dir.path().join("config.yaml");
     let body = format!(
         "worker_command: [\"python3\", \"/tmp/bridge.py\"]\n\
@@ -720,7 +719,10 @@ fn load_doctor824_cfg(
         caduceus_llm_model_verifier: verifier.map(str::to_string),
         ..Default::default()
     };
-    Config::load_from_captured(&path, &env)
+    // The caller keeps the TempDir alive for the test's scope:
+    // Config points into it and doctor reads the seeded cache
+    // from it; dropping it at scope end cleans up (no leak).
+    Ok((dir, Config::load_from_captured(&path, &env)?))
 }
 
 #[tokio::test]
@@ -745,7 +747,7 @@ async fn doctor_pricing_rows_stale_and_unresolved() {
             ("verifier-model".to_string(), card(4, 5, 6)),
         ]),
     };
-    let cfg = load_doctor824_cfg(
+    let (_dir, cfg) = load_doctor824_cfg(
         "  usd_ceiling: 1.50\n",
         Some("finder-model"),
         Some("verifier-model"),
@@ -773,7 +775,7 @@ async fn doctor_pricing_rows_stale_and_unresolved() {
     // override → unresolved rows naming the exact stage models.
     // Verifier env unset falls back to the finder model, so
     // both rows name ghost-finder.
-    let cfg = load_doctor824_cfg(
+    let (_dir, cfg) = load_doctor824_cfg(
         "  enabled: false\n",
         Some("ghost-finder"),
         None,
@@ -790,7 +792,7 @@ async fn doctor_pricing_rows_stale_and_unresolved() {
 
     // Not configured: stage models cleared post-load (pure
     // report function) → not-configured rows, no model ids.
-    let mut bare = load_doctor824_cfg(
+    let (_dir, mut bare) = load_doctor824_cfg(
         "  enabled: false\n",
         Some("ghost-finder"),
         None,
@@ -819,7 +821,7 @@ async fn doctor_rendered_pricing_lines() {
 
     // Unresolved fail-open doctor view: exact rendered line
     // naming the model.
-    let cfg = load_doctor824_cfg(
+    let (_dir, cfg) = load_doctor824_cfg(
         "  enabled: false\n",
         Some("ghost-finder"),
         None,
@@ -848,7 +850,7 @@ async fn doctor_rendered_pricing_lines() {
         fetched_at_unix: stale_at,
         models: BTreeMap::from([("finder-model".to_string(), card(1, 2, 3))]),
     };
-    let cfg = load_doctor824_cfg(
+    let (_dir, cfg) = load_doctor824_cfg(
         "  usd_ceiling: 1.50\n",
         Some("finder-model"),
         Some("finder-model"),
