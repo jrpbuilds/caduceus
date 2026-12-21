@@ -1,14 +1,8 @@
-//! Blinded single-shot verifier (2.1 Step C): a fresh-context
-//! model re-reads the cited code and tries to disprove one
-//! deduped finding. The request is assembled from a closed
-//! inventory — stored evidence pointers' snippets, a re-read
-//! cited span, the diff hunk, and the labelled claim JSON
-//! last — with no severity, no finder confidence, and the
-//! claimed category confined to the claim fence. Every datum
-//! passes the shared scrub composition (secret value, name
-//! scrub, credential-pattern redaction) before truncation.
-//! Wiring into `run_engine` lands in a later slice; this
-//! module is deliberately not called yet.
+//! Blinded verifier: a fresh-context model re-reads the cited code
+//! and tries to disprove one deduped finding. The request is a
+//! closed inventory (evidence snippets, re-read span, diff hunk,
+//! claim JSON last) with no severity or finder confidence, and
+//! every datum passes the shared scrub before truncation.
 
 use serde::Serialize;
 use std::time::Instant;
@@ -31,50 +25,36 @@ use crate::review::{
     category_wire_name, FindingV3, TokenUsage, VerifierOutcomeV3, MAX_MODEL_NAME_BYTES,
 };
 
-/// Per-context-fence body cap (R-G1).
 pub const VERIFIER_CONTEXT_FENCE_BYTES: usize = 8 * 1024;
-/// Total user-message budget (R-G1); the claim fence is built
-/// first and always appended whole after the budgeted context.
+/// Total user-message budget; claim fence first, always appended whole.
 pub const VERIFIER_USER_MESSAGE_BUDGET_BYTES: usize = 32 * 1024;
-/// Persisted rationale cap (R-G1).
 pub const VERIFIER_RATIONALE_BYTES: usize = 2048;
 
-/// Trusted schema section appended after the verifier pack,
-/// mirroring the finder's `SCHEMA_SECTION` shape. Names no
-/// category values — the claimed category travels only inside
-/// the untrusted claim fence.
+/// Trusted schema section after the pack; names no category
+/// values — the claimed category stays in the claim fence.
 const VERIFIER_SCHEMA_SECTION: &str = "\n\n## Output schema (trusted)\n\
 Reply with exactly one JSON object and nothing else:\n\
 {\"verdict\": \"confirmed\"|\"refuted\"|\"uncertain\", \"confidence\": 0-100, \
 \"rationale\": string, \"category_agrees\": bool}\n\
 `category_agrees` states whether the claimed category is correct.";
 
-/// Per-cluster verifier inputs. Deliberately no instruction
-/// field: the verifier has no operator-instruction surface.
+/// Per-cluster inputs; deliberately no instruction field.
 #[derive(Clone)]
 pub struct VerifierInputs<'a> {
     pub voice_cfg: &'a Config,
-    /// LLM API key value for egress redaction, if any.
     pub secret: Option<String>,
     pub cancel: Option<CancellationToken>,
-    /// Wall-clock deadline; checked before assembly and
-    /// before every send.
+    /// Deadline checked before assembly and before every send.
     pub deadline: Option<Instant>,
-    /// Verifier-stage token ceiling (L4, J1(b) per-stage
-    /// counters): the stage's own countable accumulation
-    /// across clusters; 0 disables the check. Remaining
-    /// clusters publish `BudgetExhausted` rows unsent once
-    /// the accumulation reaches the cap.
+    /// Verifier-stage token ceiling: 0 disables the check; once
+    /// stage accumulation reaches it, remaining clusters publish
+    /// `BudgetExhausted` rows unsent.
     pub token_cap: u64,
-    /// Countable tokens already spent by earlier clusters in
-    /// this stage run (L4): `verify_clusters` sets it on a
-    /// cloned copy per cluster, and seeds its accumulator
-    /// from the incoming value; direct `verify_cluster`
-    /// callers leave it 0. The repair-send guard sums it
-    /// with the current cluster's usage.
+    /// Countable tokens already spent by earlier clusters in this
+    /// stage run; `verify_clusters` seeds/updates it per cluster,
+    /// direct `verify_cluster` callers leave it 0.
     pub stage_before: u64,
-    /// Leg weights in force (Slice B): verifier-stage counting
-    /// weights stage-cap accumulation at these ratios.
+    /// Leg weights for verifier-stage counting ratios.
     pub leg_weights: super::r#loop::LegWeights,
 }
 
@@ -90,14 +70,9 @@ impl std::fmt::Debug for VerifierInputs<'_> {
     }
 }
 
-/// Outcome of the verifier's cited-span re-read, computed
-/// once at assembly. `NotAttempted` covers every path that
-/// never ran the read (no path/line, pre-assembly deadline,
-/// non-verifiable wiring); a post-assembly deadline row
-/// instead carries the computed outcome. Externally tagged
-/// so capture writes `"read" | "empty" | "partial" |
-/// "not_attempted" | {"failed": <leg>}` with no custom
-/// serialization.
+/// Cited-span re-read outcome, computed once at assembly.
+/// `NotAttempted` covers paths that never ran the read; a
+/// post-assembly deadline row carries the computed outcome.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SpanReadOutcome {
@@ -108,12 +83,8 @@ pub enum SpanReadOutcome {
     NotAttempted,
 }
 
-/// One cluster's verifier result: the gate half plus the
-/// accounting the capture rows need. `attempts` counts decode
-/// tries (0 when the deadline stopped the cluster before any
-/// send); `sends` counts `complete()` calls at this layer;
-/// `usage` records one entry per answered send, including
-/// decode-failed replies.
+/// One cluster's verifier result: gate half plus capture
+/// accounting (`attempts` decode tries, `sends` sends).
 #[derive(Debug)]
 pub struct VerifiedCluster {
     pub half: VerifierHalf,
@@ -123,16 +94,14 @@ pub struct VerifiedCluster {
     pub usage: Vec<Option<TokenUsage>>,
     pub model_reported: Option<String>,
     pub span_read: SpanReadOutcome,
-    /// Reasoning effort actually sent, recorded by the
-    /// producing constructor: `Some(High)` once a send
-    /// happened, `None` on rows that never sent.
+    /// Effort actually sent: `Some(High)` once a send happened,
+    /// `None` on rows that never sent.
     pub effort: Option<ReasoningEffort>,
 }
 
 fn fence_datum(heading: String, body: &str, secret: Option<&str>) -> String {
-    // The fence bound applies to the emitted body: fence
-    // sanitisation expands backtick runs, so scrub with
-    // headroom, escape, then truncate to the bound.
+    // Scrub with headroom, then escape: sanitisation expands
+    // backtick runs, so the bound applies to the emitted body.
     let scrubbed = scrub_blob_field_capped(body, secret, VERIFIER_CONTEXT_FENCE_BYTES * 2);
     let escaped = crate::worker::prompt::sanitise_fences(&scrubbed);
     let capped = truncate_bytes(&escaped, VERIFIER_CONTEXT_FENCE_BYTES);
@@ -176,14 +145,9 @@ fn deadline_expired(inputs: &VerifierInputs<'_>) -> bool {
     matches!(inputs.deadline, Some(d) if Instant::now() >= d)
 }
 
-/// Assemble the blinded request: pack + schema system zone;
-/// evidence fences, re-read span, diff hunk (budgeted, in
-/// that order); claim fence last. The category is read only
-/// in the claim builder. Returns the messages plus the
-/// span-read outcome computed once during assembly (the
-/// repair round reuses the messages). No request bytes
-/// depend on the outcome: a failed read simply leaves the
-/// span fence out, exactly as before.
+/// Assemble the blinded request in inventory order: pack and
+/// schema, evidence fences, re-read span, diff hunk, claim last.
+/// Returns the messages plus the span-read outcome computed once.
 async fn build_verifier_messages(
     rep: &FindingV3,
     prep: &PrepBundle,
@@ -209,8 +173,7 @@ async fn build_verifier_messages(
             Ok((lines, total)) => {
                 let heading = format!("cited span ±10: {}:{start}-{end}", heading_safe_path(path));
                 sections.push(fence_datum(heading, &lines.join("\n"), secret));
-                // `Ok` implies `end >= start` (the range leg
-                // rejects otherwise), so the window cannot wrap.
+                // `Ok` implies `end >= start`, so the window cannot wrap.
                 let window = u64::from(end - start + 1);
                 let cap = MAX_READ_LINES_COLLECTED as u64;
                 span_read = if lines.is_empty() {
@@ -242,14 +205,12 @@ async fn build_verifier_messages(
         "claimed_category": category_wire_name(rep.category),
     }))
     .unwrap_or_else(|_| "{}".to_string());
-    // The claim datum gets the same shared scrub composition
-    // as every context datum, but no truncation cap: the
-    // claim's size drives the context budget instead.
+    // Same shared scrub as every context datum, but uncapped:
+    // the claim's size drives the context budget instead.
     let claim_json = scrub_blob_field_capped(&claim_json, secret, usize::MAX);
     let claim = untrusted_block("Claim to disprove", &claim_json, secret);
 
-    // Reserve the closing separator so sections plus the
-    // separator plus the claim never exceed the budget.
+    // Reserve the closing separator within the budget.
     let mut budget = VERIFIER_USER_MESSAGE_BUDGET_BYTES
         .saturating_sub(claim.len())
         .saturating_sub(2);
@@ -267,9 +228,8 @@ async fn build_verifier_messages(
             budget -= piece.len();
             user.push_str(&piece);
         } else if budget > 4 {
-            // Cut inside the fenced body, but terminate the
-            // fence within budget so a later fence (the
-            // claim) never pairs with a dangling opener.
+            // Cut inside the fenced body, but terminate the fence
+            // within budget so no later fence pairs with a dangling opener.
             let mut cut = truncate_bytes(&piece, budget - 4);
             cut.push_str("\n```");
             user.push_str(&cut);
@@ -314,14 +274,12 @@ fn verifier_response_format() -> ResponseFormat {
 fn verifier_request(model: &str, messages: Vec<ChatMessage>) -> ChatRequest {
     let mut request = ChatRequest::new(model, messages);
     request.response_format = Some(verifier_response_format());
-    // Every verifier send reasons at High, repair included.
     request.reasoning_effort = Some(ReasoningEffort::High);
     request
 }
 
-/// Strict decode: unfence, parse the required-field outcome,
-/// bound confidence, scrub-cap the rationale, then the voice
-/// gate (a voice failure is decode-class, never transport).
+/// Strict decode: unfence, parse, bound confidence, scrub-cap
+/// rationale, then the voice gate (decode-class, never transport).
 fn decode_outcome(content: &str, inputs: &VerifierInputs<'_>) -> Result<VerifierOutcomeV3, String> {
     let trimmed = content.trim();
     let unfenced = match trimmed.strip_prefix("```") {
@@ -349,11 +307,9 @@ fn decode_outcome(content: &str, inputs: &VerifierInputs<'_>) -> Result<Verifier
     Ok(outcome)
 }
 
-/// Transient send failures become per-finding rows; every
-/// other send error is terminal (cancelled, not-configured,
-/// 401, residual 4xx, envelope `Json`, `Other`) and propagates
-/// with batch partials discarded — a contract fault must not
-/// degrade into verdict-looking rows.
+/// Transient send failures become per-finding rows; every other
+/// send error is terminal and propagates, discarding partials —
+/// a contract fault must not degrade into verdict-looking rows.
 pub(super) fn is_transient(error: &CaduceusError) -> bool {
     matches!(
         error,
@@ -366,16 +322,9 @@ pub(super) fn is_transient(error: &CaduceusError) -> bool {
     )
 }
 
-/// One `complete()` plus exactly one resend when the first
-/// outcome is a transient provider failure (the class the
-/// client already retried internally and the daemon would
-/// requeue as Infrastructure). Every launched send increments
-/// `sends`; decode-attempt accounting is untouched — the resend
-/// is transport recovery, not a new decode try. Non-transient
-/// errors (terminal, refusal-typed, cancelled) return as-is.
-/// The resend honours the caller's deadline like every send:
-/// once it has passed, the transient error stands and no
-/// second launch fires.
+/// One `complete()` plus exactly one resend on a transient
+/// failure. The resend is transport recovery, not a new decode
+/// try, and it honours the caller's deadline.
 async fn send_with_transient_resend<C: ChatClient>(
     client: &C,
     request: ChatRequest,
@@ -396,9 +345,8 @@ async fn send_with_transient_resend<C: ChatClient>(
     }
 }
 
-/// Verify one deduped cluster representative. Terminal send
-/// errors propagate as `Err`; deadline, transient, and
-/// decode failures return per-finding rows.
+/// Verify one deduped cluster representative. Terminal errors
+/// propagate; deadline/transient/decode failures return rows.
 pub async fn verify_cluster<C: ChatClient>(
     client: &C,
     model: &str,
@@ -412,8 +360,7 @@ pub async fn verify_cluster<C: ChatClient>(
     }
     let (messages, span_read) = build_verifier_messages(rep, prep, tools, inputs).await;
     if deadline_expired(inputs) {
-        // Assembly already ran the read, so the computed
-        // outcome is known and attaches; attempts/sends stay 0.
+        // Computed outcome attaches; attempts/sends stay 0.
         let mut row = budget_row();
         row.span_read = span_read;
         return Ok(row);
@@ -444,8 +391,7 @@ pub async fn verify_cluster<C: ChatClient>(
         Err(error) => return Err(error),
     };
     // A model refusal is deterministic for this prompt: terminal
-    // typed refusal, never a repair round (which would refuse
-    // again) or a DecodeFailed row that mislabels the cause.
+    // typed refusal, never a repair round or a mislabelled decode row.
     if let Some(error) = response.refusal_error(inputs.secret.as_deref()) {
         return Err(error);
     }
@@ -461,12 +407,9 @@ pub async fn verify_cluster<C: ChatClient>(
     let outcome = match decode_outcome(response.content.as_deref().unwrap_or_default(), inputs) {
         Ok(outcome) => outcome,
         Err(error) => {
-            // One repair round: bounded validation feedback
-            // only — the failed reply is never echoed back.
-            // L4 edge: once the stage accumulation (earlier
-            // clusters plus this send) reaches the cap, the
-            // repair send must not fire either; the loop-top
-            // check in `verify_clusters` stops later clusters.
+            // One repair round with bounded validation feedback only;
+            // never echo the failed reply. Once stage accumulation
+            // reaches the cap, the repair send must not fire either.
             let cluster_tokens: u64 = usage
                 .iter()
                 .filter_map(|u| u.as_ref())
@@ -571,13 +514,9 @@ pub async fn verify_cluster<C: ChatClient>(
     })
 }
 
-/// Verify clusters sequentially. The deadline is re-checked
-/// at the loop top before any assembly for the next cluster;
-/// a terminal error discards all partials. L4 (J1(b)): the
-/// verifier stage accumulates its own countable spend (the
-/// one `countable_tokens`) over answered sends; at the cap,
-/// remaining clusters publish `budget_row()` unsent — the
-/// same row shape as the deadline stop.
+/// Verify clusters sequentially, re-checking the deadline at the
+/// loop top. At the stage cap, remaining clusters publish
+/// `budget_row()` unsent; a terminal error discards partials.
 pub async fn verify_clusters<C: ChatClient>(
     client: &C,
     model: &str,
