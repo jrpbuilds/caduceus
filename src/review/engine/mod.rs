@@ -1,16 +1,8 @@
-//! Phase 1 in-daemon static review engine (spec
-//! `docs/architecture/caduceus-3.md` Phase 1).
-//!
-//! The engine runs finder-only over a daemon-built prep bundle:
-//! prep (this module's `prep`) + the deterministic static lane
-//! (`static_analysis`) feed one LLM finder (`finder`, with the
-//! budgeted tool loop in `loop` over `tools`), evidence resolves
-//! against the mirror (`RepoTools`), findings dedupe (`dedupe`),
-//! and the result is a `ReviewResultV3` the finalizer publishes
-//! through the canonical v3 sticky renderer. Since 2.1 the
-//! blinded verifier and banded gate run over deduped clusters
-//! at the deadline stage-entry check; verdicts derive from
-//! the persisted rows and the summary stays a template.
+//! In-daemon review engine over a daemon-built prep bundle
+//! (`docs/architecture/caduceus-3.md`): prep + static lane feed
+//! one LLM finder over mirror tools, findings dedupe, then the
+//! blinded verifier and banded gate run at the deadline
+//! stage-entry check. Verdicts derive from persisted rows only.
 
 pub mod capture;
 pub mod dedupe;
@@ -43,32 +35,21 @@ use crate::review::{
 use futures_util::FutureExt;
 use tokio_util::sync::CancellationToken;
 
-/// Inputs for one engine run (see [`run_engine`]).
 #[derive(Clone)]
 pub struct EngineInputs<'a> {
-    /// Voice configuration for per-finding checks (M8).
     pub voice_cfg: &'a Config,
-    /// LLM API key value for egress redaction, if any. Never
-    /// rendered by `Debug` (security M4).
+    /// LLM key for egress redaction; never rendered by `Debug`.
     pub secret: Option<String>,
-    /// Operator standing instruction for the trusted zone.
     pub instruction: Option<String>,
-    /// Finder model identifier (already resolved by the caller).
     pub model: String,
-    /// Verifier model identifier (already resolved by the
-    /// caller; resolution failure is caller-side terminal).
     pub verifier_model: String,
     pub cancel: Option<CancellationToken>,
-    /// Run the budgeted tool loop (`loop`) instead of one call.
     pub use_tools: bool,
-    /// Tool-loop budgets (rounds/calls/bytes/deadline).
     pub budgets: r#loop::LoopBudgets,
     pub started_at: Option<chrono::DateTime<chrono::Utc>>,
     pub finished_at: Option<chrono::DateTime<chrono::Utc>>,
-    /// H0-ECHO prep timings sidecar from the caller's
-    /// `build_prep_timed` call (prep ran before the engine in
-    /// both regimes). `None` = unmeasured — the capture then
-    /// carries no prep echoes.
+    /// Prep timings sidecar from the caller's `build_prep_timed`
+    /// call. `None` = unmeasured (capture carries no prep echoes).
     pub prep_timings: Option<prep::PrepTimings>,
 }
 
@@ -85,10 +66,8 @@ impl std::fmt::Debug for EngineInputs<'_> {
     }
 }
 
-/// Placeholder verifier row for clusters the verifier never
-/// ran on (legacy / static-exempt / pre-entry gate-off): the
-/// null outcome makes capture assembly read no verifier half
-/// and no error, with honest zero attempts/sends.
+/// Placeholder verifier row for clusters the verifier never ran
+/// on: capture reads no verifier half and no error, attempts/sends 0.
 fn no_verifier_row() -> verifier::VerifiedCluster {
     verifier::VerifiedCluster {
         half: VerifierHalf::Outcome {
@@ -106,12 +85,9 @@ fn no_verifier_row() -> verifier::VerifiedCluster {
     }
 }
 
-/// Internal per-lane result of the fan-out: the lane
-/// travels with its result so the reap never re-pairs
-/// positionally. Failure isolation and usage carry-out
-/// live here; the wire record (`LaneFailureRecord`) is
-/// populated by a later slice — this internal carry type
-/// deliberately stays distinct from it.
+/// Internal per-lane result: the lane travels with its result so
+/// the reap never re-pairs positionally. Deliberately distinct
+/// from the wire record (`LaneFailureRecord`).
 pub(crate) struct LaneOutcome {
     pub lane: &'static lanes::LaneDef,
     pub result: LaneResult,
@@ -123,23 +99,11 @@ pub(crate) enum LaneResult {
     Skipped(lanes::LaneSkip),
 }
 
-/// One lane's failure with the usage it accrued before
-/// failing, carried into run totals. `error` keeps the
-/// full cause for reap classification (Cancelled aborts;
-/// the first failure in lane order is the zero-Ok return);
-/// the reap maps this onto the scrubbed wire record
-/// (`synth::lane_failure_records`).
-///
-/// `captures`/`drops`/`suspect_decode_failures` are the
-/// L4 S4 salvage payload: candidates the lane had already
-/// emitted and resolved before dying, with their drop and
-/// per-item decode-failure accounting (tool-loop error
-/// paths only — the single-shot path has no resolved
-/// captures at any of its exits, and the panic/pre-launch
-/// paths carry empty by construction). The merge salvages
-/// them flagged lane-unavailable: GateOff/provisional,
-/// never verifier-confirmed (see the PreGate arm in
-/// `run_engine`).
+/// One lane's failure with the usage it accrued before failing,
+/// carried into run totals. Salvage (`captures`/`drops`) rides
+/// flagged lane-unavailable: GateOff/provisional, never
+/// verifier-confirmed (tool-loop error paths only; the single-shot
+/// path carries none). The reap maps this onto the wire record.
 pub struct LaneFailure {
     pub error: CaduceusError,
     pub usage_responses: Vec<Option<crate::review::TokenUsage>>,
@@ -150,8 +114,7 @@ pub struct LaneFailure {
 }
 
 /// Counts-only rendering: error text and captures can embed
-/// model-supplied content (paths, spans) that never belongs
-/// in logs via `Debug`.
+/// model-supplied content that never belongs in logs via `Debug`.
 impl std::fmt::Debug for LaneFailure {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("LaneFailure")
@@ -180,12 +143,9 @@ impl LaneFailure {
         }
     }
 
-    /// Catch-unwind conversion: the panic payload is
-    /// classified and discarded — never stored, never
-    /// formatted (payloads can embed request fragments).
-    /// A panicking lane's loop-local usage and salvage
-    /// accumulator are unwound with it, so the carry is
-    /// empty by construction — panic salvages nothing.
+    /// Catch-unwind conversion: the panic payload is classified
+    /// and discarded unread (payloads can embed request fragments).
+    /// A panicking lane salvages nothing; its carry is empty.
     fn panic() -> Self {
         Self::new(
             CaduceusError::Other("finder lane panicked".to_string()),
@@ -198,22 +158,13 @@ impl LaneFailure {
     }
 }
 
-/// WA-3 all-skipped literal (O-1 shape, mirrored from the
-/// loop deadline reasons). Reserved since L4 S5 retired the
-/// zero-Ok refusal: every lane skipped pre-launch now
-/// publishes the honest partial (skip reasons in the
-/// degraded aggregate) instead of refusing with this string.
-/// Retained byte-exact beside its token-ceiling twin.
+/// All-skipped deadline literal. Retained byte-exact beside its
+/// token-ceiling twin (skipped lanes publish an honest partial).
 pub const NO_FINDER_LANE_RAN_DEADLINE_LITERAL: &str =
     "no finder lane ran: wall-clock deadline reached before any lane launched";
 
-/// Reserved WA-3 token-ceiling literal. Still unreachable:
-/// its producer would be a lane-launch token-ceiling skip
-/// (`LaneSkip::TokenCeiling`), but lanes launch concurrently
-/// (spend ~0 at launch), so the D6 review ceiling binds via
-/// per-lane caps and pre-gate/pre-synth launch checks instead,
-/// and in-loop ceiling exhaustion is degraded-Ok (never a
-/// skip) — no code path emits this string.
+/// Reserved token-ceiling literal; no code path emits it (lanes
+/// launch concurrently, so ceiling checks bind elsewhere).
 pub const NO_FINDER_LANE_RAN_TOKEN_CEILING_LITERAL: &str =
     "no finder lane ran: token ceiling reached before any lane launched";
 
@@ -224,19 +175,13 @@ async fn wait_cancelled(token: &Option<CancellationToken>) {
     }
 }
 
-/// The verifier minimum reserve (J1, CAD-118), defined in
-/// `loop` beside the pool it carves out of. Re-exported here
-/// because #640 published it at this path first; keep both
-/// paths working (gen-10 review, PR #635).
+/// Verifier minimum reserve, defined in `loop` beside its pool
+/// and re-exported here (both paths kept working).
 pub use r#loop::VERIFIER_MINIMUM_TOKENS;
 
-/// Lane token wall after the review-ceiling clamp (D6): a
-/// zero ceiling leaves the bucket wall untouched; a zero
-/// wall (unlimited tier) takes the ceiling; otherwise the
-/// tighter of the two. Single definition shared by the
-/// per-lane budget construction and the shared pool's
-/// effective wall, so floor sizing cannot drift from the
-/// walls lanes actually run with (gen-4 review, PR #635).
+/// Lane token wall after the review-ceiling clamp: zero ceiling
+/// leaves the wall; zero wall takes the ceiling; else the tighter.
+/// Single definition shared by lane budgets and the pool's wall.
 fn clamped_lane_wall(ceiling: u64, wall: u64) -> u64 {
     if ceiling > 0 {
         if wall == 0 {
@@ -249,13 +194,9 @@ fn clamped_lane_wall(ceiling: u64, wall: u64) -> u64 {
     }
 }
 
-/// Collapse identical per-lane degraded notes to their
-/// first occurrence, counting repeats inline: a note seen
-/// on `n > 1` lanes renders its head with a `(n lanes)`
-/// suffix ahead of the `; `-joined consequence tail, e.g.
-/// `token budget exhausted (2 lanes); findings emitted in
-/// a final pass`. First-seen order is preserved, so
-/// distinct reasons keep lane order.
+/// Collapse identical per-lane notes to first occurrence, with a
+/// `(n lanes)` suffix for repeats (`head (2 lanes); consequence
+/// tail`). First-seen order preserved, so distinct reasons keep order.
 pub fn dedupe_lane_notes(notes: Vec<String>) -> Vec<String> {
     let mut seen: Vec<(String, usize)> = Vec::new();
     for note in notes {
@@ -278,57 +219,35 @@ pub fn dedupe_lane_notes(notes: Vec<String>) -> Vec<String> {
         .collect()
 }
 
-/// Run the engine over a prep bundle: LLM finder (single call
-/// or tool loop) + static lane, merged through dedupe, then
-/// the verifier stage at the deadline entry check — blinded
-/// verifier over verifiable clusters, banded gate per cluster,
-/// verdict derived from the persisted rows only. Returns the
-/// validated v3 document plus the capture record assembled
-/// from the same pre-gate inputs (never blob-derived). The
-/// document validates against the v3 contract or the run is
-/// an execution failure; terminal verifier errors abort
-/// before any assembly.
+/// Run the engine over a prep bundle: LLM finder + static lane
+/// merged through dedupe, then verifier/gate. Returns the v3
+/// document plus the capture assembled from pre-gate inputs (never
+/// blob-derived); terminal verifier errors abort before assembly.
 pub async fn run_engine<C: ChatClient>(
     client: &C,
     prep: &PrepBundle,
     tools: &RepoTools,
     inputs: &EngineInputs<'_>,
 ) -> CaduceusResult<(ReviewResultV3, capture::CaptureRecord)> {
-    // Parallel lane fan-out (Phase 2.2): one finder future
-    // per lane over the same prep, collected in
-    // lane-definition order. The semaphore is fresh per run
-    // and held lane-wide for the whole pass; permits ==
-    // LANES.len(), so it is non-binding at 3 lanes/3 permits
-    // (its function is the named limiter for a future
-    // lane-count/verifier-join revisit; verifier calls do
-    // not acquire it in v1). The host-wide finder bound
-    // stays worker_parallelism × LANES.len() via the
-    // scheduler pool permit the caller already holds — lanes
-    // must never acquire Pool::admit (self-deadlock at
-    // worker_parallelism = 1, scheduler pool contract).
-    // Review-level token ceiling (spec D6): resolved once per
-    // run and consulted only at launch points (per-lane budget
-    // construction below, pre-gate, between verifier calls via
-    // the verifier cap, pre-synth) — never mid-call.
+    // Parallel lane fan-out: one finder future per lane over the
+    // same prep, collected in lane-definition order. The fresh
+    // per-run semaphore is non-binding at 3 lanes/3 permits; lanes
+    // must never acquire the scheduler pool (self-deadlock at
+    // worker_parallelism = 1); the host-wide bound stays the pool
+    // permit the caller already holds. The review ceiling is
+    // resolved once per run and consulted only at launch points.
     let review_token_ceiling = crate::infra::config::review_token_ceiling(inputs.voice_cfg);
-    // USD ceiling (CAD-119): judged in parallel at the same
-    // launch points, standard undiscounted rates (fairness
-    // basis). Lanes launch concurrently with ~0 spent, so the
-    // lane-wall conversion uses the conservative max-rate
-    // fallback; later launch points convert at the accumulated
-    // mix (see `usd::affordable_tokens`).
+    // USD ceiling judged at the same launch points, at standard
+    // undiscounted rates. Lanes launch with ~0 spent, so the lane
+    // conversion uses the conservative max-rate fallback; later
+    // launch points convert at the accumulated mix.
     let usd_ceiling_micro = crate::infra::config::review_usd_ceiling_micro(inputs.voice_cfg);
     let usd_rates = crate::infra::config::review_usd_rates(inputs.voice_cfg);
     let finder_rates = usd_rates.and_then(|rates| rates.get(inputs.model.as_str()));
     let verifier_rates = usd_rates.and_then(|rates| rates.get(inputs.verifier_model.as_str()));
-    // Slice B (#739): leg weights resolved once per run; the
-    // review ceiling and verifier carve convert to weighted
-    // units at the effective finder factor (identity at the
-    // reporting stage — factor 1_000_000, face weights). The
-    // USD lane cap converts too, so the effective-wall min
-    // never mixes face and weighted units. The lane wall
-    // (face-value from bucketed()) converts here at the same
-    // resolved factor — never the nominal stage factor.
+    // Leg weights resolved once per run; ceiling, verifier carve,
+    // USD lane cap, and lane wall all convert at the same resolved
+    // factor, so units never mix. (Identity at reporting stage.)
     let leg_weights = usd::resolve_leg_weights(
         usd_rates,
         inputs.model.as_str(),
@@ -352,18 +271,11 @@ pub async fn run_engine<C: ChatClient>(
         ),
         _ => None,
     };
-    // L4 S2 (CAD-118): shared finder pool, sized once per run
-    // from the same ceiling and EFFECTIVE lane wall the lanes
-    // launch against (token clamp and USD lane cap included,
-    // gen-7 review, PR #635: sizing the cap term from the raw
-    // bucket wall while floors used the clamped wall made
-    // the 75% nudge unreachable under a binding USD ceiling).
-    // `None` when the cap is 0 (ceiling off, or not above the
-    // verifier minimum) — the pool then never nudges and
-    // registers nothing. Floors likewise size from the
-    // effective wall, never the raw bucket wall: with the
-    // ceiling below the wall a raw-wall floor can exceed the
-    // lane's own borrowable share of the cap (gen-2 review).
+    // Shared finder pool, sized once per run from the same ceiling
+    // and effective lane wall the lanes launch against. `None`
+    // when the cap is 0: the pool then never nudges. Floors size
+    // from the effective wall, never the raw bucket wall (a raw-wall
+    // floor could exceed a lane's own borrowable share).
     let effective_wall = clamped_lane_wall(review_token_ceiling_weighted, lane_wall_weighted);
     let effective_wall = match lane_usd_cap {
         Some(cap) if effective_wall == 0 => cap,
@@ -384,13 +296,9 @@ pub async fn run_engine<C: ChatClient>(
         ))
     });
     let semaphore = std::sync::Arc::new(tokio::sync::Semaphore::new(lanes::LANES.len()));
-    // PR-H1 batched tool execution: one run-owned executor +
-    // execution semaphore beside the lane semaphore (lanes
-    // draw execution permits per launch; the two semaphores
-    // compose). Created once per run from a single tools
-    // clone, never per call or per lane. The width is the
-    // TOOL_BATCH_WIDTH placeholder until the H0 contention
-    // readout derives the value.
+    // One run-owned tool executor + execution semaphore per run,
+    // from a single tools clone; lanes draw execution permits per
+    // launch. Width is the TOOL_BATCH_WIDTH placeholder for now.
     let tool_executor = std::sync::Arc::new(tool_exec::RepoToolExecutor {
         tools: tools.clone(),
     });
@@ -411,10 +319,8 @@ pub async fn run_engine<C: ChatClient>(
             let batch_ctx = batch_ctx.clone();
             async move {
                 let pool_inner = pool.clone();
-                // Catch-unwind (order 4): a panicking lane
-                // future becomes a class-only `LaneFailure`
-                // instead of aborting the whole run; the
-                // payload is discarded unread.
+                // Catch-unwind: a panicking lane becomes a class-only
+                // `LaneFailure`; the payload is discarded unread.
                 match std::panic::AssertUnwindSafe(async move {
                     let failed = |error: CaduceusError| LaneOutcome {
                         lane,
@@ -434,8 +340,7 @@ pub async fn run_engine<C: ChatClient>(
                     {
                         return failed(CaduceusError::Cancelled);
                     }
-                    // Cancellable permit acquire BEFORE any finder
-                    // work: a lane cancelled while queued never sends.
+                    // Cancellable acquire before any finder work.
                     let permit = tokio::select! {
                         permitted = semaphore.acquire_owned() => match permitted {
                             Ok(permit) => permit,
@@ -449,11 +354,8 @@ pub async fn run_engine<C: ChatClient>(
                             return failed(CaduceusError::Cancelled);
                         }
                     };
-                    // Pre-launch deadline check after acquire, on
-                    // the same absolute Instant every lane shares
-                    // (per-lane budgets are copies, deadline copied
-                    // verbatim — never recomputed): expired =>
-                    // skipped, zero sends.
+                    // Pre-launch deadline check after acquire, on the shared
+                    // absolute Instant (copied verbatim): expired => skipped.
                     if inputs
                         .budgets
                         .deadline
@@ -465,12 +367,8 @@ pub async fn run_engine<C: ChatClient>(
                         };
                     }
                     let _permit = permit;
-                    // L4 S2 (CAD-118): this lane now holds its
-                    // C-lite floor via the RAII guard — drop
-                    // releases it on every exit (return,
-                    // failure, unwind). Created after the
-                    // deadline skip above, so skipped lanes
-                    // never register.
+                    // This lane now holds its pool floor via the RAII guard
+                    // (after the deadline skip, so skipped lanes never register).
                     let _floor_guard = pool_inner
                         .as_deref()
                         .map(|pool| r#loop::FloorGuard::new(pool, lane_index));
@@ -482,24 +380,16 @@ pub async fn run_engine<C: ChatClient>(
                         deadline: inputs.budgets.deadline,
                         leg_weights,
                     };
-                    // Lane-launch ceiling check (D6): the lane's
-                    // token wall is capped at the review ceiling
-                    // (lanes launch concurrently, so spent is ~0
-                    // here; the pooled bound lands at the later
-                    // launch points). A zero tier wall (unlimited)
-                    // takes the review ceiling as its wall.
+                    // Lane wall capped at the review ceiling (spend ~0 at
+                    // concurrent launch); a zero (unlimited) tier wall takes
+                    // the ceiling as its wall.
                     let mut lane_budgets = inputs.budgets;
-                    // PR-H1: resolved once per run from config
-                    // (engine entry, like the shared deadline);
-                    // lane copies carry it verbatim.
+                    // Resolved once per run; lane copies carry it verbatim.
                     lane_budgets.tool_batching = tool_batching;
                     lane_budgets.max_tokens =
                         clamped_lane_wall(review_token_ceiling_weighted, lane_wall_weighted);
-                    // USD lane-launch cap (CAD-119): parallel to
-                    // the token cap above, converting the full
-                    // ceiling at the finder model's standard
-                    // rates (spent ≈ 0 here; the pooled bound
-                    // lands at the later launch points).
+                    // USD lane cap in parallel: full ceiling converted at the
+                    // finder model's standard rates (spent ~0 here).
                     if let Some(cap) = lane_usd_cap {
                         lane_budgets.max_tokens = if lane_budgets.max_tokens == 0 {
                             cap
@@ -558,17 +448,12 @@ pub async fn run_engine<C: ChatClient>(
         .collect();
     let lane_outcomes = futures_util::future::join_all(lane_futures).await;
 
-    // Reap rules 1\u20134, in lane-definition order (join_all over
-    // LANES-ordered futures; each outcome carries its lane \u2014
-    // never completion order, never positional pairing):
-    // Rule 1 \u2014 first Cancelled aborts after the full reap,
-    // nothing publishes; Rule 2 \u2014 other failures isolate:
-    // captures/drops merge over Ok lanes only, while failed
-    // lanes contribute their carried usage/tool calls at
-    // the single merge site below; Rule 3 \u2014 degraded-Ok is
-    // in the Ok set; Rule 4 \u2014 skips collect, never failures.
-    // Zero-Ok publish shapes are L4 S5's fall-through (below,
-    // once static is known), not the reap's.
+    // Reap in lane-definition order (each outcome carries its lane,
+    // never completion order): first Cancelled aborts after the
+    // full reap; other failures isolate, contributing carried
+    // usage/tool calls at the single merge site below. Skips
+    // collect, never failures; degraded-Ok stays in the Ok set.
+    // Zero-Ok publish shapes fall through below, not the reap's.
     let mut ok_outcomes: Vec<finder::FinderOutcome> = Vec::new();
     let mut failures: Vec<(&'static lanes::LaneDef, LaneFailure)> = Vec::new();
     let mut skips: Vec<(&'static lanes::LaneDef, lanes::LaneSkip)> = Vec::new();
@@ -578,14 +463,11 @@ pub async fn run_engine<C: ChatClient>(
     let mut lane_usage: Vec<capture::CaptureLaneUsage> = Vec::new();
     let mut lane_skips: Vec<capture::CaptureLaneSkip> = Vec::new();
     let mut lane_loop_stats: Vec<capture::CaptureLaneLoopStats> = Vec::new();
-    // CAD-94 coverage inputs, collected at the same reap site
-    // as the capture strata: union of tap-read paths over Ok
-    // lanes plus each launched lane's dominant stop label.
+    // Coverage inputs at the same reap site: union of tap-read
+    // paths over Ok lanes plus each launched lane's stop label.
     let mut examined_paths: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut lane_stops: Vec<(String, &'static str)> = Vec::new();
-    // L2-S5: the priority set (same cap the coverage report
-    // judges against below) for per-lane examined-priority
-    // counts on the capture rows.
+    // Priority set (same cap coverage judges against) for examined counts.
     let priority_paths: std::collections::HashSet<&str> = prep
         .changed_files
         .iter()
@@ -637,8 +519,7 @@ pub async fn run_engine<C: ChatClient>(
     if saw_cancelled {
         return Err(CaduceusError::Cancelled);
     }
-    // Wire records from the single mapping fn; the O-6
-    // aggregate renders its `<class>` from these records.
+    // Wire records from the single mapping fn.
     let failure_refs: Vec<(&str, &CaduceusError)> = failures
         .iter()
         .map(|(lane, f)| (lane.id, &f.error))
@@ -653,30 +534,14 @@ pub async fn run_engine<C: ChatClient>(
     let finder_model = ok_outcomes.first().map(|o| o.model_used.clone());
 
     let static_report = static_analysis::run_static(prep);
-    // L4 S5 (CAD-118, G2 decided 2026-12-18): the WA-3
-    // zero-Ok publish precondition is retired. Zero Ok
-    // lanes no longer refuse publication when static is
-    // empty; the run falls through to the merge below and
-    // publishes an honest partial — the degraded aggregate
-    // names every lane's failure class / skip reason,
-    // salvaged captures (if any) ride GateOff, and with
-    // nothing salvaged the finding set is empty under the
-    // Incomplete prefix. Silence here read as a hung bot;
-    // the scheduler publish route now owns this shape (the
-    // old Err arm's partial-capture refusal is unreachable
-    // from the engine). Static-only publish (zero Ok +
-    // static findings) is the same fall-through, unchanged.
+    // Zero Ok lanes publish an honest partial (degraded aggregate
+    // names each failure/skip; salvage rides GateOff) instead of
+    // refusing. Static-only publish is the same fall-through.
 
-    // Merge Ok lanes in lane-definition order into the single
-    // outcome the downstream stages consume. Failed lanes
-    // contribute usage, tool calls, and their L4 S4 salvage
-    // payload (already-emitted captures/drops) - this merge
-    // is the single addition point for failed-carried totals:
-    // failed usage must never be added anywhere else. The
-    // merged usage vec is
-    // the lane-ordered concatenation of Ok-lane vectors
-    // followed by failed lanes' carried usage in lane
-    // order; there are no per-lane placeholder slots.
+    // Merge Ok lanes in lane-definition order. Failed lanes'
+    // usage/tool calls/salvage join here only — the single
+    // addition point for failed-carried totals (Ok usage vectors
+    // first, then failed lanes' in lane order; no placeholders).
     let model_used = finder_model.clone().unwrap_or_default();
     let mut merged = finder::FinderOutcome {
         captures: Vec::new(),
@@ -686,8 +551,7 @@ pub async fn run_engine<C: ChatClient>(
         tool_calls: 0,
         degraded: None,
         suspect_decode_failures: 0,
-        // Synthetic merge of per-lane outcomes; their stats
-        // ride the reap-collected rows, not this aggregate.
+        // Synthetic merge; per-lane stats ride the reap rows.
         loop_stats: None,
     };
     for ok in ok_outcomes {
@@ -699,11 +563,8 @@ pub async fn run_engine<C: ChatClient>(
             .suspect_decode_failures
             .saturating_add(ok.suspect_decode_failures);
     }
-    // L4 S4 (CAD-118): lanes whose failure carries salvage
-    // captures — their findings ride the merged outcome but
-    // classify GateOff below (the L1 gate-off stamp path),
-    // never verifier-confirmed: the producing lane is
-    // unavailable, so its claims stay provisional.
+    // Salvage-carrying failed lanes' findings classify GateOff
+    // below: the producing lane is unavailable, so claims stay provisional.
     let salvaged_lanes: std::collections::HashSet<&'static str> = failures
         .iter()
         .filter(|(_, failure)| !failure.captures.is_empty())
@@ -718,15 +579,9 @@ pub async fn run_engine<C: ChatClient>(
         merged.usage_responses.extend(failure.usage_responses);
         merged.tool_calls = merged.tool_calls.saturating_add(failure.tool_calls);
     }
-    // O-6 aggregate: lane-ordered failure/skip clauses with
-    // each failure's wire `<class>`, the deduped Ok-notes
-    // tail (identical per-lane notes collapse with counts), and
-    // the `findings from N of M lanes` trailer; composed
-    // before the single scrub downstream (scrub site
-    // unchanged). No failed/skipped lanes \u21d2 the legacy
-    // `"; "` join of Ok notes, byte-identical. The
-    // `Incomplete review:` prefix is `build_summary`'s \u2014
-    // the note carries none of its own.
+    // Degraded aggregate: lane-ordered failure/skip clauses, deduped
+    // Ok-notes tail, and the `findings from N of M lanes` trailer,
+    // composed before the single downstream scrub.
     let mut clauses: Vec<String> = Vec::new();
     for lane in lanes::LANES {
         if let Some(class) = class_by_lane.get(lane.id) {
@@ -763,14 +618,9 @@ pub async fn run_engine<C: ChatClient>(
     let deduped = dedupe::dedupe_findings(merged);
     let clusters = &deduped.clusters;
 
-    // Stage entry (DV-6), single site immediately after
-    // dedupe: entered iff the run deadline has not expired
-    // and the pooled finder-only countable spend has not
-    // reached the pooled pre-gate cap below (L3 quantity via
-    // the one `countable_tokens`). Past the cap the gate
-    // stays off — zero verifier sends, findings publish
-    // GateOff/provisional — and the L5 sum below includes
-    // the same finder spend against its pooled cap.
+    // Stage entry, single site after dedupe: entered iff the deadline
+    // has not expired and pooled finder spend is below the pooled
+    // pre-gate cap. Past it, findings publish GateOff/provisional.
     let finder_only_tokens: u64 = outcome
         .usage_responses
         .iter()
@@ -783,15 +633,9 @@ pub async fn run_engine<C: ChatClient>(
             )
         })
         .fold(0u64, u64::saturating_add);
-    // Pooled pre-gate cap (J1/CAD-118 shape): the finder-only
-    // sum is POOLED across lanes, so it is compared against
-    // the pooled cap `min(ceiling − V, wall × N)` — never a
-    // single lane's wall (#636: three clean lanes pooling
-    // 1.42M starved the verifier against the 1.3M B0 lane
-    // wall). V is the verifier minimum reserve; the review
-    // ceiling remains the hard outer bound at the verifier
-    // and synth caps. A zero ceiling defers to the pooled
-    // wall; both zero disables the gate-off (uncapped).
+    // Pooled cap `min(ceiling - V, wall x N)` against the pooled
+    // finder sum (never a single lane's wall); V is the verifier
+    // reserve. Zero ceiling defers to pooled wall; both zero uncapped.
     let pooled_finder_cap = match (review_token_ceiling_weighted, lane_wall_weighted) {
         (0, 0) => None,
         (0, wall) => Some(wall.saturating_mul(lanes::LANES.len() as u64)),
@@ -802,15 +646,12 @@ pub async fn run_engine<C: ChatClient>(
                 .min(wall.saturating_mul(lanes::LANES.len() as u64)),
         ),
     };
-    // `None` = uncapped (both bounds zero); `Some(0)` = the
-    // ceiling is already consumed by the verifier reserve, so
-    // any positive finder spend gates off. Zero finder spend
-    // (blind gateway) always enters — fail-open.
+    // `None` = uncapped; `Some(0)` = ceiling already consumed by the
+    // reserve. Zero finder spend always enters (fail-open).
     let token_ceiling_pre_gate =
         pooled_finder_cap.is_some_and(|cap| finder_only_tokens > 0 && finder_only_tokens >= cap);
-    // USD pre-gate (CAD-119): the same finder responses judged
-    // at standard rates against the USD ceiling; either
-    // ceiling keeps the gate off.
+    // USD pre-gate: same finder responses at standard rates against
+    // the USD ceiling; either ceiling keeps the gate off.
     let mut finder_usd = usd::UsdAccumulator::with_leg_weights(
         leg_weights.finder_read_milli,
         leg_weights.finder_write_milli,
@@ -834,10 +675,8 @@ pub async fn run_engine<C: ChatClient>(
             } else if !gate_entered
                 || salvaged_lanes.contains(cluster.representative.source_finder.as_str())
             {
-                // GateOff arm doubles as the L4 S4 salvage
-                // stamp: a representative the failed lane
-                // produced publishes provisional, exactly
-                // like a ceiling gate-off.
+                // GateOff arm doubles as the salvage stamp: a failed
+                // lane's representative publishes provisional here too.
                 PreGate::GateOff
             } else {
                 PreGate::Verifiable
@@ -845,18 +684,16 @@ pub async fn run_engine<C: ChatClient>(
         })
         .collect();
 
-    // The verifier runs only over Verifiable clusters; its
-    // rows map back by cluster index over that subset. A
-    // terminal error propagates before any assembly.
+    // Verifier runs only over verifiable clusters, mapped back by
+    // cluster index. A terminal error propagates before assembly.
     let verifiable_reps: Vec<FindingV3> = clusters
         .iter()
         .zip(pres.iter())
         .filter(|(_, pre)| **pre == PreGate::Verifiable)
         .map(|(cluster, _)| cluster.representative.clone())
         .collect();
-    // H0-ECHO verifier stage wall: whole `verify_clusters`
-    // call (assembly incl. span reads, sends, decode, repair);
-    // taken only when the stage is entered.
+    // Verifier wall around the whole `verify_clusters` call, taken
+    // only when the stage is entered.
     let mut verifier_ms: Option<u64> = None;
     let verified_subset = if verifiable_reps.is_empty() {
         Vec::new()
@@ -873,15 +710,10 @@ pub async fn run_engine<C: ChatClient>(
                 secret: inputs.secret.clone(),
                 cancel: inputs.cancel.clone(),
                 deadline: inputs.budgets.deadline,
-                // L4 (J1(b)) + D6: verifier accumulation is
-                // checked against the run token ceiling with
-                // finder spend seeded as `stage_before`, so
-                // finder+verifier share one cap. The cap is the
-                // tighter of tier+finder (the verifier alone
-                // bounded by the tier wall, exactly as before
-                // this wiring) and the review ceiling; a zero
-                // wall on either side defers to the other, and
-                // both zero stays uncapped (the pre-D6 meaning).
+                // Verifier cap shares the run ceiling with finder spend
+                // seeded as `stage_before`; it is the tighter of tier+finder
+                // and the review ceiling (zero on a side defers to the other;
+                // both zero stays uncapped).
                 token_cap: match (lane_wall_weighted, review_token_ceiling_weighted) {
                     (0, 0) => 0,
                     (0, review) => review,
@@ -911,9 +743,8 @@ pub async fn run_engine<C: ChatClient>(
         }
     }
 
-    // Gate + apply per cluster; drops omit the row. Gate
-    // inputs join the finder capture by representative id
-    // (the same join capture assembly performs).
+    // Gate + apply per cluster; drops omit the row. Gate inputs join
+    // the finder capture by representative id.
     let mut decisions: Vec<GateDecision> = Vec::with_capacity(clusters.len());
     let mut findings: Vec<FindingV3> = Vec::new();
     for (cluster, (pre, verified)) in clusters.iter().zip(pres.iter().zip(verified_all.iter())) {
@@ -946,13 +777,8 @@ pub async fn run_engine<C: ChatClient>(
         {
             findings.push(applied);
         }
-        // Producer marking for the static path guard, after
-        // `apply_decision` so findings bytes never depend on
-        // it: only the capture-bound decision copy changes.
-        // `proposed` resolves through the representative's
-        // chain (joined capture stamp, then the finding's
-        // own proposal, then effective), mirroring the
-        // former capture-side heuristic verbatim.
+        // Producer marking after `apply_decision`, so findings bytes
+        // never depend on it: only the capture-bound copy changes.
         let proposed_severity = joined.map_or_else(
             || rep.proposed_severity.unwrap_or(rep.severity),
             |c| c.proposed_severity,
@@ -973,14 +799,11 @@ pub async fn run_engine<C: ChatClient>(
         "decision rows align with clusters"
     );
 
-    // Verdict derives from persisted rows only (after gate).
     let verdict = derive_verdict_v3(&findings);
 
-    // Synth stage (2.3 slices 3–5): the F5/F6 pre-launch
-    // short-circuits live here; the call and acceptance
-    // hygiene live in `synth.rs`. L5 quantity (J1(b)): the
-    // finder+verifier countable sum over the usage vecs
-    // accumulated so far, via the one `countable_tokens`.
+    // Synth stage: F5/F6 pre-launch short-circuits live here; call and
+    // acceptance hygiene live in `synth`. Pooled finder+verifier sum
+    // is the pre-synth launch quantity.
     let pre_synth_tokens: u64 = outcome
         .usage_responses
         .iter()
@@ -1007,10 +830,8 @@ pub async fn run_engine<C: ChatClient>(
                 })
                 .fold(0u64, u64::saturating_add),
         );
-    // Pooled pre-synth cap: finder (≤ wall × N) plus verifier
-    // (≤ wall) legitimately reach wall × (N+1) pooled; the
-    // review ceiling bounds the total when tighter. A zero
-    // wall defers to the ceiling; both zero never fires.
+    // Pooled pre-synth cap: finder plus verifier can reach
+    // wall x (N+1); the review ceiling bounds the total when tighter.
     let pooled_total_cap = match (lane_wall_weighted, review_token_ceiling_weighted) {
         (0, 0) => 0,
         (0, ceiling) => ceiling,
@@ -1021,9 +842,8 @@ pub async fn run_engine<C: ChatClient>(
     };
     let token_ceiling_fired =
         pooled_total_cap > 0 && pre_synth_tokens >= pooled_total_cap && pre_synth_tokens > 0;
-    // USD pre-synth launch check (CAD-119): finder + verifier
-    // judged spend (each stage at its own model's standard
-    // rates) against the pooled USD ceiling.
+    // USD pre-synth check: finder + verifier judged spend at each
+    // stage model's standard rates against the pooled USD ceiling.
     let mut verifier_usd = usd::UsdAccumulator::with_leg_weights(
         leg_weights.verifier_read_milli,
         leg_weights.verifier_write_milli,
@@ -1039,8 +859,7 @@ pub async fn run_engine<C: ChatClient>(
         .budgets
         .deadline
         .is_some_and(|d| std::time::Instant::now() >= d);
-    // H0-ECHO synth stage wall: around the `run_synth` call
-    // only (both `no_call` short-circuits leave it `None`).
+    // Synth wall around `run_synth` only; short-circuits leave it `None`.
     let mut synth_ms: Option<u64> = None;
     let synth_stage = if findings.is_empty() {
         synth::SynthStageResult::no_call(synth::SynthOutcome::FallbackF5)
@@ -1060,9 +879,8 @@ pub async fn run_engine<C: ChatClient>(
         {
             Ok(result) => result,
             Err(CaduceusError::Cancelled) => return Err(CaduceusError::Cancelled),
-            // Unreachable by `run_synth`'s contract (only
-            // Cancelled propagates); degrade to the template
-            // rather than aborting a gated run.
+            // Unreachable by `run_synth`'s contract; degrade to the
+            // template rather than aborting a gated run.
             Err(_) => synth::SynthStageResult::no_call(synth::SynthOutcome::FallbackF1),
         };
         synth_ms = Some(u64::try_from(synth_start.elapsed().as_millis()).unwrap_or(u64::MAX));
@@ -1070,28 +888,21 @@ pub async fn run_engine<C: ChatClient>(
     };
     let ceiling_line = ceiling_fired.then(|| {
         if usd_ceiling_fired && !token_ceiling_fired {
-            // USD is the sole binder: name it (and the judged
-            // basis) instead of the token figures.
+            // USD is the sole binder: name it and its basis.
             return "USD ceiling reached at standard rates.".to_string();
         }
         "Token ceiling reached.".to_string()
     });
 
-    // Usage stage-join: finder responses plus every verifier
-    // response in cluster order, plus the synth response in
-    // `all_stages` only (T12; `finder_only` sums never see it).
+    // Usage join: finder + verifier responses in cluster order, plus
+    // synth response in `all_stages` only.
     let mut all_responses = outcome.usage_responses.clone();
     for verified in &verified_all {
         all_responses.extend(verified.usage.iter().cloned());
     }
-    // Keyed on outcome, not attempts alone (L2): an F1 launch
-    // errored in transport — no response exists to count
-    // (WA-1's unit is a response). Blind completed responses
-    // (usage None, attempts 1, outcome != F1) still count.
-    // The Err-shaped refusal shares F1's no-response shape
-    // (usage/model both None) and is excluded the same way;
-    // a completed refusal response carries the response's
-    // usage/model and still counts.
+    // Keyed on outcome: an F1 launch errored in transport (no response
+    // to count), and the Err-shaped refusal shares that shape. Blind
+    // completed responses still count.
     let synth_no_response = synth_stage.outcome == synth::SynthOutcome::FallbackF1
         || (synth_stage.outcome == synth::SynthOutcome::FallbackRefused
             && synth_stage.usage.is_none()
@@ -1101,20 +912,16 @@ pub async fn run_engine<C: ChatClient>(
     }
     let (usage, counts) = synth::aggregate_usage_and_counts(&all_responses);
 
-    // Verifier-model stamp: last completed response wins.
     let verifier_model = verified_all
         .iter()
         .rev()
         .find_map(|v| v.model_reported.clone());
 
-    // Degraded join (R-G5): the finder note wins; else the
-    // gate-stage note when the stage did not fully run. Both
-    // flow through the same scrub composition; an
-    // all-scrubbed-away note degrades to `None`, never `""`.
+    // Degraded join: finder note wins, else the gate-stage note; an
+    // all-scrubbed note degrades to `None`, never `""`.
     let gate_stage_note = if !gate_entered {
-        // Cause-split (B1): the note is persisted provenance
-        // (meta/capture/sticky) — an L3 ceiling gate-off must
-        // never read as a deadline expiry that did not happen.
+        // Cause-split: an L3 ceiling gate-off must never read as a
+        // deadline expiry that did not happen.
         Some(if token_ceiling_pre_gate {
             "verifier gate incomplete: token_ceiling_pre_gate"
         } else if usd_ceiling_pre_gate {
@@ -1130,10 +937,8 @@ pub async fn run_engine<C: ChatClient>(
     } else {
         None
     };
-    // USD missing-coverage accounting (CAD-119 rung 5): blind
-    // responses judge $0 but must never silently defeat a set
-    // ceiling — counted across stages and surfaced below.
-    // Operator-declared $0 rates judge Computed and never count.
+    // Blind responses judge $0 but must never silently defeat a set
+    // ceiling: counted across stages and surfaced below.
     let mut synth_usd = usd::UsdAccumulator::with_leg_weights(
         leg_weights.finder_read_milli,
         leg_weights.finder_write_milli,
@@ -1173,14 +978,11 @@ pub async fn run_engine<C: ChatClient>(
     };
     let capture_degraded = degraded_reason.is_some();
     // The summary carries the same scrubbed note as the wire
-    // `degraded_reason` (M1): the blob summary is a persisted
-    // field under the D7-27 composition, never the raw note.
+    // `degraded_reason`, never the raw note.
     let summary_degraded = degraded_reason.clone();
 
-    // Billed-equivalent reporting figure (telemetry only):
-    // each stage's responses converted at its own model's
-    // catalogue ratios. Nothing here feeds a wall, pool, or
-    // ceiling — the figure surfaces in the spend footer only.
+    // Billed-equivalent reporting figure (telemetry only; feeds no
+    // wall, pool, or ceiling): per-stage catalogue-ratio conversions.
     let mut billed_equiv_tokens: Option<u64> = None;
     let mut billed_equiv_incomplete_n: u32 = 0;
     let mut fold_billed =
@@ -1203,10 +1005,8 @@ pub async fn run_engine<C: ChatClient>(
     if synth_stage.attempts > 0 && !synth_no_response {
         fold_billed(std::slice::from_ref(&synth_stage.usage), finder_rates);
     }
-    // Slice B presentation figures (§1g): exact face counted
-    // total, summed cache-read legs, and the leg-weighted
-    // total actually charged — folded over the same stage
-    // responses. Counted stays exact regardless of stage.
+    // Presentation figures folded over the same stage responses:
+    // exact face total, cache-read legs, leg-weighted total charged.
     let mut counted_face_tokens: u64 = 0;
     let mut weighted_charged_tokens: u64 = 0;
     let mut cached_read_tokens: u64 = 0;
@@ -1255,9 +1055,8 @@ pub async fn run_engine<C: ChatClient>(
     } else {
         None
     };
-    // Per-stage token/USD legs for the spend footer (#682):
-    // the same response lists the pooled aggregates fold,
-    // aggregated per stage by `synth::stage_legs`.
+    // Per-stage token/USD legs for the footer, aggregated per stage
+    // by `synth::stage_legs` over the same response lists.
     let verifier_responses: Vec<Option<TokenUsage>> = verified_all
         .iter()
         .flat_map(|v| v.usage.iter().cloned())
@@ -1285,8 +1084,7 @@ pub async fn run_engine<C: ChatClient>(
         degraded_reason,
         outcome.tool_calls,
         inputs.started_at,
-        // Callers pass `None` to have the run stamped at
-        // completion here — never sampled before the run (M6).
+        // Stamped at completion here when the caller passes `None`.
         inputs.finished_at.or_else(|| Some(chrono::Utc::now())),
         lane_failure_records,
         usd_ceiling_micro.unwrap_or(0),
@@ -1315,8 +1113,7 @@ pub async fn run_engine<C: ChatClient>(
         stage_legs,
     );
 
-    // Drop histogram: finder drops merged with gate drops
-    // (slice-0 reason strings, single source), kept sorted.
+    // Drop histogram: finder drops merged with gate drops, sorted.
     let mut drop_histogram = outcome.drop_histogram();
     for decision in &decisions {
         if decision.action == GateAction::Drop {
@@ -1329,13 +1126,9 @@ pub async fn run_engine<C: ChatClient>(
     }
     drop_histogram.sort_by(|a, b| a.0.cmp(&b.0));
 
-    // Summary assembly (2.3 slice 4): accepted synth text
-    // ships with the daemon footer plus the full template
-    // provenance (B2); every fallback publishes the template
-    // byte-identically (plus the ceiling provenance line when
-    // a launch check fired). Coverage (CAD-94) is assembled
-    // here, where the ceiling launch-point facts live, so its
-    // partial reason agrees with the #619 ceiling labelling.
+    // Summary assembly: accepted synth ships with the daemon footer
+    // and provenance; every fallback publishes the template
+    // byte-identically (plus the ceiling line when a check fired).
     let coverage = synth::CoverageReport::new(
         prep,
         &examined_paths,
@@ -1373,9 +1166,8 @@ pub async fn run_engine<C: ChatClient>(
                     } else {
                         format!("{template}\n{line}")
                     };
-                    // Re-truncate after appending (L3): the
-                    // template alone can sit at the 64 KiB cap,
-                    // and an over-cap summary fails v3 validation.
+                    // Re-truncate after appending: the template alone can sit
+                    // at the cap, and an over-cap summary fails validation.
                     synth::truncate_bytes(&appended, crate::review::MAX_REVIEW_SUMMARY_BYTES)
                 }
                 _ => template,
@@ -1393,12 +1185,9 @@ pub async fn run_engine<C: ChatClient>(
         meta,
     };
 
-    // T5c remainder (#737): the synth usage list mirrors the
-    // retained completed-call row (a `None` placeholder when
-    // no launched send produced a usable usage row — all
-    // failed before a response, or the response carried no
-    // usage); empty when synth never launched. The meta
-    // pooling above is unchanged.
+    // Synth usage list mirrors the retained completed-call row
+    // (`None` placeholder when no launched send produced usable
+    // usage); empty when synth never launched.
     let synth_usage_responses = if synth_stage.attempts == 0 {
         Vec::new()
     } else {
@@ -1440,10 +1229,8 @@ pub async fn run_engine<C: ChatClient>(
         leg_weight_stage: r#loop::LEG_WEIGHT_STAGE.stamp().to_string(),
         leg_weight_stamp: capture::leg_weight_stamp(finder_rates, verifier_rates),
         synth_usage_responses,
-        // T5 echoes (#737): resolved preset + prep target trio,
-        // recorded verbatim (visibility only). The T5b diff-size
-        // echoes ride the v12 prep facts above (same prep values
-        // under their shorter names — deduped on rebase to v13).
+        // Resolved preset + prep target trio, recorded verbatim
+        // (visibility only).
         budget_preset: crate::infra::config::review_budget_preset(inputs.voice_cfg)
             .as_str()
             .to_string(),
