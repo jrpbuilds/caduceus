@@ -1,0 +1,81 @@
+# Caduceus lab image (`caduceus-lab`) — amd64-only PHP
+# test-execution image (Track L, slice L1 #927; spec Phase 5,
+# R38/R40).
+#
+# Contents: PHP 8.4 CLI + a minimal extension set (mbstring,
+# xml, curl, zip), Composer, `git`, and CA roots — everything
+# a PHP golden-client test run needs from public registries,
+# and nothing else. No baked config, no credentials, no
+# private-dependency support (R40): dependency fetches happen
+# at lab setup time over the network, never from material
+# baked into this image.
+#
+# This image is for lab test execution only. It is distinct
+# from the production review worker image (`../worker-image`,
+# the review engine — any change there means the `caduceus`
+# binary, not this image) and from the busybox contract
+# fixture image.
+#
+# Published name: `ghcr.io/jrpbuilds/caduceus-lab`, ruled by
+# Jake 2026-12-21 (Q-P5-07/J5) — generic "lab" rather than a
+# PHP-specific name, as it may serve generic/test use later.
+# Publication is tag-gated in `release-worker-image.yml`
+# (job `publish-lab`) on the pending `v3.0.0` tag (to be cut
+# after the #857/L1 workflow merges) and has not happened;
+# do not publish this image by hand. See README.md.
+#
+# Base: debian trixie-slim pinned by its linux/amd64 manifest
+# digest (verified 2026-12-21 via `docker buildx imagetools
+# inspect docker.io/library/debian:trixie-slim`; the amd64
+# manifest digest matches the production worker image pin,
+# deliberately — same base, same verification).
+FROM docker.io/library/debian:trixie-slim@sha256:110eb7328fd5fe79e6ffe98b9049db1d444f645f6978f5b3575aefdf998d4dea
+
+# git: setup phases fetch/check out public sources.
+# ca-certificates: HTTPS roots for those fetches.
+# php8.4-*: the supported PHP series shipped by trixie
+# (8.4.x), named explicitly so the version never floats
+# silently — CI asserts `php -v` reports 8.4. Extensions:
+# mbstring (Composer + framework string handling), xml
+# (dom/SimpleXML — Composer platform + PHPUnit config),
+# curl (Composer's preferred HTTPS transport), zip
+# (Composer dist extraction via ZipArchive). The golden
+# client (E4) is not yet named; if it needs more (intl,
+# bcmath, gd, opcache, ...), extend this list in L5 rather
+# than silently widening it here.
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends git ca-certificates \
+       php8.4-cli php8.4-mbstring php8.4-xml php8.4-curl php8.4-zip \
+    && rm -rf /var/lib/apt/lists/*
+
+# Composer 2.11.4, copied from the official Composer image
+# pinned by its linux/amd64 manifest digest (verified
+# 2026-12-21 via `docker buildx imagetools inspect
+# docker.io/library/composer:2.11.4`, whose version
+# annotation reads 2.11.4). Multi-stage copy over a
+# curl|php installer or the stale Debian apt package:
+# the version is pinned here and asserted in CI.
+COPY --from=docker.io/library/composer:2.11.4@sha256:87eb088fe4f5fdd68c9774105352631ec6f822400ef2569dbc47fd8c52441416 /usr/bin/composer /usr/local/bin/composer
+
+# Non-root runtime user (F4 parity with the worker image:
+# uid/gid 10001, name `caduceus`). HOME/TMPDIR point at the
+# bounded tmpfs the renderer mounts (the rootfs is
+# read-only under the executor).
+RUN chmod 0755 /usr/local/bin/composer \
+    && groupadd --gid 10001 caduceus \
+    && useradd --uid 10001 --gid caduceus --no-create-home \
+       --home-dir /nonexistent caduceus
+
+LABEL org.opencontainers.image.title="caduceus-lab" \
+      org.opencontainers.image.description="Caduceus lab PHP test-execution image: PHP 8.4 + Composer + git on debian-slim (amd64)" \
+      org.opencontainers.image.source="https://github.com/jrpbuilds/caduceus"
+
+USER caduceus
+WORKDIR /tmp
+ENV HOME=/tmp TMPDIR=/tmp
+
+# No ENTRYPOINT (F4): lab dispatch (L3) passes arbitrary
+# profile argv, so the image must not hard-code a command.
+# The default CMD is a smoke-friendly no-argument behaviour;
+# nothing depends on it.
+CMD ["php", "--version"]
