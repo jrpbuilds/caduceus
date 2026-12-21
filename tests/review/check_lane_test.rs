@@ -1567,6 +1567,66 @@ async fn w_a16_static_auth_resolves_disabled_and_stays_sticky_only() {
 }
 
 #[tokio::test]
+async fn w_a21_fork_poll_transient_failure_defers_without_superseding() {
+    let gh = MockGitHub::start().await;
+    gh.mount_status(
+        "GET",
+        &format!("/repos/{OWNER}/{REPO}/pulls/{PR}"),
+        500,
+        serde_json::json!({ "message": "boom" }),
+    )
+    .await;
+    let (client, cfg) = mock_client(&gh);
+    let blob = blob_v3(Some(review_v3(vec![])), meta());
+    let (store, _dir) = published_seed("a21", &intent_fields(CheckState::Queued, None), &blob, SHA);
+    let ctx = LaneContext::enabled_for_tests();
+    run_due_check_lane_pass(&client, &cfg, &store, now(), &ctx).await;
+    assert!(
+        requests_to(&gh, "check-runs").is_empty(),
+        "transient fork-poll failure creates nothing upstream"
+    );
+    let fields = check_fields_of(&load_state(&store));
+    assert_eq!(
+        fields.check_state,
+        CheckState::Queued,
+        "row defers (stays Queued), never terminally superseded on a transient fault"
+    );
+    assert_eq!(
+        fields.check_last_error_class,
+        Some(caduceus::review::CheckLaneErrorClass::Retryable)
+    );
+    assert!(
+        fields.check_next_attempt_at.is_some(),
+        "retry debt persisted so the next pass spaces out"
+    );
+}
+
+#[tokio::test]
+async fn w_a22_gate_off_zombie_issues_no_http() {
+    let gh = MockGitHub::start().await;
+    mount_get_run(&gh, 7, 200, check_run_json(7, SHA, "in_progress", None)).await;
+    mount_patch_run(
+        &gh,
+        7,
+        200,
+        check_run_json(7, SHA, "completed", Some("neutral")),
+    )
+    .await;
+    let (client, cfg) = mock_client(&gh);
+    let blob = blob_v3(Some(review_v3(vec![])), meta());
+    let mut fields = intent_fields(CheckState::Abandoned, Some(7));
+    fields.check_last_error_class = Some(caduceus::review::CheckLaneErrorClass::Validation);
+    fields.check_last_error = Some("rejected complete".to_string());
+    let (store, _dir) = published_seed("a22", &fields, &blob, SHA);
+    let ctx = LaneContext::disabled_for_tests();
+    run_due_check_lane_pass(&client, &cfg, &store, now(), &ctx).await;
+    assert!(
+        gh.received_requests().is_empty(),
+        "checks_enabled=false stays sticky-only: zombie recovery sends no HTTP"
+    );
+}
+
+#[tokio::test]
 async fn w_a18_rejected_complete_supersedes_zombie_in_same_pass() {
     let gh = MockGitHub::start().await;
     mount_pulls_open(&gh).await;
@@ -1922,6 +1982,43 @@ async fn w_d44_scan_recovers_validation_abandoned_zombie() {
     assert_eq!(
         check_fields_of(&load_state(&store)).check_state,
         CheckState::Abandoned
+    );
+}
+
+#[tokio::test]
+async fn w_d45_scan_zombie_converges_and_leaves_due_set() {
+    let gh = MockGitHub::start().await;
+    mount_pulls_open(&gh).await;
+    mount_get_run(&gh, 7, 200, check_run_json(7, SHA, "in_progress", None)).await;
+    mount_patch_run(
+        &gh,
+        7,
+        200,
+        check_run_json(7, SHA, "completed", Some("neutral")),
+    )
+    .await;
+    let (client, cfg) = mock_client(&gh);
+    let blob = blob_v3(Some(review_v3(vec![])), meta());
+    let mut fields = intent_fields(CheckState::Abandoned, Some(7));
+    fields.check_last_error_class = Some(caduceus::review::CheckLaneErrorClass::Validation);
+    fields.check_last_error = Some("rejected complete".to_string());
+    let (store, _dir) = published_seed("d45", &fields, &blob, SHA);
+    let ctx = LaneContext::enabled_for_tests();
+    run_due_check_lane_pass(&client, &cfg, &store, now(), &ctx).await;
+    assert_eq!(patch_bodies(&gh, 7).len(), 1, "zombie supersede-competed");
+    let converged = check_fields_of(&load_state(&store));
+    assert_eq!(converged.check_state, CheckState::Abandoned);
+    assert_eq!(converged.check_run_id, None, "recovery binding cleared");
+    assert_eq!(
+        converged.check_last_error_class, None,
+        "error class cleared: row leaves the zombie due arm"
+    );
+    let before = gh.received_requests().len();
+    run_due_check_lane_pass(&client, &cfg, &store, now() + Duration::seconds(600), &ctx).await;
+    assert_eq!(
+        gh.received_requests().len(),
+        before,
+        "converged zombie is never re-polled"
     );
 }
 

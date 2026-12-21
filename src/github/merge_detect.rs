@@ -105,25 +105,32 @@ pub async fn poll_pr_merge_status_with_accept(
     }
 }
 
-/// Fork posture of a PR head, for the check-lane gate. Fail-closed:
-/// only a proven same-repo head permits check creation on the base
-/// repo (fork-head SHA create stays gated on the P3 readout);
-/// sticky publication is unaffected either way.
+/// Fork posture of a PR head, for the check-lane gate. Fail-closed
+/// for creation: only a proven same-repo head permits check
+/// creation on the base repo (fork-head SHA create stays gated on
+/// the P3 readout); sticky publication is unaffected either way.
+/// A failed poll reads [`Unknown`](Self::Unknown), never `Fork`:
+/// the caller defers with retry debt instead of settling the row.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PrHeadForkStatus {
     /// `head.repo.full_name` equals `base.repo.full_name`
     /// (case-insensitive).
     SameRepo,
-    /// Head and base repos differ, or the poll failed in any way.
+    /// Head and base repos proven to differ.
     Fork,
     /// `head.repo` null/absent (deleted fork): no create identity.
     HeadRepoMissing,
+    /// The poll itself failed (transport, non-200/304, parse):
+    /// posture unproven — defer, do not settle.
+    Unknown,
 }
 
 /// Poll `GET /repos/{owner}/{repo}/pulls/{n}` for the head/base
-/// repo identity. Total by design: every transport or parse
-/// failure reads as [`PrHeadForkStatus::Fork`] — fail-closed for
-/// the check lane only, never for sticky publication.
+/// repo identity. Total by design: every transport, status, or
+/// parse failure reads as [`PrHeadForkStatus::Unknown`] so a
+/// transient fault defers the lane row instead of settling it as
+/// a proven fork. Fail-closed for creation either way (only
+/// `SameRepo` permits a POST), never for sticky publication.
 pub async fn poll_pr_head_fork_status(
     client: &Client,
     owner: &str,
@@ -133,15 +140,15 @@ pub async fn poll_pr_head_fork_status(
     let path = format!("/repos/{owner}/{repo}/pulls/{pr_number}");
     let resp = match client.get(&path, MERGE_DETECT_ACCEPT).await {
         Ok(resp) => resp,
-        Err(_) => return PrHeadForkStatus::Fork,
+        Err(_) => return PrHeadForkStatus::Unknown,
     };
     // 304 replays the ETag-cached body (see the merge poll above).
     if !matches!(resp.status, 200 | 304) {
-        return PrHeadForkStatus::Fork;
+        return PrHeadForkStatus::Unknown;
     }
     let body: serde_json::Value = match serde_json::from_slice(&resp.body) {
         Ok(body) => body,
-        Err(_) => return PrHeadForkStatus::Fork,
+        Err(_) => return PrHeadForkStatus::Unknown,
     };
     let head_repo = body.get("head").and_then(|h| h.get("repo"));
     let head_full = match head_repo {
@@ -158,6 +165,7 @@ pub async fn poll_pr_head_fork_status(
         .and_then(|f| f.as_str());
     match base_full {
         Some(base) if base.eq_ignore_ascii_case(head_full) => PrHeadForkStatus::SameRepo,
-        _ => PrHeadForkStatus::Fork,
+        Some(_) => PrHeadForkStatus::Fork,
+        None => PrHeadForkStatus::Unknown,
     }
 }

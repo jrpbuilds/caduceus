@@ -979,6 +979,15 @@ impl ReviewStore {
                             && state.check_last_error_class
                                 == Some(crate::review::CheckLaneErrorClass::Validation) =>
                     {
+                        // Retry debt (zombie deferral) gates like
+                        // the Queued/Running arm above.
+                        if state
+                            .check_next_attempt_at
+                            .map(|t| t > now)
+                            .unwrap_or(false)
+                        {
+                            continue;
+                        }
                         due.push(crate::review::finalize::DueCheckPublication {
                             repository: state.repository.clone(),
                             pull_request: state.pull_request,

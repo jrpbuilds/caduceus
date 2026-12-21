@@ -284,8 +284,14 @@ impl LaneSeed {
 fn finding_location(path: &Option<String>, line: Option<u32>, line_end: Option<u32>) -> String {
     match path {
         Some(path) => {
+            // Model-cited paths are untrusted: neutralise like the
+            // title/body, then strip code-span breakers (backtick,
+            // CR/LF) so the path cannot escape its inline span.
             let redacted =
                 crate::review::engine::static_analysis::redact_all_credential_patterns(path);
+            let redacted = neutralised(&redacted)
+                .replace('`', "'")
+                .replace(['\n', '\r'], " ");
             match (line, line_end) {
                 (Some(start), Some(end)) if end != start => format!("`{redacted}:{start}-{end}`"),
                 (Some(start), _) => format!("`{redacted}:{start}`"),
@@ -456,10 +462,7 @@ fn save_lane_fields(
     next.apply_to(&mut row);
     match store.save_review_state(&row) {
         Ok(()) => Ok(()),
-        Err(err @ CaduceusError::StateCorrupt { .. }) => {
-            let _ = err;
-            Err(LanePersistError::Stale)
-        }
+        Err(CaduceusError::StateCorrupt { .. }) => Err(LanePersistError::Stale),
         Err(err) => Err(LanePersistError::Store(err)),
     }
 }
@@ -789,9 +792,32 @@ async fn lane_pass_inner(
         return;
     }
 
-    // Fork gate (per row): fail-closed for the lane only.
+    // Fork gate (per row): fail-closed for the lane only. An
+    // unproven posture (transient poll failure) defers with retry
+    // debt — only a proven fork settles the row locally.
     match poll_pr_head_fork_status(client, owner, repo_name, pr).await {
         PrHeadForkStatus::SameRepo => {}
+        PrHeadForkStatus::Unknown => {
+            warn!(
+                target: "caduceus",
+                repo = repository.full_name(),
+                pr = pr,
+                "check lane deferred: fork posture poll failed (transient); retry scheduled"
+            );
+            persist_lane_failure(
+                store,
+                repository,
+                pr,
+                &fields,
+                CheckLaneErrorClass::Retryable,
+                None,
+                "fork posture poll failed",
+                generation,
+                now,
+                ctx,
+            );
+            return;
+        }
         fork => {
             info!(
                 target: "caduceus",
@@ -2167,7 +2193,12 @@ pub async fn run_due_check_lane_pass(
     for entry in &due {
         attempted += 1;
         if entry.zombie_recovery {
-            recover_zombie(client, cfg, entry, ctx).await;
+            // Lane gate off (flag/static/broken): no zombie HTTP
+            // either — `checks_enabled: false` stays sticky-only;
+            // the startup sweep owns flag-off supersession.
+            if ctx.gates_enabled() {
+                recover_zombie(client, cfg, store, entry, ctx, now).await;
+            }
             continue;
         }
         let (seed, external) = match build_seed_from_history(
@@ -2210,22 +2241,69 @@ pub async fn run_due_check_lane_pass(
     attempted
 }
 
+/// Persist a zombie-recovery fields edit with the generation
+/// guard (mirrors [`sweep_save`]). Returns true on save.
+fn zombie_persist(
+    store: &ReviewStore,
+    entry: &DueCheckPublication,
+    edit: impl FnOnce(&mut CheckFields),
+) -> bool {
+    let loaded = match store.review_state(&entry.repository, entry.pull_request) {
+        Ok(Some(row)) => row,
+        _ => return false,
+    };
+    if loaded.review_generation != entry.generation {
+        return false;
+    }
+    let mut fields = CheckFields::from_review_state(&loaded);
+    edit(&mut fields);
+    persist_or_abort(
+        store,
+        &entry.repository,
+        entry.pull_request,
+        entry.generation,
+        &fields,
+        "zombie persist",
+    )
+}
+
 /// Zombie recovery for Validation-abandoned rows (rejected
 /// completes whose supersede fallback also failed): GET the run;
 /// still live upstream → one supersede-complete attempt. The
-/// local row stays Abandoned (diagnostics preserved); a later
-/// pass re-checks cheaply. Never consumes FSM budget.
+/// local row stays Abandoned (diagnostics preserved), but a
+/// converged row (upstream completed/gone, or supersede landed)
+/// clears its error class + run id so the due scan stops
+/// selecting it; failures persist retry debt instead of
+/// re-polling every tick. Never consumes FSM budget.
+#[allow(clippy::too_many_arguments)]
 async fn recover_zombie(
     client: &Client,
     cfg: &Config,
+    store: &ReviewStore,
     entry: &DueCheckPublication,
     ctx: &LaneContext,
+    now: DateTime<Utc>,
 ) {
     let Some(run_id) = entry.check_run_id else {
         return;
     };
     let owner = entry.repository.owner.as_str();
     let repo_name = entry.repository.repo.as_str();
+    // Convergence: upstream run is finished (or gone) — clear the
+    // recovery binding locally so the row leaves the due set.
+    let converge = |store: &ReviewStore| {
+        zombie_persist(store, entry, |f| {
+            f.check_last_error_class = None;
+            f.check_run_id = None;
+            f.check_next_attempt_at = None;
+        });
+    };
+    // Deferral: retry debt spaces re-polls (due arm honors it).
+    let defer = |store: &ReviewStore| {
+        zombie_persist(store, entry, |f| {
+            f.check_next_attempt_at = Some(now + chrono::Duration::seconds(300));
+        });
+    };
     match get_check_run(client, owner, repo_name, run_id).await {
         Ok(Some(detail)) if detail.status.as_deref() != Some("completed") => {
             let conclusion = ConclusionMap::default().superseded_running;
@@ -2240,6 +2318,7 @@ async fn recover_zombie(
                         run_id = run_id,
                         "scan supersede-completed an abandoned zombie run"
                     );
+                    converge(store);
                 }
                 Err(err) => {
                     if err.class() == CheckLaneErrorClass::Forbidden {
@@ -2251,12 +2330,13 @@ async fn recover_zombie(
                         repo = entry.repository.full_name(),
                         pr = entry.pull_request,
                         run_id = run_id,
-                        "zombie supersede attempt failed; next tick retries"
+                        "zombie supersede attempt failed; retry deferred"
                     );
+                    defer(store);
                 }
             }
         }
-        Ok(_) => {}
+        Ok(_) => converge(store),
         Err(err) => {
             warn!(
                 target: "caduceus",
@@ -2264,8 +2344,9 @@ async fn recover_zombie(
                 repo = entry.repository.full_name(),
                 pr = entry.pull_request,
                 run_id = run_id,
-                "zombie readback failed; next tick retries"
+                "zombie readback failed; retry deferred"
             );
+            defer(store);
         }
     }
 }

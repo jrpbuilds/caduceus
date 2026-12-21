@@ -264,14 +264,14 @@ async fn fork_status_null_head_repo_is_head_repo_missing() {
 }
 
 #[tokio::test]
-async fn fork_status_poll_error_fails_closed_to_fork() {
+async fn fork_status_poll_error_reads_unknown() {
     let gh = MockGitHub::start().await;
     gh.mount_status("GET", PR_PATH, 500, serde_json::json!({"message": "boom"}))
         .await;
     let client = mock_client(&gh);
     assert_eq!(
         poll_pr_head_fork_status(&client, OWNER, REPO, PR_NUMBER).await,
-        PrHeadForkStatus::Fork,
-        "any poll error reads Fork (lane-only fail-closed)"
+        PrHeadForkStatus::Unknown,
+        "transient poll failure defers (never reads as a proven fork)"
     );
 }
