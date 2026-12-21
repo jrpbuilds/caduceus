@@ -1077,6 +1077,7 @@ fn inputs824<'a>(cfg: &'a Config, budgets: LoopBudgets) -> EngineInputs<'a> {
         budgets,
         started_at: None,
         finished_at: None,
+        prep_timings: None,
     }
 }
 
@@ -1126,6 +1127,8 @@ fn json824_response(body: &str) -> ChatResponse {
         usage: None,
         model: "fake-model".to_string(),
         finish_reason: Some("stop".to_string()),
+        http_attempts: 0,
+        retry_sleep_ms: 0,
     }
 }
 
@@ -1173,6 +1176,8 @@ fn scripted824_footer_client() -> SynthUsageClient824 {
         usage: Some(full824_usage(90_000, 0, 0, 10_000, 0)),
         model: "fake-model".to_string(),
         finish_reason: Some("tool_calls".to_string()),
+        http_attempts: 0,
+        retry_sleep_ms: 0,
     };
     let mut final_resp = json824_response(FINDING824_JSON);
     final_resp.usage = Some(full824_usage(60_000, 1_000, 0, 0, 0));
