@@ -63,7 +63,10 @@
 //! was never persisted self-heals via marker adoption
 //! ([`crate::review::sticky_comment::find_sticky_comment_by_marker`]).
 //! A crash after publish but before the terminal save therefore never
-//! duplicates the comment.
+//! duplicates the comment. Each poll first reconciles such strands:
+//! `Publishing` becomes `FailedRetryable` due immediately with the
+//! interrupted terminal outcome, and a passed verdict unpublished
+//! past [`STALE_PENDING_THRESHOLD_SECS`] raises the stale signal.
 //!
 //! # Boundaries
 //!
@@ -80,7 +83,7 @@
 //!   generation N would permanently block generation N+1.
 
 use chrono::{DateTime, Utc};
-use tracing::info;
+use tracing::{info, warn};
 
 use crate::github::merge_detect::{poll_pr_merge_status, MergeStatus};
 use crate::github::Client;
@@ -106,6 +109,12 @@ pub const EVENT_PUBLISH_STARTED: &str = "review_publish_started";
 pub const EVENT_PUBLISHED: &str = "review_published";
 /// Finalizer event: publication failed with persisted backoff.
 pub const EVENT_PUBLISH_FAILED_RETRYABLE: &str = "review_publish_failed_retryable";
+/// Terminal outcome for an attempt interrupted before its outcome
+/// was persisted; emitted when the strand is reconciled.
+pub const EVENT_PUBLISH_INTERRUPTED: &str = "review_publish_interrupted";
+/// A passed verdict has stayed unpublished past the stale
+/// threshold; `pending_age_seconds` carries the durable age.
+pub const EVENT_PUBLISH_STALE_PENDING: &str = "review_publish_stale_pending";
 /// Event: a stale-generation publication was suppressed.
 pub const EVENT_SUPPRESSED_STALE_GENERATION: &str =
     "review_publication_suppressed_stale_generation";
@@ -135,6 +144,31 @@ fn emit_published(repo: &str, pr: u64, head_sha: &str) {
         pr = pr,
         head_sha = head_sha,
         "review published to the sticky PR comment"
+    );
+}
+
+fn emit_publish_interrupted(repo: &str, pr: u64, head_sha: &str, attempt_count: u32) {
+    warn!(
+        target: "caduceus",
+        event = EVENT_PUBLISH_INTERRUPTED,
+        repo = repo,
+        pr = pr,
+        head_sha = head_sha,
+        publication_attempt_count = attempt_count,
+        "publication attempt interrupted before its outcome; \
+         reconciled as failed-retryable"
+    );
+}
+
+fn emit_publish_stale_pending(repo: &str, pr: u64, head_sha: &str, pending_age_seconds: i64) {
+    warn!(
+        target: "caduceus",
+        event = EVENT_PUBLISH_STALE_PENDING,
+        repo = repo,
+        pr = pr,
+        head_sha = head_sha,
+        pending_age_seconds = pending_age_seconds,
+        "passed verdict still unpublished past the stale threshold"
     );
 }
 
@@ -198,6 +232,14 @@ pub const PUBLISH_ERROR_SUPPRESSED_STALE: &str = "suppressed_stale_generation";
 /// `last_publish_error` sentinel: the durable result carries no
 /// publishable review (non-success execution result).
 pub const PUBLISH_ERROR_NO_PUBLISHABLE_RESULT: &str = "no_publishable_result";
+/// `last_publish_error` sentinel: the owning process exited after
+/// the claim but before any terminal save.
+pub const PUBLISH_ERROR_INTERRUPTED: &str = "interrupted_by_restart";
+
+/// Pending-age threshold for the stale signal: above the 1h backoff
+/// cap, so a backing-off row warns at most once per poll past the
+/// longest legitimate wait instead of on every retry cycle.
+pub const STALE_PENDING_THRESHOLD_SECS: i64 = 3600;
 
 // ---------------------------------------------------------------------------
 // Due-scan types
@@ -216,6 +258,29 @@ pub struct DueFinalization {
     pub run_generation: u64,
     /// Head SHA of the completing run (the history-row lookup key).
     pub head_sha: String,
+}
+
+/// One unpublished `(repo, pr)` awaiting reconciliation: the state
+/// row plus the durable completion it must publish (head SHA and
+/// completion instant from the newest history row of the current
+/// generation).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PendingPublication {
+    /// Current state row (never `Published`).
+    pub state: ReviewState,
+    /// Head SHA of the durable result to publish.
+    pub head_sha: String,
+    /// When that result completed; pending age is measured from here.
+    pub completed_at: DateTime<Utc>,
+}
+
+/// What one reconciliation pass decided.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PublicationReconcileStats {
+    /// `Publishing` strands moved to `FailedRetryable`.
+    pub interrupted: u32,
+    /// Aged passed verdicts that raised the stale signal.
+    pub stale_pending_warned: u32,
 }
 
 /// What one [`finalize_review`] step decided.
@@ -301,6 +366,75 @@ pub fn claim_for_publication(store: &ReviewStore, state: &ReviewState) -> Caduce
         Err(CaduceusError::StateCorrupt { .. }) => Ok(false),
         Err(err) => Err(err),
     }
+}
+
+/// Reconcile strands left by an exited process before the due scan:
+///
+/// - A `Publishing` row is an attempt that started (claim persisted,
+///   attempt consumed) but never reached a terminal save — the
+///   process died mid-publish. It becomes `FailedRetryable` due
+///   immediately (`next_publish_at = now`; the attempt already
+///   consumed its count, so no new increment) and emits the
+///   interrupted terminal outcome. Re-publication stays idempotent
+///   via marker adoption, so a strand whose comment actually landed
+///   before the exit never duplicates.
+/// - A passed verdict still unpublished past
+///   [`STALE_PENDING_THRESHOLD_SECS`] since its durable completion
+///   raises the stale signal. Informational only: the row keeps its
+///   state and the due scan still owns the retry.
+///
+/// Runs at the head of every publication poll, when no attempt of
+/// this process can be in flight (claims happen inside the poll,
+/// sequentially), so every `Publishing` row seen here is by
+/// construction a strand. A generation-regression save loss means a
+/// newer admission now owns the row; the strand is left to it.
+pub fn reconcile_interrupted_publications(
+    store: &ReviewStore,
+    now: DateTime<Utc>,
+) -> CaduceusResult<PublicationReconcileStats> {
+    let mut stats = PublicationReconcileStats::default();
+    for pending in store.pending_publications()? {
+        let repo = pending.state.repository.full_name();
+        let pr = pending.state.pull_request;
+        let pending_age_seconds = (now - pending.completed_at).num_seconds();
+        if pending.state.last_verdict == Some(Verdict::Pass)
+            && pending_age_seconds > STALE_PENDING_THRESHOLD_SECS
+        {
+            emit_publish_stale_pending(&repo, pr, &pending.head_sha, pending_age_seconds);
+            stats.stale_pending_warned = stats.stale_pending_warned.saturating_add(1);
+        }
+        if pending.state.publication_state != PublicationState::Publishing {
+            continue;
+        }
+        let mut stranded = pending.state.clone();
+        stranded.publication_state = PublicationState::FailedRetryable;
+        stranded.next_publish_at = Some(now);
+        stranded.last_publish_error = Some(PUBLISH_ERROR_INTERRUPTED.to_string());
+        match store.save_review_state(&stranded) {
+            Ok(()) => {
+                emit_publish_interrupted(
+                    &repo,
+                    pr,
+                    &pending.head_sha,
+                    pending.state.publication_attempt_count,
+                );
+                stats.interrupted = stats.interrupted.saturating_add(1);
+            }
+            Err(err @ CaduceusError::StateCorrupt { .. }) => {
+                warn!(
+                    target: "caduceus",
+                    error = %err,
+                    repo = repo,
+                    pr = pr,
+                    head_sha = pending.head_sha,
+                    "interrupted-publication reconcile lost the generation race; \
+                     the newer admission owns the row"
+                );
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(stats)
 }
 
 // ---------------------------------------------------------------------------

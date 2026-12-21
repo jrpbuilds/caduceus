@@ -14,7 +14,7 @@
 use tracing::warn;
 
 use crate::infra::error::CaduceusResult;
-use crate::review::{finalize_review, FinalizeOutcome};
+use crate::review::{finalize_review, reconcile_interrupted_publications, FinalizeOutcome};
 use crate::state::review::ReviewStore;
 
 /// Tick-wide finalizer counters (logged at step end).
@@ -32,6 +32,10 @@ pub struct PublicationStats {
     pub skipped: u32,
     /// Retryable failures with persisted backoff.
     pub failed_retryable: u32,
+    /// Interrupted attempts reconciled at poll head.
+    pub reconciled_interrupted: u32,
+    /// Passed verdicts unpublished past the stale threshold.
+    pub stale_pending_warned: u32,
     /// Per-entry errors (store/parse failures) — logged + counted.
     pub errors: u32,
 }
@@ -60,9 +64,14 @@ pub(crate) async fn poll_publication_step(
     cfg: &crate::infra::config::Config,
     review_store: &ReviewStore,
 ) -> CaduceusResult<PublicationStats> {
-    let due = review_store.due_finalizations()?;
-    let mut stats = PublicationStats::default();
     let now = chrono::Utc::now();
+    let reconciled = reconcile_interrupted_publications(review_store, now)?;
+    let due = review_store.due_finalizations()?;
+    let mut stats = PublicationStats {
+        reconciled_interrupted: reconciled.interrupted,
+        stale_pending_warned: reconciled.stale_pending_warned,
+        ..PublicationStats::default()
+    };
     for entry in &due {
         match finalize_review(client, cfg, review_store, entry, now).await {
             Ok(outcome) => {
@@ -94,9 +103,14 @@ pub async fn poll_publication_step_for_tests(
     cfg: &crate::infra::config::Config,
     review_store: &ReviewStore,
 ) -> CaduceusResult<PublicationStats> {
-    let due = review_store.due_finalizations()?;
-    let mut stats = PublicationStats::default();
     let now = chrono::Utc::now();
+    let reconciled = reconcile_interrupted_publications(review_store, now)?;
+    let due = review_store.due_finalizations()?;
+    let mut stats = PublicationStats {
+        reconciled_interrupted: reconciled.interrupted,
+        stale_pending_warned: reconciled.stale_pending_warned,
+        ..PublicationStats::default()
+    };
     for entry in &due {
         stats.attempted += 1;
         match finalize_review(client, cfg, review_store, entry, now).await {

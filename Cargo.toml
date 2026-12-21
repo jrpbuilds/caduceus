@@ -611,6 +611,10 @@ name = "finalizer_test"
 path = "tests/review/finalizer_test.rs"
 
 [[test]]
+name = "publication_restart_test"
+path = "tests/review/publication_restart_test.rs"
+
+[[test]]
 name = "verifier_gate_test"
 path = "tests/review/verifier_gate_test.rs"
 
