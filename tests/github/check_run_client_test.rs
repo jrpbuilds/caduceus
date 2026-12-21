@@ -8,11 +8,14 @@
 //! Request bodies are asserted as parsed JSON, never raw strings
 //! (raw bytes are compared only where byte-identity is the pin).
 //!
-//! PV-marked pins are provisional against the unrun probes
-//! (design §10): each names the cell it flips with. PV-01 → C10,
-//! PV-04 → C05 (neutral row), PV-06 → C01/C03/C31,
-//! PV-07 → C12–C19/C36, PV-08 → C13/C16/C20, PV-09 → C35,
-//! PV-10 → C08. PV-02/PV-03/PV-05 settle no client pin.
+//! Spike readout 2026-12-21 settled PV-01–PV-08 and PV-10; the
+//! pins stand as written and PV tags record the settled cell.
+//! PV-01 → C10, PV-04 → C05 (neutral row), PV-06 → C01/C03/C31
+//! (create tightened to 201-only), PV-07 → C12–C19/C36,
+//! PV-08 → C13/C16/C20, PV-10 → C07/C08. PV-05 settled as an
+//! expectation flip only (rerequest does not regress completed
+//! runs; see `get_check_run`). PV-09 → C35 remains provisional
+//! (real fork probe unrun). PV-02/PV-03 settle no client pin.
 
 use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -270,8 +273,8 @@ fn key_set(value: &serde_json::Value) -> Vec<String> {
 // C01–C04 create
 // ---------------------------------------------------------------------------
 
-/// PV-06 (provisional): create answers 201 with `started_at`.
-/// Flips if the spike shows different codes/fields.
+/// PV-06 (settled): spike creates answered 201 (13/13) with
+/// `started_at` set at create; both are echoed here.
 #[tokio::test]
 async fn c01_create_happy_pv06() {
     let server = MockServer::start().await;
@@ -319,18 +322,22 @@ async fn c02_unsafe_sha_rejected_pre_http() {
     }
 }
 
-/// PV-06 (provisional): a 200 create is also accepted. Tighten to
-/// 201-only if the spike shows only 201.
+/// PV-06 (settled): all 13 spike creates answered 201, so
+/// create accepts 201 only; a 200 is malformed.
 #[tokio::test]
-async fn c03_create_200_accepted_pv06() {
+async fn c03_create_200_is_malformed_pv06_settled() {
     let server = MockServer::start().await;
     let state_dir = tempdir("check-run-client");
     let (client, _cfg) = client_for(&server, &state_dir);
     mount_create(&server, 200, run_row(4243, "in_progress", None, None)).await;
-    let detail = create_in_progress(&client, OWNER, REPO, SHA)
+    let err = create_in_progress(&client, OWNER, REPO, SHA)
         .await
-        .expect("200 create accepted");
-    assert_eq!(detail.id, Some(4243));
+        .expect_err("200 create is malformed; 201-only per PV-06");
+    assert!(
+        matches!(err, CheckClientError::MalformedResponse(_)),
+        "{err:?}"
+    );
+    assert_eq!(err.class(), CheckLaneErrorClass::Transport);
 }
 
 #[tokio::test]
@@ -370,9 +377,8 @@ async fn c04_create_status_table() {
 // C05–C10 complete / voice / validation
 // ---------------------------------------------------------------------------
 
-/// PV-04 (provisional): the `neutral` row assumes GitHub accepts
-/// `neutral` completions. A rejection flips J-1 values at the
-/// caller map; this pin's neutral expectation flips with it.
+/// PV-04 (settled): GitHub accepts `neutral` completions
+/// (200 `completed/neutral`), so all five wire values stand.
 #[tokio::test]
 async fn c05_complete_happy_all_conclusions_pv04() {
     let server = MockServer::start().await;
@@ -455,6 +461,11 @@ async fn c06_complete_with_text() {
     assert_eq!(bodies[0]["output"]["text"], "full details here");
 }
 
+/// PV-10 (settled): the client gates stay normative where the
+/// server is asymmetric — summary over 65,535B is a server 422,
+/// text over 65,535B is silently truncated server-side, and
+/// title has no server cap ≤1000 chars. Each subcase still
+/// rejects pre-HTTP here (the mock would answer 200 if sent).
 #[tokio::test]
 async fn c07_complete_pre_http_validation() {
     let cases: Vec<CheckRunOutput> = vec![
@@ -503,9 +514,10 @@ async fn c07_complete_pre_http_validation() {
     }
 }
 
-/// PV-10 (provisional): send-side boundaries are exact per-field
-/// 65,535-byte / 255-char caps. The spike's combined-cap outcome
-/// would halve the per-field budget at the caller/renderer layer.
+/// PV-10 (settled): per-field caps proven — summary and text at
+/// 65,535B each are accepted together server-side. The 255-`é`
+/// title also proves byte-not-char counting and that the PrTitle
+/// 256-byte channel is not reused.
 #[tokio::test]
 async fn c08_boundary_sizes_accepted_pv10() {
     let server = MockServer::start().await;
@@ -585,10 +597,9 @@ async fn c09_voice_gate_pre_http() {
     }
 }
 
-/// PV-01 (provisional): re-PATCHing a completed run flips its
-/// conclusion (assumed 200). If the spike shows 4xx instead, this
-/// pin flips to `Err(Validation)` and callers must GET-first and
-/// treat `completed` as done.
+/// PV-01 (settled): re-PATCHing a completed run answers 200 and
+/// flips the conclusion (`completed_at` unchanged). Callers need
+/// not GET-first for GitHub reasons.
 #[tokio::test]
 async fn c10_complete_twice_pv01() {
     let server = MockServer::start().await;
@@ -639,7 +650,7 @@ async fn c10_complete_twice_pv01() {
         &output("t2", "s2"),
     )
     .await
-    .expect("second complete succeeds under the PV-01 assumption");
+    .expect("second complete succeeds (PV-01 settled)");
     assert_eq!(second.conclusion.as_deref(), Some("failure"));
 }
 
@@ -693,10 +704,10 @@ async fn c11_get_check_run() {
 // C12–C22 list / adopt
 // ---------------------------------------------------------------------------
 
-/// PV-07 (provisional): list query semantics (`filter=all` +
-/// client-side filtering). Flips only if the spike shows the
-/// server honours narrower params — correctness never depends on
-/// them either way.
+/// PV-07 (settled): list query semantics (`filter=all` +
+/// client-side filtering) validated. `status`/`filter` are
+/// honoured server-side too, but correctness here never depends
+/// on server predicates.
 #[tokio::test]
 async fn c12_create_or_adopt_absent_creates_pv07() {
     let server = MockServer::start().await;
@@ -718,9 +729,8 @@ async fn c12_create_or_adopt_absent_creates_pv07() {
     assert_eq!(reqs[1].method.as_str(), "POST", "then create");
 }
 
-/// PV-07/PV-08 (provisional): adoption keys on name+sha+status
-/// plus `app.id`. The PV-08 flip (app absent on list rows) drops
-/// the app filter; this pin's fixture would change with it.
+/// PV-07/PV-08 (settled): adoption keys on name+sha+status plus
+/// `app.id`; list rows carry the app object server-side.
 #[tokio::test]
 async fn c13_create_or_adopt_present_adopts_pv07_pv08() {
     let server = MockServer::start().await;
@@ -752,7 +762,7 @@ async fn c14_bare_create_issues_no_get() {
     assert_eq!(reqs[0].method.as_str(), "POST");
 }
 
-/// PV-07 (provisional): recovery composes list-first adoption, so
+/// PV-07 (settled 2026-12-21): recovery composes list-first adoption, so
 /// a POST that 500s after creating upstream adopts on the next
 /// call without a second POST.
 #[tokio::test]
@@ -798,7 +808,7 @@ async fn c15_post_500_then_adopt_pv07() {
     );
 }
 
-/// PV-07/PV-08 (provisional): the filter keeps only own-app,
+/// PV-07/PV-08 (settled 2026-12-21): the filter keeps only own-app,
 /// own-name, own-sha, queued/in-progress rows.
 #[tokio::test]
 async fn c16_adopt_filter_mix_pv07_pv08() {
@@ -826,7 +836,7 @@ async fn c16_adopt_filter_mix_pv07_pv08() {
     }
 }
 
-/// PV-07 (provisional): Link pagination carries the credential to
+/// PV-07 (settled 2026-12-21): Link pagination carries the credential to
 /// numeric-URL pages via the identity hint (CAD-152 lane).
 #[tokio::test]
 async fn c17_adopt_pagination_keeps_auth_pv07() {
@@ -877,7 +887,7 @@ async fn c17_adopt_pagination_keeps_auth_pv07() {
     );
 }
 
-/// PV-07 (provisional): multiple candidates surface sorted by id.
+/// PV-07 (settled 2026-12-21): multiple candidates surface sorted by id.
 #[tokio::test]
 async fn c18_adopt_ambiguous_sorted_pv07() {
     let server = MockServer::start().await;
@@ -896,7 +906,7 @@ async fn c18_adopt_ambiguous_sorted_pv07() {
     }
 }
 
-/// PV-07 (provisional): a completed-only own run is Absent, so
+/// PV-07 (settled 2026-12-21): a completed-only own run is Absent, so
 /// create-or-adopt POSTs a fresh run.
 #[tokio::test]
 async fn c19_adopt_completed_only_is_absent_pv07() {
@@ -930,10 +940,9 @@ async fn c19_adopt_completed_only_is_absent_pv07() {
     }
 }
 
-/// PV-08 (provisional): with `own_app_id = Some`, other-app and
-/// app-less rows are excluded; with `None`, name+sha+status alone
-/// decide. If list rows carry no app object, the `Some` arm drops
-/// to the `None` behaviour and this pin simplifies to subcases B/C.
+/// PV-08 (settled): list rows carry `app.id`/`app.slug`. With
+/// `own_app_id = Some`, other-app and app-less rows are excluded;
+/// with `None`, name+sha+status alone decide.
 #[tokio::test]
 async fn c20_app_id_filter_pv08() {
     // A: other-app row only, Some(6214891) → Absent.
@@ -1440,8 +1449,8 @@ async fn c30_complete_error_mapping() {
     }
 }
 
-/// PV-06 (provisional): response-code strictness — create accepts
-/// 200|201 with a body carrying `id`; complete demands exactly 200.
+/// PV-06 (settled): create accepts 201 only (and still requires
+/// a body carrying `id`); complete demands exactly 200.
 /// Non-JSON and id-less 2xx bodies are malformed either way.
 #[tokio::test]
 async fn c31_malformed_success_responses_pv06() {
@@ -1608,9 +1617,10 @@ async fn c34_every_request_carries_canonical_headers() {
     }
 }
 
-/// PV-09 (provisional): the client surfaces the fork-head outcome
-/// faithfully either way (422 → Validation, 201 → Ok); the
-/// fork-gate decision itself is A1c wiring.
+/// PV-09 (still provisional: real fork probe unrun): the client
+/// surfaces the fork-head outcome faithfully either way (422 →
+/// Validation, 201 → Ok); the fork-gate decision itself is A1c
+/// wiring.
 #[tokio::test]
 async fn c35_fork_sha_surface_pv09() {
     {
@@ -1635,7 +1645,7 @@ async fn c35_fork_sha_surface_pv09() {
     }
 }
 
-/// PV-07 (provisional): ambiguous adoption stops create-or-adopt
+/// PV-07 (settled 2026-12-21): ambiguous adoption stops create-or-adopt
 /// before any POST.
 #[tokio::test]
 async fn c36_create_or_adopt_ambiguous_posts_nothing_pv07() {

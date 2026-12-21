@@ -327,9 +327,9 @@ pub async fn create_in_progress(
         CheckClientError::Validation(format!("serialize check-run create body: {err}"))
     })?;
     let response = client.post(&path, ACCEPT_VALUE, &payload).await?;
-    if !matches!(response.status, 200 | 201) {
+    if response.status != 201 {
         return Err(CheckClientError::MalformedResponse(format!(
-            "create check run for {owner}/{repo}@{head_sha}: expected 200 or 201, got {}",
+            "create check run for {owner}/{repo}@{head_sha}: expected 201, got {}",
             response.status
         )));
     }
@@ -545,6 +545,12 @@ pub async fn supersede_complete(
 
 /// Fetch one run by id. A 404 is `Ok(None)` (the run is gone);
 /// every other transport error propagates.
+///
+/// The rerequest endpoint is deliberately not wrapped: the
+/// 2026-12-21 spike observed a rerequested completed run stay
+/// `completed` with no queued regression (≥9 s window), so
+/// poll-watch callers must treat completed-unchanged after a
+/// rerequest as the normal outcome.
 pub async fn get_check_run(
     client: &Client,
     owner: &str,
