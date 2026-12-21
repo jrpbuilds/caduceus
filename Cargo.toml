@@ -847,6 +847,10 @@ name = "github_client_test"
 path = "tests/github/github_client_test.rs"
 
 [[test]]
+name = "client_identity_test"
+path = "tests/github/client_identity_test.rs"
+
+[[test]]
 name = "auth_provider_test"
 path = "tests/github/auth_provider_test.rs"
 
