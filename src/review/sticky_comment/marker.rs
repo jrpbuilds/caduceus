@@ -1,4 +1,7 @@
-//! Sticky-marker identity and the capped marker-search paging scan.
+//! Sticky-marker identity and the uncapped marker-search scan:
+//! exact-generation targets search last-page-first and `Latest`
+//! walks the full Link chain (the page const bounds only the
+//! rerun listener's own scan).
 
 use serde::Deserialize;
 use url::Url;

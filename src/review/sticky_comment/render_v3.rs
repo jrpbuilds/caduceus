@@ -18,7 +18,8 @@ use super::text::{
 // Canonical v3 renderer (pure) — Phase 1 §1.7 shape, Phase 2 canonical
 // ---------------------------------------------------------------------------
 
-/// Inputs to the canonical v3 sticky renderer. Mirrors [`RenderInput`] field
+/// Inputs to the canonical v3 sticky renderer. Mirrors
+/// [`super::render_v1::RenderInput`] field
 /// for field; `meta` is the native engine provenance (`None` in
 /// unit tests that only pin layout).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -57,9 +58,9 @@ pub struct RenderInputV3<'a> {
 /// in the details summary), and a Spend & tokens footer table
 /// whose Total row carries the pooled figures and whose
 /// stage rows carry the per-stage legs (#682). Same byte
-/// budget as
-/// [`render_sticky_comment`]. Provisional labelling follows the
-/// single WA-2 derivation ([`crate::review::is_provisional`]);
+/// budget as [`super::render_v1::render_sticky_comment`].
+/// Provisional labelling follows the single WA-2 derivation
+/// ([`crate::review::is_provisional`]);
 /// a meta-less render stays provisional.
 pub fn render_sticky_comment_v3(input: &RenderInputV3<'_>) -> String {
     let review = input.review;

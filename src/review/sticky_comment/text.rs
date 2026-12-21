@@ -432,6 +432,8 @@ pub(super) fn findings_in_severity_order_v3(review: &ReviewV3) -> Vec<&FindingV3
     ordered
 }
 
+/// Per-stage token figure for a spend-footer stage row
+/// (#682): the stage aggregate's reported total, else its
 /// prompt/completion parts prefixed with a partial
 /// qualifier (`≥`); `—` when the stage leg is absent or
 /// reported nothing (never a fabricated zero). Totals are

@@ -31,11 +31,11 @@ pub enum StickyOutcome {
     /// return `Unchanged` for an id that was never persisted.
     Unchanged { comment_id: u64 },
     /// Gone-state A: comment PATCH 404 (deleted by a human) → marker
-    /// search (capped) → adopt-or-create-new. Carries the NEW comment
+    /// search → adopt-or-create-new. Carries the NEW comment
     /// id; the finalizer persists it, replacing the stale id. A crash
     /// between create and id-persist self-heals because the next
     /// `publish` run finds the marker via
-    /// [`find_sticky_comment_by_marker`] (AC3).
+    /// [`super::marker::find_sticky_comment_by_marker`] (AC3).
     CommentGoneRecreated { new_comment_id: u64 },
     /// Gone-state B: PR lookup 404. Quiet skip; NEVER recreate (AC4).
     PrNotFound,

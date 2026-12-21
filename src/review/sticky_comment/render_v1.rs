@@ -29,7 +29,7 @@ pub(super) const COLLAPSED_NOTE_RESERVE: usize = 96;
 
 /// Inputs to the sticky-comment renderer. All fields the renderer needs
 /// to reserve header space and detect staleness; none of the gone-state
-/// or HTTP machinery (those live on [`publish`]).
+/// or HTTP machinery (those live on [`super::publish::publish`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RenderInput<'a> {
     /// The validated review to publish. Failure results never reach the
