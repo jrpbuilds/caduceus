@@ -45,6 +45,7 @@ sandbox:
 auto_review:
   enabled: true
   # require_ci_pass: true   # default — omit; false also admits known-red heads
+  # checks_enabled: true    # default — omit; false disables the advisory Check Run (sticky comment unaffected)
   # token_ceiling: 6000000  # default (3000000 under budget_preset: frugal) — omit for the best experience; launch-point ceiling on tokens per review; an explicit value always wins over the preset default
   # budget_preset: recommended  # recommended (default) | frugal | expert — scales the finder loop's bucket walls; frugal is geometry-preserving (rounds max(0.6×bucket, 30), tokens/calls scaled by the same ratio)
   # limits:  # expert only — per-field loop budget overrides; a limits block without budget_preset: expert is rejected at load
@@ -472,6 +473,7 @@ failure, not a silent ignore.
 | `auto_review.require_ci_pass` | `bool` | `true` | `:247` | Hold back heads with known-red CI; `false` admits red heads too |
 | `auto_review.cancel_if_merged` | `bool` | `true` | `:251` | Cancel reviews whose PR merges; `false` restores publish-on-merge |
 | `auto_review.show_spend` | `bool` | `false` | `AutoReviewConfig` | Publish the Spend & tokens footer on review comments; default off keeps token/USD figures in logs and capture (the engine/tool-call provenance line always renders) |
+| `auto_review.checks_enabled` | `bool` | `true` | `AutoReviewConfig` | Publish the advisory `caduceus-review` Check Run alongside the sticky comment (App auth only; fork PRs excluded until the fork-create readout). Default on including an absent block; `false` is sticky-only and downgrade-safe. Independent of `publication_mode` |
 | `auto_review.min_display_confidence` | `u64` percent (`0..=100`) | `40` | `AutoReviewConfig` | Display-only collapse: persisted findings below this confidence percent render inside one collapsed section at the end of the sticky (count + threshold percent in the heading; each finding still expandable with its exact confidence %). The default `40` (Medium and above) collapses nothing among gate-decided findings (the gate drops those below 40); rare gate-exempt rows below 40 collapse too, with count and expand retained. Raise to `70` for High only. No effect on gating, verdict, ranking, or persistence |
 | `auto_review.merge_poll_interval_seconds` | `u64` | `30` | `:254` | In-flight merge-watcher poll interval; must be `> 0` |
 | `auto_review.budget_preset` | enum | `recommended` | `BudgetPreset` | Per-review budget posture: `recommended` (default) is behaviour-identical to the pre-preset config; `frugal` scales the finder loop's bucket walls geometry-preserving (rounds `max(0.6×bucket, 30)`, tokens/calls by the same effective ratio, tool bytes unchanged) and defaults `token_ceiling` to `3000000`; `expert` keeps the recommended walls and honours `auto_review.limits`. Any other value is a hard config error at load |

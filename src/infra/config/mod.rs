@@ -609,6 +609,12 @@ pub struct AutoReviewConfig {
     /// provenance line renders either way.
     #[serde(default)]
     pub show_spend: bool,
+    /// Publish the advisory GitHub Check Run alongside the sticky
+    /// comment. Default `true` (spec ruling: absent key and absent
+    /// block both resolve on); the dogfood live config holds
+    /// `false` until the P1/P2 enablement readout lands.
+    #[serde(default)]
+    pub checks_enabled: bool,
     /// How often the in-flight merge watcher polls GitHub while a
     /// worker runs. Default `30`. Must be `> 0`.
     pub merge_poll_interval_seconds: u64,
@@ -869,6 +875,7 @@ pub struct RawAutoReviewConfig {
     pub require_ci_pass: Option<bool>,
     pub cancel_if_merged: Option<bool>,
     pub show_spend: Option<bool>,
+    pub checks_enabled: Option<bool>,
     pub merge_poll_interval_seconds: Option<u64>,
     pub token_ceiling: Option<u64>,
     pub budget_preset: Option<String>,
@@ -2032,6 +2039,11 @@ impl Config {
                 // Default OFF — keep spend figures out of public
                 // comment text (logs/capture retain them).
                 show_spend: raw_ar.show_spend.unwrap_or(false),
+                // Default ON (spec ruling) — the advisory check
+                // lane; opposite polarity to show_spend above.
+                // Dogfood config holds false until the P1/P2
+                // enablement readout lands.
+                checks_enabled: raw_ar.checks_enabled.unwrap_or(true),
                 merge_poll_interval_seconds,
                 token_ceiling,
                 budget_preset,
@@ -2965,6 +2977,16 @@ pub fn show_spend(cfg: &Config) -> bool {
     cfg.auto_review().map(|ar| ar.show_spend).unwrap_or(false)
 }
 
+/// Whether the advisory Check Runs lane is enabled
+/// (`auto_review.checks_enabled`). Default `true` — including an
+/// absent block — the opposite polarity of [`show_spend`]: the
+/// lane runs unless the operator opts out.
+pub fn checks_enabled(cfg: &Config) -> bool {
+    cfg.auto_review()
+        .map(|ar| ar.checks_enabled)
+        .unwrap_or(true)
+}
+
 /// Per-review token ceiling across all stages (spec D6). The
 /// resolved `auto_review.token_ceiling` when a block is present;
 /// an absent block (e.g. `Config::test_defaults`) resolves the
@@ -3032,6 +3054,7 @@ impl Config {
             require_ci_pass: true,
             cancel_if_merged: DEFAULT_CANCEL_IF_MERGED,
             show_spend: false,
+            checks_enabled: true,
             merge_poll_interval_seconds: DEFAULT_MERGE_POLL_INTERVAL_SECONDS,
             token_ceiling: BudgetPreset::Recommended.default_token_ceiling(),
             budget_preset: BudgetPreset::Recommended,

@@ -273,6 +273,51 @@ fn show_spend_absent_block_resolves_false() {
 }
 
 #[test]
+fn checks_enabled_defaults_to_true_when_omitted() {
+    // Opposite polarity to show_spend: omitted key resolves ON.
+    let cfg = load(&format!(
+        "{}auto_review:\n  enabled: false\n",
+        trusted_host_base()
+    ))
+    .expect("config loads");
+    let ar = cfg.auto_review().expect("block present");
+    assert!(ar.checks_enabled);
+    assert!(caduceus::infra::config::checks_enabled(&cfg));
+}
+
+#[test]
+fn checks_enabled_explicit_false_wins() {
+    let cfg = load(&format!(
+        "{}auto_review:\n  enabled: false\n  checks_enabled: false\n",
+        trusted_host_base()
+    ))
+    .expect("config loads");
+    assert!(!cfg.auto_review().expect("block").checks_enabled);
+    assert!(!caduceus::infra::config::checks_enabled(&cfg));
+}
+
+#[test]
+fn checks_enabled_absent_block_resolves_true() {
+    let cfg = load(&trusted_host_base()).expect("no block = disabled");
+    assert!(cfg.auto_review.is_none());
+    assert!(caduceus::infra::config::checks_enabled(&cfg));
+}
+
+#[test]
+fn checks_enabled_malformed_type_is_load_error() {
+    let err = load(&format!(
+        "{}auto_review:\n  enabled: false\n  checks_enabled: \"yes\"\n",
+        trusted_host_base()
+    ))
+    .expect_err("non-bool checks_enabled must fail at load");
+    let msg = format!("{err}");
+    assert!(
+        msg.contains("checks_enabled") || msg.contains("auto_review"),
+        "got: {msg}"
+    );
+}
+
+#[test]
 fn merge_poll_interval_seconds_explicit_value_wins() {
     let cfg = load(&format!(
         "{}auto_review:\n  enabled: false\n  merge_poll_interval_seconds: 15\n",

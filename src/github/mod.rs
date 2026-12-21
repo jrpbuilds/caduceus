@@ -30,8 +30,9 @@ pub use crate::github::check_run::{
     CHECK_OUTPUT_MAX_BYTES, CHECK_RUN_NAME, CHECK_TITLE_MAX_CHARS,
 };
 pub use crate::github::ci_status::{
-    fetch_ci_rollup, is_safe_commit_sha, rollup, CheckRun, CheckRunsPage, CiLookupError, CiRollup,
-    CombinedStatus, CHECK_RUNS_PER_PAGE,
+    fetch_ci_rollup, is_safe_commit_sha, rollup, CheckRun, CheckRunApp, CheckRunsPage,
+    CiLookupError, CiRollup, CombinedStatus, CHECK_RUNS_PER_PAGE, OWN_CHECK_APP_SLUG,
+    OWN_CHECK_NAME,
 };
 pub use crate::github::client::{
     cache_key, check_voice_or_error, is_valid_etag, poll_interval_from_headers,
@@ -46,8 +47,8 @@ pub use crate::github::fork_gate::{
 };
 pub use crate::github::issue::{IssueComment, IssueDetail, IssueEvent, IssueKey};
 pub use crate::github::merge_detect::{
-    poll_pr_merge_status, poll_pr_merge_status_with_accept, MergeStatus, MERGE_DETECT_ACCEPT,
-    MERGE_WATCH_ACCEPT,
+    poll_pr_head_fork_status, poll_pr_merge_status, poll_pr_merge_status_with_accept, MergeStatus,
+    PrHeadForkStatus, MERGE_DETECT_ACCEPT, MERGE_WATCH_ACCEPT,
 };
 pub use crate::github::poll::{
     discover_watched_repos, poll_code, IssuePollDiagnostic, IssuePollOutcome,
