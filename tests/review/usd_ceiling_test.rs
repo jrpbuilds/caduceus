@@ -777,6 +777,7 @@ fn set_usd(h: &mut Harness, ceiling_micro: Option<u64>, rates: BTreeMap<String, 
     h.cfg.auto_review = Some(caduceus::infra::config::AutoReviewConfig {
         show_spend: false,
         tool_batching: false,
+        checks_enabled: true,
         min_display_confidence: None,
         enabled: true,
         draft_pull_requests: false,

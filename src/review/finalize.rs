@@ -86,6 +86,11 @@ use crate::github::merge_detect::{poll_pr_merge_status, MergeStatus};
 use crate::github::Client;
 use crate::infra::config::{Config, PublicationMode};
 use crate::infra::error::{CaduceusError, CaduceusResult};
+use crate::review::check_lane::{
+    apply_record_intent, render_finding_lines_v1, render_finding_lines_v3,
+    run_lane_pass_after_sticky, seed_spend_footer, LaneContext, LaneSeed,
+};
+use crate::review::check_outcome::{derive_check_outcome, derive_check_outcome_v1};
 use crate::review::sticky_comment::{
     publish, publish_v3, RenderInput, RenderInputV3, StickyOutcome,
 };
@@ -218,6 +223,27 @@ pub struct DueFinalization {
     pub head_sha: String,
 }
 
+/// One `(repo, pr)` check-lane entry the poll's scan should run:
+/// a published row whose check lane is mid-flight (Queued/Running
+/// with intent bound to the current generation and retry debt
+/// elapsed), or a Validation-abandoned zombie needing upstream
+/// supersede recovery.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DueCheckPublication {
+    /// Repository the PR lives in.
+    pub repository: RepositoryId,
+    /// PR number.
+    pub pull_request: u64,
+    /// Bound check head SHA (history-row lookup key).
+    pub head_sha: String,
+    /// Current review generation the check binding belongs to.
+    pub generation: u64,
+    /// Bound upstream run id, when one exists.
+    pub check_run_id: Option<u64>,
+    /// True for Abandoned+Validation zombie-recovery entries.
+    pub zombie_recovery: bool,
+}
+
 /// What one [`finalize_review`] step decided.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum FinalizeOutcome {
@@ -270,7 +296,7 @@ pub fn backoff_delay(publication_attempt_count: u32) -> chrono::Duration {
 
 /// Char-boundary-safe truncation for `last_publish_error` (cap is the
 /// validator's `MAX_PUBLISH_ERROR_BYTES`).
-fn truncate_error(msg: &str) -> String {
+pub(crate) fn truncate_error(msg: &str) -> String {
     if msg.len() <= MAX_PUBLISH_ERROR_BYTES {
         return msg.to_string();
     }
@@ -310,7 +336,7 @@ pub fn claim_for_publication(store: &ReviewStore, state: &ReviewState) -> Caduce
 /// Read `schema_version` from a persisted result document
 /// without full validation (branch peek only; the typed parsers
 /// validate afterwards).
-fn peek_schema_version(result_json: &str) -> Option<u32> {
+pub(crate) fn peek_schema_version(result_json: &str) -> Option<u32> {
     let value: serde_json::Value = serde_json::from_str(result_json).ok()?;
     value
         .get("schema_version")?
@@ -327,6 +353,7 @@ pub async fn finalize_review(
     store: &ReviewStore,
     due: &DueFinalization,
     now: DateTime<Utc>,
+    lane: &LaneContext,
 ) -> CaduceusResult<FinalizeOutcome> {
     let repo_full = due.repository.full_name();
     let owner = due.repository.owner.as_str();
@@ -376,7 +403,7 @@ pub async fn finalize_review(
         .auto_review()
         .map(|ar| ar.publication_mode)
         .unwrap_or(PublicationMode::Update);
-    let (verdict, sticky_result, merge_commit_sha) = if matches!(
+    let (verdict, sticky_result, merge_commit_sha, lane_seed) = if matches!(
         peek_schema_version(&row.result_json),
         Some(REVIEW_SCHEMA_VERSION)
             | Some(REVIEW_SCHEMA_VERSION_V2)
@@ -399,6 +426,12 @@ pub async fn finalize_review(
             }
         };
         let Some(review_v3) = &result_v3.review else {
+            // Well-formed no-review row: record check intent in
+            // the same terminal save, then run the lane with an
+            // ExecutionError seed (sticky sentinel unchanged).
+            if lane.gates_enabled() {
+                apply_record_intent(&mut state, &due.head_sha, due.run_generation);
+            }
             finalize_without_publication(
                 store,
                 &mut state,
@@ -407,9 +440,29 @@ pub async fn finalize_review(
                 PUBLISH_ERROR_NO_PUBLISHABLE_RESULT,
                 now,
             )?;
+            let seed = LaneSeed::execution_error(result_v3.meta.started_at);
+            run_lane_pass_after_sticky(
+                client,
+                cfg,
+                store,
+                &due.repository,
+                due.pull_request,
+                &due.head_sha,
+                due.run_generation,
+                &seed,
+                lane,
+                now,
+                false,
+            )
+            .await;
             return Ok(FinalizeOutcome::NoState);
         };
         let verdict = review_v3.verdict;
+        // Check-lane intent rides the claim save below (gated on
+        // flag+auth; fork posture is evaluated in the lane pass).
+        if lane.gates_enabled() {
+            apply_record_intent(&mut state, &due.head_sha, due.run_generation);
+        }
         // Claim (CAS vehicle for the generation guard under races).
         if !claim_for_publication(store, &state)? {
             return Ok(FinalizeOutcome::SkipConcurrent);
@@ -465,7 +518,15 @@ pub async fn finalize_review(
             pr_state,
         )
         .await;
-        (verdict, sticky, arm_merge_sha)
+        let (outcome, has_fail) =
+            derive_check_outcome(result_v3.status, Some(review_v3), &result_v3.meta);
+        let lane_seed = LaneSeed {
+            derived: Some((outcome, has_fail)),
+            started_at: result_v3.meta.started_at,
+            finding_lines: render_finding_lines_v3(review_v3),
+            spend_footer: seed_spend_footer(&meta, input_v3.show_spend),
+        };
+        (verdict, sticky, arm_merge_sha, lane_seed)
     } else {
         // Unknown-version / corrupt rows (#515 option A): the peek
         // is outside {1,2,3} (or absent), so the v1 parse refuses.
@@ -491,6 +552,9 @@ pub async fn finalize_review(
             }
         };
         let Some(review) = &result.review else {
+            if lane.gates_enabled() {
+                apply_record_intent(&mut state, &due.head_sha, due.run_generation);
+            }
             finalize_without_publication(
                 store,
                 &mut state,
@@ -499,9 +563,27 @@ pub async fn finalize_review(
                 PUBLISH_ERROR_NO_PUBLISHABLE_RESULT,
                 now,
             )?;
+            let seed = LaneSeed::execution_error(None);
+            run_lane_pass_after_sticky(
+                client,
+                cfg,
+                store,
+                &due.repository,
+                due.pull_request,
+                &due.head_sha,
+                due.run_generation,
+                &seed,
+                lane,
+                now,
+                false,
+            )
+            .await;
             return Ok(FinalizeOutcome::NoState);
         };
         let verdict = review.verdict;
+        if lane.gates_enabled() {
+            apply_record_intent(&mut state, &due.head_sha, due.run_generation);
+        }
         // Claim (CAS vehicle for the generation guard under races).
         if !claim_for_publication(store, &state)? {
             return Ok(FinalizeOutcome::SkipConcurrent);
@@ -539,7 +621,14 @@ pub async fn finalize_review(
             pr_state,
         )
         .await;
-        (verdict, sticky, arm_merge_sha)
+        let (outcome, has_fail) = derive_check_outcome_v1(review);
+        let lane_seed = LaneSeed {
+            derived: Some((outcome, has_fail)),
+            started_at: None,
+            finding_lines: render_finding_lines_v1(review),
+            spend_footer: None,
+        };
+        (verdict, sticky, arm_merge_sha, lane_seed)
     };
     let sticky = match sticky_result {
         Ok(sticky) => sticky,
@@ -548,7 +637,13 @@ pub async fn finalize_review(
         }
     };
 
-    match sticky {
+    // Sticky terminal saves run first (byte-unchanged); the check
+    // lane pass follows and can never alter this outcome (R-ISO-1).
+    // Gone-state arms override the seed disposition to external
+    // invalidation; the defensive suppression arm skips the lane.
+    let mut lane_external = false;
+    let mut lane_skip = false;
+    let outcome = match sticky {
         StickyOutcome::Published { comment_id } => {
             finalize_published(
                 store,
@@ -560,7 +655,7 @@ pub async fn finalize_review(
                 now,
             )?;
             emit_published(&repo_full, due.pull_request, &due.head_sha);
-            Ok(FinalizeOutcome::Published)
+            FinalizeOutcome::Published
         }
         StickyOutcome::Unchanged { comment_id } => {
             finalize_published(
@@ -573,7 +668,7 @@ pub async fn finalize_review(
                 now,
             )?;
             emit_published(&repo_full, due.pull_request, &due.head_sha);
-            Ok(FinalizeOutcome::PublishedUnchanged)
+            FinalizeOutcome::PublishedUnchanged
         }
         StickyOutcome::CommentGoneRecreated { new_comment_id } => {
             finalize_published(
@@ -586,9 +681,10 @@ pub async fn finalize_review(
                 now,
             )?;
             emit_published(&repo_full, due.pull_request, &due.head_sha);
-            Ok(FinalizeOutcome::PublishedRecreated)
+            FinalizeOutcome::PublishedRecreated
         }
         StickyOutcome::PrNotFound => {
+            lane_external = true;
             // Gone-state B: quiet skip, no event, never recreate.
             finalize_without_publication(
                 store,
@@ -598,9 +694,10 @@ pub async fn finalize_review(
                 PUBLISH_ERROR_PR_NOT_FOUND,
                 now,
             )?;
-            Ok(FinalizeOutcome::PrGone)
+            FinalizeOutcome::PrGone
         }
         StickyOutcome::PrClosedUnmerged => {
+            lane_external = true;
             // Gone-state C: quiet skip + event; history remains.
             emit_skipped_pr_closed_unmerged(&repo_full, due.pull_request, &due.head_sha);
             finalize_without_publication(
@@ -611,9 +708,10 @@ pub async fn finalize_review(
                 PUBLISH_ERROR_CLOSED_UNMERGED,
                 now,
             )?;
-            Ok(FinalizeOutcome::SkippedClosedUnmerged)
+            FinalizeOutcome::SkippedClosedUnmerged
         }
         StickyOutcome::PrMerged => {
+            lane_external = true;
             // Gone-state D: quiet skip + event; history and any
             // prior sticky comment remain; verdict is recorded.
             emit_skipped_pr_merged(
@@ -630,9 +728,10 @@ pub async fn finalize_review(
                 &row.review_run_id,
                 now,
             )?;
-            Ok(FinalizeOutcome::SkippedMerged)
+            FinalizeOutcome::SkippedMerged
         }
         StickyOutcome::PrMergedSuppressed | StickyOutcome::SuppressedStaleGeneration => {
+            lane_skip = true;
             // Defensive mapping (publish itself never returns these —
             // see sticky_comment.rs); treated as the suppression.
             emit_suppressed_stale_generation(&repo_full, due.pull_request, &due.head_sha);
@@ -644,9 +743,26 @@ pub async fn finalize_review(
                 PUBLISH_ERROR_SUPPRESSED_STALE,
                 now,
             )?;
-            Ok(FinalizeOutcome::SuppressedStaleGeneration)
+            FinalizeOutcome::SuppressedStaleGeneration
         }
+    };
+    if !lane_skip {
+        run_lane_pass_after_sticky(
+            client,
+            cfg,
+            store,
+            &due.repository,
+            due.pull_request,
+            &due.head_sha,
+            due.run_generation,
+            &lane_seed,
+            lane,
+            now,
+            lane_external,
+        )
+        .await;
     }
+    Ok(outcome)
 }
 
 /// Terminal save for a published comment: `Published` + sticky id,

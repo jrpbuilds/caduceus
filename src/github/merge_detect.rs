@@ -104,3 +104,68 @@ pub async fn poll_pr_merge_status_with_accept(
         _ => Ok(MergeStatus::StillOpen), // default to still open for safety
     }
 }
+
+/// Fork posture of a PR head, for the check-lane gate. Fail-closed
+/// for creation: only a proven same-repo head permits check
+/// creation on the base repo (fork-head SHA create stays gated on
+/// the P3 readout); sticky publication is unaffected either way.
+/// A failed poll reads [`Unknown`](Self::Unknown), never `Fork`:
+/// the caller defers with retry debt instead of settling the row.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PrHeadForkStatus {
+    /// `head.repo.full_name` equals `base.repo.full_name`
+    /// (case-insensitive).
+    SameRepo,
+    /// Head and base repos proven to differ.
+    Fork,
+    /// `head.repo` null/absent (deleted fork): no create identity.
+    HeadRepoMissing,
+    /// The poll itself failed (transport, non-200/304, parse):
+    /// posture unproven — defer, do not settle.
+    Unknown,
+}
+
+/// Poll `GET /repos/{owner}/{repo}/pulls/{n}` for the head/base
+/// repo identity. Total by design: every transport, status, or
+/// parse failure reads as [`PrHeadForkStatus::Unknown`] so a
+/// transient fault defers the lane row instead of settling it as
+/// a proven fork. Fail-closed for creation either way (only
+/// `SameRepo` permits a POST), never for sticky publication.
+pub async fn poll_pr_head_fork_status(
+    client: &Client,
+    owner: &str,
+    repo: &str,
+    pr_number: u64,
+) -> PrHeadForkStatus {
+    let path = format!("/repos/{owner}/{repo}/pulls/{pr_number}");
+    let resp = match client.get(&path, MERGE_DETECT_ACCEPT).await {
+        Ok(resp) => resp,
+        Err(_) => return PrHeadForkStatus::Unknown,
+    };
+    // 304 replays the ETag-cached body (see the merge poll above).
+    if !matches!(resp.status, 200 | 304) {
+        return PrHeadForkStatus::Unknown;
+    }
+    let body: serde_json::Value = match serde_json::from_slice(&resp.body) {
+        Ok(body) => body,
+        Err(_) => return PrHeadForkStatus::Unknown,
+    };
+    let head_repo = body.get("head").and_then(|h| h.get("repo"));
+    let head_full = match head_repo {
+        None | Some(serde_json::Value::Null) => return PrHeadForkStatus::HeadRepoMissing,
+        Some(repo_obj) => match repo_obj.get("full_name").and_then(|f| f.as_str()) {
+            Some(full) => full,
+            None => return PrHeadForkStatus::HeadRepoMissing,
+        },
+    };
+    let base_full = body
+        .get("base")
+        .and_then(|b| b.get("repo"))
+        .and_then(|r| r.get("full_name"))
+        .and_then(|f| f.as_str());
+    match base_full {
+        Some(base) if base.eq_ignore_ascii_case(head_full) => PrHeadForkStatus::SameRepo,
+        Some(_) => PrHeadForkStatus::Fork,
+        None => PrHeadForkStatus::Unknown,
+    }
+}

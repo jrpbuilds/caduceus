@@ -39,6 +39,7 @@ fn discovery_config(root: &Path, api_base: &str) -> Config {
     cfg.auto_review = Some(caduceus::config::AutoReviewConfig {
         show_spend: false,
         tool_batching: false,
+        checks_enabled: true,
         min_display_confidence: None,
         enabled: true,
         draft_pull_requests: false,

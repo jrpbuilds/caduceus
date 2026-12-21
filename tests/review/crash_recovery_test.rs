@@ -287,9 +287,16 @@ async fn restart_mid_publish_emits_no_duplicate_comment_and_reaches_published() 
     assert_eq!(due[0].head_sha, SHA);
 
     // First re-entry: adopts the existing marker comment — Unchanged.
-    let outcome = finalize_review(&client, &cfg, &store, &due[0], Utc::now())
-        .await
-        .expect("finalize succeeds");
+    let outcome = finalize_review(
+        &client,
+        &cfg,
+        &store,
+        &due[0],
+        Utc::now(),
+        &caduceus::review::check_lane::LaneContext::disabled_for_tests(),
+    )
+    .await
+    .expect("finalize succeeds");
     assert_eq!(
         outcome,
         FinalizeOutcome::PublishedUnchanged,
@@ -326,6 +333,7 @@ async fn restart_mid_publish_emits_no_duplicate_comment_and_reaches_published() 
             head_sha: SHA.to_string(),
         },
         Utc::now(),
+        &caduceus::review::check_lane::LaneContext::disabled_for_tests(),
     )
     .await
     .expect("finalize succeeds");
