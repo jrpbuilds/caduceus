@@ -90,8 +90,16 @@ use crate::review::{
 /// assembling process's own exe, `image_digest` host-stamped
 /// under OCI at envelope persist; both serde-defaulted
 /// `Option`, absent = unstamped / no image in regime);
-/// the current assignment is 15.
-pub const CAPTURE_SCHEMA_VERSION: u32 = 15;
+/// v16 adds the full PR-H5a provenance fields (#860):
+/// `image_repo_digest` (the `repo_digests` entry the pin
+/// verified against) and `image_pin_digest` (the digest
+/// half of the configured ref), both host-stamped under
+/// OCI at envelope persist, plus `execution_regime`
+/// (`in_process` | `oci_binary`, host-stamped at the
+/// persist seams; assembly leaves it absent) — all
+/// serde-defaulted `Option`, skip-at-`None`;
+/// the current assignment is 16.
+pub const CAPTURE_SCHEMA_VERSION: u32 = 16;
 /// Capture directory name under the daemon state dir. The
 /// retention prune and a snapshot test pin the same literal.
 pub const CAPTURE_DIR_NAME: &str = "capture";
@@ -246,6 +254,33 @@ pub struct CaptureRecord {
     /// threaded to the persist seam.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub image_digest: Option<String>,
+    /// Repository digest the configured pin verified
+    /// against (PR-H5a full, v16): the `repo_digests`
+    /// entry carrying the pin's manifest digest, selected
+    /// by the same rule `verify_digest` uses and
+    /// host-stamped under OCI at envelope persist.
+    /// Distinct from `image_digest` (inspection config
+    /// id) — this is the manifest digest the pin names.
+    /// `None` in-process, on pre-v16 rows, and when no
+    /// entry matched (unreachable post-verification).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_repo_digest: Option<String>,
+    /// Configured pin digest half (PR-H5a full, v16):
+    /// `sha256:<manifest>` from the configured image
+    /// ref, host-stamped under OCI at envelope persist,
+    /// so pin == suffix(`image_repo_digest`) is checkable
+    /// on the record without registry topology. `None`
+    /// in-process and on pre-v16 rows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_pin_digest: Option<String>,
+    /// Execution regime (PR-H5a full, v16): `in_process`
+    /// or `oci_binary`, stamped by the host persist seam
+    /// that wrote the row — the seam is the regime
+    /// authority; assembly leaves it absent and an
+    /// envelope value is overwritten. `None` on pre-v16
+    /// rows and unstamped assemblies.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution_regime: Option<String>,
 }
 
 /// Process-lifetime cache: the exe is hashed once per process.
@@ -1002,6 +1037,9 @@ pub fn assemble_capture(input: CaptureAssembly<'_>) -> CaptureRecord {
         // persist; assembly never guesses it.
         worker_binary_sha256: worker_binary_sha256_cached(),
         image_digest: None,
+        image_repo_digest: None,
+        image_pin_digest: None,
+        execution_regime: None,
     }
 }
 
@@ -1148,6 +1186,9 @@ pub fn assemble_partial_capture(input: PartialCaptureAssembly<'_>) -> CaptureRec
         // surviving host's); unreadable exe = unstamped.
         worker_binary_sha256: worker_binary_sha256_cached(),
         image_digest: None,
+        image_repo_digest: None,
+        image_pin_digest: None,
+        execution_regime: None,
     }
 }
 

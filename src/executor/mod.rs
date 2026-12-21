@@ -138,6 +138,14 @@ pub struct ExecutorOutcome {
     /// with no image (TrustedHost) — never the configured
     /// pin guessed host-side.
     pub image_digest: Option<String>,
+    /// Repository digest the configured pin verified
+    /// against, selected at acquisition (PR-H5a full);
+    /// `None` in regimes with no image.
+    pub image_repo_digest: Option<String>,
+    /// Digest half of the configured image ref
+    /// (`sha256:<manifest>`), threaded from acquisition
+    /// (PR-H5a full); `None` in regimes with no image.
+    pub image_pin_digest: Option<String>,
 }
 
 /// Which execution mode the daemon uses to dispatch workers.

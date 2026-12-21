@@ -863,6 +863,12 @@ struct ProjectedRun {
     skip_lane_ids: Vec<String>,
     failure_lane_ids: Vec<String>,
     finder_concat_raw: Vec<Value>,
+    capture_schema_version: u64,
+    worker_binary_sha256: Option<String>,
+    image_digest: Option<String>,
+    image_repo_digest: Option<String>,
+    image_pin_digest: Option<String>,
+    execution_regime: Option<String>,
 }
 
 fn project_run(value: &Value) -> Option<ProjectedRun> {
@@ -1001,6 +1007,12 @@ fn project_run(value: &Value) -> Option<ProjectedRun> {
         skip_lane_ids,
         failure_lane_ids,
         finder_concat_raw,
+        capture_schema_version: get_u64(value, "capture_schema_version"),
+        worker_binary_sha256: get_opt_str(value, "worker_binary_sha256").filter(|s| !s.is_empty()),
+        image_digest: get_opt_str(value, "image_digest").filter(|s| !s.is_empty()),
+        image_repo_digest: get_opt_str(value, "image_repo_digest").filter(|s| !s.is_empty()),
+        image_pin_digest: get_opt_str(value, "image_pin_digest").filter(|s| !s.is_empty()),
+        execution_regime: get_opt_str(value, "execution_regime").filter(|s| !s.is_empty()),
     })
 }
 
@@ -1132,6 +1144,8 @@ struct RunRec {
     cluster_bucket: ClusterBucket,
     verifier_sends_non_none: usize,
     retry_sleep_sum: u64,
+    worker_binary_sha256: Option<String>,
+    execution_regime: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -1205,6 +1219,15 @@ struct CellAccum {
     reconcile_violations: Vec<String>,
     lane_table_mismatch: bool,
     lanes: BTreeMap<(String, usize, String), LaneAccum>,
+    schema_versions: BTreeMap<u64, usize>,
+    provenance_unavailable: usize,
+    provenance_timeline_mismatch: usize,
+    worker_stamp_missing: usize,
+    in_process_with_image_anomaly: usize,
+    image_digests: BTreeMap<String, usize>,
+    pin_matches: usize,
+    pin_stamped: usize,
+    straddle: bool,
 }
 
 impl CellAccum {
@@ -1227,6 +1250,15 @@ impl CellAccum {
             reconcile_violations: Vec::new(),
             lane_table_mismatch: false,
             lanes: BTreeMap::new(),
+            schema_versions: BTreeMap::new(),
+            provenance_unavailable: 0,
+            provenance_timeline_mismatch: 0,
+            worker_stamp_missing: 0,
+            in_process_with_image_anomaly: 0,
+            image_digests: BTreeMap::new(),
+            pin_matches: 0,
+            pin_stamped: 0,
+            straddle: false,
         }
     }
 
@@ -1468,6 +1500,45 @@ fn accumulate_run(cell: &mut CellAccum, run: &ProjectedRun, bucket: Bucket) -> (
             cell.reconcile_violations.push(run.run_id.clone());
         }
     }
+    // PR-H5a full (AGG-1..7): provenance is read as stamped,
+    // never recomputed. Absent binary joins the
+    // provenance_unavailable cohort; a stamped regime that
+    // contradicts the timeline segment is a mismatch (the
+    // run still accumulates; the cohort count surfaces it);
+    // image fields cross-tabulate per cell, never key it.
+    *cell
+        .schema_versions
+        .entry(run.capture_schema_version)
+        .or_insert(0) += 1;
+    let stamped_regime = run.execution_regime.as_deref();
+    let effective_regime = stamped_regime.unwrap_or(cell.key.engine_regime.as_str());
+    let image_present = run.image_digest.is_some()
+        || run.image_repo_digest.is_some()
+        || run.image_pin_digest.is_some();
+    if run.worker_binary_sha256.is_none() {
+        cell.provenance_unavailable += 1;
+        if effective_regime == "oci_binary" && image_present {
+            cell.worker_stamp_missing += 1;
+        }
+    }
+    if effective_regime == "in_process" && image_present {
+        cell.in_process_with_image_anomaly += 1;
+    }
+    if let Some(regime) = stamped_regime {
+        if cell.key.engine_regime != "unsegmented" && regime != cell.key.engine_regime {
+            cell.provenance_timeline_mismatch += 1;
+        }
+    }
+    if let Some(digest) = &run.image_digest {
+        *cell.image_digests.entry(digest.clone()).or_insert(0) += 1;
+    }
+    if let (Some(repo), Some(pin)) = (&run.image_repo_digest, &run.image_pin_digest) {
+        cell.pin_stamped += 1;
+        let suffix = repo.rsplit_once('@').map(|(_, rest)| rest);
+        if suffix.is_some_and(|rest| rest.eq_ignore_ascii_case(pin)) {
+            cell.pin_matches += 1;
+        }
+    }
     let echo = timing.echo_state(n_lanes);
     cell.runs.push(RunRec {
         run_id: run.run_id.clone(),
@@ -1485,6 +1556,8 @@ fn accumulate_run(cell: &mut CellAccum, run: &ProjectedRun, bucket: Bucket) -> (
             .filter(|r| r.is_some())
             .count(),
         retry_sleep_sum: run_retry_sleep_sum,
+        worker_binary_sha256: run.worker_binary_sha256.clone(),
+        execution_regime: run.execution_regime.clone(),
     });
     (zero_denominator, echo)
 }
@@ -1820,6 +1893,14 @@ pub struct CellReport {
     pub coverage: CoverageEcho,
     pub echo_state: String,
     pub flags: Vec<String>,
+    pub capture_schema_versions: BTreeMap<u64, usize>,
+    pub provenance_unavailable: usize,
+    pub provenance_timeline_mismatch: usize,
+    pub worker_stamp_missing: usize,
+    pub in_process_with_image_anomaly: usize,
+    pub image_digest_mode: Option<String>,
+    pub image_digest_distinct: usize,
+    pub pin_match_rate: Option<f64>,
     pub suppressed: bool,
     pub estimators: EstimatorsEcho,
 }
@@ -1908,6 +1989,7 @@ pub struct Report {
     pub prereq_notes: Vec<String>,
     pub ceiling_lines: Vec<String>,
     pub anomalies: AnomaliesEcho,
+    pub provenance_straddle_digests: Vec<String>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -2120,6 +2202,12 @@ fn build_cell_report(
     if cell.lane_table_mismatch {
         flags.push("lane_table_mismatch".to_string());
     }
+    if cell.provenance_timeline_mismatch > 0 {
+        flags.push("provenance_timeline_mismatch".to_string());
+    }
+    if cell.straddle {
+        flags.push("regime:straddle".to_string());
+    }
     let model_send_total: u64 = cell
         .runs
         .iter()
@@ -2165,6 +2253,22 @@ fn build_cell_report(
         },
         echo_state: echo_state.to_string(),
         flags,
+        capture_schema_versions: cell.schema_versions.clone(),
+        provenance_unavailable: cell.provenance_unavailable,
+        provenance_timeline_mismatch: cell.provenance_timeline_mismatch,
+        worker_stamp_missing: cell.worker_stamp_missing,
+        in_process_with_image_anomaly: cell.in_process_with_image_anomaly,
+        image_digest_mode: cell
+            .image_digests
+            .iter()
+            .max_by(|a, b| a.1.cmp(b.1).then_with(|| b.0.cmp(a.0)))
+            .map(|(digest, _)| digest.clone()),
+        image_digest_distinct: cell.image_digests.len(),
+        pin_match_rate: if cell.pin_stamped == 0 {
+            None
+        } else {
+            Some(cell.pin_matches as f64 / cell.pin_stamped as f64)
+        },
         suppressed,
         estimators: EstimatorsEcho {
             e1_tool_wall_share: e1,
@@ -2231,6 +2335,12 @@ fn primary_cell_key(
             continue;
         }
         if !latest.route_class.is_empty() && cell.key.route_class != latest.route_class {
+            continue;
+        }
+        // PR-H5a full (AGG-3/AGG-4): a cell whose stamped
+        // provenance contradicts the timeline, or straddles
+        // a digest/regime boundary, never hosts a verdict.
+        if cell.provenance_timeline_mismatch > 0 || cell.straddle {
             continue;
         }
         if best.is_none_or(|current| cell.runs.len() > current.runs.len()) {
@@ -2999,6 +3109,46 @@ pub fn aggregate(
         )));
     }
 
+    // PR-H5a full (AGG-4): one stamped worker-binary digest
+    // mapping to two stamped regimes is a straddle — the
+    // digest-to-regime function the timeline boundaries
+    // claim does not hold in the stamps. Keyed on stamps
+    // alone (evidence_ref text is never parsed);
+    // straddling cells are flagged and excluded from
+    // primary-cell selection below.
+    let mut digest_regime_sets: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for cell in cells.values() {
+        for run in &cell.runs {
+            if let (Some(digest), Some(regime)) = (&run.worker_binary_sha256, &run.execution_regime)
+            {
+                digest_regime_sets
+                    .entry(digest.clone())
+                    .or_default()
+                    .insert(regime.clone());
+            }
+        }
+    }
+    let provenance_straddle_digests: Vec<String> = digest_regime_sets
+        .iter()
+        .filter(|(_, regimes)| regimes.len() > 1)
+        .map(|(digest, _)| digest.clone())
+        .collect();
+    if !provenance_straddle_digests.is_empty() {
+        let straddling: BTreeSet<&str> = provenance_straddle_digests
+            .iter()
+            .map(String::as_str)
+            .collect();
+        for cell in cells.values_mut() {
+            if cell.runs.iter().any(|run| {
+                run.worker_binary_sha256
+                    .as_deref()
+                    .is_some_and(|digest| straddling.contains(digest))
+            }) {
+                cell.straddle = true;
+            }
+        }
+    }
+
     let tap_durations: Vec<u64> = taps.iter().map(|t| t.duration_ms).collect();
     let mut cell_reports: Vec<CellReport> = Vec::with_capacity(cells.len());
     let mut lane_reports: Vec<LaneCellReport> = Vec::new();
@@ -3197,6 +3347,7 @@ pub fn aggregate(
             concat_mismatch_runs: concat_total,
             lane_cache_stamp_mismatch_lanes: stamp_total,
         },
+        provenance_straddle_digests,
     })
 }
 

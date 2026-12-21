@@ -58,6 +58,8 @@ impl Executor for TrustedHostExecutor {
                 outcome,
                 result_path: spec.worktree.join(WORKER_RESULT_FILE),
                 image_digest: None,
+                image_repo_digest: None,
+                image_pin_digest: None,
             })
         })
     }

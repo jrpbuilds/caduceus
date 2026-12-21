@@ -285,6 +285,9 @@ fn capture() -> CaptureRecord {
         system_template_sha256: String::new(),
         worker_binary_sha256: None,
         image_digest: None,
+        image_repo_digest: None,
+        image_pin_digest: None,
+        execution_regime: None,
     }
 }
 
@@ -330,7 +333,16 @@ fn intake_and_persist(
 ) -> Result<PathBuf, CaduceusError> {
     let validated: ValidatedEnvelope =
         parse_worker_output_envelope_file(envelope_path, &expectation(secret))?;
-    match persist_envelope_capture(state_dir, &validated.capture, HOST_RUN_ID, "", None, None) {
+    match persist_envelope_capture(
+        state_dir,
+        &validated.capture,
+        HOST_RUN_ID,
+        "",
+        None,
+        None,
+        None,
+        None,
+    ) {
         CapturePersist::Written(path) => Ok(path),
         CapturePersist::Skipped(reason) => Err(CaduceusError::Config(format!(
             "capture persist skipped: {reason}"
@@ -395,6 +407,8 @@ fn valid_base_envelope_intakes_and_persists_one_capture() {
     // Persisted bytes re-parse to the stamped capture.
     let mut expected = capture();
     expected.review_run_id = HOST_RUN_ID.to_string();
+    // PR-H5a full (E26): the envelope seam stamps the regime.
+    expected.execution_regime = Some("oci_binary".to_string());
     let stored: CaptureRecord =
         serde_json::from_slice(&std::fs::read(&persisted).expect("read capture"))
             .expect("capture re-parses");
@@ -429,7 +443,7 @@ fn colliding_capture_run_id_never_overwrites_prior_record() {
 
     let mut impostor = capture();
     impostor.synth_attempts = 99;
-    match persist_envelope_capture(&state, &impostor, HOST_RUN_ID, "", None, None) {
+    match persist_envelope_capture(&state, &impostor, HOST_RUN_ID, "", None, None, None, None) {
         CapturePersist::Skipped("capture_run_id_collision") => {}
         other => panic!("expected collision skip, got {other:?}"),
     }
@@ -803,7 +817,8 @@ fn host_rescrubs_capture_text_fields_with_host_secret() {
     std::fs::create_dir_all(&state).expect("mkdir state");
     let persisted = {
         let v: ValidatedEnvelope = validated;
-        match persist_envelope_capture(&state, &v.capture, HOST_RUN_ID, "", None, None) {
+        match persist_envelope_capture(&state, &v.capture, HOST_RUN_ID, "", None, None, None, None)
+        {
             CapturePersist::Written(p) => p,
             other => panic!("persist: {other:?}"),
         }
@@ -1058,11 +1073,19 @@ fn e24_host_stamps_image_digest_preserves_worker_binary() {
     std::fs::create_dir_all(&state).expect("mkdir state");
     let mut cap = capture();
     cap.worker_binary_sha256 = Some(worker_stamp.clone());
-    let written =
-        match persist_envelope_capture(&state, &cap, HOST_RUN_ID, "", None, Some(&acquired)) {
-            CapturePersist::Written(path) => path,
-            other => panic!("expected Written, got {other:?}"),
-        };
+    let written = match persist_envelope_capture(
+        &state,
+        &cap,
+        HOST_RUN_ID,
+        "",
+        None,
+        Some(&acquired),
+        None,
+        None,
+    ) {
+        CapturePersist::Written(path) => path,
+        other => panic!("expected Written, got {other:?}"),
+    };
     let text = std::fs::read_to_string(&written).expect("read persisted capture");
     assert!(
         text.contains(&format!("\"image_digest\":\"{acquired}\"")),
@@ -1078,10 +1101,11 @@ fn e24_host_stamps_image_digest_preserves_worker_binary() {
     std::fs::create_dir_all(&state2).expect("mkdir state2");
     let mut cap2 = capture();
     cap2.worker_binary_sha256 = Some(worker_stamp.clone());
-    let written2 = match persist_envelope_capture(&state2, &cap2, HOST_RUN_ID, "", None, None) {
-        CapturePersist::Written(path) => path,
-        other => panic!("expected Written, got {other:?}"),
-    };
+    let written2 =
+        match persist_envelope_capture(&state2, &cap2, HOST_RUN_ID, "", None, None, None, None) {
+            CapturePersist::Written(path) => path,
+            other => panic!("expected Written, got {other:?}"),
+        };
     let text2 = std::fs::read_to_string(&written2).expect("read persisted capture");
     assert!(
         !text2.contains("image_digest"),
@@ -1091,4 +1115,119 @@ fn e24_host_stamps_image_digest_preserves_worker_binary() {
         text2.contains(&format!("\"worker_binary_sha256\":\"{worker_stamp}\"")),
         "worker stamp still preserved: {text2}"
     );
+}
+
+/// E26 (PR-H5a full, v16): the host persist seam stamps
+/// repo/pin present-wins and the `oci_binary` regime
+/// unconditionally (overwriting an envelope-carried
+/// regime), preserving the worker binary stamp verbatim;
+/// absent threaded values stay absent.
+#[test]
+fn e26_host_stamps_repo_pin_and_regime_preserves_worker_binary() {
+    let worker_stamp = "a".repeat(64);
+    let acquired = format!("sha256:{}", "b".repeat(64));
+    let repo = format!("registry.example/worker@sha256:{}", "c".repeat(64));
+    let pin = format!("sha256:{}", "c".repeat(64));
+
+    let dir = tempdir("oci-tail-e26");
+    let state = dir.join("state");
+    std::fs::create_dir_all(&state).expect("mkdir state");
+    let mut cap = capture();
+    cap.worker_binary_sha256 = Some(worker_stamp.clone());
+    cap.execution_regime = Some("in_process".to_string());
+    let written = match persist_envelope_capture(
+        &state,
+        &cap,
+        HOST_RUN_ID,
+        "",
+        None,
+        Some(&acquired),
+        Some(&repo),
+        Some(&pin),
+    ) {
+        CapturePersist::Written(path) => path,
+        other => panic!("expected Written, got {other:?}"),
+    };
+    let text = std::fs::read_to_string(&written).expect("read persisted capture");
+    assert!(
+        text.contains(&format!("\"image_repo_digest\":\"{repo}\"")),
+        "host-stamped repo digest persists: {text}"
+    );
+    assert!(
+        text.contains(&format!("\"image_pin_digest\":\"{pin}\"")),
+        "host-stamped pin digest persists: {text}"
+    );
+    assert!(
+        text.contains("\"execution_regime\":\"oci_binary\""),
+        "seam is the regime authority (envelope value overwritten): {text}"
+    );
+    assert!(
+        text.contains(&format!("\"worker_binary_sha256\":\"{worker_stamp}\"")),
+        "worker stamp preserved verbatim: {text}"
+    );
+
+    let dir2 = tempdir("oci-tail-e26-absent");
+    let state2 = dir2.join("state2");
+    std::fs::create_dir_all(&state2).expect("mkdir state2");
+    let mut cap2 = capture();
+    cap2.worker_binary_sha256 = Some(worker_stamp.clone());
+    let written2 =
+        match persist_envelope_capture(&state2, &cap2, HOST_RUN_ID, "", None, None, None, None) {
+            CapturePersist::Written(path) => path,
+            other => panic!("expected Written, got {other:?}"),
+        };
+    let text2 = std::fs::read_to_string(&written2).expect("read persisted capture");
+    assert!(
+        !text2.contains("image_repo_digest") && !text2.contains("image_pin_digest"),
+        "absent threaded values stay absent, never guessed: {text2}"
+    );
+    assert!(
+        text2.contains("\"execution_regime\":\"oci_binary\""),
+        "regime stamped even with no image fields threaded: {text2}"
+    );
+}
+
+/// E26 malformed shapes: an envelope carrying malformed
+/// repo/pin/regime provenance rejects at intake and
+/// persists nothing.
+#[test]
+fn e26_malformed_provenance_shapes_reject_at_intake() {
+    let cases: Vec<(&str, String)> = vec![
+        (
+            "image_repo_digest",
+            "registry.example/worker@sha256:xyz".to_string(),
+        ),
+        ("image_repo_digest", format!("@sha256:{}", "c".repeat(64))),
+        ("image_pin_digest", "sha256:not-hex".to_string()),
+        ("image_pin_digest", "c".repeat(64)),
+        ("execution_regime", "in-process".to_string()),
+        ("execution_regime", String::new()),
+    ];
+    for (index, (field, value)) in cases.iter().enumerate() {
+        let mut envelope = envelope_value();
+        envelope["capture"][field] = serde_json::json!(value);
+        assert_rejected(
+            &tempdir(&format!("oci-tail-e26-malformed-{index}")),
+            &envelope,
+        );
+    }
+}
+
+/// E28a (PR-H5a matrix row 3): a v17-stamped envelope
+/// into the v16 intake gate rejects pre-parse — no
+/// field-level downgrade exists under exact equality.
+#[test]
+fn e28a_future_schema_envelope_rejects_at_intake() {
+    let mut envelope = envelope_value();
+    envelope["capture"]["capture_schema_version"] = serde_json::json!(CAPTURE_SCHEMA_VERSION + 1);
+    assert_rejected(&tempdir("oci-tail-e28a"), &envelope);
+}
+
+/// E28b (matrix row 4): a v15-stamped envelope into the
+/// v16 gate rejects likewise (mirror direction).
+#[test]
+fn e28b_stale_schema_envelope_rejects_at_intake() {
+    let mut envelope = envelope_value();
+    envelope["capture"]["capture_schema_version"] = serde_json::json!(CAPTURE_SCHEMA_VERSION - 1);
+    assert_rejected(&tempdir("oci-tail-e28b"), &envelope);
 }

@@ -1600,6 +1600,9 @@ fn run_row_folds_all_stage_usage() {
         system_template_sha256: String::new(),
         worker_binary_sha256: None,
         image_digest: None,
+        image_repo_digest: None,
+        image_pin_digest: None,
+        execution_regime: None,
     };
     let row = build_run_row(
         case,
