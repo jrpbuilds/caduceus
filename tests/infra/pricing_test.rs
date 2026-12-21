@@ -11,11 +11,11 @@ use std::path::Path;
 use std::time::Duration;
 
 use caduceus::config::{Config, RawEnv};
-use caduceus::infra::config::{review_usd_rates, UsdRateSource, UsdRates};
+use caduceus::infra::config::{review_usd_rates, UsdLongContextRates, UsdRateSource, UsdRates};
 use caduceus::llm::pricing::{
     fetch_pricing_cards, load_pricing_cache, maybe_refresh_pricing_cache, models_url,
     parse_pricing_cards, pricing_cache_path, reset_refresh_throttle_for_tests, store_pricing_cache,
-    CachedPricing, PRICING_CACHE_TTL_SECS,
+    CachedPricing, PRICING_CACHE_SCHEMA_VERSION, PRICING_CACHE_TTL_SECS,
 };
 use wiremock::matchers::{header, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -184,6 +184,7 @@ fn cache_round_trip_and_ttl_boundary() {
     let dir = tempfile::tempdir().expect("tempdir");
     let now = chrono::Utc::now().timestamp();
     let cache = CachedPricing {
+        schema_version: PRICING_CACHE_SCHEMA_VERSION,
         fetched_at_unix: now - PRICING_CACHE_TTL_SECS + 60,
         models: BTreeMap::from([("m".to_string(), card(1, 2, 3))]),
     };
@@ -191,6 +192,7 @@ fn cache_round_trip_and_ttl_boundary() {
     assert_eq!(load_pricing_cache(dir.path()), Some(cache.clone()));
     assert!(cache.is_fresh(now), "inside TTL reads fresh");
     let stale = CachedPricing {
+        schema_version: PRICING_CACHE_SCHEMA_VERSION,
         fetched_at_unix: now - PRICING_CACHE_TTL_SECS - 60,
         ..cache
     };
@@ -215,6 +217,141 @@ fn corrupt_cache_reads_as_absent() {
         load_pricing_cache(Path::new("/nonexistent-pricing-dir")),
         None
     );
+}
+
+#[test]
+fn pre_versioning_cache_loads_with_version_zero() {
+    // Files written before #832 carry no schema_version: they
+    // decode as version 0 with every entry salvaged.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let body = serde_json::json!({
+        "fetched_at_unix": 1_700_000_000_i64,
+        "models": {
+            "m": {"input_nano": 1, "cache_read_nano": 2, "output_nano": 3}
+        }
+    })
+    .to_string();
+    std::fs::write(pricing_cache_path(dir.path()), body).expect("write");
+    let loaded = load_pricing_cache(dir.path()).expect("pre-versioning cache loads");
+    assert_eq!(loaded.schema_version, 0);
+    assert_eq!(loaded.fetched_at_unix, 1_700_000_000);
+    assert_eq!(loaded.models.get("m"), Some(&card(1, 2, 3)));
+}
+
+#[test]
+fn cache_decode_salvages_good_entries_past_bad_ones() {
+    // #832: unknown card fields are tolerated on the cache
+    // path, and one malformed entry never discards the rest.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let body = serde_json::json!({
+        "schema_version": PRICING_CACHE_SCHEMA_VERSION,
+        "fetched_at_unix": 1_700_000_000_i64,
+        "models": {
+            "good": {"input_nano": 1, "cache_read_nano": 2, "output_nano": 3,
+                     "some_future_field": true},
+            "bad-missing-output": {"input_nano": 1, "cache_read_nano": 2},
+            "bad-leg-type": {"input_nano": "x", "cache_read_nano": 2, "output_nano": 3},
+            "also-good": {"input_nano": 4, "cache_read_nano": 5, "output_nano": 6,
+                          "cache_write_nano": 7}
+        }
+    })
+    .to_string();
+    std::fs::write(pricing_cache_path(dir.path()), body).expect("write");
+    let loaded = load_pricing_cache(dir.path()).expect("salvage loads");
+    assert_eq!(loaded.models.len(), 2, "only the two good entries survive");
+    assert_eq!(loaded.models.get("good"), Some(&card(1, 2, 3)));
+    let also = loaded.models.get("also-good").expect("second good entry");
+    assert_eq!(also.cache_write_nano, Some(7));
+}
+
+#[test]
+fn cache_decode_long_context_tier_semantics() {
+    // Tier decode tolerates unknown fields, but a present
+    // malformed tier skips the whole entry: base-leg fallback
+    // would under-count long-context spend against the
+    // ceiling. Explicit `null` tiers and legs read as unset,
+    // matching how `store_pricing_cache` writes them.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let body = serde_json::json!({
+        "schema_version": PRICING_CACHE_SCHEMA_VERSION,
+        "fetched_at_unix": 1_700_000_000_i64,
+        "models": {
+            "tier-unknown-field": {
+                "input_nano": 1, "cache_read_nano": 2, "output_nano": 3,
+                "long_context": {"threshold_tokens": 1000, "input_nano": 10,
+                                 "cache_write_nano": null, "future_leg": true}
+            },
+            "tier-missing-threshold": {
+                "input_nano": 1, "cache_read_nano": 2, "output_nano": 3,
+                "long_context": {"input_nano": 10}
+            },
+            "tier-bad-leg-type": {
+                "input_nano": 1, "cache_read_nano": 2, "output_nano": 3,
+                "long_context": {"threshold_tokens": 1000, "input_nano": "x"}
+            },
+            "tier-null": {
+                "input_nano": 4, "cache_read_nano": 5, "output_nano": 6,
+                "long_context": null
+            }
+        }
+    })
+    .to_string();
+    std::fs::write(pricing_cache_path(dir.path()), body).expect("write");
+    let loaded = load_pricing_cache(dir.path()).expect("tier cache loads");
+    assert_eq!(
+        loaded.models.len(),
+        2,
+        "only the valid-tier entries survive"
+    );
+    let tiered = loaded
+        .models
+        .get("tier-unknown-field")
+        .expect("unknown tier field tolerated");
+    assert_eq!(
+        tiered.long_context,
+        Some(UsdLongContextRates {
+            threshold_tokens: 1000,
+            input_nano: Some(10),
+            ..Default::default()
+        })
+    );
+    let plain = loaded.models.get("tier-null").expect("null tier kept");
+    assert_eq!(plain.long_context, None);
+}
+
+#[test]
+fn future_schema_version_is_refused() {
+    // A future version's leg meanings are unknown to this
+    // binary; salvaging them would feed ceiling enforcement
+    // unchecked rates, so the file reads as absent.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let body = serde_json::json!({
+        "schema_version": 999,
+        "fetched_at_unix": 1_700_000_000_i64,
+        "models": {
+            "m": {"input_nano": 1, "cache_read_nano": 2, "output_nano": 3}
+        }
+    })
+    .to_string();
+    std::fs::write(pricing_cache_path(dir.path()), body).expect("write");
+    assert_eq!(load_pricing_cache(dir.path()), None);
+}
+
+#[test]
+fn stored_cache_carries_current_schema_version() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cache = CachedPricing::new(
+        1_700_000_000,
+        BTreeMap::from([("m".to_string(), card(1, 2, 3))]),
+    );
+    store_pricing_cache(dir.path(), &cache).expect("store");
+    let text = std::fs::read_to_string(pricing_cache_path(dir.path())).expect("read back");
+    let raw: serde_json::Value = serde_json::from_str(&text).expect("json");
+    assert_eq!(
+        raw.get("schema_version").and_then(|v| v.as_u64()),
+        Some(u64::from(PRICING_CACHE_SCHEMA_VERSION))
+    );
+    assert_eq!(load_pricing_cache(dir.path()), Some(cache));
 }
 
 // ---------- load-time resolution ----------
@@ -254,6 +391,7 @@ fn load_with_cache(
 
 fn fresh_cache(models: BTreeMap<String, UsdRates>) -> CachedPricing {
     CachedPricing {
+        schema_version: PRICING_CACHE_SCHEMA_VERSION,
         fetched_at_unix: chrono::Utc::now().timestamp(),
         models,
     }
@@ -301,6 +439,7 @@ fn override_beats_fetched_and_fetched_fills_gap() {
 fn stale_cache_still_resolves_with_ceiling() {
     let stale_at = chrono::Utc::now().timestamp() - 10 * 86_400;
     let cache = CachedPricing {
+        schema_version: PRICING_CACHE_SCHEMA_VERSION,
         fetched_at_unix: stale_at,
         models: BTreeMap::from([
             ("finder-model".to_string(), card(1, 2, 3)),
@@ -397,6 +536,7 @@ async fn tick_refresh_fetches_stale_cache_and_keeps_it_on_failure() {
     std::fs::create_dir_all(&state_dir).expect("state dir");
     // Stale cache from 10 days ago binds until refreshed.
     let stale = CachedPricing {
+        schema_version: PRICING_CACHE_SCHEMA_VERSION,
         fetched_at_unix: chrono::Utc::now().timestamp() - 10 * 86_400,
         models: BTreeMap::from([("finder-model".to_string(), card(1, 1, 1))]),
     };
@@ -478,6 +618,7 @@ async fn tick_refresh_applies_fetched_cards_to_in_memory_map() {
     std::fs::create_dir_all(&state_dir).expect("state dir");
     // Stale cache binds at load (both stage models, junk rates).
     let stale = CachedPricing {
+        schema_version: PRICING_CACHE_SCHEMA_VERSION,
         fetched_at_unix: chrono::Utc::now().timestamp() - 10 * 86_400,
         models: BTreeMap::from([
             ("finder-model".to_string(), card(1, 1, 1)),
@@ -618,6 +759,7 @@ async fn tick_refresh_persist_failure_applies_fetched_and_throttles() {
     let state_dir = dir.path().join("state");
     std::fs::create_dir_all(&state_dir).expect("state dir");
     let stale = CachedPricing {
+        schema_version: PRICING_CACHE_SCHEMA_VERSION,
         fetched_at_unix: chrono::Utc::now().timestamp() - 10 * 86_400,
         models: BTreeMap::from([("finder-model".to_string(), card(1, 1, 1))]),
     };
