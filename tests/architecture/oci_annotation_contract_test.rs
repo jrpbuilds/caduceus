@@ -1,7 +1,8 @@
 //! OCI manifest-annotation contract for the published worker images.
 //!
 //! Issue #857: both images published by `release-worker-image.yml`
-//! (`caduceus-worker-reference` and `caduceus-worker` v3) must carry
+//! (`caduceus-worker-reference` and `caduceus-worker` v3, jobs
+//! `publish`/`publish-worker`) must carry
 //! manifest annotations so registry consumers can identify version,
 //! revision, and base image from the manifest alone. This file pins
 //! the static contract:
@@ -18,6 +19,9 @@
 //!    (annotations live on the manifest, not in config labels).
 //! 6. Both image READMEs document the buildx (OCI) manual publish
 //!    path and label plain `docker push` Docker-format/non-canonical.
+//!    Counts below are sliced to the two #857 jobs: the later
+//!    `publish-lab` job (#927) carries the same annotation pattern
+//!    under its own contract (`lab_image_contract_test`).
 //! 7. `created` derives from `SOURCE_DATE_EPOCH` (else the source
 //!    commit time), never the build wall clock (Q-P5-11).
 
@@ -55,6 +59,35 @@ fn count_occurrences(haystack: &str, needle: &str) -> usize {
     haystack.matches(needle).count()
 }
 
+/// The two #857 worker publish jobs' workflow text, concatenated.
+/// Whole-file counts cannot be used: `publish-lab` (#927) carries
+/// the same annotation/assert strings, so job-slice first.
+fn worker_jobs_text(workflow: &str) -> String {
+    let mut bounds: Vec<(usize, &str)> = ["publish", "publish-worker", "publish-lab"]
+        .iter()
+        .filter_map(|job| {
+            workflow
+                .find(&format!("\n  {job}:\n"))
+                .map(|at| (at, *job))
+        })
+        .collect();
+    bounds.sort_by_key(|(at, _)| *at);
+    let mut text = String::new();
+    for (i, (at, job)) in bounds.iter().enumerate() {
+        if *job == "publish-lab" {
+            continue;
+        }
+        let end = bounds.get(i + 1).map_or(workflow.len(), |(next, _)| *next);
+        text.push_str(&workflow[*at..end]);
+        text.push('\n');
+    }
+    assert!(
+        text.contains("publish-worker:"),
+        "both #857 publish jobs must be present to slice"
+    );
+    text
+}
+
 /// Extract `(name, digest)` from the single `FROM <name>@<digest>`
 /// line of a Containerfile.
 fn from_pin(containerfile: &str) -> (String, String) {
@@ -75,21 +108,22 @@ fn from_pin(containerfile: &str) -> (String, String) {
 #[test]
 fn both_publish_jobs_annotate_all_nine_keys() {
     let workflow = read_repo_file(WORKFLOW);
+    let jobs = worker_jobs_text(&workflow);
     assert_eq!(
-        count_occurrences(&workflow, "annotations: |"),
+        count_occurrences(&jobs, "annotations: |"),
         2,
         "both publish jobs must pass an annotations block"
     );
     for key in ANNOTATION_KEYS {
         let needle = format!("org.opencontainers.image.{key}=");
         assert_eq!(
-            count_occurrences(&workflow, &needle),
+            count_occurrences(&jobs, &needle),
             2,
             "annotation {needle} must appear once per publish job"
         );
     }
     assert!(
-        workflow.contains("org.opencontainers.image.licenses=MIT"),
+        jobs.contains("org.opencontainers.image.licenses=MIT"),
         "licenses annotation must record the repository license (MIT)"
     );
 }
@@ -114,18 +148,19 @@ fn base_annotations_match_containerfile_from_pins() {
 #[test]
 fn provenance_retained_and_sbom_deferral_recorded() {
     let workflow = read_repo_file(WORKFLOW);
+    let jobs = worker_jobs_text(&workflow);
     assert_eq!(
-        count_occurrences(&workflow, "provenance: mode=max"),
+        count_occurrences(&jobs, "provenance: mode=max"),
         2,
         "SLSA provenance attestation must stay enabled in both jobs"
     );
     assert_eq!(
-        count_occurrences(&workflow, "SBOM attestation deferred (#857 decision)"),
+        count_occurrences(&jobs, "SBOM attestation deferred (#857 decision)"),
         2,
         "the SBOM deferral decision must be recorded in both jobs"
     );
     assert_eq!(
-        count_occurrences(&workflow, "sbom: false"),
+        count_occurrences(&jobs, "sbom: false"),
         2,
         "SBOM stays explicitly off until the recorded decision changes"
     );
@@ -134,8 +169,9 @@ fn provenance_retained_and_sbom_deferral_recorded() {
 #[test]
 fn assert_step_verifies_published_digest_before_echo() {
     let workflow = read_repo_file(WORKFLOW);
+    let jobs = worker_jobs_text(&workflow);
     assert_eq!(
-        count_occurrences(&workflow, "Assert manifest annotations on published digest"),
+        count_occurrences(&jobs, "Assert manifest annotations on published digest"),
         2,
         "both publish jobs must assert annotations on the published digest"
     );
@@ -147,14 +183,19 @@ fn assert_step_verifies_published_digest_before_echo() {
         workflow.contains("::error::"),
         "assert step must fail loudly with ::error:: on a missing annotation"
     );
-    // Per-job ordering: slice at the publish-worker boundary so
-    // each job's assert is checked against its own echo/append
-    // steps (whole-file first occurrences are both in the
-    // reference job and would leave the worker job unchecked).
+    // Per-job ordering: slice at the publish-worker boundary (and
+    // bound the worker job at publish-lab when present) so each
+    // job's assert is checked against its own echo/append steps
+    // (whole-file first occurrences are both in the reference job
+    // and would leave the worker job unchecked).
     let split_at = workflow
         .find("\n  publish-worker:\n")
         .expect("publish-worker job present");
+    let worker_end = workflow[split_at..]
+        .find("\n  publish-lab:\n")
+        .map_or(workflow.len(), |rel| split_at + rel);
     let (reference_job, worker_job) = workflow.split_at(split_at);
+    let worker_job = &worker_job[..worker_end - split_at];
     for (job, text, echo, append) in [
         (
             "publish",
@@ -208,8 +249,9 @@ fn containerfile_labels_stay_the_existing_three_keys() {
 #[test]
 fn created_derives_from_source_date_epoch_not_wall_clock() {
     let workflow = read_repo_file(WORKFLOW);
+    let jobs = worker_jobs_text(&workflow);
     assert_eq!(
-        count_occurrences(&workflow, "git log -1 --format=%ct"),
+        count_occurrences(&jobs, "git log -1 --format=%ct"),
         2,
         "both jobs must fall back to the source commit time for `created`"
     );
