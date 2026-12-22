@@ -169,6 +169,16 @@ configuration untouched."
         #[arg(long)]
         dry_run: bool,
     },
+    /// Print recent daemon log lines from the configured log file
+    /// (P6-1/L9 port of the former chat-only `logs` surface).
+    Logs {
+        /// Number of trailing lines to print.
+        #[arg(long, default_value_t = 100)]
+        lines: usize,
+        /// Keep printing lines as they are appended (Ctrl-C stops).
+        #[arg(long, short = 'f')]
+        follow: bool,
+    },
 }
 
 /// Nested subcommand for `caduceus queue`.

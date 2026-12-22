@@ -44,7 +44,10 @@ pub use push::*;
 pub use reconcile::*;
 pub use voice::*;
 
-pub use crate::finalize::voice::{
+// P6-1 severance: the voice validators now live keeper-side in
+// `crate::github::client::voice`; re-exported here until the
+// finalize module is deleted at P6-2.
+pub use crate::github::client::voice::{
     terminal_from_voice, validate_comment, validate_pr_body, validate_pr_title,
     validate_public_text,
 };

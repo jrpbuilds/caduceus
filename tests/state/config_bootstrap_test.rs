@@ -117,14 +117,12 @@ fn readiness_diagnostics_populated() {
     let (report, _) =
         caduceus::status::build_report(&state_dir, "json").expect("build report with readiness");
     let readiness = report.readiness.expect("readiness should be Some");
-    assert!(readiness.contains_key("bridge"), "bridge key missing");
-    assert!(readiness.contains_key("harness"), "harness key missing");
+    assert!(readiness.contains_key("worker"), "worker key missing");
     assert!(readiness.contains_key("provider"), "provider key missing");
-    // With no bridge file, both should be "missing"
-    assert_eq!(readiness.get("bridge").map(String::as_str), Some("missing"));
+    // No worker script argument configured: probe not applicable.
     assert_eq!(
-        readiness.get("harness").map(String::as_str),
-        Some("missing")
+        readiness.get("worker").map(String::as_str),
+        Some("not-applicable")
     );
     assert_eq!(
         readiness.get("provider").map(String::as_str),
@@ -133,27 +131,34 @@ fn readiness_diagnostics_populated() {
 }
 
 #[test]
-fn readiness_diagnostics_bridge_present() {
+fn readiness_diagnostics_worker_arg_present_and_missing() {
     let root = tempdir("ac05-readiness-present");
     let state_dir = root.join("caduceus-state");
     std::fs::create_dir_all(&state_dir).expect("create state dir");
 
-    // Create the bridge file at the expected location
-    let bridge_dir = state_dir.parent().unwrap().join("caduceus");
-    std::fs::create_dir_all(&bridge_dir).expect("create caduceus dir");
-    write(
-        &bridge_dir.join("worker-bridge.py"),
-        "#!/usr/bin/env python3\n",
-    );
+    // Any worker script path probes the same way (P6-1/L7) —
+    // deliberately not the old privileged bridge filename.
+    let script = root.join("my-worker.py");
+    write(&script, "#!/usr/bin/env python3\n");
 
-    let (report, _) =
-        caduceus::status::build_report(&state_dir, "json").expect("build report with readiness");
+    let (report, _) = caduceus::status::build_report_with_worker_arg(
+        &state_dir,
+        "json",
+        Some(script.to_str().expect("script path utf8")),
+    )
+    .expect("build report with readiness");
     let readiness = report.readiness.expect("readiness should be Some");
-    assert_eq!(readiness.get("bridge").map(String::as_str), Some("present"));
-    assert_eq!(
-        readiness.get("harness").map(String::as_str),
-        Some("present")
-    );
+    assert_eq!(readiness.get("worker").map(String::as_str), Some("present"));
+
+    let missing = root.join("no-such-worker.py");
+    let (report, _) = caduceus::status::build_report_with_worker_arg(
+        &state_dir,
+        "json",
+        Some(missing.to_str().expect("missing path utf8")),
+    )
+    .expect("build report with readiness");
+    let readiness = report.readiness.expect("readiness should be Some");
+    assert_eq!(readiness.get("worker").map(String::as_str), Some("missing"));
 }
 
 #[test]
@@ -401,14 +406,13 @@ fn raw_env_from_process_env_handles_unset_vars() {
 // StatusReport: schema version bump
 
 #[test]
-fn status_schema_version_bumped_to_7_6_0() {
-    // 7.9.0 lands `doctor.disk_classes` and
-    // `doctor.processor_log_degraded` on `StatusReport` so the
-    // doctor disk/log diagnostics are visible from
-    // `caduceus status`.
+fn status_schema_version_bumped_to_7_10_0() {
+    // 7.10.0 retires the readiness `bridge`/`harness` keys in
+    // favour of `worker` (present/missing/not-applicable) for
+    // `caduceus status --json` consumers (P6-1/L7).
     assert_eq!(
         caduceus::status::STATUS_SCHEMA_VERSION,
-        "7.9.0",
-        "schema version should be 7.9.0 for doctor disk/log fields"
+        "7.10.0",
+        "schema version should be 7.10.0 for the readiness worker key"
     );
 }

@@ -6,7 +6,6 @@ use chrono::{DateTime, Utc};
 use crate::daemon::display::{self, DisplayStyle};
 use crate::infra::error::{CaduceusError, CaduceusResult};
 
-use super::build::build_report;
 use super::render_interactive::render_human_interactive;
 use super::render_plain::render_human_plain;
 use super::types::{StatusDiagnostic, StatusReport};
@@ -202,14 +201,18 @@ pub fn render_json(report: &StatusReport) -> CaduceusResult<String> {
 /// format, and maps the returned diagnostic to the
 /// correct process exit code per `RUN-005`.
 ///
-/// `state_backend` is forwarded to [`super::build::build_report`] so
-/// review phase counts use the same backend as the daemon.
+/// `state_backend` and `worker_arg` are forwarded to
+/// [`super::build::build_report_with_worker_arg`] so review phase
+/// counts use the same backend as the daemon and the readiness
+/// probe reads the configured worker script argument.
 pub fn report(
     state_dir: &Path,
     state_backend: &str,
+    worker_arg: Option<&str>,
     json: bool,
 ) -> CaduceusResult<(String, Option<StatusDiagnostic>)> {
-    let (report, diagnostic) = build_report(state_dir, state_backend)?;
+    let (report, diagnostic) =
+        super::build::build_report_with_worker_arg(state_dir, state_backend, worker_arg)?;
     if json {
         // The JSON output embeds the diagnostic as a
         // top-level string so consumers can detect the

@@ -29,6 +29,7 @@ caduceus migrate-state --to-sqlite [--dry-run]
 caduceus migrate-state --rebuild-incremental-vacuum [--dry-run]
 caduceus migrate-state --full-vacuum [--dry-run]
 caduceus setup [--dry-run]
+caduceus logs [--lines N] [--follow]
 ```
 
 ## Conventions
@@ -49,6 +50,7 @@ caduceus setup [--dry-run]
 | `run` | `0` Processed / Idle / Cancelled; `1` Failed. Under `--loop`: transient tick failures retry in-process; only terminal or deterministic local/remote tick errors, or a continuous 60-minute streak of failed ticks, exit `1` |
 | `status` | `0` valid state; `1` corrupt state or queue; `2` no state |
 | `doctor` | `0`; `1` when the readiness verdict is `Unavailable`, or (`--config-check`) when 3.0 migration findings exist. With `--llm-probe`: `0` probe passed, `1` probe failed (see the probe exit table in the doctor section), `2` probe config fault |
+| `logs` | `0` on success; `1` on config or log-file error |
 | all others | `0` on success; non-zero on error |
 
 ## run
@@ -84,7 +86,9 @@ Report daemon state: issue-queue phase counts, **review-queue phase counts**
 fresh/stale within 90s), recent errors, and last tick. When workers are live
 and the current tick has not finished, human output annotates that
 finished/outcome describe the last *completed* tick. `--json` prints the
-machine-readable report (`version` currently `7.9.0`). Exits
+machine-readable report (`version` currently `7.10.0`); its `readiness`
+map carries `worker` (`present` / `missing` / `not-applicable`) for the
+configured worker script argument (argv[1]). Exits
 `2` when no state exists yet, `1` on corrupt state or queue, `0` otherwise.
 
 ## doctor [--json] [--skip-canary] [--canary-image IMG] [--canary-command CMD] [--config-check] [--config PATH] [--llm-probe] [--record-thinking CLASS]
@@ -369,3 +373,14 @@ Generate minimal non-secret configuration. Writes the standalone config
 under `~/.config/caduceus/config.yaml`; refuses when `$CADUCEUS_CONFIG` is
 set, and leaves an existing file untouched. `--dry-run` prints the planned
 action without writing.
+
+## logs [--lines N] [--follow]
+
+Print the last `N` lines (default 100) of the configured daemon log
+(`log_path`, default `<state_dir>/processor.log`). `--follow` keeps
+printing lines as they are appended (Ctrl-C stops). Exits `1` when the
+config cannot be resolved or the log file cannot be read. (P6-1/L9 port
+of the former chat-only `logs` surface; the companion freshness check
+ships as the informational `tick_freshness` field on `doctor --json` —
+last-tick age from `last_tick_started`, stale at 1800s or more — and
+never affects the readiness verdict.)

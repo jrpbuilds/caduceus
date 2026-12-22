@@ -7,8 +7,10 @@
 //! 1. The configured ``worker_command`` is non-empty.
 //! 2. The worker executable resolves through the daemon's PATH
 //!    lookup (absolute path or ``which`` lookup).
-//! 3. When the second argument names the bundled
-//!    ``worker-bridge.py`` template, that file is readable.
+//! 3. When the second argument is a path-like worker script
+//!    argument (contains a path separator), that file is readable.
+//!    (P6-1/L8: genericised from the former bundled-bridge filename
+//!    special case — no filename is privileged.)
 //! 4. ``git`` is on PATH (the daemon shells out to it for
 //!    commit/push/fetch).
 //! 5. The state-dir and workdir-base parents are writable (the
@@ -37,8 +39,9 @@ pub enum CheckOutcome {
     WorkerCommandEmpty,
     /// The configured worker executable could not be resolved.
     WorkerCommandUnresolved { looked_for: String },
-    /// The bundled bridge file is missing or unreadable.
-    BridgeUnreadable { path: PathBuf },
+    /// The worker script argument (argv[1]) is missing or
+    /// unreadable.
+    WorkerArgUnreadable { path: PathBuf },
     /// ``git`` is not on the daemon's PATH.
     GitMissing,
     /// A parent directory of the state dir or workdir base is
@@ -63,8 +66,8 @@ impl CheckOutcome {
             CheckOutcome::WorkerCommandUnresolved { looked_for } => {
                 format!("worker executable could not be resolved: {looked_for}")
             }
-            CheckOutcome::BridgeUnreadable { path } => {
-                format!("bundled bridge is unreadable: {}", path.display())
+            CheckOutcome::WorkerArgUnreadable { path } => {
+                format!("worker script argument is unreadable: {}", path.display())
             }
             CheckOutcome::GitMissing => "git executable not on PATH".to_string(),
             CheckOutcome::DirNotWritable { path } => {
@@ -99,14 +102,14 @@ pub fn preflight(cfg: &Config, path_env: &str) -> CaduceusResult<CheckOutcome> {
         }
     };
 
-    // 3. Bundled bridge readability check (only when the second
-    // argument names the canonical template).
+    // 3. Worker script readability check (only when the second
+    // argument is path-like; P6-1/L8 genericised — any filename).
     if let Some(arg) = cfg.worker_command.get(1) {
-        if arg.ends_with("worker-bridge.py") {
-            match check_bridge_readable(&resolved, arg) {
+        if arg.contains('/') || arg.contains('\\') {
+            match check_worker_arg_readable(&resolved, arg) {
                 Ok(()) => {}
                 Err(_) => {
-                    return Ok(CheckOutcome::BridgeUnreadable {
+                    return Ok(CheckOutcome::WorkerArgUnreadable {
                         path: PathBuf::from(arg),
                     });
                 }
@@ -248,14 +251,14 @@ pub fn process_groups_supported() -> bool {
     }
 }
 
-/// Read one byte from *bridge_arg* as a cheap "can we read" probe.
+/// Read one byte from *arg* as a cheap "can we read" probe.
 /// Public so the pre-flight tests can drive it directly without
 /// having to compose a full [`Config`].
-pub fn check_bridge_readable(_executable: &Path, bridge_arg: &str) -> CaduceusResult<()> {
-    let p = PathBuf::from(bridge_arg);
+pub fn check_worker_arg_readable(_executable: &Path, arg: &str) -> CaduceusResult<()> {
+    let p = PathBuf::from(arg);
     if !p.is_file() {
         return Err(CaduceusError::Config(format!(
-            "worker bridge path is not a regular file: {}",
+            "worker argument path is not a regular file: {}",
             p.display()
         )));
     }

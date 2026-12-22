@@ -5,9 +5,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::github::Client;
 
+use crate::github::client::voice::{terminal_from_voice, validate_pr_body, validate_pr_title};
 use crate::github::issue::IssueKey;
 use crate::infra::config::Config;
-use crate::infra::error::{CaduceusError, CaduceusResult, VoiceError};
+use crate::infra::error::CaduceusResult;
 use crate::worker::WorkerResult;
 
 use sha2::{Digest, Sha256};
@@ -42,21 +43,6 @@ pub fn generate_operation_id(run_id: &str, stage: &str) -> String {
     hasher.update(stage.as_bytes());
     hex::encode(hasher.finalize())
 }
-
-/// Default outbound-comment max bytes when the operator has not
-/// overridden the limit. GitHub caps comment bodies at 65 536 bytes
-/// in API v3; the daemon defaults to the same number so a comment
-/// that passes the validator will not be truncated server-side.
-pub const DEFAULT_COMMENT_MAX_BYTES: usize = 65_536;
-
-/// Default PR body max bytes. The daemon defaults to 65 536 bytes
-/// (GitHub's documented limit for the body parameter).
-pub const DEFAULT_PR_BODY_MAX_BYTES: usize = 65_536;
-
-/// Default PR title max bytes. The validator defaults to 256 bytes
-/// (a generous limit that still leaves headroom under GitHub's
-/// 256-character cap for rendered titles).
-pub const DEFAULT_PR_TITLE_MAX_BYTES: usize = 256;
 
 /// Finalized result handed to the daemon by the worker.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -163,64 +149,6 @@ pub struct FinalizeOutcome {
     pub pr_url: Option<String>,
 }
 
-/// Validate *text* against the public-voice rule.
-///
-/// * Every configured forbidden term is matched against *text* with
-///   case-insensitive Unicode substring semantics. The first
-///   matching term's lowercase form is captured in the
-///   [`VoiceError::Forbidden { found }`] payload so the operator
-///   can update the allowlist.
-/// * The byte length of *text* must not exceed *limit_bytes*. The
-///   check runs *after* the substring check so a long body that
-///   also contains a forbidden term is reported as `Forbidden`
-///   (the more actionable reason for the operator).
-///
-/// This is the single entry point that every outbound mutation
-/// helper must call. The function is intentionally synchronous and
-/// pure so tests can drive it without touching the filesystem or
-/// the network.
-pub fn validate_public_text(
-    text: &str,
-    cfg: &Config,
-    limit_bytes: usize,
-) -> Result<(), VoiceError> {
-    if let Some(found) = first_forbidden_term(text, &cfg.comment_forbidden_strings) {
-        return Err(VoiceError::Forbidden { found });
-    }
-    if text.len() > limit_bytes {
-        return Err(VoiceError::TooLong { limit: limit_bytes });
-    }
-    Ok(())
-}
-
-/// Return the first configured forbidden term that matches *text*,
-/// normalised to lowercase. Returns `None` when no term matches.
-pub fn first_forbidden_term(text: &str, forbidden: &[String]) -> Option<String> {
-    let lower = text.to_lowercase();
-    forbidden
-        .iter()
-        .find(|term| !term.is_empty() && lower.contains(&term.to_lowercase()))
-        .map(|t| t.to_lowercase())
-}
-
-/// Convenience wrapper: validate a PR title. Uses the documented
-/// 256-byte default unless *limit_bytes* overrides it.
-pub fn validate_pr_title(text: &str, cfg: &Config) -> Result<(), VoiceError> {
-    validate_public_text(text, cfg, DEFAULT_PR_TITLE_MAX_BYTES)
-}
-
-/// Convenience wrapper: validate a PR body. Uses 65 536-byte
-/// default unless *limit_bytes* overrides it.
-pub fn validate_pr_body(text: &str, cfg: &Config) -> Result<(), VoiceError> {
-    validate_public_text(text, cfg, DEFAULT_PR_BODY_MAX_BYTES)
-}
-
-/// Convenience wrapper: validate a generic GitHub comment. Uses the
-/// 65 536-byte default unless *limit_bytes* overrides it.
-pub fn validate_comment(text: &str, cfg: &Config) -> Result<(), VoiceError> {
-    validate_public_text(text, cfg, DEFAULT_COMMENT_MAX_BYTES)
-}
-
 impl std::fmt::Debug for FinalizeContext {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         // The GitHub client is shared across phases; printing its
@@ -238,36 +166,6 @@ impl std::fmt::Debug for FinalizeContext {
             .finish()
     }
 }
-/// Helper for the structured logger: emit a single line that names
-/// the configured forbidden term that was matched, but only when
-/// the term itself is not sensitive. The current contract denies
-/// *all* configured terms from logging — operators who need a less
-/// strict log should configure the allowlist directly. The
-/// returned string is the empty string for the "do not log" case.
-pub fn log_safe_term_match(found: &str) -> &str {
-    // The contract currently treats every configured term as safe
-    // to log (the term itself is operator-supplied; nothing secret
-    // leaks). This function exists so a future tightening of the
-    // policy has a single point to update.
-    let _ = found;
-    found
-}
-
-/// Map a [`VoiceError`] to a [`CaduceusError::Cancelled`]-style
-/// terminal error. The queue's retry-or-fail logic treats this as
-/// a hard failure (no retry). Used by the finalization helpers
-/// when they receive a `VoiceError::Forbidden` or `VoiceError::TooLong`.
-pub fn terminal_from_voice(err: VoiceError) -> CaduceusError {
-    match err {
-        VoiceError::Forbidden { found } => {
-            CaduceusError::Other(format!("public-voice: forbidden term matched: {found:?}"))
-        }
-        VoiceError::TooLong { limit } => {
-            CaduceusError::Other(format!("public-voice: text exceeds limit of {limit} bytes"))
-        }
-    }
-}
-
 // Public-voice-driven PR body and title rendering
 
 /// Hard cap on the rendered PR body in bytes. The daemon

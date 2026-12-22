@@ -1,5 +1,15 @@
 # Release Notes
 
+## Unreleased — 3.0 development
+
+### Default state directory moved (P6-1/L5)
+
+Configs without an explicit `state_dir` now default to
+`~/.local/state/caduceus` instead of `~/.hermes/caduceus-state`.
+Operators who relied on the old default must either set `state_dir`
+explicitly or move their state directory; an explicit `state_dir`
+is unaffected.
+
 ## 1.0.0 (in-tree, 2026-08-08) — Auto Review available, Investigation deprecated
 
 Version 1.0.0 was finalized in-tree on 2026-08-08 and never published as a

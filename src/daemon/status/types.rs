@@ -59,7 +59,7 @@ pub struct StatusReport {
     /// the metadata file. The CLI refuses to start a tick in
     /// that mode; the operator must clear the marker.
     pub state_corrupt: bool,
-    /// Readiness diagnostics: bridge/harness/provider status.
+    /// Readiness diagnostics: worker-argument/provider status.
     pub readiness: Option<BTreeMap<String, String>>,
     /// Pool state: "idle", "active(n)", "saturated", or "draining".
     pub pool_state: Option<String>,
@@ -148,6 +148,10 @@ pub struct LiveWorker {
 /// Schema version. Bumped when a new field is added so
 /// the `--json` consumer can detect the version.
 ///
+/// 7.10.0 — readiness keys `bridge`/`harness` retired in
+/// favour of `worker` (`present`/`missing`/`not-applicable`)
+/// for the configured worker argv[1] (P6-1/L7).
+///
 /// 7.9.0 — added `doctor.disk_classes` (per-class artefact
 /// bytes) and `doctor.processor_log_degraded` so status
 /// surfaces the doctor disk/log diagnostics without opening
@@ -166,7 +170,7 @@ pub struct LiveWorker {
 /// is additive: the section is omitted from the human
 /// output when empty, and the JSON array is always
 /// present (empty array on a healthy state).
-pub const STATUS_SCHEMA_VERSION: &str = "7.9.0";
+pub const STATUS_SCHEMA_VERSION: &str = "7.10.0";
 
 /// Staleness threshold for live workers. A heartbeat
 /// older than this is reported as `stale` rather than

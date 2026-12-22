@@ -153,6 +153,82 @@ pub struct GithubAppDiagnostic {
     pub detail: String,
 }
 
+/// Tick-freshness diagnostic (P6-1/L9 port of the former
+/// chat-only "has it run recently?" check, rulings Q4=A).
+/// Informational like the canary: never part of the mandatory
+/// verdict. `age_seconds` measures from the last tick start
+/// (the deleted Python surface used `last_tick_started`); the
+/// report is stale at or beyond
+/// [`TICK_FRESHNESS_STALE_SECONDS`].
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct TickFreshnessReport {
+    pub last_tick_started_at: Option<DateTime<Utc>>,
+    pub last_tick_finished_at: Option<DateTime<Utc>>,
+    pub age_seconds: Option<i64>,
+    pub stale: bool,
+}
+
+/// Age (seconds since the last tick started) at which the
+/// freshness diagnostic turns stale. Matches the deleted
+/// Python surface's `_TICK_FRESH_FAIL_SECONDS` (30 minutes).
+pub const TICK_FRESHNESS_STALE_SECONDS: i64 = 1800;
+
+impl TickFreshnessReport {
+    /// One-line human summary for `doctor` text output.
+    pub fn describe(&self) -> String {
+        match self.age_seconds {
+            Some(age) if self.stale => format!(
+                "STALE — last tick started {age}s ago (threshold \
+                 {TICK_FRESHNESS_STALE_SECONDS}s)"
+            ),
+            Some(age) => format!("fresh — last tick started {age}s ago"),
+            None => "no tick recorded yet".to_string(),
+        }
+    }
+}
+
+/// Pure freshness computation from tick timestamps (doctor seam:
+/// pin-tested without filesystem access).
+pub fn tick_freshness_at(
+    last_tick_started_at: Option<DateTime<Utc>>,
+    last_tick_finished_at: Option<DateTime<Utc>>,
+    now: DateTime<Utc>,
+) -> TickFreshnessReport {
+    let age_seconds =
+        last_tick_started_at.map(|started| now.signed_duration_since(started).num_seconds().max(0));
+    let stale = matches!(age_seconds, Some(age) if age >= TICK_FRESHNESS_STALE_SECONDS);
+    TickFreshnessReport {
+        last_tick_started_at,
+        last_tick_finished_at,
+        age_seconds,
+        stale,
+    }
+}
+
+/// Read the tick timestamps from the configured state meta
+/// store and build the freshness report. The configured
+/// `state_backend` selects the store (like
+/// `sqlite_store_report`): a sqlite install persists tick
+/// timestamps in `state.db`, never in `state_meta.json`.
+/// Missing or unreadable state omits the section rather than
+/// failing the doctor run.
+pub fn tick_freshness_report(cfg: &Config) -> Option<TickFreshnessReport> {
+    if !cfg.state_dir.exists() {
+        return None;
+    }
+    let meta = if cfg.state_backend == "sqlite" {
+        crate::state::meta::MetaStore::open_sqlite(&cfg.state_dir).ok()?
+    } else {
+        crate::state::meta::MetaStore::open(&cfg.state_dir).ok()?
+    };
+    let snapshot = meta.snapshot();
+    Some(tick_freshness_at(
+        snapshot.last_tick_started,
+        snapshot.last_tick_finished,
+        Utc::now(),
+    ))
+}
+
 /// Stable report consumed by people and tooling.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct ReadinessReport {
@@ -175,6 +251,11 @@ pub struct ReadinessReport {
     /// failed (degraded) episode; absent on a healthy log.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub processor_log: Option<ProcessorLogStatus>,
+    /// Tick freshness (last-tick age + stale flag); informational
+    /// like the canary and never part of the verdict. Absent when
+    /// no readable state meta exists.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tick_freshness: Option<TickFreshnessReport>,
     /// Per-stage-model USD rate provenance (config override /
     /// gateway fetch / stale cache / unresolved); present only
     /// when an `auto_review` block is configured. Informational
@@ -218,6 +299,7 @@ pub fn assemble_report(checks: Vec<CheckResult>) -> ReadinessReport {
         sqlite_store: None,
         disk_classes: Vec::new(),
         processor_log: None,
+        tick_freshness: None,
         usd_pricing: None,
         diagnostic_github_app: None,
         resolved_engine: None,
