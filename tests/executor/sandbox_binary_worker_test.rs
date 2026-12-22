@@ -337,7 +337,7 @@ fn binary_worker_mode_signal_keys_on_oci_executor_model_and_worker_key() {
     assert!(!binary_worker_mode(&cfg), "trusted host never binary");
     cfg.executor_mode = ExecutorKind::Oci;
     cfg.sandbox.as_mut().expect("sandbox").pass_env =
-        vec!["HERMES_CUSTOM_LITELLM_API_KEY".to_string()];
+        vec!["UNRELATED_API_KEY".to_string()];
     assert!(!binary_worker_mode(&cfg), "harness stanza stays harness");
     cfg.sandbox.as_mut().expect("sandbox").pass_env = vec![WORKER_LLM_API_KEY_ENV.to_string()];
     cfg.sandbox.as_mut().expect("sandbox").model = None;
@@ -361,7 +361,7 @@ fn resolved_engine_kind_derives_from_single_oci_token() {
     let mut cfg = cfg_binary_stanza();
     assert_eq!(resolved_engine_kind(&cfg), "oci (binary worker)");
     cfg.sandbox.as_mut().expect("sandbox").pass_env =
-        vec!["HERMES_CUSTOM_LITELLM_API_KEY".to_string()];
+        vec!["UNRELATED_API_KEY".to_string()];
     assert_eq!(
         resolved_engine_kind(&cfg),
         "oci (harness)",
@@ -374,7 +374,7 @@ fn resolved_engine_kind_derives_from_single_oci_token() {
     std::fs::write(
         &path,
         format!(
-            "worker_command: [\"python3\", \"/tmp/bridge.py\"]\n\
+            "worker_command: [\"python3\", \"/tmp/worker.py\"]\n\
              state_dir: \"{}/state\"\n\
              reduced_containment_acknowledged: true\n\
              watched_repos: [\"owner/repo\"]\n\

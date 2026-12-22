@@ -113,7 +113,6 @@ fn tick_cfg(base: &Path, api_base: &str) -> Config {
         ..Default::default()
     };
     let ctx = LoadContext {
-        plugin_root: Some(base.to_path_buf()),
         ..Default::default()
     };
     let mut cfg = Config::from_raw(raw, &ctx).expect("config");

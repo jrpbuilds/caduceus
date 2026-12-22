@@ -1220,7 +1220,6 @@ fn s12_plain_doctor_output_has_no_capabilities_surface() {
         .args(["doctor", "--skip-canary", "--json"])
         .env("CADUCEUS_CONFIG", &config_path)
         .env("CADUCEUS_STATE_DIR", dir.path().join("state"))
-        .env_remove("HERMES_HOME")
         .output()
         .expect("doctor spawns");
     let combined = format!(

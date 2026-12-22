@@ -29,8 +29,6 @@ use fixtures::tempdir;
 /// `<state_dir>/processor.log` when supplied (YAML shape mirrors
 /// `review_cli_test.rs` / `signal_test.rs`).
 fn write_config(state_dir: &Path, log_path: Option<&Path>) -> PathBuf {
-    let hermes_home = state_dir.join("hermes");
-    fs::create_dir_all(&hermes_home).expect("create hermes home");
     let noop = state_dir.join("noop.py");
     fs::write(&noop, "#!/usr/bin/env python3\n").expect("write noop worker");
     let mut yaml = format!(
@@ -76,10 +74,8 @@ fn seed_recent_tick(state_dir: &Path) {
 /// `RUST_LOG` is removed so the default `caduceus=info,info` filter is
 /// deterministic regardless of the host environment.
 fn run_binary(config: &Path) -> std::process::Output {
-    let hermes_home = config.parent().expect("config has a parent").join("hermes");
     Command::new(env!("CARGO_BIN_EXE_caduceus"))
         .env("CADUCEUS_CONFIG", config)
-        .env("HERMES_HOME", &hermes_home)
         .env_remove("RUST_LOG")
         .arg("run")
         .stdin(Stdio::null())

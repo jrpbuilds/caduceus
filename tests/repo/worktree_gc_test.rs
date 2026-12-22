@@ -124,15 +124,13 @@ fn gc_test_config(base: &Path, watched: Vec<String>) -> Config {
         ..Default::default()
     };
     let ctx = LoadContext {
-        plugin_root: Some(base.to_path_buf()),
         ..Default::default()
     };
     let cfg = Config::from_raw(raw, &ctx).expect("config");
     // Write a caduceus.yaml so `Config::load_from` can find
-    // it during the GC run. The daemon uses Hermes
-    // resolution by default, but the GC's heartbeat walker
-    // falls back to `$CADUCEUS_CONFIG` which we set below
-    // for the test process.
+    // it during the GC run. The GC's heartbeat walker uses
+    // `$CADUCEUS_CONFIG`, which we set below for the test
+    // process.
     let toml_path = base.join("caduceus.yaml");
     let toml_text = format!(
         "state_dir: \"{}\"\nworkdir_base: \"{}\"\nworker_command:\n  - \"/bin/true\"\nwatched_repos:\n  - \"{}\"\nreduced_containment_acknowledged: true\n",

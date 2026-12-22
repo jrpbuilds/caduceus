@@ -64,8 +64,6 @@ fn key(owner: &str, repo: &str, number: u64) -> IssueKey {
 /// *worker_script* so a worker SIGTERM test can take the
 /// canonical path through the supervisor.
 fn write_config(state_dir: &Path, worker_script: &Path, poll_interval_seconds: u64) -> PathBuf {
-    let hermes_home = state_dir.join("hermes");
-    fs::create_dir_all(&hermes_home).expect("hermes home");
     let config_path = state_dir.join("config.yaml");
     let yaml = format!(
         "caduceus:\n  state_dir: \"{}\"\n  poll_interval_seconds: {}\n  watched_repos:\n    - \"owner/repo\"\n  worker_command:\n    - \"{}\"\n  reduced_containment_acknowledged: true\n",

@@ -94,7 +94,6 @@ fn empty_config(state_dir: &Path) -> Config {
         ..Default::default()
     };
     let ctx = LoadContext {
-        plugin_root: Some(state_dir.to_path_buf()),
         ..Default::default()
     };
     Config::from_raw(raw, &ctx).expect("config")

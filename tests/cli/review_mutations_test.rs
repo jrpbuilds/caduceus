@@ -142,8 +142,6 @@ fn seed_done(store: &ReviewStore, repository: &RepositoryId, pr: u64, sha: &str)
 }
 
 fn run_cli(dir: &Path, backend: Backend, args: &[&str]) -> std::process::Output {
-    let hermes_home = dir.join("hermes");
-    fs::create_dir_all(&hermes_home).unwrap();
     let config_path = dir.join("config.yaml");
     let backend_yaml = match backend {
         Backend::Json => "",
@@ -157,7 +155,6 @@ fn run_cli(dir: &Path, backend: Backend, args: &[&str]) -> std::process::Output 
     fs::write(&config_path, yaml).unwrap();
     Command::new(env!("CARGO_BIN_EXE_caduceus"))
         .env("CADUCEUS_CONFIG", &config_path)
-        .env("HERMES_HOME", &hermes_home)
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -605,8 +602,6 @@ fn remove_refuses_when_daemon_lock_held() {
 fn bare_queue_defaults_to_list() {
     let dir = tempdir("queue-bare-list");
     // Empty issue queue is fine — bare queue should still succeed.
-    let hermes_home = dir.join("hermes");
-    fs::create_dir_all(&hermes_home).unwrap();
     let config_path = dir.join("config.yaml");
     let yaml = format!(
         "caduceus:\n  state_dir: \"{}\"\n  worker_command:\n    - \"python3\"\n    - \"{}/bridge.py\"\n  reduced_containment_acknowledged: true\n",
@@ -618,7 +613,6 @@ fn bare_queue_defaults_to_list() {
     let _ = caduceus::queue::StateStore::open(&dir).unwrap();
     let output = Command::new(env!("CARGO_BIN_EXE_caduceus"))
         .env("CADUCEUS_CONFIG", &config_path)
-        .env("HERMES_HOME", &hermes_home)
         .args(["queue"])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())

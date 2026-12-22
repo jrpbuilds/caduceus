@@ -13,7 +13,6 @@ use caduceus::infra::config::{Config, LoadContext, RawConfig, RawEnv};
 
 fn ctx(root: &Path) -> LoadContext {
     LoadContext {
-        plugin_root: Some(root.to_path_buf()),
         ..Default::default()
     }
 }
@@ -191,7 +190,6 @@ worker_command: ["python3", "bridge.py"]
     .expect("write yaml");
     let env = RawEnv {
         caduceus_config: Some(config_path.to_string_lossy().to_string()),
-        hermes_home: None,
         caduceus_dry_run: None,
         ..RawEnv::default()
     };

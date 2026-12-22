@@ -18,16 +18,12 @@ use std::path::Path;
 
 fn ctx(root: &Path) -> LoadContext {
     LoadContext {
-        hermes_home: Some(root.join("home")),
-        plugin_root: Some(root.join("plugin")),
         env: RawEnv::default(),
     }
 }
 
 fn ctx_standalone() -> LoadContext {
     LoadContext {
-        hermes_home: None,
-        plugin_root: None,
         env: RawEnv::default(),
     }
 }
@@ -69,7 +65,7 @@ fn test_defaults_match_contract() {
 
 #[test]
 fn raw_default_parses_minimal_plugin_derived_config() {
-    // Minimal config: only the keys Hermes's plugin-defaults would set.
+    // Minimal config: only the required keys.
     let yaml = r#"
         worker_command: ["python3", "/path/to/bridge.py"]
         reduced_containment_acknowledged: true
@@ -274,31 +270,26 @@ fn embedded_tilde_is_not_expanded() {
     assert_eq!(expanded, path);
 }
 
-// ${plugin_root} expansion
+// Interpolation rejection in worker_command
 
 #[test]
-fn plugin_root_token_is_expanded_only_in_arguments() {
-    let root = tempdir("plugin-root");
-    let plugin_root = root.join("plugin");
-    let mut ctx = ctx(&root);
-    ctx.plugin_root = Some(plugin_root.clone());
+fn dollar_token_in_argument_is_rejected() {
+    let root = tempdir("dollar-token");
+    let ctx = ctx(&root);
     let yaml = r#"
-        worker_command: ["python3", "${plugin_root}/plugin-assets/worker-bridge.py"]
+        worker_command: ["python3", "${plugin_root}/worker.py"]
         reduced_containment_acknowledged: true
         "#;
     let raw: RawConfig = serde_yaml::from_str(yaml).expect("yaml parses");
-    let cfg = Config::from_raw(raw, &ctx).expect("config validates");
-    assert_eq!(cfg.worker_command.len(), 2);
-    assert_eq!(cfg.worker_command[0], "python3");
-    assert!(cfg.worker_command[1].starts_with(&plugin_root.to_string_lossy().to_string()));
-    assert!(cfg.worker_command[1].ends_with("worker-bridge.py"));
+    let err = Config::from_raw(raw, &ctx).expect_err("must reject ${plugin_root} in arguments");
+    let msg = format!("{err:?}");
+    assert!(msg.contains("unsupported interpolation"), "got: {msg}");
 }
 
 #[test]
-fn plugin_root_token_in_program_position_is_rejected() {
-    let root = tempdir("plugin-root-bad");
-    let mut ctx = ctx(&root);
-    ctx.plugin_root = Some(root.join("plugin"));
+fn dollar_token_in_program_position_is_rejected() {
+    let root = tempdir("dollar-token-bad");
+    let ctx = ctx(&root);
     let yaml = r#"
         worker_command: ["${plugin_root}/python3"]
         reduced_containment_acknowledged: true
@@ -306,7 +297,7 @@ fn plugin_root_token_in_program_position_is_rejected() {
     let raw: RawConfig = serde_yaml::from_str(yaml).expect("yaml parses");
     let err = Config::from_raw(raw, &ctx).expect_err("must reject ${plugin_root} in argv[0]");
     let msg = format!("{err:?}");
-    assert!(msg.contains("program position"), "got: {msg}");
+    assert!(msg.contains("unsupported interpolation"), "got: {msg}");
 }
 
 #[test]
@@ -347,17 +338,16 @@ fn tilde_in_worker_command_is_rejected() {
 
 #[test]
 fn empty_worker_command_in_standalone_install_is_rejected() {
-    // No plugin_root and no hermes_home → standalone install.
     let yaml = r#"
         worker_command: []
         reduced_containment_acknowledged: true
         "#;
     let raw: RawConfig = serde_yaml::from_str(yaml).expect("yaml parses");
     let err = Config::from_raw(raw, &ctx_standalone())
-        .expect_err("empty worker_command must fail outside a plugin layout");
+        .expect_err("empty worker_command must fail");
     let msg = format!("{err:?}");
     assert!(
-        msg.contains("worker_command is required for standalone"),
+        msg.contains("worker_command is required"),
         "got: {msg}"
     );
 }
@@ -821,7 +811,6 @@ fn missing_state_dir_path_is_accepted() {
 
 #[test]
 fn missing_worker_command_in_standalone_install_is_a_config_error() {
-    // No plugin_root and no hermes_home → standalone install.
     let yaml = r#"
         poll_interval_seconds: 60
         "#;
@@ -830,34 +819,11 @@ fn missing_worker_command_in_standalone_install_is_a_config_error() {
         .expect_err("standalone install without worker_command must fail");
     let msg = format!("{err:?}");
     assert!(
-        msg.contains("worker_command is required for standalone"),
+        msg.contains("worker_command is required"),
         "got: {msg}"
     );
 }
 
-#[test]
-fn hermes_primary_install_resolves_default_bridge() {
-    // With a plugin_root present, the default worker command is the
-    // canonical bridge under plugin-assets/.
-    let root = tempdir("hermes-primary");
-    let mut ctx = ctx(&root);
-    ctx.plugin_root = Some(root.join("plugin"));
-    let yaml = r#"
-        poll_interval_seconds: 60
-        reduced_containment_acknowledged: true
-        "#;
-    let raw: RawConfig = serde_yaml::from_str(yaml).expect("yaml parses");
-    let cfg = Config::from_raw(raw, &ctx).expect("default bridge path resolves");
-    assert_eq!(
-        cfg.worker_command.first().map(String::as_str),
-        Some("python3")
-    );
-    let bridge_arg = cfg.worker_command.get(1).expect("bridge path argument");
-    assert!(
-        bridge_arg.ends_with("worker-bridge.py"),
-        "got: {bridge_arg}"
-    );
-}
 
 // Test helpers
 // api_base allowlist integration tests
