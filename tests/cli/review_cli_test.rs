@@ -102,6 +102,30 @@ fn result_doc(verdict: Verdict) -> String {
     .unwrap()
 }
 
+/// A v2 `result_json` document that deserialises as
+/// `ReviewResultV2` but fails validation (success status with no
+/// review) — `review show` must surface the validation error,
+/// never render verdict/summary from it (#829 G3).
+fn invalid_v2_doc() -> String {
+    serde_json::json!({
+        "schema_version": 2,
+        "status": "success",
+        "review": null,
+        "meta": {
+            "engine_version": "test-1",
+            "finder_model": null,
+            "verifier_model": null,
+            "synth_model": null,
+            "usage": null,
+            "tool_calls": 0,
+            "started_at": null,
+            "finished_at": null,
+            "migrated_from_schema_version": null
+        }
+    })
+    .to_string()
+}
+
 /// An old-schema `result_json` document (v99): accepted by the store
 /// as an opaque read-only blob, surfaced raw by the CLI.
 fn old_schema_doc() -> String {
@@ -663,6 +687,35 @@ fn show_surfaces_old_schema_result_json_defensively() {
         assert_eq!(
             envelope["payload"]["entry"]["verdict"],
             serde_json::Value::Null
+        );
+    }
+}
+
+/// #829 G3 pin (store layer): an invalid-but-deserialisable v2
+/// document (success status, no review) is rejected by
+/// `append_history` validation on both backends, so it can never
+/// reach the CLI render path — invalid v2 docs surface as store
+/// errors, never as rendered verdict/summary. The defensive
+/// rows-level validation in `parse_result_document` covers any
+/// future non-validating loader.
+#[test]
+fn store_rejects_invalid_v2_history_row() {
+    for backend in [Backend::Json, Backend::Sqlite] {
+        let dir = tempdir(&format!("review-store-invalid-v2-{backend:?}"));
+        let store = open_store(&dir, backend);
+        let row = ReviewHistoryRow {
+            review_run_id: "RUN-V2BAD".to_string(),
+            repository: repo("Legacy", "Repo"),
+            pull_request: 5,
+            head_sha: "d".repeat(40),
+            review_generation: 1,
+            completed_at: Utc::now(),
+            result_json: invalid_v2_doc(),
+        };
+        let err = store.append_history(row).unwrap_err();
+        assert!(
+            err.to_string().contains("ReviewResultV2/V3"),
+            "expected v2/v3 validity rejection; got {err}"
         );
     }
 }

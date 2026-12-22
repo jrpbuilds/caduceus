@@ -5,8 +5,9 @@ use serde::Serialize;
 
 use caduceus::error::CaduceusResult;
 use caduceus::review::{
-    ExecutionStatus, PublicationState, ReviewResult, ReviewResultV2, ReviewResultV3, ReviewState,
-    Verdict, REVIEW_SCHEMA_VERSION, REVIEW_SCHEMA_VERSION_V2, REVIEW_SCHEMA_VERSION_V3,
+    validate_review_result_v2, ExecutionStatus, PublicationState, ReviewResult, ReviewResultV2,
+    ReviewResultV3, ReviewState, Verdict, REVIEW_SCHEMA_VERSION, REVIEW_SCHEMA_VERSION_V2,
+    REVIEW_SCHEMA_VERSION_V3,
 };
 use caduceus::state::review::{ReviewHistoryRow, ReviewQueueEntry, ReviewStore};
 
@@ -230,6 +231,18 @@ fn parse_result_document(
         Some(version) if version == REVIEW_SCHEMA_VERSION_V2 as u64 => {
             match serde_json::from_str::<ReviewResultV2>(json) {
                 Ok(result) => {
+                    // Validate before rendering (#829 G3): a v2 doc
+                    // that deserialises but fails validation (e.g.
+                    // success status with no review) surfaces as a
+                    // parse error, never as rendered verdict/summary.
+                    if let Err(err) = validate_review_result_v2(&result) {
+                        return (
+                            None,
+                            None,
+                            None,
+                            Some(format!("schema v{version} validation: {err}")),
+                        );
+                    }
                     let status = match result.status {
                         ExecutionStatus::Success => Some("success".to_string()),
                         ExecutionStatus::Failure => Some("failure".to_string()),
@@ -300,5 +313,41 @@ fn publication_state_label(state: PublicationState) -> &'static str {
         PublicationState::Publishing => "publishing",
         PublicationState::Published => "published",
         PublicationState::FailedRetryable => "failed_retryable",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_result_document;
+
+    #[test]
+    fn invalid_v2_document_surfaces_validation_parse_error() {
+        // #829 G3 (gen-1 on #984): a v2 document that deserialises
+        // but fails validation (success status with no review)
+        // surfaces as a parse error at the rows layer, never as
+        // rendered verdict/summary. The store rejects such rows
+        // earlier (pinned in review_cli_test); this pins the
+        // defense-in-depth branch directly.
+        let doc = serde_json::json!({
+            "schema_version": 2,
+            "status": "success",
+            "review": null,
+            "meta": {
+                "engine_version": "test-1",
+                "finder_model": null,
+                "verifier_model": null,
+                "synth_model": null,
+                "usage": null,
+                "tool_calls": 0,
+                "started_at": null,
+                "finished_at": null,
+                "migrated_from_schema_version": null
+            }
+        })
+        .to_string();
+        let (status, verdict, summary, parse_error) = parse_result_document(&doc);
+        assert_eq!((status, verdict, summary), (None, None, None));
+        let err = parse_error.expect("validation parse error");
+        assert!(err.starts_with("schema v2 validation:"), "err: {err}");
     }
 }

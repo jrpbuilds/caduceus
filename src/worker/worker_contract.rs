@@ -82,10 +82,11 @@ const DENIED_EXACT_VARS: &[&str] = &[
     "CADUCEUS_GITHUB_APP_PRIVATE_KEY",
 ];
 
-/// A `CADUCEUS_*` name containing either marker is daemon-internal:
+/// A `CADUCEUS_*` name containing either marker (matched
+/// case-insensitively, hence lowercase) is daemon-internal:
 /// the daemon's resolved GitHub token and signing material must
 /// never reach the worker.
-const INTERNAL_SECRET_MARKERS: &[&str] = &["SECRET", "TOKEN"];
+const INTERNAL_SECRET_MARKERS: &[&str] = &["secret", "token"];
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -304,30 +305,41 @@ pub fn spawn(
 /// Credential or daemon-internal name the worker must never see;
 /// deny always wins over the allowlist. `pub(crate)` so the OCI
 /// env paths reuse this single deny authority instead of copying it.
+/// Matching is case-insensitive (#829 G4): a lowercase/mixed-case
+/// variant of a denied credential name is denied exactly like the
+/// canonical uppercase form.
 pub(crate) fn denied_name(name: &OsStr) -> bool {
     let bytes = name.as_bytes();
     for denied in DENIED_EXACT_VARS {
-        if bytes == denied.as_bytes() {
+        if bytes.eq_ignore_ascii_case(denied.as_bytes()) {
             return true;
         }
     }
-    // Both substrings required, case-sensitive.
-    let contains_github = contains_subslice(bytes, b"GITHUB");
-    let contains_token = contains_subslice(bytes, b"TOKEN");
+    // Case-folded copy for the substring/prefix rules below.
+    let lowered: Vec<u8> = bytes.iter().map(|b| b.to_ascii_lowercase()).collect();
+    // Both substrings required (case-insensitive). Catches
+    // MY_GITHUB_TOKEN, my_github_token, GITHUB_API_TOKEN, …
+    let contains_github = contains_subslice(&lowered, b"github");
+    let contains_token = contains_subslice(&lowered, b"token");
     if contains_github && contains_token {
         return true;
     }
     // The daemon's LLM namespace (endpoint, models, key) never
     // reaches a worker; broader than the exact key entry above.
-    if bytes.starts_with(b"CADUCEUS_LLM_") {
+    if lowered.starts_with(b"caduceus_llm_") {
         return true;
     }
-    if contains_subslice(bytes, b"PRIVATE_KEY") {
+    // Any variable whose name advertises private-key material.
+    if contains_subslice(&lowered, b"private_key") {
         return true;
     }
-    if bytes.starts_with(b"CADUCEUS_") {
+    // Daemon-internal: any `CADUCEUS_*` whose name contains a
+    // SECRET or TOKEN marker (case-insensitive). The GitHub
+    // token, signing key, and any future bearer material all
+    // sit behind this rule.
+    if lowered.starts_with(b"caduceus_") {
         for marker in INTERNAL_SECRET_MARKERS {
-            if contains_subslice(bytes, marker.as_bytes()) {
+            if contains_subslice(&lowered, marker.as_bytes()) {
                 return true;
             }
         }

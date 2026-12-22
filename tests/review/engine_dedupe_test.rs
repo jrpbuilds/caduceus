@@ -969,3 +969,60 @@ fn evidence_union_carries_sibling_snippet() {
         "member evidence verbatim in members"
     );
 }
+
+#[test]
+fn sort_puts_none_path_and_line_last() {
+    // G1 (#829): None path/line sort LAST within their key (step
+    // spec None-last) — present values always precede absent
+    // ones, whatever the input order. Distinct paths/lines never
+    // cluster here, so output order is pure sort order.
+    let with_path = finding(
+        "f_path",
+        Severity::Warning,
+        Category::Correctness,
+        80,
+        "same title",
+        Some("src/a.rs"),
+        Some(10),
+        "core",
+    );
+    let no_path = finding(
+        "f_none",
+        Severity::Warning,
+        Category::Correctness,
+        80,
+        "same title",
+        None,
+        Some(10),
+        "core",
+    );
+    let out = dedupe_findings(vec![no_path, with_path]);
+    assert_eq!(out.clusters.len(), 2, "distinct paths never cluster");
+    assert_eq!(out.clusters[0].representative.id, "f_path");
+    assert_eq!(out.clusters[1].representative.id, "f_none");
+
+    let with_line = finding(
+        "f_line",
+        Severity::Warning,
+        Category::Correctness,
+        80,
+        "t2",
+        Some("src/b.rs"),
+        Some(5),
+        "core",
+    );
+    let no_line = finding(
+        "f_noline",
+        Severity::Warning,
+        Category::Correctness,
+        80,
+        "t2",
+        Some("src/b.rs"),
+        None,
+        "core",
+    );
+    let out = dedupe_findings(vec![no_line, with_line]);
+    assert_eq!(out.clusters.len(), 2, "None line never clusters");
+    assert_eq!(out.clusters[0].representative.id, "f_line");
+    assert_eq!(out.clusters[1].representative.id, "f_noline");
+}
