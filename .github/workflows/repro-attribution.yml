@@ -1,0 +1,160 @@
+# Base+head failure attribution for pull requests.
+#
+# Runs the test suite at the merge-base and at the PR head in the same
+# pinned container and compares failure signatures (exit code plus a
+# hash of normalized failure lines). The verdict is written to the
+# step summary for humans only: head-leg output is PR-author
+# controlled, so the verdict must never gate merges or feed automation.
+#
+# Hardened pull_request_target form: this workflow file is read from
+# the base branch, permissions are contents:read and nothing more,
+# credentials are never persisted, and no secrets are referenced.
+# Head SHAs are checkout data only; workflow bytes always come from
+# the base branch.
+#
+# There is no enforceable offline test phase in Actions (container
+# options cannot restrict networking), so setup and test steps share
+# egress. Separation here is step-order discipline only.
+name: repro-attribution
+
+on: pull_request_target
+
+permissions:
+  contents: read
+
+concurrency:
+  group: repro-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  resolve:
+    name: resolve merge-base
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      merge_base: ${{ steps.mb.outputs.merge_base }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Compute merge-base of base tip and PR head
+        id: mb
+        env:
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          set -euo pipefail
+          git fetch --no-tags origin "refs/pull/${PR_NUMBER}/head"
+          mb=$(git merge-base FETCH_HEAD HEAD)
+          if [ -z "$mb" ]; then
+            echo "merge-base unavailable - no verdict (never forced)"
+            exit 1
+          fi
+          echo "merge_base=$mb" >> "$GITHUB_OUTPUT"
+          echo "merge-base: $mb (recorded: reruns recompute it; if the"
+          echo "base branch advanced, it may move - verdicts across"
+          echo "reruns are comparable only at equal merge-base)"
+
+  test:
+    name: test (${{ matrix.label }})
+    needs: resolve
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        label: [base, head]
+    container:
+      # Manifest-list digest of the official Rust image, resolved via
+      # `skopeo inspect docker://docker.io/library/rust:1.97-bookworm`
+      # (never a config digest). Tag kept for readability.
+      image: docker.io/library/rust:1.97-bookworm@sha256:0e2bcaef56d041a486784e54104a81aebe0da44bd03019bd70bc0401e42e4a97
+    steps:
+      # Checkout runs its git operations inside this container, and
+      # stock images are not guaranteed to ship git. Installing it is
+      # harmless when present and required when absent. Apt contents
+      # float within the Debian release; the digest pins the image,
+      # not packages (checkout/setup drift only, never test bits).
+      - name: Install git + CA certificates (checkout needs git in-container)
+        run: |
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends git ca-certificates
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          ref: ${{ matrix.label == 'base' && needs.resolve.outputs.merge_base || github.event.pull_request.head.sha }}
+      - name: Install nextest and configure git identity (setup phase)
+        run: |
+          set -eu
+          cargo install cargo-nextest --locked
+          git config --global user.email "ci@caduceus.local"
+          git config --global user.name "caduceus-ci"
+      - name: Run tests, capture signature (test phase)
+        id: run
+        continue-on-error: true
+        run: |
+          set +e
+          cargo nextest run --locked --all-targets > test.log 2>&1
+          code=$?
+          # Signature: exit code + hash of NORMALIZED failure lines
+          # only, never the raw log. Volatile tokens (ANSI, absolute
+          # paths, source locations, durations, hex addresses,
+          # timestamps) are stripped so the same failure at two SHAs
+          # yields the same signature. Extraction patterns match the
+          # nextest failure surface; the normalization block between
+          # the markers below is fixture-tested by
+          # tests/repro_signature_test.rs - keep the markers intact.
+          grep -E "FAIL|panicked|assertion|error\[" test.log > fail.raw || true
+          # >>> signature-normalization
+          esc=$(printf '\033')
+          sed -E "s/$esc\[[0-9;]*m//g; s/[0-9]{4}-[0-9]{2}-[0-9]{2}[T ][0-9:.-]+/<ts>/g; s#(/home/runner|/github/workspace|/tmp|/var/tmp|/usr/local|/workspaces)/[^[:space:]\(]+#<path>#g; s#:[0-9]+:[0-9]+#:<line>:<col>#g; s|:[0-9]+$|:<line>|; s#:[0-9]+([), ])#:<line>\1#g; s/\([[:space:]]*[0-9]+\/[0-9]+\)/(<count>)/g; s/[0-9]+(\.[0-9]+)? ?(s|ms|min)\b//g; s/0x[0-9a-fA-F]+/<hex>/g" fail.raw | sort -u > fail.norm || true
+          # <<< signature-normalization
+          unstable=0
+          if [ "$code" != 0 ] && [ ! -s fail.norm ]; then unstable=1; fi
+          if grep -Eq '/(home|github|tmp|var|usr)/' fail.norm; then unstable=1; fi
+          { echo "exit=$code"
+            echo "unstable=$unstable"
+            sha256sum fail.norm | cut -d' ' -f1 | sed 's/^/sig=/'; } > signature.txt
+          cat signature.txt
+      - uses: actions/upload-artifact@v7
+        with:
+          name: signature-${{ matrix.label }}
+          path: signature.txt
+          retention-days: 90
+
+  compare:
+    name: attribution
+    needs: [resolve, test]
+    if: ${{ always() && needs.test.result != 'cancelled' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/download-artifact@v7
+        with:
+          pattern: signature-*
+          merge-multiple: false
+      - name: Diff signatures
+        run: |
+          B=$(cat signature-base/signature.txt)
+          H=$(cat signature-head/signature.txt)
+          be=$(grep -o 'exit=[0-9]*' <<<"$B" | cut -d= -f2)
+          he=$(grep -o 'exit=[0-9]*' <<<"$H" | cut -d= -f2)
+          bs=$(grep -o 'sig=[0-9a-f]*' <<<"$B" | cut -d= -f2)
+          hs=$(grep -o 'sig=[0-9a-f]*' <<<"$H" | cut -d= -f2)
+          bu=$(grep -o 'unstable=[0-9]' <<<"$B" | cut -d= -f2)
+          hu=$(grep -o 'unstable=[0-9]' <<<"$H" | cut -d= -f2)
+          if [ "$bu" = 1 ] || [ "$hu" = 1 ]; then
+            verdict="INCONCLUSIVE (signature unstable - normalization/extraction failure, never forced)"
+          elif [ "$he" = 0 ]; then
+            verdict="PASS at head - nothing to attribute"
+          elif [ "$be" = 0 ]; then
+            verdict="INTRODUCED by this PR (merge-base passes, head fails)"
+          elif [ "$bs" = "$hs" ]; then
+            verdict="PRE-EXISTING (identical failure signature at merge-base)"
+          else
+            verdict="INCONCLUSIVE (both fail, different signatures)"
+          fi
+          echo "Repro attribution: **$verdict**" >> "$GITHUB_STEP_SUMMARY"
+          echo "_Informational only - never a merge gate. Fork-PR legs are PR-author-controlled (workflow bytes are base-branch; head test code and its output are the PR author's)._" >> "$GITHUB_STEP_SUMMARY"
+          echo "merge-base: ${{ needs.resolve.outputs.merge_base }}" >> "$GITHUB_STEP_SUMMARY"
+          echo "base: exit=$be sig=$bs - head: exit=$he sig=$hs" >> "$GITHUB_STEP_SUMMARY"
