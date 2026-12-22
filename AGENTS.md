@@ -75,7 +75,7 @@ table cannot say it. Update docs in the change that makes them false.
   no implementation diaries in operator pages, no counts that rot.
 - Length budgets (ceilings): install/recovery ≤150 lines;
   configuration/operations ≤250; CLI ≤350; architecture/testing ≤150;
-  README ≤190.
+  README ≤190 (≤140 after Hermes exit lands).
 - Every default/flag/exit claim must trace to shipped code or `--help`
   at the change head. Never document planned renames before they land.
 - Relative links only. No wiki links. If the target page does not exist
