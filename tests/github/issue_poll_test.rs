@@ -505,6 +505,12 @@ async fn single_repo_404_poll_returns_diagnostic_without_error() {
             repo: "gone/repo".to_string()
         }]
     );
+    // A fresh 404 is not a cache reuse: from_cache must be false
+    // so the tick persists IdleEmpty rather than Idle304.
+    assert!(
+        !outcome.from_cache,
+        "404-only poll must not report from_cache"
+    );
 }
 
 /// #833 non-goal pin: 401 semantics are unchanged — a repo 401
@@ -526,6 +532,61 @@ async fn repo_401_still_aborts_poll() {
     assert!(
         matches!(outcome, Err(CaduceusError::GitHubApi { status: 401, .. })),
         "expected GitHubApi 401 Err, got {outcome:?}"
+    );
+}
+
+/// #833 pin: a 404 mid-pagination keeps the pages already
+/// classified for that repo, records one RepoNotFound diagnostic,
+/// and abandons the repo's remaining pages (the poll still
+/// returns Ok).
+#[tokio::test]
+async fn mid_pagination_404_keeps_classified_pages_and_abandons_rest() {
+    let gh = MockGitHub::start().await;
+    let next_url = format!(
+        "{}/repos/octocat/hello-world/issues?per_page=100&page=2&labels=autofix&state=open&sort=updated&direction=desc",
+        gh.uri()
+    );
+    let link_header = format!("<{next_url}>; rel=\"next\"");
+    Mock::given(method("GET"))
+        .and(path("/repos/octocat/hello-world/issues"))
+        .and(query_param_is_missing("page"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("link", link_header)
+                .set_body_json(issue_list_json(&[minimal_issue(9, "Paged", &[CODE_LABEL])])),
+        )
+        .expect(1)
+        .mount(gh.server())
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/repos/octocat/hello-world/issues"))
+        .and(wiremock::matchers::query_param("page", "2"))
+        .respond_with(ResponseTemplate::new(404))
+        .expect(1)
+        .mount(gh.server())
+        .await;
+    let (client, mut cfg) = mock_client(&gh);
+    cfg.watched_repos = vec!["octocat/hello-world".to_string()];
+    let outcome = poll_code(&client, &cfg, &cfg.watched_repos).await.unwrap();
+    assert_eq!(
+        outcome
+            .summaries
+            .iter()
+            .map(|s| s.title.as_str())
+            .collect::<Vec<_>>(),
+        vec!["Paged"],
+        "page-1 issues classified before the 404 stay in the outcome"
+    );
+    assert_eq!(
+        outcome.diagnostics,
+        vec![IssuePollDiagnostic::RepoNotFound {
+            repo: "octocat/hello-world".to_string()
+        }],
+        "exactly one diagnostic: remaining pages are abandoned, not re-polled"
+    );
+    assert!(
+        !outcome.from_cache,
+        "a fresh 404 response is not a cache reuse"
     );
 }
 

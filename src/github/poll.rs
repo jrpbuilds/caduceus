@@ -338,6 +338,10 @@ async fn poll_label(
                     outcome.diagnostics.push(IssuePollDiagnostic::RepoNotFound {
                         repo: repo.to_string(),
                     });
+                    // A fresh network response, not a cache reuse:
+                    // without this a 404-only poll would report
+                    // from_cache=true and persist Idle304.
+                    from_cache = false;
                     break;
                 }
                 Err(err) => return Err(err),
