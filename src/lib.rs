@@ -4,16 +4,8 @@
 //! consumers and integration tests can reach them without depending on the
 //! internal module layout.
 //!
-//! The crate is organised into the subdirectories described in
-//! https://github.com/jrpbuilds/caduceus/wiki/Home: `github/`,
-//! `worker/`, `state/`, `daemon/`, `worktree/`, `cli/`,
-//! `infra/`. Only a tightly bounded set of types is re-exported here so
-//! downstream consumers and integration tests can reach them without
-//! depending on the internal module layout.
-//!
-//! See https://github.com/jrpbuilds/caduceus/wiki/Home and the
-//! module docstrings for the normative scope of every module in this
-//! crate.
+//! See the module docstrings for the normative scope of every module in
+//! this crate.
 
 #![deny(unsafe_code)]
 #![warn(missing_debug_implementations)]

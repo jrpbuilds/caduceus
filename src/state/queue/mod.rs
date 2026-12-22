@@ -40,9 +40,7 @@
 //! and per-process start ticks. Consequently, pre-reboot claims are now
 //! distinguishable by `(uuid-mismatch OR epoch-mismatch)`, the same shape as
 //! a daemon crash-loop. The reaper still reaps them by process liveness and
-//! age. See the [State-Recovery wiki page] for operator recovery guidance.
-//!
-//! [State-Recovery wiki page]: https://github.com/jrpbuilds/caduceus/wiki/State-Recovery
+//! age. See docs/recovery.md for operator recovery guidance.
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;

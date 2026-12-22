@@ -122,8 +122,9 @@ fn prune_ignores_state_db_bak_prefix() {
     let d = dir();
 
     // `state.db.bak-<ts>` has no writer in repo history; operators'
-    // manual backups follow the wiki's `.backup-*` convention, which
-    // the daemon must never match. The phantom prefix is removed.
+    // manual backups follow the `.backup-*` convention in
+    // docs/recovery.md, which the daemon must never match. The phantom
+    // prefix is removed.
     let old = d.join("state.db.bak-1000000");
     fs::write(&old, b"old").unwrap();
     set_mtime(&old, days_ago(30));
