@@ -1,7 +1,7 @@
 //! Single-finder prompt, candidate decode, and evidence resolution.
 //! Trust: system message trusted; prep untrusted (fenced, escaped,
 //! scrubbed, secret-redacted); snippets minted daemon-side from
-//! tool-served lines. See docs/architecture/caduceus-3.md contract.
+//! tool-served lines. See docs/spec/caduceus-3.md contract.
 
 use std::collections::HashSet;
 use std::time::Instant;
@@ -947,7 +947,7 @@ fn finder_request(model: &str, messages: Vec<ChatMessage>) -> ChatRequest {
     let mut request = ChatRequest::new(model, messages);
     request.response_format = Some(strict_response_format());
     // Strict emission needs reasoning off: thinking-on corrupts strict
-    // JSON on some providers. See docs/architecture/caduceus-3.md.
+    // JSON on some providers. See docs/spec/caduceus-3.md.
     request.reasoning_effort = Some(ReasoningEffort::None);
     request
 }

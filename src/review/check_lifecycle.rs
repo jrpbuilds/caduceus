@@ -7,7 +7,7 @@
 //! returned [`CheckEffect`]s; the FSM never touches publication
 //! (sticky) fields.
 //!
-//! Normative source: `docs/architecture/caduceus-3.md` §Check
+//! Normative source: `docs/spec/caduceus-3.md` §Check
 //! lifecycle (R26 table) as ruled 2026-12-21. Outcome *derivation*
 //! (which severities count as warnings/blocking, the partial
 //! predicate) is PR-A1c's — this module takes the constructed

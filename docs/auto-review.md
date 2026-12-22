@@ -165,7 +165,7 @@ unless it matches a known credential shape.
 Env vars are visible to same-uid processes via
 `/proc/<pid>/environ`; give the container its own user/profile
 rather than sharing the host account (see
-`docs/architecture/caduceus-3.md`).
+`docs/spec/caduceus-3.md`).
 
 **Image trust model: the digest pin is the trust anchor.** The
 `sandbox.image` reference must be pinned by digest

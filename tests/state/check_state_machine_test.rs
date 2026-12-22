@@ -3,7 +3,7 @@
 //! Pure FSM transitions (conclusion rows, retry budget, adopt
 //! recovery, orphan sweep), JSON serde-default persistence
 //! (envelope stays v1), SQLite v11→v12 conditional migration, and
-//! backend parity — per `docs/architecture/caduceus-3.md`
+//! backend parity — per `docs/spec/caduceus-3.md`
 //! §Check lifecycle (R26, rulings 2026-12-21). Outcome derivation
 //! is PR-A1c's; these pins take constructed outcomes as given.
 
