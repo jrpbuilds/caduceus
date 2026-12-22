@@ -611,7 +611,7 @@ jobs:
     # the tag-gated release workflow, job `publish-lab`)
     # and inspect-assert the F3/F4 pins: digest-pinned base,
     # non-root USER, no ENTRYPOINT, PHP 8.4 + Composer 2.11.4
-    # + git present, amd64 only. Path-filtered like
+    # + Node v22.23.3 + git present, amd64 only. Path-filtered like
     # oci-worker-image; self-skips to SUCCESS when the lab
     # image surface is untouched. Not a required
     # branch-protection check; existing required names are
@@ -679,12 +679,14 @@ jobs:
             echo "expected amd64-only image" >&2
             exit 1
           }
-          # PHP 8.4 + Composer (pinned) + git + CA roots +
-          # the minimal extension set; uid must be non-root.
+          # PHP 8.4 + Composer (pinned) + Node (pinned) + git +
+          # CA roots + the minimal extension set; uid non-root.
           docker run --rm --entrypoint /bin/sh caduceus-lab:ci -c '
             set -eu
             php -v | grep -q "PHP 8.4"
             composer --version | grep -q "Composer version 2.11.4"
+            node --version | grep -q "^v22.23.3$"
+            npm --version >/dev/null
             git --version >/dev/null
             php -m | grep -qi "^mbstring$"
             php -m | grep -qi "^dom$"

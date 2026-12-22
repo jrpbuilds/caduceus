@@ -2,10 +2,13 @@
 
 The amd64-only PHP test-execution image for the Phase 5 OCI
 verification lab: PHP 8.4 CLI + a minimal extension set
-(mbstring, xml, curl, zip) + Composer + `git` + CA roots on
-debian-slim, running as non-root `caduceus` (uid 10001) with
-no `ENTRYPOINT` (arbitrary profile argv overrides; the
-default `CMD ["php", "--version"]` is smoke-only).
+(mbstring, xml, curl, zip) + Composer + Node.js 22.23.3
+(npm) + `git` + CA roots on debian-slim, running as
+non-root `caduceus` (uid 10001) with no `ENTRYPOINT`
+(arbitrary profile argv overrides; the default
+`CMD ["php", "--version"]` is smoke-only). Node exists so
+lab setup can run the reference client's `npm ci` + asset
+build before PHP tests, as its CI does.
 
 This is the lab test-execution surface, distinct from
 `caduceus-worker` (the production review engine — changes
@@ -29,6 +32,7 @@ change means before making it.
 | Base | `debian:trixie-slim` pinned by linux/amd64 manifest digest — the same pin as the production worker image, verified live at build time (see the Containerfile comment for the date and command). |
 | PHP | `php8.4-cli` plus `php8.4-mbstring`, `php8.4-xml`, `php8.4-curl`, `php8.4-zip`, named explicitly so the version never floats silently; CI asserts `php -v` reports 8.4. |
 | Composer | 2.11.4, copied from the official `composer:2.11.4` image pinned by manifest digest; CI asserts `composer --version` reports 2.11.4. |
+| Node.js | 22.23.3 (npm 10.9.9 bundled), copied from the official `node:22.23.3-trixie-slim` image pinned by linux/amd64 manifest digest — same trixie userland as the base; CI asserts `node --version` reports `v22.23.3` and `npm --version` runs as the lab user. |
 | git + CA roots | Installed for public-source fetches during lab setup. |
 | Credentials / private deps | **None, by design (R40).** No baked config, credentials, or private-dependency support of any kind: the image works with public-registry fetches only, and dependency installation happens at lab setup time. |
 
@@ -54,6 +58,8 @@ docker run --rm --entrypoint /bin/sh caduceus-lab:local -c '
   set -eu
   php -v
   composer --version
+  node --version
+  npm --version
   git --version
   test -s /etc/ssl/certs/ca-certificates.crt
   uid="$(id -u)"
@@ -70,7 +76,7 @@ Publication paths:
   job `publish-lab`): runs only on `v*` tags from the
   canonical repository. It builds this image locally,
   verifies the contract (non-root USER, no entrypoint,
-  php/composer/git present) *before* publishing, then pushes
+  php/composer/git/node present) *before* publishing, then pushes
   `ghcr.io/jrpbuilds/caduceus-lab:<version>` + `:latest`
   for `linux/amd64` only, with `provenance: mode=max`,
   `sbom: false` (SBOM attestation deferred), manifest
@@ -96,7 +102,7 @@ Publication paths:
     --annotation org.opencontainers.image.revision=<full-source-sha> \
     --annotation org.opencontainers.image.source=https://github.com/jrpbuilds/caduceus \
     --annotation org.opencontainers.image.title=caduceus-lab \
-    --annotation org.opencontainers.image.description="Caduceus lab PHP test-execution image: PHP 8.4 + Composer + git on debian-slim (amd64)" \
+    --annotation org.opencontainers.image.description="Caduceus lab PHP test-execution image: PHP 8.4 + Composer + git + Node 22 on debian-slim (amd64)" \
     --annotation org.opencontainers.image.base.name=docker.io/library/debian:trixie-slim \
     --annotation org.opencontainers.image.base.digest=sha256:110eb7328fd5fe79e6ffe98b9049db1d444f645f6978f5b3575aefdf998d4dea \
     --annotation org.opencontainers.image.licenses=MIT \

@@ -7,11 +7,11 @@
 //! no ENTRYPOINT, nothing baked in. This file pins that
 //! contract without needing a container engine:
 //!
-//! 1. Base and Composer are manifest-digest pinned (64-hex).
+//! 1. Base, Composer and Node are manifest-digest pinned (64-hex).
 //! 2. LABELs are title/description/source, title `caduceus-lab`.
 //! 3. A non-root `USER` (uid 10001 parity) exists; no ENTRYPOINT.
-//! 4. php/composer/git install lines are present; the only COPY
-//!    is the pinned Composer binary — no credentials/state.
+//! 4. php/composer/git install lines are present; the only COPYs
+//!    are the pinned Composer and Node binaries — no credentials.
 //! 5. The `publish-lab` release job is amd64-only, provenance
 //!    `mode=max`, SBOM off, annotations present (base matching
 //!    the Containerfile FROM), imagetools assert before the
@@ -58,12 +58,13 @@ fn is_hex64(value: &str) -> bool {
     value.len() == 64 && value.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-/// Extract `(name, digest)` from the `FROM <name>@<digest>` line.
+/// Extract `(name, digest)` from the final-stage base `FROM` line
+/// (earlier `FROM`s are copy-source stages, e.g. Node).
 fn from_pin(containerfile: &str) -> (String, String) {
     let from_line = containerfile
         .lines()
-        .find(|line| line.starts_with("FROM "))
-        .expect("Containerfile has a FROM line");
+        .find(|line| line.starts_with("FROM docker.io/library/debian:"))
+        .expect("Containerfile has a debian FROM line");
     let pin = from_line.strip_prefix("FROM ").expect("FROM prefix").trim();
     let (name, digest) = pin
         .split_once('@')
@@ -80,7 +81,7 @@ fn slice_from<'a>(text: &'a str, marker: &str) -> &'a str {
 }
 
 #[test]
-fn base_and_composer_are_digest_pinned() {
+fn base_composer_and_node_are_digest_pinned() {
     let containerfile = read_repo_file(CONTAINERFILE);
     let (name, digest) = from_pin(&containerfile);
     assert_eq!(name, "docker.io/library/debian:trixie-slim");
@@ -110,6 +111,25 @@ fn base_and_composer_are_digest_pinned() {
     assert!(
         is_hex64(composer_digest),
         "composer digest is 64-hex: {composer_digest}"
+    );
+    let node_line = containerfile
+        .lines()
+        .find(|line| line.starts_with("FROM docker.io/library/node:"))
+        .expect("pinned Node stage FROM line present");
+    assert!(
+        node_line.starts_with("FROM docker.io/library/node:22.23.3-trixie-slim@sha256:"),
+        "Node must be version-pinned (22.23.3 trixie-slim), got: {node_line}"
+    );
+    let node_digest = node_line
+        .split("@sha256:")
+        .nth(1)
+        .expect("node digest present")
+        .split_whitespace()
+        .next()
+        .expect("node digest token");
+    assert!(
+        is_hex64(node_digest),
+        "node digest is 64-hex: {node_digest}"
     );
 }
 
@@ -184,8 +204,8 @@ fn nothing_credential_or_state_bearing_is_baked_in() {
         .collect();
     assert_eq!(
         copy_lines.len(),
-        1,
-        "the only COPY is the pinned Composer binary: {copy_lines:?}"
+        3,
+        "the only COPYs are pinned Composer + Node: {copy_lines:?}"
     );
     for forbidden in [
         ".env",
@@ -307,6 +327,7 @@ fn ci_job_filters_on_lab_surface_and_gate_rollup_needs_it() {
     assert!(job.contains("-t caduceus-lab:ci"));
     assert!(job.contains("PHP 8.4"));
     assert!(job.contains("Composer version 2.11.4"));
+    assert!(job.contains("v22.23.3"), "CI smoke pins Node v22.23.3");
     assert!(job.contains("git --version"));
 
     let gate = slice_from(&ci, "\n  gate:\n");
@@ -350,5 +371,9 @@ fn readme_documents_buildx_publish_and_noncanonical_docker_push() {
     assert!(
         readme.contains("v3.0.0"),
         "tag-gated first publish recorded in the README"
+    );
+    assert!(
+        readme.contains("22.23.3") && readme.contains("node --version"),
+        "Node 22.23.3 pin and smoke documented in the README"
     );
 }

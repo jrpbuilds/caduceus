@@ -3,9 +3,12 @@
 # R38/R40).
 #
 # Contents: PHP 8.4 CLI + a minimal extension set (mbstring,
-# xml, curl, zip), Composer, `git`, and CA roots — everything
-# a PHP golden-client test run needs from public registries,
-# and nothing else. No baked config, no credentials, no
+# xml, curl, zip), Composer, Node.js 22.23.3 (npm), `git`, and
+# CA roots — everything a PHP golden-client test run needs
+# from public registries, and nothing else. Node exists so
+# setup can run the reference client's `npm ci` + asset
+# build before PHP tests, as its CI does. No baked config,
+# no credentials, no
 # private-dependency support (R40): dependency fetches happen
 # at lab setup time over the network, never from material
 # baked into this image.
@@ -24,6 +27,14 @@
 # after the #857/L1 workflow merges) and has not happened;
 # do not publish this image by hand. See README.md.
 #
+# Node.js 22.23.3, copied from the official Node image
+# pinned by its linux/amd64 manifest digest (verified
+# 2026-12-21 via `docker buildx imagetools inspect
+# docker.io/library/node:22.23.3-trixie-slim`). Same trixie
+# userland as the base below, so the copied binary runs on
+# the loader the base already ships.
+FROM docker.io/library/node:22.23.3-trixie-slim@sha256:fb93d5cf675f6b2c297e1290a0c4f629f9027f9ca95af14d228412b8c8c07e91 AS node
+
 # Base: debian trixie-slim pinned by its linux/amd64 manifest
 # digest (verified 2026-12-21 via `docker buildx imagetools
 # inspect docker.io/library/debian:trixie-slim`; the amd64
@@ -57,17 +68,26 @@ RUN apt-get update \
 # the version is pinned here and asserted in CI.
 COPY --from=docker.io/library/composer:2.11.4@sha256:87eb088fe4f5fdd68c9774105352631ec6f822400ef2569dbc47fd8c52441416 /usr/bin/composer /usr/local/bin/composer
 
+# Node binary plus its bundled npm/npx library tree, copied
+# from the pinned stage above. The `/usr/local/bin/npm|npx`
+# symlinks the Node image ships are recreated in the RUN
+# below (a copied symlink would dereference to a loose file).
+COPY --from=node /usr/local/bin/node /usr/local/bin/node
+COPY --from=node /usr/local/lib/node_modules /usr/local/lib/node_modules
+
 # Non-root runtime user (F4 parity with the worker image:
 # uid/gid 10001, name `caduceus`). HOME/TMPDIR point at the
 # bounded tmpfs the renderer mounts (the rootfs is
 # read-only under the executor).
-RUN chmod 0755 /usr/local/bin/composer \
+RUN ln -s ../lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm \
+    && ln -s ../lib/node_modules/npm/bin/npx-cli.js /usr/local/bin/npx \
+    && chmod 0755 /usr/local/bin/composer /usr/local/bin/node \
     && groupadd --gid 10001 caduceus \
     && useradd --uid 10001 --gid caduceus --no-create-home \
        --home-dir /nonexistent caduceus
 
 LABEL org.opencontainers.image.title="caduceus-lab" \
-      org.opencontainers.image.description="Caduceus lab PHP test-execution image: PHP 8.4 + Composer + git on debian-slim (amd64)" \
+      org.opencontainers.image.description="Caduceus lab PHP test-execution image: PHP 8.4 + Composer + git + Node 22 on debian-slim (amd64)" \
       org.opencontainers.image.source="https://github.com/jrpbuilds/caduceus"
 
 USER caduceus
