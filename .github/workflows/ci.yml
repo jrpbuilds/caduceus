@@ -605,107 +605,6 @@ jobs:
           }
           echo "loud failure: $out" | head -c 400
 
-  oci-lab-image:
-    # Lab PHP test-execution image (Track L, L1 #927): build
-    # `caduceus-lab` locally (never pushed — publication is
-    # the tag-gated release workflow, job `publish-lab`)
-    # and inspect-assert the F3/F4 pins: digest-pinned base,
-    # non-root USER, no ENTRYPOINT, PHP 8.4 + Composer 2.11.4
-    # + git present, amd64 only. Path-filtered like
-    # oci-worker-image; self-skips to SUCCESS when the lab
-    # image surface is untouched. Not a required
-    # branch-protection check; existing required names are
-    # unchanged.
-    name: oci-lab-image
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    # Draft guard (ci-opt): image build is heavyweight; see rust-stable.
-    if: github.event_name != 'pull_request' || github.event.pull_request.draft == false || github.event.action == 'ready_for_review'
-    steps:
-      - name: checkout
-        uses: actions/checkout@v7
-      - name: filter image-relevant paths
-        id: filter
-        uses: dorny/paths-filter@v4
-        with:
-          filters: |
-            image:
-              - 'plugin-assets/lab-image/**'
-              - '.github/workflows/release-worker-image.yml'
-              - '.github/workflows/ci.yml'
-      - name: skip when image surface unchanged
-        if: steps.filter.outputs.image == 'false'
-        run: |
-          echo "no lab-image changes in this PR; reporting success (not skipped)"
-      - name: build lab image locally (never pushed)
-        if: steps.filter.outputs.image == 'true'
-        run: |
-          set -euo pipefail
-          docker build --pull \
-            -f plugin-assets/lab-image/Containerfile \
-            -t caduceus-lab:ci \
-            plugin-assets/lab-image
-      - name: inspect pins — entrypoint, cmd, user, arch, contents (F3/F4)
-        if: steps.filter.outputs.image == 'true'
-        run: |
-          set -euo pipefail
-          entrypoint="$(docker inspect --format '{{json .Config.Entrypoint}}' caduceus-lab:ci)"
-          echo "entrypoint: $entrypoint"
-          [ "$entrypoint" = 'null' ] || {
-            echo "expected no ENTRYPOINT (lab dispatch passes arbitrary argv)" >&2
-            exit 1
-          }
-          cmd="$(docker inspect --format '{{json .Config.Cmd}}' caduceus-lab:ci)"
-          echo "cmd: $cmd"
-          [ "$cmd" = '["php","--version"]' ] || {
-            echo "expected default CMD [php --version]" >&2
-            exit 1
-          }
-          user="$(docker inspect --format '{{.Config.User}}' caduceus-lab:ci)"
-          echo "user: $user"
-          case "$user" in
-            ""|root|0|0:0)
-              echo "expected a non-root image USER" >&2
-              exit 1
-              ;;
-          esac
-          [ "$user" = 'caduceus' ] || {
-            echo "expected USER caduceus (uid 10001 parity pin)" >&2
-            exit 1
-          }
-          arch="$(docker inspect --format '{{.Architecture}}' caduceus-lab:ci)"
-          echo "arch: $arch"
-          [ "$arch" = 'amd64' ] || {
-            echo "expected amd64-only image" >&2
-            exit 1
-          }
-          # PHP 8.4 + Composer (pinned) + git + CA roots +
-          # the minimal extension set; uid must be non-root.
-          docker run --rm --entrypoint /bin/sh caduceus-lab:ci -c '
-            set -eu
-            php -v | grep -q "PHP 8.4"
-            composer --version | grep -q "Composer version 2.11.4"
-            git --version >/dev/null
-            php -m | grep -qi "^mbstring$"
-            php -m | grep -qi "^dom$"
-            php -m | grep -qi "^curl$"
-            php -m | grep -qi "^zip$"
-            test -s /etc/ssl/certs/ca-certificates.crt
-            uid="$(id -u)"
-            echo "container uid: $uid"
-            [ "$uid" != "0" ]
-          '
-      - name: smoke — default CMD prints the PHP version
-        if: steps.filter.outputs.image == 'true'
-        run: |
-          set -euo pipefail
-          out="$(docker run --rm caduceus-lab:ci 2>&1)"
-          echo "$out"
-          printf '%s\n' "$out" | grep -q 'PHP 8.4' || {
-            echo "expected default CMD to print the PHP 8.4 version, got: $out" >&2
-            exit 1
-          }
-
   oci-live-certification:
     # Live adversarial Docker certification (issue #252): the
     # merge-blocking security gate for executor/config/state/
@@ -866,7 +765,7 @@ jobs:
     # ci-optimisation build notes.
     name: gate
     if: always()
-    needs: [rust-stable, clippy, cargo-audit, python, oci-reference-image, oci-worker-image, oci-lab-image, oci-live-certification]
+    needs: [rust-stable, clippy, cargo-audit, python, oci-reference-image, oci-worker-image, oci-live-certification]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
@@ -878,12 +777,11 @@ jobs:
           PYTHON: ${{ needs['python'].result }}
           OCI_REFERENCE_IMAGE: ${{ needs['oci-reference-image'].result }}
           OCI_WORKER_IMAGE: ${{ needs['oci-worker-image'].result }}
-          OCI_LAB_IMAGE: ${{ needs['oci-lab-image'].result }}
           OCI_LIVE_CERTIFICATION: ${{ needs['oci-live-certification'].result }}
         run: |
           set -euo pipefail
           failed=0
-          for pair in "rust-stable=$RUST_STABLE" "clippy=$CLIPPY" "cargo-audit=$CARGO_AUDIT" "python=$PYTHON" "oci-reference-image=$OCI_REFERENCE_IMAGE" "oci-worker-image=$OCI_WORKER_IMAGE" "oci-lab-image=$OCI_LAB_IMAGE" "oci-live-certification=$OCI_LIVE_CERTIFICATION"; do
+          for pair in "rust-stable=$RUST_STABLE" "clippy=$CLIPPY" "cargo-audit=$CARGO_AUDIT" "python=$PYTHON" "oci-reference-image=$OCI_REFERENCE_IMAGE" "oci-worker-image=$OCI_WORKER_IMAGE" "oci-live-certification=$OCI_LIVE_CERTIFICATION"; do
             job_name="${pair%%=*}"
             result="${pair#*=}"
             echo "$job_name: $result"

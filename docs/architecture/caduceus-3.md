@@ -14,7 +14,8 @@ register, build breakdown, rolling-wave PM. As-built Auto Review map:
 [`auto-review.md`](./auto-review.md).
 
 **Architecture baseline (K4 / R03):** the *build-breakdown corrected
-target* — mirror-backed tools, daemon-config lab commands, banded
+target* — mirror-backed tools, Actions-canonical verification
+commands (daemon lab config dormant/superseded, R32/R37), banded
 confidence gate, engine behind flag, sticky + Check Run — not the raw
 design-brief sketch.
 
@@ -66,16 +67,16 @@ superseded text quoted.
 | R29 | 401 refresh | Accepted | Refresh-retry-once (Jake, 2026-12-19): GET/PATCH/DELETE (DELETE idempotent) retry once after token refresh (S3.1a); POST only on 401 (S3.1b); mint-endpoint failures take the failure-semantics mint row, not R29 retry; no conditional-GET replay against pre-refresh cache entries |
 | R30 | JWT crate | Accepted | `jsonwebtoken` 12 + `rust_crypto` ratified as shipped (Jake, 2026-12-19); RS256 only (iat backdate 60s, exp 540s); **S5 spike struck** — no spike gate remains |
 | R31 | Empty `watched_repos` | Accepted | Empty = all repositories enumerated via the App-credentialed installations listing (JWT-authenticated `/app/installations` pagination, budget-guarded — enumeration, distinct from per-owner resolution on the token-mint path); non-empty configured list wins — **ratified as shipped (Jake, 2026-12-19)** |
-| R32 | Lab commands | Accepted | Daemon config only v1; never PR-head |
-| R33 | Fork lab | Accepted (Phase 5 ruling 2026-12-21) | Separate deny-by-default `lab_fork_policy`; `allow_fork_prs` does not enable lab |
-| R34 | Lab network | Accepted | Two-phase only (drop single-phase shortcut) |
-| R35 | Lab cache | Accepted | No cache mount v1; no shared cache |
-| R36 | Lab effort | Accepted (Phase 5 ruling 2026-12-21) | Per-profile daemon-config default; allowlisted rerun may raise to `high`; allowlist in daemon config, raise echoed in results |
-| R37 | Repro | Accepted | Deterministic v1 (trusted profile test at base vs head) |
-| R38 | Lab image | Accepted (Phase 5 ruling 2026-12-21) | `caduceus-lab`, amd64-only v1, digest-pinned, pull-policy reuse; multi-arch deferred |
-| R39 | Lab suite | Accepted | Full suite v1; separate lab resources |
-| R40 | Private deps | Accepted | Unsupported v1 (non-goal) |
-| R41 | TrustedHost | Deferred (Phase 6) | Delete with `worker_command`; OCI required iff lab enabled |
+| R32 | Lab commands | Removed (2026-12-22 pivot) | Daemon config only v1; never PR-head |
+| R33 | Fork lab | Removed (2026-12-22 pivot) | Separate deny-by-default `lab_fork_policy`; `allow_fork_prs` does not enable lab |
+| R34 | Lab network | Removed (2026-12-22 pivot) | Two-phase only (drop single-phase shortcut) |
+| R35 | Lab cache | Removed (2026-12-22 pivot) | No cache mount v1; no shared cache |
+| R36 | Lab effort | Removed (2026-12-22 pivot) | Per-profile daemon-config default; allowlisted rerun may raise to `high`; allowlist in daemon config, raise echoed in results |
+| R37 | Repro | Removed (2026-12-22 pivot) | Deterministic v1 (trusted profile test at base vs head) |
+| R38 | Lab image | Removed (2026-12-22 pivot) | `caduceus-lab`, amd64-only v1, digest-pinned, pull-policy reuse; multi-arch deferred |
+| R39 | Lab suite | Removed (2026-12-22 pivot) | Full suite v1; separate lab resources |
+| R40 | Private deps | Removed (2026-12-22 pivot) | Unsupported v1 (non-goal) |
+| R41 | TrustedHost | Deferred (Phase 6) | Delete with `worker_command` |
 | R42 | Hermes | Accepted intent | Delete from repo at Phase 6; spin-out adapter only if maintained (Jake leaning yes — schedule Phase 6) |
 | R43 | Findings-as-issues | Accepted | Not in 3.0.0; App must not request Issues-write |
 | R44 | Voice gate | Accepted | Keep; `Comment` channel reused for annotations |
@@ -1676,9 +1677,10 @@ fires.
   linked from #748; a follow-up issue is cut at Phase 4
   close if triggered. Parking is correct; invisibility would
   be the defect.
-- Phase 5 fills the H5b LabResult seam (`exec_*` fields) —
-  no schema surgery owed there if this phase lands as
-  specified.
+- Phase 5 filled the H5b LabResult seam (`exec_*` fields,
+  #944) — the seam shipped, then the Track L substrate was
+  removed under the 2026-12-22 pivot (Q6); see the Phase 5
+  record. No schema surgery is owed there.
 - R08 migration (if X0 lands SQLite): PR-A0-IMPORT precedes
   PR-A1a's state fields (X0 rule above); sequencing recorded
   at X0.
@@ -1686,122 +1688,29 @@ fires.
 ---
 ## Phase 5 — OCI verification lab
 
-Status: **Elaborated** (Jake rulings 2026-12-21 Europe/London;
-recommended defaults adopted — see Decision-log amendments).
-Goal: run trusted, daemon-configured verification (target test suite
-and deterministic repro) inside OCI containment, returning only a
-validated envelope, so findings can be checked against executed
-evidence — without ever executing PR-head-supplied commands,
-credentials, or state. Lab commands come from daemon config only
-(R32), never PR-head.
+Status: **Closed by removal** (elaborated 2026-12-21; parked
+2026-12-22; substrate removed thereafter under the Q6 ruling).
+Historical record: this phase designed a daemon-resident
+verification lab (digest-pinned `caduceus-lab` image, daemon
+`lab:` profiles, two-phase dispatch, `LabResult` envelope,
+golden path, effort controls). Slices L1/L2/L4 merged dormant;
+L3 reached branch-only; L5/L6 were never built. The park ruling
+found no consumer acting on lab verdicts and made GitHub
+Actions the canonical execution config — base-supplied Actions
+workflows running jobs in digest-pinned stock runner/container
+images (bespoke `caduceus-lab` only if separately published),
+with Caduceus consuming check-run evidence and executing
+nothing itself. Dormant substrate was then removed rather than
+kept indefinitely; at most the UA construction-site registry
+pin survives as standalone Phase-4 hygiene if so ruled. R32–R40
+below survive as historical rulings only. Revival, if ever
+ruled, starts fresh from this record — it does not resume
+dormant code, because none remains.
 
-Terms used in this section (first-use definitions): a **lab
-profile** is daemon-config-owned per-repo lab configuration (image,
-setup/test commands, resource ceilings, effort); **two-phase
-dispatch** is setup (network) → test (offline) → optional
-repro@base; **LabResult** is the versioned lab envelope returned
-through the validated envelope path; the **golden path** is the one
-named private-client PHP client pinned as the v1 verification
-target. The verification lab is distinct from the L2 soak
-programme (`lab_soak_test.rs` arms measure engine priority
-ordering; the lab runs target tests/repro).
-
-### Non-goals (Phase 5)
-
-- PR-head-supplied lab commands, ever (R32). Lab commands, images,
-  and profiles come from daemon config only.
-- Single-phase lab dispatch (R34 dropped it), shared lab cache or
-  cache mounts v1 (R35), private-dependency resolution v1 (R40).
-- GitHub credentials or daemon state inside lab containers; results
-  return only via the validated envelope path.
-- Unbounded lab spend: if spend or the golden-path client cannot be
-  bounded, the phase defers with reasons recorded (#780 gate
-  criteria) rather than landing unbounded execution (Entry gate).
-- Prompt-text, verdict, or gate-band changes outside existing
-  gated arms (Phase 4 non-goal carried forward).
-
-### Frozen facts (verified at `ae70fd2c` at this gate)
-
-- No lab code on main: no `LabResult`, `lab_fork_policy`, `caduceus-lab`,
-  `phase_timings_ms`, or `exec_*` lab-envelope fields in `src/`
-  (grep-verified). The H5b seam is a Phase 4 spec row only; L4
-  lands the fields and their fill.
-- Minimal H5a provenance stamps landed (`4affe543`):
-  assembling-process `worker_binary_sha256` + acquired
-  `image_digest`; `CAPTURE_SCHEMA_VERSION = 15`. Full H5a landed
-  via #938 (`7f863059`): `CAPTURE_SCHEMA_VERSION = 16`, adding
-  `image_repo_digest`, `image_pin_digest`, and `execution_regime`
-  (see the PR-H5a row erratum).
-- `auto_review.tool_batching` defaults `false`; the batching core
-  (#861, `02aea401`) is merged dormant; its verdict/switch-on tail
-  is #925.
-- Phase 4 tails retagged phase-5 at wrap-up: #854, #858, #860,
-  #862–#868, #871, #925, plus the #851 probe exception. Phase 5
-  inherits these tails; it does not start clean.
-- Tags stop at `v2.3.0`: no `v*` release tag exists for #857/#705
-  to publish against.
-
-### Decision-log amendments (applied by this elaboration)
-
-- R33 ruled: separate deny-by-default `lab_fork_policy`
-  (decide-at-5.2 note closed).
-- R36 Accepted: per-profile daemon-config default; allowlisted
-  rerun may raise to `high`; allowlist in daemon config (never
-  repo content), raise echoed in LabResult + capture.
-- R38 Accepted: `caduceus-lab`, amd64-only v1, digest-pinned,
-  pull-policy reuse; multi-arch deferred explicitly.
-- R32/R34/R35/R37/R39/R40 ratified unchanged; elaborated in the
-  Decision register below.
-- #780 prerequisite correction: the dedicated
-  `CADUCEUS_WORKER_LLM_API_KEY` item is superseded by #817
-  one-key reuse (`33d8c22`) — no mint required unless key
-  isolation is wanted. R45 closed earlier (Phase 2.5 D5,
-  `fd48cac`).
-
-### Entry gate
-
-No Track L build slice opens until its row holds. Ruled in
-principle means the shape is decided and only the named value is
-outstanding; unbounded execution stays excluded until values land.
-
-| # | Criterion | Status |
-|---|---|---|
-| E1 | Elaboration accepted into this living spec (Jake tick) | **Met by ruling** (2026-12-21 Europe/London; this section lands it) |
-| E2 | #743 flip soaked: ≥3 clean post-fix admissions, rollback rehearsal record, #703 conditions dispositioned | Open — approved 2026-12-21, evidence pending on #743 |
-| E3 | Spend bounds: per-phase walls/ceilings per lab run bounding worst-case cost | **Met** — setup 600 s / test 1800 s / repro 1800 s per lab run, no global cap; required at load with no invented defaults beyond these (recorded on #928 comment 7924499782, 2026-12-21 Europe/London) |
-| E4 | Golden-path client pinned by name | Ruled in principle — TODO(JAKE): client repo name |
-| E5 | R33 fork-lab policy ruled | **Met** — separate deny-by-default `lab_fork_policy` |
-| E6 | H5b lab-envelope seam fields exist to fill | Open — L4 lands fields as its first commit, then fills them |
-| E7 | GHCR publish path live with a real digest for the lab substrate | Partial — review-reference `v3` pushed 2026-12-20 (digest `sha256:2465c656…`); canonical publish at release tag — TODO(JAKE): tag string |
-
-#780 prerequisites, re-read: (1) GHCR path — met for the
-review-reference image only; canonical `caduceus-worker` publish
-(#705) still owed at the tag. (2) Dedicated worker key —
-superseded by #817 one-key reuse (`33d8c22`); no equal-at-load
-refusal when unset; no mint required unless isolation is wanted.
-(3) #743 flip completed 2026-12-20 and soaked — flip done,
-soak/rollback close-out open (E2).
-
-### Steps — tracks
-
-Drafting runs wide in parallel; merge and cargo gates are
-serialized (one cargo-family invocation at a time; AGENTS.md gate
-at every slice). Conditional slices open no PR until their verdict
-records. Track L is the lab proper (#780); Track H-tail is the
-Phase 4 Train H cohort retagged at wrap-up (spec home: Phase 4
-Train H table); Track P is publish/proof.
-
-#### Track L — lab proper (#780)
-
-| Step | What | Where | Size | Acceptance |
-|---|---|---|---|---|
-| L0 (landed by this section) | This elaboration: objectives, entry gate, slices, register, sequencing, revisits | `docs/architecture/caduceus-3.md` | S | Ruled text matches #780/#857/#705/#858/#925/#743/#851 decision records; TODO(JAKE) values explicit at landing, none invented (E3 since filled from #928 comment 7924499782; E4/E7 values remain owed) |
-| L1 — PHP lab image | `caduceus-lab` amd64-only v1: PHP runtime + Composer + git on a pinned base digest, digest-pinned, pull-policy reuse (R38); published via the GHCR path with manifest annotations (coordinate with #857 W1, do not duplicate); no private-repo credentials in image (R40) | lab image assets + release workflow; contract test | M | Clean-store pull of the pinned digest succeeds; entrypoint/user/env contract pins pass; annotation assert passes at first tagged publish; plain `docker push` documented non-canonical |
-| L2 — Daemon lab profiles | Daemon-config lab profile schema: image digest ref, setup/test commands (daemon config only — load-time refusal for PR-head-sourced commands, R32), per-phase wall ceilings (E3: setup 600 s / test 1800 s / repro 1800 s, no global cap), effort default (R36), network phases; `lab_fork_policy` deny-by-default separate knob (R33); OCI image ref required at load — no in-process fallback (R41) | daemon config + lab profile types; tests | M | PR-head command sourcing refused at load (pin); fork PR without `lab_fork_policy` enable gets no lab run (pin); profile-less repo attempts no dispatch; ceilings default-deny when unset |
-| L3 — Two-phase dispatch | Setup container (network: dependency fetch per profile) → test container (offline, no egress route) → optional repro@base (trusted profile test at base vs head, R37); no single-phase path exists in code (R34); setup failure short-circuits with an error row, never partial silent success | lab dispatch alongside executor; tests | M | Test phase has no egress (pin); base-vs-head repro divergence attributable by digest echo or labelled `inconclusive`; setup failure produces error row in call order |
-| L4 — LabResult + H5b seam fill | Versioned lab envelope: `exec_outcome`, `exec_exit_code`, `exec_duration_ms` per phase, stdout/stderr sha256 over scrubbed text + scrubbed byte lengths (raw lengths never persisted), `image_digest` (null only under in-process lab), named `phase_timings_ms` keys {prep, finder, verifier, synth} (never B3 evidence); first commit lands H5b fields + decode pins (unpaid Phase 4 row), later commits fill from L3; old lab rows decode (serde-default) | lab envelope (soak rows); executor tail validation; tests | M | Old rows decode; digests only, never raw output (pin); malformed envelope rejected at intake, never persisted; UA construction-site registry pin incl. checks client (H5b remainder) |
-| L5 — Golden path | Pinned private-client PHP golden path (name TODO(JAKE): see Entry gate E4) end-to-end: profile → two-phase dispatch → LabResult → finding evidence; full suite v1, no subsetting (R39); public-registry deps only, no credentials (R40) | golden-path profile + dogfood record | M | Golden-path run recorded on #780 with validated LabResult per phase; over-ceiling fixture returns error row (kill path, never silent drop); soak of golden path recorded before phase exit |
-| L6 — Effort + repro hardening | Effort per R36: per-profile config default; allowlisted rerun may raise to `high`, echoed in LabResult + capture; deterministic repro v1 environment-pinned (image + lockfile digests echoed where present); flaky repro labelled `inconclusive`, never forced | lab config + dispatch; tests | S–M | Non-allowlisted raise refused (pin); raise echo present on allowlisted rerun; repro repeatability pin on fixture (same inputs ⇒ same outcome label) |
+The Track H-tail and Track P tables that follow this record
+are carried verbatim except the H-H5a row, updated for the
+#944 H5b remainder — they are Phase-4/publish records, not
+lab execution, and this removal does not otherwise touch them.
 
 #### Track H-tail — Phase 4 retagged cohort
 
@@ -1809,7 +1718,7 @@ Train H table); Track P is publish/proof.
 |---|---|
 | H-TVB — #925 B3 verdict run | Shipped aggregator on the PR1 segment (T0 `2026-12-21T13:58:39Z`) at settled N≥20 (cache ≥100 measurable + coverage ≥0.50; first-send ≥20 lane-runs); verdict exactly once on #861 with {5,10,15,25}% sweep; arm needs CI95 lower ≥10%, decline CI95 upper <10%. At the 17:56 Europe/London readout: 19/20 qualifying, E2 exact saving 0.0000 (all batches size-1) ⇒ trends decline. Same run emits #866/#867/#868 numbers + #854 tail. Completes before any segment-flipping deploy (D2) |
 | H-TAP — #871 ordered taps | Landed via #937 (`a804fa9f`). Deps met (#853 echoes, #861 delay seam). Ordered `(lane, round, tool, path arg, duration ms)` taps, serial-wall reconstruction, leakage pin (predict at t uses only taps ≤t); labelled mechanics only, never production-gate evidence |
-| H-H5a — #860 full H5a + H5b | Beyond minimal stamper: pin-vs-acquired split, regime tagging, loss-window matrix pins, dogfood proof per regime (stamped digest == independently computed digest), aggregator provenance consumption. D-rulings recorded on #860 (2026-12-21); full H5a landed via #938 (`7f863059`, schema v16 — see PR-H5a row erratum). Remaining: H5b addendum + per-regime dogfood proof on live captures (#860 stays open) |
+| H-H5a — #860 full H5a + H5b | Beyond minimal stamper: pin-vs-acquired split, regime tagging, loss-window matrix pins, dogfood proof per regime (stamped digest == independently computed digest), aggregator provenance consumption. D-rulings recorded on #860 (2026-12-21); full H5a landed via #938 (`7f863059`, schema v16 — see PR-H5a row erratum); H5b remainder (decode pins + UA registry) landed via #944. Remaining: per-regime dogfood proof on live captures (#860 stays open) |
 | H-ARM — #862 ablation | Gated on #925 cohort: lab-only arm knob, order-digest equality serial-vs-batched, Tier-G before any win claim |
 | H-C2C3 — #863 hunk fetch + pairing | Behind PR-H1 premise; deny-before-serve pins; if B3 declined and H1-ON never arms, batched-path premise needs re-ruling on verdict numbers before build |
 | H-C1 — #864 search bundle | After #863; shared cumulative cap, withheld totals only; inconclusive arm ships default-off |
@@ -1833,18 +1742,19 @@ Train H table); Track P is publish/proof.
 
 | ID | Ruling | Consequence |
 |---|---|---|
-| R32 Lab commands | Daemon config only v1; never PR-head (ratified) | L2 load-time refusal for PR-head-sourced commands, pinned |
-| R33 Fork lab | Separate deny-by-default `lab_fork_policy` (ruled 2026-12-21) | Fork lab exposure independent of `allow_fork_prs`; L2/L3 admission checks the lab knob |
-| R34 Lab network | Two-phase only (ratified) | No single-phase dispatch path in code; test phase offline by construction |
-| R35 Lab cache | No cache mount v1; no shared cache (ratified) | Setup fetches fresh per run under E3 ceilings; revisit needs poisoning analysis + recorded amendment |
-| R36 Lab effort | Per-profile daemon-config default; allowlisted rerun may raise to `high` (ruled 2026-12-21) | Allowlist in daemon config only; raise echoed in LabResult + capture (L6 pins) |
-| R37 Repro | Deterministic v1: trusted profile test at base vs head (ratified) | Same pinned image both sides; divergence digest-attributable or `inconclusive` |
-| R38 Lab image | `caduceus-lab`, amd64-only v1, digest-pinned, pull-policy reuse (ruled 2026-12-21) | Test-execution image distinct from review worker image; multi-arch deferred |
-| R39 Lab suite | Full suite v1; separate lab resources (ratified) | Lab ceilings are profile fields, never drawn from review-engine budgets |
-| R40 Private deps | Unsupported v1 (ratified) | Golden path uses public-registry deps only; needing private deps is out of v1 scope by name, never a silent failure |
+| R32 Lab commands | Daemon config only v1; never PR-head (ratified) — removed 2026-12-22 pivot (Q6) | Historical ruling only; substrate removed. See Phase 5 record above. |
+| R33 Fork lab | Separate deny-by-default `lab_fork_policy` (ruled 2026-12-21) — removed 2026-12-22 pivot (Q6) | Historical ruling only; substrate removed. See Phase 5 record above. |
+| R34 Lab network | Two-phase only (ratified) — removed 2026-12-22 pivot (Q6) | Historical ruling only; substrate removed. See Phase 5 record above. |
+| R35 Lab cache | No cache mount v1; no shared cache (ratified) — removed 2026-12-22 pivot (Q6) | Historical ruling only; substrate removed. See Phase 5 record above. |
+| R36 Lab effort | Per-profile daemon-config default; allowlisted rerun may raise to `high` (ruled 2026-12-21) — removed 2026-12-22 pivot (Q6) | Historical ruling only; substrate removed. See Phase 5 record above. |
+| R37 Repro | Deterministic v1: trusted profile test at base vs head (ratified) — removed 2026-12-22 pivot (Q6) | Historical ruling only; substrate removed. See Phase 5 record above. |
+| R38 Lab image | `caduceus-lab`, amd64-only v1, digest-pinned, pull-policy reuse (ruled 2026-12-21) — removed 2026-12-22 pivot (Q6) | Historical ruling only; substrate removed. See Phase 5 record above. |
+| R39 Lab suite | Full suite v1; separate lab resources (ratified) — removed 2026-12-22 pivot (Q6) | Historical ruling only; substrate removed. See Phase 5 record above. |
+| R40 Private deps | Unsupported v1 (ratified) — removed 2026-12-22 pivot (Q6) | Historical ruling only; substrate removed. See Phase 5 record above. |
 
 R41 stands touched only as noted in L2 (OCI required iff lab
-enabled; deletion remains Phase 6).
+enabled; deletion remains Phase 6). The lab clause is removed
+with the schema; deletion otherwise remains Phase 6.
 
 ### Sequencing and dependencies
 
@@ -1859,43 +1769,35 @@ enabled; deletion remains Phase 6).
    full H5a (landed #938; dogfood proof remains). Conditional
    cohort (#862–#868, H1-ON) only on its
    recorded numbers — no cohort PR opens on issue-body deps alone.
-4. Track L (L1–L6) after Entry gate E2, E3 values, E4 name, E6;
-   lab field names come from the H5b row — #860 must not pre-spend
-   them outside L4.
-5. Publish track at the release tag: #857 assert + #705 publish +
+4. Publish track at the release tag: #857 assert + #705 publish +
    pin update are one moment; workflow/docs code merges ahead of
    it. #858 readback and #743 evidence are operator records, not
    build slices.
 
 ### Rollback
 
-- No lab profile ⇒ no lab runs. Rollback of any lab slice =
-  remove/disable its profile in daemon config; image rollback =
-  revert to the prior digest pin (digest-only form).
-- LabResult/capture additive fields decode under serde-default;
-  the rollback capture-loss window is the Phase 4 runbook window
-  (retain unreadable, report, never silent).
 - Batching decline branch: core retained dormant, default
   `false` (ruled 2026-12-21) — nothing to roll back.
 
 ### Acceptance (phase)
 
-Phase 5 closes when: (i) the golden path runs live under a lab
-profile returning a validated LabResult (per-phase `exec_*`,
-scrubbed digests/lengths, `image_digest`, named `phase_timings_ms`)
-with evidence on #780; (ii) containment pins green (no credential/
-state in lab containers, envelope-only return, raw output never
-persisted); (iii) every lab run executed under recorded E3
-ceilings, over-ceiling fixture proving the kill/error-row path;
-(iv) inherited tails dispositioned — B3 verdict once (#925), each
-of #862–#868 arm/decline/`unmeasurable` on its numbers, full H5a
-dogfood proof per regime (#860), #858 readback, #857 assert + pin
-(#705), #743 closed or carried exception with dated ruling, #851
-carried exception standing; (v) this section truthful at close
-(profile schema, LabResult fields, fork policy, effort default,
-image name) with revisits dispositioned below. No all-decline
-close without explicit close-gate acceptance (Phase 4 rule
-carried forward); no claim exceeds its lab/verdict evidence.
+Phase 5 closes by removal (see the record above): (i) the
+golden path never ran live — retired unmet under the
+2026-12-22 pivot (Q6), superseded by the Actions-canonical
+route; (ii) containment pins and (iii) E3-ceiling execution
+are retired with the substrate — no lab containers run and no
+LabResult is produced. (iv) inherited tails dispositioned —
+B3 verdict once (#925), each of #862–#868
+arm/decline/`unmeasurable` on its numbers, full H5a dogfood
+proof per regime (#860), #858 readback, #857 assert + pin
+(#705), #743 closed or carried exception with dated ruling,
+#851 carried exception standing — remain owed and tracked in
+the Track H-tail and Track P tables above, which this removal
+does not discharge; (v) this section truthful at close (this
+removal record, register end-state, H-tail/P tables) with
+revisits dispositioned below. No all-decline close without
+explicit close-gate acceptance (Phase 4 rule carried
+forward); no claim exceeds its lab/verdict evidence.
 
 ### Revisits and open values
 
@@ -1908,19 +1810,13 @@ carried forward); no claim exceeds its lab/verdict evidence.
   pin-field form, regime tagging, aggregator-consumption scope,
   plus template-hash/partial-capture ratifications: recorded on
   #860 (2026-12-21) before coding; full H5a landed via #938
-  (`7f863059`). Still owed: H5b addendum + per-regime dogfood
-  proof (#860 remains open for those).
-- **TODO(JAKE) values** — spend ceilings (E3) filled: setup 600 s /
-  test 1800 s / repro 1800 s, no global cap, recorded on #928
-  (comment 7924499782, 2026-12-21 Europe/London). Still owed:
-  golden-path client repo name (E4) and release tag string
-  (E7/P-ANN). No slice invents these; each remaining TODO clears
-  by an issue-recorded value.
+  (`7f863059`). Still owed: per-regime dogfood proof
+  on live captures (#860 remains open for that leg).
 - **Seed-`file_diff`/cross-generation memo** — parked; trigger
   unchanged (H0 duplication measurement, #748 link); cut the
   follow-up only if triggered.
 - **apt pins + `git --version` assert** — owed to the deploy
-  runbook image section; L1 inherits the same assert discipline.
+  runbook image section.
 
 ---
 

@@ -112,11 +112,6 @@ Record all operator-visible changes in
    `ghcr.io/jrpbuilds/caduceus-worker-reference` (`X.Y.Z` and
    `latest`) with provenance. The digest is appended to the
    GitHub release notes when that release already exists.
-   The same workflow's `publish-lab` job (Track L, L1 #927)
-   publishes `ghcr.io/jrpbuilds/caduceus-lab` (`X.Y.Z` and
-   `latest`, `linux/amd64` only) with provenance and echoes
-   its digest-only pin the same way; it publishes only on
-   the tag — the first publish waits on the `v3.0.0` tag.
 5. **Verify.** The published tag resolves to the reviewed
    release commit; the release notes match the changelog
    section; the tarball and checksum are attached. Download,
