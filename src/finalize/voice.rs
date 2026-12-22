@@ -5,9 +5,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::github::Client;
 
+use crate::github::client::voice::{terminal_from_voice, validate_pr_body, validate_pr_title};
 use crate::github::issue::IssueKey;
 use crate::infra::config::Config;
-use crate::github::client::voice::{terminal_from_voice, validate_pr_body, validate_pr_title};
 use crate::infra::error::CaduceusResult;
 use crate::worker::WorkerResult;
 
