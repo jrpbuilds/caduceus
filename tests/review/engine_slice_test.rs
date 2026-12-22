@@ -2933,11 +2933,14 @@ async fn single_shot_repair_note_wording_bound_and_position() {
     // #829 F1 finder echo, single-shot side.
     //
     // The single-shot repair (`run_finder_single` in finder.rs)
-    // now echoes the failed assistant reply verbatim before
-    // the note, at parity with both loop repair sites in
-    // loop.rs (loop echo pinned in engine_loop_test.rs). This
-    // test pins the echo's role/position/content alongside the
-    // note properties: role, last-position, wording, embedded
+    // echoes the failed assistant reply before the note, at
+    // parity with both loop repair sites in loop.rs (loop echo
+    // pinned in engine_loop_test.rs). #840: the echo rides one
+    // bounded, scrubbed helper (256 KiB cap, credential-pattern
+    // and secret-value scrub, truncation marker) — a clean
+    // short reply passes through unchanged. This test pins the
+    // echo's role/position/content alongside the note
+    // properties: role, last-position, wording, embedded
     // error/reasons, and the 2048-byte bound.
     let root = tempdir("slice-repair-note");
     let h = harness(&root, false).await;
@@ -2970,7 +2973,7 @@ async fn single_shot_repair_note_wording_bound_and_position() {
         "aggregate excess counting preserves exact total: {}",
         review.summary
     );
-    let (is_user, note, echo_is_assistant_verbatim) = {
+    let (is_user, note, echo_is_assistant_bounded) = {
         let requests = client.requests.lock().expect("lock");
         let repair = requests
             .iter()
@@ -2992,8 +2995,9 @@ async fn single_shot_repair_note_wording_bound_and_position() {
     };
     assert!(is_user, "repair note is a user message");
     assert!(
-        echo_is_assistant_verbatim,
-        "failed reply echoed verbatim immediately before the repair note (loop parity)"
+        echo_is_assistant_bounded,
+        "clean short failed reply echoed unchanged (bounded scrubbed echo) \
+         immediately before the repair note (loop parity)"
     );
     assert!(
         note.starts_with("Your previous reply could not be used: all candidates dropped ("),
@@ -3084,8 +3088,10 @@ async fn single_shot_repair_note_wording_bound_and_position() {
 #[tokio::test]
 async fn single_shot_decode_failure_echoes_failed_reply_before_note() {
     // F1 decode branch (#829): a malformed single-shot reply is
-    // echoed verbatim immediately before the repair note on
-    // the retry request, mirroring the loop-side decode echo.
+    // echoed immediately before the repair note on the retry
+    // request, mirroring the loop-side decode echo. #840: the
+    // echo is bounded and scrubbed; this clean short reply
+    // passes through unchanged.
     let root = tempdir("slice-repair-echo-decode");
     let h = harness(&root, false).await;
     let prep = prep_for(&h).await;
@@ -3116,7 +3122,7 @@ async fn single_shot_decode_failure_echoes_failed_reply_before_note() {
     assert_eq!(
         echo_msg.content.as_deref(),
         Some(garbage),
-        "failed reply echoed verbatim before the note"
+        "clean short failed reply echoed unchanged (bounded scrubbed echo) before the note"
     );
     assert_eq!(note_msg.role, Role::User);
     assert!(
@@ -3230,4 +3236,76 @@ async fn static_report_counters_are_discarded_not_surfaced() {
             "counter {needle} must not surface in the capture"
         );
     }
+}
+
+#[tokio::test]
+async fn single_shot_repair_echo_bounds_and_scrubs() {
+    // #840 single-shot side: an oversized failed reply carrying
+    // a credential pattern and the egress secret value is
+    // echoed through the one bounded helper — scrubbed first,
+    // then capped at 256 KiB with an explicit omission marker.
+    // The tail past the cap never reaches the repair request
+    // (and so never persists via request capture).
+    let root = tempdir("slice-repair-echo-bounded");
+    let h = harness(&root, false).await;
+    let prep = prep_for(&h).await;
+    let mut inp = inputs(&h.cfg);
+    inp.secret = Some("CANARY-ECHO-SECRET-840".to_string());
+    let garbage = format!(
+        "HEAD-SENTINEL ghp_1234567890abcdef CANARY-ECHO-SECRET-840 {} TAIL-SENTINEL",
+        "x".repeat(300 * 1024)
+    );
+    let client = laned_fake(
+        vec![],
+        vec![json_response(&garbage), json_response("{\"findings\":[]} ")],
+        vec![],
+        vec![],
+    );
+    let (_result, _capture) = run_engine(&client, &prep, &h.tools, &inp)
+        .await
+        .expect("decode repair completes");
+    let requests = client.requests.lock().expect("lock");
+    let repair = requests
+        .iter()
+        .find(|r| {
+            r.messages.iter().any(|m| {
+                m.content
+                    .as_deref()
+                    .is_some_and(|c| c.contains("Your previous reply could not be used:"))
+            })
+        })
+        .expect("repair request");
+    let echo_msg = &repair.messages[repair.messages.len() - 2];
+    assert_eq!(echo_msg.role, Role::Assistant);
+    let echo = echo_msg.content.as_deref().expect("echo content");
+    assert!(
+        echo.starts_with("HEAD-SENTINEL"),
+        "echo head survives the bound"
+    );
+    assert!(
+        echo.contains("\u{00ab}redacted\u{00bb}"),
+        "credential pattern redacted in echo"
+    );
+    assert!(
+        !echo.contains("ghp_1234567890abcdef"),
+        "raw credential pattern absent from echo"
+    );
+    assert!(
+        !echo.contains("CANARY-ECHO-SECRET-840"),
+        "raw secret value absent from echo"
+    );
+    assert!(
+        !echo.contains("TAIL-SENTINEL"),
+        "tail past the 256 KiB cap is cut"
+    );
+    assert!(
+        echo.len() <= 256 * 1024 + 80,
+        "echo bounded at the 256 KiB cap plus marker: {} bytes",
+        echo.len()
+    );
+    assert!(
+        echo.contains("bytes omitted"),
+        "explicit truncation marker present: ...{}",
+        &echo[echo.len().saturating_sub(80)..]
+    );
 }

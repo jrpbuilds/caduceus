@@ -4650,7 +4650,7 @@ async fn within_budget_garbage_repairs_once_then_degrades() {
             .iter()
             .filter_map(|m| m.content.as_deref())
             .any(|c| c == "garbage one"),
-        "failed reply echoed verbatim"
+        "clean short failed reply echoed unchanged (bounded scrubbed echo)"
     );
     assert!(
         second
@@ -5564,15 +5564,16 @@ async fn fetched_only_rates_stamp_judged_usd_in_process() {
 #[tokio::test]
 async fn loop_all_dropped_repair_echoes_reply_before_note() {
     // #505 finder-echo residual, loop side: the all-dropped
-    // repair branch echoes the failed assistant reply verbatim
+    // repair branch echoes the failed assistant reply
     // immediately before the user repair note — the same shape
     // the decode-error branch pin
     // (`within_budget_garbage_repairs_once_then_degrades`)
-    // asserts for garbage replies. The single-shot finder has
-    // no echo at either repair site yet; that discrepancy is
-    // flagged in engine_slice_test.rs and tracked on #505.
-    // Do not copy this pin to the single-shot path until the
-    // behaviour lands there.
+    // asserts for garbage replies. The single-shot finder
+    // echoes at parity (#829 F1; pinned in
+    // engine_slice_test.rs). #840: all three sites ride one
+    // bounded, scrubbed helper (256 KiB cap, credential-pattern
+    // and secret-value scrub, truncation marker) — this clean
+    // short reply passes through unchanged.
     let root = tempdir("loop-all-dropped-echo");
     let h = harness(&root).await;
     let prep = prep_for(&h).await;
@@ -5623,7 +5624,8 @@ async fn loop_all_dropped_repair_echoes_reply_before_note() {
     assert_eq!(
         echo.content.as_deref(),
         Some(doc),
-        "failed reply echoed verbatim immediately before the note"
+        "clean short failed reply echoed unchanged (bounded scrubbed echo) \
+         immediately before the note"
     );
     let note = repair.messages[note_idx]
         .content
@@ -5632,6 +5634,149 @@ async fn loop_all_dropped_repair_echoes_reply_before_note() {
     assert!(
         note.contains("invalid_candidate: t000"),
         "all-dropped reasons ride in the note after the echo: {note}"
+    );
+}
+
+#[tokio::test]
+async fn loop_decode_repair_echo_bounds_oversized_reply() {
+    // #840 loop decode side: an oversized undecodable reply is
+    // echoed through the one bounded helper — capped at
+    // 256 KiB with an explicit omission marker, so the repair
+    // request stays inside the prompt budget.
+    let root = tempdir("loop-decode-echo-bounded");
+    let h = harness(&root).await;
+    let prep = prep_for(&h).await;
+    let garbage = format!("HEAD-SENTINEL {} TAIL-SENTINEL", "y".repeat(300 * 1024));
+    let client = FakeClient::laned(
+        vec![json_response(&garbage), json_response(r#"{"findings":[]}"#)],
+        vec![],
+        vec![],
+        vec![],
+    );
+    let (result, _capture) = run_engine(
+        &client,
+        &prep,
+        &h.tools,
+        &inputs(&h.cfg, LoopBudgets::default()),
+    )
+    .await
+    .expect("decode repair recovers clean on the next round");
+    let review = result.review.expect("review");
+    assert!(review.findings.is_empty());
+    let requests = client.requests.lock().expect("lock");
+    let repair = requests
+        .iter()
+        .find(|r| {
+            r.messages.iter().any(|m| {
+                m.content
+                    .as_deref()
+                    .is_some_and(|c| c.contains("Your reply could not be used:"))
+            })
+        })
+        .expect("repair request");
+    let note_idx = repair
+        .messages
+        .iter()
+        .position(|m| {
+            m.content
+                .as_deref()
+                .is_some_and(|c| c.contains("could not be used"))
+        })
+        .expect("repair note index");
+    assert!(note_idx >= 1, "note follows the echoed reply");
+    let echo = &repair.messages[note_idx - 1];
+    assert_eq!(
+        echo.role,
+        caduceus::llm::types::Role::Assistant,
+        "message before the note is the assistant echo"
+    );
+    let echo = echo.content.as_deref().expect("echo content");
+    assert!(
+        echo.starts_with("HEAD-SENTINEL"),
+        "echo head survives the bound"
+    );
+    assert!(
+        !echo.contains("TAIL-SENTINEL"),
+        "tail past the 256 KiB cap is cut"
+    );
+    assert!(
+        echo.len() <= 256 * 1024 + 80,
+        "echo bounded at the 256 KiB cap plus marker: {} bytes",
+        echo.len()
+    );
+    assert!(
+        echo.contains("bytes omitted"),
+        "explicit truncation marker present: ...{}",
+        &echo[echo.len().saturating_sub(80)..]
+    );
+}
+
+#[tokio::test]
+async fn loop_all_dropped_repair_echo_scrubs_credential() {
+    // #840 loop all-dropped side: a dropped reply whose title
+    // carries a credential pattern is echoed scrubbed — the
+    // raw token never rides the repair request (and so never
+    // persists via request capture), while the head and the
+    // redaction marker survive.
+    let root = tempdir("loop-all-dropped-echo-scrubbed");
+    let h = harness(&root).await;
+    let prep = prep_for(&h).await;
+    let doc = r#"{"findings":[{"title":"leak ghp_1234567890abcdef end"}]}"#;
+    let client = FakeClient::laned(
+        vec![json_response(doc), json_response(r#"{"findings":[]}"#)],
+        vec![],
+        vec![],
+        vec![],
+    );
+    let (result, _capture) = run_engine(
+        &client,
+        &prep,
+        &h.tools,
+        &inputs(&h.cfg, LoopBudgets::default()),
+    )
+    .await
+    .expect("all-dropped repair recovers clean on the next round");
+    let review = result.review.expect("review");
+    assert!(review.findings.is_empty());
+    let requests = client.requests.lock().expect("lock");
+    let repair = requests
+        .iter()
+        .find(|r| {
+            r.messages.iter().any(|m| {
+                m.content.as_deref().is_some_and(|c| {
+                    c.contains("Your reply could not be used: all candidates were dropped")
+                })
+            })
+        })
+        .expect("repair request");
+    let note_idx = repair
+        .messages
+        .iter()
+        .position(|m| {
+            m.content
+                .as_deref()
+                .is_some_and(|c| c.contains("could not be used"))
+        })
+        .expect("repair note index");
+    assert!(note_idx >= 1, "note follows the echoed reply");
+    let echo = &repair.messages[note_idx - 1];
+    assert_eq!(
+        echo.role,
+        caduceus::llm::types::Role::Assistant,
+        "message before the note is the assistant echo"
+    );
+    let echo = echo.content.as_deref().expect("echo content");
+    assert!(
+        !echo.contains("ghp_1234567890abcdef"),
+        "raw credential pattern absent from echo: {echo}"
+    );
+    assert!(
+        echo.contains("\u{00ab}redacted\u{00bb}"),
+        "credential pattern redacted in echo: {echo}"
+    );
+    assert!(
+        echo.contains("leak"),
+        "clean echo head survives scrubbing: {echo}"
     );
 }
 
