@@ -103,7 +103,10 @@ fn classify_unavailable(stdout: &str) -> DoctorVerdict {
     };
     let mut saw_fail = false;
     for check in checks {
-        let id = check.get("id").and_then(serde_json::Value::as_str).unwrap_or("");
+        let id = check
+            .get("id")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("");
         if !KNOWN_CHECK_IDS.contains(&id) {
             return DoctorVerdict::Defect(format!(
                 "doctor reported unknown check id {id:?} — failing safe.\n{stdout}"
@@ -215,10 +218,7 @@ mod tests {
             classify_doctor(1, "not json"),
             DoctorVerdict::Defect(_)
         ));
-        assert!(matches!(
-            classify_doctor(1, ""),
-            DoctorVerdict::Defect(_)
-        ));
+        assert!(matches!(classify_doctor(1, ""), DoctorVerdict::Defect(_)));
     }
 
     #[test]

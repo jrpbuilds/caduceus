@@ -85,7 +85,10 @@ fn logs_lines_flag_limits_output() {
     assert!(output.status.success());
     let stdout = String::from_utf8_lossy(&output.stdout);
     let printed: Vec<&str> = stdout.lines().collect();
-    assert_eq!(printed, vec!["line-016", "line-017", "line-018", "line-019", "line-020"]);
+    assert_eq!(
+        printed,
+        vec!["line-016", "line-017", "line-018", "line-019", "line-020"]
+    );
 }
 
 #[test]

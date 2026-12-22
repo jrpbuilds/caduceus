@@ -660,7 +660,10 @@ fn tick_freshness_renders_and_stays_out_of_verdict() {
     // JSON carries the section additively.
     let json = serde_json::to_value(&report).expect("serialize report");
     assert_eq!(json["tick_freshness"]["stale"], serde_json::json!(true));
-    assert_eq!(json["tick_freshness"]["age_seconds"], serde_json::json!(7200));
+    assert_eq!(
+        json["tick_freshness"]["age_seconds"],
+        serde_json::json!(7200)
+    );
 }
 
 #[test]

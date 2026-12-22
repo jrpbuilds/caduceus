@@ -215,7 +215,7 @@ fn idle_output_matches_readme_fixture() {
     // directory as `NoState` and surfaces the
     // "no state yet" hint.
     let cfg = empty_config(&dir.path().join("no-such-state"));
-    let (out, _) = report(&cfg.state_dir, "json", false).expect("report");
+    let (out, _) = report(&cfg.state_dir, "json", None, false).expect("report");
     let expected = format!(
         "caduceus status\n  state dir: {}\n  no state yet — run `caduceus run` to bootstrap\n",
         cfg.state_dir.display()
@@ -1295,7 +1295,7 @@ fn report_json_includes_app_version_from_cargo_pkg_version() {
     let dir = tempdir().expect("tempdir");
     let cfg = empty_config(dir.path());
     std::fs::create_dir_all(&cfg.state_dir).expect("state dir");
-    let (output, _diag) = report(cfg.state_dir.as_path(), "json", true).expect("report");
+    let (output, _diag) = report(cfg.state_dir.as_path(), "json", None, true).expect("report");
     let parsed: serde_json::Value = serde_json::from_str(&output).expect("valid json");
     assert_eq!(
         parsed["app_version"].as_str(),

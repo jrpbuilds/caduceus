@@ -194,8 +194,8 @@ pub fn tick_freshness_at(
     last_tick_finished_at: Option<DateTime<Utc>>,
     now: DateTime<Utc>,
 ) -> TickFreshnessReport {
-    let age_seconds = last_tick_started_at
-        .map(|started| now.signed_duration_since(started).num_seconds().max(0));
+    let age_seconds =
+        last_tick_started_at.map(|started| now.signed_duration_since(started).num_seconds().max(0));
     let stale = matches!(age_seconds, Some(age) if age >= TICK_FRESHNESS_STALE_SECONDS);
     TickFreshnessReport {
         last_tick_started_at,

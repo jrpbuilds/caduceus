@@ -17,6 +17,6 @@ pub use self::render::{render_human, write_informational_report};
 pub use self::types::{
     assemble_report, tick_freshness_at, tick_freshness_report, usd_pricing_report, CheckId,
     CheckResult, CheckStatus, DiagnosticCanary, DiagnosticStatus, GithubAppDiagnostic,
-    ProcessorLogStatus, ReadinessReport, ReadinessVerdict, TickFreshnessReport,
-    UsdPricingModelRow, UsdPricingReport, REPORT_SCHEMA_VERSION, TICK_FRESHNESS_STALE_SECONDS,
+    ProcessorLogStatus, ReadinessReport, ReadinessVerdict, TickFreshnessReport, UsdPricingModelRow,
+    UsdPricingReport, REPORT_SCHEMA_VERSION, TICK_FRESHNESS_STALE_SECONDS,
 };
