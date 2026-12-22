@@ -1346,7 +1346,34 @@ fn status_renderers_neutralize_control_chars_in_state_derived_text() {
             message: payload.to_string(),
         }],
     };
-    let report = build_report_from_state(&cfg.state_dir, &meta, &state);
+    let mut report = build_report_from_state(&cfg.state_dir, &meta, &state);
+    // The remaining neutralized fields get hostile payloads too
+    // (gen-1 coverage warning): next_head, pool_state, every
+    // live-worker string, doctor verdict + disk-class names.
+    // A Unicode payload additionally pins U+2028/U+202E handling.
+    let unicode_payload = "boom\u{2028}phases: done\u{202e}fake";
+    report.next_head = Some(payload.to_string());
+    report.pool_state = Some(unicode_payload.to_string());
+    report.live_workers = vec![LiveWorker {
+        run_id: payload.to_string(),
+        issue: unicode_payload.to_string(),
+        pid: 7,
+        started_at: now,
+        updated_at: now,
+        transcript_path: PathBuf::from(payload),
+        freshness: payload.to_string(),
+    }];
+    report.doctor = Some(caduceus::status::DoctorStatus {
+        verdict: unicode_payload.to_string(),
+        generated_at: now,
+        informational: false,
+        failed_checks: vec![],
+        disk_classes: vec![caduceus::state::retention::StateClassUsage {
+            class: payload.to_string(),
+            bytes: 1,
+        }],
+        processor_log_degraded: false,
+    });
 
     let plain = render_human_styled(&report, None, DisplayStyle::PLAIN, 80);
     assert!(
@@ -1361,6 +1388,13 @@ fn status_renderers_neutralize_control_chars_in_state_derived_text() {
         plain.contains("spoofed"),
         "payload text stays visible, neutralized:\n{plain}"
     );
+    for hostile in ['\u{2028}', '\u{202e}', '\u{200b}', '\u{feff}'] {
+        assert!(
+            !plain.contains(hostile),
+            "plain renderer leaked U+{:04X}:\n{plain:?}",
+            hostile as u32
+        );
+    }
 
     let interactive = render_human_styled(&report, None, DisplayStyle::INTERACTIVE, 80);
     assert!(
@@ -1376,6 +1410,10 @@ fn status_renderers_neutralize_control_chars_in_state_derived_text() {
         "interactive renderer allowed a spoofed line:\n{interactive}"
     );
     assert!(interactive.contains("spoofed"));
+    assert!(
+        !interactive.contains('\u{2028}') && !interactive.contains('\u{202e}'),
+        "interactive renderer leaked a Unicode separator/bidi control:\n{interactive:?}"
+    );
 
     // Corrupt-state diagnostic text goes through the same pass.
     let diagnostic = StatusDiagnostic::CorruptState {

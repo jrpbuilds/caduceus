@@ -1,4 +1,4 @@
-use super::render::{neutralized, now_seconds_ago, tick_in_flight};
+use super::render::{now_seconds_ago, tick_in_flight};
 use super::types::{StatusDiagnostic, StatusReport};
 
 fn push_diagnostics_plain(out: &mut String, report: &StatusReport) {
@@ -18,11 +18,6 @@ pub(super) fn render_human_plain(
     report: &StatusReport,
     diagnostic: Option<&StatusDiagnostic>,
 ) -> String {
-    // Neutralize state-derived control characters before any
-    // formatting (#884); the JSON path keeps raw values.
-    let (owned_report, owned_diagnostic) = neutralized(report, diagnostic);
-    let report = &owned_report;
-    let diagnostic = owned_diagnostic.as_ref();
     let mut out = String::new();
     out.push_str("caduceus status\n");
     out.push_str(&format!("  state dir: {}\n", report.state_dir.display()));

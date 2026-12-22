@@ -49,23 +49,52 @@ pub fn render_human_styled(
     style: DisplayStyle,
     width: usize,
 ) -> String {
+    // Neutralize state-derived text once, before dispatch, so
+    // every human renderer inherits the pass (#884); the JSON
+    // path keeps raw values.
+    let (owned_report, owned_diagnostic) = neutralized(report, diagnostic);
+    let report = &owned_report;
+    let diagnostic = owned_diagnostic.as_ref();
     if !style.interactive {
         return render_human_plain(report, diagnostic);
     }
     render_human_interactive(report, diagnostic, style, width)
 }
 
-/// Neutralize C0/C1 control characters in state-derived text
-/// (#884): queue/meta strings (`last_error`, diagnostics,
+/// Neutralize terminal-hostile characters in state-derived
+/// text (#884): queue/meta strings (`last_error`, diagnostics,
 /// worker fields) reach the terminal verbatim from both human
 /// renderers and can carry ANSI/OSC escape sequences. Each
-/// control char (`char::is_control` covers C0, DEL, and C1)
-/// becomes `?` — visible, and the value stays single-line.
+/// C0/C1/DEL control char (`char::is_control`), Unicode
+/// line/paragraph separator (U+2028/U+2029 — line-oriented
+/// consumers split on these), and bidi/format control
+/// (U+200B–U+200F, U+202A–U+202E, U+2060–U+2064, U+2066–U+2069,
+/// U+FEFF) becomes `?` — visible, and the value stays
+/// single-line with no visual reordering.
 pub(super) fn neutralize_controls(value: &str) -> String {
     value
         .chars()
-        .map(|c| if c.is_control() { '?' } else { c })
+        .map(|c| if is_terminal_hostile(c) { '?' } else { c })
         .collect()
+}
+
+/// Characters that must not reach a terminal or line-oriented
+/// output verbatim: Cc controls, Zl/Zp separators, and Cf
+/// bidi/format controls. Ranges are the Unicode Cf blocks
+/// covering zero-width, embedding/override, isolate, and
+/// invisible-math format characters.
+fn is_terminal_hostile(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{200B}'..='\u{200F}'
+                | '\u{2028}'
+                | '\u{2029}'
+                | '\u{202A}'..='\u{202E}'
+                | '\u{2060}'..='\u{2064}'
+                | '\u{2066}'..='\u{2069}'
+                | '\u{FEFF}'
+        )
 }
 
 fn neutralized_counts(counts: BTreeMap<String, u64>) -> BTreeMap<String, u64> {
