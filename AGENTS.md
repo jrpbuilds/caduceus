@@ -16,8 +16,7 @@ These requirements apply to human and automated contributors.
 ## Safety
 
 - Never edit daemon state, claim files, or transcripts directly. Use the
-  commands in the [State-Recovery wiki
-  page](https://github.com/jrpbuilds/caduceus/wiki/State-Recovery).
+  recovery commands in [docs/cli.md](docs/cli.md).
 - Never commit operator-generated prompt files or directories.
 - Do not add `todo!()`, `unimplemented!()`, or new `unsafe` production code.
 
@@ -64,6 +63,29 @@ where they state real conditions, and a `//!` header that is itself the
 single canonical contract for a module (keep it, and link to it instead of
 copying it). Reviewers: flag added comments that only narrate, restate the
 signature, or carry issue/slice references.
+
+## Documentation style
+
+Docs serve agents and humans. Write for skimming: exact commands first,
+short sentences, tables for schemas/flags/defaults, prose only where a
+table cannot say it. Update docs in the change that makes them false.
+
+- One fact, one home. Link to the canonical page; never restate it.
+- No history in normative pages. Amendment history, SHAs, and superseded
+  wording go to `CHANGELOG.md`, git, or `docs/spec/` — never inline.
+- No filler: no opener boilerplate, no bullets restated as paragraphs,
+  no implementation diaries in operator pages, no counts that rot.
+- Length budgets (ceilings): install/recovery ≤150 lines;
+  configuration/operations ≤250; CLI ≤350; architecture/testing ≤150;
+  README ≤190 (≤140 after Hermes exit lands).
+- Every default/flag/exit claim must trace to shipped code or `--help`
+  at the change head. Never document planned renames before they land.
+- Relative links only. No wiki links. If the target page does not exist
+  yet, drop the clause — never link nowhere.
+- Planned human pages (frozen paths for the Wave 1 rewrite; do not link
+  or stub yet): `docs/install.md`, `docs/configuration.md`,
+  `docs/operations.md`, `docs/recovery.md`. `docs/cli.md` exists.
+- Wrap Markdown prose at 100 columns or fewer. Keep lines readable.
 
 ## Commits
 

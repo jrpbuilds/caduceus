@@ -1286,7 +1286,7 @@ async fn s14_snapshot_inventory_after_tick_matches_single_list() {
 
     // Docs-contract half: the architecture doc's snapshot copy-set
     // sentence and the flip-record exclude list name the same set.
-    let doc_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("docs/architecture/caduceus-3.md");
+    let doc_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("docs/spec/caduceus-3.md");
     let doc = std::fs::read_to_string(&doc_path).expect("architecture doc readable");
     let normalized = doc.split_whitespace().collect::<Vec<_>>().join(" ");
     assert!(

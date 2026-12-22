@@ -11,7 +11,7 @@ branch only for the breaking tail (Phase 2.5 flip + Phase 6 deletions).
 
 Companion planning (Project store, not shipped): preflight decision
 register, build breakdown, rolling-wave PM. As-built Auto Review map:
-[`auto-review.md`](./auto-review.md).
+[`auto-review.md`](../architecture/auto-review.md).
 
 **Architecture baseline (K4 / R03):** the *build-breakdown corrected
 target* — mirror-backed tools, Actions-canonical verification

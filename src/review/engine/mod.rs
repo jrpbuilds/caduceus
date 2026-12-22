@@ -1,5 +1,5 @@
 //! In-daemon review engine over a daemon-built prep bundle
-//! (`docs/architecture/caduceus-3.md`): prep + static lane feed
+//! (`docs/spec/caduceus-3.md`): prep + static lane feed
 //! one LLM finder over mirror tools, findings dedupe, then the
 //! blinded verifier and banded gate run at the deadline
 //! stage-entry check. Verdicts derive from persisted rows only.
