@@ -2083,7 +2083,7 @@ fn harness_capture_consumed_as_value_span_read_ignored_in_denominator_only() {
 #[test]
 fn harness_strict_prep_loader_names_offending_key() {
     let valid = json!({
-        "schema_version": 1, "target": {}, "pr_title": "t", "pr_body": "b",
+        "schema_version": 2, "target": {}, "pr_title": "t", "pr_body": "b",
         "discussion": "", "changed_files": [], "skipped_files": [], "prior_findings": [],
     });
     let bytes = serde_json::to_vec(&valid).expect("encode");

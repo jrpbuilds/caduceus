@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 
-use super::prep::PrepBundle;
+use super::prep::{PrepBundle, PREP_BUNDLE_SCHEMA_VERSION};
 use super::r#loop::LoopBudgets;
 use super::tools::RepoTools;
 use super::{run_engine, EngineInputs};
@@ -262,6 +262,12 @@ async fn run_worker_run_with(get: &dyn Fn(&str) -> Option<String>) -> CaduceusRe
 
     check_sha_shape("merge_base_sha", &envelope.merge_base_sha)?;
     check_sha_shape("head_sha", &envelope.head_sha)?;
+    if envelope.prep.schema_version != PREP_BUNDLE_SCHEMA_VERSION {
+        return Err(CaduceusError::Other(format!(
+            "worker-run: prep bundle schema_version {} is not the supported {}",
+            envelope.prep.schema_version, PREP_BUNDLE_SCHEMA_VERSION
+        )));
+    }
 
     let llm_config = llm_config_from_env(get)?;
     check_model_coherence(&envelope, &llm_config)?;

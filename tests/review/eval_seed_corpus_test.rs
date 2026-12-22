@@ -261,10 +261,9 @@ fn seed_prep_files_are_strict_eight_keys_without_leakage() {
                 Some(live_reason.as_str()),
                 "skipped reason for {skipped_path} in {id} matches live classification"
             );
-            assert_eq!(
-                skipped["bytes"].as_u64(),
-                Some(0),
-                "path-classified skips carry bytes 0 in {id}"
+            assert!(
+                skipped["bytes"].is_null(),
+                "path-classified skips carry null bytes in {id}"
             );
         }
         for prior in prep["prior_findings"].as_array().expect("prior_findings") {

@@ -9,7 +9,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::static_analysis::is_test_path;
 use crate::infra::error::{CaduceusError, CaduceusResult};
-use crate::repo::mirror::{BareMirror, MAX_DIFF_NAMES_BYTES};
+use crate::repo::mirror::{BareMirror, DiffListingDegradation, MAX_DIFF_NAMES_BYTES};
 use crate::review::{Category, ReviewResultV3, ReviewTarget, Severity};
 use crate::worktree::GitRunner;
 
@@ -23,8 +23,12 @@ pub const MAX_RAW_CHANGED_FILES: usize = 1000;
 /// Cumulative diff bytes per prep; files beyond are skipped unloaded.
 pub const MAX_TOTAL_DIFF_BYTES: usize = 64 * 1024 * 1024;
 /// Snapshot version of `PrepBundle`: a bundle must replay
-/// identically without a live mirror or GitHub.
-pub const PREP_BUNDLE_SCHEMA_VERSION: u32 = 1;
+/// identically without a live mirror or GitHub. v2:
+/// `SkippedFile.bytes` is `Option<usize>` (unknown size is
+/// `None`, never a misstating 0); v1 numeric bytes still
+/// decode as `Some(n)`. The worker envelope boundary rejects
+/// any other version (#829 gen-1 wire-compat).
+pub const PREP_BUNDLE_SCHEMA_VERSION: u32 = 2;
 /// Byte cap for the rendered skip manifest, which rides in
 /// every prompt round and must not blow the prompt budget.
 pub const MAX_SKIP_MANIFEST_BYTES: usize = 8 * 1024;
@@ -39,6 +43,7 @@ pub enum SkipReason {
     SecretFile,
     Binary,
     TooManyFiles,
+    UnknownStatus,
 }
 
 impl SkipReason {
@@ -51,6 +56,7 @@ impl SkipReason {
             SkipReason::SecretFile => "secret_file",
             SkipReason::Binary => "binary",
             SkipReason::TooManyFiles => "too_many_files",
+            SkipReason::UnknownStatus => "unknown_status",
         }
     }
 }
@@ -441,7 +447,7 @@ async fn build_prep_inner(
         cancel,
     } = inputs;
     let listing_start = std::time::Instant::now();
-    let (names, listing_truncated) = mirror
+    let (names, degradation) = mirror
         .diff_names_with_truncation_capped(
             runner,
             &target.merge_base,
@@ -515,6 +521,16 @@ async fn build_prep_inner(
             });
             continue;
         }
+        // Slot cap before any diff fetch (#829 gen-1 perf): past
+        // MAX_CHANGED_FILES included files, ordinary entries are
+        // skipped unloaded instead of spawning a diff fetch whose
+        // result would be discarded. Deleted entries above never
+        // consume slots; mode-only entries past the cap are
+        // reported skipped rather than fetched slot-free.
+        if included_count >= MAX_CHANGED_FILES {
+            skipped_files.push(path_skip(None));
+            continue;
+        }
         if total_diff_bytes >= MAX_TOTAL_DIFF_BYTES {
             skipped_files.push(SkippedFile {
                 path: name.path,
@@ -556,32 +572,39 @@ async fn build_prep_inner(
                     let added_lines = parse_added_lines(&diff);
                     (diff, added_lines)
                 };
-                if !mode_only && included_count >= MAX_CHANGED_FILES {
-                    skipped_files.push(path_skip(None));
-                } else {
-                    if !mode_only {
-                        included_count += 1;
-                    }
-                    changed_files.push(ChangedFile {
-                        path: name.path,
-                        orig_path: name.orig_path,
-                        status: name.status,
-                        diff,
-                        added_lines,
-                    });
+                if !mode_only {
+                    included_count += 1;
                 }
+                changed_files.push(ChangedFile {
+                    path: name.path,
+                    orig_path: name.orig_path,
+                    status: name.status,
+                    diff,
+                    added_lines,
+                });
             }
         }
     }
-    if listing_truncated {
-        // Changed-file listing exceeded its byte cap: the tail of
-        // the PR is unknown, so record that in the manifest instead
-        // of failing the whole run.
-        skipped_files.push(SkippedFile {
-            path: "(changed-file listing truncated at byte cap)".to_string(),
-            reason: SkipReason::TooManyFiles,
-            bytes: None,
-        });
+    // Degraded listings record the actual cause in the manifest
+    // instead of failing the whole run: the tail of the PR is
+    // unknown either way, but the reason must not misstate which
+    // bound was hit (#829 gen-1 suggestion).
+    match degradation {
+        DiffListingDegradation::TruncatedAtByteCap => {
+            skipped_files.push(SkippedFile {
+                path: "(changed-file listing truncated at byte cap)".to_string(),
+                reason: SkipReason::TooManyFiles,
+                bytes: None,
+            });
+        }
+        DiffListingDegradation::UnknownStatus => {
+            skipped_files.push(SkippedFile {
+                path: "(changed-file listing stopped at unknown status)".to_string(),
+                reason: SkipReason::UnknownStatus,
+                bytes: None,
+            });
+        }
+        DiffListingDegradation::None => {}
     }
     let prep_fetch_ms = elapsed_ms(fetch_start);
     sort_changed_files_by_priority(&mut changed_files);

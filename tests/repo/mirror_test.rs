@@ -345,12 +345,12 @@ async fn mirror_fetch_sha_is_idempotent() {
 
 #[test]
 fn parse_diff_names_output_known_statuses_not_degraded() {
-    use caduceus::repo::mirror::parse_diff_names_output;
-    let (names, degraded) = parse_diff_names_output(
+    use caduceus::repo::mirror::{parse_diff_names_output, DiffListingDegradation};
+    let (names, degradation) = parse_diff_names_output(
         b"M\0src/a.rs\0A\0src/b.rs\0R100\0src/old.rs\0src/new.rs\0",
         false,
     );
-    assert!(!degraded);
+    assert_eq!(degradation, DiffListingDegradation::None);
     assert_eq!(names.len(), 3);
     assert_eq!(names[0].status, 'M');
     assert_eq!(names[0].path, "src/a.rs");
@@ -364,19 +364,23 @@ fn parse_diff_names_output_unknown_status_degrades_at_prefix() {
     // C11: an unknown status letter stops the parse degraded —
     // prefix names survive, the unknown entry and everything
     // after it are dropped (prep records its placeholder).
-    use caduceus::repo::mirror::parse_diff_names_output;
-    let (names, degraded) =
+    use caduceus::repo::mirror::{parse_diff_names_output, DiffListingDegradation};
+    let (names, degradation) =
         parse_diff_names_output(b"M\0src/a.rs\0X\0src/x.rs\0A\0src/b.rs\0", false);
-    assert!(degraded, "unknown status letter must degrade the listing");
+    assert_eq!(
+        degradation,
+        DiffListingDegradation::UnknownStatus,
+        "unknown status letter must degrade the listing as unknown-status"
+    );
     assert_eq!(names.len(), 1, "only the pre-unknown prefix survives");
     assert_eq!(names[0].path, "src/a.rs");
 }
 
 #[test]
 fn parse_diff_names_output_truncation_drops_partial_tail() {
-    use caduceus::repo::mirror::parse_diff_names_output;
-    let (names, degraded) = parse_diff_names_output(b"M\0src/a.rs\0A\0src/par", true);
-    assert!(degraded);
+    use caduceus::repo::mirror::{parse_diff_names_output, DiffListingDegradation};
+    let (names, degradation) = parse_diff_names_output(b"M\0src/a.rs\0A\0src/par", true);
+    assert_eq!(degradation, DiffListingDegradation::TruncatedAtByteCap);
     assert_eq!(names.len(), 1, "partial tail record dropped, not minted");
     assert_eq!(names[0].path, "src/a.rs");
 }

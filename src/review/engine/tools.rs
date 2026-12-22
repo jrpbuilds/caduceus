@@ -20,7 +20,7 @@ use serde_json::json;
 
 use crate::infra::error::{CaduceusError, CaduceusResult};
 use crate::llm::ToolDef;
-use crate::repo::mirror::{BareMirror, TreeEntry, MAX_GREP_OUTPUT_BYTES};
+use crate::repo::mirror::{BareMirror, DiffListingDegradation, TreeEntry, MAX_GREP_OUTPUT_BYTES};
 use crate::review::engine::prep::is_secret_path;
 use crate::review::engine::static_analysis::redact_all_credential_patterns;
 use crate::review::path_rejection_reason;
@@ -176,21 +176,22 @@ impl RepoTools {
             mirror.list_tree_with_truncation(&runner, head_sha).await?;
         // Fail closed (security B2): if the rename deny-set
         // cannot be built, construction fails rather than
-        // silently disarming the deny. Truncation also fails
+        // silently disarming the deny. Degraded listings also fail
         // closed (N2): a prefix-only deny-set would leave
         // renamed secrets beyond the cap readable.
-        let (diff_name_list, listing_truncated) = mirror
+        let (diff_name_list, degradation) = mirror
             .diff_names_with_truncation(&runner, merge_base, head_sha)
             .await?;
-        if listing_truncated {
+        if degradation != DiffListingDegradation::None {
             // Distinct operation tag: classify_error treats this
             // deterministic-per-(base,head) failure as Terminal
             // (retry cannot succeed) while ordinary git faults
             // on the same endpoint stay Infrastructure.
             return Err(CaduceusError::Git {
                 operation: "mirror-diff-names-truncated",
-                stderr: "changed-file listing truncated at byte cap; renamed-secret deny-set would be incomplete"
-                    .to_string(),
+                stderr: format!(
+                    "changed-file listing degraded ({degradation:?}); renamed-secret deny-set would be incomplete"
+                ),
             });
         }
         let renamed_from_secret = diff_name_list

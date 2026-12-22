@@ -632,9 +632,9 @@ impl BareMirror {
             .0)
     }
 
-    /// Like [`Self::diff_names`], plus whether the listing was
-    /// truncated at its byte cap (spec M9): prep records the
-    /// truncation in its skip manifest and continues degraded
+    /// Like [`Self::diff_names`], plus why the listing degraded
+    /// (byte cap or unknown status; spec M9): prep records the
+    /// cause in its skip manifest and continues degraded
     /// instead of failing the run. Rename detection is forced
     /// with `--find-renames` so ambient gitconfig cannot turn
     /// renames into delete+add pairs (spec m9).
@@ -643,7 +643,7 @@ impl BareMirror {
         runner: &GitRunner,
         base_sha: &str,
         head_sha: &str,
-    ) -> CaduceusResult<(Vec<DiffName>, bool)> {
+    ) -> CaduceusResult<(Vec<DiffName>, DiffListingDegradation)> {
         self.diff_names_with_truncation_capped(runner, base_sha, head_sha, MAX_DIFF_NAMES_BYTES)
             .await
     }
@@ -660,7 +660,7 @@ impl BareMirror {
         base_sha: &str,
         head_sha: &str,
         cap_bytes: usize,
-    ) -> CaduceusResult<(Vec<DiffName>, bool)> {
+    ) -> CaduceusResult<(Vec<DiffName>, DiffListingDegradation)> {
         let output = runner
             .run_args_raw_capped(
                 "mirror-diff-names",
@@ -735,10 +735,21 @@ impl BareMirror {
     }
 }
 
+/// Why a diff-names listing degraded (#829 C11): the byte cap
+/// cut it, or an unknown name-status letter stopped the parse.
+/// Prep records a distinct skip-manifest placeholder per cause
+/// so the manifest never misstates which bound was hit.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DiffListingDegradation {
+    None,
+    TruncatedAtByteCap,
+    UnknownStatus,
+}
+
 /// Parse `git diff --name-status -z` output into names plus a
-/// degraded flag (#829 C11): degraded when the byte cap cut
-/// the listing (`listing_truncated`) OR when an unknown
-/// status letter appears — parsing stops at the unknown
+/// degradation cause (#829 C11): truncated when the byte cap cut
+/// the listing (`listing_truncated`), unknown-status when an
+/// unknown status letter appears — parsing stops at the unknown
 /// entry and the prefix names parsed so far are returned, so
 /// prep records its degraded placeholder instead of silently
 /// accepting a status it does not understand. Known letters
@@ -746,9 +757,16 @@ impl BareMirror {
 /// tokens carry a score suffix (`R100`) and two path tokens.
 /// Exposed pub so synthetic-output pins can drive the parser
 /// without a hostile git subprocess.
-pub fn parse_diff_names_output(stdout: &[u8], listing_truncated: bool) -> (Vec<DiffName>, bool) {
+pub fn parse_diff_names_output(
+    stdout: &[u8],
+    listing_truncated: bool,
+) -> (Vec<DiffName>, DiffListingDegradation) {
     let mut names: Vec<DiffName> = Vec::new();
-    let mut degraded = listing_truncated;
+    let mut degradation = if listing_truncated {
+        DiffListingDegradation::TruncatedAtByteCap
+    } else {
+        DiffListingDegradation::None
+    };
     // Truncation can cut mid-path: drop the final partial
     // record instead of minting a phantom DiffName from it
     // (spec M9 residual). When the stream ended exactly on a
@@ -764,7 +782,7 @@ pub fn parse_diff_names_output(stdout: &[u8], listing_truncated: bool) -> (Vec<D
             continue;
         };
         if !matches!(status, 'A' | 'C' | 'D' | 'M' | 'R' | 'T' | 'U') {
-            degraded = true;
+            degradation = DiffListingDegradation::UnknownStatus;
             break;
         }
         if status == 'R' || status == 'C' {
@@ -785,5 +803,5 @@ pub fn parse_diff_names_output(stdout: &[u8], listing_truncated: bool) -> (Vec<D
             });
         }
     }
-    (names, degraded)
+    (names, degradation)
 }

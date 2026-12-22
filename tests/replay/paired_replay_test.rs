@@ -1438,7 +1438,7 @@ fn cap_with(run_id: &str, claim: &str, bucket_wall: u64, finished: &str) -> Valu
 
 fn prep_fixture(head: &str) -> Value {
     json!({
-        "schema_version": 1,
+        "schema_version": 2,
         "target": {"head_sha": head},
         "changed_files": [{"path": "src/a.rs", "diff": "@@ -1 +1 @@\n+x\n"}],
     })

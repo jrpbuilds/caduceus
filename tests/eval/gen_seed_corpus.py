@@ -250,7 +250,7 @@ SPECS = [
     # --- deps (SYN-DEP-1, SYN-DEP-2 + one quiet variant) ---
     # Daemon-faithful lockfile modelling (gen-1 W1 option a): the live
     # prep builder routes Cargo.lock to skipped_files
-    # (classify_path_skip -> SkipReason::Lockfile, bytes 0; the diff is
+    # (classify_path_skip -> SkipReason::Lockfile, bytes null; the diff is
     # never loaded) and carries the manifest bump in changed_files.
     # DEP-1/3 model exactly that partition; the corpus-wide fidelity
     # pin in eval_seed_corpus_test.rs asserts every fixture path
@@ -852,7 +852,7 @@ def build():
                 "added_lines": added_lines(diff),
             })
         prep = {
-            "schema_version": 1,
+            "schema_version": 2,
             "target": {
                 "repository": {"owner": "synthetic-golden-seed", "repo": "seed-corpus"},
                 "pull_request": 9000 + index,
@@ -866,7 +866,7 @@ def build():
             "discussion": "",
             "changed_files": changed_files,
             "skipped_files": [
-                {"path": p, "reason": r, "bytes": 0}
+                {"path": p, "reason": r, "bytes": None}
                 for p, r in spec.get("skipped_files", [])
             ],
             "prior_findings": [],

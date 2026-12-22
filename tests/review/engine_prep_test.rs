@@ -408,7 +408,8 @@ fn skip_manifest_lists_reason_per_file() {
 
 #[test]
 fn prep_bundle_round_trips_through_serde() {
-    // B5: the bundle is a replayable snapshot (schema_version 1).
+    // B5: the bundle is a replayable snapshot (schema_version 2:
+    // `SkippedFile.bytes` is `Option<usize>` since v2).
     let bundle = PrepBundle {
         schema_version: caduceus::review::engine::prep::PREP_BUNDLE_SCHEMA_VERSION,
         target: target(),
@@ -435,7 +436,7 @@ fn prep_bundle_round_trips_through_serde() {
     let json = serde_json::to_string(&bundle).expect("serialize bundle");
     let back: PrepBundle = serde_json::from_str(&json).expect("deserialize bundle");
     assert_eq!(back, bundle);
-    assert_eq!(back.schema_version, 1);
+    assert_eq!(back.schema_version, 2);
 }
 
 /// B2 degraded-completion: an oversized single-file diff is
