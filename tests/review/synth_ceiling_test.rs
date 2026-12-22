@@ -13,6 +13,7 @@ use caduceus::llm::types::{ChatRequest, ChatResponse, ToolCall};
 use caduceus::repo::mirror::BareMirror;
 use caduceus::review::engine::prep::{
     build_prep, ChangedFile, PrepBundle, PrepInputs, SkipReason, SkippedFile,
+    PREP_BUNDLE_SCHEMA_VERSION,
 };
 use caduceus::review::engine::r#loop::LoopBudgets;
 use caduceus::review::engine::synth::{
@@ -2171,7 +2172,7 @@ fn coverage_prep() -> PrepBundle {
         bytes: None,
     };
     PrepBundle {
-        schema_version: 1,
+        schema_version: PREP_BUNDLE_SCHEMA_VERSION,
         target: ReviewTarget {
             repository: RepositoryId {
                 owner: "o".to_string(),

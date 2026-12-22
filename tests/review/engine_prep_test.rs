@@ -2097,3 +2097,110 @@ async fn deleted_and_mode_only_do_not_consume_changed_file_slots() {
         bundle.skipped_files
     );
 }
+
+#[tokio::test]
+async fn mode_only_entries_bounded_by_changed_file_total() {
+    use caduceus::config::Config;
+    use caduceus::repo::mirror::BareMirror;
+    use caduceus::review::engine::prep::build_prep;
+    use caduceus::worktree::GitRunner;
+
+    // #829 gen-1 (on #984): mode-only entries count toward the
+    // inclusion bound (deleted entries alone are slot-free) —
+    // a chmod-only PR past MAX_CHANGED_FILES must report
+    // the excess skipped instead of fetching a diff per file
+    // up to MAX_RAW_CHANGED_FILES.
+    let cap = caduceus::review::engine::prep::MAX_CHANGED_FILES;
+    let root = tempdir("prep-mode-only-bound");
+    let work = root.join("work");
+    std::fs::create_dir_all(&work).expect("mkdir");
+    run_command(
+        std::process::Command::new("git")
+            .current_dir(&work)
+            .args(["init", "-q", "-b", "main"]),
+    );
+    for i in 0..(cap + 5) {
+        std::fs::write(work.join(format!("s{i:03}.sh")), "echo hi\n").expect("write script");
+    }
+    let base = commit_all(&work, "base");
+    {
+        use std::os::unix::fs::PermissionsExt;
+        for i in 0..(cap + 5) {
+            let path = work.join(format!("s{i:03}.sh"));
+            let mut perms = std::fs::metadata(&path).expect("script meta").permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&path, perms).expect("chmod script");
+        }
+    }
+    let head = commit_all(&work, "head");
+
+    let remote = root.join("remote.git");
+    run_command(std::process::Command::new("git").args([
+        "clone",
+        "--bare",
+        "-q",
+        &work.to_string_lossy(),
+        &remote.to_string_lossy(),
+    ]));
+    let mut cfg = Config::test_defaults(&root);
+    cfg.repo_storage_root = root.join("repos");
+    cfg.git_timeout_seconds = 30;
+    let runner = GitRunner::new(&cfg);
+    let remote_url = format!("file://{}", remote.display());
+    let mirror = BareMirror::ensure(
+        &runner,
+        &cfg,
+        "test-owner",
+        "test-repo",
+        &remote_url,
+        "main",
+    )
+    .await
+    .expect("ensure mirror");
+    mirror.fetch_sha(&runner, &head).await.expect("fetch head");
+    let review_target = ReviewTarget {
+        repository: RepositoryId {
+            owner: "test-owner".to_string(),
+            repo: "test-repo".to_string(),
+        },
+        pull_request: 7,
+        head_sha: head.clone(),
+        base_sha: base.clone(),
+        base_ref: "main".to_string(),
+        merge_base: base.clone(),
+    };
+    let bundle = build_prep(
+        &mirror,
+        &runner,
+        &review_target,
+        caduceus::review::engine::prep::PrepInputs {
+            pr_title: "Title",
+            pr_body: "",
+            discussion: "",
+            prior_findings: vec![],
+            cancel: None,
+        },
+    )
+    .await
+    .expect("build prep");
+
+    assert_eq!(
+        bundle.changed_files.len(),
+        cap,
+        "mode-only entries bounded by the inclusion cap"
+    );
+    assert!(
+        bundle.changed_files.iter().all(|f| f.diff.is_empty()),
+        "all entries are mode-only name-only includes"
+    );
+    let skipped_mode_only = bundle
+        .skipped_files
+        .iter()
+        .filter(|s| s.reason == SkipReason::TooManyFiles)
+        .count();
+    assert_eq!(
+        skipped_mode_only, 5,
+        "over-cap mode-only entries reported skipped: {:?}",
+        bundle.skipped_files
+    );
+}

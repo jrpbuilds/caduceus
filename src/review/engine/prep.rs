@@ -490,9 +490,12 @@ async fn build_prep_inner(
     let mut changed_files: Vec<ChangedFile> = Vec::new();
     let mut skipped_files: Vec<SkippedFile> = Vec::new();
     let mut total_diff_bytes: usize = 0;
-    // Slot accounting (#829 C12): only included files consume
-    // MAX_CHANGED_FILES slots; deleted and mode-only entries
-    // are name-only and never squeeze out an included file.
+    // Slot accounting (#829 C12): deleted entries are name-only
+    // includes that never consume slots, so a flood of deletions
+    // cannot squeeze out included files enumerated after them.
+    // Every non-deleted inclusion counts toward the bound —
+    // ordinary and mode-only alike — so chmod-only floods are
+    // bounded too (#829 gen-1 on #984).
     let mut included_count: usize = 0;
     for (index, name) in names.into_iter().enumerate() {
         if let Some(token) = cancel {
@@ -552,11 +555,10 @@ async fn build_prep_inner(
             continue;
         }
         // Slot cap before any diff fetch (#829 gen-1 perf): past
-        // MAX_CHANGED_FILES included files, ordinary entries are
+        // MAX_CHANGED_FILES non-deleted inclusions, entries are
         // skipped unloaded instead of spawning a diff fetch whose
-        // result would be discarded. Deleted entries above never
-        // consume slots; mode-only entries past the cap are
-        // reported skipped rather than fetched slot-free.
+        // result would be discarded. Deleted entries above are
+        // exempt (name-only, slot-free per C12).
         if included_count >= MAX_CHANGED_FILES {
             skipped_files.push(path_skip(None));
             continue;
@@ -602,9 +604,7 @@ async fn build_prep_inner(
                     let added_lines = parse_added_lines(&diff);
                     (diff, added_lines)
                 };
-                if !mode_only {
-                    included_count += 1;
-                }
+                included_count += 1;
                 changed_files.push(ChangedFile {
                     path: name.path,
                     orig_path: name.orig_path,
