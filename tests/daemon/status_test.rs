@@ -22,13 +22,14 @@
 use std::path::{Path, PathBuf};
 
 use caduceus::config::{Config, LoadContext, RawConfig};
+use caduceus::daemon::display::DisplayStyle;
 use caduceus::issue::IssueKey;
 use caduceus::meta::{MetaStore, RateLimitObservation, StateMeta, TickOutcome};
 use caduceus::queue::{serialize_queue_state, Phase, QueueEntry, QueueState, TicketType};
 use caduceus::readiness::{assemble_report, CheckId, CheckResult, CheckStatus};
 use caduceus::status::{
-    build_report, build_report_from_state, render_human, render_json, report, LiveWorker,
-    StatusDiagnostic, HEARTBEAT_STALE_SECONDS, STATUS_SCHEMA_VERSION,
+    build_report, build_report_from_state, render_human, render_human_styled, render_json, report,
+    LiveWorker, StatusDiagnostic, HEARTBEAT_STALE_SECONDS, STATUS_SCHEMA_VERSION,
 };
 use caduceus::worker_supervisor::{write_heartbeat_record, Heartbeat, HEARTBEAT_FILE_VERSION};
 use chrono::{DateTime, Utc};
@@ -1306,6 +1307,126 @@ fn report_json_includes_app_version_from_cargo_pkg_version() {
         parsed["report"]["version"].as_str(),
         Some(STATUS_SCHEMA_VERSION)
     );
+}
+
+#[test]
+fn status_renderers_neutralize_control_chars_in_state_derived_text() {
+    // #884: queue/meta strings reach the terminal verbatim from
+    // both human renderers. An OSC title sequence + BEL + an
+    // embedded newline in `last_error` must not survive either
+    // renderer (no escape injection, no line spoofing); the
+    // JSON renderer keeps the raw value (escaping makes it inert).
+    let payload = "\u{1b}]0;spoofed\u{7}boom\n    - fake row";
+    let dir = tempdir().expect("tempdir");
+    let cfg = empty_config(dir.path());
+    std::fs::create_dir_all(&cfg.state_dir).expect("state dir");
+    let now = Utc::now();
+    let mut state = QueueState::empty();
+    let mut blocked = entry(now, Phase::NeedsAttention, None);
+    blocked.key.number = 2;
+    blocked.last_error = Some(payload.to_string());
+    blocked.blocked_source = Some("worktree/\u{1b}[31mdirty".to_string());
+    blocked.blocked_recovery_hint = Some("caduceus queue reset\u{7} owner/repo#2".to_string());
+    state.entries.insert("owner/repo#2".to_string(), blocked);
+    let meta = StateMeta {
+        version: caduceus::meta::META_VERSION,
+        last_tick_started: Some(now),
+        last_tick_finished: Some(now),
+        last_outcome: Some(TickOutcome::Failed),
+        last_http_status: None,
+        next_allowed_poll_at: None,
+        last_reap_at: None,
+        last_reaped_count: 0,
+        rate_limit: None,
+        last_error: Some(payload.to_string()),
+        recent_diagnostics: vec![caduceus::meta::DaemonDiagnostic {
+            timestamp: now,
+            code: "pin".to_string(),
+            issue_key: None,
+            message: payload.to_string(),
+        }],
+    };
+    let report = build_report_from_state(&cfg.state_dir, &meta, &state);
+
+    let plain = render_human_styled(&report, None, DisplayStyle::PLAIN, 80);
+    assert!(
+        plain.chars().all(|c| !c.is_control() || c == '\n'),
+        "plain renderer leaked a control character:\n{plain:?}"
+    );
+    assert!(
+        !plain.contains("\n    - fake row"),
+        "plain renderer allowed a spoofed line:\n{plain}"
+    );
+    assert!(
+        plain.contains("spoofed"),
+        "payload text stays visible, neutralized:\n{plain}"
+    );
+
+    let interactive = render_human_styled(&report, None, DisplayStyle::INTERACTIVE, 80);
+    assert!(
+        !interactive.contains("\u{1b}]0"),
+        "interactive renderer leaked the OSC sequence:\n{interactive:?}"
+    );
+    assert!(
+        !interactive.contains('\u{7}'),
+        "interactive renderer leaked BEL:\n{interactive:?}"
+    );
+    assert!(
+        !interactive.contains("\n    - fake row"),
+        "interactive renderer allowed a spoofed line:\n{interactive}"
+    );
+    assert!(interactive.contains("spoofed"));
+
+    // Corrupt-state diagnostic text goes through the same pass.
+    let diagnostic = StatusDiagnostic::CorruptState {
+        path: PathBuf::from("/tmp/\u{1b}[31mstate"),
+        message: payload.to_string(),
+    };
+    let plain_diag = render_human_styled(&report, Some(&diagnostic), DisplayStyle::PLAIN, 80);
+    assert!(
+        plain_diag.chars().all(|c| !c.is_control() || c == '\n'),
+        "corrupt diagnostic leaked a control character:\n{plain_diag:?}"
+    );
+
+    // JSON keeps the raw payload; JSON escaping renders it inert.
+    let json = render_json(&report).expect("json render");
+    assert!(json.contains("spoofed"), "json keeps raw value:\n{json}");
+}
+
+#[test]
+fn status_disk_classes_label_matches_across_renderers() {
+    // #884 label drift: interactive said "disk classes", plain
+    // says "disk classes (bytes):" — the interactive label now
+    // matches the plain one.
+    let dir = tempdir().expect("tempdir");
+    let cfg = empty_config(dir.path());
+    std::fs::create_dir_all(&cfg.state_dir).expect("state dir");
+    let checks = CheckId::ALL
+        .into_iter()
+        .map(|id| CheckResult {
+            id,
+            status: CheckStatus::Pass,
+            detail: "fixture".to_string(),
+            remediation: None,
+        })
+        .collect();
+    let mut doctor = assemble_report(checks);
+    doctor.disk_classes = vec![caduceus::state::retention::StateClassUsage {
+        class: "run_artifacts".to_string(),
+        bytes: 100,
+    }];
+    caduceus::readiness::write_informational_report(&cfg.state_dir, &doctor)
+        .expect("write doctor report");
+
+    let (report, diagnostic) = build_report(&cfg.state_dir, "json").expect("status report");
+    assert!(diagnostic.is_none());
+    for style in [DisplayStyle::PLAIN, DisplayStyle::INTERACTIVE] {
+        let human = render_human_styled(&report, None, style, 80);
+        assert!(
+            human.contains("disk classes (bytes): run_artifacts=100"),
+            "label drift in {style:?} render:\n{human}"
+        );
+    }
 }
 
 // LOOP-05 is an end-to-end test that runs the real

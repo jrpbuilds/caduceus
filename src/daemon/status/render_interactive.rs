@@ -1,6 +1,6 @@
 use crate::daemon::display::{self, DisplayStyle};
 
-use super::render::{now_seconds_ago, tick_in_flight};
+use super::render::{neutralized, now_seconds_ago, tick_in_flight};
 use super::types::{StatusDiagnostic, StatusReport};
 
 /// The interactive renderer: the same labels, keys, and values as
@@ -12,6 +12,11 @@ pub(super) fn render_human_interactive(
     style: DisplayStyle,
     width: usize,
 ) -> String {
+    // Neutralize state-derived control characters before any
+    // formatting/paints (#884); the JSON path keeps raw values.
+    let (owned_report, owned_diagnostic) = neutralized(report, diagnostic);
+    let report = &owned_report;
+    let diagnostic = owned_diagnostic.as_ref();
     let mut out = String::new();
     out.push_str("caduceus status\n");
     display::push_labelled(
@@ -187,7 +192,7 @@ pub(super) fn render_human_interactive(
                 style,
                 width,
                 2,
-                "disk classes",
+                "disk classes (bytes)",
                 &parts.join(", "),
                 None,
             );
