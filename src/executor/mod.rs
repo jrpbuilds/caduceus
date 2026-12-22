@@ -43,7 +43,6 @@ use self::oci::OciExecutor;
 use self::trusted_host::TrustedHostExecutor;
 
 pub mod engine_probe;
-pub mod lab_result;
 pub mod oci;
 pub mod oci_engine;
 pub mod oci_env_file;
