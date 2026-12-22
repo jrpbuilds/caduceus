@@ -167,16 +167,18 @@ fn merge_into(representative: &mut FindingV3, member: &FindingV3, exempt: bool) 
     }
 }
 
-fn sort_key(
-    finding: &FindingV3,
-) -> (
+/// Return type of [`sort_key`]: severity rank, path probe and
+/// value, line probe and value, category wire name, title, id.
+type SortKey = (
     u8,
     (bool, String),
     (bool, u32),
     &'static str,
     String,
     String,
-) {
+);
+
+fn sort_key(finding: &FindingV3) -> SortKey {
     // None path/line sort LAST within their key (step spec
     // None-last, #829 G1): the bool probe sorts present values
     // (false) before absent ones (true).

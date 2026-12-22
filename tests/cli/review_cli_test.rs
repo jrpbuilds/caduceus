@@ -691,38 +691,31 @@ fn show_surfaces_old_schema_result_json_defensively() {
     }
 }
 
+/// #829 G3 pin (store layer): an invalid-but-deserialisable v2
+/// document (success status, no review) is rejected by
+/// `append_history` validation on both backends, so it can never
+/// reach the CLI render path — invalid v2 docs surface as store
+/// errors, never as rendered verdict/summary. The defensive
+/// rows-level validation in `parse_result_document` covers any
+/// future non-validating loader.
 #[test]
-fn show_surfaces_invalid_v2_doc_as_validation_error() {
+fn store_rejects_invalid_v2_history_row() {
     for backend in [Backend::Json, Backend::Sqlite] {
-        let dir = tempdir(&format!("review-show-invalid-v2-{backend:?}"));
+        let dir = tempdir(&format!("review-store-invalid-v2-{backend:?}"));
         let store = open_store(&dir, backend);
-        seed_completed_run(
-            &store,
-            &repo("Legacy", "Repo"),
-            5,
-            &"d".repeat(40),
-            "RUN-V2BAD",
-            Verdict::Pass,
-            invalid_v2_doc(),
-        );
-        let output = run_cli(
-            &dir,
-            backend,
-            &["review", "show", "Legacy/Repo", "5", "--json"],
-        );
-        assert_success(&output);
-        let envelope = parse_json(&output);
-        let history = envelope["payload"]["history"].as_array().unwrap();
-        assert_eq!(history.len(), 1);
-        let row = &history[0];
-        assert_eq!(row["status"], serde_json::Value::Null);
-        assert_eq!(row["verdict"], serde_json::Value::Null);
+        let row = ReviewHistoryRow {
+            review_run_id: "RUN-V2BAD".to_string(),
+            repository: repo("Legacy", "Repo"),
+            pull_request: 5,
+            head_sha: "d".repeat(40),
+            review_generation: 1,
+            completed_at: Utc::now(),
+            result_json: invalid_v2_doc(),
+        };
+        let err = store.append_history(row).unwrap_err();
         assert!(
-            row["parse_error"]
-                .as_str()
-                .unwrap()
-                .contains("schema v2 validation"),
-            "got {row}"
+            err.to_string().contains("ReviewResultV2/V3"),
+            "expected v2/v3 validity rejection; got {err}"
         );
     }
 }
