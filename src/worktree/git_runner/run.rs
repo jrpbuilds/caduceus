@@ -24,6 +24,27 @@ pub const GIT_OUTPUT_BYTE_CAP: usize = 32 * 1024;
 /// Timeout fallback for a zero config (contract requires `> 0`).
 const DEFAULT_GIT_TIMEOUT_SECONDS: u64 = 300;
 
+/// Production staleness gate for the cred-tmp reaper (#834):
+/// twice the effective git timeout (zero config falls back to
+/// [`DEFAULT_GIT_TIMEOUT_SECONDS`]) plus 60s. Single source for
+/// the construction call site and the construction-path pin.
+#[cfg(unix)]
+fn cred_tmp_reap_max_age(cfg_timeout_seconds: u64) -> Duration {
+    let timeout = if cfg_timeout_seconds == 0 {
+        DEFAULT_GIT_TIMEOUT_SECONDS
+    } else {
+        cfg_timeout_seconds
+    };
+    Duration::from_secs(timeout.saturating_mul(2).saturating_add(60))
+}
+
+/// Test seam: see `cred_tmp_reap_max_age`.
+#[cfg(unix)]
+#[doc(hidden)]
+pub fn cred_tmp_reap_max_age_for_tests(cfg_timeout_seconds: u64) -> Duration {
+    cred_tmp_reap_max_age(cfg_timeout_seconds)
+}
+
 /// Canonical GitHub credential names (`src/worker/worker_contract.rs`):
 /// injected, and scrubbed from the inherited environment so a
 /// credential helper cannot surface them via `git credential fill`.
@@ -157,8 +178,10 @@ impl GitRunner {
         // runners. Best-effort: never fails construction.
         #[cfg(unix)]
         {
-            let max_age = Duration::from_secs(timeout_seconds.saturating_mul(2).saturating_add(60));
-            reap_stale_cred_tmp(&cfg.state_dir, max_age);
+            reap_stale_cred_tmp(
+                &cfg.state_dir,
+                cred_tmp_reap_max_age(cfg.git_timeout_seconds),
+            );
         }
         Self {
             inner: Arc::new(GitRunnerInner {

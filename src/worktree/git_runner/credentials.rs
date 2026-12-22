@@ -49,11 +49,24 @@ pub(crate) fn create_cred_tmp_dir(root: &Path) -> Option<PathBuf> {
 /// `create_cred_tmp_dir`) and whose mtime is older than
 /// `max_age` are removed; foreign entries — non-ULID names,
 /// regular files, symlinks (file-type checks never follow) —
-/// are untouched. A missing `cred-tmp` parent is a no-op.
-/// Returns the number of dirs reaped (one log event when > 0).
+/// are untouched. A missing `cred-tmp` parent is a no-op, as
+/// is an untrusted one: the parent must be a real owner-only
+/// directory (`create_cred_tmp_dir` makes 0700), never a
+/// symlink or a group/other-accessible dir — helper runners
+/// root `state_dir` at the shared `/tmp`, where a local user
+/// could pre-plant the parent path. Returns the number of
+/// dirs reaped (one log event when > 0).
 #[cfg(unix)]
 pub(crate) fn reap_stale_cred_tmp(root: &Path, max_age: std::time::Duration) -> usize {
+    use std::os::unix::fs::MetadataExt;
+
     let parent = root.join("cred-tmp");
+    let Ok(parent_md) = std::fs::symlink_metadata(&parent) else {
+        return 0;
+    };
+    if !parent_md.file_type().is_dir() || parent_md.mode() & 0o077 != 0 {
+        return 0;
+    }
     let Ok(entries) = std::fs::read_dir(&parent) else {
         return 0;
     };
