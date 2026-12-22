@@ -3204,7 +3204,7 @@ async fn static_report_counters_are_discarded_not_surfaced() {
     let (result, capture) = run_engine(&client, &prep, &h.tools, &inputs(&h.cfg))
         .await
         .expect("engine run");
-    let review = result.review.expect("review");
+    let review = result.review.as_ref().expect("review");
     assert!(
         review
             .findings
