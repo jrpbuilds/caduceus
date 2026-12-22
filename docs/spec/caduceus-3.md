@@ -4,7 +4,8 @@ Status: **Draft** (Phase 0–3 sections Accepted — Phase 3 closed
 2026-12-21 (Jake); Jake rulings 2026-12-19 Europe/London;
 Phase 4 Accepted (Jake rulings 2026-12-20 Europe/London);
 Phase 5 elaborated (Jake rulings 2026-12-21 Europe/London);
-Phases 6–7 are outlines until their gates). Trunk-based:
+Phase 6 elaborated (Jake rulings 2026-12-22 Europe/London);
+Phase 7 outline until its gate). Trunk-based:
 phases 0–5 merge to `main`
 incrementally; `main` is 3.0-dev from Phase 0. No 2.4.0. Short cutover
 branch only for the breaking tail (Phase 2.5 flip + Phase 6 deletions).
@@ -41,7 +42,7 @@ superseded text quoted.
 | R03/K4 | Architecture baseline | Accepted | Breakdown target via this spec PR |
 | R04 | LLM env surface | Accepted | Env-only: `CADUCEUS_LLM_MODEL` required (no silent default), fixed `CADUCEUS_LLM_API_KEY`, optional `BASE_URL`, optional verifier override; no synth override v1; never YAML; extended 2026-12-19 (#779): `doctor --config-check` warns when the resolved verifier model equals the finder model (incl. via this fallback; in_process engine only), advisory only |
 | R05 | Reasoning knob | Accepted | No user effort env; per-stage profiles in code; operator budget ceiling only |
-| R06 | Config renames/fates | Accepted | `auto_review`→`review` (drop `enabled`), `worker_timeout`→`run_timeout`, `max_retries_per_issue`→`max_attempts_per_review`, `worker_instruction`→`review.instruction`, keep `publication_mode` |
+| R06 | Config renames/fates | Accepted | `auto_review`→`review` (drop `enabled`), `worker_timeout`→`run_timeout`, `max_retries_per_issue`→`max_attempts_per_review`, `worker_instruction`→`review.instruction`, keep `publication_mode` — **enforcement pinned at Phase 6 (Jake, 2026-12-22 Europe/London)**: per-slice migration-message intercepts as each behaviour dies (P6-2/P6-4), hard-fail enforcement sweep last in P6-6 (renamed keys hard-fail with named errors; no dual-read period); top-level `caduceus:` wrapper cut in P6-6 (nested sections unchanged) |
 | R07 | Auth seam | Accepted | Seam-forward trait; v1 single App with per-owner installation resolution (multi-installation capable; optional pinned `installation_id`) — **amended at Phase 3 gate (Jake, 2026-12-19 Europe/London)** to match shipped behaviour and K1 (two orgs, separate installations); central/hosted multi-install stays out (R49) |
 | R08 | State backend | Accepted direction (Phase 4) | Prefer SQLite-only writes + one-time JSON import; X0 records the live backend before PR-A1 merges; drafting may precede the record |
 | R09 | Additive state fields | Accepted (Phase 4) | `check_state`, `check_head_sha`, nullable `check_run_id` + lane state/error fields via `#[serde(default)]`; `review_id` reserved unused until its first consumer |
@@ -76,14 +77,14 @@ superseded text quoted.
 | R38 | Lab image | Removed (2026-12-22 pivot) | `caduceus-lab`, amd64-only v1, digest-pinned, pull-policy reuse; multi-arch deferred |
 | R39 | Lab suite | Removed (2026-12-22 pivot) | Full suite v1; separate lab resources |
 | R40 | Private deps | Removed (2026-12-22 pivot) | Unsupported v1 (non-goal) |
-| R41 | TrustedHost | Deferred (Phase 6) | Delete with `worker_command` |
-| R42 | Hermes | Accepted intent | Delete from repo at Phase 6; spin-out adapter only if maintained (Jake leaning yes — schedule Phase 6) |
+| R41 | TrustedHost | Deferred (Phase 6) | Delete with `worker_command` — **pinned (Jake, 2026-12-22 Europe/London)**: mode and `worker_command` field both deleted in P6-4 (no inert field; legacy key → named migration intercept); the earlier "OCI required iff lab enabled" clause is moot (lab removed 2026-12-22 pivot) — post-collapse rule is OCI/binary-worker execution only |
+| R42 | Hermes | Superseded (Jake Hermes-out ruling, 2026-12-22 Europe/London) | Hermes plugin leaves V3 scope entirely: deleted from repo at P6-5 with its core load-rung couplings; **no maintained spin-out, no archive copy, no Hermes testing/dogfood routes retained in V3** (supersedes "spin-out adapter only if maintained" and the 2026-12-22 spin-out tick; #963 closed not_planned). A standalone requirements doc, if ever produced, is a separate lane and reopens nothing here |
 | R43 | Findings-as-issues | Accepted | Not in 3.0.0; App must not request Issues-write |
 | R44 | Voice gate | Accepted | Keep; `Comment` channel reused for annotations |
 | R45 | Dead sandbox resolver | Deferred (Phase 5.3) — superseded by Phase 2.5 D5 | Delete `resolve_review_sandbox` during lab spec work |
 | R46 | Packs | Accepted | Core + PHP/Laravel in 3.0.0; rest evidence-driven |
 | R47 | Manifest `setup` | Accepted | Post-3.0.0; interim = manual App registration |
-| R48 | Reference image | Deferred | Keep cert probes decoupled from bridge; delete result-writing scripts |
+| R48 | Reference image | Deferred | Keep cert probes decoupled from bridge; delete result-writing scripts — **amended (Jake, 2026-12-22 Europe/London)**: `write-result.sh` descoped from Phase 6 (load-bearing for reference-image build + CI smoke today; deletion needs a replacement-writer slice, post-P6 follow-on); probes untouched |
 | R49 | Non-goals lock | Accepted | Out of 3.0.0: webhooks, hosted/SaaS, GraphQL, central multi-install, L3 packs, egress allowlist, shared cache, $ enforcement — **amended 2026-12-19**: "$ enforcement" removed from this lock (shipped under R17 as amended, `62f9a37` + `1fa79e9`); the rest of the lock stands |
 | R50 | Eval corpus | Deferred (Phase 2.4) | Corpus + eval harness required for calibration (2.4) and the R20/R21 sign-off; no longer gates the 2.5 flip (superseded in part by Jake's 15 Dec 2026 ruling — see Phase 2 §Decision-log amendments). Jake settles disputed *security* labels; the writer labels the rest; corpus sourced from caduceus local history + synthetics only, no private-org data (Jake, 16 Dec 2026). Earlier R50 text ("Before 2.5 flip") is history. |
 | R51 | Cost display | Accepted in part (sticky footer shipped; check-run half Phase 4; reconciled 2026-12-19) | Tokens + tool calls + wall time + models in check/sticky footer — **reconciled 2026-12-19**: the sticky Spend & tokens footer shipped (#723, `6fa55c3`) behind `auto_review.show_spend` (default off), as the Phase 2.4 footer text already describes; no Check Run path renders cost figures yet — that half remains Phase 4 work. Earlier "Deferred (Phase 4)" status is history |
@@ -113,8 +114,8 @@ executor is succeeded by the first-class binary OCI worker (same
 engine in-container; container = containment, not a feature tier);
 `engine: oci|in_process` selects containment, not capability,
 until cutover flips the default. No permanent legacy OCI mode.
-Autofix leaves the product; Hermes leaves the repo at Phase 6 (adapter
-optional later). Review-only.
+Autofix leaves the product; the Hermes plugin leaves V3 scope entirely
+at Phase 6 (deleted; no spin-out — R42 as superseded). Review-only.
 
 **OCI declarative model fields (slice 1, #710).** `sandbox.model`,
 `sandbox.base_url`, and `sandbox.verifier_model` are optional
@@ -194,7 +195,8 @@ uv run pytest -q tests/plugin/ tests/integration/bridge_test.py
 - R08 live backend (json vs sqlite) — Jake `caduceus status` before Phase 4
 - R31 empty `watched_repos` — Jake confirm at Phase 3
 - R33 fork-lab policy — Phase 5.2
-- R42 Hermes spin-out maintenance — record at Phase 6 schedule
+- R42 Hermes spin-out maintenance — resolved 2026-12-22 (Jake): no
+  spin-out; plugin deleted at P6-5 (R42 row; Phase 6 section)
 
 ### Deferred black boxes
 
@@ -1820,11 +1822,96 @@ forward); no claim exceeds its lab/verdict evidence.
 
 ---
 
-## Phase 6 — Deletions / Hermes exit (outline)
+## Phase 6 — Deletions / core exit
 
-Decouple helpers → autofix delete → issue store → TrustedHost collapse →
-Hermes Rust+Python exit → config field cut. Findings-as-issues not in
-3.0.0.
+Status: **Elaborated** (Jake rulings 2026-12-22 Europe/London; spec
+landing #953; epic #777). Goal: the shipped binary is the standalone
+review-only daemon — no autofix/issue work, no TrustedHost execution,
+no Hermes plugin or load-chain rung, 3.0 config enforced at load.
+Findings-as-issues stays out of 3.0.0 (R43 guard; no work — the App
+must not request Issues-write).
+
+Rulings applied (2026-12-22): Hermes plugin leaves V3 scope entirely —
+deleted wholesale at P6-5, no maintained spin-out, no archive copy, no
+Hermes testing/dogfood routes retained (R42 superseded; #963 closed
+not_planned). Schedule interleaved: prep and non-breaking slices run
+during Phase 5 measurement accrual; the two breaking slices (P6-4
+default flip, P6-6 config cut) wait for #860/#866 read-or-carry.
+Config enforcement last (P6-6) with per-slice migration-message
+intercepts (R06). `worker_command` deleted with the TrustedHost mode
+at P6-4 — no inert field (R41). Issue store removed in two releases
+(P6-3a stop-use → P6-3b drop). Top-level `caduceus:` wrapper cut
+at P6-6; nested sections unchanged. `logs` + tick-freshness
+ported to Rust at P6-1; worktree-lock check dropped (status covers
+it). Adopted extras: v1 sticky entrypoints + `select_packs` (P6-1b);
+R48 `write-result.sh` descoped (load-bearing for reference-image
+build + CI smoke; replacement writer is a post-P6 follow-on).
+
+Gate shorthand for every code slice: full AGENTS gate at its head
+(fmt, clippy `-D warnings`, nextest; pytest line where the slice
+touches Python), per-deletion commits with tree green between, an
+`rg` callers=0 proof in the PR body, and transport pins for the
+surviving publish path green. Keeper suites (review engine,
+sticky/check goldens, sandbox renderer, eval corpus, review store)
+pass unchanged through P6-1…P6-5; an edit beyond fixture renames in
+P6-6 stops the slice for a re-split.
+
+### Slices
+
+| Slice | Issue | Scope | Gate / exit |
+|---|---|---|---|
+| P6-0 spec landing | #953 | This elaboration + R06/R41/R42/R48 amendments. Docs only | Spec self-consistency read; slice text matches child scopes |
+| P6-1 decouple helpers | #954 | Sever keeper/deletion shared helpers (`src/executor/**`, `src/finalize/` seams, `src/infra/fixtures.rs` env lists, tick steps) with zero behaviour change **except named exceptions**: L5 standalone `state_dir` default leaves `~/.hermes/caduceus-state` (release-noted), L6 standalone `caduceus setup` target first, L7 `status` bridge probe genericised, L8 filename-case genericised/dropped, L9 `logs` + freshness ported (lock check dropped), L10 canary re-keyed to Rust `doctor --json`; the L5–L10 decisions are recorded in the PR. Ships the per-deletion caller audit P6-2…P6-6 cite. Entry: bug batch + #829 stack landed or explicitly carried, #840 landed, gate lane booked, audit re-run at head (incl. bridge PR-mode check), pre-pins captured (env goldens, tick sequences, voice re-pin) | Full gate + dogfood smoke; keeper pins unchanged outside named exceptions; audit published in PR |
+| P6-1b extras | #955 | Delete v1 entrypoints only (`render_sticky_comment` + v1 `publish()`; helpers `render_v3` imports from `render_v1` survive, relocated) and `select_packs` (zero `src/` callers; core prompt assets stay plain assets per #781). R48 writers **not** in this slice | `rg` callers=0 ×2 at head in PR; v3 publish + prompt pins byte-unchanged; v1 rendering pins retire explicitly |
+| P6-2 autofix delete | #956 | Delete ticket-label poll (`poll_code`), `run_claim` issue path, finalize push/PR/comment-close, `ticket_label_code` reads; in-flight queued/claimed entries + `AwaitingReview` PRs get operator-visible terminal disposition in-slice. Field deletions ride here with intercepts (table below); enforcement is P6-6 | `rg autofix src/` = 0 (tests/docs allowlist named); terminal-skip pins; tick pins green |
+| P6-3a issue store stop-use | #957 | Binary stops reading/writing queue tables and `claims/`; schema unchanged, tables ignored — old binary still opens the DB (rollback open). Ships live schema inventory + drop/ignore decision per table | State suite + fixture-DB open by old binary; inventory in PR |
+| P6-3b issue store drop | #958 | Schema bump + queue-table drop + migrator arms deleted. **Point of no return** stated in PR + release notes (store refuses higher schema versions) | Fixture-DB upgrade rehearsal (pre-n/n-era + copied current DB) = gate; full gate |
+| P6-4 TrustedHost collapse | #959 | Delete TrustedHost mode, supervisor, and `worker_command` **field** in this slice (every reader dispositioned here; legacy key → named intercept incl. `trusted_host` special message; `worker_command_sha256` column retained with sentinel writers until next schema bump). R41 as pinned. Entry: #860/#866 read-or-carry | Default-flip config-matrix pins; dogfood tick on sandbox-only config; `rg trusted_host src/` = 0 outside migration text; credential/env parity re-pinned Rust-side before bridge test deletion |
+| P6-5 Hermes deletion | #960 | Delete plugin files wholesale (`plugin.yaml`, `__init__.py`/`_runtime.py`/`_display.py`, `skills/caduceus/`, `plugin-assets/worker-bridge.py`, harness example, pulse script); `tests/plugin/` retired with `review_harness_self_test.py` **relocated** first (it tests the daemon fake worker, not plugin code); lifecycle suite + Hermes fixtures deleted. Core residue dies here: L1 `$HERMES_HOME` load source + Hermes-root detection, L3 `${plugin_root}` token/discovery, L11 manifest constants, `setup_config` Hermes merge, `LoadContext` hermes fields; bridge env-mirror dies with the bridge (no same-PR preservation). AGENTS pytest gate line amended in-slice. **Keep-list byte-identical:** `plugin-assets/worker-image/Containerfile` + README, reference-image probes. Seeded user copies / Hermes cron cleanup are operator steps in the migration notes, not repo work | `rg -i hermes src/ tests/` = 0 outside migration docs/history (allowlist in PR); standalone-resolution pins green; keep-list pin; gate line matches surviving tree |
+| P6-6 config cut | #961 | Enforcement sweep (R06): `auto_review`→`review` (drop `enabled`), `max_retries_per_issue`→`max_attempts_per_review`, `worker_instruction`→`review.instruction`, `worker_timeout_seconds`→`run_timeout_seconds`; every `REMOVED_IN_3_0` key errors at load with its named message (prescan retires/inverts; role ruled in PR); `caduceus:` wrapper cut. Entry: #866 read-or-carry; dogfood config migration rehearsed | Per-key load-error pins; resolved-`Config` equality pre/post rename; doctor golden inversion; reverse-migration note ships in the same PR (one-way door for migrated operators) |
+| P6-7 README | #791 | Rewrite README for the shipped post-deletion surface (App setup, engine reality, no Hermes/autofix framing). Opens only after the deletions it documents land (cutover merge) | Claim-by-claim traceability at rewrite HEAD; links resolve in-repo |
+| Cutover train | #962 | Mechanics only: P6-1 lands on trunk ahead; P6-1b…P6-6 ride one short cutover branch (stacked PRs or one PR, per-slice commits, green between), merged whole when all slices + gate are green (R01). P6-0/P6-7 are docs PRs on trunk | No standalone exit; branch merges on final-head gate |
+
+Sequencing is acyclic: autofix before issue store (sole tick writer
+dies first), issue store before TrustedHost (last `WorkTarget::Issue`
+consumer), TrustedHost before Hermes deletion (bridge seeding +
+plugin-layout resolution), Hermes before config enforcement
+(load-rung error strings churn once). Rollback: pre-merge everything
+reverts by branch drop; post-merge P6-1/P6-1b/P6-2/P6-5 revert
+cleanly, P6-3a stays revertible, **P6-3b closes rollback**, P6-4
+stays revertible until P6-6 enforcement makes migrated configs a
+one-way door.
+
+### Config-key disposition (migration_3_0 tables)
+
+Behaviour dies in its slice; the `RawConfig` field deletion rides
+that slice behind a migration-message intercept (github_token
+precedent — intercept text, never a resolved `Config` field, until
+the P6-6 sweep removes it). Fields never sit loadable-inert across
+releases without their intercept.
+
+| Key(s) | Kind | Behaviour + field slice |
+|---|---|---|
+| `ticket_label_code`, `remove_label_on_completion`, `archive_on_retry`, `attic_retention_days`, `comment_ignore_patterns`, `max_issues_per_tick`, `git_author_email`, `git_author_name` | Removed | P6-2 |
+| `executor_mode`, `reduced_containment_acknowledged`, `worker_env_allowlist`, `worker_command` | Removed | P6-4 |
+| `workdir_base` | Removed | P6-1 (intercept) / P6-5 (field) |
+| `github_token` | Removed | Already deleted Phase 3; intercept stays through P6-6 |
+| `auto_review`→`review`, `max_retries_per_issue`→`max_attempts_per_review`, `worker_instruction`→`review.instruction`, `worker_timeout_seconds`→`run_timeout_seconds`, `auto_review.enabled` dropped | Renamed / dropped | P6-6 (hard-fail on old names; no dual-read) |
+
+### Acceptance (phase)
+
+- [ ] Per-slice commits, tree green between slices; each deletion's
+  `rg` callers=0 proof in its PR body; transport pins green
+- [ ] Review-only surface verified: binary spawns no issue workers,
+  pushes nothing, creates no PRs, closes no issues; `worker_command`
+  field deleted (no inert field); Hermes files gone from repo
+- [ ] 3.0 config loads without legacy keys; renamed keys hard-fail
+  with named migration errors; `caduceus:` wrapper cut, nested
+  sections unchanged
+- [ ] Issue-store schema bump isolated in P6-3b after the P6-3a
+  stop-use release; point of no return stated in the P6-3b PR
+- [ ] Keep-list byte-identical: `worker-image/` canonical binary
+  worker + reference-image probes survive untouched
 
 ---
 
