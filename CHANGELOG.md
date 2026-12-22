@@ -598,6 +598,21 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/).
 
 ### Fixed
 
+- **Pool drain actually waits for in-flight runs, and drain
+  timeouts are reported (#878).** `Pool::drain` dropped each
+  acquired permit immediately, so it cycled free permits and
+  returned at once while runs were still in flight, and it
+  always returned an empty timed-out list (the listener's
+  drain-timeout warning could never fire). Drain now holds
+  acquired permits until the wait ends (complete only when
+  every admission finished) and logs `pool_drain_timed_out`
+  with the outstanding-permit count at the deadline; the
+  listener's dead warning path is removed. Second-signal
+  escalation now lives in a spawned watcher owning the signal
+  streams, so it survives the listener future being dropped
+  (e.g. the caller's `select!` completing on the tick arm)
+  instead of depending solely on the cancellation token; the
+  post-cancel grace wait (and `ESCALATE_GRACE`) is gone.
 - **OCI reviews now render USD spend like trusted-host runs.**
   The worker engine built its config from test defaults (no USD
   ceiling or rates), so OCI result meta stamped zero pooled /

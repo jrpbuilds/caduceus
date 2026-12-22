@@ -50,8 +50,7 @@ async fn drain_completes_when_workers_finish() {
     drop(p1);
     drop(p2);
 
-    let timed_out = drain_handle.await.unwrap();
-    assert!(timed_out.is_empty(), "all workers finished before timeout");
+    drain_handle.await.unwrap();
 
     // Pool is in Draining state after drain
     assert_eq!(pool.state(), PoolState::Draining);
@@ -64,10 +63,9 @@ async fn drain_with_no_active_workers_completes_immediately() {
     assert_eq!(pool.state(), PoolState::Idle);
 
     // WHEN drain is triggered
-    let timed_out = pool.drain().await;
+    pool.drain().await;
 
-    // THEN it completes immediately with no timed-out runs
-    assert!(timed_out.is_empty());
+    // THEN it completes immediately
     assert_eq!(pool.state(), PoolState::Draining);
 }
 
@@ -112,14 +110,36 @@ async fn drain_timeout_when_workers_exceed_deadline() {
 
     // WHEN drain is triggered — the worker holds the only permit
     // for longer than the drain timeout
-    let timed_out = pool.drain().await;
+    pool.drain().await;
 
     // THEN drain returns immediately (timeout was 0s) while the
     // worker is still in-flight — the drain didn't wait long enough
     // to acquire the permit, but it completed without panicking.
-    assert!(
-        timed_out.is_empty(),
-        "drain should not panic on short timeout"
-    );
+    // (The outstanding-permit timeout warning is logged inside
+    // the pool; the pool tracks permits, not run ids — #878.)
     assert_eq!(pool.state(), PoolState::Draining);
+}
+
+#[tokio::test]
+async fn drain_waits_for_in_flight_permit_despite_free_slot() {
+    // #878 regression pin: with one of two permits held and one
+    // free, drain must keep waiting for the held permit. The
+    // pre-fix loop dropped each acquired permit immediately, so
+    // it cycled the free permit and returned at once while a
+    // worker was still in flight.
+    let pool = Arc::new(Pool::new(2, drain_config()));
+    let p1 = pool.admit("owner/repo-a", "owner/repo-a").await.unwrap();
+
+    let pool_clone = Arc::clone(&pool);
+    let drain_handle = tokio::spawn(async move { pool_clone.drain().await });
+    tokio::task::yield_now().await;
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+
+    assert!(
+        !drain_handle.is_finished(),
+        "drain returned while a permit was still held by an in-flight run"
+    );
+
+    drop(p1);
+    drain_handle.await.unwrap();
 }

@@ -16,11 +16,12 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+// Only the non-Unix fallback in `listen_on` sleeps.
+#[cfg(not(unix))]
 use std::time::Duration;
 
 use nix::sys::signal::{pthread_sigmask, SigSet, SigmaskHow, Signal as NixSignal};
 use tokio::signal::unix::{signal, Signal as TokioSignal, SignalKind as TokioSignalKind};
-use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 
@@ -108,9 +109,6 @@ pub enum SignalOutcome {
     Second(SignalKind),
 }
 
-/// Second-signal window; matches the supervisor's TERM-to-KILL grace.
-pub const ESCALATE_GRACE: Duration = Duration::from_secs(2);
-
 /// Await one signal on fresh streams (acceptance-test seam;
 /// production passes pre-registered streams to [`wait_for_signal_on`]).
 pub async fn wait_for_signal() -> std::io::Result<SignalKind> {
@@ -146,9 +144,11 @@ pub async fn wait_for_signal_on(
     }
 }
 
-/// On first signal: drain the pool, then cancel `cancellation`.
-/// Completes only after a second signal escalates to self-kill;
-/// under one signal the caller drops this future.
+/// On first signal: spawn the second-signal escalation
+/// watcher, drain the pool, then cancel `cancellation`.
+/// Returns after the cancel; the spawned watcher keeps owning
+/// the signal streams, so a second signal escalates to
+/// self-SIGKILL even if the caller drops this future (#878).
 pub async fn listen(pool: Arc<Pool>, cancellation: CancellationToken) -> std::io::Result<()> {
     #[cfg(unix)]
     {
@@ -171,37 +171,23 @@ pub async fn listen_on(
     mut int_stream: TokioSignal,
     mut term_stream: TokioSignal,
 ) -> std::io::Result<()> {
-    // A second signal inside the grace window below escalates to SIGKILL.
     let first = wait_for_signal_on(&mut int_stream, &mut term_stream).await?;
     info!(
         signal = first.label(),
         "operator signal received; draining worker pool"
     );
 
-    let timed_out_run_ids = pool.drain().await;
-    if timed_out_run_ids.is_empty() {
-        info!("worker pool drain completed");
-    } else {
-        warn!(
-        timed_out_run_ids = ?timed_out_run_ids,
-        "worker pool drain timed out for some runs"
-        );
-    }
-
-    info!("cancelling tick after drain");
-    cancellation.cancel();
-
-    let deadline = Instant::now() + ESCALATE_GRACE;
-    match tokio::time::timeout(
-        deadline.saturating_duration_since(Instant::now()),
-        wait_for_signal_on(&mut int_stream, &mut term_stream),
-    )
-    .await
-    {
-        Ok(Ok(second)) => {
+    // Second-signal escalation lives in a spawned watcher that
+    // owns the streams, so it survives this future being dropped
+    // (e.g. the caller's `select!` completing on the tick arm
+    // during drain/grace) — shutdown never depends solely on
+    // the cancellation token once the operator has signalled
+    // twice (#878). Detached on purpose: not awaited here.
+    tokio::spawn(async move {
+        if let Ok(second) = wait_for_signal_on(&mut int_stream, &mut term_stream).await {
             warn!(
                 signal = second.label(),
-                "operator sent second signal during grace; escalating to SIGKILL",
+                "operator sent second signal; escalating to SIGKILL",
             );
             // Self-SIGKILL; the supervisor subreaper still reaps setsid grandchildren.
             nix::sys::signal::kill(
@@ -209,11 +195,17 @@ pub async fn listen_on(
                 nix::sys::signal::Signal::SIGKILL,
             )
             .ok();
-            Ok(())
         }
-        Ok(Err(err)) => Err(err),
-        Err(_) => Ok(()),
-    }
+    });
+
+    // The pool logs its own drain timeout (with the outstanding
+    // permit count); there are no timed-out run ids to surface.
+    pool.drain().await;
+    info!("worker pool drain completed");
+
+    info!("cancelling tick after drain");
+    cancellation.cancel();
+    Ok(())
 }
 
 /// `First` wrapper for acceptance tests; production uses the token.
