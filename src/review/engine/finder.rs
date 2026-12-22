@@ -13,7 +13,7 @@ use super::dedupe::severity_rank;
 use super::lanes::{LaneDef, MAX_FINDINGS_PER_LANE};
 use super::prep::PrepBundle;
 use super::static_analysis::redact_all_credential_patterns;
-use super::synth::truncate_bytes;
+use super::synth::{scrub_blob_field_capped, truncate_bytes};
 use super::tools::RepoTools;
 use crate::github::client::voice::{check_voice_or_error, VoiceChannel};
 use crate::infra::config::Config;
@@ -40,6 +40,23 @@ pub const MAX_CANDIDATES_PRE_RESOLUTION: usize = 100;
 pub const MAX_EVIDENCE_SPAN_LINES: u32 = 64;
 const MAX_META_BLOCK_BYTES: usize = 64 * 1024;
 pub(crate) const MAX_REPAIR_NOTE_BYTES: usize = 2048;
+pub(crate) const MAX_REPAIR_ECHO_BYTES: usize = 256 * 1024;
+
+/// Echo of a failed finder reply for a repair retry: scrubbed
+/// (name, secret-value, credential-pattern) then bounded at
+/// [`MAX_REPAIR_ECHO_BYTES`] with an explicit omission marker.
+/// Scrub precedes the bound so a credential straddling the cap
+/// cannot leak residue. One helper for every repair site
+/// (single-shot and loop) so the semantics cannot drift.
+pub(crate) fn repair_echo(content: &str, secret: Option<&str>) -> String {
+    let scrubbed = scrub_blob_field_capped(content, secret, usize::MAX);
+    if scrubbed.len() <= MAX_REPAIR_ECHO_BYTES {
+        return scrubbed;
+    }
+    let head = truncate_bytes(&scrubbed, MAX_REPAIR_ECHO_BYTES);
+    let omitted = scrubbed.len() - head.len();
+    format!("{head}\n[... {omitted} bytes omitted (echo truncated at 256 KiB) ...]")
+}
 
 pub const DROP_INVALID: &str = "invalid_candidate";
 pub const DROP_UNRESOLVED: &str = "unresolved_evidence";
@@ -1411,8 +1428,13 @@ pub(crate) async fn run_finder_single<C: ChatClient>(
             }
         }
         // Echo the failed reply first so the model sees what it sent
-        // before the note; one push covers both failure kinds.
-        messages.push(ChatMessage::assistant(content.clone()));
+        // before the note; one push covers both failure kinds. The
+        // echo is scrubbed and bounded (#840): raw credential-shaped
+        // or secret-bearing text never rides the repair request.
+        messages.push(ChatMessage::assistant(repair_echo(
+            &content,
+            inputs.secret.as_deref(),
+        )));
         let note = truncate_bytes(&last_error, MAX_REPAIR_NOTE_BYTES);
         messages.push(ChatMessage::user(format!(
             "Your previous reply could not be used: {note}\n\

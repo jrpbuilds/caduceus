@@ -1865,7 +1865,10 @@ pub async fn run_finder_loop_with_taps<C: ChatClient, E: ToolExecutor + 'static>
                                 .join("; "),
                             super::finder::MAX_REPAIR_NOTE_BYTES,
                         );
-                        messages.push(ChatMessage::assistant(content.clone()));
+                        messages.push(ChatMessage::assistant(super::finder::repair_echo(
+                            &content,
+                            inputs.secret.as_deref(),
+                        )));
                         messages.push(ChatMessage::user(format!(
                             "Your reply could not be used: all candidates were dropped ({reasons}).\n{}",
                             "Reply with exactly one JSON object matching the schema, citing only evidence inside the diff."
@@ -1903,7 +1906,10 @@ pub async fn run_finder_loop_with_taps<C: ChatClient, E: ToolExecutor + 'static>
                         break;
                     }
                     repair_used = true;
-                    messages.push(ChatMessage::assistant(content.clone()));
+                    messages.push(ChatMessage::assistant(super::finder::repair_echo(
+                        &content,
+                        inputs.secret.as_deref(),
+                    )));
                     messages.push(ChatMessage::user(format!(
                         "Your reply could not be used: {}\n{}",
                         truncate_bytes(&e, 2048),
