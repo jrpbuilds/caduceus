@@ -360,7 +360,7 @@ async fn credential_files_live_in_daemon_private_cred_tmp() {
 #[cfg(unix)]
 const REAP_TEST_ULID: &str = "01AN4Z07BY79KA1307SR9X4MV3";
 #[cfg(unix)]
-const REAP_TEST_ULID_SYMLINK: &str = "01AN4Z07BY79KA1307SR9X4MV4";
+const REAP_TEST_ULID_ALT: &str = "01AN4Z07BY79KA1307SR9X4MV4";
 
 #[cfg(unix)]
 fn seed_cred_tmp_dir(root: &std::path::Path, name: &str) -> std::path::PathBuf {
@@ -413,7 +413,7 @@ fn reap_leaves_foreign_entries_and_missing_parent_alone() {
     let plain_file = parent.join("plain.txt");
     std::fs::write(&plain_file, "x").expect("seed plain file");
     let target = tempdir("reap-symlink-target");
-    let link = parent.join(REAP_TEST_ULID_SYMLINK);
+    let link = parent.join(REAP_TEST_ULID_ALT);
     std::os::unix::fs::symlink(&target, &link).expect("seed symlink");
 
     assert_eq!(reap_stale_cred_tmp_for_tests(&root, Duration::ZERO), 0);
@@ -467,7 +467,7 @@ fn runner_construction_reaps_stale_cred_dir() {
     let cfg = Config::test_defaults(&root);
     let gate = cred_tmp_reap_max_age_for_tests(cfg.git_timeout_seconds);
     let stale = seed_cred_tmp_dir(&cfg.state_dir, REAP_TEST_ULID);
-    let borderline = seed_cred_tmp_dir(&cfg.state_dir, REAP_TEST_ULID_SYMLINK);
+    let borderline = seed_cred_tmp_dir(&cfg.state_dir, REAP_TEST_ULID_ALT);
     let now = SystemTime::now();
     for (dir, age) in [
         (&stale, gate + Duration::from_secs(3600)),

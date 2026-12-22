@@ -25,24 +25,30 @@ pub const GIT_OUTPUT_BYTE_CAP: usize = 32 * 1024;
 const DEFAULT_GIT_TIMEOUT_SECONDS: u64 = 300;
 
 /// Production staleness gate for the cred-tmp reaper (#834):
-/// twice the effective git timeout (zero config falls back to
-/// [`DEFAULT_GIT_TIMEOUT_SECONDS`]) plus 60s. Single source for
-/// the construction call site and the construction-path pin.
+/// twice the effective git timeout plus 60s. Takes the
+/// already-resolved timeout (zero-config fallback applied by
+/// the caller / test seam) so the gate can never diverge from
+/// the timeout the runner enforces.
 #[cfg(unix)]
-fn cred_tmp_reap_max_age(cfg_timeout_seconds: u64) -> Duration {
+fn cred_tmp_reap_max_age(effective_timeout_seconds: u64) -> Duration {
+    Duration::from_secs(
+        effective_timeout_seconds
+            .saturating_mul(2)
+            .saturating_add(60),
+    )
+}
+
+/// Test seam: applies the zero-config fallback, then computes
+/// the gate via `cred_tmp_reap_max_age`.
+#[cfg(unix)]
+#[doc(hidden)]
+pub fn cred_tmp_reap_max_age_for_tests(cfg_timeout_seconds: u64) -> Duration {
     let timeout = if cfg_timeout_seconds == 0 {
         DEFAULT_GIT_TIMEOUT_SECONDS
     } else {
         cfg_timeout_seconds
     };
-    Duration::from_secs(timeout.saturating_mul(2).saturating_add(60))
-}
-
-/// Test seam: see `cred_tmp_reap_max_age`.
-#[cfg(unix)]
-#[doc(hidden)]
-pub fn cred_tmp_reap_max_age_for_tests(cfg_timeout_seconds: u64) -> Duration {
-    cred_tmp_reap_max_age(cfg_timeout_seconds)
+    cred_tmp_reap_max_age(timeout)
 }
 
 /// Canonical GitHub credential names (`src/worker/worker_contract.rs`):
@@ -178,10 +184,7 @@ impl GitRunner {
         // runners. Best-effort: never fails construction.
         #[cfg(unix)]
         {
-            reap_stale_cred_tmp(
-                &cfg.state_dir,
-                cred_tmp_reap_max_age(cfg.git_timeout_seconds),
-            );
+            reap_stale_cred_tmp(&cfg.state_dir, cred_tmp_reap_max_age(timeout_seconds));
         }
         Self {
             inner: Arc::new(GitRunnerInner {
