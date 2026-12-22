@@ -1,0 +1,21 @@
+#!/bin/sh
+# Caduceus deb prerm: stop the system service on remove/deconfigure.
+# User services are left alone; removing the package does not touch
+# per-user units already enabled by their owners.
+set -e
+
+case "$1" in
+    remove|deconfigure)
+        if [ -d /run/systemd/system ] && command -v deb-systemd-invoke >/dev/null 2>&1; then
+            deb-systemd-invoke stop caduceus.service >/dev/null 2>&1 || true
+        fi
+        ;;
+    upgrade|failed-upgrade)
+        ;;
+    *)
+        echo "prerm called with unknown argument \`$1'" >&2
+        exit 1
+        ;;
+esac
+
+exit 0
