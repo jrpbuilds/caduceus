@@ -111,7 +111,7 @@ Run before pushing:
 cargo fmt --check
 cargo clippy --locked --all-targets -- -D warnings
 cargo nextest run --locked --all-targets
-uv run pytest -q tests/plugin/ tests/integration/bridge_test.py
+uv run pytest -q tests/unit/review_harness_self_test.py
 ```
 
 Run `uv sync` once after cloning to install the locked Python dependencies

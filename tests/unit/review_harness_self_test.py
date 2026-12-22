@@ -2,8 +2,8 @@
 plan T4).
 
 The harness is the spawned-process seam for PR-review runs; these
-tests drive it as a subprocess exactly the way the daemon (or the
-bridge) would: environment in, exit code + result file out. Coverage:
+tests drive it as a subprocess exactly the way the daemon
+would: environment in, exit code + result file out. Coverage:
 
 * well-ordered prompt -> section-order assertion passes, schema
   version read from and injected into the result document;
