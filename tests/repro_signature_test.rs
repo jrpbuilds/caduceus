@@ -139,6 +139,16 @@ fn workflow_keeps_hardened_shape() {
         workflow.contains("refs/pull/") && workflow.contains("merge-base"),
         "merge-base must be computed from the PR ref, never base tip"
     );
+    // A privileged pull_request_target workflow must pin actions to
+    // full commit SHAs, never mutable major-version tags.
+    for action in ["actions/checkout@", "actions/upload-artifact@", "actions/download-artifact@"] {
+        let pinned = workflow.contains(&format!("{action}"));
+        assert!(pinned, "missing pinned action: {action}");
+        assert!(
+            !workflow.contains(&format!("{action}v")),
+            "mutable tag pin for {action} - pin the full commit SHA"
+        );
+    }
     // Every checkout must refuse to persist credentials.
     let mut from = 0;
     let mut checkouts = 0;

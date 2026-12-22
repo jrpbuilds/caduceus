@@ -34,7 +34,7 @@ jobs:
     outputs:
       merge_base: ${{ steps.mb.outputs.merge_base }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
           fetch-depth: 0
@@ -45,7 +45,7 @@ jobs:
         run: |
           set -euo pipefail
           git fetch --no-tags origin "refs/pull/${PR_NUMBER}/head"
-          mb=$(git merge-base FETCH_HEAD HEAD)
+          mb=$(git merge-base FETCH_HEAD HEAD || true)
           if [ -z "$mb" ]; then
             echo "merge-base unavailable - no verdict (never forced)"
             exit 1
@@ -79,7 +79,7 @@ jobs:
         run: |
           apt-get update
           DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends git ca-certificates
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
           ref: ${{ matrix.label == 'base' && needs.resolve.outputs.merge_base || github.event.pull_request.head.sha }}
@@ -116,7 +116,7 @@ jobs:
             echo "unstable=$unstable"
             sha256sum fail.norm | cut -d' ' -f1 | sed 's/^/sig=/'; } > signature.txt
           cat signature.txt
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: signature-${{ matrix.label }}
           path: signature.txt
@@ -129,30 +129,39 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
-      - uses: actions/download-artifact@v7
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
         with:
           pattern: signature-*
           merge-multiple: false
       - name: Diff signatures
         run: |
-          B=$(cat signature-base/signature.txt)
-          H=$(cat signature-head/signature.txt)
-          be=$(grep -o 'exit=[0-9]*' <<<"$B" | cut -d= -f2)
-          he=$(grep -o 'exit=[0-9]*' <<<"$H" | cut -d= -f2)
-          bs=$(grep -o 'sig=[0-9a-f]*' <<<"$B" | cut -d= -f2)
-          hs=$(grep -o 'sig=[0-9a-f]*' <<<"$H" | cut -d= -f2)
-          bu=$(grep -o 'unstable=[0-9]' <<<"$B" | cut -d= -f2)
-          hu=$(grep -o 'unstable=[0-9]' <<<"$H" | cut -d= -f2)
-          if [ "$bu" = 1 ] || [ "$hu" = 1 ]; then
-            verdict="INCONCLUSIVE (signature unstable - normalization/extraction failure, never forced)"
-          elif [ "$he" = 0 ]; then
-            verdict="PASS at head - nothing to attribute"
-          elif [ "$be" = 0 ]; then
-            verdict="INTRODUCED by this PR (merge-base passes, head fails)"
-          elif [ "$bs" = "$hs" ]; then
-            verdict="PRE-EXISTING (identical failure signature at merge-base)"
+          B=""
+          H=""
+          if [ -f signature-base/signature.txt ]; then B=$(cat signature-base/signature.txt); fi
+          if [ -f signature-head/signature.txt ]; then H=$(cat signature-head/signature.txt); fi
+          if [ -z "$B" ] || [ -z "$H" ]; then
+            verdict="INCONCLUSIVE (missing signature artifact - a leg failed before upload; never forced)"
+            be=missing; he=missing; bs=missing; hs=missing
           else
-            verdict="INCONCLUSIVE (both fail, different signatures)"
+            be=$(grep -o 'exit=[0-9]*' <<<"$B" | cut -d= -f2 || true)
+            he=$(grep -o 'exit=[0-9]*' <<<"$H" | cut -d= -f2 || true)
+            bs=$(grep -o 'sig=[0-9a-f]*' <<<"$B" | cut -d= -f2 || true)
+            hs=$(grep -o 'sig=[0-9a-f]*' <<<"$H" | cut -d= -f2 || true)
+            bu=$(grep -o 'unstable=[0-9]' <<<"$B" | cut -d= -f2 || true)
+            hu=$(grep -o 'unstable=[0-9]' <<<"$H" | cut -d= -f2 || true)
+            if [ -z "$be" ] || [ -z "$he" ] || [ -z "$bs" ] || [ -z "$hs" ]; then
+              verdict="INCONCLUSIVE (malformed signature artifact; never forced)"
+            elif [ "$bu" = 1 ] || [ "$hu" = 1 ]; then
+              verdict="INCONCLUSIVE (signature unstable - normalization/extraction failure, never forced)"
+            elif [ "$he" = 0 ]; then
+              verdict="PASS at head - nothing to attribute"
+            elif [ "$be" = 0 ]; then
+              verdict="INTRODUCED by this PR (merge-base passes, head fails)"
+            elif [ "$bs" = "$hs" ] && [ "$be" = "$he" ]; then
+              verdict="PRE-EXISTING (identical failure signature at merge-base)"
+            else
+              verdict="INCONCLUSIVE (both fail, different signatures)"
+            fi
           fi
           echo "Repro attribution: **$verdict**" >> "$GITHUB_STEP_SUMMARY"
           echo "_Informational only - never a merge gate. Fork-PR legs are PR-author-controlled (workflow bytes are base-branch; head test code and its output are the PR author's)._" >> "$GITHUB_STEP_SUMMARY"
