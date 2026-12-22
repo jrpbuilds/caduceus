@@ -5639,28 +5639,29 @@ async fn loop_all_dropped_repair_echoes_reply_before_note() {
 
 #[tokio::test]
 async fn loop_decode_repair_echo_bounds_oversized_reply() {
-    // #840 loop decode side: an oversized undecodable reply is
-    // echoed through the one bounded helper — capped at
+    // #840 loop decode side: an oversized undecodable reply
+    // carrying the egress secret value is echoed through the
+    // one bounded helper — scrubbed first, then capped at
     // 256 KiB with an explicit omission marker, so the repair
     // request stays inside the prompt budget.
     let root = tempdir("loop-decode-echo-bounded");
     let h = harness(&root).await;
     let prep = prep_for(&h).await;
-    let garbage = format!("HEAD-SENTINEL {} TAIL-SENTINEL", "y".repeat(300 * 1024));
+    let garbage = format!(
+        "HEAD-SENTINEL CANARY-LOOP-DECODE-SECRET-840 {} TAIL-SENTINEL",
+        "y".repeat(300 * 1024)
+    );
     let client = FakeClient::laned(
         vec![json_response(&garbage), json_response(r#"{"findings":[]}"#)],
         vec![],
         vec![],
         vec![],
     );
-    let (result, _capture) = run_engine(
-        &client,
-        &prep,
-        &h.tools,
-        &inputs(&h.cfg, LoopBudgets::default()),
-    )
-    .await
-    .expect("decode repair recovers clean on the next round");
+    let mut inp = inputs(&h.cfg, LoopBudgets::default());
+    inp.secret = Some("CANARY-LOOP-DECODE-SECRET-840".to_string());
+    let (result, _capture) = run_engine(&client, &prep, &h.tools, &inp)
+        .await
+        .expect("decode repair recovers clean on the next round");
     let review = result.review.expect("review");
     assert!(review.findings.is_empty());
     let requests = client.requests.lock().expect("lock");
@@ -5696,6 +5697,14 @@ async fn loop_decode_repair_echo_bounds_oversized_reply() {
         "echo head survives the bound"
     );
     assert!(
+        !echo.contains("CANARY-LOOP-DECODE-SECRET-840"),
+        "raw secret value absent from echo"
+    );
+    assert!(
+        echo.contains("\u{00ab}redacted\u{00bb}"),
+        "secret value redacted in echo"
+    );
+    assert!(
         !echo.contains("TAIL-SENTINEL"),
         "tail past the 256 KiB cap is cut"
     );
@@ -5714,28 +5723,25 @@ async fn loop_decode_repair_echo_bounds_oversized_reply() {
 #[tokio::test]
 async fn loop_all_dropped_repair_echo_scrubs_credential() {
     // #840 loop all-dropped side: a dropped reply whose title
-    // carries a credential pattern is echoed scrubbed — the
-    // raw token never rides the repair request (and so never
-    // persists via request capture), while the head and the
-    // redaction marker survive.
+    // carries a credential pattern and the egress secret value
+    // is echoed scrubbed — the raw token and secret never ride
+    // the repair request (and so never persist via request
+    // capture), while the head and the redaction marker survive.
     let root = tempdir("loop-all-dropped-echo-scrubbed");
     let h = harness(&root).await;
     let prep = prep_for(&h).await;
-    let doc = r#"{"findings":[{"title":"leak ghp_1234567890abcdef end"}]}"#;
+    let doc = r#"{"findings":[{"title":"leak ghp_1234567890abcdef CANARY-LOOP-DROPPED-SECRET-840 end"}]}"#;
     let client = FakeClient::laned(
         vec![json_response(doc), json_response(r#"{"findings":[]}"#)],
         vec![],
         vec![],
         vec![],
     );
-    let (result, _capture) = run_engine(
-        &client,
-        &prep,
-        &h.tools,
-        &inputs(&h.cfg, LoopBudgets::default()),
-    )
-    .await
-    .expect("all-dropped repair recovers clean on the next round");
+    let mut inp = inputs(&h.cfg, LoopBudgets::default());
+    inp.secret = Some("CANARY-LOOP-DROPPED-SECRET-840".to_string());
+    let (result, _capture) = run_engine(&client, &prep, &h.tools, &inp)
+        .await
+        .expect("all-dropped repair recovers clean on the next round");
     let review = result.review.expect("review");
     assert!(review.findings.is_empty());
     let requests = client.requests.lock().expect("lock");
@@ -5769,6 +5775,10 @@ async fn loop_all_dropped_repair_echo_scrubs_credential() {
     assert!(
         !echo.contains("ghp_1234567890abcdef"),
         "raw credential pattern absent from echo: {echo}"
+    );
+    assert!(
+        !echo.contains("CANARY-LOOP-DROPPED-SECRET-840"),
+        "raw secret value absent from echo: {echo}"
     );
     assert!(
         echo.contains("\u{00ab}redacted\u{00bb}"),

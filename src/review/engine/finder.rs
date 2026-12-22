@@ -55,7 +55,10 @@ pub(crate) fn repair_echo(content: &str, secret: Option<&str>) -> String {
     }
     let head = truncate_bytes(&scrubbed, MAX_REPAIR_ECHO_BYTES);
     let omitted = scrubbed.len() - head.len();
-    format!("{head}\n[... {omitted} bytes omitted (echo truncated at 256 KiB) ...]")
+    format!(
+        "{head}\n[... {omitted} bytes omitted (echo truncated at {} KiB) ...]",
+        MAX_REPAIR_ECHO_BYTES / 1024
+    )
 }
 
 pub const DROP_INVALID: &str = "invalid_candidate";
