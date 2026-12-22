@@ -347,6 +347,10 @@ name = "resource_limit_test"
 path = "tests/executor/resource_limit_test.rs"
 
 [[test]]
+name = "lab_dispatch_test"
+path = "tests/executor/lab_dispatch_test.rs"
+
+[[test]]
 name = "disk_test"
 path = "tests/infra/disk_test.rs"
 
