@@ -846,6 +846,67 @@ fn hv_caps_at_prereq_835_until_deployed() {
     assert_eq!(hv.reason.as_deref(), Some("prereq_835"));
 }
 
+/// Heavy-bucket runs for the HV arm: both verifier-tail
+/// buckets at the gate floor, tail share 900/1000 over the
+/// 20% prior, so a lifted cap reaches the build arm and a
+/// capped one still caps.
+fn hv_heavy_inputs() -> Vec<(String, String)> {
+    let mut inputs = Vec::new();
+    for (prefix, clusters) in [("vh", 15usize), ("vw", 30usize)] {
+        let opts = CapOpts {
+            verifier_ms: Some(900),
+            synth_ms: Some(100),
+            clusters,
+            verifier_responses: vec![usage(500, Some(100), None, Some(400), 0)],
+            ..CapOpts::default()
+        };
+        for i in 0..20 {
+            inputs.push(std_run(
+                &format!("{prefix}{i:02}"),
+                &opts,
+                100,
+                900,
+                10,
+                &[usage(1000, Some(500), None, Some(500), 1)],
+            ));
+        }
+    }
+    inputs
+}
+
+#[test]
+fn hv_lifts_off_prereq_cap_via_entrance_override() {
+    // Only explicit truthy spellings lift the cap; unset or
+    // unrecognised values stay capped so shipped gate
+    // behaviour is unchanged when no override is supplied.
+    assert!(!prereq_835_deployed_override(None));
+    assert!(!test_params().prereq_835_deployed);
+    assert!(prereq_835_deployed_override(Some("1")));
+    assert!(prereq_835_deployed_override(Some("true")));
+    assert!(!prereq_835_deployed_override(Some("0")));
+    assert!(!prereq_835_deployed_override(Some("false")));
+    assert!(!prereq_835_deployed_override(Some("yes")));
+
+    let inputs = hv_heavy_inputs();
+    let capped = aggregate(&inputs, &base_timeline(), &[], &[], &[], &test_params())
+        .expect("aggregate capped");
+    let hv = gate(&capped, "HV");
+    assert_eq!(hv.verdict, "unmeasurable");
+    assert_eq!(hv.reason.as_deref(), Some("prereq_835"));
+
+    // Lifted through the same parser the operator entrance
+    // uses: the tail statistic reaches the build arm instead
+    // of reporting the prerequisite cap at n=0.
+    let mut lifted_params = test_params();
+    lifted_params.prereq_835_deployed = prereq_835_deployed_override(Some("1"));
+    let lifted = aggregate(&inputs, &base_timeline(), &[], &[], &[], &lifted_params)
+        .expect("aggregate lifted");
+    let hv = gate(&lifted, "HV");
+    assert_eq!(hv.verdict, "build", "evidence: {}", hv.evidence);
+    assert_eq!(hv.reason, None);
+    assert_eq!(hv.n, 20);
+}
+
 // --- H2 trigger (spec rule) ----------------------------------------------------
 
 fn h2_inputs(started: &str, later_cr: u64) -> Vec<(String, String)> {
@@ -1110,12 +1171,23 @@ fn aggregate_dirs_enumerates_run_files_sorted() {
 
 // --- Operator tool entrance (ignored; run explicitly with env) ------------------------
 
+/// Truthy spellings for the `CADUCEUS_H0_PREREQ_835_DEPLOYED`
+/// entrance override. Strict on purpose: an unrecognised
+/// value must never lift the HV cap by accident, so anything
+/// but `1`/`true` leaves the deployed flag false.
+fn prereq_835_deployed_override(raw: Option<&str>) -> bool {
+    matches!(raw.map(|value| value.trim()), Some("1") | Some("true"))
+}
+
 /// Runnable tool entrance over real capture dirs:
 /// `CADUCEUS_H0_CAPTURE_DIRS` (`:`-separated, first/winning
 /// dir first), optional `CADUCEUS_H0_TIMELINE` (JSON file of
 /// regime entries), `CADUCEUS_H0_BOUNDARIES` (JSON file),
 /// `CADUCEUS_H0_GATE_SHA`, `CADUCEUS_H0_CORE_PACK_TOKENS`,
-/// `CADUCEUS_H0_REPORT_MD` / `CADUCEUS_H0_REPORT_JSON` outputs.
+/// `CADUCEUS_H0_PREREQ_835_DEPLOYED` (set `1` once #835/S4
+/// is deployed to lift the HV prerequisite cap; unset keeps
+/// the cap), `CADUCEUS_H0_REPORT_MD` / `CADUCEUS_H0_REPORT_JSON`
+/// outputs.
 #[test]
 #[ignore = "operator tool entrance: set CADUCEUS_H0_CAPTURE_DIRS and run with --ignored"]
 fn h0_tool_run() {
@@ -1141,6 +1213,9 @@ fn h0_tool_run() {
     params.gate_sha = std::env::var("CADUCEUS_H0_GATE_SHA").unwrap_or_default();
     if let Ok(tokens) = std::env::var("CADUCEUS_H0_CORE_PACK_TOKENS") {
         params.core_pack_tokens = tokens.parse().ok();
+    }
+    if let Ok(raw) = std::env::var("CADUCEUS_H0_PREREQ_835_DEPLOYED") {
+        params.prereq_835_deployed = prereq_835_deployed_override(Some(&raw));
     }
     let report =
         aggregate_dirs(&dir_refs, &timeline, &boundaries, &[], &[], &params).expect("aggregate");
