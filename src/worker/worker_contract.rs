@@ -8,13 +8,13 @@
 //! [`sanitized_env`] exports exactly the daemon-owned `CADUCEUS_*`
 //! variables pinned by `crate::infra::fixtures::CANONICAL_WORKER_ENV_VARS`
 //! (union), `CANONICAL_WORKER_ENV_VARS_ISSUE_PATH`, and
-//! `CANONICAL_WORKER_ENV_VARS_PR_PATH`, mirrored by the bridge's
-//! `REQUIRED_ENV_VARS`. Issue runs emit the historical issue set
-//! byte-for-byte; PR runs emit `CADUCEUS_WORK_TARGET=pr` plus the four
+//! `CANONICAL_WORKER_ENV_VARS_PR_PATH`. Issue runs emit the
+//! historical issue set byte-for-byte; PR runs emit
+//! `CADUCEUS_WORK_TARGET=pr` plus the four
 //! `CADUCEUS_PR_*` variables and never `CADUCEUS_ISSUE_*` /
 //! `CADUCEUS_BRANCH_NAME`.
 //!
-//! The bridge writes its result to `CADUCEUS_RESULT_PATH` (hard-required
+//! The worker writes its result to `CADUCEUS_RESULT_PATH` (hard-required
 //! on the PR path; issue runs fall back to `<worktree>/worker-result.json`).
 //! The daemon reads it via [`parse_result_file`] /
 //! [`parse_review_result_file`] (`O_NOFOLLOW`, regular-file check, size
@@ -124,7 +124,7 @@ pub struct SanitizedEnvInputs {
     /// never an issue-shaped variable.
     pub target: WorkTarget,
     /// Must be absolute UTF-8: `sanitized_env` rejects relative or
-    /// non-UTF-8 values so the bridge's `os.path` calls stay
+    /// non-UTF-8 values so worker-side path handling stays
     /// deterministic.
     pub worktree_path: PathBuf,
     pub run_id: String,

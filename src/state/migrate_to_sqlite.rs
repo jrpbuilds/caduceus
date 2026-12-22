@@ -368,7 +368,7 @@ pub fn migrate_to_sqlite(
 }
 
 /// Update `state_backend` in the operator's config file. The file may
-/// be a standalone Caduceus YAML document or a Hermes-shaped file with
+/// be a standalone Caduceus YAML document or a wrapped file with
 /// a top-level `caduceus:` section. The change writes through a temp
 /// file and atomic rename in the same directory.
 pub(crate) fn write_state_backend_config(
@@ -394,7 +394,7 @@ pub(crate) fn write_state_backend_config(
             cfg_path.display()
         ))
     })?;
-    let is_hermes_shape = outer
+    let is_wrapped_shape = outer
         .as_mapping()
         .map(|m| m.contains_key("caduceus"))
         .unwrap_or(false);
@@ -406,14 +406,14 @@ pub(crate) fn write_state_backend_config(
         );
     }
 
-    if is_hermes_shape {
+    if is_wrapped_shape {
         if let Some(serde_yaml::Value::Mapping(caduceus)) = outer.get_mut("caduceus") {
             set_state_backend(caduceus, backend);
         }
     } else if let Some(mapping) = outer.as_mapping_mut() {
         if mapping.contains_key("caduceus") {
             return Err(CaduceusError::Config(format!(
-                "config {} looks Hermes-shaped but caduceus section is malformed",
+                "config {} looks wrapped but caduceus section is malformed",
                 cfg_path.display()
             )));
         }

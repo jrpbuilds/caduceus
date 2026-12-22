@@ -1,4 +1,4 @@
-use super::{LoadContext, DENIED_ENV_VARS, FORBIDDEN_INTERPOLATION_TOKENS, PLUGIN_ROOT_TOKEN};
+use super::{DENIED_ENV_VARS, FORBIDDEN_INTERPOLATION_TOKENS};
 
 use std::collections::HashSet;
 use std::ffi::OsStr;
@@ -51,95 +51,23 @@ pub(crate) fn home_dir() -> Option<PathBuf> {
     None
 }
 
-/// Try to discover the Hermes plugin root directory.
-///
-/// When Caduceus is installed as a Hermes plugin, the plugin directory
-/// sits at `$HERMES_HOME/plugins/caduceus/`. Returns `Some(...)` only
-/// when that directory exists and contains the canonical plugin-assets
-/// layout, so a stale empty directory from a partial install does not
-/// trigger plugin-root resolution.
-pub(crate) fn discover_plugin_root(hermes_home: &Path) -> Option<PathBuf> {
-    let candidate = hermes_home.join("plugins").join("caduceus");
-    if !candidate.is_dir() {
-        return None;
-    }
-    // Validate the install by checking for the plugin-assets bridge.
-    if candidate
-        .join("plugin-assets")
-        .join("worker-bridge.py")
-        .is_file()
-    {
-        Some(candidate)
-    } else {
-        None
-    }
-}
-
-pub(crate) fn default_state_dir(ctx: &LoadContext) -> PathBuf {
-    if let Some(ref h) = ctx.hermes_home {
-        return h.join("caduceus-state");
-    }
+pub(crate) fn default_state_dir() -> PathBuf {
     expand_leading_tilde(PathBuf::from("~/.hermes/caduceus-state"))
 }
 
-pub(crate) fn default_workdir_base(ctx: &LoadContext) -> PathBuf {
-    // Hermes-primary default lives under HERMES_HOME; standalone
-    // installs typically use ~/projects. We default to the latter
-    // unless HERMES_HOME is set, in which case the Hermes-managed
-    // <HERMES_HOME>/projects path is used.
-    if let Some(ref h) = ctx.hermes_home {
-        return h.join("projects");
-    }
+pub(crate) fn default_workdir_base() -> PathBuf {
     expand_leading_tilde(PathBuf::from("~/projects"))
 }
 
-pub(crate) fn default_worker_command(ctx: &LoadContext) -> Option<Vec<String>> {
-    // Priority 1: Hermes plugin layout — template bridge under plugin-assets/.
-    if let Some(ref plugin_root) = ctx.plugin_root {
-        let bridge = plugin_root.join("plugin-assets").join("worker-bridge.py");
-        return Some(vec![
-            "python3".to_string(),
-            bridge.to_string_lossy().to_string(),
-        ]);
-    }
-    // Priority 2: Hermes-primary install — user-owned bridge.
-    if let Some(ref hermes_home) = ctx.hermes_home {
-        let bridge = hermes_home.join("caduceus").join("worker-bridge.py");
-        return Some(vec![
-            "python3".to_string(),
-            bridge.to_string_lossy().to_string(),
-        ]);
-    }
-    None
-}
-
-pub(crate) fn expand_worker_command(
-    cmd: Vec<String>,
-    ctx: &LoadContext,
-) -> CaduceusResult<Vec<String>> {
+pub(crate) fn expand_worker_command(cmd: Vec<String>) -> CaduceusResult<Vec<String>> {
     let mut out = Vec::with_capacity(cmd.len());
     for (idx, arg) in cmd.into_iter().enumerate() {
-        if arg.contains(PLUGIN_ROOT_TOKEN) {
-            if idx == 0 {
-                return Err(CaduceusError::Config(
-                    "${plugin_root} cannot appear in the program position of worker_command"
-                        .to_string(),
-                ));
-            }
-            let plugin_root = ctx.plugin_root.as_ref().ok_or_else(|| {
-                CaduceusError::Config(
-                    "${plugin_root} referenced but plugin root is not known".to_string(),
-                )
-            })?;
-            let replaced = arg.replace(PLUGIN_ROOT_TOKEN, &plugin_root.to_string_lossy());
-            out.push(replaced);
-        } else if arg.contains('$') || arg.contains('~') {
+        if arg.contains('$') || arg.contains('~') {
             return Err(CaduceusError::Config(format!(
                 "worker_command argument {idx} contains unsupported interpolation: {arg:?}"
             )));
-        } else {
-            out.push(arg);
         }
+        out.push(arg);
     }
     Ok(out)
 }

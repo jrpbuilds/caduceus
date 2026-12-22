@@ -215,24 +215,18 @@ pub fn run() -> CaduceusResult<()> {
             }
         }
         Some(Command::Setup { dry_run }) => {
-            let hermes_home = match std::env::var_os("HERMES_HOME") {
-                Some(h) => std::path::PathBuf::from(&h),
-                None => {
-                    eprintln!("caduceus: $HERMES_HOME is required for setup");
-                    return Err(CaduceusError::Config(
-                        "HERMES_HOME must be set for setup".to_string(),
-                    ));
-                }
+            let config_dir = {
+                let expanded = shellexpand::full("~/.config/caduceus").map_err(|e| {
+                    CaduceusError::Config(format!("cannot expand config path: {e}"))
+                })?;
+                std::path::PathBuf::from(expanded.as_ref())
             };
-            let report = caduceus::config::setup_config(&hermes_home, dry_run)?;
+            let report = caduceus::config::setup_config(&config_dir, dry_run)?;
             match report.action {
                 SetupAction::Created => {
                     println!("caduceus setup: created {}", report.path.display());
                 }
-                SetupAction::Updated => {
-                    println!("caduceus setup: updated {}", report.path.display());
-                }
-                SetupAction::Skipped => {} // dry-run already printed
+                SetupAction::Skipped => {} // dry-run already printed, or file exists
             }
             Ok(())
         }
