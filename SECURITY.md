@@ -16,11 +16,11 @@ prepare a fix.
 ## Scope
 
 This policy covers the Caduceus repository and its released components,
-including the Rust daemon, Python bridge template, Hermes plugin, configuration,
-GitHub integration, and scheduling wrapper.
+including the Rust daemon, configuration, GitHub integration, and scheduling
+wrapper.
 
-The worker harness configured by an operator, GitHub, and Hermes Agent are
-outside this project's scope. Report vulnerabilities in those products to their
+The worker harness configured by an operator and GitHub are outside this
+project's scope. Report vulnerabilities in those products to their
 respective maintainers.
 
 ## Security Guidance

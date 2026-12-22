@@ -72,8 +72,8 @@ worker occupies when the daemon spawns it. Responsibilities:
   `malformed` (invalid JSON, exit 2), `oversized` (exceeds the
   daemon's `MAX_REVIEW_RESULT_FILE_BYTES` read cap, 4 MiB).
 
-Self-test: `tests/plugin/review_harness_self_test.py` (pytest; drives
-the harness as a subprocess exactly the way the daemon/bridge would).
+Self-test: `tests/unit/review_harness_self_test.py` (pytest; drives
+the harness as a subprocess exactly the way the daemon would).
 
 ## Naming decision (D3): era-based, not version-pinned
 

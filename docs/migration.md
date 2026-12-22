@@ -125,7 +125,7 @@ What moves:
 
 JSON files remain on disk as backups. `review-claims/` is shared by both
 backends and is not copied. When a config path resolves (`CADUCEUS_CONFIG` or
-`$HERMES_HOME/config.yaml`), the migrator writes `state_backend: sqlite`
+the standalone default path), the migrator writes `state_backend: sqlite`
 atomically.
 
 Rollback: set `state_backend: json` again and restart. Do not delete the JSON

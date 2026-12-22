@@ -11,11 +11,11 @@
   <a href="https://github.com/jrpbuilds/caduceus/tree/main/docs"><img alt="Docs" src="https://img.shields.io/badge/docs-docs-2ea44f"></a>
 </p>
 
-> A Hermes plugin that auto-reviews pull requests in an OCI sandbox and
+> A Unix daemon that auto-reviews pull requests in an OCI sandbox and
 > implements handoff tickets — without making you babysit either.
 
-Caduceus is a Unix one-shot tick daemon (Rust binary + Hermes plugin + operator-owned
-Python bridge). Cron invokes `caduceus run` about every two minutes. Linux is tier-1;
+Caduceus is a Unix one-shot tick daemon (Rust binary + operator-owned
+worker harness). Cron invokes `caduceus run` about every two minutes. Linux is tier-1;
 macOS is tier-2 and CI-enforced. Windows is not a target.
 
 **Two jobs, one binary:**
@@ -31,31 +31,9 @@ The daemon owns polling, claims, worktrees, timeouts, Git/GitHub, and the public
 Your worker owns “what should the code say?” They meet at env vars and `worker-result.json`.
 Pull-only (no inbound HTTP). No auto-merge. Reviews and PRs are for a human to act on.
 
-## Install (Hermes)
+## Install
 
-Requires **Hermes Agent v0.22.x or newer**.
-
-```bash
-hermes plugins install jrpbuilds/caduceus --enable
-hermes caduceus setup                 # build + seed your bridge
-hermes caduceus cron-install          # 2-min no-agent job
-hermes caduceus status                # verify
-```
-
-Setup builds the Rust binary into `<plugin>/bin/caduceus` and seeds
-`~/.hermes/caduceus/worker-bridge.py` only if absent (template: `plugin-assets/worker-bridge.py`).
-Plugin source updates do not overwrite your bridge; setup may write a sibling `.new` candidate.
-
-```bash
-hermes plugins update caduceus        # refresh source
-hermes caduceus setup                 # rebuild after update
-hermes caduceus cron-remove           # before uninstall
-hermes plugins remove caduceus        # state/bridge/config survive
-```
-
-## Install (standalone, no Hermes)
-
-Same daemon; you lose the skill, slash command, and cron helpers.
+Build from source and install the binary.
 
 ```bash
 git clone https://github.com/jrpbuilds/caduceus
@@ -65,9 +43,9 @@ install -m 0755 target/release/caduceus ~/.local/bin/caduceus
 # config: ~/.config/caduceus/config.yaml under `caduceus:`
 ```
 
-Standalone installs **must** set `worker_command` explicitly. The Hermes plugin has a default bridge path; you do not.
+Installs **must** set `worker_command` explicitly — there is no default worker command.
 
-`caduceus setup` only writes a minimal non-secret config file. Build and bridge seed are `hermes caduceus setup` (plugin path).
+`caduceus setup` writes a minimal non-secret standalone config file.
 
 > **Recommended: run workers sandboxed (OCI).** Auto Review requires OCI.
 > Ticket workers default to TrustedHost for now. Enable the sandbox block
@@ -101,7 +79,7 @@ Details: [OCI certification](docs/certification/oci-certification.md).
 
 ## 60-second orientation
 
-1. Install (Hermes or standalone above).
+1. Install (above).
 2. Put watched repos at `<workdir_base>/<owner>/<repo>` (default `~/projects/<owner>/<repo>`) with a
    working `origin` and non-interactive git credentials (SSH key or credential helper). Missing
    clones are refused, not retried forever.
@@ -124,8 +102,7 @@ Unknown keys fail config load (`deny_unknown_fields`). See the config reference 
 [docs/auto-review.md](docs/auto-review.md) and [docs/cli.md](docs/cli.md).
 
 - `watched_repos` — `owner/repo` list. Each needs a local clone under `workdir_base/<owner>/<repo>` with a working `origin`.
-- `worker_command` — argv for the worker. Hermes seeds
-  `~/.hermes/caduceus/worker-bridge.py`; standalone must set this.
+- `worker_command` — argv for the worker. Required; no default is seeded.
 - `poll_interval_seconds` — minimum tick cadence (default `120`).
 - `ticket_label_code` — issue label for ticket runs (default `autofix`). Legacy `🤖 auto-fix` translates
   at read time. `auto_review.enabled` turns on PR review (requires OCI).
@@ -151,7 +128,7 @@ caduceus migrate-state [...]          # legacy JSON / SQLite
 caduceus setup [--dry-run]            # minimal non-secret config
 ```
 
-Flags, exits, and `hermes caduceus` wrappers: [docs/cli.md](docs/cli.md).
+Flags and exits: [docs/cli.md](docs/cli.md).
 
 ## Operator docs
 
@@ -176,11 +153,11 @@ Worker transcripts: `<state_dir>/runs/<run_id>.log` (stdout+stderr, capped by `t
 - Not a GitHub App (fine-grained PAT today).
 - Not a hosted service or webhook receiver (pull-only).
 - Not an auto-merger; verdicts and PRs need a human.
-- Not locked to one LLM — you own the bridge / `harness.py`.
+- Not locked to one LLM — you own the worker harness (`harness.py`).
 
 ## Contributing
 
-[SemVer 2.0.0](https://semver.org/). Versioned surface: CLI, Config YAML, plugin manifest, worker
+[SemVer 2.0.0](https://semver.org/). Versioned surface: CLI, Config YAML, worker
 env/`worker-result.json`, state format, default `comment_forbidden_strings`.
 
 - [CONTRIBUTING.md](CONTRIBUTING.md) · [RELEASING.md](RELEASING.md) · [CHANGELOG.md](CHANGELOG.md) · [AGENTS.md](AGENTS.md)

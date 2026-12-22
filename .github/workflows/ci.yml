@@ -4,9 +4,9 @@
 # request and every push to main. The matrix runs on stable Rust
 # with --locked. The MSRV is documented in Cargo.toml
 # (rust-version = "1.97") and enforced at compile time — no
-# separate MSRV CI job is needed. The Python gate runs the two
-# project-required test files only: tests/hermes_plugin_test.py
-# and tests/bridge_test.py. The planning validation step runs
+# separate MSRV CI job is needed. The Python gate runs
+# tests/unit/review_harness_self_test.py only. The planning
+# validation step runs
 # validate_plan.py from the v1.0 controller tools. Artifacts
 # are retained for 14 days.
 #
@@ -47,12 +47,10 @@ on:
   # target caches warm so the next human push does not pay the
   # cold-cache build cost (5-10 minutes on ubuntu-24.04 with a
   # minimal rustup profile). The trigger runs the full gate under
-  # the nextest `nightly` profile, which re-includes the
-  # release_binary_canary test excluded from per-push runs (issue
-  # #205); because the previous run cached its results, the warm
-  # run finishes in under two minutes plus the canary's release
-  # build. cron: "0 6 * * 0" is Sunday 06:00 UTC, which is
-  # off-peak for the public Actions runner pool.
+  # the default nextest profile; because the previous run cached
+  # its results, the warm run finishes quickly. cron: "0 6 * * 0"
+  # is Sunday 06:00 UTC, which is off-peak for the public Actions
+  # runner pool.
   schedule:
     - cron: '0 6 * * 0'
 
@@ -89,7 +87,7 @@ jobs:
           set -euo pipefail
           # Native git-diff scope detection (no third-party filter
           # action). The Rust jobs are needed unless EVERY changed
-          # file is provably docs / Python / plugin surface. Anything
+          # file is provably docs / Python surface. Anything
           # else — including paths this list does not know about —
           # runs the full suite. When in doubt, run it. Workflow
           # files other than ci.yml itself are provably non-Rust
@@ -103,7 +101,7 @@ jobs:
           rust_needed=false
           while IFS= read -r -d '' file; do
             case "$file" in
-              *.md|docs/*|pyproject.toml|uv.lock|tests/*.py|plugin-assets/worker-bridge.py|plugin.yaml|__init__.py|skills/*|.github/workflows/codeql.yml|.github/workflows/macos.yml|.github/workflows/commit-policy.yml|.github/workflows/oci-certify.yml|.github/workflows/oci-live-nightly.yml|.github/workflows/release.yml|.github/workflows/release-worker-image.yml)
+              *.md|docs/*|pyproject.toml|uv.lock|tests/*.py|.github/workflows/codeql.yml|.github/workflows/macos.yml|.github/workflows/commit-policy.yml|.github/workflows/oci-certify.yml|.github/workflows/oci-live-nightly.yml|.github/workflows/release.yml|.github/workflows/release-worker-image.yml)
                 ;;
               *)
                 rust_needed=true
@@ -145,31 +143,9 @@ jobs:
         if: steps.scope.outputs.rust_needed != 'false'
         run: cargo fmt --check
       - name: test
-        # Per-push/PR gate only. profile.default's default-filter
-        # excludes release_binary_canary (see .config/nextest.toml).
-        if: github.event_name != 'schedule' && steps.scope.outputs.rust_needed != 'false'
-        env:
-          # Belt-and-suspenders signal for the five hermes_lifecycle
-          # tests in tests/integration/hermes_lifecycle_test.rs that
-          # self-skip into green on CI. See .config/nextest.toml for
-          # the matching override profile. #205 owns the root-cause
-          # fix; today the env var is declarative and not read.
-          CADUCEUS_SKIP_LIFECYCLE: "1"
-        # hermes_lifecycle tests (ac04/ac06/ac07/ac08) each shell out to
-        # `hermes caduceus setup` which takes 2-3 minutes to compile the
-        # release binary; running four of them in parallel saturates the
-        # 240s per-test timeout. Allow up to 15 minutes for the test step.
+        if: steps.scope.outputs.rust_needed != 'false'
         timeout-minutes: 15
         run: cargo nextest run --locked --all-targets --retries 2
-      - name: test (nightly profile, includes release_binary_canary)
-        # Weekly schedule only: profile.nightly inherits profile.default
-        # and resets default-filter to all(), re-including the release
-        # canary. The five #[ignore]d hermes_lifecycle tests stay
-        # skipped in both profiles. Same job, so the check name
-        # (ci / rust-stable) is unchanged on every trigger.
-        if: github.event_name == 'schedule' && steps.scope.outputs.rust_needed != 'false'
-        timeout-minutes: 20
-        run: cargo nextest run --locked --all-targets --retries 2 --profile nightly
 
   clippy:
     name: clippy
@@ -189,7 +165,7 @@ jobs:
           set -euo pipefail
           # Native git-diff scope detection (no third-party filter
           # action). The Rust jobs are needed unless EVERY changed
-          # file is provably docs / Python / plugin surface. Anything
+          # file is provably docs / Python surface. Anything
           # else — including paths this list does not know about —
           # runs the full suite. When in doubt, run it. Workflow
           # files other than ci.yml itself are provably non-Rust
@@ -203,7 +179,7 @@ jobs:
           rust_needed=false
           while IFS= read -r -d '' file; do
             case "$file" in
-              *.md|docs/*|pyproject.toml|uv.lock|tests/*.py|plugin-assets/worker-bridge.py|plugin.yaml|__init__.py|skills/*|.github/workflows/codeql.yml|.github/workflows/macos.yml|.github/workflows/commit-policy.yml|.github/workflows/oci-certify.yml|.github/workflows/oci-live-nightly.yml|.github/workflows/release.yml|.github/workflows/release-worker-image.yml)
+              *.md|docs/*|pyproject.toml|uv.lock|tests/*.py|.github/workflows/codeql.yml|.github/workflows/macos.yml|.github/workflows/commit-policy.yml|.github/workflows/oci-certify.yml|.github/workflows/oci-live-nightly.yml|.github/workflows/release.yml|.github/workflows/release-worker-image.yml)
                 ;;
               *)
                 rust_needed=true
@@ -673,7 +649,7 @@ jobs:
           if [ -n "$diff_range" ]; then
             while IFS= read -r -d '' file; do
               case "$file" in
-                src/executor/*|src/infra/config/*|src/state/oci_run*|src/daemon/tick/per_claim.rs|plugin-assets/worker-bridge.py|plugin-assets/worker-reference-image/*|tests/executor/*|tests/integration/oci_*_test.rs|docs/certification/*|.github/workflows/oci-certify.yml|.github/workflows/oci-live-nightly.yml|.github/workflows/release.yml)
+                src/executor/*|src/infra/config/*|src/state/oci_run*|src/daemon/tick/per_claim.rs|plugin-assets/worker-reference-image/*|tests/executor/*|tests/integration/oci_*_test.rs|docs/certification/*|.github/workflows/oci-certify.yml|.github/workflows/oci-live-nightly.yml|.github/workflows/release.yml)
                   cert_needed=true
                   ;;
               esac

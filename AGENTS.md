@@ -5,12 +5,10 @@ These requirements apply to human and automated contributors.
 ## Repository Boundaries
 
 - Keep this as one Rust crate producing the `caduceus` binary.
-- Keep Python in `plugin-assets/worker-bridge.py` and `tests/`.
-- Keep the Hermes plugin in `plugin.yaml`, `__init__.py`, and
-  `skills/caduceus/`.
+- Keep Python in `tests/`.
 - Do not add top-level directories outside `.github/`, `docs/`,
-  `plugin-assets/`, `scripts/`, `skills/`, `src/`, and `tests/`
-  without approval.
+  `plugin-assets/`, `scripts/`, `src/`, and `tests/` without
+  approval.
 - Do not commit generated files.
 
 ## Safety
@@ -77,7 +75,7 @@ table cannot say it. Update docs in the change that makes them false.
   no implementation diaries in operator pages, no counts that rot.
 - Length budgets (ceilings): install/recovery ≤150 lines;
   configuration/operations ≤250; CLI ≤350; architecture/testing ≤150;
-  README ≤190 (≤140 after Hermes exit lands).
+  README ≤190.
 - Every default/flag/exit claim must trace to shipped code or `--help`
   at the change head. Never document planned renames before they land.
 - Relative links only. No wiki links. If the target page does not exist

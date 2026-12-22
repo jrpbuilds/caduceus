@@ -17,11 +17,9 @@ something about — is:
   defaults under the `caduceus:` block. `serde` rejects
   unknown fields on purpose: an unknown key is a config
   error, never a silent ignore.
-- **The plugin manifest.** `plugin.yaml` fields the Hermes
-  host loads: commands, skill references, cron contract.
 - **The worker contract.** The `CADUCEUS_*` environment
   variables, the `worker-result.json` schema, and the
-  exit-code semantics. Your `worker-bridge.py` is your own
+  exit-code semantics. Your worker harness is your own
   file; the contract it speaks is versioned.
 - **The state format.** `state.json` / `state_meta.json`
   and the SQLite schema. The daemon validates both at open
@@ -54,8 +52,7 @@ Record all operator-visible changes in
    Conventional Commit rules in `AGENTS.md` /
    `CONTRIBUTING.md`.
 2. **Bump the version.** `Cargo.toml` is the source of
-   truth (`version = "X.Y.Z"`). Bump `plugin.yaml` too if
-   the plugin surface changed. Commit as
+   truth (`version = "X.Y.Z"`). Commit as
    `chore(release): bump to vX.Y.Z`.
 3. **Finalise the changelog.** In `CHANGELOG.md`, rename
    `## [Unreleased]` to `## [X.Y.Z] - <date>`, open a fresh
@@ -71,7 +68,7 @@ Record all operator-visible changes in
    cargo fmt --check
    cargo clippy --locked --all-targets -- -D warnings
    cargo test --locked --all-targets
-   uv run pytest -q tests/plugin/ tests/integration/bridge_test.py
+   uv run pytest -q tests/unit/review_harness_self_test.py
    cargo build --locked --release
    ```
 

@@ -7,14 +7,6 @@
 [profile.default]
 slow-timeout = "120s"
 
-# Weekly profile used by the schedule trigger in ci.yml (issue #205).
-# Profiles inherit from `default` unless `inherits` says otherwise, so
-# this profile keeps the 120s slow-timeout and resets default-filter
-# to all().
-[profile.nightly]
-inherits = "default"
-default-filter = "all()"
-
 # CI profile used by the oci-live-certification job (ci.yml, issue
 # #252). Inherits `default` (120s slow-timeout) and
 # emits a JUnit report so the upload-diagnostics-on-failure artifact
