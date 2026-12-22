@@ -976,6 +976,50 @@ async fn binary_worker_run_bad_head_sha_refused() {
 }
 
 #[tokio::test]
+async fn binary_worker_run_prep_schema_version_mismatch_refused() {
+    // #829 gen-2: a prep bundle stamped with any schema_version
+    // other than PREP_BUNDLE_SCHEMA_VERSION is refused at the
+    // envelope boundary with a clear error; the current version
+    // passes the gate (control leg gets past it and fails or
+    // completes downstream, never mentioning schema_version).
+    let root = tempdir("worker-run-schema-version");
+    let (bare, base, head) = init_v2_remote(&root);
+
+    let mut mismatch = real_envelope(&base, &head);
+    mismatch.prep.schema_version = PREP_BUNDLE_SCHEMA_VERSION + 1;
+    let result_path = root.join("result-mismatch.json");
+    let mut envs = base_env(&root, &bare, &mismatch, &result_path);
+    set_env(&mut envs, ENV_BASE_URL, "http://127.0.0.1:9/v1");
+    let output = spawn_worker_run(envs).await;
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains(&format!(
+            "schema_version {} is not the supported {}",
+            PREP_BUNDLE_SCHEMA_VERSION + 1,
+            PREP_BUNDLE_SCHEMA_VERSION
+        )),
+        "stderr: {stderr}"
+    );
+    assert!(!result_path.exists());
+
+    let accepted = real_envelope(&base, &head);
+    let control_path = root.join("result-control.json");
+    let mut envs = base_env(&root, &bare, &accepted, &control_path);
+    set_env(&mut envs, ENV_BASE_URL, "http://127.0.0.1:9/v1");
+    let output = spawn_worker_run(envs).await;
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !stderr.contains("schema_version"),
+        "current version must pass the gate; stderr: {stderr}"
+    );
+    assert!(
+        !output.status.success() || control_path.exists(),
+        "control leg progressed past the envelope gate"
+    );
+}
+
+#[tokio::test]
 async fn binary_worker_run_stamps_usd_meta_from_wire_posture() {
     // USD parity pin (Marta live finding): a worker-dispatched
     // envelope carrying the host USD posture must produce the

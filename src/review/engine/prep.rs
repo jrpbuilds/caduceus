@@ -9,7 +9,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::static_analysis::is_test_path;
 use crate::infra::error::{CaduceusError, CaduceusResult};
-use crate::repo::mirror::{BareMirror, DiffListingDegradation, MAX_DIFF_NAMES_BYTES};
+use crate::repo::mirror::{BareMirror, DiffListingDegradation, DiffName, MAX_DIFF_NAMES_BYTES};
 use crate::review::{Category, ReviewResultV3, ReviewTarget, Severity};
 use crate::worktree::GitRunner;
 
@@ -412,7 +412,7 @@ pub async fn build_prep_timed(
     target: &ReviewTarget,
     inputs: PrepInputs<'_>,
 ) -> CaduceusResult<(PrepBundle, PrepTimings)> {
-    build_prep_inner(mirror, runner, target, inputs, MAX_DIFF_NAMES_BYTES).await
+    build_prep_inner(mirror, runner, target, inputs, MAX_DIFF_NAMES_BYTES, None).await
 }
 
 /// [`build_prep`] against an explicit diff-names byte cap:
@@ -427,7 +427,31 @@ pub async fn build_prep_with_diff_names_cap(
     diff_names_cap_bytes: usize,
 ) -> CaduceusResult<PrepBundle> {
     let (bundle, _timings) =
-        build_prep_inner(mirror, runner, target, inputs, diff_names_cap_bytes).await?;
+        build_prep_inner(mirror, runner, target, inputs, diff_names_cap_bytes, None).await?;
+    Ok(bundle)
+}
+
+/// [`build_prep`] from a pre-parsed diff-names listing: the seam
+/// that lets tests drive degradation causes real git cannot emit
+/// (unknown status letter, #829 gen-2) at the manifest level.
+/// Production callers use [`build_prep`].
+pub async fn build_prep_with_diff_names(
+    mirror: &BareMirror,
+    runner: &GitRunner,
+    target: &ReviewTarget,
+    inputs: PrepInputs<'_>,
+    names: Vec<DiffName>,
+    degradation: DiffListingDegradation,
+) -> CaduceusResult<PrepBundle> {
+    let (bundle, _timings) = build_prep_inner(
+        mirror,
+        runner,
+        target,
+        inputs,
+        MAX_DIFF_NAMES_BYTES,
+        Some((names, degradation)),
+    )
+    .await?;
     Ok(bundle)
 }
 
@@ -437,6 +461,7 @@ async fn build_prep_inner(
     target: &ReviewTarget,
     inputs: PrepInputs<'_>,
     diff_names_cap_bytes: usize,
+    names_override: Option<(Vec<DiffName>, DiffListingDegradation)>,
 ) -> CaduceusResult<(PrepBundle, PrepTimings)> {
     let prep_start = std::time::Instant::now();
     let PrepInputs {
@@ -447,14 +472,19 @@ async fn build_prep_inner(
         cancel,
     } = inputs;
     let listing_start = std::time::Instant::now();
-    let (names, degradation) = mirror
-        .diff_names_with_truncation_capped(
-            runner,
-            &target.merge_base,
-            &target.head_sha,
-            diff_names_cap_bytes,
-        )
-        .await?;
+    let (names, degradation) = match names_override {
+        Some(pair) => pair,
+        None => {
+            mirror
+                .diff_names_with_truncation_capped(
+                    runner,
+                    &target.merge_base,
+                    &target.head_sha,
+                    diff_names_cap_bytes,
+                )
+                .await?
+        }
+    };
     let prep_listing_ms = elapsed_ms(listing_start);
     let fetch_start = std::time::Instant::now();
     let mut changed_files: Vec<ChangedFile> = Vec::new();

@@ -1723,6 +1723,114 @@ async fn truncated_diff_names_listing_records_degraded_placeholder() {
     );
 }
 
+#[tokio::test]
+async fn unknown_status_listing_records_unknown_status_placeholder() {
+    use caduceus::config::Config;
+    use caduceus::repo::mirror::{parse_diff_names_output, BareMirror, DiffListingDegradation};
+    use caduceus::review::engine::prep::build_prep_with_diff_names;
+    use caduceus::worktree::GitRunner;
+
+    // #829 gen-2: an unknown name-status letter degrades the
+    // listing as UnknownStatus (parser pin in mirror_test); prep
+    // records its own placeholder/reason for that cause instead
+    // of the byte-cap truncation one, and the parsed prefix file
+    // still lands. Real git never emits an unknown letter, so
+    // the listing is driven through the pre-parsed seam.
+    let root = tempdir("prep-unknown-status-listing");
+    let work = root.join("work");
+    std::fs::create_dir_all(work.join("src")).expect("mkdir src");
+    run_command(
+        std::process::Command::new("git")
+            .current_dir(&work)
+            .args(["init", "-q", "-b", "main"]),
+    );
+    std::fs::write(work.join("src/a.rs"), "fn a() {}\n").expect("write base file");
+    let base = commit_all(&work, "base");
+    std::fs::write(work.join("src/a.rs"), "fn a() { println!(\"x\"); }\n")
+        .expect("write head file");
+    let head = commit_all(&work, "head");
+
+    let remote = root.join("remote.git");
+    run_command(std::process::Command::new("git").args([
+        "clone",
+        "--bare",
+        "-q",
+        &work.to_string_lossy(),
+        &remote.to_string_lossy(),
+    ]));
+    let mut cfg = Config::test_defaults(&root);
+    cfg.repo_storage_root = root.join("repos");
+    cfg.git_timeout_seconds = 30;
+    let runner = GitRunner::new(&cfg);
+    let remote_url = format!("file://{}", remote.display());
+    let mirror = BareMirror::ensure(
+        &runner,
+        &cfg,
+        "test-owner",
+        "test-repo",
+        &remote_url,
+        "main",
+    )
+    .await
+    .expect("ensure mirror");
+    mirror.fetch_sha(&runner, &head).await.expect("fetch head");
+    let review_target = ReviewTarget {
+        repository: RepositoryId {
+            owner: "test-owner".to_string(),
+            repo: "test-repo".to_string(),
+        },
+        pull_request: 7,
+        head_sha: head.clone(),
+        base_sha: base.clone(),
+        base_ref: "main".to_string(),
+        merge_base: base.clone(),
+    };
+    let inputs = || caduceus::review::engine::prep::PrepInputs {
+        pr_title: "Title",
+        pr_body: "",
+        discussion: "",
+        prior_findings: vec![],
+        cancel: None,
+    };
+
+    let (names, degradation) =
+        parse_diff_names_output(b"M\0src/a.rs\0X\0src/x.rs\0A\0src/b.rs\0", false);
+    assert_eq!(degradation, DiffListingDegradation::UnknownStatus);
+
+    let bundle = build_prep_with_diff_names(
+        &mirror,
+        &runner,
+        &review_target,
+        inputs(),
+        names,
+        degradation,
+    )
+    .await
+    .expect("prep continues degraded");
+    assert!(
+        bundle.skipped_files.iter().any(|s| {
+            s.path == "(changed-file listing stopped at unknown status)"
+                && s.reason == SkipReason::UnknownStatus
+                && s.bytes.is_none()
+        }),
+        "unknown-status placeholder recorded: {:?}",
+        bundle.skipped_files
+    );
+    assert!(
+        !bundle
+            .skipped_files
+            .iter()
+            .any(|s| s.path.contains("truncated")),
+        "cause not misstated as truncation: {:?}",
+        bundle.skipped_files
+    );
+    assert!(
+        bundle.changed_files.iter().any(|f| f.path == "src/a.rs"),
+        "parsed prefix lands: {:?}",
+        bundle.changed_files
+    );
+}
+
 #[test]
 fn skip_bytes_unknown_marker_wire_shape() {
     // C10: path-only skips carry explicit unknown (null);
