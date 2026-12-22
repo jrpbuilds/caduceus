@@ -8,31 +8,28 @@
   <a href="https://github.com/jrpbuilds/caduceus/releases/latest"><img alt="Latest release" src="https://img.shields.io/github/v/release/jrpbuilds/caduceus?color=7C3AED&label=version"></a>
   <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-blue"></a>
   <a href="https://github.com/jrpbuilds/caduceus/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/jrpbuilds/caduceus/actions/workflows/ci.yml/badge.svg"></a>
-  <a href="https://github.com/jrpbuilds/caduceus/wiki"><img alt="Docs" src="https://img.shields.io/badge/docs-wiki-2ea44f"></a>
+  <a href="https://github.com/jrpbuilds/caduceus/tree/main/docs"><img alt="Docs" src="https://img.shields.io/badge/docs-docs-2ea44f"></a>
 </p>
 
 > A Hermes plugin that auto-reviews pull requests in an OCI sandbox and
 > implements handoff tickets — without making you babysit either.
 
-Caduceus is a Unix one-shot tick daemon (Rust binary + Hermes plugin +
-operator-owned Python bridge). Cron invokes `caduceus run` about every two
-minutes. Linux is tier-1; macOS is tier-2 and CI-enforced. Windows is not a
-target.
+Caduceus is a Unix one-shot tick daemon (Rust binary + Hermes plugin + operator-owned
+Python bridge). Cron invokes `caduceus run` about every two minutes. Linux is tier-1;
+macOS is tier-2 and CI-enforced. Windows is not a target.
 
 **Two jobs, one binary:**
 
-1. **Auto-review PRs** (opt-in). With `auto_review.enabled` and
-   `executor_mode: oci`, each new PR head runs in an isolated sandbox.
-   Result: sticky PASS/FAIL with findings. Trusted authors can comment
-   `/caduceus review` to re-run the current head.
-2. **Implement handoff tickets.** Label an issue `autofix`; Caduceus claims it,
-   provisions a worktree, runs your harness under timeout, then commits, pushes,
-   opens a PR, comments, and closes — checkpointed before each side effect.
+1. **Auto-review PRs** (opt-in). With `auto_review.enabled` and `executor_mode: oci`, each
+   new PR head runs in an isolated sandbox. Result: sticky PASS/FAIL with findings. Trusted
+   authors can comment `/caduceus review` to re-run the current head.
+2. **Implement handoff tickets.** Label an issue `autofix`; Caduceus claims it, provisions a
+   worktree, runs your harness under timeout, then commits, pushes, opens a PR, comments,
+   and closes — checkpointed before each side effect.
 
-The daemon owns polling, claims, worktrees, timeouts, Git/GitHub, and the
-public-voice filter. Your worker owns “what should the code say?” They meet at
-env vars and `worker-result.json`. Pull-only (no inbound HTTP). No auto-merge.
-Reviews and PRs are for a human to act on.
+The daemon owns polling, claims, worktrees, timeouts, Git/GitHub, and the public-voice filter.
+Your worker owns “what should the code say?” They meet at env vars and `worker-result.json`.
+Pull-only (no inbound HTTP). No auto-merge. Reviews and PRs are for a human to act on.
 
 ## Install (Hermes)
 
@@ -46,9 +43,8 @@ hermes caduceus status                # verify
 ```
 
 Setup builds the Rust binary into `<plugin>/bin/caduceus` and seeds
-`~/.hermes/caduceus/worker-bridge.py` only if absent (template:
-`plugin-assets/worker-bridge.py`). Plugin source updates do not overwrite your
-bridge; setup may write a sibling `.new` candidate.
+`~/.hermes/caduceus/worker-bridge.py` only if absent (template: `plugin-assets/worker-bridge.py`).
+Plugin source updates do not overwrite your bridge; setup may write a sibling `.new` candidate.
 
 ```bash
 hermes plugins update caduceus        # refresh source
@@ -67,14 +63,15 @@ cd caduceus
 cargo build --release --locked
 install -m 0755 target/release/caduceus ~/.local/bin/caduceus
 # config: ~/.config/caduceus/config.yaml under `caduceus:`
-# schema: https://github.com/jrpbuilds/caduceus/wiki/Configuration
 ```
 
-Standalone installs **must** set `worker_command` explicitly. The Hermes plugin
-has a default bridge path; you do not.
+Standalone installs **must** set `worker_command` explicitly. The Hermes plugin has a default bridge path; you do not.
 
-`caduceus setup` only writes a minimal non-secret config file. Build and bridge
-seed are `hermes caduceus setup` (plugin path).
+`caduceus setup` only writes a minimal non-secret config file. Build and bridge seed are `hermes caduceus setup` (plugin path).
+
+> **Recommended: run workers sandboxed (OCI).** Auto Review requires OCI.
+> Ticket workers default to TrustedHost for now. Enable the sandbox block
+> below, then run `caduceus doctor` and confirm it reports READY.
 
 ### Workers run sandboxed (OCI)
 
@@ -92,63 +89,52 @@ sandbox:
   pass_env: []              # exact names only; credential names refused at load (dedicated worker key excepted)
 ```
 
-Baseline (not negotiable): read-only rootfs, `--cap-drop ALL`,
-`no-new-privileges`, bounded resources, no host namespaces, daemon-owned
-read-only `.git` shadow. `network: none` is loopback only; `unrestricted` is the
-engine bridge — host networking is unrepresentable.
+Baseline (not negotiable): read-only rootfs, `--cap-drop ALL`, `no-new-privileges`, bounded
+resources, no host namespaces, daemon-owned read-only `.git` shadow. `network: none` is loopback
+only; `unrestricted` is the engine bridge — host networking is unrepresentable.
 
 TrustedHost may omit `sandbox:` but needs
 `reduced_containment_acknowledged: true`. `executor_mode: oci` fails load
 without a digest-pinned `sandbox.image`. Check with `caduceus doctor`.
 
-Details:
-[docs/certification/oci-certification.md](docs/certification/oci-certification.md),
-[wiki Configuration](https://github.com/jrpbuilds/caduceus/wiki/Configuration).
+Details: [OCI certification](docs/certification/oci-certification.md).
 
 ## 60-second orientation
 
 1. Install (Hermes or standalone above).
-2. Put watched repos at `<workdir_base>/<owner>/<repo>` (default
-   `~/projects/<owner>/<repo>`) with a working `origin` and non-interactive git
-   credentials (SSH key or credential helper). Missing clones are refused, not
-   retried forever.
+2. Put watched repos at `<workdir_base>/<owner>/<repo>` (default `~/projects/<owner>/<repo>`) with a
+   working `origin` and non-interactive git credentials (SSH key or credential helper). Missing
+   clones are refused, not retried forever.
 3. Create the ticket label (optional if you only enable auto-review):
 
    ```bash
-   gh label create "autofix" --repo OWNER/REPO --color 7C3AED \
-     --description "Triggers Caduceus code automation"
+   gh label create "autofix" --repo OWNER/REPO --color 7C3AED --description "Triggers Caduceus code automation"
    ```
 
-4. For PR review, set `executor_mode: oci`, a valid `sandbox:`, and
-   `auto_review.enabled: true`. By default Caduceus holds back only
-   heads whose CI is already known-red; pending or absent CI is
-   reviewed right away (set `require_ci_pass: false` to also review
-   known-red heads). See [docs/auto-review.md](docs/auto-review.md).
-5. First real traffic: `CADUCEUS_DRY_RUN=1`. Dry-run does everything except
-   commit / push / comment / label / PR / close, and writes
-   `<state_dir>/runs/<run_id>.dry-run.md`.
+4. For PR review, set `executor_mode: oci`, a valid `sandbox:`, and `auto_review.enabled: true`. By
+   default Caduceus holds back only heads whose CI is already known-red; pending or absent CI is
+   reviewed right away (set `require_ci_pass: false` to also review known-red heads). See
+   [docs/auto-review.md](docs/auto-review.md).
+5. First real traffic: `CADUCEUS_DRY_RUN=1`. Dry-run does everything except commit / push / comment /
+   label / PR / close, and writes `<state_dir>/runs/<run_id>.dry-run.md`.
 
 ## Keys you need
 
-Full schema:
-[wiki Configuration](https://github.com/jrpbuilds/caduceus/wiki/Configuration).
-Unknown keys fail config load (`deny_unknown_fields`).
+Unknown keys fail config load (`deny_unknown_fields`). See the config reference in
+[docs/auto-review.md](docs/auto-review.md) and [docs/cli.md](docs/cli.md).
 
-- `watched_repos` — `owner/repo` list. Each needs a local clone under
-  `workdir_base/<owner>/<repo>` with a working `origin`.
+- `watched_repos` — `owner/repo` list. Each needs a local clone under `workdir_base/<owner>/<repo>` with a working `origin`.
 - `worker_command` — argv for the worker. Hermes seeds
   `~/.hermes/caduceus/worker-bridge.py`; standalone must set this.
 - `poll_interval_seconds` — minimum tick cadence (default `120`).
-- `ticket_label_code` — issue label for ticket runs (default `autofix`). Legacy
-  `🤖 auto-fix` translates at read time. `auto_review.enabled` turns on PR review
-  (requires OCI).
+- `ticket_label_code` — issue label for ticket runs (default `autofix`). Legacy `🤖 auto-fix` translates
+  at read time. `auto_review.enabled` turns on PR review (requires OCI).
 
 ## Auth: two credentials
 
-The **GitHub API token (PAT)** is for polling, labels, comments, and PRs
-(`CADUCEUS_GITHUB_TOKEN` → `GITHUB_TOKEN` → `gh auth token`).
-**Git push** uses your SSH agent or credential helper. Configure both; do not
-reuse one for the other.
+The **GitHub API token (PAT)** is for polling, labels, comments, and PRs (`CADUCEUS_GITHUB_TOKEN` →
+`GITHUB_TOKEN` → `gh auth token`). **Git push** uses your SSH agent or credential helper. Configure
+both; do not reuse one for the other.
 
 ## CLI
 
@@ -167,23 +153,13 @@ caduceus setup [--dry-run]            # minimal non-secret config
 
 Flags, exits, and `hermes caduceus` wrappers: [docs/cli.md](docs/cli.md).
 
-## Operator manual (wiki)
+## Operator docs
 
-- [Home](https://github.com/jrpbuilds/caduceus/wiki/Home)
-- [Installation](https://github.com/jrpbuilds/caduceus/wiki/Installation)
-- [Configuration](https://github.com/jrpbuilds/caduceus/wiki/Configuration)
-- [Auto Review](https://github.com/jrpbuilds/caduceus/wiki/Auto-Review)
-  — also [docs/auto-review.md](docs/auto-review.md)
-- [The Bridge](https://github.com/jrpbuilds/caduceus/wiki/The-Bridge)
-- [State Recovery](https://github.com/jrpbuilds/caduceus/wiki/State-Recovery)
-- [Troubleshooting](https://github.com/jrpbuilds/caduceus/wiki/Troubleshooting)
-- [FAQ](https://github.com/jrpbuilds/caduceus/wiki/FAQ)
-- [Migration](https://github.com/jrpbuilds/caduceus/wiki/Migration) —
-  also [docs/migration.md](docs/migration.md)
-- [CLI reference](docs/cli.md) (in-repo)
+- [CLI reference](docs/cli.md)
+- [Auto Review](docs/auto-review.md)
+- [Migration](docs/migration.md)
 
-Worker transcripts: `<state_dir>/runs/<run_id>.log` (stdout+stderr, capped by
-`transcript_max_bytes`).
+Worker transcripts: `<state_dir>/runs/<run_id>.log` (stdout+stderr, capped by `transcript_max_bytes`).
 
 ## State and recovery
 
@@ -193,9 +169,6 @@ Worker transcripts: `<state_dir>/runs/<run_id>.log` (stdout+stderr, capped by
 - Tickets: `queue` / `queue show|reset|reprocess|remove`.
 - Reviews: `review` / `review list|show|reset|reprocess|remove`.
 - Worktrees: `worktree-gc`.
-
-Playbook:
-[State Recovery](https://github.com/jrpbuilds/caduceus/wiki/State-Recovery).
 
 ## What it is not
 
@@ -207,12 +180,10 @@ Playbook:
 
 ## Contributing
 
-[SemVer 2.0.0](https://semver.org/). Versioned surface: CLI, Config YAML, plugin
-manifest, worker env/`worker-result.json`, state format, default
-`comment_forbidden_strings`.
+[SemVer 2.0.0](https://semver.org/). Versioned surface: CLI, Config YAML, plugin manifest, worker
+env/`worker-result.json`, state format, default `comment_forbidden_strings`.
 
-- [CONTRIBUTING.md](CONTRIBUTING.md) · [RELEASING.md](RELEASING.md) ·
-  [CHANGELOG.md](CHANGELOG.md) · [AGENTS.md](AGENTS.md)
+- [CONTRIBUTING.md](CONTRIBUTING.md) · [RELEASING.md](RELEASING.md) · [CHANGELOG.md](CHANGELOG.md) · [AGENTS.md](AGENTS.md)
 
 ## License
 
