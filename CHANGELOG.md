@@ -17,7 +17,17 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/).
   `cred_tmp_reaped` log event fires when anything is reaped,
   and foreign entries (non-ULID names, files, symlinks) are
   never touched.
-
+- **Status control-character neutralization (#884).** Both
+  human `caduceus status` renderers now replace C0/C1 control
+  characters (including ANSI/OSC escape sequences), Unicode
+  line/paragraph separators, and bidi/format controls in
+  state-derived text — last errors, diagnostics, blocked and
+  worker fields, corrupt-state messages — with `?` before
+  formatting, so queue/worker-controlled strings cannot inject
+  terminal sequences, spoof lines, or reorder visible rows. JSON output keeps raw
+  values (JSON escaping renders them inert). The interactive
+  renderer's disk-classes label now matches the plain
+  renderer's `disk classes (bytes):`.
 - **Engine default flipped to `in_process` (§2.5 cutover).**
   Absent `auto_review.engine` now resolves to the in-process
   engine (was `oci`); explicit `engine: oci` remains

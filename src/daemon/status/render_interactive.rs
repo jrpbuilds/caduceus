@@ -187,7 +187,7 @@ pub(super) fn render_human_interactive(
                 style,
                 width,
                 2,
-                "disk classes",
+                "disk classes (bytes)",
                 &parts.join(", "),
                 None,
             );
