@@ -244,7 +244,7 @@ env -u GIT_CONFIG_GLOBAL cargo nextest run --locked --all-targets \
   --target-dir <target-dir> -j 6 --no-fail-fast
 
 # Python gate
-uv run pytest -q tests/plugin/ tests/integration/bridge_test.py
+uv run pytest -q tests/unit/review_harness_self_test.py
 ```
 
 Run focused binaries before the full suite: a filterset that matches

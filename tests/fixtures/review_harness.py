@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Deterministic review worker harness (caduceus #327, DAR §6.2, §7).
 
-The review counterpart of ``bridge_harness.py``: the seam a PR-review
-worker occupies when the daemon spawns it (TrustedHost exec or OCI).
+The seam a PR-review worker occupies when the daemon spawns it
+(TrustedHost exec or OCI).
 
 Responsibilities (plan D4):
 

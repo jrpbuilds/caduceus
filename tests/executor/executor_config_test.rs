@@ -6,14 +6,11 @@
 //! runtime rejection test (SCN-03.3 setup) asserts that `executor_mode:
 //! oci` parses in config but is rejected at `OciExecutor::run`.
 
-use std::path::Path;
-
 use caduceus::executor::ExecutorKind;
 use caduceus::infra::config::{Config, LoadContext, RawConfig, RawEnv};
 
-fn ctx(root: &Path) -> LoadContext {
+fn ctx() -> LoadContext {
     LoadContext {
-        plugin_root: Some(root.to_path_buf()),
         ..Default::default()
     }
 }
@@ -33,7 +30,7 @@ fn trusted_host_requires_opt_in() {
         // reduced_containment_acknowledged: defaults to None → false
         ..Default::default()
     };
-    let err = Config::from_raw(raw, &ctx(tmp.path())).expect_err("must reject");
+    let err = Config::from_raw(raw, &ctx()).expect_err("must reject");
     let msg = format!("{err:?}");
     assert!(
         msg.contains("reduced_containment_acknowledged"),
@@ -54,7 +51,7 @@ fn trusted_host_with_opt_in_loads() {
         reduced_containment_acknowledged: Some(true),
         ..Default::default()
     };
-    let cfg = Config::from_raw(raw, &ctx(tmp.path())).expect("must load");
+    let cfg = Config::from_raw(raw, &ctx()).expect("must load");
     assert_eq!(cfg.executor_mode, ExecutorKind::TrustedHost);
     assert!(cfg.reduced_containment_acknowledged);
 }
@@ -81,7 +78,7 @@ fn oci_loads_cleanly() {
         }),
         ..Default::default()
     };
-    let cfg = Config::from_raw(raw, &ctx(tmp.path())).expect("Oci must load");
+    let cfg = Config::from_raw(raw, &ctx()).expect("Oci must load");
     assert_eq!(cfg.executor_mode, ExecutorKind::Oci);
     assert!(cfg.sandbox.is_some());
 }
@@ -100,7 +97,7 @@ fn reduced_containment_ack_default_false() {
         // No executor_mode and no reduced_containment_acknowledged
         ..Default::default()
     };
-    let err = Config::from_raw(raw, &ctx(tmp.path())).expect_err("must reject");
+    let err = Config::from_raw(raw, &ctx()).expect_err("must reject");
     let msg = format!("{err:?}");
     assert!(
         msg.contains("reduced_containment_acknowledged"),
@@ -121,7 +118,7 @@ fn config_default_is_trusted_host() {
         reduced_containment_acknowledged: Some(true),
         ..Default::default()
     };
-    let cfg = Config::from_raw(raw, &ctx(tmp.path())).expect("must load");
+    let cfg = Config::from_raw(raw, &ctx()).expect("must load");
     assert_eq!(cfg.executor_mode, ExecutorKind::TrustedHost);
 }
 
@@ -145,7 +142,7 @@ fn test_defaults_loads_with_opt_in() {
         executor_mode: Some(cfg.executor_mode),
         ..Default::default()
     };
-    Config::from_raw(raw, &ctx(tmp.path())).expect("test_defaults must round-trip");
+    Config::from_raw(raw, &ctx()).expect("test_defaults must round-trip");
 }
 
 // SCN-02.4: executor_kind_yaml_round_trip
@@ -191,7 +188,6 @@ worker_command: ["python3", "bridge.py"]
     .expect("write yaml");
     let env = RawEnv {
         caduceus_config: Some(config_path.to_string_lossy().to_string()),
-        hermes_home: None,
         caduceus_dry_run: None,
         ..RawEnv::default()
     };

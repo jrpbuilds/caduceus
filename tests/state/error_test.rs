@@ -424,14 +424,14 @@ fn mode_not_preserved_exit_code_is_one() {
 #[test]
 fn config_missing_section_display_keeps_prefix_and_wording() {
     let err = CaduceusError::ConfigMissingSection {
-        path: "/home/test/.hermes/config.yaml".to_string(),
+        path: "/home/test/.config/caduceus/config.yaml".to_string(),
     };
     // Byte-identical to the pre-typed `Config` rendering,
     // `caduceus configuration error: ` prefix included (CAD-57 S3).
     assert_eq!(
         err.to_string(),
-        "caduceus configuration error: Hermes config at \
-         /home/test/.hermes/config.yaml has no 'caduceus:' section"
+        "caduceus configuration error: config at \
+         /home/test/.config/caduceus/config.yaml has no 'caduceus:' section"
     );
 }
 

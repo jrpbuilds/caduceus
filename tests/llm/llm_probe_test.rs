@@ -1173,7 +1173,6 @@ fn binary_probe_without_in_process_engine_is_exit2() {
         .env("CADUCEUS_LLM_MODEL", "test-model")
         .env("CADUCEUS_LLM_BASE_URL", "http://127.0.0.1:9/v1")
         .env_remove("CADUCEUS_LLM_API_KEY")
-        .env_remove("HERMES_HOME")
         .output()
         .expect("doctor spawns");
     assert_eq!(out.status.code(), Some(2), "probe config fault exits 2");
@@ -2365,8 +2364,7 @@ fn run_config_check(
     cmd.args(["doctor", "--config-check", "--config"])
         .arg(&config_path)
         .env("CADUCEUS_LLM_MODEL", "test-model")
-        .env_remove("CADUCEUS_CONFIG")
-        .env_remove("HERMES_HOME");
+        .env_remove("CADUCEUS_CONFIG");
     if json {
         cmd.arg("--json");
     }

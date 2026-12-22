@@ -1,10 +1,9 @@
 //! These tests use the public `Config::load_with_paths` entry point
-//! (env, hermes, standalone) so they can pin every precedence case
+//! (env, standalone) so they can pin every precedence case
 //! without mutating the host process environment beyond the
 //! ``CADUCEUS_DRY_RUN`` variable (serialised under ``ENV_LOCK``).
 
 use caduceus::config::Config;
-use caduceus::error::CaduceusError;
 #[path = "../fixtures/mod.rs"]
 mod fixtures;
 
@@ -55,7 +54,7 @@ fn assert_invalid_dry_run(value: &str) {
 
 #[test]
 #[serial_test::serial]
-fn explicit_env_file_wins_over_hermes_and_standalone() {
+fn explicit_env_file_wins_over_standalone() {
     let root = tempdir("explicit-wins");
     let explicit = root.join("explicit.yaml");
     write(
@@ -66,17 +65,6 @@ fn explicit_env_file_wins_over_hermes_and_standalone() {
         dry_run: false
         "#,
     );
-    let hermes_dir = root.join("home");
-    write(
-        &hermes_dir.join("config.yaml"),
-        r#"
-        model:
-          default: hermes-only
-        caduceus:
-          worker_command: ["python3", "/from/hermes.py"]
-          reduced_containment_acknowledged: true
-        "#,
-    );
     let standalone = root.join("standalone.yaml");
     write(
         &standalone,
@@ -86,8 +74,7 @@ fn explicit_env_file_wins_over_hermes_and_standalone() {
         "#,
     );
     let cfg = with_dry_run(None, || {
-        Config::load_with_paths(Some(&explicit), Some(&hermes_dir), Some(&standalone))
-            .expect("explicit file wins")
+        Config::load_with_paths(Some(&explicit), Some(&standalone)).expect("explicit file wins")
     });
     assert_eq!(
         cfg.worker_command.get(1).map(String::as_str),
@@ -97,40 +84,8 @@ fn explicit_env_file_wins_over_hermes_and_standalone() {
 
 #[test]
 #[serial_test::serial]
-fn hermes_file_wins_when_explicit_env_not_set() {
-    let root = tempdir("hermes-wins");
-    let hermes_dir = root.join("home");
-    write(
-        &hermes_dir.join("config.yaml"),
-        r#"
-        caduceus:
-          worker_command: ["python3", "/from/hermes.py"]
-          reduced_containment_acknowledged: true
-        "#,
-    );
-    let standalone = root.join("standalone.yaml");
-    write(
-        &standalone,
-        r#"
-        worker_command: ["python3", "/from/standalone.py"]
-        reduced_containment_acknowledged: true
-        "#,
-    );
-    let cfg = with_dry_run(None, || {
-        Config::load_with_paths(None, Some(&hermes_dir), Some(&standalone))
-            .expect("hermes wins over standalone")
-    });
-    assert_eq!(
-        cfg.worker_command.get(1).map(String::as_str),
-        Some("/from/hermes.py")
-    );
-}
-
-#[test]
-#[serial_test::serial]
-fn standalone_used_when_hermes_missing() {
+fn standalone_used_when_explicit_unset() {
     let root = tempdir("standalone-only");
-    let hermes_dir = root.join("home"); // config.yaml never created
     let standalone = root.join("standalone.yaml");
     write(
         &standalone,
@@ -140,8 +95,8 @@ fn standalone_used_when_hermes_missing() {
         "#,
     );
     let cfg = with_dry_run(None, || {
-        Config::load_with_paths(None, Some(&hermes_dir), Some(&standalone))
-            .expect("standalone used when hermes is missing")
+        Config::load_with_paths(None, Some(&standalone))
+            .expect("standalone used when explicit env is unset")
     });
     assert_eq!(
         cfg.worker_command.get(1).map(String::as_str),
@@ -157,7 +112,7 @@ fn explicit_missing_env_path_is_a_hard_error() {
     let root = tempdir("explicit-missing");
     let missing = root.join("does-not-exist.yaml");
     let err = with_dry_run(None, || {
-        Config::load_with_paths(Some(&missing), None, None)
+        Config::load_with_paths(Some(&missing), None)
             .expect_err("missing $CADUCEUS_CONFIG must fail")
     });
     let msg = format!("{err:?}");
@@ -181,7 +136,7 @@ fn explicit_env_malformed_yaml_is_a_hard_error() {
         "#,
     );
     let err = with_dry_run(None, || {
-        Config::load_with_paths(Some(&explicit), None, None)
+        Config::load_with_paths(Some(&explicit), None)
             .expect_err("malformed explicit YAML must fail")
     });
     let msg = format!("{err:?}");
@@ -191,95 +146,28 @@ fn explicit_env_malformed_yaml_is_a_hard_error() {
     );
 }
 
-// Hermes file edge cases
+// Wrapped-file section reads
 
 #[test]
-#[serial_test::serial]
-fn hermes_file_without_caduceus_section_falls_through_to_standalone() {
-    let root = tempdir("hermes-no-section");
-    let hermes_dir = root.join("home");
-    write(
-        &hermes_dir.join("config.yaml"),
-        r#"
-        model:
-          default: hermes-only
-        "#,
-    );
-    let standalone = root.join("standalone.yaml");
-    write(
-        &standalone,
-        r#"
-        worker_command: ["python3", "/from/standalone.py"]
-        reduced_containment_acknowledged: true
-        "#,
-    );
-    let cfg = with_dry_run(None, || {
-        Config::load_with_paths(None, Some(&hermes_dir), Some(&standalone))
-            .expect("hermes without section falls through to standalone")
-    });
-    assert_eq!(
-        cfg.worker_command.get(1).map(String::as_str),
-        Some("/from/standalone.py")
-    );
+fn read_config_section_unwrapped_file_returns_whole_document() {
+    let root = tempdir("read-config-section-unwrapped");
+    let path = root.join("config.yaml");
+    write(&path, "worker_command: [\"python3\", \"/x.py\"]\n");
+    let section = caduceus::config::load::read_config_section(&path)
+        .expect("unwrapped file yields the whole document");
+    assert_eq!(section["worker_command"][1], "/x.py");
 }
 
 #[test]
-#[serial_test::serial]
-fn hermes_without_caduceus_section_and_no_standalone_reports_missing_section() {
-    let root = tempdir("hermes-no-section-no-standalone");
-    let hermes_dir = root.join("home");
-    write(
-        &hermes_dir.join("config.yaml"),
-        r#"
-        model:
-          default: hermes-only
-        "#,
-    );
-    let err = with_dry_run(None, || {
-        Config::load_with_paths(None, Some(&hermes_dir), None)
-            .expect_err("missing caduceus section must surface")
-    });
-    let msg = format!("{err:?}");
-    assert!(
-        msg.contains("missing 'caduceus:' section") || msg.contains("has no 'caduceus:' section"),
-        "got: {msg}"
-    );
-}
-
-#[test]
-fn read_config_section_missing_section_is_typed_signal() {
-    let root = tempdir("read-config-section-missing");
-    let path = root.join("home").join("config.yaml");
-    write(&path, "model:\n  default: hermes-only\n");
-    let err = caduceus::config::load::read_config_section(&path)
-        .expect_err("hermes-style root without caduceus section must error");
-    // Typed signal (CAD-57 S3), not the stringly Config arm the
-    // walks used to substring-match.
-    assert!(
-        matches!(err, CaduceusError::ConfigMissingSection { .. }),
-        "missing-section must be the typed variant: {err:?}"
-    );
-    // Rendered byte-identically to the pre-typed Config string,
-    // prefix included.
-    assert_eq!(
-        err.to_string(),
-        format!(
-            "caduceus configuration error: Hermes config at {} has no 'caduceus:' section",
-            path.display()
-        )
-    );
-}
-
-#[test]
-fn read_config_section_hermes_shaped_extracts_section() {
-    let root = tempdir("read-config-section-hermes");
+fn read_config_section_wrapped_extracts_section() {
+    let root = tempdir("read-config-section-wrapped");
     let path = root.join("config.yaml");
     write(
         &path,
         "caduceus:\n  worker_command: [\"python3\", \"/x.py\"]\n",
     );
     let section = caduceus::config::load::read_config_section(&path)
-        .expect("hermes-shaped file yields its caduceus section");
+        .expect("wrapped file yields its caduceus section");
     assert_eq!(section["worker_command"][1], "/x.py");
 }
 
@@ -289,14 +177,13 @@ fn read_config_section_hermes_shaped_extracts_section() {
 #[serial_test::serial]
 fn dry_run_truth_table() {
     let root = tempdir("dry-run-table");
-    let hermes_dir = root.join("home");
+    let standalone = root.join("standalone.yaml");
     write(
-        &hermes_dir.join("config.yaml"),
+        &standalone,
         r#"
-        caduceus:
-          worker_command: ["python3", "/from/hermes.py"]
-          reduced_containment_acknowledged: true
-          dry_run: false
+        worker_command: ["python3", "/from/standalone.py"]
+        reduced_containment_acknowledged: true
+        dry_run: false
         "#,
     );
 
@@ -315,8 +202,7 @@ fn dry_run_truth_table() {
 
     for (raw, expected) in cases {
         let cfg = with_dry_run(Some(raw), || {
-            Config::load_with_paths(None, Some(&hermes_dir), None)
-                .expect("dry-run truth table parses")
+            Config::load_with_paths(None, Some(&standalone)).expect("dry-run truth table parses")
         });
         assert_eq!(
             cfg.dry_run, *expected,
@@ -329,18 +215,17 @@ fn dry_run_truth_table() {
 #[serial_test::serial]
 fn dry_run_yaml_value_overridden_by_env_when_truthy() {
     let root = tempdir("dry-run-override-truthy");
-    let hermes_dir = root.join("home");
+    let standalone = root.join("standalone.yaml");
     write(
-        &hermes_dir.join("config.yaml"),
+        &standalone,
         r#"
-        caduceus:
-          dry_run: false
-          worker_command: ["python3", "/from/hermes.py"]
-          reduced_containment_acknowledged: true
+        dry_run: false
+        worker_command: ["python3", "/from/standalone.py"]
+        reduced_containment_acknowledged: true
         "#,
     );
     let cfg = with_dry_run(Some("yes"), || {
-        Config::load_with_paths(None, Some(&hermes_dir), None).expect("dry-run env override parses")
+        Config::load_with_paths(None, Some(&standalone)).expect("dry-run env override parses")
     });
     assert!(cfg.dry_run);
 }
@@ -349,18 +234,17 @@ fn dry_run_yaml_value_overridden_by_env_when_truthy() {
 #[serial_test::serial]
 fn dry_run_yaml_truthy_overridden_by_env_when_falsy() {
     let root = tempdir("dry-run-override-falsy");
-    let hermes_dir = root.join("home");
+    let standalone = root.join("standalone.yaml");
     write(
-        &hermes_dir.join("config.yaml"),
+        &standalone,
         r#"
-        caduceus:
-          dry_run: true
-          worker_command: ["python3", "/from/hermes.py"]
-          reduced_containment_acknowledged: true
+        dry_run: true
+        worker_command: ["python3", "/from/standalone.py"]
+        reduced_containment_acknowledged: true
         "#,
     );
     let cfg = with_dry_run(Some("no"), || {
-        Config::load_with_paths(None, Some(&hermes_dir), None).expect("dry-run env override parses")
+        Config::load_with_paths(None, Some(&standalone)).expect("dry-run env override parses")
     });
     assert!(!cfg.dry_run);
 }
@@ -369,18 +253,17 @@ fn dry_run_yaml_truthy_overridden_by_env_when_falsy() {
 #[serial_test::serial]
 fn dry_run_yaml_value_kept_when_env_unset() {
     let root = tempdir("dry-run-yaml");
-    let hermes_dir = root.join("home");
+    let standalone = root.join("standalone.yaml");
     write(
-        &hermes_dir.join("config.yaml"),
+        &standalone,
         r#"
-        caduceus:
-          dry_run: true
-          worker_command: ["python3", "/from/hermes.py"]
-          reduced_containment_acknowledged: true
+        dry_run: true
+        worker_command: ["python3", "/from/standalone.py"]
+        reduced_containment_acknowledged: true
         "#,
     );
     let cfg = with_dry_run(None, || {
-        Config::load_with_paths(None, Some(&hermes_dir), None).expect("dry-run env unset parses")
+        Config::load_with_paths(None, Some(&standalone)).expect("dry-run env unset parses")
     });
     assert!(cfg.dry_run);
 }
@@ -408,7 +291,7 @@ fn non_unicode_yaml_bytes_are_rejected_with_clear_error() {
     std::fs::write(&explicit, b"worker_command: [\"python3\"]\n\xffbinary: 1\n")
         .expect("write binary yaml");
     let err = with_dry_run(None, || {
-        Config::load_with_paths(Some(&explicit), None, None)
+        Config::load_with_paths(Some(&explicit), None)
             .expect_err("non-Unicode YAML must be rejected")
     });
     let msg = format!("{err:?}");
@@ -421,18 +304,16 @@ fn non_unicode_yaml_bytes_are_rejected_with_clear_error() {
 #[serial_test::serial]
 fn paths_with_spaces_round_trip_cleanly() {
     let root = tempdir("path-with-spaces");
-    let spaced = root.join("dir with spaces");
-    std::fs::create_dir_all(&spaced).unwrap();
+    let spaced = root.join("dir with spaces").join("config.yaml");
     write(
-        &spaced.join("config.yaml"),
+        &spaced,
         r#"
-        caduceus:
-          worker_command: ["python3", "/with/space.py"]
-          reduced_containment_acknowledged: true
+        worker_command: ["python3", "/with/space.py"]
+        reduced_containment_acknowledged: true
         "#,
     );
     let cfg = with_dry_run(None, || {
-        Config::load_with_paths(None, Some(&spaced), None).expect("paths with spaces parse cleanly")
+        Config::load_with_paths(None, Some(&spaced)).expect("paths with spaces parse cleanly")
     });
     assert_eq!(
         cfg.worker_command.get(1).map(String::as_str),
@@ -442,37 +323,8 @@ fn paths_with_spaces_round_trip_cleanly() {
 
 #[test]
 #[serial_test::serial]
-fn relative_hermes_home_is_rejected() {
-    // Build a real relative path (don't actually create the dir) —
-    // the loader should reject before it tries to read.
-    let relative = std::path::PathBuf::from("relative/home");
-    let err = with_dry_run(None, || {
-        Config::load_with_paths(None, Some(&relative), None)
-            .expect_err("relative HERMES_HOME must be rejected")
-    });
-    let msg = format!("{err:?}");
-    assert!(
-        msg.contains("HERMES_HOME must be an absolute path"),
-        "got: {msg}"
-    );
-}
-
-#[test]
-#[serial_test::serial]
-fn empty_hermes_home_is_rejected() {
-    let empty = std::path::PathBuf::new();
-    let err = with_dry_run(None, || {
-        Config::load_with_paths(None, Some(&empty), None)
-            .expect_err("empty HERMES_HOME must be rejected")
-    });
-    let msg = format!("{err:?}");
-    assert!(msg.contains("HERMES_HOME must not be empty"), "got: {msg}");
-}
-
-#[test]
-#[serial_test::serial]
-fn standalone_only_works_without_hermes() {
-    let root = tempdir("standalone-no-hermes");
+fn standalone_only_loads() {
+    let root = tempdir("standalone-only-loads");
     let standalone = root.join("standalone.yaml");
     write(
         &standalone,
@@ -482,8 +334,7 @@ fn standalone_only_works_without_hermes() {
         "#,
     );
     let cfg = with_dry_run(None, || {
-        Config::load_with_paths(None, None, Some(&standalone))
-            .expect("standalone works without hermes slot")
+        Config::load_with_paths(None, Some(&standalone)).expect("standalone loads")
     });
     assert_eq!(
         cfg.worker_command.get(1).map(String::as_str),
@@ -495,7 +346,7 @@ fn standalone_only_works_without_hermes() {
 #[serial_test::serial]
 fn no_sources_at_all_is_an_error() {
     let err = with_dry_run(None, || {
-        Config::load_with_paths(None, None, None).expect_err("no sources must error")
+        Config::load_with_paths(None, None).expect_err("no sources must error")
     });
     let msg = format!("{err:?}");
     assert!(
@@ -525,8 +376,8 @@ fn load_from_supports_standalone_shape() {
 
 #[test]
 #[serial_test::serial]
-fn load_from_supports_hermes_shape() {
-    let root = tempdir("load-from-hermes");
+fn load_from_supports_wrapped_shape() {
+    let root = tempdir("load-from-wrapped");
     let cfg_file = root.join("config.yaml");
     write(
         &cfg_file,
@@ -534,13 +385,13 @@ fn load_from_supports_hermes_shape() {
         model:
           default: test
         caduceus:
-          worker_command: ["python3", "/hermes/path.py"]
+          worker_command: ["python3", "/wrapped/path.py"]
           reduced_containment_acknowledged: true
         "#,
     );
-    let cfg = Config::load_from(&cfg_file).expect("load_from parses hermes shape");
+    let cfg = Config::load_from(&cfg_file).expect("load_from parses wrapped shape");
     assert_eq!(
         cfg.worker_command.get(1).map(String::as_str),
-        Some("/hermes/path.py")
+        Some("/wrapped/path.py")
     );
 }

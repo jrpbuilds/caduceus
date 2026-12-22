@@ -14,9 +14,7 @@
 //!
 //! Labels, keys, values, and line shapes are identical in BOTH modes:
 //! interactive mode only adds SGR wrappers, a leading glyph, alignment
-//! padding, and line breaks. The policy mirrors the wrapper's
-//! `_display.py` so the binary and the Hermes plugin doctor
-//! behave the same way.
+//! padding, and line breaks.
 //!
 //! The two queue-surface renderers live here (not in the binary crate's
 //! `src/cli/`) so their interactive branches are reachable from the

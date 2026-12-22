@@ -342,10 +342,7 @@ fn config_from_raw_rejects_discovery_max_pages_zero() {
         reduced_containment_acknowledged: true
         "#;
     let raw: RawConfig = serde_yaml::from_str(yaml).expect("yaml parses");
-    let root = tempdir("cfg-zero-max");
     let ctx = LoadContext {
-        hermes_home: Some(root.join("home")),
-        plugin_root: Some(root.join("plugin")),
         env: caduceus::config::RawEnv::default(),
     };
     let err = Config::from_raw(raw, &ctx).expect_err("must reject 0");

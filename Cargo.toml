@@ -967,14 +967,6 @@ name = "failure_matrix"
 path = "tests/integration/failure_matrix_test.rs"
 
 [[test]]
-name = "hermes_lifecycle"
-path = "tests/integration/hermes_lifecycle_test.rs"
-
-[[test]]
-name = "release_canary"
-path = "tests/integration/release_canary_test.rs"
-
-[[test]]
 name = "canary_gate_test"
 path = "tests/integration/canary_gate_test.rs"
 

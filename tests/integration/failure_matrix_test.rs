@@ -15,8 +15,8 @@
 //! binary-spawn tests run the real `caduceus` binary against a
 //! hermetic Wiremock + tempdir harness. AC-10 re-uses the
 //! canonical isolation-escape tests via `#[path]`; /12/13
-//! are thin Rust exit-code checks that delegate deep contract
-//! coverage to `tests/hermes_plugin_test.py`.
+//! are thin Rust exit-code checks; the deep doctor-category
+//! contract is pinned by `tests/integration/canary_gate_test.rs`.
 //!
 //! ## Binary precondition
 //!
@@ -432,16 +432,16 @@ fn test_sqlite_full_and_io_failures_preserve_state() {
     );
 }
 
-// Section 3 — Hermes + Git + Finalization
+// Section 3 — Daemon lifecycle + Git + Finalization
 
-/// — Prove Hermes startup and shutdown failures drain
+/// — Prove daemon startup and shutdown failures drain
 /// or preserve owned work safely.
 ///
-/// GIVEN a Hermes worker with in-flight tasks, WHEN the daemon
+/// GIVEN a daemon with in-flight tasks, WHEN the daemon
 /// receives SIGTERM, THEN in-flight tasks MUST drain within the
 /// deadline (exit 0) and no panic trace SHALL be emitted.
 #[tokio::test]
-async fn test_hermes_startup_shutdown_drain() {
+async fn test_daemon_startup_shutdown_drain() {
     use std::io::Read;
 
     require_daemon_binary();
@@ -763,18 +763,16 @@ fn test_oci_isolation_boundaries() {
     // escape vectors. We do NOT duplicate them here.
 }
 
-/// — Prove an unavailable Hermes `cronjob` tool returns
+/// — Prove an unavailable cron endpoint returns
 /// host capability failure with no wrapper or registration
 /// mutation.
 ///
-/// The Rust binary surfaces the cron capability check via the
-/// `caduceus doctor` subcommand. When the cron endpoint is
-/// unreachable, the binary exits non-zero. The deep cron
-/// contract — including the `host-capability-unavailable`
-/// doctor category, the rollback-on-failure semantics, and the
-/// idempotent-across-crash invariant — is owned by
-/// `tests/hermes_plugin_test.py::test_cli_doctor_returns_2_for_host_capability_unavailable`
-/// and `tests/hermes_plugin_test.py::test_cron_install_*`.
+/// The standalone binary surfaces the cron capability check via
+/// the `caduceus doctor` subcommand. When the cron endpoint is
+/// unreachable, the binary exits non-zero. The deep doctor
+/// category contract is pinned by
+/// `tests/fixtures/doctor_report.rs` and
+/// `tests/integration/canary_gate_test.rs`.
 #[tokio::test]
 async fn test_cron_unavailable_returns_capability_failure() {
     require_daemon_binary();
@@ -789,7 +787,7 @@ async fn test_cron_unavailable_returns_capability_failure() {
 
     let mut child = spawn_daemon(&state, &["doctor"]);
     let status = wait_with_timeout(&mut child, Duration::from_secs(15));
-    // Deep contract: see `tests/hermes_plugin_test.py::test_cli_doctor_returns_2_for_host_capability_unavailable`.
+    // Deep category contract: see `tests/fixtures/doctor_report.rs`.
     assert!(
         !status.success(),
         "doctor against unreachable cron endpoint must exit non-zero, got {status}"
@@ -800,12 +798,13 @@ async fn test_cron_unavailable_returns_capability_failure() {
 /// external prerequisite and is never silently reported as
 /// healthy.
 ///
-/// The Rust binary surfaces gateway-prerequisite failures via
-/// the doctor subcommand. The deep contract — the
+/// The standalone binary surfaces gateway-prerequisite failures
+/// via the doctor subcommand. The deep contract — the
 /// `gateway-inactive` doctor category and the rule that the
 /// gateway restart is an explicit external prerequisite the
-/// daemon never invokes — is owned by
-/// `tests/hermes_plugin_test.py::test_doctor_structured_results_use_correct_categories`.
+/// daemon never invokes — is pinned by
+/// `tests/fixtures/doctor_report.rs` and
+/// `tests/integration/canary_gate_test.rs`.
 #[tokio::test]
 async fn test_inactive_gateway_explicit_prerequisite() {
     require_daemon_binary();
@@ -818,7 +817,7 @@ async fn test_inactive_gateway_explicit_prerequisite() {
 
     let mut child = spawn_daemon(&state, &["doctor"]);
     let status = wait_with_timeout(&mut child, Duration::from_secs(15));
-    // Deep contract: see `tests/hermes_plugin_test.py::test_doctor_structured_results_use_correct_categories`.
+    // Deep category contract: see `tests/fixtures/doctor_report.rs`.
     assert!(
         !status.success(),
         "doctor against inactive gateway must surface prerequisite failure (non-zero exit)"
@@ -829,11 +828,10 @@ async fn test_inactive_gateway_explicit_prerequisite() {
 /// crashed, duplicate, and foreign-collision cron responses
 /// never become empty-list success.
 ///
-/// The Rust binary surfaces a parse error when a cron response
-/// is malformed. The deep contract — including the
-/// `RuntimeError("cron job registry unavailable: …")` raise in
-/// `__init__.py:_runtime._coerce_jobs` — is owned by
-/// `tests/hermes_plugin_test.py::test_cron_install_rejects_malformed_cron_response`.
+/// The standalone binary surfaces a parse error when a cron
+/// response is malformed. The deep doctor category contract is
+/// pinned by `tests/fixtures/doctor_report.rs` and
+/// `tests/integration/canary_gate_test.rs`.
 #[tokio::test]
 async fn test_malformed_cron_responses_never_empty_success() {
     require_daemon_binary();
@@ -847,7 +845,7 @@ async fn test_malformed_cron_responses_never_empty_success() {
 
     let mut child = spawn_daemon(&state, &["doctor"]);
     let status = wait_with_timeout(&mut child, Duration::from_secs(15));
-    // Deep contract: see `tests/hermes_plugin_test.py::test_cron_install_rejects_malformed_cron_response`.
+    // Deep category contract: see `tests/fixtures/doctor_report.rs`.
     assert!(
         !status.success(),
         "malformed/unreachable cron must NEVER become empty-list success"

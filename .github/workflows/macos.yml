@@ -91,10 +91,6 @@ jobs:
       - name: clippy
         run: cargo clippy --locked --all-targets -- -D warnings
       - name: test
-        # hermes_lifecycle tests (ac04/ac06/ac07/ac08) each shell out
-        # to `hermes caduceus setup` which takes 2-3 minutes to
-        # compile the release binary; allow 15 min for the test
-        # step on macOS just like ci.yml.
         timeout-minutes: 15
         run: env -u GITHUB_TOKEN cargo nextest run --locked --all-targets --retries 2
 

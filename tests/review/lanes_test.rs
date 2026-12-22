@@ -3017,7 +3017,7 @@ fn p17_lane_failure_records_caps_class_and_scrub() {
         (CaduceusError::Config("bad config".to_string()), "terminal"),
         (
             CaduceusError::ConfigMissingSection {
-                path: "/home/test/.hermes/config.yaml".to_string(),
+                path: "/home/test/.config/caduceus/config.yaml".to_string(),
             },
             "terminal",
         ),
@@ -3281,8 +3281,8 @@ async fn o6_lane_merged_at_cap_records_zero_truncation() {
 // before the first run of these cells): the rerun budget for
 // assertion-class failures is ZERO — a red cell is investigated
 // and dispositioned by error shape, never rerun-to-green. Only
-// timeout/connect-shaped infra failures (the hermes_lifecycle
-// class) are discriminated by their failure text, named in the
+// timeout/connect-shaped infra failures are discriminated by
+// their failure text, named in the
 // PR body, and not counted as product failures.
 
 use std::collections::VecDeque;

@@ -276,9 +276,6 @@ fn seed_multi_sha_pr(dir: &Path, backend: Backend) -> ReviewStore {
 /// `$CADUCEUS_CONFIG` whose `state_dir` is `dir` (and
 /// `state_backend: sqlite` for the SQLite backend).
 fn run_cli(dir: &Path, backend: Backend, args: &[&str]) -> std::process::Output {
-    let mut hermes_home = dir.to_path_buf();
-    hermes_home.push("hermes");
-    fs::create_dir_all(&hermes_home).unwrap();
     let config_path = dir.join("config.yaml");
     let backend_yaml = match backend {
         Backend::Json => "",
@@ -292,7 +289,6 @@ fn run_cli(dir: &Path, backend: Backend, args: &[&str]) -> std::process::Output 
     fs::write(&config_path, yaml).unwrap();
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_caduceus"));
     cmd.env("CADUCEUS_CONFIG", &config_path)
-        .env("HERMES_HOME", &hermes_home)
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())

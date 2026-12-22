@@ -24,7 +24,6 @@ fn empty_config() -> Config {
         ..Default::default()
     };
     let ctx = LoadContext {
-        plugin_root: Some(std::path::PathBuf::from("/tmp")),
         ..Default::default()
     };
     Config::from_raw(raw, &ctx).expect("config")
@@ -38,7 +37,6 @@ fn forbidden_config(terms: Vec<String>) -> Config {
         ..Default::default()
     };
     let ctx = LoadContext {
-        plugin_root: Some(std::path::PathBuf::from("/tmp")),
         ..Default::default()
     };
     Config::from_raw(raw, &ctx).expect("config")

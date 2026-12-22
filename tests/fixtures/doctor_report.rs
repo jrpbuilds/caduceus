@@ -1,13 +1,11 @@
-//! Doctor-report classification for the release-binary canary's
-//! environmental skip-gate.
+//! Doctor-report classification for the standalone binary's
+//! canary skip-gate.
 //!
-//! The canary must skip (not fail) when `hermes caduceus doctor` cannot
-//! run green because the HOST is not configured for caduceus — while
+//! The canary must skip (not fail) when `caduceus doctor` cannot run
+//! green because the host is not configured for caduceus — while
 //! still failing loudly when the report shows a real daemon defect.
 //!
-//! Doctor's documented exit-code contract (pinned by
-//! `tests/plugin/` doctor tests and implemented in the plugin's
-//! `_cli_doctor`):
+//! Doctor's documented exit-code contract:
 //!
 //! * `0` — all checks healthy.
 //! * `1` — config/runtime defects: `config-incomplete` (environmental,
@@ -18,7 +16,7 @@
 //! * `2` — host capability / external prerequisite
 //!   (`host-capability-unavailable`, `gateway-inactive`).
 //!
-//! Output format being parsed (from `_cli_doctor`, verbose mode):
+//! Output format being parsed (verbose mode):
 //!
 //! ```text
 //! [FAIL] Provider Secret — no provider secret name configured (checked …)
@@ -68,7 +66,7 @@ impl FailCategory {
 /// Classify a doctor run from its exit code and verbose stdout.
 ///
 /// `stdout` must be the combined report of
-/// `hermes caduceus doctor --verbose`. Parsing is deliberately
+/// `caduceus doctor --verbose`. Parsing is deliberately
 /// line-based and lenient about indentation; it never panics.
 pub fn classify_doctor(exit_code: i32, stdout: &str) -> DoctorVerdict {
     match exit_code {
@@ -198,7 +196,7 @@ mod tests {
 
     #[test]
     fn exit_two_skips() {
-        let report = "[FAIL] Cron Capability — the Hermes gateway is not \
+        let report = "[FAIL] Cron Capability — the gateway is not \
                       reachable\n       category:    gateway-inactive\n";
         assert!(matches!(classify_doctor(2, report), DoctorVerdict::Skip(_)));
     }

@@ -26,7 +26,7 @@ Run the required checks before requesting review:
 cargo fmt --check
 cargo clippy --locked --all-targets -- -D warnings
 cargo nextest run --locked --all-targets
-uv run pytest -q tests/plugin/ tests/integration/bridge_test.py
+uv run pytest -q tests/unit/review_harness_self_test.py
 ```
 
 ## Commits

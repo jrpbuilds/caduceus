@@ -466,9 +466,8 @@ fn write_prompt_uses_atomic_rename() {
 
 #[test]
 fn prompt_load_context_only_used_in_test_helpers() {
-    // The runtime code does not consult Hermes context when
-    // building the prompt. We still verify the function is
-    // callable from a Hermes-aware config loader for the
-    // first time.
+    // The runtime code does not consult load context when
+    // building the prompt; we still verify the default context
+    // is constructible for test helpers.
     let _ctx = LoadContext::default();
 }

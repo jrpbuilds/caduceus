@@ -182,7 +182,6 @@ fn invalid_regex_rejected_at_config_time() {
         ..Default::default()
     };
     let ctx_holder = caduceus::config::LoadContext {
-        plugin_root: Some(std::env::temp_dir()),
         ..Default::default()
     };
     let err = Config::from_raw(raw, &ctx_holder).expect_err("must reject invalid regex");
@@ -398,7 +397,6 @@ fn explicit_ci_flag_enables_case_insensitive_match() {
         ..Default::default()
     };
     let ctx_holder = caduceus::config::LoadContext {
-        plugin_root: Some(std::env::temp_dir()),
         ..Default::default()
     };
     let cfg = Config::from_raw(raw, &ctx_holder).expect("valid config");

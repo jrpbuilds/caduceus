@@ -160,9 +160,9 @@ pub enum Command {
     #[command(
         name = "setup",
         about = "Generate minimal non-secret configuration",
-        long_about = "Generate minimal non-secret configuration.\n\nThis is the \
-standalone-install config generator only.\nHermes-managed installs should use \
-`hermes caduceus setup` instead\n(binary build, bridge seeding, state directories)."
+        long_about = "Generate minimal non-secret configuration.\n\nWrites a \
+standalone config under ~/.config/caduceus/ and leaves an existing \
+configuration untouched."
     )]
     Setup {
         /// Print the planned action without writing.

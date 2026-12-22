@@ -1,7 +1,7 @@
 # CLI reference
 
-Every subcommand of the `caduceus` binary, its flags and defaults, exit codes,
-and the `hermes caduceus` wrapper surface. The daemon is driven by a cron job
+Every subcommand of the `caduceus` binary, its flags and defaults, and exit
+codes. The daemon is driven by a cron job
 that runs `caduceus run`; everything else here is operator tooling.
 
 ```text
@@ -84,8 +84,7 @@ Report daemon state: issue-queue phase counts, **review-queue phase counts**
 fresh/stale within 90s), recent errors, and last tick. When workers are live
 and the current tick has not finished, human output annotates that
 finished/outcome describe the last *completed* tick. `--json` prints the
-machine-readable report (`version` currently `7.9.0`). Hermes
-`/caduceus-status` renders the same facts in a compact chat summary. Exits
+machine-readable report (`version` currently `7.9.0`). Exits
 `2` when no state exists yet, `1` on corrupt state or queue, `0` otherwise.
 
 ## doctor [--json] [--skip-canary] [--canary-image IMG] [--canary-command CMD] [--config-check] [--config PATH] [--llm-probe] [--record-thinking CLASS]
@@ -366,64 +365,7 @@ gradually.
 
 ## setup [--dry-run]
 
-Generate minimal non-secret configuration. Requires `$HERMES_HOME` (the command
-errors without it). `--dry-run` prints the planned action without writing. This
-is the binary's config generator only — the plugin install flow (binary build,
-bridge seeding, state directories) is `hermes caduceus setup`.
-
-## The `hermes caduceus` wrapper
-
-The Hermes plugin exposes eleven subcommands. `run`, `review`, `queue`,
-`worktree-gc`, and `migrate-state` forward every trailing token verbatim to the
-binary — clap is the single source of truth for their flags. A CI drift guard
-(`tests/plugin/cli_parity_test.py`) parses the binary's `Command` enum from
-`src/cli/mod.rs` and fails when the wrapper set diverges, so a new binary
-subcommand breaks CI instead of operators.
-
-```text
-hermes caduceus setup [--dry-run]
-hermes caduceus doctor [--verbose] [--json]
-hermes caduceus status [--json]
-hermes caduceus logs [--follow] [--tail N] [--run RUN_ID] [--doctor] [--json]
-hermes caduceus run [flags...]
-hermes caduceus review <action> [flags...]
-hermes caduceus queue <action> [flags...]
-hermes caduceus worktree-gc [flags...]
-hermes caduceus migrate-state [flags...]
-hermes caduceus cron-install [--dry-run] [--verbose]
-hermes caduceus cron-remove [--verbose]
-```
-
-`hermes caduceus run` blocks for the whole tick: worker supervision alone
-defaults to a one-hour timeout, so the wrapper allows up to two hours before
-killing the passthrough. For longer-running ticks, run the binary directly (or
-via the cron pulse wrapper).
-
-Note the two different doctors: the wrapper's `hermes caduceus doctor` checks
-plugin health (binary present, bridge seeded, cron job installed) **and** chains
-the binary's own machine contracts — `caduceus doctor --json --skip-canary` for
-the live OCI-readiness verdict and `caduceus status --json` for tick freshness —
-into one report. Both are read-only inputs. Trusted-host boxes report OCI
-readiness as WARN (their OCI checks did not run); a last tick older than 5
-minutes is WARN and older than 30 minutes is FAIL (the cron job fires every 2
-minutes). WARN is advisory and never changes the exit code, which stays 0/1/2.
-`--json` prints one document instead of the report — `command`, `severity` (the
-exit code the run returns: 0 `ok`, 1 `config-runtime`, 2
-`host-capability-unavailable`), `severity_label`, and a `checks` array of
-`{name, status, category, detail, next_action, internal_detail}`. The human
-report and the exit codes are unchanged by the flag, and `--verbose` adds
-nothing in JSON mode (all fields are always present). The wrapper doctor renders
-color and status glyphs on an interactive TTY; piped or CI output stays plain
-`[OK]`/`[WARN]`/`[FAIL]` lines with no ANSI bytes. `cron-install`,
-`cron-remove`, and `logs` exist only in the wrapper. `hermes caduceus logs`
-reads the files the daemon already writes: the live `processor.log` (default:
-the last 50 lines; `--follow` streams new lines and reopens the live path when
-size rotation renames it, `--tail N` overrides the count, `0` prints the whole
-live file). Follow tracks the newest live file only: lines rotated out between
-polls can be skipped, and truncation-style rotation is not detected (the daemon
-rotates by rename). Rotated history stays in the sibling files
-`processor.log.1`, `processor.log.2`, and so on, and is not included in the seed
-tail. Also `runs/<run_id>.log` (`--run <run_id>`), and the stored
-readiness report (`--doctor`, pretty-printed). A missing state dir or target
-prints a diagnostic and exits 1; secrets in log bodies are redacted and `--json`
-emits a machine-readable envelope.
+Generate minimal non-secret configuration. Writes the standalone config
+under `~/.config/caduceus/config.yaml`; refuses when `$CADUCEUS_CONFIG` is
+set, and leaves an existing file untouched. `--dry-run` prints the planned
+action without writing.

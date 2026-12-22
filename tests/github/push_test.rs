@@ -37,7 +37,6 @@ fn empty_config(state_dir: &Path) -> Config {
         ..Default::default()
     };
     let ctx = LoadContext {
-        plugin_root: Some(state_dir.to_path_buf()),
         ..Default::default()
     };
     Config::from_raw(raw, &ctx).expect("config")
@@ -422,7 +421,6 @@ fn push_uses_runner_timeout_for_hanging_remote() {
             ..Default::default()
         };
         let ctx = LoadContext {
-            plugin_root: Some(base.path().to_path_buf()),
             ..Default::default()
         };
         Config::from_raw(raw, &ctx).expect("config")

@@ -125,9 +125,17 @@ What moves:
 
 JSON files remain on disk as backups. `review-claims/` is shared by both
 backends and is not copied. When a config path resolves (`CADUCEUS_CONFIG` or
-`$HERMES_HOME/config.yaml`), the migrator writes `state_backend: sqlite`
+the standalone default path), the migrator writes `state_backend: sqlite`
 atomically.
 
 Rollback: set `state_backend: json` again and restart. Do not delete the JSON
 sidecars if you may need them. Schema-10 SQLite stores will not open on older
 binaries that predate the review tables.
+
+## Hermes-root config no longer loaded
+
+`$HERMES_HOME/config.yaml` is no longer a configuration source. Older
+installs may keep their `caduceus:` section in that file; move or copy
+the section to `~/.config/caduceus/config.yaml`, or point
+`CADUCEUS_CONFIG` at the existing file. `caduceus setup` writes a fresh
+standalone config and leaves the old file untouched.

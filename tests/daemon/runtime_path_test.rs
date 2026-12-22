@@ -1,12 +1,5 @@
 //! The acceptance checks in this file:
 //!
-//! - **2.8-AC-01** — Run the reference bridge through production.
-//!   Verified by the existing `tests/bridge_test.py` suite (35 tests,
-//!   exercises the real `plugin-assets/worker-bridge.py` through
-//!   subprocess and in-process paths, covers env validation, label
-//!   parsing, prompt verification, and end-to-end harness execution).
-//!   This file adds a companion Rust-side test that the bridge's
-//!   required env vars match the daemon's contract.
 //! - **2.8-AC-02** — Match all abnormal outcomes to the contract.
 //!   Verified by `tests/integration_test.rs` scenario_corrupt_state_json
 //!   (worker does not launch when state is corrupt, exit 1) and the
@@ -22,84 +15,8 @@
 //! - — Run positive and negative production-surface
 //!   scanner tests with a zero-allowlist default.
 
-use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
-
-use caduceus::fixtures::{CANONICAL_WORKER_ENV_VARS, CANONICAL_WORKER_ENV_VARS_ISSUE_PATH};
-
-//
-// The bridge's REQUIRED_ENV_VARS tuple must exactly match the
-// Python source and compares the two sets. Later the bridge
-// REQUIRED_ENV_VARS is the full union across both target paths
-// while a single daemon run emits the per-path subset;
-// the issue-path fixture pins the exact 10-name emission set.
-
-#[test]
-fn bridge_required_env_matches_daemon_contract() {
-    let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let bridge_path = repo_root.join("plugin-assets").join("worker-bridge.py");
-    let bridge_src = fs::read_to_string(&bridge_path).expect("read bridge source");
-
-    // Two possible Python syntaxes for the type annotation.
-    let markers = [
-        "REQUIRED_ENV_VARS: tuple[str, ...] = (",
-        "REQUIRED_ENV_VARS = (",
-    ];
-    let found = markers
-        .iter()
-        .filter_map(|m| bridge_src.find(m).map(|pos| (pos, m.len())))
-        .next()
-        .expect("REQUIRED_ENV_VARS not found in bridge source");
-    let after_start = &bridge_src[found.0 + found.1..];
-    let end = after_start.find(')').expect("closing paren not found");
-    let tuple_text = &after_start[..end];
-
-    // Parse string literals from the tuple body. Each item
-    // is quoted with either single or double quotes.
-    let bridge_vars: Vec<String> = tuple_text
-        .split(',')
-        .filter_map(|s| {
-            let s = s.trim();
-            if s.is_empty() {
-                return None;
-            }
-            // Accept single or double quoted strings.
-            if (s.starts_with('"') && s.ends_with('"'))
-                || (s.starts_with('\'') && s.ends_with('\''))
-            {
-                Some(s[1..s.len() - 1].to_string())
-            } else {
-                None
-            }
-        })
-        .collect();
-
-    // The bridge REQUIRED_ENV_VARS is the canonical union across both
-    // target paths — every name the daemon may emit.
-    let canonical_set: BTreeSet<String> = CANONICAL_WORKER_ENV_VARS
-        .iter()
-        .map(|s| (*s).to_string())
-        .collect();
-    let bridge_set: BTreeSet<String> = bridge_vars.iter().cloned().collect();
-    assert_eq!(
-        bridge_set, canonical_set,
-        "bridge REQUIRED_ENV_VARS must equal CANONICAL_WORKER_ENV_VARS (the union)"
-    );
-
-    // The daemon's issue-path emission set is exactly the historical
-    // 10-name contract and is covered by the bridge's union.
-    let daemon_set: BTreeSet<String> = CANONICAL_WORKER_ENV_VARS_ISSUE_PATH
-        .iter()
-        .map(|s| (*s).to_string())
-        .collect();
-    for var in &daemon_set {
-        assert!(
-            bridge_set.contains(var),
-            "daemon exports {var} but bridge does not expect it"
-        );
-    }
-}
 
 //
 // Scan the production source tree for patterns that must not appear in

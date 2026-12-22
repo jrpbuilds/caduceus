@@ -129,8 +129,6 @@ struct IsolatedState {
 impl IsolatedState {
     fn new(api_base: String) -> Self {
         let state_dir = tempdir("state");
-        let hermes_home = state_dir.join("hermes");
-        fs::create_dir_all(&hermes_home).expect("hermes home");
         let config_path = state_dir.join("config.yaml");
         Self {
             state_dir,

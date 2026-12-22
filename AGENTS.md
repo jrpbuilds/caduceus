@@ -5,12 +5,10 @@ These requirements apply to human and automated contributors.
 ## Repository Boundaries
 
 - Keep this as one Rust crate producing the `caduceus` binary.
-- Keep Python in `plugin-assets/worker-bridge.py` and `tests/`.
-- Keep the Hermes plugin in `plugin.yaml`, `__init__.py`, and
-  `skills/caduceus/`.
+- Keep Python in `tests/`.
 - Do not add top-level directories outside `.github/`, `docs/`,
-  `plugin-assets/`, `scripts/`, `skills/`, `src/`, and `tests/`
-  without approval.
+  `plugin-assets/`, `scripts/`, `src/`, and `tests/` without
+  approval.
 - Do not commit generated files.
 
 ## Safety
@@ -111,7 +109,7 @@ Run before pushing:
 cargo fmt --check
 cargo clippy --locked --all-targets -- -D warnings
 cargo nextest run --locked --all-targets
-uv run pytest -q tests/plugin/ tests/integration/bridge_test.py
+uv run pytest -q tests/unit/review_harness_self_test.py
 ```
 
 Run `uv sync` once after cloning to install the locked Python dependencies

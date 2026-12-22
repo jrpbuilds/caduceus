@@ -123,9 +123,6 @@ fn resolve_config_path_for_write() -> Option<std::path::PathBuf> {
     if let Some(path) = std::env::var_os("CADUCEUS_CONFIG") {
         return Some(std::path::PathBuf::from(path));
     }
-    if let Some(hermes_home) = std::env::var_os("HERMES_HOME") {
-        return Some(std::path::PathBuf::from(hermes_home).join("config.yaml"));
-    }
     if let Ok(home) = std::env::var("HOME") {
         return Some(std::path::PathBuf::from(home).join(".config/caduceus/config.yaml"));
     }

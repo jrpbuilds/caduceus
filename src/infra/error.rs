@@ -28,12 +28,11 @@ pub enum CaduceusError {
     #[error("caduceus configuration error: {0}")]
     Config(String),
 
-    /// A Hermes-shaped config file without a `caduceus:` section.
+    /// A wrapped config file whose `caduceus:` section is missing.
     /// Typed signal replacing the former substring-matched
-    /// `Config` messages: the load walks match on this variant to
-    /// fall through to the standalone candidate. Display keeps
+    /// `Config` messages. Display keeps
     /// the `caduceus configuration error: ` prefix byte-identically.
-    #[error("caduceus configuration error: Hermes config at {path} has no 'caduceus:' section")]
+    #[error("caduceus configuration error: config at {path} has no 'caduceus:' section")]
     ConfigMissingSection { path: String },
 
     #[error(transparent)]

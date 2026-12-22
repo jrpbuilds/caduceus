@@ -167,11 +167,7 @@ fn seed_failed_with_checkpoint(state_dir: &Path, k: &IssueKey) -> FinalizationCh
 
 fn run_cli(state_dir: &Path, args: &[&str]) -> std::process::Output {
     // Use $CADUCEUS_CONFIG to point at a YAML config that sets the
-    // state_dir we want. The CLI also needs HERMES_HOME for some
-    // config paths; we set it to a temp dir to keep it isolated.
-    let mut hermes_home = state_dir.to_path_buf();
-    hermes_home.push("hermes");
-    fs::create_dir_all(&hermes_home).unwrap();
+    // state_dir we want.
     let config_path = state_dir.join("config.yaml");
     let yaml = format!(
         "caduceus:\n  state_dir: \"{}\"\n  worker_command:\n    - \"python3\"\n    - \"{}/bridge.py\"\n  reduced_containment_acknowledged: true\n",
@@ -181,7 +177,6 @@ fn run_cli(state_dir: &Path, args: &[&str]) -> std::process::Output {
     fs::write(&config_path, yaml).unwrap();
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_caduceus"));
     cmd.env("CADUCEUS_CONFIG", &config_path)
-        .env("HERMES_HOME", &hermes_home)
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())

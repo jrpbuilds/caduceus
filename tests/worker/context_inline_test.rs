@@ -296,16 +296,14 @@ fn ignore_pattern_excludes_allowlisted_author() {
 
 #[test]
 fn invalid_regex_is_rejected_at_config_time() {
-    // Use the full config-from-raw path with a Hermes
-    // context that pre-resolves the worker command so the
-    // standalone-install check does not fire.
+    // Use the full config-from-raw path with an explicit
+    // worker command so validation reaches regex checks.
     let raw_config = caduceus::infra::config::RawConfig {
         comment_ignore_patterns: Some(vec!["[invalid".to_string()]),
         worker_command: Some(vec!["python3".to_string(), "bridge.py".to_string()]),
         ..Default::default()
     };
     let ctx_holder = caduceus::infra::config::LoadContext {
-        plugin_root: Some(std::env::temp_dir()),
         ..Default::default()
     };
     let err = caduceus::infra::config::Config::from_raw(raw_config, &ctx_holder)

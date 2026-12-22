@@ -28,7 +28,6 @@ fn run_config_check_engine(
         .arg(&config_path)
         .arg("--json")
         .env_remove("CADUCEUS_CONFIG")
-        .env_remove("HERMES_HOME")
         .env_remove("CADUCEUS_LLM_BASE_URL")
         .env_remove("CADUCEUS_LLM_API_KEY");
     match finder {
@@ -140,7 +139,6 @@ fn run_config_check_raw(
         .arg(&config_path)
         .arg("--json")
         .env_remove("CADUCEUS_CONFIG")
-        .env_remove("HERMES_HOME")
         .env_remove("CADUCEUS_LLM_API_KEY");
     match finder {
         Some(value) => {
