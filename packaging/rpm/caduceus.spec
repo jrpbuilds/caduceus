@@ -1,0 +1,110 @@
+# Single-spec RPM for Fedora, Rocky Linux, and RHEL (see GitHub #983).
+#
+# Builder contract (vendor repackaging, not a distro source build):
+#   1. Build the binary in an environment whose glibc is the floor:
+#      RHEL 9 / Rocky 9 (glibc 2.34). Distro-packaged rustc on EL9 is
+#      older than Cargo.toml's rust-version, so provide a current cargo
+#      (e.g. rustup) inside that environment:
+#        cargo build --release --locked
+#      A binary built against a newer glibc will be rejected by the
+#      %build floor check below instead of silently uninstallable.
+#   2. Stage the sources (from the repository root):
+#        git archive --format=tar.gz --prefix=caduceus-%{version}/
+#            v%{version} > caduceus-%{version}.tar.gz
+#        cp target/release/caduceus caduceus-<version>-<arch>-binary
+#      Put both files in the rpmbuild SOURCES directory (Source0 and
+#      Source1 respectively), then:
+#        rpmbuild -bb packaging/rpm/caduceus.spec
+#      The dist tag comes from the builder (.fcNN, .el9, ...), so one
+#      spec produces the per-distro package name.
+#
+# Keep Version in sync with Cargo.toml at packaging time.
+
+%{!?_unitdir:%global _unitdir %{_prefix}/lib/systemd/system}
+%{!?_userunitdir:%global _userunitdir %{_prefix}/lib/systemd/user}
+%{!?_sysusersdir:%global _sysusersdir %{_prefix}/lib/sysusers.d}
+
+Name:           caduceus
+Version:        2.3.0
+Release:        1%{?dist}
+Summary:        Review and ticket daemon for GitHub (standalone, no Hermes plugin)
+
+License:        MIT
+URL:            https://github.com/jrpbuilds/caduceus
+Source0:        caduceus-%{version}.tar.gz
+Source1:        caduceus-%{version}-%{_arch}-binary
+
+# The release binary is built for x86_64 only today.
+ExclusiveArch:  x86_64
+
+BuildRequires:  binutils
+BuildRequires:  systemd-rpm-macros
+
+Requires:       git
+Requires:       glibc >= 2.34
+Requires:       systemd
+
+%description
+Caduceus is a single-host daemon that auto-reviews pull requests and
+implements labelled handoff tickets. This package installs the standalone
+binary, its systemd units, and a configuration skeleton under
+/etc/caduceus. It contains no Hermes plugin; standalone installs supply
+their own worker harness via worker_command in the configuration.
+
+%prep
+%setup -q
+
+%build
+# Enforce the RHEL 9 glibc floor on the prebuilt binary: fail the package
+# build rather than ship an RPM that the oldest supported distro cannot
+# run. GLIBC_PRIVATE symbols carry no version and are ignored here.
+latest=""
+for v in $(objdump -T %{SOURCE1} | grep -oE 'GLIBC_[0-9]+(\.[0-9]+)*' | sed 's/^GLIBC_//' | sort -uV); do
+    latest="$v"
+done
+if [ -n "$latest" ] && [ "$(printf '2.34\n%s\n' "$latest" | sort -V | tail -1)" != "2.34" ]; then
+    echo "error: binary requires glibc $latest, above the 2.34 floor (build on RHEL 9 / Rocky 9)" >&2
+    exit 1
+fi
+
+%install
+install -Dm0755 %{SOURCE1} %{buildroot}%{_bindir}/caduceus
+install -Dm0644 packaging/systemd/system/caduceus.service \
+    %{buildroot}%{_unitdir}/caduceus.service
+install -Dm0644 packaging/systemd/user/caduceus.service \
+    %{buildroot}%{_userunitdir}/caduceus.service
+install -Dm0644 packaging/sysusers.d/caduceus.conf \
+    %{buildroot}%{_sysusersdir}/caduceus.conf
+install -Dm0644 packaging/config.yaml \
+    %{buildroot}/etc/caduceus/config.yaml
+install -Dm0600 packaging/environment \
+    %{buildroot}/etc/caduceus/environment
+install -Dm0644 packaging/config.yaml \
+    %{buildroot}%{_docdir}/%{name}/examples/config.yaml
+
+%check
+# A bare invocation prints help and exits 0 (git-style); this also proves
+# the staged binary actually executes on the builder.
+%{buildroot}%{_bindir}/caduceus --help >/dev/null
+
+%files
+%{_bindir}/caduceus
+%{_unitdir}/caduceus.service
+%{_userunitdir}/caduceus.service
+%{_sysusersdir}/caduceus.conf
+%dir /etc/caduceus
+%attr(0644,root,root) %config(noreplace) /etc/caduceus/config.yaml
+%attr(0600,root,root) %config(noreplace) /etc/caduceus/environment
+%{_docdir}/%{name}/examples/config.yaml
+%doc README.md CHANGELOG.md packaging/README.md
+%license LICENSE
+
+%post
+%sysusers_create_oneshot %{_sysusersdir}/caduceus.conf
+%systemd_post caduceus.service
+
+%preun
+%systemd_preun caduceus.service
+
+%postun
+%systemd_postun_with_restart caduceus.service
