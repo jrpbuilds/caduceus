@@ -1177,3 +1177,15 @@ path = "tests/review/check_outcome_test.rs"
 [[test]]
 name = "check_lane_test"
 path = "tests/review/check_lane_test.rs"
+
+[[test]]
+name = "lab_result_test"
+path = "tests/executor/lab_result_test.rs"
+
+[[test]]
+name = "user_agent_registry_test"
+path = "tests/security/user_agent_registry_test.rs"
+
+[[test]]
+name = "lab_projection_test"
+path = "tests/unit/lab_projection_test.rs"
