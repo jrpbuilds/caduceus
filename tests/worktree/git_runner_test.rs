@@ -429,8 +429,8 @@ fn reap_leaves_foreign_entries_and_missing_parent_alone() {
 fn runner_construction_preserves_fresh_cred_dir() {
     // Production threshold (2× git timeout + 60s) must never
     // reap a just-created dir — the live-invocation protection
-    // the age rule exists for. Reaping itself is pinned through
-    // the threshold-parameterised seam above.
+    // the age rule exists for. Reaping at construction is
+    // pinned positively by the next test.
     let root = tempdir("reap-construction");
     let cfg = Config::test_defaults(&root);
     let dir = seed_cred_tmp_dir(&cfg.state_dir, REAP_TEST_ULID);
@@ -438,5 +438,45 @@ fn runner_construction_preserves_fresh_cred_dir() {
     assert!(
         dir.exists(),
         "fresh cred dir survives runner construction (production age gate)"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn runner_construction_reaps_stale_cred_dir() {
+    // Positive construction-path pin: a ULID dir older than
+    // the production gate (2× timeout + 60s, mirrored from
+    // `with_allowlist`) is reaped by `GitRunner::new` itself —
+    // deleting the construction call must fail this test. The
+    // second dir sits 60s inside the gate and must survive,
+    // pinning the gate from below too.
+    use std::time::{Duration, SystemTime};
+
+    let root = tempdir("reap-construction-stale");
+    let cfg = Config::test_defaults(&root);
+    let timeout = if cfg.git_timeout_seconds == 0 {
+        120
+    } else {
+        cfg.git_timeout_seconds
+    };
+    let gate = Duration::from_secs(timeout.saturating_mul(2).saturating_add(60));
+    let stale = seed_cred_tmp_dir(&cfg.state_dir, REAP_TEST_ULID);
+    let borderline = seed_cred_tmp_dir(&cfg.state_dir, REAP_TEST_ULID_SYMLINK);
+    let now = SystemTime::now();
+    for (dir, age) in [
+        (&stale, gate + Duration::from_secs(3600)),
+        (&borderline, gate - Duration::from_secs(60)),
+    ] {
+        let file = std::fs::File::open(dir).expect("open seeded dir");
+        file.set_modified(now - age).expect("backdate seeded dir");
+    }
+    let _runner = GitRunner::new(&cfg);
+    assert!(
+        !stale.exists(),
+        "stale cred dir reaped at runner construction"
+    );
+    assert!(
+        borderline.exists(),
+        "cred dir inside production gate survives construction"
     );
 }

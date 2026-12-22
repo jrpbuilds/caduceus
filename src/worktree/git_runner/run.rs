@@ -147,12 +147,14 @@ impl GitRunner {
         // Reap credential temp dirs orphaned by a killed
         // predecessor (#834): Drop cannot run under SIGKILL, so
         // a mid-invocation kill leaves a live token file at rest.
-        // Age-gated (2× git timeout + 60s) so a runner constructed
-        // while another invocation is live in this process can
-        // never reap its broker dir. Best-effort: never fails
-        // construction. Assumes this runner's timeout ≥ any live
-        // invocation's — true in the single-config production
-        // process, where every runner derives from the same Config.
+        // Age-gated (2× this runner's git timeout + 60s): a live
+        // invocation's broker dir is at most one git timeout old,
+        // so construction can never reap a dir still in use by a
+        // runner sharing this state_dir whose timeout is ≤ this
+        // runner's. Daemon runners share one Config timeout;
+        // helper runners use the /tmp shim state_dir, whose
+        // cred-tmp dirs are only created by shim-timeout
+        // runners. Best-effort: never fails construction.
         #[cfg(unix)]
         {
             let max_age = Duration::from_secs(timeout_seconds.saturating_mul(2).saturating_add(60));
