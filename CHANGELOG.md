@@ -615,6 +615,22 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/).
   caller awaits the tick future after cancel in both modes so
   one-shot finalization (cache flush, persistence) completes
   instead of being dropped at the cancel instant.
+- **A watched repo answering 404 no longer exits the daemon
+  (#833).** The labeled-issue poll aborted on the first repo
+  error, so one renamed/deleted slug (or a transient GitHub
+  404) escaped the tick as `GitHubApi` 404 and the long-lived
+  loop exited immediately — every other watched repo stopped
+  being served, and a supervisor restart re-hit the same slug
+  on the first tick. A per-repo poll 404 now records a
+  `RepoNotFound` poll diagnostic for that repo and the poll
+  continues with the remaining watched repos (pages already
+  classified for the 404 repo stay in the outcome; a
+  mid-pagination 404 abandons only that repo's remaining
+  pages). `tick_error_exits` no longer treats `GitHubApi` 404
+  as an immediate-exit deterministic failure (401 unchanged);
+  any other escaping 404 warn-and-continues under the existing
+  60-minute continuous-error window. `docs/cli.md`'s exit
+  contract updated to match.
 - **OCI reviews now render USD spend like trusted-host runs.**
   The worker engine built its config from test defaults (no USD
   ceiling or rates), so OCI result meta stamped zero pooled /

@@ -197,10 +197,14 @@ pub const MAX_CONSECUTIVE_ERROR_WINDOW_SECS: u64 = 60 * 60;
 /// warn-and-continue: Terminal class (refuse-to-operate)
 /// and deterministic local failures (`StateCorrupt`,
 /// `StoreVersionUnsupported`, `Config`,
-/// `ConfigMissingSection`, and `GitHubApi` 401/404 —
-/// an unrecoverable credential or a resource that will
-/// not appear on retry) — retry cannot fix these, so
-/// surface them. Everything else
+/// `ConfigMissingSection`, and `GitHubApi` 401 — an
+/// unrecoverable credential retry cannot fix) — so
+/// surface them. A `GitHubApi` 404 is deliberately absent
+/// (#833): per-repo poll 404s are diagnosed per-repo
+/// inside the poll and never escape the tick, and any
+/// other escaping 404 is a warn-and-continue remote
+/// failure under the wall-clock window below, not a
+/// proven daemon-level dead resource. Everything else
 /// (transient Infrastructure — Worker,
 /// RateLimit (typed secondary limits included),
 /// Cancellation, other remote errors)
@@ -217,10 +221,7 @@ pub fn tick_error_exits(err: &CaduceusError) -> bool {
                 | CaduceusError::StoreVersionUnsupported { .. }
                 | CaduceusError::Config(_)
                 | CaduceusError::ConfigMissingSection { .. }
-                | CaduceusError::GitHubApi {
-                    status: 401 | 404,
-                    ..
-                }
+                | CaduceusError::GitHubApi { status: 401, .. }
         )
 }
 

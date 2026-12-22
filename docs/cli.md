@@ -68,7 +68,10 @@ A tick that fails transiently (for example a GitHub secondary rate limit,
 which the client types as a rate-limit outcome) is logged and the loop
 continues to the next paced iteration; only terminal
 (refuse-to-operate) or deterministic tick errors (corrupt state, bad
-config, GitHub 401/404) exit immediately, and a continuous 60-minute
+config, GitHub 401) exit immediately; a watched repo answering 404
+(renamed/deleted slug or transient GitHub 404) is diagnosed per-repo,
+does not stop polling the other watched repos, and does not exit the
+process. A continuous 60-minute
 streak of failed ticks also exits non-zero — so persistent failures
 surface instead of looping forever, at any poll interval. Any
 non-error tick outcome resets the streak. Cancellation (SIGINT/SIGTERM)
