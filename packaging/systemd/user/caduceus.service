@@ -1,0 +1,38 @@
+# Caduceus per-user service (packaged installs: RPM and deb).
+#
+# User-variant FHS layout (see GitHub #983):
+#   config     ~/.config/caduceus/config.yaml   (normal discovery; no pin)
+#   state      ~/.local/state/caduceus          (created by StateDirectory=)
+#   env file   ~/.config/caduceus/environment   (operator secrets, optional)
+#
+# Unlike the system unit this unit deliberately does NOT set
+# CADUCEUS_CONFIG, so the binary's normal resolution chain applies. The
+# shipped system config example under
+# /usr/share/doc/caduceus/examples/config.yaml pins absolute system paths;
+# copy it to ~/.config/caduceus/config.yaml and change state_dir to
+# ~/.local/state/caduceus (and log_path/workdir_base to match) before use.
+#
+# No systemd timer in v1: --loop is the primary mode.
+
+[Unit]
+Description=Caduceus review and ticket daemon (per-user)
+Documentation=https://github.com/jrpbuilds/caduceus/blob/main/docs/cli.md
+
+[Service]
+Type=simple
+WorkingDirectory=%h
+ExecStart=/usr/bin/caduceus run --loop
+EnvironmentFile=-%h/.config/caduceus/environment
+
+StateDirectory=caduceus
+PrivateTmp=yes
+
+Restart=on-failure
+RestartSec=5s
+
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=caduceus
+
+[Install]
+WantedBy=default.target

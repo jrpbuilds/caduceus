@@ -7,8 +7,8 @@ These requirements apply to human and automated contributors.
 - Keep this as one Rust crate producing the `caduceus` binary.
 - Keep Python in `tests/`.
 - Do not add top-level directories outside `.github/`, `docs/`,
-  `plugin-assets/`, `scripts/`, `src/`, and `tests/` without
-  approval.
+  `packaging/`, `plugin-assets/`, `scripts/`, `src/`, and `tests/`
+  without approval.
 - Do not commit generated files.
 
 ## Safety

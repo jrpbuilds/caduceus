@@ -1,0 +1,63 @@
+# Caduceus system configuration — packaged skeleton.
+#
+# Installed by the RPM (as %config(noreplace)) and the deb (as a conffile)
+# to /etc/caduceus/config.yaml, and also shipped read-only at
+# /usr/share/doc/caduceus/examples/config.yaml. Package upgrades never
+# overwrite this file once you edit it.
+#
+# This is the standalone shape: top-level keys, no `caduceus:` wrapper
+# (the wrapper is only for Hermes' own config.yaml). Unknown keys fail
+# config load, so keep edits to documented fields (docs/cli.md and
+# docs/auto-review.md). Secrets never belong in this file: put the GitHub
+# token in /etc/caduceus/environment instead (see that file).
+#
+# The system unit pins this path with CADUCEUS_CONFIG, so a missing file
+# is a hard error rather than a fall-through to per-user discovery.
+
+poll_interval_seconds: 120
+
+# Daemon state. StateDirectory=caduceus in the system unit creates this
+# directory owned by the caduceus service user. Never edit state files by
+# hand; use the caduceus queue/review/status commands.
+state_dir: /var/lib/caduceus
+log_path: /var/lib/caduceus/processor.log
+
+# Watched repositories live at <workdir_base>/<owner>/<repo>. Put local
+# clones (each with a working origin and non-interactive git credentials
+# for the caduceus user) under this directory.
+workdir_base: /var/lib/caduceus/projects
+
+# REQUIRED EDIT: owner/repo slugs to poll, e.g.
+# watched_repos:
+#   - example-org/example-repo
+watched_repos: []
+
+# REQUIRED EDIT: argv of your worker harness. Packaged installs ship no
+# Hermes plugin and no bridge script; point this at the harness you run
+# standalone installs with, e.g. a script you install under the state
+# directory. Standalone installs must set this explicitly.
+worker_command:
+  - python3
+  - /var/lib/caduceus/harness.py
+
+# Ticket workers run on the host by default. This acknowledgement is
+# required for trusted-host execution; remove it only when you switch to
+# OCI execution below.
+executor_mode: trusted_host
+reduced_containment_acknowledged: true
+
+# Auto-review of PRs requires OCI execution. To enable it, replace the
+# two lines above with this block (digest-pinned image required) and set
+# auto_review.enabled: true. See docs/auto-review.md.
+#
+# executor_mode: oci
+# sandbox:
+#   engine: docker            # or podman
+#   image: "caduceus-worker@sha256:<64 lowercase hex>"
+#   pull_policy: if_missing   # never | if_missing | always
+#   resources: { cpus: 2.0, memory_mb: 2048, pids: 256, tmpfs_mb: 256, shm_mb: 64 }
+#   network: none             # none | unrestricted (never host)
+#   pass_env: []              # exact names only; credential names refused at load
+#
+# auto_review:
+#   enabled: true

@@ -1,0 +1,55 @@
+# Caduceus system service (packaged installs: RPM and deb).
+#
+# Locked FHS layout (see GitHub #983):
+#   binary     /usr/bin/caduceus
+#   config     /etc/caduceus/config.yaml   (pinned via CADUCEUS_CONFIG below)
+#   state      /var/lib/caduceus           (created by StateDirectory=)
+#   env file   /etc/caduceus/environment   (operator secrets, optional)
+#
+# CADUCEUS_CONFIG is set explicitly so this unit never falls through to
+# per-user discovery (~/.config/caduceus/config.yaml) or the legacy Hermes
+# state default. The binary treats a missing CADUCEUS_CONFIG file as a hard
+# error, so deleting /etc/caduceus/config.yaml fails loudly instead of
+# silently picking up some other configuration.
+#
+# There is no systemd timer in v1: --loop is the primary mode and a timer
+# shipping alongside it would invite double-running the daemon.
+
+[Unit]
+Description=Caduceus review and ticket daemon
+Documentation=https://github.com/jrpbuilds/caduceus/blob/main/docs/cli.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=caduceus
+Group=caduceus
+WorkingDirectory=/var/lib/caduceus
+ExecStart=/usr/bin/caduceus run --loop
+
+# Operator-supplied environment (tokens live here, never in YAML).
+# The "-" prefix makes a missing file non-fatal; the shipped skeleton at
+# /etc/caduceus/environment explains what belongs in it.
+EnvironmentFile=-/etc/caduceus/environment
+# Deliberately after EnvironmentFile so the packaged config path always
+# wins over anything the env file sets. Operators may still override both
+# with a drop-in (systemctl edit caduceus).
+Environment=CADUCEUS_CONFIG=/etc/caduceus/config.yaml
+
+StateDirectory=caduceus
+UMask=0027
+PrivateTmp=yes
+ProtectSystem=strict
+ReadWritePaths=/var/lib/caduceus
+ProtectHome=yes
+
+Restart=on-failure
+RestartSec=5s
+
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=caduceus
+
+[Install]
+WantedBy=multi-user.target

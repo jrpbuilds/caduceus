@@ -1,0 +1,18 @@
+# Caduceus service environment — operator secrets for the system unit.
+#
+# Installed by the RPM (as %config(noreplace), mode 0600) and the deb
+# (as a conffile, mode 0600) to /etc/caduceus/environment. The system
+# unit reads it with EnvironmentFile=; keep real values root-only.
+#
+# systemd environment-file syntax: KEY=value per line, no quoting needed
+# for plain tokens, "#" starts a comment, no variable expansion.
+#
+# The GitHub API token (fine-grained PAT) used for polling, labels,
+# comments, and PRs. Git push uses the service user's SSH key or
+# credential helper instead — configure that separately, never reuse
+# this token for push.
+#CADUCEUS_GITHUB_TOKEN=
+#
+# Optional: GitHub App private key, only when the config file sets
+# github_app.private_key_env to this name.
+#CADUCEUS_GITHUB_APP_PRIVATE_KEY=
