@@ -1,20 +1,21 @@
 # Lab tests: ordered call taps, soak aggregation, and Track L
 
 This document describes the lab tests in this repository: what exists
-today, how they are performed locally, and how lab execution will be
-performed once Track L lands. It is the operator reference for the
+today, how they are performed locally, and how lab execution was designed to be performed under Track L
+(parked 2026-12-22 — no lab execution runs; see `caduceus-3.md`
+Phase 5). It is the operator reference for the
 H0-TAP ordered lab call taps (#871), the L2 soak runner and aggregator,
 and the Track L lab-image and lab-profile slices (#927/#928).
 
-Status at a glance (2026-12-21, Europe/London):
+Status at a glance (2026-12-22, Europe/London):
 
 | Surface | State |
 |---|---|
 | Ordered lab call taps (#871) | Landed on `main` via #937 (`a804fa9f`; gen-1 fix `32e6476c`) |
 | L2 soak runner + aggregator | On `main`; runner is env-gated and spends nothing by default |
-| Track L image (L1, #927) | Built on branch `cursor/labphp927-bf3b` (docker build + smoke PASS); Rust gate + PR slot owed; publish waits on the release tag (§4.1) |
-| Track L profiles (L2, #928) | **Gated / not yet live** — config schema only; no live profile may run yet (§4.2) |
-| Lab dispatch/execution (L3+) | **Not built** — no lab code on `main` today |
+| Track L image (L1, #927) | Merged via #942, unpublished — parked 2026-12-22, publish deferred (§4.1) |
+| Track L profiles (L2, #928) | Merged-inert via #943 — config schema only; parked, no live profile runs (§4.2) |
+| Lab dispatch/execution (L3+) | **Not shipped** — dispatch branch-only (PR #945, frozen); parked, nothing executes (§4) |
 
 Nothing in this document changes that: tap rows and soak rows are lab
 mechanics evidence only and never feed a production gate. Production
@@ -34,7 +35,7 @@ gate evidence still comes from the capture timing echoes (§2.3).
 - **Track L** — the Phase 5 verification lab proper (#780): L1 lab
   image (#927), L2 daemon lab profiles (#928), then dispatch and
   golden-path slices. The L0 elaboration landed as #935
-  (`origin/main` @ `d5216b23`); the build slices below remain gated.
+  (`origin/main` @ `d5216b23`); the build slices below remain gated. Parked 2026-12-22 (merged-dormant substrate; see `caduceus-3.md` Phase 5).
 
 ## 2. What exists today
 

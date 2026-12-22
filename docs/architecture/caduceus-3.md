@@ -1686,23 +1686,44 @@ fires.
 ---
 ## Phase 5 — OCI verification lab
 
-Status: **Elaborated** (Jake rulings 2026-12-21 Europe/London;
-recommended defaults adopted — see Decision-log amendments).
-Goal: run trusted, daemon-configured verification (target test suite
-and deterministic repro) inside OCI containment, returning only a
-validated envelope, so findings can be checked against executed
-evidence — without ever executing PR-head-supplied commands,
-credentials, or state. Lab commands come from daemon config only
-(R32), never PR-head.
+Status: **Parked — lab execution dormant** (Jake pivot
+2026-12-22 Europe/London, superseding the elaboration rulings of
+2026-12-21 where they conflict — see Decision-log amendments).
+Goal (parked): the trusted verification lab below was designed to
+run target test suites and deterministic repro inside OCI
+containment, returning only a validated envelope, so findings
+could be checked against executed evidence — without ever
+executing PR-head-supplied commands, credentials, or state.
+**While parked, no lab execution runs in the daemon, and the
+canonical execution config is GitHub Actions, not daemon
+config:** execution — on revival, and for the optional R37
+attribution route — is a base-supplied GitHub Actions workflow
+running jobs in digest-pinned stock GitHub runner/container
+images by default (bespoke `caduceus-lab` image only if Q3
+ticks publish-anyway, §5); Caduceus consumes check-run
+evidence and executes nothing itself for lab purposes. The daemon `lab:` profile
+schema (L2) and two-phase dispatcher (L3) are dormant and
+superseded as the canonical path by this framing. Revival
+requires a recorded Jake ruling re-arming the entry gate
+(§ Entry gate); until then Track L acceptance is the dormant
+state itself (§ Acceptance), not a live golden-path run.
 
 Terms used in this section (first-use definitions): a **lab
 profile** is daemon-config-owned per-repo lab configuration (image,
-setup/test commands, resource ceilings, effort); **two-phase
+setup/test commands, resource ceilings, effort) — dormant while
+parked, superseded as execution config by Actions workflows;
+**two-phase
 dispatch** is setup (network) → test (offline) → optional
-repro@base; **LabResult** is the versioned lab envelope returned
-through the validated envelope path; the **golden path** is the one
+repro@base — dormant branch-only, superseded as canonical
+dispatch by Actions base+head jobs; **LabResult** is the versioned lab envelope returned
+through the validated envelope path — dormant, and under the
+Actions framing check-run evidence is consumed natively
+instead; the **golden path** is the one
 named private-client PHP client pinned as the v1 verification
-target. The verification lab is distinct from the L2 soak
+target. **Parked/dormant** means merged substrate with no runtime
+consumer: profiles may validate at load, but no dispatch is wired,
+no LabResult is produced by runtime paths, and no lab image is
+published unless separately ruled. The verification lab is distinct from the L2 soak
 programme (`lab_soak_test.rs` arms measure engine priority
 ordering; the lab runs target tests/repro).
 
@@ -1722,10 +1743,19 @@ ordering; the lab runs target tests/repro).
 
 ### Frozen facts (verified at `ae70fd2c` at this gate)
 
-- No lab code on main: no `LabResult`, `lab_fork_policy`, `caduceus-lab`,
-  `phase_timings_ms`, or `exec_*` lab-envelope fields in `src/`
-  (grep-verified). The H5b seam is a Phase 4 spec row only; L4
-  lands the fields and their fill.
+- Lab substrate merged dormant (park, 2026-12-22): `caduceus-lab`
+  image assets + publish job (#927, #942), daemon lab profiles
+  incl. `lab_fork_policy` (#928, #943), and the `LabResult`
+  envelope incl. `phase_timings_ms` / `exec_*` fields (#930,
+  #944) are on main. Two-phase dispatch (L3) exists only on
+  its rebased builder branch (`cursor/lab929-rebase-e1a1`, PR
+  #945 draft) and is unwired; its single end-state sequence is
+  park-comment → close-not-planned → branch deletion at removal
+  (§3). Canonical execution config
+  while parked is GitHub Actions (workflow + digest-pinned
+  container image; Caduceus consumes check-run evidence,
+  executes nothing itself) — the daemon profile/dispatcher
+  substrate is dormant and superseded as the canonical path.
 - Minimal H5a provenance stamps landed (`4affe543`):
   assembling-process `worker_binary_sha256` + acquired
   `image_digest`; `CAPTURE_SCHEMA_VERSION = 15`. Full H5a landed
@@ -1745,11 +1775,20 @@ ordering; the lab runs target tests/repro).
 
 - R33 ruled: separate deny-by-default `lab_fork_policy`
   (decide-at-5.2 note closed).
-- R36 Accepted: per-profile daemon-config default; allowlisted
-  rerun may raise to `high`; allowlist in daemon config (never
-  repo content), raise echoed in LabResult + capture.
-- R38 Accepted: `caduceus-lab`, amd64-only v1, digest-pinned,
-  pull-policy reuse; multi-arch deferred explicitly.
+- R36 Accepted 2026-12-21; **parked 2026-12-22**: per-profile
+  daemon-config default stands (config-only, inert); allowlisted
+  rerun raise to `high` (L6) not built while dormant — under the
+  Actions framing there is no daemon effort consumer, so any
+  future effort echo would ride workflow/check-run output, not
+  daemon allowlist machinery. Revival re-ratifies.
+- R38 Accepted 2026-12-21; **parked 2026-12-22**: `caduceus-lab`
+  image + CI merged dormant; amd64-only + digest-pin stand.
+  Publish at `v3.0.0` is tick-dependent (Q3): stock
+  digest-pinned runner/container images are the default
+  Actions image source, so the bespoke publish is an optional
+  enhancement Jake ticks publish-anyway for; otherwise the
+  image assets are removal candidates with the substrate
+  (RPL-9).
 - R32/R34/R35/R37/R39/R40 ratified unchanged; elaborated in the
   Decision register below.
 - #780 prerequisite correction: the dedicated
@@ -1763,20 +1802,24 @@ ordering; the lab runs target tests/repro).
 No Track L build slice opens until its row holds. Ruled in
 principle means the shape is decided and only the named value is
 outstanding; unbounded execution stays excluded until values land.
+**While parked (2026-12-22) this gate is frozen:** no Track L
+slice opens and no row is pursued until a revival ruling re-arms
+it in order (E4 name, then the E7 lab leg).
 
 | # | Criterion | Status |
 |---|---|---|
 | E1 | Elaboration accepted into this living spec (Jake tick) | **Met by ruling** (2026-12-21 Europe/London; this section lands it) |
-| E2 | #743 flip soaked: ≥3 clean post-fix admissions, rollback rehearsal record, #703 conditions dispositioned | Open — approved 2026-12-21, evidence pending on #743 |
+| E2 | #743 flip soaked: ≥3 clean post-fix admissions, rollback rehearsal record, #703 conditions dispositioned | **Met except #703 leg** — soak + rehearsal legs met 2026-12-21 (sign-off on #743); #703 conditions disposition carried, not verified in this amendment; gate retired by the park regardless |
 | E3 | Spend bounds: per-phase walls/ceilings per lab run bounding worst-case cost | **Met** — setup 600 s / test 1800 s / repro 1800 s per lab run, no global cap; required at load with no invented defaults beyond these (recorded on #928 comment 7924499782, 2026-12-21 Europe/London) |
-| E4 | Golden-path client pinned by name | Ruled in principle — TODO(JAKE): client repo name |
+| E4 | Golden-path client pinned by name | **Parked** — client named (`Barkway-app/app`) but golden path parked; name no longer owed/worked while dormant, re-used or re-named only on revival |
 | E5 | R33 fork-lab policy ruled | **Met** — separate deny-by-default `lab_fork_policy` |
-| E6 | H5b lab-envelope seam fields exist to fill | Open — L4 lands fields as its first commit, then fills them |
-| E7 | GHCR publish path live with a real digest for the lab substrate | Partial — review-reference `v3` pushed 2026-12-20 (digest `sha256:2465c656…`); canonical publish at release tag — TODO(JAKE): tag string |
+| E6 | H5b lab-envelope seam fields exist to fill | **Met (fields)** — L4 landed the envelope (#944); the dispatch fill remains unbuilt and is deferred to revival |
+| E7 | GHCR publish path live with a real digest for the lab substrate | **Split by the park** — worker leg unchanged (review-reference `v3` live; canonical publish at release tag — TODO(JAKE): tag string); lab leg tick-dependent: `caduceus-lab` unpublished at `v3.0.0` unless Jake ticks publish-anyway for Actions consumption, otherwise deferred to revival |
 
 #780 prerequisites, re-read: (1) GHCR path — met for the
 review-reference image only; canonical `caduceus-worker` publish
-(#705) still owed at the tag. (2) Dedicated worker key —
+(#705) still owed at the tag; `caduceus-lab` publish parked
+2026-12-22 (not at `v3.0.0`). (2) Dedicated worker key —
 superseded by #817 one-key reuse (`33d8c22`); no equal-at-load
 refusal when unset; no mint required unless isolation is wanted.
 (3) #743 flip completed 2026-12-20 and soaked — flip done,
@@ -1795,13 +1838,13 @@ Train H table); Track P is publish/proof.
 
 | Step | What | Where | Size | Acceptance |
 |---|---|---|---|---|
-| L0 (landed by this section) | This elaboration: objectives, entry gate, slices, register, sequencing, revisits | `docs/architecture/caduceus-3.md` | S | Ruled text matches #780/#857/#705/#858/#925/#743/#851 decision records; TODO(JAKE) values explicit at landing, none invented (E3 since filled from #928 comment 7924499782; E4/E7 values remain owed) |
-| L1 — PHP lab image | `caduceus-lab` amd64-only v1: PHP runtime + Composer + git on a pinned base digest, digest-pinned, pull-policy reuse (R38); published via the GHCR path with manifest annotations (coordinate with #857 W1, do not duplicate); no private-repo credentials in image (R40) | lab image assets + release workflow; contract test | M | Clean-store pull of the pinned digest succeeds; entrypoint/user/env contract pins pass; annotation assert passes at first tagged publish; plain `docker push` documented non-canonical |
-| L2 — Daemon lab profiles | Daemon-config lab profile schema: image digest ref, setup/test commands (daemon config only — load-time refusal for PR-head-sourced commands, R32), per-phase wall ceilings (E3: setup 600 s / test 1800 s / repro 1800 s, no global cap), effort default (R36), network phases; `lab_fork_policy` deny-by-default separate knob (R33); OCI image ref required at load — no in-process fallback (R41) | daemon config + lab profile types; tests | M | PR-head command sourcing refused at load (pin); fork PR without `lab_fork_policy` enable gets no lab run (pin); profile-less repo attempts no dispatch; ceilings default-deny when unset |
-| L3 — Two-phase dispatch | Setup container (network: dependency fetch per profile) → test container (offline, no egress route) → optional repro@base (trusted profile test at base vs head, R37); no single-phase path exists in code (R34); setup failure short-circuits with an error row, never partial silent success | lab dispatch alongside executor; tests | M | Test phase has no egress (pin); base-vs-head repro divergence attributable by digest echo or labelled `inconclusive`; setup failure produces error row in call order |
-| L4 — LabResult + H5b seam fill | Versioned lab envelope: `exec_outcome`, `exec_exit_code`, `exec_duration_ms` per phase, stdout/stderr sha256 over scrubbed text + scrubbed byte lengths (raw lengths never persisted), `image_digest` (null only under in-process lab), named `phase_timings_ms` keys {prep, finder, verifier, synth} (never B3 evidence); first commit lands H5b fields + decode pins (unpaid Phase 4 row), later commits fill from L3; old lab rows decode (serde-default) | lab envelope (soak rows); executor tail validation; tests | M | Old rows decode; digests only, never raw output (pin); malformed envelope rejected at intake, never persisted; UA construction-site registry pin incl. checks client (H5b remainder) |
-| L5 — Golden path | Pinned private-client PHP golden path (name TODO(JAKE): see Entry gate E4) end-to-end: profile → two-phase dispatch → LabResult → finding evidence; full suite v1, no subsetting (R39); public-registry deps only, no credentials (R40) | golden-path profile + dogfood record | M | Golden-path run recorded on #780 with validated LabResult per phase; over-ceiling fixture returns error row (kill path, never silent drop); soak of golden path recorded before phase exit |
-| L6 — Effort + repro hardening | Effort per R36: per-profile config default; allowlisted rerun may raise to `high`, echoed in LabResult + capture; deterministic repro v1 environment-pinned (image + lockfile digests echoed where present); flaky repro labelled `inconclusive`, never forced | lab config + dispatch; tests | S–M | Non-allowlisted raise refused (pin); raise echo present on allowlisted rerun; repro repeatability pin on fixture (same inputs ⇒ same outcome label) |
+| L0 (landed by this section) | This elaboration: objectives, entry gate, slices, register, sequencing, revisits | `docs/architecture/caduceus-3.md` | S | Ruled text matches #780/#857/#705/#858/#925/#743/#851 decision records; TODO(JAKE) values explicit at landing, none invented (E3 since filled from #928 comment 7924499782; E4/E7 lab leg parked 2026-12-22, worker leg tag string still owed) |
+| L1 — PHP lab image (**merged dormant**) | `caduceus-lab` amd64-only v1: PHP runtime + Composer + git on a pinned base digest, digest-pinned, pull-policy reuse (R38); publish job coded in the release workflow (annotations per #857 pattern); publish at `v3.0.0` tick-dependent (Q3) — stock digest-pinned runner/container images are the default Actions image source, so bespoke publish is an optional enhancement Jake ticks publish-anyway for, otherwise these assets are removal candidates under Q6/RPL-9; no private-repo credentials in image (R40) | lab image assets + release workflow; contract test | M | Dormant acceptance met: entrypoint/user/env contract pins pass in CI; plain `docker push` documented non-canonical. Deferred to revival (or to the tag, if Q3 ticks publish-anyway): clean-store pull of the published digest; annotation assert at first tagged publish |
+| L2 — Daemon lab profiles (**merged dormant, superseded as execution config**) | Daemon-config lab profile schema: image digest ref, setup/test commands (daemon config only — load-time refusal for PR-head-sourced commands, R32), per-phase wall ceilings (E3: setup 600 s / test 1800 s / repro 1800 s, no global cap), effort default (R36), network phases; `lab_fork_policy` deny-by-default separate knob (R33); OCI image ref required at load — no in-process fallback (R41). **Superseded as the canonical execution config by GitHub Actions workflows while parked** (base-supplied workflow + digest-pinned stock container by default, bespoke `caduceus-lab` only under a Q3 publish-anyway tick; Caduceus consumes check runs, executes nothing itself); schema retained dormant until staged removal (Q6/RPL-9) — validates at load, drives nothing | daemon config + lab profile types; tests | M | Dormant acceptance met: PR-head command sourcing refused at load (pin); ceilings default-deny when unset. No dispatch consumer exists while parked |
+| L3 — Two-phase dispatch (**branch-only dormant, superseded**) | Setup container (network: dependency fetch per profile) → test container (offline, no egress route) → optional repro@base (trusted profile test at base vs head, R37); no single-phase path exists in code (R34); setup failure short-circuits with an error row, never partial silent success. Built on `cursor/lab929-rebase-e1a1` (PR #945 draft), **not on main** at the park ruling. **Superseded as canonical dispatch by Actions base+head jobs** (§2 form); do not merge as the canonical path. Single end-state sequence (§3): park-comment on #945 at freeze → close #945 `not_planned` (superseded) **before** #929 closes → branch deleted after the removal PR merges | lab dispatch alongside executor; tests | M | Dormant acceptance (branch): test phase has no egress (pin); divergence attributable or `inconclusive`; setup failure error row in call order. No tick hook in any case |
+| L4 — LabResult + H5b seam fill (**merged dormant, fill deferred**) | Versioned lab envelope: `exec_outcome`, `exec_exit_code`, `exec_duration_ms` per phase, stdout/stderr sha256 over scrubbed text + scrubbed byte lengths (raw lengths never persisted), `image_digest` (null only under in-process lab), named `phase_timings_ms` keys {prep, finder, verifier, synth} (never B3 evidence); fields + decode pins landed (#944); the fill from L3 dispatch is **not built** and deferred — under the Actions framing check-run evidence is consumed natively, so the fill is required only if a revival ruling re-adopts the envelope; envelope itself is a removal candidate under Q6/RPL-9; old lab rows decode (serde-default) until removal | lab envelope (soak rows); executor tail validation; tests | M | Dormant acceptance met: old rows decode; digests only, never raw output (pin); malformed envelope rejected at intake, never persisted; UA construction-site registry pin incl. checks client (H5b remainder) |
+| L5 — Golden path (**parked, not built**) | Pinned private-client PHP golden path (named: `Barkway-app/app` — see Entry gate E4) end-to-end: profile → two-phase dispatch → LabResult → finding evidence; full suite v1, no subsetting (R39); public-registry deps only, no credentials (R40). Under the Actions framing its revival form is a workflow in the golden repository (base-supplied, §2) whose check runs Caduceus consumes | golden-path profile + dogfood record | M | **Not applicable while parked.** The golden path was the lab's sole consumer; with nothing acting on verdicts, no live run is owed. Revival reinstates this row (name already given) |
+| L6 — Effort + repro hardening (**parked, not built**) | Effort per R36: per-profile config default; allowlisted rerun may raise to `high`, echoed in LabResult + capture; deterministic repro v1 environment-pinned (image + lockfile digests echoed where present); flaky repro labelled `inconclusive`, never forced. Under the Actions framing the daemon allowlist/echo machinery is unnecessary (effort, if ever wanted, rides workflow/check output) | lab config + dispatch; tests | S–M | **Not applicable while parked.** Design packet in the project store preserves the daemon-side shape should a revival ruling ever want it |
 
 #### Track H-tail — Phase 4 retagged cohort
 
@@ -1823,7 +1866,7 @@ Train H table); Track P is publish/proof.
 
 | Slice | Gate / acceptance |
 |---|---|
-| P-ANN — #857 annotations | Both images: manifest annotations (created/version/revision/source/title/description/base.name/base.digest/licenses), post-push assert on the published digest, OCI (buildx) manual-push docs. Ruled 2026-12-21: SBOM explicitly deferred (`sbom: false` + in-workflow record; SLSA provenance already attaches); `created` derived from `SOURCE_DATE_EPOCH`. Code lands pre-tag; first real assert + pin update at first annotated publish — TODO(JAKE): tag string |
+| P-ANN — #857 annotations | Both images: manifest annotations (created/version/revision/source/title/description/base.name/base.digest/licenses), post-push assert on the published digest, OCI (buildx) manual-push docs. Ruled 2026-12-21: SBOM explicitly deferred (`sbom: false` + in-workflow record; SLSA provenance already attaches); `created` derived from `SOURCE_DATE_EPOCH`. Code lands pre-tag; first real assert + pin update at first annotated publish — TODO(JAKE): tag string. **Lab leg tick-dependent (park 2026-12-22):** stock digest-pinned runner/container images are the default Actions image source, so the bespoke leg runs at `v3.0.0` only if Q3 ticks publish-anyway (annotation assert + pin exactly as written); otherwise the leg defers to revival and the image assets become removal candidates (Q6/RPL-9). Worker-image scope unchanged |
 | P-PUB — #705 canonical publish | Ruled 2026-12-21: proceed on shipped `caduceus-worker` name, no rename. First-ever `publish-worker` run is the next tag (unproven until assert passes); documented `sandbox.image` pin updated from the real digest in the same publish change; no placeholder remains on updated surfaces |
 | P-DOG — #858 dogfood readback | Enablement approved 2026-12-21 (operational hold lifted). Acceptance: happy-path create→complete + one supersession, API readback (id, conclusion, head SHA) recorded on #858; sticky-first ordering unchanged |
 | P-SOAK — #743 close-out | Approved 2026-12-21 as required evidence: ≥3 clean post-fix admissions, rollback rehearsal record, #703 conditions — recorded on #743; blocks E2 |
@@ -1833,18 +1876,20 @@ Train H table); Track P is publish/proof.
 
 | ID | Ruling | Consequence |
 |---|---|---|
-| R32 Lab commands | Daemon config only v1; never PR-head (ratified) | L2 load-time refusal for PR-head-sourced commands, pinned |
-| R33 Fork lab | Separate deny-by-default `lab_fork_policy` (ruled 2026-12-21) | Fork lab exposure independent of `allow_fork_prs`; L2/L3 admission checks the lab knob |
-| R34 Lab network | Two-phase only (ratified) | No single-phase dispatch path in code; test phase offline by construction |
-| R35 Lab cache | No cache mount v1; no shared cache (ratified) | Setup fetches fresh per run under E3 ceilings; revisit needs poisoning analysis + recorded amendment |
-| R36 Lab effort | Per-profile daemon-config default; allowlisted rerun may raise to `high` (ruled 2026-12-21) | Allowlist in daemon config only; raise echoed in LabResult + capture (L6 pins) |
-| R37 Repro | Deterministic v1: trusted profile test at base vs head (ratified) | Same pinned image both sides; divergence digest-attributable or `inconclusive` |
-| R38 Lab image | `caduceus-lab`, amd64-only v1, digest-pinned, pull-policy reuse (ruled 2026-12-21) | Test-execution image distinct from review worker image; multi-arch deferred |
-| R39 Lab suite | Full suite v1; separate lab resources (ratified) | Lab ceilings are profile fields, never drawn from review-engine budgets |
-| R40 Private deps | Unsupported v1 (ratified) | Golden path uses public-registry deps only; needing private deps is out of v1 scope by name, never a silent failure |
+| R32 Lab commands | Daemon config only v1; never PR-head (ratified); **parked 2026-12-22** | Execution config canonical form is the base-supplied GitHub Actions workflow + digest-pinned container image (§2); the daemon `lab:` schema's load-time refusal for PR-head-sourced commands stands dormant — validation only, nothing executes |
+| R33 Fork lab | Separate deny-by-default `lab_fork_policy` (ruled 2026-12-21); **parked 2026-12-22** | Fork lab exposure independent of `allow_fork_prs`; L2/L3 admission checks the lab knob; no admission call site runs while parked |
+| R34 Lab network | Two-phase only (ratified); **parked 2026-12-22** | No single-phase dispatch path in code; test phase offline by construction — structural rules stand for revival, dormant until then |
+| R35 Lab cache | No cache mount v1; no shared cache (ratified); **parked 2026-12-22** | Setup fetches fresh per run under E3 ceilings; revisit needs poisoning analysis + recorded amendment |
+| R36 Lab effort | Per-profile daemon-config default; allowlisted rerun may raise to `high` (ruled 2026-12-21); **parked 2026-12-22** | Allowlist was to live in daemon config only, echo in LabResult + capture (L6 pins) — machinery not built and not pursued while parked; under the Actions framing any future effort echo rides workflow/check output, not daemon machinery |
+| R37 Repro | Deterministic v1: trusted profile test at base vs head (ratified); **parked 2026-12-22 — Actions form pending Jake tick (Q2)** | Daemon route dormant with L3. If ticked (§2): base-supplied Actions workflow runs the trusted test at head and merge-base SHAs in two jobs under the same pinned image; Caduceus consumes check-run evidence and executes nothing itself; divergence attributable by job digests or labelled `inconclusive` |
+| R38 Lab image | `caduceus-lab`, amd64-only v1, digest-pinned, pull-policy reuse (ruled 2026-12-21); **parked 2026-12-22** | Test-execution image distinct from review worker image; multi-arch deferred; image merged dormant; publish at `v3.0.0` tick-dependent (Q3: stock digest-pinned images are the default Actions source, bespoke publish-anyway is an optional tick) |
+| R39 Lab suite | Full suite v1; separate lab resources (ratified); **parked 2026-12-22** | Lab ceilings are profile fields, never drawn from review-engine budgets — dormant; Actions jobs share hosted-runner resources, so the separate-resources clause applies only if daemon execution is ever revived |
+| R40 Private deps | Unsupported v1 (ratified); **parked 2026-12-22** | Golden path uses public-registry deps only; needing private deps is out of v1 scope by name, never a silent failure — dormant; Actions route: fork jobs receive no secrets by platform default and executing jobs must not be granted credentials by workflow design (§2) |
 
 R41 stands touched only as noted in L2 (OCI required iff lab
-enabled; deletion remains Phase 6).
+enabled; deletion remains Phase 6). Parked 2026-12-22 with
+Track L: the OCI-required-iff-lab-enabled clause is dormant
+(config validation only) until revival.
 
 ### Sequencing and dependencies
 
@@ -1859,9 +1904,14 @@ enabled; deletion remains Phase 6).
    full H5a (landed #938; dogfood proof remains). Conditional
    cohort (#862–#868, H1-ON) only on its
    recorded numbers — no cohort PR opens on issue-body deps alone.
-4. Track L (L1–L6) after Entry gate E2, E3 values, E4 name, E6;
-   lab field names come from the H5b row — #860 must not pre-spend
-   them outside L4.
+4. Track L **parked 2026-12-22**: L1/L2/L4 merged dormant, L3
+   branch-only dormant, L5/L6 not built. Revival (recorded Jake
+   ruling) re-arms the entry gate in order — E4 name, then the
+   E7 lab leg at a tag — before any new Track L build opens;
+   lab field names remain L4's (H5b row) — #860 must not
+   pre-spend them outside L4.
+   Execution config on any revival is GitHub Actions-first (§2);
+   the daemon dispatcher is not re-armed unless separately ruled.
 5. Publish track at the release tag: #857 assert + #705 publish +
    pin update are one moment; workflow/docs code merges ahead of
    it. #858 readback and #743 evidence are operator records, not
@@ -1883,10 +1933,28 @@ enabled; deletion remains Phase 6).
 Phase 5 closes when: (i) the golden path runs live under a lab
 profile returning a validated LabResult (per-phase `exec_*`,
 scrubbed digests/lengths, `image_digest`, named `phase_timings_ms`)
-with evidence on #780; (ii) containment pins green (no credential/
+with evidence on #780 — **not required while Track L is parked
+(2026-12-22)**: the park ruling replaces (i) with the dormant
+acceptance in the Track L table, and revival reinstates (i)
+verbatim; check-run attribution evidence (§2) does not satisfy
+(i), which was written for the golden path specifically;
+(ii) containment pins green (no credential/
 state in lab containers, envelope-only return, raw output never
-persisted); (iii) every lab run executed under recorded E3
-ceilings, over-ceiling fixture proving the kill/error-row path;
+persisted) — standing invariants restated for the Actions
+framing: no lab containers run while parked; on the Actions
+route the only evidence return path is check-run evidence
+consumed natively for display/record (informational only,
+never a gate input, §2 integrity label), and the LabResult
+envelope-only return is retired with the dispatcher;
+(iii) every lab run executed under recorded E3
+ceilings, over-ceiling fixture proving the kill/error-row path —
+vacuous while parked (no daemon lab run executes); on the
+Actions route execution bounds are the workflow's
+`timeout-minutes` and job limits (workflow-owned, not E3
+ceilings), and the L3 over-ceiling kill fixture is retired
+with the branch. Neither (ii)'s nor (iii)'s restatement is a
+phase-exit requirement until a revival ruling reinstates
+daemon execution;
 (iv) inherited tails dispositioned — B3 verdict once (#925), each
 of #862–#868 arm/decline/`unmeasurable` on its numbers, full H5a
 dogfood proof per regime (#860), #858 readback, #857 assert + pin
