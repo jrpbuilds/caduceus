@@ -16,8 +16,7 @@ These requirements apply to human and automated contributors.
 ## Safety
 
 - Never edit daemon state, claim files, or transcripts directly. Use the
-  commands in the [State-Recovery wiki
-  page](https://github.com/jrpbuilds/caduceus/wiki/State-Recovery).
+  commands in the [State-Recovery docs page](docs/state-recovery.md).
 - Never commit operator-generated prompt files or directories.
 - Do not add `todo!()`, `unimplemented!()`, or new `unsafe` production code.
 

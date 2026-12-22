@@ -8,7 +8,7 @@
   <a href="https://github.com/jrpbuilds/caduceus/releases/latest"><img alt="Latest release" src="https://img.shields.io/github/v/release/jrpbuilds/caduceus?color=7C3AED&label=version"></a>
   <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-blue"></a>
   <a href="https://github.com/jrpbuilds/caduceus/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/jrpbuilds/caduceus/actions/workflows/ci.yml/badge.svg"></a>
-  <a href="https://github.com/jrpbuilds/caduceus/wiki"><img alt="Docs" src="https://img.shields.io/badge/docs-wiki-2ea44f"></a>
+  <a href="https://github.com/jrpbuilds/caduceus/tree/main/docs"><img alt="Docs" src="https://img.shields.io/badge/docs-2ea44f"></a>
 </p>
 
 > A Hermes plugin that auto-reviews pull requests in an OCI sandbox and
@@ -67,7 +67,7 @@ cd caduceus
 cargo build --release --locked
 install -m 0755 target/release/caduceus ~/.local/bin/caduceus
 # config: ~/.config/caduceus/config.yaml under `caduceus:`
-# schema: https://github.com/jrpbuilds/caduceus/wiki/Configuration
+# schema: docs/configuration.md
 ```
 
 Standalone installs **must** set `worker_command` explicitly. The Hermes plugin
@@ -103,7 +103,7 @@ without a digest-pinned `sandbox.image`. Check with `caduceus doctor`.
 
 Details:
 [docs/certification/oci-certification.md](docs/certification/oci-certification.md),
-[wiki Configuration](https://github.com/jrpbuilds/caduceus/wiki/Configuration).
+[Configuration](docs/configuration.md).
 
 ## 60-second orientation
 
@@ -131,7 +131,7 @@ Details:
 ## Keys you need
 
 Full schema:
-[wiki Configuration](https://github.com/jrpbuilds/caduceus/wiki/Configuration).
+[Configuration](docs/configuration.md).
 Unknown keys fail config load (`deny_unknown_fields`).
 
 - `watched_repos` — `owner/repo` list. Each needs a local clone under
@@ -167,20 +167,17 @@ caduceus setup [--dry-run]            # minimal non-secret config
 
 Flags, exits, and `hermes caduceus` wrappers: [docs/cli.md](docs/cli.md).
 
-## Operator manual (wiki)
+## Operator manual
 
-- [Home](https://github.com/jrpbuilds/caduceus/wiki/Home)
-- [Installation](https://github.com/jrpbuilds/caduceus/wiki/Installation)
-- [Configuration](https://github.com/jrpbuilds/caduceus/wiki/Configuration)
-- [Auto Review](https://github.com/jrpbuilds/caduceus/wiki/Auto-Review)
-  — also [docs/auto-review.md](docs/auto-review.md)
-- [The Bridge](https://github.com/jrpbuilds/caduceus/wiki/The-Bridge)
-- [State Recovery](https://github.com/jrpbuilds/caduceus/wiki/State-Recovery)
-- [Troubleshooting](https://github.com/jrpbuilds/caduceus/wiki/Troubleshooting)
-- [FAQ](https://github.com/jrpbuilds/caduceus/wiki/FAQ)
-- [Migration](https://github.com/jrpbuilds/caduceus/wiki/Migration) —
-  also [docs/migration.md](docs/migration.md)
-- [CLI reference](docs/cli.md) (in-repo)
+- [Installation](docs/installation.md)
+- [Configuration](docs/configuration.md)
+- [Auto Review](docs/auto-review.md)
+- [The Bridge](docs/the-bridge.md)
+- [State Recovery](docs/state-recovery.md)
+- [Troubleshooting](docs/troubleshooting.md)
+- [FAQ](docs/faq.md)
+- [Migration](docs/migration.md)
+- [CLI reference](docs/cli.md)
 
 Worker transcripts: `<state_dir>/runs/<run_id>.log` (stdout+stderr, capped by
 `transcript_max_bytes`).
@@ -195,7 +192,7 @@ Worker transcripts: `<state_dir>/runs/<run_id>.log` (stdout+stderr, capped by
 - Worktrees: `worktree-gc`.
 
 Playbook:
-[State Recovery](https://github.com/jrpbuilds/caduceus/wiki/State-Recovery).
+[State Recovery](docs/state-recovery.md).
 
 ## What it is not
 

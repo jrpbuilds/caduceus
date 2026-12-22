@@ -27,7 +27,7 @@ respective maintainers.
 
 Treat Caduceus state, claims, transcripts, configuration, and credentials as
 sensitive operational data. Follow the recovery procedures in
-[State-Recovery](https://github.com/jrpbuilds/caduceus/wiki/State-Recovery);
+[State-Recovery](docs/state-recovery.md);
 do not edit daemon-owned state files directly.
 
 The public-comment filter is a security-relevant control. Report any bypass that
