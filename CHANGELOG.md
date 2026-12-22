@@ -8,6 +8,16 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/).
 
 ### Added
 
+- **Stale credential temp-dir reaping (#834).** `GitRunner`
+  construction now best-effort reaps `<state_dir>/cred-tmp/`
+  subdirectories left by a predecessor killed mid-invocation
+  (SIGKILL/power loss prevented `CredentialFiles::drop` from
+  running, leaving a live token file at rest): only ULID-named
+  dirs older than 2× the git timeout + 60 s are removed, one
+  `cred_tmp_reaped` log event fires when anything is reaped,
+  and foreign entries (non-ULID names, files, symlinks) are
+  never touched.
+
 - **Engine default flipped to `in_process` (§2.5 cutover).**
   Absent `auto_review.engine` now resolves to the in-process
   engine (was `oci`); explicit `engine: oci` remains

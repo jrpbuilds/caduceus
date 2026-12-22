@@ -354,3 +354,168 @@ async fn credential_files_live_in_daemon_private_cred_tmp() {
         "no credential files or dirs leak after the invocation: {leftovers:?}"
     );
 }
+
+// ---------- stale cred-tmp reaping (#834) ----------
+
+#[cfg(unix)]
+const REAP_TEST_ULID: &str = "01AN4Z07BY79KA1307SR9X4MV3";
+#[cfg(unix)]
+const REAP_TEST_ULID_ALT: &str = "01AN4Z07BY79KA1307SR9X4MV4";
+
+#[cfg(unix)]
+fn seed_cred_tmp_dir(root: &std::path::Path, name: &str) -> std::path::PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = root.join("cred-tmp").join(name);
+    std::fs::create_dir_all(&dir).expect("seed cred dir");
+    // Mirror create_cred_tmp_dir: owner-only parent (the reaper
+    // refuses a group/other-accessible parent).
+    std::fs::set_permissions(
+        dir.parent().expect("cred-tmp parent"),
+        std::fs::Permissions::from_mode(0o700),
+    )
+    .expect("seed parent mode");
+    std::fs::write(dir.join("caduceus-credtoken-1-0"), "ghp_seed").expect("seed token file");
+    dir
+}
+
+#[cfg(unix)]
+#[test]
+fn reap_zero_threshold_reaps_ulid_dir_huge_threshold_keeps_it() {
+    use caduceus::worktree::git_runner::reap_stale_cred_tmp_for_tests;
+    use std::time::Duration;
+
+    let root = tempdir("reap-thresholds");
+    let dir = seed_cred_tmp_dir(&root, REAP_TEST_ULID);
+    assert_eq!(
+        reap_stale_cred_tmp_for_tests(&root, Duration::from_secs(365 * 86_400)),
+        0,
+        "fresh dir survives a huge threshold"
+    );
+    assert!(dir.exists(), "dir kept under huge threshold");
+    assert_eq!(
+        reap_stale_cred_tmp_for_tests(&root, Duration::ZERO),
+        1,
+        "zero threshold reaps the stale ULID dir"
+    );
+    assert!(!dir.exists(), "dir reaped under zero threshold");
+}
+
+#[cfg(unix)]
+#[test]
+fn reap_leaves_foreign_entries_and_missing_parent_alone() {
+    use caduceus::worktree::git_runner::reap_stale_cred_tmp_for_tests;
+    use std::time::Duration;
+
+    let root = tempdir("reap-foreign");
+    let parent = root.join("cred-tmp");
+    let foreign_dir = seed_cred_tmp_dir(&root, "keep-me-not-ulid");
+    let plain_file = parent.join("plain.txt");
+    std::fs::write(&plain_file, "x").expect("seed plain file");
+    let target = tempdir("reap-symlink-target");
+    let link = parent.join(REAP_TEST_ULID_ALT);
+    std::os::unix::fs::symlink(&target, &link).expect("seed symlink");
+
+    assert_eq!(reap_stale_cred_tmp_for_tests(&root, Duration::ZERO), 0);
+    assert!(foreign_dir.exists(), "non-ULID dir untouched");
+    assert!(plain_file.exists(), "regular file untouched");
+    assert!(
+        link.symlink_metadata().is_ok(),
+        "ULID-named symlink untouched (never followed)"
+    );
+    assert!(target.exists(), "symlink target untouched");
+
+    let bare = tempdir("reap-missing-parent");
+    assert_eq!(
+        reap_stale_cred_tmp_for_tests(&bare, Duration::ZERO),
+        0,
+        "missing cred-tmp parent is a no-op"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn runner_construction_preserves_fresh_cred_dir() {
+    // Production threshold (2× git timeout + 60s) must never
+    // reap a just-created dir — the live-invocation protection
+    // the age rule exists for. Reaping at construction is
+    // pinned positively by the next test.
+    let root = tempdir("reap-construction");
+    let cfg = Config::test_defaults(&root);
+    let dir = seed_cred_tmp_dir(&cfg.state_dir, REAP_TEST_ULID);
+    let _runner = GitRunner::new(&cfg);
+    assert!(
+        dir.exists(),
+        "fresh cred dir survives runner construction (production age gate)"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn runner_construction_reaps_stale_cred_dir() {
+    // Positive construction-path pin: a ULID dir older than
+    // the production gate is reaped by `GitRunner::new` itself
+    // — deleting the construction call must fail this test.
+    // The second dir sits 60s inside the gate and must
+    // survive, pinning the gate from below too. The gate comes
+    // from the production helper seam, so the zero-timeout
+    // fallback cannot drift from `with_allowlist`.
+    use caduceus::worktree::git_runner::cred_tmp_reap_max_age_for_tests;
+    use std::time::{Duration, SystemTime};
+
+    let root = tempdir("reap-construction-stale");
+    let cfg = Config::test_defaults(&root);
+    let gate = cred_tmp_reap_max_age_for_tests(cfg.git_timeout_seconds);
+    let stale = seed_cred_tmp_dir(&cfg.state_dir, REAP_TEST_ULID);
+    let borderline = seed_cred_tmp_dir(&cfg.state_dir, REAP_TEST_ULID_ALT);
+    let now = SystemTime::now();
+    for (dir, age) in [
+        (&stale, gate + Duration::from_secs(3600)),
+        (&borderline, gate - Duration::from_secs(60)),
+    ] {
+        let file = std::fs::File::open(dir).expect("open seeded dir");
+        file.set_modified(now - age).expect("backdate seeded dir");
+    }
+    let _runner = GitRunner::new(&cfg);
+    assert!(
+        !stale.exists(),
+        "stale cred dir reaped at runner construction"
+    );
+    assert!(
+        borderline.exists(),
+        "cred dir inside production gate survives construction"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn reap_refuses_untrusted_parent() {
+    use caduceus::worktree::git_runner::reap_stale_cred_tmp_for_tests;
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::Duration;
+
+    // Symlinked parent: a pre-planted cred-tmp link (helper
+    // runners root state_dir at the shared /tmp) must not
+    // redirect the reaper outside the state dir.
+    let root = tempdir("reap-parent-symlink");
+    std::fs::create_dir_all(&root).expect("seed root");
+    let target = tempdir("reap-parent-target");
+    let planted = target.join(REAP_TEST_ULID);
+    std::fs::create_dir_all(&planted).expect("seed planted dir");
+    std::fs::write(planted.join("caduceus-credtoken-1-0"), "ghp_seed").expect("seed token file");
+    std::os::unix::fs::symlink(&target, root.join("cred-tmp")).expect("plant parent symlink");
+    assert_eq!(reap_stale_cred_tmp_for_tests(&root, Duration::ZERO), 0);
+    assert!(planted.exists(), "symlink target untouched");
+
+    // Group/other-accessible parent: production creates 0700;
+    // anything wider is refused rather than walked.
+    let root2 = tempdir("reap-parent-mode");
+    let dir = seed_cred_tmp_dir(&root2, REAP_TEST_ULID);
+    std::fs::set_permissions(
+        root2.join("cred-tmp"),
+        std::fs::Permissions::from_mode(0o755),
+    )
+    .expect("widen parent");
+    assert_eq!(reap_stale_cred_tmp_for_tests(&root2, Duration::ZERO), 0);
+    assert!(dir.exists(), "dir under wide parent untouched");
+}

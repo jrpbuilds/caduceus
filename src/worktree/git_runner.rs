@@ -3,7 +3,11 @@ mod credentials;
 mod drain;
 mod run;
 
+#[cfg(unix)]
+pub use credentials::reap_stale_cred_tmp_for_tests;
 pub use drain::{cap_text_for_tests, redact_and_cap_for_tests};
+#[cfg(unix)]
+pub use run::cred_tmp_reap_max_age_for_tests;
 pub use run::{
     GitOutput, GitOutputRaw, GitRunner, DEFAULT_INHERITED_ALLOWLIST, DENIED_INHERITED_VARS,
     GIT_OUTPUT_BYTE_CAP,

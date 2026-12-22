@@ -12,6 +12,8 @@ use crate::infra::error::{scrub, CaduceusError, CaduceusResult};
 use crate::review::RepositoryId;
 
 use super::command::build_command;
+#[cfg(unix)]
+use super::credentials::reap_stale_cred_tmp;
 use super::credentials::InvocationCredential;
 use super::drain::{await_git_child, cap_text, redact_and_cap, Outcome};
 
@@ -21,6 +23,33 @@ pub const GIT_OUTPUT_BYTE_CAP: usize = 32 * 1024;
 
 /// Timeout fallback for a zero config (contract requires `> 0`).
 const DEFAULT_GIT_TIMEOUT_SECONDS: u64 = 300;
+
+/// Production staleness gate for the cred-tmp reaper (#834):
+/// twice the effective git timeout plus 60s. Takes the
+/// already-resolved timeout (zero-config fallback applied by
+/// the caller / test seam) so the gate can never diverge from
+/// the timeout the runner enforces.
+#[cfg(unix)]
+fn cred_tmp_reap_max_age(effective_timeout_seconds: u64) -> Duration {
+    Duration::from_secs(
+        effective_timeout_seconds
+            .saturating_mul(2)
+            .saturating_add(60),
+    )
+}
+
+/// Test seam: applies the zero-config fallback, then computes
+/// the gate via `cred_tmp_reap_max_age`.
+#[cfg(unix)]
+#[doc(hidden)]
+pub fn cred_tmp_reap_max_age_for_tests(cfg_timeout_seconds: u64) -> Duration {
+    let timeout = if cfg_timeout_seconds == 0 {
+        DEFAULT_GIT_TIMEOUT_SECONDS
+    } else {
+        cfg_timeout_seconds
+    };
+    cred_tmp_reap_max_age(timeout)
+}
 
 /// Canonical GitHub credential names (`src/worker/worker_contract.rs`):
 /// injected, and scrubbed from the inherited environment so a
@@ -142,6 +171,21 @@ impl GitRunner {
         let seeded_token = cfg.github_token.clone();
         let app_provider = app_provider_from_config(cfg);
         let app_configured = cfg.github_app.is_some();
+        // Reap credential temp dirs orphaned by a killed
+        // predecessor (#834): Drop cannot run under SIGKILL, so
+        // a mid-invocation kill leaves a live token file at rest.
+        // Age-gated (2× this runner's git timeout + 60s): a live
+        // invocation's broker dir is at most one git timeout old,
+        // so construction can never reap a dir still in use by a
+        // runner sharing this state_dir whose timeout is ≤ this
+        // runner's. Daemon runners share one Config timeout;
+        // helper runners use the /tmp shim state_dir, whose
+        // cred-tmp dirs are only created by shim-timeout
+        // runners. Best-effort: never fails construction.
+        #[cfg(unix)]
+        {
+            reap_stale_cred_tmp(&cfg.state_dir, cred_tmp_reap_max_age(timeout_seconds));
+        }
         Self {
             inner: Arc::new(GitRunnerInner {
                 timeout: Duration::from_secs(timeout_seconds),
