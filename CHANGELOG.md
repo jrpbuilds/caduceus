@@ -611,8 +611,10 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/).
   escalation now lives in a spawned watcher owning the signal
   streams, so it survives the listener future being dropped
   (e.g. the caller's `select!` completing on the tick arm)
-  instead of depending solely on the cancellation token; the
-  post-cancel grace wait (and `ESCALATE_GRACE`) is gone.
+  instead of depending solely on the cancellation token. The
+  caller awaits the tick future after cancel in both modes so
+  one-shot finalization (cache flush, persistence) completes
+  instead of being dropped at the cancel instant.
 - **OCI reviews now render USD spend like trusted-host runs.**
   The worker engine built its config from test defaults (no USD
   ceiling or rates), so OCI result meta stamped zero pooled /

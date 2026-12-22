@@ -326,7 +326,9 @@ impl Pool {
     /// If the deadline expires first, the outstanding-permit
     /// count is logged here: the pool tracks permits, not run
     /// ids, and the caller manages lease cancellation (#878).
-    pub async fn drain(&self) {
+    /// Returns true when the deadline expired with permits still
+    /// outstanding.
+    pub async fn drain(&self) -> bool {
         {
             let mut draining = self.draining.lock().expect("draining lock");
             *draining = true;
@@ -347,7 +349,8 @@ impl Pool {
             }
         }
 
-        if (held.len() as u32) < max_permits {
+        let timed_out = (held.len() as u32) < max_permits;
+        if timed_out {
             tracing::warn!(
                 event = "pool_drain_timed_out",
                 outstanding_permits = max_permits - held.len() as u32,
@@ -356,6 +359,7 @@ impl Pool {
         }
 
         // Permits drop here, restoring capacity; the draining flag stays set.
+        timed_out
     }
 
     pub fn state(&self) -> PoolState {

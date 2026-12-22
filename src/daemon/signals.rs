@@ -149,6 +149,9 @@ pub async fn wait_for_signal_on(
 /// Returns after the cancel; the spawned watcher keeps owning
 /// the signal streams, so a second signal escalates to
 /// self-SIGKILL even if the caller drops this future (#878).
+/// Callers await the tick future after this returns so it can
+/// observe the cancellation and finish finalization instead of
+/// being dropped at the cancel instant.
 pub async fn listen(pool: Arc<Pool>, cancellation: CancellationToken) -> std::io::Result<()> {
     #[cfg(unix)]
     {
@@ -200,8 +203,11 @@ pub async fn listen_on(
 
     // The pool logs its own drain timeout (with the outstanding
     // permit count); there are no timed-out run ids to surface.
-    pool.drain().await;
-    info!("worker pool drain completed");
+    if pool.drain().await {
+        warn!("worker pool drain timed out; runs may still be in flight");
+    } else {
+        info!("worker pool drain completed");
+    }
 
     info!("cancelling tick after drain");
     cancellation.cancel();

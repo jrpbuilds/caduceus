@@ -63,7 +63,7 @@ async fn drain_with_no_active_workers_completes_immediately() {
     assert_eq!(pool.state(), PoolState::Idle);
 
     // WHEN drain is triggered
-    pool.drain().await;
+    assert!(!pool.drain().await, "idle drain must not report a timeout");
 
     // THEN it completes immediately
     assert_eq!(pool.state(), PoolState::Draining);
@@ -110,7 +110,10 @@ async fn drain_timeout_when_workers_exceed_deadline() {
 
     // WHEN drain is triggered — the worker holds the only permit
     // for longer than the drain timeout
-    pool.drain().await;
+    assert!(
+        pool.drain().await,
+        "drain must report timeout while a permit is still held"
+    );
 
     // THEN drain returns immediately (timeout was 0s) while the
     // worker is still in-flight — the drain didn't wait long enough
@@ -141,5 +144,8 @@ async fn drain_waits_for_in_flight_permit_despite_free_slot() {
     );
 
     drop(p1);
-    drain_handle.await.unwrap();
+    assert!(
+        !drain_handle.await.unwrap(),
+        "drain that completes after release must not report a timeout"
+    );
 }
