@@ -1351,7 +1351,18 @@ fn status_renderers_neutralize_control_chars_in_state_derived_text() {
     // (gen-1 coverage warning): next_head, pool_state, every
     // live-worker string, doctor verdict + disk-class names.
     // A Unicode payload additionally pins U+2028/U+202E handling.
-    let unicode_payload = "boom\u{2028}phases: done\u{202e}fake";
+    // Every code point `is_terminal_hostile` guards, separated
+    // by letters so neutralization is observable as `?` runs.
+    let unicode_payload = "a\u{00ad}b\u{0600}c\u{0601}d\u{0602}e\u{0603}f\u{0604}g\u{0605}h\u{061c}i\u{06dd}j\u{070f}k\u{0890}l\u{0891}m\u{08e2}n\u{180e}o\u{200b}p\u{200c}q\u{200d}r\u{200e}s\u{200f}t\u{2028}u\u{2029}v\u{202a}w\u{202b}x\u{202c}y\u{202d}z\u{202e}A\u{2060}B\u{2061}C\u{2062}D\u{2063}E\u{2064}F\u{2066}G\u{2067}H\u{2068}I\u{2069}J\u{206a}K\u{206b}L\u{206c}M\u{206d}N\u{206e}O\u{206f}P\u{feff}Q\u{fff9}R\u{fffa}S\u{fffb}T";
+    const HOSTILE: &[char] = &[
+        '\u{00ad}', '\u{0600}', '\u{0601}', '\u{0602}', '\u{0603}', '\u{0604}', '\u{0605}',
+        '\u{061c}', '\u{06dd}', '\u{070f}', '\u{0890}', '\u{0891}', '\u{08e2}', '\u{180e}',
+        '\u{200b}', '\u{200c}', '\u{200d}', '\u{200e}', '\u{200f}', '\u{2028}', '\u{2029}',
+        '\u{202a}', '\u{202b}', '\u{202c}', '\u{202d}', '\u{202e}', '\u{2060}', '\u{2061}',
+        '\u{2062}', '\u{2063}', '\u{2064}', '\u{2066}', '\u{2067}', '\u{2068}', '\u{2069}',
+        '\u{206a}', '\u{206b}', '\u{206c}', '\u{206d}', '\u{206e}', '\u{206f}', '\u{feff}',
+        '\u{fff9}', '\u{fffa}', '\u{fffb}',
+    ];
     report.next_head = Some(payload.to_string());
     report.pool_state = Some(unicode_payload.to_string());
     report.live_workers = vec![LiveWorker {
@@ -1388,13 +1399,17 @@ fn status_renderers_neutralize_control_chars_in_state_derived_text() {
         plain.contains("spoofed"),
         "payload text stays visible, neutralized:\n{plain}"
     );
-    for hostile in ['\u{2028}', '\u{202e}', '\u{200b}', '\u{feff}'] {
+    for hostile in HOSTILE {
         assert!(
-            !plain.contains(hostile),
+            !plain.contains(*hostile),
             "plain renderer leaked U+{:04X}:\n{plain:?}",
-            hostile as u32
+            *hostile as u32
         );
     }
+    assert!(
+        plain.contains("a?b?c"),
+        "Unicode payload neutralized to visible '?':\n{plain}"
+    );
 
     let interactive = render_human_styled(&report, None, DisplayStyle::INTERACTIVE, 80);
     assert!(
@@ -1410,10 +1425,13 @@ fn status_renderers_neutralize_control_chars_in_state_derived_text() {
         "interactive renderer allowed a spoofed line:\n{interactive}"
     );
     assert!(interactive.contains("spoofed"));
-    assert!(
-        !interactive.contains('\u{2028}') && !interactive.contains('\u{202e}'),
-        "interactive renderer leaked a Unicode separator/bidi control:\n{interactive:?}"
-    );
+    for hostile in HOSTILE {
+        assert!(
+            !interactive.contains(*hostile),
+            "interactive renderer leaked U+{:04X}:\n{interactive:?}",
+            *hostile as u32
+        );
+    }
 
     // Corrupt-state diagnostic text goes through the same pass.
     let diagnostic = StatusDiagnostic::CorruptState {

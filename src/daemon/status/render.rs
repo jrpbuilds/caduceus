@@ -67,10 +67,10 @@ pub fn render_human_styled(
 /// renderers and can carry ANSI/OSC escape sequences. Each
 /// C0/C1/DEL control char (`char::is_control`), Unicode
 /// line/paragraph separator (U+2028/U+2029 — line-oriented
-/// consumers split on these), and bidi/format control
-/// (U+200B–U+200F, U+202A–U+202E, U+2060–U+2064, U+2066–U+2069,
-/// U+FEFF) becomes `?` — visible, and the value stays
-/// single-line with no visual reordering.
+/// consumers split on these), and Cf format/bidi control
+/// (zero-width, embedding/override/isolate, invisible-math,
+/// Arabic letter mark, BOM) becomes `?` — visible, and the
+/// value stays single-line with no visual reordering.
 pub(super) fn neutralize_controls(value: &str) -> String {
     value
         .chars()
@@ -79,22 +79,37 @@ pub(super) fn neutralize_controls(value: &str) -> String {
 }
 
 /// Characters that must not reach a terminal or line-oriented
-/// output verbatim: Cc controls, Zl/Zp separators, and Cf
-/// bidi/format controls. Ranges are the Unicode Cf blocks
-/// covering zero-width, embedding/override, isolate, and
-/// invisible-math format characters.
+/// output verbatim: Cc controls, Zl/Zp separators, and the Cf
+/// format ranges (Unicode general category Cf as of the
+/// pinned Unicode version, enumerated because std has no
+/// general-category query).
 fn is_terminal_hostile(c: char) -> bool {
     c.is_control()
         || matches!(
             c,
-            '\u{200B}'..='\u{200F}'
+            '\u{00AD}'
+                | '\u{0600}'..='\u{0605}'
+                | '\u{061C}'
+                | '\u{06DD}'
+                | '\u{070F}'
+                | '\u{0890}'..='\u{0891}'
+                | '\u{08E2}'
+                | '\u{180E}'
+                | '\u{200B}'..='\u{200F}'
                 | '\u{2028}'
                 | '\u{2029}'
                 | '\u{202A}'..='\u{202E}'
                 | '\u{2060}'..='\u{2064}'
-                | '\u{2066}'..='\u{2069}'
+                | '\u{2066}'..='\u{206F}'
                 | '\u{FEFF}'
+                | '\u{FFF9}'..='\u{FFFB}'
         )
+}
+
+/// Neutralize a path-shaped field the way the renderers print
+/// it (`Path::display()`), returning a sanitized `PathBuf`.
+fn neutralize_path(path: &Path) -> PathBuf {
+    PathBuf::from(neutralize_controls(&path.display().to_string()))
 }
 
 fn neutralized_counts(counts: BTreeMap<String, u64>) -> BTreeMap<String, u64> {
@@ -115,7 +130,7 @@ pub(super) fn neutralized(
     diagnostic: Option<&StatusDiagnostic>,
 ) -> (StatusReport, Option<StatusDiagnostic>) {
     let mut report = report.clone();
-    report.state_dir = PathBuf::from(neutralize_controls(&report.state_dir.display().to_string()));
+    report.state_dir = neutralize_path(&report.state_dir);
     report.phases = neutralized_counts(report.phases);
     report.review_phases = neutralized_counts(report.review_phases);
     if let Some(next_head) = &report.next_head {
@@ -135,9 +150,7 @@ pub(super) fn neutralized(
     for worker in &mut report.live_workers {
         worker.run_id = neutralize_controls(&worker.run_id);
         worker.issue = neutralize_controls(&worker.issue);
-        worker.transcript_path = PathBuf::from(neutralize_controls(
-            &worker.transcript_path.display().to_string(),
-        ));
+        worker.transcript_path = neutralize_path(&worker.transcript_path);
         worker.freshness = neutralize_controls(&worker.freshness);
     }
     report.diagnostics = report
@@ -156,11 +169,11 @@ pub(super) fn neutralized(
     }
     let diagnostic = diagnostic.map(|d| match d.clone() {
         StatusDiagnostic::CorruptState { path, message } => StatusDiagnostic::CorruptState {
-            path: PathBuf::from(neutralize_controls(&path.display().to_string())),
+            path: neutralize_path(&path),
             message: neutralize_controls(&message),
         },
         StatusDiagnostic::CorruptQueue { path, message } => StatusDiagnostic::CorruptQueue {
-            path: PathBuf::from(neutralize_controls(&path.display().to_string())),
+            path: neutralize_path(&path),
             message: neutralize_controls(&message),
         },
         other => other,
