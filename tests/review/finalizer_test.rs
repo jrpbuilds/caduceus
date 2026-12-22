@@ -18,6 +18,11 @@
 use caduceus::config::{Config, PublicationMode};
 use caduceus::github::{poll_pr_merge_status, Client, HttpCache};
 use caduceus::infra::logging::build_test_subscriber;
+use caduceus::review::engine::capture::{
+    assemble_capture, persist_capture, CaptureAssembly, CapturePersist, CapturePrepFacts,
+};
+use caduceus::review::engine::dedupe::TruncatedClusters;
+use caduceus::review::engine::finder::FinderOutcome;
 use caduceus::review::finalize::{
     EVENT_PUBLISHED, EVENT_PUBLISH_FAILED_RETRYABLE, EVENT_PUBLISH_STARTED,
 };
@@ -28,7 +33,7 @@ use caduceus::review::{
     backoff_delay, claim_for_publication, finalize_review, parse_review_result_any,
     DueFinalization, ExecutionStatus, FinalizeOutcome, Finding, PublicationState, RepositoryId,
     Review, ReviewResult, ReviewResultV2, ReviewState, ReviewTarget, ReviewV2, RunMeta, Severity,
-    Verdict, REVIEW_SCHEMA_VERSION, REVIEW_SCHEMA_VERSION_V2,
+    TokenUsage, Verdict, REVIEW_SCHEMA_VERSION, REVIEW_SCHEMA_VERSION_V2,
 };
 use caduceus::state::review::{ReviewHistoryRow, ReviewStore};
 use chrono::{DateTime, TimeZone, Utc};
@@ -2260,5 +2265,417 @@ async fn trusted_host_run_keeps_bare_engine_provenance() {
     assert!(
         !body.contains("caduceus-engine-3-oci"),
         "no -oci suffix for trusted-host runs:\n{body}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Spend persistence parity pin (display-audit option A): flipping
+// `auto_review.show_spend` changes only the published rendering —
+// the spend figures persisted in the capture file and the SQLite
+// history blob must be identical either way. One fabricated
+// spend-bearing native v3 run drives the real finalize
+// publication path and the real capture assembly+persist seams
+// under both setting values.
+// ---------------------------------------------------------------------------
+
+const SPEND_PIN_USD_CEILING_MICRO: u64 = 100_000;
+const SPEND_PIN_USD_POOLED_MICRO: u64 = 12_500;
+const SPEND_PIN_TOKEN_CEILING: u64 = 6_000_000;
+
+fn spend_pin_finder_row() -> TokenUsage {
+    TokenUsage {
+        prompt_tokens: Some(500),
+        completion_tokens: Some(60),
+        total_tokens: Some(560),
+        input_uncached: Some(370),
+        cache_read: Some(120),
+        cache_write: Some(10),
+        output_visible: Some(45),
+        reasoning: Some(15),
+        reported_charged_micro_usd: Some(4_500),
+        upstream_micro_usd: Some(4_000),
+        is_byok: Some(false),
+        legs_complete: true,
+        ..Default::default()
+    }
+}
+
+fn spend_pin_verifier_row() -> TokenUsage {
+    TokenUsage {
+        prompt_tokens: Some(300),
+        completion_tokens: Some(30),
+        total_tokens: Some(330),
+        input_uncached: Some(210),
+        cache_read: Some(80),
+        cache_write: Some(10),
+        output_visible: Some(22),
+        reasoning: Some(8),
+        reported_charged_micro_usd: Some(2_000),
+        upstream_micro_usd: Some(1_800),
+        is_byok: Some(true),
+        legs_complete: true,
+        ..Default::default()
+    }
+}
+
+fn spend_pin_synth_row() -> TokenUsage {
+    TokenUsage {
+        prompt_tokens: Some(100),
+        completion_tokens: Some(10),
+        total_tokens: Some(110),
+        input_uncached: Some(100),
+        cache_read: Some(0),
+        cache_write: Some(0),
+        output_visible: Some(9),
+        reasoning: Some(1),
+        reported_charged_micro_usd: None,
+        upstream_micro_usd: None,
+        is_byok: None,
+        legs_complete: false,
+        ..Default::default()
+    }
+}
+
+/// One spend-bearing native v3 run: pooled + per-stage token
+/// legs, per-rung USD splits, and presentation folds all carry
+/// distinct nonzero figures so a silently zeroed store fails.
+fn spend_pin_meta() -> caduceus::review::RunMetaV3 {
+    caduceus::review::RunMetaV3 {
+        engine_version: "caduceus-engine-3".to_string(),
+        finder_model: Some("finder-model".to_string()),
+        verifier_model: Some("verifier-model".to_string()),
+        synth_model: Some("synth-model".to_string()),
+        usage: Some(TokenUsage {
+            prompt_tokens: Some(900),
+            completion_tokens: Some(100),
+            total_tokens: Some(1_000),
+            input_uncached: Some(680),
+            cache_read: Some(200),
+            cache_write: Some(20),
+            output_visible: Some(76),
+            reasoning: Some(24),
+            reported_charged_micro_usd: Some(6_500),
+            upstream_micro_usd: Some(5_800),
+            is_byok: Some(false),
+            legs_complete: true,
+            ..Default::default()
+        }),
+        tool_calls: 9,
+        started_at: Some(Utc.with_ymd_and_hms(2026, 9, 7, 12, 0, 0).unwrap()),
+        finished_at: Some(Utc.with_ymd_and_hms(2026, 9, 7, 12, 0, 30).unwrap()),
+        migrated_from_schema_version: None,
+        rubric_version: None,
+        gate_ran: true,
+        lane_failures: vec![],
+        degraded_reason: None,
+        usage_calls_total: 3,
+        usage_prompt_n: 3,
+        usage_completion_n: 3,
+        usage_total_n: 3,
+        usd_ceiling_micro: SPEND_PIN_USD_CEILING_MICRO,
+        usd_pooled_micro: SPEND_PIN_USD_POOLED_MICRO,
+        usd_upstream_micro: 5_000,
+        usd_computed_micro: 4_500,
+        usd_estimated_micro: 3_000,
+        billed_equiv_tokens: Some(950),
+        billed_equiv_incomplete_n: 1,
+        counted_face_tokens: Some(1_000),
+        weighted_charged_tokens: Some(1_000),
+        cached_read_tokens: 200,
+        cached_read_incomplete_n: 1,
+        leg_weight_stage: "reporting".to_string(),
+        finder_usage: Some(spend_pin_finder_row()),
+        verifier_usage: Some(spend_pin_verifier_row()),
+        synth_usage: Some(spend_pin_synth_row()),
+        finder_usd_micro: Some(7_000),
+        verifier_usd_micro: Some(3_500),
+        synth_usd_micro: Some(2_000),
+    }
+}
+
+fn spend_pin_result() -> caduceus::review::ReviewResultV3 {
+    caduceus::review::ReviewResultV3 {
+        schema_version: caduceus::review::REVIEW_SCHEMA_VERSION_V3,
+        status: ExecutionStatus::Success,
+        review: Some(caduceus::review::ReviewV3 {
+            verdict: Verdict::Pass,
+            summary: "spend pin".to_string(),
+            findings: vec![],
+        }),
+        meta: spend_pin_meta(),
+    }
+}
+
+/// `cfg` with the `auto_review` block present and only
+/// `show_spend` varied (the `provenance_cfg` literal shape).
+fn spend_pin_cfg(mut cfg: Config, show_spend: bool) -> Config {
+    cfg.auto_review = Some(caduceus::config::AutoReviewConfig {
+        show_spend,
+        tool_batching: false,
+        checks_enabled: true,
+        min_display_confidence: None,
+        enabled: true,
+        draft_pull_requests: false,
+        rerun_command: "/caduceus review".to_string(),
+        fork_policy: None,
+        publication_mode: PublicationMode::Update,
+        engine: caduceus::config::ReviewEngine::InProcess,
+        require_ci_pass: false,
+        cancel_if_merged: true,
+        merge_poll_interval_seconds: 30,
+        token_ceiling: SPEND_PIN_TOKEN_CEILING,
+        budget_preset: caduceus::infra::config::BudgetPreset::Recommended,
+        limits: caduceus::infra::config::ExpertLimits::default(),
+        usd_ceiling_micro: None,
+        usd_rates: Default::default(),
+        usd_rate_sources: Default::default(),
+    });
+    cfg
+}
+
+/// Capture assembly inputs mirroring the engine call site: the
+/// same spend-bearing meta stamp, finder usage rows, synth row,
+/// and pooled/ceiling USD echoes.
+fn spend_pin_assembly<'a>(
+    meta: &'a caduceus::review::RunMetaV3,
+    finder: &'a FinderOutcome,
+    truncated: &'a TruncatedClusters,
+) -> CaptureAssembly<'a> {
+    CaptureAssembly {
+        run_id: "spendpin-run-1".to_string(),
+        meta_stamp: meta,
+        degraded: false,
+        degraded_reason: None,
+        finder_outcome: finder,
+        clusters: &[],
+        verified: &[],
+        decisions: &[],
+        truncated,
+        suspect_decode_failures: 0,
+        secret: None,
+        lane_usage: &[],
+        lane_failures: &[],
+        lane_skips: &[],
+        lane_loop_stats: &[],
+        review_token_ceiling: SPEND_PIN_TOKEN_CEILING,
+        bucket_token_wall: 0,
+        synth_outcome: Some("ok".to_string()),
+        synth_attempts: 1,
+        ceiling_pre_gate: false,
+        review_usd_ceiling_micro: SPEND_PIN_USD_CEILING_MICRO,
+        pooled_judged_micro_usd: SPEND_PIN_USD_POOLED_MICRO,
+        prep_facts: CapturePrepFacts::default(),
+        leg_weight_stage: "reporting".to_string(),
+        leg_weight_stamp: caduceus::review::engine::capture::LegWeightStamp::default(),
+        synth_usage_responses: vec![Some(spend_pin_synth_row())],
+        budget_preset: String::new(),
+        pull_request: PR,
+        head_sha: SHA.to_string(),
+        merge_base_sha: String::new(),
+        prep_timings: None,
+        verifier_ms: None,
+        synth_ms: None,
+        route_class: String::new(),
+    }
+}
+
+/// Every spend-bearing field of the history blob's meta.
+fn spend_pin_history_subset(result_json: &str) -> serde_json::Value {
+    let value: serde_json::Value = serde_json::from_str(result_json).expect("history blob parses");
+    let meta = &value["meta"];
+    serde_json::json!({
+        "usd_ceiling_micro": meta["usd_ceiling_micro"],
+        "usd_pooled_micro": meta["usd_pooled_micro"],
+        "usd_upstream_micro": meta["usd_upstream_micro"],
+        "usd_computed_micro": meta["usd_computed_micro"],
+        "usd_estimated_micro": meta["usd_estimated_micro"],
+        "finder_usd_micro": meta["finder_usd_micro"],
+        "verifier_usd_micro": meta["verifier_usd_micro"],
+        "synth_usd_micro": meta["synth_usd_micro"],
+        "usage": meta["usage"],
+        "finder_usage": meta["finder_usage"],
+        "verifier_usage": meta["verifier_usage"],
+        "synth_usage": meta["synth_usage"],
+        "usage_calls_total": meta["usage_calls_total"],
+        "usage_prompt_n": meta["usage_prompt_n"],
+        "usage_completion_n": meta["usage_completion_n"],
+        "usage_total_n": meta["usage_total_n"],
+        "counted_face_tokens": meta["counted_face_tokens"],
+        "weighted_charged_tokens": meta["weighted_charged_tokens"],
+        "cached_read_tokens": meta["cached_read_tokens"],
+        "cached_read_incomplete_n": meta["cached_read_incomplete_n"],
+        "billed_equiv_tokens": meta["billed_equiv_tokens"],
+        "billed_equiv_incomplete_n": meta["billed_equiv_incomplete_n"],
+    })
+}
+
+/// Every spend-bearing field of the capture file.
+fn spend_pin_capture_subset(text: &str) -> serde_json::Value {
+    let value: serde_json::Value = serde_json::from_str(text).expect("capture file parses");
+    serde_json::json!({
+        "pooled_judged_micro_usd": value["pooled_judged_micro_usd"],
+        "review_usd_ceiling_micro": value["review_usd_ceiling_micro"],
+        "review_token_ceiling": value["review_token_ceiling"],
+        "bucket_token_wall": value["bucket_token_wall"],
+        "pooled_finder_tokens": value["pooled_finder_tokens"],
+        "finder_usage_responses": value["finder_usage_responses"],
+        "verifier_usage_responses": value["verifier_usage_responses"],
+        "synth_usage_responses": value["synth_usage_responses"],
+        "finder_lane_usage_responses": value["finder_lane_usage_responses"],
+    })
+}
+
+#[tokio::test]
+async fn show_spend_flip_does_not_change_persisted_spend() {
+    let mut history_subsets = Vec::new();
+    let mut capture_subsets = Vec::new();
+    let mut bodies = Vec::new();
+    for show_spend in [false, true] {
+        let gh = MockGitHub::start().await;
+        mount_publish_open(&gh, 991).await;
+        let (client, cfg) = mock_client(&gh);
+        let cfg = spend_pin_cfg(cfg, show_spend);
+        assert_eq!(
+            caduceus::infra::config::show_spend(&cfg),
+            show_spend,
+            "flip resolves through the production getter"
+        );
+        let (store, _dir) = seeded_store(
+            if show_spend {
+                "fin-spendpin-on"
+            } else {
+                "fin-spendpin-off"
+            },
+            1,
+            PublicationState::Pending,
+        );
+        let result = spend_pin_result();
+        let seeded_blob = serde_json::to_string(&result).expect("seed blob serializes");
+        store
+            .append_history(ReviewHistoryRow {
+                review_run_id: "run-spendpin".to_string(),
+                repository: repository(),
+                pull_request: PR,
+                head_sha: SHA.to_string(),
+                review_generation: 1,
+                completed_at: Utc.with_ymd_and_hms(2026, 9, 7, 12, 0, 0).unwrap(),
+                result_json: seeded_blob.clone(),
+            })
+            .expect("seed spend-pin history");
+
+        let outcome = finalize_review(
+            &client,
+            &cfg,
+            &store,
+            &due(1),
+            now(),
+            &caduceus::review::check_lane::LaneContext::disabled_for_tests(),
+        )
+        .await
+        .expect("finalize succeeds");
+        assert_eq!(outcome, FinalizeOutcome::Published);
+
+        // The stored blob survives finalize byte-identical...
+        let rows = store
+            .history_for_pull_request(&repository(), PR)
+            .expect("history reads back");
+        let row = rows
+            .iter()
+            .find(|r| r.review_run_id == "run-spendpin")
+            .expect("seeded spend-pin row present");
+        assert_eq!(
+            row.result_json, seeded_blob,
+            "finalize never rewrites the stored blob (show_spend={show_spend})"
+        );
+        history_subsets.push(spend_pin_history_subset(&row.result_json));
+        bodies.push(posted_comment_body(&gh));
+
+        // ...and the capture persisted from the same meta stamp
+        // matches the per-review seam (`in_process` regime stamp).
+        let cap_root = tempdir("spendpin-capture");
+        let state = cap_root.join("state");
+        std::fs::create_dir_all(&state).expect("state dir");
+        let finder = FinderOutcome {
+            captures: vec![],
+            drops: vec![],
+            usage_responses: vec![Some(spend_pin_finder_row())],
+            model_used: "finder-model".to_string(),
+            tool_calls: 4,
+            degraded: None,
+            suspect_decode_failures: 0,
+            loop_stats: None,
+        };
+        let truncated = TruncatedClusters {
+            count: 0,
+            reason: "dedupe_cap_100",
+        };
+        let mut record = assemble_capture(spend_pin_assembly(&result.meta, &finder, &truncated));
+        record.execution_regime = Some("in_process".to_string());
+        let path = match persist_capture(&state, &record, "claim-spendpin") {
+            CapturePersist::Written(path) => path,
+            CapturePersist::Skipped(reason) => panic!("capture persist skipped: {reason}"),
+        };
+        let text = std::fs::read_to_string(&path).expect("capture file readable");
+        capture_subsets.push(spend_pin_capture_subset(&text));
+    }
+
+    // Persistence parity: identical spend fields in both stores
+    // under both setting values...
+    assert_eq!(
+        history_subsets[0], history_subsets[1],
+        "history spend parity"
+    );
+    assert_eq!(
+        capture_subsets[0], capture_subsets[1],
+        "capture spend parity"
+    );
+    // ...with the fabricated figures intact (no vacuous pin),
+    // while the published body alone flips its spend footer.
+    assert_eq!(
+        history_subsets[0]["usd_pooled_micro"],
+        serde_json::json!(12_500)
+    );
+    assert_eq!(
+        history_subsets[0]["finder_usd_micro"],
+        serde_json::json!(7_000)
+    );
+    assert_eq!(
+        history_subsets[0]["usage"]["total_tokens"],
+        serde_json::json!(1_000)
+    );
+    assert_eq!(
+        history_subsets[0]["finder_usage"]["cache_read"],
+        serde_json::json!(120)
+    );
+    assert_eq!(
+        capture_subsets[0]["pooled_judged_micro_usd"],
+        serde_json::json!(12_500)
+    );
+    assert_eq!(
+        capture_subsets[0]["review_usd_ceiling_micro"],
+        serde_json::json!(100_000)
+    );
+    assert_eq!(
+        capture_subsets[0]["finder_usage_responses"][0]["total_tokens"],
+        serde_json::json!(560)
+    );
+    assert_eq!(
+        capture_subsets[0]["synth_usage_responses"][0]["prompt_tokens"],
+        serde_json::json!(100)
+    );
+    assert!(
+        !bodies[0].contains("Spend & tokens"),
+        "spend-off body carries no spend footer:\n{}",
+        bodies[0]
+    );
+    assert!(
+        bodies[1].contains("Spend & tokens"),
+        "spend-on body carries the spend footer:\n{}",
+        bodies[1]
+    );
+    assert!(
+        bodies[1].contains("Cost $"),
+        "spend-on body carries the cost line:\n{}",
+        bodies[1]
     );
 }
