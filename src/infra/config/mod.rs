@@ -1477,7 +1477,7 @@ pub fn setup_config(config_dir: &Path, dry_run: bool) -> CaduceusResult<SetupRep
 ---
 poll_interval_seconds: 120
 # Required: set this to your worker entry point.
-worker_command: ["python3", "worker.py"]
+worker_command: ["python3", "/path/to/worker.py"]
 executor_mode: trusted_host
 reduced_containment_acknowledged: true
 "#;
