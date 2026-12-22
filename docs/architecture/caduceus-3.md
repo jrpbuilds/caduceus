@@ -1708,8 +1708,9 @@ ruled, starts fresh from this record — it does not resume
 dormant code, because none remains.
 
 The Track H-tail and Track P tables that follow this record
-are carried verbatim — they are Phase-4/publish records, not
-lab execution, and this removal does not touch them.
+are carried verbatim except the H-H5a row, updated for the
+#944 H5b remainder — they are Phase-4/publish records, not
+lab execution, and this removal does not otherwise touch them.
 
 #### Track H-tail — Phase 4 retagged cohort
 

@@ -96,7 +96,7 @@ Two traps worth recording:
   `[[test]] lab_taps_test` beside `lab_soak_test`; without it the new
   file silently does not build and a full gate can report a false
   green (in the #871 build this surfaced as a no-match filterset error
-  on the focused run — see §6).
+  on the focused run).
 - **Harness-only consumption.** Taps are not yet wired into the
   `lab_soak_test` row format or the H0 aggregator input (§2.5).
   Converting harness rows to aggregator rows is a trivial field
@@ -143,7 +143,7 @@ behaviour without taps, and the lab harness (§2.2) proves tap
 behaviour through `run_finder_loop_with_taps` over the identical
 loop body. Branches built against the brief trailing-parameter
 shape (`cursor/labtaps871-bf3b` @ `d114aba1`) need the rename on
-rebase (see §7).
+rebase.
 
 ### 2.5 L2 soak runner, aggregators, and the aggregator tap shape
 
