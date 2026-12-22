@@ -42,6 +42,68 @@ pub(crate) fn create_cred_tmp_dir(root: &Path) -> Option<PathBuf> {
     None
 }
 
+/// Reap stale per-invocation credential dirs under
+/// `<root>/cred-tmp/` left by invocations whose process died
+/// before `CredentialFiles::drop` could run (#834). Only
+/// subdirectories whose name parses as a ULID (i.e. created by
+/// `create_cred_tmp_dir`) and whose mtime is older than
+/// `max_age` are removed; foreign entries — non-ULID names,
+/// regular files, symlinks (file-type checks never follow) —
+/// are untouched. A missing `cred-tmp` parent is a no-op.
+/// Returns the number of dirs reaped (one log event when > 0).
+#[cfg(unix)]
+pub(crate) fn reap_stale_cred_tmp(root: &Path, max_age: std::time::Duration) -> usize {
+    let parent = root.join("cred-tmp");
+    let Ok(entries) = std::fs::read_dir(&parent) else {
+        return 0;
+    };
+    let mut reaped = 0usize;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        if ulid::Ulid::from_string(name).is_err() {
+            continue;
+        }
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if !file_type.is_dir() {
+            continue;
+        }
+        let Ok(metadata) = entry.metadata() else {
+            continue;
+        };
+        let Ok(modified) = metadata.modified() else {
+            continue;
+        };
+        let Ok(age) = modified.elapsed() else {
+            continue;
+        };
+        if age > max_age && std::fs::remove_dir_all(entry.path()).is_ok() {
+            reaped += 1;
+        }
+    }
+    if reaped > 0 {
+        tracing::warn!(
+            event = "cred_tmp_reaped",
+            count = reaped,
+            "reaped stale credential temp dirs from killed invocations"
+        );
+    }
+    reaped
+}
+
+/// Test seam (house `*_for_tests` pattern): threshold-
+/// parameterised entry to the stale-dir reaper so pins never
+/// need mtime backdating.
+#[cfg(unix)]
+#[doc(hidden)]
+pub fn reap_stale_cred_tmp_for_tests(root: &Path, max_age: std::time::Duration) -> usize {
+    reap_stale_cred_tmp(root, max_age)
+}
+
 /// Write `token` to a fresh 0600 file in the cred dir; the
 /// helper reads it and the caller deletes it after child exit.
 /// A file, not an inherited pipe fd: the helper runs under

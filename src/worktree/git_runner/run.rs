@@ -12,6 +12,8 @@ use crate::infra::error::{scrub, CaduceusError, CaduceusResult};
 use crate::review::RepositoryId;
 
 use super::command::build_command;
+#[cfg(unix)]
+use super::credentials::reap_stale_cred_tmp;
 use super::credentials::InvocationCredential;
 use super::drain::{await_git_child, cap_text, redact_and_cap, Outcome};
 
@@ -142,6 +144,19 @@ impl GitRunner {
         let seeded_token = cfg.github_token.clone();
         let app_provider = app_provider_from_config(cfg);
         let app_configured = cfg.github_app.is_some();
+        // Reap credential temp dirs orphaned by a killed
+        // predecessor (#834): Drop cannot run under SIGKILL, so
+        // a mid-invocation kill leaves a live token file at rest.
+        // Age-gated (2× git timeout + 60s) so a runner constructed
+        // while another invocation is live in this process can
+        // never reap its broker dir. Best-effort: never fails
+        // construction.
+        #[cfg(unix)]
+        {
+            let max_age =
+                Duration::from_secs(timeout_seconds.saturating_mul(2).saturating_add(60));
+            reap_stale_cred_tmp(&cfg.state_dir, max_age);
+        }
         Self {
             inner: Arc::new(GitRunnerInner {
                 timeout: Duration::from_secs(timeout_seconds),

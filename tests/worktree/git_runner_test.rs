@@ -354,3 +354,89 @@ async fn credential_files_live_in_daemon_private_cred_tmp() {
         "no credential files or dirs leak after the invocation: {leftovers:?}"
     );
 }
+
+// ---------- stale cred-tmp reaping (#834) ----------
+
+#[cfg(unix)]
+const REAP_TEST_ULID: &str = "01AN4Z07BY79KA1307SR9X4MV3";
+#[cfg(unix)]
+const REAP_TEST_ULID_SYMLINK: &str = "01AN4Z07BY79KA1307SR9X4MV4";
+
+#[cfg(unix)]
+fn seed_cred_tmp_dir(root: &std::path::Path, name: &str) -> std::path::PathBuf {
+    let dir = root.join("cred-tmp").join(name);
+    std::fs::create_dir_all(&dir).expect("seed cred dir");
+    std::fs::write(dir.join("caduceus-credtoken-1-0"), "ghp_seed").expect("seed token file");
+    dir
+}
+
+#[cfg(unix)]
+#[test]
+fn reap_zero_threshold_reaps_ulid_dir_huge_threshold_keeps_it() {
+    use caduceus::worktree::git_runner::reap_stale_cred_tmp_for_tests;
+    use std::time::Duration;
+
+    let root = tempdir("reap-thresholds");
+    let dir = seed_cred_tmp_dir(&root, REAP_TEST_ULID);
+    assert_eq!(
+        reap_stale_cred_tmp_for_tests(&root, Duration::from_secs(365 * 86_400)),
+        0,
+        "fresh dir survives a huge threshold"
+    );
+    assert!(dir.exists(), "dir kept under huge threshold");
+    assert_eq!(
+        reap_stale_cred_tmp_for_tests(&root, Duration::ZERO),
+        1,
+        "zero threshold reaps the stale ULID dir"
+    );
+    assert!(!dir.exists(), "dir reaped under zero threshold");
+}
+
+#[cfg(unix)]
+#[test]
+fn reap_leaves_foreign_entries_and_missing_parent_alone() {
+    use caduceus::worktree::git_runner::reap_stale_cred_tmp_for_tests;
+    use std::time::Duration;
+
+    let root = tempdir("reap-foreign");
+    let parent = root.join("cred-tmp");
+    let foreign_dir = seed_cred_tmp_dir(&root, "keep-me-not-ulid");
+    let plain_file = parent.join("plain.txt");
+    std::fs::write(&plain_file, "x").expect("seed plain file");
+    let target = tempdir("reap-symlink-target");
+    let link = parent.join(REAP_TEST_ULID_SYMLINK);
+    std::os::unix::fs::symlink(&target, &link).expect("seed symlink");
+
+    assert_eq!(reap_stale_cred_tmp_for_tests(&root, Duration::ZERO), 0);
+    assert!(foreign_dir.exists(), "non-ULID dir untouched");
+    assert!(plain_file.exists(), "regular file untouched");
+    assert!(
+        link.symlink_metadata().is_ok(),
+        "ULID-named symlink untouched (never followed)"
+    );
+    assert!(target.exists(), "symlink target untouched");
+
+    let bare = tempdir("reap-missing-parent");
+    assert_eq!(
+        reap_stale_cred_tmp_for_tests(&bare, Duration::ZERO),
+        0,
+        "missing cred-tmp parent is a no-op"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn runner_construction_preserves_fresh_cred_dir() {
+    // Production threshold (2× git timeout + 60s) must never
+    // reap a just-created dir — the live-invocation protection
+    // the age rule exists for. Reaping itself is pinned through
+    // the threshold-parameterised seam above.
+    let root = tempdir("reap-construction");
+    let cfg = Config::test_defaults(&root);
+    let dir = seed_cred_tmp_dir(&cfg.state_dir, REAP_TEST_ULID);
+    let _runner = GitRunner::new(&cfg);
+    assert!(
+        dir.exists(),
+        "fresh cred dir survives runner construction (production age gate)"
+    );
+}
