@@ -19,9 +19,6 @@
 //!    (annotations live on the manifest, not in config labels).
 //! 6. Both image READMEs document the buildx (OCI) manual publish
 //!    path and label plain `docker push` Docker-format/non-canonical.
-//!    Counts below are sliced to the two #857 jobs: the later
-//!    `publish-lab` job (#927) carries the same annotation pattern
-//!    under its own contract (`lab_image_contract_test`).
 //! 7. `created` derives from `SOURCE_DATE_EPOCH` (else the source
 //!    commit time), never the build wall clock (Q-P5-11).
 
@@ -60,19 +57,15 @@ fn count_occurrences(haystack: &str, needle: &str) -> usize {
 }
 
 /// The two #857 worker publish jobs' workflow text, concatenated.
-/// Whole-file counts cannot be used: `publish-lab` (#927) carries
-/// the same annotation/assert strings, so job-slice first.
+/// Whole-file counts span both jobs, so job-slice first.
 fn worker_jobs_text(workflow: &str) -> String {
-    let mut bounds: Vec<(usize, &str)> = ["publish", "publish-worker", "publish-lab"]
+    let mut bounds: Vec<(usize, &str)> = ["publish", "publish-worker"]
         .iter()
         .filter_map(|job| workflow.find(&format!("\n  {job}:\n")).map(|at| (at, *job)))
         .collect();
     bounds.sort_by_key(|(at, _)| *at);
     let mut text = String::new();
-    for (i, (at, job)) in bounds.iter().enumerate() {
-        if *job == "publish-lab" {
-            continue;
-        }
+    for (i, (at, _job)) in bounds.iter().enumerate() {
         let end = bounds.get(i + 1).map_or(workflow.len(), |(next, _)| *next);
         text.push_str(&workflow[*at..end]);
         text.push('\n');
@@ -179,19 +172,14 @@ fn assert_step_verifies_published_digest_before_echo() {
         workflow.contains("::error::"),
         "assert step must fail loudly with ::error:: on a missing annotation"
     );
-    // Per-job ordering: slice at the publish-worker boundary (and
-    // bound the worker job at publish-lab when present) so each
-    // job's assert is checked against its own echo/append steps
-    // (whole-file first occurrences are both in the reference job
-    // and would leave the worker job unchecked).
+    // Per-job ordering: slice at the publish-worker boundary so
+    // each job's assert is checked against its own echo/append
+    // steps (whole-file first occurrences are both in the
+    // reference job and would leave the worker job unchecked).
     let split_at = workflow
         .find("\n  publish-worker:\n")
         .expect("publish-worker job present");
-    let worker_end = workflow[split_at..]
-        .find("\n  publish-lab:\n")
-        .map_or(workflow.len(), |rel| split_at + rel);
     let (reference_job, worker_job) = workflow.split_at(split_at);
-    let worker_job = &worker_job[..worker_end - split_at];
     for (job, text, echo, append) in [
         (
             "publish",
