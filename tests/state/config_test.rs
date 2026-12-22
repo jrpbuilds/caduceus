@@ -343,13 +343,9 @@ fn empty_worker_command_in_standalone_install_is_rejected() {
         reduced_containment_acknowledged: true
         "#;
     let raw: RawConfig = serde_yaml::from_str(yaml).expect("yaml parses");
-    let err = Config::from_raw(raw, &ctx_standalone())
-        .expect_err("empty worker_command must fail");
+    let err = Config::from_raw(raw, &ctx_standalone()).expect_err("empty worker_command must fail");
     let msg = format!("{err:?}");
-    assert!(
-        msg.contains("worker_command is required"),
-        "got: {msg}"
-    );
+    assert!(msg.contains("worker_command is required"), "got: {msg}");
 }
 
 #[test]
@@ -818,12 +814,8 @@ fn missing_worker_command_in_standalone_install_is_a_config_error() {
     let err = Config::from_raw(raw, &ctx_standalone())
         .expect_err("standalone install without worker_command must fail");
     let msg = format!("{err:?}");
-    assert!(
-        msg.contains("worker_command is required"),
-        "got: {msg}"
-    );
+    assert!(msg.contains("worker_command is required"), "got: {msg}");
 }
-
 
 // Test helpers
 // api_base allowlist integration tests

@@ -112,7 +112,8 @@ fn explicit_missing_env_path_is_a_hard_error() {
     let root = tempdir("explicit-missing");
     let missing = root.join("does-not-exist.yaml");
     let err = with_dry_run(None, || {
-        Config::load_with_paths(Some(&missing), None).expect_err("missing $CADUCEUS_CONFIG must fail")
+        Config::load_with_paths(Some(&missing), None)
+            .expect_err("missing $CADUCEUS_CONFIG must fail")
     });
     let msg = format!("{err:?}");
     assert!(
@@ -135,7 +136,8 @@ fn explicit_env_malformed_yaml_is_a_hard_error() {
         "#,
     );
     let err = with_dry_run(None, || {
-        Config::load_with_paths(Some(&explicit), None).expect_err("malformed explicit YAML must fail")
+        Config::load_with_paths(Some(&explicit), None)
+            .expect_err("malformed explicit YAML must fail")
     });
     let msg = format!("{err:?}");
     assert!(

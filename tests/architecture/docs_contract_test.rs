@@ -67,7 +67,6 @@ fn matches_word(haystack: &str, needle: &str) -> bool {
     false
 }
 
-
 /// Extract every `Config` struct field name from `src/infra/config/mod.rs`.
 fn extract_daemon_config_fields(source: &str) -> BTreeSet<String> {
     let mut fields = BTreeSet::new();
@@ -143,7 +142,6 @@ fn extract_daemon_worker_env_names() -> BTreeSet<String> {
     }
     names
 }
-
 
 // ---------------------------------------------------------------------------
 // Test 1 — config fields
@@ -225,7 +223,6 @@ fn daemon_worker_emits_every_canonical_env_var() {
         "Daemon does not emit these canonical env vars: {missing:?}"
     );
 }
-
 
 /// The canonical union decomposes exactly into the issue-path set and
 /// the PR-path set — nothing else, nothing missing.
@@ -320,7 +317,6 @@ fn path_fixtures_do_not_cross_contaminate() {
     }
 }
 
-
 // ---------------------------------------------------------------------------
 // Test 3 — default allowlist
 // ---------------------------------------------------------------------------
@@ -351,11 +347,9 @@ fn worker_default_allowlist_matches_canonical_constants() {
     }
 }
 
-
 // ---------------------------------------------------------------------------
 // Test 4 — README operator requirements
 // ---------------------------------------------------------------------------
-
 
 #[test]
 fn readme_documents_required_pre_clones_and_branch_policy() {

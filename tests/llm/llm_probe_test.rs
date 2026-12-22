@@ -2364,7 +2364,7 @@ fn run_config_check(
     cmd.args(["doctor", "--config-check", "--config"])
         .arg(&config_path)
         .env("CADUCEUS_LLM_MODEL", "test-model")
-        .env_remove("CADUCEUS_CONFIG")
+        .env_remove("CADUCEUS_CONFIG");
     if json {
         cmd.arg("--json");
     }

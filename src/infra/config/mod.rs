@@ -2626,12 +2626,7 @@ impl Config {
         let raw = load_raw_from_candidates(&sources)?;
 
         // 4. Build Config from Raw with the LoadContext
-        let mut config = Config::from_raw(
-            raw,
-            &LoadContext {
-                env: env.clone(),
-            },
-        )?;
+        let mut config = Config::from_raw(raw, &LoadContext { env: env.clone() })?;
 
         // 5. Resolve the GitHub token using the environment chain when
         //    the YAML did not supply one.
@@ -2704,12 +2699,7 @@ impl Config {
             )),
             other => other,
         })?;
-        let mut config = Config::from_raw(
-            raw,
-            &LoadContext {
-                env: env.clone(),
-            },
-        )?;
+        let mut config = Config::from_raw(raw, &LoadContext { env: env.clone() })?;
         if let Some(ref value) = env.caduceus_dry_run {
             apply_dry_run_env(&mut config, value)?;
         }
@@ -2778,10 +2768,7 @@ impl Config {
     /// process-env `CADUCEUS_DRY_RUN` read is a backwards-compat
     /// anomaly, not a pattern to copy. Production callers must use
     /// [`Config::load_with_context`].
-    pub fn load_with_paths(
-        env: Option<&Path>,
-        standalone: Option<&Path>,
-    ) -> CaduceusResult<Self> {
+    pub fn load_with_paths(env: Option<&Path>, standalone: Option<&Path>) -> CaduceusResult<Self> {
         let sources = resolve_sources(env, standalone)?;
         let raw = load_raw_from_candidates(&sources)?;
         let mut config = Config::from_raw(

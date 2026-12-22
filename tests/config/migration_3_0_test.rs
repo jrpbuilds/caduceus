@@ -245,7 +245,7 @@ fn run_doctor_config_check(
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_caduceus"));
     cmd.args(["doctor", "--config-check", "--config"])
         .arg(config_path)
-        .env_remove("CADUCEUS_CONFIG")
+        .env_remove("CADUCEUS_CONFIG");
     if json {
         cmd.arg("--json");
     }
@@ -299,7 +299,6 @@ fn cli_config_check_exit_codes_output_and_warning() {
 use caduceus::config::load::load_config_section_from_env;
 use caduceus::config::RawEnv;
 
-
 #[test]
 fn env_chain_explicit_missing_file_is_hard_error() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -314,7 +313,6 @@ fn env_chain_explicit_missing_file_is_hard_error() {
         "got: {err}"
     );
 }
-
 
 #[test]
 fn env_chain_no_sources_errors() {

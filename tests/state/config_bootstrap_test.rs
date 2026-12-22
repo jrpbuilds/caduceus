@@ -108,7 +108,6 @@ fn setup_config_rejects_when_caduceus_config_set() {
     );
 }
 
-
 #[test]
 fn readiness_diagnostics_populated() {
     let root = tempdir("ac05-readiness");
@@ -375,10 +374,7 @@ fn raw_env_from_process_env_captures_vars() {
 #[test]
 fn raw_env_from_process_env_handles_unset_vars() {
     let result = with_env(
-        &[
-            ("CADUCEUS_CONFIG", None),
-            ("CADUCEUS_DRY_RUN", None),
-        ],
+        &[("CADUCEUS_CONFIG", None), ("CADUCEUS_DRY_RUN", None)],
         RawEnv::from_process_env,
     );
     assert!(result.caduceus_config.is_none());
