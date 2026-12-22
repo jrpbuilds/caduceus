@@ -17,9 +17,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use caduceus::executor::lab_dispatch::{
-    lab_phase_sandbox_config, lab_profile_for, run_lab_dispatch, LabDispatchRequest, LabPhase,
-    LabPhaseResult, LabPhaseRun, LabPhaseRunRequest, LabPhaseRunner, LabPhaseStatus,
-    LabReproVerdict,
+    lab_phase_sandbox_config, lab_profile_for, map_lifecycle_outcome, run_lab_dispatch,
+    LabDispatchRequest, LabPhase, LabPhaseResult, LabPhaseRun, LabPhaseRunRequest, LabPhaseRunner,
+    LabPhaseStatus, LabReproVerdict, OciLabPhaseRunner,
 };
 use caduceus::executor::sandbox_renderer;
 use caduceus::executor::sandbox_spec::{resolve, SandboxEngine};
@@ -28,6 +28,7 @@ use caduceus::infra::config::{
     Config, LabCeilings, LabConfig, LabEffort, LabForkPolicy, LabNetwork, LabProfile, LabResources,
     OciPullPolicy, SandboxNetwork,
 };
+use caduceus::infra::disk::DiskPressureGuard;
 use caduceus::review::{RepositoryId, ReviewTarget};
 use sha2::Digest;
 use tokio_util::sync::CancellationToken;
@@ -653,4 +654,115 @@ fn test_phase_resolves_and_renders_offline_with_profile_resources() {
             .any(|token| token.contains("CADUCEUS_WORKER_LLM_API_KEY")),
         "no worker secret reaches lab argv"
     );
+}
+
+#[test]
+fn lifecycle_outcome_mapping_arms() {
+    use caduceus::infra::error::CaduceusError;
+    use caduceus::worker::supervisor::SupervisorOutcome;
+
+    fn sup(
+        status: i32,
+        signaled: bool,
+        timed_out: bool,
+        cancelled: bool,
+        disk_pressure: bool,
+    ) -> SupervisorOutcome {
+        SupervisorOutcome {
+            status,
+            signaled,
+            timed_out,
+            cancelled,
+            disk_pressure,
+        }
+    }
+
+    let log = vec![1, 2, 3];
+    let expected = |status: LabPhaseStatus, exit_code: Option<i32>| LabPhaseRun {
+        status,
+        exit_code,
+        log: log.clone(),
+    };
+
+    // Timed out (incl. precedence over a simultaneous cancel flag).
+    assert_eq!(
+        map_lifecycle_outcome(Ok(sup(0, false, true, false, false)), log.clone())
+            .expect("timed_out maps"),
+        expected(LabPhaseStatus::TimedOutKilled, None)
+    );
+    assert_eq!(
+        map_lifecycle_outcome(Ok(sup(0, false, true, true, false)), log.clone())
+            .expect("timed_out precedence"),
+        expected(LabPhaseStatus::TimedOutKilled, None)
+    );
+    // Caller cancellation.
+    assert_eq!(
+        map_lifecycle_outcome(Ok(sup(0, false, false, true, false)), log.clone())
+            .expect("cancelled maps"),
+        expected(LabPhaseStatus::Cancelled, None)
+    );
+    // Disk pressure is an error, never a pass — even at exit 0.
+    assert_eq!(
+        map_lifecycle_outcome(Ok(sup(0, false, false, false, true)), log.clone())
+            .expect("disk_pressure maps"),
+        expected(LabPhaseStatus::Errored, None)
+    );
+    // Clean pass.
+    assert_eq!(
+        map_lifecycle_outcome(Ok(sup(0, false, false, false, false)), log.clone())
+            .expect("pass maps"),
+        expected(LabPhaseStatus::Passed, Some(0))
+    );
+    // Non-zero exit carries the code; signalled carries none.
+    assert_eq!(
+        map_lifecycle_outcome(Ok(sup(3, false, false, false, false)), log.clone())
+            .expect("failed maps"),
+        expected(LabPhaseStatus::Failed, Some(3))
+    );
+    assert_eq!(
+        map_lifecycle_outcome(Ok(sup(9, true, false, false, false)), log.clone())
+            .expect("signaled maps"),
+        expected(LabPhaseStatus::Failed, None)
+    );
+    assert_eq!(
+        map_lifecycle_outcome(Ok(sup(0, true, false, false, false)), log.clone())
+            .expect("signaled zero maps"),
+        expected(LabPhaseStatus::Failed, None)
+    );
+    // Lifecycle-level cancellation maps like an outcome cancel;
+    // any other lifecycle error propagates.
+    assert_eq!(
+        map_lifecycle_outcome(Err(CaduceusError::Cancelled), log.clone())
+            .expect("cancelled error maps"),
+        expected(LabPhaseStatus::Cancelled, None)
+    );
+    assert!(matches!(
+        map_lifecycle_outcome(Err(CaduceusError::Config("boom".to_string())), log.clone()),
+        Err(CaduceusError::Config(_))
+    ));
+}
+
+#[tokio::test]
+async fn production_runner_refuses_without_sandbox_stanza() {
+    let mut cfg = Config::test_defaults(Path::new("/tmp"));
+    cfg.sandbox = None;
+    let runner = OciLabPhaseRunner::new(cfg, Arc::new(DiskPressureGuard::disabled()));
+    let req = LabPhaseRunRequest {
+        phase: LabPhase::Test,
+        argv: vec!["true".to_string()],
+        image: IMAGE.to_string(),
+        pull_policy: OciPullPolicy::IfMissing,
+        network: SandboxNetwork::None,
+        resources: profile().resources.clone(),
+        wall: Duration::from_secs(5),
+        checkout: PathBuf::from("/tmp"),
+        run_id: "lab-no-sandbox-test".to_string(),
+        target: target(),
+        cancel: CancellationToken::new(),
+    };
+    // No sandbox stanza: the phase is refused as Errored before
+    // any probe/engine work (engine_probe would panic on the
+    // absent stanza if reached).
+    let run = runner.run_phase(&req).await;
+    assert_eq!(run, LabPhaseRun::errored());
 }

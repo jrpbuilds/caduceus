@@ -55,6 +55,7 @@ use crate::repo::review_worktree::{review_worktree_path_from_root, ReviewWorktre
 use crate::review::ReviewTarget;
 use crate::state::oci_run::OciRunDao;
 use crate::state::{meta::MetaStore, store};
+use crate::worker::supervisor::SupervisorOutcome;
 use crate::worktree::GitRunner;
 
 /// Backstop beyond a phase wall: if a runner ignores cancellation
@@ -407,6 +408,18 @@ pub async fn run_lab_dispatch<R: LabPhaseRunner + ?Sized>(
     }
 }
 
+/// Abort-on-drop wrapper for the phase watcher task: if the
+/// dispatch future is dropped mid-phase (caller cancellation),
+/// the watcher is aborted with it instead of detaching and
+/// sleeping out the remainder of the wall.
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 /// Run one phase under its wall: a watcher cancels the per-phase
 /// child token at the wall; the runner (lifecycle) tears the
 /// container down on that token. The backstop timeout only fires
@@ -437,14 +450,14 @@ async fn run_one_phase<R: LabPhaseRunner + ?Sized>(
         cancel: child.clone(),
     };
     let watcher_cancel = child.clone();
-    let watcher = tokio::spawn(async move {
+    let watcher = AbortOnDrop(tokio::spawn(async move {
         tokio::time::sleep(wall).await;
         watcher_cancel.cancel();
-    });
+    }));
     let started = Instant::now();
     let waited =
         tokio::time::timeout(wall + RUNNER_BACKSTOP_GRACE, runner.run_phase(&phase_req)).await;
-    watcher.abort();
+    watcher.0.abort();
     let duration = started.elapsed();
     match waited {
         Ok(run) => {
@@ -774,42 +787,12 @@ impl OciLabPhaseRunner {
         )
         .await;
         // The lifecycle retains the drained container log beside
-        // the run (rotation-bounded); read it back capped for the
-        // attribution digest. Identical cap on both repro sides.
+        // the run; its on-disk capture is bounded by the lifecycle
+        // log cap (`OCI_DIAGNOSTIC_MAX_BYTES`), identical on both
+        // repro sides — this read-back inherits that bound; there
+        // is no local cap.
         let log = std::fs::read(run_dir.join("engine.log")).unwrap_or_default();
-        match outcome {
-            Ok(sup) if sup.timed_out => Ok(LabPhaseRun {
-                status: LabPhaseStatus::TimedOutKilled,
-                exit_code: None,
-                log,
-            }),
-            Ok(sup) if sup.cancelled => Ok(LabPhaseRun {
-                status: LabPhaseStatus::Cancelled,
-                exit_code: None,
-                log,
-            }),
-            Ok(sup) if sup.disk_pressure => Ok(LabPhaseRun {
-                status: LabPhaseStatus::Errored,
-                exit_code: None,
-                log,
-            }),
-            Ok(sup) if sup.status == 0 && !sup.signaled => Ok(LabPhaseRun {
-                status: LabPhaseStatus::Passed,
-                exit_code: Some(0),
-                log,
-            }),
-            Ok(sup) => Ok(LabPhaseRun {
-                status: LabPhaseStatus::Failed,
-                exit_code: if sup.signaled { None } else { Some(sup.status) },
-                log,
-            }),
-            Err(CaduceusError::Cancelled) => Ok(LabPhaseRun {
-                status: LabPhaseStatus::Cancelled,
-                exit_code: None,
-                log,
-            }),
-            Err(err) => Err(err),
-        }
+        map_lifecycle_outcome(outcome, log)
     }
 
     fn daemon_id(&self) -> CaduceusResult<String> {
@@ -819,6 +802,51 @@ impl OciLabPhaseRunner {
             MetaStore::open(&self.cfg.state_dir)?
         };
         meta.get_or_create_installation_uuid()
+    }
+}
+
+/// Map a lifecycle outcome + retained engine log to the internal
+/// phase run. Pure function of the outcome: this status/exit
+/// decision feeds the repro verdict here and the persisted
+/// `exec_*` fields at the L5 seam, so every arm is pinned.
+/// Arm order is the precedence: timed-out beats cancelled beats
+/// disk-pressure beats the pass test.
+pub fn map_lifecycle_outcome(
+    outcome: CaduceusResult<SupervisorOutcome>,
+    log: Vec<u8>,
+) -> CaduceusResult<LabPhaseRun> {
+    match outcome {
+        Ok(sup) if sup.timed_out => Ok(LabPhaseRun {
+            status: LabPhaseStatus::TimedOutKilled,
+            exit_code: None,
+            log,
+        }),
+        Ok(sup) if sup.cancelled => Ok(LabPhaseRun {
+            status: LabPhaseStatus::Cancelled,
+            exit_code: None,
+            log,
+        }),
+        Ok(sup) if sup.disk_pressure => Ok(LabPhaseRun {
+            status: LabPhaseStatus::Errored,
+            exit_code: None,
+            log,
+        }),
+        Ok(sup) if sup.status == 0 && !sup.signaled => Ok(LabPhaseRun {
+            status: LabPhaseStatus::Passed,
+            exit_code: Some(0),
+            log,
+        }),
+        Ok(sup) => Ok(LabPhaseRun {
+            status: LabPhaseStatus::Failed,
+            exit_code: if sup.signaled { None } else { Some(sup.status) },
+            log,
+        }),
+        Err(CaduceusError::Cancelled) => Ok(LabPhaseRun {
+            status: LabPhaseStatus::Cancelled,
+            exit_code: None,
+            log,
+        }),
+        Err(err) => Err(err),
     }
 }
 
