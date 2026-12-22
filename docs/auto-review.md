@@ -529,6 +529,21 @@ fork review does not opt it into lab. Resources are a separate per-profile
 and the test phase never gets network egress (`network.test` must be
 `none`). A watched repo with no profile is not lab-eligible.
 
+Dispatch (Track L, L3) is two-phase by construction: setup commands
+run first under `network.setup` (the only phase that may fetch),
+then the test command runs offline with the network forced to
+`none`, in fresh detached lab worktrees at the head SHA (and at the
+merge-base for an optional repro). Each phase is bounded by its
+ceiling wall — a phase that overruns is killed and recorded, and a
+failed setup short-circuits the test instead of producing a partial
+success. Repro compares the base and head test outcomes:
+identical outcomes are concordant, differing terminal outcomes are
+divergent (both output digests are recorded), and anything
+non-terminal (timeout, cancellation, setup failure) is
+`inconclusive`, never forced. Lab dispatch is not yet wired into
+claim processing; results persist via the LabResult envelope in a
+later slice.
+
 ### USD ceiling and standard rates
 
 `auto_review.usd_ceiling` caps estimated per-review spend at a dollar budget

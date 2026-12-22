@@ -351,6 +351,10 @@ name = "lab_image_contract_test"
 path = "tests/executor/lab_image_contract_test.rs"
 
 [[test]]
+name = "lab_dispatch_test"
+path = "tests/executor/lab_dispatch_test.rs"
+
+[[test]]
 name = "disk_test"
 path = "tests/infra/disk_test.rs"
 
