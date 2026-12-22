@@ -146,22 +146,22 @@ pub fn run_blocking(cfg: Config, long_lived: bool) -> CaduceusResult<TickOutcome
         tokio::select! {
             outcome = run_fut.as_mut() => outcome,
             // The signal listener's first signal drains the worker
-            // pool and then cancels the shared token, so the tick
-            // side returns on its own with `TickOutcome::Cancelled`.
-            // The listener itself continues to await a possible
-            // second signal so the orchestrator can escalate to
-            // immediate kill.
+            // pool and then cancels the shared token. Second-signal
+            // escalation lives in the listener's spawned watcher
+            // (#878), so awaiting the tick future here cannot lose
+            // the kill path — the operator can always force it.
+            // Awaiting (rather than dropping) the tick future lets
+            // it observe cancellation and finish finalization:
+            // bounded final drain, fold + persistence, cache flush.
             res = signals::listen_on(pool, cancellation.clone(), int_stream, term_stream) => {
                 match res {
-                    // Grace expired without a second signal. In
-                    // loop mode the tick owns a bounded final
-                    // drain that must run to its timeout (fold +
-                    // persistence + abandon surfacing); dropping
-                    // the future here would cut it short at the
-                    // grace boundary. One-shot mode keeps the
-                    // hard-stop semantics it always had.
                     Ok(()) if long_lived => run_fut.await,
-                    Ok(()) => Ok(TickOutcome::Cancelled),
+                    // One-shot keeps its exit-0-on-cancel contract;
+                    // awaiting only adds the finalization window.
+                    Ok(()) => {
+                        let _ = run_fut.await;
+                        Ok(TickOutcome::Cancelled)
+                    }
                     Err(err) => Err(CaduceusError::Other(format!(
                         "signal listener: {err}"
                     ))),

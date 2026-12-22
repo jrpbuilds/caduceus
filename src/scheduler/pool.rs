@@ -321,9 +321,14 @@ impl Pool {
 
     /// Reject new admissions, then wait for in-flight workers by
     /// acquiring every global permit (no wait-for-zero API).
-    /// Always returns empty: timed-out runs are not tracked here;
-    /// the caller manages lease cancellation.
-    pub async fn drain(&self) -> Vec<String> {
+    /// Acquired permits are held until the wait ends, so the
+    /// loop completes only once every admission has finished.
+    /// If the deadline expires first, the outstanding-permit
+    /// count is logged here: the pool tracks permits, not run
+    /// ids, and the caller manages lease cancellation (#878).
+    /// Returns true when the deadline expired with permits still
+    /// outstanding.
+    pub async fn drain(&self) -> bool {
         {
             let mut draining = self.draining.lock().expect("draining lock");
             *draining = true;
@@ -332,19 +337,29 @@ impl Pool {
         let max_permits = self.max_permits;
         let deadline = tokio::time::Instant::now() + self.drain_config.drain_timeout;
 
-        for _ in 0..max_permits {
-            if tokio::time::Instant::now() >= deadline {
+        let mut held: Vec<OwnedSemaphorePermit> = Vec::new();
+        while (held.len() as u32) < max_permits {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
                 break;
             }
-            let _ = tokio::time::timeout(
-                deadline.saturating_duration_since(tokio::time::Instant::now()),
-                self.semaphore.clone().acquire_owned(),
-            )
-            .await;
+            match tokio::time::timeout(remaining, self.semaphore.clone().acquire_owned()).await {
+                Ok(Ok(permit)) => held.push(permit),
+                _ => break,
+            }
+        }
+
+        let timed_out = (held.len() as u32) < max_permits;
+        if timed_out {
+            tracing::warn!(
+                event = "pool_drain_timed_out",
+                outstanding_permits = max_permits - held.len() as u32,
+                "worker pool drain timed out with permits still held by in-flight runs"
+            );
         }
 
         // Permits drop here, restoring capacity; the draining flag stays set.
-        Vec::new()
+        timed_out
     }
 
     pub fn state(&self) -> PoolState {
