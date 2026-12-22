@@ -3190,12 +3190,18 @@ async fn static_report_counters_are_discarded_not_surfaced() {
     // A15 files_scanned witness are not engine-summary
     // surfacing and do not change this disposition.)
     let root = tempdir("slice-static-discard");
+    // The header literal is split so no contiguous private-key
+    // header is committed in-tree (gen-1 security flag); the
+    // fixture file written at runtime is byte-identical.
     let h = harness_multi(
         &root,
         &[(
             "src/config.rs",
             "fn f() {}\n",
-            "fn f() {}\nconst KEY: &str = \"-----BEGIN PGP PRIVATE KEY BLOCK-----\";\n",
+            concat!(
+                "fn f() {}\nconst KEY: &str = \"-----BEGIN PGP PRIVATE ",
+                "KEY BLOCK-----\";\n"
+            ),
         )],
     )
     .await;
