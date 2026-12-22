@@ -4,7 +4,7 @@ use chrono::{DateTime, Utc};
 use tracing::{info, warn};
 
 use crate::daemon::orchestration::{ActiveRunGuard, FailureClass};
-use crate::github::poll::poll_code;
+use crate::github::poll::{poll_code, IssuePollDiagnostic};
 use crate::github::{Client, RateLimitInfo};
 use crate::infra::config::Config;
 use crate::infra::error::{CaduceusError, CaduceusResult};
@@ -165,6 +165,17 @@ pub(crate) async fn poll_repo(
     // Investigation polling was removed in v2.0.0: only the
     // code label feeds the queue now.
     let polled = poll_code(client, cfg, &repos).await?;
+    // Per-repo 404s are surfaced here at warn level: they carry
+    // no tick error (#833), so without this line a renamed or
+    // deleted watched slug would stay invisible.
+    for diagnostic in &polled.diagnostics {
+        if let IssuePollDiagnostic::RepoNotFound { repo } = diagnostic {
+            warn!(
+                repo = %repo,
+                "watched repo not found (404); skipping its poll this tick"
+            );
+        }
+    }
     enqueue_summaries(store, &polled.summaries, cfg.dry_run)?;
     Ok(Outcome304(polled.from_cache))
 }

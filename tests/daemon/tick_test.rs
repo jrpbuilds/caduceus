@@ -1366,19 +1366,26 @@ fn tick_error_exits_only_for_terminal_class() {
         caduceus::tick::tick_error_exits(&CaduceusError::Config("bad key".to_string())),
         "config errors are deterministic local: exit immediately"
     );
-    // #801: GitHubApi 401/404 are deterministic remote
-    // failures (dead credential / resource that will not
-    // appear on retry) and exit immediately; other
-    // statuses stay transient.
-    for status in [401u16, 404] {
-        assert!(
-            caduceus::tick::tick_error_exits(&CaduceusError::GitHubApi {
-                status,
-                message: "deterministic".to_string(),
-            }),
-            "GitHubApi {status} must exit the loop immediately"
-        );
-    }
+    // #801/#833: GitHubApi 401 is a deterministic remote
+    // failure (dead credential) and exits immediately.
+    // 404 no longer does (#833): per-repo poll 404s are
+    // diagnosed per-repo inside the poll, and any other
+    // escaping 404 warn-and-continues under the
+    // wall-clock window instead of exiting at once.
+    assert!(
+        caduceus::tick::tick_error_exits(&CaduceusError::GitHubApi {
+            status: 401,
+            message: "bad credentials".to_string(),
+        }),
+        "GitHubApi 401 must exit the loop immediately"
+    );
+    assert!(
+        !caduceus::tick::tick_error_exits(&CaduceusError::GitHubApi {
+            status: 404,
+            message: "not found".to_string(),
+        }),
+        "GitHubApi 404 must not exit the loop immediately (#833)"
+    );
     assert!(
         !caduceus::tick::tick_error_exits(&CaduceusError::GitHubApi {
             status: 500,

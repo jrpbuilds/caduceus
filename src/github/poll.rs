@@ -71,6 +71,11 @@ pub enum IssuePollDiagnostic {
         key: Option<IssueKey>,
         reason: String,
     },
+    /// The watched repo itself answered 404 (renamed/deleted slug
+    /// or a transient GitHub 404). Per-repo concern (#833): the
+    /// poll continues with the remaining watched repos instead of
+    /// aborting the tick.
+    RepoNotFound { repo: String },
 }
 
 /// Outcome of one labeled-issue poll across all watched repos.
@@ -276,6 +281,11 @@ pub async fn poll_code(
 /// into a unique `IssueSummary`, a pull-request skip, an unmatched
 /// skip, or a malformed skip.
 /// Rate-limit and page-cap failures short-circuit the whole poll.
+/// A per-repo 404 instead records a [`IssuePollDiagnostic::RepoNotFound`]
+/// for that repo and the poll continues with the remaining watched
+/// repos (#833): one renamed/deleted slug must not stop the other
+/// repos' issues from being found. Every other transport error
+/// (401 included) still aborts the poll.
 async fn poll_label(
     client: &Client,
     cfg: &Config,
@@ -314,9 +324,28 @@ async fn poll_label(
                 )));
             }
             pages += 1;
-            let response = client
+            let response = match client
                 .get_url_with_identity(&url, ACCEPT_VALUE, hint.as_ref())
-                .await?;
+                .await
+            {
+                Ok(response) => response,
+                // Per-repo 404 (#833): diagnose this repo and move
+                // on to the next watched repo. Pages already
+                // classified for this repo stay in the outcome; a
+                // mid-pagination 404 abandons only the remaining
+                // pages of this repo.
+                Err(CaduceusError::GitHubApi { status: 404, .. }) => {
+                    outcome.diagnostics.push(IssuePollDiagnostic::RepoNotFound {
+                        repo: repo.to_string(),
+                    });
+                    // A fresh network response, not a cache reuse:
+                    // without this a 404-only poll would report
+                    // from_cache=true and persist Idle304.
+                    from_cache = false;
+                    break;
+                }
+                Err(err) => return Err(err),
+            };
             from_cache &= response.from_cache;
             if let Some(observation) = rate_limit_from_headers(&response.headers, response.status) {
                 if observation.remaining == 0 {
@@ -439,6 +468,7 @@ fn diagnostic_key(diag: &IssuePollDiagnostic) -> String {
         | IssuePollDiagnostic::PullRequest { key, .. } => key.display_key(),
         IssuePollDiagnostic::Malformed { key: Some(key), .. } => key.display_key(),
         IssuePollDiagnostic::Malformed { key: None, reason } => format!("malformed:{reason}"),
+        IssuePollDiagnostic::RepoNotFound { repo } => format!("repo-not-found:{repo}"),
     }
 }
 

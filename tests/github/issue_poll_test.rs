@@ -14,6 +14,7 @@
 //! their tests went with the feature.
 
 use caduceus::config::Config;
+use caduceus::error::CaduceusError;
 use caduceus::github::{Client, HttpCache};
 use caduceus::issue::IssueKey;
 use caduceus::poll::{poll_code, url_encode_label, IssuePollDiagnostic};
@@ -436,6 +437,157 @@ async fn multiple_watched_repos_each_get_their_own_poll() {
     let titles: Vec<&str> = outcome.summaries.iter().map(|s| s.title.as_str()).collect();
     assert!(titles.contains(&"A"));
     assert!(titles.contains(&"B"));
+}
+
+/// #833 pin: a watched repo answering 404 (renamed/deleted slug)
+/// is diagnosed per-repo and the poll continues with the
+/// remaining watched repos — the 404 repo is listed first so
+/// continuation past it is what the healthy summary proves.
+#[tokio::test]
+async fn per_repo_404_is_diagnosed_and_other_repos_still_poll() {
+    let gh = MockGitHub::start().await;
+    Mock::given(method("GET"))
+        .and(path("/repos/gone/repo/issues"))
+        .and(query_param_is_missing("page"))
+        .respond_with(ResponseTemplate::new(404))
+        .expect(1)
+        .mount(gh.server())
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/repos/octocat/hello-world/issues"))
+        .and(query_param_is_missing("page"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(issue_list_json(&[minimal_issue(
+                7,
+                "Fix login",
+                &[CODE_LABEL],
+            )])),
+        )
+        .expect(1)
+        .mount(gh.server())
+        .await;
+    let (client, mut cfg) = mock_client(&gh);
+    cfg.watched_repos = vec!["gone/repo".to_string(), "octocat/hello-world".to_string()];
+    let outcome = poll_code(&client, &cfg, &cfg.watched_repos).await.unwrap();
+    assert_eq!(outcome.summaries.len(), 1);
+    assert_eq!(
+        outcome.summaries[0].key,
+        IssueKey::parse("octocat/hello-world#7").unwrap()
+    );
+    assert_eq!(
+        outcome.diagnostics,
+        vec![IssuePollDiagnostic::RepoNotFound {
+            repo: "gone/repo".to_string()
+        }]
+    );
+}
+
+/// #833 pin: with only the 404 repo watched, the poll still
+/// returns Ok carrying the diagnostic — no tick-escaping error
+/// for `tick_error_exits` to turn into a daemon exit.
+#[tokio::test]
+async fn single_repo_404_poll_returns_diagnostic_without_error() {
+    let gh = MockGitHub::start().await;
+    Mock::given(method("GET"))
+        .and(path("/repos/gone/repo/issues"))
+        .and(query_param_is_missing("page"))
+        .respond_with(ResponseTemplate::new(404))
+        .expect(1)
+        .mount(gh.server())
+        .await;
+    let (client, mut cfg) = mock_client(&gh);
+    cfg.watched_repos = vec!["gone/repo".to_string()];
+    let outcome = poll_code(&client, &cfg, &cfg.watched_repos).await.unwrap();
+    assert!(outcome.summaries.is_empty());
+    assert_eq!(
+        outcome.diagnostics,
+        vec![IssuePollDiagnostic::RepoNotFound {
+            repo: "gone/repo".to_string()
+        }]
+    );
+    // A fresh 404 is not a cache reuse: from_cache must be false
+    // so the tick persists IdleEmpty rather than Idle304.
+    assert!(
+        !outcome.from_cache,
+        "404-only poll must not report from_cache"
+    );
+}
+
+/// #833 non-goal pin: 401 semantics are unchanged — a repo 401
+/// still aborts the whole poll with the typed error (the
+/// immediate-exit path in `tick_error_exits`).
+#[tokio::test]
+async fn repo_401_still_aborts_poll() {
+    let gh = MockGitHub::start().await;
+    Mock::given(method("GET"))
+        .and(path("/repos/gone/repo/issues"))
+        .and(query_param_is_missing("page"))
+        .respond_with(ResponseTemplate::new(401))
+        .expect(1)
+        .mount(gh.server())
+        .await;
+    let (client, mut cfg) = mock_client(&gh);
+    cfg.watched_repos = vec!["gone/repo".to_string()];
+    let outcome = poll_code(&client, &cfg, &cfg.watched_repos).await;
+    assert!(
+        matches!(outcome, Err(CaduceusError::GitHubApi { status: 401, .. })),
+        "expected GitHubApi 401 Err, got {outcome:?}"
+    );
+}
+
+/// #833 pin: a 404 mid-pagination keeps the pages already
+/// classified for that repo, records one RepoNotFound diagnostic,
+/// and abandons the repo's remaining pages (the poll still
+/// returns Ok).
+#[tokio::test]
+async fn mid_pagination_404_keeps_classified_pages_and_abandons_rest() {
+    let gh = MockGitHub::start().await;
+    let next_url = format!(
+        "{}/repos/octocat/hello-world/issues?per_page=100&page=2&labels=autofix&state=open&sort=updated&direction=desc",
+        gh.uri()
+    );
+    let link_header = format!("<{next_url}>; rel=\"next\"");
+    Mock::given(method("GET"))
+        .and(path("/repos/octocat/hello-world/issues"))
+        .and(query_param_is_missing("page"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("link", link_header)
+                .set_body_json(issue_list_json(&[minimal_issue(9, "Paged", &[CODE_LABEL])])),
+        )
+        .expect(1)
+        .mount(gh.server())
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/repos/octocat/hello-world/issues"))
+        .and(wiremock::matchers::query_param("page", "2"))
+        .respond_with(ResponseTemplate::new(404))
+        .expect(1)
+        .mount(gh.server())
+        .await;
+    let (client, mut cfg) = mock_client(&gh);
+    cfg.watched_repos = vec!["octocat/hello-world".to_string()];
+    let outcome = poll_code(&client, &cfg, &cfg.watched_repos).await.unwrap();
+    assert_eq!(
+        outcome
+            .summaries
+            .iter()
+            .map(|s| s.title.as_str())
+            .collect::<Vec<_>>(),
+        vec!["Paged"],
+        "page-1 issues classified before the 404 stay in the outcome"
+    );
+    assert_eq!(
+        outcome.diagnostics,
+        vec![IssuePollDiagnostic::RepoNotFound {
+            repo: "octocat/hello-world".to_string()
+        }],
+        "exactly one diagnostic: remaining pages are abandoned, not re-polled"
+    );
+    assert!(
+        !outcome.from_cache,
+        "a fresh 404 response is not a cache reuse"
+    );
 }
 
 // (End of file. All typed imports — IssueKey, IssueSummary,
