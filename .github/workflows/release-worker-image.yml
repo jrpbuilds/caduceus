@@ -441,6 +441,8 @@ jobs:
     # never emit a `:tag@` form here.
     # Track L parked 2026-12-22 (Jake ruling): lab publish held
     # until a revival ruling. Worker jobs above unaffected.
+    # The `github.repository == 'jrpbuilds/caduceus'` fork guard is
+    # dropped by this line; restore it if the job is ever revived.
     if: false
     runs-on: ubuntu-24.04
     timeout-minutes: 20
