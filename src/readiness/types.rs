@@ -205,14 +205,22 @@ pub fn tick_freshness_at(
     }
 }
 
-/// Read the tick timestamps from the state meta store and build
-/// the freshness report. Missing or unreadable state omits the
-/// section rather than failing the doctor run.
-pub fn tick_freshness_report(state_dir: &std::path::Path) -> Option<TickFreshnessReport> {
-    if !state_dir.exists() {
+/// Read the tick timestamps from the configured state meta
+/// store and build the freshness report. The configured
+/// `state_backend` selects the store (like
+/// `sqlite_store_report`): a sqlite install persists tick
+/// timestamps in `state.db`, never in `state_meta.json`.
+/// Missing or unreadable state omits the section rather than
+/// failing the doctor run.
+pub fn tick_freshness_report(cfg: &Config) -> Option<TickFreshnessReport> {
+    if !cfg.state_dir.exists() {
         return None;
     }
-    let meta = crate::state::meta::MetaStore::open(state_dir).ok()?;
+    let meta = if cfg.state_backend == "sqlite" {
+        crate::state::meta::MetaStore::open_sqlite(&cfg.state_dir).ok()?
+    } else {
+        crate::state::meta::MetaStore::open(&cfg.state_dir).ok()?
+    };
     let snapshot = meta.snapshot();
     Some(tick_freshness_at(
         snapshot.last_tick_started,

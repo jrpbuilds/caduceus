@@ -156,6 +156,74 @@ fn logs_follow_prints_appended_lines() {
 }
 
 #[test]
+fn logs_follow_survives_split_and_invalid_utf8() {
+    let dir = tempdir("logs-follow-utf8");
+    let config = write_config(&dir, Some(&dir));
+    let log = seed_log(&dir, 1);
+
+    let out_path = dir.join("follow-utf8-out.txt");
+    let out_file = fs::File::create(&out_path).expect("create stdout file");
+    let mut child = Command::new(env!("CARGO_BIN_EXE_caduceus"))
+        .env("CADUCEUS_CONFIG", &config)
+        .env_remove("RUST_LOG")
+        .args(["logs", "--lines", "1", "--follow"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(out_file))
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn caduceus logs --follow");
+
+    // Give the initial tail a moment to print, then append the
+    // first byte of a multi-byte character (é = 0xC3 0xA9) and
+    // let several polls observe the split character.
+    std::thread::sleep(Duration::from_millis(600));
+    {
+        let mut f = fs::OpenOptions::new()
+            .append(true)
+            .open(&log)
+            .expect("open log for append");
+        f.write_all(b"split-\xC3").expect("append partial char");
+        f.flush().expect("flush partial char");
+    }
+    std::thread::sleep(Duration::from_millis(700));
+    {
+        let mut f = fs::OpenOptions::new()
+            .append(true)
+            .open(&log)
+            .expect("open log for append");
+        f.write_all(b"\xA9-done\n").expect("complete split char");
+        // A permanently invalid byte must decode lossily, not
+        // stall every poll after it.
+        f.write_all(b"bad-\xFF-line\n")
+            .expect("append invalid line");
+        writeln!(f, "after-bad").expect("append line after invalid bytes");
+    }
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut seen = String::new();
+    while Instant::now() < deadline {
+        seen = fs::read(&out_path)
+            .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+            .unwrap_or_default();
+        if seen.contains("split-é-done") && seen.contains("after-bad") {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+
+    assert!(
+        seen.contains("split-é-done"),
+        "split multi-byte char must complete across polls; got: {seen}"
+    );
+    assert!(
+        seen.contains("after-bad"),
+        "lines after invalid bytes must still print; got: {seen}"
+    );
+}
+
+#[test]
 fn default_state_dir_is_standalone_xdg_state() {
     // P6-1/L5: no explicit state_dir resolves under
     // ~/.local/state/caduceus, never ~/.hermes/caduceus-state.

@@ -280,7 +280,7 @@ pub(super) fn run_doctor(
     let mut report = runtime.block_on(readiness::run_live(&config));
     // Tick freshness (P6-1/L9): informational only — attached
     // after the mandatory verdict is assembled and never feeds it.
-    report.tick_freshness = readiness::tick_freshness_report(&config.state_dir);
+    report.tick_freshness = readiness::tick_freshness_report(&config);
     if !skip_canary {
         let image = canary_image.or_else(|| std::env::var("CADUCEUS_DOCTOR_CANARY_IMAGE").ok());
         let command = if canary_command.is_empty() {

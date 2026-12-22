@@ -29,6 +29,7 @@ caduceus migrate-state --to-sqlite [--dry-run]
 caduceus migrate-state --rebuild-incremental-vacuum [--dry-run]
 caduceus migrate-state --full-vacuum [--dry-run]
 caduceus setup [--dry-run]
+caduceus logs [--lines N] [--follow]
 ```
 
 ## Conventions
@@ -85,7 +86,7 @@ Report daemon state: issue-queue phase counts, **review-queue phase counts**
 fresh/stale within 90s), recent errors, and last tick. When workers are live
 and the current tick has not finished, human output annotates that
 finished/outcome describe the last *completed* tick. `--json` prints the
-machine-readable report (`version` currently `7.9.0`); its `readiness`
+machine-readable report (`version` currently `7.10.0`); its `readiness`
 map carries `worker` (`present` / `missing` / `not-applicable`) for the
 configured worker script argument (argv[1]). Exits
 `2` when no state exists yet, `1` on corrupt state or queue, `0` otherwise.

@@ -148,6 +148,10 @@ pub struct LiveWorker {
 /// Schema version. Bumped when a new field is added so
 /// the `--json` consumer can detect the version.
 ///
+/// 7.10.0 — readiness keys `bridge`/`harness` retired in
+/// favour of `worker` (`present`/`missing`/`not-applicable`)
+/// for the configured worker argv[1] (P6-1/L7).
+///
 /// 7.9.0 — added `doctor.disk_classes` (per-class artefact
 /// bytes) and `doctor.processor_log_degraded` so status
 /// surfaces the doctor disk/log diagnostics without opening
@@ -166,7 +170,7 @@ pub struct LiveWorker {
 /// is additive: the section is omitted from the human
 /// output when empty, and the JSON array is always
 /// present (empty array on a healthy state).
-pub const STATUS_SCHEMA_VERSION: &str = "7.9.0";
+pub const STATUS_SCHEMA_VERSION: &str = "7.10.0";
 
 /// Staleness threshold for live workers. A heartbeat
 /// older than this is reported as `stale` rather than

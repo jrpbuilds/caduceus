@@ -406,14 +406,13 @@ fn raw_env_from_process_env_handles_unset_vars() {
 // StatusReport: schema version bump
 
 #[test]
-fn status_schema_version_bumped_to_7_6_0() {
-    // 7.9.0 lands `doctor.disk_classes` and
-    // `doctor.processor_log_degraded` on `StatusReport` so the
-    // doctor disk/log diagnostics are visible from
-    // `caduceus status`.
+fn status_schema_version_bumped_to_7_10_0() {
+    // 7.10.0 retires the readiness `bridge`/`harness` keys in
+    // favour of `worker` (present/missing/not-applicable) for
+    // `caduceus status --json` consumers (P6-1/L7).
     assert_eq!(
         caduceus::status::STATUS_SCHEMA_VERSION,
-        "7.9.0",
-        "schema version should be 7.9.0 for doctor disk/log fields"
+        "7.10.0",
+        "schema version should be 7.10.0 for the readiness worker key"
     );
 }

@@ -6,6 +6,7 @@ use caduceus::readiness::{
     tick_freshness_report, CheckId, CheckResult, CheckStatus, DiagnosticCanary, DiagnosticStatus,
     GithubAppDiagnostic, ProbeOptions, ReadinessVerdict, TICK_FRESHNESS_STALE_SECONDS,
 };
+use caduceus::state::meta::MetaStore;
 use chrono::{DateTime, Utc};
 #[path = "fixtures/mod.rs"]
 mod fixtures;
@@ -670,5 +671,26 @@ fn tick_freshness_renders_and_stays_out_of_verdict() {
 fn tick_freshness_report_omits_missing_state() {
     let dir = tempdir("tick-freshness-missing");
     let missing = dir.join("no-such-state-dir");
-    assert!(tick_freshness_report(&missing).is_none());
+    let cfg = Config::test_defaults(&missing);
+    assert!(tick_freshness_report(&cfg).is_none());
+}
+
+#[test]
+fn tick_freshness_report_reads_sqlite_backend() {
+    // A sqlite install persists tick timestamps in state.db,
+    // not state_meta.json; the freshness read must follow the
+    // configured backend.
+    let dir = tempdir("tick-freshness-sqlite");
+    let mut cfg = Config::test_defaults(&dir);
+    cfg.state_backend = "sqlite".to_string();
+    std::fs::create_dir_all(&cfg.state_dir).expect("mkdir state dir");
+    let started = Utc::now() - chrono::Duration::seconds(60);
+    MetaStore::open_sqlite(&cfg.state_dir)
+        .expect("open sqlite meta")
+        .update(|meta| meta.last_tick_started = Some(started))
+        .expect("store tick timestamps");
+
+    let report = tick_freshness_report(&cfg).expect("freshness from sqlite store");
+    assert_eq!(report.last_tick_started_at, Some(started));
+    assert!(!report.stale, "60s-old tick must be fresh: {report:?}");
 }
