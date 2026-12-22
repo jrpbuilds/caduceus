@@ -146,7 +146,7 @@ fn workflow_keeps_hardened_shape() {
         "actions/upload-artifact@",
         "actions/download-artifact@",
     ] {
-        let pinned = workflow.contains(&format!("{action}"));
+        let pinned = workflow.contains(action);
         assert!(pinned, "missing pinned action: {action}");
         assert!(
             !workflow.contains(&format!("{action}v")),
