@@ -228,6 +228,40 @@ fn persist_collision_never_silently_overwrites() {
     assert_eq!(std::fs::read(&path).expect("read back"), before);
 }
 
+#[cfg(unix)]
+#[test]
+fn persist_unreadable_existing_file_fails_closed() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let stamp = LabProvenanceStamp {
+        execution_regime: "oci_binary".to_string(),
+        ..LabProvenanceStamp::default()
+    };
+    let path = persist_lab_result(temp.path(), &valid_result(), &stamp).expect("first persist");
+    let before = std::fs::read(&path).expect("read back");
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000))
+        .expect("make unreadable");
+    let mut other = valid_result();
+    other.head_sha = "differenthead".to_string();
+    assert!(persist_lab_result(temp.path(), &other, &stamp).is_err());
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
+        .expect("restore permissions");
+    assert_eq!(std::fs::read(&path).expect("read back"), before);
+}
+
+#[test]
+fn lab_phase_facts_debug_redacts_raw_output() {
+    let mut phase_facts = facts();
+    phase_facts.raw_stdout = "RAWSTDOUTSECRET".to_string();
+    phase_facts.raw_stderr = "RAWSTDERRSECRET".to_string();
+    let rendered = format!("{phase_facts:?}");
+    assert!(!rendered.contains("RAWSTDOUTSECRET"));
+    assert!(!rendered.contains("RAWSTDERRSECRET"));
+    assert!(rendered.contains("raw_stdout_len"));
+    assert!(rendered.contains("raw_stderr_len"));
+}
+
 #[test]
 fn phase_timings_keys_are_closed() {
     // Serialized timings carry only named keys present.

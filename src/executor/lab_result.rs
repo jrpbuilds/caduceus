@@ -23,6 +23,7 @@
 //! Two-phase dispatch (L3, #929) fills this envelope later; L4
 //! defines the intake side only and invents no dispatch shapes.
 
+use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -134,8 +135,9 @@ pub struct LabResult {
     /// `sha256:<manifest>` half of the configured image ref.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub image_pin_digest: Option<String>,
-    /// Host-stamped at the persist seam; assembly leaves it
-    /// absent and the seam overwrites any supplied value.
+    /// Host-stamped at the persist seam; assembly passes through
+    /// whatever the envelope facts carry and the seam overwrites
+    /// it unconditionally (the seam is the regime authority).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub execution_regime: Option<String>,
 }
@@ -143,7 +145,10 @@ pub struct LabResult {
 /// Raw per-phase facts handed to assembly. This is the L4 intake
 /// contract only; how a dispatcher (L3) produces these facts is
 /// L3's design space. Raw output text lives here and nowhere else.
-#[derive(Clone, Debug)]
+/// `Debug` is hand-written to redact the raw fields (lengths
+/// only) so a stray `{:?}` can never leak pre-scrub text — which
+/// exists precisely because it may carry secrets — into logs.
+#[derive(Clone)]
 pub struct LabPhaseFacts {
     pub phase: LabPhase,
     pub exec_outcome: String,
@@ -151,6 +156,19 @@ pub struct LabPhaseFacts {
     pub exec_duration_ms: u64,
     pub raw_stdout: String,
     pub raw_stderr: String,
+}
+
+impl fmt::Debug for LabPhaseFacts {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LabPhaseFacts")
+            .field("phase", &self.phase)
+            .field("exec_outcome", &self.exec_outcome)
+            .field("exec_exit_code", &self.exec_exit_code)
+            .field("exec_duration_ms", &self.exec_duration_ms)
+            .field("raw_stdout_len", &self.raw_stdout.len())
+            .field("raw_stderr_len", &self.raw_stderr.len())
+            .finish()
+    }
 }
 
 /// Envelope-level facts handed to assembly (provenance here is
@@ -182,11 +200,7 @@ fn sha256_hex(bytes: &[u8]) -> String {
     use sha2::{Digest, Sha256};
     let mut hasher = Sha256::new();
     hasher.update(bytes);
-    hasher
-        .finalize()
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect()
+    hex::encode(hasher.finalize())
 }
 
 fn is_bare_sha256_hex(value: &str) -> bool {
@@ -341,7 +355,11 @@ pub fn validate_lab_result(result: &LabResult) -> Result<(), String> {
 /// or stamped — is rejected and nothing is written. A pre-existing
 /// file for the same `run_id` with different bytes is never
 /// silently overwritten (envelope-persist precedent); a
-/// byte-identical replay passes through the atomic rewrite.
+/// byte-identical replay passes through the atomic rewrite. An
+/// existing file that cannot be read fails closed (rejected,
+/// never overwritten), and first creation is exclusive
+/// (hard-link), so a concurrent persist for the same `run_id`
+/// cannot silently win the check-then-write race.
 pub fn persist_lab_result(
     state_dir: &Path,
     result: &LabResult,
@@ -371,11 +389,107 @@ pub fn persist_lab_result(
     let target = dir.join(format!("run-{}.json", stamped.run_id));
     let bytes = serde_json::to_vec_pretty(&stamped)
         .map_err(|err| format!("serialize lab result: {err}"))?;
-    if let Ok(existing) = fs::read(&target) {
-        if existing != bytes {
-            return Err("lab_run_id_collision".to_string());
+    match fs::read(&target) {
+        Ok(existing) => {
+            if existing != bytes {
+                return Err("lab_run_id_collision".to_string());
+            }
+            // Byte-identical replay: pass through the atomic rewrite.
+            atomic_write_0600(&target, &bytes).map_err(|err| err.to_string())?;
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            create_lab_file_exclusive(&dir, &target, &stamped.run_id, &bytes)?;
+        }
+        Err(err) => {
+            return Err(format!(
+                "read existing lab result {}: {err}",
+                target.display()
+            ));
         }
     }
-    atomic_write_0600(&target, &bytes).map_err(|err| err.to_string())?;
     Ok(target)
+}
+
+/// Create `target` exclusively with `bytes` at mode 0600 via a
+/// fully-written same-directory temp hard-linked onto the target.
+/// `link(2)` is atomic create-if-absent: a concurrent persist for
+/// the same `run_id` that lands first turns this into a read-back
+/// compare instead of a silent overwrite. Mirrors the
+/// queue-identity claim pattern.
+fn create_lab_file_exclusive(
+    dir: &Path,
+    target: &Path,
+    run_id: &str,
+    bytes: &[u8],
+) -> Result<(), String> {
+    use std::io::Write as _;
+
+    let mut tmp_path = PathBuf::new();
+    let mut file = None;
+    for attempt in 0..8 {
+        let candidate = dir.join(format!(
+            ".run-{run_id}.json.tmp-{}-{attempt}",
+            std::process::id()
+        ));
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        match options.open(&candidate) {
+            Ok(opened) => {
+                tmp_path = candidate;
+                file = Some(opened);
+                break;
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => {
+                return Err(format!(
+                    "create temp lab result in {}: {err}",
+                    dir.display()
+                ));
+            }
+        }
+    }
+    let Some(mut file) = file else {
+        return Err(format!(
+            "create temp lab result in {}: name exhaustion",
+            dir.display()
+        ));
+    };
+    if let Err(err) = file.write_all(bytes).and_then(|()| file.sync_all()) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!(
+            "write temp lab result {}: {err}",
+            tmp_path.display()
+        ));
+    }
+    drop(file);
+    match fs::hard_link(&tmp_path, target) {
+        Ok(()) => {
+            let _ = fs::remove_file(&tmp_path);
+            Ok(())
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+            let _ = fs::remove_file(&tmp_path);
+            match fs::read(target) {
+                Ok(existing) if existing == bytes => Ok(()),
+                Ok(_) => Err("lab_run_id_collision".to_string()),
+                Err(read_err) => Err(format!(
+                    "read existing lab result {}: {read_err}",
+                    target.display()
+                )),
+            }
+        }
+        Err(err) => {
+            let _ = fs::remove_file(&tmp_path);
+            Err(format!(
+                "link lab result {} -> {}: {err}",
+                tmp_path.display(),
+                target.display()
+            ))
+        }
+    }
 }
