@@ -3186,13 +3186,11 @@ async fn static_report_counters_are_discarded_not_surfaced() {
     // static lane's findings; the StaticReport counters
     // (files_scanned / hits_dropped / files_over_budget) are
     // discarded — they surface in neither the published
-    // result nor the capture. (Test-side reads such as the
-    // A15 files_scanned witness are not engine-summary
-    // surfacing and do not change this disposition.)
+    // result nor the capture.
     let root = tempdir("slice-static-discard");
     // The header literal is split so no contiguous private-key
-    // header is committed in-tree (gen-1 security flag); the
-    // fixture file written at runtime is byte-identical.
+    // header is committed in-tree; the fixture file written at
+    // runtime is byte-identical.
     let h = harness_multi(
         &root,
         &[(
