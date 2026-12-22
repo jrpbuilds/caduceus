@@ -89,6 +89,9 @@ pub fn render_human(report: &ReadinessReport) -> String {
             );
         }
     }
+    if let Some(freshness) = &report.tick_freshness {
+        output.push_str(&format!("  tick freshness: {}\n", freshness.describe()));
+    }
     if let Some(pricing) = &report.usd_pricing {
         for row in &pricing.models {
             match &row.model {

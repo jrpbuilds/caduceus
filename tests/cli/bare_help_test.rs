@@ -24,7 +24,7 @@ use fixtures::tempdir;
 
 /// Subcommand names clap renders in the top-level help. The assert
 /// below keeps them in one place so a rename fails loudly here.
-const SUBCOMMANDS: [&str; 8] = [
+const SUBCOMMANDS: [&str; 9] = [
     "run",
     "status",
     "doctor",
@@ -33,6 +33,7 @@ const SUBCOMMANDS: [&str; 8] = [
     "review",
     "migrate-state",
     "setup",
+    "logs",
 ];
 
 /// Write a minimal valid config pointing `state_dir` at *dir* and the

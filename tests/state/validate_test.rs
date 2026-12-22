@@ -4,7 +4,7 @@
 
 use caduceus::config::Config;
 use caduceus::validate::{
-    check_bridge_readable, first_unwritable_parent, is_executable_file, preflight,
+    check_worker_arg_readable, first_unwritable_parent, is_executable_file, preflight,
     process_groups_supported, resolve_executable, which_in, CheckOutcome,
 };
 #[path = "../fixtures/mod.rs"]
@@ -95,50 +95,62 @@ fn worker_command_missing_from_path_surfaces_unresolved() {
     ));
 }
 
-// Bundled bridge readability
+// Worker script argument readability (P6-1/L8: filename-generic)
 
 #[test]
-fn bundled_bridge_must_be_a_readable_file() {
+fn worker_script_arg_must_be_a_readable_file() {
     let _guard = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
 
-    let root = tempdir("bridge-readable");
+    let root = tempdir("worker-arg-readable");
     let path_env = make_path_env_with(&root, &["myworker", "git"]);
     let bindir = root.join("bin");
 
-    // First test: bridge present and readable.
-    let bridge = root.join("worker-bridge.py");
-    std::fs::write(&bridge, "#!/usr/bin/env python3\nprint('hello')\n").unwrap();
+    // First: script present and readable (deliberately NOT the old
+    // privileged bridge filename — the check is filename-generic).
+    let script = root.join("my-worker.py");
+    std::fs::write(&script, "#!/usr/bin/env python3\nprint('hello')\n").unwrap();
     let cfg = config_with_worker_command(
         &root,
         vec![
             bindir.join("myworker").to_string_lossy().to_string(),
-            bridge.to_string_lossy().to_string(),
+            script.to_string_lossy().to_string(),
         ],
     );
     let outcome = preflight(&cfg, &path_env).expect("preflight runs");
     assert_eq!(outcome, CheckOutcome::Ok);
 
-    // Second test: bridge missing.
-    std::fs::remove_file(&bridge).unwrap();
+    // Second: script missing.
+    std::fs::remove_file(&script).unwrap();
     let outcome = preflight(&cfg, &path_env).expect("preflight runs");
-    assert!(matches!(outcome, CheckOutcome::BridgeUnreadable { .. }));
+    assert!(matches!(outcome, CheckOutcome::WorkerArgUnreadable { .. }));
+
+    // Third: a non-path-like argv[1] (no separator) is not probed.
+    let cfg_flag = config_with_worker_command(
+        &root,
+        vec![
+            bindir.join("myworker").to_string_lossy().to_string(),
+            "--some-flag".to_string(),
+        ],
+    );
+    let outcome = preflight(&cfg_flag, &path_env).expect("preflight runs");
+    assert_eq!(outcome, CheckOutcome::Ok);
 }
 
 #[test]
-fn bridge_check_helper_distinguishes_file_from_directory() {
+fn worker_arg_check_helper_distinguishes_file_from_directory() {
     let _guard = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
-    let root = tempdir("bridge-helper");
+    let root = tempdir("worker-arg-helper");
 
     // Path that is a directory, not a file.
-    let dir_bridge = root.join("worker-bridge.py");
-    std::fs::create_dir_all(&dir_bridge).unwrap();
-    let err = check_bridge_readable(&PathBuf::from("/bin/echo"), dir_bridge.to_str().unwrap());
+    let dir_arg = root.join("worker-arg.py");
+    std::fs::create_dir_all(&dir_arg).unwrap();
+    let err = check_worker_arg_readable(&PathBuf::from("/bin/echo"), dir_arg.to_str().unwrap());
     assert!(err.is_err());
 
     // Path that is a regular file.
-    let file_bridge = root.join("worker-bridge-2.py");
-    std::fs::write(&file_bridge, "#!/usr/bin/env python3\n").unwrap();
-    let ok = check_bridge_readable(&PathBuf::from("/bin/echo"), file_bridge.to_str().unwrap());
+    let file_arg = root.join("worker-arg-2.py");
+    std::fs::write(&file_arg, "#!/usr/bin/env python3\n").unwrap();
+    let ok = check_worker_arg_readable(&PathBuf::from("/bin/echo"), file_arg.to_str().unwrap());
     assert!(ok.is_ok());
 }
 

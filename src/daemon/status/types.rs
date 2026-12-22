@@ -59,7 +59,7 @@ pub struct StatusReport {
     /// the metadata file. The CLI refuses to start a tick in
     /// that mode; the operator must clear the marker.
     pub state_corrupt: bool,
-    /// Readiness diagnostics: bridge/harness/provider status.
+    /// Readiness diagnostics: worker-argument/provider status.
     pub readiness: Option<BTreeMap<String, String>>,
     /// Pool state: "idle", "active(n)", "saturated", or "draining".
     pub pool_state: Option<String>,

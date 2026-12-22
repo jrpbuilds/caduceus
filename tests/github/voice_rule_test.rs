@@ -7,7 +7,10 @@
 
 use caduceus::config::{Config, RawConfig};
 use caduceus::error::VoiceError;
-use caduceus::finalize::{
+// P6-1 voice re-pin: validators are pinned at their keeper-side
+// home (`github::client::voice`), not the deletion-side finalize
+// module (which re-exports them until P6-2).
+use caduceus::github::client::voice::{
     first_forbidden_term, terminal_from_voice, validate_comment, validate_pr_body,
     validate_pr_title, validate_public_text, DEFAULT_COMMENT_MAX_BYTES, DEFAULT_PR_BODY_MAX_BYTES,
     DEFAULT_PR_TITLE_MAX_BYTES,

@@ -18,7 +18,7 @@ pub mod render_interactive;
 pub mod render_plain;
 pub mod types;
 
-pub use self::build::{build_report, build_report_from_state};
+pub use self::build::{build_report, build_report_from_state, build_report_with_worker_arg};
 pub use self::collect::compute_next_head;
 pub use self::render::{render_human, render_human_styled, render_json, report};
 pub use self::types::{

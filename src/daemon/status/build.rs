@@ -24,6 +24,18 @@ pub fn build_report(
     state_dir: &Path,
     state_backend: &str,
 ) -> CaduceusResult<(StatusReport, Option<StatusDiagnostic>)> {
+    build_report_with_worker_arg(state_dir, state_backend, None)
+}
+
+/// [`build_report`] with the configured worker command's script
+/// argument (argv[1]) for the readiness probe (P6-1/L7:
+/// genericised from the former bridge-filename probe — any
+/// worker script path is probed the same way).
+pub fn build_report_with_worker_arg(
+    state_dir: &Path,
+    state_backend: &str,
+    worker_arg: Option<&str>,
+) -> CaduceusResult<(StatusReport, Option<StatusDiagnostic>)> {
     if !state_dir.exists() {
         let report = empty_report(state_dir);
         return Ok((report, Some(StatusDiagnostic::NoState)));
@@ -121,20 +133,18 @@ pub fn build_report(
     //    in that mode.
     report.state_corrupt = meta.is_corrupt();
 
-    // 7. Readiness diagnostics: check bridge existence
-    //    and provider status.
+    // 7. Readiness diagnostics: probe the configured worker
+    //    script argument (argv[1]) and provider status (P6-1/L7).
     let mut readiness = BTreeMap::new();
-    let bridge_path = state_dir
-        .parent()
-        .map(|p| p.join("caduceus").join("worker-bridge.py"));
-    match bridge_path {
-        Some(ref p) if p.is_file() => {
-            readiness.insert("bridge".to_string(), "present".to_string());
-            readiness.insert("harness".to_string(), "present".to_string());
+    match worker_arg {
+        Some(arg) if Path::new(arg).is_file() => {
+            readiness.insert("worker".to_string(), "present".to_string());
         }
-        _ => {
-            readiness.insert("bridge".to_string(), "missing".to_string());
-            readiness.insert("harness".to_string(), "missing".to_string());
+        Some(_) => {
+            readiness.insert("worker".to_string(), "missing".to_string());
+        }
+        None => {
+            readiness.insert("worker".to_string(), "not-applicable".to_string());
         }
     }
     readiness.insert("provider".to_string(), "not-applicable".to_string());

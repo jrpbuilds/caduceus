@@ -2,9 +2,10 @@
 //! classifier (`tests/fixtures/doctor_report.rs`).
 //!
 //! The gate must SKIP — not fail — when `caduceus doctor` cannot run
-//! green because the host is not configured for caduceus (e.g. no
-//! provider secret in the shell), while still failing when the
-//! doctor report shows a real `daemon-defect`.
+//! green because the host is not configured for caduceus (a
+//! well-formed UNAVAILABLE `--json` report), while still failing
+//! on a malformed or contract-breaking report. P6-1/L10: keyed to
+//! the Rust `doctor --json` report, not legacy verbose text.
 //!
 //! The pure classifier in `fixtures::doctor_report` carries its own
 //! unit tests; this binary adds real-process tests proving the
@@ -35,41 +36,25 @@ fn write_script(dir: &std::path::Path, name: &str, body: &str) -> PathBuf {
     path
 }
 
-/// Doctor report for a missing provider secret — the shape
-/// `caduceus doctor --verbose` prints for `config-incomplete`.
-const REPORT_CONFIG_INCOMPLETE: &[&str] = &[
-    "[OK] Binary — caduceus binary is built",
-    "",
-    "[FAIL] Provider Secret — no provider secret name configured (checked CADUCEUS_GITHUB_TOKEN, GITHUB_TOKEN, GH_TOKEN)",
-    "       next action: set one of CADUCEUS_GITHUB_TOKEN, GITHUB_TOKEN, or GH_TOKEN in the environment",
-    "       detail:      no provider secret name configured (checked …)",
-    "       category:    config-incomplete",
-];
+/// `caduceus doctor --json` reports (P6-1/L10 re-key). Single-line
+/// JSON with no single quotes, so the fake-binary printf below
+/// stays safe.
+const REPORT_UNAVAILABLE_JSON: &str = r#"{"schema_version":"1.0.0","verdict":"UNAVAILABLE","checks":[{"id":"platform","status":"pass","detail":"ok","remediation":null},{"id":"image","status":"fail","detail":"no engine","remediation":"install podman"}]}"#;
 
-/// Doctor report for a stale worktree lock — a real `daemon-defect`.
-const REPORT_DAEMON_DEFECT: &[&str] = &[
-    "[FAIL] Worktree Lock — stale .worktrees/.lock at /x/.lock (no Caduceus daemon holds the flock)",
-    "       next action: remove /x/.lock with `rm` …",
-    "       detail:      workdir_base=/x; stale_count=1 held_count=0",
-    "       category:    daemon-defect",
-];
+/// A report carrying an unknown check id — format drift the
+/// classifier must fail safe on (the re-keyed daemon-defect case).
+const REPORT_UNKNOWN_CHECK_JSON: &str = r#"{"schema_version":"1.0.0","verdict":"UNAVAILABLE","checks":[{"id":"quantum","status":"fail","detail":"unexpected","remediation":"see docs"}]}"#;
 
-/// Doctor report for an unreachable gateway — `gateway-inactive`,
-/// doctor exit 2.
-const REPORT_GATEWAY_INACTIVE: &[&str] = &[
-    "[FAIL] Cron Capability — the gateway is not reachable",
-    "       category:    gateway-inactive",
-];
+/// Healthy `doctor --json` report.
+const REPORT_READY_JSON: &str = r#"{"schema_version":"1.0.0","verdict":"READY","checks":[{"id":"platform","status":"pass","detail":"ok","remediation":null}]}"#;
 
-/// Build a fake `caduceus` executable that prints `lines` (one per line)
-/// to stdout and exits with `code` for the `doctor` subcommand.
-fn fake_caduceus(dir: &std::path::Path, lines: &[&str], code: i32) -> PathBuf {
+/// Build a fake `caduceus` executable that prints `json` to stdout
+/// and exits with `code` for the `doctor` subcommand.
+fn fake_caduceus(dir: &std::path::Path, json: &str, code: i32) -> PathBuf {
     let mut script = String::from("#!/bin/sh\n");
     script.push_str("if [ \"$1\" = doctor ]; then\n");
-    for line in lines {
-        // Single-quoted heredoc-free echo; lines contain no single quotes.
-        script.push_str(&format!("printf '%s\\n' '{line}'\n"));
-    }
+    // Single-quoted heredoc-free echo; JSON contains no single quotes.
+    script.push_str(&format!("printf '%s\\n' '{json}'\n"));
     script.push_str(&format!("exit {code}\n"));
     script.push_str("fi\nexit 0\n");
     write_script(dir, "caduceus", &script)
@@ -83,7 +68,7 @@ fn spawn_doctor(binary: &std::path::Path) -> std::process::Output {
     let mut last_err = None;
     for _ in 0..5 {
         match Command::new(binary)
-            .args(["doctor", "--verbose"])
+            .args(["doctor", "--json"])
             .stdin(std::process::Stdio::null())
             .stderr(std::process::Stdio::piped())
             .output()
@@ -102,7 +87,7 @@ fn spawn_doctor(binary: &std::path::Path) -> std::process::Output {
     );
 }
 
-/// Run the fake caduceus with `doctor --verbose` and classify.
+/// Run the fake caduceus with `doctor --json` and classify.
 fn run_and_classify(binary: &std::path::Path) -> DoctorVerdict {
     let output = spawn_doctor(binary);
     let stdout = String::from_utf8_lossy(&output.stdout).to_string();
@@ -110,42 +95,44 @@ fn run_and_classify(binary: &std::path::Path) -> DoctorVerdict {
 }
 
 #[test]
-fn fake_caduceus_doctor_config_incomplete_skips() {
+fn fake_caduceus_doctor_unavailable_skips() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let binary = fake_caduceus(dir.path(), REPORT_CONFIG_INCOMPLETE, 1);
+    let binary = fake_caduceus(dir.path(), REPORT_UNAVAILABLE_JSON, 1);
     let verdict = run_and_classify(&binary);
     assert!(
         matches!(verdict, DoctorVerdict::Skip(_)),
-        "config-incomplete-only doctor must classify as Skip, got {verdict:?}"
+        "UNAVAILABLE doctor must classify as Skip, got {verdict:?}"
     );
 }
 
 #[test]
-fn fake_caduceus_doctor_daemon_defect_fails() {
+fn fake_caduceus_doctor_unknown_check_id_fails() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let binary = fake_caduceus(dir.path(), REPORT_DAEMON_DEFECT, 1);
+    let binary = fake_caduceus(dir.path(), REPORT_UNKNOWN_CHECK_JSON, 1);
     let verdict = run_and_classify(&binary);
     assert!(
         matches!(verdict, DoctorVerdict::Defect(_)),
-        "daemon-defect doctor must classify as Defect, got {verdict:?}"
+        "unknown-check-id doctor must classify as Defect, got {verdict:?}"
     );
 }
 
 #[test]
-fn fake_caduceus_doctor_host_capability_skips() {
+fn fake_caduceus_doctor_exit_two_fails_safe() {
+    // Plain doctor is exit 0/1 only (P6-1/L10); exit 2 belongs to
+    // the --llm-probe matrix the canary never invokes.
     let dir = tempfile::tempdir().expect("tempdir");
-    let binary = fake_caduceus(dir.path(), REPORT_GATEWAY_INACTIVE, 2);
+    let binary = fake_caduceus(dir.path(), REPORT_UNAVAILABLE_JSON, 2);
     let verdict = run_and_classify(&binary);
     assert!(
-        matches!(verdict, DoctorVerdict::Skip(_)),
-        "exit-2 gateway-inactive doctor must classify as Skip, got {verdict:?}"
+        matches!(verdict, DoctorVerdict::Defect(_)),
+        "exit-2 doctor must classify as Defect, got {verdict:?}"
     );
 }
 
 #[test]
 fn fake_caduceus_doctor_healthy_passes() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let binary = fake_caduceus(dir.path(), &["[OK] Binary — caduceus binary is built"], 0);
+    let binary = fake_caduceus(dir.path(), REPORT_READY_JSON, 0);
     let verdict = run_and_classify(&binary);
     assert_eq!(
         verdict,
@@ -182,7 +169,7 @@ fn fake_caduceus_doctor_unparsable_fails_safe() {
 #[test]
 fn fake_caduceus_reports_arrive_on_stdout() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let binary = fake_caduceus(dir.path(), REPORT_CONFIG_INCOMPLETE, 1);
+    let binary = fake_caduceus(dir.path(), REPORT_UNAVAILABLE_JSON, 1);
     let output = spawn_doctor(&binary);
     assert!(
         output.stderr.is_empty(),

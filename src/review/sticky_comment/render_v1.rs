@@ -6,7 +6,7 @@ use crate::review::{Finding, Review, Severity, Verdict};
 use super::marker::marker_for_generation;
 
 /// Hard cap on the rendered sticky body. Matches the validator's
-/// `DEFAULT_COMMENT_MAX_BYTES` (`src/finalize/voice.rs`) and GitHub's
+/// `DEFAULT_COMMENT_MAX_BYTES` (`src/github/client/voice.rs`) and GitHub's
 /// documented 65,536-byte comment limit.
 pub const STICKY_COMMENT_MAX_BYTES: usize = 65_536;
 

@@ -52,7 +52,11 @@ pub(crate) fn home_dir() -> Option<PathBuf> {
 }
 
 pub(crate) fn default_state_dir() -> PathBuf {
-    expand_leading_tilde(PathBuf::from("~/.hermes/caduceus-state"))
+    // P6-1/L5: the standalone default leaves the Hermes home tree.
+    // An explicit `state_dir` in config is unaffected; operators
+    // relying on the old default must set `state_dir` (or copy
+    // state) — release-noted in docs/release-notes.md.
+    expand_leading_tilde(PathBuf::from("~/.local/state/caduceus"))
 }
 
 pub(crate) fn default_workdir_base() -> PathBuf {

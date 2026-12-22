@@ -16,6 +16,7 @@ use caduceus::error::{CaduceusError, CaduceusResult};
 
 mod doctor;
 mod gc;
+mod logs;
 mod migrate;
 mod parser;
 mod queue;
@@ -149,8 +150,12 @@ pub fn run() -> CaduceusResult<()> {
             // Load the same config the canonical tick
             // would use, then render the report.
             let config = Config::load_for_cli()?;
-            let (output, diagnostic) =
-                caduceus::status::report(&config.state_dir, &config.state_backend, json)?;
+            let (output, diagnostic) = caduceus::status::report(
+                &config.state_dir,
+                &config.state_backend,
+                config.worker_command.get(1).map(String::as_str),
+                json,
+            )?;
             if json {
                 println!("{output}");
             } else {
@@ -230,5 +235,6 @@ pub fn run() -> CaduceusResult<()> {
             }
             Ok(())
         }
+        Some(Command::Logs { lines, follow }) => logs::run_logs(lines, follow),
     }
 }

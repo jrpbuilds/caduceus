@@ -2,10 +2,11 @@ use caduceus::config::{Config, GhRunner, GhRunnerOutput, GitHubAppConfig, TokenE
 use caduceus::error::CaduceusError;
 use caduceus::executor::oci_platform::host_platform;
 use caduceus::readiness::{
-    assemble_report, probe_github_app, render_human, run_live_with_options, CheckId, CheckResult,
-    CheckStatus, DiagnosticCanary, DiagnosticStatus, GithubAppDiagnostic, ProbeOptions,
-    ReadinessVerdict,
+    assemble_report, probe_github_app, render_human, run_live_with_options, tick_freshness_at,
+    tick_freshness_report, CheckId, CheckResult, CheckStatus, DiagnosticCanary, DiagnosticStatus,
+    GithubAppDiagnostic, ProbeOptions, ReadinessVerdict, TICK_FRESHNESS_STALE_SECONDS,
 };
+use chrono::{DateTime, Utc};
 #[path = "fixtures/mod.rs"]
 mod fixtures;
 use fixtures::{tempdir, test_private_key_pem, write_executable_script};
@@ -603,4 +604,68 @@ fn github_app_diagnostic_renders_in_human_report() {
     );
     // And it stays out of the mandatory verdict.
     assert_eq!(report.verdict, ReadinessVerdict::Ready);
+}
+
+#[test]
+fn tick_freshness_threshold_matches_legacy_surface() {
+    // P6-1/L9: the deleted Python surface used 30 minutes.
+    assert_eq!(TICK_FRESHNESS_STALE_SECONDS, 1800);
+}
+
+#[test]
+fn tick_freshness_fresh_stale_and_never_run() {
+    let now: DateTime<Utc> = "2026-12-22T12:00:00Z".parse().unwrap();
+
+    let fresh = tick_freshness_at(
+        Some(now - chrono::Duration::seconds(60)),
+        Some(now - chrono::Duration::seconds(30)),
+        now,
+    );
+    assert_eq!(fresh.age_seconds, Some(60));
+    assert!(!fresh.stale);
+    assert!(fresh.describe().starts_with("fresh"));
+
+    let stale = tick_freshness_at(
+        Some(now - chrono::Duration::seconds(TICK_FRESHNESS_STALE_SECONDS)),
+        None,
+        now,
+    );
+    assert_eq!(stale.age_seconds, Some(TICK_FRESHNESS_STALE_SECONDS));
+    assert!(stale.stale);
+    assert!(stale.describe().starts_with("STALE"));
+
+    let never = tick_freshness_at(None, None, now);
+    assert_eq!(never.age_seconds, None);
+    assert!(!never.stale);
+    assert_eq!(never.describe(), "no tick recorded yet");
+}
+
+#[test]
+fn tick_freshness_renders_and_stays_out_of_verdict() {
+    let now: DateTime<Utc> = "2026-12-22T12:00:00Z".parse().unwrap();
+    let mut report = assemble_report(checks(CheckStatus::Pass));
+    assert!(report.tick_freshness.is_none());
+    report.tick_freshness = Some(tick_freshness_at(
+        Some(now - chrono::Duration::seconds(7200)),
+        None,
+        now,
+    ));
+    let rendered = render_human(&report);
+    assert!(
+        rendered.contains("tick freshness: STALE"),
+        "got: {rendered}"
+    );
+    // Informational only: mandatory verdict unchanged.
+    assert_eq!(report.verdict, ReadinessVerdict::Ready);
+    // JSON carries the section additively.
+    let json = serde_json::to_value(&report).expect("serialize report");
+    assert_eq!(json["tick_freshness"]["stale"], serde_json::json!(true));
+    assert_eq!(json["tick_freshness"]["age_seconds"], serde_json::json!(7200));
+}
+
+#[test]
+fn tick_freshness_report_omits_missing_state() {
+    let dir = tempdir("tick-freshness-missing");
+    let missing = dir.join("no-such-state-dir");
+    assert!(tick_freshness_report(&missing).is_none());
 }
