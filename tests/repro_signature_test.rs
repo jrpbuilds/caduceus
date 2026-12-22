@@ -141,7 +141,11 @@ fn workflow_keeps_hardened_shape() {
     );
     // A privileged pull_request_target workflow must pin actions to
     // full commit SHAs, never mutable major-version tags.
-    for action in ["actions/checkout@", "actions/upload-artifact@", "actions/download-artifact@"] {
+    for action in [
+        "actions/checkout@",
+        "actions/upload-artifact@",
+        "actions/download-artifact@",
+    ] {
         let pinned = workflow.contains(&format!("{action}"));
         assert!(pinned, "missing pinned action: {action}");
         assert!(
