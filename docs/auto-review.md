@@ -7,8 +7,7 @@ published as a single sticky PR comment — one comment per PR, updated in place
 as the PR evolves.
 
 Module map and tick placement:
-[docs/architecture/auto-review.md](architecture/auto-review.md). Wiki mirror:
-[Auto Review](https://github.com/jrpbuilds/caduceus/wiki/Auto-Review).
+[docs/architecture/auto-review.md](architecture/auto-review.md).
 
 ## What Auto Review does
 
@@ -41,7 +40,7 @@ containment. The minimal config looks like this:
 executor_mode: oci
 sandbox:
   image: registry.example.com/caduceus-worker@sha256:<64-hex-digest>
-  # ... other sandbox fields as documented in the wiki
+  # ... other sandbox fields: see the Config reference below
 auto_review:
   enabled: true
   # require_ci_pass: true   # default — omit; false also admits known-red heads

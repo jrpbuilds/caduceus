@@ -50,8 +50,7 @@ to the actual change; the example is not a prescribed value.
   add inline test modules under `src/`.
 - Keep Markdown links relative.
 - Do not edit daemon state, claim files, or transcripts directly. Use the
-  recovery procedures in
-  [State-Recovery](https://github.com/jrpbuilds/caduceus/wiki/State-Recovery).
+  recovery procedures in [docs/recovery.md](docs/recovery.md).
 
 ## License
 
