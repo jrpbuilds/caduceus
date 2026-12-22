@@ -1419,7 +1419,8 @@ impl Drop for TmpGuard {
 ///
 /// Writes a standalone `config.yaml` under `config_dir`. Refuses when
 /// `$CADUCEUS_CONFIG` is set because that env var targets a specific
-/// authoritative path. An existing file is left untouched.
+/// authoritative path. An existing file is left untouched. Creates
+/// `config_dir` (including parents) when it does not exist yet.
 ///
 /// Uses a mode-`0600` temporary file in the same directory, atomic
 /// [`std::fs::rename`], and a [`TmpGuard`] that cleans the temp file on
@@ -1480,6 +1481,10 @@ worker_command: ["python3", "worker.py"]
 executor_mode: trusted_host
 reduced_containment_acknowledged: true
 "#;
+
+    // The config dir may not exist yet on a fresh standalone install.
+    std::fs::create_dir_all(config_dir)
+        .map_err(|e| CaduceusError::Config(format!("failed to create config directory: {e}")))?;
 
     // Write temp file in the same directory.
     let tmp_path = config_path.with_file_name("config.yaml.tmp");

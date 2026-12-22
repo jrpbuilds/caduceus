@@ -229,6 +229,23 @@ fn setup_config_creates_mode_0600() {
 }
 
 #[test]
+fn setup_config_creates_missing_config_dir() {
+    with_env(&[("CADUCEUS_CONFIG", None)], || {
+        let root = tempdir("ac06-create-missing-dir");
+        // Deliberately do NOT create config_dir: a fresh standalone
+        // install has no ~/.config/caduceus yet.
+        let config_dir = root.join("config");
+        assert!(!config_dir.exists(), "precondition: config dir absent");
+
+        let report = caduceus::config::setup_config(&config_dir, false)
+            .expect("setup_config creates missing config dir");
+        assert_eq!(report.action, SetupAction::Created, "should be Created");
+        assert!(config_dir.is_dir(), "config dir should now exist");
+        assert!(report.path.is_file(), "config file should exist");
+    });
+}
+
+#[test]
 fn setup_config_dry_run_does_not_write() {
     with_env(&[("CADUCEUS_CONFIG", None)], || {
         let root = tempdir("ac06-dry-run");
