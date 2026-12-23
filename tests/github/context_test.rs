@@ -177,7 +177,7 @@ fn removed_ignore_patterns_key_fails_at_load() {
     // builder; its mere presence hard-fails at load with the named
     // migration message.
     let raw = RawConfig {
-        comment_ignore_patterns: Some(vec!["[unclosed".to_string()]),
+        comment_ignore_patterns: Some(Some(vec!["[unclosed".to_string()])),
         worker_command: Some(vec!["python3".to_string(), "bridge.py".to_string()]),
         reduced_containment_acknowledged: Some(true),
         ..Default::default()

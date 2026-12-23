@@ -65,8 +65,8 @@ fn attic_keys_hard_fail_at_load_with_named_messages() {
     // defaults) with the named migration messages — never a
     // resolved field, never a generic serde error.
     let raw = RawConfig {
-        archive_on_retry: Some(false),
-        attic_retention_days: Some(30),
+        archive_on_retry: Some(Some(false)),
+        attic_retention_days: Some(Some(30)),
         worker_command: Some(vec!["/bin/true".to_string()]),
         reduced_containment_acknowledged: Some(true),
         ..Default::default()
@@ -84,9 +84,27 @@ fn attic_keys_hard_fail_at_load_with_named_messages() {
 }
 
 #[test]
+fn removed_key_with_explicit_null_hard_fails_at_load() {
+    // Presence is key presence, not a value: an explicit YAML null
+    // (`archive_on_retry:`) must hard-fail with the named message
+    // exactly like a valued occurrence. Serde parses absent and
+    // explicit-null both to None for a plain Option carrier, so
+    // the carriers are Option<Option<T>> (outer = present).
+    let yaml = "archive_on_retry:\nattic_retention_days: 30\nworker_command: [\"/bin/true\"]\n";
+    let raw: RawConfig = serde_yaml::from_str(yaml).expect("yaml parses");
+    let err = Config::from_raw(raw, &LoadContext::default())
+        .expect_err("explicit null removed key must fail");
+    let msg = format!("{err}");
+    assert!(
+        msg.contains("archive_on_retry: removed — issue retries are gone"),
+        "unexpected error: {msg}"
+    );
+}
+
+#[test]
 fn attic_zero_retention_is_rejected() {
     let raw = RawConfig {
-        attic_retention_days: Some(0),
+        attic_retention_days: Some(Some(0)),
         worker_command: Some(vec!["/bin/true".to_string()]),
         reduced_containment_acknowledged: Some(true),
         ..Default::default()
@@ -139,8 +157,8 @@ fn git_author_keys_hard_fail_at_load_with_named_messages() {
     // operator any more; both keys hard-fail with their named
     // migration messages.
     let raw = RawConfig {
-        git_author_name: Some("Ops Bot".to_string()),
-        git_author_email: Some("ops@example.com".to_string()),
+        git_author_name: Some(Some("Ops Bot".to_string())),
+        git_author_email: Some(Some("ops@example.com".to_string())),
         worker_command: Some(vec!["/bin/true".to_string()]),
         reduced_containment_acknowledged: Some(true),
         ..Default::default()

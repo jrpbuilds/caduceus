@@ -1195,6 +1195,38 @@ impl LlmConfig {
     }
 }
 
+/// Presence-tracking deserializer for the P6-2 removed-key carriers:
+/// absent stays `None` (via `#[serde(default)]` at the field), while
+/// an explicitly present key maps to `Some(...)` even when its value
+/// is null. Plain `Option<Option<T>>` cannot express this in YAML,
+/// where a null collapses the outer option.
+fn de_presence_option<'de, D, T>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    D: serde::de::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    struct PresenceVisitor<T>(std::marker::PhantomData<T>);
+    impl<'de, T: Deserialize<'de>> serde::de::Visitor<'de> for PresenceVisitor<T> {
+        type Value = Option<Option<T>>;
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("an optional value that records key presence")
+        }
+        fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+            Ok(Some(None))
+        }
+        fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+            Ok(Some(None))
+        }
+        fn visit_some<D2: serde::de::Deserializer<'de>>(
+            self,
+            deserializer: D2,
+        ) -> Result<Self::Value, D2::Error> {
+            T::deserialize(deserializer).map(|v| Some(Some(v)))
+        }
+    }
+    deserializer.deserialize_option(PresenceVisitor(std::marker::PhantomData))
+}
+
 /// Loose deserialisation layer used to read the YAML before the source
 /// path is known. All fields are optional here so the daemon can fill
 /// in defaults and resolve the worker command after the load context is
@@ -1230,19 +1262,25 @@ pub struct RawConfig {
     pub worktree_gc_disabled: Option<bool>,
     /// P6-2 intercept carrier (never resolved): presence hard-fails
     /// load with the named migration message. Removed by the P6-6
-    /// sweep.
-    pub archive_on_retry: Option<bool>,
+    /// sweep. The outer `Option` tracks key presence (absent vs
+    /// explicit null) so valued and null occurrences hard-fail alike.
+    #[serde(default, deserialize_with = "de_presence_option")]
+    pub archive_on_retry: Option<Option<bool>>,
     /// P6-2 intercept carrier (never resolved); see `archive_on_retry`.
-    pub attic_retention_days: Option<u64>,
+    #[serde(default, deserialize_with = "de_presence_option")]
+    pub attic_retention_days: Option<Option<u64>>,
     pub max_retries_per_issue: Option<u32>,
     pub retry_backoff_seconds: Option<u64>,
     /// P6-2 intercept carrier (never resolved); see `archive_on_retry`.
-    pub ticket_label_code: Option<String>,
+    #[serde(default, deserialize_with = "de_presence_option")]
+    pub ticket_label_code: Option<Option<String>>,
     /// P6-2 intercept carrier (never resolved); see `archive_on_retry`.
-    pub remove_label_on_completion: Option<bool>,
+    #[serde(default, deserialize_with = "de_presence_option")]
+    pub remove_label_on_completion: Option<Option<bool>>,
     pub feedback_author_allowlist: Option<Vec<String>>,
     /// P6-2 intercept carrier (never resolved); see `archive_on_retry`.
-    pub comment_ignore_patterns: Option<Vec<String>>,
+    #[serde(default, deserialize_with = "de_presence_option")]
+    pub comment_ignore_patterns: Option<Option<Vec<String>>>,
     pub comment_forbidden_strings: Option<Vec<String>>,
     pub worker_env_allowlist: Option<Vec<String>>,
     /// Deleted YAML token rung (S3.2b): retained only so a
@@ -1254,14 +1292,17 @@ pub struct RawConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub github_app: Option<RawGitHubAppConfig>,
     /// P6-2 intercept carriers (never resolved); see `archive_on_retry`.
-    pub git_author_name: Option<String>,
-    pub git_author_email: Option<String>,
+    #[serde(default, deserialize_with = "de_presence_option")]
+    pub git_author_name: Option<Option<String>>,
+    #[serde(default, deserialize_with = "de_presence_option")]
+    pub git_author_email: Option<Option<String>>,
     pub api_base: Option<String>,
     pub dry_run: Option<bool>,
     pub worker_parallelism: Option<u32>,
     pub per_repo_parallelism: Option<u32>,
     /// P6-2 intercept carrier (never resolved); see `archive_on_retry`.
-    pub max_issues_per_tick: Option<u32>,
+    #[serde(default, deserialize_with = "de_presence_option")]
+    pub max_issues_per_tick: Option<Option<u32>>,
     pub max_reviews_per_tick: Option<u32>,
     pub discovery_max_pages: Option<u32>,
     pub scheduler_lease_ttl_seconds: Option<u64>,
