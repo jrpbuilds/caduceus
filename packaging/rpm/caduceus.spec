@@ -24,6 +24,10 @@
 %{!?_userunitdir:%global _userunitdir %{_prefix}/lib/systemd/user}
 %{!?_sysusersdir:%global _sysusersdir %{_prefix}/lib/sysusers.d}
 
+# Vendor repackaging of a prebuilt binary: no sources are compiled in
+# %build, so the debuginfo package would have an empty file list.
+%global debug_package %{nil}
+
 Name:           caduceus
 Version:        2.3.0
 Release:        1%{?dist}
@@ -81,6 +85,10 @@ install -Dm0600 packaging/environment \
     %{buildroot}/etc/caduceus/environment
 install -Dm0644 packaging/config.yaml \
     %{buildroot}%{_docdir}/%{name}/examples/config.yaml
+install -Dm0644 README.md %{buildroot}%{_docdir}/%{name}/README.md
+install -Dm0644 CHANGELOG.md %{buildroot}%{_docdir}/%{name}/CHANGELOG.md
+install -Dm0644 packaging/README.md \
+    %{buildroot}%{_docdir}/%{name}/packaging/README.md
 
 %check
 # A bare invocation prints help and exits 0 (git-style); this also proves
@@ -95,8 +103,10 @@ install -Dm0644 packaging/config.yaml \
 %dir /etc/caduceus
 %attr(0644,root,root) %config(noreplace) /etc/caduceus/config.yaml
 %attr(0600,root,root) %config(noreplace) /etc/caduceus/environment
+%{_docdir}/%{name}/README.md
+%{_docdir}/%{name}/CHANGELOG.md
+%{_docdir}/%{name}/packaging/README.md
 %{_docdir}/%{name}/examples/config.yaml
-%doc README.md CHANGELOG.md packaging/README.md
 %license LICENSE
 
 %post
