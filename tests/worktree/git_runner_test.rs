@@ -519,3 +519,62 @@ fn reap_refuses_untrusted_parent() {
     assert_eq!(reap_stale_cred_tmp_for_tests(&root2, Duration::ZERO), 0);
     assert!(dir.exists(), "dir under wide parent untouched");
 }
+
+#[cfg(unix)]
+#[test]
+fn create_refuses_untrusted_parent() {
+    use caduceus::worktree::git_runner::create_cred_tmp_dir_for_tests;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    // Symlinked parent: a pre-planted cred-tmp link (helper
+    // runners root state_dir at the shared /tmp) must not
+    // redirect credential files outside the state dir —
+    // create applies the same parent trust rule as reaping.
+    let root = tempdir("create-parent-symlink");
+    std::fs::create_dir_all(&root).expect("seed root");
+    let target = tempdir("create-parent-target");
+    std::os::unix::fs::symlink(&target, root.join("cred-tmp")).expect("plant parent symlink");
+    assert!(
+        create_cred_tmp_dir_for_tests(&root).is_none(),
+        "symlinked cred-tmp parent refused at create"
+    );
+    let leftovers: Vec<_> = std::fs::read_dir(&target)
+        .expect("target read")
+        .flatten()
+        .collect();
+    assert!(
+        leftovers.is_empty(),
+        "nothing created under symlinked parent: {leftovers:?}"
+    );
+
+    // Group/other-accessible parent: production creates 0700;
+    // a pre-planted wide parent is refused at create too.
+    let root2 = tempdir("create-parent-mode");
+    let parent2 = root2.join("cred-tmp");
+    std::fs::create_dir_all(&parent2).expect("seed wide parent");
+    std::fs::set_permissions(&parent2, std::fs::Permissions::from_mode(0o777))
+        .expect("widen parent");
+    assert!(
+        create_cred_tmp_dir_for_tests(&root2).is_none(),
+        "0777 cred-tmp parent refused at create"
+    );
+
+    // Happy path beside the refusals: a fresh parent is
+    // created 0700 with a fresh 0700 per-invocation dir.
+    let root3 = tempdir("create-parent-fresh");
+    let dir = create_cred_tmp_dir_for_tests(&root3).expect("fresh cred dir created");
+    assert!(dir.is_dir(), "fresh cred dir exists: {dir:?}");
+    assert_eq!(
+        std::fs::metadata(dir.parent().expect("cred parent"))
+            .expect("cred parent stat")
+            .mode()
+            & 0o777,
+        0o700,
+        "fresh cred-tmp parent is daemon-private"
+    );
+    assert_eq!(
+        std::fs::metadata(&dir).expect("cred dir stat").mode() & 0o777,
+        0o700,
+        "fresh per-invocation cred dir is daemon-private"
+    );
+}

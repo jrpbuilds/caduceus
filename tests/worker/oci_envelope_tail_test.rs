@@ -653,6 +653,29 @@ fn hostile_filesystem_layer_rejects_and_ignores() {
     let dir_path = dir.join("adir");
     std::fs::create_dir_all(&dir_path).expect("mkdir adir as result");
     assert!(parse_worker_output_envelope_file(&dir_path, &expectation(None)).is_err());
+    // BH-F4: result path is a FIFO. `open(O_RDONLY)` on a FIFO
+    // blocks until a writer appears, so the read must open
+    // non-blocking, reject the non-regular file, and never
+    // wedge the daemon tick. Bounded by timeout so a
+    // regression fails fast instead of hanging the suite.
+    let fifo_dir = dir.join("fifo");
+    std::fs::create_dir_all(&fifo_dir).expect("mkdir fifo");
+    let fifo_path = fifo_dir.join("worker-result.json");
+    let fifo_c =
+        std::ffi::CString::new(fifo_path.as_os_str().as_encoded_bytes()).expect("fifo path");
+    let mkfifo_ret = unsafe { libc::mkfifo(fifo_c.as_ptr(), 0o644) };
+    assert_eq!(mkfifo_ret, 0, "mkfifo planted");
+    let (tx, rx) = std::sync::mpsc::channel();
+    let thread_path = fifo_path.clone();
+    std::thread::spawn(move || {
+        let outcome = parse_worker_output_envelope_file(&thread_path, &expectation(None));
+        let _ = tx.send(outcome.map(|_| ()).map_err(|err| err.to_string()));
+    });
+    match rx.recv_timeout(std::time::Duration::from_secs(10)) {
+        Ok(Err(_)) => {}
+        Ok(Ok(())) => panic!("FIFO result path must reject, not intake"),
+        Err(_) => panic!("FIFO result path wedged the read (no rejection within 10s)"),
+    }
     // BH-F3: extra files in /output are ignored; only the
     // configured result path is consumed.
     let busy = dir.join("busy");

@@ -23,14 +23,45 @@ pub(crate) enum InvocationCredential<'a> {
 /// git then fails loudly under prompt suppression).
 #[cfg(unix)]
 pub(crate) fn create_cred_tmp_dir(root: &Path) -> Option<PathBuf> {
-    use std::os::unix::fs::DirBuilderExt;
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt};
     const MAX_NAME_ATTEMPTS: usize = 16;
     let parent = root.join("cred-tmp");
-    std::fs::DirBuilder::new()
-        .mode(0o700)
-        .recursive(true)
-        .create(&parent)
-        .ok()?;
+    // Same parent trust rule `reap_stale_cred_tmp` applies
+    // below: a pre-existing parent must be a real owner-only
+    // directory — never a symlink (`symlink_metadata` does
+    // not follow, so a link reports `is_symlink`, not
+    // `is_dir`) and never group/other-accessible. Helper
+    // runners root `state_dir` at the shared `/tmp`, where a
+    // local user could pre-plant the parent to redirect
+    // credential files. Fail closed (`None`: no broker
+    // installed, git fails loudly) rather than create under
+    // an untrusted parent; re-validate after creation so a
+    // parent planted between the check and the create is
+    // still refused before any credential file lands.
+    fn parent_trusted(parent: &Path) -> bool {
+        match std::fs::symlink_metadata(parent) {
+            Ok(md) => md.file_type().is_dir() && md.mode() & 0o077 == 0,
+            Err(_) => false,
+        }
+    }
+    match std::fs::symlink_metadata(&parent) {
+        Ok(_) => {
+            if !parent_trusted(&parent) {
+                return None;
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            std::fs::DirBuilder::new()
+                .mode(0o700)
+                .recursive(true)
+                .create(&parent)
+                .ok()?;
+            if !parent_trusted(&parent) {
+                return None;
+            }
+        }
+        Err(_) => return None,
+    }
     for _ in 0..MAX_NAME_ATTEMPTS {
         let dir = parent.join(ulid::Ulid::generate().to_string());
         match std::fs::DirBuilder::new().mode(0o700).create(&dir) {
@@ -40,6 +71,15 @@ pub(crate) fn create_cred_tmp_dir(root: &Path) -> Option<PathBuf> {
         }
     }
     None
+}
+
+/// Test seam (house `*_for_tests` pattern): entry to
+/// `create_cred_tmp_dir` so pins can seed pre-planted
+/// parent shapes without a full `GitRunner`.
+#[cfg(unix)]
+#[doc(hidden)]
+pub fn create_cred_tmp_dir_for_tests(root: &Path) -> Option<PathBuf> {
+    create_cred_tmp_dir(root)
 }
 
 /// Reap stale per-invocation credential dirs under
