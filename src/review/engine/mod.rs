@@ -46,6 +46,15 @@ pub struct EngineInputs<'a> {
     pub cancel: Option<CancellationToken>,
     pub use_tools: bool,
     pub budgets: r#loop::LoopBudgets,
+    /// L2 coverage-nudge prototype switch (B3 lab soak,
+    /// CAD-111): when true, the finder loop fires a one-shot
+    /// changed-coverage inventory nudge once at least 75% of
+    /// the round budget has run, with under half of changed
+    /// files examined. Lab prototype only — production
+    /// construction always passes `false`, and firing is not
+    /// capture-recorded until the S2 landing rides its
+    /// schema bump (soak plan sections 6/8-B7).
+    pub coverage_nudge_prototype: bool,
     pub started_at: Option<chrono::DateTime<chrono::Utc>>,
     pub finished_at: Option<chrono::DateTime<chrono::Utc>>,
     /// Prep timings sidecar from the caller's `build_prep_timed`
@@ -409,6 +418,7 @@ pub async fn run_engine<C: ChatClient>(
                             tools,
                             &finder_inputs,
                             lane_budgets,
+                            inputs.coverage_nudge_prototype,
                             lane,
                             lane_index,
                             pool_inner.as_deref(),

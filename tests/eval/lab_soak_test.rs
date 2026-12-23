@@ -11,7 +11,7 @@
 //!   coverage-nudge prototype off.
 //! - B order-only: production priority order, off.
 //! - C order+nudge: priority order + the coverage-nudge
-//!   prototype (`LoopBudgets::coverage_nudge_prototype`)
+//!   prototype (`EngineInputs::coverage_nudge_prototype`)
 //!   on. The prototype is the S2 candidate and exists only
 //!   behind that switch; no capture-schema change rides
 //!   here (the fired flag lands with S2's bump, plan B7).
@@ -449,10 +449,14 @@ fn apply_arm(prep: &PrepBundle, arm: Arm) -> PrepBundle {
     prep
 }
 
-fn budgets_for(prep: &PrepBundle, arm: Arm) -> LoopBudgets {
-    let mut budgets = LoopBudgets::tiered(prep.changed_files.len(), prep.reviewable_churn());
-    budgets.coverage_nudge_prototype = arm == Arm::OrderNudge;
-    budgets
+fn budgets_for(prep: &PrepBundle, _arm: Arm) -> LoopBudgets {
+    LoopBudgets::tiered(prep.changed_files.len(), prep.reviewable_churn())
+}
+
+/// Arm C (order+nudge) is the only arm with the coverage
+/// nudge prototype on; it rides `EngineInputs`, not budgets.
+fn coverage_nudge_for(arm: Arm) -> bool {
+    arm == Arm::OrderNudge
 }
 
 /// CADUCEUS_LAB_SOAK_CASES filter: `all`, zone letters
@@ -922,6 +926,7 @@ async fn lab_soak_live() {
                     cancel: None,
                     use_tools: true,
                     budgets,
+                    coverage_nudge_prototype: coverage_nudge_for(*arm),
                     started_at: Some(chrono::Utc::now()),
                     finished_at: None,
                     prep_timings: None,
@@ -1160,12 +1165,9 @@ fn arm_control_restores_path_order() {
             vec!["src/z.rs", "src/a.rs", "tests/m.rs"],
             "{arm:?} must not reorder"
         );
-        assert_eq!(
-            budgets_for(&prep, arm).coverage_nudge_prototype,
-            arm == Arm::OrderNudge
-        );
+        assert_eq!(coverage_nudge_for(arm), arm == Arm::OrderNudge);
     }
-    assert!(!budgets_for(&prep, Arm::Control).coverage_nudge_prototype);
+    assert!(!coverage_nudge_for(Arm::Control));
 }
 
 fn finding_literal(category: Category, severity: Severity, path: &str, line: u32) -> FindingV3 {
@@ -1725,13 +1727,13 @@ async fn run_nudge_probe(
         verifier_model: "fake-model".to_string(),
         cancel: None,
         use_tools: true,
+        coverage_nudge_prototype: prototype,
         budgets: LoopBudgets {
             max_rounds: 8,
             max_calls: 64,
             max_tool_bytes: 1_000_000,
             max_tokens: 0,
             diet_retain_keys: 5,
-            coverage_nudge_prototype: prototype,
             tool_batching: false,
             coverage_token_nudge: false,
             saturation_clean_exit_guard: false,

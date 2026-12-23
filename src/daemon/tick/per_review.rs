@@ -1393,6 +1393,7 @@ async fn run_review_claim_in_process(
                 crate::infra::config::review_budget_preset(&cfg),
                 &crate::infra::config::review_expert_limits(&cfg),
             ),
+            coverage_nudge_prototype: false,
             started_at: Some(started_at),
             // Stamped by the engine at completion (spec M6);
             // sampling here would pre-date the run itself.

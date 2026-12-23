@@ -686,6 +686,7 @@ async fn c1_secret_omit_parity_delta() {
             cancel: None,
             use_tools: true,
             budgets,
+            coverage_nudge_prototype: false,
             started_at: Some(chrono::Utc::now()),
             finished_at: None,
             prep_timings: None,

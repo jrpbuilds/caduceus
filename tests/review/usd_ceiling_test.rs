@@ -826,6 +826,7 @@ fn inputs_with_budgets<'a>(
         cancel: None,
         use_tools: false,
         budgets,
+        coverage_nudge_prototype: false,
         started_at: None,
         finished_at: None,
         prep_timings: None,
