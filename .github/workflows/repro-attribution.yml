@@ -14,7 +14,12 @@
 #
 # There is no enforceable offline test phase in Actions (container
 # options cannot restrict networking), so setup and test steps share
-# egress. Separation here is step-order discipline only.
+# egress. Separation here is step-order discipline only. The test
+# phase runs as the unprivileged `ci` user while setup stays root:
+# permission-denied coverage is meaningless as root (DAC checks pass
+# regardless), and root-owned /root paths in failure lines escape
+# signature normalization, which would force spurious INCONCLUSIVE
+# verdicts.
 name: repro-attribution
 
 on: pull_request_target
@@ -83,12 +88,17 @@ jobs:
         with:
           persist-credentials: false
           ref: ${{ matrix.label == 'base' && needs.resolve.outputs.merge_base || github.event.pull_request.head.sha }}
-      - name: Install nextest and configure git identity (setup phase)
+      - name: Install nextest, git identity, unprivileged test user (setup phase)
         run: |
           set -eu
           cargo install cargo-nextest --locked
           git config --global user.email "ci@caduceus.local"
           git config --global user.name "caduceus-ci"
+          id ci >/dev/null 2>&1 || useradd --create-home --uid 1000 ci
+          chown -R ci:ci "$GITHUB_WORKSPACE" "${CARGO_HOME:-/usr/local/cargo}"
+          runuser -u ci -- git config --global user.email "ci@caduceus.local"
+          runuser -u ci -- git config --global user.name "caduceus-ci"
+          runuser -u ci -- git config --global --add safe.directory "$GITHUB_WORKSPACE"
       - name: Run tests, capture signature (test phase)
         id: run
         continue-on-error: true
@@ -97,7 +107,9 @@ jobs:
           # --no-fail-fast is load-bearing: the signature must cover the
           # full failure surface; a fail-fast abort point depends on
           # parallel scheduling and differs between legs at two SHAs.
-          cargo nextest run --locked --all-targets --no-fail-fast > test.log 2>&1
+          # Runs as ci (unprivileged, created in the setup phase),
+          # never root.
+          runuser -u ci -- cargo nextest run --locked --all-targets --no-fail-fast > test.log 2>&1
           code=$?
           # Signature: exit code + hash of NORMALIZED failure lines
           # only, never the raw log. Volatile tokens (ANSI, absolute
