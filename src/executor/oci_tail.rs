@@ -95,6 +95,12 @@ pub const MAX_ENVELOPE_DROPPED_ROWS: usize = 8192;
 pub const MAX_ENVELOPE_FINDER_DROPS: usize = 8192;
 pub const MAX_ENVELOPE_LANE_ROWS: usize = 256;
 pub const MAX_ENVELOPE_RESPONSES_PER_LANE: usize = 100_000;
+/// Synth usage rows retained by the producer: at most one
+/// completed-call row (plus its `None` placeholder), empty
+/// when synth never launched. The cap leaves generous
+/// headroom for retained retry rows without reopening an
+/// unbounded vec.
+pub const MAX_ENVELOPE_SYNTH_RESPONSES: usize = 256;
 pub const MAX_ENVELOPE_TRUNCATED_COUNT: u32 = 1_000_000;
 pub const MAX_ENVELOPE_SUSPECT_DECODE_FAILURES: u32 = 1_000_000;
 
@@ -522,6 +528,21 @@ pub fn parse_worker_output_envelope_file(
             ),
         ));
     }
+    // Capture identity: a stamped capture head_sha must
+    // agree with the dispatched head too (the capture is
+    // persisted joined to history by it). Empty means
+    // unstamped (partial captures) and is allowed.
+    if !capture.head_sha.is_empty() && capture.head_sha != expectation.head_sha {
+        return Err(envelope_worker_error(
+            "validate",
+            format!(
+                "{}: capture head_sha {:?} does not match dispatched head {:?}; refusing cross-run attach",
+                path.display(),
+                capture.head_sha,
+                expectation.head_sha
+            ),
+        ));
+    }
 
     // Inner result: v3 only on the binary tail (the
     // producer is this same binary), then the shipped v3
@@ -550,9 +571,9 @@ pub fn parse_worker_output_envelope_file(
 }
 
 /// Re-apply the producer-side scrubs host-side (the
-/// container ran with `secret: None`): evidence snippets,
-/// verifier rationales, finder-drop labels, and lane-
-/// failure messages. Idempotent for already-clean values
+/// container ran with `secret: None`): row titles, evidence
+/// snippets, verifier rationales, finder-drop labels, and
+/// lane-failure messages. Idempotent for already-clean values
 /// (the lane-failure copy was coherence-checked against
 /// the same transform).
 fn scrub_capture_host_side(capture: &mut CaptureRecord, secret: Option<&str>) {
@@ -616,6 +637,7 @@ fn scrub_result_host_side(result: &mut ReviewResultV3, secret: Option<&str>) {
 }
 
 fn scrub_row_host_side(row: &mut CaptureRow, secret: Option<&str>) {
+    row.title = scrub_blob_field_capped(&row.title, secret, crate::review::MAX_FINDING_TITLE_BYTES);
     for evidence in row.evidence.iter_mut() {
         evidence.snippet = scrub_blob_field_capped(
             &evidence.snippet,
@@ -1269,6 +1291,61 @@ pub fn validate_capture_coherence(
         return Err(coherence_err(
             "dominant_finder_lane != recomputed argmax lane from lane splits".to_string(),
         ));
+    }
+
+    // Verifier/synth usage cardinality caps, mirroring the
+    // finder per-lane cap: rows are tiny, so the envelope
+    // byte cap alone does not bound their count.
+    if capture.verifier_usage_responses.len() > MAX_ENVELOPE_RESPONSES_PER_LANE {
+        return Err(coherence_err(format!(
+            "verifier_usage_responses {} exceed the per-lane cap",
+            capture.verifier_usage_responses.len()
+        )));
+    }
+    if capture.synth_usage_responses.len() > MAX_ENVELOPE_SYNTH_RESPONSES {
+        return Err(coherence_err(format!(
+            "synth_usage_responses {} exceed the synth cap",
+            capture.synth_usage_responses.len()
+        )));
+    }
+
+    // Pooled judged USD cross-checks. The computed/estimated
+    // splits are priced from operator rate cards that do not
+    // ride the envelope, so they cannot be recomputed
+    // host-side; what recomputes exactly is the
+    // upstream-reported rung (judged at the row's own
+    // `upstream_micro_usd`, rates never consulted) and the
+    // producer identities tying the totals together.
+    let meta = &result.meta;
+    let upstream_sum: u64 = capture
+        .finder_usage_responses
+        .iter()
+        .chain(capture.verifier_usage_responses.iter())
+        .chain(capture.synth_usage_responses.iter())
+        .filter_map(|usage| usage.as_ref())
+        .filter_map(|usage| usage.upstream_micro_usd)
+        .fold(0u64, u64::saturating_add);
+    if upstream_sum != meta.usd_upstream_micro {
+        return Err(coherence_err(format!(
+            "meta.usd_upstream_micro {} != recomputed {upstream_sum} from retained usage rows",
+            meta.usd_upstream_micro
+        )));
+    }
+    let split_sum = meta
+        .usd_upstream_micro
+        .saturating_add(meta.usd_computed_micro)
+        .saturating_add(meta.usd_estimated_micro);
+    if split_sum != meta.usd_pooled_micro {
+        return Err(coherence_err(format!(
+            "meta.usd_pooled_micro {} != upstream+computed+estimated {split_sum}",
+            meta.usd_pooled_micro
+        )));
+    }
+    if capture.pooled_judged_micro_usd != meta.usd_pooled_micro {
+        return Err(coherence_err(format!(
+            "capture.pooled_judged_micro_usd {} != meta.usd_pooled_micro {}",
+            capture.pooled_judged_micro_usd, meta.usd_pooled_micro
+        )));
     }
 
     Ok(())

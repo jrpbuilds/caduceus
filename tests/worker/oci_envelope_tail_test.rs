@@ -731,6 +731,108 @@ fn capture_coherence_echo_rejections() {
 }
 
 #[test]
+fn capture_head_sha_binding_rejects_mismatch() {
+    let dir = tempdir("oci-tail-cap-head");
+    // Non-empty capture head_sha that disagrees with the
+    // dispatched head rejects: the capture is persisted joined
+    // to history by it, so a stale/replayed capture must not
+    // relabel the run.
+    let mut wrong = envelope_value();
+    wrong["capture"]["head_sha"] = serde_json::json!("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb");
+    let err = {
+        let path = write_envelope(&dir.join("wrong"), &wrong);
+        parse_worker_output_envelope_file(&path, &expectation(None))
+            .expect_err("capture head_sha mismatch must reject")
+    };
+    assert!(
+        err.to_string().contains("capture head_sha"),
+        "names capture head binding: {err}"
+    );
+
+    // Matching stamp intakes; the fixture's unstamped (empty)
+    // capture head_sha intakes too (partial captures stamp "").
+    let mut right = envelope_value();
+    right["capture"]["head_sha"] = serde_json::json!(HEAD_SHA);
+    let path = write_envelope(&dir.join("right"), &right);
+    parse_worker_output_envelope_file(&path, &expectation(None))
+        .expect("matching capture head_sha intakes");
+}
+
+#[test]
+fn capture_pooled_usd_cross_checks_reject() {
+    let dir = tempdir("oci-tail-cap-usd");
+    // capture.pooled_judged_micro_usd is derived by the same
+    // producer sum as meta.usd_pooled_micro; disagreement on
+    // either side is a tampered/one-sided figure.
+    let mut meta_only = envelope_value();
+    meta_only["result"]["meta"]["usd_pooled_micro"] = serde_json::json!(5);
+    assert_rejected(&dir.join("meta-only"), &meta_only);
+
+    // Pooled must equal the rung-split sum (upstream +
+    // computed + estimated) the producer stamped.
+    let mut both = envelope_value();
+    both["capture"]["pooled_judged_micro_usd"] = serde_json::json!(7);
+    both["result"]["meta"]["usd_pooled_micro"] = serde_json::json!(7);
+    assert_rejected(&dir.join("split-sum"), &both);
+
+    // Upstream-reported spend is rate-independent: the meta
+    // upstream split must equal the sum over retained rows
+    // (finder whole-run + lane-split copies move together).
+    let mut upstream = envelope_value();
+    upstream["capture"]["finder_usage_responses"][0]["upstream_micro_usd"] = serde_json::json!(42);
+    upstream["capture"]["finder_lane_usage_responses"][0]["usage_responses"][0]
+        ["upstream_micro_usd"] = serde_json::json!(42);
+    assert_rejected(&dir.join("upstream"), &upstream);
+
+    // Consistent upstream figure across rows, meta splits and
+    // capture pooled total intakes.
+    let mut consistent = upstream.clone();
+    consistent["capture"]["pooled_judged_micro_usd"] = serde_json::json!(42);
+    consistent["result"]["meta"]["usd_pooled_micro"] = serde_json::json!(42);
+    consistent["result"]["meta"]["usd_upstream_micro"] = serde_json::json!(42);
+    let path = write_envelope(&dir.join("consistent"), &consistent);
+    parse_worker_output_envelope_file(&path, &expectation(None))
+        .expect("consistent pooled USD intakes");
+}
+
+#[test]
+fn capture_usage_vec_caps_reject() {
+    let dir = tempdir("oci-tail-cap-vecs");
+    // Finder lane splits are cardinality-capped at intake;
+    // verifier and synth usage vecs get the same treatment so
+    // a hostile envelope cannot force unbounded row volume
+    // under the byte cap.
+    let nulls = |n: usize| serde_json::Value::Array(vec![serde_json::Value::Null; n]);
+    let mut verifier = envelope_value();
+    verifier["capture"]["verifier_usage_responses"] = nulls(100_001);
+    assert_rejected(&dir.join("verifier"), &verifier);
+
+    let mut synth = envelope_value();
+    synth["capture"]["synth_usage_responses"] = nulls(257);
+    assert_rejected(&dir.join("synth"), &synth);
+}
+
+#[test]
+fn capture_row_title_host_side_rescrubbed() {
+    let dir = tempdir("oci-tail-title-scrub");
+    // The container ran with secret: None, so capture text
+    // fields are re-scrubbed host-side at intake — row titles
+    // included. A title carrying the egress secret value must
+    // not persist into the capture JSON.
+    let mut value = envelope_value();
+    value["capture"]["clusters"][0]["representative"]["title"] =
+        serde_json::json!(format!("leak {HOST_SECRET} end"));
+    let path = write_envelope(&dir.join("title"), &value);
+    let validated = parse_worker_output_envelope_file(&path, &expectation(Some(HOST_SECRET)))
+        .expect("envelope intakes");
+    let title = &validated.capture.clusters[0].representative.title;
+    assert!(
+        !title.contains(HOST_SECRET),
+        "host secret scrubbed from capture row title: {title:?}"
+    );
+}
+
+#[test]
 fn capture_run_id_hostile_shapes_reject_before_path_join() {
     let dir = tempdir("oci-tail-runid");
     for (label, hostile) in [
