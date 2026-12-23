@@ -12,7 +12,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-const REFERENCE_IMAGE_DIR: &str = "plugin-assets/worker-reference-image";
+const REFERENCE_IMAGE_DIR: &str = "oci-images/worker-reference-image";
 
 /// Substrings that must never appear in `src/`: the image name, the
 /// image path, and the fixed script paths the image ships.

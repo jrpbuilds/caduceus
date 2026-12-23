@@ -1,7 +1,7 @@
 //! Contract smoke tests for the locally built reference worker image
 //! (task 7.1; spec WR-2/WR-3/WR-4).
 //!
-//! Builds `plugin-assets/worker-reference-image` with `docker build
+//! Builds `oci-images/worker-reference-image` with `docker build
 //! --pull` once and runs the contract scenarios against the image: the
 //! canonical-env helper, the result writer (honoring
 //! `CADUCEUS_RESULT_PATH`, the default path, `--status failure`, and
@@ -23,7 +23,7 @@ use caduceus::worker::parse_result_file;
 use tempfile::TempDir;
 
 const IMAGE_TAG: &str = "caduceus-worker-reference:smoke-test";
-const CONTAINERFILE_DIR: &str = "plugin-assets/worker-reference-image";
+const CONTAINERFILE_DIR: &str = "oci-images/worker-reference-image";
 
 /// Canonical environment every container run below receives, mirroring
 /// what the OCI executor injects (`CANONICAL_ENV_KEYS`).

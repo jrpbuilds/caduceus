@@ -17,8 +17,8 @@ never committed); the Containerfile copies it to
 
 ```bash
 cargo build --release --locked --bin caduceus
-cp target/release/caduceus plugin-assets/worker-image/caduceus
-docker build -t caduceus-worker:dev plugin-assets/worker-image
+cp target/release/caduceus oci-images/worker-image/caduceus
+docker build -t caduceus-worker:dev oci-images/worker-image
 ```
 
 (Podman works identically: `podman build`.)
@@ -53,7 +53,7 @@ pin:
   epoch="${SOURCE_DATE_EPOCH:-$(git log -1 --format=%ct)}"
   created="$(date -u -d "@$epoch" +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || date -u -r "$epoch" +%Y-%m-%dT%H:%M:%SZ)"
   docker buildx build --platform linux/amd64 --provenance mode=max \
-    -f plugin-assets/worker-image/Containerfile \
+    -f oci-images/worker-image/Containerfile \
     --annotation org.opencontainers.image.created="$created" \
     --annotation org.opencontainers.image.version=<version> \
     --annotation org.opencontainers.image.revision=<full-source-sha> \
@@ -65,7 +65,7 @@ pin:
     --annotation org.opencontainers.image.licenses=MIT \
     -t ghcr.io/jrpbuilds/caduceus-worker:<version> \
     -t ghcr.io/jrpbuilds/caduceus-worker:latest \
-    --push plugin-assets/worker-image
+    --push oci-images/worker-image
   ```
 
   Use `unknown` for the revision annotation on a purely local

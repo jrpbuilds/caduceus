@@ -281,9 +281,9 @@ jobs:
         run: |
           set -euo pipefail
           docker build --pull \
-            -f plugin-assets/worker-reference-image/Containerfile \
+            -f oci-images/worker-reference-image/Containerfile \
             -t caduceus-worker-reference:ci \
-            plugin-assets/worker-reference-image
+            oci-images/worker-reference-image
       - name: smoke — default CMD contract summary
         run: |
           set -euo pipefail
@@ -488,7 +488,7 @@ jobs:
         with:
           filters: |
             image:
-              - 'plugin-assets/worker-image/**'
+              - 'oci-images/worker-image/**'
               - '.github/workflows/release-worker-image.yml'
               - '.github/workflows/ci.yml'
               # Binary inputs the assertions depend on (the
@@ -518,16 +518,16 @@ jobs:
         run: |
           set -euo pipefail
           cargo build --release --locked --bin caduceus
-          cp target/release/caduceus plugin-assets/worker-image/caduceus
-          chmod 0755 plugin-assets/worker-image/caduceus
+          cp target/release/caduceus oci-images/worker-image/caduceus
+          chmod 0755 oci-images/worker-image/caduceus
       - name: build worker image locally (never pushed)
         if: steps.filter.outputs.image == 'true'
         run: |
           set -euo pipefail
           docker build --pull \
-            -f plugin-assets/worker-image/Containerfile \
+            -f oci-images/worker-image/Containerfile \
             -t caduceus-worker:ci \
-            plugin-assets/worker-image
+            oci-images/worker-image
       - name: inspect pins — entrypoint, user, contents (C4)
         if: steps.filter.outputs.image == 'true'
         run: |
@@ -649,7 +649,7 @@ jobs:
           if [ -n "$diff_range" ]; then
             while IFS= read -r -d '' file; do
               case "$file" in
-                src/executor/*|src/infra/config/*|src/state/oci_run*|src/daemon/tick/per_claim.rs|plugin-assets/worker-reference-image/*|tests/executor/*|tests/integration/oci_*_test.rs|docs/certification/*|.github/workflows/oci-certify.yml|.github/workflows/oci-live-nightly.yml|.github/workflows/release.yml)
+                src/executor/*|src/infra/config/*|src/state/oci_run*|src/daemon/tick/per_claim.rs|oci-images/worker-reference-image/*|tests/executor/*|tests/integration/oci_*_test.rs|docs/certification/*|.github/workflows/oci-certify.yml|.github/workflows/oci-live-nightly.yml|.github/workflows/release.yml)
                   cert_needed=true
                   ;;
               esac
@@ -687,9 +687,9 @@ jobs:
         run: |
           set -euo pipefail
           docker build --pull \
-            -f plugin-assets/worker-reference-image/Containerfile \
+            -f oci-images/worker-reference-image/Containerfile \
             -t caduceus-worker-reference:ci \
-            plugin-assets/worker-reference-image
+            oci-images/worker-reference-image
       - name: resolve digest-pinned references via local registry
         if: steps.scope.outputs.cert_needed != 'false'
         run: |

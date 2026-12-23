@@ -28,10 +28,10 @@ use std::fs;
 use std::path::PathBuf;
 
 const WORKFLOW: &str = ".github/workflows/release-worker-image.yml";
-const WORKER_CONTAINERFILE: &str = "plugin-assets/worker-image/Containerfile";
-const REFERENCE_CONTAINERFILE: &str = "plugin-assets/worker-reference-image/Containerfile";
-const WORKER_README: &str = "plugin-assets/worker-image/README.md";
-const REFERENCE_README: &str = "plugin-assets/worker-reference-image/README.md";
+const WORKER_CONTAINERFILE: &str = "oci-images/worker-image/Containerfile";
+const REFERENCE_CONTAINERFILE: &str = "oci-images/worker-reference-image/Containerfile";
+const WORKER_README: &str = "oci-images/worker-image/README.md";
+const REFERENCE_README: &str = "oci-images/worker-reference-image/README.md";
 
 const ANNOTATION_KEYS: &[&str] = &[
     "created",

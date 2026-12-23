@@ -1,7 +1,7 @@
 //! Fixture-parity contract for the OCI worker reference image.
 //!
 //! Design: the reference image
-//! (`plugin-assets/worker-reference-image/`) is a test fixture, a CI
+//! (`oci-images/worker-reference-image/`) is a test fixture, a CI
 //! artifact, and an operator example, while OCI tests that need a real
 //! container use the *unrelated* fixture image
 //! (`tests/fixtures/oci-fixture-image/`). This file pins the
@@ -24,10 +24,10 @@ use std::process::Command;
 
 use caduceus::executor::sandbox_spec::CANONICAL_ENV_KEYS;
 
-const REFERENCE_IMAGE_DIR: &str = "plugin-assets/worker-reference-image";
+const REFERENCE_IMAGE_DIR: &str = "oci-images/worker-reference-image";
 const REFERENCE_IMAGE_NAME: &str = "caduceus-worker-reference";
 const FIXTURE_IMAGE_DIR: &str = "tests/fixtures/oci-fixture-image";
-const CADUCEUS_ENV_SCRIPT: &str = "plugin-assets/worker-reference-image/scripts/caduceus-env.sh";
+const CADUCEUS_ENV_SCRIPT: &str = "oci-images/worker-reference-image/scripts/caduceus-env.sh";
 
 /// The only test files allowed to reference the reference image: the
 /// new smoke, parity, independence, and annotation-contract files,
