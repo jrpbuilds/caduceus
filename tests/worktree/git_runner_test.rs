@@ -614,3 +614,80 @@ async fn cancel_survives_starting_another_command() {
         "raw run started after cancel() must observe it"
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn create_refuses_regular_file_parent() {
+    use caduceus::worktree::git_runner::create_cred_tmp_dir_for_tests;
+
+    // A regular file squatting on the cred-tmp path is not a
+    // usable parent (fd open requires a directory).
+    let root = tempdir("create-parent-file");
+    std::fs::create_dir_all(&root).expect("seed root");
+    std::fs::write(root.join("cred-tmp"), b"not a dir").expect("plant regular file parent");
+    assert!(
+        create_cred_tmp_dir_for_tests(&root).is_none(),
+        "regular-file cred-tmp parent refused at create"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn cred_tmp_parent_metadata_rule_pins() {
+    use caduceus::worktree::git_runner::cred_tmp_parent_metadata_ok_for_tests;
+
+    // Owner-only directory owned by the daemon euid: trusted.
+    assert!(cred_tmp_parent_metadata_ok_for_tests(
+        true, 1000, 1000, 0o700
+    ));
+    // Foreign-owned 0700 parent: refused — mode alone does not
+    // prove the daemon owns the directory it is about to
+    // create credential files in.
+    assert!(
+        !cred_tmp_parent_metadata_ok_for_tests(true, 1001, 1000, 0o700),
+        "foreign-owned parent refused regardless of mode"
+    );
+    // Group/other-accessible parent: refused.
+    assert!(!cred_tmp_parent_metadata_ok_for_tests(
+        true, 1000, 1000, 0o755
+    ));
+    // Non-directory: refused.
+    assert!(!cred_tmp_parent_metadata_ok_for_tests(
+        false, 1000, 1000, 0o700
+    ));
+}
+
+#[cfg(unix)]
+#[test]
+fn cred_files_anchor_to_validated_dir_after_parent_swap() {
+    use caduceus::worktree::git_runner::{
+        create_cred_tmp_dir_fd_for_tests, write_token_file_fd_for_tests,
+    };
+
+    // After the cred dir is created and its fd anchored,
+    // swapping the cred-tmp path for a symlink must not
+    // redirect credential files: writes go through the fd to
+    // the real directory inode.
+    let root = tempdir("cred-anchor-swap");
+    std::fs::create_dir_all(&root).expect("seed root");
+    let (dir, fd) = create_cred_tmp_dir_fd_for_tests(&root).expect("cred dir created");
+    let ulid_name = dir.file_name().expect("ulid name").to_owned();
+
+    let parent = root.join("cred-tmp");
+    let moved = root.join("cred-tmp-moved");
+    std::fs::rename(&parent, &moved).expect("move real parent aside");
+    let evil = tempdir("cred-anchor-evil");
+    std::os::unix::fs::symlink(&evil, &parent).expect("plant swapped symlink parent");
+
+    let token_path =
+        write_token_file_fd_for_tests("tok-secret", &fd, &dir).expect("anchored token write");
+    let token_name = token_path.file_name().expect("token file name").to_owned();
+    assert!(
+        moved.join(&ulid_name).join(&token_name).is_file(),
+        "token file landed in the real directory"
+    );
+    assert!(
+        !evil.join(&ulid_name).exists(),
+        "nothing created under the swapped symlink target"
+    );
+}
