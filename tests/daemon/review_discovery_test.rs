@@ -1068,7 +1068,7 @@ async fn rate_limit_surfaces_as_step_error() {
     Mock::given(method("GET"))
         .and(path("/repos/owner/a/pulls"))
         .respond_with(
-            ResponseTemplate::new(200)
+            ResponseTemplate::new(403)
                 .insert_header("X-RateLimit-Remaining", "0")
                 .insert_header("X-RateLimit-Reset", reset_at_unix.to_string())
                 .insert_header("X-RateLimit-Limit", "5000")
@@ -1642,7 +1642,7 @@ async fn pr_step_rate_limit_is_persisted_and_drain_runs() {
     Mock::given(method("GET"))
         .and(path("/repos/owner/r/pulls"))
         .respond_with(
-            ResponseTemplate::new(200)
+            ResponseTemplate::new(403)
                 .insert_header("X-RateLimit-Remaining", "0")
                 .insert_header("X-RateLimit-Reset", reset_at_unix.to_string())
                 .insert_header("X-RateLimit-Limit", "5000")

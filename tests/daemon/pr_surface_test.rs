@@ -518,7 +518,7 @@ async fn rate_limit_still_step_level() {
     Mock::given(method("GET"))
         .and(path("/repos/owner/r/pulls"))
         .respond_with(
-            ResponseTemplate::new(200)
+            ResponseTemplate::new(403)
                 .insert_header("x-ratelimit-remaining", "0")
                 .insert_header("x-ratelimit-reset", "9999999999")
                 .set_body_json(serde_json::json!([])),
