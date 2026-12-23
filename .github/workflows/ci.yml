@@ -5,7 +5,7 @@
 # with --locked. The MSRV is documented in Cargo.toml
 # (rust-version = "1.97") and enforced at compile time — no
 # separate MSRV CI job is needed. The Python gate runs
-# tests/unit/review_harness_self_test.py only. The planning
+# the tests/unit/ Python tests. The planning
 # validation step runs
 # validate_plan.py from the v1.0 controller tools. Artifacts
 # are retained for 14 days.
