@@ -959,25 +959,35 @@ async fn supersede_running(
     }
 }
 
-/// Predecessor head for supersession: the greatest history
-/// generation below *generation* for this PR (history retains the
-/// head key after the enqueue reset clears state fields).
-fn predecessor_head(
+/// Predecessor heads for supersession: every distinct head at a
+/// history generation below *generation* for this PR, greatest
+/// generation first (history retains the head key after the
+/// enqueue reset clears state fields). Every predecessor must be
+/// superseded before the successor POST: an older generation's
+/// live run would otherwise linger as Running on the PR.
+fn predecessor_heads(
     store: &ReviewStore,
     repository: &RepositoryId,
     pr: u64,
     generation: u64,
-) -> Option<String> {
-    let rows = store.history_for_pull_request(repository, pr).ok()?;
-    rows.into_iter()
-        .filter(|row| row.review_generation < generation)
-        .max_by_key(|row| row.review_generation)
-        .map(|row| row.head_sha)
+) -> Vec<String> {
+    let Ok(mut rows) = store.history_for_pull_request(repository, pr) else {
+        return Vec::new();
+    };
+    rows.retain(|row| row.review_generation < generation);
+    rows.sort_by_key(|row| std::cmp::Reverse(row.review_generation));
+    let mut heads: Vec<String> = Vec::new();
+    for row in rows {
+        if !heads.iter().any(|h| h.eq_ignore_ascii_case(&row.head_sha)) {
+            heads.push(row.head_sha);
+        }
+    }
+    heads
 }
 
-/// Supersede-complete the predecessor generation's live run(s)
+/// Supersede-complete every predecessor head's live run(s)
 /// before our own POST. Returns false when the pass must abort
-/// (retryable predecessor failure — the scan recomputes and
+/// (any retryable predecessor failure — the scan recomputes and
 /// retries; terminal classes log and proceed).
 #[allow(clippy::too_many_arguments)]
 async fn supersede_predecessor(
@@ -989,81 +999,26 @@ async fn supersede_predecessor(
     own_head_sha: &str,
     generation: u64,
 ) -> bool {
-    let Some(pred_head) = predecessor_head(store, repository, pr, generation) else {
-        return true;
-    };
-    if pred_head.eq_ignore_ascii_case(own_head_sha) {
-        return true;
-    }
-    let owner = repository.owner.as_str();
-    let repo_name = repository.repo.as_str();
-    let conclusion = ConclusionMap::default().superseded_running;
-    let proceed_on = |class: CheckLaneErrorClass| {
-        matches!(
-            class,
-            CheckLaneErrorClass::Forbidden
-                | CheckLaneErrorClass::Validation
-                | CheckLaneErrorClass::NotFound
-        )
-    };
-    match list_adopt(client, owner, repo_name, &pred_head, own_app_id(cfg)).await {
-        Ok(AdoptOutcome::Absent) => true,
-        Ok(AdoptOutcome::Adopted(detail)) => match detail.require_id() {
-            Ok(run_id) => {
-                match supersede_complete(
-                    client,
-                    cfg,
-                    owner,
-                    repo_name,
-                    run_id,
-                    Some(own_head_sha),
-                    conclusion,
-                )
-                .await
-                {
-                    Ok(_) => true,
-                    Err(err) => {
-                        let class = err.class();
-                        if proceed_on(class) {
-                            warn!(
-                                target: "caduceus",
-                                error = %err,
-                                repo = repository.full_name(),
-                                pr = pr,
-                                run_id = run_id,
-                                class = ?class,
-                                "predecessor supersede failed terminally; proceeding to successor create"
-                            );
-                            true
-                        } else {
-                            warn!(
-                                target: "caduceus",
-                                error = %err,
-                                repo = repository.full_name(),
-                                pr = pr,
-                                run_id = run_id,
-                                class = ?class,
-                                "predecessor supersede failed retryably; aborting pass before successor create"
-                            );
-                            false
-                        }
-                    }
-                }
-            }
-            Err(err) => {
-                warn!(
-                    target: "caduceus",
-                    error = %err,
-                    repo = repository.full_name(),
-                    pr = pr,
-                    "predecessor adopt detail malformed; proceeding"
-                );
-                true
-            }
-        },
-        Ok(AdoptOutcome::Ambiguous(rows)) => {
-            for detail in &rows {
-                if let Ok(run_id) = detail.require_id() {
+    for pred_head in predecessor_heads(store, repository, pr, generation) {
+        if pred_head.eq_ignore_ascii_case(own_head_sha) {
+            continue;
+        }
+        let owner = repository.owner.as_str();
+        let repo_name = repository.repo.as_str();
+        let conclusion = ConclusionMap::default().superseded_running;
+        let proceed_on = |class: CheckLaneErrorClass| {
+            matches!(
+                class,
+                CheckLaneErrorClass::Forbidden
+                    | CheckLaneErrorClass::Validation
+                    | CheckLaneErrorClass::NotFound
+            )
+        };
+        let proceed = match list_adopt(client, owner, repo_name, &pred_head, own_app_id(cfg)).await
+        {
+            Ok(AdoptOutcome::Absent) => true,
+            Ok(AdoptOutcome::Adopted(detail)) => match detail.require_id() {
+                Ok(run_id) => {
                     match supersede_complete(
                         client,
                         cfg,
@@ -1075,44 +1030,107 @@ async fn supersede_predecessor(
                     )
                     .await
                     {
-                        Ok(_) => {}
+                        Ok(_) => true,
                         Err(err) => {
                             let class = err.class();
-                            log_predecessor_ambiguous_failure(repository, pr, run_id, class, &err);
-                            if !proceed_on(class) {
-                                return false;
+                            if proceed_on(class) {
+                                warn!(
+                                    target: "caduceus",
+                                    error = %err,
+                                    repo = repository.full_name(),
+                                    pr = pr,
+                                    run_id = run_id,
+                                    class = ?class,
+                                    "predecessor supersede failed terminally; proceeding to successor create"
+                                );
+                                true
+                            } else {
+                                warn!(
+                                    target: "caduceus",
+                                    error = %err,
+                                    repo = repository.full_name(),
+                                    pr = pr,
+                                    run_id = run_id,
+                                    class = ?class,
+                                    "predecessor supersede failed retryably; aborting pass before successor create"
+                                );
+                                false
                             }
                         }
                     }
                 }
+                Err(err) => {
+                    warn!(
+                        target: "caduceus",
+                        error = %err,
+                        repo = repository.full_name(),
+                        pr = pr,
+                        "predecessor adopt detail malformed; proceeding"
+                    );
+                    true
+                }
+            },
+            Ok(AdoptOutcome::Ambiguous(rows)) => {
+                let mut ambiguous_proceed = true;
+                for detail in &rows {
+                    if let Ok(run_id) = detail.require_id() {
+                        match supersede_complete(
+                            client,
+                            cfg,
+                            owner,
+                            repo_name,
+                            run_id,
+                            Some(own_head_sha),
+                            conclusion,
+                        )
+                        .await
+                        {
+                            Ok(_) => {}
+                            Err(err) => {
+                                let class = err.class();
+                                log_predecessor_ambiguous_failure(
+                                    repository, pr, run_id, class, &err,
+                                );
+                                if !proceed_on(class) {
+                                    ambiguous_proceed = false;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                ambiguous_proceed
             }
-            true
-        }
-        Err(err) => {
-            let class = err.class();
-            if proceed_on(class) {
-                warn!(
-                    target: "caduceus",
-                    error = %err,
-                    repo = repository.full_name(),
-                    pr = pr,
-                    class = ?class,
-                    "predecessor adopt failed terminally; proceeding to successor create"
-                );
-                true
-            } else {
-                warn!(
-                    target: "caduceus",
-                    error = %err,
-                    repo = repository.full_name(),
-                    pr = pr,
-                    class = ?class,
-                    "predecessor adopt failed retryably; aborting pass"
-                );
-                false
+            Err(err) => {
+                let class = err.class();
+                if proceed_on(class) {
+                    warn!(
+                        target: "caduceus",
+                        error = %err,
+                        repo = repository.full_name(),
+                        pr = pr,
+                        class = ?class,
+                        "predecessor adopt failed terminally; proceeding to successor create"
+                    );
+                    true
+                } else {
+                    warn!(
+                        target: "caduceus",
+                        error = %err,
+                        repo = repository.full_name(),
+                        pr = pr,
+                        class = ?class,
+                        "predecessor adopt failed retryably; aborting pass"
+                    );
+                    false
+                }
             }
+        };
+        if !proceed {
+            return false;
         }
     }
+    true
 }
 
 fn log_predecessor_ambiguous_failure(
@@ -2427,6 +2445,7 @@ pub async fn run_startup_check_sweep(
         }
     };
     let patch_capable = ctx.patch_capable();
+    let queue_snapshot = store.review_queue_snapshot().ok();
     let neutral = ConclusionMap::default().superseded_running;
     for row in &rows {
         let Some(run_id) = row.check_run_id else {
@@ -2559,7 +2578,20 @@ pub async fn run_startup_check_sweep(
                 if upstream_completed || !patch_capable {
                     continue;
                 }
-                let successor = row.check_head_sha.clone();
+                // Successor is the CURRENT generation's head (the
+                // queue target for this generation), never this
+                // stale binding's own check_head_sha.
+                let successor = queue_snapshot.as_ref().and_then(|queue| {
+                    queue
+                        .entries
+                        .values()
+                        .find(|entry| {
+                            entry.target.repository == row.repository
+                                && entry.target.pull_request == row.pull_request
+                                && entry.review_generation == row.review_generation
+                        })
+                        .map(|entry| entry.target.head_sha.clone())
+                });
                 match supersede_complete(
                     client,
                     cfg,
