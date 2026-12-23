@@ -308,7 +308,7 @@ fn tool_batching_absent_block_resolves_false() {
 fn coverage_token_nudge_defaults_to_false_when_omitted() {
     let cfg = load(&format!(
         "{}auto_review:\n  enabled: false\n",
-        trusted_host_base()
+        sandbox_base()
     ))
     .expect("config loads");
     let ar = cfg.auto_review().expect("block present");
@@ -320,7 +320,7 @@ fn coverage_token_nudge_defaults_to_false_when_omitted() {
 fn coverage_token_nudge_explicit_true_wins() {
     let cfg = load(&format!(
         "{}auto_review:\n  enabled: false\n  coverage_token_nudge: true\n",
-        trusted_host_base()
+        sandbox_base()
     ))
     .expect("config loads");
     assert!(cfg.auto_review().expect("block").coverage_token_nudge);
@@ -331,7 +331,7 @@ fn coverage_token_nudge_explicit_true_wins() {
 fn coverage_token_nudge_explicit_false_stays_false() {
     let cfg = load(&format!(
         "{}auto_review:\n  enabled: false\n  coverage_token_nudge: false\n",
-        trusted_host_base()
+        sandbox_base()
     ))
     .expect("config loads");
     assert!(!cfg.auto_review().expect("block").coverage_token_nudge);
@@ -340,7 +340,7 @@ fn coverage_token_nudge_explicit_false_stays_false() {
 
 #[test]
 fn coverage_token_nudge_absent_block_resolves_false() {
-    let cfg = load(&trusted_host_base()).expect("no block = disabled");
+    let cfg = load(&sandbox_base()).expect("no block = disabled");
     assert!(cfg.auto_review.is_none());
     assert!(!caduceus::infra::config::coverage_token_nudge(&cfg));
 }
@@ -349,7 +349,7 @@ fn coverage_token_nudge_absent_block_resolves_false() {
 fn saturation_clean_exit_guard_defaults_to_false_when_omitted() {
     let cfg = load(&format!(
         "{}auto_review:\n  enabled: false\n",
-        trusted_host_base()
+        sandbox_base()
     ))
     .expect("config loads");
     let ar = cfg.auto_review().expect("block present");
@@ -361,7 +361,7 @@ fn saturation_clean_exit_guard_defaults_to_false_when_omitted() {
 fn saturation_clean_exit_guard_explicit_true_wins() {
     let cfg = load(&format!(
         "{}auto_review:\n  enabled: false\n  saturation_clean_exit_guard: true\n",
-        trusted_host_base()
+        sandbox_base()
     ))
     .expect("config loads");
     assert!(
@@ -376,7 +376,7 @@ fn saturation_clean_exit_guard_explicit_true_wins() {
 fn saturation_clean_exit_guard_explicit_false_stays_false() {
     let cfg = load(&format!(
         "{}auto_review:\n  enabled: false\n  saturation_clean_exit_guard: false\n",
-        trusted_host_base()
+        sandbox_base()
     ))
     .expect("config loads");
     assert!(
@@ -389,7 +389,7 @@ fn saturation_clean_exit_guard_explicit_false_stays_false() {
 
 #[test]
 fn saturation_clean_exit_guard_absent_block_resolves_false() {
-    let cfg = load(&trusted_host_base()).expect("no block = disabled");
+    let cfg = load(&sandbox_base()).expect("no block = disabled");
     assert!(cfg.auto_review.is_none());
     assert!(!caduceus::infra::config::saturation_clean_exit_guard(&cfg));
 }
