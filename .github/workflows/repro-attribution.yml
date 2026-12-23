@@ -94,20 +94,23 @@ jobs:
         continue-on-error: true
         run: |
           set +e
-          cargo nextest run --locked --all-targets > test.log 2>&1
+          # --no-fail-fast is load-bearing: the signature must cover the
+          # full failure surface; a fail-fast abort point depends on
+          # parallel scheduling and differs between legs at two SHAs.
+          cargo nextest run --locked --all-targets --no-fail-fast > test.log 2>&1
           code=$?
           # Signature: exit code + hash of NORMALIZED failure lines
           # only, never the raw log. Volatile tokens (ANSI, absolute
           # paths, source locations, durations, hex addresses,
-          # timestamps) are stripped so the same failure at two SHAs
-          # yields the same signature. Extraction patterns match the
-          # nextest failure surface; the normalization block between
+          # timestamps, panic thread ids) are stripped so the same
+          # failure at two SHAs yields the same signature. Extraction
+          # patterns match the nextest failure surface; the normalization block between
           # the markers below is fixture-tested by
           # tests/repro_signature_test.rs - keep the markers intact.
           grep -E "FAIL|panicked|assertion|error\[" test.log > fail.raw || true
           # >>> signature-normalization
           esc=$(printf '\033')
-          sed -E "s/$esc\[[0-9;]*m//g; s/[0-9]{4}-[0-9]{2}-[0-9]{2}[T ][0-9:.-]+/<ts>/g; s#(/home/runner|/github/workspace|/tmp|/var/tmp|/usr/local|/workspaces)/[^[:space:]\(]+#<path>#g; s#:[0-9]+:[0-9]+#:<line>:<col>#g; s|:[0-9]+$|:<line>|; s#:[0-9]+([), ])#:<line>\1#g; s/\([[:space:]]*[0-9]+\/[0-9]+\)/(<count>)/g; s/[0-9]+(\.[0-9]+)? ?(s|ms|min)([^A-Za-z0-9_])/\3/g; s/[0-9]+(\.[0-9]+)? ?(s|ms|min)$//g; s/0x[0-9a-fA-F]+/<hex>/g" fail.raw | sort -u > fail.norm || true
+          sed -E "s/$esc\[[0-9;]*m//g; s/[0-9]{4}-[0-9]{2}-[0-9]{2}[T ][0-9:.-]+/<ts>/g; s#(/home/runner|/github/workspace|/tmp|/var/tmp|/usr/local|/workspaces)/[^[:space:]\(]+#<path>#g; s#:[0-9]+:[0-9]+#:<line>:<col>#g; s|:[0-9]+$|:<line>|; s#:[0-9]+([), ])#:<line>\1#g; s/\([[:space:]]*[0-9]+\/[0-9]+\)/(<count>)/g; s/[0-9]+(\.[0-9]+)? ?(s|ms|min)([^A-Za-z0-9_])/\3/g; s/[0-9]+(\.[0-9]+)? ?(s|ms|min)$//g; s/thread '([^']+)' \([0-9]+\) panicked/thread '\1' (<tid>) panicked/; s/0x[0-9a-fA-F]+/<hex>/g" fail.raw | sort -u > fail.norm || true
           # <<< signature-normalization
           unstable=0
           if [ "$code" != 0 ] && [ ! -s fail.norm ]; then unstable=1; fi
