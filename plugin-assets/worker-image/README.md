@@ -84,6 +84,12 @@ exactly that form; `:<tag>@sha256:` and tag-only refs are
 load errors. The digest documented for operators lives in
 `docs/auto-review.md` (#705); this slice feeds it.
 
+The Containerfile pins exact apt versions
+(`git=1:2.47.3-0+deb13u1`, `ca-certificates=20250419+deb13u1`)
+and asserts `git --version` at build. Record both pins and
+the asserted version alongside each published digest, and
+update the pins with any base bump.
+
 ## Runtime defaults (C4: pin or defer, per item)
 
 | Item | Posture | Where it lives |
