@@ -255,7 +255,7 @@ jobs:
           # no test report to surface in the Actions UI.
           uv run pytest -q \
             --junit-xml=pytest-junit.xml \
-            tests/unit/review_harness_self_test.py
+            tests/unit/
       - name: upload pytest junit
         if: always()
         uses: actions/upload-artifact@v7

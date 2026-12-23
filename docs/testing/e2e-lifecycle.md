@@ -1,8 +1,9 @@
 # E2E PR lifecycle test (issue #322)
 
 `tests/review/lifecycle_test.rs` is the end-to-end PR review lifecycle
-test: ONE full lifecycle with **no stubs**, running on BOTH state
-backends. It closes the DAR §15 "End-to-end" row.
+test: ONE full lifecycle running on BOTH state backends (GitHub
+API wiremocked; worker faked in-process — see "Harness design").
+It closes the DAR §15 "End-to-end" row.
 
 ## What the test proves
 
@@ -10,12 +11,12 @@ The full pipeline, driven through the real production code paths:
 
 1. **Discovery** admits an eligible PR (`owner/r#7`, head `B`) and
    assigns generation 1.
-2. **Claim + dispatch** runs the REAL `review_harness.py` worker as a
-   REAL subprocess under the REAL `caduceus __worker-supervisor`
-   supervision protocol; the worker reads the REAL prompt the daemon
-   rendered, asserts the DAR §7 section order, and writes the REAL
-   result file (`<worktree>/worker-result.json`). The verdict is
-   scripted FAIL.
+2. **Claim + dispatch** runs the in-process `FakeExecutor`, which
+   reads the REAL prompt the daemon rendered, asserts the DAR §7
+   section order, and writes the scripted result file
+   (`<worktree>/worker-result.json`). The verdict is scripted FAIL.
+   (Before P6-4 this step ran the `review_harness.py` subprocess
+   under `__worker-supervisor` supervision; both were deleted.)
 3. **Finalizer** publishes the FAIL verdict as the sticky comment
    (exactly one `POST`).
 4. **Head moves** (wire row force-push `B → C`): discovery observes a
@@ -53,8 +54,8 @@ Everything else runs for real:
 | GitHub API | wiremock (`tests/fixtures/github.rs`) |
 | Git origin | real local bare remote (`file://`), real commits, real merge-base |
 | Daemon dispatch | `run_review_claim_for_tests` (`per_review.rs`), real mirror/worktree/diff/prompt/digest code |
-| Executor | the REAL `supervise()` production function re-execing the REAL `caduceus` binary (`ReleaseBinary::locate()`) in `__worker-supervisor` mode |
-| Worker | the REAL `tests/fixtures/review_harness.py` as a subprocess |
+| Executor | in-process `FakeExecutor` (`tests/review/lifecycle_harness.rs`) replicating the former harness worker contract |
+| Worker | the fake's scripted result writer (no subprocess since P6-4) |
 | Finalizer | `poll_publication_step_for_tests` / `finalize_review` (`review_finalize_step.rs`, `finalize.rs`) |
 | Store | `ReviewStore::open` (JSON) / `ReviewStore::open_sqlite` (SQLite) |
 
