@@ -1666,3 +1666,62 @@ async fn c36_create_or_adopt_ambiguous_posts_nothing_pv07() {
     assert_eq!(err.class(), CheckLaneErrorClass::Transport);
     assert_eq!(count_requests(&server, "POST", CREATE_PATH).await, 0);
 }
+
+/// Fix (5) pin: a successful page reporting
+/// `x-ratelimit-remaining: 0` is the final GitHub response, not an
+/// error — the body must still parse. Only 403/429 surface the
+/// typed rate-limit error (via the transport).
+#[tokio::test]
+async fn list_200_with_remaining_zero_still_parses_page() {
+    let server = MockServer::start().await;
+    let state_dir = tempdir("check-run-client");
+    let (client, _cfg) = client_for(&server, &state_dir);
+    Mock::given(method("GET"))
+        .and(path(list_path()))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(list_body(vec![own_live(11), own_live(12)]))
+                .insert_header("x-ratelimit-limit", "5000")
+                .insert_header("x-ratelimit-remaining", "0")
+                .insert_header("x-ratelimit-reset", "0"),
+        )
+        .mount(&server)
+        .await;
+    let rows = list_check_runs_for_head(&client, OWNER, REPO, SHA)
+        .await
+        .expect("200 page parses even when remaining reports 0");
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].id, Some(11));
+    assert_eq!(rows[1].id, Some(12));
+}
+
+#[tokio::test]
+async fn list_403_with_remaining_zero_surfaces_rate_limited() {
+    let server = MockServer::start().await;
+    let state_dir = tempdir("check-run-client");
+    let (client, _cfg) = client_for(&server, &state_dir);
+    let reset = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("clock after epoch")
+        .as_secs()
+        + 30;
+    Mock::given(method("GET"))
+        .and(path(list_path()))
+        .respond_with(
+            ResponseTemplate::new(403)
+                .set_body_string("API rate limit exceeded")
+                .insert_header("x-ratelimit-limit", "5000")
+                .insert_header("x-ratelimit-remaining", "0")
+                .insert_header("x-ratelimit-reset", reset.to_string()),
+        )
+        .mount(&server)
+        .await;
+    let err = list_check_runs_for_head(&client, OWNER, REPO, SHA)
+        .await
+        .expect_err("403 primary limit surfaces");
+    assert_eq!(err.class(), CheckLaneErrorClass::Retryable);
+    assert!(
+        err.retry_after().is_some(),
+        "typed rate limit carries a delay: {err:?}"
+    );
+}

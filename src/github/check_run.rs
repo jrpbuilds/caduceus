@@ -20,10 +20,7 @@ use url::Url;
 use crate::github::ci_status::is_safe_commit_sha;
 use crate::github::link_header::next_url_from_link_header;
 use crate::github::poll::MAX_PAGES_PER_ENDPOINT;
-use crate::github::{
-    check_voice_or_error, rate_limit_from_headers, Client, RateLimitInfo, Response, VoiceChannel,
-    ACCEPT_VALUE,
-};
+use crate::github::{check_voice_or_error, Client, Response, VoiceChannel, ACCEPT_VALUE};
 use crate::infra::config::Config;
 use crate::infra::error::CaduceusError;
 
@@ -330,9 +327,12 @@ pub async fn create_or_adopt(
 }
 
 /// Every check run reported for *head_sha* (`filter=all`, all
-/// pages). A page reporting `x-ratelimit-remaining: 0` surfaces as
-/// a typed rate limit; exceeding [`MAX_PAGES_PER_ENDPOINT`] is an
-/// error naming the cap, never silent truncation.
+/// pages). Successful pages parse even when they report
+/// `x-ratelimit-remaining: 0` (GitHub sends that on the final
+/// successful response); only transport-level 403/429 responses
+/// surface the typed rate-limit error. Exceeding
+/// [`MAX_PAGES_PER_ENDPOINT`] is an error naming the cap, never
+/// silent truncation.
 pub async fn list_check_runs_for_head(
     client: &Client,
     owner: &str,
@@ -364,11 +364,6 @@ pub async fn list_check_runs_for_head(
         let response = client
             .get_url_with_identity(&url, ACCEPT_VALUE, hint.as_ref())
             .await?;
-        if let Some(observation) = rate_limit_from_headers(&response.headers, response.status) {
-            if observation.remaining == 0 {
-                return Err(CheckClientError::Transport(rate_limited(observation)));
-            }
-        }
         let page: CheckRunsListPage = serde_json::from_slice(&response.body).map_err(|err| {
             CheckClientError::MalformedResponse(format!(
                 "check-runs list for {owner}/{repo}@{head_sha} page {pages}: JSON parse: {err}"
@@ -586,16 +581,4 @@ fn parse_next_link(response: &Response) -> Option<Url> {
     use reqwest::header::LINK;
     let header = response.headers.get(LINK)?.to_str().ok()?;
     next_url_from_link_header(header).and_then(|raw| Url::parse(&raw).ok())
-}
-
-/// Translate a [`RateLimitInfo`] into the typed
-/// [`CaduceusError::RateLimited`] variant (mirrors `pr.rs`).
-fn rate_limited(observation: RateLimitInfo) -> CaduceusError {
-    let now = chrono::Utc::now().timestamp();
-    let reset_at = (observation.reset_at_unix.saturating_sub(now)).max(0) as u64;
-    CaduceusError::RateLimited {
-        reset_at,
-        remaining: observation.remaining,
-        limit: observation.limit,
-    }
 }

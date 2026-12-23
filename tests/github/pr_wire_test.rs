@@ -167,10 +167,12 @@ async fn list_page_cap_errors_instead_of_truncating() {
     assert_eq!(gh.counts().get, 20, "cap is 20 pages, no silent truncation");
 }
 
-// L4: list rate limit
+// L4: list rate limit. A 200 page reporting remaining: 0 still
+// parses (GitHub sends remaining: 0 on the final successful
+// response); only 403/429 surface the typed rate-limit error.
 
 #[tokio::test]
-async fn list_rate_limit_zero_remaining_is_typed_error() {
+async fn list_200_with_zero_remaining_still_parses() {
     let gh = MockGitHub::start().await;
     Mock::given(method("GET"))
         .and(path("/repos/octocat/hello-world/pulls"))
@@ -179,7 +181,30 @@ async fn list_rate_limit_zero_remaining_is_typed_error() {
                 .insert_header("x-ratelimit-remaining", "0")
                 .insert_header("x-ratelimit-limit", "5000")
                 .insert_header("x-ratelimit-reset", "0")
-                .set_body_string("[]"),
+                .set_body_json(serde_json::json!([pr_json(7, "Final page", "open")])),
+        )
+        .mount(gh.server())
+        .await;
+
+    let (client, _cfg) = mock_client(&gh);
+    let prs = list_pull_requests(&client, "octocat", "hello-world")
+        .await
+        .expect("200 page parses even when remaining reports 0");
+    assert_eq!(prs.len(), 1);
+    assert_eq!(prs[0].number, Some(7));
+}
+
+#[tokio::test]
+async fn list_403_with_zero_remaining_is_typed_error() {
+    let gh = MockGitHub::start().await;
+    Mock::given(method("GET"))
+        .and(path("/repos/octocat/hello-world/pulls"))
+        .respond_with(
+            ResponseTemplate::new(403)
+                .insert_header("x-ratelimit-remaining", "0")
+                .insert_header("x-ratelimit-limit", "5000")
+                .insert_header("x-ratelimit-reset", "0")
+                .set_body_string("API rate limit exceeded"),
         )
         .mount(gh.server())
         .await;
@@ -187,7 +212,7 @@ async fn list_rate_limit_zero_remaining_is_typed_error() {
     let (client, _cfg) = mock_client(&gh);
     let err = list_pull_requests(&client, "octocat", "hello-world")
         .await
-        .expect_err("zero remaining errors");
+        .expect_err("403 primary limit surfaces");
     let text = format!("{err:?}");
     assert!(text.contains("RateLimited"), "expected RateLimited: {text}");
 }

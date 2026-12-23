@@ -17,10 +17,7 @@ use url::Url;
 
 use crate::github::link_header::next_url_from_link_header;
 use crate::github::poll::MAX_PAGES_PER_ENDPOINT;
-use crate::github::{
-    check_voice_or_error, rate_limit_from_headers, Client, RateLimitInfo, Response, VoiceChannel,
-    ACCEPT_VALUE,
-};
+use crate::github::{check_voice_or_error, Client, Response, VoiceChannel, ACCEPT_VALUE};
 use crate::infra::config::Config;
 use crate::infra::error::{CaduceusError, CaduceusResult};
 
@@ -94,8 +91,10 @@ where
 /// closed/merged rows as discrimination inputs too. The
 /// loop follows `Link: rel="next"` headers, caps at
 /// [`MAX_PAGES_PER_ENDPOINT`] with a hard error (never silent
-/// truncation), and surfaces a typed [`CaduceusError::RateLimited`]
-/// when a page reports `x-ratelimit-remaining: 0`.
+/// truncation). Successful pages parse even when they report
+/// `x-ratelimit-remaining: 0` (GitHub sends that on the final
+/// successful response); only transport-level 403/429 responses
+/// surface a typed [`CaduceusError::RateLimited`].
 pub async fn list_pull_requests(
     client: &Client,
     owner: &str,
@@ -123,11 +122,6 @@ pub async fn list_pull_requests(
         let response = client
             .get_url_with_identity(&url, ACCEPT_VALUE, hint.as_ref())
             .await?;
-        if let Some(observation) = rate_limit_from_headers(&response.headers, response.status) {
-            if observation.remaining == 0 {
-                return Err(rate_limited(observation));
-            }
-        }
         let wire: Vec<PullRequestDetail> =
             serde_json::from_slice(&response.body).map_err(|err| {
                 CaduceusError::Other(format!(
@@ -238,18 +232,4 @@ fn parse_next_link(response: &Response) -> Option<Url> {
     use reqwest::header::LINK;
     let header = response.headers.get(LINK)?.to_str().ok()?;
     next_url_from_link_header(header).and_then(|raw| Url::parse(&raw).ok())
-}
-
-/// Translate a [`RateLimitInfo`] into the typed
-/// [`CaduceusError::RateLimited`] variant the daemon's outer loop
-/// recognises. The list wrapper calls this only for a
-/// `remaining == 0` observation.
-fn rate_limited(observation: RateLimitInfo) -> CaduceusError {
-    let now = chrono::Utc::now().timestamp();
-    let reset_at = (observation.reset_at_unix.saturating_sub(now)).max(0) as u64;
-    CaduceusError::RateLimited {
-        reset_at,
-        remaining: observation.remaining,
-        limit: observation.limit,
-    }
 }
