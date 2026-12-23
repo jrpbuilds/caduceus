@@ -142,10 +142,10 @@ pub enum Command {
         #[arg(long, default_value_t = false)]
         to_sqlite: bool,
         /// Rebuild the SQLite store with auto_vacuum=INCREMENTAL.
-        #[arg(long, default_value_t = false, conflicts_with_all = ["from", "to_sqlite", "full_vacuum"])]
+        #[arg(long, default_value_t = false, conflicts_with_all = ["to_sqlite", "full_vacuum"])]
         rebuild_incremental_vacuum: bool,
         /// Run a full VACUUM on the SQLite store now.
-        #[arg(long, default_value_t = false, conflicts_with_all = ["from", "to_sqlite", "rebuild_incremental_vacuum"])]
+        #[arg(long, default_value_t = false, conflicts_with_all = ["to_sqlite", "rebuild_incremental_vacuum"])]
         full_vacuum: bool,
     },
     /// Generate minimal non-secret configuration.
