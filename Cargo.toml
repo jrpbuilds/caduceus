@@ -712,6 +712,10 @@ name = "bare_help_test"
 path = "tests/cli/bare_help_test.rs"
 
 [[test]]
+name = "man_page_test"
+path = "tests/cli/man_page_test.rs"
+
+[[test]]
 name = "logs_command_test"
 path = "tests/cli/logs_command_test.rs"
 
