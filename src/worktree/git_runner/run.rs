@@ -206,12 +206,6 @@ impl GitRunner {
         self.inner.cancelled.store(true, Ordering::SeqCst);
     }
 
-    /// Clear the cancel flag for reuse (tests; production builds
-    /// one runner per process and never resets).
-    pub fn reset_cancel(&self) {
-        self.inner.cancelled.store(false, Ordering::SeqCst);
-    }
-
     pub fn is_cancelled(&self) -> bool {
         self.inner.cancelled.load(Ordering::SeqCst)
     }
@@ -295,7 +289,6 @@ impl GitRunner {
         cwd: Option<&Path>,
         credential: InvocationCredential<'_>,
     ) -> CaduceusResult<GitOutput> {
-        self.reset_cancel();
         #[cfg(unix)]
         let credential_token: Option<&str> = match &credential {
             InvocationCredential::Seeded => self.inner.seeded_token.as_deref(),

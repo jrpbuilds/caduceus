@@ -578,3 +578,39 @@ fn create_refuses_untrusted_parent() {
         "fresh per-invocation cred dir is daemon-private"
     );
 }
+
+/// Pin: `cancel()` on the shared process-wide runner must
+/// survive starting another command. Production builds one
+/// runner per process; resetting the flag at command start
+/// let any new command silently clear a shutdown
+/// cancellation, so in-flight git work (holding a clone of
+/// the same `Arc<AtomicBool>`) stopped observing it. The
+/// await loop checks the flag before its first `try_wait`,
+/// so a pre-cancelled run resolves cancelled deterministically
+/// even for an instant command.
+#[tokio::test]
+async fn cancel_survives_starting_another_command() {
+    let root = tempdir("runner-cancel-survives");
+    let cfg = Config::test_defaults(&root);
+    let runner = GitRunner::new(&cfg);
+    assert!(!runner.is_cancelled());
+    runner.cancel();
+    assert!(runner.is_cancelled());
+    let out = runner
+        .run_in(&cfg, "version", &[std::ffi::OsStr::new("--version")], None)
+        .await
+        .expect("cancelled run returns an outcome, not an error");
+    assert!(out.cancelled, "run started after cancel() must observe it");
+    assert!(
+        runner.is_cancelled(),
+        "starting a command must not clear cancellation"
+    );
+    let raw = runner
+        .run_args_raw("version", ["--version"])
+        .await
+        .expect("cancelled raw run returns an outcome, not an error");
+    assert!(
+        raw.cancelled,
+        "raw run started after cancel() must observe it"
+    );
+}

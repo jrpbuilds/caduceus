@@ -74,7 +74,6 @@ impl GitRunner {
         cwd: Option<&Path>,
         stdout_cap: Option<usize>,
     ) -> CaduceusResult<GitOutputRaw> {
-        self.reset_cancel();
         let (mut command, _credential_files) = build_command(
             args,
             cwd,
