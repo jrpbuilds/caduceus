@@ -439,6 +439,8 @@ async fn claim_fixture(
     cfg.auto_review = Some(AutoReviewConfig {
         show_spend: false,
         tool_batching: false,
+        coverage_token_nudge: false,
+        saturation_clean_exit_guard: false,
         checks_enabled: true,
         min_display_confidence: None,
         enabled: true,

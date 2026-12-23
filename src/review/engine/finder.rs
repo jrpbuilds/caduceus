@@ -174,6 +174,13 @@ pub struct FinderLoopStats {
     pub token_nudge_80_fired: bool,
     /// The shared-pool 75% nudge fired for this lane.
     pub pool_nudge_fired: bool,
+    /// Token-keyed coverage inventory nudges (#755) fired
+    /// for this lane at 35% / 65% of the lane token ceiling.
+    pub coverage_token_nudge_35_fired: bool,
+    pub coverage_token_nudge_65_fired: bool,
+    /// The saturation-aware clean-exit guard (#755) refused
+    /// a first volunteer for this lane.
+    pub saturation_guard_fired: bool,
     pub final_pass_ran: bool,
     /// Final-pass completion tokens, present only when a final response was received.
     pub final_pass_completion_tokens: Option<u32>,

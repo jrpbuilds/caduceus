@@ -2373,6 +2373,8 @@ fn ceiling_budgets() -> caduceus::review::engine::r#loop::LoopBudgets {
         diet_retain_keys: 5,
         coverage_nudge_prototype: false,
         tool_batching: false,
+        coverage_token_nudge: false,
+        saturation_clean_exit_guard: false,
         deadline: None,
     }
 }

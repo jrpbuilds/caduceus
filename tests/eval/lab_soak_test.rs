@@ -1733,6 +1733,8 @@ async fn run_nudge_probe(
             diet_retain_keys: 5,
             coverage_nudge_prototype: prototype,
             tool_batching: false,
+            coverage_token_nudge: false,
+            saturation_clean_exit_guard: false,
             deadline: None,
         },
         started_at: None,

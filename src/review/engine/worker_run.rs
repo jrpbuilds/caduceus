@@ -74,6 +74,14 @@ pub struct WorkerBudgetsWire {
     /// to the pre-existing wire; flag-on requires the matching worker.
     #[serde(default, skip_serializing_if = "is_false")]
     pub tool_batching: bool,
+    /// Host-resolved #755 coverage posture: token-keyed
+    /// inventory nudges and the saturation clean-exit guard.
+    /// Flag-off envelopes stay byte-identical to the
+    /// pre-existing wire; flag-on requires the matching worker.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub coverage_token_nudge: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub saturation_clean_exit_guard: bool,
 }
 
 fn is_false(value: &bool) -> bool {
@@ -107,6 +115,8 @@ impl WorkerBudgetsWire {
             diet_retain_keys: conv(self.diet_retain_keys, "diet_retain_keys")?,
             // Lab-only prototype: no envelope field, stays off.
             coverage_nudge_prototype: false,
+            coverage_token_nudge: self.coverage_token_nudge,
+            saturation_clean_exit_guard: self.saturation_clean_exit_guard,
             tool_batching: self.tool_batching,
             deadline,
         })

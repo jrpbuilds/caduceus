@@ -60,6 +60,8 @@ fn budgets_wire() -> WorkerBudgetsWire {
         usd_ceiling_micro: None,
         usd_rates: Default::default(),
         tool_batching: false,
+        coverage_token_nudge: false,
+        saturation_clean_exit_guard: false,
     }
 }
 

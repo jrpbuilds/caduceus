@@ -198,6 +198,8 @@ impl WorkerBudgetsWire {
             // Host-resolved at dispatch like the USD posture
             // (see the per_review OCI dispatch stamp).
             tool_batching: budgets.tool_batching,
+            coverage_token_nudge: budgets.coverage_token_nudge,
+            saturation_clean_exit_guard: budgets.saturation_clean_exit_guard,
         }
     }
 }

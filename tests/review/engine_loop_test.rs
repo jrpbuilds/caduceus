@@ -2948,12 +2948,162 @@ async fn token_nudges_fire_at_half_and_eighty_percent() {
     );
 }
 
+/// Count distinct `Coverage inventory:` user messages in
+/// the correctness lane's final request (token-keyed nudges
+/// and the saturation guard share the wording; history
+/// resend would double-count across requests, so only the
+/// last request's message set is counted).
+fn coverage_inventory_messages(client: &FakeClient) -> usize {
+    let requests = correctness_lane_requests(client);
+    requests
+        .last()
+        .map(|r| {
+            r.messages
+                .iter()
+                .filter(|m| {
+                    m.content
+                        .as_deref()
+                        .is_some_and(|c| c.contains("Coverage inventory:"))
+                })
+                .count()
+        })
+        .unwrap_or(0)
+}
+
+/// #755/#825: with `coverage_token_nudge` on, the finder loop
+/// fires a one-shot coverage inventory at 35% and 65% of the
+/// lane token ceiling, each recorded in the capture tap row.
+#[tokio::test]
+async fn coverage_token_nudges_fire_at_35_and_65_percent() {
+    let root = tempdir("loop-coverage-token-nudges");
+    let h = harness(&root).await;
+    // Production posture: both switches default off at the
+    // config layer (rollout is opt-in until the #825 soak).
+    assert!(!caduceus::infra::config::coverage_token_nudge(&h.cfg));
+    assert!(!caduceus::infra::config::saturation_clean_exit_guard(
+        &h.cfg
+    ));
+    let prep = prep_for(&h).await;
+    let client = FakeClient::laned(
+        vec![
+            tool_response_with_usage("c1", "search", r#"{"pattern":"alpha"}"#, 200_000),
+            tool_response_with_usage("c2", "search", r#"{"pattern":"beta"}"#, 150_000),
+            json_response(FINDING_JSON),
+        ],
+        vec![],
+        vec![],
+        vec![verifier_confirmed()],
+    );
+    let budgets = LoopBudgets {
+        max_rounds: 16,
+        max_tokens: 500_000,
+        coverage_token_nudge: true,
+        ..LoopBudgets::default()
+    };
+    let (result, capture) = run_engine(&client, &prep, &h.tools, &inputs(&h.cfg, budgets))
+        .await
+        .expect("coverage-nudged completion succeeds");
+    let review = result.review.expect("review");
+    assert_eq!(review.findings.len(), 1);
+    assert_eq!(
+        coverage_inventory_messages(&client),
+        2,
+        "35% and 65% inventory nudges must each fire once"
+    );
+    let stats = correctness_stats(&capture);
+    assert!(stats.coverage_token_nudge_35_fired);
+    assert!(stats.coverage_token_nudge_65_fired);
+    assert!(!stats.saturation_guard_fired);
+}
+
+/// #755: the saturation guard refuses a first clean exit when
+/// coverage is under half the changed set and evidence is
+/// still growing — one inventory nudge, then the loop
+/// continues; a second volunteer exits clean.
+#[tokio::test]
+async fn saturation_guard_reinvites_once_on_growing_evidence_low_coverage() {
+    let root = tempdir("loop-saturation-guard-fires");
+    let h = harness_with_changed_wide_files(&root).await;
+    let prep = prep_for(&h).await;
+    assert!(prep.changed_files.len() > 2, "wide harness prep");
+    let client = FakeClient::laned(
+        vec![
+            tool_response("c1", "read_file", r#"{"path":"src/big0.txt"}"#),
+            json_response(FINDING_JSON),
+            tool_response("c2", "read_file", r#"{"path":"src/big1.txt"}"#),
+            json_response(FINDING_JSON),
+        ],
+        vec![],
+        vec![],
+        vec![verifier_confirmed()],
+    );
+    let budgets = LoopBudgets {
+        max_rounds: 16,
+        saturation_clean_exit_guard: true,
+        ..LoopBudgets::default()
+    };
+    let (result, capture) = run_engine(&client, &prep, &h.tools, &inputs(&h.cfg, budgets))
+        .await
+        .expect("guarded completion succeeds");
+    let review = result.review.expect("review");
+    assert_eq!(review.findings.len(), 1);
+    assert_eq!(
+        coverage_inventory_messages(&client),
+        1,
+        "guard inventory must fire exactly once"
+    );
+    let stats = correctness_stats(&capture);
+    assert!(stats.saturation_guard_fired);
+    assert_eq!(stats.break_reason, CaptureLoopBreakReason::Clean);
+}
+
+/// #755: when evidence has saturated (consecutive zero-growth
+/// tool rounds), the guard stays silent and the first
+/// volunteer clean exit stands.
+#[tokio::test]
+async fn saturation_guard_passes_through_when_evidence_saturated() {
+    let root = tempdir("loop-saturation-guard-saturated");
+    let h = harness(&root).await;
+    let prep = prep_for(&h).await;
+    let client = FakeClient::laned(
+        vec![
+            tool_response("c1", "search", r#"{"pattern":"zzz-one"}"#),
+            tool_response("c2", "search", r#"{"pattern":"zzz-two"}"#),
+            tool_response("c3", "search", r#"{"pattern":"zzz-three"}"#),
+            json_response(FINDING_JSON),
+        ],
+        vec![],
+        vec![],
+        vec![verifier_confirmed()],
+    );
+    let budgets = LoopBudgets {
+        max_rounds: 16,
+        saturation_clean_exit_guard: true,
+        ..LoopBudgets::default()
+    };
+    let (result, capture) = run_engine(&client, &prep, &h.tools, &inputs(&h.cfg, budgets))
+        .await
+        .expect("saturated completion succeeds");
+    let review = result.review.expect("review");
+    assert_eq!(review.findings.len(), 1);
+    assert_eq!(
+        coverage_inventory_messages(&client),
+        0,
+        "saturated evidence must not trigger the guard"
+    );
+    let stats = correctness_stats(&capture);
+    assert!(!stats.saturation_guard_fired);
+    assert_eq!(stats.break_reason, CaptureLoopBreakReason::Clean);
+}
+
 /// L4 S2 (CAD-118): give the harness a small review token
 /// ceiling so the shared finder pool binds below the walls.
 fn set_small_review_ceiling(h: &mut Harness, token_ceiling: u64) {
     h.cfg.auto_review = Some(caduceus::infra::config::AutoReviewConfig {
         show_spend: false,
         tool_batching: false,
+        coverage_token_nudge: false,
+        saturation_clean_exit_guard: false,
         checks_enabled: true,
         min_display_confidence: None,
         enabled: true,

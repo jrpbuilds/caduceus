@@ -329,6 +329,8 @@ async fn merged_pr_publishes_when_cancel_disabled() {
         cfg.auto_review = Some(caduceus::config::AutoReviewConfig {
             show_spend: false,
             tool_batching: false,
+            coverage_token_nudge: false,
+            saturation_clean_exit_guard: false,
             checks_enabled: true,
             min_display_confidence: None,
             enabled: true,
@@ -1714,6 +1716,8 @@ fn new_comment_cfg(mut cfg: Config) -> Config {
     cfg.auto_review = Some(caduceus::config::AutoReviewConfig {
         show_spend: false,
         tool_batching: false,
+        coverage_token_nudge: false,
+        saturation_clean_exit_guard: false,
         checks_enabled: true,
         min_display_confidence: None,
         enabled: true,
@@ -2073,6 +2077,8 @@ fn provenance_cfg(mut cfg: Config, engine: caduceus::config::ReviewEngine) -> Co
     cfg.auto_review = Some(caduceus::config::AutoReviewConfig {
         show_spend: false,
         tool_batching: false,
+        coverage_token_nudge: false,
+        saturation_clean_exit_guard: false,
         checks_enabled: true,
         min_display_confidence: None,
         enabled: true,
@@ -2412,6 +2418,8 @@ fn spend_pin_cfg(mut cfg: Config, show_spend: bool) -> Config {
     cfg.auto_review = Some(caduceus::config::AutoReviewConfig {
         show_spend,
         tool_batching: false,
+        coverage_token_nudge: false,
+        saturation_clean_exit_guard: false,
         checks_enabled: true,
         min_display_confidence: None,
         enabled: true,

@@ -31,6 +31,8 @@ fn ar_gated(enabled: bool) -> AutoReviewConfig {
     AutoReviewConfig {
         show_spend: false,
         tool_batching: false,
+        coverage_token_nudge: false,
+        saturation_clean_exit_guard: false,
         checks_enabled: true,
         min_display_confidence: None,
         enabled,
@@ -443,6 +445,8 @@ async fn require_ci_pass_false_skips_commits_api() {
     cfg.auto_review = Some(AutoReviewConfig {
         show_spend: false,
         tool_batching: false,
+        coverage_token_nudge: false,
+        saturation_clean_exit_guard: false,
         checks_enabled: true,
         min_display_confidence: None,
         enabled: true,
@@ -518,6 +522,8 @@ async fn allowed_fork_failed_ci_skips_before_quarantine() {
     cfg.auto_review = Some(AutoReviewConfig {
         show_spend: false,
         tool_batching: false,
+        coverage_token_nudge: false,
+        saturation_clean_exit_guard: false,
         checks_enabled: true,
         min_display_confidence: None,
         enabled: true,
