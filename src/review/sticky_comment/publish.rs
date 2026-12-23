@@ -15,10 +15,9 @@ use super::marker::{
     notify_marker_for_generation, resolve_adoption_identity, AdoptionIdentity, MarkerTarget,
     MarkerUserWire,
 };
-use super::render_v1::{render_sticky_comment, RenderInput};
 use super::render_v3::{render_sticky_comment_v3, RenderInputV3};
 
-/// Why [`publish`] did or did not touch GitHub. Drives the
+/// Why a publication did or did not touch GitHub. Drives the
 /// finalizer's FSM transitions and event emission.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum StickyOutcome {
@@ -34,7 +33,7 @@ pub enum StickyOutcome {
     /// search → adopt-or-create-new. Carries the NEW comment
     /// id; the finalizer persists it, replacing the stale id. A crash
     /// between create and id-persist self-heals because the next
-    /// `publish` run finds the marker via
+    /// `publish_v3` run finds the marker via
     /// [`super::marker::find_sticky_comment_by_marker`] (AC3).
     CommentGoneRecreated { new_comment_id: u64 },
     /// Gone-state B: PR lookup 404. Quiet skip; NEVER recreate (AC4).
@@ -47,12 +46,12 @@ pub enum StickyOutcome {
     PrMerged,
     /// Reserved for the finalizer: the merge was detected after
     /// the stale-generation guard suppressed the publication.
-    /// `publish` returns [`StickyOutcome::PrMerged`] for the live
+    /// `publish_v3` returns [`StickyOutcome::PrMerged`] for the live
     /// cancel-on-merge path instead.
     PrMergedSuppressed,
     /// Reserved for the finalizer: the completing run's generation
     /// is older than the current `ReviewState.review_generation`.
-    /// `publish` does not own the suppression decision; it only
+    /// `publish_v3` does not own the suppression decision; it only
     /// surfaces the state the finalizer needs.
     SuppressedStaleGeneration,
 }
@@ -94,7 +93,9 @@ async fn fetch_comment_body(
     Ok(fetch_comment_wire(client, owner, repo, comment_id).await?.0)
 }
 
-/// Publish (or re-publish) the sticky comment for one review (AC1–AC4).
+/// Publish (or re-publish) the canonical v3 sticky comment for one
+/// review (AC1–AC4): identical gone-state/voice/marker machinery
+/// over the canonical v3 rendered body, in [`publish_body`].
 ///
 /// * `state` is the current [`ReviewState`] (authoritative
 ///   `sticky_comment_id`, if any). The store is NOT written here — the
@@ -106,61 +107,12 @@ async fn fetch_comment_body(
 ///   `poll_pr_merge_status`) — the caller resolves it once before
 ///   calling, so this function owns no merge-detection retry loop.
 ///
-/// Flow: gone-states B/C/D are classified first (`PrNotFound` /
-/// `PrClosedUnmerged` / `PrMerged` when cancel-on-merge, no HTTP);
-/// still-open (and merged when cancel is off) proceed. Then the
-/// publication mode picks the branch:
-///
-/// * `update` (default): with an authoritative id — fetch the current
-///   body, byte-identical → `Unchanged` (no PATCH); different → PATCH.
-///   A 404 on the GET or PATCH is gone-state A: latest-generation
-///   marker search → adopt via PATCH, else create-new →
-///   `CommentGoneRecreated`. With no authoritative id: marker search
-///   first (crash-heal adoption for a create whose id was never
-///   persisted), then the same compare/PATCH path; no marker → create.
-/// * `new_comment`: a fresh comment per generation. `sticky_comment_id`
-///   is IGNORED for targeting (it points at generation N-1); the exact
-///   `gen=N` marker search is the only adoption path — found → compare/
-///   PATCH/recreate the gen-N comment; absent → create. Historical
-///   generations are never touched.
-/// * `update_notify_on_change`: the `update` sticky lane above, plus a
-///   notify lane — when the verdict differs from
-///   `state.last_published_verdict` (incl. first publication, `None`), one fresh
-///   comment carrying the full rendered body under the notify marker
-///   is published with gen-exact exactly-once adoption. Sticky-lane
-///   outcome is returned; a notify failure propagates so the finalizer
-///   retry re-runs both lanes idempotently.
+/// Flow (in [`publish_body`]): gone-states B/C/D are classified
+/// first (quiet skips, no HTTP); the publication mode then picks
+/// the `update` / `new_comment` / `update_notify_on_change` lane,
+/// with gone-state A recovery via marker search and crash-heal
+/// adoption of an unpersisted create.
 #[allow(clippy::too_many_arguments)] // plan surface: fixed 8-arg contract
-pub async fn publish(
-    client: &Client,
-    cfg: &Config,
-    owner: &str,
-    repo: &str,
-    pr_number: u64,
-    state: &ReviewState,
-    input: &RenderInput<'_>,
-    pr_state: MergeStatus,
-) -> CaduceusResult<StickyOutcome> {
-    let body = render_sticky_comment(input);
-    publish_body(
-        client,
-        cfg,
-        owner,
-        repo,
-        pr_number,
-        state,
-        &body,
-        input.publication_mode,
-        input.review_generation,
-        input.review.verdict,
-        pr_state,
-    )
-    .await
-}
-
-/// v3 twin of [`publish`]: identical gone-state/voice/marker
-/// machinery over the canonical v3 rendered body.
-#[allow(clippy::too_many_arguments)]
 pub async fn publish_v3(
     client: &Client,
     cfg: &Config,

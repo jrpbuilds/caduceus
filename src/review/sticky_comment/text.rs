@@ -2,7 +2,9 @@
 //! labels, escaping/neutralisation, links, locations, row/details
 //! rendering, and token figures.
 
-use crate::review::{category_wire_name, FindingV3, ReviewV3, RunMetaV3, Severity};
+use crate::review::{
+    category_wire_name, Finding, FindingV3, Review, ReviewV3, RunMetaV3, Severity,
+};
 
 use super::marker::REVIEW_MARKER_PREFIX;
 
@@ -420,6 +422,21 @@ pub(super) fn render_finding_details_v3(finding: &FindingV3, link: Option<(&str,
     }
     block.push_str("</details>\n\n");
     block
+}
+
+/// Findings in renderer consumption order: Blocking → Warning →
+/// Suggestion, stable within severity (stable sort preserves the
+/// persisted `findings` order, which is load-bearing for byte-identical
+/// re-publication — the check-lane seed renders v1 findings through
+/// this order).
+pub(crate) fn findings_in_severity_order(review: &Review) -> Vec<&Finding> {
+    let mut ordered: Vec<&Finding> = review.findings.iter().collect();
+    ordered.sort_by_key(|finding| match finding.severity {
+        Severity::Blocking => 0u8,
+        Severity::Warning => 1,
+        Severity::Suggestion => 2,
+    });
+    ordered
 }
 
 pub(super) fn findings_in_severity_order_v3(review: &ReviewV3) -> Vec<&FindingV3> {

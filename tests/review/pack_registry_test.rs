@@ -1,9 +1,9 @@
-//! Phase 0.5 pack registry: core-only registration and
-//! deterministic selection, pack asset sanity, and the pin that
-//! the legacy prompt path stays unwired in Phase 0.
+//! Phase 0.5 pack registry: core-only registration, pack asset
+//! sanity, and the pin that the legacy prompt path stays unwired
+//! in Phase 0.
 
 use caduceus::github::pr::PullRequestDetail;
-use caduceus::review::packs::{all_packs, select_packs, ALL_PACKS, CORE_PACK};
+use caduceus::review::packs::{all_packs, ALL_PACKS, CORE_PACK};
 use caduceus::review::{RepositoryId, ReviewTarget};
 use caduceus::worker::review_prompt::{
     build_review_prompt, ReviewPromptInput, ReviewPromptOutcome,
@@ -28,23 +28,6 @@ fn all_packs_is_exactly_core() {
     assert_eq!(all_packs(), &[CORE_PACK]);
     assert_eq!(ALL_PACKS, &[CORE_PACK]);
     assert_eq!(CORE_PACK.id, "core");
-}
-
-#[test]
-fn select_packs_is_deterministic_core_only_for_any_target() {
-    let targets = [
-        target("octocat", "hello-world"),
-        target("someone-fork", "forked-thing"),
-    ];
-    for t in &targets {
-        let first = select_packs(t);
-        let second = select_packs(t);
-        assert_eq!(first, second);
-        assert_eq!(first, vec![&CORE_PACK]);
-        for pack in &first {
-            assert!(all_packs().contains(pack));
-        }
-    }
 }
 
 /// Whitespace-only normalisation (Step H pin spec §1): collapse

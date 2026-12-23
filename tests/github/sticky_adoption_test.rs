@@ -30,9 +30,12 @@ use caduceus::github::merge_detect::MergeStatus;
 use caduceus::github::{Client, HttpCache};
 use caduceus::review::sticky_comment::{
     find_sticky_comment_by_marker, find_sticky_comment_by_marker_for_identity,
-    marker_for_generation, publish, AdoptionIdentity, MarkerTarget, RenderInput, StickyOutcome,
+    marker_for_generation, publish_v3, AdoptionIdentity, MarkerTarget, RenderInputV3,
+    StickyOutcome,
 };
-use caduceus::review::{Finding, RepositoryId, Review, ReviewState, Severity, Verdict};
+use caduceus::review::{
+    Category, FindingV3, RepositoryId, ReviewState, ReviewV3, Severity, Verdict,
+};
 use wiremock::matchers::{header, method, path};
 use wiremock::{Mock, MockServer, Request, ResponseTemplate};
 
@@ -361,17 +364,30 @@ fn sample_repo() -> RepositoryId {
     }
 }
 
-fn review() -> Review {
-    Review {
+fn review() -> ReviewV3 {
+    ReviewV3 {
         verdict: Verdict::Fail,
         summary: "found problems".to_string(),
-        findings: vec![Finding {
+        findings: vec![FindingV3 {
+            id: "f_0123456789abcdef0123456789abcdef".to_string(),
             severity: Severity::Blocking,
+            category: Category::Correctness,
+            confidence: 90,
             title: "unsafe".to_string(),
             body: "danger".to_string(),
             path: Some("src/lib.rs".to_string()),
             line: Some(3),
+            line_end: Some(3),
+            symbol: None,
+            evidence: Vec::new(),
+            repro: None,
             remediation: Some("fix it".to_string()),
+            source_finder: "core".to_string(),
+            verifier: None,
+            legacy: false,
+            finder_confidence: Some(90),
+            proposed_severity: None,
+            gate: None,
         }],
     }
 }
@@ -419,14 +435,18 @@ async fn publish_supersedes_pat_sticky_without_patch() {
     let mut state = ReviewState::new(sample_repo(), 42, 7);
     state.sticky_comment_id = Some(10);
     let review = review();
-    let input = RenderInput {
+    let input = RenderInputV3 {
         review: &review,
+        meta: None,
         reviewed_head_sha: "abc123",
         current_head_sha: None,
         review_generation: 1,
         publication_mode: PublicationMode::Update,
+        repo_full_name: None,
+        show_spend: false,
+        min_display_confidence: None,
     };
-    let outcome = publish(
+    let outcome = publish_v3(
         &client,
         &cfg,
         "octocat",
@@ -481,14 +501,18 @@ async fn derivation_http_500_fails_publish_closed() {
     let mut state = ReviewState::new(sample_repo(), 42, 7);
     state.sticky_comment_id = Some(10);
     let review = review();
-    let input = RenderInput {
+    let input = RenderInputV3 {
         review: &review,
+        meta: None,
         reviewed_head_sha: "abc123",
         current_head_sha: None,
         review_generation: 1,
         publication_mode: PublicationMode::Update,
+        repo_full_name: None,
+        show_spend: false,
+        min_display_confidence: None,
     };
-    let err = publish(
+    let err = publish_v3(
         &client,
         &cfg,
         "octocat",
