@@ -1264,6 +1264,23 @@ async fn forward_v4_row_records_retryable_like_v99() {
 }
 
 #[tokio::test]
+async fn unknown_version_v1_shaped_row_records_refusal_without_publish() {
+    // P6-1b reroute pin: a v1-shaped document (valid v1 otherwise)
+    // relabelled to an unknown version takes the recorded refusal
+    // (claim + backoff, zero HTTP, blob intact) instead of any
+    // publish. Absent-version rows cannot reach the finalizer
+    // through the store (append validation requires an integer
+    // `schema_version`) and share this arm by construction (peek
+    // `None` falls into the same else branch).
+    assert_unknown_row_recorded_then_backs_off(
+        "fin-v1-shaped-unknown",
+        result_json(Some(sample_review())).replace("\"schema_version\":1", "\"schema_version\":99"),
+        "schema",
+    )
+    .await;
+}
+
+#[tokio::test]
 async fn relabelled_v3_row_records_retryable_and_genuine_v3_publishes() {
     // Rollback shape (#515): a genuine v3 document relabelled to
     // a version this binary does not know takes the same recorded

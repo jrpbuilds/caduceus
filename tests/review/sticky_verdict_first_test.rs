@@ -30,12 +30,11 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 mod fixtures;
 
 use caduceus::review::sticky_comment::{
-    marker_for_generation, render_sticky_comment, render_sticky_comment_v3, RenderInput,
-    RenderInputV3, STICKY_COMMENT_MAX_BYTES,
+    marker_for_generation, render_sticky_comment_v3, RenderInputV3, STICKY_COMMENT_MAX_BYTES,
 };
 use caduceus::review::{
-    Category, Evidence, Finding, FindingV3, LaneFailureRecord, RepositoryId, Review, ReviewTarget,
-    ReviewV3, RunMetaV3, Severity, TokenUsage, Verdict,
+    Category, Evidence, FindingV3, LaneFailureRecord, RepositoryId, ReviewTarget, ReviewV3,
+    RunMetaV3, Severity, TokenUsage, Verdict,
 };
 use fixtures::{tempdir, FakeClient};
 
@@ -698,34 +697,6 @@ fn byte_budget_truncation_still_holds() {
     let rows = a.matches("🟠 **Warning** |").count();
     let details = a.matches("<details>").count();
     assert_eq!(rows, details, "rows {rows} vs details {details}");
-}
-
-#[test]
-fn v1_renderer_keeps_legacy_shape() {
-    let review = Review {
-        verdict: Verdict::Pass,
-        summary: "all good".to_string(),
-        findings: vec![Finding {
-            severity: Severity::Warning,
-            title: "legacy warning".to_string(),
-            body: "legacy body".to_string(),
-            path: None,
-            line: None,
-            remediation: None,
-        }],
-    };
-    let input = RenderInput {
-        review: &review,
-        reviewed_head_sha: SHA,
-        current_head_sha: None,
-        review_generation: 1,
-        publication_mode: PublicationMode::Update,
-    };
-    let a = render_sticky_comment(&input);
-    assert!(a.contains("## Auto review: PASS"), "v1 heading:\n{a}");
-    assert!(a.contains("Reviewed SHA: "), "v1 SHA line:\n{a}");
-    assert!(!a.contains("✅"), "v1 carries no verdict emoji:\n{a}");
-    assert!(a.contains("legacy warning"), "v1 finding renders:\n{a}");
 }
 
 #[test]

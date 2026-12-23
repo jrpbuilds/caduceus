@@ -1,7 +1,8 @@
 //! Prompt packs: trusted-zone instruction assets for the 3.0
-//! in-process engine. Phase 0 ships the registry + core pack only;
-//! selection is deterministic core-only (R46: core + PHP/Laravel in
-//! 3.0.0; further packs are evidence-driven, Phase 7).
+//! in-process engine. Phase 0 ships the registry + core pack only
+//! (R46: core + PHP/Laravel in 3.0.0; further packs are
+//! evidence-driven, Phase 7). The assets stay plain registered
+//! assets with no selection layer (#781).
 //!
 //! Rendering contract (enforced by Phase 1 engine prompt assembly,
 //! documented here so 0.5 content is written against it):
@@ -42,11 +43,4 @@ pub const ALL_PACKS: &[PackDef] = &[CORE_PACK];
 /// Every registered pack, in registration order.
 pub fn all_packs() -> &'static [PackDef] {
     ALL_PACKS
-}
-
-/// Deterministic selection. Phase 0: core only, for any target.
-/// (Phase 1+ triage extends this over frozen prep facts; the
-/// signature — target in, ordered pack slice out — is the contract.)
-pub fn select_packs(_target: &crate::review::ReviewTarget) -> Vec<&'static PackDef> {
-    vec![&CORE_PACK]
 }

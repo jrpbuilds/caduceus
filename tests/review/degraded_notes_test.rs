@@ -2,21 +2,16 @@
 //! once per public surface. The v3 sticky renders the
 //! degraded note in the header alert AND carries the same
 //! note as the summary's leading paragraph — the renderer
-//! must not repeat it. The v1 renderer (summary only) and a
-//! v3 render with no wire note keep the summary paragraph
-//! intact, so persisted summaries never lose their wording
-//! on surfaces without the alert.
+//! must not repeat it. A v3 render with no wire note keeps
+//! the summary paragraph intact, so persisted summaries
+//! never lose their wording on surfaces without the alert.
 
 use caduceus::config::PublicationMode;
 use caduceus::review::engine::dedupe_lane_notes;
 use caduceus::review::engine::prep::{ChangedFile, PrepBundle};
 use caduceus::review::engine::synth::{build_summary, CoverageReport};
-use caduceus::review::sticky_comment::{
-    render_sticky_comment, render_sticky_comment_v3, RenderInput, RenderInputV3,
-};
-use caduceus::review::{
-    RepositoryId, Review, ReviewTarget, ReviewV3, RunMetaV3, TokenUsage, Verdict,
-};
+use caduceus::review::sticky_comment::{render_sticky_comment_v3, RenderInputV3};
+use caduceus::review::{RepositoryId, ReviewTarget, ReviewV3, RunMetaV3, TokenUsage, Verdict};
 use std::collections::HashSet;
 
 const SHA: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
@@ -256,31 +251,5 @@ fn dedupe_interleaved_repeats_keep_first_seen_order() {
             "shared review token pool drained; findings emitted in a final pass".to_string(),
         ],
         "A-B-A collapses to A(2), B in first-seen order"
-    );
-}
-
-#[test]
-fn v1_sticky_renders_summary_prefix_once() {
-    let review = Review {
-        verdict: Verdict::Pass,
-        summary: format!("**Incomplete review:** {NOTE}\n\nsummary tail"),
-        findings: Vec::new(),
-    };
-    let input = RenderInput {
-        review: &review,
-        reviewed_head_sha: SHA,
-        current_head_sha: None,
-        review_generation: 1,
-        publication_mode: PublicationMode::Update,
-    };
-    let body = render_sticky_comment(&input);
-    assert_eq!(
-        body.matches(NOTE).count(),
-        1,
-        "v1 summary renders the note once:\n{body}"
-    );
-    assert!(
-        !body.contains("[!WARNING]"),
-        "v1 has no alert callout:\n{body}"
     );
 }

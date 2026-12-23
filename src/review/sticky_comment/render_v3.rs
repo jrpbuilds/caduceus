@@ -4,24 +4,75 @@ use crate::infra::config::PublicationMode;
 use crate::review::{FindingV3, ReviewV3, RunMetaV3, Severity, Verdict};
 
 use super::marker::marker_for_generation;
-use super::render_v1::{
-    push_char_bounded, renders_update_banner, short_sha, COLLAPSED_NOTE_RESERVE,
-    STICKY_COMMENT_MAX_BYTES, TRUNCATION_NOTICE,
-};
 use super::text::{
     bare_degraded_note, escape_table_cell, findings_in_severity_order_v3, format_duration,
     neutralise_model_text, render_finding_details_v3, render_finding_row_v3, stage_token_cell,
     token_summary,
 };
 
+/// Hard cap on the rendered sticky body. Matches the validator's
+/// `DEFAULT_COMMENT_MAX_BYTES` (`src/github/client/voice.rs`) and GitHub's
+/// documented 65,536-byte comment limit.
+pub const STICKY_COMMENT_MAX_BYTES: usize = 65_536;
+
+/// Truncation notice appended when at least one finding was dropped.
+/// Reserved in every render's budget so it can always be appended.
+const TRUNCATION_NOTICE: &str = "_Additional findings truncated to fit the comment size limit._\n";
+
+/// Byte reserve for the collapsed-section omission note
+/// (`[N more below-threshold finding(s) omitted: sticky size
+/// cap]`): the note's worst-case length at the 100-finding
+/// merge cap, reserved alongside the collapsed heading so
+/// the note always fits when some collapsed findings are
+/// omitted (#829 F1).
+const COLLAPSED_NOTE_RESERVE: usize = 96;
+
+/// Whether the mode renders the update banner on re-publication:
+/// the in-place-edit modes (`update`, and the hybrid's sticky
+/// lane). `new_comment` never renders it — the fresh comment is
+/// the visibility there.
+fn renders_update_banner(mode: PublicationMode) -> bool {
+    matches!(
+        mode,
+        PublicationMode::Update | PublicationMode::UpdateNotifyOnChange
+    )
+}
+
+/// Push at most `max_bytes` of *text* onto *out*, cutting at a UTF-8
+/// char boundary (deterministic for a given input).
+fn push_char_bounded(out: &mut String, text: &str, max_bytes: usize) {
+    if text.len() <= max_bytes {
+        out.push_str(text);
+        return;
+    }
+    let mut keep = max_bytes;
+    while keep > 0 && !text.is_char_boundary(keep) {
+        keep -= 1;
+    }
+    out.push_str(&text[..keep]);
+}
+
+/// First 12 characters of a SHA, or the whole string when shorter.
+/// Char-boundary safe: head SHAs are bounded, non-empty strings at
+/// the store layer, but a multi-byte value must never panic the
+/// renderer. Mirrors the CLI's display convention
+/// (`src/cli/review/matchers.rs::short_sha`); kept private so the renderer
+/// stays self-contained.
+fn short_sha(sha: &str) -> &str {
+    if sha.len() > 12 && sha.is_char_boundary(12) {
+        &sha[..12]
+    } else {
+        sha
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Canonical v3 renderer (pure) — Phase 1 §1.7 shape, Phase 2 canonical
 // ---------------------------------------------------------------------------
 
-/// Inputs to the canonical v3 sticky renderer. Mirrors
-/// [`super::render_v1::RenderInput`] field
-/// for field; `meta` is the native engine provenance (`None` in
-/// unit tests that only pin layout).
+/// Inputs to the canonical v3 sticky renderer. Mirrors the former
+/// v1 render input field for field; `meta` is the native engine
+/// provenance (`None` in unit tests that only pin layout).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RenderInputV3<'a> {
     pub review: &'a ReviewV3,
@@ -214,7 +265,7 @@ pub fn render_spend_block(meta: &RunMetaV3) -> String {
 /// in the details summary), and a Spend & tokens footer table
 /// whose Total row carries the pooled figures and whose
 /// stage rows carry the per-stage legs (#682). Same byte
-/// budget as [`super::render_v1::render_sticky_comment`].
+/// budget as the sticky renderer ([`STICKY_COMMENT_MAX_BYTES`]).
 /// Provisional labelling follows the single WA-2 derivation
 /// ([`crate::review::is_provisional`]);
 /// a meta-less render stays provisional.
