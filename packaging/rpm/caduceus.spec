@@ -61,12 +61,27 @@ their own worker harness via worker_command in the configuration.
 %build
 # Enforce the RHEL 9 glibc floor on the prebuilt binary: fail the package
 # build rather than ship an RPM that the oldest supported distro cannot
-# run. GLIBC_PRIVATE symbols carry no version and are ignored here.
+# run. Inspect every version need with readelf: objdump -T misses
+# GLIBC_ABI_DT_RELR (a glibc 2.36+ requirement), and a failed inspection
+# must fail the build, never pass silently. GLIBC_PRIVATE symbols carry
+# no version and are ignored here.
+version_info="$(readelf --version-info %{SOURCE1})" || {
+    echo "error: cannot inspect %{SOURCE1} version requirements (readelf failed)" >&2
+    exit 1
+}
+if printf '%s\n' "$version_info" | grep -q 'GLIBC_ABI_DT_RELR'; then
+    echo "error: binary requires GLIBC_ABI_DT_RELR, above the 2.34 floor (build on RHEL 9 / Rocky 9)" >&2
+    exit 1
+fi
 latest=""
-for v in $(objdump -T %{SOURCE1} | grep -oE 'GLIBC_[0-9]+(\.[0-9]+)*' | sed 's/^GLIBC_//' | sort -uV); do
+for v in $(printf '%s\n' "$version_info" | grep -oE 'GLIBC_[0-9]+(\.[0-9]+)*' | sed 's/^GLIBC_//' | sort -uV); do
     latest="$v"
 done
-if [ -n "$latest" ] && [ "$(printf '2.34\n%s\n' "$latest" | sort -V | tail -1)" != "2.34" ]; then
+if [ -z "$latest" ]; then
+    echo "error: no GLIBC version requirements found in %{SOURCE1}; cannot verify the 2.34 floor" >&2
+    exit 1
+fi
+if [ "$(printf '2.34\n%s\n' "$latest" | sort -V | tail -1)" != "2.34" ]; then
     echo "error: binary requires glibc $latest, above the 2.34 floor (build on RHEL 9 / Rocky 9)" >&2
     exit 1
 fi
@@ -103,6 +118,9 @@ install -Dm0644 packaging/README.md \
 %dir /etc/caduceus
 %attr(0644,root,root) %config(noreplace) /etc/caduceus/config.yaml
 %attr(0600,root,root) %config(noreplace) /etc/caduceus/environment
+%dir %{_docdir}/%{name}
+%dir %{_docdir}/%{name}/packaging
+%dir %{_docdir}/%{name}/examples
 %{_docdir}/%{name}/README.md
 %{_docdir}/%{name}/CHANGELOG.md
 %{_docdir}/%{name}/packaging/README.md
@@ -110,7 +128,13 @@ install -Dm0644 packaging/README.md \
 %license LICENSE
 
 %post
-%sysusers_create_oneshot %{_sysusersdir}/caduceus.conf
+# Create the service user. No sysusers_create macro is portable across
+# the supported distros (%sysusers_create_oneshot is absent from EL9's
+# systemd-rpm-macros and was removed from current Fedora ones), so call
+# systemd-sysusers directly when it is present.
+if [ -x %{_bindir}/systemd-sysusers ]; then
+    %{_bindir}/systemd-sysusers %{_sysusersdir}/caduceus.conf || :
+fi
 %systemd_post caduceus.service
 
 %preun
