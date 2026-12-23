@@ -231,7 +231,6 @@ path = "tests/repo/storage_root_test.rs"
 name = "startup_test"
 path = "tests/daemon/startup_test.rs"
 
-
 [[test]]
 name = "executor_oci_test"
 path = "tests/executor/executor_oci_test.rs"
@@ -368,7 +367,6 @@ path = "tests/daemon/signal_test.rs"
 name = "tick_test"
 path = "tests/daemon/tick_test.rs"
 
-
 [[test]]
 name = "status_test"
 path = "tests/daemon/status_test.rs"
@@ -441,7 +439,6 @@ path = "tests/state/checkpoint_crash_matrix_test.rs"
 name = "checkpoints_unit_test"
 path = "tests/state/checkpoints_unit_test.rs"
 
-
 [[test]]
 name = "config_bootstrap_test"
 path = "tests/state/config_bootstrap_test.rs"
@@ -494,21 +491,17 @@ path = "tests/state/logging_test.rs"
 name = "meta_test"
 path = "tests/state/meta_test.rs"
 
-
 [[test]]
 name = "migration_framework_test"
 path = "tests/state/migration_framework_test.rs"
-
 
 [[test]]
 name = "upgrade_rehearsal_test"
 path = "tests/state/upgrade_rehearsal_test.rs"
 
-
 [[test]]
 name = "check_state_machine_test"
 path = "tests/state/check_state_machine_test.rs"
-
 
 [[test]]
 name = "migrate_to_sqlite_test"
@@ -526,11 +519,6 @@ path = "tests/migrate_to_sqlite_backend_test.rs"
 name = "migrate_to_sqlite_lock_race_test"
 path = "tests/migrate_to_sqlite_lock_race_test.rs"
 
-
-
-
-
-
 [[test]]
 name = "identity_test"
 path = "tests/state/identity_test.rs"
@@ -542,8 +530,6 @@ path = "tests/state/reconcile_side_effects_test.rs"
 [[test]]
 name = "retention_test"
 path = "tests/state/retention_test.rs"
-
-
 
 [[test]]
 name = "review_domain_test"
@@ -677,7 +663,6 @@ path = "tests/cli/logs_command_test.rs"
 name = "verifier_advisory_test"
 path = "tests/cli/verifier_advisory_test.rs"
 
-
 [[test]]
 name = "sqlite_store_test"
 path = "tests/state/sqlite_store_test.rs"
@@ -706,11 +691,6 @@ path = "tests/infra/install_test.rs"
 name = "error_classify_test"
 path = "tests/infra/error_classify_test.rs"
 
-
-
-
-
-
 [[test]]
 name = "worker_result_test"
 path = "tests/worker/worker_result_test.rs"
@@ -718,13 +698,6 @@ path = "tests/worker/worker_result_test.rs"
 [[test]]
 name = "worker_run_test"
 path = "tests/worker/worker_run_test.rs"
-
-
-
-
-
-
-
 
 [[test]]
 name = "prompt_inline_test"
@@ -874,12 +847,9 @@ path = "tests/architecture/oci_independence_test.rs"
 name = "readiness_test"
 path = "tests/readiness_test.rs"
 
-
 [[test]]
 name = "process_identity_test"
 path = "tests/worker/process_identity_test.rs"
-
-
 
 [[test]]
 name = "open_no_follow_test"
@@ -928,7 +898,6 @@ path = "tests/state/review_fixture_migration_test.rs"
 [[test]]
 name = "ci_rejections_test"
 path = "tests/state/ci_rejections_test.rs"
-
 
 [[test]]
 name = "pr_fixtures_test"
