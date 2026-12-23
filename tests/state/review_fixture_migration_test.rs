@@ -97,7 +97,7 @@ fn pre_n_sqlite_loads_and_migrates_v7_to_current() {
         }
     }
 
-    // The real store-open path: v7 → v8 → v9 chain + apply_schema.
+    // The real store-open path: full chain to current + apply_schema.
     {
         let conn = open(&db_path).expect("open() migrates the v7 pre-N store");
         drop(conn);
@@ -115,14 +115,14 @@ fn pre_n_sqlite_loads_and_migrates_v7_to_current() {
             "review-era table {review_table} must be created by the migration"
         );
     }
-    // Issue data survives the v7→v8→v9 walk.
-    let queue_rows: i64 = conn
-        .query_row("SELECT COUNT(*) FROM queue_entries", [], |r| r.get(0))
-        .expect("count queue_entries");
-    assert!(
-        queue_rows >= 1,
-        "pre-N issue data must survive the migration"
-    );
+    // P6-3b: the v13 step drops the issue tables; the fixture's
+    // queue rows do not survive (point of no return, #958).
+    for dropped in ["queue_entries", "claims"] {
+        assert!(
+            !table_exists(&conn, dropped),
+            "issue table {dropped} must be dropped at v13 (P6-3b)"
+        );
+    }
 }
 
 /// The v7 → v9 path this fixture traverses is exactly the registered
@@ -172,26 +172,27 @@ const N_ERA_REVIEW_QUEUE: &str = include_str!("../fixtures/state/n-era/review_qu
 const N_ERA_REVIEW_STATE: &str = include_str!("../fixtures/state/n-era/review_state.json");
 const N_ERA_REVIEW_HISTORY: &str = include_str!("../fixtures/state/n-era/review_history.json");
 
-/// AC2: the v1.0.0-era SQLite fixture is already at the
-/// current schema version, carries the review tables with real review
-/// data, and opens cleanly (no migration) — the compatibility artefact
-/// Reconciliation tests consume.
+/// AC2: the v1.0.0-era SQLite fixture is at v12 (the last
+/// pre-P6-3b version), carries the review tables with real review
+/// data, and opens cleanly (migrating 12→13 and dropping the issue
+/// tables) — the compatibility artefact Reconciliation tests
+/// consume.
 #[test]
 fn n_era_sqlite_loads_cleanly_at_current_version() {
     let dir = temp_dir("n-era-sqlite");
     let db_path = stage_db(&dir, N_ERA_DB);
 
-    // Sanity: the artefact is at the CURRENT version (not pre-migration).
+    // Sanity: the artefact is the pre-P6-3b v12 (not pre-migration).
     {
         let conn = Connection::open(&db_path).expect("open committed n-era db");
         assert_eq!(
             schema_version_of(&conn),
-            SCHEMA_VERSION,
-            "n-era fixture must be at the current schema version"
+            12,
+            "n-era fixture is the pre-P6-3b v12 artefact"
         );
     }
 
-    // The real store-open path is a no-op migration + validated load.
+    // The real store-open path migrates v12→v13 + validated load.
     let review = ReviewStore::open_sqlite(&dir).expect("open n-era sqlite review store");
 
     let queue = review.review_queue_snapshot().expect("review queue load");
@@ -208,6 +209,15 @@ fn n_era_sqlite_loads_cleanly_at_current_version() {
     // The committed db itself has ≥1 review_state row (the
     // reconciliation input).
     let conn = Connection::open(&db_path).expect("reopen n-era db");
+    assert_eq!(
+        schema_version_of(&conn),
+        SCHEMA_VERSION,
+        "opening the n-era fixture migrates it to the current version"
+    );
+    assert!(
+        !table_exists(&conn, "queue_entries"),
+        "P6-3b drops the issue tables during the v12→v13 migration"
+    );
     for review_table in [
         "review_queue_entries",
         "review_state",

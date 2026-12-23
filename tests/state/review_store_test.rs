@@ -1230,7 +1230,7 @@ fn sqlite_unknown_version_rejected_and_v7_migrates() {
         drop(conn);
     }
 
-    // ReviewStore::open_sqlite migrates v7 → v8 and opens cleanly.
+    // ReviewStore::open_sqlite migrates v7 → current and opens cleanly.
     {
         let store = ReviewStore::open_sqlite(&dir).unwrap();
         store.enqueue_review(&sample_target()).unwrap();
@@ -1246,9 +1246,13 @@ fn sqlite_unknown_version_rejected_and_v7_migrates() {
             "v7 migrated to current"
         );
         let count: i64 = conn
-            .query_row("SELECT COUNT(*) FROM queue_entries", [], |r| r.get(0))
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='queue_entries'",
+                [],
+                |r| r.get(0),
+            )
             .unwrap();
-        assert_eq!(count, 1, "issue row preserved through migration");
+        assert_eq!(count, 0, "issue tables dropped at v13 (P6-3b)");
         drop(conn);
     }
     // Re-open: the review data survived.

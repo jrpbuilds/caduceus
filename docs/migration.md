@@ -142,23 +142,24 @@ standalone config and leaves the old file untouched.
 
 ## Issue-store stop-use and schema inventory (Phase 6, 3.0)
 
-The issue queue store is removed in two releases. This release
-(stop-use, P6-3a, #957) makes the daemon ignore it: the tick no
+The issue queue store was removed in two releases. The first
+(stop-use, P6-3a, #957) made the daemon ignore it: the tick no
 longer opens the issue queue store, dispositions leftover issue
 entries, reaps or quarantines `claims/` files, or consults
-`claims/` files in worktree GC. The next release (drop, P6-3b,
-#958) bumps the schema and drops the queue tables; after that
-bump an older binary refuses the store (point of no return,
-stated again in that release's notes).
+`claims/` files in worktree GC. The second (drop, P6-3b, #958)
+deletes the store, its CLI surface, and its migrator arms, and
+bumps the SQLite schema to v13, dropping the queue tables. That
+bump is the Phase 6 point of no return: a pre-P6-3b binary
+refuses a v13 store outright (see Rollback below).
 
 ### Live schema inventory
 
-SQLite store (`state.db`, `schema_version` = 12; SCHEMA_VERSION
+SQLite store (`state.db`, `schema_version` = 13; SCHEMA_VERSION
 in `src/state/store.rs`):
 
 | Table | P6-3a (stop-use) | P6-3b (drop) |
 | --- | --- | --- |
-| `schema_version` | unchanged (12) | bumped |
+| `schema_version` | unchanged (12) | bumped to 13 |
 | `queue_entries` | ignored by the daemon tick | dropped |
 | `claims` | ignored (created at open; the current binary never writes it) | dropped |
 | `checkpoints` | keeper | keeper |
@@ -172,28 +173,32 @@ in `src/state/store.rs`):
 | `review_ci_rejections` | keeper | keeper |
 
 File side (JSON backend): `state.json` (queue envelope version
-2) is no longer opened by the tick; `claims/` claim files
-(version 1) are left exactly as they are — operators may delete
-the directory once the drop release has shipped. `review-claims/`
-is keeper surface and unaffected.
+2) and the `claims/` claim files (version 1) are inert fossils:
+no code reads or writes them, and operators may delete them.
+`review-claims/` is keeper surface and unaffected.
 
-Operator surfaces: `caduceus status` and the `caduceus queue`
-CLI still read the ignored tables in this release; the queue
-CLI surface is deleted with the drop. The `migrate-state`
-backend migrator is unchanged here; its queue arms are deleted
-in the drop.
+Operator surfaces: the `caduceus queue` CLI surface is deleted
+with the drop, as are the `migrate-state` queue arms (including
+`--from` JSON import). `caduceus status` no longer reads the
+queue tables (status schema 7.11.0).
 
 ### Rollback
 
-Stop-use stores remain openable by the pre-stop-use binary:
-the schema version and DDL are identical (pinned by
-`tests/state/rollback_open_test.rs`). After the P6-3b bump,
-older binaries refuse the higher schema version.
+Stop-use (v12) stores remained openable by the pre-stop-use
+binary. The P6-3b bump to v13 closes rollback: a pre-P6-3b
+binary refuses a v13 store with `StoreVersionUnsupported`
+(higher schema version), and its `apply_schema` would in any
+case recreate the dropped tables empty. Back up `state.db`
+before upgrading past this release; do not downgrade the binary
+against a v13 store.
 
 ### Fixture provenance
 
 Compatibility fixtures live under `tests/fixtures/state/`
 (`pre-n/`, `n-era/`, `n-era-investigation/`), each with an
 `ORIGIN.md` recording how the artifacts were produced. The
-P6-3b upgrade rehearsal replays these plus a copied
-current-version database.
+P6-3b upgrade rehearsal (`tests/state/upgrade_rehearsal_test.rs`)
+replays a hand-built v12 store with seeded keeper rows, a copied
+n-era v12 database, and a JSON-only fossil directory; keeper
+tables and rows survive, the issue tables drop, and fossils stay
+byte-identical.
