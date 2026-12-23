@@ -26,7 +26,7 @@
 //!    generation-regressing writes, so a newer admission winning the
 //!    race surfaces as `StateCorrupt` → `SkipConcurrent` (the CAS IS the
 //!    generation guard).
-//! 4. Publish via [`crate::review::sticky_comment::publish`] with the PR
+//! 4. Publish via the v3 sticky path (`publish_v3`) with the PR
 //!    lifecycle from `poll_pr_merge_status` (gone-states A–D).
 //! 5. Terminal save: success → `Published` (+ sticky comment id);
 //!    retryable error → `FailedRetryable` with persisted exponential

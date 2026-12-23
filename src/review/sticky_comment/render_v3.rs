@@ -56,7 +56,7 @@ fn push_char_bounded(out: &mut String, text: &str, max_bytes: usize) {
 /// Char-boundary safe: head SHAs are bounded, non-empty strings at
 /// the store layer, but a multi-byte value must never panic the
 /// renderer. Mirrors the CLI's display convention
-/// (`src/cli/review.rs::short_sha`); kept private so the renderer
+/// (`src/cli/review/matchers.rs::short_sha`); kept private so the renderer
 /// stays self-contained.
 fn short_sha(sha: &str) -> &str {
     if sha.len() > 12 && sha.is_char_boundary(12) {
