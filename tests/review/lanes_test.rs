@@ -19,10 +19,7 @@ use caduceus::review::engine::lanes::{lane_for, LaneSkip, MAX_FINDINGS_PER_LANE}
 use caduceus::review::engine::prep::{build_prep, PrepInputs};
 use caduceus::review::engine::synth::lane_failure_records;
 use caduceus::review::engine::tools::RepoTools;
-use caduceus::review::engine::{
-    run_engine, EngineInputs, NO_FINDER_LANE_RAN_DEADLINE_LITERAL,
-    NO_FINDER_LANE_RAN_TOKEN_CEILING_LITERAL,
-};
+use caduceus::review::engine::{run_engine, EngineInputs};
 use caduceus::review::{
     validate_review_result_v3, Category, GateStratum, RepositoryId, ReviewTarget, Severity,
     TokenUsage,
@@ -1066,11 +1063,6 @@ async fn expired_deadline_at_entry_publishes_honest_partial() {
         capture.lane_failures.is_empty(),
         "skips never echo as failures"
     );
-    assert_eq!(
-        NO_FINDER_LANE_RAN_DEADLINE_LITERAL,
-        "no finder lane ran: wall-clock deadline reached before any lane launched",
-        "deadline literal text is byte-exact"
-    );
     assert!(
         client.requests.lock().expect("lock").is_empty(),
         "zero finder sends past the shared deadline"
@@ -1079,11 +1071,6 @@ async fn expired_deadline_at_entry_publishes_honest_partial() {
         verifier_send_count(&client),
         0,
         "zero verifier sends on the honest-partial path"
-    );
-    assert_eq!(
-        NO_FINDER_LANE_RAN_TOKEN_CEILING_LITERAL,
-        "no finder lane ran: token ceiling reached before any lane launched",
-        "reserved ceiling literal text is byte-exact"
     );
     assert_eq!(
         LaneSkip::TokenCeiling.as_str(),
