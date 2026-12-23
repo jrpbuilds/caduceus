@@ -110,6 +110,39 @@ fn empty_extraction_normalizes_to_empty() {
 }
 
 #[test]
+fn duration_boundaries_are_exact_and_portable() {
+    // Pin the duration substitution's boundary semantics on any sed:
+    // real duration tokens (mid-line and at end-of-line) are stripped,
+    // while digit+unit sequences that are part of a larger word
+    // survive. The workflow implements this with an explicit
+    // non-word separator (reinserted) plus an end-of-line pass
+    // because `\b` is a GNU extension that BSD sed ignores.
+    let workflow = workflow_text();
+    let raw = concat!(
+        "waited 100seconds for queue2s_ready\n",
+        "took 5min flat\n",
+        "elapsed 1.234s\n",
+    );
+    let norm = normalize(&workflow, raw);
+    assert!(
+        norm.contains("100seconds"),
+        "mid-word digit+unit must survive normalization:\n{norm}"
+    );
+    assert!(
+        norm.contains("queue2s_ready"),
+        "digit+unit before an underscore must survive normalization:\n{norm}"
+    );
+    assert!(
+        !norm.contains("5min"),
+        "mid-line duration must be stripped:\n{norm}"
+    );
+    assert!(
+        !norm.contains("1.234s"),
+        "end-of-line duration must be stripped:\n{norm}"
+    );
+}
+
+#[test]
 fn workflow_keeps_hardened_shape() {
     let workflow = workflow_text();
     assert!(workflow.contains("pull_request_target"), "trigger drifted");
