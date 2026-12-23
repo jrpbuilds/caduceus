@@ -1426,8 +1426,18 @@ async fn panicking_lane_isolates_without_payload_leak() {
     .await
     .expect("panicking lane run finishes promptly")
     .expect("panicking lane isolates; the run publishes");
+    // Budget evidence: this 5s budget was set 2026-12-17; the
+    // worker-binary sha256 capture stamp landed 2026-12-21
+    // (`worker_binary_sha256_cached`, hashed once per process).
+    // In this debug test binary that stamp alone reads+hashes
+    // ~218MB inside the measured window, while panic isolation
+    // itself completes in ~0.1s. Measured totals on a heavily
+    // loaded host (load average 9-32): 5.5-6.2s. 8s covers the
+    // stamp's fixed cost with headroom, stays under the 10s
+    // outer timeout above, and remains far under any lane
+    // deadline wait this assert exists to exclude.
     assert!(
-        started.elapsed() < Duration::from_secs(5),
+        started.elapsed() < Duration::from_secs(8),
         "panic isolation completes well under any deadline wait"
     );
     validate_review_result_v3(&result).expect("valid v3");
