@@ -1,6 +1,6 @@
 //! Unit tests for the review-claim stale reaper.
 //!
-//! `caduceus::state::queue::reap_stale_review_claims` is the sibling
+//! `caduceus::state::review::reap_stale_review_claims` is the sibling
 //! of the issue-claim reaper: identical liveness rule
 //! (`IDENTITY.is_alive` + `process_start_identity` match + age
 //! cutoff), identical symlink rejection / `corrupt/` subdir skip /
@@ -114,7 +114,7 @@ async fn symlink_in_review_claims_is_reported_and_never_followed() {
     std::os::unix::fs::symlink(&outside, &link).expect("create symlink");
 
     let report =
-        caduceus::state::queue::reap_stale_review_claims(&dir, Utc::now(), cfg.stale_run_hours)
+        caduceus::state::review::reap_stale_review_claims(&dir, Utc::now(), cfg.stale_run_hours)
             .await
             .expect("reap succeeds");
 
@@ -147,7 +147,7 @@ async fn malformed_review_claim_is_quarantined_not_reaped() {
     std::fs::write(&claim_path, b"this is not json {").expect("write garbage claim");
 
     let report =
-        caduceus::state::queue::reap_stale_review_claims(&dir, Utc::now(), cfg.stale_run_hours)
+        caduceus::state::review::reap_stale_review_claims(&dir, Utc::now(), cfg.stale_run_hours)
             .await
             .expect("reap succeeds");
 
@@ -201,7 +201,7 @@ async fn live_pid_claim_is_not_reaped() {
     .expect("rewrite aged claim");
 
     let report =
-        caduceus::state::queue::reap_stale_review_claims(&dir, Utc::now(), cfg.stale_run_hours)
+        caduceus::state::review::reap_stale_review_claims(&dir, Utc::now(), cfg.stale_run_hours)
             .await
             .expect("reap succeeds");
 
@@ -251,7 +251,7 @@ async fn reaped_entry_returns_to_queued_without_burning_attempts() {
     write_stale_claim(&dir, &claim_path, "run-2", Utc::now() - Duration::hours(2));
 
     let report =
-        caduceus::state::queue::reap_stale_review_claims(&dir, Utc::now(), cfg.stale_run_hours)
+        caduceus::state::review::reap_stale_review_claims(&dir, Utc::now(), cfg.stale_run_hours)
             .await
             .expect("reap succeeds");
     assert_eq!(report.stale_reaped, 1, "{report:?}");

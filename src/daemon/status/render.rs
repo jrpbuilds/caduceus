@@ -130,22 +130,12 @@ pub(super) fn neutralized(
 ) -> (StatusReport, Option<StatusDiagnostic>) {
     let mut report = report.clone();
     report.state_dir = neutralize_path(&report.state_dir);
-    report.phases = neutralized_counts(report.phases);
     report.review_phases = neutralized_counts(report.review_phases);
-    if let Some(next_head) = &report.next_head {
-        report.next_head = Some(neutralize_controls(next_head));
-    }
     report.recent_errors = report
         .recent_errors
         .iter()
         .map(|err| neutralize_controls(err))
         .collect();
-    for entry in &mut report.blocked_issues {
-        entry.issue_key = neutralize_controls(&entry.issue_key);
-        entry.blocked_source = neutralize_controls(&entry.blocked_source);
-        entry.blocked_recovery_hint = neutralize_controls(&entry.blocked_recovery_hint);
-        entry.last_error = neutralize_controls(&entry.last_error);
-    }
     for worker in &mut report.live_workers {
         worker.run_id = neutralize_controls(&worker.run_id);
         worker.issue = neutralize_controls(&worker.issue);
@@ -168,10 +158,6 @@ pub(super) fn neutralized(
     }
     let diagnostic = diagnostic.map(|d| match d.clone() {
         StatusDiagnostic::CorruptState { path, message } => StatusDiagnostic::CorruptState {
-            path: neutralize_path(&path),
-            message: neutralize_controls(&message),
-        },
-        StatusDiagnostic::CorruptQueue { path, message } => StatusDiagnostic::CorruptQueue {
             path: neutralize_path(&path),
             message: neutralize_controls(&message),
         },
@@ -225,7 +211,6 @@ pub fn report(
             "diagnostic": match diagnostic.as_ref() {
                 Some(StatusDiagnostic::NoState) => Some("no_state"),
                 Some(StatusDiagnostic::CorruptState { .. }) => Some("corrupt_state"),
-                Some(StatusDiagnostic::CorruptQueue { .. }) => Some("corrupt_queue"),
                 None => None,
             },
             "report": report,

@@ -96,7 +96,7 @@ pub const OVERSIZED_PR_EVENT: &str = "review_skipped_oversized_pr";
 /// `tracing::info!`, `target: "caduceus"`.
 ///
 /// The caller routes the `Oversized` outcome to this skip —
-/// NEVER `handle_infra_or_retry` — so the oversized path never
+/// NEVER the infra/retry router — so the oversized path never
 /// consumes the normal worker retry budget.
 pub fn emit_oversized_pr_skip(
     repo: &str,

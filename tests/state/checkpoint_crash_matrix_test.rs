@@ -21,10 +21,10 @@
 use std::fs;
 use std::path::PathBuf;
 
+use caduceus::state::checkpoints::FinalizationStage;
 use caduceus::state::checkpoints::{
     checkpoint_for_run, last_checkpoint_for_run, persist_checkpoint,
 };
-use caduceus::state::queue::FinalizationStage;
 
 // Helpers
 

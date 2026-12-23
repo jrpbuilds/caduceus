@@ -123,13 +123,7 @@ fn corrupt_state_yields_corrupt_diagnostic_not_other() {
         path: PathBuf::from("/tmp/test"),
         message: "test".to_string(),
     };
-    let corrupt_queue = StatusDiagnostic::CorruptQueue {
-        path: PathBuf::from("/tmp/test"),
-        message: "test".to_string(),
-    };
     assert_ne!(no_state, corrupt_state);
-    assert_ne!(corrupt_state, corrupt_queue);
-    assert_ne!(corrupt_queue, no_state);
 }
 
 #[test]
@@ -145,21 +139,12 @@ fn status_exit_code_mapping_is_exhaustive() {
             }),
             1,
         ),
-        (
-            Some(StatusDiagnostic::CorruptQueue {
-                path: PathBuf::from("/t"),
-                message: "m".to_string(),
-            }),
-            1,
-        ),
     ];
     for (diag, expected) in &cases {
         let actual = match diag {
             None => 0,
             Some(StatusDiagnostic::NoState) => 2,
-            Some(StatusDiagnostic::CorruptState { .. } | StatusDiagnostic::CorruptQueue { .. }) => {
-                1
-            }
+            Some(StatusDiagnostic::CorruptState { .. }) => 1,
         };
         assert_eq!(actual, *expected, "wrong exit code for {diag:?}");
     }

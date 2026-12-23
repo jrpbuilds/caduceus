@@ -20,9 +20,6 @@ pub enum StatusDiagnostic {
     /// The metadata file is corrupt. The CLI surfaces
     /// "state_meta corrupt" without deleting the file.
     CorruptState { path: PathBuf, message: String },
-    /// The queue state file is corrupt. The CLI surfaces
-    /// "state.json corrupt" without deleting the file.
-    CorruptQueue { path: PathBuf, message: String },
 }
 
 /// JSON-serialisable per-run summary. Used by the human
@@ -37,21 +34,9 @@ pub struct StatusReport {
     pub last_outcome: Option<TickOutcome>,
     pub last_http_status: Option<u16>,
     pub next_allowed_poll_at: Option<DateTime<Utc>>,
-    pub phases: BTreeMap<String, u64>,
-    /// Auto-review queue phase counts (zero-filled). Separate from
-    /// issue `phases` so `awaiting_review` (ticket merge-wait) is
-    /// never confused with PR review pipeline activity.
+    /// Auto-review queue phase counts (zero-filled).
     pub review_phases: BTreeMap<String, u64>,
-    pub next_head: Option<String>,
-    pub next_head_earliest_eligibility: Option<DateTime<Utc>>,
     pub recent_errors: Vec<String>,
-    /// Dedicated surface for queue entries stuck in
-    /// `NeedsAttention` because of a refuse-to-operate
-    /// condition. Each entry carries the stable block
-    /// source tag and the human-readable recovery command
-    /// so the operator can see at a glance what is wedged
-    /// and how to unstick it, without parsing error text.
-    pub blocked_issues: Vec<BlockedEntry>,
     pub rate_limit: Option<crate::state::meta::RateLimitObservation>,
     pub live_workers: Vec<LiveWorker>,
     pub diagnostics: Vec<String>,
@@ -106,30 +91,6 @@ pub(super) fn read_doctor_status(state_dir: &Path) -> Option<DoctorStatus> {
     })
 }
 
-/// One blocked (refuse-to-operate) entry surfaced by
-/// the status reporter. Built from queue entries in
-/// `NeedsAttention` phase that carry both
-/// `blocked_source` and `blocked_recovery_hint` — the
-/// `recent_errors` list still surfaces blocked info for
-/// backwards compatibility, but this struct is the
-/// authoritative contract for the dedicated `blocked
-/// issues` section and the JSON `blocked_issues` field.
-#[derive(Clone, Debug, Serialize)]
-pub struct BlockedEntry {
-    /// Display key, e.g. `owner/repo#42`.
-    pub issue_key: String,
-    /// Stable source tag (`worktree/dirty_main`,
-    /// `worktree/path_collision`, `queue/claim_mismatch`).
-    pub blocked_source: String,
-    /// Canonical recovery command the operator should
-    /// run to unstick the entry.
-    pub blocked_recovery_hint: String,
-    /// Last error text recorded when the entry was
-    /// routed to `NeedsAttention`. Empty string when
-    /// the entry has no recorded reason.
-    pub last_error: String,
-}
-
 #[derive(Clone, Debug, Serialize)]
 pub struct LiveWorker {
     pub run_id: String,
@@ -147,6 +108,11 @@ pub struct LiveWorker {
 
 /// Schema version. Bumped when a new field is added so
 /// the `--json` consumer can detect the version.
+///
+/// 7.11.0 — issue-queue surfaces removed (P6-3b, #958):
+/// `phases`, `next_head`, `next_head_earliest_eligibility`,
+/// and `blocked_issues` deleted with the issue queue store;
+/// the `CorruptQueue` diagnostic is gone.
 ///
 /// 7.10.0 — readiness keys `bridge`/`harness` retired in
 /// favour of `worker` (`present`/`missing`/`not-applicable`)
@@ -170,7 +136,7 @@ pub struct LiveWorker {
 /// is additive: the section is omitted from the human
 /// output when empty, and the JSON array is always
 /// present (empty array on a healthy state).
-pub const STATUS_SCHEMA_VERSION: &str = "7.10.0";
+pub const STATUS_SCHEMA_VERSION: &str = "7.11.0";
 
 /// Staleness threshold for live workers. A heartbeat
 /// older than this is reported as `stale` rather than

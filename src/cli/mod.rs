@@ -3,8 +3,7 @@
 //! The exact public surface (subcommands, flags, and bare-invocation help)
 //! is documented in the CLI contract. This file holds the entry-point
 //! dispatch (`run`); the clap parser types live in `parser` and each
-//! subcommand handler in its own submodule (`queue`, `doctor`, `gc`,
-//! `migrate`, `review`). `caduceus run` ultimately delegates to
+//! subcommand handler in its own submodule (`doctor`, `gc`, `migrate`, `review`). `caduceus run` ultimately delegates to
 //! `caduceus::tick::run_blocking`.
 
 use clap::{CommandFactory, Parser};
@@ -17,11 +16,15 @@ mod gc;
 mod logs;
 mod migrate;
 mod parser;
-mod queue;
 mod review;
 
-pub use parser::{Cli, Command, QueueAction, ThinkingArg};
-pub(crate) use queue::resolve_queue_config;
+pub use parser::{Cli, Command, ThinkingArg};
+/// Resolve config for queue-shaped CLI paths (the review
+/// matchers). Moved here from the deleted `queue` submodule
+/// (P6-3b, #958).
+pub(crate) fn resolve_queue_config() -> CaduceusResult<Config> {
+    Config::load_for_cli()
+}
 
 /// Drive the CLI from `main`.
 ///
@@ -42,39 +45,6 @@ pub fn run() -> CaduceusResult<()> {
             help.print_help()?;
             Ok(())
         }
-        // Bare `caduceus queue` defaults to list (same table as
-        // `queue show` with no issue) so the queue and review
-        // commands stay symmetric.
-        Some(Command::Queue { action: None }) => queue::run_queue_show(None, false),
-        Some(Command::Queue {
-            action:
-                Some(QueueAction::Reset {
-                    issue,
-                    dry_run,
-                    json,
-                    force_finalization_reset,
-                }),
-        }) => queue::run_queue_reset(&issue, dry_run, json, force_finalization_reset),
-        Some(Command::Queue {
-            action:
-                Some(QueueAction::Reprocess {
-                    issue,
-                    dry_run,
-                    json,
-                }),
-        }) => queue::run_queue_reprocess(&issue, dry_run, json),
-        Some(Command::Queue {
-            action: Some(QueueAction::Show { issue, json }),
-        }) => queue::run_queue_show(issue.as_deref(), json),
-        Some(Command::Queue {
-            action:
-                Some(QueueAction::Remove {
-                    issue,
-                    dry_run,
-                    json,
-                    force,
-                }),
-        }) => queue::run_queue_remove(&issue, dry_run, force, json),
         Some(Command::Review { action }) => review::run(action),
         Some(Command::WorktreeGc {
             older_than_days,
@@ -151,15 +121,12 @@ pub fn run() -> CaduceusResult<()> {
             // per RUN-005:
             //   - No diagnostic → exit 0 (valid rendered state)
             //   - NoState → exit 2 (missing state)
-            //   - CorruptState or CorruptQueue → exit 1
+            //   - CorruptState → exit 1
             match diagnostic {
                 Some(caduceus::status::StatusDiagnostic::NoState) => {
                     std::process::exit(2);
                 }
-                Some(
-                    caduceus::status::StatusDiagnostic::CorruptState { .. }
-                    | caduceus::status::StatusDiagnostic::CorruptQueue { .. },
-                ) => {
+                Some(caduceus::status::StatusDiagnostic::CorruptState { .. }) => {
                     std::process::exit(1);
                 }
                 None => {}
@@ -185,7 +152,6 @@ pub fn run() -> CaduceusResult<()> {
             }
         }
         Some(Command::MigrateState {
-            from,
             dry_run,
             to_sqlite,
             rebuild_incremental_vacuum,
@@ -197,11 +163,9 @@ pub fn run() -> CaduceusResult<()> {
                 migrate::run_migrate_state_full_vacuum(dry_run)
             } else if to_sqlite {
                 migrate::run_migrate_state_to_sqlite(dry_run)
-            } else if let Some(from_path) = from {
-                migrate::run_migrate_state(&from_path, dry_run)
             } else {
                 Err(CaduceusError::Config(
-                    "either --from <path> or --to-sqlite is required".to_string(),
+                    "--to-sqlite or a vacuum flag is required".to_string(),
                 ))
             }
         }

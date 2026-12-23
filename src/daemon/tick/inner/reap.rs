@@ -14,7 +14,7 @@ use crate::daemon::orchestration::Services;
 use crate::infra::config::Config;
 use crate::infra::error::CaduceusResult;
 use crate::scheduler::circuit::{CircuitConfig, CircuitStore};
-use crate::state::queue::DaemonLock;
+use crate::state::DaemonLock;
 use crate::worktree::GitRunner;
 
 pub(super) async fn reap(cfg: &Config, services: &Services, state_dir: &Path, use_sqlite: bool) {
@@ -27,7 +27,7 @@ pub(super) async fn reap(cfg: &Config, services: &Services, state_dir: &Path, us
     // `review-claims/` with the same liveness rule as the issue
     // reaper. The issue pass above never touches the review dir and
     // this pass never touches `claims/` (sibling-queue invariant).
-    let _ = crate::state::queue::reap_stale_review_claims(
+    let _ = crate::state::review::reap_stale_review_claims(
         state_dir,
         services.clock.now(),
         cfg.stale_run_hours,

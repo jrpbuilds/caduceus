@@ -207,7 +207,7 @@ pub(crate) fn identity_start_ticks(pid: u32) -> u64 {
 }
 
 /// Compose the opaque process identity stored in a claim file.
-pub(crate) fn process_start_identity(state_dir: &Path, pid: u32) -> String {
+pub fn process_start_identity(state_dir: &Path, pid: u32) -> String {
     format!(
         "{}:{}:{}",
         load_or_create_daemon_uuid(state_dir),

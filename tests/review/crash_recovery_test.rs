@@ -3,7 +3,7 @@
 //! AC2 (container kill): a SIGKILL'd in-flight review run leaves a
 //! review claim file + an `InProgress` entry. Tick step 3.1
 //! (`oci_lifecycle::reconcile_installation`) + step 3.2
-//! (`reap_stale_claims` + `reap_stale_review_claims`) are
+//! (`reap_stale_review_claims`) is
 //! supposed to clear the orphan and return the entry to `Queued` so
 //! the next tick re-claims it (`src/daemon/tick/mod.rs:376`, `:392`).
 //! This test drives the SAME functions the tick calls — no stub of
@@ -118,12 +118,12 @@ fn mock_client(gh: &MockGitHub, dir: &std::path::Path) -> (Client, Config) {
 // ---------------------------------------------------------------------------
 
 /// The AC2 recovery assertion. On main @ 472a88f this FAILED:
-/// `reap_stale_claims` never walked `review-claims/`
-/// (`src/state/queue/reaper.rs:59-64` reads `state_dir/claims/` only),
-/// so the orphan claim survived and the `InProgress` entry was never
-/// re-claimable. The failure was the Honesty-Clause evidence; the fix
-/// is the sibling `reap_stale_review_claims` pass, which
-/// this test drives in the same order the tick does.
+/// the issue-claim reaper never walked `review-claims/`, so the
+/// orphan claim survived and the `InProgress` entry was never
+/// re-claimable. The failure was the Honesty-Clause evidence; the
+/// fix is the `reap_stale_review_claims` pass (moved to
+/// `src/state/review/reaper.rs` when the issue queue store was
+/// deleted in P6-3b), which this test drives the way the tick does.
 #[tokio::test]
 async fn container_kill_then_restart_reaps_orphan_claim() {
     let dir = tempdir("crash-mid-run");
@@ -168,15 +168,11 @@ async fn container_kill_then_restart_reaps_orphan_claim() {
 
     // Restart: the tick runs step 3.1 (reconcile_installation — the
     // post-reconcile state is already seeded: no OCI run row survives)
-    // and then step 3.2, the real stale-claim reapers — the issue pass
-    // first (a no-op for review claims), then the review pass, in the
-    // same order the tick calls them.
-    let report = caduceus::state::queue::reap_stale_claims(&dir, Utc::now(), cfg.stale_run_hours)
-        .await
-        .expect("reap succeeds");
-    let _ = caduceus::state::queue::reap_stale_review_claims(&dir, Utc::now(), cfg.stale_run_hours)
-        .await
-        .expect("review reap succeeds");
+    // and then step 3.2, the real stale review-claim reaper.
+    let _ =
+        caduceus::state::review::reap_stale_review_claims(&dir, Utc::now(), cfg.stale_run_hours)
+            .await
+            .expect("review reap succeeds");
 
     // AC2 assertion: no orphan review claim remains.
     let orphan_claims = std::fs::read_dir(dir.join("review-claims"))
@@ -185,7 +181,7 @@ async fn container_kill_then_restart_reaps_orphan_claim() {
         .count();
     assert_eq!(
         orphan_claims, 0,
-        "orphan review claim must be reaped on restart (reap report: {report:?})"
+        "orphan review claim must be reaped on restart"
     );
 
     // And the entry is re-claimable: back to Queued.

@@ -4,9 +4,8 @@ use caduceus::migrate_to_sqlite::{
     full_vacuum, migrate_to_sqlite, rebuild_incremental_vacuum, LockPolicy, SqliteMigrationOutcome,
     VacuumRebuildOutcome,
 };
-use caduceus::queue::DaemonLock;
-use caduceus::queue::STATE_FILENAME;
 use caduceus::store;
+use caduceus::DaemonLock;
 use rusqlite::params;
 #[path = "../fixtures/mod.rs"]
 mod fixtures;
@@ -53,19 +52,16 @@ fn migrate_skip_does_not_need_lock_and_succeeds() {
     let state_dir = dir.join("state");
     fs::create_dir_all(&state_dir).unwrap();
     fs::write(
-        state_dir.join("state.json"),
-        r#"{"version":1,"entries":{"owner/repo#1":{"phase":"queued","ticket_type":"code","attempts":0,"queued_at":"2026-01-01T00:00:00Z","updated_at":"2026-01-01T00:00:00Z"}}}"#,
+        state_dir.join("state_meta.json"),
+        r#"{"last_outcome":"idle"}"#,
     )
     .unwrap();
 
     let report =
         migrate_to_sqlite(&state_dir, false, LockPolicy::Skip, None).expect("migrate with skip");
     assert!(
-        matches!(
-            report.outcome,
-            SqliteMigrationOutcome::Migrated { entries: 1, .. }
-        ),
-        "expected migrated one entry, got {report:?}"
+        matches!(report.outcome, SqliteMigrationOutcome::Migrated { .. }),
+        "expected migrated outcome, got {report:?}"
     );
 }
 
@@ -81,7 +77,7 @@ fn state_dir() -> std::path::PathBuf {
 }
 
 fn write_state_json(dir: &Path, body: &str) {
-    fs::write(dir.join(STATE_FILENAME), body).expect("write state.json");
+    fs::write(dir.join("state_meta.json"), body).expect("write state_meta.json");
 }
 
 #[test]
@@ -97,27 +93,15 @@ fn migrate_empty_state_is_already_current() {
 fn migrate_dry_run_reports_count() {
     let dir = state_dir();
     let state_body = serde_json::json!({
-        "version": 1,
-        "entries": {
-            "owner/repo#1": {
-                "phase": "queued", "ticket_type": "code", "attempts": 0,
-                "queued_at": "2026-01-01T00:00:00Z", "updated_at": "2026-01-01T00:00:00Z"
-            }
-        }
+        "last_outcome": "idle"
     })
     .to_string();
     write_state_json(&dir, &state_body);
 
     let report = migrate_to_sqlite(&dir, true, LockPolicy::Skip, None).expect("dry run");
     assert!(
-        matches!(
-            report.outcome,
-            SqliteMigrationOutcome::DryRun {
-                would_migrate: 1,
-                ..
-            }
-        ),
-        "expected dry-run of one entry, got {report:?}"
+        matches!(report.outcome, SqliteMigrationOutcome::DryRun { .. }),
+        "expected dry-run outcome, got {report:?}"
     );
     assert!(
         !dir.join(store::DB_FILENAME).exists(),
@@ -130,29 +114,16 @@ fn migrate_dry_run_reports_count() {
 fn migrate_populated_state_creates_sqlite_store() {
     let dir = state_dir();
     let state_body = serde_json::json!({
-        "version": 1,
-        "entries": {
-            "owner/repo#1": {
-                "phase": "queued", "ticket_type": "code", "attempts": 0,
-                "queued_at": "2026-01-01T00:00:00Z", "updated_at": "2026-01-01T00:00:00Z"
-            },
-            "owner/repo#2": {
-                "phase": "in_progress", "ticket_type": "investigation", "attempts": 1,
-                "last_error": "timeout",
-                "queued_at": "2026-01-01T00:00:00Z", "updated_at": "2026-01-02T00:00:00Z"
-            }
-        }
+        "last_outcome": "idle",
+        "last_http_status": 200
     })
     .to_string();
     write_state_json(&dir, &state_body);
 
     let report = migrate_to_sqlite(&dir, false, LockPolicy::Skip, None).expect("migrate");
     assert!(
-        matches!(
-            report.outcome,
-            SqliteMigrationOutcome::Migrated { entries: 2, .. }
-        ),
-        "expected migrated two entries, got {report:?}"
+        matches!(report.outcome, SqliteMigrationOutcome::Migrated { .. }),
+        "expected migrated outcome, got {report:?}"
     );
 
     assert!(
@@ -161,18 +132,9 @@ fn migrate_populated_state_creates_sqlite_store() {
     );
     let conn = store::open_in(&dir).expect("open store");
     let count: i64 = conn
-        .query_row("SELECT COUNT(*) FROM queue_entries", [], |row| row.get(0))
-        .expect("count entries");
-    assert_eq!(count, 2, "must have 2 queue entries in SQLite");
-
-    let phase: String = conn
-        .query_row(
-            "SELECT phase FROM queue_entries WHERE issue_key = ?1",
-            params!["owner/repo#1"],
-            |row| row.get(0),
-        )
-        .expect("read phase");
-    assert_eq!(phase, "queued");
+        .query_row("SELECT COUNT(*) FROM state_meta", [], |row| row.get(0))
+        .expect("count meta rows");
+    assert_eq!(count, 2, "must have 2 metadata rows in SQLite");
 
     let _ = fs::remove_dir_all(&dir);
 }
@@ -180,6 +142,8 @@ fn migrate_populated_state_creates_sqlite_store() {
 #[test]
 fn migrate_preserves_json_state_files() {
     let dir = state_dir();
+    // A legacy queue `state.json` is an ignored fossil since P6-3b;
+    // the migrator must still leave it untouched on disk.
     let state_body = serde_json::json!({
         "version": 1,
         "entries": {
@@ -190,11 +154,12 @@ fn migrate_preserves_json_state_files() {
         }
     })
     .to_string();
-    write_state_json(&dir, &state_body);
+    fs::write(dir.join("state.json"), &state_body).expect("write legacy state.json");
+    write_state_json(&dir, r#"{"last_outcome":"idle"}"#);
 
     migrate_to_sqlite(&dir, false, LockPolicy::Skip, None).expect("migrate");
     assert!(
-        dir.join(STATE_FILENAME).is_file(),
+        dir.join("state.json").is_file(),
         "JSON state must be preserved as backup"
     );
     let _ = fs::remove_dir_all(&dir);
@@ -208,20 +173,25 @@ fn migrate_when_already_current_is_noop() {
     let _ = fs::remove_dir_all(&dir);
 }
 
-/// Seed a default (auto_vacuum=NONE) store with two queue rows and
+/// Seed a default (auto_vacuum=NONE) store with two review-queue rows and
 /// a churned review_history: 200 bulky rows inserted, all but the
 /// first ten deleted and checkpointed, leaving a tail freelist.
 fn seeded_sqlite_store() -> std::path::PathBuf {
     let dir = state_dir();
     let conn = store::open_in(&dir).expect("open store");
-    for (key, phase) in [("owner/repo#1", "queued"), ("owner/repo#2", "in_progress")] {
+    for (key, phase, pr) in [
+        ("owner/repo#1", "queued", 1_i64),
+        ("owner/repo#2", "in_progress", 2_i64),
+    ] {
         conn.execute(
-            "INSERT INTO queue_entries
-             (issue_key, phase, ticket_type, queued_at, updated_at)
-             VALUES (?1, ?2, 'code', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
-            params![key, phase],
+            "INSERT INTO review_queue_entries
+             (review_key, owner, repo, pull_request, head_sha, base_sha,
+              base_ref, merge_base, phase, queued_at, updated_at)
+             VALUES (?1, 'owner', 'repo', ?2, 'aaaa', 'bbbb', 'main', 'cccc', ?3,
+                     '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+            params![key, pr, phase],
         )
-        .expect("seed queue entry");
+        .expect("seed review entry");
     }
     let payload = "y".repeat(8192);
     let sha = "a".repeat(40);
@@ -259,7 +229,10 @@ fn rebuild_retrofits_incremental_vacuum_and_preserves_rows() {
     else {
         panic!("expected Rebuilt, got {:?}", report.outcome);
     };
-    assert!(rows_verified >= 12, "2 queue + 10 history rows verified");
+    assert!(
+        rows_verified >= 12,
+        "2 review queue + 10 history rows verified"
+    );
     assert!(bytes_before > 0 && bytes_after > 0);
     assert!(
         bytes_after < bytes_before,
@@ -289,11 +262,11 @@ fn rebuild_retrofits_incremental_vacuum_and_preserves_rows() {
     let conn = store::open_in(&dir).expect("reopen rebuilt store");
     let phase: String = conn
         .query_row(
-            "SELECT phase FROM queue_entries WHERE issue_key = 'owner/repo#1'",
+            "SELECT phase FROM review_queue_entries WHERE review_key = 'owner/repo#1'",
             [],
             |row| row.get(0),
         )
-        .expect("spot-check queue row");
+        .expect("spot-check review queue row");
     assert_eq!(phase, "queued");
     let history_count: i64 = conn
         .query_row("SELECT COUNT(*) FROM review_history", [], |row| row.get(0))

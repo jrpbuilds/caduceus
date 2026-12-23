@@ -19,7 +19,6 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use caduceus::queue::{parse_queue_state, StateStore, QUEUE_FILE_VERSION};
 use caduceus::review::REVIEW_SCHEMA_VERSION;
 use caduceus::state::review::{
     parse_review_history, parse_review_queue_state, parse_review_state_map, ReviewStore,
@@ -75,7 +74,6 @@ fn stage_db(dir: &Path, bytes: &[u8]) -> PathBuf {
 // ---------------------------------------------------------------------------
 
 const PRE_N_DB: &[u8] = include_bytes!("../fixtures/state/pre-n/state.db");
-const PRE_N_JSON: &str = include_str!("../fixtures/state/pre-n/state.json");
 const PRE_N_ORIGIN: &str = include_str!("../fixtures/state/pre-n/ORIGIN.md");
 
 /// AC1: the frozen pre-2.0.0 SQLite fixture runs the full
@@ -149,55 +147,6 @@ fn pre_n_migration_chain_covers_v7_to_current() {
         last_to,
         Some(SCHEMA_VERSION),
         "chain must end at the current schema version"
-    );
-}
-
-/// AC1 + v2.0.0 reconcile: the
-/// frozen pre-2.0.0 JSON fixture is a v1 envelope that current code
-/// accept-and-upgrades to the current version. The `parse_queue_state`
-/// seam is pure (no file write); the real store-open path now PERSISTS
-/// when the v2.0.0 reconcile pass terminates a live investigation row —
-/// that rewrite is the reconcile's durable archive, not a silent
-/// upgrade.
-#[test]
-fn pre_n_json_loads_and_upgrades_v1_to_current() {
-    let parsed = parse_queue_state(PRE_N_JSON).expect("parse pre-N v1 state.json");
-    assert_eq!(
-        parsed.version, QUEUE_FILE_VERSION,
-        "parse seam upgrades v1 in place to the current envelope version"
-    );
-    assert!(
-        !parsed.entries.is_empty(),
-        "pre-N JSON must carry at least one issue entry"
-    );
-
-    // The real store-open path also accepts the v1 file.
-    let dir = temp_dir("pre-n-json");
-    let state_path = dir.join("state.json");
-    fs::write(&state_path, PRE_N_JSON).expect("stage pre-N json");
-    let store = StateStore::open(&dir).expect("open store on the v1 file");
-    let snap = store.snapshot().expect("snapshot");
-    assert_eq!(snap.version, QUEUE_FILE_VERSION);
-    assert_eq!(snap.entries.len(), parsed.entries.len());
-    drop(store);
-
-    // V2.0.0 reconcile is a persisting open for this fixture: the live
-    // investigation row (`owner/r#23`) is terminated to `skipped` and
-    // archived, so the file is rewritten at the current envelope
-    // version. Nothing is silently dropped — the code row survives.
-    let on_disk = fs::read_to_string(&state_path).unwrap();
-    assert!(
-        on_disk.contains(&format!(r#""version":{QUEUE_FILE_VERSION}"#)),
-        "reconcile must persist at the current envelope; got: {on_disk}"
-    );
-    assert!(
-        on_disk.contains(r#""ticket_type":"code""#),
-        "code row must survive the reconcile rewrite; got: {on_disk}"
-    );
-    assert!(
-        on_disk.contains(r#""ticket_type":"investigation""#)
-            && on_disk.contains(r#""phase":"skipped""#),
-        "investigation row must be terminated to skipped; got: {on_disk}"
     );
 }
 
@@ -302,12 +251,8 @@ fn n_era_json_and_sidecars_load_cleanly() {
     )
     .expect("stage review_history.json");
 
-    // Issue envelope: loads through the real store path at the current
-    // version.
-    let store = StateStore::open(&dir).expect("open n-era json store");
-    let snap = store.snapshot().expect("snapshot");
-    assert_eq!(snap.version, QUEUE_FILE_VERSION);
-    drop(store);
+    // (The issue envelope `state.json` is an ignored fossil since
+    // P6-3b, #958; only the review sidecars load.)
 
     // Review sidecars: validated load at open (all three files).
     let review = ReviewStore::open(&dir).expect("open n-era json review store");
@@ -362,15 +307,10 @@ fn n_era_fixture_origin_documented() {
 }
 
 /// AC3/AC4 bridge: the review queue key shape and the
-/// parse seam stay coherent across both committed eras — the pre-2.0.0
-/// issue entries and the v1.0.0-era review entries parse through their
+/// parse seam stay coherent across both committed eras — the v1.0.0-era review entries parse through the review
 /// respective seams without version ambiguity.
 #[test]
 fn fixture_parse_seams_are_version_explicit() {
-    // Pre-N JSON: parse reports the UPGRADED version, not the file's.
-    let pre_n = parse_queue_state(PRE_N_JSON).expect("pre-N parse");
-    assert_eq!(pre_n.version, QUEUE_FILE_VERSION);
-
     // v1.0.0-era review queue: parse reports the current review envelope.
     let queue = parse_review_queue_state(N_ERA_REVIEW_QUEUE).expect("n-era queue parse");
     assert_eq!(queue.version, REVIEW_QUEUE_FILE_VERSION);

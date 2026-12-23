@@ -43,10 +43,6 @@ use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 use caduceus::meta::{StateMeta, META_VERSION};
-use caduceus::queue::{
-    parse_queue_state, serialize_queue_state, Phase, QueueEntry, QueueState, TicketType,
-    QUEUE_FILE_VERSION,
-};
 #[path = "../fixtures/mod.rs"]
 mod fixtures;
 
@@ -183,37 +179,26 @@ impl IsolatedState {
         fs::write(self.state_dir.join("state.json"), b"not json {").expect("corrupt state");
     }
 
-    /// Seed a `Queued` entry so the daemon picks it up
-    /// when the gate lets the tick proceed.
-    // Retained per #623 item-3 decision (2026-12-18):
-    // canonical Queued seeder for this harness; sibling
-    // binaries carry their own free-fn seeders. Unused
-    // until a scenario needs it.
+    /// Seed a fossil `state.json` queue file (ignored by the daemon
+    /// since P6-3b). Retained per #623 item-3 decision (2026-12-18)
+    /// as this harness's canonical fossil seeder; sibling binaries
+    /// carry their own. Unused until a scenario needs it.
     #[allow(dead_code)]
     fn seed_queued(&self, owner: &str, repo: &str, number: u64) -> String {
         let k = format!("{owner}/{repo}#{number}");
-        let mut entries = BTreeMap::new();
-        let entry = QueueEntry {
-            key: caduceus::IssueKey::parse(&k).expect("parse key"),
-            phase: Phase::Queued,
-            ticket_type: TicketType::Code,
-            attempts: 0,
-            last_error: None,
-            last_run_id: None,
-            next_attempt_at: None,
-            finalization: None,
-            queued_at: Utc::now(),
-            updated_at: Utc::now(),
-            blocked_source: None,
-            blocked_recovery_hint: None,
-            generation: 1,
-        };
-        entries.insert(k.clone(), entry);
-        let body = serialize_queue_state(&QueueState {
-            version: QUEUE_FILE_VERSION,
-            entries,
-        })
-        .expect("serialize");
+        let mut entries = serde_json::Map::new();
+        entries.insert(
+            k.clone(),
+            serde_json::json!({
+                "key": {"owner": owner, "repo": repo, "number": number},
+                "phase": "queued", "ticket_type": "code", "attempts": 0,
+                "last_error": null, "last_run_id": null, "next_attempt_at": null,
+                "finalization": null,
+                "queued_at": "2026-01-01T00:00:00Z", "updated_at": "2026-01-01T00:00:00Z",
+                "generation": 1, "blocked_source": null, "blocked_recovery_hint": null
+            }),
+        );
+        let body = serde_json::json!({"version": 2, "entries": entries}).to_string();
         fs::write(self.state_dir.join("state.json"), body).expect("write state");
         k
     }
@@ -603,9 +588,6 @@ async fn scenario_dry_run_does_not_mutate_git_or_github() {
 #[allow(dead_code)]
 fn _fixtures_compile() {
     use caduceus::issue::IssueKey;
-    use caduceus::queue::TicketType;
-    let _ = parse_queue_state;
-    let _ = serialize_queue_state;
     let _ = IssueKey::parse;
-    let _ = TicketType::Code;
+    let _ = caduceus::TicketType::Code;
 }

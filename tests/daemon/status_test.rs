@@ -23,9 +23,7 @@ use std::path::{Path, PathBuf};
 
 use caduceus::config::{Config, LoadContext, RawConfig};
 use caduceus::daemon::display::DisplayStyle;
-use caduceus::issue::IssueKey;
-use caduceus::meta::{MetaStore, RateLimitObservation, StateMeta, TickOutcome};
-use caduceus::queue::{serialize_queue_state, Phase, QueueEntry, QueueState, TicketType};
+use caduceus::meta::{RateLimitObservation, StateMeta, TickOutcome};
 use caduceus::readiness::{assemble_report, CheckId, CheckResult, CheckStatus};
 use caduceus::status::{
     build_report, build_report_from_state, render_human, render_human_styled, render_json, report,
@@ -104,7 +102,7 @@ fn schema_version_is_pinned() {
     // The 7.10.0 bump retires the readiness `bridge`/`harness`
     // keys in favour of `worker` (P6-1/L7) — see
     // `src/daemon/status/types.rs`.
-    assert_eq!(STATUS_SCHEMA_VERSION, "7.10.0");
+    assert_eq!(STATUS_SCHEMA_VERSION, "7.11.0");
 }
 
 #[test]
@@ -252,26 +250,6 @@ fn corrupt_state_diagnostic_preserves_file() {
 }
 
 #[test]
-fn corrupt_queue_diagnostic_preserves_file() {
-    let dir = tempdir().expect("tempdir");
-    let cfg = empty_config(dir.path());
-    std::fs::create_dir_all(&cfg.state_dir).expect("state dir");
-    // Bootstrap a valid metadata so the meta check passes
-    // and the queue check fires.
-    let _ = MetaStore::open(&cfg.state_dir).expect("open meta");
-    let queue_path = cfg.state_dir.join("state.json");
-    std::fs::write(&queue_path, b"not json {").expect("write");
-    let (_, diag) = build_report(&cfg.state_dir, "json").expect("report");
-    match diag {
-        Some(StatusDiagnostic::CorruptQueue { path, .. }) => {
-            assert_eq!(path, queue_path);
-        }
-        other => panic!("expected CorruptQueue, got {other:?}"),
-    }
-    assert!(queue_path.exists());
-}
-
-#[test]
 fn json_snapshot_includes_schema_version() {
     let dir = tempdir().expect("tempdir");
     let cfg = empty_config(dir.path());
@@ -279,31 +257,19 @@ fn json_snapshot_includes_schema_version() {
     let (report, _) = build_report(&cfg.state_dir, "json").expect("report");
     let json = render_json(&report).expect("json");
     assert!(json.contains(&format!("\"version\": \"{}\"", STATUS_SCHEMA_VERSION)));
-    assert!(json.contains("\"phases\""));
     assert!(json.contains("\"review_phases\""));
     assert!(json.contains("\"live_workers\""));
     assert!(json.contains("\"recent_errors\""));
 }
 
 #[test]
-fn all_phase_counts_are_present() {
+fn all_review_phase_counts_are_present() {
     let dir = tempdir().expect("tempdir");
     let cfg = empty_config(dir.path());
     std::fs::create_dir_all(&cfg.state_dir).expect("state dir");
     let (report, _) = build_report(&cfg.state_dir, "json").expect("report");
-    // Every documented phase is in the report even when
+    // Every documented review phase is in the report even when
     // the count is zero. The contract pins the field set.
-    for label in [
-        "queued",
-        "in_progress",
-        "previewed",
-        "awaiting_review",
-        "done",
-        "failed",
-        "skipped",
-    ] {
-        assert!(report.phases.contains_key(label), "missing phase {label}");
-    }
     for label in [
         "queued",
         "in_progress",
@@ -323,58 +289,6 @@ fn all_phase_counts_are_present() {
     }
 }
 
-#[test]
-fn deterministic_head_picks_lexical_first_eligible() {
-    let dir = tempdir().expect("tempdir");
-    let cfg = empty_config(dir.path());
-    std::fs::create_dir_all(&cfg.state_dir).expect("state dir");
-    let now = Utc::now();
-    // Three queued entries; only the first two are
-    // eligible (next_attempt_at unset / in the past).
-    let mut state = QueueState::empty();
-    state.entries.insert(
-        "owner-b/repo#1".to_string(),
-        entry(now, Phase::Queued, None),
-    );
-    state.entries.insert(
-        "owner-a/repo#3".to_string(),
-        entry(now, Phase::Queued, None),
-    );
-    state.entries.insert(
-        "owner-c/repo#2".to_string(),
-        entry(
-            now,
-            Phase::Queued,
-            Some(now + chrono::Duration::seconds(120)),
-        ),
-    );
-    // The lexical first eligible entry is
-    // "owner-a/repo#3" — the BTreeMap iterates in key
-    // order.
-    let (head, earliest) = caduceus::status::compute_next_head(&state, now);
-    assert_eq!(head.as_deref(), Some("owner-a/repo#3"));
-    assert_eq!(earliest, Some(now + chrono::Duration::seconds(120)));
-}
-
-#[test]
-fn next_head_is_none_when_all_queued_backed_off_in_past() {
-    let dir = tempdir().expect("tempdir");
-    let cfg = empty_config(dir.path());
-    std::fs::create_dir_all(&cfg.state_dir).expect("state dir");
-    let now = Utc::now();
-    let mut state = QueueState::empty();
-    state.entries.insert(
-        "owner-a/repo#1".to_string(),
-        entry(
-            now,
-            Phase::Queued,
-            Some(now + chrono::Duration::seconds(10)),
-        ),
-    );
-    let (head, earliest) = caduceus::status::compute_next_head(&state, now);
-    assert_eq!(head, None);
-    assert_eq!(earliest, Some(now + chrono::Duration::seconds(10)));
-}
 #[test]
 fn fresh_heartbeat_surfaces_live_worker() {
     let dir = tempdir().expect("tempdir");
@@ -682,15 +596,11 @@ fn report_honours_caduceus_config_env_for_custom_path() {
 #[test]
 fn build_report_from_state_handles_synthetic_snapshot() {
     // The synthetic helper is the test seam: it accepts a
-    // caller-supplied QueueState and StateMeta so tests
-    // don't have to round-trip through the on-disk file.
+    // caller-supplied StateMeta so tests don't have to
+    // round-trip through the on-disk file.
     let dir = tempdir().expect("tempdir");
     let cfg = empty_config(dir.path());
     let now = Utc::now();
-    let mut state = QueueState::empty();
-    state
-        .entries
-        .insert("owner/repo#1".to_string(), entry(now, Phase::Queued, None));
     let meta = StateMeta {
         version: caduceus::meta::META_VERSION,
         last_tick_started: Some(now),
@@ -709,11 +619,9 @@ fn build_report_from_state_handles_synthetic_snapshot() {
         last_error: None,
         recent_diagnostics: Vec::new(),
     };
-    let report = build_report_from_state(&cfg.state_dir, &meta, &state);
+    let report = build_report_from_state(&cfg.state_dir, &meta);
     assert_eq!(report.last_outcome, Some(TickOutcome::Processed));
     assert_eq!(report.last_http_status, Some(200));
-    assert_eq!(report.next_head.as_deref(), Some("owner/repo#1"));
-    assert_eq!(report.phases.get("queued"), Some(&1));
 }
 
 #[test]
@@ -729,17 +637,6 @@ fn disk_and_synthetic_reports_agree_on_shared_fields() {
     let cfg = empty_config(dir.path());
     std::fs::create_dir_all(&cfg.state_dir).expect("state dir");
     let now = Utc::now();
-    let mut state = QueueState::empty();
-    state
-        .entries
-        .insert("owner/repo#1".to_string(), entry(now, Phase::Queued, None));
-    let mut blocked = entry(now, Phase::NeedsAttention, None);
-    blocked.key.number = 2;
-    blocked.last_error = Some("main checkout is dirty".to_string());
-    blocked.blocked_source = Some("worktree/dirty_main".to_string());
-    blocked.blocked_recovery_hint =
-        Some("caduceus queue reset --force-finalization-reset owner/repo#2".to_string());
-    state.entries.insert("owner/repo#2".to_string(), blocked);
     let meta = StateMeta {
         version: caduceus::meta::META_VERSION,
         last_tick_started: Some(now),
@@ -763,23 +660,15 @@ fn disk_and_synthetic_reports_agree_on_shared_fields() {
             message: "diag-a".to_string(),
         }],
     };
-    let synthetic = build_report_from_state(&cfg.state_dir, &meta, &state);
-    // Seed the same snapshots on disk and take the
+    let synthetic = build_report_from_state(&cfg.state_dir, &meta);
+    // Seed the same snapshot on disk and take the
     // production path.
     caduceus::meta::save(&cfg.state_dir, &meta).expect("save meta");
-    let queue_body = serialize_queue_state(&state).expect("serialise queue");
-    std::fs::write(cfg.state_dir.join("state.json"), queue_body).expect("write queue");
     std::fs::create_dir_all(cfg.state_dir.join("runs")).expect("runs dir");
     let (disk, diagnostic) = build_report(&cfg.state_dir, "json").expect("report");
     assert!(
         diagnostic.is_none(),
         "unexpected diagnostic: {diagnostic:?}"
-    );
-    assert_eq!(disk.phases, synthetic.phases);
-    assert_eq!(disk.next_head, synthetic.next_head);
-    assert_eq!(
-        disk.next_head_earliest_eligibility,
-        synthetic.next_head_earliest_eligibility
     );
     assert_eq!(disk.recent_errors, synthetic.recent_errors);
     assert!(!disk.recent_errors.is_empty());
@@ -789,10 +678,6 @@ fn disk_and_synthetic_reports_agree_on_shared_fields() {
     assert_eq!(disk.last_http_status, synthetic.last_http_status);
     assert_eq!(disk.next_allowed_poll_at, synthetic.next_allowed_poll_at);
     assert_eq!(
-        serde_json::to_value(&disk.blocked_issues).expect("blocked json"),
-        serde_json::to_value(&synthetic.blocked_issues).expect("blocked json")
-    );
-    assert_eq!(
         serde_json::to_value(&disk.rate_limit).expect("rate limit json"),
         serde_json::to_value(&synthetic.rate_limit).expect("rate limit json")
     );
@@ -800,316 +685,6 @@ fn disk_and_synthetic_reports_agree_on_shared_fields() {
     // path and intentionally absent from the synthetic core.
     assert!(disk.readiness.is_some());
     assert!(synthetic.readiness.is_none());
-}
-
-#[test]
-fn report_surfaces_blocked_metadata_for_needs_attention() {
-    let dir = tempdir().expect("tempdir");
-    let cfg = empty_config(dir.path());
-    let now = Utc::now();
-    let mut state = QueueState::empty();
-    let mut blocked = entry(now, Phase::NeedsAttention, None);
-    blocked.last_error = Some("main checkout is dirty".to_string());
-    blocked.blocked_source = Some("worktree/dirty_main".to_string());
-    blocked.blocked_recovery_hint =
-        Some("caduceus queue reset --force-finalization-reset owner/repo#1".to_string());
-    state.entries.insert("owner/repo#1".to_string(), blocked);
-    let meta = StateMeta {
-        version: caduceus::meta::META_VERSION,
-        last_tick_started: None,
-        last_tick_finished: None,
-        last_outcome: None,
-        last_http_status: None,
-        next_allowed_poll_at: None,
-        last_reap_at: None,
-        last_reaped_count: 0,
-        rate_limit: None,
-        last_error: None,
-        recent_diagnostics: Vec::new(),
-    };
-    let report = build_report_from_state(&cfg.state_dir, &meta, &state);
-    let out = render_human(&report, None);
-    assert!(
-        out.contains("blocked: source = worktree/dirty_main"),
-        "human output missing blocked source: {out}"
-    );
-    assert!(
-        out.contains(
-            "blocked: recovery = caduceus queue reset --force-finalization-reset owner/repo#1"
-        ),
-        "human output missing recovery hint: {out}"
-    );
-}
-
-#[test]
-fn human_renders_blocked_issues_section_for_needs_attention() {
-    // The dedicated `blocked issues:` section is the
-    // AC5 deliverable: a separate surface from
-    // `recent errors:` carrying the issue key, stable
-    // source tag, reason, and recovery command. This
-    // test pins the exact bytes of that section.
-    let dir = tempdir().expect("tempdir");
-    let cfg = empty_config(dir.path());
-    let now = Utc::now();
-    let mut state = QueueState::empty();
-    let mut blocked = entry(now, Phase::NeedsAttention, None);
-    blocked.last_error = Some("main checkout is dirty".to_string());
-    blocked.blocked_source = Some("worktree/dirty_main".to_string());
-    blocked.blocked_recovery_hint =
-        Some("caduceus queue reset --force-finalization-reset owner/repo#1".to_string());
-    state.entries.insert("owner/repo#1".to_string(), blocked);
-    let meta = StateMeta {
-        version: caduceus::meta::META_VERSION,
-        last_tick_started: None,
-        last_tick_finished: None,
-        last_outcome: None,
-        last_http_status: None,
-        next_allowed_poll_at: None,
-        last_reap_at: None,
-        last_reaped_count: 0,
-        rate_limit: None,
-        last_error: None,
-        recent_diagnostics: Vec::new(),
-    };
-    let report = build_report_from_state(&cfg.state_dir, &meta, &state);
-    let out = render_human(&report, None);
-    // Pin the exact bytes of the dedicated section —
-    // header line plus four per-entry attribute lines.
-    // The order is key, source, reason, recovery.
-    let expected_section = "  blocked issues:\n    - owner/repo#1\n      source: worktree/dirty_main\n      reason: main checkout is dirty\n      recovery: caduceus queue reset --force-finalization-reset owner/repo#1\n";
-    assert!(
-        out.contains(expected_section),
-        "human output missing blocked issues section; full output:\n{out}"
-    );
-    // The dedicated section sits between `live workers`
-    // and `recent errors:` per the design ordering — pin
-    // that placement too so a future reorder is caught.
-    let live_idx = out
-        .find("live workers:")
-        .expect("live workers section in human output");
-    let blocked_idx = out
-        .find("blocked issues:")
-        .expect("blocked issues section in human output");
-    let recent_idx = out
-        .find("recent errors:")
-        .expect("recent errors section in human output");
-    assert!(
-        live_idx < blocked_idx && blocked_idx < recent_idx,
-        "blocked issues section must render between live workers and recent errors; live={live_idx} blocked={blocked_idx} recent={recent_idx}"
-    );
-}
-
-#[test]
-fn human_omits_blocked_issues_section_when_empty() {
-    // An empty `blocked_issues` list must not render
-    // the section header — operators should not see a
-    // stub heading on healthy state.
-    let dir = tempdir().expect("tempdir");
-    let cfg = empty_config(dir.path());
-    let state = QueueState::empty();
-    let meta = StateMeta {
-        version: caduceus::meta::META_VERSION,
-        last_tick_started: None,
-        last_tick_finished: None,
-        last_outcome: None,
-        last_http_status: None,
-        next_allowed_poll_at: None,
-        last_reap_at: None,
-        last_reaped_count: 0,
-        rate_limit: None,
-        last_error: None,
-        recent_diagnostics: Vec::new(),
-    };
-    let report = build_report_from_state(&cfg.state_dir, &meta, &state);
-    let out = render_human(&report, None);
-    assert!(
-        !out.contains("blocked issues"),
-        "human output should not include blocked issues section when empty; full output:\n{out}"
-    );
-}
-
-#[test]
-fn human_omits_needs_attention_without_block_metadata_from_section() {
-    // A `NeedsAttention` entry without typed block
-    // metadata (legacy state, or an entry routed via a
-    // non-terminal path) must not appear in the
-    // dedicated section — `collect_blocked_issues`
-    // filters those out because the source/hint
-    // contract cannot be honoured.
-    let dir = tempdir().expect("tempdir");
-    let cfg = empty_config(dir.path());
-    let now = Utc::now();
-    let mut state = QueueState::empty();
-    let mut legacy = entry(now, Phase::NeedsAttention, None);
-    legacy.last_error = Some("needs operator review".to_string());
-    // Intentionally leave blocked_source and
-    // blocked_recovery_hint as None.
-    state.entries.insert("owner/repo#2".to_string(), legacy);
-    let meta = StateMeta {
-        version: caduceus::meta::META_VERSION,
-        last_tick_started: None,
-        last_tick_finished: None,
-        last_outcome: None,
-        last_http_status: None,
-        next_allowed_poll_at: None,
-        last_reap_at: None,
-        last_reaped_count: 0,
-        rate_limit: None,
-        last_error: None,
-        recent_diagnostics: Vec::new(),
-    };
-    let report = build_report_from_state(&cfg.state_dir, &meta, &state);
-    let out = render_human(&report, None);
-    assert!(
-        !out.contains("blocked issues"),
-        "human output should not include blocked issues section when entry lacks metadata; full output:\n{out}"
-    );
-}
-
-#[test]
-fn json_carries_blocked_issues_array_with_entries() {
-    // Each blocked_issues element carries `issue_key`,
-    // `blocked_source`, `blocked_recovery_hint`, and
-    // `last_error`.
-    let dir = tempdir().expect("tempdir");
-    let cfg = empty_config(dir.path());
-    let now = Utc::now();
-    let mut state = QueueState::empty();
-    let mut blocked = entry(now, Phase::NeedsAttention, None);
-    blocked.last_error = Some("main checkout is dirty".to_string());
-    blocked.blocked_source = Some("worktree/dirty_main".to_string());
-    blocked.blocked_recovery_hint =
-        Some("caduceus queue reset --force-finalization-reset owner/repo#1".to_string());
-    state.entries.insert("owner/repo#1".to_string(), blocked);
-    let meta = StateMeta {
-        version: caduceus::meta::META_VERSION,
-        last_tick_started: None,
-        last_tick_finished: None,
-        last_outcome: None,
-        last_http_status: None,
-        next_allowed_poll_at: None,
-        last_reap_at: None,
-        last_reaped_count: 0,
-        rate_limit: None,
-        last_error: None,
-        recent_diagnostics: Vec::new(),
-    };
-    let report = build_report_from_state(&cfg.state_dir, &meta, &state);
-    let json = render_json(&report).expect("json");
-    let parsed: serde_json::Value = serde_json::from_str(&json).expect("valid json");
-    let arr = parsed["blocked_issues"]
-        .as_array()
-        .expect("blocked_issues is array");
-    assert_eq!(arr.len(), 1, "expected one blocked entry, got: {json}");
-    let blocked = &arr[0];
-    assert_eq!(blocked["issue_key"].as_str(), Some("owner/repo#1"));
-    assert_eq!(
-        blocked["blocked_source"].as_str(),
-        Some("worktree/dirty_main")
-    );
-    assert_eq!(
-        blocked["blocked_recovery_hint"].as_str(),
-        Some("caduceus queue reset --force-finalization-reset owner/repo#1")
-    );
-    assert_eq!(
-        blocked["last_error"].as_str(),
-        Some("main checkout is dirty")
-    );
-    // Schema version reflects the bump.
-    assert_eq!(
-        parsed["version"].as_str(),
-        Some(STATUS_SCHEMA_VERSION),
-        "schema version must reflect the current STATUS_SCHEMA_VERSION"
-    );
-}
-
-#[test]
-fn json_carries_empty_blocked_issues_array_when_no_entries() {
-    // Empty blocked_issues must serialise as an empty
-    // array (not be omitted) — the field is additive on
-    // the JSON contract and consumers should always be
-    // able to read it.
-    let dir = tempdir().expect("tempdir");
-    let cfg = empty_config(dir.path());
-    let state = QueueState::empty();
-    let meta = StateMeta {
-        version: caduceus::meta::META_VERSION,
-        last_tick_started: None,
-        last_tick_finished: None,
-        last_outcome: None,
-        last_http_status: None,
-        next_allowed_poll_at: None,
-        last_reap_at: None,
-        last_reaped_count: 0,
-        rate_limit: None,
-        last_error: None,
-        recent_diagnostics: Vec::new(),
-    };
-    let report = build_report_from_state(&cfg.state_dir, &meta, &state);
-    let json = render_json(&report).expect("json");
-    let parsed: serde_json::Value = serde_json::from_str(&json).expect("valid json");
-    let arr = parsed["blocked_issues"]
-        .as_array()
-        .expect("blocked_issues is array");
-    assert!(
-        arr.is_empty(),
-        "expected empty blocked_issues array; got: {json}"
-    );
-}
-
-#[test]
-fn json_blocked_issues_orders_entries_by_issue_key() {
-    // The `collect_blocked_issues` helper sorts by
-    // `issue_key` for deterministic output. Insert two
-    // entries out of order and assert the JSON array
-    // surfaces them in lexical display-key order.
-    let dir = tempdir().expect("tempdir");
-    let cfg = empty_config(dir.path());
-    let now = Utc::now();
-    let mut state = QueueState::empty();
-
-    let mut zeta = entry(now, Phase::NeedsAttention, None);
-    zeta.key = IssueKey {
-        owner: "owner".to_string(),
-        repo: "repo".to_string(),
-        number: 9,
-    };
-    zeta.last_error = Some("zeta".to_string());
-    zeta.blocked_source = Some("worktree/dirty_main".to_string());
-    zeta.blocked_recovery_hint = Some("recovery zeta".to_string());
-    state.entries.insert("owner/repo#9".to_string(), zeta);
-
-    let mut alpha = entry(now, Phase::NeedsAttention, None);
-    alpha.key = IssueKey {
-        owner: "owner".to_string(),
-        repo: "repo".to_string(),
-        number: 1,
-    };
-    alpha.last_error = Some("alpha".to_string());
-    alpha.blocked_source = Some("worktree/path_collision".to_string());
-    alpha.blocked_recovery_hint = Some("recovery alpha".to_string());
-    state.entries.insert("owner/repo#1".to_string(), alpha);
-
-    let meta = StateMeta {
-        version: caduceus::meta::META_VERSION,
-        last_tick_started: None,
-        last_tick_finished: None,
-        last_outcome: None,
-        last_http_status: None,
-        next_allowed_poll_at: None,
-        last_reap_at: None,
-        last_reaped_count: 0,
-        rate_limit: None,
-        last_error: None,
-        recent_diagnostics: Vec::new(),
-    };
-    let report = build_report_from_state(&cfg.state_dir, &meta, &state);
-    let json = render_json(&report).expect("json");
-    let parsed: serde_json::Value = serde_json::from_str(&json).expect("valid json");
-    let arr = parsed["blocked_issues"].as_array().expect("array");
-    assert_eq!(arr.len(), 2);
-    assert_eq!(arr[0]["issue_key"].as_str(), Some("owner/repo#1"));
-    assert_eq!(arr[1]["issue_key"].as_str(), Some("owner/repo#9"));
 }
 
 #[test]
@@ -1131,28 +706,6 @@ fn render_human_includes_transcript_for_live_workers() {
     assert!(out.contains("owner/repo#1"));
     assert!(out.contains("transcript="));
     assert!(out.contains("fresh") || out.contains("stale"));
-}
-
-fn entry(_now: DateTime<Utc>, phase: Phase, next_attempt_at: Option<DateTime<Utc>>) -> QueueEntry {
-    QueueEntry {
-        key: IssueKey {
-            owner: "owner".to_string(),
-            repo: "repo".to_string(),
-            number: 1,
-        },
-        phase,
-        ticket_type: TicketType::Code,
-        attempts: 0,
-        last_error: None,
-        last_run_id: None,
-        next_attempt_at,
-        finalization: None,
-        blocked_source: None,
-        blocked_recovery_hint: None,
-        queued_at: _now,
-        updated_at: _now,
-        generation: 1,
-    }
 }
 
 // Shell-level exit code tests — assert the process exit status
@@ -1256,10 +809,12 @@ fn status_exit_1_for_corrupt_state() {
     );
 }
 
-/// Shell-level test: `caduceus status` exits 1 when the
-/// queue data is corrupt.
+/// Shell-level test: `caduceus status` ignores a corrupt
+/// legacy `state.json`. The issue queue store was removed in
+/// P6-3b (#958); `state.json` is an inert fossil that status
+/// never reads, so a corrupt one must not fail the command.
 #[test]
-fn status_exit_1_for_corrupt_queue() {
+fn status_ignores_corrupt_legacy_state_json() {
     let dir = tempfile::tempdir().expect("tempdir");
     let state_dir = dir.path().join("state");
     std::fs::create_dir_all(&state_dir).expect("state dir");
@@ -1283,8 +838,8 @@ fn status_exit_1_for_corrupt_queue() {
         .expect("spawn caduceus status");
     assert_eq!(
         output.status.code(),
-        Some(1),
-        "expected exit 1 for corrupt queue; got {:?}, stderr: {}",
+        Some(0),
+        "expected exit 0 with corrupt legacy state.json ignored; got {:?}, stderr: {}",
         output.status,
         String::from_utf8_lossy(&output.stderr)
     );
@@ -1320,13 +875,6 @@ fn status_renderers_neutralize_control_chars_in_state_derived_text() {
     let cfg = empty_config(dir.path());
     std::fs::create_dir_all(&cfg.state_dir).expect("state dir");
     let now = Utc::now();
-    let mut state = QueueState::empty();
-    let mut blocked = entry(now, Phase::NeedsAttention, None);
-    blocked.key.number = 2;
-    blocked.last_error = Some(payload.to_string());
-    blocked.blocked_source = Some("worktree/\u{1b}[31mdirty".to_string());
-    blocked.blocked_recovery_hint = Some("caduceus queue reset\u{7} owner/repo#2".to_string());
-    state.entries.insert("owner/repo#2".to_string(), blocked);
     let meta = StateMeta {
         version: caduceus::meta::META_VERSION,
         last_tick_started: Some(now),
@@ -1345,9 +893,9 @@ fn status_renderers_neutralize_control_chars_in_state_derived_text() {
             message: payload.to_string(),
         }],
     };
-    let mut report = build_report_from_state(&cfg.state_dir, &meta, &state);
+    let mut report = build_report_from_state(&cfg.state_dir, &meta);
     // The remaining neutralized fields get hostile payloads too
-    // (gen-1 coverage warning): next_head, pool_state, every
+    // (gen-1 coverage warning): pool_state, every
     // live-worker string, doctor verdict + disk-class names.
     // A Unicode payload additionally pins U+2028/U+202E handling.
     // Every code point `is_terminal_hostile` guards, separated
@@ -1362,7 +910,6 @@ fn status_renderers_neutralize_control_chars_in_state_derived_text() {
         '\u{206a}', '\u{206b}', '\u{206c}', '\u{206d}', '\u{206e}', '\u{206f}', '\u{feff}',
         '\u{fff9}', '\u{fffa}', '\u{fffb}',
     ];
-    report.next_head = Some(payload.to_string());
     report.pool_state = Some(unicode_payload.to_string());
     report.live_workers = vec![LiveWorker {
         run_id: payload.to_string(),

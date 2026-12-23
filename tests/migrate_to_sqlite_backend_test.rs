@@ -1,25 +1,17 @@
-//! Integration test: `migrate-state --to-sqlite` imports JSON state
-//! and metadata, preserves the originals as backups, and writes the
+//! Integration test: `migrate-state --to-sqlite` imports JSON
+//! metadata (a legacy queue `state.json` is now an ignored fossil),
+//! preserves the originals as backups, and writes the
 //! `state_backend` config flag.
 
 use caduceus::config::Config;
 use caduceus::meta::{MetaStore, TickOutcome};
 use caduceus::migrate_to_sqlite::{migrate_to_sqlite, LockPolicy, SqliteMigrationOutcome};
-use caduceus::queue::StateStore;
 #[path = "fixtures/mod.rs"]
 mod fixtures;
 
 use fixtures::tempdir;
 use std::fs;
 use std::path::Path;
-
-fn write_json_state(state_dir: &Path) {
-    fs::write(
-        state_dir.join("state.json"),
-        r#"{"version":1,"entries":{"owner/repo#1":{"phase":"queued","ticket_type":"code","attempts":0,"queued_at":"2026-01-01T00:00:00Z","updated_at":"2026-01-01T00:00:00Z"},"owner/repo#2":{"phase":"in_progress","ticket_type":"investigation","attempts":1,"last_error":"timeout","queued_at":"2026-01-02T00:00:00Z","updated_at":"2026-01-02T00:00:00Z"}}}"#,
-    )
-    .unwrap();
-}
 
 fn write_json_meta(state_dir: &Path) {
     fs::write(
@@ -30,21 +22,23 @@ fn write_json_meta(state_dir: &Path) {
 }
 
 #[test]
-fn migration_imports_queue_entries_and_metadata_to_sqlite() {
+fn migration_imports_metadata_to_sqlite() {
     let root = tempdir("backend");
     let state_dir = root.join("state");
     fs::create_dir_all(&state_dir).unwrap();
-    write_json_state(&state_dir);
+    // Legacy queue fossil: ignored by the migrator, preserved on disk.
+    fs::write(
+        state_dir.join("state.json"),
+        r#"{"version":1,"entries":{"owner/repo#1":{"phase":"queued","ticket_type":"code","attempts":0,"queued_at":"2026-01-01T00:00:00Z","updated_at":"2026-01-01T00:00:00Z"}}}"#,
+    )
+    .unwrap();
     write_json_meta(&state_dir);
 
     let report = migrate_to_sqlite(&state_dir, false, LockPolicy::Acquire, None)
         .expect("migration succeeds");
     assert!(
-        matches!(
-            report.outcome,
-            SqliteMigrationOutcome::Migrated { entries: 2, .. }
-        ),
-        "expected Migrated 2 entries, got {report:?}"
+        matches!(report.outcome, SqliteMigrationOutcome::Migrated { .. }),
+        "expected Migrated outcome, got {report:?}"
     );
 
     // Original JSON files are preserved as validated backups.
@@ -55,26 +49,6 @@ fn migration_imports_queue_entries_and_metadata_to_sqlite() {
     assert!(
         state_dir.join("state_meta.json").is_file(),
         "state_meta.json backup must remain"
-    );
-
-    // SQLite store now has the entries. The investigation row
-    // (`owner/repo#2`, `in_progress`) is TERMINATED by the v2.0.0
-    // startup reconcile pass on the `open_sqlite` call below — that
-    // is the expected post-upgrade shape, not a
-    // migration failure: the entry still parses (kept its ticket
-    // type and `last_error`) and nothing is dropped.
-    let sqlite_store = StateStore::open_sqlite(&state_dir).expect("open sqlite store");
-    let snap = sqlite_store.snapshot().expect("snapshot");
-    assert_eq!(snap.entries.len(), 2, "must have two entries");
-    let e = snap
-        .entry(&caduceus::issue::IssueKey::parse("owner/repo#2").unwrap())
-        .expect("owner/repo#2 present");
-    assert_eq!(e.phase, caduceus::queue::Phase::Skipped);
-    assert_eq!(e.ticket_type, caduceus::queue::TicketType::Investigation);
-    let reason = e.last_error.as_deref().expect("reconcile reason recorded");
-    assert!(
-        reason.contains("#331"),
-        "reconcile reason cites #331: {reason}"
     );
 
     // SQLite metadata also imported.
@@ -91,7 +65,7 @@ fn migration_writes_state_backend_to_config_file() {
     let root = tempdir("config-write");
     let state_dir = root.join("state");
     fs::create_dir_all(&state_dir).unwrap();
-    write_json_state(&state_dir);
+    write_json_meta(&state_dir);
 
     let config_path = root.join("config.yaml");
     fs::write(

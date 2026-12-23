@@ -5,7 +5,7 @@
 //! (`src/daemon/tick/mod.rs`) claims review entries via
 //! `ReviewStore::acquire_next_review` and spawns this function. It
 //! operates on a [`ClaimedReview`] + [`ReviewRunGuard`] — never on
-//! the issue-shaped `ActiveRunGuard` (review identity never
+//! an issue-shaped guard (review identity never
 //! enters `IssueKey`; claim files never mix).
 //!
 //! Routing contract:
@@ -206,7 +206,7 @@ fn emit_cancelled_pr_merged(target: &ReviewTarget, run_id: &str, merge_commit_sh
 
 // Review-side router (the routing table, review guard)
 
-/// The review counterpart of `handle_infra_or_retry`. Same
+/// The review infra/retry router. Same
 /// four-route fan-out, operating on a [`ReviewRunGuard`]:
 ///
 /// 1. fourth route — `HeadShaUnavailable` / `ReviewGone` → quiet
@@ -2114,7 +2114,7 @@ pub async fn finish_zero_ok_partial_for_tests(
 }
 
 /// Test seam: the review-side router with an explicit config,
-/// mirroring `handle_infra_or_retry_for_tests` for the issue guard.
+/// mirroring the former issue-guard seam.
 /// Public so integration tests can prove the routing
 /// boundaries without owning a runtime.
 pub async fn handle_review_infra_or_retry_for_tests(

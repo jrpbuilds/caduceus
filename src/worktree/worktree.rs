@@ -17,6 +17,5 @@ pub use self::handle::Worktree;
 pub use self::remove::remove;
 pub use self::runner::build_runner_for_test;
 
-pub(crate) use self::handle::resolve_main_path_from_worktree;
 pub(crate) use self::handle::worktree_repo_dir;
 pub(crate) use self::runner::{build_runner, runner_run_in_std};
