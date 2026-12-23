@@ -136,13 +136,40 @@ pub fn persist_checkpoint(
     Ok(())
 }
 
+/// Stage-progression rank for ordering checkpoint rows.
+///
+/// "Newest" must mean *furthest stage reached*, not latest
+/// write: `persist_checkpoint` uses `INSERT OR REPLACE`,
+/// which refreshes `created_at` on re-persist, so a
+/// re-persisted early stage would otherwise look newer than
+/// the furthest stage (and wall-clock skew breaks
+/// `created_at` ordering outright). `done` outranks both
+/// chains' terminal stages, since investigation runs also
+/// checkpoint `done` at completion. Unknown stage strings
+/// rank below every known stage.
+const STAGE_RANK_CASE: &str = "CASE stage \
+    WHEN 'result_validated' THEN 0 \
+    WHEN 'committed' THEN 1 \
+    WHEN 'pushed' THEN 2 \
+    WHEN 'pr_created' THEN 3 \
+    WHEN 'commented' THEN 4 \
+    WHEN 'awaiting_review' THEN 5 \
+    WHEN 'investigation_ready' THEN 6 \
+    WHEN 'investigation_commented' THEN 7 \
+    WHEN 'done' THEN 8 \
+    ELSE -1 END";
+
 /// Return all checkpoints for a given `run_id`, ordered by
+/// stage progression (see [`STAGE_RANK_CASE`]) then
 /// `created_at` ascending.
 ///
 /// Returns an empty vec when the run has no checkpoints.
 pub fn checkpoint_for_run(conn: &Connection, run_id: &str) -> CaduceusResult<Vec<CheckpointRow>> {
+    let sql = format!(
+        "SELECT run_id, stage, checkpoint_data, created_at, operation_id, remote_marker FROM checkpoints WHERE run_id = ?1 ORDER BY {STAGE_RANK_CASE} ASC, created_at ASC, rowid ASC"
+    );
     let mut stmt = conn
-        .prepare("SELECT run_id, stage, checkpoint_data, created_at, operation_id, remote_marker FROM checkpoints WHERE run_id = ?1 ORDER BY created_at ASC")
+        .prepare(&sql)
         .map_err(|e| CaduceusError::StateCorrupt {
             path: std::path::PathBuf::from("<checkpoints>"),
             message: format!("cannot prepare checkpoint query: {e}"),
@@ -164,22 +191,40 @@ pub fn checkpoint_for_run(conn: &Connection, run_id: &str) -> CaduceusResult<Vec
             message: format!("cannot query checkpoints: {e}"),
         })?;
 
-    let collected: Vec<CheckpointRow> = rows.filter_map(|r| r.ok()).collect();
+    // Decode failures surface as corruption — silently
+    // dropping rows here hid them from every caller.
+    let mut collected = Vec::new();
+    for row in rows {
+        collected.push(row.map_err(|e| CaduceusError::StateCorrupt {
+            path: std::path::PathBuf::from("<checkpoints>"),
+            message: format!("cannot decode checkpoint row: {e}"),
+        })?);
+    }
 
     Ok(collected)
 }
 
 /// Return the last (most recent) checkpoint for a given `run_id`,
 /// or `None` if the run has no checkpoints.
+///
+/// "Most recent" is the furthest stage reached (see
+/// [`STAGE_RANK_CASE`]), with latest write breaking ties
+/// within a stage. Only a genuinely empty result is `None`:
+/// transient/read errors (SQLITE_BUSY, SQLITE_IOERR, decode
+/// failures) propagate as `StateCorrupt` so resume fails
+/// closed instead of treating a read failure as "no
+/// checkpoint" and re-dispatching external effects via
+/// `StartFresh`.
 pub fn last_checkpoint_for_run(
     conn: &Connection,
     run_id: &str,
 ) -> CaduceusResult<Option<CheckpointRow>> {
+    let sql = format!(
+        "SELECT run_id, stage, checkpoint_data, created_at, operation_id, remote_marker FROM checkpoints \
+         WHERE run_id = ?1 ORDER BY {STAGE_RANK_CASE} DESC, created_at DESC, rowid DESC LIMIT 1"
+    );
     let mut stmt = conn
-        .prepare(
-            "SELECT run_id, stage, checkpoint_data, created_at, operation_id, remote_marker FROM checkpoints \
-             WHERE run_id = ?1 ORDER BY created_at DESC LIMIT 1",
-        )
+        .prepare(&sql)
         .map_err(|e| CaduceusError::StateCorrupt {
             path: std::path::PathBuf::from("<checkpoints>"),
             message: format!("cannot prepare last-checkpoint query: {e}"),
@@ -196,9 +241,16 @@ pub fn last_checkpoint_for_run(
                 remote_marker: row.get(5)?,
             })
         })
-        .ok();
+        .map(Some)
+        .or_else(|err| match err {
+            rusqlite::Error::QueryReturnedNoRows => Ok(None),
+            other => Err(CaduceusError::StateCorrupt {
+                path: std::path::PathBuf::from("<checkpoints>"),
+                message: format!("cannot query last checkpoint for run {run_id}: {other}"),
+            }),
+        });
 
-    Ok(result)
+    result
 }
 
 /// Delete all checkpoints for a given `run_id`, returning the

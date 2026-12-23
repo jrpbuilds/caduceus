@@ -860,3 +860,60 @@ fn reset_entry_clears_block_metadata() {
     assert!(e.last_run_id.is_none());
     assert!(e.next_attempt_at.is_none());
 }
+
+/// A panic inside the `with_exclusive` closure must not wedge
+/// the thread-local transaction stash: unwinding has to clear
+/// the stash and roll the zombie transaction back, or every
+/// later exclusive section on this thread fails (BEGIN
+/// IMMEDIATE against the zombie's lock) or reads uncommitted
+/// state through it.
+#[test]
+fn with_exclusive_panic_does_not_wedge_thread() {
+    let root = tempdir("with-exclusive-panic");
+    let state_dir = root.join("state");
+    let store = StateStore::open_sqlite(&state_dir).expect("open sqlite");
+
+    let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = store.with_exclusive_for_tests(|s| -> caduceus::error::CaduceusResult<()> {
+            let _ = s.load_validated_for_tests()?;
+            panic!("injected panic inside exclusive section");
+        });
+    }));
+    assert!(panicked.is_err(), "closure panic propagates");
+
+    // Same thread: the next exclusive section must run clean —
+    // stash cleared, zombie transaction rolled back.
+    let result = store.with_exclusive_for_tests(|s| {
+        let _ = s.load_validated_for_tests()?;
+        Ok(())
+    });
+    assert!(
+        result.is_ok(),
+        "exclusive section after a panic must work: {result:?}"
+    );
+}
+
+/// Nesting `with_exclusive` inside itself must fail loudly:
+/// the inner section used to overwrite the thread-local
+/// stash, silently dropping the outer connection (and its
+/// uncommitted transaction) on the floor.
+#[test]
+fn with_exclusive_nesting_is_refused() {
+    let root = tempdir("with-exclusive-nesting");
+    let state_dir = root.join("state");
+    let store = StateStore::open_sqlite(&state_dir).expect("open sqlite");
+
+    let outer = store.with_exclusive_for_tests(|s| {
+        let _ = s.load_validated_for_tests()?;
+        let nested = s.with_exclusive_for_tests(|inner| {
+            let _ = inner.load_validated_for_tests()?;
+            Ok(())
+        });
+        assert!(
+            nested.is_err(),
+            "nested exclusive section must be refused, got {nested:?}"
+        );
+        Ok(())
+    });
+    assert!(outer.is_ok(), "outer section completes: {outer:?}");
+}
