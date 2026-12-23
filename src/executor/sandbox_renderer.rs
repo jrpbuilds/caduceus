@@ -312,11 +312,15 @@ pub fn render_with_env_files(
 }
 
 /// Render the rw/ro suffix for a mount.
+// Every bind carries the private SELinux relabel option (`:Z`):
+// on enforcing hosts container processes cannot access unlabeled
+// host files, and each run's trees are mounted by exactly one
+// container. Both engines accept and ignore it off-SELinux.
 fn mode(read_only: bool) -> &'static str {
     if read_only {
-        "ro"
+        "ro,Z"
     } else {
-        "rw"
+        "rw,Z"
     }
 }
 

@@ -106,6 +106,29 @@ fn default_fixture() -> (SandboxSpec, PathBuf, PathBuf, PathBuf, String) {
     fixture_with("run-001", EngineMode::Rootful, GitShadowKind::File, |_| {})
 }
 
+/// Every daemon bind must carry the private SELinux relabel option
+/// (`:Z`): on SELinux-enforcing hosts (Fedora default) container
+/// processes are denied access to unlabeled host files, so the
+/// engine must relabel each tree for this container only — both
+/// engines, the read-only shadow included (D7 bake F2).
+#[test]
+fn bind_mounts_carry_private_selinux_relabel() {
+    let (spec, worktree, output, shadow, _image) = default_fixture();
+    for engine in [SandboxEngine::Docker, SandboxEngine::Podman] {
+        let argv = render(&spec, engine);
+        for expected in [
+            format!("{}:/workspace:rw,Z", worktree.display()),
+            format!("{}:/output:rw,Z", output.display()),
+            format!("{}:/workspace/.git:ro,Z", shadow.display()),
+        ] {
+            assert!(
+                argv.iter().any(|arg| arg == &expected),
+                "{engine:?} argv must carry {expected}; argv: {argv:?}"
+            );
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Golden snapshots — one per engine×mode, byte-for-byte.
 // ---------------------------------------------------------------------------
@@ -140,11 +163,11 @@ fn docker_rootful_golden_argv() {
         "--name".to_string(),
         "run-001".to_string(),
         "-v".to_string(),
-        format!("{}:/workspace:rw", worktree.display()),
+        format!("{}:/workspace:rw,Z", worktree.display()),
         "-v".to_string(),
-        format!("{}:/output:rw", output.display()),
+        format!("{}:/output:rw,Z", output.display()),
         "-v".to_string(),
-        format!("{}:/workspace/.git:ro", shadow.display()),
+        format!("{}:/workspace/.git:ro,Z", shadow.display()),
         "--tmpfs".to_string(),
         "/tmp:size=256m".to_string(),
         "--tmpfs".to_string(),
@@ -219,11 +242,11 @@ fn podman_rootless_golden_argv() {
         "--name".to_string(),
         "run-001".to_string(),
         "-v".to_string(),
-        format!("{}:/workspace:rw", worktree.display()),
+        format!("{}:/workspace:rw,Z", worktree.display()),
         "-v".to_string(),
-        format!("{}:/output:rw", output.display()),
+        format!("{}:/output:rw,Z", output.display()),
         "-v".to_string(),
-        format!("{}:/workspace/.git:ro", shadow.display()),
+        format!("{}:/workspace/.git:ro,Z", shadow.display()),
         "--tmpfs".to_string(),
         "/tmp:size=256m".to_string(),
         "--tmpfs".to_string(),
@@ -303,11 +326,11 @@ fn docker_unrestricted_golden_argv() {
         "--name".to_string(),
         "run-001".to_string(),
         "-v".to_string(),
-        format!("{}:/workspace:rw", worktree.display()),
+        format!("{}:/workspace:rw,Z", worktree.display()),
         "-v".to_string(),
-        format!("{}:/output:rw", output.display()),
+        format!("{}:/output:rw,Z", output.display()),
         "-v".to_string(),
-        format!("{}:/workspace/.git:ro", shadow.display()),
+        format!("{}:/workspace/.git:ro,Z", shadow.display()),
         "--tmpfs".to_string(),
         "/tmp:size=256m".to_string(),
         "--tmpfs".to_string(),
@@ -400,11 +423,11 @@ fn podman_unrestricted_golden_argv() {
         "--name".to_string(),
         "run-001".to_string(),
         "-v".to_string(),
-        format!("{}:/workspace:rw", worktree.display()),
+        format!("{}:/workspace:rw,Z", worktree.display()),
         "-v".to_string(),
-        format!("{}:/output:rw", output.display()),
+        format!("{}:/output:rw,Z", output.display()),
         "-v".to_string(),
-        format!("{}:/workspace/.git:ro", shadow.display()),
+        format!("{}:/workspace/.git:ro,Z", shadow.display()),
         "--tmpfs".to_string(),
         "/tmp:size=256m".to_string(),
         "--tmpfs".to_string(),
@@ -557,7 +580,7 @@ fn renders_workspace_mount() {
     assert!(argv.iter().any(|a| a == "-v"));
     assert!(argv
         .iter()
-        .any(|a| a == &format!("{}:/workspace:rw", worktree.display())));
+        .any(|a| a == &format!("{}:/workspace:rw,Z", worktree.display())));
 }
 
 #[test]
@@ -566,7 +589,7 @@ fn renders_output_mount() {
     let argv = render(&spec, SandboxEngine::Docker);
     assert!(argv
         .iter()
-        .any(|a| a == &format!("{}:/output:rw", output.display())));
+        .any(|a| a == &format!("{}:/output:rw,Z", output.display())));
 }
 
 /// The `.git` shadow is rendered read-only AFTER the `/workspace`
@@ -578,11 +601,11 @@ fn renders_git_shadow_after_workspace() {
     let argv = render(&spec, SandboxEngine::Docker);
     let ws_pos = argv
         .iter()
-        .position(|a| a.ends_with(":/workspace:rw"))
+        .position(|a| a.ends_with(":/workspace:rw,Z"))
         .expect("workspace mount");
     let shadow_pos = argv
         .iter()
-        .position(|a| a == &format!("{}:/workspace/.git:ro", shadow.display()))
+        .position(|a| a == &format!("{}:/workspace/.git:ro,Z", shadow.display()))
         .expect("shadow mount");
     assert!(
         shadow_pos > ws_pos,
@@ -943,14 +966,14 @@ fn absent_git_renders_no_shadow() {
     let absent = render(&spec_absent, SandboxEngine::Docker);
     let shadow_tokens: Vec<&String> = with
         .iter()
-        .filter(|a| a.ends_with(":/workspace/.git:ro"))
+        .filter(|a| a.ends_with(":/workspace/.git:ro,Z"))
         .collect();
     assert_eq!(shadow_tokens.len(), 1);
     // Drop the shadow mount's trailing `-v` flag token as well as the
     // path token, so the expected argv has no dangling `-v`.
     let mut drop_flags = vec![false; with.len()];
     for (i, a) in with.iter().enumerate() {
-        if a.ends_with(":/workspace/.git:ro") {
+        if a.ends_with(":/workspace/.git:ro,Z") {
             assert_eq!(with[i - 1], "-v", "shadow mount is `-v <spec>`");
             drop_flags[i - 1] = true;
             drop_flags[i] = true;

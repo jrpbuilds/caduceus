@@ -156,11 +156,11 @@ fn binary_resolve_mounts_ro_mirror_output_only_and_empty_command() {
         .collect();
     assert_eq!(mounts.len(), 2, "mirror + output only: {mounts:?}");
     assert!(
-        mounts.iter().any(|m| m.ends_with(":/mirror:ro")),
+        mounts.iter().any(|m| m.ends_with(":/mirror:ro,Z")),
         "mirror mount renders ro: {mounts:?}"
     );
     assert!(
-        mounts.iter().any(|m| m.ends_with(":/output:rw")),
+        mounts.iter().any(|m| m.ends_with(":/output:rw,Z")),
         "output mount renders rw: {mounts:?}"
     );
     assert!(

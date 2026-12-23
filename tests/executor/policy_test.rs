@@ -263,7 +263,7 @@ fn git_less_worker() {
         "exactly the shadow mount may reference .git, got: {git_refs:?}"
     );
     assert!(
-        git_refs[0].ends_with(":/workspace/.git:ro"),
+        git_refs[0].ends_with(":/workspace/.git:ro,Z"),
         "the .git reference must be the read-only shadow, got: {:?}",
         git_refs[0]
     );
