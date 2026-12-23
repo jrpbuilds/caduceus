@@ -767,4 +767,49 @@ sandbox:
     assert!(err.to_string().contains("bogus_field"), "got: {err}");
 }
 
+#[test]
+fn github_app_key_env_in_sandbox_pass_env_is_rejected() {
+    // A non-conventional key env name is not in the static deny
+    // lists; passing it through sandbox.pass_env must still be
+    // rejected because the configured name is the App private key.
+    let yaml = r#"github_app:
+  app_id: 1234567
+  private_key_env: MY_APP_PEM
+sandbox:
+  image: caduceus-worker@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+  pass_env: ["MY_APP_PEM"]
+"#;
+    let raw: RawConfig = serde_yaml::from_str(yaml).expect("yaml parses");
+    let err = Config::from_raw(raw, &ctx_standalone())
+        .expect_err("worker-visible private_key_env must fail");
+    assert!(
+        err.to_string().contains("denied from worker environments"),
+        "got: {err}"
+    );
+}
+
+#[test]
+fn shipped_packaging_skeleton_loads_through_strict_pipeline() {
+    // packaging/config.yaml is installed verbatim to
+    // /etc/caduceus/config.yaml; it must survive the strict loader
+    // (RawConfig deny_unknown_fields + Config::from_raw validation)
+    // exactly as shipped, or a packaged install fails at first start.
+    let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("packaging/config.yaml");
+    let text =
+        std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+    let raw: RawConfig =
+        serde_yaml::from_str(&text).expect("packaging skeleton parses as RawConfig");
+    let cfg = Config::from_raw(raw, &ctx_standalone())
+        .expect("packaging skeleton validates through from_raw");
+    assert_eq!(cfg.poll_interval_seconds, 120);
+    assert_eq!(cfg.state_dir, std::path::PathBuf::from("/var/lib/caduceus"));
+    let sandbox = cfg
+        .sandbox
+        .expect("packaged skeleton carries a sandbox block");
+    assert_eq!(
+        sandbox.image,
+        "caduceus-worker@sha256:0000000000000000000000000000000000000000000000000000000000000000"
+    );
+}
+
 // Test helpers

@@ -32,28 +32,16 @@ workdir_base: /var/lib/caduceus/projects
 #   - example-org/example-repo
 watched_repos: []
 
-# REQUIRED EDIT: argv of your worker harness. Packaged installs ship no
-# Hermes plugin and no bridge script; point this at the harness you run
-# standalone installs with, e.g. a script you install under the state
-# directory. Standalone installs must set this explicitly.
-worker_command:
-  - python3
-  - /var/lib/caduceus/harness.py
-
-# Ticket workers run on the host by default. This acknowledgement is
-# required for trusted-host execution; remove it only when you switch to
-# OCI execution below.
-executor_mode: trusted_host
-reduced_containment_acknowledged: true
-
-# Auto-review of PRs requires OCI execution. To enable it, replace the
-# two lines above with this block (digest-pinned image required) and set
-# auto_review.enabled: true. See docs/auto-review.md.
+# REQUIRED EDIT: digest-pinned worker image. 3.0 execution is OCI-only;
+# replace the placeholder digest below with your built worker image
+# digest (`caduceus doctor` checks readiness). Auto-review of PRs uses
+# the same sandbox; to enable it, uncomment the auto_review block below
+# and set enabled: true. See docs/auto-review.md.
+sandbox:
+  image: "caduceus-worker@sha256:0000000000000000000000000000000000000000000000000000000000000000"
 #
-# executor_mode: oci
-# sandbox:
+# Optional sandbox keys:
 #   engine: docker            # or podman
-#   image: "caduceus-worker@sha256:<64 lowercase hex>"
 #   pull_policy: if_missing   # never | if_missing | always
 #   resources: { cpus: 2.0, memory_mb: 2048, pids: 256, tmpfs_mb: 256, shm_mb: 64 }
 #   network: none             # none | unrestricted (never host)
