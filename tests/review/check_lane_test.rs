@@ -1283,6 +1283,141 @@ async fn w_a11b_predecessor_terminal_failure_proceeds_same_pass() {
     );
 }
 
+/// Gen-3 successor arrangement: gen1 history at PRED_SHA, gen2 at
+/// SHA, gen3 Pending at SHA2 with the reset (NeverStarted,
+/// gen-bound) check fields an enqueue leaves behind.
+fn successor_seed3(label: &str) -> (ReviewStore, std::path::PathBuf) {
+    let blob = blob_v3(Some(review_v3(vec![])), meta());
+    let mut state = base_state(3, PublicationState::Pending);
+    CheckFields {
+        check_review_generation: Some(3),
+        ..Default::default()
+    }
+    .apply_to(&mut state);
+    seed_store(
+        label,
+        &state,
+        vec![
+            history_row("run-1", 1, PRED_SHA, &blob),
+            history_row("run-2", 2, SHA, &blob),
+            history_row("run-3", 3, SHA2, &blob),
+        ],
+    )
+}
+
+#[tokio::test]
+async fn w_a11c_every_predecessor_head_superseded_before_create() {
+    let gh = MockGitHub::start().await;
+    mount_pulls_open(&gh).await;
+    mount_sticky_create(&gh, 99).await;
+    mount_check_list(
+        &gh,
+        PRED_SHA,
+        vec![check_run_json(5, PRED_SHA, "in_progress", None)],
+    )
+    .await;
+    mount_check_list(&gh, SHA, vec![check_run_json(6, SHA, "in_progress", None)]).await;
+    let patch5 = mount_seq(
+        &gh,
+        "PATCH",
+        format!("/repos/{OWNER}/{REPO}/check-runs/5"),
+        vec![ResponseTemplate::new(200).set_body_json(check_run_json(
+            5,
+            PRED_SHA,
+            "completed",
+            Some("neutral"),
+        ))],
+    )
+    .await;
+    let patch6 = mount_seq(
+        &gh,
+        "PATCH",
+        format!("/repos/{OWNER}/{REPO}/check-runs/6"),
+        vec![ResponseTemplate::new(200).set_body_json(check_run_json(
+            6,
+            SHA,
+            "completed",
+            Some("neutral"),
+        ))],
+    )
+    .await;
+    mount_check_list(&gh, SHA2, vec![]).await;
+    mount_create(&gh, 201, check_run_json(7, SHA2, "in_progress", None)).await;
+    mount_get_run(&gh, 7, 200, check_run_json(7, SHA2, "in_progress", None)).await;
+    mount_patch_run(
+        &gh,
+        7,
+        200,
+        check_run_json(7, SHA2, "completed", Some("success")),
+    )
+    .await;
+    let (client, cfg) = mock_client(&gh);
+    let (store, _dir) = successor_seed3("a11c");
+    let ctx = LaneContext::enabled_for_tests();
+    let outcome =
+        caduceus::review::finalize_review(&client, &cfg, &store, &due(3, SHA2), now(), &ctx)
+            .await
+            .expect("finalize ok");
+    assert_eq!(outcome, FinalizeOutcome::Published);
+    assert_eq!(patch6.hits(), 1, "gen2 predecessor run superseded");
+    assert_eq!(patch5.hits(), 1, "gen1 predecessor run superseded");
+    assert_eq!(
+        count_requests(&gh, "POST", &format!("/repos/{OWNER}/{REPO}/check-runs")),
+        1,
+        "successor create proceeds after every predecessor superseded"
+    );
+}
+
+#[tokio::test]
+async fn w_a11d_retryable_failure_on_any_predecessor_aborts_create() {
+    let gh = MockGitHub::start().await;
+    mount_pulls_open(&gh).await;
+    mount_sticky_create(&gh, 99).await;
+    mount_check_list(
+        &gh,
+        PRED_SHA,
+        vec![check_run_json(5, PRED_SHA, "in_progress", None)],
+    )
+    .await;
+    mount_check_list(&gh, SHA, vec![check_run_json(6, SHA, "in_progress", None)]).await;
+    mount_patch_run(&gh, 5, 500, serde_json::json!({ "message": "boom" })).await;
+    mount_patch_run(
+        &gh,
+        6,
+        403,
+        serde_json::json!({ "message": "Resource not accessible by integration" }),
+    )
+    .await;
+    mount_check_list(&gh, SHA2, vec![]).await;
+    mount_create(&gh, 201, check_run_json(7, SHA2, "in_progress", None)).await;
+    mount_get_run(&gh, 7, 200, check_run_json(7, SHA2, "in_progress", None)).await;
+    mount_patch_run(
+        &gh,
+        7,
+        200,
+        check_run_json(7, SHA2, "completed", Some("success")),
+    )
+    .await;
+    let (client, cfg) = mock_client(&gh);
+    let (store, _dir) = successor_seed3("a11d");
+    let ctx = LaneContext::enabled_for_tests();
+    let outcome =
+        caduceus::review::finalize_review(&client, &cfg, &store, &due(3, SHA2), now(), &ctx)
+            .await
+            .expect("finalize ok");
+    assert_eq!(outcome, FinalizeOutcome::Published);
+    assert_eq!(
+        count_requests(&gh, "PATCH", &format!("/repos/{OWNER}/{REPO}/check-runs/5")),
+        1,
+        "gen1 predecessor supersede attempted"
+    );
+    assert_eq!(
+        count_requests(&gh, "POST", &format!("/repos/{OWNER}/{REPO}/check-runs")),
+        0,
+        "retryable failure on any predecessor aborts successor create"
+    );
+}
+
 #[tokio::test]
 async fn w_a12_retry_budget_across_ticks_honours_retry_after() {
     let gh = MockGitHub::start().await;
@@ -1920,7 +2055,21 @@ async fn w_d43_sweep_stale_generation_running_supersedes_http_only() {
     .await;
     let (client, cfg) = mock_client(&gh);
     let blob = blob_v3(Some(review_v3(vec![])), meta());
-    let mut state = base_state(2, PublicationState::Published);
+    let state = base_state(2, PublicationState::Published);
+    let (store, _dir) = seed_store("d43", &state, vec![history_row("run-2", 2, SHA, &blob)]);
+    // Queue entry for the successor generation (enqueue bumps to
+    // gen3 and resets the check lane; the stale binding is then
+    // re-applied on top).
+    store
+        .enqueue_review(&caduceus::review::ReviewTarget {
+            repository: repository(),
+            pull_request: PR,
+            head_sha: SHA.to_string(),
+            base_sha: SHA2.to_string(),
+            base_ref: "main".to_string(),
+            merge_base: SHA2.to_string(),
+        })
+        .expect("enqueue successor");
     let stale = CheckFields {
         check_state: CheckState::Running,
         check_head_sha: Some(SHA.to_string()),
@@ -1932,8 +2081,9 @@ async fn w_d43_sweep_stale_generation_running_supersedes_http_only() {
         check_attempt_count: 0,
         check_next_attempt_at: None,
     };
+    let mut state = load_state(&store);
     stale.apply_to(&mut state);
-    let (store, _dir) = seed_store("d43", &state, vec![history_row("run-2", 2, SHA, &blob)]);
+    store.save_review_state(&state).expect("save stale binding");
     let before = check_fields_of(&load_state(&store));
     let ctx = LaneContext::enabled_for_tests();
     let stats = run_startup_check_sweep(&client, &cfg, &store, &ctx).await;
@@ -1951,6 +2101,68 @@ async fn w_d43_sweep_stale_generation_running_supersedes_http_only() {
         check_fields_of(&load_state(&store)),
         before,
         "stale-gen sweep is HTTP-only (no local persist)"
+    );
+}
+
+#[tokio::test]
+async fn w_d43b_sweep_stale_generation_names_current_head_as_successor() {
+    // The stale binding's check_head_sha is the OLD head; the
+    // supersede summary must name the CURRENT generation's head
+    // (the queue target) as successor, not the stale run's own head.
+    let gh = MockGitHub::start().await;
+    mount_get_run(&gh, 7, 200, check_run_json(7, SHA, "in_progress", None)).await;
+    mount_patch_run(
+        &gh,
+        7,
+        200,
+        check_run_json(7, SHA, "completed", Some("neutral")),
+    )
+    .await;
+    let (client, cfg) = mock_client(&gh);
+    let blob = blob_v3(Some(review_v3(vec![])), meta());
+    let state = base_state(1, PublicationState::Published);
+    let (store, _dir) = seed_store("d43b", &state, vec![history_row("run-1", 1, SHA, &blob)]);
+    // Admit gen2 at SHA2 (bumps generation, resets the check lane),
+    // then re-apply the stale gen1 Running binding on top.
+    store
+        .enqueue_review(&caduceus::review::ReviewTarget {
+            repository: repository(),
+            pull_request: PR,
+            head_sha: SHA2.to_string(),
+            base_sha: SHA.to_string(),
+            base_ref: "main".to_string(),
+            merge_base: SHA.to_string(),
+        })
+        .expect("enqueue gen2");
+    let stale = CheckFields {
+        check_state: CheckState::Running,
+        check_head_sha: Some(SHA.to_string()),
+        check_run_id: Some(7),
+        check_review_generation: Some(1),
+        check_conclusion: None,
+        check_last_error: None,
+        check_last_error_class: None,
+        check_attempt_count: 0,
+        check_next_attempt_at: None,
+    };
+    let mut state = load_state(&store);
+    stale.apply_to(&mut state);
+    store.save_review_state(&state).expect("save stale binding");
+    let ctx = LaneContext::enabled_for_tests();
+    let stats = run_startup_check_sweep(&client, &cfg, &store, &ctx).await;
+    assert_eq!(stats.superseded_upstream, 1);
+    let bodies = patch_bodies(&gh, 7);
+    assert_eq!(bodies.len(), 1);
+    let summary = bodies[0]["output"]["summary"]
+        .as_str()
+        .expect("summary string");
+    assert!(
+        summary.contains(SHA2),
+        "successor is the current head: {summary}"
+    );
+    assert!(
+        !summary.contains(&format!("Successor head SHA: {SHA}")),
+        "stale run's own head must not be named successor: {summary}"
     );
 }
 
