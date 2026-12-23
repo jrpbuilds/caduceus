@@ -51,7 +51,7 @@ Requires:       systemd
 %description
 Caduceus is a single-host daemon that auto-reviews pull requests and
 implements labelled handoff tickets. This package installs the standalone
-binary, its systemd units, and a configuration skeleton under
+binary, its systemd units, a man page, and a configuration skeleton under
 /etc/caduceus. It contains no Hermes plugin; standalone installs supply
 their own worker harness via worker_command in the configuration.
 
@@ -88,6 +88,19 @@ fi
 
 %install
 install -Dm0755 %{SOURCE1} %{buildroot}%{_bindir}/caduceus
+# Generate the man page from the staged binary so it always matches
+# the shipped CLI (hidden --generate-man flag; no hand-maintained
+# .1). Fail the build rather than ship without the page: a binary
+# built before the flag existed exits nonzero here, and an empty
+# page is rejected explicitly.
+install -d %{buildroot}%{_mandir}/man1
+%{buildroot}%{_bindir}/caduceus --generate-man \
+    > %{buildroot}%{_mandir}/man1/caduceus.1 || exit 1
+test -s %{buildroot}%{_mandir}/man1/caduceus.1 || {
+    echo "error: generated man page is empty" >&2
+    exit 1
+}
+chmod 0644 %{buildroot}%{_mandir}/man1/caduceus.1
 install -Dm0644 packaging/systemd/system/caduceus.service \
     %{buildroot}%{_unitdir}/caduceus.service
 install -Dm0644 packaging/systemd/user/caduceus.service \
@@ -112,6 +125,7 @@ install -Dm0644 packaging/README.md \
 
 %files
 %{_bindir}/caduceus
+%{_mandir}/man1/caduceus.1*
 %{_unitdir}/caduceus.service
 %{_userunitdir}/caduceus.service
 %{_sysusersdir}/caduceus.conf
