@@ -208,7 +208,7 @@ fn gc_retains_recent_worktrees() {
 }
 
 #[test]
-fn gc_retains_worktree_with_active_claim() {
+fn gc_ignores_issue_claim_files() {
     let base = tempfile::tempdir().expect("base");
     let bare = base.path().join("owner.git");
     let clone = base.path().join("owner").join("r");
@@ -225,8 +225,11 @@ fn gc_retains_worktree_with_active_claim() {
     let cfg = gc_test_config(base.path(), vec!["owner/r".to_string()]);
     let wt = make_worktree(&cfg, key.clone(), "run-claimed");
     backdate_to_older_than(&wt.path, 30);
-    // Write a claim file referencing the worktree path so
-    // the GC treats it as in-use.
+    // Write a claim file referencing the worktree path.
+    // P6-3a stop-use: the issue GC no longer consults
+    // `claims/` files, so the claim does not protect the
+    // (fossil) worktree from age-based GC — and the claim
+    // file itself is left untouched.
     use sha2::{Digest, Sha256};
     let mut h = Sha256::new();
     h.update(key.display_key().as_bytes());
@@ -245,8 +248,15 @@ fn gc_retains_worktree_with_active_claim() {
     fs::write(&claim_path, serde_json::to_vec(&body).unwrap()).expect("write claim");
 
     let removed = drive(gc(&cfg, 7, false)).expect("gc");
-    assert_eq!(removed, 0, "an in-use worktree must not be removed");
-    assert!(wt.path.exists());
+    assert_eq!(
+        removed, 1,
+        "age-expired worktree removed despite fossil claim file"
+    );
+    assert!(!wt.path.exists());
+    assert!(
+        claim_path.exists(),
+        "claim file itself untouched by stop-use GC"
+    );
 }
 
 #[test]

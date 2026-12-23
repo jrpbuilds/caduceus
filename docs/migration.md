@@ -139,3 +139,61 @@ installs may keep their `caduceus:` section in that file; move or copy
 the section to `~/.config/caduceus/config.yaml`, or point
 `CADUCEUS_CONFIG` at the existing file. `caduceus setup` writes a fresh
 standalone config and leaves the old file untouched.
+
+## Issue-store stop-use and schema inventory (Phase 6, 3.0)
+
+The issue queue store is removed in two releases. This release
+(stop-use, P6-3a, #957) makes the daemon ignore it: the tick no
+longer opens the issue queue store, dispositions leftover issue
+entries, reaps or quarantines `claims/` files, or consults
+`claims/` files in worktree GC. The next release (drop, P6-3b,
+#958) bumps the schema and drops the queue tables; after that
+bump an older binary refuses the store (point of no return,
+stated again in that release's notes).
+
+### Live schema inventory
+
+SQLite store (`state.db`, `schema_version` = 12; SCHEMA_VERSION
+in `src/state/store.rs`):
+
+| Table | P6-3a (stop-use) | P6-3b (drop) |
+| --- | --- | --- |
+| `schema_version` | unchanged (12) | bumped |
+| `queue_entries` | ignored by the daemon tick | dropped |
+| `claims` | ignored (created at open; the current binary never writes it) | dropped |
+| `checkpoints` | keeper | keeper |
+| `circuit_state` | keeper | keeper |
+| `leases` | keeper | keeper |
+| `state_meta` | keeper | keeper |
+| `oci_runs` (+ indexes) | keeper | keeper |
+| `review_queue_entries` | keeper | keeper |
+| `review_state` | keeper | keeper |
+| `review_history` | keeper | keeper |
+| `review_ci_rejections` | keeper | keeper |
+
+File side (JSON backend): `state.json` (queue envelope version
+2) is no longer opened by the tick; `claims/` claim files
+(version 1) are left exactly as they are — operators may delete
+the directory once the drop release has shipped. `review-claims/`
+is keeper surface and unaffected.
+
+Operator surfaces: `caduceus status` and the `caduceus queue`
+CLI still read the ignored tables in this release; the queue
+CLI surface is deleted with the drop. The `migrate-state`
+backend migrator is unchanged here; its queue arms are deleted
+in the drop.
+
+### Rollback
+
+Stop-use stores remain openable by the pre-stop-use binary:
+the schema version and DDL are identical (pinned by
+`tests/state/rollback_open_test.rs`). After the P6-3b bump,
+older binaries refuse the higher schema version.
+
+### Fixture provenance
+
+Compatibility fixtures live under `tests/fixtures/state/`
+(`pre-n/`, `n-era/`, `n-era-investigation/`), each with an
+`ORIGIN.md` recording how the artifacts were produced. The
+P6-3b upgrade rehearsal replays these plus a copied
+current-version database.

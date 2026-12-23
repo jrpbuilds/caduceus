@@ -25,7 +25,6 @@ use crate::infra::config::Config;
 use crate::infra::error::{CaduceusError, CaduceusResult};
 use crate::scheduler::circuit::CircuitStore;
 use crate::state::meta::{CadenceGate, MetaStore, TickOutcome};
-use crate::state::queue::StateStore;
 use crate::worktree::GitRunner;
 
 /// Result of [`discover_and_poll`]: either the tick already
@@ -45,7 +44,6 @@ pub(super) async fn discover_and_poll(
     gate: &CadenceGate,
     meta: &MetaStore,
     now: DateTime<Utc>,
-    _store: &Arc<StateStore>,
 ) -> CaduceusResult<DiscoverOutcome> {
     // 4. Build the GitHub client and discover watched repos.
     let client: Arc<Client> = Arc::clone(services.github.inner());
