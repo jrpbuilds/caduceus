@@ -15,7 +15,7 @@
 //! - Infrastructure → backoff requeue (Queued, attempts unchanged,
 //!   `next_attempt_at` set);
 //! - the ISSUE-side fourth route (AC2): `HeadShaUnavailable` arriving
-//!   at `handle_infra_or_retry` skips the issue entry instead of
+//!   the issue router skips the issue entry instead of
 //!   routing to NeedsAttention.
 
 use std::path::PathBuf;
@@ -329,69 +329,4 @@ async fn infrastructure_requeues_with_backoff() {
         .as_deref()
         .unwrap_or_default()
         .contains("GitHub transport error"));
-}
-
-// ---------------------------------------------------------------------------
-// AC2: the ISSUE-side fourth route also skips on HeadShaUnavailable
-// ---------------------------------------------------------------------------
-
-use caduceus::daemon::tick::awaiting_review::handle_infra_or_retry_for_tests;
-use caduceus::issue::IssueKey;
-use caduceus::queue::Phase;
-use caduceus::state::queue::StateStore;
-
-fn seed_issue_guard(
-    state_dir: &std::path::Path,
-) -> (
-    Arc<StateStore>,
-    IssueKey,
-    caduceus::daemon::orchestration::ActiveRunGuard,
-) {
-    let store = Arc::new(StateStore::open(state_dir).expect("issue store opens"));
-    let key = IssueKey::parse("owner/repo#1").unwrap();
-    store
-        .enqueue(&key, caduceus::queue::TicketType::Code, false)
-        .expect("enqueue issue");
-    let eligible = store
-        .acquire_next("RUN-1", std::process::id(), chrono::Utc::now())
-        .expect("acquire")
-        .expect("eligible issue entry");
-    let guard = caduceus::daemon::orchestration::ActiveRunGuard::new(
-        eligible.claim,
-        store.clone(),
-        PathBuf::from("/dev/null"),
-        key.clone(),
-    );
-    (store, key, guard)
-}
-
-#[tokio::test]
-async fn issue_router_skips_on_head_sha_unavailable() {
-    let state_dir = tempdir("issue-skip-head-sha");
-    let cfg = cfg(&state_dir);
-    let (store, key, mut guard) = seed_issue_guard(&state_dir);
-
-    let err = CaduceusError::HeadShaUnavailable {
-        sha: "b".repeat(40),
-    };
-    let class = classify_error(&err);
-
-    let outcome = handle_infra_or_retry_for_tests(cfg, &mut guard, &err, class)
-        .await
-        .expect("dispatch");
-    assert_eq!(outcome, TickOutcome::Processed);
-
-    let entry = store
-        .snapshot()
-        .expect("snapshot")
-        .entry(&key)
-        .expect("entry")
-        .clone();
-    assert_eq!(entry.phase, Phase::Skipped);
-    assert_eq!(
-        entry.last_error.as_deref().unwrap_or_default(),
-        err.to_string(),
-        "skip reason must record the structured error verbatim"
-    );
-    assert!(entry.last_run_id.is_none());
 }

@@ -598,30 +598,6 @@ fn remove_refuses_when_daemon_lock_held() {
     );
 }
 
-#[test]
-fn bare_queue_defaults_to_list() {
-    let dir = tempdir("queue-bare-list");
-    // Empty issue queue is fine — bare queue should still succeed.
-    let config_path = dir.join("config.yaml");
-    let yaml = format!(
-        "caduceus:\n  state_dir: \"{}\"\n  worker_command:\n    - \"python3\"\n    - \"{}/bridge.py\"\n  reduced_containment_acknowledged: true\n",
-        dir.display(),
-        dir.display()
-    );
-    fs::write(&config_path, yaml).unwrap();
-    // Seed an empty JSON queue so StateStore::open succeeds.
-    let _ = caduceus::queue::StateStore::open(&dir).unwrap();
-    let output = Command::new(env!("CARGO_BIN_EXE_caduceus"))
-        .env("CADUCEUS_CONFIG", &config_path)
-        .args(["queue"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output()
-        .unwrap();
-    assert_success(&output);
-}
-
 fn seed_needs_attention(store: &ReviewStore, repository: &RepositoryId, pr: u64, sha: &str) {
     store.enqueue_review(&target(repository, pr, sha)).unwrap();
     let claimed = store

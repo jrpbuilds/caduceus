@@ -6,11 +6,11 @@
 //! The rejection contract cannot ship an actual earlier binary in a
 //! test, so it is pinned structurally: the same code path an earlier
 //! binary takes on legacy state (newer-version gate) is exercised
-//! with a further-future version (JSON v3, SQLite v99). An earlier
-//! binary has `QUEUE_FILE_VERSION = 1` / `SCHEMA_VERSION = 7`, so
-//! Legacy state (2 / 8) hits exactly those branches.
+//! with a further-future version (SQLite v99). An earlier binary
+//! has `SCHEMA_VERSION = 7`, so a current store hits exactly that
+//! branch. (The JSON queue backend and its version gate were
+//! deleted in P6-3b, #958.)
 
-use caduceus::queue::{parse_queue_state, StateStore, QUEUE_FILE_VERSION};
 use caduceus::store::{open, sqlite_migration_chain, SCHEMA_VERSION};
 use rusqlite::Connection;
 use std::fs;
@@ -41,36 +41,6 @@ CREATE TABLE circuit_state (scope TEXT NOT NULL, scope_id TEXT NOT NULL, state T
 CREATE TABLE leases (issue_key TEXT PRIMARY KEY, owner_id TEXT NOT NULL, fencing_token INTEGER NOT NULL, expires_at INTEGER NOT NULL, state TEXT NOT NULL CHECK(state IN ('held', 'released', 'expired')));
 CREATE TABLE oci_runs (run_id TEXT PRIMARY KEY, container_id TEXT, state TEXT NOT NULL, engine TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL, daemon_id TEXT NOT NULL, issue_id TEXT NOT NULL, worker_command_sha256 TEXT NOT NULL);
 ";
-
-#[test]
-fn pre_295_json_state_parses_as_v2_in_place() {
-    let dir = temp_dir("json-v1");
-    let state_path = dir.join("state.json");
-    fs::write(
-        &state_path,
-        r#"{"version":1,"entries":{"owner/repo#1":{"key":{"owner":"owner","repo":"repo","number":1},"phase":"queued","ticket_type":"code","attempts":0,"last_error":null,"last_run_id":null,"next_attempt_at":null,"finalization":null,"queued_at":"2026-01-01T00:00:00Z","updated_at":"2026-01-01T00:00:00Z","generation":1}}}"#,
-    )
-    .unwrap();
-
-    // The parse seam upgrades in place.
-    let parsed = parse_queue_state(&fs::read_to_string(&state_path).unwrap()).unwrap();
-    assert_eq!(parsed.version, QUEUE_FILE_VERSION);
-    assert_eq!(parsed.entries.len(), 1);
-
-    // The real store-open path also accepts the earlier file.
-    let store = StateStore::open(&dir).expect("open store on v1 file");
-    let snap = store.snapshot().unwrap();
-    assert_eq!(snap.version, QUEUE_FILE_VERSION);
-    assert!(snap.entries.contains_key("owner/repo#1"));
-
-    // Parse is pure: the file on disk is NOT rewritten by the load.
-    let on_disk = fs::read_to_string(&state_path).unwrap();
-    assert!(
-        on_disk.contains(r#""version":1"#),
-        "parse must not rewrite the file; got: {on_disk}"
-    );
-    let _ = fs::remove_dir_all(&dir);
-}
 
 #[test]
 fn pre_295_sqlite_v7_opens_and_migrates_to_v8() {
@@ -122,30 +92,8 @@ fn pre_295_sqlite_v7_opens_and_migrates_to_v8() {
 
 #[test]
 fn pre_295_binary_rejection_is_structural() {
-    // JSON: the newer-version branch keys on state.version >
-    // QUEUE_FILE_VERSION. An earlier binary (QUEUE_FILE_VERSION = 1)
-    // hits exactly this branch on a legacy v2 state.json; we pin the
-    // branch with version 3.
-    let bad = r#"{"version":3,"entries":{}}"#;
-    let err = parse_queue_state(bad).expect_err("v3 rejected");
-    match err {
-        caduceus::error::CaduceusError::StoreVersionUnsupported {
-            backend,
-            found,
-            supported,
-            ref guidance,
-            ..
-        } => {
-            assert_eq!(backend, "json");
-            assert_eq!(found, 3);
-            assert_eq!(supported, 2);
-            assert!(guidance.contains("NEWER"));
-        }
-        other => panic!("expected StoreVersionUnsupported; got: {other:?}"),
-    }
-
-    // SQLite: same shape — a version-99 db hits the same gate a
-    // earlier binary (SCHEMA_VERSION = 7) would hit on a current db.
+    // SQLite: a version-99 db hits the same gate an earlier binary
+    // (SCHEMA_VERSION = 7) would hit on a current db.
     let dir = temp_dir("sqlite-future");
     let db_path = dir.join("state.db");
     {

@@ -28,9 +28,6 @@ use nix::sys::signal::{kill, Signal};
 use nix::unistd::Pid;
 
 use caduceus::meta::{RateLimitObservation, StateMeta, TickOutcome, META_VERSION};
-use caduceus::queue::{
-    serialize_queue_state, Phase, QueueEntry, QueueState, TicketType, QUEUE_FILE_VERSION,
-};
 use caduceus::IssueKey;
 #[path = "../fixtures/mod.rs"]
 mod fixtures;
@@ -79,31 +76,23 @@ fn write_config(state_dir: &Path, worker_script: &Path, poll_interval_seconds: u
 /// acquire it and spawn the worker through the canonical
 /// supervisor path.
 fn seed_queued(state_dir: &Path, k: &IssueKey) {
-    let mut entries = BTreeMap::new();
-    let e = QueueEntry {
-        key: k.clone(),
-        phase: Phase::Queued,
-        ticket_type: TicketType::Code,
-        attempts: 0,
-        last_error: None,
-        last_run_id: None,
-        next_attempt_at: None,
-        finalization: None,
-        queued_at: Utc::now(),
-        updated_at: Utc::now(),
-        blocked_source: None,
-        blocked_recovery_hint: None,
-        generation: 1,
-    };
-    entries.insert(k.display_key(), e);
-    let body = serialize_queue_state(&QueueState {
-        version: QUEUE_FILE_VERSION,
-        entries,
+    // Fossil queue state: ignored by the daemon since P6-3b.
+    let body = serde_json::json!({
+        "version": 2,
+        "entries": {
+            k.display_key(): {
+                "key": {"owner": k.owner, "repo": k.repo, "number": k.number},
+                "phase": "queued", "ticket_type": "code", "attempts": 0,
+                "last_error": null, "last_run_id": null, "next_attempt_at": null,
+                "finalization": null,
+                "queued_at": "2026-01-01T00:00:00Z", "updated_at": "2026-01-01T00:00:00Z",
+                "generation": 1, "blocked_source": null, "blocked_recovery_hint": null
+            }
+        }
     })
-    .expect("serialize");
+    .to_string();
     fs::write(state_dir.join("state.json"), body).expect("write state");
 }
-
 /// Seed `state_meta.json` with a fresh `last_tick_finished` so
 /// the cadence gate's `last + poll_interval > now` check fires
 /// and the tick returns `SkippedCadence` without polling
@@ -236,81 +225,6 @@ fn idle_sigterm_exits_zero() {
     assert!(
         status.success(),
         "expected exit 0 on idle SIGTERM; got {status:?}"
-    );
-}
-
-// Direct requeue-without-retry-increment contract. The
-// `tick::tick` API requires a real GitHub client and a real
-// git runner, so the subprocess path is impractical for an
-// end-to-end cancellation test. We pin the contract at the
-// `ActiveRunGuard::finish_cancelled` boundary by setting up a
-// claim, calling the guard's requeue path, and reading the
-// resulting state file.
-//
-// The supervisor's own TERM-to-KILL escalation is covered
-// by `tests/worker/worker_parent_death_test.rs::terminate_frame_kills_long_running_worker`.
-// That suite is the canonical coverage for the supervisor's
-// TERM-to-KILL grace window; this file's role is the daemon
-// signal handler + the orchestrator's requeue shape, both
-// of which the subprocess signal tests above + this unit
-// test cover.
-#[test]
-fn finish_cancelled_requeues_without_retry_increment() {
-    use caduceus::orchestration::ActiveRunGuard;
-    use caduceus::queue::ClaimToken;
-
-    let dir = tempdir("finish-cancelled-direct");
-    let state_dir: PathBuf = dir.clone();
-    // Bootstrap the StateStore so the claim machinery is
-    // available.
-    let store = caduceus::queue::StateStore::open(&state_dir).expect("store");
-    let k = key("owner", "repo", 9);
-    store.enqueue(&k, TicketType::Code, false).expect("enqueue");
-    // Acquire the claim so the entry is `InProgress` with a
-    // known run_id. The claims directory is created by the
-    // StateStore at open time; we read it back from the store.
-    let claim = store
-        .acquire_next("RUNDIRECT", std::process::id(), Utc::now())
-        .expect("acquire")
-        .expect("acquired");
-    // Re-derive the matching ClaimToken from the same digest
-    // the StateStore used. `for_test` is the production
-    // test-only path for "I already have a claim file, give
-    // me a matching token without going through
-    // `acquire_next` again."
-    let claims_dir = state_dir.join("claims");
-    let run_id = claim.claim.run_id().to_string();
-    let digest = caduceus::queue::display_digest(&k.display_key());
-    let token = ClaimToken::for_test(claims_dir, &digest, &run_id);
-    let log_path = state_dir.join("processor.log");
-    let mut guard = ActiveRunGuard::new(token, std::sync::Arc::new(store), log_path, k.clone());
-
-    // Drive the canonical cancel requeue path. The
-    // `finish_cancelled` implementation calls
-    // `requeue_infrastructure` which preserves `attempts` and
-    // bumps `next_attempt_at` to `now`. Since this is a
-    // synthetic test seam without an attached worktree, the
-    // teardown branch is a no-op.
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .expect("runtime");
-    rt.block_on(async { guard.finish_cancelled().await })
-        .expect("finish_cancelled");
-
-    // Read the entry back: it must be `Queued` with the same
-    // attempts count as before the cancel.
-    let body = fs::read_to_string(state_dir.join("state.json")).expect("state.json");
-    let parsed: QueueState = serde_json::from_str(&body).expect("parse state.json");
-    let entry = parsed.entry(&k).expect("entry present");
-    assert_eq!(entry.phase, Phase::Queued, "operator cancel requeues");
-    assert_eq!(
-        entry.attempts, 0,
-        "operator cancel must not increment retry budget"
-    );
-    assert!(
-        entry.last_run_id.is_none(),
-        "claim must be released after cancel"
     );
 }
 

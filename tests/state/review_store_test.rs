@@ -18,7 +18,6 @@ use caduceus::review::{
     ExecutionStatus, PublicationState, RepositoryId, Review, ReviewResult, ReviewState,
     ReviewTarget, Verdict, REVIEW_SCHEMA_VERSION,
 };
-use caduceus::state::queue::StateStore;
 use caduceus::state::review::{
     parse_review_history, parse_review_queue_state, parse_review_state_map, review_queue_key,
     review_state_key, serialize_review_history, serialize_review_queue_state,
@@ -1278,28 +1277,29 @@ fn sqlite_unknown_version_rejected_and_v7_migrates() {
 }
 
 // ---------------------------------------------------------------------------
-// Part 5 — cross-backend: JSON side files never collide with issue queue
+// Part 5 — cross-backend: JSON side files ignore legacy issue fossils
 // ---------------------------------------------------------------------------
 
 #[test]
-fn json_review_files_are_siblings_of_state_json() {
+fn json_review_files_ignore_legacy_issue_fossils() {
     let dir = tempdir("rv-siblings");
+    // Legacy issue-queue fossils from a pre-P6-3b binary: the review
+    // store must ignore them (never read, modify, or reap).
+    let claims = dir.join("claims");
+    fs::create_dir_all(&claims).unwrap();
+    let fossil = claims.join("legacy.claim");
+    fs::write(&fossil, b"legacy").unwrap();
+    fs::write(dir.join("state.json"), b"{}").unwrap();
     {
         let review = ReviewStore::open(&dir).unwrap();
-        let _issue = StateStore::open(&dir).unwrap();
-        // A mutation materialises the review sidecar files (an empty
-        // file is absent, same convention as state.json).
+        // A mutation materialises the review sidecar files.
         review.enqueue_review(&sample_target()).unwrap();
     }
     assert!(dir.join("review_queue.json").is_file());
     assert!(dir.join("review_state.json").is_file());
     assert!(dir.join("review.lock").is_file());
     assert!(dir.join("review-claims").is_dir());
-    // The issue queue's own surfaces are untouched (its lock/claims
-    // materialise lazily, same convention).
-    assert!(dir.join("claims").is_dir());
-    // The review store's files do not confuse the issue store…
-    let issue = StateStore::open(&dir).unwrap();
-    assert_eq!(issue.snapshot().unwrap().entries.len(), 0);
+    assert_eq!(fs::read(&fossil).unwrap(), b"legacy");
+    assert_eq!(fs::read(dir.join("state.json")).unwrap(), b"{}");
     let _ = fs::remove_dir_all(&dir);
 }

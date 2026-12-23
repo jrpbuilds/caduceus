@@ -128,11 +128,6 @@ pub enum Command {
     /// envelopes are the whole configuration; see
     /// `review::engine::worker_run`.
     WorkerRun,
-    /// Inspect or mutate the issue queue (`show` is the default).
-    Queue {
-        #[command(subcommand)]
-        action: Option<QueueAction>,
-    },
     /// Inspect or mutate the review queue (`list` is the default).
     Review {
         #[command(subcommand)]
@@ -140,14 +135,11 @@ pub enum Command {
     },
     /// Migrate legacy queue state into the current schema.
     MigrateState {
-        /// Path to the legacy state directory.
-        #[arg(long)]
-        from: Option<std::path::PathBuf>,
         /// Report what would change without modifying anything.
         #[arg(long, default_value_t = false)]
         dry_run: bool,
         /// Migrate to the SQLite state store.
-        #[arg(long, default_value_t = false, conflicts_with = "from")]
+        #[arg(long, default_value_t = false)]
         to_sqlite: bool,
         /// Rebuild the SQLite store with auto_vacuum=INCREMENTAL.
         #[arg(long, default_value_t = false, conflicts_with_all = ["from", "to_sqlite", "full_vacuum"])]
@@ -178,73 +170,5 @@ configuration untouched."
         /// Keep printing lines as they are appended (Ctrl-C stops).
         #[arg(long, short = 'f')]
         follow: bool,
-    },
-}
-
-/// Nested subcommand for `caduceus queue`.
-#[derive(Debug, Subcommand)]
-pub enum QueueAction {
-    /// Move a terminal entry back to `Queued`.
-    Reset {
-        /// `owner/repo#number` identifier (validated by `issue::IssueKey`).
-        issue: String,
-        /// Print the planned change without applying it.
-        #[arg(long, default_value_t = false)]
-        dry_run: bool,
-        /// Print machine-readable JSON instead of the human summary.
-        #[arg(long, default_value_t = false)]
-        json: bool,
-        /// Drop the persisted `FinalizationCheckpoint` along with
-        /// the run-tracking fields. By default the checkpoint is
-        /// preserved so a follow-up tick resumes from the saved
-        /// branch / PR. When this flag is set, the CLI surfaces
-        /// the branch / PR in a warning so the operator can
-        /// reconcile manually; the daemon never deletes the
-        /// remote branch or PR itself.
-        #[arg(long, default_value_t = false)]
-        force_finalization_reset: bool,
-    },
-    /// Create a new generation for an issue (reopen or reprocess).
-    /// Increments the generation counter and moves the entry to
-    /// `Queued` if it was in a terminal phase.
-    Reprocess {
-        /// `owner/repo#number` identifier.
-        issue: String,
-        /// Print the planned change without applying it.
-        #[arg(long, default_value_t = false)]
-        dry_run: bool,
-        /// Print machine-readable JSON instead of the human summary.
-        #[arg(long, default_value_t = false)]
-        json: bool,
-    },
-    /// List queue entries, or print full detail for one entry.
-    Show {
-        /// Optional `owner/repo#number` identifier; when omitted
-        /// every entry is listed as a table.
-        issue: Option<String>,
-        /// Print machine-readable JSON instead of the human summary.
-        #[arg(long, default_value_t = false)]
-        json: bool,
-    },
-    /// Remove a queue entry entirely.
-    ///
-    /// Drops only the queue entry: the worktree, claim file, remote
-    /// branch, and PR are left for the reaper / `worktree-gc` and
-    /// are never touched. Refuses `InProgress`, `AwaitingReview`,
-    /// and `Done` by default; `--force` relaxes the phase guard only
-    /// (an active claim file is always refused).
-    Remove {
-        /// `owner/repo#number` identifier (validated by `issue::IssueKey`).
-        issue: String,
-        /// Print the planned change without applying it.
-        #[arg(long, default_value_t = false)]
-        dry_run: bool,
-        /// Print machine-readable JSON instead of the human summary.
-        #[arg(long, default_value_t = false)]
-        json: bool,
-        /// Relax the phase guard (allow `InProgress`, `AwaitingReview`,
-        /// `Done`). The active-claim-file guard is never relaxable.
-        #[arg(long, default_value_t = false)]
-        force: bool,
     },
 }

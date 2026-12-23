@@ -1,6 +1,6 @@
 //! Unit tests for the checkpoint persistence functions.
 
-use caduceus::queue::FinalizationStage;
+use caduceus::state::checkpoints::FinalizationStage;
 use caduceus::state::checkpoints::{
     checkpoint_for_run, delete_checkpoints_for_run, delete_checkpoints_for_run_in,
     last_checkpoint_for_run, persist_checkpoint, CheckpointRow,

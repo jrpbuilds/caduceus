@@ -65,9 +65,7 @@ pub use crate::runtime::audit;
 
 // State re-exports ---------------------------------------------------------
 pub use crate::state::meta;
-pub use crate::state::migrate;
 pub use crate::state::migrate_to_sqlite;
-pub use crate::state::queue;
 pub use crate::state::retention;
 pub use crate::state::store;
 
@@ -80,17 +78,15 @@ pub use crate::daemon::tick;
 // Bounded symbol re-exports.
 
 pub use crate::daemon::orchestration::{
-    ActiveRunGuard, Clock, FailureClass, FinishOutcome, Git, GithubClient, Services, SystemClock,
+    Clock, FailureClass, Git, GithubClient, Services, SystemClock,
 };
 pub use crate::github::issue::{IssueDetail, IssueKey};
 pub use crate::infra::error::{CaduceusError, CaduceusResult};
 pub use crate::repo::review_worktree::ReviewWorktree as RepoReviewWorktree;
 pub use crate::repo::worktree::Worktree as RepoWorktree;
 pub use crate::scheduler::{Admission, CircuitStore, Pool, PoolState};
-pub use crate::state::queue::{
-    ClaimToken, ClaimedEntry, DaemonLock, EnqueueOutcome, FinalizationCheckpoint,
-    FinalizationStage, Phase, QueueEntry, QueueState, ResetOutcome, StateStore, TicketType,
-};
+pub use crate::state::DaemonLock;
+pub use crate::worker::prompt::TicketType;
 pub use crate::worker::WorkerResult;
 pub use crate::worktree::{
     create as create_worktree, find_main_clone, remove as remove_worktree, GitOutput, GitRunner,

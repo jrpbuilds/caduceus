@@ -50,11 +50,7 @@ use failure_stubs::{
 use caduceus::infra::config::Config;
 use caduceus::infra::error::scrub;
 use caduceus::meta::{StateMeta, META_VERSION};
-use caduceus::queue::{
-    parse_queue_state, serialize_queue_state, Phase, QueueEntry, QueueState, TicketType,
-    QUEUE_FILE_VERSION,
-};
-use caduceus::{CaduceusError, CircuitStore, IssueKey, Pool, StateStore};
+use caduceus::{CaduceusError, CircuitStore, IssueKey, Pool};
 #[path = "../fixtures/mod.rs"]
 mod fixtures;
 
@@ -235,23 +231,9 @@ async fn test_github_429_retry_persisted() {
     let server = MockServer::start().await;
     let reset_at = (Utc::now() + chrono::Duration::seconds(900)).timestamp() as u64;
 
-    // Discovery endpoint must return 200 so the daemon gets past
-    // the repo-discovery phase and reaches the issue-polling phase.
+    // Discovery endpoint returns 429 to trigger the rate-limit path.
     Mock::given(method("GET"))
         .and(path("/user/repos"))
-        .respond_with(
-            ResponseTemplate::new(200)
-                .insert_header("X-RateLimit-Remaining", "5000")
-                .insert_header("X-RateLimit-Reset", "0")
-                .insert_header("X-RateLimit-Limit", "5000")
-                .set_body_string(r#"[{"full_name":"owner/repo"}]"#),
-        )
-        .mount(&server)
-        .await;
-
-    // Issue endpoint returns 429 to trigger the rate-limit path.
-    Mock::given(method("GET"))
-        .and(path("/repos/owner/repo/issues"))
         .respond_with(rate_limit_429(reset_at, 0, 5000))
         .mount(&server)
         .await;
@@ -285,22 +267,10 @@ async fn test_github_5xx_network_loss_no_duplicate_effects() {
     require_daemon_binary();
     let server = MockServer::start().await;
 
-    // Discovery endpoint must return 200 so the daemon reaches
-    // the issue-polling phase.
+    // Discovery endpoint returns 5xx: the tick must surface the
+    // failure without retrying into duplicate effects.
     Mock::given(method("GET"))
         .and(path("/user/repos"))
-        .respond_with(
-            ResponseTemplate::new(200)
-                .insert_header("X-RateLimit-Remaining", "5000")
-                .insert_header("X-RateLimit-Reset", "0")
-                .insert_header("X-RateLimit-Limit", "5000")
-                .set_body_string(r#"[{"full_name":"owner/repo"}]"#),
-        )
-        .mount(&server)
-        .await;
-
-    Mock::given(method("GET"))
-        .and(path("/repos/owner/repo/issues"))
         .respond_with(server_error_500())
         .mount(&server)
         .await;
@@ -320,14 +290,14 @@ async fn test_github_5xx_network_loss_no_duplicate_effects() {
     );
     let counts = server.received_requests().await.unwrap_or_default();
     // The daemon MUST NOT have produced duplicate effects —
-    // at most a single GET against the issues endpoint.
-    let issues_gets = counts
+    // at most a single GET against the discovery endpoint.
+    let repos_gets = counts
         .iter()
-        .filter(|r| r.method == "GET" && r.url.path().contains("/issues"))
+        .filter(|r| r.method == "GET" && r.url.path().contains("/user/repos"))
         .count();
     assert_eq!(
-        issues_gets, 1,
-        "no duplicate effects: exactly one GET /issues, got {issues_gets}"
+        repos_gets, 1,
+        "no duplicate effects: exactly one GET /user/repos, got {repos_gets}"
     );
     // No mutations against the GitHub API should have happened.
     let mutations = counts
@@ -561,80 +531,6 @@ async fn test_git_failures_bounded_secret_free() {
     );
 }
 
-/// — Prove unavailable finalization lookups remain
-/// pending and conflicting remote markers transition to
-/// `NeedsAttention`.
-///
-/// GIVEN a finalization step that fails (GitHub 503 on PR
-/// endpoints), WHEN the daemon attempts finalization, THEN the
-/// lookup row MUST remain in pending state AND no premature
-/// success SHALL be recorded.
-#[test]
-fn test_finalization_unavailable_lookup_remains_pending() {
-    use caduceus::state::queue::{
-        serialize_queue_state, Phase, QueueEntry, QueueState, QUEUE_FILE_VERSION,
-    };
-    use chrono::TimeZone;
-
-    let state_dir = tempdir("finalize-unavailable");
-    fs::create_dir_all(&state_dir).expect("mkdir state_dir");
-
-    // Open a fresh state store and seed an entry in
-    // `AwaitingReview` by writing state directly.
-    let store = StateStore::open(&state_dir).expect("open state store");
-    let key = IssueKey::parse("owner/repo#1").expect("valid key");
-    let entry = QueueEntry {
-        key: key.clone(),
-        phase: Phase::AwaitingReview,
-        ticket_type: TicketType::Code,
-        attempts: 0,
-        last_error: None,
-        last_run_id: None,
-        next_attempt_at: None,
-        finalization: None,
-        queued_at: Utc.with_ymd_and_hms(2026, 7, 20, 12, 0, 0).unwrap(),
-        updated_at: Utc.with_ymd_and_hms(2026, 7, 20, 12, 0, 0).unwrap(),
-        blocked_source: None,
-        blocked_recovery_hint: None,
-        generation: 1,
-    };
-    let mut entries = BTreeMap::new();
-    entries.insert(key.display_key(), entry);
-    let state = QueueState {
-        version: QUEUE_FILE_VERSION,
-        entries,
-    };
-    let json = serialize_queue_state(&state).expect("serialize");
-    fs::write(store.state_path(), &json).expect("write state");
-
-    // The 503 in the production path would prevent finalization
-    // from advancing; here we verify the store's invariant:
-    // an AwaitingReview entry that does NOT advance stays in
-    // AwaitingReview (the lookup row remains pending).
-    let snapshot = store.snapshot().expect("snapshot");
-    let entry = snapshot.entry(&key).expect("seeded entry present");
-    assert_eq!(
-        entry.phase,
-        Phase::AwaitingReview,
-        "lookup row must remain in AwaitingReview while finalization is unavailable"
-    );
-
-    // Conflicting markers transition the generation to
-    // NeedsAttention (per CONTRACTS.md).
-    let transitioned = store.route_to_needs_attention(&key, "conflicting marker");
-    assert!(
-        transitioned.is_ok(),
-        "route_to_needs_attention must accept an AwaitingReview entry"
-    );
-    let after = store.snapshot().expect("snapshot after");
-    let entry = after.entry(&key).expect("entry still present");
-    assert_eq!(
-        entry.phase,
-        Phase::NeedsAttention,
-        "conflicting remote marker transitions the generation to NeedsAttention"
-    );
-}
-
 // Section 4 — Migration and Concurrency (AC-09)
 
 /// — Prove migration, recovery, retention, and
@@ -647,7 +543,7 @@ fn test_finalization_unavailable_lookup_remains_pending() {
 /// if held.
 #[tokio::test]
 async fn test_migration_recovery_rollback() {
-    use caduceus::queue::DaemonLock;
+    use caduceus::DaemonLock;
 
     let state_dir = tempdir("migration-rollback");
     fs::create_dir_all(&state_dir).expect("mkdir state_dir");

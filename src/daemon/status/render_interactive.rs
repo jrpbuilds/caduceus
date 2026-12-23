@@ -53,24 +53,6 @@ pub(super) fn render_human_interactive(
                     &format!("    {}", display::paint(style, display::RED, message)),
                 );
             }
-            StatusDiagnostic::CorruptQueue { path, message } => {
-                display::push_labelled(
-                    &mut out,
-                    style,
-                    width,
-                    2,
-                    "state.json corrupt",
-                    &path.display().to_string(),
-                    Some(display::RED),
-                );
-                display::push_row_line(
-                    &mut out,
-                    style,
-                    width,
-                    4,
-                    &format!("    {}", display::paint(style, display::RED, message)),
-                );
-            }
         }
         return out;
     }
@@ -204,19 +186,6 @@ pub(super) fn render_human_interactive(
             );
         }
     }
-    out.push_str("  phases:\n");
-    for (label, count) in &report.phases {
-        let glyph = display::phase_glyph(style, label);
-        let marker = if glyph.is_empty() {
-            String::new()
-        } else {
-            format!("{glyph} ")
-        };
-        out.push_str(&format!(
-            "    {marker}{label}: {}\n",
-            display::paint_opt(style, display::phase_color(label), &count.to_string())
-        ));
-    }
     out.push_str("  review phases:\n");
     for (label, count) in &report.review_phases {
         let glyph = display::phase_glyph(style, label);
@@ -242,20 +211,6 @@ pub(super) fn render_human_interactive(
             );
         }
     }
-    let head = if let Some(head) = &report.next_head {
-        Some(head.clone())
-    } else {
-        report.next_head_earliest_eligibility.map(|earliest| {
-            format!(
-                "(all backed off) earliest eligibility = {}",
-                earliest.to_rfc3339()
-            )
-        })
-    };
-    match head {
-        Some(head) => display::push_labelled(&mut out, style, width, 2, "next head", &head, None),
-        None => out.push_str("  next head: -\n"),
-    }
     if report.live_workers.is_empty() {
         out.push_str("  live workers: (none)\n");
     } else {
@@ -276,53 +231,6 @@ pub(super) fn render_human_interactive(
                 w.transcript_path.display()
             );
             display::push_row_line(&mut out, style, width, 6, &line);
-        }
-    }
-    if !report.blocked_issues.is_empty() {
-        out.push_str("  blocked issues:\n");
-        for entry in &report.blocked_issues {
-            let glyph = display::phase_glyph(style, "needs_attention");
-            let marker = if glyph.is_empty() {
-                String::new()
-            } else {
-                format!("{glyph} ")
-            };
-            out.push_str(&format!("    - {marker}{}\n", entry.issue_key));
-            display::push_labelled(
-                &mut out,
-                style,
-                width,
-                6,
-                "source",
-                &entry.blocked_source,
-                None,
-            );
-            // The reason line is informational; an entry can legitimately
-            // lack `last_error`, so we fall back to `-` to keep the section
-            // shape stable (mirrors the plain renderer).
-            let reason = if entry.last_error.is_empty() {
-                "-".to_string()
-            } else {
-                entry.last_error.clone()
-            };
-            display::push_labelled(
-                &mut out,
-                style,
-                width,
-                6,
-                "reason",
-                &reason,
-                Some(display::YELLOW),
-            );
-            display::push_labelled(
-                &mut out,
-                style,
-                width,
-                6,
-                "recovery",
-                &entry.blocked_recovery_hint,
-                None,
-            );
         }
     }
     if !report.recent_errors.is_empty() {

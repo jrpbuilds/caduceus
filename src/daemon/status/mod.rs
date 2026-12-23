@@ -1,4 +1,4 @@
-//! `caduceus status` reporter. Reads queue + metadata + heartbeats
+//! `caduceus status` reporter. Reads metadata + heartbeats
 //! through the normal resolution chain.
 //!
 //! The reporter is the orchestrator's only observability surface
@@ -19,9 +19,8 @@ pub mod render_plain;
 pub mod types;
 
 pub use self::build::{build_report, build_report_from_state, build_report_with_worker_arg};
-pub use self::collect::compute_next_head;
 pub use self::render::{render_human, render_human_styled, render_json, report};
 pub use self::types::{
-    BlockedEntry, DoctorStatus, LiveWorker, StatusDiagnostic, StatusReport,
-    HEARTBEAT_STALE_SECONDS, STATUS_SCHEMA_VERSION,
+    DoctorStatus, LiveWorker, StatusDiagnostic, StatusReport, HEARTBEAT_STALE_SECONDS,
+    STATUS_SCHEMA_VERSION,
 };

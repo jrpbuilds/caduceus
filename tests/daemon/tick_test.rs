@@ -277,9 +277,9 @@ use std::time::Duration;
 use caduceus::github::{Client, HttpCache};
 use caduceus::issue::IssueKey;
 use caduceus::orchestration::SystemClock;
-use caduceus::queue::DaemonLock;
 use caduceus::scheduler::{DrainConfig, Pool};
 use caduceus::worktree::{create as create_worktree, GitRunner, RepositoryInfo, Worktree};
+use caduceus::DaemonLock;
 use chrono::Utc;
 use tokio_util::sync::CancellationToken;
 use wiremock::matchers::{method, path};
@@ -1114,11 +1114,11 @@ async fn successful_tick_projects_next_allowed_poll_one_interval_ahead() {
 
 #[tokio::test]
 async fn tick_inner_retains_carried_task_and_ignores_issue_entries() {
-    // Loop-mode retention + P6-3a stop-use: a task already in the
-    // shared JoinSet must survive iterations untouched (not drained),
-    // while enqueued issue entries are ignored entirely — the tick
-    // never opens the issue queue store, never dispositions
-    // entries, and never reaps or quarantines `claims/` files.
+    // Loop-mode retention + P6-3b fossil-ignore: a task already in
+    // the shared JoinSet must survive iterations untouched (not
+    // drained), while legacy issue-queue fossils (`state.json`,
+    // `claims/`) are ignored entirely — the tick never reads,
+    // modifies, reaps, or quarantines them.
     // The carried task is a sentinel-blocked async task injected
     // directly into the set; assertions are on set membership +
     // the entries being untouched.
@@ -1172,20 +1172,19 @@ async fn tick_inner_retains_carried_task_and_ignores_issue_entries() {
     }
     cfg.api_base = server.uri();
 
-    let store = Arc::new(caduceus::queue::StateStore::open(&cfg.state_dir).expect("store opens"));
-    let key1 = IssueKey {
-        owner: "owner".to_string(),
-        repo: "r".to_string(),
-        number: 1,
+    // Fossil issue-queue state, as left by a pre-P6-3b binary: the
+    // tick must neither read nor modify these bytes.
+    let fossil_entry = |number: u64| {
+        format!(
+            r#"{{"key":{{"owner":"owner","repo":"r","number":{number}}},"phase":"queued","ticket_type":"code","attempts":0,"last_error":null,"last_run_id":null,"next_attempt_at":null,"finalization":null,"queued_at":"2026-01-01T00:00:00Z","updated_at":"2026-01-01T00:00:00Z","generation":1,"blocked_source":null,"blocked_recovery_hint":null}}"#
+        )
     };
-    let key2 = IssueKey {
-        owner: "owner".to_string(),
-        repo: "r".to_string(),
-        number: 2,
-    };
-    store
-        .enqueue(&key1, caduceus::queue::TicketType::Code, false)
-        .expect("enqueue issue 1");
+    let fossil1 = format!(
+        r#"{{"version":2,"entries":{{"owner/r#1":{}}}}}"#,
+        fossil_entry(1)
+    );
+    std::fs::create_dir_all(&cfg.state_dir).expect("state dir");
+    std::fs::write(cfg.state_dir.join("state.json"), &fossil1).expect("seed fossil state.json");
 
     // Seed a stale issue claim file (dead pid, ancient start):
     // stop-use means the tick neither reaps nor quarantines it.
@@ -1270,22 +1269,18 @@ async fn tick_inner_retains_carried_task_and_ignores_issue_entries() {
         1,
         "carried task retained; no issue worker dispatched"
     );
-    let snap = store.snapshot().expect("snapshot after iteration 1");
-    let e1 = snap.entry(&key1).expect("issue 1 entry");
     assert_eq!(
-        e1.phase,
-        caduceus::queue::Phase::Queued,
-        "issue 1 ignored by stop-use tick"
-    );
-    assert!(
-        e1.last_error.is_none(),
-        "issue 1 untouched (no disposition reason): {:?}",
-        e1.last_error
+        std::fs::read(cfg.state_dir.join("state.json")).expect("state.json survives"),
+        fossil1.as_bytes(),
+        "legacy state.json untouched by the tick (iteration 1)"
     );
 
-    store
-        .enqueue(&key2, caduceus::queue::TicketType::Code, false)
-        .expect("enqueue issue 2");
+    let fossil2 = format!(
+        r#"{{"version":2,"entries":{{"owner/r#1":{},"owner/r#2":{}}}}}"#,
+        fossil_entry(1),
+        fossil_entry(2)
+    );
+    std::fs::write(cfg.state_dir.join("state.json"), &fossil2).expect("seed fossil issue 2");
     let second = tokio::time::timeout(
         Duration::from_secs(30),
         caduceus::tick::tick_inner(
@@ -1310,17 +1305,10 @@ async fn tick_inner_retains_carried_task_and_ignores_issue_entries() {
         1,
         "carried task still retained; no worker dispatched for issue 2"
     );
-    let snap = store.snapshot().expect("snapshot after iteration 2");
-    let e2 = snap.entry(&key2).expect("issue 2 entry");
     assert_eq!(
-        e2.phase,
-        caduceus::queue::Phase::Queued,
-        "issue 2 ignored by stop-use tick"
-    );
-    assert!(
-        e2.last_error.is_none(),
-        "issue 2 untouched: {:?}",
-        e2.last_error
+        std::fs::read(cfg.state_dir.join("state.json")).expect("state.json survives"),
+        fossil2.as_bytes(),
+        "legacy state.json untouched by the tick (iteration 2)"
     );
 
     assert!(

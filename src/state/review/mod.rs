@@ -24,16 +24,16 @@
 //! `QUEUE_FILE_VERSION = 2` (see [`crate::state::store`]).
 //!
 //! Lock discipline: JSON mutations serialise on an exclusive `flock`
-//! of `<state_dir>/review.lock` — deliberately NOT the issue queue's
-//! `state.lock`, so the two failure domains never nest. Review claim
-//! files live under `<state_dir>/review-claims/` so the issue-queue
-//! reaper (which parses every `claims/*.claim` as an issue-shaped
-//! `ClaimFileBody`) never sees them.
+//! of `<state_dir>/review.lock`, so review and ticket failure
+//! domains never nest. Review claim files live under
+//! `<state_dir>/review-claims/`, separate from any legacy
+//! `claims/` files, so the two claim domains never mix.
 
 mod ci_rejections;
 mod claim;
 mod history;
 mod queue;
+pub mod reaper;
 mod state;
 
 use std::path::PathBuf;
@@ -51,6 +51,7 @@ pub use queue::{
     EnqueueReason, ReviewEnqueueOutcome, ReviewPhase, ReviewQueueEntry, ReviewQueueState,
     ReviewRemoveOutcome, ReviewReprocessOutcome, ReviewResetOutcome,
 };
+pub use reaper::{reap_stale_review_claims, ReapReport};
 pub(crate) use state::{
     load_ci_rejections_json, load_history_json, load_queue_json, load_state_map_json,
     persist_ci_rejections_sqlite, persist_history_sqlite, persist_queue_sqlite,

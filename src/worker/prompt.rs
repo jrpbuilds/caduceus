@@ -39,7 +39,7 @@ use std::path::{Path, PathBuf};
 
 use crate::github::issue::IssueDetail;
 use crate::infra::error::{CaduceusError, CaduceusResult};
-use crate::state::queue::TicketType;
+use serde::{Deserialize, Serialize};
 
 /// Maximum size of the encoded prompt file, in bytes.
 pub const MAX_PROMPT_BYTES: usize = 2 * 1024 * 1024;
@@ -403,4 +403,13 @@ fn ticket_type_label(t: TicketType) -> &'static str {
         TicketType::Code => "code",
         TicketType::Investigation => "investigation",
     }
+}
+
+/// Ticket kind selected by the trigger label.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[serde(deny_unknown_fields)]
+pub enum TicketType {
+    Code,
+    Investigation,
 }

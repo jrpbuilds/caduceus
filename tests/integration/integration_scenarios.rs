@@ -53,10 +53,6 @@ use wiremock::matchers::{method, path, query_param};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 use caduceus::meta::{StateMeta, META_VERSION};
-use caduceus::queue::{
-    parse_queue_state, serialize_queue_state, Phase, QueueEntry, QueueState, TicketType,
-    QUEUE_FILE_VERSION,
-};
 #[path = "../fixtures/mod.rs"]
 mod fixtures;
 
@@ -787,33 +783,24 @@ async fn test_scenario_7_finalization_awaiting_review_entry() {
     state.write_config(&worker, 3600, false);
     state.seed_past_tick();
 
-    // Seed a queue entry in AwaitingReview. The IssueKey
-    // canonicalizes the slug to lowercase, so we use the
-    // lowercase form here.
+    // Seed a fossil queue entry in AwaitingReview. The daemon
+    // ignores it entirely since P6-3b; the bytes must survive the
+    // tick untouched.
     let key = "octocat/hello-world#1".to_string();
-    let mut entries = BTreeMap::new();
-    let entry = QueueEntry {
-        key: caduceus::IssueKey::parse(&key).expect("parse key"),
-        phase: Phase::AwaitingReview,
-        ticket_type: TicketType::Code,
-        attempts: 1,
-        last_error: None,
-        last_run_id: None,
-        next_attempt_at: None,
-        finalization: None,
-        queued_at: Utc::now(),
-        updated_at: Utc::now(),
-        blocked_source: None,
-        blocked_recovery_hint: None,
-        generation: 1,
-    };
-    entries.insert(key.clone(), entry);
-    let body = serialize_queue_state(&QueueState {
-        version: QUEUE_FILE_VERSION,
-        entries,
-    })
-    .expect("serialize");
-    fs::write(state.state_dir.join("state.json"), body).expect("write state");
+    let mut entries = serde_json::Map::new();
+    entries.insert(
+        key.clone(),
+        serde_json::json!({
+            "key": {"owner": "octocat", "repo": "hello-world", "number": 1},
+            "phase": "awaiting_review", "ticket_type": "code", "attempts": 1,
+            "last_error": null, "last_run_id": null, "next_attempt_at": null,
+            "finalization": null,
+            "queued_at": "2026-01-01T00:00:00Z", "updated_at": "2026-01-01T00:00:00Z",
+            "generation": 1, "blocked_source": null, "blocked_recovery_hint": null
+        }),
+    );
+    let fossil = serde_json::json!({"version": 2, "entries": entries}).to_string();
+    fs::write(state.state_dir.join("state.json"), &fossil).expect("write state");
 
     let mut child = spawn_daemon(&state, &["run"]);
     let status = wait_expect_success(
@@ -823,11 +810,12 @@ async fn test_scenario_7_finalization_awaiting_review_entry() {
         "scenario 7",
     );
 
-    // Verify the queue entry survives the tick round-trip.
+    // Verify the fossil file survives the tick untouched.
     let body = fs::read_to_string(state.state_dir.join("state.json")).expect("read state");
-    let parsed = parse_queue_state(&body).expect("parse state");
-    let entry = parsed.entries.get(&key).expect("entry survives");
-    assert_eq!(entry.phase, Phase::AwaitingReview, "phase preserved");
+    assert_eq!(
+        body, fossil,
+        "fossil state.json must be untouched by the tick"
+    );
 
     let observed = serde_json::json!({
         "phase": "awaiting_review",

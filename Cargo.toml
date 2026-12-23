@@ -443,9 +443,6 @@ path = "tests/state/checkpoint_crash_matrix_test.rs"
 name = "checkpoints_unit_test"
 path = "tests/state/checkpoints_unit_test.rs"
 
-[[test]]
-name = "claim_test"
-path = "tests/state/claim_test.rs"
 
 [[test]]
 name = "config_bootstrap_test"
@@ -499,25 +496,16 @@ path = "tests/state/logging_test.rs"
 name = "meta_test"
 path = "tests/state/meta_test.rs"
 
-[[test]]
-name = "migration_test"
-path = "tests/state/migration_test.rs"
 
 [[test]]
 name = "migration_framework_test"
 path = "tests/state/migration_framework_test.rs"
 
-[[test]]
-name = "rollback_open_test"
-path = "tests/state/rollback_open_test.rs"
 
 [[test]]
 name = "check_state_machine_test"
 path = "tests/state/check_state_machine_test.rs"
 
-[[test]]
-name = "migrate_recover_sqlite_test"
-path = "tests/state/migrate_recover_sqlite_test.rs"
 
 [[test]]
 name = "migrate_to_sqlite_test"
@@ -535,25 +523,10 @@ path = "tests/migrate_to_sqlite_backend_test.rs"
 name = "migrate_to_sqlite_lock_race_test"
 path = "tests/migrate_to_sqlite_lock_race_test.rs"
 
-[[test]]
-name = "queue_model_test"
-path = "tests/state/queue_model_test.rs"
 
-[[test]]
-name = "queue_reset_cli_test"
-path = "tests/state/queue_reset_cli_test.rs"
 
-[[test]]
-name = "queue_show_test"
-path = "tests/state/queue_show_test.rs"
 
-[[test]]
-name = "queue_remove_test"
-path = "tests/state/queue_remove_test.rs"
 
-[[test]]
-name = "reaper_test"
-path = "tests/state/reaper_test.rs"
 
 [[test]]
 name = "identity_test"
@@ -567,13 +540,7 @@ path = "tests/state/reconcile_side_effects_test.rs"
 name = "retention_test"
 path = "tests/state/retention_test.rs"
 
-[[test]]
-name = "retry_test"
-path = "tests/state/retry_test.rs"
 
-[[test]]
-name = "review_lifecycle_test"
-path = "tests/state/review_lifecycle_test.rs"
 
 [[test]]
 name = "review_domain_test"
@@ -707,9 +674,6 @@ path = "tests/cli/logs_command_test.rs"
 name = "verifier_advisory_test"
 path = "tests/cli/verifier_advisory_test.rs"
 
-[[test]]
-name = "state_store_test"
-path = "tests/state/state_store_test.rs"
 
 [[test]]
 name = "sqlite_store_test"
@@ -943,9 +907,6 @@ path = "tests/architecture/oci_independence_test.rs"
 name = "readiness_test"
 path = "tests/readiness_test.rs"
 
-[[test]]
-name = "orchestration_active_run_inline_test"
-path = "tests/daemon/orchestration_active_run_inline_test.rs"
 
 [[test]]
 name = "process_identity_test"
@@ -1007,9 +968,6 @@ path = "tests/state/review_fixture_migration_test.rs"
 name = "ci_rejections_test"
 path = "tests/state/ci_rejections_test.rs"
 
-[[test]]
-name = "investigation_removal_test"
-path = "tests/state/investigation_removal_test.rs"
 
 [[test]]
 name = "pr_fixtures_test"

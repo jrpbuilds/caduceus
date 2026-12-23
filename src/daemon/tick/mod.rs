@@ -12,7 +12,7 @@
 //! 1. Load + validate config, initialise structured logging.
 //! 2. Take the whole-tick [`DaemonLock`]. On contention return
 //!    [`TickOutcome::SkippedConcurrent`] / exit 0.
-//! 3. Open [`StateStore`], [`MetaStore`], [`CadenceGate`], and
+//! 3. Open [`MetaStore`], [`CadenceGate`], and
 //!    enforce the rate-limit and cadence gates; persist
 //!    `last_tick_started` and the gated outcome.
 //! 4. Reap stale claims / abandoned worktrees; prune state-dir
@@ -69,8 +69,7 @@ pub use self::run::{
 };
 
 pub use self::awaiting_review::{
-    exit_code_for_tests, extract_http_status_for_tests, map_phase_to_outcome_for_tests,
-    outcome_for_class_for_tests,
+    exit_code_for_tests, extract_http_status_for_tests, outcome_for_class_for_tests,
 };
 
 /// Recovery hint persisted for the terminal/unknown

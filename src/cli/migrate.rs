@@ -20,12 +20,11 @@ pub(super) fn run_migrate_state_to_sqlite(dry_run: bool) -> CaduceusResult<()> {
     )?;
     match &report.outcome {
         caduceus::migrate_to_sqlite::SqliteMigrationOutcome::Migrated {
-            entries,
             review,
             skipped_review_tables,
         } => {
             println!(
-                "caduceus migrate-state: migrated {entries} issue entries and review rows \
+                "caduceus migrate-state: migrated review rows \
                  (queue={}, state={}, history={}, ci_rejections={}) to SQLite (backend: sqlite)",
                 review.queue, review.state, review.history, review.ci_rejections
             );
@@ -36,13 +35,10 @@ pub(super) fn run_migrate_state_to_sqlite(dry_run: bool) -> CaduceusResult<()> {
                 );
             }
         }
-        caduceus::migrate_to_sqlite::SqliteMigrationOutcome::DryRun {
-            would_migrate,
-            review,
-        } => {
+        caduceus::migrate_to_sqlite::SqliteMigrationOutcome::DryRun { review } => {
             println!(
-                "caduceus migrate-state: dry-run; would migrate {would_migrate} issue entries \
-                 and review rows (queue={}, state={}, history={}, ci_rejections={}) \
+                "caduceus migrate-state: dry-run; would migrate review rows \
+                 (queue={}, state={}, history={}, ci_rejections={}) \
                  (backend would be: sqlite)",
                 review.queue, review.state, review.history, review.ci_rejections
             );
@@ -127,35 +123,4 @@ fn resolve_config_path_for_write() -> Option<std::path::PathBuf> {
         return Some(std::path::PathBuf::from(home).join(".config/caduceus/config.yaml"));
     }
     None
-}
-
-/// `caduceus migrate-state --from <path> [--dry-run]` —
-/// import a legacy v0 state file into the current schema
-/// under `<state_dir>/state.json`. The import path is
-/// idempotent: a second invocation with the same input
-/// against an unchanged live state is a no-op. See
-/// "The migrate-state Subcommand" in
-/// https://github.com/jrpbuilds/caduceus/wiki/State-Recovery for
-/// the rollout, rollback, and recovery procedures.
-pub(super) fn run_migrate_state(from: &std::path::Path, dry_run: bool) -> CaduceusResult<()> {
-    let config = Config::load_for_cli()?;
-    let state_dir = config.state_dir.clone();
-    let report = caduceus::migrate::run(from, &state_dir, dry_run)?;
-    match &report.outcome {
-        caduceus::migrate::MigrationOutcome::Imported { migrated, skipped } => {
-            println!("caduceus migrate-state: imported {migrated} entries, skipped {skipped}");
-        }
-        caduceus::migrate::MigrationOutcome::DryRun {
-            would_migrate,
-            would_skip,
-        } => {
-            println!(
-                "caduceus migrate-state: dry-run; would import {would_migrate}, would skip {would_skip}"
-            );
-        }
-        caduceus::migrate::MigrationOutcome::AlreadyCurrent => {
-            println!("caduceus migrate-state: already current; no changes");
-        }
-    }
-    Ok(())
 }

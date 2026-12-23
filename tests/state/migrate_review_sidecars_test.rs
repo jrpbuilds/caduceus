@@ -58,11 +58,9 @@ fn review_only_state_is_not_already_current() {
     let report = migrate_to_sqlite(&dir, false, LockPolicy::Skip, None).expect("migrate");
     match report.outcome {
         SqliteMigrationOutcome::Migrated {
-            entries,
             review,
             skipped_review_tables,
         } => {
-            assert_eq!(entries, 0);
             assert_eq!(
                 review,
                 ReviewMigrationCounts {
@@ -102,11 +100,7 @@ fn dry_run_reports_review_counts_and_writes_nothing() {
 
     let report = migrate_to_sqlite(&dir, true, LockPolicy::Skip, None).expect("dry run");
     match report.outcome {
-        SqliteMigrationOutcome::DryRun {
-            would_migrate,
-            review,
-        } => {
-            assert_eq!(would_migrate, 0);
+        SqliteMigrationOutcome::DryRun { review } => {
             assert_eq!(review.total(), 4);
         }
         other => panic!("expected DryRun, got {other:?}"),

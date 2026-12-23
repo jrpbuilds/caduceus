@@ -15,10 +15,10 @@
 use std::fs;
 use std::path::PathBuf;
 
+use caduceus::state::checkpoints::FinalizationStage;
 use caduceus::state::checkpoints::{
     checkpoint_for_run, last_checkpoint_for_run, persist_checkpoint, CheckpointRow,
 };
-use caduceus::state::queue::FinalizationStage;
 
 // Helpers
 
@@ -124,23 +124,6 @@ fn post_effect_checkpoint_has_both_operation_id_and_marker() {
 }
 
 // 4.2-AC-03: NeedsAttention phase routing
-
-#[test]
-fn needs_attention_phase_routing() {
-    use caduceus::state::queue::Phase;
-
-    // Verify NeedsAttention is a distinct variant.
-    let na = Phase::NeedsAttention;
-    assert_ne!(na, Phase::Failed);
-    assert_ne!(na, Phase::Skipped);
-    assert_ne!(na, Phase::Done);
-
-    // Verify it can be reset alongside Failed/Skipped.
-    // (The reset_entry function in queue.rs checks for
-    // Failed | Skipped | NeedsAttention.)
-    let resetable = matches!(na, Phase::Failed | Phase::Skipped | Phase::NeedsAttention);
-    assert!(resetable, "NeedsAttention must be resettable");
-}
 
 // 4.2-AC-03: ConflictingMarker and ReconciliationFailed errors
 

@@ -6,7 +6,7 @@
 //! lock guard covers the migration I/O, then kills the child and
 //! verifies the exit signal semantics.
 
-use caduceus::queue::DaemonLock;
+use caduceus::DaemonLock;
 #[path = "fixtures/mod.rs"]
 mod fixtures;
 

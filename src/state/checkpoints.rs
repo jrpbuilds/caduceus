@@ -31,7 +31,7 @@
 //! `<!-- automation-investigation:... -->` marker on the comment
 //! itself instead. (In v2.0.0 these stages are retained only for
 //! parse compat with surviving v1.0.0-era checkpoints; see the removal
-//! checklist in `src/state/queue/legacy_investigation.rs`.)
+//! checklist in `docs/migration.md`.)
 //!
 //! For code tickets the queue's durable `FinalizationCheckpoint`
 //! (not just the SQLite row) is persisted at every pre-PR stage —
@@ -45,9 +45,9 @@
 use std::path::Path;
 
 use rusqlite::{params, Connection};
+use serde::{Deserialize, Serialize};
 
 use crate::infra::error::{CaduceusError, CaduceusResult};
-use crate::state::queue::FinalizationStage;
 
 /// A row from the `checkpoints` table.
 #[derive(Clone, Debug, PartialEq)]
@@ -242,4 +242,53 @@ pub fn delete_checkpoint(
         message: format!("cannot delete checkpoint ({run_id}, {stage_str}): {e}"),
     })?;
     Ok(())
+}
+
+/// Finalization stage. Persisted atomically after every idempotent side
+/// effect (see the contract in `src/state/checkpoints.rs`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[serde(deny_unknown_fields)]
+pub enum FinalizationStage {
+    ResultValidated,
+    Committed,
+    Pushed,
+    PrCreated,
+    Commented,
+    AwaitingReview,
+    Done,
+    InvestigationReady,
+    InvestigationCommented,
+}
+
+impl FinalizationStage {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::ResultValidated => "result_validated",
+            Self::Committed => "committed",
+            Self::Pushed => "pushed",
+            Self::PrCreated => "pr_created",
+            Self::Commented => "commented",
+            Self::AwaitingReview => "awaiting_review",
+            Self::Done => "done",
+            Self::InvestigationReady => "investigation_ready",
+            Self::InvestigationCommented => "investigation_commented",
+        }
+    }
+
+    #[allow(clippy::should_implement_trait)]
+    pub fn from_str(s: &str) -> Option<Self> {
+        Some(match s {
+            "result_validated" => Self::ResultValidated,
+            "committed" => Self::Committed,
+            "pushed" => Self::Pushed,
+            "pr_created" => Self::PrCreated,
+            "commented" => Self::Commented,
+            "awaiting_review" => Self::AwaitingReview,
+            "done" => Self::Done,
+            "investigation_ready" => Self::InvestigationReady,
+            "investigation_commented" => Self::InvestigationCommented,
+            _ => return None,
+        })
+    }
 }
