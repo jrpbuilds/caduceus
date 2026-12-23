@@ -758,12 +758,12 @@ async fn test_scenario_6_worker_timeout_invocates_real_worker() {
 }
 
 // ---------------------------------------------------------------------------
-// Scenario 7: finalization to `AwaitingReview` with PR open.
+// Scenario 7: in-flight issue entry disposition (P6-2).
 //
 // We seed a queue entry in `AwaitingReview` phase directly and
-// run the daemon. The daemon must reach the review-pickup
-// path and exit cleanly (it may re-emit the entry if no work
-// is found). We assert the entry survives a tick round-trip.
+// run the daemon. Ticket work was removed in 3.0 (Phase 6
+// P6-2): the daemon's disposition sweep terminally skips the
+// entry with an operator-visible reason and exits cleanly.
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
@@ -823,14 +823,23 @@ async fn test_scenario_7_finalization_awaiting_review_entry() {
         "scenario 7",
     );
 
-    // Verify the queue entry survives the tick round-trip.
+    // Verify the disposition sweep terminally skipped the entry.
     let body = fs::read_to_string(state.state_dir.join("state.json")).expect("read state");
     let parsed = parse_queue_state(&body).expect("parse state");
     let entry = parsed.entries.get(&key).expect("entry survives");
-    assert_eq!(entry.phase, Phase::AwaitingReview, "phase preserved");
+    assert_eq!(
+        entry.phase,
+        Phase::Skipped,
+        "entry dispositioned to Skipped"
+    );
+    let reason = entry.last_error.as_deref().expect("reason recorded");
+    assert!(
+        reason.contains("ticket work removed in 3.0 (Phase 6 P6-2)"),
+        "reason names the removal: {reason}"
+    );
 
     let observed = serde_json::json!({
-        "phase": "awaiting_review",
+        "phase": "skipped",
     });
     assert_matches_golden(7, &observed);
 }
