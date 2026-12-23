@@ -1714,6 +1714,25 @@ impl Config {
             Some(raw_sb) => Some(resolve_sandbox(raw_sb, &mut errors)),
         };
 
+        // The App private-key env var must never be worker-visible
+        // through sandbox.pass_env. Conventional credential names
+        // are already refused by the pass_env deny validation, but
+        // a custom configured name (e.g. MY_APP_PEM) is not in the
+        // static deny lists and would be forwarded verbatim into
+        // the worker container, so reject the pairing at load.
+        if let Some(name) = github_app
+            .as_ref()
+            .and_then(|app| app.private_key_env.as_deref())
+        {
+            if let Some(sb) = sandbox.as_ref() {
+                if sb.pass_env.iter().any(|entry| entry == name) {
+                    errors.push(format!(
+                        "github_app.private_key_env {name:?} is denied from worker environments"
+                    ));
+                }
+            }
+        }
+
         // Auto Review config. Absent block ⇒ disabled.
         // Resolution order: block first, then the OCI-required check, so
         // an enabled config missing its sandbox fails with the
