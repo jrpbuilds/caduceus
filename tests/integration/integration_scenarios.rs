@@ -758,12 +758,14 @@ async fn test_scenario_6_worker_timeout_invocates_real_worker() {
 }
 
 // ---------------------------------------------------------------------------
-// Scenario 7: in-flight issue entry disposition (P6-2).
+// Scenario 7: leftover issue entry ignored under stop-use (P6-3a).
 //
 // We seed a queue entry in `AwaitingReview` phase directly and
-// run the daemon. Ticket work was removed in 3.0 (Phase 6
-// P6-2): the daemon's disposition sweep terminally skips the
-// entry with an operator-visible reason and exits cleanly.
+// run the daemon. P6-3a stop-use: the tick no longer opens the
+// issue queue store or dispositions leftover entries, so the
+// entry is ignored and survives the tick round-trip untouched
+// (a pre-stop-use binary would disposition it — the P6-2
+// expectation before this slice).
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
@@ -823,23 +825,16 @@ async fn test_scenario_7_finalization_awaiting_review_entry() {
         "scenario 7",
     );
 
-    // Verify the disposition sweep terminally skipped the entry.
+    // Verify the entry is preserved untouched (ignored, not
+    // dispositioned) across the tick round-trip.
     let body = fs::read_to_string(state.state_dir.join("state.json")).expect("read state");
     let parsed = parse_queue_state(&body).expect("parse state");
     let entry = parsed.entries.get(&key).expect("entry survives");
-    assert_eq!(
-        entry.phase,
-        Phase::Skipped,
-        "entry dispositioned to Skipped"
-    );
-    let reason = entry.last_error.as_deref().expect("reason recorded");
-    assert!(
-        reason.contains("ticket work removed in 3.0 (Phase 6 P6-2)"),
-        "reason names the removal: {reason}"
-    );
+    assert_eq!(entry.phase, Phase::AwaitingReview, "phase preserved");
+    assert_eq!(entry.last_error, None, "entry ignored, not dispositioned");
 
     let observed = serde_json::json!({
-        "phase": "skipped",
+        "phase": "awaiting_review",
     });
     assert_matches_golden(7, &observed);
 }
