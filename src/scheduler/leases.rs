@@ -98,31 +98,45 @@ impl LeaseStore {
         let now = Utc::now().timestamp();
         let expires_at = now + ttl.as_secs() as i64;
 
-        // Use a transaction with a single atomic UPSERT that
-        // increments the fencing token.
+        // BEGIN IMMEDIATE takes the write lock up front, so
+        // the check-then-upsert below is serialised against
+        // other acquirers (and `busy_timeout` applies at
+        // BEGIN). A DEFERRED transaction would let two
+        // acquirers both read "free" and then deadlock or
+        // double-take on the read-to-write lock upgrade.
         let tx = self
             .conn
-            .unchecked_transaction()
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
             .map_err(|e| CaduceusError::LeaseStale {
                 context: "acquire",
                 stderr: format!("begin tx: {e}"),
             })?;
 
-        // Check current state.
-        let current: Option<(String, i64, i64, String)> = tx
-            .query_row(
-                "SELECT owner_id, fencing_token, expires_at, state FROM leases WHERE issue_key = ?1",
-                params![issue_key],
-                |row| {
-                    Ok((
-                        row.get::<_, String>(0)?,
-                        row.get::<_, i64>(1)?,
-                        row.get::<_, i64>(2)?,
-                        row.get::<_, String>(3)?,
-                    ))
-                },
-            )
-            .ok();
+        // Check current state. Only "no row" means free: any
+        // other SELECT failure (undecodable row, SQLITE_BUSY,
+        // SQLITE_IOERR) fails closed here instead of falling
+        // through to the upsert and stealing the lease.
+        let current: Option<(String, i64, i64, String)> = match tx.query_row(
+            "SELECT owner_id, fencing_token, expires_at, state FROM leases WHERE issue_key = ?1",
+            params![issue_key],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, i64>(2)?,
+                    row.get::<_, String>(3)?,
+                ))
+            },
+        ) {
+            Ok(row) => Some(row),
+            Err(rusqlite::Error::QueryReturnedNoRows) => None,
+            Err(e) => {
+                return Err(CaduceusError::LeaseStale {
+                    context: "acquire select",
+                    stderr: format!("{e}"),
+                });
+            }
+        };
 
         if let Some((_current_owner, _current_token, stored_expires_at, state)) = current {
             let state_enum = LeaseState::from_str(&state).unwrap_or(LeaseState::Expired);
@@ -144,20 +158,33 @@ impl LeaseStore {
         }
 
         // UPSERT: insert or update, incrementing fencing token.
-        tx.execute(
-            "INSERT INTO leases (issue_key, owner_id, fencing_token, expires_at, state)
-             VALUES (?1, ?2, 1, ?3, 'held')
-             ON CONFLICT(issue_key) DO UPDATE SET
-                 owner_id = excluded.owner_id,
-                 fencing_token = leases.fencing_token + 1,
-                 expires_at = excluded.expires_at,
-                 state = 'held'",
-            params![issue_key, owner_id, expires_at],
-        )
-        .map_err(|e| CaduceusError::LeaseStale {
-            context: "acquire upsert",
-            stderr: format!("{e}"),
-        })?;
+        // The DO UPDATE is guarded so it can only take over a
+        // released/expired row — never steal a live held lease
+        // that appeared between the SELECT above and here.
+        // Zero rows affected on the conflict path means the
+        // guard refused: contention, reported as such.
+        let affected = tx
+            .execute(
+                "INSERT INTO leases (issue_key, owner_id, fencing_token, expires_at, state)
+                 VALUES (?1, ?2, 1, ?3, 'held')
+                 ON CONFLICT(issue_key) DO UPDATE SET
+                     owner_id = excluded.owner_id,
+                     fencing_token = leases.fencing_token + 1,
+                     expires_at = excluded.expires_at,
+                     state = 'held'
+                 WHERE leases.state != 'held' OR leases.expires_at <= ?4",
+                params![issue_key, owner_id, expires_at, now],
+            )
+            .map_err(|e| CaduceusError::LeaseStale {
+                context: "acquire upsert",
+                stderr: format!("{e}"),
+            })?;
+        if affected == 0 {
+            return Err(CaduceusError::LeadershipContended {
+                context: "acquire",
+                stderr: format!("lease for {issue_key} became held during acquire"),
+            });
+        }
 
         // Read back the new fencing token.
         let new_token: i64 = tx

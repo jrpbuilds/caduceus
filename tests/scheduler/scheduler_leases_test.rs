@@ -453,3 +453,84 @@ fn gc_expired_failure_is_error() {
         "broken schema surfaces LeaseStale: {result:?}"
     );
 }
+
+/// Acquire must fail closed when the existing lease row cannot
+/// be decoded: a swallowed SELECT error used to fall through
+/// to the unconditional upsert and steal the lease. The row
+/// (TEXT in the INTEGER `expires_at` column) makes the SELECT
+/// decode fail; acquire must error and leave the row intact.
+#[test]
+fn acquire_fails_closed_on_unreadable_lease_row() {
+    let dir = temp_state_dir();
+    let mut ls = open_lease_store(dir.path());
+    {
+        let conn = store::open_in(dir.path()).expect("open to seed corrupt row");
+        conn.execute(
+            "INSERT INTO leases (issue_key, owner_id, fencing_token, expires_at, state) \
+             VALUES ('victim/key', 'victim', 7, 'not-a-number', 'held')",
+            [],
+        )
+        .expect("seed undecodable lease row");
+    }
+
+    let result = ls.acquire("victim/key", "attacker", Duration::from_secs(60));
+    assert!(
+        result.is_err(),
+        "acquire over undecodable row must fail closed, got {result:?}"
+    );
+
+    let conn = store::open_in(dir.path()).expect("reopen to verify row");
+    let (owner, token): (String, i64) = conn
+        .query_row(
+            "SELECT owner_id, fencing_token FROM leases WHERE issue_key = 'victim/key'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .expect("read lease row back");
+    assert_eq!(
+        owner, "victim",
+        "lease owner unchanged after refused acquire"
+    );
+    assert_eq!(token, 7, "fencing token unchanged after refused acquire");
+}
+
+/// Two stores racing on one key (separate connections, the
+/// cross-process shape) must produce exactly one winner; the
+/// loser gets `LeadershipContended`, never a silent steal via
+/// the DEFERRED read-then-unconditional-upsert window.
+#[test]
+fn concurrent_acquire_has_exactly_one_winner() {
+    use std::sync::{Arc, Barrier};
+
+    let dir = temp_state_dir();
+    for round in 0..16 {
+        let key = format!("race/key-{round}");
+        let barrier = Arc::new(Barrier::new(2));
+        // Open both stores up front on this thread: racing
+        // `open_in` on a fresh state dir trips the pragma lock
+        // and panics one contender before the barrier, wedging
+        // the other forever. The race under test is acquire.
+        let store_a = open_lease_store(dir.path());
+        let store_b = open_lease_store(dir.path());
+        let mut handles = Vec::new();
+        for (contender, mut store) in [("contender-A", store_a), ("contender-B", store_b)] {
+            let barrier = Arc::clone(&barrier);
+            let key = key.clone();
+            handles.push(std::thread::spawn(move || {
+                barrier.wait();
+                store.acquire(&key, contender, Duration::from_secs(60))
+            }));
+        }
+        let results: Vec<_> = handles
+            .into_iter()
+            .map(|h| h.join().expect("join"))
+            .collect();
+        let winners = results.iter().filter(|r| r.is_ok()).count();
+        assert_eq!(winners, 1, "round {round}: exactly one winner: {results:?}");
+        let loser = results.iter().find(|r| r.is_err()).expect("one loser");
+        assert!(
+            matches!(loser, Err(CaduceusError::LeadershipContended { .. })),
+            "round {round}: loser must be LeadershipContended, got {loser:?}"
+        );
+    }
+}
