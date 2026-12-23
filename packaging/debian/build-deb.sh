@@ -16,7 +16,7 @@
 #                        (default: "Caduceus Maintainers"; set a real
 #                        name/email before publishing packages).
 #
-# Requires dpkg-deb, binutils (objdump), and coreutils. This is a binary
+# Requires dpkg-deb, binutils (readelf), and coreutils. This is a binary
 # package build (dpkg-deb --build), matching the vendor repackaging model
 # of packaging/rpm/caduceus.spec; it is not a Debian source package.
 #
@@ -59,7 +59,7 @@ if [ ! -f "$binary" ]; then
     echo "error: binary not found: $binary" >&2
     exit 1
 fi
-for tool in dpkg-deb objdump install sed du; do
+for tool in dpkg-deb readelf install sed du; do
     if ! command -v "$tool" >/dev/null 2>&1; then
         echo "error: required tool not found: $tool" >&2
         exit 1
@@ -67,13 +67,28 @@ for tool in dpkg-deb objdump install sed du; do
 done
 
 # Enforce the glibc floor shared with the RPM: refuse a binary that needs
-# symbols above glibc 2.34 (the oldest Debian/Ubuntu/rpm-distro glibc this
-# package claims to run on). GLIBC_PRIVATE carries no version; ignore it.
+# version requirements above glibc 2.34 (the oldest Debian/Ubuntu/rpm-distro
+# glibc this package claims to run on). Inspect every version need with
+# readelf: objdump -T misses GLIBC_ABI_DT_RELR (a glibc 2.36+ requirement),
+# and a failed inspection must fail the build, never pass silently.
+# GLIBC_PRIVATE carries no version; ignore it.
+version_info="$(readelf --version-info "$binary")" || {
+    echo "error: cannot inspect $binary version requirements (readelf failed)" >&2
+    exit 1
+}
+if printf '%s\n' "$version_info" | grep -q 'GLIBC_ABI_DT_RELR'; then
+    echo "error: binary requires GLIBC_ABI_DT_RELR, above the 2.34 floor (build on RHEL 9 / Rocky 9)" >&2
+    exit 1
+fi
 latest=""
-for v in $(objdump -T "$binary" 2>/dev/null | grep -oE 'GLIBC_[0-9]+(\.[0-9]+)*' | sed 's/^GLIBC_//' | sort -uV); do
+for v in $(printf '%s\n' "$version_info" | grep -oE 'GLIBC_[0-9]+(\.[0-9]+)*' | sed 's/^GLIBC_//' | sort -uV); do
     latest="$v"
 done
-if [ -n "$latest" ] && [ "$(printf '2.34\n%s\n' "$latest" | sort -V | tail -1)" != "2.34" ]; then
+if [ -z "$latest" ]; then
+    echo "error: no GLIBC version requirements found in $binary; cannot verify the 2.34 floor" >&2
+    exit 1
+fi
+if [ "$(printf '2.34\n%s\n' "$latest" | sort -V | tail -1)" != "2.34" ]; then
     echo "error: binary requires glibc $latest, above the 2.34 floor (build on RHEL 9 / Rocky 9)" >&2
     exit 1
 fi
