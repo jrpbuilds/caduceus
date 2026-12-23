@@ -1271,13 +1271,13 @@ fn sqlite_version(path: &Path) -> i64 {
 }
 
 #[test]
-fn sqlite_fresh_db_is_v12_with_columns() {
-    assert_eq!(SCHEMA_VERSION, 12);
-    let dir = temp_dir("fresh-v12");
+fn sqlite_fresh_db_is_v13_with_columns() {
+    assert_eq!(SCHEMA_VERSION, 13);
+    let dir = temp_dir("fresh-v13");
     let path = dir.join("state.db");
     let conn = open(&path).expect("open fresh db");
     drop(conn);
-    assert_eq!(sqlite_version(&path), 12);
+    assert_eq!(sqlite_version(&path), 13);
     assert_check_columns(&pragma_columns(&path, "review_state"));
 }
 
@@ -1295,9 +1295,9 @@ fn sqlite_v11_row_migrates_with_defaults() {
     .unwrap();
     drop(conn);
 
-    let conn = open(&path).expect("v11 store must migrate to v12");
+    let conn = open(&path).expect("v11 store must migrate to current");
     drop(conn);
-    assert_eq!(sqlite_version(&path), 12);
+    assert_eq!(sqlite_version(&path), SCHEMA_VERSION);
     let conn = Connection::open(&path).unwrap();
     let (generation, check_state, attempt, run_id): (i64, String, i64, Option<i64>) = conn
         .query_row(
@@ -1314,8 +1314,8 @@ fn sqlite_v11_row_migrates_with_defaults() {
 }
 
 #[test]
-fn sqlite_v7_store_chains_to_v12() {
-    let dir = temp_dir("v7-to-v12");
+fn sqlite_v7_store_chains_to_current() {
+    let dir = temp_dir("v7-to-current");
     let path = raw_db_at_version(&dir, 7);
     // v7-era shape: no review_state (lands at v8 via apply_schema).
     let conn = Connection::open(&path).unwrap();
@@ -1325,9 +1325,9 @@ fn sqlite_v7_store_chains_to_v12() {
     .unwrap();
     drop(conn);
 
-    let conn = open(&path).expect("v7 store must chain to v12");
+    let conn = open(&path).expect("v7 store must chain to current");
     drop(conn);
-    assert_eq!(sqlite_version(&path), 12);
+    assert_eq!(sqlite_version(&path), SCHEMA_VERSION);
     assert_check_columns(&pragma_columns(&path, "review_state"));
 }
 
@@ -1357,31 +1357,31 @@ fn sqlite_partial_v12_columns_idempotent() {
     drop(conn);
     let conn = open(&path).expect("second open is a no-op");
     drop(conn);
-    assert_eq!(sqlite_version(&path), 12);
+    assert_eq!(sqlite_version(&path), SCHEMA_VERSION);
     assert_check_columns(&pragma_columns(&path, "review_state"));
 }
 
 #[test]
-fn sqlite_v13_rejected_explicitly() {
-    let dir = temp_dir("v13-reject");
-    let path = raw_db_at_version(&dir, 13);
+fn sqlite_future_version_rejected_explicitly() {
+    let dir = temp_dir("future-reject");
+    let path = raw_db_at_version(&dir, SCHEMA_VERSION + 1);
     match open(&path) {
         Err(CaduceusError::StoreVersionUnsupported {
             found, supported, ..
         }) => {
-            assert_eq!(found, 13);
-            assert_eq!(supported, 12);
+            assert_eq!(found, SCHEMA_VERSION + 1);
+            assert_eq!(supported, SCHEMA_VERSION);
         }
         other => panic!("expected StoreVersionUnsupported, got: {other:?}"),
     }
 }
 
 #[test]
-fn migration_chain_ends_at_v12() {
+fn migration_chain_ends_at_v13() {
     assert_registry_wellformed().expect("registry must stay well-formed");
     let chain = sqlite_migration_chain();
     let (from, to, _) = chain.last().expect("non-empty chain");
-    assert_eq!((*from, *to), (11, 12));
+    assert_eq!((*from, *to), (12, 13));
 }
 
 // ---------------------------------------------------------------------------
@@ -1462,11 +1462,11 @@ fn hybrid_empty_sqlite_review_tables() {
     )
     .unwrap();
 
-    // Opening the SQLite DB (leases/tick path) migrates it to v12
-    // even though review state is JSON-owned.
+    // Opening the SQLite DB (leases/tick path) migrates it to the
+    // current version even though review state is JSON-owned.
     let conn = open_in(&dir).expect("open_in migrates hybrid db");
     drop(conn);
-    assert_eq!(sqlite_version(&db_path), 12);
+    assert_eq!(sqlite_version(&db_path), SCHEMA_VERSION);
     let conn = Connection::open(&db_path).unwrap();
     let count: i64 = conn
         .query_row("SELECT COUNT(*) FROM review_state", [], |r| r.get(0))

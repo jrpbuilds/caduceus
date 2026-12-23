@@ -92,9 +92,10 @@ fn schema_tables_are_created() {
         .filter_map(|r| r.ok())
         .collect();
 
-    assert!(tables.contains(&"queue_entries".to_string()));
+    // P6-3b: the issue tables are dropped at v13.
+    assert!(!tables.contains(&"queue_entries".to_string()));
     assert!(tables.contains(&"state_meta".to_string()));
-    assert!(tables.contains(&"claims".to_string()));
+    assert!(!tables.contains(&"claims".to_string()));
     assert!(tables.contains(&"checkpoints".to_string()));
     assert!(tables.contains(&"circuit_state".to_string()));
     assert!(tables.contains(&"leases".to_string()));
@@ -110,37 +111,25 @@ fn transactional_rollback_preserves_prior_state() {
     let path = db_path();
     let conn = open(&path).expect("open fresh db");
 
-    // Write a queue entry.
+    // Write a meta entry.
     conn.execute(
-        "INSERT INTO queue_entries (issue_key, phase, ticket_type, attempts, queued_at, updated_at)
-         VALUES (?1, ?2, ?3, 0, ?4, ?4)",
-        params![
-            "owner/repo#1",
-            "queued",
-            "code",
-            chrono::Utc::now().to_rfc3339()
-        ],
+        "INSERT INTO state_meta (key, value) VALUES (?1, ?2)",
+        params!["owner/repo#1", "queued"],
     )
     .expect("insert");
 
     // Start a transaction, insert, then roll back.
     let tx = conn.unchecked_transaction().expect("tx");
     tx.execute(
-        "INSERT INTO queue_entries (issue_key, phase, ticket_type, attempts, queued_at, updated_at)
-         VALUES (?1, ?2, ?3, 0, ?4, ?4)",
-        params![
-            "owner/repo#2",
-            "queued",
-            "code",
-            chrono::Utc::now().to_rfc3339()
-        ],
+        "INSERT INTO state_meta (key, value) VALUES (?1, ?2)",
+        params!["owner/repo#2", "queued"],
     )
     .expect("insert in tx");
     tx.rollback().expect("rollback");
 
     // Only the first entry should survive.
     let count: i64 = conn
-        .query_row("SELECT COUNT(*) FROM queue_entries", [], |row| row.get(0))
+        .query_row("SELECT COUNT(*) FROM state_meta", [], |row| row.get(0))
         .expect("count");
     assert_eq!(count, 1, "only one entry after rollback");
 
@@ -297,7 +286,7 @@ fn migrate_v3_to_v4_adds_circuit_state_and_drops_circuit_breakers() {
 }
 
 #[test]
-fn migrates_v5_to_v6_adds_block_columns() {
+fn v5_store_migrates_to_current_and_drops_issue_tables() {
     let path = db_path();
     {
         let conn = Connection::open(&path).expect("open raw");
@@ -317,7 +306,7 @@ fn migrates_v5_to_v6_adds_block_columns() {
              CREATE TABLE IF NOT EXISTS oci_runs (run_id TEXT PRIMARY KEY, container_id TEXT, state TEXT NOT NULL, engine TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL, daemon_id TEXT NOT NULL, issue_id TEXT NOT NULL, worker_command_sha256 TEXT NOT NULL);",
         )
         .expect("create v5 tables");
-        // Seed one v5 row to prove old rows get NULL defaults.
+        // Seed one v5 row; the v13 drop must remove it with the table.
         conn.execute(
             "INSERT INTO queue_entries (issue_key, phase, ticket_type, attempts, queued_at, updated_at)
              VALUES (?1, ?2, ?3, 0, ?4, ?4)",
@@ -343,43 +332,20 @@ fn migrates_v5_to_v6_adds_block_columns() {
         "schema version must be current after migration"
     );
 
-    let cols: Vec<String> = conn
-        .prepare("SELECT name FROM pragma_table_info('queue_entries') ORDER BY name")
-        .expect("prepare")
-        .query_map([], |row| row.get(0))
-        .expect("query")
-        .filter_map(|r| r.ok())
-        .collect();
-    assert!(cols.contains(&"blocked_source".to_string()));
-    assert!(cols.contains(&"blocked_recovery_hint".to_string()));
-
-    // Old row still loads with NULL block fields.
-    let (source, hint): (Option<String>, Option<String>) = conn
-        .query_row(
-            "SELECT blocked_source, blocked_recovery_hint FROM queue_entries WHERE issue_key = ?1",
-            params!["owner/repo#1"],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
-        .expect("read old row");
-    assert!(source.is_none());
-    assert!(hint.is_none());
-
-    // A new row can carry block metadata.
-    conn.execute(
-        "INSERT OR REPLACE INTO queue_entries
-         (issue_key, phase, ticket_type, attempts, queued_at, updated_at, generation,
-          blocked_source, blocked_recovery_hint)
-         VALUES (?1, ?2, ?3, 0, ?4, ?4, 1, ?5, ?6)",
-        params![
-            "owner/repo#2",
-            "needs_attention",
-            "code",
-            chrono::Utc::now().to_rfc3339(),
-            "worktree/dirty_main",
-            "caduceus queue reset --force-finalization-reset owner/repo#2"
-        ],
-    )
-    .expect("insert blocked row");
+    // The chain walks v5→v6 (blocked columns) … →v13, where the
+    // P6-3b step drops the issue tables outright (#958). The v6
+    // ALTER still runs mid-chain on any real v5 store; its effect
+    // is subsumed by the drop.
+    for dropped in ["queue_entries", "claims"] {
+        let count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name=?1",
+                [dropped],
+                |row| row.get(0),
+            )
+            .expect("probe dropped table");
+        assert_eq!(count, 0, "{dropped} must be dropped at v13 (P6-3b)");
+    }
 
     conn.close().expect("close");
     let _ = fs::remove_file(&path);

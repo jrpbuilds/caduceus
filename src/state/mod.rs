@@ -10,7 +10,7 @@
 //! - [`daemon_lock`] — the tick-wide `daemon.lock` flock.
 //! - [`identity`] — portable process-identity helpers for claims.
 //! - [`meta`] — `MetaStore`, `CadenceGate`, and the rate-limit observer.
-//! - [`store`] — the v1.0 SQLite StateStore.
+//! - [`store`] — the v1.0 SQLite store.
 //! - [`migrate_to_sqlite`] — `caduceus migrate-state --to-sqlite`.
 //! - [`retention`] — backup, corruption-archive, finished-run
 //!   artifact, and terminal OCI run-dir pruning, driven by

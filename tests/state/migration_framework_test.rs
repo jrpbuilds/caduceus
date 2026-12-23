@@ -72,6 +72,7 @@ mod harness {
         conn.execute_batch(&era_ddl(version))
             .expect("create era tables");
         seed_queue_entry(&conn, version);
+        seed_checkpoint(&conn);
         drop(conn);
         path
     }
@@ -169,9 +170,23 @@ mod harness {
             .expect("seed pre-v6 queue row");
         }
     }
+
+    /// Seed one checkpoint row (a keeper table) so the matrix can
+    /// assert keeper data survives every structural step including
+    /// the v13 issue-table drop.
+    fn seed_checkpoint(conn: &Connection) {
+        conn.execute(
+            "INSERT INTO checkpoints (run_id, stage, checkpoint_data, created_at)
+             VALUES ('seed-run', 'test-stage', 'seed-payload', '2026-01-01T00:00:00Z')",
+            [],
+        )
+        .expect("seed checkpoint row");
+    }
 }
 
-/// Assert the store carries every current table and no dead
+/// Assert the store carries every current table and neither the
+/// dead `circuit_breakers` table nor the P6-3b-dropped issue
+/// tables (`queue_entries`/`claims`, dropped at v13).
 /// `circuit_breakers` table.
 fn assert_current_tables(path: &Path) {
     let conn = Connection::open(path).expect("open raw for table check");
@@ -184,9 +199,7 @@ fn assert_current_tables(path: &Path) {
         .collect();
     for table in [
         "schema_version",
-        "queue_entries",
         "state_meta",
-        "claims",
         "checkpoints",
         "circuit_state",
         "leases",
@@ -204,23 +217,44 @@ fn assert_current_tables(path: &Path) {
         !tables.contains(&"circuit_breakers".to_string()),
         "dead circuit_breakers must be dropped; tables: {tables:?}"
     );
+    assert!(
+        !tables.contains(&"queue_entries".to_string()),
+        "issue queue_entries dropped at v13 (P6-3b); tables: {tables:?}"
+    );
+    assert!(
+        !tables.contains(&"claims".to_string()),
+        "issue claims dropped at v13 (P6-3b); tables: {tables:?}"
+    );
     drop(conn);
 }
 
-/// Assert the seeded row survives structural migration steps.
-fn assert_seeded_row_preserved(path: &Path) {
+/// Assert keeper data survives structural migration steps and
+/// the v13 issue-table drop removed only the issue tables.
+fn assert_seeded_keeper_row_preserved(path: &Path) {
     let conn = Connection::open(path).expect("open raw");
-    let (phase, source, hint): (String, Option<String>, Option<String>) = conn
+    let data: Option<String> = conn
         .query_row(
-            "SELECT phase, blocked_source, blocked_recovery_hint
-             FROM queue_entries WHERE issue_key = 'owner/repo#1'",
+            "SELECT checkpoint_data FROM checkpoints
+             WHERE run_id = 'seed-run' AND stage = 'test-stage'",
             [],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            |row| row.get(0),
         )
-        .expect("seeded row readable after migration");
-    assert_eq!(phase, "queued", "phase preserved");
-    assert!(source.is_none(), "pre-v6 row gets NULL blocked_source");
-    assert!(hint.is_none(), "pre-v6 row gets NULL blocked_recovery_hint");
+        .expect("seeded checkpoint readable after migration");
+    assert_eq!(
+        data.as_deref(),
+        Some("seed-payload"),
+        "keeper checkpoint row preserved through migration"
+    );
+    for dropped in ["queue_entries", "claims"] {
+        let count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name=?1",
+                [dropped],
+                |row| row.get(0),
+            )
+            .expect("probe dropped table");
+        assert_eq!(count, 0, "{dropped} must be dropped at v13 (P6-3b)");
+    }
     drop(conn);
 }
 
@@ -247,7 +281,7 @@ fn chain_runs_from_each_older_era_to_current() {
         drop(conn);
         harness::assert_sqlite_version(&path, SCHEMA_VERSION);
         assert_current_tables(&path);
-        assert_seeded_row_preserved(&path);
+        assert_seeded_keeper_row_preserved(&path);
         let _ = fs::remove_dir_all(&dir);
     }
 }
@@ -433,8 +467,8 @@ fn no_live_version_flip() {
     // SQLite to v9 (review-queue blocked columns); to v10
     // (`review_ci_rejections`); to v11
     // (`review_state.last_published_verdict`); to v12 (PR-A1a
-    // check-lane columns).
-    assert_eq!(SCHEMA_VERSION, 12);
+    // check-lane columns); to v13 (P6-3b issue-table drop).
+    assert_eq!(SCHEMA_VERSION, 13);
 }
 
 #[test]

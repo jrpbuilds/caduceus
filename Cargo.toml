@@ -503,6 +503,11 @@ path = "tests/state/migration_framework_test.rs"
 
 
 [[test]]
+name = "upgrade_rehearsal_test"
+path = "tests/state/upgrade_rehearsal_test.rs"
+
+
+[[test]]
 name = "check_state_machine_test"
 path = "tests/state/check_state_machine_test.rs"
 

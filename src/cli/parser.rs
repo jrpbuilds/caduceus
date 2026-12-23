@@ -1,7 +1,7 @@
 //! Clap parser types for the `caduceus` binary.
 //!
 //! Re-exported by the `cli` facade (`cli::Cli`, `cli::Command`,
-//! `cli::QueueAction`, `cli::ThinkingArg`) so existing paths are unchanged.
+//! `cli::ThinkingArg`) so existing paths are unchanged.
 
 use clap::{Parser, Subcommand, ValueEnum};
 
