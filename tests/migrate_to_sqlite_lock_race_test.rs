@@ -57,6 +57,8 @@ fn migration_holds_daemon_lock_across_subprocess_io() {
 poll_interval_seconds: 120
 state_dir: "{}"
 state_backend: "json"
+sandbox:
+  image: "caduceus-worker@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 "#,
             state_dir.to_string_lossy()
         ),

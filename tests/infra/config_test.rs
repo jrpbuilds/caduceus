@@ -2,7 +2,7 @@
 
 use std::path::PathBuf;
 
-use caduceus::config::{Config, LoadContext, RawConfig};
+use caduceus::config::{Config, LoadContext, RawConfig, RawSandboxConfig};
 
 #[test]
 fn worktree_gc_defaults_are_one_day_and_enabled() {
@@ -16,6 +16,10 @@ fn worktree_gc_explicit_values_resolve() {
     let raw = RawConfig {
         worktree_gc_older_than_days: Some(7),
         worktree_gc_disabled: Some(true),
+        sandbox: Some(RawSandboxConfig {
+            image: Some("caduceus-worker@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string()),
+            ..Default::default()
+        }),
         ..Default::default()
     };
     let cfg = Config::from_raw(raw, &LoadContext::default()).expect("config");
@@ -42,6 +46,10 @@ fn worktree_gc_explicit_defaults_match_test_defaults() {
     let raw = RawConfig {
         worktree_gc_older_than_days: Some(1),
         worktree_gc_disabled: Some(false),
+        sandbox: Some(RawSandboxConfig {
+            image: Some("caduceus-worker@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string()),
+            ..Default::default()
+        }),
         ..Default::default()
     };
     let from_raw = Config::from_raw(raw, &LoadContext::default()).expect("config");
@@ -117,6 +125,10 @@ fn review_history_retention_defaults_to_ninety_days() {
 fn review_history_retention_explicit_value_resolves() {
     let raw = RawConfig {
         review_history_retention_days: Some(45),
+        sandbox: Some(RawSandboxConfig {
+            image: Some("caduceus-worker@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string()),
+            ..Default::default()
+        }),
         ..Default::default()
     };
     let cfg = Config::from_raw(raw, &LoadContext::default()).expect("config");
@@ -223,6 +235,10 @@ fn circuit_explicit_values_resolve_and_defaults_load() {
         circuit_backoff_seconds: Some(vec![10, 20]),
         circuit_open_interval_seconds: Some(60),
         circuit_max_degraded_seconds: Some(120),
+        sandbox: Some(RawSandboxConfig {
+            image: Some("caduceus-worker@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string()),
+            ..Default::default()
+        }),
         ..Default::default()
     };
     let cfg = Config::from_raw(raw, &LoadContext::default()).expect("config");
@@ -233,6 +249,10 @@ fn circuit_explicit_values_resolve_and_defaults_load() {
 
     // Absent fields fall back to the documented defaults and still load.
     let raw_defaults = RawConfig {
+        sandbox: Some(RawSandboxConfig {
+            image: Some("caduceus-worker@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string()),
+            ..Default::default()
+        }),
         ..Default::default()
     };
     let defaults = Config::from_raw(raw_defaults, &LoadContext::default()).expect("config");

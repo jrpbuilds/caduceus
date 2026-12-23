@@ -1164,7 +1164,7 @@ fn binary_probe_without_in_process_engine_is_exit2() {
     let config_path = dir.path().join("probe.yaml");
     std::fs::write(
         &config_path,
-        "watched_repos: []\nworker_command: [\"/bin/true\"]\nreduced_containment_acknowledged: true\n",
+        "watched_repos: []\nsandbox:\n  image: \"caduceus-worker@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"\n",
     )
     .expect("write minimal config");
     let out = Command::new(env!("CARGO_BIN_EXE_caduceus"))

@@ -12,7 +12,9 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
 
-use caduceus::config::{AutoReviewConfig, Config, LoadContext, PublicationMode, RawConfig};
+use caduceus::config::{
+    AutoReviewConfig, Config, LoadContext, PublicationMode, RawConfig, RawSandboxConfig,
+};
 use caduceus::github::{Client, HttpCache};
 use caduceus::orchestration::SystemClock;
 use caduceus::repo::fork_quarantine::{quarantine_queue_key, ForkQuarantine, REMOVED_DIRNAME};
@@ -110,6 +112,10 @@ fn tick_cfg(base: &Path, api_base: &str) -> Config {
         state_dir: Some(base.join("state")),
         workdir_base: Some(base.to_path_buf()),
         watched_repos: Some(vec!["owner/r".to_string()]),
+        sandbox: Some(RawSandboxConfig {
+            image: Some("caduceus-worker@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string()),
+            ..Default::default()
+        }),
         ..Default::default()
     };
     let ctx = LoadContext {
