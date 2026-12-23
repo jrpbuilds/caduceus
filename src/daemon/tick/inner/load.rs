@@ -160,11 +160,7 @@ pub(super) async fn load_state(
         // before any OCI executor can render labels or create a container.
         // Keep generation under the scheduler lock so concurrent daemon
         // starts cannot replace the persisted identity between read/write.
-        let daemon_id = if cfg.executor_mode == crate::executor::ExecutorKind::Oci {
-            Some(meta.get_or_create_installation_uuid()?)
-        } else {
-            None
-        };
+        let daemon_id = Some(meta.get_or_create_installation_uuid()?);
         Ok((meta, daemon_id))
     })?;
     let gate = if use_sqlite {
@@ -205,10 +201,7 @@ pub(super) async fn load_state(
     // First iteration only (see `tick_inner` doc): on later iterations
     // the retained JoinSet may still be supervising runs whose rows
     // read non-terminal, and reconcile would stop their containers.
-    if first_iteration
-        && cfg.executor_mode == crate::executor::ExecutorKind::Oci
-        && cfg.sandbox.is_some()
-    {
+    if first_iteration && cfg.sandbox.is_some() {
         // (spec NB1) An in-process engine needs no sandbox section
         // under default oci executor (52b4866); reconcile then has
         // no engine config to run with and no containers could
@@ -226,10 +219,10 @@ pub(super) async fn load_state(
             cancellation.clone(),
         )
         .await?;
-    } else if first_iteration && cfg.executor_mode == crate::executor::ExecutorKind::Oci {
+    } else if first_iteration {
         tracing::warn!(
             event = "oci_reconcile_skipped_no_sandbox",
-            "executor_mode is oci but no sandbox section is configured (in-process engine); skipping startup OCI reconciliation"
+            "no sandbox section is configured (in-process engine); skipping startup OCI reconciliation"
         );
     }
     Ok(LoadOutcome::Ready(Box::new(LoadedState {

@@ -18,31 +18,32 @@ fn load(body: &str) -> Result<Config, CaduceusError> {
     Config::load_from(&path)
 }
 
-fn trusted_host_base() -> String {
-    "worker_command: [\"python3\", \"/tmp/bridge.py\"]\n\
-     state_dir: \"__TMP__/state\"\n\
-     reduced_containment_acknowledged: true\n"
-        .to_string()
+fn sandbox_base() -> String {
+    format!(
+        "state_dir: \"__TMP__/state\"\n\
+         sandbox:\n  image: \"{VALID_IMAGE}\"\n"
+    )
 }
 
 #[test]
-fn auto_review_enabled_with_trusted_host_is_rejected() {
-    let err = load(&format!(
-        "{}auto_review:\n  enabled: true\n  engine: oci\n",
-        trusted_host_base()
-    ))
-    .expect_err("enabled + trusted_host must fail");
+fn auto_review_enabled_oci_without_sandbox_is_rejected() {
+    // P6-4: there is no executor mode any more — an enabled OCI
+    // review without a sandbox: section fails the sandbox-
+    // required check (the old trusted-host gate is gone).
+    let err = load(
+        "state_dir: \"__TMP__/state\"\n\
+         auto_review:\n  enabled: true\n  engine: oci\n",
+    )
+    .expect_err("oci engine without sandbox must fail");
     let msg = format!("{err}");
-    assert!(msg.contains("auto_review.enabled"), "got: {msg}");
-    assert!(msg.contains("executor_mode: oci"), "got: {msg}");
     assert!(msg.contains("sandbox:"), "got: {msg}");
-    assert!(msg.contains("caduceus doctor"), "got: {msg}");
+    assert!(msg.contains("sandbox.image"), "got: {msg}");
+    assert!(msg.contains("is required"), "got: {msg}");
 }
 
 #[test]
 fn max_reviews_per_tick_defaults_to_parallelism_x4() {
-    let cfg =
-        load(&format!("{}worker_parallelism: 3\n", trusted_host_base())).expect("config loads");
+    let cfg = load(&format!("{}worker_parallelism: 3\n", sandbox_base())).expect("config loads");
     assert_eq!(cfg.max_reviews_per_tick, 12);
 }
 
@@ -50,7 +51,7 @@ fn max_reviews_per_tick_defaults_to_parallelism_x4() {
 fn max_reviews_per_tick_explicit_value_wins() {
     let cfg = load(&format!(
         "{}worker_parallelism: 3\nmax_reviews_per_tick: 5\n",
-        trusted_host_base()
+        sandbox_base()
     ))
     .expect("config loads");
     assert_eq!(cfg.max_reviews_per_tick, 5);
@@ -58,7 +59,7 @@ fn max_reviews_per_tick_explicit_value_wins() {
 
 #[test]
 fn max_reviews_per_tick_zero_is_unbounded_not_rejected() {
-    let cfg = load(&format!("{}max_reviews_per_tick: 0\n", trusted_host_base()))
+    let cfg = load(&format!("{}max_reviews_per_tick: 0\n", sandbox_base()))
         .expect("0 = unbounded opt-in, mirrors max_issues_per_tick");
     assert_eq!(cfg.max_reviews_per_tick, 0);
 }
@@ -67,7 +68,7 @@ fn max_reviews_per_tick_zero_is_unbounded_not_rejected() {
 fn max_reviews_per_tick_saturates_instead_of_overflowing() {
     let cfg = load(&format!(
         "{}worker_parallelism: 4294967295\n",
-        trusted_host_base()
+        sandbox_base()
     ))
     .expect("saturating_mul must not panic");
     assert_eq!(cfg.max_reviews_per_tick, u32::MAX);
@@ -76,16 +77,16 @@ fn max_reviews_per_tick_saturates_instead_of_overflowing() {
 // --- OCI-required validation matrix ---
 
 #[test]
-fn matrix_absent_block_is_fine_on_trusted_host() {
-    let cfg = load(&trusted_host_base()).expect("no block = disabled");
+fn matrix_absent_block_is_fine() {
+    let cfg = load(&sandbox_base()).expect("no block = disabled");
     assert!(cfg.auto_review.is_none());
 }
 
 #[test]
-fn matrix_enabled_false_block_is_inert_on_trusted_host() {
+fn matrix_enabled_false_block_is_inert() {
     let cfg = load(&format!(
         "{}auto_review:\n  enabled: false\n",
-        trusted_host_base()
+        sandbox_base()
     ))
     .expect("enabled: false = explicit no-op");
     let ar = cfg.auto_review().expect("block present");
@@ -94,50 +95,44 @@ fn matrix_enabled_false_block_is_inert_on_trusted_host() {
 }
 
 #[test]
-fn matrix_trusted_host_error_survives_present_valid_sandbox() {
-    // Cell 3: a sandbox: section does NOT soften the TrustedHost
-    // refusal — requires executor_mode to BE oci.
+fn matrix_trusted_host_key_intercepted_even_with_valid_sandbox() {
+    // P6-4 cell: a valid sandbox: section does NOT soften the
+    // executor_mode intercept — the legacy key is rejected
+    // with its special message regardless.
     let err = load(&format!(
-        "{}executor_mode: trusted_host\nsandbox:\n  image: \"{VALID_IMAGE}\"\n\
-         auto_review:\n  enabled: true\n  engine: oci\n",
-        trusted_host_base()
+        "{}executor_mode: trusted_host\nauto_review:\n  enabled: true\n  engine: oci\n",
+        sandbox_base()
     ))
-    .expect_err("sandbox presence must not bypass the oci requirement");
+    .expect_err("executor_mode key must be intercepted");
     let msg = format!("{err}");
-    assert!(msg.contains("auto_review.enabled"), "got: {msg}");
-    assert!(msg.contains("executor_mode: oci"), "got: {msg}");
-}
-
-#[test]
-fn matrix_enabled_oci_missing_sandbox_errors_from_existing_check() {
-    // Explicit engine: oci (the absent-key default flipped to
-    // in_process in §2.5, which needs no sandbox — see the
-    // next cell): the sandbox requirement binds only here.
-    let err = load(
-        "worker_command: [\"python3\", \"/tmp/bridge.py\"]\n\
-         state_dir: \"__TMP__/state\"\n\
-         executor_mode: oci\n\
-         auto_review:\n  enabled: true\n  engine: oci\n",
-    )
-    .expect_err("oci without sandbox must fail (existing rule)");
-    let msg = format!("{err}");
+    assert!(msg.contains("executor_mode: removed in 3.0"), "got: {msg}");
     assert!(
-        msg.contains("executor_mode 'oci' requires a `sandbox:` section"),
+        msg.contains("trusted_host execution is deleted"),
         "got: {msg}"
     );
 }
 
 #[test]
-fn matrix_absent_engine_key_loads_sandbox_free_under_oci_executor() {
-    // §2.5 flip consistency: an absent engine key resolves
-    // in_process, so even under executor_mode: oci no sandbox
-    // section is required (the requirement is engine-scoped,
-    // matching the resolver and the TrustedHost check).
+fn matrix_enabled_oci_missing_sandbox_errors_from_sandbox_check() {
+    // Enabled OCI review with no sandbox: section fails the
+    // P6-4 sandbox-required check.
+    let err = load(
+        "state_dir: \"__TMP__/state\"\n\
+         auto_review:\n  enabled: true\n  engine: oci\n",
+    )
+    .expect_err("oci without sandbox must fail");
+    let msg = format!("{err}");
+    assert!(msg.contains("valid `sandbox.image`"), "got: {msg}");
+}
+
+#[test]
+fn matrix_absent_engine_key_loads_sandbox_free_in_process() {
+    // An absent engine key resolves in_process, which needs
+    // no sandbox section (the sandbox requirement is
+    // engine-scoped: OCI review only).
     use caduceus::infra::config::ReviewEngine;
     let cfg = load(
-        "worker_command: [\"python3\", \"/tmp/bridge.py\"]\n\
-         state_dir: \"__TMP__/state\"\n\
-         executor_mode: oci\n\
+        "state_dir: \"__TMP__/state\"\n\
          auto_review:\n  enabled: true\n",
     )
     .expect("absent engine key = in_process default, no sandbox needed");
@@ -149,9 +144,7 @@ fn matrix_absent_engine_key_loads_sandbox_free_under_oci_executor() {
 #[test]
 fn matrix_enabled_oci_valid_sandbox_is_the_ok_shape() {
     let cfg = load(&format!(
-        "worker_command: [\"python3\", \"/tmp/bridge.py\"]\n\
-         state_dir: \"__TMP__/state\"\n\
-         executor_mode: oci\n\
+        "state_dir: \"__TMP__/state\"\n\
          sandbox:\n  image: \"{VALID_IMAGE}\"\n\
          auto_review:\n  enabled: true\n  draft_pull_requests: true\n"
     ))
@@ -170,7 +163,7 @@ fn matrix_enabled_oci_valid_sandbox_is_the_ok_shape() {
 fn require_ci_pass_defaults_to_true_when_omitted() {
     let cfg = load(&format!(
         "{}auto_review:\n  enabled: false\n",
-        trusted_host_base()
+        sandbox_base()
     ))
     .expect("config loads");
     let ar = cfg.auto_review().expect("block present");
@@ -181,7 +174,7 @@ fn require_ci_pass_defaults_to_true_when_omitted() {
 fn require_ci_pass_explicit_false_wins() {
     let cfg = load(&format!(
         "{}auto_review:\n  enabled: false\n  require_ci_pass: false\n",
-        trusted_host_base()
+        sandbox_base()
     ))
     .expect("config loads");
     assert!(!cfg.auto_review().expect("block").require_ci_pass);
@@ -191,7 +184,7 @@ fn require_ci_pass_explicit_false_wins() {
 fn require_ci_pass_explicit_true_wins() {
     let cfg = load(&format!(
         "{}auto_review:\n  enabled: false\n  require_ci_pass: true\n",
-        trusted_host_base()
+        sandbox_base()
     ))
     .expect("config loads");
     assert!(cfg.auto_review().expect("block").require_ci_pass);
@@ -200,9 +193,7 @@ fn require_ci_pass_explicit_true_wins() {
 #[test]
 fn matrix_enabled_oci_invalid_image_errors_from_sandbox_validation() {
     let err = load(
-        "worker_command: [\"python3\", \"/tmp/bridge.py\"]\n\
-         state_dir: \"__TMP__/state\"\n\
-         executor_mode: oci\n\
+        "state_dir: \"__TMP__/state\"\n\
          sandbox:\n  image: \"not-a-digest\"\n\
          auto_review:\n  enabled: true\n",
     )
@@ -215,7 +206,7 @@ fn matrix_enabled_oci_invalid_image_errors_from_sandbox_validation() {
 fn unknown_auto_review_key_is_rejected() {
     let err = load(&format!(
         "{}auto_review:\n  enabled: true\n  minimum_severity: warning\n",
-        trusted_host_base()
+        sandbox_base()
     ));
     assert!(err.is_err(), "Phase-2 keys must fail at parse time");
 }
@@ -224,7 +215,7 @@ fn unknown_auto_review_key_is_rejected() {
 fn cancel_if_merged_defaults_to_true_when_omitted() {
     let cfg = load(&format!(
         "{}auto_review:\n  enabled: false\n",
-        trusted_host_base()
+        sandbox_base()
     ))
     .expect("config loads");
     let ar = cfg.auto_review().expect("block present");
@@ -236,7 +227,7 @@ fn cancel_if_merged_defaults_to_true_when_omitted() {
 fn cancel_if_merged_explicit_false_wins() {
     let cfg = load(&format!(
         "{}auto_review:\n  enabled: false\n  cancel_if_merged: false\n",
-        trusted_host_base()
+        sandbox_base()
     ))
     .expect("config loads");
     assert!(!cfg.auto_review().expect("block").cancel_if_merged);
@@ -246,7 +237,7 @@ fn cancel_if_merged_explicit_false_wins() {
 fn show_spend_defaults_to_false_when_omitted() {
     let cfg = load(&format!(
         "{}auto_review:\n  enabled: false\n",
-        trusted_host_base()
+        sandbox_base()
     ))
     .expect("config loads");
     let ar = cfg.auto_review().expect("block present");
@@ -258,7 +249,7 @@ fn show_spend_defaults_to_false_when_omitted() {
 fn show_spend_explicit_true_wins() {
     let cfg = load(&format!(
         "{}auto_review:\n  enabled: false\n  show_spend: true\n",
-        trusted_host_base()
+        sandbox_base()
     ))
     .expect("config loads");
     assert!(cfg.auto_review().expect("block").show_spend);
@@ -267,7 +258,7 @@ fn show_spend_explicit_true_wins() {
 
 #[test]
 fn show_spend_absent_block_resolves_false() {
-    let cfg = load(&trusted_host_base()).expect("no block = disabled");
+    let cfg = load(&sandbox_base()).expect("no block = disabled");
     assert!(cfg.auto_review.is_none());
     assert!(!caduceus::infra::config::show_spend(&cfg));
 }
@@ -276,7 +267,7 @@ fn show_spend_absent_block_resolves_false() {
 fn tool_batching_defaults_to_false_when_omitted() {
     let cfg = load(&format!(
         "{}auto_review:\n  enabled: false\n",
-        trusted_host_base()
+        sandbox_base()
     ))
     .expect("config loads");
     let ar = cfg.auto_review().expect("block present");
@@ -288,7 +279,7 @@ fn tool_batching_defaults_to_false_when_omitted() {
 fn tool_batching_explicit_true_wins() {
     let cfg = load(&format!(
         "{}auto_review:\n  enabled: false\n  tool_batching: true\n",
-        trusted_host_base()
+        sandbox_base()
     ))
     .expect("config loads");
     assert!(cfg.auto_review().expect("block").tool_batching);
@@ -299,7 +290,7 @@ fn tool_batching_explicit_true_wins() {
 fn tool_batching_explicit_false_stays_false() {
     let cfg = load(&format!(
         "{}auto_review:\n  enabled: false\n  tool_batching: false\n",
-        trusted_host_base()
+        sandbox_base()
     ))
     .expect("config loads");
     assert!(!cfg.auto_review().expect("block").tool_batching);
@@ -308,7 +299,7 @@ fn tool_batching_explicit_false_stays_false() {
 
 #[test]
 fn tool_batching_absent_block_resolves_false() {
-    let cfg = load(&trusted_host_base()).expect("no block = disabled");
+    let cfg = load(&sandbox_base()).expect("no block = disabled");
     assert!(cfg.auto_review.is_none());
     assert!(!caduceus::infra::config::tool_batching(&cfg));
 }
@@ -408,7 +399,7 @@ fn checks_enabled_defaults_to_true_when_omitted() {
     // Opposite polarity to show_spend: omitted key resolves ON.
     let cfg = load(&format!(
         "{}auto_review:\n  enabled: false\n",
-        trusted_host_base()
+        sandbox_base()
     ))
     .expect("config loads");
     let ar = cfg.auto_review().expect("block present");
@@ -420,7 +411,7 @@ fn checks_enabled_defaults_to_true_when_omitted() {
 fn checks_enabled_explicit_false_wins() {
     let cfg = load(&format!(
         "{}auto_review:\n  enabled: false\n  checks_enabled: false\n",
-        trusted_host_base()
+        sandbox_base()
     ))
     .expect("config loads");
     assert!(!cfg.auto_review().expect("block").checks_enabled);
@@ -429,7 +420,7 @@ fn checks_enabled_explicit_false_wins() {
 
 #[test]
 fn checks_enabled_absent_block_resolves_true() {
-    let cfg = load(&trusted_host_base()).expect("no block = disabled");
+    let cfg = load(&sandbox_base()).expect("no block = disabled");
     assert!(cfg.auto_review.is_none());
     assert!(caduceus::infra::config::checks_enabled(&cfg));
 }
@@ -438,7 +429,7 @@ fn checks_enabled_absent_block_resolves_true() {
 fn checks_enabled_malformed_type_is_load_error() {
     let err = load(&format!(
         "{}auto_review:\n  enabled: false\n  checks_enabled: \"yes\"\n",
-        trusted_host_base()
+        sandbox_base()
     ))
     .expect_err("non-bool checks_enabled must fail at load");
     let msg = format!("{err}");
@@ -452,7 +443,7 @@ fn checks_enabled_malformed_type_is_load_error() {
 fn merge_poll_interval_seconds_explicit_value_wins() {
     let cfg = load(&format!(
         "{}auto_review:\n  enabled: false\n  merge_poll_interval_seconds: 15\n",
-        trusted_host_base()
+        sandbox_base()
     ))
     .expect("config loads");
     assert_eq!(
@@ -467,7 +458,7 @@ fn merge_poll_interval_seconds_explicit_value_wins() {
 fn merge_poll_interval_seconds_zero_is_rejected() {
     let err = load(&format!(
         "{}auto_review:\n  enabled: false\n  merge_poll_interval_seconds: 0\n",
-        trusted_host_base()
+        sandbox_base()
     ))
     .expect_err("0 must fail");
     let msg = format!("{err}");
@@ -484,7 +475,7 @@ fn token_ceiling_defaults_to_six_million_when_omitted() {
     // reviews never bind; only non-converging reviews scale down.
     let cfg = load(&format!(
         "{}auto_review:\n  enabled: false\n",
-        trusted_host_base()
+        sandbox_base()
     ))
     .expect("config loads");
     assert_eq!(
@@ -497,7 +488,7 @@ fn token_ceiling_defaults_to_six_million_when_omitted() {
 fn token_ceiling_explicit_value_wins() {
     let cfg = load(&format!(
         "{}auto_review:\n  enabled: false\n  token_ceiling: 12345\n",
-        trusted_host_base()
+        sandbox_base()
     ))
     .expect("config loads");
     assert_eq!(
@@ -510,7 +501,7 @@ fn token_ceiling_explicit_value_wins() {
 fn token_ceiling_zero_is_rejected() {
     let err = load(&format!(
         "{}auto_review:\n  enabled: false\n  token_ceiling: 0\n",
-        trusted_host_base()
+        sandbox_base()
     ))
     .expect_err("0 must fail at load (spec D6)");
     let msg = format!("{err}");
@@ -525,7 +516,7 @@ fn review_token_ceiling_absent_block_resolves_default() {
     // Distinct from absent=off: a missing block (e.g.
     // Config::test_defaults) still resolves the 6M ceiling,
     // so engine launch checks always see the production bound.
-    let cfg = load(&trusted_host_base()).expect("no block = disabled");
+    let cfg = load(&sandbox_base()).expect("no block = disabled");
     assert!(cfg.auto_review.is_none());
     assert_eq!(
         caduceus::infra::config::review_token_ceiling(&cfg),
@@ -539,7 +530,7 @@ fn budget_preset_defaults_to_recommended() {
     // exactly the pre-preset shape (6M ceiling, no expert limits).
     let cfg = load(&format!(
         "{}auto_review:\n  enabled: false\n",
-        trusted_host_base()
+        sandbox_base()
     ))
     .expect("config loads");
     let ar = cfg.auto_review().expect("block present");
@@ -555,7 +546,7 @@ fn budget_preset_defaults_to_recommended() {
 fn budget_preset_frugal_defaults_ceiling_to_three_million() {
     let cfg = load(&format!(
         "{}auto_review:\n  enabled: false\n  budget_preset: frugal\n",
-        trusted_host_base()
+        sandbox_base()
     ))
     .expect("config loads");
     let ar = cfg.auto_review().expect("block present");
@@ -570,7 +561,7 @@ fn budget_preset_frugal_defaults_ceiling_to_three_million() {
 fn budget_preset_explicit_token_ceiling_wins_over_preset_default() {
     let cfg = load(&format!(
         "{}auto_review:\n  enabled: false\n  budget_preset: frugal\n  token_ceiling: 12345\n",
-        trusted_host_base()
+        sandbox_base()
     ))
     .expect("config loads");
     assert_eq!(
@@ -583,7 +574,7 @@ fn budget_preset_explicit_token_ceiling_wins_over_preset_default() {
 fn budget_preset_unknown_value_is_rejected() {
     let err = load(&format!(
         "{}auto_review:\n  enabled: false\n  budget_preset: extravagant\n",
-        trusted_host_base()
+        sandbox_base()
     ))
     .expect_err("unknown preset must fail at load");
     let msg = format!("{err}");
@@ -597,7 +588,7 @@ fn budget_preset_unknown_value_is_rejected() {
 fn expert_limits_resolve_when_expert() {
     let cfg = load(&format!(
         "{}auto_review:\n  enabled: false\n  budget_preset: expert\n  limits:\n    rounds: 7\n    tokens: 123456\n",
-        trusted_host_base()
+        sandbox_base()
     ))
     .expect("config loads");
     let ar = cfg.auto_review().expect("block present");
@@ -618,7 +609,7 @@ fn expert_limits_without_expert_preset_are_rejected() {
     // expert preset must fail loud, never silently apply/ignore.
     let err = load(&format!(
         "{}auto_review:\n  enabled: false\n  limits:\n    rounds: 7\n",
-        trusted_host_base()
+        sandbox_base()
     ))
     .expect_err("limits without expert must fail at load");
     let msg = format!("{err}");
@@ -632,7 +623,7 @@ fn expert_limits_without_expert_preset_are_rejected() {
 fn expert_limits_zero_is_rejected() {
     let err = load(&format!(
         "{}auto_review:\n  enabled: false\n  budget_preset: expert\n  limits:\n    rounds: 0\n",
-        trusted_host_base()
+        sandbox_base()
     ))
     .expect_err("zero limit must fail at load");
     let msg = format!("{err}");
@@ -644,7 +635,7 @@ fn expert_limits_zero_is_rejected() {
 
 #[test]
 fn review_budget_helpers_absent_block_resolve_defaults() {
-    let cfg = load(&trusted_host_base()).expect("no block = disabled");
+    let cfg = load(&sandbox_base()).expect("no block = disabled");
     assert_eq!(
         caduceus::infra::config::review_budget_preset(&cfg),
         caduceus::infra::config::BudgetPreset::Recommended
@@ -659,14 +650,14 @@ fn review_budget_helpers_absent_block_resolve_defaults() {
 fn merge_poll_interval_seconds_non_integer_is_rejected() {
     let err = load(&format!(
         "{}auto_review:\n  enabled: false\n  merge_poll_interval_seconds: 30.5\n",
-        trusted_host_base()
+        sandbox_base()
     ));
     assert!(err.is_err(), "fractional seconds must fail at parse");
 }
 
 #[test]
 fn cancel_on_merge_true_when_auto_review_block_absent() {
-    let cfg = load(&trusted_host_base()).expect("no block = disabled");
+    let cfg = load(&sandbox_base()).expect("no block = disabled");
     assert!(cfg.auto_review.is_none());
     assert!(caduceus::infra::config::cancel_on_merge(&cfg));
 }
@@ -681,7 +672,7 @@ fn cancel_on_merge_true_when_auto_review_block_absent() {
 fn ticket_label_investigation_fails_at_parse_as_unknown_field() {
     let err = load(&format!(
         "{}ticket_label_investigation: \"autofix-investigate\"\n",
-        trusted_host_base()
+        sandbox_base()
     ))
     .expect_err("the removed key must fail at parse time");
     let msg = format!("{err}");
@@ -697,7 +688,7 @@ fn ticket_label_investigation_fails_at_parse_as_unknown_field() {
 
 #[test]
 fn ticket_label_investigation_absent_loads_cleanly() {
-    let cfg = load(&trusted_host_base()).expect("key absent = clean load");
+    let cfg = load(&sandbox_base()).expect("key absent = clean load");
     assert!(cfg.auto_review.is_none());
 }
 
@@ -708,7 +699,7 @@ fn investigation_config_never_feeds_auto_review() {
     // an explicit auto_review block is the only way to enable it.
     let cfg = load(&format!(
         "{}auto_review:\n  enabled: false\n",
-        trusted_host_base()
+        sandbox_base()
     ))
     .expect("clean load");
     assert!(cfg.auto_review.is_some());
@@ -721,7 +712,7 @@ fn investigation_config_never_feeds_auto_review() {
 fn rerun_command_defaults_to_caduceus_review() {
     let cfg = load(&format!(
         "{}auto_review:\n  enabled: false\n",
-        trusted_host_base()
+        sandbox_base()
     ))
     .expect("config loads");
     let ar = cfg.auto_review().expect("block present");
@@ -732,7 +723,7 @@ fn rerun_command_defaults_to_caduceus_review() {
 fn rerun_command_empty_rejected() {
     let err = load(&format!(
         "{}auto_review:\n  rerun_command: \"\"\n",
-        trusted_host_base()
+        sandbox_base()
     ))
     .expect_err("empty rerun_command must fail config load");
     let msg = format!("{err}");
@@ -744,7 +735,7 @@ fn rerun_command_empty_rejected() {
 fn rerun_command_without_slash_rejected() {
     let err = load(&format!(
         "{}auto_review:\n  rerun_command: \"review\"\n",
-        trusted_host_base()
+        sandbox_base()
     ))
     .expect_err("non-slash rerun_command must fail config load");
     let msg = format!("{err}");
@@ -756,7 +747,7 @@ fn rerun_command_without_slash_rejected() {
 fn rerun_command_custom_accepted() {
     let cfg = load(&format!(
         "{}auto_review:\n  rerun_command: \"/rerun\"\n",
-        trusted_host_base()
+        sandbox_base()
     ))
     .expect("custom command loads");
     let ar = cfg.auto_review().expect("block present");
@@ -764,17 +755,18 @@ fn rerun_command_custom_accepted() {
 }
 
 #[test]
-fn rerun_command_invalid_plus_enabled_trusted_host_names_both_errors() {
-    // Validation errors join the shared `errors` vec, so a bad command
-    // AND a TrustedHost+enabled config fail together with both named.
-    let err = load(&format!(
-        "{}auto_review:\n  enabled: true\n  engine: oci\n  rerun_command: \"review\"\n",
-        trusted_host_base()
-    ))
+fn rerun_command_invalid_plus_enabled_oci_without_sandbox_names_both_errors() {
+    // Validation errors join the shared `errors` vec, so a bad
+    // rerun_command AND an enabled OCI review without a
+    // sandbox: section fail together with both named.
+    let err = load(
+        "state_dir: \"__TMP__/state\"\n\
+         auto_review:\n  enabled: true\n  engine: oci\n  rerun_command: \"review\"\n",
+    )
     .expect_err("both conditions must fail together");
     let msg = format!("{err}");
     assert!(msg.contains("rerun_command"), "got: {msg}");
-    assert!(msg.contains("auto_review.enabled"), "got: {msg}");
+    assert!(msg.contains("sandbox"), "got: {msg}");
 }
 
 // USD ceiling surface (CAD-119): `usd_ceiling` + per-leg-category
@@ -791,9 +783,8 @@ fn load_usd(
     let dir = tempfile::tempdir().expect("tempdir");
     let path = dir.path().join("config.yaml");
     let body = format!(
-        "worker_command: [\"python3\", \"/tmp/bridge.py\"]\n\
-         state_dir: \"{}/state\"\n\
-         reduced_containment_acknowledged: true\n\
+        "state_dir: \"{}/state\"\n\
+         sandbox:\n  image: \"{VALID_IMAGE}\"\n\
          auto_review:\n{}",
         dir.path().display(),
         extra_auto_review
@@ -817,7 +808,7 @@ const FINDER_RATES: &str = "  usd_rates:\n    \
 fn usd_absent_defaults_unset() {
     let cfg = load(&format!(
         "{}auto_review:\n  enabled: false\n",
-        trusted_host_base()
+        sandbox_base()
     ))
     .expect("config loads");
     assert_eq!(

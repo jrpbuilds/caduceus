@@ -57,8 +57,6 @@ fn migration_holds_daemon_lock_across_subprocess_io() {
 poll_interval_seconds: 120
 state_dir: "{}"
 state_backend: "json"
-worker_command: ["python3", "bridge.py"]
-reduced_containment_acknowledged: true
 "#,
             state_dir.to_string_lossy()
         ),

@@ -231,9 +231,6 @@ path = "tests/repo/storage_root_test.rs"
 name = "startup_test"
 path = "tests/daemon/startup_test.rs"
 
-[[test]]
-name = "executor_trusted_host_test"
-path = "tests/executor/executor_trusted_host_test.rs"
 
 [[test]]
 name = "executor_oci_test"
@@ -709,25 +706,10 @@ path = "tests/infra/install_test.rs"
 name = "error_classify_test"
 path = "tests/infra/error_classify_test.rs"
 
-[[test]]
-name = "worker_env_test"
-path = "tests/worker/worker_env_test.rs"
 
-[[test]]
-name = "supervisor_env_test"
-path = "tests/worker/supervisor_env_test.rs"
 
-[[test]]
-name = "worker_command_args_test"
-path = "tests/worker/worker_command_args_test.rs"
 
-[[test]]
-name = "worker_parent_death_test"
-path = "tests/worker/worker_parent_death_test.rs"
 
-[[test]]
-name = "worker_process_test"
-path = "tests/worker/worker_process_test.rs"
 
 [[test]]
 name = "worker_result_test"
@@ -737,33 +719,12 @@ path = "tests/worker/worker_result_test.rs"
 name = "worker_run_test"
 path = "tests/worker/worker_run_test.rs"
 
-[[test]]
-name = "worker_timeout_test"
-path = "tests/worker/worker_timeout_test.rs"
 
-[[test]]
-name = "supervisor_ack_gate_test"
-path = "tests/worker/supervisor_ack_gate_test.rs"
 
-[[test]]
-name = "supervisor_frame_allocation_test"
-path = "tests/worker/supervisor_frame_allocation_test.rs"
 
-[[test]]
-name = "supervisor_cancel_vs_done_test"
-path = "tests/worker/supervisor_cancel_vs_done_test.rs"
 
-[[test]]
-name = "supervisor_transcript_ownership_test"
-path = "tests/worker/supervisor_transcript_ownership_test.rs"
 
-[[test]]
-name = "supervisor_dispatch_inline_test"
-path = "tests/worker/supervisor_dispatch_inline_test.rs"
 
-[[test]]
-name = "worker_transcript_test"
-path = "tests/worker/worker_transcript_test.rs"
 
 [[test]]
 name = "prompt_inline_test"
@@ -918,13 +879,7 @@ path = "tests/readiness_test.rs"
 name = "process_identity_test"
 path = "tests/worker/process_identity_test.rs"
 
-[[test]]
-name = "process_tree_test"
-path = "tests/worker/process_tree_test.rs"
 
-[[test]]
-name = "kill_pid_kill_pgid_test"
-path = "tests/worker/kill_pid_kill_pgid_test.rs"
 
 [[test]]
 name = "open_no_follow_test"

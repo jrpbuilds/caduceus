@@ -117,10 +117,8 @@ fn gc_test_config(base: &Path, watched: Vec<String>) -> Config {
     fs::create_dir_all(state_dir.join("runs")).expect("runs");
     let raw = RawConfig {
         watched_repos: Some(watched.clone()),
-        worker_command: Some(vec!["/bin/true".to_string()]),
         state_dir: Some(state_dir),
         workdir_base: Some(base.to_path_buf()),
-        reduced_containment_acknowledged: Some(true),
         ..Default::default()
     };
     let ctx = LoadContext {
@@ -567,8 +565,6 @@ fn gc_config_explicit_values_resolve() {
     let raw = RawConfig {
         worktree_gc_older_than_days: Some(7),
         worktree_gc_disabled: Some(true),
-        worker_command: Some(vec!["/bin/true".to_string()]),
-        reduced_containment_acknowledged: Some(true),
         ..Default::default()
     };
     let cfg = Config::from_raw(raw, &LoadContext::default()).expect("config");
@@ -581,8 +577,6 @@ fn gc_config_rejects_zero_threshold() {
     use caduceus::config::{Config, LoadContext, RawConfig};
     let raw = RawConfig {
         worktree_gc_older_than_days: Some(0),
-        worker_command: Some(vec!["/bin/true".to_string()]),
-        reduced_containment_acknowledged: Some(true),
         ..Default::default()
     };
     let err = Config::from_raw(raw, &LoadContext::default()).expect_err("zero must fail");

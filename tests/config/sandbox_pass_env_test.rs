@@ -29,9 +29,7 @@ fn load(body: &str) -> Result<Config, CaduceusError> {
 
 fn with_pass_env(entries: &str) -> String {
     format!(
-        "worker_command: [\"python3\", \"/tmp/bridge.py\"]\n\
-         state_dir: \"__TMP__/state\"\n\
-         reduced_containment_acknowledged: true\n\
+        "state_dir: \"__TMP__/state\"\n\
          sandbox:\n\
          \x20 image: \"{VALID_IMAGE}\"\n\
          \x20 pass_env: [{entries}]\n"
@@ -207,9 +205,7 @@ fn conditional_reserved_keys_rejected() {
 #[test]
 fn conditional_keys_rejected_even_when_declared() {
     let body = format!(
-        "worker_command: [\"python3\", \"/tmp/bridge.py\"]\n\
-         state_dir: \"__TMP__/state\"\n\
-         reduced_containment_acknowledged: true\n\
+        "state_dir: \"__TMP__/state\"\n\
          sandbox:\n\
          \x20 image: \"{VALID_IMAGE}\"\n\
          \x20 model: \"declared-model\"\n\

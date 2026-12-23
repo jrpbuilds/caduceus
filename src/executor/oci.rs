@@ -156,7 +156,7 @@ impl Executor for OciExecutor {
                 self.cfg.state_dir.clone(),
                 daemon_id,
                 issue_id,
-                sha256_of(&spec.worker_command.join(" ")),
+                WORKER_COMMAND_SENTINEL_SHA256.to_string(),
                 argv,
                 Some(env_file),
             );
@@ -229,9 +229,13 @@ fn prepare_pre_container(
     Ok((resolved, dao, env_file))
 }
 
-fn sha256_of(input: &str) -> String {
-    use sha2::Digest;
-    let mut hasher = sha2::Sha256::new();
-    hasher.update(input.as_bytes());
-    hex::encode(hasher.finalize())
-}
+/// Sentinel `worker_command_sha256` written since P6-4 (#959).
+///
+/// The `worker_command` config field was deleted (no host worker
+/// argv exists any more), but the `oci_runs.worker_command_sha256`
+/// column is retained until the next schema bump. The sentinel is
+/// the SHA-256 of the empty string — the digest the deleted
+/// `spec.worker_command.join(" ")` produced for the empty argv
+/// the OCI path always resolved.
+const WORKER_COMMAND_SENTINEL_SHA256: &str =
+    "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";

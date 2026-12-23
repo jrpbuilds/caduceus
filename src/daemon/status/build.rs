@@ -20,18 +20,6 @@ pub fn build_report(
     state_dir: &Path,
     state_backend: &str,
 ) -> CaduceusResult<(StatusReport, Option<StatusDiagnostic>)> {
-    build_report_with_worker_arg(state_dir, state_backend, None)
-}
-
-/// [`build_report`] with the configured worker command's script
-/// argument (argv[1]) for the readiness probe (P6-1/L7:
-/// genericised from the former bridge-filename probe — any
-/// worker script path is probed the same way).
-pub fn build_report_with_worker_arg(
-    state_dir: &Path,
-    state_backend: &str,
-    worker_arg: Option<&str>,
-) -> CaduceusResult<(StatusReport, Option<StatusDiagnostic>)> {
     if !state_dir.exists() {
         let report = empty_report(state_dir);
         return Ok((report, Some(StatusDiagnostic::NoState)));
@@ -69,7 +57,7 @@ pub fn build_report_with_worker_arg(
     //    filters for `*.heartbeat` regular files whose
     //    mtime is within the staleness window. The
     //    `read_heartbeat_record` helper parses the
-    //    supervisor's versioned envelope.
+    //    executor's versioned envelope.
     report.live_workers = collect_live_workers(state_dir);
 
     // 4. Review-queue phase counts. Best-effort: a missing
@@ -85,20 +73,12 @@ pub fn build_report_with_worker_arg(
     //    in that mode.
     report.state_corrupt = meta.is_corrupt();
 
-    // 6. Readiness diagnostics: probe the configured worker
-    //    script argument (argv[1]) and provider status (P6-1/L7).
+    // 6. Readiness diagnostics: provider status. The worker
+    //    script probe died with the host worker setting in
+    //    P6-4; the key stays `not-applicable` so the schema is
+    //    unchanged.
     let mut readiness = BTreeMap::new();
-    match worker_arg {
-        Some(arg) if Path::new(arg).is_file() => {
-            readiness.insert("worker".to_string(), "present".to_string());
-        }
-        Some(_) => {
-            readiness.insert("worker".to_string(), "missing".to_string());
-        }
-        None => {
-            readiness.insert("worker".to_string(), "not-applicable".to_string());
-        }
-    }
+    readiness.insert("worker".to_string(), "not-applicable".to_string());
     readiness.insert("provider".to_string(), "not-applicable".to_string());
     report.readiness = Some(readiness);
 

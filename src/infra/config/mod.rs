@@ -3,8 +3,9 @@
 //!
 //! The public [`Config`] is the daemon's canonical view. It is built
 //! from a private [`RawConfig`] deserialisation layer that keeps
-//! `worker_command` optional — the daemon resolves the user-owned
-//! bridge default once it knows where it is loaded from. All
+//! removed keys optional so [`Config::from_raw`] can fail them
+//! with named migration messages (P6-2/P6-4 intercept carriers).
+//! All
 //! validation (regex compilation, allowlist syntax, repo slug
 //! validation, durations, label uniqueness, GitHub-credential denial)
 //! happens in [`Config::from_raw`] so callers see one consolidated
@@ -23,17 +24,6 @@ use serde::{Deserialize, Serialize};
 
 use crate::executor::SandboxEngine;
 use crate::infra::error::{CaduceusError, CaduceusResult};
-
-/// GitHub credential variable names that must never appear in the
-/// worker environment allowlist, even if the operator explicitly adds
-/// them. Source: the worker-result contract in `src/worker/worker_contract.rs`.
-pub const DENIED_ENV_VARS: &[&str] = &[
-    "GITHUB_TOKEN",
-    "CADUCEUS_GITHUB_TOKEN",
-    "GH_TOKEN",
-    "CADUCEUS_LLM_API_KEY",
-    "CADUCEUS_GITHUB_APP_PRIVATE_KEY",
-];
 
 /// GitHub App credentials for installation-token authentication.
 /// When a `github_app` block is present, App auth takes
@@ -169,32 +159,6 @@ impl GitHubAppConfig {
     }
 }
 
-/// Would the worker env assembly copy `name` from the parent
-/// environment — via the default exact/prefix allowlists or an
-/// operator allowlist pattern (exact name or single terminal-`*`
-/// prefix)? Mirrors `allowed_default` / `allowed_explicit` in
-/// `worker_contract`.
-fn env_name_worker_visible(name: &str, allowlist: &[String]) -> bool {
-    use crate::worker::worker_contract::{DEFAULT_ALLOWLIST_EXACT, DEFAULT_ALLOWLIST_PREFIXES};
-    if DEFAULT_ALLOWLIST_EXACT.contains(&name) {
-        return true;
-    }
-    if DEFAULT_ALLOWLIST_PREFIXES.iter().any(|pattern| {
-        pattern
-            .strip_suffix('*')
-            .is_some_and(|body| name.starts_with(body))
-    }) {
-        return true;
-    }
-    allowlist.iter().any(|entry| {
-        if entry.len() > 1 && entry.ends_with('*') && entry.matches('*').count() == 1 {
-            name.starts_with(&entry[..entry.len() - 1])
-        } else {
-            entry == name
-        }
-    })
-}
-
 /// Read the PEM at *path*, refusing a file wider than 0600
 /// before any key material is read (R28 as amended, S3.3):
 /// group/other permission bits are an operator
@@ -269,9 +233,6 @@ fn is_valid_env_var_name(name: &str) -> bool {
     }
     chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
-
-/// Worker command tokens that are always rejected as interpolation.
-const FORBIDDEN_INTERPOLATION_TOKENS: &[&str] = &["$HOME", "${HOME}", "~", "$USER"];
 
 /// Default values the daemon falls back to when an operator omits a
 /// field.
@@ -374,8 +335,6 @@ fn default_token_ceiling() -> u64 {
 }
 pub const DEFAULT_REPO_STORAGE_ROOT: &str = "repos";
 pub const DEFAULT_STATE_BACKEND: &str = "json";
-pub const DEFAULT_EXECUTOR_MODE: crate::executor::ExecutorKind =
-    crate::executor::ExecutorKind::TrustedHost;
 
 /// OCI image pull policy.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -928,7 +887,6 @@ pub struct Config {
     pub log_keep_files: u32,
     pub workdir_base: PathBuf,
     pub watched_repos: Vec<String>,
-    pub worker_command: Vec<String>,
     /// Optional operator instruction injected into the worker prompt.
     /// Empty string means no section is rendered.
     pub worker_instruction: String,
@@ -965,7 +923,6 @@ pub struct Config {
     pub retry_backoff_seconds: u64,
     pub feedback_author_allowlist: Vec<String>,
     pub comment_forbidden_strings: Vec<String>,
-    pub worker_env_allowlist: Vec<String>,
     pub github_token: Option<String>,
     /// True when `github_token` was filled by the `gh auth
     /// token` rung during load (S3.2a deprecation tracking:
@@ -1047,22 +1004,9 @@ pub struct Config {
     /// and disposable worktrees). Defaults to `<state_dir>/repos`.
     /// Must not be a symlink and must use mode 0700.
     pub repo_storage_root: PathBuf,
-    /// Which executor mode the daemon uses to dispatch workers.
-    /// Default [`crate::executor::ExecutorKind::TrustedHost`].
-    /// `Oci` parses in config and is rejected at runtime when no OCI
-    /// executor is available.
-    pub executor_mode: crate::executor::ExecutorKind,
-    /// Operator acknowledgement of reduced containment. Required `true`
-    /// when `executor_mode == TrustedHost` — the daemon refuses to
-    /// dispatch workers on the trusted host without explicit opt-in.
-    /// Defaults to `false`; `Config::from_raw` rejects TrustedHost with
-    /// `ReducedContainmentNotAcknowledged` before any subprocess spawns.
-    pub reduced_containment_acknowledged: bool,
-
-    /// The authoritative OCI sandbox section. `None` for TrustedHost
-    /// configs that omit `sandbox:`; required (and always `Some`) when
-    /// `executor_mode == oci` — `Config::from_raw` rejects OCI configs
-    /// without a valid `sandbox.image`.
+    /// The authoritative OCI sandbox section. `Some` for every
+    /// loaded config except the in-process review engine, which
+    /// never executes the sandbox worker (spec M2).
     pub sandbox: Option<SandboxConfig>,
     /// Auto Review configuration. `None` = block absent = disabled;
     /// `Some` = the operator declared an `auto_review:` section (its
@@ -1242,8 +1186,8 @@ where
 
 /// Loose deserialisation layer used to read the YAML before the source
 /// path is known. All fields are optional here so the daemon can fill
-/// in defaults and resolve the worker command after the load context is
-/// available. Conversion to [`Config`] runs every validation.
+/// in defaults after the load context is available. Conversion to
+/// [`Config`] runs every validation.
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RawConfig {
@@ -1255,8 +1199,7 @@ pub struct RawConfig {
     pub log_keep_files: Option<u32>,
     pub workdir_base: Option<PathBuf>,
     pub watched_repos: Option<Vec<String>>,
-    /// Optional in the raw layer so a missing field can be filled with
-    /// the user-owned bridge default once the load context is known.
+    /// P6-4 intercept carrier (never resolved); see `archive_on_retry`.
     pub worker_command: Option<Vec<String>>,
     /// Optional operator instruction injected into the worker prompt.
     pub worker_instruction: Option<String>,
@@ -1295,6 +1238,7 @@ pub struct RawConfig {
     #[serde(default, deserialize_with = "de_presence_option")]
     pub comment_ignore_patterns: Option<Option<Vec<String>>>,
     pub comment_forbidden_strings: Option<Vec<String>>,
+    /// P6-4 intercept carrier (never resolved); see `archive_on_retry`.
     pub worker_env_allowlist: Option<Vec<String>>,
     /// Deleted YAML token rung (S3.2b): retained only so a
     /// config still carrying a token value fails load in `from_raw`
@@ -1328,19 +1272,23 @@ pub struct RawConfig {
     pub circuit_open_interval_seconds: Option<u64>,
     pub circuit_max_degraded_seconds: Option<u64>,
     pub repo_storage_root: Option<PathBuf>,
-    pub executor_mode: Option<crate::executor::ExecutorKind>,
+    /// P6-4 intercept carrier (never resolved); see `archive_on_retry`.
+    /// Kept as a string so the historical `trusted_host` value can
+    /// be special-cased with its named message.
+    pub executor_mode: Option<String>,
+    /// P6-4 intercept carrier (never resolved); see `archive_on_retry`.
     pub reduced_containment_acknowledged: Option<bool>,
 
     /// Optional in the raw layer — absent means `Config.sandbox` is
-    /// `None` (valid for TrustedHost) unless `executor_mode == oci`.
+    /// `None` (valid only for the in-process review engine).
     pub sandbox: Option<RawSandboxConfig>,
     /// Optional in the raw layer — absent means `Config.auto_review`
     /// is `None` (Auto Review disabled).
     pub auto_review: Option<RawAutoReviewConfig>,
 }
 
-/// Load context — used to resolve paths and the default worker command
-/// when the raw layer leaves them blank. The full env-aware loader
+/// Load context — used to resolve paths when the raw layer leaves
+/// them blank. The full env-aware loader
 /// uses this struct as the seam between parsing and resolution.
 #[derive(Clone, Debug, Default)]
 pub struct LoadContext {
@@ -1463,8 +1411,7 @@ pub fn setup_config(config_dir: &Path, dry_run: bool) -> CaduceusResult<SetupRep
     let yaml_body = r#"# Caduceus configuration — generated by `caduceus setup`
 #
 # Only non-secret fields are stored here; secrets use environment variables
-# (CADUCEUS_GITHUB_TOKEN, GITHUB_TOKEN, gh auth) and the worker env
-# allowlist.
+# (CADUCEUS_GITHUB_TOKEN, GITHUB_TOKEN, gh auth).
 # Optional GitHub App auth (per-installation tokens, posting as the app):
 # github_app:
 #   app_id: 1234567
@@ -1472,10 +1419,10 @@ pub fn setup_config(config_dir: &Path, dry_run: bool) -> CaduceusResult<SetupRep
 #   # installation_id: 123456789  # optional pin; resolved per-owner when absent
 ---
 poll_interval_seconds: 120
-# Required: set this to your worker entry point.
-worker_command: ["python3", "/path/to/worker.py"]
-executor_mode: trusted_host
-reduced_containment_acknowledged: true
+# Required: replace with your digest-pinned worker image
+# (3.0 review is OCI-only; `caduceus doctor` checks readiness).
+sandbox:
+  image: caduceus-worker@sha256:0000000000000000000000000000000000000000000000000000000000000000
 "#;
 
     // The config dir may not exist yet on a fresh standalone install.
@@ -1518,8 +1465,9 @@ impl Config {
     /// Construct a validated [`Config`] from the supplied raw layer.
     ///
     /// Validates every field, compiles regexes, rejects duplicate
-    /// labels and credential names in the allowlist, and requires an
-    /// explicit worker command from the raw layer.
+    /// labels and credential names in the allowlist, and fails
+    /// removed keys (P6-2/P6-4 carriers) with named migration
+    /// messages.
     /// The supplied context carries the captured environment.
     pub fn from_raw(raw: RawConfig, ctx: &LoadContext) -> CaduceusResult<Self> {
         let mut errors: Vec<String> = Vec::new();
@@ -1537,7 +1485,20 @@ impl Config {
         // load intercepts (github_token precedent above): presence
         // hard-fails with the named migration message instead of a
         // generic unknown-field error. Values are never read; the
-        // P6-6 sweep removes the carriers.
+        // P6-6 sweep removes the carriers. P6-4 (#959) adds the
+        // executor keys the same way; `executor_mode` is handled
+        // separately below so the historical `trusted_host` value
+        // keeps its special message.
+        if let Some(value) = raw.executor_mode.as_deref() {
+            if value == "trusted_host" {
+                errors.push(format!(
+                    "executor_mode: {}",
+                    migration_3_0::EXECUTOR_MODE_TRUSTED_HOST_MESSAGE
+                ));
+            } else if let Some(message) = migration_3_0::removed_in_3_0_message("executor_mode") {
+                errors.push(format!("executor_mode: {message}"));
+            }
+        }
         for (present, key) in [
             (raw.archive_on_retry.is_some(), "archive_on_retry"),
             (raw.attic_retention_days.is_some(), "attic_retention_days"),
@@ -1553,6 +1514,12 @@ impl Config {
                 "remove_label_on_completion",
             ),
             (raw.ticket_label_code.is_some(), "ticket_label_code"),
+            (
+                raw.reduced_containment_acknowledged.is_some(),
+                "reduced_containment_acknowledged",
+            ),
+            (raw.worker_command.is_some(), "worker_command"),
+            (raw.worker_env_allowlist.is_some(), "worker_env_allowlist"),
         ] {
             if present {
                 if let Some(message) = migration_3_0::removed_in_3_0_message(key) {
@@ -1624,18 +1591,6 @@ impl Config {
 
         let watched_repos = raw.watched_repos.unwrap_or_default();
         validate_watched_repos(&watched_repos, &mut errors);
-
-        let worker_command = match raw.worker_command {
-            Some(cmd) if !cmd.is_empty() => expand_worker_command(cmd)?,
-            _ => {
-                return Err(CaduceusError::Config(
-                    "worker_command is required".to_string(),
-                ))
-            }
-        };
-        // After resolution, validate worker-command syntax again
-        // (expansion might have introduced issues; mostly defensive).
-        validate_worker_command(&worker_command, &mut errors);
 
         let worker_timeout_seconds = raw
             .worker_timeout_seconds
@@ -1716,29 +1671,8 @@ impl Config {
         let feedback_author_allowlist = raw.feedback_author_allowlist.unwrap_or_default();
 
         let comment_forbidden_strings = raw.comment_forbidden_strings.unwrap_or_default();
-        let worker_env_allowlist = raw.worker_env_allowlist.unwrap_or_default();
 
         validate_comment_forbidden_strings(&comment_forbidden_strings, &mut errors);
-        validate_worker_env_allowlist(&worker_env_allowlist, &mut errors);
-
-        // The App private-key env var must never be worker-visible.
-        // The static deny lists only carry the conventional name,
-        // so reject a configured name the worker env assembly
-        // would copy: an explicit allowlist match (exact or
-        // prefix pattern) or a default-allowed name. Any other
-        // name is excluded by the worker's deny-by-default
-        // assembly (and the conventional name is hard-denied
-        // there too).
-        if let Some(name) = github_app
-            .as_ref()
-            .and_then(|app| app.private_key_env.as_deref())
-        {
-            if env_name_worker_visible(name, &worker_env_allowlist) {
-                errors.push(format!(
-                    "github_app.private_key_env {name:?} is denied from worker environments"
-                ));
-            }
-        }
 
         let api_base = raw.api_base.unwrap_or_else(|| DEFAULT_API_BASE.to_string());
         if let Err(err) = validate_api_base(&api_base) {
@@ -1752,38 +1686,15 @@ impl Config {
             errors.push("discovery_max_pages must be > 0".to_string());
         }
 
-        // Executor mode and reduced-containment opt-in. TrustedHost
-        // requires explicit acknowledgement; Oci is allowed in config
-        // and rejected at runtime when no OCI executor is available.
-        // The validation runs BEFORE any subprocess is spawned.
-        let executor_mode = raw.executor_mode.unwrap_or(DEFAULT_EXECUTOR_MODE);
-        let reduced_containment_acknowledged =
-            raw.reduced_containment_acknowledged.unwrap_or(false);
-        if matches!(executor_mode, crate::executor::ExecutorKind::TrustedHost)
-            && !reduced_containment_acknowledged
-        {
-            errors.push(
-                "trusted-host execution requires reduced_containment_acknowledged: true"
-                    .to_string(),
-            );
-        }
-
-        // Sandbox section. Documented invariant:
-        //   - executor_mode == Oci  → `sandbox:` section REQUIRED,
-        //     `sandbox.image` REQUIRED.
-        //   - executor_mode == TrustedHost → `sandbox:` OPTIONAL; absent
-        //     ⇒ Config.sandbox is None and nothing downstream reads it.
-        //     Present ⇒ validated identically.
-        let is_oci_mode = matches!(executor_mode, crate::executor::ExecutorKind::Oci);
-        // The in-process engine never executes the sandbox
-        // worker, so an `in_process` engine needs no sandbox
-        // section under either executor mode (spec M2); only an
-        // explicit `oci` engine keeps the requirement. An
-        // absent engine key inside a present block resolves
-        // in-process (the §2.5 flipped default), matching the
-        // resolver below. With no block at all the requirement
-        // stands: executor oci itself still needs its sandbox
-        // section to execute anything.
+        // Sandbox section. Documented invariant (3.0 review is
+        // OCI-only): the `sandbox:` section is REQUIRED with a
+        // valid `sandbox.image`, except for the in-process review
+        // engine, which never executes the sandbox worker (spec
+        // M2); only an explicit `oci` engine keeps the
+        // requirement. An absent engine key inside a present
+        // block resolves in-process (the §2.5 flipped default),
+        // matching the resolver below. With no block at all the
+        // requirement stands unless the engine is in-process.
         let engine_in_process = raw.auto_review.is_some()
             && matches!(
                 raw.auto_review.as_ref().and_then(|ar| ar.engine.as_deref()),
@@ -1791,10 +1702,10 @@ impl Config {
             );
         let sandbox = match raw.sandbox {
             None => {
-                if is_oci_mode && !engine_in_process {
+                if !engine_in_process {
                     errors.push(
-                        "executor_mode 'oci' requires a `sandbox:` section with a valid \
-                         `sandbox.image` (name@sha256:<64 hex>)"
+                        "`sandbox:` section with a valid `sandbox.image` \
+                         (name@sha256:<64 hex>) is required (3.0 review is OCI-only)"
                             .to_string(),
                     );
                 }
@@ -1805,8 +1716,8 @@ impl Config {
 
         // Auto Review config. Absent block ⇒ disabled.
         // Resolution order: block first, then the OCI-required check, so
-        // a TrustedHost+enabled config fails with BOTH required changes
-        // named before any other surface reads it.
+        // an enabled config missing its sandbox fails with the
+        // required change named before any other surface reads it.
         let mut auto_review = raw.auto_review.map(|raw_ar| {
             let rerun_command = raw_ar
                 .rerun_command
@@ -2091,21 +2002,6 @@ impl Config {
             }
             ar.usd_rate_sources = sources;
         }
-        if let Some(ar) = &auto_review {
-            if ar.enabled
-                && ar.engine == ReviewEngine::Oci
-                && matches!(executor_mode, crate::executor::ExecutorKind::TrustedHost)
-            {
-                errors.push(
-                    "auto_review.enabled requires OCI execution: set executor_mode: oci \
-                     and provide a valid sandbox: section (digest-pinned image). \
-                     TrustedHost offers no containment for reviewing untrusted PR \
-                     content. Run `caduceus doctor` or see the configuration docs"
-                        .to_string(),
-                );
-            }
-        }
-
         // dry_run is resolved by the env overlay. The raw
         // layer may carry a YAML-supplied hint here for tests; we
         // delegate the merge.
@@ -2397,7 +2293,6 @@ impl Config {
             log_keep_files,
             workdir_base,
             watched_repos,
-            worker_command,
             worker_instruction: raw.worker_instruction.unwrap_or_default(),
             worker_timeout_seconds,
             http_timeout_seconds,
@@ -2416,7 +2311,6 @@ impl Config {
             retry_backoff_seconds,
             feedback_author_allowlist,
             comment_forbidden_strings,
-            worker_env_allowlist,
             github_app,
             github_token_from_gh_rung: false,
             github_token: None,
@@ -2447,8 +2341,6 @@ impl Config {
             circuit_open_interval_seconds,
             circuit_max_degraded_seconds,
             repo_storage_root,
-            executor_mode,
-            reduced_containment_acknowledged,
             sandbox,
             auto_review,
             llm,
@@ -2456,8 +2348,8 @@ impl Config {
     }
 
     /// Panics for hand-built Configs that bypass from_raw in OCI
-    /// paths. Loaded configs may still have `sandbox == None` in
-    /// OCI mode when the review engine is `in_process` (spec M2 /
+    /// paths. Loaded configs may still have `sandbox == None`
+    /// when the review engine is `in_process` (spec M2 /
     /// NB1) — such callers must guard on `cfg.sandbox.is_some()`
     /// (tick reconcile does) or take the `assert_live` dispatch
     /// path, which fails cleanly.
@@ -2495,7 +2387,6 @@ impl Config {
             log_keep_files: DEFAULT_LOG_KEEP_FILES,
             workdir_base,
             watched_repos: Vec::new(),
-            worker_command: vec!["python3".to_string(), "bridge.py".to_string()],
             worker_instruction: String::new(),
             worker_timeout_seconds: DEFAULT_WORKER_TIMEOUT_SECONDS,
             http_timeout_seconds: DEFAULT_HTTP_TIMEOUT_SECONDS,
@@ -2514,7 +2405,6 @@ impl Config {
             retry_backoff_seconds: DEFAULT_RETRY_BACKOFF_SECONDS,
             feedback_author_allowlist: Vec::new(),
             comment_forbidden_strings: Vec::new(),
-            worker_env_allowlist: Vec::new(),
             github_token: None,
             github_token_from_gh_rung: false,
             github_app: None,
@@ -2535,14 +2425,6 @@ impl Config {
             circuit_open_interval_seconds: DEFAULT_CIRCUIT_OPEN_INTERVAL_SECONDS,
             circuit_max_degraded_seconds: DEFAULT_CIRCUIT_MAX_DEGRADED_SECONDS,
             repo_storage_root: root.join("repos"),
-            executor_mode: DEFAULT_EXECUTOR_MODE,
-            // `test_defaults` opts in to trusted-host execution so the
-            // existing test suite loads without each test setting the
-            // flag explicitly. Tests that exercise the opt-in error
-            // path construct a `RawConfig` with the field set to
-            // `Some(false)`.
-            reduced_containment_acknowledged: true,
-
             // One valid default sandbox. `test_defaults` bypasses
             // from_raw, so the regex never sees the placeholder image;
             // YAML-loading tests supply real-shaped digests.

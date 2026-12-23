@@ -100,10 +100,12 @@ fn require_daemon_binary() -> PathBuf {
 // Fixture: WorkerScript.
 // ---------------------------------------------------------------------------
 
+#[allow(dead_code)]
 struct WorkerScript {
     path: PathBuf,
 }
 
+#[allow(dead_code)]
 impl WorkerScript {
     fn write(state_dir: &Path, body: &str) -> Self {
         let path = state_dir.join("worker.sh");
@@ -140,13 +142,12 @@ impl IsolatedState {
         }
     }
 
-    fn write_config(&self, worker: &WorkerScript, poll_interval_seconds: u64, dry_run: bool) {
+    fn write_config(&self, _worker: &WorkerScript, poll_interval_seconds: u64, dry_run: bool) {
         let yaml = format!(
-            "caduceus:\n  state_dir: \"{}\"\n  api_base: \"{}\"\n  poll_interval_seconds: {}\n  worker_command:\n    - \"{}\"\n  dry_run: {}\n  reduced_containment_acknowledged: true\n",
+            "caduceus:\n  state_dir: \"{}\"\n  api_base: \"{}\"\n  poll_interval_seconds: {}\n  sandbox:\n    image: caduceus-worker@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n  dry_run: {}\n",
             self.state_dir.display(),
             self.api_base,
             poll_interval_seconds,
-            worker.path().display(),
             dry_run,
         );
         fs::write(&self.config_path, yaml).expect("write config");
@@ -807,17 +808,13 @@ fn test_config_provider_authority_failures() {
         "missing caduceus block must surface Config or Yaml error, got {err:?}"
     );
 
-    // --- Unacknowledged reduced containment ---------------------------
-    // `executor_mode: trusted_host` + `reduced_containment_acknowledged:
-    // false` is rejected by `Config::from_raw` with a `Config(String)`
-    // error. The `ReducedContainmentNotAcknowledged` variant is on the
-    // typed error surface (consumed at runtime by the orchestrator's
-    // failure classification) but the config-time check returns the
-    // generic `Config` variant.
+    // --- Legacy executor key ------------------------------------------
+    // `executor_mode: trusted_host` is rejected by `Config::from_raw`
+    // with a `Config(String)` error (the P6-4 migration intercept).
     fs::write(&cfg_path, UNACKNOWLEDGED_CONTAINMENT_YAML).expect("write unack yaml");
     let err = Config::load_from(&cfg_path).unwrap_err();
     assert!(
         matches!(err, CaduceusError::Config(_)),
-        "unacknowledged trusted-host execution must be rejected with Config error, got {err:?}"
+        "legacy executor key must be rejected with Config error, got {err:?}"
     );
 }

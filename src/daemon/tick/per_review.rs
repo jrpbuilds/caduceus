@@ -20,11 +20,10 @@
 //! | Infra (transport, git, IO, OCI) | `Infrastructure` | `finish_infrastructure` |
 //!
 //! Result path: the daemon reads the worker result
-//! EXCLUSIVELY from `ExecutorOutcome.result_path` — OCI:
-//! `<state_dir>/oci-runs/<run_id>/output/worker-result.json`;
-//! TrustedHost: `<worktree>/worker-result.json`. No legacy fallback,
-//! no synthesized result: a missing result file is an execution
-//! failure through the retry budget.
+//! EXCLUSIVELY from `ExecutorOutcome.result_path`
+//! (`<state_dir>/oci-runs/<run_id>/output/worker-result.json`).
+//! No legacy fallback, no synthesized result: a missing result
+//! file is an execution failure through the retry budget.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -34,7 +33,6 @@ use tokio_util::sync::CancellationToken;
 use tracing::info;
 
 use crate::daemon::orchestration::{classify_error, FailureClass, ReviewRunGuard, Services};
-use crate::executor::ExecutorKind;
 use crate::github::pr::fetch_pull_request;
 use crate::github::Client;
 use crate::infra::config::{BudgetPreset, Config, ExpertLimits};
@@ -110,12 +108,7 @@ fn emit_worker_completed(target: &ReviewTarget, run_id: &str) {
     );
 }
 
-fn emit_execution_failed(
-    target: &ReviewTarget,
-    run_id: &str,
-    cause: &str,
-    executor_mode: ExecutorKind,
-) {
+fn emit_execution_failed(target: &ReviewTarget, run_id: &str, cause: &str) {
     info!(
         target: "caduceus",
         event = REVIEW_EXECUTION_FAILED_EVENT,
@@ -123,7 +116,6 @@ fn emit_execution_failed(
         pr = target.pull_request,
         head_sha = target.head_sha,
         run_id = run_id,
-        executor_mode = ?executor_mode,
         error = %cause,
         "review execution failed; routing through the retry budget"
     );
@@ -264,7 +256,7 @@ pub(crate) async fn handle_review_infra_or_retry(
     }
     if class.counts_against_retry_budget() {
         let error_text = err.to_string();
-        emit_execution_failed(guard.target(), &run_id, &error_text, cfg.executor_mode);
+        emit_execution_failed(guard.target(), &run_id, &error_text);
         let new_phase = guard
             .finish_retry(&error_text, cfg.max_retries_per_issue)
             .await?;
@@ -628,7 +620,6 @@ pub(crate) async fn run_review_claim(
         // passes `context_json` through to CADUCEUS_CONTEXT_JSON
         // verbatim, and the empty object is the documented default.
         context_json: "{}".to_string(),
-        worker_command: cfg.worker_command.clone(),
         cancellation: spec_cancel,
     };
     emit_started(&target, &run_id);
@@ -1047,7 +1038,7 @@ async fn finish_zero_ok_partial(
         return Ok(TickOutcome::Failed);
     }
     if class.counts_against_retry_budget() {
-        emit_execution_failed(target, run_id, degraded_text, cfg.executor_mode);
+        emit_execution_failed(target, run_id, degraded_text);
         let new_phase = guard
             .finish_retry(degraded_text, cfg.max_retries_per_issue)
             .await?;
@@ -1887,7 +1878,6 @@ async fn run_review_claim_oci_binary(
         worktree: mirror.path.clone(),
         run_id: run_id.clone(),
         context_json: "{}".to_string(),
-        worker_command: cfg.worker_command.clone(),
         cancellation: run_cancel.clone(),
     };
     emit_started(&target, &run_id);

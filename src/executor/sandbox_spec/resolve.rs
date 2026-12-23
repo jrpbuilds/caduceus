@@ -92,16 +92,13 @@ pub fn resolve_with_env(
         &runtime.target,
     );
 
-    // 13. Command — worker argv. Binary-worker mode runs the
-    // image's own exec-form entrypoint (`caduceus worker-run`,
-    // slice 4), so the resolved command is empty and the
-    // renderer emits no `--entrypoint`/args — the stanza's
-    // `worker_command` (the harness argv) is never consulted.
-    let command = if runtime.binary_worker {
-        Vec::new()
-    } else {
-        runtime.worker_command.clone()
-    };
+    // 13. Command — the container always runs the image's own
+    // exec-form entrypoint (`caduceus worker-run`), so the
+    // resolved command is empty and the renderer emits no
+    // `--entrypoint`/args. The config-file worker argv was
+    // deleted with the host executor in P6-4; binary-worker is the
+    // sole OCI path.
+    let command = Vec::new();
 
     // 14. Name — container name == run_id.
     let name = runtime.run_id.clone();

@@ -148,8 +148,7 @@ fn run_cli(dir: &Path, backend: Backend, args: &[&str]) -> std::process::Output 
         Backend::Sqlite => "  state_backend: \"sqlite\"\n",
     };
     let yaml = format!(
-        "caduceus:\n  state_dir: \"{}\"\n{backend_yaml}  worker_command:\n    - \"python3\"\n    - \"{}/bridge.py\"\n  reduced_containment_acknowledged: true\n",
-        dir.display(),
+        "caduceus:\n  state_dir: \"{}\"\n{backend_yaml}  sandbox:\n    image: caduceus-worker@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n",
         dir.display()
     );
     fs::write(&config_path, yaml).unwrap();

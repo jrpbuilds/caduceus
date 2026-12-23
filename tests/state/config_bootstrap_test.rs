@@ -55,8 +55,9 @@ fn load_with_context_explicit_env_authoritative() {
     write(
         &explicit,
         r#"
-        worker_command: ["python3", "/from/explicit.py"]
-        reduced_containment_acknowledged: true
+        poll_interval_seconds: 111
+        sandbox:
+          image: caduceus-worker@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
         "#,
     );
     let env = RawEnv {
@@ -68,10 +69,7 @@ fn load_with_context_explicit_env_authoritative() {
         &[("CADUCEUS_GITHUB_TOKEN", Some("test-token-stub"))],
         || Config::load_with_context(&env).expect("explicit path wins"),
     );
-    assert_eq!(
-        cfg.worker_command.get(1).map(String::as_str),
-        Some("/from/explicit.py")
-    );
+    assert_eq!(cfg.poll_interval_seconds, 111);
 }
 
 #[test]
@@ -119,7 +117,7 @@ fn readiness_diagnostics_populated() {
     let readiness = report.readiness.expect("readiness should be Some");
     assert!(readiness.contains_key("worker"), "worker key missing");
     assert!(readiness.contains_key("provider"), "provider key missing");
-    // No worker script argument configured: probe not applicable.
+    // No host worker command exists any more (P6-4): not applicable.
     assert_eq!(
         readiness.get("worker").map(String::as_str),
         Some("not-applicable")
@@ -128,37 +126,6 @@ fn readiness_diagnostics_populated() {
         readiness.get("provider").map(String::as_str),
         Some("not-applicable")
     );
-}
-
-#[test]
-fn readiness_diagnostics_worker_arg_present_and_missing() {
-    let root = tempdir("ac05-readiness-present");
-    let state_dir = root.join("caduceus-state");
-    std::fs::create_dir_all(&state_dir).expect("create state dir");
-
-    // Any worker script path probes the same way (P6-1/L7) —
-    // deliberately not the old privileged bridge filename.
-    let script = root.join("my-worker.py");
-    write(&script, "#!/usr/bin/env python3\n");
-
-    let (report, _) = caduceus::status::build_report_with_worker_arg(
-        &state_dir,
-        "json",
-        Some(script.to_str().expect("script path utf8")),
-    )
-    .expect("build report with readiness");
-    let readiness = report.readiness.expect("readiness should be Some");
-    assert_eq!(readiness.get("worker").map(String::as_str), Some("present"));
-
-    let missing = root.join("no-such-worker.py");
-    let (report, _) = caduceus::status::build_report_with_worker_arg(
-        &state_dir,
-        "json",
-        Some(missing.to_str().expect("missing path utf8")),
-    )
-    .expect("build report with readiness");
-    let readiness = report.readiness.expect("readiness should be Some");
-    assert_eq!(readiness.get("worker").map(String::as_str), Some("missing"));
 }
 
 #[test]
@@ -189,24 +156,23 @@ fn setup_config_creates_mode_0600() {
             content.contains("poll_interval_seconds"),
             "config should contain poll_interval_seconds"
         );
+        // P6-4: the generated template carries an active sandbox:
+        // block (3.0 review is OCI-only) and none of the deleted
+        // executor keys.
         assert!(
-            content.contains("worker_command"),
-            "config should contain worker_command"
+            content.contains("sandbox:"),
+            "config should contain a sandbox: block"
         );
-        // The generated template is an explicit TrustedHost config and
-        // omits the optional `sandbox:` section entirely.
-        assert!(
-            content.contains("executor_mode: trusted_host"),
-            "config should contain executor_mode: trusted_host"
-        );
-        assert!(
-            content.contains("reduced_containment_acknowledged: true"),
-            "config should contain reduced_containment_acknowledged: true"
-        );
-        assert!(
-            !content.contains("sandbox:"),
-            "config must not emit a sandbox: section"
-        );
+        for deleted in [
+            "worker_command",
+            "executor_mode",
+            "reduced_containment_acknowledged",
+        ] {
+            assert!(
+                !content.contains(deleted),
+                "generated config must not mention deleted key {deleted}"
+            );
+        }
         // The first run creates a standalone file (no wrapper)
         assert!(
             !content.contains("caduceus:"),
@@ -224,12 +190,7 @@ fn setup_config_creates_mode_0600() {
             },
         )
         .expect("generated config must load through Config::from_raw");
-        assert_eq!(
-            loaded.executor_mode,
-            caduceus::executor::ExecutorKind::TrustedHost
-        );
-        assert!(loaded.reduced_containment_acknowledged);
-        assert!(loaded.sandbox.is_none());
+        assert!(loaded.sandbox.is_some());
     });
 }
 

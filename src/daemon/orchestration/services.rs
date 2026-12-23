@@ -117,8 +117,8 @@ impl Git for GitRunnerAdapter {
 ///
 /// `executor` is the `Arc<dyn Executor>` that the tick dispatch
 /// site uses to spawn workers. The trait object seam is the
-/// single point of dispatch — `TrustedHostExecutor` and
-/// `OciExecutor` both implement the `Executor` trait.
+/// single point of dispatch — `OciExecutor` implements the
+/// `Executor` trait.
 #[derive(Clone)]
 pub struct Services {
     pub clock: Arc<dyn Clock>,

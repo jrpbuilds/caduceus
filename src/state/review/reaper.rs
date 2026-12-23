@@ -12,7 +12,7 @@ use chrono::{DateTime, Utc};
 
 use crate::infra::error::{CaduceusError, CaduceusResult};
 use crate::state::identity::process_start_identity;
-use crate::worker::supervisor::process_lifecycle::IDENTITY;
+use crate::state::identity::IDENTITY;
 
 use super::claim::{atomic_write, sync_dir};
 use super::{

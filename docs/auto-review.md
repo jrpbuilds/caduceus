@@ -37,7 +37,6 @@ Auto Review requires OCI execution — reviewing untrusted PR content needs
 containment. The minimal config looks like this:
 
 ```yaml
-executor_mode: oci
 sandbox:
   image: registry.example.com/caduceus-worker@sha256:<64-hex-digest>
   # ... other sandbox fields: see the Config reference below
@@ -96,7 +95,7 @@ bucket-stratified captures yet — and are revisited at
 
 ### OCI worker mode (`worker-run`)
 
-Under `executor_mode: oci`, the review engine runs inside the
+The review engine runs inside the
 sandbox container as `caduceus worker-run` (OCI slice 2/5).
 The binary reads a host-written input envelope
 (`CADUCEUS_INPUT_PATH`: prep bundle, voice forbidden-strings,
@@ -188,20 +187,20 @@ from. Rollback is re-pinning the previous digest. The pull policy
 the registry is contacted; every path still verifies against the
 pin.
 
-### TrustedHost is rejected
+### A sandbox block is required
 
-If `auto_review.enabled` is `true` and `executor_mode` is `trusted_host`, config
-load fails with this deliberate error:
+3.0 review is OCI-only: config load fails unless a `sandbox:` section with a
+valid `sandbox.image` (digest-pinned) is present:
 
 ```text
-auto_review.enabled requires OCI execution: set executor_mode: oci
-and provide a valid sandbox: section (digest-pinned image).
-TrustedHost offers no containment for reviewing untrusted PR
-content. Run `caduceus doctor` or see the configuration docs
+`sandbox:` section with a valid `sandbox.image`
+(name@sha256:<64 hex>) is required (3.0 review is OCI-only)
 ```
 
-The fix is both changes named in the message: switch to `executor_mode: oci` and
-provide a valid `sandbox:` block with a digest-pinned image.
+The only exemption is the in-process review engine, which never executes the
+sandbox worker. Legacy `executor_mode` / `worker_command` keys from 2.x
+configs fail load with a named migration message (`caduceus doctor
+--config-check` lists them).
 
 ## How reviews are discovered and run
 
@@ -486,11 +485,10 @@ failure, not a silent ignore.
 | `worker_parallelism` | `u32` | `1` | `:415` | Top-level global pool permits (all repos, issues + reviews) |
 | `per_repo_parallelism` | `u32` | `1` | `:433` | Top-level per-repo cap **per tick process** (overlapping ticks multiply it host-wide); effective same-repo concurrency per process = `min(global permits available, per_repo_parallelism)`; must be `> 0` |
 | `state_backend` | `String` | `"json"` | `:319` | `"json"` or `"sqlite"`; review supports both |
-| `executor_mode` | `ExecutorKind` | `TrustedHost` | `:425` | Auto Review requires `oci` |
-| `sandbox` | block | absent | `:136, :437` | Required when `executor_mode: oci` |
+| `sandbox` | block | absent | `:136, :437` | Required unless the in-process review engine is selected (3.0 review is OCI-only) |
 | `github_app` | block | absent | `GitHubAppConfig` | GitHub App installation-token auth. When present it takes precedence over the static token chain (`$CADUCEUS_GITHUB_TOKEN` → `$GITHUB_TOKEN` → `gh auth token`); a PEM load failure is a hard error with **no fallback** to a user PAT. The final `gh auth token` rung is deprecated: resolving through it logs a deprecation warning (Phase 3 slice S3.2a) — migrate to App config or `CADUCEUS_GITHUB_TOKEN`. A config still carrying a `github_token` value fails to load (rung deleted in Phase 3 slice S3.2b) — move the token to `CADUCEUS_GITHUB_TOKEN`. See "GitHub App authentication" under Troubleshooting |
 | `github_app.app_id` | `u64` | required | | GitHub App ID; must be `> 0` |
-| `github_app.private_key_path` / `github_app.private_key_env` | string | exactly one required | | PEM source: a `.pem` path on disk, or the name of the env var holding the PEM. Both set (or neither) is a load error. The env name must not be worker-visible: a name matched by `worker_env_allowlist` or a default worker allowlist entry is rejected at load (the conventional `CADUCEUS_GITHUB_APP_PRIVATE_KEY` is hard-denied from workers like every credential name) |
+| `github_app.private_key_path` / `github_app.private_key_env` | string | exactly one required | | PEM source: a `.pem` path on disk, or the name of the env var holding the PEM. Both set (or neither) is a load error. The env name must not be a denied credential name: the conventional `CADUCEUS_GITHUB_APP_PRIVATE_KEY` is hard-denied from worker environments like every credential name (`denied_name` authority, re-applied to every `sandbox.pass_env` entry at assembly) |
 | `github_app.installation_id` | `u64` | absent | | Installation pin (`> 0` when set): every repo uses this installation. Absent = resolve the installation per repo owner via the API (cached per owner) |
 
 ### USD ceiling and standard rates
@@ -673,7 +671,7 @@ CADUCEUS_LLM_API_KEY=...  # your DeepSeek API key
 
 ```yaml
 # config fragment (see the config docs for the mandatory
-# executor_mode/sandbox blocks that accompany auto_review):
+# sandbox block that accompanies auto_review):
 auto_review:
   enabled: true
   usd_ceiling: 2.50
@@ -709,7 +707,7 @@ CADUCEUS_LLM_API_KEY=...  # your Z.ai API key
 
 ```yaml
 # config fragment (see the config docs for the mandatory
-# executor_mode/sandbox blocks that accompany auto_review):
+# sandbox block that accompanies auto_review):
 auto_review:
   enabled: true
   usd_ceiling: 2.50
@@ -741,7 +739,7 @@ CADUCEUS_LLM_API_KEY=...  # your Mistral API key
 
 ```yaml
 # config fragment (see the config docs for the mandatory
-# executor_mode/sandbox blocks that accompany auto_review):
+# sandbox block that accompanies auto_review):
 auto_review:
   enabled: true
   usd_ceiling: 2.50
@@ -766,7 +764,7 @@ CADUCEUS_LLM_API_KEY=...  # your xAI API key
 
 ```yaml
 # config fragment (see the config docs for the mandatory
-# executor_mode/sandbox blocks that accompany auto_review):
+# sandbox block that accompanies auto_review):
 auto_review:
   enabled: true
   usd_ceiling: 2.50
@@ -812,7 +810,7 @@ CADUCEUS_LLM_API_KEY=...  # your OpenAI API key
 
 ```yaml
 # config fragment (see the config docs for the mandatory
-# executor_mode/sandbox blocks that accompany auto_review):
+# sandbox block that accompanies auto_review):
 auto_review:
   enabled: true
   usd_ceiling: 2.50
@@ -915,8 +913,8 @@ JSON envelope.
 Symptom: `caduceus run` fails at config load with the error quoted in [Enabling
 Auto Review](#enabling-auto-review).
 
-Fix: switch to `executor_mode: oci` and add a valid `sandbox:` block with a
-digest-pinned image. Run `caduceus doctor` to verify readiness.
+Fix: add a valid `sandbox:` block with a digest-pinned image.
+Run `caduceus doctor` to verify readiness.
 
 ### "Reviews are not appearing"
 

@@ -13,17 +13,21 @@
 //! suite; this file pins the per-tick controller's
 //! decision logic against deterministic local fixtures.
 
-use caduceus::config::{AutoReviewConfig, Config, LoadContext, PublicationMode, RawConfig};
+use caduceus::config::{
+    AutoReviewConfig, Config, LoadContext, PublicationMode, RawConfig, RawSandboxConfig,
+};
 use caduceus::error::CaduceusError;
 use caduceus::meta::TickOutcome;
 use caduceus::orchestration::FailureClass;
 
 fn empty_config(state_dir: &std::path::Path) -> Config {
     let raw = RawConfig {
-        worker_command: Some(vec!["/bin/true".to_string()]),
         state_dir: Some(state_dir.to_path_buf()),
         watched_repos: Some(Vec::new()),
-        reduced_containment_acknowledged: Some(true),
+        sandbox: Some(RawSandboxConfig {
+            image: Some("caduceus-worker@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string()),
+            ..Default::default()
+        }),
         ..Default::default()
     };
     let ctx = LoadContext {
@@ -210,8 +214,10 @@ fn run_blocking_reports_failure_for_missing_state_dir() {
             state_dir: Some(std::path::PathBuf::from(
                 "/nonexistent/caduceus-tick-test/xyz",
             )),
-            worker_command: Some(vec!["/bin/true".to_string()]),
-            reduced_containment_acknowledged: Some(true),
+            sandbox: Some(RawSandboxConfig {
+                image: Some("caduceus-worker@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string()),
+                ..Default::default()
+            }),
             ..Default::default()
         },
         &LoadContext::default(),
@@ -319,13 +325,15 @@ fn tick_config(
 ) -> Config {
     let state_dir = base.join("state");
     let raw = RawConfig {
-        worker_command: Some(vec!["/bin/true".to_string()]),
         state_dir: Some(state_dir),
         workdir_base: Some(base.to_path_buf()),
         watched_repos: Some(watched),
-        reduced_containment_acknowledged: Some(true),
         worktree_gc_disabled: gc_disabled,
         worktree_gc_older_than_days: gc_days,
+        sandbox: Some(RawSandboxConfig {
+            image: Some("caduceus-worker@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string()),
+            ..Default::default()
+        }),
         ..Default::default()
     };
     let ctx = LoadContext {
@@ -1136,11 +1144,6 @@ async fn tick_inner_retains_carried_task_and_ignores_issue_entries() {
 
     let sentinel = root.join("worker-release");
     let mut cfg = tick_config(root, vec!["owner/r".to_string()], None, None);
-    cfg.worker_command = vec![
-        "sh".to_string(),
-        "-c".to_string(),
-        format!("while [ ! -f {} ]; do sleep 0.05; done", sentinel.display()),
-    ];
     cfg.worker_parallelism = 4;
     cfg.per_repo_parallelism = 4;
     cfg.poll_interval_seconds = 0;
@@ -1769,7 +1772,6 @@ async fn oci_reconcile_first_iteration_only_spares_cohort_straggler() {
 
     let sentinel = root.path().join("worker-release");
     let mut cfg = tick_config(root.path(), vec!["owner/r".to_string()], None, None);
-    cfg.executor_mode = caduceus::executor::ExecutorKind::Oci;
     cfg.sandbox = Config::test_defaults(root.path()).sandbox;
     assert!(cfg.sandbox.is_some(), "pin needs the sandbox gate open");
     cfg.poll_interval_seconds = 0;

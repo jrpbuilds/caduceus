@@ -37,9 +37,9 @@ impl Default for ProbeOptions {
     }
 }
 
-/// Execute the mandatory checks live.  If the configuration has no sandbox,
-/// the report is still returned with an actionable failure rather than a
-/// panic, which makes `doctor` useful on TrustedHost-only installations.
+/// Execute the mandatory checks live.  If the configuration has no sandbox
+/// (the in-process engine), the report is still returned with an
+/// actionable failure rather than a panic.
 pub async fn run_live(cfg: &Config) -> ReadinessReport {
     let mut report = run_live_with_options(cfg, &ProbeOptions::default()).await;
     // Doctor-only: the dispatch path (`assert_live` →
@@ -67,7 +67,7 @@ async fn run_live_inner(
         let mut report = assemble_report(vec![CheckResult::fail(
             CheckId::Engine,
             "no sandbox configuration is present",
-            "configure executor_mode: oci and a complete sandbox section, or keep trusted_host mode",
+            "configure a complete sandbox section with a valid `sandbox.image` (3.0 review is OCI-only), or run the in-process review engine",
         )]);
         if include_diagnostics {
             report.sqlite_store = sqlite_store_report(cfg);

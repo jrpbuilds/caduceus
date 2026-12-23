@@ -7,7 +7,9 @@
 //! configs keep loading unchanged. Keys whose owning slice has
 //! deleted the behaviour additionally hard-fail at load behind
 //! `RawConfig` intercept carriers (the P6-2 ticket-work keys first);
-//! the P6-6 sweep removes the carriers.
+//! the P6-6 sweep removes the carriers. P6-4 added the executor keys
+//! (`executor_mode`, `reduced_containment_acknowledged`,
+//! `worker_command`, `worker_env_allowlist`) the same way.
 
 use serde_yaml::Value;
 
@@ -79,7 +81,7 @@ pub const REMOVED_IN_3_0: &[(&str, &str)] = &[
     ),
     (
         "worker_command",
-        "removed — 3.0 runs the LLM in-process (set CADUCEUS_LLM_MODEL)",
+        "removed — 3.0 review runs in-process or via the OCI binary worker; there is no host worker command",
     ),
     (
         "worker_env_allowlist",
@@ -119,7 +121,7 @@ pub const RENAMED_IN_3_0: &[(&str, &str, &str)] = &[
 ];
 
 /// Special message for `executor_mode: trusted_host`.
-const EXECUTOR_MODE_TRUSTED_HOST_MESSAGE: &str = "removed in 3.0 — trusted_host is removed in the 3.0 target state; it is still the default today and sandbox: has no effect under it today (configure sandbox: with executor_mode: oci)";
+pub(crate) const EXECUTOR_MODE_TRUSTED_HOST_MESSAGE: &str = "removed in 3.0 — trusted_host execution is deleted; configure `sandbox:` for OCI execution (or use the in-process review engine)";
 
 /// Scan an already-unwrapped `caduceus:` section (or standalone
 /// root) for 3.0 removals/renames. Findings are sorted by key.

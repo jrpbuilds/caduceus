@@ -323,11 +323,6 @@ pub enum CaduceusError {
     #[error("OCI secret leak detected in output for {run_id}")]
     OciSecretLeakDetected { run_id: String },
 
-    /// Trusted-host execution without acknowledgement; fires at `Config::load`
-    /// before any subprocess, so a failing daemon never starts the worker.
-    #[error("trusted-host execution requires reduced_containment_acknowledged: true in config")]
-    ReducedContainmentNotAcknowledged,
-
     #[error("OCI image is not digest-pinned: {reference}")]
     OciImageNotDigestPinned { reference: String },
 

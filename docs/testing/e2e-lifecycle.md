@@ -60,32 +60,17 @@ Everything else runs for real:
 
 ### Why the executor deviates from `Services::production`
 
-`run_review_claim` pins the supervisor's `self_exe` to
-`std::env::current_exe()`. Inside a test binary that is the libtest
-harness, which does not implement the hidden `__worker-supervisor`
-command. The harness therefore implements `Executor` with the same body
-as `TrustedHostExecutor` but passes `ReleaseBinary::locate()` — the
-same `caduceus` binary production re-execs — as `self_exe`. The
-supervisor subprocess, the framed control protocol, the sanitized
-worker env, and the worker subprocess are all the real production
-machinery.
-
-### Why `FAKE_REVIEW_RESULT` rides the worker argv
-
-The production supervisor builds the worker environment with an EMPTY
-allowlist (`src/main.rs` `run_supervisor_mode`), so a
-`worker_env_allowlist` entry is dropped by `env_clear()`. The harness
-therefore selects the scripted result through the worker command:
-
-```toml
-worker_command = ["env", "FAKE_REVIEW_RESULT=fail", "python3", "<abs>tests/fixtures/review_harness.py"]
-```
-
-`/usr/bin/env` survives the sanitized environment (PATH is a default
-allowlist entry) and injects the selector for the harness's own
-process. The harness still runs as a real subprocess and still asserts
-the real prompt's §1–§6 order and schema version before writing the
-real result file.
+`Services::production` builds the OCI executor, which needs a real
+container engine. The harness instead implements `Executor` with an
+in-process fake that replicates the former `review_harness.py`
+worker contract: it asserts the real prompt's §1–§6 order and
+schema version, then writes the scripted result document
+(`pass` / `fail` / `inconsistent` / `malformed` / `oversized`,
+selected per claim via `worker_cfg(kind)` → the fake's shared kind
+cell). The hidden `__worker-supervisor` transport this harness
+previously drove for real was deleted in P6-4 (#959) together with
+the `worker_command` setting; dispatch, finalizer, store, and
+publication still run the real production code.
 
 ### Why the wire SHAs are real commits
 

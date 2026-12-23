@@ -1,15 +1,13 @@
 //! Executor abstraction for worker dispatch.
 //!
 //! The [`Executor`] trait decouples worker dispatch from the concrete
-//! trusted-host subprocess path. Dispatch sites call
-//! [`executor_for_config`] to obtain an [`Arc<dyn Executor>`] matching
-//! the configured mode, then call [`Executor::run`] with an
-//! [`ExecutorSpec`].
+//! container engine. Dispatch sites call [`executor_for_config`] to
+//! obtain an [`Arc<dyn Executor>`], then call [`Executor::run`] with
+//! an [`ExecutorSpec`].
 //!
-//! The module owns two implementations:
+//! The module owns one implementation (the trusted-host subprocess
+//! executor was deleted in P6-4; OCI is the sole dispatch path):
 //!
-//! * [`trusted_host::TrustedHostExecutor`] — wraps
-//!   [`crate::worker::supervisor::supervise`] unchanged.
 //! * [`oci::OciExecutor`] — dispatches workers via Docker or Podman
 //!   CLI. The `create` argv is produced by the pure
 //!   [`sandbox_spec::resolve`] → [`sandbox_renderer::render`] pipeline;
@@ -29,7 +27,6 @@ use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
 
-use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 
 use crate::github::issue::IssueKey;
@@ -37,10 +34,8 @@ use crate::infra::config::Config;
 use crate::infra::disk::DiskPressureGuard;
 use crate::infra::error::CaduceusResult;
 use crate::review::ReviewTarget;
-use crate::worker::supervisor::SupervisorOutcome;
 
 use self::oci::OciExecutor;
-use self::trusted_host::TrustedHostExecutor;
 
 pub mod engine_probe;
 pub mod oci;
@@ -50,9 +45,9 @@ pub mod oci_image;
 pub mod oci_lifecycle;
 pub mod oci_platform;
 pub mod oci_tail;
+pub mod run_artifacts;
 pub mod sandbox_renderer;
 pub mod sandbox_spec;
-pub mod trusted_host;
 
 pub use sandbox_spec::{
     EngineMode, GitShadowKind, MountLabel, MountSpec, RuntimeFacts, SandboxEngine, SandboxSpec,
@@ -72,8 +67,7 @@ pub enum WorkTarget {
 }
 
 /// Issue-path payload — byte-for-byte the former flat `ExecutorSpec`
-/// issue fields, kept so the issue env contract and supervisor argv
-/// stay unchanged.
+/// issue fields, kept so the issue env contract stays unchanged.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct IssueWorkTarget {
     /// The issue key being worked on.
@@ -106,27 +100,43 @@ impl WorkTarget {
 /// to dispatch a worker, regardless of mode.
 #[derive(Clone, Debug)]
 pub struct ExecutorSpec {
-    /// Path to the running caduceus binary (re-exec for supervisor mode).
+    /// Path to the running caduceus binary.
     pub self_exe: PathBuf,
     /// The work item this run addresses — issue or PR review.
     pub target: WorkTarget,
-    /// The worktree root path (supervisor cwd; OCI volume mount target).
+    /// The worktree root path (OCI volume mount target).
     pub worktree: PathBuf,
     /// Unique run identifier for this dispatch.
     pub run_id: String,
     /// JSON-encoded worker context.
     pub context_json: String,
-    /// Worker command argv (bridge script + args).
-    pub worker_command: Vec<String>,
     /// Cancellation token for daemon shutdown.
     pub cancellation: CancellationToken,
 }
 
+/// Outcome the daemon sees when the executor returns. The
+/// dispatch loop returns this to the orchestration loop.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SupervisorOutcome {
+    /// The bridge exit code when it exited normally.
+    pub status: i32,
+    /// True when the executor killed the bridge by signal.
+    pub signaled: bool,
+    /// True when the executor hit the configured worker
+    /// timeout and killed the worker session.
+    pub timed_out: bool,
+    /// True when the daemon asked for cancellation (timeout,
+    /// SIGINT, or SIGTERM) and the executor confirmed the
+    /// worker session is gone.
+    pub cancelled: bool,
+    /// True when the OCI disk-pressure watchdog won the lifecycle race.
+    pub disk_pressure: bool,
+}
+
 /// Result of [`Executor::run`] plus the host-side path the worker
-/// result JSON was written to. `result_path` is mode-dependent
-/// (`<worktree>/worker-result.json` for TrustedHost,
-/// `<state_dir>/oci-runs/<run_id>/output/worker-result.json` for
-/// OCI). The daemon reads the result exclusively from this path so
+/// result JSON was written to
+/// (`<state_dir>/oci-runs/<run_id>/output/worker-result.json`).
+/// The daemon reads the result exclusively from this path so
 /// the tick loop stays engine-agnostic.
 #[derive(Clone, Debug)]
 pub struct ExecutorOutcome {
@@ -134,9 +144,9 @@ pub struct ExecutorOutcome {
     pub result_path: PathBuf,
     /// Acquired OCI image identity (runtime-inspection image
     /// id) threaded from acquisition to the host capture
-    /// persist seam (PR-H5a minimal); `None` in regimes
-    /// with no image (TrustedHost) — never the configured
-    /// pin guessed host-side.
+    /// persist seam (PR-H5a minimal); `None` when no image
+    /// was acquired — never the configured pin guessed
+    /// host-side.
     pub image_digest: Option<String>,
     /// Repository digest the configured pin verified
     /// against, selected at acquisition (PR-H5a full);
@@ -148,24 +158,13 @@ pub struct ExecutorOutcome {
     pub image_pin_digest: Option<String>,
 }
 
-/// Which execution mode the daemon uses to dispatch workers.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ExecutorKind {
-    /// Default — subprocess-based dispatch on the host.
-    #[default]
-    TrustedHost,
-    /// OCI container dispatch.
-    Oci,
-}
-
 /// Object-safe trait for worker dispatch.
 ///
 /// Dispatch sites hold `Arc<dyn Executor>` and call `run(&spec).await`.
 /// The trait is object-safe: no generic parameters, no `impl Future`
 /// return — returns `Pin<Box<dyn Future>>` instead.
 pub trait Executor: Send + Sync {
-    /// Run the worker according to the configured execution mode.
+    /// Run the worker in its OCI container.
     ///
     /// Returns an [`ExecutorOutcome`] — the [`SupervisorOutcome`]
     /// plus the host-side path the worker result JSON was written
@@ -176,18 +175,15 @@ pub trait Executor: Send + Sync {
     ) -> Pin<Box<dyn Future<Output = CaduceusResult<ExecutorOutcome>> + Send + 'a>>;
 }
 
-/// Construct the executor matching the configured mode.
+/// Construct the production executor.
 ///
-/// Reads `cfg.executor_mode` and dispatches to the matching concrete
-/// implementation. The factory is the single entry point used by
-/// `Services::production`; tests inject their own `Arc<dyn Executor>`
-/// via `Services::for_tests`. The shared [`DiskPressureGuard`] is
-/// wired into the OCI executor (dispatch refusal + in-flight
-/// termination on breach); TrustedHost ignores it —
-/// trusted-host work is structurally excluded from the watchdog.
+/// OCI is the sole dispatch path since P6-4 (the host
+/// executor and the executor-mode setting were deleted). The
+/// factory is the single entry point used by `Services::production`;
+/// tests inject their own `Arc<dyn Executor>` via
+/// `Services::for_tests`. The shared [`DiskPressureGuard`] is wired
+/// into the OCI executor (dispatch refusal + in-flight termination
+/// on breach).
 pub fn executor_for_config(cfg: &Config, disk: Arc<DiskPressureGuard>) -> Arc<dyn Executor> {
-    match cfg.executor_mode {
-        ExecutorKind::TrustedHost => Arc::new(TrustedHostExecutor::new(cfg.clone())),
-        ExecutorKind::Oci => Arc::new(OciExecutor::new(cfg.clone(), disk)),
-    }
+    Arc::new(OciExecutor::new(cfg.clone(), disk))
 }

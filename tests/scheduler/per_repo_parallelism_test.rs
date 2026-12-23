@@ -356,16 +356,15 @@ fn load_config(body: &str) -> Result<Config, CaduceusError> {
     Config::load_from(&path)
 }
 
-fn trusted_host_base() -> String {
-    "worker_command: [\"python3\", \"/tmp/bridge.py\"]\n\
-     state_dir: \"__TMP__/state\"\n\
-     reduced_containment_acknowledged: true\n"
+fn sandbox_base() -> String {
+    "state_dir: \"__TMP__/state\"\n\
+     sandbox:\n  image: caduceus-worker@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n"
         .to_string()
 }
 
 #[test]
 fn per_repo_parallelism_defaults_to_one() {
-    let cfg = load_config(&trusted_host_base()).expect("config loads");
+    let cfg = load_config(&sandbox_base()).expect("config loads");
     assert_eq!(cfg.per_repo_parallelism, 1);
     assert_eq!(cfg.worker_parallelism, 1, "global default unchanged");
 }
@@ -374,7 +373,7 @@ fn per_repo_parallelism_defaults_to_one() {
 fn per_repo_parallelism_explicit_value_loads() {
     let cfg = load_config(&format!(
         "{}worker_parallelism: 4\nper_repo_parallelism: 4\n",
-        trusted_host_base()
+        sandbox_base()
     ))
     .expect("config loads");
     assert_eq!(cfg.worker_parallelism, 4);
@@ -388,7 +387,7 @@ fn per_repo_parallelism_may_exceed_worker_parallelism() {
     // or rejected at load.
     let cfg = load_config(&format!(
         "{}worker_parallelism: 2\nper_repo_parallelism: 8\n",
-        trusted_host_base()
+        sandbox_base()
     ))
     .expect("config loads");
     assert_eq!(cfg.per_repo_parallelism, 8);
@@ -396,7 +395,7 @@ fn per_repo_parallelism_may_exceed_worker_parallelism() {
 
 #[test]
 fn per_repo_parallelism_zero_is_rejected() {
-    let err = load_config(&format!("{}per_repo_parallelism: 0\n", trusted_host_base()))
+    let err = load_config(&format!("{}per_repo_parallelism: 0\n", sandbox_base()))
         .expect_err("0 must fail config load (no unbounded meaning)");
     let msg = format!("{err}");
     assert!(
@@ -413,14 +412,14 @@ fn tick_pool_builder_carries_configured_per_repo_cap() {
     // pool-level test green while production ignored the setting.
     let cfg = load_config(&format!(
         "{}worker_parallelism: 4\nper_repo_parallelism: 3\n",
-        trusted_host_base()
+        sandbox_base()
     ))
     .expect("config loads");
     let pool = caduceus::daemon::tick::build_worker_pool(&cfg);
     assert_eq!(pool.per_repo_parallelism(), 3);
 
     // And the default (absent key) wires through as cap 1.
-    let cfg_default = load_config(&trusted_host_base()).expect("config loads");
+    let cfg_default = load_config(&sandbox_base()).expect("config loads");
     let pool_default = caduceus::daemon::tick::build_worker_pool(&cfg_default);
     assert_eq!(pool_default.per_repo_parallelism(), 1);
 }

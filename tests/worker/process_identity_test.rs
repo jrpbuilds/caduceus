@@ -1,6 +1,6 @@
 #[cfg(target_os = "linux")]
-use caduceus::worker_supervisor::read_proc_starttime;
-use caduceus::worker_supervisor::IDENTITY;
+use caduceus::state::identity::read_proc_starttime;
+use caduceus::state::identity::IDENTITY;
 
 #[cfg(target_os = "macos")]
 #[test]

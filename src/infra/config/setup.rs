@@ -1,5 +1,3 @@
-use super::{DENIED_ENV_VARS, FORBIDDEN_INTERPOLATION_TOKENS};
-
 use std::collections::HashSet;
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
@@ -9,7 +7,6 @@ use regex::Regex;
 use crate::executor::sandbox_spec::{
     BINARY_WORKER_ENV_KEYS, CANONICAL_ENV_KEYS, COMPAT_ENV_KEYS, CONDITIONAL_ENV_KEYS,
 };
-use crate::infra::error::{CaduceusError, CaduceusResult};
 use crate::worker::worker_contract::denied_name;
 
 // Path / interpolation helpers
@@ -61,19 +58,6 @@ pub(crate) fn default_state_dir() -> PathBuf {
 
 pub(crate) fn default_workdir_base() -> PathBuf {
     expand_leading_tilde(PathBuf::from("~/projects"))
-}
-
-pub(crate) fn expand_worker_command(cmd: Vec<String>) -> CaduceusResult<Vec<String>> {
-    let mut out = Vec::with_capacity(cmd.len());
-    for (idx, arg) in cmd.into_iter().enumerate() {
-        if arg.contains('$') || arg.contains('~') {
-            return Err(CaduceusError::Config(format!(
-                "worker_command argument {idx} contains unsupported interpolation: {arg:?}"
-            )));
-        }
-        out.push(arg);
-    }
-    Ok(out)
 }
 
 // Validators
@@ -243,21 +227,6 @@ pub fn validate_api_base(value: &str) -> Result<(), String> {
     Ok(())
 }
 
-pub(crate) fn validate_worker_command(cmd: &[String], errors: &mut Vec<String>) {
-    if cmd.is_empty() {
-        errors.push("worker_command must contain at least one argument".to_string());
-    }
-    for arg in cmd {
-        for forbidden in FORBIDDEN_INTERPOLATION_TOKENS {
-            if arg.contains(forbidden) {
-                errors.push(format!(
-                    "worker_command argument {arg:?} contains forbidden interpolation token {forbidden:?}"
-                ));
-            }
-        }
-    }
-}
-
 pub(crate) fn validate_comment_forbidden_strings(values: &[String], errors: &mut Vec<String>) {
     for value in values {
         if value.is_empty() {
@@ -266,27 +235,9 @@ pub(crate) fn validate_comment_forbidden_strings(values: &[String], errors: &mut
     }
 }
 
-pub(crate) fn validate_worker_env_allowlist(values: &[String], errors: &mut Vec<String>) {
-    for value in values {
-        validate_env_var_pattern(value, errors);
-        // Reject any pattern whose expansion could expose a denied
-        // credential name. Exact-name entries (``GITHUB_TOKEN``) and
-        // direct-prefix wildcards (``GITHUB_TOKEN_*``) are denied.
-        // Broader wildcards that include a denied name as a match
-        // (``GITHUB_*``) are also denied, because they would let
-        // ``GITHUB_TOKEN`` reach the worker through the wildcard.
-        if exposes_denied_credential(value) {
-            errors.push(format!(
-                "worker_env_allowlist contains denied credential name: {value:?}"
-            ));
-        }
-    }
-}
-
 /// OCI `sandbox.pass_env` deny validation (spec "Config-time pass_env
-/// deny validation"; design D2). Mirrors the structure of
-/// [`validate_worker_env_allowlist`] but uses the SHARED
-/// `denied_name` authority — no copied credential-name table.
+/// deny validation"; design D2). Uses the SHARED `denied_name`
+/// authority — no copied credential-name table.
 ///
 /// Every rejection is PRESENCE-INDEPENDENT (a name-shape property,
 /// checked whether or not the variable currently exists):
@@ -342,76 +293,6 @@ fn is_portable_env_name(name: &str) -> bool {
         _ => return false,
     }
     chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
-}
-
-/// Return ``true`` when *value* (an exact name or a terminal ``*``
-/// prefix wildcard) would expose any entry in [`DENIED_ENV_VARS`] to
-/// the worker process.
-pub(crate) fn exposes_denied_credential(value: &str) -> bool {
-    for denied in DENIED_ENV_VARS {
-        if value == *denied {
-            return true;
-        }
-        // The exact prefix wildcard (``NAME_*``) always exposes ``NAME``.
-        let prefix = format!("{denied}_*");
-        if value == prefix {
-            return true;
-        }
-        // A broader wildcard (``PREFIX_*``) exposes ``denied`` when
-        // ``denied`` starts with ``PREFIX`` (case-sensitive — the
-        // operator must opt in explicitly).
-        if let Some(prefix) = value.strip_suffix('*') {
-            if denied.starts_with(prefix) && denied.len() > prefix.len() {
-                return true;
-            }
-        }
-    }
-    false
-}
-
-/// A single env-var entry must be either an exact portable name or
-/// an exact terminal-`*` prefix pattern. Any other wildcard placement,
-/// empty entry, `=`, NUL, or non-portable character is rejected.
-pub(crate) fn validate_env_var_pattern(value: &str, errors: &mut Vec<String>) {
-    if value.is_empty() {
-        errors.push("worker_env_allowlist entry must not be empty".to_string());
-        return;
-    }
-    if value.contains('=') {
-        errors.push(format!(
-            "worker_env_allowlist entry {value:?} must not contain '='"
-        ));
-        return;
-    }
-    if value.contains('\0') {
-        errors.push(format!(
-            "worker_env_allowlist entry {value:?} must not contain NUL"
-        ));
-        return;
-    }
-    if !value
-        .chars()
-        .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '*')
-    {
-        errors.push(format!(
-            "worker_env_allowlist entry {value:?} contains non-portable characters"
-        ));
-        return;
-    }
-    // Only one terminal ``*`` is permitted.
-    if value.contains('*') {
-        let star_count = value.matches('*').count();
-        if star_count > 1 || !value.ends_with('*') {
-            errors.push(format!(
-                "worker_env_allowlist entry {value:?} may only contain a single terminal '*' wildcard"
-            ));
-        }
-    }
-    if exposes_denied_credential(value) {
-        errors.push(format!(
-            "worker_env_allowlist contains denied credential name: {value:?}"
-        ));
-    }
 }
 
 /// Validate the secure-path semantics for state-style directories:

@@ -17,11 +17,8 @@ const VALID_IMAGE: &str =
 fn minimal_config(dir: &std::path::Path) -> std::path::PathBuf {
     let path = dir.join("config.yaml");
     let body = format!(
-        "worker_command: [\"python3\", \"/tmp/bridge.py\"]\n\
-         state_dir: \"{}/state\"\n\
-         reduced_containment_acknowledged: true\n\
+        "state_dir: \"{}/state\"\n\
          watched_repos: [\"owner/repo\"]\n\
-         executor_mode: oci\n\
          sandbox:\n\
          \x20 image: \"{VALID_IMAGE}\"\n",
         dir.display()

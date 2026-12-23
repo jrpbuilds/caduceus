@@ -19,7 +19,8 @@ use std::path::Path;
 
 use uuid::Uuid;
 
-use crate::worker::supervisor::process_lifecycle::IDENTITY;
+#[cfg(target_os = "macos")]
+use libc::{c_int, c_uint, c_void};
 
 const DAEMON_IDENTITY_FILENAME: &str = "daemon-identity";
 
@@ -214,4 +215,220 @@ pub fn process_start_identity(state_dir: &Path, pid: u32) -> String {
         boot_epoch(),
         identity_start_ticks(pid)
     )
+}
+
+// Platform process identity (relocated from the deleted worker
+// supervisor in P6-4; the reaper and claim formatting are the
+// surviving consumers).
+
+/// Process identity operations used to distinguish a live process from a
+/// recycled PID.
+pub trait ProcessIdentity: Sync {
+    fn start_ticks(&self, pid: i32) -> Option<u64>;
+    fn is_alive(&self, pid: i32) -> bool;
+    fn verify(&self, pid: i32, expected_start_ticks: u64) -> bool;
+}
+
+#[cfg(target_os = "macos")]
+const PROC_PIDTBSDINFO: c_int = 3;
+
+#[cfg(target_os = "macos")]
+#[allow(non_camel_case_types, dead_code)]
+#[repr(C)]
+pub(crate) struct proc_bsdinfo {
+    pub(crate) pbi_flags: c_uint,
+    pub(crate) pbi_status: c_uint,
+    pub(crate) pbi_xstatus: c_uint,
+    pub(crate) pbi_pid: c_uint,
+    pub(crate) pbi_ppid: c_uint,
+    pub(crate) pbi_uid: c_uint,
+    pub(crate) pbi_gid: c_uint,
+    pub(crate) pbi_ruid: c_uint,
+    pub(crate) pbi_rgid: c_uint,
+    pub(crate) pbi_svuid: c_uint,
+    pub(crate) pbi_svgid: c_uint,
+    pub(crate) rfu_1: c_uint,
+    pub(crate) pbi_comm: [c_uint; 4],
+    pub(crate) pbi_name: [c_uint; 8],
+    pub(crate) pbi_nfiles: c_uint,
+    pub(crate) pbi_pgid: c_uint,
+    pub(crate) pbi_pjobc: c_uint,
+    pub(crate) e_tdev: c_uint,
+    pub(crate) e_tpgid: c_uint,
+    pub(crate) pbi_nice: c_int,
+    pub(crate) pbi_start_tv_sec: u64,
+    pub(crate) pbi_start_tv_usec: u64,
+}
+
+#[cfg(target_os = "macos")]
+const _: () = assert!(std::mem::size_of::<proc_bsdinfo>() == 136);
+
+#[cfg(target_os = "macos")]
+#[derive(Debug)]
+pub struct MacOsProcessIdentity;
+
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+impl MacOsProcessIdentity {
+    fn read_proc_bsdinfo(&self, pid: i32) -> Option<proc_bsdinfo> {
+        extern "C" {
+            fn proc_pidinfo(
+                pid: c_int,
+                flavor: c_int,
+                arg: u64,
+                buffer: *mut c_void,
+                buffersize: c_int,
+            ) -> c_int;
+        }
+
+        let expected_size = std::mem::size_of::<proc_bsdinfo>() as c_int;
+        let mut info = std::mem::MaybeUninit::<proc_bsdinfo>::uninit();
+        let returned = unsafe {
+            proc_pidinfo(
+                pid,
+                PROC_PIDTBSDINFO,
+                0,
+                info.as_mut_ptr().cast(),
+                expected_size,
+            )
+        };
+        if returned != expected_size {
+            tracing::debug!(
+                pid,
+                returned,
+                expected = expected_size,
+                "proc_pidinfo(PROC_PIDTBSDINFO) returned an unexpected size"
+            );
+            return None;
+        }
+        if pid <= 0 {
+            return None;
+        }
+
+        Some(unsafe { info.assume_init() })
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+impl ProcessIdentity for MacOsProcessIdentity {
+    /// `proc_pidinfo` succeeds for zombies, so the reaper treats them as live
+    /// because the supervisor has not yet reaped them. PID recycling is
+    /// disambiguated by the `start_ticks` check rather than by treating
+    /// zombies as dead. The `pbi_status` field is intentionally not inspected;
+    /// the supervisor owns the wait and the reaper's zombie stance is to leave
+    /// the claim alone until that wait completes.
+    fn is_alive(&self, pid: i32) -> bool {
+        self.read_proc_bsdinfo(pid).is_some()
+    }
+
+    fn start_ticks(&self, pid: i32) -> Option<u64> {
+        // Encode the timeval as nanoseconds. The source timestamp is only
+        // microsecond-precise, so the lowest three digits are always zero.
+        // Same-stamp collisions are not tie-broken by PID in this change.
+        self.read_proc_bsdinfo(pid)
+            .map(|info| info.pbi_start_tv_sec * 1_000_000_000 + info.pbi_start_tv_usec * 1_000)
+    }
+
+    fn verify(&self, pid: i32, expected_start_ticks: u64) -> bool {
+        self.is_alive(pid) && self.start_ticks(pid) == Some(expected_start_ticks)
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Debug)]
+pub struct LinuxProcessIdentity;
+
+#[cfg(target_os = "linux")]
+impl ProcessIdentity for LinuxProcessIdentity {
+    fn start_ticks(&self, pid: i32) -> Option<u64> {
+        read_proc_starttime_impl(pid)
+    }
+
+    fn is_alive(&self, pid: i32) -> bool {
+        pid > 0 && Path::new(&format!("/proc/{pid}")).exists()
+    }
+
+    fn verify(&self, pid: i32, expected_start_ticks: u64) -> bool {
+        read_proc_starttime_impl(pid) == Some(expected_start_ticks)
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[derive(Debug)]
+pub struct StubProcessIdentity;
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+impl ProcessIdentity for StubProcessIdentity {
+    fn start_ticks(&self, _pid: i32) -> Option<u64> {
+        None
+    }
+
+    fn is_alive(&self, _pid: i32) -> bool {
+        false
+    }
+
+    fn verify(&self, _pid: i32, _expected_start_ticks: u64) -> bool {
+        false
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub static IDENTITY: &dyn ProcessIdentity = &LinuxProcessIdentity;
+
+#[cfg(target_os = "macos")]
+pub static IDENTITY: &dyn ProcessIdentity = &MacOsProcessIdentity;
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub static IDENTITY: &dyn ProcessIdentity = &StubProcessIdentity;
+
+/// Parse field 22 (starttime in clock ticks) from a `/proc/<pid>/stat`
+/// string. Returns `None` if the line is malformed.
+///
+/// Per `proc(5)`, the stat line is `pid (comm) state ppid ... starttime ...`
+/// where `starttime` is the 22nd field overall. After the `)`, `state` is the
+/// first token (field 3), so `starttime` lands at after-paren index 19.
+#[cfg(target_os = "linux")]
+pub(crate) fn parse_starttime_from_stat(stat: &str) -> Option<u64> {
+    let after_paren = stat.rsplit_once(')')?.1;
+    let fields: Vec<&str> = after_paren.split_whitespace().collect();
+    let starttime = fields.get(19).copied()?;
+    starttime.parse::<u64>().ok()
+}
+
+/// Test seam: re-export the synthetic-stat parser so integration
+/// tests can assert the field-22 contract without owning a runtime.
+/// Identical to the private [`parse_starttime_from_stat`].
+#[cfg(target_os = "linux")]
+#[doc(hidden)]
+pub fn parse_starttime_from_stat_for_tests(stat: &str) -> Option<u64> {
+    parse_starttime_from_stat(stat)
+}
+
+#[cfg(target_os = "linux")]
+fn read_proc_starttime_impl(pid: i32) -> Option<u64> {
+    let body = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    parse_starttime_from_stat(&body)
+}
+
+/// Read process starttime in clock ticks from `/proc/<pid>/stat`,
+/// field 22. Returns `None` if the process no longer exists or the
+/// stat file cannot be read.
+#[cfg(target_os = "linux")]
+pub fn read_proc_starttime(pid: i32) -> Option<u64> {
+    IDENTITY.start_ticks(pid)
+}
+
+/// Return `true` only when *pid* still refers to the same process
+/// incarnation whose starttime was *expected_starttime*. Returns
+/// `false` if the process has exited (PID recycled) or the starttime
+/// differs (PID reuse).
+#[cfg(target_os = "linux")]
+pub fn verify_identity(pid: i32, expected_starttime: u64) -> bool {
+    IDENTITY.verify(pid, expected_starttime)
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn read_proc_starttime(_pid: i32) -> Option<u64> {
+    None
 }

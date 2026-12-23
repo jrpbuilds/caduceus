@@ -5,15 +5,15 @@
 //! fork URL is resolved via the GitHub REST `repos/{owner}/{repo}`
 //! lookup, the quarantine clone is created from the trusted base URL,
 //! the fork head SHA is fetched into it, the review worktree
-//! materialises against the quarantine mirror, the real supervisor
-//! runs the real `review_harness.py` worker (scripted PASS result),
+//! materialises against the quarantine mirror, the fake executor
+//! writes the scripted PASS result (former `review_harness.py`
+//! contract, replicated in-process since P6-4),
 //! the run reaches `Done`, and the quarantine clone is removed at
 //! terminal status.
 //!
 //! No-stub harness (mirror of `tests/review/lifecycle_test.rs`):
 //! wiremock GitHub + real local bare remotes (base AND fork) + real
-//! store + the real `supervise()` production supervisor with the real
-//! `caduceus` binary as `self_exe`. No Docker.
+//! store + an in-process fake executor. No Docker.
 //!
 //! The full `tick()` entry point cannot be used here: its
 //! `resolve_remote` is hardwired to `git_https_remote(api_base)` which

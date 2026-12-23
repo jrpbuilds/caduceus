@@ -87,7 +87,6 @@ fn test_spec(cfg: &Config, run_id: &str) -> ExecutorSpec {
         worktree: worktree_for(cfg, run_id),
         run_id: run_id.to_string(),
         context_json: r#"{"x":1}"#.to_string(),
-        worker_command: vec!["python3".to_string(), "bridge.py".to_string()],
         cancellation: tokio_util::sync::CancellationToken::new(),
     }
 }

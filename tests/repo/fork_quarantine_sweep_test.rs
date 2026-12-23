@@ -107,11 +107,9 @@ fn ar_config() -> AutoReviewConfig {
 
 fn tick_cfg(base: &Path, api_base: &str) -> Config {
     let raw = RawConfig {
-        worker_command: Some(vec!["/bin/true".to_string()]),
         state_dir: Some(base.join("state")),
         workdir_base: Some(base.to_path_buf()),
         watched_repos: Some(vec!["owner/r".to_string()]),
-        reduced_containment_acknowledged: Some(true),
         ..Default::default()
     };
     let ctx = LoadContext {

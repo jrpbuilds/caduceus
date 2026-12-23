@@ -1,6 +1,6 @@
 #![cfg(unix)]
 
-//! Audit verdict (see design.md): each supervisor runtime file call site is
+//! Audit verdict (see design.md): each runtime file call site is
 //! protected by trailing-component `O_NOFOLLOW` only; no parent-directory walk
 //! is needed under the operator-approved threat model. This integration test
 //! guards the contract against any future caller that drops the flag.
@@ -12,12 +12,11 @@ use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 
 use caduceus::error::CaduceusError;
+use caduceus::executor::run_artifacts::{open_transcript, truncate_transcript};
 use caduceus::issue::IssueKey;
+use caduceus::worker::heartbeat::{write_heartbeat_record, Heartbeat, HEARTBEAT_FILE_VERSION};
 use caduceus::worker::prompt::write_prompt;
 use caduceus::worker::{parse_result_file, WorkerResult, WorkerStatus};
-use caduceus::worker_supervisor::{
-    open_transcript, truncate_transcript, write_heartbeat_record, Heartbeat, HEARTBEAT_FILE_VERSION,
-};
 use tempfile::tempdir;
 
 fn write_file(path: &Path, contents: &[u8]) {

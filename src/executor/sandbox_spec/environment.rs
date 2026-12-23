@@ -185,10 +185,10 @@ pub(super) fn resolve_environment(
     //     The canonical `CADUCEUS_*` set carries CONTAINER-side path
     //     values so host paths never leak into the container
     //     environment. Value formatting mirrors the
-    //     canonical layer of `worker_contract::sanitized_env`; only
+    //     canonical layer the former host worker ran under; only
     //     `CADUCEUS_WORKTREE_PATH` and `CADUCEUS_RESULT_PATH` are
     //     substituted for their container paths — every other
-    //     canonical variable carries the same value as TrustedHost.
+    //     canonical variable carries the same value.
     //     No credential variable is ever emitted here.
     //
     //     Canonical values are newline-normalized (below) because the

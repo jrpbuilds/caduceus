@@ -5,7 +5,9 @@
 //! and `/tmp` (bounded tmpfs). Every other path is read-only or
 //! inaccessible; nothing may depend on writing elsewhere.
 //!
-//! [`sanitized_env`] exports exactly the daemon-owned `CADUCEUS_*`
+//! The OCI environment assembly
+//! (`crate::executor::sandbox_spec::environment`) exports exactly
+//! the daemon-owned `CADUCEUS_*`
 //! variables pinned by `crate::infra::fixtures::CANONICAL_WORKER_ENV_VARS`
 //! (union), `CANONICAL_WORKER_ENV_VARS_ISSUE_PATH`, and
 //! `CANONICAL_WORKER_ENV_VARS_PR_PATH`. Issue runs emit the
@@ -21,19 +23,16 @@
 //! cap before allocation). Rejections wrap as `CaduceusError::Worker` so
 //! logging and retry can branch on the operation label.
 
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::ffi::{OsStr, OsString};
+use std::ffi::OsStr;
 use std::fs::OpenOptions;
 use std::io::Read;
 use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::OpenOptionsExt;
-use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::path::Path;
 
-use serde::{Deserialize, Serialize};
-
-use crate::executor::WorkTarget;
 use crate::github::issue::IssueKey;
 use crate::infra::error::{CaduceusError, CaduceusResult};
 use crate::review::ReviewTarget;
@@ -61,17 +60,6 @@ pub const MAX_PULL_REQUEST_TITLE_CHARS: usize = 256;
 pub const MAX_ARTIFACT_KEY_LEN: usize = 128;
 
 pub const MAX_ARTIFACTS: usize = 100;
-
-/// Parent-environment names preserved verbatim (exact match only;
-/// prefix patterns live in [`DEFAULT_ALLOWLIST_PREFIXES`]).
-pub const DEFAULT_ALLOWLIST_EXACT: &[&str] = &[
-    "PATH", "HOME", "USER", "SHELL", "LANG", "LC_ALL", "TERM", "TMPDIR",
-];
-
-/// Parent-environment prefix patterns; a single terminal `*`
-/// matches any suffix.
-pub const DEFAULT_ALLOWLIST_PREFIXES: &[&str] =
-    &["OPENAI_*", "ANTHROPIC_*", "OPENROUTER_*", "OPENCODE_*"];
 
 /// Exact names denied even when an operator allowlists them.
 const DENIED_EXACT_VARS: &[&str] = &[
@@ -114,142 +102,6 @@ pub enum WorkerStatus {
     Failure,
 }
 
-/// Inputs for [`sanitized_env`]: every `CADUCEUS_*` value the worker
-/// must see, plus the operator `worker_env_allowlist`. The parent
-/// environment stays a separate argument so the function is pure;
-/// `target` selects the emitted set (see the module header).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SanitizedEnvInputs {
-    /// Issue runs emit `CADUCEUS_ISSUE_*` + `CADUCEUS_BRANCH_NAME`;
-    /// PR runs emit `CADUCEUS_WORK_TARGET=pr` + `CADUCEUS_PR_*` and
-    /// never an issue-shaped variable.
-    pub target: WorkTarget,
-    /// Must be absolute UTF-8: `sanitized_env` rejects relative or
-    /// non-UTF-8 values so worker-side path handling stays
-    /// deterministic.
-    pub worktree_path: PathBuf,
-    pub run_id: String,
-    /// Exact name or single terminal-`*` prefix pattern (syntax
-    /// validated in `Config`); credentials are still hard-denied.
-    pub allowlist: Vec<String>,
-    pub context_json: String,
-}
-
-/// Build the deny-by-default worker environment. Pure in (*parent*,
-/// *inputs*): returns the exact map `spawn` hands to `Command::envs`
-/// after `env_clear()`.
-///
-/// Deny always wins over allow (see `denied_name`): the exact names in
-/// `DENIED_EXACT_VARS` and its pattern rules, then the default
-/// exact/prefix allowlists and the operator's entries. The
-/// daemon-owned `CADUCEUS_*` set is layered last and never inherited
-/// from *parent*.
-pub fn sanitized_env(
-    parent: &BTreeMap<OsString, OsString>,
-    inputs: &SanitizedEnvInputs,
-) -> CaduceusResult<BTreeMap<OsString, OsString>> {
-    let mut out: BTreeMap<OsString, OsString> = BTreeMap::new();
-
-    let worktree_str = require_absolute_utf8_path(&inputs.worktree_path, "worktree_path")?;
-    let result_path_str = format!("{worktree_str}/worker-result.json");
-    if inputs.run_id.trim().is_empty() {
-        return Err(CaduceusError::Config(
-            "run_id must not be empty".to_string(),
-        ));
-    }
-    if inputs.run_id.contains('\0') {
-        return Err(CaduceusError::Config("run_id contains NUL".to_string()));
-    }
-    if inputs.context_json.contains('\0') {
-        return Err(CaduceusError::Config(
-            "context_json contains NUL".to_string(),
-        ));
-    }
-
-    // Deny first: a credentialed name is dropped even when allowlisted.
-    for (k, v) in parent.iter() {
-        if denied_name(k) {
-            continue;
-        }
-        if allowed_default(k) || allowed_explicit(k, &inputs.allowlist) {
-            out.insert(k.clone(), v.clone());
-        }
-    }
-
-    // Daemon-owned `CADUCEUS_*` layered last: parent values under
-    // these names are never trusted.
-    let shared: &[(&str, &str)] = &[
-        ("CADUCEUS_WORKTREE_PATH", &worktree_str),
-        ("CADUCEUS_RESULT_PATH", &result_path_str),
-        ("CADUCEUS_RUN_ID", &inputs.run_id),
-        ("CADUCEUS_CONTEXT_JSON", &inputs.context_json),
-    ];
-    let canonical: Vec<(String, String)> = match &inputs.target {
-        WorkTarget::Issue(issue) => {
-            if issue.branch_name.trim().is_empty() {
-                return Err(CaduceusError::Config(
-                    "branch_name must not be empty".to_string(),
-                ));
-            }
-            if issue.branch_name.contains('\0') {
-                return Err(CaduceusError::Config(
-                    "branch_name contains NUL".to_string(),
-                ));
-            }
-            if issue.title.contains('\0') || issue.body.contains('\0') {
-                return Err(CaduceusError::Config(
-                    "issue title/body contains NUL".to_string(),
-                ));
-            }
-            let labels_json = serde_json::to_string(&issue.labels)
-                .map_err(|err| CaduceusError::Config(format!("labels JSON serialise: {err}")))?;
-            let repo = format!("{}/{}", issue.key.owner, issue.key.repo);
-            let issue_canonical: Vec<(String, String)> = vec![
-                (
-                    "CADUCEUS_ISSUE_NUMBER".to_string(),
-                    issue.key.number.to_string(),
-                ),
-                ("CADUCEUS_ISSUE_TITLE".to_string(), issue.title.clone()),
-                ("CADUCEUS_ISSUE_BODY".to_string(), issue.body.clone()),
-                ("CADUCEUS_ISSUE_REPO".to_string(), repo),
-                ("CADUCEUS_ISSUE_LABELS_JSON".to_string(), labels_json),
-                (
-                    "CADUCEUS_BRANCH_NAME".to_string(),
-                    issue.branch_name.clone(),
-                ),
-            ];
-            shared
-                .iter()
-                .map(|(k, v)| (k.to_string(), v.to_string()))
-                .chain(issue_canonical)
-                .collect()
-        }
-        WorkTarget::PullRequest(pr) => {
-            validate_pr_env(pr)?;
-            let pr_canonical: Vec<(String, String)> = vec![
-                ("CADUCEUS_WORK_TARGET".to_string(), "pr".to_string()),
-                (
-                    "CADUCEUS_PR_NUMBER".to_string(),
-                    pr.pull_request.to_string(),
-                ),
-                ("CADUCEUS_PR_REPO".to_string(), pr.repository.full_name()),
-                ("CADUCEUS_PR_BASE_SHA".to_string(), pr.base_sha.clone()),
-                ("CADUCEUS_PR_HEAD_SHA".to_string(), pr.head_sha.clone()),
-            ];
-            shared
-                .iter()
-                .map(|(k, v)| (k.to_string(), v.to_string()))
-                .chain(pr_canonical)
-                .collect()
-        }
-    };
-    for (k, v) in canonical {
-        out.insert(OsString::from(k), OsString::from(v));
-    }
-
-    Ok(out)
-}
-
 /// Every env-bound PR string must be non-empty and NUL-free and the
 /// PR number positive; `base_ref`/`merge_base` never enter the env.
 /// `pub(crate)` so the OCI env assembly reuses this single authority.
@@ -273,34 +125,6 @@ pub(crate) fn validate_pr_env(pr: &ReviewTarget) -> CaduceusResult<()> {
         ));
     }
     Ok(())
-}
-
-/// The single production spawn path: always `env_clear()` before
-/// `envs()`, so an inherited credential cannot reach the child
-/// even under an overly broad allowlist. Supervision (process
-/// group, timeout, parent-death cleanup) stays the caller's; the
-/// returned `Command` is ready to exec.
-pub fn spawn(
-    command: &[String],
-    cwd: &Path,
-    inputs: &SanitizedEnvInputs,
-) -> CaduceusResult<Command> {
-    if command.is_empty() {
-        return Err(CaduceusError::Worker {
-            context: "spawn",
-            stderr: "worker command is empty".to_string(),
-        });
-    }
-    let mut cmd = Command::new(&command[0]);
-    cmd.current_dir(cwd);
-    for arg in &command[1..] {
-        cmd.arg(arg);
-    }
-    cmd.env_clear();
-    let parent: BTreeMap<OsString, OsString> = std::env::vars_os().collect();
-    let env = sanitized_env(&parent, inputs)?;
-    cmd.envs(env);
-    Ok(cmd)
 }
 
 /// Credential or daemon-internal name the worker must never see;
@@ -348,57 +172,6 @@ pub(crate) fn denied_name(name: &OsStr) -> bool {
     false
 }
 
-fn allowed_default(name: &OsStr) -> bool {
-    let bytes = name.as_bytes();
-    for allowed in DEFAULT_ALLOWLIST_EXACT {
-        if bytes == allowed.as_bytes() {
-            return true;
-        }
-    }
-    for prefix in DEFAULT_ALLOWLIST_PREFIXES {
-        let prefix_bytes = prefix.as_bytes();
-        let star = match prefix_bytes.iter().rposition(|b| *b == b'*') {
-            Some(i) => i,
-            None => continue,
-        };
-        if star + 1 != prefix_bytes.len() {
-            continue;
-        }
-        let body = &prefix_bytes[..star];
-        if bytes.len() >= body.len() && &bytes[..body.len()] == body {
-            return true;
-        }
-    }
-    false
-}
-
-/// Operator allowlist match: exact name or single terminal-`*`
-/// prefix. Patterns are validated at config time; malformed
-/// entries are skipped, never honoured.
-fn allowed_explicit(name: &OsStr, allowlist: &[String]) -> bool {
-    let bytes = name.as_bytes();
-    for entry in allowlist {
-        if entry.is_empty() || entry.contains('=') || entry.contains('\0') {
-            continue;
-        }
-        if entry.ends_with('*') {
-            if entry.matches('*').count() != 1 {
-                continue;
-            }
-            let body = &entry[..entry.len() - 1];
-            if body.is_empty() {
-                continue;
-            }
-            if bytes.len() >= body.len() && &bytes[..body.len()] == body.as_bytes() {
-                return true;
-            }
-        } else if entry.as_bytes() == bytes {
-            return true;
-        }
-    }
-    false
-}
-
 fn contains_subslice(haystack: &[u8], needle: &[u8]) -> bool {
     if needle.is_empty() || haystack.len() < needle.len() {
         return needle.is_empty();
@@ -406,22 +179,6 @@ fn contains_subslice(haystack: &[u8], needle: &[u8]) -> bool {
     haystack
         .windows(needle.len())
         .any(|window| window == needle)
-}
-
-fn require_absolute_utf8_path(path: &Path, field: &str) -> CaduceusResult<String> {
-    if !path.is_absolute() {
-        return Err(CaduceusError::Config(format!(
-            "{field} must be an absolute path (got {})",
-            path.display()
-        )));
-    }
-    match path.to_str() {
-        Some(s) => Ok(s.to_string()),
-        None => Err(CaduceusError::Config(format!(
-            "{field} must be valid UTF-8 (got {})",
-            path.display()
-        ))),
-    }
 }
 
 pub fn parse_result_file(path: &Path, issue: &IssueKey) -> CaduceusResult<WorkerResult> {

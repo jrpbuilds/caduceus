@@ -588,9 +588,8 @@ fn load_with_cache(
     let dir = Box::leak(Box::new(dir));
     let path = dir.path().join("config.yaml");
     let body = format!(
-        "worker_command: [\"python3\", \"/tmp/bridge.py\"]\n\
-         state_dir: \"{}\"\n\
-         reduced_containment_acknowledged: true\n\
+        "state_dir: \"{}\"\n\
+         sandbox:\n  image: caduceus-worker@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n\
          auto_review:\n{}",
         state_dir.display(),
         auto_review_yaml
@@ -784,9 +783,8 @@ fn load_doctor824_cfg(
     }
     let path = dir.path().join("config.yaml");
     let body = format!(
-        "worker_command: [\"python3\", \"/tmp/bridge.py\"]\n\
-         state_dir: \"{}\"\n\
-         reduced_containment_acknowledged: true\n\
+        "state_dir: \"{}\"\n\
+         sandbox:\n  image: caduceus-worker@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n\
          auto_review:\n{}",
         state_dir.display(),
         auto_review_yaml
@@ -966,9 +964,8 @@ async fn tick_refresh_fetches_stale_cache_and_keeps_it_on_failure() {
     let mut cfg = {
         let path = dir.path().join("config.yaml");
         let body = format!(
-            "worker_command: [\"python3\", \"/tmp/bridge.py\"]\n\
-             state_dir: \"{}\"\n\
-             reduced_containment_acknowledged: true\n\
+            "state_dir: \"{}\"\n\
+             sandbox:\n  image: caduceus-worker@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n\
              auto_review:\n  usd_ceiling: 1.50\n  usd_rates:\n    \
              finder-model: {{ input: \"0.30\", cache_read: \"0.006\", output: \"1.20\" }}\n",
             state_dir.display()
@@ -1049,9 +1046,8 @@ async fn tick_refresh_applies_fetched_cards_to_in_memory_map() {
     store_pricing_cache(&state_dir, &stale).expect("seed stale");
     let config_path = dir.path().join("config.yaml");
     let body = format!(
-        "worker_command: [\"python3\", \"/tmp/bridge.py\"]\n\
-         state_dir: \"{}\"\n\
-         reduced_containment_acknowledged: true\n\
+        "state_dir: \"{}\"\n\
+         sandbox:\n  image: caduceus-worker@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n\
          auto_review:\n  usd_ceiling: 1.50\n",
         state_dir.display()
     );
@@ -1132,9 +1128,8 @@ async fn load_fetches_catalog_when_stage_model_unresolvable() {
     std::fs::create_dir_all(&state_dir).expect("state dir");
     let path = dir.path().join("config.yaml");
     let body = format!(
-        "worker_command: [\"python3\", \"/tmp/bridge.py\"]\n\
-         state_dir: \"{}\"\n\
-         reduced_containment_acknowledged: true\n\
+        "state_dir: \"{}\"\n\
+         sandbox:\n  image: caduceus-worker@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n\
          auto_review:\n  usd_ceiling: 1.50\n",
         state_dir.display()
     );
@@ -1187,9 +1182,8 @@ async fn tick_refresh_persist_failure_applies_fetched_and_throttles() {
     store_pricing_cache(&state_dir, &stale).expect("seed stale");
     let config_path = dir.path().join("config.yaml");
     let body = format!(
-        "worker_command: [\"python3\", \"/tmp/bridge.py\"]\n\
-         state_dir: \"{}\"\n\
-         reduced_containment_acknowledged: true\n\
+        "state_dir: \"{}\"\n\
+         sandbox:\n  image: caduceus-worker@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n\
          auto_review:\n  usd_ceiling: 1.50\n",
         state_dir.display()
     );
@@ -1271,9 +1265,8 @@ fn load_ceiling_only(
     let dir = Box::leak(Box::new(dir));
     let config_path = dir.path().join("config.yaml");
     let body = format!(
-        "worker_command: [\"python3\", \"/tmp/bridge.py\"]\n\
-         state_dir: \"{}\"\n\
-         reduced_containment_acknowledged: true\n\
+        "state_dir: \"{}\"\n\
+         sandbox:\n  image: caduceus-worker@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n\
          auto_review:\n  usd_ceiling: 1.50\n",
         state_dir.display()
     );

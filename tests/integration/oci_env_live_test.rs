@@ -144,7 +144,7 @@ struct Fx {
 /// and the rendered argv with exactly one `--env-file`.
 fn live_fixture(
     detected: Option<(SandboxEngine, EngineMode)>,
-    container_script: &str,
+    _container_script: &str,
 ) -> Option<Fx> {
     let (engine, engine_mode) = detected?;
     // Digest-pinned image override for gated runs; without it a live
@@ -171,11 +171,6 @@ fn live_fixture(
     let runtime = caduceus::executor::sandbox_spec::RuntimeFacts {
         run_id: run_id.to_string(),
         target: "owner/repo#1".to_string(),
-        worker_command: vec![
-            "sh".to_string(),
-            "-c".to_string(),
-            container_script.to_string(),
-        ],
         worktree: worktree.clone(),
         output_dir: cfg.state_dir.join("oci-runs").join(run_id).join("output"),
         daemon_id: "live-env-daemon".to_string(),
@@ -225,7 +220,6 @@ fn live_fixture(
         worktree: runtime.worktree.clone(),
         run_id: runtime.run_id.clone(),
         context_json: "{}".to_string(),
-        worker_command: runtime.worker_command.clone(),
         cancellation: tokio_util::sync::CancellationToken::new(),
     };
     let spec = resolve_with_env(cfg.sandbox(), &runtime, &spec, &daemon_snapshot)

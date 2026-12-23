@@ -60,26 +60,25 @@ fn explicit_env_file_wins_over_standalone() {
     write(
         &explicit,
         r#"
-        worker_command: ["python3", "/from/explicit.py"]
-        reduced_containment_acknowledged: true
+        poll_interval_seconds: 111
         dry_run: false
+        sandbox:
+          image: caduceus-worker@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
         "#,
     );
     let standalone = root.join("standalone.yaml");
     write(
         &standalone,
         r#"
-        worker_command: ["python3", "/from/standalone.py"]
-        reduced_containment_acknowledged: true
+        poll_interval_seconds: 222
+        sandbox:
+          image: caduceus-worker@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
         "#,
     );
     let cfg = with_dry_run(None, || {
         Config::load_with_paths(Some(&explicit), Some(&standalone)).expect("explicit file wins")
     });
-    assert_eq!(
-        cfg.worker_command.get(1).map(String::as_str),
-        Some("/from/explicit.py")
-    );
+    assert_eq!(cfg.poll_interval_seconds, 111);
 }
 
 #[test]
@@ -90,18 +89,16 @@ fn standalone_used_when_explicit_unset() {
     write(
         &standalone,
         r#"
-        worker_command: ["python3", "/from/standalone.py"]
-        reduced_containment_acknowledged: true
+        poll_interval_seconds: 222
+        sandbox:
+          image: caduceus-worker@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
         "#,
     );
     let cfg = with_dry_run(None, || {
         Config::load_with_paths(None, Some(&standalone))
             .expect("standalone used when explicit env is unset")
     });
-    assert_eq!(
-        cfg.worker_command.get(1).map(String::as_str),
-        Some("/from/standalone.py")
-    );
+    assert_eq!(cfg.poll_interval_seconds, 222);
 }
 
 // Explicit env errors
@@ -130,8 +127,7 @@ fn explicit_env_malformed_yaml_is_a_hard_error() {
     write(
         &explicit,
         r#"
-        worker_command: ["python3",
-        reduced_containment_acknowledged: true
+        poll_interval_seconds: ["python3",
         missing_close_bracket: oops
         "#,
     );
@@ -181,9 +177,9 @@ fn dry_run_truth_table() {
     write(
         &standalone,
         r#"
-        worker_command: ["python3", "/from/standalone.py"]
-        reduced_containment_acknowledged: true
         dry_run: false
+        sandbox:
+          image: caduceus-worker@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
         "#,
     );
 
@@ -220,8 +216,8 @@ fn dry_run_yaml_value_overridden_by_env_when_truthy() {
         &standalone,
         r#"
         dry_run: false
-        worker_command: ["python3", "/from/standalone.py"]
-        reduced_containment_acknowledged: true
+        sandbox:
+          image: caduceus-worker@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
         "#,
     );
     let cfg = with_dry_run(Some("yes"), || {
@@ -239,8 +235,8 @@ fn dry_run_yaml_truthy_overridden_by_env_when_falsy() {
         &standalone,
         r#"
         dry_run: true
-        worker_command: ["python3", "/from/standalone.py"]
-        reduced_containment_acknowledged: true
+        sandbox:
+          image: caduceus-worker@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
         "#,
     );
     let cfg = with_dry_run(Some("no"), || {
@@ -258,8 +254,8 @@ fn dry_run_yaml_value_kept_when_env_unset() {
         &standalone,
         r#"
         dry_run: true
-        worker_command: ["python3", "/from/standalone.py"]
-        reduced_containment_acknowledged: true
+        sandbox:
+          image: caduceus-worker@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
         "#,
     );
     let cfg = with_dry_run(None, || {
@@ -288,7 +284,7 @@ fn non_unicode_yaml_bytes_are_rejected_with_clear_error() {
     let root = tempdir("non-unicode-env");
     let explicit = root.join("with-binary.yaml");
     std::fs::create_dir_all(explicit.parent().unwrap()).unwrap();
-    std::fs::write(&explicit, b"worker_command: [\"python3\"]\n\xffbinary: 1\n")
+    std::fs::write(&explicit, b"poll_interval_seconds: 1\n\xffbinary: 1\n")
         .expect("write binary yaml");
     let err = with_dry_run(None, || {
         Config::load_with_paths(Some(&explicit), None)
@@ -308,17 +304,15 @@ fn paths_with_spaces_round_trip_cleanly() {
     write(
         &spaced,
         r#"
-        worker_command: ["python3", "/with/space.py"]
-        reduced_containment_acknowledged: true
+        poll_interval_seconds: 333
+        sandbox:
+          image: caduceus-worker@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
         "#,
     );
     let cfg = with_dry_run(None, || {
         Config::load_with_paths(None, Some(&spaced)).expect("paths with spaces parse cleanly")
     });
-    assert_eq!(
-        cfg.worker_command.get(1).map(String::as_str),
-        Some("/with/space.py")
-    );
+    assert_eq!(cfg.poll_interval_seconds, 333);
 }
 
 #[test]
@@ -329,17 +323,15 @@ fn standalone_only_loads() {
     write(
         &standalone,
         r#"
-        worker_command: ["python3", "/standalone.py"]
-        reduced_containment_acknowledged: true
+        poll_interval_seconds: 222
+        sandbox:
+          image: caduceus-worker@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
         "#,
     );
     let cfg = with_dry_run(None, || {
         Config::load_with_paths(None, Some(&standalone)).expect("standalone loads")
     });
-    assert_eq!(
-        cfg.worker_command.get(1).map(String::as_str),
-        Some("/standalone.py")
-    );
+    assert_eq!(cfg.poll_interval_seconds, 222);
 }
 
 #[test]
@@ -363,15 +355,13 @@ fn load_from_supports_standalone_shape() {
     write(
         &standalone,
         r#"
-        worker_command: ["python3", "/direct/path.py"]
-        reduced_containment_acknowledged: true
+        poll_interval_seconds: 222
+        sandbox:
+          image: caduceus-worker@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
         "#,
     );
     let cfg = Config::load_from(&standalone).expect("load_from parses standalone");
-    assert_eq!(
-        cfg.worker_command.get(1).map(String::as_str),
-        Some("/direct/path.py")
-    );
+    assert_eq!(cfg.poll_interval_seconds, 222);
 }
 
 #[test]
@@ -385,13 +375,11 @@ fn load_from_supports_wrapped_shape() {
         model:
           default: test
         caduceus:
-          worker_command: ["python3", "/wrapped/path.py"]
-          reduced_containment_acknowledged: true
+          poll_interval_seconds: 444
+          sandbox:
+            image: caduceus-worker@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
         "#,
     );
     let cfg = Config::load_from(&cfg_file).expect("load_from parses wrapped shape");
-    assert_eq!(
-        cfg.worker_command.get(1).map(String::as_str),
-        Some("/wrapped/path.py")
-    );
+    assert_eq!(cfg.poll_interval_seconds, 444);
 }

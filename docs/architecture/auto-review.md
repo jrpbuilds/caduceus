@@ -8,10 +8,10 @@ Historical Phase-1 DAR text lives in git history only.
 ## Product placement
 
 Caduceus runs one tick (`caduceus run`). Auto Review is an opt-in half of that
-tick, gated by `auto_review.enabled` and **requiring** `executor_mode: oci` plus
-a digest-pinned `sandbox:`. Ticket implementation (`autofix`) is the other half
-and may use TrustedHost or OCI. The `autoreview` GitHub label is reserved and
-inert.
+tick, gated by `auto_review.enabled` and **requiring** a digest-pinned
+`sandbox:` (3.0 review is OCI-only; the trusted-host executor was deleted
+in P6-4). Ticket implementation (`autofix`) is the other half. The
+`autoreview` GitHub label is reserved and inert.
 
 ## Tick order (review-relevant steps)
 

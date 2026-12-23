@@ -8,14 +8,14 @@
 //!   testing requires them. Production adapters are thin wrappers
 //!   around the concrete types owned by [`crate::infra::config`],
 //!   [`crate::github`], [`crate::worktree`], and
-//!   [`crate::worker::supervisor`].
+//!   [`crate::executor`].
 //! * [`FailureClass`] and [`classify_error`] — the exhaustive
 //!   mapping from a [`CaduceusError`] to the four failure classes
 //!   the orchestrator cares about (`Worker`, `Infrastructure`,
 //!   `RateLimit`, `Cancellation`).
 //!
 //! The shape of the canonical worker entry point
-//! ([`crate::worker::supervisor::supervise`]), the canonical
+//! ([`crate::executor::Executor::run`]), the canonical
 //! worktree handle ([`crate::worktree::Worktree`]), and the
 //! canonical finalization context ([`crate::finalize::FinalizeContext`])
 //! are owned by their respective modules; this module's

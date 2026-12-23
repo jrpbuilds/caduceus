@@ -1,10 +1,8 @@
-//! Matrix for `auto_review.engine` (Phase 1 wiring, §2.5
-//! flip): absent => `in_process` (the flipped default);
-//! explicit `oci` stays selectable (permanent rollback) and
-//! still requires the OCI executor; `in_process` accepted and
-//! lifts the OCI-executor requirement (the in-process engine
-//! needs no sandbox); unknown value => hard error; `oci`
-//! engine under TrustedHost still rejected.
+//! Matrix for `auto_review.engine`: absent => `in_process`
+//! (the default, needs no sandbox); explicit `oci` requires
+//! a `sandbox:` section (P6-4: OCI is the only executor);
+//! unknown value => hard error; the legacy `executor_mode`
+//! key is intercepted at load.
 
 use caduceus::config::{Config, ReviewEngine};
 use caduceus::infra::error::CaduceusError;
@@ -22,11 +20,8 @@ fn load(body: &str) -> Result<Config, CaduceusError> {
 
 fn oci_body(engine_line: &str) -> String {
     format!(
-        "worker_command: [\"python3\", \"/tmp/bridge.py\"]\n\
-         state_dir: \"__TMP__/state\"\n\
-         reduced_containment_acknowledged: true\n\
+        "state_dir: \"__TMP__/state\"\n\
          watched_repos: [\"owner/repo\"]\n\
-         executor_mode: oci\n\
          sandbox:\n\
          \x20 image: \"{VALID_IMAGE}\"\n\
          auto_review:\n\
@@ -34,25 +29,10 @@ fn oci_body(engine_line: &str) -> String {
     )
 }
 
-fn oci_no_sandbox_body(engine_line: &str) -> String {
+fn in_process_body(engine_line: &str) -> String {
     format!(
-        "worker_command: [\"python3\", \"/tmp/bridge.py\"]\n\
-         state_dir: \"__TMP__/state\"\n\
-         reduced_containment_acknowledged: true\n\
+        "state_dir: \"__TMP__/state\"\n\
          watched_repos: [\"owner/repo\"]\n\
-         executor_mode: oci\n\
-         auto_review:\n\
-         \x20 enabled: true\n{engine_line}"
-    )
-}
-
-fn trusted_host_body(engine_line: &str) -> String {
-    format!(
-        "worker_command: [\"python3\", \"/tmp/bridge.py\"]\n\
-         state_dir: \"__TMP__/state\"\n\
-         reduced_containment_acknowledged: true\n\
-         watched_repos: [\"owner/repo\"]\n\
-         executor_mode: trusted_host\n\
          auto_review:\n\
          \x20 enabled: true\n{engine_line}"
     )
@@ -74,30 +54,41 @@ fn explicit_oci_resolves() {
 
 #[test]
 fn in_process_resolves_and_needs_no_sandbox() {
-    let cfg = load(&trusted_host_body("  engine: in_process\n"))
-        .expect("in_process under TrustedHost loads without sandbox");
+    let cfg =
+        load(&in_process_body("  engine: in_process\n")).expect("in_process loads without sandbox");
     let ar = cfg.auto_review().expect("auto_review block present");
     assert_eq!(ar.engine, ReviewEngine::InProcess);
 }
 
 #[test]
-fn in_process_under_oci_executor_needs_no_sandbox() {
-    // Spec M2: the default executor_mode is oci; an operator
-    // following the docs ("needs no sandbox section") must
-    // load. The TrustedHost case above alone missed this.
-    let cfg = load(&oci_no_sandbox_body("  engine: in_process\n"))
-        .expect("in_process under oci executor loads without sandbox");
+fn in_process_without_sandbox_section_loads() {
+    // Absent engine key = in_process default; no sandbox
+    // section required (the requirement is OCI-scoped).
+    let cfg = load(&in_process_body("")).expect("absent engine key loads without sandbox");
     let ar = cfg.auto_review().expect("auto_review block present");
     assert_eq!(ar.engine, ReviewEngine::InProcess);
 }
 
 #[test]
-fn oci_engine_under_trusted_host_still_rejected() {
-    let err = load(&trusted_host_body("  engine: oci\n"))
-        .expect_err("oci engine + TrustedHost must be rejected");
+fn legacy_executor_mode_key_rejected_with_oci_engine() {
+    let err = load(
+        "state_dir: \"__TMP__/state\"\n\
+         executor_mode: trusted_host\n\
+         auto_review:\n\
+         \x20 enabled: true\n\
+         \x20 engine: oci\n",
+    )
+    .expect_err("legacy executor_mode key must be intercepted");
     match &err {
         CaduceusError::Config(msg) => {
-            assert!(msg.contains("auto_review.enabled"), "error: {msg:?}")
+            assert!(
+                msg.contains("executor_mode: removed in 3.0"),
+                "error: {msg:?}"
+            );
+            assert!(
+                msg.contains("trusted_host execution is deleted"),
+                "error: {msg:?}"
+            )
         }
         other => panic!("expected CaduceusError::Config; got: {other:?}"),
     }

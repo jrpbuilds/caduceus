@@ -9,12 +9,9 @@
 //!
 //! Harness (see `lifecycle_harness.rs` and `docs/testing/e2e-lifecycle.md`):
 //! wiremock fake GitHub + real local bare git remote + the REAL daemon
-//! dispatch/finalizer/store code + the REAL `review_harness.py` worker
-//! running as a real subprocess under the REAL `caduceus
-//! __worker-supervisor` supervision protocol (the executor re-execs
-//! the real `caduceus` binary via `ReleaseBinary::locate()`; the plan's
-//! `self_exe = current_exe()` assumption cannot hold inside a test
-//! binary — see the harness module docs for the deviation).
+//! dispatch/finalizer/store code + an in-process fake executor
+//! replicating the former `review_harness.py` worker contract
+//! (the hidden supervisor transport was deleted in P6-4).
 //!
 //! Acceptance criteria:
 //! 1. Lifecycle green end-to-end with no stubs, both backends.

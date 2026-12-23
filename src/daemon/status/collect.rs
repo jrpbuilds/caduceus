@@ -6,7 +6,7 @@ use chrono::Utc;
 
 use crate::state::meta::StateMeta;
 use crate::state::review::{parse_review_queue_state, ReviewPhase, REVIEW_QUEUE_FILENAME};
-use crate::worker::supervisor::read_heartbeat_record;
+use crate::worker::heartbeat::read_heartbeat_record;
 
 use super::types::{LiveWorker, HEARTBEAT_STALE_SECONDS};
 

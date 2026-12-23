@@ -83,8 +83,9 @@ fn ar_config() -> AutoReviewConfig {
 }
 
 /// Config with the `auto_review` block enabled, the allowlist set, and
-/// discovery pointed at the wiremock base (TrustedHost is fine:
-/// `test_defaults` bypasses `from_raw`'s OCI-required check).
+/// discovery pointed at the wiremock base (`test_defaults` bypasses
+/// `from_raw`; the sandbox it installs satisfies the OCI-only
+/// requirement).
 fn rerun_config(root: &Path, api_base: &str, allowlist: &[&str]) -> Config {
     let mut cfg = Config::test_defaults(root);
     cfg.api_base = api_base.to_string();

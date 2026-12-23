@@ -99,7 +99,7 @@ pub enum Command {
         /// never runs on the poll path.
         #[arg(
             long = "llm-probe",
-            conflicts_with_all = ["config_check", "skip_canary", "canary_image", "canary_command"]
+            conflicts_with_all = ["config_check", "skip_canary", "canary_image"]
         )]
         llm_probe: bool,
         /// Record the manually determined thinking-mode class
@@ -112,9 +112,6 @@ pub enum Command {
         /// Digest-pinned image to use for the optional diagnostic canary.
         #[arg(long)]
         canary_image: Option<String>,
-        /// Command argv to use for the optional diagnostic canary.
-        #[arg(long, num_args = 1..)]
-        canary_command: Vec<String>,
     },
     /// Garbage-collect stale worktrees.
     WorktreeGc {

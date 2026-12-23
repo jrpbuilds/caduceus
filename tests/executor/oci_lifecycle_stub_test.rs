@@ -9,7 +9,7 @@
 //!   stop → capture → rm and reports disk pressure with no leaked
 //!   container (state reaches `Removed`);
 //! - wait cancellation from the **daemon shutdown token** reports a
-//!   cancelled supervisor outcome after fresh-token cleanup confirms
+//!   cancelled executor outcome after fresh-token cleanup confirms
 //!   removal;
 //! - over-cap engine logs are persisted bounded (≤ 1 MiB + marker)
 //!   under `<state_dir>/oci-runs/<run_id>/engine.log` with a
@@ -144,7 +144,6 @@ fn test_spec(run_id: &str) -> ExecutorSpec {
         worktree: Path::new("/tmp/worktree").to_path_buf(),
         run_id: run_id.to_string(),
         context_json: r#"{"x":1}"#.to_string(),
-        worker_command: vec!["python3".to_string(), "bridge.py".to_string()],
         cancellation: CancellationToken::new(),
     }
 }
@@ -165,7 +164,7 @@ async fn run_lifecycle(
     state: Arc<FakeOciRunState>,
     cancel: CancellationToken,
     pressure: CancellationToken,
-) -> CaduceusResult<caduceus::supervisor::SupervisorOutcome> {
+) -> CaduceusResult<caduceus::executor::SupervisorOutcome> {
     let worktree = cfg
         .workdir_base
         .join("owner")

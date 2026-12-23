@@ -24,6 +24,27 @@ be rolled back by downgrading the binary: back up `state.db`
 before upgrading. Legacy `state.json` and `claims/` files are
 inert fossils that are never read and may be deleted.
 
+### TrustedHost executor and `worker_command` removed (P6-4, #959)
+
+The trusted-host subprocess executor, the worker supervisor
+(`caduceus __worker-supervisor`), and the `executor_mode`,
+`reduced_containment_acknowledged`, `worker_command`, and
+`worker_env_allowlist` config keys are deleted. 3.0 review is
+OCI-only: configs now require a `sandbox:` section with a
+digest-pinned `sandbox.image` (the in-process review engine is
+the only exemption). A config still carrying any deleted key
+fails load with a named migration message (`executor_mode:
+trusted_host` keeps its special message); `caduceus doctor
+--config-check` lists them before you upgrade.
+
+No schema bump: the `oci_runs.worker_command_sha256` column is
+retained and now carries a sentinel digest until the next schema
+bump drops it.
+
+The `caduceus doctor --canary-command` flag is deleted with the
+worker argv it fed; the diagnostic canary runs the configured
+image entrypoint.
+
 ## 1.0.0 (in-tree, 2026-08-08) — Auto Review available, Investigation deprecated
 
 Version 1.0.0 was finalized in-tree on 2026-08-08 and never published as a

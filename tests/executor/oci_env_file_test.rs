@@ -355,7 +355,6 @@ async fn create_failure_leaves_no_env_file() {
         worktree: tmp.path().join("worktree"),
         run_id: "run-guard".to_string(),
         context_json: "{}".to_string(),
-        worker_command: vec!["python3".to_string(), "bridge.py".to_string()],
         cancellation: CancellationToken::new(),
     };
     let argv = vec![

@@ -26,8 +26,7 @@ use std::path::{Path, PathBuf};
 
 use caduceus::fixtures::{
     CANONICAL_CONFIG_KEYS, CANONICAL_WORKER_ENV_VARS, CANONICAL_WORKER_ENV_VARS_ISSUE_PATH,
-    CANONICAL_WORKER_ENV_VARS_PR_PATH, DEFAULT_ALLOWLIST_EXACT_ENV_NAMES,
-    DEFAULT_ALLOWLIST_PREFIX_ENV_PATTERNS, DENIED_ENV_NAMES,
+    CANONICAL_WORKER_ENV_VARS_PR_PATH, DENIED_ENV_NAMES,
 };
 
 /// Absolute path of the repository root.
@@ -121,22 +120,32 @@ fn extract_daemon_config_fields(source: &str) -> BTreeSet<String> {
 /// only requirement is that every emitted name appears somewhere in
 /// the file as a quoted literal.
 fn extract_daemon_worker_env_names() -> BTreeSet<String> {
-    let source = read_repo_file("src/worker/worker_contract.rs");
+    // P6-4: canonical worker env emission moved from the
+    // supervisor sanitizer (`worker_contract`) into the OCI
+    // sandbox-spec environment assembly (+ renderer PR-target
+    // override). Scan all three emission sites.
     let mut names = BTreeSet::new();
-    for line in source.lines() {
-        let mut rest = line;
-        while let Some(start) = rest.find('"') {
-            rest = &rest[start + 1..];
-            if let Some(end) = rest.find('"') {
-                let token = &rest[..end];
-                if token.starts_with("CADUCEUS_")
-                    && token
-                        .chars()
-                        .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
-                {
-                    names.insert(token.to_string());
+    for rel in [
+        "src/worker/worker_contract.rs",
+        "src/executor/sandbox_spec/environment.rs",
+        "src/executor/sandbox_renderer.rs",
+    ] {
+        let source = read_repo_file(rel);
+        for line in source.lines() {
+            let mut rest = line;
+            while let Some(start) = rest.find('"') {
+                rest = &rest[start + 1..];
+                if let Some(end) = rest.find('"') {
+                    let token = &rest[..end];
+                    if token.starts_with("CADUCEUS_")
+                        && token
+                            .chars()
+                            .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
+                    {
+                        names.insert(token.to_string());
+                    }
+                    rest = &rest[end + 1..];
                 }
-                rest = &rest[end + 1..];
             }
         }
     }
@@ -175,7 +184,6 @@ fn canonical_config_keys_appear_in_readme_examples() {
     let readme = read_repo_file("README.md");
     for key in [
         "watched_repos",
-        "worker_command",
         "poll_interval_seconds",
         "ticket_label_code",
         "sandbox",
@@ -318,29 +326,15 @@ fn path_fixtures_do_not_cross_contaminate() {
 }
 
 // ---------------------------------------------------------------------------
-// Test 3 — default allowlist
+// Test 3 — denied env names (P6-4: the default allowlist died with
+// the supervisor env sanitizer; the denied-name core rules in
+// worker_contract::denied_name survive and stay pinned against
+// the canonical fixture list.)
 // ---------------------------------------------------------------------------
 
 #[test]
-fn worker_default_allowlist_matches_canonical_constants() {
+fn worker_denied_env_names_match_canonical_constants() {
     let source = read_repo_file("src/worker/worker_contract.rs");
-    for name in DEFAULT_ALLOWLIST_EXACT_ENV_NAMES {
-        let needle = format!("\"{name}\"");
-        assert!(
-            source.contains(&needle),
-            "DEFAULT_ALLOWLIST_EXACT missing {name}"
-        );
-    }
-    for pattern in DEFAULT_ALLOWLIST_PREFIX_ENV_PATTERNS {
-        // The fixture stores prefixes like "OPENAI_*" and the Rust
-        // source stores them with the same form. We look for the
-        // exact string between quotes rather than re-formatting.
-        let needle = format!("\"{pattern}\"");
-        assert!(
-            source.contains(&needle),
-            "DEFAULT_ALLOWLIST_PREFIXES missing {needle:?}; patterns: {pattern:?}"
-        );
-    }
     for name in DENIED_ENV_NAMES {
         let needle = format!("\"{name}\"");
         assert!(source.contains(&needle), "DENIED_EXACT_VARS missing {name}");
@@ -366,20 +360,6 @@ fn readme_documents_required_pre_clones_and_branch_policy() {
     assert!(
         readme.contains("origin"),
         "README.md does not document the git `origin` requirement"
-    );
-}
-
-#[test]
-fn readme_documents_standalone_worker_command_requirement() {
-    let readme = read_repo_file("README.md");
-    // Standalone (non-canonical-layout) installs must set
-    // ``worker_command`` explicitly. This is a recurring operator
-    // mistake the docs must prevent.
-    let lower = readme.to_ascii_lowercase();
-    assert!(
-        lower.contains("worker_command")
-            && (lower.contains("standalone") || lower.contains("explicit")),
-        "README.md does not document the standalone-install worker_command requirement"
     );
 }
 

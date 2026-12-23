@@ -91,10 +91,14 @@ impl WiremockServer {
 // Fixture: WorkerScript.
 // ---------------------------------------------------------------------------
 
+// Retained as fixture scaffolding (P6-4: no host worker
+// command consumes it any more).
+#[allow(dead_code)]
 struct WorkerScript {
     path: PathBuf,
 }
 
+#[allow(dead_code)]
 impl WorkerScript {
     /// Write a POSIX shell script as the worker's body and
     /// make it executable.
@@ -135,17 +139,16 @@ impl IsolatedState {
 
     /// Write a minimal YAML config that points the daemon
     /// at *api_base*, *state_dir*, and a *worker_command*.
-    fn write_config(&self, worker: &WorkerScript, poll_interval_seconds: u64, dry_run: bool) {
+    fn write_config(&self, _worker: &WorkerScript, poll_interval_seconds: u64, dry_run: bool) {
         // The `watched_repos` list is empty so the daemon
         // hits the `/user/repos` discovery path. Test
         // scenarios that need a specific repo set this
         // field by writing a different YAML.
         let yaml = format!(
-            "caduceus:\n  state_dir: \"{}\"\n  api_base: \"{}\"\n  poll_interval_seconds: {}\n  worker_command:\n    - \"{}\"\n  dry_run: {}\n  reduced_containment_acknowledged: true\n",
+            "caduceus:\n  state_dir: \"{}\"\n  api_base: \"{}\"\n  poll_interval_seconds: {}\n  sandbox:\n    image: caduceus-worker@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n  dry_run: {}\n",
             self.state_dir.display(),
             self.api_base,
             poll_interval_seconds,
-            worker.path().display(),
             dry_run,
         );
         fs::write(&self.config_path, yaml).expect("write config");

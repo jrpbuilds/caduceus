@@ -656,7 +656,6 @@ async fn tick_fixture(label: &str) -> TickFixture {
     let mut cfg = Config::test_defaults(&root);
     cfg.api_base = server.uri();
     cfg.watched_repos = vec!["owner/r".to_string()];
-    cfg.worker_command = vec!["/bin/true".to_string()];
     cfg.auto_review = Some(AutoReviewConfig {
         show_spend: false,
         tool_batching: false,

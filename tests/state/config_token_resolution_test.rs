@@ -62,9 +62,9 @@ fn write(path: &std::path::Path, body: &str) {
 fn minimal_null_yaml() -> String {
     String::from(
         r#"
-worker_command: ["python3", "/test/worker.py"]
-reduced_containment_acknowledged: true
 github_token: null
+sandbox:
+  image: caduceus-worker@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
 "#,
     )
 }
@@ -93,9 +93,9 @@ fn config_load_rejects_yaml_github_token() {
     write(
         &path,
         r#"
-worker_command: ["python3", "/test/worker.py"]
-reduced_containment_acknowledged: true
 github_token: yaml-token-value
+sandbox:
+  image: caduceus-worker@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
 "#,
     );
 
@@ -136,9 +136,9 @@ fn config_load_ignores_empty_yaml_github_token() {
     write(
         &path,
         r#"
-worker_command: ["python3", "/test/worker.py"]
-reduced_containment_acknowledged: true
 github_token: ""
+sandbox:
+  image: caduceus-worker@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
 "#,
     );
 

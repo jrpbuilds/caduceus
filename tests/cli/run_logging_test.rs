@@ -24,13 +24,11 @@ mod fixtures;
 
 use fixtures::tempdir;
 
-/// Write a minimal valid config pointing `state_dir` at *dir* and the
-/// worker at a noop script. `log_path` overrides the default
+/// Write a minimal valid config pointing `state_dir` at *dir*
+/// with a sandbox image. `log_path` overrides the default
 /// `<state_dir>/processor.log` when supplied (YAML shape mirrors
 /// `review_cli_test.rs` / `signal_test.rs`).
 fn write_config(state_dir: &Path, log_path: Option<&Path>) -> PathBuf {
-    let noop = state_dir.join("noop.py");
-    fs::write(&noop, "#!/usr/bin/env python3\n").expect("write noop worker");
     let mut yaml = format!(
         "caduceus:\n  state_dir: \"{}\"\n  poll_interval_seconds: 3600\n",
         state_dir.display()
@@ -38,10 +36,9 @@ fn write_config(state_dir: &Path, log_path: Option<&Path>) -> PathBuf {
     if let Some(path) = log_path {
         yaml.push_str(&format!("  log_path: \"{}\"\n", path.display()));
     }
-    yaml.push_str(&format!(
-        "  watched_repos:\n    - \"owner/repo\"\n  worker_command:\n    - \"python3\"\n    - \"{}\"\n  reduced_containment_acknowledged: true\n",
-        noop.display()
-    ));
+    yaml.push_str(
+        "  watched_repos:\n    - \"owner/repo\"\n  sandbox:\n    image: caduceus-worker@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n",
+    );
     let config_path = state_dir.join("config.yaml");
     fs::write(&config_path, yaml).expect("write config");
     config_path

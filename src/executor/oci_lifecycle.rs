@@ -14,17 +14,20 @@ use tokio::process::Command;
 use tokio_util::sync::CancellationToken;
 
 use crate::executor::oci_env_file::OciEnvFile;
+use crate::executor::run_artifacts::{
+    is_transcript_truncation, BoundedTranscriptWriter, WorkerRunPaths,
+};
 use crate::executor::sandbox_renderer::{
     OCI_DAEMON_ID_DISCOVERY_TEMPLATE, OCI_DAEMON_LABEL, OCI_RUN_ID_DISCOVERY_TEMPLATE,
     OCI_RUN_ID_PS_TEMPLATE,
 };
 use crate::executor::sandbox_spec::{SandboxEngine, SandboxSpec};
+use crate::executor::SupervisorOutcome;
 use crate::infra::config::Config;
 use crate::infra::error::{CaduceusError, CaduceusResult};
 use crate::state::oci_run::{ContainerRunRow, OciLifecycleState, OciRunState};
-use crate::worker::supervisor::{
-    clear_heartbeat, is_transcript_truncation, write_heartbeat_record, BoundedTranscriptWriter,
-    Heartbeat, SupervisorOutcome, WorkerRunPaths, HEARTBEAT_FILE_VERSION,
+use crate::worker::heartbeat::{
+    clear_heartbeat, write_heartbeat_record, Heartbeat, HEARTBEAT_FILE_VERSION,
 };
 
 /// Maximum time spent on one engine command during teardown.
@@ -554,7 +557,8 @@ async fn capture_engine_logs(
         // already flushed stay as the partial diagnostic log, and
         // the in-memory tail still names what was read (CAD-161).
         drop(child);
-        let _ = crate::worker::supervisor::truncate_transcript(&path, OCI_DIAGNOSTIC_MAX_BYTES);
+        let _ =
+            crate::executor::run_artifacts::truncate_transcript(&path, OCI_DIAGNOSTIC_MAX_BYTES);
         let _ = writer.finalize();
         tracing::warn!(
             run_id = run_id,
@@ -563,7 +567,8 @@ async fn capture_engine_logs(
             "OCI diagnostic capture timed out; keeping partial log"
         );
     } else {
-        let _ = crate::worker::supervisor::truncate_transcript(&path, OCI_DIAGNOSTIC_MAX_BYTES);
+        let _ =
+            crate::executor::run_artifacts::truncate_transcript(&path, OCI_DIAGNOSTIC_MAX_BYTES);
         match writer.finalize() {
             Ok(()) => {}
             Err(err) if is_transcript_truncation(&err) => {

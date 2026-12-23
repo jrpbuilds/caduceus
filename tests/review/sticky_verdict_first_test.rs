@@ -1174,9 +1174,8 @@ fn load824_footer_cfg(seed: &CachedPricing, base_url: &str) -> Config {
     store_pricing_cache(&state_dir, seed).expect("seed cache");
     let path = dir.join("config.yaml");
     let body = format!(
-        "worker_command: [\"python3\", \"/tmp/bridge.py\"]\n\
-         state_dir: \"{}\"\n\
-         reduced_containment_acknowledged: true\n\
+        "state_dir: \"{}\"\n\
+         sandbox:\n  image: caduceus-worker@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n\
          auto_review:\n  usd_ceiling: 1.50\n",
         state_dir.display()
     );

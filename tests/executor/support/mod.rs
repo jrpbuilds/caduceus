@@ -41,7 +41,6 @@ pub fn runtime_facts(cfg: &Config, run_id: &str, worktree: &Path) -> RuntimeFact
     RuntimeFacts {
         run_id: run_id.to_string(),
         target: "owner/repo#1".to_string(),
-        worker_command: vec!["python3".to_string(), "bridge.py".to_string()],
         worktree: worktree.to_path_buf(),
         output_dir: oci_output_dir(cfg, run_id),
         daemon_id: "test-daemon".to_string(),
@@ -83,7 +82,6 @@ pub fn executor_spec(runtime: &RuntimeFacts) -> caduceus::executor::ExecutorSpec
         worktree: runtime.worktree.clone(),
         run_id: runtime.run_id.clone(),
         context_json: "{\"key\":\"value\"}".to_string(),
-        worker_command: runtime.worker_command.clone(),
         cancellation: tokio_util::sync::CancellationToken::new(),
     }
 }

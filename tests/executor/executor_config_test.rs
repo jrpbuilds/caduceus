@@ -1,13 +1,13 @@
-//! Tests for the executor-mode Config schema and the
-//! `reduced_containment_acknowledged` opt-in at `Config::load`.
-//!
-//! The opt-in test (SCN-03.1) asserts that the failure happens at
-//! `Config::from_raw` BEFORE any subprocess is spawned. The Oci
-//! runtime rejection test (SCN-03.3 setup) asserts that `executor_mode:
-//! oci` parses in config but is rejected at `OciExecutor::run`.
+//! P6-4 (#959) executor-collapse pins: the `executor_mode`,
+//! `reduced_containment_acknowledged`, `worker_command`, and
+//! `worker_env_allowlist` config keys were deleted with the
+//! TrustedHost executor. Each key now hard-fails `Config::from_raw`
+//! with its named 3.0 migration message (the value
+//! `executor_mode: trusted_host` keeps its special message), and a
+//! sandbox-only config — the post-collapse default shape — loads
+//! cleanly.
 
-use caduceus::executor::ExecutorKind;
-use caduceus::infra::config::{Config, LoadContext, RawConfig, RawEnv};
+use caduceus::infra::config::{Config, LoadContext, RawConfig, RawSandboxConfig};
 
 fn ctx() -> LoadContext {
     LoadContext {
@@ -15,186 +15,134 @@ fn ctx() -> LoadContext {
     }
 }
 
-// SCN-03.1: trusted_host_requires_opt_in
-
-/// `Config::from_raw` with TrustedHost + unacknowledged returns
-/// `Err(Config(...))` containing the opt-in message. The test never
-/// calls `executor.run` — no subprocess is spawned.
-#[test]
-fn trusted_host_requires_opt_in() {
-    let tmp = tempfile::tempdir().expect("tempdir");
-    let raw = RawConfig {
-        worker_command: Some(vec!["python3".to_string(), "bridge.py".to_string()]),
-        state_dir: Some(tmp.path().to_path_buf()),
-        // executor_mode: defaults to TrustedHost
-        // reduced_containment_acknowledged: defaults to None → false
+fn valid_sandbox() -> RawSandboxConfig {
+    RawSandboxConfig {
+        image: Some(
+            "caduceus-worker@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+                .to_string(),
+        ),
         ..Default::default()
-    };
-    let err = Config::from_raw(raw, &ctx()).expect_err("must reject");
+    }
+}
+
+fn base_raw(tmp: &tempfile::TempDir) -> RawConfig {
+    RawConfig {
+        state_dir: Some(tmp.path().to_path_buf()),
+        sandbox: Some(valid_sandbox()),
+        ..Default::default()
+    }
+}
+
+/// Default-flip pin (P6-4 acceptance): a sandbox-only config with
+/// none of the deleted keys loads, and the resolved `Config`
+/// carries the sandbox section.
+#[test]
+fn sandbox_only_config_loads() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let cfg = Config::from_raw(base_raw(&tmp), &ctx()).expect("sandbox-only config must load");
+    assert!(cfg.sandbox.is_some(), "sandbox section must resolve");
+}
+
+/// `executor_mode: trusted_host` fails with the special-case
+/// message naming the deletion.
+#[test]
+fn executor_mode_trusted_host_intercepted() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let mut raw = base_raw(&tmp);
+    raw.executor_mode = Some("trusted_host".to_string());
+    let err = Config::from_raw(raw, &ctx()).expect_err("trusted_host must be rejected");
     let msg = format!("{err:?}");
     assert!(
-        msg.contains("reduced_containment_acknowledged"),
-        "error must mention reduced_containment_acknowledged; got: {msg}"
+        msg.contains("executor_mode: removed in 3.0 — trusted_host execution is deleted"),
+        "special message must surface; got: {msg}"
     );
 }
 
-// SCN-03.2: trusted_host_with_opt_in_loads
-
-/// `Config::from_raw` with TrustedHost + acknowledged returns `Ok`.
+/// Any other `executor_mode` value fails with the generic removal
+/// message for the key.
 #[test]
-fn trusted_host_with_opt_in_loads() {
+fn executor_mode_any_value_intercepted() {
     let tmp = tempfile::tempdir().expect("tempdir");
-    let raw = RawConfig {
-        worker_command: Some(vec!["python3".to_string(), "bridge.py".to_string()]),
-        state_dir: Some(tmp.path().to_path_buf()),
-        executor_mode: Some(ExecutorKind::TrustedHost),
-        reduced_containment_acknowledged: Some(true),
-        ..Default::default()
-    };
-    let cfg = Config::from_raw(raw, &ctx()).expect("must load");
-    assert_eq!(cfg.executor_mode, ExecutorKind::TrustedHost);
-    assert!(cfg.reduced_containment_acknowledged);
-}
-
-// SCN-03.6: oci_loads_cleanly
-
-/// `Config::from_raw` with `executor_mode: oci` + a valid `sandbox:`
-/// section returns `Ok`. The Oci stub is rejected at `OciExecutor::run`,
-/// not at config load.
-#[test]
-fn oci_loads_cleanly() {
-    let tmp = tempfile::tempdir().expect("tempdir");
-    let raw = RawConfig {
-        worker_command: Some(vec!["python3".to_string(), "bridge.py".to_string()]),
-        state_dir: Some(tmp.path().to_path_buf()),
-        executor_mode: Some(ExecutorKind::Oci),
-        reduced_containment_acknowledged: Some(true),
-        sandbox: Some(caduceus::infra::config::RawSandboxConfig {
-            image: Some(
-                "caduceus-worker@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-                    .to_string(),
-            ),
-            ..Default::default()
-        }),
-        ..Default::default()
-    };
-    let cfg = Config::from_raw(raw, &ctx()).expect("Oci must load");
-    assert_eq!(cfg.executor_mode, ExecutorKind::Oci);
-    assert!(cfg.sandbox.is_some());
-}
-
-// SCN-03.4: reduced_containment_ack_default_false
-
-/// A `RawConfig` with no `reduced_containment_acknowledged` field
-/// defaults to `false` in `Config` and therefore fails the opt-in
-/// check.
-#[test]
-fn reduced_containment_ack_default_false() {
-    let tmp = tempfile::tempdir().expect("tempdir");
-    let raw = RawConfig {
-        worker_command: Some(vec!["python3".to_string(), "bridge.py".to_string()]),
-        state_dir: Some(tmp.path().to_path_buf()),
-        // No executor_mode and no reduced_containment_acknowledged
-        ..Default::default()
-    };
-    let err = Config::from_raw(raw, &ctx()).expect_err("must reject");
+    let mut raw = base_raw(&tmp);
+    raw.executor_mode = Some("oci".to_string());
+    let err = Config::from_raw(raw, &ctx()).expect_err("executor_mode must be rejected");
     let msg = format!("{err:?}");
     assert!(
-        msg.contains("reduced_containment_acknowledged"),
-        "got: {msg}"
+        msg.contains("executor_mode: removed — 3.0 review is OCI-only"),
+        "generic removal message must surface; got: {msg}"
     );
 }
 
-// SCN-02.2: config_default_is_trusted_host
-
-/// `Config::executor_mode` defaults to `TrustedHost` when the YAML
-/// key is absent. The opt-in field is set so the config loads.
+/// `worker_command` is deleted with the host worker path.
 #[test]
-fn config_default_is_trusted_host() {
+fn worker_command_intercepted() {
     let tmp = tempfile::tempdir().expect("tempdir");
-    let raw = RawConfig {
-        worker_command: Some(vec!["python3".to_string(), "bridge.py".to_string()]),
-        state_dir: Some(tmp.path().to_path_buf()),
-        reduced_containment_acknowledged: Some(true),
-        ..Default::default()
-    };
-    let cfg = Config::from_raw(raw, &ctx()).expect("must load");
-    assert_eq!(cfg.executor_mode, ExecutorKind::TrustedHost);
+    let mut raw = base_raw(&tmp);
+    raw.worker_command = Some(vec!["python3".to_string(), "bridge.py".to_string()]);
+    let err = Config::from_raw(raw, &ctx()).expect_err("worker_command must be rejected");
+    let msg = format!("{err:?}");
+    assert!(
+        msg.contains("worker_command: removed —"),
+        "removal message must surface; got: {msg}"
+    );
 }
 
-// SCN-02.3: test_defaults_loads_with_opt_in
-
-/// `Config::test_defaults(root)` returns a valid `Config` with
-/// `executor_mode == TrustedHost` and `reduced_containment_acknowledged
-/// on it loading cleanly.
+/// `worker_env_allowlist` is deleted; the daemon no longer copies a
+/// parent-environment allowlist into any worker.
 #[test]
-fn test_defaults_loads_with_opt_in() {
+fn worker_env_allowlist_intercepted() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let mut raw = base_raw(&tmp);
+    raw.worker_env_allowlist = Some(vec!["FOO".to_string()]);
+    let err = Config::from_raw(raw, &ctx()).expect_err("worker_env_allowlist must be rejected");
+    let msg = format!("{err:?}");
+    assert!(
+        msg.contains("worker_env_allowlist: removed —"),
+        "removal message must surface; got: {msg}"
+    );
+}
+
+/// `reduced_containment_acknowledged` is deleted with the
+/// reduced-containment mode.
+#[test]
+fn reduced_containment_intercepted() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let mut raw = base_raw(&tmp);
+    raw.reduced_containment_acknowledged = Some(true);
+    let err = Config::from_raw(raw, &ctx()).expect_err("reduced_containment must be rejected");
+    let msg = format!("{err:?}");
+    assert!(
+        msg.contains("reduced_containment_acknowledged: removed —"),
+        "removal message must surface; got: {msg}"
+    );
+}
+
+/// Without a sandbox section (and without the in-process engine
+/// exemption) the config no longer loads: 3.0 review is OCI-only.
+#[test]
+fn missing_sandbox_rejected() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let raw = RawConfig {
+        state_dir: Some(tmp.path().to_path_buf()),
+        ..Default::default()
+    };
+    let err = Config::from_raw(raw, &ctx()).expect_err("missing sandbox must be rejected");
+    let msg = format!("{err:?}");
+    assert!(
+        msg.contains("sandbox:` section with a valid `sandbox.image`"),
+        "sandbox requirement must surface; got: {msg}"
+    );
+    assert!(
+        msg.contains("3.0 review is OCI-only"),
+        "OCI-only rationale must surface; got: {msg}"
+    );
+}
+
+/// `Config::test_defaults` carries a sandbox section, matching the
+/// OCI-only world every loaded config now lives in.
+#[test]
+fn test_defaults_has_sandbox() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let cfg = Config::test_defaults(tmp.path());
-    assert_eq!(cfg.executor_mode, ExecutorKind::TrustedHost);
-    assert!(cfg.reduced_containment_acknowledged);
-    // Round-trip through from_raw: a RawConfig derived from test_defaults
-    // should load.
-    let raw = RawConfig {
-        worker_command: Some(cfg.worker_command.clone()),
-        state_dir: Some(cfg.state_dir.clone()),
-        reduced_containment_acknowledged: Some(true),
-        executor_mode: Some(cfg.executor_mode),
-        ..Default::default()
-    };
-    Config::from_raw(raw, &ctx()).expect("test_defaults must round-trip");
-}
-
-// SCN-02.4: executor_kind_yaml_round_trip
-
-/// `ExecutorKind` serializes to snake_case and deserializes from
-/// snake_case. This is the YAML contract operators write.
-#[test]
-fn executor_kind_yaml_round_trip() {
-    // TrustedHost <-> "trusted_host"
-    let yaml = serde_yaml::to_string(&ExecutorKind::TrustedHost).expect("serialize");
-    assert!(
-        yaml.contains("trusted_host"),
-        "TrustedHost must serialize to trusted_host; got: {yaml}"
-    );
-    let parsed: ExecutorKind = serde_yaml::from_str("trusted_host").expect("parse trusted_host");
-    assert_eq!(parsed, ExecutorKind::TrustedHost);
-
-    // Oci <-> "oci"
-    let yaml = serde_yaml::to_string(&ExecutorKind::Oci).expect("serialize");
-    assert!(
-        yaml.contains("oci"),
-        "Oci must serialize to oci; got: {yaml}"
-    );
-    let parsed: ExecutorKind = serde_yaml::from_str("oci").expect("parse oci");
-    assert_eq!(parsed, ExecutorKind::Oci);
-}
-
-// load_with_context surfaces the same error
-
-/// `Config::load_with_context` (the production entry point) surfaces
-/// the same `reduced_containment_acknowledged` error when the
-/// underlying YAML lacks the field.
-#[test]
-fn load_with_context_rejects_unacknowledged() {
-    let tmp = tempfile::tempdir().expect("tempdir");
-    let config_path = tmp.path().join("config.yaml");
-    std::fs::write(
-        &config_path,
-        r#"
-worker_command: ["python3", "bridge.py"]
-"#,
-    )
-    .expect("write yaml");
-    let env = RawEnv {
-        caduceus_config: Some(config_path.to_string_lossy().to_string()),
-        caduceus_dry_run: None,
-        ..RawEnv::default()
-    };
-    let err = Config::load_with_context(&env).expect_err("must reject");
-    let msg = format!("{err:?}");
-    assert!(
-        msg.contains("reduced_containment_acknowledged"),
-        "load_with_context error must surface the opt-in requirement; got: {msg}"
-    );
+    assert!(cfg.sandbox.is_some());
 }

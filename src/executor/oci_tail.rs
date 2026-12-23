@@ -104,8 +104,8 @@ pub const MAX_ENVELOPE_SYNTH_RESPONSES: usize = 256;
 pub const MAX_ENVELOPE_TRUNCATED_COUNT: u32 = 1_000_000;
 pub const MAX_ENVELOPE_SUSPECT_DECODE_FAILURES: u32 = 1_000_000;
 
-/// The binary-worker stanza signal: the OCI executor is
-/// selected, the operator declared `sandbox.model` (the
+/// The binary-worker stanza signal: the operator declared
+/// `sandbox.model` (the
 /// slice-1 declarative stanza field, #710 — the primary
 /// signal), and the dedicated worker key is routed via
 /// same-name `sandbox.pass_env` (the key leg: without it
@@ -114,21 +114,21 @@ pub const MAX_ENVELOPE_SUSPECT_DECODE_FAILURES: u32 = 1_000_000;
 /// key (it passes the LiteLLM hop key under its own name),
 /// so the harness tail stays byte-identical.
 pub fn binary_worker_mode(cfg: &Config) -> bool {
-    cfg.executor_mode == crate::executor::ExecutorKind::Oci
-        && cfg.sandbox().model.is_some()
-        && cfg
-            .sandbox()
-            .pass_env
-            .iter()
-            .any(|name| name == WORKER_LLM_API_KEY_ENV)
+    cfg.sandbox.as_ref().is_some_and(|sb| {
+        sb.model.is_some()
+            && sb
+                .pass_env
+                .iter()
+                .any(|name| name == WORKER_LLM_API_KEY_ENV)
+    })
 }
 
 /// Whether a review run under `cfg` executes via the OCI binary
 /// layer — the dispatch derivation in `daemon::tick::per_review`
 /// factored to the one seam: the in-process engine arm wins
 /// first, then the binary-worker stanza selects the first-class
-/// OCI arm. Trusted-host (legacy worktree worker) and in-process
-/// executions are not OCI executions. Publication-time
+/// OCI arm. In-process executions are not OCI executions.
+/// Publication-time
 /// provenance consumes this same derivation rather than a second
 /// mode flag.
 pub fn review_executed_via_oci(cfg: &Config) -> bool {
@@ -160,10 +160,8 @@ pub fn resolved_engine_kind(cfg: &Config) -> &'static str {
         "in_process"
     } else if binary_worker_mode(cfg) {
         "oci (binary worker)"
-    } else if cfg.executor_mode == crate::executor::ExecutorKind::Oci {
-        "oci (harness)"
     } else {
-        "trusted_host"
+        "oci (harness)"
     }
 }
 

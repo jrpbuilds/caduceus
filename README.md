@@ -20,7 +20,7 @@ macOS is tier-2 and CI-enforced. Windows is not a target.
 
 **Two jobs, one binary:**
 
-1. **Auto-review PRs** (opt-in). With `auto_review.enabled` and `executor_mode: oci`, each
+1. **Auto-review PRs** (opt-in). With `auto_review.enabled`, each
    new PR head runs in an isolated sandbox. Result: sticky PASS/FAIL with findings. Trusted
    authors can comment `/caduceus review` to re-run the current head.
 2. **Implement handoff tickets.** Label an issue `autofix`; Caduceus claims it, provisions a
@@ -43,21 +43,21 @@ install -m 0755 target/release/caduceus ~/.local/bin/caduceus
 # config: ~/.config/caduceus/config.yaml under `caduceus:`
 ```
 
-Installs **must** set `worker_command` explicitly — there is no default worker command.
+Installs **must** configure a digest-pinned `sandbox:` image — 3.0 review is OCI-only
+(the in-process review engine is the only exemption). Legacy `worker_command` /
+`executor_mode` keys fail load with a named migration message.
 
 `caduceus setup` writes a minimal non-secret standalone config file.
 
-> **Recommended: run workers sandboxed (OCI).** Auto Review requires OCI.
-> Ticket workers default to TrustedHost for now. Enable the sandbox block
-> below, then run `caduceus doctor` and confirm it reports READY.
+> **Run workers sandboxed (OCI).** Auto Review requires OCI.
+> Enable the sandbox block below, then run `caduceus doctor` and confirm
+> it reports READY.
 
 ### Workers run sandboxed (OCI)
 
-Auto-review **requires** OCI. Ticket workers may use TrustedHost (default) or
-OCI. Sandbox config is one nested `sandbox:` block:
+Auto-review **requires** OCI. Sandbox config is one nested `sandbox:` block:
 
 ```yaml
-executor_mode: oci
 sandbox:
   engine: docker            # or podman
   image: "caduceus-worker@sha256:<64 lowercase hex>"  # required
@@ -71,9 +71,10 @@ Baseline (not negotiable): read-only rootfs, `--cap-drop ALL`, `no-new-privilege
 resources, no host namespaces, daemon-owned read-only `.git` shadow. `network: none` is loopback
 only; `unrestricted` is the engine bridge — host networking is unrepresentable.
 
-TrustedHost may omit `sandbox:` but needs
-`reduced_containment_acknowledged: true`. `executor_mode: oci` fails load
-without a digest-pinned `sandbox.image`. Check with `caduceus doctor`.
+A `sandbox:` block with a digest-pinned `sandbox.image` is required —
+3.0 review is OCI-only, and the in-process review engine is the only
+exemption. Legacy `executor_mode` / `worker_command` keys fail load with a
+named migration message. Check with `caduceus doctor`.
 
 Details: [OCI certification](docs/certification/oci-certification.md).
 
@@ -89,7 +90,7 @@ Details: [OCI certification](docs/certification/oci-certification.md).
    gh label create "autofix" --repo OWNER/REPO --color 7C3AED --description "Triggers Caduceus code automation"
    ```
 
-4. For PR review, set `executor_mode: oci`, a valid `sandbox:`, and `auto_review.enabled: true`. By
+4. For PR review, set a valid `sandbox:` and `auto_review.enabled: true`. By
    default Caduceus holds back only heads whose CI is already known-red; pending or absent CI is
    reviewed right away (set `require_ci_pass: false` to also review known-red heads). See
    [docs/auto-review.md](docs/auto-review.md).
@@ -102,7 +103,8 @@ Unknown keys fail config load (`deny_unknown_fields`). See the config reference 
 [docs/auto-review.md](docs/auto-review.md) and [docs/cli.md](docs/cli.md).
 
 - `watched_repos` — `owner/repo` list. Each needs a local clone under `workdir_base/<owner>/<repo>` with a working `origin`.
-- `worker_command` — argv for the worker. Required; no default is seeded.
+- `sandbox:` — digest-pinned OCI image block. Required (3.0 review is OCI-only)
+  unless the in-process review engine is selected.
 - `poll_interval_seconds` — minimum tick cadence (default `120`).
 - `ticket_label_code` — issue label for ticket runs (default `autofix`). Legacy `🤖 auto-fix` translates
   at read time. `auto_review.enabled` turns on PR review (requires OCI).

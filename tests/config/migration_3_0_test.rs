@@ -73,7 +73,7 @@ fn each_removed_key_yields_one_removed_finding() {
     let findings = scan_yaml("worker_command: [\"python3\"]\n");
     assert_eq!(
         findings[0].message,
-        "removed — 3.0 runs the LLM in-process (set CADUCEUS_LLM_MODEL)"
+        "removed — 3.0 review runs in-process or via the OCI binary worker; there is no host worker command"
     );
     let findings = scan_yaml("github_token: secret\n");
     assert_eq!(
@@ -90,10 +90,10 @@ fn executor_mode_trusted_host_gets_special_message() {
     assert_eq!(findings.len(), 1);
     assert_eq!(
         findings[0].message,
-        "removed in 3.0 — trusted_host is removed in the 3.0 target state; it is still the default today and sandbox: has no effect under it today (configure sandbox: with executor_mode: oci)"
+        "removed in 3.0 — trusted_host execution is deleted; configure `sandbox:` for OCI execution (or use the in-process review engine)"
     );
-    // The sandbox: inertness under trusted_host is stated also when a
-    // sandbox: block is present (#789).
+    // The special message is also used when a sandbox: block is
+    // present alongside `executor_mode: trusted_host` (#789).
     let findings = scan_yaml(
         "executor_mode: trusted_host\nsandbox:\n  image: registry.example.com/worker@sha256:0000000000000000000000000000000000000000000000000000000000000000\n",
     );
@@ -101,7 +101,7 @@ fn executor_mode_trusted_host_gets_special_message() {
     assert!(
         findings[0]
             .message
-            .contains("sandbox: has no effect under it today"),
+            .contains("configure `sandbox:` for OCI execution"),
         "{findings:?}"
     );
     let findings = scan_yaml("executor_mode: oci\n");
@@ -202,7 +202,7 @@ const VALID_IMAGE: &str =
     "caduceus-worker@sha256:0000000000000000000000000000000000000000000000000000000000000000";
 
 #[test]
-fn legacy_valid_config_without_ticket_keys_still_loads() {
+fn legacy_config_intercepted_at_load_scan_still_reports() {
     let dir = tempfile::tempdir().expect("tempdir");
     let path = dir.path().join("config.yaml");
     let body = format!(
@@ -218,9 +218,12 @@ fn legacy_valid_config_without_ticket_keys_still_loads() {
         dir.path().display()
     );
     std::fs::write(&path, body).expect("write config");
-    // Preview only: load is unchanged.
-    let cfg = Config::load_from(&path).expect("valid 2.x config still loads");
-    assert!(cfg.watched_repos.contains(&"owner/repo".to_string()));
+    // P6-4: the legacy keys are intercepted at load (the scan
+    // below still reports them for the migration preview).
+    let err = Config::load_from(&path).expect_err("legacy keys intercepted at load");
+    let msg = format!("{err}");
+    assert!(msg.contains("worker_command: removed"), "got: {msg}");
+    assert!(msg.contains("executor_mode: removed"), "got: {msg}");
 
     let section = read_config_section(&path).expect("section reads");
     let findings = scan_config_migration_3_0(&section).expect("scan");
@@ -373,11 +376,8 @@ fn env_chain_standalone_resolves_and_matches_loader() {
     let standalone_path = home.path().join(".config/caduceus/config.yaml");
     std::fs::create_dir_all(standalone_path.parent().expect("parent")).expect("mkdirs");
     let body = format!(
-        "worker_command: [\"python3\", \"/tmp/worker.py\"]\n\
-         state_dir: \"{}\"\n\
-         reduced_containment_acknowledged: true\n\
+        "state_dir: \"{}\"\n\
          watched_repos: [\"owner/repo\"]\n\
-         executor_mode: oci\n\
          sandbox:\n\
          \x20 image: \"{VALID_IMAGE}\"\n",
         state_dir.display()
