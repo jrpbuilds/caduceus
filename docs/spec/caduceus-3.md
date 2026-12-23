@@ -692,6 +692,19 @@ recorded as accepted priors. §1.9 sign-off debt stays open on #563 —
 closure here does not satisfy §1.9 (see §1.9 bullet and the Phase 2
 decision-log amendments).
 
+**23 Dec 2026 (Jake): 70/40 priors accepted as-is.** The §1.9
+sign-off debt is retired by acceptance, not satisfied by
+calibration: the §2.4 real-corpus sweep will not be run, and the
+70/40 bands ship as accepted priors knowing they are empirically
+uncalibrated. Live shadow runs 1–4 (agreement 75.0–94.2%) all
+FAIL the ≥95% pre-registered bar and remain retained as failing
+datapoints, not calibration evidence. This supersedes the
+"sign-off debt stays open on #563" records above and in the §1.9
+bullet (#563 was closed not planned 2026-12-20; the debt was
+tracked on #1008). Revisit trigger: a future §2.4 real-corpus
+sweep, or a pre-registered shadow run meeting the ≥95% bar,
+reopens calibration; until then the priors stand as accepted.
+
 **20 Dec 2026 (Jake): #740 box 3 (live executor) defer-recorded**
 under the dogfood ruling (no paid churn); box 4 loses its evidence
 path until a future GO.
@@ -770,7 +783,9 @@ alone (`live_corpus`, run-ignored only — never in the CI gate).
   dated amendment (flip-vs-sign ordering stated) — **20 Dec 2026
   (Jake): Phase 2 closed on dogfood evidence with 70/40 recorded as
   accepted priors (R52-style); §1.9 sign-off debt remains OPEN on
-  #563 (not marked satisfied)**
+  #563 (not marked satisfied)** — **23 Dec 2026 (Jake): debt retired
+  by accepting the 70/40 priors as-is; no §2.4 sweep; see the §2.4
+  dated entry (#1008)**
 - Error-taxonomy values, conflict-marker guard path classes — writer
   pins at their PRs (capture retention pinned in the Enablers table:
   30 days, `run_retention_days` class)
