@@ -6,6 +6,7 @@
 //! - [`poll`] — repository discovery, label polling, merge outcomes.
 //! - [`pr`] — pull-request wire model, list/fetch, comment create/update.
 //! - [`verify`] — second-pass label verification before claiming.
+//! - [`webhook_receiver`] — log-only webhook delivery core (spike).
 
 pub mod check_run;
 pub mod ci_status;
@@ -17,6 +18,7 @@ pub mod merge_detect;
 pub mod poll;
 pub mod pr;
 pub mod verify;
+pub mod webhook_receiver;
 
 // Explicit re-exports of every public symbol from each leaf module.
 // Glob re-exports were rejected because two leaf modules can share a
