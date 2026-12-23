@@ -269,17 +269,21 @@ defensively `env_remove` `GIT_CONFIG_GLOBAL`/`GIT_CONFIG_SYSTEM`/
 Rule: never report an as-is failure without its clean-env control,
 and never report the control without disclosing the as-is result.
 
-**Known pre-existing timing failure.** `lanes_test::panicking_lane_isolates_without_payload_leak`
-(`tests/review/lanes_test.rs:1429`) asserts a panicking-lane
-`run_engine` completes in < 5 s. On the #871 head under `-j 2`
-co-tenancy it measured 5.519–5.539 s; the base control (pristine
-`ae70fd2c`, solo, detached probe worktree) failed identically at
-11.853 s under a load spike (load avg 46.60 on 4 cores). Identical
-failure on base ⇒ pre-existing environment timing fragility on this
-box, not the change under test (on the production `None`-sink path
-#871 adds two early-return calls). Disposition: check load, re-run
-solo, and compare against a base control before attributing the
-failure; do not fix it inside an unrelated slice.
+**Resolved timing failure (formerly known-failing).**
+`lanes_test::panicking_lane_isolates_without_payload_leak` asserted a
+panicking-lane `run_engine` completes in < 5 s
+(`tests/review/lanes_test.rs:1440`). Root cause measured
+2026-12-23: panic isolation itself completes in ~0.1 s (finder
+stage ~85 ms); the elapsed window was dominated by capture
+assembly's worker-binary sha256 stamp — hashed once per process,
+a ~218 MB read+hash for this debug test binary, 5.4 s of the
+5.5–6.2 s totals measured at load average 9–32. The stamp landed
+2026-12-21, after the 5 s budget was set (2026-12-17), so the
+budget predated the fixed cost. Budget raised to 8 s with the
+evidence recorded at the assertion; the assertion is retained
+and stays under the test's 10 s outer timeout. If it fails
+again: check load, re-run solo, and compare against a base
+control before attributing the failure.
 
 Recorded #871 gate census on the final tree (for calibration, not a
 standing expectation): `lab_taps_test` 16/16 (5 pins + 11
