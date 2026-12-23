@@ -104,6 +104,19 @@ impl StateStore {
                 result
             }
             StateStoreBackend::Sqlite(state_dir) => {
+                // An active stash on this thread means a
+                // nested section: refuse loudly instead of
+                // overwriting the outer connection (its
+                // uncommitted transaction would be dropped
+                // silently when the inner stash replaced it).
+                if is_in_sqlite_tx() {
+                    return Err(CaduceusError::StateCorrupt {
+                        path: state_dir.join(crate::state::store::DB_FILENAME),
+                        message: "nested with_exclusive section refused: \
+                                  thread-local transaction already active"
+                            .to_string(),
+                    });
+                }
                 // Open one connection, start an IMMEDIATE transaction,
                 // and make inner `load_validated`/`persist` calls
                 // participate in that transaction via the thread-local.
@@ -116,7 +129,25 @@ impl StateStore {
                 SQLITE_TX_CONN.with(|cell| {
                     *cell.borrow_mut() = Some(conn);
                 });
-                let result = op(self);
+                // A panicking closure must not wedge the
+                // thread-local stash: unwinding straight past
+                // the take/commit block below would leave the
+                // connection stashed with its transaction open,
+                // poisoning every later exclusive section on
+                // this thread. Catch the panic, end the zombie
+                // transaction, then resume it.
+                let result =
+                    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| op(self))) {
+                        Ok(result) => result,
+                        Err(payload) => {
+                            SQLITE_TX_CONN.with(|cell| {
+                                if let Some(conn) = cell.borrow_mut().take() {
+                                    let _ = conn.execute("ROLLBACK", []);
+                                }
+                            });
+                            std::panic::resume_unwind(payload);
+                        }
+                    };
                 let commit_error: Option<CaduceusError> = SQLITE_TX_CONN.with(|cell| {
                     cell.borrow_mut().take().and_then(|conn| {
                         if result.is_ok() {
@@ -139,6 +170,26 @@ impl StateStore {
                 result
             }
         }
+    }
+
+    /// Test seam (house `*_for_tests` pattern): closure entry
+    /// to `with_exclusive` so pins can drive panics and
+    /// nesting through the exclusive-section machinery
+    /// without a full queue operation.
+    #[doc(hidden)]
+    pub fn with_exclusive_for_tests<R>(
+        &self,
+        op: impl FnOnce(&Self) -> CaduceusResult<R>,
+    ) -> CaduceusResult<R> {
+        self.with_exclusive(op)
+    }
+
+    /// Test seam: `load_validated` participates in the
+    /// thread-local transaction when called inside
+    /// `with_exclusive_for_tests`.
+    #[doc(hidden)]
+    pub fn load_validated_for_tests(&self) -> CaduceusResult<QueueState> {
+        self.load_validated()
     }
 
     pub(crate) fn verify_claim_run_id(&self, claim: &ClaimToken) -> CaduceusResult<()> {
