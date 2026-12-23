@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 
 use caduceus::executor::sandbox_spec::{
     is_engine_socket_path, resolve, select_git_shadow, validate_no_host_escalation, EngineMode,
-    GitShadowKind, MountSpec, NetworkMode, ResolvedIdentity, RuntimeFacts, SandboxSpec,
+    GitShadowKind, MountLabel, MountSpec, NetworkMode, ResolvedIdentity, RuntimeFacts, SandboxSpec,
 };
 use caduceus::github::issue::IssueKey;
 use caduceus::infra::config::{Config, OciPullPolicy};
@@ -508,6 +508,7 @@ fn select_git_shadow_covers_all_kinds() {
             host_path: shadow_host.to_path_buf(),
             container_path: PathBuf::from("/workspace/.git"),
             read_only: true,
+            selinux_label: MountLabel::Private,
         };
         assert_eq!(select_git_shadow(kind, shadow_host), Some(expected));
     }
