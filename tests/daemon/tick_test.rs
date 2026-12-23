@@ -1113,14 +1113,15 @@ async fn successful_tick_projects_next_allowed_poll_one_interval_ahead() {
 }
 
 #[tokio::test]
-async fn tick_inner_retains_carried_task_and_disposes_issue_entries() {
-    // Loop-mode retention + P6-2 disposition: a task already in the
+async fn tick_inner_retains_carried_task_and_ignores_issue_entries() {
+    // Loop-mode retention + P6-3a stop-use: a task already in the
     // shared JoinSet must survive iterations untouched (not drained),
-    // while enqueued issue entries are terminally skipped with the
-    // P6-2 reason — no worker is dispatched for them any more. The
-    // carried task is a sentinel-blocked async task injected
-    // directly into the set; the assertions are on set membership +
-    // the entries' Phases.
+    // while enqueued issue entries are ignored entirely — the tick
+    // never opens the issue queue store, never dispositions
+    // entries, and never reaps or quarantines `claims/` files.
+    // The carried task is a sentinel-blocked async task injected
+    // directly into the set; assertions are on set membership +
+    // the entries being untouched.
     let base = tempfile::Builder::new()
         .prefix("caduceus-tick-retain-")
         .tempdir_in(std::env::current_dir().unwrap())
@@ -1185,6 +1186,26 @@ async fn tick_inner_retains_carried_task_and_disposes_issue_entries() {
     store
         .enqueue(&key1, caduceus::queue::TicketType::Code, false)
         .expect("enqueue issue 1");
+
+    // Seed a stale issue claim file (dead pid, ancient start):
+    // stop-use means the tick neither reaps nor quarantines it.
+    let claims_dir = cfg.state_dir.join("claims");
+    std::fs::create_dir_all(&claims_dir).expect("claims dir");
+    let stale_claim = claims_dir.join("stale-stopuse.claim");
+    std::fs::write(
+        &stale_claim,
+        serde_json::json!({
+            "version": 1,
+            "key": {"owner": "owner", "repo": "r", "number": 1},
+            "run_id": "stale-run",
+            "pid": 4_000_001_u32,
+            "process_start_identity": "<boot>:0",
+            "started_at": "2001-01-01T00:00:00Z",
+            "worktree_path": null,
+        })
+        .to_string(),
+    )
+    .expect("seed stale claim file");
 
     let cache = HttpCache::open(&cfg.state_dir).expect("cache opens");
     let client = Client::with_cache(&cfg, cache).expect("client builds");
@@ -1253,14 +1274,12 @@ async fn tick_inner_retains_carried_task_and_disposes_issue_entries() {
     let e1 = snap.entry(&key1).expect("issue 1 entry");
     assert_eq!(
         e1.phase,
-        caduceus::queue::Phase::Skipped,
-        "issue 1 terminally skipped by P6-2 disposition"
+        caduceus::queue::Phase::Queued,
+        "issue 1 ignored by stop-use tick"
     );
     assert!(
-        e1.last_error
-            .as_deref()
-            .is_some_and(|e| e.contains("ticket work removed in 3.0 (Phase 6 P6-2)")),
-        "issue 1 reason recorded: {:?}",
+        e1.last_error.is_none(),
+        "issue 1 untouched (no disposition reason): {:?}",
         e1.last_error
     );
 
@@ -1295,8 +1314,22 @@ async fn tick_inner_retains_carried_task_and_disposes_issue_entries() {
     let e2 = snap.entry(&key2).expect("issue 2 entry");
     assert_eq!(
         e2.phase,
-        caduceus::queue::Phase::Skipped,
-        "issue 2 terminally skipped by P6-2 disposition"
+        caduceus::queue::Phase::Queued,
+        "issue 2 ignored by stop-use tick"
+    );
+    assert!(
+        e2.last_error.is_none(),
+        "issue 2 untouched: {:?}",
+        e2.last_error
+    );
+
+    assert!(
+        stale_claim.exists(),
+        "stale claim file left untouched by stop-use tick"
+    );
+    assert!(
+        !claims_dir.join("corrupt").exists(),
+        "no claim quarantine under stop-use"
     );
 
     std::fs::write(&sentinel, "").expect("release carried task");

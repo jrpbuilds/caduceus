@@ -17,7 +17,6 @@ use crate::infra::config::Config;
 use crate::infra::error::CaduceusResult;
 use crate::scheduler::LeaderToken;
 use crate::state::meta::{CadenceDecision, CadenceGate, MetaStore, TickOutcome};
-use crate::state::queue::StateStore;
 
 /// Result of [`load_state`]: either the tick already finished at a
 /// gate (the original early return, with any gate recording done
@@ -33,7 +32,6 @@ pub(super) struct LoadedState {
     pub(super) gate: CadenceGate,
     pub(super) now: DateTime<Utc>,
     pub(super) use_sqlite: bool,
-    pub(super) store: Arc<StateStore>,
 }
 
 pub(super) async fn bootstrap(
@@ -195,14 +193,10 @@ pub(super) async fn load_state(
         return Ok(LoadOutcome::Done(gate_outcome));
     }
 
-    // 3. Reap stale claims / abandoned worktrees.
-    let store = Arc::new(LeaderToken::with_lock(state_dir, || {
-        if use_sqlite {
-            StateStore::open_sqlite(state_dir)
-        } else {
-            StateStore::open(state_dir)
-        }
-    })?);
+    // 3. (The tick no longer opens the issue queue store:
+    // P6-3a stop-use, #957 — queue tables are ignored until
+    // the P6-3b drop. The step-3.1 OCI recovery below opens
+    // its own keeper connection.)
 
     // 3.1. OCI startup recovery is deliberately before stale-claim
     // handling and before the dispatcher can accept a new claim. The
@@ -243,6 +237,5 @@ pub(super) async fn load_state(
         gate,
         now,
         use_sqlite,
-        store,
     })))
 }

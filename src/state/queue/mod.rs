@@ -96,9 +96,9 @@ pub enum Phase {
     Previewed,
     /// The daemon posted a completion comment and is waiting for
     /// human review of the PR before closing. Since P6-2
-    /// removed ticket work, leftover entries in this phase are
-    /// terminally skipped by the tick's disposition sweep (the
-    /// PR is left untouched on GitHub for the operator).
+    /// removed ticket work, the tick ignores leftover entries
+    /// in this phase (P6-3a stop-use; the PR is left untouched
+    /// on GitHub for the operator).
     AwaitingReview,
     Done,
     Failed,

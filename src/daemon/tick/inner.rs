@@ -51,7 +51,7 @@ pub async fn tick_inner(
 
     load::bootstrap(&mut cfg, &services, &cancellation, first_iteration).await?;
 
-    let (meta, gate, now, use_sqlite, store) = match load::load_state(
+    let (meta, gate, now, use_sqlite) = match load::load_state(
         &cfg,
         &services,
         &state_dir,
@@ -67,19 +67,17 @@ pub async fn tick_inner(
                 gate,
                 now,
                 use_sqlite,
-                store,
             } = *loaded;
-            (meta, gate, now, use_sqlite, store)
+            (meta, gate, now, use_sqlite)
         }
     };
 
     reap::reap(&cfg, &services, &state_dir, use_sqlite).await;
 
-    let circuit_store =
-        reap::open_circuit_and_dispose_issues(&cfg, &services, &state_dir, &store).await?;
+    let circuit_store = reap::open_circuit_store(&cfg, &state_dir).await?;
 
     let (client, repos) =
-        match discover::discover_and_poll(&cfg, &services, &gate, &meta, now, &store).await? {
+        match discover::discover_and_poll(&cfg, &services, &gate, &meta, now).await? {
             discover::DiscoverOutcome::Done(outcome) => return Ok(outcome),
             discover::DiscoverOutcome::Ready { client, repos } => (client, repos),
         };
@@ -97,8 +95,8 @@ pub async fn tick_inner(
     .await;
 
     // 6. The ticket-path claim drain was deleted in P6-2 (#956):
-    //    in-flight issue entries are terminally dispositioned in
-    //    the reap phase (step 3.7), so the only drain left is the
+    //    in-flight issue entries are ignored entirely (P6-3a
+    //    stop-use, #957), so the only drain left is the
     //    review dispatch at step 6.5a below. The PR step's error
     //    still seeds the fold slots so a step-level failure is
     //    persisted by the tick-finish paths (D14).

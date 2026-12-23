@@ -71,9 +71,8 @@ impl StateStore {
 
     /// Terminal transition for a successful dry-run preview. The
     /// entry moves to `Previewed`. (Ticket work was removed in
-    /// 3.0/P6-2: leftover `Previewed` entries are terminally
-    /// skipped by the tick's disposition sweep rather than
-    /// promoted.)
+    /// 3.0: leftover `Previewed` entries are ignored by the tick
+    /// (P6-3a stop-use) rather than promoted.)
     pub fn complete_preview(&self, claim: ClaimToken) -> CaduceusResult<()> {
         self.complete_with(claim, Phase::Previewed)
     }
@@ -82,10 +81,9 @@ impl StateStore {
     ///
     /// The daemon calls this after posting the completion comment
     /// on an issue, but before any Done/close transition. The
-    /// entry stays visible until the tick's per-tick
-    /// disposition sweep terminally skips it (ticket work was
-    /// removed in 3.0/P6-2; the PR is left untouched on GitHub
-    /// for the operator to merge or close).
+    /// entry stays in the ignored queue table (ticket work was
+    /// removed in 3.0/P6-2; stop-use in P6-3a — the PR is left
+    /// untouched on GitHub for the operator to merge or close).
     ///
     /// This method is intentionally key-based (not claim-based)
     /// because the entry may not be InProgress when the transition
@@ -299,43 +297,6 @@ impl StateStore {
             store.persist(&state)?;
             unlink_claim_best_effort(&store.claims_dir, &claim);
             Ok(())
-        })
-    }
-
-    /// Terminal operator-visible skip for issue entries left over
-    /// from the deleted ticket path (Phase 6 P6-2, #956). Key-based
-    /// because the entries may be unclaimed (`Queued`), claimed by a
-    /// dead incarnation (`InProgress`), dry-run `Previewed`, or
-    /// parked in `AwaitingReview`. Only non-terminal phases
-    /// transition; returns `Ok(true)` when this call performed the
-    /// transition. The `reason` overwrites `last_error` (what
-    /// `caduceus status` surfaces). Any on-disk claim file is left
-    /// for the stale-claim reaper on the next tick.
-    pub fn skip_issue_entry_terminal(&self, key: &IssueKey, reason: &str) -> CaduceusResult<bool> {
-        self.with_exclusive(|store| {
-            let mut state = store.load_validated()?;
-            let target = key.display_key();
-            let entry = state
-                .entries
-                .values_mut()
-                .find(|e| e.key.display_key() == target)
-                .ok_or_else(|| CaduceusError::Queue {
-                    context: "skip_issue_entry_terminal",
-                    stderr: format!("no entry for {target}"),
-                })?;
-            if matches!(
-                entry.phase,
-                Phase::Done | Phase::Failed | Phase::Skipped | Phase::NeedsAttention
-            ) {
-                return Ok(false);
-            }
-            entry.phase = Phase::Skipped;
-            entry.last_error = Some(reason.to_string());
-            entry.last_run_id = None;
-            entry.next_attempt_at = None;
-            entry.updated_at = Utc::now();
-            store.persist(&state)?;
-            Ok(true)
         })
     }
 }

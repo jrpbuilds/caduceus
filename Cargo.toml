@@ -370,9 +370,6 @@ path = "tests/daemon/signal_test.rs"
 name = "tick_test"
 path = "tests/daemon/tick_test.rs"
 
-[[test]]
-name = "p6_2_disposition_test"
-path = "tests/daemon/p6_2_disposition_test.rs"
 
 [[test]]
 name = "status_test"
@@ -509,6 +506,10 @@ path = "tests/state/migration_test.rs"
 [[test]]
 name = "migration_framework_test"
 path = "tests/state/migration_framework_test.rs"
+
+[[test]]
+name = "rollback_open_test"
+path = "tests/state/rollback_open_test.rs"
 
 [[test]]
 name = "check_state_machine_test"

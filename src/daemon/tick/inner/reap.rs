@@ -1,8 +1,9 @@
 //! Tick phase: stale-claim reaping and retention/GC sweeps
-//! (steps 3.2b-3.5i), then circuit-store open and the
-//! awaiting-review poll (steps 3.6-3.7). Extracted mechanically
-//! from `tick_inner`; every sweep remains best-effort
-//! log-and-continue exactly as before.
+//! (steps 3.2b-3.5i), then circuit-store open (step 3.6).
+//! Extracted mechanically from `tick_inner`; every sweep
+//! remains best-effort log-and-continue exactly as before.
+//! Issue-claim reaping stopped in P6-3a (#957): the tick no
+//! longer touches `claims/` or the issue queue store.
 
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -10,20 +11,17 @@ use std::sync::{Arc, Mutex};
 use tracing::info;
 
 use crate::daemon::orchestration::Services;
-use crate::daemon::tick::awaiting_review::dispose_inflight_issue_entries;
 use crate::infra::config::Config;
 use crate::infra::error::CaduceusResult;
 use crate::scheduler::circuit::{CircuitConfig, CircuitStore};
-use crate::state::queue::{DaemonLock, StateStore};
+use crate::state::queue::DaemonLock;
 use crate::worktree::GitRunner;
 
 pub(super) async fn reap(cfg: &Config, services: &Services, state_dir: &Path, use_sqlite: bool) {
-    let _ = crate::state::queue::reap_stale_claims(
-        state_dir,
-        services.clock.now(),
-        cfg.stale_run_hours,
-    )
-    .await;
+    // P6-3a (#957) stop-use: the issue stale-claim reaper no
+    // longer runs — the tick leaves `claims/` files and the
+    // issue queue store untouched (tables ignored until the
+    // P6-3b drop). The review reaper below still runs.
 
     // 3.2b. Reap orphan REVIEW claims: sibling pass over
     // `review-claims/` with the same liveness rule as the issue
@@ -317,11 +315,9 @@ pub(super) async fn reap(cfg: &Config, services: &Services, state_dir: &Path, us
     }
 }
 
-pub(super) async fn open_circuit_and_dispose_issues(
+pub(super) async fn open_circuit_store(
     cfg: &Config,
-    _services: &Services,
     state_dir: &Path,
-    store: &Arc<StateStore>,
 ) -> CaduceusResult<Arc<Mutex<CircuitStore>>> {
     // 3.6. Open the SQLite state store for circuit breaker access.
     // Wrapped in a Mutex so the PR-surface helpers (Send-bound across
@@ -335,10 +331,8 @@ pub(super) async fn open_circuit_and_dispose_issues(
         CircuitConfig::from_config(cfg),
     )));
 
-    // 3.7. Terminally disposition in-flight issue entries left by
-    //      the deleted ticket path (P6-2, #956). Runs after the
-    //      stale-claim reap in `reap` above; idempotent once
-    //      entries are terminal.
-    dispose_inflight_issue_entries(store.as_ref(), state_dir);
+    // (Step 3.7, the P6-2 issue-entry disposition sweep, was
+    // removed in P6-3a stop-use: the tick no longer reads or
+    // writes the issue queue store.)
     Ok(circuit_store)
 }
