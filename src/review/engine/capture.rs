@@ -425,6 +425,17 @@ pub struct CaptureLaneLoopStats {
     /// Serde-defaulted so pre-existing rows decode.
     #[serde(default)]
     pub pool_nudge_fired: bool,
+    /// Serde-defaulted so pre-existing rows decode (#755
+    /// token-keyed coverage nudges at 35%/65% of the lane
+    /// token ceiling).
+    #[serde(default)]
+    pub coverage_token_nudge_35_fired: bool,
+    #[serde(default)]
+    pub coverage_token_nudge_65_fired: bool,
+    /// Serde-defaulted so pre-existing rows decode (#755
+    /// saturation-aware clean-exit guard refusals).
+    #[serde(default)]
+    pub saturation_guard_fired: bool,
     pub final_pass_ran: bool,
     pub final_pass_completion_tokens: Option<u32>,
     /// Countable finder tokens for this lane, filled at assembly
@@ -518,6 +529,9 @@ impl CaptureLaneLoopStats {
             token_nudge_50_fired: stats.token_nudge_50_fired,
             token_nudge_80_fired: stats.token_nudge_80_fired,
             pool_nudge_fired: stats.pool_nudge_fired,
+            coverage_token_nudge_35_fired: stats.coverage_token_nudge_35_fired,
+            coverage_token_nudge_65_fired: stats.coverage_token_nudge_65_fired,
+            saturation_guard_fired: stats.saturation_guard_fired,
             final_pass_ran: stats.final_pass_ran,
             final_pass_completion_tokens: stats.final_pass_completion_tokens,
             finder_tokens: 0,

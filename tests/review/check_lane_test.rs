@@ -2041,6 +2041,8 @@ async fn w_e43_multibyte_summary_respects_byte_cap_and_reserve() {
     cfg.auto_review = Some(AutoReviewConfig {
         show_spend: true,
         tool_batching: false,
+        coverage_token_nudge: false,
+        saturation_clean_exit_guard: false,
         checks_enabled: true,
         min_display_confidence: None,
         enabled: true,
@@ -2145,6 +2147,8 @@ fn enable_spend(cfg: &mut Config) {
     cfg.auto_review = Some(AutoReviewConfig {
         show_spend: true,
         tool_batching: false,
+        coverage_token_nudge: false,
+        saturation_clean_exit_guard: false,
         checks_enabled: true,
         min_display_confidence: None,
         enabled: true,

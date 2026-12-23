@@ -1572,6 +1572,8 @@ fn v12_loop_stats_serialise_counts_only_keys() {
         vec![
             "break_reason",
             "cache_read_tokens",
+            "coverage_token_nudge_35_fired",
+            "coverage_token_nudge_65_fired",
             "diet_excuses_taken",
             "evidence_keys_distinct",
             "examined_priority_count",
@@ -1591,6 +1593,7 @@ fn v12_loop_stats_serialise_counts_only_keys() {
             "results_empty_or_error",
             "results_truncated",
             "rounds_run",
+            "saturation_guard_fired",
             "searches_with_hits_distinct",
             "stall_nudge_fired",
             "stall_nudge_outcome",

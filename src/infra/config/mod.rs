@@ -575,6 +575,17 @@ pub struct AutoReviewConfig {
     /// path is byte-identical and no state migrates.
     #[serde(default)]
     pub tool_batching: bool,
+    /// Token-keyed coverage inventory nudges at 35%/65% of
+    /// the lane token ceiling (#755), under-half coverage
+    /// only. Default `false`; rollback is flipping this off.
+    #[serde(default)]
+    pub coverage_token_nudge: bool,
+    /// Saturation-aware clean-exit guard (#755): refuse a
+    /// first model-volunteered exit at under-half coverage
+    /// while evidence is still growing. Default `false`;
+    /// rollback is flipping this off.
+    #[serde(default)]
+    pub saturation_clean_exit_guard: bool,
     /// Publish the advisory GitHub Check Run alongside the sticky
     /// comment. Default `true` (spec ruling: absent key and absent
     /// block both resolve on); the dogfood live config holds
@@ -842,6 +853,8 @@ pub struct RawAutoReviewConfig {
     pub cancel_if_merged: Option<bool>,
     pub show_spend: Option<bool>,
     pub tool_batching: Option<bool>,
+    pub coverage_token_nudge: Option<bool>,
+    pub saturation_clean_exit_guard: Option<bool>,
     pub checks_enabled: Option<bool>,
     pub merge_poll_interval_seconds: Option<u64>,
     pub token_ceiling: Option<u64>,
@@ -1976,6 +1989,12 @@ impl Config {
                 // comment text (logs/capture retain them).
                 show_spend: raw_ar.show_spend.unwrap_or(false),
                 tool_batching: raw_ar.tool_batching.unwrap_or(false),
+                // Default OFF — #755 coverage posture soaks
+                // behind the #825 gate before any rollout.
+                coverage_token_nudge: raw_ar.coverage_token_nudge.unwrap_or(false),
+                saturation_clean_exit_guard: raw_ar
+                    .saturation_clean_exit_guard
+                    .unwrap_or(false),
                 // Default ON (spec ruling) — the advisory check
                 // lane; opposite polarity to show_spend above.
                 // Dogfood config holds false until the P1/P2
@@ -2835,6 +2854,24 @@ pub fn tool_batching(cfg: &Config) -> bool {
         .unwrap_or(false)
 }
 
+/// Whether the #755 token-keyed (35%/65%) coverage inventory
+/// nudges are enabled (`auto_review.coverage_token_nudge`).
+/// Default `false` (also when the block is absent).
+pub fn coverage_token_nudge(cfg: &Config) -> bool {
+    cfg.auto_review()
+        .map(|ar| ar.coverage_token_nudge)
+        .unwrap_or(false)
+}
+
+/// Whether the #755 saturation-aware clean-exit guard is
+/// enabled (`auto_review.saturation_clean_exit_guard`).
+/// Default `false` (also when the block is absent).
+pub fn saturation_clean_exit_guard(cfg: &Config) -> bool {
+    cfg.auto_review()
+        .map(|ar| ar.saturation_clean_exit_guard)
+        .unwrap_or(false)
+}
+
 /// Whether the advisory Check Runs lane is enabled
 /// (`auto_review.checks_enabled`). Default `true` — including an
 /// absent block — the opposite polarity of [`show_spend`]: the
@@ -2913,6 +2950,8 @@ impl Config {
             cancel_if_merged: DEFAULT_CANCEL_IF_MERGED,
             show_spend: false,
             tool_batching: false,
+            coverage_token_nudge: false,
+            saturation_clean_exit_guard: false,
             checks_enabled: true,
             merge_poll_interval_seconds: DEFAULT_MERGE_POLL_INTERVAL_SECONDS,
             token_ceiling: BudgetPreset::Recommended.default_token_ceiling(),

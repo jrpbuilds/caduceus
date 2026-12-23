@@ -314,6 +314,96 @@ fn tool_batching_absent_block_resolves_false() {
 }
 
 #[test]
+fn coverage_token_nudge_defaults_to_false_when_omitted() {
+    let cfg = load(&format!(
+        "{}auto_review:\n  enabled: false\n",
+        trusted_host_base()
+    ))
+    .expect("config loads");
+    let ar = cfg.auto_review().expect("block present");
+    assert!(!ar.coverage_token_nudge);
+    assert!(!caduceus::infra::config::coverage_token_nudge(&cfg));
+}
+
+#[test]
+fn coverage_token_nudge_explicit_true_wins() {
+    let cfg = load(&format!(
+        "{}auto_review:\n  enabled: false\n  coverage_token_nudge: true\n",
+        trusted_host_base()
+    ))
+    .expect("config loads");
+    assert!(cfg.auto_review().expect("block").coverage_token_nudge);
+    assert!(caduceus::infra::config::coverage_token_nudge(&cfg));
+}
+
+#[test]
+fn coverage_token_nudge_explicit_false_stays_false() {
+    let cfg = load(&format!(
+        "{}auto_review:\n  enabled: false\n  coverage_token_nudge: false\n",
+        trusted_host_base()
+    ))
+    .expect("config loads");
+    assert!(!cfg.auto_review().expect("block").coverage_token_nudge);
+    assert!(!caduceus::infra::config::coverage_token_nudge(&cfg));
+}
+
+#[test]
+fn coverage_token_nudge_absent_block_resolves_false() {
+    let cfg = load(&trusted_host_base()).expect("no block = disabled");
+    assert!(cfg.auto_review.is_none());
+    assert!(!caduceus::infra::config::coverage_token_nudge(&cfg));
+}
+
+#[test]
+fn saturation_clean_exit_guard_defaults_to_false_when_omitted() {
+    let cfg = load(&format!(
+        "{}auto_review:\n  enabled: false\n",
+        trusted_host_base()
+    ))
+    .expect("config loads");
+    let ar = cfg.auto_review().expect("block present");
+    assert!(!ar.saturation_clean_exit_guard);
+    assert!(!caduceus::infra::config::saturation_clean_exit_guard(&cfg));
+}
+
+#[test]
+fn saturation_clean_exit_guard_explicit_true_wins() {
+    let cfg = load(&format!(
+        "{}auto_review:\n  enabled: false\n  saturation_clean_exit_guard: true\n",
+        trusted_host_base()
+    ))
+    .expect("config loads");
+    assert!(
+        cfg.auto_review()
+            .expect("block")
+            .saturation_clean_exit_guard
+    );
+    assert!(caduceus::infra::config::saturation_clean_exit_guard(&cfg));
+}
+
+#[test]
+fn saturation_clean_exit_guard_explicit_false_stays_false() {
+    let cfg = load(&format!(
+        "{}auto_review:\n  enabled: false\n  saturation_clean_exit_guard: false\n",
+        trusted_host_base()
+    ))
+    .expect("config loads");
+    assert!(
+        !cfg.auto_review()
+            .expect("block")
+            .saturation_clean_exit_guard
+    );
+    assert!(!caduceus::infra::config::saturation_clean_exit_guard(&cfg));
+}
+
+#[test]
+fn saturation_clean_exit_guard_absent_block_resolves_false() {
+    let cfg = load(&trusted_host_base()).expect("no block = disabled");
+    assert!(cfg.auto_review.is_none());
+    assert!(!caduceus::infra::config::saturation_clean_exit_guard(&cfg));
+}
+
+#[test]
 fn checks_enabled_defaults_to_true_when_omitted() {
     // Opposite polarity to show_spend: omitted key resolves ON.
     let cfg = load(&format!(

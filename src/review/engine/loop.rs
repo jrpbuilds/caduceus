@@ -163,6 +163,23 @@ pub struct LoopBudgets {
     /// capture-recorded until the S2 landing rides its schema
     /// bump (soak plan sections 6/8-B7).
     pub coverage_nudge_prototype: bool,
+    /// Token-keyed coverage inventory nudges (#755;
+    /// production posture via `auto_review.coverage_token_nudge`
+    /// at engine entry): one-shot changed-files inventory at
+    /// 35% and 65% of the lane token ceiling while under half
+    /// the changed set is examined. Firing is capture-recorded
+    /// in the lane tap row. Default `false` until the #825
+    /// soak (arm B6/B7) rules on the landing.
+    pub coverage_token_nudge: bool,
+    /// Saturation-aware clean-exit guard (#755; production
+    /// posture via `auto_review.saturation_clean_exit_guard`):
+    /// a first model-volunteered final answer at under half
+    /// coverage with evidence still growing is refused once —
+    /// one coverage inventory nudge, then the loop continues.
+    /// Saturated evidence (consecutive zero-growth rounds)
+    /// exits clean immediately. Firing is capture-recorded.
+    /// Default `false` until the #825 soak rules.
+    pub saturation_clean_exit_guard: bool,
     /// PR-H1 execution-only batching switch: when true, one
     /// reply's independent calls execute concurrently behind
     /// the run-owned semaphore and serve in call order
@@ -247,6 +264,8 @@ impl LoopBudgets {
             max_tokens,
             diet_retain_keys,
             coverage_nudge_prototype: false,
+            coverage_token_nudge: false,
+            saturation_clean_exit_guard: false,
             tool_batching: false,
             deadline: None,
         };
@@ -920,6 +939,14 @@ const PAIR_LIFETIME_LIMIT: u32 = 8;
 /// ping-pong pattern at 6) pending per-round streak data.
 const EVIDENCE_STAGNATION_LIMIT: u32 = 6;
 
+/// Consecutive zero-growth tool rounds at/above which
+/// evidence counts as saturated for the clean-exit guard
+/// (#755): three equal snapshots (the round that last grew
+/// evidence plus two flat rounds). Below it, growth is
+/// recent enough that a low-coverage volunteer is sent back
+/// for one more evidence pass.
+const GUARD_SATURATION_STREAK: u32 = 2;
+
 /// Per-pair detector memory: evidence snapshot (distinct
 /// evidence keys + candidates emitted) when the pair last
 /// occurred, how many non-excused times it occurred in total
@@ -967,6 +994,12 @@ struct LoopTaps {
     model_send_ms: u64,
     batch_saving_ms: u64,
     tool_rounds: u32,
+    // #755 coverage posture, stamped at fire time so every
+    // finish path (clean, exhaustion, forced-final) records
+    // the same row.
+    coverage_token_nudge_35_fired: bool,
+    coverage_token_nudge_65_fired: bool,
+    saturation_guard_fired: bool,
     // J-7d per-lane system-message stamp, seeded once at
     // prime-build (right after `build_messages`) and folded
     // verbatim into every stats row this lane emits.
@@ -1069,6 +1102,9 @@ impl LoopTaps {
             token_nudge_50_fired: tokens_50,
             token_nudge_80_fired: tokens_80,
             pool_nudge_fired: pool_nudged,
+            coverage_token_nudge_35_fired: self.coverage_token_nudge_35_fired,
+            coverage_token_nudge_65_fired: self.coverage_token_nudge_65_fired,
+            saturation_guard_fired: self.saturation_guard_fired,
             final_pass_ran,
             final_pass_completion_tokens,
             tool_exec_ms: Some(self.tool_exec_ms),
@@ -1230,6 +1266,54 @@ pub fn coverage_nudge_should_fire(
         && priority_size > 0
         && (rounds_run as u128) * 100 >= (max_rounds as u128) * 75
         && (examined_priority as u128) * 100 < (priority_size as u128) * 50
+}
+
+/// Distinct changed paths the lane has tool-read
+/// (`paths_read` ∩ changed set) — the coverage numerator
+/// shared by the L2 prototype, the token-keyed nudges, and
+/// the clean-exit guard.
+fn examined_changed_count(paths_read: &[String], changed_paths: &HashSet<String>) -> usize {
+    paths_read
+        .iter()
+        .filter(|path| changed_paths.contains(*path))
+        .count()
+}
+
+/// Under-half coverage test shared by the coverage nudges
+/// and the clean-exit guard: strictly under 50% of the
+/// changed set (a zero-size set never qualifies).
+fn coverage_under_half(examined: usize, total: usize) -> bool {
+    total > 0 && (examined as u128) * 100 < (total as u128) * 50
+}
+
+/// Changed-files coverage inventory message (the L2 shape):
+/// the counts line plus a caller `note` sentence, then up to
+/// ten highest-priority unexamined filenames fenced as
+/// untrusted data (prep paths are attacker-controlled
+/// prose, so they never travel as bare user-turn text).
+fn coverage_inventory_text(
+    changed_files: &[super::prep::ChangedFile],
+    paths_read: &[String],
+    changed_paths: &HashSet<String>,
+    secret: Option<&str>,
+    note: &str,
+) -> String {
+    let examined_priority = examined_changed_count(paths_read, changed_paths);
+    let unexamined: Vec<String> = changed_files
+        .iter()
+        .filter(|file| !paths_read.contains(&file.path))
+        .take(10)
+        .map(|file| heading_safe_path(&file.path))
+        .collect();
+    let fenced = untrusted_block(
+        "highest-priority unexamined filenames",
+        &unexamined.join(", "),
+        secret,
+    );
+    format!(
+        "Coverage inventory: {examined_priority} of {} changed files examined so far.{note}\n{fenced}",
+        changed_paths.len()
+    )
 }
 
 /// Lane-local evidence inventory for convergence nudges
@@ -1547,6 +1631,11 @@ pub async fn run_finder_loop_with_taps<C: ChatClient, E: ToolExecutor + 'static>
     let mut token_nudged_80 = false;
     let mut pool_nudged = false;
     let mut coverage_nudged = false;
+    // Token-keyed coverage nudges + clean-exit guard (#755):
+    // one-shot flags; the taps carry the capture-row stamps.
+    let mut cov_token_nudged_35 = false;
+    let mut cov_token_nudged_65 = false;
+    let mut saturation_guard_fired = false;
     // #581 calibration taps (observation only) and the
     // explicit break-reason mirror of `exhausted_reason`.
     // J-7d: stamp this lane's system-message hash at
@@ -1631,6 +1720,49 @@ pub async fn run_finder_loop_with_taps<C: ChatClient, E: ToolExecutor + 'static>
                 )));
             }
         }
+        // Token-keyed coverage nudges (#755, 35/65%): the
+        // production form of the L2 inventory below, keyed on
+        // lane token spend like the convergence nudges above
+        // (rounds stay a backstop). One-shot each, only while
+        // under half the changed set is examined; firing is
+        // stamped on taps for the capture tap row.
+        if budgets.coverage_token_nudge && budgets.max_tokens > 0 {
+            let pct = if !cov_token_nudged_65
+                && finder_tokens as u128 * 100 >= budgets.max_tokens as u128 * 65
+            {
+                Some(65)
+            } else if !cov_token_nudged_35
+                && finder_tokens as u128 * 100 >= budgets.max_tokens as u128 * 35
+            {
+                Some(35)
+            } else {
+                None
+            };
+            if let Some(pct) = pct {
+                let examined = examined_changed_count(&paths_read, &changed_paths);
+                if coverage_under_half(examined, changed_paths.len()) {
+                    if pct == 35 {
+                        cov_token_nudged_35 = true;
+                        taps.coverage_token_nudge_35_fired = true;
+                    } else {
+                        // A 65% fire consumes the 35% threshold
+                        // too (mirrors the 50/80 pair above): a
+                        // token jump past both must not emit the
+                        // 35% inventory late with stale wording.
+                        cov_token_nudged_35 = true;
+                        cov_token_nudged_65 = true;
+                        taps.coverage_token_nudge_65_fired = true;
+                    }
+                    messages.push(ChatMessage::user(coverage_inventory_text(
+                        &prep.changed_files,
+                        &paths_read,
+                        &changed_paths,
+                        inputs.secret.as_deref(),
+                        &format!(" Token budget {pct}% used."),
+                    )));
+                }
+            }
+        }
         // L2 coverage-nudge prototype (B3 lab soak, CAD-111;
         // design section 2.1(2)): one-shot changed-files
         // inventory when past 75% of rounds with under half
@@ -1641,10 +1773,7 @@ pub async fn run_finder_loop_with_taps<C: ChatClient, E: ToolExecutor + 'static>
         // in design section 2.5). Off unless the lab runner
         // opts in via budgets.
         if !coverage_nudged && budgets.coverage_nudge_prototype {
-            let examined_priority = paths_read
-                .iter()
-                .filter(|path| changed_paths.contains(*path))
-                .count();
+            let examined_priority = examined_changed_count(&paths_read, &changed_paths);
             if coverage_nudge_should_fire(
                 budgets.coverage_nudge_prototype,
                 coverage_nudged,
@@ -1654,30 +1783,12 @@ pub async fn run_finder_loop_with_taps<C: ChatClient, E: ToolExecutor + 'static>
                 changed_paths.len(),
             ) {
                 coverage_nudged = true;
-                // Filter on raw prep paths (the key space
-                // `paths_read` uses), render survivors
-                // heading-safe, then fence the joined list as
-                // untrusted data: prep paths are
-                // attacker-controlled prose (heading-safe alone
-                // neutralises only control chars/backticks), so
-                // they travel inside the standard untrusted
-                // fence, never as bare user-turn text.
-                let unexamined: Vec<String> = prep
-                    .changed_files
-                    .iter()
-                    .filter(|file| !paths_read.contains(&file.path))
-                    .take(10)
-                    .map(|file| heading_safe_path(&file.path))
-                    .collect();
-                let fenced = untrusted_block(
-                    "highest-priority unexamined filenames",
-                    &unexamined.join(", "),
+                messages.push(ChatMessage::user(coverage_inventory_text(
+                    &prep.changed_files,
+                    &paths_read,
+                    &changed_paths,
                     inputs.secret.as_deref(),
-                );
-                messages.push(ChatMessage::user(format!(
-                    "Coverage inventory: {examined_priority} of {} changed \
-                     files examined so far.\n{fenced}",
-                    changed_paths.len()
+                    "",
                 )));
             }
         }
@@ -1874,6 +1985,40 @@ pub async fn run_finder_loop_with_taps<C: ChatClient, E: ToolExecutor + 'static>
                             "Reply with exactly one JSON object matching the schema, citing only evidence inside the diff."
                         )));
                         continue;
+                    }
+                    // Saturation-aware clean-exit guard
+                    // (#755): a first volunteer at under-half
+                    // coverage while evidence is still growing
+                    // goes back for one evidence pass with the
+                    // coverage inventory; saturated evidence
+                    // (stagnation streak at/above the guard
+                    // window) exits clean immediately. The
+                    // volunteered content rides the bounded
+                    // repair echo so the resend stays capped
+                    // and scrubbed like the repair path above.
+                    if budgets.saturation_clean_exit_guard && !saturation_guard_fired {
+                        let examined = examined_changed_count(&paths_read, &changed_paths);
+                        if coverage_under_half(examined, changed_paths.len())
+                            && stagnation_streak < GUARD_SATURATION_STREAK
+                        {
+                            saturation_guard_fired = true;
+                            taps.saturation_guard_fired = true;
+                            messages.push(ChatMessage::assistant(super::finder::repair_echo(
+                                &content,
+                                inputs.secret.as_deref(),
+                            )));
+                            messages.push(ChatMessage::user(coverage_inventory_text(
+                                &prep.changed_files,
+                                &paths_read,
+                                &changed_paths,
+                                inputs.secret.as_deref(),
+                                " Evidence is still growing and coverage is under half \
+                                 the changed set, so one more evidence pass is required \
+                                 before findings are accepted; examine the unexamined \
+                                 files below, then emit findings.",
+                            )));
+                            continue;
+                        }
                     }
                     let stats = taps.finish(
                         &evidence,

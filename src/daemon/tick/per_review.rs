@@ -1835,6 +1835,12 @@ async fn run_review_claim_oci_binary(
             // switch so the worker engine runs the same
             // dispatch the host flag selects.
             wire.tool_batching = crate::infra::config::tool_batching(&cfg);
+            // #755 parity: stamp the host-resolved coverage
+            // posture so the worker engine nudges/guards the
+            // same way the trusted-host path does.
+            wire.coverage_token_nudge = crate::infra::config::coverage_token_nudge(&cfg);
+            wire.saturation_clean_exit_guard =
+                crate::infra::config::saturation_clean_exit_guard(&cfg);
             wire
         },
         merge_base_sha: target.merge_base.clone(),

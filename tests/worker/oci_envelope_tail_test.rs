@@ -203,6 +203,9 @@ fn loop_stats() -> CaptureLaneLoopStats {
         token_nudge_50_fired: false,
         token_nudge_80_fired: false,
         pool_nudge_fired: false,
+        coverage_token_nudge_35_fired: false,
+        coverage_token_nudge_65_fired: false,
+        saturation_guard_fired: false,
         final_pass_ran: false,
         final_pass_completion_tokens: None,
         // countable(usage()) == total_tokens == 15.
@@ -991,6 +994,8 @@ fn prep_envelope() -> WorkerInputEnvelope {
             usd_ceiling_micro: None,
             usd_rates: Default::default(),
             tool_batching: false,
+            coverage_token_nudge: false,
+            saturation_clean_exit_guard: false,
         },
         merge_base_sha: "c".repeat(40),
         head_sha: HEAD_SHA.to_string(),
