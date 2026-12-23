@@ -399,12 +399,12 @@ pub fn store_version_guidance(newer_file: bool) -> String {
         "this state was written by a NEWER caduceus: upgrade the daemon \
          (git pull && cargo install --path .) or move the state directory \
          aside and reinitialise; see \
-         https://github.com/jrpbuilds/caduceus/wiki/State-Recovery"
+         https://github.com/jrpbuilds/caduceus/blob/main/docs/recovery.md"
             .to_string()
     } else {
         "this state was written by an OLDER caduceus: upgrade the daemon \
          to this version or newer and restart; see \
-         https://github.com/jrpbuilds/caduceus/wiki/State-Recovery"
+         https://github.com/jrpbuilds/caduceus/blob/main/docs/recovery.md"
             .to_string()
     }
 }

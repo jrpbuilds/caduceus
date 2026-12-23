@@ -221,9 +221,9 @@ pub fn prune_backups(state_dir: &Path, retention_days: u64) -> CaduceusResult<Sw
 
         // Only prune timestamped backup/archive files. The classes
         // match the daemon's own writers (migrate.rs install/recover
-        // arms, meta.rs quarantine). Operators' manual backups
-        // follow the wiki's `state.db.backup-*` convention and must
-        // never match. Untimed markers and active files are never
+        // arms, meta.rs quarantine). Operators' manual backups follow
+        // the `state.db.backup-*` convention in docs/recovery.md and
+        // must never match. Untimed markers and active files are never
         // touched.
         if !is_backup_name(name) {
             continue;

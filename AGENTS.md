@@ -14,7 +14,7 @@ These requirements apply to human and automated contributors.
 ## Safety
 
 - Never edit daemon state, claim files, or transcripts directly. Use the
-  recovery commands in [docs/cli.md](docs/cli.md).
+  recovery procedures in [docs/recovery.md](docs/recovery.md).
 - Never commit operator-generated prompt files or directories.
 - Do not add `todo!()`, `unimplemented!()`, or new `unsafe` production code.
 
@@ -82,7 +82,7 @@ table cannot say it. Update docs in the change that makes them false.
   yet, drop the clause — never link nowhere.
 - Planned human pages (frozen paths for the Wave 1 rewrite; do not link
   or stub yet): `docs/install.md`, `docs/configuration.md`,
-  `docs/operations.md`, `docs/recovery.md`. `docs/cli.md` exists.
+  `docs/operations.md`. `docs/cli.md` and `docs/recovery.md` exist.
 - Wrap Markdown prose at 100 columns or fewer. Keep lines readable.
 
 ## Commits
