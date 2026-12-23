@@ -158,16 +158,6 @@ impl LaneFailure {
     }
 }
 
-/// All-skipped deadline literal. Retained byte-exact beside its
-/// token-ceiling twin (skipped lanes publish an honest partial).
-pub const NO_FINDER_LANE_RAN_DEADLINE_LITERAL: &str =
-    "no finder lane ran: wall-clock deadline reached before any lane launched";
-
-/// Reserved token-ceiling literal; no code path emits it (lanes
-/// launch concurrently, so ceiling checks bind elsewhere).
-pub const NO_FINDER_LANE_RAN_TOKEN_CEILING_LITERAL: &str =
-    "no finder lane ran: token ceiling reached before any lane launched";
-
 async fn wait_cancelled(token: &Option<CancellationToken>) {
     match token {
         Some(token) => token.cancelled().await,

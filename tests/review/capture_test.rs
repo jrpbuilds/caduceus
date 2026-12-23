@@ -9,10 +9,9 @@
 use caduceus::llm::capabilities::is_snapshot_excluded_name;
 use caduceus::llm::types::ReasoningEffort;
 use caduceus::review::engine::capture::{
-    assemble_capture, assemble_partial_capture, examined_priority_count, persist_capture,
-    CaptureAssembly, CaptureLaneLoopStats, CaptureLaneSkip, CaptureLaneUsage, CapturePersist,
-    CapturePrepFacts, PartialCaptureAssembly, CAPTURE_DIR_NAME, CAPTURE_SCHEMA_FILE_NAME,
-    CAPTURE_SCHEMA_VERSION,
+    assemble_capture, examined_priority_count, persist_capture, CaptureAssembly,
+    CaptureLaneLoopStats, CaptureLaneSkip, CaptureLaneUsage, CapturePersist, CapturePrepFacts,
+    CAPTURE_DIR_NAME, CAPTURE_SCHEMA_FILE_NAME, CAPTURE_SCHEMA_VERSION,
 };
 use caduceus::review::engine::dedupe::{dedupe_findings, Cluster, TruncatedClusters};
 use caduceus::review::engine::finder::{CandidateCapture, CapturedDrop, FinderOutcome};
@@ -2144,99 +2143,6 @@ fn o6_ok_capture_carries_lane_strata_and_echo_verbatim() {
     );
 }
 
-/// O6 · Partial record inventory: a waived run persists the
-/// strata gathered before the fatal lane error and nothing
-/// completed-run shaped.
-#[test]
-fn o6_partial_capture_inventory() {
-    let lane_usage = vec![CaptureLaneUsage {
-        lane: "correctness".to_string(),
-        model_used: "finder-model".to_string(),
-        usage_responses: vec![usage(10)],
-    }];
-    let lane_skips = vec![CaptureLaneSkip {
-        lane: "security".to_string(),
-        reason: "skipped_deadline".to_string(),
-    }];
-    let lane_failures = vec![caduceus::review::LaneFailureRecord {
-        lane: "performance".to_string(),
-        class: "worker".to_string(),
-        message: "lane performance failed".to_string(),
-    }];
-    let lane_loop_stats = vec![CaptureLaneLoopStats::from_tap(
-        "correctness",
-        &caduceus::review::engine::finder::FinderLoopStats {
-            rounds_run: 3,
-            executed_calls: 2,
-            break_reason: caduceus::review::engine::finder::LoopBreakReason::Tokens,
-            ..caduceus::review::engine::finder::FinderLoopStats::default()
-        },
-    )];
-    let drops = vec![CapturedDrop {
-        reason: "invalid_candidate",
-        label: "dropped claim".to_string(),
-        count: 1,
-    }];
-    let truncated = no_truncation();
-    let record = assemble_partial_capture(PartialCaptureAssembly {
-        run_id: ulid::Ulid::generate().to_string(),
-        started_at: None,
-        finished_at: None,
-        lane_usage: &lane_usage,
-        lane_skips: &lane_skips,
-        lane_failures: &lane_failures,
-        finder_drops: &drops,
-        lane_loop_stats: &lane_loop_stats,
-        truncated: &truncated,
-        suspect_decode_failures: 0,
-        secret: None,
-        review_token_ceiling: 0,
-        bucket_token_wall: 0,
-        review_usd_ceiling_micro: 0,
-        pooled_judged_micro_usd: 0,
-        leg_weight_stage: String::new(),
-        leg_weight_stamp: caduceus::review::engine::capture::LegWeightStamp::default(),
-        prep_timings: None,
-        route_class: String::new(),
-    });
-    assert!(record.degraded, "partial record never reads completed");
-    assert!(!record.gate_ran, "partial record carries no gate run");
-    assert_eq!(record.rubric_version, None, "partial record has no rubric");
-    assert!(
-        record.verifier_usage_responses.is_empty(),
-        "partial record carries no verifier usage"
-    );
-    assert!(record.clusters.is_empty(), "partial record carries no rows");
-    assert!(record.dropped.is_empty(), "partial record carries no drops");
-    assert_eq!(
-        record.finder_usage_responses,
-        vec![usage(10)],
-        "partial finder usage is the lane-split concatenation"
-    );
-    assert_eq!(
-        record.lane_failures, lane_failures,
-        "partial echo copies the failure records verbatim"
-    );
-    assert_eq!(
-        record.finder_drops.len(),
-        1,
-        "partial record carries completed-lane finder drops"
-    );
-    assert_eq!(
-        record.finder_lane_loop_stats.len(),
-        record.finder_lane_usage_responses.len(),
-        "partial stats align 1:1 with usage splits (#581 gen-1)"
-    );
-    assert_eq!(
-        record.finder_lane_loop_stats[0].rounds_run, 3,
-        "partial record carries the completed lane's stats row"
-    );
-    assert_eq!(
-        record.capture_schema_version, CAPTURE_SCHEMA_VERSION,
-        "partial record stamps the schema constant"
-    );
-}
-
 /// O6 · A NoPublish Debug/Display rendering never leaks
 /// record content: the failure record message rides inside
 /// the carried capture, and neither surface may show it.
@@ -2249,27 +2155,26 @@ fn o6_no_publish_rendering_never_shows_record_content() {
         message: CANARY.to_string(),
     }];
     let truncated = no_truncation();
-    let record = assemble_partial_capture(PartialCaptureAssembly {
-        run_id: ulid::Ulid::generate().to_string(),
-        started_at: None,
-        finished_at: None,
-        lane_usage: &[],
-        lane_skips: &[],
-        lane_failures: &lane_failures,
-        finder_drops: &[],
-        lane_loop_stats: &[],
-        truncated: &truncated,
-        suspect_decode_failures: 0,
-        secret: None,
-        review_token_ceiling: 0,
-        bucket_token_wall: 0,
-        review_usd_ceiling_micro: 0,
-        pooled_judged_micro_usd: 0,
-        leg_weight_stage: String::new(),
-        leg_weight_stamp: caduceus::review::engine::capture::LegWeightStamp::default(),
-        prep_timings: None,
-        route_class: String::new(),
-    });
+    let record = {
+        let meta = meta();
+        let finder = finder_outcome(Vec::new(), Vec::new());
+        let mut input = assembly(&meta, &finder, &[], &[], &[], &truncated);
+        input.lane_usage = &[];
+        input.lane_skips = &[];
+        input.lane_failures = &lane_failures;
+        input.lane_loop_stats = &[];
+        input.suspect_decode_failures = 0;
+        input.secret = None;
+        input.review_token_ceiling = 0;
+        input.bucket_token_wall = 0;
+        input.review_usd_ceiling_micro = 0;
+        input.pooled_judged_micro_usd = 0;
+        input.leg_weight_stage = String::new();
+        input.leg_weight_stamp = caduceus::review::engine::capture::LegWeightStamp::default();
+        input.prep_timings = None;
+        input.route_class = String::new();
+        assemble_capture(input)
+    };
     let err = caduceus::CaduceusError::NoPublish {
         capture: Some(Box::new(record)),
         source: Box::new(caduceus::CaduceusError::Other("boom".to_string())),
@@ -2299,27 +2204,26 @@ fn o6_lane_failure_message_scrubs_configured_secret() {
         message: format!("provider refused key {SECRET} at gateway"),
     }];
     let truncated = no_truncation();
-    let record = assemble_partial_capture(PartialCaptureAssembly {
-        run_id: ulid::Ulid::generate().to_string(),
-        started_at: None,
-        finished_at: None,
-        lane_usage: &[],
-        lane_skips: &[],
-        lane_failures: &lane_failures,
-        finder_drops: &[],
-        lane_loop_stats: &[],
-        truncated: &truncated,
-        suspect_decode_failures: 0,
-        secret: Some(SECRET),
-        review_token_ceiling: 0,
-        bucket_token_wall: 0,
-        review_usd_ceiling_micro: 0,
-        pooled_judged_micro_usd: 0,
-        leg_weight_stage: String::new(),
-        leg_weight_stamp: caduceus::review::engine::capture::LegWeightStamp::default(),
-        prep_timings: None,
-        route_class: String::new(),
-    });
+    let record = {
+        let meta = meta();
+        let finder = finder_outcome(Vec::new(), Vec::new());
+        let mut input = assembly(&meta, &finder, &[], &[], &[], &truncated);
+        input.lane_usage = &[];
+        input.lane_skips = &[];
+        input.lane_failures = &lane_failures;
+        input.lane_loop_stats = &[];
+        input.suspect_decode_failures = 0;
+        input.secret = Some(SECRET);
+        input.review_token_ceiling = 0;
+        input.bucket_token_wall = 0;
+        input.review_usd_ceiling_micro = 0;
+        input.pooled_judged_micro_usd = 0;
+        input.leg_weight_stage = String::new();
+        input.leg_weight_stamp = caduceus::review::engine::capture::LegWeightStamp::default();
+        input.prep_timings = None;
+        input.route_class = String::new();
+        assemble_capture(input)
+    };
     assert_eq!(record.lane_failures.len(), 1, "echo row survives scrub");
     assert!(
         !record.lane_failures[0].message.contains(SECRET),
@@ -2329,47 +2233,46 @@ fn o6_lane_failure_message_scrubs_configured_secret() {
     assert_eq!(record.lane_failures[0].class, "infrastructure");
 }
 
-/// O6 · Partial records persist through the same fail-soft
+/// O6 · Assembled records persist through the same fail-soft
 /// store, and a future-schema directory refuses them too.
 #[test]
-fn o6_partial_persists_and_future_dir_refuses() {
+fn o6_record_persists_and_future_dir_refuses() {
     let root = tempdir("capture-o6-partial");
     let state = root.join("state");
     std::fs::create_dir_all(&state).expect("state dir");
     let truncated = no_truncation();
-    let record = assemble_partial_capture(PartialCaptureAssembly {
-        run_id: ulid::Ulid::generate().to_string(),
-        started_at: None,
-        finished_at: None,
-        lane_usage: &[],
-        lane_skips: &[],
-        lane_failures: &[],
-        finder_drops: &[],
-        lane_loop_stats: &[],
-        truncated: &truncated,
-        suspect_decode_failures: 0,
-        secret: None,
-        review_token_ceiling: 0,
-        bucket_token_wall: 0,
-        review_usd_ceiling_micro: 0,
-        pooled_judged_micro_usd: 0,
-        leg_weight_stage: String::new(),
-        leg_weight_stamp: caduceus::review::engine::capture::LegWeightStamp::default(),
-        prep_timings: None,
-        route_class: String::new(),
-    });
+    let record = {
+        let meta = meta();
+        let finder = finder_outcome(Vec::new(), Vec::new());
+        let mut input = assembly(&meta, &finder, &[], &[], &[], &truncated);
+        input.lane_usage = &[];
+        input.lane_skips = &[];
+        input.lane_failures = &[];
+        input.lane_loop_stats = &[];
+        input.suspect_decode_failures = 0;
+        input.secret = None;
+        input.review_token_ceiling = 0;
+        input.bucket_token_wall = 0;
+        input.review_usd_ceiling_micro = 0;
+        input.pooled_judged_micro_usd = 0;
+        input.leg_weight_stage = String::new();
+        input.leg_weight_stamp = caduceus::review::engine::capture::LegWeightStamp::default();
+        input.prep_timings = None;
+        input.route_class = String::new();
+        assemble_capture(input)
+    };
     let outcome = persist_capture(&state, &record, "claim-h1");
     let path = match outcome {
         CapturePersist::Written(path) => path,
-        CapturePersist::Skipped(_) => panic!("partial persist skipped"),
+        CapturePersist::Skipped(_) => panic!("record persist skipped"),
     };
-    let bytes = std::fs::read(&path).expect("read partial record");
-    let text = String::from_utf8(bytes).expect("utf8 partial record");
+    let bytes = std::fs::read(&path).expect("read assembled record");
+    let text = String::from_utf8(bytes).expect("utf8 assembled record");
     assert!(
         text.contains(&format!(
             "\"capture_schema_version\":{CAPTURE_SCHEMA_VERSION}"
         )),
-        "persisted partial carries the bumped schema integer"
+        "persisted record carries the bumped schema integer"
     );
 
     let state2 = root.join("state2");
@@ -2383,7 +2286,7 @@ fn o6_partial_persists_and_future_dir_refuses() {
     let outcome = persist_capture(&state2, &record, "claim-h1");
     assert!(
         matches!(outcome, CapturePersist::Skipped("future_capture_schema")),
-        "future schema refuses the partial persist"
+        "future schema refuses the record persist"
     );
 }
 
@@ -2545,11 +2448,11 @@ fn pooled_finder_attribution_from_lane_rows() {
     }
 }
 
-/// L4-S1 visibility on the partial path: one completed lane
+/// L4-S1 visibility: one completed lane
 /// attributes normally; no rows attribute zero/None (and
 /// zero ceiling/wall echo as the uncapped sentinels).
 #[test]
-fn pooled_finder_attribution_partial_rows() {
+fn pooled_finder_attribution_single_lane_rows() {
     let truncated = no_truncation();
     let lane_usage = vec![CaptureLaneUsage {
         lane: "security".to_string(),
@@ -2560,27 +2463,26 @@ fn pooled_finder_attribution_partial_rows() {
         "security",
         &caduceus::review::engine::finder::FinderLoopStats::default(),
     )];
-    let record = assemble_partial_capture(PartialCaptureAssembly {
-        run_id: ulid::Ulid::generate().to_string(),
-        started_at: None,
-        finished_at: None,
-        lane_usage: &lane_usage,
-        lane_skips: &[],
-        lane_failures: &[],
-        finder_drops: &[],
-        lane_loop_stats: &lane_loop_stats,
-        truncated: &truncated,
-        suspect_decode_failures: 0,
-        secret: None,
-        review_token_ceiling: 6_000_000,
-        bucket_token_wall: 5_300_000,
-        review_usd_ceiling_micro: 0,
-        pooled_judged_micro_usd: 0,
-        leg_weight_stage: String::new(),
-        leg_weight_stamp: caduceus::review::engine::capture::LegWeightStamp::default(),
-        prep_timings: None,
-        route_class: String::new(),
-    });
+    let record = {
+        let meta = meta();
+        let finder = finder_outcome(Vec::new(), Vec::new());
+        let mut input = assembly(&meta, &finder, &[], &[], &[], &truncated);
+        input.lane_usage = &lane_usage;
+        input.lane_skips = &[];
+        input.lane_failures = &[];
+        input.lane_loop_stats = &lane_loop_stats;
+        input.suspect_decode_failures = 0;
+        input.secret = None;
+        input.review_token_ceiling = 6_000_000;
+        input.bucket_token_wall = 5_300_000;
+        input.review_usd_ceiling_micro = 0;
+        input.pooled_judged_micro_usd = 0;
+        input.leg_weight_stage = String::new();
+        input.leg_weight_stamp = caduceus::review::engine::capture::LegWeightStamp::default();
+        input.prep_timings = None;
+        input.route_class = String::new();
+        assemble_capture(input)
+    };
     assert_eq!(record.pooled_finder_tokens, 42);
     assert_eq!(record.dominant_finder_lane.as_deref(), Some("security"));
     assert_eq!(record.finder_lane_loop_stats[0].finder_tokens, 42);
@@ -2588,46 +2490,45 @@ fn pooled_finder_attribution_partial_rows() {
     assert_eq!(record.bucket_token_wall, 5_300_000);
     assert_eq!(
         record.synth_outcome, None,
-        "partial rows carry no synth outcome (synth never ran)"
+        "single-lane rows carry no synth outcome (synth never ran)"
     );
     assert_eq!(
         record.synth_attempts, 0,
-        "partial rows carry zero synth attempts"
+        "single-lane rows carry zero synth attempts"
     );
     assert!(
         !record.ceiling_pre_gate,
-        "partial rows carry a false pre-gate ceiling flag"
+        "single-lane rows carry a false pre-gate ceiling flag"
     );
     assert_eq!(
         record.review_usd_ceiling_micro, 0,
-        "partial rows echo the unset USD ceiling sentinel"
+        "single-lane rows echo the unset USD ceiling sentinel"
     );
     assert_eq!(
         record.degraded_reason, None,
-        "partial rows carry no degraded-driver reason (CP4 P2)"
+        "single-lane rows carry no degraded-driver reason (CP4 P2)"
     );
 
-    let empty = assemble_partial_capture(PartialCaptureAssembly {
-        run_id: ulid::Ulid::generate().to_string(),
-        started_at: None,
-        finished_at: None,
-        lane_usage: &[],
-        lane_skips: &[],
-        lane_failures: &[],
-        finder_drops: &[],
-        lane_loop_stats: &[],
-        truncated: &truncated,
-        suspect_decode_failures: 0,
-        secret: None,
-        review_token_ceiling: 0,
-        bucket_token_wall: 0,
-        review_usd_ceiling_micro: 0,
-        pooled_judged_micro_usd: 0,
-        leg_weight_stage: String::new(),
-        leg_weight_stamp: caduceus::review::engine::capture::LegWeightStamp::default(),
-        prep_timings: None,
-        route_class: String::new(),
-    });
+    let empty = {
+        let meta = meta();
+        let finder = finder_outcome(Vec::new(), Vec::new());
+        let mut input = assembly(&meta, &finder, &[], &[], &[], &truncated);
+        input.lane_usage = &[];
+        input.lane_skips = &[];
+        input.lane_failures = &[];
+        input.lane_loop_stats = &[];
+        input.suspect_decode_failures = 0;
+        input.secret = None;
+        input.review_token_ceiling = 0;
+        input.bucket_token_wall = 0;
+        input.review_usd_ceiling_micro = 0;
+        input.pooled_judged_micro_usd = 0;
+        input.leg_weight_stage = String::new();
+        input.leg_weight_stamp = caduceus::review::engine::capture::LegWeightStamp::default();
+        input.prep_timings = None;
+        input.route_class = String::new();
+        assemble_capture(input)
+    };
     assert_eq!(empty.pooled_finder_tokens, 0);
     assert_eq!(empty.dominant_finder_lane, None);
 }
@@ -2650,27 +2551,24 @@ fn dominant_lane_tie_breaks_first_and_zero_is_none() {
         )
     };
     let assemble = |lane_usage: &[CaptureLaneUsage], lane_loop_stats: &[CaptureLaneLoopStats]| {
-        assemble_partial_capture(PartialCaptureAssembly {
-            run_id: ulid::Ulid::generate().to_string(),
-            started_at: None,
-            finished_at: None,
-            lane_usage,
-            lane_skips: &[],
-            lane_failures: &[],
-            finder_drops: &[],
-            lane_loop_stats,
-            truncated: &truncated,
-            suspect_decode_failures: 0,
-            secret: None,
-            review_token_ceiling: 0,
-            bucket_token_wall: 0,
-            review_usd_ceiling_micro: 0,
-            pooled_judged_micro_usd: 0,
-            leg_weight_stage: String::new(),
-            leg_weight_stamp: caduceus::review::engine::capture::LegWeightStamp::default(),
-            prep_timings: None,
-            route_class: String::new(),
-        })
+        let meta = meta();
+        let finder = finder_outcome(Vec::new(), Vec::new());
+        let mut input = assembly(&meta, &finder, &[], &[], &[], &truncated);
+        input.lane_usage = lane_usage;
+        input.lane_skips = &[];
+        input.lane_failures = &[];
+        input.lane_loop_stats = lane_loop_stats;
+        input.suspect_decode_failures = 0;
+        input.secret = None;
+        input.review_token_ceiling = 0;
+        input.bucket_token_wall = 0;
+        input.review_usd_ceiling_micro = 0;
+        input.pooled_judged_micro_usd = 0;
+        input.leg_weight_stage = String::new();
+        input.leg_weight_stamp = caduceus::review::engine::capture::LegWeightStamp::default();
+        input.prep_timings = None;
+        input.route_class = String::new();
+        assemble_capture(input)
     };
 
     let lane_usage = vec![
@@ -2729,27 +2627,26 @@ fn pooled_attribution_pairs_by_lane_id_not_position() {
             &caduceus::review::engine::finder::FinderLoopStats::default(),
         ),
     ];
-    let record = assemble_partial_capture(PartialCaptureAssembly {
-        run_id: ulid::Ulid::generate().to_string(),
-        started_at: None,
-        finished_at: None,
-        lane_usage: &lane_usage,
-        lane_skips: &[],
-        lane_failures: &[],
-        finder_drops: &[],
-        lane_loop_stats: &lane_loop_stats,
-        truncated: &truncated,
-        suspect_decode_failures: 0,
-        secret: None,
-        review_token_ceiling: 0,
-        bucket_token_wall: 0,
-        review_usd_ceiling_micro: 0,
-        pooled_judged_micro_usd: 0,
-        leg_weight_stage: String::new(),
-        leg_weight_stamp: caduceus::review::engine::capture::LegWeightStamp::default(),
-        prep_timings: None,
-        route_class: String::new(),
-    });
+    let record = {
+        let meta = meta();
+        let finder = finder_outcome(Vec::new(), Vec::new());
+        let mut input = assembly(&meta, &finder, &[], &[], &[], &truncated);
+        input.lane_usage = &lane_usage;
+        input.lane_skips = &[];
+        input.lane_failures = &[];
+        input.lane_loop_stats = &lane_loop_stats;
+        input.suspect_decode_failures = 0;
+        input.secret = None;
+        input.review_token_ceiling = 0;
+        input.bucket_token_wall = 0;
+        input.review_usd_ceiling_micro = 0;
+        input.pooled_judged_micro_usd = 0;
+        input.leg_weight_stage = String::new();
+        input.leg_weight_stamp = caduceus::review::engine::capture::LegWeightStamp::default();
+        input.prep_timings = None;
+        input.route_class = String::new();
+        assemble_capture(input)
+    };
     assert_eq!(record.pooled_finder_tokens, 65);
     assert_eq!(record.dominant_finder_lane.as_deref(), Some("security"));
     let by_lane: Vec<(&str, u64)> = record
@@ -2854,39 +2751,6 @@ fn prep_facts_map_onto_record_fields() {
 }
 
 #[test]
-fn partial_capture_prep_facts_default_to_zero() {
-    // L2-S5: the partial path carries no prep facts by
-    // construction; the record fields read as zero/false.
-    let truncated = no_truncation();
-    let record = assemble_partial_capture(PartialCaptureAssembly {
-        run_id: ulid::Ulid::generate().to_string(),
-        started_at: None,
-        finished_at: None,
-        lane_usage: &[],
-        lane_skips: &[],
-        lane_failures: &[],
-        finder_drops: &[],
-        lane_loop_stats: &[],
-        truncated: &truncated,
-        suspect_decode_failures: 0,
-        secret: None,
-        review_token_ceiling: 0,
-        bucket_token_wall: 0,
-        review_usd_ceiling_micro: 0,
-        pooled_judged_micro_usd: 0,
-        leg_weight_stage: String::new(),
-        leg_weight_stamp: caduceus::review::engine::capture::LegWeightStamp::default(),
-        prep_timings: None,
-        route_class: String::new(),
-    });
-    assert_eq!(record.changed_files, 0);
-    assert_eq!(record.reviewable_files, 0);
-    assert_eq!(record.total_churn, 0);
-    assert_eq!(record.priority_set_size, 0);
-    assert!(!record.sampled);
-}
-
-#[test]
 fn examined_priority_count_counts_priority_intersection() {
     // L2-S5: per-lane examined-priority counting over the
     // tap's distinct read set.
@@ -2925,27 +2789,26 @@ fn v12_prep_fields_deserialise_when_absent() {
     // on both saved types, while current serialisation
     // carries every key.
     let truncated = no_truncation();
-    let record = assemble_partial_capture(PartialCaptureAssembly {
-        run_id: ulid::Ulid::generate().to_string(),
-        started_at: None,
-        finished_at: None,
-        lane_usage: &[],
-        lane_skips: &[],
-        lane_failures: &[],
-        finder_drops: &[],
-        lane_loop_stats: &[],
-        truncated: &truncated,
-        suspect_decode_failures: 0,
-        secret: None,
-        review_token_ceiling: 0,
-        bucket_token_wall: 0,
-        review_usd_ceiling_micro: 0,
-        pooled_judged_micro_usd: 0,
-        leg_weight_stage: String::new(),
-        leg_weight_stamp: caduceus::review::engine::capture::LegWeightStamp::default(),
-        prep_timings: None,
-        route_class: String::new(),
-    });
+    let record = {
+        let meta = meta();
+        let finder = finder_outcome(Vec::new(), Vec::new());
+        let mut input = assembly(&meta, &finder, &[], &[], &[], &truncated);
+        input.lane_usage = &[];
+        input.lane_skips = &[];
+        input.lane_failures = &[];
+        input.lane_loop_stats = &[];
+        input.suspect_decode_failures = 0;
+        input.secret = None;
+        input.review_token_ceiling = 0;
+        input.bucket_token_wall = 0;
+        input.review_usd_ceiling_micro = 0;
+        input.pooled_judged_micro_usd = 0;
+        input.leg_weight_stage = String::new();
+        input.leg_weight_stamp = caduceus::review::engine::capture::LegWeightStamp::default();
+        input.prep_timings = None;
+        input.route_class = String::new();
+        assemble_capture(input)
+    };
     let mut value = serde_json::to_value(&record).expect("serialise record");
     let object = value.as_object_mut().expect("record object");
     for key in [
@@ -3554,31 +3417,30 @@ fn e2_e3_skip_at_default_and_stamped_keys() {
 #[test]
 fn e8_partial_assembly_prep_echoes() {
     let truncated = no_truncation();
-    let record = assemble_partial_capture(PartialCaptureAssembly {
-        run_id: ulid::Ulid::generate().to_string(),
-        started_at: None,
-        finished_at: None,
-        lane_usage: &[],
-        lane_skips: &[],
-        lane_failures: &[],
-        finder_drops: &[],
-        lane_loop_stats: &[],
-        truncated: &truncated,
-        suspect_decode_failures: 0,
-        secret: None,
-        review_token_ceiling: 0,
-        bucket_token_wall: 0,
-        review_usd_ceiling_micro: 0,
-        pooled_judged_micro_usd: 0,
-        leg_weight_stage: String::new(),
-        leg_weight_stamp: caduceus::review::engine::capture::LegWeightStamp::default(),
-        prep_timings: Some(caduceus::review::engine::prep::PrepTimings {
+    let record = {
+        let meta = meta();
+        let finder = finder_outcome(Vec::new(), Vec::new());
+        let mut input = assembly(&meta, &finder, &[], &[], &[], &truncated);
+        input.lane_usage = &[];
+        input.lane_skips = &[];
+        input.lane_failures = &[];
+        input.lane_loop_stats = &[];
+        input.suspect_decode_failures = 0;
+        input.secret = None;
+        input.review_token_ceiling = 0;
+        input.bucket_token_wall = 0;
+        input.review_usd_ceiling_micro = 0;
+        input.pooled_judged_micro_usd = 0;
+        input.leg_weight_stage = String::new();
+        input.leg_weight_stamp = caduceus::review::engine::capture::LegWeightStamp::default();
+        input.prep_timings = Some(caduceus::review::engine::prep::PrepTimings {
             prep_ms: 90,
             prep_listing_ms: 10,
             prep_fetch_ms: 70,
-        }),
-        route_class: "private".to_string(),
-    });
+        });
+        input.route_class = "private".to_string();
+        assemble_capture(input)
+    };
     assert_eq!(record.prep_ms, Some(90));
     assert_eq!(record.prep_listing_ms, Some(10));
     assert_eq!(record.prep_fetch_ms, Some(70));
@@ -3741,31 +3603,6 @@ fn e20_hash_stamps_populated_on_assembled_captures() {
         "template stamp rides the wire: {text}"
     );
 
-    // Partial assembly stamps the same run-level template hash.
-    let truncated = no_truncation();
-    let partial = assemble_partial_capture(PartialCaptureAssembly {
-        run_id: ulid::Ulid::generate().to_string(),
-        started_at: None,
-        finished_at: None,
-        lane_usage: &[],
-        lane_skips: &[],
-        lane_failures: &[],
-        finder_drops: &[],
-        lane_loop_stats: &[],
-        truncated: &truncated,
-        suspect_decode_failures: 0,
-        secret: None,
-        review_token_ceiling: 0,
-        bucket_token_wall: 0,
-        review_usd_ceiling_micro: 0,
-        pooled_judged_micro_usd: 0,
-        leg_weight_stage: String::new(),
-        leg_weight_stamp: caduceus::review::engine::capture::LegWeightStamp::default(),
-        prep_timings: None,
-        route_class: String::new(),
-    });
-    assert_eq!(partial.system_template_sha256, template);
-
     // Per-lane message stamps: tapped twin -> stats row, one
     // distinct hash per lane, never equal to the template hash.
     let mut seen: Vec<String> = Vec::new();
@@ -3884,37 +3721,6 @@ fn e23_worker_binary_stamped_at_assembly() {
         !text.contains("image_digest"),
         "unstamped image digest stays absent: {text}"
     );
-
-    // Partial rule: the assembling (engine-running) process
-    // stamps its own exe; no surviving-host substitution.
-    let truncated = no_truncation();
-    let partial = assemble_partial_capture(PartialCaptureAssembly {
-        run_id: ulid::Ulid::generate().to_string(),
-        started_at: None,
-        finished_at: None,
-        lane_usage: &[],
-        lane_skips: &[],
-        lane_failures: &[],
-        finder_drops: &[],
-        lane_loop_stats: &[],
-        truncated: &truncated,
-        suspect_decode_failures: 0,
-        secret: None,
-        review_token_ceiling: 0,
-        bucket_token_wall: 0,
-        review_usd_ceiling_micro: 0,
-        pooled_judged_micro_usd: 0,
-        leg_weight_stage: String::new(),
-        leg_weight_stamp: caduceus::review::engine::capture::LegWeightStamp::default(),
-        prep_timings: None,
-        route_class: String::new(),
-    });
-    assert_eq!(
-        partial.worker_binary_sha256.as_deref(),
-        Some(expected.as_str()),
-        "partial assembly stamps the assembling binary"
-    );
-    assert_eq!(partial.image_digest, None);
 }
 
 /// E27 (PR-H5a full, v16): v15 wire rows (new keys absent,
@@ -4005,13 +3811,10 @@ fn e28c_v15_dir_upserts_under_v16_binary() {
     );
 }
 
-/// E29 (PR-H5a full, D5 partial rule): both assemblies
-/// leave the host provenance fields (repo/pin/regime)
-/// absent — a capture carries only the assembling
-/// process's stamps, and a future host-assembled partial
-/// never records the daemon exe as the worker binary
-/// (the partial path's own stamp is pinned by E23; this
-/// pins the host-field absence on both assembly paths).
+/// E29 (PR-H5a full): assembly leaves the host
+/// provenance fields (repo/pin/regime) absent — a
+/// capture carries only the assembling process's
+/// stamps.
 #[test]
 fn e29_assemblies_leave_host_provenance_absent() {
     let record = empty_record();
@@ -4031,30 +3834,4 @@ fn e29_assemblies_leave_host_provenance_absent() {
         !text.contains("execution_regime"),
         "assembly never attests regime: {text}"
     );
-
-    let truncated = no_truncation();
-    let partial = assemble_partial_capture(PartialCaptureAssembly {
-        run_id: ulid::Ulid::generate().to_string(),
-        started_at: None,
-        finished_at: None,
-        lane_usage: &[],
-        lane_skips: &[],
-        lane_failures: &[],
-        finder_drops: &[],
-        lane_loop_stats: &[],
-        truncated: &truncated,
-        suspect_decode_failures: 0,
-        secret: None,
-        review_token_ceiling: 0,
-        bucket_token_wall: 0,
-        review_usd_ceiling_micro: 0,
-        pooled_judged_micro_usd: 0,
-        leg_weight_stage: String::new(),
-        leg_weight_stamp: caduceus::review::engine::capture::LegWeightStamp::default(),
-        prep_timings: None,
-        route_class: String::new(),
-    });
-    assert_eq!(partial.image_repo_digest, None);
-    assert_eq!(partial.image_pin_digest, None);
-    assert_eq!(partial.execution_regime, None);
 }
