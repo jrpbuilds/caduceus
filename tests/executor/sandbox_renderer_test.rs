@@ -40,6 +40,7 @@ fn executor_spec_for(
         worktree: runtime.worktree.clone(),
         run_id: runtime.run_id.clone(),
         context_json: "{}".to_string(),
+        worker_command: runtime.worker_command.clone(),
         cancellation: tokio_util::sync::CancellationToken::new(),
     }
 }
@@ -65,6 +66,7 @@ fn fixture_with(
     let runtime = caduceus::executor::sandbox_spec::RuntimeFacts {
         run_id: run_id.to_string(),
         target: "owner/repo#1".to_string(),
+        worker_command: Vec::new(),
         worktree: worktree.clone(),
         output_dir: output.clone(),
         daemon_id: "test-daemon".to_string(),
@@ -1075,6 +1077,7 @@ fn pr_target_e_fallback_renders_pr_vars_and_no_issue_vars() {
     let runtime = caduceus::executor::sandbox_spec::RuntimeFacts {
         run_id: "run-pr-9".to_string(),
         target: "owner/repo#pr/9".to_string(),
+        worker_command: Vec::new(),
         worktree: worktree.clone(),
         output_dir: cfg
             .state_dir
@@ -1116,6 +1119,7 @@ fn pr_target_e_fallback_renders_pr_vars_and_no_issue_vars() {
         worktree: worktree.clone(),
         run_id: "run-pr-9".to_string(),
         context_json: "{}".to_string(),
+        worker_command: Vec::new(),
         cancellation: tokio_util::sync::CancellationToken::new(),
     };
     let resolved = caduceus::executor::sandbox_spec::resolve(cfg.sandbox(), &runtime, &spec_input)

@@ -394,6 +394,7 @@ async fn run_canary(
         worktree: worktree.clone(),
         run_id,
         context_json: "{}".to_string(),
+        worker_command: Vec::new(),
         cancellation: tokio_util::sync::CancellationToken::new(),
     };
     let executor = OciExecutor::new(

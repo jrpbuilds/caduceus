@@ -22,6 +22,8 @@ pub struct RuntimeFacts {
     /// the `caduceus.issue_id` label, `CADUCEUS_ISSUE_ID` (issue arm),
     /// and the `oci_runs.issue_id` column all consume this value.
     pub target: String,
+    /// Worker command argv (bridge script + args).
+    pub worker_command: Vec<String>,
     /// Host path to the worktree root.
     pub worktree: PathBuf,
     /// Host path to the output directory. Daemon-owned:

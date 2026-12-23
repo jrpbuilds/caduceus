@@ -87,6 +87,7 @@ fn test_spec(cfg: &Config, run_id: &str) -> ExecutorSpec {
         worktree: worktree_for(cfg, run_id),
         run_id: run_id.to_string(),
         context_json: r#"{"x":1}"#.to_string(),
+        worker_command: Vec::new(),
         cancellation: tokio_util::sync::CancellationToken::new(),
     }
 }

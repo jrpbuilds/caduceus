@@ -63,6 +63,7 @@ fn facts(cfg: &Config, worktree: PathBuf, binary: bool) -> RuntimeFacts {
     RuntimeFacts {
         run_id: RUN_ID.to_string(),
         target: "owner/repo#pr/9".to_string(),
+        worker_command: Vec::new(),
         worktree,
         output_dir: cfg.state_dir.join("oci-runs").join(RUN_ID).join("output"),
         daemon_id: "test-daemon".to_string(),
@@ -91,6 +92,7 @@ fn pr_spec(worktree: &Path) -> ExecutorSpec {
         worktree: worktree.to_path_buf(),
         run_id: RUN_ID.to_string(),
         context_json: "{}".to_string(),
+        worker_command: Vec::new(),
         cancellation: tokio_util::sync::CancellationToken::new(),
     }
 }

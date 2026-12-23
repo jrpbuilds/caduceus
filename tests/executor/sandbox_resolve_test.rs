@@ -326,6 +326,7 @@ fn resolves_full_canonical_environment_with_container_paths() {
         worktree: worktree.clone(),
         run_id: "run-100".to_string(),
         context_json: "{\"context\":true}".to_string(),
+        worker_command: Vec::new(),
         cancellation: tokio_util::sync::CancellationToken::new(),
     };
     let resolved = resolve(cfg.sandbox(), &runtime, &spec_input).expect("must resolve");
@@ -403,6 +404,7 @@ fn multi_line_issue_text_resolves_to_single_line_env_file() {
         worktree: worktree.clone(),
         run_id: "run-101".to_string(),
         context_json: "{}".to_string(),
+        worker_command: Vec::new(),
         cancellation: tokio_util::sync::CancellationToken::new(),
     };
     let resolved = resolve(cfg.sandbox(), &runtime, &spec_input).expect(
@@ -769,6 +771,7 @@ fn pr_target_resolves_to_pr_contract_environment_and_display_label() {
         worktree: worktree.clone(),
         run_id: "run-pr-9".to_string(),
         context_json: "{\"context\":true}".to_string(),
+        worker_command: Vec::new(),
         cancellation: tokio_util::sync::CancellationToken::new(),
     };
     let resolved = resolve(cfg.sandbox(), &runtime, &spec_input).expect("must resolve");

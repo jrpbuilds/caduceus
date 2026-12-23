@@ -216,6 +216,7 @@ fn executor_spec_surface_intact() {
         worktree: PathBuf::from("/tmp/worktree"),
         run_id: "surface-001".to_string(),
         context_json: r#"{"x":1}"#.to_string(),
+        worker_command: Vec::new(),
         cancellation: tokio_util::sync::CancellationToken::new(),
     };
 }

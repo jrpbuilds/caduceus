@@ -144,6 +144,7 @@ fn test_spec(run_id: &str) -> ExecutorSpec {
         worktree: Path::new("/tmp/worktree").to_path_buf(),
         run_id: run_id.to_string(),
         context_json: r#"{"x":1}"#.to_string(),
+        worker_command: Vec::new(),
         cancellation: CancellationToken::new(),
     }
 }

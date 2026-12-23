@@ -198,6 +198,7 @@ pub async fn probe_runtime_facts_with_daemon_id(
     Ok(RuntimeFacts {
         run_id: spec.run_id.clone(),
         target,
+        worker_command: spec.worker_command.clone(),
         worktree: spec.worktree.clone(),
         output_dir,
         daemon_id: daemon_id.to_string(),

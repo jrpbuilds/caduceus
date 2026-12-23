@@ -110,6 +110,8 @@ pub struct ExecutorSpec {
     pub run_id: String,
     /// JSON-encoded worker context.
     pub context_json: String,
+    /// Worker command argv (bridge script + args).
+    pub worker_command: Vec<String>,
     /// Cancellation token for daemon shutdown.
     pub cancellation: CancellationToken,
 }

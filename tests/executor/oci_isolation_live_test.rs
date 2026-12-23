@@ -98,6 +98,7 @@ fn executor_spec_for(
         worktree: runtime.worktree.clone(),
         run_id: runtime.run_id.clone(),
         context_json: "{}".to_string(),
+        worker_command: runtime.worker_command.clone(),
         cancellation: tokio_util::sync::CancellationToken::new(),
     }
 }
@@ -174,7 +175,7 @@ fn live_fixture(kind: GitShadowKind, container_script: &str) -> LiveFixture {
 /// timeouts, …) applied before resolution.
 fn live_fixture_with(
     kind: GitShadowKind,
-    _container_script: &str,
+    container_script: &str,
     adjust: impl FnOnce(&mut Config),
 ) -> LiveFixture {
     let (engine, engine_mode) =
@@ -228,6 +229,11 @@ fn live_fixture_with(
     let runtime = caduceus::executor::sandbox_spec::RuntimeFacts {
         run_id: run_id.to_string(),
         target: "owner/repo#1".to_string(),
+        worker_command: vec![
+            "sh".to_string(),
+            "-c".to_string(),
+            container_script.to_string(),
+        ],
         worktree: worktree.clone(),
         output_dir: cfg.state_dir.join("oci-runs").join(&run_id).join("output"),
         daemon_id: "live-test-daemon".to_string(),
@@ -959,11 +965,13 @@ fn disk_pressure_watchdog_terminates_in_flight_and_refuses_new_dispatch() {
             worktree: std::path::PathBuf::from("/tmp/worktree"),
             run_id: run_id.clone(),
             context_json: "{}".to_string(),
+            worker_command: vec!["sleep".to_string(), "3600".to_string()],
             cancellation: CancellationToken::new(),
         };
         let runtime = caduceus::executor::sandbox_spec::RuntimeFacts {
             run_id: run_id.clone(),
             target: spec.target.display(),
+            worker_command: spec.worker_command.clone(),
             worktree: worktree.clone(),
             output_dir: fx_cfg
                 .state_dir
@@ -1486,7 +1494,7 @@ fn unrestricted_not_host_live() {
 #[cfg_attr(not(env = "CADUCEUS_RUN_ISOLATION_TESTS"), ignore)]
 fn timeout_cleans_container_live() {
     let fx = live_fixture(GitShadowKind::File, "sleep 3600");
-    let harness = lifecycle_harness(&fx);
+    let harness = lifecycle_harness(&fx, vec!["sleep".to_string(), "3600".to_string()]);
     let argv = render(&harness.spec, fx.engine);
     let state: Arc<dyn OciRunState> = Arc::new(MemState::default());
     let adapter = OciAdapter::new(
@@ -1544,7 +1552,7 @@ fn timeout_cleans_container_live() {
 #[cfg_attr(not(env = "CADUCEUS_RUN_ISOLATION_TESTS"), ignore)]
 fn cancellation_cleans_container_live() {
     let fx = live_fixture(GitShadowKind::File, "sleep 3600");
-    let harness = lifecycle_harness(&fx);
+    let harness = lifecycle_harness(&fx, vec!["sleep".to_string(), "3600".to_string()]);
     let argv = render(&harness.spec, fx.engine);
     let state: Arc<dyn OciRunState> = Arc::new(MemState::default());
     let adapter = OciAdapter::new(
@@ -1634,7 +1642,7 @@ fn cancellation_cleans_container_live() {
 #[cfg_attr(not(env = "CADUCEUS_RUN_ISOLATION_TESTS"), ignore)]
 fn crash_restart_orphan_reconcile_live() {
     let fx = live_fixture(GitShadowKind::File, "sleep 3600");
-    let harness = lifecycle_harness(&fx);
+    let harness = lifecycle_harness(&fx, vec!["sleep".to_string(), "3600".to_string()]);
     let argv = render(&harness.spec, fx.engine);
     let bin = engine_binary(fx.engine);
     let state: Arc<dyn OciRunState> = Arc::new(MemState::default());
@@ -1707,7 +1715,7 @@ fn crash_restart_orphan_reconcile_live() {
 #[cfg_attr(not(env = "CADUCEUS_RUN_ISOLATION_TESTS"), ignore)]
 fn heartbeat_advances_during_run_live() {
     let fx = live_fixture(GitShadowKind::File, "sleep 3600");
-    let harness = lifecycle_harness(&fx);
+    let harness = lifecycle_harness(&fx, vec!["sleep".to_string(), "3600".to_string()]);
     let argv = render(&harness.spec, fx.engine);
     let state: Arc<dyn OciRunState> = Arc::new(MemState::default());
     let adapter = OciAdapter::new(
@@ -1998,10 +2006,11 @@ struct LifecycleHarness {
     spec_exec: caduceus::executor::ExecutorSpec,
 }
 
-fn lifecycle_harness(fx: &LiveFixture) -> LifecycleHarness {
+fn lifecycle_harness(fx: &LiveFixture, worker_command: Vec<String>) -> LifecycleHarness {
     let runtime = caduceus::executor::sandbox_spec::RuntimeFacts {
         run_id: fx.run_id.clone(),
         target: "owner/repo#1".to_string(),
+        worker_command: worker_command.clone(),
         worktree: fx.worktree.clone(),
         output_dir: fx
             .cfg
@@ -2039,6 +2048,7 @@ fn lifecycle_harness(fx: &LiveFixture) -> LifecycleHarness {
         worktree: fx.worktree.clone(),
         run_id: fx.run_id.clone(),
         context_json: "{}".to_string(),
+        worker_command,
         cancellation: CancellationToken::new(),
     };
     let spec = resolve(fx.cfg.sandbox(), &runtime, &spec_exec).expect("sandbox must resolve");
