@@ -113,8 +113,6 @@ impl WorkerBudgetsWire {
             max_tool_bytes: conv(self.max_tool_bytes, "max_tool_bytes")?,
             max_tokens: self.max_tokens,
             diet_retain_keys: conv(self.diet_retain_keys, "diet_retain_keys")?,
-            // Lab-only prototype: no envelope field, stays off.
-            coverage_nudge_prototype: false,
             coverage_token_nudge: self.coverage_token_nudge,
             saturation_clean_exit_guard: self.saturation_clean_exit_guard,
             tool_batching: self.tool_batching,
@@ -325,6 +323,7 @@ async fn run_worker_run_with(get: &dyn Fn(&str) -> Option<String>) -> CaduceusRe
         cancel: None,
         use_tools: true,
         budgets,
+        coverage_nudge_prototype: false,
         started_at: Some(Utc::now()),
         finished_at: None,
         // Prep ran host-side; timings are host-stamped at intake.

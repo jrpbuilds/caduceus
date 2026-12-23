@@ -152,17 +152,6 @@ pub struct LoopBudgets {
     /// the retained-byte bound at 80 KiB in every bucket
     /// (#746 candidate, pending the #740 adoption gate).
     pub diet_retain_keys: usize,
-    /// L2 coverage-nudge prototype switch (B3 lab soak,
-    /// CAD-111): when true, the finder loop fires a one-shot
-    /// changed-coverage inventory nudge once at least 75% of
-    /// the round budget has run, with under half of changed
-    /// files examined — the full changed set, not capture's
-    /// sampled `priority_set_size`, whose denominator differs
-    /// by design (L2 design section 2.1(2)). Lab prototype
-    /// only: production paths never set it, and firing is not
-    /// capture-recorded until the S2 landing rides its schema
-    /// bump (soak plan sections 6/8-B7).
-    pub coverage_nudge_prototype: bool,
     /// Token-keyed coverage inventory nudges (#755;
     /// production posture via `auto_review.coverage_token_nudge`
     /// at engine entry): one-shot changed-files inventory at
@@ -263,7 +252,6 @@ impl LoopBudgets {
             max_tool_bytes: bucket_tool_bytes,
             max_tokens,
             diet_retain_keys,
-            coverage_nudge_prototype: false,
             coverage_token_nudge: false,
             saturation_clean_exit_guard: false,
             tool_batching: false,
@@ -1521,6 +1509,7 @@ pub async fn run_finder_loop_with<C: ChatClient, E: ToolExecutor + 'static>(
     tools: &RepoTools,
     inputs: &FinderInputs<'_>,
     budgets: LoopBudgets,
+    coverage_nudge_prototype: bool,
     lane: &LaneDef,
     lane_index: usize,
     pool: Option<&FinderPool>,
@@ -1528,7 +1517,19 @@ pub async fn run_finder_loop_with<C: ChatClient, E: ToolExecutor + 'static>(
     batch: Option<&BatchContext<E>>,
 ) -> Result<FinderOutcome, super::LaneFailure> {
     run_finder_loop_with_taps(
-        client, model, prep, tools, inputs, budgets, lane, lane_index, pool, executor, batch, None,
+        client,
+        model,
+        prep,
+        tools,
+        inputs,
+        budgets,
+        coverage_nudge_prototype,
+        lane,
+        lane_index,
+        pool,
+        executor,
+        batch,
+        None,
     )
     .await
 }
@@ -1554,6 +1555,7 @@ pub async fn run_finder_loop_with_taps<C: ChatClient, E: ToolExecutor + 'static>
     tools: &RepoTools,
     inputs: &FinderInputs<'_>,
     budgets: LoopBudgets,
+    coverage_nudge_prototype: bool,
     lane: &LaneDef,
     lane_index: usize,
     pool: Option<&FinderPool>,
@@ -1772,10 +1774,10 @@ pub async fn run_finder_loop_with_taps<C: ChatClient, E: ToolExecutor + 'static>
         // imperative to stop searching: the anti-thrash bound
         // in design section 2.5). Off unless the lab runner
         // opts in via budgets.
-        if !coverage_nudged && budgets.coverage_nudge_prototype {
+        if !coverage_nudged && coverage_nudge_prototype {
             let examined_priority = examined_changed_count(&paths_read, &changed_paths);
             if coverage_nudge_should_fire(
-                budgets.coverage_nudge_prototype,
+                coverage_nudge_prototype,
                 coverage_nudged,
                 round,
                 budgets.max_rounds,

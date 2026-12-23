@@ -240,6 +240,7 @@ fn base_inputs(cfg: &Config) -> EngineInputs<'_> {
         cancel: None,
         use_tools: false,
         budgets: caduceus::review::engine::r#loop::LoopBudgets::default(),
+        coverage_nudge_prototype: false,
         started_at: None,
         finished_at: None,
         prep_timings: None,
