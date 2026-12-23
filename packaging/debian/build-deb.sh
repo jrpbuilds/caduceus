@@ -128,6 +128,20 @@ install -Dm0644 "$root/packaging/config.yaml" \
 install -Dm0644 "$root/README.md" "$doc_dir/README.md"
 install -Dm0644 "$root/CHANGELOG.md" "$doc_dir/CHANGELOG.md"
 install -Dm0644 "$root/packaging/README.md" "$doc_dir/README.packaging.md"
+
+# Generate the man page from the staged binary (single CLI source) so
+# the shipped caduceus.1 always matches the shipped executable.
+mkdir -p "$stage/usr/share/man/man1"
+man_page="$stage/usr/share/man/man1/caduceus.1"
+if ! "$stage/usr/bin/caduceus" --generate-man > "$man_page"; then
+    echo "error: failed to generate man page from staged binary" >&2
+    exit 1
+fi
+if [ ! -s "$man_page" ]; then
+    echo "error: generated man page is empty" >&2
+    exit 1
+fi
+chmod 0644 "$man_page"
 {
     echo "Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/"
     echo "Upstream-Name: caduceus"
