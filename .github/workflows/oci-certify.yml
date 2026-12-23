@@ -135,9 +135,9 @@ jobs:
         run: |
           set -euo pipefail
           docker build --pull \
-            -f plugin-assets/worker-reference-image/Containerfile \
+            -f oci-images/worker-reference-image/Containerfile \
             -t caduceus-worker-reference:ci \
-            plugin-assets/worker-reference-image
+            oci-images/worker-reference-image
           docker run -d -p 127.0.0.1:5000:5000 --name ci-registry registry:2
           docker tag caduceus-worker-reference:ci \
             127.0.0.1:5000/caduceus-worker-reference:ci

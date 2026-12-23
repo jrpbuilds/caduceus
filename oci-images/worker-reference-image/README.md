@@ -67,9 +67,9 @@ script is reachable at its fixed path.
 
 ```sh
 docker build --pull \
-  -f plugin-assets/worker-reference-image/Containerfile \
+  -f oci-images/worker-reference-image/Containerfile \
   -t caduceus-worker-reference:local \
-  plugin-assets/worker-reference-image
+  oci-images/worker-reference-image
 ```
 
 CI builds the same image locally and runs the contract smoke in the
@@ -93,7 +93,7 @@ from `docker buildx imagetools inspect`:
 epoch="${SOURCE_DATE_EPOCH:-$(git log -1 --format=%ct)}"
 created="$(date -u -d "@$epoch" +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || date -u -r "$epoch" +%Y-%m-%dT%H:%M:%SZ)"
 docker buildx build --platform linux/amd64 --provenance mode=max \
-  -f plugin-assets/worker-reference-image/Containerfile \
+  -f oci-images/worker-reference-image/Containerfile \
   --annotation org.opencontainers.image.created="$created" \
   --annotation org.opencontainers.image.version=<version> \
   --annotation org.opencontainers.image.revision=<full-source-sha> \
@@ -105,7 +105,7 @@ docker buildx build --platform linux/amd64 --provenance mode=max \
   --annotation org.opencontainers.image.licenses=MIT \
   -t ghcr.io/jrpbuilds/caduceus-worker-reference:<version> \
   -t ghcr.io/jrpbuilds/caduceus-worker-reference:latest \
-  --push plugin-assets/worker-reference-image
+  --push oci-images/worker-reference-image
 ```
 
 Use `unknown` for the revision annotation on a purely local
