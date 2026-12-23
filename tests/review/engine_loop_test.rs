@@ -3016,6 +3016,49 @@ async fn coverage_token_nudges_fire_at_35_and_65_percent() {
     assert!(!stats.saturation_guard_fired);
 }
 
+#[tokio::test]
+async fn coverage_token_nudges_jump_past_both_thresholds_fire_only_65() {
+    // Gen-1 #1011 warning: a first evaluation already past 65%
+    // must consume the 35% threshold (mirrors the 50/80 pair);
+    // otherwise the 35% inventory fires late on the next round
+    // with stale "35% used" wording at >=65% actual usage.
+    let root = tempdir("loop-coverage-token-nudge-jump");
+    let h = harness(&root).await;
+    let prep = prep_for(&h).await;
+    let client = FakeClient::laned(
+        vec![
+            tool_response_with_usage("c1", "search", r#"{"pattern":"alpha"}"#, 400_000),
+            tool_response_with_usage("c2", "search", r#"{"pattern":"beta"}"#, 5_000),
+            json_response(FINDING_JSON),
+        ],
+        vec![],
+        vec![],
+        vec![verifier_confirmed()],
+    );
+    let budgets = LoopBudgets {
+        max_rounds: 16,
+        max_tokens: 500_000,
+        coverage_token_nudge: true,
+        ..LoopBudgets::default()
+    };
+    let (result, capture) = run_engine(&client, &prep, &h.tools, &inputs(&h.cfg, budgets))
+        .await
+        .expect("jump completion succeeds");
+    let review = result.review.expect("review");
+    assert_eq!(review.findings.len(), 1);
+    assert_eq!(
+        coverage_inventory_messages(&client),
+        1,
+        "only the 65% inventory may fire when tokens jump past both thresholds"
+    );
+    let stats = correctness_stats(&capture);
+    assert!(stats.coverage_token_nudge_65_fired);
+    assert!(
+        !stats.coverage_token_nudge_35_fired,
+        "35% threshold is consumed by the 65% fire"
+    );
+}
+
 /// #755: the saturation guard refuses a first clean exit when
 /// coverage is under half the changed set and evidence is
 /// still growing — one inventory nudge, then the loop

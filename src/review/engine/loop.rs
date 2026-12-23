@@ -1745,6 +1745,11 @@ pub async fn run_finder_loop_with_taps<C: ChatClient, E: ToolExecutor + 'static>
                         cov_token_nudged_35 = true;
                         taps.coverage_token_nudge_35_fired = true;
                     } else {
+                        // A 65% fire consumes the 35% threshold
+                        // too (mirrors the 50/80 pair above): a
+                        // token jump past both must not emit the
+                        // 35% inventory late with stale wording.
+                        cov_token_nudged_35 = true;
                         cov_token_nudged_65 = true;
                         taps.coverage_token_nudge_65_fired = true;
                     }
