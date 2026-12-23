@@ -12,7 +12,6 @@ use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 
 use caduceus::error::CaduceusError;
-use caduceus::finalize::dry_run_archive::write_atomic;
 use caduceus::issue::IssueKey;
 use caduceus::worker::prompt::write_prompt;
 use caduceus::worker::{parse_result_file, WorkerResult, WorkerStatus};
@@ -148,24 +147,4 @@ fn worker_result_read_rejects_trailing_symlink() {
         parse_result_file(&link, &sample_issue()),
         "worker result trailing symlink",
     );
-}
-
-#[test]
-fn dry_run_report_write_rejects_trailing_symlink() {
-    let dir = tempdir().expect("tempdir");
-    let real = dir.path().join("REAL.report");
-    write_file(&real, b"before");
-    let before = fs::read(&real).expect("read target snapshot");
-    let link = dir.path().join("report");
-    symlink(&real, &link).expect("dry-run report symlink");
-
-    // The temporary name includes nanoseconds and cannot be planted
-    // deterministically. A successful rename replaces the final symlink
-    // rather than following it, so the linked target must remain unchanged.
-    match write_atomic(&link, b"x") {
-        Err(err) => eprintln!("{err:?}"),
-        Ok(()) => {
-            assert_eq!(fs::read(&real).expect("read target"), before);
-        }
-    }
 }

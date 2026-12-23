@@ -83,10 +83,6 @@ name = "concurrent_workers_test"
 path = "tests/scheduler/concurrent_workers_test.rs"
 
 [[test]]
-name = "max_issues_per_tick_test"
-path = "tests/scheduler/max_issues_per_tick_test.rs"
-
-[[test]]
 name = "circuit_test"
 path = "tests/scheduler/circuit_test.rs"
 
@@ -251,10 +247,6 @@ name = "tick_dispatch_test"
 path = "tests/daemon/tick_dispatch_test.rs"
 
 [[test]]
-name = "per_claim_test"
-path = "tests/daemon/per_claim_test.rs"
-
-[[test]]
 name = "oci_run_test"
 path = "tests/state/oci_run_test.rs"
 
@@ -379,6 +371,10 @@ name = "tick_test"
 path = "tests/daemon/tick_test.rs"
 
 [[test]]
+name = "p6_2_disposition_test"
+path = "tests/daemon/p6_2_disposition_test.rs"
+
+[[test]]
 name = "status_test"
 path = "tests/daemon/status_test.rs"
 
@@ -447,16 +443,8 @@ name = "checkpoint_crash_matrix_test"
 path = "tests/state/checkpoint_crash_matrix_test.rs"
 
 [[test]]
-name = "checkpoint_recovery_test"
-path = "tests/state/checkpoint_recovery_test.rs"
-
-[[test]]
 name = "checkpoints_unit_test"
 path = "tests/state/checkpoints_unit_test.rs"
-
-[[test]]
-name = "investigation_checkpoint_recovery_test"
-path = "tests/state/investigation_checkpoint_recovery_test.rs"
 
 [[test]]
 name = "claim_test"
@@ -751,10 +739,6 @@ name = "error_classify_test"
 path = "tests/infra/error_classify_test.rs"
 
 [[test]]
-name = "worker_archive_test"
-path = "tests/worker/worker_archive_test.rs"
-
-[[test]]
 name = "worker_env_test"
 path = "tests/worker/worker_env_test.rs"
 
@@ -835,32 +819,12 @@ name = "context_inline_test"
 path = "tests/worker/context_inline_test.rs"
 
 [[test]]
-name = "commit_test"
-path = "tests/github/commit_test.rs"
-
-[[test]]
-name = "finalize_commit_test"
-path = "tests/finalize/commit_test.rs"
-
-[[test]]
-name = "finalize_reconcile_test"
-path = "tests/finalize/reconcile_test.rs"
-
-[[test]]
 name = "context_test"
 path = "tests/github/context_test.rs"
 
 [[test]]
 name = "discovery_pagination_test"
 path = "tests/github/discovery_pagination_test.rs"
-
-[[test]]
-name = "dry_run_test"
-path = "tests/github/dry_run_test.rs"
-
-[[test]]
-name = "failure_investigation_test"
-path = "tests/github/failure_investigation_test.rs"
 
 [[test]]
 name = "github_client_test"
@@ -907,24 +871,8 @@ name = "token_resolution_test"
 path = "tests/github/token_resolution_test.rs"
 
 [[test]]
-name = "issue_close_test"
-path = "tests/github/issue_close_test.rs"
-
-[[test]]
 name = "issue_detail_test"
 path = "tests/github/issue_detail_test.rs"
-
-[[test]]
-name = "issue_poll_test"
-path = "tests/github/issue_poll_test.rs"
-
-[[test]]
-name = "pr_body_test"
-path = "tests/github/pr_body_test.rs"
-
-[[test]]
-name = "pr_test"
-path = "tests/github/pr_test.rs"
 
 [[test]]
 name = "pr_wire_test"
@@ -943,24 +891,12 @@ name = "prompt_test"
 path = "tests/github/prompt_test.rs"
 
 [[test]]
-name = "push_test"
-path = "tests/github/push_test.rs"
-
-[[test]]
 name = "rate_limit_test"
 path = "tests/github/rate_limit_test.rs"
 
 [[test]]
-name = "verify_test"
-path = "tests/github/verify_test.rs"
-
-[[test]]
 name = "voice_rule_test"
 path = "tests/github/voice_rule_test.rs"
-
-[[test]]
-name = "remove_label_test"
-path = "tests/github/remove_label_test.rs"
 
 [[test]]
 name = "integration_scenarios"
@@ -977,14 +913,6 @@ path = "tests/integration/canary_gate_test.rs"
 [[test]]
 name = "integration_test"
 path = "tests/integration/integration_test.rs"
-
-[[test]]
-name = "finalize_pr_number_test"
-path = "tests/integration/finalize_pr_number_test.rs"
-
-[[test]]
-name = "code_pre_pr_checkpoint_recovery_test"
-path = "tests/integration/code_pre_pr_checkpoint_recovery_test.rs"
 
 [[test]]
 name = "docs_contract_test"
@@ -1015,16 +943,8 @@ name = "readiness_test"
 path = "tests/readiness_test.rs"
 
 [[test]]
-name = "awaiting_review_test"
-path = "tests/daemon/awaiting_review_test.rs"
-
-[[test]]
 name = "orchestration_active_run_inline_test"
 path = "tests/daemon/orchestration_active_run_inline_test.rs"
-
-[[test]]
-name = "idle304_integration_test"
-path = "tests/daemon/idle304_integration_test.rs"
 
 [[test]]
 name = "process_identity_test"

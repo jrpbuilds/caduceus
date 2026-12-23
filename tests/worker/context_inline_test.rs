@@ -10,7 +10,6 @@ use caduceus::github::issue::{IssueComment, IssueEvent};
 use caduceus::infra::config::Config;
 use caduceus::{IssueDetail, IssueKey};
 use chrono::Utc;
-use regex::Regex;
 
 fn sample_detail() -> IssueDetail {
     use chrono::TimeZone;
@@ -261,43 +260,9 @@ fn events_truncated_when_oversized() {
 }
 
 #[test]
-fn ignore_pattern_excludes_allowlisted_author() {
-    // The contract is: a comment is trusted only if the
-    // author is in `feedback_author_allowlist` AND not
-    // matched by any ignore regex. An author in the
-    // allowlist but also matched by an ignore regex must
-    // not appear in `trusted_comments`.
-    let mut detail = sample_detail();
-    detail.comments.push(IssueComment {
-        author: "bot-account".to_string(),
-        body: "spammy".to_string(),
-        created_at: chrono::Utc::now() + chrono::Duration::seconds(2),
-    });
-    // Compile a regex that matches `bot-account`.
-    let mut cfg = trusted_config("bot-account");
-    let re = Regex::new("bot-.*").expect("valid regex");
-    cfg.compiled_ignore_patterns = vec![re];
-    let ctx = build_context(BuildInputs {
-        config: &cfg,
-        detail: &detail,
-    })
-    .expect("build");
-    // bot-account's comment must not appear in
-    // trusted_comments because the ignore regex matched it.
-    assert!(
-        !ctx.trusted_comments
-            .iter()
-            .any(|c| c.author == "bot-account"),
-        "ignore regex must exclude author from trusted_comments"
-    );
-    // But it still appears in `comments` (filter, not partition).
-    assert!(ctx.comments.iter().any(|c| c.author == "bot-account"));
-}
-
-#[test]
 fn invalid_regex_is_rejected_at_config_time() {
     // Use the full config-from-raw path with an explicit
-    // worker command so validation reaches regex checks.
+    // worker command so validation reaches the P6-2 intercept.
     let raw_config = caduceus::infra::config::RawConfig {
         comment_ignore_patterns: Some(vec!["[invalid".to_string()]),
         worker_command: Some(vec!["python3".to_string(), "bridge.py".to_string()]),
@@ -309,31 +274,10 @@ fn invalid_regex_is_rejected_at_config_time() {
     let err = caduceus::infra::config::Config::from_raw(raw_config, &ctx_holder)
         .expect_err("must reject");
     let msg = format!("{err:?}");
+    // P6-2 (#956): the key is deleted; its presence hard-fails
+    // with the named migration message (never a regex compile).
     assert!(
-        msg.contains("invalid regex") || msg.contains("comment_ignore_patterns"),
-        "expected regex error, got: {msg}"
+        msg.contains("comment_ignore_patterns: removed"),
+        "expected removed-key error, got: {msg}"
     );
-}
-
-#[test]
-fn comment_ignore_regex_in_json_documents_correct_field() {
-    // End-to-end: a regex that compiles correctly is
-    // reflected in the JSON document; the contract says
-    // the *compiled* regexes are used at fetch time, and
-    // here at build time we apply them again to filter
-    // `trusted_comments`. An invalid regex is a config
-    // error, never silently dropped.
-    let detail = sample_detail();
-    let mut cfg = trusted_config("alice");
-    // Manually attach a compiled regex that matches alice.
-    let re = Regex::new("^alice$").unwrap();
-    cfg.compiled_ignore_patterns = vec![re];
-    let ctx = build_context(BuildInputs {
-        config: &cfg,
-        detail: &detail,
-    })
-    .expect("build");
-    // alice's comment is matched by `^alice$`, so it must
-    // not appear in trusted_comments.
-    assert!(!ctx.trusted_comments.iter().any(|c| c.author == "alice"));
 }

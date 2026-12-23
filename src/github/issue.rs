@@ -121,8 +121,7 @@ pub struct IssueDetail {
     pub labels: Vec<String>,
     pub comments: Vec<IssueComment>,
     /// Comments from authors who pass the configured
-    /// `feedback_author_allowlist` (or who are not matched by
-    /// any `comment_ignore_patterns`). Filtered server-side by
+    /// `feedback_author_allowlist`. Filtered server-side by
     /// the daemon, not by the wire format.
     pub trusted_comments: Vec<IssueComment>,
     /// Label events extracted from the timeline in chronological

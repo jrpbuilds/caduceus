@@ -13,7 +13,7 @@
 //! suite; this file pins the per-tick controller's
 //! decision logic against deterministic local fixtures.
 
-use caduceus::config::{Config, LoadContext, RawConfig};
+use caduceus::config::{AutoReviewConfig, Config, LoadContext, PublicationMode, RawConfig};
 use caduceus::error::CaduceusError;
 use caduceus::meta::TickOutcome;
 use caduceus::orchestration::FailureClass;
@@ -284,6 +284,30 @@ use chrono::Utc;
 use tokio_util::sync::CancellationToken;
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
+
+fn ar_config(enabled: bool) -> AutoReviewConfig {
+    AutoReviewConfig {
+        show_spend: false,
+        tool_batching: false,
+        checks_enabled: true,
+        min_display_confidence: None,
+        enabled,
+        draft_pull_requests: false,
+        rerun_command: "/caduceus review".to_string(),
+        fork_policy: None,
+        publication_mode: PublicationMode::Update,
+        engine: caduceus::config::ReviewEngine::Oci,
+        require_ci_pass: false,
+        cancel_if_merged: true,
+        merge_poll_interval_seconds: 30,
+        token_ceiling: 6_000_000,
+        budget_preset: caduceus::infra::config::BudgetPreset::Recommended,
+        limits: caduceus::infra::config::ExpertLimits::default(),
+        usd_ceiling_micro: None,
+        usd_rates: Default::default(),
+        usd_rate_sources: Default::default(),
+    }
+}
 
 fn tick_config(
     base: &Path,
@@ -1089,14 +1113,14 @@ async fn successful_tick_projects_next_allowed_poll_one_interval_ahead() {
 }
 
 #[tokio::test]
-async fn tick_inner_poll_mode_retains_inflight_across_iterations() {
-    // Loop mode retention: a task already in the shared JoinSet must
-    // survive a poll-mode iteration untouched (not drained), and a
-    // later iteration must dispatch new work alongside it. The
+async fn tick_inner_retains_carried_task_and_disposes_issue_entries() {
+    // Loop-mode retention + P6-2 disposition: a task already in the
+    // shared JoinSet must survive iterations untouched (not drained),
+    // while enqueued issue entries are terminally skipped with the
+    // P6-2 reason — no worker is dispatched for them any more. The
     // carried task is a sentinel-blocked async task injected
-    // directly into the set; the dispatched worker may fail fast
-    // downstream (mock GitHub), which is fine — the assertions are
-    // on set membership + the entry having been claimed.
+    // directly into the set; the assertions are on set membership +
+    // the entries' Phases.
     let base = tempfile::Builder::new()
         .prefix("caduceus-tick-retain-")
         .tempdir_in(std::env::current_dir().unwrap())
@@ -1220,7 +1244,25 @@ async fn tick_inner_poll_mode_retains_inflight_across_iterations() {
         !carried_done.load(std::sync::atomic::Ordering::SeqCst),
         "carried task still running after iteration 1: {first:?}"
     );
-    assert_eq!(set.len(), 2, "carried task + dispatched worker retained");
+    assert_eq!(
+        set.len(),
+        1,
+        "carried task retained; no issue worker dispatched"
+    );
+    let snap = store.snapshot().expect("snapshot after iteration 1");
+    let e1 = snap.entry(&key1).expect("issue 1 entry");
+    assert_eq!(
+        e1.phase,
+        caduceus::queue::Phase::Skipped,
+        "issue 1 terminally skipped by P6-2 disposition"
+    );
+    assert!(
+        e1.last_error
+            .as_deref()
+            .is_some_and(|e| e.contains("ticket work removed in 3.0 (Phase 6 P6-2)")),
+        "issue 1 reason recorded: {:?}",
+        e1.last_error
+    );
 
     store
         .enqueue(&key2, caduceus::queue::TicketType::Code, false)
@@ -1244,10 +1286,17 @@ async fn tick_inner_poll_mode_retains_inflight_across_iterations() {
         !carried_done.load(std::sync::atomic::Ordering::SeqCst),
         "carried task still running after iteration 2: {second:?}"
     );
-    assert!(
-        set.len() >= 2,
-        "second iteration dispatched alongside carried task: len={}",
-        set.len()
+    assert_eq!(
+        set.len(),
+        1,
+        "carried task still retained; no worker dispatched for issue 2"
+    );
+    let snap = store.snapshot().expect("snapshot after iteration 2");
+    let e2 = snap.entry(&key2).expect("issue 2 entry");
+    assert_eq!(
+        e2.phase,
+        caduceus::queue::Phase::Skipped,
+        "issue 2 terminally skipped by P6-2 disposition"
     );
 
     std::fs::write(&sentinel, "").expect("release carried task");
@@ -1256,7 +1305,10 @@ async fn tick_inner_poll_mode_retains_inflight_across_iterations() {
         let _ = joined.expect("worker task did not panic");
         finished += 1;
     }
-    assert!(finished >= 2, "all spawned tasks drained: {finished}");
+    assert_eq!(
+        finished, 1,
+        "only the carried task was ever spawned: {finished}"
+    );
     assert!(
         carried_done.load(std::sync::atomic::Ordering::SeqCst),
         "carried task completed after release"
@@ -1410,7 +1462,8 @@ async fn run_with_config_long_lived_exits_after_error_window() {
     // #801: the long-lived loop's continuous-error bound is
     // wall-clock (60min on `services.clock`), not a tick
     // count. Phase 1: a plain transient 500 fails every
-    // tick at poll=1; after >30 consecutive errors (the old
+    // tick at poll=1 (repository-discovery API: no watched repos
+    // configured, so every tick paginates /user/repos); after >30
     // tick-count bound) the loop must STILL be alive inside
     // the window. Phase 2: the fake clock jumps past 60min
     // and the next error exits Err so the
@@ -1420,12 +1473,12 @@ async fn run_with_config_long_lived_exits_after_error_window() {
         .tempdir_in(std::env::current_dir().unwrap())
         .expect("tempdir");
     let root = base.path();
-    let mut cfg = tick_config(root, vec!["owner/r".to_string()], None, None);
+    let mut cfg = tick_config(root, vec![], None, None);
     cfg.poll_interval_seconds = 1;
 
     let server = MockServer::start().await;
     Mock::given(method("GET"))
-        .and(path("/repos/owner/r/issues"))
+        .and(path("/user/repos"))
         .respond_with(
             ResponseTemplate::new(500)
                 .set_body_json(serde_json::json!({"message": "internal server error"})),
@@ -1477,7 +1530,7 @@ async fn run_with_config_long_lived_exits_after_error_window() {
                 let requests = server.received_requests().await.unwrap_or_default();
                 let polls = requests
                     .iter()
-                    .filter(|r| r.url.path() == "/repos/owner/r/issues")
+                    .filter(|r| r.url.path() == "/user/repos")
                     .count();
                 if polls > 30 {
                     break;
@@ -1870,10 +1923,11 @@ async fn run_with_config_long_lived_survives_secondary_rate_limit_403() {
     let root = base.path();
     let mut cfg = tick_config(root, vec!["owner/r".to_string()], None, None);
     cfg.poll_interval_seconds = 1;
+    cfg.auto_review = Some(ar_config(true));
 
     let server = MockServer::start().await;
     Mock::given(method("GET"))
-        .and(path("/repos/owner/r/issues"))
+        .and(path("/repos/owner/r/pulls"))
         .respond_with(
             ResponseTemplate::new(403)
                 .insert_header("Retry-After", "120")
@@ -1927,7 +1981,7 @@ async fn run_with_config_long_lived_survives_secondary_rate_limit_403() {
                 let requests = server.received_requests().await.unwrap_or_default();
                 let polls = requests
                     .iter()
-                    .filter(|r| r.url.path() == "/repos/owner/r/issues")
+                    .filter(|r| r.url.path() == "/repos/owner/r/pulls")
                     .count();
                 if polls >= 2 {
                     break;
@@ -1953,7 +2007,7 @@ async fn run_with_config_long_lived_survives_secondary_rate_limit_403() {
                 let requests = server.received_requests().await.unwrap_or_default();
                 let polls = requests
                     .iter()
-                    .filter(|r| r.url.path() == "/repos/owner/r/issues")
+                    .filter(|r| r.url.path() == "/repos/owner/r/pulls")
                     .count();
                 if polls >= 3 {
                     break;
@@ -1980,7 +2034,7 @@ async fn run_with_config_long_lived_survives_secondary_rate_limit_403() {
             let requests = server.received_requests().await.unwrap_or_default();
             let polls = requests
                 .iter()
-                .filter(|r| r.url.path() == "/repos/owner/r/issues")
+                .filter(|r| r.url.path() == "/repos/owner/r/pulls")
                 .count();
             (outcome, polls)
         })

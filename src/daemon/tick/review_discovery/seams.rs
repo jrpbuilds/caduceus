@@ -22,8 +22,7 @@ use super::types::{HeldShas, ReviewDiscoveryStats, RowDecision};
 use super::ForkRemoteResolver;
 use super::{admit_target, classify_discovery_row};
 
-/// Public test seam: mirrors
-/// `poll_awaiting_review_entries_for_tests`. Same body as
+/// Public test seam for the review step. Same body as
 /// `poll_review_step` with the circuit disabled (`None`) and a
 /// fresh empty list cache — preserves the pre-#455 signature.
 pub async fn poll_review_step_for_tests(

@@ -1,7 +1,7 @@
 //! Claim-side review dispatch.
 //!
-//! [`run_review_claim`] is the review counterpart of `run_claim`
-//! (`src/daemon/tick/per_claim.rs`): the step-6 drain loop
+//! [`run_review_claim`] is the review-claim drain entry point:
+//! the step-6 drain loop
 //! (`src/daemon/tick/mod.rs`) claims review entries via
 //! `ReviewStore::acquire_next_review` and spawns this function. It
 //! operates on a [`ClaimedReview`] + [`ReviewRunGuard`] — never on

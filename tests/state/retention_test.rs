@@ -830,47 +830,6 @@ fn oci_ceiling_prunes_oldest_dirs_and_reports_unmet_over_fresh() {
     let _ = fs::remove_dir_all(&d);
 }
 
-#[tokio::test]
-async fn attic_ceiling_prunes_oldest_and_respects_fresh_floor() {
-    let d = dir();
-    let mut cfg = caduceus::config::Config::test_defaults(&d);
-    let attic = cfg.state_dir.join("attic");
-    let mut archives = Vec::new();
-    for i in 0..4u64 {
-        archives.push(sized_file(
-            &attic.join(format!("owner-repo-1-run-{i}-1000.tar")),
-            100,
-            days_ago(2 + i),
-        ));
-    }
-    let fresh = sized_file(
-        &attic.join("owner-repo-1-run-fresh-1000.tar"),
-        100,
-        SystemTime::now(),
-    );
-    cfg.attic_bytes_ceiling = 250;
-
-    let outcome = caduceus::worktree::attic::sweep(&cfg)
-        .await
-        .expect("attic sweep");
-    assert_eq!(outcome.pruned_files, 3, "three oldest archives pruned");
-    assert_eq!(outcome.pruned_bytes, 300);
-    assert_eq!(outcome.ceiling_unmet_bytes, 0);
-    assert!(archives[0].exists(), "newest aged archive kept");
-    assert!(fresh.exists(), "fresh archive survives");
-
-    // Ceiling below the fresh archive alone: honest unmet report.
-    cfg.attic_bytes_ceiling = 50;
-    let outcome = caduceus::worktree::attic::sweep(&cfg)
-        .await
-        .expect("attic sweep again");
-    assert_eq!(outcome.pruned_files, 1, "last aged archive pruned");
-    assert_eq!(outcome.ceiling_unmet_bytes, 50);
-    assert!(fresh.exists(), "fresh archive still protected");
-
-    let _ = fs::remove_dir_all(&d);
-}
-
 #[test]
 fn disk_class_usage_counts_only_governed_files() {
     let d = dir();
