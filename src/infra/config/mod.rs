@@ -16,14 +16,9 @@
 //!
 //! Public field list, semantics, and defaults are pinned here —
 //! every field documented must be present.
-//!
-//! `git_author_name` and `git_author_email` are optional `String` keys in the
-//! `caduceus:` block. An absent or empty value falls through to host git
-//! config and then the last-resort daemon identity.
 
 use std::path::{Path, PathBuf};
 
-use regex::Regex;
 use serde::{Deserialize, Serialize};
 
 use crate::executor::SandboxEngine;
@@ -309,8 +304,6 @@ pub const DEFAULT_REVIEW_HISTORY_RETENTION_DAYS: u64 = 90;
 pub const DEFAULT_STALE_RUN_HOURS: u64 = 1;
 pub const DEFAULT_WORKTREE_GC_OLDER_THAN_DAYS: u64 = 1;
 pub const DEFAULT_WORKTREE_GC_DISABLED: bool = false;
-pub const DEFAULT_ARCHIVE_ON_RETRY: bool = false;
-pub const DEFAULT_ATTIC_RETENTION_DAYS: u64 = 30;
 /// Default byte ceiling for worker transcripts/results/previews/
 /// heartbeats under `<state_dir>/runs/`. Retention deletes
 /// oldest-first past this bound; `0` disables the ceiling (age
@@ -327,31 +320,6 @@ pub const DEFAULT_OCI_RUN_BYTES_CEILING: u64 = 2 * 1024 * 1024 * 1024;
 pub const DEFAULT_ATTIC_BYTES_CEILING: u64 = 2 * 1024 * 1024 * 1024;
 pub const DEFAULT_MAX_RETRIES_PER_ISSUE: u32 = 3;
 pub const DEFAULT_RETRY_BACKOFF_SECONDS: u64 = 300;
-pub const DEFAULT_TICKET_LABEL_CODE: &str = "autofix";
-
-/// Legacy emoji trigger-label values accepted at config-read time.
-/// Exact match only; no trimming, no case-folding. A value in this map
-/// is translated to its canonical replacement and a one-time notice is
-/// emitted. See docs/architecture/auto-review.md §12.
-pub const LEGACY_TICKET_LABEL_TRANSLATIONS: &[(&str, &str)] = &[("🤖 auto-fix", "autofix")];
-
-/// Translate explicitly-configured legacy emoji trigger labels to the
-/// canonical names at read time. Exact match only; any other
-/// value passes through untouched. Emits a one-time warn per translated
-/// field so operators know to update their config file.
-fn translate_legacy_ticket_labels(code: &mut String) {
-    for (legacy, canonical) in LEGACY_TICKET_LABEL_TRANSLATIONS {
-        if code.as_str() == *legacy {
-            tracing::warn!(
-                from = legacy,
-                to = canonical,
-                "legacy emoji ticket_label_code translated at read time; \
-                 update the config file to the canonical label"
-            );
-            *code = canonical.to_string();
-        }
-    }
-}
 
 pub const DEFAULT_API_BASE: &str = "https://api.github.com";
 pub const DEFAULT_WORKER_PARALLELISM: u32 = 1;
@@ -365,14 +333,7 @@ pub const DEFAULT_WORKER_PARALLELISM: u32 = 1;
 /// revision running twice).
 pub const DEFAULT_PER_REPO_PARALLELISM: u32 = 1;
 /// Multiplier applied to `worker_parallelism` to derive the default
-/// `max_issues_per_tick` cap. Bounded but generous — a tick with
-/// `worker_parallelism: N` processes up to `N * 4` issues, leaving
-/// the rest for the next tick.
-pub const DEFAULT_MAX_ISSUES_PER_TICK_MULTIPLIER: u32 = 4;
-/// Multiplier applied to `worker_parallelism` to derive the default
-/// `max_reviews_per_tick` admission budget. Deliberately a
-/// separate constant from `DEFAULT_MAX_ISSUES_PER_TICK_MULTIPLIER`
-/// so the two budgets can diverge without cross-talk.
+/// `max_reviews_per_tick` admission budget.
 pub const DEFAULT_MAX_REVIEWS_PER_TICK_MULTIPLIER: u32 = 4;
 pub const DEFAULT_SCHEDULER_LEASE_TTL_SECONDS: u64 = 60;
 pub const DEFAULT_WORKER_LEASE_TTL_SECONDS: u64 = 600;
@@ -987,21 +948,9 @@ pub struct Config {
     /// Disables the daemon's automatic worktree GC step entirely.
     /// Default `false`.
     pub worktree_gc_disabled: bool,
-    /// Whether to archive a failed run's working tree to the attic
-    /// before removing it on retry. Default `false`.
-    pub archive_on_retry: bool,
-    /// Maximum age of archived working trees in the daemon's attic
-    /// before they are eligible for automatic pruning. Default 30.
-    pub attic_retention_days: u64,
     pub max_retries_per_issue: u32,
     pub retry_backoff_seconds: u64,
-    pub ticket_label_code: String,
-    /// Whether to remove the trigger label from an issue once the
-    /// run reaches a terminal-success state. Default `true`; set to
-    /// `false` to keep the label for manual visibility.
-    pub remove_label_on_completion: bool,
     pub feedback_author_allowlist: Vec<String>,
-    pub comment_ignore_patterns: Vec<String>,
     pub comment_forbidden_strings: Vec<String>,
     pub worker_env_allowlist: Vec<String>,
     pub github_token: Option<String>,
@@ -1016,8 +965,6 @@ pub struct Config {
     /// block is configured. Takes precedence over the static token
     /// chain (see `resolve_auth_plan`).
     pub github_app: Option<GitHubAppConfig>,
-    pub git_author_name: Option<String>,
-    pub git_author_email: Option<String>,
     pub api_base: String,
     pub dry_run: bool,
     /// Maximum number of concurrent worker processes across all
@@ -1044,28 +991,14 @@ pub struct Config {
     /// the worker lease and the pool's per-target lock.
     /// Must be `> 0`.
     pub per_repo_parallelism: u32,
-    /// Maximum number of queue entries a single tick will claim
-    /// before returning. `0` means unbounded — the
-    /// earlier drain-the-queue behavior. Default
-    /// `worker_parallelism * 4`, so unbounded is never accidental.
-    /// The JoinSet drain still runs to completion on tick exit;
-    /// this cap only stops claiming new entries and keeps
-    /// `contract/SCHED-001` (bounded single-host concurrency)
-    /// bounded across a long cron tick.
-    pub max_issues_per_tick: u32,
     /// Per-tick admission budget for Auto Review targets — the
-    /// maximum number of new PR head revisions a single tick admits
-    ///. Sibling of `max_issues_per_tick`. `0` means
-    /// unbounded. Default `worker_parallelism * 4`. Consumed by the
-    /// PR discovery step; schema owned here.
+    /// maximum number of new PR head revisions a single tick admits.
+    /// `0` means unbounded. Default `worker_parallelism * 4`.
+    /// Consumed by the PR discovery step; schema owned here.
     pub max_reviews_per_tick: u32,
     /// Maximum number of pages to follow during paginated API
     /// discovery. Default 20.
     pub discovery_max_pages: u32,
-    /// Compiled regexes for `comment_ignore_patterns`. Populated by
-    /// [`Config::from_raw`]; not part of the YAML schema.
-    #[serde(skip)]
-    pub compiled_ignore_patterns: Vec<Regex>,
     /// TTL in seconds for scheduler leases. Default 60.
     pub scheduler_lease_ttl_seconds: u64,
     /// TTL in seconds for the per-repo worker lease enforced by
@@ -1295,13 +1228,20 @@ pub struct RawConfig {
     pub stale_run_hours: Option<u64>,
     pub worktree_gc_older_than_days: Option<u64>,
     pub worktree_gc_disabled: Option<bool>,
+    /// P6-2 intercept carrier (never resolved): presence hard-fails
+    /// load with the named migration message. Removed by the P6-6
+    /// sweep.
     pub archive_on_retry: Option<bool>,
+    /// P6-2 intercept carrier (never resolved); see `archive_on_retry`.
     pub attic_retention_days: Option<u64>,
     pub max_retries_per_issue: Option<u32>,
     pub retry_backoff_seconds: Option<u64>,
+    /// P6-2 intercept carrier (never resolved); see `archive_on_retry`.
     pub ticket_label_code: Option<String>,
+    /// P6-2 intercept carrier (never resolved); see `archive_on_retry`.
     pub remove_label_on_completion: Option<bool>,
     pub feedback_author_allowlist: Option<Vec<String>>,
+    /// P6-2 intercept carrier (never resolved); see `archive_on_retry`.
     pub comment_ignore_patterns: Option<Vec<String>>,
     pub comment_forbidden_strings: Option<Vec<String>>,
     pub worker_env_allowlist: Option<Vec<String>>,
@@ -1313,12 +1253,14 @@ pub struct RawConfig {
     pub github_token: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub github_app: Option<RawGitHubAppConfig>,
+    /// P6-2 intercept carriers (never resolved); see `archive_on_retry`.
     pub git_author_name: Option<String>,
     pub git_author_email: Option<String>,
     pub api_base: Option<String>,
     pub dry_run: Option<bool>,
     pub worker_parallelism: Option<u32>,
     pub per_repo_parallelism: Option<u32>,
+    /// P6-2 intercept carrier (never resolved); see `archive_on_retry`.
     pub max_issues_per_tick: Option<u32>,
     pub max_reviews_per_tick: Option<u32>,
     pub discovery_max_pages: Option<u32>,
@@ -1536,6 +1478,35 @@ impl Config {
             errors.push(GITHUB_TOKEN_RUNG_REMOVED_MESSAGE.to_string());
         }
 
+        // Phase 6 P6-2 (#956): the ticket-work keys were deleted with
+        // the issue path. Their RawConfig fields survive only as
+        // load intercepts (github_token precedent above): presence
+        // hard-fails with the named migration message instead of a
+        // generic unknown-field error. Values are never read; the
+        // P6-6 sweep removes the carriers.
+        for (present, key) in [
+            (raw.archive_on_retry.is_some(), "archive_on_retry"),
+            (raw.attic_retention_days.is_some(), "attic_retention_days"),
+            (
+                raw.comment_ignore_patterns.is_some(),
+                "comment_ignore_patterns",
+            ),
+            (raw.git_author_email.is_some(), "git_author_email"),
+            (raw.git_author_name.is_some(), "git_author_name"),
+            (raw.max_issues_per_tick.is_some(), "max_issues_per_tick"),
+            (
+                raw.remove_label_on_completion.is_some(),
+                "remove_label_on_completion",
+            ),
+            (raw.ticket_label_code.is_some(), "ticket_label_code"),
+        ] {
+            if present {
+                if let Some(message) = migration_3_0::removed_in_3_0_message(key) {
+                    errors.push(format!("{key}: {message}"));
+                }
+            }
+        }
+
         let github_app = match raw.github_app.as_ref() {
             None => None,
             Some(raw_app) => match GitHubAppConfig::from_raw(raw_app) {
@@ -1675,14 +1646,6 @@ impl Config {
         let worktree_gc_disabled = raw
             .worktree_gc_disabled
             .unwrap_or(DEFAULT_WORKTREE_GC_DISABLED);
-        let archive_on_retry = raw.archive_on_retry.unwrap_or(DEFAULT_ARCHIVE_ON_RETRY);
-        let attic_retention_days = raw
-            .attic_retention_days
-            .unwrap_or(DEFAULT_ATTIC_RETENTION_DAYS);
-        if attic_retention_days == 0 {
-            errors.push("attic_retention_days must be > 0".to_string());
-        }
-
         let max_retries_per_issue = raw
             .max_retries_per_issue
             .unwrap_or(DEFAULT_MAX_RETRIES_PER_ISSUE);
@@ -1696,27 +1659,12 @@ impl Config {
             errors.push("retry_backoff_seconds must be > 0".to_string());
         }
 
-        let mut ticket_label_code = raw
-            .ticket_label_code
-            .unwrap_or_else(|| DEFAULT_TICKET_LABEL_CODE.to_string());
-        if ticket_label_code.trim().is_empty() {
-            errors.push("ticket_label_code must not be empty".to_string());
-        }
-        // Translate legacy emoji trigger labels to canonical values at
-        // read time. Exact match only; non-legacy values pass
-        // through untouched. Emits a one-time warn per translated field.
-        translate_legacy_ticket_labels(&mut ticket_label_code);
-        let remove_label_on_completion = raw.remove_label_on_completion.unwrap_or(true);
-
         let feedback_author_allowlist = raw.feedback_author_allowlist.unwrap_or_default();
 
-        let comment_ignore_patterns = raw.comment_ignore_patterns.unwrap_or_default();
         let comment_forbidden_strings = raw.comment_forbidden_strings.unwrap_or_default();
         let worker_env_allowlist = raw.worker_env_allowlist.unwrap_or_default();
 
         validate_comment_forbidden_strings(&comment_forbidden_strings, &mut errors);
-        let compiled_ignore_patterns =
-            compile_ignore_patterns(&comment_ignore_patterns, &mut errors)?;
         validate_worker_env_allowlist(&worker_env_allowlist, &mut errors);
 
         // The App private-key env var must never be worker-visible.
@@ -2121,9 +2069,6 @@ impl Config {
         if per_repo_parallelism == 0 {
             errors.push("per_repo_parallelism must be > 0".to_string());
         }
-        let max_issues_per_tick = raw
-            .max_issues_per_tick
-            .unwrap_or(worker_parallelism.saturating_mul(DEFAULT_MAX_ISSUES_PER_TICK_MULTIPLIER));
         let max_reviews_per_tick = raw
             .max_reviews_per_tick
             .unwrap_or(worker_parallelism.saturating_mul(DEFAULT_MAX_REVIEWS_PER_TICK_MULTIPLIER));
@@ -2407,41 +2352,20 @@ impl Config {
             stale_run_hours,
             worktree_gc_older_than_days,
             worktree_gc_disabled,
-            archive_on_retry,
-            attic_retention_days,
             max_retries_per_issue,
             retry_backoff_seconds,
-            ticket_label_code,
-            remove_label_on_completion,
             feedback_author_allowlist,
-            comment_ignore_patterns,
             comment_forbidden_strings,
             worker_env_allowlist,
             github_app,
             github_token_from_gh_rung: false,
             github_token: None,
-            git_author_name: raw.git_author_name.and_then(|s| {
-                if s.trim().is_empty() {
-                    None
-                } else {
-                    Some(s.trim().to_string())
-                }
-            }),
-            git_author_email: raw.git_author_email.and_then(|s| {
-                if s.trim().is_empty() {
-                    None
-                } else {
-                    Some(s.trim().to_string())
-                }
-            }),
             api_base,
             dry_run,
             worker_parallelism,
             per_repo_parallelism,
-            max_issues_per_tick,
             max_reviews_per_tick,
             discovery_max_pages,
-            compiled_ignore_patterns,
             scheduler_lease_ttl_seconds: raw
                 .scheduler_lease_ttl_seconds
                 .unwrap_or(DEFAULT_SCHEDULER_LEASE_TTL_SECONDS),
@@ -2526,31 +2450,21 @@ impl Config {
             stale_run_hours: DEFAULT_STALE_RUN_HOURS,
             worktree_gc_older_than_days: DEFAULT_WORKTREE_GC_OLDER_THAN_DAYS,
             worktree_gc_disabled: DEFAULT_WORKTREE_GC_DISABLED,
-            archive_on_retry: DEFAULT_ARCHIVE_ON_RETRY,
-            attic_retention_days: DEFAULT_ATTIC_RETENTION_DAYS,
             max_retries_per_issue: DEFAULT_MAX_RETRIES_PER_ISSUE,
             retry_backoff_seconds: DEFAULT_RETRY_BACKOFF_SECONDS,
-            ticket_label_code: DEFAULT_TICKET_LABEL_CODE.to_string(),
-            remove_label_on_completion: true,
             feedback_author_allowlist: Vec::new(),
-            comment_ignore_patterns: Vec::new(),
             comment_forbidden_strings: Vec::new(),
             worker_env_allowlist: Vec::new(),
             github_token: None,
             github_token_from_gh_rung: false,
             github_app: None,
-            git_author_name: None,
-            git_author_email: None,
             api_base: DEFAULT_API_BASE.to_string(),
             dry_run: false,
             worker_parallelism: DEFAULT_WORKER_PARALLELISM,
             per_repo_parallelism: DEFAULT_PER_REPO_PARALLELISM,
-            max_issues_per_tick: DEFAULT_WORKER_PARALLELISM
-                .saturating_mul(DEFAULT_MAX_ISSUES_PER_TICK_MULTIPLIER),
             max_reviews_per_tick: DEFAULT_WORKER_PARALLELISM
                 .saturating_mul(DEFAULT_MAX_REVIEWS_PER_TICK_MULTIPLIER),
             discovery_max_pages: DEFAULT_DISCOVERY_MAX_PAGES,
-            compiled_ignore_patterns: Vec::new(),
             scheduler_lease_ttl_seconds: DEFAULT_SCHEDULER_LEASE_TTL_SECONDS,
             worker_lease_ttl_seconds: DEFAULT_WORKER_LEASE_TTL_SECONDS,
             scheduler_transaction_budget_ms: DEFAULT_SCHEDULER_TRANSACTION_BUDGET_MS,

@@ -10,8 +10,7 @@ use std::sync::{Arc, Mutex};
 use tracing::info;
 
 use crate::daemon::orchestration::Services;
-use crate::daemon::tick::awaiting_review::poll_awaiting_review_entries;
-use crate::github::Client;
+use crate::daemon::tick::awaiting_review::dispose_inflight_issue_entries;
 use crate::infra::config::Config;
 use crate::infra::error::CaduceusResult;
 use crate::scheduler::circuit::{CircuitConfig, CircuitStore};
@@ -98,26 +97,6 @@ pub(super) async fn reap(cfg: &Config, services: &Services, state_dir: &Path, us
                 tracing::warn!(error = %err, "auto worktree gc lock failed; continuing tick")
             }
         }
-    }
-
-    // 3.5a. Prune archived worktrees older than the retention cap,
-    //      then enforce the attic byte ceiling oldest-first.
-    match crate::worktree::attic::sweep(cfg).await {
-        Ok(outcome) if outcome.is_blank() => {}
-        Ok(outcome) => {
-            info!(
-                pruned = outcome.pruned_files,
-                pruned_bytes = outcome.pruned_bytes,
-                "auto attic sweep completed"
-            );
-            if outcome.ceiling_unmet_bytes > 0 {
-                tracing::warn!(
-                    ceiling_unmet_bytes = outcome.ceiling_unmet_bytes,
-                    "attic byte ceiling cannot be met; freshness floor retains overage"
-                );
-            }
-        }
-        Err(err) => tracing::warn!(error = %err, "auto attic sweep failed; continuing tick"),
     }
 
     // 3.5b. Prune state-dir backup/corruption archives older than
@@ -338,9 +317,9 @@ pub(super) async fn reap(cfg: &Config, services: &Services, state_dir: &Path, us
     }
 }
 
-pub(super) async fn open_circuit_and_poll_awaiting(
+pub(super) async fn open_circuit_and_dispose_issues(
     cfg: &Config,
-    services: &Services,
+    _services: &Services,
     state_dir: &Path,
     store: &Arc<StateStore>,
 ) -> CaduceusResult<Arc<Mutex<CircuitStore>>> {
@@ -356,11 +335,10 @@ pub(super) async fn open_circuit_and_poll_awaiting(
         CircuitConfig::from_config(cfg),
     )));
 
-    // 3.7. Poll awaiting-review entries for PR merge status.
-    let poll_client: Arc<Client> = Arc::clone(services.github.inner());
-    if let Err(err) = poll_awaiting_review_entries(store.as_ref(), poll_client.as_ref(), cfg).await
-    {
-        tracing::warn!(error = %err, "awaiting-review poll failed (best-effort)");
-    }
+    // 3.7. Terminally disposition in-flight issue entries left by
+    //      the deleted ticket path (P6-2, #956). Runs after the
+    //      stale-claim reap in `reap` above; idempotent once
+    //      entries are terminal.
+    dispose_inflight_issue_entries(store.as_ref(), state_dir);
     Ok(circuit_store)
 }

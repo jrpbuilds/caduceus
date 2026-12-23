@@ -31,8 +31,8 @@
 use wiremock::matchers::{header, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
-use caduceus::config::{Config, GitHubAppConfig, DEFAULT_TICKET_LABEL_CODE};
-use caduceus::github::poll::{discover_watched_repos, poll_code};
+use caduceus::config::{Config, GitHubAppConfig};
+use caduceus::github::poll::discover_watched_repos;
 use caduceus::github::pr::{fetch_pull_request, list_pull_requests};
 use caduceus::github::{fetch_ci_rollup, CiRollup, Client, HttpCache};
 use caduceus::issue::{fetch_issue_detail, IssueKey};
@@ -821,53 +821,6 @@ async fn cross_origin_hinted_request_refused_no_wire() {
     );
     assert_eq!(recorded_count(&target_server).await, 0);
     assert_eq!(recorded_count(&origin_server).await, 0);
-}
-
-#[tokio::test]
-async fn poll_label_page2_numeric_link_carries() {
-    // poll.rs site: labeled-issue poll page 2 (numeric Link,
-    // labels param preserved verbatim) carries.
-    let server = MockServer::start().await;
-    mount_barkway_app(&server).await;
-    let label = DEFAULT_TICKET_LABEL_CODE;
-    let issue = |n: u64| {
-        serde_json::json!({
-            "number": n,
-            "title": format!("issue {n}"),
-            "labels": [{"name": label}],
-            "updated_at": "2026-01-01T00:00:00Z",
-        })
-    };
-    Mock::given(method("GET"))
-        .and(path("/repos/Barkway/app/issues"))
-        .respond_with(
-            ResponseTemplate::new(200)
-                .insert_header(
-                    "link",
-                    numeric_link(
-                        &server.uri(),
-                        &format!(
-                            "/issues?state=open&labels={label}&per_page=100&sort=updated&direction=desc&page=2"
-                        ),
-                    ),
-                )
-                .set_body_json(serde_json::json!([issue(1)])),
-        )
-        .mount(&server)
-        .await;
-    Mock::given(method("GET"))
-        .and(path(format!("/repositories/{NUMERIC_REPO_ID}/issues")))
-        .and(header("authorization", format!("Bearer {MOCK_TOKEN}")))
-        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([issue(2)])))
-        .mount(&server)
-        .await;
-
-    let (client, cfg) = app_client(&server.uri(), None, "app-guard-poll-page2");
-    let outcome = poll_code(&client, &cfg, &["Barkway/app".to_string()])
-        .await
-        .expect("labeled poll completes across numeric page 2");
-    assert_eq!(outcome.summaries.len(), 2);
-    assert_numeric_requests_carried(&server, 1).await;
 }
 
 #[tokio::test]

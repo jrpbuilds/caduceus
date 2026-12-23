@@ -4,9 +4,10 @@
 //! `load::caduceus_section`) against the removed/renamed key tables
 //! below and reports operator-actionable findings. In Phase 0 this
 //! scan runs **only** on the `doctor --config-check` path: valid 2.x
-//! configs keep loading unchanged. The hard load-time enforcement
-//! flips on in the cutover PR that deletes/renames the fields from
-//! `RawConfig`.
+//! configs keep loading unchanged. Keys whose owning slice has
+//! deleted the behaviour additionally hard-fail at load behind
+//! `RawConfig` intercept carriers (the P6-2 ticket-work keys first);
+//! the P6-6 sweep removes the carriers.
 
 use serde_yaml::Value;
 
@@ -38,11 +39,8 @@ pub struct MigrationFinding {
 
 /// Keys deleted in 3.0: `(key, operator-facing message)`.
 pub const REMOVED_IN_3_0: &[(&str, &str)] = &[
-    ("archive_on_retry", "removed — autofix retries are gone"),
-    (
-        "attic_retention_days",
-        "removed — the attic is gone with autofix",
-    ),
+    ("archive_on_retry", "removed — issue retries are gone"),
+    ("attic_retention_days", "removed — the attic is gone"),
     (
         "comment_ignore_patterns",
         "removed — issue-context builder is gone",
@@ -65,16 +63,19 @@ pub const REMOVED_IN_3_0: &[(&str, &str)] = &[
     ),
     (
         "max_issues_per_tick",
-        "removed — autofix is gone; use max_reviews_per_tick for review admission",
+        "removed — ticket work is gone; use max_reviews_per_tick for review admission",
     ),
     (
         "reduced_containment_acknowledged",
         "removed — OCI-only; there is no reduced-containment mode",
     ),
-    ("remove_label_on_completion", "removed — autofix is gone"),
+    (
+        "remove_label_on_completion",
+        "removed — ticket work is gone",
+    ),
     (
         "ticket_label_code",
-        "removed — autofix is gone; reviews need no label",
+        "removed — ticket work is gone; reviews need no label",
     ),
     (
         "worker_command",
@@ -89,6 +90,16 @@ pub const REMOVED_IN_3_0: &[(&str, &str)] = &[
         "removed — review worktrees live under repo_storage_root; delete this key",
     ),
 ];
+
+/// Operator-facing removal message for one deleted key, if any.
+/// Load-time intercept carriers (`Config::from_raw`) reuse these
+/// strings so the doctor checklist and the load error never diverge.
+pub fn removed_in_3_0_message(key: &str) -> Option<&'static str> {
+    REMOVED_IN_3_0
+        .iter()
+        .find(|(k, _)| *k == key)
+        .map(|(_, message)| *message)
+}
 
 /// Keys renamed in 3.0: `(old key, new key, suffix appended to
 /// "renamed to {new}")`.

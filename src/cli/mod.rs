@@ -7,8 +7,6 @@
 //! `migrate`, `review`). `caduceus run` ultimately delegates to
 //! `caduceus::tick::run_blocking`.
 
-use std::sync::atomic::{AtomicBool, Ordering};
-
 use clap::{CommandFactory, Parser};
 
 use caduceus::config::{Config, SetupAction, GH_RUNG_DEPRECATION_WARNING};
@@ -24,8 +22,6 @@ mod review;
 
 pub use parser::{Cli, Command, QueueAction, ThinkingArg};
 pub(crate) use queue::resolve_queue_config;
-
-static GIT_AUTHOR_WARNED: AtomicBool = AtomicBool::new(false);
 
 /// Drive the CLI from `main`.
 ///
@@ -110,9 +106,7 @@ pub fn run() -> CaduceusResult<()> {
             // a configuration error.
             let cfg = Config::load_for_cli()?;
             // Initialise the structured log stream before any tick work
-            // so every subsequent event — including the git-identity
-            // warning below, which is currently dropped because no
-            // subscriber is installed on this path — lands in
+            // so every subsequent event lands in
             // `<state_dir>/processor.log`. Mirrors the documented order
             // of the cron entry point `tick::run`.
             let _log_guard = caduceus::logging::init_with_rotation(
@@ -126,14 +120,6 @@ pub fn run() -> CaduceusResult<()> {
             // recorded on the Config.
             if cfg.github_token_from_gh_rung {
                 tracing::warn!("{GH_RUNG_DEPRECATION_WARNING}");
-            }
-            let (host_name, host_email) = caduceus::finalize::commit::host_git_identity();
-            let name_from_tier3 = cfg.git_author_name.is_none() && host_name.is_none();
-            let email_from_tier3 = cfg.git_author_email.is_none() && host_email.is_none();
-            if (name_from_tier3 || email_from_tier3)
-                && !GIT_AUTHOR_WARNED.swap(true, Ordering::SeqCst)
-            {
-                tracing::warn!("git_author: no config or host identity resolved — falling back to \"Caduceus Daemon <caduceus@daemon.local>\". Configure git_author_name + git_author_email in the caduceus: config block to silence this warning.");
             }
             let outcome = caduceus::tick::run_blocking(cfg, loop_mode)?;
             // `std::process::exit` runs no destructors; drop the guard

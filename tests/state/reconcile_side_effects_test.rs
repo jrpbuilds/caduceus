@@ -65,24 +65,12 @@ fn checkpoint_has_operation_id_and_remote_marker_columns() {
 // 4.2-AC-01: Operation ID is deterministic
 
 #[test]
-fn operation_id_is_deterministic() {
-    let id1 = caduceus::finalize::generate_operation_id("run-1", "push");
-    let id2 = caduceus::finalize::generate_operation_id("run-1", "push");
-    assert_eq!(id1, id2, "same inputs must produce same operation ID");
-
-    let id3 = caduceus::finalize::generate_operation_id("run-1", "pr_create");
-    assert_ne!(id1, id3, "different stages must produce different IDs");
-}
-
-// 4.2-AC-01: Persist op_id before effect, marker after
-
-#[test]
 fn pre_effect_checkpoint_has_operation_id_but_no_marker() {
     let path = db_path();
     let conn = caduceus::state::store::open(&path).expect("open db");
 
     let run_id = "reconcile-test-002";
-    let op_id = caduceus::finalize::generate_operation_id(run_id, "push");
+    let op_id = "test-op-id-push".to_string();
 
     // Simulate: checkpoint persisted BEFORE the effect fires.
     persist_checkpoint(
@@ -111,7 +99,7 @@ fn post_effect_checkpoint_has_both_operation_id_and_marker() {
     let conn = caduceus::state::store::open(&path).expect("open db");
 
     let run_id = "reconcile-test-003";
-    let op_id = caduceus::finalize::generate_operation_id(run_id, "push");
+    let op_id = "test-op-id-push".to_string();
     let marker = "sha256:abc123def456";
 
     // Simulate: checkpoint persisted AFTER the effect succeeds.
@@ -133,32 +121,6 @@ fn post_effect_checkpoint_has_both_operation_id_and_marker() {
 
     conn.close().expect("close");
     let _ = fs::remove_file(&path);
-}
-
-// 4.2-AC-02: ReconcileResult discrimination
-
-#[test]
-fn reconcile_result_discrimination() {
-    // Verify the ReconcileResult enum variants can be constructed
-    // and matched correctly.
-    use caduceus::finalize::ReconcileResult;
-
-    let applied = ReconcileResult::AlreadyApplied;
-    let retry = ReconcileResult::NeedsRetry;
-    let conflict = ReconcileResult::Conflict {
-        expected: "abc".to_string(),
-        actual: "def".to_string(),
-    };
-
-    assert!(matches!(applied, ReconcileResult::AlreadyApplied));
-    assert!(matches!(retry, ReconcileResult::NeedsRetry));
-    assert!(matches!(
-        conflict,
-        ReconcileResult::Conflict {
-            expected,
-            actual
-        } if expected == "abc" && actual == "def"
-    ));
 }
 
 // 4.2-AC-03: NeedsAttention phase routing

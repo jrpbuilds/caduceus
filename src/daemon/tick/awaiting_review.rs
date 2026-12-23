@@ -1,80 +1,62 @@
-use super::Outcome304;
+use std::path::Path;
 
 use chrono::{DateTime, Utc};
 use tracing::{info, warn};
 
 use crate::daemon::orchestration::{ActiveRunGuard, FailureClass};
-use crate::github::poll::{poll_code, IssuePollDiagnostic};
-use crate::github::{Client, RateLimitInfo};
+use crate::github::RateLimitInfo;
 use crate::infra::config::Config;
 use crate::infra::error::{CaduceusError, CaduceusResult};
 use crate::state::meta::{CadenceGate, MetaStore, TickOutcome};
-use crate::state::queue::{Phase, QueueEntry, StateStore};
+use crate::state::queue::{Phase, StateStore};
 
-// Awaiting-review poller — checks PR merge status for entries in
-// AwaitingReview phase and applies transitions.
-
-/// Scan the queue for entries in [`Phase::AwaitingReview`] and poll
-/// each entry's PR merge status. Applies transitions:
-///
-/// * PR merged → `Done` (via `store.complete`)
-/// * PR closed without merge → `NeedsAttention` (via `store.route_to_needs_attention`)
-/// * PR still open → no-op
-///
-/// The function is best-effort: a single failed poll does not block
-/// the rest of the scan. Per-entry errors are logged and collected.
-pub(crate) async fn poll_awaiting_review_entries(
-    store: &StateStore,
-    client: &Client,
-    config: &Config,
-) -> CaduceusResult<()> {
-    let snap = store.snapshot()?;
-    let awaiting: Vec<QueueEntry> = snap
-        .entries
-        .values()
-        .filter(|e| e.phase == Phase::AwaitingReview)
-        .filter(|e| {
-            // Only poll entries that have a finalization checkpoint
-            // with a PR number.
-            e.finalization.as_ref().and_then(|f| f.pr_number).is_some()
-        })
-        .cloned()
-        .collect();
-
-    for entry in &awaiting {
-        let key = &entry.key;
-        let pr_number = entry
-            .finalization
-            .as_ref()
-            .and_then(|f| f.pr_number)
-            .expect("filtered above");
-
-        match crate::github::merge_detect::poll_pr_merge_status(
-            client, &key.owner, &key.repo, pr_number,
-        )
-        .await
-        {
-            Ok(crate::github::merge_detect::MergeStatus::Merged { .. }) => {
+/// Terminal disposition for in-flight issue entries (Phase 6 P6-2,
+/// #956). The ticket path is deleted, so every non-terminal queue
+/// entry (queued, claimed by a dead incarnation, dry-run previewed,
+/// or parked awaiting review) is skipped with an operator-visible
+/// reason recorded as `last_error`. AwaitingReview entries' PRs are
+/// left untouched on GitHub — the daemon no longer polls them, so an
+/// operator merges or closes them manually. SQLite checkpoint rows
+/// for transitioned runs are pruned best-effort (the awaiting-review
+/// poller pruned them on its Done arm the same way). Idempotent:
+/// terminal phases are untouched, so the sweep is a no-op once the
+/// queue has drained.
+pub(crate) fn dispose_inflight_issue_entries(store: &StateStore, state_dir: &Path) {
+    let snap = match store.snapshot() {
+        Ok(snap) => snap,
+        Err(err) => {
+            warn!(error = %err, "issue entry disposition sweep skipped; snapshot failed");
+            return;
+        }
+    };
+    let mut disposed: u32 = 0;
+    for entry in snap.entries.values() {
+        if matches!(
+            entry.phase,
+            Phase::Done | Phase::Failed | Phase::Skipped | Phase::NeedsAttention
+        ) {
+            continue;
+        }
+        let mut reason = "ticket work removed in 3.0 (Phase 6 P6-2): entry terminally skipped; no worker will run for this issue".to_string();
+        if entry.phase == Phase::AwaitingReview {
+            match entry.finalization.as_ref().and_then(|f| f.pr_number) {
+                Some(pr_number) => reason.push_str(&format!(
+                    "; its PR #{pr_number} was left untouched on GitHub for operator merge/close (daemon no longer polls it)"
+                )),
+                None => reason.push_str("; it was awaiting review of an untracked PR"),
+            }
+        }
+        match store.skip_issue_entry_terminal(&entry.key, &reason) {
+            Ok(true) => {
+                disposed += 1;
                 info!(
-                issue = %key.display_key(),
-                pr = %pr_number,
-                "PR merged; transitioning to Done"
+                    issue = %entry.key.display_key(),
+                    phase = ?entry.phase,
+                    "dispositioned in-flight issue entry to Skipped (P6-2)"
                 );
-                if let Err(err) = store.resolve_awaiting_review_as_done(key) {
-                    warn!(
-                    error = %err,
-                    issue = %key.display_key(),
-                    "failed to mark merged PR as Done"
-                    );
-                    continue;
-                }
-                // The entry is durably Done; prune the SQLite
-                // checkpoint rows for its run — no resume path
-                // consults them once the run is complete.
-                // Best-effort: a failure leaves the rows behind.
                 if let Some(fin) = entry.finalization.as_ref() {
                     match crate::state::checkpoints::delete_checkpoints_for_run_in(
-                        &config.state_dir,
+                        state_dir,
                         &fin.run_id,
                     ) {
                         Ok(0) => {}
@@ -90,121 +72,18 @@ pub(crate) async fn poll_awaiting_review_entries(
                         ),
                     }
                 }
-                if config.remove_label_on_completion {
-                    match client
-                        .remove_issue_label(
-                            key.owner.as_str(),
-                            key.repo.as_str(),
-                            key.number,
-                            &config.ticket_label_code,
-                        )
-                        .await
-                    {
-                        Ok(_) => info!(
-                            issue = %key.display_key(),
-                            label = %config.ticket_label_code,
-                            "removed trigger label"
-                        ),
-                        Err(err) => warn!(
-                            issue = %key.display_key(),
-                            label = %config.ticket_label_code,
-                            error = %err,
-                            "trigger label removal failed; continuing"
-                        ),
-                    }
-                }
             }
-            Ok(crate::github::merge_detect::MergeStatus::ClosedWithoutMerge) => {
-                info!(
-                issue = %key.display_key(),
-                pr = %pr_number,
-                "PR closed without merge; routing to NeedsAttention"
-                );
-                // Checkpoint rows are deliberately retained on
-                // this path: the operator inspects the
-                // NeedsAttention entry and may resume it, which
-                // still consults those rows.
-                if let Err(err) = store.route_to_needs_attention(
-                    key,
-                    &format!("PR #{pr_number} was closed without merge — operator must inspect"),
-                ) {
-                    tracing::warn!(
-                    error = %err,
-                    issue = %key.display_key(),
-                    "failed to route closed PR to NeedsAttention"
-                    );
-                }
-            }
-            Ok(
-                crate::github::merge_detect::MergeStatus::StillOpen
-                | crate::github::merge_detect::MergeStatus::NotFound,
-            ) => {
-                // Still waiting for human review, or PR not found yet.
-                // No-op.
-            }
-            Err(err) => {
-                tracing::warn!(
+            Ok(false) => {}
+            Err(err) => warn!(
                 error = %err,
-                issue = %key.display_key(),
-                "failed to poll PR merge status"
-                );
-            }
+                issue = %entry.key.display_key(),
+                "failed to disposition in-flight issue entry; continuing"
+            ),
         }
     }
-
-    Ok(())
-}
-
-pub(crate) async fn poll_repo(
-    slug: &str,
-    client: &Client,
-    cfg: &Config,
-    store: &StateStore,
-) -> CaduceusResult<Outcome304> {
-    let repos: Vec<String> = vec![slug.to_string()];
-    // Investigation polling was removed in v2.0.0: only the
-    // code label feeds the queue now.
-    let polled = poll_code(client, cfg, &repos).await?;
-    // Per-repo 404s are surfaced here at warn level: they carry
-    // no tick error (#833), so without this line a renamed or
-    // deleted watched slug would stay invisible.
-    for diagnostic in &polled.diagnostics {
-        if let IssuePollDiagnostic::RepoNotFound { repo } = diagnostic {
-            warn!(
-                repo = %repo,
-                "watched repo not found (404); skipping its poll this tick"
-            );
-        }
+    if disposed > 0 {
+        info!(disposed, "in-flight issue entry disposition sweep complete");
     }
-    enqueue_summaries(store, &polled.summaries, cfg.dry_run)?;
-    Ok(Outcome304(polled.from_cache))
-}
-
-pub fn enqueue_summaries(
-    store: &StateStore,
-    summaries: &[crate::github::poll::IssueSummary],
-    dry_run: bool,
-) -> CaduceusResult<Option<DateTime<Utc>>> {
-    let mut earliest: Option<DateTime<Utc>> = None;
-    for summary in summaries {
-        store.enqueue(&summary.key, summary.ticket_type, dry_run)?;
-        // The enqueue outcome is a binary inserted/already/promoted
-        // signal; the backoff window is whatever the entry's
-        // existing `next_attempt_at` carries.
-        if let Some(entry) = store
-            .snapshot()
-            .ok()
-            .and_then(|s| s.entry(&summary.key).cloned())
-        {
-            if let Some(b) = entry.next_attempt_at {
-                earliest = Some(match earliest {
-                    Some(e) => e.min(b),
-                    None => b,
-                });
-            }
-        }
-    }
-    Ok(earliest)
 }
 
 /// Extract a stable source tag and the embedded recovery command from
@@ -320,15 +199,11 @@ pub async fn handle_infra_or_retry_for_tests(
     handle_infra_or_retry(cfg, guard, err, class).await
 }
 
-/// Test seam for [`poll_awaiting_review_entries`]. Mirrors the private
-/// function exactly so integration tests can drive the awaiting-review
-/// poller directly.
-pub async fn poll_awaiting_review_entries_for_tests(
-    store: &StateStore,
-    client: &Client,
-    config: &Config,
-) -> CaduceusResult<()> {
-    poll_awaiting_review_entries(store, client, config).await
+/// Test seam for [`dispose_inflight_issue_entries`]. Mirrors the
+/// private function exactly so integration tests can drive the
+/// disposition sweep directly without a full tick.
+pub fn dispose_inflight_issue_entries_for_tests(store: &StateStore, state_dir: &Path) {
+    dispose_inflight_issue_entries(store, state_dir)
 }
 
 pub(crate) fn outcome_for_class(class: FailureClass) -> TickOutcome {

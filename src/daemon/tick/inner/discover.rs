@@ -1,9 +1,10 @@
-//! Tick phase: watched-repo discovery and issue polling
-//! (steps 4-5), then auto-review discovery, the rerun listener,
-//! and the publication-finalize poll (steps 5.5-5.6). Extracted
+//! Tick phase: watched-repo discovery (step 4), then
+//! auto-review discovery, the rerun listener, and the
+//! publication-finalize poll (steps 5.5-5.6). Extracted
 //! mechanically from `tick_inner`; the original early returns in
 //! [`discover_and_poll`] are encoded as [`DiscoverOutcome::Done`]
 //! (non-fatal) or a propagated `Err` (fatal), exactly as before.
+//! (Issue polling was step 5; deleted in P6-2, #956.)
 
 use std::future::Future;
 use std::path::Path;
@@ -15,8 +16,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::info;
 
 use crate::daemon::orchestration::{classify_error, Services};
-use crate::daemon::tick::awaiting_review::{finish_tick_failure, finish_tick_outcome, poll_repo};
-use crate::daemon::tick::per_claim::Outcome304;
+use crate::daemon::tick::awaiting_review::{finish_tick_failure, finish_tick_outcome};
 use crate::daemon::tick::pr_surface::PrListCache;
 use crate::daemon::tick::{review_discovery, review_finalize_step, review_rerun};
 use crate::github::poll::discover_watched_repos;
@@ -36,8 +36,6 @@ pub(super) enum DiscoverOutcome {
     Ready {
         client: Arc<Client>,
         repos: Vec<String>,
-        any_304: bool,
-        any_200: bool,
     },
 }
 
@@ -47,7 +45,7 @@ pub(super) async fn discover_and_poll(
     gate: &CadenceGate,
     meta: &MetaStore,
     now: DateTime<Utc>,
-    store: &Arc<StateStore>,
+    _store: &Arc<StateStore>,
 ) -> CaduceusResult<DiscoverOutcome> {
     // 4. Build the GitHub client and discover watched repos.
     let client: Arc<Client> = Arc::clone(services.github.inner());
@@ -81,42 +79,9 @@ pub(super) async fn discover_and_poll(
         return Ok(DiscoverOutcome::Done(TickOutcome::IdleEmpty));
     }
 
-    // 5. Poll for the two trigger labels and enqueue summaries.
-    let mut any_304 = false;
-    let mut any_200 = false;
-    let mut last_error: Option<CaduceusError> = None;
-    for repo in &repos {
-        match poll_repo(repo, &client, cfg, store.as_ref()).await {
-            Ok(Outcome304(true)) => {
-                any_304 = true;
-            }
-            Ok(Outcome304(false)) => {
-                any_200 = true;
-            }
-            Err(err) => {
-                last_error = Some(err);
-                break;
-            }
-        }
-    }
-    if let Some(err) = last_error {
-        let class = classify_error(&err);
-        // Same cron-contract rule: rate-limit and other
-        // non-fatal errors return `Ok` with the matching
-        // outcome so the CLI's exit-0 mapping applies.
-        if let Some(outcome) = class.non_fatal_outcome() {
-            finish_tick_failure(gate, now, cfg, meta, class, Some(&err))?;
-            return Ok(DiscoverOutcome::Done(outcome));
-        }
-        finish_tick_failure(gate, now, cfg, meta, class, Some(&err))?;
-        return Err(err);
-    }
-    Ok(DiscoverOutcome::Ready {
-        client,
-        repos,
-        any_304,
-        any_200,
-    })
+    // 5. (Issue polling deleted in P6-2, #956: no trigger label
+    //    is polled and nothing is enqueued on the issue path.)
+    Ok(DiscoverOutcome::Ready { client, repos })
 }
 
 #[allow(clippy::too_many_arguments)]

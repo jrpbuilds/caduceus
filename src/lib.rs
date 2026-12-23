@@ -6,7 +6,7 @@
 //!
 //! The crate is organised into the subdirectories described in
 //! https://github.com/jrpbuilds/caduceus/wiki/Home: `github/`,
-//! `worker/`, `state/`, `daemon/`, `worktree/`, `finalize/`, `cli/`,
+//! `worker/`, `state/`, `daemon/`, `worktree/`, `cli/`,
 //! `infra/`. Only a tightly bounded set of types is re-exported here so
 //! downstream consumers and integration tests can reach them without
 //! depending on the internal module layout.
@@ -20,7 +20,6 @@
 
 pub mod daemon;
 pub mod executor;
-pub mod finalize;
 pub mod github;
 pub mod infra;
 pub mod llm;
@@ -52,7 +51,6 @@ pub use crate::infra::validate;
 pub use crate::github::client;
 pub use crate::github::issue;
 pub use crate::github::poll;
-pub use crate::github::verify;
 
 // Worker re-exports --------------------------------------------------------
 pub use crate::worker::context;
@@ -61,9 +59,6 @@ pub use crate::worker::supervisor;
 pub use crate::worker::supervisor as worker_supervisor;
 // `crate::worker::` itself is the multi-file dir; `crate::worker_supervisor`
 // was the pre-restructure name for what is now `crate::worker::supervisor`.
-
-// Finalize re-exports --------------------------------------------------------
-pub use crate::finalize::{post_completion_and_close_and_finalize, post_completion_only};
 
 // Runtime re-exports ---------------------------------------------------------
 pub use crate::runtime::audit;

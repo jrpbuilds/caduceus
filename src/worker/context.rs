@@ -35,8 +35,8 @@
 //!   "context:oversized_event", ... }` error — the daemon must
 //!   not silently emit an empty timeline.
 //!
-//! All trust decisions are made at *config-load time* via
-//! [`compiled_ignore_patterns`] and the `feedback_author_allowlist`;
+//! All trust decisions are made at *fetch time* via the
+//! `feedback_author_allowlist`;
 //! the context builder consumes a `&Config` (already validated) and
 //! a `&IssueDetail` (already filtered by the trust list at fetch
 //! time) and produces the JSON document the worker reads.
@@ -132,9 +132,8 @@ pub struct ContextTruncation {
 /// Inputs to the context builder.
 #[derive(Debug)]
 pub struct BuildInputs<'a> {
-    /// The fully-validated daemon config. The allowlist regexes
-    /// (`compiled_ignore_patterns`) and the trust list
-    /// (`feedback_author_allowlist`) are read from here.
+    /// The fully-validated daemon config. The trust list
+    /// (`feedback_author_allowlist`) is read from here.
     pub config: &'a Config,
     /// The fetched issue detail (already had its `trusted_comments`
     /// partition applied by the fetcher).
@@ -163,16 +162,11 @@ pub struct BuildInputs<'a> {
 pub fn build_context(inputs: BuildInputs<'_>) -> CaduceusResult<WorkerContext> {
     let BuildInputs { config, detail } = inputs;
 
-    // Filter comments against ignore patterns. The fetcher
-    // already populated `trusted_comments` from
-    // `feedback_author_allowlist`; here we extend the trust
-    // filter to *also* exclude anyone matched by any ignore
-    // pattern.
+    // The fetcher already populated `trusted_comments` from
+    // `feedback_author_allowlist`; the trust partition below
+    // applies the same allowlist here.
     let allowlist = &config.feedback_author_allowlist;
-    let ignored_authors = comments_matched_by_any_ignore(config, detail);
     let trust_set: std::collections::HashSet<&str> = allowlist.iter().map(String::as_str).collect();
-    let ignored_set: std::collections::HashSet<&str> =
-        ignored_authors.iter().map(String::as_str).collect();
 
     // Apply per-body truncation to every comment.
     let mut all_comments: Vec<ContextComment> = Vec::with_capacity(detail.comments.len());
@@ -195,14 +189,12 @@ pub fn build_context(inputs: BuildInputs<'_>) -> CaduceusResult<WorkerContext> {
     all_comments.sort_by_key(|c| c.created_at);
 
     // Build the trust partition. A comment is trusted when its
-    // author is in `feedback_author_allowlist` AND not matched
-    // by any ignore regex. A trusted comment appears in BOTH
-    // `comments` and `trusted_comments`.
+    // author is in `feedback_author_allowlist`. A trusted
+    // comment appears in BOTH `comments` and
+    // `trusted_comments`.
     let trusted: Vec<ContextComment> = all_comments
         .iter()
-        .filter(|c| {
-            trust_set.contains(c.author.as_str()) && !ignored_set.contains(c.author.as_str())
-        })
+        .filter(|c| trust_set.contains(c.author.as_str()))
         .cloned()
         .collect();
 
@@ -311,22 +303,6 @@ pub fn decode_context(s: &str) -> CaduceusResult<WorkerContext> {
         context: "context:decode",
         stderr: format!("serde_json: {err}"),
     })
-}
-
-/// Return the set of comment authors matched by at least one
-/// compiled ignore regex. Used to keep `trusted_comments` free
-/// of ignored authors even if the allowlist mistakenly includes
-/// them.
-fn comments_matched_by_any_ignore(config: &Config, detail: &IssueDetail) -> Vec<String> {
-    let mut out: Vec<String> = Vec::new();
-    for re in &config.compiled_ignore_patterns {
-        for c in &detail.comments {
-            if re.is_match(&c.author) && !out.iter().any(|a| a == &c.author) {
-                out.push(c.author.clone());
-            }
-        }
-    }
-    out
 }
 
 /// Truncate *body* to [`MAX_COMMENT_BODY_BYTES`], returning the

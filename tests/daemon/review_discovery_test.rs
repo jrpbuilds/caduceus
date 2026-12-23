@@ -1518,7 +1518,10 @@ async fn request_paths(server: &MockServer) -> Vec<String> {
 }
 
 #[tokio::test]
-async fn tick_polls_issues_then_pulls_in_order() {
+async fn tick_polls_pulls_and_never_issues() {
+    // P6-2 (#956): the ticket-label issue poll is deleted, so a
+    // tick never requests /issues; review discovery still polls
+    // /pulls.
     let base = tempdir("tick-order");
     let server = MockServer::start().await;
     let mut cfg = tick_cfg(&base, &server.uri(), Some(ar_config(true)));
@@ -1535,17 +1538,13 @@ async fn tick_polls_issues_then_pulls_in_order() {
     assert_eq!(outcome, TickOutcome::IdleEmpty);
 
     let paths = request_paths(&server).await;
-    let issues = paths
-        .iter()
-        .position(|p| p.contains("/issues"))
-        .expect("issues polled");
-    let pulls = paths
-        .iter()
-        .position(|p| p.ends_with("/pulls"))
-        .expect("pulls polled");
     assert!(
-        issues < pulls,
-        "AC1: issues must be polled before pulls; got {paths:?}"
+        paths.iter().all(|p| !p.contains("/issues")),
+        "no /issues request after P6-2; got {paths:?}"
+    );
+    assert!(
+        paths.iter().any(|p| p.ends_with("/pulls")),
+        "pulls polled; got {paths:?}"
     );
 }
 
@@ -1589,21 +1588,6 @@ async fn corrupt_review_store_does_not_break_tick() {
     cfg.repo_storage_root = base.join("repos");
     cfg.git_timeout_seconds = 30;
 
-    // One queued issue so the drain has work to consider.
-    Mock::given(method("GET"))
-        .and(path("/repos/owner/r/issues"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
-            {
-                "number": 1,
-                "title": "queued issue",
-                "state": "open",
-                "labels": [{"name": cfg.ticket_label_code.clone()}],
-                "updated_at": "2020-01-01T00:00:00Z",
-                "user": {"login": "octocat"}
-            }
-        ])))
-        .mount(&server)
-        .await;
     Mock::given(method("GET"))
         .and(path("/repos/owner/r/pulls"))
         .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([])))

@@ -609,7 +609,6 @@ fn ticket_label_investigation_fails_at_parse_as_unknown_field() {
 fn ticket_label_investigation_absent_loads_cleanly() {
     let cfg = load(&trusted_host_base()).expect("key absent = clean load");
     assert!(cfg.auto_review.is_none());
-    assert_eq!(cfg.ticket_label_code, "autofix");
 }
 
 #[test]

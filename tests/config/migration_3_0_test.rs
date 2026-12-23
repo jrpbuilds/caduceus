@@ -11,7 +11,7 @@ use caduceus::config::migration_3_0::{
     format_migration_report, scan_config_migration_3_0, MigrationFindingKind, REMOVED_IN_3_0,
     RENAMED_IN_3_0,
 };
-use caduceus::config::Config;
+use caduceus::config::{Config, LoadContext, RawConfig};
 
 fn scan_yaml(text: &str) -> Vec<caduceus::config::migration_3_0::MigrationFinding> {
     let value: serde_yaml::Value = serde_yaml::from_str(text).expect("test YAML parses");
@@ -202,7 +202,7 @@ const VALID_IMAGE: &str =
     "caduceus-worker@sha256:0000000000000000000000000000000000000000000000000000000000000000";
 
 #[test]
-fn legacy_valid_config_still_loads_unchanged() {
+fn legacy_valid_config_without_ticket_keys_still_loads() {
     let dir = tempfile::tempdir().expect("tempdir");
     let path = dir.path().join("config.yaml");
     let body = format!(
@@ -210,7 +210,6 @@ fn legacy_valid_config_still_loads_unchanged() {
          state_dir: \"{}/state\"\n\
          reduced_containment_acknowledged: true\n\
          watched_repos: [\"owner/repo\"]\n\
-         ticket_label_code: autofix\n\
          executor_mode: oci\n\
          sandbox:\n\
          \x20 image: \"{VALID_IMAGE}\"\n\
@@ -221,19 +220,53 @@ fn legacy_valid_config_still_loads_unchanged() {
     std::fs::write(&path, body).expect("write config");
     // Preview only: load is unchanged.
     let cfg = Config::load_from(&path).expect("valid 2.x config still loads");
-    assert_eq!(cfg.ticket_label_code, "autofix");
+    assert!(cfg.watched_repos.contains(&"owner/repo".to_string()));
 
     let section = read_config_section(&path).expect("section reads");
     let findings = scan_config_migration_3_0(&section).expect("scan");
     let found: BTreeSet<&str> = findings.iter().map(|f| f.key.as_str()).collect();
     for expected in [
         "worker_command",
-        "ticket_label_code",
         "reduced_containment_acknowledged",
         "auto_review",
         "auto_review.enabled",
     ] {
         assert!(found.contains(expected), "missing finding for {expected}");
+    }
+}
+
+#[test]
+fn p6_2_removed_keys_hard_fail_at_load_with_named_messages() {
+    // Phase 6 P6-2 (#956): each deleted ticket-work key hard-fails
+    // Config::from_raw with its named migration message — presence
+    // only, values never read, never a generic serde error.
+    for (key_line, fragment) in [
+        ("archive_on_retry: true", "archive_on_retry: removed"),
+        ("attic_retention_days: 30", "attic_retention_days: removed"),
+        (
+            "comment_ignore_patterns: [\"x\"]",
+            "comment_ignore_patterns: removed",
+        ),
+        ("git_author_email: a@b.c", "git_author_email: removed"),
+        ("git_author_name: Bot", "git_author_name: removed"),
+        ("max_issues_per_tick: 4", "max_issues_per_tick: removed"),
+        (
+            "remove_label_on_completion: false",
+            "remove_label_on_completion: removed",
+        ),
+        ("ticket_label_code: bugfix", "ticket_label_code: removed"),
+    ] {
+        let yaml = format!(
+            "{key_line}\nworker_command: [\"python3\", \"/tmp/bridge.py\"]\nreduced_containment_acknowledged: true\n"
+        );
+        let raw: RawConfig = serde_yaml::from_str(&yaml).expect("yaml parses");
+        let err =
+            Config::from_raw(raw, &LoadContext::default()).expect_err("removed key must fail");
+        let msg = format!("{err}");
+        assert!(
+            msg.contains(fragment),
+            "{key_line}: expected {fragment:?} in: {msg}"
+        );
     }
 }
 

@@ -8,7 +8,7 @@ use crate::infra::error::{CaduceusError, CaduceusResult};
 
 use super::client_core::Client;
 use super::http_helpers::{
-    header_value, join_path, map_status_with_headers, read_bounded_body, split_query, ACCEPT_VALUE,
+    header_value, join_path, map_status_with_headers, read_bounded_body, split_query,
     BODY_TOO_LARGE_SENTINEL, GITHUB_API_VERSION_VALUE, MAX_BODY_BYTES, USER_AGENT_PREFIX,
 };
 use super::response::Response;
@@ -198,21 +198,6 @@ impl Client {
             url.set_query(Some(query));
         }
         self.delete_url(&url, accept).await
-    }
-
-    /// Remove a label via the encoded labels `DELETE`. Callers
-    /// own the best-effort policy: 204 succeeds; 404 and other
-    /// failures return `Err`.
-    pub async fn remove_issue_label(
-        &self,
-        owner: &str,
-        repo: &str,
-        number: u64,
-        label: &str,
-    ) -> CaduceusResult<Response> {
-        let encoded = crate::github::poll::url_encode_label(label);
-        let path = format!("/repos/{owner}/{repo}/issues/{number}/labels/{encoded}");
-        self.delete(&path, ACCEPT_VALUE).await
     }
 
     pub async fn delete_url(&self, url: &Url, accept: &str) -> CaduceusResult<Response> {

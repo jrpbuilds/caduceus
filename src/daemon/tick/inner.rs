@@ -17,7 +17,7 @@ use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
 use crate::daemon::orchestration::Services;
-use crate::daemon::tick::awaiting_review::finish_tick_outcome;
+use crate::daemon::tick::awaiting_review::{extract_http_status, finish_tick_outcome};
 use crate::github::Client;
 use crate::infra::config::Config;
 use crate::infra::error::{CaduceusError, CaduceusResult};
@@ -76,17 +76,12 @@ pub async fn tick_inner(
     reap::reap(&cfg, &services, &state_dir, use_sqlite).await;
 
     let circuit_store =
-        reap::open_circuit_and_poll_awaiting(&cfg, &services, &state_dir, &store).await?;
+        reap::open_circuit_and_dispose_issues(&cfg, &services, &state_dir, &store).await?;
 
-    let (client, repos, any_304, any_200) =
+    let (client, repos) =
         match discover::discover_and_poll(&cfg, &services, &gate, &meta, now, &store).await? {
             discover::DiscoverOutcome::Done(outcome) => return Ok(outcome),
-            discover::DiscoverOutcome::Ready {
-                client,
-                repos,
-                any_304,
-                any_200,
-            } => (client, repos, any_304, any_200),
+            discover::DiscoverOutcome::Ready { client, repos } => (client, repos),
         };
 
     let (pr_step_error, review_store) = discover::review_discovery_and_finalize(
@@ -101,45 +96,19 @@ pub async fn tick_inner(
     )
     .await;
 
-    // 6. Drain the queue into a bounded `JoinSet` dispatch loop.
-    //
-    // Each iteration: (a) `acquire_next` under `LeaderToken::with_lock`
-    // (existing API, no change); (b) the circuit-breaker probe inlined
-    // from the synchronous version (preserves NeedsAttention routing);
-    // (c) `pool.admit(&repo_key)` — a lazy, per-iteration acquire that
-    // keeps `in_flight <= worker_parallelism`; (d) `run_claim` is
-    // spawned into a `JoinSet` that owns its own `_admit: Admission`
-    // (RAII on drop), preserving the per-task admission lifetime
-    // contract /; (e) when the JoinSet reaches
-    // `worker_parallelism`, `join_next` is awaited and the result is
-    // folded into the outer `http_status` / `last_error`. The loop
-    // drains until `acquire_next` returns `None`; a final drain loop
-    // ensures no spawned task is orphaned.
-    //
-    // `services` and `meta` are wrapped in `Arc` so the spawned
-    // closures can hold their own `'static` references; `store` and
-    // `client` were already `Arc`-backed. Each spawned task gets its
-    // own `Option<u16>` http-status slot, returned alongside the
-    // `CaduceusResult<TickOutcome>` so the dispatch loop can fold
-    // any non-`None` value into the outer `http_status`.
+    // 6. The ticket-path claim drain was deleted in P6-2 (#956):
+    //    in-flight issue entries are terminally dispositioned in
+    //    the reap phase (step 3.7), so the only drain left is the
+    //    review dispatch at step 6.5a below. The PR step's error
+    //    still seeds the fold slots so a step-level failure is
+    //    persisted by the tick-finish paths (D14).
     let services = Arc::new(services);
     let meta = Arc::new(meta);
     let client: Arc<Client> = Arc::clone(services.github.inner());
 
-    let (http_status, last_error, worker_parallelism) = dispatch::dispatch_issues(
-        &cfg,
-        Arc::clone(&services),
-        Arc::clone(&meta),
-        Arc::clone(&pool),
-        cancellation.clone(),
-        Arc::clone(&client),
-        Arc::clone(&store),
-        Arc::clone(&circuit_store),
-        &state_dir,
-        set,
-        pr_step_error,
-    )
-    .await?;
+    let http_status: Option<u16> = pr_step_error.as_ref().and_then(extract_http_status);
+    let last_error: Option<CaduceusError> = pr_step_error;
+    let worker_parallelism = cfg.worker_parallelism.max(1) as usize;
 
     let (http_status, last_error) = review_dispatch::dispatch_reviews(
         &cfg,
@@ -164,33 +133,24 @@ pub async fn tick_inner(
         &gate,
         meta.as_ref(),
         now,
-        any_304,
-        any_200,
         http_status,
         cfg.poll_interval_seconds,
         last_error.as_ref(),
     )
 }
 
-#[allow(clippy::too_many_arguments)]
 fn persist(
     gate: &CadenceGate,
     meta: &MetaStore,
     now: DateTime<Utc>,
-    any_304: bool,
-    any_200: bool,
     http_status: Option<u16>,
     poll_interval_seconds: u64,
     last_error: Option<&CaduceusError>,
 ) -> CaduceusResult<TickOutcome> {
-    // 7. Persist the final tick outcome. With the queue
-    //    drained, the tick reports `Idle304` if every polled
-    //    repo returned a cached 304, otherwise `IdleEmpty`.
-    let outcome = if any_304 && !any_200 {
-        TickOutcome::Idle304
-    } else {
-        TickOutcome::IdleEmpty
-    };
+    // 7. Persist the final tick outcome. Issue polling (the only
+    //    source of cached-304 outcomes) was deleted in P6-2
+    //    (#956), so a tick with nothing to fold reports IdleEmpty.
+    let outcome = TickOutcome::IdleEmpty;
     finish_tick_outcome(
         gate,
         meta,

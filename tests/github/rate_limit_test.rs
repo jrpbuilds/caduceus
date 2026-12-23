@@ -123,59 +123,6 @@ fn poll_interval_header_malformed_is_none() {
     assert!(poll_interval_from_headers(&headers).is_none());
 }
 
-// 429 mid-pagination
-
-#[tokio::test]
-async fn four_twenty_nine_mid_pagination_short_circuits_poll() {
-    let gh = MockGitHub::start().await;
-    // Page 1 returns 200 with rate-limit headers still allowing
-    // more requests.
-    let next_url = format!(
-        "{}/repos/octocat/hello-world/issues?per_page=100&page=2&labels=autofix&state=open&sort=updated&direction=desc",
-        gh.uri()
-    );
-    let link_header = format!("<{next_url}>; rel=\"next\"");
-    Mock::given(method("GET"))
-        .and(path("/repos/octocat/hello-world/issues"))
-        .and(wiremock::matchers::query_param_is_missing("page"))
-        .respond_with(
-            ResponseTemplate::new(200)
-                .insert_header("link", link_header)
-                .insert_header("x-ratelimit-remaining", "5")
-                .set_body_string("[]"),
-        )
-        .expect(1)
-        .mount(gh.server())
-        .await;
-    // Page 2 returns 429.
-    Mock::given(method("GET"))
-        .and(path("/repos/octocat/hello-world/issues"))
-        .and(wiremock::matchers::query_param("page", "2"))
-        .respond_with(
-            ResponseTemplate::new(429)
-                .insert_header("x-ratelimit-remaining", "0")
-                .insert_header("x-ratelimit-reset", "0"),
-        )
-        .expect(1)
-        .mount(gh.server())
-        .await;
-
-    let state_dir = tempdir("429");
-    let client = mock_client(&gh, &state_dir);
-    let mut cfg = Config::test_defaults(&state_dir);
-    cfg.ticket_label_code = "autofix".to_string();
-    cfg.watched_repos = vec!["octocat/hello-world".to_string()];
-
-    let result = caduceus::poll::poll_code(&client, &cfg, &cfg.watched_repos).await;
-    let err = result.expect_err("429 surfaces");
-    let text = format!("{err:?}");
-    assert!(text.contains("RateLimited"), "expected RateLimited: {text}");
-
-    // The 429 page is the one the test cares about; the poll loop
-    // records the observation on the *current* page, so the
-    // 429 page is the one that drives the typed error.
-}
-
 // Remaining zero on 200
 
 #[tokio::test]
