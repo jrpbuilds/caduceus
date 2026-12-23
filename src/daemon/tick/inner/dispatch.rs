@@ -3,8 +3,8 @@
 //!
 //! The step-6 issue-claim dispatch loop was deleted in
 //! P6-2 (#956) with the ticket path: in-flight issue
-//! entries are terminally dispositioned in the reap phase, and
-//! the review-claim drain lives in `review_dispatch`.
+//! entries are ignored (P6-3a stop-use), and the
+//! review-claim drain lives in `review_dispatch`.
 
 use tokio::task::JoinSet;
 

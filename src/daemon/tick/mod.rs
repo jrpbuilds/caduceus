@@ -36,10 +36,8 @@
 //!    configured `rerun_command` and enqueue an explicit
 //!    same-SHA re-review when an allowlisted author asked.
 //!    In-flight issue entries left by the deleted ticket path
-//!    are terminally dispositioned in step 3.7 (P6-2, #956):
-//!    they become Skipped with a recorded reason (see
-//!    `awaiting_review::dispose_inflight_issue_entries`; the
-//!    module name is historical).
+//!    are ignored entirely (P6-3a stop-use, #957): the tick
+//!    never opens the issue queue store.
 //! 6. Claim eligible review entries via `acquire_next_review`
 //!    through the worker pool and JoinSet, bounded by
 //!    `max_reviews_per_tick`; fold finished tasks. Spawn the

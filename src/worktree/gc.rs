@@ -40,9 +40,8 @@ pub async fn gc(config: &Config, older_than_days: u64, dry_run: bool) -> Caduceu
     let age_cutoff = now - chrono::Duration::days(older_than_days as i64);
 
     // Step 1: collect the set of worktree paths that are
-    // currently in use. A worktree is "in use" if any claim
-    // file references it, or if any heartbeat file is
-    // recent. We read the directory and build an in-memory
+    // currently in use: a worktree is "in use" if any
+    // heartbeat file is recent. We read the directory and build an in-memory
     // set; this is O(n) where n = total claims + heartbeats.
     let in_use = collect_in_use_worktree_paths(state_dir, config).await?;
 
@@ -265,8 +264,8 @@ pub(crate) async fn list_worktrees_porcelain(
 }
 
 /// Collect canonical worktree paths that are currently
-/// referenced by an active claim file or by a fresh
-/// heartbeat. The result is used to exclude worktrees from
+/// referenced by a fresh heartbeat. (P6-3a stop-use: issue
+/// claim files under `claims/` are no longer consulted.) The result is used to exclude worktrees from
 /// GC. Freshness for heartbeats is the mtime within the
 /// last hour (twice the documented heartbeat interval).
 async fn collect_in_use_worktree_paths(
@@ -274,38 +273,9 @@ async fn collect_in_use_worktree_paths(
     config: &Config,
 ) -> CaduceusResult<std::collections::HashSet<PathBuf>> {
     let mut paths: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
-    // Claims.
-    let claims_dir = state_dir.join("claims");
-    if claims_dir.is_dir() {
-        let entries = std::fs::read_dir(&claims_dir).map_err(|err| CaduceusError::Worktree {
-            context: "gc",
-            stderr: format!("read_dir {}: {err}", claims_dir.display()),
-        })?;
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if !path
-                .file_name()
-                .and_then(|s| s.to_str())
-                .map(|s| s.ends_with(".claim"))
-                .unwrap_or(false)
-            {
-                continue;
-            }
-            if let Ok(bytes) = std::fs::read(&path) {
-                if let Ok(body) =
-                    serde_json::from_slice::<crate::state::queue::ClaimFileBody>(&bytes)
-                {
-                    if let Some(wt) = body.worktree_path {
-                        if let Ok(c) = std::fs::canonicalize(&wt) {
-                            paths.insert(c);
-                        } else {
-                            paths.insert(wt);
-                        }
-                    }
-                }
-            }
-        }
-    }
+    // (P6-3a stop-use: issue claim files under `claims/` are
+    // no longer consulted to protect worktrees from GC.)
+
     // Heartbeats. A heartbeat is fresh if its mtime is
     // within the last hour; the documented heartbeat
     // interval is 30 minutes, so a one-hour cutoff tolerates
@@ -441,8 +411,8 @@ fn collect_orphan_worktrees(
 
 /// Bounded startup legacy sweep. Prunes stale/missing/foreign
 /// `.git/worktrees/` registrations from adopted repos on daemon
-/// startup. Skips in-use claims, live heartbeats, and
-/// registered-present worktrees. Logs prunes at info and failures
+/// startup. Skips live heartbeats and registered-present
+/// worktrees. Logs prunes at info and failures
 /// at warn; never aborts startup.
 pub async fn prune_legacy_registrations(config: &Config) {
     let state_dir = &config.state_dir;

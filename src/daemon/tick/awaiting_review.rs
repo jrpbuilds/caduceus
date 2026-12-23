@@ -1,90 +1,11 @@
-use std::path::Path;
-
 use chrono::{DateTime, Utc};
-use tracing::{info, warn};
 
 use crate::daemon::orchestration::{ActiveRunGuard, FailureClass};
 use crate::github::RateLimitInfo;
 use crate::infra::config::Config;
 use crate::infra::error::{CaduceusError, CaduceusResult};
 use crate::state::meta::{CadenceGate, MetaStore, TickOutcome};
-use crate::state::queue::{Phase, StateStore};
-
-/// Terminal disposition for in-flight issue entries (Phase 6 P6-2,
-/// #956). The ticket path is deleted, so every non-terminal queue
-/// entry (queued, claimed by a dead incarnation, dry-run previewed,
-/// or parked awaiting review) is skipped with an operator-visible
-/// reason recorded as `last_error`. AwaitingReview entries' PRs are
-/// left untouched on GitHub — the daemon no longer polls them, so an
-/// operator merges or closes them manually. SQLite checkpoint rows
-/// for transitioned runs are pruned best-effort (the awaiting-review
-/// poller pruned them on its Done arm the same way). Idempotent:
-/// terminal phases are untouched, so the sweep is a no-op once the
-/// queue has drained.
-pub(crate) fn dispose_inflight_issue_entries(store: &StateStore, state_dir: &Path) {
-    let snap = match store.snapshot() {
-        Ok(snap) => snap,
-        Err(err) => {
-            warn!(error = %err, "issue entry disposition sweep skipped; snapshot failed");
-            return;
-        }
-    };
-    let mut disposed: u32 = 0;
-    for entry in snap.entries.values() {
-        if matches!(
-            entry.phase,
-            Phase::Done | Phase::Failed | Phase::Skipped | Phase::NeedsAttention
-        ) {
-            continue;
-        }
-        let mut reason = "ticket work removed in 3.0 (Phase 6 P6-2): entry terminally skipped; no worker will run for this issue".to_string();
-        if entry.phase == Phase::AwaitingReview {
-            match entry.finalization.as_ref().and_then(|f| f.pr_number) {
-                Some(pr_number) => reason.push_str(&format!(
-                    "; its PR #{pr_number} was left untouched on GitHub for operator merge/close (daemon no longer polls it)"
-                )),
-                None => reason.push_str("; it was awaiting review of an untracked PR"),
-            }
-        }
-        match store.skip_issue_entry_terminal(&entry.key, &reason) {
-            Ok(true) => {
-                disposed += 1;
-                info!(
-                    issue = %entry.key.display_key(),
-                    phase = ?entry.phase,
-                    "dispositioned in-flight issue entry to Skipped (P6-2)"
-                );
-                if let Some(fin) = entry.finalization.as_ref() {
-                    match crate::state::checkpoints::delete_checkpoints_for_run_in(
-                        state_dir,
-                        &fin.run_id,
-                    ) {
-                        Ok(0) => {}
-                        Ok(pruned) => info!(
-                            pruned,
-                            run_id = %fin.run_id,
-                            "pruned terminal run checkpoints"
-                        ),
-                        Err(err) => warn!(
-                            error = %err,
-                            run_id = %fin.run_id,
-                            "failed to prune terminal run checkpoints; continuing"
-                        ),
-                    }
-                }
-            }
-            Ok(false) => {}
-            Err(err) => warn!(
-                error = %err,
-                issue = %entry.key.display_key(),
-                "failed to disposition in-flight issue entry; continuing"
-            ),
-        }
-    }
-    if disposed > 0 {
-        info!(disposed, "in-flight issue entry disposition sweep complete");
-    }
-}
+use crate::state::queue::Phase;
 
 /// Extract a stable source tag and the embedded recovery command from
 /// a terminal-class error. Returns `None` when the error cannot be
@@ -197,13 +118,6 @@ pub async fn handle_infra_or_retry_for_tests(
     class: FailureClass,
 ) -> CaduceusResult<TickOutcome> {
     handle_infra_or_retry(cfg, guard, err, class).await
-}
-
-/// Test seam for [`dispose_inflight_issue_entries`]. Mirrors the
-/// private function exactly so integration tests can drive the
-/// disposition sweep directly without a full tick.
-pub fn dispose_inflight_issue_entries_for_tests(store: &StateStore, state_dir: &Path) {
-    dispose_inflight_issue_entries(store, state_dir)
 }
 
 pub(crate) fn outcome_for_class(class: FailureClass) -> TickOutcome {
