@@ -21,6 +21,8 @@
 //!    path and label plain `docker push` Docker-format/non-canonical.
 //! 7. `created` derives from `SOURCE_DATE_EPOCH` (else the source
 //!    commit time), never the build wall clock (Q-P5-11).
+//! 8. The worker Containerfile keeps its exact apt version pins
+//!    and the build-time `git --version` assert (R3 pin discipline).
 
 use std::fs;
 use std::path::PathBuf;
@@ -281,6 +283,21 @@ fn readmes_document_buildx_publish_and_warn_on_docker_push() {
         assert!(
             !without_warning.contains("docker push"),
             "{readme_path} must not instruct a plain docker push outside the warning"
+        );
+    }
+}
+
+#[test]
+fn worker_containerfile_pins_apt_versions_and_asserts_git() {
+    let worker = read_repo_file(WORKER_CONTAINERFILE);
+    for needle in [
+        "git=1:2.47.3-0+deb13u1",
+        "ca-certificates=20250419+deb13u1",
+        "&& git --version",
+    ] {
+        assert!(
+            worker.contains(needle),
+            "{WORKER_CONTAINERFILE}: must keep `{needle}` (R3 pin discipline)"
         );
     }
 }

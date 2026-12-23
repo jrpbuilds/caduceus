@@ -1322,7 +1322,7 @@ wait on P1–P5/P7, self-exclusion wording on P6.
 | PR-H1b-C1 (search bundle) | C1 multi-pattern search bundle: one call, patterns array; shared cumulative byte cap (= existing search cumulative cap, not a new number) plus per-pattern sub-caps = shared ÷ pattern count (dynamic, stated normative); withheld breakdowns: per-pattern withheld counts are **not** returned (aggregated secret counts are an existence oracle) — one total withheld count with reason code only. "~3-pattern" is an arm variable (live arm matrix spans 1–5 patterns), not normative. | `src/review/engine/tools.rs`; tests | M | Secret-heavy fixture pin (withheld totals only, no per-pattern breakdown in result shape); C1 measured against sequential search in a live paired arm; inconclusive arm ⇒ ships default-off behind its flag (§Rollback) |
 | PR-HP-SHADOW (shadow economics) | Lab-execution shadow (captures hold no read sequence/durations, so capture-rescore is invalid here): ordered H0-TAP executions with a predictor proposing future reads (targets: C3 pairing candidates, files named in the current read); temporal scoring (predict at t, score only hits consumed after t; leakage pin). Economics over named tap fields: net = Σ hits' hidden ms − Σ misses' wasted ms − predictor cost; wasted-fetch cost priced at **contended** wall against the post-H1 batched baseline, not serial wall. Hit accounting: hits consumed via the result cache, counted and `paths_read`-visible; discarded predictions (misses/evictions) never enter history, prompts, or gates — that scoping, not "never consumed", is the invariant. | `tests/eval/` shadow harness over H0-TAP; predictor prototype test-side | M | Verdict record (build/decline) — no runtime in this slice. Pre-H1 numbers admissible only as a labelled upper-bound screen; the build gate re-evaluates post-H1 |
 | PR-HP (runtime, conditional) | Speculative prefetch seam, default-off behind `auto_review.prefetch` (proposed key, §Rollback). Opens only if H0-AGG re-gate passes post-H1 (tool-wall share of round wall ≥15%, confirmed labelled prior 2026-12-21) **and** PR-HP-SHADOW economics positive on the batched baseline. Stacks on PR-H1b (C3 targets); if H1b-C2C3 declines, HP targets shrink to current-read names only and the gate re-evaluates before build. Prefetch traverses the same validated read paths as demand reads in both regimes (host tools in-process, worker tools under OCI); predictor decisions logged identically per regime. | predictor + prefetch seam (demand reads unchanged); tests | M | Pins: discarded predictions absent from messages/history/gate inputs; hits counted + `paths_read`-visible; no widened path surface; wasted-fetch budget reported per run |
-| PR-H5a (capture provenance) | CaptureRecord additive fields `worker_binary_sha256` + `image_digest` (serde-default). Stamper per regime: in-process, the daemon stamps its own binary digest at capture persist; under OCI, the worker stamps its own binary digest into the result envelope and the host persists envelope value + the acquired image digest from runtime inspection (configured pin vs acquired digest are distinct fields conceptually; either may be absent, absence encodes `null`, never a guess). Schema policy (Jake ruling 2026-12-21): one bump, `CAPTURE_SCHEMA_VERSION` 14→15, carrying all Phase 4 capture echoes in this single bump — additive serde-default only; rename/retype would bump again and is out of scope. The old-unreadable loss window on rollback is identical to no-bump (`deny_unknown_fields`); it is owned by the runbook, not by avoiding the bump. Old host vs new worker decode behaviour pinned, not assumed. Partial captures (worker died mid-run) carry-mechanism: fields present-or-absent per above, never fabricated. **Full-H5a erratum** (rulings #860 D0–D6, recorded 2026-12-21; landed #938 @ `7f863059`): a further single bump 15→16 adds `image_repo_digest` (selected from `NormalizedImage.repo_digests` by case-insensitive suffix over the configured pin, repo-part preference, never fabricated), `image_pin_digest` (the configured pin's `sha256:<manifest>` half), and host-stamped `execution_regime` ∈ {`in_process`, `oci_binary`} (stamped at the persist seams, present-wins; the worker-stamped `worker_binary_sha256` is still never overwritten). `image_digest` keeps its v15 meaning (the acquired `NormalizedImage.id`). All three are shape-checked at intake (malformed = rejection). The H0 aggregator consumes the stamps test-side (provenance cross-tab, straddle exclusion) in the same PR. | capture persist seam; `src/executor/oci_tail.rs` envelope validation; tests | M | Old rows decode both sides (capture + lab separately scoped pins); dogfood proof per regime (stamped digest == independently computed digest of the running artifact); v14→v15 loss-window behaviour pinned (forward-schema persist-skip on skew + OCI exact-equality refusal both directions; SCHEMA stamp never deleted by code); v15→v16 likewise (17-into-16 and 15-into-16 envelope refusal, v15 rows decode with the new fields absent, v15 capture dir upserts under the v16 binary with stamps retained — E28 pins); per-regime dogfood proof on live captures still owed (#860, ops-owned) |
+| PR-H5a (capture provenance) | CaptureRecord additive fields `worker_binary_sha256` + `image_digest` (serde-default). Stamper per regime: in-process, the daemon stamps its own binary digest at capture persist; under OCI, the worker stamps its own binary digest into the result envelope and the host persists envelope value + the acquired image digest from runtime inspection (configured pin vs acquired digest are distinct fields conceptually; either may be absent, absence encodes `null`, never a guess). Schema policy (Jake ruling 2026-12-21): one bump, `CAPTURE_SCHEMA_VERSION` 14→15, carrying all Phase 4 capture echoes in this single bump — additive serde-default only; rename/retype would bump again and is out of scope. The old-unreadable loss window on rollback is identical to no-bump (`deny_unknown_fields`); it is owned by the runbook, not by avoiding the bump. Old host vs new worker decode behaviour pinned, not assumed. Partial captures (worker died mid-run) carry-mechanism: fields present-or-absent per above, never fabricated. **Full-H5a erratum** (rulings #860 D0–D6, recorded 2026-12-21; landed #938 @ `7f863059`): a further single bump 15→16 adds `image_repo_digest` (selected from `NormalizedImage.repo_digests` by case-insensitive suffix over the configured pin, repo-part preference, never fabricated), `image_pin_digest` (the configured pin's `sha256:<manifest>` half), and host-stamped `execution_regime` ∈ {`in_process`, `oci_binary`} (stamped at the persist seams, present-wins; the worker-stamped `worker_binary_sha256` is still never overwritten). `image_digest` keeps its v15 meaning (the acquired `NormalizedImage.id`). All three are shape-checked at intake (malformed = rejection). The H0 aggregator consumes the stamps test-side (provenance cross-tab, straddle exclusion) in the same PR. | capture persist seam; `src/executor/oci_tail.rs` envelope validation; tests | M | Old rows decode both sides (capture + lab separately scoped pins); dogfood proof per regime (stamped digest == independently computed digest of the running artifact); v14→v15 loss-window behaviour pinned (forward-schema persist-skip on skew + OCI exact-equality refusal both directions; SCHEMA stamp never deleted by code); v15→v16 likewise (17-into-16 and 15-into-16 envelope refusal, v15 rows decode with the new fields absent, v15 capture dir upserts under the v16 binary with stamps retained — E28 pins); per-regime dogfood proof dispositioned at close (#860: OCI leg proven live 2026-12-22, in-process leg carried as named exception; closed) |
 | PR-H5b (lab seam + UA pin) | Lab-envelope fields only: `exec_outcome`, `exec_exit_code`, `exec_duration_ms`, stdout/stderr sha256 over scrubbed text + scrubbed byte length (scrubbers: `scrub_capture_host_side` lineage in `src/executor/oci_tail.rs` and its in-process persist counterpart; raw lengths never persisted), `image_digest` (null under in-process lab), named `phase_timings_ms` keys = {prep_ms, finder_ms, verifier_ms, synth_ms} (no free-form map; never B3 evidence). User-Agent enumeration pin: the pin enumerates client construction sites by construction-site registry (every `reqwest::Client` builder site carrying `user_agent`) — enumeration method is the registry, maintained at each new client site; A1b's checks client is enumerated from day one. | lab envelope (soak rows); client construction sites; tests | S | Old lab rows decode; digests only, never raw output; registry pin fails on an unregistered construction site (fixture pin) |
 | H2 (Slice 2) | Decision gate, redesign-or-decline: the original spawn-sequencing premise is false by geometry (B1) — lane focus sits second in the system message, before schema and prime, so sequencing warms only the ~4.2KB core pack, never the 65–235k-token prime. Trigger statistic = H0 first-send split (lane-1 vs later-lane `cache_read` delta over measurable cells); trigger (Jake ruling 2026-12-21) = Δ CI95 lower bound > 0 AND point Δ ≥10% of the lane-0 median first-send `cache_read`. Shapes that remain: (i) prompt-restructure arm (lane focus after schema, or explicit `cache_control` markers — none exist in `src/llm/` today) behind ablation, live stratified gate only (fakes cannot measure provider prefix cache), warm wait bounded by min(derived bound, remaining/4) where remaining = absolute deadline − elapsed at fan-out, charged against lane 1 inside the shared deadline (never extends it); abort thresholds: skip wait when derived delta < trigger threshold, lane-skip/partial-verdict abort readout recorded; per-route fallback: routes without `cache_control` support (BYOK-blind legs) use sequencing only or decline per route; or (ii) recorded decline-by-geometry on H0 numbers. Warm-wait bound derives from H0 data, never a guessed constant. **Decision recorded 2026-12-21: declined.** On the formal #925-cohort run (#925 comment 7923030609): Δ = 0 tok, CI95 [−128, 0], against the 179.2 tok threshold (10% of the lane-0 median first-send `cache_read` of 1792 tok; the trigger also requires CI95 lower > 0) — not met on either leg. Issue record: #868 comment 7924441193. Reopen trigger: a later cohort with ΔCI95 lower > 0 AND Δ ≥ 10% of lane-0 median first-send `cache_read`. Core-pack tokens were not supplied to the formal run (reference input only; it does not enter the Δ trigger). No prompt, cache-control, or behaviour change ships under this decision. | arm: `finder.rs` prompt assembly + `mod.rs` fan-out; decline: spec record only | — | Decision recorded with H0 split first-send numbers + the threshold used attached; no build without the arm verdict |
 | H4 (Slice 4 / M3) | **Closed declined-by-default.** The term has no agreed definition (candidates ranked in the locked plan; budget-discount reading rejected as double-counting). No PR unless the reopen trigger fires. Reopen trigger (numeric, named pinner): H0-TAP measures a candidate shape ≥25% of round wall (locked-plan prior, confirmed labelled prior 2026-12-21; 10–25% grey zone is informative only) **and** Jake pins the term definition; both recorded. The decline then carries the H0 numbers as its record. | spec record only | — | Decline stands unless the numeric trigger and the pinned definition are both recorded |
@@ -1762,8 +1762,8 @@ with the schema; deletion otherwise remains Phase 6.
 
 1. Decisions record first, on their owning issues. Jake-ruled
    items above are recorded; #860 D-rulings recorded 2026-12-21
-   (full H5a landed #938); gate-slot ordering remains owed
-   (Revisits) and blocks its builders only.
+   (full H5a landed #938); gate-slot ordering recorded in
+   Revisits (R4, 2026-12-22) and blocks its builders only.
 2. #925 verdict run (light pre-booked slot) before any deploy that
    flips the primary measurement segment; one run produces B3 +
    #854 tail + #866/#867/#868 numbers.
@@ -1793,32 +1793,105 @@ B3 verdict once (#925), each of #862–#868
 arm/decline/`unmeasurable` on its numbers, full H5a dogfood
 proof per regime (#860), #858 readback, #857 assert + pin
 (#705), #743 closed or carried exception with dated ruling,
-#851 carried exception standing — remain owed and tracked in
-the Track H-tail and Track P tables above, which this removal
-does not discharge; (v) this section truthful at close (this
-removal record, register end-state, H-tail/P tables) with
-revisits dispositioned below. No all-decline close without
-explicit close-gate acceptance (Phase 4 rule carried
-forward); no claim exceeds its lab/verdict evidence.
+#851 carried exception standing — remained owed at removal
+and tracked in the Track H-tail and Track P tables above,
+which this removal does not discharge; at close
+(2026-12-22), #860 (OCI leg proven live, in-process leg
+carried as named exception, closed), #866 (verifier-tail
+carry-read, closed), and #893 (settled-n tripwire, closed)
+are dispositioned in the close records below, #851's
+exception stands open as its record, and the remaining
+tails stay owed and tracked as above; (v) this section
+truthful at close (this removal record, register end-state,
+H-tail/P tables) with revisits R1–R4 dispositioned below
+and the Phase 5 close-gate acceptance recorded on #982
+(2026-12-22). No all-decline close without explicit
+close-gate acceptance (Phase 4 rule carried forward); no
+claim exceeds its lab/verdict evidence.
+
+Close records (2026-12-22):
+
+- #866: verifier-tail read recorded and closed as completed
+  (carry-read; ≥20% prior did not fire, heavy bucket empty).
+- #893: formal settled-n tripwire recorded (primary cell
+  settled n=42; cumulative 49) and closed as completed.
+- #860: OCI-regime v16 proof proven live 2026-12-22 (first
+  v16 capture, digest equality by independent paths); the
+  in-process leg cannot accrue on the OCI-only dogfood box
+  and is carried as the named exception recorded there
+  (trigger: first trusted-host v16 run); #860 closed as
+  completed.
+- #851: PV-09/GAP-3/GAP-4 carried as the dated named
+  exception recorded on #851; issue remains open as that
+  record.
 
 ### Revisits and open values
 
-- **Slow-lane pin; C4/C5/C6 locked-plan non-goals** — declined
-  for Phase 4, revisit at Phase 5 gate. Disposition still owed;
-  none is on the lab critical path. Recommendation carried in
-  elaboration: carry declined unless an owner names gate numbers
-  (slow-lane only on H0-TAP evidence of such a shape).
+- **R1 — Slow-lane pin: carry declined** — Declined for Phase 4
+  (no slow-lane shape in the Train H slices); revisited at
+  Phase 5 scoping. No H0-TAP evidence naming a slow-lane shape
+  exists on the record, and none is on the Phase 5 close
+  critical path. Carried declined. Reopen trigger: measured
+  tap/capture evidence naming a concrete slow-lane shape,
+  filed with its numbers.
+- **R2 — C4/C5/C6 locked-plan non-goals: carry declined;
+  seed-`file_diff` memo stays parked** — C4/C5/C6 were recorded
+  declined for Phase 4 and revisited at Phase 5 scoping. None
+  of the three carries a Phase 5 gate with numbers, and none
+  sits on the close path. Each is carried declined; reopening
+  any of them requires its owner to name a gate with measured
+  numbers first. Seed-`file_diff`/cross-generation memo stays
+  parked. Trigger unchanged (H0 duplication measurement, home
+  #748); cut the follow-up issue only if that measurement
+  fires.
 - **#860 D-rulings** — schema bump, `image_digest` semantics,
   pin-field form, regime tagging, aggregator-consumption scope,
   plus template-hash/partial-capture ratifications: recorded on
   #860 (2026-12-21) before coding; full H5a landed via #938
-  (`7f863059`). Still owed: per-regime dogfood proof
-  on live captures (#860 remains open for that leg).
-- **Seed-`file_diff`/cross-generation memo** — parked; trigger
-  unchanged (H0 duplication measurement, #748 link); cut the
-  follow-up only if triggered.
-- **apt pins + `git --version` assert** — owed to the deploy
-  runbook image section.
+  (`7f863059`). Dispositioned at close: OCI-regime v16 proof
+  proven live 2026-12-22 (first v16 capture, digest equality
+  by independent paths); the in-process leg cannot accrue on
+  the OCI-only dogfood box and is carried as the named
+  exception recorded on #860 (trigger: first trusted-host v16
+  run); #860 closed as completed.
+- **R3 — apt pins + `git --version` runbook lines** — Image
+  build discipline (worker image,
+  `plugin-assets/worker-image/Containerfile`): the base is
+  digest-pinned (`debian:trixie-slim@sha256:110eb732…`); apt
+  packages are pinned to exact versions in the same change
+  (`git=1:2.47.3-0+deb13u1`,
+  `ca-certificates=20250419+deb13u1` in the `apt-get install`
+  line), and the build asserts `git --version` succeeds and
+  logs its output. Runbook image steps record both the pins
+  and the asserted version per published digest. The reference
+  fixture image carries no apt packages and inherits no
+  assert. Pin values landed with this build slot, verified
+  2026-12-23 against the pinned base's current trixie apt
+  repos (`apt-cache madison` candidate in trixie/main) and by
+  a podman build from the pinned base, whose assert logged
+  `git version 2.47.3`.
+- **R4 — Gate-slot ordering record (with executed HV
+  sequence)** — Decisions record first, on their owning
+  issues. Merges and cargo gates serialise on the single
+  `-j6` lane; segment-sensitive aggregator reads run on a
+  light pre-booked `-j2` slot ahead of full gates and
+  **before any deploy that flips the primary measurement
+  segment** (one run produces B3 + #854 tail + #866/#867/#868
+  numbers). Observed compliance: the #925 verdict run
+  (2026-12-21, report window closing 18:10:01Z) preceded the
+  18:30:57Z tip deploy, whose cell preservation was verified
+  before swap. Executed sequence for the remaining reads,
+  2026-12-22: post-#924 aggregator read ran before the v16
+  deploy (08:55Z; HV capped `unmeasurable:prereq_835` by an
+  entrance wiring gap — `prereq_835_deployed` had no operator
+  setting), then the v16 deploy (T0 09:05:24Z, forward-fix pin
+  correction 09:18:04Z, first v16 capture 09:34Z), then the
+  entrance-lifted re-run after #965 (16:00Z, gate
+  `76b2a392…`): HV `unmeasurable:n`, heavy bucket (10–24
+  clusters) n=0 — recorded on #866. Standing order: segment
+  reads keep their pre-booked light slot ahead of
+  segment-flipping deploys; each deploy opens its own
+  timeline segment at its T0.
 
 ---
 

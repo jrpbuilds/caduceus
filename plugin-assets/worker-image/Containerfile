@@ -25,7 +25,8 @@ FROM docker.io/library/debian:trixie-slim@sha256:110eb7328fd5fe79e6ffe98b9049db1
 # roots via reqwest rustls-tls — verified in Cargo.lock —
 # so this is the git leg, not the LLM leg).
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends git ca-certificates \
+    && apt-get install -y --no-install-recommends git=1:2.47.3-0+deb13u1 ca-certificates=20250419+deb13u1 \
+    && git --version \
     && rm -rf /var/lib/apt/lists/*
 
 # The engine binary, staged by the build driver (release
