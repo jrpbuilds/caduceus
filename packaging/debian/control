@@ -1,0 +1,19 @@
+Package: caduceus
+Version: @VERSION@
+Section: admin
+Priority: optional
+Architecture: @ARCH@
+Maintainer: @MAINTAINER@
+Installed-Size: @INSTALLED_SIZE@
+Depends: adduser, git, libc6 (>= 2.34)
+Recommends: systemd
+Homepage: https://github.com/jrpbuilds/caduceus
+Description: Review and ticket daemon for GitHub (standalone)
+ Caduceus is a single-host daemon that auto-reviews pull requests and
+ implements labelled handoff tickets. This package installs the standalone
+ binary, its systemd units, and a configuration skeleton under
+ /etc/caduceus. It contains no Hermes plugin; standalone installs supply
+ their own worker harness via worker_command in the configuration.
+ .
+ The system service is configured in /etc/caduceus/config.yaml with state
+ in /var/lib/caduceus. A per-user service variant is also shipped.

@@ -1,0 +1,25 @@
+#!/bin/sh
+# Caduceus deb postrm: clean up enablement on purge.
+#
+# Deliberately NOT done here, matching the RPM:
+#   - /var/lib/caduceus (daemon state) is never deleted by the package.
+#     Purge removes the /etc/caduceus conffiles via dpkg; delete state
+#     by hand (rm -rf /var/lib/caduceus) only after stopping the service.
+#   - the caduceus system user is not removed.
+set -e
+
+case "$1" in
+    purge)
+        if command -v deb-systemd-helper >/dev/null 2>&1; then
+            deb-systemd-helper purge caduceus.service >/dev/null 2>&1 || true
+        fi
+        ;;
+    remove|upgrade|disappear|failed-upgrade|abort-install|abort-upgrade)
+        ;;
+    *)
+        echo "postrm called with unknown argument \`$1'" >&2
+        exit 1
+        ;;
+esac
+
+exit 0

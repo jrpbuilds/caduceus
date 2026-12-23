@@ -1,0 +1,46 @@
+#!/bin/sh
+# Caduceus deb postinst: create the service user, ensure the state
+# directory exists, and enable (but do not start) the system unit.
+# Configuration comes from /etc/caduceus/config.yaml, which the operator
+# edits before starting the service.
+set -e
+
+case "$1" in
+    configure)
+        # Single source of truth for the account is the shipped
+        # sysusers.d entry; fall back to adduser on hosts without
+        # systemd-sysusers.
+        if ! getent passwd caduceus >/dev/null 2>&1; then
+            if command -v systemd-sysusers >/dev/null 2>&1; then
+                systemd-sysusers /usr/lib/sysusers.d/caduceus.conf
+            fi
+        fi
+        if ! getent passwd caduceus >/dev/null 2>&1; then
+            adduser --system --group \
+                --home /var/lib/caduceus \
+                --shell /usr/sbin/nologin \
+                --disabled-password \
+                caduceus
+        fi
+
+        # StateDirectory= in the unit also creates this on first start;
+        # creating it here keeps the home directory present either way.
+        if [ ! -d /var/lib/caduceus ]; then
+            install -d -o caduceus -g caduceus -m 0755 /var/lib/caduceus
+        fi
+
+        # Enable like a distro preset would; never auto-start, since the
+        # shipped configuration skeleton needs operator edits first.
+        if command -v deb-systemd-helper >/dev/null 2>&1; then
+            deb-systemd-helper enable caduceus.service >/dev/null 2>&1 || true
+        fi
+        ;;
+    abort-upgrade|abort-remove|abort-deconfigure)
+        ;;
+    *)
+        echo "postinst called with unknown argument \`$1'" >&2
+        exit 1
+        ;;
+esac
+
+exit 0

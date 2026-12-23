@@ -33,6 +33,15 @@ pub(crate) use queue::resolve_queue_config;
 /// never reach the `None` arm.
 pub fn run() -> CaduceusResult<()> {
     let cli = Cli::parse();
+    if cli.generate_man {
+        // Packaging helper: render the man page from the same clap
+        // definition that serves `--help`, so the shipped
+        // `caduceus.1` cannot drift from the binary. Hidden flag;
+        // no config is resolved on this path.
+        let man = clap_mangen::Man::new(Cli::command());
+        man.render(&mut std::io::stdout())?;
+        return Ok(());
+    }
     match cli.command {
         // Bare `caduceus`: print help to stdout and exit 0. `main`
         // maps the returned `Ok(())` to exit code 0, so this stays
