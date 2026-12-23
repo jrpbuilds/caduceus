@@ -60,10 +60,10 @@ fn normalize(workflow: &str, raw: &str) -> String {
 
 // Same failure at two SHAs: every extracted line differs only in
 // volatile tokens (duration, run counts, path prefix, line:col, hex,
-// timestamp, ANSI, ordering, duplicates).
+// timestamp, thread id, ANSI, ordering, duplicates).
 const BASE_LOG: &str = concat!(
     "     FAIL [   1.234s] ( 12/148) caduceus::queue::tests::drain_preserves_order\n",
-    "  thread 'queue::tests::drain_preserves_order' panicked at src/queue/mod.rs:412:9:\n",
+    "  thread 'queue::tests::drain_preserves_order' (55246) panicked at src/queue/mod.rs:412:9:\n",
     "assertion failed: left == right at /home/runner/work/caduceus/caduceus/src/queue/mod.rs:412\n",
     "assertion failed: ptr 0x7f3a9c001000 mismatch (run 2026-12-22T08:49:00.123Z)\n",
 );
@@ -72,7 +72,7 @@ const HEAD_LOG: &str = concat!(
     "\u{1b}[31m     FAIL [   0.987s] (19/152) caduceus::queue::tests::drain_preserves_order\u{1b}[0m\n",
     "assertion failed: ptr 0x7f3a9c009999 mismatch (run 2026-12-22T09:31:44.900Z)\n",
     "assertion failed: left == right at /github/workspace/src/queue/mod.rs:517\n",
-    "  thread 'queue::tests::drain_preserves_order' panicked at src/queue/mod.rs:517:3:\n",
+    "  thread 'queue::tests::drain_preserves_order' (91337) panicked at src/queue/mod.rs:517:3:\n",
 );
 
 #[test]
