@@ -121,7 +121,12 @@ fn human_render_keeps_mandatory_and_diagnostic_results_distinct() {
 }
 
 #[cfg(unix)]
-fn fake_engine(dir: &Path, image_present: bool, userns_remap: bool) -> PathBuf {
+fn fake_engine_with_cgroup(
+    dir: &Path,
+    image_present: bool,
+    userns_remap: bool,
+    podman_shaped: bool,
+) -> PathBuf {
     let image_id = "sha256:0000000000000000000000000000000000000000000000000000000000000000";
     let host = host_platform();
     let security_options = if userns_remap {
@@ -137,8 +142,13 @@ fn fake_engine(dir: &Path, image_present: bool, userns_remap: bool) -> PathBuf {
     } else {
         String::new()
     };
+    let cgroup_json = if podman_shaped {
+        "{\"ServerVersion\":\"test\",\"cgroupVersion\":\"v2\",\"cgroupManager\":\"systemd\"}"
+    } else {
+        "{\"ServerVersion\":\"test\",\"CgroupVersion\":\"2\",\"CgroupDriver\":\"systemd\"}"
+    };
     let script = format!(
-        "#!/bin/sh\ncase \"$1:$2:$3\" in\n  info:--format:*)\n    case \"$3\" in\n      *SecurityOptions*) printf '%s\\n' '{security_options}' ;;\n      *) printf '%s\\n' '{{\"ServerVersion\":\"test\",\"CgroupVersion\":\"2\",\"CgroupDriver\":\"systemd\"}}' ;;\n    esac\n    ;;\n  network:inspect:bridge) exit 0 ;;\n  image:inspect:*)\n    if [ \"$2\" = inspect ] && [ \"$3\" != --format ]; then\n      __PRESENT__\n    else\n      printf '%s\\n' '__IMAGE__'\n    fi\n    ;;\n  pull:*) exit 0 ;;\n  *) exit 1 ;;\nesac\n"
+        "#!/bin/sh\ncase \"$1:$2:$3\" in\n  info:--format:*)\n    case \"$3\" in\n      *SecurityOptions*) printf '%s\\n' '{security_options}' ;;\n      *) printf '%s\\n' '{cgroup_json}' ;;\n    esac\n    ;;\n  network:inspect:bridge) exit 0 ;;\n  image:inspect:*)\n    if [ \"$2\" = inspect ] && [ \"$3\" != --format ]; then\n      __PRESENT__\n    else\n      printf '%s\\n' '__IMAGE__'\n    fi\n    ;;\n  pull:*) exit 0 ;;\n  *) exit 1 ;;\nesac\n"
     )
     .replace(
         "__PRESENT__",
@@ -150,6 +160,15 @@ fn fake_engine(dir: &Path, image_present: bool, userns_remap: bool) -> PathBuf {
 
 #[cfg(unix)]
 fn ready_fixture(image_present: bool, userns_remap: bool) -> (TempDir, Config, ProbeOptions) {
+    ready_fixture_with_cgroup(image_present, userns_remap, false)
+}
+
+#[cfg(unix)]
+fn ready_fixture_with_cgroup(
+    image_present: bool,
+    userns_remap: bool,
+    podman_shaped: bool,
+) -> (TempDir, Config, ProbeOptions) {
     let dir = tempfile::tempdir().expect("tempdir");
     let mut config = Config::test_defaults(dir.path());
     for path in [
@@ -165,7 +184,7 @@ fn ready_fixture(image_present: bool, userns_remap: bool) -> (TempDir, Config, P
     std::fs::create_dir_all(&cgroup_root).expect("create cgroup root");
     std::fs::write(cgroup_root.join("cgroup.controllers"), "cpu memory pids\n")
         .expect("write controllers");
-    let engine = fake_engine(dir.path(), image_present, userns_remap);
+    let engine = fake_engine_with_cgroup(dir.path(), image_present, userns_remap, podman_shaped);
     let options = ProbeOptions {
         cgroup_root,
         engine_binary: Some(engine),
@@ -226,6 +245,35 @@ async fn live_probe_accepts_a_compliant_fake_engine() {
         .checks
         .iter()
         .all(|check| check.status == CheckStatus::Pass));
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn live_probe_accepts_podman_shaped_engine_info() {
+    // Podman `info` JSON uses camelCase cgroup keys
+    // (`cgroupManager` / `cgroupVersion: "v2"`), unlike Docker's
+    // PascalCase (`CgroupDriver` / `CgroupVersion: "2"`). The doctor
+    // cgroup probes must accept both shapes (D7 bake F1).
+    let (_dir, config, options) = ready_fixture_with_cgroup(true, false, true);
+    let report = run_live_with_options(&config, &options).await;
+    assert_eq!(
+        report.verdict,
+        ReadinessVerdict::Ready,
+        "checks: {:?}",
+        report.checks
+    );
+    for id in [CheckId::Resources, CheckId::Primitives] {
+        assert_eq!(
+            report
+                .checks
+                .iter()
+                .find(|check| check.id == id)
+                .expect("check")
+                .status,
+            CheckStatus::Pass,
+            "{id:?} must pass on podman-shaped info"
+        );
+    }
 }
 
 #[cfg(target_os = "linux")]

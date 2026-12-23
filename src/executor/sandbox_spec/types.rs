@@ -124,12 +124,32 @@ pub struct ResolvedIdentity {
     pub userns: Option<&'static str>,
 }
 
+/// SELinux relabel treatment for a bind mount, rendered by the
+/// sandbox renderer as the `:Z` / `:z` mount option. Both engines
+/// accept and ignore either option on non-SELinux hosts, so the
+/// renderer emits it unconditionally.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum MountLabel {
+    /// Private relabel (`:Z`): the host tree is per-run and mounted
+    /// by exactly one container, so it takes that container's
+    /// private MCS label.
+    #[default]
+    Private,
+    /// Shared relabel (`:z`): the host tree is daemon-owned and
+    /// used concurrently (the binary-worker bare mirror — host git
+    /// and overlapping containers all read it). A private label
+    /// would deny the other users and force a recursive relabel
+    /// of the whole tree on every run.
+    Shared,
+}
+
 /// A single bind-mount declaration for a container.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MountSpec {
     pub host_path: PathBuf,
     pub container_path: PathBuf,
     pub read_only: bool,
+    pub selinux_label: MountLabel,
 }
 
 /// A tmpfs mount declaration.
@@ -367,6 +387,7 @@ pub fn select_git_shadow(kind: GitShadowKind, shadow_host: &Path) -> Option<Moun
             host_path: shadow_host.to_path_buf(),
             container_path: PathBuf::from("/workspace/.git"),
             read_only: true,
+            selinux_label: MountLabel::Private,
         }),
         GitShadowKind::Absent => None,
     }
@@ -397,6 +418,7 @@ pub(super) fn assemble_mounts(
                 host_path: worktree_norm,
                 container_path: PathBuf::from(crate::executor::oci_tail::CONTAINER_MIRROR_PATH),
                 read_only: true,
+                selinux_label: MountLabel::Shared,
             },
             None,
         )
@@ -406,6 +428,7 @@ pub(super) fn assemble_mounts(
                 host_path: worktree_norm,
                 container_path: PathBuf::from(CONTAINER_WORKSPACE_PATH),
                 read_only: false,
+                selinux_label: MountLabel::Private,
             },
             select_git_shadow(runtime.git_shadow_kind, &shadow_norm),
         )
@@ -414,6 +437,7 @@ pub(super) fn assemble_mounts(
         host_path: output_norm,
         container_path: PathBuf::from(CONTAINER_OUTPUT_PATH),
         read_only: false,
+        selinux_label: MountLabel::Private,
     };
     (workspace_mount, output_mount, git_shadow)
 }

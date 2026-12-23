@@ -192,7 +192,7 @@ fn renderer_reads_spec_not_argv() {
     let spec = resolve_from(&cfg, "run-004");
     let argv = render(&spec, SandboxEngine::Docker);
     assert!(argv.iter().any(|a| a == "4242:4242"));
-    assert!(argv.iter().any(|a| a.ends_with(":/workspace:rw")));
-    assert!(argv.iter().any(|a| a.ends_with(":/output:rw")));
+    assert!(argv.iter().any(|a| a.ends_with(":/workspace:rw,Z")));
+    assert!(argv.iter().any(|a| a.ends_with(":/output:rw,Z")));
     let _ = Path::new("/tmp");
 }

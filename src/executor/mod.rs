@@ -55,7 +55,7 @@ pub mod sandbox_spec;
 pub mod trusted_host;
 
 pub use sandbox_spec::{
-    EngineMode, GitShadowKind, MountSpec, RuntimeFacts, SandboxEngine, SandboxSpec,
+    EngineMode, GitShadowKind, MountLabel, MountSpec, RuntimeFacts, SandboxEngine, SandboxSpec,
 };
 
 /// The work item a worker run targets. Issue runs carry the

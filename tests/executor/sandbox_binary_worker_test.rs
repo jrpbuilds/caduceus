@@ -14,7 +14,7 @@ use caduceus::executor::oci_tail::{
 };
 use caduceus::executor::sandbox_renderer::render;
 use caduceus::executor::sandbox_spec::{
-    resolve_with_env, EngineMode, GitShadowKind, RuntimeFacts, SandboxEngine,
+    resolve_with_env, EngineMode, GitShadowKind, MountLabel, RuntimeFacts, SandboxEngine,
     BINARY_WORKER_ENV_KEYS, WORKER_LLM_API_KEY_ENV,
 };
 use caduceus::executor::{ExecutorKind, ExecutorSpec, WorkTarget};
@@ -156,11 +156,11 @@ fn binary_resolve_mounts_ro_mirror_output_only_and_empty_command() {
         .collect();
     assert_eq!(mounts.len(), 2, "mirror + output only: {mounts:?}");
     assert!(
-        mounts.iter().any(|m| m.ends_with(":/mirror:ro")),
-        "mirror mount renders ro: {mounts:?}"
+        mounts.iter().any(|m| m.ends_with(":/mirror:ro,z")),
+        "mirror mount renders ro with the shared SELinux label: {mounts:?}"
     );
     assert!(
-        mounts.iter().any(|m| m.ends_with(":/output:rw")),
+        mounts.iter().any(|m| m.ends_with(":/output:rw,Z")),
         "output mount renders rw: {mounts:?}"
     );
     assert!(
@@ -168,6 +168,53 @@ fn binary_resolve_mounts_ro_mirror_output_only_and_empty_command() {
         "no entrypoint override in binary mode"
     );
     assert!(argv.iter().any(|t| t == spec.image_ref()), "image present");
+}
+
+/// SELinux label pin (binary-worker shape): the shared bare
+/// mirror must NOT get the private relabel (`:Z`). The mirror is
+/// daemon-owned and concurrent — overlapping containers and host
+/// git all use it — so a per-container private MCS label would
+/// deny peers and force a recursive relabel of the whole bare
+/// repo on every run. It renders the shared label (`:z`); the
+/// per-run output bind keeps the private relabel.
+#[test]
+fn binary_mirror_bind_renders_shared_selinux_label_not_private() {
+    for engine in [SandboxEngine::Docker, SandboxEngine::Podman] {
+        let cfg = cfg_binary_stanza();
+        let mirror = mirror_path(&cfg);
+        let facts = facts(&cfg, mirror.clone(), true);
+        let spec = resolve_with_env(cfg.sandbox(), &facts, &pr_spec(&mirror), &parent_env())
+            .expect("binary resolve");
+        assert_eq!(
+            spec.workspace_mount().selinux_label,
+            MountLabel::Shared,
+            "bare mirror is the shared bind on {engine:?}"
+        );
+        assert_eq!(
+            spec.output_mount().selinux_label,
+            MountLabel::Private,
+            "per-run output bind keeps the private label on {engine:?}"
+        );
+        let argv = render(&spec, engine);
+        let mounts: Vec<&String> = argv
+            .windows(2)
+            .filter(|w| w[0] == "-v")
+            .map(|w| &w[1])
+            .collect();
+        let expected_mirror = format!("{}:/mirror:ro,z", mirror.display());
+        assert!(
+            mounts.contains(&&expected_mirror),
+            "mirror bind renders the shared SELinux label on {engine:?}: {mounts:?}"
+        );
+        assert!(
+            !mounts.iter().any(|m| m.ends_with(":/mirror:ro,Z")),
+            "mirror bind must never carry the private relabel on {engine:?}: {mounts:?}"
+        );
+        assert!(
+            mounts.iter().any(|m| m.ends_with(":/output:rw,Z")),
+            "per-run output bind keeps the private relabel on {engine:?}: {mounts:?}"
+        );
+    }
 }
 
 #[test]

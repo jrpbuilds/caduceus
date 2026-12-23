@@ -16,11 +16,11 @@ use super::probes::{run_engine, EngineInfo, ProbeOptions};
 use super::types::{CheckId, CheckResult};
 
 pub(super) fn check_resources(options: &ProbeOptions, info: &EngineInfo) -> CheckResult {
-    let version = find_string(&info.json, &["CgroupVersion", "CgroupVersion"]);
+    let version = find_string(&info.json, &["CgroupVersion", "cgroupVersion"]);
     let required = ["cpu", "memory", "pids"];
     let controllers_path = options.cgroup_root.join("cgroup.controllers");
     if let Some(version) = version {
-        if version == "2" {
+        if matches!(version.as_str(), "2" | "v2") {
             match std::fs::read_to_string(&controllers_path) {
                 Ok(contents) => {
                     let found: BTreeSet<&str> = contents.split_whitespace().collect();
@@ -74,7 +74,16 @@ pub(super) fn check_resources(options: &ProbeOptions, info: &EngineInfo) -> Chec
 }
 
 pub(super) fn check_primitives(info: &EngineInfo) -> CheckResult {
-    let driver = find_string(&info.json, &["CgroupDriver", "CgroupManager", "Driver"]);
+    let driver = find_string(
+        &info.json,
+        &[
+            "CgroupDriver",
+            "CgroupManager",
+            "cgroupDriver",
+            "cgroupManager",
+            "Driver",
+        ],
+    );
     match driver {
         Some(driver) if !driver.eq_ignore_ascii_case("none") => CheckResult::pass(
             CheckId::Primitives,

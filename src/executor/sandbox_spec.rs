@@ -28,7 +28,8 @@ pub use self::environment::{
 pub use self::facts::RuntimeFacts;
 pub use self::resolve::{resolve, resolve_with_env};
 pub use self::types::{
-    select_git_shadow, EngineMode, FixedSecurityPolicy, GitShadowKind, ImageRef, MountSpec,
-    NetworkMode, ResolvedIdentity, ResourceLimits, SandboxEngine, SandboxSpec, TmpfsMount,
+    select_git_shadow, EngineMode, FixedSecurityPolicy, GitShadowKind, ImageRef, MountLabel,
+    MountSpec, NetworkMode, ResolvedIdentity, ResourceLimits, SandboxEngine, SandboxSpec,
+    TmpfsMount,
 };
 pub use self::validate::{is_engine_socket_path, validate_no_host_escalation};

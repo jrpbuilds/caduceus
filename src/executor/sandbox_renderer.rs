@@ -16,7 +16,9 @@
 
 use std::path::PathBuf;
 
-use crate::executor::sandbox_spec::{NetworkMode, SandboxEngine, SandboxSpec};
+use crate::executor::sandbox_spec::{
+    MountLabel, MountSpec, NetworkMode, SandboxEngine, SandboxSpec,
+};
 use crate::worker::worker_contract::{
     CONTAINER_OUTPUT_PATH, CONTAINER_WORKSPACE_PATH, WORKER_RESULT_FILE,
 };
@@ -176,13 +178,13 @@ pub fn render_with_env_files(
         "{}:{}:{}",
         spec.workspace_mount().host_path.display(),
         spec.workspace_mount().container_path.display(),
-        mode(spec.workspace_mount().read_only)
+        mode(spec.workspace_mount())
     ));
     argv.push("-v".to_string());
     argv.push(format!(
         "{}:/output:{}",
         spec.output_mount().host_path.display(),
-        mode(spec.output_mount().read_only)
+        mode(spec.output_mount())
     ));
     // The shadow is emitted after the `/workspace` bind. Docker and
     // Podman (crun) order mounts by target depth and apply a bind
@@ -194,7 +196,7 @@ pub fn render_with_env_files(
         argv.push(format!(
             "{}:/workspace/.git:{}",
             shadow.host_path.display(),
-            mode(shadow.read_only)
+            mode(shadow)
         ));
     }
 
@@ -311,12 +313,24 @@ pub fn render_with_env_files(
     argv
 }
 
-/// Render the rw/ro suffix for a mount.
-fn mode(read_only: bool) -> &'static str {
-    if read_only {
-        "ro"
-    } else {
-        "rw"
+/// Render the rw/ro suffix for a mount, including its SELinux
+/// relabel option. Every bind carries one: on enforcing hosts
+/// container processes cannot access unlabeled host files.
+/// Per-run binds (workspace, output, `.git` shadow) take the
+/// private label (`:Z`) — each is mounted by exactly one
+/// container. The binary-worker bare mirror is shared:
+/// overlapping containers and host git read it concurrently, so
+/// it takes the shared label (`:z`) instead of a per-container
+/// private MCS label that would deny the other users (and
+/// recursively relabel the whole bare repo on every run). Both
+/// engines accept and ignore the option off-SELinux, so it is
+/// emitted unconditionally.
+fn mode(mount: &MountSpec) -> &'static str {
+    match (mount.read_only, mount.selinux_label) {
+        (true, MountLabel::Private) => "ro,Z",
+        (false, MountLabel::Private) => "rw,Z",
+        (true, MountLabel::Shared) => "ro,z",
+        (false, MountLabel::Shared) => "rw,z",
     }
 }
 
