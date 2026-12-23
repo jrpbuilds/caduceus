@@ -46,6 +46,12 @@ impl From<ThinkingArg> for ThinkingClass {
     long_about = None
 )]
 pub struct Cli {
+    /// Print the roff man page to stdout and exit. Hidden; used by
+    /// OS packaging to install a `caduceus.1` generated from this
+    /// single CLI definition.
+    #[arg(long = "generate-man", hide = true)]
+    pub generate_man: bool,
+
     #[command(subcommand)]
     pub command: Option<Command>,
 }
