@@ -1,6 +1,15 @@
-//! handles crash recovery at every stage.
+//! Checkpoint prefix matrix: persist-prefix semantics per stage.
 //!
-//! 22 tests: 7 stages × 3 crash points + 1 empty-run test.
+//! Honesty scope: no process is crashed here. Each test persists a
+//! prefix of the seven-stage checkpoint sequence (or a single stage)
+//! and asserts `last_checkpoint_for_run` returns the last persisted
+//! stage. This pins prefix/recovery-read semantics only; it does not
+//! prove recovery after a real mid-effect crash (no subprocess kill,
+//! no abrupt termination). True-crash coverage is deferred to a
+//! subprocess SIGKILL pilot; test names keep their historical
+//! `crash_*` shape until that pilot lands the rename.
+//!
+//! 22 tests: 7 stages × 3 prefix points + 1 empty-run test.
 //!
 //! Acceptance checks:
 //!
