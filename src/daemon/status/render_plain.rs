@@ -30,10 +30,6 @@ pub(super) fn render_human_plain(
                 out.push_str(&format!("  state_meta corrupt: {}\n", path.display()));
                 out.push_str(&format!("    {message}\n"));
             }
-            StatusDiagnostic::CorruptQueue { path, message } => {
-                out.push_str(&format!("  state.json corrupt: {}\n", path.display()));
-                out.push_str(&format!("    {message}\n"));
-            }
         }
         return out;
     }
@@ -91,25 +87,11 @@ pub(super) fn render_human_plain(
             out.push_str("  processor log: rotation DEGRADED\n");
         }
     }
-    out.push_str("  phases:\n");
-    for (label, count) in &report.phases {
-        out.push_str(&format!("    {label}: {count}\n"));
-    }
     out.push_str("  review phases:\n");
     for (label, count) in &report.review_phases {
         out.push_str(&format!("    {label}: {count}\n"));
     }
     push_diagnostics_plain(&mut out, report);
-    if let Some(head) = &report.next_head {
-        out.push_str(&format!("  next head: {head}\n"));
-    } else if let Some(earliest) = report.next_head_earliest_eligibility {
-        out.push_str(&format!(
-            "  next head: (all backed off) earliest eligibility = {}\n",
-            earliest.to_rfc3339()
-        ));
-    } else {
-        out.push_str("  next head: -\n");
-    }
     if report.live_workers.is_empty() {
         out.push_str("  live workers: (none)\n");
     } else {
@@ -123,28 +105,6 @@ pub(super) fn render_human_plain(
                 w.freshness,
                 now_seconds_ago(&w.updated_at),
                 w.transcript_path.display()
-            ));
-        }
-    }
-    if !report.blocked_issues.is_empty() {
-        out.push_str("  blocked issues:\n");
-        for entry in &report.blocked_issues {
-            out.push_str(&format!("    - {}\n", entry.issue_key));
-            out.push_str(&format!("      source: {}\n", entry.blocked_source));
-            // The reason line is informational; an entry
-            // can legitimately lack `last_error` if the
-            // daemon routed it via a context-only path,
-            // so we fall back to `-` to keep the section
-            // shape stable.
-            let reason = if entry.last_error.is_empty() {
-                "-".to_string()
-            } else {
-                entry.last_error.clone()
-            };
-            out.push_str(&format!("      reason: {reason}\n"));
-            out.push_str(&format!(
-                "      recovery: {}\n",
-                entry.blocked_recovery_hint
             ));
         }
     }

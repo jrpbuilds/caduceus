@@ -10,6 +10,20 @@ Operators who relied on the old default must either set `state_dir`
 explicitly or move their state directory; an explicit `state_dir`
 is unaffected.
 
+### Issue queue store removed — point of no return (P6-3b, #958)
+
+The SQLite schema bumps to v13 and drops the issue-queue tables
+(`queue_entries`, `claims`); the `caduceus queue` CLI, the
+`migrate-state --from` JSON import, and the queue sections of
+`caduceus status` are deleted with them. Keeper tables
+(checkpoints, review state, OCI runs) are untouched and survive
+the upgrade in place.
+
+A pre-P6-3b binary refuses a v13 store, so this upgrade cannot
+be rolled back by downgrading the binary: back up `state.db`
+before upgrading. Legacy `state.json` and `claims/` files are
+inert fossils that are never read and may be deleted.
+
 ## 1.0.0 (in-tree, 2026-08-08) — Auto Review available, Investigation deprecated
 
 Version 1.0.0 was finalized in-tree on 2026-08-08 and never published as a

@@ -22,7 +22,7 @@ use std::os::unix::fs::PermissionsExt;
 use caduceus::config::LoadContext;
 use caduceus::issue::{IssueComment, IssueDetail, IssueEvent, IssueKey};
 use caduceus::prompt::{build_prompt, write_prompt, MAX_PROMPT_BYTES};
-use caduceus::queue::TicketType;
+use caduceus::TicketType;
 
 fn sample_issue() -> IssueDetail {
     IssueDetail {

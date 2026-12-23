@@ -8,14 +8,17 @@
 //!   directories never mix;
 //! - the body's identity is a [`ReviewTarget`], not an `IssueKey`.
 //!
-//! The reaping of stale review claims lives in the state reaper
-//! (`crate::state::queue::reap_stale_review_claims`);
+//! The reaping of stale review claims lives in
+//! [`crate::state::review::reap_stale_review_claims`];
 //! this module ships the acquire/release primitives.
 
-use std::path::PathBuf;
+use std::fs::{self, File, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::infra::error::CaduceusResult;
 use crate::review::ReviewTarget;
 
 /// Opaque review claim token, constructed by
@@ -98,4 +101,45 @@ impl ReviewClaimFileBody {
     pub fn version_value(&self) -> u32 {
         crate::state::review::REVIEW_CLAIM_FILE_VERSION
     }
+}
+
+pub(crate) fn atomic_write(target: &Path, body: &[u8]) -> CaduceusResult<()> {
+    if let Some(parent) = target.parent() {
+        if !parent.as_os_str().is_empty() && !parent.exists() {
+            fs::create_dir_all(parent)?;
+        }
+    }
+    // Same-directory temp file. The temp name uses a counter and a
+    // random-ish suffix so concurrent writers in the same tick do
+    // not collide.
+    let tmp = target.with_extension("json.tmp");
+    {
+        let mut f = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&tmp)?;
+        f.write_all(body)?;
+        f.sync_all()?;
+    }
+    fs::rename(&tmp, target)?;
+    Ok(())
+}
+
+pub(crate) fn sync_dir(dir: &Path) -> CaduceusResult<()> {
+    // Best-effort directory fsync. On Linux this flushes the
+    // directory entry for the renamed file; on platforms where
+    // opening a directory is unsupported the operation is a no-op.
+    match File::open(dir) {
+        Ok(f) => {
+            if let Err(err) = f.sync_all() {
+                tracing::debug!(error = %err, "sync_dir best-effort");
+            }
+        }
+        Err(_) => {
+            // Directory open failed (not Linux or platform does
+            // not allow it); this is acceptable.
+        }
+    }
+    Ok(())
 }

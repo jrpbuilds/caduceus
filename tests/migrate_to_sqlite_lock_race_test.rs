@@ -1,12 +1,13 @@
 //! Process-level lock-race test for `migrate-state --to-sqlite`.
 //!
-//! The migration subprocess is started with a large JSON state so it
+//! The migration subprocess is started with a large JSON metadata
+//! file so it
 //! holds the daemon lock for a measurable window. The parent polls
 //! `DaemonLock::try_acquire` until it observes `None`, proving the
 //! lock guard covers the migration I/O, then kills the child and
 //! verifies the exit signal semantics.
 
-use caduceus::queue::DaemonLock;
+use caduceus::DaemonLock;
 #[path = "fixtures/mod.rs"]
 mod fixtures;
 
@@ -26,25 +27,19 @@ fn caduceus_binary() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_caduceus"))
 }
 
-fn write_huge_state(state_dir: &Path, count: usize) {
-    let mut entries = String::from("\"entries\":{");
+fn write_huge_meta(state_dir: &Path, count: usize) {
+    // `state_meta.json` is the JSON input `--to-sqlite` still
+    // imports (the issue `state.json` import was deleted in
+    // P6-3b); a large one keeps the locked I/O window observable.
+    let mut entries = String::from("{");
     for i in 0..count {
-        let key = format!("owner/repo#{i}");
-        let entry = format!(
-            "{key:?}:{{\"phase\":\"queued\",\"ticket_type\":\"code\",\"attempts\":0,\
-             \"queued_at\":\"2026-01-01T00:00:00Z\",\"updated_at\":\"2026-01-01T00:00:00Z\"}}"
-        );
-        entries.push_str(&entry);
-        if i + 1 < count {
+        if i > 0 {
             entries.push(',');
         }
+        entries.push_str(&format!("\"key-{i}\":\"value-{i}\""));
     }
     entries.push('}');
-    fs::write(
-        state_dir.join("state.json"),
-        format!("{{\"version\":1,{entries}}}"),
-    )
-    .unwrap();
+    fs::write(state_dir.join("state_meta.json"), entries).unwrap();
 }
 
 #[test]
@@ -52,7 +47,7 @@ fn migration_holds_daemon_lock_across_subprocess_io() {
     let root = tempdir("lock-race");
     let state_dir = root.join("state");
     fs::create_dir_all(&state_dir).unwrap();
-    write_huge_state(&state_dir, 50_000);
+    write_huge_meta(&state_dir, 200_000);
 
     let config_path = root.join("config.yaml");
     fs::write(

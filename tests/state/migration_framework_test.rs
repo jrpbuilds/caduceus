@@ -5,7 +5,8 @@
 //! - AC1 — the SQLite chain runs from any older version, is idempotent,
 //!   side-effect-tracked, and structural-only (no drain-by-execution).
 //! - AC2 — unknown store versions hard-fail at open with operator
-//!   guidance for both backends.
+//!   guidance (SQLite backend; the JSON queue backend was deleted
+//!   in P6-3b, #958).
 //! - AC3 — per-type `schema_version` plumbing rejects unknown
 //!   review-typed versions with a dedicated, matchable variant.
 //! - AC4 (superseded by) — the live version flip:
@@ -20,7 +21,6 @@
 //! structure.
 
 use caduceus::error::{store_version_guidance, CaduceusError};
-use caduceus::queue::{parse_queue_state, StateStore, QUEUE_FILE_VERSION};
 use caduceus::review::{parse_review_result, review_schema_version_supported};
 use caduceus::store::{
     assert_registry_wellformed, open, sqlite_migration_chain, SCHEMA_VERSION, STALE_SCHEMA_VERSION,
@@ -72,17 +72,8 @@ mod harness {
         conn.execute_batch(&era_ddl(version))
             .expect("create era tables");
         seed_queue_entry(&conn, version);
+        seed_checkpoint(&conn);
         drop(conn);
-        path
-    }
-
-    /// Write a `state.json` whose envelope carries the given version.
-    /// For version ≠ 1 the body is the same and only the version field
-    /// differs — sufficient to exercise the version guard.
-    pub fn json_state_at_version(dir: &Path, version: u32) -> PathBuf {
-        let path = dir.join("state.json");
-        fs::write(&path, format!(r#"{{"version":{version},"entries":{{}}}}"#))
-            .expect("write state.json");
         path
     }
 
@@ -179,9 +170,23 @@ mod harness {
             .expect("seed pre-v6 queue row");
         }
     }
+
+    /// Seed one checkpoint row (a keeper table) so the matrix can
+    /// assert keeper data survives every structural step including
+    /// the v13 issue-table drop.
+    fn seed_checkpoint(conn: &Connection) {
+        conn.execute(
+            "INSERT INTO checkpoints (run_id, stage, checkpoint_data, created_at)
+             VALUES ('seed-run', 'test-stage', 'seed-payload', '2026-01-01T00:00:00Z')",
+            [],
+        )
+        .expect("seed checkpoint row");
+    }
 }
 
-/// Assert the store carries every current table and no dead
+/// Assert the store carries every current table and neither the
+/// dead `circuit_breakers` table nor the P6-3b-dropped issue
+/// tables (`queue_entries`/`claims`, dropped at v13).
 /// `circuit_breakers` table.
 fn assert_current_tables(path: &Path) {
     let conn = Connection::open(path).expect("open raw for table check");
@@ -194,9 +199,7 @@ fn assert_current_tables(path: &Path) {
         .collect();
     for table in [
         "schema_version",
-        "queue_entries",
         "state_meta",
-        "claims",
         "checkpoints",
         "circuit_state",
         "leases",
@@ -214,23 +217,44 @@ fn assert_current_tables(path: &Path) {
         !tables.contains(&"circuit_breakers".to_string()),
         "dead circuit_breakers must be dropped; tables: {tables:?}"
     );
+    assert!(
+        !tables.contains(&"queue_entries".to_string()),
+        "issue queue_entries dropped at v13 (P6-3b); tables: {tables:?}"
+    );
+    assert!(
+        !tables.contains(&"claims".to_string()),
+        "issue claims dropped at v13 (P6-3b); tables: {tables:?}"
+    );
     drop(conn);
 }
 
-/// Assert the seeded row survives structural migration steps.
-fn assert_seeded_row_preserved(path: &Path) {
+/// Assert keeper data survives structural migration steps and
+/// the v13 issue-table drop removed only the issue tables.
+fn assert_seeded_keeper_row_preserved(path: &Path) {
     let conn = Connection::open(path).expect("open raw");
-    let (phase, source, hint): (String, Option<String>, Option<String>) = conn
+    let data: Option<String> = conn
         .query_row(
-            "SELECT phase, blocked_source, blocked_recovery_hint
-             FROM queue_entries WHERE issue_key = 'owner/repo#1'",
+            "SELECT checkpoint_data FROM checkpoints
+             WHERE run_id = 'seed-run' AND stage = 'test-stage'",
             [],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            |row| row.get(0),
         )
-        .expect("seeded row readable after migration");
-    assert_eq!(phase, "queued", "phase preserved");
-    assert!(source.is_none(), "pre-v6 row gets NULL blocked_source");
-    assert!(hint.is_none(), "pre-v6 row gets NULL blocked_recovery_hint");
+        .expect("seeded checkpoint readable after migration");
+    assert_eq!(
+        data.as_deref(),
+        Some("seed-payload"),
+        "keeper checkpoint row preserved through migration"
+    );
+    for dropped in ["queue_entries", "claims"] {
+        let count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name=?1",
+                [dropped],
+                |row| row.get(0),
+            )
+            .expect("probe dropped table");
+        assert_eq!(count, 0, "{dropped} must be dropped at v13 (P6-3b)");
+    }
     drop(conn);
 }
 
@@ -257,7 +281,7 @@ fn chain_runs_from_each_older_era_to_current() {
         drop(conn);
         harness::assert_sqlite_version(&path, SCHEMA_VERSION);
         assert_current_tables(&path);
-        assert_seeded_row_preserved(&path);
+        assert_seeded_keeper_row_preserved(&path);
         let _ = fs::remove_dir_all(&dir);
     }
 }
@@ -359,101 +383,6 @@ fn unknown_sqlite_version_is_rejected_with_guidance() {
 // constructible state, so there is no codepath to exercise.
 
 // -----------------------------------------------------------------------
-// Matrix areas 4/5 — unknown-version rejection (JSON)
-// -----------------------------------------------------------------------
-
-#[test]
-fn json_future_version_is_rejected_with_guidance() {
-    let dir = harness::temp_dir("json-future");
-    // v2 is CURRENT since; the future version is 3.
-    let path = harness::json_state_at_version(&dir, 3);
-    let text = fs::read_to_string(&path).expect("read state.json");
-    let err = parse_queue_state(&text).expect_err("v3 rejected");
-    match err {
-        CaduceusError::StoreVersionUnsupported {
-            backend,
-            found,
-            supported,
-            ref guidance,
-            ..
-        } => {
-            assert_eq!(backend, "json", "got: {err:?}");
-            assert_eq!(found, 3, "got: {err:?}");
-            assert_eq!(supported, QUEUE_FILE_VERSION as i64, "got: {err:?}");
-            assert!(guidance.contains("NEWER"), "got: {guidance}");
-        }
-        other => panic!("expected StoreVersionUnsupported; got: {other:?}"),
-    }
-    let _ = fs::remove_dir_all(&dir);
-}
-
-#[test]
-fn json_older_version_is_rejected_with_guidance() {
-    let dir = harness::temp_dir("json-older");
-    let path = harness::json_state_at_version(&dir, 0);
-    let text = fs::read_to_string(&path).expect("read state.json");
-    let err = parse_queue_state(&text).expect_err("v0 rejected");
-    match err {
-        CaduceusError::StoreVersionUnsupported {
-            backend,
-            found,
-            supported,
-            ref guidance,
-            ..
-        } => {
-            assert_eq!(backend, "json", "got: {err:?}");
-            assert_eq!(found, 0, "got: {err:?}");
-            assert_eq!(supported, QUEUE_FILE_VERSION as i64, "got: {err:?}");
-            assert!(guidance.contains("OLDER"), "got: {guidance}");
-        }
-        other => panic!("expected StoreVersionUnsupported; got: {other:?}"),
-    }
-    let _ = fs::remove_dir_all(&dir);
-}
-
-#[test]
-fn json_store_open_hard_fails_on_future_envelope() {
-    // The real disk-load path hard-fails the whole store open (startup
-    // hard-fail), not best-effort parse.
-    let dir = harness::temp_dir("json-v3-file");
-    let path = harness::json_state_at_version(&dir, 3);
-    let err = StateStore::open(&dir).expect_err("open of a v3 store must hard-fail");
-    match err {
-        CaduceusError::StoreVersionUnsupported { backend, .. } => {
-            assert_eq!(backend, "json", "got: {err:?}");
-        }
-        other => panic!("expected StoreVersionUnsupported; got: {other:?}"),
-    }
-    let _ = fs::remove_dir_all(&dir);
-    let _ = path;
-}
-
-#[test]
-fn json_v1_parses_and_missing_file_yields_empty_current() {
-    // v1 is an OLDER version since: the in-place migration reads
-    // it as the current envelope.
-    let parsed = parse_queue_state(r#"{"version":1,"entries":{}}"#).expect("v1 parses");
-    assert_eq!(parsed.version, QUEUE_FILE_VERSION);
-    assert!(parsed.entries.is_empty());
-
-    // A v1 file carrying a real entry upgrades too.
-    let with_entry = parse_queue_state(
-        r#"{"version":1,"entries":{"owner/repo#1":{"key":{"owner":"owner","repo":"repo","number":1},"phase":"queued","ticket_type":"code","attempts":0,"last_error":null,"last_run_id":null,"next_attempt_at":null,"finalization":null,"queued_at":"2026-01-01T00:00:00Z","updated_at":"2026-01-01T00:00:00Z","generation":1}}}"#,
-    )
-    .expect("v1 with entry parses");
-    assert_eq!(with_entry.version, QUEUE_FILE_VERSION);
-    assert_eq!(with_entry.entries.len(), 1);
-
-    // Missing state.json → empty current envelope (existing behaviour).
-    let dir = harness::temp_dir("json-missing");
-    let store = StateStore::open(&dir).expect("open store");
-    let snap = store.snapshot().expect("snapshot empty dir");
-    assert_eq!(snap.version, QUEUE_FILE_VERSION);
-    assert!(snap.entries.is_empty());
-    let _ = fs::remove_dir_all(&dir);
-}
-
-// -----------------------------------------------------------------------
 // Matrix area 6 — per-type schema_version plumbing (review)
 // -----------------------------------------------------------------------
 
@@ -533,18 +462,13 @@ fn registry_is_wellformed_and_chain_reaches_current() {
 
 #[test]
 fn no_live_version_flip() {
-    // The store envelope atomically with the review
-    // structures: SQLite v8, JSON v2. This pin keeps the two bumps
-    // from drifting apart (or reverting) independently.
-    // SQLite to v9 (review-queue blocked columns) without
-    // a JSON envelope bump — the fields are serde(default) additive.
-    // SQLite to v10 (`review_ci_rejections`) without a
-    // JSON issue-queue envelope bump; to v11
-    // (`review_state.last_published_verdict`, additive serde-default
-    // on the JSON side) likewise; to v12 (PR-A1a check-lane
-    // columns, additive serde-default on the JSON side) likewise.
-    assert_eq!(SCHEMA_VERSION, 12);
-    assert_eq!(QUEUE_FILE_VERSION, 2);
+    // The SQLite schema version is pinned here. (The JSON queue
+    // envelope pin retired with the queue store in P6-3b, #958.)
+    // SQLite to v9 (review-queue blocked columns); to v10
+    // (`review_ci_rejections`); to v11
+    // (`review_state.last_published_verdict`); to v12 (PR-A1a
+    // check-lane columns); to v13 (P6-3b issue-table drop).
+    assert_eq!(SCHEMA_VERSION, 13);
 }
 
 #[test]

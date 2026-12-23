@@ -30,7 +30,7 @@ pub const REVIEW_MIGRATION_TERMINATED_INVESTIGATION_EVENT: &str =
     "review_migration_terminated_investigation";
 
 /// Queue-level admission audit event (v2.0.0): a
-/// `StateStore::enqueue` call tried to admit a new Investigation
+/// queue enqueue call tried to admit a new Investigation
 /// entry and was rejected. Replaces the v1.0.0 deprecation warning
 /// (`investigation_admitted_deprecated`).
 pub const INVESTIGATION_ADMISSION_REJECTED_EVENT: &str = "investigation_admission_rejected";

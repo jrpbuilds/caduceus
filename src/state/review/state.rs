@@ -19,6 +19,7 @@ use chrono::{DateTime, Utc};
 use fs2::FileExt;
 use rusqlite::params;
 
+use super::claim::{atomic_write, sync_dir};
 use super::{
     bounded_string, require_review_file_version, review_queue_key, review_state_key,
     validate_history_row, validated_review_state, CiRejection, CiRejectionFile, ClaimedReview,
@@ -34,7 +35,7 @@ use crate::infra::error::{scrub, CaduceusError, CaduceusResult};
 use crate::review::{
     RepositoryId, ReviewState, ReviewTarget, MAX_REPO_COMPONENT_BYTES, MAX_SHA_BYTES,
 };
-use crate::state::queue::{atomic_write, process_start_identity, sync_dir};
+use crate::state::identity::process_start_identity;
 
 // ---------------------------------------------------------------------------
 // Parse / serialize (pure functions; the test seam)
@@ -234,7 +235,7 @@ enum ReviewStoreBackend {
 
 /// Handle over the review-era stores (queue, per-PR state,
 /// append-only history, CI-rejection set), mirroring
-/// [`crate::state::queue::StateStore`]'s shape. JSON mutations
+/// the former issue queue store's shape. JSON mutations
 /// serialise on an exclusive `flock` of `<state_dir>/review.lock`
 /// (deliberately NOT `state.lock`, so the two failure domains never
 /// nest); SQLite mutations run one `BEGIN IMMEDIATE` per operation.
@@ -1104,7 +1105,7 @@ impl ReviewStore {
     /// Operator recovery: move a terminal review
     /// (`Failed` | `Skipped` | `NeedsAttention`) back to `Queued`
     /// without bumping `review_generation` and without touching
-    /// publication state. Mirrors [`crate::state::queue::StateStore::reset_entry`].
+    /// publication state. Mirrors the former issue store's `reset_entry`.
     ///
     /// Refuses non-terminal phases and an active claim file. Exactly
     /// one queue entry must match `(repo, pr)`.

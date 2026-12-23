@@ -2,14 +2,13 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 
-use chrono::{DateTime, Utc};
+use chrono::Utc;
 
 use crate::state::meta::StateMeta;
-use crate::state::queue::{Phase, QueueState};
 use crate::state::review::{parse_review_queue_state, ReviewPhase, REVIEW_QUEUE_FILENAME};
 use crate::worker::supervisor::read_heartbeat_record;
 
-use super::types::{BlockedEntry, LiveWorker, HEARTBEAT_STALE_SECONDS};
+use super::types::{LiveWorker, HEARTBEAT_STALE_SECONDS};
 
 const REVIEW_PHASE_VARIANTS: &[ReviewPhase] = &[
     ReviewPhase::Queued,
@@ -23,38 +22,6 @@ const REVIEW_PHASE_VARIANTS: &[ReviewPhase] = &[
 /// Maximum number of recent errors surfaced by
 /// `StatusReport::recent_errors`.
 const MAX_RECENT_ERRORS: usize = 10;
-
-const PHASE_VARIANTS: &[Phase] = &[
-    Phase::Queued,
-    Phase::InProgress,
-    Phase::Previewed,
-    Phase::Done,
-    Phase::Failed,
-    Phase::Skipped,
-    Phase::NeedsAttention,
-    Phase::AwaitingReview,
-];
-
-pub(super) fn phase_label(phase: Phase) -> &'static str {
-    match phase {
-        Phase::Queued => "queued",
-        Phase::InProgress => "in_progress",
-        Phase::Previewed => "previewed",
-        Phase::Done => "done",
-        Phase::Failed => "failed",
-        Phase::Skipped => "skipped",
-        Phase::NeedsAttention => "needs_attention",
-        Phase::AwaitingReview => "awaiting_review",
-    }
-}
-
-pub(super) fn empty_phases() -> BTreeMap<String, u64> {
-    let mut phases: BTreeMap<String, u64> = BTreeMap::new();
-    for variant in PHASE_VARIANTS {
-        phases.insert(phase_label(*variant).to_string(), 0);
-    }
-    phases
-}
 
 pub(super) fn empty_review_phases() -> BTreeMap<String, u64> {
     let mut phases: BTreeMap<String, u64> = BTreeMap::new();
@@ -139,41 +106,7 @@ fn read_review_phase_counts_sqlite(state_dir: &Path) -> Result<Vec<(String, u64)
     Ok(counts)
 }
 
-/// Compute the FIFO next-head and the earliest future
-/// eligibility. The `next_head` is the first `Queued`
-/// entry whose `next_attempt_at` is unset or in the past;
-/// `next_head_earliest_eligibility` is the earliest
-/// future `next_attempt_at` among all queued entries.
-pub fn compute_next_head(
-    queue: &QueueState,
-    now: DateTime<Utc>,
-) -> (Option<String>, Option<DateTime<Utc>>) {
-    let mut earliest_future: Option<DateTime<Utc>> = None;
-    let mut head: Option<String> = None;
-    // The queue is a BTreeMap keyed by lowercase display
-    // key, so iteration order is the canonical lexical
-    // FIFO. The first eligible entry wins.
-    for (display_key, entry) in queue.entries.iter() {
-        if entry.phase != Phase::Queued {
-            continue;
-        }
-        match entry.next_attempt_at {
-            Some(at) if at > now => {
-                if earliest_future.is_none_or(|e| at < e) {
-                    earliest_future = Some(at);
-                }
-            }
-            _ => {
-                if head.is_none() {
-                    head = Some(display_key.clone());
-                }
-            }
-        }
-    }
-    (head, earliest_future)
-}
-
-pub(super) fn collect_recent_errors(queue: &QueueState, meta: &StateMeta) -> Vec<String> {
+pub(super) fn collect_recent_errors(meta: &StateMeta) -> Vec<String> {
     let mut errors: Vec<String> = Vec::new();
     if let Some(last) = &meta.last_error {
         errors.push(format!("daemon: {last}"));
@@ -188,78 +121,8 @@ pub(super) fn collect_recent_errors(queue: &QueueState, meta: &StateMeta) -> Vec
             }
         ));
     }
-    // Pull the most recent `last_error` from each
-    // non-terminal entry. Terminal phases are excluded
-    // because they aren't actionable. NeedsAttention entries
-    // additionally surface the stable source tag and the
-    // recovery hint so operators don't have to parse error
-    // text at the console.
-    for entry in queue.entries.values() {
-        if entry.phase == Phase::Done
-            || entry.phase == Phase::Skipped
-            || entry.phase == Phase::InProgress
-        {
-            continue;
-        }
-        if let Some(err) = &entry.last_error {
-            errors.push(format!("{}: {}", entry.key.display_key(), err));
-        }
-        if entry.phase == Phase::NeedsAttention {
-            if let Some(source) = &entry.blocked_source {
-                errors.push(format!(
-                    "{}: blocked: source = {}",
-                    entry.key.display_key(),
-                    source
-                ));
-            }
-            if let Some(hint) = &entry.blocked_recovery_hint {
-                errors.push(format!(
-                    "{}: blocked: recovery = {}",
-                    entry.key.display_key(),
-                    hint
-                ));
-            }
-        }
-    }
     errors.truncate(MAX_RECENT_ERRORS);
     errors
-}
-
-/// Build the dedicated `blocked_issues` surface from
-/// queue entries in `NeedsAttention` phase that carry
-/// the typed block metadata. Entries without both
-/// `blocked_source` and `blocked_recovery_hint` are
-/// skipped — those fields are set only by the
-/// terminal-block dispatch path, so a `NeedsAttention`
-/// entry without them is a legacy state that the
-/// reporter cannot present coherently here (the
-/// `recent_errors` list still surfaces it for context).
-pub(super) fn collect_blocked_issues(queue: &QueueState) -> Vec<BlockedEntry> {
-    let mut out: Vec<BlockedEntry> = Vec::new();
-    for entry in queue.entries.values() {
-        if entry.phase != Phase::NeedsAttention {
-            continue;
-        }
-        let (Some(source), Some(hint)) = (
-            entry.blocked_source.as_ref(),
-            entry.blocked_recovery_hint.as_ref(),
-        ) else {
-            continue;
-        };
-        out.push(BlockedEntry {
-            issue_key: entry.key.display_key(),
-            blocked_source: source.clone(),
-            blocked_recovery_hint: hint.clone(),
-            last_error: entry.last_error.clone().unwrap_or_default(),
-        });
-    }
-    // Deterministic ordering — the report is rendered
-    // for humans, and grep-ability across runs depends
-    // on a stable iteration order. BTreeMap iterates in
-    // lexical display-key order, which matches the
-    // queue's FIFO convention.
-    out.sort_by(|a, b| a.issue_key.cmp(&b.issue_key));
-    out
 }
 
 pub(super) fn collect_live_workers(state_dir: &Path) -> Vec<LiveWorker> {

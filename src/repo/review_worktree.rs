@@ -778,6 +778,16 @@ async fn list_review_worktrees_porcelain(
     Ok(parse_review_porcelain(&output.stdout))
 }
 
+/// Minimal legacy-claim shape the review worktree GC reads:
+/// only the worktree path. (Issue-shaped claim files from
+/// before the P6-3b store drop may still sit in `claims/`;
+/// the GC keeps honouring their `worktree_path` so a fossil
+/// claim file never hides a live review worktree.)
+#[derive(serde::Deserialize)]
+struct LegacyClaimWorktreeRef {
+    worktree_path: Option<PathBuf>,
+}
+
 /// Canonical worktree paths currently referenced by an active claim
 /// file or a fresh heartbeat, scoped to one `(owner, repo)`.
 /// Freshness for heartbeats is mtime within the last hour (twice the
@@ -810,9 +820,7 @@ fn collect_review_in_use_paths(
                 continue;
             }
             if let Ok(bytes) = std::fs::read(&path) {
-                if let Ok(body) =
-                    serde_json::from_slice::<crate::state::queue::ClaimFileBody>(&bytes)
-                {
+                if let Ok(body) = serde_json::from_slice::<LegacyClaimWorktreeRef>(&bytes) {
                     if let Some(wt) = body.worktree_path {
                         paths.insert(canonical_or_raw(&wt));
                     }

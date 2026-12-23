@@ -1,39 +1,16 @@
 use chrono::{DateTime, Utc};
 
-use crate::daemon::orchestration::{ActiveRunGuard, FailureClass};
+use crate::daemon::orchestration::FailureClass;
 use crate::github::RateLimitInfo;
 use crate::infra::config::Config;
 use crate::infra::error::{CaduceusError, CaduceusResult};
 use crate::state::meta::{CadenceGate, MetaStore, TickOutcome};
-use crate::state::queue::Phase;
-
-/// Extract a stable source tag and the embedded recovery command from
-/// a terminal-class error. Returns `None` when the error cannot be
-/// recognised as one of the three reserved refuse-to-operate tags.
-fn terminal_error_details(err: &CaduceusError) -> Option<(&'static str, &str)> {
-    match err {
-        CaduceusError::Worktree {
-            context: "discover-dirty-main",
-            stderr,
-        } => Some(("worktree/dirty_main", stderr.as_str())),
-        CaduceusError::Worktree {
-            context: "create-path-collision",
-            stderr,
-        } => Some(("worktree/path_collision", stderr.as_str())),
-        CaduceusError::Queue {
-            context: "claim-terminal-mismatch",
-            stderr,
-        } => Some(("queue/claim_mismatch", stderr.as_str())),
-        _ => None,
-    }
-}
 
 /// Which quiet-skip route a review error takes (
 /// fourth route). These conditions are NOT NeedsAttention and do NOT
 /// burn the retry budget: they are self-resolving (the successor SHA
 /// is admitted by the next poll) or permanently moot (the PR is
-/// gone). The match lives in ONE place — both the issue router and
-/// the review router consult it before the three-route fan-out.
+/// gone). The match lives in ONE place — the review router consults it before the three-route fan-out.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum QuietSkipKind {
     /// Head SHA unavailable at mirror fetch (force-push + GC) —
@@ -59,85 +36,11 @@ pub(crate) fn quiet_skip_kind(err: &CaduceusError) -> Option<QuietSkipKind> {
     }
 }
 
-pub(crate) async fn handle_infra_or_retry(
-    cfg: Config,
-    guard: &mut ActiveRunGuard,
-    err: &CaduceusError,
-    class: FailureClass,
-) -> CaduceusResult<TickOutcome> {
-    // Fourth route: quiet skip BEFORE the three-route
-    // fan-out. `HeadShaUnavailable` (force-push + GC) and `ReviewGone`
-    // (PR 404 / closed-unmerged / merged) are self-resolving or moot
-    // review conditions — the successor SHA is admitted by the next
-    // poll. Not NeedsAttention; not retry-budget-consuming.
-    if quiet_skip_kind(err).is_some() {
-        let _ = guard.finish_skip(&err.to_string()).await;
-        return Ok(TickOutcome::Processed);
-    }
-    if class.is_terminal() {
-        let error_text = err.to_string();
-        match terminal_error_details(err) {
-            Some((source, recovery_hint)) => {
-                guard
-                    .finish_needs_attention(&error_text, source, recovery_hint)
-                    .await?;
-            }
-            None => {
-                guard
-                    .finish_needs_attention(
-                        &error_text,
-                        "terminal/unknown",
-                        crate::daemon::tick::TERMINAL_UNKNOWN_RECOVERY_HINT,
-                    )
-                    .await?;
-            }
-        }
-        return Ok(TickOutcome::Failed);
-    }
-    if class.counts_against_retry_budget() {
-        let new_phase = guard
-            .finish_retry(&err.to_string(), cfg.max_retries_per_issue)
-            .await?;
-        return Ok(map_phase_to_outcome(new_phase));
-    }
-    let now = Utc::now();
-    let not_before = now + chrono::Duration::seconds(cfg.retry_backoff_seconds as i64);
-    let _ = guard
-        .finish_infrastructure(&err.to_string(), not_before)
-        .await;
-    Ok(outcome_for_class(class))
-}
-
-/// Test seam for [`handle_infra_or_retry`]. The public surface stays
-/// the orchestrator; this wrapper exists only to let integration tests
-/// prove the Terminal/Infrastructure/Retry dispatch boundaries.
-pub async fn handle_infra_or_retry_for_tests(
-    cfg: Config,
-    guard: &mut ActiveRunGuard,
-    err: &CaduceusError,
-    class: FailureClass,
-) -> CaduceusResult<TickOutcome> {
-    handle_infra_or_retry(cfg, guard, err, class).await
-}
-
 pub(crate) fn outcome_for_class(class: FailureClass) -> TickOutcome {
     match class {
         FailureClass::RateLimit { .. } => TickOutcome::RateLimited,
         FailureClass::Cancellation => TickOutcome::Cancelled,
         _ => TickOutcome::Failed,
-    }
-}
-
-pub(crate) fn map_phase_to_outcome(phase: Phase) -> TickOutcome {
-    match phase {
-        Phase::Queued
-        | Phase::InProgress
-        | Phase::Previewed
-        | Phase::AwaitingReview
-        | Phase::Done
-        | Phase::Skipped => TickOutcome::Processed,
-        Phase::Failed => TickOutcome::Failed,
-        Phase::NeedsAttention => TickOutcome::Failed,
     }
 }
 
@@ -296,13 +199,6 @@ pub fn exit_code_for_tests(outcome: &TickOutcome) -> u8 {
 /// runtime. Identical to the private [`outcome_for_class`].
 pub fn outcome_for_class_for_tests(class: FailureClass) -> TickOutcome {
     outcome_for_class(class)
-}
-
-/// Test seam: re-export the phase→outcome mapping so integration
-/// tests can assert the mapping without owning a runtime.
-/// Identical to the private [`map_phase_to_outcome`].
-pub fn map_phase_to_outcome_for_tests(phase: Phase) -> TickOutcome {
-    map_phase_to_outcome(phase)
 }
 
 /// Test seam: re-export the HTTP-status extraction so integration

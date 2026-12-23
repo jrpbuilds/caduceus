@@ -48,18 +48,14 @@ impl ReviewMigrationCounts {
 /// Outcome of a SQLite migration.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SqliteMigrationOutcome {
-    /// Entries were migrated to SQLite.
+    /// Review rows were migrated to SQLite.
     Migrated {
-        entries: u64,
         review: ReviewMigrationCounts,
         /// Review SQLite tables that already had rows and were left alone.
         skipped_review_tables: Vec<String>,
     },
     /// Dry-run: nothing was modified.
-    DryRun {
-        would_migrate: u64,
-        review: ReviewMigrationCounts,
-    },
+    DryRun { review: ReviewMigrationCounts },
     /// Nothing to migrate from JSON into SQLite.
     AlreadyCurrent,
 }
@@ -137,7 +133,7 @@ pub fn migrate_to_sqlite(
     // report is built and all I/O has completed.
     let _lock = if lock_policy == LockPolicy::Acquire && !dry_run {
         Some(
-            crate::state::queue::DaemonLock::try_acquire(state_dir)?.ok_or_else(|| {
+            crate::state::DaemonLock::try_acquire(state_dir)?.ok_or_else(|| {
                 CaduceusError::Queue {
                     context: "migrate-to-sqlite",
                     stderr: "another tick holds daemon.lock; refusing to migrate".to_string(),
@@ -148,30 +144,8 @@ pub fn migrate_to_sqlite(
         None
     };
 
-    // Read JSON queue state.
-    let state_path = state_dir.join(crate::state::queue::STATE_FILENAME);
-    let json_entries: Vec<(String, serde_json::Value)> = if state_path.exists() {
-        let body = std::fs::read(&state_path).map_err(|e| CaduceusError::StateCorrupt {
-            path: state_path.clone(),
-            message: format!("cannot read queue state: {e}"),
-        })?;
-        let parsed: serde_json::Value =
-            serde_json::from_slice(&body).map_err(|e| CaduceusError::StateCorrupt {
-                path: state_path.clone(),
-                message: format!("cannot parse queue state JSON: {e}"),
-            })?;
-        parsed
-            .get("entries")
-            .and_then(|v| v.as_object())
-            .map(|obj| {
-                obj.iter()
-                    .map(|(k, v)| (k.clone(), v.clone()))
-                    .collect::<Vec<_>>()
-            })
-            .unwrap_or_default()
-    } else {
-        Vec::new()
-    };
+    // Issue-queue JSON import removed in P6-3b (#958): legacy
+    // `state.json` queue entries are dropped with the store.
 
     // Read JSON metadata.
     let meta_path = state_dir.join("state_meta.json");
@@ -200,7 +174,7 @@ pub fn migrate_to_sqlite(
     let review = load_review_sidecars(state_dir)?;
     let review_counts = review.counts();
 
-    if json_entries.is_empty() && json_meta.is_empty() && review.is_empty() {
+    if json_meta.is_empty() && review.is_empty() {
         return Ok(SqliteMigrationReport {
             outcome: SqliteMigrationOutcome::AlreadyCurrent,
         });
@@ -209,7 +183,6 @@ pub fn migrate_to_sqlite(
     if dry_run {
         return Ok(SqliteMigrationReport {
             outcome: SqliteMigrationOutcome::DryRun {
-                would_migrate: json_entries.len() as u64,
                 review: review_counts,
             },
         });
@@ -225,72 +198,6 @@ pub fn migrate_to_sqlite(
             path: state_dir.join(store::DB_FILENAME),
             message: format!("cannot start migration transaction: {e}"),
         })?;
-
-    let now = Utc::now().to_rfc3339();
-
-    for (key, value) in &json_entries {
-        let phase = value
-            .get("phase")
-            .and_then(|v| v.as_str())
-            .unwrap_or("queued")
-            .to_string();
-        let ticket_type = value
-            .get("ticket_type")
-            .and_then(|v| v.as_str())
-            .unwrap_or("code")
-            .to_string();
-        let attempts: i64 = value.get("attempts").and_then(|v| v.as_i64()).unwrap_or(0);
-        let last_error = value
-            .get("last_error")
-            .and_then(|v| v.as_str())
-            .map(|s| s.to_string());
-        let last_run_id = value
-            .get("last_run_id")
-            .and_then(|v| v.as_str())
-            .map(|s| s.to_string());
-        let next_attempt_at = value
-            .get("next_attempt_at")
-            .and_then(|v| v.as_str())
-            .map(|s| s.to_string());
-        let finalization = value.get("finalization").map(|v| v.to_string());
-        let queued_at = value
-            .get("queued_at")
-            .and_then(|v| v.as_str())
-            .unwrap_or(&now)
-            .to_string();
-        let updated_at = value
-            .get("updated_at")
-            .and_then(|v| v.as_str())
-            .unwrap_or(&now)
-            .to_string();
-
-        tx.execute(
-            "INSERT OR REPLACE INTO queue_entries
-             (issue_key, phase, ticket_type, attempts, last_error, last_run_id,
-              next_attempt_at, finalization, queued_at, updated_at, generation,
-              blocked_source, blocked_recovery_hint)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
-            params![
-                key,
-                phase,
-                ticket_type,
-                attempts,
-                last_error,
-                last_run_id,
-                next_attempt_at,
-                finalization,
-                queued_at,
-                updated_at,
-                1_i64,
-                None::<Option<String>>,
-                None::<Option<String>>,
-            ],
-        )
-        .map_err(|e| CaduceusError::StateCorrupt {
-            path: state_dir.join(store::DB_FILENAME),
-            message: format!("cannot insert queue entry {key}: {e}"),
-        })?;
-    }
 
     for (k, v) in &json_meta {
         tx.execute(
@@ -360,7 +267,6 @@ pub fn migrate_to_sqlite(
 
     Ok(SqliteMigrationReport {
         outcome: SqliteMigrationOutcome::Migrated {
-            entries: json_entries.len() as u64,
             review: migrated_review,
             skipped_review_tables,
         },
@@ -501,7 +407,7 @@ pub struct FullVacuumReport {
 /// refuses the operation instead of blocking.
 struct VacuumLocks {
     _leader: crate::scheduler::LeaderToken,
-    _daemon: crate::state::queue::DaemonLock,
+    _daemon: crate::state::DaemonLock,
 }
 
 fn vacuum_lock(state_dir: &Path, action: &'static str) -> CaduceusResult<VacuumLocks> {
@@ -511,13 +417,12 @@ fn vacuum_lock(state_dir: &Path, action: &'static str) -> CaduceusResult<VacuumL
             stderr: "a tick holds scheduler.lock; refusing to vacuum the SQLite store".to_string(),
         }
     })?;
-    let daemon = crate::state::queue::DaemonLock::try_acquire(state_dir)?.ok_or_else(|| {
-        CaduceusError::Queue {
+    let daemon =
+        crate::state::DaemonLock::try_acquire(state_dir)?.ok_or_else(|| CaduceusError::Queue {
             context: action,
             stderr: "another tick holds daemon.lock; refusing to vacuum the SQLite store"
                 .to_string(),
-        }
-    })?;
+        })?;
     Ok(VacuumLocks {
         _leader: leader,
         _daemon: daemon,

@@ -6,11 +6,11 @@
 //! The rejection contract cannot ship an actual earlier binary in a
 //! test, so it is pinned structurally: the same code path an earlier
 //! binary takes on legacy state (newer-version gate) is exercised
-//! with a further-future version (JSON v3, SQLite v99). An earlier
-//! binary has `QUEUE_FILE_VERSION = 1` / `SCHEMA_VERSION = 7`, so
-//! Legacy state (2 / 8) hits exactly those branches.
+//! with a further-future version (SQLite v99). An earlier binary
+//! has `SCHEMA_VERSION = 7`, so a current store hits exactly that
+//! branch. (The JSON queue backend and its version gate were
+//! deleted in P6-3b, #958.)
 
-use caduceus::queue::{parse_queue_state, StateStore, QUEUE_FILE_VERSION};
 use caduceus::store::{open, sqlite_migration_chain, SCHEMA_VERSION};
 use rusqlite::Connection;
 use std::fs;
@@ -43,36 +43,6 @@ CREATE TABLE oci_runs (run_id TEXT PRIMARY KEY, container_id TEXT, state TEXT NO
 ";
 
 #[test]
-fn pre_295_json_state_parses_as_v2_in_place() {
-    let dir = temp_dir("json-v1");
-    let state_path = dir.join("state.json");
-    fs::write(
-        &state_path,
-        r#"{"version":1,"entries":{"owner/repo#1":{"key":{"owner":"owner","repo":"repo","number":1},"phase":"queued","ticket_type":"code","attempts":0,"last_error":null,"last_run_id":null,"next_attempt_at":null,"finalization":null,"queued_at":"2026-01-01T00:00:00Z","updated_at":"2026-01-01T00:00:00Z","generation":1}}}"#,
-    )
-    .unwrap();
-
-    // The parse seam upgrades in place.
-    let parsed = parse_queue_state(&fs::read_to_string(&state_path).unwrap()).unwrap();
-    assert_eq!(parsed.version, QUEUE_FILE_VERSION);
-    assert_eq!(parsed.entries.len(), 1);
-
-    // The real store-open path also accepts the earlier file.
-    let store = StateStore::open(&dir).expect("open store on v1 file");
-    let snap = store.snapshot().unwrap();
-    assert_eq!(snap.version, QUEUE_FILE_VERSION);
-    assert!(snap.entries.contains_key("owner/repo#1"));
-
-    // Parse is pure: the file on disk is NOT rewritten by the load.
-    let on_disk = fs::read_to_string(&state_path).unwrap();
-    assert!(
-        on_disk.contains(r#""version":1"#),
-        "parse must not rewrite the file; got: {on_disk}"
-    );
-    let _ = fs::remove_dir_all(&dir);
-}
-
-#[test]
 fn pre_295_sqlite_v7_opens_and_migrates_to_v8() {
     let dir = temp_dir("sqlite-v7");
     let db_path = dir.join("state.db");
@@ -93,7 +63,8 @@ fn pre_295_sqlite_v7_opens_and_migrates_to_v8() {
         drop(conn);
     }
 
-    // A plain `open` runs the chain: v7 → v8 → v9 with the review tables.
+    // A plain `open` runs the full chain to the current version
+    // (v13): review tables created, issue tables dropped (P6-3b).
     let conn = open(&db_path).expect("open v7 store");
     drop(conn);
 
@@ -113,39 +84,21 @@ fn pre_295_sqlite_v7_opens_and_migrates_to_v8() {
         assert_eq!(count, 1, "review table {table} exists after migration");
     }
     let count: i64 = conn
-        .query_row("SELECT COUNT(*) FROM queue_entries", [], |r| r.get(0))
+        .query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='queue_entries'",
+            [],
+            |r| r.get(0),
+        )
         .unwrap();
-    assert_eq!(count, 1, "issue data preserved through migration");
+    assert_eq!(count, 0, "issue queue tables dropped at v13 (P6-3b)");
     drop(conn);
     let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn pre_295_binary_rejection_is_structural() {
-    // JSON: the newer-version branch keys on state.version >
-    // QUEUE_FILE_VERSION. An earlier binary (QUEUE_FILE_VERSION = 1)
-    // hits exactly this branch on a legacy v2 state.json; we pin the
-    // branch with version 3.
-    let bad = r#"{"version":3,"entries":{}}"#;
-    let err = parse_queue_state(bad).expect_err("v3 rejected");
-    match err {
-        caduceus::error::CaduceusError::StoreVersionUnsupported {
-            backend,
-            found,
-            supported,
-            ref guidance,
-            ..
-        } => {
-            assert_eq!(backend, "json");
-            assert_eq!(found, 3);
-            assert_eq!(supported, 2);
-            assert!(guidance.contains("NEWER"));
-        }
-        other => panic!("expected StoreVersionUnsupported; got: {other:?}"),
-    }
-
-    // SQLite: same shape — a version-99 db hits the same gate a
-    // earlier binary (SCHEMA_VERSION = 7) would hit on a current db.
+    // SQLite: a version-99 db hits the same gate an earlier binary
+    // (SCHEMA_VERSION = 7) would hit on a current db.
     let dir = temp_dir("sqlite-future");
     let db_path = dir.join("state.db");
     {
@@ -179,7 +132,8 @@ fn v8_is_exactly_the_review_schema() {
     // "v8 == implemented schema": a fresh current store contains
     // exactly the earlier table set PLUS the review-era tables (and
     // no other additions). (v9) only adds COLUMNS to
-    // review_queue_entries; (v10) adds `review_ci_rejections`.
+    // review_queue_entries; (v10) adds `review_ci_rejections`;
+    // (v13, P6-3b) drops `queue_entries`/`claims`.
     let dir = temp_dir("v8-exact");
     let db_path = dir.join("state.db");
     let conn = open(&db_path).expect("open fresh review-schema store");
@@ -197,11 +151,9 @@ fn v8_is_exactly_the_review_schema() {
     drop(conn);
 
     let mut expected: Vec<String> = [
-        // Pre-change (v7) tables, verbatim.
+        // Pre-change (v7) tables, verbatim, minus the v13 drops.
         "schema_version",
-        "queue_entries",
         "state_meta",
-        "claims",
         "checkpoints",
         "circuit_state",
         "leases",
@@ -233,10 +185,10 @@ fn registry_last_step_reaches_current_and_review_activation_exists() {
             .any(|&(from, to, label)| from == 7 && to == 8 && label == "review-era structures"),
         "the v7→v8 review-era step (#295) must exist in the registry"
     );
-    // The chain's last step reaches SCHEMA_VERSION (11→12).
+    // The chain's last step reaches SCHEMA_VERSION (12→13).
     let (last_from, last_to, last_label) = *chain.last().unwrap();
-    assert_eq!(last_from, 11);
-    assert_eq!(last_to, 12);
-    assert_eq!(last_label, "review_state check-lane columns");
+    assert_eq!(last_from, 12);
+    assert_eq!(last_to, 13);
+    assert_eq!(last_label, "drop issue queue tables (P6-3b)");
     assert_eq!(last_to, SCHEMA_VERSION);
 }
