@@ -164,3 +164,86 @@ fn delete_for_run_in_removes_only_target_run_rows() {
 
     let _ = std::fs::remove_dir_all(&path);
 }
+
+#[test]
+fn last_checkpoint_is_furthest_stage_not_latest_write() {
+    // `INSERT OR REPLACE` refreshes `created_at` on re-persist,
+    // so ordering by `created_at DESC` alone promotes a
+    // re-persisted early stage over the furthest stage reached.
+    // Simulate the refresh (and clock skew) by rewriting
+    // timestamps directly: newest write = committed, furthest
+    // stage = pr_created. Resume must see pr_created.
+    let path = std::env::temp_dir().join(format!("cp-unit-order-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&path);
+    std::fs::create_dir_all(&path).unwrap();
+    let db = path.join("test.db");
+    let conn = store::open(&db).expect("open db");
+
+    let run_id = "unit-run-order";
+    for stage in [
+        FinalizationStage::Committed,
+        FinalizationStage::Pushed,
+        FinalizationStage::PrCreated,
+    ] {
+        persist_checkpoint(&conn, run_id, stage, None, None, None).expect("persist");
+    }
+    conn.execute(
+        "UPDATE checkpoints SET created_at = '2999-01-01T00:00:00Z' WHERE run_id = ?1 AND stage = 'committed'",
+        [run_id],
+    )
+    .expect("age committed write");
+    conn.execute(
+        "UPDATE checkpoints SET created_at = '2020-01-01T00:00:00Z' WHERE run_id = ?1 AND stage IN ('pushed', 'pr_created')",
+        [run_id],
+    )
+    .expect("age later stages");
+
+    let last = last_checkpoint_for_run(&conn, run_id)
+        .expect("query")
+        .expect("must have last");
+    assert_eq!(last.stage, "pr_created", "furthest stage reached wins");
+
+    let rows = checkpoint_for_run(&conn, run_id).expect("query all");
+    let stages: Vec<&str> = rows.iter().map(|r| r.stage.as_str()).collect();
+    assert_eq!(
+        stages,
+        ["committed", "pushed", "pr_created"],
+        "list ordering follows stage progression"
+    );
+
+    let _ = std::fs::remove_dir_all(&path);
+}
+
+#[test]
+fn last_checkpoint_propagates_decode_error() {
+    // A row that fails to decode (here: BLOB in the TEXT
+    // `checkpoint_data` column) must surface as an error, not
+    // collapse into Ok(None) — resume would otherwise treat a
+    // corrupt/transient read as "no checkpoint" and StartFresh,
+    // re-dispatching external effects.
+    let path = std::env::temp_dir().join(format!("cp-unit-decode-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&path);
+    std::fs::create_dir_all(&path).unwrap();
+    let db = path.join("test.db");
+    let conn = store::open(&db).expect("open db");
+
+    conn.execute(
+        "INSERT INTO checkpoints (run_id, stage, checkpoint_data, created_at, operation_id, remote_marker) \
+         VALUES ('unit-run-decode', 'committed', x'00ff', '2024-01-01T00:00:00Z', NULL, NULL)",
+        [],
+    )
+    .expect("seed undecodable row");
+
+    let result = last_checkpoint_for_run(&conn, "unit-run-decode");
+    assert!(
+        result.is_err(),
+        "undecodable row must error, got {result:?}"
+    );
+    let listed = checkpoint_for_run(&conn, "unit-run-decode");
+    assert!(
+        listed.is_err(),
+        "list must not silently drop undecodable rows, got {listed:?}"
+    );
+
+    let _ = std::fs::remove_dir_all(&path);
+}
