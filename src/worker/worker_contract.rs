@@ -25,6 +25,7 @@ use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
 use std::fs::OpenOptions;
 use std::io::Read;
+use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
@@ -583,13 +584,21 @@ fn validate_artifacts(artifacts: &BTreeMap<String, serde_json::Value>) -> Caduce
     Ok(())
 }
 
-/// Read at most *cap* bytes: `O_NOFOLLOW` open, regular-file check.
+/// Read at most *cap* bytes: `O_NOFOLLOW|O_NONBLOCK` open,
+/// regular-file check. `O_NONBLOCK` is load-bearing: a plain
+/// `O_RDONLY` open of a FIFO blocks until a writer appears,
+/// so the regular-file check below would never run on a
+/// FIFO planted at a container-writable result path — the
+/// daemon tick would wedge in `open` holding its lock.
+/// Once fstat proves a regular file, `O_NONBLOCK` is cleared
+/// (it is a no-op on regular files) before reading.
 /// Read-side failures are `CaduceusError::Config` (callers map them
 /// to their own stage-labelled error).
+#[allow(unsafe_code)]
 pub(crate) fn read_capped_file(path: &Path, cap: u64) -> CaduceusResult<Vec<u8>> {
     let file = OpenOptions::new()
         .read(true)
-        .custom_flags(libc::O_NOFOLLOW)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(path)
         .map_err(|err| CaduceusError::Config(format!("open {}: {err}", path.display())))?;
     let meta = file
@@ -599,6 +608,20 @@ pub(crate) fn read_capped_file(path: &Path, cap: u64) -> CaduceusResult<Vec<u8>>
         return Err(CaduceusError::Config(format!(
             "{} is not a regular file",
             path.display()
+        )));
+    }
+    // Proven regular: restore blocking reads for the capped
+    // read (regular files ignore `O_NONBLOCK`, but keep the
+    // fd state exactly as a plain open would leave it).
+    let fd = file.as_raw_fd();
+    // SAFETY: `fd` is owned by `file` for this scope; F_GETFL
+    // only reads flags and F_SETFL only toggles `O_NONBLOCK`.
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags & !libc::O_NONBLOCK) } < 0 {
+        return Err(CaduceusError::Config(format!(
+            "clear O_NONBLOCK {}: {}",
+            path.display(),
+            std::io::Error::last_os_error()
         )));
     }
     if meta.len() > cap {
