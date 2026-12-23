@@ -102,9 +102,9 @@ jobs:
           # Signature: exit code + hash of NORMALIZED failure lines
           # only, never the raw log. Volatile tokens (ANSI, absolute
           # paths, source locations, durations, hex addresses,
-          # timestamps) are stripped so the same failure at two SHAs
-          # yields the same signature. Extraction patterns match the
-          # nextest failure surface; the normalization block between
+          # timestamps, panic thread ids) are stripped so the same
+          # failure at two SHAs yields the same signature. Extraction
+          # patterns match the nextest failure surface; the normalization block between
           # the markers below is fixture-tested by
           # tests/repro_signature_test.rs - keep the markers intact.
           grep -E "FAIL|panicked|assertion|error\[" test.log > fail.raw || true
