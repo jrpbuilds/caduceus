@@ -25,6 +25,7 @@ ExecStart=/usr/bin/caduceus run --loop
 EnvironmentFile=-%h/.config/caduceus/environment
 
 StateDirectory=caduceus
+UMask=0027
 PrivateTmp=yes
 
 Restart=on-failure

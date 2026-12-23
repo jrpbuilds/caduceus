@@ -11,6 +11,12 @@
 # comments, and PRs. Git push uses the service user's SSH key or
 # credential helper instead — configure that separately, never reuse
 # this token for push.
+# The packaged config path is pinned here, active by default: the system
+# unit relies on it, and EnvironmentFile variables override Environment=
+# lines in the unit, so this is the only place the pin actually wins.
+# Do not remove or repoint it without changing the unit too.
+CADUCEUS_CONFIG=/etc/caduceus/config.yaml
+#
 #CADUCEUS_GITHUB_TOKEN=
 #
 # Optional: GitHub App private key, only when the config file sets

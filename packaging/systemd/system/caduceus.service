@@ -6,11 +6,14 @@
 #   state      /var/lib/caduceus           (created by StateDirectory=)
 #   env file   /etc/caduceus/environment   (operator secrets, optional)
 #
-# CADUCEUS_CONFIG is set explicitly so this unit never falls through to
-# per-user discovery (~/.config/caduceus/config.yaml) or the legacy Hermes
-# state default. The binary treats a missing CADUCEUS_CONFIG file as a hard
-# error, so deleting /etc/caduceus/config.yaml fails loudly instead of
-# silently picking up some other configuration.
+# CADUCEUS_CONFIG is pinned in the environment file (below) so this unit
+# never falls through to per-user discovery (~/.config/caduceus/config.yaml)
+# or the legacy Hermes state default. The pin cannot live in an
+# Environment= line here: systemd gives EnvironmentFile precedence over
+# Environment= for the same variable, regardless of ordering. The binary
+# treats a missing CADUCEUS_CONFIG file as a hard error, so deleting
+# /etc/caduceus/config.yaml fails loudly instead of silently picking up
+# some other configuration.
 #
 # There is no systemd timer in v1: --loop is the primary mode and a timer
 # shipping alongside it would invite double-running the daemon.
@@ -32,10 +35,11 @@ ExecStart=/usr/bin/caduceus run --loop
 # The "-" prefix makes a missing file non-fatal; the shipped skeleton at
 # /etc/caduceus/environment explains what belongs in it.
 EnvironmentFile=-/etc/caduceus/environment
-# Deliberately after EnvironmentFile so the packaged config path always
-# wins over anything the env file sets. Operators may still override both
+# CADUCEUS_CONFIG=/etc/caduceus/config.yaml is pinned as an active line
+# in that file (see packaging/environment): EnvironmentFile variables
+# override Environment= ones, so an Environment= pin here would lose to
+# anything the file sets. Operators may still override the whole setup
 # with a drop-in (systemctl edit caduceus).
-Environment=CADUCEUS_CONFIG=/etc/caduceus/config.yaml
 
 StateDirectory=caduceus
 UMask=0027

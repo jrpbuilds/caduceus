@@ -26,14 +26,16 @@ v1.
 ## Files in this directory
 
 - `systemd/system/caduceus.service`, `systemd/user/caduceus.service` — units
-- `sysusers.d/caduceus.conf` — service user definition (RPM `%post` runs it
-  through `systemd-sysusers`; the deb maintainer scripts do the same with
-  an `adduser` fallback)
+- `sysusers.d/caduceus.conf` — service user definition (the follow-up
+  RPM/deb packaging runs it through `systemd-sysusers`, the deb with an
+  `adduser` fallback)
 - `config.yaml` — system configuration skeleton installed to
   `/etc/caduceus/config.yaml` and shipped as the doc example
 - `environment` — service environment skeleton (secrets; edit on the host)
 - `rpm/caduceus.spec` — single RPM spec for Fedora/Rocky/RHEL
+  (added by a follow-up packaging change)
 - `debian/` — deb control files, maintainer scripts, and build script
+  (added by a follow-up packaging change)
 
 Removing a package never deletes `/var/lib/caduceus`; purge data by hand
 after stopping the service if you really mean it.

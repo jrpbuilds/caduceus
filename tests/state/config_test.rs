@@ -1035,4 +1035,25 @@ reduced_containment_acknowledged: true
     );
 }
 
+#[test]
+fn shipped_packaging_skeleton_loads_through_strict_pipeline() {
+    // packaging/config.yaml is installed verbatim to
+    // /etc/caduceus/config.yaml; it must survive the strict loader
+    // (RawConfig deny_unknown_fields + Config::from_raw validation)
+    // exactly as shipped, or a packaged install fails at first start.
+    let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("packaging/config.yaml");
+    let text =
+        std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+    let raw: RawConfig =
+        serde_yaml::from_str(&text).expect("packaging skeleton parses as RawConfig");
+    let cfg = Config::from_raw(raw, &ctx_standalone())
+        .expect("packaging skeleton validates through from_raw");
+    assert_eq!(cfg.poll_interval_seconds, 120);
+    assert_eq!(cfg.state_dir, std::path::PathBuf::from("/var/lib/caduceus"));
+    assert_eq!(
+        cfg.worker_command.get(1).map(|s| s.as_str()),
+        Some("/var/lib/caduceus/harness.py")
+    );
+}
+
 // Test helpers
