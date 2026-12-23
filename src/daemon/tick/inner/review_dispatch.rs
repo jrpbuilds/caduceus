@@ -43,7 +43,7 @@ pub(super) async fn dispatch_reviews(
     //      phase order): after the issue drain, claim eligible review
     //      entries through the SAME worker pool (`pool.admit` — never
     //      bypassed) and SAME JoinSet, counting against
-    //      `max_reviews_per_tick` (NOT `max_issues_per_tick`). Runs
+    //      `max_reviews_per_tick`. Runs
     //      only when `auto_review.enabled && !dry_run` (the review
     //      store exists only then; mirror of the 5.5 gate). Each
     //      iteration mirrors the issue arm: circuit probe → pool
@@ -80,7 +80,7 @@ pub(super) async fn dispatch_reviews(
         'review_dispatch: loop {
             // Per-tick review claim cap: bounds how
             // many review entries one tick will claim. 0 ==
-            // unbounded, mirroring `max_issues_per_tick`.
+            // unbounded.
             if max_reviews_per_tick != 0 && processed_review >= max_reviews_per_tick {
                 break 'review_dispatch;
             }

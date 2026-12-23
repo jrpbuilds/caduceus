@@ -55,9 +55,9 @@ caduceus logs [--lines N] [--follow]
 
 ## run
 
-Run a single tick: poll GitHub, claim at most `max_issues_per_tick` entries,
-supervise workers, finalise results. This is the cron entry point. Success is
-silent.
+Run a single tick: poll GitHub for open PRs, admit at most
+`max_reviews_per_tick` new head revisions into the review queue, supervise
+workers, finalise results. This is the cron entry point. Success is silent.
 
 `--loop` runs ticks in-process in a single long-lived process instead of
 exiting after one tick: iterations are paced by `poll_interval_seconds`,
@@ -236,11 +236,8 @@ Drop a queue entry entirely. Only the queue entry is removed: the worktree,
 claim file, remote branch, and pull request are left for the reaper /
 `worktree-gc` and are never touched under any flag. By default it refuses
 `InProgress`, `AwaitingReview`, and `Done` entries; `--force` relaxes the phase
-guard only — an entry with a live claim file is always refused. If the trigger
-label is still on the issue, the next poll re-enqueues a fresh entry; that is
-documented behaviour, not a bug (remove the label first to keep the issue out of
-the queue). The live path takes the daemon lock; `--dry-run` mirrors the same
-guards read-only.
+guard only — an entry with a live claim file is always refused. The live
+path takes the daemon lock; `--dry-run` mirrors the same guards read-only.
 
 ## review / review list [<owner/repo>] [--json]
 

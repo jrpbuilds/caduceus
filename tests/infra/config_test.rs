@@ -60,30 +60,51 @@ fn worktree_gc_explicit_defaults_match_test_defaults() {
 }
 
 #[test]
-fn attic_defaults_are_off_with_thirty_day_retention() {
-    let defaults = Config::test_defaults(PathBuf::from("/tmp/caduceus-test").as_path());
-    assert!(!defaults.archive_on_retry);
-    assert_eq!(defaults.attic_retention_days, 30);
-}
-
-#[test]
-fn attic_explicit_values_resolve() {
+fn attic_keys_hard_fail_at_load_with_named_messages() {
+    // P6-2 (#956): presence hard-fails at load (even the old
+    // defaults) with the named migration messages — never a
+    // resolved field, never a generic serde error.
     let raw = RawConfig {
-        archive_on_retry: Some(true),
-        attic_retention_days: Some(7),
+        archive_on_retry: Some(Some(false)),
+        attic_retention_days: Some(Some(30)),
         worker_command: Some(vec!["/bin/true".to_string()]),
         reduced_containment_acknowledged: Some(true),
         ..Default::default()
     };
-    let cfg = Config::from_raw(raw, &LoadContext::default()).expect("config");
-    assert!(cfg.archive_on_retry);
-    assert_eq!(cfg.attic_retention_days, 7);
+    let err = Config::from_raw(raw, &LoadContext::default()).expect_err("removed keys fail");
+    let msg = format!("{err}");
+    assert!(
+        msg.contains("archive_on_retry: removed — issue retries are gone"),
+        "unexpected error: {msg}"
+    );
+    assert!(
+        msg.contains("attic_retention_days: removed — the attic is gone"),
+        "unexpected error: {msg}"
+    );
+}
+
+#[test]
+fn removed_key_with_explicit_null_hard_fails_at_load() {
+    // Presence is key presence, not a value: an explicit YAML null
+    // (`archive_on_retry:`) must hard-fail with the named message
+    // exactly like a valued occurrence. Serde parses absent and
+    // explicit-null both to None for a plain Option carrier, so
+    // the carriers are Option<Option<T>> (outer = present).
+    let yaml = "archive_on_retry:\nattic_retention_days: 30\nworker_command: [\"/bin/true\"]\n";
+    let raw: RawConfig = serde_yaml::from_str(yaml).expect("yaml parses");
+    let err = Config::from_raw(raw, &LoadContext::default())
+        .expect_err("explicit null removed key must fail");
+    let msg = format!("{err}");
+    assert!(
+        msg.contains("archive_on_retry: removed — issue retries are gone"),
+        "unexpected error: {msg}"
+    );
 }
 
 #[test]
 fn attic_zero_retention_is_rejected() {
     let raw = RawConfig {
-        attic_retention_days: Some(0),
+        attic_retention_days: Some(Some(0)),
         worker_command: Some(vec!["/bin/true".to_string()]),
         reduced_containment_acknowledged: Some(true),
         ..Default::default()
@@ -91,7 +112,7 @@ fn attic_zero_retention_is_rejected() {
     let err = Config::from_raw(raw, &LoadContext::default()).expect_err("zero must fail");
     let msg = format!("{err}");
     assert!(
-        msg.contains("attic_retention_days must be > 0"),
+        msg.contains("attic_retention_days: removed — the attic is gone"),
         "unexpected error: {msg}"
     );
 }
@@ -131,18 +152,28 @@ fn review_history_zero_retention_is_rejected() {
 }
 
 #[test]
-fn git_author_config_trims_values_and_treats_empty_as_absent() {
+fn git_author_keys_hard_fail_at_load_with_named_messages() {
+    // P6-2 (#956): the daemon commits/pushes nothing as the
+    // operator any more; both keys hard-fail with their named
+    // migration messages.
     let raw = RawConfig {
-        git_author_name: Some("  Ops Bot  ".to_string()),
-        git_author_email: Some("   ".to_string()),
+        git_author_name: Some(Some("Ops Bot".to_string())),
+        git_author_email: Some(Some("ops@example.com".to_string())),
         worker_command: Some(vec!["/bin/true".to_string()]),
         reduced_containment_acknowledged: Some(true),
         ..Default::default()
     };
 
-    let cfg = Config::from_raw(raw, &LoadContext::default()).expect("config");
-    assert_eq!(cfg.git_author_name.as_deref(), Some("Ops Bot"));
-    assert_eq!(cfg.git_author_email, None);
+    let err = Config::from_raw(raw, &LoadContext::default()).expect_err("removed keys fail");
+    let msg = format!("{err}");
+    assert!(
+        msg.contains("git_author_name: removed — the review-only daemon commits/pushes nothing"),
+        "unexpected error: {msg}"
+    );
+    assert!(
+        msg.contains("git_author_email: removed — the review-only daemon commits/pushes nothing"),
+        "unexpected error: {msg}"
+    );
 }
 
 #[test]

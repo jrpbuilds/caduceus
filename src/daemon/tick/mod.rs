@@ -23,11 +23,9 @@
 //!    (#580). Orphaned atomic-write temporaries in the state
 //!    root are recovered under the DaemonLock just before the
 //!    worktree GC (step 3.4).
-//! 5. Build the typed GitHub [`Client`], discover watched
-//!    repos, poll typed open issues, enqueue summaries.
-//!    Step 5.5 (between issue polling and the
-//!    drain): when `auto_review.enabled` and not in dry
-//!    run, poll watched repos' pull requests and admit
+//! 5. Build the typed GitHub [`Client`] and discover watched
+//!    repos. Step 5.5: when `auto_review.enabled` and not in
+//!    dry run, poll watched repos' pull requests and admit
 //!    genuinely new head revisions into the review queue:
 //!    eligibility filtering, SHA-anchored mirror fetch +
 //!    merge-base capture at admission, bounded by
@@ -37,23 +35,18 @@
 //!    publication poll): scan open PRs' comments for the
 //!    configured `rerun_command` and enqueue an explicit
 //!    same-SHA re-review when an allowlisted author asked.
-//! 6. Acquire the next eligible entry. If no entry is
-//!    eligible, finish as [`TickOutcome::Idle304`] (all
-//!    responses were cached 304s) or [`TickOutcome::IdleEmpty`]
-//!    otherwise. Step 6.5a: after the issue drain,
-//!    claim eligible review entries via `acquire_next_review`
-//!    through the same worker pool and JoinSet, bounded by
-//!    `max_reviews_per_tick`.
-//! 7. If the entry has a `FinalizationCheckpoint`, jump to
-//!    the matching resume stage. Otherwise, verify the
-//!    trigger label, fetch the issue detail, build context,
-//!    discover the repo, create the worktree + branch, write
-//!    the prompt.
-//! 8. Spawn the worker through the canonical supervisor and
-//!    classify every error into a [`FailureClass`].
-//! 9. On success, run code or dry-run finalization (the
-//!    investigation route was removed in v2.0.0); teardown always runs.
-//! 10. Persist `last_tick_finished` and the final outcome.
+//!    In-flight issue entries left by the deleted ticket path
+//!    are terminally dispositioned in step 3.7 (P6-2, #956):
+//!    they become Skipped with a recorded reason (see
+//!    `awaiting_review::dispose_inflight_issue_entries`; the
+//!    module name is historical).
+//! 6. Claim eligible review entries via `acquire_next_review`
+//!    through the worker pool and JoinSet, bounded by
+//!    `max_reviews_per_tick`; fold finished tasks. Spawn the
+//!    worker through the canonical supervisor and classify
+//!    every error into a [`FailureClass`]; teardown always runs.
+//! 7. Persist `last_tick_finished` and the final outcome
+//!    ([`TickOutcome::IdleEmpty`] when nothing was processed).
 
 // Submodule declarations and re-exports. These preserve the historical
 // `crate::daemon::tick` public surface.
@@ -62,19 +55,14 @@ pub mod awaiting_review;
 pub mod inner;
 pub mod llm_circuit;
 pub mod merge_watch;
-pub mod per_claim;
 pub mod per_review;
 pub mod pr_surface;
-pub mod resume;
 pub mod review_discovery;
 pub mod review_finalize_step;
 pub mod review_rerun;
 pub mod run;
 
-use self::awaiting_review::*;
 pub use self::inner::tick_inner;
-use self::per_claim::*;
-use self::resume::*;
 pub use self::review_discovery::*;
 pub use self::review_rerun::*;
 pub use self::run::{

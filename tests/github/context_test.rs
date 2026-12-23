@@ -12,8 +12,6 @@
 //! * Truncation order: untrusted first, then trusted.
 //! * JSON round-trip is lossless.
 
-use std::collections::BTreeMap;
-
 use caduceus::config::{Config, RawConfig};
 use caduceus::context::{
     build_context, decode_context, encode_context, BuildInputs, CONTEXT_SCHEMA_VERSION,
@@ -174,9 +172,12 @@ fn chronological_order_preserved() {
 }
 
 #[test]
-fn invalid_regex_rejected_at_config_time() {
+fn removed_ignore_patterns_key_fails_at_load() {
+    // P6-2: comment_ignore_patterns was removed with the issue-context
+    // builder; its mere presence hard-fails at load with the named
+    // migration message.
     let raw = RawConfig {
-        comment_ignore_patterns: Some(vec!["[unclosed".to_string()]),
+        comment_ignore_patterns: Some(Some(vec!["[unclosed".to_string()])),
         worker_command: Some(vec!["python3".to_string(), "bridge.py".to_string()]),
         reduced_containment_acknowledged: Some(true),
         ..Default::default()
@@ -184,11 +185,11 @@ fn invalid_regex_rejected_at_config_time() {
     let ctx_holder = caduceus::config::LoadContext {
         ..Default::default()
     };
-    let err = Config::from_raw(raw, &ctx_holder).expect_err("must reject invalid regex");
+    let err = Config::from_raw(raw, &ctx_holder).expect_err("removed key must hard-fail");
     let msg = format!("{err:?}");
     assert!(
-        msg.contains("invalid regex") || msg.contains("comment_ignore_patterns"),
-        "expected regex error, got: {msg}"
+        msg.contains("comment_ignore_patterns: removed"),
+        "expected removed-key message, got: {msg}"
     );
 }
 
@@ -384,36 +385,6 @@ fn case_sensitive_author_match() {
         !ctx.trusted_comments.iter().any(|c| c.author == "alice"),
         "case-sensitive matching: 'Alice' must not trust 'alice'"
     );
-}
-
-#[test]
-fn explicit_ci_flag_enables_case_insensitive_match() {
-    // An explicit `(?i)` flag in the regex enables
-    // case-insensitive matching of authors per the contract.
-    let raw = RawConfig {
-        comment_ignore_patterns: Some(vec!["(?i)ALICE".to_string()]),
-        worker_command: Some(vec!["python3".to_string(), "bridge.py".to_string()]),
-        reduced_containment_acknowledged: Some(true),
-        ..Default::default()
-    };
-    let ctx_holder = caduceus::config::LoadContext {
-        ..Default::default()
-    };
-    let cfg = Config::from_raw(raw, &ctx_holder).expect("valid config");
-    let detail = sample_detail();
-    // The fetcher wouldn't normally put alice in
-    // trusted_comments, but for this test we set up the
-    // ignore-regex exclusion directly.
-    let ctx = build_context(BuildInputs {
-        config: &cfg,
-        detail: &detail,
-    })
-    .expect("build");
-    // alice is matched by `(?i)ALICE` so she is excluded
-    // from trusted_comments even though she's not in the
-    // allowlist.
-    assert!(ctx.trusted_comments.iter().all(|c| c.author != "alice"));
-    let _ = BTreeMap::<String, String>::new(); // silence unused
 }
 
 #[test]

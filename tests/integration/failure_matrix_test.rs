@@ -235,23 +235,10 @@ async fn test_github_429_retry_persisted() {
     let server = MockServer::start().await;
     let reset_at = (Utc::now() + chrono::Duration::seconds(900)).timestamp() as u64;
 
-    // Discovery endpoint must return 200 so the daemon gets past
-    // the repo-discovery phase and reaches the issue-polling phase.
+    // Discovery endpoint returns 429: the surviving rate-limit
+    // surface after P6-2 deleted issue polling (tick step 5).
     Mock::given(method("GET"))
         .and(path("/user/repos"))
-        .respond_with(
-            ResponseTemplate::new(200)
-                .insert_header("X-RateLimit-Remaining", "5000")
-                .insert_header("X-RateLimit-Reset", "0")
-                .insert_header("X-RateLimit-Limit", "5000")
-                .set_body_string(r#"[{"full_name":"owner/repo"}]"#),
-        )
-        .mount(&server)
-        .await;
-
-    // Issue endpoint returns 429 to trigger the rate-limit path.
-    Mock::given(method("GET"))
-        .and(path("/repos/owner/repo/issues"))
         .respond_with(rate_limit_429(reset_at, 0, 5000))
         .mount(&server)
         .await;
@@ -285,22 +272,10 @@ async fn test_github_5xx_network_loss_no_duplicate_effects() {
     require_daemon_binary();
     let server = MockServer::start().await;
 
-    // Discovery endpoint must return 200 so the daemon reaches
-    // the issue-polling phase.
+    // Discovery endpoint returns 500: the surviving first GitHub
+    // call after P6-2 deleted issue polling (tick step 5).
     Mock::given(method("GET"))
         .and(path("/user/repos"))
-        .respond_with(
-            ResponseTemplate::new(200)
-                .insert_header("X-RateLimit-Remaining", "5000")
-                .insert_header("X-RateLimit-Reset", "0")
-                .insert_header("X-RateLimit-Limit", "5000")
-                .set_body_string(r#"[{"full_name":"owner/repo"}]"#),
-        )
-        .mount(&server)
-        .await;
-
-    Mock::given(method("GET"))
-        .and(path("/repos/owner/repo/issues"))
         .respond_with(server_error_500())
         .mount(&server)
         .await;
@@ -320,14 +295,15 @@ async fn test_github_5xx_network_loss_no_duplicate_effects() {
     );
     let counts = server.received_requests().await.unwrap_or_default();
     // The daemon MUST NOT have produced duplicate effects —
-    // at most a single GET against the issues endpoint.
-    let issues_gets = counts
+    // at most a single discovery GET (issue polling was deleted
+    // in P6-2; discovery is the surviving first GitHub call).
+    let discovery_gets = counts
         .iter()
-        .filter(|r| r.method == "GET" && r.url.path().contains("/issues"))
+        .filter(|r| r.method == "GET" && r.url.path().contains("/user/repos"))
         .count();
     assert_eq!(
-        issues_gets, 1,
-        "no duplicate effects: exactly one GET /issues, got {issues_gets}"
+        discovery_gets, 1,
+        "no duplicate effects: exactly one GET /user/repos, got {discovery_gets}"
     );
     // No mutations against the GitHub API should have happened.
     let mutations = counts

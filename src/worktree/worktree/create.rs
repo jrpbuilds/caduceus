@@ -147,7 +147,7 @@ pub async fn create(
 /// held. Factored out so the lock is released even on early
 /// returns.
 async fn create_locked(
-    cfg: &Config,
+    _cfg: &Config,
     runner: &GitRunner,
     repo: &RepositoryInfo,
     key: &IssueKey,
@@ -231,23 +231,6 @@ async fn create_locked(
             run_id = %run_id,
             "retrying over prior attempt worktree"
         );
-        if cfg.archive_on_retry {
-            match crate::worktree::attic::archive(
-                cfg,
-                &key.owner,
-                &key.repo,
-                key.number,
-                run_id,
-                &prior.path,
-            )
-            .await
-            {
-                Ok(archive_path) => {
-                    info!(path = %archive_path.display(), "archived prior attempt worktree")
-                }
-                Err(err) => return Err(err),
-            }
-        }
         remove_worktree_for_retry(runner, &repo.path, &prior.path).await?;
         if prior.path.exists() {
             return Err(CaduceusError::Worktree {

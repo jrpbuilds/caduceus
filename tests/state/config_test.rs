@@ -7,8 +7,8 @@
 use caduceus::config::{
     expand_leading_tilde, is_valid_repo_slug, Config, LoadContext, RawConfig, RawEnv,
     DEFAULT_API_BASE, DEFAULT_LOG_KEEP_FILES, DEFAULT_LOG_MAX_BYTES,
-    DEFAULT_MAX_REVIEWS_PER_TICK_MULTIPLIER, DEFAULT_TICKET_LABEL_CODE, DEFAULT_WORKER_PARALLELISM,
-    MAX_LOG_KEEP_FILES, MIN_LOG_MAX_BYTES,
+    DEFAULT_MAX_REVIEWS_PER_TICK_MULTIPLIER, DEFAULT_WORKER_PARALLELISM, MAX_LOG_KEEP_FILES,
+    MIN_LOG_MAX_BYTES,
 };
 #[path = "../fixtures/mod.rs"]
 mod fixtures;
@@ -36,8 +36,6 @@ fn test_defaults_match_contract() {
     assert_eq!(cfg.stale_run_hours, 1);
     assert_eq!(cfg.max_retries_per_issue, 3);
     assert_eq!(cfg.retry_backoff_seconds, 300);
-    assert_eq!(cfg.ticket_label_code, DEFAULT_TICKET_LABEL_CODE);
-    assert!(cfg.remove_label_on_completion);
     assert_eq!(cfg.api_base, DEFAULT_API_BASE);
     assert_eq!(cfg.state_dir, root.join("state"));
     assert_eq!(cfg.log_path, root.join("state").join("processor.log"));
@@ -47,7 +45,6 @@ fn test_defaults_match_contract() {
     assert!(cfg.worker_command.contains(&"python3".to_string()));
     assert!(!cfg.dry_run);
     assert!(cfg.github_token.is_none());
-    assert!(cfg.compiled_ignore_patterns.is_empty());
     assert_eq!(cfg.state_backend, "json");
     assert_eq!(
         cfg.max_reviews_per_tick,
@@ -67,8 +64,6 @@ fn raw_default_parses_minimal_plugin_derived_config() {
     let cfg = Config::from_raw(raw, &ctx_standalone()).expect("minimal config validates");
     // Every default is filled in by ``Config::from_raw``.
     assert_eq!(cfg.poll_interval_seconds, 120);
-    assert_eq!(cfg.ticket_label_code, DEFAULT_TICKET_LABEL_CODE);
-    assert!(cfg.remove_label_on_completion);
 }
 
 #[test]
@@ -85,7 +80,6 @@ fn every_default_is_independently_overridable() {
         stale_run_hours: 2
         max_retries_per_issue: 1
         retry_backoff_seconds: 60
-        ticket_label_code: "code-label"
         api_base: "https://ghes.example.com/api/v3"
         worker_command: ["python3", "/path/to/bridge.py"]
         reduced_containment_acknowledged: true
@@ -105,7 +99,6 @@ fn every_default_is_independently_overridable() {
     assert_eq!(cfg.stale_run_hours, 2);
     assert_eq!(cfg.max_retries_per_issue, 1);
     assert_eq!(cfg.retry_backoff_seconds, 60);
-    assert_eq!(cfg.ticket_label_code, "code-label");
     assert_eq!(cfg.api_base, "https://ghes.example.com/api/v3");
     assert!(cfg.dry_run);
     assert_eq!(cfg.watched_repos, vec!["acme/widgets".to_string()]);
@@ -195,11 +188,9 @@ fn log_max_bytes_zero_still_disables_rotation() {
 
 #[test]
 fn explicit_lists_replace_defaults_not_append() {
-    // The default comment_ignore_patterns is empty; the operator
-    // wants a single explicit pattern. The result must not contain
-    // any "default" patterns from elsewhere.
+    // Explicit lists replace defaults wholesale; none of these
+    // lists has non-empty defaults to append to.
     let yaml = r#"
-        comment_ignore_patterns: ["my-pattern"]
         comment_forbidden_strings: ["forbidden-A"]
         feedback_author_allowlist: ["alice"]
         worker_env_allowlist: ["OPENAI_*"]
@@ -209,8 +200,6 @@ fn explicit_lists_replace_defaults_not_append() {
         "#;
     let raw: RawConfig = serde_yaml::from_str(yaml).expect("yaml parses");
     let cfg = Config::from_raw(raw, &ctx_standalone()).expect("config validates");
-    assert_eq!(cfg.comment_ignore_patterns, vec!["my-pattern".to_string()]);
-    assert_eq!(cfg.compiled_ignore_patterns.len(), 1);
     assert_eq!(
         cfg.comment_forbidden_strings,
         vec!["forbidden-A".to_string()]
@@ -368,55 +357,25 @@ fn empty_label_is_rejected() {
     let raw: RawConfig = serde_yaml::from_str(yaml).expect("yaml parses");
     let err = Config::from_raw(raw, &ctx_standalone()).expect_err("empty label must fail");
     let msg = format!("{err:?}");
-    assert!(msg.contains("ticket_label_code"), "got: {msg}");
+    assert!(msg.contains("ticket_label_code: removed"), "got: {msg}");
 }
 
 // Regex compilation
 
 #[test]
-fn invalid_regex_is_rejected_at_config_time() {
+fn removed_comment_ignore_patterns_key_is_rejected_at_config_time() {
     let yaml = r#"
         comment_ignore_patterns: ["("]
         worker_command: ["python3", "bridge.py"]
         reduced_containment_acknowledged: true
         "#;
     let raw: RawConfig = serde_yaml::from_str(yaml).expect("yaml parses");
-    let err = Config::from_raw(raw, &ctx_standalone()).expect_err("invalid regex must fail");
+    let err = Config::from_raw(raw, &ctx_standalone()).expect_err("removed key must fail");
     let msg = format!("{err:?}");
-    assert!(msg.contains("invalid regex"), "got: {msg}");
-}
-
-#[test]
-fn default_case_sensitive_matching_is_not_flipped_by_inner_flags() {
-    // A pattern with NO ``(?i)`` flag matches case-sensitively.
-    let yaml = r#"
-        comment_ignore_patterns: ["Dependabot"]
-        worker_command: ["python3", "bridge.py"]
-        reduced_containment_acknowledged: true
-        "#;
-    let raw: RawConfig = serde_yaml::from_str(yaml).expect("yaml parses");
-    let cfg = Config::from_raw(raw, &ctx_standalone()).expect("config validates");
-    assert_eq!(cfg.compiled_ignore_patterns.len(), 1);
-    let re = &cfg.compiled_ignore_patterns[0];
-    // Case-sensitive: only the exact casing matches.
-    assert!(!re.is_match("dependabot[bot]"));
-    assert!(!re.is_match("DEPENDABOT[bot]"));
-    assert!(re.is_match("Dependabot[bot]"));
-}
-
-#[test]
-fn explicit_ci_flag_in_pattern_enables_case_insensitive_match() {
-    let yaml = r#"
-        comment_ignore_patterns: ["(?i)Dependabot"]
-        worker_command: ["python3", "bridge.py"]
-        reduced_containment_acknowledged: true
-        "#;
-    let raw: RawConfig = serde_yaml::from_str(yaml).expect("yaml parses");
-    let cfg = Config::from_raw(raw, &ctx_standalone()).expect("config validates");
-    let re = &cfg.compiled_ignore_patterns[0];
-    assert!(re.is_match("dependabot[bot]"));
-    assert!(re.is_match("DEPENDABOT[bot]"));
-    assert!(re.is_match("Dependabot[bot]"));
+    assert!(
+        msg.contains("comment_ignore_patterns: removed"),
+        "got: {msg}"
+    );
 }
 
 // Repository slug validation
@@ -554,52 +513,6 @@ fn removed_investigation_key_fails_at_parse_as_unknown_field() {
         msg.contains("ticket_label_investigation"),
         "error must name the unknown field: {msg}"
     );
-}
-
-// Legacy emoji label translation
-//
-// `from_raw` translates explicit legacy emoji trigger-label values to
-// the canonical labels at read time (docs/architecture/auto-review.md),
-// emitting a one-time warn. Exact match only; deliberate
-// non-legacy values pass through untouched. (The investigation-side
-// translation entries were removed with the key in v2.0.0.)
-
-#[test]
-fn from_raw_translates_legacy_emoji_code_label() {
-    let yaml = r#"
-        ticket_label_code: "🤖 auto-fix"
-        worker_command: ["python3", "bridge.py"]
-        reduced_containment_acknowledged: true
-        "#;
-    let raw: RawConfig = serde_yaml::from_str(yaml).expect("yaml parses");
-    let cfg = Config::from_raw(raw, &ctx_standalone()).expect("config validates");
-    assert_eq!(cfg.ticket_label_code, "autofix");
-}
-
-#[test]
-fn from_raw_does_not_translate_plain_auto_fix_hyphen() {
-    // "auto-fix" (no emoji) was never a default; operators who set it
-    // chose it deliberately. It must pass through untouched.
-    let yaml = r#"
-        ticket_label_code: "auto-fix"
-        worker_command: ["python3", "bridge.py"]
-        reduced_containment_acknowledged: true
-        "#;
-    let raw: RawConfig = serde_yaml::from_str(yaml).expect("yaml parses");
-    let cfg = Config::from_raw(raw, &ctx_standalone()).expect("config validates");
-    assert_eq!(cfg.ticket_label_code, "auto-fix");
-}
-
-#[test]
-fn from_raw_does_not_translate_arbitrary_custom_label() {
-    let yaml = r#"
-        ticket_label_code: "custom-triage"
-        worker_command: ["python3", "bridge.py"]
-        reduced_containment_acknowledged: true
-        "#;
-    let raw: RawConfig = serde_yaml::from_str(yaml).expect("yaml parses");
-    let cfg = Config::from_raw(raw, &ctx_standalone()).expect("config validates");
-    assert_eq!(cfg.ticket_label_code, "custom-triage");
 }
 
 // Deny unknown fields

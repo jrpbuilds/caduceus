@@ -1,19 +1,14 @@
-//! Polling: discover watched repositories and merge labeled open issues
-//! into the queue.
+//! Repository discovery for watched repos.
 //!
 //! [`discover_watched_repos`] returns either the configured repo list or the
-//! user's accessible, non-archived repositories. [`poll_code`] polls the
-//! single `ticket_label_code` trigger label across all watched repos.
-//! Investigation polling was removed in v2.0.0; the
-//! `TicketType::Investigation` variant survives as terminal-never-admitted.
+//! user's accessible, non-archived repositories. (Label polling for the
+//! ticket path was deleted in P6-2, #956.)
 
 use std::collections::BTreeSet;
 
-use chrono::{DateTime, Utc};
 use serde::Deserialize;
 use url::Url;
 
-use crate::github::issue::IssueKey;
 use crate::github::{rate_limit_from_headers, Client, Response, ACCEPT_VALUE};
 
 // Re-exported so tests can reach the pagination helper through
@@ -21,83 +16,16 @@ use crate::github::{rate_limit_from_headers, Client, Response, ACCEPT_VALUE};
 pub use crate::github::link_header::next_url_from_link_header;
 use crate::infra::config::{is_valid_repo_slug, Config};
 use crate::infra::error::{CaduceusError, CaduceusResult};
-use crate::state::queue::TicketType;
 
 /// Hard maximum pages the daemon will follow on a single paginated
 /// endpoint. The contract requires an error rather than silent
 /// truncation when the limit is exceeded.
 pub const MAX_PAGES_PER_ENDPOINT: usize = 20;
 
-/// Number of rows fetched per page on `/repos/{slug}/issues`. The
-/// contract pins the GitHub-side maximum so a single page always
-/// fits the documented 100-row envelope.
-pub const ISSUES_PER_PAGE: u32 = 100;
-
 /// Number of repositories fetched per page on `/user/repos`. The
 /// contract pins the GitHub-side maximum so a single page always
 /// fits the documented 100-row envelope.
 pub const REPOS_PER_PAGE: u32 = 100;
-
-/// One open issue surfaced by polling. The structured shape used by
-/// the daemon's queue writer and the verification flow.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct IssueSummary {
-    pub key: IssueKey,
-    pub title: String,
-    pub labels: Vec<String>,
-    pub ticket_type: TicketType,
-    pub updated_at: DateTime<Utc>,
-}
-
-/// Structured diagnostic surfaced alongside the canonical
-/// `IssueSummary` list. These do not enqueue work; they describe
-/// objects the daemon intentionally skipped so the operator can see
-/// why.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum IssuePollDiagnostic {
-    /// The issue returned by the API carried a `pull_request`
-    /// object and is therefore excluded.
-    PullRequest { key: IssueKey, title: String },
-    /// The issue matched neither trigger label when verified
-    /// against its own `labels` array.
-    Unmatched {
-        key: IssueKey,
-        title: String,
-        labels: Vec<String>,
-    },
-    /// The issue was unusable (missing required field, malformed
-    /// number, etc.).
-    Malformed {
-        key: Option<IssueKey>,
-        reason: String,
-    },
-    /// The watched repo itself answered 404 (renamed/deleted slug
-    /// or a transient GitHub 404). Per-repo concern (#833): the
-    /// poll continues with the remaining watched repos instead of
-    /// aborting the tick.
-    RepoNotFound { repo: String },
-}
-
-/// Outcome of one labeled-issue poll across all watched repos.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct IssuePollOutcome {
-    /// Unique issues matched the trigger label, ready for queue
-    /// admission.
-    pub summaries: Vec<IssueSummary>,
-    /// Objects the daemon intentionally skipped.
-    pub diagnostics: Vec<IssuePollDiagnostic>,
-    pub from_cache: bool,
-}
-
-impl Default for IssuePollOutcome {
-    fn default() -> Self {
-        Self {
-            summaries: Vec::new(),
-            diagnostics: Vec::new(),
-            from_cache: true,
-        }
-    }
-}
 
 /// Discover the watched repositories for the current tick. If
 /// ``cfg.watched_repos`` is non-empty, return its validated
@@ -264,253 +192,4 @@ struct RepoObject {
     archived: bool,
     #[serde(default)]
     disabled: bool,
-}
-
-/// Poll for label `ticket_label_code` across every watched repo.
-/// Returns a `Vec<IssueSummary>` and a `Vec<IssuePollDiagnostic>`;
-/// the caller is responsible for queue admission.
-pub async fn poll_code(
-    client: &Client,
-    cfg: &Config,
-    repos: &[String],
-) -> CaduceusResult<IssuePollOutcome> {
-    poll_label(client, cfg, repos, &cfg.ticket_label_code, TicketType::Code).await
-}
-
-/// Poll every repo for *label*, classifying each returned object
-/// into a unique `IssueSummary`, a pull-request skip, an unmatched
-/// skip, or a malformed skip.
-/// Rate-limit and page-cap failures short-circuit the whole poll.
-/// A per-repo 404 instead records a [`IssuePollDiagnostic::RepoNotFound`]
-/// for that repo and the poll continues with the remaining watched
-/// repos (#833): one renamed/deleted slug must not stop the other
-/// repos' issues from being found. Every other transport error
-/// (401 included) still aborts the poll.
-async fn poll_label(
-    client: &Client,
-    cfg: &Config,
-    repos: &[String],
-    label: &str,
-    ticket_type: TicketType,
-) -> CaduceusResult<IssuePollOutcome> {
-    let max_pages = cfg.discovery_max_pages as usize;
-    let mut outcome = IssuePollOutcome::default();
-    let mut from_cache = true;
-    for repo in repos {
-        if !is_valid_repo_slug(repo) {
-            return Err(CaduceusError::Config(format!(
-                "watched_repos contains invalid slug: {repo}"
-            )));
-        }
-        // Fallback identity for pagination (CAD-152): `Link`
-        // next URLs use the numeric `/repositories/{id}/…` form.
-        // The validated slug splits into owner/repo exactly once.
-        let hint = repo
-            .split_once('/')
-            .and_then(|(owner, name)| crate::review::RepositoryId::pagination_hint(owner, name));
-        let query_label = url_encode_label(label);
-        let initial_path = format!(
-            "/repos/{repo}/issues?state=open&labels={query_label}&per_page={}&sort=updated&direction=desc",
-            ISSUES_PER_PAGE
-        );
-        let mut next: Option<Url> = Some(client.base_url().clone().join(&initial_path).map_err(
-            |err| CaduceusError::Config(format!("cannot join {initial_path} onto api_base: {err}")),
-        )?);
-        let mut pages = 0usize;
-        while let Some(url) = next.take() {
-            if pages >= max_pages {
-                return Err(CaduceusError::Other(format!(
-                    "{ticket_type:?} issue poll for {repo} exceeded {max_pages} pages"
-                )));
-            }
-            pages += 1;
-            let response = match client
-                .get_url_with_identity(&url, ACCEPT_VALUE, hint.as_ref())
-                .await
-            {
-                Ok(response) => response,
-                // Per-repo 404 (#833): diagnose this repo and move
-                // on to the next watched repo. Pages already
-                // classified for this repo stay in the outcome; a
-                // mid-pagination 404 abandons only the remaining
-                // pages of this repo.
-                Err(CaduceusError::GitHubApi { status: 404, .. }) => {
-                    outcome.diagnostics.push(IssuePollDiagnostic::RepoNotFound {
-                        repo: repo.to_string(),
-                    });
-                    // A fresh network response, not a cache reuse:
-                    // without this a 404-only poll would report
-                    // from_cache=true and persist Idle304.
-                    from_cache = false;
-                    break;
-                }
-                Err(err) => return Err(err),
-            };
-            from_cache &= response.from_cache;
-            if let Some(observation) = rate_limit_from_headers(&response.headers, response.status) {
-                if observation.remaining == 0 {
-                    return Err(rate_limit_error(observation));
-                }
-            }
-            let issues: Vec<IssueObject> =
-                serde_json::from_slice(&response.body).map_err(|err| {
-                    CaduceusError::Other(format!(
-                        "{ticket_type:?} issue poll for {repo} page {pages}: JSON parse: {err}"
-                    ))
-                })?;
-            for issue in issues {
-                classify_issue(issue, repo, label, ticket_type, &mut outcome);
-            }
-            next = parse_next_link(&response);
-        }
-    }
-    // Stable order so callers can diff snapshots across ticks.
-    outcome.summaries.sort_by_key(|a| a.key.display_key());
-    outcome.diagnostics.sort_by_key(diagnostic_key);
-    outcome.from_cache = from_cache;
-    Ok(outcome)
-}
-
-/// Classify one GitHub `/issues` row into the canonical
-/// `IssueSummary` stream or one of the diagnostic buckets.
-fn classify_issue(
-    issue: IssueObject,
-    repo: &str,
-    expected_label: &str,
-    ticket_type: TicketType,
-    outcome: &mut IssuePollOutcome,
-) {
-    // Pull-request objects appear in `/issues` because GitHub
-    // unifies the endpoint; exclude them per the contract.
-    if issue.pull_request.is_some() {
-        if let Ok(key) = key_from_issue(repo, &issue) {
-            outcome.diagnostics.push(IssuePollDiagnostic::PullRequest {
-                key,
-                title: issue.title.unwrap_or_default(),
-            });
-        } else {
-            outcome.diagnostics.push(IssuePollDiagnostic::Malformed {
-                key: None,
-                reason: "pull-request object missing issue identity".to_string(),
-            });
-        }
-        return;
-    }
-    let key = match key_from_issue(repo, &issue) {
-        Ok(key) => key,
-        Err(err) => {
-            outcome.diagnostics.push(IssuePollDiagnostic::Malformed {
-                key: None,
-                reason: err.to_string(),
-            });
-            return;
-        }
-    };
-    let title = issue.title.unwrap_or_default();
-    let labels = issue
-        .labels
-        .unwrap_or_default()
-        .into_iter()
-        .map(|l| l.name.unwrap_or_default())
-        .collect::<Vec<_>>();
-    let updated_at = issue.updated_at.unwrap_or_else(Utc::now);
-    // Verify the label is on the issue — the contract says the
-    // query alone is not enough.
-    let label_match = labels
-        .iter()
-        .any(|name| name.eq_ignore_ascii_case(expected_label));
-    if !label_match {
-        outcome
-            .diagnostics
-            .push(IssuePollDiagnostic::Unmatched { key, title, labels });
-        return;
-    }
-    outcome.summaries.push(IssueSummary {
-        key,
-        title,
-        labels,
-        ticket_type,
-        updated_at,
-    });
-}
-
-/// Build an `IssueKey` from the repo path and an issue object,
-/// returning a precise reason string for malformed rows.
-fn key_from_issue(repo: &str, issue: &IssueObject) -> CaduceusResult<IssueKey> {
-    let number = issue
-        .number
-        .ok_or_else(|| CaduceusError::Other(format!("issue in {repo} missing number")))?;
-    if number == 0 {
-        return Err(CaduceusError::Other(format!(
-            "issue in {repo} has non-positive number {number}"
-        )));
-    }
-    let (owner, repo_name) = repo
-        .split_once('/')
-        .ok_or_else(|| CaduceusError::Other(format!("watched_repos entry missing '/': {repo}")))?;
-    let key = IssueKey {
-        owner: owner.to_string(),
-        repo: repo_name.to_string(),
-        number,
-    };
-    key.validate().map_err(|err| {
-        CaduceusError::Other(format!("issue key invalid for {repo}#{number}: {err:?}"))
-    })?;
-    Ok(key)
-}
-
-/// Sortable discriminator for diagnostics. `PullRequest` /
-/// `Malformed` entries may not carry a usable key, so we render a
-/// textual discriminator instead.
-fn diagnostic_key(diag: &IssuePollDiagnostic) -> String {
-    match diag {
-        IssuePollDiagnostic::Unmatched { key, .. }
-        | IssuePollDiagnostic::PullRequest { key, .. } => key.display_key(),
-        IssuePollDiagnostic::Malformed { key: Some(key), .. } => key.display_key(),
-        IssuePollDiagnostic::Malformed { key: None, reason } => format!("malformed:{reason}"),
-        IssuePollDiagnostic::RepoNotFound { repo } => format!("repo-not-found:{repo}"),
-    }
-}
-
-/// UTF-8 percent-encoding for label values. GitHub's `/issues`
-/// `labels=` query parameter must be URL-encoded even when the
-/// label contains only ASCII; arbitrary operator labels (which may
-/// still be non-ASCII, e.g. emoji) MUST round-trip through a UTF-8
-/// percent-encoded form. The default trigger label is plain ASCII
-/// (`autofix`) and encodes to itself.
-pub fn url_encode_label(label: &str) -> String {
-    let mut out = String::with_capacity(label.len());
-    for byte in label.as_bytes() {
-        match byte {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
-                out.push(*byte as char);
-            }
-            // Non-ASCII bytes are percent-encoded as `%XX` of the
-            // underlying UTF-8 byte sequence. This matches what
-            // the `url` crate does for `Url::set_query`.
-            other => out.push_str(&format!("%{other:02X}")),
-        }
-    }
-    out
-}
-
-/// One row of the GitHub `/repos/{slug}/issues` payload. The
-/// `pull_request` field is the documented PR discriminator. The
-/// `title` and `labels` are intentionally optional so the
-/// parser can survive the "empty/null body tolerance" cases.
-#[derive(Debug, Deserialize)]
-struct IssueObject {
-    number: Option<u64>,
-    title: Option<String>,
-    labels: Option<Vec<IssueLabelObject>>,
-    updated_at: Option<DateTime<Utc>>,
-    /// Presence of this field signals the object is a pull
-    /// request, not an issue.
-    #[serde(default)]
-    pull_request: Option<serde_json::Value>,
-}
-
-#[derive(Debug, Deserialize)]
-struct IssueLabelObject {
-    name: Option<String>,
 }

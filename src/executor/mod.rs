@@ -82,7 +82,7 @@ pub struct IssueWorkTarget {
     pub title: String,
     /// Issue body (UTF-8, NUL-free, may contain newlines).
     pub body: String,
-    /// Label names (e.g. `["autofix"]`).
+    /// Label names (e.g. `["needs-triage"]`).
     pub labels: Vec<String>,
     /// Daemon-owned expected branch name.
     pub branch_name: String,

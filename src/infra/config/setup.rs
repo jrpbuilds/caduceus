@@ -266,22 +266,6 @@ pub(crate) fn validate_comment_forbidden_strings(values: &[String], errors: &mut
     }
 }
 
-pub(crate) fn compile_ignore_patterns(
-    patterns: &[String],
-    errors: &mut Vec<String>,
-) -> CaduceusResult<Vec<Regex>> {
-    let mut compiled = Vec::with_capacity(patterns.len());
-    for pattern in patterns {
-        match Regex::new(pattern) {
-            Ok(re) => compiled.push(re),
-            Err(e) => errors.push(format!(
-                "comment_ignore_patterns contains invalid regex {pattern:?}: {e}"
-            )),
-        }
-    }
-    Ok(compiled)
-}
-
 pub(crate) fn validate_worker_env_allowlist(values: &[String], errors: &mut Vec<String>) {
     for value in values {
         validate_env_var_pattern(value, errors);
