@@ -5,7 +5,7 @@
 //! argv construction, teardown bounds, removal confirmation, and heartbeat
 //! ownership therefore cannot drift between the two paths.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -786,6 +786,19 @@ fn to_oci_error(step: &'static str, detail: &str) -> CaduceusError {
 }
 
 /// Reconcile this installation's containers and unresolved rows at startup.
+/// Whether an engine binary resolves the way spawn would resolve
+/// it: paths with a directory component are checked directly,
+/// bare names are searched on PATH.
+fn engine_binary_resolvable(binary: &Path) -> bool {
+    if binary.parent().is_some_and(|p| !p.as_os_str().is_empty()) {
+        return binary.exists();
+    }
+    let Some(path_var) = std::env::var_os("PATH") else {
+        return false;
+    };
+    std::env::split_paths(&path_var).any(|dir| dir.join(binary).exists())
+}
+
 pub async fn reconcile_installation(
     cfg: &Config,
     state: Arc<dyn OciRunState>,
@@ -804,6 +817,20 @@ pub async fn reconcile_installation(
         return Ok(());
     }
     let adapter = OciAdapter::for_reconciliation(cfg, Arc::clone(&state), daemon_id);
+    // No engine binary, no containers could be listed or managed:
+    // skip startup recovery (rows stay for a later tick once an
+    // engine exists) instead of failing the tick before any work
+    // runs. Dispatch surfaces a missing engine per-run and doctor
+    // readiness reports it up front; a present-but-unreachable
+    // engine still fails loudly at the list step below.
+    if !engine_binary_resolvable(&adapter.binary) {
+        tracing::warn!(
+            event = "oci_reconcile_skipped_no_engine_binary",
+            binary = %adapter.binary.display(),
+            "engine binary not found; skipping startup OCI reconciliation"
+        );
+        return Ok(());
+    }
     let rows = state.list_by_daemon_id(daemon_id)?;
     let containers = list_labeled_containers(&adapter, daemon_id).await?;
     let mut seen_runs = std::collections::HashSet::new();
