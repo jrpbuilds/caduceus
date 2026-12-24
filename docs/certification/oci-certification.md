@@ -110,7 +110,7 @@ skip-not-fail when the host engine does not match their mode.
   Path-filtered with `dorny/paths-filter@v3` to
   `src/executor/**`, `src/infra/config/**`, `src/state/oci_run*`,
   `src/daemon/tick/per_claim.rs`,
-  `plugin-assets/worker-reference-image/**`, `tests/executor/**`,
+  `oci-images/worker-reference-image/**`, `tests/executor/**`,
   `tests/integration/oci_env_live_test.rs`, `.github/workflows/**`.
   Out-of-scope PRs self-skip to **success** (never `skipped`), so
   docs-only changes cannot block merge on a skipped required check.
