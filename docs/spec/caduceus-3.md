@@ -705,6 +705,16 @@ tracked on #1008). Revisit trigger: a future §2.4 real-corpus
 sweep, or a pre-registered shadow run meeting the ≥95% bar,
 reopens calibration; until then the priors stand as accepted.
 
+**23 Dec 2026 (Jake): "escaped defect" includes reviewer-integrity
+failures.** For GT2 gold certification, an escaped defect
+includes a reviewer-integrity failure manifested on a reviewed
+head — severest provisional candidate: a published empty PASS
+(lineage #479 → #552/#553) — and is not limited to defects in
+the reviewed code that review missed. GT2 golds must therefore
+not be blind to the reviewer's own escapes. This ruling
+unblocks stage-2 labelling under #826: the interim candidates
+are certified or rejected against this definition.
+
 **20 Dec 2026 (Jake): #740 box 3 (live executor) defer-recorded**
 under the dogfood ruling (no paid churn); box 4 loses its evidence
 path until a future GO.
