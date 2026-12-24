@@ -170,7 +170,11 @@ fn openat_create_new(dir_fd: &std::fs::File, name: &str, mode: u32) -> Option<st
             dir_fd.as_raw_fd(),
             cname.as_ptr(),
             libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-            mode as libc::mode_t,
+            // Variadic: `mode_t` is `u16` on Darwin and rustc
+            // refuses sub-`c_int` args there (E0617); `c_uint`
+            // is the promoted type (`mode_t` == `c_uint` on
+            // Linux, so behavior is identical).
+            mode as libc::c_uint,
         )
     };
     if fd < 0 {
