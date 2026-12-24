@@ -10,7 +10,8 @@
 //! these names verbatim. The set is exhaustive on the daemon side:
 //! every key listed here has a matching `pub` field on
 //! `crate::infra::config::Config` and every env var listed here is
-//! emitted (or denied) by `crate::worker::sanitized_env`.
+//! emitted (or denied) by the OCI environment assembly /
+//! `crate::worker::worker_contract::denied_name`.
 //!
 //! **Edit discipline.** These fixtures are part of the early-release normative
 //! contract. Changing them requires updating the cross-document test in
@@ -28,7 +29,6 @@ pub const CANONICAL_CONFIG_KEYS: &[&str] = &[
     "comment_forbidden_strings",
     "discovery_max_pages",
     "dry_run",
-    "executor_mode",
     "feedback_author_allowlist",
     "github_token",
     "http_timeout_seconds",
@@ -38,7 +38,6 @@ pub const CANONICAL_CONFIG_KEYS: &[&str] = &[
     "max_retries_per_issue",
     "max_reviews_per_tick",
     "poll_interval_seconds",
-    "reduced_containment_acknowledged",
     "retry_backoff_seconds",
     "run_retention_days",
     "sandbox",
@@ -47,8 +46,6 @@ pub const CANONICAL_CONFIG_KEYS: &[&str] = &[
     "transcript_max_bytes",
     "watched_repos",
     "workdir_base",
-    "worker_command",
-    "worker_env_allowlist",
     "worker_timeout_seconds",
 ];
 
@@ -91,8 +88,7 @@ pub const CANONICAL_WORKER_ENV_VARS: &[&str] = &[
 
 /// Exact `CADUCEUS_*` set emitted for an **issue-target** run — the
 /// byte-for-byte early-release contract (no `CADUCEUS_WORK_TARGET`, no
-/// `CADUCEUS_PR_*`). `sanitized_env`'s issue arm and the OCI issue
-/// arm both emit exactly this set.
+/// `CADUCEUS_PR_*`). The OCI issue arm emits exactly this set.
 pub const CANONICAL_WORKER_ENV_VARS_ISSUE_PATH: &[&str] = &[
     "CADUCEUS_BRANCH_NAME",
     "CADUCEUS_CONTEXT_JSON",
@@ -123,23 +119,8 @@ pub const CANONICAL_WORKER_ENV_VARS_PR_PATH: &[&str] = &[
     "CADUCEUS_WORK_TARGET",
 ];
 
-/// Default allowlist for the worker environment (the worker-result
-/// contract in `src/worker/worker_contract.rs`). Operators may extend
-/// `worker_env_allowlist`; the daemon's `validate_worker_env_allowlist`
-/// rejects partial matches and credential names. They describe what
-/// the daemon *preserves* from the parent environment when starting
-/// the worker.
-pub const DEFAULT_ALLOWLIST_EXACT_ENV_NAMES: &[&str] = &[
-    "HOME", "LANG", "LC_ALL", "PATH", "SHELL", "TERM", "TMPDIR", "USER",
-];
-
-/// Default allowlist prefix patterns (single terminal `*`). Mirrors
-/// `crate::worker::DEFAULT_ALLOWLIST_PREFIXES`.
-pub const DEFAULT_ALLOWLIST_PREFIX_ENV_PATTERNS: &[&str] =
-    &["ANTHROPIC_*", "OPENAI_*", "OPENCODE_*", "OPENROUTER_*"];
-
-/// Hard-deny env names: never reach the worker even when operators add
-/// them to `worker_env_allowlist`. Mirrors
+/// Hard-deny env names: never reach the worker, even when operators
+/// list them in `sandbox.pass_env`. Mirrors
 /// `crate::worker::DENIED_EXACT_VARS` plus the legacy
 /// `AUTO_ISSUE_GITHUB_TOKEN` alias.
 pub const DENIED_ENV_NAMES: &[&str] = &[

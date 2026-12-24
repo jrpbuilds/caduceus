@@ -55,25 +55,18 @@ lands); regeneration is deliberate, never incidental. Provenance:
 tests consume; the N+1-binary upgrade tests are NOT built here (DAR
 §15 acceptance split).
 
-### `tests/fixtures/review_harness.py` — deterministic review worker harness
+### Review worker harness — now the Rust `FakeExecutor`
 
-The review counterpart of `bridge_harness.py`: the seam a PR-review
-worker occupies when the daemon spawns it. Responsibilities:
-
-- Asserts the rendered `worker-prompt.md` carries the six DAR §7
-  sections in fixed order (stable check; breaks on reorder).
-- Reads the daemon-injected `ReviewResult v<N>` version from §2 and
-  injects that exact version into the scripted result — a harness
-  ahead of the daemon cannot produce results the daemon rejects.
-- Writes a scripted `worker-result.json` selected by
-  `FAKE_REVIEW_RESULT`: `pass`, `fail` (verdict-consistent FAIL with
-  one blocking finding), `inconsistent` (FAIL + zero blocking — the
-  daemon's validator rejects it as an execution failure, DAR §8),
-  `malformed` (invalid JSON, exit 2), `oversized` (exceeds the
-  daemon's `MAX_REVIEW_RESULT_FILE_BYTES` read cap, 4 MiB).
-
-Self-test: `tests/unit/review_harness_self_test.py` (pytest; drives
-the harness as a subprocess exactly the way the daemon would).
+The former `tests/fixtures/review_harness.py` subprocess harness
+was deleted in P6-4 (#959) with the worker supervisor. Its
+contract — assert the rendered `worker-prompt.md` §1–§6 order,
+inject the daemon's `ReviewResult v<N>` version, write the
+scripted `worker-result.json` (`pass` / `fail` / `inconsistent` /
+`malformed` / `oversized`) — is replicated in-process by
+`FakeExecutor` in `tests/review/lifecycle_harness.rs` and pinned
+by the Rust lifecycle suite. The Python self-test that drove the
+subprocess (`tests/unit/review_harness_self_test.py`) was retired
+with it; there is no subprocess left for it to drive.
 
 ## Naming decision (D3): era-based, not version-pinned
 

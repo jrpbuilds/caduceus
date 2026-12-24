@@ -1,3 +1,11 @@
+//! Worker run artefacts: run-scoped paths and the bounded
+//! transcript writer.
+//!
+//! Extracted from the deleted worker supervisor in P6-4: the OCI
+//! lifecycle is the surviving consumer. Error context strings
+//! keep their historical `supervisor:*` spellings so operator log
+//! parsing and test pins do not churn.
+
 use std::fmt::Write as _;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
@@ -5,27 +13,6 @@ use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use crate::infra::error::{CaduceusError, CaduceusResult};
-
-// Worker outcome + transcript
-
-/// Outcome the daemon sees when the supervisor returns. The
-/// daemon's `spawn` returns this to the orchestration loop.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SupervisorOutcome {
-    /// The bridge exit code when it exited normally.
-    pub status: i32,
-    /// True when the supervisor killed the bridge by signal.
-    pub signaled: bool,
-    /// True when the supervisor hit the configured worker
-    /// timeout and killed the worker session.
-    pub timed_out: bool,
-    /// True when the daemon asked for cancellation (timeout,
-    /// SIGINT, or SIGTERM) and the supervisor confirmed the
-    /// worker session is gone.
-    pub cancelled: bool,
-    /// True when the OCI disk-pressure watchdog won the lifecycle race.
-    pub disk_pressure: bool,
-}
 
 /// Path layout for one worker's runtime artefacts. The
 /// supervisor writes the transcript here; the daemon reads the

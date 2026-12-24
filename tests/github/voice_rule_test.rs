@@ -43,13 +43,12 @@ fn validate_rejects_an_explicit_forbidden_term() {
     // an empty list (operators supply their own explicit list).
     // When an entry is supplied, any matching text is rejected.
     let cfg_str = r#"
-worker_command:
-  - python3
 worker_timeout_seconds: 60
 http_timeout_seconds: 30
 git_timeout_seconds: 30
 comment_forbidden_strings: ["SEKRIT-FORBIDDEN"]
-reduced_containment_acknowledged: true
+sandbox:
+  image: "caduceus-worker@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 "#;
     let cfg = config_with_yaml(cfg_str).expect("loads");
     let err = validate_public_text("this contains sekrit-forbidden text", &cfg, 4096)
@@ -187,8 +186,6 @@ fn comment_helper_uses_65536_limit() {
 #[test]
 fn empty_forbidden_entry_is_rejected_by_config() {
     let yaml = r#"
-worker_command:
-  - python3
 worker_timeout_seconds: 60
 http_timeout_seconds: 30
 git_timeout_seconds: 30

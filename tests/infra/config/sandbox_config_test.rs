@@ -36,21 +36,17 @@ fn load(body: &str) -> Result<Config, CaduceusError> {
     Config::load_from(&path)
 }
 
-/// Body prefix shared by every test: a valid TrustedHost base plus a
-/// `sandbox:` section with the given body.
+/// Body prefix shared by every test: state_dir plus the given
+/// `sandbox:` section body.
 fn with_sandbox(sandbox_body: &str) -> String {
     format!(
-        "worker_command: [\"python3\", \"/tmp/bridge.py\"]\n\
-         state_dir: \"__TMP__/state\"\n\
-         reduced_containment_acknowledged: true\n\
+        "state_dir: \"__TMP__/state\"\n\
          {sandbox_body}"
     )
 }
 
-fn trusted_host_base() -> &'static str {
-    "worker_command: [\"python3\", \"/tmp/bridge.py\"]\n\
-     state_dir: \"__TMP__/state\"\n\
-     reduced_containment_acknowledged: true\n"
+fn state_dir_base() -> &'static str {
+    "state_dir: \"__TMP__/state\"\n"
 }
 
 // ---------------------------------------------------------------------------
@@ -82,8 +78,7 @@ fn defaulted_sandbox_parses_with_table_defaults() {
 #[test]
 fn explicit_full_sandbox_parses_to_given_values() {
     let cfg = load(&with_sandbox(
-        "executor_mode: oci\n\
-         sandbox:\n\
+        "sandbox:\n\
          \x20 engine: podman\n\
          \x20 image: \"caduceus-worker@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"\n\
          \x20 pull_policy: always\n\
@@ -259,10 +254,8 @@ fn unrestricted_network_accepted() {
 
     let dir = tempfile::tempdir().expect("tempdir");
     let body = format!(
-        "worker_command: [\"python3\", \"/tmp/bridge.py\"]\n\
-         state_dir: \"{}/state\"\n\
+        "state_dir: \"{}/state\"\n\
          workdir_base: \"{}/projects\"\n\
-         reduced_containment_acknowledged: true\n\
          sandbox:\n\
          \x20 image: \"{VALID_IMAGE}\"\n\
          \x20 network: unrestricted\n",
@@ -469,7 +462,7 @@ fn unknown_key_inside_sandbox_rejected() {
 fn legacy_oci_image_digest_rejected() {
     let err = load(&format!(
         "{}oci_image_digest: \"sha256:0000000000000000000000000000000000000000000000000000000000000000\"\n",
-        trusted_host_base()
+        state_dir_base()
     ))
     .expect_err("legacy oci_image_digest must be rejected");
     let msg = err.to_string();
@@ -481,7 +474,7 @@ fn legacy_oci_image_digest_rejected() {
 fn legacy_network_profiles_rejected() {
     let err = load(&format!(
         "{}network_profiles:\n  isolated:\n    egress_allow: [\"10.0.0.0/8\"]\n",
-        trusted_host_base()
+        state_dir_base()
     ))
     .expect_err("legacy network_profiles must be rejected");
     let msg = err.to_string();
@@ -491,7 +484,7 @@ fn legacy_network_profiles_rejected() {
 
 #[test]
 fn legacy_upgrade_choice_rejected() {
-    let err = load(&format!("{}upgrade_choice: chosen\n", trusted_host_base()))
+    let err = load(&format!("{}upgrade_choice: chosen\n", state_dir_base()))
         .expect_err("legacy upgrade_choice must be rejected");
     let msg = err.to_string();
     assert!(msg.contains("unknown field"), "got: {msg}");
@@ -499,49 +492,40 @@ fn legacy_upgrade_choice_rejected() {
 }
 
 // ---------------------------------------------------------------------------
-// 10.7 — TrustedHost seam unchanged
+// 10.7 — legacy TrustedHost config is intercepted at load (P6-4)
 // ---------------------------------------------------------------------------
 
 #[test]
-fn trusted_host_config_loads_byte_identically_without_sandbox() {
+fn legacy_trusted_host_config_is_rejected_at_load() {
     let state_dir = "__TMP__/var/lib/caduceus";
-    let cfg = load(&format!(
+    let err = load(&format!(
         "executor_mode: trusted_host\n\
-         worker_command: [\"/usr/local/bin/worker\"]\n\
          reduced_containment_acknowledged: true\n\
          state_dir: \"{state_dir}\"\n"
     ))
-    .expect("TrustedHost config without sandbox must load");
-    assert_eq!(
-        cfg.executor_mode,
-        caduceus::executor::ExecutorKind::TrustedHost
-    );
-    assert_eq!(
-        cfg.worker_command,
-        vec!["/usr/local/bin/worker".to_string()]
-    );
-    assert!(cfg.reduced_containment_acknowledged);
+    .expect_err("legacy executor_mode must be intercepted");
+    let msg = err.to_string();
     assert!(
-        cfg.state_dir
-            .to_string_lossy()
-            .ends_with("var/lib/caduceus"),
-        "state_dir must equal the supplied value, got: {}",
-        cfg.state_dir.display()
+        msg.contains("executor_mode: removed in 3.0"),
+        "error must name the executor_mode intercept; got: {msg}"
     );
     assert!(
-        cfg.sandbox.is_none(),
-        "sandbox must be None for TrustedHost"
+        msg.contains("trusted_host execution is deleted"),
+        "error must carry the special trusted_host message; got: {msg}"
     );
 }
 
 // ---------------------------------------------------------------------------
-// 10.8 — OCI mode without sandbox section
+// 10.8 — OCI review without sandbox section (P6-4)
 // ---------------------------------------------------------------------------
 
 #[test]
-fn oci_mode_missing_sandbox_rejected() {
-    let err = load(&format!("{}executor_mode: oci\n", trusted_host_base()))
-        .expect_err("OCI mode without sandbox: must be rejected");
+fn oci_review_missing_sandbox_rejected() {
+    let err = load(
+        "state_dir: \"__TMP__/state\"\n\
+         auto_review:\n  enabled: true\n  engine: oci\n",
+    )
+    .expect_err("OCI review without sandbox: must be rejected");
     let msg = format!("{err:?}");
     assert!(
         msg.contains("sandbox") && msg.contains("sandbox.image"),

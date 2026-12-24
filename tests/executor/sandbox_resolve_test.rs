@@ -326,7 +326,7 @@ fn resolves_full_canonical_environment_with_container_paths() {
         worktree: worktree.clone(),
         run_id: "run-100".to_string(),
         context_json: "{\"context\":true}".to_string(),
-        worker_command: vec!["python3".to_string(), "bridge.py".to_string()],
+        worker_command: Vec::new(),
         cancellation: tokio_util::sync::CancellationToken::new(),
     };
     let resolved = resolve(cfg.sandbox(), &runtime, &spec_input).expect("must resolve");
@@ -404,7 +404,7 @@ fn multi_line_issue_text_resolves_to_single_line_env_file() {
         worktree: worktree.clone(),
         run_id: "run-101".to_string(),
         context_json: "{}".to_string(),
-        worker_command: vec!["python3".to_string(), "bridge.py".to_string()],
+        worker_command: Vec::new(),
         cancellation: tokio_util::sync::CancellationToken::new(),
     };
     let resolved = resolve(cfg.sandbox(), &runtime, &spec_input).expect(
@@ -469,7 +469,10 @@ fn resolution_yields_fully_populated_spec() {
         resolve(cfg.sandbox(), &runtime, &support::executor_spec(&runtime)).expect("must resolve");
     assert!(!spec.name().is_empty());
     assert!(spec.image().contains("@sha256:"));
-    assert!(!spec.command().is_empty());
+    assert!(
+        spec.command().is_empty(),
+        "no command override: the image entrypoint runs (P6-4)"
+    );
     assert_eq!(spec.tmpfs().len(), 2);
     assert!(!spec.environment().is_empty());
     assert!(!spec.labels().is_empty());
@@ -768,7 +771,7 @@ fn pr_target_resolves_to_pr_contract_environment_and_display_label() {
         worktree: worktree.clone(),
         run_id: "run-pr-9".to_string(),
         context_json: "{\"context\":true}".to_string(),
-        worker_command: vec!["python3".to_string(), "bridge.py".to_string()],
+        worker_command: Vec::new(),
         cancellation: tokio_util::sync::CancellationToken::new(),
     };
     let resolved = resolve(cfg.sandbox(), &runtime, &spec_input).expect("must resolve");

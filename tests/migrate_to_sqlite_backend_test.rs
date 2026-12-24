@@ -74,8 +74,8 @@ fn migration_writes_state_backend_to_config_file() {
 poll_interval_seconds: 120
 state_dir: "STATE_DIR"
 state_backend: "json"
-worker_command: ["python3", "bridge.py"]
-reduced_containment_acknowledged: true
+sandbox:
+  image: "caduceus-worker@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 "#
         .replace("STATE_DIR", &state_dir.to_string_lossy()),
     )

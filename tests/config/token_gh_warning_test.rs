@@ -223,7 +223,7 @@ fn write_yaml(path: &std::path::Path) {
     }
     std::fs::write(
         path,
-        "\nworker_command: [\"python3\", \"/test/worker.py\"]\nreduced_containment_acknowledged: true\ngithub_token: null\n",
+        "\nsandbox:\n  image: caduceus-worker@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\ngithub_token: null\n",
     )
     .expect("write config");
 }

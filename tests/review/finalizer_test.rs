@@ -2059,14 +2059,13 @@ async fn native_v3_row_publishes_through_canonical_renderer() {
 // Provenance `-oci` suffix: runs that executed via the OCI binary
 // layer stamp `-oci` onto the published engine identifier
 // (render-only; the stored row keeps the bare version).
-// Trusted-host and in-process executions render unchanged.
+// In-process executions render unchanged.
 // ---------------------------------------------------------------------------
 
 /// Clone `cfg` into the binary-worker shape: OCI executor, sandbox
 /// stanza with model + worker-key pass-env, and `auto_review.engine`
 /// set to `engine`.
 fn provenance_cfg(mut cfg: Config, engine: caduceus::config::ReviewEngine) -> Config {
-    cfg.executor_mode = caduceus::executor::ExecutorKind::Oci;
     cfg.sandbox = Some(caduceus::config::SandboxConfig {
         engine: caduceus::executor::SandboxEngine::Docker,
         image: "caduceus-worker@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
@@ -2254,40 +2253,6 @@ async fn in_process_run_keeps_bare_engine_provenance() {
     assert!(
         !body.contains("caduceus-engine-3-oci"),
         "no -oci suffix for in-process runs:\n{body}"
-    );
-}
-
-#[tokio::test]
-async fn trusted_host_run_keeps_bare_engine_provenance() {
-    let gh = MockGitHub::start().await;
-    mount_publish_open(&gh, 892).await;
-    let (client, mut cfg) = mock_client(&gh);
-    cfg.executor_mode = caduceus::executor::ExecutorKind::TrustedHost;
-    let (store, _dir) = seeded_store("fin-prov-trusted", 1, PublicationState::Pending);
-    store
-        .append_history(v3_history_row("caduceus-engine-3"))
-        .expect("seed v3 history");
-
-    let outcome = finalize_review(
-        &client,
-        &cfg,
-        &store,
-        &due(1),
-        now(),
-        &caduceus::review::check_lane::LaneContext::disabled_for_tests(),
-    )
-    .await
-    .expect("finalize succeeds");
-    assert_eq!(outcome, FinalizeOutcome::Published);
-
-    let body = posted_comment_body(&gh);
-    assert!(
-        body.contains("Engine `caduceus-engine-3`"),
-        "trusted-host execution keeps the bare engine identifier:\n{body}"
-    );
-    assert!(
-        !body.contains("caduceus-engine-3-oci"),
-        "no -oci suffix for trusted-host runs:\n{body}"
     );
 }
 

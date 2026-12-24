@@ -261,11 +261,10 @@ fn events_truncated_when_oversized() {
 
 #[test]
 fn invalid_regex_is_rejected_at_config_time() {
-    // Use the full config-from-raw path with an explicit
-    // worker command so validation reaches the P6-2 intercept.
+    // Use the full config-from-raw path so validation reaches
+    // the P6-2 intercept on the removed key.
     let raw_config = caduceus::infra::config::RawConfig {
         comment_ignore_patterns: Some(Some(vec!["[invalid".to_string()])),
-        worker_command: Some(vec!["python3".to_string(), "bridge.py".to_string()]),
         ..Default::default()
     };
     let ctx_holder = caduceus::infra::config::LoadContext {

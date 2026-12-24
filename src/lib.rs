@@ -47,10 +47,6 @@ pub use crate::github::poll;
 // Worker re-exports --------------------------------------------------------
 pub use crate::worker::context;
 pub use crate::worker::prompt;
-pub use crate::worker::supervisor;
-pub use crate::worker::supervisor as worker_supervisor;
-// `crate::worker::` itself is the multi-file dir; `crate::worker_supervisor`
-// was the pre-restructure name for what is now `crate::worker::supervisor`.
 
 // Runtime re-exports ---------------------------------------------------------
 pub use crate::runtime::audit;
@@ -86,4 +82,4 @@ pub use crate::worktree::{
 };
 
 // Executor re-exports
-pub use crate::executor::{Executor, ExecutorKind, ExecutorSpec};
+pub use crate::executor::{Executor, ExecutorSpec};

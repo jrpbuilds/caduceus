@@ -65,7 +65,7 @@ fn test_spec(cfg: &Config) -> ExecutorSpec {
         worktree,
         run_id: "oci-run-1".to_string(),
         context_json: r#"{"x":1}"#.to_string(),
-        worker_command: vec!["python3".to_string(), "bridge.py".to_string()],
+        worker_command: Vec::new(),
         cancellation: tokio_util::sync::CancellationToken::new(),
     }
 }

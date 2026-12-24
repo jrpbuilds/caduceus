@@ -21,7 +21,7 @@
 
 use std::path::{Path, PathBuf};
 
-use caduceus::config::{Config, LoadContext, RawConfig};
+use caduceus::config::{Config, LoadContext, RawConfig, RawSandboxConfig};
 use caduceus::daemon::display::DisplayStyle;
 use caduceus::meta::{RateLimitObservation, StateMeta, TickOutcome};
 use caduceus::readiness::{assemble_report, CheckId, CheckResult, CheckStatus};
@@ -29,12 +29,12 @@ use caduceus::status::{
     build_report, build_report_from_state, render_human, render_human_styled, render_json, report,
     LiveWorker, StatusDiagnostic, HEARTBEAT_STALE_SECONDS, STATUS_SCHEMA_VERSION,
 };
-use caduceus::worker_supervisor::{write_heartbeat_record, Heartbeat, HEARTBEAT_FILE_VERSION};
+use caduceus::worker::heartbeat::{write_heartbeat_record, Heartbeat, HEARTBEAT_FILE_VERSION};
 use chrono::{DateTime, Utc};
 use tempfile::tempdir;
 
 /// Build a fresh [`Heartbeat`] for tests. Mirrors the
-/// supervisor's production writer so the
+/// executor's production writer so the
 /// `read_heartbeat_record` round-trip succeeds.
 /// (Moved from `src/daemon/status.rs`, where it carried an
 /// `allow(dead_code)` for its test-only use.) Keep field
@@ -85,10 +85,12 @@ fn live_worker_from_heartbeat(record: &Heartbeat, now: DateTime<Utc>) -> LiveWor
 
 fn empty_config(state_dir: &Path) -> Config {
     let raw = RawConfig {
-        worker_command: Some(vec!["/bin/true".to_string()]),
         state_dir: Some(state_dir.to_path_buf()),
         watched_repos: Some(Vec::new()),
-        reduced_containment_acknowledged: Some(true),
+        sandbox: Some(RawSandboxConfig {
+            image: Some("caduceus-worker@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string()),
+            ..Default::default()
+        }),
         ..Default::default()
     };
     let ctx = LoadContext {
@@ -213,7 +215,7 @@ fn idle_output_matches_readme_fixture() {
     // directory as `NoState` and surfaces the
     // "no state yet" hint.
     let cfg = empty_config(&dir.path().join("no-such-state"));
-    let (out, _) = report(&cfg.state_dir, "json", None, false).expect("report");
+    let (out, _) = report(&cfg.state_dir, "json", false).expect("report");
     let expected = format!(
         "caduceus status\n  state dir: {}\n  no state yet — run `caduceus run` to bootstrap\n",
         cfg.state_dir.display()
@@ -727,10 +729,10 @@ fn status_exit_0_for_valid_state() {
     let _ = caduceus::meta::MetaStore::open(&state_dir).expect("open meta");
 
     let config_path = dir.path().join("config.yaml");
-    // Provide a minimal valid config with worker_command
+    // Provide a minimal valid config with a sandbox image
     // so Config::load doesn't fail.
     let config_body = format!(
-        "caduceus:\n  state_dir: {}\n  worker_command: ['/bin/true']\n  reduced_containment_acknowledged: true\n",
+        "caduceus:\n  state_dir: {}\n  sandbox:\n    image: caduceus-worker@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n",
         state_dir.display().to_string().replace('\'', "")
     );
     let mut f = std::fs::File::create(&config_path).expect("create config");
@@ -758,7 +760,7 @@ fn status_exit_2_for_missing_state() {
 
     let config_path = dir.path().join("config.yaml");
     let config_body = format!(
-        "caduceus:\n  state_dir: {}\n  worker_command: ['/bin/true']\n  reduced_containment_acknowledged: true\n",
+        "caduceus:\n  state_dir: {}\n  sandbox:\n    image: caduceus-worker@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n",
         state_dir.display().to_string().replace('\'', "")
     );
     let mut f = std::fs::File::create(&config_path).expect("create config");
@@ -789,7 +791,7 @@ fn status_exit_1_for_corrupt_state() {
 
     let config_path = dir.path().join("config.yaml");
     let config_body = format!(
-        "caduceus:\n  state_dir: {}\n  worker_command: ['/bin/true']\n  reduced_containment_acknowledged: true\n",
+        "caduceus:\n  state_dir: {}\n  sandbox:\n    image: caduceus-worker@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n",
         state_dir.display().to_string().replace('\'', "")
     );
     let mut f = std::fs::File::create(&config_path).expect("create config");
@@ -825,7 +827,7 @@ fn status_ignores_corrupt_legacy_state_json() {
 
     let config_path = dir.path().join("config.yaml");
     let config_body = format!(
-        "caduceus:\n  state_dir: {}\n  worker_command: ['/bin/true']\n  reduced_containment_acknowledged: true\n",
+        "caduceus:\n  state_dir: {}\n  sandbox:\n    image: caduceus-worker@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n",
         state_dir.display().to_string().replace('\'', "")
     );
     let mut f = std::fs::File::create(&config_path).expect("create config");
@@ -850,7 +852,7 @@ fn report_json_includes_app_version_from_cargo_pkg_version() {
     let dir = tempdir().expect("tempdir");
     let cfg = empty_config(dir.path());
     std::fs::create_dir_all(&cfg.state_dir).expect("state dir");
-    let (output, _diag) = report(cfg.state_dir.as_path(), "json", None, true).expect("report");
+    let (output, _diag) = report(cfg.state_dir.as_path(), "json", true).expect("report");
     let parsed: serde_json::Value = serde_json::from_str(&output).expect("valid json");
     assert_eq!(
         parsed["app_version"].as_str(),

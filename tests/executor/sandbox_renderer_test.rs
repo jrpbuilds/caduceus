@@ -66,7 +66,7 @@ fn fixture_with(
     let runtime = caduceus::executor::sandbox_spec::RuntimeFacts {
         run_id: run_id.to_string(),
         target: "owner/repo#1".to_string(),
-        worker_command: vec!["python3".to_string(), "bridge.py".to_string()],
+        worker_command: Vec::new(),
         worktree: worktree.clone(),
         output_dir: output.clone(),
         daemon_id: "test-daemon".to_string(),
@@ -200,10 +200,7 @@ fn docker_rootful_golden_argv() {
         "caduceus.run_id=run-001".to_string(),
         "-l".to_string(),
         "caduceus.issue_id=owner/repo#1".to_string(),
-        "--entrypoint".to_string(),
-        "python3".to_string(),
         image.clone(),
-        "bridge.py".to_string(),
     ];
     assert_eq!(render(&spec, SandboxEngine::Docker), expected);
 }
@@ -279,10 +276,7 @@ fn podman_rootless_golden_argv() {
         "caduceus.run_id=run-001".to_string(),
         "-l".to_string(),
         "caduceus.issue_id=owner/repo#1".to_string(),
-        "--entrypoint".to_string(),
-        "python3".to_string(),
         image.clone(),
-        "bridge.py".to_string(),
     ];
     assert_eq!(render(&spec, SandboxEngine::Podman), expected);
 }
@@ -363,10 +357,7 @@ fn docker_unrestricted_golden_argv() {
         "caduceus.run_id=run-001".to_string(),
         "-l".to_string(),
         "caduceus.issue_id=owner/repo#1".to_string(),
-        "--entrypoint".to_string(),
-        "python3".to_string(),
         image.clone(),
-        "bridge.py".to_string(),
     ];
     let argv = render(&spec, SandboxEngine::Docker);
     // Exact token: the only value after --network is `bridge`.
@@ -460,10 +451,7 @@ fn podman_unrestricted_golden_argv() {
         "caduceus.run_id=run-001".to_string(),
         "-l".to_string(),
         "caduceus.issue_id=owner/repo#1".to_string(),
-        "--entrypoint".to_string(),
-        "python3".to_string(),
         image.clone(),
-        "bridge.py".to_string(),
     ];
     let argv = render(&spec, SandboxEngine::Podman);
     // Exact token: the only value after --network is `bridge`.
@@ -927,28 +915,18 @@ fn renders_no_host_escalation_tokens() {
 }
 
 #[test]
-fn renders_entrypoint_image_and_worker_args() {
+fn renders_image_last_without_entrypoint_override() {
+    // P6-4: no `--entrypoint` override and no trailing worker
+    // args — the image's own entrypoint runs (`spec.command()`
+    // is empty); the image is the LAST argv element.
     let (spec, _, _, _, image) = default_fixture();
     let argv = render(&spec, SandboxEngine::Docker);
-    let entrypoint_pos = argv
-        .iter()
-        .position(|a| a == "--entrypoint")
-        .expect("--entrypoint");
-    assert_eq!(argv[entrypoint_pos + 1], "python3");
-    let image_pos = argv
-        .iter()
-        .position(|a| a.contains("@sha256:"))
-        .expect("image");
-    assert_eq!(argv[image_pos], image);
-    // The image sits at a structural position: directly after
-    // --entrypoint's value and before the worker args.
-    assert_eq!(image_pos, entrypoint_pos + 2);
-    assert_eq!(argv[image_pos + 1], "bridge.py");
-    // No worker arg may precede the image.
     assert!(
-        !argv[..image_pos].iter().any(|a| a == "bridge.py"),
-        "worker args must trail the image"
+        !argv.iter().any(|a| a == "--entrypoint"),
+        "no entrypoint override: {argv:?}"
     );
+    assert_eq!(argv.last().map(String::as_str), Some(image.as_str()));
+    assert!(spec.command().is_empty());
 }
 
 /// An absent host `.git` renders no shadow mount — the rest of the
@@ -1099,7 +1077,7 @@ fn pr_target_e_fallback_renders_pr_vars_and_no_issue_vars() {
     let runtime = caduceus::executor::sandbox_spec::RuntimeFacts {
         run_id: "run-pr-9".to_string(),
         target: "owner/repo#pr/9".to_string(),
-        worker_command: vec!["python3".to_string(), "bridge.py".to_string()],
+        worker_command: Vec::new(),
         worktree: worktree.clone(),
         output_dir: cfg
             .state_dir
@@ -1141,7 +1119,7 @@ fn pr_target_e_fallback_renders_pr_vars_and_no_issue_vars() {
         worktree: worktree.clone(),
         run_id: "run-pr-9".to_string(),
         context_json: "{}".to_string(),
-        worker_command: vec!["python3".to_string(), "bridge.py".to_string()],
+        worker_command: Vec::new(),
         cancellation: tokio_util::sync::CancellationToken::new(),
     };
     let resolved = caduceus::executor::sandbox_spec::resolve(cfg.sandbox(), &runtime, &spec_input)

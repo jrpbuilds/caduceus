@@ -2,31 +2,20 @@
 //! "End-to-end" row).
 //!
 //! No-stub harness: a wiremock fake GitHub API, a real local
-//! bare git remote, the real daemon dispatch/finalizer/store code, and
-//! the REAL `review_harness.py` worker running as a real subprocess
-//! under the REAL `caduceus __worker-supervisor` supervision protocol.
+//! bare git remote, the real daemon dispatch/finalizer/store
+//! code, and an in-process fake executor that replicates the
+//! former `review_harness.py` contract: it asserts the rendered
+//! `worker-prompt.md` section order and schema version, then
+//! writes the scripted result document for the selected kind
+//! (`pass`, `fail`, `inconsistent`, `malformed`, `oversized`).
 //!
-//! The only deviation from `Services::production` is the executor's
-//! `self_exe`: `run_review_claim` pins `self_exe = current_exe()`,
-//! which in a test binary is the libtest harness (it does not
-//! implement the hidden `__worker-supervisor` command). This harness
-//! therefore drives the real `supervise()` production function with
-//! `ReleaseBinary::locate()` (the real `caduceus` binary) as
-//! `self_exe` — the same binary production re-execs — so the
-//! supervisor subprocess, the sanitized worker env, and the
-//! `review_harness.py` subprocess all run for real.
-//!
-//! `FAKE_REVIEW_RESULT` is delivered to the harness via the worker
-//! command argv (`env FAKE_REVIEW_RESULT=<kind> python3...`): the
-//! production supervisor builds the worker env with an EMPTY
-//! allowlist (`src/main.rs` `run_supervisor_mode`), so a
-//! `worker_env_allowlist` entry would be dropped by `env_clear()`.
-//! The `env` argv is not a stub — `review_harness.py` still runs as a
-//! real subprocess and still asserts the real prompt's order
-//! and schema version before writing the real result file.
+//! The harness previously drove the real
+//! `caduceus __worker-supervisor` subprocess through
+//! `ReleaseBinary::locate()`; the supervisor and the
+//! host worker command setting were deleted in P6-4 (#959), so
+//! the transport is now this fake — dispatch, finalizer, store,
+//! and publication still run the real production code.
 
-// Shared harness module: different consumers use different subsets
-// of the helpers (the same pattern as `tests/fixtures/git_daemon.rs`).
 #![allow(dead_code)]
 
 use std::future::Future;
@@ -36,7 +25,7 @@ use std::process::Command;
 use std::sync::Arc;
 
 use caduceus::config::{AutoReviewConfig, Config, PublicationMode};
-use caduceus::executor::{Executor, ExecutorOutcome, ExecutorSpec};
+use caduceus::executor::{Executor, ExecutorOutcome, ExecutorSpec, SupervisorOutcome};
 use caduceus::github::{Client, HttpCache};
 use caduceus::meta::TickOutcome;
 use caduceus::orchestration::{
@@ -48,7 +37,7 @@ use caduceus::state::review::ReviewStore;
 use caduceus::worktree::GitRunner;
 use tokio_util::sync::CancellationToken;
 
-use crate::fixtures::{tempdir, MockGitHub, ReleaseBinary};
+use crate::fixtures::{tempdir, MockGitHub};
 
 /// The PR number every wire row uses (mirrors the fixtures).
 pub const PR: u64 = 7;
@@ -196,14 +185,15 @@ fn fork_pr_wire_row(base_sha: &str, head_sha: &str) -> serde_json::Value {
     })
 }
 
-/// Executor that runs the REAL `supervise()` production supervisor
-/// with the REAL `caduceus` binary as `self_exe` (see module docs).
-struct SupervisorExecutor {
-    self_exe: PathBuf,
-    cfg: Config,
+/// In-process fake executor replicating the former
+/// `review_harness.py` worker contract (see module docs). The
+/// selected result kind is shared with the harness so
+/// `worker_cfg(kind)` picks the scripted outcome per claim.
+struct FakeExecutor {
+    kind: Arc<std::sync::Mutex<String>>,
 }
 
-impl Executor for SupervisorExecutor {
+impl Executor for FakeExecutor {
     fn run<'a>(
         &'a self,
         spec: &'a ExecutorSpec,
@@ -214,31 +204,132 @@ impl Executor for SupervisorExecutor {
                 + 'a,
         >,
     > {
-        let self_exe = self.self_exe.clone();
-        let cfg = self.cfg.clone();
-        let spec = spec.clone();
+        let kind = self.kind.lock().expect("kind lock poisons").clone();
+        let worktree = spec.worktree.clone();
         Box::pin(async move {
-            let outcome = caduceus::worker::supervisor::supervise(
-                &self_exe,
-                &cfg,
-                &spec.target,
-                &spec.worktree,
-                &spec.run_id,
-                &spec.context_json,
-                &spec.worker_command,
-                spec.cancellation.clone(),
-            )
-            .await?;
+            let prompt_path = worktree.join("worker-prompt.md");
+            let prompt = std::fs::read_to_string(&prompt_path).unwrap_or_else(|err| {
+                panic!("fake executor reads {}: {err}", prompt_path.display())
+            });
+            assert_section_order(&prompt);
+            let schema_version = schema_version_from_prompt(&prompt);
+            let (status, body) = scripted_body(&kind, schema_version);
+            let result_path = worktree.join(caduceus::worker::worker_contract::WORKER_RESULT_FILE);
+            std::fs::write(&result_path, body).expect("fake executor writes result");
             Ok(ExecutorOutcome {
-                outcome,
-                result_path: spec
-                    .worktree
-                    .join(caduceus::worker::worker_contract::WORKER_RESULT_FILE),
+                outcome: SupervisorOutcome {
+                    status,
+                    signaled: false,
+                    timed_out: false,
+                    cancelled: false,
+                    disk_pressure: false,
+                },
+                result_path,
                 image_digest: None,
                 image_repo_digest: None,
                 image_pin_digest: None,
             })
         })
+    }
+}
+
+/// The six fixed-order prompt section headings (DAR §7), mirroring
+/// the former `review_harness.py` assertion.
+const SECTION_HEADINGS: &[&str] = &[
+    "## 1. Daemon instructions and review policy",
+    "## 2. Output schema (ReviewResult v",
+    "## 3. Pull request metadata (untrusted)",
+    "## 4. Review diff over merge base (untrusted)",
+    "## 5. Repository context (untrusted)",
+    "## 6. PR discussion (untrusted)",
+];
+
+fn assert_section_order(prompt: &str) {
+    let mut positions = Vec::new();
+    for heading in SECTION_HEADINGS {
+        let pos = prompt
+            .find(heading)
+            .unwrap_or_else(|| panic!("fake executor: missing prompt section {heading:?}"));
+        positions.push(pos);
+    }
+    let mut sorted = positions.clone();
+    sorted.sort_unstable();
+    assert_eq!(
+        positions, sorted,
+        "fake executor: prompt section order violated (DAR §7 fixed order required)"
+    );
+}
+
+fn schema_version_from_prompt(prompt: &str) -> u64 {
+    let marker = "## 2. Output schema (ReviewResult v";
+    let start = prompt
+        .find(marker)
+        .expect("fake executor: schema version heading present")
+        + marker.len();
+    let digits: String = prompt[start..]
+        .chars()
+        .take_while(|c| c.is_ascii_digit())
+        .collect();
+    digits.parse().expect("schema version parses")
+}
+
+/// Scripted `(exit status, result-file bytes)` per kind, mirroring
+/// `review_harness.py::write_result`.
+fn scripted_body(kind: &str, schema_version: u64) -> (i32, Vec<u8>) {
+    match kind {
+        "malformed" => (2, b"<not valid json>".to_vec()),
+        "oversized" => (
+            0,
+            vec![
+                b'x';
+                caduceus::worker::worker_contract::MAX_REVIEW_RESULT_FILE_BYTES as usize + 1
+            ],
+        ),
+        "inconsistent" => (
+            0,
+            serde_json::to_vec(&serde_json::json!({
+                "schema_version": schema_version,
+                "status": "success",
+                "review": {
+                    "verdict": "fail",
+                    "summary": "Scripted inconsistent FAIL (no blocking findings).",
+                    "findings": [],
+                },
+            }))
+            .expect("inconsistent body serializes"),
+        ),
+        "pass" | "fail" => {
+            let pass = kind == "pass";
+            let body = serde_json::json!({
+                "schema_version": schema_version,
+                "status": "success",
+                "review": {
+                    "verdict": if pass { "pass" } else { "fail" },
+                    "summary": if pass {
+                        "Scripted PASS: no blocking findings."
+                    } else {
+                        "Scripted FAIL: deterministic blocking finding."
+                    },
+                    "findings": if pass {
+                        serde_json::json!([])
+                    } else {
+                        serde_json::json!([{
+                            "severity": "blocking",
+                            "title": "Scripted blocking finding",
+                            "body": "Deterministic finding from the review harness.",
+                            "path": "src/lib.rs",
+                            "line": 1,
+                            "remediation": "Fix the scripted defect.",
+                        }])
+                    },
+                },
+            });
+            (
+                0,
+                serde_json::to_vec(&body).expect("scripted body serializes"),
+            )
+        }
+        other => panic!("fake executor: unknown result kind {other:?}"),
     }
 }
 
@@ -264,7 +355,7 @@ pub struct LifecycleHarness {
     pub base_sha: String,
     pub mid_sha: String,
     pub tip_sha: String,
-    pub harness_py: PathBuf,
+    kind: Arc<std::sync::Mutex<String>>,
 }
 
 impl LifecycleHarness {
@@ -281,14 +372,6 @@ impl LifecycleHarness {
         // repo stays the trusted origin the quarantine clones from.
         let fork_dir = root.join("fork.git");
         fork_remote_fixture(&remote_dir, &fork_dir);
-
-        let harness_py = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("tests/fixtures/review_harness.py");
-        assert!(
-            harness_py.is_file(),
-            "review harness must exist at {}",
-            harness_py.display()
-        );
 
         let mut cfg = Config::test_defaults(&root);
         cfg.api_base = gh.uri();
@@ -319,12 +402,6 @@ impl LifecycleHarness {
         cfg.state_backend = backend.state_backend().to_string();
         cfg.repo_storage_root = root.join("repos");
         cfg.git_timeout_seconds = 30;
-        // Documented intent only: the real supervisor builds the
-        // worker env with an empty allowlist (main.rs), so the harness
-        // actually receives FAKE_REVIEW_RESULT via the worker argv
-        // (see `worker_cfg`).
-        cfg.worker_env_allowlist = vec!["FAKE_REVIEW_RESULT".to_string()];
-        cfg.worker_command = worker_command("pass", &harness_py);
 
         let store = Arc::new(match backend {
             Backend::Json => ReviewStore::open(&cfg.state_dir).expect("review store opens (json)"),
@@ -351,16 +428,9 @@ impl LifecycleHarness {
             ),
         );
 
-        let self_exe = ReleaseBinary::locate();
-        assert!(
-            self_exe.is_file(),
-            "the real caduceus binary must be built (cargo build --bins) \
-             for the lifecycle test — ReleaseBinary::locate() returned {}",
-            self_exe.display()
-        );
-        let executor = Arc::new(SupervisorExecutor {
-            self_exe,
-            cfg: cfg.clone(),
+        let kind = Arc::new(std::sync::Mutex::new("pass".to_string()));
+        let executor = Arc::new(FakeExecutor {
+            kind: Arc::clone(&kind),
         });
         let services = Services::for_tests(
             Arc::new(SystemClock),
@@ -383,16 +453,15 @@ impl LifecycleHarness {
             base_sha,
             mid_sha,
             tip_sha,
-            harness_py,
+            kind,
         }
     }
 
-    /// A config clone whose worker command selects the harness's
-    /// scripted result via the worker argv (`env FAKE_REVIEW_RESULT=<kind>`).
+    /// Select the fake executor's scripted result kind for the
+    /// next claim and return the harness config clone.
     pub fn worker_cfg(&self, kind: &str) -> Config {
-        let mut cfg = self.cfg.clone();
-        cfg.worker_command = worker_command(kind, &self.harness_py);
-        cfg
+        *self.kind.lock().expect("kind lock poisons") = kind.to_string();
+        self.cfg.clone()
     }
 
     /// The `file://` remote URL every resolver returns.
@@ -666,18 +735,6 @@ impl LifecycleHarness {
             repo: "r".to_string(),
         }
     }
-}
-
-/// Build the worker argv that runs the review harness with a scripted
-/// result kind via the `env` utility (survives the supervisor's
-/// `env_clear()` sanitized worker environment).
-fn worker_command(kind: &str, harness_py: &std::path::Path) -> Vec<String> {
-    vec![
-        "env".to_string(),
-        format!("FAKE_REVIEW_RESULT={kind}"),
-        "python3".to_string(),
-        harness_py.display().to_string(),
-    ]
 }
 
 /// Convenience re-export for tests that drive the store directly.

@@ -270,7 +270,6 @@ pub(super) fn run_doctor(
     json: bool,
     skip_canary: bool,
     canary_image: Option<String>,
-    canary_command: Vec<String>,
 ) -> CaduceusResult<()> {
     let config = Config::load_for_cli()?;
     let runtime = tokio::runtime::Builder::new_current_thread()
@@ -283,15 +282,7 @@ pub(super) fn run_doctor(
     report.tick_freshness = readiness::tick_freshness_report(&config);
     if !skip_canary {
         let image = canary_image.or_else(|| std::env::var("CADUCEUS_DOCTOR_CANARY_IMAGE").ok());
-        let command = if canary_command.is_empty() {
-            std::env::var("CADUCEUS_DOCTOR_CANARY_COMMAND")
-                .ok()
-                .map(|value| value.split_whitespace().map(str::to_string).collect())
-                .unwrap_or_default()
-        } else {
-            canary_command
-        };
-        let canary = runtime.block_on(run_canary(&config, &report, image, command));
+        let canary = runtime.block_on(run_canary(&config, &report, image));
         report.diagnostic_canary = Some(canary);
     } else {
         report.diagnostic_canary = Some(DiagnosticCanary {
@@ -317,7 +308,6 @@ async fn run_canary(
     config: &Config,
     report: &caduceus::readiness::ReadinessReport,
     image: Option<String>,
-    command: Vec<String>,
 ) -> DiagnosticCanary {
     let Some(image) = image else {
         return DiagnosticCanary {
@@ -327,12 +317,6 @@ async fn run_canary(
                     .to_string(),
         };
     };
-    if command.is_empty() {
-        return DiagnosticCanary {
-            status: DiagnosticStatus::Skip,
-            detail: "no canary command configured (use --canary-command or CADUCEUS_DOCTOR_CANARY_COMMAND)".to_string(),
-        };
-    }
     if report.verdict != ReadinessVerdict::Ready {
         return DiagnosticCanary {
             status: DiagnosticStatus::Skip,
@@ -410,7 +394,7 @@ async fn run_canary(
         worktree: worktree.clone(),
         run_id,
         context_json: "{}".to_string(),
-        worker_command: command,
+        worker_command: Vec::new(),
         cancellation: tokio_util::sync::CancellationToken::new(),
     };
     let executor = OciExecutor::new(

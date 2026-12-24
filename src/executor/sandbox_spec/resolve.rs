@@ -95,8 +95,12 @@ pub fn resolve_with_env(
     // 13. Command — worker argv. Binary-worker mode runs the
     // image's own exec-form entrypoint (`caduceus worker-run`,
     // slice 4), so the resolved command is empty and the
-    // renderer emits no `--entrypoint`/args — the stanza's
-    // `worker_command` (the harness argv) is never consulted.
+    // renderer emits no `--entrypoint`/args. Binary-worker is
+    // the sole production path since P6-4 deleted the
+    // config-file worker argv with the host executor; the
+    // harness argv survives only as an internal fact so the
+    // live-test fixtures can still drive probe commands
+    // through resolve/render.
     let command = if runtime.binary_worker {
         Vec::new()
     } else {

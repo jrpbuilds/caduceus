@@ -24,9 +24,7 @@ fn write_config(dir: &Path, state_dir: Option<&Path>) -> PathBuf {
         yaml.push_str(&format!("  state_dir: \"{}\"\n", state.display()));
     }
     yaml.push_str(
-        "  poll_interval_seconds: 3600\n  watched_repos:\n    - \"owner/repo\"\n  \
-         worker_command:\n    - \"python3\"\n    - \"/bin/true\"\n  \
-         reduced_containment_acknowledged: true\n",
+        "  poll_interval_seconds: 3600\n  watched_repos:\n    - \"owner/repo\"\n  sandbox:\n    image: caduceus-worker@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n",
     );
     let config_path = dir.join("config.yaml");
     fs::write(&config_path, yaml).expect("write config");

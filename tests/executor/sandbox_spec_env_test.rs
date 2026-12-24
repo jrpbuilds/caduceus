@@ -288,21 +288,17 @@ fn resolve_delegates_to_std_env_snapshot() {
 }
 
 // ---------------------------------------------------------------------------
-// TrustedHost pinning (spec R7)
+// Canonical-only assembly (no host-env inheritance)
 // ---------------------------------------------------------------------------
 
-/// A config with `worker_env_allowlist` set does NOT change the
-/// assembled OCI env: OCI ignores `worker_env_allowlist`,
-/// `sanitized_env`, and `DEFAULT_ALLOWLIST_*` entirely — no
-/// host-env inheritance semantics are imported.
+/// The assembled OCI env is exactly the canonical + compat keys:
+/// no host-env inheritance semantics are imported. (The former
+/// `worker_env_allowlist` setting that this test set was deleted
+/// with TrustedHost in P6-4; there is no operator allowlist any
+/// more — only `sandbox.pass_env`, deny-filtered at assembly.)
 #[test]
-fn worker_env_allowlist_does_not_change_oci_env() {
-    let (mut cfg, worktree) = base_cfg();
-    cfg.worker_env_allowlist = vec![
-        "SOME_RANDOM_HOST_VAR".to_string(),
-        "PATH".to_string(),
-        "HOME".to_string(),
-    ];
+fn oci_env_is_canonical_plus_compat_only() {
+    let (cfg, worktree) = base_cfg();
     let runtime = support::runtime_facts(&cfg, "run-001", &worktree);
     let spec = caduceus::executor::sandbox_spec::resolve(
         cfg.sandbox(),

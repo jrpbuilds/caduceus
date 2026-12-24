@@ -17,7 +17,7 @@ use caduceus::executor::sandbox_spec::{
     resolve_with_env, EngineMode, GitShadowKind, MountLabel, RuntimeFacts, SandboxEngine,
     BINARY_WORKER_ENV_KEYS, WORKER_LLM_API_KEY_ENV,
 };
-use caduceus::executor::{ExecutorKind, ExecutorSpec, WorkTarget};
+use caduceus::executor::{ExecutorSpec, WorkTarget};
 use caduceus::infra::config::Config;
 use caduceus::infra::error::CaduceusError;
 use caduceus::repo::review_worktree::review_worktrees_root;
@@ -31,7 +31,6 @@ const GH_VALUE: &str = "ghp_SENTINEL_GH";
 fn cfg_binary_stanza() -> Config {
     let tmp = tempfile::tempdir().expect("tempdir");
     let mut cfg = Config::test_defaults(tmp.path());
-    cfg.executor_mode = ExecutorKind::Oci;
     let sandbox = cfg.sandbox.as_mut().expect("sandbox section");
     sandbox.model = Some("test-model".to_string());
     sandbox.pass_env = vec![WORKER_LLM_API_KEY_ENV.to_string()];
@@ -64,7 +63,7 @@ fn facts(cfg: &Config, worktree: PathBuf, binary: bool) -> RuntimeFacts {
     RuntimeFacts {
         run_id: RUN_ID.to_string(),
         target: "owner/repo#pr/9".to_string(),
-        worker_command: vec!["python3".to_string(), "bridge.py".to_string()],
+        worker_command: Vec::new(),
         worktree,
         output_dir: cfg.state_dir.join("oci-runs").join(RUN_ID).join("output"),
         daemon_id: "test-daemon".to_string(),
@@ -93,7 +92,7 @@ fn pr_spec(worktree: &Path) -> ExecutorSpec {
         worktree: worktree.to_path_buf(),
         run_id: RUN_ID.to_string(),
         context_json: "{}".to_string(),
-        worker_command: vec!["python3".to_string(), "bridge.py".to_string()],
+        worker_command: Vec::new(),
         cancellation: tokio_util::sync::CancellationToken::new(),
     }
 }
@@ -347,10 +346,12 @@ fn binary_mode_rejects_issue_targets() {
 }
 
 #[test]
-fn harness_shape_unchanged_when_binary_off() {
-    // BH-B2 regression pin: with binary mode off, resolution is
-    // byte-identical to the shipped harness shape — RW
-    // worktree, shadow, worker command, no conditional keys.
+fn harness_shape_uses_image_entrypoint_when_binary_off() {
+    // BH-B2 regression pin (P6-4 update): with binary mode off,
+    // resolution keeps the harness mount/env shape — RW
+    // worktree, shadow, no conditional keys — but the command
+    // is now empty: the image entrypoint runs (there is no
+    // host worker command any more).
     let cfg = cfg_binary_stanza();
     let root = review_worktrees_root(&cfg.repo_storage_root);
     let worktree = root.join("owner").join("repo").join(RUN_ID);
@@ -361,9 +362,9 @@ fn harness_shape_unchanged_when_binary_off() {
     assert_eq!(workspace.container_path, Path::new("/workspace"));
     assert!(!workspace.read_only);
     assert!(spec.git_shadow().is_some());
-    assert_eq!(
-        spec.command(),
-        ["python3".to_string(), "bridge.py".to_string()].as_slice()
+    assert!(
+        spec.command().is_empty(),
+        "harness shape runs the image entrypoint (P6-4)"
     );
     assert_eq!(env_value(&spec, "CADUCEUS_INPUT_PATH"), None);
     assert_eq!(env_value(&spec, "CADUCEUS_REPO_PATH"), None);
@@ -374,15 +375,9 @@ fn harness_shape_unchanged_when_binary_off() {
 }
 
 #[test]
-fn binary_worker_mode_signal_keys_on_oci_executor_model_and_worker_key() {
+fn binary_worker_mode_signal_keys_on_worker_key_and_model() {
     let mut cfg = cfg_binary_stanza();
-    assert!(
-        binary_worker_mode(&cfg),
-        "oci + worker key stanza is binary"
-    );
-    cfg.executor_mode = ExecutorKind::TrustedHost;
-    assert!(!binary_worker_mode(&cfg), "trusted host never binary");
-    cfg.executor_mode = ExecutorKind::Oci;
+    assert!(binary_worker_mode(&cfg), "worker key stanza is binary");
     cfg.sandbox.as_mut().expect("sandbox").pass_env = vec!["UNRELATED_API_KEY".to_string()];
     assert!(!binary_worker_mode(&cfg), "harness stanza stays harness");
     cfg.sandbox.as_mut().expect("sandbox").pass_env = vec![WORKER_LLM_API_KEY_ENV.to_string()];
@@ -412,18 +407,13 @@ fn resolved_engine_kind_derives_from_single_oci_token() {
         "oci (harness)",
         "same `oci` token, harness stanza derives harness"
     );
-    cfg.executor_mode = ExecutorKind::TrustedHost;
-    assert_eq!(resolved_engine_kind(&cfg), "trusted_host");
     let dir = tempfile::tempdir().expect("tempdir");
     let path = dir.path().join("config.yaml");
     std::fs::write(
         &path,
         format!(
-            "worker_command: [\"python3\", \"/tmp/worker.py\"]\n\
-             state_dir: \"{}/state\"\n\
-             reduced_containment_acknowledged: true\n\
+            "state_dir: \"{}/state\"\n\
              watched_repos: [\"owner/repo\"]\n\
-             executor_mode: trusted_host\n\
              auto_review:\n\
              \x20 enabled: true\n\
              \x20 engine: in_process\n",

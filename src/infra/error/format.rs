@@ -260,9 +260,6 @@ impl fmt::Debug for CaduceusError {
   CaduceusError::OciSecretLeakDetected { run_id } => {
   format!("OciSecretLeakDetected {{ run_id: {:?} }}", run_id)
   }
-            CaduceusError::ReducedContainmentNotAcknowledged => {
-                "ReducedContainmentNotAcknowledged".to_string()
-            }
             CaduceusError::OciImageNotDigestPinned { reference } => {
                 format!("OciImageNotDigestPinned {{ reference: {:?} }}", reference)
             }

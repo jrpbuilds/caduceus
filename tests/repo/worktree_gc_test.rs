@@ -12,7 +12,7 @@ use std::path::Path;
 use std::process::Command;
 use std::sync::Arc;
 
-use caduceus::config::{Config, LoadContext, RawConfig};
+use caduceus::config::{Config, LoadContext, RawConfig, RawSandboxConfig};
 use caduceus::issue::IssueKey;
 use caduceus::worktree::{create as create_worktree, gc, GitRunner, RepositoryInfo, Worktree};
 use chrono::Utc;
@@ -117,10 +117,12 @@ fn gc_test_config(base: &Path, watched: Vec<String>) -> Config {
     fs::create_dir_all(state_dir.join("runs")).expect("runs");
     let raw = RawConfig {
         watched_repos: Some(watched.clone()),
-        worker_command: Some(vec!["/bin/true".to_string()]),
         state_dir: Some(state_dir),
         workdir_base: Some(base.to_path_buf()),
-        reduced_containment_acknowledged: Some(true),
+        sandbox: Some(RawSandboxConfig {
+            image: Some("caduceus-worker@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string()),
+            ..Default::default()
+        }),
         ..Default::default()
     };
     let ctx = LoadContext {
@@ -133,7 +135,7 @@ fn gc_test_config(base: &Path, watched: Vec<String>) -> Config {
     // process.
     let toml_path = base.join("caduceus.yaml");
     let toml_text = format!(
-        "state_dir: \"{}\"\nworkdir_base: \"{}\"\nworker_command:\n  - \"/bin/true\"\nwatched_repos:\n  - \"{}\"\nreduced_containment_acknowledged: true\n",
+        "state_dir: \"{}\"\nworkdir_base: \"{}\"\nwatched_repos:\n  - \"{}\"\nsandbox:\n  image: \"caduceus-worker@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"\n",
         cfg.state_dir.display(),
         cfg.workdir_base.display(),
         watched[0]
@@ -563,12 +565,14 @@ fn gc_config_defaults_to_one_day_and_enabled() {
 
 #[test]
 fn gc_config_explicit_values_resolve() {
-    use caduceus::config::{Config, LoadContext, RawConfig};
+    use caduceus::config::{Config, LoadContext, RawConfig, RawSandboxConfig};
     let raw = RawConfig {
         worktree_gc_older_than_days: Some(7),
         worktree_gc_disabled: Some(true),
-        worker_command: Some(vec!["/bin/true".to_string()]),
-        reduced_containment_acknowledged: Some(true),
+        sandbox: Some(RawSandboxConfig {
+            image: Some("caduceus-worker@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string()),
+            ..Default::default()
+        }),
         ..Default::default()
     };
     let cfg = Config::from_raw(raw, &LoadContext::default()).expect("config");
@@ -581,8 +585,6 @@ fn gc_config_rejects_zero_threshold() {
     use caduceus::config::{Config, LoadContext, RawConfig};
     let raw = RawConfig {
         worktree_gc_older_than_days: Some(0),
-        worker_command: Some(vec!["/bin/true".to_string()]),
-        reduced_containment_acknowledged: Some(true),
         ..Default::default()
     };
     let err = Config::from_raw(raw, &LoadContext::default()).expect_err("zero must fail");

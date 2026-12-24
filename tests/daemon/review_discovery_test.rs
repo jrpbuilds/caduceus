@@ -28,7 +28,9 @@ use std::pin::Pin;
 use std::process::Command;
 use std::sync::Arc;
 
-use caduceus::config::{AutoReviewConfig, Config, LoadContext, PublicationMode, RawConfig};
+use caduceus::config::{
+    AutoReviewConfig, Config, LoadContext, PublicationMode, RawConfig, RawSandboxConfig,
+};
 use caduceus::daemon::tick::review_discovery::{
     admit_target_for_tests, classify_discovery_row_for_tests, emit_admitted_for_tests,
     emit_skipped_already_complete_for_tests, emit_skipped_draft_for_tests,
@@ -196,9 +198,9 @@ fn held(
 }
 
 /// Config with the `auto_review` block enabled and discovery pointed
-/// at the wiremock base. TrustedHost is fine here: only `from_raw`
-/// rejects the TrustedHost+enabled combination, and `test_defaults`
-/// bypasses `from_raw` (the documented escape hatch for tests).
+/// at the wiremock base. `test_defaults` bypasses `from_raw` (the
+/// documented escape hatch for tests); the sandbox it installs
+/// satisfies the OCI-only requirement.
 fn discovery_config(root: &Path, api_base: &str) -> Config {
     let mut cfg = Config::test_defaults(root);
     cfg.api_base = api_base.to_string();
@@ -1459,11 +1461,13 @@ async fn disabled_auto_review_makes_no_requests() {
 
 fn tick_cfg(base: &Path, api_base: &str, auto_review: Option<AutoReviewConfig>) -> Config {
     let raw = RawConfig {
-        worker_command: Some(vec!["/bin/true".to_string()]),
         state_dir: Some(base.join("state")),
         workdir_base: Some(base.to_path_buf()),
         watched_repos: Some(vec!["owner/r".to_string()]),
-        reduced_containment_acknowledged: Some(true),
+        sandbox: Some(RawSandboxConfig {
+            image: Some("caduceus-worker@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string()),
+            ..Default::default()
+        }),
         ..Default::default()
     };
     let ctx = LoadContext {

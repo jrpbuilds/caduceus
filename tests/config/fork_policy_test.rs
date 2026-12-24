@@ -43,11 +43,8 @@ fn config_body(allow: Option<&str>) -> String {
         None => String::new(),
     };
     format!(
-        "worker_command: [\"python3\", \"/tmp/bridge.py\"]\n\
-         state_dir: \"__TMP__/state\"\n\
-         reduced_containment_acknowledged: true\n\
+        "state_dir: \"__TMP__/state\"\n\
          watched_repos: [\"owner/repo\"]\n\
-         executor_mode: oci\n\
          sandbox:\n\
          \x20 image: \"{VALID_IMAGE}\"\n\
          auto_review:\n\

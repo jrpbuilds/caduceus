@@ -42,8 +42,6 @@ mod git_origin;
 #[cfg(test)]
 mod github;
 #[cfg(test)]
-mod process_tree;
-#[cfg(test)]
 mod release_binary;
 #[cfg(test)]
 mod script;
@@ -84,10 +82,7 @@ pub use git_origin::LocalOrigin;
 pub use github::{Counts, MockGitHub};
 #[cfg(test)]
 #[allow(unused_imports)]
-pub use process_tree::{assert_no_survivors, snapshot_subtree, ProcessTree};
-#[cfg(test)]
-#[allow(unused_imports)]
-pub use release_binary::{ReleaseBinary, RunSupervisorArgs};
+pub use release_binary::ReleaseBinary;
 #[cfg(test)]
 #[allow(unused_imports)]
 pub use script::write_executable_script;

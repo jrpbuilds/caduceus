@@ -1,4 +1,4 @@
-use super::set_mode;
+use crate::executor::run_artifacts::set_mode;
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
@@ -12,7 +12,7 @@ use crate::infra::error::{CaduceusError, CaduceusResult};
 
 // Heartbeat
 
-/// The versioned JSON envelope the supervisor writes to a
+/// The versioned JSON envelope the executor writes to a
 /// `<state_dir>/runs/<run_id>.heartbeat` file. The contract
 /// pins the field set; `status` reads the same envelope to
 /// surface a live worker. The on-disk encoding is one

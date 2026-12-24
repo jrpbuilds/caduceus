@@ -4,19 +4,15 @@
 //! errors surface immediately instead of being silently swallowed
 //! by the lock's "another cron tick is in progress" path. It checks:
 //!
-//! 1. The configured ``worker_command`` is non-empty.
-//! 2. The worker executable resolves through the daemon's PATH
-//!    lookup (absolute path or ``which`` lookup).
-//! 3. When the second argument is a path-like worker script
-//!    argument (contains a path separator), that file is readable.
-//!    (P6-1/L8: genericised from the former bundled-bridge filename
-//!    special case — no filename is privileged.)
-//! 4. ``git`` is on PATH (the daemon shells out to it for
+//! 1. ``git`` is on PATH (the daemon shells out to it for
 //!    commit/push/fetch).
-//! 5. The state-dir and workdir-base parents are writable (the
+//! 2. The state-dir and workdir-base parents are writable (the
 //!    daemon creates them itself if missing).
-//! 6. The host supports Unix process-group semantics — required
-//!    for the worker supervisor's SIGKILL/SIGTERM broadcast.
+//!
+//! The worker-command checks (former checks 1–3) died with the
+//! host executor in P6-4 — there is no host worker command
+//! to resolve any more — and the process-group check (former
+//! check 6) died with the worker supervisor.
 //!
 //! Each check returns a [`CheckOutcome`] tagged with the path
 //! that failed (when relevant) and a stable error message. Tests
@@ -26,7 +22,7 @@
 use std::path::{Path, PathBuf};
 
 use crate::infra::config::Config;
-use crate::infra::error::{CaduceusError, CaduceusResult};
+use crate::infra::error::CaduceusResult;
 
 /// Outcome of a single preflight check. The variants are public so
 /// the structured logger can emit them as discrete fields without
@@ -35,20 +31,11 @@ use crate::infra::error::{CaduceusError, CaduceusResult};
 pub enum CheckOutcome {
     /// The check passed.
     Ok,
-    /// The configured worker command is empty or missing.
-    WorkerCommandEmpty,
-    /// The configured worker executable could not be resolved.
-    WorkerCommandUnresolved { looked_for: String },
-    /// The worker script argument (argv[1]) is missing or
-    /// unreadable.
-    WorkerArgUnreadable { path: PathBuf },
     /// ``git`` is not on the daemon's PATH.
     GitMissing,
     /// A parent directory of the state dir or workdir base is
     /// not writable.
     DirNotWritable { path: PathBuf },
-    /// The host does not support Unix process-group semantics.
-    ProcessGroupsUnsupported,
 }
 
 impl CheckOutcome {
@@ -62,19 +49,9 @@ impl CheckOutcome {
     pub fn describe(&self) -> String {
         match self {
             CheckOutcome::Ok => "ok".to_string(),
-            CheckOutcome::WorkerCommandEmpty => "worker_command is empty".to_string(),
-            CheckOutcome::WorkerCommandUnresolved { looked_for } => {
-                format!("worker executable could not be resolved: {looked_for}")
-            }
-            CheckOutcome::WorkerArgUnreadable { path } => {
-                format!("worker script argument is unreadable: {}", path.display())
-            }
             CheckOutcome::GitMissing => "git executable not on PATH".to_string(),
             CheckOutcome::DirNotWritable { path } => {
                 format!("directory not writable: {}", path.display())
-            }
-            CheckOutcome::ProcessGroupsUnsupported => {
-                "host does not support Unix process groups".to_string()
             }
         }
     }
@@ -86,43 +63,12 @@ impl CheckOutcome {
 /// deterministic, and side-effect free — it never spawns the
 /// worker, never touches GitHub, and never modifies the filesystem.
 pub fn preflight(cfg: &Config, path_env: &str) -> CaduceusResult<CheckOutcome> {
-    // 1. Worker command must be non-empty.
-    if cfg.worker_command.is_empty() {
-        return Ok(CheckOutcome::WorkerCommandEmpty);
-    }
-
-    // 2. Worker executable must resolve.
-    let program = &cfg.worker_command[0];
-    let resolved = match resolve_executable(program, path_env) {
-        Ok(p) => p,
-        Err(_) => {
-            return Ok(CheckOutcome::WorkerCommandUnresolved {
-                looked_for: program.clone(),
-            });
-        }
-    };
-
-    // 3. Worker script readability check (only when the second
-    // argument is path-like; P6-1/L8 genericised — any filename).
-    if let Some(arg) = cfg.worker_command.get(1) {
-        if arg.contains('/') || arg.contains('\\') {
-            match check_worker_arg_readable(&resolved, arg) {
-                Ok(()) => {}
-                Err(_) => {
-                    return Ok(CheckOutcome::WorkerArgUnreadable {
-                        path: PathBuf::from(arg),
-                    });
-                }
-            }
-        }
-    }
-
-    // 4. Git must be on PATH.
+    // 1. Git must be on PATH.
     if which_in("git", path_env).is_none() {
         return Ok(CheckOutcome::GitMissing);
     }
 
-    // 5. State dir + workdir base parents must be writable.
+    // 2. State dir + workdir base parents must be writable.
     if let Some(path) = first_unwritable_parent(&cfg.state_dir) {
         return Ok(CheckOutcome::DirNotWritable { path });
     }
@@ -130,39 +76,7 @@ pub fn preflight(cfg: &Config, path_env: &str) -> CaduceusResult<CheckOutcome> {
         return Ok(CheckOutcome::DirNotWritable { path });
     }
 
-    // 6. Host must support Unix process-group semantics.
-    if !process_groups_supported() {
-        return Ok(CheckOutcome::ProcessGroupsUnsupported);
-    }
-
     Ok(CheckOutcome::Ok)
-}
-
-/// Resolve *program* against *path_env* (or an absolute path). The
-/// result is the resolved absolute path of an executable file or a
-/// ``Config`` error when resolution fails.
-pub fn resolve_executable(program: &str, path_env: &str) -> CaduceusResult<PathBuf> {
-    if program.is_empty() {
-        return Err(CaduceusError::Config(
-            "worker_command program is empty".to_string(),
-        ));
-    }
-    let p = PathBuf::from(program);
-    if p.is_absolute() {
-        if !is_executable_file(&p) {
-            return Err(CaduceusError::Config(format!(
-                "worker executable is not a regular executable file: {}",
-                p.display()
-            )));
-        }
-        return Ok(p);
-    }
-    match which_in(program, path_env) {
-        Some(found) => Ok(found),
-        None => Err(CaduceusError::Config(format!(
-            "worker executable not on PATH: {program}"
-        ))),
-    }
 }
 
 /// Locate *program* in any directory listed in *path_env*. Returns
@@ -235,37 +149,4 @@ fn is_dir_writable(path: &Path) -> bool {
         }
         Err(_) => false,
     }
-}
-
-/// True when the current OS supports Unix process-group semantics.
-/// On non-Unix platforms we surface a clear "unsupported" outcome
-/// rather than papering over the gap.
-pub fn process_groups_supported() -> bool {
-    #[cfg(unix)]
-    {
-        true
-    }
-    #[cfg(not(unix))]
-    {
-        false
-    }
-}
-
-/// Read one byte from *arg* as a cheap "can we read" probe.
-/// Public so the pre-flight tests can drive it directly without
-/// having to compose a full [`Config`].
-pub fn check_worker_arg_readable(_executable: &Path, arg: &str) -> CaduceusResult<()> {
-    let p = PathBuf::from(arg);
-    if !p.is_file() {
-        return Err(CaduceusError::Config(format!(
-            "worker argument path is not a regular file: {}",
-            p.display()
-        )));
-    }
-    // Read a single byte as a cheap "can we read" probe.
-    use std::io::Read;
-    let mut f = std::fs::File::open(&p)?;
-    let mut buf = [0u8; 1];
-    f.read_exact(&mut buf)?;
-    Ok(())
 }

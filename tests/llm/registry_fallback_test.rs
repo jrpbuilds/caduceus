@@ -459,9 +459,8 @@ fn load_with_caches(
     let dir = Box::leak(Box::new(dir));
     let path = dir.path().join("config.yaml");
     let body = format!(
-        "worker_command: [\"python3\", \"/tmp/bridge.py\"]\n\
-         state_dir: \"{}\"\n\
-         reduced_containment_acknowledged: true\n\
+        "state_dir: \"{}\"\n\
+         sandbox:\n  image: caduceus-worker@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n\
          auto_review:\n{}",
         state_dir.display(),
         auto_review_yaml

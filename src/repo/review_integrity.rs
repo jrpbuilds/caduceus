@@ -8,8 +8,8 @@
 //! explicit pre/post digest comparison.
 //!
 //! Three-way separation: allowed worker output (the
-//! result file — OCI: off-worktree, TrustedHost: untracked in the
-//! worktree root) / build artefacts (untracked noise) / forbidden
+//! result file — off-worktree under `<state_dir>/oci-runs/`) /
+//! build artefacts (untracked noise) / forbidden
 //! daemon control files (`worker-prompt.md`, `review-worktree.json`).
 //!
 //! The caller (dispatch loop) runs [`enforce_review_read_only`]

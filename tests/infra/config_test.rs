@@ -2,7 +2,7 @@
 
 use std::path::PathBuf;
 
-use caduceus::config::{Config, LoadContext, RawConfig};
+use caduceus::config::{Config, LoadContext, RawConfig, RawSandboxConfig};
 
 #[test]
 fn worktree_gc_defaults_are_one_day_and_enabled() {
@@ -16,8 +16,10 @@ fn worktree_gc_explicit_values_resolve() {
     let raw = RawConfig {
         worktree_gc_older_than_days: Some(7),
         worktree_gc_disabled: Some(true),
-        worker_command: Some(vec!["/bin/true".to_string()]),
-        reduced_containment_acknowledged: Some(true),
+        sandbox: Some(RawSandboxConfig {
+            image: Some("caduceus-worker@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string()),
+            ..Default::default()
+        }),
         ..Default::default()
     };
     let cfg = Config::from_raw(raw, &LoadContext::default()).expect("config");
@@ -29,8 +31,6 @@ fn worktree_gc_explicit_values_resolve() {
 fn worktree_gc_zero_threshold_is_rejected() {
     let raw = RawConfig {
         worktree_gc_older_than_days: Some(0),
-        worker_command: Some(vec!["/bin/true".to_string()]),
-        reduced_containment_acknowledged: Some(true),
         ..Default::default()
     };
     let err = Config::from_raw(raw, &LoadContext::default()).expect_err("zero must fail");
@@ -46,8 +46,10 @@ fn worktree_gc_explicit_defaults_match_test_defaults() {
     let raw = RawConfig {
         worktree_gc_older_than_days: Some(1),
         worktree_gc_disabled: Some(false),
-        worker_command: Some(vec!["/bin/true".to_string()]),
-        reduced_containment_acknowledged: Some(true),
+        sandbox: Some(RawSandboxConfig {
+            image: Some("caduceus-worker@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string()),
+            ..Default::default()
+        }),
         ..Default::default()
     };
     let from_raw = Config::from_raw(raw, &LoadContext::default()).expect("config");
@@ -67,8 +69,6 @@ fn attic_keys_hard_fail_at_load_with_named_messages() {
     let raw = RawConfig {
         archive_on_retry: Some(Some(false)),
         attic_retention_days: Some(Some(30)),
-        worker_command: Some(vec!["/bin/true".to_string()]),
-        reduced_containment_acknowledged: Some(true),
         ..Default::default()
     };
     let err = Config::from_raw(raw, &LoadContext::default()).expect_err("removed keys fail");
@@ -105,8 +105,6 @@ fn removed_key_with_explicit_null_hard_fails_at_load() {
 fn attic_zero_retention_is_rejected() {
     let raw = RawConfig {
         attic_retention_days: Some(Some(0)),
-        worker_command: Some(vec!["/bin/true".to_string()]),
-        reduced_containment_acknowledged: Some(true),
         ..Default::default()
     };
     let err = Config::from_raw(raw, &LoadContext::default()).expect_err("zero must fail");
@@ -127,8 +125,10 @@ fn review_history_retention_defaults_to_ninety_days() {
 fn review_history_retention_explicit_value_resolves() {
     let raw = RawConfig {
         review_history_retention_days: Some(45),
-        worker_command: Some(vec!["/bin/true".to_string()]),
-        reduced_containment_acknowledged: Some(true),
+        sandbox: Some(RawSandboxConfig {
+            image: Some("caduceus-worker@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string()),
+            ..Default::default()
+        }),
         ..Default::default()
     };
     let cfg = Config::from_raw(raw, &LoadContext::default()).expect("config");
@@ -139,8 +139,6 @@ fn review_history_retention_explicit_value_resolves() {
 fn review_history_zero_retention_is_rejected() {
     let raw = RawConfig {
         review_history_retention_days: Some(0),
-        worker_command: Some(vec!["/bin/true".to_string()]),
-        reduced_containment_acknowledged: Some(true),
         ..Default::default()
     };
     let err = Config::from_raw(raw, &LoadContext::default()).expect_err("zero must fail");
@@ -159,8 +157,6 @@ fn git_author_keys_hard_fail_at_load_with_named_messages() {
     let raw = RawConfig {
         git_author_name: Some(Some("Ops Bot".to_string())),
         git_author_email: Some(Some("ops@example.com".to_string())),
-        worker_command: Some(vec!["/bin/true".to_string()]),
-        reduced_containment_acknowledged: Some(true),
         ..Default::default()
     };
 
@@ -180,8 +176,6 @@ fn git_author_keys_hard_fail_at_load_with_named_messages() {
 fn circuit_zero_failure_threshold_is_rejected() {
     let raw = RawConfig {
         circuit_failure_threshold: Some(0),
-        worker_command: Some(vec!["/bin/true".to_string()]),
-        reduced_containment_acknowledged: Some(true),
         ..Default::default()
     };
     let err = Config::from_raw(raw, &LoadContext::default()).expect_err("zero must fail");
@@ -196,8 +190,6 @@ fn circuit_zero_failure_threshold_is_rejected() {
 fn circuit_empty_backoff_seconds_is_rejected() {
     let raw = RawConfig {
         circuit_backoff_seconds: Some(vec![]),
-        worker_command: Some(vec!["/bin/true".to_string()]),
-        reduced_containment_acknowledged: Some(true),
         ..Default::default()
     };
     let err = Config::from_raw(raw, &LoadContext::default()).expect_err("empty must fail");
@@ -212,8 +204,6 @@ fn circuit_empty_backoff_seconds_is_rejected() {
 fn circuit_zero_open_interval_is_rejected() {
     let raw = RawConfig {
         circuit_open_interval_seconds: Some(0),
-        worker_command: Some(vec!["/bin/true".to_string()]),
-        reduced_containment_acknowledged: Some(true),
         ..Default::default()
     };
     let err = Config::from_raw(raw, &LoadContext::default()).expect_err("zero must fail");
@@ -228,8 +218,6 @@ fn circuit_zero_open_interval_is_rejected() {
 fn circuit_zero_max_degraded_is_rejected() {
     let raw = RawConfig {
         circuit_max_degraded_seconds: Some(0),
-        worker_command: Some(vec!["/bin/true".to_string()]),
-        reduced_containment_acknowledged: Some(true),
         ..Default::default()
     };
     let err = Config::from_raw(raw, &LoadContext::default()).expect_err("zero must fail");
@@ -247,8 +235,10 @@ fn circuit_explicit_values_resolve_and_defaults_load() {
         circuit_backoff_seconds: Some(vec![10, 20]),
         circuit_open_interval_seconds: Some(60),
         circuit_max_degraded_seconds: Some(120),
-        worker_command: Some(vec!["/bin/true".to_string()]),
-        reduced_containment_acknowledged: Some(true),
+        sandbox: Some(RawSandboxConfig {
+            image: Some("caduceus-worker@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string()),
+            ..Default::default()
+        }),
         ..Default::default()
     };
     let cfg = Config::from_raw(raw, &LoadContext::default()).expect("config");
@@ -259,8 +249,10 @@ fn circuit_explicit_values_resolve_and_defaults_load() {
 
     // Absent fields fall back to the documented defaults and still load.
     let raw_defaults = RawConfig {
-        worker_command: Some(vec!["/bin/true".to_string()]),
-        reduced_containment_acknowledged: Some(true),
+        sandbox: Some(RawSandboxConfig {
+            image: Some("caduceus-worker@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string()),
+            ..Default::default()
+        }),
         ..Default::default()
     };
     let defaults = Config::from_raw(raw_defaults, &LoadContext::default()).expect("config");

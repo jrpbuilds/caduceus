@@ -12,7 +12,9 @@
 
 use std::sync::Arc;
 
-use caduceus::config::{AutoReviewConfig, Config, LoadContext, PublicationMode, RawConfig};
+use caduceus::config::{
+    AutoReviewConfig, Config, LoadContext, PublicationMode, RawConfig, RawSandboxConfig,
+};
 use caduceus::github::{Client, HttpCache};
 use caduceus::meta::TickOutcome;
 use caduceus::orchestration::SystemClock;
@@ -60,11 +62,13 @@ fn tick_cfg(
     auto_review: Option<AutoReviewConfig>,
 ) -> Config {
     let raw = RawConfig {
-        worker_command: Some(vec!["/bin/true".to_string()]),
         state_dir: Some(base.join("state")),
         workdir_base: Some(base.to_path_buf()),
         watched_repos: Some(vec!["owner/r".to_string()]),
-        reduced_containment_acknowledged: Some(true),
+        sandbox: Some(RawSandboxConfig {
+            image: Some("caduceus-worker@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string()),
+            ..Default::default()
+        }),
         ..Default::default()
     };
     let ctx = LoadContext {

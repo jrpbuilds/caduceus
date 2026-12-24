@@ -234,7 +234,7 @@ impl DiskPressureGuard {
         }
     }
 
-    /// Disabled guard for tests and TrustedHost-mode wiring.
+    /// Disabled guard for tests.
     pub fn disabled() -> Self {
         Self {
             enabled: false,

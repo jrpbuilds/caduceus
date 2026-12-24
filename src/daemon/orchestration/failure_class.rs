@@ -263,7 +263,6 @@ pub fn classify_error(err: &CaduceusError) -> FailureClass {
         CaduceusError::OciMountConflict { .. } => FailureClass::Worker,
         CaduceusError::OciSecretLeakSuspected { .. } => FailureClass::Infrastructure,
         CaduceusError::OciSecretLeakDetected { .. } => FailureClass::Infrastructure,
-        CaduceusError::ReducedContainmentNotAcknowledged => FailureClass::Infrastructure,
         CaduceusError::OciImageNotDigestPinned { .. } => FailureClass::Worker,
 
         // Generic Other — content / schema / public-voice / worker

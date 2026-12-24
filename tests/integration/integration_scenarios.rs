@@ -98,10 +98,12 @@ fn require_daemon_binary() -> PathBuf {
 // Fixture: WorkerScript.
 // ---------------------------------------------------------------------------
 
+#[allow(dead_code)]
 struct WorkerScript {
     path: PathBuf,
 }
 
+#[allow(dead_code)]
 impl WorkerScript {
     /// Write a POSIX shell script as the worker's body and make
     /// it executable. The script is the daemon's `worker_command`
@@ -141,13 +143,12 @@ impl IsolatedState {
         }
     }
 
-    fn write_config(&self, worker: &WorkerScript, poll_interval_seconds: u64, dry_run: bool) {
+    fn write_config(&self, _worker: &WorkerScript, poll_interval_seconds: u64, dry_run: bool) {
         let yaml = format!(
-            "caduceus:\n  state_dir: \"{}\"\n  api_base: \"{}\"\n  poll_interval_seconds: {}\n  worker_command:\n    - \"{}\"\n  dry_run: {}\n  reduced_containment_acknowledged: true\n",
+            "caduceus:\n  state_dir: \"{}\"\n  api_base: \"{}\"\n  poll_interval_seconds: {}\n  sandbox:\n    image: caduceus-worker@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n  dry_run: {}\n",
             self.state_dir.display(),
             self.api_base,
             poll_interval_seconds,
-            worker.path().display(),
             dry_run,
         );
         fs::write(&self.config_path, yaml).expect("write config");
@@ -155,7 +156,7 @@ impl IsolatedState {
 
     fn write_config_with_repos(
         &self,
-        worker: &WorkerScript,
+        _worker: &WorkerScript,
         poll_interval_seconds: u64,
         dry_run: bool,
         repos: &[&str],
@@ -163,12 +164,11 @@ impl IsolatedState {
         let repos_yaml: Vec<String> = repos.iter().map(|r| format!("    - \"{r}\"")).collect();
         let repos_block = repos_yaml.join("\n");
         let yaml = format!(
-            "caduceus:\n  state_dir: \"{}\"\n  api_base: \"{}\"\n  poll_interval_seconds: {}\n  watched_repos:\n{}\n  worker_command:\n    - \"{}\"\n  dry_run: {}\n  reduced_containment_acknowledged: true\n",
+            "caduceus:\n  state_dir: \"{}\"\n  api_base: \"{}\"\n  poll_interval_seconds: {}\n  watched_repos:\n{}\n  sandbox:\n    image: caduceus-worker@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n  dry_run: {}\n",
             self.state_dir.display(),
             self.api_base,
             poll_interval_seconds,
             repos_block,
-            worker.path().display(),
             dry_run,
         );
         fs::write(&self.config_path, yaml).expect("write config");

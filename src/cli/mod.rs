@@ -115,12 +115,8 @@ pub fn run() -> CaduceusResult<()> {
             // Load the same config the canonical tick
             // would use, then render the report.
             let config = Config::load_for_cli()?;
-            let (output, diagnostic) = caduceus::status::report(
-                &config.state_dir,
-                &config.state_backend,
-                config.worker_command.get(1).map(String::as_str),
-                json,
-            )?;
+            let (output, diagnostic) =
+                caduceus::status::report(&config.state_dir, &config.state_backend, json)?;
             if json {
                 println!("{output}");
             } else {
@@ -150,14 +146,13 @@ pub fn run() -> CaduceusResult<()> {
             record_thinking,
             skip_canary,
             canary_image,
-            canary_command,
         }) => {
             if llm_probe {
                 doctor::run_llm_probe(json, record_thinking)
             } else if config_check {
                 doctor::run_config_check(json, config)
             } else {
-                doctor::run_doctor(json, skip_canary, canary_image, canary_command)
+                doctor::run_doctor(json, skip_canary, canary_image)
             }
         }
         Some(Command::MigrateState {

@@ -57,16 +57,16 @@ fn key(owner: &str, repo: &str, number: u64) -> IssueKey {
 }
 
 /// Write a minimal YAML config the CLI accepts. The config
-/// points `state_dir` at *state_dir* and `worker_command` at
-/// *worker_script* so a worker SIGTERM test can take the
-/// canonical path through the supervisor.
-fn write_config(state_dir: &Path, worker_script: &Path, poll_interval_seconds: u64) -> PathBuf {
+/// points `state_dir` at *state_dir* and carries a sandbox
+/// image (the `_worker_script` parameter is retained for
+/// call-site stability; P6-4 deleted the host worker command
+/// it used to name).
+fn write_config(state_dir: &Path, _worker_script: &Path, poll_interval_seconds: u64) -> PathBuf {
     let config_path = state_dir.join("config.yaml");
     let yaml = format!(
-        "caduceus:\n  state_dir: \"{}\"\n  poll_interval_seconds: {}\n  watched_repos:\n    - \"owner/repo\"\n  worker_command:\n    - \"{}\"\n  reduced_containment_acknowledged: true\n",
+        "caduceus:\n  state_dir: \"{}\"\n  poll_interval_seconds: {}\n  watched_repos:\n    - \"owner/repo\"\n  sandbox:\n    image: caduceus-worker@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n",
         state_dir.display(),
         poll_interval_seconds,
-        worker_script.display(),
     );
     fs::write(&config_path, yaml).expect("write config");
     config_path
@@ -295,9 +295,11 @@ fn idle_cancellation_does_not_mutate_state() {
         .collect::<BTreeSet<_>>();
     // The daemon may legitimately create the daemon lock file,
     // the scheduler lock file, the GitHub HTTP cache directory,
-    // and (since) the structured log file — the `run`
-    // handler now calls `logging::init` right after config
-    // resolution, before any tick work — during its first tick;
+    // the structured log file — the `run` handler now calls
+    // `logging::init` right after config resolution, before any
+    // tick work — and the installation identity file (since
+    // P6-4 every daemon is OCI-shaped, so load always
+    // establishes `installation_uuid`) during its first tick;
     // those are not state mutations attributable to the
     // cancellation. The contract is: the queued entry is not
     // mutated. We assert that explicitly by checking the absence
@@ -311,6 +313,7 @@ fn idle_cancellation_does_not_mutate_state() {
                 || name == "cache"
                 || name == "repos"
                 || name == "processor.log"
+                || name == "installation_uuid"
                 || name.starts_with("cache."),
             "unexpected state-file created by idle SIGINT: {name}"
         );

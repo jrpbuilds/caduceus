@@ -34,6 +34,7 @@ use caduceus::daemon::tick::per_review::{
     REVIEW_WORKER_COMPLETED_EVENT,
 };
 use caduceus::error::CaduceusResult;
+use caduceus::executor::SupervisorOutcome;
 use caduceus::executor::{Executor, ExecutorOutcome, ExecutorSpec};
 use caduceus::github::{Client, HttpCache};
 use caduceus::infra::logging::build_test_subscriber;
@@ -51,7 +52,6 @@ use caduceus::state::review::{
     ReviewQueueEntry, ReviewStore,
 };
 use caduceus::worker::prompt::PROMPT_FILENAME;
-use caduceus::worker::supervisor::SupervisorOutcome;
 use caduceus::worktree::GitRunner;
 use serde_json::json;
 use tokio_util::sync::CancellationToken;
@@ -330,7 +330,7 @@ where
 }
 
 /// Async executor that waits for `spec.cancellation` (or a timeout)
-/// and returns a cancelled supervisor outcome. Used for in-flight
+/// and returns a cancelled executor outcome. Used for in-flight
 /// merge-kill tests.
 struct AwaitCancelExecutor {
     started: Arc<AtomicBool>,
@@ -435,7 +435,6 @@ async fn claim_fixture(
     let mut cfg = Config::test_defaults(&root);
     cfg.api_base = server.uri();
     cfg.watched_repos = vec!["owner/r".to_string()];
-    cfg.worker_command = vec!["/bin/true".to_string()];
     cfg.auto_review = Some(AutoReviewConfig {
         show_spend: false,
         tool_batching: false,
@@ -1475,15 +1474,12 @@ async fn execution_failed_and_retry_scheduled_capture_on_retry() {
         "pass leaked into the execution-failed path: {body}"
     );
     // CAD-161: the execution_failed line carries the failure cause
-    // (the unreadable result path from the parse error) and the
-    // executor mode — diagnosable from the retained log alone.
+    // (the unreadable result path from the parse error) —
+    // diagnosable from the retained log alone. (The former
+    // `executor_mode` log field died with the mode in P6-4.)
     assert!(
         body.contains("does-not-exist.result.json"),
         "failure cause missing from execution_failed line: {body}"
-    );
-    assert!(
-        body.contains("executor_mode"),
-        "executor_mode missing from execution_failed line: {body}"
     );
 }
 
@@ -2481,9 +2477,8 @@ fn load_preset_config(extra_auto_review: &str) -> Config {
     let dir = tempfile::tempdir().expect("config tempdir");
     let path = dir.path().join("config.yaml");
     let body = format!(
-        "worker_command: [\"python3\", \"/tmp/bridge.py\"]\n\
-         state_dir: \"{}/state\"\n\
-         reduced_containment_acknowledged: true\n\
+        "state_dir: \"{}/state\"\n\
+         sandbox:\n  image: caduceus-worker@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n\
          auto_review:\n{}",
         dir.path().display(),
         extra_auto_review
