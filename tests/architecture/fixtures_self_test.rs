@@ -18,7 +18,6 @@
 
 use serde_json::json;
 
-#[cfg(target_os = "linux")]
 use caduceus::Clock as _;
 #[cfg_attr(not(target_os = "linux"), allow(unused_imports))]
 use fixtures::CrashPoint;
