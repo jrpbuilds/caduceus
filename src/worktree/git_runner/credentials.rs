@@ -83,7 +83,8 @@ fn open_validated_parent_fd(parent: &Path) -> Option<std::fs::File> {
         st.st_mode & libc::S_IFMT == libc::S_IFDIR,
         st.st_uid,
         euid,
-        st.st_mode,
+        // `mode_t` is `u16` on Darwin, `u32` on Linux.
+        st.st_mode as u32,
     ) {
         Some(file)
     } else {
@@ -131,6 +132,26 @@ fn openat_dir(dir_fd: &std::fs::File, name: &str) -> Option<std::fs::File> {
     }
     // SAFETY: `fd` is owned by us from the successful openat.
     Some(unsafe { std::fs::File::from_raw_fd(fd) })
+}
+
+/// Removes an empty directory below a validated descriptor
+/// (`unlinkat` with `AT_REMOVEDIR`): the name resolves
+/// against the pinned inode, never the path.
+#[cfg(unix)]
+#[allow(unsafe_code)]
+fn unlinkat_dir_checked(dir_fd: &std::fs::File, name: &str) -> std::io::Result<()> {
+    use std::os::fd::AsRawFd;
+    let cname = std::ffi::CString::new(name).map_err(|_| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "NUL in cred-tmp name")
+    })?;
+    // SAFETY: both pointers are valid for the call; the
+    // `AT_REMOVEDIR` flag makes the target a directory.
+    let rc = unsafe { libc::unlinkat(dir_fd.as_raw_fd(), cname.as_ptr(), libc::AT_REMOVEDIR) };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
 }
 
 /// Creates a fresh file below a validated directory
@@ -206,7 +227,14 @@ pub(crate) fn create_cred_tmp_dir(root: &Path) -> Option<(PathBuf, std::fs::File
                 // Open through the same parent descriptor:
                 // the returned fd pins the exact directory
                 // just created.
-                let sub_fd = openat_dir(&parent_fd, &name)?;
+                let Some(sub_fd) = openat_dir(&parent_fd, &name) else {
+                    // The directory was created but cannot be
+                    // opened: remove it best-effort so the
+                    // failure is atomic instead of orphaning
+                    // it until the stale-reap age gate.
+                    let _ = unlinkat_dir_checked(&parent_fd, &name);
+                    return None;
+                };
                 return Some((parent.join(name), sub_fd));
             }
             Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
