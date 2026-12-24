@@ -63,13 +63,13 @@ pub(crate) fn build_command(
     let mut credential_files = CredentialFiles::empty();
     #[cfg(unix)]
     if let Some(token) = credential_token {
-        if let Some(dir) = cred_tmp_root.and_then(create_cred_tmp_dir) {
+        if let Some((dir, dir_fd)) = cred_tmp_root.and_then(create_cred_tmp_dir) {
             // Arm the guard with the dir before writes, so Drop
             // owns cleanup of partials on every path.
             credential_files.dir = Some(dir.clone());
-            if let Some(token_path) = write_token_file(token, &dir) {
+            if let Some(token_path) = write_token_file(token, &dir_fd, &dir) {
                 if let Some(helper_path) =
-                    write_credential_helper(&token_path, credential_username, &dir)
+                    write_credential_helper(&token_path, credential_username, &dir_fd, &dir)
                 {
                     command.arg("-c");
                     command.arg(format!("credential.helper={}", helper_path.display()));
