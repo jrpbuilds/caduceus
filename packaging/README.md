@@ -34,7 +34,12 @@ v1.
 - `environment` — service environment skeleton (secrets; edit on the host)
 - `rpm/caduceus.spec` — single RPM spec for Fedora/Rocky/RHEL
 - `debian/` — deb control files, maintainer scripts, and build script
-  (added by a follow-up packaging change)
 
 Removing a package never deletes `/var/lib/caduceus`; purge data by hand
 after stopping the service if you really mean it.
+
+## CI
+
+`.github/workflows/packaging.yml` parses the RPM spec, builds both packages
+from a glibc-floor stub, installs them on Fedora and Ubuntu LTS, and checks
+payload, conffiles, sysusers, units, and the man page.

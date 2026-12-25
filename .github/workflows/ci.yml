@@ -101,7 +101,10 @@ jobs:
           rust_needed=false
           while IFS= read -r -d '' file; do
             case "$file" in
-              *.md|docs/*|pyproject.toml|uv.lock|tests/*.py|.github/workflows/codeql.yml|.github/workflows/macos.yml|.github/workflows/commit-policy.yml|.github/workflows/oci-certify.yml|.github/workflows/oci-live-nightly.yml|.github/workflows/release.yml|.github/workflows/release-worker-image.yml|.github/workflows/repro-attribution.yml)
+              packaging/config.yaml)
+                rust_needed=true
+                ;;
+              *.md|docs/*|packaging/*|scripts/packaging-ci*|pyproject.toml|uv.lock|tests/*.py|.github/workflows/codeql.yml|.github/workflows/macos.yml|.github/workflows/commit-policy.yml|.github/workflows/oci-certify.yml|.github/workflows/oci-live-nightly.yml|.github/workflows/packaging.yml|.github/workflows/release.yml|.github/workflows/release-worker-image.yml|.github/workflows/repro-attribution.yml)
                 ;;
               *)
                 rust_needed=true
@@ -179,7 +182,10 @@ jobs:
           rust_needed=false
           while IFS= read -r -d '' file; do
             case "$file" in
-              *.md|docs/*|pyproject.toml|uv.lock|tests/*.py|.github/workflows/codeql.yml|.github/workflows/macos.yml|.github/workflows/commit-policy.yml|.github/workflows/oci-certify.yml|.github/workflows/oci-live-nightly.yml|.github/workflows/release.yml|.github/workflows/release-worker-image.yml|.github/workflows/repro-attribution.yml)
+              packaging/config.yaml)
+                rust_needed=true
+                ;;
+              *.md|docs/*|packaging/*|scripts/packaging-ci*|pyproject.toml|uv.lock|tests/*.py|.github/workflows/codeql.yml|.github/workflows/macos.yml|.github/workflows/commit-policy.yml|.github/workflows/oci-certify.yml|.github/workflows/oci-live-nightly.yml|.github/workflows/packaging.yml|.github/workflows/release.yml|.github/workflows/release-worker-image.yml|.github/workflows/repro-attribution.yml)
                 ;;
               *)
                 rust_needed=true
