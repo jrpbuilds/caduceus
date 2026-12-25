@@ -107,7 +107,12 @@ fn executor_mode_trusted_host_gets_special_message() {
     let findings = scan_yaml("executor_mode: oci\n");
     assert_eq!(
         findings[0].message,
-        "removed — 3.0 review is OCI-only; sandbox: is required"
+        "removed — the default in-process engine needs no `sandbox:` block; `sandbox:` is required only for `review.engine: oci` or when `review:` is omitted"
+    );
+    let findings = scan_yaml("reduced_containment_acknowledged: true\n");
+    assert_eq!(
+        findings[0].message,
+        "removed — there is no reduced-containment mode; the default in-process engine needs no `sandbox:` block (`sandbox:` is required only for `review.engine: oci` or when `review:` is omitted)"
     );
 }
 

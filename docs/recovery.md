@@ -127,6 +127,14 @@ Operator-made `state.db.backup-*` copies are never matched by that sweep.
 Stale worktrees are reclaimed by `caduceus worktree-gc` and the tick's
 automatic GC; see the [CLI reference](cli.md).
 
+For a manual snapshot, copy sparingly: the snapshot copy set =
+config + `state.db`(+WAL) only (`config.yaml`, `state.db`, and
+`state.db-wal` when present). Everything else stays behind — the
+exclude list incl. capabilities/env/capture artefacts covers
+`llm-capabilities.json`, `caduceus_env_run.env`, `capture/`, and
+`oci-runs/`. Copy while the daemon is stopped so `state.db` and
+its WAL are consistent.
+
 ## When to file a bug
 
 File a bug for a false-positive corruption report, a refused valid

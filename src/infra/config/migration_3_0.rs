@@ -46,7 +46,7 @@ pub const REMOVED_IN_3_0: &[(&str, &str)] = &[
     ),
     (
         "executor_mode",
-        "removed — 3.0 review is OCI-only; sandbox: is required",
+        "removed — the default in-process engine needs no `sandbox:` block; `sandbox:` is required only for `review.engine: oci` or when `review:` is omitted",
     ),
     (
         "github_token",
@@ -66,7 +66,7 @@ pub const REMOVED_IN_3_0: &[(&str, &str)] = &[
     ),
     (
         "reduced_containment_acknowledged",
-        "removed — OCI-only; there is no reduced-containment mode",
+        "removed — there is no reduced-containment mode; the default in-process engine needs no `sandbox:` block (`sandbox:` is required only for `review.engine: oci` or when `review:` is omitted)",
     ),
     (
         "remove_label_on_completion",

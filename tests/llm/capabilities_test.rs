@@ -1284,18 +1284,18 @@ async fn s14_snapshot_inventory_after_tick_matches_single_list() {
         "single documented copy list"
     );
 
-    // Docs-contract half: the architecture doc's snapshot copy-set
-    // sentence and the flip-record exclude list name the same set.
-    let doc_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("docs/spec/caduceus-3.md");
-    let doc = std::fs::read_to_string(&doc_path).expect("architecture doc readable");
+    // Docs-contract half: the recovery doc's snapshot copy-set
+    // sentence and exclude list name the same set.
+    let doc_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("docs/recovery.md");
+    let doc = std::fs::read_to_string(&doc_path).expect("recovery doc readable");
     let normalized = doc.split_whitespace().collect::<Vec<_>>().join(" ");
     assert!(
         normalized.contains("snapshot copy set = config + `state.db`(+WAL) only"),
-        "architecture doc names the same copy set"
+        "recovery doc names the same copy set"
     );
     assert!(
         normalized.contains("exclude list incl. capabilities/env/capture artefacts"),
-        "flip record names the same exclude classes"
+        "recovery doc names the same exclude classes"
     );
 }
 
