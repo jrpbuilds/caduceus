@@ -117,8 +117,8 @@ pub fn emit_review_migration_terminated_investigation(repo: &str, issue: u64, ph
         issue = issue,
         phase_before = phase_before,
         "investigation entry terminated by the startup reconcile pass \
-         (DAR §4.4); the work never executed — re-file as an \
-         auto_review or code ticket if still needed"
+         (DAR §4.4); the work never executed — re-file as a \
+         review or code ticket if still needed"
     );
 }
 

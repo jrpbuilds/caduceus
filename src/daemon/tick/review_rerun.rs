@@ -466,15 +466,13 @@ pub(crate) async fn poll_rerun_step(
     clock: &dyn Clock,
     cache: &mut PrListCache,
 ) -> CaduceusResult<ReviewRerunStats> {
-    let ar = match cfg.auto_review() {
+    let ar = match cfg.review() {
         Some(ar) => ar,
-        // Whole step gated on `auto_review.enabled` — trusted-comment
-        // re-review is meaningless without the review engine running.
+        // Whole step gated on the presence of the `review:` block —
+        // trusted-comment re-review is meaningless without the
+        // review engine running.
         None => return Ok(ReviewRerunStats::default()),
     };
-    if !ar.enabled {
-        return Ok(ReviewRerunStats::default());
-    }
 
     // One queue snapshot per tick, shared by every PR's
     // consumed-trigger watermark check. A store read failure is a

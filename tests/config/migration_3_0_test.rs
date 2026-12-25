@@ -8,8 +8,8 @@ use std::process::Command;
 
 use caduceus::config::load::read_config_section;
 use caduceus::config::migration_3_0::{
-    format_migration_report, scan_config_migration_3_0, MigrationFindingKind, REMOVED_IN_3_0,
-    RENAMED_IN_3_0,
+    format_migration_report, scan_config_migration_3_0, MigrationFindingKind,
+    CADUCEUS_WRAPPER_MESSAGE, REMOVED_IN_3_0, RENAMED_IN_3_0,
 };
 use caduceus::config::{Config, LoadContext, RawConfig};
 
@@ -224,6 +224,8 @@ fn legacy_config_intercepted_at_load_scan_still_reports() {
     let msg = format!("{err}");
     assert!(msg.contains("worker_command: removed"), "got: {msg}");
     assert!(msg.contains("executor_mode: removed"), "got: {msg}");
+    assert!(msg.contains("auto_review: renamed to review"), "got: {msg}");
+    assert!(msg.contains("auto_review.enabled: removed"), "got: {msg}");
 
     let section = read_config_section(&path).expect("section reads");
     let findings = scan_config_migration_3_0(&section).expect("scan");
@@ -330,8 +332,6 @@ fn cli_config_check_exit_codes_output_and_warning() {
     assert_eq!(doc["warnings"].as_array().expect("warnings").len(), 1);
 }
 
-// --- load_config_section_from_env precedence (barkley warning) ---
-
 use caduceus::config::load::load_config_section_from_env;
 use caduceus::config::RawEnv;
 
@@ -404,4 +404,298 @@ fn env_chain_standalone_resolves_and_matches_loader() {
             assert_eq!(cfg.state_dir, state_dir);
         },
     );
+}
+
+fn load_yaml_body(
+    dir: &std::path::Path,
+    body: &str,
+) -> Result<Config, caduceus::error::CaduceusError> {
+    let path = dir.join("config.yaml");
+    std::fs::write(&path, body).expect("write config");
+    Config::load_from(&path)
+}
+
+#[test]
+fn removed_keys_hard_fail_at_load_with_named_messages() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    for (key_line, fragment) in [
+        ("archive_on_retry: true", "archive_on_retry: removed"),
+        ("attic_retention_days: 30", "attic_retention_days: removed"),
+        (
+            "comment_ignore_patterns: [\"x\"]",
+            "comment_ignore_patterns: removed",
+        ),
+        ("executor_mode: oci", "executor_mode: removed"),
+        ("executor_mode:", "executor_mode: removed"),
+        ("git_author_email: a@b.c", "git_author_email: removed"),
+        ("git_author_name: Bot", "git_author_name: removed"),
+        ("max_issues_per_tick: 4", "max_issues_per_tick: removed"),
+        (
+            "reduced_containment_acknowledged: true",
+            "reduced_containment_acknowledged: removed",
+        ),
+        (
+            "reduced_containment_acknowledged:",
+            "reduced_containment_acknowledged: removed",
+        ),
+        (
+            "remove_label_on_completion: false",
+            "remove_label_on_completion: removed",
+        ),
+        ("ticket_label_code: bugfix", "ticket_label_code: removed"),
+        ("worker_command: [\"python3\"]", "worker_command: removed"),
+        ("worker_command:", "worker_command: removed"),
+        (
+            "worker_env_allowlist: [\"X\"]",
+            "worker_env_allowlist: removed",
+        ),
+        ("worker_env_allowlist:", "worker_env_allowlist: removed"),
+        (
+            "workdir_base: /tmp/w",
+            "workdir_base: removed — review worktrees live under repo_storage_root",
+        ),
+    ] {
+        let err = load_yaml_body(dir.path(), &format!("{key_line}\n"))
+            .expect_err("removed key must fail at load");
+        let msg = format!("{err}");
+        assert!(
+            msg.contains(fragment),
+            "{key_line}: expected {fragment:?} in: {msg}"
+        );
+    }
+    // trusted_host keeps its special message at load.
+    let err = load_yaml_body(dir.path(), "executor_mode: trusted_host\n")
+        .expect_err("trusted_host must fail at load");
+    let msg = format!("{err}");
+    assert!(msg.contains("executor_mode: removed in 3.0"), "got: {msg}");
+    assert!(
+        msg.contains("trusted_host execution is deleted"),
+        "got: {msg}"
+    );
+    // github_token keeps its rung message at load, and
+    // the value is never echoed.
+    let err = load_yaml_body(dir.path(), "github_token: secret-value\n")
+        .expect_err("github_token must fail at load");
+    let msg = format!("{err}");
+    assert!(
+        msg.contains(caduceus::config::GITHUB_TOKEN_RUNG_REMOVED_MESSAGE),
+        "got: {msg}"
+    );
+    assert!(!msg.contains("secret-value"), "got: {msg}");
+}
+
+#[test]
+fn renamed_keys_hard_fail_at_load_with_named_messages() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    for (key_line, fragment) in [
+        (
+            "worker_timeout_seconds: 60",
+            "worker_timeout_seconds: renamed to run_timeout_seconds",
+        ),
+        (
+            "max_retries_per_issue: 3",
+            "max_retries_per_issue: renamed to max_attempts_per_review",
+        ),
+        (
+            "worker_instruction: focus",
+            "worker_instruction: renamed to review.instruction",
+        ),
+        (
+            "auto_review:\n  engine: oci",
+            "auto_review: renamed to review",
+        ),
+    ] {
+        let err = load_yaml_body(dir.path(), &format!("{key_line}\n"))
+            .expect_err("renamed key must fail at load");
+        let msg = format!("{err}");
+        assert!(
+            msg.contains(fragment),
+            "{key_line}: expected {fragment:?} in: {msg}"
+        );
+    }
+    // The legacy block's dropped enabled key is named separately.
+    let err = load_yaml_body(dir.path(), "auto_review:\n  enabled: true\n")
+        .expect_err("legacy enabled must fail at load");
+    let msg = format!("{err}");
+    assert!(msg.contains("auto_review: renamed to review"), "got: {msg}");
+    assert!(msg.contains("auto_review.enabled: removed"), "got: {msg}");
+    // The new block's enabled key is dropped the same way:
+    // presence enables review, there is no enabled switch.
+    let err = load_yaml_body(dir.path(), "review:\n  enabled: true\n")
+        .expect_err("review.enabled must fail at load");
+    let msg = format!("{err}");
+    assert!(
+        msg.contains("review.enabled: removed — review.enabled is dropped"),
+        "got: {msg}"
+    );
+    // A non-boolean enabled value still surfaces the named message,
+    // not a generic type error.
+    let err = load_yaml_body(dir.path(), "review:\n  enabled: \"yes\"\n")
+        .expect_err("review.enabled string must fail at load");
+    let msg = format!("{err}");
+    assert!(
+        msg.contains("review.enabled: removed — review.enabled is dropped"),
+        "got: {msg}"
+    );
+}
+
+#[test]
+fn review_enabled_is_a_dropped_scan_finding() {
+    let findings = scan_yaml("review:\n  enabled: true\n");
+    assert_eq!(
+        keys(&findings),
+        vec![("review.enabled", MigrationFindingKind::Removed)]
+    );
+}
+
+#[test]
+fn load_matrix_flat_accepted_wrapped_rejected_nested_sections_identical() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let state_dir = dir.path().join("state");
+    let flat = format!(
+        "state_dir: \"{}\"\n\
+         watched_repos: [\"owner/repo\"]\n\
+         run_timeout_seconds: 42\n\
+         max_attempts_per_review: 5\n\
+         sandbox:\n\
+         \x20 image: \"{VALID_IMAGE}\"\n\
+         review:\n\
+         \x20 engine: oci\n\
+         \x20 instruction: \"focus\"\n\
+         github_app:\n\
+         \x20 app_id: 123\n\
+         \x20 private_key_path: \"/tmp/app.pem\"\n",
+        state_dir.display()
+    );
+    let cfg = load_yaml_body(dir.path(), &flat).expect("flat 3.0 config loads");
+    assert_eq!(cfg.run_timeout_seconds, 42);
+    assert_eq!(cfg.max_attempts_per_review, 5);
+    let review = cfg.review().expect("review block present");
+    assert_eq!(review.instruction, "focus");
+    assert_eq!(review.engine, caduceus::config::ReviewEngine::Oci);
+    assert_eq!(cfg.sandbox().image, VALID_IMAGE);
+    assert_eq!(
+        cfg.github_app.as_ref().expect("github_app block").app_id,
+        123
+    );
+
+    // A bare `review:` (YAML null) resolves identically to
+    // `review: {}`, with and without a sandbox section.
+    for (bare_body, empty_body) in [
+        (
+            format!(
+                "state_dir: \"{}\"\n\
+                 sandbox:\n\
+                 \x20 image: \"{VALID_IMAGE}\"\n\
+                 review:\n",
+                state_dir.display()
+            ),
+            format!(
+                "state_dir: \"{}\"\n\
+                 sandbox:\n\
+                 \x20 image: \"{VALID_IMAGE}\"\n\
+                 review: {{}}\n",
+                state_dir.display()
+            ),
+        ),
+        (
+            format!("state_dir: \"{}\"\nreview:\n", state_dir.display()),
+            format!("state_dir: \"{}\"\nreview: {{}}\n", state_dir.display()),
+        ),
+    ] {
+        let bare_cfg = load_yaml_body(dir.path(), &bare_body).expect("bare review loads");
+        let empty_cfg = load_yaml_body(dir.path(), &empty_body).expect("empty review loads");
+        assert_eq!(
+            serde_json::to_value(&bare_cfg).expect("serialize bare cfg"),
+            serde_json::to_value(&empty_cfg).expect("serialize empty cfg")
+        );
+        let bare_review = bare_cfg.review().expect("bare review block present");
+        assert_eq!(
+            bare_review.engine,
+            caduceus::config::ReviewEngine::InProcess
+        );
+        assert_eq!(bare_review.instruction, "");
+    }
+
+    // Wrapped shape (only the heading) is a named migration error.
+    let wrapped_body: String = flat
+        .lines()
+        .map(|line| format!("  {line}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let wrapped = format!("caduceus:\n{wrapped_body}\n");
+    let err = load_yaml_body(dir.path(), &wrapped).expect_err("wrapped shape must fail");
+    let msg = format!("{err}");
+    assert_eq!(
+        CADUCEUS_WRAPPER_MESSAGE,
+        "removed — the top-level `caduceus:` wrapper is cut in 3.0; flatten the file \
+         (nested sections such as `review:`, `sandbox:`, and `github_app:` are unchanged)"
+    );
+    assert_eq!(
+        msg,
+        "caduceus configuration error: caduceus: removed — the top-level `caduceus:` wrapper is \
+         cut in 3.0; flatten the file (nested sections such as `review:`, `sandbox:`, and \
+         `github_app:` are unchanged)"
+    );
+}
+
+#[test]
+fn cli_config_check_reports_wrapper_and_renamed_findings() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    // Wrapped legacy file: doctor lists the wrapper heading
+    // alongside the inner findings (load rejects the same file).
+    let wrapped = dir.path().join("wrapped.yaml");
+    std::fs::write(&wrapped, "caduceus:\n  worker_command: [\"python3\"]\n").expect("write");
+    let out = run_doctor_config_check(&wrapped, true, Some("test-model"));
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    let doc: serde_json::Value = serde_json::from_slice(&out.stdout).expect("stdout is JSON");
+    let found: Vec<&str> = doc["findings"]
+        .as_array()
+        .expect("findings")
+        .iter()
+        .map(|f| f["key"].as_str().expect("key"))
+        .collect();
+    assert!(found.contains(&"caduceus"), "findings: {found:?}");
+    assert!(found.contains(&"worker_command"), "findings: {found:?}");
+
+    // Renamed legacy block: doctor reports the rename (load
+    // hard-fails the same file with the named message).
+    let legacy = dir.path().join("legacy.yaml");
+    std::fs::write(&legacy, "auto_review:\n  enabled: true\n").expect("write");
+    let out = run_doctor_config_check(&legacy, true, Some("test-model"));
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    let doc: serde_json::Value = serde_json::from_slice(&out.stdout).expect("stdout is JSON");
+    let renamed = doc["findings"]
+        .as_array()
+        .expect("findings")
+        .iter()
+        .find(|f| f["key"] == "auto_review")
+        .expect("auto_review finding");
+    assert_eq!(renamed["kind"], "renamed");
+    let err = load_yaml_body(dir.path(), "auto_review:\n  enabled: true\n")
+        .expect_err("renamed block must fail at load");
+    assert!(format!("{err}").contains("auto_review: renamed to review"));
+
+    // Clean 3.0 file: no findings, exit 0.
+    let clean = dir.path().join("clean.yaml");
+    std::fs::write(&clean, "watched_repos: []\nreview: {}\n").expect("write");
+    let out = run_doctor_config_check(&clean, false, Some("test-model"));
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("no 3.0 migration issues"), "{stdout}");
+}
+
+#[test]
+fn cli_config_check_reports_bare_caduceus_wrapper() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let bare = dir.path().join("bare.yaml");
+    std::fs::write(&bare, "caduceus:\n").expect("write");
+    let out = run_doctor_config_check(&bare, true, Some("test-model"));
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    let doc: serde_json::Value = serde_json::from_slice(&out.stdout).expect("stdout is JSON");
+    let findings = doc["findings"].as_array().expect("findings");
+    assert_eq!(findings.len(), 1, "findings: {findings:?}");
+    assert_eq!(findings[0]["key"], "caduceus");
+    assert_eq!(findings[0]["kind"], "removed");
+    assert_eq!(findings[0]["message"], CADUCEUS_WRAPPER_MESSAGE);
 }

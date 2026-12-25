@@ -22,7 +22,7 @@ use std::path::Path;
 use std::pin::Pin;
 use std::process::Command;
 
-use caduceus::config::{AutoReviewConfig, Config, PublicationMode};
+use caduceus::config::{Config, PublicationMode, ReviewConfig};
 use caduceus::daemon::tick::review_discovery::poll_review_step_for_tests;
 use caduceus::daemon::tick::review_rerun::{poll_rerun_step_for_tests, ReviewRerunStats};
 use caduceus::github::{Client, HttpCache};
@@ -56,15 +56,15 @@ fn repo_id() -> RepositoryId {
     }
 }
 
-fn ar_config() -> AutoReviewConfig {
-    AutoReviewConfig {
+fn ar_config() -> ReviewConfig {
+    ReviewConfig {
+        instruction: String::new(),
         show_spend: false,
         tool_batching: false,
         coverage_token_nudge: false,
         saturation_clean_exit_guard: false,
         checks_enabled: true,
         min_display_confidence: None,
-        enabled: true,
         draft_pull_requests: false,
         rerun_command: "/caduceus review".to_string(),
         fork_policy: None,
@@ -82,7 +82,7 @@ fn ar_config() -> AutoReviewConfig {
     }
 }
 
-/// Config with the `auto_review` block enabled, the allowlist set, and
+/// Config with the `review` block enabled, the allowlist set, and
 /// discovery pointed at the wiremock base (`test_defaults` bypasses
 /// `from_raw`; the sandbox it installs satisfies the OCI-only
 /// requirement).
@@ -90,7 +90,7 @@ fn rerun_config(root: &Path, api_base: &str, allowlist: &[&str]) -> Config {
     let mut cfg = Config::test_defaults(root);
     cfg.api_base = api_base.to_string();
     cfg.watched_repos = vec![format!("{OWNER}/{REPO}")];
-    cfg.auto_review = Some(ar_config());
+    cfg.review = Some(ar_config());
     cfg.feedback_author_allowlist = allowlist.iter().map(|s| s.to_string()).collect();
     cfg
 }

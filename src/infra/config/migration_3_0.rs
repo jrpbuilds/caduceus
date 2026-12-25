@@ -1,15 +1,12 @@
-//! Caduceus 3.0 config migration pre-scan (Phase 0.1).
+//! Caduceus 3.0 config migration tables and scan.
 //!
-//! Walks an already-unwrapped config section (see
-//! `load::caduceus_section`) against the removed/renamed key tables
-//! below and reports operator-actionable findings. In Phase 0 this
-//! scan runs **only** on the `doctor --config-check` path: valid 2.x
-//! configs keep loading unchanged. Keys whose owning slice has
-//! deleted the behaviour additionally hard-fail at load behind
-//! `RawConfig` intercept carriers (the P6-2 ticket-work keys first);
-//! the P6-6 sweep removes the carriers. P6-4 added the executor keys
-//! (`executor_mode`, `reduced_containment_acknowledged`,
-//! `worker_command`, `worker_env_allowlist`) the same way.
+//! The tables below are the single source for the named load
+//! errors and the `doctor --config-check` checklist, so the two
+//! surfaces never diverge. Load hard-fails every listed key
+//! (presence only, no dual-read); the scan walks an
+//! already-unwrapped section for the doctor preview, whose
+//! legacy-section probe still unwraps a wrapped file so its
+//! contents can be listed.
 
 use serde_yaml::Value;
 
@@ -123,6 +120,28 @@ pub const RENAMED_IN_3_0: &[(&str, &str, &str)] = &[
 /// Special message for `executor_mode: trusted_host`.
 pub(crate) const EXECUTOR_MODE_TRUSTED_HOST_MESSAGE: &str = "removed in 3.0 — trusted_host execution is deleted; configure `sandbox:` for OCI execution (or use the in-process review engine)";
 
+/// Message for a dropped `review.enabled`: presence enables review.
+pub(crate) const REVIEW_ENABLED_REMOVED_MESSAGE: &str =
+    "removed — review.enabled is dropped (presence of the review: block enables review)";
+
+/// Message for a dropped `auto_review.enabled`: presence enables review.
+pub const AUTO_REVIEW_ENABLED_REMOVED_MESSAGE: &str =
+    "removed — auto_review.enabled is dropped (presence of the review: block enables review)";
+
+/// Message for the cut top-level `caduceus:` wrapper heading.
+/// Nested sections (`review:`, `sandbox:`, `github_app:`) are
+/// unchanged; only the wrapper heading is removed.
+pub const CADUCEUS_WRAPPER_MESSAGE: &str = "removed — the top-level `caduceus:` wrapper is cut in 3.0; flatten the file (nested sections such as `review:`, `sandbox:`, and `github_app:` are unchanged)";
+
+/// Operator-facing rename message for one renamed key, if any:
+/// `renamed to {new}{suffix}`, matching the scan finding wording.
+pub fn renamed_in_3_0_message(key: &str) -> Option<String> {
+    RENAMED_IN_3_0
+        .iter()
+        .find(|(old, _, _)| *old == key)
+        .map(|(_, replacement, suffix)| format!("renamed to {replacement}{suffix}"))
+}
+
 /// Scan an already-unwrapped `caduceus:` section (or standalone
 /// root) for 3.0 removals/renames. Findings are sorted by key.
 /// Unknown keys are ignored — serde load still owns unknown-field
@@ -173,9 +192,19 @@ pub fn scan_config_migration_3_0(section: &Value) -> CaduceusResult<Vec<Migratio
             findings.push(MigrationFinding {
                 key: "auto_review.enabled".to_string(),
                 kind: MigrationFindingKind::Removed,
-                message:
-                    "removed — auto_review.enabled is dropped (presence of the review: block enables review)"
-                        .to_string(),
+                message: AUTO_REVIEW_ENABLED_REMOVED_MESSAGE.to_string(),
+            });
+        }
+    }
+    if let Some(block) = map.get(Value::String("review".to_string())) {
+        if block
+            .as_mapping()
+            .is_some_and(|m| m.contains_key(Value::String("enabled".to_string())))
+        {
+            findings.push(MigrationFinding {
+                key: "review.enabled".to_string(),
+                kind: MigrationFindingKind::Removed,
+                message: REVIEW_ENABLED_REMOVED_MESSAGE.to_string(),
             });
         }
     }

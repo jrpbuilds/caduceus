@@ -191,7 +191,7 @@ pub(super) async fn reap(cfg: &Config, services: &Services, state_dir: &Path, us
 
     // 3.5e. Garbage-collect lease rows past the retention
     //      grace bound `now - (max(worker_lease_ttl_seconds,
-    //      worker_timeout_seconds) + teardown_allowance)`:
+    //      run_timeout_seconds) + teardown_allowance)`:
     //      per-target lease keys otherwise mint one permanent
     //      row per review revision (#580). Best-effort like
     //      its siblings: a failure logs and never aborts the
@@ -220,7 +220,7 @@ pub(super) async fn reap(cfg: &Config, services: &Services, state_dir: &Path, us
                 .saturating_add(60);
             let grace = std::time::Duration::from_secs(
                 cfg.worker_lease_ttl_seconds
-                    .max(cfg.worker_timeout_seconds)
+                    .max(cfg.run_timeout_seconds)
                     .saturating_add(teardown_allowance),
             );
             match leases.gc_expired(services.clock.now().timestamp(), grace) {

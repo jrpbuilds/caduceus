@@ -1,4 +1,4 @@
-//! Matrix for `auto_review.engine`: absent => `in_process`
+//! Matrix for `review.engine`: absent => `in_process`
 //! (the default, needs no sandbox); explicit `oci` requires
 //! a `sandbox:` section (P6-4: OCI is the only executor);
 //! unknown value => hard error; the legacy `executor_mode`
@@ -19,36 +19,44 @@ fn load(body: &str) -> Result<Config, CaduceusError> {
 }
 
 fn oci_body(engine_line: &str) -> String {
+    let block = if engine_line.is_empty() {
+        "review: {}\n".to_string()
+    } else {
+        format!("review:\n{engine_line}")
+    };
     format!(
         "state_dir: \"__TMP__/state\"\n\
          watched_repos: [\"owner/repo\"]\n\
          sandbox:\n\
          \x20 image: \"{VALID_IMAGE}\"\n\
-         auto_review:\n\
-         \x20 enabled: true\n{engine_line}"
+         {block}"
     )
 }
 
 fn in_process_body(engine_line: &str) -> String {
+    let block = if engine_line.is_empty() {
+        "review: {}\n".to_string()
+    } else {
+        format!("review:\n{engine_line}")
+    };
     format!(
         "state_dir: \"__TMP__/state\"\n\
          watched_repos: [\"owner/repo\"]\n\
-         auto_review:\n\
-         \x20 enabled: true\n{engine_line}"
+         {block}"
     )
 }
 
 #[test]
 fn absent_engine_defaults_to_in_process() {
     let cfg = load(&oci_body("")).expect("config loads");
-    let ar = cfg.auto_review().expect("auto_review block present");
+    let ar = cfg.review().expect("review block present");
     assert_eq!(ar.engine, ReviewEngine::InProcess);
 }
 
 #[test]
 fn explicit_oci_resolves() {
     let cfg = load(&oci_body("  engine: oci\n")).expect("config loads");
-    let ar = cfg.auto_review().expect("auto_review block present");
+    let ar = cfg.review().expect("review block present");
     assert_eq!(ar.engine, ReviewEngine::Oci);
 }
 
@@ -56,7 +64,7 @@ fn explicit_oci_resolves() {
 fn in_process_resolves_and_needs_no_sandbox() {
     let cfg =
         load(&in_process_body("  engine: in_process\n")).expect("in_process loads without sandbox");
-    let ar = cfg.auto_review().expect("auto_review block present");
+    let ar = cfg.review().expect("review block present");
     assert_eq!(ar.engine, ReviewEngine::InProcess);
 }
 
@@ -65,7 +73,7 @@ fn in_process_without_sandbox_section_loads() {
     // Absent engine key = in_process default; no sandbox
     // section required (the requirement is OCI-scoped).
     let cfg = load(&in_process_body("")).expect("absent engine key loads without sandbox");
-    let ar = cfg.auto_review().expect("auto_review block present");
+    let ar = cfg.review().expect("review block present");
     assert_eq!(ar.engine, ReviewEngine::InProcess);
 }
 
@@ -74,8 +82,8 @@ fn legacy_executor_mode_key_rejected_with_oci_engine() {
     let err = load(
         "state_dir: \"__TMP__/state\"\n\
          executor_mode: trusted_host\n\
-         auto_review:\n\
-         \x20 enabled: true\n\
+         review:\n\
+         \
          \x20 engine: oci\n",
     )
     .expect_err("legacy executor_mode key must be intercepted");
@@ -99,7 +107,7 @@ fn unknown_engine_value_is_hard_error() {
     let err = load(&oci_body("  engine: banana\n")).expect_err("unknown engine must fail");
     match &err {
         CaduceusError::Config(msg) => {
-            assert!(msg.contains("auto_review.engine"), "error: {msg:?}");
+            assert!(msg.contains("review.engine"), "error: {msg:?}");
             assert!(msg.contains("banana"), "error: {msg:?}");
         }
         other => panic!("expected CaduceusError::Config; got: {other:?}"),
@@ -112,7 +120,7 @@ fn min_display_confidence_resolution_and_range() {
     // gate-decided findings are all ≥40, so only rare
     // gate-exempt sub-40 rows collapse).
     let cfg = load(&oci_body("")).expect("config loads");
-    let ar = cfg.auto_review().expect("auto_review block present");
+    let ar = cfg.review().expect("review block present");
     assert_eq!(ar.min_display_confidence, Some(40));
 
     for (line, want) in [
@@ -122,7 +130,7 @@ fn min_display_confidence_resolution_and_range() {
         ("  min_display_confidence: 100\n", Some(100)),
     ] {
         let cfg = load(&oci_body(line)).expect("config loads");
-        let ar = cfg.auto_review().expect("auto_review block present");
+        let ar = cfg.review().expect("review block present");
         assert_eq!(ar.min_display_confidence, want, "line: {line:?}");
     }
 

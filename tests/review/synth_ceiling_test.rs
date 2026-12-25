@@ -1772,14 +1772,14 @@ async fn l5_finder_plus_verifier_crossing_skips_synth() {
 }
 
 fn set_review_token_ceiling(h: &mut Harness, token_ceiling: u64) {
-    h.cfg.auto_review = Some(caduceus::infra::config::AutoReviewConfig {
+    h.cfg.review = Some(caduceus::infra::config::ReviewConfig {
+        instruction: String::new(),
         show_spend: false,
         tool_batching: false,
         coverage_token_nudge: false,
         saturation_clean_exit_guard: false,
         checks_enabled: true,
         min_display_confidence: None,
-        enabled: true,
         draft_pull_requests: false,
         rerun_command: "/caduceus review".to_string(),
         fork_policy: None,
@@ -1894,7 +1894,7 @@ async fn review_token_ceiling_crossed_mid_call_still_publishes() {
 
 #[tokio::test]
 async fn default_review_token_ceiling_leaves_gate_running() {
-    // No auto_review block: the resolved ceiling is the 6M
+    // No review block: the resolved ceiling is the 6M
     // recommended-preset default, far above the 1000 tier cap,
     // so finder spend of 100 stays below both ceilings and the
     // verifier launches normally.

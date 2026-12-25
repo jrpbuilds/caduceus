@@ -24,7 +24,7 @@
 //! with the resolvers injected — the quarantine resolver seam is
 //! identical to the one `tick()` wires.
 
-use caduceus::config::{AutoReviewConfig, ForkPolicy, PublicationMode};
+use caduceus::config::{ForkPolicy, PublicationMode, ReviewConfig};
 use caduceus::infra::logging::build_test_subscriber;
 use caduceus::meta::TickOutcome;
 use caduceus::review::{PublicationState, Verdict};
@@ -81,14 +81,14 @@ async fn fork_review_lifecycle_end_to_end() {
     let repo = h.repository();
 
     // Trust policy: the repo opts INTO fork PR review.
-    h.cfg.auto_review = Some(AutoReviewConfig {
+    h.cfg.review = Some(ReviewConfig {
+        instruction: String::new(),
         show_spend: false,
         tool_batching: false,
         coverage_token_nudge: false,
         saturation_clean_exit_guard: false,
         checks_enabled: true,
         min_display_confidence: None,
-        enabled: true,
         draft_pull_requests: false,
         rerun_command: "/caduceus review".to_string(),
         fork_policy: Some(ForkPolicy {

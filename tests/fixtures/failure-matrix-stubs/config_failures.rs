@@ -18,18 +18,16 @@ pub const INVALID_CONFIG_NO_CADUCEUS: &str = "some_other_key: 42\n";
 /// so the daemon must reject it with a config error (the P6-4
 /// migration intercept; the error returned is `Config(String)`).
 pub const UNACKNOWLEDGED_CONTAINMENT_YAML: &str = r##"
-caduceus:
-  state_dir: "/tmp/test"
-  api_base: "http://localhost:0"
-  dry_run: true
-  executor_mode: "trusted_host"
+state_dir: "/tmp/test"
+api_base: "http://localhost:0"
+dry_run: true
+executor_mode: "trusted_host"
 "##;
 
 /// YAML with a valid `caduceus:` block but no
 /// `github_token`, so token resolution must fail.
 pub const MISSING_TOKEN_YAML: &str = r##"
-caduceus:
-  state_dir: "/tmp/test"
-  api_base: "http://localhost:0"
-  dry_run: true
+state_dir: "/tmp/test"
+api_base: "http://localhost:0"
+dry_run: true
 "##;

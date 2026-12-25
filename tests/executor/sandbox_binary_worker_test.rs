@@ -414,16 +414,16 @@ fn resolved_engine_kind_derives_from_single_oci_token() {
         format!(
             "state_dir: \"{}/state\"\n\
              watched_repos: [\"owner/repo\"]\n\
-             auto_review:\n\
-             \x20 enabled: true\n\
+             review:\n\
+             \
              \x20 engine: in_process\n",
             dir.path().display()
         ),
     )
     .expect("write config");
-    cfg.auto_review = Config::load_from(&path)
+    cfg.review = Config::load_from(&path)
         .expect("in_process config loads")
-        .auto_review;
+        .review;
     assert_eq!(
         resolved_engine_kind(&cfg),
         "in_process",

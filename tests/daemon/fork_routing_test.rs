@@ -6,7 +6,7 @@
 //! - a denied fork keeps the `RowAction::SkipFork` and the
 //!   exact `review_skipped_fork_unsupported` event payload
 //!   (byte-for-byte regression);
-//! - an ALLOWED fork (its slug in `auto_review.fork_policy.
+//! - an ALLOWED fork (its slug in `review.fork_policy.
 //!   allow_fork_prs`) routes to `RowAction::AdmitFork { head_repo }`
 //!   — the quarantine-fetch admission path;
 //! - the allow-list is an exact per-repo opt-in: only the listed slug
@@ -17,7 +17,7 @@ use std::future::Future;
 use std::path::Path;
 use std::pin::Pin;
 
-use caduceus::config::{AutoReviewConfig, Config, ForkPolicy, PublicationMode};
+use caduceus::config::{Config, ForkPolicy, PublicationMode, ReviewConfig};
 use caduceus::daemon::tick::review_discovery::{
     classify_discovery_row_for_tests, poll_review_step_for_tests, HeldShas, RowAction,
 };
@@ -56,16 +56,16 @@ fn pr_row(head_repo: Option<&str>, base_repo: Option<&str>) -> serde_json::Value
     row
 }
 
-/// An `auto_review` config with a `fork_policy` allow-list.
-fn ar_config(allow_fork_prs: &[&str]) -> AutoReviewConfig {
-    AutoReviewConfig {
+/// An `review` config with a `fork_policy` allow-list.
+fn ar_config(allow_fork_prs: &[&str]) -> ReviewConfig {
+    ReviewConfig {
+        instruction: String::new(),
         show_spend: false,
         tool_batching: false,
         coverage_token_nudge: false,
         saturation_clean_exit_guard: false,
         checks_enabled: true,
         min_display_confidence: None,
-        enabled: true,
         draft_pull_requests: false,
         rerun_command: "/caduceus review".to_string(),
         fork_policy: Some(ForkPolicy {
@@ -85,20 +85,20 @@ fn ar_config(allow_fork_prs: &[&str]) -> AutoReviewConfig {
     }
 }
 
-/// Config with `auto_review` enabled and discovery pointed at the
+/// Config with `review` enabled and discovery pointed at the
 /// wiremock base (fork_adversarial_test.rs::discovery_config shape).
 fn discovery_config(root: &Path, api_base: &str) -> Config {
     let mut cfg = Config::test_defaults(root);
     cfg.api_base = api_base.to_string();
     cfg.watched_repos = vec!["owner/r".to_string()];
-    cfg.auto_review = Some(AutoReviewConfig {
+    cfg.review = Some(ReviewConfig {
+        instruction: String::new(),
         show_spend: false,
         tool_batching: false,
         coverage_token_nudge: false,
         saturation_clean_exit_guard: false,
         checks_enabled: true,
         min_display_confidence: None,
-        enabled: true,
         draft_pull_requests: false,
         rerun_command: "/caduceus review".to_string(),
         fork_policy: None,

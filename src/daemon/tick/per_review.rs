@@ -258,7 +258,7 @@ pub(crate) async fn handle_review_infra_or_retry(
         let error_text = err.to_string();
         emit_execution_failed(guard.target(), &run_id, &error_text);
         let new_phase = guard
-            .finish_retry(&error_text, cfg.max_retries_per_issue)
+            .finish_retry(&error_text, cfg.max_attempts_per_review)
             .await?;
         if new_phase == ReviewPhase::Queued {
             emit_retry_scheduled(guard.target(), &run_id);
@@ -357,12 +357,11 @@ pub(crate) async fn run_review_claim(
         return handle_review_infra_or_retry(cfg, guard, &err, class).await;
     }
 
-    // Phase 1 wiring: `auto_review.engine: in_process` runs the
+    // `review.engine: in_process` runs the
     // static engine in-tick over the bare mirror (no worktree,
     // no worker). PR fetch/gone routing above is shared; the
     // `oci` path below is byte-identical to the shipped flow.
-    if cfg.auto_review().map(|ar| ar.engine) == Some(crate::infra::config::ReviewEngine::InProcess)
-    {
+    if cfg.review().map(|ar| ar.engine) == Some(crate::infra::config::ReviewEngine::InProcess) {
         return run_review_claim_in_process(
             cfg,
             services,
@@ -541,7 +540,7 @@ pub(crate) async fn run_review_claim(
         // is an extension seam.
         repo_context: "",
         discussion: &discussion,
-        worker_instruction: cfg.worker_instruction.as_str(),
+        instruction: cfg.review().map(|r| r.instruction.as_str()).unwrap_or(""),
     };
     let prompt = match build_review_prompt(&prompt_input) {
         Ok(ReviewPromptOutcome::Bounded { prompt }) => prompt,
@@ -596,7 +595,7 @@ pub(crate) async fn run_review_claim(
     let (spec_cancel, merge_watch) = if cancel_merged {
         let run_cancel = cancellation.child_token();
         let interval_secs = cfg
-            .auto_review()
+            .review()
             .map(|ar| ar.merge_poll_interval_seconds)
             .unwrap_or(crate::infra::config::DEFAULT_MERGE_POLL_INTERVAL_SECONDS);
         let watch = super::merge_watch::spawn(
@@ -1041,7 +1040,7 @@ async fn finish_zero_ok_partial(
     if class.counts_against_retry_budget() {
         emit_execution_failed(target, run_id, degraded_text);
         let new_phase = guard
-            .finish_retry(degraded_text, cfg.max_retries_per_issue)
+            .finish_retry(degraded_text, cfg.max_attempts_per_review)
             .await?;
         if new_phase == ReviewPhase::Queued {
             emit_retry_scheduled(target, run_id);
@@ -1115,7 +1114,7 @@ async fn run_review_claim_in_process(
     // a base-URL/config fault is terminal-classified here, so
     // a bad value fails once instead of re-running prep on
     // every infra requeue. Per-request timeout is the D5 code
-    // constant; the run deadline below is worker_timeout_seconds.
+    // constant; the run deadline below is run_timeout_seconds.
     let chat_client = Arc::new(
         match crate::llm::client::ReqwestChatClient::new(
             &cfg.llm,
@@ -1206,7 +1205,7 @@ async fn run_review_claim_in_process(
     // finishes skip instead of recording history.
     let mut merge_watch = if crate::infra::config::cancel_on_merge(&cfg) {
         let interval_secs = cfg
-            .auto_review()
+            .review()
             .map(|ar| ar.merge_poll_interval_seconds)
             .unwrap_or(crate::infra::config::DEFAULT_MERGE_POLL_INTERVAL_SECONDS);
         Some(super::merge_watch::spawn(
@@ -1372,16 +1371,16 @@ async fn run_review_claim_in_process(
         &EngineInputs {
             voice_cfg: &cfg,
             secret: cfg.llm.api_key.clone(),
-            instruction: (!cfg.worker_instruction.trim().is_empty())
-                .then(|| cfg.worker_instruction.clone()),
+            instruction: cfg
+                .review()
+                .and_then(|r| (!r.instruction.trim().is_empty()).then(|| r.instruction.clone())),
             model,
             verifier_model,
             cancel: Some(run_cancel),
             use_tools: true,
             budgets: loop_budgets_for_prep(
                 &prep,
-                std::time::Instant::now()
-                    + std::time::Duration::from_secs(cfg.worker_timeout_seconds),
+                std::time::Instant::now() + std::time::Duration::from_secs(cfg.run_timeout_seconds),
                 crate::infra::config::review_budget_preset(&cfg),
                 &crate::infra::config::review_expert_limits(&cfg),
             ),
@@ -1637,7 +1636,7 @@ async fn run_review_claim_oci_binary(
     // mid-run cancels the container promptly.
     let mut merge_watch = if crate::infra::config::cancel_on_merge(&cfg) {
         let interval_secs = cfg
-            .auto_review()
+            .review()
             .map(|ar| ar.merge_poll_interval_seconds)
             .unwrap_or(crate::infra::config::DEFAULT_MERGE_POLL_INTERVAL_SECONDS);
         Some(super::merge_watch::spawn(
@@ -1780,7 +1779,7 @@ async fn run_review_claim_oci_binary(
     // is never serialized (C1 omit-and-disclose).
     let budgets = loop_budgets_for_prep(
         &prep,
-        std::time::Instant::now() + std::time::Duration::from_secs(cfg.worker_timeout_seconds),
+        std::time::Instant::now() + std::time::Duration::from_secs(cfg.run_timeout_seconds),
         crate::infra::config::review_budget_preset(&cfg),
         &crate::infra::config::review_expert_limits(&cfg),
     );
@@ -1811,8 +1810,9 @@ async fn run_review_claim_oci_binary(
         voice: crate::executor::oci_tail::WorkerVoiceWire {
             forbidden_strings: cfg.comment_forbidden_strings.clone(),
         },
-        instruction: (!cfg.worker_instruction.trim().is_empty())
-            .then(|| cfg.worker_instruction.clone()),
+        instruction: cfg
+            .review()
+            .and_then(|r| (!r.instruction.trim().is_empty()).then(|| r.instruction.clone())),
         budgets: {
             let mut wire =
                 crate::executor::oci_tail::WorkerBudgetsWire::from_loop_budgets(&budgets);

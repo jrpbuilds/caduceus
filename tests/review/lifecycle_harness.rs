@@ -24,7 +24,7 @@ use std::pin::Pin;
 use std::process::Command;
 use std::sync::Arc;
 
-use caduceus::config::{AutoReviewConfig, Config, PublicationMode};
+use caduceus::config::{Config, PublicationMode, ReviewConfig};
 use caduceus::executor::{Executor, ExecutorOutcome, ExecutorSpec, SupervisorOutcome};
 use caduceus::github::{Client, HttpCache};
 use caduceus::meta::TickOutcome;
@@ -376,14 +376,14 @@ impl LifecycleHarness {
         let mut cfg = Config::test_defaults(&root);
         cfg.api_base = gh.uri();
         cfg.watched_repos = vec!["owner/r".to_string()];
-        cfg.auto_review = Some(AutoReviewConfig {
+        cfg.review = Some(ReviewConfig {
+            instruction: String::new(),
             show_spend: false,
             tool_batching: false,
             coverage_token_nudge: false,
             saturation_clean_exit_guard: false,
             checks_enabled: true,
             min_display_confidence: None,
-            enabled: true,
             draft_pull_requests: false,
             rerun_command: "/caduceus review".to_string(),
             fork_policy: None,

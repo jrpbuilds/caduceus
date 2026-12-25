@@ -132,7 +132,7 @@ pub fn binary_worker_mode(cfg: &Config) -> bool {
 /// provenance consumes this same derivation rather than a second
 /// mode flag.
 pub fn review_executed_via_oci(cfg: &Config) -> bool {
-    cfg.auto_review().map(|ar| ar.engine) != Some(crate::infra::config::ReviewEngine::InProcess)
+    cfg.review().map(|ar| ar.engine) != Some(crate::infra::config::ReviewEngine::InProcess)
         && binary_worker_mode(cfg)
 }
 
@@ -155,8 +155,7 @@ pub fn review_executed_via_oci(cfg: &Config) -> bool {
 /// across layers, each layer deriving at its own seam,
 /// never a second derivation path within a layer.
 pub fn resolved_engine_kind(cfg: &Config) -> &'static str {
-    if cfg.auto_review().map(|ar| ar.engine) == Some(crate::infra::config::ReviewEngine::InProcess)
-    {
+    if cfg.review().map(|ar| ar.engine) == Some(crate::infra::config::ReviewEngine::InProcess) {
         "in_process"
     } else if binary_worker_mode(cfg) {
         "oci (binary worker)"

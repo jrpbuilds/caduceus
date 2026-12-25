@@ -1177,7 +1177,7 @@ fn load824_footer_cfg(seed: &CachedPricing, base_url: &str) -> Config {
     let body = format!(
         "state_dir: \"{}\"\n\
          sandbox:\n  image: caduceus-worker@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n\
-         auto_review:\n  usd_ceiling: 1.50\n",
+         review:\n  usd_ceiling: 1.50\n",
         state_dir.display()
     );
     std::fs::write(&path, body).expect("write config");
@@ -1218,7 +1218,7 @@ async fn footer_judged_usd_renders_from_fetched_only_meta() {
     // No `usd_rates` key anywhere: the cache seed is the only
     // possible rate source in this fixture.
     let cfg = load824_footer_cfg(&cache, &gateway.uri());
-    let ar = cfg.auto_review().expect("auto_review block");
+    let ar = cfg.review().expect("review block");
     for model in ["fake-model", "fake-verifier"] {
         assert!(
             matches!(

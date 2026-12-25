@@ -538,7 +538,7 @@ pub async fn finalize_review(
     // `parse_review_result_any`, and the v1 publish entrypoints
     // were deleted in P6-1b.
     let publication_mode = cfg
-        .auto_review()
+        .review()
         .map(|ar| ar.publication_mode)
         .unwrap_or(PublicationMode::Update);
     let (verdict, sticky_result, merge_commit_sha, lane_seed) = if matches!(
@@ -643,7 +643,7 @@ pub async fn finalize_review(
             publication_mode,
             repo_full_name: Some(&repo_full),
             show_spend: crate::infra::config::show_spend(cfg),
-            min_display_confidence: cfg.auto_review().and_then(|ar| ar.min_display_confidence),
+            min_display_confidence: cfg.review().and_then(|ar| ar.min_display_confidence),
         };
         let sticky = publish_v3(
             client,

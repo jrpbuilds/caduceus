@@ -1,4 +1,4 @@
-//! Matrix for `auto_review.publication_mode`:
+//! Matrix for `review.publication_mode`:
 //! absent => `update` (zero behavior change); all three values
 //! accepted; unknown value => hard error naming the field
 //! (the lesson).
@@ -18,13 +18,17 @@ fn load(body: &str) -> Result<Config, CaduceusError> {
 }
 
 fn config_body(mode_line: &str) -> String {
+    let block = if mode_line.is_empty() {
+        "review: {}\n".to_string()
+    } else {
+        format!("review:\n{mode_line}")
+    };
     format!(
         "state_dir: \"__TMP__/state\"\n\
          watched_repos: [\"owner/repo\"]\n\
          sandbox:\n\
          \x20 image: \"{VALID_IMAGE}\"\n\
-         auto_review:\n\
-         \x20 enabled: true\n{mode_line}"
+         {block}"
     )
 }
 
@@ -42,14 +46,14 @@ fn assert_rejected_with(body: &str, expected_fragment: &str) {
 #[test]
 fn absent_publication_mode_defaults_to_update() {
     let cfg = load(&config_body("")).expect("config loads");
-    let ar = cfg.auto_review().expect("auto_review block present");
+    let ar = cfg.review().expect("review block present");
     assert_eq!(ar.publication_mode, PublicationMode::Update);
 }
 
 #[test]
 fn explicit_update_value_resolves() {
     let cfg = load(&config_body("  publication_mode: update\n")).expect("config loads");
-    let ar = cfg.auto_review().expect("auto_review block present");
+    let ar = cfg.review().expect("review block present");
     assert_eq!(ar.publication_mode, PublicationMode::Update);
 }
 
@@ -59,14 +63,14 @@ fn update_notify_on_change_value_resolves() {
         "  publication_mode: update_notify_on_change\n",
     ))
     .expect("config loads");
-    let ar = cfg.auto_review().expect("auto_review block present");
+    let ar = cfg.review().expect("review block present");
     assert_eq!(ar.publication_mode, PublicationMode::UpdateNotifyOnChange);
 }
 
 #[test]
 fn new_comment_value_resolves() {
     let cfg = load(&config_body("  publication_mode: new_comment\n")).expect("config loads");
-    let ar = cfg.auto_review().expect("auto_review block present");
+    let ar = cfg.review().expect("review block present");
     assert_eq!(ar.publication_mode, PublicationMode::NewComment);
 }
 
@@ -74,7 +78,7 @@ fn new_comment_value_resolves() {
 fn unknown_value_is_a_hard_error_naming_the_field() {
     assert_rejected_with(
         &config_body("  publication_mode: banana\n"),
-        "auto_review.publication_mode",
+        "review.publication_mode",
     );
     assert_rejected_with(&config_body("  publication_mode: banana\n"), "banana");
 }

@@ -572,7 +572,7 @@ fn stored_cache_carries_current_schema_version() {
 // ---------- load-time resolution ----------
 
 fn load_with_cache(
-    auto_review_yaml: &str,
+    review_yaml: &str,
     finder: Option<&str>,
     verifier: Option<&str>,
     cache: Option<&CachedPricing>,
@@ -590,9 +590,9 @@ fn load_with_cache(
     let body = format!(
         "state_dir: \"{}\"\n\
          sandbox:\n  image: caduceus-worker@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n\
-         auto_review:\n{}",
+         review:\n{}",
         state_dir.display(),
-        auto_review_yaml
+        review_yaml
     );
     std::fs::write(&path, body).expect("write config");
     let env = RawEnv {
@@ -636,7 +636,7 @@ fn override_beats_fetched_and_fetched_fills_gap() {
         card(111, 2, 222),
         "fetch fills gap"
     );
-    let ar = cfg.auto_review().expect("block");
+    let ar = cfg.review().expect("block");
     assert_eq!(
         ar.usd_rate_sources.get("finder-model"),
         Some(&UsdRateSource::Override)
@@ -667,7 +667,7 @@ fn stale_cache_still_resolves_with_ceiling() {
         Some(&cache),
     )
     .expect("stale cache binds under a ceiling");
-    let ar = cfg.auto_review().expect("block");
+    let ar = cfg.review().expect("block");
     assert_eq!(
         ar.usd_rate_sources.get("finder-model"),
         Some(&UsdRateSource::Stale {
@@ -700,7 +700,7 @@ fn ceiling_unresolvable_refuses_naming_the_model() {
         "verifier refusal also named, got: {msg}"
     );
     assert!(
-        msg.contains("add an auto_review.usd_rates override entry for 'unpriced-finder'"),
+        msg.contains("add a review.usd_rates override entry for 'unpriced-finder'"),
         "remedy: override entry, got: {msg}"
     );
     assert!(
@@ -719,9 +719,14 @@ fn ceiling_unset_unresolvable_fails_open() {
     // unrelated TrustedHost containment validation; the
     // fail-open assertions below are about ceiling-gated
     // rate coverage, not the enabled flag.
-    let cfg = load_with_cache("  enabled: false\n", Some("unpriced-finder"), None, None)
-        .expect("ceiling unset fails open");
-    let ar = cfg.auto_review().expect("block");
+    let cfg = load_with_cache(
+        "  draft_pull_requests: false\n",
+        Some("unpriced-finder"),
+        None,
+        None,
+    )
+    .expect("ceiling unset fails open");
+    let ar = cfg.review().expect("block");
     assert!(!ar.usd_rates.contains_key("unpriced-finder"));
     assert!(!ar.usd_rate_sources.contains_key("unpriced-finder"));
 }
@@ -761,7 +766,7 @@ fn doctor_pricing_rows_render_sources() {
         "tierless override row carries no tiers suffix: {}",
         report.models[0].source
     );
-    // No auto_review block → no pricing section at all.
+    // No review block → no pricing section at all.
     let bare = Config::test_defaults(Path::new("/nonexistent-pricing-root"));
     assert!(caduceus::readiness::usd_pricing_report(&bare).is_none());
 }
@@ -769,7 +774,7 @@ fn doctor_pricing_rows_render_sources() {
 // ---------- doctor rows: stale / unresolved / rendered (#824 AC3) ----------
 
 fn load_doctor824_cfg(
-    auto_review_yaml: &str,
+    review_yaml: &str,
     finder: Option<&str>,
     verifier: Option<&str>,
     cache: Option<&CachedPricing>,
@@ -785,9 +790,9 @@ fn load_doctor824_cfg(
     let body = format!(
         "state_dir: \"{}\"\n\
          sandbox:\n  image: caduceus-worker@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n\
-         auto_review:\n{}",
+         review:\n{}",
         state_dir.display(),
-        auto_review_yaml
+        review_yaml
     );
     std::fs::write(&path, body).expect("write config");
     let env = RawEnv {
@@ -853,7 +858,7 @@ async fn doctor_pricing_rows_stale_and_unresolved() {
     // Verifier env unset falls back to the finder model, so
     // both rows name ghost-finder.
     let (_dir, cfg) = load_doctor824_cfg(
-        "  enabled: false\n",
+        "  draft_pull_requests: false\n",
         Some("ghost-finder"),
         None,
         None,
@@ -870,7 +875,7 @@ async fn doctor_pricing_rows_stale_and_unresolved() {
     // Not configured: stage models cleared post-load (pure
     // report function) → not-configured rows, no model ids.
     let (_dir, mut bare) = load_doctor824_cfg(
-        "  enabled: false\n",
+        "  draft_pull_requests: false\n",
         Some("ghost-finder"),
         None,
         None,
@@ -899,7 +904,7 @@ async fn doctor_rendered_pricing_lines() {
     // Unresolved fail-open doctor view: exact rendered line
     // naming the model.
     let (_dir, cfg) = load_doctor824_cfg(
-        "  enabled: false\n",
+        "  draft_pull_requests: false\n",
         Some("ghost-finder"),
         None,
         None,
@@ -966,7 +971,7 @@ async fn tick_refresh_fetches_stale_cache_and_keeps_it_on_failure() {
         let body = format!(
             "state_dir: \"{}\"\n\
              sandbox:\n  image: caduceus-worker@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n\
-             auto_review:\n  usd_ceiling: 1.50\n  usd_rates:\n    \
+             review:\n  usd_ceiling: 1.50\n  usd_rates:\n    \
              finder-model: {{ input: \"0.30\", cache_read: \"0.006\", output: \"1.20\" }}\n",
             state_dir.display()
         );
@@ -1048,7 +1053,7 @@ async fn tick_refresh_applies_fetched_cards_to_in_memory_map() {
     let body = format!(
         "state_dir: \"{}\"\n\
          sandbox:\n  image: caduceus-worker@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n\
-         auto_review:\n  usd_ceiling: 1.50\n",
+         review:\n  usd_ceiling: 1.50\n",
         state_dir.display()
     );
     std::fs::write(&config_path, body).expect("write config");
@@ -1063,7 +1068,7 @@ async fn tick_refresh_applies_fetched_cards_to_in_memory_map() {
         Some(&card(1, 1, 1))
     );
     assert_eq!(
-        cfg.auto_review()
+        cfg.review()
             .expect("ar")
             .usd_rate_sources
             .get("finder-model"),
@@ -1099,7 +1104,7 @@ async fn tick_refresh_applies_fetched_cards_to_in_memory_map() {
         Some(&card(500_000_000, 8_000_000, 1_400_000_000))
     );
     assert!(matches!(
-        cfg.auto_review()
+        cfg.review()
             .expect("ar")
             .usd_rate_sources
             .get("finder-model"),
@@ -1130,7 +1135,7 @@ async fn load_fetches_catalog_when_stage_model_unresolvable() {
     let body = format!(
         "state_dir: \"{}\"\n\
          sandbox:\n  image: caduceus-worker@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n\
-         auto_review:\n  usd_ceiling: 1.50\n",
+         review:\n  usd_ceiling: 1.50\n",
         state_dir.display()
     );
     std::fs::write(&path, body).expect("write config");
@@ -1155,7 +1160,7 @@ async fn load_fetches_catalog_when_stage_model_unresolvable() {
         Some(&card(500_000_000, 8_000_000, 1_400_000_000))
     );
     assert!(matches!(
-        cfg.auto_review()
+        cfg.review()
             .expect("ar")
             .usd_rate_sources
             .get("finder-model"),
@@ -1184,7 +1189,7 @@ async fn tick_refresh_persist_failure_applies_fetched_and_throttles() {
     let body = format!(
         "state_dir: \"{}\"\n\
          sandbox:\n  image: caduceus-worker@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n\
-         auto_review:\n  usd_ceiling: 1.50\n",
+         review:\n  usd_ceiling: 1.50\n",
         state_dir.display()
     );
     std::fs::write(&config_path, body).expect("write config");
@@ -1267,7 +1272,7 @@ fn load_ceiling_only(
     let body = format!(
         "state_dir: \"{}\"\n\
          sandbox:\n  image: caduceus-worker@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n\
-         auto_review:\n  usd_ceiling: 1.50\n",
+         review:\n  usd_ceiling: 1.50\n",
         state_dir.display()
     );
     std::fs::write(&config_path, body).expect("write config");
@@ -1318,8 +1323,13 @@ async fn load_startup_fetch_failure_still_refuses_naming_the_model() {
 #[serial_test::serial]
 async fn tick_refresh_without_ceiling_never_fetches() {
     reset_refresh_throttle_for_tests();
-    let mut cfg = load_with_cache("  enabled: false\n", Some("finder-model"), None, None)
-        .expect("ceiling-unset load");
+    let mut cfg = load_with_cache(
+        "  draft_pull_requests: false\n",
+        Some("finder-model"),
+        None,
+        None,
+    )
+    .expect("ceiling-unset load");
     let server = MockServer::start().await;
     Mock::given(method("GET"))
         .and(path("/v1/models"))
@@ -1639,7 +1649,7 @@ fn tiers_follow_override_fresh_stale_precedence() {
     .expect("stale tiered cache binds");
     let rates = review_usd_rates(&cfg).expect("rates");
     assert_eq!(rates["verifier-model"], tiered_verifier);
-    let ar = cfg.auto_review().expect("block");
+    let ar = cfg.review().expect("block");
     assert_eq!(
         ar.usd_rate_sources.get("verifier-model"),
         Some(&UsdRateSource::Stale {

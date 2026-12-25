@@ -4,7 +4,7 @@ use tracing::warn;
 
 use crate::github::ci_status::{fetch_ci_rollup, CiLookupError, CiRollup};
 use crate::github::Client;
-use crate::infra::config::AutoReviewConfig;
+use crate::infra::config::ReviewConfig;
 use crate::infra::error::CaduceusResult;
 use crate::review::RepositoryId;
 use crate::state::review::ReviewStore;
@@ -43,7 +43,7 @@ pub(super) enum CiGateOutcome {
 pub(super) async fn apply_ci_gate(
     client: &Client,
     review_store: &ReviewStore,
-    ar: &AutoReviewConfig,
+    ar: &ReviewConfig,
     owner: &str,
     name: &str,
     repo: &str,

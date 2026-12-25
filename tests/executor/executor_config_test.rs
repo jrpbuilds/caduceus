@@ -49,7 +49,7 @@ fn sandbox_only_config_loads() {
 fn executor_mode_trusted_host_intercepted() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let mut raw = base_raw(&tmp);
-    raw.executor_mode = Some("trusted_host".to_string());
+    raw.executor_mode = Some(Some("trusted_host".to_string()));
     let err = Config::from_raw(raw, &ctx()).expect_err("trusted_host must be rejected");
     let msg = format!("{err:?}");
     assert!(
@@ -64,7 +64,7 @@ fn executor_mode_trusted_host_intercepted() {
 fn executor_mode_any_value_intercepted() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let mut raw = base_raw(&tmp);
-    raw.executor_mode = Some("oci".to_string());
+    raw.executor_mode = Some(Some("oci".to_string()));
     let err = Config::from_raw(raw, &ctx()).expect_err("executor_mode must be rejected");
     let msg = format!("{err:?}");
     assert!(
@@ -78,7 +78,7 @@ fn executor_mode_any_value_intercepted() {
 fn worker_command_intercepted() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let mut raw = base_raw(&tmp);
-    raw.worker_command = Some(vec!["python3".to_string(), "bridge.py".to_string()]);
+    raw.worker_command = Some(Some(vec!["python3".to_string(), "bridge.py".to_string()]));
     let err = Config::from_raw(raw, &ctx()).expect_err("worker_command must be rejected");
     let msg = format!("{err:?}");
     assert!(
@@ -93,7 +93,7 @@ fn worker_command_intercepted() {
 fn worker_env_allowlist_intercepted() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let mut raw = base_raw(&tmp);
-    raw.worker_env_allowlist = Some(vec!["FOO".to_string()]);
+    raw.worker_env_allowlist = Some(Some(vec!["FOO".to_string()]));
     let err = Config::from_raw(raw, &ctx()).expect_err("worker_env_allowlist must be rejected");
     let msg = format!("{err:?}");
     assert!(
@@ -108,7 +108,7 @@ fn worker_env_allowlist_intercepted() {
 fn reduced_containment_intercepted() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let mut raw = base_raw(&tmp);
-    raw.reduced_containment_acknowledged = Some(true);
+    raw.reduced_containment_acknowledged = Some(Some(true));
     let err = Config::from_raw(raw, &ctx()).expect_err("reduced_containment must be rejected");
     let msg = format!("{err:?}");
     assert!(

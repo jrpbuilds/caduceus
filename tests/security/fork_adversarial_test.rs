@@ -30,20 +30,20 @@ use fixtures::tempdir;
 
 const FORK_ROW: &str = include_str!("../fixtures/pr/fork.json");
 
-/// Config with `auto_review` enabled and discovery pointed at the
+/// Config with `review` enabled and discovery pointed at the
 /// wiremock base (review_discovery_test.rs::discovery_config shape).
 fn discovery_config(root: &Path, api_base: &str) -> Config {
     let mut cfg = Config::test_defaults(root);
     cfg.api_base = api_base.to_string();
     cfg.watched_repos = vec!["owner/r".to_string()];
-    cfg.auto_review = Some(caduceus::config::AutoReviewConfig {
+    cfg.review = Some(caduceus::config::ReviewConfig {
+        instruction: String::new(),
         show_spend: false,
         tool_batching: false,
         coverage_token_nudge: false,
         saturation_clean_exit_guard: false,
         checks_enabled: true,
         min_display_confidence: None,
-        enabled: true,
         draft_pull_requests: false,
         rerun_command: "/caduceus review".to_string(),
         fork_policy: None,

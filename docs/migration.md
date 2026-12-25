@@ -54,7 +54,7 @@ investigation entries on first open. See
 Note any entry whose ticket type is `investigation` — the upgrade
 will terminate and archive those rows.
 3. **Remove `ticket_label_investigation`** from config if present. That key now
-   fails load (`unknown field`). Use `auto_review:` for PR review instead.
+   fails load (`unknown field`). Use `review:` for PR review instead.
 
 ### What happens at first open
 

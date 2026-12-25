@@ -35,7 +35,7 @@ exposes internal tools, credentials, or other sensitive information through the
 private contact above.
 
 Fork pull requests are skipped by default
-(`auto_review.fork_policy.allow_fork_prs` is empty). Operators may opt in per
+(`review.fork_policy.allow_fork_prs` is empty). Operators may opt in per
 watched base repo; allowed forks are reviewed from a throwaway quarantine clone
 so fork objects never enter the production mirror. Skips remain auditable
 (`review_skipped_fork_unsupported`, including PRs whose head repository is

@@ -326,14 +326,14 @@ async fn merged_pr_publishes_when_cancel_disabled() {
     let (client, cfg) = mock_client(&gh);
     let cfg = {
         let mut cfg = cfg;
-        cfg.auto_review = Some(caduceus::config::AutoReviewConfig {
+        cfg.review = Some(caduceus::config::ReviewConfig {
+            instruction: String::new(),
             show_spend: false,
             tool_batching: false,
             coverage_token_nudge: false,
             saturation_clean_exit_guard: false,
             checks_enabled: true,
             min_display_confidence: None,
-            enabled: true,
             draft_pull_requests: false,
             rerun_command: "/caduceus review".to_string(),
             fork_policy: None,
@@ -1725,19 +1725,19 @@ async fn generation_one_finalize_publishes_without_banner() {
 }
 
 // New-comment publication mode wiring — the finalizer reads
-// `publication_mode` from `cfg.auto_review()` and the publish branch +
+// `publication_mode` from `cfg.review()` and the publish branch +
 // banner suppression follow
 
-/// Clone `cfg` with `auto_review.publication_mode = NewComment`.
+/// Clone `cfg` with `review.publication_mode = NewComment`.
 fn new_comment_cfg(mut cfg: Config) -> Config {
-    cfg.auto_review = Some(caduceus::config::AutoReviewConfig {
+    cfg.review = Some(caduceus::config::ReviewConfig {
+        instruction: String::new(),
         show_spend: false,
         tool_batching: false,
         coverage_token_nudge: false,
         saturation_clean_exit_guard: false,
         checks_enabled: true,
         min_display_confidence: None,
-        enabled: true,
         draft_pull_requests: false,
         rerun_command: "/caduceus review".to_string(),
         fork_policy: None,
@@ -2063,7 +2063,7 @@ async fn native_v3_row_publishes_through_canonical_renderer() {
 // ---------------------------------------------------------------------------
 
 /// Clone `cfg` into the binary-worker shape: OCI executor, sandbox
-/// stanza with model + worker-key pass-env, and `auto_review.engine`
+/// stanza with model + worker-key pass-env, and `review.engine`
 /// set to `engine`.
 fn provenance_cfg(mut cfg: Config, engine: caduceus::config::ReviewEngine) -> Config {
     cfg.sandbox = Some(caduceus::config::SandboxConfig {
@@ -2090,14 +2090,14 @@ fn provenance_cfg(mut cfg: Config, engine: caduceus::config::ReviewEngine) -> Co
         reconcile_timeout_seconds: 60,
         reserved_host_disk_mb: 2048,
     });
-    cfg.auto_review = Some(caduceus::config::AutoReviewConfig {
+    cfg.review = Some(caduceus::config::ReviewConfig {
+        instruction: String::new(),
         show_spend: false,
         tool_batching: false,
         coverage_token_nudge: false,
         saturation_clean_exit_guard: false,
         checks_enabled: true,
         min_display_confidence: None,
-        enabled: true,
         draft_pull_requests: false,
         rerun_command: "/caduceus review".to_string(),
         fork_policy: None,
@@ -2258,7 +2258,7 @@ async fn in_process_run_keeps_bare_engine_provenance() {
 
 // ---------------------------------------------------------------------------
 // Spend persistence parity pin (display-audit option A): flipping
-// `auto_review.show_spend` changes only the published rendering —
+// `review.show_spend` changes only the published rendering —
 // the spend figures persisted in the capture file and the SQLite
 // history blob must be identical either way. One fabricated
 // spend-bearing native v3 run drives the real finalize
@@ -2394,17 +2394,17 @@ fn spend_pin_result() -> caduceus::review::ReviewResultV3 {
     }
 }
 
-/// `cfg` with the `auto_review` block present and only
+/// `cfg` with the `review` block present and only
 /// `show_spend` varied (the `provenance_cfg` literal shape).
 fn spend_pin_cfg(mut cfg: Config, show_spend: bool) -> Config {
-    cfg.auto_review = Some(caduceus::config::AutoReviewConfig {
+    cfg.review = Some(caduceus::config::ReviewConfig {
+        instruction: String::new(),
         show_spend,
         tool_batching: false,
         coverage_token_nudge: false,
         saturation_clean_exit_guard: false,
         checks_enabled: true,
         min_display_confidence: None,
-        enabled: true,
         draft_pull_requests: false,
         rerun_command: "/caduceus review".to_string(),
         fork_policy: None,

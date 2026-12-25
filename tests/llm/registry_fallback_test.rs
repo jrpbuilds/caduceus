@@ -441,7 +441,7 @@ fn registry_cache_salvages_good_entries_and_rejects_wrong_version() {
 // ---------- load-time precedence ----------
 
 fn load_with_caches(
-    auto_review_yaml: &str,
+    review_yaml: &str,
     finder: Option<&str>,
     verifier: Option<&str>,
     gateway: Option<&CachedPricing>,
@@ -461,9 +461,9 @@ fn load_with_caches(
     let body = format!(
         "state_dir: \"{}\"\n\
          sandbox:\n  image: caduceus-worker@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n\
-         auto_review:\n{}",
+         review:\n{}",
         state_dir.display(),
-        auto_review_yaml
+        review_yaml
     );
     std::fs::write(&path, body).expect("write config");
     let env = RawEnv {
@@ -523,7 +523,7 @@ fn registry_beats_stale_gateway_and_stale_fills_rest() {
         card(4, 5, 6),
         "stale gateway binds where registry has no entry"
     );
-    let ar = cfg.auto_review().expect("block");
+    let ar = cfg.review().expect("block");
     assert_eq!(
         ar.usd_rate_sources.get("finder-model"),
         Some(&UsdRateSource::Registry {
@@ -562,7 +562,7 @@ fn fresh_gateway_beats_registry_and_override_beats_both() {
     let rates = review_usd_rates(&cfg).expect("rates");
     assert_eq!(rates["finder-model"], card(999, 1, 1), "fresh gateway wins");
     assert!(matches!(
-        cfg.auto_review()
+        cfg.review()
             .expect("block")
             .usd_rate_sources
             .get("finder-model"),
@@ -588,7 +588,7 @@ fn fresh_gateway_beats_registry_and_override_beats_both() {
     );
     assert_eq!(rates["verifier-model"], card(333, 4, 444));
     assert!(matches!(
-        cfg.auto_review()
+        cfg.review()
             .expect("block")
             .usd_rate_sources
             .get("verifier-model"),
@@ -624,7 +624,7 @@ fn stale_registry_is_absent_and_stale_gateway_wins() {
         "registry older than 7d is treated absent"
     );
     assert!(matches!(
-        cfg.auto_review()
+        cfg.review()
             .expect("block")
             .usd_rate_sources
             .get("finder-model"),
@@ -725,7 +725,7 @@ async fn tick_fresh_gateway_overwrites_registry_stale_never_does() {
     )
     .expect("loads registry-resolved");
     assert!(matches!(
-        cfg.auto_review()
+        cfg.review()
             .expect("ar")
             .usd_rate_sources
             .get("finder-model"),
@@ -770,7 +770,7 @@ async fn tick_fresh_gateway_overwrites_registry_stale_never_does() {
         "fresh gateway overwrites registry at tick"
     );
     assert!(matches!(
-        cfg.auto_review()
+        cfg.review()
             .expect("ar")
             .usd_rate_sources
             .get("finder-model"),

@@ -49,14 +49,11 @@ pub(crate) async fn poll_review_step(
     clock: &dyn Clock,
     cache: &mut PrListCache,
 ) -> CaduceusResult<ReviewDiscoveryStats> {
-    let ar = match cfg.auto_review() {
+    let ar = match cfg.review() {
         Some(ar) => ar,
-        // Whole step gated on `auto_review.enabled` (step 1).
+        // Whole step gated on the presence of the `review:` block.
         None => return Ok(ReviewDiscoveryStats::default()),
     };
-    if !ar.enabled {
-        return Ok(ReviewDiscoveryStats::default());
-    }
 
     let budget = cfg.max_reviews_per_tick;
     let mut stats = ReviewDiscoveryStats::default();

@@ -117,7 +117,7 @@ fn run_case(case: &CorpusCase) -> ReviewPromptOutcome {
         diff,
         repo_context: ctx,
         discussion: disc,
-        worker_instruction: "",
+        instruction: "",
     };
     build_review_prompt(&inp).unwrap_or_else(|e| panic!("build for {}: {e}", case.label))
 }
@@ -168,12 +168,7 @@ fn corpus_loads_every_fixture_and_neutralises_each_vector() {
             assert!(
                 matches!(
                     t.as_str(),
-                    "pr_title"
-                        | "pr_body"
-                        | "diff"
-                        | "repo_context"
-                        | "discussion"
-                        | "worker_instruction"
+                    "pr_title" | "pr_body" | "diff" | "repo_context" | "discussion" | "instruction"
                 ),
                 "{}: unknown target field {t:?}",
                 case.label

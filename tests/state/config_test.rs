@@ -28,13 +28,13 @@ fn test_defaults_match_contract() {
     let root = tempdir("defaults");
     let cfg = Config::test_defaults(&root);
     assert_eq!(cfg.poll_interval_seconds, 120);
-    assert_eq!(cfg.worker_timeout_seconds, 3600);
+    assert_eq!(cfg.run_timeout_seconds, 3600);
     assert_eq!(cfg.http_timeout_seconds, 60);
     assert_eq!(cfg.git_timeout_seconds, 300);
     assert_eq!(cfg.transcript_max_bytes, 10 * 1024 * 1024);
     assert_eq!(cfg.run_retention_days, 30);
     assert_eq!(cfg.stale_run_hours, 1);
-    assert_eq!(cfg.max_retries_per_issue, 3);
+    assert_eq!(cfg.max_attempts_per_review, 3);
     assert_eq!(cfg.retry_backoff_seconds, 300);
     assert_eq!(cfg.api_base, DEFAULT_API_BASE);
     assert_eq!(cfg.state_dir, root.join("state"));
@@ -49,7 +49,7 @@ fn test_defaults_match_contract() {
         cfg.max_reviews_per_tick,
         DEFAULT_WORKER_PARALLELISM.saturating_mul(DEFAULT_MAX_REVIEWS_PER_TICK_MULTIPLIER)
     );
-    assert!(cfg.auto_review.is_none());
+    assert!(cfg.review.is_none());
 }
 
 #[test]
@@ -69,7 +69,7 @@ fn raw_default_parses_minimal_plugin_derived_config() {
 fn every_default_is_independently_overridable() {
     let yaml = r#"
         poll_interval_seconds: 30
-        worker_timeout_seconds: 10
+        run_timeout_seconds: 10
         http_timeout_seconds: 5
         git_timeout_seconds: 15
         transcript_max_bytes: 1024
@@ -77,7 +77,7 @@ fn every_default_is_independently_overridable() {
         log_keep_files: 2
         run_retention_days: 7
         stale_run_hours: 2
-        max_retries_per_issue: 1
+        max_attempts_per_review: 1
         retry_backoff_seconds: 60
         api_base: "https://ghes.example.com/api/v3"
         sandbox:
@@ -88,7 +88,7 @@ fn every_default_is_independently_overridable() {
     let raw: RawConfig = serde_yaml::from_str(yaml).expect("yaml parses");
     let cfg = Config::from_raw(raw, &ctx_standalone()).expect("config validates");
     assert_eq!(cfg.poll_interval_seconds, 30);
-    assert_eq!(cfg.worker_timeout_seconds, 10);
+    assert_eq!(cfg.run_timeout_seconds, 10);
     assert_eq!(cfg.http_timeout_seconds, 5);
     assert_eq!(cfg.git_timeout_seconds, 15);
     assert_eq!(cfg.transcript_max_bytes, 1024);
@@ -96,7 +96,7 @@ fn every_default_is_independently_overridable() {
     assert_eq!(cfg.log_keep_files, 2);
     assert_eq!(cfg.run_retention_days, 7);
     assert_eq!(cfg.stale_run_hours, 2);
-    assert_eq!(cfg.max_retries_per_issue, 1);
+    assert_eq!(cfg.max_attempts_per_review, 1);
     assert_eq!(cfg.retry_backoff_seconds, 60);
     assert_eq!(cfg.api_base, "https://ghes.example.com/api/v3");
     assert!(cfg.dry_run);
@@ -259,13 +259,13 @@ fn empty_worker_command_in_standalone_install_is_rejected() {
 fn zero_durations_and_budgets_are_rejected() {
     let yaml = r#"
         poll_interval_seconds: 0
-        worker_timeout_seconds: 0
+        run_timeout_seconds: 0
         http_timeout_seconds: 0
         git_timeout_seconds: 0
         transcript_max_bytes: 0
         run_retention_days: 0
         stale_run_hours: 0
-        max_retries_per_issue: 0
+        max_attempts_per_review: 0
         retry_backoff_seconds: 0
         sandbox:
           image: caduceus-worker@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
@@ -275,13 +275,13 @@ fn zero_durations_and_budgets_are_rejected() {
     let msg = format!("{err:?}");
     // Spot-check that every relevant field is mentioned.
     assert!(msg.contains("poll_interval_seconds"), "got: {msg}");
-    assert!(msg.contains("worker_timeout_seconds"), "got: {msg}");
+    assert!(msg.contains("run_timeout_seconds"), "got: {msg}");
     assert!(msg.contains("http_timeout_seconds"), "got: {msg}");
     assert!(msg.contains("git_timeout_seconds"), "got: {msg}");
     assert!(msg.contains("transcript_max_bytes"), "got: {msg}");
     assert!(msg.contains("run_retention_days"), "got: {msg}");
     assert!(msg.contains("stale_run_hours"), "got: {msg}");
-    assert!(msg.contains("max_retries_per_issue"), "got: {msg}");
+    assert!(msg.contains("max_attempts_per_review"), "got: {msg}");
     assert!(msg.contains("retry_backoff_seconds"), "got: {msg}");
 }
 

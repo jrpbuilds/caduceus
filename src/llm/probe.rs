@@ -716,7 +716,7 @@ async fn probe_model(
 /// Run the full probe for the configured model(s).
 ///
 /// `engine_in_process` is the CLI-layer extraction of
-/// `auto_review.engine == in_process`; the probe is meaningless
+/// `review.engine == in_process`; the probe is meaningless
 /// under the OCI engine and reports a config fault (exit 2, zero
 /// sends) there. `base_delay` is the retry backoff base for the
 /// per-tier clients (production default; tests pass zero).

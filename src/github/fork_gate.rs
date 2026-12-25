@@ -7,7 +7,7 @@
 //! them into the discovery loop.
 //!
 //! The operator opt-in
-//! `auto_review.fork_policy.allow_fork_prs` (default empty →
+//! `review.fork_policy.allow_fork_prs` (default empty →
 //! fail-closed). The predicate AND the skip event in this module are
 //! unchanged; the *routing site* in `review_discovery.rs` consults the
 //! policy: an allowed fork's row bypasses the skip and enters the

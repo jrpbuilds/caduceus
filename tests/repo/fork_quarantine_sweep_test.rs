@@ -13,7 +13,7 @@ use std::process::Command;
 use std::sync::Arc;
 
 use caduceus::config::{
-    AutoReviewConfig, Config, LoadContext, PublicationMode, RawConfig, RawSandboxConfig,
+    Config, LoadContext, PublicationMode, RawConfig, RawSandboxConfig, ReviewConfig,
 };
 use caduceus::github::{Client, HttpCache};
 use caduceus::orchestration::SystemClock;
@@ -81,15 +81,15 @@ fn base_remote(root: &Path) -> (PathBuf, String) {
     (dir, commit)
 }
 
-fn ar_config() -> AutoReviewConfig {
-    AutoReviewConfig {
+fn ar_config() -> ReviewConfig {
+    ReviewConfig {
+        instruction: String::new(),
         show_spend: false,
         tool_batching: false,
         coverage_token_nudge: false,
         saturation_clean_exit_guard: false,
         checks_enabled: true,
         min_display_confidence: None,
-        enabled: true,
         draft_pull_requests: false,
         rerun_command: "/caduceus review".to_string(),
         fork_policy: None,
@@ -110,7 +110,6 @@ fn ar_config() -> AutoReviewConfig {
 fn tick_cfg(base: &Path, api_base: &str) -> Config {
     let raw = RawConfig {
         state_dir: Some(base.join("state")),
-        workdir_base: Some(base.to_path_buf()),
         watched_repos: Some(vec!["owner/r".to_string()]),
         sandbox: Some(RawSandboxConfig {
             image: Some("caduceus-worker@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string()),
@@ -122,8 +121,9 @@ fn tick_cfg(base: &Path, api_base: &str) -> Config {
         ..Default::default()
     };
     let mut cfg = Config::from_raw(raw, &ctx).expect("config");
+    cfg.workdir_base = base.to_path_buf();
     cfg.api_base = api_base.to_string();
-    cfg.auto_review = Some(ar_config());
+    cfg.review = Some(ar_config());
     cfg.repo_storage_root = base.join("repos");
     cfg.git_timeout_seconds = 30;
     cfg

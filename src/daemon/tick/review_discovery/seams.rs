@@ -5,7 +5,7 @@ use std::sync::Mutex;
 use crate::daemon::orchestration::{Clock, SystemClock};
 use crate::daemon::tick::pr_surface::PrListCache;
 use crate::github::Client;
-use crate::infra::config::{AutoReviewConfig, Config};
+use crate::infra::config::{Config, ReviewConfig};
 use crate::infra::error::CaduceusResult;
 use crate::repo::mirror::BareMirror;
 use crate::review::RepositoryId;
@@ -85,7 +85,7 @@ pub async fn poll_review_step_for_tests_with_surface(
 /// as `classify_discovery_row`.
 pub fn classify_discovery_row_for_tests(
     row: &crate::github::pr::PullRequestDetail,
-    ar: &AutoReviewConfig,
+    ar: &ReviewConfig,
     held: &HeldShas,
 ) -> RowDecision {
     classify_discovery_row(row, ar, held)

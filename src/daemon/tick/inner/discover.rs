@@ -97,13 +97,13 @@ pub(super) async fn review_discovery_and_finalize(
     Option<Arc<crate::state::review::ReviewStore>>,
 ) {
     // 5.5. Auto Review PR discovery + admission.
-    //      Runs only when `auto_review.enabled` (and not in dry run).
+    //      Runs only when a `review:` block is present (and not in dry run).
     //      Per-repo failures log-and-continue; a step-level error is
     //      classified, logged, and folded into the tick's final
     //      `last_error` / `http_status` — the drain below ALWAYS runs
     //      (AC2/AC3). Never returns early.
     let mut pr_step_error: Option<CaduceusError> = None;
-    let ar_enabled = cfg.auto_review().map(|ar| ar.enabled).unwrap_or(false);
+    let ar_enabled = cfg.review().is_some();
     let mut review_store_open: Option<Result<crate::state::review::ReviewStore, CaduceusError>> =
         None;
     if ar_enabled && !cfg.dry_run {
@@ -237,7 +237,7 @@ pub(super) async fn review_discovery_and_finalize(
 
     // 5.6. Review publication finalization poll:
     // resume-safe FSM for the sticky PR comment. Runs only
-    //      when `auto_review.enabled` (and not in dry run), after PR
+    //      when a `review:` block is present (and not in dry run), after PR
     //      discovery. Per-entry failures are logged + counted inside
     //      the poll (isolation mirrors); the tick NEVER returns
     //      early — the drain below always runs.

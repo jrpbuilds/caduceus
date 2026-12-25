@@ -258,7 +258,7 @@ pub struct ReadinessReport {
     pub tick_freshness: Option<TickFreshnessReport>,
     /// Per-stage-model USD rate provenance (config override /
     /// gateway fetch / stale cache / unresolved); present only
-    /// when an `auto_review` block is configured. Informational
+    /// when a `review` block is configured. Informational
     /// like the canary and never part of the verdict.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usd_pricing: Option<UsdPricingReport>,
@@ -330,12 +330,12 @@ pub(super) fn processor_log_status(cfg: &Config) -> Option<ProcessorLogStatus> {
 /// USD pricing-source rows for doctor: per stage model, where
 /// its rate card resolved at load (override / fetched /
 /// registry / stale / unresolved). Present only with an
-/// `auto_review` block.
+/// `review` block.
 /// Doctor seam (pub for the report builder pin): pure function
 /// of the resolved config + clock, no file or network access.
 pub fn usd_pricing_report(cfg: &Config) -> Option<UsdPricingReport> {
     use crate::infra::config::UsdRateSource;
-    let ar = cfg.auto_review()?;
+    let ar = cfg.review()?;
     let now = Utc::now().timestamp();
     let models = crate::infra::config::usd_stage_models(&cfg.llm)
         .into_iter()

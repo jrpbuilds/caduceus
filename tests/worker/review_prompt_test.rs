@@ -49,7 +49,7 @@ fn input<'a>(
         diff,
         repo_context: "",
         discussion: "",
-        worker_instruction: "",
+        instruction: "",
     }
 }
 
@@ -190,7 +190,7 @@ fn fence_injection_in_every_untrusted_field_is_neutralised() {
         diff: attack,
         repo_context: attack,
         discussion: attack,
-        worker_instruction: "",
+        instruction: "",
     };
     let prompt = prompt_of(build_review_prompt(&inp).expect("build"));
     // The baseline prompt with benign inputs has a fixed number of
@@ -227,7 +227,7 @@ fn none_valued_pr_fields_render_unknown_deterministically() {
 }
 
 #[test]
-fn worker_instruction_renders_between_schema_and_metadata() {
+fn instruction_renders_between_schema_and_metadata() {
     let t = target();
     let p = pr();
     let inp = ReviewPromptInput {
@@ -236,7 +236,7 @@ fn worker_instruction_renders_between_schema_and_metadata() {
         diff: "d",
         repo_context: "",
         discussion: "",
-        worker_instruction: "Focus on the parser.",
+        instruction: "Focus on the parser.",
     };
     let prompt = prompt_of(build_review_prompt(&inp).expect("build"));
     let pos = |needle: &str| {
@@ -255,7 +255,7 @@ fn worker_instruction_renders_between_schema_and_metadata() {
 }
 
 #[test]
-fn empty_worker_instruction_renders_no_section() {
+fn empty_instruction_renders_no_section() {
     let t = target();
     let p = pr();
     let prompt = prompt_of(build_review_prompt(&input(&t, &p, "d")).expect("build"));
@@ -326,7 +326,7 @@ fn over_budget_sections_truncate_deterministically() {
         diff: "d",
         repo_context: &"c".repeat(MAX_REVIEW_REPO_CONTEXT_BYTES + 100),
         discussion: &"m".repeat(MAX_REVIEW_DISCUSSION_BYTES + 100),
-        worker_instruction: "",
+        instruction: "",
     };
     let prompt = prompt_of(build_review_prompt(&inp).expect("build"));
     assert!(prompt.contains("[caduceus: repository context truncated"));
@@ -350,7 +350,7 @@ fn multibyte_truncation_lands_on_char_boundary() {
         diff: "d",
         repo_context: &"é".repeat(MAX_REVIEW_REPO_CONTEXT_BYTES / 2 + 50),
         discussion: "",
-        worker_instruction: "",
+        instruction: "",
     };
     // Must not panic; output stays valid UTF-8 by construction.
     let _ = prompt_of(build_review_prompt(&inp).expect("build"));
@@ -435,7 +435,7 @@ fn truncation_of_adversarial_input_stays_fence_safe() {
         diff: "d",
         repo_context: &attack,
         discussion: "",
-        worker_instruction: "",
+        instruction: "",
     };
     let prompt = prompt_of(build_review_prompt(&inp).expect("build"));
     let benign = prompt_of(build_review_prompt(&input(&t, &pr(), "d")).expect("build"));

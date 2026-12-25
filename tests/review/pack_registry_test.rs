@@ -198,7 +198,7 @@ fn legacy_prompt_path_does_not_include_pack_text() {
         diff: "diff-content",
         repo_context: "",
         discussion: "",
-        worker_instruction: "",
+        instruction: "",
     };
     let prompt = match build_review_prompt(&input).expect("prompt builds") {
         ReviewPromptOutcome::Bounded { prompt } => prompt,

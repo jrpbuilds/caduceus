@@ -3,8 +3,9 @@
 //!
 //! The public [`Config`] is the daemon's canonical view. It is built
 //! from a private [`RawConfig`] deserialisation layer that keeps
-//! removed keys optional so [`Config::from_raw`] can fail them
-//! with named migration messages (P6-2/P6-4 intercept carriers).
+//! removed/renamed keys as presence-only intercept carriers so
+//! [`Config::from_raw`] can fail them with named migration
+//! messages (never resolved, no dual-read).
 //! All
 //! validation (regex compilation, allowlist syntax, repo slug
 //! validation, durations, label uniqueness, GitHub-credential denial)
@@ -237,7 +238,7 @@ fn is_valid_env_var_name(name: &str) -> bool {
 /// Default values the daemon falls back to when an operator omits a
 /// field.
 pub const DEFAULT_POLL_INTERVAL_SECONDS: u64 = 120;
-pub const DEFAULT_WORKER_TIMEOUT_SECONDS: u64 = 3600;
+pub const DEFAULT_RUN_TIMEOUT_SECONDS: u64 = 3600;
 pub const DEFAULT_HTTP_TIMEOUT_SECONDS: u64 = 60;
 pub const DEFAULT_GIT_TIMEOUT_SECONDS: u64 = 300;
 pub const DEFAULT_TRANSCRIPT_MAX_BYTES: u64 = 10 * 1024 * 1024;
@@ -279,7 +280,7 @@ pub const DEFAULT_OCI_RUN_BYTES_CEILING: u64 = 2 * 1024 * 1024 * 1024;
 /// Default byte ceiling for archived failed-run worktrees under
 /// `<state_dir>/attic/`. `0` disables.
 pub const DEFAULT_ATTIC_BYTES_CEILING: u64 = 2 * 1024 * 1024 * 1024;
-pub const DEFAULT_MAX_RETRIES_PER_ISSUE: u32 = 3;
+pub const DEFAULT_MAX_ATTEMPTS_PER_REVIEW: u32 = 3;
 pub const DEFAULT_RETRY_BACKOFF_SECONDS: u64 = 300;
 
 pub const DEFAULT_API_BASE: &str = "https://api.github.com";
@@ -327,7 +328,7 @@ pub const DEFAULT_TOKEN_CEILING: u64 = 6_000_000;
 /// (budget-preset design §6.4).
 pub const DEFAULT_TOKEN_CEILING_FRUGAL: u64 = 3_000_000;
 
-/// Serde default for [`AutoReviewConfig::token_ceiling`]: payloads
+/// Serde default for [`ReviewConfig::token_ceiling`]: payloads
 /// written before the field existed deserialize with the
 /// recommended-preset ceiling instead of failing load.
 fn default_token_ceiling() -> u64 {
@@ -455,17 +456,18 @@ pub struct RawSandboxResources {
     pub shm_mb: Option<u64>,
 }
 
-/// Resolved `auto_review:` section. `None` on `Config` means the block
-/// is absent — Auto Review is disabled and no downstream code may
-/// read it (default contract is flag-based; the
+/// Resolved `review:` section. `None` on `Config` means the block
+/// is absent — review is disabled and no downstream code may
+/// read it (presence of the block enables review; the
 /// `autoreview` GitHub label is reserved and INERT — no daemon code
 /// polls it, and PR eligibility never requires it).
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct AutoReviewConfig {
-    /// Explicit opt-in for automatic review of every eligible PR
-    /// revision in watched repos. Default `false`.
-    pub enabled: bool,
+pub struct ReviewConfig {
+    /// Operator instruction injected into the review prompt.
+    /// Empty string means no section is rendered.
+    #[serde(default)]
+    pub instruction: String,
     /// Review draft PRs. Default `false` (drafts are skipped with
     /// `review_skipped_draft` per).
     pub draft_pull_requests: bool,
@@ -721,7 +723,7 @@ pub enum PublicationMode {
     UpdateNotifyOnChange,
 }
 
-/// Per-review budget posture (`auto_review.budget_preset`):
+/// Per-review budget posture (`review.budget_preset`):
 /// scales the diff-derived bucket walls and picks the default
 /// token ceiling. `Recommended` (default) leaves every derived
 /// value untouched; `Frugal` applies the geometry-preserving
@@ -762,7 +764,7 @@ impl BudgetPreset {
     }
 }
 
-/// Expert per-field budget overrides (`auto_review.limits`).
+/// Expert per-field budget overrides (`review.limits`).
 /// Each `Some` replaces the corresponding bucket-derived (or
 /// preset-scaled) loop-budget field; `None` keeps the derived
 /// value. Only accepted under `budget_preset: expert`.
@@ -800,8 +802,12 @@ impl ForkPolicy {
 /// Raw layer — mirrors the schema with all-`Option` fields.
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct RawAutoReviewConfig {
-    pub enabled: Option<bool>,
+pub struct RawReviewConfig {
+    /// Intercept carrier (never resolved); see `archive_on_retry`
+    /// on `RawConfig` for the presence-tracking rationale.
+    #[serde(default, deserialize_with = "de_presence_option")]
+    pub enabled: Option<Option<serde_yaml::Value>>,
+    pub instruction: Option<String>,
     pub draft_pull_requests: Option<bool>,
     pub rerun_command: Option<String>,
     pub fork_policy: Option<RawForkPolicy>,
@@ -887,10 +893,7 @@ pub struct Config {
     pub log_keep_files: u32,
     pub workdir_base: PathBuf,
     pub watched_repos: Vec<String>,
-    /// Optional operator instruction injected into the worker prompt.
-    /// Empty string means no section is rendered.
-    pub worker_instruction: String,
-    pub worker_timeout_seconds: u64,
+    pub run_timeout_seconds: u64,
     pub http_timeout_seconds: u64,
     pub git_timeout_seconds: u64,
     pub transcript_max_bytes: u64,
@@ -919,7 +922,7 @@ pub struct Config {
     /// Disables the daemon's automatic worktree GC step entirely.
     /// Default `false`.
     pub worktree_gc_disabled: bool,
-    pub max_retries_per_issue: u32,
+    pub max_attempts_per_review: u32,
     pub retry_backoff_seconds: u64,
     pub feedback_author_allowlist: Vec<String>,
     pub comment_forbidden_strings: Vec<String>,
@@ -1008,12 +1011,12 @@ pub struct Config {
     /// loaded config except the in-process review engine, which
     /// never executes the sandbox worker (spec M2).
     pub sandbox: Option<SandboxConfig>,
-    /// Auto Review configuration. `None` = block absent = disabled;
-    /// `Some` = the operator declared an `auto_review:` section (its
-    /// `enabled` flag still defaults to `false`). The `autoreview`
+    /// Review configuration. `None` = block absent = disabled;
+    /// `Some` = the operator declared a `review:` section (its
+    /// presence enables review). The `autoreview`
     /// GitHub label is reserved but inert — no daemon code
     /// polls it and PR eligibility never requires it.
-    pub auto_review: Option<AutoReviewConfig>,
+    pub review: Option<ReviewConfig>,
     /// LLM engine settings resolved from `CADUCEUS_LLM_*` env vars
     /// (Phase 0.4). Never part of the YAML schema.
     #[serde(skip)]
@@ -1184,6 +1187,36 @@ where
     deserializer.deserialize_option(PresenceVisitor(std::marker::PhantomData))
 }
 
+/// Presence-preserving deserializer for `review:`: an omitted key
+/// stays `None`, while an explicitly present key — including a
+/// bare `review:` whose YAML value is null — maps to `Some` of the
+/// default block, because presence enables review.
+fn de_presence_default_option<'de, D>(deserializer: D) -> Result<Option<RawReviewConfig>, D::Error>
+where
+    D: serde::de::Deserializer<'de>,
+{
+    struct PresenceVisitor;
+    impl<'de> serde::de::Visitor<'de> for PresenceVisitor {
+        type Value = Option<RawReviewConfig>;
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("an optional review block that records key presence")
+        }
+        fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+            Ok(Some(RawReviewConfig::default()))
+        }
+        fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+            Ok(Some(RawReviewConfig::default()))
+        }
+        fn visit_some<D2: serde::de::Deserializer<'de>>(
+            self,
+            deserializer: D2,
+        ) -> Result<Self::Value, D2::Error> {
+            RawReviewConfig::deserialize(deserializer).map(Some)
+        }
+    }
+    deserializer.deserialize_option(PresenceVisitor)
+}
+
 /// Loose deserialisation layer used to read the YAML before the source
 /// path is known. All fields are optional here so the daemon can fill
 /// in defaults after the load context is available. Conversion to
@@ -1197,13 +1230,20 @@ pub struct RawConfig {
     pub log_path: Option<PathBuf>,
     pub log_max_bytes: Option<u64>,
     pub log_keep_files: Option<u32>,
-    pub workdir_base: Option<PathBuf>,
+    /// Intercept carrier (never resolved); see `archive_on_retry`.
+    #[serde(default, deserialize_with = "de_presence_option")]
+    pub workdir_base: Option<Option<PathBuf>>,
     pub watched_repos: Option<Vec<String>>,
     /// P6-4 intercept carrier (never resolved); see `archive_on_retry`.
-    pub worker_command: Option<Vec<String>>,
-    /// Optional operator instruction injected into the worker prompt.
-    pub worker_instruction: Option<String>,
-    pub worker_timeout_seconds: Option<u64>,
+    #[serde(default, deserialize_with = "de_presence_option")]
+    pub worker_command: Option<Option<Vec<String>>>,
+    /// Rename intercept carrier (never resolved); see `archive_on_retry`.
+    #[serde(default, deserialize_with = "de_presence_option")]
+    pub worker_instruction: Option<Option<String>>,
+    /// Rename intercept carrier (never resolved); see `archive_on_retry`.
+    #[serde(default, deserialize_with = "de_presence_option")]
+    pub worker_timeout_seconds: Option<Option<u64>>,
+    pub run_timeout_seconds: Option<u64>,
     pub http_timeout_seconds: Option<u64>,
     pub git_timeout_seconds: Option<u64>,
     pub transcript_max_bytes: Option<u64>,
@@ -1217,15 +1257,18 @@ pub struct RawConfig {
     pub worktree_gc_older_than_days: Option<u64>,
     pub worktree_gc_disabled: Option<bool>,
     /// P6-2 intercept carrier (never resolved): presence hard-fails
-    /// load with the named migration message. Removed by the P6-6
-    /// sweep. The outer `Option` tracks key presence (absent vs
+    /// load with the named migration message (already enforced).
+    /// The outer `Option` tracks key presence (absent vs
     /// explicit null) so valued and null occurrences hard-fail alike.
     #[serde(default, deserialize_with = "de_presence_option")]
     pub archive_on_retry: Option<Option<bool>>,
     /// P6-2 intercept carrier (never resolved); see `archive_on_retry`.
     #[serde(default, deserialize_with = "de_presence_option")]
     pub attic_retention_days: Option<Option<u64>>,
-    pub max_retries_per_issue: Option<u32>,
+    /// Rename intercept carrier (never resolved); see `archive_on_retry`.
+    #[serde(default, deserialize_with = "de_presence_option")]
+    pub max_retries_per_issue: Option<Option<u32>>,
+    pub max_attempts_per_review: Option<u32>,
     pub retry_backoff_seconds: Option<u64>,
     /// P6-2 intercept carrier (never resolved); see `archive_on_retry`.
     #[serde(default, deserialize_with = "de_presence_option")]
@@ -1239,7 +1282,8 @@ pub struct RawConfig {
     pub comment_ignore_patterns: Option<Option<Vec<String>>>,
     pub comment_forbidden_strings: Option<Vec<String>>,
     /// P6-4 intercept carrier (never resolved); see `archive_on_retry`.
-    pub worker_env_allowlist: Option<Vec<String>>,
+    #[serde(default, deserialize_with = "de_presence_option")]
+    pub worker_env_allowlist: Option<Option<Vec<String>>>,
     /// Deleted YAML token rung (S3.2b): retained only so a
     /// config still carrying a token value fails load in `from_raw`
     /// with the migration message — `deny_unknown_fields`
@@ -1275,16 +1319,26 @@ pub struct RawConfig {
     /// P6-4 intercept carrier (never resolved); see `archive_on_retry`.
     /// Kept as a string so the historical `trusted_host` value can
     /// be special-cased with its named message.
-    pub executor_mode: Option<String>,
+    #[serde(default, deserialize_with = "de_presence_option")]
+    pub executor_mode: Option<Option<String>>,
     /// P6-4 intercept carrier (never resolved); see `archive_on_retry`.
-    pub reduced_containment_acknowledged: Option<bool>,
+    #[serde(default, deserialize_with = "de_presence_option")]
+    pub reduced_containment_acknowledged: Option<Option<bool>>,
 
     /// Optional in the raw layer — absent means `Config.sandbox` is
     /// `None` (valid only for the in-process review engine).
     pub sandbox: Option<RawSandboxConfig>,
-    /// Optional in the raw layer — absent means `Config.auto_review`
-    /// is `None` (Auto Review disabled).
-    pub auto_review: Option<RawAutoReviewConfig>,
+    /// Optional in the raw layer — absent means `Config.review`
+    /// is `None` (review disabled); a bare `review:` counts as
+    /// present and resolves to the default block.
+    #[serde(default, deserialize_with = "de_presence_default_option")]
+    pub review: Option<RawReviewConfig>,
+    /// Rename intercept carrier (never resolved): presence
+    /// hard-fails with the named migration message. Kept as a
+    /// value so an `enabled` key inside the legacy block can be
+    /// named in its own error.
+    #[serde(default, deserialize_with = "de_presence_option")]
+    pub auto_review: Option<Option<serde_yaml::Value>>,
 }
 
 /// Load context — used to resolve paths when the raw layer leaves
@@ -1466,8 +1520,8 @@ impl Config {
     ///
     /// Validates every field, compiles regexes, rejects duplicate
     /// labels and credential names in the allowlist, and fails
-    /// removed keys (P6-2/P6-4 carriers) with named migration
-    /// messages.
+    /// removed/renamed keys (intercept carriers) with named
+    /// migration messages.
     /// The supplied context carries the captured environment.
     pub fn from_raw(raw: RawConfig, ctx: &LoadContext) -> CaduceusResult<Self> {
         let mut errors: Vec<String> = Vec::new();
@@ -1480,17 +1534,17 @@ impl Config {
             errors.push(GITHUB_TOKEN_RUNG_REMOVED_MESSAGE.to_string());
         }
 
-        // Phase 6 P6-2 (#956): the ticket-work keys were deleted with
-        // the issue path. Their RawConfig fields survive only as
-        // load intercepts (github_token precedent above): presence
-        // hard-fails with the named migration message instead of a
-        // generic unknown-field error. Values are never read; the
-        // P6-6 sweep removes the carriers. P6-4 (#959) adds the
-        // executor keys the same way; `executor_mode` is handled
-        // separately below so the historical `trusted_host` value
-        // keeps its special message.
-        if let Some(value) = raw.executor_mode.as_deref() {
-            if value == "trusted_host" {
+        // Removed/renamed keys survive only as load intercepts
+        // (github_token precedent above): presence hard-fails
+        // with the named migration message instead of a generic
+        // unknown-field error. Values are never read as config;
+        // the tables in `migration_3_0` are the single source.
+        // `executor_mode` is handled separately below so the
+        // historical `trusted_host` value keeps its special
+        // message.
+        if raw.executor_mode.is_some() {
+            let value = raw.executor_mode.as_ref().and_then(|v| v.as_deref());
+            if value == Some("trusted_host") {
                 errors.push(format!(
                     "executor_mode: {}",
                     migration_3_0::EXECUTOR_MODE_TRUSTED_HOST_MESSAGE
@@ -1518,6 +1572,7 @@ impl Config {
                 raw.reduced_containment_acknowledged.is_some(),
                 "reduced_containment_acknowledged",
             ),
+            (raw.workdir_base.is_some(), "workdir_base"),
             (raw.worker_command.is_some(), "worker_command"),
             (raw.worker_env_allowlist.is_some(), "worker_env_allowlist"),
         ] {
@@ -1525,6 +1580,33 @@ impl Config {
                 if let Some(message) = migration_3_0::removed_in_3_0_message(key) {
                     errors.push(format!("{key}: {message}"));
                 }
+            }
+        }
+
+        for (present, old) in [
+            (raw.worker_instruction.is_some(), "worker_instruction"),
+            (
+                raw.worker_timeout_seconds.is_some(),
+                "worker_timeout_seconds",
+            ),
+            (raw.max_retries_per_issue.is_some(), "max_retries_per_issue"),
+            (raw.auto_review.is_some(), "auto_review"),
+        ] {
+            if present {
+                if let Some(message) = migration_3_0::renamed_in_3_0_message(old) {
+                    errors.push(format!("{old}: {message}"));
+                }
+            }
+        }
+        if let Some(Some(legacy)) = raw.auto_review.as_ref() {
+            if legacy
+                .as_mapping()
+                .is_some_and(|m| m.contains_key("enabled"))
+            {
+                errors.push(format!(
+                    "auto_review.enabled: {}",
+                    migration_3_0::AUTO_REVIEW_ENABLED_REMOVED_MESSAGE
+                ));
             }
         }
 
@@ -1584,19 +1666,19 @@ impl Config {
             ));
         }
 
-        let workdir_base = match raw.workdir_base {
-            Some(p) => expand_leading_tilde(p),
-            None => default_workdir_base(),
-        };
+        // Non-configurable derived root: the YAML key hard-fails
+        // as a removed-key intercept above, so the resolved value
+        // is always the default.
+        let workdir_base = default_workdir_base();
 
         let watched_repos = raw.watched_repos.unwrap_or_default();
         validate_watched_repos(&watched_repos, &mut errors);
 
-        let worker_timeout_seconds = raw
-            .worker_timeout_seconds
-            .unwrap_or(DEFAULT_WORKER_TIMEOUT_SECONDS);
-        if worker_timeout_seconds == 0 {
-            errors.push("worker_timeout_seconds must be > 0".to_string());
+        let run_timeout_seconds = raw
+            .run_timeout_seconds
+            .unwrap_or(DEFAULT_RUN_TIMEOUT_SECONDS);
+        if run_timeout_seconds == 0 {
+            errors.push("run_timeout_seconds must be > 0".to_string());
         }
         let http_timeout_seconds = raw
             .http_timeout_seconds
@@ -1655,11 +1737,11 @@ impl Config {
         let worktree_gc_disabled = raw
             .worktree_gc_disabled
             .unwrap_or(DEFAULT_WORKTREE_GC_DISABLED);
-        let max_retries_per_issue = raw
-            .max_retries_per_issue
-            .unwrap_or(DEFAULT_MAX_RETRIES_PER_ISSUE);
-        if max_retries_per_issue == 0 {
-            errors.push("max_retries_per_issue must be > 0".to_string());
+        let max_attempts_per_review = raw
+            .max_attempts_per_review
+            .unwrap_or(DEFAULT_MAX_ATTEMPTS_PER_REVIEW);
+        if max_attempts_per_review == 0 {
+            errors.push("max_attempts_per_review must be > 0".to_string());
         }
         let retry_backoff_seconds = raw
             .retry_backoff_seconds
@@ -1695,9 +1777,9 @@ impl Config {
         // block resolves in-process (the §2.5 flipped default),
         // matching the resolver below. With no block at all the
         // requirement stands unless the engine is in-process.
-        let engine_in_process = raw.auto_review.is_some()
+        let engine_in_process = raw.review.is_some()
             && matches!(
-                raw.auto_review.as_ref().and_then(|ar| ar.engine.as_deref()),
+                raw.review.as_ref().and_then(|ar| ar.engine.as_deref()),
                 None | Some("in_process")
             );
         let sandbox = match raw.sandbox {
@@ -1733,11 +1815,17 @@ impl Config {
             }
         }
 
-        // Auto Review config. Absent block ⇒ disabled.
+        // Review config. Absent block ⇒ disabled.
         // Resolution order: block first, then the OCI-required check, so
         // an enabled config missing its sandbox fails with the
         // required change named before any other surface reads it.
-        let mut auto_review = raw.auto_review.map(|raw_ar| {
+        let mut review = raw.review.map(|raw_ar| {
+            if raw_ar.enabled.is_some() {
+                errors.push(format!(
+                    "review.enabled: {}",
+                    migration_3_0::REVIEW_ENABLED_REMOVED_MESSAGE
+                ));
+            }
             let rerun_command = raw_ar
                 .rerun_command
                 .unwrap_or_else(|| DEFAULT_RERUN_COMMAND.to_string());
@@ -1748,12 +1836,11 @@ impl Config {
             // prose. No length cap and no forbidden-char check: the
             // matcher normalizes whitespace, any other char is fine.
             if rerun_command.is_empty() {
-                errors.push("auto_review.rerun_command must not be empty".to_string());
+                errors.push("review.rerun_command must not be empty".to_string());
             }
             if !rerun_command.starts_with('/') {
                 errors.push(
-                    "auto_review.rerun_command must start with '/' (e.g. /caduceus review)"
-                        .to_string(),
+                    "review.rerun_command must start with '/' (e.g. /caduceus review)".to_string(),
                 );
             }
             // Fork trust policy: resolve the
@@ -1771,12 +1858,12 @@ impl Config {
                         .unwrap_or(false);
                     if !well_formed {
                         errors.push(format!(
-                            "auto_review.fork_policy.allow_fork_prs lists malformed slug \
+                            "review.fork_policy.allow_fork_prs lists malformed slug \
                              '{slug}' (expected owner/repo)"
                         ));
                     } else if !watched_repos.iter().any(|w| w == slug) {
                         errors.push(format!(
-                            "auto_review.fork_policy.allow_fork_prs lists '{slug}' which \
+                            "review.fork_policy.allow_fork_prs lists '{slug}' which \
                              is not in watched_repos"
                         ));
                     }
@@ -1797,7 +1884,7 @@ impl Config {
                 Some("update_notify_on_change") => PublicationMode::UpdateNotifyOnChange,
                 Some(other) => {
                     errors.push(format!(
-                        "auto_review.publication_mode: unknown value '{other}' \
+                        "review.publication_mode: unknown value '{other}' \
                          (expected 'update', 'new_comment', or \
                          'update_notify_on_change')"
                     ));
@@ -1809,7 +1896,7 @@ impl Config {
                 Some("oci") => ReviewEngine::Oci,
                 Some(other) => {
                     errors.push(format!(
-                        "auto_review.engine: unknown value '{other}' \
+                        "review.engine: unknown value '{other}' \
                          (expected 'oci' or 'in_process')"
                     ));
                     ReviewEngine::InProcess
@@ -1826,7 +1913,7 @@ impl Config {
                     Ok(v) if v <= 100 => Some(v),
                     _ => {
                         errors.push(format!(
-                            "auto_review.min_display_confidence: {v} out of range (expected 0..=100)"
+                            "review.min_display_confidence: {v} out of range (expected 0..=100)"
                         ));
                         Some(40)
                     }
@@ -1836,7 +1923,7 @@ impl Config {
                 .merge_poll_interval_seconds
                 .unwrap_or(DEFAULT_MERGE_POLL_INTERVAL_SECONDS);
             if merge_poll_interval_seconds == 0 {
-                errors.push("auto_review.merge_poll_interval_seconds must be > 0".to_string());
+                errors.push("review.merge_poll_interval_seconds must be > 0".to_string());
             }
             let budget_preset = match raw_ar.budget_preset.as_deref() {
                 None | Some("recommended") => BudgetPreset::Recommended,
@@ -1844,7 +1931,7 @@ impl Config {
                 Some("expert") => BudgetPreset::Expert,
                 Some(other) => {
                     errors.push(format!(
-                        "auto_review.budget_preset: unknown value '{other}' \
+                        "review.budget_preset: unknown value '{other}' \
                          (expected 'recommended', 'frugal' or 'expert')"
                     ));
                     BudgetPreset::Recommended
@@ -1854,8 +1941,7 @@ impl Config {
                 None => ExpertLimits::default(),
                 Some(raw_limits) => {
                     if budget_preset != BudgetPreset::Expert {
-                        errors
-                            .push("auto_review.limits requires budget_preset: expert".to_string());
+                        errors.push("review.limits requires budget_preset: expert".to_string());
                         ExpertLimits::default()
                     } else {
                         ExpertLimits {
@@ -1875,7 +1961,7 @@ impl Config {
                 .token_ceiling
                 .unwrap_or_else(|| budget_preset.default_token_ceiling());
             if token_ceiling == 0 {
-                errors.push("auto_review.token_ceiling must be > 0".to_string());
+                errors.push("review.token_ceiling must be > 0".to_string());
             }
             // USD ceiling (CAD-119): YAML dollars convert once to
             // integer micro-USD; the accounting itself never
@@ -1886,15 +1972,14 @@ impl Config {
             let usd_ceiling_micro = match raw_ar.usd_ceiling {
                 None => None,
                 Some(value) if !value.is_finite() || value <= 0.0 => {
-                    errors.push("auto_review.usd_ceiling must be finite and > 0".to_string());
+                    errors.push("review.usd_ceiling must be finite and > 0".to_string());
                     None
                 }
                 Some(value) => {
                     let micro = (value * 1_000_000.0).round();
                     if micro < 1.0 || micro > u64::MAX as f64 {
-                        errors.push(
-                            "auto_review.usd_ceiling is outside the supported range".to_string(),
-                        );
+                        errors
+                            .push("review.usd_ceiling is outside the supported range".to_string());
                         None
                     } else {
                         Some(micro as u64)
@@ -1902,8 +1987,8 @@ impl Config {
                 }
             };
             let usd_rates = resolve_usd_rates(raw_ar.usd_rates, usd_ceiling_set, &mut errors);
-            AutoReviewConfig {
-                enabled: raw_ar.enabled.unwrap_or(false),
+            ReviewConfig {
+                instruction: raw_ar.instruction.unwrap_or_default(),
                 draft_pull_requests: raw_ar.draft_pull_requests.unwrap_or(false),
                 rerun_command,
                 fork_policy,
@@ -1922,9 +2007,7 @@ impl Config {
                 // Default OFF — #755 coverage posture soaks
                 // behind the #825 gate before any rollout.
                 coverage_token_nudge: raw_ar.coverage_token_nudge.unwrap_or(false),
-                saturation_clean_exit_guard: raw_ar
-                    .saturation_clean_exit_guard
-                    .unwrap_or(false),
+                saturation_clean_exit_guard: raw_ar.saturation_clean_exit_guard.unwrap_or(false),
                 // Default ON (spec ruling) — the advisory check
                 // lane; opposite polarity to show_spend above.
                 // Dogfood config holds false until the P1/P2
@@ -1949,7 +2032,7 @@ impl Config {
         // network only when resolution would otherwise fail
         // closed; the daemon also refreshes both cache files
         // at loop start and lazily per tick.
-        if let Some(ar) = auto_review.as_mut() {
+        if let Some(ar) = review.as_mut() {
             let mut sources: std::collections::BTreeMap<String, UsdRateSource> = ar
                 .usd_rates
                 .keys()
@@ -2104,7 +2187,7 @@ impl Config {
         // validation. Only on this would-fail leg: a resolving
         // load never touches the network.
         let mut startup_fetch_failure: Option<String> = None;
-        if let Some(ar) = auto_review.as_mut() {
+        if let Some(ar) = review.as_mut() {
             if ar.usd_ceiling_micro.is_some()
                 && usd_stage_models(&llm)
                     .iter()
@@ -2232,7 +2315,7 @@ impl Config {
         // set, every configured stage model needs a standard-rate
         // entry — silent free-riding on unknown rates is the
         // silent-failure class load validation exists to remove.
-        if let Some(ar) = &auto_review {
+        if let Some(ar) = &review {
             // Ungated on map emptiness: an absent or explicitly
             // empty rates map reports here as missing entries for
             // both stage models (the required-rates error in
@@ -2245,7 +2328,7 @@ impl Config {
                 for (label, model) in usd_stage_models(&llm) {
                     match model {
                         None => errors.push(format!(
-                            "auto_review.usd_ceiling requires {label} to be set \
+                            "review.usd_ceiling requires {label} to be set \
                              (rate coverage cannot be established)"
                         )),
                         Some(model) if !ar.usd_rates.contains_key(model) => {
@@ -2256,12 +2339,12 @@ impl Config {
                                 None => String::new(),
                             };
                             errors.push(format!(
-                                "auto_review.usd_rates has no entry for {label} \
+                                "review.usd_rates has no entry for {label} \
                                  '{model}': no USD rate resolves from the config \
                                  override, the gateway pricing cache, or the \
                                  models.dev registry \
-                                 (required while usd_ceiling is set); add an \
-                                 auto_review.usd_rates override entry for \
+                                 (required while usd_ceiling is set); add a \
+                                 review.usd_rates override entry for \
                                  '{model}', unset usd_ceiling, or restore \
                                  gateway pricing fetch{fetch_context}"
                             ));
@@ -2281,7 +2364,7 @@ impl Config {
         // (the footer will omit USD) rather than failing silent
         // at first render. Ceiling-set + unresolved refused
         // above, naming the model.
-        if let Some(ar) = &auto_review {
+        if let Some(ar) = &review {
             if ar.usd_ceiling_micro.is_none() {
                 let unresolved: Vec<String> = usd_stage_models(&llm)
                     .into_iter()
@@ -2294,7 +2377,7 @@ impl Config {
                     tracing::warn!(
                         event = "usd_rates_unresolved",
                         models = %unresolved.join(", "),
-                        "stage models have no resolvable USD rate (auto_review.usd_rates \
+                        "stage models have no resolvable USD rate (review.usd_rates \
                          override, gateway pricing cache, or models.dev registry); \
                          usd_ceiling is unset so the \
                          USD governor stays off and footers omit USD"
@@ -2312,8 +2395,7 @@ impl Config {
             log_keep_files,
             workdir_base,
             watched_repos,
-            worker_instruction: raw.worker_instruction.unwrap_or_default(),
-            worker_timeout_seconds,
+            run_timeout_seconds,
             http_timeout_seconds,
             git_timeout_seconds,
             transcript_max_bytes,
@@ -2326,7 +2408,7 @@ impl Config {
             stale_run_hours,
             worktree_gc_older_than_days,
             worktree_gc_disabled,
-            max_retries_per_issue,
+            max_attempts_per_review,
             retry_backoff_seconds,
             feedback_author_allowlist,
             comment_forbidden_strings,
@@ -2361,7 +2443,7 @@ impl Config {
             circuit_max_degraded_seconds,
             repo_storage_root,
             sandbox,
-            auto_review,
+            review,
             llm,
         })
     }
@@ -2380,14 +2462,14 @@ impl Config {
 
     /// Auto Review configuration. `None` = block absent = disabled.
     /// (The PR discovery step consumes this.)
-    pub fn auto_review(&self) -> Option<&AutoReviewConfig> {
-        self.auto_review.as_ref()
+    pub fn review(&self) -> Option<&ReviewConfig> {
+        self.review.as_ref()
     }
 
     /// Mutable auto-review view (the pricing refresh applies
     /// freshly fetched rate cards through it).
-    pub fn auto_review_mut(&mut self) -> Option<&mut AutoReviewConfig> {
-        self.auto_review.as_mut()
+    pub fn review_mut(&mut self) -> Option<&mut ReviewConfig> {
+        self.review.as_mut()
     }
 
     /// Deterministic root-anchored defaults for tests. Avoids any
@@ -2406,8 +2488,7 @@ impl Config {
             log_keep_files: DEFAULT_LOG_KEEP_FILES,
             workdir_base,
             watched_repos: Vec::new(),
-            worker_instruction: String::new(),
-            worker_timeout_seconds: DEFAULT_WORKER_TIMEOUT_SECONDS,
+            run_timeout_seconds: DEFAULT_RUN_TIMEOUT_SECONDS,
             http_timeout_seconds: DEFAULT_HTTP_TIMEOUT_SECONDS,
             git_timeout_seconds: DEFAULT_GIT_TIMEOUT_SECONDS,
             transcript_max_bytes: DEFAULT_TRANSCRIPT_MAX_BYTES,
@@ -2420,7 +2501,7 @@ impl Config {
             stale_run_hours: DEFAULT_STALE_RUN_HOURS,
             worktree_gc_older_than_days: DEFAULT_WORKTREE_GC_OLDER_THAN_DAYS,
             worktree_gc_disabled: DEFAULT_WORKTREE_GC_DISABLED,
-            max_retries_per_issue: DEFAULT_MAX_RETRIES_PER_ISSUE,
+            max_attempts_per_review: DEFAULT_MAX_ATTEMPTS_PER_REVIEW,
             retry_backoff_seconds: DEFAULT_RETRY_BACKOFF_SECONDS,
             feedback_author_allowlist: Vec::new(),
             comment_forbidden_strings: Vec::new(),
@@ -2473,7 +2554,7 @@ impl Config {
             }),
             // Auto Review disabled by default in tests; tests that
             // exercise the block set it explicitly.
-            auto_review: None,
+            review: None,
             llm: LlmConfig::default(),
         }
     }
@@ -2522,11 +2603,10 @@ impl Config {
 
     /// Load configuration from a single, explicit file path.
     ///
-    /// The file may be either a standalone Caduceus config (whose
-    /// top-level keys map to [`RawConfig`] directly) or a wrapped
-    /// configuration document (in which case the ``caduceus:``
-    /// section is extracted). The parser detects which shape the
-    /// file has by looking for a top-level ``caduceus:`` mapping.
+    /// The file is a flat Caduceus config whose top-level keys
+    /// map to [`RawConfig`] directly. A wrapped document (a
+    /// top-level ``caduceus:`` mapping) hard-fails with the named
+    /// wrapper migration message.
     ///
     /// This entry point is mostly useful for tests and for the
     /// `caduceus migrate-state` flow that needs to read a known file.
@@ -2729,102 +2809,96 @@ impl Config {
     }
 }
 
-/// Cancel reviews whose PR merged. `true` unless an `auto_review`
+/// Cancel reviews whose PR merged. `true` unless a `review`
 /// block explicitly sets `cancel_if_merged: false`. An absent block
 /// still returns `true` so finalize/publish under
 /// [`Config::test_defaults`] (no block) take the cancel path.
 pub fn cancel_on_merge(cfg: &Config) -> bool {
-    cfg.auto_review()
+    cfg.review()
         .map(|ar| ar.cancel_if_merged)
         .unwrap_or(DEFAULT_CANCEL_IF_MERGED)
 }
 
 /// Whether review comments publish the Spend & tokens footer
-/// (`auto_review.show_spend`). Default `false` (also when the
+/// (`review.show_spend`). Default `false` (also when the
 /// block is absent): spend figures stay in logs/capture.
 pub fn show_spend(cfg: &Config) -> bool {
-    cfg.auto_review().map(|ar| ar.show_spend).unwrap_or(false)
+    cfg.review().map(|ar| ar.show_spend).unwrap_or(false)
 }
 
 /// Whether PR-H1 execution-only tool batching is enabled
-/// (`auto_review.tool_batching`). Default `false` (also when
+/// (`review.tool_batching`). Default `false` (also when
 /// the block is absent): the serial dispatch serves.
 pub fn tool_batching(cfg: &Config) -> bool {
-    cfg.auto_review()
-        .map(|ar| ar.tool_batching)
-        .unwrap_or(false)
+    cfg.review().map(|ar| ar.tool_batching).unwrap_or(false)
 }
 
 /// Whether the #755 token-keyed (35%/65%) coverage inventory
-/// nudges are enabled (`auto_review.coverage_token_nudge`).
+/// nudges are enabled (`review.coverage_token_nudge`).
 /// Default `false` (also when the block is absent).
 pub fn coverage_token_nudge(cfg: &Config) -> bool {
-    cfg.auto_review()
+    cfg.review()
         .map(|ar| ar.coverage_token_nudge)
         .unwrap_or(false)
 }
 
 /// Whether the #755 saturation-aware clean-exit guard is
-/// enabled (`auto_review.saturation_clean_exit_guard`).
+/// enabled (`review.saturation_clean_exit_guard`).
 /// Default `false` (also when the block is absent).
 pub fn saturation_clean_exit_guard(cfg: &Config) -> bool {
-    cfg.auto_review()
+    cfg.review()
         .map(|ar| ar.saturation_clean_exit_guard)
         .unwrap_or(false)
 }
 
 /// Whether the advisory Check Runs lane is enabled
-/// (`auto_review.checks_enabled`). Default `true` — including an
+/// (`review.checks_enabled`). Default `true` — including an
 /// absent block — the opposite polarity of [`show_spend`]: the
 /// lane runs unless the operator opts out.
 pub fn checks_enabled(cfg: &Config) -> bool {
-    cfg.auto_review()
-        .map(|ar| ar.checks_enabled)
-        .unwrap_or(true)
+    cfg.review().map(|ar| ar.checks_enabled).unwrap_or(true)
 }
 
 /// Per-review token ceiling across all stages (spec D6). The
-/// resolved `auto_review.token_ceiling` when a block is present;
+/// resolved `review.token_ceiling` when a block is present;
 /// an absent block (e.g. `Config::test_defaults`) resolves the
 /// recommended-preset default so engine launch checks always see
 /// the same bound production runs with.
 pub fn review_token_ceiling(cfg: &Config) -> u64 {
-    cfg.auto_review()
+    cfg.review()
         .map(|ar| ar.token_ceiling)
         .unwrap_or(DEFAULT_TOKEN_CEILING)
 }
 
-/// Resolved `auto_review.budget_preset` when a block is present;
+/// Resolved `review.budget_preset` when a block is present;
 /// `Recommended` otherwise (mirrors [`review_token_ceiling`]).
 pub fn review_budget_preset(cfg: &Config) -> BudgetPreset {
-    cfg.auto_review()
-        .map(|ar| ar.budget_preset)
-        .unwrap_or_default()
+    cfg.review().map(|ar| ar.budget_preset).unwrap_or_default()
 }
 
 /// Resolved expert limits when a block is present; all-`None`
 /// otherwise (mirrors [`review_token_ceiling`]).
 pub fn review_expert_limits(cfg: &Config) -> ExpertLimits {
-    cfg.auto_review().map(|ar| ar.limits).unwrap_or_default()
+    cfg.review().map(|ar| ar.limits).unwrap_or_default()
 }
 
 /// Resolved USD ceiling in integer micro-USD, or `None` when
 /// unset (the USD governor is off; mirrors
 /// [`review_token_ceiling`]'s absent-block posture).
 pub fn review_usd_ceiling_micro(cfg: &Config) -> Option<u64> {
-    cfg.auto_review().and_then(|ar| ar.usd_ceiling_micro)
+    cfg.review().and_then(|ar| ar.usd_ceiling_micro)
 }
 
 /// Resolved standard-rate cards keyed by configured model id,
-/// or `None` when no `auto_review` block is present.
+/// or `None` when no `review` block is present.
 pub fn review_usd_rates(cfg: &Config) -> Option<&std::collections::BTreeMap<String, UsdRates>> {
-    cfg.auto_review().map(|ar| &ar.usd_rates)
+    cfg.review().map(|ar| &ar.usd_rates)
 }
 
 impl Config {
     /// Transplant a host-resolved USD posture (ceiling + standard
     /// rates) onto this config. The OCI worker builds its engine
-    /// config from [`Config::test_defaults`] (no `auto_review`
+    /// config from [`Config::test_defaults`] (no `review`
     /// block), so without this its engine stamps zero USD meta
     /// and the host-rendered footer hides the USD column entirely.
     ///
@@ -2839,8 +2913,8 @@ impl Config {
         ceiling: Option<u64>,
         rates: std::collections::BTreeMap<String, UsdRates>,
     ) {
-        let ar = self.auto_review.get_or_insert_with(|| AutoReviewConfig {
-            enabled: false,
+        let ar = self.review.get_or_insert_with(|| ReviewConfig {
+            instruction: String::new(),
             draft_pull_requests: false,
             rerun_command: DEFAULT_RERUN_COMMAND.to_string(),
             fork_policy: None,
@@ -2969,7 +3043,7 @@ fn resolve_usd_rates(
     // An explicit empty map (`usd_rates: {}`) is likewise absent
     // for resolution purposes and falls through to the cache.
     for (model, entry) in raw_map {
-        let base = format!("auto_review.usd_rates.{model}");
+        let base = format!("review.usd_rates.{model}");
         let input_nano =
             usd_rate_required(&format!("{base}.input"), entry.input.as_ref(), true, errors)
                 .unwrap_or(0);
@@ -3065,15 +3139,13 @@ fn resolve_usd_rates(
 fn expert_limit_usize(value: Option<u64>, field: &str, errors: &mut Vec<String>) -> Option<usize> {
     let value = value?;
     if value == 0 {
-        errors.push(format!("auto_review.limits.{field} must be > 0"));
+        errors.push(format!("review.limits.{field} must be > 0"));
         return None;
     }
     match usize::try_from(value) {
         Ok(v) => Some(v),
         Err(_) => {
-            errors.push(format!(
-                "auto_review.limits.{field} exceeds the supported range"
-            ));
+            errors.push(format!("review.limits.{field} exceeds the supported range"));
             None
         }
     }
@@ -3084,7 +3156,7 @@ fn expert_limit_usize(value: Option<u64>, field: &str, errors: &mut Vec<String>)
 fn expert_limit_positive(value: Option<u64>, errors: &mut Vec<String>) -> Option<u64> {
     let value = value?;
     if value == 0 {
-        errors.push("auto_review.limits.tokens must be > 0".to_string());
+        errors.push("review.limits.tokens must be > 0".to_string());
         return None;
     }
     Some(value)

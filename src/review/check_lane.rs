@@ -59,7 +59,7 @@ pub const EVENT_CHECK_RETRY_SCHEDULED: &str = "review_check_retry_scheduled";
 /// Why the lane is disabled for this pass.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LaneGateReason {
-    /// `auto_review.checks_enabled: false`.
+    /// `review.checks_enabled: false`.
     FlagOff,
     /// Static-token auth (checks require App auth).
     StaticAuth,
@@ -1430,12 +1430,12 @@ fn bind_from_outcome(
 // ---------------------------------------------------------------------------
 
 /// Deadline predicate (design §6.4): the run deadline is
-/// dispatch + `worker_timeout_seconds`; `started_at` + timeout
+/// dispatch + `run_timeout_seconds`; `started_at` + timeout
 /// reconstructs it at finalize. `started_at: None` (migrated)
 /// never exceeds.
 fn deadline_exceeded(seed: &LaneSeed, cfg: &Config, now: DateTime<Utc>) -> bool {
     seed.started_at
-        .is_some_and(|t| now > t + chrono::Duration::seconds(cfg.worker_timeout_seconds as i64))
+        .is_some_and(|t| now > t + chrono::Duration::seconds(cfg.run_timeout_seconds as i64))
 }
 
 /// Emit the lane-complete PATCH. Returns Ok(true) when the run

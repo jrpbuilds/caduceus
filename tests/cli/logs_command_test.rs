@@ -19,12 +19,12 @@ use fixtures::tempdir;
 /// Write a minimal valid config. `state_dir: None` omits the key so
 /// the resolved default is observable (L5 pin).
 fn write_config(dir: &Path, state_dir: Option<&Path>) -> PathBuf {
-    let mut yaml = String::from("caduceus:\n");
+    let mut yaml = String::new();
     if let Some(state) = state_dir {
-        yaml.push_str(&format!("  state_dir: \"{}\"\n", state.display()));
+        yaml.push_str(&format!("state_dir: \"{}\"\n", state.display()));
     }
     yaml.push_str(
-        "  poll_interval_seconds: 3600\n  watched_repos:\n    - \"owner/repo\"\n  sandbox:\n    image: caduceus-worker@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n",
+        "poll_interval_seconds: 3600\nwatched_repos:\n  - \"owner/repo\"\nsandbox:\n  image: caduceus-worker@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n",
     );
     let config_path = dir.join("config.yaml");
     fs::write(&config_path, yaml).expect("write config");

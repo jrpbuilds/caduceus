@@ -43,7 +43,7 @@ fn validate_rejects_an_explicit_forbidden_term() {
     // an empty list (operators supply their own explicit list).
     // When an entry is supplied, any matching text is rejected.
     let cfg_str = r#"
-worker_timeout_seconds: 60
+run_timeout_seconds: 60
 http_timeout_seconds: 30
 git_timeout_seconds: 30
 comment_forbidden_strings: ["SEKRIT-FORBIDDEN"]
@@ -186,7 +186,7 @@ fn comment_helper_uses_65536_limit() {
 #[test]
 fn empty_forbidden_entry_is_rejected_by_config() {
     let yaml = r#"
-worker_timeout_seconds: 60
+run_timeout_seconds: 60
 http_timeout_seconds: 30
 git_timeout_seconds: 30
 comment_forbidden_strings: ["foo", "", "bar"]

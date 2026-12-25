@@ -62,7 +62,7 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
-use crate::infra::config::{AutoReviewConfig, UsdContextTier, UsdRateSource, UsdRates};
+use crate::infra::config::{ReviewConfig, UsdContextTier, UsdRateSource, UsdRates};
 use crate::infra::error::{CaduceusError, CaduceusResult};
 
 /// Registry catalog endpoint (keyless public GET).
@@ -688,7 +688,7 @@ impl RegistryIndex {
 /// [`maybe_apply_registry_cache`]); applying from a
 /// just-fetched index is fresh by construction.
 pub fn apply_registry_index(
-    ar: &mut AutoReviewConfig,
+    ar: &mut ReviewConfig,
     index: &RegistryIndex,
     fetched_at_unix: i64,
     wanted: &[String],
@@ -718,7 +718,7 @@ pub fn apply_registry_index(
 /// cache older than [`REGISTRY_TTL_SECS`] is treated as
 /// absent (applies nothing, returns no ambiguities).
 pub fn maybe_apply_registry_cache(
-    ar: &mut AutoReviewConfig,
+    ar: &mut ReviewConfig,
     cache: &RegistryCacheFile,
     wanted: &[String],
 ) -> Vec<String> {

@@ -145,7 +145,7 @@ impl IsolatedState {
         // scenarios that need a specific repo set this
         // field by writing a different YAML.
         let yaml = format!(
-            "caduceus:\n  state_dir: \"{}\"\n  api_base: \"{}\"\n  poll_interval_seconds: {}\n  sandbox:\n    image: caduceus-worker@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n  dry_run: {}\n",
+            "state_dir: \"{}\"\napi_base: \"{}\"\npoll_interval_seconds: {}\nsandbox:\n  image: caduceus-worker@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\ndry_run: {}\n",
             self.state_dir.display(),
             self.api_base,
             poll_interval_seconds,

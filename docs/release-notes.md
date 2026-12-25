@@ -45,28 +45,27 @@ The `caduceus doctor --canary-command` flag is deleted with the
 worker argv it fed; the diagnostic canary runs the configured
 image entrypoint.
 
-### Config cut: removed keys hard-fail; renames flagged ahead of enforcement (P6-6, #961)
+### Config cut: removed and renamed keys hard-fail; wrapper cut (P6-6, #961)
 
-Thirteen removed keys — `archive_on_retry`, `attic_retention_days`,
+Fourteen removed keys — `archive_on_retry`, `attic_retention_days`,
 `comment_ignore_patterns`, `executor_mode`, `github_token`,
 `git_author_email`, `git_author_name`, `max_issues_per_tick`,
 `reduced_containment_acknowledged`, `remove_label_on_completion`,
-`ticket_label_code`, `worker_command`, and `worker_env_allowlist`
-— already fail load today, one named message per key with no
+`ticket_label_code`, `worker_command`, `worker_env_allowlist`, and
+`workdir_base` — fail load, one named message per key with no
 fallback dual-read (`executor_mode: trusted_host` keeps its special
-message).
+message; `github_token` keeps its Phase 3 rung message).
 
-The remaining 3.0 renames are flagged now and enforced next:
-`auto_review` → `review` (the section's presence enables review;
-there is no `enabled` key), `worker_timeout_seconds` →
-`run_timeout_seconds`, `max_retries_per_issue` →
-`max_attempts_per_review`, `worker_instruction` →
-`review.instruction`, the top-level `caduceus:` wrapper heading,
-and `workdir_base`. Configs using any of these still load today;
-`caduceus doctor --config-check` reports every finding (renames and
-removed keys alike) before you upgrade, and they hard-fail at load
-when the pending enforcement lands — migrate them from the doctor
-findings rather than after a failed load.
+The renames are enforced the same way: `auto_review` → `review`
+(the section's presence enables review; there is no `enabled` key),
+`worker_timeout_seconds` → `run_timeout_seconds`,
+`max_retries_per_issue` → `max_attempts_per_review`,
+`worker_instruction` → `review.instruction`, and the top-level
+`caduceus:` wrapper heading is cut (flatten the file; nested
+sections such as `review:`, `sandbox:`, and `github_app:` are
+unchanged). A config still carrying any of these fails load with a
+named migration message; `caduceus doctor --config-check` lists
+every finding so the file can be fixed from the checklist.
 
 Rollback envelope for the config cut: keep your pre-upgrade config
 file and restore it together with the prior binary. Configs are
