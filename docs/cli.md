@@ -48,7 +48,7 @@ caduceus logs [--lines N] [--follow]
 | Command | Exit codes |
 |---|---|
 | `run` | `0` Processed / Idle / Cancelled; `1` Failed. Under `--loop`: transient tick failures retry in-process; only terminal or deterministic local/remote tick errors, or a continuous 60-minute streak of failed ticks, exit `1` |
-| `status` | `0` valid state; `1` corrupt state or queue; `2` no state |
+| `status` | `0` valid state; `1` corrupt state; `2` no state |
 | `doctor` | `0`; `1` when the readiness verdict is `Unavailable`, or (`--config-check`) when 3.0 migration findings exist. With `--llm-probe`: `0` probe passed, `1` probe failed (see the probe exit table in the doctor section), `2` probe config fault |
 | `logs` | `0` on success; `1` on config or log-file error |
 | all others | `0` on success; non-zero on error |
@@ -81,24 +81,29 @@ drains in-flight work and exits `0`.
 
 ## status [--json]
 
-Report daemon state: issue-queue phase counts, **review-queue phase counts**
-(`review_phases`), live workers (including `#pr/N` review heartbeats with
-fresh/stale within 90s), recent errors, and last tick. When workers are live
-and the current tick has not finished, human output annotates that
-finished/outcome describe the last *completed* tick. `--json` prints the
-machine-readable report (`version` currently `7.10.0`); its `readiness`
-map carries `worker` (`present` / `missing` / `not-applicable`) for the
-configured worker script argument (argv[1]). Exits
-`2` when no state exists yet, `1` on corrupt state or queue, `0` otherwise.
+Report daemon state: review-queue phase counts (`review_phases`), live
+workers (including `#pr/N` review heartbeats with fresh/stale within 90s),
+recent errors, and last tick. When workers are live and the current tick has
+not finished, human output annotates that finished/outcome describe the last
+*completed* tick. `--json` prints the machine-readable report (`version`
+currently `7.11.0`); its `readiness` map carries `worker` and `provider`,
+both unconditionally `not-applicable` (the keys are retained for schema
+stability). Exits `2` when no state exists yet, `1` on corrupt state, `0`
+otherwise; a corrupt review store only zero-fills `review_phases` and
+appends a diagnostic note.
 
-## doctor [--json] [--skip-canary] [--canary-image IMG] [--canary-command CMD] [--config-check] [--config PATH] [--llm-probe] [--record-thinking CLASS]
+## doctor [--json] [--skip-canary] [--canary-image IMG] [--config-check] [--config PATH] [--llm-probe] [--record-thinking CLASS]
 
 With `--config-check`, preview Caduceus 3.0 config migration issues (keys
 3.0 removes or renames) as a checklist and exit `1` when findings exist,
 without loading the daemon config, running readiness checks, or writing
 state. `--config PATH` selects the file to check (default: the standard
-load chain). This is a preview only — valid 2.x configs still load
-unchanged. `--config-check` also prints a cleartext-HTTP advisory
+load chain). The already-deleted keys are enforced at load, not just
+previewed: a config still carrying `executor_mode`,
+`reduced_containment_acknowledged`, `worker_command`, `worker_env_allowlist`,
+`github_token`, or a ticket-work key hard-fails config load with a named
+migration message; the renames and `workdir_base` still load unchanged.
+`--config-check` also prints a cleartext-HTTP advisory
 warning when `CADUCEUS_LLM_BASE_URL` is `http://` and an API key is
 configured (loopback/LAN/public wording; advisory only — the exit
 code is unchanged).
@@ -134,10 +139,10 @@ budgets **attempts = actual HTTP sends** (retries and downgrade
 resends included), capped at 24 sends per model; hitting the cap
 aborts that model's matrix with a partial row still written. It
 requires `auto_review.engine: in_process` and conflicts with
-`--config-check`, `--skip-canary`, `--canary-image`, and
-`--canary-command`. It does not run readiness or the canary and
-writes no informational doctor report; the plain readiness doctor
-never reads the capabilities file. `--record-thinking CLASS`
+`--config-check`, `--skip-canary`, and `--canary-image`. It does not
+run readiness or the canary and writes no informational doctor
+report; the plain readiness doctor never reads the capabilities
+file. `--record-thinking CLASS`
 (`safe`, `needs_preservation`, `silent_off`, `incompatible`,
 `n_a_thinking`) additionally deposits a manually determined
 thinking-mode class into the rows written by this run. Rotating the API key
@@ -167,10 +172,9 @@ pre-probe row's counters.
 
 Check live OCI production readiness and print a human summary or JSON. The
 optional diagnostic canary runs the real executor path against a pinned image;
-skip it with `--skip-canary`, or configure it with `--canary-image` +
-`--canary-command` (or the `CADUCEUS_DOCTOR_CANARY_IMAGE` /
-`CADUCEUS_DOCTOR_CANARY_COMMAND` environment variables). An informational report
-is written into the state directory. Exits `1` when the verdict is
+skip it with `--skip-canary`, or configure it with `--canary-image` (or the
+`CADUCEUS_DOCTOR_CANARY_IMAGE` environment variable). An informational
+report is written into the state directory. Exits `1` when the verdict is
 `Unavailable`.
 
 ## worktree-gc [--older-than-days N] [--dry-run]
