@@ -64,8 +64,8 @@ pub use self::inner::tick_inner;
 pub use self::review_discovery::*;
 pub use self::review_rerun::*;
 pub use self::run::{
-    build_worker_pool, run, run_blocking, run_with_config, run_with_config_and_clock, tick,
-    tick_error_exits, MAX_CONSECUTIVE_ERROR_WINDOW_SECS,
+    build_worker_pool, race_tick_with_listener, run, run_blocking, run_with_config,
+    run_with_config_and_clock, tick, tick_error_exits, MAX_CONSECUTIVE_ERROR_WINDOW_SECS,
 };
 
 pub use self::awaiting_review::{

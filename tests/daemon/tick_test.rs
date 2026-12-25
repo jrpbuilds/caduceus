@@ -2072,3 +2072,54 @@ async fn run_with_config_long_lived_survives_secondary_rate_limit_403() {
         "sustained paced polls actually happened: {polls}"
     );
 }
+
+/// Fake tick + listener pair for the cancel race: the listener
+/// cancels the shared token and returns, like `listen_on` after its
+/// pool drain. The tick finalizes only after observing the
+/// cancellation and crossing another await, so dropping the tick
+/// future at the cancel instant leaves the flag false — drop-side
+/// finalization (cache flush, run guards) cannot set it.
+async fn run_cancel_race(long_lived: bool) -> (caduceus::error::CaduceusResult<TickOutcome>, bool) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let finalized = Arc::new(AtomicBool::new(false));
+    let token = CancellationToken::new();
+    let tick_finalized = Arc::clone(&finalized);
+    let tick_token = token.clone();
+    let mut tick_fut = std::pin::pin!(async move {
+        tick_token.cancelled().await;
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        tick_finalized.store(true, Ordering::SeqCst);
+        Ok::<TickOutcome, CaduceusError>(TickOutcome::Processed)
+    });
+    let listener_token = token.clone();
+    let listener = async move {
+        listener_token.cancel();
+        Ok::<(), std::io::Error>(())
+    };
+    let outcome =
+        caduceus::tick::race_tick_with_listener(tick_fut.as_mut(), listener, long_lived).await;
+    (outcome, finalized.load(Ordering::SeqCst))
+}
+
+#[tokio::test]
+async fn oneshot_cancel_awaits_tick_finalization() {
+    // One-shot cancel discards the tick outcome (Cancelled / exit 0)
+    // but must still await the tick so finalization completes.
+    let (outcome, finalized) = run_cancel_race(false).await;
+    assert!(matches!(outcome, Ok(TickOutcome::Cancelled)), "{outcome:?}");
+    assert!(
+        finalized,
+        "one-shot cancel must await tick finalization before returning"
+    );
+}
+
+#[tokio::test]
+async fn long_lived_cancel_awaits_tick_and_returns_its_outcome() {
+    let (outcome, finalized) = run_cancel_race(true).await;
+    assert!(matches!(outcome, Ok(TickOutcome::Processed)), "{outcome:?}");
+    assert!(
+        finalized,
+        "long-lived cancel must await tick finalization before returning"
+    );
+}
