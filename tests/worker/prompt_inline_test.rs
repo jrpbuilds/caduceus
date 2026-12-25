@@ -109,9 +109,9 @@ fn markdown_fence_injection_is_neutralised() {
     let _ = count_after;
     let _ = body_replacement_count;
     // The sanitiser replaces each 3-backtick run with
-    // `~~~~~~\n` (6 tildes). The adversarial body has two
-    // such runs; we expect at least 12 tildes and zero
-    // stray 3-backtick sequences from the body.
+    // `~~~~~~` (6 tildes, no inserted newline). The adversarial
+    // body has two such runs; we expect at least 12 tildes and
+    // zero stray 3-backtick sequences from the body.
     assert!(p.matches('~').count() >= 12);
     // Also confirm the prompt's structural fences are
     // still present.
