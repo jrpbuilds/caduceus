@@ -7,10 +7,7 @@
 # systemd environment-file syntax: KEY=value per line, no quoting needed
 # for plain tokens, "#" starts a comment, no variable expansion.
 #
-# The GitHub API token (fine-grained PAT) used for polling, labels,
-# comments, and PRs. Git push uses the service user's SSH key or
-# credential helper instead — configure that separately, never reuse
-# this token for push.
+# The GitHub API token (fine-grained PAT) used for GitHub API calls.
 # The packaged config path is pinned here, active by default: the system
 # unit relies on it, and EnvironmentFile variables override Environment=
 # lines in the unit, so this is the only place the pin actually wins.
@@ -22,3 +19,9 @@ CADUCEUS_CONFIG=/etc/caduceus/config.yaml
 # Optional: GitHub App private key, only when the config file sets
 # github_app.private_key_env to this name.
 #CADUCEUS_GITHUB_APP_PRIVATE_KEY=
+#
+# LLM settings for the default in-process review engine (never in YAML):
+#CADUCEUS_LLM_BASE_URL=
+#CADUCEUS_LLM_MODEL=
+#CADUCEUS_LLM_MODEL_VERIFIER=
+#CADUCEUS_LLM_API_KEY=

@@ -17,27 +17,31 @@ poll_interval_seconds: 120
 
 # Daemon state. StateDirectory=caduceus in the system unit creates this
 # directory owned by the caduceus service user. Never edit state files by
-# hand; use the caduceus queue/review/status commands.
+# hand; use the caduceus review/status commands. The daemon maintains
+# bare mirrors under repo_storage_root (default <state_dir>/repos), so
+# no pre-cloned local checkouts are required.
 state_dir: /var/lib/caduceus
 log_path: /var/lib/caduceus/processor.log
-
-# Watched repositories live at ~/projects/<owner>/<repo> (the fixed
-# default clone root for the service user). Put local clones (each
-# with a working origin and non-interactive git credentials for the
-# caduceus user) under that directory.
 
 # REQUIRED EDIT: owner/repo slugs to poll, e.g.
 # watched_repos:
 #   - example-org/example-repo
+# Omit or leave [] with github_app configured to discover installed repos.
 watched_repos: []
 
-# REQUIRED EDIT: digest-pinned worker image. 3.0 execution is OCI-only;
-# replace the placeholder digest below with your built worker image
-# digest (`caduceus doctor` checks readiness). Auto-review of PRs uses
-# the same sandbox; to enable it, uncomment the review block below
-# (its presence enables PR review). See docs/auto-review.md.
-sandbox:
-  image: "caduceus-worker@sha256:0000000000000000000000000000000000000000000000000000000000000000"
+# PR review. Presence of `review:` enables it; omitting the block
+# disables it. The default `in_process` engine runs inside the daemon
+# and needs no `sandbox:` block; it reads LLM settings from
+# CADUCEUS_LLM_BASE_URL, CADUCEUS_LLM_MODEL, and CADUCEUS_LLM_API_KEY
+# (optional CADUCEUS_LLM_MODEL_VERIFIER) in
+# /etc/caduceus/environment. See docs/auto-review.md.
+review:
+  engine: in_process
+#
+# Optional OCI engine: set `review.engine: oci` and uncomment a
+# digest-pinned image (`caduceus doctor` checks readiness):
+# sandbox:
+#   image: "caduceus-worker@sha256:<64 hex>"
 #
 # Optional sandbox keys:
 #   engine: docker            # or podman
@@ -45,5 +49,3 @@ sandbox:
 #   resources: { cpus: 2.0, memory_mb: 2048, pids: 256, tmpfs_mb: 256, shm_mb: 64 }
 #   network: none             # none | unrestricted (never host)
 #   pass_env: []              # exact names only; credential names refused at load
-#
-# review:

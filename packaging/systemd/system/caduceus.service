@@ -7,8 +7,8 @@
 #   env file   /etc/caduceus/environment   (operator secrets, optional)
 #
 # CADUCEUS_CONFIG is pinned in the environment file (below) so this unit
-# never falls through to per-user discovery (~/.config/caduceus/config.yaml)
-# or the legacy Hermes state default. The pin cannot live in an
+# never falls through to per-user discovery (~/.config/caduceus/config.yaml).
+# The pin cannot live in an
 # Environment= line here: systemd gives EnvironmentFile precedence over
 # Environment= for the same variable, regardless of ordering. The binary
 # treats a missing CADUCEUS_CONFIG file as a hard error, so deleting
@@ -19,7 +19,7 @@
 # shipping alongside it would invite double-running the daemon.
 
 [Unit]
-Description=Caduceus review and ticket daemon
+Description=Caduceus GitHub PR review daemon
 Documentation=https://github.com/jrpbuilds/caduceus/blob/main/docs/cli.md
 After=network-online.target
 Wants=network-online.target

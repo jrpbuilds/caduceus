@@ -32,7 +32,7 @@
 Name:           caduceus
 Version:        2.3.0
 Release:        1%{?dist}
-Summary:        Review and ticket daemon for GitHub (standalone, no Hermes plugin)
+Summary:        GitHub pull request review daemon
 
 License:        MIT
 URL:            https://github.com/jrpbuilds/caduceus
@@ -50,11 +50,12 @@ Requires:       glibc >= 2.34
 Requires:       systemd
 
 %description
-Caduceus is a single-host daemon that auto-reviews pull requests and
-implements labelled handoff tickets. This package installs the standalone
-binary, its systemd units, a man page, and a configuration skeleton under
-%{_sysconfdir}/caduceus. It contains no Hermes plugin; standalone installs supply
-their own worker harness via worker_command in the configuration.
+Caduceus is a standalone single-host daemon that auto-reviews GitHub
+pull requests. This package installs the binary, its systemd units, a
+man page, and a configuration skeleton under %{_sysconfdir}/caduceus.
+Review runs in-process by default (LLM settings from the environment);
+set `review.engine: oci` with a digest-pinned `sandbox:` block to run
+reviews in a container instead.
 
 %prep
 %setup -q

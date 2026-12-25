@@ -3,7 +3,7 @@
 //! the real `Config::load()` path.
 //!
 
-use caduceus::config::{Config, RawEnv, SetupAction};
+use caduceus::config::{Config, RawEnv, ReviewEngine, SetupAction};
 #[path = "../fixtures/mod.rs"]
 mod fixtures;
 
@@ -156,12 +156,20 @@ fn setup_config_creates_mode_0600() {
             content.contains("poll_interval_seconds"),
             "config should contain poll_interval_seconds"
         );
-        // P6-4: the generated template carries an active sandbox:
-        // block (3.0 review is OCI-only) and none of the deleted
-        // executor keys.
+        // The generated template carries the default `in_process`
+        // review block and no active sandbox block; the OCI form is
+        // documented commented out for `review.engine: oci`.
         assert!(
-            content.contains("sandbox:"),
-            "config should contain a sandbox: block"
+            content.contains("review:"),
+            "config should contain a review: block"
+        );
+        assert!(
+            content.contains("engine: in_process"),
+            "config should default to the in_process engine"
+        );
+        assert!(
+            !content.contains("0000000000000000000000000000000000000000000000000000000000000000"),
+            "config must not carry a placeholder sandbox digest"
         );
         for deleted in [
             "worker_command",
@@ -190,7 +198,9 @@ fn setup_config_creates_mode_0600() {
             },
         )
         .expect("generated config must load through Config::from_raw");
-        assert!(loaded.sandbox.is_some());
+        assert!(loaded.sandbox.is_none());
+        let review = loaded.review.expect("generated config enables review");
+        assert_eq!(review.engine, ReviewEngine::InProcess);
     });
 }
 
