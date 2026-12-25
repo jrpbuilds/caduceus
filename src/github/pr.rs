@@ -4,12 +4,13 @@
 //! rows with all-`Option` fields (GitHub omits or nullifies fields
 //! benignly; `head.repo` becomes `None` when the head branch is
 //! deleted). [`list_pull_requests`] follows `rel="next"` Link
-//! headers with the daemon-wide page cap and per-page rate-limit
-//! check; [`fetch_pull_request`] maps a 404 to `Ok(None)`
-//! (auto-review gone-state B, of the spec);
-//! [`create_pr_comment`] and [`update_pr_comment`] ride the
-//! public-voice gate ([`check_voice_or_error`],
-//! `VoiceChannel::Comment`) before any HTTP.
+//! headers under the daemon-wide page cap and parses pages as
+//! delivered, including ones reporting zero remaining quota;
+//! rate limits surface as the transport's typed 403/429 errors;
+//! [`fetch_pull_request`] maps a 404 to `Ok(None)` (auto-review
+//! gone-state B, of the spec); [`create_pr_comment`] and
+//! [`update_pr_comment`] ride the public-voice gate
+//! ([`check_voice_or_error`], `VoiceChannel::Comment`) before any HTTP.
 
 use chrono::{DateTime, Utc};
 use serde::Deserialize;
