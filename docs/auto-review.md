@@ -33,14 +33,16 @@ admission when `require_ci_pass` is on (the default).
 
 ## Enabling Auto Review
 
-Auto Review requires OCI execution — reviewing untrusted PR content needs
-containment. The minimal config looks like this:
+Auto Review runs on the `in_process` engine by default — no `sandbox:` block
+is required. Opt in to the containerized worker with `review.engine: oci`;
+that path requires a `sandbox:` block, like this:
 
 ```yaml
 sandbox:
   image: registry.example.com/caduceus-worker@sha256:<64-hex-digest>
   # ... other sandbox fields: see the Config reference below
 review:
+  engine: oci
   publication_mode: update  # presence of this block enables review (default)
   # require_ci_pass: true   # default — omit; false also admits known-red heads
   # tool_batching: false    # default — omit; true enables concurrent batched tool execution (execution-only); not yet effective on the OCI worker path
@@ -61,7 +63,7 @@ review:
   #     output: "1.20"
 ```
 
-Before enabling, run `caduceus doctor` to confirm OCI readiness.
+Before enabling `review.engine: oci`, run `caduceus doctor` to confirm OCI readiness.
 
 ### Finder loop budgets by bucket
 
@@ -187,18 +189,13 @@ from. Rollback is re-pinning the previous digest. The pull policy
 the registry is contacted; every path still verifies against the
 pin.
 
-### A sandbox block is required
+### When a sandbox block is required
 
-3.0 review is OCI-only: config load fails unless a `sandbox:` section with a
-valid `sandbox.image` (digest-pinned) is present:
-
-```text
-`sandbox:` section with a valid `sandbox.image`
-(name@sha256:<64 hex>) is required (3.0 review is OCI-only)
-```
-
-The only exemption is the in-process review engine, which never executes the
-sandbox worker. Legacy `executor_mode` / `worker_command` keys from 2.x
+A `sandbox:` section with a valid `sandbox.image` (`name@sha256:<64 hex>`,
+digest-pinned) is required only when `review.engine: oci` is selected — or
+when no `review:` block is present at all; config load fails without one.
+The default `in_process` engine never executes the sandbox worker and needs
+no `sandbox:` section. Legacy `executor_mode` / `worker_command` keys from 2.x
 configs fail load with a named migration message (`caduceus doctor
 --config-check` lists them).
 
@@ -486,7 +483,7 @@ failure, not a silent ignore.
 | `worker_parallelism` | `u32` | `1` | `:415` | Top-level global pool permits (all repos, issues + reviews) |
 | `per_repo_parallelism` | `u32` | `1` | `:433` | Top-level per-repo cap **per tick process** (overlapping ticks multiply it host-wide); effective same-repo concurrency per process = `min(global permits available, per_repo_parallelism)`; must be `> 0` |
 | `state_backend` | `String` | `"json"` | `:319` | `"json"` or `"sqlite"`; review supports both |
-| `sandbox` | block | absent | `:136, :437` | Required unless the in-process review engine is selected (3.0 review is OCI-only) |
+| `sandbox` | block | absent | `:136, :437` | Required unless the in-process review engine is selected |
 | `github_app` | block | absent | `GitHubAppConfig` | GitHub App installation-token auth. When present it takes precedence over the static token chain (`$CADUCEUS_GITHUB_TOKEN` → `$GITHUB_TOKEN` → `gh auth token`); a PEM load failure is a hard error with **no fallback** to a user PAT. The final `gh auth token` rung is deprecated: resolving through it logs a deprecation warning (Phase 3 slice S3.2a) — migrate to App config or `CADUCEUS_GITHUB_TOKEN`. A config still carrying a `github_token` value fails to load (rung deleted in Phase 3 slice S3.2b) — move the token to `CADUCEUS_GITHUB_TOKEN`. See "GitHub App authentication" under Troubleshooting |
 | `github_app.app_id` | `u64` | required | | GitHub App ID; must be `> 0` |
 | `github_app.private_key_path` / `github_app.private_key_env` | string | exactly one required | | PEM source: a `.pem` path on disk, or the name of the env var holding the PEM. Both set (or neither) is a load error. The env name must not be a denied credential name: the conventional `CADUCEUS_GITHUB_APP_PRIVATE_KEY` is hard-denied from worker environments like every credential name (`denied_name` authority, re-applied to every `sandbox.pass_env` entry at assembly) |
