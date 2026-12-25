@@ -29,13 +29,15 @@ inert fossils that are never read and may be deleted.
 The trusted-host subprocess executor, the worker supervisor
 (`caduceus __worker-supervisor`), and the `executor_mode`,
 `reduced_containment_acknowledged`, `worker_command`, and
-`worker_env_allowlist` config keys are deleted. 3.0 review is
-OCI-only: configs now require a `sandbox:` section with a
-digest-pinned `sandbox.image` (the in-process review engine is
-the only exemption). A config still carrying any deleted key
-fails load with a named migration message (`executor_mode:
-trusted_host` keeps its special message); `caduceus doctor
---config-check` lists them before you upgrade.
+`worker_env_allowlist` config keys are deleted. Review runs through
+one of two engines: `in_process` — the default whenever a `review:`
+block is present, running the engine in the daemon against the
+configured LLM gateway with no `sandbox:` section — or `oci`, which
+runs `caduceus worker-run` inside a digest-pinned `sandbox.image`
+and requires a `sandbox:` section. A config still carrying any
+deleted key fails load with a named migration message
+(`executor_mode: trusted_host` keeps its special message);
+`caduceus doctor --config-check` lists them before you upgrade.
 
 No schema bump: the `oci_runs.worker_command_sha256` column is
 retained and now carries a sentinel digest until the next schema
@@ -55,6 +57,12 @@ Fourteen removed keys — `archive_on_retry`, `attic_retention_days`,
 `workdir_base` — fail load, one named message per key with no
 fallback dual-read (`executor_mode: trusted_host` keeps its special
 message; `github_token` keeps its Phase 3 rung message).
+
+Of the removed keys, `workdir_base` changes where clones live:
+review worktrees are created under `repo_storage_root` (default
+`<state_dir>/repos`), and watched-repo clones default to
+`~/projects/<owner>/<repo>` — a derived root the config can no
+longer move.
 
 The renames are enforced the same way: `auto_review` → `review`
 (the section's presence enables review; there is no `enabled` key),

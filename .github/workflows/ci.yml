@@ -631,13 +631,13 @@ jobs:
           # action). Certification runs when ANY changed file matches
           # the cert-relevant list — named from the live suite's actual
           # dependencies (executor engine pipeline, config env
-          # rendering, OCI run state, per-claim dispatch, worker
-          # bridge + reference image, the suite sources + mapping doc,
-          # and the certification workflows themselves). Schedule and
-          # workflow_dispatch always certify. A path is off this list
-          # only when its change cannot alter in-container facts;
-          # everything else still compiles/tests under
-          # rust-stable/clippy regardless.
+          # rendering, OCI run state, per-review dispatch, worker
+          # bridge + production/reference images, the suite sources +
+          # mapping doc, and the certification workflows themselves).
+          # Schedule and workflow_dispatch always certify. A path is
+          # off this list only when its change cannot alter
+          # in-container facts; everything else still compiles/tests
+          # under rust-stable/clippy regardless.
           cert_needed=false
           diff_range=""
           case "$EVENT_NAME" in
@@ -655,7 +655,7 @@ jobs:
           if [ -n "$diff_range" ]; then
             while IFS= read -r -d '' file; do
               case "$file" in
-                src/executor/*|src/infra/config/*|src/state/oci_run*|src/daemon/tick/per_claim.rs|oci-images/worker-reference-image/*|tests/executor/*|tests/integration/oci_*_test.rs|docs/certification/*|.github/workflows/oci-certify.yml|.github/workflows/oci-live-nightly.yml|.github/workflows/release.yml)
+                src/executor/*|src/infra/config/*|src/state/oci_run*|src/daemon/tick/per_review.rs|oci-images/worker-image/*|oci-images/worker-reference-image/*|tests/executor/*|tests/integration/oci_*_test.rs|docs/certification/*|.github/workflows/oci-certify.yml|.github/workflows/oci-live-nightly.yml|.github/workflows/release.yml)
                   cert_needed=true
                   ;;
               esac

@@ -1,8 +1,9 @@
 # CLI reference
 
 Every subcommand of the `caduceus` binary, its flags and defaults, and exit
-codes. The daemon is driven by a cron job
-that runs `caduceus run`; everything else here is operator tooling.
+codes. The daemon runs `caduceus run` (single cron tick) or
+`caduceus run --loop` under a supervisor (the packaged systemd units use
+`--loop`); everything else here is operator tooling.
 
 ```text
 caduceus run [--loop]
@@ -12,24 +13,17 @@ caduceus doctor [--json] [--skip-canary] [--canary-image IMG]
               [--llm-probe] [--record-thinking CLASS]
 caduceus worktree-gc [--older-than-days N] [--dry-run]
 caduceus worker-run                         # OCI worker mode (env-contract only)
-caduceus queue                              # list (default)
-caduceus queue show [<owner/repo#n>] [--json]
-caduceus queue reset <owner/repo#n> [--dry-run] [--json]
-              [--force-finalization-reset]
-caduceus queue reprocess <owner/repo#n> [--dry-run] [--json]
-caduceus queue remove <owner/repo#n> [--dry-run] [--force] [--json]
 caduceus review                             # list (default)
 caduceus review list [<owner/repo>] [--json]
 caduceus review show <owner/repo> <pr> [--json]
 caduceus review reset <owner/repo> <pr> [--dry-run] [--json]
 caduceus review reprocess <owner/repo> <pr> [--dry-run] [--json]
 caduceus review remove <owner/repo> <pr> [--dry-run] [--force] [--json]
-caduceus migrate-state --from <path> [--dry-run]
 caduceus migrate-state --to-sqlite [--dry-run]
 caduceus migrate-state --rebuild-incremental-vacuum [--dry-run]
 caduceus migrate-state --full-vacuum [--dry-run]
 caduceus setup [--dry-run]
-caduceus logs [--lines N] [--follow]
+caduceus logs [--lines N] [-f|--follow]
 ```
 
 ## Conventions
@@ -38,11 +32,10 @@ caduceus logs [--lines N] [--follow]
   (git-style); it never runs a tick.
 - Every subcommand resolves its configuration from `$CADUCEUS_CONFIG` when set,
   falling back to the canonical resolution chain (`Config::load`).
-- `--json` output is a versioned envelope: the queue commands emit `schema:
-  "queue/1.0"` with `app_version`, `state_dir`, `diagnostic`, and `payload`
-  fields; the review commands emit `schema: "review/1.2"`; `status` emits its
-  own `version` field.
-- Bare `caduceus queue` and `caduceus review` default to list (symmetric).
+- `--json` output is a versioned envelope: the review commands emit `schema:
+  "review/1.2"` with `app_version`, `state_dir`, `diagnostic`, and `payload`
+  fields; `status` emits its own `version` field.
+- Bare `caduceus review` defaults to list.
 - Exit codes:
 
 | Command | Exit codes |
@@ -92,7 +85,7 @@ stability). Exits `2` when no state exists yet, `1` on corrupt state, `0`
 otherwise; a corrupt review store only zero-fills `review_phases` and
 appends a diagnostic note.
 
-## doctor [--json] [--skip-canary] [--canary-image IMG] [--config-check] [--config PATH] [--llm-probe] [--record-thinking CLASS]
+## doctor
 
 With `--config-check`, preview Caduceus 3.0 config migration issues (keys
 3.0 removes or renames) as a checklist and exit `1` when findings exist,
@@ -106,11 +99,10 @@ prints a cleartext-HTTP advisory warning when `CADUCEUS_LLM_BASE_URL` is
 configured (loopback/LAN/public wording; advisory only — the exit
 code is unchanged).
 
-Which `http://` base-URL hosts are allowed follows the B10 host
-matrix. The doctor advisory above fires only when an API key is
-configured; the engine-entry refusal in the last column applies
-whether or not a key is set, and the same validation runs at config
-load for `sandbox.base_url`:
+Which `http://` base-URL hosts are allowed: the doctor advisory above
+fires only when an API key is configured; the engine-entry refusal in the
+last row applies whether or not a key is set, and the same validation
+runs at config load for `sandbox.base_url`:
 
 | Host class | `http://` at engine entry | `doctor --config-check` (key set) |
 |---|---|---|
@@ -123,8 +115,7 @@ Base URLs carrying userinfo, a query or fragment, or a path ending
 in `/chat/completions` are refused as malformed (the value must be
 the gateway base, not the endpoint itself). An unset
 `CADUCEUS_LLM_BASE_URL` with `review.engine: in_process` fails
-terminally at engine entry — there is no silent default endpoint
-(B10).
+terminally at engine entry — there is no silent default endpoint.
 
 With `--llm-probe`, actively probe the configured LLM gateway and
 model(s) and persist capability rows to
@@ -185,70 +176,24 @@ holds it.
 ## worker-run
 
 Run one review engine pass in-process from the container
-contract env (OCI worker mode, slice 2/5). Reads the input
+contract env (OCI worker mode). Reads the input
 envelope at `CADUCEUS_INPUT_PATH`, runs the engine over the
 mirror at `CADUCEUS_REPO_PATH` using `CADUCEUS_SANDBOX_MODEL` /
 `CADUCEUS_SANDBOX_BASE_URL` / `CADUCEUS_SANDBOX_VERIFIER_MODEL`
 and `CADUCEUS_WORKER_LLM_API_KEY`, and writes the output
 envelope to `CADUCEUS_RESULT_PATH`. Takes no flags; missing
 env vars or envelope fields fail loudly with the variable or
-field named on stderr. See `docs/auto-review.md`
-("OCI worker mode") for the contract and the C1 redaction
-parity delta.
-
-## queue / queue show [<owner/repo#n>] [--json]
-
-Bare `caduceus queue` is an alias for `queue show` with no issue (list form).
-List every queue entry as a table (key, phase, ticket type, attempts,
-generation, age) or print full detail for one entry, including its finalization
-checkpoint (branch, run id, stage, PR). Read-only: `show` snapshots under the
-shared state lock, never writes, and does not take the daemon lock, so it is
-safe to run alongside a live tick. `--json` emits the `queue/1.0` envelope; a
-missing entry yields a `"no_entry"` diagnostic and a non-zero exit.
-
-## queue reset <owner/repo#n> [--dry-run] [--json] [--force-finalization-reset]
-
-Return a `Failed`, `Skipped`, or `NeedsAttention` entry to `Queued`, clearing
-the retry counter and run-tracking fields. The saved finalization checkpoint is
-preserved by default so a follow-up tick resumes from the saved branch / PR;
-`--force-finalization-reset` drops it after warning about the affected branch
-and pull request — the remote branch and PR are never deleted by the daemon. The
-live path takes the daemon lock and refuses to run while an active claim file
-exists for the entry. `--dry-run` prints the planned change without mutating
-anything.
-
-## queue reprocess <owner/repo#n> [--dry-run] [--json]
-
-Create a new generation for an issue: the generation counter is incremented and
-a terminal entry moves back to `Queued` with the retry counter cleared and no
-backoff, making it immediately claimable on the next tick. Use it to fast-track
-a retry after fixing the root cause, or to reopen a finished entry. Refuses only
-`AwaitingReview` (human review must complete first). Distinct from `reset`,
-which retries the same generation. The live path mutates state under the queue's
-exclusive lock but does not take the daemon lock; prefer running it while no
-tick is in flight. `--dry-run` prints the current and would-be generation.
-`--json` emits the versioned `queue/1.0` envelope used by
-`reset`/`remove`/`show`, with an `action: "reprocess"` payload carrying `key`,
-`dry_run`, `previous_generation`, and `new_generation` (the generation the store
-persisted).
-
-## queue remove <owner/repo#n> [--dry-run] [--force] [--json]
-
-Drop a queue entry entirely. Only the queue entry is removed: the worktree,
-claim file, remote branch, and pull request are left for the reaper /
-`worktree-gc` and are never touched under any flag. By default it refuses
-`InProgress`, `AwaitingReview`, and `Done` entries; `--force` relaxes the phase
-guard only — an entry with a live claim file is always refused. The live
-path takes the daemon lock; `--dry-run` mirrors the same guards read-only.
+field named on stderr. See
+[docs/auto-review.md](auto-review.md) ("OCI worker mode") for
+the contract and the redaction parity delta.
 
 ## review / review list [<owner/repo>] [--json]
 
 Bare `caduceus review` is an alias for `review list`. List every review queue
 entry as a table (key, phase, attempts, generation, verdict, publication,
 run id) with aggregate phase counts (queued, in_progress, done, failed,
-skipped, needs_attention) in the header — the former `review status` surface.
-An optional `owner/repo` filter scopes both the rows and the counts (same
-case-insensitive match the old `status` filter used). Read-only: the daemon
+skipped, needs_attention) in the header. An optional `owner/repo` filter scopes
+both the rows and the counts (case-insensitive match). Read-only: the daemon
 lock is never taken and state is never written. `--json` emits the
 `review/1.2` envelope with `counts` and the full per-row field set — repo, PR,
 base SHA, head SHA, merge base, review state, run id, review generation,
@@ -287,8 +232,8 @@ Create a new generation for a terminal review (`Failed`, `Skipped`,
 `NeedsAttention`, or `Done`): bump `review_generation`, re-arm publication
 atomically (`Pending`, attempts 0, clear `next_publish_at` /
 `last_publish_error`), and move the entry to `Queued`. Refuses `Queued` /
-`InProgress` and an active claim file. Like `queue reprocess`, the live path
-uses the review exclusive lock but does not take the daemon lock. `--json`
+`InProgress` and an active claim file. The live path uses the review
+exclusive lock but does not take the daemon lock. `--json`
 emits `action: "reprocess"` and `dry_run` with `key`, `previous_generation`,
 and `new_generation` (uniform wrapper below).
 
@@ -310,36 +255,26 @@ alongside the outcome fields (key order is not significant). A dry-run
 payload and its live counterpart
 differ only in `dry_run` (and in predicted vs applied values where the
 command reports them), so scripts can key off `action`/`dry_run` without
-tracking how the command was invoked. The `queue` commands still emit their
-older mixed `queue/1.0` shapes (bare outcomes for live `queue reset` and for
-both `queue remove` modes); that divergence is intentional for now —
-unifying the queue envelope is a separate schema revision.
+tracking how the command was invoked.
 
 Review CLI field semantics and sticky-comment behaviour are covered in
 [docs/auto-review.md](auto-review.md); module map in
 [docs/architecture/auto-review.md](architecture/auto-review.md).
 
-## migrate-state --from <path> [--dry-run]
-
-Import a legacy v0 JSON state file into the current schema under
-`<state_dir>/state.json`. The import is idempotent (already-present entries are
-skipped), takes the daemon lock, validates every record, and leaves live state
-unchanged on malformed input. A successful write creates a timestamped backup in
-the state directory.
-
 ## migrate-state --to-sqlite [--dry-run]
 
-Migrate the JSON issue queue, `state_meta.json`, and Auto Review sidecars
-(`review_queue.json`, `review_state.json`, `review_history.json`,
-`review_ci_rejections.json`) into the SQLite state store and flip
-`state_backend` to `sqlite` in the operator's config. JSON files are preserved
-alongside the SQLite store; rollback is config-side. Review tables that already
-contain rows are skipped so a later re-run cannot overwrite newer SQLite data
-from leftover JSON backups. `review-claims/` stays on disk for both backends.
+Migrate the JSON review state files (`review_queue.json`,
+`review_state.json`, `review_history.json`, `review_ci_rejections.json`)
+and `state_meta.json` into the SQLite state store, and write
+`state_backend: sqlite` back to the config file the daemon loads. JSON files
+are preserved alongside the SQLite store; rollback is config-side. Review
+tables that already contain rows are skipped so a later re-run cannot
+overwrite newer SQLite data from leftover JSON backups. `review-claims/`
+stays on disk for both backends.
 
-`--from` and `--to-sqlite` are mutually exclusive;
-`--rebuild-incremental-vacuum` and `--full-vacuum` conflict with both
-(and with each other). Exactly one migrate-state mode is required.
+Exactly one migrate-state mode is required (`--to-sqlite`,
+`--rebuild-incremental-vacuum`, or `--full-vacuum`); the three mode flags
+are mutually exclusive, and `--dry-run` applies to whichever is chosen.
 
 ## migrate-state --rebuild-incremental-vacuum [--dry-run]
 
@@ -349,7 +284,7 @@ verified `VACUUM INTO` rebuild: every user table's row count and a
 database is preserved as `state.db.backup-<ts>.pre-vacuum` (the backup
 class retention never prunes), and a failed install — including the
 post-install verification — restores it. Afterwards the tick's
-incremental vacuum (step 3.5i) returns pages freed by retention
+incremental vacuum returns pages freed by retention
 deletions to the operating system instead of leaving them on the
 freelist. Refuses to run while a tick holds either the scheduler
 leadership lock or `daemon.lock`. `--dry-run` reports the current
@@ -373,13 +308,12 @@ under `~/.config/caduceus/config.yaml`; refuses when `$CADUCEUS_CONFIG` is
 set, and leaves an existing file untouched. `--dry-run` prints the planned
 action without writing.
 
-## logs [--lines N] [--follow]
+## logs [--lines N] [-f|--follow]
 
 Print the last `N` lines (default 100) of the configured daemon log
-(`log_path`, default `<state_dir>/processor.log`). `--follow` keeps
+(`log_path`, default `<state_dir>/processor.log`). `-f`/`--follow` keeps
 printing lines as they are appended (Ctrl-C stops). Exits `1` when the
-config cannot be resolved or the log file cannot be read. (P6-1/L9 port
-of the former chat-only `logs` surface; the companion freshness check
-ships as the informational `tick_freshness` field on `doctor --json` —
-last-tick age from `last_tick_started`, stale at 1800s or more — and
-never affects the readiness verdict.)
+config cannot be resolved or the log file cannot be read. The companion
+freshness check ships as the informational `tick_freshness` field on
+`doctor --json` — last-tick age from `last_tick_started`, stale at 1800s
+or more — and never affects the readiness verdict.
