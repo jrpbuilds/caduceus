@@ -5,7 +5,7 @@ Status: **Draft** (Phase 0–3 sections Accepted — Phase 3 closed
 Phase 4 Accepted (Jake rulings 2026-12-20 Europe/London);
 Phase 5 elaborated (Jake rulings 2026-12-21 Europe/London);
 Phase 6 elaborated (Jake rulings 2026-12-22 Europe/London);
-Phase 7 outline until its gate). Trunk-based:
+Phase 7 Accepted (Jake rulings 2026-12-23 Europe/London)). Trunk-based:
 phases 0–5 merge to `main`
 incrementally; `main` is 3.0-dev from Phase 0. No 2.4.0. Short cutover
 branch only for the breaking tail (Phase 2.5 flip + Phase 6 deletions).
@@ -82,15 +82,15 @@ superseded text quoted.
 | R43 | Findings-as-issues | Accepted | Not in 3.0.0; App must not request Issues-write |
 | R44 | Voice gate | Accepted | Keep; `Comment` channel reused for annotations |
 | R45 | Dead sandbox resolver | Deferred (Phase 5.3) — superseded by Phase 2.5 D5 | Delete `resolve_review_sandbox` during lab spec work |
-| R46 | Packs | Accepted | Core + PHP/Laravel in 3.0.0; rest evidence-driven |
-| R47 | Manifest `setup` | Accepted | Post-3.0.0; interim = manual App registration |
+| R46 | Packs | Superseded (Jake, 2026-12-19 / 2026-12-23 Europe/London, OD1) | No packs programme and no `select_packs` (`select_packs` removed in P6-1b, #955); core prompt assets stay plain assets. Any future pack proposal requires a fresh decision-log ruling (supersedes "Core + PHP/Laravel in 3.0.0; rest evidence-driven", via #781) |
+| R47 | Manifest `setup` | Accepted (pinned 2026-12-23 Europe/London, OD3) | Post-3.0.0; interim = manual App registration — **pinned (Jake, 2026-12-23, OD3)**: P7-1 (#976) ships the design note for a manifest-only first increment (no keygen; emission format and permission-set source of truth pinned in P7-1) plus an end-to-end verified manual App registration runbook; generator implementation is explicitly P7-8, post-3.0.0 |
 | R48 | Reference image | Deferred | Keep cert probes decoupled from bridge; delete result-writing scripts — **amended (Jake, 2026-12-22 Europe/London)**: `write-result.sh` descoped from Phase 6 (load-bearing for reference-image build + CI smoke today; deletion needs a replacement-writer slice, post-P6 follow-on); probes untouched |
-| R49 | Non-goals lock | Accepted | Out of 3.0.0: webhooks, hosted/SaaS, GraphQL, central multi-install, L3 packs, egress allowlist, shared cache, $ enforcement — **amended 2026-12-19**: "$ enforcement" removed from this lock (shipped under R17 as amended, `62f9a37` + `1fa79e9`); the rest of the lock stands |
+| R49 | Non-goals lock | Accepted (re-confirmed 2026-12-23) | Out of 3.0.0: webhooks, hosted/SaaS, GraphQL, central multi-install, L3 packs, egress allowlist, shared cache, $ enforcement — **amended 2026-12-19**: "$ enforcement" removed from this lock (shipped under R17 as amended, `62f9a37` + `1fa79e9`); **re-confirmed at Phase 7 elaboration (2026-12-23)**: webhooks (#836 parked), hosted/SaaS, GraphQL, central multi-install, L3 packs, egress allowlist, and shared cache stay out of 3.0.0 |
 | R50 | Eval corpus | Deferred (Phase 2.4) | Corpus + eval harness required for calibration (2.4) and the R20/R21 sign-off; no longer gates the 2.5 flip (superseded in part by Jake's 15 Dec 2026 ruling — see Phase 2 §Decision-log amendments). Jake settles disputed *security* labels; the writer labels the rest; corpus sourced from caduceus local history + synthetics only, no private-org data (Jake, 16 Dec 2026). Earlier R50 text ("Before 2.5 flip") is history. |
 | R51 | Cost display | Accepted in part (sticky footer shipped; check-run half Phase 4; reconciled 2026-12-19) | Tokens + tool calls + wall time + models in check/sticky footer — **reconciled 2026-12-19**: the sticky Spend & tokens footer shipped (#723, `6fa55c3`) behind `auto_review.show_spend` (default off), as the Phase 2.4 footer text already describes; no Check Run path renders cost figures yet — that half remains Phase 4 work. Earlier "Deferred (Phase 4)" status is history |
 | R52 | Parity/rollback | Superseded (Jake, 15 Dec 2026 22:20 + 22:54 Europe/London) | Flip-when-ready: the written P/R bars **and** the trial-repo e2e + snapshot/rollback-rehearsal mechanics are waived as gates. Retained as flip-record contents (Phase 2 §2.5): build state, Jake's dated flip decision, rollback-trigger signal, sticky-supersession wording. Earlier R52 text ("Written criteria before default flip") is history. |
 | R53C | Sandboxed native engine (Option C) | **Accepted direction (Jake, 2026-12-18 12:23 Europe/London — J1/J3 decided); J2 ticked 2026-12-20 (Jake): derive-and-strike (below); proposed pins J4–J7 pending tick** | Native V3 engine runs **inside** OCI as a third engine (proposed token `oci_in_process`, J2 ticked 2026-12-20: derive-and-strike — selection derives from `oci` + declared `sandbox.model` + worker key, no distinct token; implementation queued to Silas after #764; tick record #728 comment 7881884599): host keeps discovery/GitHub/mirror/prep/capture/finalize; container runs only the engine entrypoint over RO PrepBundle + RO mirror mount, emits one versioned result+capture envelope via `/output`; GitHub token never enters (assembly unchanged + cert assertion). Drivers: reproducible pinned environment every run; tooling shipped in-image as features grow; full agent containment with network disabled or endpoint-only egress neutralising prompt-injection host impact; no functionality loss. Credentials/egress: LLM key brokered host-side (unix-socket proxy preferred, gateway sidecar fallback; env-file injection interim-only with loud doctor labeling, never sufficient for any future default adoption) so the profile runs network-disabled or model-endpoint-only — allowlist derived solely from the existing LLM origin (`normalise_origin`). Profile requirements: explicit shipped seccomp profile, tmpfs `noexec,nosuid,nodev`, doctor rootless steering, C-mode Terminal classification for engine-unavailable/missing-image/digest-mismatch. Fallback: refuse, never silent degrade (proposed pin, J4 pending); opt-out = explicit `engine: in_process` (doctor-advised); per-repo override deferred (proposed pin, J7 pending). **Placement (J3, decided): NOT a §2.5 flip gate** — C lands opt-in on trunk ahead of the cutover branch (non-breaking; R01); the §2.5 flip alone rides the cutover and its target (`in_process`) is unchanged by this row; R14 stands until/unless a later default-adoption decision under this row. Sequencing (Jake, 2026-12-18 12:24 Europe/London): dogfood the standard path very thoroughly first; OCI-mode dogfood of the live reviewer is a deliberate later stage, begun only when the OCI build is at a good point — after the standard path is proven (consistent with J3). No active users: a breaking 3.0 restart and a rewritten/optimised new OCI engine image are both acceptable; the engine image is greenfield, not compatibility-bound. Dogfood bake on rootful Docker accepted with Podman-rootless follow-up (proposed pin, J5 pending). D-fate rescoped: **D5 landed early (`fd48cac` — resolvers deleted pre-cutover; R45 closed thereby)**; D1/D3/D6 rescoped (generalized tail, PR-arm repurposing, mount-enforced RO for C); D2/D4/D7 survive while legacy `oci` is selectable — harness-engine removal is a separate post-bake item (proposed pin, J6 pending). Host-resolved token ceiling (`auto_review.token_ceiling`, §2.5 paragraph below) travels in the bundle header; broker/probe expectations use post-#616 retry semantics. Evidence: Project-store OCI lock-in doc 2026-12-18. |
-| R53D | Repo rules reading | **Deferred (Phase 7, sunset)** | Base-SHA repo-rule prose (`.caduceus/REVIEW.md` / `REVIEW.md` / `.cursor/BUGBOT.md` / `BUGBOT.md`, first match wins, ≤8 KiB) may enter PrepBundle as fenced untrusted context read at the merge-base, never at head; it may inform findings but never selects packs, tools, budgets, or rules, and never overrides system/pack/operator instruction. **Sunset:** the Phase 7 gate must produce a corpus case where base-SHA rules correctly change a finding (evidence as defined in #784's deciding round); if no such case exists by the Phase 7 gate, this row flips itself to **Dropped** by its own terms — no new issue, no re-litigation. Until then the Phase 1 deferral stands. Head-sourced rules reading is permanently rejected (attacker-controlled instruction). |
+| R53D | Repo rules reading | **Deferred (Phase 7, sunset — active attempt, OD2)** | Base-SHA repo-rule prose (`.caduceus/REVIEW.md` / `REVIEW.md` / `.cursor/BUGBOT.md` / `BUGBOT.md`, first match wins, ≤8 KiB) may enter PrepBundle as fenced untrusted context read at the merge-base, never at head; it may inform findings but never selects packs, tools, budgets, or rules, and never overrides system/pack/operator instruction. **Sunset (Jake ruling 2026-12-23, OD2):** P7-0 does not pre-judge this row as Dropped; the sunset corpus-case attempt runs inside Phase 7 (tracked under #781 in the Phase 7 Slices table; evidence as defined in #784's deciding round) and its outcome is recorded in the spec. If no corpus case exists where base-SHA rules correctly change a finding at Phase 7 exit, this row flips itself to **Dropped** by its own terms — no new issue, no re-litigation. Until then the Phase 1 deferral stands. Head-sourced rules reading is permanently rejected (attacker-controlled instruction). |
 | R54 | Budget preset | Accepted (recorded 2026-12-19) | `auto_review.budget_preset`: `recommended` (default) \| `frugal` \| `expert`, landed `7a23a4f` (2026-12-18). Scales the diff-derived bucket walls and the default token ceiling per preset (frugal halves the ceiling default); `expert` alone honours `auto_review.limits` field-by-field; unknown value is a hard config error. Echoed in capture (`budget_preset`, #737); the exhaustive `as_str` (`src/infra/config/mod.rs:727`) exists so no variant rides "an unrecorded echo". No prior row recorded the preset — this row closes that gap |
 
 ---
@@ -507,7 +507,9 @@ exit criteria.
 
 - S1/S2 outcomes → ladder/profile tuning (above)
 - Static findings under the 2.1 verifier/gate (D-S1b)
-- Base-SHA repo-rule prose (post-Phase-1 decision)
+- Base-SHA repo-rule prose — tracked in R53D (Phase 7 sunset
+  corpus-case attempt; flips to Dropped at Phase 7 exit if no
+  corpus case exists)
 - Live smoke thresholds from the 2.4 corpus (R50/R52)
 
 ---
@@ -532,7 +534,8 @@ architecture).
   OCI verification lab (Phase 5) — including any lab→gate wiring
 - Autofix deletion, TrustedHost collapse, Hermes exit, config renames
   (`auto_review:` → `review:`) — all Phase 6
-- Language packs beyond core (Phase 7, evidence-driven)
+- Language packs beyond core (formerly Phase 7; packs programme
+  superseded — R46)
 - Per-category gate bands in v1 (global constants; sweep-reported later)
 - Verifier tool-loop shape in 2.1 — **not permitted**; it requires a
   separate security design before building (credential-redacted tool
@@ -2013,18 +2016,124 @@ releases without their intercept.
 
 ---
 
-## Phase 7 — Breadth (outline)
+## Phase 7 — Breadth, docs, and install finish
 
-Language packs evidence-driven · `caduceus setup` manifest post-3.0.0 ·
-docs sweep last. Explicitly not in 3.0.0: webhooks, SaaS, GraphQL,
-central multi-install, L3 packs.
+Status: **Accepted** (Jake rulings 2026-12-23 Europe/London, OD1–OD7;
+spec landing #975; epic #781; wiki-retirement parent #872). Goal:
+finish 3.0.0 with one versioned in-repo documentation surface (wiki
+retired and deleted strictly last), a verified manual GitHub App
+registration runbook paired with a manifest-only `caduceus setup`
+design note (generator built post-3.0.0 per R47), installable and
+smoke-verified RPM and deb packages on the locked FHS layout, no packs
+programme (R46 superseded), R53D tested under its sunset clause, and
+R49 non-goals re-confirmed at exit.
 
-Wiki retirement (Jake ruling 2026-12-21): the `caduceus.wiki` is
-retired and deleted in this final phase, last. First migrate all
-load-bearing wiki content into repo docs (notably State-Recovery,
-linked from `AGENTS.md`), regenerate and clean up the in-repo
-docs/prose accordingly, sweep every in-repo reference to the wiki —
-and only then delete the wiki repo.
+### Rulings applied (Jake, 2026-12-23 Europe/London, OD1–OD7)
+
+- **OD1 (R46 packs supersession):** No packs programme and no
+  `select_packs` (`select_packs` removed in P6-1b, #955); core prompt
+  assets stay plain assets. Any future pack proposal requires a fresh
+  decision-log ruling.
+- **OD2 (R53D sunset handling):** Do not pre-judge R53D as Dropped at
+  P7-0. Run the sunset corpus-case attempt inside Phase 7 (tracked
+  under #781 in the Slices table below; no new issue) and record its
+  outcome in this spec; if no corpus case demonstrates base-SHA
+  repo-rule prose correctly changing a finding (evidence as defined in
+  #784's deciding round) at Phase 7 exit, R53D flips itself to
+  **Dropped** by its own sunset terms.
+- **OD3 (Setup generator boundary, R47):** P7-1 (#976) ships a scoped
+  design note for a **manifest-only** first increment (no keygen in
+  the first increment; emission format and single source of truth for
+  the adopted GitHub App permission set pinned in P7-1) plus a manual
+  App registration runbook verified end-to-end. Generator
+  implementation is explicitly **P7-8**, post-3.0.0.
+- **OD4 (Wiki archive home):** No external wiki archive — docs live in
+  the repo. Archive content migrates into repo docs, and the #980
+  checklist records in-repo locations and the archived wiki revision.
+- **OD5 (Packaging verification matrix):** Narrow smoke matrix — 1
+  Fedora + 1 LTS Ubuntu — verifying the glibc 2.34 floor claim;
+  packaging smoke runs at release candidate.
+- **OD6 (Residue allowlist sign-off):** Jake signs the explicit
+  residue allowlist for remaining wiki or deleted-surface mentions
+  (dated historical records) at sweep exit (covering P7-3 docs and
+  final verification of P7-4's `src/` + `tests/` surface).
+- **OD7 (Wiki migration inventory):** Full migrate-vs-retire wiki page
+  inventory commissioned alongside the remaining #872 migration; that
+  inventory and remaining #872 migration unblock P7-5 (#979) and feed
+  the P7-6 (#980) deletion checklist. Wave-1 PR #987 already
+  satisfied P7-4 (#978 landed; `src/` + `tests/` wiki URLs = 0, with
+  final OD6 residue sign-off at sweep exit).
+
+### Slices
+
+| Slice | Issue | Dependencies | Scope | Gate / exit |
+|---|---|---|---|---|
+| P7-0 Spec elaboration | #975 | Phase 6 cutover merge (#962; or waived for draft-ahead docs) | This elaboration (Accepted 2026-12-23, OD1–OD7) + R46 supersession (OD1), R47 setup pin (OD3), R49 non-goals re-confirmation, R53D sunset-attempt posture (OD2), wiki-retirement rules (OD4/OD6/OD7), and Phase 1 open-question pointer to R53D; removes superseded packs outline text. Docs only | Spec self-consistency read; slice text matches child issue scopes; docs-only |
+| P7-1 Setup design + manual runbook | #976 | P7-0 (#975); final runbook text after P6-6 config cut (#961) | Base case only: design note for manifest-only `caduceus setup` first increment (no keygen; pins manifest shape, emission format, and single source of truth for the adopted GitHub App permission set per OD3) plus step-by-step manual App registration runbook matching the shipped post-Phase-6 CLI/config. Generator command is **not** built here (R47 → P7-8) | Design note pins manifest shape + exact permission set; runbook matches permission set and shipped CLI/config; runbook verified end-to-end once and run recorded on #976 |
+| P7-2 README rewrite (spec P6-7) | #791 | Phase 6 cutover merge (#962); cross-checked against P7-1 runbook | Rewrite [`README.md`](../../README.md) for the shipped post-deletion review-only product (GitHub App setup, engine reality, OCI/in-process modes; no Hermes, autofix, PAT, or "not a GitHub App" framing). Owns README only; remaining docs sweep is P7-3 | Claim-by-claim traceability at rewrite HEAD against landed binary/config (`doctor` output, setup runbook); every link resolves in-repo |
+| P7-3 Docs sweep remainder | #977 | P7-2 (#791); P6-6 config cut (#961) | Sweep every remaining shipped docs surface for claims about deleted surfaces, stale paths, and dead references, including lab-tests docs ([`lab-tests.md`](../testing/lab-tests.md)), and re-confirm documented non-goals (R49/R43) | Every shipped docs surface checked and recorded on #977 (surfaces checked, residue found); residue search returns only Jake-signed allowlisted hits (OD6); claim pass + link check on touched pages; non-goals re-confirmed |
+| P7-4 Rust wiki-reference repoint *(landed)* | #978 | Wave-1 #872 migration (PR #987 landed [`recovery.md`](../recovery.md)); P6-5 Hermes deletion landed (#992) | Repoint every wiki URL referenced from Rust doc comments, user-facing error guidance, and tests (`src/` + `tests/`) to in-repo pages, or remove references to deleted surfaces. Satisfied by Wave-1 PR #987 (`a82f554d`), which landed #978 and reduced `src/` + `tests/` wiki URL hits to zero | Satisfied on PR #987 (`src/` + `tests/` wiki URLs = 0; every rewritten reference resolves in-repo; full AGENTS gate passed); final OD6 residue sign-off recorded at sweep exit ahead of P7-6 (#980) |
+| P7-5 Migrated-pages prose regeneration | #979 | Remaining #872 migration + full migrate-vs-retire inventory (OD7); P6 deletions + P6-6 config cut (#961) | Regenerate migrated operator pages so each describes only the shipped 3.0 product (deleted surfaces removed from command/config/workflow descriptions; structure matches the final in-repo doc set; no external wiki archive per OD4) | No migrated page describes a deleted surface as current behaviour; command/config references match shipped CLI and schema; wiki-reference search over migrated pages returns only allowlisted hits; claim pass + link check |
+| P7-6 Delete wiki repository *(strictly last)* | #980 | P7-3 (#977), P7-4 (#978 landed + OD6 sweep-exit sign-off), P7-5 (#979); full #872 migrate-vs-retire inventory (OD7); in-repo archive verified (OD4) | Owner action, no code change, executed strictly last. Delete the `caduceus.wiki` repository only after migration, in-repo reference sweep, and prose regeneration are verified and recorded | Precondition checklist recorded on #980: migrated pages landed, in-repo wiki refs swept to Jake-signed allowlist (OD6), prose regenerated, archive copy re-verified with in-repo locations and archived wiki revision recorded (OD4); #872 closable after deletion |
+| P7-7 Packaging completion *(landed core + follow-ons)* | #983 | Release-candidate binary for smoke leg only; FHS layout locked (2026-12-22) | Core RPM spec (PR #988, man page PR #1033) and Debian packaging (PR #990) landed on the locked FHS layout (`packaging/`); follow-ons cover CI package builds, Fedora/Debian install docs, and release-candidate smoke verification (OD5: 1 Fedora + 1 LTS Ubuntu, glibc 2.34 floor check, zero Hermes plugin) | RPM + deb build in CI with matching FHS layout (binary, systemd unit, config skeleton, man page, docs); Fedora/Debian install documented end-to-end; RC smoke passes (`install` → `systemctl enable --now` → status, restart, journal) on 1 Fedora + 1 LTS Ubuntu with glibc 2.34 verified and no Hermes plugin |
+| R53D sunset corpus-case attempt *(OD2)* | #781 *(no new issue)* | P7-0 (#975) landed | Run the R53D sunset corpus-case attempt inside Phase 7 (evidence as defined in #784's deciding round; base-SHA repo-rule prose only, never head) and record the outcome in this spec. No new issue is opened per R53D/OD2 | Corpus-case evidence where base-SHA rules correctly change a finding is recorded in this spec, or R53D self-flips to **Dropped** by its own sunset terms at Phase 7 exit |
+| P7-8 Setup generator build *(post-3.0.0 follow-on)* | New issue post-tag | P7-1 design note (#976); `v3.0.0` tagged and shipped (R47) | **Not a 3.0.0 slice.** Implements the `caduceus setup` manifest-only emitter (no keygen in first increment, OD3) from the P7-1 design note; manual runbook remains the supported interim until it lands. Filed post-tag against the post-3.0.0 milestone so it never blocks the #974 tag sequence | Tracked outside the `3.0.0` milestone; implements the P7-1 manifest-only design note |
+
+Tracking epics: #781 (Phase 7 owner; also carries the R53D sunset
+corpus-case attempt directly with no new issue per R53D/OD2) and
+#872 (wiki-retirement programme parent of P7-4, P7-5, P7-6, plus the
+page migration step).
+
+Sequencing: P7-7 packaging follow-ons advance in parallel, with the
+smoke leg waiting only on a release-candidate binary. P7-0 lands first
+after Phase 6 cutover readiness and unblocks the R53D sunset
+corpus-case attempt (#781, completed before Phase 7 exit). P7-4 (#978)
+is already landed via Wave-1 PR #987 (`src/` + `tests/` wiki URLs = 0,
+pending final OD6 residue sign-off at sweep exit); the full
+migrate-vs-retire inventory and remaining #872 migration (OD7) unblock
+P7-5 (#979). P7-1 final runbook text and P7-5 prose regeneration wait
+on the P6-6 config cut (#961). P7-2 README feeds P7-3 docs sweep. P7-6
+wiki deletion runs strictly last once P7-3, P7-5, and final OD6
+sign-off pass (with P7-4 already landed). The tag sequence (#974) runs
+only when the `3.0.0` milestone is empty; P7-8 is filed post-tag
+outside `3.0.0` and never blocks it.
+
+### Explicit non-goals lock (R49 + R43)
+
+Re-confirmed out of 3.0.0 at Phase 7 elaboration and exit: webhooks
+(the #836 log-only spike stays parked outside 3.0.0), hosted/SaaS
+operation, GraphQL, central multi-install, L3 packs, egress allowlist,
+and shared cache (R49), plus findings-as-issues (R43; the App must not
+request Issues-write).
+
+### Acceptance (phase)
+
+- [ ] One versioned in-repo docs surface: README rewritten (#791),
+  remaining docs swept (#977), full migrate-vs-retire inventory and
+  remaining #872 migration landed (OD7), migrated pages regenerated
+  (#979), Rust/test wiki links repointed (#978 landed via Wave-1 PR
+  #987; `src/` + `tests/` wiki URLs = 0), Jake-signed residue
+  allowlist recorded at sweep exit (OD6), and `caduceus.wiki` deleted
+  strictly last (#980) with in-repo archive locations and archived
+  wiki revision recorded (OD4)
+- [ ] Setup story complete for 3.0.0: P7-1 manifest-only design note
+  (no keygen, OD3) and manual GitHub App registration runbook verified
+  end-to-end (#976); generator implementation deferred post-3.0.0 as
+  P7-8 (R47)
+- [ ] Packaging complete (#983): RPM and deb build in CI on the locked
+  FHS layout, install docs cover Fedora and Debian, and RC smoke
+  passes on 1 Fedora + 1 LTS Ubuntu with glibc 2.34 verified and zero
+  Hermes plugin files (OD5)
+- [ ] R46 supersession honoured: no packs programme and no
+  `select_packs`; core prompt assets remain plain assets (OD1)
+- [ ] R53D sunset corpus-case attempt (tracked under #781 in the
+  Slices table, no new issue) executed inside Phase 7 and outcome
+  recorded in this spec; row flips to Dropped by its own sunset terms
+  if no corpus case exists at Phase 7 exit (OD2)
+- [ ] Non-goals re-confirmed at exit (R49/R43): webhooks (#836
+  parked), hosted/SaaS, GraphQL, central multi-install, L3 packs,
+  egress allowlist, shared cache, and findings-as-issues stay out of
+  3.0.0
 
 ---
 
