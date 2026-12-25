@@ -2,168 +2,126 @@
 
 # Caduceus
 
-<p align="center"><em>Your agent does the thinking. Caduceus does the paperwork.</em></p>
+[![Latest release](https://img.shields.io/github/v/release/jrpbuilds/caduceus?color=7C3AED&label=version)](https://github.com/jrpbuilds/caduceus/releases/latest)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
+[![CI](https://github.com/jrpbuilds/caduceus/actions/workflows/ci.yml/badge.svg)](https://github.com/jrpbuilds/caduceus/actions/workflows/ci.yml)
 
-<p align="center">
-  <a href="https://github.com/jrpbuilds/caduceus/releases/latest"><img alt="Latest release" src="https://img.shields.io/github/v/release/jrpbuilds/caduceus?color=7C3AED&label=version"></a>
-  <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-blue"></a>
-  <a href="https://github.com/jrpbuilds/caduceus/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/jrpbuilds/caduceus/actions/workflows/ci.yml/badge.svg"></a>
-  <a href="https://github.com/jrpbuilds/caduceus/tree/main/docs"><img alt="Docs" src="https://img.shields.io/badge/docs-docs-2ea44f"></a>
-</p>
-
-> A Unix daemon that auto-reviews pull requests in an OCI sandbox and
-> implements handoff tickets — without making you babysit either.
-
-Caduceus is a Unix one-shot tick daemon (Rust binary + operator-owned
-worker harness). Cron invokes `caduceus run` about every two minutes. Linux is tier-1;
-macOS is tier-2 and CI-enforced. Windows is not a target.
-
-**Two jobs, one binary:**
-
-1. **Auto-review PRs** (opt-in). With a `review:` block, each
-   new PR head runs in an isolated sandbox. Result: sticky PASS/FAIL with findings. Trusted
-   authors can comment `/caduceus review` to re-run the current head.
-2. **Implement handoff tickets.** Label an issue `autofix`; Caduceus claims it, provisions a
-   worktree, runs your harness under timeout, then commits, pushes, opens a PR, comments,
-   and closes — checkpointed before each side effect.
-
-The daemon owns polling, claims, worktrees, timeouts, Git/GitHub, and the public-voice filter.
-Your worker owns “what should the code say?” They meet at env vars and `worker-result.json`.
-Pull-only (no inbound HTTP). No auto-merge. Reviews and PRs are for a human to act on.
+Standalone, single-host, review-only Rust daemon for GitHub pull requests (Linux tier-1, macOS
+tier-2; Windows is not a target). Caduceus is pull-only (no inbound webhooks) and authenticates as
+a GitHub App (`caduceus-review`), running a budget-capped finder + blinded-verifier gated review
+pipeline over daemon-managed bare mirrors and posting a `PASS`/`FAIL` sticky PR summary comment
+plus an advisory `caduceus-review` Check Run summary. It never commits, pushes, merges, closes PRs,
+or posts `REQUEST_CHANGES`.
 
 ## Install
 
-Build from source and install the binary.
+Build from source, or install RPM/deb packages with systemd units (`caduceus run --loop`) via
+[packaging/README.md](packaging/README.md):
 
 ```bash
-git clone https://github.com/jrpbuilds/caduceus
-cd caduceus
+git clone https://github.com/jrpbuilds/caduceus && cd caduceus
 cargo build --release --locked
 install -m 0755 target/release/caduceus ~/.local/bin/caduceus
-# config: ~/.config/caduceus/config.yaml (flat; 3.0 cuts the `caduceus:` wrapper)
 ```
 
-Installs **must** configure a digest-pinned `sandbox:` image — 3.0 review is OCI-only
-(the in-process review engine is the only exemption). Legacy `worker_command` /
-`executor_mode` keys fail load with a named migration message.
+Config resolves from `$CADUCEUS_CONFIG`, else `~/.config/caduceus/config.yaml` (`caduceus setup`
+writes a minimal non-secret skeleton). Default `state_dir` is `~/.local/state/caduceus`.
 
-`caduceus setup` writes a minimal non-secret standalone config file.
+## Quick start
 
-> **Run workers sandboxed (OCI).** Auto Review requires OCI.
-> Enable the sandbox block below, then run `caduceus doctor` and confirm
-> it reports READY.
-
-### Workers run sandboxed (OCI)
-
-Auto-review **requires** OCI. Sandbox config is one nested `sandbox:` block:
+Write a flat 3.0 YAML config (`deny_unknown_fields`, no top-level `caduceus:` wrapper):
 
 ```yaml
-sandbox:
-  engine: docker            # or podman
-  image: "caduceus-worker@sha256:<64 lowercase hex>"  # required
-  pull_policy: if_missing   # never | if_missing | always
-  resources: { cpus: 2.0, memory_mb: 2048, pids: 256, tmpfs_mb: 256, shm_mb: 64 }
-  network: none             # none | unrestricted (never host)
-  pass_env: []              # exact names only; credential names refused at load (dedicated worker key excepted)
+poll_interval_seconds: 120
+watched_repos:
+  - owner/repo              # omit or leave [] with github_app to discover installed repos
+github_app:
+  app_id: 1234567
+  private_key_path: /etc/caduceus/app.pem  # mode <= 0600; or private_key_env
+review:                     # presence enables PR review (default engine: in_process)
+  budget_preset: recommended  # recommended | frugal | expert
 ```
 
-Baseline (not negotiable): read-only rootfs, `--cap-drop ALL`, `no-new-privileges`, bounded
-resources, no host namespaces, daemon-owned read-only `.git` shadow. `network: none` is loopback
-only; `unrestricted` is the engine bridge — host networking is unrepresentable.
+For the default `in_process` engine, set LLM settings in the environment (never in YAML; there is
+no silent default model or endpoint):
 
-A `sandbox:` block with a digest-pinned `sandbox.image` is required —
-3.0 review is OCI-only, and the in-process review engine is the only
-exemption. Legacy `executor_mode` / `worker_command` keys fail load with a
-named migration message. Check with `caduceus doctor`.
+```bash
+export CADUCEUS_LLM_BASE_URL="https://api.example.com/v1"
+export CADUCEUS_LLM_MODEL="model-id"
+export CADUCEUS_LLM_API_KEY="secret"
+# optional: export CADUCEUS_LLM_MODEL_VERIFIER="verifier-model-id"
+```
 
-Details: [OCI certification](docs/certification/oci-certification.md).
+- **Engine selection:** Presence of `review:` enables PR review (omitting it disables review).
+  Default `review.engine` is `in_process`, running inside the daemon with **no `sandbox:` block
+  required**. Set `review.engine: oci` to run inside a read-only Docker/Podman container
+  (`--cap-drop ALL`, `no-new-privileges`, `network: none` default or `unrestricted` bridge, never
+  host) requiring a `sandbox:` block with a digest-pinned `sandbox.image`
+  (`name@sha256:<64 hex>`); it runs `caduceus worker-run` (binary-worker mode) when
+  `sandbox.model`, `sandbox.base_url`, and `CADUCEUS_WORKER_LLM_API_KEY` in `sandbox.pass_env`
+  are configured. See [Auto Review](docs/auto-review.md) for full OCI details and
+  [OCI certification](docs/certification/oci-certification.md).
+- **Verify first:** Run `caduceus doctor --config-check`, then `caduceus doctor --llm-probe`
+  (`in_process`) or `caduceus doctor` (OCI), and run `CADUCEUS_DRY_RUN=1 caduceus run` to test
+  config, auth, and repo discovery (it skips PR discovery and review dispatch).
 
-## 60-second orientation
+## Authentication and repositories
 
-1. Install (above).
-2. Put watched repos at `~/projects/<owner>/<repo>` with a
-   working `origin` and non-interactive git credentials (SSH key or credential helper). Missing
-   clones are refused, not retried forever.
-3. Create the ticket label (optional if you only enable auto-review):
+- **GitHub App (recommended):** `github_app:` mints per-installation tokens for GitHub API calls
+  and bare-mirror HTTPS fetches (no SSH key or git credential helper needed) and enables the
+  advisory `caduceus-review` Check Run.
+- **Static GitHub token / PAT (fallback):** `CADUCEUS_GITHUB_TOKEN` → `GITHUB_TOKEN`, falling
+  back to `gh auth token` (only the `gh auth token` rung is deprecated with load-time warnings;
+  `github_token` in YAML fails load). Static tokens publish sticky comments only (no Check Run).
+- **Mirrors:** Reviews maintain bare mirrors with an `origin` remote under `repo_storage_root`
+  (default `<state_dir>/repos`), skipping fork PRs unless opted in via `review.fork_policy`
+  (quarantine clones). Pre-cloned `~/projects/<owner>/<repo>` checkouts are not required for PR
+  review (`caduceus worktree-gc` sweeps stale worktrees from them if present, not main clones).
 
-   ```bash
-   gh label create "autofix" --repo OWNER/REPO --color 7C3AED --description "Triggers Caduceus code automation"
-   ```
+## Review defaults
 
-4. For PR review, set a valid `sandbox:` and add a `review:` block. By
-   default Caduceus holds back only heads whose CI is already known-red; pending or absent CI is
-   reviewed right away (set `require_ci_pass: false` to also review known-red heads). See
-   [docs/auto-review.md](docs/auto-review.md).
-5. First real traffic: `CADUCEUS_DRY_RUN=1`. Dry-run does everything except commit / push / comment /
-   label / PR / close, and writes `<state_dir>/runs/<run_id>.dry-run.md`.
-
-## Keys you need
-
-Unknown keys fail config load (`deny_unknown_fields`). See the config reference in
-[docs/auto-review.md](docs/auto-review.md) and [docs/cli.md](docs/cli.md).
-
-- `watched_repos` — `owner/repo` list. Each needs a local clone under `~/projects/<owner>/<repo>` with a working `origin`.
-- `sandbox:` — digest-pinned OCI image block. Required (3.0 review is OCI-only)
-  unless the in-process review engine is selected.
-- `poll_interval_seconds` — minimum tick cadence (default `120`).
-- `ticket_label_code` — issue label for ticket runs (default `autofix`). Legacy `🤖 auto-fix` translates
-  at read time. A `review:` block turns on PR review (requires OCI).
-
-## Auth: two credentials
-
-The **GitHub API token (PAT)** is for polling, labels, comments, and PRs (`CADUCEUS_GITHUB_TOKEN` →
-`GITHUB_TOKEN` → `gh auth token`). **Git push** uses your SSH agent or credential helper. Configure
-both; do not reuse one for the other.
+| Key | Default | Behaviour |
+|---|---|---|
+| `review.engine` | `in_process` | `in_process` (no `sandbox:`) or `oci` (pinned `sandbox:`) |
+| `review.checks_enabled` | `true` | Advisory Check Run (App auth, non-fork; summary-only) |
+| `review.publication_mode` | `update` | `update`, `new_comment`, or `update_notify_on_change` |
+| `review.require_ci_pass` | `true` | Skip known-red CI heads; pending/absent CI admits |
+| `review.cancel_if_merged` | `true` | Skip or cancel reviews once a PR merges |
+| `review.draft_pull_requests` | `false` | Skip draft PRs unless set to `true` |
+| `review.token_ceiling` | `6000000` | Per-review cap (`3000000` frugal; optional `usd_ceiling`) |
+| `review.rerun_command` | `/caduceus review` | Re-run trigger (`feedback_author_allowlist`) |
 
 ## CLI
 
-Bare `caduceus` prints help and exits 0. Cron must call `caduceus run`.
+Bare `caduceus` prints help and exits `0`. Full flags and exit codes: [docs/cli.md](docs/cli.md).
 
-```text
-caduceus run                          # one tick
-caduceus status [--json]              # daemon / queue summary
-caduceus doctor [...]                 # live OCI readiness
-caduceus worktree-gc [...]            # sweep stale worktrees
-caduceus queue [show|reset|reprocess|remove]
-caduceus review [list|show|reset|reprocess|remove]
-caduceus migrate-state [...]          # legacy JSON / SQLite
-caduceus setup [--dry-run]            # minimal non-secret config
-```
+| Command | Purpose |
+|---|---|
+| `caduceus run [--loop]` | Run one tick (cron) or loop every `poll_interval_seconds` |
+| `caduceus doctor --config-check` | Preview 3.0 config migration findings without readiness |
+| `caduceus doctor [--llm-probe]` | Check OCI readiness, or probe LLM gateway/model capabilities |
+| `caduceus status [--json]` | Daemon state and review counts (`0` ok, `1` corrupt, `2` empty) |
+| `caduceus review [list\|show\|reset\|reprocess\|remove]` | Inspect or recover review entries |
+| `caduceus logs [--lines N] [--follow]` | Tail the daemon log file |
+| `caduceus migrate-state --to-sqlite` | Move JSON state (default) to SQLite |
+| `caduceus worktree-gc [--dry-run]` | Sweep stale worktrees (default `--older-than-days 30`) |
 
-Flags and exits: [docs/cli.md](docs/cli.md).
+Never hand-edit daemon state, claim files, or transcripts; use the CLI and
+[docs/recovery.md](docs/recovery.md). Outgoing PR comments and Check Runs pass through the
+public-voice filter (`comment_forbidden_strings`).
 
-## Operator docs
+## Upgrading from 2.x
 
-- [CLI reference](docs/cli.md)
-- [Auto Review](docs/auto-review.md)
-- [Migration](docs/migration.md)
+3.0 is review-only: the top-level `caduceus:` wrapper and removed keys (such as `ticket_label_code`,
+`worker_command`, and `workdir_base`) fail load. Run `caduceus doctor --config-check` before
+upgrading; see [docs/migration.md](docs/migration.md) and
+[docs/release-notes.md](docs/release-notes.md).
 
-Worker transcripts: `<state_dir>/runs/<run_id>.log` (stdout+stderr, capped by `transcript_max_bytes`).
+## Documentation
 
-## State and recovery
-
-**Never hand-edit** state, claims, or transcripts. Use CLI only.
-
-- Backends: JSON (default) or SQLite via `caduceus migrate-state --to-sqlite`.
-- Tickets: `queue` / `queue show|reset|reprocess|remove`.
-- Reviews: `review` / `review list|show|reset|reprocess|remove`.
-- Worktrees: `worktree-gc`.
-
-## What it is not
-
-- Not multi-host (one daemon per host).
-- Not a GitHub App (fine-grained PAT today).
-- Not a hosted service or webhook receiver (pull-only).
-- Not an auto-merger; verdicts and PRs need a human.
-- Not locked to one LLM — you own the worker harness (`harness.py`).
-
-## Contributing
-
-[SemVer 2.0.0](https://semver.org/). Versioned surface: CLI, Config YAML, worker
-env/`worker-result.json`, state format, default `comment_forbidden_strings`.
-
-- [CONTRIBUTING.md](CONTRIBUTING.md) · [RELEASING.md](RELEASING.md) · [CHANGELOG.md](CHANGELOG.md) · [AGENTS.md](AGENTS.md)
-
-## License
-
-MIT. See [LICENSE](LICENSE).
+- [CLI reference](docs/cli.md) · [Auto Review](docs/auto-review.md) ·
+  [Recovery](docs/recovery.md) · [Packaging](packaging/README.md)
+- [Architecture spec](docs/spec/caduceus-3.md) · [Migration](docs/migration.md) ·
+  [Release notes](docs/release-notes.md) · [Security](SECURITY.md)
+- Contributing & license (MIT): [LICENSE](LICENSE) · [CONTRIBUTING.md](CONTRIBUTING.md) ·
+  [RELEASING.md](RELEASING.md) · [CHANGELOG.md](CHANGELOG.md) · [AGENTS.md](AGENTS.md)
