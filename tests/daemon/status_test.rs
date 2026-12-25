@@ -896,9 +896,11 @@ fn status_renderers_neutralize_control_chars_in_state_derived_text() {
         }],
     };
     let mut report = build_report_from_state(&cfg.state_dir, &meta);
-    // The remaining neutralized fields get hostile payloads too
-    // (gen-1 coverage warning): pool_state, every
-    // live-worker string, doctor verdict + disk-class names.
+    // The remaining neutralized fields get hostile payloads too:
+    // pool_state, every live-worker string, doctor verdict +
+    // disk-class names, plus distinct OSC markers on state_dir,
+    // the review-phase keys, and report diagnostics --- dropping
+    // any one field's neutralization leaks its opener verbatim.
     // A Unicode payload additionally pins U+2028/U+202E handling.
     // Every code point `is_terminal_hostile` guards, separated
     // by letters so neutralization is observable as `?` runs.
@@ -933,6 +935,12 @@ fn status_renderers_neutralize_control_chars_in_state_derived_text() {
         }],
         processor_log_degraded: false,
     });
+    report.state_dir = PathBuf::from("/tmp/\u{1b}]0;statedirspoof\u{7}state\n    - fake row");
+    report.review_phases.insert(
+        "\u{1b}]0;phasekeyspoof\u{7}queued\n    - fake row".to_string(),
+        1,
+    );
+    report.diagnostics = vec!["\u{1b}]0;diagnosticspoof\u{7}note\n    - fake row".to_string()];
 
     let plain = render_human_styled(&report, None, DisplayStyle::PLAIN, 80);
     assert!(
@@ -947,6 +955,16 @@ fn status_renderers_neutralize_control_chars_in_state_derived_text() {
         plain.contains("spoofed"),
         "payload text stays visible, neutralized:\n{plain}"
     );
+    for marker in ["statedirspoof", "phasekeyspoof", "diagnosticspoof"] {
+        assert!(
+            !plain.contains(&format!("\u{1b}]0;{marker}")),
+            "plain renderer leaked the {marker} OSC sequence:\n{plain:?}"
+        );
+        assert!(
+            plain.contains(marker),
+            "plain renderer dropped the {marker} field:\n{plain}"
+        );
+    }
     for hostile in HOSTILE {
         assert!(
             !plain.contains(*hostile),
@@ -973,6 +991,16 @@ fn status_renderers_neutralize_control_chars_in_state_derived_text() {
         "interactive renderer allowed a spoofed line:\n{interactive}"
     );
     assert!(interactive.contains("spoofed"));
+    for marker in ["statedirspoof", "phasekeyspoof", "diagnosticspoof"] {
+        assert!(
+            !interactive.contains(&format!("\u{1b}]0;{marker}")),
+            "interactive renderer leaked the {marker} OSC sequence:\n{interactive:?}"
+        );
+        assert!(
+            interactive.contains(marker),
+            "interactive renderer dropped the {marker} field:\n{interactive}"
+        );
+    }
     for hostile in HOSTILE {
         assert!(
             !interactive.contains(*hostile),
@@ -981,16 +1009,54 @@ fn status_renderers_neutralize_control_chars_in_state_derived_text() {
         );
     }
 
-    // Corrupt-state diagnostic text goes through the same pass.
+    // Corrupt-state diagnostic text goes through the same pass,
+    // in both renderers, with distinct markers per sub-field so
+    // dropping either neutralization leaks its opener verbatim.
     let diagnostic = StatusDiagnostic::CorruptState {
-        path: PathBuf::from("/tmp/\u{1b}[31mstate"),
-        message: payload.to_string(),
+        path: PathBuf::from("/tmp/\u{1b}]0;diagpathspoof\u{7}state"),
+        message: "\u{1b}]0;diagmessagespoof\u{7}boom\n    - fake row".to_string(),
     };
-    let plain_diag = render_human_styled(&report, Some(&diagnostic), DisplayStyle::PLAIN, 80);
-    assert!(
-        plain_diag.chars().all(|c| !c.is_control() || c == '\n'),
-        "corrupt diagnostic leaked a control character:\n{plain_diag:?}"
-    );
+    for (label, output) in [
+        (
+            "plain",
+            render_human_styled(&report, Some(&diagnostic), DisplayStyle::PLAIN, 80),
+        ),
+        (
+            "interactive",
+            render_human_styled(&report, Some(&diagnostic), DisplayStyle::INTERACTIVE, 80),
+        ),
+    ] {
+        assert!(
+            !output.contains("\u{1b}]0;diagpathspoof"),
+            "{label} diagnostic leaked the path OSC sequence:\n{output:?}"
+        );
+        assert!(
+            !output.contains("\u{1b}]0;diagmessagespoof"),
+            "{label} diagnostic leaked the message OSC sequence:\n{output:?}"
+        );
+        assert!(
+            !output.contains('\u{7}'),
+            "{label} diagnostic leaked BEL:\n{output:?}"
+        );
+        assert!(
+            !output.contains("\n    - fake row"),
+            "{label} diagnostic allowed a spoofed line:\n{output}"
+        );
+        assert!(
+            output.contains("diagpathspoof"),
+            "{label} diagnostic dropped the path:\n{output}"
+        );
+        assert!(
+            output.contains("diagmessagespoof"),
+            "{label} diagnostic dropped the message:\n{output}"
+        );
+        if label == "plain" {
+            assert!(
+                output.chars().all(|c| !c.is_control() || c == '\n'),
+                "{label} diagnostic leaked a control character:\n{output:?}"
+            );
+        }
+    }
 
     // JSON keeps the raw payload; JSON escaping renders it inert.
     let json = render_json(&report).expect("json render");
