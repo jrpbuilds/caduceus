@@ -13,7 +13,7 @@ These requirements apply to human and automated contributors.
 
 ## Safety
 
-- Never edit daemon state, claim files, or transcripts directly. Use the
+- Never edit daemon state, review claims, or run artifacts directly. Use the
   recovery procedures in [docs/recovery.md](docs/recovery.md).
 - Never commit operator-generated prompt files or directories.
 - Do not add `todo!()`, `unimplemented!()`, or new `unsafe` production code.
@@ -73,21 +73,20 @@ table cannot say it. Update docs in the change that makes them false.
   wording go to `CHANGELOG.md`, git, or `docs/spec/` — never inline.
 - No filler: no opener boilerplate, no bullets restated as paragraphs,
   no implementation diaries in operator pages, no counts that rot.
-- Length budgets (ceilings): install/recovery ≤150 lines;
-  configuration/operations ≤250; CLI ≤350; architecture/testing ≤150;
-  README ≤190 (≤140 after Hermes exit lands).
+- Length budgets (ceilings): README ≤140 lines; install/recovery/architecture/testing ≤150;
+  security/certification/migration ≤200; configuration/operations ≤250; CLI ≤350.
 - Every default/flag/exit claim must trace to shipped code or `--help`
   at the change head. Never document planned renames before they land.
 - Relative links only. No wiki links. If the target page does not exist
-  yet, drop the clause — never link nowhere.
-- Planned human pages (frozen paths for the Wave 1 rewrite; do not link
-  or stub yet): `docs/install.md`, `docs/configuration.md`,
-  `docs/operations.md`. `docs/cli.md` and `docs/recovery.md` exist.
+  yet, drop the clause — never link nowhere, and never link from a
+  shipped operator doc into `docs/spec/` (removed at release tag).
+- Canonical operator paths: `docs/cli.md`, `docs/recovery.md`,
+  `docs/install.md`, `docs/configuration.md`, `docs/operations.md`.
 - Wrap Markdown prose at 100 columns or fewer. Keep lines readable.
 
 ## Commits
 
-Every commit and merge commit follows
+Every commit (and squash-merge PR title) follows
 [Conventional Commits 1.0.0](https://www.conventionalcommits.org/en/v1.0.0/)
 with a required, non-empty scope:
 
@@ -101,14 +100,16 @@ period, and keeps the complete subject at 80 characters or fewer. For example:
 to the actual change; the example is not a prescribed value.
 
 Put tests in `tests/` as `<subject>_test.rs` or `<subject>_test.py`; do not add
-inline test modules under `src/`.
+inline test modules under `src/`. `Cargo.toml` uses explicit `[[test]]`
+targets, and Cargo auto-discovery never finds nested `tests/**/*_test.rs` —
+register each new file there or it silently never compiles or runs.
 
-Run before pushing:
+Run before pushing (`cargo fmt` takes neither `--target-dir` nor `-j`):
 
 ```bash
 cargo fmt --check
-cargo clippy --locked --all-targets -- -D warnings
-cargo nextest run --locked --all-targets
+cargo clippy --locked --all-targets --target-dir target -j 6 -- -D warnings
+cargo nextest run --locked --all-targets --target-dir target -j 6
 uv run pytest -q tests/unit/
 ```
 
@@ -117,15 +118,14 @@ Run `uv sync` once after cloning to install the locked Python dependencies
 
 ## Local builds
 
-The agent sandbox may set `CARGO_TARGET_DIR` under `/tmp/cursor-sandbox-cache`,
-which overrides any `.cargo/config.toml`, and `/tmp` here is a quota-capped RAM
-disk.
+`/tmp` is a quota-capped RAM disk, and agent harnesses may export
+`CARGO_TARGET_DIR` under `/tmp`.
 
 - Do not build or test on `/tmp`.
 - Before `cargo` or `pytest`, set `TMPDIR` to `$HOME/.cache/build-tmp`
   (create it if needed).
-- Pass `--target-dir <repo>/target` and `-j 6` on every `cargo` invocation
-  (`fmt`, `clippy`, `test`, `nextest`).
+- Pass `--target-dir <repo>/target` and `-j 6` on `clippy`, `test`, and
+  `nextest`; `cargo fmt` takes neither flag.
 - Do not start a second `cargo` while one is running.
-- Free a full `/tmp` by removing `/tmp/cursor-sandbox-cache`, not by deleting
+- Free a full `/tmp` by removing stale `/tmp` build caches, not by deleting
   `<repo>/target`.
