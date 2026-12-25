@@ -1,0 +1,11 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Security vulnerability
+    url: https://github.com/jrpbuilds/caduceus/security/advisories/new
+    about: Report suspected vulnerabilities privately. Do not open a public issue.
+  - name: Recovery runbook
+    url: https://github.com/jrpbuilds/caduceus/blob/main/docs/recovery.md
+    about: Repair daemon state, claims, and review entries with the documented recovery commands.
+  - name: Operations runbook
+    url: https://github.com/jrpbuilds/caduceus/blob/main/docs/operations.md
+    about: Day-2 run, status, doctor, and troubleshooting guidance.

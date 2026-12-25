@@ -1,6 +1,7 @@
 # AGENTS.md — Contributor Instructions
 
 These requirements apply to human and automated contributors.
+`CLAUDE.md` imports this file as the single source of truth.
 
 ## Repository Boundaries
 
@@ -74,7 +75,8 @@ table cannot say it. Update docs in the change that makes them false.
 - No filler: no opener boilerplate, no bullets restated as paragraphs,
   no implementation diaries in operator pages, no counts that rot.
 - Length budgets (ceilings): README ≤140 lines; install/recovery/architecture/testing ≤150;
-  security/certification/migration ≤200; configuration/operations ≤250; CLI ≤350.
+  security/certification/migration ≤200; configuration/operations ≤250;
+  CLI/auto-review ≤350.
 - Every default/flag/exit claim must trace to shipped code or `--help`
   at the change head. Never document planned renames before they land.
 - Relative links only. No wiki links. If the target page does not exist
@@ -104,12 +106,12 @@ inline test modules under `src/`. `Cargo.toml` uses explicit `[[test]]`
 targets, and Cargo auto-discovery never finds nested `tests/**/*_test.rs` —
 register each new file there or it silently never compiles or runs.
 
-Run before pushing (`cargo fmt` takes neither `--target-dir` nor `-j`):
+Run before pushing:
 
 ```bash
 cargo fmt --check
-cargo clippy --locked --all-targets --target-dir target -j 6 -- -D warnings
-cargo nextest run --locked --all-targets --target-dir target -j 6
+cargo clippy --locked --all-targets -- -D warnings
+cargo nextest run --locked --all-targets
 uv run pytest -q tests/unit/
 ```
 
@@ -118,8 +120,10 @@ Run `uv sync` once after cloning to install the locked Python dependencies
 
 ## Local builds
 
-`/tmp` is a quota-capped RAM disk, and agent harnesses may export
-`CARGO_TARGET_DIR` under `/tmp`.
+Sandboxed agent harnesses and RAM-backed `/tmp` hosts: `/tmp` is a
+quota-capped RAM disk, and those harnesses may export `CARGO_TARGET_DIR`
+under `/tmp`. External contributors on ordinary workstations can use the
+commands above without these extra flags.
 
 - Do not build or test on `/tmp`.
 - Before `cargo` or `pytest`, set `TMPDIR` to `$HOME/.cache/build-tmp`

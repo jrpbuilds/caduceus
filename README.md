@@ -119,9 +119,14 @@ upgrading; see [docs/migration.md](docs/migration.md) and
 
 ## Documentation
 
-- [CLI reference](docs/cli.md) · [Auto Review](docs/auto-review.md) ·
+- [Install](docs/install.md) · [Configuration](docs/configuration.md) ·
+  [GitHub App setup](docs/github-app-setup.md) ·
+  [Operations](docs/operations.md) · [CLI reference](docs/cli.md)
+- [Auto Review](docs/auto-review.md) ·
+  [Architecture](docs/architecture/auto-review.md) ·
   [Recovery](docs/recovery.md) · [Packaging](packaging/README.md)
-- [Architecture spec](docs/spec/caduceus-3.md) · [Migration](docs/migration.md) ·
-  [Release notes](docs/release-notes.md) · [Security](SECURITY.md)
-- Contributing & license (MIT): [LICENSE](LICENSE) · [CONTRIBUTING.md](CONTRIBUTING.md) ·
-  [RELEASING.md](RELEASING.md) · [CHANGELOG.md](CHANGELOG.md) · [AGENTS.md](AGENTS.md)
+- [Migration](docs/migration.md) · [Release notes](docs/release-notes.md) ·
+  [Security](SECURITY.md)
+- Contributing & license (MIT): [LICENSE](LICENSE) ·
+  [CONTRIBUTING.md](CONTRIBUTING.md) · [RELEASING.md](RELEASING.md) ·
+  [CHANGELOG.md](CHANGELOG.md) · [AGENTS.md](AGENTS.md)

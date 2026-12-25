@@ -14,13 +14,14 @@ something about — is:
 - **The `caduceus` CLI.** Subcommands, flags, exit codes,
   and the `--json` output shape of `status`.
 - **The `Config` YAML schema.** Field names, types, and
-  defaults under the `caduceus:` block. `serde` rejects
+  defaults in the flat 3.0 schema (`review:`, `sandbox:`,
+  `github_app:`, and top-level keys). `serde` rejects
   unknown fields on purpose: an unknown key is a config
   error, never a silent ignore.
-- **The worker contract.** The `CADUCEUS_*` environment
-  variables, the `worker-result.json` schema, and the
-  exit-code semantics. Your worker harness is your own
-  file; the contract it speaks is versioned.
+- **The worker contract.** The `caduceus worker-run` OCI
+  input/output envelope (`CADUCEUS_INPUT_PATH`,
+  `CADUCEUS_RESULT_PATH`, `CADUCEUS_REPO_PATH`,
+  `CADUCEUS_SANDBOX_*`) and the exit-code semantics.
 - **The state format.** `state.json` / `state_meta.json`
   and the SQLite schema. The daemon validates both at open
   and refuses to run against an unknown schema.
@@ -88,7 +89,7 @@ Record all operator-visible changes in
    cargo fmt --check
    cargo clippy --locked --all-targets -- -D warnings
    cargo test --locked --all-targets
-   uv run pytest -q tests/unit/review_harness_self_test.py
+   uv run pytest -q tests/unit/
    cargo build --locked --release
    ```
 
@@ -125,16 +126,24 @@ Record all operator-visible changes in
    latest release only when it is the highest supported
    non-prerelease. The `release-worker-image` workflow
    (`.github/workflows/release-worker-image.yml`) runs on the
-   same tag and publishes
-   `ghcr.io/jrpbuilds/caduceus-worker-reference` (`X.Y.Z` and
-   `latest`) with provenance. The digest is appended to the
-   GitHub release notes when that release already exists.
+   same tag. Job `publish-worker` publishes the production
+   image `ghcr.io/jrpbuilds/caduceus-worker` (`X.Y.Z` and
+   `latest`) and records the digest-only pin
+   `ghcr.io/jrpbuilds/caduceus-worker@sha256:...`. Job
+   `publish` still publishes the contract-fixture image
+   `ghcr.io/jrpbuilds/caduceus-worker-reference`. Because
+   `release-worker-image.yml` typically finishes before
+   `release.yml` completes its live certification matrix,
+   `gh release view` often finds no GitHub Release yet and
+   skips appending the image digests to the release notes.
 5. **Verify.** The published tag resolves to the reviewed
    release commit; the release notes match the changelog
-   section; the tarball and checksum are attached. Download,
-   unpack, `./caduceus --version` — it should print the
-   released version. The project does not publish to
-   crates.io.
+   section; the tarball and checksum are attached. If the
+   production worker pin is missing from the notes, paste
+   `ghcr.io/jrpbuilds/caduceus-worker@sha256:...` from the
+   `release-worker-image` workflow summary. Download, unpack,
+   `./caduceus --version` — it should print the released
+   version. The project does not publish to crates.io.
 
 If a step fails before publishing: fix, merge to `main`,
 delete the tag (`git push origin :refs/tags/vX.Y.Z`), retag

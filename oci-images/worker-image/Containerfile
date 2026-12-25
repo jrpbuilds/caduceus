@@ -1,12 +1,11 @@
-# Caduceus OCI worker image v3 — the canonical production
-# worker image (slice 4/5, #713; aligns #705).
+# Caduceus OCI worker image — the canonical production worker image.
 #
 # Contents: the `caduceus` binary (gnu release build, staged
 # into this context as `./caduceus` by the builder — see
 # README.md), `git` for in-container `RepoTools` (V2a parity),
 # and CA roots. No opencode, no jq, no baked config, no
 # harness scripts: the binary IS the engine, entered via
-# exec-form ENTRYPOINT `caduceus worker-run` (#711).
+# exec-form ENTRYPOINT `caduceus worker-run`.
 #
 # This is NOT the reference fixture
 # (`../worker-reference-image`, busybox contract tests) — do

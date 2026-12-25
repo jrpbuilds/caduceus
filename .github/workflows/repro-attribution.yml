@@ -22,7 +22,14 @@
 # verdicts.
 name: repro-attribution
 
-on: pull_request_target
+on:
+  pull_request_target:
+    types: [opened, synchronize, reopened, ready_for_review]
+    paths-ignore:
+      - '**.md'
+      - '.github/ISSUE_TEMPLATE/**'
+      - 'CODE_OF_CONDUCT.md'
+      - 'LICENSE'
 
 permissions:
   contents: read
@@ -34,6 +41,9 @@ concurrency:
 jobs:
   resolve:
     name: resolve merge-base
+    # Draft guard: skip the two uncached container test builds on drafts.
+    # ready_for_review still reports draft=true in the event payload.
+    if: github.event.pull_request.draft == false || github.event.action == 'ready_for_review'
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:
@@ -63,6 +73,7 @@ jobs:
   test:
     name: test (${{ matrix.label }})
     needs: resolve
+    if: github.event.pull_request.draft == false || github.event.action == 'ready_for_review'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     strategy:
@@ -140,7 +151,7 @@ jobs:
   compare:
     name: attribution
     needs: [resolve, test]
-    if: ${{ always() && needs.test.result != 'cancelled' }}
+    if: ${{ always() && needs.test.result != 'cancelled' && (github.event.pull_request.draft == false || github.event.action == 'ready_for_review') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
