@@ -40,6 +40,7 @@ after stopping the service if you really mean it.
 
 ## CI
 
-`.github/workflows/packaging.yml` parses the RPM spec, builds both packages
-from a glibc-floor stub, installs them on Fedora and Ubuntu LTS, and checks
-payload, conffiles, sysusers, units, and the man page.
+`.github/workflows/packaging.yml` asserts the RPM spec `Version:`,
+`Cargo.toml` version, and deb version match, parses the RPM spec, builds
+both packages from a glibc-floor stub, installs them on Fedora and Ubuntu
+LTS, and checks payload, conffiles, sysusers, units, and the man page.

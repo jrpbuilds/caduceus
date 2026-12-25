@@ -14,12 +14,14 @@ name: packaging
 on:
   pull_request:
     paths:
+      - 'Cargo.toml'
       - 'packaging/**'
       - 'scripts/packaging-ci*'
       - '.github/workflows/packaging.yml'
   push:
     branches: [main]
     paths:
+      - 'Cargo.toml'
       - 'packaging/**'
       - 'scripts/packaging-ci*'
       - '.github/workflows/packaging.yml'
@@ -74,7 +76,7 @@ jobs:
             "$FEDORA_IMAGE" \
             bash -lc '
               set -euo pipefail
-              dnf -y install rpm-build systemd-rpm-macros binutils git gzip findutils
+              dnf -y install rpm-build systemd-rpm-macros binutils git gzip findutils tar
               bash scripts/packaging-ci-rpm.sh
             '
 
@@ -116,6 +118,6 @@ jobs:
               set -euo pipefail
               export DEBIAN_FRONTEND=noninteractive
               apt-get update -qq
-              apt-get install -y -qq dpkg-dev binutils
+              apt-get install -y -qq --no-install-recommends dpkg-dev binutils rpm
               bash scripts/packaging-ci-deb.sh
             '

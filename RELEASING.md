@@ -52,7 +52,27 @@ Record all operator-visible changes in
    Conventional Commit rules in `AGENTS.md` /
    `CONTRIBUTING.md`.
 2. **Bump the version.** `Cargo.toml` is the source of
-   truth (`version = "X.Y.Z"`). Commit as
+   truth (`version = "X.Y.Z"`). Set
+   `packaging/rpm/caduceus.spec` `Version:` to the same
+   value, then confirm the crate and spec agree:
+
+   ```bash
+   cargo_version=$(awk '
+       /^\[package\][ \t]*(#.*)?$/ { in_pkg = 1; next }
+       /^\[/ { in_pkg = 0 }
+       in_pkg && /^version[ \t]*=[ \t]*"[^"]*"[ \t]*(#.*)?$/ {
+           sub(/^[^"]*"/, "")
+           sub(/".*$/, "")
+           print
+           exit
+       }
+   ' Cargo.toml)
+   spec_version=$(rpmspec -q --srpm --qf '%{VERSION}\n' packaging/rpm/caduceus.spec)
+   test -n "$cargo_version" && test "$cargo_version" = "$spec_version"
+   ```
+
+   Packaging CI fails closed if those versions, or the
+   built deb version, disagree. Commit as
    `chore(release): bump to vX.Y.Z`.
 3. **Finalise the changelog.** In `CHANGELOG.md`, rename
    `## [Unreleased]` to `## [X.Y.Z] - <date>`, open a fresh
@@ -119,6 +139,42 @@ Record all operator-visible changes in
 If a step fails before publishing: fix, merge to `main`,
 delete the tag (`git push origin :refs/tags/vX.Y.Z`), retag
 from the new tip. Tags are cheap until they are published.
+
+## Packages
+
+Build the release binary in a glibc 2.34 environment
+(RHEL 9 / Rocky 9) so the RPM and deb floor checks pass.
+Stage and build as documented in
+`packaging/rpm/caduceus.spec` and
+`packaging/debian/build-deb.sh`:
+
+```bash
+cargo build --release --locked
+# stage Source0/Source1, then:
+rpmbuild -bb packaging/rpm/caduceus.spec
+packaging/debian/build-deb.sh target/release/caduceus X.Y.Z
+```
+
+Smoke-test the packages with the same scripts CI uses,
+inside ephemeral Fedora and Ubuntu LTS containers as root
+(the scripts mutate container system files). Pass the
+release binary:
+
+```bash
+# Fedora container as root. Install:
+#   rpm-build systemd-rpm-macros binutils git gzip findutils tar
+CADUCEUS_PACKAGE_BINARY=/path/to/caduceus \
+  bash scripts/packaging-ci-rpm.sh
+
+# Ubuntu LTS container as root. Install:
+#   dpkg-dev binutils rpm
+CADUCEUS_PACKAGE_BINARY=/path/to/caduceus \
+  bash scripts/packaging-ci-deb.sh
+```
+
+Sign the RPM and deb with the release key before
+publishing them. Confirm the signed package versions
+match `Cargo.toml` and the release tag.
 
 ## After release
 
