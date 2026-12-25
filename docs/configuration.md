@@ -1,0 +1,235 @@
+# Configuration
+
+Caduceus reads one flat YAML file: top-level keys, no `caduceus:` wrapper
+(the wrapper is cut in 3.0 and fails load). Unknown keys fail load
+(`deny_unknown_fields`), so every supported key is listed here.
+
+Resolution order, first wins:
+
+1. `$CADUCEUS_CONFIG` — explicit path; a set-but-missing file is a hard error.
+2. `~/.config/caduceus/config.yaml`
+
+Config changes take effect on the next tick (or restart of `run --loop`).
+`caduceus setup` writes a non-secret skeleton at the standalone path and
+never overwrites an existing file — see [install.md](install.md).
+
+## Minimal configuration
+
+```yaml
+poll_interval_seconds: 120
+watched_repos:
+  - example-org/example-repo
+review:
+  engine: in_process
+  instruction: "Focus on correctness, tests, and security."
+```
+
+The `review:` block's presence enables PR review. Without it the daemon
+loads only if a `sandbox:` section is present (see
+[Review engine](#review-engine)).
+
+## Core keys
+
+| Key | Default | Meaning |
+|---|---|---|
+| `watched_repos` | `[]` | `owner/repo` slugs to poll. |
+| `poll_interval_seconds` | `120` | Minimum tick cadence. |
+| `state_dir` | `~/.local/state/caduceus` | Root of all daemon state. |
+| `state_backend` | `json` | `json` or `sqlite`. |
+| `run_timeout_seconds` | `3600` | Hard kill for a hung review. |
+| `max_attempts_per_review` | `3` | Per-review retry budget. |
+| `retry_backoff_seconds` | `300` | Spacing between retries. |
+| `dry_run` | `false` | Skip the review pipeline (see below). |
+| `worker_parallelism` | `1` | Global concurrent-review cap. |
+| `per_repo_parallelism` | `1` | Same-repo concurrency cap. |
+| `max_reviews_per_tick` | `parallelism × 4` | New heads admitted per tick. |
+| `feedback_author_allowlist` | `[]` | Trusted rerun-command authors. |
+| `comment_forbidden_strings` | `[]` | Outbound text reject list. |
+| `api_base` | `https://api.github.com` | GitHub.com or GHES (`https`). |
+| `repo_storage_root` | `<state_dir>/repos` | Mirrors and worktrees. |
+
+- An empty `watched_repos` discovers the credentials' repos: GitHub App
+  installations first, else `/user/repos`. No repos found ends the tick idle.
+- `state_dir` must not be a symlink. It holds the review store, `state.db`,
+  `repos/` mirrors, `processor.log`, and run artifacts.
+- `state_backend` selects the store; `caduceus migrate-state --to-sqlite`
+  flips it — see [recovery.md](recovery.md).
+- `run_timeout_seconds` renames the 2.x `worker_timeout_seconds`.
+- `dry_run` (also `CADUCEUS_DRY_RUN`) skips PR discovery, rerun
+  listening, review dispatch, and publication entirely; the tick still
+  exercises config, auth, and repo discovery.
+  `max_reviews_per_tick: 0` means unbounded.
+- `feedback_author_allowlist` — exact GitHub `user.login` strings (not
+  numeric IDs) whose comment matching `review.rerun_command` triggers a
+  re-review of the current head; bot comments are rejected before the
+  allowlist check, even allowlisted bots.
+- `comment_forbidden_strings` — outbound comment text carrying any
+  configured substring is rejected.
+- `repo_storage_root` is created mode `0700`; a symlink is refused.
+
+Reference keys (defaults): `log_path` `<state_dir>/processor.log`,
+`log_max_bytes` 10 MiB, `log_keep_files` 5, `http_timeout_seconds` 60,
+`git_timeout_seconds` 300, `transcript_max_bytes` 10 MiB,
+`run_retention_days` 30, `review_history_retention_days` 90,
+`run_artifact_bytes_ceiling` 512 MiB, `capture_bytes_ceiling` 512 MiB,
+`oci_run_bytes_ceiling` 2 GiB, `attic_bytes_ceiling` 2 GiB,
+`stale_run_hours` 1, `worktree_gc_older_than_days` 1,
+`worktree_gc_disabled` false, `discovery_max_pages` 20,
+`scheduler_lease_ttl_seconds` 60, `worker_lease_ttl_seconds` 600,
+`scheduler_transaction_budget_ms` 100, `drain_timeout_seconds` 30,
+`backpressure_budget_ms` 5000, `circuit_failure_threshold` 3,
+`circuit_backoff_seconds` `[30, 120, 600]`, `circuit_open_interval_seconds`
+1800, `circuit_max_degraded_seconds` 86400. A `0` byte-ceiling disables that
+ceiling; a `0` retention or GC age is rejected.
+
+## GitHub authentication
+
+A `github_app:` block takes precedence over any static token: installation
+tokens post sticky comments and `caduceus-review` check runs as the app.
+Key material never lives in YAML.
+
+| Key | Default | Meaning |
+|---|---|---|
+| `app_id` | required | GitHub App ID, > 0. |
+| `private_key_path` | one of the two | `.pem` file; wider than 0600 refused. |
+| `private_key_env` | one of the two | Env var holding the PEM. |
+| `installation_id` | optional | Pin; resolved per owner when absent. |
+
+Without a `github_app:` block the token chain resolves a PAT:
+`CADUCEUS_GITHUB_TOKEN`, then `GITHUB_TOKEN`, then `gh auth token`
+(deprecated rung). The `github_token` YAML key is removed.
+
+## Review engine
+
+`review.engine` selects how an admitted review executes:
+
+- `in_process` (default): the engine runs inside the daemon tick, over the
+  bare mirror, calling the gateway named by `CADUCEUS_LLM_BASE_URL` with
+  `CADUCEUS_LLM_MODEL` and `CADUCEUS_LLM_API_KEY`. A distinct verifier model
+  is recommended via `CADUCEUS_LLM_MODEL_VERIFIER`. No `sandbox:` section
+  or container engine is used or required.
+- `oci`: the review runs `caduceus worker-run` inside the digest-pinned
+  `sandbox.image` container (Docker or Podman). A complete `sandbox:`
+  section is required; models come from `sandbox.model`, `sandbox.base_url`,
+  and `sandbox.verifier_model` instead of the host environment, and the
+  in-container LLM key is `CADUCEUS_WORKER_LLM_API_KEY`, carried by
+  `sandbox.pass_env` (see below).
+
+## `review:` keys
+
+| Key | Default | Meaning |
+|---|---|---|
+| `engine` | `in_process` | `in_process` or `oci`. |
+| `instruction` | `""` | Operator text in the review prompt. |
+| `budget_preset` | `recommended` | `recommended`, `frugal`, or `expert`. |
+| `token_ceiling` | `6000000` | Per-review token ceiling. |
+| `limits` | — | Expert overrides (see below). |
+| `fork_policy.allow_fork_prs` | `[]` (off) | Repos opted into fork-PR review. |
+| `publication_mode` | `update` | Sticky-comment publication mode. |
+| `require_ci_pass` | `true` | Hold heads with known-red CI. |
+| `cancel_if_merged` | `true` | Cancel a review when its PR merges. |
+| `rerun_command` | `/caduceus review` | Trusted re-review command. |
+| `draft_pull_requests` | `false` | Review draft PRs. |
+| `checks_enabled` | `true` | Advisory check-run lane (see below). |
+| `show_spend` | `false` | Token/USD footer on comments. |
+| `min_display_confidence` | `40` | Collapse low-confidence findings. |
+| `merge_poll_interval_seconds` | `30` | In-flight merge watcher cadence. |
+| `tool_batching` | `false` | Concurrent independent tool calls. |
+| `coverage_token_nudge` | `false` | Coverage nudges mid-review. |
+| `saturation_clean_exit_guard` | `false` | Refuse premature clean exits. |
+| `usd_ceiling` | unset | Per-review USD ceiling. |
+| `usd_rates` | auto | Per-model rate-card override. |
+
+- `budget_preset`: `frugal` scales the derived walls and halves the default
+  ceiling (3000000); `expert` keeps recommended walls and honours `limits:`
+  (`rounds`, `calls`, `tokens`, `tool_bytes`). An explicit `token_ceiling`
+  always wins over the preset default.
+- `fork_policy.allow_fork_prs` names watched base repos; every entry must
+  also appear in `watched_repos`, and an empty list blocks all fork PRs.
+- `publication_mode`: `update` PATCHes one sticky comment, `new_comment`
+  publishes per generation, `update_notify_on_change` PATCHes the sticky
+  and adds a fresh comment when the verdict changes.
+- `require_ci_pass` admits pending or absent CI immediately; `false` admits
+  every head. `min_display_confidence` is display-only (no verdict effect).
+- `checks_enabled` gates the advisory check-run lane, which also needs
+  GitHub App auth and a non-fork PR: static PATs and fork PRs publish
+  sticky comments only.
+- `usd_rates` defaults to automatic sourcing (gateway fetch or the
+  models.dev registry); a hand-written card overrides per model id.
+
+## `sandbox:` keys
+
+Required when `review.engine: oci` — or when no `review:` block is present
+at all. Not required (and unused) by the in-process engine.
+
+| Key | Default | Meaning |
+|---|---|---|
+| `engine` | `docker` | `docker` or `podman`. |
+| `image` | required | `name@sha256:<64 hex>` digest-pinned. |
+| `pull_policy` | `if_missing` | `never`, `if_missing`, `always`. |
+| `resources` | see below | Container cpu/memory/pids caps. |
+| `network` | `none` | `none` or `unrestricted`. |
+| `pass_env` | `[]` | Exact env names; credentials refused. |
+| `model` | unset | Worker model (`CADUCEUS_SANDBOX_MODEL`). |
+| `base_url` | unset | Worker gateway base URL. |
+| `verifier_model` | unset | Requires `model`; falls back to it. |
+| `reserved_host_disk_mb` | `2048` | Free-space floor; `0` disables. |
+| `stop_timeout_seconds` | `10` | Grace period before SIGKILL. |
+| `kill_timeout_seconds` | `5` | SIGKILL escalation window. |
+| `reconcile_timeout_seconds` | `60` | Startup reconciliation budget. |
+
+- `image` must be digest-pinned; releases publish
+  `ghcr.io/jrpbuilds/caduceus-worker@sha256:...`.
+- Default `resources`: `{cpus: 2.0, memory_mb: 2048, pids: 256,
+  tmpfs_mb: 256, shm_mb: 64}`.
+- `network: none` is loopback-only; `unrestricted` is the engine's isolated
+  bridge (NAT egress). Host networking is unrepresentable.
+- `pass_env` matches exact names; credential names are refused at load.
+  Binary-worker review (`caduceus worker-run`) needs
+  `pass_env: [CADUCEUS_WORKER_LLM_API_KEY]` for the in-container LLM key
+  — an unset worker key copies the host `CADUCEUS_LLM_API_KEY` value from
+  the daemon env — beside `sandbox.model` and `sandbox.base_url`. No
+  GitHub credential or host `CADUCEUS_LLM_*` variable is passed through.
+
+## Environment variables
+
+| Variable | Role |
+|---|---|
+| `CADUCEUS_CONFIG` | Explicit config path (level 1 of resolution). |
+| `CADUCEUS_DRY_RUN` | `1`/`true`/`yes` or `0`/`false`/`no`. |
+| `CADUCEUS_GITHUB_TOKEN` | PAT; `GITHUB_TOKEN` and `gh auth token` follow. |
+| `CADUCEUS_LLM_BASE_URL` | Gateway base for the in-process engine. |
+| `CADUCEUS_LLM_MODEL` | Required by the in-process engine. |
+| `CADUCEUS_LLM_MODEL_VERIFIER` | Distinct verifier; falls back to model. |
+| `CADUCEUS_LLM_API_KEY` | Gateway secret; never in YAML or logs. |
+| `CADUCEUS_WORKER_LLM_API_KEY` | OCI worker LLM key, via `sandbox.pass_env`. |
+
+The `CADUCEUS_LLM_*` variables are env-only by design (no YAML key, no
+silent default model); unset `CADUCEUS_LLM_BASE_URL` or
+`CADUCEUS_LLM_MODEL` fails terminally at in-process engine entry.
+`https` is required for public gateway hosts. The OCI engine never
+inherits the host `CADUCEUS_LLM_*` values: the worker reads
+`CADUCEUS_WORKER_LLM_API_KEY` (copied from `CADUCEUS_LLM_API_KEY` when
+unset) plus the `sandbox.model` / `sandbox.base_url` keys.
+
+## Upgrading a 2.x config
+
+`caduceus doctor --config-check` lists every 3.0 finding in one pass (exit
+`1` while any remain) without loading the daemon config. Load itself
+hard-fails each of these with a named message:
+
+- Cut wrapper: the top-level `caduceus:` heading — flatten the file;
+  `review:`, `sandbox:`, and `github_app:` keep their shape.
+- Removed keys: `workdir_base`, `worker_command`, `worker_env_allowlist`,
+  `executor_mode`, `reduced_containment_acknowledged`, `ticket_label_code`,
+  `remove_label_on_completion`, `comment_ignore_patterns`,
+  `max_issues_per_tick`, `archive_on_retry`, `attic_retention_days`,
+  `git_author_name`, `git_author_email`, `github_token`.
+- Renamed keys: `auto_review` → `review` (with `enabled` dropped — block
+  presence enables review), `worker_instruction` → `review.instruction`,
+  `worker_timeout_seconds` → `run_timeout_seconds`,
+  `max_retries_per_issue` → `max_attempts_per_review`.
+
+The full upgrade path — including the SQLite v13 point of no return and the
+state move to `~/.local/state/caduceus` — is in
+[migration.md](migration.md).
