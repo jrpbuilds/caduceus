@@ -7,8 +7,8 @@ worker contract. It proves the contract end to end — canonical
 and is used as a test fixture, a CI artifact, and an operator example.
 It is **never** a production dependency of the executor: the production
 code in `src/` does not reference the image (an independence test
-enforces this), and a future Doctor diagnostic may optionally run it as
-an isolated canary.
+enforces this), and `caduceus doctor --canary-image` can optionally run
+it as an isolated canary.
 
 ## What the image contains
 
@@ -84,7 +84,7 @@ workflow summary and release notes.
 
 If an operator must publish manually, use the buildx OCI path
 (not `docker build` + tag + push), mirroring the release
-workflow's manifest annotations (#857; `created` derives from
+workflow's manifest annotations (`created` derives from
 `SOURCE_DATE_EPOCH`, else the latest commit time), and record
 the digest
 from `docker buildx imagetools inspect`:
@@ -109,9 +109,8 @@ docker buildx build --platform linux/amd64 --provenance mode=max \
 ```
 
 Use `unknown` for the revision annotation on a purely local
-build with no source SHA. SBOM attestation is deferred (#857
-decision; SLSA provenance attaches via `mode=max` — revisit
-during OCI lab scoping, #780).
+build with no source SHA. SBOM attestation is deferred: SLSA
+provenance attaches via `mode=max`; SBOM is follow-on work.
 
 Warning: a plain `docker push` of a `docker build` result
 publishes Docker-format (`application/vnd.docker.*`) media
@@ -167,8 +166,8 @@ separation.
 
 The image is stateless and self-contained: it reads only the canonical
 environment and the sandboxed `/workspace`, `/output`, `/tmp` surfaces
-and writes only the result document. A future Doctor diagnostic may
-optionally run it as an isolated canary subject without creating an
+and writes only the result document. `caduceus doctor --canary-image`
+can optionally run it as an isolated canary subject without creating an
 executor dependency — the independence test
 (`tests/architecture/oci_independence_test.rs`) keeps `src/` free of
 any reference to the image.

@@ -107,11 +107,13 @@ skip-not-fail when the host engine does not match their mode.
 ## CI gating model
 
 - **Merge gate (required):** `ci / oci-live-certification` in `ci.yml`.
-  Path-filtered with `dorny/paths-filter@v3` to
+  Scoped by a native git-diff step (no third-party filter action) to
   `src/executor/**`, `src/infra/config/**`, `src/state/oci_run*`,
-  `src/daemon/tick/per_claim.rs`,
+  `src/daemon/tick/per_review.rs`, `oci-images/worker-image/**`,
   `oci-images/worker-reference-image/**`, `tests/executor/**`,
-  `tests/integration/oci_env_live_test.rs`, `.github/workflows/**`.
+  `tests/integration/oci_*_test.rs`, `docs/certification/*`, and the
+  certification workflows (`oci-certify.yml`, `oci-live-nightly.yml`,
+  `release.yml`).
   Out-of-scope PRs self-skip to **success** (never `skipped`), so
   docs-only changes cannot block merge on a skipped required check.
   The job sets `CADUCEUS_RUN_ISOLATION_TESTS=1`, resolves a

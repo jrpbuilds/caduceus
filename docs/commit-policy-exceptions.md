@@ -17,7 +17,7 @@ Remediation chosen: **documented exception** (this file).
 
 History rewrite was rejected:
 
-- The State-Recovery wiki process governs daemon state (`state.json` /
+- [docs/recovery.md](recovery.md) governs daemon state (`state.json` /
   `state.db` corruption, queue reset, lock cleanup); it documents no
   procedure for rewriting git history on `main`.
 - Rewriting the subject of `48ccea3` requires a force-push to `main`,

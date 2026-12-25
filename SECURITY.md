@@ -16,10 +16,10 @@ prepare a fix.
 ## Scope
 
 This policy covers the Caduceus repository and its released components,
-including the Rust daemon, configuration, GitHub integration, and scheduling
-wrapper.
+including the Rust daemon, configuration, GitHub integration, and systemd
+packaging.
 
-The worker harness configured by an operator and GitHub are outside this
+LLM gateways, container runtimes, and GitHub itself are outside this
 project's scope. Report vulnerabilities in those products to their
 respective maintainers.
 

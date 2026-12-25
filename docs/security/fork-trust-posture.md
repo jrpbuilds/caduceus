@@ -1,10 +1,10 @@
-# Fork trust posture and quarantine fetch (Phase 2, #337)
+# Fork trust posture and quarantine fetch
 
-Phase 1 hard-gated every fork PR (`head.repo.full_name !=
-base.repo.full_name` → `review_skipped_fork_unsupported`). Phase 2
-replaces that hard gate with an explicit per-repo trust policy and a
-safe fetch story, **without touching the Phase-1 single-origin mirror
-path for non-fork PRs** (DAR §11.2, byte-for-byte).
+Fork PRs are hard-skipped by default (`head.repo.full_name !=
+base.repo.full_name` → `review_skipped_fork_unsupported`). An explicit
+per-repo trust policy opts a watched repo's forks into review from a
+throwaway quarantine clone, **without touching the single-origin mirror
+path for non-fork PRs** (byte-for-byte).
 
 ## Trust surface
 
@@ -14,8 +14,8 @@ Reviewing a fork PR means executing attacker-controlled content:
   Discovery validates the SHA shape (hex, 40 chars) before admission,
   but the *object* it names is entirely fork-owned.
 - **Diff**: `git diff <merge_base> <head_sha>` renders fork-authored
-  content into the review prompt (merge-base semantics, DAR §2.2).
-  The merge base itself is computed inside the quarantine clone, so a
+  content into the review prompt (merge-base semantics). The merge
+  base itself is computed inside the quarantine clone, so a
   poisoned base/head pair can only change the *diff scope*, never the
   daemon's instructions.
 - **Fork repo metadata**: `head.repo.full_name` (and any fork-side
@@ -23,14 +23,15 @@ Reviewing a fork PR means executing attacker-controlled content:
   lines render from the daemon-frozen target; wire-row metadata never
   overrides the frozen repository identity.
 - **PR body / discussion**: as with same-repo PRs, these render as
-  untrusted, fence-escaped sections (§11.3, adversarial corpus
-  fixtures `15-17`).
+  untrusted, fence-escaped sections (pinned by the adversarial corpus;
+  see
+  [../certification/oci-certification.md](../certification/oci-certification.md)).
 
 ## Quarantine containment
 
-Fork objects never enter the production mirror. The Phase-1 mirror is
-single-origin (DAR §11.2) and the quarantine design preserves that
-invariant by construction:
+Fork objects never enter the production mirror. The production mirror
+is single-origin, and the quarantine design preserves that invariant by
+construction:
 
 1. **Per-PR clone**: admission creates a quarantine clone at
    `<state_dir>/fork-quarantine/<owner>/<repo>/<pr>@<head_sha>/`,
@@ -77,7 +78,7 @@ What the quarantine fetch exposes:
   are confined to the throwaway clone's own config file, which dies
   with the clone.
 - **No second persistent remote**: the production mirror's remote
-  list is untouched by fork review (DAR §11.2).
+  list is untouched by fork review.
 
 ## Operator opt-in contract
 
@@ -102,12 +103,12 @@ review:
   installation token for the fork's owner with one. A private fork
   the credential cannot read fails the admission fail-closed; the
   fetch never falls back across credential types.
-- Denied forks keep the Phase-1 behaviour byte-for-byte:
+- Denied forks keep the default skip behaviour byte-for-byte:
   `review_skipped_fork_unsupported` with the same payload.
 
 ## What this does not change
 
-- Non-fork PRs: identical Phase-1 single-origin mirror path.
+- Non-fork PRs: identical single-origin mirror path.
 - The prompt builder, sandbox, and enforcement machinery: unchanged;
   fork content flows through the same untrusted sections and
   mutation-policy enforcement as same-repo PRs.
