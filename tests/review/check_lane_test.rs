@@ -8,7 +8,7 @@ use std::collections::VecDeque;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-use caduceus::config::{AutoReviewConfig, BudgetPreset, Config, ExpertLimits, PublicationMode};
+use caduceus::config::{BudgetPreset, Config, ExpertLimits, PublicationMode, ReviewConfig};
 use caduceus::github::check_run::CHECK_RUN_NAME;
 use caduceus::github::{Client, HttpCache};
 use caduceus::review::check_lane::{
@@ -2250,14 +2250,14 @@ async fn w_e43_multibyte_summary_respects_byte_cap_and_reserve() {
     )
     .await;
     let (client, mut cfg) = mock_client(&gh);
-    cfg.auto_review = Some(AutoReviewConfig {
+    cfg.review = Some(ReviewConfig {
+        instruction: String::new(),
         show_spend: true,
         tool_batching: false,
         coverage_token_nudge: false,
         saturation_clean_exit_guard: false,
         checks_enabled: true,
         min_display_confidence: None,
-        enabled: true,
         draft_pull_requests: false,
         rerun_command: "/caduceus review".to_string(),
         fork_policy: None,
@@ -2356,14 +2356,14 @@ const ONE_WARNING_TITLE: &str = "Pass with warnings — 1 finding(s)";
 const SIZED_TITLE: &str = "Pass with warnings — 5 finding(s)";
 
 fn enable_spend(cfg: &mut Config) {
-    cfg.auto_review = Some(AutoReviewConfig {
+    cfg.review = Some(ReviewConfig {
+        instruction: String::new(),
         show_spend: true,
         tool_batching: false,
         coverage_token_nudge: false,
         saturation_clean_exit_guard: false,
         checks_enabled: true,
         min_display_confidence: None,
-        enabled: true,
         draft_pull_requests: false,
         rerun_command: "/caduceus review".to_string(),
         fork_policy: None,
@@ -2959,7 +2959,7 @@ async fn w_f_d1_checks_off_sticky_keeps_spend() {
     mount_sticky_create(&gh, 99).await;
     let (client, mut cfg) = mock_client(&gh);
     enable_spend(&mut cfg);
-    cfg.auto_review.as_mut().expect("spend cfg").checks_enabled = false;
+    cfg.review.as_mut().expect("spend cfg").checks_enabled = false;
     let meta = full_meta();
     let blob = blob_v3(Some(review_v3(vec![])), meta.clone());
     let state = base_state(1, PublicationState::Pending);

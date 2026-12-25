@@ -145,10 +145,10 @@ fn run_cli(dir: &Path, backend: Backend, args: &[&str]) -> std::process::Output 
     let config_path = dir.join("config.yaml");
     let backend_yaml = match backend {
         Backend::Json => "",
-        Backend::Sqlite => "  state_backend: \"sqlite\"\n",
+        Backend::Sqlite => "state_backend: \"sqlite\"\n",
     };
     let yaml = format!(
-        "caduceus:\n  state_dir: \"{}\"\n{backend_yaml}  sandbox:\n    image: caduceus-worker@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n",
+        "state_dir: \"{}\"\n{backend_yaml}sandbox:\n  image: caduceus-worker@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n",
         dir.display()
     );
     fs::write(&config_path, yaml).unwrap();

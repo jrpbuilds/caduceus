@@ -5,7 +5,7 @@
 //! reply-batch scheduler below can run independent calls
 //! concurrently behind one run-owned semaphore. The serial
 //! path remains the default: with
-//! `auto_review.tool_batching` off (the default) the finder
+//! `review.tool_batching` off (the default) the finder
 //! loop never spawns, never dedupes, and serves byte-identical
 //! messages through the same post-processing. Batching is
 //! execution-only — prompts, schemas, and budgets are

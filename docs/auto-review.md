@@ -40,8 +40,8 @@ containment. The minimal config looks like this:
 sandbox:
   image: registry.example.com/caduceus-worker@sha256:<64-hex-digest>
   # ... other sandbox fields: see the Config reference below
-auto_review:
-  enabled: true
+review:
+  publication_mode: update  # presence of this block enables review (default)
   # require_ci_pass: true   # default — omit; false also admits known-red heads
   # tool_batching: false    # default — omit; true enables concurrent batched tool execution (execution-only); not yet effective on the OCI worker path
   # checks_enabled: true    # default — omit; false disables the advisory Check Run (sticky comment unaffected)
@@ -216,7 +216,7 @@ A PR is admitted for review only when **all** of the following hold:
 - The head SHA has not been reviewed before, is not already queued, and is
   not recorded as CI-failed (when `require_ci_pass` is on).
 - The PR is not a fork, unless the base repo is listed in
-  `auto_review.fork_policy.allow_fork_prs`. Allowed forks are reviewed through a
+  `review.fork_policy.allow_fork_prs`. Allowed forks are reviewed through a
   per-PR quarantine clone — a throwaway clone that is never a second remote on
   the persistent mirror; see
   [docs/security/fork-trust-posture.md](security/fork-trust-posture.md).
@@ -313,7 +313,7 @@ commenting the trigger command on the PR:
 ```
 
 - The default command is `/caduceus review`; configure
-  `auto_review.rerun_command` to change it. Matching is case-insensitive and
+  `review.rerun_command` to change it. Matching is case-insensitive and
   whitespace-tolerant, but the command must be its own line — `/caduceus review`
   inside a longer sentence does **not** match, and a line inside a fenced code
   block (```` ``` ```` or `~~~`) is ignored.
@@ -341,7 +341,7 @@ commenting the trigger command on the PR:
 ### Draft behaviour
 
 By default, draft PRs are skipped with `review_skipped_draft`. Set
-`auto_review.draft_pull_requests: true` to admit them.
+`review.draft_pull_requests: true` to admit them.
 
 ### Run and attempt semantics
 
@@ -385,7 +385,7 @@ Re-reviews (generation 2 and later, `update` mode) prepend a `> [!IMPORTANT]`
 banner naming the new reviewed commit and the generation, so the update is
 visible without opening the comment's edit history.
 
-`auto_review.engine` (`oci` (default) | `in_process`) selects which engine
+`review.engine` (`in_process` (default) | `oci`) selects which engine
 executes admitted reviews. `oci` is the shipped sandbox-worker path and is
 byte-identical to pre-Phase-1 behaviour. `in_process` (Caduceus 3.0 Phase 1)
 runs the static engine inside the daemon tick over the bare mirror — no
@@ -407,7 +407,7 @@ unacceptable during calibration). This is operator-set env, not a code
 default (R04). The verifier value (`claude-haiku-5.5` where configured)
 is unchanged.
 
-`auto_review.publication_mode` (`update` (default) | `new_comment` |
+`review.publication_mode` (`update` (default) | `new_comment` |
 `update_notify_on_change`) selects the re-review publication policy:
 
 | Mode | Re-review behaviour | Banner | History |
@@ -453,34 +453,35 @@ sticky comment:
    publication is skipped with `review_skipped_pr_merged` and
    `last_publish_error: merged` (no comment HTTP).
 
-Set `auto_review.cancel_if_merged: false` to restore the previous
+Set `review.cancel_if_merged: false` to restore the previous
 dispatch-run-and-publish-on-merge behaviour at all three stages.
 
 ## Config reference
 
 All keys below are validated at load time; `deny_unknown_fields` is on both the
-top-level `Config` and the `AutoReviewConfig` block, so a typo'd key is a load
+top-level `Config` and the `ReviewConfig` block, so a typo'd key is a load
 failure, not a silent ignore.
 
 | Key (YAML) | Type | Default | Source | Notes |
 |---|---|---|---|---|
-| `auto_review` | block | absent (disabled) | `src/infra/config/mod.rs:216` | Absent means disabled; no downstream code may read it |
-| `auto_review.enabled` | `bool` | `false` | `:219` | Explicit opt-in |
-| `auto_review.draft_pull_requests` | `bool` | `false` | `:222` | When `false`, drafts skip with `review_skipped_draft` |
-| `auto_review.rerun_command` | `string` | `/caduceus review` | `:229` | Trusted-comment re-review trigger; must be non-empty and start with `/` |
-| `auto_review.fork_policy.allow_fork_prs` | `list[string]` | `[]` | `:236, :279` | Per-repo opt-in for fork PRs; empty = fail-closed, no fork review |
-| `auto_review.require_ci_pass` | `bool` | `true` | `:247` | Hold back heads with known-red CI; `false` admits red heads too |
-| `auto_review.cancel_if_merged` | `bool` | `true` | `:251` | Cancel reviews whose PR merges; `false` restores publish-on-merge |
-| `auto_review.show_spend` | `bool` | `false` | `AutoReviewConfig` | Publish the Spend & tokens footer on review comments and in the advisory Check Run summary (byte-identical from one shared renderer); default off keeps token/USD figures in logs and capture (the engine/tool-call provenance line always renders on the sticky) |
-| `auto_review.tool_batching` | `bool` | `false` | `AutoReviewConfig` | Execute independent tool calls in one finder reply concurrently (execution-only; prompts, schemas, and budgets unchanged). Default off is the serial path; rollback is flipping this off. Note: the flag does not yet take effect on the OCI worker path — enabling is gated separately |
-| `auto_review.checks_enabled` | `bool` | `true` | `AutoReviewConfig` | Publish the advisory `caduceus-review` Check Run alongside the sticky comment (App auth only; fork PRs excluded until the fork-create readout). Default on including an absent block; `false` is sticky-only and downgrade-safe. Independent of `publication_mode` |
-| `auto_review.min_display_confidence` | `u64` percent (`0..=100`) | `40` | `AutoReviewConfig` | Display-only collapse: persisted findings below this confidence percent render inside one collapsed section at the end of the sticky (count + threshold percent in the heading; each finding still expandable with its exact confidence %). The default `40` (Medium and above) collapses nothing among gate-decided findings (the gate drops those below 40); rare gate-exempt rows below 40 collapse too, with count and expand retained. Raise to `70` for High only. No effect on gating, verdict, ranking, or persistence |
-| `auto_review.merge_poll_interval_seconds` | `u64` | `30` | `:254` | In-flight merge-watcher poll interval; must be `> 0` |
-| `auto_review.budget_preset` | enum | `recommended` | `BudgetPreset` | Per-review budget posture: `recommended` (default) is behaviour-identical to the pre-preset config; `frugal` scales the finder loop's bucket walls geometry-preserving (rounds `max(0.6×bucket, 30)`, tokens/calls by the same effective ratio, tool bytes unchanged) and defaults `token_ceiling` to `3000000`; `expert` keeps the recommended walls and honours `auto_review.limits`. Any other value is a hard config error at load |
-| `auto_review.limits` | block | absent (no overrides) | `ExpertLimits` | Expert per-field loop-budget overrides (`rounds`/`calls`/`tool_bytes`: `usize`, `tokens`: `u64`); each present field replaces that bucket wall, absent fields keep the recommended wall. Present without `budget_preset: expert` is rejected at load; every value must be `> 0` |
-| `auto_review.token_ceiling` | `u64` | `6000000` (`3000000` under `budget_preset: frugal`) | `DEFAULT_TOKEN_CEILING` / `DEFAULT_TOKEN_CEILING_FRUGAL` | Per-review token ceiling, enforced at stage launch points; an explicit value always wins over the preset default. We recommend leaving this at the default for the best experience: the default is set high so reviews complete properly on projects of any size, and the ceiling only binds on a review whose lanes fail to converge. Enforcement: each finder lane's token wall is capped at this value, and once cumulative spend reaches it the verifier and synth stages are skipped rather than started; the published review then reports the ceiling and its partial coverage. A review never hard-fails mid-run because of this limit. Note the finder lanes run concurrently, so finder-stage spend can overshoot the ceiling before the cumulative check fires — lower it to bound worst-case per-review cost (at the extreme, e.g. `100000`, most reviews publish partial coverage); raise it if your reviews legitimately need more room (the per-review wall-clock limit still applies). Must be `> 0`; `0` is rejected at load |
-| `auto_review.usd_ceiling` | decimal dollars | absent (no USD ceiling) | `:329` (`RawAutoReviewConfig`) | Per-review USD ceiling in dollars (e.g. `2.50`); converted to integer micro-USD at load. Must be finite and `> 0`. Setting it requires a resolvable rate for both the finder and verifier models — a config `usd_rates` entry or a gateway-fetched card (see "USD ceiling and standard rates" / "Automatic rates sourcing") |
-| `auto_review.usd_rates` | map of rate blocks | absent | `:336, :346` (`UsdRates`) | Standard undiscounted per-model rates in nano-USD per million tokens, keyed by the resolved model name (or LiteLLM proxy alias). Required for every leg declared here while `usd_ceiling` is set (undeclared models may resolve from the gateway pricing cache instead); `input`/`output` always required, `cache_read` required while the ceiling is set, `cache_write` defaults to the `input` rate and `reasoning` to the `output` rate when absent; optional `long_context` tier. Rates are parsed from plain non-negative decimal $/Mtok strings (≤9 fractional digits); zero is legal and declares a free model. See "USD ceiling and standard rates" |
+| `review` | block | absent (disabled) | `src/infra/config/mod.rs:216` | Absent means disabled; no downstream code may read it |
+| `review.enabled` | — | removed | — | Dropped in 3.0; presence of the `review:` block enables review |
+| `review.instruction` | `string` | `""` (no section) | `ReviewConfig` | Operator instruction injected into the review prompt; empty renders no section |
+| `review.draft_pull_requests` | `bool` | `false` | `:222` | When `false`, drafts skip with `review_skipped_draft` |
+| `review.rerun_command` | `string` | `/caduceus review` | `:229` | Trusted-comment re-review trigger; must be non-empty and start with `/` |
+| `review.fork_policy.allow_fork_prs` | `list[string]` | `[]` | `:236, :279` | Per-repo opt-in for fork PRs; empty = fail-closed, no fork review |
+| `review.require_ci_pass` | `bool` | `true` | `:247` | Hold back heads with known-red CI; `false` admits red heads too |
+| `review.cancel_if_merged` | `bool` | `true` | `:251` | Cancel reviews whose PR merges; `false` restores publish-on-merge |
+| `review.show_spend` | `bool` | `false` | `ReviewConfig` | Publish the Spend & tokens footer on review comments and in the advisory Check Run summary (byte-identical from one shared renderer); default off keeps token/USD figures in logs and capture (the engine/tool-call provenance line always renders on the sticky) |
+| `review.tool_batching` | `bool` | `false` | `ReviewConfig` | Execute independent tool calls in one finder reply concurrently (execution-only; prompts, schemas, and budgets unchanged). Default off is the serial path; rollback is flipping this off. Note: the flag does not yet take effect on the OCI worker path — enabling is gated separately |
+| `review.checks_enabled` | `bool` | `true` | `ReviewConfig` | Publish the advisory `caduceus-review` Check Run alongside the sticky comment (App auth only; fork PRs excluded until the fork-create readout). Default on including an absent block; `false` is sticky-only and downgrade-safe. Independent of `publication_mode` |
+| `review.min_display_confidence` | `u64` percent (`0..=100`) | `40` | `ReviewConfig` | Display-only collapse: persisted findings below this confidence percent render inside one collapsed section at the end of the sticky (count + threshold percent in the heading; each finding still expandable with its exact confidence %). The default `40` (Medium and above) collapses nothing among gate-decided findings (the gate drops those below 40); rare gate-exempt rows below 40 collapse too, with count and expand retained. Raise to `70` for High only. No effect on gating, verdict, ranking, or persistence |
+| `review.merge_poll_interval_seconds` | `u64` | `30` | `:254` | In-flight merge-watcher poll interval; must be `> 0` |
+| `review.budget_preset` | enum | `recommended` | `BudgetPreset` | Per-review budget posture: `recommended` (default) is behaviour-identical to the pre-preset config; `frugal` scales the finder loop's bucket walls geometry-preserving (rounds `max(0.6×bucket, 30)`, tokens/calls by the same effective ratio, tool bytes unchanged) and defaults `token_ceiling` to `3000000`; `expert` keeps the recommended walls and honours `review.limits`. Any other value is a hard config error at load |
+| `review.limits` | block | absent (no overrides) | `ExpertLimits` | Expert per-field loop-budget overrides (`rounds`/`calls`/`tool_bytes`: `usize`, `tokens`: `u64`); each present field replaces that bucket wall, absent fields keep the recommended wall. Present without `budget_preset: expert` is rejected at load; every value must be `> 0` |
+| `review.token_ceiling` | `u64` | `6000000` (`3000000` under `budget_preset: frugal`) | `DEFAULT_TOKEN_CEILING` / `DEFAULT_TOKEN_CEILING_FRUGAL` | Per-review token ceiling, enforced at stage launch points; an explicit value always wins over the preset default. We recommend leaving this at the default for the best experience: the default is set high so reviews complete properly on projects of any size, and the ceiling only binds on a review whose lanes fail to converge. Enforcement: each finder lane's token wall is capped at this value, and once cumulative spend reaches it the verifier and synth stages are skipped rather than started; the published review then reports the ceiling and its partial coverage. A review never hard-fails mid-run because of this limit. Note the finder lanes run concurrently, so finder-stage spend can overshoot the ceiling before the cumulative check fires — lower it to bound worst-case per-review cost (at the extreme, e.g. `100000`, most reviews publish partial coverage); raise it if your reviews legitimately need more room (the per-review wall-clock limit still applies). Must be `> 0`; `0` is rejected at load |
+| `review.usd_ceiling` | decimal dollars | absent (no USD ceiling) | `:329` (`RawReviewConfig`) | Per-review USD ceiling in dollars (e.g. `2.50`); converted to integer micro-USD at load. Must be finite and `> 0`. Setting it requires a resolvable rate for both the finder and verifier models — a config `usd_rates` entry or a gateway-fetched card (see "USD ceiling and standard rates" / "Automatic rates sourcing") |
+| `review.usd_rates` | map of rate blocks | absent | `:336, :346` (`UsdRates`) | Standard undiscounted per-model rates in nano-USD per million tokens, keyed by the resolved model name (or LiteLLM proxy alias). Required for every leg declared here while `usd_ceiling` is set (undeclared models may resolve from the gateway pricing cache instead); `input`/`output` always required, `cache_read` required while the ceiling is set, `cache_write` defaults to the `input` rate and `reasoning` to the `output` rate when absent; optional `long_context` tier. Rates are parsed from plain non-negative decimal $/Mtok strings (≤9 fractional digits); zero is legal and declares a free model. See "USD ceiling and standard rates" |
 | `max_reviews_per_tick` | `u32` | `worker_parallelism × 4` | `:378` | Top-level; `0` = unbounded |
 | `worker_parallelism` | `u32` | `1` | `:415` | Top-level global pool permits (all repos, issues + reviews) |
 | `per_repo_parallelism` | `u32` | `1` | `:433` | Top-level per-repo cap **per tick process** (overlapping ticks multiply it host-wide); effective same-repo concurrency per process = `min(global permits available, per_repo_parallelism)`; must be `> 0` |
@@ -493,9 +494,9 @@ failure, not a silent ignore.
 
 ### USD ceiling and standard rates
 
-`auto_review.usd_ceiling` caps estimated per-review spend at a dollar budget
+`review.usd_ceiling` caps estimated per-review spend at a dollar budget
 alongside the token ceiling. Spend is **judged at standard manufacturer list
-rates** — the undiscounted rates you declare in `auto_review.usd_rates` — so
+rates** — the undiscounted rates you declare in `review.usd_rates` — so
 the ceiling means the same thing regardless of which provider or gateway
 routed the request: discounts, negotiated pricing, free tiers and BYOK fee
 pass-through never move the judged figure. Upstream-reported charges are kept
@@ -640,8 +641,7 @@ llm:
   base_url: http://litellm-proxy:4000/v1
   model: caduceus-finder
   verifier_model: caduceus-verifier
-auto_review:
-  enabled: true
+review:
   usd_ceiling: 2.50
   usd_rates:
     caduceus-finder:        # replace with the underlying model's verified standard rates (values above are illustrative)
@@ -658,7 +658,7 @@ auto_review:
 DeepSeek direct example — the LLM surface is env-only (a YAML `llm:` block
 is rejected at load), so point Caduceus at the OpenAI-format base via
 environment and declare the published **off-peak** standard card in the
-`auto_review` config fragment (peak hours, Mon–Fri 01:00–04:00 and
+`review` config fragment (peak hours, Mon–Fri 01:00–04:00 and
 06:00–10:00 UTC, bill at 2× in the wallet but are judged at the base card
 per the single-standard rule above):
 
@@ -671,9 +671,8 @@ CADUCEUS_LLM_API_KEY=...  # your DeepSeek API key
 
 ```yaml
 # config fragment (see the config docs for the mandatory
-# sandbox block that accompanies auto_review):
-auto_review:
-  enabled: true
+# sandbox block that accompanies review):
+review:
   usd_ceiling: 2.50
   usd_rates:
     deepseek-flash:
@@ -707,9 +706,8 @@ CADUCEUS_LLM_API_KEY=...  # your Z.ai API key
 
 ```yaml
 # config fragment (see the config docs for the mandatory
-# sandbox block that accompanies auto_review):
-auto_review:
-  enabled: true
+# sandbox block that accompanies review):
+review:
   usd_ceiling: 2.50
   usd_rates:
     glm-5.3-flash:
@@ -739,9 +737,8 @@ CADUCEUS_LLM_API_KEY=...  # your Mistral API key
 
 ```yaml
 # config fragment (see the config docs for the mandatory
-# sandbox block that accompanies auto_review):
-auto_review:
-  enabled: true
+# sandbox block that accompanies review):
+review:
   usd_ceiling: 2.50
   usd_rates:
     mistral-large-latest:   # re-verify against La Plateforme before relying on these
@@ -764,9 +761,8 @@ CADUCEUS_LLM_API_KEY=...  # your xAI API key
 
 ```yaml
 # config fragment (see the config docs for the mandatory
-# sandbox block that accompanies auto_review):
-auto_review:
-  enabled: true
+# sandbox block that accompanies review):
+review:
   usd_ceiling: 2.50
   usd_rates:
     grok-4.20:
@@ -810,9 +806,8 @@ CADUCEUS_LLM_API_KEY=...  # your OpenAI API key
 
 ```yaml
 # config fragment (see the config docs for the mandatory
-# sandbox block that accompanies auto_review):
-auto_review:
-  enabled: true
+# sandbox block that accompanies review):
+review:
   usd_ceiling: 2.50
   usd_rates:
     gpt-6.2-sol:
@@ -883,7 +878,7 @@ The `autoreview` GitHub label is **reserved and inert**:
 - No PR eligibility requires it.
 - It must never be applied to issues as a classification label.
 
-Dispatch is flag-based (`auto_review.enabled: true`); the label has no dispatch
+Dispatch is presence-based (a `review:` block); the label has no dispatch
 effect.
 
 ## Observability
@@ -920,7 +915,7 @@ Run `caduceus doctor` to verify readiness.
 
 Checklist:
 
-1. Is `auto_review.enabled: true` present in the config?
+1. Is a `review:` block present in the config?
 2. Does `caduceus doctor` report `READY` or `UNAVAILABLE`?
 3. Does `caduceus review` / `review list` show queued or in-progress entries?
 4. Are PRs open, non-draft (or `draft_pull_requests: true` set), and not forks
@@ -1013,14 +1008,14 @@ idempotent via `sticky_comment_id`. A quiet merge skip also sets
 
 ### Draft PRs are skipped
 
-Set `auto_review.draft_pull_requests: true` to admit them. The default is
+Set `review.draft_pull_requests: true` to admit them. The default is
 `false`.
 
 ### Fork PRs are skipped
 
 Fork PRs — and PRs whose head repository cannot be identified — are skipped with
 `review_skipped_fork_unsupported` unless the base repo is listed in
-`auto_review.fork_policy.allow_fork_prs`. Allowed forks are reviewed through a
+`review.fork_policy.allow_fork_prs`. Allowed forks are reviewed through a
 per-PR quarantine clone; denied forks keep the fail-closed behaviour. See
 [docs/security/fork-trust-posture.md](security/fork-trust-posture.md) for the
 trust model before enabling fork review.

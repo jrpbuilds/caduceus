@@ -2,13 +2,13 @@
 
 use super::cache::{load_pricing_cache, store_pricing_cache, CachedPricing};
 use super::fetch::{fetch_pricing_cards, note_failed_attempt, refresh_throttled, FETCH_TIMEOUT};
-use crate::infra::config::{AutoReviewConfig, UsdRateSource};
+use crate::infra::config::{ReviewConfig, UsdRateSource};
 
 /// Merge cache cards: override-sourced entries are pinned and a
 /// stale gateway card never overwrites a registry entry (a fresh
 /// one does). Every other entry takes the cache card — stale still
 /// binds — stamped with the cache's freshness.
-pub fn apply_pricing_cache(ar: &mut AutoReviewConfig, cache: &CachedPricing) {
+pub fn apply_pricing_cache(ar: &mut ReviewConfig, cache: &CachedPricing) {
     let source = if cache.is_fresh(chrono::Utc::now().timestamp()) {
         UsdRateSource::Fetched {
             fetched_at_unix: cache.fetched_at_unix,
@@ -95,7 +95,7 @@ pub async fn maybe_refresh_pricing_cache(cfg: &mut crate::infra::config::Config)
         }
     }
     if let Some(cache) = cache {
-        if let Some(ar) = cfg.auto_review_mut() {
+        if let Some(ar) = cfg.review_mut() {
             apply_pricing_cache(ar, &cache);
         }
     }
@@ -154,7 +154,7 @@ pub async fn maybe_refresh_pricing_cache(cfg: &mut crate::infra::config::Config)
             .into_iter()
             .filter_map(|(_, model)| model.map(str::to_string))
             .collect();
-        if let Some(ar) = cfg.auto_review_mut() {
+        if let Some(ar) = cfg.review_mut() {
             let ambiguous =
                 crate::llm::registry::maybe_apply_registry_cache(ar, &registry_cache, &wanted);
             if !ambiguous.is_empty() {

@@ -1,4 +1,4 @@
-//! Trust-policy matrix for `auto_review.fork_policy.allow_fork_prs`.
+//! Trust-policy matrix for `review.fork_policy.allow_fork_prs`.
 //!
 //! The fork policy is a per-repo OPT-IN list, default OFF: an absent
 //! or empty `fork_policy` block preserves default behaviour (every
@@ -16,7 +16,7 @@
 //!   error naming the slug;
 //! - a slug NOT in `watched_repos` => `from_raw` error
 //!   ("not in watched_repos");
-//! - `test_defaults` carries the empty default (auto_review disabled).
+//! - `test_defaults` carries the empty default (review disabled).
 
 use caduceus::config::Config;
 use caduceus::infra::error::CaduceusError;
@@ -35,20 +35,19 @@ fn load(body: &str) -> Result<Config, CaduceusError> {
     Config::load_from(&path)
 }
 
-/// Valid baseline: OCI executor (required by `auto_review.enabled`),
-/// one watched repo, and the given `allow_fork_prs` list.
+/// Valid baseline: sandbox plus a `review:` block, one watched
+/// repo, and the given `allow_fork_prs` list.
 fn config_body(allow: Option<&str>) -> String {
-    let allow_block = match allow {
-        Some(list) => format!("  fork_policy:\n    allow_fork_prs: [{list}]\n"),
-        None => String::new(),
+    let block = match allow {
+        Some(list) => format!("review:\n  fork_policy:\n    allow_fork_prs: [{list}]\n"),
+        None => "review: {}\n".to_string(),
     };
     format!(
         "state_dir: \"__TMP__/state\"\n\
          watched_repos: [\"owner/repo\"]\n\
          sandbox:\n\
          \x20 image: \"{VALID_IMAGE}\"\n\
-         auto_review:\n\
-         \x20 enabled: true\n{allow_block}"
+         {block}"
     )
 }
 
@@ -66,7 +65,7 @@ fn assert_rejected_with(body: &str, expected_fragment: &str) {
 #[test]
 fn absent_fork_policy_preserves_phase1_default_off() {
     let cfg = load(&config_body(None)).expect("config loads without fork_policy");
-    let ar = cfg.auto_review().expect("auto_review block present");
+    let ar = cfg.review().expect("review block present");
     assert!(
         ar.fork_policy.is_none(),
         "absent fork_policy block must resolve to None (Phase-1 behaviour preserved)"
@@ -76,7 +75,7 @@ fn absent_fork_policy_preserves_phase1_default_off() {
 #[test]
 fn allowed_slug_in_watched_repos_resolves() {
     let cfg = load(&config_body(Some("\"owner/repo\""))).expect("config loads");
-    let ar = cfg.auto_review().expect("auto_review block present");
+    let ar = cfg.review().expect("review block present");
     let fp = ar.fork_policy.as_ref().expect("fork_policy resolved");
     assert_eq!(fp.allow_fork_prs, vec!["owner/repo".to_string()]);
 }
@@ -84,7 +83,7 @@ fn allowed_slug_in_watched_repos_resolves() {
 #[test]
 fn empty_allow_fork_prs_resolves_to_empty_policy() {
     let cfg = load(&config_body(Some(""))).expect("empty list loads");
-    let ar = cfg.auto_review().expect("auto_review block present");
+    let ar = cfg.review().expect("review block present");
     let fp = ar.fork_policy.as_ref().expect("fork_policy resolved");
     assert!(
         fp.allow_fork_prs.is_empty(),
@@ -114,10 +113,7 @@ fn slug_not_in_watched_repos_is_rejected() {
 fn test_defaults_carries_the_empty_default() {
     let root = tempfile::tempdir().expect("tempdir");
     let cfg = Config::test_defaults(root.path());
-    // test_defaults leaves auto_review disabled; the fork policy is
+    // test_defaults leaves review disabled; the fork policy is
     // default-off by construction (absent block => None).
-    assert!(
-        cfg.auto_review().is_none(),
-        "auto_review disabled by default"
-    );
+    assert!(cfg.review().is_none(), "review disabled by default");
 }

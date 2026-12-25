@@ -3143,14 +3143,14 @@ async fn saturation_guard_passes_through_when_evidence_saturated() {
 /// L4 S2 (CAD-118): give the harness a small review token
 /// ceiling so the shared finder pool binds below the walls.
 fn set_small_review_ceiling(h: &mut Harness, token_ceiling: u64) {
-    h.cfg.auto_review = Some(caduceus::infra::config::AutoReviewConfig {
+    h.cfg.review = Some(caduceus::infra::config::ReviewConfig {
+        instruction: String::new(),
         show_spend: false,
         tool_batching: false,
         coverage_token_nudge: false,
         saturation_clean_exit_guard: false,
         checks_enabled: true,
         min_display_confidence: None,
-        enabled: true,
         draft_pull_requests: false,
         rerun_command: "/caduceus review".to_string(),
         fork_policy: None,
@@ -3618,7 +3618,7 @@ fn set_usd_ceiling(h: &mut Harness, token_ceiling: u64, usd_ceiling_micro: u64) 
             context_tiers: Vec::new(),
         },
     );
-    if let Some(ar) = h.cfg.auto_review.as_mut() {
+    if let Some(ar) = h.cfg.review.as_mut() {
         ar.usd_ceiling_micro = Some(usd_ceiling_micro);
         ar.usd_rates = rates;
     }
@@ -5617,7 +5617,7 @@ fn scripted824_client() -> SynthUsageClient {
 
 fn load824_cfg(
     label: &str,
-    auto_review_yaml: &str,
+    review_yaml: &str,
     seed: Option<&CachedPricing>,
     base_url: &str,
 ) -> Config {
@@ -5631,9 +5631,9 @@ fn load824_cfg(
     let body = format!(
         "state_dir: \"{}\"\n\
          sandbox:\n  image: caduceus-worker@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n\
-         auto_review:\n{}",
+         review:\n{}",
         state_dir.display(),
-        auto_review_yaml
+        review_yaml
     );
     std::fs::write(&path, body).expect("write config");
     let env = RawEnv {
@@ -5678,7 +5678,7 @@ async fn fetched_only_rates_stamp_judged_usd_in_process() {
         &gateway.uri(),
     );
     // Precondition: fetched-only resolution, exact cards.
-    let ar = cfg.auto_review().expect("auto_review block");
+    let ar = cfg.review().expect("review block");
     for model in ["fake-model", "fake-verifier"] {
         assert!(
             matches!(
@@ -5734,7 +5734,12 @@ async fn fetched_only_rates_stamp_judged_usd_in_process() {
     // Negative control: no cache, ceiling unset → fail-open
     // load with no rates anywhere; the identical script stamps
     // no USD, proving the stamps above came from fetched cards.
-    let bare_cfg = load824_cfg("usd824-bare", "  enabled: false\n", None, &gateway.uri());
+    let bare_cfg = load824_cfg(
+        "usd824-bare",
+        "  draft_pull_requests: false\n",
+        None,
+        &gateway.uri(),
+    );
     assert!(
         review_usd_rates(&bare_cfg).is_none_or(|m| m.is_empty()),
         "control config carries no rate cards"

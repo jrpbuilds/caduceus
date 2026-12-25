@@ -366,7 +366,7 @@ fn load_from_supports_standalone_shape() {
 
 #[test]
 #[serial_test::serial]
-fn load_from_supports_wrapped_shape() {
+fn load_from_rejects_wrapped_shape() {
     let root = tempdir("load-from-wrapped");
     let cfg_file = root.join("config.yaml");
     write(
@@ -380,6 +380,10 @@ fn load_from_supports_wrapped_shape() {
             image: caduceus-worker@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
         "#,
     );
-    let cfg = Config::load_from(&cfg_file).expect("load_from parses wrapped shape");
-    assert_eq!(cfg.poll_interval_seconds, 444);
+    let err = Config::load_from(&cfg_file).expect_err("wrapped shape must hard-fail");
+    let msg = format!("{err}");
+    assert!(
+        msg.contains("caduceus: removed — the top-level `caduceus:` wrapper"),
+        "got: {msg}"
+    );
 }

@@ -1,6 +1,6 @@
 //! Pure per-row eligibility classifier (no I/O, no logging).
 
-use crate::infra::config::AutoReviewConfig;
+use crate::infra::config::ReviewConfig;
 
 use super::types::{HeldShas, RowAction, RowDecision};
 
@@ -15,7 +15,7 @@ use super::types::{HeldShas, RowAction, RowDecision};
 /// seam); production callers use this directly.
 pub(crate) fn classify_discovery_row(
     row: &crate::github::pr::PullRequestDetail,
-    ar: &AutoReviewConfig,
+    ar: &ReviewConfig,
     held: &HeldShas,
 ) -> RowDecision {
     // 2. Malformed rows (step 2): missing identity or SHA context.

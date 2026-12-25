@@ -255,16 +255,15 @@ fn unrestricted_network_accepted() {
     let dir = tempfile::tempdir().expect("tempdir");
     let body = format!(
         "state_dir: \"{}/state\"\n\
-         workdir_base: \"{}/projects\"\n\
          sandbox:\n\
          \x20 image: \"{VALID_IMAGE}\"\n\
          \x20 network: unrestricted\n",
-        dir.path().display(),
         dir.path().display()
     );
     let path = dir.path().join("config.yaml");
     std::fs::write(&path, body).expect("write config");
-    let cfg = Config::load_from(&path).expect("network: unrestricted must parse");
+    let mut cfg = Config::load_from(&path).expect("network: unrestricted must parse");
+    cfg.workdir_base = dir.path().join("projects");
     assert_eq!(cfg.sandbox().network, SandboxNetwork::Unrestricted);
 
     // Round-trip: the resolved spec carries NetworkMode::Unrestricted.
@@ -523,7 +522,7 @@ fn legacy_trusted_host_config_is_rejected_at_load() {
 fn oci_review_missing_sandbox_rejected() {
     let err = load(
         "state_dir: \"__TMP__/state\"\n\
-         auto_review:\n  enabled: true\n  engine: oci\n",
+         review:\n  engine: oci\n",
     )
     .expect_err("OCI review without sandbox: must be rejected");
     let msg = format!("{err:?}");

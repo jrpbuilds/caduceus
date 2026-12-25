@@ -118,7 +118,6 @@ fn gc_test_config(base: &Path, watched: Vec<String>) -> Config {
     let raw = RawConfig {
         watched_repos: Some(watched.clone()),
         state_dir: Some(state_dir),
-        workdir_base: Some(base.to_path_buf()),
         sandbox: Some(RawSandboxConfig {
             image: Some("caduceus-worker@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string()),
             ..Default::default()
@@ -128,16 +127,16 @@ fn gc_test_config(base: &Path, watched: Vec<String>) -> Config {
     let ctx = LoadContext {
         ..Default::default()
     };
-    let cfg = Config::from_raw(raw, &ctx).expect("config");
+    let mut cfg = Config::from_raw(raw, &ctx).expect("config");
+    cfg.workdir_base = base.to_path_buf();
     // Write a caduceus.yaml so `Config::load_from` can find
     // it during the GC run. The GC's heartbeat walker uses
     // `$CADUCEUS_CONFIG`, which we set below for the test
     // process.
     let toml_path = base.join("caduceus.yaml");
     let toml_text = format!(
-        "state_dir: \"{}\"\nworkdir_base: \"{}\"\nwatched_repos:\n  - \"{}\"\nsandbox:\n  image: \"caduceus-worker@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"\n",
+        "state_dir: \"{}\"\nwatched_repos:\n  - \"{}\"\nsandbox:\n  image: \"caduceus-worker@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"\n",
         cfg.state_dir.display(),
-        cfg.workdir_base.display(),
         watched[0]
     );
     fs::write(&toml_path, toml_text).expect("write config");

@@ -8,10 +8,10 @@ Historical Phase-1 DAR text lives in git history only.
 ## Product placement
 
 Caduceus runs one tick (`caduceus run`). Auto Review is an opt-in half of that
-tick, gated by `auto_review.enabled` and **requiring** a digest-pinned
-`sandbox:` (3.0 review is OCI-only; the trusted-host executor was deleted
-in P6-4). Ticket implementation (`autofix`) is the other half. The
-`autoreview` GitHub label is reserved and inert.
+tick, enabled by the presence of a `review:` block and **requiring** a
+digest-pinned `sandbox:` (3.0 review is OCI-only; the trusted-host executor
+was deleted in P6-4). Ticket implementation (`autofix`) is the other half.
+The `autoreview` GitHub label is reserved and inert.
 
 ## Tick order (review-relevant steps)
 
@@ -34,7 +34,7 @@ From [`src/daemon/tick/mod.rs`](../../src/daemon/tick/mod.rs):
 
 | Area | Path | Role |
 | --- | --- | --- |
-| Config | `src/infra/config/` | `auto_review`, `sandbox`, OCI/TrustedHost validation |
+| Config | `src/infra/config/` | `review`, `sandbox`, OCI/TrustedHost validation |
 | Discovery | `src/daemon/tick/review_discovery.rs` | PR eligibility, fork gate, admission |
 | Re-run | `src/daemon/tick/review_rerun.rs` | Trusted-comment same-SHA re-review |
 | Orchestration | `src/daemon/orchestration/review_run.rs` | Claim → worktree → executor → result |
@@ -56,7 +56,7 @@ From [`src/daemon/tick/mod.rs`](../../src/daemon/tick/mod.rs):
   when needed). `publication_mode`: `update` | `new_comment` |
   `update_notify_on_change`.
 - **Forks:** fail-closed unless base repo is in
-  `auto_review.fork_policy.allow_fork_prs`; allowed forks use a throwaway
+  `review.fork_policy.allow_fork_prs`; allowed forks use a throwaway
   quarantine clone.
 - **Merge after admission:** with `cancel_if_merged` (default on), a merge is a
   run-scoped cancel (child `CancellationToken` + publication backstop), never a

@@ -140,10 +140,10 @@ pub struct ReviewPromptInput<'a> {
     /// Assembled PR discussion window, oldest→newest. UNTRUSTED.
     /// Over budget, the MOST RECENT bytes are kept (tail-sampled).
     pub discussion: &'a str,
-    /// Operator-supplied instruction (config `worker_instruction`),
+    /// Operator-supplied instruction (config `review.instruction`),
     /// trusted, fence-escaped, rendered between sections 2 and 3 like
     /// the issue prompt. Empty = no section.
-    pub worker_instruction: &'a str,
+    pub instruction: &'a str,
 }
 
 /// Outcome of building a review prompt.
@@ -184,7 +184,7 @@ pub fn build_review_prompt(input: &ReviewPromptInput<'_>) -> CaduceusResult<Revi
     push_header(&mut out, input.target);
     push_policy(&mut out);
     push_output_schema(&mut out);
-    push_worker_instruction(&mut out, input.worker_instruction);
+    push_instruction(&mut out, input.instruction);
     push_metadata(&mut out, input.target, input.pr);
     push_diff(&mut out, input.target, &escaped_diff);
     push_repo_context(&mut out, input.repo_context);
@@ -328,15 +328,15 @@ fn push_output_schema(out: &mut String) {
 }
 
 /// Optional operator instruction — same shape and discipline as the
-/// issue prompt's `push_worker_instruction` (trusted, fence-escaped,
+/// issue prompt's `push_instruction` (trusted, fence-escaped,
 /// between the schema section and section 3).
-fn push_worker_instruction(out: &mut String, worker_instruction: &str) {
-    if worker_instruction.is_empty() {
+fn push_instruction(out: &mut String, instruction: &str) {
+    if instruction.is_empty() {
         return;
     }
     let _ = writeln!(out, "## Worker instruction (operator-supplied)\n");
     let _ = writeln!(out, "```text");
-    let safe = sanitise_fences(worker_instruction);
+    let safe = sanitise_fences(instruction);
     let _ = writeln!(out, "{safe}");
     let _ = writeln!(out, "```");
     let _ = writeln!(out);

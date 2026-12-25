@@ -20,7 +20,7 @@ macOS is tier-2 and CI-enforced. Windows is not a target.
 
 **Two jobs, one binary:**
 
-1. **Auto-review PRs** (opt-in). With `auto_review.enabled`, each
+1. **Auto-review PRs** (opt-in). With a `review:` block, each
    new PR head runs in an isolated sandbox. Result: sticky PASS/FAIL with findings. Trusted
    authors can comment `/caduceus review` to re-run the current head.
 2. **Implement handoff tickets.** Label an issue `autofix`; Caduceus claims it, provisions a
@@ -40,7 +40,7 @@ git clone https://github.com/jrpbuilds/caduceus
 cd caduceus
 cargo build --release --locked
 install -m 0755 target/release/caduceus ~/.local/bin/caduceus
-# config: ~/.config/caduceus/config.yaml under `caduceus:`
+# config: ~/.config/caduceus/config.yaml (flat; 3.0 cuts the `caduceus:` wrapper)
 ```
 
 Installs **must** configure a digest-pinned `sandbox:` image — 3.0 review is OCI-only
@@ -81,7 +81,7 @@ Details: [OCI certification](docs/certification/oci-certification.md).
 ## 60-second orientation
 
 1. Install (above).
-2. Put watched repos at `<workdir_base>/<owner>/<repo>` (default `~/projects/<owner>/<repo>`) with a
+2. Put watched repos at `~/projects/<owner>/<repo>` with a
    working `origin` and non-interactive git credentials (SSH key or credential helper). Missing
    clones are refused, not retried forever.
 3. Create the ticket label (optional if you only enable auto-review):
@@ -90,7 +90,7 @@ Details: [OCI certification](docs/certification/oci-certification.md).
    gh label create "autofix" --repo OWNER/REPO --color 7C3AED --description "Triggers Caduceus code automation"
    ```
 
-4. For PR review, set a valid `sandbox:` and `auto_review.enabled: true`. By
+4. For PR review, set a valid `sandbox:` and add a `review:` block. By
    default Caduceus holds back only heads whose CI is already known-red; pending or absent CI is
    reviewed right away (set `require_ci_pass: false` to also review known-red heads). See
    [docs/auto-review.md](docs/auto-review.md).
@@ -102,12 +102,12 @@ Details: [OCI certification](docs/certification/oci-certification.md).
 Unknown keys fail config load (`deny_unknown_fields`). See the config reference in
 [docs/auto-review.md](docs/auto-review.md) and [docs/cli.md](docs/cli.md).
 
-- `watched_repos` — `owner/repo` list. Each needs a local clone under `workdir_base/<owner>/<repo>` with a working `origin`.
+- `watched_repos` — `owner/repo` list. Each needs a local clone under `~/projects/<owner>/<repo>` with a working `origin`.
 - `sandbox:` — digest-pinned OCI image block. Required (3.0 review is OCI-only)
   unless the in-process review engine is selected.
 - `poll_interval_seconds` — minimum tick cadence (default `120`).
 - `ticket_label_code` — issue label for ticket runs (default `autofix`). Legacy `🤖 auto-fix` translates
-  at read time. `auto_review.enabled` turns on PR review (requires OCI).
+  at read time. A `review:` block turns on PR review (requires OCI).
 
 ## Auth: two credentials
 

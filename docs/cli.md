@@ -98,13 +98,11 @@ With `--config-check`, preview Caduceus 3.0 config migration issues (keys
 3.0 removes or renames) as a checklist and exit `1` when findings exist,
 without loading the daemon config, running readiness checks, or writing
 state. `--config PATH` selects the file to check (default: the standard
-load chain). The already-deleted keys are enforced at load, not just
-previewed: a config still carrying `executor_mode`,
-`reduced_containment_acknowledged`, `worker_command`, `worker_env_allowlist`,
-`github_token`, or a ticket-work key hard-fails config load with a named
-migration message; the renames and `workdir_base` still load unchanged.
-`--config-check` also prints a cleartext-HTTP advisory
-warning when `CADUCEUS_LLM_BASE_URL` is `http://` and an API key is
+load chain). Load hard-fails all removed/renamed keys, `review.enabled`,
+and the `caduceus:` wrapper; `--config-check` lists all legacy findings
+in one pass without failing on the first load error. `--config-check` also
+prints a cleartext-HTTP advisory warning when `CADUCEUS_LLM_BASE_URL` is
+`http://` and an API key is
 configured (loopback/LAN/public wording; advisory only — the exit
 code is unchanged).
 
@@ -124,7 +122,7 @@ load for `sandbox.base_url`:
 Base URLs carrying userinfo, a query or fragment, or a path ending
 in `/chat/completions` are refused as malformed (the value must be
 the gateway base, not the endpoint itself). An unset
-`CADUCEUS_LLM_BASE_URL` with `auto_review.engine: in_process` fails
+`CADUCEUS_LLM_BASE_URL` with `review.engine: in_process` fails
 terminally at engine entry — there is no silent default endpoint
 (B10).
 
@@ -138,7 +136,7 @@ checks auto/forced tool calling and `high` effort acceptance, and
 budgets **attempts = actual HTTP sends** (retries and downgrade
 resends included), capped at 24 sends per model; hitting the cap
 aborts that model's matrix with a partial row still written. It
-requires `auto_review.engine: in_process` and conflicts with
+requires `review.engine: in_process` and conflicts with
 `--config-check`, `--skip-canary`, and `--canary-image`. It does not
 run readiness or the canary and writes no informational doctor
 report; the plain readiness doctor never reads the capabilities

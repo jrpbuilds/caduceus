@@ -64,7 +64,7 @@ fn key(owner: &str, repo: &str, number: u64) -> IssueKey {
 fn write_config(state_dir: &Path, _worker_script: &Path, poll_interval_seconds: u64) -> PathBuf {
     let config_path = state_dir.join("config.yaml");
     let yaml = format!(
-        "caduceus:\n  state_dir: \"{}\"\n  poll_interval_seconds: {}\n  watched_repos:\n    - \"owner/repo\"\n  sandbox:\n    image: caduceus-worker@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n",
+        "state_dir: \"{}\"\npoll_interval_seconds: {}\nwatched_repos:\n  - \"owner/repo\"\nsandbox:\n  image: caduceus-worker@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n",
         state_dir.display(),
         poll_interval_seconds,
     );

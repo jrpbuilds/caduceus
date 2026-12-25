@@ -5,9 +5,8 @@
 # /usr/share/doc/caduceus/examples/config.yaml. Package upgrades never
 # overwrite this file once you edit it.
 #
-# This is the standalone shape: top-level keys, no `caduceus:` wrapper
-# (the wrapper is only for Hermes' own config.yaml). Unknown keys fail
-# config load, so keep edits to documented fields (docs/cli.md and
+# This is the standalone shape: top-level keys, no `caduceus:` wrapper.
+# Unknown keys fail config load, so keep edits to documented fields (docs/cli.md and
 # docs/auto-review.md). Secrets never belong in this file: put the GitHub
 # token in /etc/caduceus/environment instead (see that file).
 #
@@ -22,10 +21,10 @@ poll_interval_seconds: 120
 state_dir: /var/lib/caduceus
 log_path: /var/lib/caduceus/processor.log
 
-# Watched repositories live at <workdir_base>/<owner>/<repo>. Put local
-# clones (each with a working origin and non-interactive git credentials
-# for the caduceus user) under this directory.
-workdir_base: /var/lib/caduceus/projects
+# Watched repositories live at ~/projects/<owner>/<repo> (the fixed
+# default clone root for the service user). Put local clones (each
+# with a working origin and non-interactive git credentials for the
+# caduceus user) under that directory.
 
 # REQUIRED EDIT: owner/repo slugs to poll, e.g.
 # watched_repos:
@@ -35,8 +34,8 @@ watched_repos: []
 # REQUIRED EDIT: digest-pinned worker image. 3.0 execution is OCI-only;
 # replace the placeholder digest below with your built worker image
 # digest (`caduceus doctor` checks readiness). Auto-review of PRs uses
-# the same sandbox; to enable it, uncomment the auto_review block below
-# and set enabled: true. See docs/auto-review.md.
+# the same sandbox; to enable it, uncomment the review block below
+# (its presence enables PR review). See docs/auto-review.md.
 sandbox:
   image: "caduceus-worker@sha256:0000000000000000000000000000000000000000000000000000000000000000"
 #
@@ -47,5 +46,4 @@ sandbox:
 #   network: none             # none | unrestricted (never host)
 #   pass_env: []              # exact names only; credential names refused at load
 #
-# auto_review:
-#   enabled: true
+# review:

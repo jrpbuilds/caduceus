@@ -25,7 +25,6 @@
 /// find every key.
 pub const CANONICAL_CONFIG_KEYS: &[&str] = &[
     "api_base",
-    "auto_review",
     "comment_forbidden_strings",
     "discovery_max_pages",
     "dry_run",
@@ -35,18 +34,18 @@ pub const CANONICAL_CONFIG_KEYS: &[&str] = &[
     "log_keep_files",
     "log_max_bytes",
     "log_path",
-    "max_retries_per_issue",
+    "max_attempts_per_review",
     "max_reviews_per_tick",
     "poll_interval_seconds",
     "retry_backoff_seconds",
+    "review",
     "run_retention_days",
+    "run_timeout_seconds",
     "sandbox",
     "stale_run_hours",
     "state_dir",
     "transcript_max_bytes",
     "watched_repos",
-    "workdir_base",
-    "worker_timeout_seconds",
 ];
 
 /// `CADUCEUS_LLM_*` env vars read by the daemon itself (Phase 0.4).

@@ -12,27 +12,50 @@ use caduceus::readiness::{self, DiagnosticCanary, DiagnosticStatus, ReadinessVer
 
 use super::ThinkingArg;
 
-/// `doctor --config-check` (Phase 0.1): preview 3.0 config
-/// migration findings without loading the daemon config, running
-/// readiness/canary, or writing any state. Exits 1 when findings
-/// exist; resolution/read/parse errors propagate as
-/// `CaduceusError` (exit 1 via `main`).
+/// `doctor --config-check`: list 3.0 migration findings without
+/// loading the daemon config, running readiness/canary, or
+/// writing any state. Load now hard-fails the same keys, so this
+/// preview is the operator's checklist for fixing a rejected
+/// file. Exits 1 when findings exist; resolution/read/parse
+/// errors propagate as `CaduceusError` (exit 1 via `main`).
 pub(super) fn run_config_check(
     json: bool,
     config: Option<std::path::PathBuf>,
 ) -> CaduceusResult<()> {
-    use caduceus::config::migration_3_0::{format_migration_report, scan_config_migration_3_0};
+    use caduceus::config::migration_3_0::{
+        format_migration_report, scan_config_migration_3_0, MigrationFinding, MigrationFindingKind,
+        CADUCEUS_WRAPPER_MESSAGE,
+    };
 
-    let (path, section) = match config {
+    let (path, section, has_wrapper) = match config {
         Some(p) => {
-            let section = caduceus::config::load::read_config_section(&p)?;
-            (p, section)
+            let (section, has_wrapper) =
+                caduceus::config::load::read_config_section_with_wrapper(&p)?;
+            (p, section, has_wrapper)
         }
-        None => caduceus::config::load::load_config_section_from_env(
+        None => caduceus::config::load::load_config_section_from_env_with_wrapper(
             &caduceus::config::RawEnv::from_process_env(),
         )?,
     };
-    let findings = scan_config_migration_3_0(&section)?;
+    // A bare `caduceus:` unwraps to a null section with nothing to
+    // scan; the wrapper finding below is its only finding. Any
+    // other non-mapping section still fails the scan as before.
+    let mut findings = if has_wrapper && section.as_mapping().is_none() {
+        Vec::new()
+    } else {
+        scan_config_migration_3_0(&section)?
+    };
+    // Legacy-section probe: the section reader unwraps a
+    // wrapped file so its contents can be scanned; name the cut
+    // wrapper heading itself as a finding alongside them.
+    if has_wrapper {
+        findings.push(MigrationFinding {
+            key: "caduceus".to_string(),
+            kind: MigrationFindingKind::Removed,
+            message: CADUCEUS_WRAPPER_MESSAGE.to_string(),
+        });
+        findings.sort_by(|a, b| a.key.cmp(&b.key));
+    }
 
     let mut warnings: Vec<String> = Vec::new();
     let model_configured = std::env::var("CADUCEUS_LLM_MODEL")
@@ -44,14 +67,17 @@ pub(super) fn run_config_check(
                 .to_string(),
         );
     }
-    // Engine-specific advisory (Phase 1 wiring; inverted at
-    // the §2.5 flip): with `auto_review.engine: in_process` —
-    // the default since the flip, so an absent engine key
-    // counts — the model is REQUIRED at engine entry (no
-    // silent default, B10) — say so explicitly instead of
-    // leaving the operator to discover a terminal first
-    // review. Advisory only; exit semantics unchanged.
-    let engine_in_process = match section.get("auto_review") {
+    // Engine-specific advisory: with `review.engine: in_process`
+    // — the default, so an absent engine key counts — the model
+    // is REQUIRED at engine entry (no silent default, B10) —
+    // say so explicitly instead of leaving the operator to
+    // discover a terminal first review. Advisory only; exit
+    // semantics unchanged. Legacy-section probe: a pre-3.0 file
+    // still names the block `auto_review` (the scan above reports
+    // it as renamed); the advisory follows whichever block the
+    // file carries.
+    let review_block = section.get("review").or_else(|| section.get("auto_review"));
+    let engine_in_process = match review_block {
         Some(ar) => !matches!(
             ar.get("engine").and_then(|e| e.as_str()).map(|e| e.trim()),
             Some("oci")
@@ -60,7 +86,7 @@ pub(super) fn run_config_check(
     };
     if engine_in_process && !model_configured {
         warnings.push(
-            "auto_review.engine is in_process but CADUCEUS_LLM_MODEL is not set: in-process reviews will fail terminally until it is configured"
+            "review.engine is in_process but CADUCEUS_LLM_MODEL is not set: in-process reviews will fail terminally until it is configured"
                 .to_string(),
         );
     }
@@ -235,7 +261,7 @@ pub(super) fn run_llm_probe(
 ) -> CaduceusResult<()> {
     let config = Config::load_for_cli()?;
     let engine_in_process = matches!(
-        config.auto_review.as_ref().map(|section| section.engine),
+        config.review.as_ref().map(|section| section.engine),
         Some(ReviewEngine::InProcess)
     );
     let runtime = tokio::runtime::Builder::new_current_thread()

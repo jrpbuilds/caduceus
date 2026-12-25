@@ -85,12 +85,12 @@ pub struct RenderInputV3<'a> {
     /// reviewed SHA; `None` keeps plain-text locations.
     pub repo_full_name: Option<&'a str>,
     /// Whether the Spend & tokens footer renders (config
-    /// `auto_review.show_spend`, default off). The
+    /// `review.show_spend`, default off). The
     /// engine/tool-call provenance line renders either way
     /// when `meta` is present.
     pub show_spend: bool,
     /// Display-only confidence collapse threshold (config
-    /// `auto_review.min_display_confidence`): persisted
+    /// `review.min_display_confidence`): persisted
     /// findings below it render inside one collapsed section
     /// after the table/details; `None` = show all (#829).
     pub min_display_confidence: Option<u8>,

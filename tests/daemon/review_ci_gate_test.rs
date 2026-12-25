@@ -3,7 +3,7 @@
 //! Existing discovery tests keep `require_ci_pass: false`. These
 //! cases opt in and mount combined-status + check-runs responses.
 
-use caduceus::config::{AutoReviewConfig, Config, ForkPolicy, PublicationMode};
+use caduceus::config::{Config, ForkPolicy, PublicationMode, ReviewConfig};
 use caduceus::daemon::tick::review_discovery::{
     emit_skipped_ci_failed_for_tests, poll_review_step_for_tests, SKIPPED_CI_FAILED_EVENT,
 };
@@ -27,15 +27,15 @@ mod fixtures;
 
 use fixtures::tempdir;
 
-fn ar_gated(enabled: bool) -> AutoReviewConfig {
-    AutoReviewConfig {
+fn ar_gated() -> ReviewConfig {
+    ReviewConfig {
+        instruction: String::new(),
         show_spend: false,
         tool_batching: false,
         coverage_token_nudge: false,
         saturation_clean_exit_guard: false,
         checks_enabled: true,
         min_display_confidence: None,
-        enabled,
         draft_pull_requests: false,
         rerun_command: "/caduceus review".to_string(),
         fork_policy: None,
@@ -57,7 +57,7 @@ fn discovery_config(root: &Path, api_base: &str) -> Config {
     let mut cfg = Config::test_defaults(root);
     cfg.api_base = api_base.to_string();
     cfg.watched_repos = vec!["owner/r".to_string()];
-    cfg.auto_review = Some(ar_gated(true));
+    cfg.review = Some(ar_gated());
     cfg
 }
 
@@ -442,14 +442,14 @@ async fn later_green_sha_admits() {
 async fn require_ci_pass_false_skips_commits_api() {
     let h = GateHarness::start("ci-off").await;
     let mut cfg = h.cfg.clone();
-    cfg.auto_review = Some(AutoReviewConfig {
+    cfg.review = Some(ReviewConfig {
+        instruction: String::new(),
         show_spend: false,
         tool_batching: false,
         coverage_token_nudge: false,
         saturation_clean_exit_guard: false,
         checks_enabled: true,
         min_display_confidence: None,
-        enabled: true,
         draft_pull_requests: false,
         rerun_command: "/caduceus review".to_string(),
         fork_policy: None,
@@ -519,14 +519,14 @@ async fn draft_skips_before_ci_call() {
 async fn allowed_fork_failed_ci_skips_before_quarantine() {
     let h = GateHarness::start("ci-fork-fail").await;
     let mut cfg = h.cfg.clone();
-    cfg.auto_review = Some(AutoReviewConfig {
+    cfg.review = Some(ReviewConfig {
+        instruction: String::new(),
         show_spend: false,
         tool_batching: false,
         coverage_token_nudge: false,
         saturation_clean_exit_guard: false,
         checks_enabled: true,
         min_display_confidence: None,
-        enabled: true,
         draft_pull_requests: false,
         rerun_command: "/caduceus review".to_string(),
         fork_policy: Some(ForkPolicy {

@@ -144,7 +144,7 @@ impl IsolatedState {
 
     fn write_config(&self, _worker: &WorkerScript, poll_interval_seconds: u64, dry_run: bool) {
         let yaml = format!(
-            "caduceus:\n  state_dir: \"{}\"\n  api_base: \"{}\"\n  poll_interval_seconds: {}\n  sandbox:\n    image: caduceus-worker@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n  dry_run: {}\n",
+            "state_dir: \"{}\"\napi_base: \"{}\"\npoll_interval_seconds: {}\nsandbox:\n  image: caduceus-worker@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\ndry_run: {}\n",
             self.state_dir.display(),
             self.api_base,
             poll_interval_seconds,

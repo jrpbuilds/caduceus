@@ -1,6 +1,6 @@
 //! Step-6.5a review drain tests: the tick's
 //! review-claim loop bounded by `max_reviews_per_tick`, gated by
-//! `auto_review.enabled`, and inert in dry-run mode.
+//! presence of a `review:` block, and inert in dry-run mode.
 //!
 //! Entries are seeded DIRECTLY into the review store (the claim path
 //! is exercised; the admission path is review_discovery_test's job).
@@ -13,7 +13,7 @@
 use std::sync::Arc;
 
 use caduceus::config::{
-    AutoReviewConfig, Config, LoadContext, PublicationMode, RawConfig, RawSandboxConfig,
+    Config, LoadContext, PublicationMode, RawConfig, RawSandboxConfig, ReviewConfig,
 };
 use caduceus::github::{Client, HttpCache};
 use caduceus::meta::TickOutcome;
@@ -56,14 +56,9 @@ fn seed_review_entries(state_dir: &std::path::Path, count: u64) {
     }
 }
 
-fn tick_cfg(
-    base: &std::path::Path,
-    api_base: &str,
-    auto_review: Option<AutoReviewConfig>,
-) -> Config {
+fn tick_cfg(base: &std::path::Path, api_base: &str, review: Option<ReviewConfig>) -> Config {
     let raw = RawConfig {
         state_dir: Some(base.join("state")),
-        workdir_base: Some(base.to_path_buf()),
         watched_repos: Some(vec!["owner/r".to_string()]),
         sandbox: Some(RawSandboxConfig {
             image: Some("caduceus-worker@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string()),
@@ -75,8 +70,9 @@ fn tick_cfg(
         ..Default::default()
     };
     let mut cfg = Config::from_raw(raw, &ctx).expect("config");
+    cfg.workdir_base = base.to_path_buf();
     cfg.api_base = api_base.to_string();
-    cfg.auto_review = auto_review;
+    cfg.review = review;
     cfg
 }
 
@@ -145,7 +141,7 @@ fn counts(phases: Vec<ReviewPhase>) -> (usize, usize, usize) {
 async fn budget_limits_reviews_claimed_per_tick() {
     let base = tempdir("review-drain-budget");
     let server = MockServer::start().await;
-    let mut cfg = tick_cfg(&base, &server.uri(), Some(ar_config(true)));
+    let mut cfg = tick_cfg(&base, &server.uri(), Some(ar_config()));
     cfg.max_reviews_per_tick = 2;
     cfg.git_timeout_seconds = 30;
     seed_review_entries(&cfg.state_dir, 3);
@@ -180,7 +176,7 @@ async fn budget_limits_reviews_claimed_per_tick() {
 }
 
 #[tokio::test]
-async fn disabled_auto_review_never_claims() {
+async fn disabled_review_never_claims() {
     let base = tempdir("review-drain-disabled");
     let server = MockServer::start().await;
     let mut cfg = tick_cfg(&base, &server.uri(), None);
@@ -199,7 +195,7 @@ async fn disabled_auto_review_never_claims() {
     assert_eq!(outcome, TickOutcome::IdleEmpty);
 
     let (queued, skipped, other) = counts(review_phases(&cfg.state_dir));
-    assert_eq!(queued, 2, "no claims when auto_review is disabled");
+    assert_eq!(queued, 2, "no claims when review is disabled");
     assert_eq!(skipped, 0);
     assert_eq!(other, 0);
 }
@@ -208,7 +204,7 @@ async fn disabled_auto_review_never_claims() {
 async fn dry_run_leaves_review_queue_untouched() {
     let base = tempdir("review-drain-dry-run");
     let server = MockServer::start().await;
-    let mut cfg = tick_cfg(&base, &server.uri(), Some(ar_config(true)));
+    let mut cfg = tick_cfg(&base, &server.uri(), Some(ar_config()));
     cfg.dry_run = true;
     cfg.max_reviews_per_tick = 0;
     seed_review_entries(&cfg.state_dir, 2);
@@ -230,15 +226,15 @@ async fn dry_run_leaves_review_queue_untouched() {
     assert_eq!(other, 0);
 }
 
-fn ar_config(enabled: bool) -> AutoReviewConfig {
-    AutoReviewConfig {
+fn ar_config() -> ReviewConfig {
+    ReviewConfig {
+        instruction: String::new(),
         show_spend: false,
         tool_batching: false,
         coverage_token_nudge: false,
         saturation_clean_exit_guard: false,
         checks_enabled: true,
         min_display_confidence: None,
-        enabled,
         draft_pull_requests: false,
         rerun_command: "/caduceus review".to_string(),
         fork_policy: None,
@@ -264,7 +260,7 @@ async fn pool_saturation_requeues_review_with_backoff() {
     // attempts untouched — SCHED-001 mirror of the issue arm).
     let base = tempdir("review-drain-saturated");
     let server = MockServer::start().await;
-    let mut cfg = tick_cfg(&base, &server.uri(), Some(ar_config(true)));
+    let mut cfg = tick_cfg(&base, &server.uri(), Some(ar_config()));
     cfg.worker_parallelism = 1;
     cfg.max_reviews_per_tick = 0;
     cfg.git_timeout_seconds = 30;
@@ -327,7 +323,7 @@ async fn pool_saturation_requeues_review_with_backoff() {
 async fn llm_circuit_open_blocks_claim_before_engine() {
     let base = tempdir("review-drain-llm-circuit");
     let server = MockServer::start().await;
-    let mut cfg = tick_cfg(&base, &server.uri(), Some(ar_config(true)));
+    let mut cfg = tick_cfg(&base, &server.uri(), Some(ar_config()));
     cfg.llm.base_url = Some(server.uri());
     cfg.git_timeout_seconds = 30;
     seed_review_entries(&cfg.state_dir, 1);
@@ -386,7 +382,7 @@ async fn llm_circuit_open_blocks_claim_before_engine() {
 async fn llm_circuit_exhausted_sweeps_claims_to_needs_attention() {
     let base = tempdir("review-drain-llm-exhausted");
     let server = MockServer::start().await;
-    let mut cfg = tick_cfg(&base, &server.uri(), Some(ar_config(true)));
+    let mut cfg = tick_cfg(&base, &server.uri(), Some(ar_config()));
     cfg.llm.base_url = Some(server.uri());
     cfg.git_timeout_seconds = 30;
     seed_review_entries(&cfg.state_dir, 2);

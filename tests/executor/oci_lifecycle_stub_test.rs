@@ -862,7 +862,7 @@ async fn shutdown_cancellation_falls_through_cleanup_and_reports_cancelled() {
 #[serial]
 async fn worker_timeout_reports_timed_out_after_cleanup() {
     let mut cfg = Config::test_defaults(Path::new("/tmp"));
-    cfg.worker_timeout_seconds = 1;
+    cfg.run_timeout_seconds = 1;
     let stub = StubEngine::new();
     std::env::set_var("STUB_WAIT_SLEEP", "10");
     let state = std::sync::Arc::new(FakeOciRunState::new());
@@ -944,7 +944,7 @@ async fn diagnostic_capture_is_bounded_with_truncation_marker() {
 #[serial]
 async fn diagnostics_capture_hang_is_bounded_by_kill_timeout() {
     let mut cfg = Config::test_defaults(Path::new("/tmp"));
-    cfg.worker_timeout_seconds = 1;
+    cfg.run_timeout_seconds = 1;
     if let Some(sandbox) = cfg.sandbox.as_mut() {
         sandbox.kill_timeout_seconds = 1;
         sandbox.stop_timeout_seconds = 1;
@@ -1230,7 +1230,7 @@ async fn wait_failure_logs_cause_with_tail() {
 #[serial]
 async fn capture_timeout_returns_partial_tail() {
     let mut cfg = Config::test_defaults(Path::new("/tmp"));
-    cfg.worker_timeout_seconds = 1;
+    cfg.run_timeout_seconds = 1;
     if let Some(sandbox) = cfg.sandbox.as_mut() {
         sandbox.kill_timeout_seconds = 1;
         sandbox.stop_timeout_seconds = 1;

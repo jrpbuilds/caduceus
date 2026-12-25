@@ -153,7 +153,7 @@ pub struct LoopBudgets {
     /// (#746 candidate, pending the #740 adoption gate).
     pub diet_retain_keys: usize,
     /// Token-keyed coverage inventory nudges (#755;
-    /// production posture via `auto_review.coverage_token_nudge`
+    /// production posture via `review.coverage_token_nudge`
     /// at engine entry): one-shot changed-files inventory at
     /// 35% and 65% of the lane token ceiling while under half
     /// the changed set is examined. Firing is capture-recorded
@@ -161,7 +161,7 @@ pub struct LoopBudgets {
     /// soak (arm B6/B7) rules on the landing.
     pub coverage_token_nudge: bool,
     /// Saturation-aware clean-exit guard (#755; production
-    /// posture via `auto_review.saturation_clean_exit_guard`):
+    /// posture via `review.saturation_clean_exit_guard`):
     /// a first model-volunteered final answer at under half
     /// coverage with evidence still growing is refused once —
     /// one coverage inventory nudge, then the loop continues.
@@ -174,7 +174,7 @@ pub struct LoopBudgets {
     /// the run-owned semaphore and serve in call order
     /// (byte-identical to serial given same results).
     /// Default `false`; production sets it only from
-    /// `auto_review.tool_batching` at engine entry, lab tests
+    /// `review.tool_batching` at engine entry, lab tests
     /// set it directly. Rollback = flip off.
     pub tool_batching: bool,
     pub deadline: Option<Instant>,

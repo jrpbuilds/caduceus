@@ -50,7 +50,7 @@ pub struct LifecycleTimeouts {
 impl LifecycleTimeouts {
     pub fn from_config(cfg: &Config) -> Self {
         Self {
-            worker_timeout: Duration::from_secs(cfg.worker_timeout_seconds),
+            worker_timeout: Duration::from_secs(cfg.run_timeout_seconds),
             stop_grace: Duration::from_secs(cfg.sandbox().stop_timeout_seconds),
             kill_timeout: Duration::from_secs(cfg.sandbox().kill_timeout_seconds),
         }

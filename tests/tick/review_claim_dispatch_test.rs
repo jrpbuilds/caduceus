@@ -27,7 +27,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use caduceus::config::{AutoReviewConfig, Config, PublicationMode};
+use caduceus::config::{Config, PublicationMode, ReviewConfig};
 use caduceus::daemon::tick::per_review::{
     loop_budgets_for_prep, REVIEW_EXECUTION_FAILED_EVENT, REVIEW_FAILED_VERDICT_EVENT,
     REVIEW_PASSED_EVENT, REVIEW_RETRY_SCHEDULED_EVENT, REVIEW_STARTED_EVENT,
@@ -435,14 +435,14 @@ async fn claim_fixture(
     let mut cfg = Config::test_defaults(&root);
     cfg.api_base = server.uri();
     cfg.watched_repos = vec!["owner/r".to_string()];
-    cfg.auto_review = Some(AutoReviewConfig {
+    cfg.review = Some(ReviewConfig {
+        instruction: String::new(),
         show_spend: false,
         tool_batching: false,
         coverage_token_nudge: false,
         saturation_clean_exit_guard: false,
         checks_enabled: true,
         min_display_confidence: None,
-        enabled: true,
         draft_pull_requests: false,
         rerun_command: "/caduceus review".to_string(),
         fork_policy: None,
@@ -1044,7 +1044,7 @@ async fn pr_merged_dispatches_when_cancel_disabled() {
         pr_row_merged(&head_sha),
     )
     .await;
-    if let Some(ar) = fixture.cfg.auto_review.as_mut() {
+    if let Some(ar) = fixture.cfg.review.as_mut() {
         ar.cancel_if_merged = false;
     }
     let mut guard = fixture.new_guard();
@@ -1093,7 +1093,7 @@ async fn in_flight_merge_kills_to_terminal_skip() {
         pr_row_open(&head_sha),
     )
     .await;
-    if let Some(ar) = fixture.cfg.auto_review.as_mut() {
+    if let Some(ar) = fixture.cfg.review.as_mut() {
         ar.merge_poll_interval_seconds = 1;
     }
 
@@ -1211,7 +1211,7 @@ async fn cancel_disabled_spawns_no_watcher() {
         pr_row_open(&head_sha),
     )
     .await;
-    if let Some(ar) = fixture.cfg.auto_review.as_mut() {
+    if let Some(ar) = fixture.cfg.review.as_mut() {
         ar.cancel_if_merged = false;
     }
     let before = fixture
@@ -1840,12 +1840,8 @@ async fn in_process_engine_completes_done_with_v2_history() {
         })))
         .mount(&fixture.server)
         .await;
-    fixture
-        .cfg
-        .auto_review
-        .as_mut()
-        .expect("auto_review present")
-        .engine = caduceus::config::ReviewEngine::InProcess;
+    fixture.cfg.review.as_mut().expect("review present").engine =
+        caduceus::config::ReviewEngine::InProcess;
     fixture.cfg.llm.base_url = Some(format!("{}/v1", fixture.server.uri()));
     fixture.cfg.llm.model = Some("fake-model".to_string());
     fixture.cfg.llm.api_key = None;
@@ -1906,12 +1902,8 @@ async fn in_process_missing_model_is_terminal() {
         pr_row_open(&head_sha),
     )
     .await;
-    fixture
-        .cfg
-        .auto_review
-        .as_mut()
-        .expect("auto_review present")
-        .engine = caduceus::config::ReviewEngine::InProcess;
+    fixture.cfg.review.as_mut().expect("review present").engine =
+        caduceus::config::ReviewEngine::InProcess;
     // T-m6: isolate the single fault — valid base URL, model
     // unset — so the terminal route is pinned to require_model.
     fixture.cfg.llm.base_url = Some(format!("{}/v1", fixture.server.uri()));
@@ -1953,12 +1945,8 @@ async fn in_process_missing_model_is_terminal() {
 // ---------------------------------------------------------------------------
 
 fn in_process_llm(fixture: &mut ClaimFixture) {
-    fixture
-        .cfg
-        .auto_review
-        .as_mut()
-        .expect("auto_review present")
-        .engine = caduceus::config::ReviewEngine::InProcess;
+    fixture.cfg.review.as_mut().expect("review present").engine =
+        caduceus::config::ReviewEngine::InProcess;
     fixture.cfg.llm.base_url = Some(format!("{}/v1", fixture.server.uri()));
     fixture.cfg.llm.model = Some("fake-model".to_string());
     fixture.cfg.llm.api_key = None;
@@ -2473,15 +2461,15 @@ fn prep_bundle(files: Vec<ChangedFile>) -> PrepBundle {
     }
 }
 
-fn load_preset_config(extra_auto_review: &str) -> Config {
+fn load_preset_config(extra_review: &str) -> Config {
     let dir = tempfile::tempdir().expect("config tempdir");
     let path = dir.path().join("config.yaml");
     let body = format!(
         "state_dir: \"{}/state\"\n\
          sandbox:\n  image: caduceus-worker@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n\
-         auto_review:\n{}",
+         review:\n{}",
         dir.path().display(),
-        extra_auto_review
+        extra_review
     );
     std::fs::write(&path, body).expect("write config");
     let cfg = Config::load_from(&path).expect("config loads");

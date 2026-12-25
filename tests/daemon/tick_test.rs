@@ -14,7 +14,7 @@
 //! decision logic against deterministic local fixtures.
 
 use caduceus::config::{
-    AutoReviewConfig, Config, LoadContext, PublicationMode, RawConfig, RawSandboxConfig,
+    Config, LoadContext, PublicationMode, RawConfig, RawSandboxConfig, ReviewConfig,
 };
 use caduceus::error::CaduceusError;
 use caduceus::meta::TickOutcome;
@@ -291,15 +291,15 @@ use tokio_util::sync::CancellationToken;
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
-fn ar_config(enabled: bool) -> AutoReviewConfig {
-    AutoReviewConfig {
+fn ar_config() -> ReviewConfig {
+    ReviewConfig {
+        instruction: String::new(),
         show_spend: false,
         tool_batching: false,
         coverage_token_nudge: false,
         saturation_clean_exit_guard: false,
         checks_enabled: true,
         min_display_confidence: None,
-        enabled,
         draft_pull_requests: false,
         rerun_command: "/caduceus review".to_string(),
         fork_policy: None,
@@ -326,7 +326,6 @@ fn tick_config(
     let state_dir = base.join("state");
     let raw = RawConfig {
         state_dir: Some(state_dir),
-        workdir_base: Some(base.to_path_buf()),
         watched_repos: Some(watched),
         worktree_gc_disabled: gc_disabled,
         worktree_gc_older_than_days: gc_days,
@@ -339,7 +338,9 @@ fn tick_config(
     let ctx = LoadContext {
         ..Default::default()
     };
-    Config::from_raw(raw, &ctx).expect("config")
+    let mut cfg = Config::from_raw(raw, &ctx).expect("config");
+    cfg.workdir_base = base.to_path_buf();
+    cfg
 }
 
 fn info_for(path: &Path) -> RepositoryInfo {
@@ -827,7 +828,7 @@ fn lease_row_exists(state_dir: &Path, key: &str) -> bool {
 }
 
 /// #580 · The tick lease sweep derives its grace as
-/// `max(worker_lease_ttl_seconds, worker_timeout_seconds)`
+/// `max(worker_lease_ttl_seconds, run_timeout_seconds)`
 /// plus the supervisor-teardown allowance: a row past that
 /// combined cutoff is swept; rows inside either component
 /// survive. Pins the zombie-guard bound end-to-end (a
@@ -842,7 +843,7 @@ async fn lease_retention_sweep_on_tick_uses_max_grace_plus_teardown() {
 
     let mut cfg = tick_config(base.path(), vec!["owner/r".to_string()], None, None);
     cfg.worker_lease_ttl_seconds = 600;
-    cfg.worker_timeout_seconds = 7200;
+    cfg.run_timeout_seconds = 7200;
     // tick_config sets no sandbox section, so the tick applies
     // the default stop/kill bounds to the allowance.
     let allowance = i64::try_from(
@@ -1948,7 +1949,7 @@ async fn run_with_config_long_lived_survives_secondary_rate_limit_403() {
     let root = base.path();
     let mut cfg = tick_config(root, vec!["owner/r".to_string()], None, None);
     cfg.poll_interval_seconds = 1;
-    cfg.auto_review = Some(ar_config(true));
+    cfg.review = Some(ar_config());
 
     let server = MockServer::start().await;
     Mock::given(method("GET"))

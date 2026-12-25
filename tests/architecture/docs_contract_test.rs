@@ -16,7 +16,7 @@
 //!    `LC_ALL`, `PATH`, `TERM`, `TMPDIR`) appear in both the Rust
 //!    fixture and the daemon's `crate::worker::DEFAULT_ALLOWLIST_*`
 //!    constants.
-//! 4. **README operator requirements** — pre-clone/`workdir_base`,
+//! 4. **README operator requirements** — pre-clone/`~/projects`,
 //!    standalone `worker_command`, and PAT-vs-git-auth guidance.
 
 use std::collections::BTreeSet;
@@ -348,14 +348,15 @@ fn worker_denied_env_names_match_canonical_constants() {
 #[test]
 fn readme_documents_required_pre_clones_and_branch_policy() {
     let readme = read_repo_file("README.md");
-    // The daemon requires ``<workdir_base>/<owner>/<repo>`` to exist
-    // with a matching ``origin`` and branch *before* it can poll. The
-    // contract demands this be called out explicitly so operators do
-    // not configure ``watched_repos`` pointing at non-existent local
-    // clones.
+    // The daemon requires ``~/projects/<owner>/<repo>`` clones (the
+    // fixed default clone root since the `workdir_base` config key
+    // was cut in 3.0) to exist with a matching ``origin`` and branch
+    // *before* it can poll. The contract demands this be called out
+    // explicitly so operators do not configure ``watched_repos``
+    // pointing at non-existent local clones.
     assert!(
-        readme.contains("workdir_base"),
-        "README.md does not document workdir_base / pre-clone requirement"
+        readme.contains("~/projects"),
+        "README.md does not document the ~/projects pre-clone requirement"
     );
     assert!(
         readme.contains("origin"),

@@ -24,7 +24,7 @@
 //!    root are recovered under the DaemonLock just before the
 //!    worktree GC (step 3.4).
 //! 5. Build the typed GitHub [`Client`] and discover watched
-//!    repos. Step 5.5: when `auto_review.enabled` and not in
+//!    repos. Step 5.5: when a `review:` block and not in
 //!    dry run, poll watched repos' pull requests and admit
 //!    genuinely new head revisions into the review queue:
 //!    eligibility filtering, SHA-anchored mirror fetch +

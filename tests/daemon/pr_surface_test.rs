@@ -10,7 +10,7 @@ use std::path::Path;
 use std::pin::Pin;
 use std::sync::Mutex;
 
-use caduceus::config::{AutoReviewConfig, Config, PublicationMode};
+use caduceus::config::{Config, PublicationMode, ReviewConfig};
 use caduceus::daemon::tick::pr_surface::{
     classify_probe, PrListCache, ProbeResult, UnavailableReason, PR_SURFACE_SCOPE,
 };
@@ -31,15 +31,15 @@ mod fixtures;
 
 use fixtures::tempdir;
 
-fn ar_config() -> AutoReviewConfig {
-    AutoReviewConfig {
+fn ar_config() -> ReviewConfig {
+    ReviewConfig {
+        instruction: String::new(),
         show_spend: false,
         tool_batching: false,
         coverage_token_nudge: false,
         saturation_clean_exit_guard: false,
         checks_enabled: true,
         min_display_confidence: None,
-        enabled: true,
         draft_pull_requests: false,
         rerun_command: "/caduceus review".to_string(),
         fork_policy: None,
@@ -61,7 +61,7 @@ fn discovery_config(root: &Path, api_base: &str) -> Config {
     let mut cfg = Config::test_defaults(root);
     cfg.api_base = api_base.to_string();
     cfg.watched_repos = vec!["owner/r".to_string()];
-    cfg.auto_review = Some(ar_config());
+    cfg.review = Some(ar_config());
     cfg
 }
 

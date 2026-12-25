@@ -1171,7 +1171,7 @@ async fn worker_run_stamps_usd_from_fetched_posture_wire() {
 
     fn load824_host_cfg(
         label: &str,
-        auto_review_yaml: &str,
+        review_yaml: &str,
         seed: &CachedPricing,
         base_url: &str,
     ) -> HostConfig {
@@ -1183,9 +1183,9 @@ async fn worker_run_stamps_usd_from_fetched_posture_wire() {
         let body = format!(
             "state_dir: \"{}\"\n\
              sandbox:\n  image: caduceus-worker@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n\
-             auto_review:\n{}",
+             review:\n{}",
             state_dir.display(),
-            auto_review_yaml
+            review_yaml
         );
         std::fs::write(&path, body).expect("write config");
         let env = RawEnv {
@@ -1243,7 +1243,7 @@ async fn worker_run_stamps_usd_from_fetched_posture_wire() {
         &cache,
         &server_a.uri(),
     );
-    let ar = cfg_a.auto_review().expect("auto_review block");
+    let ar = cfg_a.review().expect("review block");
     assert!(
         matches!(
             ar.usd_rate_sources.get("fixture-model"),
@@ -1285,7 +1285,7 @@ async fn worker_run_stamps_usd_from_fetched_posture_wire() {
         &cache,
         &server_b.uri(),
     );
-    let ar = cfg_b.auto_review().expect("auto_review block");
+    let ar = cfg_b.review().expect("review block");
     assert_eq!(
         ar.usd_rate_sources.get("fixture-model"),
         Some(&UsdRateSource::Override)
@@ -1319,7 +1319,7 @@ async fn worker_run_stamps_usd_from_fetched_posture_wire() {
 #[test]
 fn apply_usd_posture_preserves_token_ceiling_fallback() {
     // The transplant must not disturb the non-USD accessors: a
-    // config with no auto_review block reads the DEFAULT token
+    // config with no review block reads the DEFAULT token
     // ceiling / Recommended preset through the fallbacks, and
     // creating the block must reproduce exactly those values.
     use caduceus::infra::config::{
@@ -1346,7 +1346,7 @@ fn apply_usd_posture_preserves_token_ceiling_fallback() {
     );
     assert_eq!(review_token_ceiling(&cfg), ceiling_before);
     assert_eq!(
-        cfg.auto_review().map(|ar| ar.budget_preset),
+        cfg.review().map(|ar| ar.budget_preset),
         Some(BudgetPreset::Recommended)
     );
     assert_eq!(review_usd_ceiling_micro(&cfg), Some(123_456));
@@ -1423,7 +1423,7 @@ fn apply_usd_posture_existing_block_branch_only_touches_usd_fields() {
     assert_eq!(review_token_ceiling(&cfg), ceiling_after_first);
     assert_eq!(review_usd_ceiling_micro(&cfg), Some(222_222));
     assert_eq!(
-        cfg.auto_review().map(|ar| ar.budget_preset),
+        cfg.review().map(|ar| ar.budget_preset),
         Some(caduceus::infra::config::BudgetPreset::Recommended)
     );
 }

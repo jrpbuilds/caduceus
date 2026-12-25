@@ -44,7 +44,7 @@ pub(super) async fn dispatch_reviews(
     //      entries through the SAME worker pool (`pool.admit` — never
     //      bypassed) and SAME JoinSet, counting against
     //      `max_reviews_per_tick`. Runs
-    //      only when `auto_review.enabled && !dry_run` (the review
+    //      only when a `review:` block && !dry_run (the review
     //      store exists only then; mirror of the 5.5 gate). Each
     //      iteration mirrors the issue arm: circuit probe → pool
     //      admit → spawn `run_review_claim`; the same JoinSet cap

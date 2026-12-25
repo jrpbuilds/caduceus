@@ -30,14 +30,14 @@ use fixtures::tempdir;
 /// `review_cli_test.rs` / `signal_test.rs`).
 fn write_config(state_dir: &Path, log_path: Option<&Path>) -> PathBuf {
     let mut yaml = format!(
-        "caduceus:\n  state_dir: \"{}\"\n  poll_interval_seconds: 3600\n",
+        "state_dir: \"{}\"\npoll_interval_seconds: 3600\n",
         state_dir.display()
     );
     if let Some(path) = log_path {
-        yaml.push_str(&format!("  log_path: \"{}\"\n", path.display()));
+        yaml.push_str(&format!("log_path: \"{}\"\n", path.display()));
     }
     yaml.push_str(
-        "  watched_repos:\n    - \"owner/repo\"\n  sandbox:\n    image: caduceus-worker@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n",
+        "watched_repos:\n  - \"owner/repo\"\nsandbox:\n  image: caduceus-worker@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n",
     );
     let config_path = state_dir.join("config.yaml");
     fs::write(&config_path, yaml).expect("write config");

@@ -79,8 +79,8 @@ pub(crate) fn load_raw_from_candidates(
 }
 
 /// Read a single configuration file. Detects the wrapped shape (a
-/// top level ``caduceus:`` mapping) and unwraps it before
-/// deserialising into [`RawConfig`].
+/// top level ``caduceus:`` mapping) and rejects it before
+/// deserialising into [`RawConfig`] (see `parse_raw_from_text`).
 pub(crate) fn load_raw_from(path: &Path) -> CaduceusResult<RawConfig> {
     let text = std::fs::read_to_string(path).map_err(|err| {
         CaduceusError::Config(format!("failed to read {}: {err}", path.display()))
@@ -93,11 +93,14 @@ pub(crate) fn load_raw_from(path: &Path) -> CaduceusResult<RawConfig> {
 // both walks match on it directly, so no shared spelling
 // between construction and match sites can drift.
 
-/// Unwrap the caduceus section from a parsed document. Shared by
-/// the load path and `doctor --config-check` so both see the same
-/// shape. The missing-section signal is the typed
-/// `ConfigMissingSection` variant; all other error strings are
-/// the existing load-path strings, unchanged.
+/// Unwrap the caduceus section from a parsed document. The load
+/// path rejects a wrapped document before deserialising (see
+/// `parse_raw_from_text`); this unwrapping remains for the
+/// `doctor --config-check` legacy-section probe, which lists a
+/// wrapped file's contents alongside the wrapper finding. The
+/// missing-section signal is the typed `ConfigMissingSection`
+/// variant; all other error strings are the existing load-path
+/// strings, unchanged.
 pub(crate) fn caduceus_section(
     outer: &serde_yaml::Value,
     source_path: &Path,
@@ -130,12 +133,22 @@ pub(crate) fn caduceus_section(
 // `ConfigMissingSection` variant directly (no helper needed).
 
 /// Read one file and return its unwrapped caduceus section.
+/// Doctor legacy-section probe only: the load path rejects the
+/// wrapped shape instead of unwrapping it.
 pub fn read_config_section(path: &Path) -> CaduceusResult<serde_yaml::Value> {
+    Ok(read_config_section_with_wrapper(path)?.0)
+}
+
+/// Read one file once and return its unwrapped caduceus section
+/// together with whether it carried the cut `caduceus:` wrapper.
+pub fn read_config_section_with_wrapper(path: &Path) -> CaduceusResult<(serde_yaml::Value, bool)> {
     let text = std::fs::read_to_string(path).map_err(|err| {
         CaduceusError::Config(format!("failed to read {}: {err}", path.display()))
     })?;
     let outer: serde_yaml::Value = serde_yaml::from_str(&text)?;
-    caduceus_section(&outer, path)
+    let has_wrapper = document_has_caduceus_wrapper(&outer);
+    let section = caduceus_section(&outer, path)?;
+    Ok((section, has_wrapper))
 }
 
 /// Extract the env-to-sources resolution that
@@ -168,6 +181,15 @@ pub(crate) fn sources_from_env(
 pub fn load_config_section_from_env(
     env: &RawEnv,
 ) -> CaduceusResult<(std::path::PathBuf, serde_yaml::Value)> {
+    let (path, section, _) = load_config_section_from_env_with_wrapper(env)?;
+    Ok((path, section))
+}
+
+/// Like [`load_config_section_from_env`], plus whether the file
+/// carried the cut `caduceus:` wrapper, read in the same pass.
+pub fn load_config_section_from_env_with_wrapper(
+    env: &RawEnv,
+) -> CaduceusResult<(std::path::PathBuf, serde_yaml::Value, bool)> {
     let sources = sources_from_env(env)?;
     if sources.is_empty() {
         return Err(CaduceusError::Config(
@@ -182,8 +204,8 @@ pub fn load_config_section_from_env(
                 path.display()
             )));
         }
-        let section = read_config_section(path)?;
-        return Ok((path.clone(), section));
+        let (section, has_wrapper) = read_config_section_with_wrapper(path)?;
+        return Ok((path.clone(), section, has_wrapper));
     }
 
     for (source, path) in &sources {
@@ -192,8 +214,8 @@ pub fn load_config_section_from_env(
                 if !path.is_file() {
                     continue;
                 }
-                let section = read_config_section(path)?;
-                return Ok((path.clone(), section));
+                let (section, has_wrapper) = read_config_section_with_wrapper(path)?;
+                return Ok((path.clone(), section, has_wrapper));
             }
             ResolvedSource::ExplicitEnv => unreachable!(),
         }
@@ -206,19 +228,30 @@ pub fn load_config_section_from_env(
 
 pub(crate) fn parse_raw_from_text(text: &str, source_path: &Path) -> CaduceusResult<RawConfig> {
     let outer: serde_yaml::Value = serde_yaml::from_str(text)?;
-    let section = caduceus_section(&outer, source_path)?;
-    if outer
-        .as_mapping()
-        .is_some_and(|map| map.contains_key("caduceus"))
-    {
-        // Wrapped file: extract the ``caduceus:`` mapping.
-        let raw: RawConfig = serde_yaml::from_value(section)?;
-        return Ok(raw);
+    if document_has_caduceus_wrapper(&outer) {
+        return Err(CaduceusError::Config(format!(
+            "caduceus: {}",
+            super::migration_3_0::CADUCEUS_WRAPPER_MESSAGE
+        )));
     }
-    // Standalone-shaped file: deserialize from the original text
-    // so ``deny_unknown_fields`` errors keep their current shape.
+    if outer.as_mapping().is_none() {
+        return Err(CaduceusError::Config(format!(
+            "expected a YAML mapping at the root of {}",
+            source_path.display()
+        )));
+    }
+    // Flat file: deserialize from the original text so
+    // ``deny_unknown_fields`` errors keep their current shape.
     let raw: RawConfig = serde_yaml::from_str(text)?;
     Ok(raw)
+}
+
+/// Whether a parsed document carries the cut top-level
+/// `caduceus:` wrapper heading. Nested sections are unaffected.
+pub(crate) fn document_has_caduceus_wrapper(outer: &serde_yaml::Value) -> bool {
+    outer
+        .as_mapping()
+        .is_some_and(|map| map.contains_key("caduceus"))
 }
 
 /// Apply ``CADUCEUS_DRY_RUN`` to a parsed Config.

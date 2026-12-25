@@ -19,7 +19,7 @@ fn run_config_check_engine(
     let dir = tempfile::tempdir().expect("tempdir");
     let config_path = dir.path().join("clean.yaml");
     let config = match engine {
-        Some(engine) => format!("watched_repos: []\nauto_review:\n  engine: {engine}\n"),
+        Some(engine) => format!("watched_repos: []\nreview:\n  engine: {engine}\n"),
         None => "watched_repos: []\n".to_string(),
     };
     std::fs::write(&config_path, config).expect("write clean config");
@@ -63,9 +63,6 @@ fn warnings(out: &Output) -> Vec<String> {
 #[test]
 fn explicit_equal_verifier_model_warns() {
     let out = run_config_check(Some("gpt-x"), Some("gpt-x"));
-    // No exit assert: the engine fixture necessarily carries the
-    // auto_review->review migration finding (exit 1); pins assert
-    // on the warnings vec.
     let warnings = warnings(&out);
     assert!(
         warnings.iter().any(|w| w
@@ -88,9 +85,6 @@ fn distinct_verifier_model_does_not_warn() {
 #[test]
 fn unset_verifier_model_warns_on_r04_fallback() {
     let out = run_config_check(Some("gpt-x"), None);
-    // No exit assert: the engine fixture necessarily carries the
-    // auto_review->review migration finding (exit 1); pins assert
-    // on the warnings vec.
     let warnings = warnings(&out);
     assert!(
         warnings
@@ -169,11 +163,11 @@ fn run_config_check_raw(
 
 #[test]
 fn absent_engine_key_warns_as_in_process_after_flip() {
-    // §2.5 flip: an auto_review section WITHOUT an engine key
+    // §2.5 flip: a review section WITHOUT an engine key
     // resolves to the in_process default, so the verifier
     // advisory fires exactly as under explicit in_process.
     let out = run_config_check_raw(
-        "watched_repos: []\nauto_review:\n  enabled: true\n",
+        "watched_repos: []\nreview: {}\n",
         Some("gpt-x"),
         Some("gpt-x"),
         None,
@@ -193,7 +187,7 @@ fn https_base_url_names_egress_under_in_process_only() {
     // as the in-process egress destination; explicit oci
     // stays silent.
     let out = run_config_check_raw(
-        "watched_repos: []\nauto_review:\n  enabled: true\n",
+        "watched_repos: []\nreview: {}\n",
         Some("gpt-x"),
         Some("gpt-y"),
         Some("https://gw.example.com"),
@@ -208,7 +202,7 @@ fn https_base_url_names_egress_under_in_process_only() {
     );
 
     let out = run_config_check_raw(
-        "watched_repos: []\nauto_review:\n  engine: oci\n",
+        "watched_repos: []\nreview:\n  engine: oci\n",
         Some("gpt-x"),
         Some("gpt-y"),
         Some("https://gw.example.com"),
@@ -229,7 +223,7 @@ fn keyless_http_base_url_names_egress_under_in_process() {
     // in-process default must still be named by the egress
     // advisory (run_config_check_raw removes the API key env).
     let out = run_config_check_raw(
-        "watched_repos: []\nauto_review:\n  enabled: true\n",
+        "watched_repos: []\nreview: {}\n",
         Some("gpt-x"),
         Some("gpt-y"),
         Some("http://192.168.1.10:8000"),

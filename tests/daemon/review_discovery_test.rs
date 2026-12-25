@@ -29,7 +29,7 @@ use std::process::Command;
 use std::sync::Arc;
 
 use caduceus::config::{
-    AutoReviewConfig, Config, LoadContext, PublicationMode, RawConfig, RawSandboxConfig,
+    Config, LoadContext, PublicationMode, RawConfig, RawSandboxConfig, ReviewConfig,
 };
 use caduceus::daemon::tick::review_discovery::{
     admit_target_for_tests, classify_discovery_row_for_tests, emit_admitted_for_tests,
@@ -126,15 +126,15 @@ fn decode(row: serde_json::Value) -> PullRequestDetail {
     serde_json::from_value(row).expect("wire row decodes into PullRequestDetail")
 }
 
-fn ar_config(enabled: bool) -> AutoReviewConfig {
-    AutoReviewConfig {
+fn ar_config() -> ReviewConfig {
+    ReviewConfig {
+        instruction: String::new(),
         show_spend: false,
         tool_batching: false,
         coverage_token_nudge: false,
         saturation_clean_exit_guard: false,
         checks_enabled: true,
         min_display_confidence: None,
-        enabled,
         draft_pull_requests: false,
         rerun_command: "/caduceus review".to_string(),
         fork_policy: None,
@@ -152,15 +152,15 @@ fn ar_config(enabled: bool) -> AutoReviewConfig {
     }
 }
 
-fn ar_config_drafts(enabled: bool, drafts: bool) -> AutoReviewConfig {
-    AutoReviewConfig {
+fn ar_config_drafts(drafts: bool) -> ReviewConfig {
+    ReviewConfig {
+        instruction: String::new(),
         show_spend: false,
         tool_batching: false,
         coverage_token_nudge: false,
         saturation_clean_exit_guard: false,
         checks_enabled: true,
         min_display_confidence: None,
-        enabled,
         draft_pull_requests: drafts,
         rerun_command: "/caduceus review".to_string(),
         fork_policy: None,
@@ -197,7 +197,7 @@ fn held(
     }
 }
 
-/// Config with the `auto_review` block enabled and discovery pointed
+/// Config with the `review` block enabled and discovery pointed
 /// at the wiremock base. `test_defaults` bypasses `from_raw` (the
 /// documented escape hatch for tests); the sandbox it installs
 /// satisfies the OCI-only requirement.
@@ -205,7 +205,7 @@ fn discovery_config(root: &Path, api_base: &str) -> Config {
     let mut cfg = Config::test_defaults(root);
     cfg.api_base = api_base.to_string();
     cfg.watched_repos = vec!["owner/r".to_string()];
-    cfg.auto_review = Some(ar_config(true));
+    cfg.review = Some(ar_config());
     cfg
 }
 
@@ -553,7 +553,7 @@ use caduceus::daemon::tick::review_discovery::RowAction;
 #[test]
 fn open_non_draft_new_sha_admits() {
     let row = decode(pr_row(Some("owner/r"), Some("owner/r")));
-    let decision = classify_discovery_row_for_tests(&row, &ar_config(true), &held_none());
+    let decision = classify_discovery_row_for_tests(&row, &ar_config(), &held_none());
     assert_eq!(decision.action, RowAction::Admit);
     assert!(decision.stale.is_none());
     assert_eq!(decision.head_sha, "bbbb");
@@ -564,15 +564,14 @@ fn open_non_draft_new_sha_admits() {
 #[test]
 fn draft_skips_with_event_reason() {
     let row = decode(with_draft(pr_row(Some("owner/r"), Some("owner/r")), true));
-    let decision = classify_discovery_row_for_tests(&row, &ar_config(true), &held_none());
+    let decision = classify_discovery_row_for_tests(&row, &ar_config(), &held_none());
     assert_eq!(decision.action, RowAction::SkipDraft);
 }
 
 #[test]
 fn draft_admits_when_configured() {
     let row = decode(with_draft(pr_row(Some("owner/r"), Some("owner/r")), true));
-    let decision =
-        classify_discovery_row_for_tests(&row, &ar_config_drafts(true, true), &held_none());
+    let decision = classify_discovery_row_for_tests(&row, &ar_config_drafts(true), &held_none());
     assert_eq!(decision.action, RowAction::Admit);
 }
 
@@ -582,7 +581,7 @@ fn closed_is_ineligible_without_event() {
         pr_row(Some("owner/r"), Some("owner/r")),
         "closed",
     ));
-    let decision = classify_discovery_row_for_tests(&row, &ar_config(true), &held_none());
+    let decision = classify_discovery_row_for_tests(&row, &ar_config(), &held_none());
     assert_eq!(decision.action, RowAction::Ineligible);
 }
 
@@ -590,14 +589,14 @@ fn closed_is_ineligible_without_event() {
 fn merged_is_ineligible_without_event() {
     let mut row = with_state(pr_row(Some("owner/r"), Some("owner/r")), "open");
     row["merged"] = serde_json::json!(true);
-    let decision = classify_discovery_row_for_tests(&decode(row), &ar_config(true), &held_none());
+    let decision = classify_discovery_row_for_tests(&decode(row), &ar_config(), &held_none());
     assert_eq!(decision.action, RowAction::Ineligible);
 }
 
 #[test]
 fn fork_skips_with_head_repo_identity() {
     let row = decode(pr_row(Some("someone/else"), Some("owner/r")));
-    let decision = classify_discovery_row_for_tests(&row, &ar_config(true), &held_none());
+    let decision = classify_discovery_row_for_tests(&row, &ar_config(), &held_none());
     assert_eq!(
         decision.action,
         RowAction::SkipFork {
@@ -612,22 +611,21 @@ fn null_head_repo_skips_with_none() {
     // as `HeadRepoMissing` (fail closed) — the nullable-head-repo
     // discovery fixture.
     let row = decode(pr_row(None, Some("owner/r")));
-    let decision = classify_discovery_row_for_tests(&row, &ar_config(true), &held_none());
+    let decision = classify_discovery_row_for_tests(&row, &ar_config(), &held_none());
     assert_eq!(decision.action, RowAction::SkipFork { head_repo: None });
 }
 
 #[test]
 fn already_reviewed_sha_skips() {
     let row = decode(pr_row(Some("owner/r"), Some("owner/r")));
-    let decision =
-        classify_discovery_row_for_tests(&row, &ar_config(true), &held(&[], Some("bbbb")));
+    let decision = classify_discovery_row_for_tests(&row, &ar_config(), &held(&[], Some("bbbb")));
     assert_eq!(decision.action, RowAction::SkipAlreadyComplete);
 }
 
 #[test]
 fn active_queue_sha_skips() {
     let row = decode(pr_row(Some("owner/r"), Some("owner/r")));
-    let decision = classify_discovery_row_for_tests(&row, &ar_config(true), &held(&["bbbb"], None));
+    let decision = classify_discovery_row_for_tests(&row, &ar_config(), &held(&["bbbb"], None));
     assert_eq!(decision.action, RowAction::SkipAlreadyComplete);
 }
 
@@ -637,7 +635,7 @@ fn moved_head_reports_stale_and_admits() {
         pr_row(Some("owner/r"), Some("owner/r")),
         "cccc",
     ));
-    let decision = classify_discovery_row_for_tests(&row, &ar_config(true), &held(&["bbbb"], None));
+    let decision = classify_discovery_row_for_tests(&row, &ar_config(), &held(&["bbbb"], None));
     assert_eq!(decision.action, RowAction::Admit);
     assert_eq!(
         decision.stale,
@@ -648,7 +646,7 @@ fn moved_head_reports_stale_and_admits() {
 #[test]
 fn missing_number_is_malformed() {
     let row = decode(with_number(pr_row(Some("owner/r"), Some("owner/r")), None));
-    let decision = classify_discovery_row_for_tests(&row, &ar_config(true), &held_none());
+    let decision = classify_discovery_row_for_tests(&row, &ar_config(), &held_none());
     assert!(matches!(decision.action, RowAction::Malformed { .. }));
 }
 
@@ -658,7 +656,7 @@ fn missing_head_sha_is_malformed() {
         Some("owner/r"),
         Some("owner/r"),
     )));
-    let decision = classify_discovery_row_for_tests(&row, &ar_config(true), &held_none());
+    let decision = classify_discovery_row_for_tests(&row, &ar_config(), &held_none());
     assert!(matches!(decision.action, RowAction::Malformed { .. }));
 }
 
@@ -671,7 +669,7 @@ fn missing_base_sha_is_malformed() {
     // Remove the base ref: classifier must treat the row as
     // malformed before any admission path.
     assert!(matches!(
-        classify_discovery_row_for_tests(&row, &ar_config(true), &held_none()).action,
+        classify_discovery_row_for_tests(&row, &ar_config(), &held_none()).action,
         RowAction::Malformed { .. }
     ));
 }
@@ -680,7 +678,7 @@ fn missing_base_sha_is_malformed() {
 fn missing_head_is_malformed() {
     let mut row = pr_row(Some("owner/r"), Some("owner/r"));
     row["head"] = serde_json::Value::Null;
-    let decision = classify_discovery_row_for_tests(&decode(row), &ar_config(true), &held_none());
+    let decision = classify_discovery_row_for_tests(&decode(row), &ar_config(), &held_none());
     assert!(matches!(decision.action, RowAction::Malformed { .. }));
 }
 
@@ -692,7 +690,7 @@ fn eligibility_order_draft_beats_fork() {
         pr_row(Some("someone/else"), Some("owner/r")),
         true,
     ));
-    let decision = classify_discovery_row_for_tests(&row, &ar_config(true), &held_none());
+    let decision = classify_discovery_row_for_tests(&row, &ar_config(), &held_none());
     assert_eq!(decision.action, RowAction::SkipDraft);
 }
 
@@ -704,7 +702,7 @@ fn closed_beats_everything_including_malformed_base_repo() {
         pr_row(Some("someone/else"), Some("owner/r")),
         "closed",
     ));
-    let decision = classify_discovery_row_for_tests(&row, &ar_config(true), &held_none());
+    let decision = classify_discovery_row_for_tests(&row, &ar_config(), &held_none());
     assert_eq!(decision.action, RowAction::Ineligible);
 }
 
@@ -1421,10 +1419,10 @@ async fn closed_pr_is_ineligible_never_admitted() {
 }
 
 #[tokio::test]
-async fn disabled_auto_review_makes_no_requests() {
+async fn disabled_review_makes_no_requests() {
     let h = StepHarness::start("disabled").await;
     let mut cfg = h.cfg.clone();
-    cfg.auto_review = Some(ar_config(false));
+    cfg.review = None;
 
     let stats = poll_review_step_for_tests(
         &["owner/r".to_string()],
@@ -1451,7 +1449,7 @@ async fn disabled_auto_review_makes_no_requests() {
             .await
             .unwrap_or_default()
             .is_empty(),
-        "no HTTP request when auto_review disabled"
+        "no HTTP request when review disabled"
     );
 }
 
@@ -1459,10 +1457,9 @@ async fn disabled_auto_review_makes_no_requests() {
 // Task 7 — tick wiring (AC1/AC3), D14
 // ---------------------------------------------------------------------------
 
-fn tick_cfg(base: &Path, api_base: &str, auto_review: Option<AutoReviewConfig>) -> Config {
+fn tick_cfg(base: &Path, api_base: &str, review: Option<ReviewConfig>) -> Config {
     let raw = RawConfig {
         state_dir: Some(base.join("state")),
-        workdir_base: Some(base.to_path_buf()),
         watched_repos: Some(vec!["owner/r".to_string()]),
         sandbox: Some(RawSandboxConfig {
             image: Some("caduceus-worker@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string()),
@@ -1474,8 +1471,9 @@ fn tick_cfg(base: &Path, api_base: &str, auto_review: Option<AutoReviewConfig>) 
         ..Default::default()
     };
     let mut cfg = Config::from_raw(raw, &ctx).expect("config");
+    cfg.workdir_base = base.to_path_buf();
     cfg.api_base = api_base.to_string();
-    cfg.auto_review = auto_review;
+    cfg.review = review;
     cfg
 }
 
@@ -1532,7 +1530,7 @@ async fn tick_polls_pulls_and_never_issues() {
     // /pulls.
     let base = tempdir("tick-order");
     let server = MockServer::start().await;
-    let mut cfg = tick_cfg(&base, &server.uri(), Some(ar_config(true)));
+    let mut cfg = tick_cfg(&base, &server.uri(), Some(ar_config()));
     cfg.repo_storage_root = base.join("repos");
     cfg.git_timeout_seconds = 30;
 
@@ -1561,7 +1559,7 @@ async fn discovery_skipped_when_disabled_or_dry_run() {
     // Disabled.
     let base = tempdir("tick-disabled");
     let server = MockServer::start().await;
-    let mut cfg = tick_cfg(&base, &server.uri(), Some(ar_config(false)));
+    let mut cfg = tick_cfg(&base, &server.uri(), None);
     cfg.repo_storage_root = base.join("repos");
     run_tick(cfg.clone(), &server).await.expect("tick");
     assert!(
@@ -1575,7 +1573,7 @@ async fn discovery_skipped_when_disabled_or_dry_run() {
     // Dry run.
     let base = tempdir("tick-dryrun");
     let server = MockServer::start().await;
-    let mut cfg = tick_cfg(&base, &server.uri(), Some(ar_config(true)));
+    let mut cfg = tick_cfg(&base, &server.uri(), Some(ar_config()));
     cfg.dry_run = true;
     cfg.repo_storage_root = base.join("repos");
     run_tick(cfg, &server).await.expect("tick");
@@ -1592,7 +1590,7 @@ async fn discovery_skipped_when_disabled_or_dry_run() {
 async fn corrupt_review_store_does_not_break_tick() {
     let base = tempdir("tick-corrupt-store");
     let server = MockServer::start().await;
-    let mut cfg = tick_cfg(&base, &server.uri(), Some(ar_config(true)));
+    let mut cfg = tick_cfg(&base, &server.uri(), Some(ar_config()));
     cfg.repo_storage_root = base.join("repos");
     cfg.git_timeout_seconds = 30;
 
@@ -1617,7 +1615,7 @@ async fn corrupt_review_store_does_not_break_tick() {
 async fn pr_step_rate_limit_is_persisted_and_drain_runs() {
     let base = tempdir("tick-pr-rate-limit");
     let server = MockServer::start().await;
-    let mut cfg = tick_cfg(&base, &server.uri(), Some(ar_config(true)));
+    let mut cfg = tick_cfg(&base, &server.uri(), Some(ar_config()));
     cfg.repo_storage_root = base.join("repos");
     cfg.git_timeout_seconds = 30;
 
@@ -1702,7 +1700,7 @@ fn ci_rejected_head_routes_to_recheck_not_dedup() {
     let row = decode(pr_row(Some("owner/r"), Some("owner/r")));
     let mut held = held_none();
     held.ci_rejected = vec!["bbbb".to_string()];
-    let decision = classify_discovery_row_for_tests(&row, &ar_config(true), &held);
+    let decision = classify_discovery_row_for_tests(&row, &ar_config(), &held);
     assert_eq!(decision.action, RowAction::RecheckCi);
 }
 
@@ -1711,7 +1709,7 @@ fn active_head_still_dedups_ahead_of_ci_rejection() {
     let row = decode(pr_row(Some("owner/r"), Some("owner/r")));
     let mut held = held(&["bbbb"], None);
     held.ci_rejected = vec!["bbbb".to_string()];
-    let decision = classify_discovery_row_for_tests(&row, &ar_config(true), &held);
+    let decision = classify_discovery_row_for_tests(&row, &ar_config(), &held);
     assert_eq!(decision.action, RowAction::SkipAlreadyComplete);
 }
 
@@ -1720,6 +1718,6 @@ fn last_reviewed_head_still_dedups_ahead_of_ci_rejection() {
     let row = decode(pr_row(Some("owner/r"), Some("owner/r")));
     let mut held = held(&[], Some("bbbb"));
     held.ci_rejected = vec!["bbbb".to_string()];
-    let decision = classify_discovery_row_for_tests(&row, &ar_config(true), &held);
+    let decision = classify_discovery_row_for_tests(&row, &ar_config(), &held);
     assert_eq!(decision.action, RowAction::SkipAlreadyComplete);
 }

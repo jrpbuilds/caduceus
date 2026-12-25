@@ -695,14 +695,14 @@ async fn pr_merged_publishes_when_cancel_disabled() {
     .await;
 
     let (client, mut cfg) = mock_client(&gh);
-    cfg.auto_review = Some(caduceus::config::AutoReviewConfig {
+    cfg.review = Some(caduceus::config::ReviewConfig {
+        instruction: String::new(),
         show_spend: false,
         tool_batching: false,
         coverage_token_nudge: false,
         saturation_clean_exit_guard: false,
         checks_enabled: true,
         min_display_confidence: None,
-        enabled: true,
         draft_pull_requests: false,
         rerun_command: "/caduceus review".to_string(),
         fork_policy: None,

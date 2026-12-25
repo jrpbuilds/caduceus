@@ -81,12 +81,11 @@ What the quarantine fetch exposes:
 
 ## Operator opt-in contract
 
-`auto_review.fork_policy.allow_fork_prs` is a **per-repo opt-in list,
+`review.fork_policy.allow_fork_prs` is a **per-repo opt-in list,
 default empty (fail-closed)**:
 
 ```yaml
-auto_review:
-  enabled: true
+review:
   fork_policy:
     allow_fork_prs:
       - owner/repo
