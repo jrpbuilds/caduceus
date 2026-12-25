@@ -90,7 +90,7 @@ superseded text quoted.
 | R51 | Cost display | Accepted in part (sticky footer shipped; check-run half Phase 4; reconciled 2026-12-19) | Tokens + tool calls + wall time + models in check/sticky footer — **reconciled 2026-12-19**: the sticky Spend & tokens footer shipped (#723, `6fa55c3`) behind `auto_review.show_spend` (default off), as the Phase 2.4 footer text already describes; no Check Run path renders cost figures yet — that half remains Phase 4 work. Earlier "Deferred (Phase 4)" status is history |
 | R52 | Parity/rollback | Superseded (Jake, 15 Dec 2026 22:20 + 22:54 Europe/London) | Flip-when-ready: the written P/R bars **and** the trial-repo e2e + snapshot/rollback-rehearsal mechanics are waived as gates. Retained as flip-record contents (Phase 2 §2.5): build state, Jake's dated flip decision, rollback-trigger signal, sticky-supersession wording. Earlier R52 text ("Written criteria before default flip") is history. |
 | R53C | Sandboxed native engine (Option C) | **Accepted direction (Jake, 2026-12-18 12:23 Europe/London — J1/J3 decided); J2 ticked 2026-12-20 (Jake): derive-and-strike (below); proposed pins J4–J7 pending tick** | Native V3 engine runs **inside** OCI as a third engine (proposed token `oci_in_process`, J2 ticked 2026-12-20: derive-and-strike — selection derives from `oci` + declared `sandbox.model` + worker key, no distinct token; implementation queued to Silas after #764; tick record #728 comment 7881884599): host keeps discovery/GitHub/mirror/prep/capture/finalize; container runs only the engine entrypoint over RO PrepBundle + RO mirror mount, emits one versioned result+capture envelope via `/output`; GitHub token never enters (assembly unchanged + cert assertion). Drivers: reproducible pinned environment every run; tooling shipped in-image as features grow; full agent containment with network disabled or endpoint-only egress neutralising prompt-injection host impact; no functionality loss. Credentials/egress: LLM key brokered host-side (unix-socket proxy preferred, gateway sidecar fallback; env-file injection interim-only with loud doctor labeling, never sufficient for any future default adoption) so the profile runs network-disabled or model-endpoint-only — allowlist derived solely from the existing LLM origin (`normalise_origin`). Profile requirements: explicit shipped seccomp profile, tmpfs `noexec,nosuid,nodev`, doctor rootless steering, C-mode Terminal classification for engine-unavailable/missing-image/digest-mismatch. Fallback: refuse, never silent degrade (proposed pin, J4 pending); opt-out = explicit `engine: in_process` (doctor-advised); per-repo override deferred (proposed pin, J7 pending). **Placement (J3, decided): NOT a §2.5 flip gate** — C lands opt-in on trunk ahead of the cutover branch (non-breaking; R01); the §2.5 flip alone rides the cutover and its target (`in_process`) is unchanged by this row; R14 stands until/unless a later default-adoption decision under this row. Sequencing (Jake, 2026-12-18 12:24 Europe/London): dogfood the standard path very thoroughly first; OCI-mode dogfood of the live reviewer is a deliberate later stage, begun only when the OCI build is at a good point — after the standard path is proven (consistent with J3). No active users: a breaking 3.0 restart and a rewritten/optimised new OCI engine image are both acceptable; the engine image is greenfield, not compatibility-bound. Dogfood bake on rootful Docker accepted with Podman-rootless follow-up (proposed pin, J5 pending). D-fate rescoped: **D5 landed early (`fd48cac` — resolvers deleted pre-cutover; R45 closed thereby)**; D1/D3/D6 rescoped (generalized tail, PR-arm repurposing, mount-enforced RO for C); D2/D4/D7 survive while legacy `oci` is selectable — harness-engine removal is a separate post-bake item (proposed pin, J6 pending). Host-resolved token ceiling (`auto_review.token_ceiling`, §2.5 paragraph below) travels in the bundle header; broker/probe expectations use post-#616 retry semantics. Evidence: Project-store OCI lock-in doc 2026-12-18. |
-| R53D | Repo rules reading | **Deferred (Phase 7, sunset — active attempt, OD2)** | Base-SHA repo-rule prose (`.caduceus/REVIEW.md` / `REVIEW.md` / `.cursor/BUGBOT.md` / `BUGBOT.md`, first match wins, ≤8 KiB) may enter PrepBundle as fenced untrusted context read at the merge-base, never at head; it may inform findings but never selects packs, tools, budgets, or rules, and never overrides system/pack/operator instruction. **Sunset (Jake ruling 2026-12-23, OD2):** P7-0 does not pre-judge this row as Dropped; the sunset corpus-case attempt runs inside Phase 7 (tracked under #781 in the Phase 7 Slices table; evidence as defined in #784's deciding round) and its outcome is recorded in the spec. If no corpus case exists where base-SHA rules correctly change a finding at Phase 7 exit, this row flips itself to **Dropped** by its own terms — no new issue, no re-litigation. Until then the Phase 1 deferral stands. Head-sourced rules reading is permanently rejected (attacker-controlled instruction). |
+| R53D | Repo rules reading | **Dropped (sunset, 2026-12-25, OD2)** | Repo-rule prose never enters prep in 3.0.0. The Phase 7 sunset corpus-case attempt (tracked under #781; evidence as defined in #784's deciding round: a GT1/seed corpus case in which base-SHA rules text, present in prep, causes a correct finding or correctly suppresses a false positive that the same run without the rules field does not produce) found no such case. Audit (zero live LLM calls): frozen corpus `tests/eval/fixtures/seed-corpus/` — 49 synthetic cases, freeze hash8 `ae0a227c`, 151 files; 0 cases carry `.caduceus/REVIEW.md`, `REVIEW.md`, `.cursor/BUGBOT.md`, or `BUGBOT.md` in changed, skipped, or labelled paths; 0 prep bundles carry a `repo_rules` field (keys are `changed_files`, `discussion`, `pr_body`, `pr_title`, `prior_findings`, `schema_version`, `skipped_files`, `target`); `tests/eval/` (156 files) and `tests/fixtures/` (74 files) contain 0 repo-rule fixtures. Shipped `PrepBundle` (`src/review/engine/prep.rs`) has no rules field. This row flipped itself to **Dropped** by its own sunset terms — no new issue, no re-litigation. Head-sourced rules reading remains permanently rejected (attacker-controlled instruction). Earlier "Deferred (Phase 7, sunset)" text is history. Outcome detail: Phase 7 §R53D sunset corpus-case outcome. |
 | R54 | Budget preset | Accepted (recorded 2026-12-19) | `auto_review.budget_preset`: `recommended` (default) \| `frugal` \| `expert`, landed `7a23a4f` (2026-12-18). Scales the diff-derived bucket walls and the default token ceiling per preset (frugal halves the ceiling default); `expert` alone honours `auto_review.limits` field-by-field; unknown value is a hard config error. Echoed in capture (`budget_preset`, #737); the exhaustive `as_str` (`src/infra/config/mod.rs:727`) exists so no variant rides "an unrecorded echo". No prior row recorded the preset — this row closes that gap |
 
 ---
@@ -101,7 +101,7 @@ superseded text quoted.
 host daemon (one-shot tick, cron-invoked — unchanged model)
   ├─ discovery (poll, head-SHA identity, CI gate)          [kept]
   ├─ prep: mirror-backed changed files, per-file diffs,
-  │        discussion, prior findings, repo rules          [new]
+  │        discussion, prior findings                      [new]
   ├─ engine (in-process or binary OCI worker — same engine):
   │    finder lanes → dedupe → verifier + gate → synthesis [new]
   ├─ lab (OCI, when profiled): setup (network) →
@@ -507,9 +507,9 @@ exit criteria.
 
 - S1/S2 outcomes → ladder/profile tuning (above)
 - Static findings under the 2.1 verifier/gate (D-S1b)
-- Base-SHA repo-rule prose — tracked in R53D (Phase 7 sunset
-  corpus-case attempt; flips to Dropped at Phase 7 exit if no
-  corpus case exists)
+- Base-SHA repo-rule prose — closed by R53D **Dropped** (Phase 7
+  sunset corpus-case attempt found no matching corpus case; see
+  Phase 7 §R53D sunset corpus-case outcome)
 - Live smoke thresholds from the 2.4 corpus (R50/R52)
 
 ---
@@ -2025,7 +2025,7 @@ retired and deleted strictly last), a verified manual GitHub App
 registration runbook paired with a manifest-only `caduceus setup`
 design note (generator built post-3.0.0 per R47), installable and
 smoke-verified RPM and deb packages on the locked FHS layout, no packs
-programme (R46 superseded), R53D tested under its sunset clause, and
+programme (R46 superseded), R53D Dropped under its sunset clause, and
 R49 non-goals re-confirmed at exit.
 
 ### Rulings applied (Jake, 2026-12-23 Europe/London, OD1–OD7)
@@ -2040,7 +2040,9 @@ R49 non-goals re-confirmed at exit.
   outcome in this spec; if no corpus case demonstrates base-SHA
   repo-rule prose correctly changing a finding (evidence as defined in
   #784's deciding round) at Phase 7 exit, R53D flips itself to
-  **Dropped** by its own sunset terms.
+  **Dropped** by its own sunset terms. **Outcome (2026-12-25):** the
+  attempt ran; no matching corpus case exists; R53D is **Dropped**.
+  Evidence: §R53D sunset corpus-case outcome.
 - **OD3 (Setup generator boundary, R47):** P7-1 (#976) ships a scoped
   design note for a **manifest-only** first increment (no keygen in
   the first increment; emission format and single source of truth for
@@ -2064,6 +2066,41 @@ R49 non-goals re-confirmed at exit.
   satisfied P7-4 (#978 landed; `src/` + `tests/` wiki URLs = 0, with
   final OD6 residue sign-off at sweep exit).
 
+### R53D sunset corpus-case outcome
+
+Attempt date: 2026-12-25. Tracking: #781 (no new issue). Evidence
+bar: #784 deciding round — a GT1/seed corpus case in which the
+base-SHA rules text, present in prep, causes a correct finding (or
+correctly suppresses a false positive) that the same run without the
+rules field does not produce. Head-sourced rules are out of scope.
+Zero live LLM calls (Jake 2026-12-19 spend ruling).
+
+Corpus audited: [`tests/eval/fixtures/seed-corpus/`](../../tests/eval/fixtures/seed-corpus/)
+(frozen seed corpus; `freeze-manifest.json` `cases_count` 49,
+`corpus_hash8` `ae0a227c`; `corpus-meta.json` `origin_counts`
+real=0 synthetic=49). Also scanned [`tests/eval/`](../../tests/eval/)
+(156 files) and [`tests/fixtures/`](../../tests/fixtures/) (74 files).
+Repo-rule paths checked: `.caduceus/REVIEW.md`, `REVIEW.md`,
+`.cursor/BUGBOT.md`, `BUGBOT.md`.
+
+| Check | Result |
+|---|---|
+| Case directories under `cases/` | 49; each has `prep.json`, `meta.json`, `expected.json` |
+| Seed-corpus files checked | 151 |
+| Cases with a repo-rule path in changed, skipped, meta, or findings | 0 |
+| Cases whose fixture JSON contains those filenames or `repo_rules` | 0 |
+| Prep bundles with a `repo_rules` field | 0 (all 49 share the eight keys listed in R53D) |
+| Markdown paths in changed files | `docs/guide.md` only (not a repo-rule file) |
+| `tests/eval/` files containing those filenames or `repo_rules` | 0 of 156 |
+| `tests/fixtures/` files containing those filenames or `repo_rules` | 0 of 74 |
+| Shipped `PrepBundle` rules field (`src/review/engine/prep.rs`) | absent |
+
+No corpus case can demonstrate base-SHA repo-rule prose correctly
+changing a finding: the frozen fixtures carry neither the rule files
+nor a rules field in prep, and the shipped bundle has no such field.
+Paired with-rules / without-rules evaluation is therefore impossible
+on this corpus. R53D flips to **Dropped** by its own sunset terms.
+
 ### Slices
 
 | Slice | Issue | Dependencies | Scope | Gate / exit |
@@ -2076,18 +2113,18 @@ R49 non-goals re-confirmed at exit.
 | P7-5 Migrated-pages prose regeneration | #979 | Remaining #872 migration + full migrate-vs-retire inventory (OD7); P6 deletions + P6-6 config cut (#961) | Regenerate migrated operator pages so each describes only the shipped 3.0 product (deleted surfaces removed from command/config/workflow descriptions; structure matches the final in-repo doc set; no external wiki archive per OD4) | No migrated page describes a deleted surface as current behaviour; command/config references match shipped CLI and schema; wiki-reference search over migrated pages returns only allowlisted hits; claim pass + link check |
 | P7-6 Delete wiki repository *(strictly last)* | #980 | P7-3 (#977), P7-4 (#978 landed + OD6 sweep-exit sign-off), P7-5 (#979); full #872 migrate-vs-retire inventory (OD7); in-repo archive verified (OD4) | Owner action, no code change, executed strictly last. Delete the `caduceus.wiki` repository only after migration, in-repo reference sweep, and prose regeneration are verified and recorded | Precondition checklist recorded on #980: migrated pages landed, in-repo wiki refs swept to Jake-signed allowlist (OD6), prose regenerated, archive copy re-verified with in-repo locations and archived wiki revision recorded (OD4); #872 closable after deletion |
 | P7-7 Packaging completion *(landed core + follow-ons)* | #983 | Release-candidate binary for smoke leg only; FHS layout locked (2026-12-22) | Core RPM spec (PR #988, man page PR #1033) and Debian packaging (PR #990) landed on the locked FHS layout (`packaging/`); follow-ons cover CI package builds, Fedora/Debian install docs, and release-candidate smoke verification (OD5: 1 Fedora + 1 LTS Ubuntu, glibc 2.34 floor check, zero Hermes plugin) | RPM + deb build in CI with matching FHS layout (binary, systemd unit, config skeleton, man page, docs); Fedora/Debian install documented end-to-end; RC smoke passes (`install` → `systemctl enable --now` → status, restart, journal) on 1 Fedora + 1 LTS Ubuntu with glibc 2.34 verified and no Hermes plugin |
-| R53D sunset corpus-case attempt *(OD2)* | #781 *(no new issue)* | P7-0 (#975) landed | Run the R53D sunset corpus-case attempt inside Phase 7 (evidence as defined in #784's deciding round; base-SHA repo-rule prose only, never head) and record the outcome in this spec. No new issue is opened per R53D/OD2 | Corpus-case evidence where base-SHA rules correctly change a finding is recorded in this spec, or R53D self-flips to **Dropped** by its own sunset terms at Phase 7 exit |
+| R53D sunset corpus-case attempt *(OD2, landed)* | #781 *(no new issue)* | P7-0 (#975) landed | Sunset corpus-case attempt executed 2026-12-25 (evidence as defined in #784's deciding round; base-SHA repo-rule prose only, never head). Outcome recorded in §R53D sunset corpus-case outcome. No new issue was opened per R53D/OD2 | Landed: 49 frozen seed-corpus cases checked, 0 matching repo-rule cases found; R53D self-flipped to **Dropped** by its own sunset terms |
 | P7-8 Setup generator build *(post-3.0.0 follow-on)* | New issue post-tag | P7-1 design note (#976); `v3.0.0` tagged and shipped (R47) | **Not a 3.0.0 slice.** Implements the `caduceus setup` manifest-only emitter (no keygen in first increment, OD3) from the P7-1 design note; manual runbook remains the supported interim until it lands. Filed post-tag against the post-3.0.0 milestone so it never blocks the #974 tag sequence | Tracked outside the `3.0.0` milestone; implements the P7-1 manifest-only design note |
 
-Tracking epics: #781 (Phase 7 owner; also carries the R53D sunset
+Tracking epics: #781 (Phase 7 owner; also carried the R53D sunset
 corpus-case attempt directly with no new issue per R53D/OD2) and
 #872 (wiki-retirement programme parent of P7-4, P7-5, P7-6, plus the
 page migration step).
 
 Sequencing: P7-7 packaging follow-ons advance in parallel, with the
 smoke leg waiting only on a release-candidate binary. P7-0 lands first
-after Phase 6 cutover readiness and unblocks the R53D sunset
-corpus-case attempt (#781, completed before Phase 7 exit). P7-4 (#978)
+after Phase 6 cutover readiness and unblocked the R53D sunset
+corpus-case attempt (#781; recorded Dropped 2026-12-25). P7-4 (#978)
 is already landed via Wave-1 PR #987 (`src/` + `tests/` wiki URLs = 0,
 pending final OD6 residue sign-off at sweep exit); the full
 migrate-vs-retire inventory and remaining #872 migration (OD7) unblock
@@ -2126,10 +2163,11 @@ request Issues-write).
   Hermes plugin files (OD5)
 - [ ] R46 supersession honoured: no packs programme and no
   `select_packs`; core prompt assets remain plain assets (OD1)
-- [ ] R53D sunset corpus-case attempt (tracked under #781 in the
+- [x] R53D sunset corpus-case attempt (tracked under #781 in the
   Slices table, no new issue) executed inside Phase 7 and outcome
-  recorded in this spec; row flips to Dropped by its own sunset terms
-  if no corpus case exists at Phase 7 exit (OD2)
+  recorded in this spec; 49 frozen seed-corpus cases checked, 0
+  matching repo-rule cases found; R53D flipped to **Dropped** by its
+  own sunset terms (OD2; §R53D sunset corpus-case outcome)
 - [ ] Non-goals re-confirmed at exit (R49/R43): webhooks (#836
   parked), hosted/SaaS, GraphQL, central multi-install, L3 packs,
   egress allowlist, shared cache, and findings-as-issues stay out of
