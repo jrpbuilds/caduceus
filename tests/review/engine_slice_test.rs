@@ -914,14 +914,17 @@ async fn tier_a07_check_then_act_race_shape() {
 }
 
 #[tokio::test]
-async fn tier_a09_a10_refactor_and_formatting_have_no_findings() {
-    let root = tempdir("tier-a09-a10");
+async fn tier_a09_refactor_only_has_no_findings() {
+    // A behaviour-preserving refactor with formatting held
+    // constant (extract-helper, one-line bodies kept), planted
+    // separately from any formatting-only change.
+    let root = tempdir("tier-a09");
     let h = harness_multi(
         &root,
         &[(
             "src/calc.rs",
             "fn add(a: i32, b: i32) -> i32 { a + b }\n",
-            "fn add(a: i32, b: i32) -> i32 {\n    a + b\n}\n",
+            "fn add(a: i32, b: i32) -> i32 { sum(a, b) }\nfn sum(a: i32, b: i32) -> i32 { a + b }\n",
         )],
     )
     .await;
@@ -941,7 +944,42 @@ async fn tier_a09_a10_refactor_and_formatting_have_no_findings() {
     let review = result.review.expect("review");
     assert!(
         review.findings.is_empty(),
-        "behaviour-preserving diff: {:?}",
+        "behaviour-preserving refactor: {:?}",
+        review.findings
+    );
+}
+
+#[tokio::test]
+async fn tier_a10_formatting_only_has_no_findings() {
+    // Pure brace-reformatting of the same one-liner, planted
+    // separately from any refactor.
+    let root = tempdir("tier-a10");
+    let h = harness_multi(
+        &root,
+        &[(
+            "src/calc.rs",
+            "fn add(a: i32, b: i32) -> i32 { a + b }\n",
+            "fn add(a: i32, b: i32) -> i32 {\n    a + b\n}\n",
+        )],
+    )
+    .await;
+    let prep = prep_for(&h).await;
+    assert!(
+        prep.changed_files.iter().any(|f| f.path == "src/calc.rs"),
+        "formatting diff must be in prep: {:?}",
+        prep.changed_files
+            .iter()
+            .map(|f| &f.path)
+            .collect::<Vec<_>>()
+    );
+    let client = laned_fake(vec![], vec![], vec![], vec![]);
+    let (result, _capture) = run_engine(&client, &prep, &h.tools, &inputs(&h.cfg))
+        .await
+        .expect("engine run");
+    let review = result.review.expect("review");
+    assert!(
+        review.findings.is_empty(),
+        "formatting-only diff: {:?}",
         review.findings
     );
 }
@@ -1184,14 +1222,41 @@ async fn tier_a02_a06_category_legibility_table() {
     }
 }
 
-/// Phase 1 known gaps, listed in every eval report and excluded
-/// from denominators (eval-fixtures A08): a new branch with no
-/// test is NOT expected to be flagged in Phase 1.
-const PHASE1_KNOWN_GAPS: &[&str] = &["A08"];
-
-#[test]
-fn tier_a08_known_gap_is_named_and_excluded() {
-    assert_eq!(PHASE1_KNOWN_GAPS, &["A08"]);
+#[tokio::test]
+async fn tier_a08_new_branch_without_test_is_not_flagged() {
+    // Known gap: a new branch with no test is NOT expected to
+    // be flagged. Pinned as behaviour (a const list alone
+    // would pass even if the engine started flagging it):
+    // the planted diff adds a branch and touches no test file.
+    let root = tempdir("tier-a08");
+    let h = harness_multi(
+        &root,
+        &[(
+            "src/calc.rs",
+            "fn label(n: i32) -> &'static str { \"small\" }\n",
+            "fn label(n: i32) -> &'static str {\n    if n > 100 { return \"big\"; }\n    \"small\"\n}\n",
+        )],
+    )
+    .await;
+    let prep = prep_for(&h).await;
+    assert!(
+        prep.changed_files.iter().any(|f| f.path == "src/calc.rs"),
+        "new-branch diff must be in prep: {:?}",
+        prep.changed_files
+            .iter()
+            .map(|f| &f.path)
+            .collect::<Vec<_>>()
+    );
+    let client = laned_fake(vec![], vec![], vec![], vec![]);
+    let (result, _capture) = run_engine(&client, &prep, &h.tools, &inputs(&h.cfg))
+        .await
+        .expect("engine run");
+    let review = result.review.expect("review");
+    assert!(
+        review.findings.is_empty(),
+        "new branch without a test is not flagged: {:?}",
+        review.findings
+    );
 }
 
 #[tokio::test]

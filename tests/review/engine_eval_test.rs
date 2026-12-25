@@ -662,20 +662,47 @@ fn category_mismatch_is_fn_plus_fp() {
 
 #[test]
 fn greedy_tie_break_confidence_then_predicted_id() {
+    // Winner identity is observable only through severity: the
+    // expected case is blocking, so a warning-severity winner
+    // tallies a severity miss the blocking winner does not
+    // (counts alone are winner-invariant).
     let e = expected("correctness", "src/a.rs", 10);
     let mut low = predicted("a_low", "correctness", "src/a.rs", 10);
     low.confidence = 50;
     let mut high = predicted("z_high", "correctness", "src/a.rs", 10);
     high.confidence = 95;
+    high.severity = "warning".to_string();
     let s = score(std::slice::from_ref(&e), &[low, high]);
-    assert_eq!((s.tp, s.fp), (1, 1), "higher confidence wins the case");
+    assert_eq!(
+        (s.tp, s.fp, s.severity_misses),
+        (1, 1, 1),
+        "higher confidence wins the case (warning winner = severity miss)"
+    );
 
     let mut first = predicted("a_first", "correctness", "src/a.rs", 10);
     first.confidence = 80;
     let mut second = predicted("b_second", "correctness", "src/a.rs", 10);
     second.confidence = 80;
-    let s = score(&[e], &[second, first]);
-    assert_eq!((s.tp, s.fp), (1, 1), "id-asc breaks the tie, one TP one FP");
+    second.severity = "warning".to_string();
+    let s = score(std::slice::from_ref(&e), &[second, first]);
+    assert_eq!(
+        (s.tp, s.fp, s.severity_misses),
+        (1, 1, 0),
+        "id-asc breaks the tie: a_first (blocking) wins, no severity miss"
+    );
+
+    // Expected-index asc: one warning prediction matches two
+    // expecteds; index 0 (blocking) must win the prediction.
+    let mut e_warn = expected("correctness", "src/a.rs", 10);
+    e_warn.severity = "warning";
+    let mut only = predicted("p_only", "correctness", "src/a.rs", 10);
+    only.severity = "warning".to_string();
+    let s = score(&[e, e_warn], &[only]);
+    assert_eq!(
+        (s.tp, s.fp, s.fn_, s.severity_misses),
+        (1, 0, 1, 1),
+        "expected-index asc: the blocking case at index 0 wins"
+    );
 }
 
 #[test]
