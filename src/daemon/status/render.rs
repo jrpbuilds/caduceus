@@ -70,7 +70,7 @@ pub fn render_human_styled(
 /// (zero-width, embedding/override/isolate, invisible-math,
 /// Arabic letter mark, BOM) becomes `?` — visible, and the
 /// value stays single-line with no visual reordering.
-pub(super) fn neutralize_controls(value: &str) -> String {
+fn neutralize_controls(value: &str) -> String {
     value
         .chars()
         .map(|c| if is_terminal_hostile(c) { '?' } else { c })
@@ -124,7 +124,7 @@ fn neutralized_counts(counts: BTreeMap<String, u64>) -> BTreeMap<String, u64> {
 /// renderers. The JSON renderer is deliberately not routed
 /// through this: JSON string escaping already renders control
 /// characters inert.
-pub(super) fn neutralized(
+fn neutralized(
     report: &StatusReport,
     diagnostic: Option<&StatusDiagnostic>,
 ) -> (StatusReport, Option<StatusDiagnostic>) {
