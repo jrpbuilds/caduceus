@@ -68,7 +68,9 @@ fn executor_mode_any_value_intercepted() {
     let err = Config::from_raw(raw, &ctx()).expect_err("executor_mode must be rejected");
     let msg = format!("{err:?}");
     assert!(
-        msg.contains("executor_mode: removed — 3.0 review is OCI-only"),
+        msg.contains(
+            "executor_mode: removed — the default in-process engine needs no `sandbox:` block"
+        ),
         "generic removal message must surface; got: {msg}"
     );
 }

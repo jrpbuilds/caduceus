@@ -5,6 +5,10 @@ edition = "2021"
 rust-version = "1.97"
 description = "Standalone single-host Rust daemon that auto-reviews GitHub pull requests"
 license = "MIT"
+readme = "README.md"
+repository = "https://github.com/jrpbuilds/caduceus"
+keywords = ["github", "code-review", "daemon", "cli", "llm"]
+categories = ["command-line-utilities", "development-tools"]
 publish = false
 
 [lints.rust]
