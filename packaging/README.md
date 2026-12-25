@@ -1,7 +1,6 @@
 # Packaging
 
-OS packaging for standalone (non-Hermes) Caduceus installs: systemd units,
-RPM, and deb. The Hermes plugin is not part of these packages.
+OS packaging for Caduceus installs: systemd units, RPM, and deb.
 
 ## Layout (locked FHS)
 

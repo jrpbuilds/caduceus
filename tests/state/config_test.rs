@@ -5,7 +5,7 @@
 //! end of the loader.
 
 use caduceus::config::{
-    expand_leading_tilde, is_valid_repo_slug, Config, LoadContext, RawConfig, RawEnv,
+    expand_leading_tilde, is_valid_repo_slug, Config, LoadContext, RawConfig, RawEnv, ReviewEngine,
     DEFAULT_API_BASE, DEFAULT_LOG_KEEP_FILES, DEFAULT_LOG_MAX_BYTES,
     DEFAULT_MAX_REVIEWS_PER_TICK_MULTIPLIER, DEFAULT_WORKER_PARALLELISM, MAX_LOG_KEEP_FILES,
     MIN_LOG_MAX_BYTES,
@@ -803,13 +803,14 @@ fn shipped_packaging_skeleton_loads_through_strict_pipeline() {
         .expect("packaging skeleton validates through from_raw");
     assert_eq!(cfg.poll_interval_seconds, 120);
     assert_eq!(cfg.state_dir, std::path::PathBuf::from("/var/lib/caduceus"));
-    let sandbox = cfg
-        .sandbox
-        .expect("packaged skeleton carries a sandbox block");
-    assert_eq!(
-        sandbox.image,
-        "caduceus-worker@sha256:0000000000000000000000000000000000000000000000000000000000000000"
+    assert!(
+        cfg.sandbox.is_none(),
+        "packaged skeleton defaults to the in-process engine, which needs no sandbox block"
     );
+    let review = cfg
+        .review
+        .expect("packaged skeleton carries a review block");
+    assert_eq!(review.engine, ReviewEngine::InProcess);
 }
 
 // Test helpers

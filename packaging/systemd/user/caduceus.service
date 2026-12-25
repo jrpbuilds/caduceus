@@ -10,13 +10,14 @@
 # shipped system config example under
 # /usr/share/doc/caduceus/examples/config.yaml pins absolute system paths;
 # copy it to ~/.config/caduceus/config.yaml and change state_dir to
-# ~/.local/state/caduceus (and log_path to match; clones live under
-# ~/projects) before use.
+# ~/.local/state/caduceus (and log_path to match) before use. The daemon
+# maintains bare mirrors under <state_dir>/repos, so no pre-cloned local
+# checkouts are required.
 #
 # No systemd timer in v1: --loop is the primary mode.
 
 [Unit]
-Description=Caduceus review and ticket daemon (per-user)
+Description=Caduceus GitHub PR review daemon (per-user)
 Documentation=https://github.com/jrpbuilds/caduceus/blob/main/docs/cli.md
 
 [Service]

@@ -34,15 +34,13 @@ impl From<ThinkingArg> for ThinkingClass {
     }
 }
 
-/// One-shot tick daemon — OCI auto-review plus labeled
-/// ticket implementation. (Investigation finalization was removed in
-/// v2.0.0; see docs/release-notes.md.)
+/// Standalone GitHub PR review daemon.
 #[derive(Debug, Parser)]
 #[command(
     name = "caduceus",
     bin_name = "caduceus",
     version,
-    about = "Sandboxed PR auto-review and handoff-ticket daemon",
+    about = "Standalone GitHub PR review daemon",
     long_about = None
 )]
 pub struct Cli {
