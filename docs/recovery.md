@@ -136,4 +136,8 @@ copies are never matched by that sweep. Stale worktrees are reclaimed with
 
 File a bug for a false-positive corruption report, a refused valid recovery,
 or misbehaviour after recovery. Attach `caduceus status --json` output, the
-daemon log, and a copy of the corrupt archive — no tokens or other secrets.
+daemon log, and a copy of the corrupt archive.
+
+Caution: these artifacts can contain secrets and tokens. Redact them before
+attaching anything, and when the state itself is sensitive, prefer a private
+reporting channel over a public bug tracker.
