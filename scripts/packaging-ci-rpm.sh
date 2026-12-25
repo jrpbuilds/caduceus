@@ -1,0 +1,219 @@
+#!/usr/bin/env bash
+# Build, install, and smoke-test the caduceus RPM inside a Fedora container.
+#
+# Usage (from the repository root, as root in the Fedora image):
+#   CADUCEUS_PACKAGE_BINARY=/path/to/caduceus bash scripts/packaging-ci-rpm.sh
+#
+# CADUCEUS_PACKAGE_BINARY is the prebuilt ELF to package. CI currently
+# supplies a glibc-2.34 stub; a later release-binary gate can pass the real
+# binary through the same variable. CADUCEUS_SOURCE_TGZ optionally points at
+# a prebuilt Source0 tarball when git archive is unavailable (worktrees).
+set -euo pipefail
+
+repo_root="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
+spec="$repo_root/packaging/rpm/caduceus.spec"
+binary="${CADUCEUS_PACKAGE_BINARY:-}"
+
+die() {
+    echo "error: $*" >&2
+    exit 1
+}
+
+need_cmd() {
+    command -v "$1" >/dev/null 2>&1 || die "required tool not found: $1"
+}
+
+assert_eq() {
+    local got="$1" want="$2" label="$3"
+    [ "$got" = "$want" ] || die "$label: got '$got', want '$want'"
+}
+
+assert_file() {
+    [ -e "$1" ] || die "missing $1"
+}
+
+mode_of() {
+    stat -c '%a' "$1"
+}
+
+owner_of() {
+    stat -c '%U:%G' "$1"
+}
+
+[ -n "$binary" ] || die "CADUCEUS_PACKAGE_BINARY is unset"
+[ -f "$binary" ] || die "binary not found: $binary"
+[ -f "$spec" ] || die "spec not found: $spec"
+
+need_cmd rpmspec
+need_cmd rpmbuild
+need_cmd rpm
+need_cmd git
+need_cmd dnf
+
+echo "== parse spec =="
+rpmspec -P "$spec" >/dev/null
+version="$(rpmspec -q --qf '%{VERSION}\n' "$spec" | head -n1)"
+[ -n "$version" ] || die "could not read Version from $spec"
+echo "version=$version"
+
+topdir="${RPMBUILD_TOPDIR:-$HOME/rpmbuild}"
+rm -rf "$topdir"
+mkdir -p "$topdir"/{BUILD,RPMS,SOURCES,SPECS,SRPMS}
+
+echo "== stage sources =="
+if [ -n "${CADUCEUS_SOURCE_TGZ:-}" ]; then
+    [ -f "$CADUCEUS_SOURCE_TGZ" ] || die "CADUCEUS_SOURCE_TGZ not found: $CADUCEUS_SOURCE_TGZ"
+    cp "$CADUCEUS_SOURCE_TGZ" "$topdir/SOURCES/caduceus-${version}.tar.gz"
+else
+    git config --global --add safe.directory "$repo_root" || true
+    git -C "$repo_root" archive --format=tar.gz --prefix="caduceus-${version}/" HEAD \
+        > "$topdir/SOURCES/caduceus-${version}.tar.gz"
+fi
+install -m0755 "$binary" "$topdir/SOURCES/caduceus-${version}-x86_64-binary"
+
+echo "== rpmbuild =="
+rpmbuild -bb --define "_topdir $topdir" "$spec"
+rpm_path="$(find "$topdir/RPMS" -name "caduceus-${version}-*.rpm" -print -quit)"
+[ -n "$rpm_path" ] && [ -f "$rpm_path" ] || die "rpmbuild produced no caduceus RPM"
+
+echo "== payload, ownership, modes, conffiles =="
+rpm -qlvp "$rpm_path"
+mapfile -t conffiles < <(rpm -qcp "$rpm_path")
+printf '%s\n' "${conffiles[@]}" | grep -qx '/etc/caduceus/config.yaml' \
+    || die "RPM conffiles missing /etc/caduceus/config.yaml"
+printf '%s\n' "${conffiles[@]}" | grep -qx '/etc/caduceus/environment' \
+    || die "RPM conffiles missing /etc/caduceus/environment"
+
+rpm -qp --qf '[%{FILENAMES} %{FILEMODES:perms} %{FILEUSERNAME} %{FILEGROUPNAME} %{FILEFLAGS:fflags}\n]' \
+    "$rpm_path" | tee /tmp/caduceus-rpm-files.txt
+grep -E '^/usr/bin/caduceus -rwxr-xr-x root root' /tmp/caduceus-rpm-files.txt >/dev/null \
+    || die "binary payload mode/owner mismatch"
+grep -E '^/etc/caduceus/config.yaml -rw-r--r-- root root .*cn' /tmp/caduceus-rpm-files.txt >/dev/null \
+    || die "config.yaml is not a root-owned 0644 %config(noreplace) file"
+grep -E '^/etc/caduceus/environment -rw------- root root .*cn' /tmp/caduceus-rpm-files.txt >/dev/null \
+    || die "environment is not a root-owned 0600 %config(noreplace) file"
+grep -E '^/usr/lib/systemd/system/caduceus.service -rw-r--r-- root root' \
+    /tmp/caduceus-rpm-files.txt >/dev/null \
+    || die "system unit payload mismatch"
+grep -E '^/usr/lib/systemd/user/caduceus.service -rw-r--r-- root root' \
+    /tmp/caduceus-rpm-files.txt >/dev/null \
+    || die "user unit payload mismatch"
+grep -E '^/usr/lib/sysusers.d/caduceus.conf -rw-r--r-- root root' /tmp/caduceus-rpm-files.txt >/dev/null \
+    || die "sysusers payload mismatch"
+grep -E '^/usr/share/man/man1/caduceus\.1' /tmp/caduceus-rpm-files.txt >/dev/null \
+    || die "man page missing from RPM payload"
+
+echo "== fail-closed: glibc floor rejects a too-new binary =="
+# /usr/bin/ls on current Fedora requires symbols above the 2.34 floor.
+# Stop after %build so a later %install cannot mask a skipped floor check.
+install -m0755 /usr/bin/ls "$topdir/SOURCES/caduceus-${version}-x86_64-binary"
+if rpmbuild -bc --define "_topdir $topdir" "$spec" >/tmp/caduceus-rpm-floor.log 2>&1; then
+    die "rpmbuild accepted a binary above the glibc 2.34 floor"
+fi
+grep -qE '^error: binary requires (GLIBC_ABI_DT_RELR|glibc .+), above the 2\.34 floor' \
+    /tmp/caduceus-rpm-floor.log \
+    || die "floor failure did not report the glibc 2.34 diagnostic"
+install -m0755 "$binary" "$topdir/SOURCES/caduceus-${version}-x86_64-binary"
+
+echo "== fail-closed: broken %files list fails the build =="
+broken_spec="$topdir/SPECS/caduceus-broken.spec"
+# Drop the binary from %files so check-files reports an unpackaged path.
+sed '\|^%{_bindir}/caduceus$|d' "$spec" > "$broken_spec"
+if rpmbuild -bb --define "_topdir $topdir" "$broken_spec" >/tmp/caduceus-rpm-broken.log 2>&1; then
+    die "rpmbuild succeeded with a broken %files list"
+fi
+grep -Eqi 'unpackaged|Installed \(but unpackaged\)' /tmp/caduceus-rpm-broken.log \
+    || die "broken spec did not fail on unpackaged files"
+
+echo "== fail-closed: broken %post fails install =="
+# systemd is a package Requires. Install it first so rpm -ivh reaches
+# %post instead of failing on missing dependencies.
+dnf -y install --setopt=tsflags= systemd
+fail_spec="$topdir/SPECS/caduceus-failpost.spec"
+awk '
+    { print }
+    $0 == "%post" { print "exit 1" }
+' "$spec" > "$fail_spec"
+rpmbuild -bb --define "_topdir $topdir" --define "_builddir $topdir/BUILD-fail" \
+    "$fail_spec"
+# The previous good RPM is still present; pick the newest.
+fail_rpm="$(ls -1t "$topdir"/RPMS/*/caduceus-"${version}"-*.rpm | head -n1)"
+# Local rpmbuild output is unsigned; Fedora rpm rejects it before %post
+# unless signature checks are skipped.
+if rpm -ivh --nosignature "$fail_rpm" >/tmp/caduceus-rpm-failpost.log 2>&1; then
+    rpm -e caduceus >/dev/null 2>&1 || true
+    die "rpm install succeeded with a failing %post scriptlet"
+fi
+grep -qE '%post.*scriptlet failed' /tmp/caduceus-rpm-failpost.log \
+    || die "broken %post did not report a scriptlet failure: $(cat /tmp/caduceus-rpm-failpost.log)"
+rpm -e caduceus >/dev/null 2>&1 || true
+
+echo "== rebuild the good RPM after the negative cases =="
+rm -f "$topdir"/RPMS/*/caduceus-"${version}"-*.rpm
+install -m0755 "$binary" "$topdir/SOURCES/caduceus-${version}-x86_64-binary"
+rpmbuild -bb --define "_topdir $topdir" "$spec"
+rpm_path="$(find "$topdir/RPMS" -name "caduceus-${version}-*.rpm" -print -quit)"
+[ -n "$rpm_path" ] && [ -f "$rpm_path" ] || die "rebuild produced no caduceus RPM"
+
+echo "== install =="
+# Official Fedora container images set tsflags=nodocs, which would skip the
+# man page and documentation this smoke test has to verify.
+if [ -f /etc/dnf/dnf.conf ]; then
+    sed -i '/^tsflags=nodocs$/d' /etc/dnf/dnf.conf
+fi
+dnf -y install --setopt=tsflags= "$rpm_path"
+
+echo "== installed payload =="
+assert_file /usr/bin/caduceus
+assert_eq "$(mode_of /usr/bin/caduceus)" "755" "installed binary mode"
+assert_eq "$(owner_of /usr/bin/caduceus)" "root:root" "installed binary owner"
+assert_file /etc/caduceus/config.yaml
+assert_eq "$(mode_of /etc/caduceus/config.yaml)" "644" "installed config mode"
+assert_eq "$(owner_of /etc/caduceus/config.yaml)" "root:root" "installed config owner"
+assert_file /etc/caduceus/environment
+assert_eq "$(mode_of /etc/caduceus/environment)" "600" "installed environment mode"
+assert_eq "$(owner_of /etc/caduceus/environment)" "root:root" "installed environment owner"
+cmp -s /usr/lib/systemd/system/caduceus.service \
+    "$repo_root/packaging/systemd/system/caduceus.service" \
+    || die "installed system unit does not match packaging/systemd/system/caduceus.service"
+cmp -s /usr/lib/systemd/user/caduceus.service \
+    "$repo_root/packaging/systemd/user/caduceus.service" \
+    || die "installed user unit does not match packaging/systemd/user/caduceus.service"
+cmp -s /usr/lib/sysusers.d/caduceus.conf \
+    "$repo_root/packaging/sysusers.d/caduceus.conf" \
+    || die "installed sysusers entry does not match packaging/sysusers.d/caduceus.conf"
+assert_eq "$(mode_of /usr/lib/systemd/system/caduceus.service)" "644" "system unit mode"
+assert_eq "$(mode_of /usr/lib/systemd/user/caduceus.service)" "644" "user unit mode"
+assert_eq "$(mode_of /usr/lib/sysusers.d/caduceus.conf)" "644" "sysusers mode"
+
+man_page=""
+for candidate in /usr/share/man/man1/caduceus.1 /usr/share/man/man1/caduceus.1.gz; do
+    if [ -f "$candidate" ]; then
+        man_page="$candidate"
+        break
+    fi
+done
+assert_file /usr/share/doc/caduceus/README.md
+assert_file /usr/share/doc/caduceus/examples/config.yaml
+[ -n "$man_page" ] || die "installed man page missing"
+if [[ "$man_page" == *.gz ]]; then
+    gzip -dc "$man_page" | grep -q '.' || die "installed man page is empty"
+else
+    [ -s "$man_page" ] || die "installed man page is empty"
+fi
+
+echo "== sysusers created the service account =="
+getent passwd caduceus >/dev/null || die "caduceus user was not created"
+getent group caduceus >/dev/null || die "caduceus group was not created"
+assert_eq "$(getent passwd caduceus | cut -d: -f6)" "/var/lib/caduceus" "caduceus home"
+assert_eq "$(getent passwd caduceus | cut -d: -f7)" "/usr/sbin/nologin" "caduceus shell"
+
+rpm -V caduceus
+
+echo "== conffile noreplace =="
+printf '\n# ci-operator-edit\n' >> /etc/caduceus/config.yaml
+dnf -y reinstall --setopt=tsflags= "$rpm_path"
+grep -q 'ci-operator-edit' /etc/caduceus/config.yaml \
+    || die "RPM upgrade overwrote an edited config.yaml conffile"
+
+echo "rpm smoke ok: $rpm_path"

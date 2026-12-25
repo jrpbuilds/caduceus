@@ -1,0 +1,121 @@
+# Build and smoke-test the RPM and deb packages.
+#
+# Dedicated workflow (not a ci.yml job): packaging does not need the Rust
+# toolchain, and path filters keep unrelated PRs off these containers.
+# The ci.yml gate is unchanged; these checks are not ruleset-required.
+#
+# Narrow smoke matrix: one Fedora image for the RPM, one Ubuntu LTS image
+# for the deb. The packaged binary is a glibc-2.34 stub compiled on Rocky
+# Linux 9 so the spec/script floor checks run without a cargo build. Set
+# CADUCEUS_PACKAGE_BINARY in a later release-binary job to reuse the same
+# smoke scripts with the real ELF.
+name: packaging
+
+on:
+  pull_request:
+    paths:
+      - 'packaging/**'
+      - 'scripts/packaging-ci*'
+      - '.github/workflows/packaging.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'packaging/**'
+      - 'scripts/packaging-ci*'
+      - '.github/workflows/packaging.yml'
+  workflow_dispatch:
+
+concurrency:
+  group: packaging-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  ROCKY_IMAGE: docker.io/rockylinux/rockylinux:9
+  FEDORA_IMAGE: docker.io/library/fedora:45
+  UBUNTU_IMAGE: docker.io/library/ubuntu:24.04
+
+jobs:
+  rpm:
+    name: rpm-fedora
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: compile glibc-floor stub
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/packaging-ci"
+          docker pull "$ROCKY_IMAGE"
+          docker run --rm \
+            -v "$GITHUB_WORKSPACE":/src:ro \
+            -v "$RUNNER_TEMP/packaging-ci":/out \
+            "$ROCKY_IMAGE" \
+            bash -lc '
+              set -euo pipefail
+              dnf -y install gcc glibc-devel
+              gcc -O2 -o /out/caduceus /src/scripts/packaging-ci-stub.c
+              test -x /out/caduceus
+            '
+      - name: parse, build, install, and smoke-test the RPM
+        run: |
+          set -euo pipefail
+          docker pull "$FEDORA_IMAGE"
+          docker run --rm \
+            -v "$GITHUB_WORKSPACE":/src:ro \
+            -v "$RUNNER_TEMP/packaging-ci":/pkg:ro \
+            -e CADUCEUS_PACKAGE_BINARY=/pkg/caduceus \
+            -w /src \
+            "$FEDORA_IMAGE" \
+            bash -lc '
+              set -euo pipefail
+              dnf -y install rpm-build systemd-rpm-macros binutils git gzip findutils
+              bash scripts/packaging-ci-rpm.sh
+            '
+
+  deb:
+    name: deb-ubuntu
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: compile glibc-floor stub
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/packaging-ci"
+          docker pull "$ROCKY_IMAGE"
+          docker run --rm \
+            -v "$GITHUB_WORKSPACE":/src:ro \
+            -v "$RUNNER_TEMP/packaging-ci":/out \
+            "$ROCKY_IMAGE" \
+            bash -lc '
+              set -euo pipefail
+              dnf -y install gcc glibc-devel
+              gcc -O2 -o /out/caduceus /src/scripts/packaging-ci-stub.c
+              test -x /out/caduceus
+            '
+      - name: build, install, and smoke-test the deb
+        run: |
+          set -euo pipefail
+          docker pull "$UBUNTU_IMAGE"
+          docker run --rm \
+            -v "$GITHUB_WORKSPACE":/src:ro \
+            -v "$RUNNER_TEMP/packaging-ci":/pkg:ro \
+            -e CADUCEUS_PACKAGE_BINARY=/pkg/caduceus \
+            -w /src \
+            "$UBUNTU_IMAGE" \
+            bash -lc '
+              set -euo pipefail
+              export DEBIAN_FRONTEND=noninteractive
+              apt-get update -qq
+              apt-get install -y -qq dpkg-dev binutils
+              bash scripts/packaging-ci-deb.sh
+            '
