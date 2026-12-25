@@ -1237,6 +1237,73 @@ async fn cancel_disabled_spawns_no_watcher() {
 
 #[tokio::test]
 #[serial_test::serial]
+async fn prep_failure_return_stops_merge_watcher_polls() {
+    // A claim that fails at remote resolution returns through
+    // the infra route before prep — the merge watcher spawned
+    // for the run must be stopped there, not leaked polling
+    // every interval for the life of the process. Interval
+    // fixture-set to 1s; the post-return wait exceeds 2
+    // intervals so a leaked watcher would poll at least once
+    // (the frozen-count assert is directionally safe: load
+    // delays a leak's first poll, it cannot invent one).
+    let (remote_dir, base_sha, _mid, head_sha) = fresh_remote("claim-nb2-git");
+    let mock: Arc<dyn Executor> = Arc::new(MockExecutor {
+        f: move |_spec: &ExecutorSpec| {
+            unreachable!("executor must never run when remote resolution fails")
+        },
+    });
+    let mut fixture = claim_fixture(
+        "claim-nb2",
+        remote_dir,
+        base_sha,
+        head_sha.clone(),
+        pr_row_open(&head_sha),
+    )
+    .await;
+    if let Some(ar) = fixture.cfg.review.as_mut() {
+        ar.merge_poll_interval_seconds = 1;
+    }
+    let failing_resolver: caduceus::daemon::tick::per_review::RemoteResolver =
+        Arc::new(|_owner: &str, _repo: &str| -> CaduceusResult<String> {
+            Err(caduceus::error::CaduceusError::Git {
+                operation: "test-resolver",
+                stderr: "injected resolution failure".to_string(),
+            })
+        });
+    let before = fixture
+        .server
+        .received_requests()
+        .await
+        .unwrap_or_default()
+        .len();
+    let mut guard = fixture.new_guard();
+    let _outcome = run_claim_for_claimed(
+        &fixture,
+        &fixture.claimed,
+        &mut guard,
+        mock,
+        failing_resolver,
+    )
+    .await
+    .expect("claim returns through the infra route");
+    let pr_polls = |requests: &[wiremock::Request]| {
+        requests[before..]
+            .iter()
+            .filter(|r| r.url.path() == "/repos/owner/r/pulls/7")
+            .count()
+    };
+    let at_return = pr_polls(&fixture.server.received_requests().await.unwrap_or_default());
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    let after_wait = pr_polls(&fixture.server.received_requests().await.unwrap_or_default());
+    assert_eq!(
+        after_wait, at_return,
+        "merge watcher must not poll after the prep-failure return \
+         (at return: {at_return}, after 2.5s at a 1s interval: {after_wait})"
+    );
+}
+
+#[tokio::test]
+#[serial_test::serial]
 async fn oversized_diff_is_direct_skip() {
     // The remote's head commit carries a >1 MiB file, so the
     // merge-base diff exceeds the review budget: deterministically

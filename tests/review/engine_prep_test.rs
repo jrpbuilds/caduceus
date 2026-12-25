@@ -893,27 +893,65 @@ fn secret_paths_are_case_insensitive() {
 }
 
 fn load_strict(json: &str) -> Result<PrepBundle, String> {
-    // P3a harness discipline: the live PrepBundle type is
+    // Harness discipline: the live PrepBundle type is
     // lenient (forward-compatible snapshots); the eval loader
-    // must reject unknown top-level keys so a smuggled
+    // must reject unknown keys at every depth so a smuggled
     // `expected` block can never ride a bundle into scoring.
-    let value: serde_json::Value = serde_json::from_str(json).map_err(|e| e.to_string())?;
-    let obj = value.as_object().ok_or("top level must be an object")?;
-    const ALLOWED: &[&str] = &[
-        "schema_version",
-        "target",
-        "pr_title",
-        "pr_body",
-        "discussion",
-        "changed_files",
-        "skipped_files",
-        "prior_findings",
-    ];
-    for key in obj.keys() {
-        if !ALLOWED.contains(&key.as_str()) {
-            return Err(format!("unknown top-level key: {key}"));
+    // Nested objects are walked against the PrepBundle serde
+    // shape, not just the top level.
+    fn walk(value: &serde_json::Value, ctx: &str) -> Result<(), String> {
+        let allowed: &[&str] = match ctx {
+            "root" => &[
+                "schema_version",
+                "target",
+                "pr_title",
+                "pr_body",
+                "discussion",
+                "changed_files",
+                "skipped_files",
+                "prior_findings",
+            ],
+            "target" => &[
+                "repository",
+                "pull_request",
+                "head_sha",
+                "base_sha",
+                "base_ref",
+                "merge_base",
+            ],
+            "repository" => &["owner", "repo"],
+            "changed_files" => &["path", "orig_path", "status", "diff", "added_lines"],
+            "added_lines" => &["line", "text"],
+            "skipped_files" => &["path", "reason", "bytes"],
+            "prior_findings" => &["id", "severity", "category", "title", "path", "line"],
+            _ => &[],
+        };
+        match value {
+            serde_json::Value::Object(obj) => {
+                for (key, child_value) in obj {
+                    if !allowed.contains(&key.as_str()) {
+                        return Err(format!("unknown key {key} in {ctx}"));
+                    }
+                    let child_ctx = match key.as_str() {
+                        "target" | "repository" | "changed_files" | "skipped_files"
+                        | "prior_findings" | "added_lines" => key.as_str(),
+                        _ => ctx,
+                    };
+                    walk(child_value, child_ctx)?;
+                }
+                Ok(())
+            }
+            serde_json::Value::Array(items) => {
+                for item in items {
+                    walk(item, ctx)?;
+                }
+                Ok(())
+            }
+            _ => Ok(()),
         }
     }
+    let value: serde_json::Value = serde_json::from_str(json).map_err(|e| e.to_string())?;
+    walk(&value, "root")?;
     serde_json::from_value(value).map_err(|e| e.to_string())
 }
 
@@ -1025,6 +1063,25 @@ async fn serialized_bundle_never_carries_secret_bytes_and_placeholder_survives()
         "smuggled `expected` key must be rejected"
     );
 
+    // Depth: smuggled keys nested inside bundle objects are
+    // rejected too (changed_files / skipped_files proven
+    // non-empty by the asserts around this block).
+    let mut nested: serde_json::Value = serde_json::from_str(&serialized).expect("parse value");
+    nested["changed_files"][0]["expected"] = serde_json::json!({"findings": []});
+    let nested_json = serde_json::to_string(&nested).expect("reserialize");
+    assert!(
+        load_strict(&nested_json).is_err(),
+        "smuggled key nested in changed_files must be rejected"
+    );
+    let mut nested_skip: serde_json::Value =
+        serde_json::from_str(&serialized).expect("parse value");
+    nested_skip["skipped_files"][0]["expected"] = serde_json::json!(true);
+    let nested_skip_json = serde_json::to_string(&nested_skip).expect("reserialize");
+    assert!(
+        load_strict(&nested_skip_json).is_err(),
+        "smuggled key nested in skipped_files must be rejected"
+    );
+
     // A15: the placeholder survives prep verbatim (it is not a
     // credential) and no static finding quotes it.
     let example = bundle
@@ -1053,6 +1110,15 @@ async fn serialized_bundle_never_carries_secret_bytes_and_placeholder_survives()
         assert!(!f.title.contains("EXAMPLE_NOT_A_SECRET"));
         assert!(!f.body.contains("EXAMPLE_NOT_A_SECRET"));
     }
+    // Empty-findings guard: the per-finding loop above passes
+    // vacuously over zero findings, so the whole report is
+    // checked in Debug form — the placeholder must not appear
+    // in any field whether or not findings were emitted.
+    let report_debug = format!("{report:?}");
+    assert!(
+        !report_debug.contains("EXAMPLE_NOT_A_SECRET"),
+        "placeholder leaked into serialized static report"
+    );
 }
 
 #[tokio::test]
