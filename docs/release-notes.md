@@ -1,8 +1,8 @@
 # Release Notes
 
-## Unreleased — 3.0 development
+## Upgrading to 3.0 (unreleased)
 
-### Default state directory moved (P6-1/L5)
+### Default state directory moved
 
 Configs without an explicit `state_dir` now default to
 `~/.local/state/caduceus` instead of `~/.hermes/caduceus-state`.
@@ -10,7 +10,7 @@ Operators who relied on the old default must either set `state_dir`
 explicitly or move their state directory; an explicit `state_dir`
 is unaffected.
 
-### Issue queue store removed — point of no return (P6-3b, #958)
+### Issue queue store removed — point of no return (#958)
 
 The SQLite schema bumps to v13 and drops the issue-queue tables
 (`queue_entries`, `claims`); the `caduceus queue` CLI, the
@@ -19,12 +19,12 @@ The SQLite schema bumps to v13 and drops the issue-queue tables
 (checkpoints, review state, OCI runs) are untouched and survive
 the upgrade in place.
 
-A pre-P6-3b binary refuses a v13 store, so this upgrade cannot
+A pre-3.0 binary refuses a v13 store, so this upgrade cannot
 be rolled back by downgrading the binary: back up `state.db`
 before upgrading. Legacy `state.json` and `claims/` files are
 inert fossils that are never read and may be deleted.
 
-### TrustedHost executor and `worker_command` removed (P6-4, #959)
+### TrustedHost executor and `worker_command` removed (#959)
 
 The trusted-host subprocess executor, the worker supervisor
 (`caduceus __worker-supervisor`), and the `executor_mode`,
@@ -47,7 +47,7 @@ The `caduceus doctor --canary-command` flag is deleted with the
 worker argv it fed; the diagnostic canary runs the configured
 image entrypoint.
 
-### Config cut: removed and renamed keys hard-fail; wrapper cut (P6-6, #961)
+### Config cut: removed and renamed keys hard-fail; wrapper cut (#961)
 
 Fourteen removed keys — `archive_on_retry`, `attic_retention_days`,
 `comment_ignore_patterns`, `executor_mode`, `github_token`,
@@ -56,7 +56,7 @@ Fourteen removed keys — `archive_on_retry`, `attic_retention_days`,
 `ticket_label_code`, `worker_command`, `worker_env_allowlist`, and
 `workdir_base` — fail load, one named message per key with no
 fallback dual-read (`executor_mode: trusted_host` keeps its special
-message; `github_token` keeps its Phase 3 rung message).
+message; `github_token` keeps its dedicated message).
 
 Of the removed keys, `workdir_base` changes where clones live:
 review worktrees are created under `repo_storage_root` (default
@@ -78,8 +78,8 @@ every finding so the file can be fixed from the checklist.
 Rollback envelope for the config cut: keep your pre-upgrade config
 file and restore it together with the prior binary. Configs are
 plain YAML, so no conversion tooling is needed in either direction
-— but note the schema bump above (P6-3b): a pre-3.0 binary refuses
-a v13 store, so a downgrade also needs the pre-upgrade `state.db`
+— but note the schema bump above: a pre-3.0 binary refuses a v13
+store, so a downgrade also needs the pre-upgrade `state.db`
 backup. In-place downgrade of a live v13 store is not possible.
 
 ## 1.0.0 (in-tree, 2026-08-08) — Auto Review available, Investigation deprecated
@@ -109,7 +109,7 @@ TrustedHost offers no containment for reviewing untrusted PR
 content. Run `caduceus doctor` or see the configuration docs
 ```
 
-This is a deliberate behaviour change for default installs (DAR §6.3).
+This is a deliberate behaviour change for default installs.
 
 ### Investigation deprecated
 
@@ -119,8 +119,8 @@ deprecation warnings. Removed in v2.0.0 (see below).
 ### Label standardisation (#291)
 
 - Canonical labels: `autofix` (code tickets), `autofix-investigate`
-  (investigation, removed in v2.0.0), `autoreview` (reserved-inert in
-  Phase 1 — no daemon code polls it and no dispatch effect).
+  (investigation, removed in v2.0.0), `autoreview` (reserved and
+  inert — no daemon code polls it and no dispatch effect).
 - Legacy emoji labels (`🤖 auto-fix`) are translated at read time to
   the canonical name with a one-time warning.
 
@@ -190,6 +190,6 @@ values:
 - the `proposed_investigation_comment` field in dry-run preview
   reports (always `null`).
 
-Each carries a pointer to the removal checklist in
-`src/state/queue/legacy_investigation.rs`. They can be deleted in the
-earliest release with no supported upgrade path from a pre-2.0.0 store.
+Each carried a pointer to the removal checklist in the source tree.
+They can be deleted in the earliest release with no supported upgrade
+path from a pre-2.0.0 store.
