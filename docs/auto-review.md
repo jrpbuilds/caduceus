@@ -1,74 +1,203 @@
 # Auto Review
 
-Auto Review is Caduceus's PR review half. The daemon polls watched repositories
-for open pull requests, detects new head revisions, and runs each one through an
-isolated, read-only OCI worker. The result is a structured PASS/FAIL verdict
-published as a single sticky PR comment — one comment per PR, updated in place
-as the PR evolves.
+Caduceus 3.0 is a standalone, pull-only PR review daemon. Each tick polls watched repositories for
+open pull requests, runs new head revisions through a multi-lane LLM finder and blinded verifier,
+and publishes an idempotent sticky PR comment plus an advisory `caduceus-review` Check Run.
 
-Module map and tick placement:
-[docs/architecture/auto-review.md](architecture/auto-review.md).
+- Full key and default tables: [configuration.md](configuration.md)
+- Daemon/service operations: [operations.md](operations.md)
+- State repair and stuck-review recovery: [recovery.md](recovery.md)
+- CLI flags and exit codes: [cli.md](cli.md)
+- Module map and tick order: [architecture/auto-review.md](architecture/auto-review.md)
 
 ## What Auto Review does
 
-- Monitors PRs in `watched_repos` through the existing cron tick.
-- Treats each previously unseen head revision as an immutable review unit —
-  identity is `repository + PR number + head SHA`.
-- Runs the review in a detached-HEAD worktree at the exact frozen revision,
-  using merge-base (three-dot) diff semantics — the PR's own changes, never the
-  base branch's drift.
-- Produces a structured verdict: PASS or FAIL, with findings rated Blocking,
-  Warning, or Suggestion, each carrying a title, body, optional path/line, and
-  remediation guidance.
-- Publishes one stable, idempotent sticky comment per PR, updated in place on
-  new revisions.
-- Re-reviews new revisions automatically; no manual trigger is needed.
-- Re-reviews the current head on demand when a trusted author comments
-  `/caduceus review` on the PR.
+- Polls open PRs in `watched_repos` (or repos discovered via GitHub App / token auth when empty).
+- Freezes each unseen head revision as an immutable review unit: `owner/repo + PR + head SHA`.
+- Computes merge-base (three-dot) diffs over the bare mirror (`in_process` default, or read-only
+  mirror mount in `oci`; opt-in forks run from a throwaway quarantine clone).
+- Runs three parallel finder lanes (`core/correctness`, `core/security`, `core/performance`),
+  deduplicates candidates, and re-judges them with a blinded verifier to produce a structured
+  `PASS` or `FAIL` verdict with `Blocking`, `Warning`, or `Suggestion` findings.
+- Publishes one sticky comment per PR (`<!-- caduceus-auto-review -->`) and, under GitHub App auth
+  on non-fork PRs, an advisory `caduceus-review` Check Run.
+- Re-reviews new head SHAs automatically and re-reviews the current head on demand when a trusted
+  author comments `/caduceus review`.
 
-What it does **not** do: no inline review comments, no auto-merge, no
-coalescing of intermediate revisions (every admitted SHA is reviewed). It
-**does** read GitHub's combined commit status and check-runs APIs to gate
-admission when `require_ci_pass` is on (the default).
+What it does **not** do: no inline diff comments, no auto-merge, no coalescing of intermediate
+revisions (every admitted SHA is reviewed), and no webhook listener. Review dispatch is controlled
+strictly by presence of the `review:` block; the `autoreview` GitHub label is reserved and inert.
 
 ## Enabling Auto Review
 
-Auto Review runs on the `in_process` engine by default — no `sandbox:` block
-is required. Opt in to the containerized worker with `review.engine: oci`;
-that path requires a `sandbox:` block, like this:
+Auto Review defaults to `review.engine: in_process`, which runs directly inside the daemon tick
+over the bare mirror and requires **no `sandbox:` block**. LLM provider settings for `in_process`
+are strictly environment variables — a YAML `llm:` block is rejected at load.
+
+### Default engine (`in_process`)
 
 ```yaml
-sandbox:
-  image: registry.example.com/caduceus-worker@sha256:<64-hex-digest>
-  # ... other sandbox fields: see the Config reference below
+# ~/.config/caduceus/config.yaml (flat 3.0 YAML — no caduceus: wrapper)
+watched_repos:
+  - owner/repo
 review:
-  engine: oci
-  publication_mode: update  # presence of this block enables review (default)
-  # require_ci_pass: true   # default — omit; false also admits known-red heads
-  # tool_batching: false    # default — omit; true enables concurrent batched tool execution (execution-only); not yet effective on the OCI worker path
-  # checks_enabled: true    # default — omit; false disables the advisory Check Run (sticky comment unaffected)
-  # token_ceiling: 6000000  # default (3000000 under budget_preset: frugal) — omit for the best experience; launch-point ceiling on tokens per review; an explicit value always wins over the preset default
-  # budget_preset: recommended  # recommended (default) | frugal | expert — scales the finder loop's bucket walls; frugal is geometry-preserving (rounds max(0.6×bucket, 30), tokens/calls scaled by the same ratio)
-  # limits:  # expert only — per-field loop budget overrides; a limits block without budget_preset: expert is rejected at load
-  #   rounds: 96        # each present field replaces that bucket wall; absent fields keep the recommended wall; every value must be > 0
-  #   calls: 384
-  #   tool_bytes: 4194304
-  #   tokens: 5300000
-  # usd_ceiling: 2.50  # dollars per review — omit (default) for no USD ceiling; integer micro-USD accounting internally
-  # usd_rates:  # standard undiscounted manufacturer rates, required while usd_ceiling is set (see "USD ceiling and standard rates")
-  #   deepseek-flash-latest:
-  #     input: "0.30"        # $/Mtok decimal strings, non-negative, at most 9 fractional digits
-  #     cache_read: "0.006"
-  #     cache_write: "0.30"
-  #     output: "1.20"
+  instruction: "Focus on correctness, tests, and security."
 ```
 
-Before enabling `review.engine: oci`, run `caduceus doctor` to confirm OCI readiness.
+Export the gateway variables in the daemon environment (for example `/etc/caduceus/environment`):
 
-### Finder loop budgets by bucket
+```bash
+CADUCEUS_LLM_BASE_URL=https://api.example.com/v1   # any OpenAI-compatible gateway base
+CADUCEUS_LLM_MODEL=<finder-model-id>               # fast tool-calling model
+CADUCEUS_LLM_MODEL_VERIFIER=<verifier-model-id>    # optional; defaults to CADUCEUS_LLM_MODEL
+CADUCEUS_LLM_API_KEY=<gateway-api-key>
+```
 
-Each finder lane runs under the bucket its diff size selects
-(reviewable files / churn, both bounds must hold):
+Any OpenAI-compatible chat-completions endpoint works (direct OpenAI, Anthropic, or Gemini
+compatible endpoints, or gateways such as LiteLLM or OpenRouter). Pairing a fast tool-calling
+finder model with a distinct, stronger verifier model is recommended. Verify configuration and
+gateway capabilities with:
+
+```bash
+caduceus doctor --config-check
+caduceus doctor --llm-probe
+```
+
+Public gateway hosts must use `https://`; `http://` is permitted only for loopback and private/LAN
+hosts (see the host matrix in [cli.md](cli.md#doctor)). Model names are trimmed and validated at
+load (no interior whitespace/control characters, max 256 characters).
+
+### Containerized engine (`review.engine: oci`)
+
+Opt into container execution with `review.engine: oci`. A `sandbox:` section with a digest-pinned
+`sandbox.image` (`name@sha256:<64-hex>`) is required only when `review.engine: oci` is selected
+(or when no `review:` block is present at all).
+
+```yaml
+watched_repos:
+  - owner/repo
+sandbox:
+  engine: docker                                   # docker | podman
+  image: ghcr.io/jrpbuilds/caduceus-worker@sha256:<64-hex-digest>
+  network: unrestricted                            # isolated bridge for LLM egress (never host)
+  base_url: https://api.example.com/v1
+  model: <finder-model-id>
+  verifier_model: <verifier-model-id>              # optional; falls back to sandbox.model
+  pass_env:
+    - CADUCEUS_WORKER_LLM_API_KEY
+review:
+  engine: oci
+```
+
+Run `caduceus doctor` to confirm OCI readiness before enabling `review.engine: oci`. Full
+`sandbox:` and `review:` key tables live in [configuration.md](configuration.md).
+
+### OCI worker mode
+
+In `oci` mode the daemon runs `caduceus worker-run` inside the container. The host writes a JSON
+input envelope (`CADUCEUS_INPUT_PATH`: prep bundle, forbidden strings, instruction, budgets,
+merge-base/head SHAs, resolved model names, dispatch `run_id`) and mounts the bare mirror read-only
+at `CADUCEUS_REPO_PATH`. The worker reads `CADUCEUS_SANDBOX_MODEL`, `CADUCEUS_SANDBOX_BASE_URL`,
+optional `CADUCEUS_SANDBOX_VERIFIER_MODEL`, and `CADUCEUS_WORKER_LLM_API_KEY`, runs the same review
+engine, and writes the output envelope (`run_id` and `head_sha` echoed) to `CADUCEUS_RESULT_PATH`.
+Missing env vars, invalid envelopes, or env/envelope model mismatches fail loudly. GitHub
+credentials, daemon config, and the state database never enter the container.
+
+- **Key resolution and residual risk:** when `CADUCEUS_WORKER_LLM_API_KEY` is listed in
+  `sandbox.pass_env`, a set `CADUCEUS_WORKER_LLM_API_KEY` wins; if unset or empty, the resolver
+  copies the daemon's `CADUCEUS_LLM_API_KEY` into the mode-`0600` container env file (deleted after
+  container create; never placed in argv). Load refuses only when both are unset or empty. Using
+  one shared key means a compromised worker can spend the host key's budget and share its quota;
+  set a dedicated `CADUCEUS_WORKER_LLM_API_KEY` with separate spend limits when isolation matters.
+- **Redaction parity delta:** `in_process` scrubs the exact configured LLM key from tool results
+  before sending them to the model. Inside `worker-run`, the daemon's redaction secret is not
+  injected (`secret: None`), so exact-value tool-result redaction does not run in-container;
+  credential-pattern masking still runs in-container and findings scrubbing runs host-side at
+  intake. Run the container under its own user/profile rather than sharing a host UID.
+- **Digest-pin trust model:** `sandbox.image` requires an immutable `@sha256:` digest, verified
+  against the pulled image's repository digest and host architecture before execution. No
+  cosign/Sigstore signature check exists, so obtain digests out-of-band (for example from release
+  notes) and update or roll back by changing the pin. Container isolation proofs are documented in
+  [certification/oci-certification.md](certification/oci-certification.md).
+
+## Discovery, CI gate, and re-reviews
+
+### Eligibility and skip events
+
+A PR is admitted only when it is open, non-draft (unless `review.draft_pull_requests: true`), has
+an unseen head SHA, is not a fork (unless the base repo is listed in
+`review.fork_policy.allow_fork_prs` — see [fork-trust-posture.md](security/fork-trust-posture.md)),
+and passes the CI gate. Ineligible PRs emit structured skip events:
+
+| Condition | Event |
+|---|---|
+| Draft PR | `review_skipped_draft` |
+| Fork PR not in `allow_fork_prs` | `review_skipped_fork_unsupported` |
+| Already-reviewed or queued SHA | `review_skipped_already_complete` |
+| Known-red CI on base repo | `review_skipped_ci_failed` |
+| Closed or merged PR | Never admitted |
+
+### CI gate (`require_ci_pass`)
+
+With `review.require_ci_pass: true` (default), discovery checks combined commit status and check
+runs on the **watched base repo**:
+
+- **Known-red CI:** recorded as a durable CI rejection and skipped (`review_skipped_ci_failed`).
+  Optional check failures also count as failures.
+- **Auto-readmission on rerun:** later polls automatically re-check recorded CI rejections. Once
+  the same head SHA's CI is no longer failing (green, pending, or absent), the rejection is cleared
+  and the SHA is admitted automatically — no new commit or `/caduceus review` comment is needed.
+- **Pending or absent CI:** admitted immediately so fast-merged PRs are not missed. Fork CI that
+  exists only on the fork repo appears absent on the base repo and admits immediately.
+- **Ambiguous CI payloads:** unrecognized states or incomplete rollups defer fail-closed and
+  re-evaluate on the next poll without recording a failure.
+
+Set `review.require_ci_pass: false` to admit known-red heads too.
+
+### Concurrency and admission budget
+
+Three top-level knobs bound review throughput (all review-only):
+
+- `max_reviews_per_tick` (default `worker_parallelism × 4`, `0` = unbounded) caps admissions per
+  tick.
+- `worker_parallelism` (default `1`) caps concurrent review workers across all watched repos.
+- `per_repo_parallelism` (default `1`, must be `> 0`) caps concurrent distinct PR/revision reviews
+  for one repo within a tick process. Effective same-repo concurrency is
+  `min(global permits available, per_repo_parallelism)`. Raise both to parallelize one repo;
+  contended same-repo work requeues with retry backoff.
+
+Per-revision leases prevent the identical `(repo, pr, head_sha)` from running twice concurrently.
+Different revisions of the same PR may overlap; if an older revision finishes after a newer head
+was admitted, the monotonic generation guard suppresses stale publication.
+
+### Explicit re-review (`/caduceus review`)
+
+An allowlisted author can trigger a fresh review of the PR's current head SHA by commenting
+`/caduceus review` (configurable via `review.rerun_command`, must start with `/`) on its own line
+outside fenced code blocks (```` ``` ```` or `~~~`). Matching is case-insensitive and
+whitespace-tolerant.
+
+- Only logins in `feedback_author_allowlist` can trigger; an empty allowlist is fail-closed
+  (`review_rerun_skipped_untrusted`). Bot comments are always ignored (`review_rerun_skipped_bot`),
+  even if listed.
+- Each trigger comment fires once and appends a new generation for the current head SHA.
+- While a review is `InProgress`, a new trigger skips (`review_rerun_skipped_in_progress`) rather
+  than aborting the active run and fires once the active review completes.
+
+### Cancel on merge (`cancel_if_merged`)
+
+With `review.cancel_if_merged: true` (default), a PR that merges after admission is cancelled at
+pre-dispatch (`review_skipped_pr_gone`), in flight via a run-scoped watcher polling every
+`review.merge_poll_interval_seconds` (default `30`, emitting `review_cancelled_pr_merged`), or at
+finalize (`review_skipped_pr_merged`, setting `last_publish_error: merged` while keeping the queue
+phase `Done`). Set `review.cancel_if_merged: false` to publish even if the PR merges mid-run.
+
+## Finder-loop budgets and USD ceilings
+
+### Buckets, presets, and tool batching
+
+Each finder lane selects a budget bucket by diff size (reviewable files and churn; both bounds must
+hold):
 
 | Bucket | Files | Churn | Rounds | Calls | Tool bytes | Token wall | Diet keys |
 |---|---|---|---|---|---|---|---|
@@ -77,967 +206,139 @@ Each finder lane runs under the bucket its diff size selects
 | B2 large | ≤60 | ≤6,000 | 72 | 288 | 4 MiB | 4,000,000 | 10 |
 | B3 heavy | above B2 | above B2 | 96 | 384 | 4 MiB | 5,300,000 | 12 |
 
-Token walls are sized as `rounds × measured tok/round p95 +
-final-pass p95 (~32k)`, rounded to the nearest 100k (rate:
-54,472 tok/round from the Dec 2026 v8 capture refresh), so
-the rounds budget stays reachable at the measured burn
-rate within a lane; multi-lane reviews share the 6M token
-ceiling, which can bind in aggregate before the summed
-lane walls when several lanes burn hot at once. Lanes
-burning faster than p95 meet the token wall first. A lane that exhausts any budget finishes through a
-single forced-final pass over what it has already found;
-candidates emitted before a lane dies are salvaged into
-the published outcome flagged lane-unavailable (provisional,
-gate-off). The `frugal` preset scales rounds/calls/tokens
-by the same effective ratio (rounds ×0.6, floored at 30);
-`expert` limits replace individual fields. B2/B3 walls are
-provisional — derived from the pooled rate, with no
-bucket-stratified captures yet — and are revisited at
-≥20-lane refreshes.
-
-### OCI worker mode (`worker-run`)
-
-The review engine runs inside the
-sandbox container as `caduceus worker-run` (OCI slice 2/5).
-The binary reads a host-written input envelope
-(`CADUCEUS_INPUT_PATH`: prep bundle, voice forbidden-strings,
-instruction, budgets as seconds/`max_tokens`, merge-base/head
-SHAs, resolved model strings, dispatch `run_id`), builds its
-LLM config from the stanza env vars (`CADUCEUS_SANDBOX_MODEL`,
-`CADUCEUS_SANDBOX_BASE_URL`, optional
-`CADUCEUS_SANDBOX_VERIFIER_MODEL`) plus the dedicated worker
-key `CADUCEUS_WORKER_LLM_API_KEY`, runs the same engine over
-the read-only mirror checkout at `CADUCEUS_REPO_PATH`, and
-writes the output envelope (`schema_version`, `run_id` +
-`head_sha` echo, result, capture) to `CADUCEUS_RESULT_PATH`.
-
-Every missing required env var (paths, model, base URL,
-worker key), every missing envelope field, and every
-env/envelope model disagreement fails the run loudly
-(non-zero exit, stderr naming the variable or field). The
-only silent fallback is the optional verifier-model var,
-which resolves to the model when unset or blank. The
-GitHub credential, state database, and daemon config never
-enter the container.
-
-One key is enough. The worker slot resolves from the daemon
-process environment (for example a systemd
-`EnvironmentFile`) via the same-name `sandbox.pass_env` leg
-(`pass_env: ["CADUCEUS_WORKER_LLM_API_KEY"]`): when
-`CADUCEUS_WORKER_LLM_API_KEY` is set there, that dedicated
-value wins; when it is unset (or empty), the resolver copies
-the daemon's host `CADUCEUS_LLM_API_KEY` value into the
-worker slot instead. The copy travels the unchanged env-file
-delivery — under the worker name only, in the mode-`0600` env
-file (run dir mode `0700`) that is deleted after container
-create; no key value ever appears in argv. Load refuses only
-when `pass_env` names the worker key and BOTH daemon values
-are unset or empty. The refusal reads `sandbox.pass_env
-CADUCEUS_WORKER_LLM_API_KEY requires
-CADUCEUS_WORKER_LLM_API_KEY or CADUCEUS_LLM_API_KEY to be set
-in the daemon environment`. Equal worker/host values load
-normally (the former distinct-key refusal is removed), as do
-a distinct dedicated worker key and configs without the
-worker key in `pass_env`.
-
-Residual risk, stated plainly: with one shared key the
-container holds the host credential, so anything running in
-the worker that exfiltrates the environment can spend the
-host key's budget, and worker spend is attributed to that
-same key (no separate worker budget or quota). Set a
-distinct dedicated `CADUCEUS_WORKER_LLM_API_KEY` with its own
-spend/quota limits when that isolation matters; it is
-honoured whenever present.
-
-Redaction parity delta (C1, omit-and-disclose): in-process,
-tool results are scrubbed of the configured LLM key before
-they reach the model. In OCI mode the daemon's redaction
-secret is not registered inside the worker (the worker
-engine runs with `secret: None` under C1), so exact-value
-redaction does not apply inside the worker even when the
-worker slot carries the host key value; the secret-independent
-credential-pattern layer does run in-container and masks
-credential-shaped values in both modes (#775). Findings-side
-scrubbing still runs host-side at result intake/persist.
-Treat anything the finder reads in OCI mode as model-visible
-unless it matches a known credential shape.
-
-Env vars are visible to same-uid processes via
-`/proc/<pid>/environ`; give the container its own user/profile
-rather than sharing the host account (see
-`docs/spec/caduceus-3.md`).
-
-**Image trust model: the digest pin is the trust anchor.** The
-`sandbox.image` reference must be pinned by digest
-(`name@sha256:<64-hex>`); a reference without `@sha256:` is refused
-at config load, so a mutable tag alone can never select the worker
-image. When the image is acquired, the daemon verifies that the
-image carries a repository digest matching your pin (and that its
-architecture matches the host) and fails readiness on a mismatch —
-the acquired image is never run unverified. That digest equality
-check is the *entire* trust model: **no signature verification
-exists** (no cosign/Sigstore or equivalent), so a pin guarantees
-you run exactly the content that digest names, and nothing about
-who produced it. The trust decision therefore happens when you
-choose the digest: source it out-of-band from a channel you trust
-independently of the pull itself (for example the publisher's
-release notes or a signed checksum listing), and update the pin
-deliberately in config when you intend to move — never pin a
-digest you only saw in the registry listing you are about to pull
-from. Rollback is re-pinning the previous digest. The pull policy
-(`sandbox.pull_policy`, default `if_missing`) only controls when
-the registry is contacted; every path still verifies against the
-pin.
-
-### When a sandbox block is required
-
-A `sandbox:` section with a valid `sandbox.image` (`name@sha256:<64 hex>`,
-digest-pinned) is required only when `review.engine: oci` is selected — or
-when no `review:` block is present at all; config load fails without one.
-The default `in_process` engine never executes the sandbox worker and needs
-no `sandbox:` section. Legacy `executor_mode` / `worker_command` keys from 2.x
-configs fail load with a named migration message (`caduceus doctor
---config-check` lists them).
-
-## How reviews are discovered and run
-
-PR polling is a step inside the existing daemon tick, between issue polling and
-the queue drain.
-
-### Eligibility
-
-A PR is admitted for review only when **all** of the following hold:
-
-- The PR is open.
-- The PR is not a draft, unless `draft_pull_requests: true` is set.
-- The head SHA has not been reviewed before, is not already queued, and is
-  not recorded as CI-failed (when `require_ci_pass` is on).
-- The PR is not a fork, unless the base repo is listed in
-  `review.fork_policy.allow_fork_prs`. Allowed forks are reviewed through a
-  per-PR quarantine clone — a throwaway clone that is never a second remote on
-  the persistent mirror; see
-  [docs/security/fork-trust-posture.md](security/fork-trust-posture.md).
-- With `require_ci_pass: true` (the default): a head SHA whose combined
-  commit status + check runs on the **watched base repo** are already known
-  failing is skipped durably. Pending or absent CI admits immediately —
-  waiting for a green observation loses PRs merged inside that window.
-
-When a PR does not qualify, the daemon emits a structured skip event rather than
-silently ignoring it:
-
-| Condition | Event |
-|---|---|
-| Draft PR | `review_skipped_draft` |
-| Fork PR (not in `allow_fork_prs`) | `review_skipped_fork_unsupported` |
-| Already-reviewed / queued / CI-failed SHA | `review_skipped_already_complete` |
-| CI failed (first sight) | `review_skipped_ci_failed` |
-| Closed or merged PR | Never admitted |
-
-### CI gate limits (v1)
-
-- Pending CI admits on first sight, so a head whose CI later fails may
-  already be reviewed. A PR merged before the first poll after it leaves
-  draft still gets no review (closed/merged rows are never admitted), and
-  `cancel_if_merged` (default) suppresses a review whose PR merges mid-run.
-- Ambiguous CI payloads (unrecognized states/conclusions, envelopes
-  claiming unseen checks) defer admission fail-closed and re-evaluate on
-  the next poll; they are never recorded as failures.
-- A green re-run of a previously failed SHA (same commit) is not auto-admitted;
-  use `/caduceus review` or push a new head.
-- Optional check failures block (no required-checks-only filter).
-- Fork CI that exists only on the head repository looks like no CI and is
-  admitted (the gate queries the watched base repo only).
-- If a poll lands before GitHub has registered any check, both counts are 0 and
-  the SHA is admitted; a later red result does not cancel that run.
-
-### Admission budget
-
-`max_reviews_per_tick` (top-level config, default `worker_parallelism × 4`) caps
-how many reviews a single tick will admit. `0` means unbounded. This prevents
-one busy repository from flooding the shared worker pool.
-
-### Concurrency: two independent knobs
-
-Two top-level settings bound how much runs at once:
-
-- `worker_parallelism` (default `1`) — the global worker-pool size:
-  the maximum number of workers in flight across **all** watched
-  repos (issue fixes and reviews share the pool).
-- `per_repo_parallelism` (default `1`) — the maximum number of
-  concurrent workers for **one** repository **within a single tick
-  process**, counting distinct targets (distinct PR revisions, or
-  distinct issues). The global semaphore has the same
-  per-process scope; the host-wide lease excludes only the
-  identical target. Overlapping tick processes sharing one state
-  dir therefore each apply their own caps, so host-wide same-repo
-  concurrency can reach the cap × the number of overlapping
-  processes (in the normal one-daemon deployment there is one).
-
-The effective same-repo concurrency per tick process is
-`min(global permits available, per_repo_parallelism)`. Raising
-`worker_parallelism` alone widens execution across repositories
-but does **not** parallelize a single repo: at the default
-`per_repo_parallelism: 1` the one-worker-per-repo bound still
-holds — contended same-repo admissions defer via the requeue
-path (default backoff 300s) instead of waiting in-tick. For a
-single-repo watch, raise both — e.g. `worker_parallelism: 4` with
-`per_repo_parallelism: 4` allows up to four same-repo reviews
-(distinct PRs/revisions) to overlap. The identical PR revision
-is never executed twice concurrently at any setting
-(per-revision lease exclusion), so a duplicate admission for a
-running revision is requeued rather than run in parallel.
-Successive revisions of the same PR are distinct targets and may
-overlap; if the older run finishes after the newer head was
-admitted, its publish is suppressed by the generation guard —
-one wasted worker run, never a stale sticky comment.
-
-`per_repo_parallelism` must be `> 0`; `0` fails config load.
-
-### Revision-triggered re-review
-
-When a PR pushes a new head SHA, the next poll discovers it and admits a new
-review. The old review against the old SHA stays valid and finalizable; the new
-review is a separate run. The head SHA is frozen at discovery and never
-re-resolved.
-
-### Explicit re-review via a trusted comment
-
-An allowlisted author can request a re-review of the current head SHA by
-commenting the trigger command on the PR:
-
-```text
-/caduceus review
-```
-
-- The default command is `/caduceus review`; configure
-  `review.rerun_command` to change it. Matching is case-insensitive and
-  whitespace-tolerant, but the command must be its own line — `/caduceus review`
-  inside a longer sentence does **not** match, and a line inside a fenced code
-  block (```` ``` ```` or `~~~`) is ignored.
-- Only authors on the top-level `feedback_author_allowlist` can trigger. An
-  untrusted author's trigger is ignored and recorded as
-  `review_rerun_skipped_untrusted`; with an empty allowlist no trigger is ever
-  accepted (fail-closed).
-- Bot-authored comments never trigger a re-review, even if the bot
-  login is on the allowlist: a bot trigger is ignored and recorded
-  as `review_rerun_skipped_bot` (S3.4b rerun-trust exclusion).
-- A trusted trigger enqueues an explicit re-review of the PR's **current** head
-  SHA — even if that SHA was already reviewed. Each explicit run appends its own
-  history row for the same SHA; no schema change is involved. Each trigger
-  comment fires **exactly once**: once a review has been queued for it, the same
-  comment is ignored on later polls (`skipped_no_trigger`), so a persistent
-  comment cannot re-enqueue the same review every tick. Posting a **new**
-  trigger comment starts a new review.
-- While a review is already running (`InProgress`), a fresh trigger is skipped
-  with `review_rerun_skipped_in_progress` instead of replacing the active run —
-  the request fires once the current review finishes. Re-running never abandons
-  a running review.
-- Polling never does this: automatic discovery still skips already-reviewed SHAs
-  with `review_skipped_already_complete`.
-
-### Draft behaviour
-
-By default, draft PRs are skipped with `review_skipped_draft`. Set
-`review.draft_pull_requests: true` to admit them.
-
-### Run and attempt semantics
-
-The queue entry owns execution attempts; `ReviewState` has no `attempt_count`
-field. Publication retries are separate from worker retries and are tracked on
-`ReviewState.publication_attempt_count`.
-
-## The review verdict and sticky comment
-
-### Verdict vs execution status
-
-These are intentionally distinct and must never be conflated in logs or operator
-reading:
-
-- **Execution status** (`Success` or `Failure`) — did the review execute? Drives
-  retry.
-- **Verdict** (`Pass` or `Fail`) — did the code pass? Drives publication only.
-
-A FAIL verdict is a successful execution; a FAILED status is an infrastructure
-failure. The CLI separates the two fields for the same reason (see
-[docs/cli.md](cli.md)).
-
-### Findings
-
-Each finding carries:
-
-- `severity`: `Blocking`, `Warning`, or `Suggestion`
-- `title`, `body`
-- Optional `path` (repo-relative, no leading `/`), `line` (1-based, requires a
-  path)
-- Optional `remediation`
-
-### Sticky comment
-
-One comment per PR, marked with `<!-- caduceus-auto-review -->`. The comment is
-updated in place on new revisions; superseded generations are suppressed by a
-monotonic publication guard so an older run can never overwrite a newer one.
-Re-publishing the same result is byte-identical (idempotency requirement).
-
-Re-reviews (generation 2 and later, `update` mode) prepend a `> [!IMPORTANT]`
-banner naming the new reviewed commit and the generation, so the update is
-visible without opening the comment's edit history.
-
-`review.engine` (`in_process` (default) | `oci`) selects which engine
-executes admitted reviews. `oci` is the shipped sandbox-worker path and is
-byte-identical to pre-Phase-1 behaviour. `in_process` (Caduceus 3.0 Phase 1)
-runs the static engine inside the daemon tick over the bare mirror — no
-worktree, no worker — and publishes native v2 rows labelled "Provisional: no
-verifier yet" until the Phase 2 gate lands. It requires `CADUCEUS_LLM_MODEL`
-and an explicit `CADUCEUS_LLM_BASE_URL` (no silent provider default) and
-needs no sandbox section. Which `http://` hosts are permitted for
-that base URL is the B10 host matrix in `docs/cli.md` (doctor
-section). An unknown value fails the config load. A present
-`CADUCEUS_LLM_MODEL` / `CADUCEUS_LLM_MODEL_VERIFIER` value is shape-checked
-at load: interior whitespace or control characters (values are trimmed
-first), or a length over 256 characters, fail the load (unset/blank
-remains legal at load and is enforced at engine entry).
-
-The recommended finder value, billed to Experiential Labs platform
-credits, is `deepseek-flash-latest` (included at $0 on Pro plans;
-pinned `deepseek-v4.1-flash-1214` is the runner-up if alias drift is
-unacceptable during calibration). This is operator-set env, not a code
-default (R04). The verifier value (`claude-haiku-5.5` where configured)
-is unchanged.
-
-`review.publication_mode` (`update` (default) | `new_comment` |
-`update_notify_on_change`) selects the re-review publication policy:
-
-| Mode | Re-review behaviour | Banner | History |
-|---|---|---|---|
-| `update` (default) | PATCHes the single sticky comment in place | shown | one comment ever |
-| `new_comment` | publishes a fresh comment per review generation | suppressed | every generation preserved |
-| `update_notify_on_change` | PATCHes the sticky like `update`, plus one fresh notify comment on first publication and whenever the verdict changes | shown | sticky current; verdict-flip moments preserved as notify comments |
-
-`update` keeps one sticky comment per PR, PATCHed on each re-review.
-`new_comment` publishes a fresh comment per review generation and never edits
-history — the full comment trail per re-review is kept.
-`update_notify_on_change` uses the `update` sticky machinery (banner
-included) and additionally posts one fresh comment — the full review body
-under a notify marker (`<!-- caduceus-auto-review-notify gen=N -->`) — only
-when the verdict differs from the previous generation's (first publication
-always notifies), so subscribers are woken exactly when the answer changes
-and same-verdict re-reviews stay silent edits. Markers are
-generation-tagged (`<!-- caduceus-auto-review gen=N -->`); untagged legacy
-comments parse as generation 0. Crash-heal and gone-state marker adoption stay
-exactly-once per generation in both lanes (byte-identical re-publication
-neither PATCHes nor re-notifies); marker search follows the comment list to
-its end without a page cap (exact-generation lookups search from the last
-page), so long-lived PRs cannot wedge publication. Switching modes is a
-config-only change in either direction: previously published comments are
-left untouched and the hybrid adopts the latest-generation comment as its
-sticky. An unknown value fails the config load.
-
-### Cancel on merge (default on)
-
-Closed or merged PRs are never admitted. When a PR merges **after** admission,
-`cancel_if_merged` (default `true`) cancels the review instead of posting a
-sticky comment:
-
-1. **Pre-dispatch** — if the PR is already merged when the claim fetches it,
-   quiet skip with `review_skipped_pr_gone` reason `merged`.
-2. **In-flight** — a run-scoped watcher polls GitHub every
-   `merge_poll_interval_seconds` (default `30`) and cancels only that worker's
-   child token on merge (`review_cancelled_pr_merged`). Sibling workers and the
-   tick are unaffected. Transport or API failures are fail-open (the run stays
-   up); the first failure and every tenth consecutive failure after that are
-   logged at warn so a permanently dead watcher is visible.
-3. **Finalize** — if the worker finished but the PR merged in the poll gap,
-   publication is skipped with `review_skipped_pr_merged` and
-   `last_publish_error: merged` (no comment HTTP).
-
-Set `review.cancel_if_merged: false` to restore the previous
-dispatch-run-and-publish-on-merge behaviour at all three stages.
-
-## Config reference
-
-All keys below are validated at load time; `deny_unknown_fields` is on both the
-top-level `Config` and the `ReviewConfig` block, so a typo'd key is a load
-failure, not a silent ignore.
-
-| Key (YAML) | Type | Default | Source | Notes |
-|---|---|---|---|---|
-| `review` | block | absent (disabled) | `src/infra/config/mod.rs:216` | Absent means disabled; no downstream code may read it |
-| `review.enabled` | — | removed | — | Dropped in 3.0; presence of the `review:` block enables review |
-| `review.instruction` | `string` | `""` (no section) | `ReviewConfig` | Operator instruction injected into the review prompt; empty renders no section |
-| `review.draft_pull_requests` | `bool` | `false` | `:222` | When `false`, drafts skip with `review_skipped_draft` |
-| `review.rerun_command` | `string` | `/caduceus review` | `:229` | Trusted-comment re-review trigger; must be non-empty and start with `/` |
-| `review.fork_policy.allow_fork_prs` | `list[string]` | `[]` | `:236, :279` | Per-repo opt-in for fork PRs; empty = fail-closed, no fork review |
-| `review.require_ci_pass` | `bool` | `true` | `:247` | Hold back heads with known-red CI; `false` admits red heads too |
-| `review.cancel_if_merged` | `bool` | `true` | `:251` | Cancel reviews whose PR merges; `false` restores publish-on-merge |
-| `review.show_spend` | `bool` | `false` | `ReviewConfig` | Publish the Spend & tokens footer on review comments and in the advisory Check Run summary (byte-identical from one shared renderer); default off keeps token/USD figures in logs and capture (the engine/tool-call provenance line always renders on the sticky) |
-| `review.tool_batching` | `bool` | `false` | `ReviewConfig` | Execute independent tool calls in one finder reply concurrently (execution-only; prompts, schemas, and budgets unchanged). Default off is the serial path; rollback is flipping this off. Note: the flag does not yet take effect on the OCI worker path — enabling is gated separately |
-| `review.checks_enabled` | `bool` | `true` | `ReviewConfig` | Publish the advisory `caduceus-review` Check Run alongside the sticky comment (App auth only; fork PRs excluded until the fork-create readout). Default on including an absent block; `false` is sticky-only and downgrade-safe. Independent of `publication_mode` |
-| `review.min_display_confidence` | `u64` percent (`0..=100`) | `40` | `ReviewConfig` | Display-only collapse: persisted findings below this confidence percent render inside one collapsed section at the end of the sticky (count + threshold percent in the heading; each finding still expandable with its exact confidence %). The default `40` (Medium and above) collapses nothing among gate-decided findings (the gate drops those below 40); rare gate-exempt rows below 40 collapse too, with count and expand retained. Raise to `70` for High only. No effect on gating, verdict, ranking, or persistence |
-| `review.merge_poll_interval_seconds` | `u64` | `30` | `:254` | In-flight merge-watcher poll interval; must be `> 0` |
-| `review.budget_preset` | enum | `recommended` | `BudgetPreset` | Per-review budget posture: `recommended` (default) is behaviour-identical to the pre-preset config; `frugal` scales the finder loop's bucket walls geometry-preserving (rounds `max(0.6×bucket, 30)`, tokens/calls by the same effective ratio, tool bytes unchanged) and defaults `token_ceiling` to `3000000`; `expert` keeps the recommended walls and honours `review.limits`. Any other value is a hard config error at load |
-| `review.limits` | block | absent (no overrides) | `ExpertLimits` | Expert per-field loop-budget overrides (`rounds`/`calls`/`tool_bytes`: `usize`, `tokens`: `u64`); each present field replaces that bucket wall, absent fields keep the recommended wall. Present without `budget_preset: expert` is rejected at load; every value must be `> 0` |
-| `review.token_ceiling` | `u64` | `6000000` (`3000000` under `budget_preset: frugal`) | `DEFAULT_TOKEN_CEILING` / `DEFAULT_TOKEN_CEILING_FRUGAL` | Per-review token ceiling, enforced at stage launch points; an explicit value always wins over the preset default. We recommend leaving this at the default for the best experience: the default is set high so reviews complete properly on projects of any size, and the ceiling only binds on a review whose lanes fail to converge. Enforcement: each finder lane's token wall is capped at this value, and once cumulative spend reaches it the verifier and synth stages are skipped rather than started; the published review then reports the ceiling and its partial coverage. A review never hard-fails mid-run because of this limit. Note the finder lanes run concurrently, so finder-stage spend can overshoot the ceiling before the cumulative check fires — lower it to bound worst-case per-review cost (at the extreme, e.g. `100000`, most reviews publish partial coverage); raise it if your reviews legitimately need more room (the per-review wall-clock limit still applies). Must be `> 0`; `0` is rejected at load |
-| `review.usd_ceiling` | decimal dollars | absent (no USD ceiling) | `:329` (`RawReviewConfig`) | Per-review USD ceiling in dollars (e.g. `2.50`); converted to integer micro-USD at load. Must be finite and `> 0`. Setting it requires a resolvable rate for both the finder and verifier models — a config `usd_rates` entry or a gateway-fetched card (see "USD ceiling and standard rates" / "Automatic rates sourcing") |
-| `review.usd_rates` | map of rate blocks | absent | `:336, :346` (`UsdRates`) | Standard undiscounted per-model rates in nano-USD per million tokens, keyed by the resolved model name (or LiteLLM proxy alias). Required for every leg declared here while `usd_ceiling` is set (undeclared models may resolve from the gateway pricing cache instead); `input`/`output` always required, `cache_read` required while the ceiling is set, `cache_write` defaults to the `input` rate and `reasoning` to the `output` rate when absent; optional `long_context` tier. Rates are parsed from plain non-negative decimal $/Mtok strings (≤9 fractional digits); zero is legal and declares a free model. See "USD ceiling and standard rates" |
-| `max_reviews_per_tick` | `u32` | `worker_parallelism × 4` | `:378` | Top-level; `0` = unbounded |
-| `worker_parallelism` | `u32` | `1` | `:415` | Top-level global pool permits (all repos, issues + reviews) |
-| `per_repo_parallelism` | `u32` | `1` | `:433` | Top-level per-repo cap **per tick process** (overlapping ticks multiply it host-wide); effective same-repo concurrency per process = `min(global permits available, per_repo_parallelism)`; must be `> 0` |
-| `state_backend` | `String` | `"json"` | `:319` | `"json"` or `"sqlite"`; review supports both |
-| `sandbox` | block | absent | `:136, :437` | Required unless the in-process review engine is selected |
-| `github_app` | block | absent | `GitHubAppConfig` | GitHub App installation-token auth. When present it takes precedence over the static token chain (`$CADUCEUS_GITHUB_TOKEN` → `$GITHUB_TOKEN` → `gh auth token`); a PEM load failure is a hard error with **no fallback** to a user PAT. The final `gh auth token` rung is deprecated: resolving through it logs a deprecation warning (Phase 3 slice S3.2a) — migrate to App config or `CADUCEUS_GITHUB_TOKEN`. A config still carrying a `github_token` value fails to load (rung deleted in Phase 3 slice S3.2b) — move the token to `CADUCEUS_GITHUB_TOKEN`. See "GitHub App authentication" under Troubleshooting |
-| `github_app.app_id` | `u64` | required | | GitHub App ID; must be `> 0` |
-| `github_app.private_key_path` / `github_app.private_key_env` | string | exactly one required | | PEM source: a `.pem` path on disk, or the name of the env var holding the PEM. Both set (or neither) is a load error. The env name must not be a denied credential name: the conventional `CADUCEUS_GITHUB_APP_PRIVATE_KEY` is hard-denied from worker environments like every credential name (`denied_name` authority, re-applied to every `sandbox.pass_env` entry at assembly) |
-| `github_app.installation_id` | `u64` | absent | | Installation pin (`> 0` when set): every repo uses this installation. Absent = resolve the installation per repo owner via the API (cached per owner) |
-
-### USD ceiling and standard rates
-
-`review.usd_ceiling` caps estimated per-review spend at a dollar budget
-alongside the token ceiling. Spend is **judged at standard manufacturer list
-rates** — the undiscounted rates you declare in `review.usd_rates` — so
-the ceiling means the same thing regardless of which provider or gateway
-routed the request: discounts, negotiated pricing, free tiers and BYOK fee
-pass-through never move the judged figure. Upstream-reported charges are kept
-as telemetry only.
-
-Judging precedence, highest first:
-
-1. an upstream-reported undiscounted inference cost, when the provider
-   reports one;
-2. the canonical token legs (uncached input, cache read/write, visible
-   output, reasoning) priced at your declared standard rates;
-3. a partial-legs estimate (observed legs priced at the same rates; the
-   unobserved legs are not invented);
-4. a totals-only fallback (reported prompt/completion totals, or total
-   tokens at the higher of the input/output rates);
-5. no usable usage at all: judged $0 and counted as missing coverage — the
-   published review carries a `USD ceiling: N response(s) reported no usable
-   usage (judged $0, missing coverage)` note whenever a ceiling is set, so
-   blind spend is never silent.
-
-Rate format: each `usd_rates` entry is keyed by the exact model name the
-review resolves (the LiteLLM proxy alias when routed through a proxy — see
-below) and holds decimal $/Mtok strings. `input` and `output` are always
-required; `cache_read` is required while `usd_ceiling` is set; `cache_write`
-defaults to the `input` rate and `reasoning` to the `output` rate. An optional
-`long_context` block (`threshold_tokens` required and `> 0`; any unset
-long-context leg defaults to the base card's rate for that leg) prices
-requests whose billable input
-reaches the threshold at the long-context tier. A rate of `"0"` is legal and
-declares a free model. Setting `usd_ceiling` without a resolvable rate for
-both the finder model (`llm.model`) and the verifier model
-(`llm.verifier_model`, falling back to the finder model) — from
-`usd_rates` below, the gateway pricing cache, or the models.dev
-registry — is a load error naming the unpriced model.
-
-#### Automatic rates sourcing (gateway fetch)
-
-When a USD ceiling is set, the daemon also sources standard rates from
-the gateway itself: at loop start it GETs the OpenAI-compatible
-models catalog (`{base}/v1/models`, or `{base}/models` when the base
-already ends in `/v1`) when the cache is missing or older than 24h
-(lazily, on the first tick that finds it stale; throttled after
-failures), with the same Bearer key as chat completions, and
-persists the returned per-model nano-USD cards to
-`<state_dir>/pricing-cache.json` (0600). If a stage model still
-does not resolve at load (no override, no cache card), load
-makes one startup fetch attempt before refusing, so a model
-swap needs no hand-written rates; per-tick refreshes are also
-applied to the running daemon's in-memory rates, not just
-persisted for the next restart. Resolution per model, at
-config load:
-
-1. your `usd_rates` entry (always wins, untouched);
-2. a fresh gateway fetch (cache age ≤ 24h);
-3. the models.dev registry (fetch age ≤ 7d; older is treated as
-   absent) — the fallback for routes whose `/models` carries no
-   pricing (LiteLLM proxy, direct OpenAI-compatible providers);
-4. a stale gateway cache (still binds — yesterday's list price beats
-   no price);
-5. unresolved.
-
-Gateway prices are the lead-route **list** prices: plan discounts bill
-less than judged, which is conservative for ceiling enforcement.
-Caduceus uses published list prices as-is; subscription billing
-differences are not modelled. A `null` or missing required
-pricing leg (`input`, `cached_input`, `output`) means *unknown* —
-that entry is skipped, never treated as free; the only free is an
-explicit gateway `0` (the `:free` promo spelling). `cache_write`
-is the one exception: `null`/missing retains the entry with the
-leg unset, priced as `input`. The catalog carries no
-reasoning/long-context legs; the defaults above absorb that
-(`reasoning` := `output`, `cache_write` := `input`), and a config
-override entry replaces the whole card when you need to pin a
-`long_context` tier. With `usd_ceiling` set and a stage model
-unresolvable from every source, load refuses naming the model; with
-the ceiling unset the daemon loads with a loud warning and the footer
-simply omits USD. `caduceus doctor` shows the per-model outcome
-(`override` / `fetched (<age> ago)` / `registry (<age> ago)` /
-`stale (<age> ago)` / `unresolved` / `not configured`) in its USD
-pricing rows.
-
-When the gateway itself prices nothing (LiteLLM proxy, direct
-providers), Caduceus falls back to the public
-[models.dev](https://models.dev) catalog: a keyless GET of
-`https://models.dev/api.json`, persisted to
-`<state_dir>/registry-pricing-cache.json` (0600, schema-versioned),
-refreshed at load/tick when older than 7d. Registry ids resolve by
-exact key or `canonical_model_id`, then vendor-scoped
-(`vendor/model`), then the explicit deployment-alias table, then
-bare id only when every provider carrying that id lists the same
-price — conflicting prices are ambiguous and count as unresolved,
-never guessed. A trailing `:free` tag resolves the base entry at
-its list price. A LiteLLM deployment **alias** that is not itself
-a registry model id resolves only when listed in the explicit
-alias table (currently `deepseek-flash-latest` →
-`deepseek-v4-flash`; an alias whose target is absent falls
-through to unresolved): with a ceiling set, load refuses naming
-an unlisted alias (declare it in `usd_rates` — the explicit
-door — or name the underlying model); doctor shows the row as
-`unresolved`. Registry prices are vendor
-list prices in USD per million tokens, converted to the same
-nano-USD cards; an all-zero registry entry is the only priced-free
-registry card.
-
-Time-varying pricing (peak/off-peak multipliers): declare the single
-**standard (base/off-peak) list rate** per model. Judging always uses that
-one rate, so a peak-hour review is judged at the base rate even if the wallet
-was charged double — the ceiling bounds standard-rate spend, not wallet spend.
-
-Required-fields summary per provider row (Tier 1 and Tier 2; the token-leg
-fields the client extracts — your rate entry must cover every leg the row
-can report):
-
-| Provider row | Legs reported | Rate entry must declare |
-|---|---|---|
-| Experiential (OpenAI-wire) | input (split uncached/cache-read/cache-write), output (visible + reasoning), `cost` charged witness | `input`, `output`, `cache_read` while ceiling set; `cache_write`/`reasoning` optional (default to `input`/`output`) |
-| OpenRouter (OpenAI-wire) | input/output totals (no cache detail in the standard shape), `cost`, `cost_details.upstream_inference_*` witnesses, `is_byok` | `input`, `output`, `cache_read` while ceiling set (priced at $0 for unreported cache legs) |
-| LiteLLM proxy (standard OpenAI-wire shape) | same standard shape as the underlying route; `response_cost` is charged telemetry only | automatic: models.dev registry fallback (underlying model id or `vendor/model`); key the entry by the proxy **alias** with the underlying model's standard rates when you declare `usd_rates` override |
-| DeepSeek direct (OpenAI-compat base `https://api.deepseek.com`) | input split miss/cache-read via `prompt_tokens_details.cached_tokens` (duplicated top-level as `prompt_cache_hit_tokens`/`prompt_cache_miss_tokens`), output incl. `reasoning_tokens` when present; no cache-write leg (implicit caching), no cost field — judged **Computed** when the reported legs reconcile against the total (cached detail present; the unreported write leg pins at zero by the identity), **Estimated** when they do not, at the declared card either way | `input` (cache-miss), `output`, `cache_read` (cache-hit) while ceiling set; key by the exact configured model id (`deepseek-flash`, `deepseek-v4-pro`) |
-| Z.ai direct (GLM, base `https://api.z.ai/api/paas/v4`) | trio plus optional `prompt_tokens_details.cached_tokens` (implicit context reuse); no reasoning count (thinking rides content), no cache-write leg, no cost field — judged **Computed** with cached detail present (reported legs reconcile; omitted legs pin at zero), **Estimated** without it (the prompt prices at the input rate, superset estimate) | `input`, `output`, `cache_read` (cached input) while ceiling set, declared even though reporting is intermittent; key by the exact configured model id (`glm-5.4`, `glm-5.3-flash`) |
-| Mistral direct (La Plateforme OpenAI-compat base `https://api.mistral.ai/openai/v1`, public preview) | trio plus `prompt_tokens_details.cached_tokens` when the compat base returns native detail (prompt incl. cached, 64-token blocks); `audio_tokens`/`service_tier` ignored; no reasoning count, no cache-write leg — judged **Computed** when detail is present and the reported legs reconcile, **Estimated** on the compat bare-trio shape (input-rate superset) | `input`, `output`, `cache_read` while ceiling set (10%-of-input standard where the model row shows no cached price); key by the exact configured model id (`mistral-large-latest`, …) and declare the card for your configured endpoint variant (Standard/Batch/Priority, regional) |
-| xAI direct (Grok, base `https://api.x.ai/v1`) | OpenAI names: prompt incl. `prompt_tokens_details.cached_tokens`, reasoning reported in `completion_tokens_details` either inside completion (subset) or outside it (disjoint — core reconciliation against `total_tokens` picks the reading that reconciles); no cache-write leg, no judged cost field (`usage.cost_in_usd_ticks` is billed-after-discount telemetry core does not read) — judged **Computed** when the reported legs reconcile against the total under either reading, **Estimated** when they do not, at the declared card either way | `input`, `output`, `cache_read` while ceiling set; key by the exact configured model id (`grok-4.20`, `grok-4.7`); declare the `long_context` tier (threshold 200000 on current models, 2× legs) where applicable; `reasoning` defaults to `output` |
-| OpenAI direct (Chat Completions, base `https://api.openai.com/v1`) | richest Tier-2 shape: `prompt_tokens_details{cached_tokens, cache_write_tokens}` (cache-write TTL sub-detail ignored), `completion_tokens_details{reasoning_tokens}` inside completion (predicted-output rejects ride inside completion and price at output); no cost field; response `service_tier` ignored — judged **Computed** when the reported legs reconcile against the total (all legs report, or omitted legs pin at zero by the identity), Estimated when a route omits detail subfields without reconciling | `input`, `output`, `cache_read` while ceiling set; declare `cache_write` at the one TTL standard your traffic writes — 30m vs 12h are not sub-priced in core (prep §7.2); declare the `long_context` tier (threshold 272000 incl. cached on current models, all-tokens repricing) per configured tier card (Standard/Fast/Batch differ); key by the exact configured model id |
-
-LiteLLM routing example — point Caduceus at the proxy and key rates by alias:
-
-```yaml
-# in the LiteLLM proxy config:
-model_list:
-  - model_name: caduceus-finder
-    litellm_params:
-      model: anthropic/claude-haiku-4-5
-      api_key: ...
-  - model_name: caduceus-verifier
-    litellm_params:
-      model: openai/gpt-5-mini
-      api_key: ...
+- **Presets (`review.budget_preset`):** `recommended` (default) uses the table above and a default
+  `review.token_ceiling` of `6,000,000`. `frugal` scales rounds by `0.6` (floored at 30) with calls
+  and token walls scaled by the same effective ratio (tool bytes unchanged) and lowers the default
+  `token_ceiling` to `3,000,000`. `expert` keeps recommended walls and honours per-field overrides
+  in `review.limits` (`rounds`, `calls`, `tokens`, `tool_bytes`, all `> 0`; rejected without
+  `budget_preset: expert`). An explicit `token_ceiling` always overrides the preset default.
+- **Ceiling and exhaustion behaviour:** `token_ceiling` is enforced at stage launch points. If
+  cumulative spend reaches it, verifier and synth stages are skipped and the review publishes
+  partial coverage rather than hard-failing. A lane that hits any loop wall runs one forced-final
+  pass over gathered evidence.
+- **Tool batching (`review.tool_batching`, default `false`):** when `true`, multi-tool finder
+  replies route through the batched execution path (ordering, dedupe, and freeze accounting) in
+  both `in_process` and `oci` (`caduceus worker-run`) modes; the current shipped batch width is 1
+  (execution remains semantically serial).
+
+### USD ceiling and rate sourcing
+
+`review.usd_ceiling` caps estimated per-review spend in dollars (tracked internally as integer
+micro-USD) using **undiscounted standard manufacturer list rates** so ceilings mean the same thing
+across gateways and discount tiers. Judging precedence: (1) upstream-reported undiscounted cost,
+(2) complete canonical token legs at standard rates, (3) partial legs at standard rates, (4) totals
+fallback, (5) no usable usage (judged `$0` and surfaced as a missing-coverage note whenever a
+ceiling is set).
+
+When `review.usd_ceiling` is set, every configured finder and verifier model must resolve a rate
+card at load (else load refuses naming the unpriced model). Per-model resolution order:
+
+1. Explicit `review.usd_rates` entry in `config.yaml` (always wins).
+2. Fresh gateway `/models` fetch cached in `<state_dir>/pricing-cache.json` (mode `0600`, ≤24h).
+3. Keyless [models.dev](https://models.dev) registry cache in
+   `<state_dir>/registry-pricing-cache.json` (mode `0600`, ≤7d) for proxies/direct endpoints whose
+   `/models` omits pricing.
+4. Stale gateway pricing cache.
+5. Unresolved (refused at load when `usd_ceiling` is set; shown in `caduceus doctor`).
+
+Most standard model IDs resolve automatically without writing `usd_rates`. Declare `usd_rates` when
+using custom proxy aliases (for example LiteLLM deployment names), pinning a `long_context` tier,
+or overriding list rates. Rates are non-negative decimal `$/Mtok` strings (`input`, `output`, and
+`cache_read` required when `usd_ceiling` is set; `cache_write` defaults to `input`, `reasoning`
+defaults to `output`; `"0"` declares a free model):
+
+```bash
+CADUCEUS_LLM_BASE_URL=http://litellm-proxy:4000/v1
+CADUCEUS_LLM_MODEL=review-finder
+CADUCEUS_LLM_MODEL_VERIFIER=review-verifier
+CADUCEUS_LLM_API_KEY=<proxy-api-key>
 ```
 
 ```yaml
-llm:
-  base_url: http://litellm-proxy:4000/v1
-  model: caduceus-finder
-  verifier_model: caduceus-verifier
 review:
   usd_ceiling: 2.50
   usd_rates:
-    caduceus-finder:        # replace with the underlying model's verified standard rates (values above are illustrative)
+    review-finder:
+      input: "0.50"
+      cache_read: "0.05"
+      output: "2.00"
+    review-verifier:
       input: "1.00"
       cache_read: "0.10"
       cache_write: "1.25"
       output: "5.00"
-    caduceus-verifier:
-      input: "0.25"
-      cache_read: "0.025"
-      output: "2.00"
-```
-
-DeepSeek direct example — the LLM surface is env-only (a YAML `llm:` block
-is rejected at load), so point Caduceus at the OpenAI-format base via
-environment and declare the published **off-peak** standard card in the
-`review` config fragment (peak hours, Mon–Fri 01:00–04:00 and
-06:00–10:00 UTC, bill at 2× in the wallet but are judged at the base card
-per the single-standard rule above):
-
-```bash
-CADUCEUS_LLM_BASE_URL=https://api.deepseek.com
-CADUCEUS_LLM_MODEL=deepseek-flash
-CADUCEUS_LLM_MODEL_VERIFIER=deepseek-v4-pro
-CADUCEUS_LLM_API_KEY=...  # your DeepSeek API key
-```
-
-```yaml
-# config fragment (see the config docs for the mandatory
-# sandbox block that accompanies review):
-review:
-  usd_ceiling: 2.50
-  usd_rates:
-    deepseek-flash:
-      input: "0.15"        # cache-miss input
-      cache_read: "0.003"  # cache-hit input
-      output: "0.60"
-    deepseek-v4-pro:
-      input: "0.66"
-      cache_read: "0.022"
-      output: "1.98"
-```
-
-DeepSeek reports no cache-write quantity (implicit caching), so responses
-judge **Computed** when the reported legs reconcile against the total — the
-unreported write leg pins at zero by the identity — and **Estimated** only
-when they do not; declare the
-card above as-is (no `cache_write` entry needed — it would price a leg
-DeepSeek never reports).
-
-Z.ai direct example — same env-only LLM surface (see the DeepSeek example
-above), GLM ids keyed verbatim. Cached-input **storage** fees stay excluded
-from the judged card (currently "Limited-time Free" on Z.ai's published
-pricing):
-
-```bash
-CADUCEUS_LLM_BASE_URL=https://api.z.ai/api/paas/v4
-CADUCEUS_LLM_MODEL=glm-5.3-flash
-CADUCEUS_LLM_MODEL_VERIFIER=glm-5.4
-CADUCEUS_LLM_API_KEY=...  # your Z.ai API key
-```
-
-```yaml
-# config fragment (see the config docs for the mandatory
-# sandbox block that accompanies review):
-review:
-  usd_ceiling: 2.50
-  usd_rates:
-    glm-5.3-flash:
-      input: "0.15"
-      cache_read: "0.03"   # cached input
-      output: "0.50"
-    glm-5.4:
-      input: "1.40"
-      cache_read: "0.26"
-      output: "4.40"
-```
-
-Mistral direct example — same env-only LLM surface (see the DeepSeek
-example above), pinned to the OpenAI-compatible preview base. The
-response `service_tier` is ignored for judging: declare the standard card
-for the endpoint variant you configured (Standard, Batch, Priority, or a
-regional endpoint) under your configured model id. Because the compat
-base is a public preview, re-capture the usage fixtures if Mistral
-changes its shape:
-
-```bash
-CADUCEUS_LLM_BASE_URL=https://api.mistral.ai/openai/v1
-CADUCEUS_LLM_MODEL=mistral-large-latest
-CADUCEUS_LLM_MODEL_VERIFIER=mistral-large-latest
-CADUCEUS_LLM_API_KEY=...  # your Mistral API key
-```
-
-```yaml
-# config fragment (see the config docs for the mandatory
-# sandbox block that accompanies review):
-review:
-  usd_ceiling: 2.50
-  usd_rates:
-    mistral-large-latest:   # re-verify against La Plateforme before relying on these
-      input: "0.50"
-      cache_read: "0.05"    # 10%-of-input cached standard
-      output: "1.50"
-```
-
-xAI direct example — same env-only LLM surface (see the DeepSeek example
-above). The long-context tier (≥200000 billable input tokens on current
-models, priced 2×) rides the optional `long_context` block; server-side
-tool fees are outside token judging:
-
-```bash
-CADUCEUS_LLM_BASE_URL=https://api.x.ai/v1
-CADUCEUS_LLM_MODEL=grok-4.20
-CADUCEUS_LLM_MODEL_VERIFIER=grok-4.7
-CADUCEUS_LLM_API_KEY=...  # your xAI API key
-```
-
-```yaml
-# config fragment (see the config docs for the mandatory
-# sandbox block that accompanies review):
-review:
-  usd_ceiling: 2.50
-  usd_rates:
-    grok-4.20:
-      input: "1.25"
-      cache_read: "0.20"
-      output: "2.50"
       long_context:
         threshold_tokens: 200000
-        input: "2.50"
-        cache_read: "0.40"
-        output: "5.00"
-        reasoning: "5.00"
-    grok-4.7:
-      input: "2.00"
-      cache_read: "0.50"
-      output: "6.00"
-      long_context:
-        threshold_tokens: 200000
-        input: "4.00"
-        cache_read: "1.00"
-        output: "12.00"
-        reasoning: "12.00"
+        input: "2.00"
+        output: "10.00"
 ```
 
-OpenAI direct example — same env-only LLM surface (see the DeepSeek
-example above). Declare the card for the service tier you configure
-(Standard below; Fast and Batch/Flex publish different cards, and the
-response `service_tier` is ignored for judging). `cache_write` is the
-single blended rate for the TTL your traffic writes (30m values shown;
-12h writes publish at 2× the 30m rate). Long tier applies to every leg
-once billable input (including cached) reaches 272000 tokens, so declare
-`reasoning` inside `long_context` too — an unset long-context leg falls
-back to the base card, not the long rate:
+## Sticky comment and Check Run anatomy
 
-```bash
-CADUCEUS_LLM_BASE_URL=https://api.openai.com/v1
-CADUCEUS_LLM_MODEL=gpt-6.2-sol
-CADUCEUS_LLM_MODEL_VERIFIER=gpt-6.3-astra
-CADUCEUS_LLM_API_KEY=...  # your OpenAI API key
-```
+### Execution status vs verdict
 
-```yaml
-# config fragment (see the config docs for the mandatory
-# sandbox block that accompanies review):
-review:
-  usd_ceiling: 2.50
-  usd_rates:
-    gpt-6.2-sol:
-      input: "2.00"
-      cache_read: "0.10"
-      cache_write: "2.50"   # 30m write standard
-      output: "10.00"
-      long_context:
-        threshold_tokens: 272000
-        input: "4.00"
-        cache_read: "0.20"
-        cache_write: "5.00"
-        output: "15.00"
-        reasoning: "15.00"
-    gpt-6.3-astra:
-      input: "8.00"
-      cache_read: "0.40"
-      cache_write: "10.00"
-      output: "40.00"
-      long_context:
-        threshold_tokens: 272000
-        input: "16.00"
-        cache_read: "0.80"
-        cache_write: "20.00"
-        output: "60.00"
-        reasoning: "60.00"
-```
+Execution status and verdict are distinct fields in state and CLI output ([cli.md](cli.md)):
 
-Maintainer-verified standard rate entries (list prices, undiscounted; refresh
-on provider price changes and re-verify before editing):
+- **Execution status (`Success` / `Failure`):** did the review pipeline complete? Drives retries.
+- **Verdict (`Pass` / `Fail`):** code review outcome (`Fail` iff at least one `Blocking` finding).
+  A `Fail` verdict is a `Success` execution.
 
-| Model | input | cache_read | cache_write | output | Provenance |
-|---|---|---|---|---|---|
-| `deepseek-flash-latest` (Experiential route) | `0.30` | `0.006` | `0.30` | `1.20` | Experiential catalogue, fetched 2026-12-18 |
-| `deepseek/deepseek-v4.1-flash-1214` (OpenRouter route) | `0.034` | `0.0135` | — | `0.55` | OpenRouter models API, fetched 2026-12-18 |
-| `deepseek-flash` (DeepSeek direct, off-peak standard) | `0.15` | `0.003` | — (implicit caching) | `0.60` | DeepSeek published pricing (api-docs.deepseek.com), fetched 2026-12-18; peak = 2×, judged at base card |
-| `deepseek-v4-pro` (DeepSeek direct, off-peak standard) | `0.66` | `0.022` | — (implicit caching) | `1.98` | DeepSeek published pricing (api-docs.deepseek.com), fetched 2026-12-18; peak = 2×, judged at base card |
-| `glm-5.4` (Z.ai direct) | `1.40` | `0.26` | — (implicit reuse; storage excluded) | `4.40` | Z.ai published pricing (docs.z.ai), fetched 2026-12-18 |
-| `glm-5.3-flash` (Z.ai direct) | `0.15` | `0.03` | — (implicit reuse; storage excluded) | `0.50` | Z.ai published pricing (docs.z.ai), fetched 2026-12-18 |
-| `grok-4.20` (xAI direct) | `1.25` | `0.20` | — (implicit caching) | `2.50` | xAI published models & pricing (docs.x.ai), fetched 2026-12-18; long-context (≥200000) 2×: `2.50`/`0.40`/`5.00` |
-| `grok-4.7` (xAI direct) | `2.00` | `0.50` | — (implicit caching) | `6.00` | xAI published models & pricing (docs.x.ai), fetched 2026-12-18; long-context (≥200000) 2×: `4.00`/`1.00`/`12.00` |
-| `gpt-6.2-sol` (OpenAI direct, Standard) | `2.00` | `0.10` | `2.50` (30m write; 12h publishes at 2×) | `10.00` | OpenAI published pricing (developers.openai.com), fetched 2026-12-18; long (≥272000) `4.00`/`0.20`/`5.00`/`15.00` |
-| `gpt-6.3-astra` (OpenAI direct, Standard) | `8.00` | `0.40` | `10.00` (30m write; 12h publishes at 2×) | `40.00` | OpenAI published pricing (developers.openai.com), fetched 2026-12-18; long (≥272000) `16.00`/`0.80`/`20.00`/`60.00` |
+### Sticky comment layout
 
-Pending verification (not maintainer-verified — do not treat as list
-pricing until confirmed): `mistral-large-latest` (Mistral direct,
-Standard variant) at input `0.50` / cache_read `0.05` (10%-of-input
-cached standard) / cache_write — (implicit prefix caching) / output
-`1.50`, from the Mistral docs pricing FAQ worked example ($0.5 in /
-$1.5 out; cached input up to 90% off), fetched 2026-12-18. Re-verify the
-per-model/variant card on La Plateforme before relying on these numbers;
-the example above carries them only as a starting card.
+The canonical v3 sticky comment (hard-capped at 65,536 bytes with a truncation notice if exceeded)
+contains:
 
-When a ceiling is set, the published sticky comment's footer carries a
-USD spend line — pooled judged spend against the ceiling at standard
-rates, with the judged-source split named (upstream / computed /
-estimated), e.g. `**USD spend:** $1.5 of $2.5 at standard rates
-(computed $1.5)`. A ceiling with no judged spend renders `(no judged
-spend)`; responses without usable usage still surface through the
-missing-coverage note in the Degraded segment. Reviews run without a
-ceiling render exactly as before.
+1. Hidden marker `<!-- caduceus-auto-review gen=N -->` and, on generation `≥ 2` in `update` or
+   `update_notify_on_change` mode, a `> [!IMPORTANT]` updated-commit banner.
+2. Verdict heading (`## ✅ Auto review: PASS` or `## ❌ Auto review: FAIL`) with severity counts,
+   a linked short SHA line (noting stopped lanes only when a lane stopped), an optional stale-head
+   notice, and a `> [!WARNING]` degraded alert if the run was incomplete.
+3. Summary, severity-ordered findings table (`Blocking`, `Warning`, `Suggestion`), and collapsible
+   `<details>` blocks with category, confidence, explanation, and remediation.
+4. Optional collapsed section for findings below `review.min_display_confidence` (default `40` —
+   Medium and above; set `70` for High only; display-only with no verdict effect).
+5. **Spend footer (opt-in):** rendered **only when `review.show_spend: true`** (default `false`).
+   Emits `### 💰 Spend & tokens` with per-stage model/token/cached/USD rows, a compact cost line
+   (`Cost $X.XX / $Y.YY` when `usd_ceiling` is set, or `Cost $X.XX` when spend was recorded without
+   a ceiling), and a pooled `Input ... · Output ... · Cached ...` line. When `show_spend` is
+   `false`, token and USD figures remain in logs and capture only.
+6. Provenance line (`Engine <version> · N tool calls · ⏱ <duration>`), always rendered.
 
-### The `autoreview` label
+### Publication modes (`review.publication_mode`)
 
-The `autoreview` GitHub label is **reserved and inert**:
+| Mode | Re-review behaviour | Banner | History |
+|---|---|---|---|
+| `update` (default) | PATCHes the sticky comment in place | Gen ≥ 2 | One comment |
+| `new_comment` | Posts a new comment per generation | None | All kept |
+| `update_notify_on_change` | PATCHes sticky; posts notify on first/flip | Gen ≥ 2 | Flips kept |
 
-- No daemon code polls it.
-- No PR eligibility requires it.
-- It must never be applied to issues as a classification label.
+### Advisory Check Run (`caduceus-review`)
 
-Dispatch is presence-based (a `review:` block); the label has no dispatch
-effect.
+Enabled by default (`review.checks_enabled: true`) when authenticating with a GitHub App on
+non-fork PRs (see [github-app-setup.md](github-app-setup.md)). Static PATs and fork PRs publish
+sticky comments only. When `review.show_spend: true`, the Check Run summary embeds the same
+`Spend & tokens` block as the sticky comment.
 
-## Observability
+| Review outcome | Check Run conclusion |
+|---|---|
+| Clean pass (0 findings) | `success` |
+| Any blocking finding or execution error | `failure` |
+| Pass with warnings/suggestions, partial, degraded, skipped, or superseded | `neutral` |
 
-Auto Review emits structured event names during discovery, dispatch, execution,
-finalization, and migration, pinned by `review_event_catalog_test` and
-catalogued in the architecture doc.
+## Quick troubleshooting
 
-Use the review CLI to inspect live state:
+Use `caduceus review` and `caduceus review show <owner/repo> <pr>` to inspect live queue phases,
+verdicts, and `last_publish_error`. See [operations.md](operations.md) for daemon runbooks and
+[recovery.md](recovery.md) for state/queue repair (`reset`, `reprocess`, `remove`).
 
-```bash
-caduceus review                              # list (default)
-caduceus review list [<owner/repo>] [--json]
-caduceus review show <owner/repo> <pr> [--json]
-caduceus review reset <owner/repo> <pr> [--dry-run] [--json]
-caduceus review reprocess <owner/repo> <pr> [--dry-run] [--json]
-caduceus review remove <owner/repo> <pr> [--dry-run] [--force] [--json]
-```
-
-See [docs/cli.md](cli.md) for the full per-row field list and the `review/1.2`
-JSON envelope.
-
-## Troubleshooting
-
-### "Auto Review will not start" — TrustedHost rejection
-
-Symptom: `caduceus run` fails at config load with the error quoted in [Enabling
-Auto Review](#enabling-auto-review).
-
-Fix: add a valid `sandbox:` block with a digest-pinned image.
-Run `caduceus doctor` to verify readiness.
-
-### "Reviews are not appearing"
-
-Checklist:
-
-1. Is a `review:` block present in the config?
-2. Does `caduceus doctor` report `READY` or `UNAVAILABLE`?
-3. Does `caduceus review` / `review list` show queued or in-progress entries?
-4. Are PRs open, non-draft (or `draft_pull_requests: true` set), and not forks
-   (or listed in `allow_fork_prs`)?
-5. With the default CI gate: is the head's CI already known-red (durably
-   skipped)? Look for `review_skipped_ci_failed`. A 401/403 in the
-   log means the token cannot read Checks / Commit statuses (fine-grained
-   tokens need those permissions; classic `repo` already covers both).
-6. Check the daemon log for other skip events (`review_skipped_draft`,
-   `review_skipped_fork_unsupported`, etc.).
-
-### Stuck review
-
-Run `caduceus review show <owner/repo> <pr>` to see the review state, verdict,
-publication state, and last error. A review may be genuinely in progress, or it
-may be blocked by:
-
-- A mutation violation (`review_mutation_violation`) — terminal, routes to
-  `NeedsAttention`. Retry cannot fix a contract violation.
-- An unavailable head SHA (`review_skipped_head_sha_unavailable`) — the PR was
-  force-pushed and the old SHA is gone. The next poll discovers the new SHA and
-  admits a new review. Not `NeedsAttention`.
-- A gone PR (`review_skipped_pr_gone` with reason `pr_not_found`,
-  `closed_unmerged`, or `merged`) — permanently moot. Not `NeedsAttention`.
-- An in-flight merge cancel (`review_cancelled_pr_merged`) — terminal skip,
-  attempts unchanged. Not a requeue.
-- A finalize merge skip (`last_publish_error: merged`, event
-  `review_skipped_pr_merged`) — the worker finished; only the sticky comment
-  was suppressed. Queue phase stays `Done`.
-
-### GitHub App authentication
-
-With a `github_app` block configured, every GitHub API call and git
-fetch authenticates as the App: the daemon mints a short-lived RS256
-JWT from the App private key, exchanges it for a per-installation
-token (`POST /app/installations/{id}/access_tokens`, cached until five
-minutes before expiry), and presents git transport with username
-`x-access-token`. Resolution is per repository — the URL's
-`/repos/{owner}/{repo}` segment (API) or the mirror's repo identity
-(git) selects the installation; an `installation_id` pin routes
-everything to one installation. A request that cannot be attributed
-to a repo fails closed (no credential) unless an installation is
-pinned; it never borrows another repo's token. Under App auth the
-transport additionally refuses — with an error, before anything is
-sent — any repository request that resolves no installation
-credential (unparseable repository, repository owned by no
-installation, or a failed mint/resolve/exchange), and any
-cross-origin request
-(credentials are never sent off-origin, and no unauthenticated
-fallback is permitted); a silent anonymous send would surface only
-as a rate-limit 403 loop indistinguishable from a GitHub outage.
-
-When `watched_repos` is empty, discovery under App auth lists the
-App's installation repositories (`GET /app/installations`, then
-`GET /app/installations/{id}/repositories`, JWT-scoped; a pinned
-`installation_id` lists only that installation) instead of
-`GET /user/repos` — that endpoint is user-scoped and rejects App
-credentials, so routing discovery through it under App auth would
-send no credential and fail as anonymous rate-limit 403s before any
-repo is ever polled. Under a static token, discovery keeps the
-`/user/repos` path.
-
-Failure semantics are deliberate: if the PEM cannot be loaded
-(missing env var, unreadable key file) or cannot be parsed, client
-construction fails fast — load failures name only the source (path
-or env var name), parse failures report the parse error itself —
-and the daemon never degrades to unauthenticated
-calls, which would surface as an anonymous rate-limit 403 loop
-indistinguishable from a GitHub outage. (This applies to the
-*daemon's* environment: a key readable in an interactive shell —
-where `doctor` passes — may still be absent or unreadable to the
-service user; the startup error names the exact source to fix.)
-A per-request exchange failure at runtime likewise sends no
-credential for that call rather than falling back to a user PAT.
-`caduceus doctor` surfaces the cause on
-its `diagnostic github_app` line (PASS: token minted; FAILURE:
-credentials unloadable, key rejected, or exchange failed; SKIP: no
-pin and no parseable `watched_repos` entry to probe). The line never
-contains token or key material and never changes the readiness
-verdict.
-
-### Failed finalization or publication
-
-If the sticky comment fails to publish, `ReviewState` enters `FailedRetryable`
-with `publication_attempt_count`, `next_publish_at`, and `last_publish_error`
-persisted. The model is never re-run because publication failed; resume is
-idempotent via `sticky_comment_id`. A quiet merge skip also sets
-`last_publish_error: merged` but leaves the review `Done` with
-`publication_state` published and no comment HTTP.
-
-### Draft PRs are skipped
-
-Set `review.draft_pull_requests: true` to admit them. The default is
-`false`.
-
-### Fork PRs are skipped
-
-Fork PRs — and PRs whose head repository cannot be identified — are skipped with
-`review_skipped_fork_unsupported` unless the base repo is listed in
-`review.fork_policy.allow_fork_prs`. Allowed forks are reviewed through a
-per-PR quarantine clone; denied forks keep the fail-closed behaviour. See
-[docs/security/fork-trust-posture.md](security/fork-trust-posture.md) for the
-trust model before enabling fork review.
-
-### Oversized PR
-
-If the diff alone exceeds the 1 MiB budget, the run is skipped via
-`review_skipped_oversized_pr` without consuming the normal worker retry budget.
-The event is deterministic: retrying cannot change unreviewable input.
-
-### A watched repo's PR list returns 404
-
-GitHub returns `404` for `GET /repos/{owner}/{repo}/pulls` when the Pull
-Requests feature is disabled (even for an admin), and also when the repo is
-gone, renamed, or the token lost access. The daemon classifies the first
-case with a one-shot `GET /repos/{owner}/{repo}`:
-
-| Structured `reason` | Meaning | Remediation |
-| --- | --- | --- |
-| `pr_surface_disabled` | Repo GET 200; PR surface off | Enable Pull Requests, or remove the slug from `watched_repos` |
-| `repo_unreadable` | Repo GET 404/403 | Fix the slug / token, or remove it from `watched_repos` |
-
-After `circuit_failure_threshold` consecutive conclusive 404s (default 3),
-the repo is excluded from PR polling and counted in `repos_circuit_open`
-instead of `failed_repos`. Re-probe uses the shared circuit knobs
-(`circuit_open_interval_seconds`, default 30 minutes). Enabling the feature
-or fixing access clears the row on the next successful list. Transient
-failures (5xx, transport, inconclusive probes) never open the circuit.
+| Symptom | First check |
+|---|---|
+| No reviews appearing | Check `review:` block, PR eligibility, and `doctor --config-check` / `--llm-probe`. |
+| Red-CI PR skipped | Expected (`review_skipped_ci_failed`); green reruns auto-admit on later polls. |
+| CI check `401` / `403` | Token lacks Checks or Commit-status read permission. |
+| Oversized PR skipped | Escaped diff exceeds 1 MiB (`review_skipped_oversized_pr`); deterministic, no retry. |
+| Stuck (`NeedsAttention`) | Run `review show`; `review_mutation_violation` is terminal and not retryable. |
+| Publication failed | `FailedRetryable` (`last_publish_error`); resumes idempotently without re-running LLM. |
+| `last_publish_error: merged` | Normal `cancel_if_merged` quiet skip; queue phase stays `Done`. |
+| Repo `404` circuit open | `pr_surface_disabled` or `repo_unreadable` after `circuit_failure_threshold` (3). |
+| GitHub App auth error | Run `doctor --skip-canary` (`diagnostic github_app`); see [github-app-setup.md](github-app-setup.md). |
