@@ -16,7 +16,8 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-// Only the non-Unix fallback in `listen_on` sleeps.
+// The non-Unix fallbacks in `wait_for_signal`, `wait_for_signal_on`,
+// and `listen` sleep; `listen_on` itself has no non-Unix branch.
 #[cfg(not(unix))]
 use std::time::Duration;
 

@@ -1,6 +1,8 @@
 //! Tick entry points: cron/long-lived runners and the
 //! one-shot [`tick`] wrapper around `tick_inner`.
 
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
 
 use tokio_util::sync::CancellationToken;
@@ -137,37 +139,18 @@ pub fn run_blocking(cfg: Config, long_lived: bool) -> CaduceusResult<TickOutcome
         // the second-signal escalation path stays fully unblocked.
         signals::unblock_idle_signals()
             .map_err(|err| CaduceusError::Other(format!("unblock idle signals: {err}")))?;
-        let mut run_fut = Box::pin(run_with_config(
+        let mut run_fut = std::pin::pin!(run_with_config(
             cfg,
             Arc::clone(&pool),
             cancellation.clone(),
             long_lived,
         ));
-        tokio::select! {
-            outcome = run_fut.as_mut() => outcome,
-            // The signal listener's first signal drains the worker
-            // pool and then cancels the shared token. Second-signal
-            // escalation lives in the listener's spawned watcher
-            // (#878), so awaiting the tick future here cannot lose
-            // the kill path — the operator can always force it.
-            // Awaiting (rather than dropping) the tick future lets
-            // it observe cancellation and finish finalization:
-            // bounded final drain, fold + persistence, cache flush.
-            res = signals::listen_on(pool, cancellation.clone(), int_stream, term_stream) => {
-                match res {
-                    Ok(()) if long_lived => run_fut.await,
-                    // One-shot keeps its exit-0-on-cancel contract;
-                    // awaiting only adds the finalization window.
-                    Ok(()) => {
-                        let _ = run_fut.await;
-                        Ok(TickOutcome::Cancelled)
-                    }
-                    Err(err) => Err(CaduceusError::Other(format!(
-                        "signal listener: {err}"
-                    ))),
-                }
-            }
-        }
+        race_tick_with_listener(
+            run_fut.as_mut(),
+            signals::listen_on(pool, cancellation.clone(), int_stream, term_stream),
+            long_lived,
+        )
+        .await
     });
     // Shutdown WAL checkpoint: fold frames back into the main
     // database file and truncate the -wal so the next start
@@ -176,6 +159,43 @@ pub fn run_blocking(cfg: Config, long_lived: bool) -> CaduceusResult<TickOutcome
     // for the next open to recover.
     let _ = crate::state::store::checkpoint_wal(&state_dir);
     outcome
+}
+
+/// Race the tick against the signal listener.
+///
+/// The listener drains the pool and cancels the shared token before
+/// returning. Awaiting (rather than dropping) the tick future then
+/// lets it observe the cancellation and finish finalization —
+/// bounded final drain, fold + persistence, cache flush — instead
+/// of being dropped at the cancel instant. Second-signal escalation
+/// stays owned by the watcher `listen_on` spawns, so this await
+/// cannot lose the kill path. The one-shot arm discards the tick
+/// outcome and reports `Cancelled` (exit 0); the long-lived arm
+/// propagates the tick's own outcome.
+pub async fn race_tick_with_listener<TickFut, ListenFut>(
+    mut tick_fut: Pin<&mut TickFut>,
+    listener: ListenFut,
+    long_lived: bool,
+) -> CaduceusResult<TickOutcome>
+where
+    TickFut: Future<Output = CaduceusResult<TickOutcome>>,
+    ListenFut: Future<Output = std::io::Result<()>>,
+{
+    tokio::select! {
+        outcome = tick_fut.as_mut() => outcome,
+        res = listener => match res {
+            Ok(()) if long_lived => tick_fut.await,
+            // One-shot keeps its exit-0-on-cancel contract;
+            // awaiting only adds the finalization window.
+            Ok(()) => {
+                let _ = tick_fut.await;
+                Ok(TickOutcome::Cancelled)
+            }
+            Err(err) => Err(CaduceusError::Other(format!(
+                "signal listener: {err}"
+            ))),
+        },
+    }
 }
 
 /// Wall-clock window the long-lived loop tolerates a
