@@ -52,7 +52,7 @@ Requires:       systemd
 Caduceus is a single-host daemon that auto-reviews pull requests and
 implements labelled handoff tickets. This package installs the standalone
 binary, its systemd units, a man page, and a configuration skeleton under
-/etc/caduceus. It contains no Hermes plugin; standalone installs supply
+%{_sysconfdir}/caduceus. It contains no Hermes plugin; standalone installs supply
 their own worker harness via worker_command in the configuration.
 
 %prep
@@ -108,9 +108,9 @@ install -Dm0644 packaging/systemd/user/caduceus.service \
 install -Dm0644 packaging/sysusers.d/caduceus.conf \
     %{buildroot}%{_sysusersdir}/caduceus.conf
 install -Dm0644 packaging/config.yaml \
-    %{buildroot}/etc/caduceus/config.yaml
+    %{buildroot}%{_sysconfdir}/caduceus/config.yaml
 install -Dm0600 packaging/environment \
-    %{buildroot}/etc/caduceus/environment
+    %{buildroot}%{_sysconfdir}/caduceus/environment
 install -Dm0644 packaging/config.yaml \
     %{buildroot}%{_docdir}/%{name}/examples/config.yaml
 install -Dm0644 README.md %{buildroot}%{_docdir}/%{name}/README.md
@@ -129,9 +129,9 @@ install -Dm0644 packaging/README.md \
 %{_unitdir}/caduceus.service
 %{_userunitdir}/caduceus.service
 %{_sysusersdir}/caduceus.conf
-%dir /etc/caduceus
-%attr(0644,root,root) %config(noreplace) /etc/caduceus/config.yaml
-%attr(0600,root,root) %config(noreplace) /etc/caduceus/environment
+%dir %{_sysconfdir}/caduceus
+%attr(0644,root,root) %config(noreplace) %{_sysconfdir}/caduceus/config.yaml
+%attr(0600,root,root) %config(noreplace) %{_sysconfdir}/caduceus/environment
 %dir %{_docdir}/%{name}
 %dir %{_docdir}/%{name}/packaging
 %dir %{_docdir}/%{name}/examples
