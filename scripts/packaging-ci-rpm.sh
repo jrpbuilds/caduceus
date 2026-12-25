@@ -49,16 +49,59 @@ need_cmd rpmbuild
 need_cmd rpm
 need_cmd git
 need_cmd dnf
+need_cmd sed
+need_cmd tar
+need_cmd awk
+
+read_cargo_version() {
+    awk '
+        /^\[package\][ \t]*(#.*)?$/ { in_pkg = 1; next }
+        /^\[/ { in_pkg = 0 }
+        in_pkg && /^version[ \t]*=[ \t]*"[^"]*"[ \t]*(#.*)?$/ {
+            sub(/^[^"]*"/, "")
+            sub(/".*$/, "")
+            print
+            exit
+        }
+    ' "$repo_root/Cargo.toml"
+}
+
+read_spec_version() {
+    rpmspec -q --srpm --qf '%{VERSION}\n' "$1" | head -n1
+}
+
+# Return 0 only when the spec Version and Cargo.toml version are both
+# present and equal. Callers decide whether a mismatch is fatal.
+versions_match() {
+    local spec_path="$1"
+    local cargo_ver spec_ver
+    cargo_ver="$(read_cargo_version)"
+    spec_ver="$(read_spec_version "$spec_path")"
+    [ -n "$cargo_ver" ] && [ -n "$spec_ver" ] && [ "$spec_ver" = "$cargo_ver" ]
+}
 
 echo "== parse spec =="
 rpmspec -P "$spec" >/dev/null
-version="$(rpmspec -q --qf '%{VERSION}\n' "$spec" | head -n1)"
+cargo_version="$(read_cargo_version)"
+[ -n "$cargo_version" ] || die "could not read version from Cargo.toml"
+version="$(read_spec_version "$spec")"
 [ -n "$version" ] || die "could not read Version from $spec"
+versions_match "$spec" || die "RPM spec Version '$version' does not match Cargo.toml '$cargo_version'"
 echo "version=$version"
 
 topdir="${RPMBUILD_TOPDIR:-$HOME/rpmbuild}"
 rm -rf "$topdir"
 mkdir -p "$topdir"/{BUILD,RPMS,SOURCES,SPECS,SRPMS}
+
+echo "== fail-closed: mismatched spec Version vs Cargo.toml =="
+mismatch_spec="$topdir/SPECS/caduceus-mismatch.spec"
+sed 's/^Version:.*/Version:        0.0.0/' "$spec" > "$mismatch_spec"
+if versions_match "$mismatch_spec"; then
+    die "version sync accepted a spec Version that disagrees with Cargo.toml"
+fi
+mismatch_version="$(read_spec_version "$mismatch_spec")"
+[ "$mismatch_version" = "0.0.0" ] || die "negative test setup failed: rewritten spec Version is '$mismatch_version'"
+echo "mismatch correctly rejected: spec=$mismatch_version cargo=$cargo_version"
 
 echo "== stage sources =="
 if [ -n "${CADUCEUS_SOURCE_TGZ:-}" ]; then
@@ -75,6 +118,25 @@ echo "== rpmbuild =="
 rpmbuild -bb --define "_topdir $topdir" "$spec"
 rpm_path="$(find "$topdir/RPMS" -name "caduceus-${version}-*.rpm" -print -quit)"
 [ -n "$rpm_path" ] && [ -f "$rpm_path" ] || die "rpmbuild produced no caduceus RPM"
+assert_eq "$(rpm -qp --qf '%{VERSION}\n' "$rpm_path")" "$cargo_version" "built RPM Version vs Cargo.toml"
+
+echo "== fail-closed: rpmbuild rejects a spec Version that disagrees with Cargo.toml =="
+# %setup expects the tarball prefix to match the rewritten Version.
+mismatch_src="$topdir/mismatch-src"
+rm -rf "$mismatch_src"
+mkdir -p "$mismatch_src"
+tar -xzf "$topdir/SOURCES/caduceus-${version}.tar.gz" -C "$mismatch_src"
+mv "$mismatch_src/caduceus-${version}" "$mismatch_src/caduceus-0.0.0"
+tar -czf "$topdir/SOURCES/caduceus-0.0.0.tar.gz" -C "$mismatch_src" caduceus-0.0.0
+install -m0755 "$binary" "$topdir/SOURCES/caduceus-0.0.0-x86_64-binary"
+if rpmbuild -bp --define "_topdir $topdir" "$mismatch_spec" >/tmp/caduceus-rpm-version.log 2>&1; then
+    die "rpmbuild accepted a spec Version that disagrees with Cargo.toml"
+fi
+grep -qE '^error: spec Version 0\.0\.0 does not match Cargo\.toml ' /tmp/caduceus-rpm-version.log \
+    || die "version mismatch did not report the Cargo.toml diagnostic: $(cat /tmp/caduceus-rpm-version.log)"
+rm -rf "$mismatch_src"
+rm -f "$mismatch_spec" "$topdir/SOURCES/caduceus-0.0.0.tar.gz" \
+    "$topdir/SOURCES/caduceus-0.0.0-x86_64-binary"
 
 echo "== payload, ownership, modes, conffiles =="
 rpm -qlvp "$rpm_path"

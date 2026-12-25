@@ -18,7 +18,8 @@
 #      The dist tag comes from the builder (.fcNN, .el9, ...), so one
 #      spec produces the per-distro package name.
 #
-# Keep Version in sync with Cargo.toml at packaging time.
+# Keep Version in sync with Cargo.toml. %prep and packaging CI fail closed
+# if they disagree.
 
 %{!?_unitdir:%global _unitdir %{_prefix}/lib/systemd/system}
 %{!?_userunitdir:%global _userunitdir %{_prefix}/lib/systemd/user}
@@ -57,6 +58,26 @@ their own worker harness via worker_command in the configuration.
 
 %prep
 %setup -q
+# Cargo.toml is the version source of truth. Fail the RPM build rather
+# than ship a package whose Version drifted from the crate.
+cargo_version="$(awk '
+    /^\[package\][ \t]*(#.*)?$/ { in_pkg = 1; next }
+    /^\[/ { in_pkg = 0 }
+    in_pkg && /^version[ \t]*=[ \t]*"[^"]*"[ \t]*(#.*)?$/ {
+        sub(/^[^"]*"/, "")
+        sub(/".*$/, "")
+        print
+        exit
+    }
+' Cargo.toml)"
+if [ -z "$cargo_version" ]; then
+    echo "error: could not read version from Cargo.toml" >&2
+    exit 1
+fi
+if [ "$cargo_version" != "%{version}" ]; then
+    echo "error: spec Version %{version} does not match Cargo.toml $cargo_version" >&2
+    exit 1
+fi
 
 %build
 # Enforce the RHEL 9 glibc floor on the prebuilt binary: fail the package

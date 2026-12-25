@@ -7,7 +7,7 @@
 #   <binary>   prebuilt caduceus binary (x86_64). Build it in a RHEL 9 /
 #              Rocky 9 glibc 2.34 environment so the same artifact can ship
 #              in the RPM; this script enforces that floor (see below).
-#   <version>  package version, e.g. the Cargo.toml version (2.3.0).
+#   <version>  package version; must match the Cargo.toml version.
 #   [arch]     Debian architecture, default amd64 (the only one built).
 #   [output]   output .deb path, default ./caduceus_<version>_<arch>.deb.
 #
@@ -42,7 +42,11 @@ output=${4:-./caduceus_${version}_${arch}.deb}
 maintainer=${CADUCEUS_MAINTAINER:-Caduceus Maintainers}
 
 case "$version" in
-    ''|*[!0-9A-Za-z.:+~-]*)
+    *-*)
+        echo "error: pre-release version not supported: $version" >&2
+        exit 1
+        ;;
+    ''|*[!0-9A-Za-z.:+~]*)
         echo "error: invalid version: $version" >&2
         exit 1
         ;;
@@ -55,16 +59,40 @@ case "$arch" in
         exit 1
         ;;
 esac
+
+script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+root=$(CDPATH= cd -- "$script_dir/../.." && pwd)
+debian_dir="$script_dir"
+
 if [ ! -f "$binary" ]; then
     echo "error: binary not found: $binary" >&2
     exit 1
 fi
-for tool in dpkg-deb readelf install sed du; do
+for tool in dpkg-deb readelf install sed du awk; do
     if ! command -v "$tool" >/dev/null 2>&1; then
         echo "error: required tool not found: $tool" >&2
         exit 1
     fi
 done
+
+cargo_version="$(awk '
+    /^\[package\][ \t]*(#.*)?$/ { in_pkg = 1; next }
+    /^\[/ { in_pkg = 0 }
+    in_pkg && /^version[ \t]*=[ \t]*"[^"]*"[ \t]*(#.*)?$/ {
+        sub(/^[^"]*"/, "")
+        sub(/".*$/, "")
+        print
+        exit
+    }
+' "$root/Cargo.toml")"
+if [ -z "$cargo_version" ]; then
+    echo "error: could not read version from $root/Cargo.toml" >&2
+    exit 1
+fi
+if [ "$version" != "$cargo_version" ]; then
+    echo "error: version $version does not match Cargo.toml $cargo_version" >&2
+    exit 1
+fi
 
 # Enforce the glibc floor shared with the RPM: refuse a binary that needs
 # version requirements above glibc 2.34 (the oldest Debian/Ubuntu/rpm-distro
@@ -92,10 +120,6 @@ if [ "$(printf '2.34\n%s\n' "$latest" | sort -V | tail -1)" != "2.34" ]; then
     echo "error: binary requires glibc $latest, above the 2.34 floor (build on RHEL 9 / Rocky 9)" >&2
     exit 1
 fi
-
-script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
-root=$(CDPATH= cd -- "$script_dir/../.." && pwd)
-debian_dir="$script_dir"
 
 stage=$(mktemp -d "${TMPDIR:-/tmp}/caduceus-deb.XXXXXX")
 cleanup() {

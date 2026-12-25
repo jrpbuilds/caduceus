@@ -47,13 +47,41 @@ need_cmd dpkg-deb
 need_cmd dpkg
 need_cmd apt-get
 need_cmd readelf
+need_cmd rpmspec
+need_cmd sed
+need_cmd awk
 
-version="$(sed -n 's/^version = "\(.*\)"/\1/p' "$repo_root/Cargo.toml" | head -n1)"
+spec="$repo_root/packaging/rpm/caduceus.spec"
+[ -f "$spec" ] || die "spec not found: $spec"
+
+version="$(awk '
+    /^\[package\][ \t]*(#.*)?$/ { in_pkg = 1; next }
+    /^\[/ { in_pkg = 0 }
+    in_pkg && /^version[ \t]*=[ \t]*"[^"]*"[ \t]*(#.*)?$/ {
+        sub(/^[^"]*"/, "")
+        sub(/".*$/, "")
+        print
+        exit
+    }
+' "$repo_root/Cargo.toml")"
 [ -n "$version" ] || die "could not read version from Cargo.toml"
+spec_version="$(rpmspec -q --srpm --qf '%{VERSION}\n' "$spec" | head -n1)"
+[ -n "$spec_version" ] || die "could not read Version from $spec"
+assert_eq "$spec_version" "$version" "RPM spec Version vs Cargo.toml"
 
 out_dir="${CADUCEUS_DEB_OUT:-/tmp/caduceus-deb-ci}"
 mkdir -p "$out_dir"
 deb_path="$out_dir/caduceus_${version}_amd64.deb"
+
+echo "== fail-closed: deb version must match Cargo.toml =="
+if "$builder" "$binary" "0.0.0" amd64 "$out_dir/should-not-exist-version.deb" \
+    >/tmp/caduceus-deb-version.log 2>&1; then
+    die "build-deb.sh accepted a version that disagrees with Cargo.toml"
+fi
+grep -qE '^error: version 0\.0\.0 does not match Cargo\.toml ' /tmp/caduceus-deb-version.log \
+    || die "deb version mismatch did not report the Cargo.toml diagnostic: $(cat /tmp/caduceus-deb-version.log)"
+[ ! -e "$out_dir/should-not-exist-version.deb" ] \
+    || die "failed version check still wrote a deb"
 
 echo "== fail-closed: glibc floor rejects a too-new binary =="
 if "$builder" /usr/bin/ls "$version" amd64 "$out_dir/should-not-exist.deb" \
@@ -74,6 +102,8 @@ fi
 echo "== build deb =="
 "$builder" "$binary" "$version" amd64 "$deb_path"
 [ -f "$deb_path" ] || die "build-deb.sh produced no deb"
+assert_eq "$(dpkg-deb -f "$deb_path" Version)" "$version" "deb Version vs Cargo.toml"
+assert_eq "$(dpkg-deb -f "$deb_path" Version)" "$spec_version" "deb Version vs RPM spec Version"
 
 echo "== payload, modes, conffiles =="
 dpkg-deb -c "$deb_path" | tee /tmp/caduceus-deb-files.txt
