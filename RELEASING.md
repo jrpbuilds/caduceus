@@ -168,17 +168,15 @@ maintainer identity, and a weekday that matches the
 calendar date (`date -d YYYY-MM-DD`). `rpmbuild` warns
 when `%changelog` has no entries.
 
-Build the release binary in a glibc 2.34 environment
-(RHEL 9 / Rocky 9) so the RPM and deb floor checks pass.
-Stage and build as documented in
-`packaging/rpm/caduceus.spec` and
-`packaging/debian/build-deb.sh`:
+Build the release binary with the pinned EL9 driver so
+the RPM and deb glibc 2.34 floor checks pass, then
+package with the RPM and deb drivers (no manual Source0
+or Source1 copies):
 
 ```bash
-cargo build --release --locked
-# stage Source0/Source1, then:
-rpmbuild -bb packaging/rpm/caduceus.spec
-packaging/debian/build-deb.sh target/release/caduceus X.Y.Z
+packaging/el9/build-binary.sh ./caduceus
+packaging/rpm/build-rpm.sh ./caduceus X.Y.Z
+packaging/debian/build-deb.sh ./caduceus X.Y.Z
 ```
 
 Smoke-test the packages with the same scripts CI uses,
@@ -188,19 +186,34 @@ release binary:
 
 ```bash
 # Fedora container as root. Install:
-#   rpm-build systemd-rpm-macros binutils git gzip findutils tar
+#   rpm-build rpm-sign systemd-rpm-macros binutils git
+#   gzip findutils tar gnupg2
 CADUCEUS_PACKAGE_BINARY=/path/to/caduceus \
   bash scripts/packaging-ci-rpm.sh
 
 # Ubuntu LTS container as root. Install:
-#   dpkg-dev binutils rpm
+#   dpkg-dev binutils rpm gnupg
 CADUCEUS_PACKAGE_BINARY=/path/to/caduceus \
   bash scripts/packaging-ci-deb.sh
 ```
 
-Sign the RPM and deb with the release key before
-publishing them. Confirm the signed package versions
-match `Cargo.toml` and the release tag.
+Sign the RPM, deb, and `SHA256SUMS` with the release key
+before publishing them. `packaging/sign-packages.sh`
+refuses to run when `CADUCEUS_GPG_KEY` is unset or the
+key UID does not match `Jake Paine <jrp.builds@proton.me>`.
+Confirm the signed package versions match `Cargo.toml`
+and the release tag.
+
+```bash
+sha256sum caduceus-*.rpm caduceus_X.Y.Z_amd64.deb > SHA256SUMS
+CADUCEUS_GPG_KEY=<release-key> packaging/sign-packages.sh \
+  caduceus-X.Y.Z-1.*.rpm caduceus_X.Y.Z_amd64.deb SHA256SUMS
+```
+
+Publish the `.rpm`, `.deb`, `.deb.asc`, `SHA256SUMS`,
+`SHA256SUMS.asc`, and the ASCII-armored public key.
+Installer verification commands are in
+[docs/install.md](docs/install.md).
 
 ## After release
 

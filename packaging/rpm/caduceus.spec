@@ -1,22 +1,15 @@
 # Single-spec RPM for Fedora, Rocky Linux, and RHEL (see GitHub #983).
 #
 # Builder contract (vendor repackaging, not a distro source build):
-#   1. Build the binary in an environment whose glibc is the floor:
-#      RHEL 9 / Rocky 9 (glibc 2.34). Distro-packaged rustc on EL9 is
-#      older than Cargo.toml's rust-version, so provide a current cargo
-#      (e.g. rustup) inside that environment:
-#        cargo build --release --locked
-#      A binary built against a newer glibc will be rejected by the
-#      %build floor check below instead of silently uninstallable.
-#   2. Stage the sources (from the repository root):
-#        git archive --format=tar.gz --prefix=caduceus-%{version}/
-#            v%{version} > caduceus-%{version}.tar.gz
-#        cp target/release/caduceus caduceus-<version>-<arch>-binary
-#      Put both files in the rpmbuild SOURCES directory (Source0 and
-#      Source1 respectively), then:
-#        rpmbuild -bb packaging/rpm/caduceus.spec
-#      The dist tag comes from the builder (.fcNN, .el9, ...), so one
-#      spec produces the per-distro package name.
+#   1. Build the binary with packaging/el9/build-binary.sh (Rocky 9 /
+#      glibc 2.34, Rust matching Cargo.toml rust-version). A binary
+#      built against a newer glibc is rejected by the %build floor
+#      check below instead of silently uninstallable.
+#   2. Stage and build with packaging/rpm/build-rpm.sh <binary> <version>.
+#      The driver writes Source0 (git archive, or CADUCEUS_SOURCE_TGZ)
+#      and Source1, then runs rpmbuild. The dist tag comes from the
+#      builder (.fcNN, .el9, ...), so one spec produces the per-distro
+#      package name.
 #
 # Keep Version in sync with Cargo.toml. %prep and packaging CI fail closed
 # if they disagree.
