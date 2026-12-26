@@ -139,7 +139,14 @@ impl LeaseStore {
         };
 
         if let Some((_current_owner, _current_token, stored_expires_at, state)) = current {
-            let state_enum = LeaseState::from_str(&state).unwrap_or(LeaseState::Expired);
+            // Unknown state is corruption, not expiry: treating it
+            // as free would let any acquirer steal the lease.
+            let Some(state_enum) = LeaseState::from_str(&state) else {
+                return Err(CaduceusError::LeaseStale {
+                    context: "acquire",
+                    stderr: format!("unknown lease state {state:?} for {issue_key}"),
+                });
+            };
 
             match state_enum {
                 LeaseState::Held if stored_expires_at > now => {
@@ -255,7 +262,12 @@ impl LeaseStore {
                         ),
                     });
                 }
-                let state_enum = LeaseState::from_str(&state).unwrap_or(LeaseState::Expired);
+                let Some(state_enum) = LeaseState::from_str(&state) else {
+                    return Err(CaduceusError::LeaseStale {
+                        context: "verify_fencing_token",
+                        stderr: format!("unknown lease state {state:?} for {issue_key}"),
+                    });
+                };
                 if state_enum != LeaseState::Held {
                     return Err(CaduceusError::LeaseStale {
                         context: "verify_fencing_token",

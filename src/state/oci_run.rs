@@ -327,22 +327,7 @@ impl OciRunDao {
                 message: format!("oci_run list_pending: {e}"),
             })?;
         let rows = stmt
-            .query_map([], |r| {
-                let state_str: String = r.get(2)?;
-                let state: OciLifecycleState =
-                    state_str.parse().unwrap_or(OciLifecycleState::Removed);
-                Ok(ContainerRunRow {
-                    run_id: r.get(0)?,
-                    container_id: r.get(1)?,
-                    state,
-                    engine: r.get(3)?,
-                    created_at: r.get(4)?,
-                    updated_at: r.get(5)?,
-                    daemon_id: r.get(6)?,
-                    issue_id: r.get(7)?,
-                    worker_command_sha256: r.get(8)?,
-                })
-            })
+            .query_map([], row_from_sql)
             .map_err(|e| CaduceusError::StateCorrupt {
                 path: ":memory:".into(),
                 message: format!("oci_run list_pending query: {e}"),
@@ -370,27 +355,12 @@ impl OciRunDao {
                 path: ":memory:".into(),
                 message: format!("oci_run get prepare: {e}"),
             })?;
-        let mut rows = stmt
-            .query_map(params![run_id], |r| {
-                let state_str: String = r.get(2)?;
-                let state: OciLifecycleState =
-                    state_str.parse().unwrap_or(OciLifecycleState::Removed);
-                Ok(ContainerRunRow {
-                    run_id: r.get(0)?,
-                    container_id: r.get(1)?,
-                    state,
-                    engine: r.get(3)?,
-                    created_at: r.get(4)?,
-                    updated_at: r.get(5)?,
-                    daemon_id: r.get(6)?,
-                    issue_id: r.get(7)?,
-                    worker_command_sha256: r.get(8)?,
-                })
-            })
-            .map_err(|e| CaduceusError::StateCorrupt {
+        let mut rows = stmt.query_map(params![run_id], row_from_sql).map_err(|e| {
+            CaduceusError::StateCorrupt {
                 path: ":memory:".into(),
                 message: format!("oci_run get query: {e}"),
-            })?;
+            }
+        })?;
         match rows.next() {
             Some(Ok(row)) => Ok(Some(row)),
             Some(Err(e)) => Err(CaduceusError::StateCorrupt {

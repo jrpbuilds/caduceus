@@ -83,7 +83,6 @@ pub fn executor_spec(runtime: &RuntimeFacts) -> caduceus::executor::ExecutorSpec
         worktree: runtime.worktree.clone(),
         run_id: runtime.run_id.clone(),
         context_json: "{\"key\":\"value\"}".to_string(),
-        worker_command: runtime.worker_command.clone(),
         cancellation: tokio_util::sync::CancellationToken::new(),
     }
 }

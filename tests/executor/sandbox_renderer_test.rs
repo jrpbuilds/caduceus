@@ -40,7 +40,6 @@ fn executor_spec_for(
         worktree: runtime.worktree.clone(),
         run_id: runtime.run_id.clone(),
         context_json: "{}".to_string(),
-        worker_command: runtime.worker_command.clone(),
         cancellation: tokio_util::sync::CancellationToken::new(),
     }
 }
@@ -1119,7 +1118,6 @@ fn pr_target_e_fallback_renders_pr_vars_and_no_issue_vars() {
         worktree: worktree.clone(),
         run_id: "run-pr-9".to_string(),
         context_json: "{}".to_string(),
-        worker_command: Vec::new(),
         cancellation: tokio_util::sync::CancellationToken::new(),
     };
     let resolved = caduceus::executor::sandbox_spec::resolve(cfg.sandbox(), &runtime, &spec_input)

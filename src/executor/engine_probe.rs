@@ -198,7 +198,10 @@ pub async fn probe_runtime_facts_with_daemon_id(
     Ok(RuntimeFacts {
         run_id: spec.run_id.clone(),
         target,
-        worker_command: spec.worker_command.clone(),
+        // Production runs use the image entrypoint; a non-empty
+        // argv exists only as a live-test harness fact, built by
+        // constructing `RuntimeFacts` directly.
+        worker_command: Vec::new(),
         worktree: spec.worktree.clone(),
         output_dir,
         daemon_id: daemon_id.to_string(),

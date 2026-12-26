@@ -13,7 +13,32 @@ use std::fs;
 use std::path::PathBuf;
 
 use caduceus::state::checkpoints::FinalizationStage;
-use caduceus::state::checkpoints::{checkpoint_for_run, persist_checkpoint, CheckpointRow};
+use caduceus::state::checkpoints::{checkpoint_for_run, CheckpointRow};
+
+/// Seed a checkpoint row directly (the production write seam was
+/// pruned; these tests pin the read paths).
+fn seed_checkpoint(
+    conn: &rusqlite::Connection,
+    run_id: &str,
+    stage: FinalizationStage,
+    checkpoint_data: Option<&str>,
+    operation_id: Option<&str>,
+    remote_marker: Option<&str>,
+) -> rusqlite::Result<()> {
+    conn.execute(
+        "INSERT OR REPLACE INTO checkpoints (run_id, stage, checkpoint_data, created_at, operation_id, remote_marker) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        rusqlite::params![
+            run_id,
+            stage.as_str(),
+            checkpoint_data,
+            chrono::Utc::now().to_rfc3339(),
+            operation_id,
+            remote_marker
+        ],
+    )?;
+    Ok(())
+}
 
 // Helpers
 
@@ -41,13 +66,13 @@ const ALL_STAGES: &[FinalizationStage] = &[
 ];
 
 #[test]
-fn persist_all_seven_checkpoints() {
+fn seed_all_seven_checkpoints() {
     let path = db_path();
     let conn = caduceus::state::store::open(&path).expect("open db");
 
     let run_id = "test-run-001";
     for stage in ALL_STAGES {
-        persist_checkpoint(&conn, run_id, *stage, None, None, None).expect("persist checkpoint");
+        seed_checkpoint(&conn, run_id, *stage, None, None, None).expect("persist checkpoint");
     }
 
     // Verify all seven are present in the correct order.
@@ -78,7 +103,7 @@ fn checkpoints_are_chronologically_ordered() {
 
     let run_id = "test-run-002";
     for stage in ALL_STAGES {
-        persist_checkpoint(&conn, run_id, *stage, None, None, None).expect("persist checkpoint");
+        seed_checkpoint(&conn, run_id, *stage, None, None, None).expect("persist checkpoint");
     }
 
     let rows: Vec<CheckpointRow> = checkpoint_for_run(&conn, run_id).expect("query checkpoints");
@@ -114,7 +139,7 @@ fn resume_returns_last_checkpoint() {
     let run_id = "test-run-003";
     // Write the first three checkpoints to simulate a crash after Pushed.
     for stage in &ALL_STAGES[..3] {
-        persist_checkpoint(&conn, run_id, *stage, None, None, None).expect("persist checkpoint");
+        seed_checkpoint(&conn, run_id, *stage, None, None, None).expect("persist checkpoint");
     }
 
     // Resume: we should get Pushed (the last durable checkpoint).
@@ -148,13 +173,13 @@ fn resume_returns_none_for_unknown_run() {
 // Checkpoint with data (commit_oid, pr_number, pr_url)
 
 #[test]
-fn persist_checkpoint_with_operation_data() {
+fn seed_checkpoint_with_operation_data() {
     let path = db_path();
     let conn = caduceus::state::store::open(&path).expect("open db");
 
     let run_id = "test-run-004";
     let data = r#"{"commit_oid":"abc123","branch":"feat/test"}"#;
-    persist_checkpoint(
+    seed_checkpoint(
         &conn,
         run_id,
         FinalizationStage::Committed,
@@ -189,7 +214,7 @@ fn repersist_same_stage_overwrites() {
     let data_v1 = r#"{"version":1}"#;
     let data_v2 = r#"{"version":2}"#;
 
-    persist_checkpoint(
+    seed_checkpoint(
         &conn,
         run_id,
         FinalizationStage::Committed,
@@ -198,7 +223,7 @@ fn repersist_same_stage_overwrites() {
         None,
     )
     .expect("persist v1");
-    persist_checkpoint(
+    seed_checkpoint(
         &conn,
         run_id,
         FinalizationStage::Committed,

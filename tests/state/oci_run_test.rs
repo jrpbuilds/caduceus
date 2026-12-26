@@ -1,5 +1,6 @@
 //! Tests for the oci_runs SQLite migration v5 and ContainerRunRow DAO.
 
+use caduceus::infra::error::CaduceusError;
 use caduceus::state::oci_run::{ContainerRunRow, OciLifecycleState, OciRunDao};
 
 /// Helper: open an in-memory SQLite database with the oci_runs schema
@@ -166,4 +167,37 @@ fn delete_oci_run() {
     // Deleting a non-existent row is a no-op (not an error)
     dao.delete("run-999")
         .expect("delete non-existent must not error");
+}
+
+/// A corrupt `oci_runs.state` (no CHECK on this table) must
+/// surface as StateCorrupt from `get()`, never collapse into the
+/// terminal `Removed` state that orphan detection trusts.
+#[test]
+fn get_with_corrupt_state_errors_instead_of_removed() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("state.db");
+    let conn = rusqlite::Connection::open(&path).expect("open db");
+    conn.execute_batch(
+        "CREATE TABLE oci_runs (run_id TEXT PRIMARY KEY, container_id TEXT, \
+         state TEXT NOT NULL, engine TEXT NOT NULL, created_at TEXT NOT NULL, \
+         updated_at TEXT NOT NULL, daemon_id TEXT NOT NULL, issue_id TEXT NOT NULL, \
+         worker_command_sha256 TEXT NOT NULL);",
+    )
+    .expect("create oci_runs table");
+    let dao = OciRunDao::new(conn);
+    dao.insert(&sample_row("run-corrupt", OciLifecycleState::Running))
+        .expect("insert");
+
+    let raw = rusqlite::Connection::open(&path).expect("open raw");
+    raw.execute(
+        "UPDATE oci_runs SET state = 'BogusState' WHERE run_id = 'run-corrupt'",
+        [],
+    )
+    .expect("corrupt state");
+
+    let result = dao.get("run-corrupt");
+    assert!(
+        matches!(result, Err(CaduceusError::StateCorrupt { .. })),
+        "corrupt state must error, got {result:?}"
+    );
 }

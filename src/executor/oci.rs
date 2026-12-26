@@ -234,8 +234,7 @@ fn prepare_pre_container(
 /// The `worker_command` config field was deleted (no host worker
 /// argv exists any more), but the `oci_runs.worker_command_sha256`
 /// column is retained until the next schema bump. The sentinel is
-/// the SHA-256 of the empty string — the digest the deleted
-/// `spec.worker_command.join(" ")` produced for the empty argv
+/// the SHA-256 of the empty string — the digest of the empty argv
 /// the OCI path always resolved.
 const WORKER_COMMAND_SENTINEL_SHA256: &str =
     "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";

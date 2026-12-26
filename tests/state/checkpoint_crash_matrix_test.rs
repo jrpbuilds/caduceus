@@ -30,9 +30,32 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use caduceus::state::checkpoints::FinalizationStage;
-use caduceus::state::checkpoints::{
-    checkpoint_for_run, last_checkpoint_for_run, persist_checkpoint,
-};
+use caduceus::state::checkpoints::{checkpoint_for_run, last_checkpoint_for_run};
+
+/// Seed a checkpoint row directly (the production write seam was
+/// pruned; these tests pin the read paths).
+fn seed_checkpoint(
+    conn: &rusqlite::Connection,
+    run_id: &str,
+    stage: FinalizationStage,
+    checkpoint_data: Option<&str>,
+    operation_id: Option<&str>,
+    remote_marker: Option<&str>,
+) -> rusqlite::Result<()> {
+    conn.execute(
+        "INSERT OR REPLACE INTO checkpoints (run_id, stage, checkpoint_data, created_at, operation_id, remote_marker) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        rusqlite::params![
+            run_id,
+            stage.as_str(),
+            checkpoint_data,
+            chrono::Utc::now().to_rfc3339(),
+            operation_id,
+            remote_marker
+        ],
+    )?;
+    Ok(())
+}
 
 // Helpers
 
@@ -46,9 +69,9 @@ fn db_path() -> PathBuf {
     dir.join("test.db")
 }
 
-fn persist_slice(conn: &rusqlite::Connection, run_id: &str, stages: &[FinalizationStage]) {
+fn seed_slice(conn: &rusqlite::Connection, run_id: &str, stages: &[FinalizationStage]) {
     for stage in stages {
-        persist_checkpoint(conn, run_id, *stage, None, None, None).expect("persist checkpoint");
+        seed_checkpoint(conn, run_id, *stage, None, None, None).expect("persist checkpoint");
     }
 }
 
@@ -123,7 +146,7 @@ fn crash_between_checkpoint_and_effect_result_validated() {
     let conn = caduceus::state::store::open(&path).expect("open db");
     let run_id = "crash-between-rv";
 
-    persist_checkpoint(
+    seed_checkpoint(
         &conn,
         run_id,
         FinalizationStage::ResultValidated,
@@ -152,7 +175,7 @@ fn crash_after_effect_result_validated() {
     let run_id = "crash-after-rv";
 
     // Persist up to and including ResultValidated.
-    persist_slice(&conn, run_id, &ALL_STAGES[..=0]);
+    seed_slice(&conn, run_id, &ALL_STAGES[..=0]);
 
     let last = last_checkpoint_for_run(&conn, run_id)
         .expect("query")
@@ -175,7 +198,7 @@ fn crash_before_checkpoint_committed() {
     let run_id = "crash-before-cm";
 
     // Persist only stages before Committed: [ResultValidated]
-    persist_slice(&conn, run_id, &ALL_STAGES[..1]);
+    seed_slice(&conn, run_id, &ALL_STAGES[..1]);
 
     let last = last_checkpoint_for_run(&conn, run_id)
         .expect("query")
@@ -199,7 +222,7 @@ fn crash_between_checkpoint_and_effect_committed() {
     let conn = caduceus::state::store::open(&path).expect("open db");
     let run_id = "crash-between-cm";
 
-    persist_checkpoint(
+    seed_checkpoint(
         &conn,
         run_id,
         FinalizationStage::Committed,
@@ -225,7 +248,7 @@ fn crash_after_effect_committed() {
     let run_id = "crash-after-cm";
 
     // Persist up to and including Committed.
-    persist_slice(&conn, run_id, &ALL_STAGES[..=1]);
+    seed_slice(&conn, run_id, &ALL_STAGES[..=1]);
 
     let last = last_checkpoint_for_run(&conn, run_id)
         .expect("query")
@@ -248,7 +271,7 @@ fn crash_before_checkpoint_pushed() {
     let run_id = "crash-before-ps";
 
     // Persist only stages before Pushed: [ResultValidated, Committed]
-    persist_slice(&conn, run_id, &ALL_STAGES[..2]);
+    seed_slice(&conn, run_id, &ALL_STAGES[..2]);
 
     let last = last_checkpoint_for_run(&conn, run_id)
         .expect("query")
@@ -272,7 +295,7 @@ fn crash_between_checkpoint_and_effect_pushed() {
     let conn = caduceus::state::store::open(&path).expect("open db");
     let run_id = "crash-between-ps";
 
-    persist_checkpoint(&conn, run_id, FinalizationStage::Pushed, None, None, None)
+    seed_checkpoint(&conn, run_id, FinalizationStage::Pushed, None, None, None)
         .expect("persist checkpoint");
 
     let last = last_checkpoint_for_run(&conn, run_id)
@@ -291,7 +314,7 @@ fn crash_after_effect_pushed() {
     let run_id = "crash-after-ps";
 
     // Persist up to and including Pushed.
-    persist_slice(&conn, run_id, &ALL_STAGES[..=2]);
+    seed_slice(&conn, run_id, &ALL_STAGES[..=2]);
 
     let last = last_checkpoint_for_run(&conn, run_id)
         .expect("query")
@@ -313,7 +336,7 @@ fn crash_before_checkpoint_pr_created() {
     let conn = caduceus::state::store::open(&path).expect("open db");
     let run_id = "crash-before-prc";
 
-    persist_slice(&conn, run_id, &ALL_STAGES[..3]);
+    seed_slice(&conn, run_id, &ALL_STAGES[..3]);
 
     let last = last_checkpoint_for_run(&conn, run_id)
         .expect("query")
@@ -337,7 +360,7 @@ fn crash_between_checkpoint_and_effect_pr_created() {
     let conn = caduceus::state::store::open(&path).expect("open db");
     let run_id = "crash-between-prc";
 
-    persist_checkpoint(
+    seed_checkpoint(
         &conn,
         run_id,
         FinalizationStage::PrCreated,
@@ -362,7 +385,7 @@ fn crash_after_effect_pr_created() {
     let conn = caduceus::state::store::open(&path).expect("open db");
     let run_id = "crash-after-prc";
 
-    persist_slice(&conn, run_id, &ALL_STAGES[..=3]);
+    seed_slice(&conn, run_id, &ALL_STAGES[..=3]);
 
     let last = last_checkpoint_for_run(&conn, run_id)
         .expect("query")
@@ -384,7 +407,7 @@ fn crash_before_checkpoint_commented() {
     let conn = caduceus::state::store::open(&path).expect("open db");
     let run_id = "crash-before-co";
 
-    persist_slice(&conn, run_id, &ALL_STAGES[..4]);
+    seed_slice(&conn, run_id, &ALL_STAGES[..4]);
 
     let last = last_checkpoint_for_run(&conn, run_id)
         .expect("query")
@@ -408,7 +431,7 @@ fn crash_between_checkpoint_and_effect_commented() {
     let conn = caduceus::state::store::open(&path).expect("open db");
     let run_id = "crash-between-co";
 
-    persist_checkpoint(
+    seed_checkpoint(
         &conn,
         run_id,
         FinalizationStage::Commented,
@@ -433,7 +456,7 @@ fn crash_after_effect_commented() {
     let conn = caduceus::state::store::open(&path).expect("open db");
     let run_id = "crash-after-co";
 
-    persist_slice(&conn, run_id, &ALL_STAGES[..=4]);
+    seed_slice(&conn, run_id, &ALL_STAGES[..=4]);
 
     let last = last_checkpoint_for_run(&conn, run_id)
         .expect("query")
@@ -455,7 +478,7 @@ fn crash_before_checkpoint_awaiting_review() {
     let conn = caduceus::state::store::open(&path).expect("open db");
     let run_id = "crash-before-ar";
 
-    persist_slice(&conn, run_id, &ALL_STAGES[..5]);
+    seed_slice(&conn, run_id, &ALL_STAGES[..5]);
 
     let last = last_checkpoint_for_run(&conn, run_id)
         .expect("query")
@@ -479,7 +502,7 @@ fn crash_between_checkpoint_and_effect_awaiting_review() {
     let conn = caduceus::state::store::open(&path).expect("open db");
     let run_id = "crash-between-ar";
 
-    persist_checkpoint(
+    seed_checkpoint(
         &conn,
         run_id,
         FinalizationStage::AwaitingReview,
@@ -504,7 +527,7 @@ fn crash_after_effect_awaiting_review() {
     let conn = caduceus::state::store::open(&path).expect("open db");
     let run_id = "crash-after-ar";
 
-    persist_slice(&conn, run_id, &ALL_STAGES[..=5]);
+    seed_slice(&conn, run_id, &ALL_STAGES[..=5]);
 
     let last = last_checkpoint_for_run(&conn, run_id)
         .expect("query")
@@ -526,7 +549,7 @@ fn crash_before_checkpoint_done() {
     let conn = caduceus::state::store::open(&path).expect("open db");
     let run_id = "crash-before-dn";
 
-    persist_slice(&conn, run_id, &ALL_STAGES[..6]);
+    seed_slice(&conn, run_id, &ALL_STAGES[..6]);
 
     let last = last_checkpoint_for_run(&conn, run_id)
         .expect("query")
@@ -550,7 +573,7 @@ fn crash_between_checkpoint_and_effect_done() {
     let conn = caduceus::state::store::open(&path).expect("open db");
     let run_id = "crash-between-dn";
 
-    persist_checkpoint(&conn, run_id, FinalizationStage::Done, None, None, None)
+    seed_checkpoint(&conn, run_id, FinalizationStage::Done, None, None, None)
         .expect("persist checkpoint");
 
     let last = last_checkpoint_for_run(&conn, run_id)
@@ -569,7 +592,7 @@ fn crash_after_effect_done() {
     let run_id = "crash-after-dn";
 
     // Persist all seven stages.
-    persist_slice(&conn, run_id, ALL_STAGES);
+    seed_slice(&conn, run_id, ALL_STAGES);
 
     let last = last_checkpoint_for_run(&conn, run_id)
         .expect("query")
@@ -635,7 +658,7 @@ fn pilot_child_if_requested() {
         pilot_park_child();
     }
 
-    persist_checkpoint(
+    seed_checkpoint(
         &conn,
         &run_id,
         pilot_stage_by_name(&stage_name),
@@ -747,7 +770,7 @@ fn pilot_kill_and_assert_sigkill(guard: &mut PilotChildGuard) {
 
 fn pilot_seed(db: &Path, run_id: &str, stages: &[FinalizationStage]) {
     let conn = caduceus::state::store::open(db).expect("seed open db");
-    persist_slice(&conn, run_id, stages);
+    seed_slice(&conn, run_id, stages);
     conn.close().expect("seed close");
 }
 

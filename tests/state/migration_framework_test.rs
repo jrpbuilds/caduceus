@@ -314,6 +314,23 @@ fn stale_v6_is_rejected_not_migrated() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+/// A store below the registry floor (v0) can never reach
+/// SCHEMA_VERSION through the chain: open must fail closed with
+/// StateCorrupt instead of stamping the current version over
+/// migrations that never ran.
+#[test]
+fn registry_gap_below_v1_is_rejected_not_stamped() {
+    let dir = harness::temp_dir("gap-v0");
+    let path = harness::sqlite_store_at_version(&dir, 0);
+    let err = open(&path).expect_err("v0 store must be rejected, not stamped");
+    assert!(
+        matches!(err, CaduceusError::StateCorrupt { .. }),
+        "gap must surface StateCorrupt, got: {err:?}"
+    );
+    harness::assert_sqlite_version(&path, 0);
+    let _ = fs::remove_dir_all(&dir);
+}
+
 // -----------------------------------------------------------------------
 // Matrix area 2 — idempotency (SQLite)
 // -----------------------------------------------------------------------

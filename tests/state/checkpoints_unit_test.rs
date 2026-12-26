@@ -3,12 +3,37 @@
 use caduceus::state::checkpoints::FinalizationStage;
 use caduceus::state::checkpoints::{
     checkpoint_for_run, delete_checkpoints_for_run, delete_checkpoints_for_run_in,
-    last_checkpoint_for_run, persist_checkpoint, CheckpointRow,
+    last_checkpoint_for_run, CheckpointRow,
 };
 use caduceus::state::store;
 
+/// Seed a checkpoint row directly (the production write seam was
+/// pruned; these tests pin the read/delete paths).
+fn seed_checkpoint(
+    conn: &rusqlite::Connection,
+    run_id: &str,
+    stage: FinalizationStage,
+    checkpoint_data: Option<&str>,
+    operation_id: Option<&str>,
+    remote_marker: Option<&str>,
+) -> rusqlite::Result<()> {
+    conn.execute(
+        "INSERT OR REPLACE INTO checkpoints (run_id, stage, checkpoint_data, created_at, operation_id, remote_marker) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        rusqlite::params![
+            run_id,
+            stage.as_str(),
+            checkpoint_data,
+            chrono::Utc::now().to_rfc3339(),
+            operation_id,
+            remote_marker
+        ],
+    )?;
+    Ok(())
+}
+
 #[test]
-fn persist_and_read_back() {
+fn seed_and_read_back() {
     let path = std::env::temp_dir().join(format!("cp-unit-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&path);
     std::fs::create_dir_all(&path).unwrap();
@@ -16,7 +41,7 @@ fn persist_and_read_back() {
     let conn = store::open(&db).expect("open db");
 
     let run_id = "unit-run-1";
-    persist_checkpoint(
+    seed_checkpoint(
         &conn,
         run_id,
         FinalizationStage::Committed,
@@ -25,8 +50,7 @@ fn persist_and_read_back() {
         None,
     )
     .expect("persist");
-    persist_checkpoint(&conn, run_id, FinalizationStage::Pushed, None, None, None)
-        .expect("persist");
+    seed_checkpoint(&conn, run_id, FinalizationStage::Pushed, None, None, None).expect("persist");
 
     let rows: Vec<CheckpointRow> = checkpoint_for_run(&conn, run_id).expect("query");
     assert_eq!(rows.len(), 2);
@@ -64,7 +88,7 @@ fn overwrite_same_stage() {
     let conn = store::open(&db).expect("open db");
 
     let run_id = "unit-run-overwrite";
-    persist_checkpoint(
+    seed_checkpoint(
         &conn,
         run_id,
         FinalizationStage::Pushed,
@@ -73,7 +97,7 @@ fn overwrite_same_stage() {
         None,
     )
     .expect("persist v1");
-    persist_checkpoint(
+    seed_checkpoint(
         &conn,
         run_id,
         FinalizationStage::Pushed,
@@ -99,7 +123,7 @@ fn delete_checkpoints_for_run_test() {
     let conn = store::open(&db).expect("open db");
 
     let run_id = "unit-run-del";
-    persist_checkpoint(
+    seed_checkpoint(
         &conn,
         run_id,
         FinalizationStage::Committed,
@@ -108,8 +132,7 @@ fn delete_checkpoints_for_run_test() {
         None,
     )
     .expect("persist");
-    persist_checkpoint(&conn, run_id, FinalizationStage::Pushed, None, None, None)
-        .expect("persist");
+    seed_checkpoint(&conn, run_id, FinalizationStage::Pushed, None, None, None).expect("persist");
 
     delete_checkpoints_for_run(&conn, run_id).expect("delete");
 
@@ -126,7 +149,7 @@ fn delete_for_run_in_removes_only_target_run_rows() {
     std::fs::create_dir_all(&path).unwrap();
 
     let conn = store::open_in(&path).expect("open store in state dir");
-    persist_checkpoint(
+    seed_checkpoint(
         &conn,
         "run-a",
         FinalizationStage::Committed,
@@ -135,9 +158,9 @@ fn delete_for_run_in_removes_only_target_run_rows() {
         None,
     )
     .expect("persist a1");
-    persist_checkpoint(&conn, "run-a", FinalizationStage::Pushed, None, None, None)
+    seed_checkpoint(&conn, "run-a", FinalizationStage::Pushed, None, None, None)
         .expect("persist a2");
-    persist_checkpoint(
+    seed_checkpoint(
         &conn,
         "run-b",
         FinalizationStage::Committed,
@@ -185,7 +208,7 @@ fn last_checkpoint_is_furthest_stage_not_latest_write() {
         FinalizationStage::Pushed,
         FinalizationStage::PrCreated,
     ] {
-        persist_checkpoint(&conn, run_id, stage, None, None, None).expect("persist");
+        seed_checkpoint(&conn, run_id, stage, None, None, None).expect("persist");
     }
     conn.execute(
         "UPDATE checkpoints SET created_at = '2999-01-01T00:00:00Z' WHERE run_id = ?1 AND stage = 'committed'",

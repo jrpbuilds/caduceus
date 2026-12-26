@@ -1087,31 +1087,17 @@ fn external_closed_supersedes_running() {
 }
 
 #[test]
-fn external_force_push_invalidates() {
-    let (queued_fields, queued_effect) = transition(
+fn external_closed_settles_queued_locally() {
+    let (fields, effect) = transition(
         &queued(SHA_A, 1),
         &CheckEvent::ExternalInvalidation {
-            reason: ExternalReason::ForcePush,
+            reason: ExternalReason::ClosedMerged,
             generation: 1,
         },
         &map(),
     );
-    assert_eq!(queued_fields.check_state, CheckState::Superseded);
-    assert_eq!(queued_effect, CheckEffect::LocalTerminal);
-
-    let (running_fields, running_effect) = transition(
-        &running(SHA_A, 1, 42),
-        &CheckEvent::ExternalInvalidation {
-            reason: ExternalReason::ForcePush,
-            generation: 1,
-        },
-        &map(),
-    );
-    assert_eq!(running_fields.check_state, CheckState::Superseded);
-    assert!(matches!(
-        running_effect,
-        CheckEffect::CompleteSuperseded { .. }
-    ));
+    assert_eq!(fields.check_state, CheckState::Superseded);
+    assert_eq!(effect, CheckEffect::LocalTerminal);
 }
 
 // ---------------------------------------------------------------------------

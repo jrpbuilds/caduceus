@@ -92,7 +92,6 @@ fn pr_spec(worktree: &Path) -> ExecutorSpec {
         worktree: worktree.to_path_buf(),
         run_id: RUN_ID.to_string(),
         context_json: "{}".to_string(),
-        worker_command: Vec::new(),
         cancellation: tokio_util::sync::CancellationToken::new(),
     }
 }
