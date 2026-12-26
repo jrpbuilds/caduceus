@@ -1712,7 +1712,7 @@ impl caduceus::llm::client::ChatClient for SlowTransientClient {
     > {
         self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Box::pin(async {
-            tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+            tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
             Err(CaduceusError::LlmApi {
                 status: 503,
                 message: "slow transient".to_string(),
@@ -1741,7 +1741,7 @@ async fn transient_resend_honours_deadline() {
     let finding = rep();
     let mut deadline_inputs = inputs(&h.cfg, None);
     deadline_inputs.deadline =
-        Some(std::time::Instant::now() + std::time::Duration::from_millis(150));
+        Some(std::time::Instant::now() + std::time::Duration::from_millis(500));
     let result = verify_cluster(
         &client,
         "fake-model",

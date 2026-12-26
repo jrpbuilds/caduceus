@@ -13,10 +13,11 @@
 //! `IsolatedState`, `spawn_daemon`, `wait_with_timeout`. Pure
 //! state tests (AC-03, AC-09, AC-15) call library APIs directly;
 //! binary-spawn tests run the real `caduceus` binary against a
-//! hermetic Wiremock + tempdir harness. AC-10 re-uses the
-//! canonical isolation-escape tests via `#[path]`; /12/13
-//! are thin Rust exit-code checks; the deep doctor-category
-//! contract is pinned by `tests/integration/canary_gate_test.rs`.
+//! hermetic Wiremock + tempdir harness. AC-10 (OCI isolation) is
+//! proven by `tests/executor/oci_isolation_live_test.rs` and
+//! `tests/executor/policy_test.rs`; AC-12/AC-13 are thin Rust
+//! exit-code checks; the deep doctor-category contract is pinned
+//! by `tests/integration/canary_gate_test.rs`.
 //!
 //! ## Binary precondition
 //!
@@ -63,14 +64,6 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
-
-// ---------------------------------------------------------------------------
-// AC-10 — the isolation boundaries are proven by the live certification
-// suite (see `tests/executor/oci_isolation_live_test.rs` and the
-// checklist mapping in `tests/executor/certification_mapping_test.rs`).
-// This thin function is the failure-matrix pointer that asserts the
-// typed boundary surface still compiles and exports the pipeline.
-// ---------------------------------------------------------------------------
 
 // ---------------------------------------------------------------------------
 // Binary precondition.
@@ -634,33 +627,11 @@ async fn test_concurrency_fencing_circuit_injected_clock() {
 }
 
 // Section 5 — Isolation + Cron + Gateway (AC-10, AC-12, AC-13)
-
-/// 7.2-AC-10 — Prove the OCI Git-less, secret, mount, network,
-/// resource, and image-policy boundaries.
-///
-/// The canonical coverage lives in the live certification suite
-/// `tests/executor/oci_isolation_live_test.rs`, driven by the CI
-/// `oci-live-certification` job — see the checklist
-/// mapping in `tests/executor/certification_mapping_test.rs`. The
-/// argv-prototype stubs this test used to re-export were deleted as
-/// vacuous-green; the typed `resolve`/`render` pipeline remains the
-/// load-bearing boundary, so this pointer asserts the surface still
-/// compiles and exports.
-#[test]
-fn test_oci_isolation_boundaries() {
-    // The canonical live isolation tests are gated behind
-    // `CADUCEUS_RUN_ISOLATION_TESTS` and driven by the CI job; the
-    // `SandboxSpec` + `resolve`/`render` pipeline is the
-    // load-bearing boundary.
-    use caduceus::executor::sandbox_spec::SandboxSpec;
-    use caduceus::executor::ExecutorSpec;
-
-    // Compile-time check: the surface we depend on is exported.
-    let _ = std::marker::PhantomData::<SandboxSpec>;
-    let _ = std::marker::PhantomData::<ExecutorSpec>;
-    // The live tests in `oci_isolation_live_test.rs` cover the
-    // escape vectors. We do NOT duplicate them here.
-}
+//
+// AC-10 (OCI Git-less, secret, mount, network, resource, and image-policy
+// boundaries) is enforced by `tests/executor/oci_isolation_live_test.rs`
+// (mapped in `tests/executor/certification_mapping_test.rs`) and the pure
+// renderer/policy pins in `tests/executor/policy_test.rs`.
 
 /// — Prove an unavailable cron endpoint returns
 /// host capability failure with no wrapper or registration

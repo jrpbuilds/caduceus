@@ -1097,6 +1097,7 @@ fn g17_error_arm_grid() {
 #[test]
 fn g12_gate_row_docs_post_cap_warning_confirmed_high() {
     let mut input = base_input();
+    input.category = Category::Docs;
     input.effective_severity = Severity::Warning;
     input.finder_confidence = 90;
     input.verifier = outcome(Verification::Confirmed, 90, true);
@@ -1115,6 +1116,7 @@ fn g12_gate_row_docs_post_cap_warning_confirmed_high() {
 #[test]
 fn g13_gate_row_tests_post_cap_warning_confirmed_high() {
     let mut input = base_input();
+    input.category = Category::Tests;
     input.effective_severity = Severity::Warning;
     input.verifier = outcome(Verification::Confirmed, 95, true);
     check(
@@ -1132,6 +1134,7 @@ fn g13_gate_row_tests_post_cap_warning_confirmed_high() {
 #[test]
 fn g14_gate_row_other_post_cap_warning_confirmed_high() {
     let mut input = base_input();
+    input.category = Category::Other;
     input.effective_severity = Severity::Warning;
     input.verifier = outcome(Verification::Confirmed, 95, true);
     check(

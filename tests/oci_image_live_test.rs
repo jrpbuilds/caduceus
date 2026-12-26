@@ -1,8 +1,11 @@
 //! Opt-in live OCI image tests.
 //!
-//! These tests are intentionally inert unless `CADUCEUS_OCI_LIVE` selects an
-//! engine. A selected suite also requires `CADUCEUS_LIVE_TEST_IMAGE`, a
-//! digest-pinned reference suitable for the local registry credentials.
+//! Every test is `#[ignore]`d by default so plain CI reports honest skips
+//! rather than vacuous passes. When invoked with `--ignored`, each test
+//! fails closed unless `CADUCEUS_OCI_LIVE` selects its engine (`docker`,
+//! `podman`, or `1`), `CADUCEUS_LIVE_TEST_IMAGE` is a digest-pinned
+//! reference, the engine daemon is reachable, and image acquisition
+//! succeeds.
 //!
 //! Docker/Podman image command differences remain confined to
 //! `OciImageAdapter`; these live cases share the same acquisition path.
@@ -19,43 +22,45 @@ use caduceus::infra::error::CaduceusError;
 use serde_json::Value;
 use tempfile::TempDir;
 
-fn selected(engine: SandboxEngine) -> bool {
+fn require_selected(engine: SandboxEngine) {
+    let bin = engine.binary_name();
     match std::env::var("CADUCEUS_OCI_LIVE").ok().as_deref() {
-        None | Some("") => {
-            println!("skipped: set CADUCEUS_OCI_LIVE=docker|podman|1");
-            false
-        }
-        Some("1") => true,
-        Some(value) => value == engine.binary_name(),
+        Some("1") => {}
+        Some(value) if value == bin => {}
+        other => panic!(
+            "live {bin} image test requires CADUCEUS_OCI_LIVE={bin} (or 1), got {other:?}; \
+             filter by `{bin}_tier_` when running a single engine"
+        ),
     }
 }
 
-fn configured_image() -> Option<String> {
-    match std::env::var("CADUCEUS_LIVE_TEST_IMAGE") {
-        Ok(reference) if reference.contains("@sha256:") => Some(reference),
-        Ok(_) => panic!("CADUCEUS_LIVE_TEST_IMAGE must be digest-pinned"),
-        Err(_) => {
-            println!("skipped: set CADUCEUS_LIVE_TEST_IMAGE to a digest-pinned image");
-            None
-        }
-    }
+fn require_configured_image() -> String {
+    let reference = std::env::var("CADUCEUS_LIVE_TEST_IMAGE").expect(
+        "CADUCEUS_LIVE_TEST_IMAGE must be set to a digest-pinned image for live OCI image tests",
+    );
+    assert!(
+        reference.contains("@sha256:"),
+        "CADUCEUS_LIVE_TEST_IMAGE must be digest-pinned, got: {reference}"
+    );
+    reference
 }
 
-fn engine_available(engine: SandboxEngine) -> bool {
+fn require_engine_available(engine: SandboxEngine) {
     let format = match engine {
         SandboxEngine::Docker => "{{.SecurityOptions}}",
         SandboxEngine::Podman => "{{.Host.Security.Rootless}}",
     };
-    match Command::new(engine.binary_name())
+    let bin = engine.binary_name();
+    let output = Command::new(bin)
         .args(["info", "--format", format])
         .output()
-    {
-        Ok(output) if output.status.success() => true,
-        _ => {
-            println!("skipped: {} daemon is unavailable", engine.binary_name());
-            false
-        }
-    }
+        .unwrap_or_else(|e| panic!("{bin} daemon probe failed to spawn: {e}"));
+    assert!(
+        output.status.success(),
+        "{bin} daemon is unavailable (status {:?}): {}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
 }
 
 struct LiveRun {
@@ -66,14 +71,13 @@ struct LiveRun {
     engine: SandboxEngine,
 }
 
-async fn acquire(engine: SandboxEngine, label: &str) -> Option<LiveRun> {
-    if !selected(engine) || !engine_available(engine) {
-        return None;
-    }
-    let image_ref = configured_image()?;
+async fn acquire(engine: SandboxEngine, label: &str) -> LiveRun {
+    require_selected(engine);
+    require_engine_available(engine);
+    let image_ref = require_configured_image();
     let temp = tempfile::tempdir().expect("live test tempdir");
     let run_dir = temp.path().join(label);
-    let result = ensure_image_with_adapter(
+    let image = ensure_image_with_adapter(
         OciImageAdapter::new(engine),
         engine,
         &image_ref,
@@ -82,25 +86,15 @@ async fn acquire(engine: SandboxEngine, label: &str) -> Option<LiveRun> {
         &run_dir,
         &format!("live-{label}"),
     )
-    .await;
-    let image = match result {
-        Ok(image) => image,
-        Err(CaduceusError::OciPullFailed { stderr, .. }) => {
-            println!(
-                "skipped: {} image pull unavailable: {stderr}",
-                engine.binary_name()
-            );
-            return None;
-        }
-        Err(error) => panic!("live image acquisition failed: {error}"),
-    };
-    Some(LiveRun {
+    .await
+    .unwrap_or_else(|error| panic!("live image acquisition failed: {error}"));
+    LiveRun {
         _temp: temp,
         run_dir,
         image,
         image_ref,
         engine,
-    })
+    }
 }
 
 fn assert_no_container(engine: SandboxEngine, run_id: &str) {
@@ -117,27 +111,25 @@ fn assert_no_container(engine: SandboxEngine, run_id: &str) {
 }
 
 async fn run_tier(engine: SandboxEngine, label: &str) {
-    let Some(run) = acquire(engine, label).await else {
-        return;
-    };
+    let run = acquire(engine, label).await;
     assert!(!run.image.id.is_empty());
     assert_no_container(run.engine, &format!("live-{label}"));
 }
 
 #[tokio::test]
+#[ignore = "live Docker image test: set CADUCEUS_OCI_LIVE=docker|1 and CADUCEUS_LIVE_TEST_IMAGE=<digest-ref>"]
 async fn docker_tier_pulls_a_real_digest_pinned_image() {
     run_tier(SandboxEngine::Docker, "docker-pull").await;
 }
 
 #[tokio::test]
+#[ignore = "live Podman image test: set CADUCEUS_OCI_LIVE=podman|1 and CADUCEUS_LIVE_TEST_IMAGE=<digest-ref>"]
 async fn podman_tier_pulls_a_real_digest_pinned_image() {
     run_tier(SandboxEngine::Podman, "podman-pull").await;
 }
 
 async fn wrong_digest_tier(engine: SandboxEngine, label: &str) {
-    let Some(run) = acquire(engine, label).await else {
-        return;
-    };
+    let run = acquire(engine, label).await;
     let base = run
         .image_ref
         .split_once('@')
@@ -152,19 +144,19 @@ async fn wrong_digest_tier(engine: SandboxEngine, label: &str) {
 }
 
 #[tokio::test]
+#[ignore = "live Docker image test: set CADUCEUS_OCI_LIVE=docker|1 and CADUCEUS_LIVE_TEST_IMAGE=<digest-ref>"]
 async fn docker_tier_rejects_a_wrong_digest_before_create() {
     wrong_digest_tier(SandboxEngine::Docker, "docker-digest").await;
 }
 
 #[tokio::test]
+#[ignore = "live Podman image test: set CADUCEUS_OCI_LIVE=podman|1 and CADUCEUS_LIVE_TEST_IMAGE=<digest-ref>"]
 async fn podman_tier_rejects_a_wrong_digest_before_create() {
     wrong_digest_tier(SandboxEngine::Podman, "podman-digest").await;
 }
 
 async fn arch_mismatch_tier(engine: SandboxEngine, label: &str) {
-    let Some(run) = acquire(engine, label).await else {
-        return;
-    };
+    let run = acquire(engine, label).await;
     let bad_host = HostPlatform {
         architecture: "unsupported-live-architecture".to_string(),
         variant: None,
@@ -188,19 +180,19 @@ async fn arch_mismatch_tier(engine: SandboxEngine, label: &str) {
 }
 
 #[tokio::test]
+#[ignore = "live Docker image test: set CADUCEUS_OCI_LIVE=docker|1 and CADUCEUS_LIVE_TEST_IMAGE=<digest-ref>"]
 async fn docker_tier_rejects_an_architecture_mismatch_before_create() {
     arch_mismatch_tier(SandboxEngine::Docker, "docker-arch").await;
 }
 
 #[tokio::test]
+#[ignore = "live Podman image test: set CADUCEUS_OCI_LIVE=podman|1 and CADUCEUS_LIVE_TEST_IMAGE=<digest-ref>"]
 async fn podman_tier_rejects_an_architecture_mismatch_before_create() {
     arch_mismatch_tier(SandboxEngine::Podman, "podman-arch").await;
 }
 
 async fn provenance_tier(engine: SandboxEngine, label: &str) {
-    let Some(run) = acquire(engine, label).await else {
-        return;
-    };
+    let run = acquire(engine, label).await;
     let line =
         std::fs::read_to_string(run.run_dir.join("provenance.log")).expect("live provenance log");
     let record: Value = serde_json::from_str(line.lines().next().expect("provenance line"))
@@ -222,11 +214,13 @@ async fn provenance_tier(engine: SandboxEngine, label: &str) {
 }
 
 #[tokio::test]
+#[ignore = "live Docker image test: set CADUCEUS_OCI_LIVE=docker|1 and CADUCEUS_LIVE_TEST_IMAGE=<digest-ref>"]
 async fn docker_tier_records_provenance() {
     provenance_tier(SandboxEngine::Docker, "docker-provenance").await;
 }
 
 #[tokio::test]
+#[ignore = "live Podman image test: set CADUCEUS_OCI_LIVE=podman|1 and CADUCEUS_LIVE_TEST_IMAGE=<digest-ref>"]
 async fn podman_tier_records_provenance() {
     provenance_tier(SandboxEngine::Podman, "podman-provenance").await;
 }

@@ -144,20 +144,27 @@ fn isolation_flags_precede_image() {
     );
 }
 
-// network_mode_applied — the default network mode is `none`
-// (loopback-only); `unrestricted` opts into the engine's default
-// isolated bridge and renders `--network bridge`, never host
+// Default network mode is `none` (loopback-only) on both engines.
 
 #[test]
 fn network_mode_applied() {
+    use caduceus::infra::config::SandboxNetwork;
+
     let cfg = default_cfg();
+    assert_eq!(cfg.sandbox().network, SandboxNetwork::None);
     let spec = resolve_from(&cfg);
-    let argv = render(&spec, SandboxEngine::Docker);
-    let network_pos = argv
-        .iter()
-        .position(|a| a == "--network")
-        .expect("--network");
-    assert_eq!(argv[network_pos + 1], "none");
+    for engine in [SandboxEngine::Docker, SandboxEngine::Podman] {
+        let argv = render(&spec, engine);
+        let network_pos = argv
+            .iter()
+            .position(|a| a == "--network")
+            .expect("--network");
+        assert_eq!(
+            argv[network_pos + 1],
+            "none",
+            "default network mode must render --network none ({engine:?}); got: {argv:?}"
+        );
+    }
 }
 
 // both_network_modes_pass_host_escalation_validation — SAN-NET-4:
@@ -230,20 +237,6 @@ fn unrestricted_config_renders_bridge() {
         assert_ne!(argv[pos + 1], "none");
         assert_ne!(argv[pos + 1], "host");
     }
-}
-
-// no_network_mode_gives_none — default network mode → --network=none
-
-#[test]
-fn no_network_mode_gives_none() {
-    let cfg = default_cfg();
-    let spec = resolve_from(&cfg);
-    let argv = render(&spec, SandboxEngine::Docker);
-    let network_pos = argv
-        .iter()
-        .position(|a| a == "--network")
-        .expect("--network");
-    assert_eq!(argv[network_pos + 1], "none");
 }
 
 // git-shadow worker — `.git` is shadowed read-only, never writable
