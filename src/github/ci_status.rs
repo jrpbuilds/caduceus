@@ -30,9 +30,9 @@ use chrono::{DateTime, Utc};
 use serde::Deserialize;
 use url::Url;
 
-use crate::github::link_header::next_url_from_link_header;
+use crate::github::link_header::parse_next_link;
 use crate::github::poll::MAX_PAGES_PER_ENDPOINT;
-use crate::github::{rate_limit_from_headers, Client, RateLimitInfo, Response, ACCEPT_VALUE};
+use crate::github::{Client, Response, ACCEPT_VALUE};
 use crate::infra::error::CaduceusError;
 
 /// Check runs fetched per page. GitHub's documented maximum.
@@ -433,7 +433,8 @@ async fn fetch_check_runs(
             collected.total_count = page.total_count;
         }
         collected.check_runs.extend(page.check_runs);
-        next = parse_next_link(&response);
+        next = parse_next_link(client.base_url(), &response)
+            .map_err(|err| CiLookupError::Retryable(format!("CI gate: {err}")))?;
         if next.is_some() && pages >= MAX_PAGES_PER_ENDPOINT {
             return Err(CiLookupError::Retryable(format!(
                 "CI gate: check-runs for {owner}/{repo}@{head_sha} truncated at page cap"
@@ -466,12 +467,9 @@ async fn get_ci_url(
 }
 
 fn observe_rate_limit(response: &Response) -> Result<(), CiLookupError> {
-    if let Some(observation) = rate_limit_from_headers(&response.headers, response.status) {
-        if observation.remaining == 0 {
-            return Err(CiLookupError::RateLimited(rate_limited(observation)));
-        }
-    }
-    // 200/304 are success; anything else that arrived as Ok is unexpected.
+    // Successful 200/304 pages parse even when they report
+    // `x-ratelimit-remaining: 0`. Real exhaustion surfaces as the
+    // transport's typed 403/429 error.
     if !matches!(response.status, 200 | 304) {
         return Err(map_http_status(response.status, &response.body));
     }
@@ -501,21 +499,5 @@ fn map_http_status(status: u16, body: &[u8]) -> CiLookupError {
             limit: None,
         }),
         _ => CiLookupError::Retryable(format!("CI gate: HTTP {status}: {message}")),
-    }
-}
-
-fn parse_next_link(response: &Response) -> Option<Url> {
-    use reqwest::header::LINK;
-    let header = response.headers.get(LINK)?.to_str().ok()?;
-    next_url_from_link_header(header).and_then(|raw| Url::parse(&raw).ok())
-}
-
-fn rate_limited(observation: RateLimitInfo) -> CaduceusError {
-    let now = chrono::Utc::now().timestamp();
-    let reset_at = (observation.reset_at_unix.saturating_sub(now)).max(0) as u64;
-    CaduceusError::RateLimited {
-        reset_at,
-        remaining: observation.remaining,
-        limit: observation.limit,
     }
 }

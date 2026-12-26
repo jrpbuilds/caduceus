@@ -131,6 +131,20 @@ fn same_repo_row_passes_gate() {
 }
 
 #[test]
+fn same_repo_row_passes_gate_case_insensitively() {
+    let pr = decode(pr_row(
+        Some("octocat/hello-world"),
+        Some("OctoCat/Hello-World"),
+    ));
+    let status = classify_fork(&pr);
+    assert_eq!(status, ForkStatus::SameRepo);
+    assert!(
+        status.passes(),
+        "case-differing owner/repo pairs must pass the gate"
+    );
+}
+
+#[test]
 fn fork_row_classifies_fork_with_identity() {
     let pr = decode(pr_row(Some("octocat/hello-world"), Some("octocat/other")));
     let status = classify_fork(&pr);
@@ -237,16 +251,11 @@ fn null_base_full_name_classifies_base_repo_missing() {
 }
 
 #[test]
-fn full_name_comparison_is_exact_not_case_folded() {
+fn full_name_comparison_is_case_insensitive() {
     let pr = decode(pr_row(Some("Octo/Repo"), Some("octo/repo")));
     let status = classify_fork(&pr);
-    assert_eq!(
-        status,
-        ForkStatus::Fork {
-            head_repo: "octo/repo".to_string(),
-        }
-    );
-    assert!(!status.passes(), "strict inequality fails closed");
+    assert_eq!(status, ForkStatus::SameRepo);
+    assert!(status.passes(), "case-only repo diff is same-repo");
 }
 
 // The AC3-by-construction test: every non-SameRepo verdict (the full
@@ -263,7 +272,6 @@ fn only_proven_same_repo_passes_gate() {
         pr_row(None, Some("octocat/hello-world")),
         row_without_base(),
         row_without_base_full_name_key(),
-        pr_row(Some("Octo/Repo"), Some("octo/repo")),
     ];
     for row in rows {
         let pr = decode(row);

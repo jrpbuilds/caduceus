@@ -350,7 +350,7 @@ pub(crate) async fn list_pr_comments(
                 created_at: comment.created_at,
             });
         }
-        url = next_page_url(&response, page as u32 + 1);
+        url = next_page_url(client, &response, page as u32 + 1)?;
     }
     Ok(all)
 }
@@ -370,21 +370,31 @@ fn join_api_path(client: &Client, path: &str) -> Url {
 /// synthesizing `page=N&per_page=…` when the header omits a query
 /// (mirrors `sticky_comment.rs`'s `next_page_url` so test fixtures
 /// stay simple).
-fn next_page_url(response: &Response, next_page_number: u32) -> Option<Url> {
+fn next_page_url(
+    client: &Client,
+    response: &Response,
+    next_page_number: u32,
+) -> CaduceusResult<Option<Url>> {
+    use crate::github::link_header::same_origin_next_url;
     use reqwest::header::LINK;
-    let header = response.headers.get(LINK)?.to_str().ok()?;
-    let next_url = next_url_from_link_header(header)?;
-    if next_url.contains("page=") {
-        return Url::parse(&next_url).ok();
-    }
-    let (path, query) = next_url.split_once('?').unwrap_or((&next_url, ""));
-    let extra = format!("page={next_page_number}&per_page={COMMENTS_PER_PAGE}");
-    let combined = if query.is_empty() {
-        format!("{path}?{extra}")
-    } else {
-        format!("{path}?{query}&{extra}")
+    let Some(header) = response.headers.get(LINK).and_then(|h| h.to_str().ok()) else {
+        return Ok(None);
     };
-    Url::parse(&combined).ok()
+    let Some(next_url) = next_url_from_link_header(header) else {
+        return Ok(None);
+    };
+    let raw = if next_url.contains("page=") {
+        next_url
+    } else {
+        let (path, query) = next_url.split_once('?').unwrap_or((&next_url, ""));
+        let extra = format!("page={next_page_number}&per_page={COMMENTS_PER_PAGE}");
+        if query.is_empty() {
+            format!("{path}?{extra}")
+        } else {
+            format!("{path}?{query}&{extra}")
+        }
+    };
+    same_origin_next_url(client.base_url(), &raw)
 }
 
 /// The row's advertised head SHA, or `""` when the wire row is

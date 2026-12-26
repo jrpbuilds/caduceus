@@ -322,12 +322,10 @@ async fn scenario_rate_limit_persists_observation_and_next_tick_short_circuits()
         );
     server.register(page_one).await;
 
-    // Page-two response is 200 (so the body parses) but
-    // the rate-limit headers report `remaining: 0`. The
-    // orchestrator's discovery loop must observe the
-    // exhaustion via the headers rather than via the 403
-    // status code, because a transport-level 403 surfaces
-    // as `GitHubApi`, not `RateLimited`.
+    // Page-two response is a primary-limit 403 with
+    // `remaining: 0`. Successful 200 pages that merely report
+    // remaining 0 still parse; real exhaustion is the typed
+    // 403/429 transport error.
     let reset_at_unix = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
@@ -337,11 +335,11 @@ async fn scenario_rate_limit_persists_observation_and_next_tick_short_circuits()
         .and(path("/user/repos"))
         .and(wiremock::matchers::query_param("page", "2"))
         .respond_with(
-            ResponseTemplate::new(200)
+            ResponseTemplate::new(403)
                 .insert_header("X-RateLimit-Remaining", "0")
                 .insert_header("X-RateLimit-Reset", reset_at_unix.to_string())
                 .insert_header("X-RateLimit-Limit", "5000")
-                .set_body_string(r#"[{"full_name":"owner/repo"}]"#),
+                .set_body_string("API rate limit exceeded"),
         );
     server.register(page_two).await;
 

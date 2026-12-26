@@ -2082,24 +2082,45 @@ async fn fetch_review_discussion(
     repo: &str,
     pr_number: u64,
 ) -> CaduceusResult<String> {
-    let path = format!("/repos/{owner}/{repo}/issues/{pr_number}/comments");
-    let response = client.get(&path, crate::github::ACCEPT_VALUE).await?;
-    let wire: Vec<ReviewCommentWire> = serde_json::from_slice(&response.body).map_err(|err| {
-        CaduceusError::Other(format!(
-            "PR {pr_number} discussion JSON parse for {owner}/{repo}: {err}"
-        ))
-    })?;
-    let mut comments: Vec<crate::github::issue::IssueComment> = wire
-        .into_iter()
-        .map(|c| crate::github::issue::IssueComment {
-            author: c.user.and_then(|u| u.login).unwrap_or_default(),
-            body: c.body.unwrap_or_default(),
-            created_at: c.created_at.unwrap_or_else(Utc::now),
-        })
-        .collect();
+    use crate::github::issue::{COMMENTS_PER_PAGE, MAX_RETAINED_COMMENTS};
+    use crate::github::link_header::parse_next_link;
+    use crate::github::poll::MAX_PAGES_PER_ENDPOINT;
+
+    let hint = crate::review::RepositoryId::pagination_hint(owner, repo);
+    let path =
+        format!("/repos/{owner}/{repo}/issues/{pr_number}/comments?per_page={COMMENTS_PER_PAGE}");
+    let mut url = Some(join_discussion_path(client, &path));
+    let mut comments: Vec<crate::github::issue::IssueComment> = Vec::new();
+    let mut pages = 0usize;
+    while let Some(current) = url.take() {
+        if pages >= MAX_PAGES_PER_ENDPOINT {
+            return Err(CaduceusError::Other(format!(
+                "PR {pr_number} discussion for {owner}/{repo} exceeded {MAX_PAGES_PER_ENDPOINT} pages"
+            )));
+        }
+        pages += 1;
+        let response = client
+            .get_url_with_identity(&current, crate::github::ACCEPT_VALUE, hint.as_ref())
+            .await?;
+        let wire: Vec<ReviewCommentWire> =
+            serde_json::from_slice(&response.body).map_err(|err| {
+                CaduceusError::Other(format!(
+                    "PR {pr_number} discussion JSON parse for {owner}/{repo} page {pages}: {err}"
+                ))
+            })?;
+        comments.extend(
+            wire.into_iter()
+                .map(|c| crate::github::issue::IssueComment {
+                    author: c.user.and_then(|u| u.login).unwrap_or_default(),
+                    body: c.body.unwrap_or_default(),
+                    created_at: c.created_at.unwrap_or_else(Utc::now),
+                }),
+        );
+        url = parse_next_link(client.base_url(), &response)?;
+    }
     comments.sort_by_key(|c| c.created_at);
-    if comments.len() > crate::github::issue::MAX_RETAINED_COMMENTS {
-        let drop = comments.len() - crate::github::issue::MAX_RETAINED_COMMENTS;
+    if comments.len() > MAX_RETAINED_COMMENTS {
+        let drop = comments.len() - MAX_RETAINED_COMMENTS;
         comments.drain(..drop);
     }
     let mut out = String::new();
@@ -2108,6 +2129,16 @@ async fn fetch_review_discussion(
         let _ = writeln!(out, "@{}:\n{}\n", comment.author, comment.body);
     }
     Ok(out)
+}
+
+fn join_discussion_path(client: &Client, path: &str) -> url::Url {
+    let (path_only, query) = path.split_once('?').unwrap_or((path, ""));
+    let mut url = client.base_url().clone();
+    url.set_path(path_only);
+    if !query.is_empty() {
+        url.set_query(Some(query));
+    }
+    url
 }
 
 /// Minimal wire shape for the PR discussion endpoint (the issue
@@ -2124,6 +2155,16 @@ struct ReviewCommentWire {
 #[derive(Clone, Debug, serde::Deserialize)]
 struct ReviewCommentUserWire {
     login: Option<String>,
+}
+
+/// Test seam: paginated PR discussion fetch used by the review engines.
+pub async fn fetch_review_discussion_for_tests(
+    client: &Client,
+    owner: &str,
+    repo: &str,
+    pr_number: u64,
+) -> CaduceusResult<String> {
+    fetch_review_discussion(client, owner, repo, pr_number).await
 }
 
 /// Test seam: the zero-Ok partial finish, mirroring

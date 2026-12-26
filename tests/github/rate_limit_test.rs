@@ -1,7 +1,7 @@
 //! - 429 mid-pagination short-circuits the poll and is
 //!   persisted via the `CadenceGate`.
-//! - `X-RateLimit-Remaining: 0` on a 200 page is treated as
-//!   exhaustion and persisted.
+//! - `X-RateLimit-Remaining: 0` on a 200 page still parses; real
+//!   exhaustion surfaces as typed 403/429 responses.
 //! - Missing / malformed headers do not crash the parser;
 //!   the `RateLimitInfo` is either absent or the documented
 //!   fields are `None`.
@@ -10,8 +10,8 @@
 //! - Resumption after the reset elapses returns the daemon to a
 //!   `Proceed` decision.
 //!
-//! remaining on 200). The header-parsing and `CadenceGate`
-//! state-machine tests are pure unit tests and need no mock.
+//! Header-parsing and `CadenceGate` state-machine tests are pure
+//! unit tests and need no mock.
 
 use caduceus::config::Config;
 use caduceus::github::{
@@ -126,7 +126,7 @@ fn poll_interval_header_malformed_is_none() {
 // Remaining zero on 200
 
 #[tokio::test]
-async fn remaining_zero_on_success_response_is_typed_error() {
+async fn remaining_zero_on_success_response_still_parses() {
     let gh = MockGitHub::start().await;
     let reset = (Utc::now() + Duration::seconds(120)).timestamp();
     Mock::given(method("GET"))
@@ -144,12 +144,12 @@ async fn remaining_zero_on_success_response_is_typed_error() {
 
     let state_dir = tempdir("zero");
     let client = mock_client(&gh, &state_dir);
-    let cfg = Config::test_defaults(&state_dir);
-    let err = caduceus::poll::discover_watched_repos(&client, &cfg)
+    let mut cfg = Config::test_defaults(&state_dir);
+    cfg.watched_repos.clear();
+    let repos = caduceus::poll::discover_watched_repos(&client, &cfg)
         .await
-        .expect_err("zero-remaining 200 errors");
-    let text = format!("{err:?}");
-    assert!(text.contains("RateLimited"), "expected RateLimited: {text}");
+        .expect("200 page parses even when remaining reports 0");
+    assert!(repos.is_empty());
 }
 
 // Reset persistence before exit

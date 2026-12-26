@@ -9,7 +9,8 @@ use std::collections::BTreeSet;
 use serde::Deserialize;
 use url::Url;
 
-use crate::github::{rate_limit_from_headers, Client, Response, ACCEPT_VALUE};
+use crate::github::link_header::parse_next_link;
+use crate::github::{Client, ACCEPT_VALUE};
 
 // Re-exported so tests can reach the pagination helper through
 // `caduceus::poll::next_url_from_link_header`.
@@ -104,17 +105,10 @@ async fn discover_via_api(client: &Client, max_pages: usize) -> CaduceusResult<V
         }
         pages += 1;
         let response = client.get_url(&url, ACCEPT_VALUE).await?;
-        // Rate-limit responses carry `x-ratelimit-remaining: 0` plus
-        // a `x-ratelimit-reset` Unix timestamp; surface them as a
-        // typed RateLimited error so the meta layer can persist the
-        // observation. Non-zero `remaining` (or a 429
-        // response) is observed for cadence but does not short-circuit
-        // a successful page.
-        if let Some(observation) = rate_limit_from_headers(&response.headers, response.status) {
-            if observation.remaining == 0 {
-                return Err(rate_limit_error(observation));
-            }
-        }
+        // Successful 200/304 pages parse even when they report
+        // `x-ratelimit-remaining: 0` (GitHub sends that on the final
+        // successful response). Real exhaustion surfaces as the
+        // transport's typed 403/429 `RateLimited` error.
         // The response body must be a JSON array of repository
         // objects. Anything else is malformed.
         let repos: Vec<RepoObject> = serde_json::from_slice(&response.body).map_err(|err| {
@@ -143,42 +137,12 @@ async fn discover_via_api(client: &Client, max_pages: usize) -> CaduceusResult<V
         }
         // GitHub returns the next page URL in the Link header
         // (`<url>; rel="next"`). Absent or no rel="next" → done.
-        next = parse_next_link(&response);
+        next = parse_next_link(client.base_url(), &response)?;
     }
 
     // Stable order so callers can diff snapshots across ticks.
     collected.sort();
     Ok(collected)
-}
-
-/// Parse the GitHub Link header and return the URL marked
-/// `rel="next"` if any. The header looks like
-/// `<https://api.github.com/...?page=2>; rel="next", <...>; rel="last"`.
-fn parse_next_link(response: &Response) -> Option<Url> {
-    use reqwest::header::LINK;
-    let header = response.headers.get(LINK)?.to_str().ok()?;
-    next_url_from_link_header(header).and_then(|raw| Url::parse(&raw).ok())
-}
-
-/// Translate a [`crate::github::RateLimitInfo`] into the
-/// typed `CaduceusError::RateLimited` variant the daemon's
-/// outer loop recognises. Only a `remaining == 0` observation
-/// (or a 429) is treated as exhausted; other responses carry
-/// the headers for observation but proceed normally.
-fn rate_limit_error(observation: crate::github::RateLimitInfo) -> CaduceusError {
-    if observation.remaining != 0 {
-        return CaduceusError::Other(format!(
-            "rate_limit_error called with remaining={} (not exhausted)",
-            observation.remaining
-        ));
-    }
-    let now = chrono::Utc::now().timestamp();
-    let reset_at = (observation.reset_at_unix.saturating_sub(now)).max(0) as u64;
-    CaduceusError::RateLimited {
-        reset_at,
-        remaining: observation.remaining,
-        limit: observation.limit,
-    }
 }
 
 /// One row of the GitHub `/user/repos` payload. We deliberately

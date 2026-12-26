@@ -46,6 +46,19 @@ impl Client {
         accept: &str,
         hint: Option<&crate::review::RepositoryId>,
     ) -> CaduceusResult<Response> {
+        // Hop-0 URLs, including pagination `Link` targets, must stay
+        // on `api_base` under every auth mode.
+        if !same_origin(&self.base_url, url) {
+            return Err(CaduceusError::Other(format!(
+                "refusing cross-origin request to {}://{} \
+                 (api_base is {}://{}); credentials are never sent off-origin \
+                 and no unauthenticated fallback is permitted",
+                url.scheme(),
+                url.host_str().unwrap_or("?"),
+                self.base_url.scheme(),
+                self.base_url.host_str().unwrap_or("?")
+            )));
+        }
         let key = cache_key(url.as_str(), accept, self.cache_auth_discriminant());
         let mut cached = self.cache.get(&key);
         let mut current = url.clone();

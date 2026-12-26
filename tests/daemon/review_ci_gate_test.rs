@@ -741,11 +741,11 @@ async fn rate_limit_on_ci_aborts_without_write() {
     Mock::given(method("GET"))
         .and(path(format!("/repos/owner/r/commits/{}/status", h.tip_sha)))
         .respond_with(
-            ResponseTemplate::new(200)
+            ResponseTemplate::new(403)
                 .insert_header("X-RateLimit-Remaining", "0")
                 .insert_header("X-RateLimit-Reset", reset.to_string())
                 .insert_header("X-RateLimit-Limit", "5000")
-                .set_body_json(serde_json::json!({"state":"pending","total_count":0})),
+                .set_body_string("API rate limit exceeded"),
         )
         .mount(&h.server)
         .await;
