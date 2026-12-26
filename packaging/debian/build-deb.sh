@@ -8,13 +8,14 @@
 #              Rocky 9 glibc 2.34 environment so the same artifact can ship
 #              in the RPM; this script enforces that floor (see below).
 #   <version>  package version; must match the Cargo.toml version.
-#   [arch]     Debian architecture, default amd64 (the only one built).
+#   [arch]     Debian architecture, default amd64. aarch64/arm64 is out of
+#              scope for the initial 3.0.0 packages (see packaging/README.md).
 #   [output]   output .deb path, default ./caduceus_<version>_<arch>.deb.
 #
 # Environment:
 #   CADUCEUS_MAINTAINER  Maintainer field for the control file
-#                        (default: "Caduceus Maintainers"; set a real
-#                        name/email before publishing packages).
+#                        (default: "Jake Paine <jrp.builds@proton.me>").
+#                        Confirm this identity before publishing packages.
 #
 # Requires dpkg-deb, binutils (readelf), and coreutils. This is a binary
 # package build (dpkg-deb --build), matching the vendor repackaging model
@@ -39,7 +40,7 @@ binary=$1
 version=$2
 arch=${3:-amd64}
 output=${4:-./caduceus_${version}_${arch}.deb}
-maintainer=${CADUCEUS_MAINTAINER:-Caduceus Maintainers}
+maintainer="${CADUCEUS_MAINTAINER:-Jake Paine <jrp.builds@proton.me>}"
 
 case "$version" in
     *-*)
@@ -55,7 +56,7 @@ case "$arch" in
     amd64)
         ;;
     *)
-        echo "error: unsupported architecture: $arch (only amd64 is built)" >&2
+        echo "error: unsupported architecture: $arch (only amd64 is built for 3.0.0)" >&2
         exit 1
         ;;
 esac
@@ -187,7 +188,7 @@ mkdir -p "$stage/DEBIAN"
 sed \
     -e "s|@VERSION@|$(escape_sed "$version")|g" \
     -e "s|@ARCH@|$(escape_sed "$arch")|g" \
-    -e "s|@MAINTAINER@|$(escape_sed "$maintainer")|g" \
+    -e "s|^Maintainer: .*|Maintainer: $(escape_sed "$maintainer")|" \
     -e "s|@INSTALLED_SIZE@|$(escape_sed "$installed_size")|g" \
     "$debian_dir/control" > "$stage/DEBIAN/control"
 

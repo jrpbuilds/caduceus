@@ -37,6 +37,14 @@ v1.
 Removing a package never deletes `/var/lib/caduceus`; purge data by hand
 after stopping the service if you really mean it.
 
+## Architectures
+
+The initial 3.0.0 published packages are `x86_64` / `amd64` only.
+`aarch64` / `arm64` packages are out of scope for 3.0.0 and deferred
+until after 3.0. The RPM spec declares `ExclusiveArch: x86_64`, and
+`debian/build-deb.sh` accepts `amd64` only, as that deliberate scope
+decision.
+
 ## CI
 
 `.github/workflows/packaging.yml` asserts the RPM spec `Version:`,

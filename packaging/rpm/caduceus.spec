@@ -36,10 +36,11 @@ Summary:        GitHub pull request review daemon
 
 License:        MIT
 URL:            https://github.com/jrpbuilds/caduceus
+Packager:       Jake Paine <jrp.builds@proton.me>
 Source0:        caduceus-%{version}.tar.gz
 Source1:        caduceus-%{version}-%{_arch}-binary
 
-# The release binary is built for x86_64 only today.
+# x86_64 only for the initial 3.0.0 packages; see packaging/README.md.
 ExclusiveArch:  x86_64
 
 BuildRequires:  binutils
@@ -178,3 +179,7 @@ fi
 
 %postun
 %systemd_postun_with_restart caduceus.service
+
+%changelog
+* Sat Dec 26 2026 Jake Paine <jrp.builds@proton.me> - 2.3.0-1
+- Initial published RPM metadata: maintainer identity and changelog.
